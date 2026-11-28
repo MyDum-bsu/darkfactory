@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "link_handlers": [
+    { "kind": "file", "pattern": ".+" },
+    { "kind": "url", "pattern": "^https?://.+" }
+  ]
+}

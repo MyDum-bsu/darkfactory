@@ -20,18 +20,19 @@
 //   node ops/herdr/deploy-herdr.mjs --repo-root DIR --target-dir DIR \
 //     --sha COMMIT --files a.mjs,b.sh [--dry-run|--apply]
 
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { copyFile, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
 export const MANIFEST_NAME = '.herdr-deploy.json';
+const APP_MANIFEST_NAME = '.herdr-app-deploy.json';
 const JS_EXTENSIONS = new Set(['.mjs', '.js', '.cjs']);
 
 function isPlainObject(value) {
@@ -74,26 +75,21 @@ async function lstatOrNull(path) {
   }
 }
 
-// Builds the deterministic deploy plan. Throws on any contract violation:
-// validation is fail-closed because a half-deployed helper set is worse
-// than none.
-export async function planDeploy({ repoRoot, targetDir, sha, files, skipGitVerify = false }) {
+function validateDeployArgs(repoRoot, targetDir, sha) {
   if (typeof repoRoot !== 'string' || !repoRoot) throw new TypeError('repo_root_required');
   if (typeof targetDir !== 'string' || !targetDir) throw new TypeError('target_dir_required');
   if (typeof sha !== 'string' || !/^[0-9a-f]{7,64}$/i.test(sha)) {
     throw new TypeError('sha_invalid');
   }
-  if (!Array.isArray(files) || files.length === 0) throw new TypeError('files_required');
+}
 
+async function deployContext({ repoRoot, sha, skipGitVerify = false }) {
   const rootReal = await realpath(repoRoot).catch(() => {
     throw new Error('repo_root_missing');
   });
 
   // Provenance check: when the repo root carries a `.git` entry (directory
-  // or worktree gitfile) the stamped sha must be the exact checked-out
-  // HEAD. Deploying bits that do not match the stamped commit would break
-  // the audit chain. Non-git scratch directories (unit tests, temp staging)
-  // skip verification, as does an explicit skipGitVerify opt-out.
+  // or worktree gitfile) the stamped sha must be the exact checked-out HEAD.
   const gitVerify = !skipGitVerify && (await lstatOrNull(join(rootReal, '.git'))) !== null;
   if (gitVerify) {
     let head;
@@ -105,6 +101,16 @@ export async function planDeploy({ repoRoot, targetDir, sha, files, skipGitVerif
     }
     if (head !== sha.toLowerCase()) throw new Error('git_sha_mismatch');
   }
+  return { rootReal, gitVerify };
+}
+
+// Builds the deterministic deploy plan. Throws on any contract violation:
+// validation is fail-closed because a half-deployed helper set is worse
+// than none.
+export async function planDeploy({ repoRoot, targetDir, sha, files, skipGitVerify = false }) {
+  validateDeployArgs(repoRoot, targetDir, sha);
+  if (!Array.isArray(files) || files.length === 0) throw new TypeError('files_required');
+  const { rootReal, gitVerify } = await deployContext({ repoRoot, sha, skipGitVerify });
 
   const entries = [];
   const seen = new Set();
@@ -185,6 +191,178 @@ export async function planDeploy({ repoRoot, targetDir, sha, files, skipGitVerif
   };
 }
 
+function normalizeAppVars(vars) {
+  if (!isPlainObject(vars)) throw new TypeError('vars_invalid');
+  const replacements = new Map();
+  for (const [inputKey, value] of Object.entries(vars)) {
+    if (typeof value !== 'string') throw new TypeError('vars_invalid');
+    const full = /^__DF_([A-Z0-9_]+?)__$/.exec(inputKey);
+    const key = full !== null ? full[1] : /^[A-Z0-9_]+$/.test(inputKey) ? inputKey : null;
+    if (key === null) throw new TypeError('vars_invalid');
+    if (replacements.has(key)) throw new Error(`ambiguous_placeholder:${key}`);
+    replacements.set(key, value);
+  }
+  return replacements;
+}
+
+function reservedAppSegment(segment) {
+  return segment === '.git' || segment === MANIFEST_NAME || segment === APP_MANIFEST_NAME || segment.endsWith('.bak');
+}
+
+function assertAppName(name) {
+  if (typeof name !== 'string' || !name || isAbsolute(name) || name.includes('\0')) {
+    throw new Error('app_name_invalid');
+  }
+  const segments = name.split('/');
+  if (segments.some(segment => !segment || segment === '.' || segment === '..' || segment.includes('\\') || reservedAppSegment(segment))) {
+    throw new Error(`app_name_invalid:${name}`);
+  }
+}
+
+async function scanAppTree(root, base) {
+  const entries = [];
+  const dirents = await readdir(root, { withFileTypes: true });
+  dirents.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  for (const dirent of dirents) {
+    const file = join(root, dirent.name);
+    const name = relative(base, file).split(sep).join('/');
+    if (dirent.isSymbolicLink()) throw new Error(`source_symlink:${name}`);
+    if (!dirent.isFile() && !dirent.isDirectory()) throw new Error(`source_not_regular:${name}`);
+    assertAppName(name);
+    if (dirent.isDirectory()) {
+      entries.push(...await scanAppTree(file, base));
+      continue;
+    }
+    const info = await lstat(file);
+    if (!info.isFile()) throw new Error(`source_not_regular:${name}`);
+    entries.push({
+      name,
+      relativePath: name,
+      source: file,
+      mode: info.mode & 0o777,
+      content: await readFile(file),
+    });
+  }
+  return entries;
+}
+
+// Verifies the complete scanned app tree against the pinned Git tree without
+// spawning one git process per file.
+async function verifyAppGitTree({ rootReal, sha, sourceReal, entries }) {
+  const appRelative = relative(rootReal, sourceReal).split(sep).join('/');
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      'git', ['-C', rootReal, 'ls-tree', '-r', '-z', `${sha.toLowerCase()}:${appRelative}`],
+      { maxBuffer: 64 * 1024 * 1024 }));
+  } catch {
+    throw new Error('git_tree_unreadable');
+  }
+  const disk = new Map(entries.map(entry => [entry.name, entry]));
+  for (const record of stdout.split('\0').filter(Boolean)) {
+    const match = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([\s\S]+)$/.exec(record);
+    if (!match) throw new Error('git_tree_nonregular');
+    const [, mode, oid, name] = match;
+    const entry = disk.get(name);
+    if (!entry) throw new Error(`git_file_missing:${name}`);
+    if ((mode === '100755') !== Boolean(entry.mode & 0o100)) throw new Error(`git_mode_mismatch:${name}`);
+    const hash = createHash(oid.length === 40 ? 'sha1' : 'sha256')
+      .update(`blob ${entry.content.length}\0`)
+      .update(entry.content)
+      .digest('hex');
+    if (hash !== oid) throw new Error(`git_blob_mismatch:${name}`);
+    disk.delete(name);
+  }
+  if (disk.size) throw new Error(`git_file_untracked:${disk.keys().next().value}`);
+}
+
+function renderAppContent(raw, name, replacements) {
+  if (!isUtf8(raw)) {
+    if (raw.includes(Buffer.from('__DF_'))) throw new Error(`source_binary_placeholder:${name}`);
+    return raw;
+  }
+  // Keep adjacent tokens separate while allowing double underscores inside a name.
+  const token = /__DF_((?:(?!____DF_)[A-Z0-9_])+)__/g;
+  const rendered = raw.toString('utf8').replace(token,
+    (marker, key) => replacements.has(key) ? replacements.get(key) : marker);
+  const missing = token.exec(rendered);
+  if (missing) throw new Error(`unresolved_placeholder:${missing[1]}:${name}`);
+  return Buffer.from(rendered, 'utf8');
+}
+
+function validateRenderedContent(content, name) {
+  const extension = extname(name);
+  if (!['.json', '.js', '.mjs'].includes(extension)) return;
+  if (!isUtf8(content)) throw new Error(`rendered_${extension === '.json' ? 'json' : 'js'}_invalid:${name}`);
+  if (extension === '.json') {
+    try {
+      JSON.parse(content.toString('utf8'));
+    } catch {
+      throw new Error(`rendered_json_invalid:${name}`);
+    }
+    return;
+  }
+  const syntax = spawnSync(process.execPath, ['--input-type=module', '--check', '-'], {
+    input: content,
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  if (syntax.status !== 0) throw new Error(`rendered_js_invalid:${name}`);
+}
+
+// Plans a nested Herdr app deploy. Source bytes are read once, pinned before
+// rendering when Git provenance is active, and never imported or executed.
+export async function planAppDeploy({
+  repoRoot,
+  appSubdir = 'ops/herdr/app',
+  targetDir,
+  sha,
+  vars = {},
+  skipGitVerify = false,
+}) {
+  validateDeployArgs(repoRoot, targetDir, sha);
+  if (typeof skipGitVerify !== 'boolean') throw new TypeError('skip_git_verify_invalid');
+  const { rootReal, gitVerify } = await deployContext({ repoRoot, sha, skipGitVerify });
+  const replacements = normalizeAppVars(vars);
+  if (typeof appSubdir !== 'string' || !appSubdir.trim()) throw new TypeError('app_subdir_invalid');
+
+  const source = resolve(rootReal, appSubdir);
+  const sourceRelative = relative(rootReal, source);
+  if (source === rootReal) throw new Error('app_source_root');
+  if (!isInside(rootReal, source)) throw new Error(`source_escapes_repo:${appSubdir}`);
+  if (sourceRelative.split(sep).includes('.git')) throw new Error(`source_git_segment:${appSubdir}`);
+  const sourceReal = await realpath(source).catch(() => {
+    throw new Error('app_source_missing');
+  });
+  if (sourceReal !== source) throw new Error('app_source_symlink');
+
+  const targetRoot = resolve(targetDir);
+  if (isInside(source, targetRoot) || isInside(targetRoot, source)) {
+    throw new Error('source_target_overlap');
+  }
+
+  const entries = await scanAppTree(source, source);
+  if (entries.length === 0) throw new Error('app_source_empty');
+  if (gitVerify) await verifyAppGitTree({ rootReal, sha, sourceReal: source, entries });
+
+  for (const entry of entries) {
+    const rendered = renderAppContent(entry.content, entry.name, replacements);
+    validateRenderedContent(rendered, entry.name);
+    entry.content = rendered;
+    entry.sha256 = sha256Hex(rendered);
+    entry.bytes = rendered.length;
+    entry.target = join(targetRoot, entry.name);
+    entry.backup = join(targetRoot, `${entry.name}.bak`);
+  }
+
+  return {
+    repoRoot: rootReal,
+    targetDir: targetRoot,
+    sha: sha.toLowerCase(),
+    appSubdir: relative(rootReal, source).split(sep).join('/'),
+    files: entries,
+  };
+}
+
 // Atomic write: exclusive-create a random-named sibling temp file (the
 // random suffix plus "wx" make collisions and pre-planted symlink attacks
 // impossible), write it fully, then rename over the target. rename(2) is
@@ -211,14 +389,14 @@ async function writeAtomic(file, content, mode) {
 // Applies a plan. Default is dry-run: the full action list is computed but
 // nothing is written. Returns per-file actions plus the manifest object so
 // callers (and tests) can verify exactly what happened or would happen.
-export async function applyDeploy(plan, { dryRun = true } = {}) {
+async function applyFiles(plan, dryRun, manifestName, preflighted = false) {
   if (!isPlainObject(plan) || !Array.isArray(plan.files)) {
     throw new TypeError('plan_invalid');
   }
   const actions = [];
   const manifestFiles = [];
 
-  if (!dryRun) {
+  if (!dryRun && !preflighted) {
     await mkdir(plan.targetDir, { recursive: true });
     // lstat (never stat) every target/backup parent. Normally this is the
     // target directory itself because plans deploy flat, but checking the
@@ -294,10 +472,112 @@ export async function applyDeploy(plan, { dryRun = true } = {}) {
   };
 
   if (!dryRun) {
-    await writeAtomic(join(plan.targetDir, MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`);
+    if (manifestName === APP_MANIFEST_NAME && actions.length > 0 && actions.every(action => action.action === 'unchanged')) {
+      let receiptText = null;
+      try {
+        receiptText = await readFile(join(plan.targetDir, manifestName), 'utf8');
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      let receipt = null;
+      if (receiptText !== null) {
+        try {
+          receipt = JSON.parse(receiptText);
+        } catch {
+          receipt = null;
+        }
+      }
+      if (isPlainObject(receipt) && receipt.sha === manifest.sha &&
+          typeof receipt.deployedAt === 'string' && !Number.isNaN(Date.parse(receipt.deployedAt)) &&
+          isDeepStrictEqual(receipt.files, manifest.files)) {
+        return { dryRun, actions, manifest: receipt, manifestUnchanged: true };
+      }
+    }
+    await writeAtomic(join(plan.targetDir, manifestName), `${JSON.stringify(manifest, null, 2)}\n`);
   }
 
   return { dryRun, actions, manifest };
+}
+
+export async function applyDeploy(plan, { dryRun = true } = {}) {
+  return applyFiles(plan, dryRun, MANIFEST_NAME);
+}
+
+function validateAppWriteSet(plan) {
+  if (!isPlainObject(plan) || !Array.isArray(plan.files) || plan.files.length === 0 ||
+      typeof plan.targetDir !== 'string' || !isAbsolute(plan.targetDir) ||
+      typeof plan.sha !== 'string' || !/^[0-9a-f]{7,64}$/i.test(plan.sha)) {
+    throw new TypeError('plan_invalid');
+  }
+  const dirs = new Set();
+  const leaves = new Map();
+  const names = new Set();
+  function registerDir(dir) {
+    if (dirs.has(dir)) return;
+    const parent = dirname(dir);
+    if (parent !== dir) registerDir(parent);
+    dirs.add(dir);
+  }
+  function registerLeaf(file, kind, name) {
+    if (leaves.has(file)) throw new TypeError('plan_invalid');
+    registerDir(dirname(file));
+    leaves.set(file, { kind, name });
+  }
+
+  for (const entry of plan.files) {
+    if (!isPlainObject(entry)) throw new TypeError('plan_invalid');
+    try {
+      assertAppName(entry.name);
+    } catch {
+      throw new TypeError('plan_invalid');
+    }
+    if (names.has(entry.name)) throw new TypeError('plan_invalid');
+    names.add(entry.name);
+    if (entry.target !== join(plan.targetDir, entry.name) ||
+        entry.backup !== join(plan.targetDir, `${entry.name}.bak`) ||
+        !Buffer.isBuffer(entry.content) ||
+        sha256Hex(entry.content) !== entry.sha256 ||
+        entry.bytes !== entry.content.length ||
+        !Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777) {
+      throw new TypeError('plan_invalid');
+    }
+    registerLeaf(entry.target, 'target', entry.name);
+    registerLeaf(entry.backup, 'backup', entry.name);
+  }
+  registerLeaf(join(plan.targetDir, APP_MANIFEST_NAME), 'manifest', APP_MANIFEST_NAME);
+  for (const leaf of leaves.keys()) {
+    if (dirs.has(leaf)) throw new TypeError('plan_invalid');
+  }
+  return { dirs, leaves };
+}
+
+// Validates the complete nested write zone before creating or copying
+// anything. Existing directory components must be real directories and every
+// existing leaf must be a regular file, never a symlink or special file.
+async function preflightAppWriteZone(plan) {
+  const { dirs, leaves } = validateAppWriteSet(plan);
+  const missing = [];
+  for (const dir of dirs) {
+    const info = await lstatOrNull(dir);
+    if (info === null) missing.push(dir);
+    else if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('target_dir_not_directory');
+  }
+  for (const [file, leaf] of leaves) {
+    const info = await lstatOrNull(file);
+    if (info === null) continue;
+    if (info.isSymbolicLink()) throw new Error(`${leaf.kind}_is_symlink:${leaf.name}`);
+    if (!info.isFile()) throw new Error(`${leaf.kind}_not_regular:${leaf.name}`);
+  }
+  return missing;
+}
+
+export async function applyAppDeploy(plan, { apply = false } = {}) {
+  if (typeof apply !== 'boolean') throw new TypeError('apply_invalid');
+  const missing = await preflightAppWriteZone(plan);
+  if (apply) {
+    for (const dir of missing) await mkdir(dir);
+  }
+  return applyFiles(plan, !apply, APP_MANIFEST_NAME, true);
 }
 
 // --- CLI ---------------------------------------------------------------------
@@ -310,6 +590,8 @@ function parseCli(argv) {
       'target-dir': { type: 'string' },
       sha: { type: 'string' },
       files: { type: 'string' },
+      'app-dir': { type: 'string' },
+      'vars-file': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       apply: { type: 'boolean', default: false },
       'skip-git-verify': { type: 'boolean', default: false },
@@ -321,16 +603,24 @@ function parseCli(argv) {
 }
 
 const USAGE = `usage: node deploy-herdr.mjs --repo-root DIR --target-dir DIR \\
-  --sha COMMIT --files a.mjs,b.sh [--dry-run|--apply]
+  --sha COMMIT (--files a.mjs,b.sh|--app-dir ops/herdr/app [--vars-file vars.json]) \\
+  [--dry-run|--apply]
 
 Options:
   --repo-root DIR   Git worktree root the sources are copied from
   --target-dir DIR  Herdr host target directory
   --sha COMMIT      Git SHA stamped into the deploy manifest
-  --files LIST      Comma-separated source files, relative to repo root
+  --files LIST      Comma-separated helper source files, relative to repo root
+  --app-dir DIR     Herdr app source directory, normally relative to repo root
+  --vars-file JSON  Trusted JSON object for app placeholders; bare NAME and
+                    full __DF_NAME__ keys are accepted
   --dry-run         Print planned actions without writing (default)
   --apply           Actually copy files, backups and manifest
   --skip-git-verify Skip the git HEAD provenance check on --sha
+
+Example:
+  node ops/herdr/deploy-herdr.mjs --repo-root . --target-dir DIR \\
+    --sha COMMIT --app-dir ops/herdr/app --vars-file deploy-vars.json --dry-run
 `;
 
 export async function main(argv, { out = process.stdout, err = process.stderr } = {}) {
@@ -345,8 +635,20 @@ export async function main(argv, { out = process.stdout, err = process.stderr } 
     out.write(USAGE);
     return 0;
   }
-  if (!values['repo-root'] || !values['target-dir'] || !values.sha || !values.files) {
+  const hasFiles = values.files !== undefined;
+  const hasAppDir = values['app-dir'] !== undefined;
+  if (!values['repo-root'] || !values['target-dir'] || !values.sha || hasFiles === hasAppDir) {
     err.write(USAGE);
+    return 2;
+  }
+  for (const name of ['repo-root', 'target-dir', 'sha', 'files', 'app-dir', 'vars-file']) {
+    if (values[name] === '') {
+      err.write(`--${name} must not be empty\n`);
+      return 2;
+    }
+  }
+  if (!hasAppDir && values['vars-file'] !== undefined) {
+    err.write('--vars-file requires --app-dir\n');
     return 2;
   }
   if (values.apply && values['dry-run']) {
@@ -354,22 +656,53 @@ export async function main(argv, { out = process.stdout, err = process.stderr } 
     return 2;
   }
   const dryRun = !values.apply;
-  const files = values.files.split(',').map(name => name.trim()).filter(Boolean);
+  const base = {
+    repoRoot: values['repo-root'],
+    targetDir: values['target-dir'],
+    sha: values.sha,
+    skipGitVerify: values['skip-git-verify'],
+  };
 
   try {
-    const plan = await planDeploy({
-      repoRoot: values['repo-root'],
-      targetDir: values['target-dir'],
-      sha: values.sha,
-      files,
-      skipGitVerify: values['skip-git-verify'],
-    });
-    const result = await applyDeploy(plan, { dryRun });
+    let plan;
+    let result;
+    let manifestName;
+    if (hasAppDir) {
+      let vars = {};
+      if (values['vars-file'] !== undefined) {
+        let parsed;
+        try {
+          parsed = JSON.parse(await readFile(values['vars-file'], 'utf8'));
+        } catch {
+          throw new Error('vars_file_invalid');
+        }
+        if (!isPlainObject(parsed) || Object.values(parsed).some(value => typeof value !== 'string')) {
+          throw new Error('vars_file_invalid');
+        }
+        vars = parsed;
+      }
+      plan = await planAppDeploy({
+        ...base,
+        appSubdir: values['app-dir'],
+        vars,
+      });
+      result = await applyAppDeploy(plan, { apply: values.apply });
+      manifestName = APP_MANIFEST_NAME;
+    } else {
+      const files = values.files.split(',').map(name => name.trim()).filter(Boolean);
+      plan = await planDeploy({
+        ...base,
+        files,
+      });
+      result = await applyDeploy(plan, { dryRun });
+      manifestName = MANIFEST_NAME;
+    }
     for (const action of result.actions) {
       const backupNote = action.backup ? ' (backup .bak)' : '';
       out.write(`${action.action}: ${action.name}${backupNote}\n`);
     }
-    out.write(`${dryRun ? 'would write' : 'wrote'} ${MANIFEST_NAME} sha=${plan.sha}\n`);
+    const manifestVerb = result.manifestUnchanged ? 'unchanged' : dryRun ? 'would write' : 'wrote';
+    out.write(`${manifestVerb} ${manifestName} sha=${plan.sha}\n`);
     if (dryRun) out.write('dry-run: no files changed; pass --apply to deploy\n');
     return 0;
   } catch (error) {

@@ -383,7 +383,8 @@ test('Herdr app: API renders nested files without execution and preserves backup
   assert.equal(await readFile(join(fixture.targetDir, 'mods/b/main.js'), 'utf8'), simpleApp['mods/b/main.js']);
   assert.equal(await readFile(join(fixture.targetDir, 'keys.json'), 'utf8'), renderedKeys);
   assert.equal(await readFile(`${aTarget}.bak`, 'utf8'), 'stale original\n');
-  const manifest = JSON.parse(await readFile(join(fixture.targetDir, '.herdr-app-deploy.json'), 'utf8'));
+  const manifestPath = join(fixture.targetDir, '.herdr-app-deploy.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   assert.equal(manifest.sha, fixture.sha);
   assert.deepEqual(Object.fromEntries(manifest.files.map(file => [file.name, file.sha256])), {
     'keys.json': sha256(renderedKeys),
@@ -391,12 +392,23 @@ test('Herdr app: API renders nested files without execution and preserves backup
     'mods/b/main.js': sha256(simpleApp['mods/b/main.js']),
   });
 
+  const receiptBefore = await stat(manifestPath);
   const again = await deploy.applyAppDeploy(plan, { apply: true });
   assert.deepEqual(Object.fromEntries(again.actions.map(action => [action.name, action.action])), {
     'keys.json': 'unchanged',
     'mods/a/main.js': 'unchanged',
     'mods/b/main.js': 'unchanged',
   });
+  assert.equal(again.manifestUnchanged, true);
+  assert.deepEqual(again.manifest, JSON.parse(await readFile(manifestPath, 'utf8')));
+  assert.equal((await stat(manifestPath)).ino, receiptBefore.ino);
+
+  const duplicated = [manifest.files[0], manifest.files[0], manifest.files[2]];
+  await writeFile(manifestPath, `${JSON.stringify({ ...manifest, files: duplicated }, null, 2)}\n`);
+  const repaired = await deploy.applyAppDeploy(plan, { apply: true });
+  assert.equal(repaired.manifestUnchanged, undefined);
+  assert.deepEqual(JSON.parse(await readFile(manifestPath, 'utf8')).files, manifest.files);
+
   await writeFile(aTarget, 'local drift\n');
   await deploy.applyAppDeploy(plan, { apply: true });
   assert.equal(await readFile(`${aTarget}.bak`, 'utf8'), 'stale original\n');
@@ -418,6 +430,16 @@ test('Herdr app: plan validation rejects unresolved placeholders and invalid ren
     else await assert.rejects(rejection, error => error.message.includes(expected));
     assert.equal(await pathExists(fixture.targetDir), false, `target written for ${name}`);
   }
+
+  const adjacent = await appFixture(t, { 'label.txt': '__DF_GROUP__HOST____DF_PORT__' });
+  const adjacentPlan = await deploy.planAppDeploy(appOptions(adjacent, { GROUP__HOST: 'unit:', PORT: '123' }));
+  assert.deepEqual(adjacentPlan.files.find(file => file.name === 'label.txt').content, Buffer.from('unit:123'));
+
+  const invalidUtf8 = await appFixture(t, { 'nested/b.json': '{}' });
+  const invalidJson = join(invalidUtf8.repoRoot, 'ops/herdr/app/nested/b.json');
+  await writeFile(invalidJson, Buffer.from([0xff]));
+  await assert.rejects(deploy.planAppDeploy(appOptions(invalidUtf8, {})),
+    { message: 'rendered_json_invalid:nested/b.json' });
 });
 
 test('Herdr app: CLI dry-runs by default, applies with explicit flag and rejects conflicting modes', async t => {
