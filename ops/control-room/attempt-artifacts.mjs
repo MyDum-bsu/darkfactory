@@ -16,6 +16,8 @@ const children = async dir => (await realpath(dir).catch(() => null)) === dir
 
 export async function discoverStateDirs({stateHome = process.env.XDG_STATE_HOME ?? join(homedir(),'.local/state'), stateDirs = []} = {}) {
   const dirs = new Set(stateDirs.map(p=>resolve(p)));
+  // Exact configured roots; all existing callers keep current default.
+  if (stateHome === null) return [...dirs].sort();
   const dispatcher = async (dir, depth) => {
     dirs.add(dir); // dispatcher can itself be a single-slot journal
     if (depth) for (const ent of await children(dir)) {

@@ -39,6 +39,7 @@ import { createFinopsProvider } from './finops.mjs';
 import { buildAdaptiveGatesSummary } from '../../board_pipeline/adaptive-gates.mjs';
 import { BOARD_API_PATH, buildBoardColumns, buildBoardExplorer, createBoardObserver,
   createBranchDriftProvider, readBoardTasks } from './board-observer.mjs';
+import { boardId, readAttemptArtifacts } from './attempt-artifacts.mjs';
 import { buildActiveTrees, buildFleetTelemetry, buildRepoSlots, createFleetHostsProvider,
   createModelsProvider, createTelemetryProvider, readControllerSlots, readEventsTail } from './telemetry-fleet.mjs';
 
@@ -329,7 +330,7 @@ export function createControlRoomAggregator({
     const activeTrees = [...trees, ...buildActiveTrees(inputs).filter(tree => !slots.some(slot =>
       slot.taskId === tree.taskId && (!tree.repoId || !slot.repo_id || tree.repoId === slot.repo_id)))];
     const fleetTelemetry = buildFleetTelemetry({ hosts: fleetHosts, telemetry, activeTrees });
-    const boardExplorer = buildBoardExplorer(tasks);
+    const boardExplorer = buildBoardExplorer(tasks, { projects });
     const repoSlots = buildRepoSlots(slots.length ? trees : activeTrees);
     const adaptiveGates = buildAdaptiveGatesSummary({ attempts: telemetry?.attempts ?? [] });
     const reconciled = reconcileNeeded;
@@ -550,6 +551,29 @@ export function createControlRoomAggregator({
       res.end(JSON.stringify({ error: 'forbidden_fetch_site' }));
       return;
     }
+    if (req.url.startsWith('/api/attempt-artifacts/') || req.url === '/api/attempt-artifacts') {
+      const reply = (status, body) => {
+        res.writeHead(status, jsonHeaders({ 'Cache-Control': 'no-store', ...(status === 405 ? { Allow: 'GET' } : {}) }));
+        res.end(JSON.stringify(body));
+      };
+      if (req.method !== 'GET') {
+        reply(405, { error: 'method_not_allowed' });
+        return;
+      }
+      const id = req.url.slice('/api/attempt-artifacts/'.length);
+      if (!boardId(id)) {
+        reply(400, { error: 'invalid_task_id' });
+        return;
+      }
+      try {
+        const artifacts = await readAttemptArtifacts(id, { stateHome: null, stateDirs });
+        if (artifacts) reply(200, artifacts);
+        else reply(404, { error: 'not_found' });
+      } catch {
+        reply(503, { error: 'artifacts_unavailable' });
+      }
+      return;
+    }
     if (req.method === 'POST' && OWNER_ENDPOINTS.has(url.pathname)) {
       await handleOwnerWrite(req, res, url.pathname);
       return;
@@ -600,9 +624,9 @@ export function createControlRoomAggregator({
         const file = await staticFile('index.html', 'text/html');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...SECURITY_HEADERS });
         res.end(req.method === 'HEAD' ? undefined : file.body);
-      } else if (url.pathname === '/app.js' || url.pathname === '/styles.css') {
+      } else if (url.pathname === '/app.js' || url.pathname === '/styles.css' || url.pathname === '/stage-details.mjs') {
         const file = await staticFile(url.pathname.slice(1),
-          url.pathname.endsWith('.js') ? 'text/javascript' : 'text/css');
+          url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript');
         res.writeHead(200, { 'Content-Type': `${file.type}; charset=utf-8`,
           ...SECURITY_HEADERS });
         res.end(req.method === 'HEAD' ? undefined : file.body);

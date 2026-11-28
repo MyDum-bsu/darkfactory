@@ -47,9 +47,23 @@ test('overview exposes every project and one-hop task targets, pipeline has five
   const model=projectsOverview({snapshot,slots:[{taskId:'42',repoId:'darkfactory',phase:'working',attemptId:'r1'}]});
   assert.equal(model.cards.length,6);const card=model.cards.find(p=>p.id==='darkfactory');
   assert.equal(card.live,1);assert.equal(card.tasks[0].id,'42');assert.equal(card.tasks[0].progress.length,4);
-  const pipeline=taskPipeline(card.tasks[0],{checks:[{tail:'failed'}]});
+  const pipeline=taskPipeline(card.tasks[0],{attemptId:'r1',checks:[{tail:'failed'}]});
   assert.deepEqual(pipeline.map(p=>p.id),['intake','worker','l1','l2','merge']);
   assert.equal(pipeline[0].details.ownerRequest,'Exact\nrequest');assert.equal(pipeline[2].details.checks[0].tail,'failed');
+});
+
+test('taskPipeline fails closed when artifact attempt identity is missing or wrong',()=>{
+  const explorer={projects:[{id:'darkfactory',lanes:{
+    running:[{id:'42',channel:'darkfactory',title:'Ship',state:'claimed'}],
+  }}]};
+  const model=projectsOverview({snapshot:{boardExplorer:explorer},
+    slots:[{taskId:'42',repoId:'darkfactory',phase:'working',attemptId:'r1'}]});
+  const row=model.cards.find(project=>project.id==='darkfactory').tasks.find(task=>task.id==='42');
+  assert.ok(row.slot);
+  const unbound=taskPipeline(row,{taskId:'42',attemptId:null,checks:[{tail:'unbound'}]});
+  assert.deepEqual(unbound[2].details.checks,[]);
+  const wrong=taskPipeline(row,{taskId:'42',attemptId:'other-attempt',checks:[{tail:'wrong attempt'}]});
+  assert.deepEqual(wrong[2].details.checks,[]);
 });
 
 test('mouse opens an active task and renders the fetched L1 tail without leaving the terminal',async()=>{
@@ -58,8 +72,12 @@ test('mouse opens an active task and renders the fetched L1 tail without leaving
   Object.assign(input,{isTTY:true,setRawMode:()=>{}});
   const calls=[];
   try {
+    const artifact={taskId:'42',attemptId:'a',checks:[{status:'fail',tail:'fixture log message'}],
+      scope_fence:{ok:false,reason:'outside scope'},reviews:[
+        {role:'critic',verdict:'REWORK',findings:[{summary:'fix it'}],sessionId:'tc'},
+        {role:'arbiter',verdict:'directed_rework',excerpt:'restrict change',sessionId:'ta'}]};
     await runMap({input,out,sample:async()=>({slots:[{taskId:'42',repoId:'darkfactory',attemptId:'a',phase:'working'}]}),
-      readApi:async(port,path)=>{calls.push({port:String(port),path});return path==='/api/snapshot'?{}:{attemptId:'a',checks:[{tail:'fixture log message'}]};}});
+      readApi:async(port,path)=>{calls.push({port:String(port),path});return path==='/api/snapshot'?{}:artifact;}});
     assert.match(frame,/Projects Overview/);
     const click=label=>{const y=frame.split('\r\n').findIndex(line=>line.includes(label))+1;assert.ok(y>0,label);
       input.write(`\x1b[<0;4;${y}M\x1b[<0;4;${y}m`);};
@@ -67,10 +85,13 @@ test('mouse opens an active task and renders the fetched L1 tail without leaving
     assert.match(frame,/fixture log message/);const expectedPort=String(process.env.DF_CONTROL_ROOM_PORT??44110);
     assert.deepEqual(calls,[{port:expectedPort,path:'/api/snapshot'},
       {port:expectedPort,path:'/api/attempt-artifacts/42'}]);
+    input.write('+');await new Promise(r=>setImmediate(r));
+    click('Scope Fence');assert.match(frame,/outside scope/);
+    click('Arbiter');assert.match(frame,/restrict change/);
+    input.write('-');await new Promise(r=>setImmediate(r));assert.match(frame,/L1 & Tamper/);
     click('Projects Overview');assert.match(frame,/Music Restoration/);
   }finally{input.write('q');input.destroy();out.destroy();}
 });
-
 
 test('v5: zoom level of detail and stage detail blocks expose precise gate evidence',()=>{
   assert.equal(map.lodForZoom(1),'overview');
@@ -120,6 +141,56 @@ test('v5: project board cards merge active trees and projects-only snapshots sta
   assert.equal(overviewCard.tasks.length,1);
   assert.equal(overviewCard.tasks[0].id,'42');
   assert.equal(overviewCard.tasks[0].tree.status,'running');
+});
+
+test('project board cards keep foreign evidence off canonical rows and map channel-only trees',()=>{
+  const boardTask={id:'42',channel:'optimization/generator',title:'mapped',state:'queued'};
+  const explorer={projects:[{id:'optimization',lanes:{ready:[boardTask]}}]};
+  const foreignTree={taskId:'42',repoId:'darkfactory',status:'running'};
+  const foreignCards=map.buildProjectBoardCards(explorer,[foreignTree]);
+  const foreignRow=foreignCards.find(project=>project.id==='optimization').tasks[0];
+  assert.deepEqual(foreignRow.board,boardTask);
+  assert.equal(foreignRow.tree,undefined);
+
+  const channelTree={taskId:'42',channel:'optimization/generator',status:'running'};
+  const channelCards=map.buildProjectBoardCards(explorer,[channelTree]);
+  assert.deepEqual(channelCards.find(project=>project.id==='optimization').tasks[0].tree,channelTree);
+
+  const ambiguousTree={taskId:'42',status:'running'};
+  const knownTree={taskId:'42',repoId:'optimization',status:'running'};
+  const preferred=map.buildProjectBoardCards(explorer,[ambiguousTree,knownTree]);
+  assert.deepEqual(preferred.find(project=>project.id==='optimization').tasks[0].tree,knownTree);
+
+  const treeOnly={taskId:'43',channel:'optimization/generator',status:'running'};
+  const treeOnlyCards=map.buildProjectBoardCards({projects:[]},[treeOnly]);
+  const treeOnlyCard=treeOnlyCards.find(project=>project.id==='optimization');
+  assert.ok(treeOnlyCard);
+  assert.equal(treeOnlyCard.tasks.length,1);
+  assert.equal(treeOnlyCard.tasks[0].repoId,'optimization');
+  assert.deepEqual(treeOnlyCard.tasks[0].tree,treeOnly);
+});
+
+test('projectsOverview keeps foreign slot and usage off canonical task and uses Board lane counters',()=>{
+  const boardTask={id:'42',channel:'optimization/generator',title:'mapped',state:'queued'};
+  const explorer={projects:[{id:'optimization',lanes:{ready:[boardTask]}}]};
+  const usage={projects:[{id:'darkfactory',total:{tokens:5,usd:1},tasks:[{id:'42'}]}],total:{tokens:5,usd:1}};
+  const model=map.projectsOverview({
+    snapshot:{
+      boardExplorer:explorer,
+      slots:[{taskId:'42',repoId:'darkfactory',attemptId:'b1',phase:'working'}],
+    },
+    usage,
+  });
+  const optimization=model.cards.find(project=>project.id==='optimization');
+  const darkfactory=model.cards.find(project=>project.id==='darkfactory');
+  const row=optimization.tasks.find(task=>task.id==='42');
+  assert.ok(row);
+  assert.equal(row.repoId,'optimization');
+  assert.equal(row.slot,undefined);
+  assert.equal(row.usage,undefined);
+  assert.equal(optimization.ready,1);
+  assert.equal(darkfactory.live,1);
+  assert.deepEqual(darkfactory.total,{tokens:5,usd:1});
 });
 
 test('monitor samples monthly FinOps totals and derives EUR/hour between polls', async t => {

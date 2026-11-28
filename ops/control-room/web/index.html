@@ -63,18 +63,18 @@
 
 <section id="board-page" class="tab-page hidden" aria-label="Board Explorer">
   <div class="board-toolbar">
-    <label class="board-filter-label">Канал
-      <select id="board-channel-filter">
+    <label class="board-filter-label">Project
+      <select id="board-project-filter">
         <option value="all">Все</option>
       </select>
     </label>
-    <div class="state-filter" id="board-state-filter" aria-label="Состояние">
+    <div class="state-filter" id="board-state-filter" aria-label="Lane">
       <button type="button" class="state-pill active" data-state="all">Все</button>
-      <button type="button" class="state-pill" data-state="ready">ready</button>
-      <button type="button" class="state-pill" data-state="claimed">claimed</button>
-      <button type="button" class="state-pill" data-state="waiting">waiting</button>
-      <button type="button" class="state-pill" data-state="blocked">blocked</button>
-      <button type="button" class="state-pill" data-state="completed">completed</button>
+      <button type="button" class="state-pill" data-state="running">Running</button>
+      <button type="button" class="state-pill" data-state="needsOwner">Needs Owner</button>
+      <button type="button" class="state-pill" data-state="ready">Ready</button>
+      <button type="button" class="state-pill" data-state="blocked">Blocked</button>
+      <button type="button" class="state-pill" data-state="completed">Done</button>
     </div>
     <label class="board-search-label">Поиск
       <input id="board-search" type="search" placeholder="id, title, repo, label…" autocomplete="off">

@@ -1,11 +1,15 @@
 // Herdr Core terminal view: hc run 'node ops/herdr/factory-map-v4.mjs'
-// Uses the loopback control-room snapshot (44110) and artifact listener
-// (44111). Override ports with DF_CONTROL_ROOM_PORT / DF_CONTROL_ROOM_ACTION_PORT.
+// Uses the read-only loopback control-room snapshot and artifact API (44110).
+// Override the port with DF_CONTROL_ROOM_PORT.
 // No daemon or terminal starts on import. Mouse and keyboard use the same rows.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { boardId, redact } from '../control-room/attempt-artifacts.mjs';
 import { createMonitor, projectId, tokenCount } from './df-herdr-telemetry.mjs';
+import { buildStageDetailBlocks } from '../control-room/web/stage-details.mjs';
+import { buildProjectBoards, canonicalProjectForTask } from '../control-room/board-observer.mjs';
+
+export { buildStageDetailBlocks };
 
 const PROJECTS = [['darkfactory','Darkfactory'],['optimization','MO Tracker'],['autoresearcher','Autoresearcher'],
   ['music-restoration','Music Restoration'],['bsu-cabinet-skill','BSU Cabinet'],['moml-course','MOML Course']];
@@ -17,9 +21,53 @@ const safeText=s=>redact(String(s??''),32768)??'';
 const fmt=x=>Number.isFinite(x)?Number(x.toFixed(3)).toLocaleString('en-US',{maximumFractionDigits:3}):'—';
 const money=p=>`${fmt(p?.tokens)} tok · $${fmt(p?.usd)}`;
 const symbols={pass:'✓',running:'▶',fail:'×',pending:'·',skipped:'–',started:'▶'};
+export const lodForZoom=zoom=>Number.isFinite(zoom)&&zoom>=2?'detail':'overview';
 export function sparkline(values) {
   const valid=values.filter(Number.isFinite); const min=Math.min(...valid),range=Math.max(...valid)-min;
   return values.map(x=>Number.isFinite(x)?'▁▂▃▄▅▆▇█'[range?Math.round(7*(x-min)/range):0]:'·').join('');
+}
+
+const treeRepoId=tree=>{
+  const repo=tree?.repoId??tree?.repo_id;
+  return repo?canonicalProjectForTask({repoId:repo}):null;
+};
+
+export function buildProjectBoardCards(boardExplorer,activeTrees=[]) {
+  const projects=Array.isArray(boardExplorer?.projects)?boardExplorer.projects:
+    buildProjectBoards(arr(boardExplorer?.channels).flatMap(ch=>arr(ch?.tasks).map(b=>({...b,channel:b?.channel??ch.name}))));
+  const treesByTask=new Map();
+  for(const tree of arr(activeTrees)) {
+    const id=String(tree?.taskId??'');if(!boardId(id))continue;
+    if(!treesByTask.has(id))treesByTask.set(id,[]);
+    treesByTask.get(id).push(tree);
+  }
+  const cards=new Map(),emitted=new Set();
+  const cardFor=id=>{
+    id=String(id??'unassigned');if(!cards.has(id))cards.set(id,{id,tasks:[]});return cards.get(id);
+  };
+  for(const project of arr(projects)) {
+    const projectId=String(project?.id??'unassigned'),card=cardFor(projectId);
+    for(const [lane,rows] of Object.entries(project?.lanes??{})) for(const board of arr(rows)) {
+      const id=String(board?.id??'');
+      if(!boardId(id)||emitted.has(id))continue;
+      const candidates=treesByTask.get(id)??[];
+      const matches=candidate=>{
+        const repo=treeRepoId(candidate);
+        if(repo)return repo===projectId;
+        return !candidate.channel||candidate.channel==='unassigned'||candidate.channel===board.channel||
+          canonicalProjectForTask(candidate)===projectId;
+      };
+      const tree=candidates.find(candidate=>treeRepoId(candidate)===projectId)??candidates.find(matches);
+      emitted.add(id);card.tasks.push({id,board,repoId:projectId,lane,...(tree?{tree}:{})});
+    }
+  }
+  for(const [id,candidates] of treesByTask) {
+    if(emitted.has(id))continue;
+    const tree=candidates.find(candidate=>treeRepoId(candidate))??candidates[0];
+    const repoId=treeRepoId(tree)??canonicalProjectForTask(tree);
+    cardFor(repoId).tasks.push({id,board:null,repoId,tree,lane:null});
+  }
+  return [...cards.values()];
 }
 
 export function projectsOverview({snapshot={},slots=[],usage={projects:[],total:unknown()},history=[]}={}) {
@@ -32,10 +80,10 @@ export function projectsOverview({snapshot={},slots=[],usage={projects:[],total:
   function task(id) {
     id=String(id);if(!tasks.has(id)) tasks.set(id,{id});return tasks.get(id);
   }
-  for(const ch of arr(snapshot.boardExplorer?.channels)) for(const b of arr(ch?.tasks)) {
-    if(boardId(String(b?.id))) Object.assign(task(b.id),{board:b,repoId:projectId(b.repoId??ch.name)});
+  for(const c of buildProjectBoardCards(snapshot.boardExplorer,arr(snapshot.activeTrees))) {
+    cardFor(c.id);
+    for(const row of c.tasks) Object.assign(task(row.id),row);
   }
-  for(const tr of arr(snapshot.activeTrees)) if(boardId(String(tr?.taskId))) task(tr.taskId).tree=tr;
   // Snapshot slots can include registered slots on another host. Merge exact
   // attempt identities; never count the same local WAL twice.
   const merged=new Map();
@@ -45,18 +93,24 @@ export function projectsOverview({snapshot={},slots=[],usage={projects:[],total:
   for(const s of merged.values()) {
     const t=task(s.taskId);const repo=projectId(s.repoId??s.repo_id)??t.repoId??'unassigned';
     if(live(s)) cardFor(repo).live++;
+    if((t.board||t.tree)&&t.repoId&&t.repoId!=='unassigned'&&repo!==t.repoId)continue;
     if(!t.slot || (s.epoch??0)>=(t.slot.epoch??0)) {t.slot=s;t.repoId=repo;}
   }
   for(const p of usage.projects) {
     cardFor(p.id).total=p.total;
-    for(const u of p.tasks){const t=task(u.id);t.usage=u;t.repoId??=p.id;}
+    for(const u of p.tasks){
+      const t=task(u.id);
+      if(t.repoId&&t.repoId!=='unassigned'&&t.repoId!==p.id)continue;
+      t.usage=u;t.repoId??=p.id;
+    }
   }
   for(const t of tasks.values()) {
     const s=t.slot,b=t.board,tr=t.tree,c=cardFor(t.repoId??projectId(tr?.repoId)??'unassigned');
     t.title=safeText(b?.title??tr?.title??''); t.state=b?.state??s?.phase??tr?.status??'unknown';
     t.active=live(s)||(!s && ['claimed','running','working','rework'].includes(t.state));
-    if(t.state==='ready') c.ready++; else if(['waiting','blocked','awaiting_answer','hold'].includes(t.state)) c.waiting++;
-    else if(['done','completed'].includes(t.state)) c.done++;
+    if(t.lane?t.lane==='ready':t.state==='ready') c.ready++;
+    else if(t.lane?['needsOwner','blocked'].includes(t.lane):['waiting','blocked','awaiting_answer','hold'].includes(t.state)) c.waiting++;
+    else if(t.lane?t.lane==='completed':['done','completed'].includes(t.state)) c.done++;
     const latest=t.usage?.latest;
     const recorded=!s?.attemptId || s.attemptId===latest?.attemptId ? latest?.phases : null;
     const stages=arr(tr?.stages), status=k=>stages.find(x=>x.kind===k)?.status??
@@ -70,13 +124,31 @@ export function projectsOverview({snapshot={},slots=[],usage={projects:[],total:
   return {cards:[...cards.values()],total:usage.total,history};
 }
 
+function artifactsForTask(task,artifacts={}) {
+  // If a slot was recycled between polling and clicking, never show another
+  // task/attempt's logs or sessions as evidence for the selected one.
+  if(!artifacts||typeof artifacts!=='object'||!Object.keys(artifacts).length)return {};
+  const attempts=[task?.slot?.attemptId,task?.tree?.slot?.attemptId].filter(Boolean);
+  const mismatch=(artifacts.taskId!=null&&String(artifacts.taskId)!==String(task?.id)) ||
+    attempts.some(attempt=>attempt!==artifacts.attemptId) ||
+    (task?.slot?.sha&&task.slot.sha!==artifacts.sha);
+  return mismatch?{evidenceGap:'attempt_identity_mismatch'}:artifacts;
+}
+
+function detailPipeline(task,artifacts,overview) {
+  const a=artifactsForTask(task,artifacts),reviews=arr(a.reviews);
+  const sessions=role=>[...new Set(reviews.filter(r=>r.role===role).map(r=>r.sessionId).filter(Boolean))];
+  return [overview[0],...buildStageDetailBlocks(a).map(block=>({
+    id:block.kind,label:`${block.label} · ${block.summary}`,
+    details:{...(block.details??{}),...(a.evidenceGap?{evidenceGap:a.evidenceGap}:{})},
+    jumps:block.kind==='worker'?overview[1]?.jumps??[]:
+      block.kind==='l2_critic'?sessions('critic'):block.kind==='arbiter'?sessions('arbiter'):[],
+  })),overview.at(-1)];
+}
+
 export function taskPipeline(task,artifacts={}) {
   const {slot:s,board:b,tree,usage:u}=task, l=b?.labels??{};
-  // If a slot was recycled between polling and clicking, never show a newer
-  // attempt's logs/sessions as evidence for the selected one.
-  const mismatch = (s?.attemptId && artifacts?.attemptId && s.attemptId!==artifacts.attemptId) ||
-    (s?.sha && artifacts?.sha && s.sha!==artifacts.sha);
-  const a=mismatch ? {} : artifacts??{};
+  const a=artifactsForTask(task,artifacts);
   const reviews=arr(a.reviews), receipt=a.receipt?.outcome==='verified'?a.receipt:null;
   const sessions=role=>[...new Set(reviews.filter(r=>r.role===role).map(r=>r.sessionId).filter(Boolean))];
   const worker=s?.threadId??a.workerSession??tree?.worker?.threadId;
@@ -107,24 +179,27 @@ async function loopback(port,path) {
 // (no auto-wrap) are the hit targets, so scrolling needs no coordinate transform.
 export async function runMap({input=process.stdin,out=process.stdout,sample=createMonitor(),readApi=loopback}={}) {
   if(!input.isTTY||!out.isTTY) throw Error('Open the map in an interactive hc terminal');
-  let model=projectsOverview(), taskId=null,stage=0,artifact=null,artifactStatus='',notice='Loading…';
+  const port=process.env.DF_CONTROL_ROOM_PORT??44110;
+  let model=projectsOverview(), taskId=null,stage=0,zoom=1,artifact=null,artifactStatus='',notice='Loading…';
   let rows=[],top=0,cursor=0,closed=false,generation=0,timer;
   const height=()=>Math.max(1,out.rows-2),width=()=>Math.max(10,out.columns-3);
   const start=()=>{input.setRawMode(true);input.resume();out.write('\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h');};
   const stop=()=>{out.write('\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l');input.setRawMode(false);input.pause();};
   function quit(){if(closed)return;closed=true;clearTimeout(timer);stop();out.off('resize',draw);input.off('data',onInput);process.off('SIGTERM',quit);}
   const current=()=>model.cards.flatMap(c=>c.tasks).find(t=>t.id===taskId);
-  function back(){generation++;taskId=null;artifact=null;top=cursor=0;draw();}
+  function back(){generation++;taskId=null;zoom=1;artifact=null;top=cursor=0;draw();}
   async function loadArtifact(id){
     const ticket=++generation;artifactStatus='Loading attempt evidence…';
-    try{const result=await readApi(process.env.DF_CONTROL_ROOM_ACTION_PORT??44111,`/api/attempt-artifacts/${id}`);
+    try{const result=await readApi(port,`/api/attempt-artifacts/${id}`);
       if(ticket!==generation)return;artifact=result;artifactStatus='';
     }catch(e){if(ticket!==generation)return;artifact=null;artifactStatus=`Attempt evidence unavailable (${e.message})`;}
     draw();
   }
-  function openTask(id){taskId=id;stage=0;top=cursor=0;artifact=null;void loadArtifact(id);draw();}
+  function openTask(id){taskId=id;stage=0;zoom=1;top=cursor=0;artifact=null;void loadArtifact(id);draw();}
+  function setZoom(value){zoom=value;stage=0;top=cursor=0;draw();}
   function jump(session){
-    const t=current(),attempt=t?.slot?.attemptId??artifact?.attemptId;
+    const t=current(),evidence=artifactsForTask(t,artifact);
+    const attempt=t?.slot?.attemptId??t?.tree?.slot?.attemptId??evidence.attemptId;
     try {
       if(!attempt || !/^[\w][\w-]{0,95}$/.test(session)) throw Error();
       const target=JSON.parse(execFileSync('hc',['get','--json','--',session],{timeout:3000,maxBuffer:131072,stdio:['ignore','pipe','ignore']}));
@@ -143,8 +218,11 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
       row('All tasks · select any row');for(const c of model.cards.filter(c=>c.tasks.length)){row(c.label);c.tasks.forEach(taskRow);}
     }else{
       row('‹ Projects Overview',back);const t=current();if(!t)row('Task no longer in snapshot');else{
-        row(`#${t.id}  ${t.title}`);const pipeline=taskPipeline(t,artifact);
-        pipeline.forEach((p,i)=>row(`${i===stage?'●':'○'} ${p.label}`,()=>{stage=i;cursor=2+i;top=0;draw();}));
+        row(`#${t.id}  ${t.title}`);
+        row(`Zoom ${lodForZoom(zoom)} · press ${zoom>=2?'- for overview':'+ for detail'}`,()=>setZoom(zoom>=2?1:2));
+        const pipelineStart=rows.length,overview=taskPipeline(t,artifact);
+        const pipeline=lodForZoom(zoom)==='detail'?detailPipeline(t,artifact,overview):overview;
+        pipeline.forEach((p,i)=>row(`${i===stage?'●':'○'} ${p.label}`,()=>{stage=i;cursor=pipelineStart+i;top=0;draw();}));
         const selected=pipeline[stage];row(`── ${selected.label} ──`);
         for(const s of selected.jumps??[]) row(`› Focus hc session ${s}`,()=>jump(s));
         if(artifactStatus)row(artifactStatus);
@@ -161,7 +239,7 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
     }
     cursor=Math.max(0,Math.min(cursor,rows.length-1));top=Math.min(Math.max(top,0),Math.max(0,rows.length-height()));
     const display=rows.slice(top,top+height()).map((r,i)=>`${i+top===cursor?'›':' '} ${r.text.slice(0,width())}`);
-    out.write('\x1b[H\x1b[2J'+display.join('\r\n')+`\x1b[${height()+1};1H${safeText(notice).slice(0,width())}\r\nClick · ↑↓/Pg scroll · Enter · Esc back · q exit`);
+    out.write('\x1b[H\x1b[2J'+display.join('\r\n')+`\x1b[${height()+1};1H${safeText(notice).slice(0,width())}\r\nClick · ↑↓/Pg scroll · Enter · +/- zoom · Esc back · q exit`);
   }
   function move(by){cursor=Math.max(0,Math.min(rows.length-1,cursor+by));top=Math.min(top,cursor);top=Math.max(top,cursor-height()+1);draw();}
   let pendingMouse='';
@@ -178,10 +256,11 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
       pendingMouse=s.slice(offset).slice(0,64);return;
     }
     if(s==='q'||s==='\x03')quit();else if(s==='\x1b'||s==='\x7f')back();else if(s==='\r')rows[cursor]?.action?.();
+    else if(taskId&&(s==='+'||s==='='))setZoom(2);else if(taskId&&s==='-')setZoom(1);
     else if(s==='\x1b[A')move(-1);else if(s==='\x1b[B')move(1);else if(s==='\x1b[5~')move(-height());else if(s==='\x1b[6~')move(height());
   }
   async function refresh(){try{
-    let snapshot={};notice='';try{snapshot=await readApi(process.env.DF_CONTROL_ROOM_PORT??44110,'/api/snapshot');}catch{notice='Board snapshot unavailable · showing local slot evidence';}
+    let snapshot={};notice='';try{snapshot=await readApi(port,'/api/snapshot');}catch{notice='Board snapshot unavailable · showing local slot evidence';}
     model=projectsOverview({snapshot,...await sample(snapshot)});draw();if(taskId&&!closed)await loadArtifact(taskId);
   }catch{notice='Telemetry unavailable';draw();}finally{if(!closed)timer=setTimeout(refresh,10000);}}
   start();draw();input.on('data',onInput);out.on('resize',draw);process.once('SIGTERM',quit);await refresh();

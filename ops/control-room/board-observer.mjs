@@ -333,7 +333,64 @@ function normalizeBoardExplorerTask(task) {
   };
 }
 
-export function buildBoardExplorer(tasks = []) {
+const projectAlias = id => id === 'aro-discovery' ? 'autoresearcher' : id;
+
+export function canonicalProjectForTask(task, enrolledProjects = []) {
+  const repo = taskRepoId(task);
+  if (repo) return projectAlias(repo);
+  const channel = firstText(task?.channel, task?.labels?.channel);
+  if (!channel) return 'unassigned';
+
+  // A more specific enrolled channel takes precedence over its parent.
+  const matches = enrolledProjects.filter(p => p?.channel && textValue(p.repo_id) &&
+    (channel === p.channel || channel.startsWith(`${p.channel}/`)))
+    .sort((a, b) => b.channel.length - a.channel.length);
+  if (!matches.length) return projectAlias(channel.split('/')[0]) || 'unassigned';
+  const ids = new Set(matches.filter(p => p.channel === matches[0].channel)
+    .map(p => projectAlias(textValue(p.repo_id))));
+  return ids.size === 1 ? [...ids][0] : 'unassigned';
+}
+
+const PROJECT_LANES = ['running', 'needsOwner', 'ready', 'blocked', 'completed'];
+
+function projectLane(task) {
+  switch (String(task.state ?? '').trim().toLowerCase()) {
+    case 'claimed': case 'running': case 'working': case 'rework': return 'running';
+    case 'awaiting_answer': case 'hold': return 'needsOwner';
+    case 'ready': case 'queued': return 'ready';
+    case 'completed': case 'done': return 'completed';
+    case 'blocked': {
+      const need = ownerNeedDetails(task);
+      return jsonObject(task.blocked)?.kind === 'needs_input' || need.questionId || need.question
+        ? 'needsOwner' : 'blocked';
+    }
+    default: return 'blocked';
+  }
+}
+
+function compareTasks(a, b) {
+  const aTime = timeValue(a.updatedAt);
+  const bTime = timeValue(b.updatedAt);
+  if (aTime !== null && bTime !== null && aTime !== bTime) return bTime - aTime;
+  return a.id.localeCompare(b.id, undefined, { numeric: true });
+}
+
+export function buildProjectBoards(tasks = [], { projects = [] } = {}) {
+  const boards = new Map();
+  for (const raw of Array.isArray(tasks) ? tasks : []) {
+    const task = normalizeBoardExplorerTask(raw);
+    if (!task.id) continue;
+    const id = canonicalProjectForTask(raw, projects);
+    if (!boards.has(id)) boards.set(id, { id, lanes: Object.fromEntries(PROJECT_LANES.map(k => [k, []])) });
+    boards.get(id).lanes[projectLane(raw)].push({ ...task, state: firstText(raw.state) ?? 'unknown' });
+  }
+  return [...boards.values()].sort((a, b) => a.id.localeCompare(b.id)).map(({ id, lanes }) => {
+    for (const lane of Object.values(lanes)) lane.sort(compareTasks);
+    return { id, lanes, counts: Object.fromEntries(PROJECT_LANES.map(k => [k, lanes[k].length])) };
+  });
+}
+
+export function buildBoardExplorer(tasks = [], { projects = [] } = {}) {
   const grouped = new Map();
   for (const raw of Array.isArray(tasks) ? tasks : []) {
     const task = normalizeBoardExplorerTask(raw);
@@ -348,14 +405,9 @@ export function buildBoardExplorer(tasks = []) {
   }
   const channels = [...grouped.values()].sort((a, b) => a.name.localeCompare(b.name));
   for (const channel of channels) {
-    channel.tasks.sort((a, b) => {
-      const aTime = timeValue(a.updatedAt);
-      const bTime = timeValue(b.updatedAt);
-      if (aTime !== null && bTime !== null && aTime !== bTime) return bTime - aTime;
-      return a.id.localeCompare(b.id, undefined, { numeric: true });
-    });
+    channel.tasks.sort(compareTasks);
   }
-  return { channels };
+  return { channels, projects: buildProjectBoards(tasks, { projects }) };
 }
 
 export function buildBoardColumns(tasks, attempts) {

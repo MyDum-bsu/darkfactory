@@ -5,7 +5,14 @@
 
 const $ = id => document.getElementById(id);
 const state = { snapshot: null, showAllDone: false, driftOpen: false, cleanOnly: true, tab: 'ops',
-  boardChannel: 'all', boardState: 'all', boardSearch: '' };
+  boardProject: 'all', boardLane: 'all', boardSearch: '' };
+const BOARD_LANES = Object.freeze([
+  ['running', 'Running'],
+  ['needsOwner', 'Needs Owner'],
+  ['ready', 'Ready'],
+  ['blocked', 'Blocked'],
+  ['completed', 'Done'],
+]);
 
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
@@ -163,11 +170,16 @@ function stageTitle(kind) {
     l2_critic: 'L2 Critic', arbiter: 'Arbiter' }[kind] ?? kind;
 }
 
-function stageNode(stage) {
+function stageNode(stage, tree) {
   const node = el('li', `stage-node status-${stage.status ?? 'pending'}`);
-  const top = el('div', 'stage-top');
+  const top = el('button', 'stage-top');
+  top.type = 'button';
   top.append(el('span', 'stage-name', stageTitle(stage.kind)));
   top.append(pill(stage.status ?? 'pending', statusClass(stage.status)));
+  top.addEventListener('click', event => {
+    event.stopPropagation();
+    return openStageEvidence(tree, stage.kind);
+  });
   node.append(top);
   const meta = el('div', 'stage-meta');
   if (stage.model) meta.append(el('span', null, stage.model));
@@ -236,7 +248,7 @@ function treeCard(tree) {
     node.append(lead);
   } else node.append(worker);
   const stages = el('ol', 'stage-list');
-  for (const stage of tree.stages ?? []) stages.append(stageNode(stage));
+  for (const stage of tree.stages ?? []) stages.append(stageNode(stage, tree));
   if (tree.slot) {
     const slot = el('section', 'slot');
     slot.append(el('h4', null, `Slot ${tree.slot.slotId} · ${tree.slot.phase}`),
@@ -273,25 +285,10 @@ function boardTaskMatches(task, query) {
     .filter(Boolean).join(' ').toLowerCase().includes(query);
 }
 
-function channelFilterOptions(channels) {
-  const names = channels.map(channel => channel.name);
-  const options = ['all', ...names];
-  if (names.some(name => name === 'optimization' || name.startsWith('optimization/'))) {
-    options.splice(1, 0, 'optimization/*');
-  }
-  return [...new Set(options)];
-}
-
-function channelMatchesFilter(name, filter) {
-  if (filter === 'all') return true;
-  if (filter.endsWith('/*')) return name === filter.slice(0, -2) || name.startsWith(filter.slice(0, -1));
-  return name === filter;
-}
-
-function updateBoardChannelOptions(channels) {
-  const select = $('board-channel-filter');
-  const selected = state.boardChannel;
-  const options = channelFilterOptions(channels);
+function updateBoardProjectOptions(projects) {
+  const select = $('board-project-filter');
+  const selected = state.boardProject;
+  const options = ['all', ...new Set(projects.map(project => project.id).filter(Boolean))];
   select.replaceChildren();
   for (const value of options) {
     const option = el('option', null, value === 'all' ? 'Все' : value);
@@ -299,7 +296,7 @@ function updateBoardChannelOptions(channels) {
     select.append(option);
   }
   select.value = options.includes(selected) ? selected : 'all';
-  state.boardChannel = select.value;
+  state.boardProject = select.value;
 }
 
 function openBoardTask(task) {
@@ -347,37 +344,50 @@ function boardTaskCard(task) {
 }
 
 function renderBoardExplorer(snap) {
-  const explorer = snap.boardExplorer ?? { channels: [] };
-  const channels = Array.isArray(explorer.channels) ? explorer.channels : [];
-  updateBoardChannelOptions(channels);
+  const projects = Array.isArray(snap.boardExplorer?.projects) ? snap.boardExplorer.projects : [];
+  updateBoardProjectOptions(projects);
   for (const button of document.querySelectorAll('#board-state-filter .state-pill')) {
-    button.classList.toggle('active', button.dataset.state === state.boardState);
+    button.classList.toggle('active', button.dataset.state === state.boardLane);
   }
   const box = $('board-explorer');
   box.replaceChildren();
   const query = state.boardSearch.trim().toLowerCase();
-  let shown = 0;
-  for (const channel of channels) {
-    if (!channelMatchesFilter(channel.name, state.boardChannel)) continue;
-    const tasks = (channel.tasks ?? []).filter(task =>
-      (state.boardState === 'all' || task.state === state.boardState) && boardTaskMatches(task, query));
-    if (!tasks.length) continue;
-    shown += tasks.length;
-    const section = el('section', 'channel-section');
-    const head = el('div', 'channel-head');
-    head.append(el('span', 'channel-name', channel.name));
-    const counts = el('span', 'channel-counts');
-    for (const stateName of ['ready', 'claimed', 'waiting', 'blocked', 'completed']) {
-      counts.append(pill(`${stateName} ${channel.counts?.[stateName] ?? 0}`, statusClass(stateName)));
-    }
-    head.append(counts);
+  const selectedLanes = BOARD_LANES.filter(([lane]) => state.boardLane === 'all' || state.boardLane === lane);
+  let sections = 0;
+  for (const project of projects) {
+    if (state.boardProject !== 'all' && project.id !== state.boardProject) continue;
+    const visibleLanes = selectedLanes.map(([lane, label]) => [
+      lane,
+      label,
+      (Array.isArray(project.lanes?.[lane]) ? project.lanes[lane] : [])
+        .filter(task => boardTaskMatches(task, query)),
+    ]);
+    if ((query || state.boardLane !== 'all') && !visibleLanes.some(([, , tasks]) => tasks.length)) continue;
+    sections += 1;
+    const section = el('section', 'project-section');
+    const head = el('div', 'project-head');
+    head.append(el('span', 'project-name', project.id));
     section.append(head);
-    const listNode = el('div', 'channel-tasks');
-    for (const task of tasks) listNode.append(boardTaskCard(task));
-    section.append(listNode);
+    const laneGrid = el('div', 'board-lanes');
+    for (const [lane, label, tasks] of visibleLanes) {
+      const laneNode = el('section', 'board-lane');
+      const laneHead = el('div', 'board-lane-head');
+      laneHead.append(el('span', 'board-lane-label', label));
+      laneHead.append(pill(String(tasks.length), statusClass(lane)));
+      laneNode.append(laneHead);
+      if (tasks.length) {
+        const listNode = el('div', 'board-lane-tasks');
+        for (const task of tasks) listNode.append(boardTaskCard(task));
+        laneNode.append(listNode);
+      } else {
+        laneNode.append(el('div', 'empty lane-empty', 'No tasks'));
+      }
+      laneGrid.append(laneNode);
+    }
+    section.append(laneGrid);
     box.append(section);
   }
-  if (!shown) box.append(el('div', 'empty', 'По фильтру задач нет'));
+  if (!sections) box.append(el('div', 'empty', 'По фильтру задач нет'));
 }
 
 function chip(id, text, cls) {
@@ -1095,7 +1105,55 @@ function setTab(tab) {
   $('projects-footer').classList.toggle('hidden', tab !== 'ops');
 }
 
+let inspectGeneration = 0;
+
+function closeInspect() {
+  inspectGeneration += 1;
+  $('inspect').classList.add('hidden');
+}
+
+function detailValueEmpty(value) {
+  if (value == null) return true;
+  if (Array.isArray(value)) return value.length === 0 || value.every(detailValueEmpty);
+  if (typeof value === 'object') {
+    const entries = Object.entries(value);
+    return entries.length === 0 || entries.every(([, child]) => detailValueEmpty(child));
+  }
+  return false;
+}
+
+function pushDetailLines(lines, value, key, depth = 0) {
+  if (detailValueEmpty(value)) return;
+  const pad = '  '.repeat(depth);
+  if (Array.isArray(value)) {
+    lines.push(`${pad}${key}:`);
+    value.forEach((item, index) => pushDetailLines(lines, item, String(index + 1), depth + 1));
+    return;
+  }
+  if (typeof value === 'object') {
+    lines.push(`${pad}${key}:`);
+    for (const [childKey, child] of Object.entries(value)) {
+      pushDetailLines(lines, child, childKey, depth + 1);
+    }
+    return;
+  }
+  const text = String(value);
+  if (text.includes('\n')) {
+    lines.push(`${pad}${key}:`);
+    for (const line of text.split('\n')) lines.push(`${pad}  ${line}`);
+  } else {
+    lines.push(`${pad}${key}: ${text}`);
+  }
+}
+
+function formatDetailLines(details) {
+  const lines = [];
+  for (const [key, value] of Object.entries(details ?? {})) pushDetailLines(lines, value, key);
+  return lines;
+}
+
 async function openInspect(taskId) {
+  const generation = ++inspectGeneration;
   const panel = $('inspect');
   panel.classList.remove('hidden');
   $('inspect-title').textContent = `inspect #${taskId}`;
@@ -1103,16 +1161,61 @@ async function openInspect(taskId) {
   body.textContent = 'загрузка…';
   try {
     const res = await fetch(`/api/inspect/${encodeURIComponent(taskId)}`);
+    if (generation !== inspectGeneration) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (generation !== inspectGeneration) return;
     body.textContent = data.text || '(пусто)';
     if (data.artifacts?.length) {
       body.textContent += `\n\nartifacts:\n${data.artifacts.join('\n')}`;
     }
   } catch (error) {
-    body.textContent = `ошибка: ${error.message}`;
+    if (generation === inspectGeneration) body.textContent = `ошибка: ${error.message}`;
   }
 }
 
+async function openStageEvidence(tree, kind) {
+  const generation = ++inspectGeneration;
+  const panel = $('inspect');
+  panel.classList.remove('hidden');
+  const label = stageTitle(kind);
+  $('inspect-title').textContent = `${label} · #${tree?.taskId ?? '—'}`;
+  const body = $('inspect-body');
+  body.textContent = 'loading attempt evidence…';
+  try {
+    const [res, stageModule] = await Promise.all([
+      fetch(`/api/attempt-artifacts/${encodeURIComponent(tree?.taskId ?? '')}`, { redirect: 'error' }),
+      import('./stage-details.mjs'),
+    ]);
+    if (generation !== inspectGeneration) return;
+    if (res.status === 404) {
+      body.textContent = 'No attempt evidence';
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const artifacts = await res.json();
+    if (generation !== inspectGeneration) return;
+    if (String(artifacts?.taskId) !== String(tree?.taskId) ||
+        (tree?.slot?.attemptId && tree.slot.attemptId !== artifacts?.attemptId)) {
+      body.textContent = 'Attempt evidence does not match this task or attempt';
+      return;
+    }
+    const block = stageModule.buildStageDetailBlocks(artifacts).find(entry => entry.kind === kind);
+    if (!block) {
+      body.textContent = 'No detail block for this stage';
+      return;
+    }
+    const lines = [`${block.label}: ${block.summary}`];
+    if (artifacts.sha) lines.push(`candidate SHA: ${artifacts.sha}`);
+    if (artifacts.attemptId) lines.push(`attempt ID: ${artifacts.attemptId}`);
+    if (artifacts.evidenceGap) lines.push(`evidenceGap: ${artifacts.evidenceGap}`);
+    const details = formatDetailLines(block.details);
+    lines.push('', ...(details.length ? details : ['details: —']));
+    body.textContent = lines.join('\n');
+  } catch (error) {
+    if (generation === inspectGeneration) body.textContent = `error: ${error.message}`;
+  }
+}
 function render(snap) {
   state.snapshot = snap;
   renderStatus(snap);
@@ -1210,10 +1313,10 @@ function startDashboard() {
     state.driftOpen = !state.driftOpen;
     if (state.snapshot) renderDriftPanel(state.snapshot);
   });
-  $('inspect-close').addEventListener('click', () => $('inspect').classList.add('hidden'));
+  $('inspect-close').addEventListener('click', closeInspect);
   $('board-task-close').addEventListener('click', () => $('board-task-drawer').classList.add('hidden'));
-  $('board-channel-filter').addEventListener('change', ev => {
-    state.boardChannel = ev.target.value;
+  $('board-project-filter').addEventListener('change', ev => {
+    state.boardProject = ev.target.value;
     if (state.snapshot) renderBoardExplorer(state.snapshot);
   });
   $('board-search').addEventListener('input', ev => {
@@ -1222,7 +1325,7 @@ function startDashboard() {
   });
   for (const button of document.querySelectorAll('#board-state-filter .state-pill')) {
     button.addEventListener('click', () => {
-      state.boardState = button.dataset.state;
+      state.boardLane = button.dataset.state;
       if (state.snapshot) renderBoardExplorer(state.snapshot);
     });
   }
@@ -1233,7 +1336,7 @@ function startDashboard() {
 
   document.addEventListener('keydown', ev => {
     if (ev.key === 'Escape') {
-      $('inspect').classList.add('hidden');
+      closeInspect();
       $('board-task-drawer').classList.add('hidden');
     }
   });

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdtemp, mkdir, rm, rmdir, writeFile, readFile, readdir, utimes } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, rm, writeFile, readFile, readdir, utimes } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { get, request } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -1180,8 +1180,9 @@ test('createBoardObserver: GET only + observer headers', async () => {
   }
 });
 
-test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-only', async () => {
+test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-only', async t => {
   const root = await mkdtemp(join(tmpdir(), 'cr-v5-artifacts-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const enrolled = join(root, 'enrolled');
   const stray = join(root, 'daemon-state-stray');
   const sha = 'a'.repeat(40);
@@ -1192,7 +1193,8 @@ test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-
     await mkdir(stray, { recursive: true });
     const wal = taskId => ({ taskId, attemptId: 'a', epoch: 1, sha, token: 'MASK_THIS_VALUE' });
     await writeFile(join(enrolled, 'attempt.json'), JSON.stringify(wal('42')));
-    await writeFile(join(enrolled, `checks-42-${sha}-1.log`), 'MASK_THIS_VALUE\nvisible check\n# fail 1\n');
+    await writeFile(join(enrolled, `checks-42-${sha}-1.log`),
+      'MASK_THIS_VALUE\nvisible check\n# fail 1\n');
     await writeFile(join(stray, 'attempt.json'), JSON.stringify(wal('43')));
 
     await withServer({ stateDirs: [enrolled] }, async (server, base) => {
@@ -1203,6 +1205,9 @@ test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-
       const data = JSON.parse(res.body);
       assert.equal(data.checks[0].status, 'fail');
       assert.match(data.checks[0].tail, /visible check/);
+      const stageModule = await httpGet(`${base}/stage-details.mjs`);
+      assert.equal(stageModule.status, 200);
+      assert.match(stageModule.headers['content-type'], /text\/javascript/);
 
       for (const id of ['0', '42%2Fextra', '42?path=x', '42/extra', '']) {
         const bad = await httpGet(`${base}/api/attempt-artifacts/${id}`);
@@ -1210,7 +1215,8 @@ test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-
       }
       const strayResult = await httpGet(`${base}/api/attempt-artifacts/43`);
       assert.equal(strayResult.status, 404);
-      const post = await httpRequest(`${base}/api/attempt-artifacts/42`, {}, 'POST');
+      const post = await httpRequest(`${base}/api/attempt-artifacts/42`,
+        {}, 'POST');
       assert.equal(post.status, 405);
       const foreign = await httpRequest(`${base}/api/attempt-artifacts/42`,
         { Origin: 'https://evil.example.com' });
@@ -1219,11 +1225,6 @@ test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-
   } finally {
     if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previousStateHome;
-    for (const file of [join(enrolled, 'attempt.json'), join(enrolled, `checks-42-${sha}-1.log`),
-      join(stray, 'attempt.json')]) {
-      await rm(file, { force: true });
-    }
-    for (const dir of [enrolled, stray, root]) await rmdir(dir).catch(() => {});
   }
 });
 
@@ -1242,10 +1243,24 @@ test('v5: project boards group hierarchical channels and snapshot keeps raw chan
     { task_id: '9', state: 'ready', channel: 'ops/custom', title: 'custom' },
   ];
   const projects = [{ repo_id: 'custom-repo', channel: 'ops' }];
-  const boards=board.buildProjectBoards(tasks,{projects});
-  const df=boards.find(p=>p.id==='darkfactory');
-  assert.deepEqual(df.counts,{running:1,needsOwner:1,ready:1,blocked:1,completed:1});
-  assert.deepEqual(Object.fromEntries(Object.entries(df.lanes).map(([k,rows])=>[k,rows.map(t=>t.id)])),{running:['1'],needsOwner:['2'],ready:['3'],blocked:['4'],completed:['5']});
+  const boards = board.buildProjectBoards(tasks, { projects });
+  const df = boards.find(project => project.id === 'darkfactory');
+  assert.deepEqual(df.counts, {
+    running: 1,
+    needsOwner: 1,
+    ready: 1,
+    blocked: 1,
+    completed: 1,
+  });
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(df.lanes).map(([lane, rows]) => [lane, rows.map(task => task.id)])),
+    {
+      running: ['1'],
+      needsOwner: ['2'],
+      ready: ['3'],
+      blocked: ['4'],
+      completed: ['5'],
+    });
 
   const projectIds = boards.map(project => project.id);
   for (const id of ['optimization', 'autoresearcher', 'ideas', 'custom-repo']) {
@@ -1257,7 +1272,6 @@ test('v5: project boards group hierarchical channels and snapshot keeps raw chan
   assert.deepEqual(snap.boardExplorer.projects, boards);
   assert.ok(snap.boardExplorer.channels.some(channel => channel.name === 'darkfactory/friction'));
 });
-
 
 // --- P1-4: sanitize artifacts ---------------------------------------------------
 
@@ -1797,7 +1811,10 @@ function loadWebApp(source, hookNames = ['renderProjects', 'renderStatus']) {
   sandbox.__capture = value => { hooks = value; };
   vm.createContext(sandbox);
   const capture = hookNames.map(name => `${JSON.stringify(name)}: ${name}`).join(', ');
-  vm.runInContext(`${source}\n;__capture({ ${capture} });`, sandbox);
+  vm.runInContext(`${source}\n;__capture({ ${capture} });`, sandbox, {
+    filename: join(MODULE_DIR, 'web', 'app.js'),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
   return { hooks, ids, sandbox };
 }
 
@@ -1965,8 +1982,81 @@ function collectByTag(node, tag, out = []) {
 
 function dispatchDom(node, type, event = {}) {
   const merged = { stopPropagation() {}, preventDefault() {}, ...event };
-  for (const fn of node?.listeners?.[type] ?? []) fn(merged);
+  let result;
+  for (const fn of node?.listeners?.[type] ?? []) result = fn(merged);
+  return result;
 }
+
+test('app.js canonical board lanes and stage evidence drawer render selected evidence safely', async () => {
+  const source = await readFile(join(MODULE_DIR, 'web', 'app.js'), 'utf8');
+  const { hooks, ids, sandbox } = loadWebApp(source, ['renderBoardExplorer', 'renderAgentTrees', 'state']);
+  const task = (id, title, state, channel) => ({ id, title, state, channel, labels: {} });
+  const project = { id: 'darkfactory', lanes: {
+    running: [task('1', 'Canonical running card', 'claimed', 'darkfactory')],
+    needsOwner: [],
+    ready: [task('2', 'Canonical ready card', 'ready', 'darkfactory/friction')],
+    blocked: [],
+    completed: [],
+  }, counts: { running: 1, needsOwner: 0, ready: 1, blocked: 0, completed: 0 } };
+  hooks.renderBoardExplorer({ boardExplorer: { projects: [project] } });
+  const boardBox = ids.get('board-explorer');
+  const sections = collectByTag(boardBox, 'section').filter(node => nodeHasClass(node, 'project-section'));
+  assert.equal(sections.length, 1);
+  const boardText = deepText(boardBox);
+  for (const label of ['Running', 'Needs Owner', 'Ready', 'Blocked', 'Done',
+    'Canonical running card', 'Canonical ready card']) {
+    assert.ok(boardText.includes(label), label);
+  }
+  assert.equal(findByClass(boardBox, 'channel-section'), null);
+  assert.equal(boardText.includes('darkfactory/friction'), false);
+
+  hooks.state.boardSearch = 'zero matching tasks';
+  hooks.renderBoardExplorer({ boardExplorer: { projects: [project] } });
+  assert.equal(findByClass(boardBox, 'project-section'), null);
+  assert.ok(deepText(boardBox).includes('По фильтру задач нет'));
+  hooks.state.boardSearch = '';
+
+  const kinds = ['l1_local', 'tamper', 'scope_fence', 'l2_critic', 'arbiter'];
+  const tree = { taskId: '42', title: 'Evidence task', status: 'running', worker: {},
+    slot: { slotId: 'slot-1', phase: 'working', attemptId: 'a' },
+    stages: kinds.map(kind => ({ kind, status: 'pass' })) };
+  hooks.renderAgentTrees({ activeTrees: [tree] });
+  const buttons = collectByTag(ids.get('agent-trees'), 'button')
+    .filter(button => kinds.some(kind => deepText(button).includes({ l1_local: 'L1 Docker', tamper: 'Tamper',
+      scope_fence: 'Scope Fence', l2_critic: 'L2 Critic', arbiter: 'Arbiter' }[kind])));
+  assert.equal(buttons.length, 5);
+  assert.ok(buttons.every(button => button.type === 'button'));
+  const scopeButton = buttons.find(button => deepText(button).includes('Scope Fence'));
+  assert.ok(scopeButton);
+
+  const artifact = { taskId: '42', attemptId: 'a',
+    scope_fence: { ok: false, reason: 'literal <tag>' },
+    reviews: [{ role: 'arbiter', verdict: 'DIFFERENT_RULING' }] };
+  const fetched = [];
+  sandbox.fetch = async (url, options) => {
+    fetched.push({ url, options });
+    return { ok: true, status: 200, json: async () => artifact };
+  };
+  let stopped = false;
+  await dispatchDom(scopeButton, 'click', { stopPropagation() { stopped = true; } });
+  assert.equal(stopped, true);
+  assert.deepEqual(fetched.map(call => call.url), ['/api/attempt-artifacts/42']);
+  assert.equal(fetched[0].options.redirect, 'error');
+  const body = ids.get('inspect-body').textContent;
+  assert.ok(body.includes('literal <tag>'));
+  assert.equal(body.includes('DIFFERENT_RULING'), false);
+  assert.ok(body.includes('Scope Fence: fail'));
+  assert.ok(body.includes('attempt ID: a'));
+
+  artifact.attemptId = 'stale-attempt';
+  await dispatchDom(scopeButton, 'click');
+  assert.ok(ids.get('inspect-body').textContent.includes('does not match this task or attempt'));
+
+  artifact.attemptId = 'a';
+  sandbox.fetch = async () => ({ ok: false, status: 500, json: async () => ({}) });
+  await dispatchDom(scopeButton, 'click');
+  assert.ok(ids.get('inspect-body').textContent.includes('HTTP 500'));
+});
 
 test('app.js renderFinops: spend dynamics summary and dead-load banner render without fragile data', async () => {
   const source = await readFile(join(MODULE_DIR, 'web', 'app.js'), 'utf8');
