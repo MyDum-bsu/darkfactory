@@ -44,19 +44,22 @@ function agyStreamWithUsage(cwd, usage, { reads = ['diff.patch', 'candidate/sum.
   ].map(x => JSON.stringify(x)).join('\n');
 }
 
+const noResourceMetrics = { cacheHitPct: null, sidekickSharePct: null, peakRamMiB: null,
+  ciMinutes: null, quotaDeltaPct: null };
+
 test('normalizeUsage: agy/openai/camelCase/pi формы, ноль валиден, мусор — null', () => {
   assert.deepEqual(normalizeUsage({ input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 2 }),
-    { input: 10, output: 3, cached: 2 });
+    { input: 10, output: 3, cached: 2, ...noResourceMetrics });
   assert.deepEqual(normalizeUsage({ prompt_tokens: 7, completion_tokens: 5, cached_tokens: 1 }),
-    { input: 7, output: 5, cached: 1 });
+    { input: 7, output: 5, cached: 1, ...noResourceMetrics });
   assert.deepEqual(normalizeUsage({ inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }),
-    { input: 1, output: 2, cached: 0 });
+    { input: 1, output: 2, cached: 0, ...noResourceMetrics });
   // pi-форма: плоское cacheRead и вложенный prompt_tokens_details.
   assert.deepEqual(normalizeUsage({ input: 11, output: 4, cacheRead: 6 }),
-    { input: 11, output: 4, cached: 6 });
+    { input: 11, output: 4, cached: 6, ...noResourceMetrics });
   assert.deepEqual(normalizeUsage({ prompt_tokens: 9, completion_tokens: 2,
-    prompt_tokens_details: { cached_tokens: 7 } }), { input: 9, output: 2, cached: 7 });
-  assert.deepEqual(normalizeUsage({ input_tokens: 0 }), { input: 0, output: null, cached: null });
+    prompt_tokens_details: { cached_tokens: 7 } }), { input: 9, output: 2, cached: 7, ...noResourceMetrics });
+  assert.deepEqual(normalizeUsage({ input_tokens: 0 }), { input: 0, output: null, cached: null, ...noResourceMetrics });
   assert.equal(normalizeUsage(null), null);
   assert.equal(normalizeUsage('42'), null);
   assert.equal(normalizeUsage({ foo: 'bar' }), null);
@@ -64,12 +67,33 @@ test('normalizeUsage: agy/openai/camelCase/pi формы, ноль валиде�
   assert.equal(normalizeUsage({ input_tokens: Number.POSITIVE_INFINITY }), null);
 });
 
+test('resource measurements: normalization is strict and idempotent, including metric-only usage', () => {
+  for (const key of Object.keys(noResourceMetrics)) {
+    for (const value of [undefined, null, false, '', '3', [], {}, NaN, -Infinity, Infinity, -1, 0, 0.25, 100, 101]) {
+      const expected = typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+      const usage = normalizeUsage({ input: 0, [key]: value });
+      assert.deepEqual(usage, { input: 0, output: null, cached: null, ...noResourceMetrics, [key]: expected });
+      assert.deepEqual(normalizeUsage(usage), usage);
+      if (expected === null) assert.equal(normalizeUsage({ [key]: value }), null);
+      else assert.equal(normalizeUsage({ [key]: value })?.[key], expected);
+    }
+  }
+});
+
+test('resource measurements: the recorder retains role diagnostics across rounds', () => {
+  const recorder = createTelemetryRecorder();
+  recorder.recordUsage('worker', { input: 20, peakRamMiB: 90, ciMinutes: 0.5, quotaDeltaPct: 1 });
+  recorder.recordUsage('worker', { peakRamMiB: 12, ciMinutes: 2, quotaDeltaPct: 0.5, sidekickSharePct: 0 });
+  assert.deepEqual(recorder.summary().tokens.worker, { input: 20, output: null, cached: null,
+    peakRamMiB: 90, ciMinutes: 2.5, quotaDeltaPct: 1.5, sidekickSharePct: 0 });
+});
+
 test('threadUsage: защита от неизвестных форм снимков bb/pi', () => {
   assert.deepEqual(threadUsage({ thread: { usage: { input_tokens: 5, output_tokens: 2 } } }),
-    { input: 5, output: 2, cached: null });
+    { input: 5, output: 2, cached: null, ...noResourceMetrics });
   assert.deepEqual(threadUsage({ event: { usage: { prompt_tokens: 3, completion_tokens: 1 } } }),
-    { input: 3, output: 1, cached: null });
-  assert.deepEqual(threadUsage({ usage: { input_tokens: 9 } }), { input: 9, output: null, cached: null });
+    { input: 3, output: 1, cached: null, ...noResourceMetrics });
+  assert.deepEqual(threadUsage({ usage: { input_tokens: 9 } }), { input: 9, output: null, cached: null, ...noResourceMetrics });
   assert.equal(threadUsage({ thread: { status: 'idle' } }), null);
   assert.equal(threadUsage(null), null);
 });

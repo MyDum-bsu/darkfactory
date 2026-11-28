@@ -2493,6 +2493,79 @@ function controlRoomTelemetryRecord(taskId, attemptId = `att-${taskId}`) {
   };
 }
 
+test('resource attribution: distinct attempts, canonical projects and rolling windows use measured values only', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-resource-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let now = Date.parse('2026-11-28T12:00:00Z');
+  const day = 86400000;
+  const row = (id, attempt, age, fields) => ({ ...controlRoomTelemetryRecord(id, attempt),
+    ended_at: new Date(now - age).toISOString(), repo_id: 'aro-discovery', ...fields });
+  const recent = row('41', 'b', day, { cost_usd: 1, tokens: {
+    worker: { input: 80, output: 7, cached: 20, peakRamMiB: 250, ciMinutes: 2 },
+    critic: { input: 20, output: 3, cached: 10, peakRamMiB: 100, ciMinutes: 0.5 } },
+    costs: { worker: 0.6, critic: 0.4 } });
+  const earlier = row('41', 'a', 4 * day, { repo_id: 'autoresearcher', outcome: 'hold',
+    tokens: { worker: { input: 50, output: 10, cached: 0, peakRamMiB: 260 } }, costs: { worker: 0 } });
+  const old = row('42', 'c', 8 * day, { tokens: { worker: { cacheHitPct: 70 } }, rounds: null });
+  const empty = row('43', 'd', 0, { phases_ms: {}, started_at: null, repo_id: 'other', open: true });
+  await writeFile(join(dir, 'telemetry.jsonl'), [earlier, recent, recent, old, empty].map(r => JSON.stringify(r)).join('\n'));
+  const read = createTelemetryProvider({ telemetryDir: dir, now: () => now });
+  const { taskUsage, projectUsage } = await read();
+  assert.ok(taskUsage && projectUsage, 'provider exposes both attribution indexes');
+  const task = taskUsage['41'];
+  assert.deepEqual([task.repoId, task.attempts, task.tokens, task.cachedTokens, task.cacheHitPct,
+    task.usd, task.elapsedMs, task.peakRamMiB], ['autoresearcher', 2, 170, 30, 20, 1, 2000, 260]);
+  assert.deepEqual([task.roles.worker.tokens, task.roles.worker.usd, task.roles.critic.tokens,
+    task.roles.arbiter.usd], [147, 0.6, 23, null]);
+  assert.equal(taskUsage['42'].cacheHitPct, 70);
+  const unknown = taskUsage['43'];
+  for (const key of ['tokens', 'cachedTokens', 'cacheHitPct', 'usd', 'elapsedMs', 'peakRamMiB']) assert.equal(unknown[key], null, key);
+  assert.equal(projectUsage['aro-discovery'], undefined);
+  const p = projectUsage.autoresearcher;
+  assert.deepEqual(p['24h'], { tasks: 1, firstPassRate: 1, tokens: 110, usd: 1, elapsedMs: 1000, ciMinutes: 2.5 });
+  assert.deepEqual(p['7d'], { tasks: 1, firstPassRate: 0.5, tokens: 170, usd: 1, elapsedMs: 2000, ciMinutes: 2.5 });
+  assert.deepEqual(p.all, { ...p['7d'], tasks: 2, elapsedMs: 3000 });
+  assert.deepEqual(projectUsage.other.all, { tasks: 1, firstPassRate: null, tokens: null, usd: null, elapsedMs: null, ciMinutes: null });
+  now += 1;
+  assert.deepEqual((await read()).projectUsage.autoresearcher['24h'],
+    { tasks: 0, firstPassRate: null, tokens: null, usd: null, elapsedMs: null, ciMinutes: null });
+});
+
+test('resource attribution uses all observed attempts, not just the public 128-row tail', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-resource-tail-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rows = Array.from({ length: 130 }, (_, i) => ({ ...controlRoomTelemetryRecord(String(i)),
+    repo_id: 'repo', tokens: { worker: { input: 0, ciMinutes: 0 } }, cost_usd: 0 }));
+  await writeFile(join(dir, 'telemetry.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+  const result = await createTelemetryProvider({ telemetryDir: dir })();
+  assert.equal(result.attempts.length, 128);
+  assert.equal(result.projectUsage?.repo?.all.tasks, 130);
+  assert.equal(result.taskUsage['0'].tokens, 0);
+  assert.equal(result.taskUsage['0'].usd, 0);
+  assert.equal(result.projectUsage.repo.all.ciMinutes, 0);
+});
+
+test('FinOps CI usage is nullable and does not charge Cloud Build minutes or Jules tasks as EUR', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-ci-usage-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml'), workerUsagePath = join(dir, 'usage.json');
+  await writeFile(budgetPath, 'currency: EUR\n');
+  const read = createFinopsProvider({ budgetPath, workerUsagePath, now: new Date('2026-11-28T12:00:00Z') });
+  const absent = { cloudBuildMinutesToday: null, cloudBuildFreeCapMin: 120, julesTasksToday: null };
+  assert.deepEqual((await read()).spendDynamics.ciUsage, absent);
+  for (const [minutes, tasks] of [[0, 0], [120, 4], [24.5, 1]]) {
+    await writeFile(workerUsagePath, JSON.stringify({ vertexAi: { costMonthEur: 3 },
+      ciUsage: { cloudBuildMinutesToday: minutes, julesTasksToday: tasks } }));
+    const result = await read();
+    assert.deepEqual(result.spendDynamics.ciUsage, { ...absent, cloudBuildMinutesToday: minutes, julesTasksToday: tasks });
+    assert.equal(result.totals.spentMonthCostEur, 3);
+    assert.equal(result.totals.spentTodayCostEur, 0);
+  }
+  await writeFile(workerUsagePath, JSON.stringify({ updatedAt: '2026-11-27T12:00:00Z',
+    cloudBuildMinutesToday: 10, julesTasksToday: 3 }));
+  assert.deepEqual((await read()).spendDynamics.ciUsage, absent);
+});
+
 test('aggregator telemetry: aggregates worker and telemetry journals but ignores notes', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cr-telemetry-names-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

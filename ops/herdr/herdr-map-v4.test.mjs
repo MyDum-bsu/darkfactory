@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mkdir, mkdtemp, stat, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, stat, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
@@ -220,4 +220,55 @@ test('bounded dynamics history retains missing observations and samples token ra
   let h=[]; for(let i=0;i<125;i++) h=appendSample(h,{at:i*60000,tokens:i*7,cloudEur:null});
   assert.equal(h.length,120);assert.equal(h.at(-1).tokensPerMinute,7);assert.equal(h.at(-1).cloudEur,null);
   assert.equal(appendSample(h,h.at(-1)).length,120);assert.equal(sparkline([null,0,4]),'·▁█');
+});
+
+test('monitor exposes provider task/project indexes and every fleet host without replacing local usage', async () => {
+  const sample = createMonitor({ stateHome: null, stateDirs: [] });
+  const taskUsage = { '42': { repoId: 'repo', attempts: 1, tokens: 5, usd: null } };
+  const projectUsage = { repo: { all: { tasks: 1, tokens: 5, usd: null } } };
+  const fleetTelemetry = { hosts: [{ host: 'build-a', memPct: 25 }, { host: 'build-b', memPct: 75 }],
+    anomalies: [], summary: { hostCount: 2 } };
+  const data = await sample({ telemetry: { taskUsage, projectUsage, attempts: [
+    { taskId: '42', repoId: 'repo', tokens: { worker: { input: 5 } } }] }, fleetTelemetry });
+  assert.deepEqual(data.taskUsage, taskUsage);
+  assert.deepEqual(data.projectUsage, projectUsage);
+  assert.deepEqual(data.fleetTelemetry, fleetTelemetry);
+  assert.deepEqual(data.usage.total, { tokens: 5, usd: null });
+});
+
+test('monitor history is private, atomically replaced, bounded and reloadable across restarts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-history-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const historyPath = join(dir, 'history.json');
+  const options = { stateHome: null, stateDirs: [], historyPath };
+  await writeFile(historyPath, '{interrupted', { mode: 0o600 });
+  const old = await stat(historyPath);
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const first = await createMonitor(options)({ finops: { spentMonthCostEur: 2 } });
+  assert.equal(first.history.length, 1);
+  const saved = await stat(historyPath);
+  assert.notEqual(saved.ino, old.ino);
+  assert.equal(saved.mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(historyPath, 'utf8')), first.history);
+  const seed = Array.from({ length: 124 }, (_, at) => ({ ...first.history[0], at: at * 1000 }));
+  await writeFile(historyPath, JSON.stringify(seed));
+  now = 123000 + 3600000;
+  const second = await createMonitor(options)({ finops: { spentMonthCostEur: 3 } });
+  assert.equal(second.history.length, 120);
+  assert.equal(second.history[0].at, 5000);
+  assert.equal(second.history.at(-1).cloudEurPerHour, 1);
+  assert.equal(second.history.at(-1).tokensPerMinute, null);
+  assert.deepEqual(JSON.parse(await readFile(historyPath, 'utf8')), second.history);
+});
+
+test('monitor refuses a symlink history destination without modifying its target', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-history-link-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const target = join(dir, 'unrelated'), historyPath = join(dir, 'history.json');
+  await writeFile(target, 'private');
+  await symlink(target, historyPath);
+  await assert.rejects(createMonitor({ stateHome: null, stateDirs: [], historyPath })(),
+    { code: 'unsafe_history_path' });
+  assert.equal(await readFile(target, 'utf8'), 'private');
 });
