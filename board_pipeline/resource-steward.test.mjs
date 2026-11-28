@@ -60,6 +60,34 @@ test('ram threshold: exactly 1.5 GiB is fine, a byte less is low', () => {
   assert.equal(evaluateRam(0n), true);
 });
 
+test('custom RAM floor uses the strict byte boundary throughout a steward tick', async () => {
+  const flags = parseArgv(['--ram-min-gib', '0.5']);
+  assert.equal(flags.ramMinGiB, 0.5);
+  for (const [bytes, low] of [[GiB / 2n - 1n, true], [GiB / 2n, false], [953n << 20n, false]]) {
+    const events = [], calls = [];
+    const journal = Object.assign(async e => events.push(e), { close: async () => {} });
+    const result = await runSteward({ ramMinGiB: flags.ramMinGiB, journalPath: '/unused', journalFactory: async () => journal,
+      mounts: ['/'], statfsImpl: async () => 9n * GiB, memInfoImpl: async () => bytes, runtime: 'hc',
+      execHc: async args => { calls.push(args); return { code: 0, stdout: '{"terminals":[]}' }; } });
+    assert.equal(result.ram.low, low);
+    assert.deepEqual(events.filter(e => e.event === 'ram_low').map(e => e.thresholdGiB), low ? [0.5] : []);
+    assert.deepEqual(calls, low ? [['ls', '--json']] : []);
+  }
+});
+test('RAM floor is a positive finite number and invalid configuration precedes side effects', async () => {
+  for (const v of [0, -1, NaN, Infinity, -Infinity, null, '0.5']) {
+    await assert.rejects(runSteward({ ramMinGiB: v, journalPath: '/unused', journalFactory: assert.fail }), /ram_min_gib_invalid/);
+  }
+  for (const v of ['', '0', '-1', 'NaN', 'Infinity', '0.5x']) assert.throws(() => parseArgv(['--ram-min-gib', v]), /ram_min_gib_invalid/);
+  assert.throws(() => parseArgv(['--ram-min-gib']), /missing value/);
+});
+test('RAM floor comparison remains exact for small fractions and large finite thresholds', () => {
+  for (const threshold of [Number.MIN_VALUE, 1.25 / 2 ** 30, 0.1875, 1.5, 16, Number.MAX_VALUE]) {
+    const floor = BigInt(Math.trunc(threshold)) * GiB + BigInt(Math.ceil((threshold % 1) * Number(GiB)));
+    for (const bytes of [0n, floor - 1n, floor, floor + 1n]) assert.equal(evaluateRam(bytes, threshold), bytes < floor);
+  }
+});
+
 test('threshold checks fail closed on unusable data', () => {
   assert.throws(() => evaluateDisk(5), /bigint/);
   assert.throws(() => evaluateDisk(-1n), /bigint/);

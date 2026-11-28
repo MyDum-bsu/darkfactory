@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,4 +77,30 @@ test('no observations means unknown, not 0% success or free infrastructure', () 
   assert.equal(empty.finops.burnEur, null);
   assert.deepEqual(empty.proposals, []);
   assert.throws(() => weeklyAudit({ now: 'not a date' }));
+});
+
+test('Sunday CLI includes the saved radar report as data without invoking tools', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-audit-radar-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'radar.json'), telemetry = join(dir, 'telemetry.jsonl');
+  writeFileSync(telemetry, '');
+  const radar = { schema: 'df-release-radar.v1', dryRun: true, components: [
+    { name: 'pi', installed: '1.0.0', latest: '1.1.0', status: 'update_available', source: 'local_snapshot', jump: 'minor', features: { added: ['one'], removed: [], highlights: [] }, recommendation: 'Review one.' },
+    { name: 'devin', installed: null, latest: null, status: 'unknown', recommendation: 'No measurement.' },
+    { name: 'hex', status: 'checked', model: 'gigaam_v4', available: false, recommendation: 'Recheck later.' },
+  ] };
+  const run = () => spawnSync(process.execPath, [join(import.meta.dirname, 'df-weekly-audit.mjs'), '--now', now,
+    '--telemetry', telemetry, '--release-radar', file], { encoding: 'utf8', env: { PATH: '', HOME: dir } });
+  writeFileSync(file, JSON.stringify(radar));
+  const good = run();
+  assert.equal(good.status, 0, good.stderr);
+  assert.deepEqual(JSON.parse(good.stdout).releaseRadar, radar);
+  for (const bad of ['{', 'null', JSON.stringify({ ...radar, schema: 'v0' }), JSON.stringify({ ...radar, components: {} }),
+    JSON.stringify({ ...radar, components: [{ name: 'pi', status: 'invalid' }] }),
+    JSON.stringify({ ...radar, components: [{ ...radar.components[0], latest: 42 }] })]) {
+    writeFileSync(file, bad);
+    const res = run();
+    assert.notEqual(res.status, 0); assert.equal(res.stdout, '');
+  }
+  assert.equal(Object.hasOwn(weeklyAudit({ now }), 'releaseRadar'), false);
 });

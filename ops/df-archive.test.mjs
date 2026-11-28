@@ -98,3 +98,25 @@ test('import-db rejects directories, symlinks and aliases of its writable destin
   }
   assert.deepEqual(await readFile(source), before);
 });
+
+test('embed filters before batching, drains eligible rows only, and leaves other roles pending', async t => {
+  const { dir, db, run } = await fixture(t);
+  const file = join(dir, 'roles.jsonl'), roles = ['tool', 'user', 'system', 'assistant', 'tool'];
+  const messages = roles.map((role, i) => ({ role, content: `${role}-${i}` }));
+  await writeFile(file, messages.map(message => JSON.stringify({ type: 'message', message })).join('\n'));
+  await run('ingest', '--file', file, '--harness', 'omp', '--host', 'test');
+  const seen = [];
+  const embed = (...args) => runArchiveCli(['embed', '--model', 'offline', ...args], { defaultDbPath: db,
+    embedder: async texts => { seen.push(...texts); return texts.map(() => [3, 4]); } });
+  for (const [embedded, remaining] of [[1, 1], [1, 0], [0, 0]]) {
+    assert.deepEqual(await embed('--roles', 'user,assistant', '--batch', '1'), { embedded, remaining, model: 'offline' });
+  }
+  assert.deepEqual(seen, ['user-1', 'assistant-3']);
+  assert.deepEqual(await embed(), { embedded: 3, remaining: 0, model: 'offline' });
+  assert.deepEqual(seen.slice(2), ['tool-0', 'system-2', 'tool-4']);
+});
+test('embed rejects unknown or empty CSV roles even when best-effort is unconfigured', async () => {
+  for (const csv of ['user,agent', 'assistant,', 'all', 'tool,,user']) {
+    await assert.rejects(runArchiveCli(['embed', '--db', ':memory:', '--roles', csv, '--best-effort'], { embedder: null }), /invalid.*role|roles must/i);
+  }
+});
