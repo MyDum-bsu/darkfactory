@@ -1,0 +1,20 @@
+# Render @NODE@, @REPO@, @ARCHIVE@, @OWNER_SESSION@, @BOARD_TASKS@ and @EXTRA_ARGS@ before use.
+# @OWNER_SESSION@ is one pinned human session ID; repeat --owner-session manually if several are required.
+# @EXTRA_ARGS@ is normally empty; use only reviewed extra CLI arguments.
+[Unit]
+Description=Build the private Darkfactory morning dream report
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+StateDirectory=darkfactory-dream
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+IOSchedulingClass=idle
+ExecStartPre=/usr/bin/truncate -s 0 %S/darkfactory-dream/morning.pending
+ExecStart=@NODE@ @REPO@/ops/df-dream.mjs --archive "@ARCHIVE@" --state-dir %S/darkfactory-dream --owner-session "@OWNER_SESSION@" --board-tasks "@BOARD_TASKS@" @EXTRA_ARGS@
+ExecStartPost=/usr/bin/mv -fT %S/darkfactory-dream/morning.pending %S/darkfactory-dream/morning.json
+StandardOutput=file:%S/darkfactory-dream/morning.pending
+StandardError=journal

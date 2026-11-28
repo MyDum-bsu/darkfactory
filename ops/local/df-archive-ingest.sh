@@ -40,13 +40,17 @@ scan pi "${DF_ARCHIVE_PI_DIRS-$HOME/.pi/agent/sessions}"
 
 if ! $dry_run && [[ ${DF_ARCHIVE_SKIP_EMBED:-0} != 1 ]]; then
   # Drain pending messages (including previous runs), but bound each scheduled run.
+  role_args=()
+  if [[ -v DF_ARCHIVE_EMBED_ROLES ]]; then
+    role_args=(--roles "$DF_ARCHIVE_EMBED_ROLES")
+  fi
   max_batches=${DF_ARCHIVE_EMBED_MAX_BATCHES:-4}
   if [[ ! $max_batches =~ ^[0-9]+$ ]]; then
     echo 'Skipping embeddings: DF_ARCHIVE_EMBED_MAX_BATCHES must be a non-negative integer' >&2
     max_batches=0
   fi
   for ((batch=0; batch < 10#$max_batches; batch++)); do
-    if ! result=$(node "$repo/ops/df-archive.mjs" embed --db "$db" --best-effort --json); then
+    if ! result=$(node "$repo/ops/df-archive.mjs" embed --db "$db" --best-effort "${role_args[@]}" --json); then
       echo 'Stopping embeddings: embed command failed' >&2
       break
     fi

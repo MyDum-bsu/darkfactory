@@ -1,0 +1,19 @@
+# Render @NODE@, @REPO@, @TELEMETRY@ and @EXTRA_ARGS@ before use.
+# @EXTRA_ARGS@ may add rotated telemetry, --release-radar snapshot.json or dream inputs; leave it empty when omitted.
+[Unit]
+Description=Build the private Darkfactory weekly audit report
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+StateDirectory=darkfactory-weekly-audit
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+IOSchedulingClass=idle
+ExecStartPre=/usr/bin/truncate -s 0 %S/darkfactory-weekly-audit/weekly.pending
+ExecStart=@NODE@ @REPO@/ops/df-weekly-audit.mjs --telemetry "@TELEMETRY@" @EXTRA_ARGS@
+ExecStartPost=/usr/bin/mv -fT %S/darkfactory-weekly-audit/weekly.pending %S/darkfactory-weekly-audit/weekly.json
+StandardOutput=file:%S/darkfactory-weekly-audit/weekly.pending
+StandardError=journal

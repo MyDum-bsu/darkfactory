@@ -1,5 +1,10 @@
 repo_id: darkfactory
-stack: node22-esm
+intake_mode: managed_dispatcher
+stack:
+  - node22-esm
+  - sqlite-node
+  - docker-rootless
+  - tla-plus
 l1_profile: node
 agents_md: AGENTS.md
 taste:
@@ -28,3 +33,6 @@ domain_skills:
   ml:
     - property-testing
     - test-first
+  ops:
+    - prod-recon
+    - session-handoff

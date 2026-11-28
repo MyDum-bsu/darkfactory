@@ -1,0 +1,23 @@
+# Render @NODE@, @REPO@, @CONFIG@ and @EXTRA_ARGS@ before use.
+# @EXTRA_ARGS@ is normally empty; live pilot opt-in is never enabled by this template.
+[Unit]
+Description=Darkfactory managed dispatcher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+UMask=0077
+EnvironmentFile=%h/.config/darkfactory/dispatcher.env
+ExecStart=@NODE@ @REPO@/ops/factory-dispatch.mjs --config "@CONFIG@" @EXTRA_ARGS@
+Restart=on-failure
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=120
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

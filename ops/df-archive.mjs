@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_EMBED_BATCH,
@@ -25,7 +26,7 @@ import {
 const USAGE = `usage:
   node ops/df-archive.mjs ingest --db PATH --file TRANSCRIPT --harness agy|pi|omp|codex|claude|devin --host HOST [--cwd SESSION_CWD] [--project FALLBACK] [--session-id ID] [--title TITLE] [--include-system] [--json]
   node ops/df-archive.mjs import-db --db PATH --source SQLITE --harness devin|opencode|zcode --host HOST [--project FALLBACK] [--since ISO] [--limit N] [--include-system] [--json]
-  node ops/df-archive.mjs embed --db PATH [--batch N] [--model NAME] [--best-effort] [--json]
+  node ops/df-archive.mjs embed --db PATH [--batch N] [--model NAME] [--roles user,assistant,system,tool] [--best-effort] [--json]
   node ops/df-archive.mjs search --db PATH --query QUERY [--mode auto|fts|hybrid] [--model NAME] [--host HOST] [--project PROJECT] [--harness HARNESS] [--limit N] [--json]
   node ops/df-archive.mjs stats --db PATH [--json]`;
 
@@ -33,7 +34,7 @@ const COMMANDS = new Set(['ingest', 'import-db', 'embed', 'search', 'stats']);
 const COMMAND_OPTIONS = {
   ingest: new Set(['db', 'file', 'harness', 'host', 'project', 'cwd', 'session-id', 'title', 'include-system', 'json']),
   'import-db': new Set(['db', 'source', 'harness', 'host', 'project', 'since', 'limit', 'include-system', 'json']),
-  embed: new Set(['db', 'batch', 'model', 'best-effort', 'json']),
+  embed: new Set(['db', 'batch', 'model', 'roles', 'best-effort', 'json']),
   search: new Set(['db', 'query', 'mode', 'model', 'host', 'project', 'harness', 'limit', 'json']),
   stats: new Set(['db', 'json']),
 };
@@ -198,6 +199,50 @@ async function importDb(values, defaultDbPath) {
   } finally { archive.close(); }
 }
 
+async function embedRoles(dbPath, roles, batchSize, model, embedder) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    // The role predicate applies before LIMIT; remaining counts only eligible pending rows.
+    const pending = `FROM messages m LEFT JOIN message_embeddings e ON e.message_id = m.id
+      WHERE e.message_id IS NULL AND m.role IN (SELECT value FROM json_each(?))`;
+    const filter = JSON.stringify(roles);
+    const rows = db.prepare(`SELECT m.id, m.content ${pending} ORDER BY m.id LIMIT ?`).all(filter, batchSize);
+    if (!rows.length) return { embedded: 0, remaining: 0, model };
+    const vectors = await embedder(rows.map(r => r.content));
+    if (!Array.isArray(vectors) || vectors.length !== rows.length) throw new Error('session_archive_embedder_invalid');
+    const dims = vectors[0]?.length;
+    const put = db.prepare(`INSERT INTO message_embeddings (message_id, model, dims, vector_json, updated_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(message_id) DO NOTHING`);
+    const at = new Date().toISOString();
+    let embedded = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [i, vector] of vectors.entries()) {
+        if (!Array.isArray(vector) || !dims || dims > 4096 ||
+            vector.length !== dims || !vector.every(Number.isFinite)) {
+          throw new Error('session_archive_vector_invalid');
+        }
+        const norm = Math.hypot(...vector);
+        if (!norm || !Number.isFinite(norm)) throw new Error('session_archive_vector_invalid');
+        embedded += put.run(rows[i].id, model, dims, JSON.stringify(vector.map(x => x / norm)), at).changes;
+      }
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    return { embedded, remaining: db.prepare(`SELECT count(*) AS n ${pending}`).get(filter).n, model };
+  } finally { db.close(); }
+}
+
+function parseRoles(value) {
+  if (value === undefined) return undefined;
+  const allowed = new Set(['user', 'assistant', 'system', 'tool']);
+  const roles = value.split(',').map(role => role.trim());
+  if (roles.some(role => !allowed.has(role))) {
+    throw usageError('--roles must contain only user, assistant, system or tool');
+  }
+  return [...new Set(roles)];
+}
+
 async function embed(values, defaultDbPath, embedder) {
   const dbPath = requireDb(values, defaultDbPath, 'embed');
   const batchSize = values.batch === undefined ? DEFAULT_EMBED_BATCH : Number(values.batch);
@@ -205,6 +250,7 @@ async function embed(values, defaultDbPath, embedder) {
     throw usageError('--batch must be an integer between 1 and 128');
   }
   const model = values.model?.trim() ?? DEFAULT_EMBED_MODEL;
+  const roles = parseRoles(values.roles);
   if (embedder === undefined) embedder = configuredArchiveEmbedder(model, 'RETRIEVAL_DOCUMENT');
   if (embedder === null) {
     if (values['best-effort']) return { embedded: 0, skipped: true, reason: 'embedder_unconfigured' };
@@ -212,6 +258,7 @@ async function embed(values, defaultDbPath, embedder) {
   }
   const archive = openSessionArchive(dbPath, { embedder });
   try {
+    if (roles && dbPath !== ':memory:') return await embedRoles(dbPath, roles, batchSize, model, embedder);
     return await archive.embedPending({ batchSize, model });
   } finally {
     archive.close();

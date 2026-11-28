@@ -12,7 +12,7 @@ import { TELEMETRY_SCHEMA } from '../board_pipeline/telemetry.mjs';
 import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
 import { runExam } from './df-dream.mjs';
 
-const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--now ISO] (journal/report paths repeatable)
+const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--now ISO] (journal/report paths repeatable)
 Schedule on Sundays (e.g. 0 6 * * 0 UTC). Stdout contains private draft proposals; nothing is enqueued or applied.`;
 const DAY = 86_400_000;
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -100,6 +100,42 @@ function finances(snapshots, inWindow, since) {
     deadLoads: [...dead].sort(([a], [b]) => compare(a, b)).map(([resourceId, dates]) => ({ resourceId, days: dates.size })) };
 }
 
+function checkedRadar(report) {
+  const invalid = () => { throw new Error('release_radar_invalid: expected a df-release-radar.v1 report'); };
+  if (report?.schema !== 'df-release-radar.v1' || typeof report.dryRun !== 'boolean' || !Array.isArray(report.components)) invalid();
+  const statuses = ['unknown', 'not_installed', 'ahead', 'current', 'update_available', 'checked'];
+  const names = new Set();
+  const components = report.components.map(row => {
+    if (!text(row?.name) || names.has(row.name) || !statuses.includes(row.status)) invalid();
+    names.add(row.name);
+    const item = { name: row.name, status: row.status };
+    for (const key of ['installed', 'latest', 'recommendation', 'source', 'jump', 'note', 'model']) {
+      if (!Object.hasOwn(row, key)) continue;
+      if (!text(row[key]) && !(row[key] === null && ['installed', 'latest'].includes(key))) invalid();
+      item[key] = row[key];
+    }
+    if (['ahead', 'current', 'update_available'].includes(row.status) && (!text(item.installed) || !text(item.latest))) invalid();
+    if (Object.hasOwn(row, 'available')) {
+      if (typeof row.available !== 'boolean') invalid();
+      item.available = row.available;
+    }
+    if (row.status === 'checked' && (!text(item.model) || typeof item.available !== 'boolean')) invalid();
+    if (Object.hasOwn(row, 'features')) {
+      item.features = null;
+      if (row.features !== null) {
+        item.features = {};
+        for (const key of ['added', 'removed', 'highlights']) {
+          const entries = row.features?.[key];
+          if (!Array.isArray(entries) || !entries.every(text)) invalid();
+          item.features[key] = entries;
+        }
+      }
+    }
+    return item;
+  });
+  return { schema: report.schema, dryRun: report.dryRun, components };
+}
+
 function guard(title, evidence, acceptance) {
   return { priority: 1, kind: 'guard', card: { state: 'draft', title, evidence, acceptance } };
 }
@@ -135,7 +171,7 @@ function recurringSkillEdits(causes) {
 }
 
 export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], finops = [], skills,
-  workarounds = [], ownerEvidence = [] } = {}) {
+  workarounds = [], ownerEvidence = [], releaseRadar } = {}) {
   const end = Date.parse(now), since = end - 7 * DAY;
   if (!Number.isFinite(end)) throw new Error('Invalid audit clock');
   const inWindow = at => { const ms = Date.parse(at); return ms > since && ms <= end; };
@@ -153,7 +189,8 @@ export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], fi
   }
   for (const item of distillTaste(ownerEvidence.filter(e => inWindow(e?.at)))) proposals.push({ priority: 4, kind: 'taste_rule', ...item });
   return { window: { sinceExclusive: new Date(since).toISOString(), untilInclusive: new Date(end).toISOString() },
-    ...metrics, finops: spend, proposals };
+    ...metrics, finops: spend, proposals,
+    ...(releaseRadar === undefined ? {} : { releaseRadar: checkedRadar(releaseRadar) }) };
 }
 
 function readJournal(paths = []) {
@@ -167,7 +204,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const paths = { type: 'string', multiple: true };
     const { values: v } = parseArgs({ options: { telemetry: paths, finops: paths, dream: paths,
-      inventory: { type: 'string' }, now: { type: 'string' }, help: { type: 'boolean' } } });
+      inventory: { type: 'string' }, 'release-radar': { type: 'string' }, now: { type: 'string' }, help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
       if (!v.telemetry?.length) throw new Error(usage);
@@ -176,8 +213,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         const report = JSON.parse(readFileSync(path, 'utf8'));
         return report.rolledBack === false ? report.learned : [];
       });
+      const releaseRadar = v['release-radar'] === undefined ? undefined : JSON.parse(readFileSync(v['release-radar'], 'utf8'));
       console.log(JSON.stringify(weeklyAudit({ now: v.now, telemetry: readJournal(v.telemetry), finops: readJournal(v.finops),
-        skills: inventory.skills, workarounds: inventory.workarounds, ownerEvidence })));
+        skills: inventory.skills, workarounds: inventory.workarounds, ownerEvidence, releaseRadar })));
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

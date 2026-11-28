@@ -6,9 +6,9 @@
 // содержимое кэшей pip/npm/uv старше N дней. Worktree, .bb, проекты и
 // пользовательские файлы недостижимы
 // для удаления по построению: путь вне allowlist не классифицируется как
-// удаляемый и остаётся только в отчёте. RAM < 1.5 GiB MemAvailable → стоп
-// idle-тредов BB; активные, закреплённые, с очередью или фоновой работой и
-// собственный тред не останавливаются никогда.
+// удаляемый и остаётся только в отчёте.
+// Below the configured RAM floor, only unambiguously idle threads may stop.
+// Active, pinned, queued, interactive, background-work, and self threads never stop.
 //
 // Журнал — JSONL, каталог 0700, файл 0600 (по умолчанию вне репозитория,
 // ~/.local/state/resource-steward/journal.jsonl). --dry-run не производит ни
@@ -30,9 +30,8 @@ const DAY_MS = 86_400_000;
 
 export const DISK_TIER1_GIB = 8n; // < 8 GiB → уборка Тира 1, на уровне дискового floor демона
 export const DISK_ALARM_GIB = 2n; // < 2 GiB после Тира 1 → тревога + эскалация
-export const RAM_MIN_GIB = 1.5;   // < 1.5 GiB MemAvailable → стоп idle-тредов
-// Точная граница 1.5 GiB в байтах — сравнение в bigint, без float.
-export const RAM_MIN_BYTES = 1_610_612_736n;
+export const RAM_MIN_GIB = 1.5;
+export const RAM_MIN_BYTES = BigInt(RAM_MIN_GIB * Number(GiB));
 
 export const DEFAULT_MOUNTS = Object.freeze(['/']);
 // Allowlist прямых детей /tmp: df-* (любые записи) и pytest-of-* (только
@@ -71,11 +70,18 @@ export function evaluateDisk(availableBytes) {
   return 'ok';
 }
 
-export function evaluateRam(availableBytes) {
+function checkedRamFloor(value) {
+  if (!Number.isFinite(value) || value <= 0) throw new Error('ram_min_gib_invalid: --ram-min-gib must be a positive finite number');
+  return value;
+}
+
+export function evaluateRam(availableBytes, ramMinGiB = RAM_MIN_GIB) {
   if (typeof availableBytes !== 'bigint' || availableBytes < 0n) {
     throw new Error('available bytes must be a non-negative bigint');
   }
-  return availableBytes < RAM_MIN_BYTES;
+  // Multiplying by a power of two is exact unless it overflows; such a large GiB value is already integral.
+  const bytes = checkedRamFloor(ramMinGiB) * Number(GiB);
+  return availableBytes < (Number.isFinite(bytes) ? bytes : BigInt(ramMinGiB) * GiB);
 }
 
 export const availableGiB = bytes => Number((bytes * 10_000n) / GiB) / 10_000;
@@ -461,7 +467,10 @@ export async function runSteward(options) {
     fsImpl,
     statfsImpl = measureMount,
     memInfoImpl = readMemAvailable,
+    ramMinGiB = RAM_MIN_GIB,
   } = options;
+
+  checkedRamFloor(ramMinGiB);
 
   if (!['auto', 'bb', 'hc'].includes(runtime)) throw new Error('worker_runtime_kind_invalid');
   if (!Array.isArray(mounts) || mounts.length === 0) throw new Error('at least one mount is required');
@@ -557,15 +566,14 @@ export async function runSteward(options) {
       }
     }
 
-    // 4. RAM: < 1.5 GiB → стоп idle-тредов BB. Список тредов — read-only
-    //    измерение даже в dry-run; сам stop — эффект и в dry-run не выполняется.
+    // 4. Below the RAM floor, a dry run may list idle threads but cannot stop them.
     try {
       const ramBytes = await memInfoImpl();
       summary.ram.availableGiB = availableGiB(ramBytes);
       await journal({ event: 'ram_measurement', availableGiB: availableGiB(ramBytes) });
-      if (evaluateRam(ramBytes)) {
+      if (evaluateRam(ramBytes, ramMinGiB)) {
         summary.ram.low = true;
-        await journal({ event: 'ram_low', thresholdGiB: RAM_MIN_GIB });
+        await journal({ event: 'ram_low', thresholdGiB: ramMinGiB });
         const inspectBb = async () => {
           const listed = await execBb(['thread', 'list', '--json']);
           // runCommand не бросает исключений: ненулевой код — честная ошибка, а не пустой список.
@@ -655,8 +663,8 @@ export async function runSteward(options) {
 // --- CLI --------------------------------------------------------------------
 
 const USAGE = `usage: node resource-steward.mjs [--dry-run] [--journal <path>] [--mount <path>]...
-       [--tmp-days <n>] [--cache-days <n>] [--escalate-cmd <executable>]
-       [--no-docker] [--runtime auto|bb|hc] [--bb <path>] [--hc <path>]`;
+       [--tmp-days <n>] [--cache-days <n>] [--ram-min-gib <positive GiB, default 1.5>]
+       [--escalate-cmd <executable>] [--no-docker] [--runtime auto|bb|hc] [--bb <path>] [--hc <path>]`;
 
 const nextValue = (argv, index, flag) => {
   const value = argv[index];
@@ -665,7 +673,7 @@ const nextValue = (argv, index, flag) => {
 };
 
 export function parseArgv(argv) {
-  const flags = { mounts: [], tmpDays: 7, cacheDays: 7, dockerEnabled: true, dryRun: false };
+  const flags = { mounts: [], tmpDays: 7, cacheDays: 7, dockerEnabled: true, dryRun: false, ramMinGiB: RAM_MIN_GIB };
   for (let i = 0; i < argv.length; i++) {
     switch (argv[i]) {
       case '--dry-run': flags.dryRun = true; break;
@@ -673,6 +681,7 @@ export function parseArgv(argv) {
       case '--mount': flags.mounts.push(nextValue(argv, ++i, '--mount')); break;
       case '--tmp-days': flags.tmpDays = Number(nextValue(argv, ++i, '--tmp-days')); break;
       case '--cache-days': flags.cacheDays = Number(nextValue(argv, ++i, '--cache-days')); break;
+      case '--ram-min-gib': flags.ramMinGiB = checkedRamFloor(Number(nextValue(argv, ++i, '--ram-min-gib'))); break;
       case '--escalate-cmd': flags.escalateCmd = nextValue(argv, ++i, '--escalate-cmd'); break;
       case '--no-docker': flags.dockerEnabled = false; break;
       case '--runtime': {
@@ -739,6 +748,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       mounts: flags.mounts.length ? flags.mounts : DEFAULT_MOUNTS,
       tmpDays: flags.tmpDays,
       cacheDays: flags.cacheDays,
+      ramMinGiB: flags.ramMinGiB,
       dockerEnabled: flags.dockerEnabled,
       execDocker: runCommand('docker', 120_000),
       execBb: runCommand(flags.bbPath ?? 'bb', 30_000),

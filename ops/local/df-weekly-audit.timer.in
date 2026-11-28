@@ -1,0 +1,11 @@
+# Render no paths here; install beside df-weekly-audit.service.
+[Unit]
+Description=Run the private Darkfactory weekly audit on Sunday
+
+[Timer]
+Unit=df-weekly-audit.service
+OnCalendar=Sun *-*-* 06:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
