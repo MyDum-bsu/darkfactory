@@ -7,10 +7,170 @@ import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import { registerHooks } from 'node:module';
+import { div, host } from './test-fixtures/workspace-host.mjs';
 import { scanFactory, rollup, appendSample, createMonitor } from './df-herdr-telemetry.mjs';
 import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map-v4.mjs';
 import * as map from './factory-map-v4.mjs';
 import * as deploy from './deploy-herdr.mjs';
+
+const native = registerHooks({
+  resolve(id, context, next) {
+    if (['herdr', 'gpui-base', 'gpui-kit'].includes(id) &&
+        context.parentURL?.startsWith(new URL('./app/mods/', import.meta.url).href)) {
+      return { url: new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href, shortCircuit: true };
+    }
+    return next(id, context);
+  },
+});
+const [{ default: Tabs, NavigationHistory }, { default: Status }, { default: FactoryMap }] =
+  await Promise.all(['df-tabs', 'df-status', 'factory-map'].map(name => import(`./app/mods/${name}/main.js`)))
+    .finally(() => native.deregister());
+
+function workspace() {
+  host.shared.clear();
+  host.actions.length = 0;
+  host.spaces = [
+    { id: 'control', name: 'CTO', active: true, tabs: [{ id: 'map', name: 'Factory Map', active: true }] },
+    { id: 'project', name: 'Darkfactory', machine: 'cloud-worker', tabs: [
+      { id: 'shell', name: 'Editor', active: true }, { id: 'worker', name: 'DF #42' },
+      { id: 'critic', name: 'L2 #42' }, { id: 'other', name: 'DF #421' },
+    ] },
+  ];
+}
+
+const nodes = el => typeof el === 'object' ? [el, ...el.kids.flatMap(nodes)] : [];
+const byId = (el, id) => nodes(el).find(node => node.key === id);
+const textOf = el => typeof el === 'object' ? el.kids.map(textOf).join(' ') : String(el);
+const click = node => node.events.on_click({}, { notify() {}, stop_propagation() {} });
+const liveTree = {
+  taskId: '42', repoId: 'darkfactory', channel: 'darkfactory', status: 'running',
+  slot: { herdrSpaceId: 'project', phase: 'stages' }, stages: [{ kind: 'l2_critic', status: 'running' }],
+};
+
+test('workspace v2: history is bounded, per Space, and branches only on new navigation', () => {
+  const history = new NavigationHistory();
+  assert.equal(history.goBack(), null);
+  const a = { spaceId: 'a', tabId: 'same' }, b = { spaceId: 'b', tabId: 'same' };
+  history.push(a); history.push({ ...a }); history.push(b);
+  assert.deepEqual(history.goBack(), a);
+  assert.equal(history.goBack(), null);
+  history.push({ ...a }); // The replayed tab is observed again by render().
+  assert.deepEqual(history.goForward(), b);
+  history.goBack();
+  history.push({ spaceId: 'a', tabId: 'new' });
+  assert.equal(history.goForward(), null);
+  for (let i = 0; i < 25; i++) history.push({ spaceId: 'a', tabId: String(i) });
+  for (let i = 23; i >= 5; i--) assert.deepEqual(history.goBack(), { spaceId: 'a', tabId: String(i) });
+  assert.equal(history.goBack(), null);
+});
+
+test('workspace v2: native worker/critic are click-only; arrows return to Map and replay the exact tab', () => {
+  workspace();
+  const tabs = new Tabs(); tabs.init();
+  const map = new FactoryMap(); map.init();
+  map.expanded = true;
+  map.snap = { activeTrees: [liveTree] };
+  const [control, project] = host.spaces;
+  control.active = false; project.active = true;
+  project.tabs[0].active = false; project.tabs[1].active = true;
+  const bar = tabs.render();
+  assert.ok(byId(bar, 'tab-shell'));
+  assert.equal(byId(bar, 'tab-worker'), undefined, 'background focus is not a click');
+  assert.equal(byId(bar, 'tab-critic'), undefined);
+  project.tabs[0].active = true; project.tabs[1].active = false;
+  control.active = true; project.active = false;
+  tabs.render();
+
+  for (const [nodeId, tabId] of [['worker', 'worker'], ['l2', 'critic']]) {
+    const graph = map.buildPipelineData();
+    const drawer = map.renderDrawer({}, graph.nodes.find(n => n.id === nodeId), null);
+    const link = nodes(drawer).find(n => n.events.on_click && textOf(n).includes(`Open ${tabId} tab`));
+    assert.ok(link, `missing ${tabId} tab action on fullscreen Map`);
+    click(link);
+    assert.ok(project.active && project.tabs.find(t => t.id === tabId).active);
+    const atProject = tabs.render();
+    assert.ok(byId(atProject, `tab-${tabId}`));
+    assert.equal(byId(atProject, 'tab-other'), undefined);
+    const back = byId(atProject, 'nav-back');
+    assert.equal(textOf(back), '←');
+    click(back);
+    assert.ok(control.active && control.tabs[0].active);
+    const forward = byId(tabs.render(), 'nav-forward');
+    assert.equal(textOf(forward), '→');
+    click(forward);
+    assert.ok(project.active && project.tabs.find(t => t.id === tabId).active);
+    click(byId(tabs.render(), 'nav-back'));
+    tabs.render();
+  }
+});
+
+test('workspace v2: status renders exactly host, live model/context, queue and quota/budget', () => {
+  workspace();
+  host.spaces[0].active = false; host.spaces[1].active = true;
+  const status = new Status(); status.init();
+  status.hub = { sessions: [
+    { space: 'Darkfactory', host: 'another', ageSec: 0, model: 'foreign-model', ctxPct: 90 },
+    { space: 'Darkfactory', host: 'cloud-worker', ageSec: 1, model: 'test-model', ctxPct: 0 },
+  ], agyQuota: { windows: [{ label: 'Gemini 5h', remPct: 15 }] } };
+  status.snap = { boardStatus: { ok: true }, running: [{}], queued: [{}, {}], needsOwner: [{}],
+    finops: { estimatedMonthCostEur: 2.5 } };
+  const segments = status.render().kids;
+  assert.deepEqual(segments.map(n => n.key), ['df-host-pill', 'df-ctx-pill', 'df-board-pill', 'df-quota-pill']);
+  assert.match(textOf(segments[0]), /cloud-worker/);
+  assert.match(textOf(segments[1]), /test-model.*ctx 0%/);
+  assert.match(textOf(segments[2]), /1 running.*2 queued.*1 owner/);
+  assert.match(textOf(segments[3]), /15%.*2\.50/);
+  status.hub.sessions.pop(); status.snap.boardStatus.ok = false;
+  const missing = status.render().kids;
+  assert.doesNotMatch(textOf(missing[1]), /foreign-model/);
+  assert.match(textOf(missing[2]), /unavailable/i);
+});
+
+test('workspace v2: 450px Pulse uses project run, queue and subscription data; 640px or fullscreen paints canvas', t => {
+  workspace();
+  host.spaces[0].active = false; host.spaces[1].active = true;
+  host.shared.set('df.telemetry', { quotas: { providers: [
+    { id: 'devin', label: 'Devin', status: 'ok', windows: [{ label: 'Weekly', remPct: 0 }] },
+  ] } });
+  const map = new FactoryMap(); map.init();
+  const lanes = { ready: [{ id: '1' }, { id: '2' }], running: [{ id: '42' }], blocked: [{}], needsOwner: [] };
+  map.snap = { activeTrees: [liveTree, { ...liveTree, repoId: 'optimization', taskId: 'foreign', slot: null }],
+    boardStatus: { ok: true }, boardExplorer: { projects: [{ id: 'darkfactory', lanes }] } };
+  const paint = t.mock.method(map, 'renderCanvasDag', () => div().id('test-canvas'));
+  map.size = { width: 450, height: 500 };
+  const panel = map.renderMapView({});
+  assert.match(textOf(panel), /Project Pulse/);
+  assert.match(textOf(panel), /#42.*L2 critic/i);
+  assert.doesNotMatch(textOf(panel), /foreign/);
+  assert.match(textOf(panel), /2 ready.*1 blocked/);
+  assert.match(textOf(panel), /Devin.*Weekly.*0%/i);
+  const board = byId(panel, 'pulse-board');
+  click(board); assert.equal(map.tab, 'board');
+  assert.equal(paint.mock.callCount(), 0);
+  let notifications = 0;
+  panel.events.on_size_change({ width: 640, height: 448 }, { notify() { notifications++; } });
+  assert.ok(notifications > 0);
+  assert.ok(byId(map.renderMapView({}), 'test-canvas'));
+  map.size.width = 450;
+  map.expanded = true;
+  assert.ok(byId(map.renderMapView({}), 'test-canvas'));
+  map.expanded = false;
+  map.snap.activeTrees.shift(); map.snap.boardStatus.ok = false;
+  const stale = textOf(map.renderMapView({}));
+  assert.doesNotMatch(stale, /foreign|2 ready/);
+  assert.match(stale, /unavailable/i);
+});
+
+test('workspace v2: app entry points parse and keep network endpoints templated', async () => {
+  for (const name of ['df-tabs', 'df-status', 'factory-map']) {
+    const path = fileURLToPath(new URL(`./app/mods/${name}/main.js`, import.meta.url));
+    execFileSync(process.execPath, ['--check', path]);
+    const source = await readFile(path, 'utf8');
+    assert.doesNotMatch(source, /https?:\/\/[\w.-]+/);
+    if (name !== 'df-tabs') assert.match(source, /__DF_SNAPSHOT_URL__/);
+  }
+});
 
 test('versioned entry points parse without running any services',()=>{
   for(const name of ['df-herdr-telemetry','factory-map-v4']) execFileSync(process.execPath,['--check',fileURLToPath(new URL(`./${name}.mjs`,import.meta.url))]);
