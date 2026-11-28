@@ -16,5 +16,5 @@ IOSchedulingClass=idle
 ExecStartPre=/usr/bin/truncate -s 0 %S/darkfactory-dream/morning.pending
 ExecStart=@NODE@ @REPO@/ops/df-dream.mjs --archive "@ARCHIVE@" --state-dir %S/darkfactory-dream --owner-session "@OWNER_SESSION@" --board-tasks "@BOARD_TASKS@" @EXTRA_ARGS@
 ExecStartPost=/usr/bin/mv -fT %S/darkfactory-dream/morning.pending %S/darkfactory-dream/morning.json
-StandardOutput=file:%S/darkfactory-dream/morning.pending
+StandardOutput=append:%S/darkfactory-dream/morning.pending
 StandardError=journal
