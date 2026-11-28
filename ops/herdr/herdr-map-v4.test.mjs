@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
 import { scanFactory, rollup, appendSample, createMonitor } from './df-herdr-telemetry.mjs';
 import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map-v4.mjs';
+import * as map from './factory-map-v4.mjs';
 
 test('versioned entry points parse without running any services',()=>{
   for(const name of ['df-herdr-telemetry','factory-map-v4']) execFileSync(process.execPath,['--check',fileURLToPath(new URL(`./${name}.mjs`,import.meta.url))]);
@@ -58,14 +59,67 @@ test('mouse opens an active task and renders the fetched L1 tail without leaving
   const calls=[];
   try {
     await runMap({input,out,sample:async()=>({slots:[{taskId:'42',repoId:'darkfactory',attemptId:'a',phase:'working'}]}),
-      readApi:async(port,path)=>{calls.push(path);return path==='/api/snapshot'?{}:{attemptId:'a',checks:[{tail:'fixture log message'}]};}});
+      readApi:async(port,path)=>{calls.push({port:String(port),path});return path==='/api/snapshot'?{}:{attemptId:'a',checks:[{tail:'fixture log message'}]};}});
     assert.match(frame,/Projects Overview/);
     const click=label=>{const y=frame.split('\r\n').findIndex(line=>line.includes(label))+1;assert.ok(y>0,label);
       input.write(`\x1b[<0;4;${y}M\x1b[<0;4;${y}m`);};
     click('#42');await new Promise(r=>setImmediate(r));click('L1 & Tamper');
-    assert.match(frame,/fixture log message/);assert.deepEqual(calls,['/api/snapshot','/api/attempt-artifacts/42']);
+    assert.match(frame,/fixture log message/);const expectedPort=String(process.env.DF_CONTROL_ROOM_PORT??44110);
+    assert.deepEqual(calls,[{port:expectedPort,path:'/api/snapshot'},
+      {port:expectedPort,path:'/api/attempt-artifacts/42'}]);
     click('Projects Overview');assert.match(frame,/Music Restoration/);
   }finally{input.write('q');input.destroy();out.destroy();}
+});
+
+
+test('v5: zoom level of detail and stage detail blocks expose precise gate evidence',()=>{
+  assert.equal(map.lodForZoom(1),'overview');
+  assert.equal(map.lodForZoom(2),'detail');
+  assert.equal(map.lodForZoom(NaN),'overview');
+
+  const blocks=map.buildStageDetailBlocks({workerSession:'w',sha:'a'.repeat(40),
+    checks:[{status:'fail',tail:'test failed'}],tamper:{ok:true},
+    scope_fence:{ok:false,reason:'outside scope'},
+    reviews:[{role:'critic',verdict:'REWORK',findings:[{summary:'fix it'}]},
+      {role:'arbiter',verdict:'directed_rework',excerpt:'restrict change'}]});
+  assert.deepEqual(blocks.map(block=>block.kind),
+    ['worker','l1_local','tamper','scope_fence','l2_critic','arbiter']);
+  const byKind=Object.fromEntries(blocks.map(block=>[block.kind,block]));
+  assert.match(byKind.l1_local.summary,/fail/i);
+  assert.match(byKind.tamper.summary,/pass/i);
+  assert.match(byKind.scope_fence.summary,/fail/i);
+  assert.match(byKind.l2_critic.summary,/REWORK/);
+  assert.match(byKind.arbiter.summary,/directed_rework/);
+  const criticDetails=JSON.stringify(byKind.l2_critic.details);
+  assert.match(criticDetails,/fix it/);
+  assert.doesNotMatch(criticDetails,/restrict change/);
+
+  const missing=map.buildStageDetailBlocks({});
+  assert.deepEqual(missing.map(block=>block.kind),
+    ['worker','l1_local','tamper','scope_fence','l2_critic','arbiter']);
+  assert.deepEqual(missing.map(block=>block.summary),Array(6).fill('unknown'));
+});
+
+test('v5: project board cards merge active trees and projects-only snapshots stay grouped',()=>{
+  const boardTask={id:'42',channel:'optimization/generator',title:'mapped',state:'ready'};
+  const tree={taskId:'42',repoId:'optimization',status:'running'};
+  const explorer={projects:[{id:'optimization',lanes:{ready:[boardTask]}}]};
+  const cards=map.buildProjectBoardCards(explorer,[tree]);
+  const card=cards.find(project=>project.id==='optimization');
+  assert.ok(card);
+  assert.equal(card.id,'optimization');
+  assert.equal(card.tasks.length,1);
+  assert.equal(card.tasks[0].id,'42');
+  assert.deepEqual(card.tasks[0].board,boardTask);
+  assert.deepEqual(card.tasks[0].tree,tree);
+  assert.equal(card.tasks[0].tree.status,'running');
+
+  const overview=map.projectsOverview({snapshot:{boardExplorer:explorer,activeTrees:[tree]}});
+  const overviewCard=overview.cards.find(project=>project.id==='optimization');
+  assert.ok(overviewCard);
+  assert.equal(overviewCard.tasks.length,1);
+  assert.equal(overviewCard.tasks[0].id,'42');
+  assert.equal(overviewCard.tasks[0].tree.status,'running');
 });
 
 test('monitor samples monthly FinOps totals and derives EUR/hour between polls', async t => {

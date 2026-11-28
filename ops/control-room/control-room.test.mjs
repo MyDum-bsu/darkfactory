@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdtemp, mkdir, rm, writeFile, readFile, readdir, utimes } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, rm, rmdir, writeFile, readFile, readdir, utimes } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { get, request } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -1179,6 +1179,85 @@ test('createBoardObserver: GET only + observer headers', async () => {
     assert.equal(r.headers['x-board-can'], 'darkfactory=read');
   }
 });
+
+test('v5: attempt artifacts endpoint serves enrolled evidence redacted and read-only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cr-v5-artifacts-'));
+  const enrolled = join(root, 'enrolled');
+  const stray = join(root, 'daemon-state-stray');
+  const sha = 'a'.repeat(40);
+  const previousStateHome = process.env.XDG_STATE_HOME;
+  try {
+    process.env.XDG_STATE_HOME = root;
+    await mkdir(enrolled, { recursive: true });
+    await mkdir(stray, { recursive: true });
+    const wal = taskId => ({ taskId, attemptId: 'a', epoch: 1, sha, token: 'MASK_THIS_VALUE' });
+    await writeFile(join(enrolled, 'attempt.json'), JSON.stringify(wal('42')));
+    await writeFile(join(enrolled, `checks-42-${sha}-1.log`), 'MASK_THIS_VALUE\nvisible check\n# fail 1\n');
+    await writeFile(join(stray, 'attempt.json'), JSON.stringify(wal('43')));
+
+    await withServer({ stateDirs: [enrolled] }, async (server, base) => {
+      assert.equal(aggregator.DEFAULT_PORT, 44110);
+      const res = await httpGet(`${base}/api/attempt-artifacts/42`);
+      assert.equal(res.status, 200);
+      assert.equal(res.body.includes('MASK_THIS_VALUE'), false);
+      const data = JSON.parse(res.body);
+      assert.equal(data.checks[0].status, 'fail');
+      assert.match(data.checks[0].tail, /visible check/);
+
+      for (const id of ['0', '42%2Fextra', '42?path=x', '42/extra', '']) {
+        const bad = await httpGet(`${base}/api/attempt-artifacts/${id}`);
+        assert.equal(bad.status, 400, id);
+      }
+      const strayResult = await httpGet(`${base}/api/attempt-artifacts/43`);
+      assert.equal(strayResult.status, 404);
+      const post = await httpRequest(`${base}/api/attempt-artifacts/42`, {}, 'POST');
+      assert.equal(post.status, 405);
+      const foreign = await httpRequest(`${base}/api/attempt-artifacts/42`,
+        { Origin: 'https://evil.example.com' });
+      assert.equal(foreign.status, 403);
+    });
+  } finally {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousStateHome;
+    for (const file of [join(enrolled, 'attempt.json'), join(enrolled, `checks-42-${sha}-1.log`),
+      join(stray, 'attempt.json')]) {
+      await rm(file, { force: true });
+    }
+    for (const dir of [enrolled, stray, root]) await rmdir(dir).catch(() => {});
+  }
+});
+
+test('v5: project boards group hierarchical channels and snapshot keeps raw channels', async () => {
+  const tasks = [
+    { task_id: '1', state: 'claimed', channel: 'darkfactory', title: 'running' },
+    { task_id: '2', state: 'blocked', channel: 'darkfactory', title: 'needs owner',
+      blocked: { kind: 'needs_input', question_id: 'q' } },
+    { task_id: '3', state: 'ready', channel: 'darkfactory/friction', title: 'ready' },
+    { task_id: '4', state: 'blocked', channel: 'darkfactory/friction', title: 'dependency',
+      blocked: { kind: 'dependency', dependency: '3' } },
+    { task_id: '5', state: 'done', channel: 'darkfactory/friction', title: 'done' },
+    { task_id: '6', state: 'ready', channel: 'optimization/generator', title: 'optimization' },
+    { task_id: '7', state: 'ready', channel: 'aro-discovery', title: 'autoresearcher' },
+    { task_id: '8', state: 'ready', channel: 'ideas', title: 'idea' },
+    { task_id: '9', state: 'ready', channel: 'ops/custom', title: 'custom' },
+  ];
+  const projects = [{ repo_id: 'custom-repo', channel: 'ops' }];
+  const boards=board.buildProjectBoards(tasks,{projects});
+  const df=boards.find(p=>p.id==='darkfactory');
+  assert.deepEqual(df.counts,{running:1,needsOwner:1,ready:1,blocked:1,completed:1});
+  assert.deepEqual(Object.fromEntries(Object.entries(df.lanes).map(([k,rows])=>[k,rows.map(t=>t.id)])),{running:['1'],needsOwner:['2'],ready:['3'],blocked:['4'],completed:['5']});
+
+  const projectIds = boards.map(project => project.id);
+  for (const id of ['optimization', 'autoresearcher', 'ideas', 'custom-repo']) {
+    assert.ok(projectIds.includes(id), id);
+  }
+
+  const server = createControlRoomAggregator({ boardTasksProvider: async () => tasks, projects });
+  const snap = await server.snapshot();
+  assert.deepEqual(snap.boardExplorer.projects, boards);
+  assert.ok(snap.boardExplorer.channels.some(channel => channel.name === 'darkfactory/friction'));
+});
+
 
 // --- P1-4: sanitize artifacts ---------------------------------------------------
 
