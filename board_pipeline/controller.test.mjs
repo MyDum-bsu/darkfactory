@@ -151,6 +151,23 @@ test('ready launches once, restart adopts the lease, red returns once and new SH
   assert.equal(x.effects.verify, 2);
 });
 
+for (const ports of ['worker', 'bb', 'both']) {
+  test(`advance uses the runtime port (${ports}) without changing the thread envelope`, async t => {
+    const x = await lab(t);
+    if (ports !== 'bb') {
+      x.cfg.worker = x.cfg.bb;
+      if (ports === 'both') x.cfg.bb = { spawn: assert.fail, feedback: assert.fail };
+      else delete x.cfg.bb;
+    }
+    assert.equal((await x.tick()).phase, 'working');
+    x.submit('b');
+    assert.equal((await x.tick()).phase, 'working');
+    assert.equal(x.effects.spawn, 1);
+    assert.equal(x.effects.feedback.length, 1);
+    assert.equal(x.effects.feedback[0].attempt.bb_thread_id, 'thr_fixture');
+  });
+}
+
 test('a completed first turn without a handoff blocks the card, not another spawn', async t => {
   const x = await lab(t);
   await x.tick();
@@ -829,7 +846,7 @@ test('a substantive dispute triggers a third-family arbiter and one directed rew
   let arbitrations = 0;
   x.cfg.workerSelector = workerSelector({ arbitrate: async req => {
     arbitrations++;
-    assert.deepEqual(req.arbiter, { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
+    assert.deepEqual(req.arbiter, { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' });
     assert.equal(req.subject_digest, DIGEST);
     return { decision: 'directed_rework', directive: 'исправь только оспариваемую находку',
       subject_digest: DIGEST };
@@ -940,7 +957,7 @@ test('arbiter accept_with_notes completes the card only through a full seal', as
   assert.equal(head.result.sha, BAD2);
   const record = await x.cfg.state.load();
   assert.equal(record.arbitration.decision, 'accept_with_notes');
-  assert.deepEqual(record.arbitration.arbiter, { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
+  assert.deepEqual(record.arbitration.arbiter, { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' });
 });
 
 // Пункт 1: арбитрованное принятие никогда не обходит seal — грязный worktree,
@@ -1196,7 +1213,7 @@ test('allowlist rejects empty or null repoId instead of silently dropping filter
 test('pinned triad: одна триада для spawn, L2, арбитража — резолвится один раз', async t => {
   const x = await lab(t);
   const PINNED_CRITIC = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
-  const PINNED_ARBITER = { provider: 'openai', model: 'gpt-5.6-sol' };
+  const PINNED_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
   let pins = 0;
   let arbiterSeen = null;
   x.cfg.workerSelector = workerSelector({
@@ -1219,8 +1236,8 @@ test('pinned triad: одна триада для spawn, L2, арбитража �
   const spawned = await x.cfg.state.load();
   assert.deepEqual(spawned.triad, {
     worker: ws.PRIMARY_WORKER, critic: PINNED_CRITIC, arbiter: PINNED_ARBITER });
-  // Два одинаковых L2 REWORK → repeated_l2_finding → арбитраж на закреплённом
-  // арбитре, а не на дефолтном Sol.
+  // Two identical L2 REWORK rounds → repeated_l2_finding → arbitration on the
+  // pinned arbiter, not the default one.
   x.submit(BAD1);
   assert.equal((await x.tick()).phase, 'working');
   x.submit(BAD2);
@@ -1268,7 +1285,7 @@ test('исключение pinTriad — fail-closed hold, дефолтный в�
 test('reconcileSpawn после lost spawn восстанавливает закреплённую триаду', async t => {
   const x = await lab(t);
   const PINNED_CRITIC = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
-  const PINNED_ARBITER = { provider: 'openai', model: 'gpt-5.6-sol' };
+  const PINNED_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
   let pins = 0;
   let seenAtReconcile = null;
   x.cfg.workerSelector = workerSelector({
@@ -1312,9 +1329,9 @@ test('reconcileSpawn после lost spawn восстанавливает зак
 test('reconcileSpawn после потери ответа резервного кандидата восстанавливает его, а не первичного', async t => {
   const x = await lab(t);
   const PINNED_CRITIC = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
-  const PINNED_ARBITER = { provider: 'openai', model: 'gpt-5.6-sol' };
-  // Резерв — третье независимое семейство (критик deepseek, арбитр openai).
-  const RESERVE = { provider: 'agy', model: 'claude-opus-5.5' };
+  const PINNED_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
+  // The reserve is a third independent family (critic deepseek, arbiter anthropic).
+  const RESERVE = ws.FALLBACK_ANTIGRAVITY_NEON;
   let seenAtReconcile = null;
   x.cfg.workerSelector = workerSelector({
     pinTriad: async () =>
@@ -1327,7 +1344,7 @@ test('reconcileSpawn после потери ответа резервного �
   x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: 'a'.repeat(40) });
   x.cfg.bb.spawn = async env => {
     x.effects.spawn++;
-    assert.equal(env.executor.provider, 'agy');
+    assert.deepEqual(env.executor, RESERVE);
     throw new Error('lost transport response');
   };
   assert.equal((await x.tick()).phase, 'uncertain');

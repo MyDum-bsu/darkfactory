@@ -185,7 +185,7 @@ test('an explicit over-scope objection can split on the first round, but cannot 
 test('Arbiter SPLIT supersedes only its claim and is consumed by Project Teamlead', async t => {
   const f = await fixture(t), h = controller(f);
   const piRoot = join(dirname(f.dbPath), 'arbiter'); await mkdir(piRoot);
-  await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'fixture' } }));
+  await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ agy: { type: 'api_key', key: 'fixture' } }));
   h.options.workerSelector.arbitrate = isolatedArbiterRunner({ piRoot, sandbox: async ({ argv }) => {
     assert.match(argv.at(-1), /"verdict":"SPLIT"/);
     const { provider, model, reasoningLevel: thinkingLevel } = selector.DEFAULT_ARBITER;

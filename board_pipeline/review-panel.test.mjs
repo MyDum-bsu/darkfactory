@@ -7,6 +7,7 @@ import { compileDarkfactoryConfig } from './config-compiler.mjs';
 import { deduplicateFindings, isolatedReviewPanelRunner, planReviewPanel } from './review-panel.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER } from './review-policy.mjs';
+import { DEFAULT_ARBITER, PRIMARY_WORKER } from './worker-selector.mjs';
 import { executorFamily, l2CriticRunners } from './review-runner.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 
@@ -56,6 +57,23 @@ test('Fusion panel excludes both executor families when selecting extra seats', 
   }
 });
 
+test('Fusion reserves Opus for arbitration when the panel profile omits an arbiter', async () => {
+  const policy = { mode: 'panel', size: 2 };
+  const plan = { executor: PRIMARY_WORKER, policy };
+  assert.deepEqual(planReviewPanel(plan).map(executorFamily), ['google', 'deepseek']);
+  assert.throws(() => planReviewPanel({ ...plan, arbiter: SOL_ARBITER }), { reason: 'arbiter_family_not_independent' });
+  let judge;
+  const run = isolatedReviewPanelRunner({ makePrimary: () => async (_, { review }) => vote(review),
+    makePi: () => async (_, { review }) => vote(review, 'REWORK', [bug]),
+    makeArbiter: () => async req => {
+      judge = req.arbiter;
+      return { decision: 'directed_rework', directive: 'Fix sum.js', subject_digest };
+    } });
+  const result = await run({ ...binding, executor: PRIMARY_WORKER }, { reviewPanel: policy });
+  assert.deepEqual(judge, DEFAULT_ARBITER);
+  assert.equal(result.panel.arbitration.decision, 'directed_rework');
+});
+
 test('the deepseek secondary seat plans with high reasoning to match its enrolled thinking level', () => {
   const seats = planReviewPanel({ ...roles, policy: { mode: 'panel', size: 3 } });
   const deepseek = seats.find(seat => seat.provider === 'opencode-go' && seat.model === 'deepseek-v4.1-flash');
@@ -82,7 +100,7 @@ test('all roles must be known and independent before any reader is created', asy
   for (const [change, profile, error] of [
     [{ executor: undefined }, {}, /triad_missing/], [{ executor: NEON_CRITIC }, {}, /same_family/],
     [{ executor: 'x/y' }, {}, /unknown_family/], [{}, { arbiter: NEON_CRITIC }, /not_independent/],
-    [{ executor: SOL_ARBITER }, {}, /not_independent/], [{}, { arbiter: null }, /triad_missing/],
+    [{ executor: OPUS_ARBITER }, {}, /not_independent/], [{}, { arbiter: null }, /triad_missing/],
     [{ candidate_sha: 'HEAD' }, {}, /full_sha/], [{ subject_digest: null }, {}, /subject_missing/],
   ]) await assert.rejects(run({ ...binding, ...change }, { ...panel, ...profile }), error);
   // The next candidate would be a duplicate; never silently shrink to two.
@@ -144,7 +162,7 @@ test('a secondary P0 cancels even a stuck primary without impersonating it', asy
   }, makePi: () => async (_, { review }) => vote(review, 'REWORK', [{ ...bug, severity: 'P0' }]) });
   const r = await run(binding, panel);
   assert.equal(r.verdict, 'REVIEW_BLOCKED');
-  assert.deepEqual(r.actual, OPUS_ARBITER);
+  assert.deepEqual(r.actual, SOL_ARBITER);
   assert.equal(r.panel.reviews.length, 1);
 });
 

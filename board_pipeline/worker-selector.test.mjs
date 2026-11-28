@@ -29,13 +29,14 @@ import {
   workerFamily,
 } from './worker-selector.mjs';
 import { ReviewDenied } from './review-runner.mjs';
-import { isNeonArbiter } from './review-policy.mjs';
+import { isNeonArbiter, SOL_ARBITER } from './review-policy.mjs';
 import { createWorkerRuntime } from './worker-runtime.mjs';
 import { aggregateScorecard } from './model-scorecard.mjs';
 
 const BASE = 'a'.repeat(40);
 const ATTEMPT = { task_id: '7', epoch: 3, attempt_id: 'att-1', base_sha: BASE };
 const DIGEST = 'd'.repeat(64);
+const COGNITION_WORKER = { provider: 'acp-devin', model: 'swe-2-1-medium' };
 
 // Чистая инспекция worktree: clean и HEAD на base_sha — обязательное
 // доказательство для любого перехода на резерв.
@@ -56,7 +57,8 @@ function spawnLog(results) {
 }
 
 test('selectWorker: acp-devin первым, затем pi/deepseek и antigravity/gemini', () => {
-  assert.deepEqual(PRIMARY_WORKER, { provider: 'acp-devin', model: 'swe-2-1-medium' });
+  assert.deepEqual(PRIMARY_WORKER,
+    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' });
   // Routing Policy v2: резервы ZCode в плане нет; два согласованных резерва
   // независимых семейств идут сразу за первичным.
   assert.deepEqual(selectWorker({ route: {} }),
@@ -68,11 +70,12 @@ test('selectWorker: acp-devin первым, затем pi/deepseek и antigravit
 });
 
 test('workerFamily различает cognition, deepseek, openai, google, anthropic', () => {
-  assert.equal(workerFamily(PRIMARY_WORKER), 'cognition');
+  assert.equal(workerFamily(PRIMARY_WORKER), 'openai');
+  assert.equal(workerFamily(COGNITION_WORKER), 'cognition');
   assert.equal(workerFamily(FALLBACK_ANTIGRAVITY_NEON), 'google');
   assert.equal(workerFamily(NARROW_RESERVE_PI), 'deepseek');
   assert.equal(workerFamily(DEFAULT_CRITIC), 'google');
-  assert.equal(workerFamily(DEFAULT_ARBITER), 'openai');
+  assert.equal(workerFamily(DEFAULT_ARBITER), 'anthropic');
   assert.equal(workerFamily({ provider: 'unknown', model: 'unknown' }), null);
 });
 
@@ -309,13 +312,13 @@ test('не-DeepSeek резерв opencode-go в плане — пропуск с
 
 test('assertTriadIndependent требует три разных семейства', () => {
   assert.deepEqual(assertTriadIndependent({ executor: PRIMARY_WORKER }),
-    { executor: 'cognition', critic: 'google', arbiter: 'openai' });
+    { executor: 'openai', sidekick: 'cognition', critic: 'google', arbiter: 'anthropic' });
   assert.deepEqual(assertTriadIndependent({ executor: FALLBACK_ANTIGRAVITY_NEON,
     critic: { provider: 'opencode-go', model: 'deepseek-v4' } }),
-    { executor: 'google', critic: 'deepseek', arbiter: 'openai' });
+    { executor: 'google', critic: 'deepseek', arbiter: 'anthropic' });
   assert.deepEqual(assertTriadIndependent({ executor: NARROW_RESERVE_PI }),
-    { executor: 'deepseek', critic: 'google', arbiter: 'openai' });
-  assert.throws(() => assertTriadIndependent({ executor: 'pi/openai/gpt-6.2-sol' }),
+    { executor: 'deepseek', critic: 'google', arbiter: 'anthropic' });
+  assert.throws(() => assertTriadIndependent({ executor: 'agy/claude-opus-5.5' }),
     e => e.reason === 'arbiter_family_not_independent');
   assert.throws(() => assertTriadIndependent({ executor: 'google/gemini-4-neon' }),
     e => e.reason === 'review_same_family');
@@ -332,13 +335,15 @@ test('assertTriadIndependent требует три разных семейств
 });
 
 for (const role of ['critic', 'arbiter']) {
-  test(`Fusion triad excludes the sidekick family from the ${role} seat`, () => {
+  test(`Fusion triad excludes the sidekick and host families from the ${role} seat`, () => {
     const model = 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
     for (const executor of [{ provider: 'acp-devin', model }, `acp-devin/${model}`]) {
       const triad = { executor, critic: DEFAULT_CRITIC, arbiter: ESCALATION_REVIEWER_OPUS };
       const reason = role === 'critic' ? 'review_same_family' : 'arbiter_family_not_independent';
-      assert.throws(() => assertTriadIndependent({ ...triad, [role]: PRIMARY_WORKER }),
-        e => e instanceof ReviewDenied && e.reason === reason);
+      for (const conflict of [COGNITION_WORKER, SOL_ARBITER]) {
+        assert.throws(() => assertTriadIndependent({ ...triad, [role]: conflict }),
+          e => e instanceof ReviewDenied && e.reason === reason);
+      }
     }
   });
 }
@@ -386,13 +391,13 @@ test('l2ReworkLimitExceeded: четвёртый L2-раунд достигает
   assert.equal(l2ReworkLimitExceeded({ roundsHistory: [] }), false);
 });
 
-// Дефолтная триада (Board #1666): первичный L2-критик — Gemini 4 Neon
-// medium, Pi/Sol — только арбитр; семейства независимы.
-test('дефолтный критик — Gemini 4 Neon medium, дефолтный арбитр — Sol', () => {
+// Default triad (Board #1666): the primary L2 critic is Gemini 4 Neon
+// medium and the default arbiter is Opus 5.5 high; families stay independent.
+test('default critic is Gemini 4 Neon medium, default arbiter is Opus 5.5 high', () => {
   assert.deepEqual(DEFAULT_CRITIC,
     { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' });
   assert.deepEqual(DEFAULT_ARBITER,
-    { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
+    { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' });
   const triad = assertTriadIndependent({ executor: PRIMARY_WORKER });
   assert.notEqual(triad.executor, triad.critic);
   assert.notEqual(triad.critic, triad.arbiter);
@@ -672,9 +677,10 @@ test('resolveArbitration: accept_with_notes фиксирует ArbitrationReceip
 });
 
 test('accept_with_notes preserves the selected arbiter identity for the Neon seal', async () => {
-  for (const arbiter of [DEFAULT_ARBITER, { ...OPUS_ARBITER, reasoningLevel: 'high' },
-    { provider: DEFAULT_ARBITER.provider, model: DEFAULT_ARBITER.model }]) {
-    const result = await resolveArbitration({ attempt: arbAttempt, trigger: disputeTrigger,
+  for (const arbiter of [SOL_ARBITER, DEFAULT_ARBITER,
+    { provider: SOL_ARBITER.provider, model: SOL_ARBITER.model }]) {
+    const result = await resolveArbitration({ attempt: { ...arbAttempt, executor: COGNITION_WORKER },
+      trigger: disputeTrigger,
       subjectDigest: DIGEST, arbiter, verifyHeld: liveHeld,
       arbitrate: async () => ({ decision: 'accept_with_notes', notes: 'minor style only',
         subject_digest: DIGEST, reasoningLevel: 'low' }),
@@ -906,7 +912,7 @@ test('normalizeRoutingPolicy: не-DeepSeek opencode-go в allowlist — отк�
 
 // ── Routing Policy v2: точечный Opus 5.5 escalation gate ───────────────────
 const OPUS_QUOTA_OK = { status: 'available', remaining: 1, used: 0, cap: 3 };
-const TRIAD = { worker: PRIMARY_WORKER, critic: DEFAULT_CRITIC }; // cognition + google
+const TRIAD = { worker: COGNITION_WORKER, critic: DEFAULT_CRITIC }; // cognition + google
 
 test('selectEscalationReviewer: триггер + квота + триада → слот Opus 5.5', () => {
   for (const trigger of ['security_gate', 'release_gate', 'critical_math_or_arch',
@@ -945,7 +951,7 @@ test('selectEscalationReviewer: исчерпанная квота — fallback �
 test('selectEscalationReviewer: семейство Opus совпало с критиком — opus_triad_violation', () => {
   const sel = selectEscalationReviewer({
     trigger: 'release_gate', quota: OPUS_QUOTA_OK,
-    triad: { worker: PRIMARY_WORKER, critic: { provider: 'agy', model: 'claude-opus-5.5' } },
+    triad: { worker: COGNITION_WORKER, critic: { provider: 'agy', model: 'claude-opus-5.5' } },
   });
   assert.equal(sel.outcome, 'fallback');
   assert.equal(sel.reason, 'opus_triad_violation');
@@ -1082,14 +1088,14 @@ test('opus-квота: без cap/used или с мусором — opus_quota_e
     { status: 'available', remaining: 1, cap: 3, used: 1.5 },
   ]) {
     const sel = selectEscalationReviewer({ trigger: 'security_gate', quota,
-      triad: { worker: PRIMARY_WORKER, critic: DEFAULT_CRITIC } });
+      triad: { worker: COGNITION_WORKER, critic: DEFAULT_CRITIC } });
     assert.equal(sel.outcome, 'fallback', JSON.stringify(quota));
     assert.equal(sel.reason, 'opus_quota_exhausted');
   }
   // Корректная квота — выбор.
   const ok = selectEscalationReviewer({ trigger: 'security_gate',
     quota: { status: 'available', remaining: 1, cap: 3, used: 2 },
-    triad: { worker: PRIMARY_WORKER, critic: DEFAULT_CRITIC } });
+    triad: { worker: COGNITION_WORKER, critic: DEFAULT_CRITIC } });
   assert.equal(ok.outcome, 'selected');
 });
 
@@ -1097,6 +1103,7 @@ test('opus-квота: без cap/used или с мусором — opus_quota_e
 test('selectEscalationReviewer: worker и critic одного семейства — отказ', () => {
   for (const triad of [
     { worker: PRIMARY_WORKER, critic: { provider: 'acp-devin', model: 'swe-2-medium' } },
+    { worker: COGNITION_WORKER, critic: { provider: 'acp-devin', model: 'swe-2-medium' } },
     { worker: DEFAULT_CRITIC, critic: DEFAULT_CRITIC },
     { worker: { provider: 'mystery', model: 'x' }, critic: DEFAULT_CRITIC },
     { worker: PRIMARY_WORKER }, // нет критика
@@ -1298,17 +1305,17 @@ test('resolveTriad: строгая триада трёх семейств сох
   // проверяется отдельно и не ослабляется допуском isNeonArbiter.
   const res = resolveTriad({ size: 'S', domain: 'backend',
     policy: { routing: { mode: 'shadow' } }, scorecard: null,
-    base: { worker: PI_ASTRA, critic: NEON_GOOGLE_CRITIC, arbiter: DEFAULT_ARBITER } });
+    base: { worker: PI_ASTRA, critic: NEON_GOOGLE_CRITIC, arbiter: SOL_ARBITER } });
   assert.equal(res.outcome, 'rejected');
   assert.equal(res.reason, 'route_base_triad_violation:arbiter_family_not_independent');
   // Контроль: cognition-воркер + Neon + Sol — прежняя валидная комбинация проходит.
   const legacy = resolveTriad({ size: 'S', domain: 'backend',
     policy: { routing: { mode: 'shadow' } }, scorecard: null,
-    base: { worker: PRIMARY_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: DEFAULT_ARBITER } });
+    base: { worker: COGNITION_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: SOL_ARBITER } });
   assert.equal(legacy.outcome, 'shadow', legacy.reason ?? '');
   // И cognition-воркер + Neon + Opus — тоже строгая триада (cognition/google/anthropic).
   const cognitionOpus = resolveTriad({ size: 'S', domain: 'backend',
     policy: { routing: { mode: 'shadow' } }, scorecard: null,
-    base: { worker: PRIMARY_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: OPUS_ARBITER } });
+    base: { worker: COGNITION_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: OPUS_ARBITER } });
   assert.equal(cognitionOpus.outcome, 'shadow', cognitionOpus.reason ?? '');
 });
