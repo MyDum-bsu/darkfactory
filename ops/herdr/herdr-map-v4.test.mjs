@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mkdir, mkdtemp, readFile, stat, symlink, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { scanFactory, rollup, appendSample, createMonitor } from './df-herdr-telemetry.mjs';
 import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map-v4.mjs';
 import * as map from './factory-map-v4.mjs';
+import * as deploy from './deploy-herdr.mjs';
 
 test('versioned entry points parse without running any services',()=>{
   for(const name of ['df-herdr-telemetry','factory-map-v4']) execFileSync(process.execPath,['--check',fileURLToPath(new URL(`./${name}.mjs`,import.meta.url))]);
@@ -271,4 +273,252 @@ test('monitor refuses a symlink history destination without modifying its target
   await assert.rejects(createMonitor({ stateHome: null, stateDirs: [], historyPath })(),
     { code: 'unsafe_history_path' });
   assert.equal(await readFile(target, 'utf8'), 'private');
+});
+
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+const deployScript = fileURLToPath(new URL('./deploy-herdr.mjs', import.meta.url));
+
+async function appFixture(t, sources) {
+  const repoRoot = await mkdtemp(join(tmpdir(), 'herdr-app-'));
+  t.after(() => rm(repoRoot, { recursive: true, force: true }));
+  const root = join(repoRoot, 'ops/herdr/app');
+  for (const [name, value] of Object.entries(sources)) {
+    const file = join(root, name);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, value);
+  }
+  return { repoRoot, targetDir: join(repoRoot, 'output'), sha: 'abc1234' };
+}
+
+async function listTree(root, base = root) {
+  const files = [], nonregular = [];
+  for (const dirent of await readdir(root, { withFileTypes: true })) {
+    const file = join(root, dirent.name);
+    if (dirent.isDirectory()) {
+      const nested = await listTree(file, base);
+      files.push(...nested.files); nonregular.push(...nested.nonregular);
+    } else if (dirent.isFile()) files.push(file.slice(base.length + 1));
+    else nonregular.push(file.slice(base.length + 1));
+  }
+  return { files: files.sort(), nonregular: nonregular.sort() };
+}
+
+async function pathExists(path) {
+  try { await stat(path); return true; } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+const appOptions = (fixture, vars, extra = {}) => ({
+  repoRoot: fixture.repoRoot,
+  targetDir: fixture.targetDir,
+  sha: fixture.sha,
+  vars,
+  ...extra,
+});
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const simpleApp = {
+  'mods/a/main.js': 'export const host = "__DF_HOST__";\n',
+  'mods/b/main.js': 'throw Error("must never execute");\n',
+  'keys.json': '{"host":"__DF_HOST__"}',
+};
+
+test('Herdr app: snapshot is complete, parseable and free of network identity', async () => {
+  const root = join(repoRoot, 'ops/herdr/app');
+  const { files, nonregular } = await listTree(root);
+  assert.deepEqual(nonregular, [], `non-regular snapshot entries: ${nonregular.join(', ')}`);
+  assert.equal(files.length, 35, `snapshot file count; files: ${files.join(', ')}`);
+  const mods = [...new Set(files.filter(name => name.startsWith('mods/')).map(name => name.split('/')[1]))].sort();
+  assert.deepEqual(mods, ['df-status', 'df-tabs', 'factory-map', 'remote-links', 'task-card']);
+  assert.deepEqual(files.filter(name => name.startsWith('themes/')), [
+    'themes/darkfactory-atlas.json', 'themes/darkfactory-obsidian.json',
+  ]);
+  assert.deepEqual(files.filter(name => name.startsWith('layouts/')), [
+    'layouts/darkfactory-wide.json', 'layouts/darkfactory.json',
+  ]);
+  assert.ok(files.includes('keys.json'), 'keys.json missing');
+  for (const mod of mods) {
+    assert.ok(files.includes(`mods/${mod}/mod.json`));
+    assert.ok(files.includes(`mods/${mod}/${mod === 'remote-links' ? 'link' : 'main'}.js`));
+  }
+
+  const forbidden = [
+    ['email', /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i],
+    ['encoded_email_username', /[a-z0-9._%+-]+_(?:gmail|outlook|hotmail|yahoo|icloud|protonmail)_(?:com|net|org|me)\b/i],
+    ['tailscale_domain', /\b[a-z0-9.-]+\.ts\.net\b/i],
+    ['private_ipv4', /\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})\b/],
+    ['tailscale_ipv6', /\bfd7a:115c:a1e0(?::[0-9a-f]{0,4}){0,4}\b/i],
+    ['home_username_path', /\/(?:home|Users)\/[a-z0-9.][\w.-]*/i],
+  ];
+  const violations = [];
+  for (const name of files) {
+    const content = await readFile(join(root, name), 'utf8');
+    if (name.endsWith('.json')) {
+      try { JSON.parse(content); } catch { violations.push(`${name}:invalid_json`); }
+    }
+    for (const [kind, pattern] of forbidden) if (pattern.test(content)) violations.push(`${name}:${kind}`);
+  }
+  assert.deepEqual(violations, [], violations.join(', '));
+});
+
+test('Herdr app: API renders nested files without execution and preserves backups idempotently', async t => {
+  const fixture = await appFixture(t, simpleApp);
+  const plan = await deploy.planAppDeploy(appOptions(fixture, { HOST: 'unit-host' }));
+  assert.deepEqual(plan.files.map(file => file.name).sort(), [
+    'keys.json', 'mods/a/main.js', 'mods/b/main.js',
+  ]);
+  const dry = await deploy.applyAppDeploy(plan);
+  assert.equal(dry.dryRun, true);
+  assert.equal(await pathExists(fixture.targetDir), false, 'dry-run created target');
+
+  const aTarget = join(fixture.targetDir, 'mods/a/main.js');
+  await mkdir(dirname(aTarget), { recursive: true });
+  await writeFile(aTarget, 'stale original\n');
+  const applied = await deploy.applyAppDeploy(plan, { apply: true });
+  assert.equal(applied.dryRun, false);
+  const renderedA = 'export const host = "unit-host";\n';
+  const renderedKeys = '{"host":"unit-host"}';
+  assert.equal(await readFile(aTarget, 'utf8'), renderedA);
+  assert.equal(await readFile(join(fixture.targetDir, 'mods/b/main.js'), 'utf8'), simpleApp['mods/b/main.js']);
+  assert.equal(await readFile(join(fixture.targetDir, 'keys.json'), 'utf8'), renderedKeys);
+  assert.equal(await readFile(`${aTarget}.bak`, 'utf8'), 'stale original\n');
+  const manifest = JSON.parse(await readFile(join(fixture.targetDir, '.herdr-app-deploy.json'), 'utf8'));
+  assert.equal(manifest.sha, fixture.sha);
+  assert.deepEqual(Object.fromEntries(manifest.files.map(file => [file.name, file.sha256])), {
+    'keys.json': sha256(renderedKeys),
+    'mods/a/main.js': sha256(renderedA),
+    'mods/b/main.js': sha256(simpleApp['mods/b/main.js']),
+  });
+
+  const again = await deploy.applyAppDeploy(plan, { apply: true });
+  assert.deepEqual(Object.fromEntries(again.actions.map(action => [action.name, action.action])), {
+    'keys.json': 'unchanged',
+    'mods/a/main.js': 'unchanged',
+    'mods/b/main.js': 'unchanged',
+  });
+  await writeFile(aTarget, 'local drift\n');
+  await deploy.applyAppDeploy(plan, { apply: true });
+  assert.equal(await readFile(`${aTarget}.bak`, 'utf8'), 'stale original\n');
+});
+
+test('Herdr app: plan validation rejects unresolved placeholders and invalid rendered content', async t => {
+  const cases = [
+    ['.json', '{"host":"__DF_HOST__"}', {}, 'unresolved_placeholder:HOST:nested/b.json'],
+    ['.json', '{"host":"__DF_HOST__"}', { HOST: '__DF_NEW__' }, 'unresolved_placeholder:NEW:nested/b.json'],
+    ['.json', '{"n":__DF_EXPR__}', { EXPR: ')' }, 'nested/b.json'],
+    ['.js', 'export const n = __DF_EXPR__;\n', { EXPR: ')' }, 'nested/b.js'],
+    ['.mjs', 'export const n = __DF_EXPR__;\n', { EXPR: ')' }, 'nested/b.mjs'],
+  ];
+  for (const [extension, template, vars, expected] of cases) {
+    const name = `nested/b${extension}`;
+    const fixture = await appFixture(t, { 'a.txt': 'safe', [name]: template });
+    const rejection = deploy.planAppDeploy(appOptions(fixture, vars));
+    if (expected.includes(':')) await assert.rejects(rejection, { message: expected });
+    else await assert.rejects(rejection, error => error.message.includes(expected));
+    assert.equal(await pathExists(fixture.targetDir), false, `target written for ${name}`);
+  }
+});
+
+test('Herdr app: CLI dry-runs by default, applies with explicit flag and rejects conflicting modes', async t => {
+  const fixture = await appFixture(t, simpleApp);
+  await rename(join(fixture.repoRoot, 'ops/herdr/app'), join(fixture.repoRoot, 'custom'));
+  const varsFile = join(fixture.repoRoot, 'vars.json');
+  await writeFile(varsFile, JSON.stringify({ HOST: 'cli-host' }));
+  const base = [
+    '--repo-root', fixture.repoRoot,
+    '--target-dir', fixture.targetDir,
+    '--sha', fixture.sha,
+    '--app-dir', 'custom',
+    '--vars-file', varsFile,
+  ];
+  const run = extra => spawnSync(process.execPath, [deployScript, ...base, ...extra], { encoding: 'utf8' });
+  for (const extra of [[], ['--dry-run']]) {
+    const result = run(extra);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(`${result.stdout}\n${result.stderr}`, /dry-run|no files/i);
+    assert.equal(await pathExists(fixture.targetDir), false, 'dry-run wrote target');
+  }
+  const applied = run(['--apply']);
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(await readFile(join(fixture.targetDir, 'mods/a/main.js'), 'utf8'), 'export const host = "cli-host";\n');
+  assert.notEqual(run(['--files', 'ops/herdr/app/keys.json']).status, 0, '--files accepted with --app-dir');
+  assert.notEqual(run(['--dry-run', '--apply']).status, 0, 'conflicting write flags accepted');
+});
+
+test('Herdr app: source and target symlinks are rejected before any write', async t => {
+  const sourceFixture = await appFixture(t, simpleApp);
+  const outsideSource = join(sourceFixture.repoRoot, 'outside.js');
+  await writeFile(outsideSource, 'export const outside = true;\n');
+  await symlink(outsideSource, join(sourceFixture.repoRoot, 'ops/herdr/app/mods/a/evil.js'));
+  await assert.rejects(
+    deploy.planAppDeploy(appOptions(sourceFixture, { HOST: 'unit-host' })),
+    error => /mods\/a\/evil\.js|symlink|escape/i.test(error.message),
+  );
+
+  const targetFixture = await appFixture(t, { 'a.txt': 'safe', ...simpleApp });
+  await mkdir(targetFixture.targetDir, { recursive: true });
+  const outsideTarget = join(targetFixture.repoRoot, 'outside-target');
+  await mkdir(outsideTarget);
+  await symlink(outsideTarget, join(targetFixture.targetDir, 'mods'));
+  const plan = await deploy.planAppDeploy(appOptions(targetFixture, { HOST: 'unit-host' }));
+  for (const options of [{ apply: false }, { apply: true }]) {
+    await assert.rejects(deploy.applyAppDeploy(plan, options), error => /symlink|target/i.test(error.message));
+  }
+  assert.deepEqual(await readdir(outsideTarget), []);
+  assert.equal(await pathExists(join(targetFixture.targetDir, 'a.txt')), false, 'harmless early file written');
+
+  const backupFixture = await appFixture(t, simpleApp);
+  const targetFile = join(backupFixture.targetDir, 'mods/a/main.js');
+  await mkdir(dirname(targetFile), { recursive: true });
+  await writeFile(targetFile, 'stale original\n');
+  const backupVictim = join(backupFixture.repoRoot, 'backup-victim');
+  const manifestVictim = join(backupFixture.repoRoot, 'manifest-victim');
+  await writeFile(backupVictim, 'backup victim\n');
+  await writeFile(manifestVictim, 'manifest victim\n');
+  const backupPlan = await deploy.planAppDeploy(appOptions(backupFixture, { HOST: 'unit-host' }));
+  const backupLink = `${targetFile}.bak`;
+  await symlink(backupVictim, backupLink);
+  await assert.rejects(deploy.applyAppDeploy(backupPlan, { apply: true }), error => /symlink|backup/i.test(error.message));
+  assert.equal(await readFile(backupVictim, 'utf8'), 'backup victim\n');
+  assert.equal(await readFile(targetFile, 'utf8'), 'stale original\n');
+  assert.equal(await pathExists(join(backupFixture.targetDir, 'keys.json')), false, 'early file written despite backup symlink');
+  await rm(backupLink);
+
+  const manifestLink = join(backupFixture.targetDir, '.herdr-app-deploy.json');
+  await symlink(manifestVictim, manifestLink);
+  await assert.rejects(deploy.applyAppDeploy(backupPlan, { apply: true }), error => /symlink|manifest/i.test(error.message));
+  assert.equal(await readFile(manifestVictim, 'utf8'), 'manifest victim\n');
+  assert.equal(await readFile(targetFile, 'utf8'), 'stale original\n');
+  assert.equal(await pathExists(join(backupFixture.targetDir, 'keys.json')), false, 'early file written despite manifest symlink');
+  assert.equal(await pathExists(join(backupFixture.targetDir, 'mods/b/main.js')), false, 'later file written despite manifest symlink');
+  await rm(manifestLink);
+});
+
+test('Herdr app: git provenance accepts clean requested files and rejects dirty or missing sources', async t => {
+  const fixture = await appFixture(t, {
+    'mods/a/main.js': 'export const host = "__DF_HOST__";\n',
+    'keys.json': '{"host":"__DF_HOST__"}',
+  });
+  const git = args => {
+    const result = spawnSync('git', args, { cwd: fixture.repoRoot, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(['init', '-q']);
+  git(['config', 'user.name', 'Herdr Test']);
+  git(['config', 'user.email', 'herdr-test']);
+  git(['add', 'ops/herdr/app/mods/a/main.js', 'ops/herdr/app/keys.json']);
+  git(['commit', '-q', '-m', 'fixture']);
+  const sha = git(['rev-parse', 'HEAD']);
+  const options = appOptions(fixture, { HOST: 'git-host' }, { sha });
+  await deploy.planAppDeploy(options);
+
+  const source = join(fixture.repoRoot, 'ops/herdr/app/mods/a/main.js');
+  const original = await readFile(source, 'utf8');
+  await writeFile(source, 'export const host = "altered";\n');
+  await assert.rejects(deploy.planAppDeploy(options), error => /git|mismatch|mods\/a\/main\.js/i.test(error.message));
+  await writeFile(source, original);
+  await rm(join(fixture.repoRoot, 'ops/herdr/app/keys.json'));
+  await assert.rejects(deploy.planAppDeploy(options), error => /git|missing|keys\.json/i.test(error.message));
 });
