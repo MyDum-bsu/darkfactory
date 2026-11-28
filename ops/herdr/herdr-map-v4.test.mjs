@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { registerHooks } from 'node:module';
-import { div, host } from './test-fixtures/workspace-host.mjs';
+import { div, host, PathBuilder } from './test-fixtures/workspace-host.mjs';
 import { scanFactory, rollup, appendSample, createMonitor } from './df-herdr-telemetry.mjs';
 import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map-v4.mjs';
 import * as map from './factory-map-v4.mjs';
@@ -215,6 +215,179 @@ test('workspace v2: 450px Pulse uses project run, queue and subscription data; 6
   assert.doesNotMatch(incomplete, /0 blocked/);
 });
 
+test('semantic map: native host portfolio, project DAG and inline artifacts', async t => {
+  workspace();
+  const originalStroke = PathBuilder.stroke;
+  const originalFill = PathBuilder.fill;
+  PathBuilder.stroke = () => div();
+  PathBuilder.fill = () => div();
+  t.after(() => {
+    PathBuilder.stroke = originalStroke;
+    PathBuilder.fill = originalFill;
+  });
+  const originalWindow = globalThis.window;
+  globalThis.window = { paint_path: () => div() };
+  t.after(() => {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  });
+
+  const mapInstance = new FactoryMap();
+  mapInstance.init();
+  t.mock.method(mapInstance, 'dotGrid', () => div());
+  mapInstance.expanded = true;
+  mapInstance.size = { width: 1250, height: 800 };
+  mapInstance.snap = {
+    boardStatus: { ok: true },
+    boardExplorer: { projects: [
+      { id: 'darkfactory', lanes: {
+        running: [{ id: '42', channel: 'darkfactory', state: 'claimed', title: 'Live darkfactory card' }],
+        ready: [{ id: '40', channel: 'darkfactory', state: 'ready', title: 'Ready darkfactory card' }],
+        needsOwner: [], blocked: [], completed: [],
+      } },
+      { id: 'ideas', lanes: { ready: [{ id: '61', channel: 'ideas', state: 'ready', title: 'Idea lane noise' }] } },
+      { id: 'tasks', lanes: { ready: [{ id: '62', channel: 'tasks', state: 'ready', title: 'Task lane noise' }] } },
+    ] },
+    activeTrees: [
+      { ...liveTree, slot: { ...liveTree.slot, attemptId: 'a' } },
+      { ...liveTree, taskId: '51', repoId: 'optimization', channel: 'optimization',
+        slot: { herdrSpaceId: 'project', phase: 'stages', attemptId: 'b' } },
+    ],
+  };
+  host.shared.set('df.telemetry', { taskTelemetry: { projects: [
+    { repoId: 'darkfactory', totalMs: 7000, tokensIn: 20, tokensOut: 3 },
+  ] } });
+
+  const render = () => mapInstance.renderMapView({});
+  const projectNodes = root => nodes(root).filter(node => /^project-/.test(String(node.key ?? '')));
+  const clickNative = node => node.events.on_click({}, {
+    notify() {},
+    stop_propagation() {},
+    spawn(fn) {
+      const childCx = { notify() {}, sleep: async () => {} };
+      return Promise.resolve(fn(childCx));
+    },
+  });
+  const expectedProjects = {
+    darkfactory: 'Darkfactory',
+    optimization: 'Optimization',
+    autoresearcher: 'Autoresearcher',
+    'music-restoration': 'Music Restoration',
+    'bsu-cabinet-skill': 'BSU Cabinet',
+    'moml-course': 'MOML Course',
+  };
+  const escapeRe = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  const portfolio = render();
+  const cards = projectNodes(portfolio);
+  assert.deepEqual(cards.map(card => card.key).sort(),
+    Object.keys(expectedProjects).map(id => `project-${id}`).sort());
+  for (const [id, label] of Object.entries(expectedProjects)) {
+    assert.match(textOf(byId(portfolio, `project-${id}`)), new RegExp(escapeRe(label)));
+  }
+  const darkfactory = byId(portfolio, 'project-darkfactory');
+  const darkfactoryText = textOf(darkfactory);
+  assert.match(darkfactoryText, /#42/);
+  assert.match(darkfactoryText, /7s/);
+  assert.match(darkfactoryText, /\b23\b/);
+  assert.match(darkfactoryText, /1 ready/);
+
+  clickNative(darkfactory);
+  const project = render();
+  assert.ok(byId(project, 'card-l1'));
+  assert.doesNotMatch(textOf(project), /#51/);
+
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    calls.push({ url: String(url), method: options?.method ?? 'GET' });
+    return { ok: true, json: async () => ({
+      taskId: '42',
+      attemptId: 'a',
+      checks: [{ file: 'gate.log', status: 'fail', tail: 'expected red tail' }],
+      scope_fence: { ok: false, violations: ['out/of/scope.js'] },
+      reviews: [{ role: 'critic', verdict: 'REWORK', findings: [{ file: 'src/a.js', line: 9, summary: 'bad edge' }] }],
+    }) };
+  });
+  clickNative(byId(project, 'stage-l1'));
+  await new Promise(resolve => setImmediate(resolve));
+  const l1View = render();
+  assert.match(textOf(l1View), /expected red tail/);
+  assert.deepEqual(host.actions, []);
+  assert.deepEqual(calls, [{ url: '__DF_CONTROL_ROOM_URL__/api/attempt-artifacts/42', method: 'GET' }]);
+
+  clickNative(byId(l1View, 'stage-tamper'));
+  await new Promise(resolve => setImmediate(resolve));
+  const tamperView = render();
+  assert.match(textOf(tamperView), /out\/of\/scope\.js/);
+
+  clickNative(byId(tamperView, 'stage-l2'));
+  await new Promise(resolve => setImmediate(resolve));
+  const l2View = render();
+  assert.match(textOf(l2View), /src\/a\.js:9/);
+  assert.match(textOf(l2View), /bad edge/);
+
+  clickNative(byId(l2View, 'crumb-project'));
+  await new Promise(resolve => setImmediate(resolve));
+  const projectAgain = render();
+  assert.ok(byId(projectAgain, 'card-l1'));
+  assert.doesNotMatch(textOf(projectAgain), /expected red tail/);
+
+  clickNative(byId(projectAgain, 'crumb-portfolio'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(projectNodes(render()).length, 6);
+});
+
+test('board history: completed board titles merge telemetry attempts and active view hides them', async () => {
+  workspace();
+  const mapInstance = new FactoryMap();
+  mapInstance.init();
+  mapInstance.snap = {
+    boardStatus: { ok: true },
+    activeTrees: [],
+    boardExplorer: { projects: [
+      { id: 'darkfactory', lanes: {
+        running: [{ id: '42', channel: 'darkfactory', state: 'claimed', title: 'Live board title' }],
+        ready: [], needsOwner: [], blocked: [],
+        completed: [{ id: '43', channel: 'darkfactory', state: 'completed', title: 'Shipped board title' }],
+      } },
+    ] },
+  };
+  host.shared.set('df.telemetry', { taskTelemetry: { tasks: [
+    { taskId: '43', repoId: 'darkfactory', epoch: 2, outcome: 'done', totalMs: 2000 },
+    { taskId: '43', repoId: 'darkfactory', epoch: 1, outcome: 'hold', totalMs: 1000 },
+  ] } });
+
+  let board = mapInstance.renderBoardView({});
+  const historyToggle = byId(board, 'board-history');
+  assert.ok(historyToggle, 'missing board-history toggle');
+  click(historyToggle);
+  board = mapInstance.renderBoardView({});
+  assert.match(textOf(board), /Live board title/);
+  assert.match(textOf(board), /Shipped board title/);
+  assert.match(textOf(board), /2×/);
+
+  const taskHeader = byId(board, 'tel-task-hdr-43');
+  assert.ok(taskHeader, 'missing telemetry task #43 header');
+  click(taskHeader);
+  board = mapInstance.renderBoardView({});
+  assert.match(textOf(board), /Attempt 2/);
+  assert.match(textOf(board), /Attempt 1/);
+
+  const activeToggle = byId(board, 'board-active');
+  assert.ok(activeToggle, 'missing board-active toggle');
+  click(activeToggle);
+  board = mapInstance.renderBoardView({});
+  assert.match(textOf(board), /Live board title/);
+  assert.doesNotMatch(textOf(board), /Shipped board title/);
+});
+
+test('semantic map: zoom thresholds, portfolio whitelist and breadcrumbs', () => {
+  assert.deepEqual([0.4, 0.649, 0.65, 1.149, 1.15, 1.5].map(z => map.lodForZoom(z)), ['level0_portfolio','level0_portfolio','level1_pipeline','level1_pipeline','level2_artifacts','level2_artifacts']);
+  assert.equal(map.lodForZoom(1.5, true), 'level0_portfolio');
+  assert.deepEqual(map.buildBreadcrumbs('optimization', '42').map(c => c.label), ['Portfolio','Optimization','#42']);
+  for (const id of ['ideas','tasks','unknown']) assert.deepEqual(map.buildBreadcrumbs(id,'42').map(c=>c.label), ['Portfolio']);
+});
+
 test('workspace v2: app entry points parse and keep network endpoints templated', async () => {
   for (const name of ['df-tabs', 'df-status', 'factory-map']) {
     const path = fileURLToPath(new URL(`./app/mods/${name}/main.js`, import.meta.url));
@@ -222,6 +395,12 @@ test('workspace v2: app entry points parse and keep network endpoints templated'
     const source = await readFile(path, 'utf8');
     assert.doesNotMatch(source, /https?:\/\/[\w.-]+/);
     if (name !== 'df-tabs') assert.match(source, /__DF_SNAPSHOT_URL__/);
+    if (name === 'factory-map') {
+      assert.match(source, /__DF_CONTROL_ROOM_URL__\/api\/attempt-artifacts\//);
+      assert.doesNotMatch(source, /viewPill\("tasks"/);
+      assert.doesNotMatch(source, /\(click to inspect\)/);
+      assert.ok((source.match(/Inspect ↗/g) ?? []).length <= 1, 'repeated visible Inspect ↗ affordances');
+    }
   }
 });
 
@@ -309,9 +488,9 @@ test('mouse opens an active task and renders the fetched L1 tail without leaving
 });
 
 test('v5: zoom level of detail and stage detail blocks expose precise gate evidence',()=>{
-  assert.equal(map.lodForZoom(1),'overview');
-  assert.equal(map.lodForZoom(2),'detail');
-  assert.equal(map.lodForZoom(NaN),'overview');
+  assert.equal(map.lodForZoom(1),'level1_pipeline');
+  assert.equal(map.lodForZoom(2),'level2_artifacts');
+  assert.equal(map.lodForZoom(NaN),'level1_pipeline');
 
   const blocks=map.buildStageDetailBlocks({workerSession:'w',sha:'a'.repeat(40),
     checks:[{status:'fail',tail:'test failed'}],tamper:{ok:true},
