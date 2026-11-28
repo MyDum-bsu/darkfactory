@@ -13,6 +13,15 @@ export function run(action, args) {
     const space = spaces().find(s => s.active);
     for (const tab of space.tabs) tab.active = tab.id === args.id;
   }
+  if (action === 'tab.new') {
+    const space = spaces().find(s => s.id === (args.space ?? spaces().find(s => s.active)?.id));
+    if (space) {
+      for (const tab of space.tabs) tab.active = false;
+      host.tabSeq = (host.tabSeq ?? 0) + 1;
+      space.tabs.push({ ...args, id: `new-${host.tabSeq}`, active: true });
+    }
+  }
+  host.afterRun?.();
 }
 export const machines = () => [{ name: 'cloud-worker', layout: 'ready' }];
 export const checking = () => true;

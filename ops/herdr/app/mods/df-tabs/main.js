@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -27,13 +27,149 @@ function label(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
+export class NavigationHistory {
+  constructor() { this.entries = []; this.index = -1; }
+  push({spaceId, tabId}) {
+    if (spaceId == null || tabId == null) return;
+    const here = this.entries[this.index];
+    if (here?.spaceId === spaceId && here.tabId === tabId) return;
+    this.entries.splice(this.index + 1, Infinity, {spaceId, tabId});
+    if (this.entries.length > 20) this.entries.shift();
+    this.index = this.entries.length - 1;
+  }
+  nextIndex(step, allowed) {
+    for (let i = this.index + step; i >= 0 && i < this.entries.length; i += step) if (allowed(this.entries[i])) return i;
+    return -1;
+  }
+  move(step, allowed) {
+    const i = this.nextIndex(step, allowed);
+    if (i < 0) return null;
+    this.index = i;
+    return this.entries[i];
+  }
+  goBack(allowed = () => true) { return this.move(-1, allowed); }
+  goForward(allowed = () => true) { return this.move(1, allowed); }
+}
+
+const controllerTab = (tab) => /^(?:DF|L2) #\d+$/.test(String(tab?.name ?? ""));
+const samePair = (a, b) => a && b && a.spaceId === b.spaceId && a.tabId === b.tabId;
+const pairOf = (space, tab) => space && tab ? { spaceId: space.id, tabId: tab.id } : null;
+
 export default class Tabs extends View {
   init() {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
+    this.history = new NavigationHistory();
+    this.transition = null;
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+  }
+
+  optInKeys(allSpaces) {
+    const keys = new Set();
+    const list = shared("df.openFactoryTabs");
+    if (!Array.isArray(list)) return keys;
+    for (const entry of list) {
+      const space = allSpaces.find((s) => s.id === entry?.spaceId);
+      const tab = space?.tabs?.find((t) => t.id === entry?.tabId);
+      if (tab && controllerTab(tab)) keys.add(`${space.id}\0${tab.id}`);
+    }
+    return keys;
+  }
+
+  visibleTabs(space, keys) {
+    return (space?.tabs ?? []).filter((tab) => !controllerTab(tab) || keys.has(`${space.id}\0${tab.id}`));
+  }
+
+  pairVisible(allSpaces, keys, pair) {
+    const space = allSpaces.find((s) => s.id === pair?.spaceId);
+    const tab = space?.tabs?.find((t) => t.id === pair?.tabId);
+    return Boolean(tab && (!controllerTab(tab) || keys.has(`${space.id}\0${tab.id}`)));
+  }
+
+  activePair(allSpaces, keys) {
+    const space = allSpaces.find((s) => s.active);
+    if (!space) return null;
+    return pairOf(space, this.visibleTabs(space, keys).find((t) => t.active));
+  }
+
+  pendingTransition() {
+    const pending = shared("df.pendingNavigation");
+    if (!pending || typeof pending !== "object" || !pending.target) return null;
+    return { kind: "open", ...pending };
+  }
+
+  clearPending() {
+    if (shared("df.pendingNavigation")) setShared("df.pendingNavigation", null);
+  }
+
+  targetMatches(allSpaces, current, target) {
+    if (!current || current.spaceId !== target?.spaceId) return false;
+    if (target.tabId != null) return current.tabId === target.tabId;
+    if (target.tabName == null) return false;
+    const space = allSpaces.find((s) => s.id === current.spaceId);
+    const tab = space?.tabs?.find((t) => t.id === current.tabId);
+    return tab?.name === target.tabName;
+  }
+
+  observeNavigation(allSpaces, keys) {
+    const current = this.activePair(allSpaces, keys);
+    const transition = this.transition ?? this.pendingTransition();
+    if (transition) {
+      if (Date.now() >= (transition.until ?? 0)) {
+        this.transition = null;
+        this.clearPending();
+      } else {
+        const targetGone = transition.target.tabId != null && !this.pairVisible(allSpaces, keys, transition.target);
+        if (this.targetMatches(allSpaces, current, transition.target)) {
+          if (transition.kind !== "replay") this.history.push(current);
+          this.transition = null;
+          this.clearPending();
+          return;
+        }
+        if (!current || samePair(current, transition.source) || samePair(current, transition.previous)) {
+          if (targetGone) {
+            this.transition = null;
+            this.clearPending();
+          }
+          return;
+        }
+        this.transition = null;
+        this.clearPending();
+      }
+    }
+    if (current) this.history.push(current);
+  }
+
+  replay(step) {
+    const allSpaces = spaces();
+    const keys = this.optInKeys(allSpaces);
+    const allowed = (pair) => this.pairVisible(allSpaces, keys, pair);
+    const target = step < 0 ? this.history.goBack(allowed) : this.history.goForward(allowed);
+    if (!target) return;
+    const targetSpace = allSpaces.find((s) => s.id === target.spaceId);
+    if (!targetSpace) return;
+    const activeSpace = allSpaces.find((s) => s.active);
+    const source = pairOf(activeSpace, activeSpace?.tabs?.find((t) => t.active));
+    const previous = pairOf(targetSpace, targetSpace.tabs?.find((t) => t.active));
+    this.transition = { kind: "replay", source, previous, target, until: Date.now() + 1000 };
+    setShared("df.pendingNavigation", this.transition);
+    if (activeSpace?.id !== target.spaceId) run("space.select", { id: target.spaceId });
+    run("tab.select", { id: target.tabId });
+  }
+
+  visibleNeighbor(direction) {
+    const allSpaces = spaces();
+    const keys = this.optInKeys(allSpaces);
+    const space = allSpaces.find((s) => s.active);
+    const shown = this.visibleTabs(space, keys);
+    if (!space || !shown.length) return;
+    const active = shown.findIndex((tab) => tab.active);
+    let next;
+    if (active >= 0) next = shown[(active + direction + shown.length) % shown.length];
+    else next = direction > 0 ? shown[0] : shown[shown.length - 1];
+    if (next) run("tab.select", { id: next.id });
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -42,7 +178,7 @@ export default class Tabs extends View {
   // most one every 100 ms so each shows.
   wheel(e) {
     if (e.delta_lines) {
-      if (e.delta_lines.y) run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
+      if (e.delta_lines.y) this.visibleNeighbor(e.delta_lines.y > 0 ? -1 : 1);
       return;
     }
     const s = this.swipe, now = Date.now();
@@ -56,7 +192,7 @@ export default class Tabs extends View {
     s.acc -= Math.sign(s.acc) * need;
     s.steps++;
     s.last = now;
-    run(e.delta.y > 0 ? "tab.prev" : "tab.next");
+    this.visibleNeighbor(e.delta.y > 0 ? -1 : 1);
   }
 
   // The side panel is remembered per space: switching shows that space's choice
@@ -89,8 +225,11 @@ export default class Tabs extends View {
 
   render() {
     const t = theme();
-    const space = spaces().find(p => p.active);
-    const shown = space?.tabs ?? [];
+    const allSpaces = spaces();
+    const keys = this.optInKeys(allSpaces);
+    const space = allSpaces.find(p => p.active);
+    const shown = this.visibleTabs(space, keys);
+    this.observeNavigation(allSpaces, keys);
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     if (selected !== this.selected || active !== this.selectedIndex) {
@@ -101,6 +240,17 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    const allowed = (pair) => this.pairVisible(allSpaces, keys, pair);
+    const backIndex = this.history.nextIndex(-1, allowed);
+    const forwardIndex = this.history.nextIndex(1, allowed);
+    const nav = (id, glyph, index, step) => {
+      const enabled = index >= 0;
+      return div().id(id).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_size(13)
+        .text_color(enabled ? t.dim : t.faint ?? t.dim)
+        .on_mouse_down("left", stop)
+        .when(enabled, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.replay(step)))
+        .child(glyph);
+    };
     const item = (c, i) => {
       const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
       const program = lead?.program;
@@ -113,8 +263,12 @@ export default class Tabs extends View {
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
-          if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
-          else run("tab.select", { id: c.id });
+          const liveSpace = spaces().find((s) => s.id === space.id);
+          const dragged = from == null ? null : liveSpace?.tabs?.find((tab) => tab.id === shown[from]?.id);
+          const target = liveSpace?.tabs?.find((tab) => tab.id === c.id);
+          if (!target) return;
+          if (from !== null && from !== i && dragged) run("tab.move", { id: dragged.id, index: liveSpace.tabs.findIndex(x => x.id === target.id) + 1 });
+          else run("tab.select", { id: target.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
@@ -144,6 +298,8 @@ export default class Tabs extends View {
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => this.wheel(e))
+      .child(nav("nav-back", "←", backIndex, -1))
+      .child(nav("nav-forward", "→", forwardIndex, 1))
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
         .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
         .children(shown.map(item)))

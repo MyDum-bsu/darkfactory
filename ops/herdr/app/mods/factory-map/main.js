@@ -80,6 +80,30 @@ function spaceProjectPrefix(spaceName) {
   return null;
 }
 
+function channelRoot(value) {
+  const root = String(value ?? "").trim().toLowerCase().split("/")[0].trim();
+  return root || null;
+}
+
+const repoIdOf = (value) => value === "aro-discovery" ? "autoresearcher" : (typeof value === "string" && value.trim() ? value.trim() : null);
+const projectBySpace = new Map([
+  ["mo tracker", "optimization"],
+  ["optimization", "optimization"],
+  ["darkfactory", "darkfactory"],
+  ["autoresearcher", "autoresearcher"],
+  ["music restoration", "music-restoration"],
+  ["bsu cabinet", "bsu-cabinet-skill"],
+  ["moml course", "moml-course"],
+]);
+const spaceProject = (space) => repoIdOf(space?.repo_id ?? space?.repoId) ?? projectBySpace.get(String(space?.name ?? "").trim().toLowerCase()) ?? null;
+
+function runProject(tree) {
+  const slot = repoIdOf(tree?.slot?.repo_id ?? tree?.slot?.repoId);
+  const owner = repoIdOf(tree?.repoId ?? tree?.repo_id);
+  if (slot && owner && slot !== owner) return null;
+  return slot ?? owner ?? repoIdOf(channelRoot(tree?.channel));
+}
+
 function channelToSpaceName(channel) {
   const ch = String(channel ?? "").toLowerCase();
   if (ch.startsWith("optimization")) return "Optimization";
@@ -152,12 +176,11 @@ export default class FactoryMap extends View {
   }
 
   syncRequestedTab() {
+    if (this.expanded) return;
     const req = shared("df.mapTab");
-    if (req && req !== this.lastReqTab) {
-      this.lastReqTab = req;
-      if (["map", "board", "sessions", "fleet"].includes(req)) this.tab = req;
-      setShared("df.mapTab", null);
-    }
+    if (!req) return;
+    if (["map", "board", "sessions", "fleet"].includes(req)) this.tab = req;
+    setShared("df.mapTab", null);
   }
 
   isMachineReady(machineName) {
@@ -178,6 +201,23 @@ export default class FactoryMap extends View {
     );
   }
 
+  navigateTab(space, existingTab = null, newTabArgs = null) {
+    if (!space?.id) return;
+    const liveSpaces = spaces();
+    const active = liveSpaces.find((item) => item.active);
+    const pair = (owner, tab) => owner && tab ? { spaceId: owner.id, tabId: tab.id } : null;
+    const source = pair(active, active?.tabs?.find((tab) => tab.active));
+    const previous = pair(space, space.tabs?.find((tab) => tab.active));
+    const target = existingTab?.id != null
+      ? { spaceId: space.id, tabId: existingTab.id }
+      : newTabArgs?.name ? { spaceId: space.id, tabName: newTabArgs.name } : null;
+    if (!target) return;
+    setShared("df.pendingNavigation", { kind: "open", source, previous, target, until: Date.now() + 1000 });
+    run("space.select", { id: space.id });
+    if (existingTab) run("tab.select", { id: existingTab.id });
+    else if (newTabArgs) run("tab.new", newTabArgs);
+  }
+
   toggleExpand() {
     const f = focused();
     if (this.expanded) {
@@ -193,13 +233,7 @@ export default class FactoryMap extends View {
     const hostSp = this.controlPlaneSpace();
     if (!hostSp) return;
     const existing = hostSp.tabs?.find((t) => t.name === TAB_NAME);
-    if (existing) {
-      run("space.select", { id: hostSp.id });
-      run("tab.select", { id: existing.id });
-      return;
-    }
-    run("space.select", { id: hostSp.id });
-    run("tab.new", { space: hostSp.id, name: TAB_NAME, mod: MOD, props: { expanded: true, from: f?.tab ?? null } });
+    this.navigateTab(hostSp, existing, { space: hostSp.id, name: TAB_NAME, mod: MOD, props: { expanded: true, from: f?.tab ?? null } });
   }
 
   // Opens a native Task Card tab inside the project's own Space when its machine is awake;
@@ -211,13 +245,7 @@ export default class FactoryMap extends View {
     if (!hostSp) return;
     const tabTitle = `#${task.id}`;
     const existing = hostSp.tabs.find((t) => t.name === tabTitle || t.name.startsWith(`${tabTitle} `));
-    if (existing) {
-      run("space.select", { id: hostSp.id });
-      run("tab.select", { id: existing.id });
-      return;
-    }
-    run("space.select", { id: hostSp.id });
-    run("tab.new", {
+    this.navigateTab(hostSp, existing, {
       space: hostSp.id,
       name: tabTitle,
       mod: "task-card",
@@ -250,56 +278,76 @@ export default class FactoryMap extends View {
     }
     const tabName = `#${idStr} ${st.toUpperCase()}`;
     const existing = (workerSp.tabs ?? []).find((t) => t.name === tabName);
-    if (existing) {
-      run("space.select", { id: workerSp.id });
-      run("tab.select", { id: existing.id });
-      return;
-    }
-    run("space.select", { id: workerSp.id });
-    run("tab.new", {
+    this.navigateTab(workerSp, existing, {
       space: workerSp.id,
       name: tabName,
       argv: ["__DF_WORKER_HOME__/.local/bin/df-inspect-stage", idStr, st],
     });
   }
 
-  watchLiveAgent(taskId) {
-    const idStr = String(taskId || "").trim();
-    const all = spaces();
-    // 1. Focus the real native Herdr agent session tab (e.g. "DF #<taskId>") instead of spawning a raw bash log tail
-    if (idStr) {
-      for (const sp of all) {
-        const tabs = Array.isArray(sp.tabs) ? sp.tabs : [];
-        const nativeTab = tabs.find((t) => {
-          const n = String(t.name || "");
-          return n === `DF #${idStr}` || (n.includes(`#${idStr}`) && !n.endsWith(" live"));
-        });
-        if (nativeTab) {
-          run("space.select", { id: sp.id });
-          run("tab.select", { id: nativeTab.id });
-          return;
-        }
-      }
+  factoryOwnerSpace(runInfo, allSpaces = spaces()) {
+    const slotRepo = repoIdOf(runInfo?.slot?.repo_id ?? runInfo?.slot?.repoId);
+    const treeRepo = repoIdOf(runInfo?.repoId ?? runInfo?.repo_id);
+    if (slotRepo && treeRepo && slotRepo !== treeRepo) return null;
+    const repo = runProject(runInfo);
+    const pinned = runInfo?.slot?.herdrSpaceId;
+    if (pinned != null) {
+      const owners = allSpaces.filter((space) => space.id === pinned);
+      if (owners.length !== 1) return null;
+      const owner = owners[0];
+      if (!this.isMachineReady(owner.machine)) return null;
+      const ownerRepo = spaceProject(owner);
+      if (repo && ownerRepo && ownerRepo !== repo) return null;
+      return owner;
     }
-    // 2. Fallback: focus the Darkfactory space on cloud-worker where worker agent sessions live
-    const dfSp = all.find((sp) => sp.name === "Darkfactory" && this.isMachineReady(sp.machine));
-    if (dfSp) {
-      run("space.select", { id: dfSp.id });
-      const tabs = Array.isArray(dfSp.tabs) ? dfSp.tabs : [];
-      const agentTab = tabs.find((t) => String(t.name || "").startsWith("DF #"));
-      if (agentTab) run("tab.select", { id: agentTab.id });
+    if (!repo) return null;
+    const matches = allSpaces.filter((space) => spaceProject(space) === repo);
+    if (matches.length !== 1) return null;
+    return this.isMachineReady(matches[0].machine) ? matches[0] : null;
+  }
+
+  factoryTab(runInfo, role) {
+    const taskId = String(runInfo?.taskId ?? "").trim();
+    if (!/^\d+$/.test(taskId) || !["worker", "critic"].includes(role)) return null;
+    const owner = this.factoryOwnerSpace(runInfo);
+    if (!owner) return null;
+    const name = `${role === "worker" ? "DF" : "L2"} #${taskId}`;
+    const matches = (owner.tabs ?? []).filter((tab) => String(tab?.name ?? "") === name);
+    if (matches.length !== 1 || owner.id == null || matches[0].id == null) return null;
+    return { spaceId: owner.id, tabId: matches[0].id };
+  }
+
+  openFactoryTab(runInfo, role) {
+    const dest = this.factoryTab(runInfo, role);
+    if (!dest) return;
+    const liveSpaces = spaces();
+    const targetSpace = liveSpaces.find((space) => space.id === dest.spaceId);
+    const targetTab = targetSpace?.tabs?.find((tab) => tab.id === dest.tabId);
+    if (!targetSpace || !targetTab) return;
+    const existing = shared("df.openFactoryTabs");
+    const opened = (Array.isArray(existing) ? existing : []).filter((entry) =>
+      liveSpaces.some((space) => space.id === entry?.spaceId && space.tabs?.some((tab) => tab.id === entry?.tabId)) &&
+      !(entry.spaceId === dest.spaceId && entry.tabId === dest.tabId)
+    );
+    setShared("df.openFactoryTabs", [...opened, dest]);
+    this.navigateTab(targetSpace, targetTab);
+  }
+
+  watchLiveAgent(runInfo) {
+    const idStr = String(runInfo?.taskId ?? "").trim();
+    if (!/^\d+$/.test(idStr)) return;
+    if (this.factoryTab(runInfo, "worker")) {
+      this.openFactoryTab(runInfo, "worker");
       return;
     }
-    // 3. Last resort only if no live native session exists anywhere
-    const active = all.find((sp) => sp.active);
-    const hostSp = (active && this.isMachineReady(active.machine)) ? active : this.controlPlaneSpace();
-    if (!hostSp) return;
-    const onWorker = hostSp.machine === "cloud-worker";
-    run("space.select", { id: hostSp.id });
-    run("tab.new", {
-      space: hostSp.id,
-      name: `#${idStr} live`,
-      argv: onWorker
+    const owner = this.factoryOwnerSpace(runInfo);
+    if (!owner || !["cloud-worker", "cloud-hub"].includes(owner.machine)) return;
+    const logName = `#${idStr} live`;
+    const existing = (owner.tabs ?? []).find((tab) => String(tab?.name ?? "") === logName);
+    this.navigateTab(owner, existing, {
+      space: owner.id,
+      name: logName,
+      argv: owner.machine === "cloud-worker"
         ? ["__DF_WORKER_HOME__/.local/bin/df-watch-task", idStr]
         : ["__DF_HUB_HOME__/.local/bin/df-watch-task", idStr],
     });
@@ -392,6 +440,10 @@ export default class FactoryMap extends View {
         : ["blocked", "failed", "hold"].includes(activeRun?.status)
           ? "blocked"
           : "idle";
+    const workerTab = activeRun ? this.factoryTab(activeRun, "worker") : null;
+    const criticTab = activeRun ? this.factoryTab(activeRun, "critic") : null;
+    const ownerRoute = activeRun ? this.factoryOwnerSpace(activeRun) : null;
+    const logRoute = ownerRoute && ["cloud-worker", "cloud-hub"].includes(ownerRoute.machine) ? ownerRoute : null;
 
     const nodes = [
       {
@@ -418,7 +470,8 @@ export default class FactoryMap extends View {
         status: workerStatus,
         badge: activeRun?.status ?? "idle",
         items: activeRun ? [
-          { label: "Watch live agent session ↗", pill: activeRun.isLive ? "live" : "tab", watchTaskId: activeRun.taskId },
+          ...(workerTab ? [{ label: "Open worker tab", pill: "native", factoryRole: "worker", runInfo: activeRun }] : []),
+          ...(!workerTab && logRoute ? [{ label: "Watch task log ↗", pill: activeRun.isLive ? "live" : "logs", watchRunInfo: activeRun }] : []),
           { label: "Inspect worker diff & log ↗", pill: "worker", inspectStage: { taskId: activeRun.taskId, stage: "worker", channel: runCh } },
           { label: `Branch: ${activeRun.worker?.branch ?? "isolated worktree"}`, pill: activeRun.status, inspectStage: { taskId: activeRun.taskId, stage: "worker", channel: runCh } },
           { label: `Model: ${trunc(activeRun.worker?.model ?? "default", 28)}`, pill: `${activeRun.reworkRounds ?? 0} rw`, inspectStage: { taskId: activeRun.taskId, stage: "all", channel: runCh } },
@@ -464,6 +517,7 @@ export default class FactoryMap extends View {
         status: mapStageStatus(l2?.status),
         badge: l2?.status ?? "standby",
         items: activeRun ? [
+          ...(criticTab ? [{ label: "Open critic tab", pill: "native", factoryRole: "critic", runInfo: activeRun }] : []),
           { label: `Critic: ${l2?.model ?? "gemini-4-neon"} · inspect ↗`, pill: l2?.status ?? "standby", inspectStage: { taskId: activeRun.taskId, stage: "l2", channel: runCh } },
           { label: "Open critic verdict & trace ↗", pill: l2?.elapsedMs ? fmtMs(l2.elapsedMs) : "logs", inspectStage: { taskId: activeRun.taskId, stage: "l2", channel: runCh } },
           ...(shortReason ? [{ label: `Reason: ${trunc(shortReason, 36)}`, pill: "fail", inspectStage: { taskId: activeRun.taskId, stage: "l2", channel: runCh } }] : []),
@@ -624,9 +678,10 @@ export default class FactoryMap extends View {
             .gap(8 * z)
             .bg(c.raised)
             .hover((s) => s.bg(c.hover))
-            .when(Boolean(it.task || it.watchTaskId || it.inspectStage || it.jumpUsageTasks), (row) => row.cursor_pointer())
+            .when(Boolean(it.task || it.watchRunInfo || it.inspectStage || it.jumpUsageTasks || (it.factoryRole && it.runInfo)), (row) => row.cursor_pointer())
             .when(Boolean(it.task), (row) => row.on_click(() => this.openTaskTab(it.task)))
-            .when(Boolean(it.watchTaskId), (row) => row.on_click(() => this.watchLiveAgent(it.watchTaskId)))
+            .when(Boolean(it.factoryRole && it.runInfo), (row) => row.on_click(() => this.openFactoryTab(it.runInfo, it.factoryRole)))
+            .when(Boolean(it.watchRunInfo), (row) => row.on_click(() => this.watchLiveAgent(it.watchRunInfo)))
             .when(Boolean(it.inspectStage), (row) => row.on_click(() => this.inspectStage(it.inspectStage.taskId, it.inspectStage.stage, it.inspectStage.channel)))
             .when(Boolean(it.jumpUsageTasks), (row) => row.on_click((_e, cx) => { this.tab = "fleet"; this.usageView = "tasks"; cx.notify(); }))
             .child(div().flex_1().min_w(0).text_size(11.4 * z).text_color(c.soft).truncate().child(it.label))
@@ -637,110 +692,6 @@ export default class FactoryMap extends View {
                 .child(String(it.pill ?? ""))
             )
         )
-      );
-  }
-
-  // Docked right-panel view (< 640px wide): properly scrollable vertical stack with bottom breathing room!
-  renderDockedStack(c, g) {
-    const activeRun = g.activeRun;
-    return v_flex()
-      .id("dock-scroll")
-      .flex_1()
-      .min_h(0)
-      .w_full()
-      .px(14)
-      .pt(12)
-      .pb(36)
-      .gap(8)
-      .bg(c.bg)
-      .overflow_y_scroll()
-      .when(Boolean(activeRun), (el) =>
-        el.child(
-          v_flex()
-            .p(11)
-            .mb(4)
-            .gap(6)
-            .rounded(10)
-            .bg(c.surface)
-            .border(1)
-            .border_color(activeRun.isLive ? c.accent : c.line)
-            .child(
-              h_flex().items_center().justify_between().gap(8)
-                .child(
-                  h_flex().items_center().gap(6)
-                    .child(div().size(7).rounded(4).bg(activeRun.isLive ? c.accent : c.done))
-                    .child(div().text_size(12).font_weight(600).text_color(c.text).child(`Run #${activeRun.taskId}`))
-                    .child(div().text_size(11).text_color(c.dim).child(`· ${activeRun.worker?.model ?? "factory"}`))
-                )
-                .child(div().text_size(11).text_color(c.faint).child(fmtMs(activeRun.elapsedMs)))
-            )
-            .child(
-              h_flex().items_center().justify_between().gap(8)
-                .child(div().text_size(11).text_color(c.dim).truncate().child(`status: ${activeRun.status} · rounds: ${activeRun.rounds ?? 0}`))
-                .child(
-                  div()
-                    .id("dock-open-run")
-                    .px(8)
-                    .py(3)
-                    .rounded(6)
-                    .bg(c.raised)
-                    .border(1)
-                    .border_color(c.line)
-                    .text_size(11)
-                    .text_color(c.accent)
-                    .hover((s) => s.bg(c.hover))
-                    .on_click(() => this.openTaskTab({ id: activeRun.taskId, channel: activeRun.channel ?? "darkfactory", title: activeRun.title, status: activeRun.status }))
-                    .child("Open panes ↗")
-                )
-            )
-        )
-      )
-      .children(
-        g.nodes.map((n, i) => {
-          const isOpen = this.openCards.has(n.id) && n.items.length > 0;
-          const isAmber = n.status === "active" || n.status === "needs_owner";
-          const barColor = n.status === "done" ? c.done : isAmber ? c.accent : n.status === "blocked" ? c.danger : c.soft;
-          return v_flex()
-            .gap(6)
-            .child(
-              v_flex()
-                .id(`stack-${n.id}`)
-                .px(14)
-                .py(11)
-                .gap(4)
-                .rounded(11)
-                .bg(isAmber ? c.accentBg : c.card)
-                .border(1)
-                .border_color(isAmber ? c.accent : n.status === "blocked" ? c.danger : c.line)
-                .hover((s) => s.border_color(isAmber ? c.accent : c.dim))
-                .on_click((_e, cx) => {
-                  if (!n.items.length) return;
-                  if (this.openCards.has(n.id)) this.openCards.delete(n.id);
-                  else this.openCards.add(n.id);
-                  cx.notify();
-                })
-                .child(
-                  h_flex().items_center().justify_between().gap(8)
-                    .child(div().text_size(10.5).text_color(c.faint).truncate().child(n.eyebrow))
-                    .child(this.renderStatusGlyph(c, n.status, 1))
-                )
-                .child(div().text_size(13.8).font_weight(600).text_color(c.text).truncate().child(n.title))
-                .child(div().text_size(11.6).text_color(c.dim).truncate().child(n.meta))
-                .child(
-                  div().mt(4).w_full().h(3.5).rounded(2).bg(c.line)
-                    .child(div().h_full().w(`${Math.round(Math.max(4, Math.min(100, n.ratio * 100)))}%`).rounded(2).bg(barColor))
-                )
-                .child(
-                  h_flex().mt(3).items_center().justify_between()
-                    .child(div().text_size(10).text_color(isOpen ? c.accent : c.faint).child(n.items.length ? (isOpen ? "HIDE DETAILS ↑" : "SHOW DETAILS ↓") : n.badge.toUpperCase()))
-                    .child(div().text_size(10).text_color(isAmber ? c.accent : c.dim).child(n.badge))
-                )
-            )
-            .when(isOpen, (el) => el.child(this.renderDrawer(c, n, null, 1)))
-            .when(i < g.nodes.length - 1, (el) =>
-              el.child(h_flex().justify_center().child(div().w(1.5).h(10).bg(c.line)))
-            );
-        })
       );
   }
 
@@ -950,23 +901,203 @@ export default class FactoryMap extends View {
       );
   }
 
+  pulseScope() {
+    const space = this.activeSpace();
+    if (!space) return { kind: "unknown", label: "Unknown project", repoId: null };
+    const explicit = repoIdOf(space.repo_id ?? space.repoId);
+    if (explicit) return { kind: "project", label: space.name ?? explicit, repoId: explicit };
+    const name = String(space.name ?? "").trim().toLowerCase();
+    if (name === "cto") return { kind: "portfolio", label: "Portfolio", repoId: null };
+    const repoId = spaceProject(space);
+    if (repoId) return { kind: "project", label: space.name ?? repoId, repoId };
+    return { kind: "unknown", label: space.name ?? "Unknown project", repoId: null };
+  }
+
+  pulseLaneCount(project, lane) {
+    if (Array.isArray(project?.lanes?.[lane])) return project.lanes[lane].length;
+    const count = project?.counts?.[lane];
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  }
+
+  pulseLaneTotals(project) {
+    const totals = {};
+    for (const [lane, key] of [["ready", "ready"], ["blocked", "blocked"], ["running", "running"], ["needsOwner", "owner"]]) {
+      const count = this.pulseLaneCount(project, lane);
+      if (count == null) return null;
+      totals[key] = count;
+    }
+    return totals;
+  }
+
+  pulseQueue(scope) {
+    if (this.error || this.snap?.boardStatus?.ok !== true || scope.kind === "unknown") return null;
+    const explorer = this.snap?.boardExplorer;
+    const zero = { ready: 0, blocked: 0, running: 0, owner: 0 };
+    if (Array.isArray(explorer?.projects)) {
+      const projects = scope.kind === "portfolio"
+        ? explorer.projects
+        : explorer.projects.filter((project) => repoIdOf(project?.id ?? project?.repo_id ?? project?.repoId) === scope.repoId);
+      if (scope.kind !== "portfolio" && projects.length > 1) return null;
+      const total = { ...zero };
+      for (const project of projects) {
+        const lanes = this.pulseLaneTotals(project);
+        if (!lanes) return null;
+        for (const key of Object.keys(total)) total[key] += lanes[key];
+      }
+      return total;
+    }
+    if (Array.isArray(explorer?.channels)) {
+      const total = { ...zero };
+      for (const channel of explorer.channels) {
+        for (const task of channel?.tasks ?? []) {
+          const project = repoIdOf(task?.repoId ?? task?.repo_id) ?? repoIdOf(channelRoot(task?.channel ?? channel?.name));
+          if (scope.kind === "project" && project !== scope.repoId) continue;
+          const state = String(task?.state ?? task?.status ?? "").toLowerCase();
+          if (state === "ready") total.ready++;
+          else if (state === "blocked") total.blocked++;
+          else if (["running", "claimed", "working", "rework"].includes(state)) total.running++;
+          else if (["needs_owner", "needsowner", "owner", "awaiting_answer", "hold"].includes(state)) total.owner++;
+        }
+      }
+      return total;
+    }
+    return null;
+  }
+
+  pulseRuns(scope) {
+    if (this.error || scope.kind === "unknown" || !Array.isArray(this.snap?.activeTrees)) return null;
+    const liveStatuses = new Set(["running", "working", "rework"]);
+    return this.snap.activeTrees.filter((tree) => {
+      if (!liveStatuses.has(String(tree?.status ?? "").toLowerCase())) return false;
+      if (scope.kind === "portfolio") return true;
+      return runProject(tree) === scope.repoId;
+    });
+  }
+
+  pulseStage(run) {
+    const active = (run?.stages ?? []).find((stage) => mapStageStatus(stage?.status) === "active");
+    if (typeof active?.kind === "string" && active.kind) {
+      const names = { l1_local: "L1 local", l2_critic: "L2 critic", scope_fence: "Scope fence" };
+      return Object.hasOwn(names, active.kind) ? names[active.kind] : active.kind;
+    }
+    const phase = run?.slot?.phase ?? run?.worker?.phase;
+    return phase ? String(phase) : "Stage unavailable";
+  }
+
+  pulseSubscriptions() {
+    const providers = shared("df.telemetry")?.quotas?.providers;
+    if (!Array.isArray(providers) || providers.length === 0) return ["Subscriptions unavailable"];
+    return providers.map((provider) => {
+      const label = String(provider?.label ?? provider?.id ?? "Provider");
+      const failed = provider?.status != null && provider.status !== "ok";
+      const windows = Array.isArray(provider?.windows) ? provider.windows.filter((win) => Number.isFinite(win?.remPct)) : [];
+      if (failed || windows.length === 0) return `${label}: unavailable`;
+      const tightest = windows.reduce((best, win) => win.remPct < best.remPct ? win : best, windows[0]);
+      return `${label}: ${tightest.label ?? "window"} ${Math.round(tightest.remPct)}%`;
+    });
+  }
+
+  renderProjectPulse(c) {
+    const scope = this.pulseScope();
+    const queue = this.pulseQueue(scope);
+    const runs = this.pulseRuns(scope);
+    const runList = runs ?? [];
+    const workerRun = runList.find((runInfo) => this.factoryTab(runInfo, "worker")) ?? null;
+    const criticRun = runList.find((runInfo) => this.factoryTab(runInfo, "critic")) ?? null;
+    const workerTarget = workerRun ? this.factoryTab(workerRun, "worker") : null;
+    const criticTarget = criticRun ? this.factoryTab(criticRun, "critic") : null;
+    const action = (id, labelText, onClick) => div()
+      .id(id)
+      .px(8)
+      .py(4)
+      .rounded(6)
+      .bg(c.raised)
+      .border(1)
+      .border_color(c.line)
+      .text_size(11)
+      .text_color(c.accent)
+      .cursor_pointer()
+      .hover((s) => s.bg(c.hover))
+      .on_click(onClick)
+      .child(labelText);
+    const heading = (text) => div().text_size(10.5).font_weight(600).text_color(c.faint).child(text.toUpperCase());
+    const value = (text, color = c.soft) => div().text_size(12).text_color(color).child(text);
+    const queueText = queue
+      ? `${queue.ready} ready · ${queue.blocked} blocked · ${queue.running} running · ${queue.owner} owner`
+      : "Queue unavailable";
+
+    return v_flex()
+      .id("project-pulse")
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .px(14)
+      .pt(12)
+      .pb(28)
+      .gap(10)
+      .bg(c.bg)
+      .overflow_y_scroll()
+      .child(
+        h_flex().items_center().justify_between().gap(8)
+          .child(div().text_size(15).font_weight(600).text_color(c.text).child("Project Pulse"))
+          .child(div().px(7).py(2).rounded(5).bg(c.surface).border(1).border_color(c.line).text_size(10.5).text_color(scope.kind === "unknown" ? c.danger : c.dim).child(scope.kind === "portfolio" ? "Portfolio" : scope.label))
+      )
+      .when(Boolean(this.error), (el) => el.child(value(`Snapshot stale · ${this.error}`, c.danger)))
+      .child(
+        v_flex().gap(5).p(10).rounded(10).bg(c.card).border(1).border_color(c.line)
+          .child(heading("Live run"))
+          .when(runList.length === 0, (el) => el.child(value(runs == null ? "Live run unavailable" : "No live run", c.dim)))
+          .children(runList.slice(0, 3).map((runInfo) => value(`#${runInfo.taskId} · ${this.pulseStage(runInfo)}`)))
+          .when(runList.length > 3, (el) => el.child(value(`+${runList.length - 3} more live`, c.dim)))
+      )
+      .child(
+        v_flex().gap(5).p(10).rounded(10).bg(c.card).border(1).border_color(c.line)
+          .child(heading("Queue"))
+          .child(value(queueText, queue ? c.soft : c.dim))
+      )
+      .child(
+        v_flex().gap(5).p(10).rounded(10).bg(c.card).border(1).border_color(c.line)
+          .child(heading("Subscriptions"))
+          .children(this.pulseSubscriptions().map((line) => value(line, line.includes("unavailable") ? c.dim : c.soft)))
+      )
+      .child(
+        h_flex().gap(6).flex_wrap().items_center()
+          .child(action("pulse-board", "Board", (_e, cx) => { this.tab = "board"; this.channelFilter = "auto"; cx.notify(); }))
+          .child(action("pulse-sessions", "Sessions", (_e, cx) => { this.tab = "sessions"; cx.notify(); }))
+          .child(action("pulse-fleet", "Usage", (_e, cx) => { this.tab = "fleet"; cx.notify(); }))
+          .when(Boolean(workerTarget), (el) => el.child(action("pulse-worker", "Open worker tab", () => this.openFactoryTab(workerRun, "worker"))))
+          .when(Boolean(criticTarget), (el) => el.child(action("pulse-critic", "Open critic tab", () => this.openFactoryTab(criticRun, "critic"))))
+      );
+  }
+
   renderMapView(c) {
+    const width = this.size?.width ?? 430;
+    const isNarrow = !this.expanded && width < 640;
+    const wasNarrow = this.wasPulse === true;
+    this.wasPulse = isNarrow;
+    if (!isNarrow && wasNarrow) this.placed = false;
+    const resize = (sz, cx) => {
+      const next = { width: sz.width, height: sz.height + 52 };
+      const changed = !this.size || this.size.width !== next.width || this.size.height !== next.height;
+      this.size = next;
+      if (changed) cx.notify();
+    };
+    if (isNarrow) {
+      return v_flex()
+        .flex_1()
+        .min_h(0)
+        .size_full()
+        .on_size_change(resize)
+        .child(this.renderProjectPulse(c));
+    }
     const g = this.buildPipelineData();
-    const isNarrow = !this.expanded && (this.size?.width ?? 430) < 640;
     return v_flex()
       .flex_1()
       .min_h(0)
       .size_full()
-      .on_size_change((sz, cx) => {
-        const first = !this.size;
-        this.size = { width: sz.width, height: sz.height + 52 };
-        if (first && (this.expanded || sz.width >= 640)) {
-          this.fitGraph(g);
-          cx.notify();
-        }
-      })
+      .on_size_change(resize)
       .child(this.renderRunStrip(c, g))
-      .child(isNarrow ? this.renderDockedStack(c, g) : this.renderCanvasDag(c, g));
+      .child(this.renderCanvasDag(c, g));
   }
 
   renderBoardView(c) {
@@ -2704,6 +2835,7 @@ export default class FactoryMap extends View {
     const sp = this.activeSpace();
     const running = (this.snap?.running ?? []).length;
     const queued = this.scopedTasks().filter((t) => t.state === "ready").length;
+    const pulseMode = this.tab === "map" && !this.expanded && (this.size?.width ?? 430) < 640;
 
     const seg = (id, label) => {
       const on = this.tab === id;
@@ -2753,7 +2885,7 @@ export default class FactoryMap extends View {
           )
           .child(
             h_flex().items_center().gap(4)
-              .child(h_flex().p(2).gap(2).rounded(8).bg(c.surface).border(1).border_color(c.line).child(seg("map", "Map")).child(seg("board", "Board")).child(seg("sessions", "Sessions")).child(seg("fleet", "Usage")))
+              .when(!pulseMode, (el) => el.child(h_flex().p(2).gap(2).rounded(8).bg(c.surface).border(1).border_color(c.line).child(seg("map", "Map")).child(seg("board", "Board")).child(seg("sessions", "Sessions")).child(seg("fleet", "Usage"))))
               .child(
                 div()
                   .id("toggle-expand")

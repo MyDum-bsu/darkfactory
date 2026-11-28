@@ -30,6 +30,8 @@ const [{ default: Tabs, NavigationHistory }, { default: Status }, { default: Fac
 function workspace() {
   host.shared.clear();
   host.actions.length = 0;
+  host.afterRun = null;
+  host.tabSeq = 0;
   host.spaces = [
     { id: 'control', name: 'CTO', active: true, tabs: [{ id: 'map', name: 'Factory Map', active: true }] },
     { id: 'project', name: 'Darkfactory', machine: 'cloud-worker', tabs: [
@@ -44,7 +46,7 @@ const byId = (el, id) => nodes(el).find(node => node.key === id);
 const textOf = el => typeof el === 'object' ? el.kids.map(textOf).join(' ') : String(el);
 const click = node => node.events.on_click({}, { notify() {}, stop_propagation() {} });
 const liveTree = {
-  taskId: '42', repoId: 'darkfactory', channel: 'darkfactory', status: 'running',
+  taskId: '42', repoId: 'darkfactory', channel: 'ideas', status: 'running',
   slot: { herdrSpaceId: 'project', phase: 'stages' }, stages: [{ kind: 'l2_critic', status: 'running' }],
 };
 
@@ -105,6 +107,26 @@ test('workspace v2: native worker/critic are click-only; arrows return to Map an
   }
 });
 
+test('workspace v2: ordinary task tab hops do not insert the previous target tab into history', () => {
+  workspace();
+  const tabs = new Tabs(); tabs.init();
+  const map = new FactoryMap(); map.init();
+  const [control, project] = host.spaces;
+  project.tabs.push({ id: 'task-43', name: '#43' });
+  tabs.render();
+  host.afterRun = () => tabs.render();
+  map.openTaskTab({ id: '43', channel: 'darkfactory' });
+  host.afterRun = null;
+  assert.ok(project.active && project.tabs.find(t => t.id === 'task-43').active);
+
+  const back = byId(tabs.render(), 'nav-back');
+  click(back);
+  assert.ok(control.active && control.tabs[0].active);
+  const forward = byId(tabs.render(), 'nav-forward');
+  click(forward);
+  assert.ok(project.active && project.tabs.find(t => t.id === 'task-43').active);
+});
+
 test('workspace v2: status renders exactly host, live model/context, queue and quota/budget', () => {
   workspace();
   host.spaces[0].active = false; host.spaces[1].active = true;
@@ -125,6 +147,28 @@ test('workspace v2: status renders exactly host, live model/context, queue and q
   const missing = status.render().kids;
   assert.doesNotMatch(textOf(missing[1]), /foreign-model/);
   assert.match(textOf(missing[2]), /unavailable/i);
+
+  const project = host.spaces[1];
+  for (const tab of project.tabs) tab.active = tab.id === 'worker';
+  const nativeTree = JSON.parse(JSON.stringify(liveTree));
+  nativeTree.worker = { model: 'native-worker', contextPct: 12 };
+  nativeTree.stages = [{ kind: 'l2_critic', status: 'running', model: 'native-critic' }];
+  status.hub.sessions = [{ space: 'Darkfactory', host: 'cloud-worker', ageSec: 0, model: 'unrelated' },
+    { tabId: 'other', taskId: '42', role: 'worker', space: 'Darkfactory', host: 'cloud-worker', ageSec: 0, model: 'wrong-tab' }];
+  status.snap = { ...status.snap, activeTrees: [nativeTree] };
+  const nativeCtx = textOf(status.render().kids[1]);
+  assert.match(nativeCtx, /native-worker.*ctx 12%/);
+  assert.doesNotMatch(nativeCtx, /unrelated/);
+
+  nativeTree.slot = { ...nativeTree.slot, herdrSpaceId: 'foreign' };
+  const foreignCtx = textOf(status.render().kids[1]);
+  assert.doesNotMatch(foreignCtx, /native-worker|unrelated/);
+
+  nativeTree.slot = { ...nativeTree.slot, herdrSpaceId: 'project' };
+  for (const tab of project.tabs) tab.active = tab.id === 'critic';
+  const criticCtx = textOf(status.render().kids[1]);
+  assert.match(criticCtx, /native-critic · ctx —/);
+  assert.doesNotMatch(criticCtx, /native-worker|ctx 12%|unrelated/);
 });
 
 test('workspace v2: 450px Pulse uses project run, queue and subscription data; 640px or fullscreen paints canvas', t => {
@@ -142,6 +186,10 @@ test('workspace v2: 450px Pulse uses project run, queue and subscription data; 6
   const panel = map.renderMapView({});
   assert.match(textOf(panel), /Project Pulse/);
   assert.match(textOf(panel), /#42.*L2 critic/i);
+  const originalTree = map.snap.activeTrees[0];
+  map.snap.activeTrees[0] = { ...liveTree, stages: [{ kind: 'arbiter', status: 'running' }] };
+  assert.match(textOf(map.renderMapView({})), /#42.*arbiter/);
+  map.snap.activeTrees[0] = originalTree;
   assert.doesNotMatch(textOf(panel), /foreign/);
   assert.match(textOf(panel), /2 ready.*1 blocked/);
   assert.match(textOf(panel), /Devin.*Weekly.*0%/i);
@@ -160,6 +208,11 @@ test('workspace v2: 450px Pulse uses project run, queue and subscription data; 6
   const stale = textOf(map.renderMapView({}));
   assert.doesNotMatch(stale, /foreign|2 ready/);
   assert.match(stale, /unavailable/i);
+  map.snap.boardStatus.ok = true;
+  delete lanes.blocked;
+  const incomplete = textOf(map.renderMapView({}));
+  assert.match(incomplete, /Queue unavailable/);
+  assert.doesNotMatch(incomplete, /0 blocked/);
 });
 
 test('workspace v2: app entry points parse and keep network endpoints templated', async () => {
