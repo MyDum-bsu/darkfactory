@@ -12,7 +12,7 @@ import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiRevie
   ReviewDenied, reviewDiffStats } from './review-runner.mjs';
 import { canonicalJson } from './subject.mjs';
 import { sumUsages } from './telemetry.mjs';
-import { assertTriadIndependent, hasDodViolation, maxHarmOf, resolveArbitration } from './worker-selector.mjs';
+import { assertTriadIndependent, DEFAULT_ARBITER, hasDodViolation, maxHarmOf, resolveArbitration } from './worker-selector.mjs';
 
 const sha = /^[a-f0-9]{40}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -39,7 +39,7 @@ function needsPanel(risk) {
 
 // size is the width when expanded. Primary and arbiter pins are never rerouted
 // to fit a width; an unsatisfiable policy is a denial, not a smaller panel.
-export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = SOL_ARBITER, policy = {}, risk }) {
+export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk }) {
   const { mode, size } = reviewPanelPolicy(policy);
   if (!executor || !arbiter) deny('review_panel_triad_missing');
   const seats = [l2CriticSpec(primary)];
@@ -113,7 +113,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makePi = isolatedPiRevi
     if (!sha.test(binding.candidate_sha) || !sha.test(binding.base_sha)) deny('review_requires_full_sha');
     if (!digest.test(binding.subject_digest)) deny('review_subject_missing');
     const executor = binding.executor ?? profile.executor;
-    const arbiter = profile.arbiter === undefined ? SOL_ARBITER : profile.arbiter;
+    const { arbiter = DEFAULT_ARBITER } = profile;
     const policy = reviewPanelPolicy(profile.reviewPanel);
     options.signal?.throwIfAborted();
     const risk = policy.mode === 'dynamic' ? await measureRisk(binding) : undefined;

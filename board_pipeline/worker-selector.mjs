@@ -8,9 +8,9 @@
 // чистый worktree и HEAD === base_sha. Неизвестный исход — uncertain без
 // второго писателя.
 
-import { executorFamily, fusionModelMeta, l2RunnableSpec, ReviewDenied } from './review-runner.mjs';
+import { assertCrossFamily, executorFamily, fusionModelMeta, l2RunnableSpec, ReviewDenied } from './review-runner.mjs';
 import { isWorkerThreadId } from './worker-runtime.mjs';
-import { NEON_CRITIC, SOL_ARBITER, detectStalledReview, isNeonArbiter } from './review-policy.mjs';
+import { NEON_CRITIC, OPUS_ARBITER, detectStalledReview, isNeonArbiter } from './review-policy.mjs';
 import {
   DEFAULT_MIN_OBSERVATIONS,
   modelKey,
@@ -23,7 +23,9 @@ import {
 // согласованных резерва независимых семейств. Резерв, нарушающий
 // кросс-семейственную триаду конкретного маршрута, пропускается — маршрут
 // продолжается по следующему кандидату.
-export const PRIMARY_WORKER = Object.freeze({ provider: 'acp-devin', model: 'swe-2-1-medium' });
+export const PRIMARY_WORKER = Object.freeze({
+  provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium',
+});
 export const NARROW_RESERVE_PI = Object.freeze({
   provider: 'pi',
   model: 'opencode-go/deepseek-v4.1-flash',
@@ -36,7 +38,7 @@ export const FALLBACK_ANTIGRAVITY_NEON = Object.freeze({
 
 // Дефолтный критик и арбитр третьего независимого семейства.
 export const DEFAULT_CRITIC = NEON_CRITIC;
-export const DEFAULT_ARBITER = SOL_ARBITER;
+export const DEFAULT_ARBITER = Object.freeze({ ...OPUS_ARBITER, reasoningLevel: 'high' });
 
 const DETERMINISTIC_GATES = new Set(['l1', 'tamper', 'l3', 'scope_fence']);
 const GATE_BY_REASON = new Map([
@@ -89,10 +91,7 @@ export function retiredProviderViolation(spec) {
   return null;
 }
 
-// Упорядоченный план исполнителей маршрута: первичный acp-devin/swe-2-1-medium,
-// затем согласованные резервы независимых семейств. Фактическая пригодность
-// резерва решается попыткой: нарушитель триады пропускается, подтверждённый
-// отказ допускает переход только при доказанной чистоте worktree.
+// Try Fusion first; only a confirmed refusal on a clean worktree permits a reserve.
 export function selectWorker() {
   return [PRIMARY_WORKER, NARROW_RESERVE_PI, FALLBACK_ANTIGRAVITY_NEON];
 }
@@ -1009,18 +1008,21 @@ function opusQuotaAvailable(quota) {
 // reason: 'escalation_reviewer_unavailable' } — ни один вариант не
 // сохраняет инвариант.
 export function selectEscalationReviewer({ trigger, quota, triad } = {}) {
-  const workerFam = workerFamily(triad?.worker ?? triad?.executor);
-  const criticFam = workerFamily(triad?.critic);
-  // Попарная проверка триады: оба семейства аттестованы и различны — до
-  // выбора Opus 5.5 и до любого fallback. Совпавшая или неизвестная пара не
-  // доказывает независимость — отказ.
-  if (workerFam === null || criticFam === null || workerFam === criticFam) {
+  const worker = triad?.worker ?? triad?.executor;
+  const critic = triad?.critic;
+  const independentPair = (a, b) => {
+    try {
+      assertCrossFamily(a, b);
+      return true;
+    } catch (error) {
+      if (!(error instanceof ReviewDenied)) throw error;
+      return false;
+    }
+  };
+  if (!independentPair(worker, critic)) {
     return { outcome: 'rejected', reason: 'escalation_triad_invalid', reviewer: null };
   }
-  const independent = spec => {
-    const family = workerFamily(spec);
-    return family !== null && family !== workerFam && family !== criticFam;
-  };
+  const independent = spec => independentPair(worker, spec) && independentPair(critic, spec);
   const fallback = reason => {
     for (const spec of ESCALATION_FALLBACKS) {
       if (independent(spec)) {

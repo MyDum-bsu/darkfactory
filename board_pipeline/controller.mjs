@@ -255,9 +255,10 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // Unconfirmed external effects never become another spawn, tell or settle on restart.
 // workerSelector (опционально, обратная совместимость) реализует политику выбора
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
-export async function advance({ route, state, board, bb, submissions, verify, authorize,
+export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
   recoverInterruptedChecking = false, workingTimeoutMs = 90 * 60 * 1000 }) {
+  const workerRuntime = worker ?? bb;
   checkRoute(route);
   // Wall-clock бюджет фазы 'working': зависший воркер не может продлевать
   // аренду бесконечно. Операторское значение обязано быть конечным
@@ -343,17 +344,17 @@ export async function advance({ route, state, board, bb, submissions, verify, au
     }
     if (record.phase === 'launching' && intent?.kind === 'spawn') {
       if (!await leaseAlive()) return lostLease();
-      if (typeof bb.reconcileSpawn !== 'function') {
+      if (typeof workerRuntime.reconcileSpawn !== 'function') {
         return uncertain(quarantineReason ?? 'spawn_outcome_unconfirmed_quarantine');
       }
-      const res = await bb.reconcileSpawn(attemptOf(record, route)).catch(() => null);
+      const res = await workerRuntime.reconcileSpawn(attemptOf(record, route)).catch(() => null);
       // GUARD:NoDuplicateSpawn — только ровно одно точное совпадение маркера
       // при живой аренде подхватывает тред; empty/ambiguous/ошибка — карантин
-      // с сохранением брони worktree и нулём повторных bb.spawn.
+      // с сохранением брони worktree и нулём повторных workerRuntime.spawn.
       const confirmed = ['matched', 'found'].includes(res?.status) && confirmedThreadId(res.threadId);
       if (hazards.retrySpawnOnEmpty && !confirmed) {
         try {
-          const retried = await bb.spawn(attemptOf(record, route));
+          const retried = await workerRuntime.spawn(attemptOf(record, route));
           if (confirmedThreadId(retried?.threadId)) {
             await save({ phase: 'working', threadId: retried.threadId,
               receipt: { kind: 'spawn', threadId: retried.threadId, confirmed: 'unsafe_retry' } });
@@ -369,10 +370,10 @@ export async function advance({ route, state, board, bb, submissions, verify, au
     }
     if (record.phase === 'returning' && intent?.kind === 'feedback') {
       if (!await leaseAlive()) return lostLease();
-      if (typeof bb.reconcileFeedback !== 'function') {
+      if (typeof workerRuntime.reconcileFeedback !== 'function') {
         return uncertain('feedback_delivery_unconfirmed');
       }
-      const res = await bb.reconcileFeedback({
+      const res = await workerRuntime.reconcileFeedback({
         attempt: attemptOf(record, route),
         feedbackId: intent.feedbackId ?? record.feedbackId,
         threadId: record.threadId,
@@ -535,22 +536,21 @@ export async function advance({ route, state, board, bb, submissions, verify, au
         // ответе reconcileSpawn восстанавливает попытку уже с триадой —
         // worker пишется по факту после выбора исполнителя.
         await save({ triad: { worker: attemptPlan[0], critic: attemptCritic, arbiter: attemptArbiter } });
-        // Приоритет acp-devin/swe-2-1-medium; резерв только при подтверждённом
-        // отказе, неизвестный исход — карантин без второго писателя.
+        // An unknown launch outcome must not start a second writer.
         const selection = await workerSelector.attemptSpawnWithFallback({
           route, attempt: attemptOf(record, route),
           critic: attemptCritic,
           arbiter: attemptArbiter,
           plan: attemptPlan,
-          probe: typeof bb.probeAvailability === 'function' ? w => bb.probeAvailability(w) : undefined,
+          probe: typeof workerRuntime.probeAvailability === 'function' ? w => workerRuntime.probeAvailability(w) : undefined,
           // Перед КАЖДЫМ spawn (включая резерв) запись несёт фактического
           // кандидата: worker триады и executor — это запускаемый, иначе
           // reconcileSpawn восстановил бы первичного из плана.
           onBeforeSpawn: worker => save({ executor: worker,
             triad: { worker, critic: attemptCritic, arbiter: attemptArbiter } }),
-          spawn: envelope => bb.spawn(envelope),
-          inspectWorktree: typeof bb.inspectWorktree === 'function'
-            ? att => bb.inspectWorktree(att) : undefined,
+          spawn: envelope => workerRuntime.spawn(envelope),
+          inspectWorktree: typeof workerRuntime.inspectWorktree === 'function'
+            ? att => workerRuntime.inspectWorktree(att) : undefined,
         });
         if (selection.outcome === 'uncertain') {
           // Неизвестный исход запуска — тот же случай, что обрыв процесса с
@@ -569,7 +569,7 @@ export async function advance({ route, state, board, bb, submissions, verify, au
           // подменить первичного), критик и арбитр — из пина выше.
           triad: { worker: selection.worker, critic: attemptCritic, arbiter: attemptArbiter } };
       } else {
-        launched = await bb.spawn({ ...attemptOf(record, route), bb_thread_id: undefined });
+        launched = await workerRuntime.spawn({ ...attemptOf(record, route), bb_thread_id: undefined });
       }
       if (!confirmedThreadId(launched?.threadId)) throw new Error('No confirmed BB thread');
       // Неизменный якорь старта писателя для фазового бюджета writer: один раз
@@ -591,7 +591,7 @@ export async function advance({ route, state, board, bb, submissions, verify, au
   if (QUESTION_PHASES.has(record.phase)) {
     if (!questionGate) throw new Error('An enrolled owner answer gate is required to resume');
     return advanceQuestion({ record, save, visible, board, gate: questionGate,
-      feedback: ({ feedbackId, answer, question }) => bb.feedback({
+      feedback: ({ feedbackId, answer, question }) => workerRuntime.feedback({
         attempt: attemptOf(record, route), feedbackId, sha: question.checkpoint.sha,
         question, contract: record.contract, reason: 'owner_answer_confirmed',
         evidence: { questionId: question.question_id, ownerAnswer: answer },
@@ -750,8 +750,8 @@ export async function advance({ route, state, board, bb, submissions, verify, au
       // best-effort, карточка видимо блокируется для владельца.
       if (record.phase === 'working' && Number.isFinite(record.workingSince) &&
           Date.now() - record.workingSince > workingTimeoutMs) {
-        if (typeof bb.stop === 'function') {
-          try { await bb.stop(record.threadId); } catch { /* best effort: стоп не отменяет блок */ }
+        if (typeof workerRuntime.stop === 'function') {
+          try { await workerRuntime.stop(record.threadId); } catch { /* best effort: стоп не отменяет блок */ }
         }
         // Свежего хода нет: диагностика ссылается на watermark последнего
         // подтверждённого хода, а не на несуществующий ответ воркера.
@@ -773,11 +773,11 @@ export async function advance({ route, state, board, bb, submissions, verify, au
       (submission === undefined || submission === null);
     if (workerCrashed) {
       const crashResumes = Number.isSafeInteger(record.crashResumes) ? record.crashResumes : 0;
-      if (crashResumes < 2 && typeof bb.resume === 'function') {
+      if (crashResumes < 2 && typeof workerRuntime.resume === 'function') {
         let resumeFailed = false;
         let resumed;
         try {
-          resumed = await bb.resume({ attempt, turnSeq, reason: 'worker_crashed', crashResumes });
+          resumed = await workerRuntime.resume({ attempt, turnSeq, reason: 'worker_crashed', crashResumes });
         } catch {
           resumeFailed = true;
         }
@@ -826,7 +826,7 @@ export async function advance({ route, state, board, bb, submissions, verify, au
       const feedbackId = `${attempt.attempt_id}:twin:${turnSeq}`;
       await save({ ...extraState, phase: 'returning', turnSeq, feedbackId, twinDecision: { question, ...twin },
         intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch, feedbackId, sha, turnSeq } });
-      const sent = await bb.feedback({ attempt, feedbackId, sha, question, contract: record.contract,
+      const sent = await workerRuntime.feedback({ attempt, feedbackId, sha, question, contract: record.contract,
         reason: 'owner_twin_citation', evidence: { citation: twin.citation } }).catch(() => null);
       if (!sent?.confirmed) return reconcileInFlight();
       await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
@@ -1124,7 +1124,7 @@ export async function advance({ route, state, board, bb, submissions, verify, au
       intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
         feedbackId, sha: submission.candidate_sha, turnSeq },
       ...(roundsHistory ? { roundsHistory } : {}), arbitrationUsed });
-    const sent = await bb.feedback({ attempt, feedbackId, sha: submission.candidate_sha,
+    const sent = await workerRuntime.feedback({ attempt, feedbackId, sha: submission.candidate_sha,
       reason: feedbackReason, evidence: feedbackEvidence })
       .catch(() => null);
     if (!sent?.confirmed) return reconcileInFlight();
