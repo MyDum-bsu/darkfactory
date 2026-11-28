@@ -1,0 +1,17 @@
+# Template for the Darkfactory fleet auto-update drain service.
+# Substitute @NODE@, @REPO@, @ROLE@, and @EXTRA_ARGS@ before installation.
+[Unit]
+Description=Drain pending Darkfactory fleet updates
+After=network-online.target default.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+ExecStart=@NODE@ @REPO@/ops/local/df-auto-update.mjs --role @ROLE@ --repo @REPO@ --state-file %h/.local/state/darkfactory/auto-update.json --drain-only @EXTRA_ARGS@
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=false
+StandardOutput=journal
+StandardError=journal

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir as osHomedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,21 +10,41 @@ const execFileAsync = promisify(execFile);
 const ROLES = new Set(['laptop', 'brain', 'hub', 'worker']);
 const DEFAULT_STATE = '.local/state/darkfactory/auto-update.json';
 const NPM_PREFIX = '.npm-global';
-const BUSY_PATTERNS = Object.freeze([
-  /(^|[/\s])agy(?:\s|$)/,
-  /(^|[/\s])devin(?:\s|$)/,
-  /(^|[/\s])pi(?:\s|$)/,
-  /pi-acp/,
+const AGENT_PATTERNS = Object.freeze({
+  agy: /(^|[/\s])agy(?:\s|$)/,
+  devin: /(^|[/\s])devin(?:\s|$)/,
+  pi: /(?:^|[/\s])pi(?:\s|$)|pi-acp/,
+});
+const RUNTIME_PATTERNS = Object.freeze([
   /run-isolated\.mjs(?:\s|$)/,
   /factory-run\.mjs(?:\s|$)/,
   /factory-benchmark\.mjs(?:\s|$)/,
   /board_pipeline\/daemon\.mjs(?:\s|$)/,
-  // hc — CLI herdr-core: активная оркестрация воркеров --runtime hc. Токен
-  // сопоставляется целиком (границы start/слеш/пробел + пробел/конец), иначе
-  // подстроки в 'which'/'dhcpcd' ложно блокировали бы обновление.
   /(^|[/\s])(?:hc|herdr-core|herdr-app|vb)(?:\s|$)/,
   /(?:^|\/)@vercel\/board\/dist\/cli(?:-embedded)?\.mjs(?:\s|$)/,
+  /(?:^|[/\s])@vercel\/board(?:\s|$)/,
 ]);
+const STRICT_MANAGED = new Set(['@vercel/board', 'herdr-core', 'herdr-app']);
+const RESTART_DEFERRED_BUSY = 'restart_deferred_busy';
+const UPDATE_AND_RESTART_DEFERRED_BUSY = 'update_and_restart_deferred_busy';
+const SCOPE_PATTERNS = Object.freeze([
+  ...Object.entries(AGENT_PATTERNS),
+  ...RUNTIME_PATTERNS.map(pattern => ['runtime', pattern]),
+]);
+
+function busyScope(line) {
+  let first = Infinity;
+  let scope = null;
+  for (const [name, pattern] of SCOPE_PATTERNS) {
+    const index = line.search(pattern);
+    if (index >= 0 && index < first) {
+      first = index;
+      scope = name;
+    }
+  }
+  return scope;
+}
+
 const CONTROLLER_DAEMON_PATTERN = /(?:run-isolated|factory-run)\.mjs(?:\s|$)/;
 const DAEMON_FLAG_PATTERN = /(?:^|\s)--daemon(?:\s|$)/;
 
@@ -165,7 +185,7 @@ export function compareVersions(latest, current) {
 export function findBusyProcesses(processText) {
   return String(processText ?? '').split('\n')
     .map(line => line.trim())
-    .filter(line => line && BUSY_PATTERNS.some(pattern => pattern.test(line)));
+    .filter(line => line && busyScope(line) !== null);
 }
 
 export function isControllerDaemonLine(line) {
@@ -215,21 +235,28 @@ async function toolVersion(ctx, command) {
   return result.code === 0 ? outputVersion(result.stdout) ?? outputVersion(result.stderr) : null;
 }
 
-async function strictlyBusy(ctx) {
-  if (ctx.activeBusy) return true; // --force never overrides the managed-runtime fence
+async function strictlyBusy(ctx, name) {
+  if (ctx.blocked(name)) return true;
   try { return (await ctx.checkManagedBusy()) !== false; } catch { return true; }
 }
 
 async function simpleToolComponent(ctx, name, command, guarded = false) {
   const result = baseComponent(name);
   if (!await ctx.commandExists(command)) return result;
-  if (guarded && ctx.activeBusy) return finished(result, 'deferred_busy', null, null);
+  if (ctx.blocked(name)) return finished(result, 'deferred_busy', null, null);
   const before = await toolVersion(ctx, command);
   if (guarded && !before) throw new Error(`${command} --version failed before update`);
   const planned = [commandLine(command, ['update'])];
-  if (guarded && await strictlyBusy(ctx)) return finished(result, 'deferred_busy', before, before);
+  if (guarded && await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
   if (ctx.dryRun) return finished(result, 'dry_run', before, before, { planned });
-  await mustRun(ctx, command, ['update'], { timeoutMs: 10 * 60_000 });
+  if (command === 'devin' && await ctx.commandExists('script')) {
+    await mustRun(ctx, 'script', ['-qefc', 'devin update', '/dev/null'], {
+      timeoutMs: 10 * 60_000,
+      env: { ...ctx.env, TERM: 'dumb', CI: '1', NO_COLOR: '1' },
+    });
+  } else {
+    await mustRun(ctx, command, ['update'], { timeoutMs: 10 * 60_000 });
+  }
   const after = await toolVersion(ctx, command);
   if (guarded && !after) return finished(result, 'failed', before, null, { error: `${command} --version failed after update` });
   return finished(result, before && after && before !== after ? 'updated' : 'already_current', before, after);
@@ -238,22 +265,14 @@ async function simpleToolComponent(ctx, name, command, guarded = false) {
 async function bbComponent(ctx) {
   const result = baseComponent('bb');
   if (!await ctx.commandExists('bb')) return result;
+  if (ctx.blocked('bb')) return finished(result, 'deferred_busy', null, null);
   const before = await toolVersion(ctx, 'bb');
-  const commands = [
-    ['bb', ['updates', 'apply']],
-    ['bb', ['plugin', 'update', '--all', '--yes']],
-  ];
-  const planned = commands.map(([command, args]) => commandLine(command, args));
+  const args = ['plugin', 'update', '--all', '--yes'];
+  const planned = [commandLine('bb', args)];
   if (ctx.dryRun) return finished(result, 'dry_run', before, before, { planned });
-  const errors = [];
-  for (const [command, args] of commands) {
-    const run = await ctx.runner(command, args, { timeoutMs: 10 * 60_000 });
-    if (run.code !== 0) errors.push(failure(command, args, run).message);
-  }
+  const run = await ctx.runner('bb', args, { timeoutMs: 10 * 60_000 });
   const after = await toolVersion(ctx, 'bb');
-  if (errors.length) {
-    return finished(result, 'failed', before, after, { error: errors.join('; ') });
-  }
+  if (run.code !== 0) return finished(result, 'failed', before, after, { error: failure('bb', args, run).message });
   return finished(result, before && after && before !== after ? 'updated' : 'already_current', before, after);
 }
 
@@ -305,7 +324,7 @@ async function managedPackageComponent(ctx, name, command) {
   if (!layout) return name === 'herdr-app' ? simpleToolComponent(ctx, name, command, true) : result;
   const { file, prefix, global, bin } = layout;
   const before = await readPackageVersion(ctx, file);
-  if (await strictlyBusy(ctx)) return finished(result, 'deferred_busy', before, before);
+  if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
   const view = await mustRun(ctx, 'npm', ['view', name, 'version'], { timeoutMs: 60_000 });
   const latest = view.stdout.trim(), from = parseSemver(before), to = parseSemver(latest);
   if (!from || !to) throw new Error(`invalid installed or registry ${name} version`);
@@ -317,7 +336,7 @@ async function managedPackageComponent(ctx, name, command) {
   const args = ['install', ...(global ? ['-g'] : ['--save-exact']), `${name}@${latest}`, '--prefix', prefix];
   if (ctx.dryRun) return finished(result, 'dry_run', before, before,
     { latest, planned: [commandLine('npm', args), `${bin} --version`, ...(command === 'vb' ? [`${bin} conformance --url <scratch>`] : [])] });
-  if (await strictlyBusy(ctx)) return finished(result, 'deferred_busy', before, before, { latest });
+  if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before, { latest });
   await mustRun(ctx, 'npm', args, { timeoutMs: 10 * 60_000 });
   const after = await readPackageVersion(ctx, file);
   try {
@@ -343,6 +362,7 @@ async function hexComponent(ctx) {
   const result = baseComponent('hex');
   if (ctx.role !== 'laptop') return finished(result, 'skipped_role', null, null);
   if (!await ctx.commandExists('hex')) return result;
+  if (ctx.blocked('hex')) return finished(result, 'deferred_busy', null, null);
   return finished(result, 'checked', null, null, await probeHex(ctx.runner));
 }
 
@@ -353,6 +373,23 @@ async function readPackageVersion(ctx, file) {
   } catch {
     return null;
   }
+}
+
+async function restartHubServices(ctx, services) {
+  let busy = true;
+  try {
+    busy = (await ctx.checkActiveBusy()) !== false;
+  } catch {
+    // The initial busy value already fails closed.
+  }
+  if (busy) {
+    return {
+      restart: 'deferred_busy',
+      note: 'restart deferred: active work detected after install',
+    };
+  }
+  await mustRun(ctx, 'systemctl', ['--user', 'restart', ...services], { timeoutMs: 30_000 });
+  return { restart: 'restarted' };
 }
 
 async function npmPackageComponent(ctx, spec) {
@@ -370,20 +407,44 @@ async function npmPackageComponent(ctx, spec) {
       break;
     }
   }
-  if (packageName === null) return result;
+  if (packageName === null) {
+    if (spec.name === 'pi' && await ctx.pathExists(join(ctx.home, '.pi/agent/install/current-version'))) {
+      return simpleToolComponent(ctx, 'pi', 'pi');
+    }
+    return result;
+  }
   const before = await readPackageVersion(ctx, packageFile);
+  if (ctx.blocked(spec.name)) return finished(result, 'deferred_busy', before, before);
+  const restartServices = spec.restartServices ?? (spec.restartService ? [spec.restartService] : []);
+  const restartArgs = ['--user', 'restart', ...restartServices];
+  const restartPlan = commandLine('systemctl', restartArgs);
+  const restartReason = spec.name === 'bb-app' ? ctx.items['bb-app']?.reason : null;
+  const restartOwed = [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(restartReason);
+  const canRestart = restartServices.length > 0 && ctx.role === 'hub';
+
+  if (ctx.drainOnly && restartReason === RESTART_DEFERRED_BUSY && canRestart) {
+    if (ctx.dryRun) return finished(result, 'dry_run', before, before, { planned: [restartPlan] });
+    const restart = await restartHubServices(ctx, restartServices);
+    return finished(result, 'already_current', before, before, restart);
+  }
+
   const viewArgs = ['view', packageName, 'version'];
   const latestRun = await mustRun(ctx, 'npm', viewArgs, { timeoutMs: 60_000 });
   const latest = latestRun.stdout.trim();
   if (!compareVersions(latest, before)) {
-    if (ctx.dryRun) return finished(result, 'dry_run', before, before, { planned: [commandLine('npm', viewArgs)] });
-    return finished(result, 'already_current', before, before, { latest });
+    if (ctx.dryRun) {
+      const planned = [commandLine('npm', viewArgs)];
+      if (restartOwed && canRestart) planned.push(restartPlan);
+      return finished(result, 'dry_run', before, before, { planned });
+    }
+    let extra = { latest };
+    if (restartOwed && canRestart) extra = { ...extra, ...await restartHubServices(ctx, restartServices) };
+    return finished(result, 'already_current', before, before, extra);
   }
   const installArgs = ['install', '-g', `${packageName}@${latest}`, '--prefix', prefix];
-  const restartServices = spec.restartServices ?? (spec.restartService ? [spec.restartService] : []);
   if (ctx.dryRun) {
     const planned = [commandLine('npm', viewArgs), commandLine('npm', installArgs)];
-    if (restartServices.length) planned.push(commandLine('systemctl', ['--user', 'restart', ...restartServices]));
+    if (canRestart) planned.push(restartPlan);
     return finished(result, 'dry_run', before, before, { planned });
   }
   await mustRun(ctx, 'npm', installArgs, { timeoutMs: 10 * 60_000 });
@@ -397,22 +458,9 @@ async function npmPackageComponent(ctx, spec) {
       await mustRun(ctx, 'npm', ['ls', '-g', packageName, '--prefix', prefix], { timeoutMs: 30_000 });
     }
   }
-  const extra = { latest };
-  if (restartServices.length && ctx.role === 'hub' && before !== after) {
-    let busyNow = ctx.activeBusy;
-    if (typeof ctx.checkActiveBusy === 'function') {
-      try {
-        busyNow = Boolean(await ctx.checkActiveBusy() ?? ctx.activeBusy);
-      } catch {
-        busyNow = true;
-      }
-    }
-    if (busyNow) {
-      extra.restart = 'deferred_busy';
-      extra.note = 'restart deferred: active work detected after install';
-    } else {
-      await mustRun(ctx, 'systemctl', ['--user', 'restart', ...restartServices], { timeoutMs: 30_000 });
-    }
+  let extra = { latest };
+  if (canRestart && (before !== after || restartOwed)) {
+    extra = { ...extra, ...await restartHubServices(ctx, restartServices) };
   }
   return finished(result, before !== after ? 'updated' : 'already_current', before, after, extra);
 }
@@ -421,6 +469,7 @@ async function gitRepoComponent(ctx) {
   const result = baseComponent('darkfactory');
   const repo = ctx.repo;
   if (!repo || !await ctx.pathExists(repo)) return result;
+  if (ctx.blocked('darkfactory')) return finished(result, 'deferred_busy', null, null);
   const git = args => ctx.runner('git', ['-C', repo, ...args], { timeoutMs: 60_000 });
   const inside = await git(['rev-parse', '--is-inside-work-tree']);
   if (inside.code !== 0 || inside.stdout.trim() !== 'true') return result;
@@ -456,6 +505,7 @@ async function gitmarkComponent(ctx) {
   const result = baseComponent('gitmark');
   const script = join(ctx.repo, 'ops/memory-index/gitmark.py');
   if (!ctx.repo || !await ctx.pathExists(script) || !await ctx.commandExists('python3')) return result;
+  if (ctx.blocked('gitmark')) return finished(result, 'deferred_busy', null, null);
   const roots = [ctx.repo];
   if (ctx.hubDocs && await ctx.pathExists(ctx.hubDocs)) roots.push(ctx.hubDocs);
   const before = await indexState(ctx, ctx.repo);
@@ -492,44 +542,26 @@ function componentSpecs(ctx) {
   ];
 }
 
-async function plannedBusyComponents(ctx) {
-  const components = [];
-  const add = (name, applicable) => {
-    if (applicable) components.push({ ...baseComponent(name), status: 'deferred_busy' });
-  };
-  add('agy', await ctx.commandExists('agy'));
-  add('devin', await ctx.commandExists('devin'));
-  add('bb', await ctx.commandExists('bb'));
-  const prefix = join(ctx.home, NPM_PREFIX);
-  add('bb-app', ['laptop', 'hub'].includes(ctx.role) &&
-    await ctx.pathExists(join(prefix, 'lib', 'node_modules', 'bb-app', 'package.json')));
-  add('pi', await ctx.pathExists(join(prefix, 'lib', 'node_modules', '@mariozechner', 'pi-coding-agent', 'package.json')) ||
-    await ctx.pathExists(join(prefix, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json')));
-  add('@vercel/board', await managedNpmInstall(ctx.home, '@vercel/board', 'vb', ctx.pathExists));
-  add('herdr-core', await ctx.commandExists('hc'));
-  add('herdr-app', await ctx.commandExists('herdr-app') || await managedNpmInstall(ctx.home, 'herdr-app', 'herdr-app', ctx.pathExists));
-  add('hex', ctx.role === 'laptop' && await ctx.commandExists('hex'));
-  add('darkfactory', ctx.repo && await ctx.pathExists(ctx.repo));
-  add('gitmark', ctx.repo && await ctx.pathExists(join(ctx.repo, 'ops/memory-index/gitmark.py')));
-  return components;
-}
-
 export function normalizeOptions(options = {}, deps = {}) {
   const home = defaultHome(deps);
   const role = options.role;
   if (!ROLES.has(role)) throw new Error(`role must be one of: ${[...ROLES].join(', ')}`);
   const stateFile = expandHome(options.stateFile ?? join(home, DEFAULT_STATE), home);
+  const pendingFile = options.pendingFile ?? join(dirname(stateFile), 'auto-update-pending.json');
   const repo = expandHome(options.repo ?? join(home, 'projects', 'darkfactory'), home);
   const hubDocs = options.hubDocs ? expandHome(options.hubDocs, home) : null;
-  for (const [name, path] of [['state-file', stateFile], ['repo', repo], ['hub-docs', hubDocs]]) {
+  for (const [name, path] of [['state-file', stateFile], ['pending-file', pendingFile], ['repo', repo], ['hub-docs', hubDocs]]) {
     if (path !== null && !isAbsolute(path)) throw new Error(`${name} must be an absolute path`);
   }
+  if (resolve(stateFile) === resolve(pendingFile)) throw new Error('state-file and pending-file must be different paths');
   return {
     role,
     dryRun: options.dryRun === true,
     force: options.force === true,
+    drainOnly: options.drainOnly === true,
     json: options.json === true,
     stateFile,
+    pendingFile,
     repo,
     hubDocs,
   };
@@ -545,7 +577,7 @@ async function writeStateAtomic(file, report) {
   tmpFileCounter = (tmpFileCounter + 1) % Number.MAX_SAFE_INTEGER;
   const tmp = join(dirname(file),
     `.auto-update.${process.pid}.${Date.now()}.${tmpFileCounter}.tmp`);
-  await writeFile(tmp, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(tmp, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   await rename(tmp, file);
 }
 
@@ -568,9 +600,9 @@ async function scanBusyProcesses(ctx, deps, strict = false) {
     }
   }
   const busyProcesses = [];
-  if (typeof processText !== 'string' || (deps.processList === undefined && !processText.trim())) processScanFailed = true;
+  if (typeof processText !== 'string' || !processText.trim()) processScanFailed = true;
   for (const line of findBusyProcesses(processText)) {
-    if (!strict && isControllerDaemonLine(line)) {
+    if (!strict && busyScope(line) === 'runtime' && isControllerDaemonLine(line)) {
       if (await controllerDaemonBusy(line, deps)) busyProcesses.push(line);
     } else {
       busyProcesses.push(line);
@@ -580,32 +612,162 @@ async function scanBusyProcesses(ctx, deps, strict = false) {
   return busyProcesses;
 }
 
+function pendingFileError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+async function readPending(file, names) {
+  let raw;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { items: {} };
+    throw pendingFileError('pending_file_unreadable', `pending file is unreadable: ${error.message}`);
+  }
+  if (!raw.trim()) return { items: {} };
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw pendingFileError('pending_file_invalid', 'pending file is not valid JSON');
+  }
+  if (!isPlainObject(parsed) || parsed.version !== 1 || !isPlainObject(parsed.items)) {
+    throw pendingFileError('pending_file_invalid', 'pending file has an invalid queue envelope');
+  }
+  const items = {};
+  for (const [name, entry] of Object.entries(parsed.items)) {
+    if (!names.has(name) || !isPlainObject(entry) ||
+        typeof entry.reason !== 'string' || typeof entry.queuedAt !== 'string') {
+      throw pendingFileError('pending_file_invalid', 'pending file has an invalid queue item');
+    }
+    items[name] = { reason: entry.reason, queuedAt: entry.queuedAt };
+  }
+  return { items };
+}
+
+async function withQueueLock(file, run) {
+  const dir = dirname(file);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const handle = await open(dir, 'r');
+  try {
+    // flock inherits the open file description; our descriptor keeps the lock until close.
+    await new Promise((resolve, reject) => {
+      const child = spawn('flock', ['--exclusive', '3'], { stdio: ['ignore', 'ignore', 'ignore', handle.fd] });
+      child.once('error', reject);
+      child.once('exit', code => code === 0 ? resolve() : reject(new Error('pending_file_lock_failed')));
+    });
+    return await run();
+  } finally {
+    await handle.close();
+  }
+}
+
+function pendingErrorReport(report, error) {
+  report.status = 'partial_failure';
+  report.ok = false;
+  report.error = error.code ?? 'pending_file_invalid';
+  return report;
+}
+
 export async function runAutoUpdate(options = {}, deps = {}) {
   const normalized = normalizeOptions(options, deps);
   const home = defaultHome(deps);
   const ctx = {
     ...normalized,
     home,
+    env: deps.env ?? process.env,
+    items: {},
     runner: deps.runner ?? defaultRunner,
     spawnBoard: deps.spawnBoard ?? spawn,
     pathExists: deps.pathExists ?? defaultPathExists,
     commandExists: deps.commandExists ?? (command => defaultCommandExists(command, deps.env ?? process.env)),
     nowMs: deps.nowMs ?? (() => Date.now()),
   };
-  ctx.checkManagedBusy = deps.checkActiveBusy ?? (async () => (await scanBusyProcesses(ctx, deps, true)).length > 0);
-  ctx.checkActiveBusy = deps.checkActiveBusy ?? (async () => (await scanBusyProcesses(ctx, deps)).length > 0);
-  const busyProcesses = await scanBusyProcesses(ctx, deps);
-  ctx.activeBusy = busyProcesses.length > 0;
-
+  const specs = componentSpecs(ctx);
+  const componentNames = new Set(specs.map(([name]) => name));
   const startedAt = new Date(ctx.nowMs()).toISOString();
-  let components;
-  let status;
-  if (ctx.activeBusy && !ctx.force) {
-    components = await plannedBusyComponents(ctx);
-    status = 'deferred_busy';
-  } else {
-    components = [];
-    for (const [name, spec] of componentSpecs(ctx)) {
+  const report = {
+    timestamp: startedAt,
+    role: ctx.role,
+    busy: false,
+    busyProcesses: [],
+    dryRun: ctx.dryRun,
+    forced: ctx.force,
+    drainOnly: ctx.drainOnly,
+    status: 'ok',
+    components: [],
+    pending: [],
+    ok: true,
+  };
+
+  if (ctx.drainOnly) {
+    try {
+      const early = await readPending(ctx.pendingFile, componentNames);
+      if (Object.keys(early.items).length === 0) {
+        report.status = 'noop_empty_queue';
+        return report;
+      }
+    } catch (error) {
+      return pendingErrorReport(report, error);
+    }
+  }
+
+  return withQueueLock(ctx.pendingFile, async () => {
+    let pending;
+    try {
+      pending = await readPending(ctx.pendingFile, componentNames);
+    } catch (error) {
+      return pendingErrorReport(report, error);
+    }
+    const items = pending.items;
+    ctx.items = items;
+    if (ctx.drainOnly && Object.keys(items).length === 0) {
+      report.status = 'noop_empty_queue';
+      return report;
+    }
+
+    const scopes = new Set();
+    const observed = new Set();
+    const scan = async (strict = false) => {
+      const lines = await scanBusyProcesses(ctx, deps, strict);
+      for (const line of lines) {
+        const globallyRelevant = !strict || !isControllerDaemonLine(line);
+        if (line === 'process_scan_unavailable') {
+          scopes.add(line);
+        } else {
+          const scope = busyScope(line);
+          if (scope !== null && globallyRelevant) {
+            scopes.add(scope);
+            observed.add(line);
+          }
+        }
+      }
+      return lines;
+    };
+    if (deps.checkActiveBusy == null) {
+      ctx.checkManagedBusy = async () =>
+        (await scan(true)).some(line => line === 'process_scan_unavailable' || busyScope(line) === 'runtime');
+      ctx.checkActiveBusy = async () => (await scan()).length > 0;
+    } else {
+      ctx.checkManagedBusy = deps.checkActiveBusy;
+      ctx.checkActiveBusy = deps.checkActiveBusy;
+    }
+    await scan();
+    ctx.blocked = name => scopes.has('process_scan_unavailable') ||
+      (scopes.has('runtime') && (STRICT_MANAGED.has(name) || !ctx.force && ['darkfactory', 'gitmark'].includes(name))) ||
+      (!ctx.force && scopes.has(name));
+
+    const selectedSpecs = ctx.drainOnly ? specs.filter(([name]) => Object.hasOwn(items, name)) : specs;
+    const components = [];
+    for (const [name, spec] of selectedSpecs) {
       const started = ctx.nowMs();
       let component;
       try {
@@ -617,23 +779,57 @@ export async function runAutoUpdate(options = {}, deps = {}) {
       if (component.error === undefined) component.error = null;
       components.push(component);
     }
+
+    const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required']);
+    if (!ctx.dryRun) {
+      for (const component of components) {
+        const prior = items[component.name];
+        const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
+        if (deferred) {
+          let reason;
+          if (component.restart === 'deferred_busy') {
+            reason = RESTART_DEFERRED_BUSY;
+          } else if (component.name === 'bb-app' &&
+              [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {
+            reason = ctx.drainOnly && prior.reason === RESTART_DEFERRED_BUSY ?
+              RESTART_DEFERRED_BUSY : UPDATE_AND_RESTART_DEFERRED_BUSY;
+          } else {
+            reason = scopes.has('process_scan_unavailable') ? 'process_scan_unavailable' : 'deferred_busy';
+          }
+          items[component.name] = {
+            reason,
+            queuedAt: prior?.queuedAt ?? startedAt,
+          };
+        } else if (resolved.has(component.status)) {
+          delete items[component.name];
+        }
+      }
+    }
+
     const failed = components.some(component => component.status === 'failed');
-    status = ctx.dryRun ? 'dry_run' : failed ? 'partial_failure' : 'ok';
-  }
-  const ok = !components.some(component => component.status === 'failed');
-  const report = {
-    timestamp: startedAt,
-    role: ctx.role,
-    busy: ctx.activeBusy,
-    busyProcesses: busyProcesses.slice(0, 20),
-    dryRun: ctx.dryRun,
-    forced: ctx.force,
-    status,
-    components,
-    ok,
-  };
-  await writeStateAtomic(ctx.stateFile, report);
-  return report;
+    const anyDeferred = components.some(component => component.status === 'deferred_busy' || component.restart === 'deferred_busy');
+    const anyCompletedApplicable = components.some(component =>
+      ['updated', 'already_current', 'checked', 'review_required'].includes(component.status) &&
+      component.restart !== 'deferred_busy');
+    report.status = failed ? 'partial_failure' : ctx.dryRun ? 'dry_run' :
+      anyDeferred ? (anyCompletedApplicable ? 'partial_deferred' : 'deferred_busy') : 'ok';
+    report.busyProcesses = (scopes.has('process_scan_unavailable') ?
+      ['process_scan_unavailable', ...observed] : [...observed]).slice(0, 20);
+    report.busy = report.busyProcesses.length > 0;
+    report.components = components;
+    report.pending = Object.keys(items).sort();
+    report.ok = !failed;
+
+    if (!ctx.dryRun) {
+      await writeStateAtomic(ctx.pendingFile, {
+        version: 1,
+        updatedAt: startedAt,
+        items,
+      });
+    }
+    await writeStateAtomic(ctx.stateFile, report);
+    return report;
+  });
 }
 
 export function parseCli(argv) {
@@ -642,8 +838,10 @@ export function parseCli(argv) {
     options: {
       role: { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
+      'drain-only': { type: 'boolean', default: false },
       force: { type: 'boolean', default: false },
       'state-file': { type: 'string' },
+      'pending-file': { type: 'string' },
       repo: { type: 'string' },
       'hub-docs': { type: 'string' },
       json: { type: 'boolean', default: false },
@@ -655,8 +853,10 @@ export function parseCli(argv) {
   return {
     role: values.role,
     dryRun: values['dry-run'],
+    drainOnly: values['drain-only'],
     force: values.force,
     stateFile: values['state-file'],
+    pendingFile: values['pending-file'],
     repo: values.repo,
     hubDocs: values['hub-docs'],
     json: values.json,
@@ -672,14 +872,16 @@ function printHuman(report) {
     const error = component.error ? ` error=${component.error}` : '';
     console.log(`${component.name}: ${component.status}${versions}${detail}${error}`);
   }
-  console.log(`state: report written atomically`);
+  if (report.error) console.log(`error: ${report.error}; state not written`);
+  else if (report.status === 'noop_empty_queue') console.log('state: not written (noop empty queue)');
+  else console.log(`state: report written atomically`);
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try {
     const options = parseCli(process.argv.slice(2));
     if (options.help) {
-      console.log('usage: df-auto-update.mjs --role laptop|brain|hub|worker [--dry-run] [--force] [--state-file PATH] [--repo PATH] [--hub-docs PATH] [--json]');
+      console.log('usage: df-auto-update.mjs --role laptop|brain|hub|worker [--dry-run] [--drain-only] [--force] [--state-file PATH] [--pending-file PATH] [--repo PATH] [--hub-docs PATH] [--json]');
     } else {
       const report = await runAutoUpdate(options);
       if (options.json) console.log(JSON.stringify(report, null, 2));

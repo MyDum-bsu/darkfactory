@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { attemptRecordBusy, compareVersions, controllerDaemonBusy, controllerDaemonStateDir,
-  findBusyProcesses, isControllerDaemonLine, runAutoUpdate } from './df-auto-update.mjs';
+  findBusyProcesses, isControllerDaemonLine, normalizeOptions, parseCli, runAutoUpdate } from './df-auto-update.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'df-auto-update-test-'));
@@ -23,12 +23,13 @@ async function fixture(t) {
   await writeFile(join(home, '.npm-global/bin/bb'), '#!/bin/sh\n');
   await mkdir(join(repo, '.gitmark'), { recursive: true });
   await writeFile(join(repo, '.gitmark/index.db'), '0');
-  return { root, home, repo, stateFile, hubDocs: join(root, 'hub-docs') };
+  return { root, home, repo, stateFile, pendingFile: join(root, 'state', 'auto-update-pending.json'), hubDocs: join(root, 'hub-docs') };
 }
 
 function isMutating([command, args]) {
   const line = [command, ...args].join(' ');
   return args[0] === 'update' ||
+    command === 'script' && args[1] === 'devin update' ||
     line.includes('bb updates apply') ||
     line.includes('bb plugin update --all') ||
     args[0] === 'install' ||
@@ -37,25 +38,29 @@ function isMutating([command, args]) {
     line.includes('gitmark.py index');
 }
 
+const idleProcesses = '1 /sbin/init';
+
 function fakeHarness(env, overrides = {}) {
   const calls = [];
   let agyVersion = 'agy 1.0.0';
   let devinVersion = 'devin 1.0.0';
   let bbVersion = 'bb 1.0.0';
+  let piVersion = '2.0.0';
   let head = 'a'.repeat(40);
   const versions = { 'bb-app': '1.1.0', '@mariozechner/pi-coding-agent': '2.1.0' };
   const writePackage = async (pkg, version) => {
     const file = join(env.home, '.npm-global/lib/node_modules', ...pkg.split('/'), 'package.json');
     await writeFile(file, `${JSON.stringify({ version })}\n`);
   };
-  const runner = async (command, args = []) => {
-    calls.push([command, args]);
+  const runner = async (command, args = [], options = {}) => {
+    calls.push([command, args, options]);
     const line = [command, ...args].join(' ');
     const ok = stdout => ({ code: 0, stdout, stderr: '' });
-    if (command === 'ps') return ok('');
+    if (command === 'ps') return ok(idleProcesses);
     if (args[0] === '--version' && command === 'agy') return ok(`${agyVersion}\n`);
     if (args[0] === '--version' && command === 'devin') return ok(`${devinVersion}\n`);
     if (args[0] === '--version' && command === 'bb') return ok(`${bbVersion}\n`);
+    if (args[0] === '--version' && command === 'pi') return ok(`${piVersion}\n`);
     if (command === 'agy' && args[0] === 'update') {
       if (overrides.failAgy) return { code: 1, stdout: '', stderr: 'agy failed' };
       agyVersion = 'agy 1.1.0';
@@ -63,6 +68,14 @@ function fakeHarness(env, overrides = {}) {
     }
     if (command === 'devin' && args[0] === 'update') {
       devinVersion = 'devin 1.1.0';
+      return ok('updated\n');
+    }
+    if (command === 'script' && args[1] === 'devin update') {
+      devinVersion = 'devin 1.1.0';
+      return ok('updated\n');
+    }
+    if (command === 'pi' && args[0] === 'update') {
+      piVersion = '2.1.0';
       return ok('updated\n');
     }
     if (command === 'bb' && (line === 'bb updates apply' || line === 'bb plugin update --all --yes')) {
@@ -100,8 +113,8 @@ function fakeHarness(env, overrides = {}) {
     calls,
     runner,
     homedir: env.home,
-    processList: overrides.processList ?? '',
-    commandExists: async command => ['agy', 'devin', 'bb', 'python3'].includes(command),
+    processList: overrides.processList ?? idleProcesses,
+    commandExists: async command => (overrides.commands ?? ['agy', 'devin', 'bb', 'python3']).includes(command),
   };
 }
 
@@ -109,23 +122,80 @@ function options(env, role, extra = {}) {
   return { role, repo: env.repo, stateFile: env.stateFile, hubDocs: env.hubDocs, ...extra };
 }
 
-for (const busyLine of [
-  '123 /usr/local/bin/agy worker',
-  '456 /opt/devin/devin run',
-  '789 node /factory/board_pipeline/run-isolated.mjs --execute',
+test('CLI parses drain-only and pending-file; defaults stay beside the state file', () => {
+  const custom = join(tmpdir(), 'custom-auto-update-pending.json');
+  const parsed = parseCli(['--role', 'worker', '--drain-only', '--pending-file', custom]);
+  assert.equal(parsed.drainOnly, true);
+  assert.equal(normalizeOptions(parsed).pendingFile, custom);
+  assert.throws(() => normalizeOptions({ ...parsed, pendingFile: 'relative' }), /absolute/);
+  assert.throws(() => normalizeOptions({ ...parsed, pendingFile: '~/relative' }), /absolute/);
+
+  const defaults = normalizeOptions(parseCli(['--role', 'worker']));
+  assert.equal(defaults.drainOnly, false);
+  assert.equal(defaults.pendingFile, join(dirname(defaults.stateFile), 'auto-update-pending.json'));
+});
+
+function componentsByName(report) {
+  return Object.fromEntries(report.components.map(component => [component.name, component]));
+}
+
+function commandLines(calls) {
+  return calls.map(([command, args]) => [command, ...args].join(' '));
+}
+
+async function fileSnapshot(file) {
+  try {
+    const [content, meta] = await Promise.all([readFile(file, 'utf8'), stat(file)]);
+    return { exists: true, content, ino: meta.ino, mode: meta.mode & 0o777 };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { exists: false, content: null, ino: null, mode: null };
+    throw error;
+  }
+}
+
+function assertNoToolMutation(calls, tool) {
+  const lines = commandLines(calls);
+  if (tool === 'pi') {
+    assert.ok(!lines.some(line => line === 'pi update' ||
+      line.includes('npm install -g @mariozechner/pi-coding-agent@') ||
+      line.includes('npm install -g @earendil-works/pi-coding-agent@')));
+  } else if (tool === 'devin') {
+    assert.ok(!lines.some(line => line === 'devin update' || line === 'script -qefc devin update /dev/null'));
+  } else {
+    assert.ok(!lines.some(line => line === `${tool} update`));
+  }
+}
+
+for (const [line, tool] of [
+  ['123 /usr/local/bin/agy worker', 'agy'],
+  ['456 /opt/devin/devin run', 'devin'],
+  ['/opt/devin/devin run --runtime hc', 'devin'],
+  ['123 /usr/local/bin/pi --print task', 'pi'],
+  ['123 node /bin/pi-acp', 'pi'],
 ]) {
-  test(`idle guard defers updates while active work exists: ${busyLine}`, async t => {
+  test(`busy ${tool} defers only that tool and the restart obligation: ${line}`, async t => {
     const env = await fixture(t);
-    const harness = fakeHarness(env, { processList: busyLine });
+    const harness = fakeHarness(env, { processList: line });
     const report = await runAutoUpdate(options(env, 'hub'), harness);
-    assert.equal(report.status, 'deferred_busy');
+    assert.equal(report.drainOnly, false);
     assert.equal(report.busy, true);
-    assert.ok(report.components.some(component => component.name === 'agy' && component.status === 'deferred_busy'));
-    assert.equal(report.components.filter(component => component.status === 'deferred_busy').length, 7);
-    assert.equal(harness.calls.filter(isMutating).length, 0);
+    assert.equal(report.ok, true);
+    assert.equal(report.status, 'partial_deferred');
+    assert.deepEqual(report.busyProcesses, [line]);
+    assert.deepEqual(report.pending, [tool, 'bb-app'].sort());
+
+    const byName = componentsByName(report);
+    assert.equal(byName[tool].status, 'deferred_busy');
+    for (const name of ['agy', 'devin', 'pi', 'bb', 'darkfactory', 'gitmark'].filter(name => name !== tool)) {
+      assert.equal(byName[name].status, 'updated', name);
+    }
+    assert.equal(byName['bb-app'].status, 'updated');
+    assert.equal(byName['bb-app'].restart, 'deferred_busy');
+    assertNoToolMutation(harness.calls, tool);
+    assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+
     const persisted = JSON.parse(await readFile(env.stateFile, 'utf8'));
-    assert.equal(persisted.status, 'deferred_busy');
-    assert.equal(persisted.ok, true);
+    assert.deepEqual(persisted, report);
   });
 }
 
@@ -175,6 +245,24 @@ test('continuously running idle controller daemons do not defer updates', async 
   }
 });
 
+function assertFactoryControllerDeferral(report, harness, busyProcesses) {
+  assert.equal(report.status, 'partial_deferred');
+  assert.equal(report.busy, true);
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.busyProcesses, busyProcesses);
+  assert.deepEqual(report.pending, ['bb-app', 'darkfactory', 'gitmark']);
+  const byName = componentsByName(report);
+  for (const name of ['agy', 'devin', 'bb', 'pi']) assert.equal(byName[name].status, 'updated', name);
+  assert.equal(byName.darkfactory.status, 'deferred_busy');
+  assert.equal(byName.gitmark.status, 'deferred_busy');
+  assert.equal(byName['bb-app'].status, 'updated');
+  assert.equal(byName['bb-app'].restart, 'deferred_busy');
+  assert.ok(!harness.calls.some(([command, args]) => command === 'git' &&
+    (args.includes('fetch') || args.includes('pull') || args.includes('reset'))));
+  assert.ok(!harness.calls.some(([command, args]) => command === 'python3' && args.includes('index')));
+  assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+}
+
 test('controller daemon with an active attempt phase defers updates', async t => {
   const env = await fixture(t);
   const stateDir = join(env.root, 'daemon-state-active');
@@ -183,9 +271,7 @@ test('controller daemon with an active attempt phase defers updates', async t =>
   const processList = `999 node /factory/board_pipeline/run-isolated.mjs --execute --daemon --state ${stateDir}`;
   const harness = fakeHarness(env, { processList });
   const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assert.equal(report.status, 'deferred_busy');
-  assert.deepEqual(report.busyProcesses, [processList]);
-  assert.equal(harness.calls.filter(isMutating).length, 0);
+  assertFactoryControllerDeferral(report, harness, [processList]);
 });
 
 test('non-daemon controller workers remain busy even when their attempt is idle', async t => {
@@ -196,31 +282,292 @@ test('non-daemon controller workers remain busy even when their attempt is idle'
   const processList = `999 node /factory/board_pipeline/run-isolated.mjs --execute --state ${stateDir}`;
   const harness = fakeHarness(env, { processList });
   const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assert.equal(report.status, 'deferred_busy');
-  assert.equal(harness.calls.filter(isMutating).length, 0);
+  assertFactoryControllerDeferral(report, harness, [processList]);
 });
 
-test('standalone pi worker processes defer updates', async t => {
-  const env = await fixture(t);
-  const harness = fakeHarness(env, { processList: '123 /usr/local/bin/pi --print task' });
-  const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assert.equal(report.status, 'deferred_busy');
-  assert.equal(harness.calls.filter(isMutating).length, 0);
-});
+for (const processList of [
+  '999 node /factory/ops/factory-run.mjs --execute --runtime hc',
+  'node /factory/ops/factory-run.mjs --worker devin',
+  '999 node /factory/ops/factory-benchmark.mjs',
+  '999 node /factory/board_pipeline/daemon.mjs',
+]) {
+  test(`factory controller variant defers repository and restart obligations: ${processList}`, async t => {
+    const env = await fixture(t);
+    const harness = fakeHarness(env, { processList });
+    const report = await runAutoUpdate(options(env, 'hub'), harness);
+    assertFactoryControllerDeferral(report, harness, [processList]);
+  });
+}
 
-test('process scan failure is fail-closed and defers without mutations', async t => {
+for (const scan of [
+  ['failed', { code: 1, stdout: '', stderr: 'ps unavailable' }],
+  ['empty', { code: 0, stdout: '', stderr: '' }],
+]) {
+  for (const force of [false, true]) {
+    test(`process scan ${scan[0]} is fail-closed and queues exactly applicable updates (force=${force})`, async t => {
+      const env = await fixture(t);
+      const harness = fakeHarness(env);
+      delete harness.processList;
+      const originalRunner = harness.runner;
+      harness.runner = async (command, args = [], runnerOptions = {}) => {
+        if (command === 'ps') {
+          harness.calls.push([command, args, runnerOptions]);
+          return scan[1];
+        }
+        return originalRunner(command, args, runnerOptions);
+      };
+      const report = await runAutoUpdate(options(env, 'hub', { force }), harness);
+      const applicable = ['agy', 'devin', 'bb', 'bb-app', 'pi', 'darkfactory', 'gitmark'].sort();
+      assert.equal(report.status, 'deferred_busy');
+      assert.notEqual(report.status, 'partial_deferred');
+      assert.equal(report.busy, true);
+      assert.equal(report.ok, true);
+      assert.deepEqual(report.busyProcesses, ['process_scan_unavailable']);
+      assert.deepEqual(report.pending, applicable);
+      assert.ok(harness.calls.length > 0);
+      assert.ok(harness.calls.every(([command]) => command === 'ps'));
+
+      const queue = JSON.parse(await readFile(env.pendingFile, 'utf8'));
+      assert.equal(queue.version, 1);
+      assert.equal(typeof queue.updatedAt, 'string');
+      assert.deepEqual(Object.keys(queue.items).sort(), applicable);
+      for (const name of applicable) {
+        assert.equal(typeof queue.items[name].reason, 'string');
+        assert.equal(typeof queue.items[name].queuedAt, 'string');
+      }
+      assert.equal((await stat(env.pendingFile)).mode & 0o777, 0o600);
+    });
+  }
+}
+
+for (const queueCase of [
+  ['missing', null],
+  ['zero-byte', ''],
+  ['empty-items', '{"version":1,"items":{}}\n'],
+]) {
+  test(`drain-only ${queueCase[0]} queue is a no-op without scanning or writing`, async t => {
+    const env = await fixture(t);
+    const customPending = join(env.root, 'state', 'custom-pending.json');
+    await mkdir(dirname(env.stateFile), { recursive: true });
+    const sentinel = '{"sentinel":"keep-me"}\n';
+    await writeFile(env.stateFile, sentinel, { mode: 0o600 });
+    if (queueCase[1] !== null) await writeFile(customPending, queueCase[1], { mode: 0o600 });
+
+    const harness = fakeHarness(env);
+    let processScans = 0, activeProbes = 0;
+    harness.processList = () => { processScans += 1; return idleProcesses; };
+    harness.checkActiveBusy = async () => { activeProbes += 1; return false; };
+    harness.pathExists = harness.commandExists = () => { throw Error('unexpected probe'); };
+    const stateBefore = await fileSnapshot(env.stateFile);
+    const pendingBefore = await fileSnapshot(customPending);
+
+    const report = await runAutoUpdate(options(env, 'worker', {
+      drainOnly: true,
+      pendingFile: customPending,
+    }), harness);
+    assert.equal(report.status, 'noop_empty_queue');
+    assert.deepEqual(report.components, []);
+    assert.deepEqual(report.pending, []);
+    assert.equal(report.busy, false);
+    assert.deepEqual(report.busyProcesses, []);
+    assert.equal(report.ok, true);
+    assert.equal(report.drainOnly, true);
+    assert.equal(processScans, 0);
+    assert.equal(activeProbes, 0);
+    assert.equal(harness.calls.length, 0);
+    assert.deepEqual(await fileSnapshot(env.stateFile), stateBefore);
+    assert.deepEqual(await fileSnapshot(customPending), pendingBefore);
+  });
+}
+
+test('drain-only corrupt queue fails closed without calls or mutations', async t => {
   const env = await fixture(t);
+  const customPending = join(env.root, 'state', 'custom-pending.json');
+  await mkdir(dirname(env.stateFile), { recursive: true });
+  const sentinel = '{"sentinel":"keep-me"}\n';
+  await writeFile(env.stateFile, sentinel, { mode: 0o600 });
+  await writeFile(customPending, '{bad json\n', { mode: 0o600 });
   const harness = fakeHarness(env);
-  delete harness.processList;
-  const originalRunner = harness.runner;
-  harness.runner = async (command, args) => {
-    if (command === 'ps') return { code: 1, stdout: '', stderr: 'ps unavailable' };
-    return originalRunner(command, args);
+  let processScans = 0, activeProbes = 0;
+  harness.processList = () => { processScans += 1; return idleProcesses; };
+  harness.checkActiveBusy = async () => { activeProbes += 1; return false; };
+  const stateBefore = await fileSnapshot(env.stateFile);
+  const pendingBefore = await fileSnapshot(customPending);
+
+  const report = await runAutoUpdate(options(env, 'worker', {
+    drainOnly: true,
+    pendingFile: customPending,
+  }), harness);
+  assert.equal(report.ok, false);
+  assert.equal(report.drainOnly, true);
+  assert.equal(processScans, 0);
+  assert.equal(activeProbes, 0);
+  assert.equal(harness.calls.length, 0);
+  assert.deepEqual(await fileSnapshot(env.stateFile), stateBefore);
+  assert.deepEqual(await fileSnapshot(customPending), pendingBefore);
+});
+
+async function readPendingQueue(file) {
+  return JSON.parse(await readFile(file, 'utf8'));
+}
+
+function assertQueueShape(queue, names) {
+  assert.equal(queue.version, 1);
+  assert.equal(typeof queue.updatedAt, 'string');
+  assert.deepEqual(Object.keys(queue.items).sort(), names.slice().sort());
+  for (const name of names) {
+    assert.equal(typeof queue.items[name].reason, 'string');
+    assert.equal(typeof queue.items[name].queuedAt, 'string');
+  }
+}
+
+async function assertAtomicRewriteWhenChanged(file, before) {
+  const after = await fileSnapshot(file);
+  assert.equal(after.exists, true);
+  if (after.content !== before.content) assert.notEqual(after.ino, before.ino);
+  return after;
+}
+
+test('pending drain retains queuedAt, atomically rewrites, consumes only obligations, then noops', async t => {
+  const env = await fixture(t);
+  let processList = () => '123 /usr/local/bin/agy worker';
+  const harness = fakeHarness(env, { processList: () => processList() });
+
+  const seeded = await runAutoUpdate(options(env, 'hub'), harness);
+  assert.equal(seeded.status, 'partial_deferred');
+  assert.deepEqual(seeded.pending, ['agy', 'bb-app']);
+  let queue = await readPendingQueue(env.pendingFile);
+  assertQueueShape(queue, ['agy', 'bb-app']);
+  const originalQueuedAt = {
+    agy: queue.items.agy.queuedAt,
+    bbApp: queue.items['bb-app'].queuedAt,
   };
-  const report = await runAutoUpdate(options(env, 'worker'), harness);
-  assert.equal(report.status, 'deferred_busy');
-  assert.deepEqual(report.busyProcesses, ['process_scan_unavailable']);
-  assert.equal(harness.calls.filter(isMutating).length, 0);
+  assert.equal((await stat(env.pendingFile)).mode & 0o777, 0o600);
+  let queueSnapshot = await fileSnapshot(env.pendingFile);
+
+  const beforeBusyDrain = harness.calls.length;
+  const busyDrain = await runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness);
+  assert.equal(busyDrain.drainOnly, true);
+  assert.equal(busyDrain.busy, true);
+  assert.deepEqual(busyDrain.pending, ['agy', 'bb-app']);
+  assert.deepEqual(busyDrain.components.map(component => component.name).sort(), ['agy', 'bb-app']);
+  queue = await readPendingQueue(env.pendingFile);
+  assertQueueShape(queue, ['agy', 'bb-app']);
+  assert.equal(queue.items.agy.queuedAt, originalQueuedAt.agy);
+  assert.equal(queue.items['bb-app'].queuedAt, originalQueuedAt.bbApp);
+  queueSnapshot = await assertAtomicRewriteWhenChanged(env.pendingFile, queueSnapshot);
+  const busyDrainCalls = harness.calls.slice(beforeBusyDrain);
+  assert.ok(!busyDrainCalls.some(isMutating));
+  assert.ok(!busyDrainCalls.some(([command]) =>
+    ['devin', 'bb', 'pi', 'git', 'python3', 'systemctl', 'script'].includes(command)));
+
+  processList = () => { throw new Error('scan unavailable'); };
+  const forcedScanFailure = await runAutoUpdate(options(env, 'hub', { force: true, drainOnly: true }), harness);
+  assert.equal(forcedScanFailure.status, 'deferred_busy');
+  queue = await readPendingQueue(env.pendingFile);
+  assertQueueShape(queue, ['agy', 'bb-app']);
+  assert.equal(queue.items['bb-app'].queuedAt, originalQueuedAt.bbApp);
+  queueSnapshot = await assertAtomicRewriteWhenChanged(env.pendingFile, queueSnapshot);
+
+  processList = () => idleProcesses;
+  const beforeIdleDrain = harness.calls.length;
+  const idleDrain = await runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness);
+  assert.equal(idleDrain.drainOnly, true);
+  assert.equal(idleDrain.busy, false);
+  assert.equal(idleDrain.ok, true);
+  assert.deepEqual(idleDrain.pending, []);
+  assert.deepEqual(idleDrain.components.map(component => component.name).sort(), ['agy', 'bb-app']);
+  const idleDrainCalls = harness.calls.slice(beforeIdleDrain);
+  const restartCalls = idleDrainCalls.filter(([command, args]) => command === 'systemctl' &&
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service');
+  assert.equal(restartCalls.length, 1);
+  assert.equal(idleDrainCalls.filter(([command, args]) => command === 'agy' && args[0] === 'update').length, 1);
+  assert.equal(idleDrainCalls.filter(([command, args]) => command === 'npm' && args[0] === 'install').length, 0);
+  assert.ok(!idleDrainCalls.some(([command]) => ['devin', 'bb', 'pi', 'git', 'python3', 'script', 'npm'].includes(command)));
+
+  queue = await readPendingQueue(env.pendingFile);
+  assert.equal(queue.version, 1);
+  assert.deepEqual(queue.items, {});
+  assert.equal((await stat(env.pendingFile)).mode & 0o777, 0o600);
+  await assertAtomicRewriteWhenChanged(env.pendingFile, queueSnapshot);
+  assert.deepEqual(JSON.parse(await readFile(env.stateFile, 'utf8')), idleDrain);
+
+  const beforeNoop = harness.calls.length;
+  const noop = await runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness);
+  assert.equal(noop.status, 'noop_empty_queue');
+  assert.deepEqual(noop.components, []);
+  assert.deepEqual(noop.pending, []);
+  assert.equal(noop.busy, false);
+  assert.equal(noop.ok, true);
+  assert.equal(harness.calls.length, beforeNoop);
+});
+
+test('fresh busy dry-run does not publish phantom pending obligations', async t => {
+  const env = await fixture(t);
+  const harness = fakeHarness(env, { processList: '123 /usr/local/bin/agy worker' });
+  const report = await runAutoUpdate(options(env, 'hub', { dryRun: true }), harness);
+  assert.equal(report.status, 'dry_run');
+  assert.equal(report.busy, true);
+  assert.deepEqual(report.pending, []);
+  assert.equal((await fileSnapshot(env.pendingFile)).exists, false);
+});
+
+test('drain-only dry-run reports an existing queue without consuming or mutating it', async t => {
+  const env = await fixture(t);
+  let processList = '123 /usr/local/bin/agy worker';
+  const harness = fakeHarness(env, { processList: () => processList });
+  await runAutoUpdate(options(env, 'hub'), harness);
+  const before = await fileSnapshot(env.pendingFile);
+  const queued = await readPendingQueue(env.pendingFile);
+  assertQueueShape(queued, ['agy', 'bb-app']);
+  processList = idleProcesses;
+
+  const beforeCalls = harness.calls.length;
+  const report = await runAutoUpdate(options(env, 'hub', { drainOnly: true, dryRun: true }), harness);
+  assert.equal(report.dryRun, true);
+  assert.equal(report.drainOnly, true);
+  assert.deepEqual(report.pending, ['agy', 'bb-app']);
+  assert.equal(harness.calls.slice(beforeCalls).filter(isMutating).length, 0);
+  assert.equal(harness.calls.slice(beforeCalls).filter(([command, args]) =>
+    (command === 'agy' && args[0] === 'update') ||
+    (command === 'systemctl' && args.includes('restart'))).length, 0);
+  assert.deepEqual(await fileSnapshot(env.pendingFile), before);
+});
+
+test('drain-only dry-run keeps skipped_missing obligations visible without consuming them', async t => {
+  const env = await fixture(t);
+  let processList = '123 /usr/local/bin/agy worker';
+  const harness = fakeHarness(env, { processList: () => processList });
+  await runAutoUpdate(options(env, 'hub'), harness);
+  const before = await fileSnapshot(env.pendingFile);
+  processList = idleProcesses;
+  harness.commandExists = async command => ['devin', 'bb', 'python3'].includes(command);
+
+  const report = await runAutoUpdate(options(env, 'hub', { drainOnly: true, dryRun: true }), harness);
+  assert.equal(report.status, 'dry_run');
+  assert.equal(componentsByName(report).agy.status, 'skipped_missing');
+  assert.deepEqual(report.pending, ['agy', 'bb-app']);
+  assert.deepEqual(await fileSnapshot(env.pendingFile), before);
+});
+
+test('concurrent drains serialize exactly one queue consumption and restart', async t => {
+  const env = await fixture(t);
+  let processList = '123 /usr/local/bin/agy worker';
+  const harness = fakeHarness(env, { processList: () => processList });
+  const seeded = await runAutoUpdate(options(env, 'hub'), harness);
+  assert.deepEqual(seeded.pending, ['agy', 'bb-app']);
+  processList = idleProcesses;
+
+  const beforeCalls = harness.calls.length;
+  const results = await Promise.all([
+    runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness),
+    runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness),
+  ]);
+  assert.deepEqual(results.map(report => report.status).sort(), ['noop_empty_queue', 'ok']);
+  const drainCalls = harness.calls.slice(beforeCalls);
+  assert.equal(drainCalls.filter(([command, args]) => command === 'systemctl' &&
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+  assert.deepEqual((await readPendingQueue(env.pendingFile)).items, {});
 });
 
 for (const role of ['laptop', 'brain', 'hub', 'worker']) {
@@ -235,10 +582,145 @@ for (const role of ['laptop', 'brain', 'hub', 'worker']) {
       assert.equal(byName[name].status, 'dry_run', `${role}/${name}`);
     }
     assert.equal(byName['bb-app'].status, ['laptop', 'hub'].includes(role) ? 'dry_run' : 'skipped_role');
+    if (role === 'laptop') assert.ok(!byName['bb-app'].planned.some(line => line.startsWith('systemctl ')));
+    if (role === 'hub') assert.ok(byName['bb-app'].planned.some(line => line.startsWith('systemctl ')));
     assert.ok(byName.pi.planned.includes(`npm install -g @mariozechner/pi-coding-agent@2.1.0 --prefix ${join(env.home, '.npm-global')}`));
     assert.equal(harness.calls.filter(isMutating).length, 0);
   });
 }
+
+async function selfManagedPiFixture(env, { removeNpm = true, marker = true } = {}) {
+  if (removeNpm) {
+    await rm(join(env.home, '.npm-global/lib/node_modules/@mariozechner/pi-coding-agent/package.json'), { force: true });
+  }
+  if (marker) {
+    await mkdir(join(env.home, '.pi/agent/install'), { recursive: true });
+    await writeFile(join(env.home, '.pi/agent/install/current-version'), 'self-managed\n');
+  }
+}
+
+function piCommands(command) {
+  return ['agy', 'devin', 'bb', 'python3', ...(command ? ['pi'] : [])];
+}
+
+test('self-managed pi uses pi update and reports pi --version versions', async t => {
+  const env = await fixture(t);
+  await selfManagedPiFixture(env);
+  const harness = fakeHarness(env, { commands: piCommands(true) });
+  const report = await runAutoUpdate(options(env, 'worker'), harness);
+  const pi = componentsByName(report).pi;
+  assert.equal(pi.status, 'updated');
+  assert.equal(pi.before, '2.0.0');
+  assert.equal(pi.after, '2.1.0');
+  assert.equal(harness.calls.filter(([command, args]) => command === 'pi' && args[0] === '--version').length, 2);
+  assert.equal(harness.calls.filter(([command, args]) => command === 'pi' && args[0] === 'update').length, 1);
+  assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.some(arg => arg.includes('pi-coding-agent'))));
+});
+
+test('self-managed pi dry-run plans exactly pi update without invoking it', async t => {
+  const env = await fixture(t);
+  await selfManagedPiFixture(env);
+  const harness = fakeHarness(env, { commands: piCommands(true) });
+  const report = await runAutoUpdate(options(env, 'worker', { dryRun: true }), harness);
+  const pi = componentsByName(report).pi;
+  assert.equal(pi.status, 'dry_run');
+  assert.deepEqual(pi.planned, ['pi update']);
+  assert.ok(!harness.calls.some(([command, args]) => command === 'pi' && args[0] === 'update'));
+  assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install'));
+});
+
+test('busy self-managed pi is queued without losing the restart obligation', async t => {
+  const env = await fixture(t);
+  await selfManagedPiFixture(env);
+  const line = '123 /usr/local/bin/pi --print task';
+  const harness = fakeHarness(env, { commands: piCommands(true), processList: line });
+  const report = await runAutoUpdate(options(env, 'hub'), harness);
+  assert.equal(componentsByName(report).pi.status, 'deferred_busy');
+  assert.deepEqual(report.pending, ['bb-app', 'pi']);
+  const queue = JSON.parse(await readFile(env.pendingFile, 'utf8'));
+  assert.equal(typeof queue.items.pi.reason, 'string');
+  assert.equal(typeof queue.items.pi.queuedAt, 'string');
+  assert.ok(!harness.calls.some(([command, args]) => command === 'pi' && args[0] === 'update'));
+});
+
+for (const [label, marker, command] of [
+  ['without the current-version marker', false, true],
+  ['without the pi command', true, false],
+]) {
+  test(`self-managed pi is skipped missing ${label}`, async t => {
+    const env = await fixture(t);
+    await selfManagedPiFixture(env, { marker });
+    const harness = fakeHarness(env, { commands: piCommands(command) });
+    const report = await runAutoUpdate(options(env, 'worker'), harness);
+    assert.equal(componentsByName(report).pi.status, 'skipped_missing');
+    assert.ok(!harness.calls.some(([cmd, args]) => cmd === 'pi' && args[0] === 'update'));
+  });
+}
+
+test('npm-managed pi wins when both npm and self-managed layouts exist', async t => {
+  const env = await fixture(t);
+  await selfManagedPiFixture(env, { removeNpm: false });
+  const harness = fakeHarness(env, { commands: piCommands(true) });
+  const report = await runAutoUpdate(options(env, 'worker'), harness);
+  assert.equal(componentsByName(report).pi.status, 'updated');
+  assert.ok(!harness.calls.some(([command, args]) => command === 'pi' && args[0] === 'update'));
+  assert.ok(harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.includes('@mariozechner/pi-coding-agent@2.1.0')));
+});
+
+for (const scriptAvailable of [true, false]) {
+  test(`devin update uses exactly one update form (script available: ${scriptAvailable})`, async t => {
+    const env = await fixture(t);
+    const commands = ['agy', 'devin', 'bb', 'python3', ...(scriptAvailable ? ['script'] : [])];
+    const harness = fakeHarness(env, { commands });
+    const report = await runAutoUpdate(options(env, 'worker'), harness);
+    const devin = componentsByName(report).devin;
+    assert.equal(devin.status, 'updated');
+    assert.equal(devin.before, 'devin 1.0.0');
+    assert.equal(devin.after, 'devin 1.1.0');
+    const direct = harness.calls.filter(([command, args]) => command === 'devin' && args[0] === 'update');
+    const scripted = harness.calls.filter(([command, args]) => command === 'script' && args[1] === 'devin update');
+    assert.equal(direct.length, scriptAvailable ? 0 : 1);
+    assert.equal(scripted.length, scriptAvailable ? 1 : 0);
+    if (scriptAvailable) {
+      assert.deepEqual(scripted[0][1], ['-qefc', 'devin update', '/dev/null']);
+      const envOption = scripted[0][2].env;
+      assert.equal(envOption.TERM, 'dumb');
+      assert.equal(envOption.CI, '1');
+      assert.equal(envOption.NO_COLOR, '1');
+    }
+  });
+}
+
+test('devin dry-run plans devin update and invokes neither update form', async t => {
+  const env = await fixture(t);
+  const harness = fakeHarness(env, { commands: ['agy', 'devin', 'bb', 'python3', 'script'] });
+  const report = await runAutoUpdate(options(env, 'worker', { dryRun: true }), harness);
+  const devin = componentsByName(report).devin;
+  assert.equal(devin.status, 'dry_run');
+  assert.deepEqual(devin.planned, ['devin update']);
+  assert.equal(harness.calls.filter(([command, args]) => command === 'devin' && args[0] === 'update').length, 0);
+  assert.equal(harness.calls.filter(([command, args]) => command === 'script' && args[1] === 'devin update').length, 0);
+});
+
+test('bb uses only the plugin update command in dry-run and real runs', async t => {
+  const env = await fixture(t);
+  const dryHarness = fakeHarness(env);
+  const dry = await runAutoUpdate(options(env, 'worker', { dryRun: true }), dryHarness);
+  assert.deepEqual(componentsByName(dry).bb.planned, ['bb plugin update --all --yes']);
+  assert.ok(!commandLines(dryHarness.calls).includes('bb updates apply'));
+
+  const realEnv = await fixture(t);
+  const harness = fakeHarness(realEnv);
+  const report = await runAutoUpdate(options(realEnv, 'worker'), harness);
+  assert.equal(componentsByName(report).bb.status, 'updated');
+  assert.equal(componentsByName(report).bb.before, 'bb 1.0.0');
+  assert.equal(componentsByName(report).bb.after, 'bb 1.1.0');
+  assert.ok(!commandLines(harness.calls).includes('bb updates apply'));
+  assert.equal(harness.calls.filter(([command, args]) => command === 'bb' &&
+    args.join(' ') === 'plugin update --all --yes').length, 1);
+});
 
 test('dirty darkfactory repository is skipped safely and never reset', async t => {
   const env = await fixture(t);
@@ -281,7 +763,7 @@ test('busy flip after npm install defers daemon/control-room restart at the fina
   const env = await fixture(t);
   let busy = false;
   const harness = fakeHarness(env, {
-    processList: () => busy ? '123 /usr/local/bin/agy worker' : '',
+    processList: () => busy ? '123 /usr/local/bin/agy worker' : idleProcesses,
   });
   const originalRunner = harness.runner;
   harness.runner = async (command, args = []) => {
@@ -294,7 +776,102 @@ test('busy flip after npm install defers daemon/control-room restart at the fina
   assert.equal(bbApp.status, 'updated');
   assert.equal(bbApp.restart, 'deferred_busy');
   assert.match(bbApp.note, /active work detected after install/);
+  assert.ok(report.pending.includes('bb-app'));
   assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+});
+
+test('late process scan failure latches and blocks all remaining mutations', async t => {
+  const env = await fixture(t);
+  let failScans = false;
+  const harness = fakeHarness(env, {
+    processList: () => {
+      if (failScans) throw new Error('scan unavailable');
+      return idleProcesses;
+    },
+  });
+  const originalRunner = harness.runner;
+  harness.runner = async (command, args = [], runnerOptions = {}) => {
+    const result = await originalRunner(command, args, runnerOptions);
+    if (command === 'npm' && args[0] === 'install' && args[2] === 'bb-app@1.1.0') failScans = true;
+    return result;
+  };
+
+  const report = await runAutoUpdate(options(env, 'hub', { force: true }), harness);
+  const byName = componentsByName(report);
+  for (const name of ['agy', 'devin', 'bb']) assert.equal(byName[name].status, 'updated', name);
+  assert.equal(byName['bb-app'].status, 'updated');
+  assert.equal(byName['bb-app'].restart, 'deferred_busy');
+  for (const name of ['pi', 'darkfactory', 'gitmark']) assert.equal(byName[name].status, 'deferred_busy', name);
+  assert.equal(report.status, 'partial_deferred');
+  assert.equal(report.busy, true);
+  assert.deepEqual(report.busyProcesses, ['process_scan_unavailable']);
+  assert.deepEqual(report.pending, ['bb-app', 'darkfactory', 'gitmark', 'pi']);
+  assert.equal(harness.calls.filter(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.some(arg => arg.includes('pi-coding-agent'))).length, 0);
+  assert.ok(!harness.calls.some(([command, args]) => command === 'git' &&
+    (args.includes('fetch') || args.includes('pull') || args.includes('reset'))));
+  assert.ok(!harness.calls.some(([command, args]) => command === 'python3' && args.includes('index')));
+  assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+});
+
+test('scan-unavailable full run keeps bb-app update and restart obligations combined', async t => {
+  const env = await fixture(t);
+  let phase = 'seed';
+  const harness = fakeHarness(env, {
+    processList: () => {
+      if (phase === 'seed') return '123 /usr/local/bin/agy worker';
+      if (phase === 'unavailable') throw new Error('scan unavailable');
+      return idleProcesses;
+    },
+  });
+  const seeded = await runAutoUpdate(options(env, 'hub'), harness);
+  assert.deepEqual(seeded.pending, ['agy', 'bb-app']);
+  assert.equal((await readPendingQueue(env.pendingFile)).items['bb-app'].reason, 'restart_deferred_busy');
+
+  phase = 'unavailable';
+  const deferred = await runAutoUpdate(options(env, 'hub'), harness);
+  assert.equal(deferred.status, 'deferred_busy');
+  const queueAfterDeferral = await readPendingQueue(env.pendingFile);
+  assert.equal(queueAfterDeferral.items['bb-app'].reason, 'update_and_restart_deferred_busy');
+
+  phase = 'idle';
+  const beforeDrain = harness.calls.length;
+  const drained = await runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness);
+  assert.equal(drained.status, 'ok');
+  assert.deepEqual(drained.pending, []);
+  const drainCalls = harness.calls.slice(beforeDrain);
+  assert.equal(drainCalls.filter(([command, args]) => command === 'npm' &&
+    args.join(' ') === 'view bb-app version').length, 1);
+  assert.equal(drainCalls.filter(([command, args]) => command === 'npm' && args[0] === 'install').length, 0);
+  assert.equal(drainCalls.filter(([command, args]) => command === 'systemctl' &&
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+});
+
+test('agent observed by the post-install rescan blocks its remaining update', async t => {
+  const env = await fixture(t);
+  let busy = null;
+  const harness = fakeHarness(env, { processList: () => busy ?? idleProcesses });
+  const originalRunner = harness.runner;
+  harness.runner = async (command, args = [], runnerOptions = {}) => {
+    const result = await originalRunner(command, args, runnerOptions);
+    if (command === 'npm' && args[0] === 'install' && args[2] === 'bb-app@1.1.0') {
+      busy = '123 /usr/local/bin/pi --print task';
+    }
+    return result;
+  };
+
+  const report = await runAutoUpdate(options(env, 'hub'), harness);
+  const byName = componentsByName(report);
+  assert.equal(report.busy, true);
+  assert.deepEqual(report.busyProcesses, [busy]);
+  assert.equal(byName['bb-app'].status, 'updated');
+  assert.equal(byName['bb-app'].restart, 'deferred_busy');
+  assert.equal(byName.pi.status, 'deferred_busy');
+  assert.equal(byName.darkfactory.status, 'updated');
+  assert.equal(byName.gitmark.status, 'updated');
+  assert.deepEqual(report.pending, ['bb-app', 'pi']);
+  assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.some(arg => arg.includes('pi-coding-agent'))));
 });
 
 test('forced run still does not restart daemon/control-room services while agents are active', async t => {
@@ -302,6 +879,7 @@ test('forced run still does not restart daemon/control-room services while agent
   const harness = fakeHarness(env, { processList: '123 /usr/local/bin/agy worker' });
   const report = await runAutoUpdate(options(env, 'hub', { force: true }), harness);
   assert.equal(report.busy, true);
+  assert.equal(report.components.find(component => component.name === 'agy').status, 'updated');
   assert.equal(report.components.find(component => component.name === 'bb-app').status, 'updated');
   assert.ok(!harness.calls.some(([command]) => command === 'systemctl'));
 });
@@ -317,6 +895,38 @@ test('systemd templates contain required unit, service and timer fields', async 
     assert.ok(timer.includes(required), required);
   }
   assert.match(daemon, /run-isolated\.mjs --execute --daemon --runtime hc --policy/);
+});
+
+test('drain service and timer templates contain the required exact contract', async () => {
+  const service = await readFile(new URL('./df-auto-update-drain.service.in', import.meta.url), 'utf8');
+  const timer = await readFile(new URL('./df-auto-update-drain.timer.in', import.meta.url), 'utf8');
+  const serviceLines = service.split('\n');
+  for (const required of [
+    '[Unit]',
+    '[Service]',
+    'Type=oneshot',
+    'Nice=15',
+    'IOSchedulingClass=idle',
+    'NoNewPrivileges=true',
+    'PrivateTmp=false',
+    'WorkingDirectory=@REPO@',
+    'ExecStart=@NODE@ @REPO@/ops/local/df-auto-update.mjs --role @ROLE@ --repo @REPO@ --state-file %h/.local/state/darkfactory/auto-update.json --drain-only @EXTRA_ARGS@',
+  ]) {
+    assert.ok(serviceLines.includes(required), required);
+  }
+  const timerLines = timer.split('\n');
+  for (const required of [
+    '[Unit]',
+    '[Timer]',
+    'OnBootSec=5min',
+    'OnUnitActiveSec=5min',
+    'AccuracySec=30s',
+    'Unit=df-auto-update-drain.service',
+    '[Install]',
+    'WantedBy=timers.target',
+  ]) {
+    assert.ok(timerLines.includes(required), required);
+  }
 });
 
 test('compareVersions: basic ordering, equality and range boundaries', () => {
@@ -478,13 +1088,12 @@ test('findBusyProcesses: hc CLI invocations match without false positives', () =
   assert.deepEqual(findBusyProcesses(undefined), []);
 });
 
-test('idle guard defers updates while hc orchestration is active', async t => {
+test('active hc orchestration defers repository and restart obligations selectively', async t => {
   const env = await fixture(t);
-  const harness = fakeHarness(env, { processList: '999 /usr/local/bin/hc send task' });
+  const processList = '999 /usr/local/bin/hc send task';
+  const harness = fakeHarness(env, { processList });
   const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assert.equal(report.status, 'deferred_busy');
-  assert.equal(report.busy, true);
-  assert.equal(harness.calls.filter(isMutating).length, 0);
+  assertFactoryControllerDeferral(report, harness, [processList]);
 });
 
 test('which/dhcpcd process lines do not defer updates', async t => {
@@ -504,7 +1113,7 @@ async function boardFixture(t) {
   const manifest = join(dir, 'package.json');
   await writeFile(manifest, '{"version":"0.54.0"}');
   const calls = [], scratchDirs = [];
-  let latest = '0.54.1', busy = '', smoke = 0;
+  let latest = '0.54.1', busy = idleProcesses, smoke = 0;
   const deps = {
     homedir: env.home, commandExists: () => false, processList: () => busy,
     spawnBoard: (vb, args, options) => {
@@ -546,11 +1155,11 @@ async function boardFixture(t) {
 
 test('Board is deferred even under force, including a busy flip or failed final scan', async t => {
   const f = await boardFixture(t);
-  for (const line of ['node /opt/node_modules/@vercel/board/dist/cli.mjs serve', '/usr/bin/vb serve', '/bin/hc run task']) {
+  for (const line of ['node /opt/node_modules/@vercel/board/dist/cli.mjs serve', 'node /opt/node_modules/@vercel/board/dist/cli-embedded.mjs serve', '/usr/bin/vb serve', '/bin/hc run task']) {
     f.busy(line);
     assert.equal((await f.run({ force: true })).status, 'deferred_busy');
   }
-  f.busy('');
+  f.busy(idleProcesses);
   for (const lastScan of [() => true, () => { throw Error('ps failed'); }]) {
     let scans = 0;
     f.deps.checkActiveBusy = () => ++scans === 1 ? false : lastScan();
@@ -558,6 +1167,17 @@ test('Board is deferred even under force, including a busy flip or failed final 
     assert.equal(scans, 2);
   }
   assert.ok(!f.calls.some(args => args.includes('install') && args.some(s => s.startsWith('@vercel/board@'))));
+});
+
+test('busy agy does not block an unrelated Board patch install and smoke', async t => {
+  const f = await boardFixture(t);
+  f.busy('123 /usr/local/bin/agy worker');
+  const board = await f.run();
+  assert.equal(board.status, 'updated', board.error);
+  assert.equal(board.before, '0.54.0');
+  assert.equal(board.after, '0.54.1');
+  assert.equal(f.scratchDirs.length, 1);
+  assert.ok(f.calls.some(args => args.includes('@vercel/board@0.54.1')));
 });
 
 test('Board review boundary, exact install and isolated smoke failure receipt', async t => {
@@ -606,6 +1226,16 @@ test('native Herdr updates require an idle window; hex only lists laptop models'
   assert.deepEqual(calls.filter(a => a[0] === 'hex'), [['hex', 'models', 'list']]);
   calls.length = 0;
   deps.processList = '/bin/herdr-core server';
-  await runAutoUpdate(options(env, 'laptop', { force: true }), deps);
-  assert.ok(!calls.some(a => a.includes('update')));
+  const deferred = await runAutoUpdate(options(env, 'laptop', { force: true }), deps);
+  const byName = componentsByName(deferred);
+  assert.equal(byName['herdr-core'].status, 'deferred_busy');
+  assert.equal(byName['herdr-app'].status, 'deferred_busy');
+  assert.ok(!calls.some(a => a[0] === 'hc' && a.includes('update')));
+  assert.ok(!calls.some(a => a[0] === 'herdr-app' && a.includes('update')));
+
+  calls.length = 0;
+  deps.processList = '/opt/herdr-app/herdr-app serve';
+  const appBusy = await runAutoUpdate(options(env, 'laptop', { force: true }), deps);
+  assert.equal(componentsByName(appBusy)['herdr-app'].status, 'deferred_busy');
+  assert.ok(!calls.some(a => a[0] === 'herdr-app' && a.includes('update')));
 });
