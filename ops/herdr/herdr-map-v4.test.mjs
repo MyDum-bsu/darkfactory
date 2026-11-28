@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, writeFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
@@ -303,13 +303,6 @@ async function listTree(root, base = root) {
   return { files: files.sort(), nonregular: nonregular.sort() };
 }
 
-async function pathExists(path) {
-  try { await stat(path); return true; } catch (error) {
-    if (error.code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
 const appOptions = (fixture, vars, extra = {}) => ({
   repoRoot: fixture.repoRoot,
   targetDir: fixture.targetDir,
@@ -370,7 +363,7 @@ test('Herdr app: API renders nested files without execution and preserves backup
   ]);
   const dry = await deploy.applyAppDeploy(plan);
   assert.equal(dry.dryRun, true);
-  assert.equal(await pathExists(fixture.targetDir), false, 'dry-run created target');
+  await assert.rejects(lstat(fixture.targetDir), { code: 'ENOENT' }, 'dry-run created target');
 
   const aTarget = join(fixture.targetDir, 'mods/a/main.js');
   await mkdir(dirname(aTarget), { recursive: true });
@@ -428,7 +421,7 @@ test('Herdr app: plan validation rejects unresolved placeholders and invalid ren
     const rejection = deploy.planAppDeploy(appOptions(fixture, vars));
     if (expected.includes(':')) await assert.rejects(rejection, { message: expected });
     else await assert.rejects(rejection, error => error.message.includes(expected));
-    assert.equal(await pathExists(fixture.targetDir), false, `target written for ${name}`);
+    await assert.rejects(lstat(fixture.targetDir), { code: 'ENOENT' }, `target written for ${name}`);
   }
 
   const adjacent = await appFixture(t, { 'label.txt': '__DF_GROUP__HOST____DF_PORT__' });
@@ -459,7 +452,7 @@ test('Herdr app: CLI dry-runs by default, applies with explicit flag and rejects
     const result = run(extra);
     assert.equal(result.status, 0, result.stderr);
     assert.match(`${result.stdout}\n${result.stderr}`, /dry-run|no files/i);
-    assert.equal(await pathExists(fixture.targetDir), false, 'dry-run wrote target');
+    await assert.rejects(lstat(fixture.targetDir), { code: 'ENOENT' }, 'dry-run wrote target');
   }
   const applied = run(['--apply']);
   assert.equal(applied.status, 0, applied.stderr);
@@ -488,7 +481,7 @@ test('Herdr app: source and target symlinks are rejected before any write', asyn
     await assert.rejects(deploy.applyAppDeploy(plan, options), error => /symlink|target/i.test(error.message));
   }
   assert.deepEqual(await readdir(outsideTarget), []);
-  assert.equal(await pathExists(join(targetFixture.targetDir, 'a.txt')), false, 'harmless early file written');
+  await assert.rejects(lstat(join(targetFixture.targetDir, 'a.txt')), { code: 'ENOENT' }, 'harmless early file written');
 
   const backupFixture = await appFixture(t, simpleApp);
   const targetFile = join(backupFixture.targetDir, 'mods/a/main.js');
@@ -504,7 +497,7 @@ test('Herdr app: source and target symlinks are rejected before any write', asyn
   await assert.rejects(deploy.applyAppDeploy(backupPlan, { apply: true }), error => /symlink|backup/i.test(error.message));
   assert.equal(await readFile(backupVictim, 'utf8'), 'backup victim\n');
   assert.equal(await readFile(targetFile, 'utf8'), 'stale original\n');
-  assert.equal(await pathExists(join(backupFixture.targetDir, 'keys.json')), false, 'early file written despite backup symlink');
+  await assert.rejects(lstat(join(backupFixture.targetDir, 'keys.json')), { code: 'ENOENT' }, 'early file written despite backup symlink');
   await rm(backupLink);
 
   const manifestLink = join(backupFixture.targetDir, '.herdr-app-deploy.json');
@@ -512,8 +505,8 @@ test('Herdr app: source and target symlinks are rejected before any write', asyn
   await assert.rejects(deploy.applyAppDeploy(backupPlan, { apply: true }), error => /symlink|manifest/i.test(error.message));
   assert.equal(await readFile(manifestVictim, 'utf8'), 'manifest victim\n');
   assert.equal(await readFile(targetFile, 'utf8'), 'stale original\n');
-  assert.equal(await pathExists(join(backupFixture.targetDir, 'keys.json')), false, 'early file written despite manifest symlink');
-  assert.equal(await pathExists(join(backupFixture.targetDir, 'mods/b/main.js')), false, 'later file written despite manifest symlink');
+  await assert.rejects(lstat(join(backupFixture.targetDir, 'keys.json')), { code: 'ENOENT' }, 'early file written despite manifest symlink');
+  await assert.rejects(lstat(join(backupFixture.targetDir, 'mods/b/main.js')), { code: 'ENOENT' }, 'later file written despite manifest symlink');
   await rm(manifestLink);
 });
 
