@@ -532,7 +532,28 @@ function monthlyCreditBalances(rawCredits, spentMonthCostEur) {
   return credits;
 }
 
-function normalize(raw, usage, sourcePath, at, history) {
+function dailyCiUsage(journals, at) {
+  const today = utcDay(at);
+  const sources = journals.filter(isRecord).sort((a, b) => (journalTimeMs(b) ?? 0) - (journalTimeMs(a) ?? 0));
+  function counter(key, service, unit) {
+    for (const journal of sources) {
+      for (const [source, field] of [[journal.ciUsage, key], [journal[service], unit], [journal, key]]) {
+        const value = source?.[field];
+        if (!Number.isFinite(value) || value < 0) continue;
+        const stamp = source.date ?? source.updatedAt ?? source.updated_at ?? journal.date ?? journal.updatedAt ?? journal.updated_at;
+        const ms = typeof stamp === 'number' ? new Date(stamp).getTime() : Date.parse(stamp);
+        if (stamp != null && (!Number.isFinite(ms) || utcDay(ms) !== today)) continue;
+        return value;
+      }
+    }
+    return null;
+  }
+  // The cap is policy, not metering or a unit price.
+  return { cloudBuildMinutesToday: counter('cloudBuildMinutesToday', 'cloudBuild', 'minutesToday'),
+    cloudBuildFreeCapMin: 120, julesTasksToday: counter('julesTasksToday', 'jules', 'tasksToday') };
+}
+
+function normalize(raw, usage, sourcePath, at, history, ciUsage) {
   const alerts = [];
   const usdToEur = nonNegativeNum(raw.usd_to_eur ?? raw.fx?.usd_to_eur) ?? 0.92;
   const monthlyBudgetEur = num(raw.monthly_budget_eur ?? raw.budgets?.monthly_eur) ?? null;
@@ -707,7 +728,7 @@ function normalize(raw, usage, sourcePath, at, history) {
     nonNegativeNum(usage?.spentTodayCostEur) ?? (observedTodaySpend ? spentTodayCostEur : null), at);
   const today = utcDay(at);
   const todayEur = dynamics.series.find(p => p.date === today)?.eur ?? spentTodayCostEur;
-  const spendDynamics = { ...dynamics, ...buildSpendDynamics({
+  const spendDynamics = { ...dynamics, ciUsage, ...buildSpendDynamics({
     dailyHistory: dynamics.series.filter(p => p.date !== today && p.date.startsWith(today.slice(0, 7))),
     todayEur,
     monthlyTargetEur: monthlyBudgetEur ?? 25,
@@ -775,7 +796,7 @@ export function createFinopsProvider({ budgetPath, workerUsagePath, workerStateP
         readYamlFile(resolved), readWorkerUsage(usagePath),
         readWorkerUsage(workerStatePath), readHistory(historyPath ?? join(dirname(usagePath), 'finops-history.ndjson'))]);
       const usage = mergeUsageJournals(stateJournal, usageJournal);
-      return normalize(raw, usage, resolved, at, history);
+      return normalize(raw, usage, resolved, at, history, dailyCiUsage([usageJournal, stateJournal], at));
     } catch (error) {
       return { ok: false, error: clean(error?.message ?? error ?? 'finops read failed') };
     }

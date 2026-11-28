@@ -1,9 +1,12 @@
 // Map v4 telemetry. Run once: node ops/herdr/df-herdr-telemetry.mjs
 // Extra enrolled dispatcher journals: DF_FACTORY_SLOT_DIRS=/abs/slot1:/abs/slot2
 // No Board credentials, process control, or writes to controller state.
-import { readFile } from 'node:fs/promises';
+// Optional private sampler history: DF_HERDR_HISTORY_PATH=/absolute/path/history.json
+import { randomUUID } from 'node:crypto';
+import { constants as F } from 'node:fs';
+import { open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import { cpus, freemem, totalmem } from 'node:os';
-import { basename } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { boardId, discoverStateDirs, redact, withSlot } from '../control-room/attempt-artifacts.mjs';
 import { normalizeUsage, normalizeCost, TELEMETRY_SCHEMA } from '../../board_pipeline/telemetry.mjs';
@@ -114,9 +117,57 @@ export function appendSample(history,sample) {
     cpuPct:idle!==null && cpu>0 && idle<=cpu?100*(1-idle/cpu):null}];
 }
 
+const sampleFields = ['at','tokens','cloudEur','subscriptionPct','cpuIdle','cpuTotal','ramPct','netBytes',
+  'tokensPerMinute','netBps','cloudEurPerHour','quotaPointsPerHour','cpuPct'];
+const unsafeHistory = () => Object.assign(new Error('Unsafe telemetry history path'), {code:'unsafe_history_path'});
+
+async function withHistory(path, visit) {
+  const parent = dirname(resolve(path));
+  const dir = await open(parent, F.O_RDONLY | F.O_DIRECTORY | F.O_NOFOLLOW);
+  try {
+    const anchor = `/proc/self/fd/${dir.fd}`;
+    if (await realpath(anchor) !== parent) throw unsafeHistory();
+    const file = join(anchor, basename(resolve(path)));
+    let old;
+    try { old = await open(file, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK); }
+    catch (error) {
+      if (error.code === 'ELOOP') throw unsafeHistory();
+      if (error.code !== 'ENOENT') throw error;
+    }
+    try {
+      const st = old && await old.stat();
+      if (st && (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid() || (st.mode & 0o022))) throw unsafeHistory();
+      return await visit(file, old, st);
+    } finally { await old?.close(); }
+  } finally { await dir.close(); }
+}
+
+async function loadHistory(old, st, now) {
+  if (!old || st.size > 1024 * 1024) return [];
+  const buf = Buffer.alloc(st.size);
+  const {bytesRead} = await old.read(buf, 0, buf.length, 0);
+  const rows = arr(parse(buf.toString('utf8', 0, bytesRead))).slice(-120);
+  const safe = [];
+  for (const row of rows) {
+    if (num(row?.at) === null || row.at > now || row.at <= (safe.at(-1)?.at ?? -1)) continue;
+    safe.push(Object.fromEntries(sampleFields.map(key => [key, num(row[key])])));
+  }
+  return safe;
+}
+
+async function saveHistory(file, history) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const handle = await open(tmp, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(JSON.stringify(history)); } finally { await handle.close(); }
+    await rename(tmp, file);
+  } catch (error) { await unlink(tmp).catch(()=>{}); throw error; }
+}
+
 export function createMonitor(options={}) {
-  let history=[];
-  return async function sample(snapshot={}) {
+  const historyPath = options.historyPath === undefined ? process.env.DF_HERDR_HISTORY_PATH : options.historyPath;
+  let history, pending = Promise.resolve();
+  async function sample(snapshot={}) {
     const [{slots,records},host]=await Promise.all([scanFactory(options),hostCounters()]);
     const owners=new Map(slots.filter(s=>s.repoId).map(s=>[s.taskId,s.repoId]));
     for(const channel of arr(snapshot.boardExplorer?.channels)) for(const t of arr(channel.tasks)) {
@@ -138,9 +189,24 @@ export function createMonitor(options={}) {
     const quotas=arr(snapshot.models?.models).filter(m=>m?.cost_tier==='subscription').map(m=>num(m.quotaPct)).filter(x=>x!==null);
     const {finops} = snapshot;
     const cloudEur = num(finops?.totals?.spentMonthCostEur) ?? num(finops?.estimatedMonthCostEur) ?? num(finops?.spentMonthCostEur);
-    history=appendSample(history,{at:Date.now(),tokens:usage.total.tokens,cloudEur,
-      subscriptionPct:quotas.length?Math.max(...quotas):null,...host});
-    return {version:4,slots,usage,history};
+    const point = {at:Date.now(),tokens:usage.total.tokens,cloudEur,
+      subscriptionPct:quotas.length?Math.max(...quotas):null,...host};
+    if (historyPath) {
+      await withHistory(historyPath, async (file, old, st) => {
+        const prev = history ?? await loadHistory(old, st, point.at);
+        const next = appendSample(prev, point);
+        if (next !== prev) await saveHistory(file, next);
+        history = next;
+      });
+    } else history = appendSample(history ?? [], point);
+    return {version:4,slots,usage,history,taskUsage:snapshot.telemetry?.taskUsage ?? null,
+      projectUsage:snapshot.telemetry?.projectUsage ?? null,fleetTelemetry:snapshot.fleetTelemetry ?? null};
+  }
+  // A slower poll must not replace a newer ring on disk.
+  return snapshot => {
+    const result = pending.then(() => sample(snapshot));
+    pending = result.catch(() => {});
+    return result;
   };
 }
 

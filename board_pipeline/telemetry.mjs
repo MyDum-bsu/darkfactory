@@ -67,16 +67,37 @@ export function normalizeUsage(raw) {
   const cached = pick(raw, ['cache_read_input_tokens', 'cacheReadInputTokens', 'cached_tokens',
     'cachedTokens', 'cache_read_tokens', 'cached', 'cacheRead']) ??
     pick(raw?.prompt_tokens_details, ['cached_tokens']);
-  if (input === null && output === null && cached === null) return null;
-  return { input, output, cached };
+  const usage = { input, output, cached,
+    cacheHitPct: token(raw.cacheHitPct), sidekickSharePct: token(raw.sidekickSharePct),
+    peakRamMiB: token(raw.peakRamMiB), ciMinutes: token(raw.ciMinutes), quotaDeltaPct: token(raw.quotaDeltaPct) };
+  return Object.values(usage).some(value => value !== null) ? usage : null;
 }
 
 // Суммирование токенов: null остаётся null, пока не появится число; числа
 // разных раундов/ходов складываются. `== null` ловит и undefined от `prev?.`
 // при первом вызове, иначе отсутствие поля превращается в выдуманный 0.
 const sumTokens = (a, b) => a == null && b == null ? null : (a ?? 0) + (b ?? 0);
-const mergeTokens = (prev, usage) => ({ input: sumTokens(prev?.input, usage.input),
-  output: sumTokens(prev?.output, usage.output), cached: sumTokens(prev?.cached, usage.cached) });
+function mergeGauge(prev, usage, key, weight) {
+  const a = prev?.[key], b = usage[key];
+  if (a == null || b == null || a === b) return b ?? a;
+  const x = weight(prev), y = weight(usage);
+  return x > 0 && y > 0 ? a * (x / (x + y)) + b * (y / (x + y)) : null;
+}
+
+function mergeTokens(prev, usage) {
+  const merged = { input: sumTokens(prev?.input, usage.input),
+    output: sumTokens(prev?.output, usage.output), cached: sumTokens(prev?.cached, usage.cached) };
+  // Keep legacy token-only receipts compact. Minutes and quota deltas accrue;
+  // percentages with different values need denominators, not a simple mean.
+  for (const [key, value] of Object.entries({
+    ciMinutes: sumTokens(prev?.ciMinutes, usage.ciMinutes),
+    quotaDeltaPct: sumTokens(prev?.quotaDeltaPct, usage.quotaDeltaPct),
+    peakRamMiB: usage.peakRamMiB === null ? prev?.peakRamMiB : Math.max(prev?.peakRamMiB ?? 0, usage.peakRamMiB),
+    cacheHitPct: mergeGauge(prev, usage, 'cacheHitPct', u => u.input),
+    sidekickSharePct: mergeGauge(prev, usage, 'sidekickSharePct', u => sumTokens(u.input, u.output)),
+  })) if (value != null) merged[key] = value;
+  return merged;
+}
 
 // Суммарный usage нескольких ходов/раундов (pi-транскрипт, повторные вызовы);
 // ни одного числового значения — null.

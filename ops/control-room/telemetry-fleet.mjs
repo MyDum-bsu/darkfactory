@@ -9,7 +9,7 @@ import { normalizeCost, normalizeUsage, parseTelemetryLines } from '../../board_
 import { modelKey, normalizeDomain, normalizeSize, roleInvoked,
   SCORE_ROLES, SCORECARD_SCHEMA } from '../../board_pipeline/model-scorecard.mjs';
 import { sanitizeTerminalText } from './origin-guard.mjs';
-import { firstText, taskRepoId, textValue, timeValue } from './board-observer.mjs';
+import { canonicalProjectForTask, firstText, taskRepoId, textValue, timeValue } from './board-observer.mjs';
 
 export const DEFAULT_TELEMETRY_DIR = join(
   process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'),
@@ -19,10 +19,17 @@ export const TELEMETRY_MAX_FILES = 32;
 
 const finiteNumber = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const firstNumber = (...values) => values.map(finiteNumber).find(value => value !== null) ?? null;
+const measured = value => finiteNumber(value) !== null && value >= 0 ? value : null;
+const sumMeasured = values => values.reduce((sum, n) => measured(n) === null ? sum : (sum ?? 0) + n, null);
+const maxMeasured = values => values.reduce((max, n) => measured(n) === null ? max : Math.max(max ?? 0, n), null);
 
 function copyUsage(raw) {
   const usage = normalizeUsage(raw);
-  return usage ? { input: usage.input, output: usage.output, cached: usage.cached } : null;
+  const total = measured(raw) ?? measured(raw?.total_tokens) ?? measured(raw?.totalTokens);
+  if (!usage && total === null) return null;
+  return { input: null, output: null, cached: null,
+    ...Object.fromEntries(Object.entries(usage ?? {}).filter(([, value]) => value !== null)),
+    ...(total === null ? {} : { totalTokens: total }) };
 }
 
 function copyModel(raw) {
@@ -43,7 +50,8 @@ function copyModel(raw) {
 
 function compactTelemetryAttempt(entry) {
   if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null;
-  const taskId = firstText(entry.task_id, entry.taskId, entry.id);
+  const id = entry.task_id ?? entry.taskId ?? entry.id;
+  const taskId = Number.isSafeInteger(id) ? String(id) : textValue(id);
   if (!taskId) return null;
   const startedMs = timeValue(entry.started_at ?? entry.startedAt ?? entry.created_at ?? entry.createdAt);
   const endedMs = timeValue(entry.ended_at ?? entry.endedAt ?? entry.completed_at ?? entry.completedAt);
@@ -88,9 +96,7 @@ function compactTelemetryAttempt(entry) {
     : { total: null, rework: null, pass: null, arbitration: null, open: null, gates: {} };
   const reworkRounds = finiteNumber(rounds.rework) ?? firstNumber(entry.rework_rounds, entry.reworkRounds);
   if (rounds.rework === null) rounds.rework = reworkRounds;
-  const roleCost = role => normalizeCost(entry.costs?.[role]);
-  const roleCosts = [roleCost('worker'), roleCost('critic'), roleCost('arbiter')].filter(v => v !== null);
-  const roleCostTotal = roleCosts.length ? roleCosts.reduce((a, b) => a + b, 0) : null;
+  const costs = Object.fromEntries(SCORE_ROLES.map(role => [role, normalizeCost(entry.costs?.[role])]));
   const labels = entry.labels !== null && typeof entry.labels === 'object' && !Array.isArray(entry.labels)
     ? entry.labels : {};
   return {
@@ -102,6 +108,7 @@ function compactTelemetryAttempt(entry) {
     repoId: firstText(entry.repo_id, entry.repoId, labels.repo_id, labels.project),
     outcome: firstText(entry.outcome),
     open: entry.open === true,
+    partial: entry.partial === true,
     startedAt: startedMs === null ? null : new Date(startedMs).toISOString(),
     endedAt: endedMs === null ? null : new Date(endedMs).toISOString(),
     elapsedMs: finiteNumber(phasesMs.total) ?? firstNumber(entry.elapsed_ms, entry.elapsedMs) ??
@@ -121,7 +128,10 @@ function compactTelemetryAttempt(entry) {
       critic: copyUsage(entry.tokens?.critic),
       arbiter: copyUsage(entry.tokens?.arbiter),
     },
-    costUsd: normalizeCost(entry) ?? roleCostTotal,
+    costUsd: normalizeCost(entry) ?? sumMeasured(Object.values(costs)),
+    costs,
+    peakRamMiB: measured(entry.peakRamMiB),
+    ciMinutes: measured(entry.ciMinutes),
     threadId: firstText(entry.thread_id, entry.bb_thread_id, entry.threadId, entry.bbThreadId),
   };
 }
@@ -247,6 +257,104 @@ function boundedCacheSet(map, key, value, maxEntries) {
   while (map.size > maxEntries) map.delete(map.keys().next().value);
 }
 
+const DAY_MS = 86_400_000;
+const attemptTime = row => timeValue(row.endedAt) ?? timeValue(row.startedAt);
+const tokenTotal = usage => measured(usage?.totalTokens) ?? sumMeasured([usage?.input, usage?.output]);
+
+function weightedPercentage(usages, percentage, weight) {
+  const samples = usages.filter(Boolean).map(u => ({ pct: percentage(u), weight: weight(u) }))
+    .filter(s => s.pct !== null);
+  if (!samples.length) return null;
+  if (samples.every(s => s.pct === samples[0].pct)) return samples[0].pct;
+  if (!samples.every(s => s.weight > 0)) return null;
+  const total = sumMeasured(samples.map(s => s.weight));
+  return samples.reduce((sum, s) => sum + s.pct * (s.weight / total), 0);
+}
+
+// Pair numerator and denominator within each observation. An input-only
+// record isn't evidence of a cache miss and must not dilute the hit rate.
+const cachePercentage = usages => weightedPercentage(usages, u => measured(u.cacheHitPct) ??
+  (u.input > 0 && measured(u.cached) !== null && u.cached <= u.input ? 100 * (u.cached / u.input) : null), u => u.input);
+
+function resourceAttribution(rows, at) {
+  const groups = new Map(), projects = new Map(), taskRepos = new Map();
+  for (const r of rows) {
+    // Without an attempt or epoch there is no identity for deduplication.
+    const key = r.attemptId || r.epoch !== null ? JSON.stringify([r.taskId, r.attemptId, r.epoch]) : r;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  let expires = Infinity;
+  for (const copies of groups.values()) {
+    const repos = copies.map(r => canonicalProjectForTask(r));
+    const named = new Set(repos.filter(repo => repo !== 'unassigned'));
+    const latest = new Map();
+    copies.forEach((r, i) => {
+      const repo = repos[i] === 'unassigned' && named.size === 1 ? [...named][0] : repos[i];
+      const prev = latest.get(repo);
+      if (!prev || (attemptTime(r) ?? -Infinity) >= (attemptTime(prev) ?? -Infinity)) latest.set(repo, r);
+    });
+    for (const [repo, r] of latest) {
+      if (!projects.has(repo)) projects.set(repo, new Map());
+      const tasks = projects.get(repo);
+      if (!tasks.has(r.taskId)) tasks.set(r.taskId, []);
+      tasks.get(r.taskId).push(r);
+      if (!taskRepos.has(r.taskId)) taskRepos.set(r.taskId, repo);
+      else if (taskRepos.get(r.taskId) !== repo) taskRepos.set(r.taskId, null);
+      const ts = attemptTime(r);
+      if (ts !== null) for (const boundary of [ts, ts + DAY_MS + 1, ts + 7 * DAY_MS + 1]) {
+        if (boundary > at) expires = Math.min(expires, boundary);
+      }
+    }
+  }
+
+  const taskUsage = Object.create(null), projectUsage = Object.create(null);
+  const usages = row => SCORE_ROLES.map(role => row.tokens[role]);
+  const ci = row => row.ciMinutes ?? sumMeasured(usages(row).map(u => u?.ciMinutes));
+  const totals = attempts => ({
+    tokens: sumMeasured(attempts.flatMap(usages).map(tokenTotal)),
+    usd: sumMeasured(attempts.map(a => a.costUsd)),
+    elapsedMs: sumMeasured(attempts.map(a => a.elapsedMs)),
+    ciMinutes: sumMeasured(attempts.map(ci)),
+  });
+  function window(attempts) {
+    // A partial worker window can prove rework, but not its absence.
+    const closed = attempts.filter(a => !a.open && a.outcome && (a.outcome !== 'done' ||
+      (measured(a.reworkRounds) !== null && (a.reworkRounds > 0 || !a.partial))));
+    return { tasks: new Set(attempts.map(a => a.taskId)).size,
+      firstPassRate: closed.length ? closed.filter(telemetryFirstPassOf).length / closed.length : null,
+      ...totals(attempts) };
+  }
+  for (const [repo, tasks] of projects) {
+    for (const [taskId, attempts] of tasks) {
+      // Project totals stay distinct when two projects have the same task
+      // ID. A task-only lookup cannot safely identify either one.
+      if (taskRepos.get(taskId) === null) continue;
+      const allUsage = attempts.flatMap(usages);
+      const roles = Object.fromEntries(SCORE_ROLES.map(role => {
+        const items = attempts.map(a => a.tokens[role]);
+        return [role, { tokens: sumMeasured(items.map(tokenTotal)),
+          cachedTokens: sumMeasured(items.map(u => u?.cached)), cacheHitPct: cachePercentage(items),
+          usd: sumMeasured(attempts.map(a => a.costs[role])), peakRamMiB: maxMeasured(items.map(u => u?.peakRamMiB)),
+          sidekickSharePct: weightedPercentage(items, u => measured(u.sidekickSharePct), tokenTotal),
+          ciMinutes: sumMeasured(items.map(u => u?.ciMinutes)), quotaDeltaPct: sumMeasured(items.map(u => u?.quotaDeltaPct)) }];
+      }));
+      taskUsage[taskId] = { repoId: repo === 'unassigned' ? null : repo, attempts: attempts.length,
+        ...totals(attempts), cachedTokens: sumMeasured(allUsage.map(u => u?.cached)),
+        cacheHitPct: cachePercentage(allUsage),
+        quotaDeltaPct: sumMeasured(allUsage.map(u => u?.quotaDeltaPct)),
+        peakRamMiB: maxMeasured([...attempts.map(a => a.peakRamMiB), ...allUsage.map(u => u?.peakRamMiB)]), roles };
+    }
+    const attempts = [...tasks.values()].flat();
+    const within = days => attempts.filter(a => {
+      const ts = attemptTime(a);
+      return ts !== null && ts <= at && ts >= at - days * DAY_MS;
+    });
+    projectUsage[repo] = { '24h': window(within(1)), '7d': window(within(7)), all: window(attempts) };
+  }
+  return { expires, taskUsage, projectUsage };
+}
+
 // Safe read-only telemetry provider. It reads only regular telemetry*.jsonl and
 // worker-*.jsonl files, caps both file count and per-file tail bytes, ignores corrupt JSONL
 // rows, and returns null when no valid run record exists. Missing directories
@@ -287,13 +395,15 @@ export function createTelemetryProvider({
       for (const dir of directories) {
         const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
         for (const entry of entries) {
-          if (entry.isFile() && entry.name.endsWith('.jsonl') &&
+          if (entry.isFile() && /\.jsonl(?:\.\d+)?$/.test(entry.name) &&
               (entry.name.startsWith('telemetry') || entry.name.startsWith('worker-'))) {
-            files.push({ dir, name: entry.name });
+            const generation = /\.jsonl\.(\d+)$/.exec(entry.name);
+            files.push({ dir, name: entry.name, base: join(dir, entry.name.replace(/(\.jsonl)\.\d+$/, '$1')),
+              generation: Number(generation?.[1] ?? 0) });
           }
         }
       }
-      files.sort((a, b) => join(a.dir, a.name).localeCompare(join(b.dir, b.name)));
+      files.sort((a, b) => a.base.localeCompare(b.base) || b.generation - a.generation);
       const numericMaxFiles = Number(maxFiles);
       const fileLimit = Number.isFinite(numericMaxFiles)
         ? Math.max(0, Math.floor(numericMaxFiles)) : TELEMETRY_MAX_FILES;
@@ -324,20 +434,24 @@ export function createTelemetryProvider({
 
       const cacheKey = parsedFiles.map(file =>
         `${file.path}:${file.mtimeMs}:${file.size}`).join('\n');
+      const at = nowMilliseconds(now);
       const cachedResult = resultCache.get(cacheKey);
-      if (cachedResult !== undefined) return cachedResult;
+      if (cachedResult && cachedResult.at <= at && at < cachedResult.expires) return cachedResult.result;
 
       const entries = parsedFiles.flatMap(file => file.entries);
       const corrupt = parsedFiles.reduce((sum, file) => sum + file.corrupt, 0);
-      const collected = await collectTelemetry({ telemetryRuns: entries, clock: now });
+      const collected = await collectTelemetry({ telemetryRuns: entries, clock: () => at });
       if (!collected.sources.telemetry_runs) {
-        boundedCacheSet(resultCache, cacheKey, null, 8);
+        boundedCacheSet(resultCache, cacheKey, { result: null, at, expires: Infinity }, 8);
         return null;
       }
       const scorecard = aggregateTelemetryScorecardEntries(entries, corrupt);
+      const attempts = entries.map(compactTelemetryAttempt).filter(Boolean);
+      const { taskUsage, projectUsage, expires } = resourceAttribution(attempts, at);
       const result = {
         runs: collected.sources.telemetry_runs,
-        attempts: entries.map(compactTelemetryAttempt).filter(Boolean).slice(-128),
+        attempts: attempts.slice(-128),
+        taskUsage, projectUsage,
         firstRoundPassRate: collected.portfolio.first_round_pass_rate,
         avgReworkRounds: collected.portfolio.avg_rework_rounds,
         medianWallClockMs: collected.portfolio.median_wall_clock_ms,
@@ -346,7 +460,7 @@ export function createTelemetryProvider({
           ? new Date(latestMtimeMs).toISOString()
           : collected.generated_at,
       };
-      boundedCacheSet(resultCache, cacheKey, result, 8);
+      boundedCacheSet(resultCache, cacheKey, { result, at, expires }, 8);
       return result;
     } catch {
       return null;
