@@ -177,8 +177,8 @@ test('hook archives private reports; only an actionable --send contacts the pinn
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const bin = join(home, 'bin'), calls = join(home, 'calls');
   mkdirSync(bin);
-  // Whitelist utilities: no real factory executors, npm or network tools.
-  for (const cmd of ['bash', 'date', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'stat', 'jq']) {
+  // Match the Node gate: core utilities only, without jq or live factory tools.
+  for (const cmd of ['bash', 'date', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'stat']) {
     symlinkSync(`/usr/bin/${cmd}`, join(bin, cmd));
   }
   writeFileSync(join(bin, 'hc'), `#!${process.execPath}
