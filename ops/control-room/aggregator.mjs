@@ -42,7 +42,7 @@ import { BOARD_API_PATH, buildBoardColumns, buildBoardExplorer, createBoardObser
   createBranchDriftProvider, readBoardTasks } from './board-observer.mjs';
 import { boardId, readAttemptArtifacts, redact } from './attempt-artifacts.mjs';
 import { buildActiveTrees, buildFleetTelemetry, buildRepoSlots, createFleetHostsProvider,
-  createModelsProvider, createTelemetryProvider, readControllerSlots, readEventsTail } from './telemetry-fleet.mjs';
+  createModelsProvider, createTelemetryProvider, projectRunningCheckpoints, readControllerSlots, readEventsTail } from './telemetry-fleet.mjs';
 
 export { BOARD_API_PATH, buildBoardExplorer, createBoardObserver, createBranchDriftProvider,
   loadBoardTasksFromApi, normalizeBoardBaseUrl } from './board-observer.mjs';
@@ -293,12 +293,14 @@ export function createControlRoomAggregator({
     }
     ring.push(event);
     if (ring.length > ringLimit) ring.splice(0, ring.length - ringLimit);
-    const key = attemptKey(event);
-    const prev = attempts.get(key) ?? { key, events: 0 };
-    const next = { ...prev, ...event, key, events: prev.events + 1 };
-    attempts.set(key, next);
-    // Ограничение памяти: FIFO-выталкивание старейших ключей попыток.
-    while (attempts.size > 500) attempts.delete(attempts.keys().next().value);
+    if (event.kind !== 'checkpoint') {
+      const key = attemptKey(event);
+      const prev = attempts.get(key) ?? { key, events: 0 };
+      const next = { ...prev, ...event, key, events: prev.events + 1 };
+      attempts.set(key, next);
+      // Ограничение памяти: FIFO-выталкивание старейших ключей попыток.
+      while (attempts.size > 500) attempts.delete(attempts.keys().next().value);
+    }
     broadcast({ type: 'event', event });
     return event;
   };
@@ -388,6 +390,7 @@ export function createControlRoomAggregator({
     reconcileNeeded = false;
 
     const columns = buildBoardColumns(tasks, attempts, { projects });
+    columns.running = projectRunningCheckpoints(columns.running, activeTrees);
     const advisory = (id, kind, title, prompt, evidence, severity = 'info') => ({
       id, kind, severity, project: null, taskId: null, title, prompt,
       options: [], evidence, action: { type: 'review' },

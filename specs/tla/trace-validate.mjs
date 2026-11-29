@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { requireGreen, runTlc } from './check.mjs';
+import { normalizeCheckpoint } from '../../board_pipeline/checkpoint.mjs';
 
 const kinds = { claiming: 'phase', launching: 'phase', working: 'phase', checking: 'phase',
   returning: 'phase', blocking: 'phase', done: 'completed', uncertain: 'uncertain',
@@ -28,6 +29,7 @@ function project(ndjson) {
     // A new event bus (e.g. the next controller invocation) starts again at 1.
     if (e.seq !== 1 && e.seq !== lastSeq + 1) fail('incomplete or reordered journal');
     lastSeq = e.seq;
+    if (e.kind === 'checkpoint' && e.role !== 'controller') fail('missing controller role');
     if (e.role !== 'controller' && e.kind !== 'rework') {
       if (Object.values(kinds).includes(e.kind)) fail('missing controller role');
       continue; // daemon, stage and other non-controller telemetry
@@ -40,13 +42,26 @@ function project(ndjson) {
       a.feedback = false;
       continue;
     }
-    if (!Object.hasOwn(kinds, e.phase) || e.kind !== kinds[e.phase]) fail(`unsupported phase/kind: ${e.phase}/${e.kind}`);
-    if (e.phase === 'claiming') {
+    if (!Object.hasOwn(kinds, e.phase) || (e.kind !== 'checkpoint' && e.kind !== kinds[e.phase])) {
+      fail(`unsupported phase/kind: ${e.phase}/${e.kind}`);
+    }
+    if (e.phase === 'claiming' && e.kind !== 'checkpoint') {
       if (a || e.epoch !== undefined) fail('duplicate claim');
-      attempts.set(e.attempt_id, { phase: 'claiming', task: e.task_id, writers: new Set(), seen: new Set() });
+      attempts.set(e.attempt_id, { phase: 'claiming', task: e.task_id, project: e.project, channel: e.channel,
+        writers: new Set(), seen: new Set() });
       continue;
     }
     if (!a || terminal.has(a.phase)) fail('missing claim or event after terminal');
+    if (e.kind === 'checkpoint') {
+      if (!normalizeCheckpoint(e.checkpoint, e.phase)) fail('invalid checkpoint');
+      if ((a.task === undefined) !== (e.task_id === undefined) ||
+          (a.task !== undefined && e.task_id !== a.task)) fail('task/epoch mismatch');
+      if ((a.epoch === undefined) !== (e.epoch === undefined) ||
+          (a.epoch !== undefined && e.epoch !== a.epoch)) fail('task/epoch mismatch');
+      if (a.project !== e.project || a.channel !== e.channel) fail('project/channel mismatch');
+      if (e.phase !== a.phase && !terminal.has(e.phase)) fail('checkpoint phase mismatch');
+      continue;
+    }
     if (!text(e.task_id) || !Number.isSafeInteger(e.epoch) || e.epoch < 1 ||
         (a.task !== undefined && e.task_id !== a.task) || (a.epoch !== undefined && e.epoch !== a.epoch)) {
       fail('task/epoch mismatch');

@@ -107,6 +107,7 @@ test('checkpoint appears with age in docked and fullscreen active cards and only
     const card = textOf(view.renderMapView({}));
     assert.match(card, /Inspecting a test/);
     assert.match(card, /\b17s\b/);
+    assert.match(textOf(byId(view.renderBoardView({}), 'board-task-darkfactory-42')), /Inspecting a test/);
   }
   const tabs = new Tabs(); tabs.init();
   assert.match(tabs.checkpointTooltip(host.spaces[1], host.spaces[1].tabs[1]), /Inspecting a test/);

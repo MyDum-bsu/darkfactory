@@ -14,6 +14,7 @@ import { open, rename, stat } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { normalizeCheckpoint } from './checkpoint.mjs';
 
 export const DEFAULT_SOCKET_PATH = join(
   process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'),
@@ -21,7 +22,7 @@ export const DEFAULT_SOCKET_PATH = join(
 
 export const EVENT_FIELDS = Object.freeze(['seq', 'ts', 'project', 'channel',
   'task_id', 'attempt_id', 'epoch', 'kind', 'phase', 'role', 'mode', 'model',
-  'deadline_rem_ms', 'tokens', 'round', 'reason', 'detail']);
+  'deadline_rem_ms', 'tokens', 'round', 'reason', 'detail', 'checkpoint']);
 
 const STRING_FIELDS = new Set(['project', 'channel', 'task_id', 'attempt_id',
   'kind', 'phase', 'role', 'mode', 'model', 'reason']);
@@ -51,6 +52,11 @@ export function normalizeEvent(event) {
     } else if (field === 'detail') {
       const v = sanitizeDetail(value);
       if (v !== null) out.detail = v;
+    } else if (field === 'checkpoint') {
+      if (event?.kind === 'checkpoint' && event?.role === 'controller') {
+        const v = normalizeCheckpoint(value, event.phase);
+        if (v !== null) out.checkpoint = v;
+      }
     }
   }
   return out;

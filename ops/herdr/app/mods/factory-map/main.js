@@ -210,6 +210,38 @@ export default class FactoryMap extends View {
     });
   }
 
+  checkpointLine(runInfo) {
+    if (this.error) return null;
+    const cp = runInfo?.checkpoint;
+    if (cp === null || typeof cp !== "object" || Array.isArray(cp)) return null;
+    if (!["worker", "controller"].includes(cp.source) || typeof cp.phase !== "string" || !cp.phase) return null;
+    const phase = runInfo?.slot?.phase ?? runInfo?.worker?.phase ?? runInfo?.phase ?? runInfo?.status;
+    if (cp.phase !== phase || (cp.source === "worker" && phase !== "working")) return null;
+    if (typeof cp.text !== "string") return null;
+    const text = safeLogText(cp.text, 300)
+      .replace(/\s+/g, " ")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+      .trim();
+    const stamp = Date.parse(cp.updatedAt ?? "");
+    if (!text || !Number.isFinite(stamp) || stamp > Date.now()) return null;
+    return `${this.fmtAge((Date.now() - stamp) / 1000)} · ${cp.source === "worker" ? "Worker" : "Controller"}: ${text}`;
+  }
+
+  publishCheckpointTabs() {
+    const liveStatuses = new Set(["running", "working", "active", "in_progress", "rework"]);
+    const rows = [];
+    for (const runInfo of Array.isArray(this.snap?.activeTrees) ? this.snap.activeTrees : []) {
+      if (!liveStatuses.has(String(runInfo?.status ?? "").toLowerCase())) continue;
+      const line = this.checkpointLine(runInfo);
+      for (const role of ["worker", "critic"]) {
+        const target = this.factoryTab(runInfo, role);
+        if (!target) continue;
+        rows.push({ ...target, tabName: `${role === "worker" ? "DF" : "L2"} #${runInfo.taskId}`, line });
+      }
+    }
+    setShared("df.checkpointTabs", { at: Date.now(), rows });
+  }
+
   async refresh() {
     try {
       const r = await fetch(SNAPSHOT_URL);
@@ -223,10 +255,12 @@ export default class FactoryMap extends View {
       this.error = "Snapshot unreachable";
     }
     if (this.error) {
+      setShared("df.checkpointTabs", null);
       if (this.evidenceKey || this.evidenceStatus !== "none") this.clearEvidence();
       this.pruneNeedsYouSelections();
       return;
     }
+    this.publishCheckpointTabs();
     const portfolio = this.effectiveProjectPrefix() == null;
     const level = lodForZoom(this.zoom, portfolio);
     const runInfo = this.selectedRun();
@@ -997,6 +1031,7 @@ export default class FactoryMap extends View {
       const p = g.pos[n.id];
       const artifactOpen = lodForZoom(this.zoom, false) === "level2_artifacts" && this.selectedStage === n.id;
       const isAmber = n.status === "active" || n.status === "needs_owner";
+      const checkpoint = n.id === "worker" && g.activeRun?.isLive ? this.checkpointLine(g.activeRun) : null;
 
       return v_flex()
         .id(`card-${n.id}`)
@@ -1030,6 +1065,7 @@ export default class FactoryMap extends View {
             )
             .child(div().text_size(14.5 * z).font_weight(600).text_color(c.text).truncate().child(n.title))
             .child(div().text_size(11.6 * z).text_color(c.dim).truncate().child(n.meta))
+            .when(Boolean(checkpoint), (el) => el.child(div().text_size(10.5 * z).text_color(c.dim).truncate().child(checkpoint)))
             .child(div().mt(4 * z).text_size(10 * z).text_color(isAmber ? c.accent : c.faint).child(`status: ${String(n.badge).toUpperCase()}`))
         )
         .when(artifactOpen, (el) => el.child(
@@ -1329,8 +1365,12 @@ export default class FactoryMap extends View {
         v_flex().gap(5).p(10).rounded(10).bg(c.card).border(1).border_color(c.line)
           .child(heading("Live run"))
           .when(runList.length === 0, (el) => el.child(value(runs == null ? "Live run unavailable" : "No live run", c.dim)))
-          .children(runList.slice(0, 3).map((runInfo) => value(`#${runInfo.taskId} · ${this.pulseStage(runInfo)}`)))
-          .when(runList.length > 3, (el) => el.child(value(`+${runList.length - 3} more live`, c.dim)))
+          .children(runList.map((runInfo) => {
+            const checkpoint = this.checkpointLine(runInfo);
+            return v_flex().gap(2)
+              .child(value(`#${runInfo.taskId} · ${this.pulseStage(runInfo)}`))
+              .when(Boolean(checkpoint), (el) => el.child(div().text_size(10.5).text_color(c.dim).truncate().child(checkpoint)));
+          }))
       )
       .child(
         v_flex().gap(5).p(10).rounded(10).bg(c.card).border(1).border_color(c.line)
@@ -2476,6 +2516,7 @@ ${check.tail ?? ""}`);
         .children(group.map((row) => {
           const card = { ...row.board, id: row.taskId, repoId: row.repoId, channel: row.channel ?? row.repoId, title: row.title, state: row.headerOutcome };
           const canCard = Boolean(this.taskCardTarget(card));
+          const checkpoint = stateGroup(row) === "running" ? this.checkpointLine(row.tree) : null;
           return v_flex()
             .id(`board-task-${repoId}-${row.taskId}`)
             .p(11)
@@ -2497,7 +2538,8 @@ ${check.tail ?? ""}`);
                   .when(canCard, (el) => el.child(action(`open-task-${repoId}-${row.taskId}`, "Card", () => this.openTaskTab(card))))
                 )
             )
-            .child(div().text_size(12.2).text_color(c.text).child(row.title));
+            .child(div().text_size(12.2).text_color(c.text).child(row.title))
+            .when(Boolean(checkpoint), (el) => el.child(div().text_size(10).text_color(c.dim).truncate().child(checkpoint)));
         }));
     });
 

@@ -684,7 +684,7 @@ async function execute() {
   // прерванной проверки (Spot preemption, F-02): приёмка перепроверяет
   // кандидата под свежим ключом журнала того же восстановления, а не застревает
   // на uncertain прерванного запуска. Сдача воркера счётчик подменить не может.
-  const verify = async (attempt, submission, controllerOptions) => {
+  const verify = async (attempt, submission, controllerOptions, reportStage) => {
     await assertPinned();
     const profile = p.profiles?.[attempt.check_profile];
     if (!profile) throw new Error('Missing approved checks');
@@ -887,6 +887,7 @@ async function execute() {
       const warningNotes = [];
       const allowedPaths = await scopeFenceForAttempt(attempt);
       if (allowedPaths !== null) {
+        await reportStage?.('scope');
         const names = await rawGit('diff', '--no-renames', '-z', '--name-only',
           route.base, submission.candidate_sha, '--');
         const changedPaths = names.split('\0').filter(name => name.length > 0);
@@ -919,6 +920,7 @@ async function execute() {
         recoverySeq: controllerOptions?.recoverySeq ?? 0, ports: {
         board: completionBoard, inspect: telemetry.port('inspect', inspect),
         local: telemetry.port('l1_local', async (binding, trusted) => {
+          await reportStage?.('l1');
           enterPhase('l1_l3');
           try {
             if (attemptSignals.signal.aborted) throw attemptSignals.signal.reason;
@@ -938,7 +940,10 @@ async function execute() {
             attemptSignals.leavePhase();
           }
         }),
-        tamper: telemetry.port('tamper', tamperGate),
+        tamper: telemetry.port('tamper', async (...args) => {
+          await reportStage?.('tamper');
+          return tamperGate(...args);
+        }),
         visual: telemetry.port('l3_visual', async (binding, trusted) => {
           enterPhase('l1_l3');
           try {
@@ -1004,6 +1009,7 @@ async function execute() {
           // субъект заново непосредственно перед docker run каждого вызова.
           launchBinding = { ...handoff, worktree: tree, branch: profile.branch };
           const receipt = await telemetry.phase('l2_critic', async () => {
+            await reportStage?.('l2');
             enterPhase('l2_critic');
             try {
               const critic = await l2ReviewWithTransientRetry({
@@ -1127,6 +1133,7 @@ async function execute() {
       checkRecoveredScope = false;
     }
     return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, questionGate,
+      checkpointInbox: inbox,
     release: releasePort, recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
     workerSelector: { ...workerSelector, critic: reviewSetup.critic, arbiter: reviewSetup.arbiter,
       baseWorker: baseWorkerFromPolicy(p),

@@ -160,6 +160,7 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
       /\bbb\s+thread\s+create\b[^\n]*(?:--provider|--model)\b/i.test(brief))) {
     throw new Error('worker_prompt_bb_rule');
   }
+  instructions.push('Optional progress only: atomically write {"text":"one short status line"} to checkpoint.json beside submission.json. If available, the factory helper is node ops/df-checkpoint.mjs --inbox DIR --text TEXT, where DIR is this attempt\'s handoff directory. Do not include secrets. This note is not a submission.');
   instructions.push(`\nWorktree path: ${tree}. Write JSON atomically to ${handoffPath} and end the turn. Preserve field types: ${JSON.stringify(handoff)}`);
   if (!hc && projectMemory) {
     const block = projectMemoryPromptBlock(projectMemory);

@@ -12,9 +12,26 @@ import { isWorkerThreadId } from './worker-runtime.mjs';
 import { PilotDenied } from './pilot-gate.mjs';
 import { isTransientBoardError } from './native-board.mjs';
 import { validateSubmissionNotes } from './scope-fence.mjs';
+import { readWorkerCheckpoint } from './checkpoint.mjs';
 
 const TERMINAL = new Set(['done', 'hold', 'uncertain', 'lease_lost']);
 const IN_FLIGHT = new Set(['claiming', 'launching', 'checking', 'returning', 'blocking']);
+const PHASE_LABELS = Object.freeze({
+  claiming: 'Claiming task',
+  launching: 'Launching worker',
+  checking: 'Checking candidate',
+  returning: 'Returning feedback',
+  hold: 'On hold',
+  done: 'Done',
+});
+const STAGE_LABELS = Object.freeze({
+  scope: 'Checking Scope Fence',
+  tamper: 'Checking Tamper',
+  l1: 'Checking L1',
+  l2: 'Reviewing L2',
+  arbiter: 'Reviewing Arbiter',
+});
+const makeCheckpoint = (text, source, phase) => ({ text, source, phase, updatedAt: new Date().toISOString() });
 const shaRE = /^[a-f0-9]{40}$/;
 const confirmedThreadId = value => isWorkerThreadId(value);
 
@@ -257,7 +274,7 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
-  recoverInterruptedChecking = false, workingTimeoutMs = 90 * 60 * 1000 }) {
+  checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs = 90 * 60 * 1000 }) {
   const workerRuntime = worker ?? bb;
   checkRoute(route);
   // Wall-clock бюджет фазы 'working': зависший воркер не может продлевать
@@ -288,10 +305,43 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       epoch: attempt.epoch, reason: record.reason ?? null, role: 'controller',
       detail: { threadId: record.threadId ?? null, sha: record.sha ?? null } });
   };
+  const emitCheckpoint = checkpoint => {
+    if (!record?.phase || !checkpoint) return;
+    const attempt = attemptOf(record, route);
+    if (!attempt.attempt_id) return;
+    eventBus?.emit({ kind: 'checkpoint', phase: record.phase, task_id: attempt.task_id,
+      attempt_id: attempt.attempt_id, epoch: attempt.epoch, role: 'controller', checkpoint });
+  };
   const save = async patch => {
-    record = patch === null ? null : { ...record, ...patch };
+    const prior = record;
+    record = patch === null ? null : { ...prior, ...patch };
+    let publish = null;
+    if (record?.phase && (record.phase !== prior?.phase || !record.checkpoint)) {
+      const phase = record.phase;
+      const text = phase === 'working' ? `Working round ${1 + (record.seenShas?.length ?? 0)}` :
+        PHASE_LABELS[phase] ?? phase.replaceAll('_', ' ');
+      publish = makeCheckpoint(text, 'controller', phase);
+      record.checkpoint = publish;
+    } else if (patch?.checkpoint) {
+      publish = patch.checkpoint;
+    }
     await state.save(record);
+    if (publish && TERMINAL.has(record.phase)) emitCheckpoint(publish);
     emitPhase();
+    if (publish && !TERMINAL.has(record.phase)) emitCheckpoint(publish);
+  };
+  const updateCheckpoint = async (text, source, extra = null) => {
+    const prev = record.checkpoint;
+    if (prev?.phase === record.phase && prev.source === source && prev.text === text &&
+        Date.now() - Date.parse(prev.updatedAt) < 5000) {
+      if (extra) await save(extra);
+      return;
+    }
+    await save({ ...(extra ?? {}), checkpoint: makeCheckpoint(text, source, record.phase) });
+  };
+  const reportStage = async id => {
+    if (record?.phase !== 'checking' || !Object.hasOwn(STAGE_LABELS, id)) return;
+    await updateCheckpoint(STAGE_LABELS[id], 'controller');
   };
   const visible = () => ({ phase: record.phase, attemptId: record.attemptId,
     epoch: record.epoch, threadId: record.threadId, reason: record.reason, sha: record.sha,
@@ -689,6 +739,12 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (Object.keys(renewal).length > 0) await save(renewal);
 
   const attempt = attemptOf(record, route);
+  if (record.phase === 'working' && checkpointInbox !== undefined) {
+    const observed = await readWorkerCheckpoint(checkpointInbox, record.attemptId);
+    if (observed && observed.revision !== record.checkpointRevision) {
+      await updateCheckpoint(observed.text, 'worker', { checkpointRevision: observed.revision });
+    }
+  }
   const after = record.turnSeq ?? 0;
   let submission;
   let turnSeq;
@@ -925,7 +981,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     // recoverySeq отдельным контроллерным аргументом: сдача воркера не может
     // ни подменить, ни подавить счётчик восстановления.
     result = await verify(verification, { ...submission, task_id: taskId },
-      recoveredChecking ? { recoverySeq: record.recoverySeq } : undefined);
+      recoveredChecking ? { recoverySeq: record.recoverySeq } : undefined, reportStage);
   } catch (error) {
     const message = String(error?.message ?? error);
     const leaseEvidence = `${error?.code ?? ''} ${message}`;
@@ -1011,6 +1067,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           verifyHeld: (id, ep) => board.verifyHeld(id, ep),
           arbitrate: typeof workerSelector.arbitrate === 'function'
             ? async request => {
+                await reportStage('arbiter');
                 const raw = await workerSelector.arbitrate({ ...request,
                   ...(attempt.spec_digest !== undefined ? { spec_digest: attempt.spec_digest } : {}),
                   ...(attempt.specText !== undefined ? { specText: attempt.specText } : {}) });

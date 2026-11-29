@@ -10,6 +10,7 @@ import { modelKey, normalizeDomain, normalizeSize, roleInvoked,
   SCORE_ROLES, SCORECARD_SCHEMA } from '../../board_pipeline/model-scorecard.mjs';
 import { sanitizeTerminalText } from './origin-guard.mjs';
 import { canonicalProjectForTask, firstText, taskRepoId, textValue, timeValue } from './board-observer.mjs';
+import { normalizeCheckpoint } from '../../board_pipeline/checkpoint.mjs';
 
 export const DEFAULT_TELEMETRY_DIR = join(
   process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'),
@@ -928,6 +929,8 @@ function treeStatus(boardState, telemetry, last, reworkRounds) {
 }
 
 function buildTreeForTask(taskId, { boardTask, events, telemetry, threads, nowMs }) {
+  const allEvents = Array.isArray(events) ? events : [];
+  events = allEvents.filter(event => String(event?.kind ?? '').toLowerCase() !== 'checkpoint');
   const last = latestEvent(events);
   const first = events[0] ?? null;
   const labels = boardTask?.labels !== null && typeof boardTask?.labels === 'object' ? boardTask.labels : {};
@@ -984,8 +987,26 @@ function buildTreeForTask(taskId, { boardTask, events, telemetry, threads, nowMs
     thread?.cacheStatus, thread?.cache_status) ??
     (usageCache !== null ? (usageCache > 0 ? 'hit' : 'miss') : null);
   const status = treeStatus(boardTask?.state, telemetry, last, reworkRounds);
+  const attemptId = firstText(last?.attempt_id, telemetry?.attemptId, boardTask?.attempt_id, boardTask?.attemptId);
+  const epoch = firstNumber(last?.epoch, telemetry?.epoch, boardTask?.epoch);
+  const transitionIndex = allEvents.findLastIndex(event => event?.role === 'controller' &&
+    ['phase', 'completed', 'hold', 'uncertain', 'lease_lost', 'question_blocked'].includes(event.kind));
+  const transition = transitionIndex >= 0 ? allEvents[transitionIndex] : null;
+  const sameIdentity = (a, b) => (a ?? null) === (b ?? null);
+  const checkpointEvent = transition ? allEvents.slice(transitionIndex + 1).reverse().find(event => {
+    if (event?.role !== 'controller' || String(event?.kind ?? '').toLowerCase() !== 'checkpoint') return false;
+    if (event.task_id === undefined || String(event.task_id) !== String(taskId)) return false;
+    if (!sameIdentity(event.attempt_id, transition.attempt_id) || !sameIdentity(event.epoch, transition.epoch)) return false;
+    if (!sameIdentity(event.project, transition.project) || !sameIdentity(event.channel, transition.channel)) return false;
+    if (event.phase !== transition.phase) return false;
+    return normalizeCheckpoint(event.checkpoint, event.phase) !== null;
+  }) : null;
+  const checkpoint = checkpointEvent ? normalizeCheckpoint(checkpointEvent.checkpoint, checkpointEvent.phase) : null;
   return {
     taskId: String(taskId),
+    attemptId,
+    epoch,
+    ...(checkpoint ? { checkpoint } : {}),
     title: firstText(boardTask?.title, telemetry?.title) ?? '',
     channel: firstText(last?.channel, telemetry?.channel, boardTask?.channel, labels.channel) ?? 'unassigned',
     repoId: firstText(telemetry?.repoId, taskRepoId(boardTask ?? {}), detailValue('repoId', 'repo_id')),
@@ -1042,15 +1063,20 @@ export function buildActiveTrees({ events = [], tasks = [], telemetryAttempts = 
   const latestGroupByTask = new Map();
   for (const group of groups.values()) {
     group.sort((a, b) => eventTime(a) - eventTime(b));
-    const taskId = String(group[0].task_id);
-    const currentMax = eventTime(group[group.length - 1]);
+    const last = group.findLast(event => String(event?.kind ?? '').toLowerCase() !== 'checkpoint');
+    if (!last) continue;
+    const taskId = String(last.task_id);
+    const currentMax = eventTime(last);
     const previous = latestGroupByTask.get(taskId);
-    const previousMax = previous ? eventTime(previous[previous.length - 1]) : -Infinity;
+    const previousLast = previous?.findLast(event => String(event?.kind ?? '').toLowerCase() !== 'checkpoint');
+    const previousMax = previousLast ? eventTime(previousLast) : -Infinity;
     if (!previous || currentMax >= previousMax) latestGroupByTask.set(taskId, group);
   }
   const groupIdentity = group => {
-    const withAttempt = [...(group ?? [])].reverse().find(event => textValue(event?.attempt_id));
-    const withEpoch = [...(group ?? [])].reverse().find(event => Number.isSafeInteger(event?.epoch));
+    const withAttempt = [...(group ?? [])].reverse().find(event =>
+      String(event?.kind ?? '').toLowerCase() !== 'checkpoint' && textValue(event?.attempt_id));
+    const withEpoch = [...(group ?? [])].reverse().find(event =>
+      String(event?.kind ?? '').toLowerCase() !== 'checkpoint' && Number.isSafeInteger(event?.epoch));
     return {
       attemptId: textValue(withAttempt?.attempt_id),
       epoch: Number.isSafeInteger(withEpoch?.epoch) ? withEpoch.epoch : null,
@@ -1190,9 +1216,12 @@ export async function readControllerSlots({ registry, stateDirs, projects, tasks
     // Queue implementations without a depth observation report unknown, never an invented zero.
     const queue = await readSlotJson(join(dir, 'merge-queue.json'));
     const depth = Array.isArray(queue) ? queue.length : queue?.depth ?? wal.mergeQueueDepth ?? await nativeQueueDepth(dir, wal, project);
+    const checkpoint = normalizeCheckpoint(wal.checkpoint, phase);
     const slot = { slotId: textValue(basename(dir)), repo_id: repoId, herdrSpaceId: space, taskId,
-      attemptId: textValue(wal.attemptId), phase, scopeLockOwner: lock ? slotTaskId(lock.taskId) : null,
-      mergeQueueDepth: Number.isSafeInteger(depth) && depth >= 0 ? depth : null };
+      attemptId: textValue(wal.attemptId), epoch: Number.isSafeInteger(wal.epoch) ? wal.epoch : null, phase,
+      scopeLockOwner: lock ? slotTaskId(lock.taskId) : null,
+      mergeQueueDepth: Number.isSafeInteger(depth) && depth >= 0 ? depth : null,
+      ...(checkpoint ? { checkpoint } : {}) };
     const matches = e => slot.attemptId && e?.attempt_id === slot.attemptId &&
       (!taskId || String(e.task_id) === taskId) && (wal.epoch == null || wal.epoch === e.epoch);
     const local = (await readEventsTail([dir], 128)).filter(matches);
@@ -1206,6 +1235,10 @@ export async function readControllerSlots({ registry, stateDirs, projects, tasks
     tree.repoId = repoId;
     tree.status = phase === 'awaiting_answer' ? 'hold' : phase === 'returning' ? 'rework' : 'running';
     tree.worker.phase = phase;
+    tree.attemptId = slot.attemptId ?? tree.attemptId;
+    tree.epoch = slot.epoch ?? tree.epoch;
+    if (checkpoint) tree.checkpoint = checkpoint;
+    else delete tree.checkpoint;
     tree.worker.threadId = firstText(wal.threadId, tree.worker.threadId);
     tree.worker.model = firstText(wal.executor?.model, tree.worker.model);
     tree.worker.provider = firstText(wal.executor?.provider, tree.worker.provider);
@@ -1217,6 +1250,29 @@ export async function readControllerSlots({ registry, stateDirs, projects, tasks
     trees.push(tree);
   }
   return { slots, trees };
+}
+
+export function projectRunningCheckpoints(running = [], activeTrees = []) {
+  const liveStatuses = new Set(['running', 'working', 'active', 'in_progress', 'rework']);
+  return (Array.isArray(running) ? running : []).map(row => {
+    const taskId = String(row?.task_id ?? row?.taskId ?? '');
+    if (!taskId) return row;
+    const rowRepo = taskRepoId(row);
+    const matches = (Array.isArray(activeTrees) ? activeTrees : []).filter(tree => {
+      if (String(tree?.taskId ?? tree?.task_id ?? '') !== taskId) return false;
+      if (!liveStatuses.has(String(tree?.status ?? '').toLowerCase())) return false;
+      const treeRepo = firstText(tree?.repoId, tree?.repo_id, tree?.slot?.repo_id, tree?.slot?.repoId);
+      if (rowRepo && treeRepo !== rowRepo) return false;
+      const treeEpoch = Number.isSafeInteger(tree?.epoch) ? tree.epoch :
+        (Number.isSafeInteger(tree?.slot?.epoch) ? tree.slot.epoch : null);
+      if (row?.epoch != null && treeEpoch !== row.epoch) return false;
+      return true;
+    });
+    if (matches.length !== 1) return row;
+    const tree = matches[0];
+    const checkpoint = normalizeCheckpoint(tree.checkpoint, tree.slot?.phase ?? tree.worker?.phase);
+    return checkpoint ? { ...row, checkpoint } : row;
+  });
 }
 
 export function buildRepoSlots(trees = []) {

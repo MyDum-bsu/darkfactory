@@ -38,7 +38,7 @@ test('checkpoint is a phase-bound observation, never a handoff or a gate receipt
     await rename(join(dir, 'next'), path);
   };
   const old = await cp();
-  for (const invalid of [null, false, {}, '', '\x1b[32m\n\x07']) {
+  for (const invalid of [null, false, {}, '', '\0 \0', '\x1b[32m\n\x07']) {
     await put(invalid);
     await x.tick();
     assert.deepEqual(await cp(), old);
@@ -64,6 +64,11 @@ test('checkpoint is a phase-bound observation, never a handoff or a gate receipt
   await x.tick();
   assert.equal(checkpoints().length, count);
   assert.notEqual((await cp()).updatedAt, new Date().toISOString());
+  t.mock.timers.tick(1);
+  await put((await cp()).text);
+  await x.tick();
+  assert.equal(checkpoints().length, count + 1);
+  assert.equal((await cp()).updatedAt, new Date().toISOString());
 
   const verify = x.cfg.verify;
   x.cfg.verify = async (a, s, options, stage) => {
@@ -940,6 +945,7 @@ test('a substantive dispute triggers a third-family arbiter and one directed rew
     arbitrations++;
     assert.deepEqual(req.arbiter, { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' });
     assert.equal(req.subject_digest, DIGEST);
+    assert.match((await x.cfg.state.load()).checkpoint.text, /Reviewing Arbiter/);
     return { decision: 'directed_rework', directive: 'исправь только оспариваемую находку',
       subject_digest: DIGEST };
   } });
@@ -1209,6 +1215,9 @@ test('two identical deterministic failures hold without calling the arbiter', as
   x.submit(BAD2);
   const out = await x.tick();
   assert.equal(out.phase, 'hold');
+  const checkpoint = (await x.cfg.state.load()).checkpoint;
+  assert.equal(checkpoint.phase, 'hold');
+  assert.equal(checkpoint.source, 'controller');
   assert.equal(out.reason, 'no_progress_deterministic_gate');
   assert.equal(arbitrations, 0, 'красный детерминированный гейт не арбитрируется');
   assert.equal((await x.inspect()).state, 'blocked');

@@ -159,6 +159,17 @@ export default class Tabs extends View {
     run("tab.select", { id: target.tabId });
   }
 
+  checkpointTooltip(space, tab) {
+    if (!controllerTab(tab)) return null;
+    const state = shared("df.checkpointTabs");
+    const age = Number.isFinite(state?.at) ? Date.now() - state.at : Infinity;
+    if (!state || !Array.isArray(state.rows) || age < 0 || age > 2 * 10000) return null;
+    const matches = state.rows.filter((row) => row?.spaceId === space?.id && row?.tabId === tab?.id && row?.tabName === tab?.name);
+    if (matches.length !== 1) return null;
+    const row = matches[0];
+    return typeof row.line === "string" && row.line ? row.line : null;
+  }
+
   visibleNeighbor(direction) {
     const allSpaces = spaces();
     const keys = this.optInKeys(allSpaces);
@@ -255,7 +266,9 @@ export default class Tabs extends View {
       const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
+      const tooltip = this.checkpointTooltip(space, c);
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
+        .when(Boolean(tooltip), el => el.tooltip(tooltip))
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)

@@ -502,6 +502,24 @@ test('activeTrees: telemetry is matched to live events by attempt and epoch', ()
   assert.equal(matching.rounds, 4);
 });
 
+test('checkpoint observations do not leak across working rounds or attempts', () => {
+  const base = { task_id: '42', role: 'controller', epoch: 1, attempt_id: 'a',
+    phase: 'working', project: 'p', channel: 'ch' };
+  const checkpoint = text => ({ text, source: 'worker', phase: 'working', updatedAt: '2026-01-01T00:00:00.000Z' });
+  const events = [
+    { ...base, seq: 1, kind: 'phase' },
+    { ...base, seq: 2, kind: 'checkpoint', checkpoint: checkpoint('round one note') },
+    { ...base, seq: 3, kind: 'phase', phase: 'checking' },
+    { ...base, seq: 4, kind: 'phase', phase: 'working' },
+  ];
+  const active = extra => buildActiveTrees({ tasks: [{ task_id: '42', state: 'claimed' }], events: extra })
+    .find(tree => tree.taskId === '42');
+  assert.equal(active(events).checkpoint, undefined);
+  assert.equal(active([...events,
+    { ...base, seq: 5, kind: 'checkpoint', attempt_id: 'other', checkpoint: checkpoint('foreign note') },
+  ]).checkpoint, undefined);
+});
+
 test('aggregator V2-8: additive snapshot preserves existing keys', async () => {
   const server = createControlRoomAggregator({ port: 0, telemetryProvider: async () => null });
   const snap = await server.snapshot();

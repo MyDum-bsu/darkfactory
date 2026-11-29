@@ -461,7 +461,7 @@ export function buildBoardColumns(tasks, attempts, { projects = [] } = {}) {
         if (String(a.task_id) !== String(card.task_id)) continue;
         if (!key || String(a.ts ?? '') >= String(key.ts ?? '')) key = a;
       }
-      running.push({ ...card, phase: key?.phase ?? null,
+      running.push({ ...card, ...(taskRepoId(task) ? { repoId: taskRepoId(task) } : {}), phase: key?.phase ?? null,
         model: key?.model ?? task.executor?.model ?? null,
         role: key?.role ?? null, round: key?.round ?? null,
         deadline_rem_ms: key?.deadline_rem_ms ?? null,
