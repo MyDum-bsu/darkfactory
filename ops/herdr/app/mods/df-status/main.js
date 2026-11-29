@@ -156,6 +156,7 @@ export default class DarkfactoryStatus extends View {
           running: Array.isArray(data.running) ? data.running.length : null,
           queued: Array.isArray(data.queued) ? data.queued.length : null,
           needsOwner: Array.isArray(data.needsOwner) ? data.needsOwner.length : null,
+          needsYouCount: Number.isSafeInteger(data.needsYouCount) ? data.needsYouCount : null,
           monthEur: Number.isFinite(data.finops?.estimatedMonthCostEur) ? data.finops.estimatedMonthCostEur : null,
         });
       } else {
@@ -184,9 +185,14 @@ export default class DarkfactoryStatus extends View {
     const running = this.snap?.running;
     const queued = this.snap?.queued;
     const needsOwner = this.snap?.needsOwner;
-    const queueText = board?.ok === true && Array.isArray(running) && Array.isArray(queued) && Array.isArray(needsOwner)
-      ? `${running.length} running · ${queued.length} queued · ${needsOwner.length} owner`
-      : "Queue unavailable";
+    const canonicalNeeds = Number.isSafeInteger(this.snap?.needsYouCount) ? this.snap.needsYouCount : null;
+    const queueText = !this.snap
+      ? "Board offline"
+      : board?.ok === true && Array.isArray(running) && Array.isArray(queued) && Array.isArray(needsOwner)
+        ? canonicalNeeds === null
+          ? `${running.length} running · ${queued.length} queued · ${needsOwner.length} owner`
+          : `${running.length} running · ${queued.length} queued`
+        : "Queue unavailable";
 
     const windows = this.hub?.agyQuota?.windows;
     const quotaPart = (label) => {
@@ -220,6 +226,8 @@ export default class DarkfactoryStatus extends View {
       .child(pill("df-host-pill", hostText, null))
       .child(pill("df-ctx-pill", modelText, () => this.toggleFactoryMap("sessions")))
       .child(pill("df-board-pill", queueText, () => this.toggleFactoryMap("board")))
+      .when(Number.isSafeInteger(canonicalNeeds) && canonicalNeeds > 0, el =>
+        el.child(pill("df-needs-you-pill", `Needs you · ${canonicalNeeds}`, () => this.toggleFactoryMap("needsYou"))))
       .child(pill("df-quota-pill", budgetText, () => this.toggleFactoryMap("fleet")));
   }
 }

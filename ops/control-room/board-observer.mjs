@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { eventSnapshots, httpBoardFeed } from '../../board_pipeline/native-board.mjs';
 import { inspectWorktreesAndBranches } from '../../board_pipeline/branch-drift.mjs';
 import { sanitizeTerminalText } from './origin-guard.mjs';
@@ -303,18 +304,51 @@ function receiptShaOf(task) {
     result.receipt_sha, result.receiptSha, labels.receipt_sha, labels.receiptSha, labels.sha);
 }
 
+const OWNER_SAFE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+function ownerOptions(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const options = [];
+  for (const entry of value) {
+    const text = textValue(entry);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    options.push(text);
+  }
+  return options;
+}
+
+const firstRawString = (...values) => values.find(value => typeof value === 'string' && value.trim()) ?? null;
+
 function ownerNeedDetails(task) {
   const blocked = jsonObject(task?.blocked) ?? {};
   const reasonPayload = jsonObject(blocked.reason);
-  const questionPayload = jsonObject(task?.question) ?? {};
-  const questionId = firstText(blocked.question_id, blocked.questionId,
-    reasonPayload?.question_id, questionPayload.question_id);
-  const question = firstText(blocked.question, questionPayload.prompt, questionPayload.question,
-    reasonPayload?.prompt, reasonPayload?.question);
+  const questionObject = jsonObject(task?.question);
+  const questionPayload = questionObject ??
+    (typeof task?.question === 'string' ? { prompt: task.question } : {});
+  const rawQuestionId = firstRawString(blocked.question_id, blocked.questionId,
+    reasonPayload?.question_id, reasonPayload?.questionId,
+    questionPayload.question_id, questionPayload.questionId);
+  const questionId = rawQuestionId && OWNER_SAFE_TOKEN_RE.test(rawQuestionId)
+    ? rawQuestionId : null;
+  const question = firstText(blocked.question, blocked.prompt,
+    questionPayload.prompt, questionPayload.question,
+    reasonPayload?.prompt, reasonPayload?.question,
+    typeof task?.question === 'string' ? task.question : null);
   const evidence = firstText(
     typeof blocked.reason === 'string' && !reasonPayload ? blocked.reason : null,
-    reasonPayload?.evidence, questionPayload.evidence, task?.reason);
-  return { question, evidence, questionId };
+    blocked.evidence, reasonPayload?.evidence, questionPayload.evidence,
+    task?.evidence, task?.reason);
+  const authoritative = [
+    questionPayload.options, questionPayload.decisions,
+    reasonPayload?.options, reasonPayload?.decisions,
+    blocked.options, blocked.decisions,
+  ].find(Array.isArray);
+  const options = ownerOptions(authoritative);
+  const isQuestion = String(task?.state ?? '') === 'awaiting_answer' ||
+    blocked.kind === 'needs_input' || Boolean(rawQuestionId) || Boolean(question);
+  return { question, evidence, questionId, rawQuestionId, options, isQuestion };
 }
 
 function normalizeBoardExplorerTask(task) {
@@ -410,10 +444,11 @@ export function buildBoardExplorer(tasks = [], { projects = [] } = {}) {
   return { channels, projects: buildProjectBoards(tasks, { projects }) };
 }
 
-export function buildBoardColumns(tasks, attempts) {
+export function buildBoardColumns(tasks, attempts, { projects = [] } = {}) {
   const running = [];
   const queued = [];
   const needsOwner = [];
+  const needsYou = [];
   const recentlyCompleted = [];
   for (const task of tasks) {
     const card = { task_id: task.task_id ?? task.id, state: task.state,
@@ -435,13 +470,39 @@ export function buildBoardColumns(tasks, attempts) {
       queued.push(card);
     } else if (task.state === 'blocked' || task.state === 'awaiting_answer' || task.state === 'hold') {
       const need = ownerNeedDetails(task);
+      const safeQuestionId = need.questionId && OWNER_SAFE_TOKEN_RE.test(need.questionId)
+        ? need.questionId : null;
+      const legacyCli = safeQuestionId ? `question-gate answer ${safeQuestionId}` : null;
       needsOwner.push({ ...card,
         question: need.question,
         evidence: need.evidence,
-        cli: need.questionId ? `question-gate answer ${need.questionId}` : null });
+        cli: legacyCli });
+
+      const taskId = String(card.task_id ?? '');
+      const canonicalProject = canonicalProjectForTask(task, projects);
+      const project = ['ideas', 'tasks'].includes(canonicalProject) ? 'unassigned' : canonicalProject;
+      const safeTaskId = OWNER_SAFE_TOKEN_RE.test(taskId);
+      const actionable = need.isQuestion && safeQuestionId && safeTaskId;
+      const id = 'board:' + createHash('sha256')
+        .update(JSON.stringify([project, taskId, card.epoch, need.rawQuestionId ?? need.questionId, need.question, need.options]))
+        .digest('hex').slice(0, 32);
+      needsYou.push({
+        id,
+        kind: need.isQuestion ? 'question' : 'blocked_task',
+        severity: 'warning',
+        project,
+        taskId,
+        title: card.title,
+        prompt: need.question ?? need.evidence ?? 'Review the blocked task.',
+        options: need.isQuestion ? need.options : [],
+        evidence: need.evidence,
+        action: actionable
+          ? { type: 'answer', questionId: safeQuestionId, cli: legacyCli }
+          : { type: 'review' },
+      });
     } else if (task.state === 'completed' || task.state === 'done') {
       recentlyCompleted.push(card);
     }
   }
-  return { running, queued, needsOwner, recentlyCompleted };
+  return { running, queued, needsOwner, needsYou, recentlyCompleted };
 }

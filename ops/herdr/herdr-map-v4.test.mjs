@@ -1507,6 +1507,7 @@ const needsYouRow = () => ({
 });
 const needsYouSnap = (overrides = {}) => ({
   ...darkfactorySnap(),
+  ts: Date.now(),
   running: [],
   queued: [],
   needsOwner: [],
@@ -1698,4 +1699,124 @@ test('Needs You: failed network submit retries with the same idempotency key', a
   assert.equal(host.execCalls.length, 2);
   assert.ok(keys[0]);
   assert.equal(keys[1], keys[0], 'network retry reuses the idempotency key');
+});
+
+test('Needs You: inbox reaches all rows, toggles selection, caps twenty and posts a multi-row batch', async () => {
+  workspace();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  const rows = Array.from({ length: 105 }, (_, index) => ({
+    ...needsYouRow(),
+    id: `q${index}`,
+    taskId: `T${index}`,
+    title: `Decision ${index}`,
+    action: { type: 'answer', questionId: `Q-${index}`, cli: `question-gate answer Q-${index}` },
+  }));
+  mapInstance.snap = needsYouSnap({
+    needsYou: rows,
+    needsYouCount: rows.length,
+    ownerWriteEnabled: true,
+  });
+  host.execImpl = async (command, args) => {
+    const { items } = JSON.parse(args[args.indexOf('--json') + 1]);
+    return { code: 0, stdout: JSON.stringify({
+      ok: true,
+      results: items.map(item => ({ id: item.id, status: 'applied' })),
+    }) };
+  };
+
+  assert.ok(byId(renderNeedsYou(mapInstance), 'needs-row-104'), 'row 105 remains reachable');
+  const toggleTasks = [];
+  clickNeedsYou(mapInstance, 'needs-option-0-0', toggleTasks);
+  await Promise.all(toggleTasks.splice(0));
+  clickNeedsYou(mapInstance, 'needs-option-0-0', toggleTasks);
+  await Promise.all(toggleTasks);
+  assert.equal(mapInstance.needsYouSelections.size, 0, 'clicking the same option toggles it off');
+
+  for (let index = 0; index < 20; index++) {
+    const tasks = [];
+    clickNeedsYou(mapInstance, `needs-option-${index}-0`, tasks);
+    await Promise.all(tasks);
+  }
+  assert.equal(mapInstance.needsYouSelections.size, 20);
+  assert.match(textOf(renderNeedsYou(mapInstance)), /20 of 20 selected/);
+  const extra = byId(renderNeedsYou(mapInstance), 'needs-option-20-0');
+  assert.ok(extra);
+  assert.notEqual(typeof extra.events?.on_click, 'function', '21st new selection is disabled at the cap');
+  assert.equal(textOf(byId(renderNeedsYou(mapInstance), 'needs-submit')), 'Submit 20 answer(s)');
+
+  const submitTasks = [];
+  clickNeedsYou(mapInstance, 'needs-submit', submitTasks);
+  await Promise.all(submitTasks);
+  assert.equal(host.execCalls.length, 1);
+  const args = host.execCalls[0][1];
+  const { items } = JSON.parse(args[args.indexOf('--json') + 1]);
+  assert.equal(items.length, 20);
+  assert.deepEqual(items.slice(0, 2).map(item => [item.id, item.taskId, item.answer]), [
+    ['q0', 'T0', 'approve'],
+    ['q1', 'T1', 'approve'],
+  ]);
+  assert.equal(items[19].id, 'q19');
+  assert.equal(items[0].idempotencyKey, 'herdr:q0:0');
+  assert.equal(mapInstance.needsYouSelections.size, 0, 'applied selections are cleared');
+  const receipt = textOf(mapInstance.render());
+  assert.match(receipt, /q19/);
+  assert.match(receipt, /applied/);
+});
+
+test('Needs You: typed HTTP rejection and malformed receipt do not masquerade as confirmation', async () => {
+  for (const fixture of [
+    { exec: { code: 22, stdout: JSON.stringify({ ok: false, error: 'forbidden' }) }, status: 'rejected', text: /forbidden/ },
+    { exec: { code: 0, stdout: JSON.stringify({ results: [{ id: 'q1', status: 'applied' }] }) }, status: 'unknown', text: /malformed receipt/i },
+  ]) {
+    workspace();
+    const mapInstance = new FactoryMap(); mapInstance.init();
+    mapInstance.snap = needsYouSnap({ ownerWriteEnabled: true });
+    host.execImpl = async () => fixture.exec;
+    const selectTasks = [];
+    clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
+    await Promise.all(selectTasks);
+    const submitTasks = [];
+    clickNeedsYou(mapInstance, 'needs-submit', submitTasks);
+    await Promise.all(submitTasks);
+    const receipt = textOf(mapInstance.render());
+    assert.match(receipt, new RegExp(fixture.status, 'i'));
+    assert.match(receipt, fixture.text);
+    assert.equal(mapInstance.needsYouSelections.size, 1, 'unconfirmed or rejected selection remains retryable');
+  }
+});
+
+test('Needs You: clipboard failure is surfaced without hiding the safe command', async () => {
+  workspace();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  mapInstance.snap = needsYouSnap({ ownerWriteEnabled: false });
+  host.execImpl = async () => ({ code: 1, stdout: '', stderr: 'missing clipboard' });
+  const tasks = [];
+  clickNeedsYou(mapInstance, 'needs-copy-0', tasks);
+  await Promise.all(tasks);
+  const rendered = textOf(mapInstance.render());
+  assert.match(rendered, /Clipboard unavailable; copy the command shown\./);
+  assert.match(rendered, /question-gate answer Q-1/);
+  assert.equal(rendered.includes('missing clipboard'), false, 'raw clipboard stderr is not exposed');
+});
+
+test('Needs You: active board has a real top inbox section and plain board navigation returns to Active', () => {
+  workspace();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  mapInstance.snap = needsYouSnap();
+  mapInstance.tab = 'board';
+  mapInstance.boardView = 'active';
+  const rendered = mapInstance.render();
+  assert.ok(byId(rendered, 'needs-you-heading'), 'active board includes the inbox section');
+  assert.equal(byId(rendered, 'board-needs-you-banner'), undefined, 'duplicate banner link is removed');
+  const flat = nodes(rendered);
+  const headingIndex = flat.findIndex(node => node.key === 'needs-you-heading');
+  const filterIndex = flat.findIndex(node => node.key === 'st-all');
+  assert.ok(headingIndex >= 0 && filterIndex >= 0 && headingIndex < filterIndex,
+    'inbox section precedes board state filters');
+
+  mapInstance.boardView = 'needsYou';
+  host.shared.set('df.mapTab', 'board');
+  mapInstance.render();
+  assert.equal(mapInstance.boardView, 'active');
+  assert.equal(host.shared.get('df.mapTab'), null);
 });

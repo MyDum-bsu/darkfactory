@@ -3292,3 +3292,50 @@ workspace_links: {}
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Needs You: observer keeps malformed question ids review-only and ignores unrelated reason options', () => {
+  const malformedReason = JSON.stringify({
+    question_id: 'bad\nid', prompt: 'Approve?', decisions: ['approve', 'decline'],
+  });
+  const unrelatedReason = JSON.stringify({ id: 'dep', message: 'retry later', options: ['approve'] });
+  const columns = board.buildBoardColumns([
+    { task_id: '61', state: 'blocked', channel: 'ideas', title: 'Malformed question',
+      blocked: { kind: 'needs_input', reason: malformedReason } },
+    { task_id: '62', state: 'blocked', channel: 'darkfactory', title: 'Dependency blocked',
+      blocked: { kind: 'dependency', reason: unrelatedReason } },
+  ], new Map(), { projects: [] });
+  const malformed = columns.needsYou.find(row => row.taskId === '61');
+  const unrelated = columns.needsYou.find(row => row.taskId === '62');
+  assert.equal(malformed.kind, 'question');
+  assert.equal(malformed.project, 'unassigned');
+  assert.deepEqual(malformed.options, ['approve', 'decline'], 'question options remain visible');
+  assert.deepEqual(malformed.action, { type: 'review' });
+  assert.equal(unrelated.kind, 'blocked_task');
+  assert.deepEqual(unrelated.options, []);
+  assert.deepEqual(unrelated.action, { type: 'review' });
+});
+
+test('Needs You: release evidence counts all branches and unavailable diffs suppress the row', async () => {
+  const branches = Array.from({ length: 9 }, (_, index) => ({ branch: `feat/${index}`, files: [] }));
+  const drift = { driftDetected: true, unmergedBranches: branches, dirtyWorktrees: [] };
+  await withServer({
+    boardTasksProvider: async () => [],
+    bbThreadsProvider: async () => [],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+    branchDriftProvider: async () => drift,
+  }, async (server, base) => {
+    const snap = async () => JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
+    const first = await snap();
+    const release = first.needsYou.find(row => row.kind === 'release_ready');
+    assert.ok(release);
+    assert.match(release.evidence, /9 unmerged branches/);
+    assert.match(release.evidence, /…/);
+
+    branches[8].files = ['<diff_unavailable>'];
+    const second = await snap();
+    assert.equal(second.needsYou.some(row => row.kind === 'release_ready'), false,
+      'an unavailable diff anywhere in the full branch list suppresses release_ready');
+  });
+});

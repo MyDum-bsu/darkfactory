@@ -22,6 +22,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
@@ -39,7 +40,7 @@ import { createFinopsProvider } from './finops.mjs';
 import { buildAdaptiveGatesSummary } from '../../board_pipeline/adaptive-gates.mjs';
 import { BOARD_API_PATH, buildBoardColumns, buildBoardExplorer, createBoardObserver,
   createBranchDriftProvider, readBoardTasks } from './board-observer.mjs';
-import { boardId, readAttemptArtifacts } from './attempt-artifacts.mjs';
+import { boardId, readAttemptArtifacts, redact } from './attempt-artifacts.mjs';
 import { buildActiveTrees, buildFleetTelemetry, buildRepoSlots, createFleetHostsProvider,
   createModelsProvider, createTelemetryProvider, readControllerSlots, readEventsTail } from './telemetry-fleet.mjs';
 
@@ -81,6 +82,7 @@ export const OWNER_IDEMPOTENCY_MAX_ENTRIES = 256;
 const OWNER_TASK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const OWNER_ENDPOINTS = new Map([
   ['/api/owner/answer', 'answer'],
+  ['/api/owner/answer-batch', 'answer'],
   ['/api/owner/unblock', 'unblock'],
   ['/api/owner/cancel', 'cancel'],
 ]);
@@ -181,6 +183,53 @@ export async function readKillSwitchState(path) {
   }
 }
 
+const WEEKLY_AUDIT_MAX_BYTES = 1024 * 1024;
+
+async function readWeeklyAuditEvidence(path) {
+  if (typeof path !== 'string' || !path) return { evidence: null, diagnostic: null };
+  let handle = null;
+  try {
+    const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+    handle = await open(path, flags);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size < 1 || stat.size > WEEKLY_AUDIT_MAX_BYTES) {
+      return { evidence: null, diagnostic: 'weekly_report_invalid' };
+    }
+    const buffer = Buffer.alloc(stat.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset !== stat.size || offset > WEEKLY_AUDIT_MAX_BYTES) {
+      return { evidence: null, diagnostic: 'weekly_report_invalid' };
+    }
+    let report;
+    try {
+      report = JSON.parse(buffer.subarray(0, offset).toString('utf8'));
+    } catch {
+      return { evidence: null, diagnostic: 'weekly_report_invalid' };
+    }
+    if (!Array.isArray(report?.topReworkCauses) || !Array.isArray(report.topFailureCauses) ||
+        !Array.isArray(report.proposals)) {
+      return { evidence: null, diagnostic: 'weekly_report_invalid' };
+    }
+    const { buildCtoEvolutionBrief } = await import('../df-weekly-audit.mjs');
+    const brief = buildCtoEvolutionBrief(report);
+    if (!brief) return { evidence: null, diagnostic: null };
+    // The first three fixed paragraphs are control instructions for a CTO quiz.
+    // The inbox receives only the bounded evidence sections after them.
+    const evidence = brief.split('\n\n').slice(3).join('\n\n').trim();
+    return { evidence: evidence ? redact(evidence, 2048) : null, diagnostic: null };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { evidence: null, diagnostic: null };
+    return { evidence: null, diagnostic: 'weekly_report_unreadable' };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 // --- агрегатор -----------------------------------------------------------------
 
 export function createControlRoomAggregator({
@@ -208,6 +257,7 @@ export function createControlRoomAggregator({
   ownerWriteToken = null,
   ownerActions = null,
   killSwitchPath = null,
+  weeklyAuditPath = null,
   snapshotCacheTtlMs = 0,
 } = {}) {
   stateDirs = [...new Set([stateDir, ...stateDirs, ...projects.map(p => p.state)].filter(Boolean))];
@@ -227,7 +277,8 @@ export function createControlRoomAggregator({
   // { at, response }. TTL + FIFO-eviction; кэшируются только успешные ответы.
   const ownerIdempotencyCache = new Map();
   const ownerIdempotencyInFlight = new Map();
-  const ownerWriteEnabled = Boolean(ownerWriteToken && ownerActions);
+  const ownerWriteEnabled = Boolean(typeof ownerWriteToken === 'string' && ownerWriteToken &&
+    typeof ownerActions?.answer === 'function');
 
   const attemptKey = e => [e.project ?? '', e.task_id ?? '', e.attempt_id ?? '',
     e.epoch ?? ''].join('|');
@@ -335,12 +386,79 @@ export function createControlRoomAggregator({
     const adaptiveGates = buildAdaptiveGatesSummary({ attempts: telemetry?.attempts ?? [] });
     const reconciled = reconcileNeeded;
     reconcileNeeded = false;
+
+    const columns = buildBoardColumns(tasks, attempts, { projects });
+    const advisory = (id, kind, title, prompt, evidence, severity = 'info') => ({
+      id, kind, severity, project: null, taskId: null, title, prompt,
+      options: [], evidence, action: { type: 'review' },
+    });
+    const systemRows = [];
+    if (board.boardStatus?.ok === false) {
+      const evidence = [board.boardStatus.code, board.boardStatus.status]
+        .filter(value => value !== null && value !== undefined && value !== '')
+        .map(value => sanitizeTerminalText(String(value))).join(' · ') || 'board unavailable';
+      systemRows.push(advisory('auth:board', 'auth_health', 'Restore Board access',
+        'Board is unavailable; verify local credentials and Board health.', evidence, 'warning'));
+    }
+    const probeNames = new Set();
+    for (const probe of Array.isArray(net?.probes) ? net.probes : []) {
+      const cleanName = typeof probe?.name === 'string' && probe.name.trim()
+        ? sanitizeTerminalText(probe.name.trim()).slice(0, 64) : null;
+      const rawName = cleanName || null;
+      const status = String(probe?.status ?? '').toLowerCase();
+      if (probe?.stale === true || ['pending', 'success'].includes(status)) continue;
+      const http = Number.isSafeInteger(probe?.http) ? probe.http : null;
+      const namedAuthDead = rawName?.toLowerCase() === 'auth' && ['dead', 'blocked'].includes(status);
+      if (http !== 401 && http !== 403 && !namedAuthDead) continue;
+      const dedupeName = rawName?.toLowerCase() ?? '<unnamed>';
+      if (probeNames.has(dedupeName)) continue;
+      probeNames.add(dedupeName);
+      const displayName = rawName ?? 'unnamed probe';
+      const evidence = [
+        `probe ${displayName}`,
+        http !== null ? `http ${http}` : null,
+        status ? `status ${status}` : null,
+      ].filter(Boolean).join(' · ');
+      systemRows.push(advisory(`auth:probe:${rawName ?? 'unnamed'}`, 'auth_health', 'Restore control-plane auth',
+        `Authentication probe ${displayName} is failing; verify local credentials.`, evidence, 'warning'));
+    }
+
+    const activeBoardWork = tasks.some(task => ['claimed', 'running', 'working', 'rework'].includes(task?.state));
+    const activeTreeWork = activeTrees.some(tree => ['running', 'working', 'rework'].includes(String(tree?.status ?? '').toLowerCase()));
+    const branches = drift?.unmergedBranches;
+    const branchFilesAvailable = branch => branch?.files === undefined ||
+      (Array.isArray(branch.files) && !branch.files.includes('<diff_unavailable>'));
+    const reposMalformed = drift?.repos !== undefined && !Array.isArray(drift.repos);
+    const reposError = Array.isArray(drift?.repos) && drift.repos.some(repo => Boolean(repo?.error));
+    const readyDrift = drift?.driftDetected === true && !drift.error && Array.isArray(branches) &&
+      branches.length > 0 &&
+      branches.every(branch => typeof branch?.branch === 'string' && branch.branch.trim() &&
+        branchFilesAvailable(branch)) &&
+      Array.isArray(drift.dirtyWorktrees) && drift.dirtyWorktrees.length === 0 &&
+      !reposMalformed && !reposError;
+    if (board.boardStatus?.ok === true && !activeBoardWork && !activeTreeWork && readyDrift) {
+      const preview = branches.slice(0, 3)
+        .map(branch => sanitizeTerminalText(branch.branch.trim())).join(', ');
+      const branchNames = branches.length > 3 ? `${preview}, …` : preview;
+      systemRows.push(advisory('release:drift', 'release_ready', 'Review release drift',
+        'Unmerged release drift is ready for review; this is not a release authorization.',
+        redact(`${branches.length} unmerged branch${branches.length === 1 ? '' : 'es'}: ${branchNames}`, 512), 'warning'));
+    }
+
+    const weekly = await readWeeklyAuditEvidence(weeklyAuditPath);
+    if (weekly.evidence) {
+      systemRows.push(advisory('evolution:weekly', 'evolution_digest', 'Review weekly evolution evidence',
+        'A saved weekly evolution report has pending evidence for owner review.', weekly.evidence));
+    }
+    const needsYou = [...columns.needsYou, ...systemRows];
     return {
       ts: new Date(now()).toISOString(),
       reconcile: reconciled,
       ownerWriteEnabled,
       killSwitch,
-      ...buildBoardColumns(tasks, attempts),
+      ...columns,
+      needsYou,
+      needsYouCount: needsYou.length,
       boardStatus: board.boardStatus,
       health: { board: board.boardStatus },
       sessions: { active: sessions.active, archivedCount: sessions.archived.length },
@@ -358,6 +476,7 @@ export function createControlRoomAggregator({
       finops,
       eventsTail: ring.slice(-50),
       attemptsTracked: attempts.size,
+      ...(weekly.diagnostic ? { weeklyAudit: { ok: false, error: weekly.diagnostic } } : {}),
     };
   }
 
@@ -399,12 +518,95 @@ export function createControlRoomAggregator({
     return STATIC.get(name);
   };
 
-  // Authenticated Owner Write-API: строгий fail-closed порядок проверок —
-  // disabled → auth → content-type → body → payload → idempotency → вызов
-  // ownerActions. Проверки Host/Origin уже выполнены в respond для всех
-  // запросов. Ни один сбой не вызывает ownerActions частично.
+  // Authenticated Owner Write-API: strict fail-closed validation before any
+  // side effect. Single-operation endpoints keep their legacy payload shape;
+  // answer-batch is only a bounded batch transport over the same answer action.
+  const validateOwnerPayload = (payload, action, { batchItem = false } = {}) => {
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return 'invalid_payload';
+    const taskId = payload.taskId;
+    if (typeof taskId !== 'string' || !OWNER_TASK_ID_RE.test(taskId)) return 'invalid_task_id';
+    if (action === 'answer' &&
+        (typeof payload.answer !== 'string' || !payload.answer.trim())) return 'invalid_answer';
+    if (batchItem) {
+      if (payload.id !== undefined &&
+          (typeof payload.id !== 'string' || !payload.id.trim() || payload.id.length > 192)) return 'invalid_id';
+      if (payload.choice !== undefined && typeof payload.choice !== 'string') return 'invalid_choice';
+      if (typeof payload.idempotencyKey !== 'string' || !payload.idempotencyKey.trim() ||
+          payload.idempotencyKey.length > 128) return 'invalid_idempotency_key';
+    } else if (payload.idempotencyKey !== undefined &&
+        (typeof payload.idempotencyKey !== 'string' || !payload.idempotencyKey ||
+          payload.idempotencyKey.length > 128)) {
+      return 'invalid_idempotency_key';
+    }
+    return null;
+  };
+
+  const applyOwnerAction = async (action, portMethod, payload) => {
+    const taskId = payload.taskId;
+    const idemKey = typeof payload.idempotencyKey === 'string' && payload.idempotencyKey
+      ? `${action}|${taskId}|${payload.idempotencyKey}` : null;
+    if (idemKey) {
+      const at = now();
+      for (const [key, entry] of ownerIdempotencyCache) {
+        if (at - entry.at > OWNER_IDEMPOTENCY_TTL_MS) ownerIdempotencyCache.delete(key);
+      }
+      const hit = ownerIdempotencyCache.get(idemKey);
+      if (hit) return { status: 200, body: { ...hit.response, deduplicated: true } };
+    }
+
+    const actionPayload = {};
+    if (payload.answer !== undefined) actionPayload.answer = payload.answer;
+    if (payload.choice !== undefined) actionPayload.choice = payload.choice;
+    if (payload.reason !== undefined) actionPayload.reason = payload.reason;
+    if (payload.idempotencyKey !== undefined) actionPayload.idempotencyKey = payload.idempotencyKey;
+    const executeOwnerAction = async () => {
+      let result;
+      try {
+        result = await portMethod(taskId, actionPayload);
+      } catch (error) {
+        return { status: 502, body: { ok: false, error: 'action_failed',
+          message: sanitizeTerminalText(String(error?.message ?? error ?? 'action failed')) } };
+      }
+      if (result !== null && typeof result === 'object' && result.ok === false) {
+        return { status: 502, body: { ok: false, error: 'action_failed',
+          message: sanitizeTerminalText(String(result.error ?? 'action rejected')) } };
+      }
+      const responseBody = { ok: true, action, taskId, result: result ?? null,
+        deduplicated: false };
+      if (idemKey) {
+        ownerIdempotencyCache.set(idemKey, { at: now(), response: responseBody });
+        while (ownerIdempotencyCache.size > OWNER_IDEMPOTENCY_MAX_ENTRIES) {
+          ownerIdempotencyCache.delete(ownerIdempotencyCache.keys().next().value);
+        }
+      }
+      return { status: 200, body: responseBody };
+    };
+
+    if (!idemKey) return executeOwnerAction();
+
+    // Concurrent retries share one in-flight side effect instead of passing the
+    // cache check together before the first completion is recorded.
+    const existing = ownerIdempotencyInFlight.get(idemKey);
+    if (existing) {
+      const outcome = await existing;
+      return { status: outcome.status, body: outcome.status === 200 && outcome.body?.ok === true
+        ? { ...outcome.body, deduplicated: true }
+        : outcome.body };
+    }
+    const pending = executeOwnerAction();
+    ownerIdempotencyInFlight.set(idemKey, pending);
+    try {
+      return await pending;
+    } finally {
+      if (ownerIdempotencyInFlight.get(idemKey) === pending) {
+        ownerIdempotencyInFlight.delete(idemKey);
+      }
+    }
+  };
+
   const handleOwnerWrite = async (req, res, pathname) => {
     const action = OWNER_ENDPOINTS.get(pathname);
+    const batch = pathname === '/api/owner/answer-batch';
     const reply = (status, body) => {
       res.writeHead(status, jsonHeaders());
       res.end(JSON.stringify(body));
@@ -420,12 +622,15 @@ export function createControlRoomAggregator({
     const presented = typeof auth === 'string' && auth.startsWith('Bearer ')
       ? auth.slice('Bearer '.length) : null;
     if (!bearerTokenEqual(presented, ownerWriteToken)) {
-      reply(401, { ok: false, error: 'unauthorized' });
+      reply(batch ? 403 : 401, { ok: false, error: batch ? 'forbidden' : 'unauthorized' });
       return;
     }
     const contentType = req.headers['content-type'];
-    if (typeof contentType !== 'string' ||
-        !contentType.toLowerCase().startsWith('application/json')) {
+    const mediaType = typeof contentType === 'string'
+      ? contentType.split(';', 1)[0].trim().toLowerCase() : '';
+    const jsonMediaType = batch ? mediaType === 'application/json'
+      : typeof contentType === 'string' && contentType.toLowerCase().startsWith('application/json');
+    if (!jsonMediaType) {
       reply(415, { ok: false, error: 'unsupported_media_type' });
       return;
     }
@@ -449,88 +654,39 @@ export function createControlRoomAggregator({
       reply(400, { ok: false, error: 'invalid_payload' });
       return;
     }
-    const taskId = payload.taskId;
-    if (typeof taskId !== 'string' || !OWNER_TASK_ID_RE.test(taskId)) {
-      reply(400, { ok: false, error: 'invalid_task_id' });
-      return;
-    }
-    if (action === 'answer' &&
-        (typeof payload.answer !== 'string' || !payload.answer.trim())) {
-      reply(400, { ok: false, error: 'invalid_answer' });
-      return;
-    }
-    if (payload.idempotencyKey !== undefined &&
-        (typeof payload.idempotencyKey !== 'string' || !payload.idempotencyKey ||
-          payload.idempotencyKey.length > 128)) {
-      reply(400, { ok: false, error: 'invalid_idempotency_key' });
+
+    if (!batch) {
+      const invalid = validateOwnerPayload(payload, action);
+      if (invalid) {
+        reply(400, { ok: false, error: invalid });
+        return;
+      }
+      const outcome = await applyOwnerAction(action, portMethod, payload);
+      reply(outcome.status, outcome.body);
       return;
     }
 
-    const idemKey = typeof payload.idempotencyKey === 'string' && payload.idempotencyKey
-      ? `${action}|${taskId}|${payload.idempotencyKey}` : null;
-    if (idemKey) {
-      const at = now();
-      for (const [key, entry] of ownerIdempotencyCache) {
-        if (at - entry.at > OWNER_IDEMPOTENCY_TTL_MS) ownerIdempotencyCache.delete(key);
-      }
-      const hit = ownerIdempotencyCache.get(idemKey);
-      if (hit) {
-        reply(200, { ...hit.response, deduplicated: true });
+    const items = payload.items;
+    if (!Array.isArray(items) || items.length < 1 || items.length > 20) {
+      reply(400, { ok: false, error: 'invalid_items' });
+      return;
+    }
+    for (const item of items) {
+      const invalid = validateOwnerPayload(item, action, { batchItem: true });
+      if (invalid) {
+        reply(400, { ok: false, error: invalid });
         return;
       }
     }
-
-    const actionPayload = {};
-    if (payload.answer !== undefined) actionPayload.answer = payload.answer;
-    if (payload.choice !== undefined) actionPayload.choice = payload.choice;
-    if (payload.reason !== undefined) actionPayload.reason = payload.reason;
-    if (payload.idempotencyKey !== undefined) actionPayload.idempotencyKey = payload.idempotencyKey;
-    const executeOwnerAction = async () => {
-      let result;
-      try {
-        result = await portMethod(taskId, actionPayload);
-      } catch (error) {
-        return { status: 502, body: { ok: false, error: 'action_failed',
-          message: sanitizeTerminalText(String(error?.message ?? error ?? 'action failed')) } };
-      }
-      const responseBody = { ok: true, action, taskId, result: result ?? null,
-        deduplicated: false };
-      if (idemKey) {
-        ownerIdempotencyCache.set(idemKey, { at: now(), response: responseBody });
-        while (ownerIdempotencyCache.size > OWNER_IDEMPOTENCY_MAX_ENTRIES) {
-          ownerIdempotencyCache.delete(ownerIdempotencyCache.keys().next().value);
-        }
-      }
-      return { status: 200, body: responseBody };
-    };
-
-    if (!idemKey) {
-      const outcome = await executeOwnerAction();
-      reply(outcome.status, outcome.body);
-      return;
+    const results = [];
+    for (const item of items) {
+      const { status, body } = await applyOwnerAction(action, portMethod, item);
+      const id = item.id ?? item.taskId;
+      results.push(status === 200
+        ? { id, status: body.deduplicated ? 'duplicate' : 'applied' }
+        : { id, status: 'rejected', error: body.error });
     }
-
-    // TOCTOU-защита idempotency: параллельные POST с одним ключом ждут один
-    // и тот же вызов ownerActions, а не проходят проверку кэша до записи и
-    // не исполняют side-effect дважды.
-    const existing = ownerIdempotencyInFlight.get(idemKey);
-    if (existing) {
-      const outcome = await existing;
-      reply(outcome.status, outcome.status === 200 && outcome.body?.ok === true
-        ? { ...outcome.body, deduplicated: true }
-        : outcome.body);
-      return;
-    }
-    const pending = executeOwnerAction();
-    ownerIdempotencyInFlight.set(idemKey, pending);
-    try {
-      const outcome = await pending;
-      reply(outcome.status, outcome.body);
-    } finally {
-      if (ownerIdempotencyInFlight.get(idemKey) === pending) {
-        ownerIdempotencyInFlight.delete(idemKey);
-      }
-    }
+    reply(200, { ok: results.every(result => result.status !== 'rejected'), results });
   };
 
   const respond = async (req, res) => {
@@ -691,6 +847,7 @@ export function createControlRoomAggregator({
 //   [--drift-repo DIR ...] [--net-probe name=url ...]
 //   [--models-catalog PATH] [--routing-policy PATH]
 //   [--resources-budget PATH] [--worker-usage PATH] [--worker-state-file PATH]
+//   [--weekly-audit PATH] — opt-in saved current pending weekly report; omit/remove when none
 // Worker state: --worker-state-file > legacy --cloud-state > DF_WORKER_STATE_FILE > XDG default.
 async function loadBoardToken(flagValue) {
   if (typeof flagValue === 'string' && flagValue) return flagValue;
@@ -737,7 +894,8 @@ export function parseControlRoomArgs(argv, env = process.env) {
     'slot-registry-dir': { type: 'string' },
     'finops-history': { type: 'string' },
     'kill-switch': { type: 'string' },
-    'owner-write-token': { type: 'string' } } });
+    'owner-write-token': { type: 'string' },
+    'weekly-audit': { type: 'string' } } });
   const workerStatePath = values['worker-state-file'] ?? values['cloud-state'] ??
     env.DF_WORKER_STATE_FILE ?? join(env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'),
       'darkfactory', 'cloud-worker-state.json');
@@ -794,7 +952,8 @@ async function cli(argv) {
     ownerWriteToken: values['owner-write-token'] ??
       process.env.DF_CONTROL_ROOM_WRITE_TOKEN ?? null,
     killSwitchPath: values['kill-switch'] ??
-      process.env.DF_CONTROL_ROOM_KILL_SWITCH ?? null });
+      process.env.DF_CONTROL_ROOM_KILL_SWITCH ?? null,
+    weeklyAuditPath: values['weekly-audit'] ?? null });
   const { port: actual } = await aggregator.start();
   console.log(JSON.stringify({ control_room: 'listening', host: '127.0.0.1', port: actual,
     socket: socketPath, boardApi: observeBoard.boardUrl, boardChannels: channels,

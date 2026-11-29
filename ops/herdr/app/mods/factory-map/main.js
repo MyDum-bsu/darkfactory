@@ -13,6 +13,9 @@ const CARD_W = 304;
 const CARD_H = 128;
 const MONTH_LIMIT_EUR = 35.0;
 const DAY_LIMIT_EUR = 2.0;
+const NEEDS_YOU_MAX_SELECTIONS = 20;
+const NEEDS_YOU_TASK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const NEEDS_YOU_QUESTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 const DARK = {
   bg: "#000000", surface: "#181818", raised: "#1f1f1f", hover: "#262626",
@@ -83,6 +86,13 @@ function safeLogText(value, limit = 8192) {
     .replace(/[a-z0-9._%+-]+%40[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
     .replace(/\/(?:home|users)\/[\w.-]+/gi, "[redacted-home]")
     .slice(0, limit);
+}
+
+
+function exactNeedsYouOption(option) {
+  return typeof option === "string" && option.length > 0 &&
+    !/[\u0000-\u001f\u007f-\u009f]/.test(option) &&
+    safeLogText(option, option.length) === option;
 }
 
 function execResultCode(result) {
@@ -185,6 +195,10 @@ export default class FactoryMap extends View {
     this.workerDiffError = null;
     this.workerDiffKey = null;
     this.workerDiffTicket = 0;
+    this.needsYouSelections = new Map();
+    this.needsYouSubmitting = false;
+    this.needsYouReceipt = null;
+    this.needsYouClipboardError = null;
 
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -210,6 +224,7 @@ export default class FactoryMap extends View {
     }
     if (this.error) {
       if (this.evidenceKey || this.evidenceStatus !== "none") this.clearEvidence();
+      this.pruneNeedsYouSelections();
       return;
     }
     const portfolio = this.effectiveProjectPrefix() == null;
@@ -221,13 +236,59 @@ export default class FactoryMap extends View {
     } else if (this.selectedRunId && !runInfo) {
       this.clearEvidence();
     }
+    this.pruneNeedsYouSelections();
+  }
+
+  needsYouRows() {
+    const rows = Array.isArray(this.snap?.needsYou) ? this.snap.needsYou : [];
+    const seen = new Set();
+    return rows.filter((row) => {
+      if (row === null || typeof row !== "object" || typeof row.id !== "string" || !row.id) return false;
+      if (seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+  }
+
+  needsYouLive() {
+    return this.snap?.ownerWriteEnabled === true && this.snap?.boardStatus?.ok === true && this.snapshotFresh();
+  }
+
+  needsYouRowForWrite(row) {
+    if (!row || typeof row.id !== "string" || !row.id || typeof row.taskId !== "string" ||
+        !NEEDS_YOU_TASK_ID_RE.test(row.taskId) || row.action?.type !== "answer" ||
+        typeof row.action.questionId !== "string" || !NEEDS_YOU_QUESTION_ID_RE.test(row.action.questionId) ||
+        !Array.isArray(row.options)) return null;
+    return row;
+  }
+
+  pruneNeedsYouSelections() {
+    if (!(this.needsYouSelections instanceof Map)) this.needsYouSelections = new Map();
+    if (!this.needsYouLive()) {
+      this.needsYouSelections.clear();
+      return;
+    }
+    const rows = new Map(this.needsYouRows().map((row) => [row.id, row]));
+    for (const [id, selection] of this.needsYouSelections) {
+      const row = this.needsYouRowForWrite(rows.get(id));
+      if (!row || !Number.isSafeInteger(selection?.optionIndex) || selection.optionIndex < 0 ||
+          row.options[selection.optionIndex] !== selection.option) {
+        this.needsYouSelections.delete(id);
+      }
+    }
   }
 
   syncRequestedTab() {
     if (this.expanded) return;
     const req = shared("df.mapTab");
     if (!req) return;
-    if (["map", "board", "sessions", "fleet"].includes(req)) this.tab = req;
+    if (req === "needsYou") {
+      this.tab = "board";
+      this.boardView = "needsYou";
+    } else if (["map", "board", "sessions", "fleet"].includes(req)) {
+      this.tab = req;
+      if (req === "board") this.boardView = "active";
+    }
     setShared("df.mapTab", null);
   }
 
@@ -2114,6 +2175,248 @@ ${check.tail ?? ""}`);
     }));
   }
 
+  copyNeedsYouCli(cli, cx) {
+    if (!/^question-gate answer [A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(cli))) return;
+    this.needsYouClipboardError = null;
+    cx.spawn(async (cx2) => {
+      try {
+        const result = await exec("sh", ["-c", 'if command -v wl-copy >/dev/null; then printf %s "$1" | wl-copy; elif command -v pbcopy >/dev/null; then printf %s "$1" | pbcopy; else printf %s "$1" | xclip -selection clipboard; fi', "copy-cli", cli], { timeout: 4000 });
+        if (execResultCode(result) !== 0) this.needsYouClipboardError = "Clipboard unavailable; copy the command shown.";
+      } catch {
+        this.needsYouClipboardError = "Clipboard unavailable; copy the command shown.";
+      } finally {
+        cx2.notify();
+      }
+    });
+  }
+
+  selectNeedsYouOption(row, optionIndex, cx) {
+    if (!this.needsYouLive() || this.needsYouSubmitting || row?.action?.type !== "answer" ||
+        typeof row.id !== "string" || !row.id) return;
+    const current = this.needsYouRowForWrite(this.needsYouRows().find(candidate => candidate.id === row.id));
+    if (!current) return;
+    const option = current.options[optionIndex];
+    if (typeof option !== "string" || !option || !exactNeedsYouOption(option)) return;
+    this.pruneNeedsYouSelections();
+    const existing = this.needsYouSelections.get(current.id);
+    if (existing?.optionIndex === optionIndex && existing.option === option) {
+      this.needsYouSelections.delete(current.id);
+    } else {
+      if (!existing && this.needsYouSelections.size >= NEEDS_YOU_MAX_SELECTIONS) return;
+      this.needsYouSelections.set(current.id, { optionIndex, option });
+    }
+    cx.notify();
+  }
+
+  needsYouItems() {
+    this.pruneNeedsYouSelections();
+    if (!this.needsYouLive()) return [];
+    const rows = new Map(this.needsYouRows().map((row) => [row.id, row]));
+    const items = [];
+    for (const [id, selection] of this.needsYouSelections) {
+      const row = this.needsYouRowForWrite(rows.get(id));
+      if (!row || !Number.isSafeInteger(selection?.optionIndex) || selection.optionIndex < 0 ||
+          row.options[selection.optionIndex] !== selection.option ||
+          !exactNeedsYouOption(selection.option)) continue;
+      const idempotencyKey = `herdr:${id}:${selection.optionIndex}`;
+      if (idempotencyKey.length > 128) continue;
+      items.push({
+        id,
+        taskId: row.taskId,
+        answer: selection.option,
+        choice: selection.option,
+        idempotencyKey,
+      });
+    }
+    return items;
+  }
+
+  typedCurlRejection(stdout) {
+    let body;
+    try {
+      body = JSON.parse(String(stdout ?? "").trim());
+    } catch {
+      return null;
+    }
+    const error = body?.error;
+    if (body?.ok !== false || typeof error !== "string") return null;
+    const typed = ["write_api_disabled", "forbidden", "unauthorized", "body_too_large", "unsupported_media_type"].includes(error) ||
+      error.startsWith("invalid_");
+    return typed ? error.slice(0, 80) : null;
+  }
+
+  submitNeedsYou(cx) {
+    if (this.needsYouSubmitting) return;
+    const items = this.needsYouItems();
+    if (!items.length || items.length > NEEDS_YOU_MAX_SELECTIONS) return;
+    this.needsYouSubmitting = true;
+    cx.spawn(async (cx2) => {
+      try {
+        const result = await exec("curl", [
+          "--disable", "--silent", "--show-error", "--fail-with-body", "--max-time", "10",
+          "--proto", "=http,https",
+          "--variable", "%DF_CONTROL_ROOM_WRITE_TOKEN",
+          "--expand-header", "Authorization: Bearer {{DF_CONTROL_ROOM_WRITE_TOKEN}}",
+          "--json", JSON.stringify({ items }),
+          "--url", "__DF_CONTROL_ROOM_URL__/api/owner/answer-batch",
+        ], { timeout: 12000 });
+        const code = execResultCode(result);
+        if (code !== 0) {
+          const typed = code === 22 ? this.typedCurlRejection(result?.stdout) : null;
+          if (!typed) throw new Error("network_failure");
+          this.needsYouReceipt = {
+            entries: items.map((item) => ({ id: item.id, status: "rejected", error: typed })),
+          };
+          return;
+        }
+        let receipt;
+        try {
+          receipt = JSON.parse(String(result?.stdout ?? "").trim());
+        } catch {
+          throw new Error("malformed_receipt");
+        }
+        const known = new Set(["applied", "duplicate", "rejected"]);
+        const valid = receipt !== null && typeof receipt === "object" && !Array.isArray(receipt) &&
+          typeof receipt.ok === "boolean" && Array.isArray(receipt.results) &&
+          receipt.results.length === items.length &&
+          receipt.results.every((entry, index) => entry?.id === items[index].id && known.has(entry?.status)) &&
+          receipt.ok === receipt.results.every((entry) => entry.status !== "rejected");
+        if (!valid) throw new Error("malformed_receipt");
+        this.needsYouReceipt = {
+          entries: receipt.results.map((entry) => ({
+            id: entry.id,
+            status: entry.status,
+            error: typeof entry.error === "string" ? safeLogText(entry.error, 120) : null,
+          })),
+        };
+        for (const entry of receipt.results) {
+          if (entry.status === "applied" || entry.status === "duplicate") this.needsYouSelections.delete(entry.id);
+        }
+      } catch (error) {
+        const message = error?.message === "malformed_receipt"
+          ? "Malformed receipt; answer status unknown."
+          : "Network unavailable; owner needs configured local DF_CONTROL_ROOM_WRITE_TOKEN and curl >=8.3.";
+        this.needsYouReceipt = {
+          entries: items.map((item) => ({ id: item.id, status: "unknown", error: message })),
+        };
+      } finally {
+        this.needsYouSubmitting = false;
+        cx2.notify();
+      }
+    });
+  }
+
+  renderNeedsYouInbox(c) {
+    this.pruneNeedsYouSelections();
+    const rows = this.needsYouRows();
+    const live = this.needsYouLive();
+    const rowsEl = rows.map((row, rowIndex) => {
+      const questionId = typeof row?.action?.questionId === "string" ? row.action.questionId : "";
+      const safeQuestion = row?.action?.type === "answer" && NEEDS_YOU_QUESTION_ID_RE.test(questionId);
+      const cli = safeQuestion ? `question-gate answer ${questionId}` : null;
+      const title = safeLogText(row.title ?? "Untitled", 160) || "Untitled";
+      const prompt = safeLogText(row.prompt ?? "", 500);
+      const evidence = safeLogText(row.evidence ?? "", 700);
+      const rawOptions = Array.isArray(row.options) ? row.options : [];
+      const selected = this.needsYouSelections.get(row.id);
+      const optionsEnabled = live && Boolean(this.needsYouRowForWrite(row));
+      let hasInertOption = false;
+      const optionNodes = [];
+      rawOptions.forEach((option, optionIndex) => {
+        if (typeof option !== "string" || !option) return;
+        if (!exactNeedsYouOption(option)) {
+          hasInertOption = true;
+          optionNodes.push(div()
+            .id(`needs-option-${rowIndex}-${optionIndex}`)
+            .px(7).py(3).rounded(6)
+            .bg(c.raised).border(1).border_color(c.line)
+            .text_size(10.5).text_color(c.faint)
+            .child("[redacted option]"));
+          return;
+        }
+        const on = selected?.optionIndex === optionIndex && selected.option === option;
+        const selectionFull = this.needsYouSelections.size >= NEEDS_YOU_MAX_SELECTIONS &&
+          !this.needsYouSelections.has(row.id);
+        const disabled = !optionsEnabled || this.needsYouSubmitting || (selectionFull && !on);
+        optionNodes.push(div()
+          .id(`needs-option-${rowIndex}-${optionIndex}`)
+          .px(7).py(3).rounded(6)
+          .bg(on ? c.accentBg : c.raised)
+          .border(1).border_color(on ? c.accent : c.line)
+          .text_size(10.5).text_color(on ? c.accent : c.dim)
+          .when(!disabled, el => el.cursor_pointer()
+            .hover((st) => st.bg(c.hover))
+            .on_click((_e, cx) => this.selectNeedsYouOption(row, optionIndex, cx)))
+          .child(option));
+      });
+      const copyFallback = Boolean(cli) && (!live || hasInertOption);
+      return v_flex()
+        .id(`needs-row-${rowIndex}`)
+        .p(11)
+        .gap(5)
+        .rounded(10)
+        .bg(c.card)
+        .border(1)
+        .border_color(c.line)
+        .child(
+          h_flex().items_center().justify_between().gap(8)
+            .child(div().text_size(12.2).font_weight(600).text_color(c.text).child(title))
+            .child(div().text_size(10).text_color(c.faint).child(`${safeLogText(row.kind ?? "", 40)} · ${safeLogText(row.project ?? "global", 60)}`))
+        )
+        .when(Boolean(prompt), el => el.child(div().text_size(11.5).text_color(c.soft).child(prompt)))
+        .when(Boolean(evidence), el => el.child(div().text_size(10.5).text_color(c.dim).child(evidence)))
+        .when(Boolean(row.taskId), el => el.child(div().text_size(10).text_color(c.faint).child(`#${safeLogText(row.taskId, 64)}`)))
+        .when(Boolean(cli), el => el.child(div().text_size(10).font_family(this.monoFont()).text_color(c.dim).child(cli)))
+        .when(copyFallback, el => el.child(
+          div()
+            .id(`needs-copy-${rowIndex}`)
+            .px(7).py(3).rounded(6).cursor_pointer()
+            .bg(c.raised).border(1).border_color(c.line)
+            .text_size(10.5).text_color(c.accent)
+            .hover((st) => st.bg(c.hover))
+            .on_click((_e, cx) => this.copyNeedsYouCli(cli, cx))
+            .child("Copy CLI")
+        ))
+        .when(optionNodes.length > 0, el => el.child(
+          h_flex().gap(5).flex_wrap().children(optionNodes)
+        ));
+    });
+    const receipt = this.needsYouReceipt?.entries?.length
+      ? v_flex().gap(3).p(9).rounded(8).bg(c.surface).border(1).border_color(c.line)
+        .child(div().text_size(10.5).font_weight(600).text_color(c.dim).child("Answer receipt"))
+        .children(this.needsYouReceipt.entries.map(entry =>
+          div().text_size(10.5).text_color(entry.status === "rejected" || entry.status === "unknown" ? c.danger : c.doneText)
+            .child(`${safeLogText(entry.id, 80)}: ${entry.status}${entry.error ? ` · ${entry.error}` : ""}`)))
+      : null;
+    const missingInbox = !Array.isArray(this.snap?.needsYou);
+    const emptyText = missingInbox
+      ? (this.snap ? "Needs You inbox unavailable." : "Board offline.")
+      : "Needs You inbox is empty.";
+    const selectionCount = this.needsYouSelections.size;
+    return v_flex().gap(7)
+      .child(div().id("needs-you-heading").text_size(13).font_weight(700).text_color(c.text).child("Needs You"))
+      .when(rows.length === 0, el => el.child(div().p(20).text_size(12.5).text_color(c.dim).child(emptyText)))
+      .children(rowsEl)
+      .when(Boolean(this.needsYouClipboardError), el => el.child(
+        div().id("needs-copy-error").text_size(10.5).text_color(c.danger).child(this.needsYouClipboardError)
+      ))
+      .when(Boolean(receipt), el => el.child(receipt))
+      .when(live, el => el.child(
+        div().id("needs-selection-count").text_size(10.5).text_color(c.dim)
+          .child(`${selectionCount} of ${NEEDS_YOU_MAX_SELECTIONS} selected`)
+      ))
+      .when(live && selectionCount > 0, el => el.child(
+        div()
+          .id("needs-submit")
+          .px(9).py(5).rounded(7).cursor_pointer()
+          .bg(c.accentBg).border(1).border_color(c.accent)
+          .text_size(11).font_weight(600).text_color(c.accent)
+          .hover((st) => st.bg(c.hover))
+          .on_click((_e, cx) => this.submitNeedsYou(cx))
+          .child(this.needsYouSubmitting ? "Submitting…" : `Submit ${selectionCount} answer(s)`)
+      ));
+  }
+
   renderBoardView(c) {
     const rows = this.boardRows();
     const stateGroup = (row) => {
@@ -2199,7 +2502,11 @@ ${check.tail ?? ""}`);
     });
 
     const isHistory = this.boardView === "history";
+    const isNeedsYou = this.boardView === "needsYou";
     const visibleRows = isHistory ? historyRows : activeRows;
+    const needsCount = Number.isSafeInteger(this.snap?.needsYouCount)
+      ? this.snap.needsYouCount
+      : this.needsYouRows().length;
     return v_flex()
       .id("board-scroll")
       .flex_1()
@@ -2213,10 +2520,13 @@ ${check.tail ?? ""}`);
       .overflow_y_scroll()
       .child(
         h_flex().gap(6).flex_wrap()
-          .child(chip("board-active", "Active", !isHistory, () => { this.boardView = "active"; }))
+          .child(chip("board-active", "Active", this.boardView === "active", () => { this.boardView = "active"; }))
           .child(chip("board-history", "History", isHistory, () => { this.boardView = "history"; }))
+          .child(chip("board-needs-you", needsCount > 0 ? `Needs You · ${needsCount}` : "Needs You", isNeedsYou, () => { this.boardView = "needsYou"; }))
       )
-      .when(!isHistory, (el) => el.child(
+      .when(!isHistory && !isNeedsYou && this.boardView === "active" && needsCount > 0,
+        (el) => el.child(this.renderNeedsYouInbox(c)))
+      .when(!isHistory && !isNeedsYou, (el) => el.child(
         h_flex().gap(6).flex_wrap()
           .child(chip("st-all", "All", this.stateFilter === "all", () => { this.stateFilter = "all"; }))
           .child(chip("st-ready", "Ready", this.stateFilter === "ready", () => { this.stateFilter = "ready"; }))
@@ -2224,14 +2534,14 @@ ${check.tail ?? ""}`);
           .child(chip("st-waiting", "Waiting", this.stateFilter === "waiting", () => { this.stateFilter = "waiting"; }))
           .child(chip("st-running", "Running", this.stateFilter === "running", () => { this.stateFilter = "running"; }))
       ))
-      .child(
+      .when(!isNeedsYou, (el) => el.child(
         h_flex().gap(6).flex_wrap()
           .child(chip("ch-auto", `Project (${this.activeSpace()?.name ?? "All"})`, this.channelFilter === "auto", () => { this.channelFilter = "auto"; }))
           .child(chip("ch-all", "All projects", this.channelFilter === "all", () => { this.channelFilter = "all"; }))
           .children(Object.entries(PROJECTS).map(([repoId, label]) => chip(`ch-${repoId}`, label, this.channelFilter === repoId, () => { this.channelFilter = repoId; })))
-      )
-      .when(visibleRows.length === 0, (el) => el.child(div().p(20).text_size(12.5).text_color(c.dim).child(isHistory ? "No board or recorded task history." : "No active canonical project tasks.")))
-      .child(isHistory ? this.renderTaskHistory(c, visibleRows) : v_flex().gap(7).children(activeEls));
+      ))
+      .when(!isNeedsYou && visibleRows.length === 0, (el) => el.child(div().p(20).text_size(12.5).text_color(c.dim).child(isHistory ? "No board or recorded task history." : "No active canonical project tasks.")))
+      .child(isNeedsYou ? this.renderNeedsYouInbox(c) : isHistory ? this.renderTaskHistory(c, visibleRows) : v_flex().gap(7).children(activeEls));
   }
 
   monoFont() {
