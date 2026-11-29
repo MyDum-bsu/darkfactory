@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { weeklyAudit } from './df-weekly-audit.mjs';
 
 const now = '2026-11-29T00:00:00Z', old = '2026-11-22T00:00:00Z';
@@ -103,4 +104,126 @@ test('Sunday CLI includes the saved radar report as data without invoking tools'
     assert.notEqual(res.status, 0); assert.equal(res.stdout, '');
   }
   assert.equal(Object.hasOwn(weeklyAudit({ now }), 'releaseRadar'), false);
+});
+
+const auditCli = join(import.meta.dirname, 'df-weekly-audit.mjs');
+const hook = join(import.meta.dirname, 'local', 'df-evolution-deliver.sh');
+const release = { name: 'pi', status: 'update_available', installed: '1.2.3', latest: '1.3.0' };
+const radar = (...components) => ({ schema: 'df-release-radar.v1', dryRun: true, components });
+
+test('a quiet audit produces no quiz, even with activity and routine radar recommendations', async () => {
+  const { buildCtoEvolutionBrief } = await import('./df-weekly-audit.mjs');
+  const report = weeklyAudit({ now, telemetry: [row('ok', 'astra'), { ...row('open', 'astra'), outcome: 'hold', open: true },
+    { ...row('old', 'astra'), outcome: 'hold', ended_at: old }], releaseRadar: radar(
+    { ...release, status: 'current', latest: '1.2.3' }, { name: 'devin', status: 'unknown', recommendation: 'Check again.' }) });
+  assert.equal(buildCtoEvolutionBrief(report), null);
+});
+
+test('each concrete signal independently warrants a bounded, evidence-only CTO quiz', async () => {
+  const { buildCtoEvolutionBrief } = await import('./df-weekly-audit.mjs');
+  const held = { ...row('hold', 'astra'), outcome: 'hold', reason: 'dirty_worktree' };
+  const inputs = [
+    [{ telemetry: [row('reworked', 'astra', 2)] }, /l2/],
+    [{ telemetry: [held, held] }, /dirty_worktree/],
+    [{ telemetry: [{ ...held, outcome: 'failed', reason: null }] }, /failed/],
+    [{ releaseRadar: radar(release) }, /pi.*1\.2\.3.*1\.3\.0/],
+    [{ ownerEvidence: ['a', 'b'].map(id => ({ id, at: now, kind: 'owner', quote: 'Never omit receipts.' })) }, /Never omit receipts\./],
+  ];
+  for (const [input, evidence] of inputs) {
+    const brief = buildCtoEvolutionBrief(weeklyAudit({ now, ...input }));
+    assert.match(brief, evidence);
+    assert.match(brief, /3-5/);
+    assert.match(brief, /AskUserQuestion/);
+    assert.match(brief, /explicit owner approval/i);
+  }
+  const rows = Array.from({ length: 60 }, (_, i) => ({ ...held, attempt_id: String(i),
+    reason: `cause-${i}\n\x1b[2J${'x'.repeat(2000)}` }));
+  const report = weeklyAudit({ now, telemetry: [...rows, held, held, { ...held, attempt_id: 'another' }], releaseRadar: radar(release) });
+  assert.deepEqual(report.topFailureCauses[0], { cause: 'dirty_worktree', count: 2 });
+  const brief = buildCtoEvolutionBrief(report);
+  assert.ok(brief.length < 4096);
+  assert.match(brief, /dirty_worktree/);
+  assert.match(brief, /pi.*1\.3\.0/);
+  assert.doesNotMatch(brief, /\x1b|cause-59|x{200}/);
+});
+
+test('--cto-brief projects the audit as typed JSON, including an already saved report', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-brief-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const telemetry = join(dir, 'rows'), saved = join(dir, 'audit.json');
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, [auditCli, ...args], { encoding: 'utf8' }));
+  writeFileSync(telemetry, '');
+  assert.deepEqual(cli('--telemetry', telemetry, '--now', now, '--cto-brief'), { actionable: false, brief: null });
+  writeFileSync(telemetry, JSON.stringify(row('one', 'astra', 1)));
+  writeFileSync(saved, JSON.stringify(cli('--telemetry', telemetry, '--now', now)));
+  const result = cli('--cto-brief', saved);
+  assert.equal(result.actionable, true);
+  assert.match(result.brief, /l2/);
+  assert.deepEqual(result, cli('--telemetry', telemetry, '--now', now, '--cto-brief'));
+});
+
+test('Sunday timer invokes the delivery hook, with a pinned runtime and repo', () => {
+  execFileSync('bash', ['-n', hook]);
+  const unit = name => readFileSync(join(import.meta.dirname, 'local', `df-evolution-deliver.${name}.in`), 'utf8');
+  assert.match(unit('service'), /^Environment="?DF_NODE=@NODE@"?$/m);
+  assert.match(unit('service'), /^ExecStart=.*@REPO@\/ops\/local\/df-evolution-deliver\.sh"? --send$/m);
+  assert.match(unit('timer'), /^OnCalendar=Sun \*-\*-\* 07:00:00 UTC$/m);
+  assert.match(unit('timer'), /^Unit=df-evolution-deliver\.service$/m);
+});
+
+test('hook archives private reports; only an actionable --send contacts the pinned live CTO tab', t => {
+  const home = mkdtempSync(join(tmpdir(), 'df-evolution-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bin = join(home, 'bin'), calls = join(home, 'calls');
+  mkdirSync(bin);
+  // Whitelist utilities: no real factory executors, npm or network tools.
+  for (const cmd of ['bash', 'date', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'stat', 'jq']) {
+    symlinkSync(`/usr/bin/${cmd}`, join(bin, cmd));
+  }
+  writeFileSync(join(bin, 'hc'), `#!${process.execPath}
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('hc 1.0.0'); process.exit(); }
+fs.appendFileSync(process.env.CALLS, JSON.stringify(args) + '\\n');
+if (JSON.stringify(args) === JSON.stringify(['get','--json','--','t7'])) {
+  console.log(JSON.stringify({ address:'t7', state:'live', labels:{ 'herdr.space':process.env.SPACE, 'herdr.tab':'CTO' } }));
+} else if (args[0] !== 'send') process.exitCode = 1;
+`, { mode: 0o700 });
+  const env = { HOME: home, PATH: bin, DF_NODE: process.execPath, DF_ARCHIVE_DB: join(home, 'archive'),
+    DF_BOARD_TASKS: join(home, 'tasks'), DF_OWNER_SESSION: 'owner', DF_TELEMETRY: join(home, 'rows'),
+    DF_ALLOW_RELEASE_LOOKUP: '1', DF_CTO_ADDR: 't7', DF_CTO_SPACE: 'control', CALLS: calls, SPACE: 'control' };
+  const db = new DatabaseSync(env.DF_ARCHIVE_DB);
+  db.exec('CREATE TABLE messages(session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at TEXT)');
+  db.close();
+  writeFileSync(env.DF_BOARD_TASKS, '[]');
+  writeFileSync(env.DF_TELEMETRY, '');
+  const run = (...args) => spawnSync('/bin/bash', [hook, ...args], { env, encoding: 'utf8' });
+  const ok = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); assert.equal(r.stderr, ''); return r.stdout; };
+  assert.equal(ok('--send'), '');
+  assert.equal(existsSync(calls), false);
+  const reports = join(home, '.local/state/darkfactory/reports');
+  const [first] = readdirSync(reports);
+  assert.match(first, /^\d{8}T\d{6}Z/);
+  const files = readdirSync(join(reports, first)).sort();
+  assert.deepEqual(files, ['dream.json', 'release-radar.json', 'weekly-audit.json']);
+  for (const file of files) {
+    const path = join(reports, first, file);
+    assert.equal(statSync(path).mode & 0o077, 0);
+    assert.ok(JSON.parse(readFileSync(path, 'utf8')));
+  }
+  const reason = 'check $(touch INJECTED) "quotes";';
+  writeFileSync(env.DF_TELEMETRY, JSON.stringify({ ...row('h', 'astra'), ended_at: new Date().toISOString(), outcome: 'hold', reason }));
+  const preview = ok().trimEnd();
+  assert.match(preview, /AskUserQuestion/);
+  assert.match(preview, /touch INJECTED/);
+  assert.equal(existsSync(calls), false);
+  env.SPACE = 'wrong';
+  assert.notEqual(run('--send').status, 0);
+  env.SPACE = 'control';
+  ok('--send');
+  assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)), [
+    ['get', '--json', '--', 't7'], ['get', '--json', '--', 't7'], ['send', 't7', '--', preview],
+  ]);
+  writeFileSync(env.DF_TELEMETRY, '{bad');
+  assert.notEqual(run('--send').status, 0);
+  assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 3);
 });
