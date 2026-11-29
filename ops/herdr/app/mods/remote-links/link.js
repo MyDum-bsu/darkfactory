@@ -1,4 +1,4 @@
-import { exec, notify } from "herdr";
+import { exec, notify, panes, run, setShared, shared, spaces, terminals } from "herdr";
 
 const REMOTE_HOSTS = {
   "cloud-hub": { ssh: "cloud-hub", home: "__DF_HUB_HOME__", tsIp: "__DF_HUB_TS_IP__", defaultCwd: "__DF_HUB_HOME__/darkfactory-hub" },
@@ -7,6 +7,179 @@ const REMOTE_HOSTS = {
   "cloud-bb-worker": { ssh: "cloud-worker", home: "__DF_WORKER_HOME__", tsIp: "__DF_WORKER_TS_IP__", defaultCwd: "__DF_WORKER_HOME__/projects/darkfactory" },
   "cloud-brain": { ssh: "cloud-brain", home: "__DF_HUB_HOME__", tsIp: "__DF_BRAIN_TS_IP__", defaultCwd: "__DF_HUB_HOME__" },
 };
+
+const ROOM_BASES = [
+  "__DF_CONTROL_ROOM_URL__".replace(/\/+$/, ""),
+  "http://localhost:44110",
+  "http://127.0.0.1:44110",
+];
+const ACTIVE_RUN_STATUSES = new Set(["running", "working", "active", "in_progress", "rework"]);
+const TERMINAL_ADDRESS_RE = /^(?:[\w.-]+\/)?t[0-9a-z]{1,12}$/;
+
+export function parseTaskLink(input) {
+  let kind = null;
+  let raw = null;
+  if (typeof input === "string") raw = input;
+  else if (input && typeof input === "object" && !Array.isArray(input)) {
+    kind = input.kind ?? null;
+    if (kind === "url") raw = input.url ?? input.raw;
+    else if (kind === "file") raw = input.raw ?? input.path;
+    else return null;
+  }
+  if (typeof raw !== "string" || !raw || /[\s\u0000-\u001f\u007f]/.test(raw)) return null;
+
+  const df = /^df:\/\/task\/(\d{1,7})$/.exec(raw);
+  if (df) return { taskId: df[1] };
+  const base = ROOM_BASES.find(roomBase => raw.startsWith(`${roomBase}/`));
+  const room = /^\/(?:api\/(?:attempt-artifacts|inspect)|task)\/(\d{1,7})$/.exec(base ? raw.slice(base.length) : raw);
+  if (room) return { taskId: room[1] };
+  if (kind === "url") return null;
+
+  const hash = /^#(\d{3,7})$/.exec(raw);
+  if (hash) return hash[1].length === 6 ? null : { taskId: hash[1] };
+  const path = raw.replace(/^file:\/\/(?:localhost)?(?=\/)/i, "");
+  if (!/^[a-zA-Z0-9_./~-]+$/.test(path) || path.startsWith("//")) return null;
+  const name = path.split("/").pop();
+  const session = /^df-(\d{1,7})-[a-fA-F0-9]{6,12}$/.exec(name);
+  if (session) return { taskId: session[1], runtime: name };
+  const item = /^(?:checks|field-inputs)-(\d{1,7})-[a-zA-Z0-9_.-]+$/.exec(name) ??
+    /^task_(\d{1,7})$/.exec(name);
+  return item ? { taskId: item[1] } : null;
+}
+
+function malformedTaskClick(link, parsed) {
+  const texts = [link.raw, link.kind === "url" ? link.url : link.path]
+    .filter(value => typeof value === "string");
+  if (link.kind === "url") return !parsed && texts.some(value => /^df:\/\/task(?:\/|$)/i.test(value));
+  if (link.kind !== "file") return false;
+  return texts.some(value => {
+    let decoded = value;
+    try { decoded = decodeURIComponent(value); } catch {}
+    return [value, decoded].some(text => (!parsed && /^df:\/\/task(?:\/|$)/i.test(text)) ||
+      (/(?:^|[\\/])(?:df-|checks-|field-inputs-|task_|#)|^\/(?:api\/(?:attempt-artifacts|inspect)|task)\//.test(text) &&
+        /[\s\u0000-\u001f\u007f;&|`$<>\\"'(){}\[\]*?!]/.test(text)));
+  });
+}
+
+function rejectUnsafeTaskLink() {
+  notify({
+    title: "Ignored unsafe task link",
+    body: "The clicked task-like reference is malformed",
+    level: "warning",
+    timeout: 3500,
+  });
+  return "handled";
+}
+
+function publishInspectTask(taskId) {
+  const previous = shared("df.inspectTask");
+  const now = Date.now();
+  const prior = Number.isSafeInteger(previous?.ts) && previous.ts <= now + 1000 ? previous.ts + 1 : 0;
+  const ts = Math.max(now, prior);
+  setShared("df.inspectTask", { taskId, ts });
+}
+
+function inspectTaskFallback(taskId) {
+  publishInspectTask(taskId);
+  run("layout.select", { stack: "panel-body", child: "factory-map" });
+  run("layout.show", { id: "panel" });
+  return "handled";
+}
+
+function warnSnapshotOffline() {
+  notify({
+    title: "Task runtime unavailable",
+    body: "Factory snapshot is offline",
+    level: "warning",
+    timeout: 3500,
+  });
+}
+
+function repoEvidence(value) {
+  if (value == null) return { present: false, valid: false, repoId: null };
+  if (typeof value !== "string" || !value.trim()) return { present: true, valid: false, repoId: null };
+  return { present: true, valid: true, repoId: value.trim() };
+}
+
+function attestedRuntimeTree(snap, taskId, runtime) {
+  const matches = snap.activeTrees
+    .filter(tree => String(tree?.taskId ?? tree?.task_id ?? "") === taskId);
+  if (matches.length !== 1) return null;
+  const tree = matches[0];
+  if (!ACTIVE_RUN_STATUSES.has(String(tree?.status ?? "").toLowerCase())) return null;
+  if (tree?.worker?.threadId !== runtime) return null;
+  const slot = tree?.slot && typeof tree.slot === "object" ? tree.slot : {};
+  const slotTask = slot.taskId ?? slot.task_id;
+  if (slotTask != null && String(slotTask) !== taskId) return null;
+  const slotAttempt = slot.attemptId ?? slot.attempt_id;
+  const treeAttempt = tree.attemptId ?? tree.attempt_id;
+  if (slotAttempt != null && treeAttempt != null && slotAttempt !== treeAttempt) return null;
+  const attempt = slotAttempt ?? treeAttempt;
+  if (typeof attempt !== "string" || !attempt) return null;
+  const slotRepo = repoEvidence(slot.repoId ?? slot.repo_id);
+  const treeRepo = repoEvidence(tree.repoId ?? tree.repo_id);
+  if ((slotRepo.present && !slotRepo.valid) || (treeRepo.present && !treeRepo.valid)) return null;
+  if (slotRepo.repoId && treeRepo.repoId && slotRepo.repoId !== treeRepo.repoId) return null;
+  return { slot, attempt, repoId: slotRepo.repoId ?? treeRepo.repoId };
+}
+
+function matchingRuntimeTerminal(taskId, runtime, attempt) {
+  const matches = terminals().filter(terminal =>
+    terminal?.state === "live" &&
+    terminal?.name === runtime &&
+    terminal?.labels?.["darkfactory.task"] === taskId &&
+    terminal?.labels?.["darkfactory.attempt"] === attempt &&
+    typeof terminal?.address === "string" &&
+    TERMINAL_ADDRESS_RE.test(terminal.address));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function spaceAttestsTerminal(slot, terminal, repoId) {
+  const spaceId = slot?.herdrSpaceId;
+  if (spaceId == null) return true;
+  if (typeof spaceId !== "string" || !spaceId) return false;
+  const matches = spaces().filter(space =>
+    space?.id === spaceId ||
+    (!spaceId.includes("/") && space?.machine && space.id === `${space.machine}/${spaceId}`));
+  if (matches.length !== 1) return false;
+  if (typeof terminal.address !== "string") return false;
+  const space = matches[0];
+  const slash = terminal.address.indexOf("/");
+  const prefix = slash >= 0 ? terminal.address.slice(0, slash) : null;
+  if ((space.machine ?? null) !== prefix) return false;
+  const spaceRepo = repoEvidence(space.repoId ?? space.repo_id);
+  if (spaceRepo.present && (!spaceRepo.valid || spaceRepo.repoId !== repoId)) return false;
+  const label = terminal?.labels?.["herdr.space"];
+  if (label == null) return true;
+  const localSpaceId = space.id.includes("/") ? space.id.split("/").pop() : space.id;
+  return label === space.id || label === localSpaceId;
+}
+
+async function handleRuntimeTaskLink(taskId, runtime) {
+  let snap = null;
+  try {
+    const response = await fetch("__DF_SNAPSHOT_URL__", { method: "GET", redirect: "error" });
+    if (!response?.ok) throw new Error(`HTTP ${response?.status ?? "unavailable"}`);
+    snap = await response.json();
+  } catch {
+    warnSnapshotOffline();
+    return "handled";
+  }
+  if (!snap || typeof snap !== "object" || Array.isArray(snap) || !Array.isArray(snap.activeTrees) ||
+      snap.boardStatus?.ok === false) {
+    warnSnapshotOffline();
+    return "handled";
+  }
+  const proven = attestedRuntimeTree(snap, taskId, runtime);
+  const terminal = proven ? matchingRuntimeTerminal(taskId, runtime, proven.attempt) : null;
+  if (!proven || !terminal || !spaceAttestsTerminal(proven.slot, terminal, proven.repoId)) {
+    return inspectTaskFallback(taskId);
+  }
+  publishInspectTask(taskId);
+  const address = terminal.address;
+  run(panes().some(pane => pane?.terminal === address) ? "pane.focus" : "terminal.keep", { terminal: address });
+  return "handled";
+}
 
 function cleanRawPath(raw) {
   let s = String(raw || "").trim();
@@ -141,6 +314,13 @@ export async function handleLink(click) {
   const source = click?.source ?? {};
   const machine = source.machine ?? null;
   if (!link) return "pass";
+
+  if (link?.kind !== "file" && link?.kind !== "url") return "pass";
+  const task = parseTaskLink(link);
+  if (malformedTaskClick(link, task)) return rejectUnsafeTaskLink();
+  if (task?.runtime) return handleRuntimeTaskLink(task.taskId, task.runtime);
+  if (task) return inspectTaskFallback(task.taskId);
+  if (link.kind === "file" && typeof link.raw === "string" && /^#[0-9a-fA-F]+$/.test(link.raw)) return "pass";
 
   if (link.kind === "url") {
     const rawUrl = link.url || link.raw || "";

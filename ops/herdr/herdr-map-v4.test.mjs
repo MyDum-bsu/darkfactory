@@ -199,6 +199,7 @@ test('task link parser accepts trusted task references and rejects unsafe lookal
     rule.kind === kind && new RegExp(rule.pattern).test(raw));
   for (const raw of [
     'df://task/42',
+    'df://task/',
     'http://127.0.0.1:44110/api/inspect/42',
     'http://localhost:44110/api/attempt-artifacts/42',
   ]) assert.ok(matches('url', raw), `manifest URL rule misses ${raw}`);
@@ -212,11 +213,41 @@ test('task link parser accepts trusted task references and rejects unsafe lookal
   ]) assert.ok(matches('file', raw), `manifest file rule misses ${raw}`);
 });
 
+test('task link malformed clicks never fall through to shell openers', async () => {
+  for (const [label, link] of [
+    ['malformed df URL', urlLink('df://task/42x')],
+    ['shell metacharacters in directory', fileLink('/tmp/echo$(id)/checks-42-abc.log')],
+    ['shell metacharacters in suffix', fileLink('/tmp/checks-42-abc.log;rm -rf /')],
+    ['encoded shell metacharacters', fileLink('/tmp/checks-42-abc.log%3brm')],
+    ['metacharacters with nonnumeric reserved basename', fileLink('/tmp/checks-abc-report;rm')],
+    ['shell metacharacters in a hashtag', fileLink('#42;rm')],
+    ['conflicting raw and path fields', { kind: 'file', raw: '/state/checks-42-safe.log', path: '/tmp/checks-42-safe.log;rm -rf /' }],
+  ]) {
+    workspace();
+    assert.equal(await links.handleLink({ link, source: { machine: 'cloud-worker' } }), 'handled', label);
+    assert.equal(host.execCalls.length, 0, label);
+  }
+
+  for (const raw of ['#ff00aa', '#141416', '#123456']) {
+    workspace();
+    assert.equal(await links.handleLink({ link: fileLink(raw), source: { machine: 'cloud-worker' } }), 'pass', raw);
+    assert.equal(host.execCalls.length, 0, raw);
+  }
+
+  workspace();
+  const unrelatedUrl = 'https://example.test/checks-42-report?view=short';
+  host.execImpl = async () => ({ code: 0 });
+  assert.equal(await links.handleLink({ link: urlLink(unrelatedUrl), source: {} }), 'handled');
+  assert.equal(host.execCalls.length, 1, 'ordinary URLs with query syntax keep the original opener');
+  assert.equal(host.execCalls[0][1].at(-1), unrelatedUrl);
+});
+
 test('task link handoff selects exact active and completed tasks in factory map', async t => {
   for (const id of ['42', '43']) {
     workspace();
     const raw = `df://task/${id}`;
-    assert.equal(await links.handleLink({ link: urlLink(raw), source: {} }), 'handled');
+    const link = id === '43' ? { kind: 'file', raw, path: null } : urlLink(raw);
+    assert.equal(await links.handleLink({ link, source: {} }), 'handled');
     assertInspectRequest(id);
     assertPanelShown();
     assert.equal(host.execCalls.length, 0);
@@ -301,6 +332,79 @@ test('task link explicit runtime keeps a detached exact live terminal by address
   ]);
   assert.equal(host.actions.some(([action]) => action === 'pane.focus'), false);
   assert.equal(host.execCalls.length, 0);
+});
+
+test('task link explicit runtime resolves a qualified remote Space from an unqualified pin', async t => {
+  const snap = runtimeSnap();
+  stubRuntimeSnapshotFetch(t, () => snap);
+  for (const spaceLabel of ['project', 'cloud-worker/project']) {
+    workspace();
+    host.spaces = [
+      { id: 'control', active: true, tabs: [] },
+      { id: 'cloud-worker/project', machine: 'cloud-worker', tabs: [] },
+    ];
+    const terminal = runtimeTerminal();
+    terminal.labels['herdr.space'] = spaceLabel;
+    host.terminals = [terminal];
+    host.panes = [{ terminal: 'cloud-worker/t7', pane: 'cloud-worker/p2' }];
+    assert.equal(await links.handleLink({ link: runtimeLink('abcdef'), source: {} }), 'handled', spaceLabel);
+    assert.deepEqual(host.actions.filter(([action]) => action === 'pane.focus'), [
+      ['pane.focus', { terminal: 'cloud-worker/t7' }],
+    ], spaceLabel);
+    assert.equal(host.execCalls.length, 0, spaceLabel);
+  }
+});
+
+test('task link explicit runtime fails closed on ambiguous space or malformed repo pin and labels', async t => {
+  let snap = runtimeSnap();
+  stubRuntimeSnapshotFetch(t, () => snap);
+  for (const [label, configure] of [
+    ['ambiguous unqualified Space id', () => {
+      host.spaces = [
+        { id: 'cloud-worker/project', machine: 'cloud-worker', tabs: [] },
+        { id: 'other-machine/project', machine: 'other-machine', tabs: [] },
+      ];
+    }],
+    ['explicit Space repo mismatch', () => { host.spaces[1].repoId = 'optimization'; }],
+    ['slot and snapshot repo conflict', treeSnap => { treeSnap.activeTrees[0].slot.repoId = 'optimization'; }],
+    ['malformed snapshot repo evidence', treeSnap => { treeSnap.activeTrees[0].repoId = ['darkfactory']; }],
+    ['array Space pin', treeSnap => { treeSnap.activeTrees[0].slot.herdrSpaceId = ['project']; }],
+    ['numeric Space pin', treeSnap => { treeSnap.activeTrees[0].slot.herdrSpaceId = 42; }],
+    ['numeric terminal task label', (_treeSnap, terminal) => { terminal.labels['darkfactory.task'] = 42; }],
+    ['array terminal attempt label', (_treeSnap, terminal) => { terminal.labels['darkfactory.attempt'] = ['a']; }],
+  ]) {
+    workspace();
+    snap = runtimeSnap();
+    const terminal = runtimeTerminal();
+    host.terminals = [terminal];
+    host.panes = [];
+    configure(snap, terminal);
+    assert.equal(await links.handleLink({ link: runtimeLink('abcdef'), source: {} }), 'handled', label);
+    noTerminalOrExternalAction();
+    assert.equal(host.shared.get('df.inspectTask')?.taskId, '42', label);
+    assertPanelShown();
+  }
+});
+
+test('task link explicit runtime treats HTTP null or malformed snapshots as offline', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  for (const [label, response] of [
+    ['HTTP error', { ok: false, status: 503 }],
+    ['null snapshot', { ok: true, json: async () => null }],
+    ['malformed snapshot', { ok: true, json: async () => ({ activeTrees: null }) }],
+  ]) {
+    workspace();
+    globalThis.fetch = async () => response;
+    host.terminals = [runtimeTerminal()];
+    host.panes = [{ terminal: 'cloud-worker/t7', pane: 'cloud-worker/p2' }];
+    assert.equal(await links.handleLink({ link: runtimeLink('abcdef'), source: {} }), 'handled', label);
+    assert.ok((host.notifications ?? []).some(notice =>
+      notice?.level === 'warning' && /offline/i.test(notice.body ?? '')), label);
+    assert.equal(host.shared.get('df.inspectTask'), undefined, label);
+    assert.equal(host.actions.length, 0, label);
+    assert.equal(host.execCalls.length, 0, label);
+  }
 });
 
 test('task link explicit runtime falls back to the task map unless terminal identity is exact and unique', async t => {

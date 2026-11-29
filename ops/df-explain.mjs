@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { canonicalJson } from '../board_pipeline/subject.mjs';
 import { roundGateOf } from '../board_pipeline/telemetry.mjs';
+import { formatTaskLink } from './herdr/task-hyperlink.mjs';
 
 // Telemetry phase names and the corresponding round-history gate keys.
 const GATES = { l1_local: 'l1', tamper: 'tamper', l3_visual: 'l3', l2_critic: 'l2', arbiter: 'arbiter' };
@@ -223,13 +224,13 @@ export async function explainAttempt({ stateDir, taskId, attemptId } = {}) {
   return buildReport(selectAttempt(wal, summaries, events, taskId, attemptId));
 }
 
-export function formatExplanation(report) {
+export function formatExplanation(report, { hyperlinks = false } = {}) {
   const { identity: id, grade, models, gates, promptBom, blockingInvariants } = report;
   const show = value => String(value ?? 'not recorded').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
   const model = spec => show(typeof spec === 'object' && spec ? `${spec.provider}/${spec.model}` : spec);
   return [
     `${grade} | ${show(id.outcome)} | SHA ${show(id.sha)}`,
-    `Task ${show(id.taskId)} / attempt ${show(id.attemptId)} / epoch ${show(id.epoch)}`,
+    `Task ${formatTaskLink(id.taskId, hyperlinks, show(id.taskId))} / attempt ${show(id.attemptId)} / epoch ${show(id.epoch)}`,
     ...(id.reason ? [`Reason: ${show(id.reason)}`] : []), '',
     ...Object.keys(FIELD_KEYS).filter(key => Object.hasOwn(report, key)).map(key =>
       `${key}: ${show(typeof report[key] === 'object' ? canonicalJson(report[key]) : report[key])}`),
@@ -251,7 +252,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const { values } = parseArgs({ options: { state: { type: 'string' }, task: { type: 'string' },
       attempt: { type: 'string' }, json: { type: 'boolean' } } });
     const report = await explainAttempt({ stateDir: values.state, taskId: values.task, attemptId: values.attempt });
-    console.log(values.json ? canonicalJson(report) : formatExplanation(report));
+    console.log(values.json ? canonicalJson(report) : formatExplanation(report, { hyperlinks: process.stdout.isTTY }));
   } catch (error) {
     console.error(`df-explain: ${error.message}`);
     process.exitCode = 1;

@@ -1,6 +1,6 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, exec, focused, machines, props, run, settings, setShared, shared, spaces } from "herdr";
+import { checking, exec, focused, machines, notify, props, run, settings, setShared, shared, spaces } from "herdr";
 import { PROJECTS, validTask, lodForZoom, buildBreadcrumbs } from "./workspace.js";
 
 const MOD = "factory-map";
@@ -199,6 +199,7 @@ export default class FactoryMap extends View {
     this.needsYouSubmitting = false;
     this.needsYouReceipt = null;
     this.needsYouClipboardError = null;
+    this.inspectTaskTs = null;
 
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -324,6 +325,42 @@ export default class FactoryMap extends View {
       if (req === "board") this.boardView = "active";
     }
     setShared("df.mapTab", null);
+  }
+
+  syncInspectTask() {
+    if (this.expanded) return;
+    const req = shared("df.inspectTask");
+    if (!req || typeof req !== "object") return;
+    const id = req.taskId;
+    const now = Date.now();
+    if (typeof id !== "string" || !/^\d{1,7}$/.test(id) ||
+        !Number.isSafeInteger(req.ts) || req.ts <= 0 || req.ts > now + 1000 || now - req.ts > 60000) return;
+    if (this.inspectTaskTs !== null && req.ts <= this.inspectTaskTs) return;
+    if (!this.snap && !this.error) return;
+    this.inspectTaskTs = req.ts;
+
+    const offline = Boolean(this.error) || this.snap?.boardStatus?.ok === false;
+    const rows = offline ? [] : this.boardRows(null).filter(row =>
+      String(row.taskId) === id && (row.board || row.tree));
+    const row = rows.length === 1 ? rows[0] : null;
+    const poisoned = row ? this.taskIdentityPoisoned(id, row.repoId) : false;
+    if (offline || !row || poisoned) {
+      const cause = offline ? "factory snapshot is offline" :
+        !rows.length ? "task was not found" : "task is ambiguous across projects";
+      notify({
+        title: `Cannot inspect #${id}`,
+        body: cause,
+        level: "warning",
+        timeout: 3500,
+      });
+      return;
+    }
+
+    this.showProject(row.repoId);
+    this.forceFullMap = true;
+    this.tab = "map";
+    this.selectTask(id);
+    this.expandedTaskId = row.key;
   }
 
   isMachineReady(machineName) {
@@ -1975,7 +2012,7 @@ ${check.tail ?? ""}`);
       .child(portfolio ? this.renderPortfolioView(c) : this.renderCanvasDag(c, g));
   }
 
-  boardRows() {
+  boardRows(project = this.effectiveProjectPrefix()) {
     const rows = new Map();
     const rowFor = (repoId, id) => {
       const key = `${repoId}:${id}`;
@@ -2034,7 +2071,6 @@ ${check.tail ?? ""}`);
       row.title = row.title ?? attempt.title ?? null;
       row.attempts.push(attempt);
     }
-    const project = this.effectiveProjectPrefix();
     return [...rows.values()].filter((row) => {
       if (project == null) return true;
       return Object.hasOwn(PROJECTS, project) && row.repoId === project;
@@ -3978,6 +4014,7 @@ ${check.tail ?? ""}`);
   }
   render() {
     this.syncRequestedTab();
+    this.syncInspectTask();
     const c = palette();
     const sp = this.activeSpace();
     const running = (this.snap?.running ?? []).length;

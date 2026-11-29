@@ -9,6 +9,7 @@ import { createMonitor, projectId, tokenCount } from './df-herdr-telemetry.mjs';
 import { buildStageDetailBlocks } from '../control-room/web/stage-details.mjs';
 import { buildProjectBoards, canonicalProjectForTask } from '../control-room/board-observer.mjs';
 import { PROJECTS, lodForZoom, buildBreadcrumbs } from './app/mods/factory-map/workspace.js';
+import { formatTaskLink } from './task-hyperlink.mjs';
 
 export { buildStageDetailBlocks };
 
@@ -176,7 +177,7 @@ async function loopback(port,path) {
 
 // Clip all untrusted row contents before emitting ANSI. Physical terminal rows
 // (no auto-wrap) are the hit targets, so scrolling needs no coordinate transform.
-export async function runMap({input=process.stdin,out=process.stdout,sample=createMonitor(),readApi=loopback}={}) {
+export async function runMap({input=process.stdin,out=process.stdout,sample=createMonitor(),readApi=loopback,hyperlinks=out.isTTY}={}) {
   if(!input.isTTY||!out.isTTY) throw Error('Open the map in an interactive hc terminal');
   const port=process.env.DF_CONTROL_ROOM_PORT??44110;
   let model=projectsOverview(), taskId=null,stage=0,zoom=1,artifact=null,artifactStatus='',notice='Loading…';
@@ -207,8 +208,8 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
     }catch{notice='Session is not a live hc terminal for this attempt';}draw();
   }
   function draw(){
-    if(closed)return;rows=[];const row=(text,action)=>rows.push({text:safeText(text).replace(/[\n\t]/g,' '),action});
-    const taskRow=t=>row(`  › #${t.id}  ${t.progress.map((p,i)=>['W','L1','L2','M'][i]+(symbols[p]??'?')).join('·')}  ${t.title||t.state}`,()=>openTask(t.id));
+    if(closed)return;rows=[];const row=(text,action,linkId=null)=>rows.push({text:safeText(text).replace(/[\n\t]/g,' '),action,linkId});
+    const taskRow=t=>row(`  › #${t.id}  ${t.progress.map((p,i)=>['W','L1','L2','M'][i]+(symbols[p]??'?')).join('·')}  ${t.title||t.state}`,()=>openTask(t.id),t.id);
     if(!taskId){
       row(`Projects Overview   ·   Portfolio ${money(model.total)}`);
       for(const c of model.cards){row(`┌ ${c.label}  ·  LIVE ${c.live}   ready ${c.ready} / waiting ${c.waiting} / done ${c.done}`);
@@ -217,7 +218,7 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
       row('All tasks · select any row');for(const c of model.cards.filter(c=>c.tasks.length)){row(c.label);c.tasks.forEach(taskRow);}
     }else{
       row('‹ Projects Overview',back);const t=current();if(!t)row('Task no longer in snapshot');else{
-        row(`#${t.id}  ${t.title}`);
+        row(`#${t.id}  ${t.title}`,null,t.id);
         row(`Zoom ${lodForZoom(zoom)} · press ${zoom>=2?'- for pipeline':'+ for artifacts'}`,()=>setZoom(zoom>=2?1:2));
         const pipelineStart=rows.length,overview=taskPipeline(t,artifact);
         const pipeline=lodForZoom(zoom)==='level2_artifacts'?detailPipeline(t,artifact,overview):overview;
@@ -237,7 +238,12 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
       }
     }
     cursor=Math.max(0,Math.min(cursor,rows.length-1));top=Math.min(Math.max(top,0),Math.max(0,rows.length-height()));
-    const display=rows.slice(top,top+height()).map((r,i)=>`${i+top===cursor?'›':' '} ${r.text.slice(0,width())}`);
+    const display=rows.slice(top,top+height()).map((r,i)=>{
+      let text=r.text.slice(0,width());
+      const label=`#${r.linkId}`;
+      if(r.linkId&&text.includes(label))text=text.replace(label,()=>formatTaskLink(r.linkId,hyperlinks));
+      return `${i+top===cursor?'›':' '} ${text}`;
+    });
     out.write('\x1b[H\x1b[2J'+display.join('\r\n')+`\x1b[${height()+1};1H${safeText(notice).slice(0,width())}\r\nClick · ↑↓/Pg scroll · Enter · +/- zoom · Esc back · q exit`);
   }
   function move(by){cursor=Math.max(0,Math.min(rows.length-1,cursor+by));top=Math.min(top,cursor);top=Math.max(top,cursor-height()+1);draw();}

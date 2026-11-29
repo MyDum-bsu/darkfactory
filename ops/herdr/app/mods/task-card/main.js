@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
-import { checking, exec, machines, panes, props, run, settings, terminals } from "herdr";
+import { h_flex, v_flex, TextView, ScrollHandle } from "gpui-base";
+import { checking, exec, machines, panes, props, run, settings, shared, terminals } from "herdr";
 
 const SNAPSHOT_URL = "__DF_SNAPSHOT_URL__";
 
@@ -57,6 +57,8 @@ export default class TaskCardView extends View {
     this.loading = true;
     this.waking = false;
     this.showRaw = false;
+    this.scroll = ScrollHandle.new();
+    this.inspectTaskTs = null;
 
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -204,7 +206,20 @@ export default class TaskCardView extends View {
     });
   }
 
+  syncInspectTask() {
+    const req = shared("df.inspectTask");
+    if (!req || typeof req !== "object" || typeof req.taskId !== "string" ||
+        !/^\d{1,7}$/.test(this.taskId) || req.taskId !== this.taskId) return;
+    const now = Date.now();
+    if (!Number.isSafeInteger(req.ts) || req.ts <= 0 || req.ts > now + 1000 || now - req.ts > 60000) return;
+    if (this.inspectTaskTs !== null && req.ts <= this.inspectTaskTs) return;
+    this.inspectTaskTs = req.ts;
+    this.showRaw = false;
+    this.scroll?.scroll_to_item?.(0);
+  }
+
   render() {
+    this.syncInspectTask();
     const c = palette();
     const stColor = this.state === "ready" || this.state === "done" ? c.doneText : this.state === "blocked" ? c.danger : c.accent;
     const stBg = this.state === "ready" || this.state === "done" ? c.doneBg : this.state === "blocked" ? c.dangerBg : c.accentBg;
@@ -275,6 +290,7 @@ export default class TaskCardView extends View {
       .gap(14)
       .bg(c.bg)
       .overflow_y_scroll()
+      .track_scroll(this.scroll)
       // Header
       .child(
         v_flex().gap(8)
