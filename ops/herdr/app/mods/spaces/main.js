@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, props, closeOverlay, notify } from "herdr";
-import { rolesForSpace, roleTarget, roleArgs } from "./roles.js";
+import { rolesForSpace, roleTarget, roleArgs, resumeArgv } from "./roles.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -92,6 +92,25 @@ function roleUnavailable() {
 
 const freshRoleTarget = (spaceId, roleId) => roleTarget(shared("df.roles"), spaces(), spaceId, roleId);
 
+const HIBERNATOR = "__DF_WORKER_HOME__/.local/bin/df-hibernator";
+const HIBERNATED_MACHINE = "cloud-worker";
+const normalizeWorkerSpaceId = id => typeof id === "string" && id.startsWith(`${HIBERNATED_MACHINE}/`) ? id.slice(HIBERNATED_MACHINE.length + 1) : id;
+const hibernatedKey = (spaceId, roleId) => `${normalizeWorkerSpaceId(spaceId)}\0${roleId}`;
+const validTicket = value => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+const publicHibernated = row => row && typeof row === "object" ? {
+  spaceId: normalizeWorkerSpaceId(row.spaceId),
+  roleId: row.roleId,
+  tabId: normalizeWorkerSpaceId(row.tabId),
+  address: normalizeWorkerSpaceId(row.address),
+  ticket: row.ticket,
+} : null;
+const sameHibernated = (a, b) => JSON.stringify(publicHibernated(a)) === JSON.stringify(publicHibernated(b));
+
+function hibernationNotice(body) {
+  notify({ title: "Saved role session", body, level: "warning", timeout: 3500 });
+}
+
+
 function exactRoleTab(space, role) {
   const matches = (space?.tabs ?? []).filter(tab => normName(tab.name) === normName(role.tabName));
   return matches.find(tab => tab.active) ?? matches[0] ?? null;
@@ -117,6 +136,9 @@ export default class Spaces extends View {
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
+    this.hibernated = new Map(); // normalized space\0role -> sanitized worker receipt
+    this.hibernatedBusy = false;
+    this.waking = new Set();
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -124,7 +146,11 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
+    this.refreshHibernated(cx);
+    cx.timer.every(15000, cx => {
+      this.refreshMachines(cx);
+      this.refreshHibernated(cx);
+    });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
   }
@@ -192,6 +218,140 @@ export default class Spaces extends View {
     cx.spawn(async cx => {
       try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
       cx.notify();
+    });
+  }
+
+  hibernationWorkerReady() {
+    return machines().some(machine => machine?.name === HIBERNATED_MACHINE && machine.layout === "ready");
+  }
+
+  refreshHibernated(cx) {
+    if (this.hibernatedBusy) return;
+    this.hibernatedBusy = true;
+    cx.spawn(async cx => {
+      try {
+        if (!this.hibernationWorkerReady()) {
+          this.hibernated.clear();
+          return;
+        }
+        const result = await exec(HIBERNATOR, ["list"], { on: HIBERNATED_MACHINE, timeout: 7000 });
+        if (result?.code !== 0) {
+          this.hibernated.clear();
+          return;
+        }
+        const parsed = JSON.parse(result.stdout ?? "[]");
+        const next = new Map();
+        const duplicates = new Set();
+        if (Array.isArray(parsed)) {
+          for (const row of parsed) {
+            const clean = publicHibernated(row);
+            if (!clean || typeof clean.spaceId !== "string" || !clean.spaceId ||
+                typeof clean.roleId !== "string" || !clean.roleId ||
+                typeof clean.tabId !== "string" || !clean.tabId ||
+                typeof clean.address !== "string" || !/^t[0-9a-z]{1,12}$/.test(clean.address) ||
+                !validTicket(clean.ticket)) continue;
+            const key = hibernatedKey(clean.spaceId, clean.roleId);
+            if (next.has(key)) {
+              duplicates.add(key);
+              next.delete(key);
+            } else if (!duplicates.has(key)) next.set(key, clean);
+          }
+        }
+        this.hibernated = next;
+      } catch {
+        this.hibernated.clear();
+      } finally {
+        this.hibernatedBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  sleepingRole(space, role, ps = panes()) {
+    if (space?.machine !== HIBERNATED_MACHINE || !role?.id) return null;
+    const entry = this.hibernated?.get(hibernatedKey(space.id, role.id));
+    if (!entry || entry.roleId !== role.id) return null;
+    const matchingTabs = (space?.tabs ?? []).filter(candidate => normName(candidate.name) === normName(role.tabName));
+    if (matchingTabs.some(candidate => normalizeWorkerSpaceId(candidate.id) !== entry.tabId && candidate.status !== "finished")) return null;
+    let tab = exactRoleTab(space, role);
+    if (tab?.status === "finished" && normalizeWorkerSpaceId(tab.id) !== entry.tabId) tab = null;
+    if (tab) {
+      // A matching tab newer than the receipt is a live replacement, not the
+      // hibernated terminal. The old shell may remain only as the exact tab.
+      if (normalizeWorkerSpaceId(tab.id) !== entry.tabId) return null;
+      const panesForTab = ps.filter(pane => pane.tab === tab.id);
+      if (panesForTab.some(pane => pane.program?.agent)) return null;
+      const terminals = [...new Set(panesForTab.map(pane => normalizeWorkerSpaceId(pane.terminal)).filter(Boolean))];
+      if (terminals.length && (terminals.length !== 1 || terminals[0] !== entry.address)) return null;
+    }
+    return entry;
+  }
+
+  wakeHibernated(target, receipt, cx) {
+    const key = hibernatedKey(target.space.id, target.role.id);
+    if (this.waking.has(key)) return;
+    this.waking.add(key);
+    cx.spawn(async cx => {
+      try {
+        if (!this.hibernationWorkerReady()) {
+          hibernationNotice("The worker is not ready; the saved session was left untouched.");
+          return;
+        }
+        const folder = target.role.folder ?? target.space.folder;
+        const claimed = await exec(HIBERNATOR, ["claim", receipt.spaceId, receipt.roleId, receipt.ticket, folder], { on: HIBERNATED_MACHINE, timeout: 10000 });
+        if (!this.hibernationWorkerReady()) {
+          hibernationNotice("The worker became unavailable; the saved session was not launched.");
+          return;
+        }
+        const fresh = freshRoleTarget(target.space.id, target.role.id);
+        const freshFolder = fresh?.role.folder ?? fresh?.space.folder;
+        if (!fresh || fresh.role.machine !== HIBERNATED_MACHINE || freshFolder !== folder ||
+            JSON.stringify(fresh.role) !== JSON.stringify(target.role)) {
+          hibernationNotice("The role target changed before the saved session could resume.");
+          return;
+        }
+        const freshReceipt = this.sleepingRole(fresh.space, fresh.role);
+        if (!freshReceipt || !sameHibernated(freshReceipt, receipt)) {
+          hibernationNotice("The saved session changed before it could resume.");
+          return;
+        }
+        let matching = exactRoleTab(fresh.space, fresh.role);
+        if (matching?.status === "finished" && normalizeWorkerSpaceId(matching.id) !== receipt.tabId) matching = null;
+        if (matching && normalizeWorkerSpaceId(matching.id) !== receipt.tabId) {
+          hibernationNotice("A newer role tab already exists; the saved session was left untouched.");
+          return;
+        }
+        if (claimed?.code !== 0) {
+          hibernationNotice("The saved session could not be claimed.");
+          return;
+        }
+        let response;
+        try { response = JSON.parse(claimed.stdout ?? "{}"); } catch {}
+        const freshArgs = roleArgs(fresh.space, fresh.role, false);
+        let argv = null;
+        if (response?.status === "resume") argv = resumeArgv(response.harness, response.sessionId, response.agySkipPermissions);
+        else if (response?.status === "expired") argv = freshArgs?.argv ?? null;
+        if (!argv || !freshArgs) {
+          hibernationNotice("The saved session response was invalid; no session was launched.");
+          return;
+        }
+        run("space.select", { id: fresh.space.id });
+        run("tab.new", { ...freshArgs, argv });
+        if (response?.status === "expired") {
+          notify({ title: "Saved role session", body: "Saved session expired; started a clean session.", level: "warning", timeout: 3500 });
+        }
+        try {
+          await exec(HIBERNATOR, ["ack", receipt.spaceId, receipt.roleId, receipt.ticket], { on: HIBERNATED_MACHINE, timeout: 7000 });
+        } catch {
+          // The short server-side lease prevents a blind duplicate launch; a
+          // later truthful list can still reconcile the receipt.
+        }
+      } catch {
+        hibernationNotice("The saved session could not be resumed.");
+      } finally {
+        this.waking.delete(key);
+        cx.notify();
+      }
     });
   }
 
@@ -568,6 +728,7 @@ export default class Spaces extends View {
     const isActive = Boolean(w.active && matched?.active);
     const tabPanes = matched ? ps.filter((p) => p.tab === matched.id) : [];
     const hasAgent = tabPanes.some((p) => p.program?.agent);
+    const sleeping = this.sleepingRole(w, role, ps);
     const st = matched?.status ?? null;
 
     let dotColor = t.dim;
@@ -591,6 +752,10 @@ export default class Spaces extends View {
       dotColor = t.dim;
       tag = "shell";
     }
+    if (sleeping) {
+      dotColor = t.dim;
+      tag = "zzz";
+    }
 
     return h_flex()
       .id(`space-role-${w.id}-${role.id}`)
@@ -604,10 +769,25 @@ export default class Spaces extends View {
       .cursor_pointer()
       .when(isActive, (el) => el.bg(t.selected))
       .when(!isActive, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => {
+      .on_click((_e, cx) => {
         const target = freshRoleTarget(w.id, role.id);
         if (!target) {
           roleUnavailable();
+          return;
+        }
+        const currentSleeping = this.sleepingRole(target.space, target.role);
+        if (sleeping && (!currentSleeping || !sameHibernated(currentSleeping, sleeping))) {
+          const staleCurrent = exactRoleTab(target.space, target.role);
+          if (staleCurrent) {
+            run("space.select", { id: target.space.id });
+            run("tab.select", { id: staleCurrent.id });
+          } else {
+            hibernationNotice("The saved session is no longer current; no session was launched.");
+          }
+          return;
+        }
+        if (currentSleeping) {
+          this.wakeHibernated(target, currentSleeping, cx);
           return;
         }
         const current = exactRoleTab(target.space, target.role);

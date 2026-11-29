@@ -377,6 +377,73 @@ export function selectIdleHcTerminals(terminals, { pinnedThreads = [], selfThrea
   return { stoppable, skipped };
 }
 
+
+// Hibernation is deliberately narrower than RAM shedding: every observation
+// must independently prove that a cloud-worker declarative role is idle,
+// unused, unfocused and positively bound to a resumable agy/codex session.
+const HIBERNATE_ADDRESS = /^t[0-9a-z]{1,12}$/;
+const HIBERNATE_SESSION = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const ANSI_ESCAPE = /[\u001b\u009b]/;
+const BUSY_SCREEN = /askuserquestion|esc\s+to\s+interrupt|streaming|stream\s+in\s+progress|\bworking\b|permission\s+(?:required|needed)|allow\s+this\s+action|approve\s+(?:this|the)\s+(?:action|command)|yes\s*\/\s*no|\by\/n\b|\[y\/n\]|choose\s+an\s+option|select\s+an\s+option|would\s+you\s+like|press\s+(?:enter|any\s+key)/i;
+const NEUTRAL_INPUT = /^[>\u276f\u203a]\s*$/u;
+const DECORATIVE_LINE = /^[\s\u2500-\u257f\u2580-\u259f\u25a0-\u25ff·•]+$/u;
+
+function neutralTail(text) {
+  const lines = text.replace(/\r/g, '').split('\n');
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index];
+    if (!line.trim() || DECORATIVE_LINE.test(line)) continue;
+    return NEUTRAL_INPUT.test(line);
+  }
+  return false;
+}
+
+// A quiet read is not merely absence of a known busy string: the visible tail
+// must positively end at an empty harness input. Unknown prompts therefore fail
+// closed even when the blacklist does not recognize their wording.
+function quietRead(read) {
+  if (!read || typeof read !== 'object' || Array.isArray(read)) return false;
+  if (read.how !== 'screen' || read.complete !== true || read.why) return false;
+  if (typeof read.text !== 'string' || !read.text.trim()) return false;
+  if (ANSI_ESCAPE.test(read.text)) return false;
+  if (BUSY_SCREEN.test(read.text)) return false;
+  return neutralTail(read.text);
+}
+
+function recordsQuiet(records) {
+  if (records == null) return true;
+  if (typeof records !== 'object' || Array.isArray(records)) return false;
+  return Object.values(records).every(record => {
+    const state = typeof record === 'string' ? record : record?.state ?? record?.status;
+    return state === 'idle' || state === 'done';
+  });
+}
+
+export function selectHibernatableRoles(rows, nowMs = Date.now()) {
+  if (!Array.isArray(rows) || !Number.isSafeInteger(nowMs)) return [];
+  return rows.filter(r => {
+    const t = r?.terminal, role = r?.role, s = r?.session;
+    if (!(role?.machine === 'cloud-worker' && typeof role.id === 'string' && role.id !== 'cto' &&
+      Number.isSafeInteger(role.hibernateAfterMin) && role.hibernateAfterMin > 0 &&
+      t?.state === 'live' && HIBERNATE_ADDRESS.test(t.address) &&
+      t.labels && typeof t.labels === 'object' && !Array.isArray(t.labels) &&
+      !Object.hasOwn(t.labels, 'darkfactory.task') &&
+      t.status?.state === 'idle' && t.screen === 'exact' &&
+      Number.isSafeInteger(t.status_ms) && Number.isSafeInteger(t.created_ms) &&
+      t.status_ms >= t.created_ms && t.created_ms >= 0 && t.status_ms <= nowMs &&
+      nowMs - t.status_ms >= role.hibernateAfterMin * 60_000 &&
+      r.attemptFree === true && r.unfocused === true && r.childFree === true &&
+      r.slotFree === true && quietRead(r.read) &&
+      s?.verified === true && ['agy', 'codex'].includes(s.harness) &&
+      typeof s.sessionId === 'string' && HIBERNATE_SESSION.test(s.sessionId))) return false;
+    if (t.pinned === true || t.focused === true || t.active === true || t.attached === true ||
+        t.hasFocus === true || t.status?.pinned === true || t.status?.focused === true ||
+        t.status?.attached === true) return false;
+    if (t.status?.kind != null) return false;
+    return recordsQuiet(t.records) && recordsQuiet(t.status?.records);
+  });
+}
+
 // --- Журнал -----------------------------------------------------------------
 
 // Журнал: JSONL, каталог 0700, файл 0600, каждая строка — валидный JSON с ts.

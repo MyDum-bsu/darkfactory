@@ -113,6 +113,16 @@ export function roleTarget(registry, allSpaces, spaceId, roleId) {
   return { space, role: roles[0] };
 }
 
+
+export function resumeArgv(harness, sessionId, agySkipPermissions = false) {
+  if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(sessionId)) return null;
+  if (harness === 'agy') return agySkipPermissions === true
+    ? ['agy', '--resume', sessionId, '--dangerously-skip-permissions']
+    : ['agy', '--resume', sessionId];
+  if (harness === 'codex') return ['codex', 'resume', sessionId];
+  return null;
+}
+
 export function roleArgs(space, role, resume = false) {
   if (!space || !role || !text(space.id) || unsafeText(role.tabName, 80)) return null;
   if (resume && role.allowContinue !== true) return null;

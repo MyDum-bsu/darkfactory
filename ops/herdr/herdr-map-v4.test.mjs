@@ -2647,7 +2647,7 @@ test('Needs You: active board has a real top inbox section and plain board navig
 
 test('hibernated Spaces role: zzz wakes the exact saved harness once, expired opens clean with notice', async () => {
   const { default: Spaces } = await importWorkspaceMod('spaces');
-  for (const response of [ { status: 'resume', harness: 'agy', sessionId: 'abc-123' }, { status: 'resume', harness: 'codex', sessionId: 'abc-123' }, { status: 'expired' }, { status: 'resume', harness: 'agy', sessionId: '--unsafe' } ]) {
+  for (const response of [ { status: 'resume', harness: 'agy', sessionId: 'abc-123', agySkipPermissions: true }, { status: 'resume', harness: 'codex', sessionId: 'abc-123' }, { status: 'expired' }, { status: 'resume', harness: 'agy', sessionId: '--unsafe' } ]) {
     workspace();
     const { space, registry } = roleSpaceFixture();
     space.id = 'cloud-worker/opt';
@@ -2673,5 +2673,121 @@ test('hibernated Spaces role: zzz wakes the exact saved harness once, expired op
     if (response.status === 'expired') assert.match(JSON.stringify(host.notifications), /expired/i);
     await activateRow(row);
     assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 1);
+  }
+});
+
+test('hibernated Spaces role regression: duplicate clicks share one claim and a newer tab vetoes a stale row', async () => {
+  const { default: Spaces } = await importWorkspaceMod('spaces');
+  const install = response => {
+    workspace();
+    const { space, registry } = roleSpaceFixture();
+    space.id = 'cloud-worker/opt';
+    host.spaces = [space]; host.shared.set('df.roles', registry);
+    const entry = { spaceId: 'opt', roleId: 'tracker', tabId: 'old', address: 't7', ticket: '12345678-1234-4567-8901-1234567890ab' };
+    const calls = [];
+    host.execImpl = async (cmd, args, opts) => {
+      if (cmd !== '__DF_WORKER_HOME__/.local/bin/df-hibernator') return { code: 1, stdout: '' };
+      calls.push(args);
+      return { code: 0, stdout: JSON.stringify(args[0] === 'list' ? [entry] : args[0] === 'claim' ? response : {}) };
+    };
+    return { space, entry, calls };
+  };
+
+  let fixture = install({ status: 'resume', harness: 'agy', sessionId: 'abc-123' });
+  let view = new Spaces(); await initWorkspaceView(view);
+  let row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+  assert.match(textOf(row), /zzz/);
+  await Promise.all([activateRow(row), activateRow(row)]);
+  assert.equal(fixture.calls.filter(args => args[0] === 'claim').length, 1, 'synchronous in-flight dedupe');
+  assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 1);
+
+  fixture = install({ status: 'resume', harness: 'agy', sessionId: 'abc-123' });
+  view = new Spaces(); await initWorkspaceView(view);
+  row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+  assert.match(textOf(row), /zzz/);
+  fixture.space.tabs.push({ id: 'replacement', name: 'tracker', active: true });
+  await activateRow(row);
+  assert.equal(fixture.calls.filter(args => args[0] === 'claim').length, 0, 'stale receipt must not be claimed');
+  assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 0);
+  assert.deepEqual(host.actions.filter(([action]) => action === 'tab.select'), [['tab.select', { id: 'replacement' }]]);
+});
+
+test('hibernated Spaces role regression E: vanished receipt never silently fresh-launches, finished duplicate tab is ignored', async () => {
+  const { default: Spaces } = await importWorkspaceMod('spaces');
+  const install = () => {
+    workspace();
+    const { space, registry } = roleSpaceFixture();
+    space.id = 'cloud-worker/opt';
+    host.spaces = [space]; host.shared.set('df.roles', registry);
+    const entry = { spaceId: 'opt', roleId: 'tracker', tabId: 'cloud-worker/old', address: 'cloud-worker/t7', ticket: '12345678-1234-4567-8901-1234567890ab' };
+    host.execImpl = async (cmd, args) => cmd === '__DF_WORKER_HOME__/.local/bin/df-hibernator'
+      ? { code: 0, stdout: JSON.stringify(args[0] === 'list' ? [entry] : { status: 'resume', harness: 'agy', sessionId: 'abc-123' }) }
+      : { code: 1, stdout: '' };
+    return { space, entry };
+  };
+
+  let fixture = install();
+  let view = new Spaces(); await initWorkspaceView(view);
+  let row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+  assert.match(textOf(row), /zzz/);
+  view.hibernated.clear(); // refresh removal after render: captured receipt is stale
+  await activateRow(row);
+  assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 0);
+  assert.match(JSON.stringify(host.notifications), /no longer current/i);
+
+  fixture = install();
+  fixture.space.tabs.push({ id: 'old-copy', name: 'tracker', status: 'finished', active: false });
+  view = new Spaces(); await initWorkspaceView(view);
+  row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+  assert.match(textOf(row), /zzz/, 'provably finished duplicate old tab must not be treated as a live replacement');
+});
+
+test('hibernated Spaces role regression E: worker readiness is rechecked before claim and after claim', async () => {
+  const { default: Spaces } = await importWorkspaceMod('spaces');
+  for (const when of ['before', 'after']) {
+    workspace();
+    const { space, registry } = roleSpaceFixture();
+    space.id = 'cloud-worker/opt';
+    host.spaces = [space]; host.shared.set('df.roles', registry);
+    const entry = { spaceId: 'opt', roleId: 'tracker', tabId: 'old', address: 't7', ticket: '12345678-1234-4567-8901-1234567890ab' };
+    const calls = [];
+    host.execImpl = async (cmd, args) => {
+      if (cmd !== '__DF_WORKER_HOME__/.local/bin/df-hibernator') return { code: 1, stdout: '' };
+      calls.push(args);
+      if (args[0] === 'claim' && when === 'after') host.machines = [{ name: 'cloud-worker', layout: 'rebuilding' }];
+      return { code: 0, stdout: JSON.stringify(args[0] === 'list' ? [entry] : { status: 'resume', harness: 'agy', sessionId: 'abc-123' }) };
+    };
+    const view = new Spaces(); await initWorkspaceView(view);
+    const row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+    assert.match(textOf(row), /zzz/);
+    if (when === 'before') host.machines = [{ name: 'cloud-worker', layout: 'rebuilding' }];
+    await activateRow(row);
+    assert.equal(calls.filter(args => args[0] === 'claim').length, when === 'before' ? 0 : 1);
+    assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 0);
+    assert.equal(calls.filter(args => args[0] === 'ack').length, 0);
+  }
+});
+
+test('hibernated Spaces role regression: AGY skip-permission posture is never elevated', async () => {
+  const { default: Spaces } = await importWorkspaceMod('spaces');
+  for (const response of [
+    { status: 'resume', harness: 'agy', sessionId: 'abc-123', agySkipPermissions: false },
+    { status: 'resume', harness: 'agy', sessionId: 'abc-123' },
+  ]) {
+    workspace();
+    const { space, registry } = roleSpaceFixture();
+    space.id = 'cloud-worker/opt';
+    host.spaces = [space]; host.shared.set('df.roles', registry);
+    const entry = { spaceId: 'opt', roleId: 'tracker', tabId: 'old', address: 't7', ticket: '12345678-1234-4567-8901-1234567890ab' };
+    host.execImpl = async (cmd, args) => cmd === '__DF_WORKER_HOME__/.local/bin/df-hibernator'
+      ? { code: 0, stdout: JSON.stringify(args[0] === 'list' ? [entry] : args[0] === 'claim' ? response : {}) }
+      : { code: 1, stdout: '' };
+    const view = new Spaces(); await initWorkspaceView(view);
+    const row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+    assert.match(textOf(row), /zzz/);
+    await activateRow(row);
+    assert.deepEqual(host.actions.filter(([action]) => action === 'tab.new'), [['tab.new', {
+      ...expectedRoleLaunch[1], space: space.id, argv: ['agy', '--resume', 'abc-123'],
+    }]]);
   }
 });

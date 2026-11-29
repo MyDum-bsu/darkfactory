@@ -1,0 +1,8 @@
+#!/bin/sh
+# Owner-rendered launcher installed as ~/.local/bin/df-hibernator. Sidebar exec
+# does not inherit systemd unit environment, so the same worker configuration is
+# pinned here and in df-hibernator.service.in.
+export DF_HUB_HOME='@HUB_HOME@'
+export HC='@HC@'
+export DF_HIBERNATOR_WORKER_ID='@WORKER_MACHINE_ID@'
+exec '@NODE@' '@REPO@/ops/local/df-hibernator.mjs' "$@"

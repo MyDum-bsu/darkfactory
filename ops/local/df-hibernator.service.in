@@ -1,0 +1,21 @@
+# systemd user service template for the conservative Darkfactory role hibernator.
+# Render @NODE@, @REPO@, @HC@, @HUB_HOME@, @WORKER_MACHINE_ID@ before installation.
+# Installation is manual; tests and builds never start this unit.
+[Unit]
+Description=Darkfactory idle role hibernator (local cloud-worker only)
+# Pin the unit to the worker's real /etc/machine-id, not to a mutable role name.
+ConditionHost=@WORKER_MACHINE_ID@
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+UMask=0077
+Environment=DF_HIBERNATOR_WORKER_ID=@WORKER_MACHINE_ID@
+Environment=DF_HUB_HOME=@HUB_HOME@
+Environment=HC=@HC@
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODE@ @REPO@/ops/local/df-hibernator.mjs --apply
+NoNewPrivileges=true
+PrivateTmp=false
+StandardOutput=journal
+StandardError=journal

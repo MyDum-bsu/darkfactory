@@ -1,0 +1,12 @@
+# systemd user timer template for df-hibernator.service. Render before installation.
+[Unit]
+Description=Run the conservative Darkfactory role hibernator
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+Unit=df-hibernator.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

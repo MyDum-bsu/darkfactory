@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import * as steward from './resource-steward.mjs';
 import { kernelLock } from './slot.mjs';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile, utimes } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile, utimes } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { requireWorkspaceSpace } from '../ops/local/check-workspace-space.mjs';
 import { once } from 'node:events';
@@ -76,8 +76,12 @@ test('hibernation selects at the 45-minute boundary iff all eight observations a
     r => { r.role.hibernateAfterMin = 0; }, r => { r.role.hibernateAfterMin = -1; },
     r => { r.role.id = 'cto'; }, r => { r.role.machine = 'cloud-hub'; },
     r => { r.terminal.status_ms = null; }, r => { r.terminal.status_ms = idleAt + 1; },
-    r => { r.terminal.status = { state: 'working' }; }, r => { r.read.complete = false; },
+    r => { r.terminal.status = { state: 'working' }; }, r => { r.terminal.focused = true; },
+    r => { r.terminal.status = { state: 'idle', kind: 'working' }; },
+    r => { r.terminal.records = { turn: { state: 'working' } }; }, r => { r.read.complete = false; },
     r => { r.read.text = 'Allow this action? [y/N]'; }, r => { r.read.text = 'Streaming... Esc to interrupt'; },
+    r => { r.read.text = 'Would you like to proceed? (yes/no)\n> '; },
+    r => { r.read.text = 'unrecognized prompt'; }, r => { r.read.how = 'history'; },
     r => { r.session.harness = 'other'; }, r => { r.session.verified = false; },
     ...['attemptFree', 'unfocused', 'childFree', 'read', 'slotFree', 'session'].map(k => r => { delete r[k]; }),
   ]) {
@@ -108,6 +112,7 @@ test('hibernator CLI: real slot flock, WAL, socket, task children, session proof
   await writeFile(join(proc, '712/stat'), `712 (agy) S ${Array(18).fill('0').join(' ')} 123 0\n`);
   await symlink(folder, join(proc, '712/cwd'));
   await writeFile(join(proc, '712/cmdline'), term.argv.join('\0') + '\0');
+  await writeFile(join(proc, '712/environ'), `HOME=${home}\0`);
   await writeFile(join(proc, '712/task/712/children'), '');
   const children = join(proc, '712/task/713/children');
   await writeFile(children, '');
@@ -138,8 +143,14 @@ test('hibernator CLI: real slot flock, WAL, socket, task children, session proof
   const tick = (...args) => runHibernator(args, io);
   const none = async () => assert.equal((await tick()).eligible, 0);
   await none(); // argv alone does not prove a saved conversation
-  await writeFile(db, Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(4096)]));
+  const { DatabaseSync } = await import('node:sqlite');
+  const fixtureDb = new DatabaseSync(db);
+  fixtureDb.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT); CREATE TABLE steps (step_payload TEXT);');
+  fixtureDb.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run(sessionId, sessionId);
+  fixtureDb.prepare('INSERT INTO steps (step_payload) VALUES (?)').run('{}');
+  fixtureDb.close();
   assert.equal((await tick()).eligible, 1);
+  assert.deepEqual(await tick('--dry-run'), { eligible: 1, dryRun: true });
   assert.equal(existsSync(privateDir), false, 'default CLI is read-only');
   await writeFile(attempt, '{"phase":"working","threadId":"role-seven"}'); await none();
   await writeFile(attempt, 'null');
@@ -1252,4 +1263,340 @@ test('default journal path lives outside the repository under XDG state', () => 
   const path = defaultJournalPath();
   assert.ok(path.endsWith('resource-steward/journal.jsonl'));
   assert.ok(!path.startsWith(process.cwd()));
+});
+
+
+async function hibernatorRegressionFixture(t, harness = 'codex') {
+  const { runHibernator } = await import(new URL('../ops/local/df-hibernator.mjs', import.meta.url));
+  const home = await sandbox(`hibernate-${harness}`);
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const stateHome = join(home, 'state'), configHome = join(home, 'config'), proc = join(home, 'proc');
+  const slots = join(stateHome, 'darkfactory-lab/slots'), wal = join(home, 'journal'), folder = join(home, 'repo');
+  const core = join(stateHome, 'herdr-core/default'), socket = join(home, 'default.sock');
+  const argv = harness === 'codex' ? ['codex', 'resume', sessionId] : ['agy', '--resume', sessionId];
+  const term = { ...structuredClone(idleTerm), cwd: folder, argv, foreground: { pid: 712, name: harness, argv, cwd: folder } };
+  const procDirs = [join(proc, 'net'), join(proc, '712/task/712'), join(proc, '712/fd'), join(proc, 'sys/kernel/random')];
+  for (const dir of [wal, folder, slots, core, join(configHome, 'darkfactory'), ...procDirs]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+  await writeFile(join(proc, 'sys/kernel/random/boot_id'), sessionId);
+  await writeFile(join(proc, '712/stat'), `712 (${harness}) S ${Array(18).fill('0').join(' ')} 123 0\n`);
+  await symlink(folder, join(proc, '712/cwd'));
+  await writeFile(join(proc, '712/cmdline'), argv.join('\0') + '\0');
+  await writeFile(join(proc, '712/environ'), `HOME=${home}\0`);
+  await writeFile(join(proc, '712/task/712/children'), '');
+  await writeFile(join(proc, 'net/unix'), `0000: 0002 0000 00010000 0001 01 99 ${socket}\n`);
+  await writeFile(join(configHome, 'darkfactory/roles.json'), JSON.stringify({ schemaVersion: 1, roles: [idleRole] }));
+  await writeFile(join(core, 'docs.json'), JSON.stringify({ 'herdr-app': { value: { spaces: [{
+    id: 'space1', name: 'Project', folder, tabs: [{ id: 'tab1', name: 'Tracker', root: { content: { terminal: 't7' } } }],
+  }] } } }));
+  const key = createHash('sha256').update(folder).digest('hex');
+  const walStat = await stat(wal);
+  await writeFile(join(slots, `${key}.json`), JSON.stringify({ state: wal, device: walStat.dev, inode: walStat.ino }));
+  await writeFile(join(wal, 'attempt.json'), 'null');
+  let artifact;
+  if (harness === 'codex') {
+    const dir = join(home, '.codex/sessions/2025/01/02');
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    artifact = join(dir, `rollout-2025-01-02T00-00-00-${sessionId}.jsonl`);
+    await writeFile(artifact, `${JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd: folder } })}\n`);
+  } else {
+    const dir = join(home, '.gemini/antigravity-cli/conversations');
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    artifact = join(dir, `${sessionId}.db`);
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(artifact);
+    db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT); CREATE TABLE steps (step_payload TEXT);');
+    db.prepare('INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)').run(sessionId, sessionId);
+    db.prepare('INSERT INTO steps (step_payload) VALUES (?)').run('{}');
+    db.close();
+  }
+  let screen = cleanRead;
+  const io = { home, stateHome, configHome, proc, socket, now: () => idleAt, worker: true,
+    hc: async args => args[0] === 'read' ? screen : args[0] === 'ls' ? { terminals: [term] } : term,
+    signal: async () => { term.state = 'finished'; } };
+  return { home, folder, io, artifact, term, runHibernator, wal, slots, key, stateHome,
+    setScreen(value) { screen = value; },
+    ledger: join(stateHome, 'darkfactory/hibernator/hibernated-sessions.json') };
+}
+
+test('hibernator regression: Codex session proof uses fixed disk metadata, never cwd alone', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  assert.deepEqual(await fixture.runHibernator(['list'], fixture.io), [], 'absent private state is an empty read-only inventory');
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 1);
+  await writeFile(fixture.artifact, `${JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd: join(fixture.home, 'elsewhere') } })}\n`);
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 0);
+  await writeFile(fixture.artifact, `${JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd: fixture.folder } })}\n`);
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 1);
+  const unknownFlags = structuredClone(fixture.term.argv);
+  unknownFlags.push('--last');
+  fixture.term.argv = unknownFlags;
+  fixture.term.foreground.argv = unknownFlags;
+  await writeFile(join(fixture.io.proc, '712/cmdline'), unknownFlags.join('\0') + '\0');
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 0, 'ambiguous session flags deny proof');
+});
+
+test('hibernator regression: corrupt or group-readable ledger is never trusted', async t => {
+  const corrupt = await hibernatorRegressionFixture(t, 'codex');
+  await corrupt.runHibernator(['--apply'], corrupt.io);
+  await writeFile(corrupt.ledger, '{"version":1,"entries":');
+  await assert.rejects(corrupt.runHibernator(['list'], corrupt.io), /hibernator_ledger_corrupt/);
+
+  const permissive = await hibernatorRegressionFixture(t, 'codex');
+  await permissive.runHibernator(['--apply'], permissive.io);
+  await chmod(permissive.ledger, 0o644);
+  await assert.rejects(permissive.runHibernator(['list'], permissive.io), /hibernator_ledger_insecure/);
+
+  const forged = await hibernatorRegressionFixture(t, 'codex');
+  await forged.runHibernator(['--apply'], forged.io);
+  const ledger = JSON.parse(await readFile(forged.ledger, 'utf8'));
+  ledger.entries[0].prompt = 'forged user data';
+  await writeFile(forged.ledger, JSON.stringify(ledger));
+  await assert.rejects(forged.runHibernator(['list'], forged.io), /hibernator_ledger_corrupt/);
+});
+
+
+test('hibernator regression: an attempt activated after the first scan vetoes the final signal', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  const baseHc = fixture.io.hc;
+  let signals = 0;
+  fixture.io.signal = async () => { signals++; };
+  // attempt.json changes only when the pre-signal hc get revalidation starts.
+  fixture.io.hc = async args => {
+    if (args[0] === 'get') await writeFile(join(fixture.wal, 'attempt.json'), '{"phase":"working","threadId":"role-seven"}');
+    return baseHc(args);
+  };
+  await fixture.runHibernator(['--apply'], fixture.io);
+  assert.equal(signals, 0);
+  assert.equal(fixture.term.state, 'live');
+});
+
+
+test('hibernator regression: focus or attachment appearing before signal is a final veto', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  const baseHc = fixture.io.hc;
+  let signals = 0;
+  fixture.io.signal = async () => { signals++; };
+  fixture.io.hc = async args => {
+    if (args[0] === 'get') fixture.term.focused = true;
+    return baseHc(args);
+  };
+  await fixture.runHibernator(['--apply'], fixture.io);
+  assert.equal(signals, 0);
+  assert.equal(fixture.term.state, 'live');
+});
+
+test('hibernator regression A: unrelated active WAL references veto, while daemon scope records are valid', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  const unrelated = 'f'.repeat(64);
+  const otherWal = join(fixture.home, 'other-journal');
+  await mkdir(otherWal, { recursive: true, mode: 0o700 });
+  const info = await stat(otherWal);
+  await writeFile(join(fixture.slots, `${unrelated}.json`), JSON.stringify({ state: otherWal, device: info.dev, inode: info.ino }));
+  await writeFile(join(fixture.slots, `scope-${fixture.key}.json`), '{}');
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 1, 'known daemon scope reservation is admitted');
+  await writeFile(join(otherWal, 'attempt.json'), '{"phase":"working","threadId":"cloud-worker/t7"}');
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 0, 'active unrelated WAL reference to this terminal vetoes globally');
+  await writeFile(join(otherWal, 'attempt.json'), 'null');
+  await writeFile(join(fixture.slots, 'mystery.json'), '{}');
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 0, 'unknown registry entries are malformed, not ignored');
+});
+
+test('hibernator regression B: hc read uses zero lines and a disappearing self client is not a veto', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  const baseHc = fixture.io.hc;
+  const originalUnix = await readFile(join(fixture.io.proc, 'net/unix'), 'utf8');
+  const calls = [];
+  fixture.io.hc = async args => {
+    calls.push(args);
+    if (args[0] === 'read') {
+      await writeFile(join(fixture.io.proc, 'net/unix'), `${originalUnix}0001: 0003 0000 00000000 0001 03 100 ${fixture.io.socket}\n`);
+      const value = await baseHc(args);
+      await writeFile(join(fixture.io.proc, 'net/unix'), originalUnix);
+      return value;
+    }
+    return baseHc(args);
+  };
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 1);
+  assert.ok(calls.some(args => JSON.stringify(args) === JSON.stringify(['read', '--json', '--lines', '0', '--', 't7'])));
+});
+
+test('hibernator regression C: real AGY schema id binding, foreign metadata and non-default stores are denied', async t => {
+  const wrong = await hibernatorRegressionFixture(t, 'agy');
+  const { DatabaseSync } = await import('node:sqlite');
+  let db = new DatabaseSync(wrong.artifact);
+  db.prepare('UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?').run('00000000-0000-4000-8000-000000000000', '00000000-0000-4000-8000-000000000000');
+  db.close();
+  assert.equal((await wrong.runHibernator([], wrong.io)).eligible, 0, 'unrelated AGY metadata does not prove the session');
+
+  const linked = await hibernatorRegressionFixture(t, 'agy');
+  const foreign = join(linked.home, 'foreign.db');
+  db = new DatabaseSync(foreign);
+  db.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT); CREATE TABLE steps (step_payload TEXT);');
+  db.prepare('INSERT INTO trajectory_meta VALUES (?, ?)').run(sessionId, sessionId);
+  db.prepare('INSERT INTO steps VALUES (?)').run('{}');
+  db.close();
+  await rm(linked.artifact);
+  await symlink(foreign, linked.artifact);
+  assert.equal((await linked.runHibernator([], linked.io)).eligible, 0, 'symlinked foreign SQLite metadata is rejected');
+
+  const env = await hibernatorRegressionFixture(t, 'codex');
+  await writeFile(join(env.io.proc, '712/environ'), `HOME=${join(env.home, 'other-home')}\0`);
+  assert.equal((await env.runHibernator([], env.io)).eligible, 0, 'non-default process HOME store is a veto');
+});
+
+test('hibernator regression D/E: armed crash receipt wakes; absent tab, kept null-status shell and unrelated role do not replace it', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  fixture.io.signal = async () => { fixture.term.state = 'finished'; throw new Error('simulated post-signal crash'); };
+  await assert.rejects(fixture.runHibernator(['--apply'], fixture.io), /simulated post-signal crash/);
+  const listed = await fixture.runHibernator(['list'], fixture.io);
+  assert.equal(listed.length, 1, 'single armed receipt survives the post-signal crash window');
+
+  const missing = await hibernatorRegressionFixture(t, 'codex');
+  await missing.runHibernator(['--apply'], missing.io);
+  const docsPath = join(missing.stateHome, 'herdr-core/default/docs.json');
+  const docs = JSON.parse(await readFile(docsPath, 'utf8'));
+  docs['herdr-app'].value.spaces[0].tabs = [];
+  await writeFile(docsPath, JSON.stringify(docs));
+  assert.equal((await missing.runHibernator(['list'], missing.io)).length, 1, 'original tab may be absent when no replacement exists');
+
+  const kept = await hibernatorRegressionFixture(t, 'codex');
+  await kept.runHibernator(['--apply'], kept.io);
+  await mkdir(join(kept.io.proc, '900/task/900'), { recursive: true, mode: 0o700 });
+  await writeFile(join(kept.io.proc, '900/stat'), `900 (bash) S ${Array(18).fill('0').join(' ')} 124 0\n`);
+  await symlink(kept.folder, join(kept.io.proc, '900/cwd'));
+  await writeFile(join(kept.io.proc, '900/cmdline'), 'bash\0');
+  await writeFile(join(kept.io.proc, '900/environ'), `HOME=${kept.home}\0`);
+  await writeFile(join(kept.io.proc, '900/task/900/children'), '');
+  Object.assign(kept.term, { state: 'live', pid: 900, keep: true, reason: 'signaled', status: null,
+    foreground: { pid: 900, name: 'bash', argv: ['bash'], cwd: kept.folder } });
+  assert.equal((await kept.runHibernator(['list'], kept.io)).length, 1, 'verified retained plain shell with null status is not a replacement');
+  kept.io.hc = async args => args[0] === 'ls' ? { terminals: [kept.term, { address: 't8', state: 'live', cwd: kept.folder,
+    foreground: { pid: 901, argv: ['codex', 'resume', 'other'], cwd: kept.folder }, labels: { 'herdr.space': 'space1', 'herdr.tab': 'Grader' } }] } :
+    args[0] === 'read' ? cleanRead : kept.term;
+  assert.equal((await kept.runHibernator(['list'], kept.io)).length, 1, 'live agent of another role sharing cwd is not an exact replacement');
+});
+
+
+test('hibernator regression F: owner launcher shares worker configuration and absolute roles path is honored', async t => {
+  const launcher = await readFile(new URL('../ops/local/df-hibernator.sh.in', import.meta.url), 'utf8');
+  for (const text of ["export DF_HUB_HOME='@HUB_HOME@'", "export HC='@HC@'", "export DF_HIBERNATOR_WORKER_ID='@WORKER_MACHINE_ID@'", "exec '@NODE@' '@REPO@/ops/local/df-hibernator.mjs' \"$@\""]) {
+    assert.ok(launcher.includes(text), `launcher missing ${text}`);
+  }
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  const custom = join(fixture.home, 'custom-roles.json');
+  await writeFile(custom, await readFile(join(fixture.io.configHome, 'darkfactory/roles.json'), 'utf8'));
+  await rm(join(fixture.io.configHome, 'darkfactory/roles.json'));
+  fixture.io.env = { DF_HERDR_ROLES_PATH: custom, DF_HUB_HOME: fixture.home };
+  assert.equal((await fixture.runHibernator([], fixture.io)).eligible, 1);
+  fixture.io.env = { DF_HERDR_ROLES_PATH: 'relative-roles.json', DF_HUB_HOME: fixture.home };
+  await assert.rejects(fixture.runHibernator([], fixture.io), /invalid_roles_path/);
+});
+
+test('hibernator regression F: worker identity is checked before any HC access on apply', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  fixture.io.worker = false;
+  let hcCalls = 0;
+  const baseHc = fixture.io.hc;
+  fixture.io.hc = async args => { hcCalls++; return baseHc(args); };
+  await assert.rejects(fixture.runHibernator(['--apply'], fixture.io), /hibernator_not_worker/);
+  assert.equal(hcCalls, 0);
+});
+
+test('hibernator regression: fresh blocked hc get, invalid receipt tab, FD conversation switch, and foreign spaces veto', async t => {
+  const blocked = await hibernatorRegressionFixture(t, 'codex');
+  const baseHc = blocked.io.hc;
+  let signals = 0;
+  blocked.io.signal = async () => { signals++; };
+  blocked.io.hc = async args => args[0] === 'get'
+    ? { ...structuredClone(blocked.term), status: { state: 'blocked' } }
+    : baseHc(args);
+  await blocked.runHibernator(['--apply'], blocked.io);
+  assert.equal(signals, 0, 'distinct blocked hc get result vetoes after idle ls');
+
+  const badTab = await hibernatorRegressionFixture(t, 'codex');
+  const docsPath = join(badTab.stateHome, 'herdr-core/default/docs.json');
+  const docs = JSON.parse(await readFile(docsPath, 'utf8'));
+  docs['herdr-app'].value.spaces[0].tabs[0].id = 'x'.repeat(81);
+  await writeFile(docsPath, JSON.stringify(docs));
+  signals = 0;
+  badTab.io.signal = async () => { signals++; };
+  await assert.rejects(badTab.runHibernator(['--apply'], badTab.io), /hibernator_ledger_corrupt/);
+  assert.equal(signals, 0, 'invalid persisted receipt shape prevents signal');
+
+  const switched = await hibernatorRegressionFixture(t, 'agy');
+  const otherId = '11111111-1111-4111-8111-111111111111';
+  await symlink(join(switched.home, '.gemini/antigravity-cli/conversations', `${otherId}.db`), join(switched.io.proc, '712/fd/3'));
+  assert.equal((await switched.runHibernator([], switched.io)).eligible, 0, 'explicit argv cannot override a different open conversation');
+  await symlink(switched.artifact, join(switched.io.proc, '712/fd/4'));
+  assert.equal((await switched.runHibernator([], switched.io)).eligible, 0, 'multiple open conversation artifacts are ambiguous');
+
+  const foreign = await hibernatorRegressionFixture(t, 'codex');
+  const foreignDocs = JSON.parse(await readFile(join(foreign.stateHome, 'herdr-core/default/docs.json'), 'utf8'));
+  foreignDocs['herdr-app'].value.spaces[0].machine = 'cloud-hub';
+  await writeFile(join(foreign.stateHome, 'herdr-core/default/docs.json'), JSON.stringify(foreignDocs));
+  assert.equal((await foreign.runHibernator([], foreign.io)).eligible, 0, 'foreign machine spaces are not re-tagged as worker-local');
+});
+
+test('hibernator regression: AGY permission posture is persisted exactly and impostor schema is denied', async t => {
+  for (const [flag, expected] of [[true, true], [false, false]]) {
+    const fixture = await hibernatorRegressionFixture(t, 'agy');
+    const argv = ['agy', '--resume', sessionId, ...(flag ? ['--dangerously-skip-permissions'] : [])];
+    fixture.term.argv = argv;
+    fixture.term.foreground.argv = argv;
+    await writeFile(join(fixture.io.proc, '712/cmdline'), argv.join('\0') + '\0');
+    await fixture.runHibernator(['--apply'], fixture.io);
+    const [entry] = await fixture.runHibernator(['list'], fixture.io);
+    const claim = await fixture.runHibernator(['claim', entry.spaceId, entry.roleId, entry.ticket, fixture.folder], fixture.io);
+    assert.equal(claim.agySkipPermissions, expected);
+  }
+  const impostor = await hibernatorRegressionFixture(t, 'agy');
+  await rm(impostor.artifact);
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(impostor.artifact);
+  db.exec('CREATE TABLE steps (step_payload TEXT); CREATE VIEW trajectory_meta AS SELECT step_payload AS trajectory_id, step_payload AS cascade_id FROM steps;');
+  db.prepare('INSERT INTO steps (step_payload) VALUES (?)').run(sessionId);
+  db.close();
+  assert.equal((await impostor.runHibernator([], impostor.io)).eligible, 0, 'virtual AGY impostor tables are denied');
+});
+
+test('hibernator regression: finished duplicate handling and absent-tab replacement bindings are exact', async t => {
+  const finished = await hibernatorRegressionFixture(t, 'codex');
+  await finished.runHibernator(['--apply'], finished.io);
+  const docsPath = join(finished.stateHome, 'herdr-core/default/docs.json');
+  const docs = JSON.parse(await readFile(docsPath, 'utf8'));
+  docs['herdr-app'].value.spaces[0].tabs[0].status = 'finished';
+  await writeFile(docsPath, JSON.stringify(docs));
+  assert.equal((await finished.runHibernator(['list'], finished.io)).length, 1, 'own provably finished tab is not a foreign remount');
+
+  const absent = await hibernatorRegressionFixture(t, 'codex');
+  await absent.runHibernator(['--apply'], absent.io);
+  const absentDocs = JSON.parse(await readFile(join(absent.stateHome, 'herdr-core/default/docs.json'), 'utf8'));
+  absentDocs['herdr-app'].value.spaces[0].tabs = [{ id: 'newtab', name: 'Tracker', root: { content: { terminal: 't8' } } }];
+  await writeFile(join(absent.stateHome, 'herdr-core/default/docs.json'), JSON.stringify(absentDocs));
+  const replacement = { address: 't8', state: 'live', cwd: absent.folder, foreground: { pid: 901, argv: ['codex', 'resume', 'new'], cwd: absent.folder },
+    labels: { 'herdr.space': 'space1', 'herdr.tab': 'Tracker' } };
+  absent.io.hc = async args => args[0] === 'ls' ? { terminals: [absent.term, replacement] } : args[0] === 'read' ? cleanRead : absent.term;
+  assert.deepEqual(await absent.runHibernator(['list'], absent.io), [], 'new exact-role replacement blocks an absent old tab receipt');
+
+  const multi = await hibernatorRegressionFixture(t, 'codex');
+  const multiDocsPath = join(multi.stateHome, 'herdr-core/default/docs.json');
+  const multiDocs = JSON.parse(await readFile(multiDocsPath, 'utf8'));
+  multiDocs['herdr-app'].value.spaces[0].tabs = [
+    { id: 'oldtab', name: 'Tracker', root: { content: { terminal: 't7' } } },
+    { id: 'tab1', name: 'Tracker', root: { content: { terminal: 't8' } } },
+  ];
+  await writeFile(multiDocsPath, JSON.stringify(multiDocs));
+  multi.term.address = 't8';
+  const oldFinished = { ...structuredClone(idleTerm), address: 't7', state: 'finished', created_ms: multi.term.created_ms };
+  multi.io.hc = async args => args[0] === 'read' ? cleanRead : args[0] === 'ls' ? { terminals: [oldFinished, multi.term] } : multi.term;
+  assert.equal((await multi.runHibernator([], multi.io)).eligible, 1, 'only a uniquely finished bound duplicate tab is dropped');
+});
+
+test('hibernator regression: missing artifact store is uncertainty, not expiry', async t => {
+  const fixture = await hibernatorRegressionFixture(t, 'codex');
+  await fixture.runHibernator(['--apply'], fixture.io);
+  const [entry] = await fixture.runHibernator(['list'], fixture.io);
+  await rm(join(fixture.home, '.codex'), { recursive: true, force: true });
+  await assert.rejects(fixture.runHibernator(['claim', entry.spaceId, entry.roleId, entry.ticket, fixture.folder], fixture.io), /session_artifact_unreadable/);
 });
