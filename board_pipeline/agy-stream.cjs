@@ -7,7 +7,21 @@ const { join } = require('node:path');
 const { isDeepStrictEqual, promisify } = require('node:util');
 const { checkSnapshotTool, isSnapshotTool } = require('./agy-tools.cjs');
 const { createStreamLoopGuard } = require('./loop-detector.cjs');
-const MODEL = 'gemini-4-neon';
+const APPROVED_AGY_CRITICS = Object.freeze(
+  ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
+    'claude-sonnet-5.5', 'claude-opus-5.5'].flatMap(model => ['medium', 'high'].map(reasoningLevel =>
+      Object.freeze({ provider: model.startsWith('claude-') ? 'agy' : 'google', model, reasoningLevel }))));
+const NEON_CRITIC = APPROVED_AGY_CRITICS[0];
+function approvedCritic(spec) {
+  return APPROVED_AGY_CRITICS.find(pin => pin.provider === spec?.provider &&
+    pin.model === spec.model && pin.reasoningLevel === spec.reasoningLevel);
+}
+function requestedCritic({ provider = NEON_CRITIC.provider, model = NEON_CRITIC.model, effort = NEON_CRITIC.reasoningLevel } = {}) {
+  const pin = approvedCritic({ provider, model, reasoningLevel: effort });
+  if (!pin) throw error('review_profile_not_approved');
+  return pin;
+}
+function cliModel(pin) { return pin === NEON_CRITIC ? pin.model : `${pin.model.replace('.', '-')}-${pin.reasoningLevel}`; }
 const MIN_AGY_VERSION = [1, 5, 14];
 const ATTESTED_AGY_VERSIONS = new Set(['1.5.14', '1.5.15', '1.5.16']);
 function isSupportedAgyVersion(raw) {
@@ -20,7 +34,6 @@ function isSupportedAgyVersion(raw) {
   }
   return true;
 }
-const EFFORT = 'medium';
 const LIMIT = 2 * 1024 * 1024;
 const STEP_FIELDS = new Set(['conversation_id', 'step_index', 'state', 'step_type',
   'text_delta', 'duration_seconds', 'usage', 'tool_name', 'tool_info']);
@@ -68,7 +81,8 @@ function trackSnapshotReads(cwd, enabled) {
   };
 }
 
-function monitorAgy(cwd, { snapshotTools = false, loopMode } = {}) {
+function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, effort } = {}) {
+  const pin = requestedCritic({ provider, model, effort });
   const reader = trackSnapshotReads(cwd, snapshotTools);
   // Микро-уровень защиты от зацикливания модели (V2-3, MIT-порт
   // loop-gate): rolling 32-словные n-граммы по content-каналу стрима.
@@ -96,7 +110,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode } = {}) {
         case 'init': {
           const { init } = event;
           if (conversation || typeof event.conversation_id !== 'string' || !event.conversation_id ||
-              init?.model !== MODEL || init.cwd !== cwd || init.permission_mode !== 'request-review' ||
+              init?.model !== cliModel(pin) || init.cwd !== cwd || init.permission_mode !== 'request-review' ||
               !Array.isArray(init.tools) || !init.tools.every(tool => typeof tool === 'string') ||
               Object.keys(init).some(key => !INIT_FIELDS.has(key))) {
             throw error('agy_init_unattested');
@@ -145,7 +159,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode } = {}) {
     },
     finish() {
       if (!result) throw error('agy_incomplete_turn');
-      return { text: result, ...reader.finish(), actual: { provider: 'google', model: MODEL, reasoningLevel: EFFORT },
+      return { text: result, ...reader.finish(), actual: pin,
         evidence: { model: 'agy_stream_init', effort: 'agy_cli_request' }, usage,
         loopGuard: loopGuard.finish() };
     },
@@ -159,8 +173,9 @@ function parseAgyStream(stream, cwd, options) {
   return monitor.finish();
 }
 
-async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, kill = () => child.kill('SIGKILL') }) {
-  const monitor = monitorAgy(cwd, { snapshotTools });
+async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort,
+  kill = () => child.kill('SIGKILL') }) {
+  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort });
   let pending = '';
   let bytes = 0;
   let initialized = false;
@@ -227,14 +242,16 @@ async function deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, pub
   child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
 }
 
-async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, beforeEffect, boundary, publishSnapshot }) {
+async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, beforeEffect, boundary, publishSnapshot,
+  provider, model, effort }) {
+  const pin = requestedCritic({ provider, model, effort });
   let version;
   try {
     version = await promisify(execFile)(binary, ['--version'], { cwd, env, timeout: 5000, maxBuffer: 4096 });
   } catch { throw error('agy_version_unattested'); }
   if (!isSupportedAgyVersion(version.stdout)) throw error('agy_version_unattested');
   await beforeEffect?.();
-  const args = ['--print', '', '--model', MODEL, '--effort', EFFORT,
+  const args = ['--print', '', '--model', cliModel(pin), '--effort', pin.reasoningLevel,
     '--mode', 'plan', '--disable-slash-commands', '--settings', settings(cwd, Boolean(boundary)),
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '180s'];
   const command = boundary ? '/usr/bin/python3' : binary;
@@ -255,6 +272,7 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, befo
   child.stdin.on('error', kill);
   try {
     const observed = await superviseAgy(child, settled, { cwd, kill, snapshotTools: Boolean(boundary),
+      provider: pin.provider, model: pin.model, effort: pin.reasoningLevel,
       emit: line => { stdout += line; },
       onInit: () => deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) });
     if (boundary) await guardedReads(boundary, observed.reads);
@@ -267,4 +285,5 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, befo
   }
 }
 
-module.exports = { parseAgyStream, runAgy, superviseAgy, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion };
+module.exports = { parseAgyStream, runAgy, superviseAgy, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
+  APPROVED_AGY_CRITICS, NEON_CRITIC, approvedCritic, requestedCritic };

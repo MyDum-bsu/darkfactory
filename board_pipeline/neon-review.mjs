@@ -12,7 +12,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { unpackExact } from './runtime.mjs';
 import { assertCrossFamily, hasValidFinding, parseReviewVerdict, ReviewDenied, runInReadOnlySandbox,
   snapshotDigest, worktreeFingerprint } from './review-runner.mjs';
-import { applySeverityGating, isNeonReview, NEON_CRITIC, NEON_ISOLATION,
+import { applySeverityGating, isAgyReview, NEON_ISOLATION,
   normalizeSeverity, SEVERITY_RUBRIC } from './review-policy.mjs';
 import { hostAgyTransport } from './agy-transport.mjs';
 import { stageVisualCaptures } from './visual-captures.mjs';
@@ -233,7 +233,8 @@ async function runTerminalWatchdog(path) {
       send(socket, { op });
       if (await receive(lines) !== 'ok') throw new Error('critic authorization refused');
     };
-    console.log('Gemini 4 Neon: starting isolated read-only review');
+    const pin = agyStream.requestedCritic(options);
+    console.log(`Agy ${pin.model}: starting isolated read-only review`);
     const result = await agyStream.runAgy({ ...options, beforeEffect: () => call('check'),
       sealBootstrap: () => call('seal'), publishSnapshot: async () => {
         await call('publish');
@@ -355,8 +356,11 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs = 480
   sandbox = runInReadOnlySandbox, transport = hostAgyTransport, capturesDir, beforeEffect, signal, herdr }) {
   if (!isAbsolute(journal ?? '')) throw new ReviewDenied('review_runner_misconfigured');
   return async (binding, profile) => {
-    if (!isNeonReview(profile?.review)) throw new ReviewDenied('review_profile_not_approved');
-    assertCrossFamily(binding.executor ?? profile.executor, NEON_CRITIC);
+    if (!isAgyReview(profile?.review)) throw new ReviewDenied('review_profile_not_approved');
+    const { provider, model, reasoningLevel } = profile.review;
+    const pin = { provider, model, reasoningLevel };
+    const modelOptions = { provider, model, effort: reasoningLevel };
+    assertCrossFamily(binding.executor ?? profile.executor, pin);
     if (!SHA.test(binding.candidate_sha ?? '') || !SHA.test(binding.base_sha ?? '')) {
       throw new ReviewDenied('review_requires_full_sha');
     }
@@ -374,7 +378,7 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs = 480
       let live;
       try {
         const request = { prompt: body, snapshot: snapshot.view, publishSnapshot: snapshot.publish,
-          timeoutMs, beforeEffect, signal };
+          timeoutMs, beforeEffect, signal, ...modelOptions };
         live = scope ? await visibleTransport(scope, scratch, transport, request) : await transport(request);
       } finally {
         await snapshot.verify();
@@ -387,8 +391,8 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs = 480
         throw new ReviewDenied(reason ?? 'agy_transport_failed');
       }
       if (!snapshot.published() || live.cwd !== snapshot.view) throw new ReviewDenied('agy_init_unattested');
-      const observed = agyStream.parseAgyStream(live.stdout, snapshot.view, { snapshotTools: true });
-      if (!isDeepStrictEqual(observed.actual, NEON_CRITIC)) throw new ReviewDenied('review_model_mismatch');
+      const observed = agyStream.parseAgyStream(live.stdout, snapshot.view, { snapshotTools: true, ...modelOptions });
+      if (!isDeepStrictEqual(observed.actual, pin)) throw new ReviewDenied('review_model_mismatch');
       if (scope) signal?.throwIfAborted();
       // parseAgyStream has already bound every event to this init conversation.
       const terminalEvidence = scope ? { criticTerminal: live.criticTerminal,

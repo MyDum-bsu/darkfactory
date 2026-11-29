@@ -41,8 +41,14 @@ test('subscription quota guard: inclusive Gemini floor, strict Claude reserve, n
     assert.deepEqual(snap, before);
   }
   assert.ok(!steward.evaluateQuotaGuard(quotaSnapshot(7, 5), { gemini7dFloorPct: 6 }).recommendedCritic);
+  assert.equal(steward.evaluateQuotaGuard(quotaSnapshot(7, 11), { claude7dMinPct: 11 }).recommendedCritic.provider, 'zcode');
+  const duplicated = quotaSnapshot(1, 55);
+  duplicated.quotas.providers.push(structuredClone(duplicated.quotas.providers[1]));
+  const nonOk = structuredClone(quotaSnapshot(1, 55));
+  nonOk.quotas.providers[1].status = 'error';
   for (const snap of [undefined, null, {}, quotaSnapshot(null, 55), quotaSnapshot(1, '15'),
-    quotaSnapshot(-1, 85), quotaSnapshot(1, 101), { ...quotaSnapshot(1, 55), stale: true }]) {
+    quotaSnapshot(-1, 85), quotaSnapshot(1, 101), { ...quotaSnapshot(1, 55), stale: true },
+    duplicated, nonOk]) {
     assert.ok(!steward.evaluateQuotaGuard(snap).recommendedCritic);
   }
 });
@@ -62,6 +68,19 @@ test('subscription quota guard: steward reads fresh cache only and never rewrite
   assert.equal(await readFile(telemetryPath, 'utf8'), text);
   await utimes(telemetryPath, (now - DAY_MS) / 1000, (now - DAY_MS) / 1000);
   assert.ok(!(await tick()).quotaGuard.recommendedCritic);
+  // A fresh file carrying an old nested antigravity timestamp is stale input.
+  const aged = quotaSnapshot(5, 60);
+  aged.quotas.providers[1].ts = now - DAY_MS;
+  await writeFile(telemetryPath, JSON.stringify({ ...aged, ts: now }));
+  await utimes(telemetryPath, now / 1000, now / 1000);
+  assert.ok(!(await tick()).quotaGuard.recommendedCritic);
+  // A stale *other* provider does not poison fresh antigravity data: only the
+  // timestamps of the snapshot, quotas and the antigravity provider count.
+  const mixed = quotaSnapshot(5, 60);
+  mixed.quotas.providers[0].ts = now - DAY_MS;
+  await writeFile(telemetryPath, JSON.stringify({ ...mixed, ts: now }));
+  await utimes(telemetryPath, now / 1000, now / 1000);
+  assert.equal((await tick()).quotaGuard?.recommendedCritic?.model, 'claude-sonnet-5.5');
 });
 
 const sandbox = async label => mkdtemp(join(tmpdir(), `rsteward-${label}-`));

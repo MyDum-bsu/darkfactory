@@ -1,5 +1,15 @@
+import agyStream from './agy-stream.cjs';
+
 export const NEON_ISOLATION = 'docker-ro-pack+host-agy-rotools-v2';
-export const NEON_CRITIC = Object.freeze({ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' });
+// The pinned Agy critics live in agy-stream.cjs (shared with the watchdog);
+// NEON_CRITIC is the first pin, the legacy Neon medium.
+export const NEON_CRITIC = agyStream.NEON_CRITIC;
+export const APPROVED_AGY_CRITICS = agyStream.APPROVED_AGY_CRITICS;
+export function isAgyReview(review) {
+  return Boolean(agyStream.approvedCritic(review));
+}
+// Legacy acceptance and setup gates use this name to select the attested host transport.
+export const isNeonReview = isAgyReview;
 export const SOL_ARBITER = Object.freeze({ provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
 
 // Anthropic-арбитр Neon-маршрутов (Board #11994): допускает first-class
@@ -50,8 +60,14 @@ export function isLegacyPiReview(review) {
   return review?.provider === 'openai' && review.reasoningLevel === 'medium' && LEGACY_PI_MODELS.has(review.model);
 }
 
-export function isNeonReview(review) {
-  return Object.entries(NEON_CRITIC).every(([key, value]) => review?.[key] === value);
+// Pinned subscription Pi critics: exact provider/model pairs at medium|high,
+// run by the isolated Pi runner over a dedicated scratch subscription config.
+export const ZCODE_PI_CRITIC = Object.freeze({ provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' });
+export const DEEPSEEK_PI_CRITIC = Object.freeze({ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high' });
+export function isSubscriptionPiReview(review) {
+  return ['medium', 'high'].includes(review?.reasoningLevel) &&
+    ((review.provider === ZCODE_PI_CRITIC.provider && review.model === ZCODE_PI_CRITIC.model) ||
+     (review.provider === DEEPSEEK_PI_CRITIC.provider && review.model === DEEPSEEK_PI_CRITIC.model));
 }
 
 export function isSolArbiter(arbiter) {
@@ -69,7 +85,9 @@ export function isOpusArbiter(arbiter) {
 // только разрешение формы; независимость триады из трёх различных известных
 // семейств по-прежнему доказывается assertTriadIndependent отдельно.
 export function isNeonArbiter(arbiter) {
-  return isSolArbiter(arbiter) || isOpusArbiter(arbiter);
+  return isSolArbiter(arbiter) || isOpusArbiter(arbiter) ||
+    (arbiter?.provider === NEON_CRITIC.provider && arbiter.model === NEON_CRITIC.model &&
+      arbiter.reasoningLevel === NEON_CRITIC.reasoningLevel);
 }
 
 export function isReviewSkillList(skills) {
@@ -202,15 +220,22 @@ export function buildReviewInstruction({ binding, card = binding, diffLine, subj
   round = 1, priorBlockingFindings = [] } = {}) {
   const block = reviewOwnerBlock(card, prompt);
   if (block && !prompt?.includes(block)) prompt = [prompt, block].filter(Boolean).join('\n\n');
+  const verdictFormat = [
+    'Return exactly one JSON verdict. Use PASS, REWORK or ESCALATE for verdict; list findings with file, line, input, expected, actual, freq, harm and severity.',
+    ...(binding.subject_digest != null ? ['Copy subject_digest verbatim as a top-level string, not inside checked_invariants.'] : []),
+    '```json',
+    JSON.stringify({ verdict: 'PASS', summary: '...', findings: [], checked_invariants: ['...'],
+      ...(binding.subject_digest != null && { subject_digest: binding.subject_digest }) }),
+    '```',
+    ...(binding.subject_digest == null ? ['For an unbound review, a final line REVIEW_OK or REVIEW_BLOCKED is also accepted.'] : []),
+  ];
   if (!Number.isSafeInteger(round) || round <= 1) {
     return [
       `Independent, read-only review for Board #${binding.task_id} at ${binding.candidate_sha}.`,
       `The candidate tree is mounted read-only at /candidate, ${diffLine}.`,
       'Review against the spec below. You have read-only tools only;',
       'do not attempt to write.',
-      'Finish with exactly one verdict: a JSON code block {"verdict":"PASS"|"REWORK"|"ESCALATE",',
-      '"summary":"...","findings":[{"file","line","input","expected","actual","freq","harm","severity"}],',
-      '"checked_invariants":["..."]}, or a final line REVIEW_OK or REVIEW_BLOCKED.',
+      ...verdictFormat,
       'A REWORK verdict is rejected unless "findings" contains at least one object',
       'with non-empty "file", "expected" and "actual" (or an explicit "excerpt" string).',
       'Return REVIEW_BLOCKED only for real bugs, broken contracts or tests, or a violation',
@@ -239,9 +264,7 @@ export function buildReviewInstruction({ binding, card = binding, diffLine, subj
     'Blocking findings from the previous round:',
     prior,
     SEVERITY_RUBRIC,
-    'Finish with exactly one verdict: a JSON code block {"verdict":"PASS"|"REWORK"|"ESCALATE",',
-    '"summary":"...","findings":[{"file","line","input","expected","actual","freq","harm","severity"}],',
-    '"checked_invariants":["..."]}, or a final line REVIEW_OK or REVIEW_BLOCKED.',
+    ...verdictFormat,
     'A REWORK verdict is rejected unless "findings" contains at least one object',
     'with non-empty "file", "expected" and "actual" (or an explicit "excerpt" string).',
     subjectLine,

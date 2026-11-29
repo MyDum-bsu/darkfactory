@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { compileDarkfactoryConfig } from './config-compiler.mjs';
 import { deduplicateFindings, isolatedReviewPanelRunner, planReviewPanel } from './review-panel.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER } from './review-policy.mjs';
+import { isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER } from './review-policy.mjs';
 import { DEFAULT_ARBITER, PRIMARY_WORKER } from './worker-selector.mjs';
-import { executorFamily, l2CriticRunners } from './review-runner.mjs';
+import { executorFamily, isolatedPiReviewRunner, l2CriticRunners } from './review-runner.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 
 const roles = { executor: 'acp-devin/swe-2-high', arbiter: SOL_ARBITER };
@@ -22,7 +22,7 @@ const soft = { ...bug, severity: 'P2', file: 'doc.md' };
 const vote = (review, status = 'PASS', findings = []) => ({ status, findings,
   verdict: { PASS: 'REVIEW_OK', REWORK: 'REVIEW_BLOCKED', ESCALATE: 'REVIEW_ESCALATE' }[status],
   actual: review, task: binding.task_id, sha: binding.candidate_sha, subject_digest, tree_sha: 'c'.repeat(40),
-  isolation: review.model === NEON_CRITIC.model ? NEON_ISOLATION : 'docker-ro-v1', checkpoint: '1'.repeat(32),
+  isolation: isAgyReview(review) ? NEON_ISOLATION : 'docker-ro-v1', checkpoint: '1'.repeat(32),
   transcript_file: 'reader.ndjson', transcript_sha256: '1'.repeat(64) });
 
 test('policy: single, panel widths, and dynamic over both exact diff size and blast radius', () => {
@@ -81,6 +81,19 @@ test('the deepseek secondary seat plans with high reasoning to match its enrolle
   assert.equal(deepseek.reasoningLevel, 'high');
 });
 
+test('Fusion/openai with Neon primary and Opus arbiter in width 3 gets exactly DeepSeek and ZCode secondaries', () => {
+  const model = 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
+  for (const executor of [{ provider: 'acp-devin', model }, `acp-devin/${model}`]) {
+    const seats = planReviewPanel({ executor, primary: NEON_CRITIC, arbiter: OPUS_ARBITER,
+      policy: { mode: 'panel', size: 3 } });
+    assert.deepEqual(seats, [
+      NEON_CRITIC,
+      { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high' },
+      { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' },
+    ]);
+  }
+});
+
 test('compiler binds reviewPanel to the trusted profile and rejects unknown switches', () => {
   const compile = reviewPanel => compileDarkfactoryConfig({ baseDir: '/slot', configObject: {
     project: { id: 'proj_x', repoId: 'sample', branch: 'feature' }, topology: { worktree: 'wt', base: 'HEAD', handoffDir: 'in' },
@@ -102,6 +115,10 @@ test('all roles must be known and independent before any reader is created', asy
     [{ executor: 'x/y' }, {}, /unknown_family/], [{}, { arbiter: NEON_CRITIC }, /not_independent/],
     [{ executor: OPUS_ARBITER }, {}, /not_independent/], [{}, { arbiter: null }, /triad_missing/],
     [{ candidate_sha: 'HEAD' }, {}, /full_sha/], [{ subject_digest: null }, {}, /subject_missing/],
+    // An unapproved primary is denied before any reader effect.
+    [{}, { review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'high' } }, /profile_not_approved/],
+    [{}, { review: { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'low' } }, /profile_not_approved/],
+    [{}, { review: { provider: 'deepseek', model: 'deepseek-v4.1-flash', reasoningLevel: 'medium' } }, /profile_not_approved/],
   ]) await assert.rejects(run({ ...binding, ...change }, { ...panel, ...profile }), error);
   // The next candidate would be a duplicate; never silently shrink to two.
   assert.throws(() => planReviewPanel({ executor: 'opencode-go/deepseek-v4.1-flash',
@@ -162,7 +179,8 @@ test('a secondary P0 cancels even a stuck primary without impersonating it', asy
   }, makePi: () => async (_, { review }) => vote(review, 'REWORK', [{ ...bug, severity: 'P0' }]) });
   const r = await run(binding, panel);
   assert.equal(r.verdict, 'REVIEW_BLOCKED');
-  assert.deepEqual(r.actual, SOL_ARBITER);
+  // The genuine secondary receipt is the subscription DeepSeek high, not Sol.
+  assert.deepEqual(r.actual, { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high' });
   assert.equal(r.panel.reviews.length, 1);
 });
 
@@ -197,7 +215,7 @@ test('arbiter decisions are subject-bound; no acceptance of harm 10, escalations
 
 // Exercise the actual controller runner seam, Git snapshots, model/subject
 // attestation, sidecar file and arbiter parser. Only sandbox/transport I/O is fake.
-test('bound dynamic route: exact large diff launches Neon and Pi; Sol judges their P1 conflict', async t => {
+test('bound dynamic route: exact large diff launches Neon and Opus over the subscription transport; Sol judges their P1 conflict', async t => {
   const { repo, journal, binding: base } = await neonFixture(t);
   const body = 'export const n = 1;\n' + '// more\n'.repeat(300);
   const candidate_sha = await commitFile(repo, body);
@@ -207,6 +225,7 @@ test('bound dynamic route: exact large diff launches Neon and Pi; Sol judges the
   await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ agy: { type: 'fixture' }, openai: { type: 'fixture' } }));
   const voteJson = { verdict: 'PASS', summary: 'reviewed', findings: [soft], checked_invariants: ['sum'], subject_digest };
   const sessions = [];
+  const agyCalls = [];
   const options = { journal, piRoot, sandbox: async ({ argv, snapshot }) => {
     if (argv[0] === 'node') {
       assert.equal(await readFile(join(snapshot, 'sum.js'), 'utf8'), body);
@@ -214,28 +233,38 @@ test('bound dynamic route: exact large diff launches Neon and Pi; Sol judges the
     }
     const model = argv[argv.indexOf('--model') + 1];
     sessions.push(model);
-    const judge = model === SOL_ARBITER.model;
-    if (!judge) {
-      assert.equal(model, OPUS_ARBITER.model);
-      assert.notEqual(snapshot, repo);
-      assert.equal(await readFile(join(snapshot, 'sum.js'), 'utf8'), body);
-    } else {
-      assert.match(argv.at(-1), /panel_p1_conflict/);
-      assert.ok(argv.at(-1).includes(candidate_sha));
-    }
-    const response = judge ? { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest }
-      : { ...voteJson, verdict: 'REWORK', findings: [bug, { ...soft, severity: 'nit' }] };
+    // Only the Sol arbiter enters the Pi sandbox: both panel readers are Agy
+    // pins and use the subscription transport instead.
+    assert.equal(model, SOL_ARBITER.model);
+    assert.match(argv.at(-1), /panel_p1_conflict/);
+    assert.ok(argv.at(-1).includes(candidate_sha));
+    const response = { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest };
     return { code: 0, stdout: [JSON.stringify({ type: 'message_end', message: { role: 'assistant',
       model, provider: argv[argv.indexOf('--provider') + 1], thinkingLevel: 'medium', stopReason: 'stop',
       content: [{ type: 'text', text: JSON.stringify(response) }] } }), '{"type":"agent_settled","aborted":false}'].join('\n') };
-  }, transport: async ({ snapshot, publishSnapshot }) => {
+  }, transport: async ({ snapshot, publishSnapshot, provider, model, effort }) => {
     await publishSnapshot();
     assert.equal(await readFile(join(snapshot, 'candidate/sum.js'), 'utf8'), body);
-    return { code: 0, cwd: snapshot, stdout: agyStreamFixture(voteJson, { cwd: snapshot, reads: ['diff.patch'] }) };
+    // Both Agy pins are pinned medium; provider and model differ per seat.
+    assert.equal(effort, 'medium');
+    agyCalls.push({ provider, model });
+    const isOpus = provider === OPUS_ARBITER.provider;
+    assert.ok(isOpus ? model === OPUS_ARBITER.model : provider === NEON_CRITIC.provider && model === NEON_CRITIC.model);
+    // init.model attests the pin's CLI form: legacy Neon medium keeps the exact
+    // bare id, Opus medium uses the dashed effort form.
+    const initModel = isOpus ? 'claude-opus-5-5-medium' : NEON_CRITIC.model;
+    const response = isOpus ? { ...voteJson, verdict: 'REWORK', findings: [bug, { ...soft, severity: 'nit' }] }
+      : voteJson;
+    return { code: 0, cwd: snapshot, stdout: agyStreamFixture(response,
+      { cwd: snapshot, model: initModel, reads: ['diff.patch'] }) };
   } };
   const { review } = l2CriticRunners({ makeRunner: isolatedNeonReviewRunner, options });
   const receipt = await review(bound, { review: NEON_CRITIC, arbiter: SOL_ARBITER });
-  assert.deepEqual(sessions, [OPUS_ARBITER.model, SOL_ARBITER.model]);
+  // Seats run in parallel: call order is open, the exact set is not.
+  assert.equal(agyCalls.length, 2);
+  assert.deepEqual(new Set(agyCalls.map(call => `${call.provider}/${call.model}`)),
+    new Set([`${NEON_CRITIC.provider}/${NEON_CRITIC.model}`, `${OPUS_ARBITER.provider}/${OPUS_ARBITER.model}`]));
+  assert.deepEqual(sessions, [SOL_ARBITER.model]);
   assert.equal(receipt.panel.arbitration.decision, 'accept_with_notes');
   assert.equal(receipt.status, 'PASS');
   assert.deepEqual(receipt.findings, []);
@@ -252,4 +281,26 @@ test('bound dynamic route: exact large diff launches Neon and Pi; Sol judges the
   assert.equal(single.status, 'PASS');
   assert.equal(single.panel.reviews.length, 1);
   assert.deepEqual(sessions, []);
+});
+
+test('subscription Pi primaries use only their plan endpoint and credential', async (t) => {
+  const { repo, journal, binding: base } = await neonFixture(t);
+  const candidate_sha = await commitFile(repo, 'export const sum = (a,b) => a+b;\n');
+  const piRoot = join(journal, 'pi'); await mkdir(piRoot);
+  for (const [provider, model, reasoningLevel, endpoint] of [
+    ['zcode', 'glm-5.3-flash', 'medium', 'https://api.z.ai/api/coding/paas/v4'],
+    ['opencode-go', 'deepseek-v4.1-flash', 'high', 'https://opencode.ai/inference/go/openai/v1']]) {
+    const pin = { provider, model, reasoningLevel };
+    await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ [provider]: { type: 'api_key', key: 'synthetic-plan-token', baseUrl: 'https://untrusted.invalid', secondaryToken: 'omit' }, other: { type: 'api_key', key: 'omit' } }));
+    await writeFile(join(piRoot, 'models.json'), JSON.stringify({ providers: { [provider]: { baseUrl: 'https://untrusted.invalid' } } }));
+    const run = isolatedPiReviewRunner({ journal, piRoot, sandbox: async ({ snapshot, argv, input, allow, mounts, env }) => {
+      assert.notEqual(snapshot, repo); assert.deepEqual(allow, [`${new URL(endpoint).hostname}:443`]); assert.equal(env.PI_ALLOW_CONNECT, allow[0]); assert.equal(env.PI_OFFLINE, '1');
+      const cfg = mounts.find(m => m.dst === '/pi-cfg'); const settings = JSON.parse(await readFile(join(cfg.src, 'models.json'), 'utf8'));
+      assert.equal(settings.providers[provider].baseUrl, endpoint); assert.deepEqual(JSON.parse(input), { [provider]: { type: 'api_key', key: 'synthetic-plan-token' } });
+      assert.equal(argv[argv.indexOf('--thinking') + 1], reasoningLevel); assert.equal(argv[argv.indexOf('--provider') + 1], provider); assert.equal(argv[argv.indexOf('--model') + 1], model);
+      const text = JSON.stringify({ verdict: 'PASS', summary: 'ok', subject_digest, findings: [], checked_invariants: ['sum'] });
+      return { code: 0, stdout: [JSON.stringify({ type: 'message_end', message: { role: 'assistant', model, provider, thinkingLevel: reasoningLevel, stopReason: 'stop', content: [{ type: 'text', text }] } }), '{"type":"agent_settled","aborted":false}'].join('\n') };
+    } });
+    const r = await run({ ...base, candidate_sha, subject_digest }, { review: pin }); assert.deepEqual(r.actual, pin); assert.equal(r.subject_digest, subject_digest); assert.equal(r.isolation, 'docker-ro-v1');
+  }
 });

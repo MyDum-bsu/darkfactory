@@ -20,7 +20,7 @@ import { assertRetrySubjectUnchanged, isolatedArbiterRunner, isolatedPiReviewRun
   l2CriticRunners, l2CriticSpec, l2FreshLeaseCheck, l2LaunchBoundary,
   l2ReviewRetryGuard, l2ReviewWithTransientRetry, runnerReviewSpec } from './review-runner.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { isNeonReview, reviewTasteBlock } from './review-policy.mjs';
+import { isAgyReview, reviewTasteBlock } from './review-policy.mjs';
 import { DEFAULT_MAX_CHARS as TASTE_CHARS, DEFAULT_PROFILE_RELPATH, parseOwnerTaste,
   parseProjectProfileBytes, projectTasteBlock } from './taste-profile.mjs';
 import { resolveWorkerSkills, WORKER_SKILL_BYTES } from './skill-picker.mjs';
@@ -800,7 +800,7 @@ async function execute() {
       diffContext: 'The review runner supplies the exact base-to-candidate diff and, for re-review rounds, the incremental previous-candidate-to-current diff as read-only evidence.',
       rules: [reviewRules, ownerTaste].filter(Boolean).join('\n\n'),
     });
-    const neon = isNeonReview(attemptCritic);
+    const agy = isAgyReview(attemptCritic);
     // Уже прошедшая writer-фаза учитывается в её бюджете по фактическому
     // времени: неизменный writerStartedAt, записанный контроллером при входе
     // писателя в working. Выводить старт из record.until минус аренда нельзя:
@@ -857,7 +857,7 @@ async function execute() {
       }
     };
     const { review, retry: retryReview } = l2CriticRunners({
-      makeRunner: neon ? isolatedNeonReviewRunner : isolatedPiReviewRunner,
+      makeRunner: agy ? isolatedNeonReviewRunner : isolatedPiReviewRunner,
       options: { journal: root, prompt: criticPrompt,
         // attemptSignals создаётся внутри try ниже; раннеры ленивы —
         // геттер читается в момент конструирования читателя.
@@ -1100,7 +1100,7 @@ async function execute() {
             }
           });
           lastReviewReceipt = receipt ?? null;
-          telemetry.recordUsage('critic', receipt?.usage, neon ? 'agy_stream' : 'pi_stream');
+          telemetry.recordUsage('critic', receipt?.usage, agy ? 'agy_stream' : 'pi_stream');
           return receipt;
         },
       } });

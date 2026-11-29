@@ -13,7 +13,8 @@ import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { unpackExact } from './runtime.mjs';
 import { withModelProxy } from './model-proxy.mjs';
-import { applySeverityGating, buildReviewInstruction } from './review-policy.mjs';
+import { applySeverityGating, APPROVED_AGY_CRITICS, buildReviewInstruction, isLegacyPiReview,
+  isSubscriptionPiReview } from './review-policy.mjs';
 import { sumUsages } from './telemetry.mjs';
 import { createStreamLoopGuard } from './loop-detector.mjs';
 
@@ -228,9 +229,17 @@ const MODEL_FAMILY = new Map([
   ['gpt-6.1-terra', 'openai'],
   ['gpt-5.6-sol', 'openai'],
   ['codex', 'openai'],
-  ['gemini-4-neon', 'google'],
-  ['claude-opus-5.5', 'anthropic'],
 ]);
+// Model aliases of the approved Agy pins stay inside the pin's own family:
+// canonical id, dashed base and the pin's effort form. Zhipu keeps the shared
+// canonical family 'glm', so no zcode id becomes independent of GLM.
+for (const { provider, model, reasoningLevel } of APPROVED_AGY_CRITICS) {
+  for (const base of [model, model.replace('.', '-')]) {
+    const family = provider === 'agy' ? 'anthropic' : 'google';
+    MODEL_FAMILY.set(base, family);
+    MODEL_FAMILY.set(`${base}-${reasoningLevel}`, family);
+  }
+}
 
 // Only these Devin Local combinations have a known lead AND sidekick. A
 // recognizable vendor prefix alone is not evidence of an enrolled model.
@@ -1051,6 +1060,27 @@ async function sandboxPiCredential(piRoot, provider, kind, beforeEffect) {
     ...(nonEmpty(auth.accountId) ? { accountId: auth.accountId } : {}) };
 }
 
+// Subscription Pi pins never inherit host models.json/settings.json overrides,
+// which can point at paid endpoints of the same host. The container receives
+// only a dedicated scratch models.json with the exact plan endpoint and API.
+const ZCODE_SUBSCRIPTION_URL = 'https://api.z.ai/api/coding/paas/v4';
+const OPENCODE_GO_SUBSCRIPTION_URL = 'https://opencode.ai/inference/go/openai/v1';
+const SUBSCRIPTION_MODELS_JSON = new Map([
+  ['zcode', { providers: { zcode: { baseUrl: ZCODE_SUBSCRIPTION_URL,
+    api: 'openai-completions', models: [{ id: 'glm-5.3-flash', reasoning: true }] } } }],
+  ['opencode-go', { providers: { 'opencode-go': { baseUrl: OPENCODE_GO_SUBSCRIPTION_URL,
+    modelOverrides: { 'deepseek-v4.1-flash': { baseUrl: OPENCODE_GO_SUBSCRIPTION_URL } } } } }],
+]);
+
+function subscriptionPiCredential(credential) {
+  if (credential?.type === 'oauth') return credential; // already minimized by sandboxPiCredential
+  const { type, key } = credential ?? {};
+  if (key !== undefined && (typeof key !== 'string' || !key.trim() || /^\s*!|\$|[\r\n\0]/.test(key))) {
+    throw new ReviewDenied('review_auth_invalid');
+  }
+  return type === 'api_key' ? { type, key } : {};
+}
+
 // Legacy Pi/Sol ReviewPort on the hardened snapshot; VS-2 uses the Neon adapter.
 export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
   prompt = '', image = REVIEW_IMAGE, timeoutMs = 480_000, sandbox = piSandbox, beforeEffect, signal }) {
@@ -1063,6 +1093,11 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
     // контейнера, а не model_proxy_allowlist_invalid внутри песочницы.
     const critic = runnerReviewSpec(profile?.review);
     if (critic === null || !nonEmpty(critic.model) || !nonEmpty(critic.reasoningLevel)) {
+      throw new ReviewDenied('review_profile_not_approved');
+    }
+    // Before any effect: this runner executes only legacy openai pins and the
+    // exact subscription zcode/opencode-go pairs; pinned Agy critics never enter.
+    if (!isLegacyPiReview(critic) && !isSubscriptionPiReview(critic)) {
       throw new ReviewDenied('review_profile_not_approved');
     }
     // Кросс-семейственный инвариант до запуска контейнера и модели.
@@ -1126,12 +1161,23 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
       // провайдера критика, едет stdin и уничтожается pi-guard после первого чтения.
       const cfgDir = join(scratch, 'pi-cfg');
       await mkdir(cfgDir, { mode: 0o700 });
-      const credential = await sandboxPiCredential(piRoot, critic.provider, 'review', beforeEffect);
+      const subscription = isSubscriptionPiReview(critic);
+      let credential = await sandboxPiCredential(piRoot, critic.provider, 'review', beforeEffect);
+      if (!subscription && credential?.type === 'api_key') {
+        // A legacy OpenAI critic is a ChatGPT subscription seat: a stored
+        // pay-as-you-go API key must never route it through paid credit.
+        throw new ReviewDenied('review_subscription_required');
+      }
+      if (subscription) credential = subscriptionPiCredential(credential);
       const authInput = JSON.stringify({ [critic.provider]: credential });
-      for (const file of PI_CONFIG_FILES) {
-        const src = join(piRoot, file);
-        if (await lstat(src).catch(() => null)) {
-          await writeFile(join(cfgDir, file), await sandboxedPiConfig(file, src));
+      if (subscription) {
+        await writeFile(join(cfgDir, 'models.json'), JSON.stringify(SUBSCRIPTION_MODELS_JSON.get(critic.provider)));
+      } else {
+        for (const file of PI_CONFIG_FILES) {
+          const src = join(piRoot, file);
+          if (await lstat(src).catch(() => null)) {
+            await writeFile(join(cfgDir, file), await sandboxedPiConfig(file, src));
+          }
         }
       }
       const mounts = [
@@ -1149,7 +1195,9 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
         const info = await lstat(src).catch(() => null);
         if (info) mounts.push({ src, dst: `/pi-ro/${component}` });
       }
-      const allow = PROVIDER_EGRESS.get(critic.provider) ?? [];
+      // Legacy OpenAI critics are subscription seats: only the ChatGPT host,
+      // never the pay-as-you-go API endpoint.
+      const allow = isLegacyPiReview(critic) ? ['chatgpt.com:443'] : PROVIDER_EGRESS.get(critic.provider);
       const env = { NODE_OPTIONS: '--require /tmp/pi-guard.cjs', PI_OFFLINE: '1',
         PI_ALLOW_CONNECT: allow.join(',') };
 
@@ -1322,6 +1370,7 @@ const PROVIDER_EGRESS = new Map([
   ['glm', ['open.bigmodel.cn:443']],
   ['cognition', ['api.cognition.ai:443']],
   ['opencode-go', ['opencode.ai:443']],
+  ['zcode', ['api.z.ai:443']],
   ['agy', ['daily-cloudcode-pa.googleapis.com:443']],
 ]);
 
@@ -1350,6 +1399,9 @@ export function runnerReviewSpec(spec) {
     model = model.slice(i + 1);
   }
   if (typeof provider !== 'string' || !PROVIDER_EGRESS.has(provider)) return null;
+  // Zcode runs only its exact subscription model; a nested acp-zcode-start
+  // never becomes a subscription or paid glm alias through this normalization.
+  if (provider === 'zcode' && model !== 'glm-5.3-flash') return null;
   return { ...spec, provider, model };
 }
 
@@ -1368,7 +1420,7 @@ export function l2RunnableSpec(spec) {
 export function l2CriticSpec(spec, { defaultReasoningLevel = 'medium' } = {}) {
   const critic = runnerReviewSpec(spec);
   if (critic === null) return null;
-  if (executorFamily(critic) === 'google') {
+  if (executorFamily(critic) === 'google' || critic.provider === 'agy') {
     return { reasoningLevel: defaultReasoningLevel, ...critic };
   }
   return critic;
@@ -1415,6 +1467,9 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
     if (arbiter === null || !nonEmpty(arbiter.model)) {
       throw new ReviewDenied('arbiter_profile_not_approved');
     }
+    // The zcode egress key authorizes subscription critics only; it must not
+    // widen arbiter eligibility through the shared normalization.
+    if (arbiter.provider === 'zcode') throw new ReviewDenied('arbiter_profile_not_approved');
     const scratch = await mkdtemp(join(tmpdir(), 'board-arbiter-'));
     try {
       // auth только одного провайдера арбитра — как у критика, через stdin в tmpfs.

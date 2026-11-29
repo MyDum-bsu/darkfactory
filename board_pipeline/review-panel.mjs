@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { analyzeBlastRadius, CORE_SENSITIVE_PATHS } from './blast-radius.mjs';
 import { unpackExact } from './runtime.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { applySeverityGating, deferReviewSidecar, isNeonReview, NEON_CRITIC, NEON_ISOLATION,
-  normalizeSeverity, OPUS_ARBITER, partitionFindingsBySeverity, reviewPanelPolicy, SOL_ARBITER } from './review-policy.mjs';
+import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, isAgyReview, isLegacyPiReview,
+  isSubscriptionPiReview, NEON_CRITIC, NEON_ISOLATION, normalizeSeverity, OPUS_ARBITER,
+  partitionFindingsBySeverity, reviewPanelPolicy, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, l2CriticSpec,
   ReviewDenied, reviewDiffStats } from './review-runner.mjs';
 import { canonicalJson } from './subject.mjs';
@@ -24,8 +25,9 @@ function sensitivePath(path) {
   const words = path.replace(/([a-z\d])([A-Z])/g, '$1-$2').replace(/([A-Z])([A-Z][a-z])/g, '$1-$2');
   return /(?:^|[/_.-])(?:controller|security|oauth2?|auth(?:entication|orization|n|z)?|rls|dsp)(?:[/_.-]|$)/i.test(words);
 }
-const extraSeats = [OPUS_ARBITER, SOL_ARBITER,
-  { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high' }];
+// Panel expansion uses approved subscription pins only; there is no paid Sol
+// secondary — Sol remains available as an explicit legacy primary/arbiter.
+const extraSeats = [OPUS_ARBITER, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
 
 function needsPanel(risk) {
   const report = risk?.blastRadius;
@@ -44,6 +46,11 @@ export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEF
   if (!executor || !arbiter) deny('review_panel_triad_missing');
   const seats = [l2CriticSpec(primary)];
   const families = assertTriadIndependent({ executor, critic: seats[0], arbiter }, { reportSidekick: true });
+  // After the family checks, before any effect: the primary is an approved
+  // Agy pin, a legacy Pi pin or an exact subscription Pi pin — fail closed.
+  if (!isAgyReview(seats[0]) && !isLegacyPiReview(seats[0]) && !isSubscriptionPiReview(seats[0])) {
+    deny('review_profile_not_approved');
+  }
   if (mode === 'single' || (mode === 'dynamic' && !needsPanel(risk))) return seats;
   const used = new Set(Object.values(families));
   for (const critic of extraSeats) {
@@ -87,7 +94,7 @@ function checkReceipt(receipt, binding, seat) {
   if (receipt?.sha !== binding.candidate_sha || receipt.task !== binding.task_id ||
       receipt.subject_digest !== binding.subject_digest || !sha.test(receipt.tree_sha)) deny('review_panel_subject_mismatch');
   if (['model', 'provider', 'reasoningLevel'].some(k => receipt.actual?.[k] !== seat[k])) deny('review_model_mismatch');
-  if (receipt.isolation !== (isNeonReview(seat) ? NEON_ISOLATION : 'docker-ro-v1') ||
+  if (receipt.isolation !== (isAgyReview(seat) ? NEON_ISOLATION : 'docker-ro-v1') ||
       !digest.test(receipt.transcript_sha256) || !/^[a-f0-9]{8,64}$/.test(receipt.checkpoint ?? '') ||
       !/^[A-Za-z0-9_.-]{1,200}$/.test(receipt.transcript_file ?? '') || !Object.hasOwn(verdicts, receipt.status) ||
       receipt.verdict !== verdicts[receipt.status] || !Array.isArray(receipt.findings)) deny('review_panel_receipt_invalid');
@@ -106,7 +113,8 @@ async function measureRisk(binding) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-export function isolatedReviewPanelRunner({ makePrimary, makePi = isolatedPiReviewRunner,
+export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonReviewRunner,
+  makePi = isolatedPiReviewRunner,
   makeArbiter = isolatedArbiterRunner, ...options } = {}) {
   return async (input, profile = {}) => {
     const binding = Object.freeze({ ...input });
@@ -122,7 +130,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makePi = isolatedPiRevi
     const signal = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
     signal.throwIfAborted();
     const results = await Promise.allSettled(seats.map(async (seat, i) => {
-      const make = (i === 0 && makePrimary) || (isNeonReview(seat) ? isolatedNeonReviewRunner : makePi);
+      const make = (i === 0 && makePrimary) || (isAgyReview(seat) ? makeAgy : makePi);
       const beforeEffect = async () => {
         signal.throwIfAborted();
         await options.beforeEffect?.();

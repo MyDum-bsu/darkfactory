@@ -508,6 +508,105 @@ export async function raiseAlarm({ mount, availableBytes, journalPath, escalate,
   return { raised: true, escalated: true, outcome };
 }
 
+// --- Quota guard ------------------------------------------------------------
+
+// Pure function: no clock, no mutation. Exactly one Gemini and one Claude/GPT
+// weekly window of the antigravity provider; anything missing, duplicated,
+// invalid or stale is unavailable — never a fabricated reading. The Gemini
+// floor is inclusive, the Claude minimum strict.
+const QUOTA_GEMINI_LABELS = new Set(['Gemini 7d', 'Gemini Weekly']);
+const QUOTA_CLAUDE_LABELS = new Set(['Claude/GPT 7d', 'Claude/GPT Weekly']);
+const quotaPct = n => Number.isFinite(n) && n >= 0 && n <= 100;
+const QUOTA_CLAUDE_CRITIC = Object.freeze({ provider: 'agy', model: 'claude-sonnet-5.5', reasoningLevel: 'medium' });
+const QUOTA_ZCODE_CRITIC = Object.freeze({ provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' });
+
+export function evaluateQuotaGuard(snapshot, { gemini7dFloorPct = 7, claude7dMinPct = 10 } = {}) {
+  const unavailable = { status: 'unavailable', recommendedCritic: null };
+  if (!quotaPct(gemini7dFloorPct) || !quotaPct(claude7dMinPct)) return unavailable;
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot) || snapshot.stale) {
+    return unavailable;
+  }
+  const quotas = snapshot.quotas ?? snapshot;
+  if (quotas === null || typeof quotas !== 'object' || quotas.stale || !Array.isArray(quotas.providers)) {
+    return unavailable;
+  }
+  const antigravity = quotas.providers.filter(p => p?.id === 'antigravity');
+  const provider = antigravity.length === 1 ? antigravity[0] : null;
+  if (!provider || provider.stale || (provider.status !== undefined && provider.status !== 'ok') ||
+      !Array.isArray(provider.windows)) {
+    return unavailable;
+  }
+  const pick = labels => {
+    const rows = provider.windows.filter(w => labels.has(w?.label));
+    if (rows.length !== 1) return null;
+    const row = rows[0];
+    if (row.stale || !quotaPct(row.remPct)) return null;
+    return row.remPct;
+  };
+  const gemini7dRemPct = pick(QUOTA_GEMINI_LABELS);
+  const claude7dRemPct = pick(QUOTA_CLAUDE_LABELS);
+  if (gemini7dRemPct === null || claude7dRemPct === null) return unavailable;
+  if (gemini7dRemPct > gemini7dFloorPct) {
+    return { status: 'ok', gemini7dRemPct, claude7dRemPct, recommendedCritic: null };
+  }
+  return { status: 'switch_critic', reason: 'quota_guard_gemini_7d_low',
+    recommendedCritic: claude7dRemPct > claude7dMinPct ? { ...QUOTA_CLAUDE_CRITIC } : { ...QUOTA_ZCODE_CRITIC },
+    gemini7dRemPct, claude7dRemPct };
+}
+
+// Read-only quota cache reader: absolute path, private regular file without
+// symlink following, at most 2 MiB. Mtime and any relevant ts must be within
+// two 15s Herdr polls and never in the future. Any failure is a quiet null.
+const QUOTA_MAX_BYTES = 2 * 1024 * 1024;
+const QUOTA_FRESH_MS = 30_000;
+
+function quotaTsMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+async function readQuotaSnapshot(telemetryPath, now = Date.now()) {
+  try {
+    if (!isAbsolute(telemetryPath ?? '')) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = await open(telemetryPath, flags);
+    try {
+      const st = await fd.stat();
+      if (!st.isFile() || st.size > QUOTA_MAX_BYTES) return null;
+      const mtimeMs = Math.floor(st.mtimeMs); // fractional ms are floored to Date.now() precision
+      if (mtimeMs > now || now - mtimeMs > QUOTA_FRESH_MS) return null;
+      const bytes = Buffer.alloc(st.size + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const { bytesRead } = await fd.read(bytes, length, bytes.length - length, null);
+        if (!bytesRead) break;
+        length += bytesRead;
+      }
+      if (length !== st.size) return null;
+      const parsed = JSON.parse(bytes.toString('utf8', 0, length));
+      const providers = (parsed?.quotas ?? parsed)?.providers;
+      const relevant = [parsed?.ts, parsed?.quotas?.ts,
+        ...(Array.isArray(providers) ? providers.filter(p => p?.id === 'antigravity').map(p => p?.ts) : [])];
+      for (const stamp of relevant.filter(v => v !== undefined)) {
+        const ms = quotaTsMs(stamp);
+        if (ms === null || ms > now || now - ms > QUOTA_FRESH_MS) return null;
+      }
+      return parsed;
+    } finally {
+      await fd.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+const defaultQuotaTelemetryPath = (env = process.env) =>
+  env.DF_QUOTA_TELEMETRY_FILE ?? join(env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'darkfactory', 'telemetry.json');
+
 // --- Тик --------------------------------------------------------------------
 
 const validDays = days => Number.isFinite(days) && days > 0 && days <= 365;
@@ -535,6 +634,7 @@ export async function runSteward(options) {
     statfsImpl = measureMount,
     memInfoImpl = readMemAvailable,
     ramMinGiB = RAM_MIN_GIB,
+    telemetryPath = defaultQuotaTelemetryPath(),
   } = options;
 
   checkedRamFloor(ramMinGiB);
@@ -561,6 +661,9 @@ export async function runSteward(options) {
     postTier1: [],
     alarm: { raised: false, escalated: false },
     ram: { low: false, stopped: 0, skipped: [], errors: 0 },
+    // Read-only quota evaluation; the steward never writes telemetry
+    // and never applies the recommendation.
+    quotaGuard: evaluateQuotaGuard(await readQuotaSnapshot(telemetryPath, now)),
     errors,
   };
   try {
