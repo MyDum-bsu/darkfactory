@@ -11,7 +11,8 @@ import { PilotDenied } from './pilot-gate.mjs';
 // The private slots registry is already validated and this slot is exclusively
 // held by reserveWorktree. flock serializes changes; the reservation itself
 // survives controller exit (hc writers can outlive their controller).
-export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = false, baseCurrent }) {
+export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = false, baseCurrent,
+  lookup, workerStoppedEvidence, onExpire, reservationMetadata }) {
   async function transaction(repo, fn) {
     if (typeof repo !== 'string' || !repo.trim()) throw new Error('scope_repo_required');
     const key = createHash('sha256').update(repo.trim().toLowerCase()).digest('hex');
@@ -28,14 +29,49 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
   const conflict = () => Object.assign(new Error('scope_claim_conflict'), { code: 'claim_conflict' });
   async function admit(task, claim) {
     return transaction(task.repoId, async (rows, save) => {
+      if (typeof lookup === 'function' || typeof workerStoppedEvidence === 'function') {
+        const kept = [];
+        const expired = [];
+        for (const row of rows) {
+          if (row.taskId === task.taskId) { kept.push(row); continue; }
+          let proved = false;
+          try {
+            const looked = typeof lookup === 'function' ? await lookup(row.taskId) : null;
+            const terminal = ['cancelled', 'completed', 'done', 'blocked'].includes(looked?.state) &&
+              (row.epoch === undefined || looked?.epoch === row.epoch);
+            proved = terminal && typeof workerStoppedEvidence === 'function' &&
+              await workerStoppedEvidence(row) === true;
+          } catch {
+            proved = false;
+          }
+          (proved ? expired : kept).push(row);
+        }
+        if (expired.length) {
+          rows = kept;
+          // Pruning is durable before the notification; an event never proves
+          // expiry by itself and never kills a writer.
+          await save(rows);
+          for (const row of expired) {
+            try { await onExpire?.(row); } catch { /* expiry remains durable */ }
+          }
+        }
+      }
       const own = rows.find(row => row.slot === slot);
       if (own && (own.taskId !== task.taskId || own.allowedPaths !== task.allowedPaths)) throw conflict();
       const { assignments } = planSlotAssignments({ slots: [slot],
         activeTasks: rows.filter(r => r !== own), readyTasks: [task] });
       if (!assignments.length || (claim && !own && baseCurrent && !await baseCurrent())) throw conflict();
+      const metadata = typeof reservationMetadata === 'function'
+        ? await reservationMetadata(task).catch(() => null) : null;
+      const extra = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
       const result = await claim?.();
+      const claimEpoch = Number.isSafeInteger(result?.epoch) ? result.epoch : undefined;
       // No writer can be spawned until the durable reservation is synced.
-      if (!own) await save([...rows, task]);
+      if (!own) await save([...rows, { ...task, ...extra,
+        ...(claimEpoch === undefined ? {} : { epoch: claimEpoch }) }]);
+      else if (claimEpoch !== undefined) {
+        await save(rows.map(row => row === own ? { ...row, ...extra, epoch: claimEpoch } : row));
+      }
       return result;
     });
   }

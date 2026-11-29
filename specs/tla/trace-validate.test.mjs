@@ -122,8 +122,8 @@ test('cooldown replay bounds recoveries across reclaim and rejects an unproved r
   const intent = { ...wait, phase: 'resuming' };
   const next = [claim, launch, working].map(e => ({ ...e, attempt_id: 'new',
     ...(e.epoch ? { epoch: 2 } : {}) }));
-  const replay = list => validateTrace(list.map((e, i) => JSON.stringify({ ...e, seq: i + 1 })).join('\n'),
-    { engine: 'node' });
+  const replay = (list, engine = 'node') => validateTrace(
+    list.map((e, i) => JSON.stringify({ ...e, seq: i + 1 })).join('\n'), { engine });
   const pre = [claim, launch, working, wait];
   await replay([...pre, intent, working]);
   await assert.rejects(replay([...pre.slice(0, -1), { ...wait, detail: { ...wait.detail,
@@ -133,8 +133,13 @@ test('cooldown replay bounds recoveries across reclaim and rejects an unproved r
   const again = { ...wait, attempt_id: 'new', epoch: 2, detail: { ...wait.detail, transientRecoveries: 2 } };
   await replay([...reclaim, again]);
   await assert.rejects(replay([...reclaim, { ...again, detail: wait.detail }]), /recovery counter/);
-  await assert.rejects(replay([...reclaim, again, { ...again, phase: 'resuming' }, next.at(-1),
-    { ...again, detail: { ...again.detail, transientRecoveries: 3 } }]), /BoundedTransientRecovery/);
+  const third = [...reclaim, again, { ...again, phase: 'resuming' }, next.at(-1),
+    { ...again, detail: { ...again.detail, transientRecoveries: 3 } }];
+  await assert.rejects(replay(third), /BoundedTransientRecovery/);
+  if (process.env.TLA_TOOLS_JAR) {
+    await replay([...reclaim, again], 'tlc');
+    await assert.rejects(replay(third, 'tlc'), /Invariant TraceBoundedTransientRecovery is violated/);
+  }
 });
 
 test('CooldownDoubleSpawn is a reachable same-epoch counterexample', async () => {
@@ -147,6 +152,42 @@ test('CooldownDoubleSpawn is a reachable same-epoch counterexample', async () =>
     assert.match(result.out, /Invariant NoDuplicateSpawn is violated\./);
     assert.match(result.out, /ctrlPhase = "cooldown_wait"/);
   }
+});
+
+test('a real cooldown reclaim journal replays without a synthetic launch or counter reset', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cooldown-trace-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bus = createEventBus({ stateDir: dir, socketPath: null });
+  t.after(() => bus.close());
+  const handle = memoryBoard();
+  await handle.createChannel('lab');
+  const { task } = await handle.tasks.create('lab', { text: 'synthetic', noSync: true });
+  const base = 'a'.repeat(40);
+  let now = 1_000, record;
+  const tick = () => advance({
+    route: { taskId: task.id, base, worktree: dir, finish: 'verified', checkProfile: 'lab', policyVersion: 'v1' },
+    now: () => now, board: nativeBoardPort(handle, { channel: 'lab' }), eventBus: bus, authorize: async () => true,
+    state: { load: () => structuredClone(record), save: next => { record = structuredClone(next); } },
+    bb: { spawn: async a => ({ threadId: `thr_epoch${a.epoch}` }), inspectWorktree: async () => ({ clean: true, head: base }) },
+    submissions: { read: async (_, after) => ({ turnSeq: after + 1, state: 'exited', exitCode: 143,
+      completed: false, workerStoppedEvidence: true }) },
+  });
+  assert.equal((await tick()).phase, 'working');
+  assert.equal((await tick()).phase, 'cooldown_wait');
+  now += 30_000;
+  for (let i = 0; i < 4 && (record.epoch !== 2 || record.phase !== 'working'); i++) await tick();
+  assert.equal(record.epoch, 2);
+  assert.equal((await tick()).phase, 'cooldown_wait');
+  assert.equal(record.transientRecoveries, 2);
+  await bus.close();
+  const journal = await readFile(join(dir, 'events.ndjson'), 'utf8');
+  const phases = journal.trim().split('\n').map(line => JSON.parse(line))
+    .filter(e => e.kind === 'phase').map(e => [e.phase, e.epoch ?? null]);
+  assert.deepEqual(phases, [
+    ['claiming', null], ['launching', 1], ['working', 1], ['cooldown_wait', 1], ['reclaiming', 1],
+    ['claiming', null], ['launching', 2], ['working', 2], ['cooldown_wait', 2],
+  ]);
+  assert.equal((await validateTrace(journal)).states, phases.filter(([phase]) => phase !== 'claiming').length);
 });
 
 test('checkpoint stutters: no synthetic writer/subject, sequence gap or post-terminal observation', async () => {

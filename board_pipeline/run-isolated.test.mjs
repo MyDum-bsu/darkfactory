@@ -14,12 +14,33 @@ import { adaptiveLocalPlanCore, allowedPathsFromAttempt, allowedPathsFromLabels,
   scopeFenceReworkResult, shouldStopWorkerOnShutdown } from './run-isolated.mjs';
 import { advance } from './controller.mjs';
 import { saveState } from './slot.mjs';
-import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, isClaimCheckout } from './run-isolated.mjs';
+import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, isClaimCheckout, recoveryCheckoutAllowed } from './run-isolated.mjs';
 import { resolveFieldPolicy } from './field-mode.mjs';
 import { createAttemptLearning } from './run-adaptive.mjs';
 import { deterministicRuntimeId } from './worker-runtime.mjs';
 import { DEFAULT_ARBITER, DEFAULT_CRITIC, PRIMARY_WORKER, resolveTriad } from './worker-selector.mjs';
 import { arbiterIntakePrompt, workerIntakePrompt } from './intake-prompt.mjs';
+
+test('clean reclaim admits the same pinned enrollment before and after native release', async () => {
+  const route = { worktree: '/slot', finish: 'verified', base: 'a'.repeat(40), checkProfile: 'lab' };
+  const contract = { repo_id: 'lab', allowed_paths: 'src/', spec_digest: 'a'.repeat(64), policy_digest: 'b'.repeat(64) };
+  const labels = { ...contract, profile_id: 'lab', finish: 'verified' };
+  let dirty = '', boardState = 'claimed';
+  const git = async (...args) => ({ 'rev-parse --show-toplevel': '/slot', 'branch --show-current': 'slot',
+    'rev-parse HEAD': route.base, 'status --porcelain=v1 --untracked-files=all': dirty })[args.join(' ')];
+  const port = { labels: async () => labels, matches: async (id, { state }) => id === '1' && state === boardState };
+  const check = (stage, sessionId) => recoveryCheckoutAllowed({ route, git, port, contract, taskId: '1',
+    policy: { profiles: { lab: { branch: 'slot' } } }, stage, sessionId });
+  for (const stage of ['claimed', 'ready', 'claimed']) {
+    boardState = stage;
+    assert.equal(await check(stage, null), true);
+  }
+  dirty = ' M src/file';
+  assert.equal(await check('claimed', null), false);
+  assert.equal(await check('claimed', 'bound-session'), true);
+  labels.allowed_paths = 'other/';
+  assert.equal(await check('claimed', 'bound-session'), false);
+});
 
 test('run-isolated preserves the public bindings of the split modules', async () => {
   const root = await import('./run-isolated.mjs');
@@ -467,7 +488,7 @@ test('portable observeTurn uses the runtime turn watermark and fails closed whil
     { turnSeq: 2, completed: true, state: 'done' });
 });
 
-test('working-phase restart on a rework watermark resumes the missing hc writer in its original slot', async () => {
+test('working-phase restart never legacy-resumes a raw missing hc writer', async () => {
   const route = { taskId: '4051', base: 'a'.repeat(40), worktree: '/slot/original',
     policyVersion: 1, checkProfile: 'test', finish: 'verified' };
   const attemptId = 'rework', threadId = deterministicRuntimeId('hc', route.taskId, attemptId);
@@ -481,7 +502,7 @@ test('working-phase restart on a rework watermark resumes the missing hc writer 
     prepareSpawn: async () => '/slot-private/prompt', prepareFeedback: assert.fail });
   assert.deepEqual(await bb.reconcileSpawn({ task_id: route.taskId, attempt_id: attemptId }), { status: 'empty' });
   const result = await advance({ route, bb, authorize: async () => true,
-    board: { adopt: async () => {}, verifyHeld: async () => ({ epoch: 1 }) },
+    board: { adopt: async () => {}, verifyHeld: async () => ({ epoch: 1 }), block: async () => {} },
     state: { load: async () => record, save: async value => { record = value; } },
     submissions: { read: async (attempt, after) => {
       assert.equal(after, 2);
@@ -489,10 +510,10 @@ test('working-phase restart on a rework watermark resumes the missing hc writer 
       assert.deepEqual(obs, { turnSeq: 3, completed: false, state: 'exited', exitCode: 137, missing: true });
       return obs;
     } }, verify: assert.fail });
-  assert.equal(result.phase, 'working');
-  assert.deepEqual(resumes.map(r => [r.runtimeId, r.worktree]), [[threadId, route.worktree]]);
-  assert.equal(record.crashResumes, 1);
-  assert.equal(record.turnSeq, 0);
+  assert.equal(result.phase, 'hold');
+  assert.equal(record.reason, 'transient_recovery_stop_unproved');
+  assert.deepEqual(resumes, [], 'raw missing/137 evidence never uses the legacy crash resume');
+  assert.equal(record.crashResumes ?? 0, 0);
 });
 
 test('portable reconcileSpawn is empty for missing or exited subproc sessions', async () => {
@@ -1554,4 +1575,43 @@ test('readSubmissionEnvelope never blocks the controller on a FIFO handoff path'
   // Повторное чтение детерминировано и так же не блокируется.
   const again = await readSubmissionEnvelope({ observed, source });
   assert.equal(again.submission, null);
+});
+
+test('strict attempt-bound handoff reading covers terminal exits, blocked questions, stale SHA and malformed input', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'strict-handoff-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = join(dir, 'submission.json');
+  const attempt = { task_id: '4051', epoch: 2, attempt_id: 'att-strict', bb_thread_id: 'df-hc-test' };
+  const sha = 'c'.repeat(40);
+  const submission = { task_id: '4051', epoch: 2, attempt_id: 'att-strict',
+    worker_thread_id: 'df-hc-test', candidate_sha: sha };
+  const write = value => writeFile(source, typeof value === 'string' ? value : JSON.stringify(value));
+
+  await write(submission);
+  for (const observed of [
+    { turnSeq: 4, state: 'exited', exitCode: 137, completed: false },
+    { turnSeq: 4, state: 'blocked', completed: false },
+    { turnSeq: 4, state: 'idle', completed: true },
+  ]) {
+    assert.deepEqual(await readSubmissionEnvelope({ observed, source, attempt }),
+      { ...observed, submission }, observed.state);
+  }
+
+  await write({ ...submission, candidate_sha: undefined,
+    question: { prompt: 'Proceed?', evidence: 'blocked' } });
+  const question = await readSubmissionEnvelope({ observed: { turnSeq: 4, state: 'blocked', completed: false }, source, attempt });
+  assert.equal(question.submission.question.prompt, 'Proceed?');
+
+  await write(submission);
+  const stale = await readSubmissionEnvelope({ observed: { turnSeq: 4, state: 'exited', exitCode: 137,
+    completed: false }, source, seenShas: [sha], attempt });
+  assert.equal(stale.submission, undefined);
+  assert.equal(stale.staleHandoff, true);
+
+  await write('{malformed');
+  const invalid = await readSubmissionEnvelope({ observed: { turnSeq: 4, state: 'exited', exitCode: 137,
+    completed: false }, source, attempt });
+  assert.equal(invalid.submission, null);
+  assert.equal(invalid.handoffError, true);
+  assert.equal(Object.keys(invalid).includes('handoffError'), true, 'strict handoffError is enumerable');
 });

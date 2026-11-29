@@ -1,0 +1,13 @@
+# Template only. Install explicitly after rendering; nothing here enables it.
+[Unit]
+Description=Snapshot interactive Herdr role sessions every minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Persistent=true
+Unit=df-interactive-snapshot.service
+
+[Install]
+WantedBy=timers.target

@@ -89,7 +89,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       const runtimeId = attempt?.bb_thread_id ?? runtimeIdFor(attempt);
       const input = await workerInput({ attempt, runtimeId, resume: true, reason: packet.reason,
         sessionId: packet.sessionId });
-      const launched = await runtime.resume(input);
+      const launched = await runtime.resume({ ...input, ...(packet.sessionId ? { requireOwnerProof: true } : {}) });
       if (launched?.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
       activityFor(runtimeId).seenActive = true;
       return { resumed: true, threadId: launched.runtimeId };
@@ -116,9 +116,13 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       return { confirmed: delivered?.delivered === true };
     },
-    async observeTurn({ runtimeId, after = 0 } = {}) {
+    async observeTurn({ runtimeId, after = 0, attempt } = {}) {
       let observed;
-      try { observed = await runtime.observe({ runtimeId }); } catch { observed = null; }
+      try {
+        observed = await runtime.observe({ runtimeId,
+          ...(attempt?.task_id === undefined ? {} : { taskId: attempt.task_id }),
+          ...(attempt?.attempt_id === undefined ? {} : { attemptId: attempt.attempt_id }) });
+      } catch { observed = null; }
       if (!observed) return undefined;
       const terminal = ['idle', 'done', 'blocked', 'exited'].includes(observed.state);
       const activity = activityFor(runtimeId);
@@ -129,11 +133,14 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       // A missing PTY is not a stale terminal snapshot. After a host restart
       // the transport has no activity history, but the working WAL still does.
       if (observed.missing === true && observed.state === 'exited' && observed.exitCode !== 0) {
-        return { turnSeq: after + 1, completed: false, state: 'exited', exitCode: observed.exitCode, missing: true };
+        return { turnSeq: after + 1, completed: false, state: 'exited', exitCode: observed.exitCode, missing: true,
+          ...(observed.workerStoppedEvidence === undefined ? {} : { workerStoppedEvidence: observed.workerStoppedEvidence }),
+          ...(observed.workerBoundEvidence === undefined ? {} : { workerBoundEvidence: observed.workerBoundEvidence }) };
       }
       const observedTurn = Number.isSafeInteger(observed.turn) ? observed.turn : null;
       if (observedTurn !== null && observedTurn <= after) return undefined;
-      if (observedTurn === null && activity.seenActive !== true && after !== 0) {
+      if (observedTurn === null && activity.seenActive !== true && after !== 0 &&
+          !(attempt !== undefined && observed.workerStoppedEvidence === true)) {
         // hc-наблюдение без счётчика хода не различает новый и уже учтённый
         // терминал, но ПОВТОРНОЕ чтение того же подтверждённого хода (reread
         // checkpoint вопроса владельца с after = turnSeq - 1) обязано быть
@@ -142,7 +149,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         // Новый ход после feedback так не подтверждается: memo не совпадает
         // по after, и свежая активность всё ещё требуется.
         const retained = activity.lastTurn;
-        if (retained !== undefined && retained.after === after) return retained.result;
+        if (attempt === undefined && retained !== undefined && retained.after === after) return retained.result;
         return undefined;
       }
       const turnSeq = observedTurn ?? after + 1;
@@ -151,7 +158,14 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         (observed.state === 'exited' && observed.exitCode === 0);
       const result = { turnSeq, completed, state: observed.state,
         ...(observed.exitCode === undefined ? {} : { exitCode: observed.exitCode }),
-        ...(observed.tail === undefined ? {} : { tail: observed.tail }) };
+        ...(observed.tail === undefined ? {} : { tail: observed.tail }),
+        ...(observed.workerStoppedEvidence === undefined ? {} : { workerStoppedEvidence: observed.workerStoppedEvidence }),
+        ...(observed.workerBoundEvidence === undefined ? {} : { workerBoundEvidence: observed.workerBoundEvidence }),
+        ...(observed.sessionId === undefined ? {} : { sessionId: observed.sessionId }),
+        ...(observed.reason === undefined ? {} : { reason: observed.reason }),
+        ...(observed.status === undefined ? {} : { status: observed.status }),
+        ...(observed.until === undefined ? {} : { until: observed.until }),
+        ...(observed.retryAfterMs === undefined ? {} : { retryAfterMs: observed.retryAfterMs }) };
       activity.lastTurn = { after, result };
       return result;
     },
@@ -217,15 +231,21 @@ function isRecoveryHandoff(submission, source, seenShas) {
 // Каноничность пути (промежуточные симлинки) сверяется realpath до open;
 // прочитанное содержимое всегда принадлежит проверенному fd.
 const SUBMISSION_MAX_BYTES = 8192;
-export async function readSubmissionEnvelope({ observed, source, seenShas = [], realpathImpl = realpath,
+export async function readSubmissionEnvelope({ observed, source, seenShas = [], attempt, realpathImpl = realpath,
   openImpl = path => open(path,
     fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK) } = {}) {
   if (!observed) return undefined;
   const base = { ...observed };
-  // The PTY and the atomic handoff have separate lifetimes. This is where the
-  // trusted attempt path first meets the runtime observation, including after reboot.
+  const strict = attempt !== undefined;
+  const terminal = ['idle', 'done', 'blocked', 'exited'].includes(base.state);
+  // Legacy callers keep the historical completed/missing-only behavior.
+  // Attempt-bound recovery callers read the inbox for every terminal HC state:
+  // a killed/blocked/idle worker can still have deposited its final envelope.
   const missing = base.missing === true && base.state === 'exited' && !base.completed;
-  if (!base.completed && !missing) return base;
+  if (strict ? !terminal : (!base.completed && !missing)) return base;
+  const invalid = () => strict
+    ? { ...base, submission: null, handoffError: true }
+    : missing ? { ...base } : { ...base, submission: null };
   try {
     if (basename(source) !== 'submission.json' || await realpathImpl(source) !== source) {
       throw new Error('Invalid handoff file');
@@ -238,6 +258,21 @@ export async function readSubmissionEnvelope({ observed, source, seenShas = [], 
       const { bytesRead } = await fd.read(buffer, 0, SUBMISSION_MAX_BYTES + 1, 0);
       if (bytesRead > SUBMISSION_MAX_BYTES) throw new Error('Invalid handoff file');
       const submission = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+      if (strict) {
+        const taskId = Number.isSafeInteger(submission?.task_id) ? String(submission.task_id) : submission?.task_id;
+        const bound = submission !== null && typeof submission === 'object' && !Array.isArray(submission) &&
+          taskId === attempt.task_id && submission.epoch === attempt.epoch &&
+          submission.attempt_id === attempt.attempt_id && submission.worker_thread_id === attempt.bb_thread_id;
+        if (!bound) return invalid();
+        if (submission.question !== undefined) return { ...base, submission };
+        if (typeof submission.candidate_sha !== 'string' || !/^[a-f0-9]{40}$/.test(submission.candidate_sha)) {
+          return invalid();
+        }
+        // A fully bound but already-seen SHA is an old handoff, not evidence
+        // blocking transient recovery. It is neither fresh submission nor error.
+        if (seenShas.includes(submission.candidate_sha)) return { ...base, staleHandoff: true };
+        return { ...base, submission };
+      }
       if (missing) {
         return isRecoveryHandoff(submission, source, seenShas)
           ? { turnSeq: base.turnSeq, state: 'done', completed: true, submission } : base;
@@ -247,8 +282,8 @@ export async function readSubmissionEnvelope({ observed, source, seenShas = [], 
       await fd.close();
     }
   } catch (error) {
-    if (missing || error.code === 'ENOENT') return base;
-    return { ...base, submission: null };
+    if (error.code === 'ENOENT') return base;
+    return invalid();
   }
 }
 
@@ -483,8 +518,8 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
 }
 
 export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, root, recordUsage }) {
-  return async function observedTurn(threadId, after) {
-    if (workerRuntimeKind !== 'bb') return bb.observeTurn({ runtimeId: threadId, after });
+  return async function observedTurn(threadId, after, attempt) {
+    if (workerRuntimeKind !== 'bb') return bb.observeTurn({ runtimeId: threadId, after, attempt });
     const { stdout } = await exec('bb', ['thread', 'show', threadId, '--json'], { timeout: 9000 });
     const snapshot = JSON.parse(stdout);
     const thread = snapshot.thread;

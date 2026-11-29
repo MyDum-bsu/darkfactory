@@ -1,0 +1,12 @@
+# Render @NODE@, @REPO@, @STATE_DIR@, @HC@, @SPACE@ and @ROLES@ before installation. Do not enable here.
+[Unit]
+Description=Snapshot attested interactive Herdr role sessions
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+UMask=0077
+NoNewPrivileges=true
+ExecStart=@NODE@ @REPO@/ops/local/df-interactive-sessions.mjs snapshot --state-dir "@STATE_DIR@" --hc "@HC@" --space "@SPACE@" --role "@ROLES@"
+StandardOutput=journal
+StandardError=journal

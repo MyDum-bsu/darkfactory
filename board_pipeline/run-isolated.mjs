@@ -47,7 +47,7 @@ import { abEffectGuard, enrollAbPilot, foremanArtifacts, foremanDiff, guardAbBoa
 import { combinedKillSwitch, createAttemptSignals } from './signals.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
-import { createWorkerRuntime, normalizeExecutor } from './worker-runtime.mjs';
+import { createWorkerRuntime, deterministicRuntimeId, normalizeExecutor } from './worker-runtime.mjs';
 import { assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
@@ -175,6 +175,28 @@ export async function isClaimCheckout({ git, route, branch }) {
     await git('rev-parse', 'HEAD') === route.base &&
     await git('branch', '--show-current') === branch &&
     !await git('status', '--porcelain=v1', '--untracked-files=all');
+}
+
+export async function recoveryCheckoutAllowed({ git, port, route, policy, taskId, sessionId, stage, contract }) {
+  if (!['claimed', 'ready'].includes(stage) || (sessionId !== null &&
+      (stage !== 'claimed' || typeof sessionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)))) return false;
+  if (!await port.matches(taskId, { owner: policy.owner, label: policy.label, state: stage })) return false;
+  const labels = await port.labels(taskId);
+  if (contract && (labels.repo_id !== contract.repo_id || labels.spec_digest !== contract.spec_digest ||
+      labels.policy_digest !== contract.policy_digest || labels.profile_id !== route.checkProfile ||
+      (labels.fixtures_digest ?? null) !== (contract.fixtures_digest ?? null) || labels.finish !== route.finish ||
+      (labels.l1_profile ?? null) !== (contract.l1_profile ?? null) ||
+      (labels.has_ui === 'true') !== (contract.has_ui === true) ||
+      (labels.allowed_paths ?? null) !== (contract.allowed_paths ?? null))) return false;
+  for (const key of route.allowlist?.required ?? []) {
+    if (typeof labels[key] !== 'string' || !labels[key]) return false;
+  }
+  const branch = policy.profiles[route.checkProfile].branch;
+  if (sessionId === null) return isClaimCheckout({ git, route, branch });
+  if (await git('rev-parse', '--show-toplevel') !== route.worktree ||
+      await git('branch', '--show-current') !== branch) return false;
+  const head = await git('rev-parse', 'HEAD');
+  return await ancestorOrNull(git, route.base, head) === head;
 }
 
 async function ownerAnswerSource(cfg, principal, tree, inbox) {
@@ -461,12 +483,52 @@ async function execute() {
   const stateHome = process.env.XDG_STATE_HOME?.startsWith('/')
     ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
   const handle = board();
+  const nativeReader = nativeBoardPort(handle, { channel: p.channel });
+  const scopeNamespace = createHash('sha256').update(JSON.stringify([
+    p.boardUrl, p.channel, process.env.HC_SCOPE ?? '', process.env.HC_SESSION ?? '',
+    process.env.HERDR_CONTEXT ?? '', process.env.HC_CONTEXT ?? '', stateHome,
+  ])).digest('hex');
   const scoped = route.taskId === undefined || route.repoId ? scopeLockedBoard(handle, {
     registry: join(stateHome, 'darkfactory-lab', 'slots'), slot: root, repoId: route.repoId,
     // A warning-only greenfield fence cannot prove disjoint writes.
     exclusive: async () => route.taskId !== undefined || (await baseFieldPolicy({ worktree: tree,
       base_sha: route.base })).fieldPolicy.scopeFenceMode !== 'strict',
     baseCurrent: async () => !integration || await integration.head() === route.base,
+    // Expiry is a read-only Board lookup plus an exact owner-bound hc stopped
+    // proof. It never uses the current controller's liveThreadId and never kills
+    // the writer whose stale row is being considered.
+    lookup: async taskId => nativeReader.lookup(taskId),
+    workerStoppedEvidence: async row => {
+      if (workerRuntimeKind !== 'hc' || !portableRuntime || typeof portableRuntime.stoppedEvidence !== 'function') return false;
+      if (typeof row?.slot !== 'string' || !isAbsolute(row.slot)) return false;
+      const wal = await readJson(join(row.slot, 'attempt.json'));
+      const legacy = row.runtimeKind === undefined && row.attemptId === undefined && row.namespace === undefined;
+      if (legacy && (row.slot !== root || wal?.binding !== createHash('sha256').update(JSON.stringify(route)).digest('hex'))) return false;
+      if (!legacy && (row.runtimeKind !== 'hc' || row.namespace !== scopeNamespace)) return false;
+      const taskId = row.taskId, attemptId = legacy ? wal?.attemptId : row.attemptId;
+      if (typeof attemptId !== 'string') return false;
+      const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+      if (!legacy && row.runtimeId !== runtimeId) return false;
+      if (wal?.taskId === taskId && wal.attemptId === attemptId &&
+          ['claiming', 'launching', 'resuming', 'reclaiming', 'uncertain'].includes(wal.phase)) return false;
+      // Absence is proof only after a matching launch receipt, never while a
+      // launch could still be on the wire. An unrelated WAL proves nothing.
+      const sameWriter = wal?.taskId === taskId && wal.attemptId === attemptId && wal.threadId === runtimeId &&
+        ['working', 'cooldown_wait', 'checking', 'hold', 'done', 'lease_lost'].includes(wal.phase);
+      return await portableRuntime.stoppedEvidence({ runtimeId, taskId, attemptId, allowMissing: sameWriter }) === true;
+    },
+    onExpire: async row => eventBus?.emit({ kind: 'scope_lock_expired', role: 'daemon',
+      detail: { taskId: row.taskId, repoId: row.repoId } }),
+    reservationMetadata: async task => {
+      const saved = await state.load().catch(() => null);
+      const admissible = saved?.phase === 'claiming' &&
+        (saved.taskId === undefined || saved.taskId === task.taskId);
+      if (!admissible || typeof saved.attemptId !== 'string') return null;
+      return { attemptId: saved.attemptId, epoch: saved.epoch, runtimeKind: workerRuntimeKind,
+        namespace: scopeNamespace,
+        ...(workerRuntimeKind === 'hc'
+          ? { runtimeId: deterministicRuntimeId('hc', task.taskId, saved.attemptId) } : {}) };
+    },
   }) : null;
   const port = guardAbBoard(ab, nativeBoardPort(scoped?.handle ?? handle, { channel: p.channel,
     isolatedQuestionOwner: Boolean(ownerAnswers), lease: boardLeaseSec,
@@ -511,6 +573,15 @@ async function execute() {
     const cardOk = taskId === undefined ||
       await port.matches(taskId, { owner: p.owner, label: p.label, state });
     return cardOk && isClaimCheckout({ git, route, branch: p.profiles[route.checkProfile].branch });
+  };
+  // Scoped recovery admission is deliberately broader than the clean-base
+  // claim checkout only for a positively named same-worker session. It still
+  // re-proves pinned inputs, Board ownership/state/contract labels, the slot
+  // branch/worktree and ancestry under the enrolled base immediately before
+  // the transport's prepareSpawn lease/effect gate.
+  const authorizeRecovery = async ({ attempt, stage, sessionId, contract }) => {
+    await assertPinned();
+    return recoveryCheckoutAllowed({ git, port, route, policy: p, taskId: attempt.task_id, stage, sessionId, contract });
   };
   const state = {
     async load() {
@@ -645,13 +716,14 @@ async function execute() {
     recordUsage: (...args) => telemetry.recordUsage(...args) });
   const submissions = { async read(attempt, after) {
     telemetry.observe(attempt);
-    const observed = await observedTurn(attempt.bb_thread_id, after);
+    const observed = await observedTurn(attempt.bb_thread_id, after, attempt);
     if (!observed) return;
     if (observed.tail) lastWorkerOutput = { id: attempt.attempt_id, tail: observed.tail };
     // The controller's attempt view may omit the rework history kept in the slot record.
-    const saved = observed.missing === true ? await state.load().catch(() => null) : null;
+    const saved = workerRuntimeKind === 'hc' ? await state.load() : null;
     const seenShas = [...new Set([...(attempt.seenShas ?? []), ...(Array.isArray(saved?.seenShas) ? saved.seenShas : [])])];
     return readSubmissionEnvelope({ observed, source: handoffPath(attempt), seenShas,
+      ...(workerRuntimeKind === 'hc' ? { attempt } : {}),
       openImpl: path => open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK) });
   } };
   async function stableCheckpoint(threadId, turnSeq) {
@@ -1132,7 +1204,7 @@ async function execute() {
       }
       checkRecoveredScope = false;
     }
-    return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, questionGate,
+    return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
     release: releasePort, recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
     workerSelector: { ...workerSelector, critic: reviewSetup.critic, arbiter: reviewSetup.arbiter,

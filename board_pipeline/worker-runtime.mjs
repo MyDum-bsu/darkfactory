@@ -238,15 +238,98 @@ const SHELL_NAMES = new Set(['bash', 'sh', 'zsh']);
 const SHELL_COMMANDS = new Set([...SHELL_NAMES].flatMap(name => [name, `/bin/${name}`, `/usr/bin/${name}`]));
 function isRespawnedWorkerShell(terminal) {
   const foreground = terminal?.foreground;
-  return terminal?.state === 'live' && WORKER_COMMANDS.has(terminal.labels?.['darkfactory.executor']) &&
+  return terminal?.state === 'live' && terminal.keep === true &&
+    WORKER_COMMANDS.has(terminal.labels?.['darkfactory.executor']) &&
     Array.isArray(terminal.argv) && terminal.argv.length === 1 && SHELL_COMMANDS.has(terminal.argv[0]) &&
-    (foreground == null || (typeof foreground === 'object' && !Array.isArray(foreground) &&
-      (foreground.name == null || SHELL_NAMES.has(foreground.name))));
+    foreground !== null && typeof foreground === 'object' && !Array.isArray(foreground) &&
+    typeof foreground.name === 'string' && SHELL_NAMES.has(foreground.name) &&
+    Array.isArray(foreground.argv) && foreground.argv.length === 1 && SHELL_COMMANDS.has(foreground.argv[0]);
+}
+
+function argvBeforePrompt(argv) {
+  if (!Array.isArray(argv)) return null;
+  const end = argv.indexOf('--');
+  return end === -1 ? argv : argv.slice(0, end);
+}
+
+function executableName(value) {
+  return typeof value === 'string' ? value.split('/').pop() : '';
+}
+
+// The only trusted session source is argv of the bound executable itself,
+// before the prompt separator. Terminal text, worker files and "latest"
+// provider state are never identity evidence.
+function sessionFromArgv(argv, command) {
+  const args = argvBeforePrompt(argv);
+  if (!args?.length || executableName(args[0]) !== command) return null;
+  let session = null;
+  for (let index = 1; index < args.length; index += 1) {
+    if (['--resume', '-r', '--conversation'].includes(args[index])) {
+      const value = index + 1 < args.length ? args[index + 1] : null;
+      if (session !== null || typeof value !== 'string' ||
+          !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)) return null;
+      session = value;
+      index += 1;
+      continue;
+    }
+  }
+  return session;
+}
+
+function boundHcTerminal(terminal, input) {
+  const labels = terminal?.labels;
+  if (input?.taskId === undefined || input?.attemptId === undefined ||
+      labels === null || typeof labels !== 'object') return false;
+  return labels['darkfactory.task'] === String(input.taskId) &&
+    labels['darkfactory.attempt'] === String(input.attemptId) &&
+    WORKER_COMMANDS.has(labels['darkfactory.executor']);
+}
+
+function trustedSessionId(terminal, input) {
+  if (!boundHcTerminal(terminal, input)) return undefined;
+  const command = terminal.labels['darkfactory.executor'];
+  // pi resumes through --continue in this adapter; an argv token is not a
+  // durable named-session capability and must lead to clean reclaim instead.
+  if (command === 'pi') return undefined;
+  return sessionFromArgv(terminal?.foreground?.argv, command) ?? sessionFromArgv(terminal?.argv, command) ?? undefined;
+}
+
+function providerFailureEvidence(terminal, tail) {
+  const status = terminal?.status;
+  const typed = [terminal?.code, terminal?.reason, status?.code, status?.reason]
+    .find(value => ['quota_exhausted', 'rate_limited', 'upstream_empty_response'].includes(value));
+  const messages = [terminal?.provider_error, terminal?.error?.message,
+    typeof status === 'string' ? status : status?.message ?? status?.msg];
+  let reason = typed ?? messages.find(value => [
+    'quota_exhausted', 'rate_limited', 'upstream_empty_response',
+    'Model returned no response', 'HTTP 429',
+  ].includes(value));
+  if (reason === undefined && typeof tail === 'string') {
+    // Terminal-only provider failure fallback: a whole final diagnostic line,
+    // never prose or a prompt merely quoting that diagnostic.
+    const lines = tail.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (['Model returned no response', 'HTTP 429'].includes(lines.at(-1))) reason = lines.at(-1);
+  }
+  const http = terminal?.http_status ?? terminal?.status_code ?? status?.status ?? status?.http_status;
+  const until = terminal?.until ?? terminal?.reset_at ?? status?.until ?? status?.reset_at;
+  const retryAfterMs = terminal?.retryAfterMs ?? status?.retryAfterMs;
+  return {
+    ...(reason === undefined ? {} : { reason }),
+    ...(http === 429 ? { status: 429 } : {}),
+    ...(typeof until === 'string' ? { until } : {}),
+    ...(Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0 ? { retryAfterMs } : {}),
+  };
+}
+
+function hcAttestedFinished(terminal) {
+  return terminal?.state === 'finished' ||
+    terminal?.finished_ms !== null && terminal?.finished_ms !== undefined ||
+    terminal?.exit_code !== null && terminal?.exit_code !== undefined ||
+    terminal?.reason === 'killed';
 }
 
 function hcState(terminal) {
-  if (terminal?.state === 'finished' || terminal?.finished_ms !== null && terminal?.finished_ms !== undefined ||
-      terminal?.exit_code !== null && terminal?.exit_code !== undefined || terminal?.reason === 'killed') {
+  if (hcAttestedFinished(terminal)) {
     return 'exited';
   }
   const reported = typeof terminal?.status === 'string' ? terminal.status : terminal?.status?.state;
@@ -476,7 +559,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   }
 
   // Retire only an exited terminal or a confirmed replacement shell before reusing its name.
-  async function removeCrashedHcTerminal(runtimeId) {
+  async function removeCrashedHcTerminal(runtimeId, owner) {
     let terminal;
     try {
       terminal = await hc(['get', '--json', '--', runtimeId]);
@@ -485,6 +568,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       throw error;
     }
     if (terminal?.error?.kind === 'not_found') return;
+    if (owner && (!boundHcTerminal(terminal, owner) || typeof terminal?.address !== 'string' ||
+        !(hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal)))) fail('worker_runtime_exists');
     const terminalId = terminal?.address ?? runtimeId;
     if (hcState(terminal) !== 'exited') {
       if (!isRespawnedWorkerShell(terminal)) fail('worker_runtime_exists');
@@ -504,7 +589,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     if (kind === 'hc') {
       const bound = await bindSpace(input);
       if (input.runtimeId === undefined) return runHc(bound, built, { resumed: true });
-      await removeCrashedHcTerminal(input.runtimeId);
+      await removeCrashedHcTerminal(input.runtimeId, rawInput.requireOwnerProof === true ? input : null);
       // Cleanup involves several hc round trips. Don't reuse an ID that lost
       // its folder/name binding while waiting for the old terminal to retire.
       return runHc(await bindSpace(bound), built, { resumed: true });
@@ -539,20 +624,30 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return kind === 'hc' ? feedbackHc(id, body) : feedbackSubproc(id, body);
   }
 
-  async function observeHc(runtimeId) {
+  async function observeHc(runtimeId, input = {}) {
     let terminal;
     try {
       terminal = await hc(['get', '--json', '--', runtimeId]);
     } catch (error) {
       if (!hcProbeNotFound(error, runtimeId)) throw error;
-      // hc is reachable, but the persisted worker no longer has a PTY.
-      return Object.freeze({ state: 'exited', exitCode: 137, missing: true });
+      // hc is reachable, but the persisted worker no longer has a PTY. The
+      // deterministic name is the exact hc identity; when the caller supplied
+      // its owning task+attempt, explicit not_found is stopped proof. Without
+      // that binding the missing field remains observational, not proof.
+      const proved = input.taskId !== undefined && input.attemptId !== undefined &&
+        runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId);
+      return Object.freeze({ state: 'exited', exitCode: 137, missing: true,
+        ...(input.taskId === undefined ? {} : { workerStoppedEvidence: proved }) });
     }
     const state = hcState(terminal);
-    if (state !== 'exited' && isRespawnedWorkerShell(terminal)) {
+    if (state !== 'exited' && isRespawnedWorkerShell(terminal) &&
+        (input.taskId === undefined || boundHcTerminal(terminal, input))) {
       // The worker is already gone even if the replacement shell races cleanup.
       try { await stopHc(terminal.address ?? runtimeId); } catch { /* best effort */ }
-      return Object.freeze({ state: 'exited', exitCode: 137, missing: true, respawnedShell: true });
+      return Object.freeze({ state: 'exited', exitCode: 137, missing: true, respawnedShell: true,
+        ...(input.taskId === undefined ? {} : {
+          workerStoppedEvidence: boundHcTerminal(terminal, input) &&
+            runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }) });
     }
     let read = null;
     try {
@@ -562,15 +657,26 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
     const exitCode = terminalExitCode(terminal);
     const tail = typeof read?.text === 'string' ? read.text.slice(-TAIL_LIMIT) : undefined;
+    const bound = boundHcTerminal(terminal, input);
+    const stopped = bound && (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal));
+    const sessionId = trustedSessionId(terminal, input);
     return Object.freeze({ state,
+      ...(input.taskId === undefined ? {} : {
+        workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),
       ...(Number.isSafeInteger(terminal?.turn) ? { turn: terminal.turn } : {}),
       ...(exitCode === undefined ? {} : { exitCode }),
-      ...(tail === undefined || tail === '' ? {} : { tail }) });
+      ...(tail === undefined || tail === '' ? {} : { tail }),
+      ...(input.taskId === undefined ? {} : { workerStoppedEvidence: stopped }),
+      ...(sessionId === undefined ? {} : { sessionId }),
+      // Provider/session evidence belongs to the exact bound terminal only.
+      // A tail line can corroborate an already-exited terminal, but must never
+      // be the evidence that authorizes stopping a still-live blocked/idle agent.
+      ...(bound ? providerFailureEvidence(terminal, state === 'exited' ? tail : undefined) : {}) });
   }
 
-  async function observe({ runtimeId } = {}) {
+  async function observe({ runtimeId, taskId, attemptId } = {}) {
     const id = validateRuntimeId(runtimeId);
-    if (kind === 'hc') return observeHc(id);
+    if (kind === 'hc') return observeHc(id, { taskId, attemptId });
     const session = sessions.get(id);
     if (!session) return Object.freeze({ state: 'exited' });
     if (session.state !== 'working') pruneTerminalSessions(id);
@@ -629,6 +735,24 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return stopSubproc(session);
   }
 
+  // Independent read-only proof for stale lock recovery. It never stops or
+  // removes a writer and exact true requires an hc terminal bound to the same
+  // task+attempt that is either explicitly absent or actually finished.
+  async function stoppedEvidence({ runtimeId, taskId, attemptId, allowMissing = false } = {}) {
+    if (kind !== 'hc') return false;
+    const id = validateRuntimeId(runtimeId);
+    try {
+      if (taskId !== undefined || attemptId !== undefined) {
+        if (id !== deterministicRuntimeId('hc', taskId, attemptId)) return false;
+      }
+      const terminal = await hc(['get', '--json', '--', id]);
+      if (!boundHcTerminal(terminal, { taskId, attemptId })) return false;
+      return hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal);
+    } catch (error) {
+      return allowMissing === true && taskId !== undefined && attemptId !== undefined && hcProbeNotFound(error, id);
+    }
+  }
+
   return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, resume: resumeWorker,
-    feedback, observe, stop });
+    feedback, observe, stop, stoppedEvidence });
 }

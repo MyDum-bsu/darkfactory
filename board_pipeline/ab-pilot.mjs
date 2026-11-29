@@ -67,7 +67,7 @@ export async function enrollAbPilot(config, { policy, tree, root, inbox, daemon,
 
 export function guardAbBoard(ab, board) {
   if (!ab) return board;
-  const writes = ['verifyHeld', 'claim', 'claimReady', 'complete', 'block', 'unblockQuestion', 'claimForQuestion'];
+  const writes = ['verifyHeld', 'claim', 'claimReady', 'complete', 'block', 'unblockQuestion', 'claimForQuestion', 'releaseForRecovery'];
   const guarded = { ...board };
   for (const name of writes) {
     if (typeof board[name] !== 'function') continue;

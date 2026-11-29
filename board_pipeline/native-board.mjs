@@ -408,7 +408,20 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
       }
       const capability = handle.tasks.held(taskId, { epoch, token });
       held.set(taskId, { epoch, until: null, renew: () => capability.renew(lease),
-        complete: result => capability.complete(result), block: (reason, opts) => capability.block(reason, opts) });
+        complete: result => capability.complete(result), block: (reason, opts) => capability.block(reason, opts),
+        ...(typeof capability.release === 'function' ? { release: () => capability.release() } : {}) });
+    },
+    // Bounded recovery-only release of the currently held native capability.
+    // It is deliberately separate from ordinary completion/blocking and uses
+    // the same pilot/epoch guard as every other write. The caller must re-claim
+    // the SAME task id with a fresh token and require epoch+1 before any spawn.
+    async releaseForRecovery(taskId, epoch) {
+      requireRole(role, 'complete');
+      const claim = claimFor(taskId, epoch);
+      if (typeof claim.release !== 'function') throw new Error('native held release is unavailable');
+      await allowEffect(taskId, 'claimed', epoch);
+      await claim.release();
+      held.delete(taskId);
     },
     async block(taskId, epoch, reason) {
       const claim = claimFor(taskId, epoch);

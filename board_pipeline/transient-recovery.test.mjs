@@ -100,3 +100,13 @@ test('transient recovery never classifies prose or a prompt quoting a failure', 
     assert.equal(classify(value).recoverable, false, JSON.stringify(value));
   }
 });
+
+test('transient recovery rejects conflicting quota resets and uses the latest valid indication', async () => {
+  const { classifyTransientFailure: classify } = await contract();
+  const base = input({ status: 429, retryAfterMs: 1000 });
+  assert.equal(classify({ ...base, until: new Date(1000 + 6 * 60 * 60 * 1000 + 1).toISOString() }).recoverable, false);
+  assert.deepEqual(classify({ ...base, until: new Date(5000).toISOString() }),
+    { recoverable: true, kind: 'quota_exhausted', retryAfterMs: 4005 });
+  assert.deepEqual(classify({ ...base, until: new Date(2000).toISOString() }),
+    { recoverable: true, kind: 'quota_exhausted', retryAfterMs: 1005 });
+});

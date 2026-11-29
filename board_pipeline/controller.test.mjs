@@ -2288,7 +2288,7 @@ async function transientRecoveryLab(t, { observation = {}, inspect = {} } = {}) 
   x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: x.cfg.route.base, ...inspect });
   let current = {
     state: 'exited', exitCode: 137, completed: false,
-    workerStoppedEvidence: true, sessionId: 'session-1',
+    workerStoppedEvidence: true, workerBoundEvidence: true, sessionId: 'session-1',
     ...observation,
   };
   x.cfg.submissions.read = async (attempt, after) => current === null ? undefined
@@ -2468,3 +2468,103 @@ for (const [label, result] of [
     assert.equal(x.effects.spawn, 1);
   });
 }
+
+test('transient recovery cooldown lets a late bound inbox submission win while waiting', async t => {
+  const x = await transientRecoveryLab(t);
+  await x.tick();
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  x.setObservation({
+    state: 'exited', exitCode: 137, completed: false,
+    workerStoppedEvidence: true, sessionId: 'session-1',
+    submission: {
+      task_id: x.cfg.route.taskId, epoch: 1, attempt_id: (await x.cfg.state.load()).attemptId,
+      worker_thread_id: (await x.cfg.state.load()).threadId, candidate_sha: 'c'.repeat(40),
+    },
+  });
+  assert.equal((await x.tick()).phase, 'done');
+  assert.equal(x.resumes.length, 0);
+  assert.equal(x.effects.verify, 1);
+  assert.equal((await x.cfg.state.load()).transientRecoveries, 1,
+    'the already entered wait stays accounted, but no recovery effect runs');
+});
+
+test('transient recovery cooldown refuses restart when the unsuccessful-turn handoff is invalid', async t => {
+  const x = await transientRecoveryLab(t, { observation: { handoffError: true } });
+  await x.tick();
+  const out = await x.tick();
+  assert.notEqual(out.phase, 'cooldown_wait');
+  assert.equal(x.resumes.length, 0);
+  assert.equal((await x.cfg.state.load()).transientRecoveries ?? 0, 0);
+  assert.equal(x.effects.verify, 0);
+});
+
+test('transient recovery cooldown stops a proved provider-outage live agent only once and reprobes before waiting', async t => {
+  const until = new Date(61_000).toISOString();
+  const x = await transientRecoveryLab(t, { observation: {
+    state: 'blocked', exitCode: undefined, reason: 'quota_exhausted', until,
+    workerStoppedEvidence: false,
+  } });
+  const stops = [];
+  x.cfg.bb.stop = async id => {
+    stops.push(id);
+    x.setObservation({ state: 'exited', exitCode: 1, completed: false,
+      reason: 'quota_exhausted', until, workerStoppedEvidence: true, sessionId: 'session-1' });
+    return { stopped: true };
+  };
+  await x.tick();
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  assert.deepEqual(stops, ['thr_rec1']);
+  assert.equal(x.resumes.length, 0);
+  assert.equal((await x.cfg.state.load()).transientRecoveries, 1);
+});
+
+test('transient recovery cooldown never stops a live agent merely for a tail quoting HTTP 429', async t => {
+  const x = await transientRecoveryLab(t, { observation: {
+    state: 'blocked', exitCode: undefined, tail: 'worker printed HTTP 429 in prose',
+    workerStoppedEvidence: false,
+  } });
+  const stops = [];
+  x.cfg.bb.stop = async id => { stops.push(id); return { stopped: true }; };
+  await x.tick();
+  const out = await x.tick();
+  assert.notEqual(out.phase, 'cooldown_wait');
+  assert.deepEqual(stops, []);
+  assert.equal(x.resumes.length, 0);
+});
+
+test('transient recovery cooldown reproof uses the original quota evidence time rather than expiring at the deadline', async t => {
+  const until = new Date(31_000).toISOString();
+  const x = await transientRecoveryLab(t, { observation: {
+    exitCode: 1, reason: 'quota_exhausted', until,
+  } });
+  await x.tick();
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  const waiting = await x.cfg.state.load();
+  assert.ok(waiting.resumeAt > 31_000, 'deterministic jitter is part of the persisted deadline');
+  x.setNow(waiting.resumeAt);
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.resumes.length, 1);
+});
+
+test('transient recovery confirmed resumes consume the ordinary crash budget', async t => {
+  const x = await transientRecoveryLab(t);
+  await x.tick();
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  x.setNow(31_000);
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal((await x.cfg.state.load()).crashResumes, 1);
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  x.setNow(61_000);
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal((await x.cfg.state.load()).crashResumes, 2);
+});
+
+test('transient recovery never legacy-resumes an unknown raw exit 137', async t => {
+  const x = await transientRecoveryLab(t, { observation: {
+    workerStoppedEvidence: undefined, sessionId: undefined, workerBoundEvidence: undefined,
+  } });
+  await x.tick();
+  const out = await x.tick();
+  assert.notEqual(out.phase, 'working');
+  assert.equal(x.resumes.length, 0);
+});

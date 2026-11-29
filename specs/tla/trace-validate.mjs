@@ -10,6 +10,7 @@ import { requireGreen, runTlc } from './check.mjs';
 import { normalizeCheckpoint } from '../../board_pipeline/checkpoint.mjs';
 
 const kinds = { claiming: 'phase', launching: 'phase', working: 'phase', checking: 'phase',
+  cooldown_wait: 'phase', resuming: 'phase', reclaiming: 'phase',
   returning: 'phase', blocking: 'phase', done: 'completed', uncertain: 'uncertain',
   hold: 'hold', lease_lost: 'lease_lost' };
 const terminal = new Set(['done', 'hold', 'lease_lost', 'uncertain']);
@@ -17,7 +18,7 @@ const sha = v => typeof v === 'string' && /^[0-9a-f]{40}$/.test(v);
 const text = v => typeof v === 'string' && v.length > 0;
 
 function project(ndjson) {
-  const attempts = new Map(), launches = new Map(), epochs = new Map(), rows = [];
+  const attempts = new Map(), launches = new Map(), epochs = new Map(), reclaims = new Map(), rows = [];
   let lastSeq = 0, line = 0;
   for (const raw of ndjson.split('\n')) {
     line++;
@@ -48,10 +49,10 @@ function project(ndjson) {
     if (e.phase === 'claiming' && e.kind !== 'checkpoint') {
       if (a || e.epoch !== undefined) fail('duplicate claim');
       attempts.set(e.attempt_id, { phase: 'claiming', task: e.task_id, project: e.project, channel: e.channel,
-        writers: new Set(), seen: new Set() });
+        writers: new Set(), seen: new Set(), recoveries: 0 });
       continue;
     }
-    if (!a || terminal.has(a.phase)) fail('missing claim or event after terminal');
+    if (!a || terminal.has(a.phase) || a.phase === 'retired') fail('missing claim or event after terminal');
     if (e.kind === 'checkpoint') {
       if (!normalizeCheckpoint(e.checkpoint, e.phase)) fail('invalid checkpoint');
       if ((a.task === undefined) !== (e.task_id === undefined) ||
@@ -75,13 +76,28 @@ function project(ndjson) {
     const thread = e.detail?.threadId;
     if (text(thread)) a.writers.add(thread);
     if (e.phase === 'launching') {
+      const predecessor = reclaims.get(task);
+      if (predecessor && predecessor !== a) {
+        if (a.phase !== 'claiming' || a.epoch !== predecessor.epoch + 1) fail('reclaim epoch mismatch');
+        a.recoveries = predecessor.recoveries;
+        reclaims.delete(task);
+        predecessor.phase = 'retired';
+      }
       launches.set(key, (launches.get(key) ?? 0) + 1);
       if (a.phase !== 'claiming' && launches.get(key) === 1) fail('launch without claim');
+    } else if (e.phase === 'cooldown_wait') {
+      if (a.phase !== 'working' || !text(thread) || a.pending !== undefined) fail('invalid cooldown entry');
+      if (e.detail.transientRecoveries !== a.recoveries + 1) fail('recovery counter mismatch');
+      a.recoveries++;
+    } else if (e.phase === 'resuming' || e.phase === 'reclaiming') {
+      if (a.phase !== 'cooldown_wait' || !text(thread) || e.detail.workerStoppedEvidence !== true ||
+          e.detail.transientRecoveries !== a.recoveries) fail('unproved recovery intent');
+      if (e.phase === 'reclaiming') reclaims.set(task, a);
     } else if (e.phase === 'working') {
-      if (!['launching', 'returning'].includes(a.phase) || !text(thread)) fail('working without worker receipt');
+      if (!['launching', 'returning', 'resuming'].includes(a.phase) || !text(thread)) fail('working without worker receipt');
       a.feedback = a.phase === 'returning';
     } else if (e.phase === 'checking') {
-      if (a.phase !== 'working' || !sha(e.detail?.sha) || !text(thread) || a.seen.has(e.detail.sha)) {
+      if (!['working', 'cooldown_wait'].includes(a.phase) || !sha(e.detail?.sha) || !text(thread) || a.seen.has(e.detail.sha)) {
         fail('invalid or reused checking subject');
       }
       a.pending = e.detail.sha;
@@ -97,6 +113,7 @@ function project(ndjson) {
     a.phase = e.phase;
     rows.push({ line, epoch: a.epoch, currentEpoch: epochs.get(task), writers: a.writers.size,
       launches: launches.get(key) ?? 0, done: e.phase === 'done',
+      recoveries: a.recoveries, waiting: e.phase === 'cooldown_wait', stopped: e.detail?.workerStoppedEvidence === true,
       candidate: e.phase === 'done' ? e.detail.sha : 'none', checked: a.pending ?? 'none' });
   }
   if (!rows.length) throw new Error('no bound controller phase events');
@@ -110,6 +127,7 @@ function checkObserved(row) {
   const fail = name => { throw new Error(`events.ndjson:${row.line}: ${name}`); };
   if (row.writers > 1) fail('SingleLiveWriter');
   if (row.launches > 1) fail('NoDuplicateSpawn');
+  if (row.recoveries > 2 || (row.waiting && (!row.stopped || row.recoveries < 1))) fail('BoundedTransientRecovery');
   if (!row.done) return;
   if (row.checked === 'none') fail('NoBlindRoundClose');
   if (row.epoch !== row.currentEpoch || row.candidate !== row.checked) fail('NoStaleCommit');
@@ -144,6 +162,7 @@ TraceInit == Init /\\ cursor = 1
 TraceNext == cursor < Len(Rows) /\\ cursor' = cursor + 1 /\\ UNCHANGED vars
 TraceSingleLiveWriter == Observed!SingleLiveWriter
 TraceNoDuplicateSpawn == Observed!NoDuplicateSpawn
+TraceBoundedTransientRecovery == RecoveryBound(Row.recoveries, Row.waiting, Row.stopped)
 TraceNoStaleCommit == Row.checked # "none" => Observed!NoStaleCommit
 TraceNoBlindRoundClose == Observed!NoBlindRoundClose
 ====`;
@@ -153,7 +172,7 @@ TraceNoBlindRoundClose == Observed!NoBlindRoundClose
     await writeFile(path, module);
     const base = await readFile(new URL('ControllerProtocol.cfg', import.meta.url), 'utf8');
     const config = base.split('SPECIFICATION Spec')[0] + 'INIT TraceInit\nNEXT TraceNext\n' +
-      ['SingleLiveWriter', 'NoDuplicateSpawn', 'NoStaleCommit', 'NoBlindRoundClose']
+      ['SingleLiveWriter', 'NoDuplicateSpawn', 'NoStaleCommit', 'NoBlindRoundClose', 'BoundedTransientRecovery']
         .map(name => `INVARIANT Trace${name}\n`).join('');
     requireGreen(await runTlc(path, config));
     return { engine, states: rows.length };

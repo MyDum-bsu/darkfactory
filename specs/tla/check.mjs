@@ -12,7 +12,8 @@ const spec = join(here, 'ControllerProtocol.tla');
 const walMutants = ['SingleLiveWriter', 'NoDuplicateSpawn', 'NoStaleCommit',
   'NoWatermarkRegression', 'NoBlindRoundClose'];
 const productionMutants = { hc: 'HcReceiptAttested', scope: 'ScopeLocksDisjoint',
-  review: 'MergeReviewed', owner: 'MergeAuthorized', cas: 'MergeHeadCurrent', smoke: 'RebaseSmokePassed' };
+  review: 'MergeReviewed', owner: 'MergeAuthorized', cas: 'MergeHeadCurrent', smoke: 'RebaseSmokePassed',
+  CooldownDoubleSpawn: 'NoDuplicateSpawn' };
 
 export async function runTlc(module, config) {
   const jar = process.env.TLA_TOOLS_JAR;
@@ -45,26 +46,27 @@ export function requireGreen({ code, out }) {
 async function main() {
   const start = performance.now();
   const base = await readFile(join(here, 'ControllerProtocol.cfg'), 'utf8');
-  const safety = Object.values(productionMutants).map(i => `INVARIANT ${i}\n`).join('');
+  const safety = [...new Set(Object.values(productionMutants))].filter(i => !base.split('\n').includes(`INVARIANT ${i}`))
+    .map(i => `INVARIANT ${i}\n`).join('');
   requireGreen(await runTlc(spec, base + safety));
   console.log('base: OK');
-  async function mutant(cfg, invariant) {
+  async function mutant(cfg, invariant, fault = invariant) {
     const { code, out } = await runTlc(spec, cfg);
     const violations = [...out.matchAll(/Invariant (\w+) is violated\./g)].map(m => m[1]);
     if (code !== 12 || violations.length !== 1 || violations[0] !== invariant) {
       throw new Error(`expected exit 12 (${invariant}), got ${code}: ${out.slice(-2500)}`);
     }
-    console.log(`mutant: OK (exit 12, ${invariant})`);
+    console.log(`mutant: OK (exit 12, ${invariant})${fault === invariant ? '' : ` [${fault}]`}`);
   }
   for (const [i, name] of walMutants.entries()) {
     await mutant(await readFile(join(here, `Mutant${i + 1}_${name}.cfg`), 'utf8'), name);
   }
   for (const [fault, name] of Object.entries(productionMutants)) {
-    await mutant(`${base}${safety}CONSTANT ProductionFault = "${fault}"\n`, name);
+    await mutant(`${base}${safety}CONSTANT ProductionFault = "${fault}"\n`, name, fault);
   }
   const seconds = (performance.now() - start) / 1000;
   if (seconds > 30) throw new Error(`TLC budget exceeded: ${seconds.toFixed(1)}s > 30s`);
-  console.log(`tla-check: 5/5 mutants caught (WAL), 6/6 production mutants caught, ${seconds.toFixed(1)}s`);
+  console.log(`tla-check: 5/5 mutants caught (WAL), 7/7 production mutants caught, ${seconds.toFixed(1)}s`);
   // This is the existing integration entry point; do not leave trace tests orphaned.
   // conformance.test.mjs invokes this gate inside node:test. Inheriting its
   // child marker makes `node --test` silently skip the entire nested suite.

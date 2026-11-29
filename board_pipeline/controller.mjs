@@ -13,9 +13,10 @@ import { PilotDenied } from './pilot-gate.mjs';
 import { isTransientBoardError } from './native-board.mjs';
 import { validateSubmissionNotes } from './scope-fence.mjs';
 import { readWorkerCheckpoint } from './checkpoint.mjs';
+import { classifyTransientFailure, MAX_COOLDOWN_MS, MAX_TRANSIENT_RECOVERIES } from './transient-recovery.mjs';
 
 const TERMINAL = new Set(['done', 'hold', 'uncertain', 'lease_lost']);
-const IN_FLIGHT = new Set(['claiming', 'launching', 'checking', 'returning', 'blocking']);
+const IN_FLIGHT = new Set(['claiming', 'launching', 'checking', 'returning', 'blocking', 'resuming', 'reclaiming']);
 const PHASE_LABELS = Object.freeze({
   claiming: 'Claiming task',
   launching: 'Launching worker',
@@ -273,8 +274,8 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // workerSelector (опционально, обратная совместимость) реализует политику выбора
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
-  recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
-  checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs = 90 * 60 * 1000 }) {
+  authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
+  checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs = 90 * 60 * 1000, now = Date.now }) {
   const workerRuntime = worker ?? bb;
   checkRoute(route);
   // Wall-clock бюджет фазы 'working': зависший воркер не может продлевать
@@ -303,7 +304,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       : 'phase';
     eventBus?.emit({ kind, phase, task_id: attempt.task_id, attempt_id: attempt.attempt_id,
       epoch: attempt.epoch, reason: record.reason ?? null, role: 'controller',
-      detail: { threadId: record.threadId ?? null, sha: record.sha ?? null } });
+      detail: { threadId: record.threadId ?? null, sha: record.sha ?? null,
+        ...((['cooldown_wait', 'resuming', 'reclaiming'].includes(phase)) ? {
+          workerStoppedEvidence: record.workerStoppedEvidence === true,
+          transientRecoveries: Number.isSafeInteger(record.transientRecoveries) ? record.transientRecoveries : 0,
+        } : {}) } });
   };
   const emitCheckpoint = checkpoint => {
     if (!record?.phase || !checkpoint) return;
@@ -687,7 +692,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return reconcileInFlight();
     }
   }
-  if (record.phase !== 'working' && !recheck && !recoveredChecking) throw new Error('Unknown attempt state');
+  if (!['working', 'cooldown_wait'].includes(record.phase) && !recheck && !recoveredChecking) throw new Error('Unknown attempt state');
 
   // After process restart the adapter can recover the same held capability. It cannot re-claim.
   // Fail-closed различение сбоев обновления аренды: повторяются ТОЛЬКО
@@ -763,6 +768,181 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     }
     return visible();
   };
+  const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+  const deterministicJitterMs = () => {
+    const digest = createHash('sha256').update(String(record.attemptId ?? '')).digest();
+    return 1 + digest[0] + digest[1] * 3; // deterministic positive jitter, bounded below 1.1s
+  };
+  const recoveryCount = () => record.transientRecoveries === undefined ? 0 : record.transientRecoveries;
+  const validCooldownState = () => {
+    if (record.phase !== 'cooldown_wait') return true;
+    const count = record.transientRecoveries;
+    const due = record.resumeAt;
+    const since = record.cooldownSince;
+    return Number.isSafeInteger(count) && count >= 1 && count <= MAX_TRANSIENT_RECOVERIES &&
+      record.workerStoppedEvidence === true && Number.isSafeInteger(due) && Number.isSafeInteger(since) && due > since &&
+      due - since <= MAX_COOLDOWN_MS && now() >= since && now() - since <= MAX_COOLDOWN_MS;
+  };
+  const recoveryEvidenceOf = observation => Object.fromEntries([
+    'reason', 'status', 'until', 'retryAfterMs', 'state', 'exitCode', 'missing',
+  ].filter(key => observation[key] !== undefined).map(key => [key, observation[key]]));
+  const classifyRecoveryObservation = observation => classifyTransientFailure({
+    ...observation,
+    nowMs: now(),
+    jitterMs: deterministicJitterMs(),
+    transientRecoveries: recoveryCount(),
+  });
+  const inspectRecoveryWorktree = async () => {
+    if (typeof workerRuntime.inspectWorktree !== 'function') return null;
+    const inspected = await workerRuntime.inspectWorktree(attempt).catch(() => null);
+    return inspected && typeof inspected === 'object' ? inspected : null;
+  };
+  const cleanBaseProved = inspected => inspected?.clean === true && inspected?.head === route.base;
+  const recoveryEnrollment = async (sessionId, inspected, stage = 'claimed') => {
+    if (typeof authorizeRecovery === 'function') {
+      return await authorizeRecovery({ attempt: attemptOf(record, route), stage, sessionId, contract: record.contract,
+        route, worktree: inspected }) === true;
+    }
+    return await authorize(stage, record.taskId ?? route.taskId) === true;
+  };
+  const recoveryAdmission = async (sessionId, inspected) =>
+    await leaseAlive() && await recoveryEnrollment(sessionId, inspected);
+  const rejectTransientWithoutLegacy = async (reason, currentTurnSeq, extra = {}) =>
+    stopWith(reason, { crashResumes: Number.isSafeInteger(record.crashResumes) ? record.crashResumes : 0,
+      transientRecoveries: recoveryCount(), ...extra }, 'transient evidence rejected');
+
+  const enterTransientCooldown = async (observation, classification, currentTurnSeq) => {
+    if (observation.workerStoppedEvidence !== true) {
+      return rejectTransientWithoutLegacy('transient_recovery_stop_unproved', currentTurnSeq);
+    }
+    const inspected = await inspectRecoveryWorktree();
+    const sessionId = typeof observation.sessionId === 'string' && SESSION_ID.test(observation.sessionId)
+      ? observation.sessionId : null;
+    if (!sessionId && !cleanBaseProved(inspected)) {
+      return rejectTransientWithoutLegacy('transient_recovery_reclaim_unproved', currentTurnSeq);
+    }
+    const at = now();
+    const resumeAt = at + classification.retryAfterMs;
+    // One bounded recovery is consumed at wait entry. The failed turn watermark
+    // deliberately remains unchanged, so the same terminal observation can be
+    // re-read and independently re-proved at the due boundary.
+    await save({ phase: 'cooldown_wait', resumeAt, cooldownSince: at,
+      transientRecoveries: recoveryCount() + 1, sessionId, reason: classification.kind,
+      workerStoppedEvidence: true, recoveryEvidence: recoveryEvidenceOf(observation), intent: null });
+    return visible();
+  };
+
+  const finishNamedResume = async (inspected, sessionId, currentTurnSeq) => {
+    if (!await recoveryAdmission(sessionId, inspected)) {
+      return rejectTransientWithoutLegacy('transient_recovery_not_authorized', currentTurnSeq);
+    }
+    // WAL before the external effect. Any interruption or lost acknowledgement
+    // is uncertain and is never converted into a retry of the same resume.
+    await save({ phase: 'resuming', intent: { kind: 'resume', attemptId: record.attemptId,
+      epoch: record.epoch, sessionId, turnSeq: currentTurnSeq } });
+    let resumed;
+    try {
+      resumed = await workerRuntime.resume({ attempt, sessionId, turnSeq: currentTurnSeq,
+        reason: record.reason, crashResumes: Number.isSafeInteger(record.crashResumes) ? record.crashResumes : 0 });
+    } catch {
+      resumed = null;
+    }
+    if (resumed?.resumed !== true || resumed.threadId !== attempt.bb_thread_id || resumed.confirmed === false) {
+      await save({ phase: 'uncertain', reason: 'resume_outcome_unconfirmed',
+        receipt: { status: 'unconfirmed' } });
+      return visible();
+    }
+    const crashResumes = Number.isSafeInteger(record.crashResumes) ? record.crashResumes : 0;
+    await save({ phase: 'working', turnSeq: 0, crashResumes: crashResumes + 1,
+      cooldownElapsedMs: (record.cooldownElapsedMs ?? 0) + now() - record.cooldownSince,
+      intent: null, reason: undefined,
+      receipt: { kind: 'resume', confirmed: 'transient_recovery', threadId: attempt.bb_thread_id } });
+    return visible();
+  };
+
+  const reclaimCleanAttempt = async (inspected, currentTurnSeq) => {
+    if (!cleanBaseProved(inspected) || !await recoveryAdmission(null, inspected) ||
+        typeof board.releaseForRecovery !== 'function') {
+      return rejectTransientWithoutLegacy('transient_recovery_reclaim_unproved', currentTurnSeq);
+    }
+    const taskId = record.taskId ?? route.taskId;
+    const oldEpoch = record.epoch;
+    const nextAttemptId = randomUUID();
+    const nextToken = randomBytes(32).toString('base64url');
+    await save({ phase: 'reclaiming', intent: { kind: 'reclaim', attemptId: record.attemptId,
+      epoch: oldEpoch, taskId } });
+    try {
+      // Native epoch+token re-acquisition of the same task. There is no
+      // save(null), no claimReady scan and no fresh task selection.
+      await board.releaseForRecovery(taskId, oldEpoch);
+      const ready = await board.lookup(taskId).catch(() => null);
+      const readyInspected = await inspectRecoveryWorktree();
+      if (ready?.state !== 'ready' || ready.epoch !== oldEpoch ||
+          !cleanBaseProved(readyInspected) || !await recoveryEnrollment(null, readyInspected, 'ready')) {
+        throw new Error('recovery ready authorization failed');
+      }
+      await save({ phase: 'claiming', attemptId: nextAttemptId, token: nextToken,
+        epoch: undefined, until: undefined, threadId: null, sha: null, turnSeq: 0,
+        intent: null, receipt: null });
+      const claim = await board.claim(taskId, { token: nextToken });
+      if (claim?.epoch !== oldEpoch + 1) throw new Error('recovery claim epoch mismatch');
+      await save({ phase: 'launching', epoch: claim.epoch, until: claim.until,
+        intent: { kind: 'spawn', attemptId: nextAttemptId, epoch: claim.epoch, marker: nextAttemptId } });
+      // Post-claim admission is re-proved in effect order immediately before
+      // the one replacement spawn: route/contract authorization, clean base,
+      // then the held epoch capability. No stale pre-release proof is reused.
+      const postclaimInspected = await inspectRecoveryWorktree();
+      if (!cleanBaseProved(postclaimInspected) ||
+          !await recoveryAdmission(null, postclaimInspected)) {
+        throw new Error('recovery postclaim authorization failed');
+      }
+      const proof = await board.verifyHeld(taskId, claim.epoch).catch(() => null);
+      if (proof?.epoch !== claim.epoch) throw new Error('recovery claim not held');
+      const launched = await workerRuntime.spawn({ ...attemptOf(record, route), bb_thread_id: undefined });
+      if (!confirmedThreadId(launched?.threadId)) throw new Error('recovery spawn unconfirmed');
+      await save({ phase: 'working', threadId: launched.threadId, writerStartedAt: Date.now(),
+        workingSince: Date.now(), cooldownElapsedMs: 0, turnSeq: 0, reason: undefined,
+        receipt: { kind: 'spawn', threadId: launched.threadId, confirmed: 'transient_reclaim' } });
+    } catch {
+      await save({ phase: 'uncertain', reason: 'reclaim_outcome_unconfirmed',
+        receipt: { status: 'unconfirmed' } });
+    }
+    return visible();
+  };
+
+  const executeDueTransientRecovery = async (observation, currentTurnSeq) => {
+    if (!validCooldownState()) {
+      return rejectTransientWithoutLegacy('transient_recovery_state_invalid', currentTurnSeq);
+    }
+    const count = recoveryCount();
+    const savedEvidence = record.recoveryEvidence;
+    if (savedEvidence === null || typeof savedEvidence !== 'object' || Array.isArray(savedEvidence)) {
+      return rejectTransientWithoutLegacy('transient_recovery_state_invalid', currentTurnSeq);
+    }
+    // Reproof uses the originally recognized cause. Killing the provider process
+    // may erase its status or turn the exit into 143/not_found; that must not
+    // reclassify a quota outage as spot preemption or discard its original delay.
+    const classification = classifyTransientFailure({ ...savedEvidence,
+      nowMs: record.cooldownSince,
+      jitterMs: deterministicJitterMs(), transientRecoveries: count - 1,
+      sessionId: savedEvidence.sessionId ?? record.sessionId });
+    const recordedSession = typeof record.sessionId === 'string' ? record.sessionId : null;
+    if (classification.recoverable !== true || classification.kind !== record.reason ||
+        observation.workerStoppedEvidence !== true ||
+        (observation.sessionId !== undefined && observation.sessionId !== recordedSession)) {
+      return rejectTransientWithoutLegacy('transient_recovery_reprobe_failed', currentTurnSeq);
+    }
+    const inspected = await inspectRecoveryWorktree();
+    const sessionId = typeof record.sessionId === 'string' && SESSION_ID.test(record.sessionId)
+      ? record.sessionId : null;
+    const crashResumes = record.crashResumes ?? 0;
+    if (!Number.isSafeInteger(crashResumes) || crashResumes < 0) {
+      return rejectTransientWithoutLegacy('transient_recovery_state_invalid', currentTurnSeq);
+    }
+    if (sessionId && crashResumes < 2) return finishNamedResume(inspected, sessionId, currentTurnSeq);
+    return reclaimCleanAttempt(inspected, currentTurnSeq);
+  };
+
   // Wall-clock бюджет фазы 'working' стартует с первого тика, наблюдающего
   // фазу, и не сбрасывается кругами доработки: записанное значение переживает
   // рестарты процесса, поэтому продление аренды не обнуляет часы. Тот же
@@ -796,16 +976,34 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       ? record.recoverySeq : 0) + 1;
     await save({ checkingRecovered: true, recoverySeq });
   } else {
-    const observation = await submissions.read(attempt, after);
-    // GUARD:NoWatermarkRegression — ход не новее watermark никогда не засчитывается
-    // за ответ на уже отправленный feedback.
+    const cooling = record.phase === 'cooldown_wait';
+    let observation;
+    try {
+      observation = await submissions.read(attempt, after);
+    } catch (error) {
+      if (!cooling) throw error;
+      turnSeq = after;
+      return stopWith('transient_recovery_reprobe_failed',
+        { transientRecoveries: recoveryCount() }, 'due re-probe read failed');
+    }
+    // GUARD:NoWatermarkRegression: a wait does not consume the failed turn.
     if (!observation || !Number.isSafeInteger(observation.turnSeq) ||
         (!hazards.staleTurnWatermark && observation.turnSeq <= after)) {
+      if (cooling && !validCooldownState()) {
+        turnSeq = after;
+        return stopWith('transient_recovery_state_invalid',
+          { transientRecoveries: recoveryCount() }, 'invalid cooldown state');
+      }
+      if (cooling && Number.isSafeInteger(record.resumeAt) && now() >= record.resumeAt) {
+        turnSeq = after;
+        return stopWith('transient_recovery_reprobe_failed',
+          { transientRecoveries: recoveryCount() }, 'missing due re-probe');
+      }
       // Зависший воркер не продлевает аренду бесконечно: свежего хода нет,
       // а wall-clock бюджет фазы 'working' исчерпан — воркер останавливается
       // best-effort, карточка видимо блокируется для владельца.
       if (record.phase === 'working' && Number.isFinite(record.workingSince) &&
-          Date.now() - record.workingSince > workingTimeoutMs) {
+          Date.now() - record.workingSince - (record.cooldownElapsedMs ?? 0) > workingTimeoutMs) {
         if (typeof workerRuntime.stop === 'function') {
           try { await workerRuntime.stop(record.threadId); } catch { /* best effort: стоп не отменяет блок */ }
         }
@@ -818,16 +1016,90 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     }
     submission = observation.submission;
     turnSeq = observation.turnSeq;
+    if (record.intent?.kind === 'stop_transient' && submission == null) {
+      await save({ phase: 'uncertain', reason: 'transient_stop_interrupted' });
+      return visible();
+    }
+    const recoveryEnriched = Object.hasOwn(observation, 'workerStoppedEvidence') ||
+      Object.hasOwn(observation, 'workerBoundEvidence') || Object.hasOwn(observation, 'sessionId') ||
+      Object.hasOwn(observation, 'reason') || Object.hasOwn(observation, 'status') ||
+      Object.hasOwn(observation, 'until') || Object.hasOwn(observation, 'retryAfterMs');
+    if (cooling) {
+      if (observation.handoffError === true || submission === null) {
+        return rejectTransientWithoutLegacy('transient_recovery_handoff_invalid', turnSeq);
+      }
+      if (submission === undefined) {
+        if (!validCooldownState()) {
+          return rejectTransientWithoutLegacy('transient_recovery_state_invalid', turnSeq);
+        }
+        if (now() < record.resumeAt) return visible();
+        return executeDueTransientRecovery(observation, turnSeq);
+      }
+    }
     // A legacy record remembers its checked SHA, but not which BB turn produced it.
-    // Запись после crash-resume — не legacy: watermark там сброшен осознанно,
-    // и ход свежего терминала обязан обрабатываться обычным путём.
-    if (!after && !(record.crashResumes > 0) && record.seenShas.length &&
+    // Strictly enriched HC observations are fresh evidence even at the same numeric
+    // turn and must not be hidden by that legacy compatibility branch.
+    if (!after && !(record.crashResumes > 0) && !(record.transientRecoveries > 0) &&
+        record.seenShas.length && !recoveryEnriched &&
         (!submission || record.seenShas.includes(submission.candidate_sha))) {
       return visible();
     }
+
+    const terminalWithoutSubmission = submission === undefined &&
+      ['idle', 'done', 'blocked', 'exited'].includes(observation.state);
+    if (terminalWithoutSubmission && observation.handoffError === true) {
+      return rejectTransientWithoutLegacy('transient_recovery_handoff_invalid', turnSeq);
+    }
+    if (terminalWithoutSubmission) {
+      const classification = classifyRecoveryObservation(observation);
+      if (classification.recoverable === true) {
+        if (observation.state === 'exited') {
+          return enterTransientCooldown(observation, classification, turnSeq);
+        }
+        if (classification.kind === 'spot_preemption') {
+          return rejectTransientWithoutLegacy('transient_recovery_not_recoverable', turnSeq);
+        }
+        // A live provider outage may stop only the exact bound task/attempt/thread.
+        // The durable intent makes an interrupted stop ambiguous instead of repeatable.
+        if (observation.workerBoundEvidence !== true) {
+          return rejectTransientWithoutLegacy('transient_recovery_binding_unproved', turnSeq);
+        }
+        if (typeof workerRuntime.stop !== 'function') {
+          return rejectTransientWithoutLegacy('transient_recovery_stop_unavailable', turnSeq);
+        }
+        await save({ intent: { kind: 'stop_transient', attemptId: record.attemptId,
+          epoch: record.epoch, threadId: record.threadId, turnSeq } });
+        const stopped = await workerRuntime.stop(record.threadId).catch(() => null);
+        if (stopped?.stopped !== true) {
+          return rejectTransientWithoutLegacy('transient_recovery_stop_unproved', turnSeq);
+        }
+        const reprobed = await submissions.read(attempt, after).catch(() => null);
+        if (!reprobed || !Number.isSafeInteger(reprobed.turnSeq) || reprobed.turnSeq <= after ||
+            reprobed.handoffError === true || reprobed.submission === null) {
+          return rejectTransientWithoutLegacy('transient_recovery_reprobe_failed', turnSeq);
+        }
+        if (reprobed.submission !== undefined && reprobed.submission !== null) {
+          submission = reprobed.submission;
+          turnSeq = reprobed.turnSeq;
+        } else {
+          if (reprobed.workerStoppedEvidence !== true) {
+            return rejectTransientWithoutLegacy('transient_recovery_reprobe_failed', reprobed.turnSeq);
+          }
+          const sessionId = reprobed.sessionId ?? observation.sessionId;
+          const proved = { ...observation, workerStoppedEvidence: true,
+            ...(sessionId === undefined ? {} : { sessionId }) };
+          return enterTransientCooldown(proved, classification, reprobed.turnSeq);
+        }
+      }
+    }
+
     const workerCrashed = observation.state === 'exited' && observation.exitCode !== 0 &&
-      (submission === undefined || submission === null);
+      submission === undefined;
     if (workerCrashed) {
+      if (recoveryEnriched || observation.missing === true ||
+          observation.exitCode === 137 || observation.exitCode === 143) {
+        return rejectTransientWithoutLegacy('transient_recovery_not_recoverable', turnSeq);
+      }
       const crashResumes = Number.isSafeInteger(record.crashResumes) ? record.crashResumes : 0;
       if (crashResumes < 2 && typeof workerRuntime.resume === 'function') {
         let resumeFailed = false;
@@ -839,9 +1111,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         }
         if (!resumeFailed && resumed?.resumed !== false && resumed?.confirmed !== false &&
             (resumed?.threadId === undefined || resumed.threadId === attempt.bb_thread_id)) {
-          // Свежий возобновлённый терминал нумерует ходы заново с 1: watermark
-          // упавшего терминала masked бы ход 1 (observeTurn(after=1) ждал бы ход
-          // 2, который никогда не наступит) — сброс до 0 при подтверждённом resume.
+          // A confirmed fresh terminal numbers turns from one; reset only this
+          // legacy local watermark while preserving the SHA history.
           await save({ phase: 'working', turnSeq: 0, crashResumes: crashResumes + 1,
             receipt: { kind: 'resume', confirmed: 'started' } });
           return visible();

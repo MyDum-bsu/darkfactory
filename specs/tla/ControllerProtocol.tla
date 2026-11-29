@@ -40,7 +40,8 @@ VARIABLES
     commitEpoch,         \* эпоха, под которой карточка закрыта
     reworkRounds,        \* число раундов доработки: 0..3
     progressMade,        \* был ли зарегистрирован реальный прогресс
-    production           \* bounded hc/queue/scheduler projection (see ProductionNext)
+    production,          \* bounded hc/queue/scheduler projection (see ProductionNext)
+    transientRecoveries  \* per card, including successor epochs
 
 walVars == <<boardState, boardEpoch, leaseAlive, ctrlPhase, walIntent, walReceipt,
           worktreeReserved, liveWriters, spawnOnWire, feedbackWire, spawnCount,
@@ -48,7 +49,7 @@ walVars == <<boardState, boardEpoch, leaseAlive, ctrlPhase, walIntent, walReceip
           lastTurnSeq, feedbackWatermark, acceptedTurnSeq, commitEpoch,
           reworkRounds, progressMade>>
 
-vars == <<walVars, production>>
+vars == <<walVars, production, transientRecoveries>>
 
 \* A second finite projection of the same route. Scheduler locks are sets of
 \* canonical (repo,path) atoms: a prefix/unknown scope covers its descendants.
@@ -70,6 +71,7 @@ ResetAttempt ==
 
 Init ==
     /\ production = ProdInit
+    /\ transientRecoveries = 0
     /\ boardState = "ready" /\ boardEpoch = 0 /\ leaseAlive = FALSE
     /\ ctrlPhase = "idle" /\ walIntent = "none" /\ walReceipt = "none"
     /\ worktreeReserved = FALSE /\ liveWriters = {}
@@ -427,6 +429,51 @@ WalNext ==
     \/ AcceptTurn \/ CheckDone \/ Verify \/ ChangePolicy \/ Complete
     \/ \E e \in 1..MaxEpoch : WriterDies(e)
 
+\* WriterDies is an independent external event, not an effect of observing a
+\* provider error. A stopped writer with a handoff still goes through checking.
+CooldownEnter ==
+    /\ ctrlPhase = "working" /\ boardState = "claimed" /\ leaseAlive
+    /\ liveWriters = {} /\ ~spawnOnWire /\ candidateDigest = "none"
+    /\ transientRecoveries < 2
+    /\ ctrlPhase' = "cooldown_wait" /\ transientRecoveries' = transientRecoveries + 1
+    /\ UNCHANGED <<boardState, boardEpoch, leaseAlive, walIntent, walReceipt,
+                   worktreeReserved, liveWriters, spawnOnWire, feedbackWire, spawnCount,
+                   candidateDigest, verifiedDigest, activePolicyDigest, pinnedPolicyDigest,
+                   lastTurnSeq, feedbackWatermark, acceptedTurnSeq, commitEpoch,
+                   reworkRounds, progressMade>>
+
+\* Elapsed time and availability of a bound session/clean checkout are abstracted
+\* nondeterministically. Stuttering represents the durable wait across restarts.
+CooldownDue ==
+    ctrlPhase = "cooldown_wait" /\ leaseAlive /\ boardState = "claimed"
+    /\ liveWriters = {} /\ ~spawnOnWire /\ candidateDigest = "none"
+
+CooldownResume ==
+    /\ CooldownDue /\ ctrlPhase' = "working"
+    /\ liveWriters' = {boardEpoch}
+    /\ UNCHANGED <<boardState, boardEpoch, leaseAlive, walIntent, walReceipt,
+                   worktreeReserved, spawnOnWire, feedbackWire, spawnCount, transientRecoveries,
+                   candidateDigest, verifiedDigest, activePolicyDigest, pinnedPolicyDigest,
+                   lastTurnSeq, feedbackWatermark, acceptedTurnSeq, commitEpoch,
+                   reworkRounds, progressMade>>
+
+CooldownReclaim ==
+    /\ CooldownDue /\ boardEpoch < MaxEpoch
+    /\ boardEpoch' = boardEpoch + 1 /\ ctrlPhase' = "claimed"
+    /\ ResetAttempt
+    /\ UNCHANGED <<boardState, leaseAlive, liveWriters, spawnCount, transientRecoveries,
+                   worktreeReserved, activePolicyDigest, pinnedPolicyDigest, commitEpoch>>
+
+\* Mutant #12 uses spawn instead of continuation, without acquiring a new epoch.
+CooldownDoubleSpawn ==
+    /\ ProductionFault = "CooldownDoubleSpawn" /\ ctrlPhase = "cooldown_wait"
+    /\ spawnCount' = [spawnCount EXCEPT ![boardEpoch] = @ + 1]
+    /\ ctrlPhase' = "launching" /\ spawnOnWire' = TRUE /\ walIntent' = "spawn"
+    /\ UNCHANGED <<boardState, boardEpoch, leaseAlive, walReceipt, worktreeReserved,
+                   liveWriters, feedbackWire, transientRecoveries, candidateDigest,
+                   verifiedDigest, activePolicyDigest, pinnedPolicyDigest, lastTurnSeq,
+                   feedbackWatermark, acceptedTurnSeq, commitEpoch, reworkRounds, progressMade>>
+
 \* Task 1 represents the hc writer. Its launch receipt is usable only after
 \* runHc observes a terminal address. The reservation survives missing acks.
 Reserve(t) ==
@@ -471,8 +518,10 @@ ProductionNext ==
        /\ production' = [production EXCEPT !.smokeSha = "rebased"]
 
 \* Explore the two projections as a union, not their Cartesian product.
-Next == \/ /\ production = ProdInit /\ WalNext /\ UNCHANGED production
-        \/ /\ ctrlPhase = "idle" /\ ProductionNext /\ UNCHANGED walVars
+Next == \/ /\ production = ProdInit /\ UNCHANGED production
+           /\ ( (WalNext /\ UNCHANGED transientRecoveries) \/ CooldownEnter
+                \/ CooldownResume \/ CooldownReclaim \/ CooldownDoubleSpawn )
+        \/ /\ ctrlPhase = "idle" /\ ProductionNext /\ UNCHANGED <<walVars, transientRecoveries>>
         \/ UNCHANGED vars  \* Safety only: waiting/quarantine is an intentional idle tick.
 Spec == Init /\ [][Next]_vars
 
@@ -491,6 +540,10 @@ SingleLiveWriter ==
 
 NoDuplicateSpawn ==
     \A e \in 1..MaxEpoch : spawnCount[e] <= 1
+
+RecoveryBound(n, waiting, stopped) == n \in 0..2 /\ (waiting => (stopped /\ n > 0))
+BoundedTransientRecovery ==
+    RecoveryBound(transientRecoveries, ctrlPhase = "cooldown_wait", liveWriters = {})
 
 NoStaleCommit ==
     boardState = "completed" =>

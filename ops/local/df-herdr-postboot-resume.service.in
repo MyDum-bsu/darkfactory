@@ -1,0 +1,18 @@
+# Render @NODE@, @REPO@ and @STATE_DIR@ before installation.
+# This arming step performs no HC I/O because Herdr core is not running yet.
+[Unit]
+Description=Arm interactive Herdr role session revival claims
+Wants=df-interactive-snapshot.timer
+Before=herdr-core.service df-interactive-snapshot.timer
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+UMask=0077
+NoNewPrivileges=true
+ExecStart=@NODE@ @REPO@/ops/local/df-interactive-sessions.mjs postboot --state-dir "@STATE_DIR@"
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=herdr-core.service

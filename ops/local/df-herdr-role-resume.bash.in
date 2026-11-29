@@ -1,0 +1,12 @@
+# Opt-in interactive bash startup hook. Render @NODE@, @REPO@, @AGY@, @HC@,
+# @STATE_DIR@, @SPACE@ and @ROLE@ before sourcing it from the selected role shell.
+_df_herdr_role_resume() {
+  local address session
+  address=${HC_TERMINAL_ID:-}
+  [[ $- == *i* && $address =~ ^t[0-9a-z]{1,12}$ ]] || return 0
+  session=$("@NODE@" "@REPO@/ops/local/df-interactive-sessions.mjs" claim "$$" "$address" "@SPACE@" "@ROLE@" --state-dir "@STATE_DIR@" --hc "@HC@" 2>/dev/null) || return 0
+  [[ $session =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || return 0
+  exec "@AGY@" --resume "$session" --dangerously-skip-permissions
+}
+_df_herdr_role_resume
+unset -f _df_herdr_role_resume

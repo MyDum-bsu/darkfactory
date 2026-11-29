@@ -204,11 +204,11 @@ for (const stage of ['get', 'send']) {
 }
 
 test('hc retires only a confirmed live shell replacement for a labeled worker', async () => {
-  const worker = (name, argv, foreground) => ({ state: 'live', address: 't9', labels: { 'darkfactory.executor': name }, argv, foreground });
+  const worker = (name, argv, foreground) => ({ state: 'live', keep: true, address: 't9', labels: { 'darkfactory.executor': name }, argv, foreground });
   for (const [terminal, respawned] of [
-    [worker('devin', ['/bin/bash'], { name: 'bash' }), true],
-    [worker('pi', ['sh']), true], [worker('agy', ['/bin/zsh'], { name: 'zsh' }), true],
-    [worker('zcode', ['bash'], null), true],
+    [worker('devin', ['/bin/bash'], { name: 'bash', argv: ['/bin/bash'] }), true],
+    [worker('pi', ['sh']), false], [worker('agy', ['/bin/zsh'], { name: 'zsh', argv: ['/bin/zsh'] }), true],
+    [worker('zcode', ['bash'], null), false],
     [worker('devin', ['devin', '--model', 'x'], { name: 'bash' }), false],
     [worker('pi', ['/bin/bash'], { name: 'pi' }), false],
     [worker('zcode', ['zcode'], { name: 'git' }), false],
@@ -664,8 +664,8 @@ test('hc resume under an existing runtimeId removes the dead terminal before re-
 test('hc resume stops and removes a live replacement shell before reusing the worker name', async () => {
   const runtimeId = 'df-3840-d0d63638ee';
   const { calls, exec } = hcMock(async (_, [op]) => ({ stdout: JSON.stringify(op === 'get' ?
-    { state: 'live', address: 't-old', argv: ['/bin/bash'], foreground: { name: 'bash' },
-      labels: { 'darkfactory.executor': 'devin' } } : op === 'run' ? { address: 't-new' } : {}) }));
+    { state: 'live', keep: true, address: 't-old', argv: ['/bin/bash'],
+      foreground: { name: 'bash', argv: ['/bin/bash'] }, labels: { 'darkfactory.executor': 'devin' } } : op === 'run' ? { address: 't-new' } : {}) }));
   const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
   const resumed = await runtime.resume({ ...SPAWN, runtimeId });
   assert.equal(resumed.terminalId, 't-new');
@@ -814,4 +814,40 @@ test('scrubbedWorkerChildEnv is total on empty and minimal input and determinist
   // Одноимённые lowercase/похожие ключи не затрагиваются — точное совпадение.
   const near = { board_token: 'keep', BOARD_TOKEN2: 'keep', DF_PROJECT_MEMORY_HMAC_KEY_FILE: 'keep' };
   assert.deepEqual(scrubbedWorkerChildEnv(near), near);
+});
+
+test('hc trusted recovery evidence requires exact owner labels and typed provider status', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'live', status: { state: 'blocked', code: 'quota_exhausted', msg: 'quota_exhausted' },
+    labels: { 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId,
+      'darkfactory.executor': 'devin' },
+    argv: ['devin'], foreground: { name: 'devin', argv: ['devin'] } };
+  for (const [mutate, reason] of [
+    [value => value, 'quota_exhausted'],
+    [value => { value.labels['darkfactory.attempt'] = 'other'; return value; }, undefined],
+  ]) {
+    const candidate = mutate(structuredClone(terminal));
+    const { exec } = hcMock(async () => ({ stdout: JSON.stringify(candidate) }));
+    const observed = await createWorkerRuntime({ kind: 'hc', exec }).observe({
+      runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId });
+    assert.equal(observed.reason, reason);
+    assert.equal(observed.workerBoundEvidence, reason === 'quota_exhausted');
+  }
+});
+
+test('hc never treats pi argv or unknown exited state as trusted recovery proof', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const base = { labels: { 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId,
+    'darkfactory.executor': 'pi' }, argv: ['pi', '--resume', 'safe-session'],
+    foreground: { name: 'pi', argv: ['pi', '--resume', 'safe-session'] } };
+  for (const terminal of [
+    { ...base, state: 'mystery' },
+    { ...base, state: 'finished', exit_code: 137 },
+  ]) {
+    const { exec } = hcMock(async () => ({ stdout: JSON.stringify(terminal) }));
+    const runtime = createWorkerRuntime({ kind: 'hc', exec });
+    const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId });
+    assert.equal(observed.sessionId, undefined);
+    assert.equal(observed.workerStoppedEvidence, terminal.state === 'finished');
+  }
 });
