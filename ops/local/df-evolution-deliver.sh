@@ -46,16 +46,20 @@ prompt=$(run_node "$ops/df-weekly-audit.mjs" --cto-brief "$report_dir/weekly-aud
     else if (actionable !== false || brief !== null) process.exitCode = 1;
   } catch { process.exitCode = 1; }
 ') || fail 'invalid_cto_brief'
-[[ -n $prompt ]] || exit 0
-if [[ $mode == dry-run ]]; then printf '%s\n' "$prompt"; exit 0; fi
-addr=${DF_CTO_ADDR:-}
-[[ $addr =~ ^t[0-9a-z]{1,12}$ && -n ${DF_CTO_SPACE:-} && $DF_CTO_SPACE != @*@ ]] || fail 'cto_target_missing'
-hc get --json -- "$addr" | run_node -e '
-  try {
-    const t = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-    const [addr, space] = process.argv.slice(1);
-    if (t.address !== addr || t.state !== "live" ||
-        t.labels?.["herdr.space"] !== space || t.labels?.["herdr.tab"] !== "CTO") process.exitCode = 1;
-  } catch { process.exitCode = 1; }
-' -- "$addr" "$DF_CTO_SPACE" || fail 'cto_target_mismatch'
-hc send "$addr" -- "$prompt" >/dev/null
+if [[ -n $prompt ]]; then
+  if [[ $mode == dry-run ]]; then
+    printf '%s\n' "$prompt"
+  else
+    addr=${DF_CTO_ADDR:-}
+    [[ $addr =~ ^t[0-9a-z]{1,12}$ && -n ${DF_CTO_SPACE:-} && $DF_CTO_SPACE != @*@ ]] || fail 'cto_target_missing'
+    hc get --json -- "$addr" | run_node -e '
+      try {
+        const t = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        const [addr, space] = process.argv.slice(1);
+        if (t.address !== addr || t.state !== "live" ||
+            t.labels?.["herdr.space"] !== space || t.labels?.["herdr.tab"] !== "CTO") process.exitCode = 1;
+      } catch { process.exitCode = 1; }
+    ' -- "$addr" "$DF_CTO_SPACE" || fail 'cto_target_mismatch'
+    hc send "$addr" -- "$prompt" >/dev/null
+  fi
+fi
