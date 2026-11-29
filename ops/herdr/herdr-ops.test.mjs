@@ -8,6 +8,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { registerHooks } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -24,6 +25,17 @@ import { MANIFEST_NAME, applyDeploy, main as deployMain, planDeploy } from './de
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NOW = Date.parse('2026-11-26T20:00:00.000Z');
 const HAS_PYTHON3 = spawnSync('python3', ['--version'], { stdio: 'ignore' }).status === 0;
+
+const modRoot = new URL('./app/mods/', import.meta.url).href;
+const nativeHooks = registerHooks({
+  resolve(id, context, next) {
+    if (['herdr', 'gpui-base', 'gpui-kit'].includes(id) && context.parentURL?.startsWith(modRoot)) {
+      return { url: new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href, shortCircuit: true };
+    }
+    return next(id, context);
+  },
+});
+const { default: FactoryMap } = await import('./app/mods/factory-map/main.js').finally(() => nativeHooks.deregister());
 
 function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -43,6 +55,96 @@ async function runFile(command, args, options = {}) {
     };
   }
 }
+
+// --- quota forecast pace (FactoryMap) -----------------------------------------
+
+const HOUR = 3_600_000;
+
+function quotaWindow(days, usedPct, elapsedMs) {
+  const windowSec = days * 86400;
+  return { label: `${days}d`, windowSec, usedPct, resetAtMs: NOW - elapsedMs + windowSec * 1000 };
+}
+
+function renderQuotaWindow(w) {
+  const view = new FactoryMap();
+  let chart;
+  view.renderForecastChart = (_c, _u, _mono, data) => { chart = data; return ''; };
+  const tree = view.renderTrendsView({}, {}, '', {
+    providers: [{ id: 'codex', windows: [w] }],
+    todayActual: 0,
+    monthActual: 0,
+    effMonthCap: 1,
+    monthProj: 0,
+  });
+  const textOf = (el) => (typeof el === 'object' ? el.kids.map(textOf).join(' ') : String(el));
+  return { chart, text: textOf(tree) };
+}
+
+test('quota forecast warms up instead of projecting during early weekly window', (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const w = quotaWindow(7, 9, 1.74 * HOUR);
+  const p = new FactoryMap().computeWindowPace(w);
+  assert.equal(p.hitsCap, false);
+  assert.equal(p.urgent, false);
+  assert.equal(p.warmingUp, true);
+  for (const v of [p.msToCap, p.hitAtMs, p.ratePerDay, p.ratePerHour]) assert.equal(v, null);
+  const { text, chart } = renderQuotaWindow(w);
+  assert.match(text, /Early window · warming up/);
+  assert.doesNotMatch(text, /On pace to hit limit|safe · ~/i);
+  assert.doesNotMatch(chart.footerLeft, /Avg/);
+  assert.ok(chart.bars.slice(chart.nowIdx + 1).every((b) => b.val == null));
+});
+
+test('quota forecast high usage bypasses warmup and mature windows project normally', (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const view = new FactoryMap();
+  for (const [days, used, elapsed] of [[7, 90, 2 * HOUR], [30, 85, HOUR / 60]]) {
+    const p = view.computeWindowPace(quotaWindow(days, used, elapsed));
+    assert.equal(p.warmingUp, false);
+    assert.equal(p.hitsCap, true);
+    assert.equal(p.urgent, true);
+    assert.ok(p.hitAtMs > NOW);
+  }
+  const mature = view.computeWindowPace(quotaWindow(7, 40, 24 * HOUR));
+  assert.equal(mature.warmingUp, false);
+  assert.equal(mature.projectedEndPct, 280);
+  assert.equal(mature.hitsCap, true);
+  const justReset = quotaWindow(7, 90, 0);
+  const atReset = view.computeWindowPace(justReset);
+  assert.equal(atReset.warmingUp, false);
+  assert.equal(atReset.hitsCap, true);
+  assert.equal(atReset.urgent, true);
+  assert.equal(atReset.ratePerDay, null);
+  assert.equal(atReset.hitAtMs, null);
+  assert.match(renderQuotaWindow(justReset).text, /Near limit · pace unavailable/);
+});
+
+test('quota forecast warmup threshold boundaries by window length', (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const view = new FactoryMap();
+  for (const [days, threshold] of [[1, 600_000], [8, 6 * HOUR], [30, 24 * HOUR]]) {
+    const early = view.computeWindowPace(quotaWindow(days, 9, threshold - 1));
+    assert.equal(early.warmingUp, true);
+    const ready = view.computeWindowPace(quotaWindow(days, 9, threshold));
+    assert.equal(ready.warmingUp, false);
+    assert.ok(ready.ratePerHour > 0);
+  }
+});
+
+test('quota forecast chart drops pre-start samples and resets to last quota reset', (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const w = quotaWindow(7, 9, 24 * HOUR);
+  const start = NOW - 24 * HOUR;
+  const actual = (pairs) => renderQuotaWindow({
+    ...w,
+    points: pairs.map(([hour, usedPct]) => ({ ts: start + hour * HOUR, usedPct })),
+  }).chart.bars.filter((b) => b.kind === 'actual').map((b) => b.val);
+  assert.equal(actual([[-2, 97], [-1, 98]])[0], 0);
+  const reset = actual([[0, 98], [1, 0], [6, 29], [12, 9], [18, 8]]);
+  assert.ok(reset.every((n) => n <= 9));
+  assert.deepEqual(reset.slice(-2), [9, 8]);
+  assert.deepEqual(actual([[0, 28], [6, 9]]), [28, 9, 9, 9]);
+});
 
 // --- parseAgyQuotaResponse ---------------------------------------------------
 

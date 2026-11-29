@@ -3038,12 +3038,15 @@ ${check.tail ?? ""}`);
     const elapsedMs = remMs != null ? Math.max(0, winMs - remMs) : null;
     const elapsedFrac = elapsedMs != null && winMs > 0 ? Math.min(0.99, Math.max(0.03, elapsedMs / winMs)) : null;
     const isShort = winSec <= 86400;
+    const minElapsedMs = isShort ? 600_000 : winSec <= 8 * 86400 ? 6 * 3_600_000 : 24 * 3_600_000;
+    const warmingUp = usedPct > 0.1 && usedPct < 85 && elapsedMs != null && elapsedMs < minElapsedMs;
+    const highUsageAtReset = !isShort && usedPct >= 85 && elapsedMs === 0;
     let ratePerDay = null;
     let ratePerHour = null;
     let projectedEndPct = usedPct;
     let hitAtMs = null;
     let msToCap = null;
-    if (elapsedMs != null && elapsedMs >= 600000 && usedPct > 0.1) {
+    if (elapsedMs > 0 && usedPct > 0.1 && (elapsedMs >= minElapsedMs || (!isShort && usedPct >= 85))) {
       const ratePerMs = usedPct / elapsedMs;
       ratePerDay = ratePerMs * 86400000;
       ratePerHour = ratePerMs * 3600000;
@@ -3056,13 +3059,13 @@ ${check.tail ?? ""}`);
         hitAtMs = nowMs + msToCap;
       }
     }
-    const hitsCap = projectedEndPct > 100 || usedPct >= 100;
+    const hitsCap = projectedEndPct > 100 || usedPct >= 100 || highUsageAtReset;
     const urgent = hitsCap && (remPct <= 25 || (msToCap != null && msToCap <= 48 * 3600000));
     return {
       usedPct, remPct, winSec, winMs, isShort,
       nowMs, startMs, resetAtMs, remMs, elapsedMs, elapsedFrac,
       ratePerDay, ratePerHour, projectedEndPct,
-      hitsCap, urgent, hitAtMs, msToCap,
+      hitsCap, urgent, hitAtMs, msToCap, warmingUp, highUsageAtReset,
     };
   }
 
@@ -3092,6 +3095,7 @@ ${check.tail ?? ""}`);
           .child(
             h_flex().w_full().h(H).items_end().gap(2).children(
               bars.map((b, idx) => {
+                if (b.kind === "pending") return div().flex_1();
                 const v = Math.max(0, Math.min(safeMax, Number(b.val) || 0));
                 const px = v > 0 ? Math.max(2, Math.round((v / safeMax) * (H - 2))) : 1.5;
                 let col = u.barCalm;
@@ -3289,6 +3293,11 @@ ${check.tail ?? ""}`);
         if (pace.usedPct >= 100) {
           statusTxt = "Limit reached · waiting for reset";
           statusCol = c.danger;
+        } else if (pace.highUsageAtReset) {
+          statusTxt = "Near limit · pace unavailable";
+          statusCol = pace.remPct <= 12 ? c.danger : c.accent;
+        } else if (pace.warmingUp) {
+          statusTxt = "Early window · warming up";
         } else if (pace.hitsCap && pace.hitAtMs) {
           const hitWhen = pace.isShort || (pace.msToCap != null && pace.msToCap < 20 * 3600000)
             ? `today ~${this.fmtShortTime(pace.hitAtMs)}`
@@ -3303,7 +3312,15 @@ ${check.tail ?? ""}`);
         const N = 32;
         const elapsedFrac = pace.elapsedFrac ?? 0.5;
         const nowIdx = Math.max(2, Math.min(N - 2, Math.round(elapsedFrac * (N - 1))));
-        const pts = Array.isArray(w.points) ? w.points.filter((pt) => Number.isFinite(pt?.ts) && Number.isFinite(pt?.usedPct)) : [];
+        let pts = Array.isArray(w.points) ? w.points.filter((pt) =>
+          Number.isFinite(pt?.ts) && Number.isFinite(pt?.usedPct) && (pace.startMs == null || pt.ts >= pace.startMs)
+        ) : [];
+        for (let k = pts.length - 1; k > 0; k--) {
+          if (pts[k - 1].usedPct - pts[k].usedPct >= 20) {
+            pts = pts.slice(k);
+            break;
+          }
+        }
         const firstPt = pts[0] ?? null;
 
         const sampleAt = (tMs) => {
@@ -3330,6 +3347,8 @@ ${check.tail ?? ""}`);
             bars.push({ val: sampleAt(tMs), kind: "actual" });
           } else if (i === nowIdx) {
             bars.push({ val: pace.usedPct, kind: "now" });
+          } else if (pace.warmingUp || pace.highUsageAtReset) {
+            bars.push({ kind: "pending" });
           } else {
             const frac = (i - nowIdx) / Math.max(1, N - 1 - nowIdx);
             const v = pace.usedPct + (pace.projectedEndPct - pace.usedPct) * frac;
@@ -3418,12 +3437,14 @@ ${check.tail ?? ""}`);
       const pw = primaryWinOf(t.pr);
       if (!pw) continue;
       const p = this.computeWindowPace(pw);
-      const rightTxt = p.usedPct >= 100
-        ? "at limit"
-        : p.hitsCap && p.hitAtMs
-          ? (p.msToCap != null && p.msToCap < 20 * 3600000 ? `~${this.fmtShortTime(p.hitAtMs)}` : `${this.fmtShortDate(p.hitAtMs)}`)
-          : `safe · ~${p.projectedEndPct}%`;
-      const tone = p.remPct <= 12 ? c.danger : p.hitsCap ? c.accent : c.doneText;
+      let rightTxt;
+      if (p.usedPct >= 100) rightTxt = "at limit";
+      else if (p.highUsageAtReset) rightTxt = "near limit";
+      else if (p.warmingUp) rightTxt = "warming up";
+      else if (p.hitsCap && p.hitAtMs) {
+        rightTxt = p.msToCap != null && p.msToCap < 20 * 3600000 ? `~${this.fmtShortTime(p.hitAtMs)}` : this.fmtShortDate(p.hitAtMs);
+      } else rightTxt = `safe · ~${p.projectedEndPct}%`;
+      const tone = p.warmingUp ? c.dim : p.remPct <= 12 ? c.danger : p.hitsCap ? c.accent : c.doneText;
       summaryRows.push({
         id: t.id,
         name: `${t.label} · ${cleanWin(pw.label)}`,
@@ -3591,12 +3612,14 @@ ${check.tail ?? ""}`);
             const primary = ws.find((w) => /month|30d/i.test(w.label)) ?? ws.find((w) => /7d|week/i.test(w.label)) ?? ws[ws.length - 1];
             if (!primary) return null;
             const pace = this.computeWindowPace(primary);
-            if (!pace.urgent || !pace.hitAtMs) return null;
+            if (!pace.urgent || (!pace.hitAtMs && !pace.highUsageAtReset)) return null;
             const txt = pace.usedPct >= 100
               ? "cap"
-              : (pace.msToCap != null && pace.msToCap < 20 * 3600000
+              : (pace.highUsageAtReset
+                  ? "near cap"
+                  : (pace.msToCap != null && pace.msToCap < 20 * 3600000
                   ? `~${this.fmtShortTime(pace.hitAtMs)}`
-                  : `${this.fmtShortDate(pace.hitAtMs)}`);
+                  : `${this.fmtShortDate(pace.hitAtMs)}`));
             return div()
               .id(`pace-jump-${pr.id}`)
               .px(5).py(1).rounded(4).cursor_pointer()
