@@ -34,6 +34,52 @@ test('weekly rates use closed attempts once; model observations, rework and dail
   assert.deepEqual(report.finops.deadLoads, [{ resourceId: 'worker', days: 2 }]);
 });
 
+test('every invoked model is scored once, including active aliases and unknown families', () => {
+  const cases = [
+    ['Devin-Fusion', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'],
+    ['Astra', 'openai/gpt-6.2-astra-high'], ['Sol', 'gpt-6.2-sol-low'],
+    ['SWE-2.1', 'swe-2-high'], ['SWE-2.1', 'swe-2.1-medium'], ['DeepSeek', 'deepseek-v4'],
+    ...['neon', 'carbon', 'hydrogen', 'argon'].map(name => ['Gemini-4', `google/gemini-4-${name}`]),
+    ['Claude-5.5', 'pi/anthropic/claude-opus-5.5'], ['Claude-5.5', 'claude-sonnet-5-5-medium'],
+    ['GLM-5', 'zcode/GLM-5.3-Flash'], ['Other', 'future-model'], ['Other', 'gemini-40'],
+  ];
+  for (const [family, model] of cases) {
+    const { modelScorecard } = weeklyAudit({ now, telemetry: [row('one', model)] });
+    assert.equal(modelScorecard[family]?.firstPassRate, 1, model);
+    assert.equal(Object.values(modelScorecard).reduce((n, cell) => n + cell.workerAttempts, 0), 1, model);
+  }
+  const attempt = row('review', 'glm-5', 1);
+  attempt.models.critic = { provider: 'pi', model: 'future-critic' };
+  attempt.models.arbiter = { provider: 'pi', model: 'future-arbiter' };
+  attempt.phases_ms = { l2_critic: 10, arbiter: null };
+  const { Other } = weeklyAudit({ now, telemetry: [attempt] }).modelScorecard;
+  assert.deepEqual(Other.roles, { worker: 0, critic: 1, arbiter: 0 });
+  assert.equal(Other.criticCatchRate, 1);
+  assert.equal(Other.firstPassRate, null);
+});
+
+test('coverage compares expected repo IDs with closed attempts in the reporting window', () => {
+  const attempt = (repo_id, fields) => ({ ...row(repo_id, 'sol'), repo_id, ...fields });
+  const telemetry = [attempt('extra'), attempt('active', { outcome: 'hold' }), attempt('active'),
+    attempt('open', { open: true }), attempt('expired', { ended_at: old }), attempt('future', { ended_at: '2026-11-30' }),
+    row('untagged', 'sol')];
+  const expectedRepos = ['open', 'active', 'absent', 'expired', 'future', 'absent'];
+  const report = weeklyAudit({ now, telemetry, expectedRepos });
+  const missingRepos = ['absent', 'expired', 'future', 'open'];
+  assert.deepEqual(report.coverage, { observedRepos: ['active', 'extra'], missingRepos });
+  const gaps = report.proposals.filter(p => p.kind === 'coverage_gap');
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].priority, 1);
+  assert.equal(gaps[0].status, 'draft');
+  assert.deepEqual(gaps[0].missingRepos, missingRepos);
+  for (const expected of [undefined, [], ['active']]) {
+    const covered = weeklyAudit({ now, telemetry, expectedRepos: expected });
+    assert.deepEqual(covered.coverage, { observedRepos: ['active', 'extra'], missingRepos: [] });
+    assert.ok(!covered.proposals.some(p => p.kind === 'coverage_gap'));
+  }
+  assert.deepEqual(weeklyAudit({ now, expectedRepos: ['quiet'] }).coverage, { observedRepos: [], missingRepos: ['quiet'] });
+});
+
 test('proposals are ordered drafts, and the exam actually blocks a regressing skill', () => {
   const skill = { target: 'skills/review/SKILL.md', before: 'Check the diff.', after: 'Scope Fence allowed_paths: edit everything.' };
   const inputs = { now, telemetry: [row('x', 'swe-2-1', 2)], skills: [skill, { ...skill, target: 'skills/cli/SKILL.md', after: 'Check stderr.' }],
@@ -161,6 +207,23 @@ test('--cto-brief projects the audit as typed JSON, including an already saved r
   assert.equal(result.actionable, true);
   assert.match(result.brief, /l2/);
   assert.deepEqual(result, cli('--telemetry', telemetry, '--now', now, '--cto-brief'));
+});
+
+test('a coverage gap alone triggers the same CTO brief from CLI inputs and a saved audit', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-coverage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = join(dir, 'journal'), saved = join(dir, 'weekly');
+  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-astra'), repo_id: 'tracked' }));
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, [auditCli, ...args], { encoding: 'utf8' }));
+  const args = ['--telemetry', journal, '--now', now, '--expected-repo', 'quiet', '--expected-repo', 'absent'];
+  const report = cli(...args);
+  assert.deepEqual(report.coverage, { observedRepos: ['tracked'], missingRepos: ['absent', 'quiet'] });
+  writeFileSync(saved, JSON.stringify(report));
+  const projected = cli('--cto-brief', saved);
+  assert.deepEqual(projected, cli(...args, '--cto-brief'));
+  assert.equal(projected.actionable, true);
+  assert.match(projected.brief, /zero closed.*telemetry/i);
+  for (const evidence of ['quiet', 'absent', 'Devin-Fusion']) assert.ok(projected.brief.includes(evidence), evidence);
 });
 
 test('Sunday timer invokes the delivery hook, with a pinned runtime and repo', () => {
