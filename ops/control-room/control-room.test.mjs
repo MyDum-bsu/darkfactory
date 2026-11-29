@@ -2422,6 +2422,8 @@ test('Needs You: answer-batch is fail-closed, validates atomically and enforces 
     assert.equal(plain.status, 415);
     const fat = await post(base, [{ ...item, answer: 'x'.repeat(17 * 1024) }]);
     assert.equal(fat.status, 413);
+    assert.equal(fat.headers.connection, 'close', 'the refused upload socket must not return to the keep-alive pool');
+    assert.deepEqual(JSON.parse(fat.body), { ok: false, error: 'body_too_large' });
     assert.equal(calls.length, 0);
 
     const validSecond = { ...item, id: 'q2', taskId: 'T2', idempotencyKey: 'k2' };

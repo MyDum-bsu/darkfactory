@@ -115,9 +115,9 @@ export function readRequestBody(req, limit, { onDestroy } = {}) {
     };
     const destroyWith = error => {
       finish(reject, error);
-      // HTTP-handler может синхронно поставить короткий отказ в socket до
-      // destroy; само чтение при этом прекращается в том же data/tick.
-      try { onDestroy?.(error); } catch { /* noop */ }
+      req.pause?.();
+      // The HTTP caller may own a bounded close after flushing its rejection.
+      try { if (onDestroy?.(error) === true) return; } catch { /* fall through to close */ }
       req.destroy();
     };
     const timer = setTimeout(() => {
@@ -637,7 +637,14 @@ export function createControlRoomAggregator({
     let bodyText;
     try {
       bodyText = await readRequestBody(req, OWNER_WRITE_MAX_BODY_BYTES, {
-        onDestroy: () => reply(413, { ok: false, error: 'body_too_large' }),
+        onDestroy: () => {
+          res.setHeader('Connection', 'close');
+          // Do not let a stalled peer hold the socket if the rejection cannot flush.
+          const deadline = setTimeout(() => req.destroy(), 1000).unref();
+          res.once('close', () => clearTimeout(deadline));
+          reply(413, { ok: false, error: 'body_too_large' });
+          return true; // Node closes the connection after sending the response.
+        },
       });
     } catch {
       if (!res.writableEnded) reply(413, { ok: false, error: 'body_too_large' });
