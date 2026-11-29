@@ -201,6 +201,33 @@ test('CLI JSON is canonical; default text explains the same attempt', async t =>
   assert.match(text.stdout, /VERIFIED[\s\S]*Cross-family L2 verified: yes[\s\S]*Prompt context: not recorded/);
 });
 
+test('OSC 8 hyperlinks are explicit in text output and absent from pipe or JSON output', async t => {
+  const stateDir = await fixture(t, { 'attempt.json': JSON.stringify(wal), 'telemetry.jsonl': ndjson(summary) });
+  const report = await explainAttempt({ stateDir });
+  const plain = formatExplanation(report);
+  const linked = formatExplanation(report, { hyperlinks: true });
+  const exact = `\x1b]8;;df://task/${id.task_id}\x07#${id.task_id}\x1b]8;;\x07`;
+  assert.ok(linked.includes(exact));
+  assert.equal(formatExplanation(report, { hyperlinks: false }), plain);
+
+  const text = run('--state', stateDir);
+  assert.equal(text.status, 0, text.stderr);
+  assert.equal(text.stdout, `${formatExplanation(report, { hyperlinks: false })}\n`);
+  assert.equal(text.stdout.includes('\x1b]8;;'), false);
+  const json = run('--state', stateDir, '--json');
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(json.stdout, canonicalJson(report) + '\n');
+  assert.equal(json.stdout.includes('\x1b'), false);
+
+  const escapedId = `${id.task_id}\x1b[31m`;
+  const unsafe = {
+    ...report,
+    identity: { ...report.identity, taskId: escapedId },
+  };
+  assert.equal(formatExplanation(unsafe, { hyperlinks: true }).includes('\x1b]8;;df://task/'), false,
+    'an invalid id containing ESC must not manufacture a link');
+});
+
 test('missing, empty, invalid and corrupt input: nonzero status, useful stderr, no JSON or stack trace', async t => {
   const stateDir = await fixture(t, { 'attempt.json': '\n' });
   function fails(args, message) {

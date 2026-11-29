@@ -23,9 +23,11 @@ const native = registerHooks({
     return next(id, context);
   },
 });
-const [{ default: Tabs, NavigationHistory }, { default: Status }, { default: FactoryMap }] =
-  await Promise.all(['df-tabs', 'df-status', 'factory-map'].map(name => import(`./app/mods/${name}/main.js`)))
-    .finally(() => native.deregister());
+const [{ default: Tabs, NavigationHistory }, { default: Status }, { default: FactoryMap }, { default: TaskCard }, links] =
+  await Promise.all([
+    ...['df-tabs', 'df-status', 'factory-map', 'task-card'].map(name => import(`./app/mods/${name}/main.js`)),
+    import('./app/mods/remote-links/link.js'),
+  ]).finally(() => native.deregister());
 
 function workspace() {
   host.shared.clear();
@@ -35,6 +37,11 @@ function workspace() {
   host.execCalls = [];
   host.execImpl = null;
   host.machines = null;
+  host.panes = null;
+  host.terminals = null;
+  host.notifications = null;
+  host.props = null;
+  host.scrollHandles = [];
   host.spaces = [
     { id: 'control', name: 'CTO', active: true, tabs: [{ id: 'map', name: 'Factory Map', active: true }] },
     { id: 'project', name: 'Darkfactory', machine: 'cloud-worker', tabs: [
@@ -86,6 +93,271 @@ const liveTree = {
   taskId: '42', repoId: 'darkfactory', channel: 'ideas', status: 'running',
   slot: { herdrSpaceId: 'project', phase: 'stages' }, stages: [{ kind: 'l2_critic', status: 'running' }],
 };
+
+const urlLink = raw => ({ kind: 'url', url: raw, raw });
+const fileLink = raw => ({ kind: 'file', raw, path: raw });
+const inspectSnap = () => {
+  const snap = darkfactorySnap();
+  snap.boardExplorer.projects[0].lanes.completed.push({
+    id: '43', channel: 'darkfactory', state: 'done', title: 'Completed darkfactory card',
+  });
+  return snap;
+};
+const assertInspectRequest = id => {
+  const request = host.shared.get('df.inspectTask');
+  assert.deepEqual(Object.keys(request ?? {}).sort(), ['taskId', 'ts']);
+  assert.equal(request.taskId, id);
+  assert.ok(Number.isFinite(request.ts));
+};
+const assertPanelShown = () => assert.deepEqual(host.actions, [
+  ['layout.select', { stack: 'panel-body', child: 'factory-map' }],
+  ['layout.show', { id: 'panel' }],
+]);
+const renderInspectMap = (view, snap) => {
+  view.snap = snap;
+  view.render();
+};
+const runtimeLink = hex => fileLink(`/worker/df-42-${hex}`);
+const runtimeTerminal = (patch = {}) => ({
+  state: 'live',
+  name: 'df-42-abcdef',
+  address: 'cloud-worker/t7',
+  labels: { 'darkfactory.task': '42', 'darkfactory.attempt': 'a' },
+  ...patch,
+});
+const runtimeSnap = () => {
+  const snap = darkfactorySnap();
+  snap.activeTrees[0].worker.threadId = 'df-42-abcdef';
+  snap.activeTrees[0].slot.attemptId = 'a';
+  return snap;
+};
+const stubRuntimeSnapshotFetch = (t, getSnap) => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    assert.equal(String(url), '__DF_SNAPSHOT_URL__');
+    assert.equal(options.method ?? 'GET', 'GET');
+    calls.push({ url: String(url), method: options.method ?? 'GET' });
+    return { ok: true, json: async () => getSnap() };
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  return calls;
+};
+const noTerminalOrExternalAction = () => {
+  assert.equal(host.actions.some(([action]) => action === 'pane.focus'), false);
+  assert.equal(host.actions.some(([action]) => action === 'terminal.keep'), false);
+  assert.equal(host.actions.some(([action]) => action === 'terminal.open'), false);
+  assert.equal(host.execCalls.length, 0);
+};
+
+test('task link parser accepts trusted task references and rejects unsafe lookalikes', async () => {
+  const valid = [
+    [urlLink('df://task/1'), { taskId: '1' }],
+    [urlLink('df://task/12'), { taskId: '12' }],
+    [urlLink('df://task/1234567'), { taskId: '1234567' }],
+    [urlLink('http://127.0.0.1:44110/api/inspect/42'), { taskId: '42' }],
+    [urlLink('http://localhost:44110/api/attempt-artifacts/42'), { taskId: '42' }],
+    [urlLink('__DF_CONTROL_ROOM_URL__/task/42'), { taskId: '42' }],
+    [urlLink('/task/42'), { taskId: '42' }],
+    [urlLink('/api/inspect/42'), { taskId: '42' }],
+    [{ kind: 'file', raw: '/state/checks-42-abc.log' }, { taskId: '42' }],
+    [{ kind: 'file', path: '/state/field-inputs-42-fixture-1.json' }, { taskId: '42' }],
+    [fileLink('/state/task_42'), { taskId: '42' }],
+    [runtimeLink('abcdef'), { taskId: '42', runtime: 'df-42-abcdef' }],
+    [runtimeLink('aAbBcC'), { taskId: '42', runtime: 'df-42-aAbBcC' }],
+    [runtimeLink('abcdef123456'), { taskId: '42', runtime: 'df-42-abcdef123456' }],
+    ['#123', { taskId: '123' }],
+    ['#1234', { taskId: '1234' }],
+    ['#12345', { taskId: '12345' }],
+    ['#1234567', { taskId: '1234567' }],
+  ];
+  for (const [input, expected] of valid) {
+    assert.deepEqual(links.parseTaskLink(input), expected, JSON.stringify(input));
+  }
+
+  const invalid = [
+    urlLink('df://task/12345678'),
+    urlLink('df://task/abc'),
+    urlLink('df://task/42x'),
+    urlLink('https://evil.example/task/42'),
+    urlLink('http://127.0.0.1:44110.evil.example/api/inspect/42'),
+    urlLink('http://evil.example/?next=http://127.0.0.1:44110/api/inspect/42'),
+    urlLink('/x/task/42'),
+    urlLink('/api/inspect/42/extra'),
+    fileLink('/tmp/echo$(id)/checks-42-abc.log'),
+    fileLink('/tmp/checks-42-abc.log;rm -rf /'),
+    fileLink('/tmp/checks-42-abc.log\nrm -rf /'),
+    runtimeLink('abcde'), runtimeLink('abcdef1234567'), runtimeLink('ghijkl'),
+    { kind: 'image', raw: 'df://task/42' },
+    '#12', '#12345678', '#141416', '#ff00aa',
+    'df://task/42\n', 'df://task/42\x00', null, undefined,
+  ];
+  for (const input of invalid) assert.equal(links.parseTaskLink(input), null, JSON.stringify(input));
+
+  const manifest = JSON.parse(await readFile(fileURLToPath(new URL('./app/mods/remote-links/mod.json', import.meta.url)), 'utf8'));
+  const matches = (kind, raw) => manifest.link_handlers?.some(rule =>
+    rule.kind === kind && new RegExp(rule.pattern).test(raw));
+  for (const raw of [
+    'df://task/42',
+    'http://127.0.0.1:44110/api/inspect/42',
+    'http://localhost:44110/api/attempt-artifacts/42',
+  ]) assert.ok(matches('url', raw), `manifest URL rule misses ${raw}`);
+  for (const raw of [
+    '/state/checks-42-abc.log',
+    '/state/field-inputs-42-fixture-1.json',
+    '/state/task_42',
+    '/worker/df-42-abcdef',
+    '/task/42',
+    '/api/inspect/42',
+  ]) assert.ok(matches('file', raw), `manifest file rule misses ${raw}`);
+});
+
+test('task link handoff selects exact active and completed tasks in factory map', async t => {
+  for (const id of ['42', '43']) {
+    workspace();
+    const raw = `df://task/${id}`;
+    assert.equal(await links.handleLink({ link: urlLink(raw), source: {} }), 'handled');
+    assertInspectRequest(id);
+    assertPanelShown();
+    assert.equal(host.execCalls.length, 0);
+
+    const view = new FactoryMap();
+    view.init();
+    t.mock.method(view, 'renderMapView', () => div());
+    renderInspectMap(view, inspectSnap());
+    assert.equal(view.selectedRunId, id);
+    assert.equal(view.channelFilter, 'darkfactory');
+    assert.equal(view.tab, 'map');
+    assert.equal(view.forceFullMap, true);
+    assert.equal(view.selectedRun()?.taskId, id);
+
+    const manual = id === '42' ? '43' : '42';
+    view.selectedRunId = manual;
+    view.render();
+    assert.equal(view.selectedRunId, manual, 're-render must not replay a consumed inspect event');
+  }
+});
+
+test('task link handoff can wait for a not-yet-loaded factory map snapshot', async () => {
+  workspace();
+  assert.equal(await links.handleLink({ link: urlLink('df://task/42'), source: {} }), 'handled');
+  const view = new FactoryMap();
+  view.init();
+  view.renderMapView = () => div();
+  renderInspectMap(view, null);
+  renderInspectMap(view, darkfactorySnap());
+  assert.equal(view.selectedRunId, '42');
+  assert.equal(view.selectedRun()?.taskId, '42');
+});
+
+test('task link handoff warns and never selects missing ambiguous or unreachable tasks', async () => {
+  const ambiguousSnap = inspectSnap();
+  ambiguousSnap.boardExplorer.projects.push({ id: 'optimization', lanes: {
+    running: [{ id: '42', channel: 'optimization', state: 'claimed', title: 'Foreign duplicate' }],
+    ready: [], needsOwner: [], blocked: [], completed: [],
+  } });
+  for (const [label, id, snap, error] of [
+    ['missing', '99', inspectSnap(), null],
+    ['ambiguous duplicate across another project', '42', ambiguousSnap, null],
+    ['snapshot unreachable', '42', null, 'Snapshot unreachable'],
+  ]) {
+    workspace();
+    assert.equal(await links.handleLink({ link: urlLink(`df://task/${id}`), source: {} }), 'handled', label);
+    const view = new FactoryMap();
+    view.init();
+    view.renderMapView = () => div();
+    view.error = error;
+    renderInspectMap(view, snap);
+    assert.ok((host.notifications ?? []).some(notice => notice?.level === 'warning'), label);
+    assert.equal(view.selectedRunId, null, label);
+    assert.equal(host.execCalls.length, 0, label);
+  }
+});
+
+test('task link explicit runtime focuses the exact live hc terminal without external ops', async t => {
+  workspace();
+  const snap = runtimeSnap();
+  const calls = stubRuntimeSnapshotFetch(t, () => snap);
+  host.terminals = [runtimeTerminal()];
+  host.panes = [{ terminal: 'cloud-worker/t7', pane: 'cloud-worker/p2' }];
+  assert.equal(await links.handleLink({ link: runtimeLink('abcdef'), source: {} }), 'handled');
+  assert.deepEqual(calls, [{ url: '__DF_SNAPSHOT_URL__', method: 'GET' }]);
+  assert.deepEqual(host.actions.filter(([action]) => action === 'pane.focus'), [
+    ['pane.focus', { terminal: 'cloud-worker/t7' }],
+  ]);
+  assert.equal(host.actions.some(([action]) => action === 'terminal.keep'), false);
+  assert.equal(host.execCalls.length, 0);
+});
+
+test('task link explicit runtime keeps a detached exact live terminal by address', async t => {
+  workspace();
+  const snap = runtimeSnap();
+  stubRuntimeSnapshotFetch(t, () => snap);
+  host.terminals = [runtimeTerminal()];
+  host.panes = [];
+  assert.equal(await links.handleLink({ link: runtimeLink('abcdef'), source: {} }), 'handled');
+  assert.deepEqual(host.actions.filter(([action]) => action === 'terminal.keep'), [
+    ['terminal.keep', { terminal: 'cloud-worker/t7' }],
+  ]);
+  assert.equal(host.actions.some(([action]) => action === 'pane.focus'), false);
+  assert.equal(host.execCalls.length, 0);
+});
+
+test('task link explicit runtime falls back to the task map unless terminal identity is exact and unique', async t => {
+  let snap = runtimeSnap();
+  stubRuntimeSnapshotFetch(t, () => snap);
+  const exact = runtimeTerminal();
+  for (const [label, terminals, mutate] of [
+    ['mismatched attempt', [{ ...exact, labels: { ...exact.labels, 'darkfactory.attempt': 'b' } }], null],
+    ['mismatched name', [{ ...exact, name: 'df-42-other' }], null],
+    ['non-live terminal', [{ ...exact, state: 'exited' }], null],
+    ['multiple matching terminals', [exact, { ...exact, address: 'cloud-worker/t8' }], null],
+    ['stale worker thread', [exact], treeSnap => { treeSnap.activeTrees[0].worker.threadId = 'df-42-deadbeef'; }],
+  ]) {
+    workspace();
+    snap = runtimeSnap();
+    mutate?.(snap);
+    host.terminals = terminals;
+    host.panes = [];
+    assert.equal(await links.handleLink({ link: runtimeLink('abcdef'), source: {} }), 'handled', label);
+    noTerminalOrExternalAction();
+    assert.equal(host.shared.get('df.inspectTask')?.taskId, '42', label);
+    assertPanelShown();
+    const view = new FactoryMap();
+    view.init();
+    view.renderMapView = () => div();
+    renderInspectMap(view, snap);
+    assert.equal(view.selectedRun()?.taskId, '42', `${label} falls back to the same task map row`);
+  }
+});
+
+test('task link inspect event resets a pinned native card once without executing render-time work', () => {
+  workspace();
+  host.props = { id: '42' };
+  host.shared.set('df.inspectTask', { taskId: '42', ts: Date.now() });
+  const card = new TaskCard();
+  card.init();
+  card.detail = { text: '# Specification\n\nPinned card body' };
+  card.loading = false;
+  card.showRaw = true;
+  card.render();
+  assert.equal(card.showRaw, false);
+  const scroll = host.scrollHandles.at(-1);
+  assert.ok(scroll, 'native card must own a ScrollHandle');
+  assert.equal(scroll.calls.length, 1);
+
+  card.showRaw = true;
+  card.render();
+  assert.equal(card.showRaw, true, 'same inspect event must not erase the user mode again');
+  assert.equal(scroll.calls.length, 1);
+
+  host.shared.set('df.inspectTask', { taskId: '43', ts: Date.now() + 1 });
+  card.render();
+  assert.equal(card.taskId, '42');
+  assert.equal(card.showRaw, true, 'unrelated inspect event must not change mode');
+  assert.equal(scroll.calls.length, 1);
+  assert.equal(host.execCalls.length, 0);
+});
 
 test('checkpoint appears with age in docked and fullscreen active cards and only the exact native tab tooltip', async t => {
   workspace();
@@ -1063,9 +1335,12 @@ test('mouse opens an active task and renders the fetched L1 tail without leaving
     await runMap({input,out,sample:async()=>({slots:[{taskId:'42',repoId:'darkfactory',attemptId:'a',phase:'working'}]}),
       readApi:async(port,path)=>{calls.push({port:String(port),path});return path==='/api/snapshot'?{}:artifact;}});
     assert.match(frame,/Projects Overview/);
+    assert.ok(frame.includes('\x1b]8;;df://task/42\x07#42\x1b]8;;\x07'),'overview emits an exact OSC 8 task link');
     const click=label=>{const y=frame.split('\r\n').findIndex(line=>line.includes(label))+1;assert.ok(y>0,label);
       input.write(`\x1b[<0;4;${y}M\x1b[<0;4;${y}m`);};
-    click('#42');await new Promise(r=>setImmediate(r));click('L1 & Tamper');
+    click('#42');await new Promise(r=>setImmediate(r));
+    assert.ok(frame.includes('\x1b]8;;df://task/42\x07#42\x1b]8;;\x07'),'task detail emits an exact OSC 8 task link');
+    click('L1 & Tamper');
     assert.match(frame,/fixture log message/);const expectedPort=String(process.env.DF_CONTROL_ROOM_PORT??44110);
     assert.deepEqual(calls,[{port:expectedPort,path:'/api/snapshot'},
       {port:expectedPort,path:'/api/attempt-artifacts/42'}]);
@@ -1074,6 +1349,30 @@ test('mouse opens an active task and renders the fetched L1 tail without leaving
     click('Arbiter');assert.match(frame,/restrict change/);
     input.write('-');await new Promise(r=>setImmediate(r));assert.match(frame,/L1 & Tamper/);
     click('Projects Overview');assert.match(frame,/Music Restoration/);
+  }finally{input.write('q');input.destroy();out.destroy();}
+});
+
+test('OSC 8 task links are suppressed rather than broken by narrow width and never trust title text',async()=>{
+  const input=new PassThrough(),out=new PassThrough();let frame='';
+  out.on('data',buf=>{frame=String(buf);});Object.assign(out,{isTTY:true,columns:100,rows:24});
+  Object.assign(input,{isTTY:true,setRawMode:()=>{}});
+  const snapshot={boardExplorer:{projects:[{id:'darkfactory',lanes:{
+    running:[{id:'1234567',channel:'darkfactory',state:'claimed',title:'#123 untrusted title text'}],
+    ready:[],needsOwner:[],blocked:[],completed:[],
+  }}]}};
+  try {
+    await runMap({input,out,sample:async()=>({slots:[]}),
+      readApi:async(_port,path)=>path==='/api/snapshot'?snapshot:{}});
+    const open='\x1b]8;;df://task/1234567\x07',close='\x1b]8;;\x07';
+    assert.ok(frame.includes(`${open}#1234567${close}`),'full-width row emits the exact generated task link');
+    assert.equal(frame.includes('\x1b]8;;df://task/123\x07#123\x1b]8;;\x07'),false,
+      'untrusted title text must never become a task link');
+
+    out.columns=12;
+    out.emit('resize');
+    await new Promise(r=>setImmediate(r));
+    assert.equal(frame.includes('\x1b]8;;'),false,
+      'a clipped partial #1234567 must not emit a broken OSC 8 sequence');
   }finally{input.write('q');input.destroy();out.destroy();}
 });
 

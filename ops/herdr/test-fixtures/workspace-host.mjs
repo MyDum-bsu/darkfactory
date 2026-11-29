@@ -1,6 +1,7 @@
 // Stand-ins for the native Herdr modules. Keep the element tree and event
 // callbacks; drawing, telemetry polling and external commands aren't needed.
-export const host = { spaces: [], shared: new Map(), actions: [], execCalls: [], execImpl: null, machines: null };
+export const host = { spaces: [], shared: new Map(), actions: [], execCalls: [], execImpl: null, machines: null,
+  panes: null, terminals: null, notifications: null, props: null, scrollHandles: [] };
 export const spaces = () => host.spaces;
 export const shared = key => host.shared.get(key);
 export const setShared = (key, value) => host.shared.set(key, value);
@@ -25,8 +26,12 @@ export function run(action, args) {
 }
 export const machines = () => host.machines ?? [{ name: 'cloud-worker', layout: 'ready' }];
 export const checking = () => true;
-export const panes = () => [], agents = panes, keys = panes;
-export const theme = () => ({}), props = theme, settings = theme;
+export const panes = () => host.panes ?? [];
+export const terminals = () => host.terminals ?? [];
+export const agents = () => [], keys = agents;
+export const notify = notice => (host.notifications ??= []).push(notice);
+export const theme = () => ({}), settings = theme;
+export const props = () => host.props ?? {};
 export const window = () => null, layout = window, focused = window;
 export function exec(...args) {
   host.execCalls.push(args);
@@ -35,7 +40,12 @@ export function exec(...args) {
 }
 export const openOverlay = exec;
 export class View {}
-export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) };
+export const ScrollHandle = { new: () => {
+  const handle = { calls: [], scroll_to_item(...args) { handle.calls.push(args); } };
+  host.scrollHandles.push(handle);
+  return handle;
+} };
+export const TextView = { markdown: () => div() };
 export const PathBuilder = {};
 
 export function div() {
