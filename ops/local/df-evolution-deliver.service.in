@@ -1,0 +1,23 @@
+# Render all placeholders before installing as a user service. Pin a human
+# archive session, local Board snapshot and this project's telemetry journal.
+# Set @ALLOW_RELEASE_LOOKUP@ to 1 only to authorize release metadata queries.
+# The live hc terminal must have herdr.space=@CTO_SPACE@ and herdr.tab=CTO.
+[Unit]
+Description=Deliver actionable weekly evolution proposals for owner review
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="DF_NODE=@NODE@"
+Environment="DF_ARCHIVE_DB=@ARCHIVE@" "DF_BOARD_TASKS=@BOARD_TASKS@"
+Environment="DF_OWNER_SESSION=@OWNER_SESSION@" "DF_TELEMETRY=@TELEMETRY@"
+Environment="DF_ALLOW_RELEASE_LOOKUP=@ALLOW_RELEASE_LOOKUP@"
+Environment="DF_CTO_ADDR=@CTO_ADDR@" "DF_CTO_SPACE=@CTO_SPACE@"
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+IOSchedulingClass=idle
+ExecStart=/bin/bash "@REPO@/ops/local/df-evolution-deliver.sh" --send
+StandardOutput=null
+StandardError=journal

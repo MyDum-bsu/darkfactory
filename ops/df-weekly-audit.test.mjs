@@ -128,6 +128,7 @@ test('each concrete signal independently warrants a bounded, evidence-only CTO q
     [{ telemetry: [{ ...held, outcome: 'failed', reason: null }] }, /failed/],
     [{ releaseRadar: radar(release) }, /pi.*1\.2\.3.*1\.3\.0/],
     [{ ownerEvidence: ['a', 'b'].map(id => ({ id, at: now, kind: 'owner', quote: 'Never omit receipts.' })) }, /Never omit receipts\./],
+    [{ ownerEvidence: [{ id: 'board:1', at: now, kind: 'hold', quote: 'Missing receipt.' }] }, /Missing receipt\./],
   ];
   for (const [input, evidence] of inputs) {
     const brief = buildCtoEvolutionBrief(weeklyAudit({ now, ...input }));
@@ -198,6 +199,10 @@ if (JSON.stringify(args) === JSON.stringify(['get','--json','--','t7'])) {
   writeFileSync(env.DF_TELEMETRY, '');
   const run = (...args) => spawnSync('/bin/bash', [hook, ...args], { env, encoding: 'utf8' });
   const ok = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); assert.equal(r.stderr, ''); return r.stdout; };
+  delete env.DF_ALLOW_RELEASE_LOOKUP;
+  assert.match(run('--dry-run').stderr, /release_lookup_not_authorized/);
+  assert.equal(existsSync(join(home, '.local/state/darkfactory/reports')), false);
+  env.DF_ALLOW_RELEASE_LOOKUP = '1';
   assert.equal(ok('--send'), '');
   assert.equal(existsSync(calls), false);
   const reports = join(home, '.local/state/darkfactory/reports');
@@ -225,5 +230,17 @@ if (JSON.stringify(args) === JSON.stringify(['get','--json','--','t7'])) {
   ]);
   writeFileSync(env.DF_TELEMETRY, '{bad');
   assert.notEqual(run('--send').status, 0);
+  assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 3);
+  writeFileSync(env.DF_TELEMETRY, '');
+  const archive = new DatabaseSync(env.DF_ARCHIVE_DB);
+  try {
+    const insert = archive.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?)');
+    const at = new Date(Date.now() - 60_000).toISOString();
+    for (const seq of [1, 2]) insert.run('owner', seq, 'user', 'Never hide failed checks.', at);
+  } finally { archive.close(); }
+  writeFileSync(join(bin, 'curl'), '#!/bin/bash\nprintf \'%s\\n\' \'{"version":"2.0.0"}\'\n', { mode: 0o700 });
+  const combined = ok('--dry-run');
+  assert.match(combined, /herdr-core.*1\.0\.0.*2\.0\.0/);
+  assert.match(combined, /Never hide failed checks\./);
   assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 3);
 });

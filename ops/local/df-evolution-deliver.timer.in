@@ -1,0 +1,11 @@
+# Render no paths here; install beside df-evolution-deliver.service.
+[Unit]
+Description=Deliver actionable weekly evolution proposals to the owner on Sunday
+
+[Timer]
+Unit=df-evolution-deliver.service
+OnCalendar=Sun *-*-* 07:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
