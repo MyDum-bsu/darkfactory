@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import * as steward from './resource-steward.mjs';
+import { kernelLock } from './slot.mjs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile, utimes } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { requireWorkspaceSpace } from '../ops/local/check-workspace-space.mjs';
@@ -36,6 +40,143 @@ const age = async (path, days) => {
   await utimes(path, ts, ts);
 };
 const silent = () => Object.assign(async () => {}, { close: async () => {} });
+
+const sessionId = '82710000-0000-4000-8000-000000000014';
+const idleRole = { id: 'tracker', machine: 'cloud-worker', hibernateAfterMin: 45,
+  spaces: ['Project'], tabName: 'Tracker', label: 'Tracker', prompt: 'Track.' };
+const idleAt = 3_000_000;
+const idleTerm = { address: 't7', name: 'role-seven', state: 'live', pid: 712,
+  argv: ['agy', '--resume', sessionId], created_ms: 1, status_ms: idleAt - 45 * 60_000,
+  status: { state: 'idle' }, screen: 'exact', records: {},
+  labels: { 'herdr.space': 'space1', 'herdr.tab': 'Tracker' } };
+const cleanRead = { how: 'screen', text: '> ', complete: true };
+const evidence = () => ({ role: idleRole, terminal: idleTerm, attemptFree: true, unfocused: true,
+  childFree: true, read: cleanRead, slotFree: true, session: { harness: 'agy', sessionId, verified: true } });
+
+test('hibernation selects at the 45-minute boundary iff all eight observations allow it (256 combinations)', () => {
+  const select = steward.selectHibernatableRoles;
+  assert.equal(typeof select, 'function', 'hibernation must expose its fail-closed selection');
+  const veto = [
+    r => { r.attemptFree = false; },
+    r => { r.role.hibernateAfterMin = null; },
+    r => { r.terminal.status_ms++; },
+    r => { r.unfocused = false; },
+    r => { r.childFree = false; },
+    r => { r.read.text = 'AskUserQuestion: choose an option'; },
+    r => { r.slotFree = false; },
+    r => { r.session = null; },
+  ];
+  for (let mask = 0; mask < 256; mask++) {
+    const row = structuredClone(evidence());
+    veto.forEach((change, i) => { if (mask & (1 << i)) change(row); });
+    assert.deepEqual(select([row], idleAt), mask === 0 ? [row] : [], `veto mask ${mask}`);
+  }
+  for (const change of [
+    r => { r.terminal.labels['darkfactory.task'] = ''; }, r => { delete r.terminal.labels; },
+    r => { r.role.hibernateAfterMin = 0; }, r => { r.role.hibernateAfterMin = -1; },
+    r => { r.role.id = 'cto'; }, r => { r.role.machine = 'cloud-hub'; },
+    r => { r.terminal.status_ms = null; }, r => { r.terminal.status_ms = idleAt + 1; },
+    r => { r.terminal.status = { state: 'working' }; }, r => { r.read.complete = false; },
+    r => { r.read.text = 'Allow this action? [y/N]'; }, r => { r.read.text = 'Streaming... Esc to interrupt'; },
+    r => { r.session.harness = 'other'; }, r => { r.session.verified = false; },
+    ...['attemptFree', 'unfocused', 'childFree', 'read', 'slotFree', 'session'].map(k => r => { delete r[k]; }),
+  ]) {
+    const row = structuredClone(evidence()); change(row);
+    assert.deepEqual(select([row], idleAt), [], String(change));
+  }
+  assert.deepEqual(select([null, {}], idleAt), []);
+  assert.deepEqual(select([], idleAt), []);
+});
+
+test('hibernator CLI: real slot flock, WAL, socket, task children, session proof, write-before-TERM and wake', async t => {
+  const cli = new URL('../ops/local/df-hibernator.mjs', import.meta.url);
+  assert.ok(existsSync(cli), 'the worker hibernation CLI must be installed in source');
+  const { runHibernator } = await import(cli);
+  const home = await sandbox('hibernate');
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const stateHome = join(home, 'state'), configHome = join(home, 'config'), proc = join(home, 'proc');
+  const slots = join(stateHome, 'darkfactory-lab/slots'), wal = join(home, 'journal'), folder = join(home, 'repo');
+  const core = join(stateHome, 'herdr-core/default'), socket = join(home, 'default.sock');
+  const stores = join(home, '.gemini/antigravity-cli/conversations'), db = join(stores, `${sessionId}.db`);
+  const term = { ...structuredClone(idleTerm), cwd: folder, foreground: { pid: 712, name: 'agy',
+    argv: idleTerm.argv, cwd: folder } };
+  for (const dir of [wal, folder, slots, core, stores, join(configHome, 'darkfactory'), join(proc, 'net'),
+    join(proc, '712/task/712'), join(proc, '712/task/713'), join(proc, '712/fd'), join(proc, 'sys/kernel/random')]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+  await writeFile(join(proc, 'sys/kernel/random/boot_id'), sessionId);
+  await writeFile(join(proc, '712/stat'), `712 (agy) S ${Array(18).fill('0').join(' ')} 123 0\n`);
+  await symlink(folder, join(proc, '712/cwd'));
+  await writeFile(join(proc, '712/cmdline'), term.argv.join('\0') + '\0');
+  await writeFile(join(proc, '712/task/712/children'), '');
+  const children = join(proc, '712/task/713/children');
+  await writeFile(children, '');
+  const header = 'Num RefCount Protocol Flags Type St Inode Path\n';
+  const listening = `0000: 0002 0000 00010000 0001 01 99 ${socket}\n`;
+  await writeFile(join(proc, 'net/unix'), header + listening);
+  await writeFile(join(configHome, 'darkfactory/roles.json'), JSON.stringify({ schemaVersion: 1, roles: [idleRole] }));
+  await writeFile(join(core, 'docs.json'), JSON.stringify({ 'herdr-app': { value: { spaces: [{
+    id: 'space1', name: 'Project', folder, tabs: [{ id: 'tab1', name: 'Tracker', root: { content: { terminal: 't7' } } }],
+  }] } } }));
+  const key = createHash('sha256').update(folder).digest('hex');
+  const st = await stat(wal);
+  await writeFile(join(slots, `${key}.json`), JSON.stringify({ state: wal, device: st.dev, inode: st.ino }));
+  const attempt = join(wal, 'attempt.json');
+  await writeFile(attempt, 'null');
+  const privateDir = join(stateHome, 'darkfactory/hibernator'), ledger = join(privateDir, 'hibernated-sessions.json');
+  let screen = cleanRead, signals = 0;
+  const io = { home, stateHome, configHome, proc, socket, now: () => idleAt, worker: true,
+    hc: async args => args[0] === 'read' ? screen : args[0] === 'ls' ? { terminals: [term] } : term,
+    signal: async (target) => {
+      assert.equal(target.pid, 712);
+      const text = await readFile(ledger, 'utf8');
+      assert.ok(text.includes(sessionId), 'resume id must already be published');
+      assert.ok(!text.includes(home) && !text.includes('Track.'), 'no paths or prompt in ledger');
+      signals++;
+      term.state = 'finished';
+    } };
+  const tick = (...args) => runHibernator(args, io);
+  const none = async () => assert.equal((await tick()).eligible, 0);
+  await none(); // argv alone does not prove a saved conversation
+  await writeFile(db, Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(4096)]));
+  assert.equal((await tick()).eligible, 1);
+  assert.equal(existsSync(privateDir), false, 'default CLI is read-only');
+  await writeFile(attempt, '{"phase":"working","threadId":"role-seven"}'); await none();
+  await writeFile(attempt, 'null');
+  const unlock = await kernelLock(join(slots, `${key}.lock`));
+  try { await none(); } finally { await unlock(); }
+  await writeFile(children, '800'); await none(); await writeFile(children, '');
+  await writeFile(join(proc, 'net/unix'), header + listening + `0001: 0003 0000 00000000 0001 03 100 ${socket}\n`);
+  await none(); await writeFile(join(proc, 'net/unix'), header + listening);
+  screen = { ...cleanRead, text: 'Permission required [Y/n]' }; await none(); screen = cleanRead;
+  assert.equal(signals, 0);
+  await mkdir(privateDir, { recursive: true, mode: 0o700 });
+  await mkdir(ledger);
+  await assert.rejects(tick('--apply')); assert.equal(signals, 0);
+  await rm(ledger, { recursive: true });
+  await tick('--apply'); await tick('--apply');
+  assert.equal(signals, 1);
+  const [entry] = await tick('list');
+  assert.deepEqual([entry.spaceId, entry.roleId, entry.tabId], ['space1', 'tracker', 'tab1']);
+  assert.equal((await stat(ledger)).mode & 0o777, 0o600);
+  await rm(db);
+  const claim = ['claim', 'space1', 'tracker', entry.ticket, folder];
+  assert.deepEqual(await tick(...claim), { status: 'expired' });
+  await assert.rejects(tick(...claim), 'duplicate click cannot claim the same receipt');
+});
+
+test('hibernator timer invokes active worker-only service, with an explicit dry-run CLI option', async () => {
+  const local = new URL('../ops/local/', import.meta.url);
+  for (const name of ['df-hibernator.service.in', 'df-hibernator.timer.in']) {
+    assert.ok(existsSync(new URL(name, local)), `missing ${name}`);
+  }
+  const service = await readFile(new URL('df-hibernator.service.in', local), 'utf8');
+  assert.match(service, /^ConditionHost=.+$/m);
+  assert.match(service, /^ExecStart=.*df-hibernator\.mjs --apply\b/m);
+  const timer = await readFile(new URL('df-hibernator.timer.in', local), 'utf8');
+  assert.match(timer, /^Unit=df-hibernator\.service$/m);
+  assert.match(timer, /^OnUnitActiveSec=\S+/m);
+});
 
 const thread = (id, over = {}) => ({
   id, status: 'idle', pinnedAt: null, queuedWork: 'none', hasPendingInteraction: false,

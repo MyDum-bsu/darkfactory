@@ -2644,3 +2644,34 @@ test('Needs You: active board has a real top inbox section and plain board navig
   assert.equal(mapInstance.boardView, 'active');
   assert.equal(host.shared.get('df.mapTab'), null);
 });
+
+test('hibernated Spaces role: zzz wakes the exact saved harness once, expired opens clean with notice', async () => {
+  const { default: Spaces } = await importWorkspaceMod('spaces');
+  for (const response of [ { status: 'resume', harness: 'agy', sessionId: 'abc-123' }, { status: 'resume', harness: 'codex', sessionId: 'abc-123' }, { status: 'expired' }, { status: 'resume', harness: 'agy', sessionId: '--unsafe' } ]) {
+    workspace();
+    const { space, registry } = roleSpaceFixture();
+    space.id = 'cloud-worker/opt';
+    host.spaces = [space]; host.shared.set('df.roles', registry);
+    const entry = { spaceId: 'opt', roleId: 'tracker', tabId: 'old', address: 't7', ticket: '12345678-1234-4567-8901-1234567890ab' };
+    const calls = [];
+    host.execImpl = async (cmd, args, opts) => {
+      if (cmd !== '__DF_WORKER_HOME__/.local/bin/df-hibernator') return { code: 1, stdout: '' };
+      calls.push([args,opts.on]);
+      return { code: 0, stdout: JSON.stringify(args[0] === 'list' ? [entry] : args[0] === 'claim' ? response : {}) };
+    };
+    const view = new Spaces(); await initWorkspaceView(view);
+    const row = byId(view.render(), 'space-role-cloud-worker/opt-tracker');
+    assert.match(textOf(row), /zzz/);
+    assert.deepEqual(host.actions, []);
+    await activateRow(row);
+    assert.ok(calls.every(([,machine]) => machine === 'cloud-worker'));
+    assert.ok(calls.some(([args]) => JSON.stringify(args) === JSON.stringify(['claim','opt','tracker',entry.ticket,space.folder])));
+    const launches = host.actions.filter(([action]) => action === 'tab.new');
+    if (response.sessionId === '--unsafe') { assert.equal(launches.length, 0); continue; }
+    const argv = response.status === 'expired' ? expectedRoleLaunch[1].argv : response.harness === 'agy' ? ['agy','--resume','abc-123','--dangerously-skip-permissions'] : ['codex','resume','abc-123'];
+    assert.deepEqual(launches, [['tab.new', { ...expectedRoleLaunch[1], space: space.id, argv }]]);
+    if (response.status === 'expired') assert.match(JSON.stringify(host.notifications), /expired/i);
+    await activateRow(row);
+    assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 1);
+  }
+});
