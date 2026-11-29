@@ -2096,6 +2096,44 @@ test('preview renderer: deploy installs 0700, restores mode for identical bytes 
   );
 });
 
+test('preview renderer: Node-only planning permits literal bytes, never unchecked Python substitutions', async t => {
+  const literal = 'print("literal")\n';
+  const fixture = await appFixture(t, {
+    'mods/file-preview/render.py': literal,
+  });
+  const source = join(fixture.repoRoot, 'ops/herdr/app/mods/file-preview/render.py');
+  const emptyPath = await mkdtemp(join(tmpdir(), 'df-no-python-'));
+  t.after(() => rm(emptyPath, { recursive: true, force: true }));
+  const originalPath = process.env.PATH;
+  process.env.PATH = emptyPath;
+  try {
+    const plan = await deploy.planAppDeploy(appOptions(fixture, {}));
+    const entry = plan.files.find(file => file.name === 'mods/file-preview/render.py');
+    assert.deepEqual(entry.content, Buffer.from(literal));
+    assert.equal(entry.mode, 0o700);
+    const dry = await deploy.applyAppDeploy(plan);
+    assert.equal(dry.dryRun, true);
+    await assert.rejects(lstat(fixture.targetDir), { code: 'ENOENT' }, 'literal dry-run wrote target');
+
+    await writeFile(source, 'print("__DF_NAME__")\n');
+    await assert.rejects(
+      deploy.planAppDeploy(appOptions(fixture, { NAME: 'rendered' })),
+      { message: 'python_validator_unavailable:mods/file-preview/render.py' },
+    );
+    await assert.rejects(lstat(fixture.targetDir), { code: 'ENOENT' }, 'unchecked substitution wrote target');
+
+    await writeFile(source, Buffer.concat([Buffer.from('print("literal")\n'), Buffer.from([0])]));
+    await assert.rejects(
+      deploy.planAppDeploy(appOptions(fixture, {})),
+      { message: 'rendered_python_invalid:mods/file-preview/render.py' },
+    );
+    await assert.rejects(lstat(fixture.targetDir), { code: 'ENOENT' }, 'NUL-bearing literal wrote target');
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
+});
+
 test('Herdr app: API renders nested files without execution and preserves backups idempotently', async t => {
   const fixture = await appFixture(t, simpleApp);
   const plan = await deploy.planAppDeploy(appOptions(fixture, { HOST: 'unit-host' }));

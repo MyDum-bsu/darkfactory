@@ -291,16 +291,22 @@ function renderAppContent(raw, name, replacements) {
   return Buffer.from(rendered, 'utf8');
 }
 
-function validateRenderedContent(content, name) {
+function validateRenderedContent(content, name, source) {
   const extension = extname(name);
   if (extension === '.py') {
-    if (!isUtf8(content) || content.length === 0 || !content.toString('utf8').trim()) {
+    if (!isUtf8(content) || content.length === 0 || !content.toString('utf8').trim() || content.includes(0)) {
       throw new Error(`rendered_python_invalid:${name}`);
     }
     const syntax = spawnSync('python3', ['-I', '-B', '-c', 'import sys; compile(sys.stdin.buffer.read(), "<rendered>", "exec")'], {
       input: content,
       stdio: ['pipe', 'ignore', 'ignore'],
     });
+    if (syntax.error?.code === 'ENOENT') {
+      // The Node-only planner can copy the literal renderer. Any generated Python must be compiled.
+      if (name === PREVIEW_RENDERER && content.equals(source)) return;
+      throw new Error(`python_validator_unavailable:${name}`);
+    }
+    if (syntax.error) throw new Error(`python_validator_unavailable:${name}`, { cause: syntax.error });
     if (syntax.status !== 0) throw new Error(`rendered_python_invalid:${name}`);
     return;
   }
@@ -359,7 +365,7 @@ export async function planAppDeploy({
   for (const entry of entries) {
     if (entry.name === PREVIEW_RENDERER) entry.mode = 0o700;
     const rendered = renderAppContent(entry.content, entry.name, replacements);
-    validateRenderedContent(rendered, entry.name);
+    validateRenderedContent(rendered, entry.name, entry.content);
     entry.content = rendered;
     entry.sha256 = sha256Hex(rendered);
     entry.bytes = rendered.length;
