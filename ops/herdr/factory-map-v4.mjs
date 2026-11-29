@@ -8,11 +8,10 @@ import { boardId, redact } from '../control-room/attempt-artifacts.mjs';
 import { createMonitor, projectId, tokenCount } from './df-herdr-telemetry.mjs';
 import { buildStageDetailBlocks } from '../control-room/web/stage-details.mjs';
 import { buildProjectBoards, canonicalProjectForTask } from '../control-room/board-observer.mjs';
+import { PROJECTS, lodForZoom, buildBreadcrumbs } from './app/mods/factory-map/workspace.js';
 
 export { buildStageDetailBlocks };
 
-const PROJECTS = [['darkfactory','Darkfactory'],['optimization','MO Tracker'],['autoresearcher','Autoresearcher'],
-  ['music-restoration','Music Restoration'],['bsu-cabinet-skill','BSU Cabinet'],['moml-course','MOML Course']];
 const arr=x=>Array.isArray(x)?x:[];
 const unknown=()=>({tokens:null,usd:null});
 const inactive=new Set(['completed','done','idle','hold','uncertain','blocked','lease_lost','awaiting_answer']);
@@ -21,7 +20,7 @@ const safeText=s=>redact(String(s??''),32768)??'';
 const fmt=x=>Number.isFinite(x)?Number(x.toFixed(3)).toLocaleString('en-US',{maximumFractionDigits:3}):'—';
 const money=p=>`${fmt(p?.tokens)} tok · $${fmt(p?.usd)}`;
 const symbols={pass:'✓',running:'▶',fail:'×',pending:'·',skipped:'–',started:'▶'};
-export const lodForZoom=zoom=>Number.isFinite(zoom)&&zoom>=2?'detail':'overview';
+export { lodForZoom, buildBreadcrumbs };
 export function sparkline(values) {
   const valid=values.filter(Number.isFinite); const min=Math.min(...valid),range=Math.max(...valid)-min;
   return values.map(x=>Number.isFinite(x)?'▁▂▃▄▅▆▇█'[range?Math.round(7*(x-min)/range):0]:'·').join('');
@@ -76,7 +75,7 @@ export function projectsOverview({snapshot={},slots=[],usage={projects:[],total:
     if(!cards.has(id)) cards.set(id,{id,label,live:0,ready:0,waiting:0,done:0,total:unknown(),tasks:[]});
     return cards.get(id);
   }
-  for(const [id,label] of PROJECTS) cardFor(id,label);
+  for(const [id,label] of Object.entries(PROJECTS)) cardFor(id,label);
   function task(id) {
     id=String(id);if(!tasks.has(id)) tasks.set(id,{id});return tasks.get(id);
   }
@@ -219,9 +218,9 @@ export async function runMap({input=process.stdin,out=process.stdout,sample=crea
     }else{
       row('‹ Projects Overview',back);const t=current();if(!t)row('Task no longer in snapshot');else{
         row(`#${t.id}  ${t.title}`);
-        row(`Zoom ${lodForZoom(zoom)} · press ${zoom>=2?'- for overview':'+ for detail'}`,()=>setZoom(zoom>=2?1:2));
+        row(`Zoom ${lodForZoom(zoom)} · press ${zoom>=2?'- for pipeline':'+ for artifacts'}`,()=>setZoom(zoom>=2?1:2));
         const pipelineStart=rows.length,overview=taskPipeline(t,artifact);
-        const pipeline=lodForZoom(zoom)==='detail'?detailPipeline(t,artifact,overview):overview;
+        const pipeline=lodForZoom(zoom)==='level2_artifacts'?detailPipeline(t,artifact,overview):overview;
         pipeline.forEach((p,i)=>row(`${i===stage?'●':'○'} ${p.label}`,()=>{stage=i;cursor=pipelineStart+i;top=0;draw();}));
         const selected=pipeline[stage];row(`── ${selected.label} ──`);
         for(const s of selected.jumps??[]) row(`› Focus hc session ${s}`,()=>jump(s));

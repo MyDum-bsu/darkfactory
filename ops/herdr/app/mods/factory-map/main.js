@@ -1,6 +1,7 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { checking, exec, focused, machines, props, run, settings, setShared, shared, spaces } from "herdr";
+import { PROJECTS, validTask, lodForZoom, buildBreadcrumbs } from "./workspace.js";
 
 const MOD = "factory-map";
 const ASSET = `mods/${MOD}`;
@@ -62,22 +63,36 @@ function trunc(s, n) {
   return str.length > n ? `${str.slice(0, n - 1)}…` : str;
 }
 
+function fmtMsExact(ms) {
+  if (!Number.isFinite(ms)) return "unavailable";
+  if (ms === 0) return "0ms";
+  return fmtMs(ms);
+}
+
+function safeLogText(value, limit = 8192) {
+  return String(value ?? "")
+    .replace(/\u001b(?:\][^\u0007]*(?:\u0007|\u001b\\)|\[[0-?]*[ -/]*[@-~])/g, "")
+    .replace(/[\u0000-\u0008\u000b-\u000d\u000e-\u001f\u007f\u0080-\u009f]/g, "")
+    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
+    .split("\n")
+    .map((line) => /(?:authorization|cookie|token|secret|password|passwd|credential|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key)["']?\s*[:=]|--(?:token|password|api-key)\s/i.test(line) ? "[REDACTED]" : line)
+    .join("\n")
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+|(?:sk-|gh[pousr]_|github_pat_|AIza|ya29\.|xox[baprs]-|AKIA|ASIA)[A-Za-z\d._-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|:\/\/[^\s/@]+:[^\s/@]+@/gi, "[REDACTED]")
+    .replace(/^[A-Za-z0-9+/=]{32,}\s*$/gm, (line) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})\s*$/i.test(line) ? line : "[REDACTED]")
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
+    .replace(/[a-z0-9._%+-]+%40[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
+    .replace(/\/(?:home|users)\/[\w.-]+/gi, "[redacted-home]")
+    .slice(0, limit);
+}
+
+function execResultCode(result) {
+  return result && typeof result === "object" && Number.isFinite(result.code) ? result.code : null;
+}
+
 function cleanHostName(name) {
   if (name === "cloud-bb-hub") return "cloud-hub";
   if (name === "cloud-bb-worker") return "cloud-worker";
   return name ?? "host";
-}
-
-function spaceProjectPrefix(spaceName) {
-  const n = String(spaceName ?? "").toLowerCase();
-  if (n === "cto" || !n) return null; // portfolio-wide
-  if (n.includes("mo tracker") || n.includes("optimization")) return "optimization";
-  if (n.includes("darkfactory")) return "darkfactory";
-  if (n.includes("autoresearch")) return "autoresearcher";
-  if (n.includes("music")) return "music-restoration";
-  if (n.includes("bsu")) return "bsu-cabinet-skill";
-  if (n.includes("moml")) return "moml-course";
-  return null;
 }
 
 function channelRoot(value) {
@@ -85,7 +100,16 @@ function channelRoot(value) {
   return root || null;
 }
 
-const repoIdOf = (value) => value === "aro-discovery" ? "autoresearcher" : (typeof value === "string" && value.trim() ? value.trim() : null);
+const repoIdOf = (value) => {
+  const raw = typeof value === "string" ? value.trim() : "";
+  const id = raw === "aro-discovery" ? "autoresearcher" : raw;
+  return Object.hasOwn(PROJECTS, id) ? id : null;
+};
+const explicitRepo = (value) => {
+  if (value == null) return { present: false, valid: false, repo: null };
+  const repo = repoIdOf(value);
+  return { present: true, valid: Boolean(repo), repo };
+};
 const projectBySpace = new Map([
   ["mo tracker", "optimization"],
   ["optimization", "optimization"],
@@ -95,23 +119,23 @@ const projectBySpace = new Map([
   ["bsu cabinet", "bsu-cabinet-skill"],
   ["moml course", "moml-course"],
 ]);
-const spaceProject = (space) => repoIdOf(space?.repo_id ?? space?.repoId) ?? projectBySpace.get(String(space?.name ?? "").trim().toLowerCase()) ?? null;
+const spaceProject = (space) => {
+  const explicit = explicitRepo(space?.repo_id ?? space?.repoId);
+  if (explicit.present) return explicit.repo;
+  return projectBySpace.get(String(space?.name ?? "").trim().toLowerCase()) ?? null;
+};
 
 function runProject(tree) {
-  const slot = repoIdOf(tree?.slot?.repo_id ?? tree?.slot?.repoId);
-  const owner = repoIdOf(tree?.repoId ?? tree?.repo_id);
-  if (slot && owner && slot !== owner) return null;
-  return slot ?? owner ?? repoIdOf(channelRoot(tree?.channel));
+  const slot = explicitRepo(tree?.slot?.repo_id ?? tree?.slot?.repoId);
+  const owner = explicitRepo(tree?.repoId ?? tree?.repo_id);
+  if ((slot.present && !slot.valid) || (owner.present && !owner.valid)) return null;
+  if (slot.repo && owner.repo && slot.repo !== owner.repo) return null;
+  return slot.repo ?? owner.repo ?? repoIdOf(channelRoot(tree?.channel));
 }
 
-function channelToSpaceName(channel) {
-  const ch = String(channel ?? "").toLowerCase();
-  if (ch.startsWith("optimization")) return "Optimization";
-  if (ch.startsWith("autoresearch")) return "Autoresearcher";
-  if (ch.startsWith("music")) return "Music Restoration";
-  if (ch.startsWith("bsu")) return "BSU Cabinet";
-  if (ch.startsWith("moml")) return "MOML Course";
-  return "Darkfactory";
+// Board column summaries carry optional ownership in labels, not in the tree shape.
+function runningRepo(row) {
+  return explicitRepo(row?.repoId ?? row?.repo_id ?? row?.labels?.repo_id ?? row?.labels?.repoId ?? row?.labels?.project);
 }
 
 function mapStageStatus(st) {
@@ -121,10 +145,6 @@ function mapStageStatus(st) {
   if (["running", "active", "working", "in_progress"].includes(s)) return "active";
   if (["fail", "failed", "blocked", "error"].includes(s)) return "blocked";
   return "idle";
-}
-
-function shellQuote(s) {
-  return `'${String(s ?? "").replace(/'/g, `'\\''`)}'`;
 }
 
 export default class FactoryMap extends View {
@@ -139,7 +159,6 @@ export default class FactoryMap extends View {
     this.expandedTaskId = null;
     this.snap = null;
     this.error = null;
-    this.openCards = new Set();
     this.zoom = 0.85;
     this.pan = { x: 24, y: 24 };
     this.placed = false;
@@ -150,6 +169,22 @@ export default class FactoryMap extends View {
     this.usageView = "overview";
     this.trendProvider = "opencode";
     this.trendWinIdx = 0;
+    this.boardView = "active";
+    this.forceFullMap = false;
+    this.selectedStage = null;
+    this.evidence = null;
+    this.evidenceKey = null;
+    this.evidenceStatus = "none";
+    this.evidenceError = null;
+    this.evidenceTicket = 0;
+    this.sleepConfirm = false;
+    this.sleepingWorker = false;
+    this.machineActionStatus = null;
+    this.workerDiff = null;
+    this.workerDiffStatus = "none";
+    this.workerDiffError = null;
+    this.workerDiffKey = null;
+    this.workerDiffTicket = 0;
 
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -173,6 +208,19 @@ export default class FactoryMap extends View {
     } catch {
       this.error = "Snapshot unreachable";
     }
+    if (this.error) {
+      if (this.evidenceKey || this.evidenceStatus !== "none") this.clearEvidence();
+      return;
+    }
+    const portfolio = this.effectiveProjectPrefix() == null;
+    const level = lodForZoom(this.zoom, portfolio);
+    const runInfo = this.selectedRun();
+    const isPulse = !this.expanded && !this.forceFullMap && (this.size?.width ?? 430) < 640;
+    if (this.tab === "map" && !isPulse && level === "level2_artifacts" && this.evidenceIdentity(runInfo)) {
+      await this.loadEvidence(runInfo);
+    } else if (this.selectedRunId && !runInfo) {
+      this.clearEvidence();
+    }
   }
 
   syncRequestedTab() {
@@ -185,8 +233,8 @@ export default class FactoryMap extends View {
 
   isMachineReady(machineName) {
     if (!machineName) return true;
-    const m = machines().find((x) => x.name === machineName);
-    return Boolean(m && m.layout === "ready");
+    const matches = machines().filter((x) => x.name === machineName);
+    return matches.length === 1 && matches[0]?.layout === "ready";
   }
 
   // Control Plane UI tabs (Factory Map, read-only Task Cards) ALWAYS live on 24/7 cloud-hub (CTO) or local laptop —
@@ -196,7 +244,7 @@ export default class FactoryMap extends View {
     return (
       all.find((s) => s.name === "CTO" && this.isMachineReady(s.machine)) ??
       all.find((s) => (s.machine === "cloud-hub" || s.machine == null) && this.isMachineReady(s.machine)) ??
-      all.find((s) => this.isMachineReady(s.machine)) ??
+      all.find((s) => s.machine !== "cloud-worker" && this.isMachineReady(s.machine)) ??
       null
     );
   }
@@ -236,53 +284,105 @@ export default class FactoryMap extends View {
     this.navigateTab(hostSp, existing, { space: hostSp.id, name: TAB_NAME, mod: MOD, props: { expanded: true, from: f?.tab ?? null } });
   }
 
-  // Opens a native Task Card tab inside the project's own Space when its machine is awake;
-  // falls back to 24/7 Control Plane (CTO) ONLY when cloud-worker is sleeping!
+  taskCardTarget(task) {
+    const id = String(task?.id ?? task?.taskId ?? "");
+    if (!validTask(id)) return null;
+    const explicit = explicitRepo(task?.repoId ?? task?.repo_id);
+    if (explicit.present && !explicit.valid) return null;
+    const repoId = explicit.repo ?? repoIdOf(channelRoot(task?.channel));
+    if (!repoId) return null;
+    const candidates = spaces().filter((space) => spaceProject(space) === repoId);
+    if (candidates.length !== 1) return null;
+    const preferred = candidates[0];
+    let hostSp = null;
+    if (this.isMachineReady(preferred.machine)) hostSp = preferred;
+    else if (preferred.machine === "cloud-worker" && machines().filter((machineInfo) => machineInfo?.name === "cloud-worker").length === 1) {
+      const cto = spaces().filter((space) => space.name === "CTO" && this.isMachineReady(space.machine));
+      if (cto.length === 1) hostSp = cto[0];
+    }
+    return hostSp ? { id, repoId, preferred, hostSp } : null;
+  }
+
+  // Opens a native Task Card tab only through an exact unambiguous project route;
+  // a unique ready CTO may preview it when the configured cloud-worker Space is asleep.
   openTaskTab(task) {
-    const targetName = channelToSpaceName(task.channel);
-    const preferred = spaces().find((s) => s.name === targetName && s.machine) ?? spaces().find((s) => s.name === targetName);
-    const hostSp = (preferred && this.isMachineReady(preferred.machine)) ? preferred : this.controlPlaneSpace();
-    if (!hostSp) return;
-    const tabTitle = `#${task.id}`;
-    const existing = hostSp.tabs.find((t) => t.name === tabTitle || t.name.startsWith(`${tabTitle} `));
+    const target = this.taskCardTarget(task);
+    if (!target) return;
+    const { id, repoId, preferred, hostSp } = target;
+    const tabTitle = `#${id}`;
+    const existing = (hostSp.tabs ?? []).find((tab) => tab.name === tabTitle);
     this.navigateTab(hostSp, existing, {
       space: hostSp.id,
       name: tabTitle,
       mod: "task-card",
       props: {
-        id: String(task.id),
-        title: task.title ?? `Task #${task.id}`,
-        channel: task.channel ?? "darkfactory",
+        id,
+        title: task.title ?? `Task #${id}`,
+        channel: task.channel ?? repoId,
+        repoId,
         state: task.state ?? task.status ?? "ready",
         folder: preferred?.folder ?? null,
-        machine: preferred?.machine ?? "cloud-worker",
+        machine: preferred?.machine ?? null,
         hostedOn: hostSp.machine ?? "local",
       },
     });
   }
 
-  inspectStage(taskId, stage = "all", channel = null) {
-    const idStr = String(taskId || "").trim();
-    if (!idStr) return;
-    const st = String(stage || "all").toLowerCase();
-    const all = spaces();
-    const targetName = channel ? channelToSpaceName(channel) : null;
-    const workerSp =
-      (targetName && all.find((s) => s.machine === "cloud-worker" && s.name === targetName && this.isMachineReady(s.machine))) ??
-      all.find((s) => s.machine === "cloud-worker" && s.name === "Darkfactory" && this.isMachineReady(s.machine)) ??
-      all.find((s) => s.machine === "cloud-worker" && this.isMachineReady(s.machine)) ??
-      null;
-    if (!workerSp) {
-      this.openTaskTab({ id: idStr, channel: channel ?? "darkfactory", title: `Task #${idStr}` });
-      return;
+
+  registeredMachineReady(machineName) {
+    if (!machineName) return false;
+    const matches = machines().filter((machineInfo) => machineInfo?.name === machineName);
+    return matches.length === 1 && matches[0]?.layout === "ready";
+  }
+
+  canInspectStage(runInfo, stage = "all") {
+    const id = String(runInfo?.taskId ?? "");
+    const st = String(stage ?? "all").toLowerCase();
+    const repoId = runProject(runInfo);
+    if (!validTask(id) || !["worker", "l1", "tamper", "l2", "all"].includes(st) || !repoId || this.taskIdentityPoisoned(id, repoId)) return false;
+    const owner = this.factoryOwnerSpace(runInfo);
+    return Boolean(owner && owner.machine === "cloud-worker" && this.registeredMachineReady(owner.machine) && spaceProject(owner) === repoId);
+  }
+
+
+  taskIdentityPoisoned(id, repoId) {
+    for (const tree of this.snap?.activeTrees ?? []) {
+      if (String(tree?.taskId ?? tree?.task_id ?? "") !== String(id)) continue;
+      if (runProject(tree) !== repoId) return true;
     }
-    const tabName = `#${idStr} ${st.toUpperCase()}`;
-    const existing = (workerSp.tabs ?? []).find((t) => t.name === tabName);
-    this.navigateTab(workerSp, existing, {
-      space: workerSp.id,
+    for (const running of this.snap?.running ?? []) {
+      if (String(running?.taskId ?? running?.task_id ?? "") !== String(id)) continue;
+      const owner = runningRepo(running);
+      if (owner.present && owner.repo !== repoId) return true;
+    }
+    for (const attempt of shared("df.telemetry")?.taskTelemetry?.tasks ?? []) {
+      if (String(attempt?.taskId ?? attempt?.task_id ?? "") !== String(id)) continue;
+      const explicit = explicitRepo(attempt?.repoId ?? attempt?.repo_id);
+      if (!explicit.valid || explicit.repo !== repoId) return true;
+    }
+    return this.allTasks().some(task => task.id === id && task.repoId !== repoId);
+  }
+
+  inspectStage(taskId, stage = "all", channel = null) {
+    const id = String(taskId ?? "");
+    const st = String(stage ?? "all").toLowerCase();
+    if (!validTask(id) || !["worker", "l1", "tamper", "l2", "all"].includes(st)) return false;
+    const repoId = repoIdOf(channel) ?? repoIdOf(channelRoot(channel));
+    if (!repoId) return false;
+    const runInfo = this.availableRuns().find((candidate) => String(candidate.taskId) === id && runProject(candidate) === repoId) ?? { taskId: id, repoId };
+    if (!this.canInspectStage(runInfo, st)) {
+      this.machineActionStatus = "raw log unavailable: exact ready project worker is unavailable";
+      return false;
+    }
+    const owner = this.factoryOwnerSpace(runInfo);
+    const tabName = `#${id} ${st.toUpperCase()}`;
+    const existing = (owner.tabs ?? []).find((tab) => tab.name === tabName);
+    this.navigateTab(owner, existing, {
+      space: owner.id,
       name: tabName,
-      argv: ["__DF_WORKER_HOME__/.local/bin/df-inspect-stage", idStr, st],
+      argv: ["__DF_WORKER_HOME__/.local/bin/df-inspect-stage", id, st],
     });
+    return true;
   }
 
   factoryOwnerSpace(runInfo, allSpaces = spaces()) {
@@ -290,6 +390,7 @@ export default class FactoryMap extends View {
     const treeRepo = repoIdOf(runInfo?.repoId ?? runInfo?.repo_id);
     if (slotRepo && treeRepo && slotRepo !== treeRepo) return null;
     const repo = runProject(runInfo);
+    if (!repo) return null;
     const pinned = runInfo?.slot?.herdrSpaceId;
     if (pinned != null) {
       const owners = allSpaces.filter((space) => space.id === pinned);
@@ -297,10 +398,9 @@ export default class FactoryMap extends View {
       const owner = owners[0];
       if (!this.isMachineReady(owner.machine)) return null;
       const ownerRepo = spaceProject(owner);
-      if (repo && ownerRepo && ownerRepo !== repo) return null;
+      if (ownerRepo !== repo) return null;
       return owner;
     }
-    if (!repo) return null;
     const matches = allSpaces.filter((space) => spaceProject(space) === repo);
     if (matches.length !== 1) return null;
     return this.isMachineReady(matches[0].machine) ? matches[0] : null;
@@ -308,7 +408,7 @@ export default class FactoryMap extends View {
 
   factoryTab(runInfo, role) {
     const taskId = String(runInfo?.taskId ?? "").trim();
-    if (!/^\d+$/.test(taskId) || !["worker", "critic"].includes(role)) return null;
+    if (!validTask(taskId) || !["worker", "critic"].includes(role)) return null;
     const owner = this.factoryOwnerSpace(runInfo);
     if (!owner) return null;
     const name = `${role === "worker" ? "DF" : "L2"} #${taskId}`;
@@ -333,117 +433,245 @@ export default class FactoryMap extends View {
     this.navigateTab(targetSpace, targetTab);
   }
 
-  watchLiveAgent(runInfo) {
-    const idStr = String(runInfo?.taskId ?? "").trim();
-    if (!/^\d+$/.test(idStr)) return;
-    if (this.factoryTab(runInfo, "worker")) {
-      this.openFactoryTab(runInfo, "worker");
-      return;
-    }
-    const owner = this.factoryOwnerSpace(runInfo);
-    if (!owner || !["cloud-worker", "cloud-hub"].includes(owner.machine)) return;
-    const logName = `#${idStr} live`;
-    const existing = (owner.tabs ?? []).find((tab) => String(tab?.name ?? "") === logName);
-    this.navigateTab(owner, existing, {
-      space: owner.id,
-      name: logName,
-      argv: owner.machine === "cloud-worker"
-        ? ["__DF_WORKER_HOME__/.local/bin/df-watch-task", idStr]
-        : ["__DF_HUB_HOME__/.local/bin/df-watch-task", idStr],
-    });
-  }
-
   activeSpace() {
     return spaces().find((s) => s.active) ?? null;
   }
 
   effectiveProjectPrefix() {
     if (this.channelFilter === "all") return null;
-    if (this.channelFilter === "auto") return spaceProjectPrefix(this.activeSpace()?.name);
-    return this.channelFilter;
+    if (Object.hasOwn(PROJECTS, this.channelFilter)) return this.channelFilter;
+    if (this.channelFilter !== "auto") return "__unknown_project__";
+    const space = this.activeSpace();
+    const name = String(space?.name ?? "").trim().toLowerCase();
+    if (!space || name === "cto") return null;
+    return spaceProject(space) ?? "__unknown_project__";
+  }
+
+  laneState(lane, fallback) {
+    if (fallback) return fallback;
+    return lane === "running" ? "claimed" : lane === "needsOwner" ? "waiting" : lane ?? "unknown";
   }
 
   allTasks() {
-    const channels = this.snap?.boardExplorer?.channels ?? [];
+    const explorer = this.snap?.boardExplorer;
     const list = [];
-    for (const ch of channels) {
-      for (const t of ch.tasks ?? []) list.push({ ...t, channel: t.channel ?? ch.name });
+    if (Array.isArray(explorer?.projects)) {
+      for (const project of explorer.projects) {
+        const repoId = repoIdOf(project?.id ?? project?.repo_id ?? project?.repoId);
+        if (!repoId) continue;
+        for (const [lane, rows] of Object.entries(project?.lanes ?? {})) {
+          if (!Array.isArray(rows)) continue;
+          for (const task of rows) {
+            const id = String(task?.id ?? task?.task_id ?? "");
+            if (!validTask(id)) continue;
+            const explicit = explicitRepo(task?.repoId ?? task?.repo_id);
+            if (explicit.present && (!explicit.valid || explicit.repo !== repoId)) continue;
+            list.push({
+              ...task,
+              id,
+              taskId: id,
+              repoId,
+              lane,
+              channel: task?.channel ?? repoId,
+              state: this.laneState(lane, task?.state ?? task?.status),
+            });
+          }
+        }
+      }
+      return list;
+    }
+    for (const channel of explorer?.channels ?? []) {
+      for (const task of channel?.tasks ?? []) {
+        const id = String(task?.id ?? task?.task_id ?? "");
+        if (!validTask(id)) continue;
+        const explicit = explicitRepo(task?.repoId ?? task?.repo_id);
+        if (explicit.present && !explicit.valid) continue;
+        const repoId = explicit.repo ?? repoIdOf(channelRoot(task?.channel ?? channel?.name));
+        if (!repoId) continue;
+        list.push({
+          ...task,
+          id,
+          taskId: id,
+          repoId,
+          lane: null,
+          channel: task?.channel ?? channel?.name ?? repoId,
+          state: task?.state ?? task?.status ?? "unknown",
+        });
+      }
     }
     return list;
   }
 
   scopedTasks() {
-    const prefix = this.effectiveProjectPrefix();
+    const project = this.effectiveProjectPrefix();
     const all = this.allTasks();
-    if (!prefix) return all;
-    return all.filter((t) => String(t.channel ?? "").toLowerCase().startsWith(prefix));
+    if (project == null) return all;
+    if (!Object.hasOwn(PROJECTS, project)) return [];
+    return all.filter((task) => task.repoId === project);
   }
 
-  // Lists all live runs first, followed by most recent completed/historical runs (deduplicated by taskId)
+  // Live runs first, then Board-addressable historical rows. IDs are scoped by
+  // exact canonical project so identical task numbers in another repository can
+  // never become evidence or navigation targets here.
   availableRuns() {
-    const snap = this.snap;
-    const prefix = this.effectiveProjectPrefix();
-    const trees = [...(snap?.activeTrees ?? [])].reverse();
-    const liveIds = new Set((snap?.running ?? []).map((r) => String(r.task_id ?? r.taskId ?? "")));
+    const project = this.effectiveProjectPrefix();
+    if (project && !Object.hasOwn(PROJECTS, project)) return [];
+    const inScope = (candidate) => project == null || candidate === project;
+    const liveKeys = new Set((this.snap?.running ?? []).map((running) => {
+      const id = String(running?.task_id ?? running?.taskId ?? "");
+      const repoId = runningRepo(running).repo;
+      return validTask(id) && repoId ? `${repoId}:${id}` : null;
+    }).filter(Boolean));
+    const byKey = new Map();
+    const upsert = (runInfo) => {
+      const id = String(runInfo?.taskId ?? runInfo?.task_id ?? "");
+      if (!validTask(id)) return;
+      const repoId = runProject(runInfo);
+      if (!repoId || !inScope(repoId)) return;
+      const key = `${repoId}:${id}`;
+      const isLive = liveKeys.has(key) || ["running", "working", "active", "in_progress", "rework"].includes(String(runInfo?.status ?? "").toLowerCase());
+      const prior = byKey.get(key);
+      byKey.set(key, { ...(prior ?? {}), ...runInfo, taskId: id, repoId, isLive: Boolean(isLive || prior?.isLive) });
+    };
+    for (const tree of [...(this.snap?.activeTrees ?? [])].reverse()) upsert(tree);
+    for (const task of this.scopedTasks()) {
+      const key = `${task.repoId}:${task.id}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          taskId: task.id,
+          repoId: task.repoId,
+          channel: task.channel,
+          title: task.title,
+          state: task.state,
+          status: task.state,
+          lane: task.lane,
+          boardOnly: true,
+          isLive: ["claimed", "running", "working", "rework"].includes(String(task.state ?? "").toLowerCase()),
+        });
+      } else {
+        const existing = byKey.get(key);
+        byKey.set(key, { ...existing, title: existing.title ?? task.title, lane: existing.lane ?? task.lane, board: task });
+      }
+    }
+    const telemetryLatest = new Map();
+    for (const rawAttempt of shared("df.telemetry")?.taskTelemetry?.tasks ?? []) {
+      const id = String(rawAttempt?.taskId ?? rawAttempt?.task_id ?? "");
+      if (!validTask(id)) continue;
+      const explicit = explicitRepo(rawAttempt?.repoId ?? rawAttempt?.repo_id);
+      if (!explicit.valid || !inScope(explicit.repo)) continue;
+      const key = `${explicit.repo}:${id}`;
+      const epoch = Number(rawAttempt?.epoch);
+      const prior = telemetryLatest.get(key);
+      const priorEpoch = Number(prior?.epoch);
+      if (!prior || (Number.isFinite(epoch) && (!Number.isFinite(priorEpoch) || epoch > priorEpoch))) {
+        telemetryLatest.set(key, { ...rawAttempt, taskId: id, repoId: explicit.repo, attemptId: rawAttempt.attemptId ?? rawAttempt.attempt_id ?? null });
+      }
+    }
+    for (const attempt of telemetryLatest.values()) {
+      const key = `${attempt.repoId}:${attempt.taskId}`;
+      const seeded = {
+        ...attempt,
+        channel: attempt.channel ?? attempt.repoId,
+        status: attempt.outcome ?? "recorded",
+        state: attempt.outcome ?? "recorded",
+        historyOnly: true,
+        isLive: false,
+      };
+      // Telemetry is completed-attempt history. Never give its epoch, SHA or
+      // reason to a current run simply because both refer to the same card.
+      if (!byKey.has(key)) byKey.set(key, seeded);
+    }
+    return [...byKey.values()].sort((a, b) => (b.isLive ? 1 : 0) - (a.isLive ? 1 : 0));
+  }
 
-    const seen = new Set();
-    const runs = [];
-    for (const tr of trees) {
-      const id = String(tr.taskId ?? "");
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      const isLive = liveIds.has(id) || tr.status === "running" || tr.status === "working";
-      runs.push({ ...tr, isLive });
-    }
-    // Sort live runs to the very front
-    runs.sort((a, b) => (b.isLive ? 1 : 0) - (a.isLive ? 1 : 0));
-    if (prefix) {
-      const matching = runs.filter((r) => String(r.channel ?? "").toLowerCase().startsWith(prefix) || String(r.repoId ?? "").toLowerCase().includes(prefix));
-      if (matching.length > 0) return matching.slice(0, 8);
-    }
-    return runs.slice(0, 8);
+  selectedRun() {
+    if (!validTask(this.selectedRunId)) return null;
+    const id = String(this.selectedRunId);
+    return this.availableRuns().find((runInfo) => String(runInfo.taskId) === id) ?? null;
   }
 
   buildPipelineData() {
-    const snap = this.snap;
     const tasks = this.scopedTasks();
     const readyTasks = tasks.filter((t) => t.state === "ready");
     const blockedTasks = tasks.filter((t) => t.state === "blocked");
     const runs = this.availableRuns();
-    const activeRun = runs.find((r) => String(r.taskId) === String(this.selectedRunId)) ?? runs[0] ?? null;
+    const activeRun = this.selectedRunId
+      ? runs.find((r) => String(r.taskId) === String(this.selectedRunId)) ?? null
+      : runs[0] ?? null;
 
     const findStage = (kind) => activeRun?.stages?.find((st) => st.kind === kind) ?? null;
     const l1 = findStage("l1_local");
     const tamper = findStage("tamper");
     const fence = findStage("scope_fence");
     const l2 = findStage("l2_critic");
-    const passRate = snap?.telemetry?.firstRoundPassRate;
-    const runsCount = snap?.telemetry?.runs ?? (snap?.activeTrees ?? []).length;
-    const needsOwner = (snap?.needsOwner ?? []).length;
-
-    const hub = shared("df.telemetry");
-    const taskTel = activeRun
-      ? (hub?.taskTelemetry?.tasks ?? []).find((t) => String(t.taskId) === String(activeRun.taskId))
-      : null;
-    const runCh = activeRun?.channel ?? taskTel?.repoId ?? "darkfactory";
-    const rawReason = l2?.reason ?? activeRun?.reason ?? (taskTel && taskTel.outcome !== "done" ? taskTel.reason : null);
+    const rawReason = l2?.reason ?? activeRun?.reason;
     const shortReason = rawReason
       ? String(rawReason)
           .replace(/^review_error:review_panel_incomplete:/, "panel: ")
           .replace(/^review_error:/, "")
       : null;
 
+    const activeRunStatus = String(activeRun?.status ?? "").toLowerCase();
     const workerStatus = activeRun?.isLive
       ? "active"
-      : ["review_ok", "done"].includes(activeRun?.status)
+      : ["review_ok", "done"].includes(activeRunStatus)
         ? "done"
-        : ["blocked", "failed", "hold"].includes(activeRun?.status)
+        : ["blocked", "failed", "hold"].includes(activeRunStatus)
           ? "blocked"
           : "idle";
     const workerTab = activeRun ? this.factoryTab(activeRun, "worker") : null;
     const criticTab = activeRun ? this.factoryTab(activeRun, "critic") : null;
-    const ownerRoute = activeRun ? this.factoryOwnerSpace(activeRun) : null;
-    const logRoute = ownerRoute && ["cloud-worker", "cloud-hub"].includes(ownerRoute.machine) ? ownerRoute : null;
+
+    const identity = activeRun ? this.evidenceIdentity(activeRun) : null;
+    const boundArtifact = identity && this.evidenceKey === identity.key && this.artifactMatches(this.evidence, identity) ? this.evidence : null;
+    const receipt = boundArtifact?.receipt && typeof boundArtifact.receipt === "object" ? boundArtifact.receipt : null;
+    const verifiedReceipt = receipt?.outcome === "verified" ? receipt : null;
+    const receiptSha = verifiedReceipt?.candidate_sha ?? verifiedReceipt?.candidateSha ?? null;
+    const boardState = activeRun?.board?.state ?? (activeRun?.boardOnly ? activeRun?.state ?? activeRun?.status ?? null : null);
+    const canonicalTask = activeRun ? {
+      ...(activeRun.board ?? {}),
+      id: activeRun.taskId,
+      repoId: activeRun.repoId,
+      channel: activeRun.channel ?? activeRun.repoId,
+      title: activeRun.title,
+      state: boardState ?? activeRun.status,
+    } : null;
+    const cardItem = canonicalTask && this.taskCardTarget(canonicalTask)
+      ? { label: "Card", pill: "card", task: canonicalTask }
+      : null;
+    const rawItem = (stage) => activeRun && this.canInspectStage(activeRun, stage)
+      ? { label: "Raw log", pill: "log", inspectStage: stage, runInfo: activeRun }
+      : null;
+    const actionsFor = (stage, role = null, roleTab = null) => activeRun ? [
+      ...(role && roleTab ? [{ label: `Open ${role} tab`, pill: "native", factoryRole: role, runInfo: activeRun }] : []),
+      ...(rawItem(stage) ? [rawItem(stage)] : []),
+      ...(cardItem ? [cardItem] : []),
+    ] : [];
+    const elapsedText = (value) => Number.isFinite(value) && value > 0 ? fmtMs(value) : null;
+    const workerMeta = activeRun
+      ? [
+          Number.isFinite(activeRun.rounds) ? `round ${activeRun.rounds}` : null,
+          elapsedText(activeRun.elapsedMs),
+        ].filter(Boolean).join(" · ") || "activity unavailable"
+      : "no selected run";
+    const combinedGateStatus = (...statuses) => {
+      const normalized = statuses.filter(Boolean).map((status) => mapStageStatus(status));
+      if (normalized.includes("blocked")) return "blocked";
+      if (normalized.includes("active")) return "active";
+      if (normalized.length && normalized.every((status) => status === "done")) return "done";
+      return "idle";
+    };
+    const artifactChecks = Array.isArray(boundArtifact?.checks) ? boundArtifact.checks.filter(Boolean) : [];
+    const artifactTamper = boundArtifact?.tamper && typeof boundArtifact.tamper === "object" ? boundArtifact.tamper : null;
+    const artifactFence = boundArtifact?.scope_fence && typeof boundArtifact.scope_fence === "object" ? boundArtifact.scope_fence : null;
+    const artifactReviews = Array.isArray(boundArtifact?.reviews) ? boundArtifact.reviews.filter(Boolean) : [];
+    const evidenceWaiting = activeRun && this.evidenceStatus === "loading" ? "loading artifact evidence" : "artifact evidence unavailable";
+    const releaseStatus = verifiedReceipt ? "done" : mapStageStatus(boardState);
+    const releaseMeta = !activeRun
+      ? "no selected run"
+      : verifiedReceipt
+        ? `verified receipt${receiptSha ? ` · ${String(receiptSha).slice(0, 12)}` : ""}`
+        : `board ${boardState ?? "unknown"} · no verified receipt`;
 
     const nodes = [
       {
@@ -451,96 +679,56 @@ export default class FactoryMap extends View {
         eyebrow: this.effectiveProjectPrefix() ? `board · ${this.effectiveProjectPrefix()}` : "board · all projects",
         title: "Intake & Board",
         meta: `${readyTasks.length} ready · ${blockedTasks.length} blocked`,
-        ratio: tasks.length ? Math.min(1, readyTasks.length / Math.max(1, tasks.length)) : 0,
-        status: blockedTasks.length > 0 ? "blocked" : readyTasks.length > 0 ? "done" : "idle",
+        status: blockedTasks.length > 0 ? "blocked" : "idle",
         badge: `${tasks.length} cards`,
-        items: tasks.slice(0, 6).map((t) => ({
-          id: t.id,
-          label: `#${t.id} ${trunc(t.title, 34)}`,
-          pill: t.state,
-          task: t,
-        })),
+        items: actionsFor("all"),
       },
       {
         id: "worker", col: 0, row: 1,
-        eyebrow: activeRun?.worker?.model ? `${activeRun.worker.provider ?? "worker"} · ${activeRun.worker.model}` : "isolated worktree",
+        eyebrow: activeRun?.worker?.model ? `${activeRun.worker.provider ?? "worker"} · ${activeRun.worker.model}` : "worker identity unavailable",
         title: activeRun ? `Worker · #${activeRun.taskId}` : "Factory Worker",
-        meta: activeRun ? `round ${activeRun.rounds ?? 0} · ${fmtMs(activeRun.elapsedMs)}` : "Idle · awaiting ready card",
-        ratio: workerStatus === "done" ? 1 : workerStatus === "active" ? 0.6 : 0.25,
+        meta: workerMeta,
         status: workerStatus,
         badge: activeRun?.status ?? "idle",
-        items: activeRun ? [
-          ...(workerTab ? [{ label: "Open worker tab", pill: "native", factoryRole: "worker", runInfo: activeRun }] : []),
-          ...(!workerTab && logRoute ? [{ label: "Watch task log ↗", pill: activeRun.isLive ? "live" : "logs", watchRunInfo: activeRun }] : []),
-          { label: "Inspect worker diff & log ↗", pill: "worker", inspectStage: { taskId: activeRun.taskId, stage: "worker", channel: runCh } },
-          { label: `Branch: ${activeRun.worker?.branch ?? "isolated worktree"}`, pill: activeRun.status, inspectStage: { taskId: activeRun.taskId, stage: "worker", channel: runCh } },
-          { label: `Model: ${trunc(activeRun.worker?.model ?? "default", 28)}`, pill: `${activeRun.reworkRounds ?? 0} rw`, inspectStage: { taskId: activeRun.taskId, stage: "all", channel: runCh } },
-        ] : [],
+        items: actionsFor("worker", "worker", workerTab),
       },
       {
         id: "l1", col: 1, row: 0,
         eyebrow: "docker sandbox · unit tests",
         title: "L1 Local & Tests",
-        meta: l1 ? `round ${l1.round ?? 1} · ${fmtMs(l1.elapsedMs)}` : "Trusted profile verification",
-        ratio: mapStageStatus(l1?.status) === "done" ? 1 : mapStageStatus(l1?.status) === "active" ? 0.5 : 0.15,
+        meta: l1 ? [Number.isFinite(l1.round) ? `round ${l1.round}` : null, elapsedText(l1.elapsedMs)].filter(Boolean).join(" · ") || l1.status : artifactChecks.length ? `${artifactChecks.length} artifact checks` : evidenceWaiting,
         status: mapStageStatus(l1?.status),
-        badge: l1?.status ?? "ready",
-        items: activeRun ? [
-          { label: "Inspect L1 test log ↗", pill: l1?.status ?? "logs", inspectStage: { taskId: activeRun.taskId, stage: "l1", channel: runCh } },
-          ...(l1?.elapsedMs ? [{ label: `Elapsed: ${fmtMs(l1.elapsedMs)} · r${l1.round ?? 1}`, pill: "l1", inspectStage: { taskId: activeRun.taskId, stage: "l1", channel: runCh } }] : []),
-        ] : (l1 ? [{ label: `Status: ${l1.status}`, pill: fmtMs(l1.elapsedMs) }] : []),
+        badge: l1?.status ?? "unknown",
+        items: actionsFor("l1"),
       },
       {
         id: "tamper", col: 1, row: 1,
         eyebrow: "integrity · allowed_paths",
         title: "Tamper & Scope Fence",
-        meta: tamper ? `tamper ${tamper.status} · fence ${fence?.status ?? "pending"}` : "Zero-bypass security checks",
-        ratio: mapStageStatus(tamper?.status) === "done" ? 1 : 0.15,
-        status: mapStageStatus(tamper?.status),
-        badge: tamper?.status ?? "ready",
-        items: activeRun ? [
-          { label: "Tamper gate · inspect ↗", pill: tamper?.status ?? "pending", inspectStage: { taskId: activeRun.taskId, stage: "tamper", channel: runCh } },
-          { label: "Scope fence · inspect ↗", pill: fence?.status ?? "pending", inspectStage: { taskId: activeRun.taskId, stage: "tamper", channel: runCh } },
-        ] : [
-          { label: "Tamper gate", pill: tamper?.status ?? "pending" },
-          { label: "Scope fence", pill: fence?.status ?? "pending" },
-        ],
+        meta: tamper || fence ? `tamper ${tamper?.status ?? "unknown"} · fence ${fence?.status ?? "unknown"}` : artifactTamper || artifactFence ? `tamper ${artifactTamper?.ok == null ? "unreported" : artifactTamper.ok ? "pass" : "fail"} · fence ${artifactFence?.ok == null ? "unreported" : artifactFence.ok ? "pass" : "fail"}` : evidenceWaiting,
+        status: combinedGateStatus(tamper?.status, fence?.status),
+        badge: [tamper?.status, fence?.status].filter(Boolean).join(" · ") || "unknown",
+        items: actionsFor("tamper"),
       },
       {
         id: "l2", col: 2, row: 0,
-        eyebrow: l2?.model ? `cross-family · ${l2.model}` : "cross-family · gemini-4-neon",
+        eyebrow: l2?.model ? `cross-family · ${l2.model}` : "cross-family model unavailable",
         title: "L2 Critic Review",
         meta: l2
-          ? (shortReason ? `${l2.status} · ${trunc(shortReason, 30)}` : `${l2.status} · round ${l2.round ?? 1}${l2.elapsedMs ? ` · ${fmtMs(l2.elapsedMs)}` : ""}`)
-          : "Independent SHA review",
-        ratio: mapStageStatus(l2?.status) === "done" ? 1 : mapStageStatus(l2?.status) === "active" ? 0.5 : 0.15,
+          ? (shortReason ? `${l2.status} · ${trunc(shortReason, 30)}` : [l2.status, Number.isFinite(l2.round) ? `round ${l2.round}` : null, elapsedText(l2.elapsedMs)].filter(Boolean).join(" · "))
+          : artifactReviews.length ? `${artifactReviews.length} artifact reviews` : evidenceWaiting,
         status: mapStageStatus(l2?.status),
-        badge: l2?.status ?? "standby",
-        items: activeRun ? [
-          ...(criticTab ? [{ label: "Open critic tab", pill: "native", factoryRole: "critic", runInfo: activeRun }] : []),
-          { label: `Critic: ${l2?.model ?? "gemini-4-neon"} · inspect ↗`, pill: l2?.status ?? "standby", inspectStage: { taskId: activeRun.taskId, stage: "l2", channel: runCh } },
-          { label: "Open critic verdict & trace ↗", pill: l2?.elapsedMs ? fmtMs(l2.elapsedMs) : "logs", inspectStage: { taskId: activeRun.taskId, stage: "l2", channel: runCh } },
-          ...(shortReason ? [{ label: `Reason: ${trunc(shortReason, 36)}`, pill: "fail", inspectStage: { taskId: activeRun.taskId, stage: "l2", channel: runCh } }] : []),
-        ] : [{ label: `Critic: ${l2?.model ?? "gemini-4-neon"}`, pill: l2?.status ?? "standby" }],
+        badge: l2?.status ?? "unknown",
+        items: actionsFor("l2", "critic", criticTab),
       },
       {
         id: "release", col: 2, row: 1,
-        eyebrow: "dora · owner gate",
-        title: "Release & Merge Gate",
-        meta: passRate != null ? `${Math.round(passRate * 100)}% 1st-round · ${runsCount} runs` : `${runsCount} tracked runs`,
-        ratio: passRate != null ? passRate : 0.85,
-        // IMPORTANT: never spin when waiting for owner — static amber "needs_owner" badge!
-        status: needsOwner > 0 ? "needs_owner" : "done",
-        badge: needsOwner > 0 ? `${needsOwner} needs you` : "clean",
-        items: [
-          ...(snap?.needsOwner ?? []).slice(0, 4).map((t) => ({
-            id: t.task_id,
-            label: `#${t.task_id} ${trunc(t.title, 34)}`,
-            pill: "owner",
-            task: { id: t.task_id, title: t.title, channel: "darkfactory", state: t.state },
-          })),
-          { label: "Tasks & Projects telemetry ↗", pill: `${runsCount} runs`, jumpUsageTasks: true },
-        ],
+        eyebrow: "receipt · owner release gate",
+        title: "Release Evidence",
+        meta: releaseMeta,
+        status: releaseStatus,
+        badge: verifiedReceipt ? "verified" : boardState ?? "unverified",
+        items: actionsFor("all"),
       },
     ];
 
@@ -549,7 +737,8 @@ export default class FactoryMap extends View {
     const colExtraY = [0, 0, 0];
     const pos = {};
     for (const n of nodes) {
-      const openH = this.openCards.has(n.id) && n.items.length ? 16 + n.items.length * 32 + 12 : 0;
+      const artifactOpen = lodForZoom(this.zoom, false) === "level2_artifacts" && this.selectedStage === n.id;
+      const openH = artifactOpen ? 236 : 0;
       const yBase = 60 + n.row * ROW_STEP + (n.row === 1 ? colExtraY[n.col] : 0);
       if (n.row === 0 && openH > 0) colExtraY[n.col] = openH + 16;
       pos[n.id] = { x: 40 + n.col * COL_STEP, y: yBase, w: CARD_W, h: CARD_H, openH };
@@ -573,7 +762,10 @@ export default class FactoryMap extends View {
     const stageW = Math.max(200, this.size.width);
     const stageH = Math.max(200, this.size.height - 96);
     const z = Math.min(1.02, (stageW - 64) / g.width, (stageH - 90) / g.height);
-    this.zoom = Math.max(0.45, z);
+    const portfolio = this.effectiveProjectPrefix() == null;
+    const level = lodForZoom(this.zoom, portfolio);
+    const [minZoom, maxZoom] = level === "level2_artifacts" ? [1.15, 1.5] : level === "level0_portfolio" ? [0.4, 0.649] : [0.65, 1.149];
+    this.zoom = Math.max(minZoom, Math.min(maxZoom, z));
     this.pan = {
       x: (stageW - g.width * this.zoom) / 2,
       y: Math.max(54, (stageH - g.height * this.zoom) / 2 + 8),
@@ -625,7 +817,8 @@ export default class FactoryMap extends View {
       .py(7)
       .gap(6)
       .items_center()
-      .flex_wrap()
+      .max_h(42)
+      .overflow_x_scrollbar()
       .bg(c.surface)
       .border_b(1)
       .border_color(c.line)
@@ -634,7 +827,7 @@ export default class FactoryMap extends View {
           .child(liveCount > 1 ? `PARALLEL (${liveCount} LIVE):` : liveCount === 1 ? "LIVE RUN:" : "RUNS:")
       )
       .children(
-        g.runs.slice(0, 6).map((r) => {
+        g.runs.map((r) => {
           const sel = String(r.taskId) === activeId;
           return h_flex()
             .id(`run-chip-${r.taskId}`)
@@ -649,7 +842,11 @@ export default class FactoryMap extends View {
             .text_size(11)
             .text_color(sel ? c.accent : c.dim)
             .hover((s) => s.text_color(c.text))
-            .on_click((_e, cx) => { this.selectedRunId = r.taskId; cx.notify(); })
+            .on_click((_e, cx) => {
+              this.selectedRunId = String(r.taskId);
+              if (lodForZoom(this.zoom, false) === "level2_artifacts") this.selectStage(this.selectedStage ?? "worker", cx, r);
+              else cx.notify();
+            })
             .child(div().size(6).rounded(3).bg(r.isLive ? c.accent : r.status === "done" || r.status === "review_ok" ? c.done : c.faint))
             .child(`#${r.taskId}`);
         })
@@ -657,17 +854,21 @@ export default class FactoryMap extends View {
   }
 
   renderDrawer(c, n, widthStyle, z = 1) {
+    const items = (n.items ?? []).filter((item) => item && (item.task || item.inspectStage || (item.factoryRole && item.runInfo)));
+    if (!items.length) return div();
     return v_flex()
       .when(widthStyle != null, (el) => el.w(widthStyle))
       .when(widthStyle == null, (el) => el.w_full())
-      .p(10 * z)
+      .p(7 * z)
       .gap(5 * z)
-      .rounded(10 * z)
+      .rounded(8 * z)
       .bg(c.surface)
       .border(1)
       .border_color(c.line)
+      .max_h(120 * z)
+      .overflow_y_scroll()
       .children(
-        n.items.map((it, idx) =>
+        items.map((it, idx) =>
           h_flex()
             .id(`item-${n.id}-${idx}`)
             .px(8 * z)
@@ -678,17 +879,18 @@ export default class FactoryMap extends View {
             .gap(8 * z)
             .bg(c.raised)
             .hover((s) => s.bg(c.hover))
-            .when(Boolean(it.task || it.watchRunInfo || it.inspectStage || it.jumpUsageTasks || (it.factoryRole && it.runInfo)), (row) => row.cursor_pointer())
-            .when(Boolean(it.task), (row) => row.on_click(() => this.openTaskTab(it.task)))
-            .when(Boolean(it.factoryRole && it.runInfo), (row) => row.on_click(() => this.openFactoryTab(it.runInfo, it.factoryRole)))
-            .when(Boolean(it.watchRunInfo), (row) => row.on_click(() => this.watchLiveAgent(it.watchRunInfo)))
-            .when(Boolean(it.inspectStage), (row) => row.on_click(() => this.inspectStage(it.inspectStage.taskId, it.inspectStage.stage, it.inspectStage.channel)))
-            .when(Boolean(it.jumpUsageTasks), (row) => row.on_click((_e, cx) => { this.tab = "fleet"; this.usageView = "tasks"; cx.notify(); }))
-            .child(div().flex_1().min_w(0).text_size(11.4 * z).text_color(c.soft).truncate().child(it.label))
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              cx?.stop_propagation?.();
+              if (it.factoryRole && it.runInfo) this.openFactoryTab(it.runInfo, it.factoryRole);
+              else if (it.inspectStage) this.inspectStage(it.runInfo?.taskId, it.inspectStage, runProject(it.runInfo));
+              else if (it.task) this.openTaskTab(it.task);
+            })
+            .child(div().flex_1().min_w(0).text_size(11.4 * z).text_color(c.soft).child(it.label))
             .child(
               div().px(6 * z).py(1.5 * z).rounded(4 * z).text_size(9.8 * z)
-                .bg(["ready", "pass", "ok", "done", "live"].includes(it.pill) ? c.doneBg : ["blocked", "owner", "fail", "hold"].includes(it.pill) ? c.dangerBg : c.card)
-                .text_color(["ready", "pass", "ok", "done", "live"].includes(it.pill) ? c.doneText : ["blocked", "owner", "fail", "hold"].includes(it.pill) ? c.danger : c.dim)
+                .bg(c.card)
+                .text_color(c.dim)
                 .child(String(it.pill ?? ""))
             )
         )
@@ -732,9 +934,8 @@ export default class FactoryMap extends View {
 
     const cardEls = g.nodes.map((n) => {
       const p = g.pos[n.id];
-      const isOpen = this.openCards.has(n.id) && n.items.length > 0;
+      const artifactOpen = lodForZoom(this.zoom, false) === "level2_artifacts" && this.selectedStage === n.id;
       const isAmber = n.status === "active" || n.status === "needs_owner";
-      const barColor = n.status === "done" ? c.done : isAmber ? c.accent : n.status === "blocked" ? c.danger : c.soft;
 
       return v_flex()
         .id(`card-${n.id}`)
@@ -742,9 +943,10 @@ export default class FactoryMap extends View {
         .left(p.x * z)
         .top(p.y * z)
         .w(p.w * z)
-        .gap(8 * z)
+        .gap(6 * z)
         .child(
           v_flex()
+            .id(`stage-${n.id}`)
             .w(p.w * z)
             .h(p.h * z)
             .px(16 * z)
@@ -755,30 +957,34 @@ export default class FactoryMap extends View {
             .border(1)
             .border_color(isAmber ? c.accent : n.status === "blocked" ? c.danger : c.line)
             .hover((s) => s.border_color(isAmber ? c.accent : c.dim))
-            .on_click((_e, cx) => {
-              if (!n.items.length) return;
-              if (this.openCards.has(n.id)) this.openCards.delete(n.id);
-              else this.openCards.add(n.id);
-              cx.notify();
-            })
+            .cursor_pointer()
+            .on_click((_e, cx) => this.selectStage(n.id, cx, g.activeRun))
             .child(
-              h_flex().items_center().justify_between().gap(8 * z)
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(8 * z)
                 .child(div().text_size(10.5 * z).text_color(c.faint).truncate().child(n.eyebrow))
                 .child(this.renderStatusGlyph(c, n.status, z))
             )
             .child(div().text_size(14.5 * z).font_weight(600).text_color(c.text).truncate().child(n.title))
             .child(div().text_size(11.6 * z).text_color(c.dim).truncate().child(n.meta))
-            .child(
-              div().mt(4 * z).w_full().h(Math.max(2, 3.5 * z)).rounded(2 * z).bg(c.line)
-                .child(div().h_full().w(`${Math.round(Math.max(4, Math.min(100, n.ratio * 100)))}%`).rounded(2 * z).bg(barColor))
-            )
-            .child(
-              h_flex().mt(4 * z).items_center().justify_between()
-                .child(div().text_size(10 * z).text_color(isOpen ? c.accent : c.faint).child(n.items.length ? (isOpen ? "HIDE DETAILS ↑" : "SHOW DETAILS ↓") : n.badge.toUpperCase()))
-                .child(div().text_size(10 * z).text_color(isAmber ? c.accent : c.dim).child(n.badge))
-            )
+            .child(div().mt(4 * z).text_size(10 * z).text_color(isAmber ? c.accent : c.faint).child(`status: ${String(n.badge).toUpperCase()}`))
         )
-        .when(isOpen, (el) => el.child(this.renderDrawer(c, n, p.w * z, z)));
+        .when(artifactOpen, (el) => el.child(
+          v_flex()
+            .w(p.w * z)
+            .max_h(236 * z)
+            .gap(5 * z)
+            .rounded(10 * z)
+            .bg(c.card)
+            .border(1)
+            .border_color(c.line)
+            .p(5 * z)
+            .overflow_y_scroll()
+            .child(this.renderEvidence(c, n, z, g.activeRun))
+            .when((n.items ?? []).length > 0, (detail) => detail.child(this.renderDrawer(c, n, null, z)))
+        ));
     });
 
     const activeRun = g.activeRun;
@@ -786,6 +992,7 @@ export default class FactoryMap extends View {
     const regionLabel = activeRun
       ? `${scopeName} · RUN #${activeRun.taskId} (${String(activeRun.status ?? "idle").toUpperCase()})`
       : `${scopeName} · PIPELINE STANDBY`;
+    const activeCardTarget = activeRun ? this.taskCardTarget({ id: activeRun.taskId, repoId: activeRun.repoId, channel: activeRun.channel }) : null;
 
     return div()
       .id("map-stage")
@@ -807,8 +1014,7 @@ export default class FactoryMap extends View {
       .on_scroll_wheel((e, cx) => {
         const dy = e.delta_lines ? e.delta_lines.y * 20 : e.delta.y;
         const factor = dy > 0 ? 1.08 : 0.92;
-        this.zoom = Math.max(0.4, Math.min(1.5, this.zoom * factor));
-        cx.notify();
+        this.setZoomSemantic(this.zoom * factor, cx);
       })
       .child(this.dotGrid(c))
       .child(
@@ -849,9 +1055,9 @@ export default class FactoryMap extends View {
           .border_color(c.line)
           .text_size(11.5)
           .text_color(c.dim)
-          .child(div().id("z-out").px(6).py(2).rounded(5).hover((s) => s.bg(c.hover).text_color(c.text)).on_click((_e, cx) => { this.zoom = Math.max(0.4, this.zoom * 0.86); cx.notify(); }).child("−"))
+          .child(div().id("z-out").px(6).py(2).rounded(5).hover((s) => s.bg(c.hover).text_color(c.text)).on_click((_e, cx) => this.setZoomSemantic(this.zoom * 0.86, cx)).child("−"))
           .child(div().px(4).text_color(c.soft).child(`${Math.round(this.zoom * 100)}%`))
-          .child(div().id("z-in").px(6).py(2).rounded(5).hover((s) => s.bg(c.hover).text_color(c.text)).on_click((_e, cx) => { this.zoom = Math.min(1.5, this.zoom * 1.15); cx.notify(); }).child("+"))
+          .child(div().id("z-in").px(6).py(2).rounded(5).hover((s) => s.bg(c.hover).text_color(c.text)).on_click((_e, cx) => this.setZoomSemantic(this.zoom * 1.15, cx)).child("+"))
           .child(div().w(1).h(14).bg(c.line).mx(2))
           .child(div().id("z-fit").p(4).rounded(5).hover((s) => s.bg(c.hover).text_color(c.text)).on_click((_e, cx) => { this.fitGraph(g); cx.notify(); }).child(svg(`${ASSET}/fit.svg`).size(13)))
       )
@@ -874,14 +1080,14 @@ export default class FactoryMap extends View {
                   h_flex().items_center().gap(6)
                     .child(div().size(7).rounded(4).bg(activeRun.isLive ? c.accent : c.done))
                     .child(div().text_size(12).font_weight(600).text_color(c.text).child(`Run #${activeRun.taskId}`))
-                    .child(div().text_size(11).text_color(c.dim).child(`· ${activeRun.worker?.model ?? "factory"}`))
+                    .child(div().text_size(11).text_color(c.dim).child(activeRun.worker?.model ? `· ${activeRun.worker.model}` : ""))
                 )
                 .child(div().text_size(11).text_color(c.faint).child(fmtMs(activeRun.elapsedMs)))
             )
             .child(
               h_flex().items_center().justify_between().gap(8)
-                .child(div().text_size(11).text_color(c.dim).truncate().child(`status: ${activeRun.status} · rounds: ${activeRun.rounds ?? 0}`))
-                .child(
+                .child(div().text_size(11).text_color(c.dim).truncate().child(`status: ${activeRun.status ?? "unknown"}${Number.isFinite(activeRun.rounds) ? ` · rounds: ${activeRun.rounds}` : ""}`))
+                .when(Boolean(activeCardTarget), (rowEl) => rowEl.child(
                   div()
                     .id("open-active-run")
                     .px(8)
@@ -893,9 +1099,9 @@ export default class FactoryMap extends View {
                     .text_size(11)
                     .text_color(c.accent)
                     .hover((s) => s.bg(c.hover))
-                    .on_click(() => this.openTaskTab({ id: activeRun.taskId, channel: activeRun.channel ?? "darkfactory", title: activeRun.title, status: activeRun.status }))
-                    .child("Open panes ↗")
-                )
+                    .on_click(() => this.openTaskTab({ id: activeRun.taskId, repoId: activeRun.repoId, channel: activeRun.channel, title: activeRun.title, state: activeRun.state ?? activeRun.status }))
+                    .child("Card")
+                ))
             )
         )
       );
@@ -904,8 +1110,8 @@ export default class FactoryMap extends View {
   pulseScope() {
     const space = this.activeSpace();
     if (!space) return { kind: "unknown", label: "Unknown project", repoId: null };
-    const explicit = repoIdOf(space.repo_id ?? space.repoId);
-    if (explicit) return { kind: "project", label: space.name ?? explicit, repoId: explicit };
+    const explicit = explicitRepo(space.repo_id ?? space.repoId);
+    if (explicit.present) return explicit.repo ? { kind: "project", label: space.name ?? explicit.repo, repoId: explicit.repo } : { kind: "unknown", label: space.name ?? "Unknown project", repoId: null };
     const name = String(space.name ?? "").trim().toLowerCase();
     if (name === "cto") return { kind: "portfolio", label: "Portfolio", repoId: null };
     const repoId = spaceProject(space);
@@ -914,7 +1120,14 @@ export default class FactoryMap extends View {
   }
 
   pulseLaneCount(project, lane) {
-    if (Array.isArray(project?.lanes?.[lane])) return project.lanes[lane].length;
+    if (Array.isArray(project?.lanes?.[lane])) {
+      const repoId = repoIdOf(project?.id ?? project?.repo_id ?? project?.repoId);
+      if (!repoId) return null;
+      return project.lanes[lane].filter((task) => {
+        const explicit = explicitRepo(task?.repoId ?? task?.repo_id);
+        return !explicit.present || (explicit.valid && explicit.repo === repoId);
+      }).length;
+    }
     const count = project?.counts?.[lane];
     return Number.isSafeInteger(count) && count >= 0 ? count : null;
   }
@@ -935,9 +1148,9 @@ export default class FactoryMap extends View {
     const zero = { ready: 0, blocked: 0, running: 0, owner: 0 };
     if (Array.isArray(explorer?.projects)) {
       const projects = scope.kind === "portfolio"
-        ? explorer.projects
+        ? explorer.projects.filter((project) => repoIdOf(project?.id ?? project?.repo_id ?? project?.repoId))
         : explorer.projects.filter((project) => repoIdOf(project?.id ?? project?.repo_id ?? project?.repoId) === scope.repoId);
-      if (scope.kind !== "portfolio" && projects.length > 1) return null;
+      if (scope.kind !== "portfolio" && projects.length !== 1) return null;
       const total = { ...zero };
       for (const project of projects) {
         const lanes = this.pulseLaneTotals(project);
@@ -948,10 +1161,17 @@ export default class FactoryMap extends View {
     }
     if (Array.isArray(explorer?.channels)) {
       const total = { ...zero };
+      let observedProject = scope.kind === "portfolio";
       for (const channel of explorer.channels) {
+        const channelProject = repoIdOf(channelRoot(channel?.name));
+        if (scope.kind === "project" && channelProject === scope.repoId) observedProject = true;
         for (const task of channel?.tasks ?? []) {
-          const project = repoIdOf(task?.repoId ?? task?.repo_id) ?? repoIdOf(channelRoot(task?.channel ?? channel?.name));
+          const explicit = explicitRepo(task?.repoId ?? task?.repo_id);
+          if (explicit.present && !explicit.valid) continue;
+          const project = explicit.repo ?? repoIdOf(channelRoot(task?.channel ?? channel?.name));
+          if (!project) continue;
           if (scope.kind === "project" && project !== scope.repoId) continue;
+          observedProject = true;
           const state = String(task?.state ?? task?.status ?? "").toLowerCase();
           if (state === "ready") total.ready++;
           else if (state === "blocked") total.blocked++;
@@ -959,19 +1179,20 @@ export default class FactoryMap extends View {
           else if (["needs_owner", "needsowner", "owner", "awaiting_answer", "hold"].includes(state)) total.owner++;
         }
       }
-      return total;
+      return observedProject ? total : null;
     }
     return null;
   }
 
   pulseRuns(scope) {
     if (this.error || scope.kind === "unknown" || !Array.isArray(this.snap?.activeTrees)) return null;
-    const liveStatuses = new Set(["running", "working", "rework"]);
+    const liveStatuses = new Set(["running", "working", "active", "in_progress", "rework"]);
     return this.snap.activeTrees.filter((tree) => {
+      if (!validTask(tree?.taskId ?? tree?.task_id)) return false;
       if (!liveStatuses.has(String(tree?.status ?? "").toLowerCase())) return false;
-      if (scope.kind === "portfolio") return true;
+      if (scope.kind === "portfolio") return runProject(tree) != null;
       return runProject(tree) === scope.repoId;
-    });
+    }).map((tree) => ({ ...tree, taskId: String(tree.taskId ?? tree.task_id) }));
   }
 
   pulseStage(run) {
@@ -1070,9 +1291,554 @@ export default class FactoryMap extends View {
       );
   }
 
+  clearEvidence() {
+    this.evidence = null;
+    this.evidenceKey = null;
+    this.evidenceStatus = "none";
+    this.evidenceError = null;
+    this.evidenceTicket++;
+    this.workerDiff = null;
+    this.workerDiffStatus = "none";
+    this.workerDiffError = null;
+    this.workerDiffKey = null;
+    this.workerDiffTicket++;
+  }
+
+  projectTelemetry(repoId) {
+    const telemetry = shared("df.telemetry")?.taskTelemetry;
+    const matches = (telemetry?.projects ?? []).filter((project) => repoIdOf(project?.repoId ?? project?.repo_id) === repoId);
+    const row = matches.length === 1 ? matches[0] : null;
+    const rawStamp = telemetry?.ts ?? telemetry?.at ?? shared("df.telemetry")?.ts;
+    const stamp = typeof rawStamp === "number" ? rawStamp : Date.parse(rawStamp ?? "");
+    const stale = telemetry?.stale === true || (Number.isFinite(stamp) && Date.now() - stamp > POLL_MS * 2);
+    return { row, stale };
+  }
+
+  showProject(repoId, cx) {
+    if (!Object.hasOwn(PROJECTS, repoId)) return;
+    this.channelFilter = repoId;
+    this.forceFullMap = false;
+    this.selectedRunId = null;
+    this.selectedStage = null;
+    this.zoom = 0.85;
+    this.pan = { x: 24, y: 24 };
+    this.placed = true;
+    this.clearEvidence();
+    cx?.notify?.();
+  }
+
+  showPortfolio(cx) {
+    this.channelFilter = "all";
+    this.forceFullMap = false;
+    this.selectedRunId = null;
+    this.selectedStage = null;
+    this.placed = true;
+    this.pan = { x: 24, y: 24 };
+    this.clearEvidence();
+    cx?.notify?.();
+  }
+
+  focusStage(stage) {
+    const pos = {
+      board: { x: 40, y: 60 }, worker: { x: 40, y: 250 },
+      l1: { x: 428, y: 60 }, tamper: { x: 428, y: 250 },
+      l2: { x: 816, y: 60 }, release: { x: 816, y: 250 },
+    }[stage];
+    if (!pos) return;
+    const width = this.size?.width ?? 900;
+    const height = this.size?.height ?? 600;
+    this.pan = {
+      x: Math.min(32, width / 2 - (pos.x + CARD_W / 2) * this.zoom),
+      y: Math.min(40, height / 2 - (pos.y + CARD_H / 2) * this.zoom),
+    };
+    this.placed = true;
+  }
+
+  evidenceIdentity(runInfo) {
+    const id = String(runInfo?.taskId ?? "");
+    if (!validTask(id)) return null;
+    const repoId = runProject(runInfo);
+    if (!repoId) return null;
+    const scope = this.effectiveProjectPrefix();
+    if (!Object.hasOwn(PROJECTS, scope) || scope !== repoId) return null;
+    if (this.taskIdentityPoisoned(id, repoId)) return null;
+    const attempt = runInfo?.slot?.attemptId ?? runInfo?.attemptId ?? null;
+    const sha = runInfo?.sha ?? runInfo?.slot?.sha ?? runInfo?.worker?.sha ?? null;
+    const rawEpoch = runInfo?.epoch ?? runInfo?.slot?.epoch ?? null;
+    const epoch = rawEpoch != null && Number.isFinite(Number(rawEpoch)) ? Number(rawEpoch) : rawEpoch;
+    const key = JSON.stringify([repoId, id, attempt ?? null, epoch ?? null, sha ?? null]);
+    return { id, repoId, attempt, sha, epoch, key };
+  }
+
+  artifactMatches(artifact, identity) {
+    if (!artifact || typeof artifact !== "object") return false;
+    if (String(artifact.taskId ?? "") !== identity.id) return false;
+    if (identity.attempt && artifact.attemptId !== identity.attempt) return false;
+    const artifactEpoch = artifact.epoch != null && Number.isFinite(Number(artifact.epoch)) ? Number(artifact.epoch) : artifact.epoch;
+    if (identity.epoch != null && artifactEpoch !== identity.epoch) return false;
+    if (identity.sha && artifact.sha !== identity.sha) return false;
+    return true;
+  }
+
+  async loadEvidence(runInfo) {
+    const identity = this.evidenceIdentity(runInfo);
+    if (!identity) {
+      this.clearEvidence();
+      this.evidenceStatus = "unavailable";
+      this.evidenceError = "task is outside the canonical project scope";
+      return null;
+    }
+    const ticket = ++this.evidenceTicket;
+    if (this.evidenceKey !== identity.key) {
+      this.evidence = null;
+      this.evidenceKey = identity.key;
+      this.resetWorkerDiff();
+    }
+    this.evidenceStatus = "loading";
+    this.evidenceError = null;
+    const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(5000)
+      : null;
+    try {
+      const response = await fetch(`__DF_CONTROL_ROOM_URL__/api/attempt-artifacts/${encodeURIComponent(identity.id)}`, {
+        method: "GET",
+        redirect: "error",
+        ...(signal ? { signal } : {}),
+      });
+      if (response?.status === 404) throw Object.assign(new Error("artifact not found"), { code: "not_found" });
+      if (!response?.ok) throw Object.assign(new Error(`artifact unavailable${response?.status ? ` · HTTP ${response.status}` : ""}`), { code: "unavailable" });
+      const artifact = await response.json();
+      if (ticket !== this.evidenceTicket) return null;
+      const current = this.evidenceIdentity(this.selectedRun());
+      if (!current || current.key !== identity.key) return null;
+      if (!this.artifactMatches(artifact, identity)) {
+        this.evidence = null;
+        this.resetWorkerDiff();
+        this.evidenceStatus = "mismatch";
+        this.evidenceError = "artifact identity did not match the selected run";
+        return null;
+      }
+      const previousDiffKey = this.evidence ? this.workerDiffKeyFor(identity, this.evidence) : null;
+      const nextDiffKey = this.workerDiffKeyFor(identity, artifact);
+      if (previousDiffKey !== nextDiffKey) this.resetWorkerDiff();
+      this.evidence = artifact;
+      const dataKeys = Object.keys(artifact).filter((key) => !["taskId", "attemptId", "epoch"].includes(key));
+      this.evidenceStatus = dataKeys.length ? "ready" : "empty";
+      this.evidenceError = null;
+      return artifact;
+    } catch (error) {
+      if (ticket !== this.evidenceTicket) return null;
+      this.evidence = null;
+      this.resetWorkerDiff();
+      this.evidenceStatus = error?.code === "not_found" ? "not_found" : "error";
+      this.evidenceError = error?.code === "not_found" ? "artifact not found" : `artifact unavailable: ${safeLogText(error?.message ?? error, 160)}`;
+      return null;
+    }
+  }
+
+  scheduleEvidence(cx) {
+    const isPulse = !this.expanded && !this.forceFullMap && (this.size?.width ?? 430) < 640;
+    const portfolio = this.effectiveProjectPrefix() == null;
+    const runInfo = this.selectedRun();
+    if (this.tab !== "map" || isPulse || lodForZoom(this.zoom, portfolio) !== "level2_artifacts" || !this.evidenceIdentity(runInfo)) return;
+    const load = async (child) => {
+      await this.loadEvidence(runInfo);
+      (child ?? cx)?.notify?.();
+    };
+    if (cx?.spawn) cx.spawn(load);
+    else void load(null);
+  }
+
+  selectStage(stage, cx, runInfo = null) {
+    if (!["board", "worker", "l1", "tamper", "l2", "release"].includes(String(stage))) return;
+    const run = runInfo ?? this.selectedRun() ?? this.buildPipelineData().activeRun;
+    if (!run || !validTask(run.taskId)) return;
+    this.selectedRunId = String(run.taskId);
+    this.selectedStage = stage;
+    this.zoom = Math.max(1.15, this.zoom);
+    this.focusStage(stage);
+    const load = async (child) => {
+      await this.loadEvidence(run);
+      (child ?? cx)?.notify?.();
+    };
+    if (cx?.spawn) cx.spawn(load);
+    else void load(null);
+    cx?.notify?.();
+  }
+
+  selectTask(taskId, cx, stage = null) {
+    const id = String(taskId ?? "");
+    const run = this.availableRuns().find((candidate) => String(candidate.taskId) === id);
+    if (!run) return;
+    this.selectedRunId = id;
+    const activeKind = (run.stages ?? []).find((item) => mapStageStatus(item?.status) === "active")?.kind;
+    const stageAliases = { l1_local: "l1", l2_critic: "l2", scope_fence: "tamper", tamper: "tamper", worker: "worker", release: "release" };
+    this.selectedStage = stage ?? stageAliases[activeKind] ?? "worker";
+    this.clearEvidence();
+    if (lodForZoom(this.zoom, false) === "level2_artifacts") this.selectStage(this.selectedStage, cx, run);
+    else cx?.notify?.();
+  }
+
+  setZoomSemantic(nextZoom, cx) {
+    const beforeProject = this.effectiveProjectPrefix();
+    const beforePortfolio = beforeProject == null;
+    const beforeLevel = lodForZoom(this.zoom, beforePortfolio);
+    this.zoom = Math.max(0.4, Math.min(1.5, nextZoom));
+    const afterLevel = lodForZoom(this.zoom, beforePortfolio);
+    if (Object.hasOwn(PROJECTS, beforeProject) && beforeLevel !== "level0_portfolio" && afterLevel === "level0_portfolio") {
+      this.selectedStage = null;
+      this.clearEvidence();
+    }
+    const scopedProject = this.effectiveProjectPrefix();
+    const visualPortfolio = scopedProject == null || lodForZoom(this.zoom, scopedProject == null) === "level0_portfolio";
+    const finalLevel = lodForZoom(this.zoom, visualPortfolio);
+    if (!visualPortfolio && finalLevel === "level2_artifacts" && beforeLevel !== "level2_artifacts") {
+      const run = this.selectedRun() ?? this.buildPipelineData().activeRun;
+      this.selectedStage ??= "worker";
+      if (run) {
+        this.selectedRunId = String(run.taskId);
+        const load = async (child) => {
+          await this.loadEvidence(run);
+          (child ?? cx)?.notify?.();
+        };
+        if (cx?.spawn) cx.spawn(load);
+        else void load(null);
+      }
+    }
+    if (finalLevel !== "level2_artifacts" && beforeLevel === "level2_artifacts") this.clearEvidence();
+    cx?.notify?.();
+  }
+
+  renderBreadcrumbs(c) {
+    const scopedProject = Object.hasOwn(PROJECTS, this.channelFilter) ? this.channelFilter : this.effectiveProjectPrefix();
+    const visualPortfolio = scopedProject == null || lodForZoom(this.zoom, scopedProject == null) === "level0_portfolio";
+    const crumbs = visualPortfolio ? [{ id: "portfolio", label: "Portfolio" }] : buildBreadcrumbs(scopedProject, this.selectedRunId);
+    const crumb = (item) => div()
+      .id(`crumb-${item.id}`)
+      .px(7)
+      .py(3)
+      .rounded(5)
+      .text_size(11)
+      .text_color(c.dim)
+      .hover((s) => s.bg(c.hover).text_color(c.text))
+      .on_click((_e, cx) => {
+        if (item.id === "portfolio") this.showPortfolio(cx);
+        else if (item.id === "project") {
+          this.selectedRunId = null;
+          this.selectedStage = null;
+          this.zoom = 0.85;
+          this.pan = { x: 24, y: 24 };
+          this.placed = true;
+          this.clearEvidence();
+          cx.notify();
+        } else if (item.id === "task") this.selectTask(this.selectedRunId, cx);
+      })
+      .child(item.label);
+    const parts = [];
+    crumbs.forEach((item, index) => {
+      if (index) parts.push(div().px(1).text_size(10).text_color(c.faint).child("›"));
+      parts.push(crumb(item));
+    });
+    return h_flex()
+      .id("map-breadcrumbs")
+      .px(12)
+      .py(6)
+      .gap(4)
+      .items_center()
+      .bg(c.surface)
+      .border_b(1)
+      .border_color(c.line)
+      .children(parts);
+  }
+
+  renderPortfolioView(c) {
+    const zoomControl = (id, label, factor) => div()
+      .id(id)
+      .px(7)
+      .py(3)
+      .rounded(5)
+      .bg(c.raised)
+      .border(1)
+      .border_color(c.line)
+      .text_color(c.soft)
+      .on_click((_e, cx) => this.setZoomSemantic(this.zoom * factor, cx))
+      .child(label);
+    const cards = Object.entries(PROJECTS).map(([repoId, label]) => {
+      const scope = { kind: "project", repoId };
+      const queue = this.pulseQueue(scope);
+      const runs = this.pulseRuns(scope);
+      const { row: telemetry, stale } = this.projectTelemetry(repoId);
+      const rawTotalMs = telemetry?.totalMs ?? telemetry?.total_ms;
+      const rawTokensIn = telemetry?.tokensIn ?? telemetry?.tokens_in;
+      const rawTokensOut = telemetry?.tokensOut ?? telemetry?.tokens_out;
+      const totalMs = Number.isFinite(rawTotalMs) && rawTotalMs >= 0 ? rawTotalMs : null;
+      const tokenTotal = Number.isFinite(rawTokensIn) && Number.isFinite(rawTokensOut) && rawTokensIn >= 0 && rawTokensOut >= 0
+        ? rawTokensIn + rawTokensOut
+        : null;
+      return v_flex()
+        .id(`project-${repoId}`)
+        .w(330)
+        .min_h(142)
+        .p(13)
+        .gap(7)
+        .rounded(12)
+        .bg(c.card)
+        .border(1)
+        .border_color(c.line)
+        .hover((s) => s.border_color(c.accent))
+        .cursor_pointer()
+        .on_click((_e, cx) => this.showProject(repoId, cx))
+        .child(
+          h_flex().items_center().justify_between().gap(8)
+            .child(div().text_size(14).font_weight(600).text_color(c.text).child(label))
+            .child(div().text_size(10.5).text_color(c.dim).child(runs ? `${runs.length} live` : "live unavailable"))
+        )
+        .child(div().text_size(11.5).text_color(c.soft).child(
+          queue ? `${queue.ready} ready · ${queue.blocked} blocked · ${queue.running} running · ${queue.owner} owner` : "queue unavailable"
+        ))
+        .child(div().text_size(11).text_color(c.dim).child(
+          runs == null ? "live unavailable" : runs.length ? runs.slice(0, 3).map((runInfo) => `#${runInfo.taskId} ${this.pulseStage(runInfo)}`).join(" · ") : "no live run"
+        ))
+        .child(div().text_size(11).text_color(c.dim).child(
+          `${totalMs != null ? fmtMsExact(totalMs) : "time unavailable"} · ${tokenTotal == null ? "tokens unavailable" : `${tokenTotal} tokens`}${stale ? " · telemetry stale" : ""}`
+        ));
+    });
+    return v_flex()
+      .id("portfolio-scroll")
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .px(16)
+      .py(14)
+      .gap(12)
+      .bg(c.bg)
+      .overflow_y_scroll()
+      .on_scroll_wheel((e, cx) => {
+        const dy = e.delta_lines ? e.delta_lines.y * 20 : e.delta.y;
+        this.setZoomSemantic(this.zoom * (dy > 0 ? 1.08 : 0.92), cx);
+      })
+      .child(
+        h_flex().items_center().justify_between()
+          .child(div().text_size(15).font_weight(600).text_color(c.text).child("Portfolio"))
+          .child(h_flex().gap(4).child(zoomControl("portfolio-z-out", "−", 0.86)).child(zoomControl("portfolio-z-in", "+", 1.15)))
+      )
+      .child(h_flex().gap(12).flex_wrap().children(cards));
+  }
+
+  workerDiffKeyFor(identity, artifact) {
+    const sha = String(artifact?.sha ?? "");
+    if (!identity || !sha) return null;
+    return JSON.stringify([identity.key, artifact?.attemptId ?? null, sha]);
+  }
+
+  workerDiffTarget(runInfo, artifact) {
+    const sha = String(artifact?.sha ?? "");
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)) return { error: "diff unavailable: artifact has no validated commit SHA" };
+    const owner = this.factoryOwnerSpace(runInfo);
+    if (!owner) return { error: "diff unavailable: exact project worker space is unavailable" };
+    if (!owner.machine || !this.registeredMachineReady(owner.machine)) return { error: "diff unavailable: exact project worker machine is not ready" };
+    if (typeof owner.folder !== "string" || !owner.folder.startsWith("/")) return { error: "diff unavailable: project checkout path is not absolute" };
+    return { sha, owner };
+  }
+
+  currentDiffRequest(runInfo) {
+    const identity = this.evidenceIdentity(runInfo);
+    if (!identity || this.evidenceKey !== identity.key || this.evidenceStatus !== "ready" || !this.artifactMatches(this.evidence, identity)) {
+      return { error: "diff unavailable: artifact identity is stale or mismatched" };
+    }
+    const target = this.workerDiffTarget(runInfo, this.evidence);
+    if (target.error) return target;
+    const key = this.workerDiffKeyFor(identity, this.evidence);
+    if (!key) return { error: "diff unavailable: artifact identity is incomplete" };
+    return { ...target, identity, key };
+  }
+
+  resetWorkerDiff() {
+    this.workerDiff = null;
+    this.workerDiffStatus = "none";
+    this.workerDiffError = null;
+    this.workerDiffKey = null;
+    this.workerDiffTicket++;
+  }
+
+  showWorkerDiff(runInfo, cx) {
+    const request = this.currentDiffRequest(runInfo);
+    if (request.error) {
+      this.resetWorkerDiff();
+      this.workerDiffStatus = "unavailable";
+      this.workerDiffError = request.error;
+      cx?.notify?.();
+      return;
+    }
+    if (this.workerDiffStatus === "loading" && this.workerDiffKey === request.key) return;
+    const ticket = ++this.workerDiffTicket;
+    this.workerDiff = null;
+    this.workerDiffStatus = "loading";
+    this.workerDiffError = null;
+    this.workerDiffKey = request.key;
+    const load = async (child) => {
+      try {
+        const result = await exec("bash", [
+          "-c",
+          'set -o pipefail; git --no-pager show --format= --no-color --no-ext-diff --no-textconv --stat --patch --unified=1 "$1" -- 2>/dev/null | head -c 32768; status=$?; if [ "$status" -eq 141 ]; then status=0; fi; exit "$status"',
+          "git-preview",
+          request.sha,
+        ], { on: request.owner.machine, cwd: request.owner.folder, timeout: 4000 });
+        const code = execResultCode(result);
+        if (code == null) throw new Error("git preview returned no exit status");
+        if (code !== 0 && code !== 141) throw new Error(`git preview exited ${code}`);
+        const current = this.currentDiffRequest(this.selectedRun());
+        if (ticket !== this.workerDiffTicket || current.error || current.key !== request.key) return;
+        const text = result?.stdout ?? "";
+        this.workerDiff = safeLogText(text, 8192);
+        this.workerDiffStatus = "ready";
+        this.workerDiffError = null;
+      } catch (error) {
+        const current = this.currentDiffRequest(this.selectedRun());
+        if (ticket !== this.workerDiffTicket || current.error || current.key !== request.key) return;
+        this.workerDiff = null;
+        this.workerDiffStatus = "error";
+        this.workerDiffError = `diff unavailable: ${safeLogText(error?.message ?? error, 160)}`;
+      }
+      (child ?? cx)?.notify?.();
+    };
+    if (cx?.spawn) cx.spawn(load);
+    else void load(null);
+    cx?.notify?.();
+  }
+
+  workerActivityLines(runInfo) {
+    if (!runInfo) return [];
+    const parts = [
+      runInfo.slot?.phase ?? runInfo.worker?.phase ?? null,
+      runInfo.worker?.model ?? null,
+      runInfo.worker?.branch ?? null,
+      Number.isFinite(runInfo.elapsedMs) && runInfo.elapsedMs > 0 ? fmtMs(runInfo.elapsedMs) : null,
+    ].filter(Boolean);
+    if (!parts.length) return [];
+    return [`${runInfo.isLive ? "live activity" : "activity"}: ${safeLogText(parts.join(" · "))}`];
+  }
+
+  evidenceLines(stage, artifact, runInfo = null) {
+    const lines = [];
+    const push = (label, value) => {
+      const text = safeLogText(value ?? "");
+      if (text) lines.push(`${label}${text}`);
+    };
+    const pushGate = (label, gate) => {
+      if (!gate || typeof gate !== "object") return;
+      push(`${label}: `, gate.ok === true ? "pass" : gate.ok === false ? "fail" : "");
+      push(`${label} reason: `, gate.reason ?? "");
+      push(`${label} excerpt: `, gate.excerpt ?? "");
+      for (const violation of Array.isArray(gate.violations ?? gate.findings) ? (gate.violations ?? gate.findings) : []) {
+        if (!violation) continue;
+        if (typeof violation === "string") push(`${label} file: `, violation);
+        else push(`${label} file: `, `${violation.file ?? ""}${violation.line != null ? `:${violation.line}` : ""} ${violation.summary ?? violation.message ?? ""}`.trim());
+      }
+    };
+    if (artifact?.evidenceGap) push("evidence gap: ", artifact.evidenceGap);
+    if (stage === "l1") {
+      for (const check of Array.isArray(artifact?.checks) ? artifact.checks : []) {
+        if (!check) continue;
+        push("", `${check.file ?? "check"} · ${check.status ?? "unknown"}
+${check.tail ?? ""}`);
+      }
+    } else if (stage === "tamper") {
+      pushGate("tamper", artifact?.tamper);
+      pushGate("scope fence", artifact?.scope_fence);
+    } else if (stage === "l2") {
+      for (const review of Array.isArray(artifact?.reviews) ? artifact.reviews.filter((item) => item?.role === "critic") : []) {
+        if (!review) continue;
+        push("", `${review.verdict ?? "unknown"} ${review.excerpt ?? ""}`.trim());
+        for (const finding of Array.isArray(review.findings) ? review.findings : []) {
+          if (!finding) continue;
+          push("", `${finding.file ?? "file"}${finding.line != null ? `:${finding.line}` : ""} ${finding.summary ?? finding.message ?? ""}`.trim());
+        }
+      }
+    } else if (stage === "worker") {
+      push("candidate sha: ", artifact?.sha ?? "");
+      lines.push(...this.workerActivityLines(runInfo));
+      const identity = this.evidenceIdentity(runInfo);
+      const candidateAttempt = identity?.attempt ?? artifact?.attemptId ?? null;
+      const expectedAttempt = candidateAttempt != null && String(candidateAttempt) ? String(candidateAttempt) : null;
+      const events = identity && expectedAttempt
+        ? (Array.isArray(this.snap?.eventsTail) ? this.snap.eventsTail : []).filter((event) => {
+            if (String(event?.task_id ?? event?.taskId ?? "") !== identity.id) return false;
+            return String(event?.attempt_id ?? event?.attemptId ?? "") === expectedAttempt;
+          })
+        : [];
+      for (const event of events.slice(-6)) {
+        push("", [event?.kind, event?.phase, event?.ts].filter((part) => part != null && part !== "").join(" · "));
+      }
+    } else if (stage === "release") {
+      const receipt = artifact?.receipt && typeof artifact.receipt === "object" ? artifact.receipt : null;
+      if (receipt?.outcome) push("receipt outcome: ", receipt.outcome);
+      if (receipt?.outcome === "verified") push("receipt candidate sha: ", receipt.candidate_sha ?? receipt.candidateSha ?? "");
+      if (!receipt || receipt.outcome !== "verified") lines.push("no verified receipt");
+    }
+    return lines;
+  }
+
+  renderEvidence(c, n, z, runInfo) {
+    const identity = this.evidenceIdentity(runInfo);
+    let body;
+    if (!identity) {
+      body = ["evidence unavailable: task is not pinned to this canonical project"];
+    } else if (this.evidenceKey !== identity.key || this.evidenceStatus === "loading") {
+      body = ["loading artifact evidence…"];
+    } else if (this.evidenceStatus === "ready" && this.artifactMatches(this.evidence, identity)) {
+      body = this.evidenceLines(n.id, this.evidence, runInfo);
+      if (!body.length) body = ["artifact has no rows for this stage"];
+    } else if (this.evidenceStatus === "ready") {
+      body = ["artifact mismatch: identity mismatch"];
+    } else if (this.evidenceStatus === "empty") {
+      body = ["artifact returned no data"];
+    } else if (this.evidenceStatus === "not_found") {
+      body = ["artifact not found"];
+    } else if (this.evidenceStatus === "mismatch") {
+      body = [`artifact mismatch: ${this.evidenceError ?? "identity mismatch"}`];
+    } else {
+      body = [this.evidenceError ?? "artifact unavailable"];
+    }
+    if (n.id === "worker" && this.evidenceStatus !== "ready") body = [...this.workerActivityLines(runInfo), ...body];
+    return v_flex()
+      .id(`evidence-${n.id}`)
+      .w_full()
+      .max_h(210 * z)
+      .mt(6 * z)
+      .p(7 * z)
+      .gap(4 * z)
+      .rounded(7 * z)
+      .bg(c.raised)
+      .border(1)
+      .border_color(c.line)
+      .overflow_y_scroll()
+      .children(body.map((line) => div().text_size(10.5 * z).text_color(c.soft).child(line)))
+      .when(n.id === "worker" && this.evidenceStatus === "ready", (el) => {
+        const request = this.currentDiffRequest(runInfo);
+        const diffCurrent = !request.error && this.workerDiffKey === request.key;
+        const button = div()
+          .id("show-worker-diff")
+          .px(7 * z)
+          .py(3 * z)
+          .rounded(5 * z)
+          .bg(request.error ? c.card : c.accentBg)
+          .text_size(10 * z)
+          .text_color(request.error ? c.dim : c.accent)
+          .when(!request.error, (el2) => el2.on_click((_e, cx) => { cx?.stop_propagation?.(); this.showWorkerDiff(runInfo, cx); }))
+          .child(request.error ? "Show diff unavailable" : "Show diff");
+        el.child(button);
+        return el
+          .when(Boolean(request.error), (el2) => el2.child(div().text_size(9.5 * z).text_color(c.dim).child(request.error ?? "")))
+          .when(diffCurrent && this.workerDiffStatus === "loading", (el2) => el2.child(div().text_size(10 * z).text_color(c.dim).child("loading diff…")))
+          .when(diffCurrent && Boolean(this.workerDiffError), (el2) => el2.child(div().text_size(10 * z).text_color(c.danger).child(this.workerDiffError)))
+          .when(diffCurrent && Boolean(this.workerDiff), (el2) => el2.child(div().text_size(10 * z).text_color(c.soft).child(this.workerDiff)));
+      });
+  }
+
   renderMapView(c) {
     const width = this.size?.width ?? 430;
-    const isNarrow = !this.expanded && width < 640;
+    const isNarrow = !this.expanded && !this.forceFullMap && width < 640;
     const wasNarrow = this.wasPulse === true;
     this.wasPulse = isNarrow;
     if (!isNarrow && wasNarrow) this.placed = false;
@@ -1080,7 +1846,10 @@ export default class FactoryMap extends View {
       const next = { width: sz.width, height: sz.height + 52 };
       const changed = !this.size || this.size.width !== next.width || this.size.height !== next.height;
       this.size = next;
-      if (changed) cx.notify();
+      if (changed) {
+        this.scheduleEvidence(cx);
+        cx.notify();
+      }
     };
     if (isNarrow) {
       return v_flex()
@@ -1090,32 +1859,347 @@ export default class FactoryMap extends View {
         .on_size_change(resize)
         .child(this.renderProjectPulse(c));
     }
-    const g = this.buildPipelineData();
+    const scopedProject = this.effectiveProjectPrefix();
+    const explicitPortfolio = scopedProject == null;
+    const level = lodForZoom(this.zoom, explicitPortfolio);
+    const portfolio = explicitPortfolio || level === "level0_portfolio";
+    const g = portfolio ? null : this.buildPipelineData();
     return v_flex()
       .flex_1()
       .min_h(0)
       .size_full()
       .on_size_change(resize)
-      .child(this.renderRunStrip(c, g))
-      .child(this.renderCanvasDag(c, g));
+      .child(this.renderBreadcrumbs(c))
+      .when(!portfolio, (el) => el.child(this.renderRunStrip(c, g)))
+      .child(portfolio ? this.renderPortfolioView(c) : this.renderCanvasDag(c, g));
+  }
+
+  boardRows() {
+    const rows = new Map();
+    const rowFor = (repoId, id) => {
+      const key = `${repoId}:${id}`;
+      if (!rows.has(key)) {
+        rows.set(key, {
+          key: `${repoId}:${id}`,
+          taskId: id,
+          repoId,
+          title: null,
+          board: null,
+          tree: null,
+          lane: null,
+          state: "unknown",
+          attempts: [],
+        });
+      }
+      return rows.get(key);
+    };
+    for (const task of this.allTasks()) {
+      if (!Object.hasOwn(PROJECTS, task.repoId) || !validTask(task.id)) continue;
+      const row = rowFor(task.repoId, String(task.id));
+      row.board = task;
+      row.lane = task.lane;
+      row.state = task.state ?? row.state;
+      row.title = task.title ?? row.title;
+      row.channel = task.channel;
+    }
+    for (const tree of this.snap?.activeTrees ?? []) {
+      const id = String(tree?.taskId ?? tree?.task_id ?? "");
+      const repoId = runProject(tree);
+      if (!validTask(id) || !repoId) continue;
+      const row = rowFor(repoId, id);
+      row.tree = tree;
+      row.title = row.title ?? tree.title ?? null;
+      if (["running", "working", "active", "in_progress", "rework"].includes(String(tree.status ?? "").toLowerCase())) row.state = tree.status;
+    }
+    const telemetryTasks = shared("df.telemetry")?.taskTelemetry?.tasks;
+    for (const rawAttempt of Array.isArray(telemetryTasks) ? telemetryTasks : []) {
+      const id = String(rawAttempt?.taskId ?? rawAttempt?.task_id ?? "");
+      const explicit = explicitRepo(rawAttempt?.repoId ?? rawAttempt?.repo_id);
+      let repoId = explicit.repo;
+      if (explicit.present && !explicit.valid) continue;
+      if (!validTask(id) || !repoId) continue;
+      const attempt = {
+        ...rawAttempt,
+        taskId: id,
+        repoId,
+        attemptId: rawAttempt.attemptId ?? rawAttempt.attempt_id ?? null,
+        totalMs: rawAttempt.totalMs ?? rawAttempt.total_ms,
+        l1Ms: rawAttempt.l1Ms ?? rawAttempt.l1_ms,
+        l2Ms: rawAttempt.l2Ms ?? rawAttempt.l2_ms,
+        tokensIn: rawAttempt.tokensIn ?? rawAttempt.tokens_in,
+        tokensOut: rawAttempt.tokensOut ?? rawAttempt.tokens_out,
+      };
+      const row = rowFor(repoId, id);
+      row.title = row.title ?? attempt.title ?? null;
+      row.attempts.push(attempt);
+    }
+    const project = this.effectiveProjectPrefix();
+    return [...rows.values()].filter((row) => {
+      if (project == null) return true;
+      return Object.hasOwn(PROJECTS, project) && row.repoId === project;
+    }).map((row) => {
+      const seenAttempt = new Set();
+      const deduped = [];
+      row.attempts.forEach((attempt, index) => {
+        const attemptKey = attempt.attemptId ? `attempt:${attempt.attemptId}` : null;
+        const epochKey = attempt.epoch != null ? `epoch:${attempt.epoch}` : null;
+        if ((attemptKey && seenAttempt.has(attemptKey)) || (epochKey && seenAttempt.has(epochKey))) return;
+        if (attemptKey) seenAttempt.add(attemptKey);
+        if (epochKey) seenAttempt.add(epochKey);
+        deduped.push({ ...attempt, originalIndex: index });
+      });
+      deduped.sort((a, b) => {
+        const ae = Number(a.epoch), be = Number(b.epoch);
+        if (Number.isFinite(ae) && Number.isFinite(be) && ae !== be) return be - ae;
+        return a.originalIndex - b.originalIndex;
+      });
+      row.attempts = deduped;
+      row.latest = deduped[0] ?? null;
+      const boardState = String(row.board?.state ?? "").toLowerCase();
+      const activeBoard = row.board && !["completed", "done"].includes(boardState) && row.lane !== "completed";
+      const treeState = String(row.tree?.status ?? "").toLowerCase();
+      const activeTree = ["running", "working", "active", "in_progress", "rework"].includes(treeState);
+      const treeCompleted = ["completed", "done", "review_ok"].includes(treeState);
+      row.active = Boolean(activeBoard || activeTree);
+      row.completed = Boolean((row.board && (["completed", "done"].includes(boardState) || row.lane === "completed")) || treeCompleted || row.latest);
+      row.headerOutcome = activeTree ? treeState : activeBoard ? boardState || "claimed" : boardState || treeState || row.latest?.outcome || "unknown";
+      const firstTitle = [row.board?.title, row.tree?.title, row.latest?.title].find((value) => typeof value === "string" && value.trim());
+      row.title = firstTitle ?? `Task #${row.taskId}`;
+      const sum = (field) => {
+        if (!row.attempts.length) return null;
+        let total = 0;
+        for (const attempt of row.attempts) {
+          const value = attempt[field];
+          if (!Number.isFinite(value) || value < 0) return null;
+          total += value;
+        }
+        return total;
+      };
+      row.totalMs = sum("totalMs");
+      row.l1Ms = sum("l1Ms");
+      row.l2Ms = sum("l2Ms");
+      row.tokensIn = sum("tokensIn");
+      row.tokensOut = sum("tokensOut");
+      row.tokensTotal = row.tokensIn != null && row.tokensOut != null ? row.tokensIn + row.tokensOut : null;
+      return row;
+    }).sort((a, b) => {
+      const activeOrder = (b.active ? 1 : 0) - (a.active ? 1 : 0);
+      if (activeOrder) return activeOrder;
+      const an = Number(a.taskId), bn = Number(b.taskId);
+      if (Number.isFinite(an) && Number.isFinite(bn)) return bn - an;
+      return String(b.taskId).localeCompare(String(a.taskId));
+    });
+  }
+
+  jumpToMapStage(row, stage, cx) {
+    if (!Object.hasOwn(PROJECTS, row?.repoId) || !validTask(row?.taskId)) return;
+    this.tab = "map";
+    this.channelFilter = row.repoId;
+    this.selectedRunId = String(row.taskId);
+    this.selectedStage = stage;
+    this.zoom = 1.15;
+    this.forceFullMap = true;
+    this.pan = { x: 24, y: 24 };
+    this.placed = true;
+    this.clearEvidence();
+    const runInfo = this.availableRuns().find((candidate) => String(candidate.taskId) === String(row.taskId) && candidate.repoId === row.repoId);
+    if (runInfo) this.selectStage(stage, cx, runInfo);
+    else cx?.notify?.();
+  }
+
+  fmtCompactMs(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "—";
+    if (ms === 0) return "0s";
+    const sec = Math.max(1, Math.round(ms / 1000));
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return sec % 60 ? `${min}m ${sec % 60}s` : `${min}m`;
+    const hours = ms / 3600000;
+    return hours >= 10 ? `${Math.round(hours)}h` : `${hours.toFixed(1)}h`;
+  }
+
+  renderTaskHistory(c, rows) {
+    const u = this.uiTokens(c);
+    const fmtTok = (value) => {
+      if (!Number.isFinite(value) || value < 0) return "—";
+      if (value === 0) return "0";
+      if (value >= 1000000) return `${(value / 1000000).toFixed(1)}M`;
+      if (value >= 1000) return `${Math.round(value / 1000)}k`;
+      return String(Math.round(value));
+    };
+    const action = (id, label, onClick, tone = c.dim) => div()
+      .id(id)
+      .px(7)
+      .py(3)
+      .rounded(6)
+      .cursor_pointer()
+      .bg(u.cardBg)
+      .border(1)
+      .border_color(u.border)
+      .text_size(10)
+      .text_color(tone)
+      .hover((s) => s.text_color(c.text).border_color(c.dim))
+      .on_click(onClick)
+      .child(label);
+    const idCounts = new Map();
+    for (const row of rows) idCounts.set(String(row.taskId), (idCounts.get(String(row.taskId)) ?? 0) + 1);
+    return v_flex().gap(8).children(rows.map((row) => {
+      const domId = idCounts.get(String(row.taskId)) > 1 ? `${row.repoId}-${row.taskId}` : String(row.taskId);
+      const expanded = this.expandedTaskId === row.key;
+      const active = row.active;
+      const failed = ["hold", "blocked", "fail", "failed"].includes(String(row.headerOutcome ?? ""));
+      const statusColor = active ? c.accent : failed ? c.danger : c.doneText;
+      return v_flex()
+        .id(`tel-task-${domId}`)
+        .rounded(10)
+        .bg(u.cardBg)
+        .border(1)
+        .border_color(expanded ? c.accent : failed ? c.danger : u.border)
+        .child(
+          v_flex()
+            .id(`tel-task-hdr-${domId}`)
+            .p(10)
+            .gap(6)
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.expandedTaskId = expanded ? null : row.key;
+              cx.notify();
+            })
+            .child(
+              h_flex().items_center().justify_between().gap(8)
+                .child(
+                  h_flex().flex_1().min_w(0).items_center().gap(7)
+                    .child(div().size(7).rounded(4).bg(statusColor))
+                    .child(div().flex_1().min_w(0).text_size(11.8).font_weight(500).text_color(u.hero).truncate().child(row.title))
+                )
+                .child(
+                  h_flex().items_center().gap(5).whitespace_nowrap()
+                    .when(row.attempts.length > 1, (el) => el.child(div().px(5).py(1).rounded(4).bg(u.tileBg).text_size(9.5).text_color(c.dim).child(`${row.attempts.length}×`)))
+                    .child(div().text_size(10.8).font_weight(500).text_color(statusColor).child(active ? row.headerOutcome : `${row.headerOutcome}${row.totalMs != null ? ` · ${this.fmtCompactMs(row.totalMs)}` : ""}`))
+                )
+            )
+            .child(
+              h_flex().items_center().justify_between().gap(8)
+                .child(div().text_size(10).text_color(c.faint).child(`#${row.taskId} · ${PROJECTS[row.repoId]}`))
+                .child(div().text_size(10).text_color(c.faint).child(
+                  row.attempts.length
+                    ? `total ${this.fmtCompactMs(row.totalMs)} · L1 ${this.fmtCompactMs(row.l1Ms)} · L2 ${this.fmtCompactMs(row.l2Ms)} · tok ${fmtTok(row.tokensTotal)}`
+                    : `status ${row.headerOutcome} · no recorded attempts`
+                ))
+            )
+        )
+        .when(expanded, (el) => el.child(
+          v_flex().mx(8).mb(8).p(10).gap(7).rounded(8).bg(u.tileBg)
+            .child(div().text_size(11).text_color(c.soft).child(row.title))
+            .when(row.attempts.length === 0, (el2) => el2.child(div().text_size(10).text_color(c.dim).child(`No recorded attempts · current status ${row.headerOutcome}`)))
+            .children(row.attempts.map((attempt, index) => h_flex().items_center().justify_between().gap(6)
+              .child(div().flex_1().min_w(0).text_size(9.8).text_color(attempt.outcome === "done" ? c.doneText : c.danger).child(
+                `Attempt ${attempt.epoch ?? row.attempts.length - index} · ${attempt.outcome ?? "unknown"}${attempt.reason ? ` · ${safeLogText(attempt.reason, 120)}` : ""}`
+              ))
+              .child(div().text_size(9.5).text_color(c.faint).whitespace_nowrap().child(this.fmtCompactMs(Number.isFinite(attempt.totalMs) ? attempt.totalMs : null)))
+            ))
+            .child((() => {
+              const card = { ...row.board, id: row.taskId, repoId: row.repoId, channel: row.channel ?? row.repoId, title: row.title, state: row.headerOutcome };
+              const runInfo = this.availableRuns().find((candidate) => String(candidate.taskId) === String(row.taskId) && candidate.repoId === row.repoId);
+              const canCard = Boolean(this.taskCardTarget(card));
+              const canRaw = Boolean(runInfo && this.canInspectStage(runInfo, "all"));
+              return h_flex().items_center().justify_end().gap(6).pt(2)
+                .when(canCard, (el2) => el2.child(action(`tel-open-card-${row.repoId}-${row.taskId}`, "Card", () => this.openTaskTab(card))))
+                .when(canRaw, (el2) => el2.child(action(`tel-raw-log-${row.repoId}-${row.taskId}`, "Raw log", () => this.inspectStage(row.taskId, "all", row.repoId))))
+                .child(action(`tel-stage-worker-${row.repoId}-${row.taskId}`, "Worker", (_e, cx) => this.jumpToMapStage(row, "worker", cx), c.accent))
+                .child(action(`tel-stage-l1-${row.repoId}-${row.taskId}`, "L1", (_e, cx) => this.jumpToMapStage(row, "l1", cx), c.accent))
+                .child(action(`tel-stage-l2-${row.repoId}-${row.taskId}`, "L2", (_e, cx) => this.jumpToMapStage(row, "l2", cx), c.accent));
+            })())
+        ));
+    }));
   }
 
   renderBoardView(c) {
-    const channels = this.snap?.boardExplorer?.channels ?? [];
-    const tasks = this.scopedTasks().filter((t) => {
-      if (this.stateFilter !== "all" && t.state !== this.stateFilter) return false;
-      return true;
+    const rows = this.boardRows();
+    const stateGroup = (row) => {
+      const state = String(row.headerOutcome ?? row.state ?? "").toLowerCase();
+      if (["ready", "queued"].includes(state)) return "ready";
+      if (["blocked", "hold", "fail", "failed"].includes(state)) return "blocked";
+      if (["waiting", "needs_owner", "needsowner", "owner", "awaiting_answer"].includes(state)) return "waiting";
+      if (["claimed", "running", "working", "active", "in_progress", "rework"].includes(state)) return "running";
+      return "other";
+    };
+    const activeRows = rows.filter((row) => row.active && (this.stateFilter === "all" || stateGroup(row) === this.stateFilter));
+    const historyRows = rows.filter((row) => row.active || row.completed || row.attempts.length > 0);
+    const chip = (id, label, activeView, onClick) => div()
+      .id(id)
+      .px(9)
+      .py(4)
+      .rounded(6)
+      .text_size(11.2)
+      .bg(activeView ? c.accentBg : c.surface)
+      .border(1)
+      .border_color(activeView ? c.accent : c.line)
+      .text_color(activeView ? c.accent : c.dim)
+      .hover((s) => s.bg(c.hover))
+      .on_click((_e, cx) => { onClick(); cx.notify(); })
+      .child(label);
+    const action = (id, label, onClick) => div()
+      .id(id)
+      .px(7)
+      .py(3)
+      .rounded(6)
+      .cursor_pointer()
+      .bg(c.raised)
+      .border(1)
+      .border_color(c.line)
+      .text_size(10.5)
+      .text_color(c.accent)
+      .hover((s) => s.bg(c.hover))
+      .on_click(onClick)
+      .child(label);
+    const activeGroups = Object.keys(PROJECTS).map((repoId) => [repoId, activeRows.filter((row) => row.repoId === repoId)]).filter(([, group]) => group.length);
+    const activeEls = activeGroups.map(([repoId, group]) => {
+      const counts = [
+        group.filter((row) => stateGroup(row) === "running").length ? `${group.filter((row) => stateGroup(row) === "running").length} running` : null,
+        group.filter((row) => stateGroup(row) === "ready").length ? `${group.filter((row) => stateGroup(row) === "ready").length} ready` : null,
+        group.filter((row) => stateGroup(row) === "blocked").length ? `${group.filter((row) => stateGroup(row) === "blocked").length} blocked` : null,
+        group.filter((row) => stateGroup(row) === "waiting").length ? `${group.filter((row) => stateGroup(row) === "waiting").length} waiting` : null,
+      ].filter(Boolean).join(" · ");
+      return v_flex()
+        .id(`board-grp-${repoId}`)
+        .gap(6)
+        .mb(4)
+        .child(
+          h_flex().items_center().justify_between().px(4).pt(4)
+            .child(div().text_size(11.5).font_weight(600).text_color(c.text).child(PROJECTS[repoId]))
+            .child(div().text_size(10.5).text_color(c.dim).child(counts || `${group.length} cards`))
+        )
+        .children(group.map((row) => {
+          const card = { ...row.board, id: row.taskId, repoId: row.repoId, channel: row.channel ?? row.repoId, title: row.title, state: row.headerOutcome };
+          const canCard = Boolean(this.taskCardTarget(card));
+          return v_flex()
+            .id(`board-task-${repoId}-${row.taskId}`)
+            .p(11)
+            .gap(5)
+            .rounded(10)
+            .bg(c.card)
+            .border(1)
+            .border_color(c.line)
+            .child(
+              h_flex().items_center().justify_between().gap(8)
+                .child(
+                  h_flex().items_center().gap(7).min_w(0)
+                    .child(div().text_size(11.5).font_weight(600).text_color(c.accent).child(`#${row.taskId}`))
+                    .child(div().px(6).py(1.5).rounded(4).bg(c.accentBg).text_size(10.5).text_color(c.accent).child(row.headerOutcome))
+                    .child(div().text_size(10.5).text_color(c.faint).child(PROJECTS[row.repoId]))
+                )
+                .child(h_flex().items_center().gap(5)
+                  .child(action(`board-map-${repoId}-${row.taskId}`, "Map", (_e, cx) => this.jumpToMapStage(row, "worker", cx)))
+                  .when(canCard, (el) => el.child(action(`open-task-${repoId}-${row.taskId}`, "Card", () => this.openTaskTab(card))))
+                )
+            )
+            .child(div().text_size(12.2).text_color(c.text).child(row.title));
+        }));
     });
 
-    const chip = (id, label, active, onClick) =>
-      div().id(id).px(8).py(3).rounded(6).text_size(11.2)
-        .bg(active ? c.accentBg : c.surface)
-        .border(1).border_color(active ? c.accent : c.line)
-        .text_color(active ? c.accent : c.dim)
-        .hover((s) => s.bg(c.hover))
-        .on_click((_e, cx) => { onClick(); cx.notify(); })
-        .child(label);
-
+    const isHistory = this.boardView === "history";
+    const visibleRows = isHistory ? historyRows : activeRows;
     return v_flex()
       .id("board-scroll")
       .flex_1()
@@ -1129,111 +2213,25 @@ export default class FactoryMap extends View {
       .overflow_y_scroll()
       .child(
         h_flex().gap(6).flex_wrap()
+          .child(chip("board-active", "Active", !isHistory, () => { this.boardView = "active"; }))
+          .child(chip("board-history", "History", isHistory, () => { this.boardView = "history"; }))
+      )
+      .when(!isHistory, (el) => el.child(
+        h_flex().gap(6).flex_wrap()
           .child(chip("st-all", "All", this.stateFilter === "all", () => { this.stateFilter = "all"; }))
           .child(chip("st-ready", "Ready", this.stateFilter === "ready", () => { this.stateFilter = "ready"; }))
           .child(chip("st-blocked", "Blocked", this.stateFilter === "blocked", () => { this.stateFilter = "blocked"; }))
           .child(chip("st-waiting", "Waiting", this.stateFilter === "waiting", () => { this.stateFilter = "waiting"; }))
-      )
+          .child(chip("st-running", "Running", this.stateFilter === "running", () => { this.stateFilter = "running"; }))
+      ))
       .child(
         h_flex().gap(6).flex_wrap()
           .child(chip("ch-auto", `Project (${this.activeSpace()?.name ?? "All"})`, this.channelFilter === "auto", () => { this.channelFilter = "auto"; }))
           .child(chip("ch-all", "All projects", this.channelFilter === "all", () => { this.channelFilter = "all"; }))
-          .children(channels.map((ch) => chip(`ch-${ch.name}`, ch.name, this.channelFilter === ch.name, () => { this.channelFilter = ch.name; })))
+          .children(Object.entries(PROJECTS).map(([repoId, label]) => chip(`ch-${repoId}`, label, this.channelFilter === repoId, () => { this.channelFilter = repoId; })))
       )
-      .when(tasks.length === 0, (el) =>
-        el.child(div().p(20).text_size(12.5).text_color(c.dim).child("No tasks matching current project / filter."))
-      )
-      .children(
-        (() => {
-          const projOf = (ch) => {
-            const s = String(ch ?? "other").toLowerCase();
-            if (s.startsWith("darkfactory")) return "darkfactory";
-            if (s.startsWith("optimization")) return "optimization";
-            if (s.startsWith("music")) return "music-restoration";
-            if (s.startsWith("autoresearch")) return "autoresearcher";
-            if (s.startsWith("bsu")) return "bsu-cabinet-skill";
-            if (s.startsWith("moml")) return "moml-course";
-            return s || "other";
-          };
-          const groups = new Map();
-          for (const t of tasks) {
-            const k = projOf(t.channel);
-            if (!groups.has(k)) groups.set(k, []);
-            groups.get(k).push(t);
-          }
-          const score = (arr) => arr.reduce((acc, t) => acc + (t.state === "claimed" ? 100 : t.state === "blocked" ? 40 : t.state === "ready" ? 10 : 1), 0);
-          const sortedGroups = [...groups.entries()].sort((a, b) => score(b[1]) - score(a[1]));
-          return sortedGroups.map(([proj, items]) => {
-            const cntClaimed = items.filter((t) => t.state === "claimed").length;
-            const cntReady = items.filter((t) => t.state === "ready").length;
-            const cntBlocked = items.filter((t) => t.state === "blocked").length;
-            const cntWaiting = items.filter((t) => t.state === "waiting").length;
-            const summary = [
-              cntClaimed ? `${cntClaimed} claimed` : null,
-              cntReady ? `${cntReady} ready` : null,
-              cntBlocked ? `${cntBlocked} blocked` : null,
-              cntWaiting ? `${cntWaiting} waiting` : null,
-            ].filter(Boolean).join(" · ") || `${items.length} cards`;
-            return v_flex()
-              .id(`board-grp-${proj}`)
-              .gap(6)
-              .mb(4)
-              .child(
-                h_flex().items_center().justify_between().px(4).pt(4)
-                  .child(div().text_size(11.5).font_weight(600).text_color(c.text).child(proj.toUpperCase()))
-                  .child(div().text_size(10.5).text_color(c.dim).child(summary))
-              )
-              .children(
-                items.slice(0, 15).map((t) => {
-                  const stColor = t.state === "ready" ? c.doneText : t.state === "blocked" ? c.danger : c.accent;
-                  const stBg = t.state === "ready" ? c.doneBg : t.state === "blocked" ? c.dangerBg : c.accentBg;
-                  return v_flex()
-                    .id(`board-task-${t.id}`)
-                    .p(11)
-                    .gap(5)
-                    .rounded(10)
-                    .bg(c.card)
-                    .border(1)
-                    .border_color(c.line)
-                    .hover((s) => s.border_color(c.dim))
-                    .child(
-                      h_flex().items_center().justify_between().gap(8)
-                        .child(
-                          h_flex().items_center().gap(7)
-                            .child(div().text_size(11.5).font_weight(600).text_color(c.accent).child(`#${t.id}`))
-                            .child(div().px(6).py(1.5).rounded(4).bg(stBg).text_size(10.5).text_color(stColor).child(t.state))
-                            .child(div().text_size(10.5).text_color(c.faint).child(t.channel))
-                        )
-                        .child(
-                          h_flex().items_center().gap(5)
-                            .child(
-                              div()
-                                .id(`inspect-board-task-${t.id}`)
-                                .px(7).py(3).rounded(6).cursor_pointer()
-                                .bg(c.raised).border(1).border_color(c.line)
-                                .text_size(10.5).text_color(c.dim)
-                                .hover((s) => s.bg(c.hover).text_color(c.text))
-                                .on_click(() => this.inspectStage(t.id, "all", t.channel))
-                                .child("Inspect ↗")
-                            )
-                            .child(
-                              div()
-                                .id(`open-task-${t.id}`)
-                                .px(7).py(3).rounded(6).cursor_pointer()
-                                .bg(c.raised).border(1).border_color(c.line)
-                                .text_size(10.5).text_color(c.soft)
-                                .hover((s) => s.bg(c.hover).text_color(c.accent))
-                                .on_click(() => this.openTaskTab(t))
-                                .child("Card ↗")
-                            )
-                        )
-                    )
-                    .child(div().text_size(12.2).text_color(c.text).child(trunc(t.title, 120)));
-                })
-              );
-          });
-        })()
-      );
+      .when(visibleRows.length === 0, (el) => el.child(div().p(20).text_size(12.5).text_color(c.dim).child(isHistory ? "No board or recorded task history." : "No active canonical project tasks.")))
+      .child(isHistory ? this.renderTaskHistory(c, visibleRows) : v_flex().gap(7).children(activeEls));
   }
 
   monoFont() {
@@ -1307,17 +2305,143 @@ export default class FactoryMap extends View {
       );
   }
 
+  snapshotFresh() {
+    if (this.error || !this.snap?.ts) return false;
+    const rawTs = this.snap.ts;
+    const ts = typeof rawTs === "number" ? rawTs : Date.parse(rawTs);
+    if (!Number.isFinite(ts)) return false;
+    const age = Date.now() - ts;
+    return age >= 0 && age <= POLL_MS * 2;
+  }
+
+  workerMachineState() {
+    const machineMatches = machines().filter((machineInfo) => machineInfo?.name === "cloud-worker");
+    const vmMatches = (this.snap?.finops?.computeVms ?? []).filter((item) => ["cloud-bb-worker", "cloud-worker"].includes(String(item?.id ?? item?.name ?? "")));
+    const machine = machineMatches.length === 1 ? machineMatches[0] : null;
+    const vm = vmMatches.length === 1 ? vmMatches[0] : null;
+    const state = String(vm?.state ?? vm?.status ?? vm?.powerState ?? vm?.power_state ?? "").toLowerCase();
+    const rawUsageTs = vm?.usageUpdatedAt ?? vm?.usage_updated_at ?? vm?.sampledAt ?? vm?.sampled_at ?? null;
+    const usageTs = typeof rawUsageTs === "number" ? rawUsageTs : Date.parse(rawUsageTs);
+    const usageAge = Number.isFinite(usageTs) ? Date.now() - usageTs : Infinity;
+    const stopped = ["stopped", "terminated", "suspended"].includes(state);
+    const machineReady = machine?.layout === "ready";
+    const consistent = Boolean(machine && vm) && (
+      (state === "running" && machineReady) ||
+      (stopped && typeof machine?.layout === "string" && !machineReady)
+    );
+    return {
+      machine,
+      vm,
+      state,
+      metered: vm?.source === "metered",
+      ready: machineReady && state === "running",
+      fresh: this.snapshotFresh() && usageAge >= 0 && usageAge <= POLL_MS * 2,
+      consistent,
+      exact: machineMatches.length === 1 && vmMatches.length === 1,
+    };
+  }
+
+  factoryIdle() {
+    if (this.snap?.boardStatus?.ok !== true) return false;
+    if (!Array.isArray(this.snap?.slots) || !Array.isArray(this.snap?.running) || !Array.isArray(this.snap?.activeTrees)) return false;
+    if (this.snap.slots.length || this.snap.running.length) return false;
+    return !this.snap.activeTrees.some((tree) => ["running", "working", "active", "in_progress", "rework"].includes(String(tree?.status ?? "").toLowerCase()));
+  }
+
+  workerVmIdle() {
+    const vm = this.workerMachineState().vm;
+    if (!vm) return false;
+    let observedZero = false;
+    const fields = [
+      ["activeTasks", "active_tasks", "activeTaskCount", "active_task_count"],
+      ["activeSlots", "active_slots", "activeSlotCount", "active_slot_count"],
+      ["claimedTasks", "claimed_tasks", "claimedTaskCount", "claimed_task_count"],
+    ];
+    for (const aliases of fields) {
+      for (const field of aliases.filter((name) => vm[name] != null)) {
+        const value = vm[field];
+        if (Array.isArray(value)) return false;
+        if (!Number.isInteger(value) || value < 0) return false;
+        if (value > 0) return false;
+        observedZero = true;
+      }
+    }
+    return observedZero;
+  }
+
+  canWakeWorker() {
+    const state = this.workerMachineState();
+    return state.exact && state.consistent && state.fresh && state.metered && ["stopped", "terminated", "suspended"].includes(state.state);
+  }
+
+  canSleepWorker() {
+    const state = this.workerMachineState();
+    return state.exact && state.consistent && state.fresh && state.metered && state.ready && state.state === "running" && this.workerVmIdle() && this.factoryIdle();
+  }
+
   wakeWorker(cx) {
     if (this.wakingWorker) return;
+    if (!this.canWakeWorker()) {
+      this.machineActionStatus = "wake unavailable: worker VM state is not a fresh stopped/terminated/suspended metered state";
+      cx?.notify?.();
+      return;
+    }
     this.wakingWorker = true;
-    cx.notify();
-    cx.spawn(async (cx2) => {
+    this.machineActionStatus = "wake requested";
+    cx?.notify?.();
+    cx?.spawn?.(async (cx2) => {
       try {
-        await exec("__DF_WORKER_HOME__/.local/bin/df-wake-worker", [], { on: "cloud-brain", timeout: 12000 });
-      } catch {}
-      await cx2.sleep(30000);
+        const result = await exec("__DF_WORKER_HOME__/.local/bin/df-wake-worker", [], { on: "cloud-brain", timeout: 12000 });
+        const code = execResultCode(result);
+        this.machineActionStatus = code === 0 ? "wake command accepted" : `wake failed with status ${code ?? "unknown"}`;
+      } catch (error) {
+        this.machineActionStatus = `wake failed: ${safeLogText(error?.message ?? error, 160)}`;
+      }
+      await cx2.sleep?.(30000);
       this.wakingWorker = false;
-      cx2.notify();
+      cx2.notify?.();
+    });
+  }
+
+  requestSleepWorker(cx) {
+    if (!this.canSleepWorker()) {
+      this.machineActionStatus = "sleep unavailable: worker is not verified running, ready and idle from a fresh snapshot";
+      cx?.notify?.();
+      return;
+    }
+    this.sleepConfirm = true;
+    this.machineActionStatus = "confirm worker VM stop";
+    cx?.notify?.();
+  }
+
+  cancelSleepWorker(cx) {
+    this.sleepConfirm = false;
+    this.machineActionStatus = "worker stop cancelled";
+    cx?.notify?.();
+  }
+
+  confirmSleepWorker(cx) {
+    if (this.sleepingWorker) return;
+    if (!this.sleepConfirm || !this.canSleepWorker()) {
+      this.sleepConfirm = false;
+      this.machineActionStatus = "sleep rejected: worker state changed or snapshot is stale";
+      cx?.notify?.();
+      return;
+    }
+    this.sleepingWorker = true;
+    this.sleepConfirm = false;
+    this.machineActionStatus = "graceful worker stop requested";
+    cx?.notify?.();
+    cx?.spawn?.(async (cx2) => {
+      try {
+        const result = await exec("systemctl", ["--no-ask-password", "--no-block", "poweroff"], { on: "cloud-worker", timeout: 12000 });
+        const code = execResultCode(result);
+        this.machineActionStatus = code === 0 ? "graceful worker stop accepted" : `worker stop failed with status ${code ?? "unknown"}`;
+      } catch (error) {
+        this.machineActionStatus = `worker stop failed: ${safeLogText(error?.message ?? error, 160)}`;
+      }
+      this.sleepingWorker = false;
+      cx2.notify?.();
     });
   }
 
@@ -1951,353 +3075,6 @@ export default class FactoryMap extends View {
       .child(summaryCard);
   }
 
-  renderTasksTelemetryView(c, u, mono, { hub }) {
-    const tt = hub?.taskTelemetry ?? {};
-    const rawProjects = Array.isArray(tt.projects) ? tt.projects : [];
-    const rawTasks = Array.isArray(tt.tasks) ? tt.tasks : [];
-    const prefix = this.effectiveProjectPrefix();
-
-    const PORTFOLIO_PROJECTS = new Set(["darkfactory", "optimization", "music-restoration", "autoresearcher", "bsu-cabinet-skill", "moml-course"]);
-    const normProj = (ch) => {
-      const s = String(ch ?? "").toLowerCase();
-      if (s.startsWith("darkfactory")) return "darkfactory";
-      if (s.startsWith("optimization")) return "optimization";
-      if (s.startsWith("music")) return "music-restoration";
-      if (s.startsWith("autoresearch")) return "autoresearcher";
-      if (s.startsWith("bsu") || s.startsWith("bgu")) return "bsu-cabinet-skill";
-      if (s.startsWith("moml")) return "moml-course";
-      return null;
-    };
-    const prettyProj = (id) => ({
-      "darkfactory": "Darkfactory",
-      "optimization": "Optimization",
-      "music-restoration": "Music Restoration",
-      "autoresearcher": "Autoresearcher",
-      "bsu-cabinet-skill": "BSU Cabinet",
-      "moml-course": "MOML Course",
-    }[id] || id);
-
-    // Build fallback title map from live Board snapshot as well
-    const boardTitles = new Map();
-    const boardByProj = new Map();
-    for (const t of this.allTasks()) {
-      if (t.id && t.title) boardTitles.set(String(t.id), String(t.title));
-      const k = normProj(t.channel);
-      if (!k || !PORTFOLIO_PROJECTS.has(k)) continue;
-      const cur = boardByProj.get(k) ?? { ready: 0, claimed: 0, blocked: 0, waiting: 0, total: 0 };
-      cur.total += 1;
-      if (t.state === "ready") cur.ready += 1;
-      else if (t.state === "claimed") cur.claimed += 1;
-      else if (t.state === "blocked") cur.blocked += 1;
-      else if (t.state === "waiting") cur.waiting += 1;
-      boardByProj.set(k, cur);
-    }
-
-    const projMap = new Map();
-    for (const p of rawProjects) {
-      projMap.set(p.repoId, { ...p, queue: boardByProj.get(p.repoId) ?? { ready: 0, claimed: 0, blocked: 0, waiting: 0, total: 0 } });
-    }
-    for (const [k, q] of boardByProj.entries()) {
-      if (!projMap.has(k)) {
-        projMap.set(k, {
-          repoId: k, runs: 0, done: 0, firstPass: 0, hold: 0, firstPassRate: null,
-          totalMs: 0, l1Ms: 0, l2Ms: 0, tokensIn: 0, tokensOut: 0, tokensCached: 0,
-          queue: q,
-        });
-      }
-    }
-    let projects = [...projMap.values()].sort((a, b) => (b.runs - a.runs) || (b.queue.total - a.queue.total));
-    if (prefix) projects = projects.filter((p) => p.repoId === prefix || p.repoId.includes(prefix));
-
-    const scopedRaw = prefix
-      ? rawTasks.filter((t) => String(t.repoId ?? "").toLowerCase().includes(prefix))
-      : rawTasks;
-
-    // Group multiple attempts (ep1, ep2, ...) into ONE card per taskId
-    const byTask = new Map();
-    for (const a of scopedRaw) {
-      const tid = String(a.taskId ?? "");
-      if (!tid) continue;
-      if (!byTask.has(tid)) {
-        byTask.set(tid, {
-          taskId: tid,
-          repoId: a.repoId || "darkfactory",
-          title: a.title || boardTitles.get(tid) || null,
-          attempts: [],
-        });
-      }
-      const g = byTask.get(tid);
-      if (!g.title && a.title) g.title = a.title;
-      g.attempts.push(a);
-    }
-
-    const groupedTasks = [...byTask.values()].map((g) => {
-      // attempts are already newest-first from telemetry
-      const latest = g.attempts[0];
-      const totalMs = g.attempts.reduce((s, a) => s + (Number(a.totalMs) || 0), 0);
-      const l1Ms = g.attempts.reduce((s, a) => s + (Number(a.l1Ms) || 0), 0);
-      const l2Ms = g.attempts.reduce((s, a) => s + (Number(a.l2Ms) || 0), 0);
-      const tokensIn = g.attempts.reduce((s, a) => s + (Number(a.tokensIn) || 0), 0);
-      const tokensOut = g.attempts.reduce((s, a) => s + (Number(a.tokensOut) || 0), 0);
-      const tokensCached = g.attempts.reduce((s, a) => s + (Number(a.tokensCached) || 0), 0);
-      return {
-        ...g,
-        latest,
-        outcome: latest.outcome,
-        rework: latest.rework ?? 0,
-        reason: latest.reason,
-        totalMs,
-        l1Ms,
-        l2Ms,
-        codeMs: Math.max(0, totalMs - l1Ms - l2Ms),
-        tokensIn,
-        tokensOut,
-        tokensCached,
-        tokensTotal: tokensIn + tokensOut,
-      };
-    });
-
-    const fmtCompactMs = (ms) => {
-      if (!Number.isFinite(ms) || ms <= 0) return "—";
-      const s = Math.round(ms / 1000);
-      if (s < 60) return `${s}s`;
-      const m = Math.floor(s / 60);
-      if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`;
-      const h = (ms / 3600000);
-      return h >= 10 ? `${Math.round(h)}h` : `${h.toFixed(1)}h`;
-    };
-    const fmtTok = (n) => {
-      if (!Number.isFinite(n) || n <= 0) return "—";
-      if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
-      if (n >= 1000) return `${Math.round(n / 1000)}k`;
-      return String(Math.round(n));
-    };
-    const humanModel = (m) => {
-      const s = String(m ?? "").toLowerCase();
-      if (!s) return "—";
-      if (s.includes("fusion")) return "Devin Fusion";
-      if (s.includes("neon")) return "Gemini 4 Neon";
-      if (s.includes("opus")) return "Claude Opus 5.5";
-      if (s.includes("sonnet")) return "Claude Sonnet";
-      if (s.includes("gpt-5.4") || s.includes("astra")) return "GPT Astra";
-      if (s.includes("deepseek")) return "DeepSeek";
-      return trunc(m, 18);
-    };
-    const humanReason = (r) => {
-      const s = String(r ?? "");
-      if (!s) return null;
-      if (s.includes("review_verdict_subject_mismatch")) return "L2 critic omitted subject_digest in JSON";
-      if (s.includes("review_verdict_missing")) return "L2 critic broke JSON format";
-      if (s.includes("review_panel_incomplete")) return "L2 panel incomplete";
-      if (s.includes("scope_fence")) return "Scope fence violation";
-      return s.replace(/^review_error:/, "").replace(/_/g, " ");
-    };
-
-    const metricTile = (label, heroVal, subVal, heroColor = u.hero) =>
-      v_flex()
-        .flex_1()
-        .min_w(0)
-        .p(9)
-        .gap(3)
-        .rounded(8)
-        .bg(u.tileBg)
-        .child(div().text_size(9.8).text_color(c.dim).truncate().child(label))
-        .child(div().text_size(14).font_weight(600).text_color(heroColor).truncate().child(heroVal))
-        .child(div().text_size(9.5).text_color(c.faint).truncate().child(subVal));
-
-    const projectCards = projects.map((p) => {
-      const q = p.queue ?? {};
-      const qBits = [
-        q.claimed ? `${q.claimed} active` : null,
-        q.ready ? `${q.ready} ready` : null,
-        q.blocked ? `${q.blocked} blocked` : null,
-        q.waiting ? `${q.waiting} waiting` : null,
-      ].filter(Boolean).join(" · ") || "idle";
-      const r1Text = p.firstPassRate != null ? `${Math.round(p.firstPassRate * 100)}% 1st try` : "no runs";
-      const holdSub = p.hold > 0 ? `${r1Text} · ${p.hold} hold` : r1Text;
-      const timeSub = p.runs > 0 ? `L1 ${fmtCompactMs(p.l1Ms)} · L2 ${fmtCompactMs(p.l2Ms)}` : "—";
-      const tokSub = p.tokensOut > 0 ? `${fmtTok(p.tokensOut)} out` : "—";
-
-      return v_flex()
-        .id(`tel-proj-${p.repoId}`)
-        .p(12).gap(10).rounded(12)
-        .bg(u.cardBg).border(1).border_color(u.border)
-        .child(
-          h_flex().items_center().justify_between().gap(8)
-            .child(div().flex_1().min_w(0).text_size(13).font_weight(600).text_color(u.hero).truncate().child(prettyProj(p.repoId)))
-            .child(div().text_size(10.2).text_color(q.claimed ? c.accent : c.dim).whitespace_nowrap().child(qBits))
-        )
-        .child(
-          h_flex().gap(6).w_full()
-            .child(metricTile("Completed", p.runs > 0 ? `${p.done}/${p.runs}` : "0", holdSub, p.runs > 0 ? u.hero : c.dim))
-            .child(metricTile("Total time", fmtCompactMs(p.totalMs), timeSub))
-            .child(metricTile("Tokens", fmtTok(p.tokensIn + p.tokensOut), tokSub))
-        );
-    });
-
-    const showProjTag = !prefix && projects.length > 1;
-    const taskCards = groupedTasks.slice(0, 30).map((t) => {
-      const ok = t.outcome === "done";
-      const hold = t.outcome === "hold" || t.outcome === "blocked" || t.outcome === "fail";
-      const dotCol = ok ? c.doneText : hold ? c.danger : c.accent;
-      const expanded = this.expandedTaskId === t.taskId;
-      const titleText = t.title || `Task #${t.taskId}`;
-      const multi = t.attempts.length > 1;
-      const reasonText = hold ? humanReason(t.reason) : null;
-
-      const metaPair = (lbl, val) =>
-        h_flex().items_center().gap(3)
-          .child(div().text_size(9.8).text_color(c.faint).child(lbl))
-          .child(div().text_size(10.2).text_color(c.soft).child(val));
-
-      return v_flex()
-        .id(`tel-task-${t.taskId}`)
-        .rounded(10)
-        .bg(u.cardBg)
-        .border(1)
-        .border_color(expanded ? c.accent : hold ? c.danger : u.border)
-        .hover((s) => s.border_color(expanded ? c.accent : c.dim))
-        .child(
-          v_flex()
-            .id(`tel-task-hdr-${t.taskId}`)
-            .p(10).gap(6).cursor_pointer()
-            .on_click((_e, cx) => {
-              this.expandedTaskId = expanded ? null : t.taskId;
-              cx.notify();
-            })
-            .child(
-              h_flex().items_center().justify_between().gap(8)
-                .child(
-                  h_flex().flex_1().min_w(0).items_center().gap(7)
-                    .child(div().size(7).rounded(4).bg(dotCol))
-                    .child(div().flex_1().min_w(0).text_size(11.8).font_weight(500).text_color(u.hero).truncate().child(titleText))
-                )
-                .child(
-                  h_flex().items_center().gap(5).whitespace_nowrap()
-                    .when(multi, (el) =>
-                      el.child(div().px(5).py(1).rounded(4).bg(u.tileBg).text_size(9.5).text_color(c.dim).child(`${t.attempts.length}×`))
-                    )
-                    .child(
-                      hold
-                        ? div().px(5).py(1).rounded(4).bg(c.dangerBg).text_size(9.5).font_weight(600).text_color(c.danger).child("hold")
-                        : div().text_size(10.8).font_weight(500).text_color(c.soft).child(fmtCompactMs(t.totalMs))
-                    )
-                )
-            )
-            .child(
-              h_flex().items_center().justify_between().gap(8)
-                .child(
-                  h_flex().items_center().gap(6).min_w(0)
-                    .child(div().text_size(10).text_color(c.faint).child(`#${t.taskId}`))
-                    .when(showProjTag, (el) => el.child(div().text_size(9.8).text_color(c.dim).truncate().child(prettyProj(t.repoId))))
-                )
-                .child(
-                  h_flex().items_center().gap(9).whitespace_nowrap()
-                    .when(t.l1Ms > 0, (el) => el.child(metaPair("L1", fmtCompactMs(t.l1Ms))))
-                    .when(t.l2Ms > 0, (el) => el.child(metaPair("L2", fmtCompactMs(t.l2Ms))))
-                    .when(t.tokensTotal > 0, (el) => el.child(metaPair("tok", fmtTok(t.tokensTotal))))
-                )
-            )
-            .when(Boolean(reasonText) && !expanded, (el) =>
-              el.child(div().text_size(10).text_color(c.danger).truncate().child(reasonText))
-            )
-        )
-        .when(expanded, (el) =>
-          el.child(
-            v_flex()
-              .mx(8).mb(8).p(10).gap(8).rounded(8)
-              .bg(u.tileBg)
-              .child(div().text_size(11).text_color(c.soft).child(titleText))
-              .child(
-                h_flex().gap(6).w_full()
-                  .child(
-                    v_flex().flex_1().min_w(0).gap(2)
-                      .child(div().text_size(9.2).text_color(c.faint).child("Code"))
-                      .child(div().text_size(11).font_weight(600).text_color(u.hero).child(fmtCompactMs(t.codeMs)))
-                  )
-                  .child(
-                    v_flex().flex_1().min_w(0).gap(2)
-                      .child(div().text_size(9.2).text_color(c.faint).child("Tests (L1)"))
-                      .child(div().text_size(11).font_weight(600).text_color(t.latest.l1Status === "ok" ? c.doneText : c.soft).child(fmtCompactMs(t.l1Ms)))
-                  )
-                  .child(
-                    v_flex().flex_1().min_w(0).gap(2)
-                      .child(div().text_size(9.2).text_color(c.faint).child("Review (L2)"))
-                      .child(div().text_size(11).font_weight(600).text_color(t.latest.l2Status === "ok" ? c.doneText : hold ? c.danger : c.soft).child(fmtCompactMs(t.l2Ms)))
-                  )
-              )
-              .child(
-                h_flex().items_center().justify_between().gap(8)
-                  .child(div().text_size(9.8).text_color(c.dim).truncate().child(`${humanModel(t.latest.workerModel)} · ${humanModel(t.latest.criticModel)}`))
-                  .when(t.tokensTotal > 0, (el2) =>
-                    el2.child(div().text_size(9.8).text_color(c.faint).whitespace_nowrap().child(`${fmtTok(t.tokensIn)} in · ${fmtTok(t.tokensOut)} out`))
-                  )
-              )
-              .when(multi || Boolean(reasonText), (el2) =>
-                el2.child(
-                  v_flex().gap(4).pt(4).border_t(1).border_color(u.border)
-                    .children(
-                      t.attempts.map((a, idx) => {
-                        const aOk = a.outcome === "done";
-                        const aRsn = humanReason(a.reason);
-                        return h_flex().items_center().justify_between().gap(6)
-                          .child(
-                            div().flex_1().min_w(0).text_size(9.8)
-                              .text_color(aOk ? c.doneText : c.danger).truncate()
-                              .child(`Attempt ${a.epoch ?? (t.attempts.length - idx)}${aRsn ? ` · ${aRsn}` : aOk ? " · passed" : ` · ${a.outcome}`}`)
-                          )
-                          .child(div().text_size(9.5).text_color(c.faint).whitespace_nowrap().child(fmtCompactMs(a.totalMs)));
-                      })
-                    )
-                )
-              )
-              .child(
-                h_flex().items_center().justify_end().gap(6).pt(2)
-                  .child(
-                    div()
-                      .id(`tel-open-card-${t.taskId}`)
-                      .px(8).py(3).rounded(6).cursor_pointer()
-                      .bg(u.cardBg).border(1).border_color(u.border)
-                      .text_size(10).text_color(c.dim)
-                      .hover((s) => s.text_color(c.text).border_color(c.dim))
-                      .on_click(() => this.openTaskTab({ id: t.taskId, channel: t.repoId, title: titleText, state: t.outcome }))
-                      .child("Card")
-                  )
-                  .child(
-                    div()
-                      .id(`tel-open-log-${t.taskId}`)
-                      .px(8).py(3).rounded(6).cursor_pointer()
-                      .bg(u.cardBg).border(1).border_color(u.border)
-                      .text_size(10).text_color(c.soft)
-                      .hover((s) => s.text_color(c.accent).border_color(c.accent))
-                      .on_click(() => this.inspectStage(t.taskId, hold && t.latest.l2Status === "fail" ? "l2" : "all", t.repoId))
-                      .child("Raw log ↗")
-                  )
-              )
-          )
-        );
-    });
-
-    return v_flex().gap(14)
-      .child(
-        v_flex().gap(8)
-          .child(
-            h_flex().items_center().justify_between().px(2)
-              .child(div().text_size(13).font_weight(600).text_color(u.title).child(projects.length === 1 ? "Project" : "Projects"))
-              .when(Boolean(tt.stale), (el) => el.child(div().text_size(9.8).text_color(c.faint).child("cached")))
-          )
-          .children(projectCards.length ? projectCards : [div().text_size(11.5).text_color(c.dim).child("No project telemetry yet.")])
-      )
-      .child(
-        v_flex().gap(7)
-          .child(
-            h_flex().items_center().justify_between().px(2)
-              .child(div().text_size(13).font_weight(600).text_color(u.title).child("Tasks"))
-              .child(div().text_size(10).text_color(c.faint).child(String(groupedTasks.length)))
-          )
-          .children(taskCards.length ? taskCards : [div().text_size(11.5).text_color(c.dim).child("No recorded tasks yet.")])
-      );
-  }
   renderFleetView(c) {
     const hub = shared("df.telemetry");
     const providers = hub?.quotas?.providers ?? [];
@@ -2351,7 +3128,6 @@ export default class FactoryMap extends View {
         h_flex().p(2).gap(2).rounded(8).bg(u.cardBg).border(1).border_color(u.border)
           .child(viewPill("overview", "Overview"))
           .child(viewPill("trends", "Trends"))
-          .child(viewPill("tasks", "Tasks"))
       )
       .when(this.usageView === "overview", (el) => {
         const projVal = Number(this.snap?.finops?.spendDynamics?.projectedMonthEur ?? monthProj);
@@ -2375,23 +3151,6 @@ export default class FactoryMap extends View {
         .overflow_y_scroll()
         .child(modeBar)
         .child(this.renderTrendsView(c, u, mono, { providers, hub, todayActual, monthActual, effMonthCap, monthProj }));
-    }
-
-    if (this.usageView === "tasks") {
-      return v_flex()
-        .id("fleet-scroll")
-        .font_family(mono)
-        .flex_1()
-        .min_h(0)
-        .w_full()
-        .px(14)
-        .pt(12)
-        .pb(36)
-        .gap(14)
-        .bg(c.bg)
-        .overflow_y_scroll()
-        .child(modeBar)
-        .child(this.renderTasksTelemetryView(c, u, mono, { hub }));
     }
 
     const dayPct = (todayActual / DAY_LIMIT_EUR) * 100;
@@ -2572,7 +3331,7 @@ export default class FactoryMap extends View {
         })())
       )
       .child(
-        section("Cloud", (() => {
+        section("FinOps", (() => {
           const fmtHrs = (mins) => {
             const m = Number(mins) || 0;
             return m < 60 ? `${Math.round(m)}m` : `${(m / 60).toFixed(1)}h`;
@@ -2718,12 +3477,21 @@ export default class FactoryMap extends View {
         section("Machines", hosts.length ? hosts.map((h) => {
           const nice = cleanHostName(h.host);
           const m = mList.find((x) => x.name === nice || x.name === h.host);
-          const isOnline = h.live || m?.layout === "ready";
-          const isSleepingWorker = !h.live && nice === "cloud-worker";
-          const statusTxt = h.live
-            ? ""
-            : isSleepingWorker
-              ? (this.wakingWorker ? "waking…" : "sleeping")
+          const workerState = nice === "cloud-worker" ? this.workerMachineState() : null;
+          const canWake = nice === "cloud-worker" && this.canWakeWorker();
+          const canSleep = nice === "cloud-worker" && this.canSleepWorker();
+          const isOnline = h.live === true || m?.layout === "ready";
+          const isWorker = nice === "cloud-worker";
+          const statusTxt = isWorker
+            ? this.wakingWorker
+              ? "waking…"
+              : this.sleepingWorker
+                ? "stopping…"
+                : workerState?.fresh
+                  ? workerState.state || "unknown"
+                  : "stale/unknown"
+            : h.live === true
+              ? ""
               : "standby";
           const subParts = [];
           if (h.uptimeText) subParts.push(`up ${h.uptimeText}`);
@@ -2755,15 +3523,15 @@ export default class FactoryMap extends View {
                   h_flex().items_center().justify_between().gap(8)
                     .child(
                       h_flex().items_center().gap(6).min_w(0)
-                        .child(div().size(6.5).rounded(4).flex_none().bg(isOnline ? c.doneText : this.wakingWorker && isSleepingWorker ? c.accent : c.faint))
+                        .child(div().size(6.5).rounded(4).flex_none().bg(isOnline ? c.doneText : (this.wakingWorker || this.sleepingWorker) && isWorker ? c.accent : c.faint))
                         .child(div().text_size(12).font_weight(500).text_color(u.title).child(nice))
                     )
                     .child(
                       h_flex().items_center().gap(8).flex_none()
                         .when(Boolean(statusTxt), (el) =>
-                          el.child(div().text_size(10.5).text_color(this.wakingWorker && isSleepingWorker ? c.accent : c.faint).child(statusTxt))
+                          el.child(div().text_size(10.5).text_color((this.wakingWorker || this.sleepingWorker) && isWorker ? c.accent : c.faint).child(statusTxt))
                         )
-                        .when(isSleepingWorker && !this.wakingWorker, (el) =>
+                        .when(canWake && !this.wakingWorker, (el) =>
                           el.child(
                             div()
                               .id("wake-cloud-worker")
@@ -2780,10 +3548,37 @@ export default class FactoryMap extends View {
                               .child("Wake")
                           )
                         )
+                        .when(canSleep && !this.sleepingWorker && !this.sleepConfirm, (el) =>
+                          el.child(
+                            div()
+                              .id("sleep-cloud-worker")
+                              .px(8)
+                              .py(2)
+                              .rounded(6)
+                              .bg(u.tileBg)
+                              .border(1)
+                              .border_color(u.border)
+                              .text_size(10.5)
+                              .text_color(c.accent)
+                              .hover((s) => s.bg(c.hover).border_color(c.accent))
+                              .on_click((_e, cx) => this.requestSleepWorker(cx))
+                              .child("Sleep")
+                          )
+                        )
+                        .when(isWorker && this.sleepConfirm, (el) =>
+                          el.child(
+                            h_flex().gap(4)
+                              .child(div().id("confirm-sleep-cloud-worker").px(8).py(2).rounded(6).bg(c.dangerBg).border(1).border_color(c.danger).text_size(10.5).text_color(c.danger).on_click((_e, cx) => this.confirmSleepWorker(cx)).child("Confirm stop VM"))
+                              .child(div().id("cancel-sleep-cloud-worker").px(8).py(2).rounded(6).bg(u.tileBg).border(1).border_color(u.border).text_size(10.5).text_color(c.dim).on_click((_e, cx) => this.cancelSleepWorker(cx)).child("Cancel"))
+                          )
+                        )
                     )
                 )
                 .when(Boolean(subLine), (el) =>
                   el.child(div().text_size(10).font_family(mono).text_color(c.faint).truncate().child(subLine))
+                )
+                .when(isWorker && Boolean(this.machineActionStatus), (el) =>
+                  el.child(div().text_size(10).font_family(mono).text_color(c.dim).truncate().child(this.machineActionStatus))
                 )
             )
             .when(h.cpuPct != null, (el) =>
@@ -2835,7 +3630,7 @@ export default class FactoryMap extends View {
     const sp = this.activeSpace();
     const running = (this.snap?.running ?? []).length;
     const queued = this.scopedTasks().filter((t) => t.state === "ready").length;
-    const pulseMode = this.tab === "map" && !this.expanded && (this.size?.width ?? 430) < 640;
+    const pulseMode = this.tab === "map" && !this.expanded && !this.forceFullMap && (this.size?.width ?? 430) < 640;
 
     const seg = (id, label) => {
       const on = this.tab === id;
@@ -2851,7 +3646,11 @@ export default class FactoryMap extends View {
         .border(1)
         .border_color(on ? c.line : c.surface)
         .hover((s) => s.text_color(c.text))
-        .on_click((_e, cx) => { this.tab = id; cx.notify(); })
+        .on_click((_e, cx) => {
+          this.tab = id;
+          if (id === "map") this.scheduleEvidence(cx);
+          cx.notify();
+        })
         .child(label);
     };
 
