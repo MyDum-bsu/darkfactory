@@ -4,6 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import agyStream from './agy-stream.cjs';
+import { agyStreamFixture } from './review-test-fixture.mjs';
+import * as reviewPolicy from './review-policy.mjs';
+import { assertCrossFamily, executorFamily, isolatedPiReviewRunner, l2CriticSpec } from './review-runner.mjs';
+import { assertTriadIndependent } from './worker-selector.mjs';
+import { operatorReviewSetup } from './review-setup.mjs';
 import {
   applySeverityGating,
   buildReviewInstruction,
@@ -24,6 +30,92 @@ import {
 const root = fileURLToPath(new URL('..', import.meta.url));
 const SHA = 'a'.repeat(40);
 const f = (severity, extra = {}) => ({ file: 'a.js', line: 3, expected: 'e', actual: 'x', severity, ...extra });
+
+const agyModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
+  'claude-sonnet-5.5', 'claude-opus-5.5'];
+const agyPins = agyModels.flatMap(model => ['medium', 'high'].map(reasoningLevel => ({
+  provider: model.startsWith('claude') ? 'agy' : 'google', model, reasoningLevel,
+})));
+
+test('subscription critics: exact allowlist and model family aliases', () => {
+  assert.equal(typeof reviewPolicy.isAgyReview, 'function');
+  assert.deepEqual(new Set(reviewPolicy.APPROVED_AGY_CRITICS.map(x => JSON.stringify([x.provider, x.model, x.reasoningLevel]))),
+    new Set(agyPins.map(x => JSON.stringify([x.provider, x.model, x.reasoningLevel]))));
+  for (const pin of agyPins) {
+    assert.ok(reviewPolicy.isAgyReview(pin));
+    const family = pin.provider === 'agy' ? 'anthropic' : 'google';
+    for (const model of [pin.model, pin.model.replace('.', '-'), `${pin.model.replace('.', '-')}-${pin.reasoningLevel}`]) {
+      assert.equal(executorFamily({ ...pin, model }), family, model);
+    }
+    for (const bad of [{ ...pin, reasoningLevel: 'low' }, { ...pin, model: `${pin.model}x` },
+      { ...pin, provider: pin.provider === 'agy' ? 'anthropic' : 'agy' }, null, undefined]) {
+      assert.equal(reviewPolicy.isAgyReview(bad), false);
+    }
+  }
+});
+
+test('subscription critics: every Agy pin attests only its own stream init', () => {
+  const cwd = '/candidate';
+  const streams = agyPins.map(pin => agyStreamFixture({ verdict: 'PASS' }, { cwd,
+    model: pin.model === 'gemini-4-neon' && pin.reasoningLevel === 'medium' ? pin.model
+      : `${pin.model.replace('.', '-')}-${pin.reasoningLevel}` }));
+  for (const [i, pin] of agyPins.entries()) {
+    const options = { provider: pin.provider, model: pin.model, effort: pin.reasoningLevel };
+    for (const [j, stream] of streams.entries()) {
+      const parse = () => agyStream.parseAgyStream(stream, cwd, options);
+      if (j === i) assert.deepEqual(parse().actual, pin);
+      else assert.throws(parse, { reason: 'agy_init_unattested' }, `${i}/${j}`);
+    }
+    assert.throws(() => agyStream.parseAgyStream(streams[i], cwd, { ...options, effort: 'max' }));
+  }
+});
+
+test('subscription critics: pinned Agy reviews cannot enter Pi, even through a harness alias', async () => {
+  const run = isolatedPiReviewRunner({ journal: tmpdir(), sandbox: assert.fail });
+  for (const pin of agyPins) for (const review of [pin, {
+    ...pin, provider: 'pi', model: `${pin.provider}/${pin.model}`,
+  }]) {
+    await assert.rejects(run({ executor: 'acp-devin/swe-2-1' }, { review }), { reason: 'review_profile_not_approved' });
+  }
+});
+
+test('subscription critics: four known families, both Fusion roles excluded', async () => {
+  const fusion = 'acp-devin/fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
+  const swe = 'acp-devin/swe-2-1';
+  const claude = { provider: 'agy', model: 'claude-sonnet-5.5', reasoningLevel: 'medium' };
+  const google = reviewPolicy.NEON_CRITIC;
+  for (const [pin, family] of [[claude, 'anthropic'], [google, 'google'],
+    [{ provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' }, 'glm'],
+    [{ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high' }, 'deepseek']]) {
+    assert.deepEqual(l2CriticSpec(pin), pin);
+    assert.equal(assertCrossFamily(swe, pin).critic, family);
+    const arbiter = family === 'google' ? OPUS_ARBITER : google;
+    assert.equal(assertTriadIndependent({ executor: fusion, critic: pin, arbiter }).critic, family);
+    for (const conflict of [pin, SOL_ARBITER, swe]) {
+      assert.throws(() => assertTriadIndependent({ executor: fusion, critic: pin, arbiter: conflict }));
+    }
+    assert.throws(() => assertCrossFamily(pin, pin), { reason: 'review_same_family' });
+  }
+  for (const [bb, arbiter] of [[fusion, google], [swe, SOL_ARBITER]]) {
+    const setup = await operatorReviewSetup({ route: { checkProfile: 'unit' }, bb, arbiter,
+      profiles: { unit: { review: claude } }, reviewSkillFiles: { logika: fileURLToPath(import.meta.url) } });
+    assert.equal(setup.critic.model, claude.model);
+    assert.deepEqual(setup.arbiter, arbiter);
+  }
+});
+
+test('subscription critics: both Pi verdict templates carry the exact digest at the root', () => {
+  const binding = { task_id: '3', candidate_sha: SHA, subject_digest: 'd'.repeat(64) };
+  for (const round of [1, 2]) {
+    const instruction = buildReviewInstruction({ binding, round, prompt: 'SPEC' });
+    const template = instruction.match(/```json\n([^\n]+)\n```/u);
+    assert.ok(template, 'the critic needs one parseable JSON verdict example');
+    const verdict = JSON.parse(template[1]);
+    assert.equal(verdict.subject_digest, binding.subject_digest);
+    assert.ok(Array.isArray(verdict.checked_invariants));
+    assert.doesNotMatch(instruction, /or a final line REVIEW_OK/);
+  }
+});
 
 test('severity: normalize and partition', () => {
   assert.equal(normalizeSeverity('P0'), 'P0');

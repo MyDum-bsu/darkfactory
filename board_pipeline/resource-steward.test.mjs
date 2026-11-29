@@ -21,6 +21,49 @@ const GiB = 1024n ** 3n;
 const bytesGiB = n => n * GiB;
 const DAY_MS = 86_400_000;
 
+const quotaSnapshot = (gemini, claude) => ({ quotas: { providers: [
+  { id: 'other', windows: [{ label: 'Gemini 7d', remPct: 100 }] },
+  { id: 'antigravity', status: 'ok', windows: [{ label: 'Gemini 5h', remPct: 99 },
+    { label: 'Claude/GPT 7d', remPct: claude }, { label: 'Gemini 7d', remPct: gemini }] },
+] } });
+
+test('subscription quota guard: inclusive Gemini floor, strict Claude reserve, no fabricated readings', () => {
+  assert.equal(typeof steward.evaluateQuotaGuard, 'function');
+  for (const gemini of [0, 5, 7, 7.1, 100]) for (const claude of [0, 10, 10.1, 100]) {
+    const snap = quotaSnapshot(gemini, claude);
+    const before = structuredClone(snap);
+    const result = steward.evaluateQuotaGuard(snap);
+    if (gemini <= 7) assert.deepEqual(result, { status: 'switch_critic', reason: 'quota_guard_gemini_7d_low',
+      recommendedCritic: claude > 10 ? { provider: 'agy', model: 'claude-sonnet-5.5', reasoningLevel: 'medium' } :
+        { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' },
+      gemini7dRemPct: gemini, claude7dRemPct: claude });
+    else assert.ok(!result.recommendedCritic);
+    assert.deepEqual(snap, before);
+  }
+  assert.ok(!steward.evaluateQuotaGuard(quotaSnapshot(7, 5), { gemini7dFloorPct: 6 }).recommendedCritic);
+  for (const snap of [undefined, null, {}, quotaSnapshot(null, 55), quotaSnapshot(1, '15'),
+    quotaSnapshot(-1, 85), quotaSnapshot(1, 101), { ...quotaSnapshot(1, 55), stale: true }]) {
+    assert.ok(!steward.evaluateQuotaGuard(snap).recommendedCritic);
+  }
+});
+
+test('subscription quota guard: steward reads fresh cache only and never rewrites it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'quota-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const telemetryPath = join(dir, 'telemetry.json');
+  const now = Date.now();
+  const tick = () => runSteward({ telemetryPath, now, dryRun: true,
+    statfsImpl: async () => 100n * GiB, memInfoImpl: async () => 10n * GiB });
+  assert.ok(!(await tick()).quotaGuard?.recommendedCritic);
+  const text = JSON.stringify({ ...quotaSnapshot(5, 60), ts: now });
+  await writeFile(telemetryPath, text);
+  await utimes(telemetryPath, now / 1000, now / 1000);
+  assert.equal((await tick()).quotaGuard?.recommendedCritic?.model, 'claude-sonnet-5.5');
+  assert.equal(await readFile(telemetryPath, 'utf8'), text);
+  await utimes(telemetryPath, (now - DAY_MS) / 1000, (now - DAY_MS) / 1000);
+  assert.ok(!(await tick()).quotaGuard.recommendedCritic);
+});
+
 const sandbox = async label => mkdtemp(join(tmpdir(), `rsteward-${label}-`));
 const pathWithBuildBudget = async fallback => {
   let lastError;
