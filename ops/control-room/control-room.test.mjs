@@ -1818,6 +1818,25 @@ function loadWebApp(source, hookNames = ['renderProjects', 'renderStatus']) {
   return { hooks, ids, sandbox };
 }
 
+test('checkpoint projects the current WAL onto slot, tree and running card without crossing projects or epochs', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'checkpoint-slot-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const checkpoint = { text: 'Tracing the failure', phase: 'working', updatedAt: new Date(0).toISOString(), source: 'worker' };
+  const wal = { taskId: '42', attemptId: 'attempt', epoch: 2, phase: 'working', repo_id: 'lab', checkpoint };
+  const put = value => writeFile(join(stateDir, 'attempt.json'), JSON.stringify(value));
+  await put(wal);
+  const control = createControlRoomAggregator({ stateDir, bbThreadsProvider: async () => [],
+    telemetryProvider: async () => null, finopsProvider: null, modelsProvider: null,
+    boardTasksProvider: async () => [['lab', 2], ['other', 2], ['lab', 1]].map(([repo, epoch]) => ({
+      task_id: '42', labels: { repo_id: repo }, state: 'claimed', epoch })) });
+  const snap = await control.snapshot();
+  for (const row of [snap.slots[0], snap.activeTrees[0], snap.running[0]]) assert.deepEqual(row.checkpoint, checkpoint);
+  for (const row of snap.running.slice(1)) assert.ok(!row.checkpoint);
+  await put({ ...wal, phase: 'checking' });
+  const changed = await control.snapshot();
+  for (const row of [changed.slots[0], changed.activeTrees[0], changed.running[0]]) assert.ok(!row.checkpoint);
+});
+
 test('V12-5: refresh all registered WAL slots, not just the configured state directory', async t => {
   const root = await mkdtemp(join(tmpdir(), 'control-room-slots-'));
   t.after(() => rm(root, { recursive: true, force: true }));

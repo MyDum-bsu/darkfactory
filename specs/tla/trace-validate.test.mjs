@@ -76,7 +76,7 @@ test('replay controller + Board + event-bus journal, including a rejected round'
   assert.equal((await tick()).phase, 'done');
   await bus.close();
   const journal = await readFile(join(dir, 'events.ndjson'), 'utf8');
-  const rows = journal.trim().split('\n').map(s => JSON.parse(s));
+  const rows = journal.trim().split('\n').map(s => JSON.parse(s)).filter(e => e.kind !== 'checkpoint');
   const [claim, launch, working] = rows;
   const done = rows.at(-1);
   const configured = process.env.TLA_TOOLS_JAR !== undefined;
@@ -108,4 +108,21 @@ test('empty, malformed and unrelated journals are not conformance evidence', asy
   for (const input of ['', '\n', '{', 'null', '{}', '{"role":"daemon","kind":"tick"}']) {
     await assert.rejects(validateTrace(input));
   }
+});
+
+test('checkpoint stutters: no synthetic writer/subject, sequence gap or post-terminal observation', async () => {
+  const base = { role: 'controller', task_id: '1', attempt_id: 'a', kind: 'phase' };
+  const claim = { ...base, phase: 'claiming' };
+  const launch = { ...base, phase: 'launching', epoch: 1 };
+  const cp = { ...launch, kind: 'checkpoint', checkpoint: { source: 'controller', text: 'Launching', phase: 'launching',
+    updatedAt: new Date(0).toISOString() }, detail: { threadId: 'not-a-writer', sha: 'a'.repeat(40) } };
+  const replay = list => validateTrace(list.map((e, i) => JSON.stringify({ seq: i + 1, ...e })).join('\n'), { engine: 'node' });
+  assert.deepEqual(await replay([claim, launch, cp]), await replay([claim, launch]));
+  await assert.rejects(replay([claim, launch, { ...cp, seq: 4 }]), /reordered/);
+  await assert.rejects(replay([claim, launch, { ...cp, epoch: 2 }]), /epoch/);
+  for (const end of ['hold', 'uncertain', 'lease_lost']) {
+    await assert.rejects(replay([claim, launch, { ...launch, phase: end, kind: end }, cp]), /after terminal/);
+  }
+  await assert.rejects(replay([claim, launch, cp, { ...launch, kind: 'completed', phase: 'done',
+    detail: { threadId: 'real', sha: 'a'.repeat(40) } }]), /NoBlindRoundClose/);
 });

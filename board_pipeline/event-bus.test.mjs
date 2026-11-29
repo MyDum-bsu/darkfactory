@@ -9,6 +9,17 @@ import { createEventBus, createNoopEventBus, normalizeEvent } from './event-bus.
 
 const dir = () => mkdtemp(join(tmpdir(), 'df-event-bus-'));
 
+test('checkpoint journal retains only the four observational fields', async () => {
+  const stateDir = await dir(), bus = createEventBus({ stateDir, socketPath: null });
+  const checkpoint = { text: 'Tests running', source: 'worker', phase: 'working', updatedAt: new Date(1234).toISOString() };
+  bus.emit({ kind: 'checkpoint', role: 'controller', phase: 'working', checkpoint: { ...checkpoint, receipt: 'spoofed' } });
+  await bus.close();
+  const row = JSON.parse(await readFile(join(stateDir, 'events.ndjson')));
+  assert.deepEqual(row.checkpoint, checkpoint);
+  assert.equal(row.kind, 'checkpoint');
+  assert.equal(row.seq, 1);
+});
+
 test('normalizeEvent keeps schema fields and drops unknown keys', () => {
   const event = normalizeEvent({
     task_id: '1672', attempt_id: 'a-b', epoch: 2, kind: 'phase',

@@ -87,6 +87,33 @@ const liveTree = {
   slot: { herdrSpaceId: 'project', phase: 'stages' }, stages: [{ kind: 'l2_critic', status: 'running' }],
 };
 
+test('checkpoint appears with age in docked and fullscreen active cards and only the exact native tab tooltip', async t => {
+  workspace();
+  stubRaster(t);
+  host.spaces[0].active = false; host.spaces[1].active = true;
+  const view = new FactoryMap(); view.init();
+  const snap = darkfactorySnap(), now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const checkpoint = { text: 'Inspecting a test', source: 'worker', phase: 'working', updatedAt: new Date(now - 17000).toISOString() };
+  snap.activeTrees[0].slot.phase = 'working';
+  snap.activeTrees[0].checkpoint = checkpoint;
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => snap }));
+  t.mock.method(view, 'dotGrid', () => div());
+  view.size = { width: 430, height: 550 };
+  await view.refresh();
+  for (const expanded of [false, true]) {
+    view.expanded = expanded;
+    view.showProject('darkfactory');
+    const card = textOf(view.renderMapView({}));
+    assert.match(card, /Inspecting a test/);
+    assert.match(card, /\b17s\b/);
+  }
+  const tabs = new Tabs(); tabs.init();
+  assert.match(tabs.checkpointTooltip(host.spaces[1], host.spaces[1].tabs[1]), /Inspecting a test/);
+  assert.ok(!tabs.checkpointTooltip(host.spaces[0], host.spaces[1].tabs[1]));
+  assert.ok(!tabs.checkpointTooltip(host.spaces[1], host.spaces[1].tabs[3]));
+});
+
 test('workspace v2: history is bounded, per Space, and branches only on new navigation', () => {
   const history = new NavigationHistory();
   assert.equal(history.goBack(), null);

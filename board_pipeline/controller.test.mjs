@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { advance, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
 import { nativeBoardPort } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
@@ -7,6 +13,92 @@ import { memoryBoardSdk } from './board-test-fixture.mjs';
 import * as ws from './worker-selector.mjs';
 
 const workerSelector = (over = {}) => ({ ...ws, ...over });
+
+test('checkpoint is a phase-bound observation, never a handoff or a gate receipt', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1780000000000 });
+  const x = await lab(t);
+  const inbox = await mkdtemp(join(tmpdir(), 'checkpoint-'));
+  t.after(() => rm(inbox, { recursive: true, force: true }));
+  x.cfg.checkpointInbox = inbox;
+  const events = [];
+  x.cfg.eventBus = { emit: event => events.push(event) };
+  const checkpoints = () => events.filter(e => e.kind === 'checkpoint').map(e => e.checkpoint);
+  const { attemptId } = await x.tick();
+  const cp = async () => (await x.cfg.state.load()).checkpoint;
+  assert.deepEqual(checkpoints().map(c => c.phase), ['claiming', 'launching', 'working']);
+  assert.deepEqual(await cp(), checkpoints().at(-1));
+  assert.match((await cp()).text, /working.*round 1/i);
+
+  const dir = join(inbox, attemptId);
+  await mkdir(dir);
+  const path = join(dir, 'checkpoint.json');
+  const put = async text => {
+    await writeFile(join(dir, 'next'), JSON.stringify({ text, source: 'controller', phase: 'done',
+      updatedAt: 'spoofed', candidate_sha: 'a'.repeat(40) }));
+    await rename(join(dir, 'next'), path);
+  };
+  const old = await cp();
+  for (const invalid of [null, false, {}, '', '\x1b[32m\n\x07']) {
+    await put(invalid);
+    await x.tick();
+    assert.deepEqual(await cp(), old);
+  }
+  const foreign = join(inbox, 'foreign');
+  await writeFile(foreign, JSON.stringify({ text: 'wrong file' }));
+  await symlink(foreign, join(dir, 'next'));
+  await rename(join(dir, 'next'), path);
+  await x.tick();
+  assert.deepEqual(await cp(), old);
+  for (const n of [1, 137, 138, 139, 140, 141]) {
+    t.mock.timers.tick(5_000);
+    await put('\x1b[31mA\x1b[0m\r\n' + '\u{1f527}'.repeat(n));
+    assert.equal((await x.tick()).phase, 'working');
+    const text = 'A ' + '\u{1f527}'.repeat(Math.min(n, 138));
+    assert.deepEqual(await cp(), { text, phase: 'working', source: 'worker', updatedAt: new Date().toISOString() });
+    assert.deepEqual(checkpoints().at(-1), await cp());
+    assert.equal(x.effects.verify, 0);
+  }
+  const count = checkpoints().length;
+  t.mock.timers.tick(4_999);
+  await put((await cp()).text);
+  await x.tick();
+  assert.equal(checkpoints().length, count);
+  assert.notEqual((await cp()).updatedAt, new Date().toISOString());
+
+  const verify = x.cfg.verify;
+  x.cfg.verify = async (a, s, options, stage) => {
+    assert.equal((await cp()).phase, 'checking');
+    assert.equal((await cp()).source, 'controller');
+    for (const [id, label] of [['scope', /scope fence/i], ['tamper', /tamper/i], ['l1', /L1/], ['l2', /L2/]]) {
+      await stage(id);
+      assert.match((await cp()).text, label);
+      assert.deepEqual(checkpoints().at(-1), await cp());
+    }
+    return verify(a, s, options);
+  };
+  x.submit('b');
+  assert.equal((await x.tick()).phase, 'working');
+  assert.match((await cp()).text, /working.*round 2/i);
+  await x.tick();
+  assert.equal((await cp()).source, 'controller', 'old inbox file is not progress on the next round');
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'done');
+  assert.equal((await cp()).phase, 'done');
+  assert.deepEqual(checkpoints().at(-1), await cp());
+  assert.equal(events.at(-1).kind, 'completed');
+});
+
+test('checkpoint CLI atomically replaces only the advisory file in an explicit attempt inbox', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'checkpoint-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../ops/df-checkpoint.mjs', import.meta.url));
+  assert.ok(existsSync(cli), 'missing worker checkpoint command');
+  for (const text of ['First pass', 'Second pass']) {
+    execFileSync(process.execPath, [cli, '--inbox', dir, '--text', text]);
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'checkpoint.json'))), { text });
+    assert.deepEqual(await readdir(dir), ['checkpoint.json']);
+  }
+});
 
 // Детерминированный check-контейнер (rootless Docker, --network=none) не
 // содержит приватного host-SDK: там тесты идут на in-memory Board той же
