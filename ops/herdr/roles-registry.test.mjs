@@ -236,6 +236,22 @@ test('role registry: promptFile stays inside the registry directory with a stric
   await symlink(outside, join(symlinked.dir, 'linked.md'));
   await assert.rejects(loadRoles(symlinked.path, VARS), undefined, 'symlink escape');
 
+  const markdownLink = await writeRegistry(t, registryObject([
+    demoRole({ prompt: undefined, promptFile: 'linked.md' }),
+  ]));
+  const siblingJson = join(markdownLink.dir, 'sibling.json');
+  await writeFile(siblingJson, '{"not":"markdown"}');
+  await symlink(siblingJson, join(markdownLink.dir, 'linked.md'));
+  await assert.rejects(loadRoles(markdownLink.path, VARS), undefined, 'markdown symlink leaf');
+
+  const intermediateEscape = await writeRegistry(t, registryObject([
+    demoRole({ prompt: undefined, promptFile: 'linked/prompt.md' }),
+  ]));
+  const intermediateOutside = await tempDir(t);
+  await writeFile(join(intermediateOutside, 'prompt.md'), 'outside');
+  await symlink(intermediateOutside, join(intermediateEscape.dir, 'linked'));
+  await assert.rejects(loadRoles(intermediateEscape.path, VARS), undefined, 'intermediate symlink escape');
+
   const missingPrompt = await writeRegistry(t, registryObject([
     demoRole({ prompt: undefined, promptFile: 'missing.md' }),
   ]));

@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "roles": [
+    {
+      "id": "cto",
+      "label": "CTO",
+      "tabName": "CTO",
+      "spaces": ["CTO"],
+      "machine": "cloud-hub",
+      "folder": "__DF_HUB_HOME__/darkfactory-hub",
+      "prompt": "Read MOC.md, owner-decisions-portfolio.md and owner-taste.md. Report portfolio status and wait for the owner.",
+      "allowContinue": true,
+      "hibernateAfterMin": null
+    },
+    {
+      "id": "project-lead",
+      "label": "Project Lead",
+      "tabName": "lead",
+      "spaces": ["Darkfactory", "Autoresearcher", "Music Restoration", "BSU Cabinet", "MOML Course"],
+      "machine": "cloud-worker",
+      "prompt": "Read AGENTS.md and owner-taste.md for this project. Check the repository and Board, report status and wait for the owner.",
+      "allowContinue": true,
+      "hibernateAfterMin": 45
+    },
+    {
+      "id": "optimization-lead",
+      "label": "Project Lead",
+      "tabName": "lead-opt",
+      "spaces": ["Optimization", "MO Tracker"],
+      "machine": "cloud-worker",
+      "folder": "__DF_WORKER_HOME__/projects/optimization",
+      "prompt": "Lead the Optimization project. Read AGENTS.md and owner-taste.md, check the optimization Board channel and report status.",
+      "hibernateAfterMin": 45
+    },
+    {
+      "id": "tracker",
+      "label": "Tracker",
+      "tabName": "tracker",
+      "spaces": ["Optimization", "MO Tracker"],
+      "machine": "cloud-worker",
+      "folder": "__DF_WORKER_HOME__/projects/optimization",
+      "prompt": "Lead the Optimization tracker, UI and database. Stay in the tracker scope, route code tasks through the optimization Board and report status.",
+      "hibernateAfterMin": 45
+    },
+    {
+      "id": "grader",
+      "label": "Grader",
+      "tabName": "grader",
+      "spaces": ["Optimization", "MO Tracker"],
+      "machine": "cloud-worker",
+      "folder": "__DF_WORKER_HOME__/projects/optimization",
+      "prompt": "Lead the Optimization grader, automated checks and rubrics. Stay in the grader scope, route code tasks through the optimization Board and report status.",
+      "hibernateAfterMin": 45
+    },
+    {
+      "id": "generator",
+      "label": "Generator",
+      "tabName": "generator",
+      "spaces": ["Optimization", "MO Tracker"],
+      "machine": "cloud-worker",
+      "folder": "__DF_WORKER_HOME__/df-studio/optimization-portal-homeworks",
+      "prompt": "Lead the Optimization generator, theory and homework PDFs. Read owner-taste.md, check the studio/portal-homeworks branch and report status.",
+      "hibernateAfterMin": 45
+    }
+  ]
+}

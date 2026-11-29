@@ -1925,6 +1925,68 @@ test('declarative roles: PDF clicks open the unique source Space in file-preview
   assert.equal(host.execCalls.length, 0, 'PDF preview must not use ssh, scp or a shell helper');
 });
 
+test('file preview safe click routing: contradictory evidence, ambiguous panes and unknown hosts never open', async () => {
+  const routingSpaces = () => [
+    { id: 'other', name: 'Other', machine: 'cloud-worker', folder: '/srv/other', tabs: [{ id: 'tab-other', name: 'Other shell' }] },
+    { id: 'opt', name: 'MO Tracker', machine: 'cloud-worker', folder: '/srv/opt', tabs: [{ id: 'tab-opt', name: 'Tracker shell' }] },
+  ];
+
+  workspace();
+  host.spaces = routingSpaces();
+  let result = await links.handleLink({
+    link: fileLink('/srv/opt/report.pdf'),
+    source: { machine: 'cloud-worker', space: 'opt', tab: 'tab-other', cwd: '/srv/opt' },
+  });
+  assert.equal(result, 'handled');
+  assert.equal(host.actions.some(([action]) => action === 'tab.new'), false, 'contradictory space/tab evidence opened a preview');
+  assert.equal(host.execCalls.length, 0);
+
+  workspace();
+  host.spaces = routingSpaces();
+  host.panes = [
+    { pane: 'pane-a', tab: 'tab-opt' },
+    { pane: 'pane-a', tab: 'tab-other' },
+  ];
+  result = await links.handleLink({
+    link: fileLink('/srv/opt/report.pdf'),
+    source: { machine: 'cloud-worker', pane: 'pane-a', cwd: '/srv/opt' },
+  });
+  assert.equal(result, 'handled');
+  assert.equal(host.actions.some(([action]) => action === 'tab.new'), false, 'ambiguous pane evidence opened a preview');
+  assert.equal(host.execCalls.length, 0);
+
+  for (const machine of ['constructor', 'foreign-host']) {
+    workspace();
+    host.spaces = [{ id: 'odd-space', name: 'Odd', machine, folder: '/srv/opt', tabs: [] }];
+    result = await links.handleLink({
+      link: fileLink('/srv/opt/report.pdf'),
+      source: { machine, space: 'odd-space', cwd: '/srv/opt' },
+    });
+    assert.equal(result, 'handled');
+    assert.equal(host.actions.some(([action]) => action === 'tab.new'), false, `${machine} opened a preview`);
+    assert.equal(host.execCalls.length, 0);
+  }
+});
+
+test('file preview safe click routing: explicit path-only link opens only the valid worker space', async () => {
+  workspace();
+  host.spaces = [
+    { id: 'other', name: 'Other', machine: 'cloud-worker', folder: '/srv/other', tabs: [] },
+    { id: 'opt', name: 'MO Tracker', machine: 'cloud-worker', folder: '/srv/opt', tabs: [] },
+  ];
+  const result = await links.handleLink({
+    link: { kind: 'file', path: '/srv/opt/path-only.pdf' },
+    source: { machine: 'cloud-worker', space: 'opt', cwd: '/srv/opt' },
+  });
+  assert.equal(result, 'handled');
+  const created = host.actions.find(([action]) => action === 'tab.new');
+  assert.ok(created, 'path-only PDF click must create a file-preview tab');
+  assert.equal(created[1].space, 'opt');
+  assert.equal(created[1].props?.sourcePath, '/srv/opt/path-only.pdf');
+  assert.equal(created[1].props?.machine, 'cloud-worker');
+  assert.equal(host.execCalls.length, 0);
+});
+
 test('Herdr app: snapshot is complete, parseable and free of network identity', async () => {
   const root = join(repoRoot, 'ops/herdr/app');
   const { files, nonregular } = await listTree(root);

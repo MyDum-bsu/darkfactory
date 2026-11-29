@@ -33,6 +33,7 @@ const execFileAsync = promisify(execFile);
 
 export const MANIFEST_NAME = '.herdr-deploy.json';
 const APP_MANIFEST_NAME = '.herdr-app-deploy.json';
+const PREVIEW_RENDERER = 'mods/file-preview/render.py';
 const JS_EXTENSIONS = new Set(['.mjs', '.js', '.cjs']);
 
 function isPlainObject(value) {
@@ -292,6 +293,17 @@ function renderAppContent(raw, name, replacements) {
 
 function validateRenderedContent(content, name) {
   const extension = extname(name);
+  if (extension === '.py') {
+    if (!isUtf8(content) || content.length === 0 || !content.toString('utf8').trim()) {
+      throw new Error(`rendered_python_invalid:${name}`);
+    }
+    const syntax = spawnSync('python3', ['-I', '-B', '-c', 'import sys; compile(sys.stdin.buffer.read(), "<rendered>", "exec")'], {
+      input: content,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    if (syntax.status !== 0) throw new Error(`rendered_python_invalid:${name}`);
+    return;
+  }
   if (!['.json', '.js', '.mjs'].includes(extension)) return;
   if (!isUtf8(content)) throw new Error(`rendered_${extension === '.json' ? 'json' : 'js'}_invalid:${name}`);
   if (extension === '.json') {
@@ -345,6 +357,7 @@ export async function planAppDeploy({
   if (gitVerify) await verifyAppGitTree({ rootReal, sha, sourceReal: source, entries });
 
   for (const entry of entries) {
+    if (entry.name === PREVIEW_RENDERER) entry.mode = 0o700;
     const rendered = renderAppContent(entry.content, entry.name, replacements);
     validateRenderedContent(rendered, entry.name);
     entry.content = rendered;
@@ -368,7 +381,7 @@ export async function planAppDeploy({
 // impossible), write it fully, then rename over the target. rename(2) is
 // atomic on POSIX within one filesystem, and the temp file always lives in
 // the same directory as the target, so the rename never crosses mounts.
-async function writeAtomic(file, content, mode) {
+async function writeAtomic(file, content, mode, { exactMode = false } = {}) {
   const tmp = `${file}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   let created = false;
   try {
@@ -376,6 +389,7 @@ async function writeAtomic(file, content, mode) {
     created = true;
     try {
       await handle.writeFile(content);
+      if (exactMode) await handle.chmod(mode);
     } finally {
       await handle.close();
     }
@@ -436,7 +450,19 @@ async function applyFiles(plan, dryRun, manifestName, preflighted = false) {
 
     const alreadyCurrent = existing !== null && sha256Hex(existing) === entry.sha256;
     if (alreadyCurrent) {
-      actions.push({ name: entry.name, action: 'unchanged', backup: false });
+      const renderer = entry.name === PREVIEW_RENDERER;
+      const targetMode = targetInfo.mode & 0o7777;
+      if (renderer && targetMode !== 0o700) {
+        if (!dryRun) await writeAtomic(entry.target, entry.content, entry.mode, { exactMode: true });
+        actions.push({
+          name: entry.name,
+          action: dryRun ? 'would-repair-mode' : 'mode-repaired',
+          backup: false,
+          bytes: entry.bytes,
+        });
+      } else {
+        actions.push({ name: entry.name, action: 'unchanged', backup: false });
+      }
       manifestFiles.push({ name: entry.name, sha256: entry.sha256 });
       continue;
     }
@@ -454,7 +480,8 @@ async function applyFiles(plan, dryRun, manifestName, preflighted = false) {
           if (error.code !== 'EEXIST') throw error;
         }
       }
-      await writeAtomic(entry.target, entry.content, entry.mode);
+      await writeAtomic(entry.target, entry.content, entry.mode,
+        { exactMode: entry.name === PREVIEW_RENDERER });
     }
     actions.push({
       name: entry.name,

@@ -2,14 +2,17 @@
 // Extra enrolled dispatcher journals: DF_FACTORY_SLOT_DIRS=/abs/slot1:/abs/slot2
 // No Board credentials, process control, or writes to controller state.
 // Optional private sampler history: DF_HERDR_HISTORY_PATH=/absolute/path/history.json
+// Declarative roles: DF_HERDR_ROLES_PATH=/absolute/path/roles.json with
+// DF_HUB_HOME and DF_WORKER_HOME as the only placeholder substitutions.
 import { randomUUID } from 'node:crypto';
 import { constants as F } from 'node:fs';
 import { open, readFile, realpath, rename, unlink } from 'node:fs/promises';
-import { cpus, freemem, totalmem } from 'node:os';
+import { cpus, freemem, homedir, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { boardId, discoverStateDirs, redact, withSlot } from '../control-room/attempt-artifacts.mjs';
 import { normalizeUsage, normalizeCost, TELEMETRY_SCHEMA } from '../../board_pipeline/telemetry.mjs';
+import { loadRoles } from './roles-registry.mjs';
 
 export const ROLES = ['worker','critic','arbiter'];
 const num = x => Number.isFinite(x) && x>=0 ? x : null;
@@ -166,9 +169,12 @@ async function saveHistory(file, history) {
 
 export function createMonitor(options={}) {
   const historyPath = options.historyPath === undefined ? process.env.DF_HERDR_HISTORY_PATH : options.historyPath;
+  const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  const rolesPath = options.rolesPath ?? process.env.DF_HERDR_ROLES_PATH ?? join(configHome, 'darkfactory', 'roles.json');
+  const rolesVars = options.rolesVars ?? { HUB_HOME: process.env.DF_HUB_HOME, WORKER_HOME: process.env.DF_WORKER_HOME };
   let history, pending = Promise.resolve();
   async function sample(snapshot={}) {
-    const [{slots,records},host]=await Promise.all([scanFactory(options),hostCounters()]);
+    const [{slots,records},host,roles]=await Promise.all([scanFactory(options),hostCounters(),loadRoles(rolesPath,rolesVars)]);
     const owners=new Map(slots.filter(s=>s.repoId).map(s=>[s.taskId,s.repoId]));
     for(const channel of arr(snapshot.boardExplorer?.channels)) for(const t of arr(channel.tasks)) {
       const repo=projectId(t.repoId??channel.name); if(repo) owners.set(String(t.id),repo);
@@ -200,7 +206,8 @@ export function createMonitor(options={}) {
       });
     } else history = appendSample(history ?? [], point);
     return {version:4,slots,usage,history,taskUsage:snapshot.telemetry?.taskUsage ?? null,
-      projectUsage:snapshot.telemetry?.projectUsage ?? null,fleetTelemetry:snapshot.fleetTelemetry ?? null};
+      projectUsage:snapshot.telemetry?.projectUsage ?? null,fleetTelemetry:snapshot.fleetTelemetry ?? null,
+      ...(roles ? {roles} : {})};
   }
   // A slower poll must not replace a newer ring on disk.
   return snapshot => {

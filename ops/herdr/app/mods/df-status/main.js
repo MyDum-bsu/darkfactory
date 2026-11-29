@@ -145,6 +145,7 @@ export default class DarkfactoryStatus extends View {
       this.hub = null;
       setShared("df.telemetry", null);
     }
+    setShared("df.roles", this.hub?.roles ?? null);
     try {
       const r = await fetch(SNAPSHOT_URL);
       if (r.ok) {

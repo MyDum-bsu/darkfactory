@@ -202,6 +202,146 @@ function resolveRemotePath(raw, cwd, hostCfg) {
   return `${base}/${p.replace(/^\.\//, "")}`;
 }
 
+
+const PREVIEW_EXTENSIONS = new Set([".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+
+function previewExtension(path) {
+  const name = String(path ?? "").split("/").pop()?.toLowerCase() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 ? name.slice(dot) : "";
+}
+
+function resolvePreviewPath(raw, cwd, hostCfg) {
+  let p = cleanRawPath(raw);
+  if (!p) return null;
+  if (p === "~") return hostCfg?.home ?? null;
+  if (p.startsWith("~/")) return hostCfg?.home ? `${hostCfg.home}/${p.slice(2)}` : null;
+  if (!p.startsWith("/")) {
+    if (!cwd || typeof cwd !== "string" || !cwd.startsWith("/")) return null;
+    p = `${cwd.replace(/\/+$/, "")}/${p.replace(/^\.\//, "")}`;
+  }
+  if (!p.startsWith("/") || p.includes("\0") || p.includes("\n")) return null;
+  return p;
+}
+
+function evidenceId(value) {
+  if (typeof value === "string" && value) return { ok: true, value };
+  if (typeof value === "number" && Number.isFinite(value)) return { ok: true, value };
+  return { ok: false, value: null };
+}
+
+function localPreviewMachine(machine) {
+  // Native local clicks may carry an empty machine; nonempty unknown names are remote evidence.
+  return machine == null || machine === "local" || machine === "";
+}
+
+function exactPreviewSpace(source, machine) {
+  const local = localPreviewMachine(machine);
+  let candidates = spaces().filter(space => local ? !space?.machine : space?.machine === machine);
+  let evidence = 0;
+  const tabIn = (space, tabId) => (space?.tabs ?? []).some(tab => tab?.id === tabId);
+  const constrainTab = (tabValue) => {
+    const id = evidenceId(tabValue);
+    if (!id.ok) return false;
+    candidates = candidates.filter(space => tabIn(space, id.value));
+    return true;
+  };
+  const uniquePane = (ref, terminalOnly) => {
+    const id = evidenceId(ref);
+    if (!id.ok) return null;
+    const fields = terminalOnly ? ["terminal", "address"] : ["pane", "id", "terminal", "address"];
+    const matches = panes().filter(pane => fields.some(field => pane?.[field] === id.value));
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const constrainPane = (paneValue, terminalOnly = false) => {
+    let ref = paneValue;
+    let objectTab;
+    if (paneValue && typeof paneValue === "object") {
+      ref = paneValue.pane ?? paneValue.id ?? paneValue.terminal ?? paneValue.address;
+      objectTab = paneValue.tab;
+    }
+    if ((ref === undefined || ref === null) && objectTab !== undefined) return constrainTab(objectTab);
+    const pane = uniquePane(ref, terminalOnly);
+    if (!pane || pane.tab == null || !constrainTab(pane.tab)) return false;
+    return objectTab === undefined || constrainTab(objectTab);
+  };
+
+  if (source.space !== undefined) {
+    evidence += 1;
+    const id = evidenceId(source.space);
+    if (!id.ok) return null;
+    candidates = candidates.filter(space => space?.id === id.value);
+  }
+  if (source.tab !== undefined) {
+    evidence += 1;
+    if (!constrainTab(source.tab)) return null;
+  }
+  if (source.pane !== undefined) {
+    evidence += 1;
+    if (!constrainPane(source.pane)) return null;
+  }
+  if (source.terminal !== undefined) {
+    evidence += 1;
+    if (!constrainPane(source.terminal, true)) return null;
+  }
+  if (!evidence || candidates.length !== 1) return null;
+  const selected = evidenceId(candidates[0]?.id);
+  return selected.ok ? candidates[0] : null;
+}
+
+function warnPreviewUnavailable() {
+  notify({
+    title: "Preview unavailable",
+    body: "No unique safe source Space for the clicked file",
+    level: "warning",
+    timeout: 3500,
+  });
+  return "handled";
+}
+
+function openFilePreview({ remotePath, source, machine, hostCfg }) {
+  const local = localPreviewMachine(machine);
+  if (!local && !hostCfg) return warnPreviewUnavailable();
+  const space = exactPreviewSpace(source, machine);
+  if (!space) return warnPreviewUnavailable();
+  const label = remotePath.split("/").pop() || remotePath;
+  run("tab.new", {
+    space: space.id,
+    name: label,
+    mod: "file-preview",
+    props: {
+      sourcePath: remotePath,
+      machine: hostCfg?.ssh ?? "",
+      label,
+    },
+  });
+  return "handled";
+}
+
+function resolveClickedPreviewPath(link, cwd, hostCfg) {
+  const hasRaw = typeof link?.raw === "string" && link.raw.length > 0;
+  const hasPath = typeof link?.path === "string" && link.path.length > 0;
+  if (!hasRaw && !hasPath) return null;
+  const rawPath = hasRaw ? resolvePreviewPath(link.raw, cwd, hostCfg) : null;
+  const nativePath = hasPath ? resolvePreviewPath(link.path, cwd, hostCfg) : null;
+  if (!hasRaw) return nativePath;
+  if (!hasPath) return rawPath;
+  if (rawPath && nativePath) return rawPath === nativePath ? nativePath : null;
+  if (rawPath || !nativePath) return null;
+
+  // A terminal may report relative text while the native parser already resolved
+  // it from the click's legitimate terminal base. Accept only that exact suffix.
+  const rawClean = cleanRawPath(link.raw).replace(/^(?:\.\/)+/, "");
+  const nativeClean = cleanRawPath(link.path);
+  if (!rawClean || rawClean.startsWith("/") || !nativeClean.startsWith("/")) return null;
+  return nativePath.endsWith(`/${rawClean}`) ? nativePath : null;
+}
+
+function supportedPreviewReference(link) {
+  return [link?.raw, link?.path].some(value =>
+    typeof value === "string" && PREVIEW_EXTENSIONS.has(previewExtension(cleanRawPath(value))));
+}
+
 function rewriteRemoteUrl(url, machine) {
   const m = String(url || "").match(/^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(\/.*)?$/i);
   if (!m) return url;
@@ -336,7 +476,14 @@ export async function handleLink(click) {
   }
 
   if (link.kind === "file") {
-    const hostCfg = machine ? REMOTE_HOSTS[machine] : null;
+    const hostCfg = typeof machine === "string" && Object.hasOwn(REMOTE_HOSTS, machine) ? REMOTE_HOSTS[machine] : null;
+    if (supportedPreviewReference(link)) {
+      const previewPath = resolveClickedPreviewPath(link, source.cwd, hostCfg);
+      if (!previewPath || !PREVIEW_EXTENSIONS.has(previewExtension(previewPath))) return warnPreviewUnavailable();
+      if (!localPreviewMachine(machine) && !hostCfg) return warnPreviewUnavailable();
+      return openFilePreview({ remotePath: previewPath, source, machine, hostCfg });
+    }
+
     if (!hostCfg) {
       const localPath = link.path || cleanRawPath(link.raw);
       if (localPath) {

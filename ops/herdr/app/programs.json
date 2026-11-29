@@ -1,0 +1,46 @@
+{
+  "programs": {
+    "antigravity": {
+      "name": "Antigravity",
+      "icon": "icons/antigravity.svg",
+      "tint": false,
+      "tile": "#4f46e5",
+      "color": "#ffffff",
+      "match": [
+        "antigravity",
+        "acp-antigravity-acp"
+      ],
+      "run": [
+        "agy",
+        "--dangerously-skip-permissions"
+      ]
+    },
+    "devin": {
+      "name": "Devin",
+      "icon": "icons/agent.svg",
+      "tint": true,
+      "tile": "#b45309",
+      "color": "#ffffff",
+      "match": [
+        "devin-cli",
+        "acp-devin"
+      ],
+      "run": [
+        "devin"
+      ]
+    },
+    "pi": {
+      "name": "Pi",
+      "icon": "icons/pi.svg",
+      "tint": false,
+      "tile": "#2f6745",
+      "color": "#ffffff",
+      "match": [
+        "pi-agent"
+      ],
+      "run": [
+        "pi"
+      ]
+    }
+  }
+}
