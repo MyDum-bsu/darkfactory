@@ -39,14 +39,23 @@ report_dir=$state/${stage##*/.pending-}
 [[ ! -e $report_dir && ! -L $report_dir ]] || fail 'report_collision'
 mv -T -- "$stage" "$report_dir"
 trap - EXIT
-prompt=$(run_node "$ops/df-weekly-audit.mjs" --cto-brief "$report_dir/weekly-audit.json" | jq -er '
-  if .actionable == false and .brief == null then ""
-  elif .actionable == true and (.brief | type == "string" and length > 0) then .brief
-  else error("invalid_cto_brief") end')
+prompt=$(run_node "$ops/df-weekly-audit.mjs" --cto-brief "$report_dir/weekly-audit.json" | run_node -e '
+  try {
+    const { actionable, brief } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (actionable === true && typeof brief === "string" && brief.trim()) process.stdout.write(brief);
+    else if (actionable !== false || brief !== null) process.exitCode = 1;
+  } catch { process.exitCode = 1; }
+') || fail 'invalid_cto_brief'
 [[ -n $prompt ]] || exit 0
 if [[ $mode == dry-run ]]; then printf '%s\n' "$prompt"; exit 0; fi
 addr=${DF_CTO_ADDR:-}
 [[ $addr =~ ^t[0-9a-z]{1,12}$ && -n ${DF_CTO_SPACE:-} && $DF_CTO_SPACE != @*@ ]] || fail 'cto_target_missing'
-hc get --json -- "$addr" | jq -e --arg addr "$addr" --arg space "$DF_CTO_SPACE" '
-  .address == $addr and .state == "live" and .labels["herdr.space"] == $space and .labels["herdr.tab"] == "CTO"' >/dev/null || fail 'cto_target_mismatch'
+hc get --json -- "$addr" | run_node -e '
+  try {
+    const t = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const [addr, space] = process.argv.slice(1);
+    if (t.address !== addr || t.state !== "live" ||
+        t.labels?.["herdr.space"] !== space || t.labels?.["herdr.tab"] !== "CTO") process.exitCode = 1;
+  } catch { process.exitCode = 1; }
+' -- "$addr" "$DF_CTO_SPACE" || fail 'cto_target_mismatch'
 hc send "$addr" -- "$prompt" >/dev/null
