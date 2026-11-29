@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,6 +12,7 @@ import { memoryBoard } from '../../board_pipeline/board-test-fixture.mjs';
 import { nativeBoardPort } from '../../board_pipeline/native-board.mjs';
 import { resolveL1Profile } from '../../board_pipeline/l1-profiles.mjs';
 import { validateTrace } from './trace-validate.mjs';
+import { runTlc } from './check.mjs';
 
 test('tla-node is an attested offline L1 profile', () => {
   const profile = resolveL1Profile({ l1Profile: 'tla-node' });
@@ -107,6 +109,43 @@ test('replay controller + Board + event-bus journal, including a rejected round'
 test('empty, malformed and unrelated journals are not conformance evidence', async () => {
   for (const input of ['', '\n', '{', 'null', '{}', '{"role":"daemon","kind":"tick"}']) {
     await assert.rejects(validateTrace(input));
+  }
+});
+
+test('cooldown replay bounds recoveries across reclaim and rejects an unproved restart', async () => {
+  const common = { kind: 'phase', role: 'controller', task_id: '1', attempt_id: 'old' };
+  const claim = { ...common, phase: 'claiming' };
+  const launch = { ...common, phase: 'launching', epoch: 1 };
+  const working = { ...launch, phase: 'working', detail: { threadId: 'writer' } };
+  const wait = { ...working, phase: 'cooldown_wait', detail: { ...working.detail,
+    workerStoppedEvidence: true, transientRecoveries: 1 } };
+  const intent = { ...wait, phase: 'resuming' };
+  const next = [claim, launch, working].map(e => ({ ...e, attempt_id: 'new',
+    ...(e.epoch ? { epoch: 2 } : {}) }));
+  const replay = list => validateTrace(list.map((e, i) => JSON.stringify({ ...e, seq: i + 1 })).join('\n'),
+    { engine: 'node' });
+  const pre = [claim, launch, working, wait];
+  await replay([...pre, intent, working]);
+  await assert.rejects(replay([...pre.slice(0, -1), { ...wait, detail: { ...wait.detail,
+    workerStoppedEvidence: false } }]), /BoundedTransientRecovery/);
+  await assert.rejects(replay([...pre, launch]), /NoDuplicateSpawn/);
+  const reclaim = [...pre, { ...intent, phase: 'reclaiming' }, ...next];
+  const again = { ...wait, attempt_id: 'new', epoch: 2, detail: { ...wait.detail, transientRecoveries: 2 } };
+  await replay([...reclaim, again]);
+  await assert.rejects(replay([...reclaim, { ...again, detail: wait.detail }]), /recovery counter/);
+  await assert.rejects(replay([...reclaim, again, { ...again, phase: 'resuming' }, next.at(-1),
+    { ...again, detail: { ...again.detail, transientRecoveries: 3 } }]), /BoundedTransientRecovery/);
+});
+
+test('CooldownDoubleSpawn is a reachable same-epoch counterexample', async () => {
+  const base = await readFile(new URL('ControllerProtocol.cfg', import.meta.url), 'utf8');
+  const model = new URL('ControllerProtocol.tla', import.meta.url);
+  assert.ok(/^CooldownDoubleSpawn ==/m.test(await readFile(model, 'utf8')), 'missing Mutant #12 action');
+  if (process.env.TLA_TOOLS_JAR) {
+    const result = await runTlc(fileURLToPath(model), `${base}CONSTANT ProductionFault = "CooldownDoubleSpawn"\n`);
+    assert.equal(result.code, 12);
+    assert.match(result.out, /Invariant NoDuplicateSpawn is violated\./);
+    assert.match(result.out, /ctrlPhase = "cooldown_wait"/);
   }
 });
 

@@ -2280,3 +2280,191 @@ test('writerStartedAt is pinned once at launch and survives renewals and a resta
   x.submit('c');
   assert.equal((await x.tick()).phase, 'done');
 });
+
+async function transientRecoveryLab(t, { observation = {}, inspect = {} } = {}) {
+  const x = await lab(t);
+  let now = 1000;
+  x.cfg.now = () => now;
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: x.cfg.route.base, ...inspect });
+  let current = {
+    state: 'exited', exitCode: 137, completed: false,
+    workerStoppedEvidence: true, sessionId: 'session-1',
+    ...observation,
+  };
+  x.cfg.submissions.read = async (attempt, after) => current === null ? undefined
+    : { ...current, turnSeq: after + 1 };
+  const resumes = [];
+  const spawnIds = [];
+  x.cfg.bb.spawn = async () => {
+    x.effects.spawn++;
+    const threadId = `thr_rec${spawnIds.length + 1}`;
+    spawnIds.push(threadId);
+    return { threadId };
+  };
+  x.cfg.bb.resume = async packet => {
+    resumes.push(packet);
+    assert.equal(packet.sessionId, current?.sessionId);
+    return { resumed: true, threadId: packet.attempt.bb_thread_id };
+  };
+  return { ...x, resumes, spawnIds,
+    setNow: value => { now = value; },
+    now: () => now,
+    setObservation: value => { current = value; },
+    observation: () => current };
+}
+
+test('transient recovery cooldown waits across restart, resumes the same hc thread and caps two recoveries', async t => {
+  const x = await transientRecoveryLab(t);
+  const started = await x.tick();
+  assert.equal(started.phase, 'working');
+  assert.equal(x.effects.spawn, 1);
+
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  let record = await x.cfg.state.load();
+  assert.equal(record.resumeAt, 31_000);
+  assert.equal(record.transientRecoveries, 1);
+  assert.equal(x.resumes.length, 0);
+  assert.equal(x.effects.spawn, 1);
+
+  x.setNow(30_999);
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  assert.equal(x.resumes.length, 0);
+  // Restart-equivalent controller: the same durable record and a fresh native port.
+  x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot' });
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  assert.equal(x.resumes.length, 0);
+  assert.equal(x.effects.spawn, 1);
+
+  x.setNow(31_000);
+  const resumed = await x.tick();
+  assert.equal(resumed.phase, 'working');
+  assert.equal(resumed.epoch, started.epoch);
+  assert.equal(resumed.threadId, started.threadId);
+  assert.equal(x.resumes.length, 1);
+  assert.equal(x.effects.spawn, 1, 'cooldown resume never spawns another writer');
+
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  record = await x.cfg.state.load();
+  assert.equal(record.transientRecoveries, 2);
+  assert.equal(record.resumeAt, 61_000);
+  x.setNow(60_999);
+  await x.tick();
+  assert.equal(x.resumes.length, 1);
+  x.setNow(61_000);
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.resumes.length, 2);
+  assert.equal(x.effects.spawn, 1);
+
+  const blocked = await x.tick();
+  assert.equal(blocked.phase, 'hold', 'a later proved crash after two recoveries blocks deterministically');
+  record = await x.cfg.state.load();
+  assert.equal(record.transientRecoveries, 2, 'the recovery counter is preserved rather than reset or incremented');
+  assert.equal(x.resumes.length, 2);
+  assert.equal(x.effects.spawn, 1);
+  assert.equal((await x.inspect()).state, 'blocked');
+});
+
+for (const proof of [false, undefined]) {
+  test(`transient recovery cooldown has no legacy fallback when stopped proof is ${proof === false ? 'false' : 'unknown'}`, async t => {
+    const x = await transientRecoveryLab(t, { observation: { workerStoppedEvidence: proof } });
+    const started = await x.tick();
+    const out = await x.tick();
+    assert.notEqual(out.phase, 'cooldown_wait');
+    const record = await x.cfg.state.load();
+    assert.equal(record.transientRecoveries ?? 0, 0);
+    assert.equal(record.crashResumes ?? 0, 0, 'rejected Spot evidence must not enter the ordinary crash-resume path');
+    assert.equal(record.epoch, started.epoch);
+    assert.equal(x.resumes.length, 0);
+    assert.equal(x.effects.spawn, 1);
+  });
+}
+
+test('transient recovery cooldown neither resumes nor reclaims a dirty tree without a session', async t => {
+  const x = await transientRecoveryLab(t, {
+    observation: { sessionId: undefined },
+    inspect: { clean: false },
+  });
+  const started = await x.tick();
+  const out = await x.tick();
+  assert.notEqual(out.phase, 'cooldown_wait');
+  const record = await x.cfg.state.load();
+  assert.equal(record.epoch, started.epoch);
+  assert.equal(record.transientRecoveries ?? 0, 0);
+  assert.equal(record.crashResumes ?? 0, 0);
+  assert.equal(x.resumes.length, 0);
+  assert.equal(x.effects.spawn, 1);
+});
+
+test('transient recovery cooldown lets an unseen bound submission win over exit evidence', async t => {
+  const x = await transientRecoveryLab(t);
+  let inspections = 0;
+  x.cfg.bb.inspectWorktree = async () => {
+    inspections++;
+    return { clean: true, head: x.cfg.route.base };
+  };
+  x.cfg.submissions.read = async attempt => ({
+    state: 'exited', exitCode: 137, completed: false,
+    workerStoppedEvidence: true, sessionId: 'session-1', turnSeq: 1,
+    submission: {
+      task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
+      worker_thread_id: attempt.bb_thread_id, candidate_sha: 'c'.repeat(40),
+    },
+  });
+  await x.tick();
+  assert.equal((await x.tick()).phase, 'done');
+  const record = await x.cfg.state.load();
+  assert.equal(record.transientRecoveries ?? 0, 0);
+  assert.equal(inspections, 0, 'the bound handoff is accepted before transient recovery inspection');
+  assert.equal(x.resumes.length, 0);
+  assert.equal(x.effects.verify, 1);
+  assert.equal((await x.inspect()).result.sha, 'c'.repeat(40));
+});
+
+test('transient recovery cooldown reclaims a clean base tree without a session as an epoch+1 fresh attempt', async t => {
+  const x = await transientRecoveryLab(t, { observation: { sessionId: undefined } });
+  const started = await x.tick();
+  assert.equal(started.epoch, 1);
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  x.setNow(31_000);
+  for (let i = 0; i < 4 && x.effects.spawn < 2; i++) await x.tick();
+  assert.equal(x.effects.spawn, 2, 'exactly one spawn for the original attempt and one for the reclaimed attempt');
+  x.setObservation(null);
+
+  assert.equal(x.resumes.length, 0, 'without a session there is no agent resume fallback');
+  const record = await x.cfg.state.load();
+  assert.equal(record.epoch, started.epoch + 1);
+  assert.notEqual(record.attemptId, started.attemptId);
+  assert.equal(record.phase, 'working');
+  assert.equal(record.threadId, x.spawnIds[1]);
+  assert.equal((await x.inspect()).state, 'claimed');
+  assert.equal((await x.inspect()).epoch, started.epoch + 1);
+
+  await x.tick();
+  assert.equal(x.effects.spawn, 2, 'restarting or re-ticking the reclaimed attempt does not spawn again');
+});
+
+for (const [label, result] of [
+  ['an ambiguous result', {}],
+  ['a wrong-thread result', { resumed: true, threadId: 'thr_other' }],
+  ['a thrown outcome', new Error('lost resume outcome')],
+]) {
+  test(`transient recovery cooldown never retries ${label}`, async t => {
+    const x = await transientRecoveryLab(t);
+    x.cfg.bb.resume = async packet => {
+      x.resumes.push(packet);
+      assert.equal(packet.sessionId, 'session-1');
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    await x.tick();
+    assert.equal((await x.tick()).phase, 'cooldown_wait');
+    x.setNow(31_000);
+    await x.tick();
+    assert.equal(x.resumes.length, 1);
+    await x.tick();
+    x.setNow(61_000);
+    await x.tick();
+    assert.equal(x.resumes.length, 1, 'an unconfirmed resume is quarantined, not retried');
+    assert.equal(x.effects.spawn, 1);
+  });
+}

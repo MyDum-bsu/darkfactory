@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { RotatingJournal, runDaemon } from './daemon.mjs';
+import { RotatingJournal, runDaemon, scopeLockedBoard } from './daemon.mjs';
 import { normalizeEvent } from './event-bus.mjs';
 import { createPilotSwitch } from './pilot-gate.mjs';
 import { loadSdk } from './sdk.mjs';
@@ -674,3 +674,69 @@ test('daemon loop: startup disk failure without active attempt still refuses to 
   }), /disk budget/);
   assert.equal(calls, 0);
 });
+
+async function staleScopeFixture(t, { state, stopped }) {
+  const registry = await privateDir(t);
+  const events = [];
+  const rows = [
+    { slot: 'stale-a', taskId: 'old-a', repoId: 'repo', allowedPaths: 'src/' },
+    { slot: 'stale-b', taskId: 'old-b', repoId: 'repo', allowedPaths: 'src/worker.mjs' },
+  ];
+  const key = createHash('sha256').update('repo').digest('hex');
+  const file = join(registry, `scope-${key}.json`);
+  await writeFile(file, JSON.stringify(rows), { mode: 0o600 });
+  const locked = scopeLockedBoard({}, {
+    lookup: async taskId => {
+      assert.ok(['old-a', 'old-b'].includes(taskId));
+      return { state };
+    },
+    workerStoppedEvidence: async row => {
+      assert.ok(['old-a', 'old-b'].includes(row.taskId));
+      if (stopped instanceof Error) throw stopped;
+      return stopped;
+    },
+    onExpire: async row => events.push(row),
+    registry,
+    slot: 'fresh-slot',
+    repoId: 'repo',
+  });
+  const record = { taskId: 'new-task', contract: { repo_id: 'repo', allowed_paths: 'src/' } };
+  return { registry, events, rows, file, locked, record };
+}
+
+for (const state of ['cancelled', 'completed', 'done', 'blocked']) {
+  test(`stale scope reservation expires once for terminal ${state} only with exact stopped proof`, async t => {
+    const x = await staleScopeFixture(t, { state, stopped: true });
+    await x.locked.resume(x.record);
+    assert.deepEqual(x.events.map(row => row.taskId), ['old-a', 'old-b']);
+    assert.deepEqual(x.events, x.rows, 'the exact expired rows reach onExpire');
+
+    const remaining = JSON.parse(await readFile(x.file, 'utf8'));
+    assert.deepEqual(remaining.map(row => row.taskId), ['new-task']);
+    await x.locked.resume(x.record);
+    assert.equal(x.events.length, 2, 'expiry is a one-time effect, not repeated on every resume');
+  });
+}
+
+for (const state of ['waiting', 'ready', 'claimed', 'failed', 'canceled']) {
+  test(`stale scope reservation in nonterminal ${state} retains the conflict`, async t => {
+    const x = await staleScopeFixture(t, { state, stopped: true });
+    await assert.rejects(x.locked.resume(x.record), { code: 'claim_conflict' });
+    assert.equal(x.events.length, 0);
+    assert.deepEqual(JSON.parse(await readFile(x.file, 'utf8')), x.rows);
+  });
+}
+
+for (const [label, stopped] of [
+  ['false', false],
+  ['unknown', undefined],
+  ['rejected', new Error('proof unavailable')],
+  ['truthy but not exact true', 1],
+]) {
+  test(`stale scope reservation retains the conflict when stopped proof is ${label}`, async t => {
+    const x = await staleScopeFixture(t, { state: 'completed', stopped });
+    await assert.rejects(x.locked.resume(x.record), { code: 'claim_conflict' });
+    assert.equal(x.events.length, 0);
+    assert.deepEqual(JSON.parse(await readFile(x.file, 'utf8')), x.rows);
+  });
+}
