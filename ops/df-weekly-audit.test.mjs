@@ -181,14 +181,10 @@ test('hook archives private reports; only an actionable --send contacts the pinn
   for (const cmd of ['bash', 'date', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'stat']) {
     symlinkSync(`/usr/bin/${cmd}`, join(bin, cmd));
   }
-  writeFileSync(join(bin, 'hc'), `#!${process.execPath}
-const fs = require('node:fs'), args = process.argv.slice(2);
-if (args[0] === '--version') { console.log('hc 1.0.0'); process.exit(); }
-fs.appendFileSync(process.env.CALLS, JSON.stringify(args) + '\\n');
-if (JSON.stringify(args) === JSON.stringify(['get','--json','--','t7'])) {
-  console.log(JSON.stringify({ address:'t7', state:'live', labels:{ 'herdr.space':process.env.SPACE, 'herdr.tab':'CTO' } }));
-} else if (args[0] !== 'send') process.exitCode = 1;
-`, { mode: 0o700 });
+  // The gate mounts /tmp noexec. Only link to image binaries and read-only, checked-in fixtures.
+  const fixtures = join(import.meta.dirname, 'local/test-fixtures/evolution');
+  symlinkSync(process.execPath, join(bin, 'node'));
+  symlinkSync(join(fixtures, 'hc'), join(bin, 'hc'));
   const env = { HOME: home, PATH: bin, DF_NODE: process.execPath, DF_ARCHIVE_DB: join(home, 'archive'),
     DF_BOARD_TASKS: join(home, 'tasks'), DF_OWNER_SESSION: 'owner', DF_TELEMETRY: join(home, 'rows'),
     DF_ALLOW_RELEASE_LOOKUP: '1', DF_CTO_ADDR: 't7', DF_CTO_SPACE: 'control', CALLS: calls, SPACE: 'control' };
@@ -238,7 +234,7 @@ if (JSON.stringify(args) === JSON.stringify(['get','--json','--','t7'])) {
     const at = new Date(Date.now() - 60_000).toISOString();
     for (const seq of [1, 2]) insert.run('owner', seq, 'user', 'Never hide failed checks.', at);
   } finally { archive.close(); }
-  writeFileSync(join(bin, 'curl'), '#!/bin/bash\nprintf \'%s\\n\' \'{"version":"2.0.0"}\'\n', { mode: 0o700 });
+  symlinkSync(join(fixtures, 'curl'), join(bin, 'curl'));
   const combined = ok('--dry-run');
   assert.match(combined, /herdr-core.*1\.0\.0.*2\.0\.0/);
   assert.match(combined, /Never hide failed checks\./);

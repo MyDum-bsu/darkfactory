@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('hc 1.0.0');
+} else {
+  appendFileSync(process.env.CALLS, JSON.stringify(args) + '\n');
+  if (JSON.stringify(args) === JSON.stringify(['get', '--json', '--', 't7'])) {
+    console.log(JSON.stringify({ address: 't7', state: 'live', labels: { 'herdr.space': process.env.SPACE, 'herdr.tab': 'CTO' } }));
+  } else if (args[0] !== 'send') process.exitCode = 1;
+}
