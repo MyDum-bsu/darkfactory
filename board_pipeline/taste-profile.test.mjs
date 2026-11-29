@@ -337,7 +337,7 @@ test('buildProjectContext: long AGENTS.md excerpt is bounded', async () => {
 test('buildProjectContext: real darkfactory profile and owner-taste example are valid', () => {
   const profile = loadProjectProfile(REPO_ROOT);
   assert.equal(profile.repoId, 'darkfactory');
-  assert.deepEqual(profile.stack, ['node22-esm']);
+  assert.deepEqual(profile.stack, ['node22-esm', 'sqlite-node', 'docker-rootless', 'tla-plus']);
   assert.equal(profile.l1Profile, 'node');
   assert.equal(profile.agentsMd, 'AGENTS.md');
   assert.ok(profile.taste.length >= 3);
