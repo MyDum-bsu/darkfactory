@@ -293,7 +293,9 @@ test('worker prompt embeds optional projectContext read-only before execution in
 });
 
 test('omitted taste is byte-compatible and does not need a readable worktree', () => {
-  const expected = `${spec}\n\nWorktree path: /worktree. Write JSON atomically to /outside/submission.json and end the turn. Preserve field types: ${JSON.stringify(handoff)}\nDo not touch other threads or boards.\n`;
+  const expected = `${spec}\n` +
+    `Optional progress only: atomically write {"text":"one short status line"} to checkpoint.json beside submission.json. If available, the factory helper is node ops/df-checkpoint.mjs --inbox DIR --text TEXT, where DIR is this attempt's handoff directory. Do not include secrets. This note is not a submission.\n` +
+    `\nWorktree path: /worktree. Write JSON atomically to /outside/submission.json and end the turn. Preserve field types: ${JSON.stringify(handoff)}\nDo not touch other threads or boards.\n`;
   assert.equal(workerIntakePrompt(worker), expected);
   assert.equal(workerIntakePrompt({ ...worker, tasteProfile: null }), expected);
 });
@@ -327,7 +329,7 @@ test('taste opt-in loads both layers, bounds the whole block and preserves the e
   for (const [maxChars, cap] of [[220, 220], [10000, 4096]]) {
     const cut = workerIntakePrompt({ ...args, tasteProfile: { ...tasteProfile, maxChars } });
     const at = cut.indexOf(start);
-    const end = cut.indexOf('\n\nWorktree path:', at);
+    const end = cut.indexOf('\nOptional progress only:', at);
     assert.ok(at > 0 && end > at);
     assert.ok(end - at <= cap);
     assert.ok(cut.slice(at, end).endsWith('…[truncated]'));
