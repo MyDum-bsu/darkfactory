@@ -29,6 +29,11 @@ export const checking = () => true;
 export const panes = () => host.panes ?? [];
 export const terminals = () => host.terminals ?? [];
 export const agents = () => [], keys = agents;
+export const knownAgents = async (...args) => host.knownAgents ? host.knownAgents(...args) : [];
+export const watchFolder = () => Object.assign(new Promise(() => {}), { cancel() {} });
+export const hc = async () => ({ code: 0, stdout: '{"machines":[]}', stderr: '' });
+export const closeOverlay = () => {};
+export const appHome = () => '';
 export const notify = notice => (host.notifications ??= []).push(notice);
 export const theme = () => ({}), settings = theme;
 export const props = () => host.props ?? {};
@@ -58,7 +63,10 @@ export function div() {
         else if (key === 'child') target.kids.push(args[0]);
         else if (key === 'children') target.kids.push(...args[0]);
         else if (key === 'when' && args[0]) args[1](el);
-        else if (key.startsWith('on_')) target.events[key] = args.at(-1);
+        else if (key.startsWith('on_')) {
+          target.events[key] = args.at(-1);
+          if (typeof args[0] === 'string') target.events[`${key}:${args[0]}`] = args.at(-1);
+        }
         return el;
       };
     },

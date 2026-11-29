@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, writeFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
@@ -14,20 +14,32 @@ import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map
 import * as map from './factory-map-v4.mjs';
 import * as deploy from './deploy-herdr.mjs';
 
-const native = registerHooks({
-  resolve(id, context, next) {
-    if (['herdr', 'gpui-base', 'gpui-kit'].includes(id) &&
-        context.parentURL?.startsWith(new URL('./app/mods/', import.meta.url).href)) {
-      return { url: new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href, shortCircuit: true };
-    }
-    return next(id, context);
-  },
-});
+function nativeWorkspaceHooks() {
+  return registerHooks({
+    resolve(id, context, next) {
+      if (['herdr', 'gpui-base', 'gpui-kit'].includes(id) &&
+          context.parentURL?.startsWith(new URL('./app/mods/', import.meta.url).href)) {
+        return { url: new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href, shortCircuit: true };
+      }
+      return next(id, context);
+    },
+  });
+}
+const native = nativeWorkspaceHooks();
 const [{ default: Tabs, NavigationHistory }, { default: Status }, { default: FactoryMap }, { default: TaskCard }, links] =
   await Promise.all([
     ...['df-tabs', 'df-status', 'factory-map', 'task-card'].map(name => import(`./app/mods/${name}/main.js`)),
     import('./app/mods/remote-links/link.js'),
   ]).finally(() => native.deregister());
+
+async function importWorkspaceMod(name, entry = 'main.js') {
+  const hooks = nativeWorkspaceHooks();
+  try {
+    return await import(`./app/mods/${name}/${entry}`);
+  } finally {
+    hooks.deregister();
+  }
+}
 
 function workspace() {
   host.shared.clear();
@@ -41,6 +53,7 @@ function workspace() {
   host.terminals = null;
   host.notifications = null;
   host.props = null;
+  host.knownAgents = null;
   host.scrollHandles = [];
   host.spaces = [
     { id: 'control', name: 'CTO', active: true, tabs: [{ id: 'map', name: 'Factory Map', active: true }] },
@@ -66,6 +79,26 @@ const spawnCx = (tasks = []) => ({
   },
 });
 const clickWithSpawn = (node, cx = spawnCx()) => node.events.on_click({}, cx);
+const viewCx = (tasks = []) => Object.assign(spawnCx(tasks), {
+  focus_handle: () => ({ focus() {} }),
+  timer: { every() {} },
+  write_to_clipboard() {},
+});
+const initWorkspaceView = async view => {
+  const tasks = [];
+  view.init?.({}, viewCx(tasks));
+  await Promise.all(tasks);
+};
+const activateRow = async node => {
+  const tasks = [];
+  const cx = spawnCx(tasks);
+  if (typeof node.events.on_click === 'function') clickWithSpawn(node, cx);
+  else {
+    node.events['on_mouse_down:left']?.({}, cx);
+    node.events['on_mouse_up:left']?.({}, cx);
+  }
+  await Promise.all(tasks);
+};
 const stubRaster = t => {
   const originalStroke = PathBuilder.stroke;
   const originalFill = PathBuilder.fill;
@@ -1702,14 +1735,216 @@ const simpleApp = {
   'keys.json': '{"host":"__DF_HOST__"}',
 };
 
+
+test('declarative roles: Status publishes exact telemetry roles and clears stale values', async t => {
+  workspace();
+  const registry = {
+    schemaVersion: 1,
+    roles: [{
+      id: 'tracker', label: 'Tracker', tabName: 'tracker', spaces: ['MO Tracker'],
+      machine: 'cloud-worker', folder: '/srv/opt', prompt: 'unit text', hibernateAfterMin: 45,
+    }],
+  };
+  const expected = structuredClone(registry);
+  const payloads = [{ roles: registry }, {}, 'failure'];
+  host.execImpl = async () => {
+    const payload = payloads.shift();
+    if (payload === 'failure') throw Error('telemetry unavailable');
+    return { code: 0, stdout: JSON.stringify(payload) };
+  };
+  const fetches = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => {
+    fetches.push(args);
+    throw Error('snapshot offline in unit test');
+  });
+  const status = new Status();
+
+  await status.refresh();
+  assert.deepEqual(host.shared.get('df.roles'), expected);
+  await status.refresh();
+  assert.equal(host.shared.get('df.roles'), null, 'a telemetry payload without roles must clear stale roles');
+  await status.refresh();
+  assert.equal(host.shared.get('df.roles'), null, 'failed telemetry must not resurrect stale roles');
+  assert.equal(fetches.length, 3);
+});
+
+const roleSpaceFixture = () => ({
+  space: { id: 'opt', name: 'MO Tracker', machine: 'cloud-worker', folder: '/srv/opt', active: true, tabs: [] },
+  registry: {
+    schemaVersion: 1,
+    roles: [{
+      id: 'tracker', label: 'Tracker', tabName: 'tracker', spaces: ['MO Tracker'],
+      machine: 'cloud-worker', folder: '/srv/opt', prompt: 'unit text', hibernateAfterMin: 45,
+    }],
+  },
+});
+const expectedRoleLaunch = ['tab.new', {
+  space: 'opt',
+  name: 'tracker',
+  folder: '/srv/opt',
+  argv: ['agy', '--dangerously-skip-permissions', '-i', 'unit text'],
+}];
+
+test('declarative roles: menu, sidebar selection and popup clean session launch through the UI', async () => {
+  const [{ default: NewMenu }, { default: Spaces }] = await Promise.all([
+    importWorkspaceMod('new-menu'),
+    importWorkspaceMod('spaces'),
+  ]);
+  workspace();
+  const { space, registry } = roleSpaceFixture();
+  host.spaces = [space];
+  host.shared.set('df.roles', registry);
+
+  const menu = new NewMenu();
+  await initWorkspaceView(menu);
+  const sidebar = new Spaces();
+  await initWorkspaceView(sidebar);
+  const menuTree = menu.render();
+  const sidebarTree = sidebar.render();
+  const menuRole = byId(menuTree, 'role-tracker-new');
+  const sideRole = byId(sidebarTree, 'space-role-opt-tracker');
+  assert.ok(menuRole, 'NewMenu role row missing');
+  assert.ok(sideRole, 'Spaces role row missing');
+  assert.deepEqual(host.actions, [], 'rendering must not launch or select anything');
+
+  const menuTasks = [];
+  clickWithSpawn(menuRole, spawnCx(menuTasks));
+  await Promise.all(menuTasks);
+  assert.deepEqual(host.actions.filter(([action]) => action === 'tab.new'), [expectedRoleLaunch]);
+  const created = space.tabs.find(tab => tab.name === 'tracker');
+  assert.ok(created, 'test host did not materialize the fresh role tab');
+
+  await activateRow(sideRole);
+  assert.deepEqual(host.actions.filter(([action]) => action === 'tab.select'), [
+    ['tab.select', { id: created.id }],
+  ]);
+  assert.equal(host.actions.filter(([action]) => action === 'tab.new').length, 1,
+    'selecting an existing sidebar session must not spawn a duplicate');
+
+  const beforePopup = host.actions.length;
+  host.execCalls = [];
+  host.execImpl = request => {
+    assert.equal(request?.mod, 'spaces');
+    assert.equal(request?.kind, 'popup');
+    assert.deepEqual(request?.props, { roleMenu: { spaceId: 'opt', roleId: 'tracker' } });
+    host.props = request.props;
+    return { code: 0 };
+  };
+  const rightClick = sideRole.events['on_mouse_down:right'];
+  assert.equal(typeof rightClick, 'function', 'role row must own a right-mouse handler');
+  rightClick({}, { notify() {}, stop_propagation() {} });
+  assert.equal(host.execCalls.length, 1, 'right click must open the Spaces popup through openOverlay');
+  assert.equal(host.actions.length, beforePopup, 'opening the popup must not launch a session');
+
+  const popup = new Spaces();
+  await initWorkspaceView(popup);
+  const popupTree = popup.render();
+  assert.match(textOf(popupTree), /New clean session/);
+  const clean = byId(popupTree, 'role-clean');
+  assert.ok(clean, 'popup clean-session action missing');
+  const cleanTasks = [];
+  clickWithSpawn(clean, spawnCx(cleanTasks));
+  await Promise.all(cleanTasks);
+  assert.deepEqual(host.actions.filter(([action]) => action === 'tab.new'), [
+    expectedRoleLaunch,
+    expectedRoleLaunch,
+  ]);
+});
+
+test('declarative roles: NewMenu shows installed inventory only, never unavailable program definitions', async () => {
+  const { default: NewMenu } = await importWorkspaceMod('new-menu');
+  workspace();
+  const { space } = roleSpaceFixture();
+  host.spaces = [space];
+  host.knownAgents = async () => [
+    { key: 'installed-fixture', name: 'Installed Fixture', run: ['installed-fixture'], installed: true, icon: 'mods/missing.svg' },
+    { key: 'missing-fixture', name: 'Missing Fixture', run: ['missing-fixture'], installed: false, icon: 'mods/missing.svg' },
+  ];
+  const menu = new NewMenu();
+  await initWorkspaceView(menu);
+  const rendered = menu.render();
+  assert.match(textOf(rendered), /Installed Fixture/);
+  assert.doesNotMatch(textOf(rendered), /Missing Fixture|not installed/i);
+});
+
+test('declarative roles: stale or absent registry rows are inert and generic Terminal remains', async () => {
+  const [{ default: NewMenu }, { default: Spaces }] = await Promise.all([
+    importWorkspaceMod('new-menu'),
+    importWorkspaceMod('spaces'),
+  ]);
+
+  workspace();
+  const { space, registry } = roleSpaceFixture();
+  host.spaces = [space];
+  host.shared.set('df.roles', registry);
+  const staleMenu = new NewMenu();
+  await initWorkspaceView(staleMenu);
+  const staleSidebar = new Spaces();
+  await initWorkspaceView(staleSidebar);
+  const staleMenuRow = byId(staleMenu.render(), 'role-tracker-new');
+  const staleSidebarRow = byId(staleSidebar.render(), 'space-role-opt-tracker');
+  assert.ok(staleMenuRow);
+  assert.ok(staleSidebarRow);
+  host.shared.delete('df.roles');
+  await activateRow(staleMenuRow);
+  await activateRow(staleSidebarRow);
+  assert.equal(host.actions.some(([action]) => action === 'tab.new'), false,
+    'a row rendered from a now-missing registry must not launch');
+
+  workspace();
+  host.spaces = [roleSpaceFixture().space];
+  const menu = new NewMenu();
+  await initWorkspaceView(menu);
+  const sidebar = new Spaces();
+  await initWorkspaceView(sidebar);
+  const menuTree = menu.render();
+  const sidebarTree = sidebar.render();
+  assert.match(textOf(menuTree), /Terminal/);
+  assert.equal(byId(menuTree, 'role-tracker-new'), undefined);
+  assert.equal(byId(sidebarTree, 'space-role-opt-tracker'), undefined);
+  assert.deepEqual(host.actions, []);
+});
+
+test('declarative roles: PDF clicks open the unique source Space in file-preview without SSH or shell exec', async () => {
+  workspace();
+  host.spaces = [
+    { id: 'other', name: 'Other', machine: 'cloud-worker', folder: '/srv/other', tabs: [] },
+    { id: 'opt', name: 'MO Tracker', machine: 'cloud-worker', folder: '/srv/opt', tabs: [] },
+  ];
+  const result = await links.handleLink({
+    link: fileLink('/srv/opt/report.pdf'),
+    source: { machine: 'cloud-worker', space: 'opt', cwd: '/srv/opt' },
+  });
+  assert.equal(result, 'handled');
+  const created = host.actions.find(([action]) => action === 'tab.new');
+  assert.ok(created, 'PDF click must create a file-preview tab');
+  assert.equal(created[1].mod, 'file-preview');
+  assert.equal(created[1].space, 'opt');
+  assert.equal(created[1].props?.sourcePath, '/srv/opt/report.pdf');
+  assert.equal(created[1].props?.machine, 'cloud-worker');
+  assert.equal(host.execCalls.length, 0, 'PDF preview must not use ssh, scp or a shell helper');
+});
+
 test('Herdr app: snapshot is complete, parseable and free of network identity', async () => {
   const root = join(repoRoot, 'ops/herdr/app');
   const { files, nonregular } = await listTree(root);
   assert.deepEqual(nonregular, [], `non-regular snapshot entries: ${nonregular.join(', ')}`);
-  assert.equal(files.length, 36, `snapshot file count; files: ${files.join(', ')}`);
+  assert.equal(files.length, 45, `snapshot file count; files: ${files.join(', ')}`);
   assert.ok(files.includes('mods/factory-map/workspace.js'), 'factory-map workspace.js missing');
+  assert.ok(files.includes('programs.json'), 'programs.json missing');
+  for (const name of [
+    'programs.json',
+    'mods/file-preview/main.js',
+    'mods/file-preview/mod.json',
+    'mods/file-preview/render.py',
+    'mods/new-menu/main.js',
+    'mods/new-menu/mod.json',
+    'mods/spaces/main.js',
+    'mods/spaces/mod.json',
+    'mods/spaces/roles.js',
+  ]) assert.ok(files.includes(name), `${name} missing`);
   const mods = [...new Set(files.filter(name => name.startsWith('mods/')).map(name => name.split('/')[1]))].sort();
-  assert.deepEqual(mods, ['df-status', 'df-tabs', 'factory-map', 'remote-links', 'task-card']);
+  assert.deepEqual(mods, ['df-status', 'df-tabs', 'factory-map', 'file-preview', 'new-menu', 'remote-links', 'spaces', 'task-card']);
   assert.deepEqual(files.filter(name => name.startsWith('themes/')), [
     'themes/darkfactory-atlas.json', 'themes/darkfactory-obsidian.json',
   ]);
@@ -1717,6 +1952,15 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     'layouts/darkfactory-wide.json', 'layouts/darkfactory.json',
   ]);
   assert.ok(files.includes('keys.json'), 'keys.json missing');
+  const programs = JSON.parse(await readFile(join(root, 'programs.json'), 'utf8'));
+  for (const [key, run] of Object.entries({
+    antigravity: ['agy', '--dangerously-skip-permissions'],
+    devin: ['devin'],
+    pi: ['pi'],
+  })) {
+    assert.ok(programs.programs?.[key], `programs.json missing ${key}`);
+    assert.deepEqual(programs.programs[key].run, run, `programs.json ${key} run definition`);
+  }
   for (const mod of mods) {
     assert.ok(files.includes(`mods/${mod}/mod.json`));
     assert.ok(files.includes(`mods/${mod}/${mod === 'remote-links' ? 'link' : 'main'}.js`));
@@ -1736,9 +1980,58 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     if (name.endsWith('.json')) {
       try { JSON.parse(content); } catch { violations.push(`${name}:invalid_json`); }
     }
+    if (/\.(?:js|mjs)$/.test(name)) {
+      const syntax = spawnSync(process.execPath, ['--input-type=module', '--check', '-'], {
+        input: content,
+        encoding: 'utf8',
+      });
+      if (syntax.status !== 0) violations.push(`${name}:invalid_js`);
+    }
     for (const [kind, pattern] of forbidden) if (pattern.test(content)) violations.push(`${name}:${kind}`);
   }
   assert.deepEqual(violations, [], violations.join(', '));
+});
+
+
+test('preview renderer: staged files carry cached rotate, 180dpi RGB inversion and ctrl-wheel behavior', async () => {
+  const root = join(repoRoot, 'ops/herdr/app');
+  const [renderPy, previewMain] = await Promise.all([
+    readFile(join(root, 'mods/file-preview/render.py'), 'utf8'),
+    readFile(join(root, 'mods/file-preview/main.js'), 'utf8'),
+  ]);
+  assert.match(renderPy, /"pdftoppm", "-png", "-r", "180"/);
+  assert.match(renderPy, /ImageOps\.invert\(im\)/);
+  assert.match(previewMain, /on_scroll_wheel\(handleWheel\)/);
+  assert.match(previewMain, /e\?\.modifiers\?\.control/);
+  assert.match(previewMain, /args\.push\(String\(this\.lastMtime\)\)/);
+
+});
+
+test('preview renderer: deploy installs 0700, restores mode for identical bytes and rejects invalid rendered Python', async t => {
+  const fixture = await appFixture(t, {
+    'mods/file-preview/render.py': 'print("preview renderer fixture")\n',
+  });
+  const source = join(fixture.repoRoot, 'ops/herdr/app/mods/file-preview/render.py');
+  await chmod(source, 0o755);
+  const plan = await deploy.planAppDeploy(appOptions(fixture, {}));
+  assert.equal(plan.files.length, 1);
+  await deploy.applyAppDeploy(plan, { apply: true });
+  const target = join(fixture.targetDir, 'mods/file-preview/render.py');
+  const rendered = await readFile(target);
+  assert.equal((await stat(target)).mode & 0o777, 0o700);
+
+  await chmod(target, 0o644);
+  await deploy.applyAppDeploy(plan, { apply: true });
+  assert.equal((await stat(target)).mode & 0o777, 0o700);
+  assert.deepEqual(await readFile(target), rendered);
+
+  const invalid = await appFixture(t, {
+    'mods/file-preview/render.py': 'value = __DF_HOST__\n',
+  });
+  await assert.rejects(
+    deploy.planAppDeploy(appOptions(invalid, { HOST: ')' })),
+    error => /python|render\.py|rendered/i.test(error.message),
+  );
 });
 
 test('Herdr app: API renders nested files without execution and preserves backups idempotently', async t => {
