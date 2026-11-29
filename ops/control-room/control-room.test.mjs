@@ -2386,6 +2386,385 @@ test('owner write-api: ошибка port → 502, ответ не кэшируе
     });
 });
 
+
+test('Needs You: answer-batch is fail-closed, validates atomically and enforces transport guards', async () => {
+  const path = '/api/owner/answer-batch';
+  const post = (base, items, options) => jsonPost(base, path, { items }, options);
+  const item = { id: 'q1', taskId: 'T1', answer: 'approve', choice: 'approve', idempotencyKey: 'k1' };
+  const valid = [item];
+  const answerActions = (calls = []) => ({
+    answer: async (taskId, payload) => { calls.push(['answer', taskId, payload]); return { recorded: true }; },
+  });
+
+  for (const [deps, label] of [
+    [{}, 'disabled by default'],
+    [{ ownerWriteToken: WRITE_TOKEN }, 'token without ownerActions'],
+    [{ ownerWriteToken: WRITE_TOKEN, ownerActions: {} }, 'missing answer method'],
+  ]) {
+    await withServer(deps, async (server, base) => {
+      const res = await post(base, valid);
+      assert.equal(res.status, 403, label);
+      assert.equal(JSON.parse(res.body).error, 'write_api_disabled');
+    });
+  }
+
+  const calls = [];
+  await withServer({ ownerWriteToken: WRITE_TOKEN, ownerActions: answerActions(calls) }, async (server, base) => {
+    for (const token of [null, 'wrong']) {
+      const res = await jsonPost(base, path, '{not valid json', { token });
+      assert.equal(res.status, 403, token === null ? 'missing bearer wins over bad body' : 'wrong bearer wins over bad body');
+    }
+    const alien = await post(base, valid, { headers: { Origin: 'https://evil.example.com' } });
+    assert.equal(alien.status, 403);
+    const plain = await httpPost(`${base}${path}`, {
+      headers: { 'Content-Type': 'text/plain', Authorization: `Bearer ${WRITE_TOKEN}` },
+      body: JSON.stringify({ items: valid }) });
+    assert.equal(plain.status, 415);
+    const fat = await post(base, [{ ...item, answer: 'x'.repeat(17 * 1024) }]);
+    assert.equal(fat.status, 413);
+    assert.equal(calls.length, 0);
+
+    const validSecond = { ...item, id: 'q2', taskId: 'T2', idempotencyKey: 'k2' };
+    const invalidItemLists = [
+      [],
+      Array.from({ length: 21 }, (_, i) => ({ ...item, id: `q${i}`, taskId: `T${i}`, idempotencyKey: `k${i}` })),
+      null,
+      [null],
+      [{ ...item, taskId: 'bad id!' }],
+      [{ ...item, answer: 42 }],
+      [item, { ...validSecond, idempotencyKey: undefined }],
+      [item, { ...validSecond, idempotencyKey: '   ' }],
+    ];
+    for (const items of invalidItemLists) {
+      const res = await post(base, items);
+      assert.equal(res.status, 400, JSON.stringify(items)?.slice(0, 120));
+      assert.equal(calls.length, 0, 'invalid batch must be rejected before any owner action');
+    }
+  });
+});
+
+test('Needs You: answer-batch accepts twenty unique items and serializes mixed results without caching failure', async () => {
+  const path = '/api/owner/answer-batch';
+  const post = (base, items, options) => jsonPost(base, path, { items }, options);
+  const item = { id: 'q1', taskId: 'T1', answer: 'approve', choice: 'approve', idempotencyKey: 'k1' };
+  const starts = [];
+  const calls = [];
+  let active = false;
+  let overlap = false;
+  let rejectT2 = true;
+  const ownerActions = {
+    answer: async (taskId, payload) => {
+      calls.push([taskId, payload]);
+      if (active) overlap = true;
+      active = true;
+      starts.push(taskId);
+      await new Promise(resolve => setImmediate(resolve));
+      active = false;
+      if (taskId === 'T2' && rejectT2) throw new Error('board unreachable');
+      return { recorded: true };
+    },
+  };
+
+  await withServer({ ownerWriteToken: WRITE_TOKEN, ownerActions }, async (server, base) => {
+    const twenty = Array.from({ length: 20 }, (_, i) => ({
+      id: `bulk-${i}`, taskId: `B${i}`, answer: 'approve', choice: 'approve', idempotencyKey: `bulk-${i}`,
+    }));
+    const bulk = await post(base, twenty);
+    assert.equal(bulk.status, 200);
+    assert.deepEqual(JSON.parse(bulk.body), {
+      ok: true,
+      results: twenty.map(({ id }) => ({ id, status: 'applied' })),
+    });
+    assert.equal(calls.length, 20);
+
+    calls.length = 0;
+    starts.length = 0;
+    const q2 = { ...item, id: 'q2', taskId: 'T2', idempotencyKey: 'k2' };
+    const q3 = { ...item, id: 'q3', taskId: 'T3', idempotencyKey: 'k3' };
+    const mixed = await post(base, [item, item, q2, q3]);
+    assert.equal(mixed.status, 200);
+    assert.deepEqual(JSON.parse(mixed.body), {
+      ok: false,
+      results: [
+        { id: 'q1', status: 'applied' },
+        { id: 'q1', status: 'duplicate' },
+        { id: 'q2', status: 'rejected', error: 'action_failed' },
+        { id: 'q3', status: 'applied' },
+      ],
+    });
+    assert.equal(overlap, false, 'ownerActions.answer calls must never overlap');
+    assert.deepEqual(starts, ['T1', 'T2', 'T3']);
+
+    rejectT2 = false;
+    const retry = await post(base, [q2]);
+    assert.equal(retry.status, 200);
+    assert.deepEqual(JSON.parse(retry.body), {
+      ok: true,
+      results: [{ id: 'q2', status: 'applied' }],
+    });
+    assert.deepEqual(starts, ['T1', 'T2', 'T3', 'T2'], 'failed T2 is retried rather than cached');
+  });
+});
+
+test('Needs You: answer-batch shares answer idempotency with completed and simultaneous single answers', async () => {
+  const path = '/api/owner/answer-batch';
+  const post = (base, items, options) => jsonPost(base, path, { items }, options);
+  const item = { id: 'q1', taskId: 'T1', answer: 'approve', choice: 'approve', idempotencyKey: 'shared-key' };
+  const single = { taskId: 'T1', answer: 'approve', idempotencyKey: 'shared-key' };
+
+  const completedCalls = [];
+  await withServer({ ownerWriteToken: WRITE_TOKEN, ownerActions: makeOwnerActions(completedCalls) }, async (server, base) => {
+    const first = await jsonPost(base, '/api/owner/answer', single);
+    assert.equal(first.status, 200);
+    const replay = await post(base, [item]);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(JSON.parse(replay.body), {
+      ok: true,
+      results: [{ id: 'q1', status: 'duplicate' }],
+    });
+    assert.equal(completedCalls.length, 1);
+  });
+
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let racingCalls = 0;
+  const racingActions = {
+    answer: async () => {
+      racingCalls += 1;
+      await gate;
+      return { recorded: true };
+    },
+  };
+  await withServer({ ownerWriteToken: WRITE_TOKEN, ownerActions: racingActions }, async (server, base) => {
+    const singlePromise = jsonPost(base, '/api/owner/answer', single);
+    const batchPromise = post(base, [item]);
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    const [singleReplay, batchReplay] = await Promise.all([singlePromise, batchPromise]);
+    assert.equal(singleReplay.status, 200);
+    assert.equal(batchReplay.status, 200);
+    assert.equal(racingCalls, 1, 'simultaneous single/batch retry executes one side effect');
+    const singleBody = JSON.parse(singleReplay.body);
+    const batchBody = JSON.parse(batchReplay.body);
+    const duplicates = (singleBody.deduplicated === true ? 1 : 0) +
+      (batchBody.results?.[0]?.status === 'duplicate' ? 1 : 0);
+    assert.equal(duplicates, 1);
+  });
+});
+
+const NEEDS_YOU_WEEKLY_UNTIL = '2026-01-31T00:00:00.000Z';
+const writeNeedsYouWeeklyReport = (path, proposals) => writeFile(path, JSON.stringify({
+  window: { untilInclusive: NEEDS_YOU_WEEKLY_UNTIL },
+  topReworkCauses: [],
+  topFailureCauses: [],
+  proposals,
+}));
+const needsYouDrift = () => ({
+  driftDetected: true,
+  unmergedBranches: [{ branch: 'feat/test' }],
+  dirtyWorktrees: [],
+});
+
+test('Needs You: snapshot exposes actionable inbox rows while leaving needsOwner unchanged', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-needs-you-'));
+  const weeklyAuditPath = join(dir, 'weekly-report.json');
+  const questionPayload = {
+    schema: 'darkfactory.question.v1',
+    question_id: 'Q-1',
+    prompt: 'Approve release?',
+    evidence: 'candidate evidence',
+    decisions: ['approve', 'decline'],
+  };
+  const rawTask = (id, state, title, task = {}, labels = {}) => ({
+    message: {
+      id,
+      channel: 'darkfactory',
+      text: title,
+      labels: { 'board.task': state, ...labels },
+      task: { state, ...task },
+    },
+    replies: 0,
+    last: null,
+  });
+  const sourceTasks = [
+    rawTask('42', 'blocked', 'Release decision', {
+      blocked: { kind: 'needs_input', reason: JSON.stringify(questionPayload) },
+    }),
+    rawTask('43', 'blocked', 'Plain blocked card', {
+      blocked: { kind: 'dependency', reason: 'Waiting for dependency' },
+    }, { project: 'darkfactory' }),
+    rawTask('44', 'hold', 'Held question', {
+      blocked: { kind: 'needs_input', reason: JSON.stringify({ ...questionPayload, question_id: 'Q-hold' }) },
+    }),
+    rawTask('45', 'awaiting_answer', 'Awaiting answer', {
+      question: { question_id: 'Q-await', prompt: 'Continue?', evidence: 'trace', decisions: ['approve', 'decline'] },
+    }),
+    rawTask('46', 'completed', 'Completed receipt', {
+      result: JSON.stringify({ candidate_sha: 'a'.repeat(40) }),
+    }),
+  ];
+  const fetchImpl = async url => {
+    if (String(url).includes('/events')) return { ok: false, status: 503, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ tasks: sourceTasks, cursor: null }) };
+  };
+  const observer = createBoardObserver({ boardUrl: 'http://board', channels: ['darkfactory'], fetchImpl });
+  await writeNeedsYouWeeklyReport(weeklyAuditPath, [
+    { kind: 'taste_rule', status: 'pending_owner_approval', text: 'Check receipts' },
+  ]);
+
+  try {
+    await withServer({
+      projects: [{ repo_id: 'darkfactory', channel: 'darkfactory' }],
+      boardTasksProvider: observer.fetchTasks,
+      bbThreadsProvider: async () => [],
+      telemetryProvider: async () => null,
+      modelsProvider: null,
+      finopsProvider: null,
+      branchDriftProvider: async () => needsYouDrift(),
+      netHealth: { snapshot: async () => ({
+        probes: [{ name: 'auth', http: 401, status: 'ok', stale: false }],
+      }) },
+      weeklyAuditPath,
+    }, async (server, base) => {
+      const res = await httpGet(`${base}/api/snapshot`);
+      assert.equal(res.status, 200);
+      const snap = JSON.parse(res.body);
+      const owner = snap.needsOwner.find(row => String(row.task_id) === '42');
+      assert.ok(owner);
+      assert.equal(owner.cli, 'question-gate answer Q-1');
+      assert.equal(owner.action, undefined, 'legacy needsOwner rows are not rewritten into Needs You rows');
+
+      assert.ok(Array.isArray(snap.needsYou), 'snapshot.needsYou must be an array');
+      assert.equal(snap.needsYouCount, snap.needsYou.length);
+      assert.equal(new Set(snap.needsYou.map(row => row.id)).size, snap.needsYou.length, 'Needs You ids must be unique');
+      assert.deepEqual([...new Set(snap.needsYou.map(row => row.kind))].sort(), [
+        'auth_health', 'blocked_task', 'evolution_digest', 'question', 'release_ready',
+      ]);
+
+      const byTask = taskId => snap.needsYou.find(row => row.taskId === taskId);
+      const question = byTask('42');
+      const plain = byTask('43');
+      assert.ok(question, 'missing Board question row');
+      assert.ok(plain, 'missing plain blocked row');
+      const fieldSet = ['action', 'evidence', 'id', 'kind', 'options', 'project', 'prompt', 'severity', 'taskId', 'title'];
+      for (const row of [question, plain]) assert.deepEqual(Object.keys(row).sort(), fieldSet);
+      assert.equal(question.kind, 'question');
+      assert.equal(question.severity, 'warning');
+      assert.equal(question.project, 'darkfactory');
+      assert.equal(question.title, 'Release decision');
+      assert.equal(question.prompt, 'Approve release?');
+      assert.equal(question.evidence, 'candidate evidence');
+      assert.deepEqual(question.options, ['approve', 'decline']);
+      assert.deepEqual(question.action, {
+        type: 'answer',
+        questionId: 'Q-1',
+        cli: 'question-gate answer Q-1',
+      });
+      assert.equal(plain.kind, 'blocked_task');
+      assert.equal(plain.project, 'darkfactory');
+      assert.notEqual(plain.action?.type, 'answer');
+      for (const [taskId, questionId] of [['44', 'Q-hold'], ['45', 'Q-await']]) {
+        const row = byTask(taskId);
+        assert.ok(row, `missing ${taskId} question row`);
+        assert.equal(row.action?.type, 'answer');
+        assert.equal(row.action?.questionId, questionId);
+      }
+      assert.equal(byTask('46'), undefined, 'completed receipt alone does not request a release');
+
+      const nonTasks = snap.needsYou.filter(row => row.taskId == null);
+      assert.deepEqual(nonTasks.map(row => row.kind).sort(), ['auth_health', 'evolution_digest', 'release_ready']);
+      for (const row of nonTasks) assert.notEqual(row.action?.type, 'answer', 'non-task rows never use answer actions');
+      assert.ok(nonTasks.find(row => row.kind === 'evolution_digest').evidence.includes('Check receipts'));
+    });
+  } finally {
+    observer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Needs You: polls drop stale release and digest rows; partial board auth failure is explicit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-needs-you-poll-'));
+  const weeklyAuditPath = join(dir, 'weekly-report.json');
+  const releaseTask = {
+    task_id: '46',
+    state: 'completed',
+    channel: 'darkfactory',
+    title: 'Release candidate',
+    labels: { project: 'darkfactory' },
+    receiptSha: 'a'.repeat(40),
+  };
+  let boardResult = { ok: true, status: 200, tasks: [releaseTask] };
+  await writeNeedsYouWeeklyReport(weeklyAuditPath, [
+    { kind: 'taste_rule', status: 'pending_owner_approval', text: 'Check receipts' },
+  ]);
+  try {
+    await withServer({
+      projects: [{ repo_id: 'darkfactory', channel: 'darkfactory' }],
+      boardTasksProvider: async () => boardResult,
+      bbThreadsProvider: async () => [],
+      telemetryProvider: async () => null,
+      modelsProvider: null,
+      finopsProvider: null,
+      branchDriftProvider: async () => needsYouDrift(),
+      weeklyAuditPath,
+    }, async (server, base) => {
+      const snap = async () => JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
+      const hasRelease = value => value.needsYou?.some(row => row.kind === 'release_ready') === true;
+      const hasDigest = value => value.needsYou?.some(row => row.kind === 'evolution_digest') === true;
+      const first = await snap();
+      assert.equal(hasRelease(first), true, 'healthy poll exposes release_ready drift');
+      assert.equal(hasDigest(first), true, 'initial evolution digest');
+
+      boardResult = { ok: true, status: 200, tasks: [{ ...releaseTask, state: 'claimed' }] };
+      await writeNeedsYouWeeklyReport(weeklyAuditPath, []);
+      const second = await snap();
+      assert.equal(hasRelease(second), false, 'claimed task suppresses release_ready');
+      assert.equal(hasDigest(second), false, 'empty weekly report removes digest');
+
+      boardResult = {
+        ok: false,
+        status: 401,
+        code: 'board_unauthorized',
+        error: 'GET /tasks → 401',
+        tasks: [releaseTask],
+      };
+      const failed = await snap();
+      assert.equal(failed.boardStatus.ok, false);
+      assert.ok(failed.needsYou?.some(row => row.kind === 'auth_health'), 'partial board auth failure is visible');
+      assert.equal(hasRelease(failed), false, 'unhealthy poll suppresses release_ready');
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Needs You: idle healthy snapshot has an empty inbox', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-needs-you-clean-'));
+  const weeklyAuditPath = join(dir, 'weekly-report.json');
+  await writeNeedsYouWeeklyReport(weeklyAuditPath, []);
+  try {
+    await withServer({
+      boardTasksProvider: async () => [],
+      bbThreadsProvider: async () => [],
+      telemetryProvider: async () => null,
+      modelsProvider: null,
+      finopsProvider: null,
+      branchDriftProvider: async () => ({ driftDetected: false, unmergedBranches: [], dirtyWorktrees: [] }),
+      netHealth: { snapshot: async () => ({
+        probes: [{ name: 'auth', http: 200, status: 'ok', stale: false }],
+      }) },
+      weeklyAuditPath,
+    }, async (server, base) => {
+      const snap = JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
+      assert.equal(snap.boardStatus.ok, true);
+      assert.deepEqual(snap.needsYou, []);
+      assert.equal(snap.needsYouCount, 0);
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // --- P0/P1 reliability/security regressions ---------------------------------
 
 test('origin-guard: Sec-Fetch-Site cross-site/same-site GET rejected, CLI absent allowed', async () => {

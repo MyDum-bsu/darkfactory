@@ -1492,3 +1492,210 @@ test('Herdr app: git provenance accepts clean requested files and rejects dirty 
   await rm(join(fixture.repoRoot, 'ops/herdr/app/keys.json'));
   await assert.rejects(deploy.planAppDeploy(options), error => /git|missing|keys\.json/i.test(error.message));
 });
+
+const needsYouRow = () => ({
+  id: 'q1',
+  kind: 'question',
+  severity: 'warning',
+  project: 'darkfactory',
+  taskId: '42',
+  title: 'Decision <b>',
+  prompt: 'Choose <x>',
+  evidence: 'trace',
+  options: ['approve', 'decline'],
+  action: { type: 'answer', questionId: 'Q-1', cli: 'question-gate answer Q-1' },
+});
+const needsYouSnap = (overrides = {}) => ({
+  ...darkfactorySnap(),
+  running: [],
+  queued: [],
+  needsOwner: [],
+  needsYou: [needsYouRow()],
+  needsYouCount: 1,
+  ownerWriteEnabled: false,
+  ...overrides,
+});
+const renderNeedsYou = mapInstance => {
+  if (mapInstance.boardView !== 'needsYou') host.shared.set('df.mapTab', 'needsYou');
+  return mapInstance.render();
+};
+const clickNeedsYou = (mapInstance, id, tasks = []) => {
+  const node = byId(renderNeedsYou(mapInstance), id);
+  assert.ok(node, `missing ${id}`);
+  assert.equal(typeof node.events?.on_click, 'function');
+  clickWithSpawn(node, spawnCx(tasks));
+  return node;
+};
+
+test('Needs You: status pill opens the inbox and renders untrusted text literally', () => {
+  workspace();
+  const status = new Status(); status.init();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  const snap = needsYouSnap();
+  status.snap = snap;
+  mapInstance.snap = snap;
+
+  const pill = byId(status.render(), 'df-needs-you-pill');
+  assert.ok(pill, 'missing df-needs-you-pill');
+  assert.equal(textOf(pill), 'Needs you · 1');
+  assert.equal(typeof pill.events?.on_click, 'function');
+  assert.equal(host.execCalls.length, 0, 'rendering must not execute local commands');
+  clickWithSpawn(pill, spawnCx());
+
+  const rendered = mapInstance.render();
+  assert.equal(host.shared.get('df.mapTab'), null, 'map render consumes df.mapTab');
+  assert.equal(mapInstance.tab, 'board');
+  assert.equal(mapInstance.boardView, 'needsYou');
+  assert.ok(byId(rendered, 'board-scroll'));
+  const text = textOf(rendered);
+  assert.ok(text.includes('Decision <b>'), 'title markup is literal text');
+  assert.ok(text.includes('Choose <x>'), 'prompt markup is literal text');
+  assert.ok(text.includes('trace'));
+  assert.equal(text.includes('Live darkfactory card'), false, 'non-inbox board cards are absent');
+  assert.equal(byId(rendered, 'board-task-darkfactory-42'), undefined);
+  assert.equal(host.execCalls.length, 0, 'inbox rendering must not execute local commands');
+
+  for (const unknown of [
+    needsYouSnap({ needsYou: [], needsYouCount: 0 }),
+    needsYouSnap({ needsYou: undefined, needsYouCount: undefined }),
+  ]) {
+    status.snap = unknown;
+    assert.equal(byId(status.render(), 'df-needs-you-pill'), undefined);
+  }
+  status.snap = null;
+  const offline = status.render();
+  assert.equal(byId(offline, 'df-needs-you-pill'), undefined);
+  assert.match(textOf(offline), /board offline/i);
+});
+
+test('Needs You: read-only inbox copies CLI as a separate safe exec argument and never posts', async t => {
+  workspace();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  const row = needsYouRow();
+  mapInstance.snap = needsYouSnap({ needsYou: [row], ownerWriteEnabled: false });
+  const fetches = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => {
+    fetches.push(args);
+    return { ok: true, json: async () => ({}) };
+  });
+  host.execImpl = async () => ({ code: 0, stdout: '' });
+
+  const first = renderNeedsYou(mapInstance);
+  assert.equal(host.execCalls.length, 0, 'rendering must not cause side effects');
+  assert.equal(byId(first, 'needs-submit'), undefined, 'read-only mode must not render batch submit');
+
+  const tasks = [];
+  clickNeedsYou(mapInstance, 'needs-copy-0', tasks);
+  await Promise.all(tasks);
+  assert.equal(host.execCalls.length, 1);
+  const [, args, options] = host.execCalls[0];
+  assert.ok(Array.isArray(args), 'copy command arguments must be an argv array');
+  const cliIndex = args.indexOf(row.action.cli);
+  assert.ok(cliIndex > 0, 'CLI text is passed as its own argv element');
+  assert.equal(args.filter((arg, index) => index !== cliIndex && String(arg).includes(row.action.cli)).length, 0,
+    'CLI text is not interpolated into another command argument');
+  assert.equal(options?.on ?? 'local', 'local');
+  assert.equal(fetches.some(([, options]) => String(options?.method ?? 'GET').toUpperCase() !== 'GET'), false,
+    'read-only Copy CLI never posts');
+});
+
+test('Needs You: enabled inbox submits one safe curl batch and renders the applied receipt', async () => {
+  workspace();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  mapInstance.snap = needsYouSnap({ ownerWriteEnabled: true });
+  host.execImpl = async () => ({
+    code: 0,
+    stdout: JSON.stringify({ ok: true, results: [{ id: 'q1', status: 'applied' }] }),
+  });
+
+  renderNeedsYou(mapInstance);
+  assert.equal(host.execCalls.length, 0, 'rendering must not cause side effects');
+  const selectTasks = [];
+  clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
+  await Promise.all(selectTasks);
+  const submitTasks = [];
+  clickNeedsYou(mapInstance, 'needs-submit', submitTasks);
+  await Promise.all(submitTasks);
+
+  assert.equal(host.execCalls.length, 1);
+  const [command, args, options] = host.execCalls[0];
+  assert.equal(command, 'curl');
+  assert.ok(Array.isArray(args));
+  assert.equal(args[args.indexOf('--variable') + 1], '%DF_CONTROL_ROOM_WRITE_TOKEN');
+  const expandHeader = args[args.indexOf('--expand-header') + 1];
+  assert.match(String(expandHeader), /Authorization:\s*Bearer/);
+  assert.ok(String(expandHeader).includes('DF_CONTROL_ROOM_WRITE_TOKEN'));
+  assert.equal(JSON.stringify(args).includes('owner-secret-token'), false);
+  assert.equal(args.includes('__DF_CONTROL_ROOM_URL__/api/owner/answer-batch'), true);
+  const { items: payload } = JSON.parse(args[args.indexOf('--json') + 1]);
+  assert.ok(Array.isArray(payload));
+  assert.equal(payload.length, 1);
+  assert.equal(payload[0].id, 'q1');
+  assert.equal(payload[0].taskId, '42');
+  assert.equal(payload[0].choice, 'approve');
+  assert.equal(payload[0].answer, 'approve');
+  assert.equal(typeof payload[0].idempotencyKey, 'string');
+  assert.notEqual(payload[0].idempotencyKey.trim(), '');
+  assert.equal(options?.on ?? 'local', 'local');
+
+  const receipt = textOf(mapInstance.render());
+  assert.match(receipt, /q1/);
+  assert.match(receipt, /applied/i);
+});
+
+test('Needs You: stale submit handlers cannot send after read-only or refresh failure', async () => {
+  for (const failure of ['read-only', 'refresh-failure']) {
+    workspace();
+    const mapInstance = new FactoryMap(); mapInstance.init();
+    const healthy = needsYouSnap({ ownerWriteEnabled: true });
+    mapInstance.snap = healthy;
+    host.execImpl = async () => ({ code: 0, stdout: JSON.stringify({ ok: true, results: [] }) });
+
+    const selectTasks = [];
+    clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
+    await Promise.all(selectTasks);
+    const captured = byId(mapInstance.render(), 'needs-submit');
+    assert.ok(captured, `missing enabled submit before ${failure}`);
+    assert.equal(typeof captured.events?.on_click, 'function');
+
+    if (failure === 'read-only') mapInstance.snap = { ...healthy, ownerWriteEnabled: false };
+    else mapInstance.error = 'Snapshot unreachable';
+    mapInstance.render();
+    const before = host.execCalls.length;
+    const staleTasks = [];
+    clickWithSpawn(captured, spawnCx(staleTasks));
+    await Promise.all(staleTasks);
+    assert.equal(host.execCalls.length, before, `captured submit must not send after ${failure}`);
+  }
+});
+
+test('Needs You: failed network submit retries with the same idempotency key', async () => {
+  workspace();
+  const mapInstance = new FactoryMap(); mapInstance.init();
+  mapInstance.snap = needsYouSnap({ ownerWriteEnabled: true });
+  let attempts = 0;
+  host.execImpl = async () => {
+    attempts += 1;
+    return attempts === 1
+      ? { code: 28, stdout: '', stderr: 'network timeout' }
+      : { code: 0, stdout: JSON.stringify({ ok: true, results: [{ id: 'q1', status: 'applied' }] }) };
+  };
+
+  const selectTasks = [];
+  clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
+  await Promise.all(selectTasks);
+  const keys = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const tasks = [];
+    clickNeedsYou(mapInstance, 'needs-submit', tasks);
+    await Promise.all(tasks);
+    assert.equal(host.execCalls.length, attempt + 1, `submit attempt ${attempt + 1} did not execute curl`);
+    const args = host.execCalls.at(-1)?.[1];
+    assert.ok(Array.isArray(args));
+    const { items } = JSON.parse(args[args.indexOf('--json') + 1]);
+    keys.push(items[0].idempotencyKey);
+  }
+  assert.equal(host.execCalls.length, 2);
+  assert.ok(keys[0]);
+  assert.equal(keys[1], keys[0], 'network retry reuses the idempotency key');
+});
