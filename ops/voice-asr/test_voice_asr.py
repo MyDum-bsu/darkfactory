@@ -475,13 +475,15 @@ class BackendTest(unittest.TestCase):
 
     def test_native_backend_uses_persistent_ctypes_session_and_frees_it(self):
         class NativeFunction:
-            def __init__(self, callback):
+            def __init__(self, callback, result=None):
                 self.callback = callback
+                self.result = result
                 self.argtypes = None
                 self.restype = None
 
             def __call__(self, *args):
-                return self.callback(*args)
+                value = self.callback(*args)
+                return value if self.result is None else self.result
 
         class FakeNativeLibrary:
             def __init__(self):
@@ -489,25 +491,23 @@ class BackendTest(unittest.TestCase):
                 self.open_calls = []
                 self.run_calls = []
                 self.free_calls = []
-                self.transcribe_init_backends_default = NativeFunction(self.init_backends)
-                self.transcribe_open = NativeFunction(self.open)
-                self.transcribe_run = NativeFunction(self.run)
+                self.transcribe_init_backends_default = NativeFunction(self.init_backends, result=0)
+                self.transcribe_open = NativeFunction(self.open, result=0)
+                self.transcribe_run = NativeFunction(self.run, result=0)
                 self.transcribe_run_params_init = NativeFunction(self.run_params_init)
                 self.transcribe_full_text = NativeFunction(lambda session: b"native transcript")
                 self.transcribe_detected_language = NativeFunction(lambda session: b"ru")
                 self.transcribe_n_segments = NativeFunction(lambda session: 1)
                 self.transcribe_segment_init = NativeFunction(self.segment_init)
-                self.transcribe_get_segment = NativeFunction(self.get_segment)
+                self.transcribe_get_segment = NativeFunction(self.get_segment, result=0)
                 self.transcribe_session_free = NativeFunction(self.free)
 
             def init_backends(self):
                 self.init_calls += 1
-                return 0
 
             def open(self, path, load_params, session_params, out_session):
                 self.open_calls.append((path, load_params, session_params))
                 ctypes.memmove(out_session, ctypes.byref(ctypes.c_void_p(77)), ctypes.sizeof(ctypes.c_void_p))
-                return 0
 
             def run_params_init(self, out_params):
                 params = ctypes.cast(out_params, ctypes.POINTER(asr_engine.TranscribeRunParams)).contents
@@ -516,7 +516,6 @@ class BackendTest(unittest.TestCase):
             def run(self, session, pcm, sample_count, params):
                 run_params = ctypes.cast(params, ctypes.POINTER(asr_engine.TranscribeRunParams)).contents
                 self.run_calls.append((session.value if hasattr(session, "value") else session, ctypes.string_at(pcm, 4), sample_count, run_params.language))
-                return 0
 
             def segment_init(self, out_row):
                 row = ctypes.cast(out_row, ctypes.POINTER(asr_engine.TranscribeSegment)).contents
@@ -527,7 +526,6 @@ class BackendTest(unittest.TestCase):
                 row.t0_ms = 100
                 row.t1_ms = 900
                 row.text = b"native transcript"
-                return 0
 
             def free(self, session):
                 self.free_calls.append(session.value if hasattr(session, "value") else session)
