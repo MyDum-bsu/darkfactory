@@ -275,14 +275,18 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
-  checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs = 90 * 60 * 1000, now = Date.now }) {
+  checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs, workerIdleTimeoutMs = 20 * 60_000,
+  workerMaxRoundWallMs = workingTimeoutMs === undefined ? 180 * 60_000 : workingTimeoutMs,
+  readWorktreeProgress, now = Date.now }) {
   const workerRuntime = worker ?? bb;
   checkRoute(route);
-  // Wall-clock бюджет фазы 'working': зависший воркер не может продлевать
-  // аренду бесконечно. Операторское значение обязано быть конечным
-  // положительным числом миллисекунд — иначе маршрут не исполняется.
-  if (!Number.isFinite(workingTimeoutMs) || workingTimeoutMs <= 0) {
-    throw new Error('A trusted, enrolled route is required');
+  // Wall-clock and idle budgets of one writer round are operator policy.
+  // Every supplied duration is validated before the first effect; the legacy
+  // wall override remains accepted as workerMaxRoundWallMs by default.
+  for (const duration of [workingTimeoutMs, workerIdleTimeoutMs, workerMaxRoundWallMs]) {
+    if (duration !== undefined && (!Number.isSafeInteger(duration) || duration <= 0)) {
+      throw new Error('A trusted, enrolled route is required');
+    }
   }
   if (typeof authorize !== 'function') throw new Error('Route admission is required');
   const hazards = mutants ?? {};
@@ -320,6 +324,29 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   const save = async patch => {
     const prior = record;
     record = patch === null ? null : { ...prior, ...patch };
+    if (record) {
+      const receipt = patch.receipt;
+      if (patch.phase === 'working' && receipt && typeof receipt === 'object') {
+        const at = now();
+        const token = receipt.kind === 'spawn' ? `spawn:${record.attemptId}`
+          : receipt.kind === 'feedback' && typeof receipt.feedbackId === 'string' ? `feedback:${receipt.feedbackId}`
+          : null;
+        if (token && token !== prior?.roundToken) {
+          Object.assign(record, { roundToken: token, roundWorkingSince: at,
+            lastWorkerProgressAt: at, progressTail: null, progressTree: null,
+            progressTurn: null, cooldownElapsedMs: 0, roundWorkerElapsedMs: null });
+        }
+        if (receipt.kind === 'resume') {
+          Object.assign(record, { lastWorkerProgressAt: at, progressTurn: null });
+        }
+      }
+      if (prior?.phase === 'working' && record.phase === 'checking' &&
+          Number.isFinite(record.roundWorkingSince)) {
+        const at = now();
+        record.roundWorkerElapsedMs = Math.max(0, at - record.roundWorkingSince -
+          (record.cooldownElapsedMs ?? 0));
+      }
+    }
     let publish = null;
     if (record?.phase && (record.phase !== prior?.phase || !record.checkpoint)) {
       const phase = record.phase;
@@ -901,7 +928,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       const launched = await workerRuntime.spawn({ ...attemptOf(record, route), bb_thread_id: undefined });
       if (!confirmedThreadId(launched?.threadId)) throw new Error('recovery spawn unconfirmed');
       await save({ phase: 'working', threadId: launched.threadId, writerStartedAt: Date.now(),
-        workingSince: Date.now(), cooldownElapsedMs: 0, turnSeq: 0, reason: undefined,
+        cooldownElapsedMs: 0, turnSeq: 0, reason: undefined,
         receipt: { kind: 'spawn', threadId: launched.threadId, confirmed: 'transient_reclaim' } });
     } catch {
       await save({ phase: 'uncertain', reason: 'reclaim_outcome_unconfirmed',
@@ -943,15 +970,34 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     return reclaimCleanAttempt(inspected, currentTurnSeq);
   };
 
-  // Wall-clock бюджет фазы 'working' стартует с первого тика, наблюдающего
-  // фазу, и не сбрасывается кругами доработки: записанное значение переживает
-  // рестарты процесса, поэтому продление аренды не обнуляет часы. Тот же
-  // тик дописывает неизменный якорь writerStartedAt, если запуск восстановлен
-  // сверкой (reconcile) и прямой записи при spawn не было.
+  // Missing-anchor migration for pre-round WALs. An unreworked legacy round
+  // inherits its old workingSince anchor; a round that already went through
+  // feedback starts fresh because the old mirror spanned earlier rounds.
+  // writerStartedAt remains only the historical immutable phase-budget field.
   if (record.phase === 'working') {
     const anchors = {};
-    if (!Number.isFinite(record.workingSince)) anchors.workingSince = Date.now();
-    if (!Number.isFinite(record.writerStartedAt)) anchors.writerStartedAt = Date.now();
+    const at = now();
+    if (!Number.isFinite(record.writerStartedAt)) anchors.writerStartedAt = at;
+    if (!Number.isFinite(record.roundWorkingSince)) {
+      const receipt = record.receipt;
+      const reworked = (Array.isArray(record.roundsHistory) && record.roundsHistory.length > 0) ||
+        receipt?.kind === 'feedback';
+      const anchor = !reworked && Number.isFinite(record.workingSince) ? record.workingSince : at;
+      const token = receipt?.kind === 'spawn' ? `spawn:${record.attemptId}`
+        : receipt?.kind === 'feedback' && typeof receipt.feedbackId === 'string' ? `feedback:${receipt.feedbackId}`
+        : null;
+      Object.assign(anchors, {
+        ...(token ? { roundToken: token } : {}),
+        roundWorkingSince: anchor,
+        lastWorkerProgressAt: at,
+        progressTail: null,
+        progressTree: null,
+        progressTurn: null,
+        cooldownElapsedMs: reworked ? 0
+          : Number.isFinite(record.cooldownElapsedMs) ? record.cooldownElapsedMs : 0,
+        roundWorkerElapsedMs: null,
+      });
+    }
     if (Object.keys(anchors).length > 0) await save(anchors);
   }
   if (recoveredChecking) {
@@ -999,18 +1045,57 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         return stopWith('transient_recovery_reprobe_failed',
           { transientRecoveries: recoveryCount() }, 'missing due re-probe');
       }
-      // Зависший воркер не продлевает аренду бесконечно: свежего хода нет,
-      // а wall-clock бюджет фазы 'working' исчерпан — воркер останавливается
-      // best-effort, карточка видимо блокируется для владельца.
-      if (record.phase === 'working' && Number.isFinite(record.workingSince) &&
-          Date.now() - record.workingSince - (record.cooldownElapsedMs ?? 0) > workingTimeoutMs) {
-        if (typeof workerRuntime.stop === 'function') {
-          try { await workerRuntime.stop(record.threadId); } catch { /* best effort: стоп не отменяет блок */ }
+      if (record.phase === 'working') {
+        let worktreeSample = null;
+        if (typeof readWorktreeProgress === 'function') {
+          try {
+            const sampled = await readWorktreeProgress();
+            worktreeSample = sampled && typeof sampled === 'object' ? sampled : null;
+          } catch {
+            worktreeSample = null;
+          }
         }
-        // Свежего хода нет: диагностика ссылается на watermark последнего
-        // подтверждённого хода, а не на несуществующий ответ воркера.
-        turnSeq = after;
-        return stopWith('worker_working_timeout');
+        const progressSampleAt = now();
+        const observedProgress = observation?.progress && typeof observation.progress === 'object'
+          ? observation.progress : null;
+        const update = {};
+        let progressChanged = false;
+        const scalarProgress = (key, value, isTurn = false) => {
+          if (value === undefined) return;
+          const valid = isTurn ? Number.isSafeInteger(value) && value >= 0
+            : typeof value === 'string' && value.length > 0;
+          if (!valid) return;
+          const prior = record[key];
+          if (prior === null || prior === undefined) {
+            update[key] = value;
+            if ((isTurn && value > after) || key === 'progressTail') progressChanged = true;
+          } else if (isTurn ? value > prior : value !== prior) {
+            update[key] = value;
+            progressChanged = true;
+          }
+        };
+        scalarProgress('progressTree', worktreeSample?.tree);
+        scalarProgress('progressTail', observedProgress?.tail);
+        scalarProgress('progressTurn', observedProgress?.turn, true);
+        if (Object.keys(update).length > 0) {
+          if (progressChanged) update.lastWorkerProgressAt = progressSampleAt;
+          await save(update);
+        }
+        if (Number.isFinite(record.roundWorkingSince) &&
+            Number.isFinite(record.lastWorkerProgressAt)) {
+          const wallElapsed = progressSampleAt - record.roundWorkingSince - (record.cooldownElapsedMs ?? 0);
+          const idleElapsed = progressSampleAt - record.lastWorkerProgressAt;
+          const reason = wallElapsed >= workerMaxRoundWallMs ? 'worker_working_timeout'
+            : !progressChanged && idleElapsed >= workerIdleTimeoutMs ? 'worker_idle_timeout'
+            : null;
+          if (reason) {
+            if (typeof workerRuntime.stop === 'function') {
+              try { await workerRuntime.stop(record.threadId); } catch { /* best effort: stop never cancels the block */ }
+            }
+            turnSeq = after;
+            return stopWith(reason);
+          }
+        }
       }
       return visible();
     }
@@ -1298,6 +1383,15 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       contradictory: result.contradictory === true,
     };
     roundsHistory = [...(record.roundsHistory ?? []), round];
+    if (round.gate === 'l1') {
+      const tail = roundsHistory.slice(-3);
+      if (tail.length === 3 && tail.every(r => r.gate === 'l1') &&
+          ((Boolean(round.signature) && tail.every(r => r.signature === round.signature)) ||
+           (typeof round.tree_sha === 'string' && shaRE.test(round.tree_sha) &&
+            tail.every(r => r.tree_sha === round.tree_sha)))) {
+        return stopWith('l1_rework_loop_detected', { roundsHistory });
+      }
+    }
     // On the L2 ceiling, only an explicit scope referral can still be heard,
     // and only for decomposition. It must never extend the rework budget.
     const l2Limit = effectiveL2LimitOf(route.maxL2ReworkRounds);
@@ -1309,7 +1403,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       /\b(over[- ]?scoped|mixed concerns|split (?:the |this )?card)\b/i.test([round.excerpt,
         ...roundFindings.flatMap(f => [f?.expected, f?.actual])].join('\n'));
     if (atLimit && !(workerSelector && scopeObjection)) return limitStop();
-    if (workerSelector) {
+    if (workerSelector && round.gate !== 'l1') {
       const normalProgress = workerSelector.evaluateReworkProgress({ roundsHistory });
       const splitOnly = scopeObjection && !normalProgress.trigger;
       const progress = splitOnly ? { trigger: 'scope_review', kind: 'over_scoped', evidence: round } : normalProgress;

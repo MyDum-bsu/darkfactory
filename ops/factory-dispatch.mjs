@@ -30,7 +30,7 @@ export async function loadFleet(path, { allowLive = false } = {}) {
   const cfg = doc.toJS({ maxAliasCount: 0 });
   fields(cfg, ['projects', 'pool', 'intervalMs']);
   const { projects, pool = {}, intervalMs = 5000 } = cfg;
-  fields(pool, ['minSlots', 'maxSlots', 'memoryPerSlotMiB']);
+  fields(pool, ['minSlots', 'maxSlots', 'memoryPerSlotMiB', 'cpuOversubscription']);
   calculateSlotCapacity({ availableMemoryBytes: 0, cpuCount: 0 }, pool);
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 2 ** 31 - 1 ||
       !Array.isArray(projects) || !projects.length) fail('fleet_config_invalid');

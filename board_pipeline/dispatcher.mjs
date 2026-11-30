@@ -10,7 +10,7 @@ const watchManaged = async (project, options) => (await import('./teamlead-runne
 
 const MiB = 2 ** 20;
 export const hostResources = () => ({ availableMemoryBytes: process.availableMemory(),
-  cpuCount: availableParallelism(), cpuLoad: loadavg()[0] });
+  cpuCount: availableParallelism(), cpuLoad5: loadavg()[1] });
 const integer = (v, min) => Number.isSafeInteger(v) && v >= min;
 
 // Independent per-project failure streaks for controller launches and managed subscriptions.
@@ -23,17 +23,26 @@ function backoff(delays, p) {
 // minSlots keeps a minimum service level under load, but cannot override
 // physical CPU/RAM or the operator ceiling. Charge even recent admissions
 // whose workers haven't allocated yet; a shrinking pool never evicts a writer.
-export function calculateSlotCapacity({ availableMemoryBytes, cpuCount, cpuLoad = 0 }, {
+export function calculateSlotCapacity({ availableMemoryBytes, cpuCount, cpuLoad = 0, cpuLoad5 = cpuLoad }, {
   minSlots = 1, maxSlots = Number.MAX_SAFE_INTEGER, memoryPerSlotMiB = 2048,
+  cpuOversubscription = 4,
 } = {}) {
-  if (!integer(minSlots, 0) || !integer(maxSlots, minSlots) || !integer(memoryPerSlotMiB, 1)) {
+  if (!integer(minSlots, 0) || !integer(maxSlots, minSlots) || !integer(memoryPerSlotMiB, 1) ||
+      !integer(cpuOversubscription, 1)) {
     throw new Error('slot_pool_invalid');
   }
-  if (!integer(availableMemoryBytes, 0) || !integer(cpuCount, 0) || !Number.isFinite(cpuLoad) || cpuLoad < 0) {
+  if (!integer(availableMemoryBytes, 0) || !integer(cpuCount, 0) ||
+      !Number.isFinite(cpuLoad) || cpuLoad < 0 || !Number.isFinite(cpuLoad5) || cpuLoad5 < 0) {
     throw new Error('host_resources_invalid');
   }
-  return Math.min(maxSlots, cpuCount, Math.floor(availableMemoryBytes / MiB / memoryPerSlotMiB),
-    Math.max(minSlots, Math.floor(cpuCount - cpuLoad)));
+  const cpuCeiling = cpuCount * cpuOversubscription;
+  const pressureCeilingRaw = (cpuCount - cpuLoad5) * cpuOversubscription;
+  if (!Number.isSafeInteger(cpuCeiling) || !Number.isFinite(pressureCeilingRaw) ||
+      Math.abs(pressureCeilingRaw) > Number.MAX_SAFE_INTEGER) {
+    throw new Error('host_resources_invalid');
+  }
+  return Math.min(maxSlots, Math.floor(availableMemoryBytes / MiB / memoryPerSlotMiB),
+    cpuCeiling, Math.max(minSlots, Math.floor(pressureCeilingRaw)));
 }
 
 // poll is a read-only hint, never a claim. launch holds the reservation until

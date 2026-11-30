@@ -16,10 +16,10 @@ const pool = { memoryPerSlotMiB: 512, minSlots: 1, maxSlots: 12 };
 
 test('capacity tracks host RAM, CPU and explicit bounds, including zero safe slots', () => {
   assert.equal(calculateSlotCapacity(host(5120, 32), pool), 10);
-  assert.equal(calculateSlotCapacity(host(5120, 2), pool), 2);
+  assert.equal(calculateSlotCapacity(host(5120, 2), { ...pool, cpuOversubscription: 1 }), 2);
   assert.equal(calculateSlotCapacity(host(511, 16), pool), 0);
   assert.equal(calculateSlotCapacity(host(8192, 16), pool), 12);
-  assert.equal(calculateSlotCapacity({ ...host(5120, 8), cpuLoad: 7 }, { ...pool, minSlots: 3 }), 3);
+  assert.equal(calculateSlotCapacity({ ...host(5120, 8), cpuLoad: 7 }, { ...pool, minSlots: 3, cpuOversubscription: 1 }), 3);
   assert.equal(calculateSlotCapacity({ ...host(1024, 8), cpuLoad: 7 }, { ...pool, minSlots: 3 }), 2);
   assert.throws(() => calculateSlotCapacity(host(512, 1), { ...pool, memoryPerSlotMiB: 0 }));
 });
@@ -200,8 +200,9 @@ test('fleet adapters bind each read and accepted controller to its enrolled chan
     entries.push(p); spaces.push({ id: `sp-${key}`, name: p.herdr_space_name, folder: p.repo_dir });
   }
   await writeFile(docsPath, JSON.stringify({ 'herdr-app': { value: { spaces } } }));
-  await writeFile(registry, JSON.stringify({ projects: entries }));
+  await writeFile(registry, JSON.stringify({ projects: entries, pool: { cpuOversubscription: 2, memoryPerSlotMiB: 512 } }));
   const fleet = await loadFleet(registry);
+  assert.equal(fleet.pool.cpuOversubscription, 2, 'YAML pool cpuOversubscription key is parsed');
   const launched = [], reads = [];
   const dispatcher = createDispatcher({ ...fleet, feedFor: () => null, resources: () => host(8192, 8),
     poll: p => pollProject(p, { fetchImpl: async (url, req) => {
@@ -261,4 +262,24 @@ test('fleet adapters bind each read and accepted controller to its enrolled chan
     { docsPath, factory: assert.fail }), /herdr_space_mismatch/);
   await writeFile(registry, JSON.stringify({ projects: [entries[0], { ...entries[1], state: entries[0].state }] }));
   await assert.rejects(loadFleet(registry), /fleet_paths_overlap/);
+});
+
+test('capacity is oversubscribed by cpu with sustained five minute load as the pressure term', () => {
+  assert.equal(calculateSlotCapacity(host(5120, 2), { ...pool, cpuOversubscription: 1 }), 2);
+  assert.equal(calculateSlotCapacity(host(5120, 8), pool), 10, 'RAM remains the limit on a quiet host');
+  assert.equal(calculateSlotCapacity(host(100_000, 8), { ...pool, maxSlots: 40 }), 32, '8 cores oversubscribe to 32 by default');
+  assert.equal(calculateSlotCapacity({ ...host(100_000, 8), cpuLoad: 8, cpuLoad5: 1.5 }, { ...pool, maxSlots: 40 }), 26);
+  assert.equal(calculateSlotCapacity({ ...host(100_000, 8), cpuLoad: 0.2, cpuLoad5: 8 }, { ...pool, maxSlots: 40 }), 1,
+    'sustained load, not the one minute spike, is the pressure term');
+  assert.equal(calculateSlotCapacity({ ...host(100_000, 0), cpuLoad5: 0 }, pool), 0, 'zero CPUs remain zero capacity');
+  assert.equal(calculateSlotCapacity({ ...host(100_000, 8), cpuLoad5: 7.9 }, { ...pool, minSlots: 3, maxSlots: 40 }), 3,
+    'minSlots applies under sustained pressure');
+  assert.equal(calculateSlotCapacity({ ...host(256, 8), cpuLoad5: 0 }, { ...pool, minSlots: 3 }), 0,
+    'minSlots never overrides RAM');
+  for (const value of [null, NaN, Infinity, -1, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => calculateSlotCapacity({ ...host(1024, 8), cpuLoad5: value }, pool), /invalid/, `cpuLoad5 ${value}`);
+  }
+  for (const value of [null, NaN, 0, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => calculateSlotCapacity(host(1024, 8), { ...pool, cpuOversubscription: value }), /invalid/, `oversub ${value}`);
+  }
 });

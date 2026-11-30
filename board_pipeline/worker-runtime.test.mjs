@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash as hash } from 'node:crypto';
 import test from 'node:test';
 import { buildExecutorCommand, buildFollowUpMessage, buildResumeCommand, createWorkerRuntime,
-  deterministicRuntimeId, isWorkerThreadId, scrubbedWorkerChildEnv } from './worker-runtime.mjs';
+  deterministicRuntimeId, isWorkerThreadId, scrubbedWorkerChildEnv, workerProgress } from './worker-runtime.mjs';
 
 const SPAWN = {
   taskId: '3840', attemptId: 'attempt-1', worktree: '/tmp/worktree', promptFile: '/tmp/prompt.md',
@@ -850,4 +851,12 @@ test('hc never treats pi argv or unknown exited state as trusted recovery proof'
     assert.equal(observed.sessionId, undefined);
     assert.equal(observed.workerStoppedEvidence, terminal.state === 'finished');
   }
+});
+
+test('worktree progress helper digests only bounded tail evidence and valid monotone turns', () => {
+  assert.deepEqual(workerProgress({ tail: 'abc', turn: 2 }), {
+    tail: hash('sha256').update('abc').digest('hex'), turn: 2 });
+  assert.deepEqual(workerProgress({ tail: '', turn: -1 }), {});
+  assert.deepEqual(workerProgress({ tail: 'abc', turn: 1.5 }), {
+    tail: hash('sha256').update('abc').digest('hex') });
 });

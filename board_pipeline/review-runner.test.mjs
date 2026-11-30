@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 import {
   executorFamily, fusionModelMeta, assertCrossFamily, parseReviewTranscript, parseReviewVerdict,
-  hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, runInReadOnlySandbox, snapshotDigest,
+  hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, runInReadOnlySandbox, snapshotDigest, createPiStreamWatchdog,
   worktreeFingerprint, assertToolsAllowed, ReviewDenied, REVIEW_IMAGE, l2CriticSpec,
   runnerReviewSpec,
 } from './review-runner.mjs';
@@ -29,7 +29,7 @@ async function nodePreloadHarness(dir, name, source) {
   await symlink(process.execPath, binary);
   await writeFile(hook, source, { mode: 0o600 });
   const prefix = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
-  return { binary, nodeOptions: `${prefix}--require ${hook}` };
+  return { binary, nodeOptions: `${prefix}--require "${hook}"` };
 }
 
 test('family: строгая таблица provider/model без подстрок', () => {
@@ -526,7 +526,11 @@ test('runner: verdict без subject_digest при заданном binding — 
     const stream = (text) => [
       msg({ content: [{ type: 'text', text }] }), settled,
     ].join('\n');
-    const stubSandbox = (ndjson) => async () => ({ code: 0, stdout: ndjson, stderr: '' });
+    let sandboxOptions;
+    const stubSandbox = (ndjson) => async opts => {
+      sandboxOptions = opts;
+      return { code: 0, stdout: ndjson, stderr: '' };
+    };
     const binding = {
       task_id: '1', candidate_sha: sha, worktree: repo,
       executor: 'acp-devin/swe-2-high', subject_digest: digest,
@@ -553,6 +557,9 @@ test('runner: verdict без subject_digest при заданном binding — 
       sandbox: stubSandbox(stream('{"verdict":"PASS","summary":"ok"}')) });
     const receipt2 = await free({ ...binding, subject_digest: null }, profile);
     assert.equal(receipt2.subject_digest, null);
+    assert.equal(sandboxOptions.idleTimeoutMs, 180_000);
+    assert.equal(sandboxOptions.maxWallMs, 1_800_000);
+    assert.equal(sandboxOptions.timeoutMs, undefined);
     // Непрошенный subject_digest в вердикте при пустом binding — отказ,
     // непроверенный дайджест не должен доходить до квитанции.
     const rogue = isolatedPiReviewRunner({ journal, piRoot,
@@ -1201,6 +1208,8 @@ test('Sol arbiter authenticates model effort and subject without mounting the OA
       assert.deepEqual(payload.openai, { type: 'oauth', access: 'short-lived',
         expires: hostAuth.expires, refresh: 'sandbox-redacted' });
       assert.equal(opts.argv[opts.argv.indexOf('--thinking') + 1], 'medium');
+      assert.equal(opts.idleTimeoutMs, 180_000);
+      assert.equal(opts.maxWallMs, 1_800_000);
       assert.ok(opts.argv.includes('--no-mcp'));
       const reply = msg({ thinkingLevel: effort, content: [{ type: 'text', text: JSON.stringify(body) }] });
       return { code: 0, stdout: `${reply}\n${settled}` };
@@ -1743,4 +1752,173 @@ process.exit(result.status ?? 1);
     'worktree fingerprint did not inspect live status');
   assert.ok(entries.some(entry => entry.args.includes('diff')),
     'worktree fingerprint did not inspect the live diff');
+});
+
+
+async function fakeStreamingDocker(t, runSource) {
+  const scratch = await mkdtemp(join(tmpdir(), 'pi-watchdog-docker-'));
+  const oldPath = process.env.PATH;
+  const oldLog = process.env.FAKE_DOCKER_LOG;
+  const oldNodeOptions = process.env.NODE_OPTIONS;
+  t.after(async () => {
+    process.env.PATH = oldPath;
+    if (oldLog === undefined) delete process.env.FAKE_DOCKER_LOG;
+    else process.env.FAKE_DOCKER_LOG = oldLog;
+    if (oldNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = oldNodeOptions;
+    await rm(scratch, { recursive: true, force: true });
+  });
+  const bin = join(scratch, 'bin');
+  const source = join(scratch, 'candidate');
+  const log = join(scratch, 'docker-log.jsonl');
+  await mkdir(bin);
+  await mkdir(source, { mode: 0o755 });
+  const harness = await nodePreloadHarness(bin, 'docker', `const fs = require('node:fs');
+const path = require('node:path');
+const args = [path.basename(process.argv[1]), ...process.argv.slice(2)];
+require('node:module').runMain = () => {
+  const op = args[0];
+  if (op === 'info') {
+    process.stdout.write('["name=rootless"]\\n');
+  } else if (op === 'run') {
+${runSource}
+  } else if (op === 'rm') {
+    fs.appendFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify({ op, name: args.at(-1) }) + '\\n');
+  } else {
+    throw new Error('unexpected docker operation');
+  }
+};
+`);
+  process.env.PATH = `${bin}:${oldPath}`;
+  process.env.FAKE_DOCKER_LOG = log;
+  process.env.NODE_OPTIONS = harness.nodeOptions;
+  return { source, log,
+    run: overrides => runInReadOnlySandbox({ snapshot: source, argv: ['pi'],
+      idleTimeoutMs: 15_000, maxWallMs: 30_000, ...overrides }) };
+}
+
+function watchForTest(t, { idleTimeoutMs = 80, maxWallMs = 240 } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 });
+  const fired = [];
+  const watchdog = createPiStreamWatchdog({ idleTimeoutMs, maxWallMs,
+    onFire: reason => fired.push(reason) });
+  return { watchdog, fired };
+}
+
+function piDeltaLine(channel, delta, newline = true) {
+  const type = channel === 'reasoning' ? 'thinking_delta' : 'text_delta';
+  return JSON.stringify({ type: 'message_update',
+    assistantMessageEvent: { type, delta } }) + (newline ? '\n' : '');
+}
+
+test('Pi watchdog quiet idle stream times out deterministically', async t => {
+  const { watchdog, fired } = watchForTest(t);
+  watchdog.data(Buffer.from(piDeltaLine('content', 'hello')));
+  t.mock.timers.tick(79);
+  assert.deepEqual(fired, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(fired, ['pi_idle_timeout']);
+  watchdog.finish();
+  t.mock.timers.tick(1_000);
+  assert.deepEqual(fired, ['pi_idle_timeout'], 'finish cancels every remaining timer');
+});
+
+test('Pi watchdog wall timeout wins despite active stream chunks', async t => {
+  const { watchdog, fired } = watchForTest(t);
+  const valid = piDeltaLine('content', 'alive');
+  for (let elapsed = 0; elapsed < 230; elapsed += 10) {
+    watchdog.data(Buffer.from(valid));
+    t.mock.timers.tick(10);
+    assert.deepEqual(fired, [], `active at ${elapsed + 10}`);
+  }
+  t.mock.timers.tick(10);
+  assert.deepEqual(fired, ['pi_wall_timeout']);
+  watchdog.finish();
+});
+
+test('Pi watchdog tool execution noise is activity but not loop content', async t => {
+  const { watchdog, fired } = watchForTest(t);
+  const noise = JSON.stringify({ type: 'tool_execution_end', output: 'same '.repeat(5000) }) + '\n';
+  watchdog.data(Buffer.from(noise));
+  t.mock.timers.tick(79);
+  assert.deepEqual(fired, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(fired, ['pi_idle_timeout'],
+    'tool output never feeds either loop channel');
+  watchdog.finish();
+});
+
+test('Pi watchdog reasoning channel loop aborts independently', async t => {
+  const { watchdog, fired } = watchForTest(t, { idleTimeoutMs: 1_000, maxWallMs: 5_000 });
+  watchdog.data(Buffer.from(piDeltaLine('reasoning', 'thinkloop '.repeat(4500))));
+  assert.deepEqual(fired, ['loop_detected']);
+  watchdog.finish();
+});
+
+test('Pi watchdog decodes split multibyte UTF-8 across distinct chunks', async t => {
+  const { watchdog, fired } = watchForTest(t, { idleTimeoutMs: 1_000, maxWallMs: 5_000 });
+  const bytes = Buffer.from(piDeltaLine('content', 'é' + 'loopword '.repeat(4500)), 'utf8');
+  const split = bytes.indexOf(Buffer.from('é', 'utf8')[0]) + 1;
+  assert.ok(split > 0 && split < bytes.length);
+  watchdog.data(bytes.subarray(0, split));
+  watchdog.data(bytes.subarray(split, split + 1));
+  assert.deepEqual(fired, [], 'incomplete multibyte input is held by the decoder');
+  watchdog.data(bytes.subarray(split + 1));
+  assert.deepEqual(fired, ['loop_detected']);
+  watchdog.finish();
+});
+
+test('Pi watchdog flushes a trailing unterminated final line and catches terminal loop words', async t => {
+  const { watchdog, fired } = watchForTest(t, { idleTimeoutMs: 1_000, maxWallMs: 5_000 });
+  watchdog.data(Buffer.from(piDeltaLine('content', 'terminalword '.repeat(4500), false)));
+  assert.deepEqual(fired, [], 'unterminated partial line remains framed');
+  watchdog.finish();
+  assert.deepEqual(fired, ['loop_detected']);
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(fired, ['loop_detected'], 'trailing-line processing does not leave a rearmed timer');
+});
+
+test('Pi watchdog streaming loop aborts the real child before bounded exit and cleans the named container', async t => {
+  const delta = 'loopword '.repeat(4500);
+  const line = piDeltaLine('content', delta);
+  const fixture = await fakeStreamingDocker(t, `
+const buf = Buffer.from(${JSON.stringify(line)}, 'utf8');
+process.stdout.write(buf.subarray(0, 11));
+process.stdout.write(buf.subarray(11, 29));
+process.stdout.write(buf.subarray(29));
+setTimeout(() => fs.appendFileSync(process.env.FAKE_DOCKER_LOG,
+  JSON.stringify({ op: 'natural-exit' }) + '\\n'), 5_000);
+`);
+  await assert.rejects(fixture.run(), error => error instanceof ReviewDenied && error.reason === 'loop_detected');
+  const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(entries.some(entry => entry.op === 'natural-exit'), false,
+    'loop abort did not wait for natural child expiry');
+  assert.equal(entries.filter(entry => entry.op === 'rm' && entry.name.startsWith('board-review-')).length, 1,
+    'exactly one named docker cleanup completed before the sandbox returned');
+});
+
+test('Pi watchdog maxWallMs governs when legacy timeoutMs is explicit', async t => {
+  const valid = piDeltaLine('content', 'alive');
+  const fixture = await fakeStreamingDocker(t, `
+process.stdout.write(${JSON.stringify(valid)});
+setTimeout(() => {}, 5_000);
+`);
+  const result = await fixture.run({ timeoutMs: 20, idleTimeoutMs: 1_000, maxWallMs: 180 });
+  assert.equal(result.timedOut, true);
+  assert.equal(result.timeoutReason, 'pi_wall_timeout',
+    'typed wall proof means the legacy 20ms exec timer did not fire first');
+  const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(entries.filter(entry => entry.op === 'rm' && entry.name.startsWith('board-review-')).length, 1,
+    'named cleanup completed after the wall abort');
+});
+
+test('Pi watchdog runner duration config is validated before any effect', () => {
+  for (const bad of [0, -1, 1.5, NaN, Infinity, 2 ** 31]) {
+    assert.throws(() => isolatedPiReviewRunner({ journal: '/tmp/journal', piRoot: '/tmp/pi', idleTimeoutMs: bad }),
+      error => error instanceof ReviewDenied && error.reason === 'review_runner_misconfigured');
+    assert.throws(() => isolatedArbiterRunner({ piRoot: '/tmp/pi', maxWallMs: bad }),
+      error => error instanceof ReviewDenied && error.reason === 'arbiter_runner_misconfigured');
+  }
+  assert.throws(() => isolatedPiReviewRunner({ journal: '/tmp/journal', piRoot: '/tmp/pi', timeoutMs: 2 ** 31 }),
+    error => error.reason === 'review_runner_misconfigured');
 });

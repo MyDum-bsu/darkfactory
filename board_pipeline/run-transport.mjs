@@ -7,7 +7,7 @@ import { workerIntakePrompt } from './intake-prompt.mjs';
 import { parseAllowedPaths } from './scope-fence.mjs';
 import { threadUsage } from './telemetry.mjs';
 import { writerWorkspaceReady } from './bb-stage-adapter.mjs';
-import { deterministicRuntimeId } from './worker-runtime.mjs';
+import { deterministicRuntimeId, workerProgress } from './worker-runtime.mjs';
 
 const sha256Utf8 = value => createHash('sha256').update(Buffer.from(value, 'utf8')).digest('hex');
 
@@ -127,7 +127,12 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       const terminal = ['idle', 'done', 'blocked', 'exited'].includes(observed.state);
       const activity = activityFor(runtimeId);
       if (!terminal) {
-        if (observed.state === 'working') activity.seenActive = true;
+        if (observed.state === 'working') {
+          activity.seenActive = true;
+          if (attempt !== undefined && (kind !== 'hc' || observed.workerBoundEvidence === true)) {
+            return { state: 'working', progress: workerProgress(observed) };
+          }
+        }
         return undefined;
       }
       // A missing PTY is not a stale terminal snapshot. After a host restart
@@ -518,6 +523,7 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
 }
 
 export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, root, recordUsage }) {
+  const activeEvidenceAfter = new Map();
   return async function observedTurn(threadId, after, attempt) {
     if (workerRuntimeKind !== 'bb') return bb.observeTurn({ runtimeId: threadId, after, attempt });
     const { stdout } = await exec('bb', ['thread', 'show', threadId, '--json'], { timeout: 9000 });
@@ -541,7 +547,26 @@ export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, r
     }
     if (!ready) return;
     if (!['idle', 'failed', 'interrupted'].includes(thread.status) || thread.activeBackgroundAgentCount !== 0 ||
-        thread.queuedMessageCount !== 0) return;
+        thread.queuedMessageCount !== 0) {
+      if (attempt === undefined) return;
+      const since = activeEvidenceAfter.get(thread.id) ?? after;
+      try {
+        const log = await exec('bb', ['thread', 'log', thread.id, '--after-seq', String(since), '--all', '--json'],
+          { timeout: 9000, maxBuffer: 16 * 1024 * 1024 });
+        const events = JSON.parse(log.stdout);
+        let latest;
+        if (Array.isArray(events)) {
+          for (const event of events) {
+            if (event?.threadId === thread.id && Number.isSafeInteger(event.seq) && event.seq >= 0 &&
+                (latest === undefined || event.seq > latest)) latest = event.seq;
+          }
+        }
+        if (latest !== undefined && latest > since) activeEvidenceAfter.set(thread.id, latest);
+        return { state: 'working', progress: workerProgress({ turn: latest }) };
+      } catch {
+        return { state: 'working', progress: {} };
+      }
+    }
     const log = await exec('bb', ['thread', 'log', thread.id, '--after-seq', String(after), '--all', '--json'],
       { timeout: 9000, maxBuffer: 16 * 1024 * 1024 });
     const terminal = JSON.parse(log.stdout).findLast(event =>

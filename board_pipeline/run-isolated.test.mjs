@@ -14,12 +14,17 @@ import { adaptiveLocalPlanCore, allowedPathsFromAttempt, allowedPathsFromLabels,
   scopeFenceReworkResult, shouldStopWorkerOnShutdown } from './run-isolated.mjs';
 import { advance } from './controller.mjs';
 import { saveState } from './slot.mjs';
-import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, isClaimCheckout, recoveryCheckoutAllowed } from './run-isolated.mjs';
+import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, isClaimCheckout, recoveryCheckoutAllowed,
+  workerWorktreeProgress } from './run-isolated.mjs';
 import { resolveFieldPolicy } from './field-mode.mjs';
 import { createAttemptLearning } from './run-adaptive.mjs';
 import { deterministicRuntimeId } from './worker-runtime.mjs';
+import { createTurnObserver } from './run-transport.mjs';
 import { DEFAULT_ARBITER, DEFAULT_CRITIC, PRIMARY_WORKER, resolveTriad } from './worker-selector.mjs';
+
 import { arbiterIntakePrompt, workerIntakePrompt } from './intake-prompt.mjs';
+
+const exec = promisify(execFile);
 
 test('clean reclaim admits the same pinned enrollment before and after native release', async () => {
   const route = { worktree: '/slot', finish: 'verified', base: 'a'.repeat(40), checkProfile: 'lab' };
@@ -1526,7 +1531,7 @@ test('run-isolated wiring pins subproc fail-closed gate, nonblocking handoff ope
   assert.match(source, /preflightFailed && !await state\.load\(\)/);
   // P1-7/P2-1: отпечаток входов в binding маршрута и неизменный якорь writer.
   assert.match(source, /inputsDigest: pinnedInputsDigest/);
-  assert.match(source, /writerStartedAt/);
+  assert.match(source, /roundWorkerElapsedMs/);
 });
 
 // Astra P0-1: голый subproc не исполняет живую Board-очередь без явного opt-in.
@@ -1614,4 +1619,110 @@ test('strict attempt-bound handoff reading covers terminal exits, blocked questi
   assert.equal(invalid.submission, null);
   assert.equal(invalid.handoffError, true);
   assert.equal(Object.keys(invalid).includes('handoffError'), true, 'strict handoffError is enumerable');
+});
+
+test('worktree progress digest tracks repeated edits deletion staged edits and commits', async t => {
+  const tree = await mkdtemp(join(tmpdir(), 'worktree-progress-'));
+  t.after(() => rm(tree, { recursive: true, force: true }));
+  const rawGit = async (...args) => (await exec('git', ['-C', tree, ...args], { timeout: 10_000 })).stdout;
+  await rawGit('init');
+  await rawGit('config', 'user.email', 'test@example.com');
+  await rawGit('config', 'user.name', 'Test');
+  await writeFile(join(tree, 'tracked.txt'), 'one');
+  await rawGit('add', 'tracked.txt');
+  await rawGit('commit', '-m', 'initial');
+  const clean = await workerWorktreeProgress(tree, rawGit);
+  assert.match(clean.tree, /^[a-f0-9]{64}$/);
+  await writeFile(join(tree, 'tracked.txt'), 'two');
+  const dirty = await workerWorktreeProgress(tree, rawGit);
+  assert.notEqual(dirty.tree, clean.tree, 'unstaged edit');
+  const dirtyAgain = await workerWorktreeProgress(tree, rawGit);
+  assert.equal(dirtyAgain.tree, dirty.tree, 'same clean metadata is stable');
+  await writeFile(join(tree, 'tracked.txt'), 'three');
+  const editedAgain = await workerWorktreeProgress(tree, rawGit);
+  assert.notEqual(editedAgain.tree, dirty.tree, 'a second edit of the same dirty file is progress');
+  await rawGit('add', 'tracked.txt');
+  const staged = await workerWorktreeProgress(tree, rawGit);
+  assert.notEqual(staged.tree, dirty.tree, 'staged-only edit is represented');
+  await rawGit('commit', '-m', 'second');
+  const committed = await workerWorktreeProgress(tree, rawGit);
+  assert.notEqual(committed.tree, staged.tree, 'new commit');
+  await rm(join(tree, 'tracked.txt'));
+  const deleted = await workerWorktreeProgress(tree, rawGit);
+  assert.notEqual(deleted.tree, committed.tree, 'deletion is consistently represented');
+  const weird = join(tree, ' leading space\tand\nnewline');
+  await writeFile(weird, 'one');
+  const weirdSample = await workerWorktreeProgress(tree, rawGit);
+  assert.match(weirdSample.tree, /^[a-f0-9]{64}$/, 'verbatim whitespace filename is sampled');
+  await writeFile(weird, 'two');
+  assert.notEqual((await workerWorktreeProgress(tree, rawGit)).tree, weirdSample.tree,
+    'whitespace filename metadata changes without trimming');
+});
+
+test('worktree progress observations from an attempt-bound worker are not handoffs', async () => {
+  let boundEvidence = true;
+  const runtime = {
+    probeAvailability: async () => ({ status: 'available' }),
+    spawn: async input => ({ runtimeId: input.runtimeId }),
+    feedback: async () => ({ delivered: true }),
+    observe: async () => ({ state: 'working', tail: 'worker raw output', turn: 7,
+      ...(boundEvidence === undefined ? {} : { workerBoundEvidence: boundEvidence }) }),
+  };
+  const transport = buildWorkerTransport({ kind: 'hc',
+    policy: { bb: { provider: 'acp-devin', model: 'swe-2-1-medium' }, route: {} },
+    runtime, bbTransport: {}, prepareSpawn: async () => '/tmp/prompt',
+    prepareFeedback: async () => 'rework' });
+  const attempt = { task_id: '4051', attempt_id: 'progress-1' };
+  const runtimeId = deterministicRuntimeId('hc', attempt.task_id, attempt.attempt_id);
+  const observed = await transport.observeTurn({ runtimeId, after: 0, attempt });
+  assert.equal(observed.state, 'working');
+  assert.equal(observed.turnSeq, undefined, 'progress-only evidence never becomes a handoff watermark');
+  assert.equal(observed.progress.turn, 7);
+  assert.match(observed.progress.tail, /^[a-f0-9]{64}$/);
+  assert.notEqual(observed.progress.tail, 'worker raw output');
+  assert.equal(await transport.observeTurn({ runtimeId, after: 0 }), undefined,
+    'a caller without the bound attempt receives no progress sample');
+  for (const evidence of [undefined, false]) {
+    boundEvidence = evidence;
+    assert.equal(await transport.observeTurn({ runtimeId, after: 0, attempt }), undefined,
+      `hc workerBoundEvidence ${evidence} publishes no liveness sample`);
+  }
+});
+
+test('bb active progress uses exact thread log evidence and never crashes on log failure', async () => {
+  const calls = [];
+  let failLog = false;
+  const snapshot = { thread: { id: 'thr_bb', status: 'active', projectId: 'proj',
+      activeBackgroundAgentCount: 0, queuedMessageCount: 0 },
+    environment: { path: '/slot' } };
+  const exec = async (file, args) => {
+    calls.push(args);
+    if (args[1] === 'show') return { stdout: JSON.stringify(snapshot) };
+    if (failLog) throw new Error('oversized log');
+    return { stdout: JSON.stringify([
+      { threadId: 'other', seq: 99 },
+      { threadId: 'thr_bb', seq: 7, type: 'item/started' },
+      { threadId: 'thr_bb', seq: 9, type: 'item/completed' },
+    ]) };
+  };
+  const observe = createTurnObserver({ workerRuntimeKind: 'bb', bb: {}, exec, p: { bb: { project: 'proj' } },
+    tree: '/slot', root: '/tmp', recordUsage: () => {} });
+  const attempt = { task_id: '1', attempt_id: 'a1' };
+  const first = await observe('thr_bb', 5, attempt);
+  assert.equal(first.state, 'working');
+  assert.equal(first.progress.turn, 9);
+  const logCall = calls.find(args => args[1] === 'log');
+  assert.deepEqual(logCall.slice(0, 5), ['thread', 'log', 'thr_bb', '--after-seq', '5']);
+  assert.ok(logCall.includes('--all'));
+  assert.equal(logCall.includes('--limit'), false);
+  assert.equal(logCall.includes('--order'), false);
+  await observe('thr_bb', 5, attempt);
+  const secondLog = calls.filter(args => args[1] === 'log').at(-1);
+  assert.equal(secondLog[4], '9', 'in-memory read-only evidence advances the active polling cursor');
+  failLog = true;
+  const failed = await observe('thr_bb', 5, attempt);
+  assert.deepEqual(failed, { state: 'working', progress: {} }, 'log failure is no sample, not a tick crash');
+  const before = calls.length;
+  assert.equal(await observe('thr_bb', 5), undefined, 'unbound callers never read the active log');
+  assert.equal(calls.length, before + 1, 'only the thread show probe ran');
 });
