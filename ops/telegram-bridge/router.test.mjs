@@ -1,0 +1,841 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { loadConfig } from './config.mjs';
+import { renderChunks } from './format.mjs';
+import { dispatchOnce } from './index.mjs';
+import { createRouter, STANDARD_TOPICS } from './router.mjs';
+import { openStore } from './store.mjs';
+import { TelegramApi } from './telegram-api.mjs';
+
+const owner = 12345;
+const group = -10067890;
+const botId = '123456';
+const token = '123456:synthetic_test_token';
+const identity = { botId, ownerId: owner, groupChatId: group };
+
+async function tempdir(t, prefix = 'telegram-router-') {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function rows(dbPath, sql, params = []) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare(sql).all(...params); } finally { db.close(); }
+}
+
+function outbox(dbPath, method = null) {
+  const selected = method
+    ? rows(dbPath, 'SELECT * FROM outbox_queue WHERE method=? ORDER BY id', [method])
+    : rows(dbPath, 'SELECT * FROM outbox_queue ORDER BY id');
+  return selected.map(row => ({ ...row, params: JSON.parse(row.payload) }));
+}
+
+function inboundStatus(dbPath, updateId) {
+  return rows(dbPath, 'SELECT status FROM inbound_queue WHERE update_id=?', [updateId])[0]?.status;
+}
+
+function registry() {
+  return { schemaVersion: 1, roles: [
+    { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['Darkfactory'], machine: 'cloud-hub', prompt: 'You are CTO.', hibernateAfterMin: null },
+    { id: 'project-lead', label: 'Project Lead', tabName: 'Project Lead', spaces: ['Darkfactory'], machine: 'cloud-worker', prompt: 'You are Project Lead.', hibernateAfterMin: 45 },
+    { id: 'optimization-lead', label: 'Optimization Lead', tabName: 'Optimization Lead', spaces: ['Optimization'], machine: 'cloud-worker', prompt: 'You are Optimization Lead.', hibernateAfterMin: 45 },
+  ] };
+}
+
+function message(updateId, {
+  chatId = group,
+  type = 'supergroup',
+  thread = undefined,
+  text = 'hello',
+  caption = undefined,
+  extra = {},
+} = {}) {
+  const body = {
+    message_id: updateId * 10,
+    date: 1700000000,
+    from: { id: owner, is_bot: false, first_name: 'Owner' },
+    chat: { id: chatId, type },
+    ...extra,
+  };
+  if (thread !== undefined) body.message_thread_id = thread;
+  if (text !== null) body.text = text;
+  if (caption !== undefined) body.caption = caption;
+  return { update_id: updateId, message: body };
+}
+
+function callback(updateId, data, { chatId = group, type = 'supergroup', thread = undefined } = {}) {
+  const body = {
+    message_id: updateId * 10,
+    date: 1700000000,
+    from: { id: Number(botId), is_bot: true, first_name: 'Bridge' },
+    chat: { id: chatId, type },
+  };
+  if (thread !== undefined) body.message_thread_id = thread;
+  return { update_id: updateId, callback_query: {
+    id: `callback-${updateId}`,
+    from: { id: owner, is_bot: false, first_name: 'Owner' },
+    message: body,
+    data,
+  } };
+}
+
+function voiceMessage(updateId, { fileId = `voice-${updateId}`, size = 256, thread = 101 } = {}) {
+  return message(updateId, {
+    thread,
+    text: null,
+    extra: { voice: { file_id: fileId, file_size: size, mime_type: 'audio/ogg', duration: 1 } },
+  });
+}
+
+function fakeApi({ topicIds = {} } = {}) {
+  const calls = [];
+  let nextThread = 700;
+  return { calls, call: async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'createForumTopic') return { message_thread_id: topicIds[params.name] ?? nextThread++ };
+    return { message_id: calls.length };
+  } };
+}
+
+async function drainOutbox(store, api, limit = 100) {
+  for (let i = 0; i < limit; i += 1) {
+    if (!await dispatchOnce(store, api)) return;
+  }
+  throw new Error('outbox did not drain');
+}
+
+function fixture(dir, overrides = {}) {
+  const state = {
+    spawnCalls: [],
+    probeCalls: 0,
+    wakeCalls: 0,
+    downloads: [],
+    fetchCalls: [],
+    probeResult: true,
+    snapshot: null,
+  };
+  let tokenCounter = 0;
+  const deps = {
+    rolesPath: join(dir, 'roles.json'),
+    hibernatedPath: join(dir, 'hibernated-sessions.json'),
+    inboxDir: join(dir, 'inbox'),
+    asrUrl: 'http://127.0.0.1:44130/v1/audio/transcriptions',
+    fetchImpl: async (url, init) => {
+      state.fetchCalls.push({ url, init });
+      throw new Error('asr offline');
+    },
+    spawnImpl: async (argv, options) => {
+      state.spawnCalls.push({ argv, options });
+      return { code: 0, stdout: '{"type":"text","text":"done"}\n', stderr: '' };
+    },
+    probeWorker: async () => {
+      state.probeCalls += 1;
+      return state.probeResult;
+    },
+    wakeWorker: async () => { state.wakeCalls += 1; },
+    snapshotImpl: () => state.snapshot,
+    downloadFileImpl: async (_api, fileId) => {
+      state.downloads.push(fileId);
+      return Buffer.from('downloaded-file');
+    },
+    loadRolesImpl: async () => registry(),
+    now: () => Date.now(),
+    randomToken: () => String(tokenCounter++).padStart(24, '0'),
+  };
+  Object.assign(deps, overrides);
+  return { deps, state };
+}
+
+async function eventually(check, label = 'condition') {
+  for (let i = 0; i < 100; i += 1) {
+    if (await check()) return;
+    await delay(5);
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+test('setup in a supergroup creates and binds standard topics idempotently', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps } = fixture(dir);
+  const router = createRouter(deps);
+  const api = fakeApi({ topicIds: {
+    '#Needs-You': 501,
+    '#CTO': 502,
+    '#Darkfactory': 503,
+    '#Optimization': 504,
+    '#Generator': 505,
+  } });
+  try {
+    assert.deepEqual(STANDARD_TOPICS.map(topic => [topic.slug, topic.title]), [
+      ['needs-you', '#Needs-You'],
+      ['cto', '#CTO'],
+      ['darkfactory', '#Darkfactory'],
+      ['optimization', '#Optimization'],
+      ['generator', '#Generator'],
+    ]);
+    store.ingest([message(1, { text: '/setup' })]);
+    await router.processInbound(store, api);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 5);
+    assert.deepEqual(outbox(dbPath, 'createForumTopic').map(row => row.params.name), STANDARD_TOPICS.map(topic => topic.title));
+    assert.equal(outbox(dbPath, 'setMySettings').length, 0);
+    await drainOutbox(store, api);
+    await router.processInbound(store, api);
+    assert.deepEqual(rows(dbPath, 'SELECT route,message_thread_id FROM topic_routes ORDER BY route')
+      .map(row => ({ route: row.route, message_thread_id: row.message_thread_id })), [
+      { route: 'cto', message_thread_id: 502 },
+      { route: 'darkfactory', message_thread_id: 503 },
+      { route: 'generator', message_thread_id: 505 },
+      { route: 'needs-you', message_thread_id: 501 },
+      { route: 'optimization', message_thread_id: 504 },
+    ]);
+    store.ingest([message(2, { text: '/setup' })]);
+    await router.processInbound(store, api);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 5);
+    assert.equal(rows(dbPath, 'SELECT * FROM topic_routes').length, 5);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('setup in the owner private chat also enables bot topic settings', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { chatId: owner, type: 'private', text: '/setup' })]);
+    await router.processInbound(store, fakeApi());
+    assert.deepEqual(outbox(dbPath, 'setMySettings').map(row => row.params), [{ has_topics_enabled: true, has_topic_sidebar: true }]);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 5);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('topic add validates the role registry and rejects pathological identifiers', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { text: '/topic add project-lead' }),
+      message(2, { text: '/topic add missing-role' }),
+      message(3, { text: '/topic add ../x' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    const creations = outbox(dbPath, 'createForumTopic');
+    assert.equal(creations.length, 1);
+    assert.equal(creations[0].params.name, '#Project Lead');
+    const replies = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(replies, /invalid|unknown/i);
+    assert.equal(replies.includes('../x'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('voice messages are transcribed, rendered with transcript blocks, and routed as text', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const longTranscript = 'line one\nline two\nline three\nline four';
+  const shortTranscript = 'short transcript';
+  const transcripts = [longTranscript, shortTranscript];
+  const { deps, state } = fixture(dir, {
+    fetchImpl: async (url, init) => {
+      const transcript = transcripts.shift();
+      state.fetchCalls.push({ url, init, transcript });
+      return { status: 200, ok: true, json: async () => ({ text: transcript }) };
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([voiceMessage(1), voiceMessage(2)]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.downloads.length, 2);
+    assert.equal(state.fetchCalls.length, 2);
+    for (const call of state.fetchCalls) {
+      assert.equal(call.url, deps.asrUrl);
+      assert.equal(call.init.method, 'POST');
+      assert.ok(call.init.body instanceof FormData);
+      assert.equal(call.init.body.get('model'), 'gigaam');
+      assert.equal(call.init.body.get('response_format'), 'json');
+      const file = call.init.body.get('file');
+      assert.equal(file?.name, 'audio.ogg');
+      assert.equal(file?.type, 'audio/ogg');
+    }
+    const texts = outbox(dbPath, 'sendMessage').map(row => row.params.text);
+    assert.ok(texts.some(text => text.includes(`<blockquote expandable>${longTranscript}</blockquote>`)));
+    assert.ok(texts.some(text => text.includes(`<blockquote>${shortTranscript}</blockquote>`)));
+    assert.equal(texts.some(text => text.includes(`<blockquote expandable>${shortTranscript}</blockquote>`)), false);
+    assert.equal(state.spawnCalls.length, 2);
+    for (const [index, call] of state.spawnCalls.entries()) {
+      assert.ok(Array.isArray(call.argv));
+      assert.equal(call.argv[0], 'agy');
+      assert.ok(call.argv.includes('-p'));
+      assert.ok(call.argv.at(-1).includes(index === 0 ? longTranscript : shortTranscript));
+      assert.equal(call.argv.some(part => part.includes('/bin/sh') || part.includes('&&')), false);
+    }
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('voice transcription degradation and oversize voice fail gracefully without spawning', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      voiceMessage(1, { fileId: 'small-voice', size: 100 }),
+      voiceMessage(2, { fileId: 'huge-voice', size: 25 * 1024 * 1024 + 1 }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.deepEqual(state.downloads, ['small-voice']);
+    assert.equal(state.spawnCalls.length, 0);
+    assert.equal(inboundStatus(dbPath, 1), 'done');
+    assert.equal(inboundStatus(dbPath, 2), 'done');
+    const replies = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(replies, /voice transcription is temporarily unavailable/);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('cto executes locally with the exact fresh argv and never probes the worker', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'hello cto' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.probeCalls, 0);
+    assert.equal(state.spawnCalls.length, 1);
+    assert.deepEqual(state.spawnCalls[0].argv, [
+      'agy', '--dangerously-skip-permissions', '-p', 'You are CTO.\n\nOwner message:\nhello cto',
+    ]);
+    assert.equal(inboundStatus(dbPath, 1), 'done');
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text === 'done'), 'turn reply');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('an existing kv session uses resume argv and a rotated session persists across reopen', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  let store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  store.kvSet('session:cto', 'session-1');
+  const { deps, state } = fixture(dir, {
+    spawnImpl: async argv => {
+      state.spawnCalls.push({ argv, options: undefined });
+      return { code: 0, stdout: '{"type":"session","id":"session-2"}\n{"type":"text","text":"resumed"}\n', stderr: '' };
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'continue this' })]);
+    await router.processInbound(store, fakeApi());
+    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--resume', 'session-1', '--dangerously-skip-permissions', '-p', 'continue this']);
+    await eventually(() => store.kvGet('session:cto') === 'session-2', 'session rotation');
+    store.close();
+    store = openStore(dbPath, identity);
+    assert.equal(store.kvGet('session:cto'), 'session-2');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('hibernated agy sessions are adopted for matching roles and persisted to kv', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const hibernatedPath = join(dir, 'hibernated-sessions.json');
+  await writeFile(hibernatedPath, JSON.stringify({ version: 1, entries: [
+    { spaceId: 'space-1', roleId: 'cto', harness: 'agy', sessionId: 'hibernated-1' },
+  ] }), { mode: 0o600 });
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const { deps, state } = fixture(dir);
+  deps.hibernatedPath = hibernatedPath;
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'wake the session' })]);
+    await router.processInbound(store, fakeApi());
+    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--resume', 'hibernated-1', '--dangerously-skip-permissions', '-p', 'wake the session']);
+    assert.equal(store.kvGet('session:cto'), 'hibernated-1');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('cloud-worker buffering wake and cancel callbacks control delivery exactly once', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('project-lead', group, 202);
+  const { deps, state } = fixture(dir);
+  state.probeResult = false;
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 202, text: 'worker task' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(inboundStatus(dbPath, 1), 'buffered');
+    assert.equal(state.spawnCalls.length, 0);
+    const bufferedReplies = outbox(dbPath, 'sendMessage');
+    assert.equal(bufferedReplies.length, 1);
+    assert.equal(bufferedReplies[0].params.text, 'cloud-worker is asleep — message buffered');
+    const buttons = bufferedReplies[0].params.reply_markup.inline_keyboard[0];
+    assert.equal(buttons[0].text, '⚡ Wake cloud-worker & send');
+    assert.equal(buttons[0].style, 'success');
+    assert.equal(buttons[1].text, 'Cancel');
+    assert.equal(buttons[1].style, 'danger');
+    assert.match(buttons[0].callback_data, /^w:[0-9a-f]{24}$/);
+    assert.match(buttons[1].callback_data, /^c:[0-9a-f]{24}$/);
+
+    store.ingest([callback(2, buttons[0].callback_data, { thread: 202 })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.wakeCalls, 1);
+    assert.equal(inboundStatus(dbPath, 1), 'pending');
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'wake requested — delivering when reachable'));
+
+    state.probeResult = true;
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 1);
+    assert.ok(state.spawnCalls[0].argv.at(-1).includes('worker task'));
+    await eventually(() => inboundStatus(dbPath, 1) === 'done', 'buffered delivery');
+
+    state.probeResult = false;
+    store.ingest([message(3, { thread: 202, text: 'cancel this' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(inboundStatus(dbPath, 3), 'buffered');
+    const cancelButton = outbox(dbPath, 'sendMessage')
+      .map(row => row.params.reply_markup?.inline_keyboard?.[0]?.[1])
+      .filter(Boolean).at(-1);
+    store.ingest([callback(4, cancelButton.callback_data, { thread: 202 })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(inboundStatus(dbPath, 3), 'done');
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'cancelled — buffered message dropped'));
+    state.probeResult = true;
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 1);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('new clears the stored session so the next turn starts fresh', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  store.kvSet('session:cto', 'old-session');
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 101, text: '/new' }),
+      message(2, { thread: 101, text: 'fresh start' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(store.kvGet('session:cto'), null);
+    assert.equal(state.spawnCalls.length, 1);
+    assert.equal(state.spawnCalls[0].argv.includes('--resume'), false);
+    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--dangerously-skip-permissions', '-p', 'You are CTO.\n\nOwner message:\nfresh start']);
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text.includes('session cleared')));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('stop aborts an active turn and reports when no turn is active', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const spawnCalls = [];
+  const { deps } = fixture(dir, {
+    spawnImpl: (argv, options) => {
+      spawnCalls.push({ argv, options });
+      return new Promise(resolve => {
+        options.signal.addEventListener('abort', () => resolve({ code: null, stdout: '', stderr: '' }), { once: true });
+      });
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'long running' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(router.activeTurns().length, 1);
+    store.ingest([message(2, { thread: 101, text: '/stop' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(spawnCalls[0].options.signal.aborted, true);
+    await eventually(() => router.activeTurns().length === 0, 'turn completion');
+    const stoppedReplies = outbox(dbPath, 'sendMessage').filter(row => row.params.text === 'turn stopped');
+    assert.equal(stoppedReplies.length, 1);
+    store.ingest([message(3, { thread: 101, text: '/stop' })]);
+    await router.processInbound(store, fakeApi());
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'no active turn'));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('nonzero execution replies do not leak raw stdout or stderr', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const { deps } = fixture(dir, {
+    spawnImpl: async () => ({ code: 7, stdout: 'raw-stdout-secret', stderr: 'raw-stderr-secret' }),
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'fail' })]);
+    await router.processInbound(store, fakeApi());
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text === 'execution failed with exit code 7'), 'failure reply');
+    const rendered = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.equal(rendered.includes('raw-stdout-secret'), false);
+    assert.equal(rendered.includes('raw-stderr-secret'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('a busy role leaves the next inbound row pending without duplicate execution', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const spawnCalls = [];
+  const { deps } = fixture(dir, {
+    spawnImpl: argv => {
+      spawnCalls.push(argv);
+      return gate.then(() => ({ code: 0, stdout: '{"type":"text","text":"finished"}\n', stderr: '' }));
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 101, text: 'first' }),
+      message(2, { thread: 101, text: 'second' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(inboundStatus(dbPath, 1), 'done');
+    assert.equal(inboundStatus(dbPath, 2), 'pending');
+    release();
+    await eventually(() => router.activeTurns().length === 0, 'first turn completion');
+    await router.processInbound(store, fakeApi());
+    assert.equal(spawnCalls.length, 2);
+    assert.equal(inboundStatus(dbPath, 2), 'done');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('status reports queue counts and a defensive control-room snapshot', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { text: '/status' })]);
+    await router.processInbound(store, fakeApi());
+    let text = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(text, /pending inbound: 1/);
+    assert.match(text, /control room snapshot unavailable/);
+    state.snapshot = { activeTasks: 2, claimedTasks: 1, activeSlots: ['slot-a'], vmStates: { 'cloud-worker': 'stopped' }, secret: 'hidden' };
+    store.ingest([message(2, { text: '/status' })]);
+    await router.processInbound(store, fakeApi());
+    text = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(text, /activeTasks: 2/);
+    assert.match(text, /claimedTasks: 1/);
+    assert.match(text, /cloud-worker: stopped/);
+    assert.equal(text.includes('hidden'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('attachments are saved under the role inbox with sanitized names and private modes', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const content = Buffer.from('attachment-content');
+  const { deps, state } = fixture(dir, {
+    downloadFileImpl: async (_api, fileId) => {
+      state.downloads.push(fileId);
+      return content;
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(55, {
+      thread: 101,
+      text: null,
+      caption: 'please inspect',
+      extra: { document: { file_id: 'document-file', file_name: '../../etc/passwd', file_size: content.length, mime_type: 'text/plain' } },
+    })]);
+    await router.processInbound(store, fakeApi());
+    assert.deepEqual(state.downloads, ['document-file']);
+    const files = await readdir(join(dir, 'inbox', 'cto'));
+    assert.equal(files.length, 1);
+    assert.ok(files[0].startsWith('55-'));
+    assert.equal(files[0].includes('..'), false);
+    assert.equal(files[0].includes('/'), false);
+    assert.match(files[0], /^[A-Za-z0-9._-]+$/);
+    const filePath = join(dir, 'inbox', 'cto', files[0]);
+    assert.equal((await stat(filePath)).mode & 0o777, 0o600);
+    assert.deepEqual(await readFile(filePath), content);
+    assert.equal(state.spawnCalls.length, 1);
+    assert.ok(state.spawnCalls[0].argv.at(-1).includes('please inspect'));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('empty whitespace unknown and unbound messages degrade without crashes or spawns', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 999, text: '' }),
+      message(2, { thread: 999, text: '   \n  ' }),
+      message(3, { thread: 999, text: '/bogus' }),
+      message(4, { thread: 999, text: 'hello nobody' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    for (const updateId of [1, 2, 3, 4]) assert.equal(inboundStatus(dbPath, updateId), 'done');
+    assert.equal(state.spawnCalls.length, 0);
+    const replies = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(replies, /valid commands/i);
+    assert.match(replies, /no role bound to this topic/);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('unknown and expired callback tokens are single-use safe no-ops', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps } = fixture(dir);
+  const router = createRouter(deps);
+  const expiredToken = 'abcdef0123456789abcdef01';
+  store.putCallbackToken(expiredToken, JSON.stringify({ kind: 'cancel', update: 99 }), 1);
+  try {
+    store.ingest([
+      callback(1, 'w:000000000000000000000000', { thread: 202 }),
+      callback(2, `w:${expiredToken}`, { thread: 202 }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(outbox(dbPath, 'answerCallbackQuery').length, 2);
+    assert.equal(outbox(dbPath, 'sendMessage').length, 0);
+    assert.equal(inboundStatus(dbPath, 1), 'done');
+    assert.equal(inboundStatus(dbPath, 2), 'done');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('repeated processing is idempotent and malformed inbound payloads are skipped', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const writable = new DatabaseSync(dbPath);
+  writable.prepare("INSERT INTO inbound_queue(update_id,payload,status) VALUES(2,'not-json','pending')").run();
+  writable.close();
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(3, { thread: 101, text: 'run once' })]);
+    await router.processInbound(store, fakeApi());
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 1);
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text === 'done'), 'single turn reply');
+    assert.equal(outbox(dbPath, 'sendMessage').filter(row => row.params.text === 'done').length, 1);
+    assert.equal(inboundStatus(dbPath, 2), 'pending');
+    assert.equal(inboundStatus(dbPath, 3), 'done');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('missing or unreadable role registries degrade to a configured-role notice', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const { deps, state } = fixture(dir, { loadRolesImpl: async () => null });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'hello' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 0);
+    assert.equal(inboundStatus(dbPath, 1), 'done');
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'role is not configured in roles.json'));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('store extensions round trip kv null values topics callback tokens and sent topic results', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  try {
+    assert.equal(store.kvGet('missing'), undefined);
+    store.kvSet('nullable', null);
+    assert.equal(store.kvGet('nullable'), null);
+    store.kvSet('nullable', 'value');
+    assert.equal(store.kvGet('nullable'), 'value');
+    store.bindTopic('cto', group, 101);
+    store.bindTopic('cto', group, 102);
+    assert.equal(store.topicForThread(group, 102), 'cto');
+    assert.deepEqual(store.routesForChat(group), [{ route: 'cto', message_thread_id: 102 }]);
+    store.enqueue('topic:create:-10067890:cto', 'createForumTopic', { chat_id: group, name: '#CTO' });
+    const api = fakeApi({ topicIds: { '#CTO': 102 } });
+    await drainOutbox(store, api);
+    assert.deepEqual(store.sentTopicCreations(), [{ jobKey: 'local:topic:create:-10067890:cto', chatId: group, threadId: 102 }]);
+    store.putCallbackToken('0123456789abcdef01234567', '{"kind":"wake","update":1}', Date.now() + 1000);
+    assert.equal(store.takeCallbackToken('0123456789abcdef01234567'), '{"kind":"wake","update":1}');
+    assert.equal(store.takeCallbackToken('0123456789abcdef01234567'), null);
+  } finally {
+    store.close();
+  }
+});
+
+test('long compact transcript blocks split without becoming expandable quotes', async () => {
+  const chunks = renderChunks([{ kind: 'transcript', text: 'x'.repeat(4100) }]);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 3900);
+    assert.match(chunk, /^<blockquote>/);
+    assert.equal(chunk.startsWith('<blockquote expandable>'), false);
+    assert.match(chunk, /<\/blockquote>$/);
+  }
+});
+
+test('config accepts validated optional router paths and urls and rejects malformed values', async t => {
+  const dir = await tempdir(t);
+  const base = {
+    TELEGRAM_BOT_TOKEN: token,
+    TELEGRAM_OWNER_USER_ID: String(owner),
+    TELEGRAM_GROUP_CHAT_ID: String(group),
+  };
+  const valid = loadConfig({ ...base,
+    TELEGRAM_ROLES_JSON: join(dir, 'roles.json'),
+    TELEGRAM_ASR_URL: 'http://127.0.0.1:44130/v1/audio/transcriptions',
+    TELEGRAM_WORKER_PROBE_URL: 'https://worker.example.test/health',
+    TELEGRAM_WORKER_GCE_INSTANCE: 'worker-1',
+    TELEGRAM_WORKER_GCE_ZONE: 'europe-west1-b',
+    TELEGRAM_CONTROL_SNAPSHOT: join(dir, 'snapshot.json'),
+    TELEGRAM_INBOX_DIR: join(dir, 'inbox'),
+  });
+  assert.equal(valid.TELEGRAM_ROLES_JSON, join(dir, 'roles.json'));
+  assert.equal(valid.TELEGRAM_ASR_URL, 'http://127.0.0.1:44130/v1/audio/transcriptions');
+  assert.equal(valid.TELEGRAM_WORKER_PROBE_URL, 'https://worker.example.test/health');
+  assert.equal(valid.TELEGRAM_WORKER_GCE_INSTANCE, 'worker-1');
+  assert.equal(valid.TELEGRAM_WORKER_GCE_ZONE, 'europe-west1-b');
+  assert.equal(valid.TELEGRAM_CONTROL_SNAPSHOT, join(dir, 'snapshot.json'));
+  assert.equal(valid.TELEGRAM_INBOX_DIR, join(dir, 'inbox'));
+  for (const [key, value] of [
+    ['TELEGRAM_ROLES_JSON', 'relative.json'],
+    ['TELEGRAM_ASR_URL', 'http://example.com/asr'],
+    ['TELEGRAM_WORKER_PROBE_URL', 'http://192.168.1.10/health'],
+    ['TELEGRAM_WORKER_GCE_INSTANCE', 'bad;instance'],
+    ['TELEGRAM_CONTROL_SNAPSHOT', 'snapshot.json'],
+    ['TELEGRAM_INBOX_DIR', 'inbox'],
+  ]) {
+    assert.throws(() => loadConfig({ ...base, [key]: value }), error => error?.code === 'config_insecure_or_missing');
+  }
+});
+
+test('TelegramApi download validates paths caps bytes and redacts transport failures', async () => {
+  const calls = [];
+  const api = new TelegramApi(token, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: name => name.toLowerCase() === 'content-length' ? '5' : null },
+        body: (async function* body() { yield new Uint8Array([104, 101, 108, 108, 111]); }()),
+      };
+    },
+    sleep: async () => {},
+  });
+  assert.deepEqual(await api.download('voice/file_1.ogg'), Buffer.from('hello'));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.redirect, 'error');
+  for (const bad of ['/leading.ogg', 'voice/../secret', 'voice/\u0000x']) {
+    await assert.rejects(api.download(bad), /file path|invalid/i);
+  }
+  const failing = new TelegramApi(token, {
+    fetchImpl: async () => { throw new Error(`network exposed ${token}`); },
+    sleep: async () => {},
+  });
+  await assert.rejects(failing.download('voice/file.ogg'), error => {
+    assert.equal(error.code, 'telegram_unavailable');
+    assert.equal(String(error.message).includes(token), false);
+    return true;
+  });
+  const oversized = new TelegramApi(token, {
+    fetchImpl: async () => ({
+      status: 200,
+      ok: true,
+      headers: { get: name => name.toLowerCase() === 'content-length' ? String(25 * 1024 * 1024 + 1) : null },
+      body: (async function* body() { yield new Uint8Array([1]); }()),
+    }),
+    sleep: async () => {},
+  });
+  await assert.rejects(oversized.download('voice/file.ogg'), error => error?.code === 'telegram_unavailable');
+});

@@ -1,0 +1,663 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, open, readFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+
+export const STANDARD_TOPICS = [
+  { slug: 'needs-you', title: '#Needs-You' },
+  { slug: 'cto', title: '#CTO' },
+  { slug: 'darkfactory', title: '#Darkfactory' },
+  { slug: 'optimization', title: '#Optimization' },
+  { slug: 'generator', title: '#Generator' },
+];
+
+const FILE_LIMIT = 25 * 1024 * 1024;
+const CALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const ROLE_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const ASR_FAILURE = 'voice transcription is temporarily unavailable — please type or retry later';
+
+function typed(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function validSessionId(value) {
+  return typeof value === 'string' && SESSION_PATTERN.test(value);
+}
+
+function appendCapped(current, chunk, limit) {
+  if (current.length >= limit) return current;
+  return current + chunk.toString('utf8').slice(0, limit - current.length);
+}
+
+function defaultSpawn(argv, { cwd, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!Array.isArray(argv) || argv.length === 0 || argv.some(part => typeof part !== 'string')) {
+      reject(new TypeError('spawn argv must be a string array'));
+      return;
+    }
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let killTimer = null;
+    const kill = () => {
+      if (child.exitCode !== null || child.killed) return;
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null) child.kill('SIGKILL');
+      }, 5000);
+      killTimer.unref();
+    };
+    const onAbort = () => kill();
+    if (signal) {
+      if (signal.aborted) kill();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    child.stdout.on('data', chunk => { stdout = appendCapped(stdout, chunk, 4 * 1024 * 1024); });
+    child.stderr.on('data', chunk => { stderr = appendCapped(stderr, chunk, 256 * 1024); });
+    child.once('error', error => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (killTimer) clearTimeout(killTimer);
+      reject(error);
+    });
+    child.once('close', (code, signalName) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ code, stdout, stderr, signal: signalName });
+    });
+  });
+}
+
+async function defaultProbeWorker() {
+  return false;
+}
+
+async function defaultWakeWorker() {
+  throw typed('wake_unconfigured', 'wake is not configured');
+}
+
+async function defaultDownloadFile() {
+  throw typed('download_unconfigured', 'file download is not configured');
+}
+
+function defaultSnapshot() {
+  return null;
+}
+
+async function defaultLoadRoles() {
+  return null;
+}
+
+function sanitizeFilename(updateId, original, fileId, extension) {
+  const generated = `${fileId.slice(-8)}.${extension || 'bin'}`;
+  let base = typeof original === 'string' && original.length > 0 ? original : generated;
+  base = base.replace(/[^A-Za-z0-9._-]/g, '_');
+  base = base.replace(/\.{2,}/g, '_');
+  base = base.replace(/^\.+/, '');
+  if (base.length === 0) base = 'file.bin';
+  const prefix = `${updateId}-`;
+  base = base.slice(0, Math.max(1, 120 - prefix.length));
+  return `${prefix}${base}`.slice(0, 120);
+}
+
+async function writeExclusive(path, bytes) {
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
+  const handle = await open(path, flags, 0o600);
+  try {
+    await handle.writeFile(bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
+function alternateFilename(name, suffix) {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot) : '';
+  const room = Math.max(1, 120 - suffix.length - extension.length);
+  return `${stem.slice(0, room)}${suffix}${extension}`;
+}
+
+async function saveAttachment(inboxDir, roleId, updateId, attachment, bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new TypeError('downloaded file must be bytes');
+  if (bytes.byteLength > FILE_LIMIT) throw typed('attachment_oversize', 'attachment exceeds size limit');
+  const roleDir = join(inboxDir, roleId);
+  await mkdir(roleDir, { recursive: true, mode: 0o700 });
+  const st = await lstat(roleDir);
+  if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid()) {
+    throw typed('inbox_insecure', 'attachment inbox is insecure');
+  }
+  await chmod(roleDir, 0o700);
+  const extension = attachment.extension || 'bin';
+  const firstName = sanitizeFilename(updateId, attachment.fileName, attachment.fileId, extension);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const name = attempt === 0 ? firstName : alternateFilename(firstName, `-${randomBytes(3).toString('hex')}`);
+    try {
+      await writeExclusive(join(roleDir, name), bytes);
+      return name;
+    } catch (error) {
+      if (error?.code !== 'EEXIST' || attempt === 3) throw error;
+    }
+  }
+  throw typed('attachment_exists', 'attachment already exists');
+}
+
+function attachmentFor(message) {
+  const candidates = [];
+  if (message.document && typeof message.document === 'object') {
+    candidates.push({ kind: 'document', fileId: message.document.file_id, fileSize: message.document.file_size, fileName: message.document.file_name, mimeType: message.document.mime_type });
+  }
+  if (Array.isArray(message.photo) && message.photo.length > 0) {
+    const photo = message.photo.reduce((best, item) => {
+      const size = Number.isSafeInteger(item?.file_size) ? item.file_size : (item?.width ?? 0) * (item?.height ?? 0);
+      const bestSize = Number.isSafeInteger(best?.file_size) ? best.file_size : (best?.width ?? 0) * (best?.height ?? 0);
+      return size >= bestSize ? item : best;
+    }, message.photo[0]);
+    candidates.push({ kind: 'photo', fileId: photo?.file_id, fileSize: photo?.file_size, extension: 'jpg' });
+  }
+  if (message.audio && typeof message.audio === 'object') {
+    candidates.push({ kind: 'audio', fileId: message.audio.file_id, fileSize: message.audio.file_size, fileName: message.audio.file_name, mimeType: message.audio.mime_type, extension: message.audio.mime_type === 'audio/ogg' ? 'ogg' : 'bin' });
+  }
+  if (message.voice && typeof message.voice === 'object') {
+    candidates.push({ kind: 'voice', fileId: message.voice.file_id, fileSize: message.voice.file_size, mimeType: message.voice.mime_type, extension: 'ogg' });
+  }
+  const found = candidates.find(candidate => typeof candidate.fileId === 'string' && candidate.fileId.length > 0);
+  return found ?? null;
+}
+
+function parseExecutionOutput(stdout) {
+  let sessionId = null;
+  const texts = [];
+  let parsedAny = false;
+  for (const line of String(stdout ?? '').split('\n')) {
+    if (!line.trim()) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    parsedAny = true;
+    if (sessionId === null && event?.type === 'session' && validSessionId(event.id)) sessionId = event.id;
+    if (['text', 'assistant'].includes(event?.type) && typeof event.text === 'string') texts.push(event.text);
+  }
+  return { sessionId, text: texts.join(''), parsedAny };
+}
+
+function safeValue(value) {
+  let rendered;
+  try {
+    rendered = typeof value === 'string' ? value : JSON.stringify(value);
+  } catch {
+    rendered = undefined;
+  }
+  if (rendered === undefined) rendered = String(value);
+  return rendered.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 160);
+}
+
+function commandParts(text) {
+  const parts = text.trim().split(/\s+/).filter(Boolean);
+  const first = parts[0] ?? '';
+  return { command: first.slice(1).split('@')[0].toLowerCase(), parts };
+}
+
+function emptyRegistry() {
+  return { schemaVersion: 1, roles: [] };
+}
+
+export function createRouter(deps) {
+  if (!deps || typeof deps !== 'object') throw new TypeError('router dependencies must be an object');
+  for (const key of ['rolesPath', 'hibernatedPath', 'inboxDir']) {
+    if (typeof deps[key] !== 'string' || !isAbsolute(deps[key])) throw new TypeError(`${key} must be an absolute path`);
+  }
+  const rolesPath = deps.rolesPath;
+  const hibernatedPath = deps.hibernatedPath;
+  const inboxDir = deps.inboxDir;
+  const asrUrl = deps.asrUrl ?? 'http://127.0.0.1:44130/v1/audio/transcriptions';
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  const spawnImpl = deps.spawnImpl ?? defaultSpawn;
+  const probeWorker = deps.probeWorker ?? defaultProbeWorker;
+  const wakeWorker = deps.wakeWorker ?? defaultWakeWorker;
+  const snapshotImpl = deps.snapshotImpl ?? defaultSnapshot;
+  const downloadFileImpl = deps.downloadFileImpl ?? defaultDownloadFile;
+  const loadRolesImpl = deps.loadRolesImpl ?? defaultLoadRoles;
+  const now = deps.now ?? Date.now;
+  const randomToken = deps.randomToken ?? (() => randomBytes(12).toString('hex'));
+  for (const [name, fn] of Object.entries({ fetchImpl, spawnImpl, probeWorker, wakeWorker, snapshotImpl, downloadFileImpl, loadRolesImpl, now, randomToken })) {
+    if (typeof fn !== 'function') throw new TypeError(`${name} must be a function`);
+  }
+
+  const turns = new Map();
+
+  function token24() {
+    const value = randomToken();
+    if (typeof value !== 'string' || !/^[0-9a-f]{24}$/.test(value)) throw new TypeError('randomToken must return 24 lowercase hex characters');
+    return value;
+  }
+
+  function threadOf(container) {
+    return positiveInteger(container?.message_thread_id);
+  }
+
+  function reply(store, chatId, threadId, key, params) {
+    const outgoing = { chat_id: chatId };
+    if (threadId !== undefined) outgoing.message_thread_id = threadId;
+    if (params.blocks) outgoing.blocks = params.blocks;
+    else outgoing.text = params.text;
+    if (params.buttons) outgoing.buttons = params.buttons;
+    return store.enqueue(key, 'sendMessage', outgoing);
+  }
+
+  function safeReply(store, chatId, threadId, key, params) {
+    try {
+      reply(store, chatId, threadId, key, params);
+    } catch {}
+  }
+
+  async function loadRegistry() {
+    try {
+      const loaded = await loadRolesImpl(rolesPath);
+      if (loaded && Array.isArray(loaded.roles)) return loaded;
+    } catch {}
+    return emptyRegistry();
+  }
+
+  function findRole(registry, roleId) {
+    const role = registry.roles.find(candidate => candidate?.id === roleId) ?? null;
+    if (!role || typeof role.machine !== 'string' || role.machine.length === 0
+        || typeof role.tabName !== 'string' || role.tabName.length === 0
+        || typeof role.prompt !== 'string' || role.prompt.trim().length === 0) return null;
+    return role;
+  }
+
+  function roleIdForThread(store, chatId, threadId) {
+    if (threadId === undefined) return null;
+    const route = store.topicForThread(chatId, threadId);
+    return typeof route === 'string' && route !== 'needs-you' ? route : null;
+  }
+
+  function reconcileTopics(store) {
+    for (const creation of store.sentTopicCreations()) {
+      const match = /^local:topic:create:(-?\d+):([a-z0-9][a-z0-9-]{0,62})$/.exec(creation.jobKey);
+      if (!match) continue;
+      try {
+        store.bindTopic(match[2], Number(match[1]), creation.threadId);
+      } catch {}
+    }
+  }
+
+  function handleSetup(store, updateId, chatId, threadId, chatType) {
+    if (chatType === 'private') {
+      store.enqueue('setup:settings', 'setMySettings', { has_topics_enabled: true, has_topic_sidebar: true });
+    }
+    const bound = new Set(store.routesForChat(chatId).map(route => route.route));
+    const queued = [];
+    for (const topic of STANDARD_TOPICS) {
+      if (bound.has(topic.slug)) continue;
+      store.enqueue(`topic:create:${chatId}:${topic.slug}`, 'createForumTopic', { chat_id: chatId, name: topic.title });
+      queued.push(topic.title);
+    }
+    const known = STANDARD_TOPICS.filter(topic => bound.has(topic.slug)).map(topic => topic.title);
+    const text = queued.length > 0
+      ? `topic setup queued: ${queued.join(', ')}${known.length > 0 ? `; already bound: ${known.join(', ')}` : ''}`
+      : `topics already bound: ${known.join(', ') || 'none'}`;
+    reply(store, chatId, threadId, `cmd:${updateId}:setup`, { text });
+  }
+
+  function handleTopicAdd(store, updateId, chatId, threadId, parts, registry) {
+    const roleId = parts.length === 3 ? parts[2] : '';
+    const role = ROLE_ID_PATTERN.test(roleId) ? findRole(registry, roleId) : null;
+    if (!role) {
+      reply(store, chatId, threadId, `cmd:${updateId}:topic`, { text: 'invalid or unknown role id' });
+      return;
+    }
+    store.enqueue(`topic:create:${chatId}:${role.id}`, 'createForumTopic', { chat_id: chatId, name: `#${role.tabName}` });
+    reply(store, chatId, threadId, `cmd:${updateId}:topic`, { text: `topic creation queued for #${role.tabName}` });
+  }
+
+  function handleNew(store, updateId, chatId, threadId, registry) {
+    const roleId = roleIdForThread(store, chatId, threadId);
+    const role = roleId ? findRole(registry, roleId) : null;
+    if (!role) {
+      reply(store, chatId, threadId, `cmd:${updateId}:new`, { text: 'no role bound here' });
+      return;
+    }
+    store.kvSet(`session:${role.id}`, null);
+    reply(store, chatId, threadId, `cmd:${updateId}:new`, { text: 'session cleared — next message starts fresh' });
+  }
+
+  function handleStop(store, updateId, chatId, threadId, registry) {
+    const roleId = roleIdForThread(store, chatId, threadId);
+    const role = roleId ? findRole(registry, roleId) : null;
+    const turn = role ? turns.get(role.id) : null;
+    if (!turn) {
+      reply(store, chatId, threadId, `cmd:${updateId}:stop`, { text: 'no active turn' });
+      return;
+    }
+    turn.controller.abort();
+    reply(store, chatId, threadId, `turn:${turn.updateId}:reply`, { text: 'turn stopped' });
+  }
+
+  async function handleStatus(store, updateId, chatId, threadId) {
+    const inbound = store.inboundRows();
+    const pending = inbound.filter(row => row.status === 'pending').length;
+    const buffered = inbound.filter(row => row.status === 'buffered').length;
+    const active = [...turns.keys()];
+    const lines = [
+      `pending inbound: ${pending}`,
+      `buffered inbound: ${buffered}`,
+      `active turns: ${active.length > 0 ? active.join(', ') : 'none'}`,
+    ];
+    let snapshot = null;
+    try { snapshot = await snapshotImpl(); } catch {}
+    if (!snapshot || typeof snapshot !== 'object') {
+      lines.push('control room snapshot unavailable');
+    } else {
+      for (const key of ['activeTasks', 'claimedTasks', 'activeSlots']) {
+        if (Object.hasOwn(snapshot, key)) lines.push(`${key}: ${safeValue(snapshot[key])}`);
+      }
+      const vms = snapshot.vmStates && typeof snapshot.vmStates === 'object' ? snapshot.vmStates
+        : snapshot.vms && typeof snapshot.vms === 'object' ? snapshot.vms
+        : null;
+      if (vms) {
+        for (const [name, state] of Object.entries(vms)) {
+          const value = state && typeof state === 'object' && typeof state.state === 'string' ? state.state : state;
+          lines.push(`${safeValue(name)}: ${safeValue(value)}`);
+        }
+      }
+    }
+    const blocks = [{ kind: 'text', text: 'bridge status\n' }];
+    if (lines.length > 3) blocks.push({ kind: 'log', text: lines.join('\n') });
+    else blocks.push({ kind: 'text', text: lines.join('\n') });
+    reply(store, chatId, threadId, `cmd:${updateId}:status`, { blocks });
+  }
+
+  async function handleCommand(store, updateId, message, text, registry) {
+    const chatId = message.chat.id;
+    const threadId = threadOf(message);
+    const { command, parts } = commandParts(text);
+    if (command === 'setup') handleSetup(store, updateId, chatId, threadId, message.chat.type);
+    else if (command === 'topic') handleTopicAdd(store, updateId, chatId, threadId, parts, registry);
+    else if (command === 'new') handleNew(store, updateId, chatId, threadId, registry);
+    else if (command === 'stop') handleStop(store, updateId, chatId, threadId, registry);
+    else if (command === 'status') await handleStatus(store, updateId, chatId, threadId);
+    else reply(store, chatId, threadId, `cmd:${updateId}:unknown`, { text: 'unknown command — valid commands: /setup /topic /new /stop /status' });
+  }
+
+  function usableStoredSession(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 1024 && !value.includes('\0');
+  }
+
+  async function resolveSession(store, role) {
+    const key = `session:${role.id}`;
+    let stored;
+    try { stored = store.kvGet(key); } catch { stored = undefined; }
+    if (usableStoredSession(stored)) return stored;
+    if (stored === null) return null;
+    let document = null;
+    try { document = JSON.parse(await readFile(hibernatedPath, 'utf8')); } catch {}
+    const entries = Array.isArray(document?.entries) ? document.entries : [];
+    const entry = entries.find(candidate => candidate?.roleId === role.id && candidate?.harness === 'agy' && usableStoredSession(candidate.sessionId));
+    if (!entry) return null;
+    try { store.kvSet(key, entry.sessionId); } catch {}
+    return entry.sessionId;
+  }
+
+  function executionArgv(role, sessionId, text) {
+    if (sessionId) return ['agy', '--resume', sessionId, '--dangerously-skip-permissions', '-p', text];
+    return ['agy', '--dangerously-skip-permissions', '-p', `${role.prompt}\n\nOwner message:\n${text}`];
+  }
+
+  function completeTurn(store, updateId, role, chatId, threadId, turn, outcome) {
+    const finish = async result => {
+      try {
+        const parsed = parseExecutionOutput(result?.stdout ?? '');
+        if (parsed.sessionId) {
+          try { store.kvSet(`session:${role.id}`, parsed.sessionId); } catch {}
+        }
+        let text;
+        if (turn.controller.signal.aborted) text = 'turn stopped';
+        else if (Number.isSafeInteger(result?.code) && result.code !== 0) text = `execution failed with exit code ${result.code}`;
+        else if (parsed.text.length > 0) text = parsed.text;
+        else if (parsed.parsedAny) text = 'turn completed (no text output)';
+        else {
+          text = String(result?.stdout ?? '').trim().slice(0, 3500);
+          if (text.length === 0 && result?.code === 0) text = 'turn completed (no text output)';
+          if (text.length === 0) text = 'execution failed before completion';
+        }
+        safeReply(store, chatId, threadId, `turn:${updateId}:reply`, { blocks: [{ kind: 'text', text }] });
+      } finally {
+        turns.delete(role.id);
+      }
+    };
+    const failure = async () => {
+      try {
+        const text = turn.controller.signal.aborted ? 'turn stopped' : 'execution failed before completion';
+        safeReply(store, chatId, threadId, `turn:${updateId}:reply`, { text });
+      } finally {
+        turns.delete(role.id);
+      }
+    };
+    void Promise.resolve(outcome).then(finish, failure).catch(() => { turns.delete(role.id); });
+  }
+
+  async function executeRole(store, updateId, role, text, chatId, threadId) {
+    if (turns.has(role.id)) return false;
+    const sessionId = await resolveSession(store, role);
+    const argv = executionArgv(role, sessionId, text);
+    const cwd = typeof role.folder === 'string' && isAbsolute(role.folder) ? role.folder : undefined;
+    const controller = new AbortController();
+    const turn = { controller, startedAt: now(), updateId };
+    turns.set(role.id, turn);
+    let outcome;
+    try {
+      outcome = spawnImpl(argv, { cwd, signal: controller.signal });
+    } catch (error) {
+      turns.delete(role.id);
+      throw error;
+    }
+    try {
+      store.setInboundStatus(updateId, 'done');
+    } catch (error) {
+      controller.abort();
+      turns.delete(role.id);
+      throw error;
+    }
+    completeTurn(store, updateId, role, chatId, threadId, turn, outcome);
+    return true;
+  }
+
+  async function transcribe(bytes, signal) {
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: 'audio/ogg' }), 'audio.ogg');
+    form.append('model', 'gigaam');
+    form.append('response_format', 'json');
+    const timeout = AbortSignal.timeout(60000);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await fetchImpl(asrUrl, { method: 'POST', body: form, signal: combined });
+    const status = Number(response?.status);
+    if (!Number.isSafeInteger(status) || status < 200 || status >= 300) throw typed('asr_unavailable', 'asr unavailable');
+    const body = await response.json();
+    if (typeof body?.text !== 'string') throw typed('asr_unavailable', 'asr malformed response');
+    return body.text.slice(0, 100000);
+  }
+
+  async function saveDownloadedAttachment(store, updateId, role, attachment, bytes, chatId, threadId) {
+    try {
+      await saveAttachment(inboxDir, role.id, updateId, attachment, bytes);
+      return true;
+    } catch {
+      safeReply(store, chatId, threadId, `attachment:${updateId}:save`, { text: 'attachment could not be saved securely' });
+      return false;
+    }
+  }
+
+  async function prepareAttachments(store, api, updateId, role, message, text, chatId, threadId, signal) {
+    const attachment = attachmentFor(message);
+    if (!attachment) return { text, done: false };
+    const oversize = Number.isSafeInteger(attachment.fileSize) && attachment.fileSize > FILE_LIMIT;
+    const voiceRequest = attachment.kind === 'voice' || (attachment.kind === 'audio' && attachment.mimeType === 'audio/ogg');
+    if (oversize) {
+      reply(store, chatId, threadId, `attachment:${updateId}:oversize`, { text: voiceRequest ? 'voice note exceeds the 25 MiB limit — transcription skipped' : 'attachment exceeds the 25 MiB limit' });
+      return { text, done: voiceRequest || text.trim().length === 0 };
+    }
+    let bytes;
+    try {
+      bytes = await downloadFileImpl(api, attachment.fileId);
+      if (!(bytes instanceof Uint8Array)) throw new TypeError('download did not return bytes');
+      if (bytes.byteLength > FILE_LIMIT) throw typed('attachment_oversize', 'attachment exceeds size limit');
+    } catch {
+      reply(store, chatId, threadId, `attachment:${updateId}:download`, { text: voiceRequest ? ASR_FAILURE : 'attachment download is temporarily unavailable' });
+      return { text, done: voiceRequest || text.trim().length === 0 };
+    }
+    await saveDownloadedAttachment(store, updateId, role, attachment, bytes, chatId, threadId);
+    if (!voiceRequest) return { text, done: false };
+    try {
+      const transcript = await transcribe(bytes, signal);
+      const renderedTranscript = transcript.trim().length > 0 ? transcript : '(empty transcript)';
+      reply(store, chatId, threadId, `voice:${updateId}:transcript`, { blocks: [{ kind: 'transcript', text: renderedTranscript }] });
+      return { text: transcript, done: false };
+    } catch {
+      reply(store, chatId, threadId, `voice:${updateId}:failed`, { text: ASR_FAILURE });
+      return { text, done: true };
+    }
+  }
+
+  async function routeText(store, updateId, role, text, chatId, threadId) {
+    if (role.machine === 'cloud-worker') {
+      let reachable = false;
+      try { reachable = Boolean(await probeWorker()); } catch {}
+      if (!reachable) {
+        store.setInboundStatus(updateId, 'buffered');
+        const wakeToken = token24();
+        const cancelToken = token24();
+        const expiresAt = now() + CALLBACK_TTL_MS;
+        store.putCallbackToken(wakeToken, JSON.stringify({ kind: 'wake', update: updateId }), expiresAt);
+        store.putCallbackToken(cancelToken, JSON.stringify({ kind: 'cancel', update: updateId }), expiresAt);
+        reply(store, chatId, threadId, `buffer:${updateId}`, {
+          text: 'cloud-worker is asleep — message buffered',
+          buttons: [[
+            { text: '⚡ Wake cloud-worker & send', callback_data: `w:${wakeToken}`, style: 'success' },
+            { text: 'Cancel', callback_data: `c:${cancelToken}`, style: 'danger' },
+          ]],
+        });
+        return;
+      }
+    }
+    await executeRole(store, updateId, role, text, chatId, threadId);
+  }
+
+  async function handleMessage(store, api, row, registry, signal) {
+    const updateId = row.update_id;
+    const message = row.update.message;
+    const chatId = message.chat.id;
+    const threadId = threadOf(message);
+    const hasContent = ['text', 'caption', 'voice', 'audio', 'document', 'photo'].some(key => message[key] !== undefined);
+    if (!hasContent) {
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    const rawText = typeof message.text === 'string' ? message.text : null;
+    if (rawText?.startsWith('/')) {
+      await handleCommand(store, updateId, message, rawText, registry);
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    const route = threadId === undefined ? null : store.topicForThread(chatId, threadId);
+    if (!route) {
+      reply(store, chatId, threadId, `route:${updateId}:missing`, { text: 'no role bound to this topic — use /setup or /topic add' });
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    if (route === 'needs-you') {
+      reply(store, chatId, threadId, `route:${updateId}:notice`, { text: 'this topic is a notification inbox only' });
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    const role = findRole(registry, route);
+    if (!role) {
+      reply(store, chatId, threadId, `role:${updateId}:missing`, { text: 'role is not configured in roles.json' });
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    if (turns.has(role.id)) return;
+    let text = rawText ?? (typeof message.caption === 'string' ? message.caption : '');
+    const prepared = await prepareAttachments(store, api, updateId, role, message, text, chatId, threadId, signal);
+    if (prepared.done) {
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    text = prepared.text;
+    if (typeof text !== 'string' || text.trim().length === 0) {
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    await routeText(store, updateId, role, text, chatId, threadId);
+  }
+
+  async function handleCallback(store, row) {
+    const updateId = row.update_id;
+    const callback = row.update.callback_query;
+    const message = callback.message;
+    const chatId = message.chat.id;
+    const threadId = threadOf(message);
+    try {
+      const data = typeof callback.data === 'string' ? callback.data : '';
+      if (!['w:', 'c:'].some(prefix => data.startsWith(prefix))) return;
+      const token = data.slice(2);
+      let actionJson = null;
+      try { actionJson = store.takeCallbackToken(token); } catch {}
+      if (!actionJson) return;
+      let action = null;
+      try { action = JSON.parse(actionJson); } catch {}
+      if (!action || !Number.isSafeInteger(action.update) || action.update <= 0) return;
+      const target = store.inboundRows().find(candidate => candidate.update_id === action.update);
+      const targetThread = threadId ?? threadOf(target?.update?.message);
+      if (action.kind === 'wake') {
+        try {
+          await wakeWorker();
+          if (target?.status === 'buffered') store.setInboundStatus(action.update, 'pending');
+          reply(store, chatId, targetThread, `callback:${updateId}:wake`, { text: 'wake requested — delivering when reachable' });
+        } catch {
+          safeReply(store, chatId, targetThread, `callback:${updateId}:wake-failed`, { text: 'wake failed or not configured' });
+        }
+      } else if (action.kind === 'cancel') {
+        store.setInboundStatus(action.update, 'done');
+        reply(store, chatId, targetThread, `callback:${updateId}:cancel`, { text: 'cancelled — buffered message dropped' });
+      }
+    } finally {
+      store.setInboundStatus(updateId, 'done');
+    }
+  }
+
+  async function processInbound(store, api, signal) {
+    reconcileTopics(store);
+    const registry = await loadRegistry();
+    for (const row of store.inboundRows()) {
+      if (signal?.aborted) return;
+      if (row.status === 'buffered') continue;
+      try {
+        if (row.update?.callback_query) await handleCallback(store, row);
+        else if (row.update?.message) await handleMessage(store, api, row, registry, signal);
+        else store.setInboundStatus(row.update_id, 'done');
+      } catch {
+        try { store.setInboundStatus(row.update_id, 'failed'); } catch {}
+      }
+    }
+  }
+
+  return {
+    processInbound,
+    activeTurns: () => [...turns.entries()].map(([roleId, turn]) => ({ roleId, startedAt: turn.startedAt })),
+    close: () => {
+      for (const turn of turns.values()) turn.controller.abort();
+    },
+  };
+}

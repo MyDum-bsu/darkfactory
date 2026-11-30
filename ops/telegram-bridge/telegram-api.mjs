@@ -18,6 +18,21 @@ function unavailable(message = 'telegram unavailable') {
   return typed('telegram_unavailable', message);
 }
 
+const DOWNLOAD_LIMIT = 25 * 1024 * 1024;
+
+function validFilePath(filePath) {
+  return typeof filePath === 'string' && filePath.length > 0 && filePath.length <= 1024
+    && !filePath.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(filePath)
+    && !filePath.split('/').some(part => part === '..');
+}
+
+function chunkBytes(chunk) {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  throw unavailable('telegram download malformed');
+}
+
 function rejected() {
   return typed('telegram_rejected', 'telegram rejected request');
 }
@@ -130,5 +145,50 @@ export class TelegramApi {
       if (!body || body.ok !== true || !Object.hasOwn(body, 'result')) throw unavailable();
       return body.result;
     }
+  }
+
+  async download(filePath, signal) {
+    if (!validFilePath(filePath)) throw new TypeError('invalid telegram file path');
+    if (signal?.aborted) throw unavailable('telegram request aborted');
+    const timeout = AbortSignal.timeout(45000);
+    const combined = AbortSignal.any(signal ? [signal, timeout] : [timeout]);
+    let response;
+    try {
+      response = await this.#fetch(`https://api.telegram.org/file/bot${this.#token}/${filePath}`, {
+        method: 'GET',
+        redirect: 'error',
+        signal: combined,
+      });
+    } catch {
+      throw unavailable();
+    }
+    const status = Number(response?.status);
+    if (status >= 300 && status < 400) throw typed('telegram_unavailable', 'telegram redirect rejected');
+    if (!Number.isSafeInteger(status) || status < 200 || status >= 300) throw unavailable();
+    const length = Number(response?.headers?.get?.('content-length'));
+    if (Number.isFinite(length) && length > DOWNLOAD_LIMIT) throw unavailable('telegram file too large');
+    const chunks = [];
+    let total = 0;
+    try {
+      if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of response.body) {
+          const bytes = chunkBytes(chunk);
+          total += bytes.byteLength;
+          if (total > DOWNLOAD_LIMIT) throw unavailable('telegram file too large');
+          chunks.push(Buffer.from(bytes));
+        }
+      } else if (typeof response.arrayBuffer === 'function') {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        total = bytes.byteLength;
+        if (total > DOWNLOAD_LIMIT) throw unavailable('telegram file too large');
+        chunks.push(Buffer.from(bytes));
+      } else {
+        throw unavailable('telegram download malformed');
+      }
+    } catch (error) {
+      if (error?.code === 'telegram_unavailable') throw error;
+      throw unavailable();
+    }
+    return Buffer.concat(chunks, total);
   }
 }

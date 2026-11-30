@@ -2,6 +2,7 @@ const LIMIT = 3900;
 const WRAPPERS = {
   code: ['<pre><code>', '</code></pre>'],
   quote: ['<blockquote expandable>', '</blockquote>'],
+  compactQuote: ['<blockquote>', '</blockquote>'],
 };
 
 export function escapeHtml(text) {
@@ -22,6 +23,7 @@ function wrapperFor(block) {
       if (block.text[i] === '\n') newlines += 1;
     }
     if (newlines >= 3) return WRAPPERS.quote;
+    if (block.kind === 'transcript') return WRAPPERS.compactQuote;
   }
   return ['', ''];
 }

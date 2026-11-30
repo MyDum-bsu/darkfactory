@@ -42,6 +42,31 @@ function readSecureEnvFile(path) {
   }
 }
 
+function optionalAbsolute(source, key) {
+  if (!Object.hasOwn(source, key)) return undefined;
+  const value = source[key];
+  if (typeof value !== 'string' || value.length === 0 || value.length > 4096 || !isAbsolute(value) || /[\u0000-\u001f\u007f]/.test(value)) failure();
+  return value;
+}
+
+function optionalUrl(source, key) {
+  if (!Object.hasOwn(source, key)) return undefined;
+  const value = source[key];
+  let parsed;
+  try { parsed = new URL(value); } catch { failure(); }
+  const loopbackHttp = parsed.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !loopbackHttp) failure();
+  if (parsed.username || parsed.password) failure();
+  return value;
+}
+
+function optionalGceName(source, key) {
+  if (!Object.hasOwn(source, key)) return undefined;
+  const value = source[key];
+  if (typeof value !== 'string' || !/^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value)) failure();
+  return value;
+}
+
 export function loadConfig(env = process.env) {
   let source;
   if (Object.hasOwn(env, 'TELEGRAM_ENV_FILE')) {
@@ -63,5 +88,21 @@ export function loadConfig(env = process.env) {
     if (groupChatId === null) failure();
   }
   if (!match || ownerId === null) failure();
-  return { token, botId: match[1], ownerId, groupChatId };
+  const config = { token, botId: match[1], ownerId, groupChatId };
+  for (const key of ['TELEGRAM_ROLES_JSON', 'TELEGRAM_CONTROL_SNAPSHOT', 'TELEGRAM_INBOX_DIR']) {
+    const value = optionalAbsolute(source, key);
+    if (value !== undefined) config[key] = value;
+  }
+  for (const key of ['TELEGRAM_ASR_URL', 'TELEGRAM_WORKER_PROBE_URL']) {
+    const value = optionalUrl(source, key);
+    if (value !== undefined) config[key] = value;
+  }
+  const instance = optionalGceName(source, 'TELEGRAM_WORKER_GCE_INSTANCE');
+  const zone = optionalGceName(source, 'TELEGRAM_WORKER_GCE_ZONE');
+  if ((instance === undefined) !== (zone === undefined)) failure();
+  if (instance !== undefined) {
+    config.TELEGRAM_WORKER_GCE_INSTANCE = instance;
+    config.TELEGRAM_WORKER_GCE_ZONE = zone;
+  }
+  return config;
 }
