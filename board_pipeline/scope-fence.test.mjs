@@ -86,6 +86,7 @@ test('scopeFencePromptBlock states the hard constraint and trusted gate', () => 
   assert.match(block, /board_pipeline\/intake-prompt\.mjs/);
   assert.match(block, /ops\/control-room\//);
   assert.match(block, /read-only/);
+  assert.match(block, /JSON array of at most 10 non-empty strings, each <= 200 chars/);
   assert.match(block, /scope_fence_violation/);
   assert.throws(() => scopeFencePromptBlock([]), /scope_fence_input_invalid/);
 });

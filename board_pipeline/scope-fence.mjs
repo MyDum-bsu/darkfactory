@@ -105,7 +105,7 @@ export function scopeFencePromptBlock(allowedPaths) {
     'Modify or create files only under these exact files or directory prefixes:',
     ...allowed.map(path => `- ${path}`),
     'Treat every other repository path as read-only, even if you notice an incidental defect there.',
-    'Report incidental out-of-scope findings in submission notes instead of editing unrelated files.',
+    'Report incidental out-of-scope findings in optional submission.json "notes" (JSON array of at most 10 non-empty strings, each <= 200 chars; omit if none) instead of editing unrelated files.',
     'The trusted verification gate compares the committed diff with this allowlist and returns scope_fence_violation for any mismatch.',
   ].join('\n');
 }
