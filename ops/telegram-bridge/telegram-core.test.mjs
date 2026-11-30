@@ -611,6 +611,157 @@ test('enqueue rejects unauthorized targets before anything is sent', async t => 
   store.close();
 });
 
+test('renderChunks capacity regression does not throw or create a tiny whitespace prefix', async () => {
+  const { renderChunks } = await mod('format');
+  const source = 'a ' + 'b'.repeat(3898) + '"';
+  const chunks = renderChunks([{ kind: 'text', text: source }]);
+  assert.deepEqual(chunks.map(chunk => chunk.length), [3900, 6]);
+  assert.equal(decodeHtml(chunks.join('')), source);
+  const codeChunks = renderChunks([{ kind: 'code', text: source }]);
+  assert.ok(codeChunks.length > 1);
+  for (const chunk of codeChunks) {
+    assert.ok(chunk.length <= 3900);
+    assert.match(chunk, /^<pre><code>/);
+    assert.match(chunk, /<\/code><\/pre>$/);
+    assert.ok(chunk.isWellFormed());
+  }
+  assert.equal(codeChunks.map(chunk => decodeHtml(chunk.replace(/^<pre><code>/, '').replace(/<\/code><\/pre>$/, ''))).join(''), source);
+});
+
+test('TelegramApi validates constructor token and retries icon-only button rejection once', async () => {
+  const { TelegramApi } = await mod('telegram-api');
+  for (const bad of ['../secret', 'abc:token', `${token}?x=1`, `${token}/x`, '']) {
+    assert.throws(() => new TelegramApi(bad, { fetchImpl: async () => response(200, { ok: true, result: null }) }), /invalid token/);
+  }
+  const bodies = [];
+  const api = new TelegramApi(token, {
+    fetchImpl: async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return bodies.length === 1
+        ? response(400, { ok: false, error_code: 400, description: 'CUSTOM_EMOJI_NOT_ALLOWED' })
+        : response(200, { ok: true, result: 'sent' });
+    },
+    sleep: async () => {},
+  });
+  assert.equal(await api.call('sendMessage', {
+    chat_id: owner,
+    text: 'x',
+    reply_markup: { inline_keyboard: [[{ text: 'Icon', callback_data: 'go', icon_custom_emoji_id: '5312345678901234567' }]] },
+  }), 'sent');
+  assert.equal(bodies.length, 2);
+  const retried = bodies[1].reply_markup.inline_keyboard[0][0];
+  assert.equal(retried.icon_custom_emoji_id, undefined);
+  assert.deepEqual([retried.text, retried.callback_data], ['Icon', 'go']);
+});
+
+test('telegram unauthorized credentials leave dispatch job pending without raw error output', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const { TelegramApi } = await mod('telegram-api');
+  const { openStore } = await mod('store');
+  const { dispatchOnce } = await mod('index');
+  const store = openStore(dbPath, identity);
+  store.enqueue('unauthorized', 'sendMessage', { chat_id: owner, text: 'held' });
+  const api = new TelegramApi(token, {
+    fetchImpl: async () => response(401, { ok: false, error_code: 401, description: `unauthorized ${token}` }),
+    sleep: async () => {},
+  });
+  await assert.rejects(dispatchOnce(store, api), error => {
+    assert.equal(error.code, 'telegram_unauthorized');
+    assert.equal(String(error.message + error.stack).includes(token), false);
+    return true;
+  });
+  assert.equal(rows(dbPath, "SELECT * FROM outbox_queue WHERE status='pending'").length, 1);
+  store.close();
+});
+
+test('pollOnce rejects malformed poll result without ingesting', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const { openStore } = await mod('store');
+  const { pollOnce } = await mod('index');
+  const store = openStore(dbPath, identity);
+  await assert.rejects(pollOnce(store, { call: async () => ({ not: 'an array' }) }), error => error?.code === 'telegram_unavailable');
+  assert.equal(store.offset(), 0);
+  assert.equal(rows(dbPath, 'SELECT * FROM inbound_queue').length, 0);
+  store.close();
+});
+
+test('inaccessible-message owner callback is accepted while mixed unrelated envelopes fail closed', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const { openStore } = await mod('store');
+  const store = openStore(dbPath, identity);
+  const inaccessible = callback(1);
+  delete inaccessible.callback_query.message.from;
+  inaccessible.callback_query.message.date = 0;
+  const mixed = { update_id: 2, message: message(2).message, poll: { id: 'foreign' } };
+  store.ingest([inaccessible, mixed]);
+  assert.deepEqual(rows(dbPath, 'SELECT update_id FROM inbound_queue').map(row => row.update_id), [1]);
+  assert.equal(rows(dbPath, "SELECT * FROM outbox_queue WHERE method='answerCallbackQuery'").length, 1);
+  assert.equal(store.offset(), 3);
+  store.close();
+});
+
+test('external job keys are namespaced away from automatic callback acknowledgements', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const { openStore } = await mod('store');
+  const store = openStore(dbPath, identity);
+  const click = callback(1, { id: 'human' });
+  store.ingest([click]);
+  store.enqueue('telegram:callback:human', 'sendMessage', { chat_id: owner, text: 'separate' });
+  assert.deepEqual(rows(dbPath, 'SELECT job_key FROM outbox_queue ORDER BY job_key').map(row => row.job_key),
+    ['local:telegram:callback:human', 'telegram:callback:human']);
+  store.close();
+});
+
+test('multi-chunk job dispatches one part at a time across restart with buttons only on final part', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const { openStore } = await mod('store');
+  const { dispatchOnce } = await mod('index');
+  let store = openStore(dbPath, identity);
+  store.enqueue('multi', 'sendMessage', {
+    chat_id: owner,
+    text: 'x'.repeat(3901),
+    buttons: [[{ text: 'Done', callback_data: 'done', style: 'primary' }]],
+  });
+  assert.equal(rows(dbPath, 'SELECT * FROM outbox_queue').length, 2);
+  const calls = [];
+  const api = { call: async (method, params) => { calls.push(params); return { message_id: calls.length }; } };
+  await dispatchOnce(store, api);
+  store.close();
+  store = openStore(dbPath, identity);
+  await dispatchOnce(store, api);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].text.length, 3900);
+  assert.equal(calls[1].text, 'x');
+  assert.equal(calls[0].reply_markup, undefined);
+  assert.deepEqual(calls[1].reply_markup, { inline_keyboard: [[{ text: 'Done', callback_data: 'done', style: 'primary' }]] });
+  assert.deepEqual(rows(dbPath, 'SELECT status FROM outbox_queue ORDER BY part').map(row => row.status), ['sent', 'sent']);
+  store.close();
+});
+
+test('mismatched stored chat metadata fails permanently before egress', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const { openStore } = await mod('store');
+  const { dispatchOnce } = await mod('index');
+  let store = openStore(dbPath, identity);
+  store.enqueue('tampered', 'sendMessage', { chat_id: owner, text: 'do not send' });
+  store.close();
+  const writable = new DatabaseSync(dbPath);
+  writable.prepare('UPDATE outbox_queue SET payload=? WHERE job_key=?').run(JSON.stringify({ chat_id: owner + 1, text: 'do not send', parse_mode: 'HTML' }), 'local:tampered');
+  writable.close();
+  store = openStore(dbPath, identity);
+  const calls = [];
+  await dispatchOnce(store, { call: async (method, params) => { calls.push(params); return {}; } });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(rows(dbPath, 'SELECT status FROM outbox_queue').map(row => row.status), ['failed']);
+  store.close();
+});
+
 test('service template invokes bridge index and points only to a secure env file', async () => {
   const text = await readFile(bridge('..', 'local', 'df-telegram-bridge.service.in'), 'utf8');
   assert.match(text, /ExecStart=.*index\.mjs/);
