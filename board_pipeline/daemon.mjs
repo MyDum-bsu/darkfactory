@@ -37,7 +37,10 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
           let proved = false;
           try {
             const looked = typeof lookup === 'function' ? await lookup(row.taskId) : null;
-            const terminal = ['cancelled', 'completed', 'done', 'blocked'].includes(looked?.state) &&
+            // Board spellings differ by writer locale; both canceled and
+            // cancelled are the same terminal state for pruning.
+            const state = looked?.state === 'canceled' ? 'cancelled' : looked?.state;
+            const terminal = ['cancelled', 'completed', 'done', 'blocked'].includes(state) &&
               (row.epoch === undefined || looked?.epoch === row.epoch);
             proved = terminal && typeof workerStoppedEvidence === 'function' &&
               await workerStoppedEvidence(row) === true;

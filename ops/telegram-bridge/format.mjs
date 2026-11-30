@@ -2,6 +2,7 @@ const LIMIT = 3900;
 const WRAPPERS = {
   code: ['<pre><code>', '</code></pre>'],
   quote: ['<blockquote expandable>', '</blockquote>'],
+  compactQuote: ['<blockquote>', '</blockquote>'],
 };
 
 export function escapeHtml(text) {
@@ -16,19 +17,21 @@ export function escapeHtml(text) {
 
 function wrapperFor(block) {
   if (block.kind === 'code') return WRAPPERS.code;
+  if (block.kind === 'details') return WRAPPERS.quote;
   if (['log', 'diff', 'transcript'].includes(block.kind)) {
     let newlines = 0;
     for (let i = 0; i < block.text.length && newlines < 3; i += 1) {
       if (block.text[i] === '\n') newlines += 1;
     }
     if (newlines >= 3) return WRAPPERS.quote;
+    if (block.kind === 'transcript') return WRAPPERS.compactQuote;
   }
   return ['', ''];
 }
 
 function validateBlock(block) {
   if (!block || typeof block !== 'object' || typeof block.text !== 'string') throw new TypeError('block text must be a string');
-  if (!['text', 'code', 'log', 'diff', 'transcript'].includes(block.kind)) throw new TypeError('unsupported block kind');
+  if (!['text', 'code', 'log', 'diff', 'transcript', 'details'].includes(block.kind)) throw new TypeError('unsupported block kind');
   return block;
 }
 

@@ -351,6 +351,102 @@ export function openStore(dbPath, identity) {
     db.prepare("UPDATE outbox_queue SET status='failed',result=? WHERE id=?").run(receipt, id);
   }
 
+  function inboundRows() {
+    const rows = db.prepare("SELECT update_id,payload,status FROM inbound_queue WHERE status IN ('pending','buffered','wake-pending') ORDER BY update_id").all();
+    const parsed = [];
+    for (const row of rows) {
+      try {
+        parsed.push({ update_id: row.update_id, status: row.status, update: JSON.parse(row.payload) });
+      } catch {}
+    }
+    return parsed;
+  }
+
+  function setInboundStatus(updateId, status) {
+    if (!Number.isSafeInteger(updateId) || updateId <= 0) throw new TypeError('update id must be a positive integer');
+    if (!['pending', 'buffered', 'wake-pending', 'done', 'failed'].includes(status)) throw new TypeError('invalid inbound status');
+    return db.prepare('UPDATE inbound_queue SET status=? WHERE update_id=?').run(status, updateId).changes;
+  }
+
+  function validKvKey(key) {
+    if (typeof key !== 'string' || key.length === 0 || key.length > 200) throw new TypeError('kv key must be nonempty');
+  }
+
+  function kvGet(key) {
+    validKvKey(key);
+    const row = getKv.get(key);
+    if (!row || typeof row.value !== 'string') return undefined;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function kvSet(key, value) {
+    validKvKey(key);
+    if (value === undefined) throw new TypeError('kv value must not be undefined');
+    setKv.run(key, JSON.stringify(value));
+  }
+
+  function bindTopic(route, chatId, threadId) {
+    if (typeof route !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(route)) throw new TypeError('invalid topic route');
+    assertAllowedChat(chatId);
+    if (!Number.isSafeInteger(threadId) || threadId <= 0) throw new TypeError('message thread id must be a positive integer');
+    db.prepare(`INSERT INTO topic_routes(route,chat_id,message_thread_id) VALUES(?,?,?)
+      ON CONFLICT(route) DO UPDATE SET chat_id=excluded.chat_id,message_thread_id=excluded.message_thread_id`).run(route, chatId, threadId);
+  }
+
+  function topicForThread(chatId, threadId) {
+    if (!Number.isSafeInteger(chatId) || !Number.isSafeInteger(threadId) || threadId <= 0) return null;
+    const row = db.prepare('SELECT route FROM topic_routes WHERE chat_id=? AND message_thread_id=?').get(chatId, threadId);
+    return row?.route ?? null;
+  }
+
+  function routesForChat(chatId) {
+    if (!Number.isSafeInteger(chatId)) return [];
+    return db.prepare('SELECT route,message_thread_id FROM topic_routes WHERE chat_id=? ORDER BY route').all(chatId)
+      .map(row => ({ route: row.route, message_thread_id: row.message_thread_id }));
+  }
+
+  function sentTopicCreations() {
+    const rows = db.prepare("SELECT job_key,chat_id,result FROM outbox_queue WHERE method='createForumTopic' AND status='sent'").all();
+    const creations = [];
+    for (const row of rows) {
+      let result = null;
+      try { result = JSON.parse(row.result); } catch {}
+      if (Number.isSafeInteger(result?.message_thread_id) && result.message_thread_id > 0) {
+        creations.push({ jobKey: row.job_key, chatId: row.chat_id, threadId: result.message_thread_id });
+      }
+    }
+    return creations;
+  }
+
+  function validCallbackToken(token) {
+    if (typeof token !== 'string' || token.length === 0 || token.length > 62 || /[\u0000-\u001f\u007f]/.test(token)) {
+      throw new TypeError('invalid callback token');
+    }
+  }
+
+  function putCallbackToken(token, actionJson, expiresAt) {
+    validCallbackToken(token);
+    if (typeof actionJson !== 'string') throw new TypeError('callback action must be json text');
+    try { JSON.parse(actionJson); } catch { throw new TypeError('callback action must be json text'); }
+    if (!Number.isSafeInteger(expiresAt)) throw new TypeError('callback expiry must be an integer');
+    db.prepare(`INSERT INTO callback_tokens(token,action,expires_at) VALUES(?,?,?)
+      ON CONFLICT(token) DO UPDATE SET action=excluded.action,expires_at=excluded.expires_at`).run(token, actionJson, expiresAt);
+  }
+
+  function takeCallbackToken(token) {
+    validCallbackToken(token);
+    return transaction(() => {
+      const row = db.prepare('SELECT action,expires_at FROM callback_tokens WHERE token=?').get(token);
+      if (!row) return null;
+      db.prepare('DELETE FROM callback_tokens WHERE token=?').run(token);
+      return row.expires_at > Date.now() ? row.action : null;
+    });
+  }
+
   return {
     close: () => db.close(),
     offset,
@@ -361,5 +457,15 @@ export function openStore(dbPath, identity) {
     markFailed,
     isAuthorizedChatId,
     validOutboxJob,
+    inboundRows,
+    setInboundStatus,
+    kvGet,
+    kvSet,
+    bindTopic,
+    topicForThread,
+    routesForChat,
+    sentTopicCreations,
+    putCallbackToken,
+    takeCallbackToken,
   };
 }

@@ -14,7 +14,12 @@ const schemas = new Map([
   ['ls', ['path']],
   ['glob', ['path', 'pattern']],
 ]);
-const forbidden = () => Object.assign(new Error('review_tool_use_forbidden'), { reason: 'review_tool_use_forbidden' });
+// The diagnostic metadata is non-secret by construction: the tool name and
+// the rejected key NAMES only, never argument values. The pre-tool hook
+// serializes it into the forbidden event file.
+const forbidden = (tool, keys) => Object.assign(new Error('review_tool_use_forbidden'),
+  { reason: 'review_tool_use_forbidden', tool: typeof tool === 'string' ? tool : null,
+    keys: Array.isArray(keys) ? keys : [] });
 
 const within = (root, target) => target === root || target.startsWith(`${root}${sep}`);
 
@@ -75,13 +80,15 @@ function safeArgument(key, value) {
 
 function checkSnapshotTool(root, name, args) {
   const keys = schemas.get(name);
-  if (!keys || !args || typeof args !== 'object' || Array.isArray(args) ||
-      !Object.hasOwn(args, keys[0]) || Object.keys(args).some(key => !keys.includes(key))) throw forbidden();
+  if (!keys) throw forbidden(name, args && typeof args === 'object' && !Array.isArray(args) ? Object.keys(args) : []);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw forbidden(name, []);
+  const extra = Object.keys(args).filter(key => !keys.includes(key));
+  if (!Object.hasOwn(args, keys[0]) || extra.length) throw forbidden(name, extra);
   let path;
   try { path = checkedPath(root, args[keys[0]]); }
-  catch { throw forbidden(); }
+  catch { throw forbidden(name, [keys[0]]); }
   for (const key of keys.slice(1)) {
-    if (Object.hasOwn(args, key) && !safeArgument(key, args[key])) throw forbidden();
+    if (Object.hasOwn(args, key) && !safeArgument(key, args[key])) throw forbidden(name, [key]);
   }
   return { name, path };
 }

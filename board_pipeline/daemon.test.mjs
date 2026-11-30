@@ -704,7 +704,7 @@ async function staleScopeFixture(t, { state, stopped }) {
   return { registry, events, rows, file, locked, record };
 }
 
-for (const state of ['cancelled', 'completed', 'done', 'blocked']) {
+for (const state of ['canceled', 'cancelled', 'completed', 'done', 'blocked']) {
   test(`stale scope reservation expires once for terminal ${state} only with exact stopped proof`, async t => {
     const x = await staleScopeFixture(t, { state, stopped: true });
     await x.locked.resume(x.record);
@@ -718,7 +718,7 @@ for (const state of ['cancelled', 'completed', 'done', 'blocked']) {
   });
 }
 
-for (const state of ['waiting', 'ready', 'claimed', 'failed', 'canceled']) {
+for (const state of ['waiting', 'ready', 'claimed', 'failed']) {
   test(`stale scope reservation in nonterminal ${state} retains the conflict`, async t => {
     const x = await staleScopeFixture(t, { state, stopped: true });
     await assert.rejects(x.locked.resume(x.record), { code: 'claim_conflict' });

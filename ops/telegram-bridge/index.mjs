@@ -1,5 +1,11 @@
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { loadRoles } from '../herdr/roles-registry.mjs';
 import { loadConfig } from './config.mjs';
+import { createRouter } from './router.mjs';
 import { openStore } from './store.mjs';
 import { TelegramApi } from './telegram-api.mjs';
 
@@ -33,10 +39,11 @@ export async function dispatchOnce(store, api, signal) {
   }
 }
 
-async function pollLoop(store, api, signal) {
+async function pollLoop(store, api, router, signal) {
   while (!signal.aborted) {
     try {
       await pollOnce(store, api, signal);
+      await router.processInbound(store, api, signal);
     } catch (error) {
       if (signal.aborted) break;
       if (error?.code !== 'telegram_unavailable') throw error;
@@ -58,6 +65,69 @@ async function dispatchLoop(store, api, signal) {
       await delay(3000, undefined, { signal }).catch(() => {});
     }
   }
+}
+
+function emptyRoles() {
+  return { schemaVersion: 1, roles: [] };
+}
+
+function probeWorkerImpl(url) {
+  return async () => {
+    if (!url) return false;
+    try {
+      const response = await fetch(url, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(5000) });
+      const status = Number(response?.status);
+      return Number.isSafeInteger(status) && status >= 200 && status < 300;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function wakeWorkerImpl(instance, zone) {
+  return async () => {
+    if (!instance || !zone) throw Object.assign(new Error('wake is not configured'), { code: 'wake_unconfigured' });
+    await new Promise((resolve, reject) => {
+      let child;
+      try {
+        child = spawn('gcloud', ['compute', 'instances', 'start', instance, '--zone', zone], { stdio: 'ignore' });
+      } catch {
+        reject(Object.assign(new Error('wake failed'), { code: 'wake_failed' }));
+        return;
+      }
+      child.once('error', () => reject(Object.assign(new Error('wake failed'), { code: 'wake_failed' })));
+      child.once('close', code => {
+        if (code === 0) resolve();
+        else reject(Object.assign(new Error('wake failed'), { code: 'wake_failed' }));
+      });
+    });
+  };
+}
+
+function snapshotImplFor(path) {
+  return () => {
+    if (!path) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+export function rolesLoader(env) {
+  return async path => {
+    try {
+      const loaded = await loadRoles(path, {
+        HUB_HOME: env.DF_HUB_HOME ?? homedir(),
+        WORKER_HOME: env.DF_WORKER_HOME ?? homedir(),
+      });
+      return loaded ?? emptyRoles();
+    } catch {
+      return emptyRoles();
+    }
+  };
 }
 
 export async function main(env = process.env) {
@@ -87,12 +157,29 @@ export async function main(env = process.env) {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   const api = new TelegramApi(config.token);
+  const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
+  const stateHome = env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state');
+  const router = createRouter({
+    rolesPath: config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json'),
+    hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
+    inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
+    asrUrl: config.TELEGRAM_ASR_URL ?? 'http://127.0.0.1:44130/v1/audio/transcriptions',
+    downloadFileImpl: async (telegramApi, fileId) => {
+      const info = await telegramApi.call('getFile', { file_id: fileId });
+      return telegramApi.download(info.file_path);
+    },
+    probeWorker: probeWorkerImpl(config.TELEGRAM_WORKER_PROBE_URL),
+    wakeWorker: wakeWorkerImpl(config.TELEGRAM_WORKER_GCE_INSTANCE, config.TELEGRAM_WORKER_GCE_ZONE),
+    snapshotImpl: snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT),
+    loadRolesImpl: rolesLoader(env),
+  });
   try {
-    const running = [pollLoop(store, api, controller.signal), dispatchLoop(store, api, controller.signal)];
+    const running = [pollLoop(store, api, router, controller.signal), dispatchLoop(store, api, controller.signal)];
     try {
       await Promise.all(running);
     } finally {
       controller.abort();
+      router.close();
       await Promise.allSettled(running);
     }
   } catch {
@@ -101,6 +188,7 @@ export async function main(env = process.env) {
   } finally {
     process.off('SIGTERM', stop);
     process.off('SIGINT', stop);
+    router.close();
     store.close();
   }
 }
