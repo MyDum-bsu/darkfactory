@@ -106,6 +106,62 @@ test('the trusted pre-tool hook records contained reads and denies traversal bef
   assert.equal((await invoke(outside)).decision, 'deny');
 });
 
+test('forbidden rejections carry the tool name and rejected key names, never values', async t => {
+  const { snapshot, outside } = await fixture(t);
+  for (const [name, args, keys] of [
+    ['read_file', { Path: 'candidate/ok.txt', Token: 's3cr3t' }, ['Token']],
+    ['read_file', { Path: outside }, ['Path']],
+    ['read_file', { Path: 'candidate/ok.txt', StartLine: -1 }, ['StartLine']],
+    ['run_command', { CommandLine: 'true' }, ['CommandLine']],
+    ['read_file', { path: 'candidate/ok.txt' }, ['path']],
+    ['read_file', {}, []],
+    ['read_file', null, []],
+  ]) {
+    let caught;
+    try { tools.checkSnapshotTool(snapshot, name, args); } catch (error) { caught = error; }
+    assert.equal(caught?.reason, 'review_tool_use_forbidden', `${name} must be rejected`);
+    assert.deepEqual(caught.keys, keys, `${name} rejected keys`);
+    assert.equal(caught.tool, name);
+  }
+});
+
+test('the pre-tool hook writes a non-secret single-line diagnostic on denial', async t => {
+  const { root, snapshot, outside } = await fixture(t);
+  const hook = fileURLToPath(new URL('./agy-pre-tool.cjs', import.meta.url));
+  const { spawn } = await import('node:child_process');
+  const { readFile } = await import('node:fs/promises');
+  async function invoke(toolCall) {
+    const child = spawn(process.execPath, [hook, snapshot, root, root], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const done = once(child, 'close');
+    child.stdin.end(JSON.stringify({ stepIdx: 2, toolCall }));
+    const chunks = [];
+    for await (const chunk of child.stdout) chunks.push(chunk);
+    assert.equal((await done)[0], 0);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  }
+  const secret = 's3cr3t-value-never-written';
+  const denied = await invoke({ name: 'read_file', args: { Path: 'candidate/ok.txt', Token: secret } });
+  assert.equal(denied.decision, 'deny');
+  const line = await readFile(join(root, 'forbidden'), 'utf8');
+  assert.equal(line.endsWith('\n'), true);
+  assert.equal(line.trimEnd().split('\n').length, 1, 'the diagnostic is exactly one line');
+  assert.ok(line.startsWith('review_tool_use_forbidden '), 'the typed reason prefix is preserved');
+  assert.deepEqual(JSON.parse(line.slice('review_tool_use_forbidden '.length)),
+    { tool: 'read_file', keys: ['Token'] }, 'the diagnostic is exactly the tool name and rejected key names');
+  assert.ok(!line.includes(secret), 'argument values are never written');
+  assert.ok(!line.includes(outside), 'path values are never written');
+
+  const escaped = await invoke({ name: 'evil\ntool', args: { Path: 'x' } });
+  assert.equal(escaped.decision, 'deny');
+  const injected = await readFile(join(root, 'forbidden'), 'utf8');
+  assert.equal(injected.trimEnd().split('\n').length, 1, 'untrusted tool names cannot inject extra lines');
+
+  await rm(join(root, 'forbidden'));
+  assert.equal((await invoke({ name: 'read_file', args: { Path: 'candidate/ok.txt' } })).decision, 'allow');
+  await assert.rejects(readFile(join(root, 'forbidden'), 'utf8'), { code: 'ENOENT' },
+    'an allowed call writes no forbidden event');
+});
+
 test('Landlock permits snapshot reads, denies writes and ambient file reads, and fences TCP', async t => {
   const { root, snapshot, outside } = await fixture(t);
   const dirs = Object.fromEntries(['home', 'runtime', 'tmp', 'events', 'control'].map(key => [key, join(root, key)]));
