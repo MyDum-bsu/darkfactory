@@ -116,11 +116,11 @@ function snapshotImplFor(path) {
   };
 }
 
-function rolesLoader(env) {
+export function rolesLoader(env) {
   return async path => {
     try {
       const loaded = await loadRoles(path, {
-        HUB_HOME: env.DF_HUB_HOME,
+        HUB_HOME: env.DF_HUB_HOME ?? homedir(),
         WORKER_HOME: env.DF_WORKER_HOME ?? homedir(),
       });
       return loaded ?? emptyRoles();

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadConfig } from './config.mjs';
 import { renderChunks } from './format.mjs';
-import { dispatchOnce } from './index.mjs';
+import { dispatchOnce, rolesLoader } from './index.mjs';
 import { createRouter, STANDARD_TOPICS } from './router.mjs';
 import { openStore } from './store.mjs';
 import { TelegramApi } from './telegram-api.mjs';
@@ -43,7 +43,7 @@ function inboundStatus(dbPath, updateId) {
 
 function registry() {
   return { schemaVersion: 1, roles: [
-    { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['Darkfactory'], machine: 'cloud-hub', prompt: 'You are CTO.', hibernateAfterMin: null },
+    { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-hub', prompt: 'You are CTO.', hibernateAfterMin: null },
     { id: 'project-lead', label: 'Project Lead', tabName: 'Project Lead', spaces: ['Darkfactory'], machine: 'cloud-worker', prompt: 'You are Project Lead.', hibernateAfterMin: 45 },
     { id: 'optimization-lead', label: 'Optimization Lead', tabName: 'Optimization Lead', spaces: ['Optimization'], machine: 'cloud-worker', prompt: 'You are Optimization Lead.', hibernateAfterMin: 45 },
   ] };
@@ -194,10 +194,10 @@ test('setup in a supergroup creates and binds standard topics idempotently', asy
     assert.deepEqual(rows(dbPath, 'SELECT route,message_thread_id FROM topic_routes ORDER BY route')
       .map(row => ({ route: row.route, message_thread_id: row.message_thread_id })), [
       { route: 'cto', message_thread_id: 502 },
-      { route: 'darkfactory', message_thread_id: 503 },
       { route: 'generator', message_thread_id: 505 },
       { route: 'needs-you', message_thread_id: 501 },
-      { route: 'optimization', message_thread_id: 504 },
+      { route: 'optimization-lead', message_thread_id: 504 },
+      { route: 'project-lead', message_thread_id: 503 },
     ]);
     store.ingest([message(2, { text: '/setup' })]);
     await router.processInbound(store, api);
@@ -425,8 +425,16 @@ test('cloud-worker buffering wake and cancel callbacks control delivery exactly 
     store.ingest([callback(2, buttons[0].callback_data, { thread: 202 })]);
     await router.processInbound(store, fakeApi());
     assert.equal(state.wakeCalls, 1);
-    assert.equal(inboundStatus(dbPath, 1), 'pending');
+    assert.equal(inboundStatus(dbPath, 1), 'wake-pending');
     assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'wake requested — delivering when reachable'));
+
+    const promptsWhileAsleep = outbox(dbPath, 'sendMessage')
+      .filter(row => row.params.text === 'cloud-worker is asleep — message buffered').length;
+    await router.processInbound(store, fakeApi());
+    assert.equal(inboundStatus(dbPath, 1), 'wake-pending');
+    assert.equal(outbox(dbPath, 'sendMessage')
+      .filter(row => row.params.text === 'cloud-worker is asleep — message buffered').length, promptsWhileAsleep);
+    assert.equal(state.spawnCalls.length, 0);
 
     state.probeResult = true;
     await router.processInbound(store, fakeApi());
@@ -582,13 +590,24 @@ test('status reports queue counts and a defensive control-room snapshot', async 
     let text = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
     assert.match(text, /pending inbound: 1/);
     assert.match(text, /control room snapshot unavailable/);
-    state.snapshot = { activeTasks: 2, claimedTasks: 1, activeSlots: ['slot-a'], vmStates: { 'cloud-worker': 'stopped' }, secret: 'hidden' };
+    state.snapshot = {
+      running: [
+        { task_id: 'T-1', checkpoint: { text: 'implementing router', phase: 'working', source: 'worker', updatedAt: '2026-01-01T00:00:00Z' } },
+        { task_id: 'T-2', checkpoint: { text: 'reviewing candidate', phase: 'working', source: 'worker', updatedAt: '2026-01-01T00:01:00Z' } },
+        { task_id: 'T-3' },
+      ],
+      needsYouCount: 3,
+      slots: [{ id: 'slot-a' }],
+      secret: 'hidden',
+    };
     store.ingest([message(2, { text: '/status' })]);
     await router.processInbound(store, fakeApi());
     text = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
-    assert.match(text, /activeTasks: 2/);
-    assert.match(text, /claimedTasks: 1/);
-    assert.match(text, /cloud-worker: stopped/);
+    assert.match(text, /control room: 3 running, needs-you 3, slots 1/);
+    assert.match(text, /active checkpoints/);
+    assert.match(text, /T-1 \[working\]: implementing router/);
+    assert.match(text, /T-2 \[working\]: reviewing candidate/);
+    assert.ok(text.includes('<blockquote expandable>active checkpoints'));
     assert.equal(text.includes('hidden'), false);
   } finally {
     router.close();
@@ -726,6 +745,65 @@ test('missing or unreadable role registries degrade to a configured-role notice'
     router.close();
     store.close();
   }
+});
+
+test('setup-created darkfactory and optimization topics route to their configured roles', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  const api = fakeApi({ topicIds: {
+    '#Needs-You': 501,
+    '#CTO': 502,
+    '#Darkfactory': 503,
+    '#Optimization': 504,
+    '#Generator': 505,
+  } });
+  try {
+    store.ingest([message(1, { text: '/setup' })]);
+    await router.processInbound(store, api);
+    await drainOutbox(store, api);
+    await router.processInbound(store, api);
+    state.probeResult = false;
+    store.ingest([
+      message(2, { thread: 503, text: 'darkfactory task' }),
+      message(3, { thread: 504, text: 'optimization task' }),
+      message(4, { thread: 502, text: 'cto task' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(inboundStatus(dbPath, 2), 'buffered');
+    assert.equal(inboundStatus(dbPath, 3), 'buffered');
+    const notices = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.equal(notices.includes('role is not configured'), false);
+    assert.equal(state.spawnCalls.length, 1);
+    assert.ok(state.spawnCalls[0].argv.at(-1).includes('cto task'));
+    state.probeResult = true;
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 3);
+    assert.ok(state.spawnCalls.some(call => call.argv.at(-1).includes('darkfactory task')));
+    assert.ok(state.spawnCalls.some(call => call.argv.at(-1).includes('optimization task')));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('rolesLoader resolves hub home markers without configured env overrides', async t => {
+  const dir = await tempdir(t);
+  const rolesPath = join(dir, 'roles.json');
+  await writeFile(rolesPath, JSON.stringify({ schemaVersion: 1, roles: [
+    { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-hub',
+      folder: '__DF_HUB_HOME__/darkfactory-hub', prompt: 'You are CTO.', hibernateAfterMin: null },
+  ] }));
+  const loader = rolesLoader({});
+  const registry = await loader(rolesPath);
+  assert.equal(registry.roles.length, 1);
+  assert.equal(registry.roles[0].id, 'cto');
+  assert.ok(registry.roles[0].folder.endsWith('/darkfactory-hub'));
+  assert.equal(registry.roles[0].folder.includes('__DF_'), false);
+  const missing = await loader(join(dir, 'missing.json'));
+  assert.deepEqual(missing, { schemaVersion: 1, roles: [] });
 });
 
 test('store extensions round trip kv null values topics callback tokens and sent topic results', async t => {

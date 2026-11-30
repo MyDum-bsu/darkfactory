@@ -352,7 +352,7 @@ export function openStore(dbPath, identity) {
   }
 
   function inboundRows() {
-    const rows = db.prepare("SELECT update_id,payload,status FROM inbound_queue WHERE status IN ('pending','buffered') ORDER BY update_id").all();
+    const rows = db.prepare("SELECT update_id,payload,status FROM inbound_queue WHERE status IN ('pending','buffered','wake-pending') ORDER BY update_id").all();
     const parsed = [];
     for (const row of rows) {
       try {
@@ -364,7 +364,7 @@ export function openStore(dbPath, identity) {
 
   function setInboundStatus(updateId, status) {
     if (!Number.isSafeInteger(updateId) || updateId <= 0) throw new TypeError('update id must be a positive integer');
-    if (!['pending', 'buffered', 'done', 'failed'].includes(status)) throw new TypeError('invalid inbound status');
+    if (!['pending', 'buffered', 'wake-pending', 'done', 'failed'].includes(status)) throw new TypeError('invalid inbound status');
     return db.prepare('UPDATE inbound_queue SET status=? WHERE update_id=?').run(status, updateId).changes;
   }
 

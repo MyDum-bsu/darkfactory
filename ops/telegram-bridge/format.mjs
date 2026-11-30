@@ -17,6 +17,7 @@ export function escapeHtml(text) {
 
 function wrapperFor(block) {
   if (block.kind === 'code') return WRAPPERS.code;
+  if (block.kind === 'details') return WRAPPERS.quote;
   if (['log', 'diff', 'transcript'].includes(block.kind)) {
     let newlines = 0;
     for (let i = 0; i < block.text.length && newlines < 3; i += 1) {
@@ -30,7 +31,7 @@ function wrapperFor(block) {
 
 function validateBlock(block) {
   if (!block || typeof block !== 'object' || typeof block.text !== 'string') throw new TypeError('block text must be a string');
-  if (!['text', 'code', 'log', 'diff', 'transcript'].includes(block.kind)) throw new TypeError('unsupported block kind');
+  if (!['text', 'code', 'log', 'diff', 'transcript', 'details'].includes(block.kind)) throw new TypeError('unsupported block kind');
   return block;
 }
 

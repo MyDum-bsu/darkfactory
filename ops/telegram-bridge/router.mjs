@@ -285,26 +285,41 @@ export function createRouter(deps) {
 
   function reconcileTopics(store) {
     for (const creation of store.sentTopicCreations()) {
-      const match = /^local:topic:create:(-?\d+):([a-z0-9][a-z0-9-]{0,62})$/.exec(creation.jobKey);
+      const match = /^local:topic:create:(-?\d+):([a-z0-9][a-z0-9-]{0,62}):([a-z0-9][a-z0-9-]{0,62})$/.exec(creation.jobKey);
       if (!match) continue;
       try {
-        store.bindTopic(match[2], Number(match[1]), creation.threadId);
+        store.bindTopic(match[3], Number(match[1]), creation.threadId);
       } catch {}
     }
   }
 
-  function handleSetup(store, updateId, chatId, threadId, chatType) {
+  function normalizedText(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+  }
+
+  function resolveStandardRoute(registry, topic) {
+    if (topic.slug === 'needs-you') return 'needs-you';
+    const name = normalizedText(topic.title.replace(/^#/, ''));
+    const bySpace = registry.roles.find(role => Array.isArray(role?.spaces)
+      && role.spaces.some(space => normalizedText(space) === name));
+    if (bySpace) return bySpace.id;
+    const byId = registry.roles.find(role => role?.id === topic.slug);
+    return byId ? byId.id : topic.slug;
+  }
+
+  function handleSetup(store, updateId, chatId, threadId, chatType, registry) {
     if (chatType === 'private') {
       store.enqueue('setup:settings', 'setMySettings', { has_topics_enabled: true, has_topic_sidebar: true });
     }
     const bound = new Set(store.routesForChat(chatId).map(route => route.route));
     const queued = [];
     for (const topic of STANDARD_TOPICS) {
-      if (bound.has(topic.slug)) continue;
-      store.enqueue(`topic:create:${chatId}:${topic.slug}`, 'createForumTopic', { chat_id: chatId, name: topic.title });
+      const route = resolveStandardRoute(registry, topic);
+      if (bound.has(route)) continue;
+      store.enqueue(`topic:create:${chatId}:${topic.slug}:${route}`, 'createForumTopic', { chat_id: chatId, name: topic.title });
       queued.push(topic.title);
     }
-    const known = STANDARD_TOPICS.filter(topic => bound.has(topic.slug)).map(topic => topic.title);
+    const known = STANDARD_TOPICS.filter(topic => bound.has(resolveStandardRoute(registry, topic))).map(topic => topic.title);
     const text = queued.length > 0
       ? `topic setup queued: ${queued.join(', ')}${known.length > 0 ? `; already bound: ${known.join(', ')}` : ''}`
       : `topics already bound: ${known.join(', ') || 'none'}`;
@@ -318,7 +333,7 @@ export function createRouter(deps) {
       reply(store, chatId, threadId, `cmd:${updateId}:topic`, { text: 'invalid or unknown role id' });
       return;
     }
-    store.enqueue(`topic:create:${chatId}:${role.id}`, 'createForumTopic', { chat_id: chatId, name: `#${role.tabName}` });
+    store.enqueue(`topic:create:${chatId}:${role.id}:${role.id}`, 'createForumTopic', { chat_id: chatId, name: `#${role.tabName}` });
     reply(store, chatId, threadId, `cmd:${updateId}:topic`, { text: `topic creation queued for #${role.tabName}` });
   }
 
@@ -345,37 +360,51 @@ export function createRouter(deps) {
     reply(store, chatId, threadId, `turn:${turn.updateId}:reply`, { text: 'turn stopped' });
   }
 
+  function countLabel(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? String(value) : '?';
+  }
+
+  function checkpointLines(snapshot) {
+    const running = Array.isArray(snapshot?.running) ? snapshot.running : [];
+    const lines = [];
+    for (const row of running) {
+      if (lines.length >= 10) break;
+      const checkpoint = row?.checkpoint;
+      if (!checkpoint || typeof checkpoint.text !== 'string' || checkpoint.text.trim().length === 0) continue;
+      const taskId = row.task_id ?? row.taskId ?? 'task';
+      const phase = typeof checkpoint.phase === 'string' ? checkpoint.phase : 'working';
+      lines.push(`${safeValue(taskId)} [${safeValue(phase)}]: ${safeValue(checkpoint.text)}`);
+    }
+    return lines;
+  }
+
   async function handleStatus(store, updateId, chatId, threadId) {
     const inbound = store.inboundRows();
     const pending = inbound.filter(row => row.status === 'pending').length;
     const buffered = inbound.filter(row => row.status === 'buffered').length;
+    const waking = inbound.filter(row => row.status === 'wake-pending').length;
     const active = [...turns.keys()];
     const lines = [
       `pending inbound: ${pending}`,
       `buffered inbound: ${buffered}`,
+      `wake-pending inbound: ${waking}`,
       `active turns: ${active.length > 0 ? active.join(', ') : 'none'}`,
     ];
     let snapshot = null;
     try { snapshot = await snapshotImpl(); } catch {}
+    const checkpoints = [];
     if (!snapshot || typeof snapshot !== 'object') {
       lines.push('control room snapshot unavailable');
     } else {
-      for (const key of ['activeTasks', 'claimedTasks', 'activeSlots']) {
-        if (Object.hasOwn(snapshot, key)) lines.push(`${key}: ${safeValue(snapshot[key])}`);
-      }
-      const vms = snapshot.vmStates && typeof snapshot.vmStates === 'object' ? snapshot.vmStates
-        : snapshot.vms && typeof snapshot.vms === 'object' ? snapshot.vms
-        : null;
-      if (vms) {
-        for (const [name, state] of Object.entries(vms)) {
-          const value = state && typeof state === 'object' && typeof state.state === 'string' ? state.state : state;
-          lines.push(`${safeValue(name)}: ${safeValue(value)}`);
-        }
-      }
+      const running = Array.isArray(snapshot.running) ? snapshot.running.length : null;
+      const slots = Array.isArray(snapshot.slots) ? snapshot.slots.length : null;
+      lines.push(`control room: ${countLabel(running)} running, needs-you ${countLabel(snapshot.needsYouCount)}, slots ${countLabel(slots)}`);
+      checkpoints.push(...checkpointLines(snapshot));
     }
-    const blocks = [{ kind: 'text', text: 'bridge status\n' }];
-    if (lines.length > 3) blocks.push({ kind: 'log', text: lines.join('\n') });
-    else blocks.push({ kind: 'text', text: lines.join('\n') });
+    const blocks = [{ kind: 'text', text: `bridge status\n${lines.join('\n')}` }];
+    if (checkpoints.length > 0) {
+      blocks.push({ kind: 'details', text: `active checkpoints\n${checkpoints.join('\n')}` });
+    }
     reply(store, chatId, threadId, `cmd:${updateId}:status`, { blocks });
   }
 
@@ -383,7 +412,7 @@ export function createRouter(deps) {
     const chatId = message.chat.id;
     const threadId = threadOf(message);
     const { command, parts } = commandParts(text);
-    if (command === 'setup') handleSetup(store, updateId, chatId, threadId, message.chat.type);
+    if (command === 'setup') handleSetup(store, updateId, chatId, threadId, message.chat.type, registry);
     else if (command === 'topic') handleTopicAdd(store, updateId, chatId, threadId, parts, registry);
     else if (command === 'new') handleNew(store, updateId, chatId, threadId, registry);
     else if (command === 'stop') handleStop(store, updateId, chatId, threadId, registry);
@@ -530,18 +559,20 @@ export function createRouter(deps) {
     }
   }
 
-  async function routeText(store, updateId, role, text, chatId, threadId) {
+  async function routeText(store, updateId, rowStatus, role, text, chatId, threadId) {
     if (role.machine === 'cloud-worker') {
       let reachable = false;
       try { reachable = Boolean(await probeWorker()); } catch {}
       if (!reachable) {
+        if (rowStatus === 'wake-pending' || rowStatus === 'buffered') return;
+        try { store.kvSet(`prepared:${updateId}`, text); } catch {}
         store.setInboundStatus(updateId, 'buffered');
         const wakeToken = token24();
         const cancelToken = token24();
         const expiresAt = now() + CALLBACK_TTL_MS;
         store.putCallbackToken(wakeToken, JSON.stringify({ kind: 'wake', update: updateId }), expiresAt);
         store.putCallbackToken(cancelToken, JSON.stringify({ kind: 'cancel', update: updateId }), expiresAt);
-        reply(store, chatId, threadId, `buffer:${updateId}`, {
+        reply(store, chatId, threadId, `buffer:${updateId}:${wakeToken}`, {
           text: 'cloud-worker is asleep — message buffered',
           buttons: [[
             { text: '⚡ Wake cloud-worker & send', callback_data: `w:${wakeToken}`, style: 'success' },
@@ -589,7 +620,13 @@ export function createRouter(deps) {
     }
     if (turns.has(role.id)) return;
     let text = rawText ?? (typeof message.caption === 'string' ? message.caption : '');
-    const prepared = await prepareAttachments(store, api, updateId, role, message, text, chatId, threadId, signal);
+    let cached = null;
+    try {
+      const stored = store.kvGet(`prepared:${updateId}`);
+      if (typeof stored === 'string') cached = stored;
+    } catch {}
+    const prepared = cached !== null ? { text: cached, done: false }
+      : await prepareAttachments(store, api, updateId, role, message, text, chatId, threadId, signal);
     if (prepared.done) {
       store.setInboundStatus(updateId, 'done');
       return;
@@ -599,7 +636,7 @@ export function createRouter(deps) {
       store.setInboundStatus(updateId, 'done');
       return;
     }
-    await routeText(store, updateId, role, text, chatId, threadId);
+    await routeText(store, updateId, row.status, role, text, chatId, threadId);
   }
 
   async function handleCallback(store, row) {
@@ -623,9 +660,10 @@ export function createRouter(deps) {
       if (action.kind === 'wake') {
         try {
           await wakeWorker();
-          if (target?.status === 'buffered') store.setInboundStatus(action.update, 'pending');
+          if (target?.status === 'buffered') store.setInboundStatus(action.update, 'wake-pending');
           reply(store, chatId, targetThread, `callback:${updateId}:wake`, { text: 'wake requested — delivering when reachable' });
         } catch {
+          if (target?.status === 'buffered') store.setInboundStatus(action.update, 'pending');
           safeReply(store, chatId, targetThread, `callback:${updateId}:wake-failed`, { text: 'wake failed or not configured' });
         }
       } else if (action.kind === 'cancel') {
@@ -637,13 +675,30 @@ export function createRouter(deps) {
     }
   }
 
+  function bufferedRowRole(store, row, registry) {
+    const message = row.update?.message;
+    if (!message) return null;
+    const threadId = threadOf(message);
+    const route = threadId === undefined ? null : store.topicForThread(message.chat.id, threadId);
+    if (typeof route !== 'string' || route === 'needs-you') return null;
+    return findRole(registry, route);
+  }
+
   async function processInbound(store, api, signal) {
     reconcileTopics(store);
     const registry = await loadRegistry();
-    for (const row of store.inboundRows()) {
+    for (let row of store.inboundRows()) {
       if (signal?.aborted) return;
-      if (row.status === 'buffered') continue;
       try {
+        if (row.status === 'buffered') {
+          const role = bufferedRowRole(store, row, registry);
+          if (!role || role.machine !== 'cloud-worker') continue;
+          let reachable = false;
+          try { reachable = Boolean(await probeWorker()); } catch {}
+          if (!reachable) continue;
+          store.setInboundStatus(row.update_id, 'pending');
+          row = { ...row, status: 'pending' };
+        }
         if (row.update?.callback_query) await handleCallback(store, row);
         else if (row.update?.message) await handleMessage(store, api, row, registry, signal);
         else store.setInboundStatus(row.update_id, 'done');
