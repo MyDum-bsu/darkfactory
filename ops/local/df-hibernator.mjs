@@ -165,10 +165,15 @@ async function loadWorkspace(env) {
     const id = stripMachine(raw.id), name = normName(raw.name);
     if (ids.has(id) || names.has(name)) throw typed('workspace_unusable');
     ids.add(id); names.add(name);
-    if (raw.tabs.some(tab => !tab || typeof tab.id !== 'string' || !tab.id || typeof tab.name !== 'string' || !tab.name || !tab.root) ||
+    if (raw.tabs.some(tab => !tab || typeof tab.id !== 'string' || !tab.id || typeof tab.name !== 'string' || !tab.root) ||
         new Set(raw.tabs.map(tab => tab.id)).size !== raw.tabs.length) throw typed('workspace_unusable');
-    for (const tab of raw.tabs) for (const address of flattenLayout(tab.root)) used.set(address, (used.get(address) ?? 0) + 1);
-    return { ...raw, id, machine: foreignMachine ?? raw.machine ?? MACHINE };
+    // Herdr may leave non-role tabs unnamed. They fall back to their stable id
+    // instead of making the entire workspace unusable. Role attestation is not
+    // weakened: a blank name never matched a role tabName, and the id was
+    // already an accepted terminal label binding for the same tab.
+    const tabs = raw.tabs.map(tab => tab.name === '' ? { ...tab, name: tab.id } : tab);
+    for (const tab of tabs) for (const address of flattenLayout(tab.root)) used.set(address, (used.get(address) ?? 0) + 1);
+    return { ...raw, id, machine: foreignMachine ?? raw.machine ?? MACHINE, tabs };
   });
   return { spaces, addressUses: used };
 }
