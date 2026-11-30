@@ -8,6 +8,10 @@ test('guard config validation', () => {
   assert.throws(() => createStreamLoopGuard({ mode: 'bogus' }), /loop_guard_mode_invalid/);
 });
 
+test('stream guard defaults to abort mode', () => {
+  assert.equal(createStreamLoopGuard({ n: 2, armWords: 1, minRepeat: 2 }).mode, 'abort');
+});
+
 test('detects a repeated 32-word cycle after arming', () => {
   const guard = createStreamLoopGuard({ mode: 'observe', n: 4, armWords: 20, minRepeat: 4 });
   const phrase = 'alpha beta gamma delta';
