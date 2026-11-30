@@ -53,13 +53,12 @@ function spawnScriptedLines(lines, intervalMs, { hang = false } = {}) {
 const lines = ${JSON.stringify(lines)};
 let index = 0;
 function writeNext() {
-  if (index >= lines.length) {
-    if (${hang ? 'true' : 'false'}) setInterval(() => {}, 1000);
-    else process.exit(0);
-    return;
+  if (index < lines.length) {
+    process.stdout.write(lines[index++] + '\\n');
+    setTimeout(writeNext, ${Number(intervalMs)});
+  } else if (${hang ? 'true' : 'false'}) {
+    setInterval(() => {}, 1000);
   }
-  process.stdout.write(lines[index++] + '\\n');
-  setTimeout(writeNext, ${Number(intervalMs)});
 }
 writeNext();
 `;
@@ -218,19 +217,18 @@ test('runAgy passes --print-timeout 0s to the enrolled binary', async t => {
 const fs = require('node:fs');
 if (process.argv.includes('--version')) {
   process.stdout.write('1.5.14\\n');
-  process.exit(0);
+} else {
+  fs.writeFileSync(process.env.CAPTURE_ARGS, JSON.stringify(process.argv.slice(2)));
+  const conversation_id = ${JSON.stringify(conversation_id)};
+  const write = event => process.stdout.write(JSON.stringify(event) + '\\n');
+  write(${JSON.stringify(initEvent('__CWD__')).replace('__CWD__', '" + process.cwd() + "')});
+  process.stdin.resume();
+  process.stdin.on('end', () => {
+    write(${JSON.stringify(userEvent)});
+    write(${JSON.stringify(agentEvent(1))});
+    write(${JSON.stringify(resultEvent())});
+  });
 }
-fs.writeFileSync(process.env.CAPTURE_ARGS, JSON.stringify(process.argv.slice(2)));
-const conversation_id = ${JSON.stringify(conversation_id)};
-const write = event => process.stdout.write(JSON.stringify(event) + '\\n');
-write(${JSON.stringify(initEvent('__CWD__')).replace('__CWD__', '" + process.cwd() + "')});
-process.stdin.resume();
-process.stdin.on('end', () => {
-  write(${JSON.stringify(userEvent)});
-  write(${JSON.stringify(agentEvent(1))});
-  write(${JSON.stringify(resultEvent())});
-  process.exit(0);
-});
 `, { mode: 0o500 });
   const result = await agyStream.runAgy({ binary, cwd, prompt: 'synthetic prompt',
     env: { ...process.env, CAPTURE_ARGS: capture }, timeoutMs: 1000,
