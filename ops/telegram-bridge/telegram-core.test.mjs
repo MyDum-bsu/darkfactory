@@ -21,13 +21,13 @@ async function tempdir(t, prefix = 'telegram-core-') {
   return dir;
 }
 
-function insecure(error) {
-  assert.equal(error?.code, 'config_insecure_or_missing');
-  return true;
+async function rejectsConfig(fn) {
+  await assert.rejects(fn, { code: 'config_insecure_or_missing' });
 }
 
-async function rejectsConfig(fn) {
-  await assert.rejects(fn, insecure);
+function redactedError(error, code) {
+  const diagnostics = [error?.message, error?.stack, error?.cause?.message, error?.cause?.stack].join('\n');
+  return error instanceof Error && error.code === code && !diagnostics.includes(token) && !diagnostics.includes('api.telegram.org');
 }
 
 function envText({ includeToken = true, includeOwner = true, includeGroup = true } = {}) {
@@ -437,12 +437,7 @@ test('TelegramApi does not fallback for unrelated 400s, bounds repeated 400s, an
     fetchImpl: async () => { throw new Error(`network failure for https://api.telegram.org/bot${token}/sendMessage`); },
     sleep: async () => {},
   });
-  await assert.rejects(throwing.call('sendMessage', {}), error => {
-    const text = [error.message, error.stack, error.cause?.message, error.cause?.stack].filter(Boolean).join('\n');
-    assert.equal(text.includes(token), false);
-    assert.equal(text.includes('api.telegram.org'), false);
-    return true;
-  });
+  await assert.rejects(throwing.call('sendMessage', {}), error => redactedError(error, 'telegram_unavailable'));
   const badEnvelope = new TelegramApi(token, {
     fetchImpl: async () => response(200, { ok: false, error_code: 500, description: `bad ${token}` }),
     sleep: async () => {},
@@ -666,11 +661,7 @@ test('telegram unauthorized credentials leave dispatch job pending without raw e
     fetchImpl: async () => response(401, { ok: false, error_code: 401, description: `unauthorized ${token}` }),
     sleep: async () => {},
   });
-  await assert.rejects(dispatchOnce(store, api), error => {
-    assert.equal(error.code, 'telegram_unauthorized');
-    assert.equal(String(error.message + error.stack).includes(token), false);
-    return true;
-  });
+  await assert.rejects(dispatchOnce(store, api), error => redactedError(error, 'telegram_unauthorized'));
   assert.equal(rows(dbPath, "SELECT * FROM outbox_queue WHERE status='pending'").length, 1);
   store.close();
 });
