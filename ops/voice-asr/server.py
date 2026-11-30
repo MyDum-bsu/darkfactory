@@ -388,11 +388,13 @@ class VoiceAsrRequestHandler(BaseHTTPRequestHandler):
             line = self.rfile.readline(128)
             if not line:
                 raise RequestError(400, "invalid_request", "chunked body is truncated")
-            try:
-                size = int(line.split(b";", 1)[0].strip(), 16)
-            except ValueError as exc:
-                raise RequestError(400, "invalid_request", "chunk size is invalid") from exc
+            size_text = line.split(b";", 1)[0].strip()
+            if not size_text or not all(ch in b"0123456789abcdefABCDEF" for ch in size_text):
+                self.close_connection = True
+                raise RequestError(400, "invalid_request", "chunk size is invalid")
+            size = int(size_text, 16)
             if total + size > MAX_REQUEST_BYTES:
+                self.close_connection = True
                 raise RequestError(413, "upload_too_large", "upload exceeds the 25 MiB limit")
             if size == 0:
                 while True:

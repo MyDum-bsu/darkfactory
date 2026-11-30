@@ -8,7 +8,6 @@ After=default.target
 [Service]
 Type=simple
 WorkingDirectory=@REPO@
-EnvironmentFile=-%h/.config/darkfactory/voice-asr.env
 Environment="ASR_HOST=127.0.0.1"
 Environment="ASR_PORT=44130"
 Environment="ASR_BACKEND=gigaam-v4"
@@ -19,6 +18,7 @@ Environment="ASR_TRANSCRIBE_LIB=%h/.local/lib/libtranscribe.so"
 Environment="IDLE_UNLOAD_SEC=300"
 Environment="TRANSCRIBE_BACKENDS=cpu"
 Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=-%h/.config/darkfactory/voice-asr.env
 ExecStart=@PYTHON@ @REPO@/ops/voice-asr/server.py
 UMask=0077
 NoNewPrivileges=true

@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import pathlib
+import socket
 import stat
 import struct
 import subprocess
@@ -240,6 +241,28 @@ class ServiceTestCase(unittest.TestCase):
         finally:
             conn.close()
 
+    @staticmethod
+    def read_raw_response(reader):
+        status_line = reader.readline()
+        parts = status_line.split(None, 2)
+        status = int(parts[1]) if len(parts) >= 2 else 0
+        headers = {}
+        while True:
+            line = reader.readline()
+            if line in {b"\r\n", b"\n", b""}:
+                break
+            name, value = line.decode("latin-1").split(":", 1)
+            headers[name.lower()] = value.strip()
+        length = int(headers.get("content-length", "0"))
+        return status, headers, reader.read(length)
+
+    def raw_connection(self, service, request_head):
+        host, port = service.server_address[:2]
+        sock = socket.create_connection((host, port), timeout=2)
+        sock.settimeout(2)
+        sock.sendall(request_head)
+        return sock, sock.makefile("rb")
+
     def post_audio(self, service, fields=None, file_bytes=b"ogg", token="secret"):
         body, content_type = multipart_body(fields=fields or {"model": "gigaam", "response_format": "json"}, file_bytes=file_bytes)
         headers = {"Content-Type": content_type}
@@ -335,6 +358,44 @@ class ServiceTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 200, payload[:200])
         self.assertEqual(len(backend.calls), 1)
+
+    def test_negative_chunk_size_is_rejected_before_reading_body(self):
+        service, backend = self.start_service()
+        head = (
+            b"POST /v1/audio/transcriptions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Type: multipart/form-data; boundary=x\r\n"
+            b"\r\n"
+            b"-1\r\n"
+        )
+        sock, reader = self.raw_connection(service, head)
+        with sock:
+            status, _headers, payload = self.read_raw_response(reader)
+            reader.close()
+        self.assertEqual(status, 400)
+        self.assertIn(b"invalid_request", payload)
+        self.assertEqual(backend.calls, [])
+
+    def test_oversize_chunk_returns_413_and_closes_desynchronized_connection(self):
+        service, backend = self.start_service()
+        oversized = format(server_module.MAX_REQUEST_BYTES + 1, "x").encode("ascii")
+        head = (
+            b"POST /v1/audio/transcriptions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Type: multipart/form-data; boundary=x\r\n"
+            b"\r\n"
+            + oversized + b"\r\n"
+        )
+        sock, reader = self.raw_connection(service, head)
+        with sock:
+            status, _headers, payload = self.read_raw_response(reader)
+            self.assertEqual(reader.read(1), b"")
+            reader.close()
+        self.assertEqual(status, 413)
+        self.assertIn(b"upload_too_large", payload)
+        self.assertEqual(backend.calls, [])
 
     def test_bearer_token_required_and_checked_with_compare_digest(self):
         service, backend = self.start_service(token="secret")
@@ -621,6 +682,9 @@ class StaticArtifactTest(unittest.TestCase):
         self.assertIn("MemoryMax=900M", text)
         self.assertIn("NoNewPrivileges=true", text)
         self.assertIn("PrivateTmp=true", text)
+        environment_file_pos = text.index("EnvironmentFile=-%h/.config/darkfactory/voice-asr.env")
+        self.assertGreater(environment_file_pos, text.index('Environment="ASR_HOST=127.0.0.1"'))
+        self.assertGreater(environment_file_pos, text.index('Environment="TRANSCRIBE_BACKENDS=cpu"'))
         self.assertNotRegex(text, r"[\u0400-\u04FF]")
 
     def test_voice_asr_files_have_no_secret_shapes_or_private_hostnames(self):
