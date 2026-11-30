@@ -236,6 +236,9 @@ async function runTerminalWatchdog(path) {
     const pin = agyStream.requestedCritic(options);
     console.log(`Agy ${pin.model}: starting isolated read-only review`);
     const result = await agyStream.runAgy({ ...options, beforeEffect: () => call('check'),
+      onProgress: () => {
+        try { send(socket, { op: 'progress' }); } catch { socket.destroy(); }
+      },
       sealBootstrap: () => call('seal'), publishSnapshot: async () => {
         await call('publish');
         console.log('Bootstrap sealed; reviewing published snapshot');
@@ -257,7 +260,17 @@ async function runTerminalWatchdog(path) {
 async function visibleTransport(scope, scratch, transport, request) {
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, ...(request.signal ? [request.signal] : [])]);
-  const deadline = setTimeout(() => controller.abort(new ReviewDenied('agy_timeout')), request.timeoutMs);
+  const timeouts = agyStream.resolveAgyTimeouts({ timeoutMs: request.timeoutMs,
+    idleTimeoutMs: request.idleTimeoutMs, maxWallMs: request.maxWallMs });
+  let idleTimer;
+  const wallTimer = setTimeout(() => controller.abort(new ReviewDenied('agy_timeout')), timeouts.maxWallMs);
+  const resetIdle = () => {
+    clearTimeout(idleTimer);
+    if (!signal.aborted) {
+      idleTimer = setTimeout(() => controller.abort(new ReviewDenied('agy_idle_timeout')), timeouts.idleTimeoutMs);
+    }
+  };
+  resetIdle();
   const hc = args => scope.hcExec('hc', args, { timeout: 10_000, maxBuffer: 1024 * 1024 });
   let criticTerminal, stopping;
   const stopTerminal = () => {
@@ -293,7 +306,7 @@ async function visibleTransport(scope, scratch, transport, request) {
       const { stdout } = await hc(['run', '--bg', '--no-parent', '--no-notify', '--json', '--cwd', options.cwd,
         '--label', `herdr.space=${scope.space}`, '--label', `herdr.tab=${scope.tab}`, '--label', 'darkfactory.role=critic',
         '--label', `darkfactory.task=${scope.task}`, '--', '/usr/bin/env', '-i',
-        `DF_LOOP_GATE_MODE=${process.env.DF_LOOP_GATE_MODE ?? 'observe'}`, process.execPath,
+        `DF_LOOP_GATE_MODE=${options.loopMode ?? process.env.DF_LOOP_GATE_MODE ?? 'abort'}`, process.execPath,
         fileURLToPath(import.meta.url), '--hc-watchdog', path]);
       const { address } = JSON.parse(stdout);
       if (typeof address !== 'string' || !/^t[a-z0-9]+$/.test(address)) throw new ReviewDenied('review_herdr_launch_unattested');
@@ -316,6 +329,7 @@ async function visibleTransport(scope, scratch, transport, request) {
           case 'publish':
             if (!sealed) throw new ReviewDenied('agy_init_unattested');
             await publishSnapshot(); break;
+          case 'progress': resetIdle(); continue;
           case 'result': return msg.result;
           default: throw new ReviewDenied('review_herdr_protocol_invalid');
         }
@@ -344,7 +358,8 @@ async function visibleTransport(scope, scratch, transport, request) {
     throw error;
   } finally {
     signal.removeEventListener('abort', stopTerminal);
-    clearTimeout(deadline);
+    clearTimeout(idleTimer);
+    clearTimeout(wallTimer);
   }
 }
 
@@ -352,7 +367,8 @@ if (process.argv[2] === '--hc-watchdog' && pathToFileURL(process.argv[1]).href =
   await runTerminalWatchdog(process.argv[3]);
 }
 
-export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs = 480_000,
+export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs,
+  idleTimeoutMs, maxWallMs, loopMode,
   sandbox = runInReadOnlySandbox, transport = hostAgyTransport, capturesDir, beforeEffect, signal, herdr }) {
   if (!isAbsolute(journal ?? '')) throw new ReviewDenied('review_runner_misconfigured');
   return async (binding, profile) => {
@@ -377,8 +393,10 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs = 480
       if (Buffer.byteLength(body) > PROMPT_LIMIT) throw new ReviewDenied('review_neon_prompt_too_large');
       let live;
       try {
+        const timeouts = agyStream.resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env: process.env });
         const request = { prompt: body, snapshot: snapshot.view, publishSnapshot: snapshot.publish,
-          timeoutMs, beforeEffect, signal, ...modelOptions };
+          timeoutMs, idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs,
+          ...(loopMode !== undefined ? { loopMode } : {}), beforeEffect, signal, ...modelOptions };
         live = scope ? await visibleTransport(scope, scratch, transport, request) : await transport(request);
       } finally {
         await snapshot.verify();
@@ -387,11 +405,13 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs = 480
         }
       }
       if (live.code !== 0) {
-        const reason = (live.stderr ?? '').split('\n').find(line => /^(?:agy_[a-z_]+|review_tool_use_forbidden)$/.test(line));
+        const reason = (live.stderr ?? '').split('\n').find(line =>
+          /^(?:agy_[a-z_]+|review_tool_use_forbidden|loop_detected)$/.test(line));
         throw new ReviewDenied(reason ?? 'agy_transport_failed');
       }
       if (!snapshot.published() || live.cwd !== snapshot.view) throw new ReviewDenied('agy_init_unattested');
-      const observed = agyStream.parseAgyStream(live.stdout, snapshot.view, { snapshotTools: true, ...modelOptions });
+      const observed = agyStream.parseAgyStream(live.stdout, snapshot.view, { snapshotTools: true,
+        ...(loopMode !== undefined ? { loopMode } : {}), ...modelOptions });
       if (!isDeepStrictEqual(observed.actual, pin)) throw new ReviewDenied('review_model_mismatch');
       if (scope) signal?.throwIfAborted();
       // parseAgyStream has already bound every event to this init conversation.

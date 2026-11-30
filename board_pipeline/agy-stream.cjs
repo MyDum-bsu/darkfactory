@@ -35,6 +35,9 @@ function isSupportedAgyVersion(raw) {
   return true;
 }
 const LIMIT = 2 * 1024 * 1024;
+const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
+const DEFAULT_MAX_WALL_MS = 1_800_000;
+const MAX_TIMER_MS = 2_147_483_647;
 const STEP_FIELDS = new Set(['conversation_id', 'step_index', 'state', 'step_type',
   'text_delta', 'duration_seconds', 'usage', 'tool_name', 'tool_info']);
 const SAFE_STEPS = new Set(['user_input', 'agent_response', 'checkpoint', 'system_message']);
@@ -49,10 +52,42 @@ const settings = (cwd, snapshotTools) => JSON.stringify({ toolPermission: 'reque
 
 function error(reason) { return Object.assign(new Error(reason), { reason }); }
 
+function timeoutValue(raw) {
+  if (raw === undefined || raw === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0 || value > MAX_TIMER_MS) throw error('agy_timeout_config_invalid');
+  return value;
+}
+
+// Resolve the progress-aware watchdog while preserving the legacy timeoutMs
+// test seam: small legacy values cap both timers, while production-sized
+// legacy values never lower the 30-minute zombie ceiling.
+function resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env = process.env } = {}) {
+  const configuredIdle = timeoutValue(idleTimeoutMs !== undefined ? idleTimeoutMs : env?.DF_AGY_IDLE_TIMEOUT_MS);
+  const configuredWall = timeoutValue(maxWallMs !== undefined ? maxWallMs : env?.DF_AGY_MAX_WALL_MS);
+  const legacy = timeoutValue(timeoutMs);
+  let wall = configuredWall ?? DEFAULT_MAX_WALL_MS;
+  if (configuredWall === undefined && legacy !== undefined) {
+    wall = legacy < DEFAULT_IDLE_TIMEOUT_MS ? legacy : Math.max(legacy, DEFAULT_MAX_WALL_MS);
+  }
+  let idle = configuredIdle ?? DEFAULT_IDLE_TIMEOUT_MS;
+  if (configuredIdle === undefined && legacy !== undefined) idle = Math.min(idle, legacy);
+  return { idleTimeoutMs: idle, maxWallMs: wall };
+}
+
+function snapshotSignature(name, checked, args) {
+  const startLine = args.StartLine ?? args.startLine ?? null;
+  const endLine = args.EndLine ?? args.endLine ?? null;
+  const pattern = args.Pattern ?? args.pattern ?? args.Query ?? args.query ?? null;
+  return JSON.stringify([name, checked.path, startLine, endLine, pattern]);
+}
+
 function trackSnapshotReads(cwd, enabled) {
   const pending = new Map();
   const reads = new Map();
   const successful = new Set();
+  const signatures = new Map();
+  const sequence = [];
   return {
     push(step) {
       const { step_index: index, tool_name: name, tool_info: info } = step;
@@ -70,6 +105,16 @@ function trackSnapshotReads(cwd, enabled) {
       if (!checked) throw error('review_tool_use_forbidden');
       pending.delete(index);
       reads.set(index, { stepIdx: index, ...checked });
+      const signature = snapshotSignature(name, checked, args);
+      const count = (signatures.get(signature) ?? 0) + 1;
+      signatures.set(signature, count);
+      sequence.push(signature);
+      if (count >= 4) throw error('agy_tool_loop_detected');
+      if (sequence.length >= 6) {
+        const tail = sequence.slice(-6);
+        if (tail[0] !== tail[1] && tail[0] === tail[2] && tail[2] === tail[4] &&
+            tail[1] === tail[3] && tail[3] === tail[5]) throw error('agy_tool_loop_detected');
+      }
       if (info.error == null) successful.add(index);
     },
     finish() {
@@ -84,13 +129,11 @@ function trackSnapshotReads(cwd, enabled) {
 function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, effort } = {}) {
   const pin = requestedCritic({ provider, model, effort });
   const reader = trackSnapshotReads(cwd, snapshotTools);
-  // Микро-уровень защиты от зацикливания модели (V2-3, MIT-порт
-  // loop-gate): rolling 32-словные n-граммы по content-каналу стрима.
-  // DF_LOOP_GATE_MODE: observe (дефолт, метрика loopGuard без прерывания),
-  // abort (немедленный 'loop_detected'), off. Невалидное значение —
-  // fail-open в observe, стрим не ломается о мисконфиг.
+  // Rolling 32-word n-gram loop protection for the model stream.
+  // DF_LOOP_GATE_MODE may explicitly select observe, abort, or off;
+  // the fail-safe default is abort.
   const mode = loopMode ?? (['observe', 'abort', 'off'].includes(process.env.DF_LOOP_GATE_MODE)
-    ? process.env.DF_LOOP_GATE_MODE : 'observe');
+    ? process.env.DF_LOOP_GATE_MODE : 'abort');
   const loopGuard = createStreamLoopGuard({ mode });
   let conversation;
   let result;
@@ -174,17 +217,34 @@ function parseAgyStream(stream, cwd, options) {
 }
 
 async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort,
+  timeoutMs, idleTimeoutMs, maxWallMs, loopMode, onProgress, env,
   kill = () => child.kill('SIGKILL') }) {
-  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort });
+  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, loopMode });
+  const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
+  let timeoutReason;
+  const timeoutKill = reason => {
+    timeoutReason ??= reason;
+    kill();
+  };
+  const wallTimer = setTimeout(() => timeoutKill('agy_timeout'), timeouts.maxWallMs);
+  let idleTimer;
+  const resetIdle = () => {
+    if (timeoutReason) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => timeoutKill('agy_idle_timeout'), timeouts.idleTimeoutMs);
+  };
+  resetIdle();
   let pending = '';
   let bytes = 0;
   let initialized = false;
   const acceptLine = async line => {
     monitor.push(line);
+    resetIdle();
+    onProgress?.();
     emit(`${line}\n`);
     if (!initialized) {
       initialized = true;
-      await onInit();
+      await onInit?.();
     }
   };
   try {
@@ -206,7 +266,11 @@ async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, 
   } catch (cause) {
     kill();
     await settled.catch(() => {});
+    if (timeoutReason) throw error(timeoutReason);
     throw cause;
+  } finally {
+    clearTimeout(idleTimer);
+    clearTimeout(wallTimer);
   }
 }
 
@@ -221,10 +285,9 @@ async function guardedReads(boundary, observed) {
   }
 }
 
-async function failureReason(cause, boundary, diagnostic, timedOut) {
+async function failureReason(cause, boundary, diagnostic) {
   if (boundary && await lstat(join(boundary.events, 'forbidden')).catch(() => null)) return 'review_tool_use_forbidden';
   if (diagnostic.split('\n').includes('agy_snapshot_sandbox_unavailable')) return 'agy_snapshot_sandbox_unavailable';
-  if (timedOut) return 'agy_timeout';
   const reason = cause.reason ?? 'agy_transport_failed';
   return ['agy_incomplete_turn', 'agy_process_failed'].includes(reason) &&
     /authentication required|authentication failed/i.test(diagnostic) ? 'agy_auth_unavailable' : reason;
@@ -242,9 +305,10 @@ async function deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, pub
   child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
 }
 
-async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, beforeEffect, boundary, publishSnapshot,
-  provider, model, effort }) {
+async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxWallMs, loopMode, onProgress,
+  sealBootstrap, beforeEffect, boundary, publishSnapshot, provider, model, effort }) {
   const pin = requestedCritic({ provider, model, effort });
+  const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   let version;
   try {
     version = await promisify(execFile)(binary, ['--version'], { cwd, env, timeout: 5000, maxBuffer: 4096 });
@@ -253,7 +317,7 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, befo
   await beforeEffect?.();
   const args = ['--print', '', '--model', cliModel(pin), '--effort', pin.reasoningLevel,
     '--mode', 'plan', '--disable-slash-commands', '--settings', settings(cwd, Boolean(boundary)),
-    '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '180s'];
+    '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '0s'];
   const command = boundary ? '/usr/bin/python3' : binary;
   const child = spawn(command, boundary ? [boundary.launcher, JSON.stringify({ ...boundary, binary }), ...args] : args,
     { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -265,25 +329,24 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, sealBootstrap, befo
   };
   let diagnostic = '';
   let stdout = '';
-  let timedOut = false;
-  const deadline = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
   child.stdin.on('error', kill);
   try {
     const observed = await superviseAgy(child, settled, { cwd, kill, snapshotTools: Boolean(boundary),
       provider: pin.provider, model: pin.model, effort: pin.reasoningLevel,
+      idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, onProgress,
       emit: line => { stdout += line; },
       onInit: () => deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) });
     if (boundary) await guardedReads(boundary, observed.reads);
     return { code: 0, stdout, cwd };
   } catch (cause) {
-    return { code: 1, stdout: '', stderr: await failureReason(cause, boundary, diagnostic, timedOut), cwd };
+    return { code: 1, stdout: '', stderr: await failureReason(cause, boundary, diagnostic), cwd };
   } finally {
-    clearTimeout(deadline);
     kill();
   }
 }
 
-module.exports = { parseAgyStream, runAgy, superviseAgy, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
+module.exports = { parseAgyStream, runAgy, superviseAgy, resolveAgyTimeouts,
+  DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_WALL_MS, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
   APPROVED_AGY_CRITICS, NEON_CRITIC, approvedCritic, requestedCritic };

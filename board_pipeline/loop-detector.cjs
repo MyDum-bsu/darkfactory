@@ -106,7 +106,7 @@ function createChannel({ n, armWords, minRepeat }) {
 // createStreamLoopGuard({ mode, n, armWords, minRepeat, cutRatio })
 //   push('content'|'reasoning', chunk) -> { looped, repeats, words }
 //   Отдельные накопители по каналам; 'off' не создаёт состояния.
-function createStreamLoopGuard({ mode = 'observe', n = 32, armWords = 3000,
+function createStreamLoopGuard({ mode = 'abort', n = 32, armWords = 3000,
   minRepeat = 5, cutRatio = 0.35 } = {}) {
   if (!['observe', 'abort', 'off'].includes(mode)) throw new Error('loop_guard_mode_invalid');
   const options = { n, armWords, minRepeat };

@@ -146,14 +146,37 @@ test('repeating one normalized snapshot read four times fails as a tool loop', (
 
 test('a repeated two-step read cycle fails while thirty distinct files succeed', () => {
   const cwd = process.cwd();
-  const cycle = ['alpha.js', 'beta.js', 'alpha.js', 'beta.js', 'alpha.js', 'beta.js'];
-  assert.throws(() => agyStream.parseAgyStream(streamText(streamEvents(cwd, { reads: cycle })), cwd,
-    { snapshotTools: true, loopMode: 'off' }), { reason: 'agy_tool_loop_detected' });
-  const distinct = Array.from({ length: 30 }, (_, i) => `candidate/file-${i}.js`);
-  const observed = agyStream.parseAgyStream(streamText(streamEvents(cwd, { reads: distinct })), cwd,
+  const parseReads = reads => agyStream.parseAgyStream(streamText(streamEvents(cwd, { reads })), cwd,
     { snapshotTools: true, loopMode: 'off' });
+  const cycle = ['alpha.js', 'beta.js', 'alpha.js', 'beta.js', 'alpha.js', 'beta.js'];
+  assert.throws(() => parseReads(cycle), { reason: 'agy_tool_loop_detected' });
+  assert.doesNotThrow(() => parseReads(Array(3).fill('diff.patch')));
+  assert.doesNotThrow(() => parseReads(cycle.slice(0, 4)));
+  assert.doesNotThrow(() => parseReads(['alpha.js', 'beta.js', 'alpha.js', 'gamma.js',
+    'alpha.js', 'beta.js']));
+  const distinct = Array.from({ length: 30 }, (_, i) => `candidate/file-${i}.js`);
+  const observed = parseReads(distinct);
   assert.equal(observed.reads.length, 30);
   assert.equal(observed.verifiedReads.length, 30);
+});
+
+test('timeout resolution honors defaults, environment, explicit values, and the legacy seam', () => {
+  assert.deepEqual(agyStream.resolveAgyTimeouts({ env: {} }),
+    { idleTimeoutMs: 180_000, maxWallMs: 1_800_000 });
+  assert.deepEqual(agyStream.resolveAgyTimeouts({ timeoutMs: 75, env: {} }),
+    { idleTimeoutMs: 75, maxWallMs: 75 });
+  assert.deepEqual(agyStream.resolveAgyTimeouts({ timeoutMs: 480_000, env: {} }),
+    { idleTimeoutMs: 180_000, maxWallMs: 1_800_000 });
+  assert.deepEqual(agyStream.resolveAgyTimeouts({ timeoutMs: 2_000_000, env: {} }),
+    { idleTimeoutMs: 180_000, maxWallMs: 2_000_000 });
+  assert.deepEqual(agyStream.resolveAgyTimeouts({ timeoutMs: 75, idleTimeoutMs: 33, maxWallMs: 44, env: {} }),
+    { idleTimeoutMs: 33, maxWallMs: 44 });
+  assert.deepEqual(agyStream.resolveAgyTimeouts({ env: { DF_AGY_IDLE_TIMEOUT_MS: '123',
+    DF_AGY_MAX_WALL_MS: '456' } }), { idleTimeoutMs: 123, maxWallMs: 456 });
+  for (const invalid of [0, null, -1, 2_147_483_648]) {
+    assert.throws(() => agyStream.resolveAgyTimeouts({ idleTimeoutMs: invalid, env: {} }),
+      { reason: 'agy_timeout_config_invalid' });
+  }
 });
 
 test('normalized read signatures include line bounds and search patterns', () => {
