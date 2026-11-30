@@ -105,10 +105,11 @@ function fakeApi({ topicIds = {} } = {}) {
 }
 
 async function drainOutbox(store, api, limit = 100) {
-  for (let i = 0; i < limit; i += 1) {
-    if (!await dispatchOnce(store, api)) return;
+  let pending = true;
+  for (let i = 0; i < limit && pending; i += 1) {
+    pending = await dispatchOnce(store, api);
   }
-  throw new Error('outbox did not drain');
+  assert.equal(pending, false, 'outbox did not drain');
 }
 
 function fixture(dir, overrides = {}) {
@@ -154,11 +155,12 @@ function fixture(dir, overrides = {}) {
 }
 
 async function eventually(check, label = 'condition') {
-  for (let i = 0; i < 100; i += 1) {
-    if (await check()) return;
-    await delay(5);
+  let met = false;
+  for (let i = 0; i < 100 && !met; i += 1) {
+    met = await check();
+    if (!met) await delay(5);
   }
-  assert.fail(`timed out waiting for ${label}`);
+  assert.ok(met, `timed out waiting for ${label}`);
 }
 
 test('setup in a supergroup creates and binds standard topics idempotently', async t => {
@@ -823,11 +825,9 @@ test('TelegramApi download validates paths caps bytes and redacts transport fail
     fetchImpl: async () => { throw new Error(`network exposed ${token}`); },
     sleep: async () => {},
   });
-  await assert.rejects(failing.download('voice/file.ogg'), error => {
-    assert.equal(error.code, 'telegram_unavailable');
-    assert.equal(String(error.message).includes(token), false);
-    return true;
-  });
+  const failure = await failing.download('voice/file.ogg').then(() => null, error => error);
+  assert.equal(failure?.code, 'telegram_unavailable');
+  assert.equal(String(failure?.message).includes(token), false);
   const oversized = new TelegramApi(token, {
     fetchImpl: async () => ({
       status: 200,
