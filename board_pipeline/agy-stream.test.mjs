@@ -251,6 +251,59 @@ test('stream security invariants remain fail-closed', () => {
     { reason: 'agy_snapshot_unread' });
 });
 
+test('tool step ERROR with tool_info.error is recorded without counting as a verified read', () => {
+  const cwd = process.cwd();
+  const erroredThenValid = [
+    initEvent(cwd),
+    userEvent,
+    { event: 'step_update', step_update: { conversation_id, step_index: 1, state: 'ACTIVE',
+      step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: 'candidate/missing.py' } } } },
+    { event: 'step_update', step_update: { conversation_id, step_index: 1, state: 'ERROR',
+      step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file',
+        parameters: { Path: 'candidate/missing.py' }, error: { type: 'TOOL_ERROR', message: 'file does not exist' } } } },
+    { event: 'step_update', step_update: { conversation_id, step_index: 2, state: 'DONE',
+      step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: 'diff.patch' } } } },
+    agentEvent(3, 'DONE', 'ok'),
+    resultEvent('done'),
+  ];
+  const observed = agyStream.parseAgyStream(streamText(erroredThenValid), cwd, { snapshotTools: true, loopMode: 'off' });
+  assert.equal(observed.reads.length, 2);
+  assert.equal(observed.verifiedReads.length, 1);
+  assert.equal(observed.verifiedReads[0].path, 'diff.patch');
+
+  const onlyErrored = [
+    initEvent(cwd),
+    userEvent,
+    { event: 'step_update', step_update: { conversation_id, step_index: 1, state: 'ERROR',
+      step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file',
+        parameters: { Path: 'candidate/missing.py' }, error: { type: 'TOOL_ERROR', message: 'file does not exist' } } } },
+    agentEvent(2, 'DONE', 'ok'),
+    resultEvent('done'),
+  ];
+  assert.throws(() => agyStream.parseAgyStream(streamText(onlyErrored), cwd, { snapshotTools: true, loopMode: 'off' }),
+    { reason: 'agy_snapshot_unread' });
+
+  const errorWithoutPayload = [
+    initEvent(cwd),
+    userEvent,
+    { event: 'step_update', step_update: { conversation_id, step_index: 1, state: 'ERROR',
+      step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: 'diff.patch' } } } },
+    agentEvent(2, 'DONE', 'ok'),
+    resultEvent('done'),
+  ];
+  assert.throws(() => agyStream.parseAgyStream(streamText(errorWithoutPayload), cwd, { snapshotTools: true, loopMode: 'off' }),
+    { reason: 'agy_stream_corrupt' });
+
+  const nonToolError = [
+    initEvent(cwd),
+    userEvent,
+    agentEvent(1, 'ERROR', 'boom'),
+    resultEvent('done'),
+  ];
+  assert.throws(() => agyStream.parseAgyStream(streamText(nonToolError), cwd, { loopMode: 'off' }),
+    { reason: 'agy_stream_corrupt' });
+});
+
 test('hostAgyTransport remains fail-closed when the snapshot cwd metadata mutates', async t => {
   const dir = await tempDir(t, 'df-agy-cwd-mutation-');
   const binary = join(dir, 'agy');

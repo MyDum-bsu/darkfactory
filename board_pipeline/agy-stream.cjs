@@ -115,7 +115,7 @@ function trackSnapshotReads(cwd, enabled) {
         if (tail[0] !== tail[1] && tail[0] === tail[2] && tail[2] === tail[4] &&
             tail[1] === tail[3] && tail[3] === tail[5]) throw error('agy_tool_loop_detected');
       }
-      if (info.error == null) successful.add(index);
+      if (step.state === 'DONE' && info.error == null) successful.add(index);
     },
     finish() {
       if (pending.size) throw error('agy_incomplete_turn');
@@ -165,8 +165,9 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
           const step = event.step_update;
           if (!conversation || step?.conversation_id !== conversation ||
               Object.keys(step).some(key => !STEP_FIELDS.has(key))) throw error('review_tool_use_forbidden');
+          const toolError = step.step_type === 'tool' && step.state === 'ERROR' && step.tool_info?.error != null;
           if (!Number.isSafeInteger(step.step_index) || step.step_index < 0 ||
-              !['ACTIVE', 'DONE'].includes(step.state)) throw error('agy_stream_corrupt');
+              (!['ACTIVE', 'DONE'].includes(step.state) && !toolError)) throw error('agy_stream_corrupt');
           if (step.step_type === 'tool') { reader.push(step); break; }
           if (step.step_type === 'error_message') throw error('agy_provider_error');
           if (!SAFE_STEPS.has(step.step_type) || Object.hasOwn(step, 'tool_name') || Object.hasOwn(step, 'tool_info')) {
