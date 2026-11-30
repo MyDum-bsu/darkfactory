@@ -1,0 +1,3 @@
+# Only needed when ASR_BACKEND=onnx-asr. The default transcribe.cpp backend is
+# loaded through the native shared library and uses no Python package dependency.
+onnx-asr[cpu,hub]==0.12.0

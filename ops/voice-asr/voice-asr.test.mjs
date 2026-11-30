@@ -8,7 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 test('voice ASR Python contract suite passes offline without skips', () => {
   const result = spawnSync(process.env.PYTHON ?? 'python3', [
-    '-m', 'unittest', 'discover', '-s', here, '-p', 'test_voice_asr.py', '-v',
+    '-B', '-m', 'unittest', 'discover', '-s', here, '-p', 'test_voice_asr.py', '-v',
   ], { encoding: 'utf8' });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);

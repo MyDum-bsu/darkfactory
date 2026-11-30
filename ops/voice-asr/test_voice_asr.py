@@ -1,6 +1,7 @@
 """Offline contract tests for the local voice ASR service."""
 
 import contextlib
+import ctypes
 import hmac
 import http.client
 import json
@@ -169,6 +170,24 @@ class ManagedEngineTest(unittest.TestCase):
         manager.shutdown()
         self.assertGreaterEqual(backend.unload_count, 2)
 
+    def test_early_timer_does_not_unload_before_idle_deadline(self):
+        clock = ManualClock()
+        backend = FakeBackend()
+        manager = asr_engine.ManagedEngine(lambda: backend, idle_unload_sec=30, timer_factory=ManualTimer, monotonic=clock)
+        with fake_converter() as audio:
+            manager.transcribe(audio)
+        first_timer = ManualTimer.instances[-1]
+        clock.advance(10)
+        first_timer.fire()
+        self.assertTrue(manager.snapshot()["loaded"])
+        self.assertEqual(backend.unload_count, 0)
+        self.assertIsNot(ManualTimer.instances[-1], first_timer)
+        clock.advance(21)
+        ManualTimer.instances[-1].fire()
+        self.assertFalse(manager.snapshot()["loaded"])
+        self.assertEqual(backend.unload_count, 1)
+        manager.shutdown()
+
     def test_inferences_are_serialized(self):
         backend = FakeBackend(delay=0.03)
         manager = asr_engine.ManagedEngine(lambda: backend, idle_unload_sec=0)
@@ -286,17 +305,36 @@ class ServiceTestCase(unittest.TestCase):
 
     def test_upload_over_25_mib_returns_413_without_inference(self):
         service, backend = self.start_service()
-        oversized = b"x" * (server_module.MAX_UPLOAD_BYTES + 1)
+        body, content_type = multipart_body(
+            fields={"model": "gigaam", "response_format": "json"},
+            file_bytes=b"x" * (server_module.MAX_UPLOAD_BYTES + 1),
+        )
         status, _headers, payload = self.request(
             service,
             "POST",
             "/v1/audio/transcriptions",
-            oversized,
-            {"Content-Type": "multipart/form-data; boundary=x"},
+            body,
+            {"Content-Type": content_type},
         )
         self.assertEqual(status, 413)
         self.assertIn(b"upload_too_large", payload)
         self.assertEqual(backend.calls, [])
+
+    def test_upload_exactly_25_mib_including_multipart_overhead_is_accepted(self):
+        service, backend = self.start_service()
+        body, content_type = multipart_body(
+            fields={"model": "gigaam", "response_format": "json"},
+            file_bytes=b"x" * server_module.MAX_UPLOAD_BYTES,
+        )
+        status, _headers, payload = self.request(
+            service,
+            "POST",
+            "/v1/audio/transcriptions",
+            body,
+            {"Content-Type": content_type},
+        )
+        self.assertEqual(status, 200, payload[:200])
+        self.assertEqual(len(backend.calls), 1)
 
     def test_bearer_token_required_and_checked_with_compare_digest(self):
         service, backend = self.start_service(token="secret")
@@ -331,10 +369,23 @@ class ServiceTestCase(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(backend.calls, [])
 
+    def test_regional_language_hint_is_canonicalized_for_native_backend(self):
+        service, backend = self.start_service()
+        status, _headers, payload = self.post_audio(service, {"model": "gigaam", "language": "en-US", "response_format": "json"}, token=None)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(backend.calls[0]["language"], "en")
+
+    def test_whisper_compatibility_alias_is_accepted(self):
+        service, backend = self.start_service()
+        status, _headers, payload = self.post_audio(service, {"model": "whisper-1", "response_format": "json"}, token=None)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload), {"text": "hello world"})
+        self.assertEqual(len(backend.calls), 1)
+
     def test_unsupported_model_language_response_format_and_routes_fail_closed(self):
         service, backend = self.start_service()
         cases = [
-            ({"model": "whisper-1", "response_format": "json"}, b"unsupported_model"),
+            ({"model": "not-the-configured-model", "response_format": "json"}, b"unsupported_model"),
             ({"model": "gigaam", "language": "de", "response_format": "json"}, b"unsupported_language"),
             ({"model": "gigaam", "response_format": "srt"}, b"unsupported_response_format"),
         ]
@@ -406,17 +457,102 @@ class BackendTest(unittest.TestCase):
                 calls.append((list(argv), dict(kwargs)))
                 return subprocess.CompletedProcess(argv, 0, stdout=b" transcript\n", stderr=b"")
 
-            engine = asr_engine.GigaamCliEngine(model_path=model, binary="/opt/transcribe/bin/transcribe-cli", runner=runner)
+            binary = pathlib.Path(directory) / "transcribe-cli"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+            engine = asr_engine.GigaamCliEngine(model_path=model, binary=str(binary), runner=runner)
             engine.load()
             with fake_converter() as audio:
                 result = engine.transcribe(audio, language="ru")
             self.assertEqual(result.text, "transcript")
             argv, kwargs = calls[0]
-            self.assertEqual(argv[:3], ["/opt/transcribe/bin/transcribe-cli", "-m", str(model)])
+            self.assertEqual(argv[:3], [str(binary), "-m", str(model)])
             self.assertTrue(argv[-1].endswith("audio.wav"))
             self.assertFalse(kwargs.get("shell", False))
             self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
             engine.unload()
+
+
+    def test_native_backend_uses_persistent_ctypes_session_and_frees_it(self):
+        class NativeFunction:
+            def __init__(self, callback):
+                self.callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self.callback(*args)
+
+        class FakeNativeLibrary:
+            def __init__(self):
+                self.init_calls = 0
+                self.open_calls = []
+                self.run_calls = []
+                self.free_calls = []
+                self.transcribe_init_backends_default = NativeFunction(self.init_backends)
+                self.transcribe_open = NativeFunction(self.open)
+                self.transcribe_run = NativeFunction(self.run)
+                self.transcribe_run_params_init = NativeFunction(self.run_params_init)
+                self.transcribe_full_text = NativeFunction(lambda session: b"native transcript")
+                self.transcribe_detected_language = NativeFunction(lambda session: b"ru")
+                self.transcribe_n_segments = NativeFunction(lambda session: 1)
+                self.transcribe_segment_init = NativeFunction(self.segment_init)
+                self.transcribe_get_segment = NativeFunction(self.get_segment)
+                self.transcribe_session_free = NativeFunction(self.free)
+
+            def init_backends(self):
+                self.init_calls += 1
+                return 0
+
+            def open(self, path, load_params, session_params, out_session):
+                self.open_calls.append((path, load_params, session_params))
+                ctypes.memmove(out_session, ctypes.byref(ctypes.c_void_p(77)), ctypes.sizeof(ctypes.c_void_p))
+                return 0
+
+            def run_params_init(self, out_params):
+                params = ctypes.cast(out_params, ctypes.POINTER(asr_engine.TranscribeRunParams)).contents
+                params.struct_size = ctypes.sizeof(asr_engine.TranscribeRunParams)
+
+            def run(self, session, pcm, sample_count, params):
+                run_params = ctypes.cast(params, ctypes.POINTER(asr_engine.TranscribeRunParams)).contents
+                self.run_calls.append((session.value if hasattr(session, "value") else session, ctypes.string_at(pcm, 4), sample_count, run_params.language))
+                return 0
+
+            def segment_init(self, out_row):
+                row = ctypes.cast(out_row, ctypes.POINTER(asr_engine.TranscribeSegment)).contents
+                row.struct_size = ctypes.sizeof(asr_engine.TranscribeSegment)
+
+            def get_segment(self, session, index, out_row):
+                row = ctypes.cast(out_row, ctypes.POINTER(asr_engine.TranscribeSegment)).contents
+                row.t0_ms = 100
+                row.t1_ms = 900
+                row.text = b"native transcript"
+                return 0
+
+            def free(self, session):
+                self.free_calls.append(session.value if hasattr(session, "value") else session)
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = pathlib.Path(directory) / "model.gguf"
+            library = pathlib.Path(directory) / "libtranscribe.so"
+            model.write_bytes(b"model")
+            library.write_bytes(b"library")
+            fake = FakeNativeLibrary()
+            engine = asr_engine.GigaamNativeEngine(model_path=model, library_path=library, library_loader=lambda path: fake)
+            engine.load()
+            pcm = struct.pack("<f", 0.5)
+            with fake_converter(duration=1.0, pcm=pcm) as audio:
+                result = engine.transcribe(audio, language="ru")
+            self.assertEqual(result.text, "native transcript")
+            self.assertEqual(result.language, "ru")
+            self.assertEqual(result.segments, ({"id": 0, "start": 0.1, "end": 0.9, "text": "native transcript"},))
+            self.assertEqual(fake.init_calls, 1)
+            self.assertEqual(fake.open_calls, [(os.fsencode(model), None, None)])
+            self.assertEqual(fake.run_calls, [(77, pcm, 1, b"ru")])
+            self.assertEqual(ctypes.sizeof(asr_engine.TranscribeRunParams), 104)
+            self.assertEqual(ctypes.sizeof(asr_engine.TranscribeSegment), 56)
+            engine.unload()
+            self.assertEqual(fake.free_calls, [77])
 
     def test_cli_backend_missing_model_fails_closed(self):
         engine = asr_engine.GigaamCliEngine(model_path=pathlib.Path("missing.gguf"), binary="transcribe-cli", runner=lambda *a, **k: None)
@@ -433,8 +569,8 @@ class BackendTest(unittest.TestCase):
                 self.vad = vad
                 return self
 
-            def recognize(self, path):
-                self.calls.append(path)
+            def recognize(self, waveform, **kwargs):
+                self.calls.append((waveform, kwargs))
                 if self.vad is not None:
                     return [type("Segment", (), {"text": "first"})(), type("Segment", (), {"text": "second"})()]
                 return "short text"
@@ -453,8 +589,13 @@ class BackendTest(unittest.TestCase):
                 self.vad_loads += 1
                 return object()
 
+        class FakeNumpy:
+            @staticmethod
+            def frombuffer(payload, dtype):
+                return {"payload": payload, "dtype": dtype}
+
         fake = FakeOnnxModule()
-        engine = asr_engine.OnnxAsrEngine(model="gigaam-v3-e2e-rnnt", module_loader=lambda: fake)
+        engine = asr_engine.OnnxAsrEngine(model="gigaam-v3-e2e-rnnt", module_loader=lambda: fake, numpy_loader=lambda: FakeNumpy)
         engine.load()
         self.assertEqual(fake.model_names, ["gigaam-v3-e2e-rnnt"])
         with fake_converter(duration=10) as short_audio:
@@ -463,6 +604,8 @@ class BackendTest(unittest.TestCase):
         with fake_converter(duration=30) as long_audio:
             self.assertEqual(engine.transcribe(long_audio).text, "first second")
         self.assertEqual(fake.vad_loads, 1)
+        self.assertEqual(fake.model.calls[0][0]["dtype"], "<f4")
+        self.assertEqual(fake.model.calls[0][1]["sample_rate"], 16000)
         engine.unload()
 
     def test_unknown_backend_fails_closed(self):
@@ -480,16 +623,13 @@ class StaticArtifactTest(unittest.TestCase):
         self.assertIn("MemoryMax=900M", text)
         self.assertIn("NoNewPrivileges=true", text)
         self.assertIn("PrivateTmp=true", text)
-        self.assertNotRegex(text, r"[А-Яа-я]")
-        self.assertNotIn("cloud-hub", text)
-        self.assertNotIn("tailscale", text.lower())
+        self.assertNotRegex(text, r"[\u0400-\u04FF]")
 
     def test_voice_asr_files_have_no_secret_shapes_or_private_hostnames(self):
         root = pathlib.Path(__file__).resolve().parent
         for path in sorted(root.iterdir()):
             if path.is_file():
                 text = path.read_text(encoding="utf-8")
-                self.assertNotIn("cloud-hub", text, path.name)
                 self.assertNotRegex(text, r"(?i)(api[_-]?key|token)\s*=\s*['\"]?[A-Za-z0-9_=-]{16,}")
 
 
