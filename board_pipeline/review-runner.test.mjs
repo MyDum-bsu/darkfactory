@@ -1220,6 +1220,24 @@ test('Sol arbiter authenticates model effort and subject without mounting the OA
   }
 });
 
+test('Pi arbiter preserves watchdog reasons and gives exit 137 precedence', async t => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'arbiter-watchdog-'));
+  t.after(() => rm(piRoot, { recursive: true, force: true }));
+  await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'fixture' } }));
+  const req = { task_id: '9', attempt_id: 'abc', subject_digest: 'a'.repeat(64), arbiter: CRITIC };
+  for (const [code, timedOut, timeoutReason, expected] of [
+    [null, true, 'pi_idle_timeout', 'pi_idle_timeout'],
+    [null, true, 'pi_wall_timeout', 'pi_wall_timeout'],
+    [137, true, 'pi_wall_timeout', 'arbiter_runner_exit:137'],
+    [null, true, undefined, 'arbiter_runner_exit:timeout'],
+    [1, false, undefined, 'arbiter_runner_exit:1'],
+  ]) {
+    const runner = isolatedArbiterRunner({ piRoot, sandbox: async () =>
+      ({ code, timedOut, timeoutReason, stdout: '', stderr: '' }) });
+    await assert.rejects(runner(req), e => e instanceof ReviewDenied && e.reason === expected, expected);
+  }
+});
+
 test('runner: ошибка host OAuth refresh отклоняет ревью до запуска sandbox', async () => {
   const repo = await mkdtemp(join(tmpdir(), 'runner-repo-'));
   const journal = await mkdtemp(join(tmpdir(), 'runner-journal-'));

@@ -1721,11 +1721,11 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
       await mkdir(snapshot);
       const run = await sandbox({ snapshot, argv: piArgv, image, env, mounts, allow, timeoutMs,
         idleTimeoutMs, maxWallMs, input: authInput, beforeEffect, signal });
+      if (run.timedOut === true && run.code !== 137) {
+        throw new ReviewDenied(run.timeoutReason ?? 'arbiter_runner_exit:timeout');
+      }
       if (run.code !== 0) {
         throw new ReviewDenied(`arbiter_runner_exit:${run.code ?? 'timeout'}`);
-      }
-      if (run.timedOut === true) {
-        throw new ReviewDenied(run.timeoutReason ?? 'arbiter_runner_exit:timeout');
       }
       const transcript = run.stdout;
       if (typeof journal === 'string' && isAbsolute(journal)) {
