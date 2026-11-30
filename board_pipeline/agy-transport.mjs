@@ -99,9 +99,11 @@ async function snapshotBoundary(cwd, scratch, home, runtime) {
 }
 
 // Host model transport over the offline snapshot; no ambient env or worker path.
-export async function hostAgyTransport({ prompt, snapshot, publishSnapshot, timeoutMs = 210_000, env = process.env,
+export async function hostAgyTransport({ prompt, snapshot, publishSnapshot, timeoutMs,
+  idleTimeoutMs, maxWallMs, loopMode, onProgress, env = process.env,
   launch = agyStream.runAgy, beforeEffect, signal, provider, model, effort }) {
   const pin = agyStream.requestedCritic({ provider, model, effort });
+  const timeouts = agyStream.resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   if (signal?.aborted) throw signal.reason ?? new ReviewDenied('stage_aborted');
   const binary = await ownedFile(env.DF_AGY_BINARY ?? join(homedir(), '.local', 'opt', 'antigravity-cli', 'agy'),
     'agy_binary_not_enrolled');
@@ -161,6 +163,7 @@ export async function hostAgyTransport({ prompt, snapshot, publishSnapshot, time
       revokeCreds => withModelProxy({ allow: EGRESS, bootstrap: BOOTSTRAP, env: proxyEnv,
         hostClient: true, beforeConnect: beforeEffect },
         (proxy, sealModelBootstrap) => launch({ binary, cwd, prompt, timeoutMs, beforeEffect,
+          idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, onProgress,
           provider: pin.provider, model: pin.model, effort: pin.reasoningLevel,
           publishSnapshot: async () => {
             await publishSnapshot();

@@ -1,0 +1,21 @@
+[Unit]
+Description=Darkfactory Telegram bridge (outbound polling)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+Environment="TELEGRAM_ENV_FILE=%h/.config/darkfactory/telegram.env"
+StateDirectory=df-telegram-bridge
+StateDirectoryMode=0700
+Environment="TELEGRAM_DB_PATH=%S/df-telegram-bridge/bridge.sqlite"
+ExecStart="@NODE@" "@REPO@/ops/telegram-bridge/index.mjs"
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -242,7 +242,9 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     return { code: 0, stdout: [JSON.stringify({ type: 'message_end', message: { role: 'assistant',
       model, provider: argv[argv.indexOf('--provider') + 1], thinkingLevel: 'medium', stopReason: 'stop',
       content: [{ type: 'text', text: JSON.stringify(response) }] } }), '{"type":"agent_settled","aborted":false}'].join('\n') };
-  }, transport: async ({ snapshot, publishSnapshot, provider, model, effort }) => {
+  }, transport: async ({ snapshot, publishSnapshot, provider, model, effort, idleTimeoutMs, maxWallMs }) => {
+    assert.equal(idleTimeoutMs, 180_000);
+    assert.equal(maxWallMs, 1_800_000);
     await publishSnapshot();
     assert.equal(await readFile(join(snapshot, 'candidate/sum.js'), 'utf8'), body);
     // Both Agy pins are pinned medium; provider and model differ per seat.
