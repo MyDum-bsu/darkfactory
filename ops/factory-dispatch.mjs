@@ -42,14 +42,7 @@ export async function loadFleet(path, { allowLive = false } = {}) {
       fail('fleet_project_invalid');
     }
     for (const k of ['repo_dir', 'worktree', 'state', 'policy']) await canonicalPolicyPath(p[k], k === 'policy' ? 'file' : 'dir');
-    const bytes = await readFile(p.policy, 'utf8');
-    const policy = JSON.parse(bytes);
-    if (policy.channel !== p.channel || policy.route?.repoId !== p.repo_id || policy.route.taskId !== undefined ||
-        policy.route.worktree !== p.worktree || !policy.bb?.provider || !policy.bb.model || !policy.pilot?.killSwitch) {
-      fail('fleet_policy_mismatch');
-    }
-    boardActivation(policy, { allowLive, pilotChannel: p.channel });
-    await canonicalPolicyPath(policy.handoffDir, 'dir');
+    const { bytes, policy } = await readFleetPolicy(p, { allowLive });
     if (p.worktree === p.repo_dir || await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
     enrolled.push({ ...p, bytes, policyData: policy });
   }
@@ -64,6 +57,26 @@ export async function loadFleet(path, { allowLive = false } = {}) {
     fail('fleet_paths_overlap');
   }
   return { projects: enrolled, intervalMs, pool };
+}
+
+async function readFleetPolicy(p, { allowLive = false } = {}) {
+  const bytes = await readFile(p.policy, 'utf8');
+  const policy = JSON.parse(bytes);
+  if (policy.channel !== p.channel || policy.route?.repoId !== p.repo_id || policy.route.taskId !== undefined ||
+      policy.route.worktree !== p.worktree || !policy.bb?.provider || !policy.bb.model || !policy.pilot?.killSwitch) {
+    fail('fleet_policy_mismatch');
+  }
+  boardActivation(policy, { allowLive, pilotChannel: p.channel });
+  await canonicalPolicyPath(policy.handoffDir, 'dir');
+  return { bytes, policy };
+}
+
+async function reloadFleetPolicy(p, { allowLive = false } = {}) {
+  try {
+    return await readFleetPolicy(p, { allowLive });
+  } catch (cause) {
+    throw Object.assign(new Error('fleet_policy_invalid'), { cause });
+  }
 }
 
 export async function pollProject(p, { fetchImpl = fetch } = {}) {
@@ -139,7 +152,18 @@ async function runOneCard(cmd, argv, env, state, signal) {
 }
 
 export async function launchProject(p, { allowLive = false, factory = runFactory, docsPath, signal } = {}) {
-  if (await readFile(p.policy, 'utf8') !== p.bytes) fail('fleet_policy_changed');
+  let diskBytes;
+  try {
+    diskBytes = await readFile(p.policy, 'utf8');
+  } catch (cause) {
+    throw Object.assign(new Error('fleet_policy_invalid'), { cause });
+  }
+  if (diskBytes !== p.bytes) {
+    const next = await reloadFleetPolicy(p, { allowLive });
+    p.bytes = next.bytes;
+    p.policyData = next.policy;
+    console.error(`${p.repo_id}: fleet_policy_reloaded`);
+  }
   if (await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
   const { repo_id, repo_dir, herdr_space_name, worktree } = p;
   const { bb, route } = p.policyData;
