@@ -11,6 +11,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, writeFi
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { StringDecoder } from 'node:string_decoder';
 import { unpackExact } from './runtime.mjs';
 import { withModelProxy } from './model-proxy.mjs';
 import { applySeverityGating, APPROVED_AGY_CRITICS, buildReviewInstruction, isLegacyPiReview,
@@ -20,7 +21,7 @@ import { createStreamLoopGuard } from './loop-detector.mjs';
 
 const exec = promisify(execFile);
 
-function execWithInput(file, args, options, input) {
+function execWithInput(file, args, options, input, onStdout) {
   return new Promise((resolve, reject) => {
     const child = execFile(file, args, options, (error, stdout, stderr) => {
       if (error) {
@@ -31,9 +32,149 @@ function execWithInput(file, args, options, input) {
         resolve({ stdout, stderr });
       }
     });
+    if (onStdout) child.stdout?.on('data', onStdout);
     child.stdin?.on('error', () => { /* контейнер мог завершиться до EOF stdin */ });
     if (input !== undefined) child.stdin?.write(input);
     child.stdin?.end();
+  });
+}
+
+const PI_ACTIVITY_TYPES = new Set([
+  'session_info', 'message_start', 'message_update', 'message_end',
+  'turn_start', 'turn_end', 'agent_start', 'agent_end', 'agent_settled',
+]);
+
+function validPiDuration(value) {
+  return Number.isSafeInteger(value) && value > 0 && value <= 2 ** 31 - 1;
+}
+
+// Incremental Pi NDJSON watcher: framing survives arbitrary UTF-8/chunk splits,
+// only genuine Pi events refresh idle, and only deltas/final assistant parts feed
+// the independent content/reasoning loop channels.
+export function createPiStreamWatchdog({ idleTimeoutMs, maxWallMs, onFire } = {}) {
+  if (!validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs)) {
+    throw new ReviewDenied('sandbox_timeout_invalid');
+  }
+  const decoder = new StringDecoder('utf8');
+  const loopGuard = createStreamLoopGuard({ mode: 'abort' });
+  let pending = '';
+  let reason = null;
+  let streamedContent = false;
+  let streamedReasoning = false;
+  let idleTimer = null;
+  let wallTimer = null;
+  const cancel = () => {
+    clearTimeout(idleTimer);
+    clearTimeout(wallTimer);
+    idleTimer = null;
+    wallTimer = null;
+  };
+  const fire = value => {
+    if (reason) return;
+    reason = value;
+    cancel();
+    onFire?.(value);
+  };
+  const armIdle = () => {
+    if (reason) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => fire('pi_idle_timeout'), idleTimeoutMs);
+    idleTimer.unref?.();
+  };
+  wallTimer = setTimeout(() => fire('pi_wall_timeout'), maxWallMs);
+  wallTimer.unref?.();
+  armIdle();
+  const feed = (channel, text) => {
+    if (reason || typeof text !== 'string' || !text) return;
+    if (loopGuard.push(channel, text).looped) fire('loop_detected');
+  };
+  const processEvent = event => {
+    const type = event?.type;
+    const recognized = PI_ACTIVITY_TYPES.has(type) ||
+      (typeof type === 'string' && type.startsWith('tool_execution_'));
+    if (!recognized) return;
+    armIdle();
+    if (type === 'message_start') {
+      streamedContent = false;
+      streamedReasoning = false;
+      return;
+    }
+    if (type === 'message_update') {
+      const delta = event.assistantMessageEvent;
+      if (delta?.type === 'text_delta' && typeof delta.delta === 'string') {
+        streamedContent = true;
+        feed('content', delta.delta);
+      } else if (delta?.type === 'thinking_delta' && typeof delta.delta === 'string') {
+        streamedReasoning = true;
+        feed('reasoning', delta.delta);
+      }
+      return;
+    }
+    if (type !== 'message_end') return;
+    const message = event.message ?? event.data?.message;
+    if (message?.role === 'assistant' && Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (part?.type === 'text' && !streamedContent) feed('content', part.text);
+        if ((part?.type === 'thinking' || part?.type === 'reasoning') && !streamedReasoning) {
+          feed('reasoning', part.thinking ?? part.text ?? part.reasoning);
+        }
+      }
+    }
+    streamedContent = false;
+    streamedReasoning = false;
+  };
+  const processLine = line => {
+    if (!line.trim()) return;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return;
+    }
+    processEvent(event);
+  };
+  const processText = text => {
+    let start = 0;
+    for (;;) {
+      const end = text.indexOf('\n', start);
+      if (end < 0) {
+        pending += text.slice(start);
+        return;
+      }
+      const line = pending + text.slice(start, end);
+      pending = '';
+      processLine(line);
+      if (reason) return;
+      start = end + 1;
+    }
+  };
+  return Object.freeze({
+    data(chunk) {
+      if (reason) return;
+      try {
+        processText(typeof chunk === 'string' ? chunk : decoder.write(chunk));
+      } catch {
+        fire('pi_stream_invalid');
+      }
+    },
+    finish() {
+      try {
+        if (!reason) {
+          pending += decoder.end();
+          if (pending) {
+            const trailing = pending;
+            pending = '';
+            processLine(trailing);
+          }
+          if (!reason && loopGuard.finish().looped) fire('loop_detected');
+        }
+      } catch {
+        fire('pi_stream_invalid');
+      } finally {
+        cancel();
+      }
+      return reason;
+    },
   });
 }
 
@@ -728,7 +869,8 @@ export function assertToolsAllowed(toolsAdded) {
 
 // Both snapshot tools and model clients have an isolated network namespace.
 export async function runInReadOnlySandbox({ snapshot, argv, image = REVIEW_IMAGE,
-  env = {}, mounts = [], timeoutMs = 120_000, workdir = '/candidate', input, beforeEffect, signal }) {
+  env = {}, mounts = [], timeoutMs, idleTimeoutMs, maxWallMs,
+  workdir = '/candidate', input, beforeEffect, signal }) {
   if (!isAbsolute(snapshot ?? '') || !Array.isArray(argv) || !argv.length ||
       (input !== undefined && typeof input !== 'string' && !Buffer.isBuffer(input))) {
     throw new ReviewDenied('sandbox_request_invalid');
@@ -746,6 +888,11 @@ export async function runInReadOnlySandbox({ snapshot, argv, image = REVIEW_IMAG
     if (typeof value !== 'string' || /[=]/.test(key)) {
       throw new ReviewDenied('sandbox_env_invalid');
     }
+  }
+  const streamWatchdog = idleTimeoutMs !== undefined || maxWallMs !== undefined;
+  if (timeoutMs !== undefined && !validPiDuration(timeoutMs)) throw new ReviewDenied('sandbox_timeout_invalid');
+  if (streamWatchdog && (!validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs))) {
+    throw new ReviewDenied('sandbox_timeout_invalid');
   }
   if (signal?.aborted) throw signal.reason ?? new ReviewDenied('stage_aborted');
   const security = JSON.parse((await exec('docker', ['info', '--format', '{{json .SecurityOptions}}'], {
@@ -781,17 +928,34 @@ export async function runInReadOnlySandbox({ snapshot, argv, image = REVIEW_IMAG
       for (let poll = 0; poll < 8; poll++) {
         try {
           await exec('docker', ['rm', '-f', name], { timeout: 15_000 });
-          return;
-        } catch { /* контейнера ещё нет — повтор */ }
+          return { finished: true };
+        } catch (failure) {
+          const detail = String(failure?.stderr);
+          if (detail.includes('already in progress')) return { finished: false };
+          if (!detail.includes('No such container')) return { finished: true, failure };
+        }
         await new Promise(resolve => setTimeout(resolve, 300));
       }
+      return { finished: false };
     })();
   };
   await beforeEffect?.();
   if (signal?.aborted) throw signal.reason ?? new ReviewDenied('stage_aborted');
-  signal?.addEventListener?.('abort', onAbort, { once: true });
+  const localAbort = new AbortController();
+  const combinedSignal = signal ? AbortSignal.any([localAbort.signal, signal]) : localAbort.signal;
+  combinedSignal.addEventListener('abort', onAbort, { once: true });
+  let watchdogReason = null;
+  const watchdog = streamWatchdog ? createPiStreamWatchdog({ idleTimeoutMs, maxWallMs,
+    onFire: value => {
+      watchdogReason = value;
+      if (!localAbort.signal.aborted) localAbort.abort(new ReviewDenied(value));
+    },
+  }) : null;
   try {
-    const run = await execWithInput('docker', args, { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 }, input);
+    const execTimeout = streamWatchdog ? 0 : (timeoutMs ?? 120_000);
+    const run = await execWithInput('docker', args,
+      { timeout: execTimeout, maxBuffer: 64 * 1024 * 1024, signal: combinedSignal }, input,
+      watchdog ? chunk => watchdog.data(chunk) : undefined);
     stdout = run.stdout;
     stderr = run.stderr;
   } catch (error) {
@@ -802,15 +966,23 @@ export async function runInReadOnlySandbox({ snapshot, argv, image = REVIEW_IMAG
     stdout = error.stdout ?? '';
     stderr = error.stderr ?? '';
   } finally {
-    signal?.removeEventListener?.('abort', onAbort);
+    try {
+      watchdog?.finish();
+    } catch {
+      watchdogReason ??= 'pi_stream_invalid';
+    }
+    combinedSignal.removeEventListener('abort', onAbort);
     // Сначала дождаться уже начатого удаления обработчиком отмены: повторный
     // rm -f во время активного удаления получил бы «removal ... is already
     // in progress» и отказ вернулся бы до завершения cleanup.
-    await stopping;
+    const earlyCleanup = await stopping;
+    if (earlyCleanup?.failure) {
+      throw new ReviewDenied('sandbox_cleanup_failed', { cause: earlyCleanup.failure });
+    }
     // Параллельный stopRun мог начать удаление этого же контейнера по id
     // раньше rm по имени: «removal already in progress» значит удаление ещё
     // идёт — дожидаемся его завершения, отказ только после реального cleanup.
-    for (let poll = 0; ; poll++) {
+    for (let poll = 0; !earlyCleanup?.finished; poll++) {
       try {
         await exec('docker', ['rm', '-f', name], { timeout: 15_000 });
         break;
@@ -825,6 +997,12 @@ export async function runInReadOnlySandbox({ snapshot, argv, image = REVIEW_IMAG
     }
   }
   if (signal?.aborted) throw signal.reason ?? new ReviewDenied('stage_aborted');
+  if (watchdogReason === 'loop_detected' || watchdogReason === 'pi_stream_invalid') {
+    throw new ReviewDenied(watchdogReason);
+  }
+  if (watchdogReason === 'pi_idle_timeout' || watchdogReason === 'pi_wall_timeout') {
+    return { code: code === 137 ? 137 : null, stdout, stderr, timedOut: true, timeoutReason: watchdogReason };
+  }
   return { code, stdout, stderr, timedOut };
 }
 
@@ -849,7 +1027,7 @@ export function classifySandboxExit(error) {
 // transient ReviewRunnerTimeout. Произвольный null, строка «143» в stderr,
 // SIGKILL (137), отказ запуска и прочие коды — обычный ReviewDenied.
 export function reviewRunnerExitFailure(run) {
-  const reason = `review_runner_exit:${run?.code ?? 'timeout'}`;
+  const reason = run?.timeoutReason ?? `review_runner_exit:${run?.code ?? 'timeout'}`;
   // Код 137 — SIGKILL и нетранзиентен даже при timedOut-флаге: дочерний
   // процесс вышел 137-м, обработав deadline-сигнал, — числовой выход
   // доминирует над host-доказательством.
@@ -1083,8 +1261,12 @@ function subscriptionPiCredential(credential) {
 
 // Legacy Pi/Sol ReviewPort on the hardened snapshot; VS-2 uses the Neon adapter.
 export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
-  prompt = '', image = REVIEW_IMAGE, timeoutMs = 480_000, sandbox = piSandbox, beforeEffect, signal }) {
-  if (!isAbsolute(journal ?? '') || !isAbsolute(piRoot ?? '')) {
+  prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
+  maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
+  sandbox = piSandbox, beforeEffect, signal }) {
+  if (!isAbsolute(journal ?? '') || !isAbsolute(piRoot ?? '') ||
+      (timeoutMs !== undefined && !validPiDuration(timeoutMs)) ||
+      !validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs)) {
     throw new ReviewDenied('review_runner_misconfigured');
   }
   return async (binding, profile) => {
@@ -1236,7 +1418,7 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
         '--session-dir', '/tmp/session', instruction];
 
       const run = await sandbox({ snapshot: source, argv: piArgv, image, env, mounts, allow, timeoutMs,
-        input: authInput, beforeEffect, signal });
+        idleTimeoutMs, maxWallMs, input: authInput, beforeEffect, signal });
       const dirtyExit = run.code !== 0;
       if (dirtyExit) {
         // Сырой вывод — только в приватный журнал (0600), не в причину Board.
@@ -1280,17 +1462,6 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
       await writeFile(join(journal, name), transcript, { flag: 'wx', mode: 0o600 });
 
       const parsed = parseReviewTranscript(transcript);
-      // Observe-метрика зацикливания критика (V2-3): детектор не меняет
-      // вердикт — сработка видна в журнале для калибровки abort-режима.
-      try {
-        const guard = createStreamLoopGuard({ mode: 'observe' });
-        guard.push('content', parsed.finalText ?? '');
-        const loopMetric = guard.finish();
-        if (loopMetric.looped) {
-          console.log(JSON.stringify({ loop_guard: 'l2_critic', task_id: binding.task_id,
-            content: loopMetric.content }));
-        }
-      } catch { /* метрика не влияет на приёмку */ }
       for (const key of ['provider', 'model', 'reasoningLevel']) {
         if (parsed.actual[key] !== critic[key]) {
           throw new ReviewDenied(`review_${key}_mismatch`);
@@ -1455,8 +1626,12 @@ function parseArbiterDecision(text) {
 // арбитр судит по сериализованному спору (trigger + evidence + спека), а не
 // по дереву — дерево и worktree в контейнер не монтируются вообще.
 export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
-  prompt = '', image = REVIEW_IMAGE, timeoutMs = 480_000, sandbox = piSandbox, beforeEffect, signal }) {
-  if (!isAbsolute(piRoot ?? '')) {
+  prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
+  maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
+  sandbox = piSandbox, beforeEffect, signal }) {
+  if (!isAbsolute(piRoot ?? '') ||
+      (timeoutMs !== undefined && !validPiDuration(timeoutMs)) ||
+      !validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs)) {
     throw new ReviewDenied('arbiter_runner_misconfigured');
   }
   return async (req) => {
@@ -1545,9 +1720,12 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
       const snapshot = join(scratch, 'empty');
       await mkdir(snapshot);
       const run = await sandbox({ snapshot, argv: piArgv, image, env, mounts, allow, timeoutMs,
-        input: authInput, beforeEffect, signal });
+        idleTimeoutMs, maxWallMs, input: authInput, beforeEffect, signal });
       if (run.code !== 0) {
         throw new ReviewDenied(`arbiter_runner_exit:${run.code ?? 'timeout'}`);
+      }
+      if (run.timedOut === true) {
+        throw new ReviewDenied(run.timeoutReason ?? 'arbiter_runner_exit:timeout');
       }
       const transcript = run.stdout;
       if (typeof journal === 'string' && isAbsolute(journal)) {

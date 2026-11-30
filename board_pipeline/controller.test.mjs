@@ -1201,13 +1201,13 @@ test('a harm=10 finding goes straight to the owner, never to arbiter acceptance'
   assert.equal((await x.inspect()).state, 'blocked');
 });
 
-test('two identical deterministic failures hold without calling the arbiter', async t => {
+test('two identical deterministic tamper failures hold without calling the arbiter', async t => {
   const x = await lab(t);
   let arbitrations = 0;
   x.cfg.workerSelector = workerSelector({ arbitrate: async () => { arbitrations++; } });
   await x.tick();
-  const l1 = { outcome: 'rework', reason: 'local_checks_failed',
-    feedback: { reason: 'local_checks_failed', evidence: [
+  const l1 = { outcome: 'rework', reason: 'tamper_gate_failed',
+    feedback: { reason: 'tamper_gate_failed', evidence: [
       { file: 'checks-a.log', exit: 1, sha256: 'a'.repeat(64) }] } };
   scriptedVerify(x, { [BAD1]: l1, [BAD2]: l1 });
   x.submit(BAD1);
@@ -1850,7 +1850,7 @@ test('a stuck worker is stopped and the card blocked once the working wall-clock
   assert.equal((await x.tick()).phase, 'working');
   assert.equal((await x.tick()).phase, 'working', 'свежая попытка в бюджете');
   const record = await x.cfg.state.load();
-  assert.ok(Number.isFinite(record.workingSince), 'часы фазы working зафиксированы в записи');
+  assert.ok(Number.isFinite(record.roundWorkingSince), 'round wall clock is durable');
   t.mock.timers.tick(4_000);
   assert.equal((await x.tick()).phase, 'working', 'бюджет ещё не исчерпан');
   assert.equal(stopped.length, 0);
@@ -1862,29 +1862,29 @@ test('a stuck worker is stopped and the card blocked once the working wall-clock
   assert.equal((await x.inspect()).state, 'blocked');
 });
 
-test('the working timeout default is ninety minutes and a submitted turn is never killed', async t => {
+test('the idle timeout default is twenty minutes and a submitted turn is never killed', async t => {
   const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  x.cfg.now = () => clock;
   await x.tick();
   assert.equal((await x.tick()).phase, 'working');
-  // Бюджет по умолчанию — 90 минут: часы записи отматываются детерминированно,
-  // без гонки с тридцатисекундной арендой фикстуры.
-  const record = await x.cfg.state.load();
-  await x.cfg.state.save({ ...record, workingSince: Date.now() - 89 * 60 * 1000 });
-  assert.equal((await x.tick()).phase, 'working', '89 минут без хода — ещё в бюджете');
-  // Сдавшийся вовремя воркер не наказывается таймаутом ожидания: ход обрабатывается.
+  clock += 20 * 60_000 - 1;
+  assert.equal((await x.tick()).phase, 'working', 'just before the idle boundary remains active');
   x.submit('c');
-  assert.equal((await x.tick()).phase, 'done');
+  clock += 10_000;
+  assert.equal((await x.tick()).phase, 'done', 'a real submitted handoff takes precedence over timeout');
 });
 
-test('the working timeout fires past the default ninety minutes for a silent worker', async t => {
+test('the idle timeout fires at the default twenty minutes for a silent worker', async t => {
   const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  x.cfg.now = () => clock;
   await x.tick();
   assert.equal((await x.tick()).phase, 'working');
-  const record = await x.cfg.state.load();
-  await x.cfg.state.save({ ...record, workingSince: Date.now() - 91 * 60 * 1000 });
+  clock += 20 * 60_000;
   const out = await x.tick();
   assert.equal(out.phase, 'hold');
-  assert.equal(out.reason, 'worker_working_timeout');
+  assert.equal(out.reason, 'worker_idle_timeout');
   assert.equal((await x.inspect()).state, 'blocked');
 });
 
@@ -1914,7 +1914,7 @@ test('the working clock survives a restart instead of resetting on adopt', async
   x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot' });
   assert.equal((await x.tick()).phase, 'working');
   const resumed = await x.cfg.state.load();
-  assert.equal(resumed.workingSince, first.workingSince, 'wall-clock монотонен через рестарт');
+  assert.equal(resumed.roundWorkingSince, first.roundWorkingSince, 'wall-clock монотонен через рестарт');
   t.mock.timers.tick(5_000);
   const out = await x.tick();
   assert.equal(out.reason, 'worker_working_timeout');
@@ -1922,7 +1922,7 @@ test('the working clock survives a restart instead of resetting on adopt', async
 
 test('an invalid workingTimeoutMs is rejected before any effect', async t => {
   const x = await lab(t);
-  for (const bad of [0, -1, NaN, Infinity]) {
+  for (const bad of [0, -1, NaN, Infinity, 1.5]) {
     x.cfg.workingTimeoutMs = bad;
     await assert.rejects(() => x.tick(), /enrolled route/);
     assert.equal(x.effects.spawn, 0);
@@ -2567,4 +2567,311 @@ test('transient recovery never legacy-resumes an unknown raw exit 137', async t 
   const out = await x.tick();
   assert.notEqual(out.phase, 'working');
   assert.equal(x.resumes.length, 0);
+});
+
+test('worker supervision keeps a 100 minute round alive across changing tail tree and turn evidence', async t => {
+  const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  x.cfg.now = () => clock;
+  await x.tick();
+  const first = await x.cfg.state.load();
+  assert.ok(Number.isSafeInteger(first.roundWorkingSince), 'round wall anchor is durable');
+  assert.equal(first.roundToken, `spawn:${first.attemptId}`);
+  assert.equal(first.lastWorkerProgressAt, first.roundWorkingSince);
+  let tree = 'tree-0';
+  let tail = 'tail-0';
+  let turn = 0;
+  x.cfg.readWorktreeProgress = async () => ({ tree });
+  x.cfg.submissions.read = async () => ({ state: 'working', progress: { tail, turn } });
+  assert.equal((await x.tick()).phase, 'working', 'first sample is a baseline only');
+  for (let step = 1; step <= 7; step++) {
+    clock += 15 * 60_000;
+    if (step % 3 === 1) tree = `tree-${step}`;
+    if (step % 3 === 2) tail = `tail-${step}`;
+    if (step % 3 === 0) turn = step;
+    assert.equal((await x.tick()).phase, 'working', `fresh evidence at minute ${step * 15}`);
+  }
+  const record = await x.cfg.state.load();
+  assert.equal(record.roundWorkingSince, first.roundWorkingSince, 'progress never resets round wall');
+  assert.equal(clock - record.roundWorkingSince, 105 * 60_000);
+  assert.equal(record.progressTurn, 6);
+});
+
+test('worker supervision idle edge uses the old anchor for unchanged or absent samples', async t => {
+  for (const mode of ['same-tail', 'absent']) {
+    const x = await lab(t);
+    let clock = 1_800_000_000_000;
+    x.cfg.now = () => clock;
+    await x.tick();
+    x.cfg.readWorktreeProgress = async () => null;
+    x.cfg.submissions.read = async () => mode === 'same-tail'
+      ? { state: 'working', progress: { tail: 'unchanged' } }
+      : undefined;
+    assert.equal((await x.tick()).phase, 'working');
+    clock += 20 * 60_000 - 1;
+    assert.equal((await x.tick()).phase, 'working', 'just before the idle boundary');
+    clock += 1;
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold', mode);
+    assert.equal(out.reason, 'worker_idle_timeout', mode);
+  }
+});
+
+test('worker supervision wall timeout wins even while worktree progress remains active', async t => {
+  const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  x.cfg.now = () => clock;
+  x.cfg.workerIdleTimeoutMs = 10 * 60_000;
+  x.cfg.workerMaxRoundWallMs = 60 * 60_000;
+  await x.tick();
+  let generation = 0;
+  x.cfg.readWorktreeProgress = async () => ({ tree: `tree-${++generation}` });
+  x.cfg.submissions.read = async () => undefined;
+  for (let minute = 5; minute < 60; minute += 5) {
+    clock = (await x.cfg.state.load()).roundWorkingSince + minute * 60_000;
+    assert.equal((await x.tick()).phase, 'working', `active at minute ${minute}`);
+  }
+  clock = (await x.cfg.state.load()).roundWorkingSince + 60 * 60_000;
+  const out = await x.tick();
+  assert.equal(out.phase, 'hold');
+  assert.equal(out.reason, 'worker_working_timeout');
+});
+
+test('worker supervision never preempts a submitted handoff and stores round spend once', async t => {
+  const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  x.cfg.now = () => clock;
+  x.cfg.workerIdleTimeoutMs = 1_000;
+  x.cfg.workerMaxRoundWallMs = 2_000;
+  await x.tick();
+  clock += 5_000;
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'done');
+  const record = await x.cfg.state.load();
+  assert.equal(record.roundWorkerElapsedMs, 5_000);
+});
+
+test('three consecutive identical l1 signatures stop without selector arbitration while two are allowed', async t => {
+  for (const useSelector of [false, true]) {
+    const x = await lab(t);
+    let arbitrations = 0;
+    if (useSelector) x.cfg.workerSelector = workerSelector({ arbitrate: async () => { arbitrations++; } });
+    await x.tick();
+    const l1 = { outcome: 'rework', reason: 'local_checks_failed',
+      feedback: { reason: 'local_checks_failed', evidence: [
+        { file: 'checks.log', exit: 1, sha256: 'a'.repeat(64) }] } };
+    scriptedVerify(x, { [BAD1]: l1, [BAD2]: l1, [BAD3]: l1 });
+    x.submit(BAD1);
+    assert.equal((await x.tick()).phase, 'working');
+    x.submit(BAD2);
+    assert.equal((await x.tick()).phase, 'working', 'two identical l1 rounds remain a rework conversation');
+    x.submit(BAD3);
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold');
+    assert.equal(out.reason, 'l1_rework_loop_detected');
+    assert.equal(arbitrations, 0);
+    assert.equal(x.effects.feedback.length, 2);
+  }
+});
+
+test('three consecutive l1 rounds with different signatures but the same real tree stop as a loop', async t => {
+  const x = await lab(t);
+  x.cfg.workerSelector = workerSelector({ arbitrate: async () => ({ decision: 'directed_rework', directive: 'unreachable' }) });
+  await x.tick();
+  const tree = 'd'.repeat(40);
+  const make = marker => ({ outcome: 'rework', reason: 'local_checks_failed', tree_sha: tree,
+    feedback: { reason: 'local_checks_failed', evidence: [
+      { file: 'checks.log', exit: 1, sha256: marker.repeat(64) }] } });
+  scriptedVerify(x, { [BAD1]: make('1'), [BAD2]: make('2'), [BAD3]: make('3') });
+  x.submit(BAD1);
+  assert.equal((await x.tick()).phase, 'working');
+  x.submit(BAD2);
+  assert.equal((await x.tick()).phase, 'working');
+  x.submit(BAD3);
+  const out = await x.tick();
+  assert.equal(out.phase, 'hold');
+  assert.equal(out.reason, 'l1_rework_loop_detected');
+});
+
+test('three consecutive l1 evidence requires an unbroken streak and never trusts a null tree', async t => {
+  const x = await lab(t);
+  await x.tick();
+  const treeA = 'a'.repeat(40);
+  const treeB = 'b'.repeat(40);
+  const make = (tree_sha, marker = '9') => ({ outcome: 'rework', reason: 'local_checks_failed', tree_sha,
+    feedback: { reason: 'local_checks_failed', evidence: [
+      { file: 'checks.log', exit: 1, sha256: marker.repeat(64) }] } });
+  const bad4 = 'b' + '4'.repeat(39);
+  scriptedVerify(x, { [BAD1]: make(treeA, 'a'), [BAD2]: make(treeB, 'b'), [BAD3]: make(treeB, 'c'), [bad4]: make(treeB, 'd') });
+  x.submit(BAD1);
+  assert.equal((await x.tick()).phase, 'working');
+  x.submit(BAD2);
+  assert.equal((await x.tick()).phase, 'working');
+  x.submit(BAD3);
+  assert.equal((await x.tick()).phase, 'working', 'changed middle tree resets the streak');
+  x.submit(bad4);
+  assert.equal((await x.tick()).phase, 'hold');
+
+  const nullable = await lab(t);
+  await nullable.tick();
+  scriptedVerify(nullable, { [BAD1]: make(null, '1'), [BAD2]: make(null, '2'), [BAD3]: make(null, '3') });
+  nullable.submit(BAD1);
+  assert.equal((await nullable.tick()).phase, 'working');
+  nullable.submit(BAD2);
+  assert.equal((await nullable.tick()).phase, 'working');
+  nullable.submit(BAD3);
+  assert.equal((await nullable.tick()).phase, 'working', 'null tree_sha is not loop evidence');
+});
+
+test('worker supervision resets the full round wall after L1 or L2 feedback even when verify outlasts it', async t => {
+  for (const reason of ['local_checks_failed', 'review_verdict:REVIEW_BLOCKED']) {
+    const x = await lab(t);
+    let clock = 1_800_000_000_000;
+    x.cfg.now = () => clock;
+    x.cfg.workerIdleTimeoutMs = 120 * 60_000;
+    x.cfg.workerMaxRoundWallMs = 60 * 60_000;
+    const verify = x.cfg.verify;
+    x.cfg.verify = async (...args) => {
+      if (args[1].candidate_sha.startsWith('b')) {
+        const checking = await x.cfg.state.load();
+        assert.equal(checking.roundWorkerElapsedMs, 50 * 60_000,
+          `${reason} spend is frozen before verify consumes additional time`);
+        clock += 80 * 60_000;
+        return { outcome: 'rework', reason,
+          feedback: reason === 'local_checks_failed'
+            ? { reason, evidence: [{ file: 'checks.log', exit: 1, sha256: 'f'.repeat(64) }] }
+            : { reason, findings: [{ file: 'a.js', expected: 'spec', actual: 'other' }] } };
+      }
+      return verify(...args);
+    };
+    await x.tick();
+    clock += 50 * 60_000;
+    x.submit('b');
+    assert.equal((await x.tick()).phase, 'working', `${reason} feedback starts the next round`);
+    const second = await x.cfg.state.load();
+    assert.equal(second.roundWorkingSince, clock, 'new round wall starts at confirmed feedback');
+    assert.equal(second.roundWorkerElapsedMs, null, 'a new round clears the prior frozen spend');
+    clock += 60 * 60_000 - 1;
+    assert.equal((await x.tick()).phase, 'working', 'next round still has its full wall budget');
+    clock += 1;
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold');
+    assert.equal(out.reason, 'worker_working_timeout');
+  }
+});
+
+
+test('worker supervision stale turn envelopes still hit idle without scanning git for fresh handoffs', async t => {
+  const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  let gitReads = 0;
+  x.cfg.now = () => clock;
+  await x.tick();
+  x.cfg.readWorktreeProgress = async () => (gitReads++, null);
+  x.cfg.submissions.read = async () => ({ turnSeq: 0, state: 'working', progress: {} });
+  assert.equal((await x.tick()).phase, 'working');
+  clock += 20 * 60_000;
+  const out = await x.tick();
+  assert.equal(out.phase, 'hold');
+  assert.equal(out.reason, 'worker_idle_timeout');
+  assert.ok(gitReads >= 1, 'stale working envelopes are sampled');
+
+  const submitted = await lab(t);
+  clock = 1_800_000_000_000;
+  submitted.cfg.now = () => clock;
+  submitted.cfg.workerIdleTimeoutMs = 1_000;
+  submitted.cfg.workerMaxRoundWallMs = 2_000;
+  await submitted.tick();
+  submitted.cfg.readWorktreeProgress = async () => (gitReads++, null);
+  clock += 5_000;
+  const readsBeforeSubmission = gitReads;
+  submitted.submit('c');
+  assert.equal((await submitted.tick()).phase, 'done', 'fresh terminal submission bypasses working sampling');
+  assert.equal(gitReads, readsBeforeSubmission, 'no git scan runs for a real submission');
+});
+
+test('worker supervision fresh recovery evidence is not stolen by an expired working budget', async t => {
+  const x = await transientRecoveryLab(t);
+  x.cfg.workerIdleTimeoutMs = 100;
+  x.cfg.workerMaxRoundWallMs = 100;
+  x.cfg.readWorktreeProgress = async () => null;
+  await x.tick();
+  x.setNow(5_000);
+  const out = await x.tick();
+  assert.equal(out.phase, 'cooldown_wait', 'fresh terminal recovery evidence reaches transient recovery');
+  const record = await x.cfg.state.load();
+  assert.equal(record.transientRecoveries, 1);
+});
+
+test('worker supervision first tail at the idle boundary is progress once, then silence expires', async t => {
+  const x = await lab(t);
+  let clock = 1_800_000_000_000;
+  x.cfg.now = () => clock;
+  await x.tick();
+  let progress;
+  x.cfg.readWorktreeProgress = async () => null;
+  x.cfg.submissions.read = async () => ({ state: 'working', progress });
+  clock += 20 * 60_000;
+  progress = { tail: 'first output' };
+  assert.equal((await x.tick()).phase, 'working', 'first nonempty tail is genuine progress once');
+  let record = await x.cfg.state.load();
+  assert.equal(record.lastWorkerProgressAt, clock);
+  const durableTail = record.progressTail;
+  assert.equal(typeof durableTail, 'string');
+  progress = undefined;
+  clock += 20 * 60_000 - 1;
+  assert.equal((await x.tick()).phase, 'working', 'missing tail leaves prior evidence untouched');
+  clock += 1;
+  const out = await x.tick();
+  assert.equal(out.phase, 'hold');
+  assert.equal(out.reason, 'worker_idle_timeout');
+  record = await x.cfg.state.load();
+  assert.equal(record.progressTail, durableTail, 'missing tail never erases or refreshes the durable sample');
+});
+
+test('worker supervision migration refreshes idle at adoption and normalizes legacy cooldown spend', async t => {
+  for (const reworked of [false, true]) {
+    const x = await lab(t);
+    let clock = 1_800_000_000_000;
+    x.cfg.now = () => clock;
+    await x.tick();
+    const legacy = await x.cfg.state.load();
+    delete legacy.roundToken;
+    delete legacy.roundWorkingSince;
+    delete legacy.lastWorkerProgressAt;
+    delete legacy.progressTail;
+    delete legacy.progressTree;
+    delete legacy.progressTurn;
+    legacy.workingSince = clock - 30 * 60_000;
+    legacy.cooldownElapsedMs = 7_000;
+    if (reworked) legacy.roundsHistory = [{ gate: 'l1' }];
+    await x.cfg.state.save(legacy);
+    assert.equal((await x.tick()).phase, 'working', 'legacy adoption does not die from missing old idle evidence');
+    const migrated = await x.cfg.state.load();
+    assert.equal(migrated.lastWorkerProgressAt, clock);
+    assert.equal(migrated.cooldownElapsedMs, reworked ? 0 : 7_000);
+    assert.equal(migrated.roundWorkingSince, reworked ? clock : legacy.workingSince);
+  }
+});
+
+test('worker supervision cooldown resume excludes exactly the persisted waiting span from round wall', async t => {
+  const x = await transientRecoveryLab(t);
+  x.cfg.workerIdleTimeoutMs = 500_000;
+  x.cfg.workerMaxRoundWallMs = 40_000;
+  await x.tick();
+  assert.equal((await x.tick()).phase, 'cooldown_wait');
+  x.setNow(31_000);
+  assert.equal((await x.tick()).phase, 'working');
+  let record = await x.cfg.state.load();
+  assert.equal(record.cooldownElapsedMs, 30_000);
+  assert.equal(record.lastWorkerProgressAt, 31_000, 'confirmed named resume refreshes idle');
+  x.setObservation(null);
+  x.setNow(41_000);
+  assert.equal((await x.tick()).phase, 'working', 'exact cooldown wait is excluded from wall');
+  x.setNow(71_000);
+  const out = await x.tick();
+  assert.equal(out.phase, 'hold');
+  assert.equal(out.reason, 'worker_working_timeout');
+  record = await x.cfg.state.load();
+  assert.equal(record.roundWorkingSince, 1_000, 'resume did not reset round wall');
 });

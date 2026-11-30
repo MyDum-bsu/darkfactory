@@ -63,6 +63,46 @@ export { adaptiveLocalPlanCore, ancestorOrNull, baseWorkerFromPolicy, candidateP
   recordPostReviewMemory, resetQueueWorktree, shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
 
 const exec = promisify(execFile);
+
+// Independent worker-liveness evidence from the writable checkout itself.
+// The digest contains git HEAD/status and stable metadata of dirty paths only;
+// worker file bytes, raw tails, and pathological blocking file reads never enter WAL.
+export async function workerWorktreeProgress(tree, rawGit) {
+  if (typeof tree !== 'string' || !isAbsolute(tree) || typeof rawGit !== 'function') return null;
+  try {
+    const status = String(await rawGit('--no-optional-locks', 'status',
+      '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all'));
+    const entries = status.split('\0').filter(Boolean);
+    const headLine = entries.find(entry => entry.startsWith('# branch.oid '));
+    const head = headLine?.slice('# branch.oid '.length);
+    if (!/^[a-f0-9]{40}$/.test(head ?? '')) return null;
+    const digest = createHash('sha256');
+    digest.update(status);
+    for (const entry of entries) {
+      let path;
+      if (entry.startsWith('1 ')) path = entry.split(' ').slice(8).join(' ');
+      else if (entry.startsWith('u ')) path = entry.split(' ').slice(10).join(' ');
+      else if (entry.startsWith('? ')) path = entry.slice(2);
+      else continue;
+      if (!path) continue;
+      digest.update('\0path\0');
+      digest.update(path);
+      digest.update('\0meta\0');
+      try {
+        const stat = await lstat(join(tree, path), { bigint: true });
+        digest.update(['present', stat.mode.toString(16), stat.size.toString(),
+          stat.mtimeNs.toString(), stat.ctimeNs.toString()].join(','));
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return null;
+        digest.update('deleted');
+      }
+    }
+    return { tree: digest.digest('hex') };
+  } catch {
+    return null;
+  }
+}
+
 const inside = (root, p) => {
   const rel = relative(root, p);
   return !rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'));
@@ -718,6 +758,7 @@ async function execute() {
     telemetry.observe(attempt);
     const observed = await observedTurn(attempt.bb_thread_id, after, attempt);
     if (!observed) return;
+    if (observed.state === 'working') return observed;
     if (observed.tail) lastWorkerOutput = { id: attempt.attempt_id, tail: observed.tail };
     // The controller's attempt view may omit the rework history kept in the slot record.
     const saved = workerRuntimeKind === 'hc' ? await state.load() : null;
@@ -801,18 +842,14 @@ async function execute() {
       rules: [reviewRules, ownerTaste].filter(Boolean).join('\n\n'),
     });
     const agy = isAgyReview(attemptCritic);
-    // Уже прошедшая writer-фаза учитывается в её бюджете по фактическому
-    // времени: неизменный writerStartedAt, записанный контроллером при входе
-    // писателя в working. Выводить старт из record.until минус аренда нельзя:
-    // until движется вперёд каждым успешным продлением аренды и занижал бы
-    // расход бюджета. Якорь неизмерим (старая запись) — бюджет writer честно
-    // не применяется (аренда всё равно ограничивает попытку через lease-опрос).
+    // The writer budget uses roundWorkerElapsedMs, frozen by the controller
+    // when the handoff enters checking. Legacy records without that proof do
+    // not apply a writer budget; the lease poll still bounds the attempt.
     let phaseSpent;
     if (foreman?.phaseBudgets?.writer !== undefined) {
       const saved = await state.load();
-      const writerStartedAt = Number.isFinite(saved?.writerStartedAt) ? saved.writerStartedAt : NaN;
-      if (Number.isFinite(writerStartedAt)) {
-        phaseSpent = { writer: Math.max(0, Date.now() - writerStartedAt) };
+      if (Number.isFinite(saved?.roundWorkerElapsedMs)) {
+        phaseSpent = { writer: saved.roundWorkerElapsedMs };
       }
     }
     let attemptSignals = null;
@@ -1207,6 +1244,8 @@ async function execute() {
     return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
     release: releasePort, recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
+    workerIdleTimeoutMs: p.workerIdleTimeoutMs, workerMaxRoundWallMs: p.workerMaxRoundWallMs,
+    readWorktreeProgress: () => workerWorktreeProgress(tree, rawGit),
     workerSelector: { ...workerSelector, critic: reviewSetup.critic, arbiter: reviewSetup.arbiter,
       baseWorker: baseWorkerFromPolicy(p),
       ...(ab ? { selectWorker: () => [{ provider: p.bb.provider, model: p.bb.model }] } : {}), arbitrate,

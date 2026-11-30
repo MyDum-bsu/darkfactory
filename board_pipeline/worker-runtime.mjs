@@ -8,6 +8,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const execFileAsync = promisify(execFile);
 const TAIL_LIMIT = 8192;
+
+export function workerProgress({ tail, turn } = {}) {
+  return {
+    ...(typeof tail === 'string' && tail
+      ? { tail: createHash('sha256').update(tail.slice(-TAIL_LIMIT)).digest('hex') } : {}),
+    ...(Number.isSafeInteger(turn) && turn >= 0 ? { turn } : {}),
+  };
+}
 const MAX_TERMINAL_SUBPROC_SESSIONS = 32;
 // Короткое подтверждение фактического выхода процесса после сигнала: SIGTERM
 // даёт писателю шанс завершиться штатно, SIGKILL — uncatchable, его ожидание
