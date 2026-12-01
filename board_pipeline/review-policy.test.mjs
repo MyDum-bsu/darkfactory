@@ -167,6 +167,71 @@ test('severity gating: P0/P1 блокируют; смешанный P1+nit бл�
   assert.equal(p0.severity_gated, undefined);
 });
 
+test('risk scores: only the eight low-product pairs can demote an ordinary P1', () => {
+  const lowPairs = new Set(['1:1', '1:2', '1:3', '1:4', '2:1', '2:2', '3:1', '4:1']);
+  for (let freq = 1; freq <= 10; freq++) for (let harm = 1; harm <= 10; harm++) {
+    const ordinary = f('P1', { freq, harm });
+    const low = lowPairs.has(`${freq}:${harm}`);
+    const { blocking, nonBlocking } = partitionFindingsBySeverity([ordinary]);
+    assert.equal(nonBlocking.length, Number(low), `${freq}:${harm}`);
+    assert.equal(blocking.length, Number(!low));
+    for (const protectedFinding of [f('P0', { freq, harm }),
+      f('P1', { freq, harm, hard_taste: true }), f('P1', { freq, harm, dod_violation: true })]) {
+      assert.equal(partitionFindingsBySeverity([protectedFinding]).blocking.length, 1);
+    }
+  }
+});
+
+test('risk scores: critical impacts override low labels in the actual verdict', async () => {
+  for (const impact of ['money', 'data', 'duplicate', 'secret', 'gate-bypass']) {
+    const original = Object.freeze(f('nit', { freq: 1, harm: 1, impact }));
+    for (const status of ['PASS', 'REWORK', 'ESCALATE']) {
+      const result = await applySeverityGating({ status, findings: [original] });
+      assert.equal(result.status, status === 'PASS' ? 'REWORK' : status);
+      assert.deepEqual(result.findings, [{ ...original, severity: 'P0', harm: 10 }]);
+      assert.equal(result.sidecar_findings, undefined);
+    }
+  }
+  const hard = f('nit', { freq: 1, harm: 1, hard_taste: true });
+  const gated = await applySeverityGating({ status: 'PASS', findings: [hard] });
+  assert.equal(gated.status, 'REWORK');
+  assert.equal(gated.findings[0].severity, 'P1');
+});
+
+test('risk scores: partial ratings retain severity; malformed ratings cannot clear a verdict', async () => {
+  for (const fields of [{}, { freq: 1 }, { harm: 1 }]) {
+    assert.equal((await applySeverityGating({ status: 'PASS', findings: [f('P1', fields)] })).status, 'REWORK');
+  }
+  for (const key of ['freq', 'harm', 'frequency']) for (const bad of [0, 11, '1', 1.5, null, undefined, NaN]) {
+    await assert.rejects(applySeverityGating({ status: 'PASS', findings: [f('nit', { [key]: bad })] }),
+      { code: 'review_finding_risk_invalid' });
+  }
+  for (const fields of [{ freq: 1, frequency: 2 }, { hard_taste: 'true' }, { impact: 'unknown' }]) {
+    await assert.rejects(applySeverityGating({ status: 'PASS', findings: [f('nit', fields)] }),
+      { code: 'review_finding_risk_invalid' });
+  }
+});
+
+test('risk scores: low findings are sidecar-only and cannot trigger a stalled review', async t => {
+  const journal = await mkdtemp(join(tmpdir(), 'df-risk-sidecar-'));
+  t.after(() => rm(journal, { recursive: true, force: true }));
+  const low = f('P1', { frequency: 2, harm: 2 });
+  for (const status of ['PASS', 'REWORK', 'ESCALATE']) {
+    const opts = { journal, taskId: status, candidateSha: SHA, round: 1 };
+    const out = await applySeverityGating({ status, findings: [low] }, opts);
+    assert.equal(out.status, 'PASS');
+    assert.deepEqual(out.findings, []);
+    assert.equal(out.sidecar_findings.length, 1);
+    assert.deepEqual(await applySeverityGating(out, opts), out);
+    const lines = (await readFile(join(journal, `review-sidecar-${status}-${SHA}.jsonl`), 'utf8')).trim().split('\n');
+    assert.equal(lines.length, 1);
+    assert.deepEqual(JSON.parse(lines[0]).findings, out.sidecar_findings);
+  }
+  assert.equal(findingSignatureSha([low]), findingSignatureSha([]));
+  const record = { gate: 'l2', findings: [low] };
+  assert.equal(detectStalledReview({ roundsHistory: [record, record] }).stalled, false);
+});
+
 test('diff-scoped round 2+ instruction', () => {
   const binding = { task_id: '3', candidate_sha: SHA, subject_digest: 'c'.repeat(64) };
   const r1 = buildReviewInstruction({ binding, diffLine: 'diff mounted', subjectLine: 'subj',
