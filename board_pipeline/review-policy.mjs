@@ -108,6 +108,7 @@ import { parseDocument } from 'yaml';
 
 const SEVERITIES = new Set(['P0', 'P1', 'P2', 'nit']);
 const BLOCKING_SEVERITIES = new Set(['P0', 'P1']);
+const CRITICAL_IMPACTS = new Set(['money', 'data', 'duplicate', 'secret', 'gate-bypass']);
 const SHA_HEX = /^[a-f0-9]{64}$/;
 
 // Неизвестная или отсутствующая severity — fail-closed 'P1' (блокирует):
@@ -116,10 +117,39 @@ export function normalizeSeverity(value) {
   return SEVERITIES.has(value) ? value : 'P1';
 }
 
-export function partitionFindingsBySeverity(findings) {
+function validRisk(f) {
+  return ['freq', 'frequency', 'harm'].every(key => !Object.hasOwn(f, key) ||
+    (Number.isInteger(f[key]) && f[key] >= 1 && f[key] <= 10)) &&
+    (f.freq === undefined || f.frequency === undefined || f.freq === f.frequency) &&
+    (!Object.hasOwn(f, 'impact') || f.impact === 'other' || CRITICAL_IMPACTS.has(f.impact)) &&
+    (!Object.hasOwn(f, 'hard_taste') || typeof f.hard_taste === 'boolean');
+}
+
+function scoredFinding(f, strict) {
+  const record = f !== null && typeof f === 'object' && !Array.isArray(f);
+  const valid = record && validRisk(f);
+  if (!valid && strict) {
+    throw Object.assign(new Error('review_finding_risk_invalid'), { code: 'review_finding_risk_invalid' });
+  }
+  if (!record) return f;
+  if (CRITICAL_IMPACTS.has(f.impact)) return { ...f, severity: 'P0', harm: 10 };
+  if (f.severity === 'P0') return f;
+  // Old journal entries can predate validation. Never demote malformed evidence on replay.
+  if (!valid || f.hard_taste || f.dod_violation === true || f.violates_dod === true || f.harm === 10) {
+    return f.severity === 'P1' ? f : { ...f, severity: 'P1' };
+  }
+  const freq = f.freq ?? f.frequency;
+  if (freq !== undefined && f.harm !== undefined && freq * f.harm < 5 && normalizeSeverity(f.severity) === 'P1') {
+    return { ...f, severity: 'P2' };
+  }
+  return f;
+}
+
+export function partitionFindingsBySeverity(findings, { strict = false } = {}) {
   const blocking = [];
   const nonBlocking = [];
-  for (const finding of Array.isArray(findings) ? findings : []) {
+  for (const raw of Array.isArray(findings) ? findings : []) {
+    const finding = scoredFinding(raw, strict);
     (BLOCKING_SEVERITIES.has(normalizeSeverity(finding?.severity)) ? blocking : nonBlocking).push(finding);
   }
   return { blocking, nonBlocking };
@@ -136,14 +166,14 @@ export const deferReviewSidecar = read => panelSidecar.run(true, read);
 
 export async function applySeverityGating(verdict, { journal, taskId, candidateSha, round } = {}) {
   if (verdict === null || typeof verdict !== 'object') throw new Error('severity_gating_verdict_invalid');
-  const { blocking, nonBlocking } = partitionFindingsBySeverity(verdict.findings);
+  const { blocking, nonBlocking } = partitionFindingsBySeverity(verdict.findings, { strict: true });
   if (nonBlocking.length && !panelSidecar.getStore() && typeof journal === 'string' && journal) {
     const file = join(journal, `review-sidecar-${taskId}-${candidateSha}.jsonl`);
     const line = JSON.stringify({ task_id: taskId, candidate_sha: candidateSha,
       round: round ?? null, findings: nonBlocking });
     await appendFile(file, `${line}\n`, { mode: 0o600 });
   }
-  const base = { ...verdict };
+  const base = { ...verdict, ...(Array.isArray(verdict.findings) && { findings: blocking }) };
   if (nonBlocking.length) base.sidecar_findings = nonBlocking;
   // Блокирующая находка не отменяется верхнеуровневым PASS: противоречивый
   // вердикт программно переводится в REWORK до приёмки — REVIEW_OK с P0/P1
@@ -161,18 +191,20 @@ export async function applySeverityGating(verdict, { journal, taskId, candidateS
     return { ...base, status: 'PASS', verdict: 'REVIEW_OK', findings: [],
       sidecar_findings: nonBlocking, severity_gated: true, excerpt: undefined };
   }
-  if (verdict.status === 'REWORK' && nonBlocking.length) {
-    return { ...base, findings: blocking, severity_gated: true };
-  }
+  if (nonBlocking.length) base.severity_gated = true;
   return base;
 }
 
 export const SEVERITY_RUBRIC = [
   'Grade every finding with "severity": "P0" (data loss, gate bypass, forged evidence),',
   '"P1" (spec contract violation, broken test, bug inside this card\'s scope),',
-  '"P2" (real defect outside this card\'s scope — recorded, never blocking) or',
+  '"P2" (non-blocking defect: outside scope or low scored impact) or',
   '"nit" (style or soft taste preference — recorded, never blocking). A finding without "severity"',
   'is treated as P1. Only P0/P1 findings may justify REVIEW_BLOCKED.',
+  'Optional freq and harm are integers from 1 through 10. Set impact to money, data, duplicate,',
+  'secret or gate-bypass for a finding with that consequence; any such impact forces harm=10 and P0.',
+  'Set hard_taste=true for an evidenced in-scope Hard Taste violation (at least P1). Otherwise',
+  'freq * harm < 5 routes a finding to the sidecar unless it is P0 or violates DoD.',
 ].join('\n');
 
 // Shared by the Pi and Neon review paths before model-specific formatting.
@@ -221,7 +253,7 @@ export function buildReviewInstruction({ binding, card = binding, diffLine, subj
   const block = reviewOwnerBlock(card, prompt);
   if (block && !prompt?.includes(block)) prompt = [prompt, block].filter(Boolean).join('\n\n');
   const verdictFormat = [
-    'Return exactly one JSON verdict. Use PASS, REWORK or ESCALATE for verdict; list findings with file, line, input, expected, actual, freq, harm and severity.',
+    'Return exactly one JSON verdict. Use PASS, REWORK or ESCALATE for verdict; list findings with file, line, input, expected, actual and severity; include risk fields as specified in the rubric.',
     ...(binding.subject_digest != null ? ['Copy subject_digest verbatim as a top-level string, not inside checked_invariants.'] : []),
     '```json',
     JSON.stringify({ verdict: 'PASS', summary: '...', findings: [], checked_invariants: ['...'],
@@ -277,9 +309,8 @@ export function buildReviewInstruction({ binding, card = binding, diffLine, subj
 // канонические ключи [file, line ?? null, expected, actual, severity]
 // отсортированы; P2/nit в сигнатуру не входят.
 export function findingSignatureSha(findings) {
-  const keys = (Array.isArray(findings) ? findings : [])
-    .filter(f => f !== null && typeof f === 'object' && !Array.isArray(f) &&
-      BLOCKING_SEVERITIES.has(normalizeSeverity(f.severity)))
+  const keys = partitionFindingsBySeverity(findings).blocking
+    .filter(f => f !== null && typeof f === 'object' && !Array.isArray(f))
     .map(f => [f.file ?? null, f.line ?? null, f.expected ?? null, f.actual ?? null,
       normalizeSeverity(f.severity)])
     .map(entry => JSON.stringify(entry))
@@ -295,8 +326,8 @@ export function detectStalledReview({ roundsHistory = [], maxRounds = 4 } = {}) 
   const latest = l2Rounds.at(-1);
   if (!latest) return { stalled: false, trigger: null, round: 0, signatureSha: null };
   const signatureSha = findingSignatureSha(latest.findings);
-  const hasBlocking = Array.isArray(latest.findings) && latest.findings.some(
-    f => f !== null && typeof f === 'object' && BLOCKING_SEVERITIES.has(normalizeSeverity(f.severity)));
+  const hasBlocking = partitionFindingsBySeverity(latest.findings).blocking.some(
+    f => f !== null && typeof f === 'object' && !Array.isArray(f));
   if (hasBlocking && l2Rounds.length >= 2 && l2Rounds.length < maxRounds) {
     const prior = l2Rounds.slice(0, -1);
     const repeated = prior.some(round =>
