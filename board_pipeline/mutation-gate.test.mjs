@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 
 const gate = new URL('./mutation-gate.mjs', import.meta.url);
 const source = ['// true is just documentation', 'const text = "true";', 'const untouched = true;',
@@ -34,4 +39,45 @@ test('mutation: no baseline, no mutants or a runner failure cannot yield a passi
   assert.equal((await evaluateMutationGate({ ...subject, files: [{ ...files[0], hunks: [[1, 1]] }] }, assert.fail)).ok, false);
   const low = await evaluateMutationGate({ ...subject, riskLevel: 'low' }, assert.fail);
   assert.equal(low.ok, true); assert.equal(low.killRate, null);
+});
+
+test('L1 gate jobs measure a pinned tree and run changed mutants against the actual tests', async t => {
+  const { evaluateCrapGate, runGateJob } = await import('./crap-gate.mjs');
+  const { evaluateMutationGate } = await import('./mutation-gate.mjs');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'shima-check-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'repo'), journal = join(root, 'journal');
+  await mkdir(worktree); await mkdir(journal); await mkdir(join(worktree, 'board_pipeline'));
+  const git = async (...args) => (await exec('git', ['-C', worktree, '-c', 'user.name=fixture',
+    '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+  await git('init', '-q'); await git('commit', '--allow-empty', '-qm', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+  const path = 'board_pipeline/acceptance.mjs';
+  await writeFile(join(worktree, path), 'export const allowed = n => n >= 1;\n');
+  await writeFile(join(worktree, 'uncovered.mjs'), `export function costly(x) { ${'if (x) x--; '.repeat(5)}return x; }\n`);
+  await writeFile(join(worktree, 'gate.test.mjs'), ["import test from 'node:test';", "import assert from 'node:assert/strict';",
+    `import { allowed } from './${path}';`, "test('lower bound', () => assert.equal(allowed(1), true));"].join('\n'));
+  await git('add', '.'); await git('commit', '-qm', 'candidate');
+  const job = { worktree, journal, base_sha, candidate_sha: await git('rev-parse', 'HEAD'), task_id: '62581',
+    image: `sha256:${'a'.repeat(64)}`, tests: ['gate.test.mjs'], timeoutMs: 10000 };
+  await writeFile(join(worktree, path), 'not the submitted bytes');
+  const execDocker = async (bin, args) => {
+    assert.equal(bin, 'docker');
+    if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+    if (args[0] === 'rm') return { stdout: '' };
+    assert.equal(args[0], 'run'); assert.ok(args.includes('--network=none'));
+    const mount = args.find(arg => arg.endsWith(',dst=/candidate,readonly'));
+    const cwd = mount.slice('type=bind,src='.length, mount.indexOf(',dst='));
+    const argv = args.slice(args.indexOf(job.image) + 1);
+    assert.equal(argv.shift(), 'node');
+    return exec(process.execPath, argv, { cwd, env: { PATH: process.env.PATH }, timeout: 10000 });
+  };
+  const crap = await runGateJob(job, evaluateCrapGate, { execDocker });
+  assert.equal(crap.ok, false);
+  assert.deepEqual(crap.functions.map(f => [f.name, f.coverage, f.crap]), [['allowed', 1, 1], ['costly', 0, 42]]);
+  const mutation = await runGateJob(job, evaluateMutationGate, { execDocker });
+  assert.equal(mutation.ok, true); assert.equal(mutation.killed, 1); assert.equal(mutation.total, 1);
+  assert.equal(mutation.results[0].path, path); assert.equal(mutation.evidence.length, 2);
+  assert.equal(mutation.sha, job.candidate_sha);
 });
