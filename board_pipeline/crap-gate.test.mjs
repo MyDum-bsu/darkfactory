@@ -1,0 +1,27 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import test from 'node:test';
+
+const gate = new URL('./crap-gate.mjs', import.meta.url);
+test('CRAP: changed functions only; 30 passes and an uncovered sixth path fails', async () => {
+  assert.ok(existsSync(gate), 'the diff-scoped CRAP check must be available');
+  const { evaluateCrapGate } = await import(gate);
+  const fn = (name, n) => `function ${name}(x) { ${'if (x) x--; '.repeat(n)}return x; }`;
+  const file = { path: 'a.js', source: [fn('untouched', 32), fn('edge', 4), fn('over', 5)].join('\n'), hunks: [[2, 2]] };
+  const report = await evaluateCrapGate({ files: [file] }, async () => ({ exit: 0, passed: 1, coverage: {} }));
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.functions.map(f => [f.name, f.complexity, f.coverage, f.crap]), [['edge', 5, 0, 30], ['over', 6, 0, 42]]);
+  const covered = await evaluateCrapGate({ files: [file] }, async () => ({ exit: 0, passed: 1, coverage: { 'a.js': [2, 3] } }));
+  assert.equal(covered.ok, true);
+  assert.deepEqual(covered.functions.map(f => f.crap), [5, 6]);
+});
+
+test('CRAP: deletions within a surviving function count, deletions between functions do not', async () => {
+  assert.ok(existsSync(gate), 'the CRAP check must bind deletion hunks');
+  const { evaluateCrapGate } = await import(gate);
+  const file = { path: 'a.js', source: 'function f(x) {\n if (x) return 1;\n return 0;\n}\nfunction g() {}', hunks: [[1, 0], [4, 0]] };
+  const run = async () => ({ exit: 0, passed: 2, coverage: { 'a.js': [1, 2] } });
+  const report = await evaluateCrapGate({ files: [file] }, run);
+  assert.deepEqual(report.functions.map(f => [f.name, f.coverage, f.crap]), [['f', 0.5, 2.5]]);
+  await assert.rejects(evaluateCrapGate({ files: [file] }, async () => ({ exit: 1, passed: 0 })), /baseline/);
+});
