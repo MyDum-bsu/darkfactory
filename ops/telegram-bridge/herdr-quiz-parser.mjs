@@ -120,6 +120,10 @@ function forbiddenOptionControl(line) {
   return /(?:^|\s)(?:\[[ xX✓✔]\]|[✓✔☑■□▣])(?:\s|$)/.test(option.text);
 }
 
+function agyStatusBarLine(line) {
+  return /^\s*esc to cancel(?:\s{2,}\S.*)?\s*$/.test(line);
+}
+
 function meaningfulInterior(lines) {
   return lines.filter(line => line.trim().length > 0 && !borderOnly(line));
 }
@@ -173,7 +177,8 @@ export function parseAgyQuestionScreen(screenText, context) {
   if (footer.enter === 'Submit All' && header.questionIndex !== header.questionCount) return null;
   if (footer.navigation.includes('→ Next') && header.questionIndex === header.questionCount) return null;
   if (footer.navigation.includes('← Back') && header.questionIndex === 1) return null;
-  if (meaningfulInterior(lines.slice(footerIndex + 1)).length > 0) return null;
+  const trailing = meaningfulInterior(lines.slice(footerIndex + 1));
+  if (trailing.length > 1 || (trailing.length === 1 && !agyStatusBarLine(trailing[0]))) return null;
 
   const interior = lines.slice(header.index + 1, footerIndex);
   if (interior.some(malformedNumberLine)) return null;

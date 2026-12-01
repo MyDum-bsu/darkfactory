@@ -1048,3 +1048,82 @@ test('private write-in callback token is rejected without consumption or keys', 
   assert.equal(fixture.hcCalls.filter(call => call.argv[0] === 'keys').length, 0);
   assert.equal(rows(dbPath, 'SELECT state FROM herdr_quiz_relays')[0].state, 'delivered');
 });
+
+test('parser accepts real agy bottom status bar below footer and rejects extra lines', () => {
+  const withStatusBar = [
+    'Question',
+    '────────────────────────',
+    '',
+    'Question 1/1: Ship the fix now?',
+    '',
+    '> 1. (Recommended) Yes',
+    '  2. No',
+    '  3. Write-in...',
+    '',
+    '  enter Select · esc Skip',
+    'esc to cancel                                              Gemini 4 Neon · xhigh',
+    '',
+  ].join('\n');
+  const parsed = parseAgyQuestionScreen(withStatusBar, { host: 'cloud-worker', address: 't12', turn: 26 });
+  assert.ok(parsed);
+  assert.equal(parsed.selectedIndex, 1);
+  assert.equal(parsed.writeInIndex, 3);
+  assert.equal(parsed.options.length, 3);
+
+  const withExtraTrailing = `${withStatusBar}$ ls\n`;
+  assert.equal(parseAgyQuestionScreen(withExtraTrailing, { host: 'cloud-worker', address: 't12', turn: 26 }), null);
+});
+
+test('poll hydrates compact hc ls blocked summaries via hc get and uses labels.where tag', async t => {
+  const compactRow = {
+    address: 't12',
+    agent: 'antigravity',
+    cwd: '/home/user/project',
+    state: 'live',
+    status: 'blocked',
+    turn: 26,
+    where: 'MOML Course / Lead',
+  };
+  const fullRow = terminal({
+    address: 't12',
+    turn: 26,
+    labels: {
+      'herdr.space': 'spda8908ee38dfc84f819efa88136a4260',
+      'herdr.tab': 'tb02d854cf648e840d5e74127d3776b755',
+      where: 'MOML Course / Lead',
+    },
+    status: { app: 'antigravity', kind: 'question', state: 'blocked' },
+  });
+  const screen = [
+    'Question',
+    '────────────────────────',
+    'Question 1/1: Pick prototype?',
+    '> 1. (Recommended) Hybrid A+B',
+    '  2. Monograph B',
+    '  3. Write-in...',
+    '  enter Select · esc Skip',
+    'esc to cancel                                              Gemini 4 Neon · xhigh',
+  ].join('\n');
+  const apiCalls = [];
+  const api = {
+    async call(method, payload) {
+      apiCalls.push({ method, payload });
+      return { message_id: 901 };
+    },
+  };
+  const hcCalls = [];
+  const hcExec = async (host, argv) => {
+    hcCalls.push({ host, argv });
+    if (argv[0] === 'ls') return JSON.stringify({ terminals: [compactRow] });
+    if (argv[0] === 'get' && argv[1] === 't12') return JSON.stringify(fullRow);
+    if (argv[0] === 'read' && argv[1] === 't12') return screen;
+    throw new Error(`unexpected hc argv: ${argv.join(' ')}`);
+  };
+  const { store } = await storeFixture(t);
+  const relay = createHerdrQuizRelay({ store, api, hosts: ['cloud-worker'], ownerId: owner, hcExec });
+  await relay.pollOnce();
+  const sent = apiCalls.filter(call => call.method === 'sendMessage');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].payload.text, /\[MOML Course \/ Lead\]/);
+  assert.ok(hcCalls.some(call => call.argv[0] === 'get' && call.argv[1] === 't12'));
+});

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { escapeHtml, styledButton } from './format.mjs';
 import { parseAgyQuestionScreen } from './herdr-quiz-parser.mjs';
@@ -10,7 +11,7 @@ const MAX_HO_OUTPUT = 8 * 1024 * 1024;
 const TERMINAL_STATES = new Set(['answered', 'resolved', 'uncertain', 'send_failed']);
 const HOST_PATTERN = /^cloud-(?:worker|hub)$/;
 const ADDRESS_PATTERN = /^t[0-9a-z]{1,12}$/;
-const FIXED_COMMAND = 'python3 -c \'import json,os,sys; os.execvp("hc", ["hc", *json.load(sys.stdin)])\'';
+const FIXED_COMMAND = 'python3 -c \'import json,os,sys; os.environ["PATH"]=os.path.expanduser("~/.local/bin")+":"+os.environ.get("PATH",""); os.execvp("hc", ["hc", *json.load(sys.stdin)])\'';
 
 function typed(code, message = code) {
   return Object.assign(new Error(message), { code });
@@ -379,7 +380,15 @@ export function createHerdrQuizStore({ db, transaction, prepareRows, insertOutbo
 function remoteHc(host, argv, signal) {
   return new Promise((resolve, reject) => {
     let child;
+    const isLocal = host === hostname();
     try {
+      if (isLocal) {
+        child = execFile('hc', argv, { signal, timeout: SEND_TIMEOUT_MS, maxBuffer: MAX_HO_OUTPUT }, (error, stdout) => {
+          if (error) reject(typed('hc_unavailable'));
+          else resolve(stdout);
+        });
+        return;
+      }
       child = execFile('ssh', [
         '-T',
         '-o', 'BatchMode=yes',
@@ -452,8 +461,22 @@ export function interactiveAgyTerminal(terminalRow) {
   return { ...terminalRow, labels };
 }
 
+function compactBlockedCandidate(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (typeof row.address !== 'string' || !ADDRESS_PATTERN.test(row.address)) return false;
+  if (!Number.isSafeInteger(row.turn) || row.turn < 0) return false;
+  if (row.state !== 'live') return false;
+  if (row.status !== 'blocked' && row.status?.state !== 'blocked') return false;
+  if (typeof row.name === 'string' && row.name.startsWith('df-')) return false;
+  if (row.foreground !== undefined || row.argv !== undefined) return false;
+  if (row.agent !== undefined && !['agy', 'antigravity'].includes(row.agent)) return false;
+  return true;
+}
+
 function terminalTag(row) {
   const labels = row.labels ?? {};
+  if (typeof labels.where === 'string' && labels.where.trim().length > 0) return labels.where.trim();
+  if (typeof row.where === 'string' && row.where.trim().length > 0) return row.where.trim();
   const space = typeof labels['herdr.space'] === 'string' ? labels['herdr.space'] : '';
   const tab = typeof labels['herdr.tab'] === 'string' ? labels['herdr.tab'] : '';
   if (space && tab) return `${space} / ${tab}`;
@@ -674,9 +697,21 @@ export function createHerdrQuizRelay({ store, api, hosts, ownerId, hcExec = remo
       byAddress.set(row.address, row);
     }
     const parsed = new Map();
+    const resolvedRows = new Map();
+    const inspectFailed = new Set();
     for (const summary of byAddress.values()) {
-      const exact = interactiveAgyTerminal(summary);
+      let exact = interactiveAgyTerminal(summary);
+      if (!exact && compactBlockedCandidate(summary)) {
+        try {
+          const full = await getTerminal(host, summary.address, signal);
+          exact = interactiveAgyTerminal(full);
+        } catch {
+          inspectFailed.add(summary.address);
+          continue;
+        }
+      }
       if (!exact) continue;
+      resolvedRows.set(exact.address, exact);
       try {
         const quiz = await readQuiz(host, exact, signal);
         if (quiz) parsed.set(exact.address, { row: exact, quiz });
@@ -686,8 +721,9 @@ export function createHerdrQuizRelay({ store, api, hosts, ownerId, hcExec = remo
     }
     for (const active of cards.activeForHost(host)) {
       if (active.rowid > listingWatermark || active.state === 'claiming') continue;
+      if (inspectFailed.has(active.address)) continue;
       const summary = byAddress.get(active.address);
-      const exact = summary ? interactiveAgyTerminal(summary) : null;
+      const exact = resolvedRows.get(active.address) ?? (summary ? interactiveAgyTerminal(summary) : null);
       const current = parsed.get(active.address)?.quiz ?? null;
       const positivelyReplaced = current !== null && (current.quizFingerprint !== active.fingerprint
         || current.questionIndex !== active.quiz?.questionIndex
