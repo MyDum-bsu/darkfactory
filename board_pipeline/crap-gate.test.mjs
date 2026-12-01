@@ -19,7 +19,7 @@ test('CRAP: changed functions only; 30 passes and an uncovered sixth path fails'
 test('CRAP: deletions within a surviving function count, deletions between functions do not', async () => {
   assert.ok(existsSync(gate), 'the CRAP check must bind deletion hunks');
   const { evaluateCrapGate } = await import(gate);
-  const file = { path: 'a.js', source: 'function f(x) {\n if (x) return 1;\n return 0;\n}\nfunction g() {}', hunks: [[1, 0], [4, 0]] };
+  const file = { path: 'a.js', source: 'function f(x) {\n if (x < 0) x = -x;\n return x;\n}\nfunction g() {}', hunks: [[1, 0], [4, 0]] };
   const run = async () => ({ exit: 0, passed: 2, coverage: { 'a.js': [1, 2] } });
   const report = await evaluateCrapGate({ files: [file] }, run);
   assert.deepEqual(report.functions.map(f => [f.name, f.coverage, f.crap]), [['f', 0.5, 2.5]]);
