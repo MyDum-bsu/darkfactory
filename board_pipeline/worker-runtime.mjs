@@ -132,9 +132,14 @@ function buildCommand(spec, { prompt, promptFile, permissionMode, interactive = 
     if (interactive) initialInput = args[0];
     else if (args[0].startsWith('-')) argv.push(`-p${args[0]}`);
     else argv.push('-p', ...args);
+  } else if (spec.command === 'agy') {
+    // agy 1.5+ rejects positional prompts after `--`; bind via `=` if leading `-` to stay literal.
+    const promptValue = text(prompt, 'worker_prompt_invalid');
+    const flag = interactive ? '--prompt-interactive' : '--print';
+    if (promptValue.startsWith('-')) argv.push(`${flag}=${promptValue}`);
+    else argv.push(flag, promptValue);
   } else {
     if (!interactive) argv.push('--print');
-    else if (spec.command === 'agy') argv.push('--prompt-interactive');
     argv.push(...args);
   }
   return Object.freeze({ command: spec.command, argv: Object.freeze(argv), executor: spec,

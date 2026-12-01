@@ -41,7 +41,11 @@ test('executor command builders map devin, pi and agy to safe argv arrays', () =
     '--continue', '--print', '--', prompt]);
   const agy = buildExecutorCommand({ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', effort: 'high' }, { prompt });
   assert.equal(agy.command, 'agy');
-  assert.deepEqual(agy.argv, ['--model', 'gemini-4-neon', '--effort', 'high', '--prompt-interactive', '--', prompt]);
+  assert.deepEqual(agy.argv, ['--model', 'gemini-4-neon', '--effort', 'high', '--prompt-interactive', prompt]);
+  const agyDash = buildExecutorCommand({ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', effort: 'xhigh' },
+    { prompt: '-leading-dash', interactive: false, permissionMode: 'full' });
+  assert.deepEqual(agyDash.argv, ['--model', 'gemini-4-neon', '--effort', 'xhigh',
+    '--dangerously-skip-permissions', '--print=-leading-dash']);
   const devinFile = buildExecutorCommand({ provider: 'acp-devin', model: 'swe-2-1-medium' },
     { prompt, promptFile: '/tmp/prompt.md', permissionMode: 'full' });
   assert.deepEqual(devinFile.argv, ['--model', 'swe-2-1-medium', '--permission-mode', 'dangerous',
@@ -53,7 +57,7 @@ test('executor command builders map devin, pi and agy to safe argv arrays', () =
   const agyFull = buildExecutorCommand({ provider: 'agy', model: 'gemini-4-neon' },
     { prompt, permissionMode: 'full' });
   assert.deepEqual(agyFull.argv, ['--model', 'gemini-4-neon', '--dangerously-skip-permissions',
-    '--prompt-interactive', '--', prompt]);
+    '--prompt-interactive', prompt]);
   // pi 1.6+ спрашивает "Trust project folder?" в интерактиве; --approve снимает
   // блокирующий промпт для автономного воркера, как --respect-workspace-trust false у devin.
   const piFull = buildExecutorCommand({ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' },
@@ -98,10 +102,9 @@ test('resume command builders preserve executor flags and session continuation c
   const agy = buildResumeCommand({ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', effort: 'high' },
     { sessionId: 'conv-1', prompt: 'continue WIP', permissionMode: 'full', interactive: false });
   assert.deepEqual(agy.argv, ['--model', 'gemini-4-neon', '--effort', 'high',
-    '--dangerously-skip-permissions', '--resume', 'conv-1', '--print', '--', 'continue WIP']);
+    '--dangerously-skip-permissions', '--resume', 'conv-1', '--print', 'continue WIP']);
   const agyLatest = buildResumeCommand({ provider: 'agy', model: 'gemini-4-neon' }, { prompt: 'continue WIP' });
-  assert.deepEqual(agyLatest.argv, ['--model', 'gemini-4-neon', '--continue', '--prompt-interactive',
-    '--', 'continue WIP']);
+  assert.deepEqual(agyLatest.argv, ['--model', 'gemini-4-neon', '--continue', '--prompt-interactive', 'continue WIP']);
 });
 
 test('zcode builds headless prompts and interactive turns for both provider aliases', () => {
