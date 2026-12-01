@@ -53,10 +53,13 @@
     "ctrl-,": "app.settings",
     "ctrl-shift-o": "pane.split:right",
     "ctrl-shift-e": "pane.split:down",
-    "ctrl-shift-w": "tab.close",
-    "ctrl-shift-x": "pane.close",
+    "ctrl-shift-w": "draft-guard.safe-close-tab",
+    "ctrl-shift-x": "draft-guard.safe-close-pane",
     "ctrl-shift-z": "pane.zoom",
     "ctrl-shift-l": "layout.switch",
+    "alt-r": "draft-guard.restore",
+    "alt-shift-r": "draft-guard.history",
+    "alt-a": "draft-guard.attach",
     "f2": "tab.rename",
     "shift-f2": "space.rename"
   },
@@ -65,10 +68,10 @@
     "ctrl-left": "send:\u001bb",
     "ctrl-right": "send:\u001bf",
     "ctrl-shift-c": "terminal.copy",
-    "ctrl-shift-v": "terminal.paste",
+    "ctrl-shift-v": "draft-guard.paste",
     "ctrl-shift-f": "terminal.search",
-    "ctrl-v": "terminal.paste",
+    "ctrl-v": "draft-guard.paste",
     "ctrl-insert": "terminal.copy",
-    "shift-insert": "terminal.paste"
+    "shift-insert": "draft-guard.paste"
   }
 }

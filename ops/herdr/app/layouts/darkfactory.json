@@ -172,6 +172,16 @@
           "size": {
             "px": 28
           }
+        },
+        {
+          "id": "draft-guard",
+          "type": "block",
+          "content": {
+            "mod": "draft-guard"
+          },
+          "size": {
+            "px": 0
+          }
         }
       ],
       "resizable": false

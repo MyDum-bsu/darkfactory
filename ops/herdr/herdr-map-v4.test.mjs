@@ -1991,11 +1991,15 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
   const root = join(repoRoot, 'ops/herdr/app');
   const { files, nonregular } = await listTree(root);
   assert.deepEqual(nonregular, [], `non-regular snapshot entries: ${nonregular.join(', ')}`);
-  assert.equal(files.length, 45, `snapshot file count; files: ${files.join(', ')}`);
+  assert.equal(files.length, 49, `snapshot file count; files: ${files.join(', ')}`);
   assert.ok(files.includes('mods/factory-map/workspace.js'), 'factory-map workspace.js missing');
   assert.ok(files.includes('programs.json'), 'programs.json missing');
   for (const name of [
     'programs.json',
+    'mods/draft-guard/main.js',
+    'mods/draft-guard/mod.json',
+    'mods/draft-guard/parser.js',
+    'mods/draft-guard/helper.py',
     'mods/file-preview/main.js',
     'mods/file-preview/mod.json',
     'mods/file-preview/render.py',
@@ -2006,7 +2010,7 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     'mods/spaces/roles.js',
   ]) assert.ok(files.includes(name), `${name} missing`);
   const mods = [...new Set(files.filter(name => name.startsWith('mods/')).map(name => name.split('/')[1]))].sort();
-  assert.deepEqual(mods, ['df-status', 'df-tabs', 'factory-map', 'file-preview', 'new-menu', 'remote-links', 'spaces', 'task-card']);
+  assert.deepEqual(mods, ['df-status', 'df-tabs', 'draft-guard', 'factory-map', 'file-preview', 'new-menu', 'remote-links', 'spaces', 'task-card']);
   assert.deepEqual(files.filter(name => name.startsWith('themes/')), [
     'themes/darkfactory-atlas.json', 'themes/darkfactory-obsidian.json',
   ]);

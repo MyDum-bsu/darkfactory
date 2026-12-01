@@ -1,0 +1,24 @@
+{
+  "place": "none",
+  "overlay": {
+    "width": 580,
+    "height": 440
+  },
+  "palette": [
+    {
+      "title": "Restore saved prompt draft",
+      "command": "draft-guard.restore",
+      "words": "draft prompt recover restore paste"
+    },
+    {
+      "title": "Prompt draft history",
+      "command": "draft-guard.history",
+      "words": "draft prompt history archive"
+    },
+    {
+      "title": "Attach files to prompt (persisted)",
+      "command": "draft-guard.attach",
+      "words": "attach file image photo draft"
+    }
+  ]
+}
