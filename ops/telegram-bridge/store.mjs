@@ -2,6 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, chmod
 import { isAbsolute, dirname, basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { renderChunks, styledButton } from './format.mjs';
+import { createNeedsYouStore } from './needs-you-store.mjs';
 
 const STALE_CURSOR_MS = 48 * 60 * 60 * 1000;
 const METHODS = new Set(['sendMessage', 'editMessageText', 'answerCallbackQuery', 'getFile', 'createForumTopic', 'setMySettings']);
@@ -342,13 +343,33 @@ export function openStore(dbPath, identity) {
       && Object.keys(params).every(key => ['has_topics_enabled', 'has_topic_sidebar'].includes(key) && typeof params[key] === 'boolean');
   }
 
-  function markSent(id, result) {
-    db.prepare("UPDATE outbox_queue SET status='sent',result=? WHERE id=?").run(JSON.stringify(result ?? null), id);
+  const needsYou = createNeedsYouStore({ db, transaction, prepareRows, insertOutbox, isAuthorizedChatId });
+
+  function markSent(job, result) {
+    if (!job || typeof job !== 'object') throw new TypeError('outbox job is required');
+    if (needsYou.isCardSendJobKey(job.job_key)) {
+      needsYou.completeSendSuccess(job, result);
+      return;
+    }
+    if (needsYou.isCardEditJobKey(job.job_key)) {
+      needsYou.completeEditSuccess(job, result);
+      return;
+    }
+    db.prepare("UPDATE outbox_queue SET status='sent',result=? WHERE id=?").run(JSON.stringify(result ?? null), job.id);
   }
 
-  function markFailed(id, error) {
+  function markFailed(job, error) {
+    if (!job || typeof job !== 'object') throw new TypeError('outbox job is required');
+    if (needsYou.isCardSendJobKey(job.job_key)) {
+      needsYou.completeSendFailure(job, error);
+      return;
+    }
+    if (needsYou.isCardEditJobKey(job.job_key)) {
+      needsYou.completeEditFailure(job, error);
+      return;
+    }
     const receipt = JSON.stringify({ code: error?.code ?? 'rejected' });
-    db.prepare("UPDATE outbox_queue SET status='failed',result=? WHERE id=?").run(receipt, id);
+    db.prepare("UPDATE outbox_queue SET status='failed',result=? WHERE id=?").run(receipt, job.id);
   }
 
   function inboundRows() {
@@ -467,5 +488,6 @@ export function openStore(dbPath, identity) {
     sentTopicCreations,
     putCallbackToken,
     takeCallbackToken,
+    needsYou,
   };
 }

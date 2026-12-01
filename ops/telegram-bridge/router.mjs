@@ -227,6 +227,7 @@ export function createRouter(deps) {
   const wakeWorker = deps.wakeWorker ?? defaultWakeWorker;
   const snapshotImpl = deps.snapshotImpl ?? defaultSnapshot;
   const downloadFileImpl = deps.downloadFileImpl ?? defaultDownloadFile;
+  const needsYouSync = deps.needsYouSync ?? null;
   const loadRolesImpl = deps.loadRolesImpl ?? defaultLoadRoles;
   const now = deps.now ?? Date.now;
   const randomToken = deps.randomToken ?? (() => randomBytes(12).toString('hex'));
@@ -503,6 +504,18 @@ export function createRouter(deps) {
     return true;
   }
 
+  async function customReplyAnswer(api, message, signal) {
+    if (typeof message.text === 'string') return message.text;
+    const attachment = attachmentFor(message);
+    if (!attachment || attachment.kind !== 'voice') return null;
+    if (typeof attachment.fileId !== 'string' || attachment.fileId.length > 256
+        || /[\u0000-\u001f\u007f\s]/.test(attachment.fileId)) return null;
+    if (Number.isSafeInteger(attachment.fileSize) && attachment.fileSize > FILE_LIMIT) return null;
+    const bytes = await downloadFileImpl(api, attachment.fileId);
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > FILE_LIMIT) return null;
+    return transcribe(bytes, signal);
+  }
+
   async function transcribe(bytes, signal) {
     const form = new FormData();
     form.append('file', new Blob([bytes], { type: 'audio/ogg' }), 'audio.ogg');
@@ -510,7 +523,7 @@ export function createRouter(deps) {
     form.append('response_format', 'json');
     const timeout = AbortSignal.timeout(60000);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const response = await fetchImpl(asrUrl, { method: 'POST', body: form, signal: combined });
+    const response = await fetchImpl(asrUrl, { method: 'POST', redirect: 'error', body: form, signal: combined });
     const status = Number(response?.status);
     if (!Number.isSafeInteger(status) || status < 200 || status >= 300) throw typed('asr_unavailable', 'asr unavailable');
     const body = await response.json();
@@ -596,6 +609,13 @@ export function createRouter(deps) {
       return;
     }
     const rawText = typeof message.text === 'string' ? message.text : null;
+    if (needsYouSync && typeof needsYouSync.handleReply === 'function') {
+      const handled = await needsYouSync.handleReply(message, () => customReplyAnswer(api, message, signal), signal, updateId);
+      if (handled) {
+        store.setInboundStatus(updateId, 'done');
+        return;
+      }
+    }
     if (rawText?.startsWith('/')) {
       await handleCommand(store, updateId, message, rawText, registry);
       store.setInboundStatus(updateId, 'done');
@@ -639,7 +659,7 @@ export function createRouter(deps) {
     await routeText(store, updateId, row.status, role, text, chatId, threadId);
   }
 
-  async function handleCallback(store, row) {
+  async function handleCallback(store, row, signal) {
     const updateId = row.update_id;
     const callback = row.update.callback_query;
     const message = callback.message;
@@ -647,7 +667,13 @@ export function createRouter(deps) {
     const threadId = threadOf(message);
     try {
       const data = typeof callback.data === 'string' ? callback.data : '';
-      if (!['w:', 'c:'].some(prefix => data.startsWith(prefix))) return;
+      if (data.startsWith('q:')) {
+        if (needsYouSync && typeof needsYouSync.handleCallback === 'function') {
+          await needsYouSync.handleCallback(callback, signal, updateId);
+        }
+        return;
+      }
+      if (!/^[wc]:[0-9a-f]{24}$/.test(data)) return;
       const token = data.slice(2);
       let actionJson = null;
       try { actionJson = store.takeCallbackToken(token); } catch {}
@@ -699,7 +725,7 @@ export function createRouter(deps) {
           store.setInboundStatus(row.update_id, 'pending');
           row = { ...row, status: 'pending' };
         }
-        if (row.update?.callback_query) await handleCallback(store, row);
+        if (row.update?.callback_query) await handleCallback(store, row, signal);
         else if (row.update?.message) await handleMessage(store, api, row, registry, signal);
         else store.setInboundStatus(row.update_id, 'done');
       } catch {

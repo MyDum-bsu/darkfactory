@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadRoles } from '../herdr/roles-registry.mjs';
 import { loadConfig } from './config.mjs';
+import { createNeedsYouSync } from './needs-you-sync.mjs';
 import { createRouter } from './router.mjs';
 import { openStore } from './store.mjs';
 import { TelegramApi } from './telegram-api.mjs';
@@ -23,16 +24,22 @@ export async function dispatchOnce(store, api, signal) {
   const job = store.nextOutbox();
   if (!job) return false;
   if (!store.validOutboxJob(job)) {
-    store.markFailed(job.id, { code: 'telegram_rejected' });
+    store.markFailed(job, { code: 'telegram_rejected' });
     return true;
   }
+  const cardGate = store.needsYou?.prepareDispatch?.(job);
+  if (cardGate?.card && !cardGate.send) return true;
   try {
     const result = await api.call(job.method, job.params, signal);
-    store.markSent(job.id, result);
+    store.markSent(job, result);
     return true;
   } catch (error) {
     if (error?.code === 'telegram_rejected') {
-      store.markFailed(job.id, error);
+      store.markFailed(job, error);
+      return true;
+    }
+    if (store.needsYou?.isCardSendJobKey?.(job.job_key) && error?.code === 'telegram_unavailable') {
+      store.markFailed(job, error);
       return true;
     }
     throw error;
@@ -157,9 +164,16 @@ export async function main(env = process.env) {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   const api = new TelegramApi(config.token);
+  const needsYouSync = config.DF_CONTROL_ROOM_URL ? createNeedsYouSync({
+    store,
+    baseUrl: config.DF_CONTROL_ROOM_URL,
+    ownerWriteToken: config.DF_CONTROL_ROOM_WRITE_TOKEN,
+    ownerId: config.ownerId,
+  }) : null;
   const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
   const stateHome = env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state');
   const router = createRouter({
+    needsYouSync,
     rolesPath: config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json'),
     hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
     inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
@@ -175,6 +189,7 @@ export async function main(env = process.env) {
   });
   try {
     const running = [pollLoop(store, api, router, controller.signal), dispatchLoop(store, api, controller.signal)];
+    if (needsYouSync) running.push(needsYouSync.run(controller.signal));
     try {
       await Promise.all(running);
     } finally {
