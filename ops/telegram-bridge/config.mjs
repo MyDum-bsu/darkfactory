@@ -115,6 +115,14 @@ export function loadConfig(env = process.env) {
     if (config.DF_CONTROL_ROOM_URL === undefined) failure();
     config.DF_CONTROL_ROOM_WRITE_TOKEN = ownerWriteToken;
   }
+  if (Object.hasOwn(source, 'TELEGRAM_HERDR_QUIZ_HOSTS')) {
+    const value = source.TELEGRAM_HERDR_QUIZ_HOSTS;
+    if (typeof value !== 'string' || value.length === 0 || value.length > 200) failure();
+    const hosts = value.split(',');
+    if (new Set(hosts).size !== hosts.length
+        || hosts.some(host => !/^cloud-(?:worker|hub)$/.test(host))) failure();
+    config.TELEGRAM_HERDR_QUIZ_HOSTS = hosts;
+  }
   const instance = optionalGceName(source, 'TELEGRAM_WORKER_GCE_INSTANCE');
   const zone = optionalGceName(source, 'TELEGRAM_WORKER_GCE_ZONE');
   if ((instance === undefined) !== (zone === undefined)) failure();

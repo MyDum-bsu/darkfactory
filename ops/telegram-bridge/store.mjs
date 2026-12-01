@@ -3,6 +3,7 @@ import { isAbsolute, dirname, basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { renderChunks, styledButton } from './format.mjs';
 import { createNeedsYouStore } from './needs-you-store.mjs';
+import { createHerdrQuizStore } from './herdr-quiz-relay.mjs';
 
 const STALE_CURSOR_MS = 48 * 60 * 60 * 1000;
 const METHODS = new Set(['sendMessage', 'editMessageText', 'answerCallbackQuery', 'getFile', 'createForumTopic', 'setMySettings']);
@@ -344,6 +345,7 @@ export function openStore(dbPath, identity) {
   }
 
   const needsYou = createNeedsYouStore({ db, transaction, prepareRows, insertOutbox, isAuthorizedChatId });
+  const herdrQuiz = createHerdrQuizStore({ db, transaction, prepareRows, insertOutbox, isAuthorizedChatId, route: needsYou.route });
 
   function markSent(job, result) {
     if (!job || typeof job !== 'object') throw new TypeError('outbox job is required');
@@ -489,5 +491,6 @@ export function openStore(dbPath, identity) {
     putCallbackToken,
     takeCallbackToken,
     needsYou,
+    herdrQuiz,
   };
 }
