@@ -2821,11 +2821,27 @@ ${check.tail ?? ""}`);
     this.machineActionStatus = "graceful worker stop requested";
     cx?.notify?.();
     cx?.spawn?.(async (cx2) => {
+      let markerArmed = false;
       try {
-        const result = await exec("systemctl", ["--no-ask-password", "--no-block", "poweroff"], { on: "cloud-worker", timeout: 12000 });
-        const code = execResultCode(result);
-        this.machineActionStatus = code === 0 ? "graceful worker stop accepted" : `worker stop failed with status ${code ?? "unknown"}`;
+        const markRes = await exec("__DF_WORKER_HOME__/.local/bin/df-sleep-worker", [], { on: "cloud-brain", timeout: 12000 });
+        const markCode = execResultCode(markRes);
+        if (markCode !== 0) {
+          this.machineActionStatus = `worker sleep marker failed with status ${markCode ?? "unknown"}`;
+        } else {
+          markerArmed = true;
+          const result = await exec("sudo", ["-n", "systemctl", "--no-ask-password", "--no-block", "poweroff"], { on: "cloud-worker", timeout: 12000 });
+          const code = execResultCode(result);
+          if (code === 0) {
+            this.machineActionStatus = "graceful worker stop accepted";
+          } else {
+            await exec("__DF_WORKER_HOME__/.local/bin/df-sleep-worker", ["--clear"], { on: "cloud-brain", timeout: 8000 }).catch(() => {});
+            this.machineActionStatus = `worker stop failed with status ${code ?? "unknown"}`;
+          }
+        }
       } catch (error) {
+        if (markerArmed) {
+          await exec("__DF_WORKER_HOME__/.local/bin/df-sleep-worker", ["--clear"], { on: "cloud-brain", timeout: 8000 }).catch(() => {});
+        }
         this.machineActionStatus = `worker stop failed: ${safeLogText(error?.message ?? error, 160)}`;
       }
       this.sleepingWorker = false;

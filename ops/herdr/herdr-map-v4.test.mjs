@@ -1113,11 +1113,43 @@ test('machines: sleep requires confirmation, rechecks idle fresh state and uses 
   const tasks = [];
   clickWithSpawn(confirmAfterRecheck, spawnCx(tasks));
   await Promise.all(tasks);
-  assert.equal(host.execCalls.length, 1);
-  assert.equal(host.execCalls[0][0], 'systemctl');
-  assert.deepEqual(host.execCalls[0][1], ['--no-ask-password', '--no-block', 'poweroff']);
-  assert.equal(host.execCalls[0][2].on, 'cloud-worker');
+  assert.equal(host.execCalls.length, 2);
+  assert.equal(host.execCalls[0][0], '__DF_WORKER_HOME__/.local/bin/df-sleep-worker');
+  assert.deepEqual(host.execCalls[0][1], []);
+  assert.equal(host.execCalls[0][2].on, 'cloud-brain');
   assert.equal(host.execCalls[0][2].timeout, 12000);
+  assert.equal(host.execCalls[1][0], 'sudo');
+  assert.deepEqual(host.execCalls[1][1], ['-n', 'systemctl', '--no-ask-password', '--no-block', 'poweroff']);
+  assert.equal(host.execCalls[1][2].on, 'cloud-worker');
+  assert.equal(host.execCalls[1][2].timeout, 12000);
+});
+
+test('machines: sleep rolls back manual-sleep marker when worker poweroff fails', async () => {
+  workspace();
+  host.execImpl = async (cmd, args) => {
+    if (cmd === 'sudo' && args.includes('poweroff')) return { code: 1 };
+    return { code: 0 };
+  };
+  host.shared.set('df.telemetry', { quotas: { providers: [] }, liveHosts: [{ host: 'cloud-worker', live: true }] });
+  const mapInstance = new FactoryMap();
+  mapInstance.init();
+  mapInstance.snap = {
+    ts: new Date().toISOString(),
+    boardStatus: { ok: true }, slots: [], running: [], activeTrees: [],
+    finops: { computeVms: [{ id: 'cloud-bb-worker', state: 'running', source: 'metered', usageUpdatedAt: new Date().toISOString(), activeSlots: 0 }], computeQuotas: [], cloudCredits: [] },
+    fleetTelemetry: { hosts: [] },
+  };
+  const sleep = byId(mapInstance.renderFleetView({}), 'sleep-cloud-worker');
+  clickWithSpawn(sleep, spawnCx());
+  const confirm = byId(mapInstance.renderFleetView({}), 'confirm-sleep-cloud-worker');
+  const tasks = [];
+  clickWithSpawn(confirm, spawnCx(tasks));
+  await Promise.all(tasks);
+  assert.equal(host.execCalls.length, 3);
+  assert.equal(host.execCalls[2][0], '__DF_WORKER_HOME__/.local/bin/df-sleep-worker');
+  assert.deepEqual(host.execCalls[2][1], ['--clear']);
+  assert.equal(host.execCalls[2][2].on, 'cloud-brain');
+  assert.match(String(mapInstance.machineActionStatus), /worker stop failed with status 1/);
 });
 
 test('machines: missing, malformed or busy worker counters never prove idle', () => {
