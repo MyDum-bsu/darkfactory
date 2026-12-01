@@ -411,3 +411,18 @@ test('Neon arbiter admission: Sol или Opus medium|high, прочее откл
     assert.equal(isNeonArbiter(bad), false, JSON.stringify(bad));
   }
 });
+
+test('arbiter score: every ruling carries its own 1..5 integer without scoring critic verdicts', () => {
+  assert.equal(typeof reviewPolicy.validateArbiterScore, 'function', 'score validation belongs to arbitration');
+  for (const decision of ['accept_with_notes', 'directed_rework', 'escalate_owner']) {
+    for (const score of [1, 2, 3, 4, 5]) {
+      const ruling = Object.freeze({ decision, acceptor_score: score });
+      assert.equal(reviewPolicy.validateArbiterScore(ruling), ruling);
+    }
+    for (const score of [undefined, null, 0, 6, 1.5, '5']) {
+      assert.throws(() => reviewPolicy.validateArbiterScore({ decision, acceptor_score: score }),
+        { code: 'arbiter_score_invalid' });
+    }
+  }
+  assert.throws(() => reviewPolicy.validateArbiterScore({ verdict: 'PASS', acceptor_score: 5 }), { code: 'arbiter_score_invalid' });
+});
