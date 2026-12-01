@@ -426,3 +426,23 @@ test('arbiter score: every ruling carries its own 1..5 integer without scoring c
   }
   assert.throws(() => reviewPolicy.validateArbiterScore({ verdict: 'PASS', acceptor_score: 5 }), { code: 'arbiter_score_invalid' });
 });
+
+test('scored arbiter binds the requested score to an attested ruling, not a critic receipt', async t => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'score-arbiter-'));
+  t.after(() => rm(piRoot, { recursive: true, force: true }));
+  await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'fixture' } }));
+  const subject_digest = 'c'.repeat(64);
+  const req = { task_id: '7', subject_digest, arbiter: SOL_ARBITER };
+  for (const score of [3, 6]) {
+    const ruling = { subject_digest, decision: 'directed_rework', directive: 'Check bounds.', acceptor_score: score };
+    const run = reviewPolicy.scoredArbiterRunner({ piRoot, sandbox: async opts => {
+      assert.match(opts.argv.at(-1), /acceptor_score/);
+      const message = { type: 'message_end', message: { role: 'assistant', ...SOL_ARBITER,
+        thinkingLevel: 'medium', responseId: 'resp_fixture', stopReason: 'stop',
+        content: [{ type: 'text', text: JSON.stringify(ruling) }] } };
+      return { code: 0, stdout: [message, { type: 'agent_settled', aborted: false }].map(x => JSON.stringify(x)).join('\n') };
+    } });
+    if (score === 3) assert.deepEqual(await run(req), { ...ruling, usage: null });
+    else await assert.rejects(run(req), { code: 'arbiter_score_invalid' });
+  }
+});

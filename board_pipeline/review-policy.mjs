@@ -90,6 +90,29 @@ export function isNeonArbiter(arbiter) {
       arbiter.reasoningLevel === NEON_CRITIC.reasoningLevel);
 }
 
+// A score describes the arbiter's assessment; it grants no authority to accept.
+export const ARBITER_SCORE_RUBRIC = 'For directed_rework, accept_with_notes, or escalate_owner, include acceptor_score in the arbitration decision JSON: an integer from 1 (lowest) to 5 (highest). A score cannot waive a gate.';
+
+export function validateArbiterScore(ruling) {
+  const decision = ruling?.decision;
+  if (!['accept_with_notes', 'directed_rework', 'escalate_owner'].includes(decision) ||
+      !Number.isInteger(ruling.acceptor_score) || ruling.acceptor_score < 1 || ruling.acceptor_score > 5) {
+    throw Object.assign(new Error('arbiter_score_invalid'), { code: 'arbiter_score_invalid' });
+  }
+  return ruling;
+}
+
+// Drop-in adapter for an enrolled arbitration port. Keep the attested transport,
+// subject binding and split referral checks in the existing runner.
+export function scoredArbiterRunner(options) {
+  return async request => {
+    const { isolatedArbiterRunner } = await import('./review-runner.mjs');
+    const prompt = [options.prompt, ARBITER_SCORE_RUBRIC].filter(Boolean).join('\n\n');
+    const ruling = await isolatedArbiterRunner({ ...options, prompt })(request);
+    return ruling.verdict === 'SPLIT' ? ruling : validateArbiterScore(ruling);
+  };
+}
+
 export function isReviewSkillList(skills) {
   return Array.isArray(skills) && skills.length > 0 && new Set(skills).size === skills.length &&
     skills.every(skill => SKILLS.has(skill));
@@ -201,7 +224,8 @@ export const SEVERITY_RUBRIC = [
   '"P2" (non-blocking defect: outside scope or low scored impact) or',
   '"nit" (style or soft taste preference — recorded, never blocking). A finding without "severity"',
   'is treated as P1. Only P0/P1 findings may justify REVIEW_BLOCKED.',
-  'Optional freq and harm are integers from 1 through 10. Set impact to money, data, duplicate,',
+  'For freq (also called frequency) and harm use only integers from 1 through 10 inclusive.',
+  'These fields are optional. Never output 0: omit an unknown rating. Set impact to money, data, duplicate,',
   'secret or gate-bypass for a finding with that consequence; any such impact forces harm=10 and P0.',
   'Set hard_taste=true for an evidenced in-scope Hard Taste violation (at least P1). Otherwise',
   'freq * harm < 5 routes a finding to the sidecar unless it is P0 or violates DoD.',

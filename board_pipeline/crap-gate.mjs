@@ -1,0 +1,237 @@
+// Operator entry point: node crap-gate.mjs /trusted/job.json
+// Job: {worktree, base_sha, candidate_sha, task_id, journal, image, timeoutMs,
+// tests: ["relative.test.mjs"], mounts?: <approved offlineDockerRunner mounts>}.
+import { execFile, execFileSync } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { analyzeBlastRadius } from './blast-radius.mjs';
+import { offlineDockerRunner, unpackExact } from './runtime.mjs';
+
+const exec = promisify(execFile);
+const sha = /^[0-9a-f]{40}$/;
+const js = /\.[cm]?js$/;
+const testPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?js$/;
+const fail = code => { throw Object.assign(new Error(code), { code }); };
+const bounded = { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 };
+
+// Runs in a parser-only child with Node 22's bundled Acorn. Candidate source
+// is stdin data, never a module import or executable argument on the host.
+function inspectJs(parse, source, path) {
+  const tokens = [];
+  const options = { ecmaVersion: 'latest', locations: true, onToken: tokens };
+  function ast(type) {
+    return parse(source, { ...options, sourceType: type, allowReturnOutsideFunction: type === 'script' });
+  }
+  let tree;
+  try { tree = ast(path.endsWith('.cjs') ? 'script' : 'module'); }
+  catch (err) {
+    if (!path.endsWith('.js')) throw err;
+    tokens.length = 0;
+    tree = ast('script');
+  }
+  const functions = [], mutants = [];
+  const branches = new Set(['IfStatement', 'ForStatement', 'ForOfStatement', 'ForInStatement',
+    'WhileStatement', 'DoWhileStatement', 'CatchClause', 'ConditionalExpression', 'LogicalExpression',
+    'AssignmentPattern']);
+  const replacements = new Map(Object.entries({
+    '<': '<=', '<=': '<', '>': '>=', '>=': '>', '===': '!==', '!==': '===',
+    '==': '!=', '!=': '==', '&&': '||', '||': '&&', '+': '-', '-': '+',
+  }));
+  function mutant(start, end, line, replacement) {
+    mutants.push({ path, start, end, line, original: source.slice(start, end), replacement });
+  }
+  function operator(node) {
+    let lo = 0, hi = tokens.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (tokens[mid].start < node.left.end) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < tokens.length && tokens[i].end <= node.right.start; i++) {
+      const t = tokens[i];
+      if (source.slice(t.start, t.end) === node.operator) {
+        mutant(t.start, t.end, t.loc.start.line, replacements.get(node.operator));
+        return;
+      }
+    }
+  }
+  function walk(node, parent, fn) {
+    if (!node?.type) return;
+    if (['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type)) {
+      const inner = { name: node.id?.name ?? parent?.id?.name ?? parent?.key?.name ?? '<anonymous>',
+        start: node.loc.start.line, end: node.loc.end.line, complexity: 1, nested: [] };
+      if (fn) fn.nested.push([inner.start, inner.end]);
+      functions.push(inner);
+      fn = inner;
+    }
+    if (fn && (branches.has(node.type) || (node.type === 'SwitchCase' && node.test) ||
+        (node.type === 'AssignmentExpression' && ['&&=', '||=', '??='].includes(node.operator)) ||
+        node.optional === true)) fn.complexity++;
+    if (['BinaryExpression', 'LogicalExpression'].includes(node.type) && replacements.has(node.operator)) {
+      operator(node);
+    } else if (node.type === 'Literal' && typeof node.value === 'boolean' &&
+        (parent?.key !== node || parent.computed)) {
+      mutant(node.start, node.end, node.loc.start.line, String(!node.value));
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) for (const child of value) walk(child, node, fn);
+      else if (value && typeof value === 'object' && value.type) walk(value, node, fn);
+    }
+  }
+  walk(tree, null, null);
+  return { functions, mutants };
+}
+
+export function inspectEditedJs({ path, source, hunks }) {
+  if (typeof source !== 'string' || typeof path !== 'string' || !Array.isArray(hunks)) fail('gate_file_invalid');
+  const lines = source.split(/\r\n|[\r\n\u2028\u2029]/).length;
+  if (!hunks.every(h => Array.isArray(h) && h.length === 2 && h.every(Number.isSafeInteger) &&
+      h[1] >= 0 && h[0] >= (h[1] ? 1 : 0) && h[0] <= lines && h[0] + h[1] - 1 <= lines)) fail('gate_hunk_invalid');
+  const program = `const {parse}=require('internal/deps/acorn/acorn/dist/acorn');
+    const source=require('node:fs').readFileSync(0,'utf8');
+    process.stdout.write(JSON.stringify((${inspectJs})(parse,source,process.argv[1])));`;
+  let parsed;
+  try {
+    parsed = JSON.parse(execFileSync(process.execPath, ['--expose-internals', '-e', program, '--', path],
+      { ...bounded, env: {}, input: source, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }));
+  } catch (cause) {
+    throw new Error('gate_source_unparseable', { cause });
+  }
+  const owns = (fn, n) => !fn.nested.some(([a, b]) => a < n && n < b);
+  const functions = parsed.functions.filter(fn => hunks.some(([start, count]) => {
+    if (!count) return fn.start <= start && start < fn.end &&
+      !fn.nested.some(([a, b]) => a <= start && start < b);
+    for (let n = Math.max(fn.start, start); n <= Math.min(fn.end, start + count - 1); n++) {
+      if (owns(fn, n)) return true;
+    }
+    return false;
+  }));
+  const mutants = parsed.mutants.filter(m => hunks.some(([s, n]) => s <= m.line && m.line < s + n));
+  return { functions, mutants };
+}
+
+export async function evaluateCrapGate({ files }, run) {
+  const changed = files.flatMap(file => inspectEditedJs(file).functions.map(f => ({ path: file.path, ...f })));
+  if (!changed.length) return { ok: true, functions: [] };
+  const baseline = await run({ coverage: true });
+  if (baseline.exit !== 0 || !(baseline.passed > 0) || !baseline.coverage) fail('crap_baseline_invalid');
+  const hits = new Map(Object.entries(baseline.coverage).map(([path, lines]) => [path, new Set(lines)]));
+  const functions = changed.map(({ path, name, start, end, nested, complexity }) => {
+    let total = 0, covered = 0;
+    for (let n = start; n <= end; n++) {
+      if (nested.some(([a, b]) => a < n && n < b)) continue;
+      total++;
+      if (hits.get(path)?.has(n)) covered++;
+    }
+    const coverage = covered / total;
+    return { path, name, start, end, complexity, coverage, crap: complexity ** 2 * (1 - coverage) ** 3 + complexity };
+  });
+  return { ok: functions.every(f => f.crap <= 30), functions };
+}
+
+// This reporter executes in the test-runner parent inside the disposable
+// sandbox. Ignore child stdout and the per-file (non-aggregate) summaries.
+async function* reporter(events) {
+  let coverage, assertionFailure = false, otherFailure = false;
+  for await (const { type, data } of events) {
+    if (type === 'test:fail') {
+      const err = data.details?.error;
+      if (err?.cause?.code === 'ERR_ASSERTION') assertionFailure = true;
+      else if (err?.failureType !== 'subtestsFailed') otherFailure = true;
+    }
+    if (type === 'test:coverage') {
+      const prefix = `${data.summary.workingDirectory}/`;
+      coverage = Object.fromEntries(data.summary.files.filter(f => f.path.startsWith(prefix))
+        .map(f => [f.path.slice(prefix.length), f.lines.filter(l => l.count > 0).map(l => l.line)]));
+    }
+    if (type === 'test:summary' && data.file === undefined) {
+      yield JSON.stringify({ passed: data.counts.passed, assertionFailure: assertionFailure && !otherFailure, coverage });
+    }
+  }
+}
+const dataModule = code => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+
+export function nodeTestArgv(tests, { coverage, preload } = {}) {
+  if (!Array.isArray(tests) || !tests.length || !tests.every(path => typeof path === 'string' &&
+      !path.startsWith('-') && !isAbsolute(path) && !path.split('/').some(s => !s || s === '.' || s === '..') &&
+      !/[\x00-\x1f\\*?[\]{}]/.test(path) && js.test(path))) fail('gate_tests_invalid');
+  return ['node', '--test', `--test-reporter=${dataModule(`export default ${reporter}`)}`,
+    ...(coverage ? ['--experimental-test-coverage'] : []), ...(preload ? [`--import=${dataModule(preload)}`] : []),
+    '--', ...tests];
+}
+
+async function git(worktree, ...args) {
+  return (await exec('git', ['--no-replace-objects', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=/dev/null', '-C', worktree, ...args], { ...bounded, env: {
+    PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_SOURCE: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  } })).stdout;
+}
+
+async function diffSubject(job, root) {
+  const { worktree, base_sha: base, candidate_sha: head } = job;
+  await git(worktree, 'merge-base', '--is-ancestor', base, head);
+  const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'];
+  const paths = (await git(worktree, ...diff, '--name-only', '-z', base, head, '--')).split('\0').filter(Boolean);
+  const risk = analyzeBlastRadius({ repoRoot: root, changedPaths: paths });
+  const files = [];
+  for (const path of paths.filter(p => js.test(p) && !testPath.test(p))) {
+    const absolute = join(root, path);
+    const entry = await lstat(absolute).catch(err => err.code === 'ENOENT' ? null : Promise.reject(err));
+    if (!entry) continue; // Removed functions have no candidate score or mutant.
+    if (!entry.isFile() || await realpath(absolute) !== absolute) fail('gate_source_invalid');
+    const patch = await git(worktree, ...diff, '--text', '--no-color', '--unified=0', '--inter-hunk-context=0',
+      base, head, '--', path);
+    const hunks = Array.from(patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm),
+      m => [Number(m[1]), Number(m[2] ?? 1)]);
+    if (hunks.length) files.push({ path, source: new TextDecoder('utf-8', { fatal: true }).decode(await readFile(absolute)), hunks });
+  }
+  return { files, riskLevel: risk.truncated ? 'high' : risk.riskLevel };
+}
+
+// Only the trusted operator supplies the job, image and test list. Actual test
+// execution always goes through the same rootless, read-only L1 Docker runner.
+export async function runGateJob(job, evaluate, options) {
+  if (!job || !sha.test(job.base_sha) || !sha.test(job.candidate_sha) ||
+      !/^[1-9]\d*$/.test(job.task_id) || !isAbsolute(job.worktree ?? '') || !isAbsolute(job.journal ?? '') ||
+      !/^sha256:[a-f0-9]{64}$/.test(job.image) || !Number.isSafeInteger(job.timeoutMs) || job.timeoutMs < 1) {
+    fail('gate_job_invalid');
+  }
+  nodeTestArgv(job.tests);
+  const rel = relative(await realpath(job.worktree), await realpath(job.journal));
+  if (!rel.startsWith(`..${sep}`) && rel !== '..') fail('gate_journal_inside_candidate');
+  const scratch = await mkdtemp(join(tmpdir(), 'shima-'));
+  try {
+    const root = join(scratch, 'candidate');
+    await mkdir(root);
+    await unpackExact(job.worktree, job.candidate_sha, join(scratch, 'tree.tar'), root);
+    const subject = await diffSubject(job, root);
+    const check = offlineDockerRunner(job.journal, options);
+    const evidence = [];
+    const gate = await evaluate(subject, async request => {
+      const result = await check(job, { l1Profile: 'node', check: {
+        cwd: '.', image: job.image, timeoutMs: job.timeoutMs, mounts: job.mounts,
+        argv: nodeTestArgv(job.tests, request),
+      } });
+      evidence.push(result.evidence);
+      const log = await readFile(join(job.journal, result.evidence.file), 'utf8');
+      if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
+      const report = JSON.parse(log.trim());
+      return { ...report, exit: result.evidence.exit };
+    });
+    return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function gateCli(evaluate) {
+  if (process.argv.length !== 3) fail('gate_operator_job_required');
+  const report = await runGateJob(JSON.parse(await readFile(resolve(process.argv[2]), 'utf8')), evaluate);
+  console.log(JSON.stringify(report));
+  process.exitCode = report.ok ? 0 : 1;
+}
+
+if (import.meta.main) await gateCli(evaluateCrapGate);
