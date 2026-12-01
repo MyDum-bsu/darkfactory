@@ -228,6 +228,7 @@ export function createRouter(deps) {
   const snapshotImpl = deps.snapshotImpl ?? defaultSnapshot;
   const downloadFileImpl = deps.downloadFileImpl ?? defaultDownloadFile;
   const needsYouSync = deps.needsYouSync ?? null;
+  const herdrQuizRelay = deps.herdrQuizRelay ?? null;
   const loadRolesImpl = deps.loadRolesImpl ?? defaultLoadRoles;
   const now = deps.now ?? Date.now;
   const randomToken = deps.randomToken ?? (() => randomBytes(12).toString('hex'));
@@ -609,6 +610,13 @@ export function createRouter(deps) {
       return;
     }
     const rawText = typeof message.text === 'string' ? message.text : null;
+    if (herdrQuizRelay && typeof herdrQuizRelay.submitQuizWriteIn === 'function') {
+      const handled = await herdrQuizRelay.submitQuizWriteIn(message, () => customReplyAnswer(api, message, signal), signal);
+      if (handled) {
+        store.setInboundStatus(updateId, 'done');
+        return;
+      }
+    }
     if (needsYouSync && typeof needsYouSync.handleReply === 'function') {
       const handled = await needsYouSync.handleReply(message, () => customReplyAnswer(api, message, signal), signal, updateId);
       if (handled) {
@@ -667,6 +675,10 @@ export function createRouter(deps) {
     const threadId = threadOf(message);
     try {
       const data = typeof callback.data === 'string' ? callback.data : '';
+      if (data.startsWith('hq:')) {
+        await herdrQuizRelay?.submitQuizChoice(callback, signal);
+        return;
+      }
       if (data.startsWith('q:')) {
         if (needsYouSync && typeof needsYouSync.handleCallback === 'function') {
           await needsYouSync.handleCallback(callback, signal, updateId);

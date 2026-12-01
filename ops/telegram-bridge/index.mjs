@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadRoles } from '../herdr/roles-registry.mjs';
 import { loadConfig } from './config.mjs';
+import { createHerdrQuizRelay } from './herdr-quiz-relay.mjs';
 import { createNeedsYouSync } from './needs-you-sync.mjs';
 import { createRouter } from './router.mjs';
 import { openStore } from './store.mjs';
@@ -29,6 +30,8 @@ export async function dispatchOnce(store, api, signal) {
   }
   const cardGate = store.needsYou?.prepareDispatch?.(job);
   if (cardGate?.card && !cardGate.send) return true;
+  const quizGate = store.herdrQuiz?.prepareDispatch?.(job);
+  if (quizGate?.card && !quizGate.send) return true;
   try {
     const result = await api.call(job.method, job.params, signal);
     store.markSent(job, result);
@@ -170,10 +173,17 @@ export async function main(env = process.env) {
     ownerWriteToken: config.DF_CONTROL_ROOM_WRITE_TOKEN,
     ownerId: config.ownerId,
   }) : null;
+  const herdrQuizRelay = config.TELEGRAM_HERDR_QUIZ_HOSTS ? createHerdrQuizRelay({
+    store,
+    api,
+    hosts: config.TELEGRAM_HERDR_QUIZ_HOSTS,
+    ownerId: config.ownerId,
+  }) : null;
   const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
   const stateHome = env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state');
   const router = createRouter({
     needsYouSync,
+    herdrQuizRelay,
     rolesPath: config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json'),
     hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
     inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
@@ -190,6 +200,7 @@ export async function main(env = process.env) {
   try {
     const running = [pollLoop(store, api, router, controller.signal), dispatchLoop(store, api, controller.signal)];
     if (needsYouSync) running.push(needsYouSync.run(controller.signal));
+    if (herdrQuizRelay) running.push(herdrQuizRelay.run(controller.signal));
     try {
       await Promise.all(running);
     } finally {
