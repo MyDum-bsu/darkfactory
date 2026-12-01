@@ -60,6 +60,13 @@ function optionalUrl(source, key) {
   return value;
 }
 
+function optionalWriteToken(source, key) {
+  if (!Object.hasOwn(source, key)) return undefined;
+  const value = source[key];
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512 || !/^[\x21-\x7e]+$/.test(value)) failure();
+  return value;
+}
+
 function optionalGceName(source, key) {
   if (!Object.hasOwn(source, key)) return undefined;
   const value = source[key];
@@ -96,6 +103,17 @@ export function loadConfig(env = process.env) {
   for (const key of ['TELEGRAM_ASR_URL', 'TELEGRAM_WORKER_PROBE_URL']) {
     const value = optionalUrl(source, key);
     if (value !== undefined) config[key] = value;
+  }
+  if (Object.hasOwn(source, 'DF_CONTROL_ROOM_URL')) {
+    const value = optionalUrl(source, 'DF_CONTROL_ROOM_URL');
+    const parsed = new URL(value);
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) failure();
+    config.DF_CONTROL_ROOM_URL = parsed.href;
+  }
+  const ownerWriteToken = optionalWriteToken(source, 'DF_CONTROL_ROOM_WRITE_TOKEN');
+  if (ownerWriteToken !== undefined) {
+    if (config.DF_CONTROL_ROOM_URL === undefined) failure();
+    config.DF_CONTROL_ROOM_WRITE_TOKEN = ownerWriteToken;
   }
   const instance = optionalGceName(source, 'TELEGRAM_WORKER_GCE_INSTANCE');
   const zone = optionalGceName(source, 'TELEGRAM_WORKER_GCE_ZONE');

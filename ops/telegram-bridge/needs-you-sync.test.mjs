@@ -420,6 +420,7 @@ test('callback tokens expire after twenty-four hours by the injected clock witho
   const card = sentCards(fx.api)[0];
   const review = flattenedButtons(card).find(button => button.text === 'Review');
   fx.advanceClock(24 * 60 * 60 * 1000 + 1);
+  fx.control.state.snapshot = fx.snapshot([questionRow()]);
   fx.store.ingest([callbackUpdate(20, review.callback_data, { messageId: card.result.message_id })]);
   await fx.router.processInbound(fx.store, fx.api);
   assert.equal(posts(fx.control).length, 0);
@@ -558,11 +559,16 @@ test('a transient 503 leaves consumed_at null and a fresh tap retries with the s
   assert.ok(consumedAfterFailure.length > 0, 'expected a claim row after the attempted write');
   assert.ok(consumedAfterFailure.every(row => row.consumed_at === null), '503 must not consume the idempotency claim');
 
+  const approve = flattenedButtons(card).find(button => button.text === 'Approve');
+  fx.store.ingest([callbackUpdate(21, approve.callback_data, { messageId: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  assert.equal(posts(fx.control).length, 1, 'sibling option must not replace an ambiguous pinned payload');
+
   fx.control.state.postResponder = async call => Response.json({
     ok: true,
     results: [{ id: call.body.items[0].id, status: 'applied' }],
   });
-  fx.store.ingest([callbackUpdate(21, review.callback_data, { messageId: card.result.message_id })]);
+  fx.store.ingest([callbackUpdate(22, review.callback_data, { messageId: card.result.message_id })]);
   await fx.router.processInbound(fx.store, fx.api);
   assert.equal(posts(fx.control).length, 2, 'fresh tap after 503 must retry');
   const retryKey = firstPostItem(posts(fx.control)[1]).idempotencyKey;
@@ -690,6 +696,355 @@ test('custom replies require a tap, exact reply target, owner and topic; voice t
   assert.ok(fx.api.calls.every(call => !call.params?.text?.includes('spoken answer')), 'voice transcript must not be broadcast');
   const inboxEntries = await readdir(fx.inboxDir).catch(error => error?.code === 'ENOENT' ? [] : Promise.reject(error));
   assert.deepEqual(inboxEntries, [], 'custom voice transcription must not save the voice file');
+});
+
+test('an ambiguous claimed card send is never replayed and ordinary outbox jobs continue', async t => {
+  const fx = await fixture(t, { items: [questionRow()] });
+  await fx.sync.pollOnce();
+  fx.store.enqueue('ordinary-regression', 'sendMessage', {
+    chat_id: group,
+    message_thread_id: needsThread,
+    text: 'ordinary bridge message',
+  });
+  const originalCall = fx.api.call;
+  let failCardSend = true;
+  fx.api.call = async (method, params) => {
+    if (failCardSend && method === 'sendMessage' && params.text.includes('Release')) {
+      failCardSend = false;
+      throw Object.assign(new Error('synthetic ambiguous telegram failure'), { code: 'telegram_unavailable' });
+    }
+    return originalCall(method, params);
+  };
+
+  assert.equal(await dispatchOnce(fx.store, fx.api), true);
+  const afterFailure = rows(fx.dbPath, 'SELECT method,payload,status FROM outbox_queue ORDER BY id');
+  assert.equal(afterFailure[0].status, 'failed', 'ambiguous card send leaves no replayable pending job');
+  assert.equal(afterFailure[1].status, 'pending');
+
+  assert.equal(await dispatchOnce(fx.store, fx.api), true);
+  const sends = fx.api.calls.filter(call => call.method === 'sendMessage');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].params.text, 'ordinary bridge message');
+  const finalRows = rows(fx.dbPath, 'SELECT status FROM outbox_queue ORDER BY id');
+  assert.deepEqual(finalRows.map(row => row.status), ['failed', 'sent']);
+});
+
+test('authoritative disappearance cancels an unsent card and resolves an in-flight send after delivery', async t => {
+  const pendingFx = await fixture(t, { items: [questionRow()] });
+  await pendingFx.sync.pollOnce();
+  pendingFx.control.state.snapshot = pendingFx.snapshot([]);
+  await pendingFx.sync.pollOnce();
+  assert.equal(rows(pendingFx.dbPath, 'SELECT status FROM outbox_queue')[0].status, 'cancelled');
+  assert.equal(pendingFx.api.calls.length, 0, 'unsent disappeared card must not be delivered');
+
+  const fx = await fixture(t, { items: [questionRow()] });
+  await fx.sync.pollOnce();
+  const originalCall = fx.api.call;
+  let releaseSend;
+  const sendGate = new Promise(resolve => { releaseSend = resolve; });
+  let firstSend = true;
+  fx.api.call = async (method, params) => {
+    if (firstSend && method === 'sendMessage') {
+      firstSend = false;
+      await sendGate;
+    }
+    return originalCall(method, params);
+  };
+  const dispatching = dispatchOnce(fx.store, fx.api);
+  for (let i = 0; i < 100 && firstSend; i += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(firstSend, false, 'card send did not enter its in-flight window');
+  fx.control.state.snapshot = fx.snapshot([]);
+  await fx.sync.pollOnce();
+  releaseSend();
+  assert.equal(await dispatching, true);
+  await fx.drain();
+  assert.equal(sentCards(fx.api).length, 1);
+  assert.equal(edits(fx.api).length, 1);
+  assert.match(edits(fx.api)[0].params.text, /Resolved in Herdr/);
+});
+
+test('an interrupted claim is fail-closed then explicitly retryable after claim expiry without an automatic write', async t => {
+  const fx = await publishedFixture(t, [questionRow()]);
+  const card = sentCards(fx.api)[0];
+  const review = flattenedButtons(card).find(button => button.text === 'Review');
+  const db = new DatabaseSync(fx.dbPath);
+  try {
+    db.prepare('UPDATE callback_tokens SET consumed_at=? WHERE token=?').run(fx.getClock(), review.callback_data);
+    db.prepare(`UPDATE notified_needs_you SET state='claiming',claim_token=?,claim_type='option',
+      claim_started_at=?,updated_at=? WHERE item_id=?`).run(review.callback_data, fx.getClock(), fx.getClock(), 'board:q1');
+  } finally {
+    db.close();
+  }
+
+  fx.advanceClock(11 * 60 * 1000);
+  fx.control.state.snapshot = fx.snapshot([questionRow()]);
+  await fx.sync.pollOnce();
+  assert.equal(posts(fx.control).length, 0, 'recovery must not automatically POST');
+  assert.ok(consumedAtValues(fx.dbPath).every(row => row.consumed_at === null));
+  await fx.drain();
+  assert.equal(edits(fx.api).length, 1);
+  assert.match(edits(fx.api)[0].params.text, /tap the same option to retry/);
+});
+
+test('pre-existing needs-you tables migrate additively without breaking legacy callback tokens', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const seed = new DatabaseSync(dbPath);
+  seed.exec(`CREATE TABLE notified_needs_you(notification_key TEXT PRIMARY KEY,notified_at INTEGER NOT NULL) STRICT;
+    CREATE TABLE callback_tokens(token TEXT PRIMARY KEY,action TEXT NOT NULL,expires_at INTEGER NOT NULL) STRICT;`);
+  seed.prepare('INSERT INTO callback_tokens(token,action,expires_at) VALUES(?,?,?)')
+    .run('0123456789abcdef01234567', '{"kind":"wake","update":1}', Date.now() + 60 * 60 * 1000);
+  seed.close();
+
+  const store = openStore(dbPath, identity);
+  try {
+    const callbackColumns = rows(dbPath, 'PRAGMA table_info(callback_tokens)').map(row => row.name);
+    const cardColumns = rows(dbPath, 'PRAGMA table_info(notified_needs_you)').map(row => row.name);
+    for (const column of ['item_key', 'option_index', 'consumed_at']) assert.ok(callbackColumns.includes(column), column);
+    for (const column of ['origin', 'item_id', 'blocks_json', 'delivery_message_id', 'state']) assert.ok(cardColumns.includes(column), column);
+    assert.equal(store.takeCallbackToken('0123456789abcdef01234567'), '{"kind":"wake","update":1}');
+  } finally {
+    store.close();
+  }
+});
+
+test('cards redact secrets email home paths and bidi controls and never expose unsafe exact options', async t => {
+  const row = questionRow({
+    options: ['Review', 'Approve\u202e'],
+    evidence: [
+      'owner@example.test and owner%40example.test',
+      '/home/alice/private/trace',
+      `literal credential ${writeToken}`,
+      'authorization: Bearer abcdef1234567890',
+      'bidi \u202e control',
+    ].join('\n'),
+  });
+  const fx = await publishedFixture(t, [row]);
+  const text = sentCards(fx.api)[0].params.text;
+  for (const forbidden of ['owner@example.test', 'owner%40example.test', '/home/alice', writeToken, 'abcdef1234567890', '\u202e']) {
+    assert.equal(text.includes(forbidden), false, `unredacted ${forbidden}`);
+  }
+  assert.match(text, /\[redacted-email\]/);
+  assert.match(text, /\[redacted-home\]/);
+  assert.match(text, /\[REDACTED\]/);
+  const labels = flattenedButtons(sentCards(fx.api)[0]).map(button => button.text);
+  assert.ok(labels.includes('Review'));
+  assert.equal(labels.includes('Approve\u202e'), false);
+});
+
+test('a tap revalidates the current snapshot and a changed option cannot write', async t => {
+  const original = questionRow();
+  const fx = await publishedFixture(t, [original]);
+  const card = sentCards(fx.api)[0];
+  const review = flattenedButtons(card).find(button => button.text === 'Review');
+  fx.control.state.snapshot = fx.snapshot([questionRow({ options: ['Approve'] })]);
+  await fx.sync.pollOnce();
+  fx.store.ingest([callbackUpdate(20, review.callback_data, { messageId: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  assert.equal(posts(fx.control).length, 0);
+  assert.ok(consumedAtValues(fx.dbPath).every(row => row.consumed_at === null), 'failed revalidation must release the claim');
+});
+
+test('high escape-expansion cards and receipt edits remain within one Telegram message', async t => {
+  const row = questionRow({
+    title: '"'.repeat(420),
+    prompt: '"'.repeat(900),
+    evidence: 'Evidence\n' + '<&"'.repeat(700),
+  });
+  const fx = await publishedFixture(t, [row]);
+  const card = sentCards(fx.api)[0];
+  assert.ok(card.params.text.length <= 3900, `initial card too long: ${card.params.text.length}`);
+  assert.match(card.params.text, /\[WARNING\]/);
+  assert.match(card.params.text, /<blockquote expandable>/);
+  const review = flattenedButtons(card).find(button => button.text === 'Review');
+  fx.store.ingest([callbackUpdate(20, review.callback_data, { messageId: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  await fx.drain();
+  const receipt = edits(fx.api).find(edit => edit.params.text.includes('Receipt: applied'));
+  assert.ok(receipt, 'applied receipt edit missing');
+  assert.ok(receipt.params.text.length <= 3900, `receipt edit too long: ${receipt.params.text.length}`);
+});
+
+test('malformed non-string question ids and non-question kinds never produce write buttons', async t => {
+  const malformed = questionRow({ action: { type: 'answer', questionId: { toString: null } } });
+  const blocked = questionRow({ id: 'board:blocked', kind: 'blocked_task' });
+  const fx = await publishedFixture(t, [malformed, blocked]);
+  assert.equal(sentCards(fx.api).length, 2);
+  assert.equal(flattenedButtons(sentCards(fx.api)[0]).length, 0);
+  assert.equal(flattenedButtons(sentCards(fx.api)[1]).length, 0);
+});
+
+test('queued card sends and edits are sinked when the active origin is disabled or different after reopen', async t => {
+  const disabled = await fixture(t, { items: [questionRow()] });
+  await disabled.sync.pollOnce();
+  disabled.closeStore();
+  const disabledStore = openStore(disabled.dbPath, identity);
+  t.after(() => { try { disabledStore.close(); } catch {} });
+  assert.equal(await dispatchOnce(disabledStore, disabled.api), true);
+  assert.equal(disabled.api.calls.length, 0, 'disabled origin must not leak a queued card');
+  assert.equal(rows(disabled.dbPath, 'SELECT status FROM outbox_queue')[0].status, 'failed');
+
+  const fx = await publishedFixture(t, [questionRow()]);
+  fx.control.state.snapshot = fx.snapshot([]);
+  await fx.sync.pollOnce();
+  assert.equal(rows(fx.dbPath, "SELECT status FROM outbox_queue WHERE method='editMessageText'")[0].status, 'pending');
+  fx.closeStore();
+  const reopened = openStore(fx.dbPath, identity);
+  t.after(() => { try { reopened.close(); } catch {} });
+  const createNeedsYouSync = await loadCreateNeedsYouSync();
+  createNeedsYouSync({
+    store: reopened,
+    baseUrl: 'https://control.example.test',
+    ownerWriteToken: writeToken,
+    ownerId: owner,
+    fetchImpl: fx.control.fetchImpl,
+    now: fx.getClock,
+    sleep: async () => {},
+  });
+  assert.equal(await dispatchOnce(reopened, fx.api), true);
+  assert.equal(edits(fx.api).length, 0, 'foreign configured origin must not send a prior edit');
+  assert.equal(rows(fx.dbPath, "SELECT status FROM outbox_queue WHERE method='editMessageText'")[0].status, 'failed');
+});
+
+test('valid needs-you edit completion stores only a minimal Telegram receipt', async t => {
+  const fx = await publishedFixture(t, [questionRow()]);
+  fx.control.state.snapshot = fx.snapshot([]);
+  await fx.sync.pollOnce();
+  const originalCall = fx.api.call;
+  fx.api.call = async (method, params) => {
+    const result = await originalCall(method, params);
+    if (method === 'editMessageText') return { ...result, chat: { id: 'machine-chat' }, from: { id: 'machine-user' }, raw: 'sentinel' };
+    return result;
+  };
+  await fx.drain();
+  const editRow = rows(fx.dbPath, "SELECT status,result FROM outbox_queue WHERE method='editMessageText'")[0];
+  assert.equal(editRow.status, 'sent');
+  const receipt = JSON.parse(editRow.result);
+  assert.equal(receipt.chat, undefined);
+  assert.equal(receipt.from, undefined);
+  assert.equal(receipt.raw, undefined);
+  assert.ok(receipt.message_id !== undefined || receipt.ok === true);
+});
+
+test('a deferred preflight GET cannot write after authoritative disappearance or token expiry', async t => {
+  for (const mode of ['disappearance', 'expiry']) {
+    const fx = await publishedFixture(t, [questionRow()]);
+    const card = sentCards(fx.api)[0];
+    const review = flattenedButtons(card).find(button => button.text === 'Review');
+    let releaseGet;
+    const gate = new Promise(resolve => { releaseGet = resolve; });
+    let firstRevalidation = true;
+    fx.control.state.getResponder = async () => {
+      if (!firstRevalidation) return Response.json(fx.control.state.snapshot);
+      firstRevalidation = false;
+      await gate;
+      return Response.json(fx.snapshot([questionRow()]));
+    };
+    fx.store.ingest([callbackUpdate(20, review.callback_data, { messageId: card.result.message_id })]);
+    const processing = fx.router.processInbound(fx.store, fx.api);
+    for (let i = 0; i < 100 && fx.control.state.calls.filter(call => call.method === 'GET').length < 2; i += 1) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (mode === 'disappearance') {
+      fx.control.state.snapshot = fx.snapshot([]);
+      await fx.sync.pollOnce();
+    } else {
+      fx.advanceClock(24 * 60 * 60 * 1000 + 1);
+    }
+    releaseGet();
+    await processing;
+    assert.equal(posts(fx.control).length, 0, `${mode} crossed the preflight GET boundary`);
+  }
+});
+
+test('a transient custom write stays armed, wrong retry cannot burn it, and the original answer explicitly retries', async t => {
+  const fx = await publishedFixture(t, [questionRow()]);
+  const card = sentCards(fx.api)[0];
+  const custom = flattenedButtons(card).find(button => button.text === 'Reply custom');
+  fx.store.ingest([callbackUpdate(20, custom.callback_data, { messageId: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  await fx.drain();
+
+  let failures = 1;
+  fx.control.state.postResponder = async call => {
+    if (failures > 0) {
+      failures -= 1;
+      return Response.json({ ok: false, error: 'synthetic outage' }, { status: 503 });
+    }
+    return Response.json({ ok: true, results: [{ id: call.body.items[0].id, status: 'applied' }] });
+  };
+  fx.store.ingest([ownerMessage(21, { text: 'right answer', replyTo: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  assert.equal(posts(fx.control).length, 1);
+  assert.notEqual(rows(fx.dbPath, 'SELECT consumed_at FROM callback_tokens WHERE token=?', [custom.callback_data])[0].consumed_at, null);
+  await fx.drain();
+  const retryEdit = edits(fx.api).at(-1);
+  assert.deepEqual(retryEdit.params.reply_markup.inline_keyboard, [], 'armed custom retry must not re-offer sibling buttons');
+
+  fx.store.ingest([ownerMessage(22, { text: 'wrong answer', replyTo: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  assert.equal(posts(fx.control).length, 1, 'different ambiguous custom reply must not POST');
+  assert.equal(rows(fx.dbPath, 'SELECT state FROM notified_needs_you')[0].state, 'delivered', 'wrong retry must not terminate the card');
+  await fx.drain();
+  assert.ok(edits(fx.api).some(edit => edit.params.text.includes('different reply cannot be retried safely')), 'conflict retry instruction must reach Telegram');
+
+  fx.store.ingest([ownerMessage(23, { text: 'right answer', replyTo: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  assert.equal(posts(fx.control).length, 2, 'original custom answer must remain retryable');
+  assert.equal(firstPostItem(posts(fx.control)[1]).answer, 'right answer');
+  await fx.drain();
+  assert.ok(edits(fx.api).some(edit => edit.params.text.includes('Receipt: applied')));
+});
+
+test('a transient resolution edit failure retries the same edit after reopen without another card or POST', async t => {
+  const fx = await publishedFixture(t, [questionRow()]);
+  fx.control.state.snapshot = fx.snapshot([]);
+  await fx.sync.pollOnce();
+  const originalCall = fx.api.call;
+  let failFirstEdit = true;
+  fx.api.call = async (method, params) => {
+    if (failFirstEdit && method === 'editMessageText') {
+      failFirstEdit = false;
+      throw Object.assign(new Error('synthetic transient telegram failure'), { code: 'telegram_unavailable' });
+    }
+    return originalCall(method, params);
+  };
+  await assert.rejects(dispatchOnce(fx.store, fx.api), /synthetic transient/);
+  assert.equal(rows(fx.dbPath, "SELECT status FROM outbox_queue WHERE method='editMessageText'")[0].status, 'pending');
+  fx.closeStore();
+  const reopened = openStore(fx.dbPath, identity);
+  t.after(() => { try { reopened.close(); } catch {} });
+  const createNeedsYouSync = await loadCreateNeedsYouSync();
+  createNeedsYouSync({
+    store: reopened,
+    baseUrl,
+    ownerWriteToken: writeToken,
+    ownerId: owner,
+    fetchImpl: fx.control.fetchImpl,
+    now: fx.getClock,
+    sleep: async () => {},
+  });
+  assert.equal(await dispatchOnce(reopened, fx.api), true);
+  assert.equal(sentCards(fx.api).length, 1, 'edit retry must not send another card');
+  assert.equal(edits(fx.api).length, 1, 'exactly one edit attempt reached Telegram');
+  assert.match(edits(fx.api)[0].params.text, /Resolved in Herdr/);
+  assert.deepEqual(edits(fx.api)[0].params.reply_markup, { inline_keyboard: [] });
+  assert.equal(posts(fx.control).length, 0);
+});
+
+test('a reply to a known but resolved card is swallowed without ASR or fallback routing', async t => {
+  const fx = await publishedFixture(t, [questionRow()]);
+  const card = sentCards(fx.api)[0];
+  fx.control.state.snapshot = fx.snapshot([]);
+  await fx.sync.pollOnce();
+  await fx.drain();
+  const before = fx.api.calls.length;
+  fx.store.ingest([ownerMessage(30, { text: '/new latex', replyTo: card.result.message_id })]);
+  await fx.router.processInbound(fx.store, fx.api);
+  await fx.drain();
+  assert.equal(fx.api.calls.length, before, 'resolved card reply must not fall through to command routing');
+  assert.equal(fx.asrCalls.length, 0);
+  assert.equal(posts(fx.control).length, 0);
 });
 
 test('control-room sync configuration is opt-in, strict-origin, write-token separated and env-file scoped', async t => {
