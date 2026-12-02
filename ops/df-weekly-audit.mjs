@@ -22,20 +22,28 @@ const text = s => typeof s === 'string' && !!s.trim();
 const rate = (n, total) => total ? n / total : null;
 const rankedCauses = counts => [...counts].map(([cause, count]) => ({ cause, count }))
   .sort((a, b) => b.count - a.count || compare(a.cause, b.cause));
-const familyPatterns = [
-  ['Devin-Fusion', /^fusion-/],
-  ['Astra', /^(?:gpt-[\d.]+-)?astra(?:-|$)/],
-  ['Sol', /^(?:gpt-[\d.]+-)?sol(?:-|$)/],
-  ['SWE-2.1', /^swe-2(?:\.1)?(?:-|$)/],
-  ['DeepSeek', /^deepseek(?:-|$)/],
-  ['Gemini-4', /^gemini-4(?:-|$)/],
-  ['Claude-5.5', /^claude-(?:opus|sonnet)-5[.-]5(?:-|$)/],
-  ['GLM-5', /^glm-5(?:\.\d+)?(?:-|$)/],
-];
-const families = [...familyPatterns.map(([name]) => name), 'Other'];
-function family(model) {
-  const id = model.split('/').at(-1).toLowerCase();
-  return familyPatterns.find(([, pattern]) => pattern.test(id))?.[0] ?? 'Other';
+const families = ['gemini', 'claude', 'openai', 'cognition', 'deepseek', 'glm', 'other'];
+function family(model, provider) {
+  const segments = [provider, model].filter(text).join('/').toLowerCase().split('/');
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const id = segments[index];
+    if (id.startsWith('fusion-claude-')) return 'claude';
+    if (id.startsWith('fusion-gpt-')) return 'openai';
+    if (id.startsWith('claude')) return 'claude';
+    if (id.startsWith('gemini')) return 'gemini';
+    if (id.startsWith('glm')) return 'glm';
+    if (id.includes('deepseek')) return 'deepseek';
+    if (id.startsWith('swe-')) return 'cognition';
+    if (id.startsWith('gpt-') || id === 'codex' || /^(?:gpt-[\d.]+-)?(?:astra|sol)(?:-|$)/.test(id)) return 'openai';
+  }
+  const providerName = typeof provider === 'string' ? provider.toLowerCase() : '';
+  if (['acp-devin', 'cognition'].includes(providerName)) return 'cognition';
+  if (['google', 'acp-antigravity-acp'].includes(providerName)) return 'gemini';
+  if (['anthropic', 'agy'].includes(providerName)) return 'claude';
+  if (['openai'].includes(providerName)) return 'openai';
+  if (['opencode-go', 'deepseek'].includes(providerName)) return 'deepseek';
+  if (['acp-zcode-start', 'zcode', 'glm'].includes(providerName)) return 'glm';
+  return 'other';
 }
 
 function weeklyAttempts(rows, inWindow) {
@@ -78,7 +86,7 @@ function quality(attempts) {
     measured += Number(known); passed += Number(first);
     for (const role of SCORE_ROLES) {
       if (!roleInvoked(row, role)) continue;
-      const cell = scorecard[family(row.models[role].model)];
+      const cell = scorecard[family(row.models[role].model, row.models[role].provider)];
       cell.roles[role]++;
       if (role === 'critic' && row.rounds?.gates?.l2 > 0) cell.criticCatches++;
       if (role === 'worker') { cell.workerAttempts++; cell.measured += Number(known); cell.firstPass += Number(first); }

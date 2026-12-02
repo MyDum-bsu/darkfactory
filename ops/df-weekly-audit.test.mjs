@@ -219,7 +219,7 @@ test('a coverage gap alone triggers the same CTO brief from CLI inputs and a sav
   const dir = mkdtempSync(join(tmpdir(), 'df-coverage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const journal = join(dir, 'journal'), saved = join(dir, 'weekly');
-  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-astra'), repo_id: 'tracked' }));
+  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'), repo_id: 'tracked' }));
   const cli = (...args) => JSON.parse(execFileSync(process.execPath, [auditCli, ...args], { encoding: 'utf8' }));
   const args = ['--telemetry', journal, '--now', now, '--expected-repo', 'quiet', '--expected-repo', 'absent'];
   const report = cli(...args);
@@ -253,27 +253,23 @@ test('hook archives private reports; only an actionable --send contacts the uniq
   // The gate mounts /tmp noexec. Only link to image binaries and read-only, checked-in fixtures.
   const fixtures = join(import.meta.dirname, 'local/test-fixtures/evolution');
   symlinkSync(process.execPath, join(bin, 'node'));
-  writeFileSync(join(bin, 'hc'), `#!/usr/bin/env node
-const { appendFileSync } = require('node:fs');
-const args = process.argv.slice(2);
-if (args[0] === '--version') {
-  console.log('hc 1.0.0');
-} else {
-  appendFileSync(process.env.CALLS, JSON.stringify(args) + '\\n');
-  if (JSON.stringify(args) === JSON.stringify(['ls', '--json'])) {
-    const cto = address => ({ address, state: 'live',
-      labels: { 'herdr.space': process.env.SPACE, 'herdr.tab': 'CTO' } });
-    console.log(JSON.stringify({ terminals: [
-      cto('t7'),
-      { address: 't8', state: 'live', labels: { 'herdr.space': process.env.SPACE, 'herdr.tab': 'Other' } },
-      { address: 't9', state: 'finished', labels: { 'herdr.space': process.env.SPACE, 'herdr.tab': 'CTO' } },
-    ] }));
-  } else if (args[0] !== 'send') process.exitCode = 1;
-}
-`, { mode: 0o755 });
+  symlinkSync(join(fixtures, 'hc'), join(bin, 'hc'));
+  const hcFunction = `() {
+  if [[ \${1-} == --version ]]; then
+    printf 'hc 1.0.0\\n'
+  else
+    node -e 'console.log(JSON.stringify(process.argv.slice(1)))' "$@" >>"\${CALLS:?}"
+    if [[ \${1-} == ls && \${2-} == --json && $# -eq 2 ]]; then
+      printf '{"terminals":[{"address":"t7","state":"live","labels":{"herdr.space":"%s","herdr.tab":"CTO"}},{"address":"t8","state":"live","labels":{"herdr.space":"%s","herdr.tab":"Other"}},{"address":"t9","state":"finished","labels":{"herdr.space":"%s","herdr.tab":"CTO"}}]}\\n' "$SPACE" "$SPACE" "$SPACE"
+    elif [[ \${1-} != send ]]; then
+      false
+    fi
+  fi
+}`;
   const env = { HOME: home, PATH: bin, DF_NODE: process.execPath, DF_ARCHIVE_DB: join(home, 'archive'),
     DF_BOARD_TASKS: join(home, 'tasks'), DF_OWNER_SESSION: 'owner', DF_TELEMETRY: join(home, 'rows'),
-    DF_ALLOW_RELEASE_LOOKUP: '1', DF_CTO_SPACE: 'control', CALLS: calls, SPACE: 'control' };
+    DF_ALLOW_RELEASE_LOOKUP: '1', DF_CTO_SPACE: 'control', CALLS: calls, SPACE: 'control',
+    'BASH_FUNC_hc%%': hcFunction };
   const db = new DatabaseSync(env.DF_ARCHIVE_DB);
   db.exec('CREATE TABLE messages(session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at TEXT)');
   db.close();
@@ -306,6 +302,12 @@ if (args[0] === '--version') {
   env.SPACE = 'wrong';
   assert.notEqual(run('--send').status, 0);
   env.SPACE = 'control';
+  const missingSpace = env.DF_CTO_SPACE;
+  delete env.DF_CTO_SPACE;
+  assert.match(run('--send').stderr, /cto_target_missing/);
+  env.DF_CTO_SPACE = '@CTO_SPACE@';
+  assert.match(run('--send').stderr, /cto_target_missing/);
+  env.DF_CTO_SPACE = missingSpace;
   ok('--send');
   assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)), [
     ['ls', '--json'], ['ls', '--json'], ['send', 't7', '--', preview],

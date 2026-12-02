@@ -51,6 +51,7 @@ import { createWorkerRuntime, deterministicRuntimeId, normalizeExecutor } from '
 import { assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
+import { canonicalJson } from './subject.mjs';
 import { adaptiveLocalPlan, ancestorOrNull, baseWorkerFromPolicy, createAttemptLearning, createTriadRouter,
   HARDENED_GIT_CONFIG, hardenedGitEnv, isApprovedWorker, recordPostReviewMemory, resetQueueWorktree,
   shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
@@ -145,13 +146,78 @@ export function createWorkerLearning(options, runtime) {
     } };
 }
 
+const HC_MEMORY_SECTIONS = new Set(['invariants', 'pitfalls']);
+const HC_MEMORY_PROJECT = /^[a-z0-9_-]{1,64}$/;
+const MEMORY_SECTION_ORDER = ['invariants', 'pitfalls', 'dead_ends', 'conventions'];
+
+// D-17 projection for hc workers: only English invariant/pitfall entries are
+// eligible. Non-Latin prose and the operator-only dead-end/convention sections
+// are outside this projection rather than rewritten or summarized.
+function englishMemoryText(text) {
+  const prose = text.replace(/(?<!\p{Script=Greek})[\p{Script=Greek}µ](?!\p{Script=Greek})/gu, '');
+  return !/(?=\p{Letter})(?!\p{Math})\P{Script=Latin}/u.test(prose);
+}
+
+function renderMemoryItems(items) {
+  const blocks = [];
+  for (const section of MEMORY_SECTION_ORDER) {
+    const entries = items.filter(item => item.section === section);
+    if (!entries.length) continue;
+    blocks.push([`[${section}]`, ...entries.map(item =>
+      `- ${item.text} (${item.id}, #${item.source_card}, ${item.verified_sha.slice(0, 8)})`)].join('\n'));
+  }
+  return blocks.join('\n');
+}
+
+function hcProjectMemorySlice(slice, repoId) {
+  if (!slice || typeof slice !== 'object' || Array.isArray(slice) || !Array.isArray(slice.items)) {
+    throw new Error('project_memory_slice_invalid');
+  }
+  if (slice.projectId !== repoId) throw new Error('project_memory_project_mismatch');
+  const items = [];
+  for (const item of slice.items) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item) || typeof item.text !== 'string') {
+      throw new Error('project_memory_slice_invalid');
+    }
+    if (!HC_MEMORY_SECTIONS.has(item.section) || !englishMemoryText(item.text)) continue;
+    items.push({ section: item.section, id: item.id, text: item.text,
+      source_card: String(item.source_card), verified_sha: item.verified_sha });
+  }
+  const truncated = slice.truncated === true;
+  const total = truncated
+    ? Math.max(Number.isSafeInteger(slice.total) ? slice.total : 0, items.length + 1)
+    : items.length;
+  return {
+    projectId: repoId,
+    text: renderMemoryItems(items),
+    digest: createHash('sha256').update(canonicalJson({ projectId: repoId, items })).digest('hex'),
+    ids: items.map(item => item.id),
+    truncated,
+    total,
+    items,
+  };
+}
+
 export async function attemptWorkerPrompt({ runtime, route, attempt, operatorBrief, reviewSpec,
   currentLessons, activeProjectMemory, ...inputs }) {
   const { workerBrief, block } = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
   const hc = runtime === 'hc';
   const lessons = await currentLessons(attempt.repo_id).catch(() => []);
-  return workerIntakePrompt({ ...inputs, runtime, brief: hc && block ? block : workerBrief,
-    projectMemory: hc ? undefined : await activeProjectMemory(`${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`),
+  const memoryKey = `${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`;
+  const memory = hc
+    ? (HC_MEMORY_PROJECT.test(attempt.repo_id ?? '')
+      ? await activeProjectMemory(memoryKey, attempt.repo_id)
+      : undefined)
+    : await activeProjectMemory(memoryKey);
+  const projectMemory = hc && memory ? hcProjectMemorySlice(memory, attempt.repo_id) : memory;
+  const memoryBlock = hc && projectMemory && (projectMemory.items.length || projectMemory.truncated)
+    ? projectMemoryPromptBlock(projectMemory)
+    : null;
+  const projectContext = memoryBlock
+    ? [inputs.projectContext, memoryBlock].filter(text => typeof text === 'string' && text.trim()).join('\n\n')
+    : inputs.projectContext;
+  return workerIntakePrompt({ ...inputs, runtime, projectContext,
+    brief: hc && block ? block : workerBrief, projectMemory,
     lessons: lessons.length ? lessons : undefined });
 }
 
@@ -489,15 +555,27 @@ async function execute() {
   const memoryHmacKey = memoryKeyNeeded
     ? await resolveMemoryHmacKey({ hmacKey: memoryCfg.hmacKey, keyFile: memoryCfg.keyFile })
     : undefined;
-  const currentProjectMemory = async () => memoryStoreDir === null ? null : resolveProjectMemory({
-    storeDir: memoryStoreDir, projectId: p.bb.project, worktree: tree,
-    maxChars: memoryCfg.maxChars ?? DEFAULT_MEMORY_MAX_CHARS });
+  const currentProjectMemory = async projectId => {
+    const raw = memoryStoreDir === null ? null : await resolveProjectMemory({
+      storeDir: memoryStoreDir, projectId, worktree: tree,
+      maxChars: memoryCfg.maxChars ?? DEFAULT_MEMORY_MAX_CHARS });
+    return raw !== null && workerRuntimeKind === 'hc' ? hcProjectMemorySlice(raw, projectId) : raw;
+  };
   // Всегда создаём/читаем pin в root (даже при выключенной памяти: enabled:false),
   // чтобы смена DF_PROJECT_MEMORY_DIR при рестарте не подменила срез той же попытки.
-  const pinnedProjectMemory = pinProjectMemory(currentProjectMemory,
-    { persistDir: root, projectId: p.bb.project });
-  const activeProjectMemory = async key => {
-    const slice = await pinnedProjectMemory(key);
+  const pinnedProjectMemories = new Map();
+  const pinnedProjectMemory = projectId => {
+    let pinned = pinnedProjectMemories.get(projectId);
+    if (pinned === undefined) {
+      pinned = pinProjectMemory(() => currentProjectMemory(projectId), { persistDir: root, projectId });
+      pinnedProjectMemories.set(projectId, pinned);
+    }
+    return pinned;
+  };
+  const activeProjectMemory = async (key, repoId) => {
+    if (repoId === null) return undefined;
+    if (repoId !== undefined && !HC_MEMORY_PROJECT.test(repoId)) return undefined;
+    const slice = await pinnedProjectMemory(repoId ?? p.bb.project)(key);
     return slice && slice.enabled !== false ? slice : undefined;
   };
   const projectMemoryWriter = memoryStoreDir !== null && memoryHmacKey !== undefined
@@ -802,7 +880,8 @@ async function execute() {
     const profile = p.profiles?.[attempt.check_profile];
     if (!profile) throw new Error('Missing approved checks');
     const beforeEffect = beforeAttemptEffect(attempt.task_id, attempt.epoch);
-    const memorySlice = await activeProjectMemory(`${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`);
+    const memorySlice = await activeProjectMemory(`${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`,
+      workerRuntimeKind === 'hc' ? (attempt.repo_id ?? null) : undefined);
     const specInputs = queueModeSpecInputs({ route, attempt,
       operatorBrief: pinned.inputs.get(brief).toString('utf8'), reviewSpec });
     const acceptanceAttempt = { ...attempt, ...await cardFieldInputs(attempt) };
@@ -1145,11 +1224,14 @@ async function execute() {
       // Запись памяти идёт уже после приёмки/закрытия карточки: отказ записи
       // памяти никогда не должен ронять verify() и переводить попытку в uncertain.
       try {
+        const memoryProjectId = workerRuntimeKind === 'hc'
+          ? (HC_MEMORY_PROJECT.test(attempt.repo_id ?? '') ? attempt.repo_id : null)
+          : p.bb.project;
         const memResult = await recordPostReviewMemory({
-          writer: projectMemoryWriter,
+          writer: memoryProjectId === null ? undefined : projectMemoryWriter,
           trustedReceiptDir: memoryCfg.trustedReceiptDir,
           hmacKey: memoryHmacKey,
-          projectId: p.bb.project,
+          projectId: memoryProjectId ?? p.bb.project,
           worktree: tree,
           result,
           reviewReceipt: lastReviewReceipt,
@@ -1191,7 +1273,8 @@ async function execute() {
     const arbiterRunner = isolatedArbiterRunner({ journal: root, beforeEffect,
       prompt: arbiterIntakePrompt(specInputs.reviewSpec, typeof p.arbiterPrompt === 'string' ? p.arbiterPrompt : '',
         undefined,
-        await activeProjectMemory(`${req.task_id}:${req.attempt_id}:${req.epoch}`),
+        await activeProjectMemory(`${req.task_id}:${req.attempt_id}:${req.epoch}`,
+          workerRuntimeKind === 'hc' ? (req.repo_id ?? null) : undefined),
         runnerReviewSpec(req?.arbiter) ?? undefined) });
     const decision = await telemetry.phase('arbiter', () => arbiterRunner(req));
     telemetry.recordUsage('arbiter', decision?.usage, 'pi_stream');

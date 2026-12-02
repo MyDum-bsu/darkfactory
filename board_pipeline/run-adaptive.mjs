@@ -5,7 +5,7 @@ import { parseTelemetryLines, readTelemetryLines } from './telemetry.mjs';
 import { evaluateAdaptiveGate } from './adaptive-gates.mjs';
 import { aggregateScorecard } from './model-scorecard.mjs';
 import { appendLessons, DEFAULT_MIN_REWORK_ROUNDS, distillReworkLessons,
-  loadLessons, validateDistilledLessons } from './rework-distiller.mjs';
+  loadLessons, savePendingLessons, validateDistilledLessons } from './rework-distiller.mjs';
 import * as workerSelector from './worker-selector.mjs';
 import { assertTriadStageCompatible } from './playbook-router.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
@@ -346,6 +346,10 @@ export function createAttemptLearning({ ab, root, tree, state, route, lessonsPat
       const { accepted, pending, rejected } = validateDistilledLessons(candidates, { existing });
       if (accepted.length) {
         await appendLessons(lessonsPath, accepted, storeBounds);
+      }
+      if (pending.length) {
+        await savePendingLessons(join(root, 'lessons-pending.jsonl'), pending,
+          { allowedDir: root, outside: [tree] });
       }
       if (pending.length || rejected.length) {
         console.log(JSON.stringify({ kind: 'lessons_gate',
