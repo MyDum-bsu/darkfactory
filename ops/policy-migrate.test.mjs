@@ -529,10 +529,13 @@ test('CLI prepare prints JSON and usage failure exits typed', async t => {
   const report = JSON.parse(prepare.stdout);
   assert.equal(report.mode, 'prepare');
   assert.match(report.before.digest, /^[0-9a-f]{64}$/);
-  await assert.rejects(execFileAsync(process.execPath, [CLI], { encoding: 'utf8' }),
-    error => {
-      assert.equal(error.code, 2);
-      assert.match(error.stderr, /policy-migrate: usage_error/);
-      return true;
-    });
+  let failure;
+  try {
+    await execFileAsync(process.execPath, [CLI], { encoding: 'utf8' });
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure, 'usage failure must exit non-zero');
+  assert.equal(failure.code, 2);
+  assert.match(failure.stderr, /policy-migrate: usage_error/);
 });
