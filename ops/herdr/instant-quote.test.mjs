@@ -67,7 +67,7 @@ export const window = () => host.windowValue;
 export const theme = () => ({});
 export const shared = key => host.sharedData.get(key);
 export const setShared = (key, value) => host.sharedData.set(key, value);
-export function run(action, args) { host.actions.push([action, args]); return null; }
+export function run(action, args) { host.actions.push([action, args]); }
 export function exec(command, args = [], options = {}) {
   host.execCalls.push({ command, args: [...args], options: { ...options } });
   if (host.execImpl) return host.execImpl(command, args, options);
@@ -75,7 +75,7 @@ export function exec(command, args = [], options = {}) {
 }
 export function notify(notice) { host.notifications.push(notice); return 'notice-' + host.notifications.length; }
 export function openOverlay(spec) { host.overlayOpens.push(spec); return 'opened-' + host.overlayOpens.length; }
-export function closeOverlay(id) { host.closeOverlayCalls.push(id); return null; }
+export function closeOverlay(id) { host.closeOverlayCalls.push(id); }
 export function nextCommand() {
   if (host.commandQueue.length) return Promise.resolve(host.commandQueue.shift());
   return new Promise(resolve => host.commandWaiters.push(resolve));
@@ -122,8 +122,7 @@ const byId = (el, id) => nodes(el).find(node => node.key === id);
 const textOf = el => typeof el === 'object' && el !== null ? el.kids.map(textOf).join(' ') : String(el);
 
 async function waitFor(predicate, message = 'condition', rounds = 100) {
-  for (let i = 0; i < rounds; i++) {
-    if (predicate()) return;
+  for (let i = 0; i < rounds && !predicate(); i++) {
     await new Promise(resolve => setTimeout(resolve, 0));
   }
   assert.ok(predicate(), message);
