@@ -14,12 +14,19 @@ import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map
 import * as map from './factory-map-v4.mjs';
 import * as deploy from './deploy-herdr.mjs';
 
+const workspaceHostUrl = new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href;
+const workspaceHostWithCommandsUrl = `data:text/javascript;base64,${Buffer.from(
+  `export * from ${JSON.stringify(workspaceHostUrl)}; export function nextCommand() { return new Promise(() => {}); }`,
+  'utf8',
+).toString('base64')}`;
+
 function nativeWorkspaceHooks() {
   return registerHooks({
     resolve(id, context, next) {
       if (['herdr', 'gpui-base', 'gpui-kit'].includes(id) &&
           context.parentURL?.startsWith(new URL('./app/mods/', import.meta.url).href)) {
-        return { url: new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href, shortCircuit: true };
+        const url = id === 'herdr' ? workspaceHostWithCommandsUrl : workspaceHostUrl;
+        return { url, shortCircuit: true };
       }
       return next(id, context);
     },
@@ -1991,7 +1998,7 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
   const root = join(repoRoot, 'ops/herdr/app');
   const { files, nonregular } = await listTree(root);
   assert.deepEqual(nonregular, [], `non-regular snapshot entries: ${nonregular.join(', ')}`);
-  assert.equal(files.length, 47, `snapshot file count; files: ${files.join(', ')}`);
+  assert.equal(files.length, 50, `snapshot file count; files: ${files.join(', ')}`);
   assert.ok(files.includes('mods/factory-map/workspace.js'), 'factory-map workspace.js missing');
   assert.ok(files.includes('programs.json'), 'programs.json missing');
   for (const name of [
@@ -1999,6 +2006,9 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     'mods/file-preview/main.js',
     'mods/file-preview/mod.json',
     'mods/file-preview/render.py',
+    'mods/df-menu/main.js',
+    'mods/df-menu/mod.json',
+    'mods/df-menu/quote.js',
     'mods/new-menu/main.js',
     'mods/new-menu/mod.json',
     'mods/spaces/main.js',
@@ -2006,7 +2016,7 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     'mods/spaces/roles.js',
   ]) assert.ok(files.includes(name), `${name} missing`);
   const mods = [...new Set(files.filter(name => name.startsWith('mods/')).map(name => name.split('/')[1]))].sort();
-  assert.deepEqual(mods, ['df-status', 'df-tabs', 'factory-map', 'file-preview', 'new-menu', 'quote-comment', 'remote-links', 'spaces', 'task-card']);
+  assert.deepEqual(mods, ['df-menu', 'df-status', 'df-tabs', 'factory-map', 'file-preview', 'new-menu', 'quote-comment', 'remote-links', 'spaces', 'task-card']);
   assert.deepEqual(files.filter(name => name.startsWith('themes/')), [
     'themes/darkfactory-atlas.json', 'themes/darkfactory-obsidian.json',
   ]);
@@ -2026,6 +2036,17 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
   for (const mod of mods) {
     assert.ok(files.includes(`mods/${mod}/mod.json`));
     assert.ok(files.includes(`mods/${mod}/${mod === 'remote-links' ? 'link' : 'main'}.js`));
+  }
+
+  const keymap = JSON.parse(await readFile(join(root, 'keys.json'), 'utf8'));
+  assert.equal(keymap.terminal['alt-q'], 'df-status:quote');
+  assert.equal(keymap.terminal['alt-c'], 'df-status:quote');
+  assert.equal(Object.values(keymap.terminal).includes('mod.open:quote-comment'), false);
+  for (const layoutName of ['layouts/darkfactory.json', 'layouts/darkfactory-wide.json']) {
+    const layoutText = await readFile(join(root, layoutName), 'utf8');
+    const layout = JSON.parse(layoutText);
+    assert.equal(layout.terminal_menu, 'df-menu', layoutName);
+    assert.equal(layoutText.includes('quote-comment'), false, layoutName);
   }
 
   const forbidden = [

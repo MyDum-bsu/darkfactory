@@ -20,7 +20,7 @@ import {
   parseAgyQuotaResponse,
   parseOpenCodeQuotaResponse,
 } from './telemetry-parsers.mjs';
-import { MANIFEST_NAME, applyDeploy, main as deployMain, planDeploy } from './deploy-herdr.mjs';
+import { MANIFEST_NAME, applyDeploy, main as deployMain, planAppDeploy, planDeploy } from './deploy-herdr.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NOW = Date.parse('2026-11-26T20:00:00.000Z');
@@ -621,6 +621,39 @@ test('df-watch-task.sh strips ANSI/OSC control characters from attempt metadata 
   assert.match(result.stdout, /log red line/);
   assert.match(result.stdout, /osc\s+payload/);
   assert.match(result.stdout, /erase\s+sequence/);
+});
+
+test('Herdr app deploy plan carries df-menu instant-quote files and exact key/layout wiring', async t => {
+  const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+  const targetDir = await mkdtemp(join(tmpdir(), 'herdr-app-plan-'));
+  t.after(() => rm(targetDir, { recursive: true, force: true }));
+  const vars = Object.fromEntries([
+    'ATLAS_URL', 'BRAIN_TS_IP', 'CONTROL_ROOM_URL', 'HUB_HOME', 'HUB_HTTPS_URL', 'HUB_TS_IP',
+    'SNAPSHOT_URL', 'WORKER_HOME', 'WORKER_TS_IP',
+  ].map(key => [key, `unit-${key.toLowerCase()}`]));
+
+  const plan = await planAppDeploy({
+    repoRoot,
+    targetDir,
+    sha: '0'.repeat(40),
+    vars,
+    skipGitVerify: true,
+  });
+  const names = plan.files.map(file => file.name);
+  for (const name of ['mods/df-menu/main.js', 'mods/df-menu/mod.json', 'mods/df-menu/quote.js']) {
+    assert.ok(names.includes(name), `${name} missing from app deploy plan`);
+  }
+
+  const json = name => JSON.parse(plan.files.find(file => file.name === name).content.toString('utf8'));
+  const keys = json('keys.json');
+  assert.equal(keys.terminal['alt-q'], 'df-status:quote');
+  assert.equal(keys.terminal['alt-c'], 'df-status:quote');
+  assert.equal(Object.values(keys.terminal).includes('mod.open:quote-comment'), false);
+  for (const name of ['layouts/darkfactory.json', 'layouts/darkfactory-wide.json']) {
+    const layout = json(name);
+    assert.equal(layout.terminal_menu, 'df-menu', name);
+    assert.equal(JSON.stringify(layout).includes('quote-comment'), false, name);
+  }
 });
 
 // --- planDeploy / applyDeploy ------------------------------------------------

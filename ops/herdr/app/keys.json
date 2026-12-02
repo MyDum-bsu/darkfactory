@@ -70,7 +70,7 @@
     "ctrl-v": "terminal.paste",
     "ctrl-insert": "terminal.copy",
     "shift-insert": "terminal.paste",
-    "alt-c": "mod.open:quote-comment",
-    "ctrl-shift-q": "mod.open:quote-comment"
+    "alt-q": "df-status:quote",
+    "alt-c": "df-status:quote"
   }
 }
