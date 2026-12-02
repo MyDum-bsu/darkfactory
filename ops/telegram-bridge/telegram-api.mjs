@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const METHODS = new Set([
   'getUpdates',
   'sendMessage',
+  'sendChatAction',
   'editMessageText',
   'answerCallbackQuery',
   'getFile',

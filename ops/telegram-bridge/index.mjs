@@ -195,6 +195,7 @@ export async function main(env = process.env) {
     probeWorker: probeWorkerImpl(config.TELEGRAM_WORKER_PROBE_URL),
     wakeWorker: wakeWorkerImpl(config.TELEGRAM_WORKER_GCE_INSTANCE, config.TELEGRAM_WORKER_GCE_ZONE),
     snapshotImpl: snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT),
+    workerSshHost: config.TELEGRAM_WORKER_SSH_HOST ?? null,
     loadRolesImpl: rolesLoader(env),
   });
   try {

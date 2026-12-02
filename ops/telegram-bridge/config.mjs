@@ -74,6 +74,16 @@ function optionalGceName(source, key) {
   return value;
 }
 
+export function validWorkerSshHost(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 320 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  const parts = value.split('@');
+  if (parts.length > 2) return false;
+  const host = parts.at(-1);
+  const user = parts.length === 2 ? parts[0] : null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/.test(host) || host.includes('..')) return false;
+  return user === null || /^[A-Za-z0-9._-]{1,64}$/.test(user);
+}
+
 export function loadConfig(env = process.env) {
   let source;
   if (Object.hasOwn(env, 'TELEGRAM_ENV_FILE')) {
@@ -122,6 +132,11 @@ export function loadConfig(env = process.env) {
     if (new Set(hosts).size !== hosts.length
         || hosts.some(host => !/^cloud-(?:worker|hub)$/.test(host))) failure();
     config.TELEGRAM_HERDR_QUIZ_HOSTS = hosts;
+  }
+  if (Object.hasOwn(source, 'TELEGRAM_WORKER_SSH_HOST')) {
+    const value = source.TELEGRAM_WORKER_SSH_HOST;
+    if (!validWorkerSshHost(value)) failure();
+    config.TELEGRAM_WORKER_SSH_HOST = value;
   }
   const instance = optionalGceName(source, 'TELEGRAM_WORKER_GCE_INSTANCE');
   const zone = optionalGceName(source, 'TELEGRAM_WORKER_GCE_ZONE');

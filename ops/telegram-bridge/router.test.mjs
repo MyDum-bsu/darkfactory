@@ -44,8 +44,10 @@ function inboundStatus(dbPath, updateId) {
 function registry() {
   return { schemaVersion: 1, roles: [
     { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-hub', prompt: 'You are CTO.', hibernateAfterMin: null },
-    { id: 'project-lead', label: 'Project Lead', tabName: 'Project Lead', spaces: ['Darkfactory'], machine: 'cloud-worker', prompt: 'You are Project Lead.', hibernateAfterMin: 45 },
-    { id: 'optimization-lead', label: 'Optimization Lead', tabName: 'Optimization Lead', spaces: ['Optimization'], machine: 'cloud-worker', prompt: 'You are Optimization Lead.', hibernateAfterMin: 45 },
+    { id: 'darkfactory', label: 'Darkfactory Lead', tabName: 'Darkfactory', spaces: ['Darkfactory'], machine: 'cloud-worker', folder: '/workspace/darkfactory', prompt: 'You are the Darkfactory lead.', hibernateAfterMin: 45 },
+    { id: 'autoresearcher', label: 'Autoresearcher Lead', tabName: 'Autoresearcher', spaces: ['Autoresearcher'], machine: 'cloud-worker', folder: '/workspace/autoresearcher', prompt: 'You are the Autoresearcher lead.', hibernateAfterMin: 45 },
+    { id: 'project-lead', label: 'Project Lead', tabName: 'Project Lead', spaces: ['Legacy Project'], machine: 'cloud-worker', folder: '/workspace/legacy', prompt: 'You are Project Lead.', hibernateAfterMin: 45 },
+    { id: 'optimization-lead', label: 'Optimization Lead', tabName: 'Optimization Lead', spaces: ['Optimization'], machine: 'cloud-worker', folder: '/workspace/optimization', prompt: 'You are Optimization Lead.', hibernateAfterMin: 45 },
   ] };
 }
 
@@ -70,7 +72,7 @@ function message(updateId, {
   return { update_id: updateId, message: body };
 }
 
-function callback(updateId, data, { chatId = group, type = 'supergroup', thread = undefined } = {}) {
+function callback(updateId, data, { chatId = group, type = 'supergroup', thread = undefined, fromId = owner } = {}) {
   const body = {
     message_id: updateId * 10,
     date: 1700000000,
@@ -80,7 +82,7 @@ function callback(updateId, data, { chatId = group, type = 'supergroup', thread 
   if (thread !== undefined) body.message_thread_id = thread;
   return { update_id: updateId, callback_query: {
     id: `callback-${updateId}`,
-    from: { id: owner, is_bot: false, first_name: 'Owner' },
+    from: { id: fromId, is_bot: false, first_name: 'Owner' },
     message: body,
     data,
   } };
@@ -194,10 +196,10 @@ test('setup in a supergroup creates and binds standard topics idempotently', asy
     assert.deepEqual(rows(dbPath, 'SELECT route,message_thread_id FROM topic_routes ORDER BY route')
       .map(row => ({ route: row.route, message_thread_id: row.message_thread_id })), [
       { route: 'cto', message_thread_id: 502 },
+      { route: 'darkfactory', message_thread_id: 503 },
       { route: 'generator', message_thread_id: 505 },
       { route: 'needs-you', message_thread_id: 501 },
       { route: 'optimization-lead', message_thread_id: 504 },
-      { route: 'project-lead', message_thread_id: 503 },
     ]);
     store.ingest([message(2, { text: '/setup' })]);
     await router.processInbound(store, api);
@@ -338,7 +340,7 @@ test('cto executes locally with the exact fresh argv and never probes the worker
     assert.equal(state.probeCalls, 0);
     assert.equal(state.spawnCalls.length, 1);
     assert.deepEqual(state.spawnCalls[0].argv, [
-      'agy', '--dangerously-skip-permissions', '-p', 'You are CTO.\n\nOwner message:\nhello cto',
+      'agy', '--dangerously-skip-permissions', '--output-format', 'stream-json', '-p', 'You are CTO.\n\nOwner message:\nhello cto',
     ]);
     assert.equal(inboundStatus(dbPath, 1), 'done');
     await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text === 'done'), 'turn reply');
@@ -364,7 +366,7 @@ test('an existing kv session uses resume argv and a rotated session persists acr
   try {
     store.ingest([message(1, { thread: 101, text: 'continue this' })]);
     await router.processInbound(store, fakeApi());
-    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--resume', 'session-1', '--dangerously-skip-permissions', '-p', 'continue this']);
+    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--resume', 'session-1', '--dangerously-skip-permissions', '--output-format', 'stream-json', '-p', 'continue this']);
     await eventually(() => store.kvGet('session:cto') === 'session-2', 'session rotation');
     store.close();
     store = openStore(dbPath, identity);
@@ -390,7 +392,7 @@ test('hibernated agy sessions are adopted for matching roles and persisted to kv
   try {
     store.ingest([message(1, { thread: 101, text: 'wake the session' })]);
     await router.processInbound(store, fakeApi());
-    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--resume', 'hibernated-1', '--dangerously-skip-permissions', '-p', 'wake the session']);
+    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--resume', 'hibernated-1', '--dangerously-skip-permissions', '--output-format', 'stream-json', '-p', 'wake the session']);
     assert.equal(store.kvGet('session:cto'), 'hibernated-1');
   } finally {
     router.close();
@@ -403,7 +405,7 @@ test('cloud-worker buffering wake and cancel callbacks control delivery exactly 
   const dbPath = join(dir, 'bridge.db');
   const store = openStore(dbPath, identity);
   store.bindTopic('project-lead', group, 202);
-  const { deps, state } = fixture(dir);
+  const { deps, state } = fixture(dir, { workerSshHost: 'owner@worker.example' });
   state.probeResult = false;
   const router = createRouter(deps);
   try {
@@ -479,8 +481,8 @@ test('new clears the stored session so the next turn starts fresh', async t => {
     assert.equal(store.kvGet('session:cto'), null);
     assert.equal(state.spawnCalls.length, 1);
     assert.equal(state.spawnCalls[0].argv.includes('--resume'), false);
-    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--dangerously-skip-permissions', '-p', 'You are CTO.\n\nOwner message:\nfresh start']);
-    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text.includes('session cleared')));
+    assert.deepEqual(state.spawnCalls[0].argv, ['agy', '--dangerously-skip-permissions', '--output-format', 'stream-json', '-p', 'You are CTO.\n\nOwner message:\nfresh start']);
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'New context. Old history is kept.'));
   } finally {
     router.close();
     store.close();
@@ -533,7 +535,7 @@ test('nonzero execution replies do not leak raw stdout or stderr', async t => {
   try {
     store.ingest([message(1, { thread: 101, text: 'fail' })]);
     await router.processInbound(store, fakeApi());
-    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text === 'execution failed with exit code 7'), 'failure reply');
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text?.includes('execution failed: error_code=exit_nonzero exit_code 7')), 'failure reply');
     const rendered = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
     assert.equal(rendered.includes('raw-stdout-secret'), false);
     assert.equal(rendered.includes('raw-stderr-secret'), false);
@@ -569,9 +571,8 @@ test('a busy role leaves the next inbound row pending without duplicate executio
     assert.equal(inboundStatus(dbPath, 2), 'pending');
     release();
     await eventually(() => router.activeTurns().length === 0, 'first turn completion');
-    await router.processInbound(store, fakeApi());
-    assert.equal(spawnCalls.length, 2);
-    assert.equal(inboundStatus(dbPath, 2), 'done');
+    await eventually(() => spawnCalls.length === 2, 'queued turn starts after the active turn');
+    await eventually(() => inboundStatus(dbPath, 2) === 'done', 'queued inbound completion');
   } finally {
     router.close();
     store.close();
@@ -728,6 +729,368 @@ test('repeated processing is idempotent and malformed inbound payloads are skipp
   }
 });
 
+
+test('real agy stream-json drives argv session rotation and honest session metadata', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const stdout = [
+    JSON.stringify({ event: 'init', conversation_id: 'conversation-1', init: { cwd: '/workspace', model: 'gemini-worker', tools: [] } }),
+    JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conversation-1', step_type: 'agent_response', text_delta: 'partial', usage: { input_tokens: 1, output_tokens: 2, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 3 } } }),
+    JSON.stringify({ event: 'result', result: { conversation_id: 'conversation-1', status: 'SUCCESS', response: 'final', usage: { input_tokens: 4, output_tokens: 5, total_tokens: 9 } } }),
+  ].join('\n');
+  const { deps, state } = fixture(dir, {
+    spawnImpl: async argv => {
+      state.spawnCalls.push({ argv, options: undefined });
+      return { code: 0, stdout, stderr: '' };
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'use real schema' })]);
+    await router.processInbound(store, fakeApi());
+    assert.deepEqual(state.spawnCalls[0].argv.slice(0, 5), ['agy', '--dangerously-skip-permissions', '--output-format', 'stream-json', '-p']);
+    await eventually(() => store.kvGet('session:cto') === 'conversation-1', 'real session capture');
+    const meta = store.kvGet('session-meta:cto');
+    assert.equal(meta.model, 'gemini-worker');
+    assert.deepEqual(meta.usage, { input_tokens: 4, output_tokens: 5, total_tokens: 9 });
+    assert.equal(typeof meta.updatedAt, 'string');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('cloud-worker execution uses fail-closed quoted ssh transport and no local worker cwd', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('darkfactory', group, 202);
+  const { deps, state } = fixture(dir, { workerSshHost: 'owner@worker.example' });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 202, text: 'remote work' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 1);
+    const call = state.spawnCalls[0];
+    assert.deepEqual(call.argv.slice(0, 5), ['ssh', '-o', 'BatchMode=yes', '-T', 'owner@worker.example']);
+    assert.equal(call.options.cwd, undefined);
+    assert.equal(call.argv[5].startsWith(`cd '/workspace/darkfactory' && exec 'agy' `), true);
+    assert.ok(call.argv[5].includes(`'--output-format' 'stream-json'`));
+    assert.equal(call.argv[5].includes(';'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('cloud-worker without ssh transport fails closed with an actionable owner reply', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('darkfactory', group, 202);
+  const { deps, state } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 202, text: 'remote work' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 0);
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text?.includes('error_code=worker_transport_unconfigured')), 'transport failure');
+    const text = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.ok(text.includes('TELEGRAM_WORKER_SSH_HOST'));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('quote context is appended to normal text and voice transcripts but not commands', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  const transcripts = ['voice transcript'];
+  const { deps, state } = fixture(dir, {
+    fetchImpl: async () => ({ status: 200, ok: true, json: async () => ({ text: transcripts.shift() }) }),
+  });
+  const router = createRouter(deps);
+  try {
+    const quoted = message(1, {
+      thread: 101,
+      text: 'answer this',
+      extra: {
+        quote: { text: 'selected quote' },
+        reply_to_message: { text: 'fallback full message' },
+      },
+    });
+    const voice = voiceMessage(2, { thread: 101 });
+    voice.message.reply_to_message = { text: 'voice\ncontext' };
+    store.ingest([quoted, voice, message(3, { thread: 101, text: '/status' })]);
+    await router.processInbound(store, fakeApi());
+    await eventually(() => state.spawnCalls.length === 2, 'two executions');
+    assert.ok(state.spawnCalls[0].argv.at(-1).includes('answer this\n\n(reply quoting: «selected quote»)'));
+    assert.equal(state.spawnCalls[0].argv.at(-1).includes('fallback full message'), false);
+    assert.ok(state.spawnCalls[1].argv.at(-1).includes('voice transcript\n\n(reply to message: «voice context»)'));
+    const status = outbox(dbPath, 'sendMessage').map(row => row.params.text ?? '').join('\n');
+    assert.equal(status.includes('reply quoting'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('compact reports empty sessions queues behind active turns and resumes with live compaction', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const calls = [];
+  const { deps } = fixture(dir, {
+    spawnImpl: argv => {
+      calls.push(argv);
+      if (calls.length === 1) {
+        return gate.then(() => ({ code: 0, stdout: '{"event":"init","conversation_id":"compact-session","init":{}}\n{"event":"result","result":{"conversation_id":"compact-session","status":"SUCCESS","response":"first done"}}\n', stderr: '' }));
+      }
+      return Promise.resolve({ code: 0, stdout: '{"event":"result","result":{"conversation_id":"compact-session","status":"SUCCESS","response":"","compacted":true}}\n', stderr: '' });
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: '/compact tidy up' })]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(calls.length, 0);
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'nothing to compact — no conversation has started'));
+
+    store.ingest([
+      message(2, { thread: 101, text: 'long first turn' }),
+      message(3, { thread: 101, text: '/compact keep decisions' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(calls.length, 1);
+    assert.equal(inboundStatus(dbPath, 3), 'pending');
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'compaction queued — current turn will finish first'));
+    release();
+    await eventually(() => router.activeTurns().length === 0, 'first turn completion');
+    await router.processInbound(store, fakeApi());
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], ['agy', '-p', '/compact keep decisions', '--conversation', 'compact-session', '--output-format', 'stream-json']);
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text === 'context compacted'), 'compaction report');
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('new aborts the active turn archives the session and drops only queued same-topic noncommands', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  store.kvSet('session:cto', 'old-session');
+  const spawnCalls = [];
+  const { deps } = fixture(dir, {
+    spawnImpl: (argv, options) => {
+      spawnCalls.push({ argv, options });
+      return new Promise(resolve => {
+        options.signal.addEventListener('abort', () => resolve({ code: null, stdout: '', stderr: '' }), { once: true });
+      });
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 101, text: 'long running' }),
+      message(2, { thread: 101, text: 'first queued\nquestion' }),
+      message(3, { thread: 101, text: null, caption: '', extra: { document: { file_id: 'doc', file_size: 10, file_name: 'a.txt' } } }),
+      message(4, { thread: 101, text: '/new' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(spawnCalls[0].options.signal.aborted, true);
+    assert.equal(inboundStatus(dbPath, 2), 'done');
+    assert.equal(inboundStatus(dbPath, 3), 'done');
+    assert.equal(store.kvGet('session:cto'), null);
+    const archive = store.kvGet('session-archive:cto');
+    assert.ok(Array.isArray(archive));
+    assert.ok(archive.some(entry => entry === 'old-session' || entry?.sessionId === 'old-session'));
+    await eventually(() => router.activeTurns().length === 0, 'stopped turn completion');
+    const reply = outbox(dbPath, 'sendMessage').map(row => row.params.text).find(text => text?.startsWith('New context. Old history is kept.'));
+    assert.ok(reply.includes('The request in progress was stopped.'));
+    assert.ok(reply.includes('Dropped without an answer (2):'));
+    assert.ok(reply.includes('«first queued question»'));
+    assert.ok(reply.includes('«[attachment]»'));
+    assert.equal(reply.includes('/new'), false);
+    assert.ok(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'turn stopped'));
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('live typing progress stop button is owner-verified single-use and queued rows survive stop', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  let aborts = 0;
+  const spawnCalls = [];
+  const { deps } = fixture(dir, {
+    typingIntervalMs: 100,
+    spawnImpl: (argv, options) => {
+      spawnCalls.push(argv);
+      if (spawnCalls.length > 1) return Promise.resolve({ code: 0, stdout: '{"type":"text","text":"follow-up done"}\n', stderr: '' });
+      return new Promise(resolve => {
+        options.signal.addEventListener('abort', () => {
+          aborts += 1;
+          resolve({ code: null, stdout: '', stderr: '' });
+        }, { once: true });
+      });
+    },
+  });
+  const router = createRouter(deps);
+  const api = fakeApi();
+  try {
+    store.ingest([
+      message(1, { thread: 101, text: 'long running' }),
+      message(2, { thread: 101, text: 'queued follow-up' }),
+    ]);
+    await router.processInbound(store, api);
+    assert.equal(router.activeTurns().length, 1);
+    assert.equal(inboundStatus(dbPath, 2), 'pending');
+    assert.equal(api.calls[0].method, 'sendChatAction');
+    assert.equal(api.calls[0].params.action, 'typing');
+    const progress = api.calls.find(call => call.method === 'sendMessage' && call.params.text === '⏳ Working…');
+    assert.ok(progress);
+    const button = progress.params.reply_markup.inline_keyboard[0][0];
+    assert.equal(button.style, 'danger');
+    assert.match(button.callback_data, /^s:[0-9a-f]{24}$/);
+    await delay(230);
+    assert.ok(api.calls.filter(call => call.method === 'sendChatAction').length >= 2);
+
+    store.ingest([callback(3, button.callback_data, { thread: 101, fromId: owner + 1 })]);
+    await router.processInbound(store, api);
+    assert.equal(aborts, 0);
+    store.ingest([callback(4, button.callback_data, { thread: 101 })]);
+    await router.processInbound(store, api);
+    assert.equal(aborts, 1);
+    await eventually(() => spawnCalls.length === 2, 'queued follow-up executes after stop');
+    assert.ok(spawnCalls[1].at(-1).includes('queued follow-up'));
+    const edit = api.calls.find(call => call.method === 'editMessageText');
+    assert.equal(edit.params.text, '■ Stopped');
+    assert.deepEqual(edit.params.reply_markup, { inline_keyboard: [] });
+
+    store.ingest([callback(5, button.callback_data, { thread: 101 })]);
+    await router.processInbound(store, api);
+    await delay(10);
+    assert.equal(aborts, 1);
+    assert.equal(api.calls.filter(call => call.method === 'editMessageText' && call.params.text === '■ Stopped').length, 1);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('actionable failures distinguish ssh connectivity missing agy and generic exits without leaks', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  store.bindTopic('darkfactory', group, 202);
+  const outcomes = [
+    Object.assign(new Error('spawn agy ENOENT'), { code: 'ENOENT' }),
+    { code: 255, stdout: '', stderr: 'ssh stderr secret' },
+    { code: 7, stdout: 'stdout secret', stderr: 'stderr secret' },
+  ];
+  const { deps } = fixture(dir, {
+    workerSshHost: 'owner@worker.example',
+    spawnImpl: async () => {
+      const outcome = outcomes.shift();
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: 'missing agy' })]);
+    await router.processInbound(store, fakeApi());
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text?.includes('error_code=spawn_enoent')), 'enoent failure');
+    store.ingest([message(2, { thread: 202, text: 'ssh failure' })]);
+    await router.processInbound(store, fakeApi());
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text?.includes('exit_code 255')), 'ssh failure');
+    store.ingest([message(3, { thread: 101, text: 'generic failure' })]);
+    await router.processInbound(store, fakeApi());
+    await eventually(() => outbox(dbPath, 'sendMessage').some(row => row.params.text?.includes('exit_code 7')), 'generic failure');
+    const replies = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.ok(replies.includes('verify the agy installation'));
+    assert.ok(replies.includes('worker ssh connectivity'));
+    assert.ok(replies.includes('inspect bridge/service logs'));
+    assert.equal(replies.includes('stdout secret'), false);
+    assert.equal(replies.includes('stderr secret'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('status includes concise route role model context memory and finops lines with N/A degradation', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('cto', group, 101);
+  store.kvSet('session:cto', 'session-1');
+  store.kvSet('session-meta:cto', { model: 'gemini-worker', usage: { total_tokens: 15 }, updatedAt: '2026-01-01T00:00:00Z' });
+  const { deps, state } = fixture(dir);
+  state.snapshot = {
+    fleetTelemetry: { hosts: [{ host: 'cloud-hub', memPct: 63 }] },
+    finops: { totals: { spentTodayCostEur: 1.5, spentMonthCostEur: 12, projectedMonthCostEur: 20, currency: 'EUR' } },
+  };
+  const router = createRouter(deps);
+  try {
+    store.ingest([message(1, { thread: 101, text: '/status' })]);
+    await router.processInbound(store, fakeApi());
+    const text = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(text, /topic route: cto/);
+    assert.match(text, /role: cto/);
+    assert.match(text, /active model: gemini-worker/);
+    assert.match(text, /context: N\/A/);
+    assert.match(text, /memory: 63%/);
+    assert.match(text, /cost today: 1\.5 EUR/);
+    assert.match(text, /cost month: 12 EUR \(projected 20 EUR\)/);
+    assert.match(text, /pending inbound: 0/);
+
+    store.ingest([message(2, { text: '/status' })]);
+    state.snapshot = null;
+    await router.processInbound(store, fakeApi());
+    const degraded = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
+    assert.match(degraded, /topic route: N\/A/);
+    assert.match(degraded, /memory: N\/A/);
+    assert.match(degraded, /cost today: N\/A/);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('roles example defines isolated cloud-worker project leads and no generic project lead coverage', async t => {
+  const loader = rolesLoader({ DF_WORKER_HOME: '/worker-home', DF_HUB_HOME: '/hub-home' });
+  const registry = await loader(join(process.cwd(), 'config', 'roles.example.json'));
+  const byId = new Map(registry.roles.map(role => [role.id, role]));
+  for (const [id, suffix] of [
+    ['darkfactory', '/worker-home/projects/darkfactory'],
+    ['autoresearcher', '/worker-home/projects/autoresearcher'],
+    ['music-restoration', '/worker-home/projects/music-restoration'],
+    ['armwrestling', '/worker-home/projects/armwrestling-world-model'],
+  ]) {
+    assert.ok(byId.has(id), id);
+    assert.equal(byId.get(id).machine, 'cloud-worker');
+    assert.equal(byId.get(id).folder, suffix);
+  }
+  assert.equal(byId.has('project-lead'), false);
+  for (const id of ['cto', 'optimization-lead', 'generator', 'tracker', 'grader']) assert.ok(byId.has(id), id);
+});
+
 test('missing or unreadable role registries degrade to a configured-role notice', async t => {
   const dir = await tempdir(t);
   const dbPath = join(dir, 'bridge.db');
@@ -751,7 +1114,7 @@ test('setup-created darkfactory and optimization topics route to their configure
   const dir = await tempdir(t);
   const dbPath = join(dir, 'bridge.db');
   const store = openStore(dbPath, identity);
-  const { deps, state } = fixture(dir);
+  const { deps, state } = fixture(dir, { workerSshHost: 'owner@worker.example' });
   const router = createRouter(deps);
   const api = fakeApi({ topicIds: {
     '#Needs-You': 501,
@@ -854,6 +1217,7 @@ test('config accepts validated optional router paths and urls and rejects malfor
     TELEGRAM_ROLES_JSON: join(dir, 'roles.json'),
     TELEGRAM_ASR_URL: 'http://127.0.0.1:44130/v1/audio/transcriptions',
     TELEGRAM_WORKER_PROBE_URL: 'https://worker.example.test/health',
+    TELEGRAM_WORKER_SSH_HOST: 'owner@worker.example.com',
     TELEGRAM_WORKER_GCE_INSTANCE: 'worker-1',
     TELEGRAM_WORKER_GCE_ZONE: 'europe-west1-b',
     TELEGRAM_CONTROL_SNAPSHOT: join(dir, 'snapshot.json'),
@@ -862,6 +1226,7 @@ test('config accepts validated optional router paths and urls and rejects malfor
   assert.equal(valid.TELEGRAM_ROLES_JSON, join(dir, 'roles.json'));
   assert.equal(valid.TELEGRAM_ASR_URL, 'http://127.0.0.1:44130/v1/audio/transcriptions');
   assert.equal(valid.TELEGRAM_WORKER_PROBE_URL, 'https://worker.example.test/health');
+  assert.equal(valid.TELEGRAM_WORKER_SSH_HOST, 'owner@worker.example.com');
   assert.equal(valid.TELEGRAM_WORKER_GCE_INSTANCE, 'worker-1');
   assert.equal(valid.TELEGRAM_WORKER_GCE_ZONE, 'europe-west1-b');
   assert.equal(valid.TELEGRAM_CONTROL_SNAPSHOT, join(dir, 'snapshot.json'));
@@ -870,6 +1235,8 @@ test('config accepts validated optional router paths and urls and rejects malfor
     ['TELEGRAM_ROLES_JSON', 'relative.json'],
     ['TELEGRAM_ASR_URL', 'http://example.com/asr'],
     ['TELEGRAM_WORKER_PROBE_URL', 'http://192.168.1.10/health'],
+    ['TELEGRAM_WORKER_SSH_HOST', 'owner@worker;rm'],
+    ['TELEGRAM_WORKER_SSH_HOST', 'owner@worker example'],
     ['TELEGRAM_WORKER_GCE_INSTANCE', 'bad;instance'],
     ['TELEGRAM_CONTROL_SNAPSHOT', 'snapshot.json'],
     ['TELEGRAM_INBOX_DIR', 'inbox'],

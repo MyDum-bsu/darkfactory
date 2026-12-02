@@ -398,7 +398,8 @@ export function openStore(dbPath, identity) {
   function kvGet(key) {
     validKvKey(key);
     const row = getKv.get(key);
-    if (!row || typeof row.value !== 'string') return undefined;
+    if (!row) return undefined;
+    if (typeof row.value !== 'string') return row.value;
     try {
       return JSON.parse(row.value);
     } catch {
