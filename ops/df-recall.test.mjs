@@ -261,7 +261,7 @@ test('recall CLI: --json emits a parseable hits array; plain output names the la
 
   const plain = runCli(['--query', FUSION_QUERY], stateDir);
   assert.equal(plain.status, 0, `stderr: ${plain.stderr}`);
-  assert.notMatch(plain.stdout, /no matches/);
+  assert.doesNotMatch(plain.stdout, /no matches/);
   // Human-readable output is per-hit lines naming the originating layer.
   assert.match(plain.stdout, /ledger/);
   assert.match(plain.stdout, /archive/);

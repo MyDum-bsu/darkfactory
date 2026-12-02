@@ -31,20 +31,28 @@ const MAX_QUERY_TOKENS = 32;
 const MAX_VECTOR_DIMS = 4096;
 
 const REPOS = new Set(['darkfactory', 'music-restoration', 'optimization', 'autoresearcher',
-  'moml-course', 'bsu-cabinet-skill']);
+  'moml-course', 'bsu-cabinet-skill', 'armwrestling']);
+// Longest-name-first keeps the '<repo>-' prefix rule deterministic when one
+// repo id is a prefix of another candidate segment head.
+const REPOS_BY_LENGTH = [...REPOS].sort((a, b) => b.length - a.length || a.localeCompare(b));
 
 export function inferSessionProject({ cwd, title, fallback } = {}) {
   const hasCwd = typeof cwd === 'string' && cwd.trim() !== '';
   if (hasCwd) {
     const segments = posix.normalize(cwd.replaceAll('\\', '/')).toLowerCase().split('/');
     for (const name of segments.reverse()) {
-      if (name === 'darkfactory-hub') return 'cto';
+      if (name === 'darkfactory-hub' || name === 'cloud-hub') return 'cto';
       if (REPOS.has(name)) return name;
-      if (/^df-.+/.test(name)) return 'darkfactory';
+      if (name === 'df-studio') return 'df-studio';
+      const slot = /^df-fleet-slot-(.+)$/.exec(name);
+      if (slot) return slot[1];
+      const prefixed = REPOS_BY_LENGTH.find(repo => name.startsWith(`${repo}-`));
+      if (prefixed) return prefixed;
       if (/^mr-.+/.test(name)) return 'music-restoration';
+      if (/^df-.+/.test(name)) return 'darkfactory';
     }
   }
-  if (typeof title === 'string' && /\b(cto|darkfactory-hub|fleet[- ]wide)\b/i.test(title)) return 'cto';
+  if (typeof title === 'string' && /\b(cto|darkfactory-hub|cloud-hub|fleet[- ]wide)\b/i.test(title)) return 'cto';
   // A reported cwd outside the fleet isn't the scanner's default project.
   return !hasCwd && typeof fallback === 'string' && fallback.trim() ? fallback.trim() : 'general';
 }
@@ -603,15 +611,70 @@ export async function indexTerminalAttempt({ dbPath, result, record, cwd, host, 
   } finally { archive.close(); }
 }
 
-export function openSessionArchive(dbPath, { embedder = null } = {}) {
+// Owner-facing session listing: interactive sessions only — worker attempt
+// threads (session_id 'attempt:…') are controller artifacts, not owner work.
+// The archive is opened strictly read-only and never created or mutated here.
+export function discoverOwnerSessions(dbPath, { since, until, host, project, harness, limit } = {}) {
+  if (typeof dbPath !== 'string' || !dbPath.trim()) {
+    throw fail('session_archive_path_invalid');
+  }
+  const where = [`session_id NOT LIKE 'attempt:%'`];
+  const params = [];
+  for (const [column, value] of [['host', host], ['project', project], ['harness', harness]]) {
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || !value.trim()) {
+      throw fail('session_archive_search_invalid', 'host/project/harness must be non-empty strings');
+    }
+    where.push(`${column} = ?`);
+    params.push(value);
+  }
+  const activity = 'COALESCE(updated_at, started_at)';
+  for (const [operator, value] of [['>=', since], ['<=', until]]) {
+    if (value === undefined) continue;
+    const iso = normalizeTimestamp(value);
+    if (iso === null) throw fail('session_archive_search_invalid', 'since/until must be ISO strings or epoch ms');
+    where.push(`${activity} ${operator} ?`);
+    params.push(iso);
+  }
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw fail('session_archive_search_invalid', 'limit must be a positive integer');
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT session_id, host, harness, project, title, started_at, updated_at, message_count
+      FROM sessions
+      WHERE ${where.join(' AND ')}
+      ORDER BY ${activity} DESC, session_id ASC
+      LIMIT ?
+    `).all(...params, limit ?? -1);
+    return rows.map(row => ({
+      sessionId: row.session_id,
+      host: row.host,
+      harness: row.harness,
+      project: row.project,
+      title: row.title,
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+      messageCount: row.message_count,
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+export function openSessionArchive(dbPath, { embedder = null, readOnly = false } = {}) {
   if (typeof dbPath !== 'string' || !dbPath.trim()) {
     throw fail('session_archive_path_invalid');
   }
   if (embedder !== null && typeof embedder !== 'function') {
     throw fail('session_archive_embedder_invalid');
   }
-  const db = new DatabaseSync(dbPath);
-  if (dbPath !== ':memory:') {
+  // Read-only open: no file creation, no chmod, no journal_mode or schema
+  // writes — a missing path throws node:sqlite's own error (fail-closed), and
+  // write attempts (ingestSession/embedPending) fail on the connection itself.
+  const db = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+  if (!readOnly && dbPath !== ':memory:') {
     // Архив содержит транскрипты сессий — права только владельцу. Best effort:
     // на не-POSIX ФС chmod может не поддерживаться, тогда пропускаем.
     try {
@@ -622,8 +685,12 @@ export function openSessionArchive(dbPath, { embedder = null } = {}) {
   }
 
   // Set the database mode before WAL/SHM sidecars inherit it.
-  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-  db.exec(SCHEMA);
+  if (readOnly) {
+    db.exec('PRAGMA busy_timeout = 5000;');
+  } else {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    db.exec(SCHEMA);
+  }
   const upsertSession = db.prepare(`
     INSERT INTO sessions (session_id, host, harness, project, cwd, title, started_at, updated_at, summary, message_count)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
