@@ -225,6 +225,7 @@ test('malformed targets, green stamps, state and adapter answers fail closed wit
     await assert.rejects(f.run({ plan: bad }), { code: 'deploy_plan_invalid' });
   }
   await assert.rejects(f.run({ state: { schema: 'darkfactory.deploy-state.v1' } }), { code: 'deploy_state_invalid' });
+  await assert.rejects(f.run({ plan: deployment('program') }), { code: 'deploy_plan_invalid' });
 
   f.fixtureState.ticketStatus = 'sometimes';
   f.fixtureState.liveSha = previousSha;

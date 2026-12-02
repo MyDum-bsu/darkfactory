@@ -1,13 +1,14 @@
 import { canonicalDigest } from './subject.mjs';
 import { issueApproval, ReleaseDenied, sameVersion } from './release-contract.mjs';
 import { promotingOperation, rollbackOperation } from './local-release.mjs';
+import { isDeployRunner } from './deploy-runner.mjs';
 
 export const RELEASE_PHASES = new Set(['release_ready', 'release_promoting', 'release_smoke',
   'release_rolling_back', 'release_blocking', 'release_completing']);
 const INTENT = { release_promoting: 'promote', release_smoke: 'promote', release_rolling_back: 'rollback',
   release_blocking: 'release_block', release_completing: 'release_complete' };
 
-export async function advanceRelease({ record, save, visible, board, release, gate, leaseAlive }) {
+export async function advanceRelease({ record, save, visible, board, release, gate, leaseAlive, deployRunner }) {
   const { releasePlan: plan, question, ownerAnswer: answer, taskId, epoch, attemptId } = record;
   const resumed = { task_id: taskId, epoch, attempt_id: attemptId };
   const blockReason = `Release smoke failed; restored and checked ${plan?.previous?.sha}.`;
@@ -26,6 +27,7 @@ export async function advanceRelease({ record, save, visible, board, release, ga
   let promoted;
   let restored;
   let approval;
+  let deployDeployment = null;
   try {
     promoted = { sha: plan?.sha, digest: plan?.digest, operation: plan && promotingOperation(plan) };
     restored = { ...plan?.previous, operation: plan && rollbackOperation(plan) };
@@ -45,6 +47,13 @@ export async function advanceRelease({ record, save, visible, board, release, ga
         (record.intent.kind === 'promote' && record.intent.operation !== promoted.operation) ||
         (record.intent.kind === 'rollback' && record.intent.operation !== restored.operation))) {
       throw new ReleaseDenied('release_intent_mismatch');
+    }
+    if (deployRunner !== undefined) {
+      if (!isDeployRunner(deployRunner)) throw new ReleaseDenied('deploy_runner_invalid');
+      deployDeployment = deployRunner.deploymentForRelease({ plan, greenStamp: seal });
+      if (record.contract?.labels?.touches_migrations === true || deployRunner.ownerRequired(deployDeployment)) {
+        throw new ReleaseDenied('deploy_owner_required');
+      }
     }
   } catch (cause) {
     return stop(cause instanceof ReleaseDenied ? cause.code : 'release_approval_invalid',
@@ -131,6 +140,24 @@ export async function advanceRelease({ record, save, visible, board, release, ga
         await authorizeEffect();
         // The lock is held across positive read-back/smoke and native complete.
         // If the check throws (as opposed to known red) never guess or roll back.
+        if (deployRunner !== undefined) {
+          const outcome = await deployRunner.run({
+            deployment: deployDeployment,
+            state: record.deployTrain,
+            port: {
+              readLiveSha: async () => (await release.readBack(plan)).sha,
+              verify: (_deployment, onGreen) => release.verify(plan, promoted, onGreen),
+              rollback: () => release.rollback(plan, authorizeEffect),
+            },
+            persist: async deployTrain => save({ deployTrain }),
+            authorize: authorizeEffect,
+            onVerified: complete,
+          });
+          if (outcome.status === 'deployed') return visible();
+          if (outcome.status === 'repair_pending' || outcome.status === 'repair_waiting') return visible();
+          if (outcome.status === 'rolled_back') return await reconcileRollback();
+          throw new ReleaseDenied('deploy_train_outcome_invalid');
+        }
         const probe = await release.verify(plan, promoted, complete);
         if (probe.ok) return visible();
         await save({ phase: 'release_rolling_back', reason: 'release_smoke_red',

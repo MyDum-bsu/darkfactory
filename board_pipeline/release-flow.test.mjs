@@ -59,7 +59,7 @@ async function deployRunner(config) {
   return mod.createDeployRunner(config);
 }
 
-function releaseHarness({ phase = 'release_smoke', smokeOk = false, deployRunner = null } = {}) {
+function releaseHarness({ phase = 'release_smoke', smokeOk = false, deployRunner = null, contract = {} } = {}) {
   const promoted = { ...candidate, operation: promotingOperation(plan) };
   const restored = { ...previous, operation: rollbackOperation(plan) };
   const live = { current: { ...promoted } };
@@ -77,7 +77,7 @@ function releaseHarness({ phase = 'release_smoke', smokeOk = false, deployRunner
     releaseApproval: approval,
     intent: { kind: 'promote', operation: promoted.operation, epoch: resumed.epoch, attemptId: resumed.attempt_id },
     threadId: 'thread-release',
-    contract: {},
+    contract,
   };
   const save = async patch => {
     record = patch === null ? null : { ...record, ...patch };
@@ -150,6 +150,20 @@ async function runnerPorts() {
   return { runner, tickets, alerts, ticketState };
 }
 
+test('opt-in deploy train completes a green live verification through the existing release settlement', async () => {
+  const ports = await runnerPorts();
+  const h = releaseHarness({ smokeOk: true, deployRunner: ports.runner });
+  const out = await h.run();
+  assert.equal(out.phase, 'done');
+  assert.equal(h.calls.complete, 1);
+  assert.equal(h.calls.rollback, 0);
+  assert.equal(ports.tickets.length, 0);
+  assert.equal(ports.alerts.length, 0);
+  assert.equal(h.record().deployTrain.phase, 'deployed');
+  assert.equal(h.boardState.result.finish, 'deployed');
+  assert.equal(h.boardState.result.sha, candidate.sha);
+});
+
 test('opt-in deploy train tickets the first red smoke, deduplicates it, then rolls back on the second red', async () => {
   const ports = await runnerPorts();
   const h = releaseHarness({ smokeOk: false, deployRunner: ports.runner });
@@ -200,6 +214,20 @@ test('ALWAYS_OWNER deploy policy holds before promotion even with a signed relea
   assert.equal(out.reason, 'deploy_owner_required');
   assert.equal(h.calls.promote, 0);
   assert.equal(h.calls.rollback, 0);
+});
+
+test('a migration label is an ALWAYS_OWNER stop even when the runner policy omits it', async () => {
+  const ports = await runnerPorts();
+  const h = releaseHarness({
+    phase: 'release_ready',
+    deployRunner: ports.runner,
+    contract: { labels: { touches_migrations: true } },
+  });
+  const out = await h.run();
+  assert.equal(out.phase, 'hold');
+  assert.equal(out.reason, 'deploy_owner_required');
+  assert.equal(h.calls.promote, 0);
+  assert.equal(ports.tickets.length, 0);
 });
 
 test('without the explicit runner opt-in, legacy red smoke still rolls back immediately', async () => {
