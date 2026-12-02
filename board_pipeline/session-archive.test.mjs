@@ -718,3 +718,204 @@ test('search: streaming top-K stays correct when embeddings exceed the pool cap'
   assert.deepEqual(again.map(row => [row.seq, row.score]), hybrid.map(row => [row.seq, row.score]));
   archive.close();
 });
+
+// ---------------------------------------------------------------------------
+// Red-phase regression tests for planned features (implementation pending):
+//  - inferSessionProject: armwrestling repo, generic '<repo>-' prefix segments,
+//    dynamic df-fleet-slot-<slug> slots, df-studio containment, cloud-hub.
+//  - discoverOwnerSessions: owner-facing listing without worker attempt threads.
+//  - openSessionArchive(dbPath, { readOnly: true }): no writes, no creation.
+// A namespace import keeps missing exports as undefined (assertion-level red)
+// instead of a module-instantiation crash that would mask all existing tests.
+// ---------------------------------------------------------------------------
+
+import * as sessionArchiveNamespace from './session-archive.mjs';
+
+test('project inference: armwrestling repo, repo-prefix segments, fleet slots, df-studio, cloud-hub', () => {
+  // armwrestling is a known repo id, both as an exact segment and as a prefix.
+  assert.equal(inferSessionProject({ cwd: '/home/u/armwrestling-world-model' }), 'armwrestling');
+  assert.equal(inferSessionProject({ cwd: '/home/u/armwrestling' }), 'armwrestling');
+  // Generic rule: a lowercase segment equal to a repo id or starting with
+  // '<repo>-' resolves to that repo, scanned deepest-first.
+  assert.equal(inferSessionProject({ cwd: '/home/u/optimization-portal-homeworks' }), 'optimization');
+  assert.equal(inferSessionProject({ cwd: '/srv/x/optimization-portal-homeworks/notebooks' }), 'optimization');
+  // Dynamic fleet slots: df-fleet-slot-<slug> resolves to the slug project.
+  for (const slug of ['armwrestling', 'optimization', 'music-restoration', 'darkfactory', 'personal-intel']) {
+    assert.equal(inferSessionProject({ cwd: `/home/u/df-fleet-slot-${slug}` }), slug,
+      `fleet slot df-fleet-slot-${slug}`);
+  }
+  // df-studio containment: deeper repo-prefixed segments win first; otherwise
+  // the project is df-studio itself — never the df- catch-all's darkfactory.
+  assert.equal(inferSessionProject({ cwd: '/home/u/df-studio/moml-course-labs-v2' }), 'moml-course');
+  assert.equal(inferSessionProject({ cwd: '/home/u/df-studio/optimization-portal-homeworks/notebooks' }), 'optimization');
+  assert.equal(inferSessionProject({ cwd: '/home/u/df-studio' }), 'df-studio');
+  assert.equal(inferSessionProject({ cwd: '/home/u/df-studio/random-scratch' }), 'df-studio');
+  // cloud-hub mirrors darkfactory-hub: exact segment and title both map to cto.
+  assert.equal(inferSessionProject({ cwd: '/home/u/cloud-hub' }), 'cto');
+  assert.equal(inferSessionProject({ cwd: '/home/u/cloud-hub/worker-3' }), 'cto');
+  assert.equal(inferSessionProject({ title: 'cloud-hub operator session' }), 'cto');
+});
+
+test('project inference regression guards: legacy rules unchanged by the extension', () => {
+  // No segment match: 'not-optimization' neither equals nor starts with 'optimization-'.
+  assert.equal(inferSessionProject({ cwd: '/src/not-optimization' }), 'general');
+  // The generic df- catch-all still maps unknown df- worktrees to darkfactory.
+  assert.equal(inferSessionProject({ cwd: '/src/df-v12-4-wt' }), 'darkfactory');
+  // darkfactory-hub exact beats the darkfactory prefix rule.
+  assert.equal(inferSessionProject({ cwd: '/src/darkfactory-hub' }), 'cto');
+  assert.equal(inferSessionProject({ cwd: '/work/mr-a' }), 'music-restoration');
+  assert.equal(inferSessionProject({}), 'general');
+  // Fallback applies only when cwd is absent entirely.
+  assert.equal(inferSessionProject({ fallback: 'optimization' }), 'optimization');
+  assert.equal(inferSessionProject({ cwd: '/tmp', fallback: 'darkfactory' }), 'general');
+});
+
+function ownerSessionFixture(overrides = {}) {
+  return {
+    host: 'cloud-hub',
+    harness: 'agy',
+    project: 'darkfactory',
+    messages: [{ seq: 0, role: 'user', content: 'owner session note', createdAt: '2025-04-01T10:00:00Z' }],
+    ...overrides,
+  };
+}
+
+async function buildOwnerSessionArchive(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'session-discover-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'archive.db');
+  const archive = openSessionArchive(dbPath);
+  // Worker attempt threads carry the newest activity yet must never surface.
+  for (const id of ['attempt:00000000-0000-0000-0000-0000000000aa', 'attempt:00000000-0000-0000-0000-0000000000bb']) {
+    archive.ingestSession(ownerSessionFixture({
+      sessionId: id, host: 'cloud-worker', harness: 'pi',
+      startedAt: '2025-04-06T10:00:00Z', updatedAt: '2025-04-06T11:00:00Z',
+    }));
+  }
+  archive.ingestSession(ownerSessionFixture({
+    sessionId: 'sess-a', host: 'cloud-hub', harness: 'agy', project: 'darkfactory', title: 'alpha review',
+    startedAt: '2025-04-01T10:00:00Z', updatedAt: '2025-04-03T10:00:00Z',
+  }));
+  archive.ingestSession(ownerSessionFixture({
+    sessionId: 'sess-b', host: 'cloud-worker', harness: 'pi', project: 'optimization', title: 'beta review',
+    startedAt: '2025-04-02T10:00:00Z', updatedAt: '2025-04-04T10:00:00Z',
+  }));
+  // No updatedAt: activity falls back to startedAt via COALESCE.
+  archive.ingestSession(ownerSessionFixture({
+    sessionId: 'sess-c', host: 'laptop', harness: 'claude', project: 'music-restoration', title: 'gamma review',
+    startedAt: '2025-04-02T12:00:00Z',
+  }));
+  archive.close();
+  return dbPath;
+}
+
+test('discoverOwnerSessions: owner sessions only, activity-desc, shaped rows, read-only', async t => {
+  const discover = sessionArchiveNamespace.discoverOwnerSessions;
+  assert.equal(typeof discover, 'function', 'discoverOwnerSessions export missing');
+  const dbPath = await buildOwnerSessionArchive(t);
+
+  const before = await readFile(dbPath);
+  const rows = await discover(dbPath);
+  assert.ok(Array.isArray(rows), 'discover must return an array');
+  // Attempt threads are absent; activity order is sess-b (04-04) > sess-a (04-03) > sess-c (04-02).
+  assert.deepEqual(rows.map(row => row.sessionId), ['sess-b', 'sess-a', 'sess-c']);
+  assert.ok(rows.every(row => !row.sessionId.startsWith('attempt:')), 'worker attempt threads must be excluded');
+
+  // Exact row shape per the owner-facing contract.
+  assert.deepEqual(rows.find(row => row.sessionId === 'sess-a'), {
+    sessionId: 'sess-a',
+    host: 'cloud-hub',
+    harness: 'agy',
+    project: 'darkfactory',
+    title: 'alpha review',
+    startedAt: '2025-04-01T10:00:00.000Z',
+    updatedAt: '2025-04-03T10:00:00.000Z',
+    messageCount: 1,
+  });
+  assert.equal(rows.find(row => row.sessionId === 'sess-c').messageCount, 1);
+
+  // Metadata filters: host/project/harness exact match.
+  assert.deepEqual((await discover(dbPath, { host: 'cloud-hub' })).map(row => row.sessionId), ['sess-a']);
+  assert.deepEqual((await discover(dbPath, { host: 'cloud-worker' })).map(row => row.sessionId), ['sess-b']);
+  assert.deepEqual((await discover(dbPath, { project: 'optimization' })).map(row => row.sessionId), ['sess-b']);
+  assert.deepEqual((await discover(dbPath, { harness: 'claude' })).map(row => row.sessionId), ['sess-c']);
+
+  // Activity-range filters and limit.
+  assert.deepEqual((await discover(dbPath, { limit: 2 })).map(row => row.sessionId), ['sess-b', 'sess-a']);
+  assert.deepEqual((await discover(dbPath, { since: '2025-04-03T00:00:00Z' })).map(row => row.sessionId), ['sess-b', 'sess-a']);
+  assert.deepEqual((await discover(dbPath, { until: '2025-04-03T00:00:00Z' })).map(row => row.sessionId), ['sess-c']);
+  assert.deepEqual((await discover(dbPath, { since: '2025-04-02T00:00:00Z', until: '2025-04-03T12:00:00Z' })).map(row => row.sessionId),
+    ['sess-a', 'sess-c']);
+
+  // Determinism across invocations and zero mutation of the archive file.
+  const again = await discover(dbPath);
+  assert.deepEqual(again, rows);
+  assert.deepEqual(await readFile(dbPath), before, 'discover must never mutate the archive file');
+});
+
+test('discoverOwnerSessions: equal activity timestamps tie-break by session_id ascending', async t => {
+  const discover = sessionArchiveNamespace.discoverOwnerSessions;
+  assert.equal(typeof discover, 'function', 'discoverOwnerSessions export missing');
+  const dir = await mkdtemp(join(tmpdir(), 'session-discover-tie-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'archive.db');
+  const archive = openSessionArchive(dbPath);
+  for (const sessionId of ['sess-zeta', 'sess-alpha', 'sess-mid']) {
+    archive.ingestSession(ownerSessionFixture({
+      sessionId, startedAt: '2025-04-01T10:00:00Z', updatedAt: '2025-04-05T10:00:00Z',
+    }));
+  }
+  archive.close();
+  const rows = await discover(dbPath);
+  assert.deepEqual(rows.map(row => row.sessionId), ['sess-alpha', 'sess-mid', 'sess-zeta']);
+});
+
+test('discoverOwnerSessions: a missing archive file is never created', async t => {
+  const discover = sessionArchiveNamespace.discoverOwnerSessions;
+  assert.equal(typeof discover, 'function', 'discoverOwnerSessions export missing');
+  const dir = await mkdtemp(join(tmpdir(), 'session-discover-missing-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const missing = join(dir, 'missing.db');
+  try {
+    const rows = await discover(missing);
+    assert.deepEqual(rows, [], 'a missing archive must yield no sessions');
+  } catch {
+    // Failing closed on a missing archive is acceptable; creating it is not.
+  }
+  assert.equal(await stat(missing).catch(() => null), null, 'discover must not create the archive file');
+});
+
+test('openSessionArchive readOnly: search works, ingest throws, nothing is written or created', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'session-archive-ro-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'archive.db');
+  const writer = openSessionArchive(dbPath);
+  writer.ingestSession(sessionFixture());
+  writer.close();
+
+  const before = await readFile(dbPath);
+  const archive = openSessionArchive(dbPath, { readOnly: true });
+  t.after(() => archive.close());
+
+  // Search works normally against the populated archive.
+  const hits = await archive.search({ query: 'database', mode: 'fts' });
+  assert.ok(hits.length >= 1, 'read-only archive must still serve search');
+  assert.equal(hits[0].sessionId, 'sess-1');
+  assert.equal(hits[0].seq, 1);
+
+  // Writes are rejected fail-closed.
+  assert.throws(() => archive.ingestSession(sessionFixture({ sessionId: 'read-only-probe' })));
+  archive.close();
+  assert.deepEqual(await readFile(dbPath), before, 'read-only open must not write a single byte');
+
+  // Opening a missing path read-only must not materialize the file; failing
+  // closed with a throw is acceptable, creating the file is not.
+  const missing = join(dir, 'missing.db');
+  try {
+    const absent = openSessionArchive(missing, { readOnly: true });
+    absent.close();
+  } catch {
+    // fail-closed on a missing archive is acceptable
+  }
+  assert.equal(await stat(missing).catch(() => null), null, 'read-only open must not create the db file');
+});
