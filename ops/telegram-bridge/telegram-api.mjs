@@ -8,7 +8,7 @@ const METHODS = new Set([
   'answerCallbackQuery',
   'getFile',
   'createForumTopic',
-  'setMySettings',
+  'setMySettings', 'setMyCommands', 'sendDocument',
 ]);
 
 function typed(code, message) {
@@ -77,6 +77,26 @@ async function parseBody(response) {
   }
 }
 
+const COMMANDS = Object.entries({ status: 'Live factory status', diff: 'View a task diff', report: 'Publish a project report', digest: 'Manage scheduled digests', new: 'Start a new conversation', stop: 'Stop the current turn', setup: 'Set up forum topics' }).map(([command, description]) => ({ command, description }));
+
+export async function registerMenu(api, { ownerId, groupChatId }, signal) {
+  for (const id of [ownerId, groupChatId].filter(Number.isSafeInteger)) {
+    const scope = { type: 'chat', chat_id: id };
+    try {
+      if (typeof api?.setMyCommands === 'function') await api.setMyCommands(COMMANDS, scope, signal);
+      else await api.call('setMyCommands', { commands: COMMANDS, scope }, signal);
+    } catch { console.error('telegram_menu_unavailable'); }
+  }
+}
+
+function documentForm({ chat_id, message_thread_id, document }) {
+  const form = new FormData();
+  form.set('chat_id', String(chat_id));
+  form.set('message_thread_id', String(message_thread_id));
+  form.set('document', new Blob([document.content], { type: document.contentType }), document.filename);
+  return form;
+}
+
 export class TelegramApi {
   #token;
   #fetch;
@@ -88,6 +108,10 @@ export class TelegramApi {
     this.#token = token;
     this.#fetch = fetchImpl;
     this.#sleep = sleep;
+  }
+
+  setMyCommands(commands, scope, signal) {
+    return this.call('setMyCommands', { commands, scope }, signal);
   }
 
   async call(method, payload, signal) {
@@ -104,8 +128,9 @@ export class TelegramApi {
         response = await this.#fetch(`https://api.telegram.org/bot${this.#token}/${method}`, {
           method: 'POST',
           redirect: 'error',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(outgoing),
+          ...(method === 'sendDocument' ? { body: documentForm(outgoing) } : {
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify(outgoing),
+          }),
           signal: combined,
         });
       } catch {

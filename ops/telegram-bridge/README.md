@@ -1,15 +1,25 @@
-# Telegram bridge Needs-You sync
+# Telegram bridge: cockpit and Needs-You sync
 
 The bridge is offline-safe by default. Control Room synchronization is opt-in and is enabled only when both sides are configured deliberately:
 
 - `DF_CONTROL_ROOM_URL`: strict root-only HTTPS origin, or root-only loopback HTTP origin such as `http://127.0.0.1:44110/`.
-- `DF_CONTROL_ROOM_WRITE_TOKEN`: optional nonempty ASCII bearer token used only for owner answer writes. Without it, Needs-You cards are read-only and render no action buttons.
+- `DF_CONTROL_ROOM_WRITE_TOKEN`: optional bearer token for owner answers and Action Gate session authentication. Without it, the cockpit and Needs-You cards expose no write controls.
+- `DF_CONTROL_ROOM_ACTION_URL`: explicit Action Gate root origin when it runs separately from `DF_CONTROL_ROOM_URL`. The gate checks the exact loopback Host and Origin. Snapshots, attempt artifacts and inspect requests stay on the read origin.
+- `TELEGRAM_DIGEST_TZ`: IANA timezone for the 07:30 and 20:30 digests (default `UTC`). Scheduling is **off** until the owner sends `/digest on`.
 
 These values are read from the same configuration source as the rest of the bridge. When `TELEGRAM_ENV_FILE` is used, ambient process environment values do not leak into the file-based configuration.
 
 ## Topic setup
 
 Run `/setup` in the authorized Telegram group as the owner. The standard `#Needs-You` topic is created or reconciled through the existing durable topic binding flow. Cards are sent only to the currently bound authorized `needs-you` route; there is no direct-message or other-topic fallback.
+
+## Mobile cockpit
+
+`/status` shows local project counts and current attempts. In the general chat or `#CTO`, it shows the fleet. `/diff [taskId]` reads attempt artifacts, then the inspect summary when diff evidence is missing. Without an ID it requires one unambiguous task. `/report [project-slug]` publishes a fresh HTML document to the bound project topic; it does not guess a destination. The scoped Telegram menu is replaced on startup and `/setup`.
+
+`/digest now` publishes a fleet report to the bound `#CTO` group topic without changing the schedule. `/digest off` stops scheduled sends. The PID file `owner.lock` and its SQLite serialization guard live in the private bridge database directory. Each local date/slot is claimed durably before delivery. Telegram cannot resolve an ambiguous document upload: a slot left `sending` is not replayed automatically. Use `/digest now` for an explicit new report.
+
+Write buttons pin a task, attempt and hc session. Pause/resume need one tap; after a server-side 5xx only the owner can retry. Kill, red-stop approval and deploy rollback require a new Confirm/Cancel prompt. Cancellation consumes the same single-use confirmation as acceptance. No cockpit action invokes hc directly.
 
 ## Verification
 

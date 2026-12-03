@@ -417,6 +417,12 @@ export function openStore(dbPath, identity) {
     setKv.run(key, JSON.stringify(value));
   }
 
+  function kvClaim(key, value) {
+    validKvKey(key);
+    return db.prepare('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING')
+      .run(key, JSON.stringify(value)).changes === 1;
+  }
+
   function bindTopic(route, chatId, threadId) {
     if (typeof route !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(route)) throw new TypeError('invalid topic route');
     assertAllowedChat(chatId);
@@ -465,11 +471,11 @@ export function openStore(dbPath, identity) {
       ON CONFLICT(token) DO UPDATE SET action=excluded.action,expires_at=excluded.expires_at`).run(token, actionJson, expiresAt);
   }
 
-  function takeCallbackToken(token) {
+  function takeCallbackToken(token, matches) {
     validCallbackToken(token);
     return transaction(() => {
       const row = db.prepare('SELECT action,expires_at FROM callback_tokens WHERE token=?').get(token);
-      if (!row) return null;
+      if (!row || (matches && !matches(JSON.parse(row.action)))) return null;
       db.prepare('DELETE FROM callback_tokens WHERE token=?').run(token);
       return row.expires_at > Date.now() ? row.action : null;
     });
@@ -491,6 +497,7 @@ export function openStore(dbPath, identity) {
     setInboundStatus,
     kvGet,
     kvSet,
+    kvClaim,
     bindTopic,
     topicForThread,
     routesForChat,

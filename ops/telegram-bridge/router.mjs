@@ -7,12 +7,22 @@ import { executionFailureMessage, formatStatusLines, newReply, normalizeUsage, s
 import { validWorkerSshHost } from './config.mjs';
 import { appendReplyContext } from './context.mjs';
 
+import { registerMenu } from './telegram-api.mjs';
+
 export const STANDARD_TOPICS = [
   { slug: 'needs-you', title: '#Needs-You' },
   { slug: 'cto', title: '#CTO' },
   { slug: 'darkfactory', title: '#Darkfactory' },
   { slug: 'optimization', title: '#Optimization' },
   { slug: 'generator', title: '#Generator' },
+  { slug: 'autoresearcher', title: '#Autoresearcher' },
+  { slug: 'music-restoration', title: '#Music Restoration' },
+  { slug: 'armwrestling', title: '#Armwrestling' },
+  { slug: 'ideas', title: '#Ideas' },
+  { slug: 'toolbox', title: '#Toolbox' },
+  { slug: 'alerts', title: '#Alerts' },
+  { slug: 'hilbert', title: '#Hilbert' },
+  { slug: 'personal-intel', title: '#Personal Intel' },
 ];
 
 const FILE_LIMIT = 25 * 1024 * 1024;
@@ -324,6 +334,12 @@ function commandParts(text) {
   return { command: first.slice(1).split('@')[0].toLowerCase(), parts };
 }
 
+export function standardRoute(topic, registry, bound) {
+  if (topic.slug === 'needs-you' || bound.has(topic.slug)) return topic.slug;
+  const name = topic.title.slice(1).trim().toLowerCase();
+  return registry.roles.find(role => Array.isArray(role?.spaces) && role.spaces.some(space => typeof space === 'string' && space.trim().toLowerCase() === name))?.id ?? topic.slug;
+}
+
 function emptyRegistry() {
   return { schemaVersion: 1, roles: [] };
 }
@@ -512,20 +528,6 @@ export function createRouter(deps) {
     }
   }
 
-  function normalizedText(value) {
-    return typeof value === 'string' ? value.trim().toLowerCase() : '';
-  }
-
-  function resolveStandardRoute(registry, topic) {
-    if (topic.slug === 'needs-you') return 'needs-you';
-    const name = normalizedText(topic.title.replace(/^#/, ''));
-    const bySpace = registry.roles.find(role => Array.isArray(role?.spaces)
-      && role.spaces.some(space => normalizedText(space) === name));
-    if (bySpace) return bySpace.id;
-    const byId = registry.roles.find(role => role?.id === topic.slug);
-    return byId ? byId.id : topic.slug;
-  }
-
   function handleSetup(store, updateId, chatId, threadId, chatType, registry) {
     if (chatType === 'private') {
       store.enqueue('setup:settings', 'setMySettings', { has_topics_enabled: true, has_topic_sidebar: true });
@@ -533,12 +535,12 @@ export function createRouter(deps) {
     const bound = new Set(store.routesForChat(chatId).map(route => route.route));
     const queued = [];
     for (const topic of STANDARD_TOPICS) {
-      const route = resolveStandardRoute(registry, topic);
+      const route = standardRoute(topic, registry, bound);
       if (bound.has(route)) continue;
       store.enqueue(`topic:create:${chatId}:${topic.slug}:${route}`, 'createForumTopic', { chat_id: chatId, name: topic.title });
       queued.push(topic.title);
     }
-    const known = STANDARD_TOPICS.filter(topic => bound.has(resolveStandardRoute(registry, topic))).map(topic => topic.title);
+    const known = STANDARD_TOPICS.filter(topic => bound.has(standardRoute(topic, registry, bound))).map(topic => topic.title);
     const text = queued.length > 0
       ? `topic setup queued: ${queued.join(', ')}${known.length > 0 ? `; already bound: ${known.join(', ')}` : ''}`
       : `topics already bound: ${known.join(', ') || 'none'}`;
@@ -693,13 +695,18 @@ export function createRouter(deps) {
     const chatId = message.chat.id;
     const threadId = threadOf(message);
     const { command, parts } = commandParts(text);
-    if (command === 'setup') handleSetup(store, updateId, chatId, threadId, message.chat.type, registry);
+    if (command === 'setup') {
+      await registerMenu(api, { ownerId: store.kvGet('owner_id'), groupChatId: store.kvGet('group_chat_id') }, scanContext?.signal);
+      handleSetup(store, updateId, chatId, threadId, message.chat.type, registry);
+    } else if (deps.cockpit && ['status', 'diff', 'report', 'digest'].includes(command)) {
+      await deps.cockpit.command(message, command, parts.slice(1), updateId, registry);
+    }
     else if (command === 'topic') handleTopicAdd(store, updateId, chatId, threadId, parts, registry);
     else if (command === 'new') await handleNew(store, updateId, chatId, threadId, registry);
     else if (command === 'stop') handleStop(store, updateId, chatId, threadId, registry);
     else if (command === 'compact') return handleCompact(store, api, updateId, chatId, threadId, parts, registry, rowStatus);
     else if (command === 'status') await handleStatus(store, updateId, chatId, threadId, registry);
-    else reply(store, chatId, threadId, `cmd:${updateId}:unknown`, { text: 'unknown command — valid commands: /setup /topic /new /stop /compact /status' });
+    else reply(store, chatId, threadId, `cmd:${updateId}:unknown`, { text: 'unknown command — valid commands: /setup /topic /new /stop /compact /status /diff /report /digest' });
     return true;
   }
 
@@ -1000,6 +1007,10 @@ export function createRouter(deps) {
     const threadId = threadOf(message);
     try {
       const data = typeof callback.data === 'string' ? callback.data : '';
+      if (data.startsWith('cp:')) {
+        await deps.cockpit?.callback(callback, updateId);
+        return;
+      }
       if (data.startsWith('hq:')) {
         await herdrQuizRelay?.submitQuizChoice(callback, signal);
         return;

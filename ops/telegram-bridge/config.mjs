@@ -114,11 +114,17 @@ export function loadConfig(env = process.env) {
     const value = optionalUrl(source, key);
     if (value !== undefined) config[key] = value;
   }
-  if (Object.hasOwn(source, 'DF_CONTROL_ROOM_URL')) {
-    const value = optionalUrl(source, 'DF_CONTROL_ROOM_URL');
-    const parsed = new URL(value);
+  for (const key of ['DF_CONTROL_ROOM_URL', 'DF_CONTROL_ROOM_ACTION_URL']) {
+    if (!Object.hasOwn(source, key)) continue;
+    const parsed = new URL(optionalUrl(source, key));
     if (parsed.pathname !== '/' || parsed.search || parsed.hash) failure();
-    config.DF_CONTROL_ROOM_URL = parsed.href;
+    config[key] = parsed.href;
+  }
+  if (Object.hasOwn(source, 'TELEGRAM_DIGEST_TZ')) {
+    const tz = source.TELEGRAM_DIGEST_TZ;
+    if (typeof tz !== 'string' || !tz) failure();
+    try { new Intl.DateTimeFormat('en', { timeZone: tz }); } catch { failure(); }
+    config.TELEGRAM_DIGEST_TZ = tz;
   }
   const ownerWriteToken = optionalWriteToken(source, 'DF_CONTROL_ROOM_WRITE_TOKEN');
   if (ownerWriteToken !== undefined) {

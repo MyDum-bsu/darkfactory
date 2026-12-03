@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadRoles } from '../herdr/roles-registry.mjs';
 import { loadConfig } from './config.mjs';
@@ -9,7 +9,9 @@ import { createHerdrQuizRelay } from './herdr-quiz-relay.mjs';
 import { createNeedsYouSync } from './needs-you-sync.mjs';
 import { createRouter } from './router.mjs';
 import { openStore } from './store.mjs';
-import { TelegramApi } from './telegram-api.mjs';
+import { TelegramApi, registerMenu } from './telegram-api.mjs';
+import { createCockpit } from './cockpit.mjs';
+import { acquireOwnerLock } from './quiet-digest.mjs';
 
 export async function pollOnce(store, api, signal) {
   const updates = await api.call('getUpdates', {
@@ -150,11 +152,19 @@ export async function main(env = process.env) {
     process.exitCode = 78;
     return;
   }
-  let store;
+  let store, release;
   try {
+    if (typeof env.TELEGRAM_DB_PATH !== 'string' || !isAbsolute(env.TELEGRAM_DB_PATH)) {
+      throw Object.assign(new Error('invalid database path'), { code: 'store_insecure_or_missing' });
+    }
+    release = acquireOwnerLock(dirname(env.TELEGRAM_DB_PATH));
     store = openStore(env.TELEGRAM_DB_PATH, config);
   } catch (error) {
-    if (error?.code === 'store_insecure_or_missing') {
+    release?.();
+    if (error?.code === 'owner_busy') {
+      console.error('telegram_owner_busy');
+      process.exitCode = 1;
+    } else if (['owner_lock_insecure', 'store_insecure_or_missing'].includes(error?.code)) {
       console.error('config_insecure_or_missing');
       process.exitCode = 78;
     } else {
@@ -167,6 +177,19 @@ export async function main(env = process.env) {
   const stop = () => controller.abort();
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
+  try {
+    await runBridge(env, config, store, controller);
+  } catch {
+    console.error('telegram_bridge_failed');
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
+    try { store.close(); } finally { release(); }
+  }
+}
+
+async function runBridge(env, config, store, controller) {
   const api = new TelegramApi(config.token);
   const needsYouSync = config.DF_CONTROL_ROOM_URL ? createNeedsYouSync({
     store,
@@ -182,10 +205,21 @@ export async function main(env = process.env) {
   }) : null;
   const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
   const stateHome = env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state');
+  const rolesPath = config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json');
+  const loadRolesImpl = rolesLoader(env);
+  const cockpit = createCockpit({
+    store, api, signal: controller.signal,
+    baseUrl: config.DF_CONTROL_ROOM_URL,
+    actionUrl: config.DF_CONTROL_ROOM_ACTION_URL,
+    writeToken: config.DF_CONTROL_ROOM_WRITE_TOKEN,
+    timeZone: config.TELEGRAM_DIGEST_TZ,
+    snapshotImpl: config.TELEGRAM_CONTROL_SNAPSHOT ? snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT) : undefined,
+    loadRegistry: () => loadRolesImpl(rolesPath),
+  });
   const router = createRouter({
-    needsYouSync,
+    cockpit, needsYouSync,
     herdrQuizRelay,
-    rolesPath: config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json'),
+    rolesPath,
     hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
     inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
     asrUrl: config.TELEGRAM_ASR_URL ?? 'http://127.0.0.1:44130/v1/audio/transcriptions',
@@ -197,27 +231,19 @@ export async function main(env = process.env) {
     wakeWorker: wakeWorkerImpl(config.TELEGRAM_WORKER_GCE_INSTANCE, config.TELEGRAM_WORKER_GCE_ZONE),
     snapshotImpl: snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT),
     workerSshHost: config.TELEGRAM_WORKER_SSH_HOST ?? null,
-    loadRolesImpl: rolesLoader(env),
+    loadRolesImpl,
   });
+  const { signal } = controller;
+  const running = [registerMenu(api, config, signal), pollLoop(store, api, router, signal),
+    dispatchLoop(store, api, signal), cockpit.digest.run(signal)];
+  if (needsYouSync) running.push(needsYouSync.run(signal));
+  if (herdrQuizRelay) running.push(herdrQuizRelay.run(signal));
   try {
-    const running = [pollLoop(store, api, router, controller.signal), dispatchLoop(store, api, controller.signal)];
-    if (needsYouSync) running.push(needsYouSync.run(controller.signal));
-    if (herdrQuizRelay) running.push(herdrQuizRelay.run(controller.signal));
-    try {
-      await Promise.all(running);
-    } finally {
-      controller.abort();
-      router.close();
-      await Promise.allSettled(running);
-    }
-  } catch {
-    console.error('telegram_bridge_failed');
-    process.exitCode = 1;
+    await Promise.all(running);
   } finally {
-    process.off('SIGTERM', stop);
-    process.off('SIGINT', stop);
+    controller.abort();
     router.close();
-    store.close();
+    await Promise.allSettled(running);
   }
 }
 

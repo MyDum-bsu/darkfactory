@@ -185,26 +185,42 @@ test('setup in a supergroup creates and binds standard topics idempotently', asy
       ['darkfactory', '#Darkfactory'],
       ['optimization', '#Optimization'],
       ['generator', '#Generator'],
+      ['autoresearcher', '#Autoresearcher'],
+      ['music-restoration', '#Music Restoration'],
+      ['armwrestling', '#Armwrestling'],
+      ['ideas', '#Ideas'],
+      ['toolbox', '#Toolbox'],
+      ['alerts', '#Alerts'],
+      ['hilbert', '#Hilbert'],
+      ['personal-intel', '#Personal Intel'],
     ]);
     store.ingest([message(1, { text: '/setup' })]);
     await router.processInbound(store, api);
-    assert.equal(outbox(dbPath, 'createForumTopic').length, 5);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 13);
     assert.deepEqual(outbox(dbPath, 'createForumTopic').map(row => row.params.name), STANDARD_TOPICS.map(topic => topic.title));
     assert.equal(outbox(dbPath, 'setMySettings').length, 0);
     await drainOutbox(store, api);
     await router.processInbound(store, api);
     assert.deepEqual(rows(dbPath, 'SELECT route,message_thread_id FROM topic_routes ORDER BY route')
       .map(row => ({ route: row.route, message_thread_id: row.message_thread_id })), [
+      { route: 'alerts', message_thread_id: 705 },
+      { route: 'armwrestling', message_thread_id: 702 },
+      { route: 'autoresearcher', message_thread_id: 700 },
       { route: 'cto', message_thread_id: 502 },
       { route: 'darkfactory', message_thread_id: 503 },
       { route: 'generator', message_thread_id: 505 },
+      { route: 'hilbert', message_thread_id: 706 },
+      { route: 'ideas', message_thread_id: 703 },
+      { route: 'music-restoration', message_thread_id: 701 },
       { route: 'needs-you', message_thread_id: 501 },
       { route: 'optimization-lead', message_thread_id: 504 },
+      { route: 'personal-intel', message_thread_id: 707 },
+      { route: 'toolbox', message_thread_id: 704 },
     ]);
     store.ingest([message(2, { text: '/setup' })]);
     await router.processInbound(store, api);
-    assert.equal(outbox(dbPath, 'createForumTopic').length, 5);
-    assert.equal(rows(dbPath, 'SELECT * FROM topic_routes').length, 5);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 13);
+    assert.equal(rows(dbPath, 'SELECT * FROM topic_routes').length, 13);
   } finally {
     router.close();
     store.close();
@@ -221,7 +237,7 @@ test('setup in the owner private chat also enables bot topic settings', async t 
     store.ingest([message(1, { chatId: owner, type: 'private', text: '/setup' })]);
     await router.processInbound(store, fakeApi());
     assert.deepEqual(outbox(dbPath, 'setMySettings').map(row => row.params), [{ has_topics_enabled: true, has_topic_sidebar: true }]);
-    assert.equal(outbox(dbPath, 'createForumTopic').length, 5);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 13);
   } finally {
     router.close();
     store.close();

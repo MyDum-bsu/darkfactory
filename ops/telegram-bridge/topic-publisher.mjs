@@ -145,7 +145,7 @@ async function assertTopicChatAuthorized(topicStore, chatId) {
   }
 }
 
-async function resolveProjectTopic(topicStore, transport, info) {
+async function resolveProjectTopic(topicStore, transport, info, expectedThreadId) {
   const configured = info.chatId ?? await configuredChatId(topicStore);
   if (configured !== null) {
     const routes = await topicStore.routesForChat(configured);
@@ -154,10 +154,12 @@ async function resolveProjectTopic(topicStore, transport, info) {
     if (row) {
       const topic = normalizeTopicRow(row, configured);
       if (topic.chatId !== configured) throw typed('topic_route_conflict', 'stored project topic belongs to a different chat');
+      if (expectedThreadId !== undefined && expectedThreadId !== topic.threadId) throw typed('topic_route_conflict', 'project topic changed');
       await assertTopicChatAuthorized(topicStore, topic.chatId);
       return { ...topic, created: false };
     }
   }
+  if (expectedThreadId !== undefined) throw typed('topic_route_conflict', 'project topic missing');
   if (configured === null) throw typed('topic_chat_unconfigured', 'project topic chat is not configured');
   await assertTopicChatAuthorized(topicStore, configured);
   const created = await invokeTransport(transport, 'createForumTopic', {
@@ -217,7 +219,7 @@ async function withProjectLock(slug, operation) {
   }
 }
 
-export async function publishProjectReport({ topicStore, transport, project, summaryText, htmlDoc, buttons } = {}) {
+export async function publishProjectReport({ topicStore, transport, project, summaryText, htmlDoc, buttons, expectedThreadId } = {}) {
   requireTopicStore(topicStore);
   const info = normalizeProject(project);
   if (typeof summaryText !== 'string' || summaryText.trim().length === 0 || summaryText.includes('\0')) {
@@ -228,7 +230,7 @@ export async function publishProjectReport({ topicStore, transport, project, sum
   const document = normalizeHtmlDocument(htmlDoc);
   const buttonRows = normalizeButtons(buttons);
   return withProjectLock(info.slug, async () => {
-    const topic = await resolveProjectTopic(topicStore, transport, info);
+    const topic = await resolveProjectTopic(topicStore, transport, info, expectedThreadId);
     const digest = contentDigest({ slug: info.slug, summaryText, htmlText: document.text, buttonRows });
     const key = deliveryKey(topic.chatId, topic.threadId, info.slug);
     const stored = normalizeDeliveryState(await topicStore.kvGet(key));
