@@ -1,0 +1,19 @@
+# Pin the implementation bytes at review time. A changed pin nominates a
+# review, not a deletion. Record a verified fleet condition with --met-trigger.
+workarounds:
+  - id: legacy-pi-review-marker
+    description: Parse an edge-line REVIEW_OK or REVIEW_BLOCKED for legacy critic output without a JSON verdict.
+    added_date: '2026-11-22'
+    added_for_model: gpt-6.2-sol
+    removal_trigger: all-review-routes-verified-with-structured-verdicts
+    files:
+      board_pipeline/review-runner.mjs: 17e9094f6ff6fdb2f91635c639991adadb0bb07761549423e9f0c969eaa8b649
+    status: active
+  - id: gigaam-cli-without-shared-library
+    description: Keep a process-per-request transcribe-cli adapter for hosts that cannot build the native shared library.
+    added_date: '2026-11-30'
+    added_for_model: gigaam-v4-e2e-rnnt
+    removal_trigger: native-transcribe-library-verified-on-all-asr-hosts
+    files:
+      ops/voice-asr/asr_engine.py: 8fba6cf72e4570e97dfc1ba6ca1bbe9bc65bac764cb6c1544905bcf27c421061
+    status: active
