@@ -457,6 +457,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         receipt: { kind: 'spawn', threadId: res.threadId, confirmed: 'reconciled' } });
       return visible();
     }
+    // An interrupted retire/spawn pair is not an ordinary feedback delivery. Never replay it.
+    if (record.phase === 'returning' && intent?.kind === 'fresh_rework') return uncertain('fresh_rework_unconfirmed');
     if (record.phase === 'returning' && intent?.kind === 'feedback') {
       if (!await leaseAlive()) return lostLease();
       if (typeof workerRuntime.reconcileFeedback !== 'function') {
@@ -1110,6 +1112,10 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return stopWith('transient_recovery_reprobe_failed',
         { transientRecoveries: recoveryCount() }, 'due re-probe read failed');
     }
+    if (observation?.state === 'exited' && ['worker_runaway_loop', 'worker_compaction_limit', 'worker_event_stream_invalid'].includes(observation.reason)) {
+      turnSeq = observation.turnSeq ?? after;
+      return stopWith(observation.reason);
+    }
     // GUARD:NoWatermarkRegression: a wait does not consume the failed turn.
     if (!observation || !Number.isSafeInteger(observation.turnSeq) ||
         (!hazards.staleTurnWatermark && observation.turnSeq <= after)) {
@@ -1659,15 +1665,21 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return visible();
     }
     const feedbackId = `${attempt.attempt_id}:${submission.candidate_sha}${feedbackSuffix}`;
+    const fresh = result.reason === 'review_verdict:REVIEW_BLOCKED' && roundsHistory.length >= 2;
     await save({ phase: 'returning', feedbackId,
-      intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
+      intent: { kind: fresh ? 'fresh_rework' : 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
         feedbackId, sha: submission.candidate_sha, turnSeq },
       ...(roundsHistory ? { roundsHistory } : {}), arbitrationUsed });
-    const sent = await workerRuntime.feedback({ attempt, feedbackId, sha: submission.candidate_sha,
-      reason: feedbackReason, evidence: feedbackEvidence })
-      .catch(() => null);
-    if (!sent?.confirmed) return reconcileInFlight();
-    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    const packet = { attempt, feedbackId, sha: submission.candidate_sha, reason: feedbackReason, evidence: feedbackEvidence };
+    if (fresh) {
+      const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
+      if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
+      await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
+    } else {
+      const sent = await workerRuntime.feedback(packet).catch(() => null);
+      if (!sent?.confirmed) return reconcileInFlight();
+      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    }
     eventBus?.emit({ kind: 'rework', phase: 'working', task_id: attempt.task_id,
       attempt_id: attempt.attempt_id, epoch: attempt.epoch, reason: feedbackReason,
       round: roundsHistory?.filter(r => r.gate === 'l2').length ?? null });

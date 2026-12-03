@@ -12,7 +12,32 @@
 // Таймаут разбора жёсткий (200 мс): превышение — fail-closed block.
 // Только Node stdlib.
 
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
+
+export function workerGuardEnv(worktree, maxCompactions) {
+  // With socketpair stdio a zero shell level selects Bash's remote-login rc path instead of BASH_ENV.
+  return { SHELL: '/bin/bash', SHLVL: '1', BASH_ENV: fileURLToPath(new URL('./worker-pre-exec.bash', import.meta.url)),
+    DF_GUARD_WORKTREE: worktree, DF_GUARD_NODE: process.execPath, DF_GUARD_MAX_COMPACTIONS: String(maxCompactions) };
+}
+
+const isDotenv = path => /^\.env(?:\.|$)/.test(basename(path));
+const isSsh = path => path.split('/').includes('.ssh');
+export function guardedWorkerPath(path, worktree, cwd = process.cwd()) {
+  if (typeof worktree !== 'string' || !isAbsolute(worktree) || typeof path !== 'string' || path.includes('\0')) return 'path_unresolved';
+  const absolute = resolve(cwd, path);
+  let actual = absolute;
+  try { actual = realpathSync.native(absolute); } catch (e) {
+    if (!['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(e.code)) return 'path_unresolved';
+  }
+  if (isSsh(path) || isSsh(actual)) return 'ssh_credentials';
+  if (isDotenv(path) || isDotenv(actual)) {
+    const rel = relative(worktree, actual);
+    if (rel === '..' || rel.startsWith('../') || /[$~*?]/.test(path)) return 'external_dotenv';
+  }
+  return null;
+}
 
 const REGEN_DIRS = new Set(['node_modules', '.next', 'dist', 'build', '.cache',
   '__pycache__', '.pytest_cache', 'target', 'coverage', '.turbo', 'tmp', '.vite']);
@@ -856,6 +881,15 @@ function analyze(segments, state) {
   };
   for (const words of segments) {
     state.check();
+    for (const word of words) {
+      if (/\b169\.254\.169\.254\b|\bmetadata\.google\.internal\b/i.test(word)) return hit(CRITICAL, 'cloud_metadata', 'Cloud metadata is not a worker endpoint');
+      const path = word.replace(/^(?:[^=\s]+=|[0-9]*[<>]+|@)/, '');
+      if (isSsh(path)) return hit(CRITICAL, 'ssh_credentials', 'SSH credentials are not worker inputs');
+      if (isDotenv(path) || (state.worktree && path && path.length < 4096 && !path.includes('\n'))) {
+        const rule = guardedWorkerPath(path, state.worktree ?? process.cwd(), state.cwd);
+        if (rule || (isDotenv(path) && state.complexCwd && !path.startsWith('/'))) return hit(CRITICAL, rule ?? 'external_dotenv', 'Sensitive path is not confined to the worktree');
+      }
+    }
     if (SQL_DESTRUCTIVE.test(words.join(' '))) {
       raise(hit(CRITICAL, 'sql_destructive', 'DROP/TRUNCATE в тексте команды'));
       continue;
@@ -880,10 +914,10 @@ function analyze(segments, state) {
 
 // checkCommand(command, { timeoutMs }) -> { decision, severity, rule, reason }
 // decision: 'allow' | 'block'; severity: 'critical' | 'ordinary' | 'allow'.
-export function checkCommand(command, { timeoutMs = 200 } = {}) {
+export function checkCommand(command, { timeoutMs = 200, worktree, cwd = process.cwd() } = {}) {
   const deadline = Date.now() + timeoutMs;
   const state = {
-    steps: 0,
+    steps: 0, worktree, cwd, complexCwd: typeof command === 'string' && /\b(?:cd|pushd|chdir|env\s+-C)\b/.test(command),
     check() {
       if (++this.steps > 20000 || Date.now() > deadline) {
         throw Object.assign(new Error('guard_timeout'), { code: 'guard_timeout' });
@@ -922,11 +956,16 @@ export function checkCommand(command, { timeoutMs = 200 } = {}) {
 
 // CLI: node cmd-guard.mjs --test "<cmd>" — dry-run без исполнения.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const idx = process.argv.indexOf('--test');
-  if (idx < 0 || process.argv[idx + 1] === undefined) {
+  if (process.argv[2] === '--enforce') {
+    const result = checkCommand(process.argv[3], { worktree: process.env.DF_GUARD_WORKTREE });
+    if (!isAbsolute(process.env.DF_GUARD_WORKTREE ?? '') || typeof process.argv[3] !== 'string' || result.decision !== 'allow') {
+      console.error(`Worker command denied: ${result.rule}`);
+      process.exitCode = 2;
+    }
+  } else if (process.argv[2] === '--test' && process.argv[3] !== undefined) {
+    console.log(JSON.stringify(checkCommand(process.argv[3]), null, 2));
+  } else {
     console.error('use: cmd-guard.mjs --test "<command>"');
     process.exitCode = 2;
-  } else {
-    console.log(JSON.stringify(checkCommand(process.argv[idx + 1]), null, 2));
   }
 }

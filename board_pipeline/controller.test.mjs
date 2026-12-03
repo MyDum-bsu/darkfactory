@@ -139,6 +139,7 @@ async function lab(t, finish = 'verified') {
     route, authorize: async () => true, state: { load: async () => structuredClone(stored), save: async value => { stored = structuredClone(value); } },
     board: nativeBoardPort(handle, { channel: 'pilot', lease: 30 }),
     bb: { async spawn() { effects.spawn++; return { threadId: 'thr_fixture' }; },
+      async freshRework(packet) { effects.feedback.push(packet); return { threadId: `thr_fresh${effects.feedback.length}` }; },
       async feedback(packet) { effects.feedback.push(packet); return { confirmed: true }; } },
     submissions: { async read(attempt, after) {
       if (turnSeq <= after) return;

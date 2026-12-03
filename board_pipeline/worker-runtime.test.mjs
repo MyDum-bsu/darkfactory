@@ -10,6 +10,11 @@ import { mkdtemp, writeFile, rm, readFile, symlink, readdir } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+const piGuard = ['--extension', new URL('./l0-pi-guard.mjs', import.meta.url).pathname];
+const hcEnv = ['/usr/bin/env', ...['DF_QUOTA_STATE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
+  'SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN', 'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN'].flatMap(k => ['-u', k]),
+  'SHELL=/bin/bash', 'SHLVL=1', `BASH_ENV=${new URL('./worker-pre-exec.bash', import.meta.url).pathname}`, 'DF_GUARD_WORKTREE=/tmp/worktree',
+  `DF_GUARD_NODE=${process.execPath}`, 'DF_GUARD_MAX_COMPACTIONS=5'];
 const SPAWN = {
   taskId: '3840', attemptId: 'attempt-1', worktree: '/tmp/worktree', promptFile: '/tmp/prompt.md',
   executor: { provider: 'acp-devin', model: 'swe-2-1-medium' },
@@ -83,6 +88,34 @@ test('L0 launch guards worker shell commands before any side effect on both tran
     }
     assert.equal(run('printf "ok%s" "$BOARD_TOKEN"').stdout, 'ok');
   }
+});
+
+test('Pi worker extension denies native credential reads and emits hard breaker exits', async () => {
+  let launch;
+  const runtime = createWorkerRuntime({ kind: 'subproc', maxCompactions: 2, env: { PATH: process.env.PATH },
+    readFile: async () => 'spec', spawn: (_, args, opts) => { launch = { args, opts }; return childProcess(123); } });
+  await runtime.spawn({ ...SPAWN, executor: 'pi/test' });
+  const extension = launch.args[launch.args.indexOf('--extension') + 1];
+  const prelude = `import assert from 'node:assert/strict'; const handlers = {}; (await import(process.argv[1])).default({on(k,h){handlers[k]=h}});\n`;
+  const run = code => spawnSync(process.execPath, ['--input-type=module', '-e', prelude + code, extension], { env: launch.opts.env });
+  const checks = `for (const path of ['../private/.env', '~/.ssh/config']) assert.equal(handlers.tool_call({toolCallId:'id',toolName:'read',input:{path}}, {cwd:'/tmp/worktree'}).block, true);\n`;
+  assert.equal(run(checks + `handlers.session_before_compact();`).status, 0);
+  assert.equal(run(checks + `handlers.session_before_compact(); handlers.session_before_compact();`).status, 77);
+  assert.equal(run(`for (let i=0;i<3;i++) { handlers.tool_call({toolCallId:i,toolName:'bash',input:{command:'false'}},{cwd:'/tmp/worktree'}); handlers.tool_execution_end({toolCallId:i,toolName:'bash',isError:true,result:{content:'failed'}}); }`).status, 76);
+});
+
+test('headless Agy writer stops on distinct completed checkpoint events, not ACTIVE or duplicate updates', async () => {
+  const child = childProcess(123);
+  const runtime = createWorkerRuntime({ kind: 'subproc', maxCompactions: 2, readFile: async () => 'spec', spawn: () => child });
+  const { runtimeId } = await runtime.spawn({ ...SPAWN, executor: 'agy/test' });
+  const emit = (step_index, state) => child.stdout.emit('data', JSON.stringify({ event: 'step_update', step_update: {
+    conversation_id: 'one', step_type: 'checkpoint', step_index, state } }) + '\n');
+  emit(1, 'ACTIVE'); emit(1, 'DONE'); emit(1, 'DONE');
+  assert.equal(child.killed, undefined);
+  emit(2, 'DONE');
+  assert.equal(child.killed, 'SIGKILL');
+  child.emit('exit', null, 'SIGKILL');
+  assert.equal((await runtime.observe({ runtimeId })).reason, 'worker_compaction_limit');
 });
 
 function hcMock(respond) {
@@ -325,7 +358,7 @@ test('hc spawn uses run --bg --keep, labels, and a shell-free argv tail', async 
   assert.ok(labels.includes('herdr.tab=Task 3840'));
   const separator = argv.indexOf('--');
   assert.deepEqual(argv.slice(separator + 1),
-    ['devin', '--model', 'swe-2-1-medium', '--permission-mode', 'dangerous',
+    [...hcEnv, 'devin', '--process-model', 'in-process', '--model', 'swe-2-1-medium', '--permission-mode', 'dangerous',
       '--respect-workspace-trust', 'false', '--prompt-file', '/tmp/prompt.md']);
   assert.equal(argv.includes(prompt), false);
   assert.equal(argv.includes('sh'), false);
@@ -340,7 +373,7 @@ test('hc spawns pi with extensions disabled independently of effort and permissi
     for (const effort of [undefined, 'high']) {
       await runtime.spawn({ ...SPAWN, executor: { provider: 'pi', model: 'x', effort }, permissionMode });
       const { argv } = calls.at(-1);
-      assert.deepEqual(argv.slice(argv.indexOf('--') + 1), ['pi', '--model', 'x',
+      assert.deepEqual(argv.slice(argv.indexOf('--') + 1), [...hcEnv, 'pi', ...piGuard, '--model', 'x',
         ...(effort ? ['--thinking', effort] : []), ...(permissionMode ? ['--approve'] : []),
         '--no-extensions', '--', prompt]);
     }
@@ -453,7 +486,7 @@ test('subproc spawn runs a print-mode turn directly and observes its determinist
     executor: { provider: 'pi', model: 'openai/gpt-6.2-sol', reasoningLevel: 'medium' } });
   assert.deepEqual(spawned, { runtimeId: 'subproc-d0d63638ee89', transport: 'subproc', pid: 4321 });
   assert.equal(launches[0].command, 'pi');
-  assert.deepEqual(launches[0].argv, ['--model', 'openai/gpt-6.2-sol', '--thinking', 'medium',
+  assert.deepEqual(launches[0].argv, [...piGuard, '--model', 'openai/gpt-6.2-sol', '--thinking', 'medium',
     '--no-extensions', '--print', '--', 'initial prompt']);
   assert.equal(launches[0].options.cwd, '/tmp/worktree');
   assert.equal(launches[0].options.env.SUBPROC_TEST, '1');
@@ -475,7 +508,7 @@ test('subproc devin spawn uses prompt files and permission flags instead of argv
     spawn, readFile: async () => 'large worker prompt' });
   await runtime.spawn({ ...SPAWN, permissionMode: 'accept-edits' });
   assert.equal(launches[0].command, 'devin');
-  assert.deepEqual(launches[0].argv, ['--model', 'swe-2-1-medium', '--permission-mode', 'accept-edits',
+  assert.deepEqual(launches[0].argv, ['--process-model', 'in-process', '--model', 'swe-2-1-medium', '--permission-mode', 'accept-edits',
     '--respect-workspace-trust', 'false', '--print', '--prompt-file', '/tmp/prompt.md']);
   assert.equal(launches[0].argv.includes('large worker prompt'), false);
 });
@@ -494,7 +527,7 @@ test('runtime.resume launches an hc continuation with resume labels and a fresh 
   const labels = argv.filter((arg, i) => argv[i - 1] === '--label');
   assert.ok(labels.includes('darkfactory.resumed=true'));
   const separator = argv.indexOf('--');
-  assert.deepEqual(argv.slice(separator + 1), ['devin', '--model', 'swe-2-1-medium',
+  assert.deepEqual(argv.slice(separator + 1), [...hcEnv, 'devin', '--process-model', 'in-process', '--model', 'swe-2-1-medium',
     '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false', '-r', 'ses-9',
     '--prompt-file', '/tmp/prompt.md']);
   const specifiedId = 'df-specified-abcdef1234';
@@ -527,7 +560,7 @@ test('subproc resume continues in the worktree after a crashed terminal turn', a
   assert.equal(resumed.runtimeId, spawned.runtimeId);
   assert.equal(launches.length, 2);
   assert.equal(launches[1].options.cwd, '/tmp/worktree');
-  assert.deepEqual(launches[1].argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--thinking', 'medium',
+  assert.deepEqual(launches[1].argv, [...piGuard, '--model', 'opencode-go/deepseek-v4.1-flash', '--thinking', 'medium',
     '--continue', '--no-extensions', '--print', '--', 'continue after crash']);
 });
 
@@ -747,7 +780,7 @@ test('hc resume under an existing runtimeId removes the dead terminal before re-
   assert.deepEqual(calls[3].argv.slice(7, 9), ['--name', runtimeId]);
   // sessionId проваливается в devin -r внутри терминала.
   const separator = calls[3].argv.indexOf('--');
-  assert.deepEqual(calls[3].argv.slice(separator + 1), ['devin', '--model', 'swe-2-1-medium',
+  assert.deepEqual(calls[3].argv.slice(separator + 1), [...hcEnv, 'devin', '--process-model', 'in-process', '--model', 'swe-2-1-medium',
     '-r', 'ses-7', '--prompt-file', '/tmp/prompt.md']);
 });
 

@@ -386,6 +386,8 @@ function remoteHc(host, argv, signal) {
         '-o', 'StrictHostKeyChecking=yes',
         '-o', 'ForwardAgent=no',
         '-o', 'ConnectTimeout=5',
+        '-o', 'ServerAliveInterval=10',
+        '-o', 'ServerAliveCountMax=3',
         host,
         FIXED_COMMAND,
       ], { signal, timeout: SEND_TIMEOUT_MS, maxBuffer: MAX_HO_OUTPUT }, (error, stdout) => {

@@ -5,6 +5,11 @@ import { constants } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
+import { fileURLToPath } from 'node:url';
+import { workerGuardEnv } from './cmd-guard.mjs';
+import detector from './loop-detector.cjs';
+import agyStream from './agy-stream.cjs';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -225,7 +230,7 @@ function freshRuntimeId(kind) {
 // дочерним процессом воркера (defense-in-depth): воркеру нужен лишь его
 // собственный CLI/env, а не ssh-agent, токены Board или HMAC-ключ памяти.
 const CONTROLLER_SENSITIVE_ENV = new Set([
-  'DF_QUOTA_STATE_PATH',
+  'DF_QUOTA_STATE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
   'SSH_AUTH_SOCK',
   'BOARD_TOKEN',
   'VB_TOKEN',
@@ -440,12 +445,26 @@ export async function recordQuotaCooldown(path, spec, { now, cooldownUntilMs, re
   }
 }
 
-export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, quotaStatePath = env.DF_QUOTA_STATE_PATH,
+const piHook = fileURLToPath(new URL('./l0-pi-guard.mjs', import.meta.url));
+function guardedArgs(built, headless = false) {
+  if (headless && built.command === 'agy') {
+    const i = built.argv.indexOf('--');
+    return [...built.argv.slice(0, i), '--output-format', 'stream-json', ...built.argv.slice(i)];
+  }
+  if (built.command === 'pi') return ['--extension', piHook, ...built.argv];
+  // The shared Devin daemon does not inherit this launch's guard environment.
+  if (built.command === 'devin') return ['--process-model', 'in-process', ...built.argv];
+  return built.argv;
+}
+const breakerReason = code => Object.keys(detector.breakerExits).find(key => detector.breakerExits[key] === code);
+
+export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
   spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
 
+  detector.createWorkerBreaker(maxCompactions); // Validate policy before the first external effect.
   const sessions = new Map();
 
   const invoke = async (command, argv, options = {}) =>
@@ -504,14 +523,18 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const argv = ['run', '--bg', '--no-parent', '--no-notify', '--json', '--cwd', input.worktree,
       '--name', runtimeId];
     for (const [key, value] of labels) argv.push('--label', `${key}=${value}`);
-    argv.push('--', built.command, ...built.argv);
-    const launched = await hc(argv, { timeout: 30_000 });
+    // hc starts the PTY in its server, not in this client. Scrub on the far side.
+    const guard = workerGuardEnv(input.worktree, maxCompactions);
+    const prefix = ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(k => ['-u', k]),
+      ...Object.entries(guard).map(([k, v]) => `${k}=${v}`)];
+    argv.push('--', ...prefix, built.command, ...guardedArgs(built));
+    const launched = await hc(argv, { timeout: 30_000, env: scrubbedWorkerChildEnv(env) });
     const terminalId = launched?.address;
     if (typeof terminalId !== 'string' || !terminalId) fail('hc_spawn_unattested');
     if (built.initialInput !== undefined) {
       try {
         const info = await hc(['get', '--json', '--', terminalId]);
-        if (info?.state !== 'live' || hcState(info) === 'exited' || info.argv?.[0] !== built.command ||
+        if (info?.state !== 'live' || hcState(info) === 'exited' || !(info.argv?.[0] === built.command || (prefix.every((arg, i) => info.argv?.[i] === arg) && info.argv?.[prefix.length] === built.command)) ||
             info.labels?.['darkfactory.attempt'] !== input.attemptId || info.labels?.['darkfactory.executor'] !== built.command) {
           fail('hc_prompt_target_mismatch');
         }
@@ -564,7 +587,28 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     session.state = 'working';
     session.exitCode = undefined;
     session.signal = undefined;
-    child.stdout?.on?.('data', chunk => appendTail(session, chunk));
+    session.breakerReason = undefined;
+    const checkStep = normalizeExecutor(session.executor).command === 'agy' ? agyStream.createAgyStepBreaker(maxCompactions) : null;
+    const decoder = new StringDecoder('utf8');
+    let pending = '';
+    child.stdout?.on?.('data', chunk => {
+      appendTail(session, chunk);
+      if (!checkStep || session.breakerReason) return;
+      try {
+        pending += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+        let end;
+        while ((end = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, end);
+          pending = pending.slice(end + 1);
+          if (line.length > 2 * 1024 * 1024) throw new Error();
+          const event = JSON.parse(line);
+          const reason = event.event === 'step_update' && checkStep(event.step_update);
+          if (reason) { session.breakerReason = reason; break; }
+        }
+        if (pending.length > 2 * 1024 * 1024) throw new Error();
+      } catch { session.breakerReason = 'worker_event_stream_invalid'; }
+      if (session.breakerReason) child.kill('SIGKILL');
+    });
     child.stderr?.on?.('data', chunk => appendTail(session, chunk));
     const finishTurn = () => {
       if (session.activeTurn !== true) return;
@@ -581,7 +625,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     });
     child.on?.('exit', (code, signal) => {
       finishTurn();
-      session.state = code === 0 ? 'done' : 'exited';
+      session.state = code === 0 && !session.breakerReason ? 'done' : 'exited';
       session.exitCode = Number.isSafeInteger(code) ? code : undefined;
       session.signal = signal ?? undefined;
       pruneTerminalSessions(session.runtimeId);
@@ -589,8 +633,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   }
 
   function launchSubproc(session, built) {
-    const child = spawnProcess(built.command, [...built.argv], {
-      cwd: session.worktree, env: scrubbedWorkerChildEnv(env), stdio: ['ignore', 'pipe', 'pipe'],
+    const child = spawnProcess(built.command, guardedArgs(built, true), {
+      cwd: session.worktree, env: { ...scrubbedWorkerChildEnv(env), ...workerGuardEnv(session.worktree, maxCompactions) }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     watchChild(session, child);
     return child;
@@ -757,7 +801,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       // Provider/session evidence belongs to the exact bound terminal only.
       // A tail line can corroborate an already-exited terminal, but must never
       // be the evidence that authorizes stopping a still-live blocked/idle agent.
-      ...(bound ? providerFailureEvidence(terminal, state === 'exited' ? tail : undefined) : {}) });
+      ...(bound ? providerFailureEvidence(terminal, state === 'exited' ? tail : undefined) : {}),
+      ...(bound && state === 'exited' && terminal.labels['darkfactory.executor'] === 'pi' && breakerReason(exitCode)
+        ? { reason: breakerReason(exitCode) } : {}) });
   }
 
   async function observe({ runtimeId, taskId, attemptId } = {}) {
@@ -769,6 +815,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return Object.freeze({ state: session.state,
       ...(session.turn > 0 ? { turn: session.turn } : {}),
       ...(session.exitCode === undefined ? {} : { exitCode: session.exitCode }),
+      ...(session.breakerReason ? { reason: session.breakerReason } : {}),
+      ...(normalizeExecutor(session.executor).command === 'pi' && breakerReason(session.exitCode) ? { reason: breakerReason(session.exitCode) } : {}),
       ...(session.tail === '' ? {} : { tail: session.tail.slice(-TAIL_LIMIT) }) });
   }
 
@@ -839,6 +887,20 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
   }
 
-  return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, resume: resumeWorker,
+  async function retire({ runtimeId, taskId, attemptId }) {
+    if (runtimeId !== deterministicRuntimeId(kind, taskId, attemptId)) fail('fresh_rework_identity_invalid');
+    if (kind === 'subproc') {
+      const session = sessions.get(runtimeId);
+      if (session?.taskId !== taskId || session.attemptId !== attemptId) fail('fresh_rework_identity_invalid');
+      if (!(await stopSubproc(session)).stopped) fail('fresh_rework_stop_unconfirmed');
+      sessions.delete(runtimeId);
+    } else {
+      const terminal = await hc(['get', '--json', '--', runtimeId]);
+      if (!boundHcTerminal(terminal, { taskId, attemptId }) || !terminal.address || typeof terminal.address !== 'string') fail('fresh_rework_identity_invalid');
+      if (!hcAttestedFinished(terminal)) await stopHc(terminal.address);
+      await hc(['rm', '--json', '--', terminal.address]); // hc rm accepts only a finished PTY.
+    }
+  }
+  return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, retire, resume: resumeWorker,
     feedback, observe, stop, stoppedEvidence });
 }

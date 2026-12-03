@@ -6,7 +6,7 @@ const { lstat, readFile, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { isDeepStrictEqual, promisify } = require('node:util');
 const { checkSnapshotTool, isSnapshotTool } = require('./agy-tools.cjs');
-const { createStreamLoopGuard } = require('./loop-detector.cjs');
+const { createStreamLoopGuard, createWorkerBreaker } = require('./loop-detector.cjs');
 const APPROVED_AGY_CRITICS = Object.freeze(
   ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
     'claude-sonnet-5.5', 'claude-opus-5.5'].flatMap(model => ['medium', 'high'].map(reasoningLevel =>
@@ -82,7 +82,24 @@ function snapshotSignature(name, checked, args) {
   return JSON.stringify([name, checked.path, startLine, endLine, pattern]);
 }
 
-function trackSnapshotReads(cwd, enabled) {
+// Shared by the read-only reviewer and the L0 stream-json writer. Only a completed
+// step contributes evidence; ACTIVE deltas and replayed indices do not increment counters.
+function createAgyStepBreaker(maxCompactions) {
+  const breaker = createWorkerBreaker(maxCompactions);
+  const seen = new Set();
+  return step => {
+    const type = step?.step_type;
+    if (!['tool', 'checkpoint', 'compaction'].includes(type) || !['DONE', 'FAILED'].includes(step.state)) return null;
+    if (!Number.isSafeInteger(step.step_index) || step.step_index < 0 || typeof step.conversation_id !== 'string') throw error('worker_event_stream_invalid');
+    const key = JSON.stringify([step.conversation_id, step.step_index]);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    if (type !== 'tool') return breaker.compact();
+    return breaker.tool(step.tool_name, step.tool_info?.parameters, step.tool_info?.error ?? (step.state === 'FAILED' ? 'tool_failed' : null));
+  };
+}
+
+function trackSnapshotReads(cwd, enabled, checkStep) {
   const pending = new Map();
   const reads = new Map();
   const successful = new Set();
@@ -103,6 +120,8 @@ function trackSnapshotReads(cwd, enabled) {
         return;
       }
       if (!checked) throw error('review_tool_use_forbidden');
+      const reason = checkStep(step);
+      if (reason) throw error(reason);
       pending.delete(index);
       reads.set(index, { stepIdx: index, ...checked });
       const signature = snapshotSignature(name, checked, args);
@@ -169,9 +188,10 @@ function guardedLine(accept) {
   };
 }
 
-function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, effort } = {}) {
+function monitorAgy(cwd, { snapshotTools = false, loopMode, maxCompactions, provider, model, effort } = {}) {
   const pin = requestedCritic({ provider, model, effort });
-  const reader = trackSnapshotReads(cwd, snapshotTools);
+  const checkStep = createAgyStepBreaker(maxCompactions);
+  const reader = trackSnapshotReads(cwd, snapshotTools, checkStep);
   // Rolling 32-word n-gram loop protection for the model stream.
   // DF_LOOP_GATE_MODE may explicitly select observe, abort, or off;
   // the fail-safe default is abort.
@@ -210,6 +230,12 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
               !['ACTIVE', 'DONE'].includes(step.state)) throw error('agy_stream_corrupt');
           if (step.step_type === 'tool') { reader.push(step); break; }
           if (step.step_type === 'error_message') throw error('agy_provider_error');
+          // Agy emits a checkpoint for a summarized conversation segment.
+          if (['checkpoint', 'compaction'].includes(step.step_type) && !Object.hasOwn(step, 'tool_name') && !Object.hasOwn(step, 'tool_info')) {
+            const reason = checkStep(step);
+            if (reason) throw error(reason);
+            break;
+          }
           if (!SAFE_STEPS.has(step.step_type) || Object.hasOwn(step, 'tool_name') || Object.hasOwn(step, 'tool_info')) {
             throw error('review_tool_use_forbidden');
           }
@@ -258,9 +284,9 @@ function parseAgyStream(stream, cwd, options) {
 }
 
 async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort,
-  timeoutMs, idleTimeoutMs, maxWallMs, loopMode, onProgress, env,
+  timeoutMs, idleTimeoutMs, maxWallMs, loopMode, maxCompactions, onProgress, env,
   kill = () => child.kill('SIGKILL') }) {
-  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, loopMode });
+  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, loopMode, maxCompactions });
   const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   let timeoutReason;
   const timeoutKill = reason => {
@@ -346,7 +372,7 @@ async function deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, pub
   child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
 }
 
-async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxWallMs, loopMode, onProgress,
+async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxWallMs, loopMode, maxCompactions, onProgress,
   sealBootstrap, beforeEffect, boundary, publishSnapshot, provider, model, effort }) {
   const pin = requestedCritic({ provider, model, effort });
   const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
@@ -376,7 +402,7 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   try {
     const observed = await superviseAgy(child, settled, { cwd, kill, snapshotTools: Boolean(boundary),
       provider: pin.provider, model: pin.model, effort: pin.reasoningLevel,
-      idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, onProgress,
+      idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, maxCompactions, onProgress,
       emit: line => { stdout += line; },
       onInit: () => deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) });
     if (boundary) await guardedReads(boundary, observed.reads);
@@ -390,6 +416,6 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   }
 }
 
-module.exports = { parseAgyStream, runAgy, superviseAgy, resolveAgyTimeouts,
+module.exports = { parseAgyStream, runAgy, superviseAgy, createAgyStepBreaker, resolveAgyTimeouts,
   DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_WALL_MS, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
   APPROVED_AGY_CRITICS, NEON_CRITIC, approvedCritic, requestedCritic };

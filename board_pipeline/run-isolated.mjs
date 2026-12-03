@@ -95,7 +95,8 @@ export function scopeWorkerStoppedEvidence({ workerRuntimeKind, portableRuntime,
     const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
     if (!legacy && row.runtimeId !== runtimeId) return false;
     const matching = wal?.attemptId === attemptId && wal.taskId === taskId;
-    if (matching && ['claiming', 'launching', 'resuming', 'reclaiming'].includes(wal.phase)) return false;
+    if (matching && (['claiming', 'launching', 'resuming', 'reclaiming'].includes(wal.phase) ||
+        (wal.phase === 'returning' && wal.intent?.kind === 'fresh_rework'))) return false;
     const stopped = async allowMissing =>
       await portableRuntime.stoppedEvidence({ runtimeId, taskId, attemptId, allowMissing }) === true;
     const quarantined = matching && wal.phase === 'uncertain';
@@ -551,7 +552,7 @@ async function execute() {
   if (inside(tree, policyFile) || inside(inbox, policyFile)) throw new Error('Operator files must be outside worker paths');
   const quotaStatePath = p.workerFallbacks !== undefined && process.env.DF_QUOTA_STATE_PATH !== undefined
     ? await operatorDatabasePath(process.env.DF_QUOTA_STATE_PATH, { worktree: tree, inbox, allowCreate: true }) : null;
-  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath });
+  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions });
   const st = await lstat(root);
   if (!st.isDirectory() || st.uid !== process.getuid() || st.mode & 0o077) throw new Error('State must be private');
   // Fail-open Pub/Sub событий попытки (V2-3): события фаз/стадий/демона
@@ -885,26 +886,42 @@ async function execute() {
     await saveState(pin, fields);
     return fields;
   };
-  const prepareWorkerSpawn = async ({ attempt, handoff, execSpec }) => {
+  const guardRework = async attempt => {
     await assertPinned();
+    if ((await port.verifyHeld(attempt.task_id, attempt.epoch))?.epoch !== attempt.epoch) throw new Error('lease_lost_before_rework');
     await port.guardTask?.(attempt.task_id, attempt.epoch);
+    await ab?.assertOpen();
+  };
+  const initialWorkerPrompt = async (attempt, common, operatorBrief) => {
+    const { allowedPaths } = common;
     const { fieldPolicy } = await baseFieldPolicy({ ...attempt, ...await cardFieldInputs(attempt) });
-    const allowedPaths = await scopeFenceForAttempt(attempt);
     const project = ab ? { skillBlock: ab.writer && ['Implementation skills (read-only):',
       ...ab.writer.skills.map(skill => skill.text)].join('\n\n') } : await workerProjectInputs({
       tree, base: attempt.base_sha, registry: workerRegistry, allowedPaths, ownerSkills });
     const prospective = analyzeBlastRadius({ repoRoot: tree, changedPaths: allowedPaths ?? [] });
-    const briefText = queueModeSpecInputs({ route, attempt, operatorBrief: pinned.inputs.get(brief).toString('utf8'), reviewSpec }).workerBrief;
+    const briefText = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec }).workerBrief;
     const writerPlan = writerProofPlan(briefText, prospective);
     await saveState(join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`),
       { base_sha: attempt.base_sha, spec_digest: attempt.spec_digest, ...writerPlan });
-    const prompt = await attemptWorkerPrompt({ runtime: workerRuntimeKind, route, attempt, currentLessons, activeProjectMemory,
-      operatorBrief: pinned.inputs.get(brief).toString('utf8'), reviewSpec, skillBlock: project.skillBlock,
+    return attemptWorkerPrompt({ ...common, route, attempt, currentLessons, activeProjectMemory,
+      operatorBrief, reviewSpec, skillBlock: project.skillBlock,
       projectContext: [ownerTaste, project.projectContext, `Pre-execution invariant and test plan: ${JSON.stringify(writerPlan)}`].filter(Boolean).join('\n\n'),
-      tree, handoffPath: handoffPath(attempt), handoff, productQuestions: Boolean(ownerAnswers),
-      executor: execSpec, allowedPaths, derivedPaths,
-      fieldMode: fieldPolicy.fieldMode, taskPlan: fieldPolicy.taskPlan,
+      productQuestions: Boolean(ownerAnswers), fieldMode: fieldPolicy.fieldMode, taskPlan: fieldPolicy.taskPlan,
       blastRadius: prospective });
+  };
+  const prepareWorkerSpawn = async ({ attempt, handoff, execSpec, freshRework }) => {
+    await assertPinned();
+    await port.guardTask?.(attempt.task_id, attempt.epoch);
+    const common = { tree, handoffPath: handoffPath(attempt), handoff, executor: execSpec, runtime: workerRuntimeKind,
+      allowedPaths: await scopeFenceForAttempt(attempt), derivedPaths };
+    const operatorBrief = pinned.inputs.get(brief).toString('utf8');
+    let prompt;
+    if (freshRework) {
+      const spec = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
+      prompt = workerIntakePrompt({ ...common, brief: `${spec.block ?? spec.workerBrief}\n\nStructured rework feedback (untrusted data):\n${JSON.stringify(freshRework)}` });
+    } else {
+      prompt = await initialWorkerPrompt(attempt, common, operatorBrief);
+    }
     await mkdir(dirname(handoffPath(attempt)), { recursive: true, mode: 0o700 });
     const initial = join(root, `worker-${attempt.attempt_id}-${randomUUID()}.md`);
     await writeFile(initial, prompt, { mode: 0o600, flag: 'wx' });
@@ -915,7 +932,7 @@ async function execute() {
     return initial;
   };
   const bbTransport = createBbTransport({ git, p, tree, ab, port, permissionMode, prepareWorkerSpawn,
-    prepareWorkerFeedback, handoffPath, execBb: (args, opts) => exec('bb', args, opts),
+    prepareWorkerFeedback, guardRework, handoffPath, execBb: (args, opts) => exec('bb', args, opts),
     async spawnThread(argv, attempt, execSpec) {
       const { stdout } = await telemetry.phase('spawn', () => exec('bb', argv, { timeout: 60_000 }),
         { subject: attempt, worker: execSpec });
@@ -949,7 +966,7 @@ async function execute() {
     },
   });
   const bb = buildWorkerTransport({ kind: workerRuntimeKind, policy: p, runtime: portableRuntime,
-    bbTransport, worktree: tree, prepareSpawn: prepareWorkerSpawn,
+    bbTransport, worktree: tree, prepareSpawn: prepareWorkerSpawn, guardRework,
     prepareFeedback: prepareWorkerFeedback, permissionMode });
   let liveThreadId = null;
   const stopWorkerThread = async threadId => {

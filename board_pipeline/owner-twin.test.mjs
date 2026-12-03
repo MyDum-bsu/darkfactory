@@ -214,7 +214,8 @@ function controller({ worktree, dbPath }, ruling = split, routeOptions = {}) {
         return { async fail(reason) { parent.task = { state: 'failed', epoch: 1, reason }; return parent; } };
       } } },
     workerSelector: { ...selector, arbitrate: async req => { assert.equal(req.subject_digest, subject_digest); return ruling; } },
-    bb: { feedback: async packet => { feedback.push(packet); return { confirmed: true }; } },
+    bb: { freshRework: async packet => { feedback.push(packet); return { threadId: 'thr_fresh' }; },
+      feedback: async packet => { feedback.push(packet); return { confirmed: true }; } },
     verify: async () => ({ outcome: 'rework', reason: 'review_verdict:REVIEW_BLOCKED', subject_digest,
       feedback: { findings: [{ file: 'parser', expected: 'separate concerns', actual: 'coupled', harm: 3 }] } }),
     submissions: { read: async (attempt, after) => after < seq ? { turnSeq: seq, submission: {

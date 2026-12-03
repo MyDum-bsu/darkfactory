@@ -32,7 +32,7 @@ export function assertSubprocLiveAllowed({ kind, policy, env } = {}) {
 }
 
 export function buildWorkerTransport({ kind, policy, runtime, bbTransport, worktree,
-  prepareSpawn, prepareFeedback, permissionMode } = {}) {
+  prepareSpawn, prepareFeedback, guardRework, permissionMode } = {}) {
   if (kind === undefined || kind === 'bb') return bbTransport;
   if (!['hc', 'subproc'].includes(kind)) throw new Error('worker_runtime_kind_invalid');
   if (runtime === null || typeof runtime !== 'object' ||
@@ -54,11 +54,11 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     }
     return activity;
   };
-  const workerInput = async ({ attempt, runtimeId, resume = false, reason, sessionId }) => {
+  const workerInput = async ({ attempt, runtimeId, resume = false, reason, sessionId, freshRework }) => {
     const execSpec = attempt.executor ?? policy?.bb;
     const handoff = { task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
       worker_thread_id: runtimeId, candidate_sha: '<full Git SHA>' };
-    const promptFile = await prepareSpawn({ attempt, handoff, execSpec, runtimeId,
+    const promptFile = await prepareSpawn({ attempt, handoff, execSpec, runtimeId, ...(freshRework ? { freshRework } : {}),
       ...(resume ? { resume: true, reason } : {}) });
     const input = { taskId: attempt.task_id, attemptId: attempt.attempt_id,
       worktree: worktree ?? policy?.route?.worktree, promptFile, executor: execSpec,
@@ -80,6 +80,18 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       if (launched?.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
       activityFor(runtimeId).seenActive = true;
       return { threadId: launched.runtimeId };
+    },
+    async freshRework({ attempt, evidence, reason, sha }) {
+      const runtimeId = runtimeIdFor(attempt);
+      if (runtimeId !== attempt.bb_thread_id) throw new Error('fresh_rework_identity_invalid');
+      await guardRework(attempt);
+      await runtime.retire({ runtimeId, taskId: attempt.task_id, attemptId: attempt.attempt_id });
+      turnActivity.delete(runtimeId);
+      const input = await workerInput({ attempt, runtimeId, freshRework: { reason, sha, evidence } });
+      const launched = await runtime.spawn(input); // No session ID, --continue or prior transcript.
+      if (launched.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
+      activityFor(runtimeId).seenActive = true;
+      return { threadId: runtimeId };
     },
     async resume(packet = {}) {
       if (typeof runtime.resume !== 'function') {
@@ -141,6 +153,10 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         return { turnSeq: after + 1, completed: false, state: 'exited', exitCode: observed.exitCode, missing: true,
           ...(observed.workerStoppedEvidence === undefined ? {} : { workerStoppedEvidence: observed.workerStoppedEvidence }),
           ...(observed.workerBoundEvidence === undefined ? {} : { workerBoundEvidence: observed.workerBoundEvidence }) };
+      }
+      // A hard breaker exit may precede the first completed tool turn. It is not a stale handoff.
+      if (observed.state === 'exited' && ['worker_runaway_loop', 'worker_compaction_limit', 'worker_event_stream_invalid'].includes(observed.reason)) {
+        return { state: 'exited', completed: false, turnSeq: after + 1, reason: observed.reason, exitCode: observed.exitCode };
       }
       const observedTurn = Number.isSafeInteger(observed.turn) ? observed.turn : null;
       if (observedTurn !== null && observedTurn <= after) return undefined;
@@ -456,8 +472,8 @@ export function createWorkerMessages({ inbox, root, tree, port, route, ab,
 }
 
 export function createBbTransport({ git, p, tree, ab, port, permissionMode, prepareWorkerSpawn,
-  prepareWorkerFeedback, handoffPath, execBb, spawnThread, tellThread, stop }) {
-  return {
+  prepareWorkerFeedback, guardRework, handoffPath, execBb, spawnThread, tellThread, stop }) {
+  const transport = {
     // Доступность исполнителя и квоты — отдельно от spawn; фактический запуск
     // и конверт проверяются независимо (спека §4, §5).
     async probeAvailability() {
@@ -470,13 +486,18 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
       const dirty = await git('status', '--porcelain=v1', '--untracked-files=all');
       return { clean: dirty === '', head };
     },
-    async spawn(attempt) {
+    async freshRework({ attempt, reason, sha, evidence }) {
+      await guardRework(attempt);
+      if (!(await stop(attempt.bb_thread_id))?.stopped) throw new Error('fresh_rework_stop_unconfirmed');
+      return transport.spawn(attempt, { reason, sha, evidence });
+    },
+    async spawn(attempt, freshRework) {
       // Фактический исполнитель выбран workerSelector (включая согласованный
       // резерв при подтверждённом отказе первичного провайдера).
       const execSpec = attempt.executor ?? p.bb;
       const handoff = { task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
         worker_thread_id: '<actual BB_THREAD_ID>', candidate_sha: '<full Git SHA>' };
-      const initial = await prepareWorkerSpawn({ attempt, handoff, execSpec });
+      const initial = await prepareWorkerSpawn({ attempt, handoff, execSpec, ...(freshRework ? { freshRework } : {}) });
       const argv = ['thread', 'spawn', '--project', p.bb.project, '--environment', tree,
         '--provider', execSpec.provider, '--model', execSpec.model, '--title', `DF #${attempt.task_id}`,
         '--prompt-file', initial,
@@ -526,6 +547,7 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
     },
     stop,
   };
+  return transport;
 }
 
 export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, root, recordUsage }) {

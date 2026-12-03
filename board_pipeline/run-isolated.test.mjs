@@ -537,6 +537,26 @@ test('portable worker transport probes, spawns, sends feedback and reconciles wi
   }
 });
 
+test('fresh rework retires the bound writer before a guarded clean spawn, never resume or tell', async () => {
+  for (const kind of ['hc', 'subproc']) {
+    const runtimeId = deterministicRuntimeId(kind, '42', 'one');
+    const attempt = { task_id: '42', epoch: 1, attempt_id: 'one', bb_thread_id: runtimeId };
+    const fresh = { reason: 'review_verdict:REVIEW_BLOCKED', sha: 'a'.repeat(40), evidence: { findings: [{ actual: 'A', expected: 'B' }] } };
+    const calls = [];
+    const runtime = { probeAvailability: assert.fail, feedback: assert.fail, observe: assert.fail, resume: assert.fail,
+      retire: async input => { calls.push('retire'); assert.deepEqual(input, { runtimeId, taskId: '42', attemptId: 'one' }); },
+      spawn: async input => { calls.push('spawn'); assert.equal(input.sessionId, undefined); return { runtimeId: input.runtimeId }; } };
+    const transport = buildWorkerTransport({ kind, runtime, worktree: '/tree', policy: { bb: { provider: 'pi', model: 'test' } },
+      guardRework: async a => { calls.push('guard'); assert.deepEqual(a, attempt); }, prepareFeedback: assert.fail,
+      prepareSpawn: async packet => { calls.push('prepare'); assert.equal(packet.resume, undefined); assert.deepEqual(packet.freshRework, fresh); return '/private/prompt'; } });
+    assert.deepEqual(await transport.freshRework({ attempt, ...fresh }), { threadId: runtimeId });
+    assert.deepEqual(calls, ['guard', 'retire', 'prepare', 'spawn']);
+    calls.length = 0;
+    await assert.rejects(transport.freshRework({ attempt: { ...attempt, bb_thread_id: 'foreign' }, ...fresh }), /fresh_rework_identity_invalid/);
+    assert.deepEqual(calls, []);
+  }
+});
+
 test('portable observeTurn uses the runtime turn watermark and fails closed while active', async () => {
   const observations = [
     { state: 'working', turn: 0 },
