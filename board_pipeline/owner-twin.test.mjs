@@ -99,6 +99,23 @@ test('a whitespace-only decision is not a verified verbatim citation', async t =
   assert.deepEqual(await judge(), { outcome: 'NEW', mode: 'live', reason: 'citation_unverified' });
 });
 
+test('verified citations preserve the full quote up to 512 characters, never truncate', async t => {
+  const { approve, judge } = await fixture(t);
+  for (const length of [511, 512, 513]) {
+    const topic = `Which format for report ${length}?`;
+    const row = approve({ topic, decision: 'x'.repeat(length) });
+    const result = await judge({ prompt: topic });
+    if (length <= 512) assert.equal(result.citation.verbatim_quote, row.decision);
+    else assert.deepEqual(result, { outcome: 'NEW', mode: 'live', reason: 'citation_unverified' });
+  }
+});
+
+test('unrelated owner-only terms in the card context do not veto a cited product answer', async t => {
+  const { approve, judge } = await fixture(t);
+  approve();
+  assert.equal((await judge({ context: 'Never expose credentials.' })).outcome, 'RESOLVED');
+});
+
 test('deterministic ALWAYS_OWNER pre-gate covers each owner-only category before retrieval', async t => {
   const { approve, judge } = await fixture(t);
   const cases = [
@@ -206,17 +223,53 @@ function controller({ worktree, dbPath }, ruling = split, routeOptions = {}) {
     submit: value => { seq++; submission = value; } };
 }
 
-test('strict owner-twin outcomes stay advisory until the controller opts into live mode', async t => {
-  const f = await fixture(t), h = controller(f);
-  f.approve();
-  h.options.questionGate = { capture: async () => 'a'.repeat(40), canResume: async () => true,
-    principal: 'owner', ttlMs: 60000, now: () => 500 };
-  h.submit({ question: { prompt, evidence: '' } });
-  assert.equal((await h.tick()).phase, 'awaiting_answer');
-  assert.equal(h.feedback.length, 0);
-  assert.equal(h.blocks.length, 1);
-  assert.equal(h.record().ownerAnswer, null);
-});
+for (const mode of ['live', 'shadow', undefined]) {
+  const routeMode = mode === undefined ? {} : { ownerTwinMode: mode };
+  test(`product question, ${mode ?? 'default'}: only live feedback carries the owner citation`, async t => {
+    const f = await fixture(t), row = f.approve(), h = controller(f, split, routeMode);
+    h.options.questionGate = { capture: async () => 'a'.repeat(40), canResume: async () => true,
+      principal: 'owner', ttlMs: 60000, now: () => 500 };
+    h.submit({ question: { prompt, evidence: '' } });
+    const out = await h.tick();
+    if (mode === 'live') {
+      assert.equal(out.phase, 'working');
+      assert.equal(h.blocks.length, 0);
+      assertTwinFeedback(h.feedback, row);
+    } else {
+      assert.equal(out.phase, 'awaiting_answer');
+      assert.equal(h.feedback.length, 0);
+      assert.equal(h.blocks.length, 1);
+      assert.equal(h.record().ownerAnswer, null);
+      assert.equal(h.record().twinDecision.outcome, 'RESOLVED');
+      assert.equal(h.record().twinDecision.mode, 'shadow');
+    }
+  });
+
+  test(`arbiter without a question gate, ${mode ?? 'default'}: only live can resolve a dispute`, async t => {
+    const f = await fixture(t), row = f.approve();
+    const h = controller(f, { decision: 'escalate_owner', question: prompt, subject_digest },
+      { ...routeMode, allowlist: { owner: 'owner' } });
+    h.options.board.project = async () => {};
+    const out = await stalled(h);
+    // Round one always sends ordinary L2 rework; round two consults the twin.
+    const disputeFeedback = h.feedback.slice(1);
+    if (mode === 'live') {
+      assert.equal(out.phase, 'working');
+      assert.equal(h.blocks.length, 0);
+      assertTwinFeedback(disputeFeedback, row);
+    } else {
+      assert.equal(out.reason, 'arbiter_escalated_to_owner');
+      assert.equal(disputeFeedback.length, 0);
+      assert.equal(h.blocks.length, 1);
+    }
+  });
+}
+
+function assertTwinFeedback(feedback, row) {
+  assert.equal(feedback.length, 1);
+  assert.equal(feedback[0].reason, 'owner_twin_citation');
+  assert.deepEqual(feedback[0].evidence.citation, { quote: row.decision, id: row.id, date: row.approved_at });
+}
 
 async function stalled(h) {
   h.submit({ candidate_sha: 'a'.repeat(40) }); assert.equal((await h.tick()).phase, 'working');
