@@ -273,11 +273,25 @@ function executableName(value) {
   return typeof value === 'string' ? value.split('/').pop() : '';
 }
 
+function hcGuardPrefix(worktree, maxCompactions) {
+  return ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(key => ['-u', key]),
+    ...Object.entries(workerGuardEnv(worktree, maxCompactions)).map(([key, value]) => `${key}=${value}`)];
+}
+
 // The only trusted session source is argv of the bound executable itself,
 // before the prompt separator. Terminal text, worker files and "latest"
 // provider state are never identity evidence.
-function sessionFromArgv(argv, command) {
-  const args = argvBeforePrompt(argv);
+function sessionFromArgv(argv, command, maxCompactions) {
+  let args = argvBeforePrompt(argv);
+  if (args?.[0] === '/usr/bin/env') {
+    // Accept only our exact run prefix, never search arbitrary wrapper argv for an executor.
+    const key = 'DF_GUARD_WORKTREE=';
+    const tree = args.find(arg => typeof arg === 'string' && arg.startsWith(key))?.slice(key.length);
+    if (!tree || !isAbsolute(tree)) return null;
+    const prefix = hcGuardPrefix(tree, maxCompactions);
+    if (!prefix.every((arg, i) => args[i] === arg) || args[prefix.length] !== command) return null;
+    args = args.slice(prefix.length);
+  }
   if (!args?.length || executableName(args[0]) !== command) return null;
   let session = null;
   for (let index = 1; index < args.length; index += 1) {
@@ -302,13 +316,13 @@ function boundHcTerminal(terminal, input) {
     WORKER_COMMANDS.has(labels['darkfactory.executor']);
 }
 
-function trustedSessionId(terminal, input) {
+function trustedSessionId(terminal, input, maxCompactions) {
   if (!boundHcTerminal(terminal, input)) return undefined;
   const command = terminal.labels['darkfactory.executor'];
   // pi resumes through --continue in this adapter; an argv token is not a
   // durable named-session capability and must lead to clean reclaim instead.
   if (command === 'pi') return undefined;
-  return sessionFromArgv(terminal?.foreground?.argv, command) ?? sessionFromArgv(terminal?.argv, command) ?? undefined;
+  return sessionFromArgv(terminal?.foreground?.argv, command, maxCompactions) ?? sessionFromArgv(terminal?.argv, command, maxCompactions) ?? undefined;
 }
 
 function providerFailureEvidence(terminal, tail) {
@@ -524,9 +538,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       '--name', runtimeId];
     for (const [key, value] of labels) argv.push('--label', `${key}=${value}`);
     // hc starts the PTY in its server, not in this client. Scrub on the far side.
-    const guard = workerGuardEnv(input.worktree, maxCompactions);
-    const prefix = ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(k => ['-u', k]),
-      ...Object.entries(guard).map(([k, v]) => `${k}=${v}`)];
+    const prefix = hcGuardPrefix(input.worktree, maxCompactions);
     argv.push('--', ...prefix, built.command, ...guardedArgs(built));
     const launched = await hc(argv, { timeout: 30_000, env: scrubbedWorkerChildEnv(env) });
     const terminalId = launched?.address;
@@ -789,7 +801,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const tail = typeof read?.text === 'string' ? read.text.slice(-TAIL_LIMIT) : undefined;
     const bound = boundHcTerminal(terminal, input);
     const stopped = bound && (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal));
-    const sessionId = trustedSessionId(terminal, input);
+    const sessionId = trustedSessionId(terminal, input, maxCompactions);
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),

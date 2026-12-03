@@ -858,6 +858,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     }
   }
   const after = record.turnSeq ?? 0;
+  const freshFeedback = record.receipt?.kind === 'feedback' && record.receipt.fresh === true;
   let submission;
   let turnSeq;
   const stopWith = async (reason, extraState = null, detail = '') => {
@@ -1208,7 +1209,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     // A legacy record remembers its checked SHA, but not which BB turn produced it.
     // Strictly enriched HC observations are fresh evidence even at the same numeric
     // turn and must not be hidden by that legacy compatibility branch.
-    if (!after && !(record.crashResumes > 0) && !(record.transientRecoveries > 0) &&
+    if (!after && !freshFeedback && !(record.crashResumes > 0) && !(record.transientRecoveries > 0) &&
         record.seenShas.length && !recoveryEnriched &&
         (!submission || record.seenShas.includes(submission.candidate_sha))) {
       return visible();
@@ -1350,7 +1351,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (submission === undefined) {
     // После crash-resume watermark сброшен до 0, но воркер уже производил ходы:
     // причина различается по crashResumes, а не только по after.
-    return stopWith(after || (record.crashResumes ?? 0) > 0
+    return stopWith(after || freshFeedback || (record.crashResumes ?? 0) > 0
       ? 'worker_turn_finished_without_new_handoff' : 'worker_turn_finished_without_handoff');
   }
   if (submission === null || typeof submission !== 'object' || Array.isArray(submission)) {

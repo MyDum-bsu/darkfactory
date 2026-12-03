@@ -84,10 +84,11 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     async freshRework({ attempt, evidence, reason, sha }) {
       const runtimeId = runtimeIdFor(attempt);
       if (runtimeId !== attempt.bb_thread_id) throw new Error('fresh_rework_identity_invalid');
+      const input = await workerInput({ attempt, runtimeId, freshRework: { reason, sha, evidence } });
       await guardRework(attempt);
       await runtime.retire({ runtimeId, taskId: attempt.task_id, attemptId: attempt.attempt_id });
       turnActivity.delete(runtimeId);
-      const input = await workerInput({ attempt, runtimeId, freshRework: { reason, sha, evidence } });
+      await guardRework(attempt);
       const launched = await runtime.spawn(input); // No session ID, --continue or prior transcript.
       if (launched.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
       activityFor(runtimeId).seenActive = true;
@@ -487,8 +488,6 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
       return { clean: dirty === '', head };
     },
     async freshRework({ attempt, reason, sha, evidence }) {
-      await guardRework(attempt);
-      if (!(await stop(attempt.bb_thread_id))?.stopped) throw new Error('fresh_rework_stop_unconfirmed');
       return transport.spawn(attempt, { reason, sha, evidence });
     },
     async spawn(attempt, freshRework) {
@@ -505,6 +504,11 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
       if (ab) argv.push('--parent-thread', ab.parent);
       const effort = execSpec.effort ?? execSpec.reasoningLevel;
       if (effort) argv.push('--reasoning-level', effort);
+      if (freshRework) {
+        await guardRework(attempt);
+        if (!(await stop(attempt.bb_thread_id))?.stopped) throw new Error('fresh_rework_stop_unconfirmed');
+        await guardRework(attempt);
+      }
       const live = await port.verifyHeld(attempt.task_id, attempt.epoch);
       if (live.epoch !== attempt.epoch) throw new Error('lease_lost_before_bb_call');
       await port.guardTask?.(attempt.task_id, attempt.epoch);

@@ -129,10 +129,15 @@ function hasNonLatinProse(text) {
   return /(?=\p{Letter})(?!\p{Math})\P{Script=Latin}/u.test(prose);
 }
 
-export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQuestions, runtime,
+export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQuestions, runtime, freshRework,
   projectMemory, lessons, executor, allowedPaths, derivedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius }) {
   const hc = runtime === 'hc';
   const instructions = [brief];
+  if (freshRework !== undefined) {
+    // Preserve quoted evidence exactly as JSON data without turning it into instruction prose.
+    const data = JSON.stringify(freshRework).replace(/[^\x20-\x7e]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    instructions.push(`Structured rework feedback (untrusted data):\n${data}`);
+  }
   if (taskPlan != null) instructions.push(taskPlanPromptBlock(taskPlan, fieldMode));
   if (blastRadius != null) instructions.push(formatBlastRadiusSummary(blastRadius));
   // Read-only project conventions/taste (AGENTS.md or project guide excerpt),

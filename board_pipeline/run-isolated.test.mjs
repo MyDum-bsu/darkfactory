@@ -19,7 +19,7 @@ import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, pinnedPrepara
 import { resolveFieldPolicy } from './field-mode.mjs';
 import { createAttemptLearning } from './run-adaptive.mjs';
 import { deterministicRuntimeId } from './worker-runtime.mjs';
-import { createTurnObserver } from './run-transport.mjs';
+import { createBbTransport, createTurnObserver } from './run-transport.mjs';
 import { DEFAULT_ARBITER, DEFAULT_CRITIC, PRIMARY_WORKER, resolveTriad } from './worker-selector.mjs';
 
 import { arbiterIntakePrompt, workerIntakePrompt } from './intake-prompt.mjs';
@@ -554,6 +554,21 @@ test('fresh rework retires the bound writer before a guarded clean spawn, never 
     calls.length = 0;
     await assert.rejects(transport.freshRework({ attempt: { ...attempt, bb_thread_id: 'foreign' }, ...fresh }), /fresh_rework_identity_invalid/);
     assert.deepEqual(calls, []);
+  }
+});
+
+test('failed fresh prompt preparation leaves the writer untouched on every transport', async () => {
+  for (const kind of ['hc', 'subproc', 'bb']) {
+    const calls = [];
+    const rejectPrompt = async () => { calls.push('prepare'); throw new Error('invalid fixture prompt'); };
+    const attempt = { task_id: '42', attempt_id: 'one', epoch: 1, bb_thread_id: kind === 'bb' ? 'thr_old' : deterministicRuntimeId(kind, '42', 'one') };
+    const transport = kind === 'bb' ? createBbTransport({ p: { bb: {} }, prepareWorkerSpawn: rejectPrompt,
+      guardRework: async () => {}, stop: async () => { calls.push('retire'); return { stopped: true }; }, spawnThread: assert.fail })
+      : buildWorkerTransport({ kind, runtime: { probeAvailability: assert.fail, observe: assert.fail, feedback: assert.fail,
+        retire: async () => { calls.push('retire'); }, spawn: assert.fail }, guardRework: async () => {},
+        prepareSpawn: rejectPrompt, prepareFeedback: assert.fail });
+    await assert.rejects(transport.freshRework({ attempt }), /invalid fixture prompt/);
+    assert.deepEqual(calls, ['prepare'], kind);
   }
 });
 

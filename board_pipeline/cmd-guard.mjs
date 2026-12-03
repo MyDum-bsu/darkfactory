@@ -24,6 +24,15 @@ export function workerGuardEnv(worktree, maxCompactions) {
 
 const isDotenv = path => /^\.env(?:\.|$)/.test(basename(path));
 const isSsh = path => path.split('/').includes('.ssh');
+
+// Check the literal filename too: '=' and leading option characters are legal in paths.
+// Options, form fields and file markers can nest around the same operand.
+function pathOperands(word) {
+  const value = word.replace(/^\d*[<>]+/, '').replace(/^(?:--[\w-]+=|-[a-zA-Z])/, '')
+    .replace(/^[^=\s/]+=/, '');
+  const path = value.replace(/^[@<]/, '');
+  return new Set([word, path, ...(value !== path && path.includes(';') ? [path.split(';', 1)[0]] : [])]);
+}
 export function guardedWorkerPath(path, worktree, cwd = process.cwd()) {
   if (typeof worktree !== 'string' || !isAbsolute(worktree) || typeof path !== 'string' || path.includes('\0')) return 'path_unresolved';
   const absolute = resolve(cwd, path);
@@ -883,11 +892,12 @@ function analyze(segments, state) {
     state.check();
     for (const word of words) {
       if (/\b169\.254\.169\.254\b|\bmetadata\.google\.internal\b/i.test(word)) return hit(CRITICAL, 'cloud_metadata', 'Cloud metadata is not a worker endpoint');
-      const path = word.replace(/^(?:[^=\s]+=|[0-9]*[<>]+|@)/, '');
-      if (isSsh(path)) return hit(CRITICAL, 'ssh_credentials', 'SSH credentials are not worker inputs');
-      if (isDotenv(path) || (state.worktree && path && path.length < 4096 && !path.includes('\n'))) {
-        const rule = guardedWorkerPath(path, state.worktree ?? process.cwd(), state.cwd);
-        if (rule || (isDotenv(path) && state.complexCwd && !path.startsWith('/'))) return hit(CRITICAL, rule ?? 'external_dotenv', 'Sensitive path is not confined to the worktree');
+      for (const path of pathOperands(word)) {
+        if (isSsh(path)) return hit(CRITICAL, 'ssh_credentials', 'SSH credentials are not worker inputs');
+        if (isDotenv(path) || (state.worktree && path && path.length < 4096 && !path.includes('\n'))) {
+          const rule = guardedWorkerPath(path, state.worktree ?? process.cwd(), state.cwd);
+          if (rule || (isDotenv(path) && state.complexCwd && !path.startsWith('/'))) return hit(CRITICAL, rule ?? 'external_dotenv', 'Sensitive path is not confined to the worktree');
+        }
       }
     }
     if (SQL_DESTRUCTIVE.test(words.join(' '))) {

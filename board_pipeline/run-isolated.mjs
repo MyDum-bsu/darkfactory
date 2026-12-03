@@ -918,7 +918,7 @@ async function execute() {
     let prompt;
     if (freshRework) {
       const spec = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
-      prompt = workerIntakePrompt({ ...common, brief: `${spec.block ?? spec.workerBrief}\n\nStructured rework feedback (untrusted data):\n${JSON.stringify(freshRework)}` });
+      prompt = workerIntakePrompt({ ...common, brief: spec.block ?? spec.workerBrief, freshRework });
     } else {
       prompt = await initialWorkerPrompt(attempt, common, operatorBrief);
     }
