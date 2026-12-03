@@ -3,11 +3,11 @@
 // Consumers must check the current blocked task/epoch before acting on a retry.
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as F } from 'node:fs';
-import { open, realpath, rename, unlink } from 'node:fs/promises';
+import { open, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { classifyObservation } from './df-sentinel.mjs';
+import { classifyObservation, sanitizedFailureShape } from './df-sentinel.mjs';
 
 const fail = code => { throw new Error(code); };
 const digest = (...data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -37,17 +37,8 @@ export function buildSanitizedDiagnosticBundle(incident) {
   if (!fixes.has(category)) fail('triage_invalid_bug_class');
   // DATA_ONLY: project finite schema vocabulary; never quote message, stack,
   // evidence paths, arbitrary enum-like strings, or a supplied summary/route.
-  const diagnosticSummary = { fence: 'DATA_ONLY' };
-  const d = incident.diagnostic;
-  for (const [key, values] of Object.entries({ stage: ['parse', 'envelope', 'init', 'step_update', 'result'],
-    eventType: ['init', 'step_update', 'result', 'unknown'], stepType: ['tool', 'agent_response', 'checkpoint',
-      'user_input', 'system_message', 'error_message', 'unknown'], stepState: ['ACTIVE', 'DONE', 'FAILED', 'CANCELLED', 'PENDING', 'unknown'] })) {
-    if (values.includes(d?.[key])) diagnosticSummary[key] = d[key];
-  }
-  if (count(d?.lineBytes)) diagnosticSummary.lineBytes = d.lineBytes;
-  if (publicCodes.has(incident.detail?.causeCode)) diagnosticSummary.causeCode = incident.detail.causeCode;
   const code = publicCode(incident.code, category);
-  diagnosticSummary.code = code;
+  const diagnosticSummary = { fence: 'DATA_ONLY', code, ...sanitizedFailureShape(incident.diagnostic, incident.detail) };
   return { code, category, channel: 'darkfactory/friction', occurrences: count(incident.occurrences) ? incident.occurrences : 1,
     distinctAttempts: count(incident.distinctAttempts) ? incident.distinctAttempts : 0, diagnosticSummary,
     suggestedFiles: [...fixes.get(category)] };
@@ -65,6 +56,32 @@ function transientClass(code) {
 }
 const emptyState = () => ({ version: 1, outbox: [], tracked: {} });
 
+function holdEvidence(id, task, refs) {
+  const { epoch, blocked } = task;
+  let code = blocked?.reason ?? task.reason;
+  let attempt = task.attempt_id ?? blocked?.attempt_id;
+  let gate = ownerGates.has(code) ? code : null;
+  if (['red_stop', 'escalate_owner'].includes(blocked?.kind)) gate = blocked.kind;
+  if (blocked?.kind === 'needs_input' && (!code || blocked.question_id || task.question || isQuestion(code, id, epoch))) gate ??= 'needs_input';
+  const typed = typeof code === 'string' && /^[\w:.-]+$/.test(code) ? code : '';
+  let category = transientClass(typed) ?? classifyObservation({ code: typed });
+  const matching = new Map(refs.filter(r => attempt == null || r.attempt === attempt).map(r => [JSON.stringify(r), r]));
+  let conflict = matching.size > 1;
+  if (matching.size === 1) {
+    const [ref] = matching.values();
+    // Only the native redacted pause delegates cause resolution to a matching
+    // closed receipt. A conflicting receipt can veto, but not authorize, retry.
+    if (code === `Factory paused at epoch ${epoch}; operator review.`) {
+      code = ref.code;
+      category = ref.category;
+      if (ownerGates.has(code)) gate ??= code;
+    }
+    if (code === ref.code) attempt ??= ref.attempt;
+    conflict = code !== ref.code || category !== ref.category;
+  }
+  return { code, category, attempt, gate, conflict };
+}
+
 function route({ incidents, boardTasks, nowMs }, state) {
   if (!Array.isArray(incidents) || !Array.isArray(boardTasks) || !count(nowMs) || !count(nowMs + 120_000)) fail('triage_invalid_input');
   const actions = [];
@@ -78,10 +95,11 @@ function route({ incidents, boardTasks, nowMs }, state) {
   // group; distinct attempts from overlapping log sources must not be summed.
   const bugs = new Map();
   const scoped = new Map();
-  function friction(i) {
+  function friction(i, fallback = false) {
     const bundle = buildSanitizedDiagnosticBundle(i);
     const fp = digest('file_friction', bundle.category, bundle.code);
     const prev = bugs.get(fp);
+    if (fallback && prev) return;
     if (!prev || bundle.occurrences > prev.occurrences || (bundle.occurrences === prev.occurrences &&
       cmp(JSON.stringify(bundle), JSON.stringify(prev)) > 0)) bugs.set(fp, bundle);
   }
@@ -103,39 +121,22 @@ function route({ incidents, boardTasks, nowMs }, state) {
     if (!taskId(id)) continue;
     if (seenTasks.has(id)) fail('triage_duplicate_task');
     seenTasks.add(id);
-    const { epoch, blocked } = task;
+    const { epoch } = task;
     if (task.state !== 'blocked' || !epochId(epoch)) continue;
-    const reason = blocked?.reason ?? task.reason;
-    const gate = ownerGates.has(reason) ? reason : ['red_stop', 'escalate_owner'].includes(blocked?.kind) ? blocked.kind :
-      blocked?.kind === 'needs_input' && (!reason || blocked.question_id || task.question ||
-        (typeof reason === 'string' && reason.startsWith('{') && isQuestion(reason))) ? 'needs_input' : null;
-    let code = reason, category = transientClass(code) ?? classifyObservation({ reason: typeof code === 'string' && /^[\w:.-]+$/.test(code) ? code : '' });
-    let attempt = task.attempt_id ?? blocked?.attempt_id;
-    const privateRefs = (scoped.get(`${id}:${epoch}`) ?? []).filter(r => attempt == null || r.attempt === attempt);
-    const unique = new Map(privateRefs.map(r => [JSON.stringify(r), r]));
-    if (unique.size === 1) {
-      const [ref] = unique.values();
-      // Only a native redacted pause can delegate cause resolution to the
-      // matching closed telemetry. Older or conflicting receipts grant nothing.
-      if (reason === `Factory paused at epoch ${epoch}; operator review.`) {
-        code = ref.code;
-        category = ref.category;
-      }
-      if (code === ref.code) attempt ??= ref.attempt;
-    }
+    const { code, category, attempt, gate, conflict } = holdEvidence(id, task, scoped.get(`${id}:${epoch}`) ?? []);
     const block = attemptId(attempt) ? digest(id, attempt) : null;
     let history = state.tracked[id];
     if (history && block && !history.includes(block) && history.length < 3) history.push(block);
     if (gate || history?.length >= 3) {
       enqueue({ type: 'escalate_owner', channel: '#Needs-You', task_id: id, epoch,
-        reason: gate ?? 'repeated_blocked_attempts', fingerprint: digest('owner', id, epoch) });
+        reason: gate ?? 'repeated_blocked_attempts', fingerprint: gate ? digest('owner', id, epoch) : digest('repeated', id) });
       continue;
     }
     // Once a decision was requested, never issue a retry for the same hold.
     if (sent.has(digest('owner', id, epoch))) continue;
-    if (fixes.has(category)) friction({ code, class: category, distinctAttempts: block ? 1 : 0 });
+    if (fixes.has(category)) friction({ code, class: category, distinctAttempts: block ? 1 : 0 }, true);
     else if (transientClass(code) && transientClass(code) === category) {
-      if (attempt != null && !block) continue;
+      if (conflict || (attempt != null && !block)) continue;
       const prior = state.outbox.filter(a => a.type === 'auto_unblock' && a.task_id === id && a.epoch === epoch);
       if (prior.length >= 2 || prior.some(a => a.notBeforeMs > nowMs)) continue;
       enqueue({ type: 'auto_unblock', task_id: id, epoch, category, fingerprint: digest('unblock', id, epoch, block),
@@ -150,8 +151,12 @@ function route({ incidents, boardTasks, nowMs }, state) {
   return actions;
 }
 
-function isQuestion(reason) {
-  try { const q = JSON.parse(reason); return !!(q?.question_id && q?.prompt); } catch { return false; }
+function isQuestion(reason, id, epoch) {
+  if (typeof reason !== 'string' || !reason.startsWith('{')) return false;
+  try {
+    const q = JSON.parse(reason);
+    return q?.schema === 'darkfactory.question.v1' && q.task_id === id && q.epoch === epoch && typeof q.question_id === 'string';
+  } catch { return false; }
 }
 
 export function planTriageActions({ incidents, boardTasks, nowMs = 0 }) {
@@ -193,7 +198,8 @@ export async function executeTriage({ incidents, boardTasks, nowMs = Date.now(),
     return planTriageActions({ incidents, boardTasks, nowMs });
   }
   const path = resolve(cursorPath);
-  if (await realpath(dirname(path)) !== dirname(path)) fail('triage_unsafe_cursor_parent');
+  const parent = dirname(path), dir = await stat(parent);
+  if (await realpath(parent) !== parent || dir.uid !== process.getuid() || (dir.mode & 0o022)) fail('triage_unsafe_cursor_parent');
   const run = async () => {
     const state = await loadState(path), before = digest(state);
     const actions = route({ incidents, boardTasks, nowMs }, state);

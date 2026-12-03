@@ -48,17 +48,43 @@ const structuredCauses = [
   ['policy_sync', /^(?:policy_digest_mismatch|operator_inputs_changed)$/],
 ];
 
+const typedClass = token => typeof token === 'string' ? structuredCauses.find(([, rule]) => rule.test(token))?.[0] : undefined;
+
 export function classifyObservation(obs) {
   // Typed causes outrank wrapper prose. Free-text tamper/scope observations
   // retain their existing agent_misbehavior classification.
   for (const token of [obs.reason, obs.code, obs.event]) {
-    const match = typeof token === 'string' && structuredCauses.find(([, rule]) => rule.test(token));
-    if (match) return match[0];
+    const category = typedClass(token);
+    if (category) return category;
   }
   const text = [obs.source, obs.module, obs.code, obs.event, obs.phase, obs.reason, obs.status,
     normalizeErrorMessage(obs.message), normalizeErrorMessage(obs.stack)]
     .filter(v => v != null).join(' ').replace(/[_-]/g, ' ');
-  return rules.find(([, matches]) => matches(text, obs))?.[0] ?? 'unknown';
+  const legacy = rules.find(([, matches]) => matches(text, obs))?.[0];
+  return legacy === 'agent_misbehavior' ? legacy : typedClass(obs.message) ?? legacy ?? 'unknown';
+}
+
+const shapeEnums = {
+  stage: ['parse', 'envelope', 'init', 'step_update', 'result'], eventType: ['init', 'step_update', 'result', 'unknown'],
+  stepType: ['tool', 'agent_response', 'checkpoint', 'user_input', 'system_message', 'error_message', 'unknown'],
+  stepState: ['ACTIVE', 'DONE', 'FAILED', 'CANCELLED', 'PENDING', 'unknown'],
+};
+const schemaNames = new Set(['event', 'init', 'result', 'step_update', 'conversation_id', 'step_index', 'state', 'step_type',
+  'text_delta', 'duration_seconds', 'usage', 'tool_name', 'tool_info', 'model', 'cwd', 'tools', 'permission_mode', 'agent',
+  'json_schema', 'status', 'response', 'num_turns', 'error', 'finished_reason', 'structured_output']);
+
+// A journal can contain arbitrary objects (including secret-looking field names).
+// Project again at each boundary; never trust a producer's "sanitized" label.
+export function sanitizedFailureShape(diagnostic, detail) {
+  const shape = {};
+  for (const [k, values] of Object.entries(shapeEnums)) if (values.includes(diagnostic?.[k])) shape[k] = diagnostic[k];
+  if (Number.isSafeInteger(diagnostic?.lineBytes) && diagnostic.lineBytes >= 0) shape.lineBytes = diagnostic.lineBytes;
+  if (Array.isArray(diagnostic?.unexpectedKeys)) {
+    shape.unexpectedKeys = [...new Set(diagnostic.unexpectedKeys.map(k => schemaNames.has(k) ? k : 'unknown'))].sort();
+  }
+  const code = detail?.causeCode ?? diagnostic?.causeCode;
+  if (['herdr_space_not_found', 'hc_timeout', 'ENOENT', 'ETIMEDOUT', 'EACCES', 'TypeError', 'Error'].includes(code)) shape.causeCode = code;
+  return shape;
 }
 
 const verifiedOutcomes = new Set(['done', 'verified']);
@@ -66,7 +92,7 @@ const blockedOutcomes = new Set(['blocked', 'hold', 'uncertain', 'lease_lost']);
 
 function observation(row, log) {
   const detail = row.detail ?? {};
-  const reason = row.reason ?? detail.reason;
+  const reason = row.reason ?? detail.reason ?? detail.diagnostic?.reason ?? row.diagnostic?.reason;
   const code = row.code ?? detail.code ?? reason ?? row.event ?? row.kind ?? row.outcome ?? '';
   const obs = {
     source: row.source ?? log.split('.')[0], module: row.module ?? detail.module ?? row.role ?? '', code,
@@ -98,7 +124,10 @@ function collect(state, row, log, ref) {
     fp, source: obs.source, code: obs.code, module: obs.module, message: normalizeErrorMessage(obs.message), class: obs.classification,
     occurrences: 0, attempts: [], firstSeen: null, lastSeen: null, evidence: [],
   };
-  if (log === 'telemetry.jsonl' && row.kind === 'attempt_summary' && row.open === false && blockedOutcomes.has(row.outcome) &&
+  const shape = sanitizedFailureShape(row.diagnostic ?? row.detail?.diagnostic, row.detail);
+  if (Object.keys(shape).length) item.diagnostic = shape;
+  if (log === 'telemetry.jsonl' && row.kind === 'attempt_summary' && row.open === false &&
+      ['blocked', 'hold', 'lease_lost'].includes(row.outcome) && (row.reason == null || row.reason === item.code) &&
       typeof row.task_id === 'string' && /^\d{1,20}$/.test(row.task_id) && Number.isSafeInteger(row.epoch) && row.epoch >= 1 &&
       typeof attempt === 'string' && /^[\w:-]{1,128}$/.test(attempt)) {
     // The fleet-wide count is not proof that any particular task is blocked.
@@ -286,7 +315,10 @@ export async function scanStateDirs({ stateDirs = [], fleetConfig, cursorPath, o
   for (const dir of [...new Set(await Promise.all(stateDirs.map(d => realpath(d))))].sort()) {
     for (const log of logs) await scanLog(dir, log, state);
   }
-  const incidents = Object.values(state.groups).map(({ attempts, ...item }) => ({ ...item, distinctAttempts: attempts.length }))
+  const incidents = Object.values(state.groups).map(({ attempts, ...item }) => ({ ...item,
+    // Cursors created by v0 can already contain groups for these typed codes.
+    class: typedClass(item.code) ?? item.class,
+    distinctAttempts: attempts.length }))
     .sort((a, b) => compare(a.fp, b.fp));
   // Queue alerts describe the current snapshot, not cumulative log events.
   if (boardTasks !== undefined) {
