@@ -465,7 +465,7 @@ async function collectSqlite(baseline, options) {
 
 async function withDirectory(directory, inspect) {
   const fd = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { return await inspect(`/proc/self/fd/${fd.fd}`); }
+  try { return await inspect(`/proc/self/fd/${fd.fd}`, fd); }
   finally { await fd.close(); }
 }
 
@@ -515,19 +515,21 @@ async function listTimers(scope) {
 async function serviceModes(paths) {
   const rows = new Map();
   const inspect = (path, stat) => {
-    rows.set(path, stat.isFile() ? { path, mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid } : { path, error: 'unsafe_service_path' });
+    rows.set(path, stat.isFile() || stat.isDirectory() ? { path, mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid } : { path, error: 'unsafe_service_path' });
   };
   for (const path of paths) {
     try {
       const stat = await lstat(path);
-      if (!stat.isDirectory()) inspect(path, stat);
-      else await withDirectory(path, async source => {
+      inspect(path, stat);
+      if (stat.isDirectory()) await withDirectory(path, async (source, fd) => {
+        // Check the directory actually enumerated, not just the earlier path lookup.
+        inspect(path, await fd.stat());
         for (const name of (await readdir(source)).sort(compare)) {
           const child = await lstat(join(source, name));
           if (!child.isDirectory() && (child.mode & 0o111)) inspect(join(path, name), child);
         }
       });
-    } catch (error) { rows.set(path, { path, error: safeError(error) }); }
+    } catch (error) { rows.set(path, { ...rows.get(path), path, error: safeError(error) }); }
   }
   return [...rows.values()].sort((a, b) => compare(a.path, b.path));
 }
@@ -567,7 +569,8 @@ async function collectDeepHost(cfg, options, collect) {
 function compareDeepHost(cfg, state) {
   if (!state) return [alert('collector_error', 'high', { name: 'deepHost', error: 'missing_snapshot' })];
   const alerts = compareHashRows({ expectedRows: cfg.sudoers.files, observedRows: state.sudoers, domain: 'sudoers' });
-  const writable = row => (row.mode & 0o002) || ((row.mode & 0o020) && cfg.agentGids.includes(row.gid)) || ((row.mode & 0o200) && cfg.agentUids.includes(row.uid));
+  // Owners can change the mode; write access to an enrolled directory also allows replacement of its entries.
+  const writable = row => cfg.agentUids.includes(row.uid) || (row.mode & 0o002) || ((row.mode & 0o020) && cfg.agentGids.includes(row.gid));
   for (const row of state.sudoers) {
     const pin = cfg.sudoers.files.find(p => p.path === row.path);
     if (!pin) {
@@ -585,7 +588,7 @@ function compareDeepHost(cfg, state) {
   }
   for (const row of state.services) {
     if (row.error) alerts.push(alert('service_path_check_failed', 'high', { path: row.path, error: row.error }));
-    else if (writable(row)) alerts.push(alert('service_path_writable', 'high', { path: row.path }));
+    if (writable(row)) alerts.push(alert('service_path_writable', 'high', { path: row.path }));
   }
   for (const path of state.owners?.paths ?? []) if (!cfg.listeningBinaries.includes(path)) alerts.push(alert('listening_binary_unexpected', 'high', { path }));
   if (state.owners?.unattributed) alerts.push(alert('collector_error', 'high', { name: 'listeningBinaries', error: 'listener_owner_unattributed', count: state.owners.unattributed }));

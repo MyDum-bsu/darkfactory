@@ -260,8 +260,10 @@ async function hostPass(path, host) {
     !Array.isArray(snapshot.alerts) || snapshot.ok !== (snapshot.alerts.length === 0)) fail('invalid or mismatched host snapshot');
   const findings = snapshot.alerts.map(row => {
     if (!/^[a-z][a-z0-9_]{0,95}$/.test(row?.type ?? '') || !['high','medium','low'].includes(row.severity)) fail('invalid snapshot alert');
-    const subject = [host, row.scope, row.path ?? row.name, row.observed?.protocol ?? row.expected?.protocol,
-      row.observed?.address ?? row.expected?.address, row.observed?.port ?? row.expected?.port].filter(v => v !== undefined).join(':');
+    // Keep identity fields separate: multiple named canons can legitimately share a path.
+    const subject = JSON.stringify({ host, scope: row.scope, name: row.name, path: row.path, ref: row.ref,
+      protocol: row.observed?.protocol ?? row.expected?.protocol, address: row.observed?.address ?? row.expected?.address,
+      port: row.observed?.port ?? row.expected?.port });
     return collectedFinding('host', row.type, subject, `df-sec-watch reported ${row.type} at ${snapshot.observedAt}.`,
       { high: 4, medium: 3, low: 2 }[row.severity], 3, '[seen]');
   });
@@ -354,7 +356,7 @@ export function formatRedTeamReport(report) {
     lines.push(`${row.status} ${row.id} risk=${row.severity}*${row.likelihood}=${row.riskScore} ${quote(row.title)}`);
   }
   if (report.boardTasks.length) {
-    lines.push('Board task verification requirement: red->green regression test plus TLA+ red mutant for every risk score >= 10.');
+    lines.push('Board task verification requirements: red->green regression test, TLA+ red mutant, and sec-watch monitoring rule for every risk score >= 10.');
   }
   return lines.join('\n');
 }

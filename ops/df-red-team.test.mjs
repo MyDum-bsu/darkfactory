@@ -74,6 +74,22 @@ test('two passes inspect code and a host snapshot without writing or sending raw
   assert.deepEqual(await contents(), before);
 });
 
+test('host findings keep canon names distinct at the same path and stable across report ordering', async t => {
+  const root = await fixture(t), code = join(root, 'service.mjs'), snapshot = join(root, 'snapshot.json');
+  const host = 'worker', observedAt = '2026-01-01T00:00:00Z';
+  const alerts = ['release', 'build'].map(name => ({ type: 'git_canon_commit_drift', severity: 'high', name, path: '/canon', ref: 'HEAD' }));
+  await writeFile(code, '');
+  const { runDefensiveAudit } = await import('./df-red-team.mjs');
+  const ids = async rows => {
+    await writeFile(snapshot, JSON.stringify({ schema: 'df-sec-watch-report.v1', host, observedAt, ok: false, alerts: rows }));
+    const report = await runDefensiveAudit({ schema: 'df-defensive-plan.v1', target: { host }, codeFiles: [code], snapshot });
+    return report.findings.map(f => f.finding_id);
+  };
+  const first = await ids(alerts);
+  assert.equal(new Set(first).size, 2);
+  assert.deepEqual(await ids([...alerts].reverse()), [...first].reverse());
+});
+
 test('empty audit is valid, read-only, deterministic, and target identity is pinned', () => {
   const input = base([]);
   const report = orchestrateRedTeamAudit(input);
@@ -143,6 +159,7 @@ test('risk 9 has no Board task while risk 10 automatically requires red->green a
   assert.equal(task.priority, 2);
   assert.equal(task.requiredVerification.redToGreenTest, true);
   assert.equal(task.requiredVerification.tlaPlusRedMutant, true);
+  assert.match(formatRedTeamReport(high), /red->green regression test.*TLA\+ red mutant.*sec-watch monitoring rule/);
   assert.match(task.card.acceptance, /red->green regression test/);
   assert.match(task.card.acceptance, /TLA\+ red mutant/);
   assert.match(task.card.evidence, /severity 2 \* likelihood 5 = 10/);

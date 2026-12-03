@@ -78,12 +78,14 @@ test('enrolled host checks diff sudo policy, scoped timers, service modes and li
   const baseline = { ...emptyBaseline(), deepHost: {
     sudoers: { file, directory, files: [{ path: file, sha256: sha256(policy) }] },
     timers: { user: ['normal.timer'], system: [] },
-    servicePaths: [script], agentUids: [process.getuid()], agentGids: [], listeningBinaries: ['/opt/tunnel'],
+    servicePaths: [script], agentUids: [], agentGids: [], listeningBinaries: ['/opt/tunnel'],
   } };
   const collectOptions = { procRoot: proc, procNet: { tcp4: tcpHeader + '0: 0100007F:1F90 00000000:0000 0A 0:0 00:0 0 1000 0 123' },
     listTimers: async scope => scope === 'user' ? userTimers : [] };
   const run = () => runSecurityWatch({ baseline, collectOptions, dryRun: true });
   assert.equal((await run()).ok, true);
+  baseline.deepHost.agentUids = [process.getuid()];
+  assert.deepEqual((await run()).alerts.map(a => [a.type, a.path]), [['service_path_writable', script]]);
   await writeFile(join(directory, 'new-rule'), 'user ALL=(root) NOPASSWD: /private/cmd\n');
   await chmod(join(directory, 'new-rule'), 0o666);
   await chmod(script, 0o755);
@@ -105,10 +107,33 @@ test('enrolled host checks diff sudo policy, scoped timers, service modes and li
   const partial = await run();
   assert.ok(partial.alerts.some(a => a.type === 'sudoers_unsafe_type'));
   assert.ok(partial.alerts.some(a => a.type === 'sudoers_nopasswd_unexpected'));
-  assert.deepEqual(partial.alerts.filter(a => a.type === 'service_path_writable').map(a => a.path), [join(bin, 'runner')]);
+  assert.deepEqual(partial.alerts.filter(a => a.type === 'service_path_writable').map(a => a.path), [bin, join(bin, 'runner')]);
   assert.ok(partial.alerts.some(a => a.type === 'service_path_check_failed'));
   assert.throws(() => validateBaseline({ ...baseline, deepHost: null }), /sec_watch_invalid/);
   assert.throws(() => validateBaseline({ ...baseline, deepHost: { ...baseline.deepHost, agentUids: [-1] } }), /agentUids/);
+});
+
+test('an enrolled executable directory is checked independently of child mode bits', async t => {
+  const root = await fixture(t), bin = join(root, 'bin'), directory = join(root, 'sudoers.d'), file = join(root, 'sudoers');
+  await mkdir(bin);
+  await mkdir(directory);
+  await writeFile(file, '', { mode: 0o440 });
+  await writeFile(join(bin, 'runner'), '', { mode: 0o555 });
+  const deepHost = { sudoers: { file, directory, files: [{ path: file, sha256: sha256('') }] },
+    timers: { user: [], system: [] }, agentUids: [], agentGids: [], servicePaths: [bin], listeningBinaries: [] };
+  const run = async () => (await runSecurityWatch({ baseline: { ...emptyBaseline(), deepHost },
+    collectOptions: { procNet: {}, listTimers: async () => [] } })).alerts.map(a => [a.type, a.path]);
+  const exposed = [['service_path_writable', bin]];
+  await chmod(bin, 0o755);
+  assert.deepEqual(await run(), []);
+  await chmod(bin, 0o777);
+  assert.deepEqual(await run(), exposed);
+  await chmod(bin, 0o775);
+  assert.deepEqual(await run(), []);
+  deepHost.agentGids = [process.getgid()];
+  assert.deepEqual(await run(), exposed);
+  await chmod(bin, 0o755);
+  assert.deepEqual(await run(), []);
 });
 
 test('NOPASSWD enrollment binds command scope, not merely tag presence', async t => {
