@@ -127,6 +127,7 @@ function buildCommand(spec, { prompt, promptFile, permissionMode, interactive = 
   let model = spec.model;
   if (spec.command === 'zcode') model = zcodeModel(spec);
   const argv = ['--model', model, ...effortArguments(spec), ...permissionArguments(spec, permissionMode), ...continuation];
+  if (spec.command === 'pi') argv.push('--no-extensions');
   const args = promptArguments(spec, { prompt, promptFile });
   let initialInput;
   if (spec.command === 'zcode') {
