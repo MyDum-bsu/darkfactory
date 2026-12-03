@@ -98,7 +98,7 @@ function validApprovalDate(value) {
 
 function verifiedCitation(row, rows) {
   const verbatimQuote = typeof row.decision === 'string' ? row.decision : '';
-  if (!verbatimQuote || !UUID.test(row.id ?? '') || !validApprovalDate(row.approved_at)) return null;
+  if (!verbatimQuote.trim() || !UUID.test(row.id ?? '') || !validApprovalDate(row.approved_at)) return null;
   const sources = rows.filter(candidate => candidate.id === row.id);
   if (sources.length !== 1 || sources[0] !== row || sources[0].decision !== verbatimQuote) return null;
   return { verbatim_quote: verbatimQuote, source_id: row.id, date: row.approved_at };

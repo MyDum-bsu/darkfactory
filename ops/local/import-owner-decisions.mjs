@@ -99,7 +99,10 @@ function inlineMetaValue(text, key) {
 }
 
 function metadataValue(lines, key, block) {
-  return metaLineValue(lines, key) ?? inlineMetaValue(block, key);
+  // Inline metadata belongs to the entry header (including its parenthesized
+  // legacy metadata). Explicit metadata lines are handled above; prose in a
+  // multi-line decision must never be reinterpreted as metadata.
+  return metaLineValue(lines, key) ?? inlineMetaValue(block.raw[0] ?? '', key);
 }
 
 function validDate(date) {
@@ -111,7 +114,7 @@ function validDate(date) {
 function parseScope(value) {
   if (value === null || value === undefined || value === '') return 'global';
   const clean = value.replace(/^[`'\s]+|[`'\s]+$/g, '');
-  const scoped = BARE_SCOPE.test(clean) ? `project:${clean}` : clean;
+  const scoped = clean === 'global' ? 'global' : BARE_SCOPE.test(clean) ? `project:${clean}` : clean;
   if (!PORTFOLIO_SCOPE.test(scoped)) throw new Error('owner_portfolio_scope_invalid');
   return scoped;
 }
@@ -185,10 +188,10 @@ function contentLines(block) {
 function parseBlock(block) {
   const rawText = block.raw.join('\n');
   const lines = contentLines(block);
-  const scope = parseScope(metadataValue(lines, 'scope', rawText));
-  const date = parseDate(metadataValue(lines, 'date', rawText), rawText);
-  const applicability = parseApplicability(metadataValue(lines, 'applicability', rawText), rawText);
-  const supersedes = parseSupersedes(metadataValue(lines, 'supersedes', rawText), rawText);
+  const scope = parseScope(metadataValue(lines, 'scope', block));
+  const date = parseDate(metadataValue(lines, 'date', block), rawText);
+  const applicability = parseApplicability(metadataValue(lines, 'applicability', block), rawText);
+  const supersedes = parseSupersedes(metadataValue(lines, 'supersedes', block), rawText);
   const explicit = extractExplicitQuote(lines);
   const body = [];
   for (let i = 0; i < lines.length; i++) {
