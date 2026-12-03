@@ -9,7 +9,7 @@ import { appendLessons, DEFAULT_MIN_REWORK_ROUNDS, distillReworkLessons,
 import * as workerSelector from './worker-selector.mjs';
 import { assertTriadStageCompatible } from './playbook-router.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
-import { pinAttemptTriad } from './review-setup.mjs';
+import { operatorReviewSetup, pinAttemptTriad } from './review-setup.mjs';
 import { fusionModelMeta } from './review-runner.mjs';
 
 // V2-9b Adaptive 2-Tier Verification Gates: чистый планировщик разбиения
@@ -402,6 +402,41 @@ export function baseWorkerFromPolicy(policy) {
   return workerSelector.PRIMARY_WORKER;
 }
 
+// A configured chain replaces (never extends) the historical implicit reserves.
+// Resolve all roles before the first writer, using the same operator admission
+// and skill bindings as the primary. An invalid reserve rejects the policy.
+async function policyFallbackTriads(p, pinned, reviewSetup) {
+  if (!Array.isArray(p.workerFallbacks) || p.policyDigest !== undefined) throw new Error('worker_fallback_policy_invalid');
+  const primary = pinned.plan[0];
+  if (!isApprovedWorker(primary)) throw new Error('worker_not_approved');
+  const triads = [{ worker: primary, critic: pinned.critic, arbiter: pinned.arbiter }];
+  const { allowlist } = workerSelector.normalizeRoutingPolicy(p);
+  for (const entry of p.workerFallbacks) {
+    if (!isApprovedWorker(entry) || Object.keys(entry).some(k => !['provider', 'model', 'reasoningLevel', 'critic'].includes(k)) ||
+        (entry.reasoningLevel !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(entry.reasoningLevel))) throw new Error('worker_fallback_invalid');
+    const { critic: override, ...worker } = entry;
+    if (triads.some(t => t.worker.provider === worker.provider && t.worker.model === worker.model)) throw new Error('worker_fallback_duplicate');
+    let critic = pinned.critic;
+    if (override !== undefined) {
+      if (!override || typeof override.provider !== 'string' || typeof override.model !== 'string' ||
+          Object.keys(override).some(k => !['provider', 'model', 'reasoningLevel'].includes(k))) throw new Error('worker_fallback_critic_invalid');
+      const key = p.route.checkProfile;
+      const setup = await operatorReviewSetup({ ...p, bb: worker, arbiter: pinned.arbiter,
+        profiles: { ...p.profiles, [key]: { ...p.profiles?.[key], review: { ...override,
+          ...(reviewSetup.skills?.length ? { skills: reviewSetup.skills } : {}) } } } });
+      const approved = pinAttemptTriad({ routed: { selected: setup }, reviewSetup: setup });
+      if (approved.outcome === 'rejected' || JSON.stringify(setup.skills) !== JSON.stringify(reviewSetup.skills)) throw new Error('worker_fallback_critic_not_approved');
+      critic = approved.critic;
+    }
+    for (const [role, spec] of Object.entries({ worker, critic })) {
+      if (allowlist[role].length && !allowlist[role].some(s => s.provider === spec.provider && s.model === spec.model)) throw new Error('worker_fallback_not_in_allowlist');
+    }
+    workerSelector.assertTriadIndependent({ executor: worker, critic, arbiter: pinned.arbiter });
+    triads.push({ worker, critic, arbiter: pinned.arbiter });
+  }
+  return triads;
+}
+
 export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route }) {
   // VS-4.2 (#1263): триада резолвится один раз — при запуске попытки —
   // контроллером через pinTriad и закрепляется в записи (spawn, L2,
@@ -418,6 +453,13 @@ export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, forema
       log: note => console.log(JSON.stringify(note)),
     });
     const pinned = pinAttemptTriad({ routed, reviewSetup });
+    if (pinned.outcome !== 'rejected' && p.workerFallbacks !== undefined) {
+      if (ab) return { outcome: 'rejected', reason: 'worker_fallback_ab_conflict' };
+      try {
+        pinned.triads = await policyFallbackTriads(p, pinned, reviewSetup);
+        pinned.plan = pinned.triads.map(t => t.worker);
+      } catch (error) { return { outcome: 'rejected', reason: error.reason ?? 'worker_fallback_policy_invalid' }; }
+    }
     // Закреплённая триада сверяется с аттестованным RO-транспортом
     // стадий выбранного плейбука ДО запуска писателя: несовместимый слот
     // (например, Devin в executor-стадии или Neon high под Landlock)
@@ -439,7 +481,7 @@ export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, forema
       for (const worker of workers) {
         try {
           assertTriadStageCompatible({ registry, playbook,
-            triad: { worker, critic: pinned.critic, arbiter: pinned.arbiter } });
+            triad: pinned.triads?.find(t => t.worker === worker) ?? { worker, critic: pinned.critic, arbiter: pinned.arbiter } });
         } catch (cause) {
           return { outcome: 'rejected', reason: cause instanceof Error
             ? cause.message : 'foreman_triad_transport_incompatible' };

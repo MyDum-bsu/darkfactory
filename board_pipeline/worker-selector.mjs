@@ -9,7 +9,7 @@
 // второго писателя.
 
 import { assertCrossFamily, executorFamily, fusionModelMeta, l2RunnableSpec, ReviewDenied } from './review-runner.mjs';
-import { isWorkerThreadId } from './worker-runtime.mjs';
+import { isQuotaReason, isWorkerThreadId } from './worker-runtime.mjs';
 import { NEON_CRITIC, OPUS_ARBITER, detectStalledReview, isNeonArbiter } from './review-policy.mjs';
 import {
   DEFAULT_MIN_OBSERVATIONS,
@@ -137,7 +137,7 @@ function probeStatus(probeResult) {
 // допустим только при доказанном отсутствии правок: ноль фоновых агентов у
 // отказавшего источника и inspectWorktree подтвердил clean && head === base_sha.
 // Что-либо недоказано — false → uncertain без второго писателя.
-async function cleanAfterRefusal(source, attempt, inspectWorktree) {
+export async function cleanAfterRefusal(source, attempt, inspectWorktree) {
   if (source?.activeBackgroundAgentCount !== 0) return false;
   if (typeof inspectWorktree !== 'function') return false;
   let ins = null;
@@ -147,7 +147,7 @@ async function cleanAfterRefusal(source, attempt, inspectWorktree) {
     ins = null;
   }
   return ins !== null && typeof ins === 'object' &&
-    ins.clean === true && ins.head === attempt?.base_sha;
+    ins.clean === true && typeof attempt?.base_sha === 'string' && /^[0-9a-f]{40}$/.test(attempt.base_sha) && ins.head === attempt.base_sha;
 }
 
 // Последовательный запуск по плану с честным различением исходов.
@@ -157,7 +157,7 @@ async function cleanAfterRefusal(source, attempt, inspectWorktree) {
 // activeBackgroundAgentCount: 0 }. inspectWorktree(attempt) →
 // { clean, head } — обязателен для любого перехода на резерв.
 export async function attemptSpawnWithFallback({
-  route, attempt, probe, spawn, plan, inspectWorktree, onBeforeSpawn,
+  route, attempt, probe, spawn, plan, inspectWorktree, onBeforeSpawn, triads, onSwitch, onQuotaRefusal,
   critic = DEFAULT_CRITIC, arbiter = DEFAULT_ARBITER,
 }) {
   const order = plan ?? selectWorker({ route });
@@ -167,11 +167,14 @@ export async function attemptSpawnWithFallback({
   // инвариант трёх семейств сохраняется без остановки маршрута.
   const attemptedWorkers = [];
   const order2 = [];
+  const rolesFor = worker => triads?.find(t => t.worker.provider === worker.provider && t.worker.model === worker.model);
   for (const [index, worker] of order.entries()) {
     const violation = retiredProviderViolation(worker) ?? opencodeGoPolicyViolation(worker);
     try {
       if (violation) throw new ReviewDenied(violation);
-      assertTriadIndependent({ executor: worker, critic, arbiter });
+      const roles = rolesFor(worker);
+      if (triads && !roles) throw new ReviewDenied('worker_not_pinned');
+      assertTriadIndependent({ executor: worker, critic: roles?.critic ?? critic, arbiter: roles?.arbiter ?? arbiter });
       order2.push(worker);
     } catch (e) {
       if (index === 0) {
@@ -190,6 +193,13 @@ export async function attemptSpawnWithFallback({
     }
   }
   let lastRefusal = null;
+  let switchedFrom = null;
+  const refused = (worker, source) => {
+    const quota = isQuotaReason(source.reason);
+    lastRefusal = `confirmed_refusal:${quota ? source.reason : worker.provider}`;
+    if (quota) switchedFrom ??= { fromModel: worker.model, reason: source.reason };
+    attemptedWorkers.push({ ...worker, family: workerFamily(worker), verdict: 'confirmed_refusal', reason: lastRefusal });
+  };
   for (const worker of order2) {
     let probed = { status: 'available', activeBackgroundAgentCount: 0 };
     if (typeof probe === 'function') {
@@ -218,9 +228,7 @@ export async function attemptSpawnWithFallback({
             { ...worker, family: workerFamily(worker), verdict: 'unknown_outcome' }],
         };
       }
-      const reason = `confirmed_refusal:${worker.provider}`;
-      attemptedWorkers.push({ ...worker, family: workerFamily(worker), verdict: 'confirmed_refusal', reason });
-      lastRefusal = reason;
+      refused(worker, probed);
       continue;
     }
     let launched;
@@ -229,7 +237,7 @@ export async function attemptSpawnWithFallback({
       // потерянном ответе reconcileSpawn восстанавливает фактически
       // запущенного исполнителя, а не первичного из плана (#1263 r3).
       await onBeforeSpawn?.(worker);
-      launched = await spawn({ ...attempt, executor: worker });
+      launched = await spawn({ ...attempt, executor: worker, ...(triads ? { triad: rolesFor(worker) } : {}) });
     } catch (error) {
       const code = error?.code ?? error?.reason ?? error?.name;
       const detail = { causeCode: typeof code === 'string' && /^[a-zA-Z0-9_.:-]{1,80}$/.test(code) ? code : 'unknown' };
@@ -247,12 +255,12 @@ export async function attemptSpawnWithFallback({
             { ...worker, family: workerFamily(worker), verdict: 'unknown_outcome' }],
         };
       }
-      const reason = `confirmed_refusal:${worker.provider}`;
-      attemptedWorkers.push({ ...worker, family: workerFamily(worker), verdict: 'confirmed_refusal', reason });
-      lastRefusal = reason;
+      if (isQuotaReason(launched.reason)) await onQuotaRefusal?.(worker, launched);
+      refused(worker, launched);
       continue;
     }
     if (isWorkerThreadId(launched?.threadId)) {
+      if (switchedFrom) onSwitch?.({ kind: 'worker_fallback_switched', ...switchedFrom, toModel: worker.model });
       return {
         outcome: 'spawned',
         worker,

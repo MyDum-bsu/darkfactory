@@ -34,7 +34,12 @@ import { createWorkerRuntime } from './worker-runtime.mjs';
 import { aggregateScorecard } from './model-scorecard.mjs';
 
 import { createTriadRouter } from './run-adaptive.mjs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { advanceQuotaAware } from './run-isolated.mjs';
+import { nativeBoardPort } from './native-board.mjs';
+import { memoryBoardSdk } from './board-test-fixture.mjs';
+import { operatorReviewSetup } from './review-setup.mjs';
+import * as selector from './worker-selector.mjs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -170,7 +175,7 @@ test('policy fallback uses exact quota key, not provider-wide refusal, without a
   const pinned = await router();
   assert.deepEqual(pinned.plan, [PRIMARY_WORKER, fallback]);
   await writeFile(path, JSON.stringify({ [`${PRIMARY_WORKER.provider}/${PRIMARY_WORKER.model}`]:
-    { cooldownUntilMs: 100, reason: 'quota_exhausted' } }));
+    { cooldownUntilMs: 100, reason: 'quota_exhausted' } }), { mode: 0o600 });
   const runtime = createWorkerRuntime({ kind: 'hc', exec: async () => ({ stdout: 'ok' }) });
   for (const [now, expected] of [[99, fallback], [100, PRIMARY_WORKER]]) {
     const { calls, spawn } = spawnLog([{ threadId: 'thr_devin1' }]);
@@ -179,9 +184,89 @@ test('policy fallback uses exact quota key, not provider-wide refusal, without a
     assert.deepEqual(calls, [expected]);
     assert.equal(result.fallbackReason, now < 100 ? 'confirmed_refusal:quota_exhausted' : null);
   }
-  for (const invalid of [null, {}, [null], [FALLBACK_ANTIGRAVITY_NEON], [{ ...fallback, model: 'unapproved' }]]) {
+  for (const invalid of [null, {}, [null], [FALLBACK_ANTIGRAVITY_NEON], [{ ...fallback, model: 'unapproved' }],
+    [{ ...fallback, critic: { provider: 'agy', model: 'unapproved' } }], [fallback, fallback]]) {
     p.workerFallbacks = invalid;
     assert.equal((await router()).outcome, 'rejected');
+  }
+});
+
+test('policy fallback persists the admitted critic before spawn; stopped quota reclaims only a clean base', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-quota-tick-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const before = process.env.DF_AGY_KEYRING_ITEM;
+  process.env.DF_AGY_KEYRING_ITEM = 'offline-test';
+  t.after(() => { if (before === undefined) delete process.env.DF_AGY_KEYRING_ITEM; else process.env.DF_AGY_KEYRING_ITEM = before; });
+  const skill = join(dir, 'review');
+  await writeFile(skill, 'offline review');
+  const critic = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' };
+  const p = { bb: COGNITION_WORKER, route: { checkProfile: 'fixture' }, arbiter: SOL_ARBITER,
+    reviewSkillFiles: { logika: skill }, workerFallbacks: [{ ...FALLBACK_ANTIGRAVITY_NEON, critic }] };
+  const setup = await operatorReviewSetup(p);
+  const pinTriad = createTriadRouter({ p, reviewSetup: setup, currentScorecard: async () => null, foreman: null });
+  const { local, board } = memoryBoardSdk();
+  const backend = local({ memory: true });
+  t.after(() => backend.close());
+  const handle = board({ backend });
+  await handle.createChannel('pilot');
+  for (const scenario of ['preflight', 'spawn-refusal', 'dirty', 'clean', 'bound-stop']) {
+    const path = join(dir, `quota-${scenario}.json`);
+    const key = `${p.bb.provider}/${p.bb.model}`;
+    let now = Date.now();
+    if (scenario === 'preflight') await writeFile(path, JSON.stringify({ [key]: { reason: 'quota_exhausted', cooldownUntilMs: now + 5000 } }), { mode: 0o600 });
+    const { task } = await handle.tasks.create('pilot', { text: 'offline test', noSync: true });
+    const runtime = createWorkerRuntime({ kind: 'hc', quotaStatePath: path, exec: async () => ({ stdout: 'ok' }) });
+    let record, observation;
+    const spawns = [], switches = [];
+    const tick = () => advanceQuotaAware({ now: () => now,
+      route: { taskId: task.id, base: BASE, policyVersion: 'offline', checkProfile: 'fixture', worktree: '/synthetic', finish: 'verified' },
+      authorize: async () => true, state: { load: async () => structuredClone(record), save: async next => { record = structuredClone(next); } },
+      board: nativeBoardPort(handle, { channel: 'pilot' }), workerSelector: { ...selector, ...setup, baseWorker: p.bb, pinTriad },
+      bb: { probeAvailability: spec => runtime.probeAvailability(spec, { now }),
+        inspectWorktree: async () => ({ head: BASE, clean: scenario !== 'dirty' }),
+        stop: async () => {
+          assert.equal(scenario, 'bound-stop');
+          observation = { ...observation, state: 'exited', workerStoppedEvidence: true, reason: undefined };
+          return { stopped: true };
+        },
+        spawn: async attempt => {
+          assert.deepEqual(record.triad, attempt.triad);
+          assert.deepEqual(record.executor, attempt.executor);
+          spawns.push(attempt.executor.model);
+          if (scenario === 'spawn-refusal' && spawns.length === 1) return { status: 'confirmed_refusal',
+            activeBackgroundAgentCount: 0, reason: 'quota_exhausted', retryAfterMs: 1000 };
+          return { threadId: `thr_test${spawns.length}` };
+        } }, submissions: { read: async () => observation },
+      eventBus: { emit: event => { if (event.kind === 'worker_fallback_switched') switches.push(event); } },
+    }, path);
+    assert.equal((await tick()).phase, 'working');
+    if (scenario === 'spawn-refusal') {
+      assert.deepEqual(JSON.parse(await readFile(path))[key], { reason: 'quota_exhausted', cooldownUntilMs: now + 1000 });
+      assert.equal(record.epoch, 1);
+    } else if (scenario !== 'preflight') {
+      observation = { state: 'exited', exitCode: 1, turnSeq: 1, workerStoppedEvidence: true, workerBoundEvidence: true,
+        sessionId: 'old-provider-session', reason: 'rate_limited', retryAfterMs: 10_000 };
+      if (scenario === 'bound-stop') observation = { ...observation, state: 'blocked', workerStoppedEvidence: false };
+      if (scenario === 'dirty') {
+        assert.equal((await tick()).reason, 'worker_launch_outcome_unknown');
+        assert.deepEqual(spawns, [p.bb.model]);
+        assert.deepEqual(switches, []);
+        await assert.rejects(readFile(path), { code: 'ENOENT' });
+        continue;
+      }
+      assert.equal((await tick()).phase, 'cooldown_wait');
+      const row = JSON.parse(await readFile(path))[key];
+      assert.equal(row.reason, 'rate_limited');
+      assert.ok(row.cooldownUntilMs >= now + 10_000);
+      now += 2;
+      assert.equal((await tick()).phase, 'working');
+      assert.equal(record.epoch, 2);
+    }
+    assert.deepEqual(spawns, scenario === 'preflight' ? ['gemini-4-neon'] : [p.bb.model, 'gemini-4-neon']);
+    assert.equal(record.triad.critic.model, critic.model);
+    assert.equal(switches.length, 1);
+    assert.deepEqual(switches[0].detail, { fromModel: p.bb.model, toModel: 'gemini-4-neon' });
+    assert.doesNotMatch(JSON.stringify(switches), /old-provider-session|offline-test/);
   }
 });
 

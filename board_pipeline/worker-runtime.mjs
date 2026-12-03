@@ -1,7 +1,9 @@
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile as readFileDefault } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { open, realpath, rename, stat, unlink, writeFile, readFile as readFileDefault } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -222,6 +224,7 @@ function freshRuntimeId(kind) {
 // дочерним процессом воркера (defense-in-depth): воркеру нужен лишь его
 // собственный CLI/env, а не ssh-agent, токены Board или HMAC-ключ памяти.
 const CONTROLLER_SENSITIVE_ENV = new Set([
+  'DF_QUOTA_STATE_PATH',
   'SSH_AUTH_SOCK',
   'BOARD_TOKEN',
   'VB_TOKEN',
@@ -371,7 +374,72 @@ function validateRuntimeId(runtimeId) {
   return text(runtimeId, 'runtime_id_invalid');
 }
 
-export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env,
+export const isQuotaReason = reason => reason === 'quota_exhausted' || reason === 'rate_limited';
+const quotaKey = /^[a-z0-9][a-z0-9._:-]*\/[a-z0-9][a-z0-9._:/-]{0,191}$/i;
+const quotaMaxBytes = 64 * 1024;
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Operator-owned flat map: { "provider/model": { cooldownUntilMs, reason } }.
+async function assertQuotaPath(path) {
+  if (!isAbsolute(path) || resolve(path) !== path || await realpath(dirname(path)) !== dirname(path)) fail('quota_state_path_invalid');
+  const parent = await stat(dirname(path));
+  if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o022)) fail('quota_state_directory_untrusted');
+}
+
+async function readQuotaState(path) {
+  let file;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) || stat.size > quotaMaxBytes) fail('quota_state_invalid');
+    const bytes = Buffer.alloc(quotaMaxBytes + 1);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead > quotaMaxBytes || bytesRead !== stat.size) fail('quota_state_invalid');
+    const data = JSON.parse(bytes.toString('utf8', 0, bytesRead));
+    if (!object(data) || !Object.entries(data).every(([key, row]) => quotaKey.test(key) && object(row) &&
+        Object.keys(row).length === 2 && isQuotaReason(row.reason) && Number.isSafeInteger(row.cooldownUntilMs) && row.cooldownUntilMs >= 0)) fail('quota_state_invalid');
+    return data;
+  } finally { await file.close(); }
+}
+
+// Serialize the read/merge/rename across slots. Brief contention can drain;
+// never steal an orphaned lock on the assumption its owner has stopped.
+export async function recordQuotaCooldown(path, spec, { now, cooldownUntilMs, reason }) {
+  const key = `${spec.provider}/${spec.model}`;
+  if (!quotaKey.test(key) || !isQuotaReason(reason) || !Number.isSafeInteger(now) || now < 0 ||
+      !Number.isSafeInteger(cooldownUntilMs) || cooldownUntilMs <= now || cooldownUntilMs - now > MAX_COOLDOWN_MS) fail('quota_cooldown_invalid');
+  await assertQuotaPath(path);
+  const lock = `${path}.lock`;
+  let handle;
+  for (let retry = 0; !handle; retry++) {
+    try { handle = await open(lock, 'wx', 0o600); } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (retry === 10) fail('quota_state_locked');
+      await delay(20);
+    }
+  }
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    const data = await readQuotaState(path);
+    for (const [k, row] of Object.entries(data)) if (row.cooldownUntilMs <= now) delete data[k];
+    if (!(data[key]?.cooldownUntilMs >= cooldownUntilMs)) data[key] = { cooldownUntilMs, reason };
+    const json = JSON.stringify(data);
+    if (Buffer.byteLength(json) > quotaMaxBytes) fail('quota_state_full');
+    await writeFile(tmp, json, { mode: 0o600, flag: 'wx' });
+    await rename(tmp, path);
+  } finally {
+    await unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await handle.close();
+    await unlink(lock);
+  }
+}
+
+export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, quotaStatePath = env.DF_QUOTA_STATE_PATH,
   spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
@@ -392,12 +460,21 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
   }
 
-  async function probeAvailability(spec) {
+  async function probeAvailability(spec, { quotaStatePath: path = quotaStatePath, now = Date.now } = {}) {
     let executor;
     try {
       executor = normalizeExecutor(spec);
     } catch (error) {
       return confirmedProbeRefusal(error.message);
+    }
+    if (path !== undefined && path !== null) {
+      try {
+        const at = typeof now === 'function' ? now() : now;
+        if (!Number.isSafeInteger(at) || at < 0) fail('quota_clock_invalid');
+        await assertQuotaPath(path);
+        const entry = (await readQuotaState(path))[`${executor.provider}/${executor.model}`];
+        if (entry?.cooldownUntilMs > at) return confirmedProbeRefusal(entry.reason);
+      } catch { return { status: 'unknown_outcome', reason: 'quota_state_invalid' }; }
     }
     if (kind === 'hc') {
       const transport = await probeOne('hc');

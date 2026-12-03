@@ -12,6 +12,7 @@ import { analyzeBlastRadius } from './blast-radius.mjs';
 import { acceptHeld, baseFieldPolicy } from './acceptance.mjs';
 import { reserveWorktree, saveState } from './slot.mjs';
 import { advanceWithProjection } from './controller.mjs';
+import { classifyTransientFailure } from './transient-recovery.mjs';
 import { isDefinitiveClaimLoss, nativeBoardPort } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
 import { offlineProfileRunner, offlineVisualRunner, readJson,
@@ -47,7 +48,7 @@ import { abEffectGuard, enrollAbPilot, foremanArtifacts, foremanDiff, guardAbBoa
 import { combinedKillSwitch, createAttemptSignals } from './signals.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
-import { createWorkerRuntime, deterministicRuntimeId, normalizeExecutor } from './worker-runtime.mjs';
+import { createWorkerRuntime, deterministicRuntimeId, isQuotaReason, normalizeExecutor, recordQuotaCooldown } from './worker-runtime.mjs';
 import { assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
@@ -351,6 +352,115 @@ async function releaseSetup(policy, { tree, inbox, root }) {
     url: config.url, worktree: tree, artifact: config.artifact, smokePrefix: config.smokePrefix });
 }
 
+// Keep reclaim inside the controller: it re-proves the stopped writer, clean
+// base, Board contract and fresh epoch before calling the replacement spawn.
+// This adapter owns only the policy plan and its projection into the same WAL.
+export async function advanceQuotaAware(options, quotaStatePath) {
+  const { state, bb, submissions, workerSelector: selector } = options;
+  const previous = await state.load();
+  let triads = previous?.workerTriads;
+  let pending = previous?.quotaReclaim;
+  let boundQuota = null;
+  let refused = null;
+  let replacement = null;
+  const unknown = new Error('worker_launch_outcome_unknown');
+  const indexOf = spec => triads?.findIndex(t => t.worker.provider === spec?.provider && t.worker.model === spec?.model) ?? -1;
+  const onQuotaRefusal = quotaStatePath && (async (worker, refusal) => {
+    const now = (options.now ?? Date.now)();
+    const signal = classifyTransientFailure({ reason: refusal.reason, until: refusal.until, retryAfterMs: refusal.retryAfterMs, nowMs: now });
+    if (!signal.recoverable) throw new Error('quota_cooldown_invalid');
+    await recordQuotaCooldown(quotaStatePath, worker, { reason: refusal.reason, now, cooldownUntilMs: now + signal.retryAfterMs });
+  });
+  const emit = (attempt, { fromModel, toModel, reason }) => options.eventBus?.emit({ kind: 'worker_fallback_switched',
+    role: 'controller', task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch,
+    reason, detail: { fromModel, toModel } });
+  const save = async value => {
+    if (!value || !triads) return state.save(value);
+    const record = { ...value, workerTriads: triads };
+    if (replacement && record.attemptId === replacement.attemptId) Object.assign(record, replacement);
+    if (record.triad) {
+      const triad = triads[indexOf(record.executor ?? record.triad.worker)];
+      if (!triad) throw new Error('worker_fallback_pin_missing');
+      record.triad = triad;
+    }
+    if (refused && record.phase === 'cooldown_wait' && record.reason === 'quota_exhausted' && record.workerStoppedEvidence === true) {
+      await recordQuotaCooldown(quotaStatePath, refused.executor, { now: record.cooldownSince,
+        cooldownUntilMs: record.resumeAt, reason: refused.reason });
+      if (indexOf(refused.executor) < triads.length - 1) {
+        pending = { attemptId: record.attemptId, epoch: record.epoch, reason: refused.reason,
+          executor: refused.executor, sessionId: record.sessionId };
+        // The provider stays cooling, not the slot. A replacement is always a
+        // fresh native reclaim, never a continuation of another model's session.
+        record.resumeAt = record.cooldownSince + 1;
+        record.sessionId = null;
+      }
+      refused = null;
+    }
+    // A late handoff wins over recovery. Likewise a reconciled lost spawn
+    // acknowledgement must not leave a switch armed for another reclaim.
+    if (!['cooldown_wait', 'reclaiming', 'claiming', 'launching'].includes(record.phase)) pending = null;
+    if (pending) record.quotaReclaim = pending;
+    else delete record.quotaReclaim;
+    return state.save(record);
+  };
+  try {
+    return await advanceWithProjection({ ...options, state: { load: state.load, save },
+      workerSelector: { ...selector, async pinTriad(input) {
+        const pinned = await selector.pinTriad(input);
+        triads = pinned.triads;
+        return pinned;
+      }, attemptSpawnWithFallback: input => selector.attemptSpawnWithFallback({ ...input, triads, onQuotaRefusal,
+        onSwitch: note => emit(input.attempt, note) }) },
+      submissions: { async read(attempt, after) {
+        const turn = await submissions.read(attempt, after);
+        if (pending?.attemptId === attempt.attempt_id && turn?.sessionId && turn.sessionId === pending.sessionId) {
+          const { sessionId, ...freshReclaim } = turn;
+          return freshReclaim;
+        }
+        if (previous?.phase !== 'working' || !quotaStatePath || indexOf(attempt.executor) < 0 ||
+            turn?.submission !== undefined || turn?.handoffError ||
+            !Number.isSafeInteger(turn?.turnSeq) || turn.turnSeq <= after) return turn;
+        if (turn.workerBoundEvidence === true && isQuotaReason(turn.reason)) boundQuota = turn.reason;
+        // A controller-initiated stop may erase the original diagnostic. Only
+        // the exact attempt's subsequent stopped proof can complete that pair.
+        if (boundQuota && turn.workerStoppedEvidence === true) {
+          if (!await workerSelector.cleanAfterRefusal({ activeBackgroundAgentCount: 0 }, attempt, bb.inspectWorktree)) throw unknown;
+          refused = { executor: attempt.executor, reason: boundQuota };
+        }
+        return turn;
+      } },
+      bb: { ...bb, async spawn(attempt) {
+        if (!pending) return bb.spawn(attempt);
+        if (pending.attemptId === attempt.attempt_id || !quotaStatePath) throw unknown;
+        const wal = await state.load();
+        const index = indexOf(pending.executor);
+        if (index < 0 || wal?.phase !== 'launching' || wal.intent?.kind !== 'spawn' || wal.attemptId !== attempt.attempt_id ||
+            attempt.task_id !== previous.taskId || attempt.epoch !== pending.epoch + 1) throw unknown;
+        const result = await selector.attemptSpawnWithFallback({ attempt, plan: triads.slice(index + 1).map(t => t.worker), triads, onQuotaRefusal,
+          inspectWorktree: bb.inspectWorktree, probe: bb.probeAvailability, spawn: bb.spawn,
+          onBeforeSpawn: async worker => {
+            replacement = { attemptId: attempt.attempt_id, executor: worker, triad: triads[indexOf(worker)] };
+            await save(wal);
+          } });
+        if (result.outcome !== 'spawned') throw unknown;
+        replacement.fallbackReason = `confirmed_refusal:${pending.reason}`;
+        replacement.attemptedWorkers = [...(wal.attemptedWorkers ?? []), ...result.attemptedWorkers];
+        emit(attempt, { fromModel: pending.executor.model, toModel: result.worker.model, reason: pending.reason });
+        pending = null;
+        return { threadId: result.threadId };
+      } },
+    });
+  } catch (error) {
+    if (error !== unknown) throw error;
+    const record = await state.load();
+    await save({ ...record, phase: 'uncertain', reason: unknown.message, receipt: { status: 'unconfirmed' },
+      checkpoint: { text: 'Quota refusal: clean base not proved', source: 'controller', phase: 'uncertain', updatedAt: new Date().toISOString() } });
+    options.eventBus?.emit({ kind: 'uncertain', phase: 'uncertain', task_id: record.taskId, attempt_id: record.attemptId,
+      epoch: record.epoch, role: 'controller', reason: unknown.message });
+    return { phase: 'uncertain', reason: unknown.message, attemptId: record.attemptId, epoch: record.epoch, threadId: record.threadId };
+  }
+}
+
 async function execute() {
   const { values } = parseArgs({ options: { execute: { type: 'boolean' }, policy: { type: 'string' },
     state: { type: 'string' }, 'recheck-rejected-handoff': { type: 'boolean' },
@@ -368,7 +478,6 @@ async function execute() {
   // эффекта — изоляции писателя нет, а неподтверждённая остановка процесса
   // после рестарта контроллера недоказуема. Только явный opt-in оператора.
   assertSubprocLiveAllowed({ kind: workerRuntimeKind, policy: p, env: process.env });
-  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind });
   const activation = boardActivation(p, {
     allowLive: values['allow-live-pilot'], pilotChannel: process.env.DF_PILOT_CHANNEL,
   });
@@ -391,6 +500,9 @@ async function execute() {
   if (inside(root, inbox) || inside(inbox, root) || inside(tree, inbox) || inside(inbox, tree)) throw new Error('Handoff inbox must be separate');
   if (inside(tree, root) || inside(root, tree)) throw new Error('State must be separate');
   if (inside(tree, policyFile) || inside(inbox, policyFile)) throw new Error('Operator files must be outside worker paths');
+  const quotaStatePath = p.workerFallbacks !== undefined && process.env.DF_QUOTA_STATE_PATH !== undefined
+    ? await operatorDatabasePath(process.env.DF_QUOTA_STATE_PATH, { worktree: tree, inbox, allowCreate: true }) : null;
+  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath });
   const st = await lstat(root);
   if (!st.isDirectory() || st.uid !== process.getuid() || st.mode & 0o077) throw new Error('State must be private');
   // Fail-open Pub/Sub событий попытки (V2-3): события фаз/стадий/демона
@@ -1314,7 +1426,8 @@ async function execute() {
   let lastResult = null;
   let previous;
   let recheck = values['recheck-rejected-handoff'];
-  const tick = guardedEffect(assertOpen, advanceWithProjection);
+  const tick = guardedEffect(assertOpen, p.workerFallbacks === undefined ? advanceWithProjection
+    : options => advanceQuotaAware(options, quotaStatePath));
   // Зонд активной попытки по долговременной записи: любая запись попытки —
   // in-flight работа (lease maintenance, reconciliation или терминальная
   // очистка), которая не должна молча пропускаться при деградированном

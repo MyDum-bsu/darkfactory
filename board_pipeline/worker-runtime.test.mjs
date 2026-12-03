@@ -3,9 +3,9 @@ import { EventEmitter } from 'node:events';
 import { createHash as hash } from 'node:crypto';
 import test from 'node:test';
 import { buildExecutorCommand, buildFollowUpMessage, buildResumeCommand, createWorkerRuntime,
-  deterministicRuntimeId, isWorkerThreadId, scrubbedWorkerChildEnv, workerProgress } from './worker-runtime.mjs';
+  deterministicRuntimeId, isWorkerThreadId, recordQuotaCooldown, scrubbedWorkerChildEnv, workerProgress } from './worker-runtime.mjs';
 
-import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, readFile, symlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,7 +23,7 @@ test('quota probe is model-specific, refuses before exec, and restores at exact 
   const commands = [];
   const runtime = createWorkerRuntime({ kind: 'hc', env: {}, exec: async cmd => commands.push(cmd) });
   for (const reason of ['quota_exhausted', 'rate_limited']) {
-    await writeFile(quotaStatePath, JSON.stringify({ [key]: { cooldownUntilMs: 1000, reason } }));
+    await writeFile(quotaStatePath, JSON.stringify({ [key]: { cooldownUntilMs: 1000, reason } }), { mode: 0o600 });
     commands.length = 0;
     for (const now of [0, 1, 999]) {
       assert.deepEqual(await runtime.probeAvailability(SPAWN.executor, { quotaStatePath, now }),
@@ -35,6 +35,32 @@ test('quota probe is model-specific, refuses before exec, and restores at exact 
   }
   await writeFile(quotaStatePath, '{');
   assert.equal((await runtime.probeAvailability(SPAWN.executor, { quotaStatePath })).status, 'unknown_outcome');
+});
+
+test('cooldown writes merge unrelated models, never shorten an active bound, and reject unsafe stores', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-cooldown-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'quota.json');
+  const set = (spec, cooldownUntilMs) => recordQuotaCooldown(path, spec, { now: 10, cooldownUntilMs, reason: 'rate_limited' });
+  const reserve = { provider: 'acp-devin', model: 'swe-2-1-high' };
+  await Promise.all([set(SPAWN.executor, 100), set(reserve, 50)]);
+  await set(SPAWN.executor, 99);
+  assert.deepEqual(JSON.parse(await readFile(path)), {
+    'acp-devin/swe-2-1-medium': { cooldownUntilMs: 100, reason: 'rate_limited' },
+    'acp-devin/swe-2-1-high': { cooldownUntilMs: 50, reason: 'rate_limited' },
+  });
+  const stable = await readFile(path, 'utf8');
+  for (const bound of [null, 9, 10, Number.MAX_SAFE_INTEGER, Infinity, 10.5]) await assert.rejects(set(reserve, bound));
+  await writeFile(`${path}.lock`, '');
+  await assert.rejects(set(reserve, 200));
+  assert.equal(await readFile(path, 'utf8'), stable);
+  await rm(`${path}.lock`);
+  await rm(path);
+  await writeFile(join(dir, 'other'), stable);
+  await symlink(join(dir, 'other'), path);
+  await assert.rejects(set(reserve, 200));
+  assert.equal(await readFile(join(dir, 'other'), 'utf8'), stable);
+  assert.deepEqual((await readdir(dir)).sort(), ['other', 'quota.json']);
 });
 
 function hcMock(respond) {
