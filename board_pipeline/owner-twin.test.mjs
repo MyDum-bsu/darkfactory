@@ -134,6 +134,8 @@ test('revokeDecision tombstones exactly one active decision and future lookups f
   assert.equal(typeof twin.revokeDecision, 'function');
   const revoked = await twin.revokeDecision({ dbPath, id: row.id, revokedBy: 'owner', worktree });
   assert.equal(revoked.status, 'revoked');
+  assert.equal(revoked.revoked_by, 'owner');
+  assert.equal(typeof revoked.revoked_at, 'string');
   assert.equal((await judge()).outcome, 'NEW');
   await assert.rejects(twin.revokeDecision({ dbPath, id: row.id, revokedBy: 'owner', worktree }),
     /owner_twin_decision_not_active/);
