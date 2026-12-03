@@ -64,6 +64,79 @@ test('proc parsing canonicalizes IPv4 and IPv6 and exposure excludes only loopba
   assert.equal(isTailscaleAddress(tailscale.address), true);
 });
 
+test('enrolled host checks diff sudo policy, scoped timers, service modes and listener owners', async t => {
+  const root = await fixture(t), directory = join(root, 'sudoers.d'), file = join(root, 'sudoers');
+  await mkdir(directory);
+  const policy = '# NOPASSWD: ignored comment\nroot ALL=(ALL) ALL\n';
+  await writeFile(file, policy, { mode: 0o440 });
+  const script = join(root, 'worker'), proc = join(root, 'proc');
+  await writeFile(script, '', { mode: 0o555 });
+  await mkdir(join(proc, '42/fd'), { recursive: true });
+  await symlink('/opt/tunnel', join(proc, '42/exe'));
+  await symlink('socket:[123]', join(proc, '42/fd/7'));
+  const userTimers = ['normal.timer'];
+  const baseline = { ...emptyBaseline(), deepHost: {
+    sudoers: { file, directory, files: [{ path: file, sha256: sha256(policy) }] },
+    timers: { user: ['normal.timer'], system: [] },
+    servicePaths: [script], agentUids: [process.getuid()], agentGids: [], listeningBinaries: ['/opt/tunnel'],
+  } };
+  const collectOptions = { procRoot: proc, procNet: { tcp4: tcpHeader + '0: 0100007F:1F90 00000000:0000 0A 0:0 00:0 0 1000 0 123' },
+    listTimers: async scope => scope === 'user' ? userTimers : [] };
+  const run = () => runSecurityWatch({ baseline, collectOptions, dryRun: true });
+  assert.equal((await run()).ok, true);
+  await writeFile(join(directory, 'new-rule'), 'user ALL=(root) NOPASSWD: /private/cmd\n');
+  await chmod(join(directory, 'new-rule'), 0o666);
+  await chmod(script, 0o755);
+  userTimers.push('rogue.timer');
+  baseline.deepHost.listeningBinaries = [];
+  const report = await run();
+  assert.deepEqual(report.alerts.map(x => x.type), ['listening_binary_unexpected', 'service_path_writable',
+    'sudoers_nopasswd_unexpected', 'sudoers_unexpected', 'sudoers_writable', 'timer_unexpected']);
+  assert.ok(!JSON.stringify(report).includes('/private/cmd'));
+  assert.deepEqual(await run(), report);
+  await rm(join(proc, '42/fd/7'));
+  assert.ok((await run()).alerts.some(row => row.type === 'collector_error'));
+  const bin = join(root, 'active-bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'runner'), '', { mode: 0o755 });
+  await writeFile(join(bin, 'not-executable'), '', { mode: 0o644 });
+  baseline.deepHost.servicePaths = [bin, join(root, 'missing-service')];
+  await symlink(file, join(directory, 'unsafe-link'));
+  const partial = await run();
+  assert.ok(partial.alerts.some(a => a.type === 'sudoers_unsafe_type'));
+  assert.ok(partial.alerts.some(a => a.type === 'sudoers_nopasswd_unexpected'));
+  assert.deepEqual(partial.alerts.filter(a => a.type === 'service_path_writable').map(a => a.path), [join(bin, 'runner')]);
+  assert.ok(partial.alerts.some(a => a.type === 'service_path_check_failed'));
+  assert.throws(() => validateBaseline({ ...baseline, deepHost: null }), /sec_watch_invalid/);
+  assert.throws(() => validateBaseline({ ...baseline, deepHost: { ...baseline.deepHost, agentUids: [-1] } }), /agentUids/);
+});
+
+test('NOPASSWD enrollment binds command scope, not merely tag presence', async t => {
+  const root = await fixture(t), file = join(root, 'sudoers'), directory = join(root, 'sudoers.d'), rule = join(directory, 'agent');
+  await mkdir(directory);
+  const initial = 'runner ALL=(root) NOPASSWD: /usr/bin/true\n';
+  await writeFile(file, '', { mode: 0o440 });
+  await writeFile(rule, initial, { mode: 0o440 });
+  const deepHost = { sudoers: { file, directory, files: [{ path: file, sha256: sha256('') }, { path: rule, sha256: sha256(initial) }] },
+    timers: { user: [], system: [] }, agentUids: [], agentGids: [], servicePaths: [], listeningBinaries: [] };
+  const run = () => runSecurityWatch({ baseline: { ...emptyBaseline(), deepHost }, collectOptions: { procNet: {}, listTimers: async () => [] } });
+  assert.ok((await run()).ok);
+  await chmod(rule, 0o644);
+  await writeFile(rule, initial.replace('/usr/bin/true', 'ALL'));
+  await chmod(rule, 0o440);
+  assert.deepEqual((await run()).alerts.map(a => a.type), ['sudoers_hash_drift', 'sudoers_nopasswd_unexpected']);
+});
+
+test('user timer invokes only the read-only watch and has no installation side effects', async () => {
+  const unit = await readFile(new URL('./local/df-sec-watch.service.in', import.meta.url), 'utf8');
+  const timer = await readFile(new URL('./local/df-sec-watch.timer.in', import.meta.url), 'utf8');
+  assert.match(unit, /^NoNewPrivileges=true$/m);
+  assert.match(unit, /^ProtectSystem=strict$/m);
+  assert.deepEqual(unit.match(/^Exec.*$/gm), ['ExecStart="@NODE@" "@REPO@/ops/df-sec-watch.mjs" --baseline "@BASELINE@" --dry-run --json']);
+  assert.match(timer, /^Unit=df-sec-watch.service$/m);
+  assert.match(timer, /^WantedBy=timers.target$/m);
+});
+
 test('empty minimal baseline is a valid deterministic no-drift watch', async () => {
   const procNet = { tcp4: '', tcp6: '', udp4: '', udp6: '' };
   const report = await runSecurityWatch({ baseline: emptyBaseline(), collectOptions: { procNet } });

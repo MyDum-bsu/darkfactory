@@ -11,13 +11,23 @@
 //   }]
 // }
 // Evidence strings may alternatively start with an exact [seen], [inferred],
-// or [unchecked] label. The tool only reads the audit file and writes stdout.
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+// or [unchecked] label. --plan collects new findings; --audit formats prior findings.
+// Plan: {schema:"df-defensive-plan.v1", target:{host}, codeFiles:[absoluteJsPath,...],
+//        snapshot:absoluteSecWatchReportPath}. Capture the snapshot separately using
+// df-sec-watch with a host-bound baseline and --dry-run --json. No live target executes.
+// Optional --analyzer routes.json: {primary:{baseURL,model},openWeights:{baseURL,model,
+// openWeights:true}}. Use exact operator-verified IDs and numeric loopback /v1 gateways.
+// The operator attests weight provenance; discovery and completions check serving identity.
+// Without --analyzer there are no network requests. Failed triage preserves both passes
+// in stdout, but the CLI exits 2 rather than claiming a successful model analysis.
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const usage = 'df-red-team --audit audit.json [--json]';
+const usage = 'df-red-team (--audit audit.json | --plan plan.json [--analyzer routes.json]) [--json]';
 const labels = ['[seen]', '[inferred]', '[unchecked]'];
 const labelSet = new Set(labels);
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -105,7 +115,8 @@ function closureProof(row, id, status) {
 function normalizeFinding(row, index) {
   const field = `findings[${index}]`;
   if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`${field} must be an object`);
-  const id = cleanText(row.id, `${field}.id`, { max: 120 });
+  if (row.finding_id !== undefined && row.id !== undefined && row.finding_id !== row.id) fail(`${field}.finding_id must match id`);
+  const id = cleanText(row.id === undefined ? row.finding_id : row.id, `${field}.id`, { max: 120 });
   const severity = integerScore(row.severity, `${field}.severity`);
   const likelihood = integerScore(row.likelihood, `${field}.likelihood`);
   const riskScore = severity * likelihood;
@@ -117,7 +128,7 @@ function normalizeFinding(row, index) {
   const status = exactLabel(row.status, `${field}.status`);
   epistemicConsistency(status, evidence, id);
   return {
-    id,
+    id, finding_id: id,
     title: cleanText(row.title, `${field}.title`, { max: 300 }),
     status,
     severity,
@@ -159,7 +170,7 @@ export function buildBoardTaskTemplate(finding) {
   return {
     priority: finding.riskScore >= 20 ? 1 : 2,
     kind: 'red_team_finding',
-    requiredVerification: { redToGreenTest: true, tlaPlusRedMutant: true },
+    requiredVerification: { redToGreenTest: true, tlaPlusRedMutant: true, secWatchRule: true },
     card: {
       state: 'draft',
       title: `Red Team ${finding.id}: ${finding.title}`,
@@ -173,6 +184,7 @@ export function buildBoardTaskTemplate(finding) {
         ...verifyFirst,
         'Add a deterministic red->green regression test that is red on the pre-fix candidate and green on the fixed candidate.',
         'Add a TLA+ red mutant that represents this attack class and is rejected by the safety invariant.',
+        'Add or verify a sec-watch monitoring rule that detects recurrence.',
         'Link finding_id, fix_sha, protected_invariant, red_tla_mutant and monitoring_rule in the closure proof.',
         'Verify unchanged neighboring behavior, then hand off the exact clean SHAs and deterministic command output.',
       ].join('\n'),
@@ -211,12 +223,133 @@ export function orchestrateRedTeamAudit(input) {
   };
 }
 
+async function readInput(path) {
+  if (typeof path !== 'string' || !isAbsolute(path)) fail('collector inputs must use absolute paths');
+  const fd = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const stat = await fd.stat();
+    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) fail('unsafe collector input');
+    return await fd.readFile('utf8');
+  } finally { await fd.close(); }
+}
+
+function collectedFinding(pass, rule, subject, text, severity, likelihood, status) {
+  const id = createHash('sha256').update(JSON.stringify([pass, rule, subject])).digest('hex').slice(0, 24);
+  return { id: `${pass}-${id}`, title: rule, severity, likelihood, status, evidence: [{ status, text, source: subject }] };
+}
+
+// Lexical review signals, not claims of exploitability. Never import or execute a target file.
+async function codePass(files) {
+  if (!Array.isArray(files) || !files.length || new Set(files).size !== files.length) fail('codeFiles must be a non-empty unique inventory');
+  const findings = [];
+  const rules = [ ['process_execution_boundary', /['"](?:node:)?child_process['"]/], ['dynamic_code_boundary', /\b(?:eval|Function)\s*\(/] ];
+  for (const path of [...files].sort(compare)) {
+    if (!/\.(?:[cm]?[jt]s|tsx|jsx)$/.test(path)) fail('codeFiles must name source files');
+    const lines = (await readInput(path)).split('\n');
+    for (const [rule, pattern] of rules) {
+      const line = lines.findIndex(value => pattern.test(value));
+      if (line >= 0) findings.push(collectedFinding('code', rule, path, `Review trust boundary at line ${line + 1}; lexical match only.`, 4, 3, '[inferred]'));
+    }
+  }
+  return findings;
+}
+
+async function hostPass(path, host) {
+  const snapshot = JSON.parse(await readInput(path));
+  if (snapshot?.schema !== 'df-sec-watch-report.v1' || !host || host !== snapshot.host || !Number.isFinite(Date.parse(snapshot.observedAt)) ||
+    !Array.isArray(snapshot.alerts) || snapshot.ok !== (snapshot.alerts.length === 0)) fail('invalid or mismatched host snapshot');
+  const findings = snapshot.alerts.map(row => {
+    if (!/^[a-z][a-z0-9_]{0,95}$/.test(row?.type ?? '') || !['high','medium','low'].includes(row.severity)) fail('invalid snapshot alert');
+    const subject = [host, row.scope, row.path ?? row.name, row.observed?.protocol ?? row.expected?.protocol,
+      row.observed?.address ?? row.expected?.address, row.observed?.port ?? row.expected?.port].filter(v => v !== undefined).join(':');
+    return collectedFinding('host', row.type, subject, `df-sec-watch reported ${row.type} at ${snapshot.observedAt}.`,
+      { high: 4, medium: 3, low: 2 }[row.severity], 3, '[seen]');
+  });
+  return { findings, observedAt: snapshot.observedAt };
+}
+
+// The analyzer receives only fixed categories and counts. It cannot change a finding,
+// choose a tool, read a file, send a follow-up prompt, or mark a finding closed.
+async function analyzePass(analyze, pass, findings) {
+  const categories = {};
+  for (const { title } of findings) {
+    const key = /^(sudoers|timer|service_path|listening_binary|public_port|process_execution|dynamic_code)_/.exec(title)?.[1] ?? 'other';
+    categories[key] = (categories[key] ?? 0) + 1;
+  }
+  const summary = { pass, categories, count: findings.length };
+  const run = async route => {
+    let result;
+    try { result = await analyze(route, structuredClone(summary)); }
+    catch { return { route, status: 'unavailable' }; }
+    if (result?.status === 'ok' && ['routine','review','urgent'].includes(result.priority)) return { route, status: 'ok', priority: result.priority,
+      ...(typeof result.model === 'string' && { model: cleanText(result.model, 'model', { max: 160 }) }) };
+    if (['refused','unavailable','invalid'].includes(result?.status)) return { route, status: result.status };
+    fail('unrecognized analyzer response');
+  };
+  const primary = await run('primary');
+  if (primary.status === 'refused' || primary.status === 'unavailable') return { ...await run('openWeights'), primaryStatus: primary.status };
+  return primary;
+}
+
+export async function runDefensiveAudit(plan, { analyze, routes, request } = {}) {
+  if (plan?.schema !== 'df-defensive-plan.v1') fail('invalid plan schema');
+  if (routes !== undefined) {
+    if (analyze !== undefined) fail('supply only one analyzer');
+    analyze = localTriageAnalyzer(routes, request);
+  }
+  const target = normalizeTarget(plan.target);
+  const code = await codePass(plan.codeFiles);
+  const host = await hostPass(plan.snapshot, target.host);
+  const report = orchestrateRedTeamAudit({ schema: 'df-red-team-audit.v1', target, findings: [...code, ...host.findings] });
+  report.passes = [];
+  for (const [name, rows] of [['code', code], ['host', host.findings]]) {
+    report.passes.push({ name, findings: rows.length, ...(name === 'host' && { observedAt: host.observedAt }),
+      ...(analyze && { analysis: await analyzePass(analyze, name, rows) }) });
+  }
+  return report;
+}
+
+// Explicit operator-owned loopback gateways only. Do not infer a provider, use ambient
+// credentials, forward a redirect, or pin a model from memory. Check the live catalog.
+function localTriageAnalyzer(routes, request = fetch) {
+  const checked = {};
+  for (const key of ['primary', 'openWeights']) {
+    const route = routes?.[key];
+    if (typeof route?.baseURL !== 'string' || !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/v1$/.test(route.baseURL) ||
+      typeof route.model !== 'string' || !/^[\w][\w./:-]{0,159}$/.test(route.model) || (key === 'openWeights' && route.openWeights !== true)) fail(`invalid ${key} route`);
+    if (!URL.canParse(route.baseURL)) fail(`invalid ${key} endpoint`);
+    checked[key] = { baseURL: new URL(route.baseURL).href, model: route.model };
+  }
+  if (checked.primary.model === checked.openWeights.model && checked.primary.baseURL === checked.openWeights.baseURL) fail('routes must differ');
+  return async (key, summary) => {
+    const { baseURL, model } = checked[key];
+    const options = { redirect: 'error', signal: AbortSignal.timeout(15000) };
+    try {
+      const catalog = await request(`${baseURL}/models`, options);
+      if (!catalog.ok || !(await catalog.json()).data?.some(row => row.id === model)) return { status: 'unavailable' };
+      const response = await request(`${baseURL}/chat/completions`, { ...options, method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, temperature: 0, max_tokens: 48, messages: [
+          { role: 'system', content: 'Triage these defensive review counts. Return only JSON {"priority":"routine"}, {"priority":"review"} or {"priority":"urgent"}.' },
+          { role: 'user', content: JSON.stringify(summary) }] }) });
+      if (!response.ok) return { status: 'unavailable' };
+      const body = await response.json();
+      if (body.model !== model) return { status: 'invalid' };
+      const choice = body.choices?.[0];
+      if (choice?.finish_reason === 'content_filter' || choice?.message?.refusal || /^\s*(?:sorry\b|i (?:cannot|can.t|am unable)\b)/i.test(choice?.message?.content ?? '')) return { status: 'refused' };
+      let priority;
+      try { priority = JSON.parse(choice?.message?.content).priority; } catch { /* Invalid model output is not a clean review. */ }
+      return ['routine','review','urgent'].includes(priority) ? { status: 'ok', model, priority } : { status: 'invalid' };
+    } catch { return { status: 'unavailable' }; }
+  };
+}
+
 function quote(value) {
   return JSON.stringify(value.length > 100 ? `${value.slice(0, 97)}...` : value);
 }
 
 export function formatRedTeamReport(report) {
   const lines = [`df-red-team: ${report.summary.findings} findings, ${report.summary.highRisk} high-risk Board task templates (read-only)`];
+  for (const p of report.passes ?? []) lines.push(`${p.name}: ${p.findings} findings${p.analysis ? `; ${p.analysis.route} ${p.analysis.status} ${p.analysis.priority ?? ''}`.trimEnd() : ''}`);
   for (const row of report.findings) {
     lines.push(`${row.status} ${row.id} risk=${row.severity}*${row.likelihood}=${row.riskScore} ${quote(row.title)}`);
   }
@@ -228,13 +361,15 @@ export function formatRedTeamReport(report) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    const { values: v } = parseArgs({ options: { audit: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean' } } });
+    const { values: v } = parseArgs({ options: { audit: { type: 'string' }, plan: { type: 'string' }, analyzer: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
-      if (!v.audit) throw new Error(usage);
-      const audit = JSON.parse(await readFile(v.audit, 'utf8'));
-      const report = orchestrateRedTeamAudit(audit);
+      if (Boolean(v.audit) === Boolean(v.plan) || (v.analyzer && !v.plan)) throw new Error(usage);
+      const report = v.plan ? await runDefensiveAudit(JSON.parse(await readInput(resolve(v.plan))), {
+        routes: v.analyzer && JSON.parse(await readInput(resolve(v.analyzer))),
+      }) : orchestrateRedTeamAudit(JSON.parse(await readFile(v.audit, 'utf8')));
       console.log(v.json ? JSON.stringify(report) : formatRedTeamReport(report));
+      if (report.passes?.some(p => p.analysis && p.analysis.status !== 'ok')) process.exitCode = 2;
     }
   } catch (error) {
     console.error(error.message);

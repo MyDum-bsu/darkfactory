@@ -1,0 +1,10 @@
+[Unit]
+Description=Check host security drift hourly
+
+[Timer]
+OnCalendar=hourly
+Unit=df-sec-watch.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

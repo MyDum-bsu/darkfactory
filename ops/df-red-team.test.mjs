@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,62 @@ async function fixture(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
+
+test('two passes inspect code and a host snapshot without writing or sending raw evidence', async t => {
+  const root = await fixture(t), code = join(root, 'service.mjs'), snapshot = join(root, 'host.json');
+  const host = 'worker', observedAt = '2026-01-01T00:00:00.000Z';
+  await writeFile(code, 'import { exec } from "node:child_process"; // PRIVATE_MARKER\n');
+  await writeFile(snapshot, JSON.stringify({ schema: 'df-sec-watch-report.v1', host, observedAt, ok: false,
+    alerts: [{ type: 'service_path_writable', severity: 'high', path: '/PRIVATE_MARKER' }] }));
+  const plan = { schema: 'df-defensive-plan.v1', target: { host }, codeFiles: [code], snapshot };
+  const planPath = join(root, 'plan.json');
+  await writeFile(planPath, JSON.stringify(plan));
+  const contents = async () => Promise.all((await readdir(root)).sort().map(async p => [p, await readFile(join(root, p), 'utf8')]));
+  const before = await contents();
+  const plain = JSON.parse(execFileSync(process.execPath, [cli, '--plan', planPath, '--json']));
+  assert.deepEqual(plain.passes.map(p => [p.name, p.findings]), [['code', 1], ['host', 1]]);
+  assert.equal(plain.findings.length, 2);
+  assert.deepEqual(plain.findings.map(f => f.finding_id), plain.findings.map(f => f.id));
+  assert.equal(validateRedTeamAudit(base([finding({ id: undefined, finding_id: 'RT-alias' })])).findings[0].id, 'RT-alias');
+  assert.throws(() => validateRedTeamAudit(base([finding({ finding_id: 'wrong-id' })])), /finding_id/);
+  assert.ok(plain.boardTasks.every(task => task.requiredVerification.secWatchRule));
+  const { runDefensiveAudit } = await import('./df-red-team.mjs');
+  for (const reason of ['refused', 'unavailable']) {
+    const calls = [];
+    const analyzed = await runDefensiveAudit(plan, { analyze: async (route, summary) => {
+      calls.push(route);
+      assert.ok(!JSON.stringify(summary).includes('PRIVATE_MARKER'));
+      return route === 'primary' ? { status: reason } : { status: 'ok', priority: 'review' };
+    } });
+    assert.deepEqual(calls, ['primary', 'openWeights', 'primary', 'openWeights']);
+    assert.deepEqual(analyzed.findings, plain.findings);
+    assert.deepEqual(analyzed.passes[1].analysis, { route: 'openWeights', status: 'ok', priority: 'review', primaryStatus: reason });
+  }
+  const routes = { primary: { baseURL: 'http://127.0.0.1:8001/v1', model: 'commercial-fixture' },
+    openWeights: { baseURL: 'http://127.0.0.1:8002/v1', model: 'open-fixture', openWeights: true } };
+  const calls = [];
+  const request = async (url, options) => {
+    const primary = url.startsWith(routes.primary.baseURL), model = primary ? routes.primary.model : routes.openWeights.model;
+    assert.equal(options.redirect, 'error');
+    calls.push(url);
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: model }] });
+    assert.ok(url.endsWith('/chat/completions'));
+    const payload = JSON.parse(options.body);
+    assert.equal(payload.model, model);
+    assert.equal(payload.tools, undefined);
+    assert.ok(!options.body.includes('PRIVATE_MARKER') && !options.body.includes(root));
+    return Response.json({ model, choices: [{ message: primary ? { refusal: 'refused' } : { content: '{"priority":"review"}' } }] });
+  };
+  const routed = await runDefensiveAudit(plan, { routes, request });
+  assert.equal(calls.length, 8);
+  assert.deepEqual(routed.passes[0].analysis, { status: 'ok', route: 'openWeights', model: 'open-fixture', priority: 'review', primaryStatus: 'refused' });
+  await assert.rejects(runDefensiveAudit(plan, { routes: { ...routes, openWeights: { ...routes.openWeights, baseURL: 'http://example.com/v1' } }, request }), /invalid openWeights/);
+  const unavailable = await runDefensiveAudit(plan, { routes, request: async () => Response.json({ data: [] }) });
+  assert.equal(unavailable.passes[0].analysis.status, 'unavailable');
+  assert.deepEqual(unavailable.findings, plain.findings);
+  await assert.rejects(runDefensiveAudit({ ...plan, target: { host: 'other' } }), /snapshot/);
+  assert.deepEqual(await contents(), before);
+});
 
 test('empty audit is valid, read-only, deterministic, and target identity is pinned', () => {
   const input = base([]);

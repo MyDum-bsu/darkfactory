@@ -8,14 +8,21 @@
 //   "gitCanon":[{"name":"CanonDelivery","path":"/repo","ref":"refs/heads/main","commit":"...","tree":"...","clean":true}],
 //   "sqlite":[{"path":"/var/lib/app.db","integrity":"ok"}]
 // }
+// Optional deepHost enrollment (Linux, current network namespace and user manager):
+//   sudoers: {file:"/etc/sudoers", directory:"/etc/sudoers.d", files:[{path,sha256}, ...]},
+//   timers: {user:["expected.timer"], system:[...]}, listeningBinaries:[absoluteExePath, ...],
+//   servicePaths:[absoluteFileOrBinDir, ...], agentUids:[uid, ...], agentGids:[gid, ...].
+// Enroll active service entrypoints (including interpreted scripts), or PATH directories
+// for their immediate executables. Supply all agent groups. This checks Unix mode bits,
+// not ACLs. The listener inventory includes loopback; missing visibility is not a pass.
 // Secret bytes are streamed only into the digest primitive. They are never
 // parsed, stored in the report, or printed. Dry-run suppresses backup writes, not failures.
 import { roundStatus } from './local/round-freshness.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, open, readdir, readFile, readlink } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
@@ -98,6 +105,27 @@ function validGitRef(ref) {
     !ref.includes('..') && !ref.endsWith('/') && !ref.endsWith('.') && !ref.includes('@{');
 }
 
+// Opt-in enrollment; v1 baselines without deepHost retain their original scope.
+function validateDeepHost(raw) {
+  if (!raw || typeof raw !== 'object') fail('deepHost must be an object');
+  const list = (values, field, valid) => {
+    const items = requiredArray(values, `deepHost.${field}`);
+    if (!items.every(valid) || new Set(items).size !== items.length) fail(`invalid or duplicate deepHost.${field}`);
+    return [...items].sort(compare);
+  };
+  const path = p => typeof p === 'string' && p.startsWith('/') && resolve(p) === p && !/[\x00-\x1f]/.test(p);
+  const timer = s => typeof s === 'string' && /^[\w:@.\\-]+\.timer$/.test(s);
+  const id = n => Number.isSafeInteger(n) && n >= 0 && n < 0xffffffff;
+  const { file, directory, files } = raw.sudoers ?? {};
+  if (!path(file) || !path(directory) || file === directory || dirname(file) === directory) fail('invalid deepHost.sudoers paths');
+  const pins = normalizePathRows(files, 'deepHost.sudoers.files');
+  if (!pins.some(p => p.path === file) || pins.some(p => !path(p.path) || (p.path !== file && dirname(p.path) !== directory) || !p.required)) fail('sudoers pins must cover main file and enroll only direct children');
+  return { sudoers: { file, directory, files: pins }, timers: {
+    user: list(raw.timers?.user, 'timers.user', timer), system: list(raw.timers?.system, 'timers.system', timer),
+  }, servicePaths: list(raw.servicePaths, 'servicePaths', path), agentUids: list(raw.agentUids, 'agentUids', id),
+    agentGids: list(raw.agentGids, 'agentGids', id), listeningBinaries: list(raw.listeningBinaries, 'listeningBinaries', path) };
+}
+
 export function validateBaseline(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('baseline must be an object');
   if (raw.schema !== 'df-sec-baseline.v1') fail('schema must be df-sec-baseline.v1');
@@ -154,7 +182,7 @@ export function validateBaseline(raw) {
     absolutePath(raw.dispatcher?.path, 'dispatcher.path');
     if (!Number.isSafeInteger(raw.dispatcher.maxAgeMs) || raw.dispatcher.maxAgeMs < 1) fail('dispatcher.maxAgeMs invalid');
   }
-  return { ...(raw.host === undefined ? {} : { host: raw.host }), ...(raw.dispatcher ? { dispatcher: raw.dispatcher } : {}), schema: raw.schema, network: { publicListeners }, ssh: { directories: sshDirectories, files: sshFiles }, secrets, gitCanon, sqlite };
+  return { ...(raw.deepHost !== undefined && { deepHost: validateDeepHost(raw.deepHost) }), ...(raw.host === undefined ? {} : { host: raw.host }), ...(raw.dispatcher ? { dispatcher: raw.dispatcher } : {}), schema: raw.schema, network: { publicListeners }, ssh: { directories: sshDirectories, files: sshFiles }, secrets, gitCanon, sqlite };
 }
 
 function parseIpv6(lower) {
@@ -231,7 +259,7 @@ function decodeProcAddress(hex, ipv6) {
   return canonicalAddress(groups.map(part => part.toString(16)).join(':'));
 }
 
-export function parseProcNet(contents) {
+function procSockets(contents) {
   const out = [];
   for (const [protocol, textContent] of Object.entries(contents)) {
     if (!protocols.has(protocol) || textContent == null) continue;
@@ -245,11 +273,15 @@ export function parseProcNet(contents) {
       if (protocol.startsWith('udp') && Number.parseInt(remotePortHex, 16) !== 0) continue;
       const port = Number.parseInt(portHex, 16);
       if (!Number.isSafeInteger(port) || port < 1 || port > 65535) continue;
-      out.push({ protocol, address: decodeProcAddress(addressHex, protocol.endsWith('6')), port });
+      out.push({ protocol, address: decodeProcAddress(addressHex, protocol.endsWith('6')), port, inode: cols[9] });
     }
   }
+  return out;
+}
+
+export function parseProcNet(contents) {
   const unique = new Map();
-  for (const row of out) unique.set(listenerKey(row), row);
+  for (const { inode, ...row } of procSockets(contents)) unique.set(listenerKey(row), row);
   return [...unique.values()].sort((a, b) => compare(listenerKey(a), listenerKey(b)));
 }
 
@@ -431,6 +463,135 @@ async function collectSqlite(baseline, options) {
   return rows.sort((a, b) => compare(a.path, b.path));
 }
 
+async function withDirectory(directory, inspect) {
+  const fd = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { return await inspect(`/proc/self/fd/${fd.fd}`); }
+  finally { await fd.close(); }
+}
+
+async function sudoObservation(path, source) {
+  let fd;
+  try {
+    fd = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = await fd.stat();
+    if (!stat.isFile()) return { path, present: true, unsafeType: true };
+    if (stat.size > 1024 * 1024) throw new Error('oversized_sudoers_file');
+    const bytes = await fd.readFile();
+    // The digest pins the entire policy, not just the presence of a NOPASSWD tag.
+    const nopasswd = bytes.toString('utf8').replace(/\\\r?\n/g, '').split('\n').some(line => /\bNOPASSWD\s*:/i.test(line.split(/(?<!\\)#(?!\d)/)[0]));
+    return { path, present: true, mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid, nopasswd,
+      sha256: createHash('sha256').update(bytes).digest('hex') };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { path, present: false };
+    if (error.code === 'ELOOP') return { path, present: true, unsafeType: true };
+    return { path, present: true, error: safeError(error) };
+  } finally { await fd?.close(); }
+}
+
+async function collectSudoers({ file, directory }) {
+  const rows = [await sudoObservation(file, file)];
+  try {
+    await withDirectory(directory, async source => {
+      for (const name of (await readdir(source)).sort(compare)) rows.push(await sudoObservation(join(directory, name), join(source, name)));
+    });
+  } catch (error) { rows.push({ path: directory, error: safeError(error) }); }
+  return rows;
+}
+
+async function listTimers(scope) {
+  const timers = new Set();
+  for (const cmd of ['list-unit-files', 'list-units']) {
+    const { stdout } = await execFileAsync('/usr/bin/systemctl', [`--${scope}`, '--no-pager', '--no-legend', '--plain', '--all', '--type=timer', cmd],
+      { timeout: 10000, env: { ...process.env, LC_ALL: 'C', SYSTEMD_COLORS: '0' } });
+    for (const line of stdout.trim().split('\n').filter(Boolean)) {
+      const name = line.trim().split(/\s+/)[0];
+      if (!name.endsWith('.timer')) throw new Error('unexpected_systemctl_output');
+      timers.add(name);
+    }
+  }
+  return [...timers].sort(compare);
+}
+
+async function serviceModes(paths) {
+  const rows = new Map();
+  const inspect = (path, stat) => {
+    rows.set(path, stat.isFile() ? { path, mode: stat.mode & 0o7777, uid: stat.uid, gid: stat.gid } : { path, error: 'unsafe_service_path' });
+  };
+  for (const path of paths) {
+    try {
+      const stat = await lstat(path);
+      if (!stat.isDirectory()) inspect(path, stat);
+      else await withDirectory(path, async source => {
+        for (const name of (await readdir(source)).sort(compare)) {
+          const child = await lstat(join(source, name));
+          if (!child.isDirectory() && (child.mode & 0o111)) inspect(join(path, name), child);
+        }
+      });
+    } catch (error) { rows.set(path, { path, error: safeError(error) }); }
+  }
+  return [...rows.values()].sort((a, b) => compare(a.path, b.path));
+}
+
+async function listeningOwners({ procRoot = '/proc', procNet }) {
+  const sockets = procSockets(procNet ?? await readProcNet(procRoot));
+  if (sockets.some(s => !/^[1-9]\d*$/.test(s.inode))) throw new Error('missing_listener_inode');
+  const inodes = new Set(sockets.map(s => s.inode)), seen = new Set(), binaries = new Set();
+  if (!inodes.size) return { paths: [], unattributed: 0 };
+  for (const pid of (await readdir(procRoot)).filter(p => /^\d+$/.test(p)).sort(compare)) {
+    const base = join(procRoot, pid);
+    try {
+      for (const fd of await readdir(join(base, 'fd'))) {
+        let link;
+        try { link = await readlink(join(base, 'fd', fd)); }
+        catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+        const inode = /^socket:\[(\d+)\]$/.exec(link)?.[1];
+        if (!inodes.has(inode)) continue;
+        binaries.add(await readlink(join(base, 'exe')));
+        seen.add(inode);
+      }
+    } catch (error) { if (!['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error.code)) throw error; }
+  }
+  return { paths: [...binaries].sort(compare), unattributed: inodes.size - seen.size };
+}
+
+async function collectDeepHost(cfg, options, collect) {
+  const [sudoers, user, system, services, owners] = await Promise.all([
+    collect('sudoers', () => collectSudoers(cfg.sudoers), []),
+    ...['user', 'system'].map(scope => collect(`timers.${scope}`, () => (options.listTimers ?? listTimers)(scope), null)),
+    collect('servicePaths', () => serviceModes(cfg.servicePaths), []),
+    collect('listeningBinaries', () => listeningOwners(options), null),
+  ]);
+  return { sudoers, timers: { user, system }, services, owners };
+}
+
+function compareDeepHost(cfg, state) {
+  if (!state) return [alert('collector_error', 'high', { name: 'deepHost', error: 'missing_snapshot' })];
+  const alerts = compareHashRows({ expectedRows: cfg.sudoers.files, observedRows: state.sudoers, domain: 'sudoers' });
+  const writable = row => (row.mode & 0o002) || ((row.mode & 0o020) && cfg.agentGids.includes(row.gid)) || ((row.mode & 0o200) && cfg.agentUids.includes(row.uid));
+  for (const row of state.sudoers) {
+    const pin = cfg.sudoers.files.find(p => p.path === row.path);
+    if (!pin) {
+      const type = row.error ? 'sudoers_check_failed' : row.unsafeType ? 'sudoers_unsafe_type' : 'sudoers_unexpected';
+      alerts.push(alert(type, 'high', { path: row.path, ...(row.error && { error: row.error }) }));
+    }
+    if (row.nopasswd && row.sha256 !== pin?.sha256) alerts.push(alert('sudoers_nopasswd_unexpected', 'high', { path: row.path }));
+    if (row.mode & 0o222) alerts.push(alert('sudoers_writable', 'high', { path: row.path }));
+  }
+  for (const scope of ['user', 'system']) {
+    const timers = state.timers[scope];
+    if (!timers) continue; // A failed probe already has a collector_error.
+    for (const name of timers) if (!cfg.timers[scope].includes(name)) alerts.push(alert('timer_unexpected', 'high', { scope, name }));
+    for (const name of cfg.timers[scope]) if (!timers.includes(name)) alerts.push(alert('timer_missing', 'medium', { scope, name }));
+  }
+  for (const row of state.services) {
+    if (row.error) alerts.push(alert('service_path_check_failed', 'high', { path: row.path, error: row.error }));
+    else if (writable(row)) alerts.push(alert('service_path_writable', 'high', { path: row.path }));
+  }
+  for (const path of state.owners?.paths ?? []) if (!cfg.listeningBinaries.includes(path)) alerts.push(alert('listening_binary_unexpected', 'high', { path }));
+  if (state.owners?.unattributed) alerts.push(alert('collector_error', 'high', { name: 'listeningBinaries', error: 'listener_owner_unattributed', count: state.owners.unattributed }));
+  return alerts;
+}
+
 export async function collectSecurityState(baseline, options = {}) {
   const checked = validateBaseline(baseline);
   const errors = [];
@@ -441,8 +602,10 @@ export async function collectSecurityState(baseline, options = {}) {
       return empty;
     }
   };
+  // Use the same socket table snapshot for listener identity and public port drift.
+  const net = options.procNet ?? await collect('network', () => readProcNet(options.procRoot), {});
   const [publicListeners, sshFiles, secrets, gitCanon, sqlite] = await Promise.all([
-    collect('network', () => collectPublicListeners(options), []),
+    collect('network', () => collectPublicListeners({ procNet: net }), []),
     collect('ssh', () => collectSshFiles(checked), []),
     collect('secrets', () => collectSecrets(checked), []),
     collect('gitCanon', () => collectGitCanon(checked, options), []),
@@ -467,7 +630,9 @@ export async function collectSecurityState(baseline, options = {}) {
     } catch (error) { status = error.code === 'ENOENT' ? 'missing' : 'invalid'; }
     dispatcher = { maxAgeMs, status, receipt: receipt ?? null };
   }
-  return { publicListeners, sshFiles, secrets, gitCanon, sqlite, errors, ...(dispatcher && { dispatcher }) };
+  const deepHost = checked.deepHost && await collectDeepHost(checked.deepHost, { ...options, procNet: net }, collect);
+  errors.sort((a, b) => compare(a.collector, b.collector));
+  return { publicListeners, sshFiles, secrets, gitCanon, sqlite, errors, ...(deepHost && { deepHost }), ...(dispatcher && { dispatcher }) };
 }
 
 function alert(type, severity, detail) {
@@ -576,6 +741,7 @@ export function compareSecurityState(baselineInput, observed) {
   }
   if (baseline.dispatcher && observed.dispatcher?.status !== 'fresh') alerts.push(alert('dispatcher_round_unhealthy', 'high', {
     path: baseline.dispatcher.path, status: observed.dispatcher?.status ?? 'missing' }));
+  if (baseline.deepHost) alerts.push(...compareDeepHost(baseline.deepHost, observed.deepHost));
   for (const error of observed.errors ?? []) alerts.push(alert('collector_error', 'high', { name: error.collector, error: error.error }));
   return alerts.sort(alertSort);
 }
