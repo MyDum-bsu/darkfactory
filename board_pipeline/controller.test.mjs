@@ -812,6 +812,31 @@ test('a fallback violating the triad is skipped, the route continues', async t =
   assert.equal(x.effects.spawn, 1);
 });
 
+test('repeated REVIEW_BLOCKED dispatches structured feedback to a fresh writer', async t => {
+  const x = await lab(t);
+  const replacements = [];
+  x.cfg.bb.freshRework = async packet => { replacements.push(packet); return { threadId: 'thr_fresh' }; };
+  await x.tick();
+  x.cfg.verify = async (_, submission) => ({ outcome: 'rework', reason: 'review_verdict:REVIEW_BLOCKED',
+    feedback: { findings: [{ file: submission.candidate_sha.slice(-1), actual: 'missing', expected: 'present' }] } });
+  for (const sha of [BAD1, BAD2]) { x.submit(sha); assert.equal((await x.tick()).phase, 'working'); }
+  assert.equal(replacements.length, 1);
+  assert.equal(x.effects.feedback.length, 1);
+  assert.equal(replacements[0].evidence.findings[0].file, BAD2.slice(-1));
+  assert.equal((await x.cfg.state.load()).threadId, 'thr_fresh');
+});
+
+test('runaway worker stop reasons reach the Board without crash resume', async t => {
+  for (const reason of ['worker_compaction_limit', 'worker_runaway_loop']) {
+    const x = await lab(t);
+    await x.tick();
+    x.cfg.submissions.read = async () => ({ state: 'exited', turnSeq: 1, exitCode: 78, reason });
+    const res = await x.tick();
+    assert.equal(res.reason, reason);
+    assert.equal(res.phase, 'hold');
+  }
+});
+
 test('three converging rework rounds complete without a round cap', async t => {
   const x = await lab(t);
   let arbitrations = 0;

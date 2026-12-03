@@ -189,6 +189,33 @@ setInterval(() => {
   }
 });
 
+test('runaway breaker counts completed compactions independently of text loops', () => {
+  const cwd = process.cwd();
+  for (const limit of [1, 2, 5]) {
+    const options = { loopMode: 'off', ...(limit === 5 ? {} : { maxCompactions: limit }) };
+    const parse = n => {
+      const events = streamEvents(cwd);
+      events.splice(2, 0, ...Array.from({ length: n }, (_, i) => ({ event: 'step_update', step_update: {
+        conversation_id, step_index: 20 + i, state: 'DONE', step_type: 'compaction' } })));
+      return agyStream.parseAgyStream(streamText(events), cwd, options);
+    };
+    assert.doesNotThrow(() => parse(limit - 1));
+    assert.throws(() => parse(limit), { reason: 'worker_compaction_limit' });
+  }
+});
+
+test('runaway breaker stops at the third consecutive identical tool failure', () => {
+  const cwd = process.cwd();
+  const parse = errors => {
+    const events = streamEvents(cwd, { reads: ['good', ...errors.map(() => 'bad')] });
+    errors.forEach((error, i) => { events[3 + i].step_update.tool_info.error = error; });
+    return agyStream.parseAgyStream(streamText(events), cwd, { snapshotTools: true, loopMode: 'off' });
+  };
+  assert.doesNotThrow(() => parse(['err', 'err', null]));
+  assert.doesNotThrow(() => parse(['err', 'err', 'different']));
+  assert.throws(() => parse(['err', 'err', 'err']), { reason: 'worker_runaway_loop' });
+});
+
 test('repeating one normalized snapshot read four times fails as a tool loop', () => {
   const cwd = process.cwd();
   const stream = streamText(streamEvents(cwd, { reads: Array(4).fill('diff.patch') }));

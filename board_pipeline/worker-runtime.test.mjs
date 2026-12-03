@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createHash as hash } from 'node:crypto';
 import test from 'node:test';
@@ -61,6 +62,27 @@ test('cooldown writes merge unrelated models, never shorten an active bound, and
   await assert.rejects(set(reserve, 200));
   assert.equal(await readFile(join(dir, 'other'), 'utf8'), stable);
   assert.deepEqual((await readdir(dir)).sort(), ['other', 'quota.json']);
+});
+
+test('L0 launch guards worker shell commands before any side effect on both transports', async t => {
+  const worktree = await mkdtemp(join(tmpdir(), 'l0-guard-'));
+  t.after(() => rm(worktree, { recursive: true, force: true }));
+  for (const kind of ['hc', 'subproc']) {
+    let launch;
+    const runtime = createWorkerRuntime({ kind, env: { PATH: process.env.PATH, BOARD_TOKEN: 'fixture' }, readFile: async () => 'spec',
+      exec: async (_, argv) => { launch = argv.slice(argv.indexOf('--') + 1); return { stdout: '{"address":"t1"}' }; },
+      spawn: (cmd, argv, options) => { launch = [cmd, ...argv]; launch.env = options.env; return childProcess(123); } });
+    await runtime.spawn({ ...SPAWN, worktree });
+    const prefix = launch.slice(0, launch.indexOf('devin'));
+    const run = command => spawnSync(prefix[0] ?? '/bin/bash', [...prefix.slice(1), ...(prefix.length ? ['/bin/bash'] : []), '-c', command],
+      { cwd: worktree, env: launch.env ?? { PATH: process.env.PATH, BOARD_TOKEN: 'fixture' }, encoding: 'utf8' });
+    for (const body of ['rm -rf valuable', ': http://169.254.169.254/', ': ../other/.env', ': ~/.ssh/id_ed25519']) {
+      const result = run(`echo reached; ${body}`);
+      assert.notEqual(result.status, 0, `${kind}: ${body}`);
+      assert.equal(result.stdout, '');
+    }
+    assert.equal(run('printf "ok%s" "$BOARD_TOKEN"').stdout, 'ok');
+  }
 });
 
 function hcMock(respond) {
