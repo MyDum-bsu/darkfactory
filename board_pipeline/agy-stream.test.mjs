@@ -39,6 +39,16 @@ function streamEvents(cwd, { reads = [], text = 'ok', response = 'done' } = {}) 
 
 const streamText = events => events.map(event => JSON.stringify(event)).join('\n');
 
+function streamRejection(stream, cwd, options) {
+  try {
+    agyStream.parseAgyStream(stream, cwd, options);
+  } catch (error) {
+    assert.ok(error instanceof Error, 'expected a structured stream error');
+    return error;
+  }
+  assert.fail('expected the stream to be rejected');
+}
+
 test('rejected lines preserve reason and expose schema only, including hostile keys and enum values', () => {
   const cwd = '/private/candidate';
   for (const secret of ['PRIVATE_KEY', '/private/candidate', 'prompt: π🚀', 'a'.repeat(1024)]) {
@@ -53,22 +63,20 @@ test('rejected lines preserve reason and expose schema only, including hostile k
       [JSON.stringify(extra), 'review_tool_use_forbidden', 'step_update'],
       [JSON.stringify({ event: secret, [secret]: secret }), 'review_tool_use_forbidden', 'unknown'],
     ]) {
-      assert.throws(() => agyStream.parseAgyStream(streamText([initEvent(cwd)]) + '\n' + line, cwd), e => {
-        assert.equal(e.reason, reason);
-        const d = e.diagnostic;
-        assert.ok(d, 'missing schema-only diagnostic');
-        assert.deepEqual(Object.keys(d).sort(), ['eventType', 'lineBytes', 'reason', 'stage', 'stepState', 'stepType', 'unexpectedKeys']);
-        assert.equal(d.reason, reason);
-        assert.equal(d.eventType, eventType);
-        assert.equal(d.lineBytes, Buffer.byteLength(line));
-        assert.equal(JSON.stringify(d).includes(secret), false);
-        if (line === JSON.stringify(extra)) {
-          assert.equal(d.stepType, 'agent_response');
-          assert.equal(d.stepState, 'ACTIVE');
-          assert.ok(d.unexpectedKeys.includes('response'));
-        }
-        return true;
-      });
+      const e = streamRejection(streamText([initEvent(cwd)]) + '\n' + line, cwd);
+      assert.equal(e.reason, reason);
+      const d = e.diagnostic;
+      assert.ok(d, 'missing schema-only diagnostic');
+      assert.deepEqual(Object.keys(d).sort(), ['eventType', 'lineBytes', 'reason', 'stage', 'stepState', 'stepType', 'unexpectedKeys']);
+      assert.equal(d.reason, reason);
+      assert.equal(d.eventType, eventType);
+      assert.equal(d.lineBytes, Buffer.byteLength(line));
+      assert.equal(JSON.stringify(d).includes(secret), false);
+      if (line === JSON.stringify(extra)) {
+        assert.equal(d.stepType, 'agent_response');
+        assert.equal(d.stepState, 'ACTIVE');
+        assert.ok(d.unexpectedKeys.includes('response'));
+      }
     }
   }
 });
@@ -77,12 +85,10 @@ test('tool rejection cannot smuggle private data through argument names on the E
   const cwd = process.cwd();
   for (const key of ['PRIVATE_API_KEY', '/private/candidate', 'private prompt π']) {
     const events = streamEvents(cwd, { reads: [{ name: 'read_file', parameters: { Path: 'diff.patch', [key]: key } }] });
-    assert.throws(() => agyStream.parseAgyStream(streamText(events), cwd, { snapshotTools: true }), e => {
-      assert.equal(e.reason, 'review_tool_use_forbidden');
-      assert.equal(JSON.stringify(e).includes(key), false);
-      assert.deepEqual(e.diagnostic.unexpectedKeys, ['unknown']);
-      return true;
-    });
+    const e = streamRejection(streamText(events), cwd, { snapshotTools: true });
+    assert.equal(e.reason, 'review_tool_use_forbidden');
+    assert.equal(JSON.stringify(e).includes(key), false);
+    assert.deepEqual(e.diagnostic.unexpectedKeys, ['unknown']);
   }
 });
 
