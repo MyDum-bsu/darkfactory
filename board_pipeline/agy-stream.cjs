@@ -131,7 +131,8 @@ const eventSchemas = new Map([['init', INIT_FIELDS], ['step_update', STEP_FIELDS
 const schemaNames = new Set(['event', ...eventSchemas.keys(), ...INIT_FIELDS, ...STEP_FIELDS, ...RESULT_FIELDS]);
 const enumName = (value, names) => value == null ? null : names.has(value) ? value : 'unknown';
 
-function describeLine(reason, event, line) {
+const schemaKey = key => schemaNames.has(key) ? key : 'unknown';
+function describeLine(reason, event, line, rejectedKeys = []) {
   const eventType = enumName(event?.event, eventSchemas);
   const step = eventType === 'step_update' ? event.step_update : null;
   const envelope = new Set(['event', 'conversation_id', eventType]);
@@ -140,11 +141,32 @@ function describeLine(reason, event, line) {
   const fields = eventSchemas.get(eventType);
   const inner = fields ? extra(event[eventType], fields) : [];
   // Even a single syntactically valid identifier can be an API key or a name.
-  const unexpectedKeys = [...new Set([...outer, ...inner].map(k => schemaNames.has(k) ? k : 'unknown'))].sort();
+  if (step && step.step_type !== 'tool') {
+    for (const k of ['tool_name', 'tool_info']) if (Object.hasOwn(step, k)) inner.push(k);
+  }
+  const unexpectedKeys = [...new Set([...outer, ...inner, ...rejectedKeys].map(schemaKey))].sort();
   return { reason, stage: event === undefined ? 'parse' : outer.length || !fields ? 'envelope' : eventType,
     eventType, stepType: enumName(step?.step_type, new Set([...SAFE_STEPS, 'tool', 'error_message'])),
     stepState: enumName(step?.state, new Set(['ACTIVE', 'DONE', 'FAILED', 'CANCELLED', 'PENDING'])),
     unexpectedKeys, lineBytes: Buffer.byteLength(line) };
+}
+
+function guardedLine(accept) {
+  return line => {
+    let event;
+    try {
+      try { event = JSON.parse(line); } catch { throw error('agy_stream_corrupt'); }
+      accept(event);
+    } catch (cause) {
+      if (['agy_stream_corrupt', 'review_tool_use_forbidden', 'agy_init_unattested'].includes(cause.reason)) {
+        // Nested snapshot validation errors also carry rejected argument names.
+        if (Array.isArray(cause.keys)) cause.keys = [...new Set(cause.keys.map(schemaKey))].sort();
+        cause.diagnostic = describeLine(cause.reason, event, line, cause.keys);
+        streamDiagnostics.set(cause, cause.diagnostic);
+      }
+      throw cause;
+    }
+  };
 }
 
 function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, effort } = {}) {
@@ -161,7 +183,8 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
   let usage = null;
   let prompts = 0;
   let answered = false;
-  function accept(event) {
+  return {
+    push: guardedLine(event => {
       if (result) throw error('agy_stream_extra_result');
       if (event === null || typeof event !== 'object' || Array.isArray(event) ||
           Object.keys(event).some(key => !['event', 'conversation_id', event.event].includes(key))) {
@@ -217,21 +240,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
         default:
           throw error('review_tool_use_forbidden');
       }
-  }
-  return {
-    push(line) {
-      let event;
-      try {
-        try { event = JSON.parse(line); } catch { throw error('agy_stream_corrupt'); }
-        accept(event);
-      } catch (cause) {
-        if (['agy_stream_corrupt', 'review_tool_use_forbidden', 'agy_init_unattested'].includes(cause.reason)) {
-          cause.diagnostic = describeLine(cause.reason, event, line);
-          streamDiagnostics.set(cause, cause.diagnostic);
-        }
-        throw cause;
-      }
-    },
+    }),
     finish() {
       if (!result) throw error('agy_incomplete_turn');
       return { text: result, ...reader.finish(), actual: pin,

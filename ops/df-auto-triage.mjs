@@ -125,8 +125,8 @@ function route({ incidents, boardTasks, nowMs }, state) {
     if (task.state !== 'blocked' || !epochId(epoch)) continue;
     const { code, category, attempt, gate, conflict } = holdEvidence(id, task, scoped.get(`${id}:${epoch}`) ?? []);
     const block = attemptId(attempt) ? digest(id, attempt) : null;
-    let history = state.tracked[id];
-    if (history && block && !history.includes(block) && history.length < 3) history.push(block);
+    const history = block ? (state.tracked[id] ??= []) : state.tracked[id];
+    if (block && history.length < 3 && !history.includes(block)) history.push(block);
     if (gate || history?.length >= 3) {
       enqueue({ type: 'escalate_owner', channel: '#Needs-You', task_id: id, epoch,
         reason: gate ?? 'repeated_blocked_attempts', fingerprint: gate ? digest('owner', id, epoch) : digest('repeated', id) });
@@ -141,9 +141,7 @@ function route({ incidents, boardTasks, nowMs }, state) {
       if (prior.length >= 2 || prior.some(a => a.notBeforeMs > nowMs)) continue;
       enqueue({ type: 'auto_unblock', task_id: id, epoch, category, fingerprint: digest('unblock', id, epoch, block),
         notBeforeMs: nowMs + 60_000 * 2 ** prior.length });
-    } else continue;
-    history ??= state.tracked[id] = [];
-    if (block && !history.includes(block)) history.push(block);
+    }
   }
   for (const [fingerprint, bundle] of bugs) enqueue({ type: 'file_friction', channel: bundle.channel, fingerprint, bundle });
   actions.sort((a, b) => cmp(a.fingerprint, b.fingerprint));
