@@ -29,7 +29,8 @@ import { operatorReviewSetup } from './review-setup.mjs';
 import { MAX_QUESTION_TTL_MS, readSignedAnswer, signedAnswerVerifier } from './question-gate.mjs';
 import { tamperGate } from './tamper-gate.mjs';
 import { boardActivation, createPilotSwitch, guardedEffect } from './pilot-gate.mjs';
-import { DEFAULT_INTERVAL_MS, RotatingJournal, runDaemon, scopeLockedBoard, TERMINAL_PHASES } from './daemon.mjs';
+import { DEFAULT_INTERVAL_MS, RotatingJournal, runDaemon, TERMINAL_PHASES } from './daemon.mjs';
+import { scopeLockedBoard } from './scope-lock.mjs';
 import { localIntegrationQueue, verifiedCompletionBoard } from './merge-queue.mjs';
 import { createEventBus, DEFAULT_SOCKET_PATH } from './event-bus.mjs';
 import { localReleasePort } from './local-release.mjs';
@@ -65,6 +66,38 @@ export { adaptiveLocalPlanCore, ancestorOrNull, baseWorkerFromPolicy, candidateP
   recordPostReviewMemory, resetQueueWorktree, shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
 
 const exec = promisify(execFile);
+
+export function scopeWorkerStoppedEvidence({ workerRuntimeKind, portableRuntime, scopeNamespace, root, route }) {
+  return async (row, confirmTerminal) => {
+    if (workerRuntimeKind !== 'hc' || typeof portableRuntime?.stoppedEvidence !== 'function') return false;
+    if (typeof row?.slot !== 'string' || !isAbsolute(row.slot)) return false;
+    const legacy = row.runtimeKind === undefined && row.attemptId === undefined && row.namespace === undefined;
+    if (!legacy && (row.runtimeKind !== 'hc' || row.namespace !== scopeNamespace)) return false;
+    let wal;
+    try { wal = await readJson(join(row.slot, 'attempt.json')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (legacy && (row.slot !== root || wal?.binding !== createHash('sha256').update(JSON.stringify(route)).digest('hex'))) return false;
+    const taskId = row.taskId, attemptId = legacy ? wal?.attemptId : row.attemptId;
+    if (typeof attemptId !== 'string') return false;
+    const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+    if (!legacy && row.runtimeId !== runtimeId) return false;
+    const matching = wal?.attemptId === attemptId && wal.taskId === taskId;
+    if (matching && ['claiming', 'launching', 'resuming', 'reclaiming'].includes(wal.phase)) return false;
+    const stopped = async allowMissing =>
+      await portableRuntime.stoppedEvidence({ runtimeId, taskId, attemptId, allowMissing }) === true;
+    const quarantined = matching && wal.phase === 'uncertain';
+    if (wal !== undefined && !quarantined) {
+      const receipt = matching && wal.threadId === runtimeId &&
+        ['working', 'cooldown_wait', 'checking', 'hold', 'done', 'lease_lost'].includes(wal.phase);
+      if (await stopped(receipt)) return true;
+    }
+    // An archived WAL (possibly replaced by the next claim) or quarantined
+    // launch has no receipt. Neither Board nor a missing WAL alone proves exit.
+    const archived = wal == null || (typeof wal.attemptId === 'string' && wal.attemptId !== attemptId);
+    if (legacy || !(archived || (quarantined && (wal.threadId == null || wal.threadId === runtimeId)))) return false;
+    return await confirmTerminal() === true && await stopped(true);
+  };
+}
 
 // Independent worker-liveness evidence from the writable checkout itself.
 // The digest contains git HEAD/status and stable metadata of dirty paths only;
@@ -747,25 +780,7 @@ async function execute() {
     // proof. It never uses the current controller's liveThreadId and never kills
     // the writer whose stale row is being considered.
     lookup: async taskId => nativeReader.lookup(taskId),
-    workerStoppedEvidence: async row => {
-      if (workerRuntimeKind !== 'hc' || !portableRuntime || typeof portableRuntime.stoppedEvidence !== 'function') return false;
-      if (typeof row?.slot !== 'string' || !isAbsolute(row.slot)) return false;
-      const wal = await readJson(join(row.slot, 'attempt.json'));
-      const legacy = row.runtimeKind === undefined && row.attemptId === undefined && row.namespace === undefined;
-      if (legacy && (row.slot !== root || wal?.binding !== createHash('sha256').update(JSON.stringify(route)).digest('hex'))) return false;
-      if (!legacy && (row.runtimeKind !== 'hc' || row.namespace !== scopeNamespace)) return false;
-      const taskId = row.taskId, attemptId = legacy ? wal?.attemptId : row.attemptId;
-      if (typeof attemptId !== 'string') return false;
-      const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
-      if (!legacy && row.runtimeId !== runtimeId) return false;
-      if (wal?.taskId === taskId && wal.attemptId === attemptId &&
-          ['claiming', 'launching', 'resuming', 'reclaiming', 'uncertain'].includes(wal.phase)) return false;
-      // Absence is proof only after a matching launch receipt, never while a
-      // launch could still be on the wire. An unrelated WAL proves nothing.
-      const sameWriter = wal?.taskId === taskId && wal.attemptId === attemptId && wal.threadId === runtimeId &&
-        ['working', 'cooldown_wait', 'checking', 'hold', 'done', 'lease_lost'].includes(wal.phase);
-      return await portableRuntime.stoppedEvidence({ runtimeId, taskId, attemptId, allowMissing: sameWriter }) === true;
-    },
+    workerStoppedEvidence: scopeWorkerStoppedEvidence({ workerRuntimeKind, portableRuntime, scopeNamespace, root, route }),
     onExpire: async row => eventBus?.emit({ kind: 'scope_lock_expired', role: 'daemon',
       detail: { taskId: row.taskId, repoId: row.repoId } }),
     reservationMetadata: async task => {
