@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
+import { validateDerivedPaths } from './scope-fence.mjs';
 import { inside } from './fs-safe.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { assertPolicyModelMatrix } from './model-registry.mjs';
@@ -36,9 +37,15 @@ const ruleFields = entry => {
   return rules;
 };
 
+function validatePolicyPaths(policy) {
+  validateDerivedPaths(policy.derivedPaths);
+  for (const profile of Object.values(policy.profiles ?? {})) validateDerivedPaths(profile?.derivedPaths);
+}
+
 /** Card identity, not the controller's byte-exact WAL/input integrity pin. */
 export function canonicalPolicyDigest({ policy, brief, reviewPrompt, reviewGate, routes, skills = [], reviewSetup }) {
   if (!record(policy) || (!record(routes) && !Array.isArray(routes))) fail('policy_inputs_invalid');
+  validatePolicyPaths(policy);
   const normalizeEntries = entries => Array.isArray(entries) ? entries.map(ruleFields)
     : record(entries) ? Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, ruleFields(v)])) : entries;
   const reviewRoutes = Array.isArray(routes) ? normalizeEntries(routes)
@@ -134,6 +141,7 @@ export async function validatePolicyContract(policy, {
       (cli.provider !== policy.bb.provider || cli.model !== policy.bb.model)) fail('cli_spec_mismatch_policy_bb');
   assertPolicyModelMatrix({ policy, cli: cli.provider === undefined ? undefined : cli, registry });
   const runtime = resolveWorkerRuntimeKind({ cliRuntime: cli.runtime, policy, env });
+  validatePolicyPaths(policy);
   for (const p of Object.values(policy.profiles ?? {})) {
     if (!record(p) || (p.checks !== undefined && !Array.isArray(p.checks))) fail('profile_required');
     for (const source of [p, ...recipes(p)]) resolveL1Profile({ l1Profile: source?.l1Profile });
@@ -381,7 +389,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
     }
   }
   if (Object.hasOwn(cfg, 'version') && cfg.version !== 1) invalid('version');
-  const project = fields(cfg.project, 'project', ['id', 'repoId', 'branch']);
+  const project = fields(cfg.project, 'project', ['id', 'repoId', 'branch'], ['derivedPaths']);
   if (!/^proj_[a-z0-9]+$/.test(string(project.id, 'project.id'))) invalid('project.id');
   const topology = fields(cfg.topology, 'topology', ['worktree', 'base', 'handoffDir']);
   if (topology.base !== 'HEAD' && (typeof topology.base !== 'string' || !/^[0-9a-f]{40}$/.test(topology.base))) invalid('topology.base');
@@ -404,7 +412,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   }
   function role(name) { return models.get(roles[name]) ?? invalid(`roles.${name}`); }
   const gates = fields(cfg.gates, 'gates', ['profile', 'checks', 'brief', 'reviewPrompt', 'reviewGate'],
-    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel']);
+    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel', 'derivedPaths']);
   if (!identifier(gates.profile) || !Array.isArray(gates.checks) || !gates.checks.length) invalid('gates.profile');
   resolveL1Profile({ l1Profile: gates.l1Profile });
   const compiledPolicy = {
@@ -421,6 +429,11 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
       ...(gates.visual === undefined ? {} : { visual: recipe(gates.visual, gates.l1Profile) }),
       ...(gates.l1Profile === undefined ? {} : { l1Profile: gates.l1Profile }) } },
   };
+  if (Object.hasOwn(project, 'derivedPaths')) {
+    compiledPolicy.derivedPaths = validateDerivedPaths(project.derivedPaths);
+    consumedBy.project.push('derivedPaths');
+  }
+  if (Object.hasOwn(gates, 'derivedPaths')) compiledPolicy.profiles[gates.profile].derivedPaths = validateDerivedPaths(gates.derivedPaths);
   if (Object.hasOwn(gates, 'reviewPanel')) {
     const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size']);
     try { compiledPolicy.profiles[gates.profile].reviewPanel = reviewPanelPolicy(panel); }

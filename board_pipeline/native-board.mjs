@@ -360,6 +360,16 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
     postTrace: (taskId, schema, data, evidence) => pass(taskId, data?.epoch).post(schema, data, evidence),
     assign: (taskId, epoch, assignee) => pass(taskId, epoch).assign(epoch, assignee),
     questionState,
+    async recordScopeExpansion(taskId, epoch, original, receipt) {
+      requireRole(role, 'complete');
+      await verifyHeld(taskId, epoch);
+      await allowEffect(taskId, 'claimed', epoch);
+      if ((await labels(taskId)).allowed_paths !== original) throw new Error('allowed_paths_drift');
+      // Projection only: future claims never read this label as authority.
+      const key = 'factory.scope_expansion';
+      if ((await labels(taskId))[key] !== receipt) await handle.label(taskId, { set: { [key]: receipt } });
+      if ((await labels(taskId))[key] !== receipt) throw new Error('scope_receipt_unconfirmed');
+    },
     async unblockQuestion(question, blockText) {
       requireRole(role, 'complete');
       if (await questionState(question, blockText) !== 'blocked') throw new Error('Question hold changed');

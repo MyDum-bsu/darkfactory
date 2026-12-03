@@ -631,7 +631,7 @@ function compactEvidence(evidence, run) {
 
 // Один общий механизм Git-снимка, проверок и ревью для ручного v1 и для приёмки по аренде.
 // Возвращает verified | rework (исправимый дефект) | hold (среда/неизвестный эффект).
-async function runVerification({ binding, profile, ports, intent, step, beforeReview, onInspect, onSnapshot, subjectDigest, journal, basePinned = true }) {
+async function runVerification({ binding, profile, ports, intent, step, beforeReview, onInspect, onSnapshot, subjectDigest, journal, basePinned = true, scopeReceipt }) {
   await intent('inspect');
   let ins;
   try {
@@ -689,7 +689,8 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     return {
       status: 'rework',
       reason: 'local_checks_failed',
-      feedback: { reason: 'local_checks_failed', evidence: loc.evidence, exit: loc.exit },
+      feedback: { reason: 'local_checks_failed', evidence: loc.evidence, exit: loc.exit,
+        ...(ports.scopeCandidates ? { scopeCandidates: await ports.scopeCandidates(binding, loc) } : {}) },
       loc,
     };
   }
@@ -789,7 +790,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     visual = vis;
   }
 
-  if (fieldPolicy.fastTrack) {
+  if (fieldPolicy.fastTrack && !scopeReceipt) {
     const actual = { provider: 'policy', model: 'greenfield-fast-track', reasoningLevel: null };
     const review = { verdict: REVIEW_OK, status: 'PASS', summary: 'greenfield-fast-track', findings: [],
       checked_invariants: ['greenfield_fast_track', 'secrets_only_tamper'], checkpoint: baseProfileDigest ?? '00000000',
@@ -807,7 +808,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   const reReviewRequired = (binding.review_round ?? 1) > 1 ||
     (Array.isArray(binding.prior_findings) && binding.prior_findings.length > 0);
   let autoApprove = null;
-  if (typeof binding.category === 'string' && binding.category && !reReviewRequired) {
+  if (!scopeReceipt && typeof binding.category === 'string' && binding.category && !reReviewRequired) {
     // Правила auto-approve — операторские, не кандидатские: политика читается
     // из байтов закреплённого base_sha. Кандидат может менять
     // .darkfactory/approval-policy.yaml в своём дереве — это не влияет на
@@ -1182,7 +1183,7 @@ export async function accept({ handoff, policy, journal, ports }) {
 // recoverySeq — монотонный счётчик восстановления из доверенного состояния
 // контроллера (Spot preemption, F-02): 0 — первичный запуск, > 0 — повтор
 // прерванной проверки того же кандидата под свежим ключом журнала.
-export async function acceptHeld({ attempt, submission, policy, journal, ports, recoverySeq = 0, warningNotes = [] }) {
+export async function acceptHeld({ attempt, submission, policy, journal, ports, recoverySeq = 0, warningNotes = [], scopeReceipt }) {
   const journalStat = await stat(journal).catch(() => null);
   if (!journalStat || !journalStat.isDirectory()) {
     throw new Denied('journal_not_directory');
@@ -1490,6 +1491,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         // строгий конверт (P1-5).
         ...(validatedNotes !== undefined ? { notes: validatedNotes } : {}),
         ...(warningNotes.length ? { warning_notes: warningNotes } : {}),
+        ...(scopeReceipt ? { scope_fence: scopeReceipt } : {}),
         ...((attempt.fallback_reason !== undefined || attempt.attempted_workers !== undefined)
           ? { worker_trail: { fallback_reason: attempt.fallback_reason ?? null,
               attempted_workers: attempt.attempted_workers ?? [] } }
@@ -1685,7 +1687,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     },
     onSnapshot: finalizeSubject,
     subjectDigest: () => digest,
-    journal });
+    scopeReceipt, journal });
   if (verdict.status === 'lost') return settle('denied', { reason: verdict.reason });
   if (verdict.status === 'verified') await project('L2_PASS');
   if (verdict.status === 'rework' && verdict.review?.verdict === REVIEW_BLOCKED) await project('L2_REWORK');

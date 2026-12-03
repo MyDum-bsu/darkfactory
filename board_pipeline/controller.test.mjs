@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -7,6 +8,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { advance, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
+import { answerBytes, signedAnswerVerifier } from './question-gate.mjs';
+import { scopeLockedBoard } from './daemon.mjs';
+import { l1ScopeCandidates } from './run-isolated.mjs';
 import { nativeBoardPort } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
 import { memoryBoardSdk } from './board-test-fixture.mjs';
@@ -225,6 +229,119 @@ async function queueLab(t, { finish = 'verified', owner = 'board:client', labels
       wireTaskId = id; turnSeq++; },
     tick: () => advance(cfg), reset: () => { stored = undefined; } };
 }
+
+for (const [path, automatic, ruling] of [['docs/MVP_EVAL_REPORT.md', true], ['docs/config/settings.md', false],
+  ['snapshots/migrations/version.json', false], ['docs/not-cited.md', false], ['docs/denied.md', false, 'deny'],
+  ['docs/advisory.md', false, 'shadow']]) {
+  test(`scope expansion: first L1 failure, classified approval and durable scope (${path})`, async t => {
+    const x = await queueLab(t, { labels: { ...CONTRACT, allowed_paths: 'data/' } });
+    const cited = path === 'docs/not-cited.md' ? 'docs/other.md' : path;
+    const sha = 'b'.repeat(40);
+    x.cfg.verify = async () => ({ outcome: 'rework', reason: 'local_checks_failed', feedback: { scopeCandidates: [cited] } });
+    const principal = 'board:client';
+    x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot', isolatedQuestionOwner: true });
+    x.cfg.questionGate = { principal, ttlMs: 10000, now: () => 1000, capture: async () => sha };
+    let judged = 0;
+    x.cfg.scopeJudge = async ({ prompt }) => { judged++; return { outcome: 'RESOLVED', mode: ruling === 'shadow' ? 'shadow' : 'live',
+      citation: { verbatim_quote: ruling === 'deny' ? 'Decline' : prompt, source_id: 'verified-test-decision' } }; };
+    const journal = [];
+    x.cfg.auditScopeGrant = async receipt => journal.push(structuredClone(receipt));
+    const initial = await x.tick();
+    x.submit('b');
+    await x.tick();
+    assert.match(x.effects.feedback[0].evidence.directive, /scope_expansion_request/);
+    const read = x.cfg.submissions.read;
+    x.cfg.submissions.read = async (...args) => { const packet = await read(...args);
+      packet.submission.scope_expansion_request = { paths: [path], reason: 'Required output', evidence: `L1 cites ${path}` };
+      return packet; };
+    x.submit('b');
+    const after = await x.tick();
+    const wal = await x.cfg.state.load();
+    assert.equal(judged, automatic || ruling ? 1 : 0);
+    if (!automatic) {
+      assert.equal(after.phase, 'awaiting_answer');
+      assert.equal((await x.card(0)).blocked.kind, 'needs_input');
+      const [action] = wal.question.options;
+      assert.equal(action, `Approve +${path} & resume`);
+      assert.equal(wal.scopeAdditions, undefined);
+      if (path === 'docs/config/settings.md') {
+        const keys = generateKeyPairSync('ed25519');
+        const reply = { decision: action, answer: '' };
+        reply.signature = sign(null, answerBytes(wal.question, reply), keys.privateKey).toString('base64url');
+        Object.assign(x.cfg.questionGate, { canResume: async () => true, read: async () => reply,
+          verify: signedAnswerVerifier({ principal, publicKey: keys.publicKey.export({ type: 'spki', format: 'pem' }) }) });
+        assert.equal((await x.tick()).phase, 'resume_pending');
+        assert.equal((await x.tick()).phase, 'expanding_scope');
+        assert.equal((await x.tick()).phase, 'working');
+        assert.deepEqual((await x.cfg.state.load()).scopeAdditions, [path]);
+        assert.equal(x.effects.spawn, 1);
+      }
+      return;
+    }
+    assert.equal(after.phase, 'working');
+    assert.equal(after.epoch, initial.epoch);
+    assert.deepEqual(wal.scopeAdditions, [path]);
+    assert.deepEqual(journal.map(({ sha, epoch, paths }) => ({ sha, epoch, paths })), [{ sha, epoch: initial.epoch, paths: [path] }]);
+    assert.equal((await x.cfg.board.labels(x.headId())).allowed_paths, 'data/');
+    assert.match((await x.cfg.board.labels(x.headId()))['factory.scope_expansion'], /docs\/MVP_EVAL_REPORT.md/);
+    x.cfg.submissions.read = read;
+    x.cfg.verify = async attempt => { assert.deepEqual(attempt.scopeAdditions, [path]); return { outcome: 'hold', reason: 'test_stop' }; };
+    x.submit('c'); await x.tick();
+    assert.equal((await x.cfg.state.load()).reason, 'test_stop');
+  });
+}
+
+test('an approval without a confirmed audit receipt cannot extend the WAL fence or notify the worker', async t => {
+  const x = await queueLab(t, { labels: { ...CONTRACT, allowed_paths: 'src/' } });
+  await x.tick();
+  const wal = await x.cfg.state.load();
+  await x.cfg.state.save({ ...wal, phase: 'expanding_scope', turnSeq: 1, scopeGrant: {
+    sha: 'b'.repeat(40), request: { paths: ['docs/a.md'], reason: 'update', evidence: 'failed assertion' },
+    approval: { citation: { source_id: 'test-decision' } } } });
+  x.cfg.auditScopeGrant = async () => { throw new Error('journal unavailable'); };
+  assert.equal((await x.tick()).reason, 'scope_receipt_unconfirmed');
+  assert.equal((await x.cfg.state.load()).scopeAdditions, undefined);
+  assert.equal((await x.cfg.board.labels(x.headId()))['factory.scope_expansion'], undefined);
+  assert.deepEqual(x.effects.feedback, []);
+});
+
+test('derived and approved scope reservations survive a controller restart without overlapping another slot', async t => {
+  const registry = await mkdtemp(join(tmpdir(), 'scope-grant-lock-'));
+  t.after(() => rm(registry, { recursive: true, force: true }));
+  const slot = (id, derivedPaths = []) => scopeLockedBoard({}, { registry, slot: id, repoId: 'repo', derivedPaths });
+  const original = { taskId: '1', contract: { allowed_paths: 'src/' } };
+  const other = allowed_paths => ({ taskId: '2', contract: { allowed_paths } });
+  await slot('a', ['docs/report.md']).resume(original);
+  await assert.rejects(slot('b').resume(other('docs/')), /scope_claim_conflict/);
+  await slot('b').resume(other('snapshots/x'));
+  const grant = { ...original, scopeAdditions: ['snapshots/x'] };
+  await assert.rejects(slot('a', ['docs/report.md']).resume(grant), /scope_claim_conflict/);
+  await slot('b').release({ taskId: '2' });
+  await slot('a', ['docs/report.md']).resume(grant);
+  await slot('a', ['docs/report.md']).resume(original);
+  await assert.rejects(slot('b').resume(other('snapshots/x')), /scope_claim_conflict/);
+});
+
+test('catch-22 detector reads only failed SHA-bound evidence and exact committed regular artifacts', async t => {
+  const tree = await mkdtemp(join(tmpdir(), 'scope-detect-'));
+  t.after(() => rm(tree, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: tree, encoding: 'utf8' });
+  git('init', '-q');
+  await mkdir(join(tree, 'docs'));
+  for (const path of ['report.md', 'allowed.md', 'derived.md']) await writeFile(join(tree, 'docs', path), 'committed');
+  await symlink('report.md', join(tree, 'docs/link.md'));
+  git('add', '.'); git('-c', 'user.email=test@example.org', '-c', 'user.name=Test', 'commit', '-qm', 'fixtures');
+  const binding = { task_id: '12', candidate_sha: git('rev-parse', 'HEAD').trim() };
+  const file = `checks-12-${binding.candidate_sha}-test.log`;
+  const log = 'setting up docs/report.md\n\x1b[31mAssertionError: expected docs/report.md vs docs/missing.md, docs/link.md, docs/derived.md, docs/allowed.md\x1b[0m';
+  await writeFile(join(tree, file), log);
+  const evidence = { file, sha256: createHash('sha256').update(log).digest('hex'), exit: 1 };
+  const check = () => l1ScopeCandidates({ binding, loc: { evidence: [evidence] }, git, root: tree,
+    allowedPaths: ['docs/allowed.md'], derivedPaths: ['docs/derived.md'] });
+  assert.deepEqual(await check(), ['docs/report.md']);
+  evidence.exit = 0; assert.deepEqual(await check(), []);
+  evidence.exit = 1; await writeFile(join(tree, file), log + 'more'); assert.deepEqual(await check(), []);
+});
 
 const CONTRACT = { spec_digest: 'a'.repeat(64), policy_digest: 'b'.repeat(64), repo_id: 'fixture-repo',
   profile_id: 'pilot' };

@@ -6,12 +6,12 @@ import { advanceRelease, RELEASE_PHASES } from './release-flow.mjs';
 import { roundGate, roundSignature, effectiveL2ReworkLimit, l2ReworkLimitExceeded } from './worker-selector.mjs';
 import { partitionFindingsBySeverity, verbatimOwnerRequestBlock } from './review-policy.mjs';
 import { splitVerdict } from './review-runner.mjs';
-import { judgeOwnerQuestion } from './owner-twin.mjs';
+import { judgeOwnerQuestion, scopeExpansionApproval } from './owner-twin.mjs';
 import { loadSdk } from './sdk.mjs';
 import { isWorkerThreadId } from './worker-runtime.mjs';
 import { PilotDenied } from './pilot-gate.mjs';
 import { isTransientBoardError } from './native-board.mjs';
-import { validateSubmissionNotes } from './scope-fence.mjs';
+import { checkScopeFence, safeScopeExpansion, scopeExpansionAction, validateScopeExpansionRequest, validateSubmissionNotes } from './scope-fence.mjs';
 import { readWorkerCheckpoint } from './checkpoint.mjs';
 import { classifyTransientFailure, MAX_COOLDOWN_MS, MAX_TRANSIENT_RECOVERIES } from './transient-recovery.mjs';
 
@@ -202,6 +202,8 @@ function attemptOf(record, route) {
     }
     if (typeof record.contract.specText === 'string') attempt.specText = record.contract.specText;
   }
+  if (record.cardAllowedPaths !== undefined) attempt.allowed_paths = record.cardAllowedPaths;
+  if (record.scopeAdditions?.length) attempt.scopeAdditions = record.scopeAdditions;
   return attempt;
 }
 
@@ -275,6 +277,7 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
+  scopeJudge, auditScopeGrant,
   checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs, workerIdleTimeoutMs = 20 * 60_000,
   workerMaxRoundWallMs = workingTimeoutMs === undefined ? 180 * 60_000 : workingTimeoutMs,
   readWorktreeProgress, now = Date.now }) {
@@ -533,6 +536,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       let contract;
       if (route.taskId) {
         claim = await board.claim(route.taskId, { token: record.token });
+        const original = (await board.labels?.(route.taskId))?.allowed_paths;
+        if (original !== undefined) await save({ cardAllowedPaths: original });
       } else {
         const picked = await board.claimReady(queueFilter(route), { token: record.token });
         if (!picked) {
@@ -670,6 +675,40 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (TERMINAL.has(record.phase) && !recheck) return visible();
   const deliverSplit = () => advanceSplit({ route, record, handle: splitBoard, leaseAlive, save, visible });
   if (record.phase === 'splitting') return deliverSplit();
+  // This phase is replayable: reservation, Board projection and journal entry
+  // are keyed to the same grant. Do not tell the writer before all are durable.
+  const applyScopeGrant = async () => {
+    if (!await leaseAlive()) return lostLease();
+    const attempt = attemptOf(record, route);
+    const { request, sha, approval } = record.scopeGrant;
+    const paths = [...new Set([...(record.scopeAdditions ?? []), ...request.paths])];
+    if (approval.question_id && (!questionGate || record.question?.question_id !== approval.question_id ||
+        !await questionGate.canResume({ stage: 'claimed', question: record.question, threadId: record.threadId, contract: record.contract }))) {
+      await save({ phase: 'uncertain', reason: 'question_resume_checkpoint_drift' });
+      return visible();
+    }
+    const receipt = { task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch,
+      sha, paths, request, approval };
+    try {
+      await auditScopeGrant(receipt);
+      await board.recordScopeExpansion(attempt.task_id, attempt.epoch, attempt.allowed_paths,
+        JSON.stringify({ epoch: attempt.epoch, paths }));
+    } catch (err) {
+      if (err.code === 'claim_conflict' || isTransientBoardError(err)) return visible();
+      await save({ phase: 'uncertain', reason: 'scope_receipt_unconfirmed' });
+      return visible();
+    }
+    if (!await leaseAlive()) return lostLease();
+    const feedbackId = `${record.attemptId}:scope:${record.turnSeq}`;
+    await save({ phase: 'returning', scopeAdditions: paths, feedbackId,
+      intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch, feedbackId, sha, turnSeq: record.turnSeq } });
+    const sent = await workerRuntime.feedback({ attempt: attemptOf(record, route), feedbackId, sha,
+      reason: 'scope_expansion_approved', evidence: { directive: `Approved additional files: ${paths.join(', ')}. All gates still apply.` } }).catch(() => null);
+    if (!sent?.confirmed) return reconcileInFlight();
+    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    return visible();
+  };
+  if (record.phase === 'expanding_scope') return applyScopeGrant();
   if (QUESTION_PHASES.has(record.phase)) {
     if (!questionGate) throw new Error('An enrolled owner answer gate is required to resume');
     return advanceQuestion({ record, save, visible, board, gate: questionGate,
@@ -1229,7 +1268,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       if (!(error instanceof RangeError)) throw error;
       return stopWith('owner_question_too_large', extraState);
     }
-    const twin = await consultTwin(kind, prompt, evidence, extraState?.roundsHistory);
+    const twin = kind === 'scope_expansion' ? {} : await consultTwin(kind, prompt, evidence, extraState?.roundsHistory);
     if (twin.verdict === 'RESOLVE') {
       if (!await leaseAlive()) return lostLease();
       if (!await questionGate.canResume({ stage: 'claimed', question, threadId: record.threadId, contract: record.contract })) {
@@ -1277,6 +1316,35 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (taskId !== attempt.task_id || submission.epoch !== attempt.epoch ||
       submission.attempt_id !== attempt.attempt_id || submission.worker_thread_id !== attempt.bb_thread_id) {
     return stopWith('invalid_or_stale_submission');
+  }
+  if (submission.scope_expansion_request !== undefined) {
+    let request;
+    try { request = validateScopeExpansionRequest(submission.scope_expansion_request); }
+    catch { return stopWith('scope_expansion_request_invalid'); }
+    if (!attempt.allowed_paths || Object.keys(submission).some(k => !['task_id', 'epoch', 'attempt_id',
+      'worker_thread_id', 'candidate_sha', 'scope_expansion_request'].includes(k)) ||
+      (submission.candidate_sha !== undefined && (typeof submission.candidate_sha !== 'string' || !shaRE.test(submission.candidate_sha)))) {
+      return stopWith('scope_expansion_request_invalid');
+    }
+    if (request.paths.some(path => record.scopeAdditions?.includes(path) ||
+        checkScopeFence({ allowedPaths: attempt.allowed_paths, changedPaths: [path] }).ok)) return stopWith('scope_expansion_already_allowed');
+    const prompt = scopeExpansionAction(request.paths);
+    const last = record.roundsHistory?.at(-1);
+    const sha = submission.candidate_sha ?? record.sha;
+    const cited = last?.gate === 'l1' && last.sha === sha ? last.scopeCandidates ?? [] : [];
+    if (safeScopeExpansion(request.paths, cited)) {
+      const citation = await scopeExpansionApproval({ prompt, principal: questionGate?.principal ?? route.allowlist?.owner,
+        projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
+        dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
+        evidence: `${request.reason} ${request.evidence}`, context: attempt.specText ?? '' }, scopeJudge);
+      if (citation) {
+        await save({ phase: 'expanding_scope', turnSeq, scopeGrant: { sha, request, approval: { citation } } });
+        return applyScopeGrant();
+      }
+    }
+    if (!questionGate) return stopWith('scope_expansion_needs_input', { scopeRequest: request }, prompt);
+    return askOwner({ kind: 'scope_expansion', prompt, evidence: `${request.reason}: ${request.evidence}`.slice(0, 120),
+      extraState: { scopeRequest: request } });
   }
   if (questionGate && submission.question !== undefined) {
     const { prompt, evidence } = submission.question ?? {};
@@ -1382,6 +1450,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       dispute: submission.dispute ?? null,
       contradictory: result.contradictory === true,
     };
+    if (result.reason === 'local_checks_failed' && result.feedback?.scopeCandidates?.length) {
+      round.scopeCandidates = result.feedback.scopeCandidates;
+      feedbackEvidence = { ...result.feedback, directive: `L1 cites committed files outside the fence: ${round.scopeCandidates.join(', ')}. ` +
+        'Do not edit them yet. Submit scope_expansion_request: {paths: string[], reason: string, evidence: string} with this SHA and the same attempt binding.' };
+    }
     roundsHistory = [...(record.roundsHistory ?? []), round];
     if (round.gate === 'l1') {
       const tail = roundsHistory.slice(-3);

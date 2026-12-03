@@ -130,7 +130,7 @@ function hasNonLatinProse(text) {
 }
 
 export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQuestions, runtime,
-  projectMemory, lessons, executor, allowedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius }) {
+  projectMemory, lessons, executor, allowedPaths, derivedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius }) {
   const hc = runtime === 'hc';
   const instructions = [brief];
   if (taskPlan != null) instructions.push(taskPlanPromptBlock(taskPlan, fieldMode));
@@ -177,7 +177,7 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
   // а невалидный список путей отклоняется fail-closed в любом режиме.
   const fence = allowedPaths === undefined || allowedPaths === null
     ? null
-    : scopeFencePromptBlock(allowedPaths);
+    : scopeFencePromptBlock(allowedPaths, derivedPaths);
   const prompt = executor == null ? (fence === null ? basePrompt : `${basePrompt}\n${fence}\n`)
     : formatWorkerPrompt({ family: resolveModelFamily(executor), basePrompt, scopeFenceBlock: fence ?? undefined });
   // Never silently rewrite a digest-pinned spec, scope fence or selected skill.

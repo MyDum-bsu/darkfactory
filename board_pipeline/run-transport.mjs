@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { hasFeedbackHeader, reconcileFeedbackFromBb, reconcileSpawnFromBb } from './bb-reconcile.mjs';
 import { workerIntakePrompt } from './intake-prompt.mjs';
-import { parseAllowedPaths } from './scope-fence.mjs';
+import { parseAllowedPaths, validateScopeExpansionRequest } from './scope-fence.mjs';
 import { threadUsage } from './telemetry.mjs';
 import { writerWorkspaceReady } from './bb-stage-adapter.mjs';
 import { deterministicRuntimeId, workerProgress } from './worker-runtime.mjs';
@@ -269,6 +269,11 @@ export async function readSubmissionEnvelope({ observed, source, seenShas = [], 
           taskId === attempt.task_id && submission.epoch === attempt.epoch &&
           submission.attempt_id === attempt.attempt_id && submission.worker_thread_id === attempt.bb_thread_id;
         if (!bound) return invalid();
+        if (submission.scope_expansion_request !== undefined) {
+          const request = validateScopeExpansionRequest(submission.scope_expansion_request);
+          if (request.paths.every(p => attempt.scopeAdditions?.includes(p))) return { ...base, staleHandoff: true };
+          return { ...base, submission }; // A request can legitimately refer to the last failed SHA.
+        }
         if (submission.question !== undefined) return { ...base, submission };
         if (typeof submission.candidate_sha !== 'string' || !/^[a-f0-9]{40}$/.test(submission.candidate_sha)) {
           return invalid();
@@ -354,7 +359,8 @@ export function createScopeFenceReader(port) {
   const scopeFenceCache = new Map();
   const scopeFenceForAttempt = async attempt => {
     const key = `${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`;
-    if (scopeFenceCache.has(key)) return scopeFenceCache.get(key);
+    const effective = base => base && attempt.scopeAdditions?.length ? [...new Set([...base, ...attempt.scopeAdditions])] : base;
+    if (scopeFenceCache.has(key)) return effective(scopeFenceCache.get(key));
     let labels;
     if (attempt?.allowed_paths === undefined && attempt?.labels?.allowed_paths === undefined &&
         typeof port.labels === 'function') {
@@ -362,7 +368,7 @@ export function createScopeFenceReader(port) {
     }
     const allowedPaths = allowedPathsFromAttempt(attempt, labels);
     scopeFenceCache.set(key, allowedPaths);
-    return allowedPaths;
+    return effective(allowedPaths);
   };
   return scopeFenceForAttempt;
 }

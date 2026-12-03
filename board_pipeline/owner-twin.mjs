@@ -148,6 +148,15 @@ export async function judgeOwnerQuestion({ kind, prompt, evidence = '', context 
   }
 }
 
+// A matching topic is not an affirmative answer. A denial, a paraphrase,
+// or a shadow decision must never widen the fence.
+export async function scopeExpansionApproval(input, judge = judgeOwnerQuestion) {
+  const decision = await judge({ ...input, kind: 'product', mode: 'live' });
+  return decision?.outcome === 'RESOLVED' && decision.mode === 'live' &&
+    decision.citation?.verbatim_quote === input.prompt && decision.citation.source_id
+    ? decision.citation : null;
+}
+
 function revocationInput(first, second) {
   if (first && typeof first === 'object' && !Array.isArray(first)) return first;
   if (typeof first === 'string' && typeof second === 'string') return { dbPath: first, id: second };
