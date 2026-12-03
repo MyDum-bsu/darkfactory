@@ -19,7 +19,7 @@ import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 const IMAGE = `sha256:${'a'.repeat(64)}`;
-const VIEWPORTS = [{ width: 1440, height: 900 }, { width: 1024, height: 768 }];
+const VIEWPORTS = [{ width: 1440, height: 900 }, { width: 390, height: 844 }];
 
 async function fixture(t, name = 'v24-holdout-') {
   const root = await realpath(await mkdtemp(join(tmpdir(), name)));
@@ -303,7 +303,7 @@ test('validated PNG captures are packaged into the Neon review snapshot and inva
 });
 
 function passReport() {
-  return { viewports: ['1440x900', '1024x768'], consoleErrors: 0, a11yViolations: 0,
+  return { viewports: ['1440x900', '390x844'], consoleErrors: 0, a11yViolations: 0,
     unstyledControls: 0, uncollapsedLongLists: 0, missingStates: 0, holdoutFailures: 0,
     satisfactionScore: 85, violations: [] };
 }
@@ -402,7 +402,7 @@ test('sandbox reference: raw select plus 25-row uncollapsed list gets determinis
   for (const defect of coordinateDefects) {
     assert.ok(Number.isFinite(defect.coordinates.x));
     assert.ok(Number.isFinite(defect.coordinates.y));
-    assert.ok(defect.viewport.width === 1440 || defect.viewport.width === 1024);
+    assert.ok(defect.viewport.width === 1440 || defect.viewport.width === 390);
   }
   const encoded = JSON.stringify({ feedback: outcome.holdout.feedback, defects: outcome.evaluated.defects });
   assert.equal(encoded.includes(outcome.secret), false);

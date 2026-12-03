@@ -78,6 +78,35 @@ function callback(updateId, { chatId = owner, chatType = 'private', clicker = ow
   } };
 }
 
+test('owner preview starts only at delivery, binds callbacks to the delivered message, and survives reopen', async t => {
+  const { openStore } = await mod('store');
+  const path = join(await tempdir(t), 'bridge.db');
+  let store = openStore(path, identity);
+  t.after(() => store.close());
+  const subject = { window_id: 'f'.repeat(64), sha: 'a'.repeat(40), base_sha: 'b'.repeat(40), target: 'pilot',
+    preview_url: 'https://preview.example/test', windowMs: 1800000 };
+  assert.equal(typeof store.observePreview, 'function');
+  assert.equal(store.observePreview(subject).receipt, null);
+  const job = store.nextOutbox();
+  assert.equal(job.params.chat_id, owner);
+  assert.ok(job.params.text.includes(subject.sha));
+  const buttons = job.params.reply_markup.inline_keyboard.flat();
+  const click = (id, choice, msgId, clicker = owner) => {
+    const update = callback(id, { clicker });
+    update.callback_query.data = buttons.find(b => b.text.startsWith(choice)).callback_data;
+    update.callback_query.message.message_id = msgId;
+    store.ingest([update]);
+  };
+  const delivered = Math.floor(Date.now() / 1000);
+  store.markSent(job, { message_id: 7, date: delivered, chat: { id: owner, type: 'private' } });
+  store.close(); store = openStore(path, identity);
+  assert.equal(store.observePreview(subject).receipt.expires_at, delivered * 1000 + subject.windowMs);
+  click(1, 'Accept', 8); click(2, 'Accept', 7, owner + 1);
+  assert.equal(store.observePreview(subject).decision, null);
+  click(3, 'Return', 7); click(4, 'Accept', 7);
+  assert.equal(store.observePreview(subject).decision, 'return');
+});
+
 function decodeHtml(text) {
   return text
     .replaceAll('&quot;', '"')

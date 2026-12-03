@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
+import { createServer } from 'node:http';
 import { answerBytes, createQuestion, signedAnswerVerifier } from './question-gate.mjs';
 import { createReleasePackage, issueApproval, releaseQuestionDetails } from './release-contract.mjs';
 import { promotingOperation, rollbackOperation } from './local-release.mjs';
@@ -59,7 +60,7 @@ async function deployRunner(config) {
   return mod.createDeployRunner(config);
 }
 
-function releaseHarness({ phase = 'release_smoke', smokeOk = false, deployRunner = null, contract = {} } = {}) {
+function releaseHarness({ phase = 'release_smoke', smokeOk = false, deployRunner = null, contract = {}, options = {} } = {}) {
   const promoted = { ...candidate, operation: promotingOperation(plan) };
   const restored = { ...previous, operation: rollbackOperation(plan) };
   const live = { current: { ...promoted } };
@@ -121,9 +122,9 @@ function releaseHarness({ phase = 'release_smoke', smokeOk = false, deployRunner
     release,
     gate,
     leaseAlive: async () => true,
-    ...(deployRunner ? { deployRunner } : {}),
+    ...(deployRunner ? { deployRunner } : {}), ...options,
   });
-  return { run, calls, live, promoted, restored, record: () => record, boardState };
+  return { run, calls, live, release, gate, save, promoted, restored, record: () => record, boardState };
 }
 
 async function runnerPorts() {
@@ -237,4 +238,95 @@ test('without the explicit runner opt-in, legacy red smoke still rolls back imme
   assert.equal(out.reason, 'release_rolled_back');
   assert.equal(h.calls.rollback, 1);
   assert.equal(h.record().deployTrain, undefined);
+});
+
+async function pilotHarness({ timing = () => 100, decision = 'accept', mutateReceipt, output, policy, ports } = {}) {
+  const samples = [];
+  const requests = [];
+  const options = { baseSha: 'a'.repeat(40), pilot: { mode: 'surface', target: plan.target, reversible: true,
+    protectedBranch: false, preview_url: 'https://preview.example/test', ...policy }, pilotPorts: {
+    runner: (await runnerPorts()).runner,
+    observePreview: async request => {
+      requests.push(request);
+      const receipt = { ...request, delivered_at: now, expires_at: now + request.windowMs, channel: 'owner', message_id: 3 };
+      return { receipt: mutateReceipt ? mutateReceipt(receipt) : receipt, decision: typeof decision === 'function' ? decision() : decision };
+    },
+    measure: async ({ sha, stage, run }) => {
+      samples.push({ sha, stage, run });
+      return { sha, elapsedMs: timing(sha, run, stage), outputDigest: output?.(sha) ?? subjectDigest };
+    }, ...ports } };
+  const h = releaseHarness({ phase: 'release_ready', smokeOk: true, options });
+  return { ...h, options, samples, requests };
+}
+
+test('pilot preview needs confirmed delivery; the same open window survives restart and cannot move to another base/SHA/target', async () => {
+  for (const mutateReceipt of [() => null, r => ({ ...r, sha: previous.sha }), r => ({ ...r, target: 'other' }),
+    r => ({ ...r, base_sha: previous.sha }), r => ({ ...r, channel: 'unconfirmed' })]) {
+    const h = await pilotHarness({ mutateReceipt });
+    await h.run();
+    assert.equal(h.calls.promote, 0);
+  }
+  let decision = null;
+  const h = await pilotHarness({ decision: () => decision });
+  await h.run(); await h.run();
+  assert.equal(h.calls.promote, 0);
+  assert.equal(h.record().previewWindow.expires_at, now + 30 * 60_000);
+  assert.equal(h.requests[0].window_id, h.requests[1].window_id);
+  h.options.baseSha = previous.sha;
+  decision = 'accept';
+  assert.equal((await h.run()).phase, 'hold');
+  assert.equal(h.calls.promote, 0);
+});
+
+test('pilot timeout holds; a return recorded at the deadline goes to rework, never promotion', async () => {
+  for (const decision of ['timeout', 'return']) {
+    const h = await pilotHarness({ decision });
+    let reworked = 0;
+    h.options.rework = async () => { reworked++; return { phase: 'working' }; };
+    h.gate.now = () => now + 30 * 60_000;
+    const out = await h.run();
+    assert.equal(out.phase, decision === 'timeout' ? 'hold' : 'working');
+    assert.equal(reworked, Number(decision === 'return'));
+    assert.equal(h.calls.promote, 0);
+  }
+});
+
+test('pilot enrollment cannot fall back to legacy promotion for an unknown mode or missing port', async () => {
+  for (const cfg of [{ policy: { mode: 'unknown' } }, { policy: { reversible: false } },
+    { ports: { runner: null } }, { ports: { measure: undefined } }]) {
+    const h = await pilotHarness(cfg);
+    assert.equal((await h.run()).phase, 'hold');
+    assert.equal(h.calls.promote, 0);
+  }
+});
+
+test('pilot speed budget: one discarded warmup then five paired samples; median boundary, noise and functional parity', async () => {
+  for (const [ms, status] of [[88, 'improvement'], [109, 'pass'], [110, 'regression'], [null, 'undetermined'], ['noise', 'undetermined'], ['different', 'output_mismatch']]) {
+    const h = await pilotHarness({ timing: (sha, run) => run === 0 ? 400 : sha === previous.sha ? (ms === null ? null : 100)
+      : ms === 'noise' ? (run === 5 ? 112 : 100) : ms === 'different' ? 80 : ms,
+    output: sha => ms === 'different' && sha === candidate.sha ? 'f'.repeat(64) : subjectDigest });
+    const out = await h.run();
+    assert.equal(h.record().speedBudget?.pre?.status, status);
+    assert.equal(h.calls.promote, Number(['pass', 'improvement'].includes(status)));
+    if (h.calls.promote) {
+      assert.deepEqual(h.samples.map(({ sha, run }) => [sha, run]), Array.from({ length: 6 }, (_, i) => [[previous.sha, i], [candidate.sha, i]]).flat());
+    } else assert.equal(out.phase, 'hold');
+  }
+});
+
+test('post-promote regression rolls back and verifies the last good SHA over loopback HTTP before blocking', async t => {
+  const h = await pilotHarness({ timing: (sha, _run, stage) => sha === candidate.sha && stage === 'post' ? 110 : 100 });
+  const seen = [];
+  const server = createServer((_req, res) => { seen.push(h.live.current.sha); res.end(JSON.stringify(h.live.current)); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  h.release.readBack = async () => (await fetch(`http://127.0.0.1:${server.address().port}`)).json();
+  assert.equal((await h.run()).phase, 'release_smoke');
+  assert.equal((await h.run()).reason, 'release_rolled_back');
+  assert.equal(h.calls.rollback, 1);
+  assert.equal(h.calls.block, 1);
+  assert.equal(h.calls.complete, 0);
+  assert.equal(seen[0], candidate.sha);
+  assert.equal(seen.at(-1), previous.sha);
+  assert.equal(h.record().speedBudget.post.status, 'regression');
 });
