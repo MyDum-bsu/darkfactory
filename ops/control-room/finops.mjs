@@ -48,7 +48,7 @@ const nonNegativeNum = value => {
 };
 const text = value => typeof value === 'string' && value.trim() ? clean(value.trim()) : null;
 const iso = value => {
-  if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+  if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toJSON();
   const s = text(value);
   return s && !Number.isNaN(Date.parse(s)) ? s : null;
 };
@@ -203,7 +203,31 @@ function flattenWorkspace(raw, alerts, group = null) {
 
 const meteredVm = vm => vm.metered === true || text(vm.usage_key ?? vm.id) === 'cloud-bb-worker';
 
-function usageFor(vm, usage, { allowRootUsage = true } = {}) {
+function withStateTelemetry(sample, key, journal) {
+  if (!journal) return sample;
+  const worker = key === 'cloud-bb-worker' && (journal.vmId === undefined || journal.vmId === key);
+  const state = worker ? journal.vmStatus ?? journal.status : key === 'cloud-bb-hub' ? journal.hubStatus : null;
+  const addState = sample.state === undefined && sample.status === undefined && state != null;
+  const addClaimed = worker && sample.claimedTasks === undefined && journal.claimed != null;
+  if (!addState && !addClaimed) return sample;
+
+  // A new usage tick cannot refresh an older (or undated) power/claim observation.
+  const stateAt = iso(journal.updatedAt);
+  const sampleAt = iso(sample.updatedAt);
+  const updatedAt = sample.updatedAt === undefined || !stateAt || Date.parse(stateAt) < Date.parse(sampleAt)
+    ? stateAt : sampleAt;
+  const merged = { ...sample, updatedAt };
+  if (addState) merged.state = state;
+  if (addClaimed) {
+    const claimed = typeof journal.claimed === 'string' && /^\d+$/.test(journal.claimed)
+      ? Number(journal.claimed) : journal.claimed;
+    merged.claimedTasks = Number.isSafeInteger(claimed) && claimed >= 0 ? claimed : null;
+    if (merged.claimedTasks === null) merged.updatedAt = null; // Another zero counter must not prove idle.
+  }
+  return merged;
+}
+
+function usageFor(vm, usage, { allowRootUsage = true, stateJournal } = {}) {
   if (!isRecord(usage)) return null;
   const key = text(vm.usage_key ?? vm.id);
   const nested = isRecord(usage.vms) && key ? usage.vms[key] : null;
@@ -213,8 +237,9 @@ function usageFor(vm, usage, { allowRootUsage = true } = {}) {
   // Плоский корневой usage относится к одной машине. При нескольких metered
   // VM он применяется только к явно названной (vmId/вложенный ключ); иначе
   // одни и те же минуты были бы посчитаны несколько раз.
+  if (nested != null && !isRecord(nested)) return null;
   if (!nested && !explicitRoot && (!allowRootUsage || usage.vmId || usage.vms)) return null;
-  const source = isRecord(nested) ? nested : usage;
+  const source = nested ? withStateTelemetry(nested, key, stateJournal) : usage;
   if (!['runningMinutesToday', 'runningMinutesMonth', 'activeMinutesToday', 'activeMinutes', 'state', 'status',
     'activeTasks', 'activeSlots', 'claimedTasks', 'wakesMonth'].some(k => source[k] != null)) return null;
   return {
@@ -225,8 +250,8 @@ function usageFor(vm, usage, { allowRootUsage = true } = {}) {
     activeTasks: nonNegativeNum(source.activeTasks),
     claimedTasks: nonNegativeNum(source.claimedTasks),
     wakesMonth: Math.max(0, num(source.wakesMonth) ?? 0),
-    updatedAt: iso(source.updatedAt) ?? null,
-    state: text(source.state ?? source.status) ?? null,
+    updatedAt: iso(source.updatedAt),
+    state: text(source.state ?? source.status),
   };
 }
 
@@ -238,6 +263,13 @@ function journalTimeMs(value) {
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
+}
+
+// Bind each VM sample to its own journal's timestamp before the two roots are merged.
+function inheritVmTimes(journal) {
+  if (!isRecord(journal?.vms)) return journal;
+  return { ...journal, vms: Object.fromEntries(Object.entries(journal.vms).map(([id, sample]) =>
+    [id, isRecord(sample) ? { updatedAt: journal.updatedAt, ...sample } : sample])) };
 }
 
 function mergeUsageJournals(stateJournal, usageJournal) {
@@ -553,7 +585,9 @@ function dailyCiUsage(journals, at) {
     cloudBuildFreeCapMin: 120, julesTasksToday: counter('julesTasksToday', 'jules', 'tasksToday') };
 }
 
-function normalize(raw, usage, sourcePath, at, history, ciUsage) {
+function normalize(raw, usageJournal, stateJournal, sourcePath, at, history) {
+  const usage = mergeUsageJournals(inheritVmTimes(stateJournal), inheritVmTimes(usageJournal));
+  const ciUsage = dailyCiUsage([usageJournal, stateJournal], at);
   const alerts = [];
   const usdToEur = nonNegativeNum(raw.usd_to_eur ?? raw.fx?.usd_to_eur) ?? 0.92;
   const monthlyBudgetEur = num(raw.monthly_budget_eur ?? raw.budgets?.monthly_eur) ?? null;
@@ -585,7 +619,7 @@ function normalize(raw, usage, sourcePath, at, history, ciUsage) {
     const hourlyEur = parsedHourlyEur ??
       (hourlyUsd == null ? 0 : hourlyUsd * usdToEur);
     const live = usageFor({ ...entry, id }, usage,
-      { allowRootUsage: meteredCount <= 1 });
+      { allowRootUsage: meteredCount <= 1, stateJournal });
     const monthMinutes = live?.runningMinutesMonth ?? 0;
     const todayMinutes = live?.runningMinutesToday ?? 0;
     if (live?.runningMinutesToday != null && (parsedHourlyEur !== null || hourlyUsd !== null)) observedTodaySpend = true;
@@ -595,7 +629,7 @@ function normalize(raw, usage, sourcePath, at, history, ciUsage) {
     spentTodayCostEur += todayCost;
     runningMinutesMonth += monthMinutes;
     runningMinutesToday += todayMinutes;
-    const state = live?.state ?? text(entry.state);
+    const state = live ? live.state : text(entry.state);
     const stopped = /^(stopped|terminated|suspended|stopping)$/i.test(state ?? '');
     const pricing = text(entry.pricing ?? entry.price_note);
     return publicEntry(entry, {
@@ -795,8 +829,7 @@ export function createFinopsProvider({ budgetPath, workerUsagePath, workerStateP
       const [raw, usageJournal, stateJournal, history] = await Promise.all([
         readYamlFile(resolved), readWorkerUsage(usagePath),
         readWorkerUsage(workerStatePath), readHistory(historyPath ?? join(dirname(usagePath), 'finops-history.ndjson'))]);
-      const usage = mergeUsageJournals(stateJournal, usageJournal);
-      return normalize(raw, usage, resolved, at, history, dailyCiUsage([usageJournal, stateJournal], at));
+      return normalize(raw, usageJournal, stateJournal, resolved, at, history);
     } catch (error) {
       return { ok: false, error: clean(error?.message ?? error ?? 'finops read failed') };
     }

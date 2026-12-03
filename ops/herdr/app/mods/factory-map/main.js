@@ -8,6 +8,7 @@ const ASSET = `mods/${MOD}`;
 const TAB_NAME = "Factory Map";
 const SNAPSHOT_URL = "__DF_SNAPSHOT_URL__";
 const POLL_MS = 10000;
+const WORKER_USAGE_FRESH_MS = 120_000; // GCE telemetry is polled once per minute.
 const DOT = 24;
 const CARD_W = 304;
 const CARD_H = 128;
@@ -2723,7 +2724,7 @@ ${check.tail ?? ""}`);
       state,
       metered: vm?.source === "metered",
       ready: machineReady && state === "running",
-      fresh: this.snapshotFresh() && usageAge >= 0 && usageAge <= POLL_MS * 2,
+      fresh: this.snapshotFresh() && usageAge >= 0 && usageAge <= WORKER_USAGE_FRESH_MS,
       consistent,
       exact: machineMatches.length === 1 && vmMatches.length === 1,
     };

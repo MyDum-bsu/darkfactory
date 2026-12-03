@@ -1039,27 +1039,36 @@ test('worker diff: explicit action uses validated SHA, exact project checkout an
   assert.match(textOf(mapInstance.renderMapView({})), /diff --git a\/src\/a\.js/);
 });
 
-test('machines: stale or unknown worker VM state exposes no wake or sleep action', () => {
+test('machines: stale or unknown worker VM state exposes no wake or sleep action', t => {
+  const now = Date.parse('2026-11-24T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
   workspace();
+  host.machines = [{ name: 'cloud-worker', layout: 'idle' }];
   host.shared.set('df.telemetry', { quotas: { providers: [] }, liveHosts: [{ host: 'cloud-worker', live: false }] });
   const mapInstance = new FactoryMap();
   mapInstance.init();
   mapInstance.snap = {
     ts: new Date(Date.now() - 30000).toISOString(),
     boardStatus: { ok: true }, slots: [], running: [], activeTrees: [],
-    finops: { computeVms: [{ id: 'cloud-bb-worker', state: 'stopped', source: 'metered', usageUpdatedAt: new Date().toISOString() }], computeQuotas: [], cloudCredits: [] },
+    finops: { computeVms: [{ id: 'cloud-bb-worker', state: 'stopped', source: 'metered', usageUpdatedAt: new Date(now).toISOString() }], computeQuotas: [], cloudCredits: [] },
     fleetTelemetry: { hosts: [] },
   };
   const rendered = mapInstance.renderFleetView({});
   assert.equal(byId(rendered, 'wake-cloud-worker'), undefined);
   assert.equal(byId(rendered, 'sleep-cloud-worker'), undefined);
   assert.match(textOf(rendered), /stale\/unknown/);
-  mapInstance.snap.ts = new Date().toISOString();
-  mapInstance.snap.finops.computeVms[0].source = 'static';
+  mapInstance.snap.ts = new Date(now).toISOString();
+  const vm = mapInstance.snap.finops.computeVms[0];
+  vm.source = 'static';
   const staticRendered = mapInstance.renderFleetView({});
   assert.equal(byId(staticRendered, 'wake-cloud-worker'), undefined);
   assert.equal(byId(staticRendered, 'sleep-cloud-worker'), undefined);
-  mapInstance.snap.finops.computeVms[0] = { id: 'cloud-bb-worker', state: 'stopped', source: 'metered', usageUpdatedAt: new Date(Date.now() - 30000).toISOString() };
+  vm.source = 'metered';
+  for (const age of [60_000, 120_000]) {
+    vm.usageUpdatedAt = new Date(now - age).toISOString();
+    assert.ok(byId(mapInstance.renderFleetView({}), 'wake-cloud-worker'), `sample age ${age}ms`);
+  }
+  vm.usageUpdatedAt = new Date(now - 120_001).toISOString();
   const staleVmRendered = mapInstance.renderFleetView({});
   assert.equal(byId(staleVmRendered, 'wake-cloud-worker'), undefined);
   assert.equal(byId(staleVmRendered, 'sleep-cloud-worker'), undefined);

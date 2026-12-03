@@ -117,6 +117,46 @@ test('finops: estimatedMonthCostEur считается из worker usage minutes
   }
 });
 
+test('finops: nested VM samples inherit their journal time and only their own state fields', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'finops-vm-samples-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml');
+  const workerUsagePath = join(dir, 'usage.json'), workerStatePath = join(dir, 'state.json');
+  await writeFile(budgetPath, 'compute_vms: [{ id: cloud-bb-worker, state: stopped }]');
+  const now = Date.parse('2026-11-24T12:00:00Z');
+  const stamp = new Date(now).toISOString();
+  const snapshot = createFinopsProvider({ budgetPath, workerUsagePath, workerStatePath, now });
+  async function sample(root, worker, state) {
+    await writeFile(workerUsagePath, JSON.stringify({ ...root, vms: {
+      'cloud-bb-worker': worker, 'cloud-bb-hub': {}, other: { runningMinutesMonth: 15 },
+    } }));
+    await writeFile(workerStatePath, JSON.stringify(state));
+    const snap = await snapshot();
+    assert.equal(snap.ok, true, snap.error);
+    return Object.fromEntries(snap.computeVms.map(vm => [vm.id, [vm.state, vm.claimedTasks, vm.usageUpdatedAt]]));
+  }
+  const state = { vmStatus: 'RUNNING', claimed: 5, hubStatus: 'TERMINATED', updatedAt: stamp };
+  assert.deepEqual(await sample({ updatedAt: now }, {}, state), {
+    'cloud-bb-worker': ['RUNNING', 5, stamp], 'cloud-bb-hub': ['TERMINATED', null, stamp],
+    other: [null, null, stamp],
+  });
+  const older = new Date(now - 180_000).toISOString();
+  assert.deepEqual((await sample({ updatedAt: now }, { state: 'STOPPED', claimedTasks: 0, updatedAt: older }, state))['cloud-bb-worker'],
+    ['STOPPED', 0, older]);
+  assert.deepEqual((await sample({}, {}, { status: 'RUNNING', claimed: 2, updatedAt: now }))['cloud-bb-worker'],
+    ['RUNNING', 2, stamp]);
+  assert.deepEqual((await sample({ updatedAt: now }, {}, { ...state, updatedAt: older }))['cloud-bb-worker'],
+    ['RUNNING', 5, older], 'new usage cannot refresh an old power state');
+  assert.deepEqual((await sample({ updatedAt: older }, { activeSlots: 0 }, state))['cloud-bb-worker'],
+    ['RUNNING', 5, older], 'new power state cannot refresh an old usage sample');
+  assert.deepEqual((await sample({ updatedAt: now }, {}, { vmStatus: 'RUNNING' }))['cloud-bb-worker'],
+    ['RUNNING', null, null], 'an undated power observation is not fresh');
+  assert.deepEqual((await sample({ updatedAt: now }, { activeSlots: 0 }, { ...state, claimed: '€0' }))['cloud-bb-worker'],
+    ['RUNNING', null, null], 'a malformed claim count cannot establish fresh idle telemetry');
+  assert.deepEqual((await sample({ updatedAt: now }, { state: [], claimedTasks: -1, updatedAt: 1e30 }, state))['cloud-bb-worker'],
+    [null, null, null], 'malformed live telemetry must not authorize actions via budget defaults');
+});
+
 test('finops: monthly VM spend draws recurring credits before finite credits', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'finops-credit-draw-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
