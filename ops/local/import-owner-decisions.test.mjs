@@ -25,13 +25,88 @@ function invoke(exe, args, env = {}, status = 0) {
   return result;
 }
 
-test('parse numbered bold entries, including title-only rules, but not prose or code samples', () => {
-  const md = ['# Owner portfolio', '1. unrelated list', '1. **Signing**: Use offline keys',
+test('parse numbered bold entries with metadata and exact multi-line source quotes', () => {
+  const md = ['# Owner portfolio', '1. unrelated list', '1. **Signing** (date: 2026-11-20, applicability: reversible): Use offline keys',
     '   for releases.', '', '```md', '2. **Not approved**', '```', '12. **Keep backups**'];
   assert.deepEqual(parsePortfolio(md.join('\r\n')), [
-    { scope: 'global', topic: 'Signing', decision: 'Use offline keys for releases.' },
-    { scope: 'global', topic: 'Keep backups', decision: 'Keep backups' },
+    { portfolio_id: 'D-1', scope: 'global', topic: 'Signing', decision: 'Use offline keys\nfor releases.',
+      date: '2026-11-20', applicability: 'reversible', supersedes: null, source_quote: 'Use offline keys\nfor releases.' },
+    { portfolio_id: 'D-12', scope: 'global', topic: 'Keep backups', decision: 'Keep backups',
+      date: null, applicability: 'matching', supersedes: null, source_quote: 'Keep backups' },
   ]);
+});
+
+test('parse structured portfolio entries, newest corrections first, without dropping long rules', t => {
+  const longRule = `Use private cloud first.\n${'resource-first '.repeat(90).trim()}\nNever depend on removable drives.`;
+  const md = [
+    '## D-31 — Baseline cloud rule',
+    '- scope: project:darkfactory',
+    '- date: 2026-11-20',
+    '- applicability: matching',
+    '',
+    'Use the laptop first.',
+    '',
+    '## D-32 — Cloud correction',
+    '- scope: project:darkfactory',
+    '- date: 2026-11-26',
+    '- applicability: reversible',
+    '- supersedes: D-31',
+    '- source_quote: |',
+    ...longRule.split('\n').map(line => `  ${line}`),
+    '',
+    '## D-33 — Owner-only push rule',
+    '- scope: project:moml-course',
+    '- date: 2026-11-26',
+    '- applicability: always_owner',
+    '',
+    'Never push raw moml-course material to public GitHub.',
+  ].join('\n');
+  const entries = parsePortfolio(md);
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries.map(entry => entry.portfolio_id), ['D-33', 'D-32', 'D-31']);
+  const correction = entries[1];
+  assert.equal(correction.scope, 'project:darkfactory');
+  assert.equal(correction.date, '2026-11-26');
+  assert.equal(correction.applicability, 'reversible');
+  assert.equal(correction.supersedes, 'D-31');
+  assert.equal(correction.source_quote, longRule);
+  assert.equal(correction.decision, longRule);
+  assert.equal(entries[0].applicability, 'always_owner');
+});
+
+test('structured corrections supersede their target once and repeat imports are idempotent', t => {
+  const dir = fixture(t);
+  const db = join(dir, 'unified-ledger.db'), from = join(dir, 'portfolio.md');
+  writeFileSync(from, [
+    '## D-1 — Diagnostics format',
+    '- scope: project:test',
+    '- date: 2026-11-20',
+    '- applicability: matching',
+    '',
+    'Use CSV.  Preserve whitespace.',
+    '',
+    '## D-2 — Diagnostics format correction',
+    '- scope: project:test',
+    '- date: 2026-11-21',
+    '- applicability: reversible',
+    '- supersedes: D-1',
+    '',
+    'Use YAML.\n  Preserve indentation.',
+  ].join('\n'));
+  const args = [cli, '--db', db, '--from', from, '--approved-by', 'owner'];
+  assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 2, skipped: 0 });
+  assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 0, skipped: 2 });
+  const ledger = openUnifiedLedger(db);
+  try {
+    const rows = ledger.queryRelevantDecisions({ projectId: 'test' });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].decision, 'Use YAML.\n  Preserve indentation.');
+    assert.equal(rows[0].applicability, 'reversible');
+    const provenance = JSON.parse(rows[0].rationale);
+    assert.equal(provenance.portfolio_id, 'D-2');
+    assert.equal(provenance.date, '2026-11-21');
+    assert.equal(provenance.supersedes, 'D-1');
+  } finally { ledger.close(); }
 });
 
 test('missing, valueless or whitespace-only approval fails before any file access', t => {
