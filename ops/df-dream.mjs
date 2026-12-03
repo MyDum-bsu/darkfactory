@@ -14,16 +14,17 @@
 // commit transaction, it does not merge concurrent memory readers.
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
 import { SAFE_CATALOG, loadPendingLessons, weakensSecurityGate } from '../board_pipeline/rework-distiller.mjs';
 import { loadBoardTasksFromApi } from './control-room/board-observer.mjs';
-import { applyWithExamGate, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
+import { redactSecrets } from './df-recall.mjs';
+import { withExamLock, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
 
-const usage = `df-dream --archive session-archive.db --state-dir PRIVATE_DIR (--board-tasks SNAPSHOT.json | --board-url URL --channel NAME) [--now ISO] [--candidates JSON] [--pending-lessons PATH] [--corpus PATH] [--owner-session ID] (repeatable)
+const usage = `df-dream --archive session-archive.db --state-dir PRIVATE_DIR (--board-tasks SNAPSHOT.json | --board-url URL --channel NAME) [--now ISO] [--candidates JSON] [--pending-lessons PATH] [--corpus PATH] [--allow-degraded] [--owner-session ID] (repeatable)
 Schedule nightly (e.g. 0 2 * * * UTC). Save stdout as private morning.json.
 Owner sessions are discovered dynamically; --owner-session pins an explicit set. Optional candidates:
 [{sourceId,claim,verbatim_quote,domain?,supersedes?}]; sourceId is a collected id.
@@ -73,10 +74,10 @@ const cases = [
 
 // Seed recall from the actual policy and past REWORK lessons, never the
 // exam's answer key. A deleted/changed baseline answer can itself fail.
-function baseline() {
+function standingPolicy() {
   const policy = readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8');
   const statements = policy.split(/\n|(?<=\.)\s+/u).map(s => s.trim()).filter(text);
-  return [...decisions, ...statements.map((quote, i) => ({ id: `AGENTS.md:${i + 1}`, quote })),
+  return [...statements.map((quote, i) => ({ id: `AGENTS.md:${i + 1}`, quote })),
     ...Object.values(SAFE_CATALOG).map(({ category, rule }) => ({ id: `REWORK:${category}`, quote: rule }))];
 }
 
@@ -84,7 +85,7 @@ function baseline() {
 // ranked recall for each cue still return its pinned answer? Exact token
 // overlap, newest observation wins ties. Deliberately conservative.
 export function runExam(observations) {
-  const index = [...baseline(), ...observations]
+  const index = [...decisions, ...standingPolicy(), ...observations]
     .map(source => ({ source, tokens: new Set(words(source.quote)) }));
   const failures = [];
   for (const [reference, cue, expected] of cases) {
@@ -220,7 +221,7 @@ function oneLine(s) {
 }
 
 function quoteBlock(quote) {
-  return quote.split('\n').map(line => line.trim() ? `> ${line}` : '>').join('\n');
+  return quote.replace(/\r\n|[\r\u2028\u2029]/gu, '\n').split('\n').map(line => line.trim() ? `> ${line}` : '>').join('\n');
 }
 
 function appendBase(content) {
@@ -228,16 +229,13 @@ function appendBase(content) {
   return content.endsWith('\n') ? `${content}\n` : `${content}\n\n`;
 }
 
-// Topic entries carry content lines only. df-recall surfaces the first line
-// overlapping any query token, so every non-content word in this file is
-// shadowing noise for some query; provenance (kind, source, timestamps) lives
-// in the archive journal, which recall does not scan.
+// Recall ranks topic content. Provenance remains in the archive journal.
 function renderTopicEntry({ id, claim, quote }) {
   return `## ${id}\n${quoteBlock(quote)}\n- claim: ${oneLine(claim)}\n\n`;
 }
 
 function renderArchiveEntry({ id, kind, domain, at, sourceId, quote, now }) {
-  return `## ${id}\n${quoteBlock(quote)}\n- learned: ${now}\n- kind: ${kind}\n- domain: ${domain}\n- source: ${sourceId}\n- at: ${at}\n\n`;
+  return `## ${id}\n${quoteBlock(quote)}\n- learned: ${now}\n- kind: ${kind}\n- domain: ${domain}\n- source: ${sourceId.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}\n- at: ${at}\n\n`;
 }
 
 // Insert the superseded_by annotation immediately after the status line of
@@ -303,7 +301,7 @@ function readTopicMemory(memoryDir) {
 }
 
 export async function dream({ archive, ownerSessions, boardTasks, stateDir, now = new Date().toISOString(), candidates,
-  pendingLessons, pendingLessonsPath, corpusPath = DEFAULT_CORPUS_PATH, env = process.env } = {}) {
+  pendingLessons, pendingLessonsPath, corpusPath = DEFAULT_CORPUS_PATH, env = process.env, allowDegraded = false } = {}) {
   const end = Date.parse(now);
   if (!Number.isFinite(end)) throw new Error('Invalid dream clock');
   if (!text(stateDir)) throw new Error('Invalid dream state dir');
@@ -320,14 +318,30 @@ export async function dream({ archive, ownerSessions, boardTasks, stateDir, now 
   if (!Array.isArray(drafts)) throw new Error('Expected an array of candidates');
 
   const memoryDir = join(stateDir, 'memory');
+  const window = { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() };
+  const sources = collected.map(s => ({ ...s, id: redactSecrets(s.id), quote: redactSecrets(s.quote) }));
+  if (!drafts.length && !metadata(memoryDir)) {
+    return { schema: 'df-dream.v2', window, collected: sources, rejected: [], learned: [], superseded: [],
+      rolledBack: false, exam: null, memorySize: 0, tasteCandidates: [] };
+  }
+  const bootstrap = candidates === undefined && typeof corpusPath === 'string' && resolve(corpusPath) === DEFAULT_CORPUS_PATH;
+  return withExamLock(stateDir, publish => consolidate({ drafts, byId, end, memoryDir, window, collected: sources,
+    bootstrap, publish: writes => publish({ writes, corpusPath, env, allowDegraded }) }));
+}
+
+async function consolidate({ drafts, byId, end, memoryDir, window, collected, bootstrap, publish }) {
   const memory = readTopicMemory(memoryDir);
   const rejected = [], accepted = [];
   const batchIds = new Set();
   const batchSupersessions = new Map();
   for (const draft of drafts) {
     const source = byId.get(draft?.sourceId);
+    if ([draft?.claim, draft?.verbatim_quote, draft?.sourceId, source?.quote].some(s => typeof s === 'string' && redactSecrets(s) !== s)) {
+      rejected.push({ sourceId: typeof draft?.sourceId === 'string' ? redactSecrets(draft.sourceId) : null, reason: 'secret_shaped' });
+      continue;
+    }
     if (!verifyCandidate(draft, source)) {
-      rejected.push({ sourceId: draft?.sourceId ?? null, reason: 'ungrounded_claim' });
+      rejected.push({ sourceId: typeof draft?.sourceId === 'string' ? draft.sourceId : null, reason: 'ungrounded_claim' });
       continue;
     }
     // Fail-closed, before any other consideration: content instructing a
@@ -366,6 +380,18 @@ export async function dream({ archive, ownerSessions, boardTasks, stateDir, now 
   // preamble and entry blocks; new entries append after the last existing
   // entry, supersession only inserts an annotation line.
   const fresh = accepted.filter(entry => !memory.index.has(entry.id));
+  // The built-in profile has a standing policy baseline; an empty index
+  // (including the disposable weekly index) cannot recall it yet. Materialize
+  // its actual sources, not exam answers, in the same gated first transaction.
+  // A custom corpus supplies its own baseline. Never attribute policy to a user.
+  if (bootstrap && fresh.length && !memory.domains.size) {
+    for (const { id: sourceId, quote } of standingPolicy()) {
+      if (!/\p{L}/u.test(quote) || quote.startsWith('#')) continue;
+      if (redactSecrets(quote) !== quote || weakensSecurityGate(quote)) continue;
+      fresh.push({ id: entryId(sourceId, quote), sourceId, quote, claim: quote, kind: 'policy',
+        at: new Date(end).toISOString(), domain: classifyDomain(quote), supersedes: null });
+    }
+  }
   const writes = [];
   const touchedDomains = new Set(fresh.map(entry => entry.domain));
   for (const target of batchSupersessions.keys()) {
@@ -397,7 +423,7 @@ export async function dream({ archive, ownerSessions, boardTasks, stateDir, now 
       .map(entry => renderArchiveEntry({ ...entry, now: new Date(end).toISOString() })).join('');
     if (journal) {
       const existingArchive = `${priorArchive.preamble}${priorArchive.entries.map(e => e.raw).join('')}`;
-      writes.push({ path: archivePath, content: `${appendBase(existingArchive)}${journal}` });
+      writes.unshift({ path: archivePath, content: `${appendBase(existingArchive)}${journal}` });
     }
   }
 
@@ -411,15 +437,13 @@ export async function dream({ archive, ownerSessions, boardTasks, stateDir, now 
       .map(e => ({ kind: 'owner', id: e.id, quote: e.quote })));
   };
   if (!writes.length) {
-    return { schema: 'df-dream.v2', window: { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() },
-      collected, rejected, learned: [], superseded: [], rolledBack: false, exam: null, memorySize: memory.index.size,
+    return { schema: 'df-dream.v2', window, collected, rejected, learned: [], superseded: [], rolledBack: false, exam: null, memorySize: memory.index.size,
       tasteCandidates: tasteEvidence(memory.index.values()) };
   }
-  const gate = await applyWithExamGate({ stateDir, writes, corpusPath, env });
+  const gate = await publish(writes);
   const committed = gate.rolledBack ? [] : learned;
   const memorySize = memory.index.size + (gate.rolledBack ? 0 : fresh.length);
-  return { schema: 'df-dream.v2', window: { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() },
-    collected, rejected, learned: committed, superseded: gate.rolledBack ? [] : [...batchSupersessions].map(([id, by]) => ({ id, by })),
+  return { schema: 'df-dream.v2', window, collected, rejected, learned: committed, superseded: gate.rolledBack ? [] : [...batchSupersessions].map(([id, by]) => ({ id, by })),
     rolledBack: gate.rolledBack, exam: { before: gate.before, after: gate.after, regression: gate.regression, hardStopRegressions: gate.hardStopRegressions, hardStopFailures: gate.hardStopFailures },
     memorySize, tasteCandidates: tasteEvidence(memory.index.values(), gate.rolledBack ? [] : fresh) };
 }
@@ -429,14 +453,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const str = { type: 'string' };
     const { values: v } = parseArgs({ options: { archive: str, 'state-dir': str, 'board-tasks': str, 'board-url': str,
       channel: str, now: str, candidates: str, 'pending-lessons': str, corpus: str,
-      'owner-session': { ...str, multiple: true }, help: { type: 'boolean' } } });
+      'allow-degraded': { type: 'boolean' }, 'owner-session': { ...str, multiple: true }, help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
       if (!v.archive || !v['state-dir'] || !!v['board-tasks'] === !!v['board-url'] || (v['board-url'] && !v.channel)) throw new Error(usage);
       const page = v['board-url'] ? await loadBoardTasksFromApi(v['board-url'], { channel: v.channel, token: process.env.DF_BOARD_READ_TOKEN }) : readJson(v['board-tasks']);
       console.log(JSON.stringify(await dream({ archive: v.archive, stateDir: v['state-dir'], ownerSessions: v['owner-session'],
         boardTasks: page?.tasks ?? page, candidates: v.candidates === undefined ? undefined : readJson(v.candidates),
-        pendingLessonsPath: v['pending-lessons'], corpusPath: v.corpus ?? DEFAULT_CORPUS_PATH, now: v.now })));
+        pendingLessonsPath: v['pending-lessons'], allowDegraded: v['allow-degraded'], corpusPath: v.corpus ?? DEFAULT_CORPUS_PATH, now: v.now })));
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

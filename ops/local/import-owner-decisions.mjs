@@ -141,11 +141,24 @@ function parseApplicability(value, block) {
     .test(block) ? 'always_owner' : 'matching';
 }
 
-function parseSupersedes(value, block) {
-  const explicit = value ?? /(?:^|\b)(?:supersedes|replaces|corrects|заменяет|отменяет)\s+(D-\d+)\b/i.exec(block)?.[1] ?? null;
-  if (explicit === null) return null;
-  const match = /(D-\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i.exec(explicit);
-  return match ? match[1].replace(/^d-/i, 'D-') : explicit.trim().replace(/^`|`$/g, '') || null;
+function supersedesMetadata(lines, consumed, structured) {
+  let target = null, fence = null;
+  for (let i = structured ? 0 : 1; i < lines.length; i++) {
+    if (consumed.has(i)) continue;
+    const line = structured ? lines[i] : dedent(lines[i]);
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = null;
+      continue;
+    }
+    if (marker) { fence = marker[1]; continue; }
+    const match = /^ {0,3}(?:[-*+]\s+)?supersedes\s*:\s*(.*?)\s*$/i.exec(line);
+    if (!match) continue;
+    if (target !== null || !match[1]) throw new Error('owner_portfolio_supersedes_invalid');
+    target = match[1].replace(/^`(.+)`$/, '$1').replace(/^d-(\d+)$/i, 'D-$1');
+    consumed.add(i);
+  }
+  return target;
 }
 
 function extractExplicitQuote(lines) {
@@ -161,7 +174,7 @@ function extractExplicitQuote(lines) {
     const quote = [];
     for (let j = i + 1; j < lines.length; j++) {
       const line = lines[j];
-      if (META_LINE.test(line)) break;
+      if (META_LINE.test(line) && !/^\s{2,}/.test(line)) break;
       if (!line.trim()) {
         if (quote.length) quote.push('');
         consumed.add(j);
@@ -191,11 +204,12 @@ function parseBlock(block) {
   const scope = parseScope(metadataValue(lines, 'scope', block));
   const date = parseDate(metadataValue(lines, 'date', block), rawText);
   const applicability = parseApplicability(metadataValue(lines, 'applicability', block), rawText);
-  const supersedes = parseSupersedes(metadataValue(lines, 'supersedes', block), rawText);
   const explicit = extractExplicitQuote(lines);
+  const supersedes = supersedesMetadata(lines, explicit.consumed, block.structured);
   const body = [];
   for (let i = 0; i < lines.length; i++) {
-    if (explicit.consumed.has(i) || META_LINE.test(lines[i])) continue;
+    const field = META_LINE.exec(lines[i])?.[1].toLowerCase();
+    if (explicit.consumed.has(i) || (field && field !== 'supersedes')) continue;
     body.push(block.structured ? lines[i] : dedent(lines[i]));
   }
   while (body.length && !body[0].trim()) body.shift();
@@ -228,13 +242,6 @@ function portfolioIdOf(row) {
     const provenance = JSON.parse(row.rationale);
     return provenance?.source === 'owner-portfolio' ? provenance.portfolio_id : null;
   } catch { return null; }
-}
-
-function readAllUnifiedRows(dbPath) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return openSqliteLedgerJournal(db).entries('decisions').map(record => record.row);
-  } finally { db.close(); }
 }
 
 function provenance(entry) {
@@ -275,21 +282,101 @@ async function canonicalTarget(path) {
   }
 }
 
-function resolveSupersede(entry, activeRows, portfolioIds) {
-  if (!entry.supersedes) return null;
-  const wanted = entry.supersedes;
-  let target = null;
-  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(wanted)) {
-    target = activeRows.find(row => row.id === wanted);
-  } else if (/^D-\d+$/.test(wanted)) {
-    const id = portfolioIds.get(wanted);
-    target = id && activeRows.find(row => row.id === id);
+// Visit dependencies before corrections regardless of dates or document order.
+// Simulate the active heads so forks, cycles and collisions fail before approval.
+function planImport(entries, rows) {
+  const incoming = new Map(entries.map(e => [e.portfolio_id, e]));
+  const exact = new Map(rows.map(r => [exactKey(r), r]));
+  const portfolio = new Map(rows.map(r => [portfolioIdOf(r), r]));
+  const active = new Set(rows.filter(r => r.status === 'active'));
+  const done = new Map(), visiting = new Set(), plan = [];
+  function visit(entry) {
+    if (done.has(entry)) return done.get(entry);
+    if (visiting.has(entry)) throw new Error('owner_portfolio_supersedes_cycle');
+    visiting.add(entry);
+    const known = exact.get(exactKey(entry));
+    if (portfolio.has(entry.portfolio_id) && portfolio.get(entry.portfolio_id) !== known) throw new Error('owner_portfolio_duplicate_id');
+    let target = null;
+    const ref = entry.supersedes;
+    if (ref) {
+      if (/^D-\d+$/.test(ref)) target = incoming.has(ref) ? visit(incoming.get(ref)) : portfolio.get(ref);
+      else if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref)) target = rows.find(r => r.id === ref.toLowerCase());
+      else {
+        const matches = r => r !== entry && r.scope === entry.scope && normalize(r.topic) === normalize(ref);
+        const candidates = known?.id
+          ? rows.filter(r => r.superseded_by === known.id && matches(r))
+          : [...active].filter(matches);
+        if (candidates.length > 1) throw new Error('owner_portfolio_topic_conflict');
+        target = candidates[0];
+        if (!target) {
+          const deps = entries.filter(matches);
+          if (deps.length > 1) throw new Error('owner_portfolio_topic_conflict');
+          if (deps.length) target = visit(deps[0]);
+        }
+      }
+      if (!target) throw new Error(`owner_portfolio_supersedes_unresolved:${ref}`);
+      if (target.scope !== entry.scope) throw new Error('owner_portfolio_supersedes_scope_mismatch');
+    }
+    if (known) {
+      if (ref && (!known.id || target.superseded_by !== known.id)) throw new Error('owner_portfolio_topic_conflict');
+    } else {
+      if (target && !active.delete(target)) throw new Error(`owner_portfolio_supersedes_unresolved:${ref}`);
+      if ([...active].some(row => topicKey(row) === topicKey(entry))) throw new Error('owner_portfolio_topic_conflict');
+      plan.push({ entry, target });
+      exact.set(exactKey(entry), entry);
+      active.add(entry);
+    }
+    visiting.delete(entry);
+    done.set(entry, known ?? entry);
+    return known ?? entry;
   }
-  if (!target) {
-    target = activeRows.find(row => row.scope === entry.scope && normalize(row.topic) === normalize(wanted));
-  }
-  if (!target) throw new Error(`owner_portfolio_supersedes_unresolved:${wanted}`);
-  return target.id;
+  for (const entry of [...entries].reverse()) visit(entry);
+  return plan;
+}
+
+// The approval API owns its transactions. Run it against a private SQLite
+// in-memory batch, then publish only its appended journal and affected projections
+// under the live BEGIN IMMEDIATE reservation taken before planning.
+function applyBatch(dbPath, entries, actor) {
+  openUnifiedLedger(dbPath).close(); // Initialize or migrate via the ledger itself.
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    const rows = openSqliteLedgerJournal(db).entries('decisions').map(r => r.row);
+    const plan = planImport(entries, rows);
+    if (plan.length) {
+      const staged = `file:/owner-portfolio-${randomUUID()}?vfs=memdb`;
+      const ledger = openUnifiedLedger(staged);
+      try {
+        const batch = new DatabaseSync(staged);
+        let start;
+        try {
+          // Approvals consult the checksummed head, not the SQL projection.
+          // Only existing supersede targets are needed for the dry-run ledger.
+          const targets = new Set(plan.map(p => p.target).filter(r => r?.id));
+          openSqliteLedgerJournal(batch).write(append => {
+            for (const row of targets) append({ collection: 'decisions', entity: row.id, row });
+          });
+          start = batch.prepare('SELECT coalesce(max(rowid),0) AS last FROM ledger_records').get().last;
+          const ids = new Map();
+          for (const { entry, target } of plan) {
+            const proposal = ledger.proposeDecision({ ...entry, rationale: provenance(entry), proposedBy: 'import-owner-decisions' });
+            const row = ledger.approveProposal(proposal.proposal_id, { approvedBy: actor, supersedesId: target?.id ?? ids.get(target) });
+            ids.set(entry, row.id);
+          }
+        } finally { batch.close(); }
+        db.prepare('ATTACH DATABASE ? AS batch').run(staged);
+        db.prepare('INSERT INTO main.ledger_records(line) SELECT line FROM batch.ledger_records WHERE rowid > ? ORDER BY rowid').run(start);
+        db.prepare(`INSERT INTO main.decision_proposals SELECT * FROM batch.decision_proposals WHERE proposal_id IN
+          (SELECT entity FROM batch.ledger_records WHERE rowid > ? AND collection='decision_proposals')`).run(start);
+        db.prepare(`INSERT INTO main.decisions SELECT * FROM batch.decisions WHERE id IN
+          (SELECT entity FROM batch.ledger_records WHERE rowid > ? AND collection='decisions')
+          ON CONFLICT(id) DO UPDATE SET status=excluded.status, superseded_by=excluded.superseded_by`).run(start);
+        db.exec('COMMIT');
+      } finally { ledger.close(); }
+    } else db.exec('COMMIT');
+    return { imported: plan.length, skipped: entries.length - plan.length };
+  } finally { db.close(); } // An uncommitted transaction is rolled back on close.
 }
 
 async function run(options) {
@@ -303,61 +390,9 @@ async function run(options) {
       throw new Error('--export-jsonl must be separate from the portfolio and database');
     }
   }
-  const ledger = openUnifiedLedger(db);
-  let imported = 0;
-  let skipped = 0;
-  try {
-    const activeRows = readActiveUnifiedRows(db);
-    const allRows = readAllUnifiedRows(db);
-    const portfolioIds = new Map();
-    const index = () => {
-      const exact = new Set(allRows.map(exactKey));
-      const topics = new Map();
-      portfolioIds.clear();
-      for (const row of allRows) {
-        const portfolioId = portfolioIdOf(row);
-        if (portfolioId) portfolioIds.set(portfolioId, row.id);
-      }
-      for (const row of activeRows) {
-        const key = topicKey(row);
-        if (!topics.has(key)) topics.set(key, []);
-        topics.get(key).push(row);
-      }
-      return { exact, topics };
-    };
-    // parsePortfolio returns newest corrections first for consumers. Approval
-    // must walk the same chain backwards so a supersede target already exists.
-    for (const entry of [...entries].reverse()) {
-      const state = index();
-      if (state.exact.has(exactKey(entry))) {
-        skipped++;
-        continue;
-      }
-      const supersedesId = resolveSupersede(entry, activeRows, portfolioIds);
-      if (!supersedesId && state.topics.has(topicKey(entry))) {
-        // A same-topic text without an explicit correction is not evidence of
-        // replacement authority. Keep the existing decision and skip it.
-        skipped++;
-        continue;
-      }
-      const proposal = ledger.proposeDecision({ scope: entry.scope, topic: entry.topic,
-        decision: entry.decision, applicability: entry.applicability,
-        rationale: provenance(entry), proposedBy: 'import-owner-decisions' });
-      const approved = ledger.approveProposal(proposal.proposal_id, { approvedBy: actor, supersedesId });
-      if (supersedesId) {
-        const at = activeRows.findIndex(row => row.id === supersedesId);
-        if (at !== -1) activeRows.splice(at, 1);
-      }
-      activeRows.push(approved);
-      allRows.push(approved);
-      portfolioIds.set(entry.portfolio_id, approved.id);
-      imported++;
-    }
-    if (out) await exportSnapshot(db, out);
-  } finally {
-    ledger.close();
-  }
-  return { imported, skipped };
+  const result = applyBatch(db, entries, actor);
+  if (out) await exportSnapshot(db, out);
+  return result;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

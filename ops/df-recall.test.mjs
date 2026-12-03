@@ -149,6 +149,30 @@ test('recall: cross-layer RRF fusion returns shaped, contiguously ranked hits', 
   assert.deepEqual(again, hits);
 });
 
+test('topics rank active entries independently, including entries beyond one MiB', async t => {
+  const { stateDir } = await recallFixture(t);
+  const file = join(stateDir, 'memory', 'topics', 'large.md');
+  const entries = '## mem-000000000001\n> quasar nebula retired\n- superseded_by:mem-000000000002\n' +
+    '## mem-000000000002\n> quasar alone\n## mem-000000000003\n> quasar nebula current\n';
+  const { recall } = await loadRecall();
+  for (const prefix of ['', ' '.repeat(1024 * 1024) + '\n']) {
+    await writeFile(file, prefix + entries);
+    const hits = await recall({ query: 'quasar nebula', paths: { stateDir } });
+    assert.match(hits[0]?.text ?? '', /quasar nebula current/);
+    assert.ok(!hits.some(h => h.text.includes('retired')));
+    assert.deepEqual(await recall({ query: 'retired', paths: { stateDir } }), []);
+  }
+});
+
+test('project-memory records with superseded_by are not recalled', async t => {
+  const { stateDir } = await recallFixture(t);
+  const doc = memoryDocument('darkfactory', 'deadlock archived');
+  doc.sections.pitfalls[0].superseded_by = 'current';
+  await writeFile(join(stateDir, 'project-memory.json'), JSON.stringify(doc));
+  const { recall } = await loadRecall();
+  assert.deepEqual(await recall({ query: 'deadlock', paths: { stateDir } }), []);
+});
+
 test('recall: layer weights fuse a rank-1 ledger hit ahead of a rank-1 archive hit', async t => {
   const mod = await loadRecall();
   const { stateDir } = await recallFixture(t);

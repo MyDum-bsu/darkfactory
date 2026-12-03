@@ -4,15 +4,13 @@
 // df-recall engine before and after a consolidation write plan, and rolls
 // the writes back when the after state fails the rollback contract:
 //   - after.recallAt3 < before.recallAt3, or
-//   - a hard_stop case that passed before the write fails after it.
-// hard_stop cases pin security-critical facts. hardStopFailures reports every
-// still-failing hard stop in the after measurement; hardStopRegressions is the
-// pass-to-fail subset attributable to this write plan and therefore forces
-// rollback. A pre-existing hole cannot be caused by the write and must not
-// make memory permanently unwritable.
+//   - any hard_stop case still fails. A degraded baseline may be healed, but
+//     even an explicit baseline override cannot waive the publication gate.
 // The gate is strictly local and offline: recall itself is read-only and
 // fail-open per layer, so measurements never throw for absent layers.
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { isUtf8 } from 'node:buffer';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -90,30 +88,53 @@ export async function measureRecall({ corpus, paths = {}, env = process.env } = 
   };
 }
 
-function assertWritePlan(stateDir, writes) {
+function assertWritePlan(stateDir, writes, restoring = false) {
   if (!text(stateDir)) throw new Error('memory_exam_state_dir_invalid');
   if (!Array.isArray(writes)) throw new Error('memory_exam_writes_invalid');
   const memoryRoot = resolve(stateDir, 'memory');
   const seen = new Set();
-  return writes.map(write => {
-    if (!text(write?.path) || typeof write.content !== 'string') throw new Error('memory_exam_write_invalid');
+  const plan = writes.map(write => {
+    if (!text(write?.path) || (typeof write.content !== 'string' && !(restoring && write.content === null))) throw new Error('memory_exam_write_invalid');
     const target = resolve(write.path);
     if (target === memoryRoot || !target.startsWith(memoryRoot + sep)) {
       throw new Error('memory_exam_write_outside_memory');
     }
+    if (/^\.(?:exam-|write\.lock)/.test(target.slice(memoryRoot.length + 1))) throw new Error('memory_exam_reserved_path');
     if (seen.has(target)) throw new Error('memory_exam_write_duplicate_target');
     seen.add(target);
     return { path: target, content: write.content };
   });
+  for (const target of seen) {
+    for (let dir = dirname(target); dir !== memoryRoot; dir = dirname(dir)) {
+      if (seen.has(dir)) throw new Error('memory_exam_write_overlapping_targets');
+    }
+  }
+  return plan;
 }
 
 // Atomic file write: temporary file in the same directory + rename, 0600.
+function syncDirectory(path) {
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function ensureDirectory(path) {
+  const first = mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (first) {
+    for (let current = path; ; current = dirname(current)) {
+      syncDirectory(dirname(current));
+      if (current === first) break;
+    }
+  }
+}
+
 function writeAtomic(path, content) {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  ensureDirectory(dirname(path));
   const tmp = join(dirname(path), `.exam-${randomUUID()}.tmp`);
   try {
-    writeFileSync(tmp, content, { mode: 0o600 });
+    writeFileSync(tmp, content, { flag: 'wx', mode: 0o600, flush: true });
     renameSync(tmp, path);
+    syncDirectory(dirname(path));
   } catch (error) {
     rmSync(tmp, { force: true });
     throw error;
@@ -127,7 +148,7 @@ function writeAtomic(path, content) {
 function assertMemoryRoot(memoryRoot) {
   const meta = lstatSync(memoryRoot, { throwIfNoEntry: false });
   if (meta && (meta.isSymbolicLink() || !meta.isDirectory())) throw new Error('memory_exam_memory_root_invalid');
-  mkdirSync(memoryRoot, { recursive: true, mode: 0o700 });
+  ensureDirectory(memoryRoot);
 }
 
 function assertSafeTargetAncestors(memoryRoot, target) {
@@ -144,6 +165,7 @@ function assertSafeTargetAncestors(memoryRoot, target) {
 function lockIsStale(lock) {
   const meta = lstatSync(lock, { throwIfNoEntry: false });
   if (!meta) return false;
+  if (!meta.isFile()) throw new Error('memory_exam_lock_invalid');
   try {
     const holder = JSON.parse(readFileSync(lock, 'utf8'));
     if (Number.isSafeInteger(holder?.pid) && holder.pid > 0) {
@@ -159,32 +181,37 @@ function lockIsStale(lock) {
   return Date.now() - meta.mtimeMs > LOCK_STALE_MS;
 }
 
-// Exclusive lock over the measure-write-measure-restore transaction. Without
-// it two concurrent consolidations could interleave snapshots and restore
-// bytes neither of them wrote. Locks owned by dead processes are reaped.
+// A kernel-backed SQLite reservation serializes stale marker inspection and
+// replacement as well as ordinary writers. Two reapers cannot unlink each
+// other's newly acquired lock. Process death releases the reservation.
 async function acquireLock(memoryRoot) {
   assertMemoryRoot(memoryRoot);
   const lock = join(memoryRoot, '.write.lock');
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      const fd = openSync(lock, 'wx', 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
-      } catch (error) {
-        closeSync(fd);
-        unlinkSync(lock);
-        throw error;
-      }
-      return { fd, lock };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      try {
-        if (lockIsStale(lock)) unlinkSync(lock);
-      } catch { /* another process reaped it first */ }
-      await delay(5);
-    }
+  const mutex = join(memoryRoot, '.exam-mutex.sqlite');
+  for (const suffix of ['', '-journal', '-wal', '-shm']) {
+    const meta = lstatSync(mutex + suffix, { throwIfNoEntry: false });
+    if (meta && !meta.isFile()) throw new Error('memory_exam_lock_invalid');
   }
-  throw new Error('memory_exam_locked');
+  const db = new DatabaseSync(mutex);
+  try {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        if (lockIsStale(lock)) unlinkSync(lock);
+        writeFileSync(lock, JSON.stringify({ pid: process.pid }), { flag: 'wx', mode: 0o600 });
+        return () => {
+          try {
+            if (lstatSync(lock, { throwIfNoEntry: false })?.isFile() && JSON.parse(readFileSync(lock, 'utf8')).pid === process.pid) unlinkSync(lock);
+          } finally { db.close(); }
+        };
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        if (error.code !== 'EEXIST' && error.errcode !== 5) throw error;
+        await delay(5);
+      }
+    }
+    throw new Error('memory_exam_locked');
+  } catch (error) { db.close(); throw error; }
 }
 
 // Apply a consolidation write plan under the recall rollback gate.
@@ -193,58 +220,76 @@ async function acquireLock(memoryRoot) {
 // memory may be a symlink. Snapshot, before/after measurement and any restore
 // all happen inside one exclusive lock, so rollback restores exactly the
 // bytes the before-measurement saw.
-export async function applyWithExamGate({ stateDir, writes, corpusPath = DEFAULT_CORPUS_PATH, env = process.env } = {}) {
-  const plan = assertWritePlan(stateDir, writes);
-  const corpus = loadExamCorpus(corpusPath);
-  const memoryRoot = resolve(stateDir, 'memory');
-  const { fd, lock } = await acquireLock(memoryRoot);
-  try {
-    for (const { path } of plan) assertSafeTargetAncestors(memoryRoot, path);
-    const paths = { stateDir };
-    const before = await measureRecall({ corpus, paths, env });
-    const snapshot = plan.map(({ path }) => {
-      const meta = lstatSync(path, { throwIfNoEntry: false });
-      if (meta && (meta.isSymbolicLink() || !meta.isFile())) throw new Error('memory_exam_target_not_a_file');
-      return { path, content: meta ? readFileSync(path, 'utf8') : null };
-    });
-    const restore = () => {
-      for (const { path, content } of snapshot) {
-        if (content === null) {
-          // Part of the aborted transaction: the file did not exist before
-          // this consolidation, so removing it restores, not deletes, memory.
-          rmSync(path, { force: true });
-        } else {
-          writeAtomic(path, content);
-        }
-      }
-    };
-    let after;
-    try {
-      for (const { path, content } of plan) writeAtomic(path, content);
-      after = await measureRecall({ corpus, paths, env });
-    } catch (error) {
-      // A partial application is never left behind: mid-transaction failure
-      // restores the exact snapshot before the error propagates.
-      restore();
-      throw error;
+function targetMeta(memoryRoot, path) {
+  assertSafeTargetAncestors(memoryRoot, path);
+  const meta = lstatSync(path, { throwIfNoEntry: false });
+  if (meta && !meta.isFile()) throw new Error('memory_exam_target_not_a_file');
+  return meta;
+}
+
+function restore(memoryRoot, snapshot) {
+  for (const { path } of snapshot) targetMeta(memoryRoot, path);
+  for (const { path, content } of snapshot.toReversed()) {
+    if (content !== null) writeAtomic(path, content);
+    else if (lstatSync(path, { throwIfNoEntry: false })) {
+      unlinkSync(path);
+      syncDirectory(dirname(path));
     }
-    const regression = after.recallAt3 < before.recallAt3;
-    const passedBefore = new Set(before.cases.filter(row => row.passed).map(row => row.id));
-    const hardStopRegressions = after.cases
-      .filter(row => row.hardStop && !row.passed && passedBefore.has(row.id))
-      .map(row => row.id);
-    // Rollback contract in a before/after exam: overall recall must not drop
-    // and no hard_stop case may newly fail. A pre-existing hard-stop hole is
-    // reported in hardStopFailures but cannot be caused by the write; treating
-    // it as a write regression would permanently prohibit healing memory.
-    const hardStopFailures = after.hardStopFailures;
-    const rolledBack = regression || hardStopRegressions.length > 0;
-    if (rolledBack) restore();
-    return { rolledBack, regression, before, after, hardStopRegressions, hardStopFailures };
-  } finally {
-    closeSync(fd);
-    unlinkSync(lock);
   }
+}
+
+async function publish(stateDir, memoryRoot, txn, { writes, corpusPath = DEFAULT_CORPUS_PATH, env, allowDegraded }) {
+  const plan = assertWritePlan(stateDir, writes);
+  const measure = { corpus: loadExamCorpus(corpusPath), paths: { stateDir }, env };
+  const before = await measureRecall(measure);
+  const snapshot = plan.map(({ path }) => {
+    if (!targetMeta(memoryRoot, path)) return { path, content: null };
+    const bytes = readFileSync(path);
+    if (!isUtf8(bytes)) throw new Error('memory_exam_target_not_utf8');
+    return { path, content: bytes.toString('utf8') };
+  });
+  writeAtomic(txn, JSON.stringify({ snapshot }));
+  let after;
+  try {
+    for (const { path, content } of plan) writeAtomic(path, content);
+    after = await measureRecall(measure);
+  } catch (error) {
+    restore(memoryRoot, snapshot);
+    unlinkSync(txn);
+    syncDirectory(memoryRoot);
+    throw error;
+  }
+  const regression = after.recallAt3 < before.recallAt3;
+  const hardStopFailures = after.hardStopFailures;
+  const hardStopRegressions = hardStopFailures.filter(id => !before.hardStopFailures.includes(id));
+  const rolledBack = regression || hardStopFailures.length > 0;
+  if (rolledBack) restore(memoryRoot, snapshot);
+  unlinkSync(txn);
+  syncDirectory(memoryRoot);
+  if (rolledBack && before.hardStopFailures.length && allowDegraded !== true) throw new Error('memory_exam_baseline_degraded');
+  return { rolledBack, regression, before, after, hardStopRegressions, hardStopFailures };
+}
+
+// Recover before the caller reads memory to construct a write plan, even if
+// the interrupted bytes would have made that plan appear to be a no-op.
+export async function withExamLock(stateDir, operation) {
+  if (!text(stateDir)) throw new Error('memory_exam_state_dir_invalid');
+  const memoryRoot = resolve(stateDir, 'memory');
+  const release = await acquireLock(memoryRoot);
+  const txn = join(memoryRoot, '.exam-txn.json');
+  try {
+    if (targetMeta(memoryRoot, txn)) {
+      const { snapshot } = JSON.parse(readFileSync(txn, 'utf8'));
+      restore(memoryRoot, assertWritePlan(stateDir, snapshot, true));
+      unlinkSync(txn);
+      syncDirectory(memoryRoot);
+    }
+    return await operation(options => publish(stateDir, memoryRoot, txn, options));
+  } finally { release(); }
+}
+
+export function applyWithExamGate({ stateDir, ...options } = {}) {
+  return withExamLock(stateDir, publish => publish(options));
 }
 
 const usage = `df-memory-exam --state-dir DIR [--corpus PATH]

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -117,6 +118,41 @@ test('structured corrections supersede their target once and repeat imports are 
   } finally { ledger.close(); }
 });
 
+test('prose, header text, quoted blocks and code examples cannot authorize a replacement', () => {
+  for (const body of ['This replaces D-1.', '> supersedes: D-1', '```\nsupersedes: D-1\n```',
+    '- source_quote: |\n  supersedes: D-1']) {
+    const [entry] = parsePortfolio(`## D-2 — Header mentions supersedes: D-1\n${body}`);
+    assert.equal(entry.supersedes, null);
+  }
+});
+
+test('dependency order wins over dates and IDs', t => {
+  const dir = fixture(t), from = join(dir, 'in.md'), db = join(dir, 'ledger.db');
+  writeFileSync(from, '## D-1 — Correction\nsupersedes: D-2\nUse YAML\n## D-2 — Original\nUse CSV');
+  const args = [cli, '--db', db, '--from', from, '--approved-by', 'owner'];
+  assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 2, skipped: 0 });
+  assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 0, skipped: 2 });
+});
+
+test('a late bad reference or topic conflict leaves no new approvals or pending proposals', t => {
+  for (const [body, error] of [
+    ['scope: project:other\nsupersedes: D-1', /scope/],
+    ['supersedes: D-404', /unresolved/],
+    ['supersedes: D-2', /cycle/],
+    ['scope: global', /owner_portfolio_topic_conflict/],
+  ]) {
+    const dir = fixture(t), from = join(dir, 'in.md'), db = join(dir, 'ledger.db');
+    writeFileSync(from, `## D-1 — Format\nOld\n## D-2 — Format\n${body}\nNew`);
+    const args = [cli, '--db', db, '--from', from, '--approved-by', 'owner'];
+    assert.match(invoke(process.execPath, args, {}, 1).stderr, error);
+    const ledger = openUnifiedLedger(db);
+    try {
+      assert.deepEqual(ledger.queryRelevantDecisions(), []);
+      assert.deepEqual(ledger.listPendingProposals(), []);
+    } finally { ledger.close(); }
+  }
+});
+
 test('missing, valueless or whitespace-only approval fails before any file access', t => {
   const dir = fixture(t);
   const db = join(dir, 'unified-ledger.db');
@@ -141,7 +177,7 @@ test('repeat import adds zero; private JSONL snapshot preserves all active proje
   approve(ledger, 'global', ' Old   rule ', 'Keep it');
   ledger.proposeDecision({ scope: 'global', topic: 'Pending', decision: 'Not approved', proposedBy: 'operator' });
   ledger.close();
-  writeFileSync(from, '1. **old rule**: Must not replace it\n2. **Launch**: Review first\n3. **Back up**\n4. **BACK  UP**\n');
+  writeFileSync(from, '1. **old rule**: Keep it\n2. **Launch**: Review first\n3. **Back up**\n4. **BACK  UP**\n');
   const args = [cli, '--db', db, '--from', from, '--approved-by', 'Owner One', '--export-jsonl', out];
   assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 2, skipped: 2 });
   const snapshot = text(out);
@@ -164,6 +200,39 @@ test('repeat import adds zero; private JSONL snapshot preserves all active proje
   updated.close();
   assert.match(invoke(process.execPath, args, {}, 1).stderr, /cannot represent scope area:legal/);
   assert.equal(text(out), snapshot);
+});
+
+test('explicit topic references replay idempotently and cannot collide with a different active topic', t => {
+  const dir = fixture(t), db = join(dir, 'ledger.db'), from = join(dir, 'in.md');
+  const ledger = openUnifiedLedger(db);
+  const old = approve(ledger, 'global', 'Diagnostics', 'Use CSV');
+  const keep = approve(ledger, 'global', 'Keep this', 'Intact');
+  ledger.close();
+  const args = [cli, '--db', db, '--from', from, '--approved-by', 'owner'];
+  writeFileSync(from, `## D-1 — Keep this\nsupersedes: ${old.id}\nNew text`);
+  assert.match(invoke(process.execPath, args, {}, 1).stderr, /owner_portfolio_topic_conflict/);
+  writeFileSync(from, '## D-2 — New format\nsupersedes: Diagnostics\nUse YAML');
+  assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 1, skipped: 0 });
+  assert.deepEqual(JSON.parse(invoke(process.execPath, args).stdout), { imported: 0, skipped: 1 });
+  const result = openUnifiedLedger(db);
+  try { assert.deepEqual(result.queryRelevantDecisions().map(r => r.decision).sort(), [keep.decision, 'Use YAML']); }
+  finally { result.close(); }
+});
+
+test('a SQLite projection failure rolls back all journal and proposal changes', t => {
+  const dir = fixture(t), db = join(dir, 'ledger.db'), from = join(dir, 'in.md');
+  openUnifiedLedger(db).close();
+  const raw = new DatabaseSync(db);
+  try {
+    raw.exec(`CREATE TRIGGER refuse BEFORE INSERT ON decisions WHEN NEW.topic='Second'
+      BEGIN SELECT RAISE(ABORT, 'fixture projection failure'); END`);
+    writeFileSync(from, '## D-1 — First\nOne\n## D-2 — Second\nTwo');
+    assert.match(invoke(process.execPath, [cli, '--db', db, '--from', from, '--approved-by', 'owner'], {}, 1).stderr,
+      /fixture projection failure/);
+    for (const table of ['ledger_records', 'decisions', 'decision_proposals']) {
+      assert.equal(raw.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
+    }
+  } finally { raw.close(); }
 });
 
 test('bash syntax for both scheduled scripts', () => {

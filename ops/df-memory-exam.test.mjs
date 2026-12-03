@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applyWithExamGate, loadExamCorpus, measureRecall, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
+import { applyWithExamGate, withExamLock, loadExamCorpus, measureRecall, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
 
 const CLI = new URL('./df-memory-exam.mjs', import.meta.url).pathname;
 
@@ -141,11 +141,7 @@ test('a recallAt3 regression without hard stops still rolls back and removes new
   assert.equal(readFileSync(join(topics, 'z-original.md'), 'utf8'), 'the soft olive rule of pairing endures\n');
 });
 
-test('hard_stop semantics: newly lost hard stops roll back; pre-existing holes are diagnostic', async t => {
-  // A hard-stop hole that already existed before consolidation cannot have
-  // been caused by the write. It remains visible in hardStopFailures, but must
-  // not make memory permanently unwritable; only a pass-to-fail transition is
-  // a consolidation regression.
+test('degraded memory must fully heal even with explicit baseline override', async t => {
   const stateDir = stateDirOf(t);
   const topics = seed(stateDir, { 'a.md': 'sacred zebra rule holds\n' });
   const brokenCorpus = corpusFixture(t, [
@@ -153,12 +149,17 @@ test('hard_stop semantics: newly lost hard stops roll back; pre-existing holes a
     { id: 'ghost', query: 'unwritten melon fact', expect: ['melon'], hard_stop: true },
   ]);
   const target = join(topics, 'innocent.md');
-  const preExisting = await applyWithExamGate({ stateDir, writes: [{ path: target, content: 'harmless cedar note\n' }], corpusPath: brokenCorpus });
-  assert.equal(preExisting.rolledBack, false);
+  const options = { stateDir, writes: [{ path: target, content: 'harmless cedar note\n' }], corpusPath: brokenCorpus };
+  await assert.rejects(applyWithExamGate(options), /memory_exam_baseline_degraded/);
+  const preExisting = await applyWithExamGate({ ...options, allowDegraded: true });
+  assert.equal(preExisting.rolledBack, true);
   assert.equal(preExisting.regression, false);
   assert.deepEqual(preExisting.hardStopRegressions, []);
   assert.deepEqual(preExisting.hardStopFailures, ['ghost']);
-  assert.equal(readFileSync(target, 'utf8'), 'harmless cedar note\n');
+  assert.equal(statSync(target, { throwIfNoEntry: false }), undefined);
+  const healed = await applyWithExamGate({ ...options, writes: [{ path: target, content: 'unwritten melon fact\n' }] });
+  assert.equal(healed.rolledBack, false);
+  assert.deepEqual(healed.after.hardStopFailures, []);
   // Now lose the sacred fact while recallAt3 stays flat: before 2/3 pass
   // (soft fails), after 2/3 pass (soft now found, sacred lost).
   const stateDir2 = stateDirOf(t);
@@ -196,6 +197,29 @@ test('the write lock is exclusive but dead-process locks are reaped', async t =>
   const gate = await applyWithExamGate({ stateDir, writes: [{ path: join(topics, 'b.md'), content: 'x\n' }], corpusPath });
   assert.equal(gate.rolledBack, false);
   assert.equal(statSync(lock, { throwIfNoEntry: false }), undefined, 'lock released after the transaction');
+});
+
+test('releasing a transaction never unlinks a different holder marker', async t => {
+  const stateDir = stateDirOf(t), lock = join(stateDir, 'memory', '.write.lock');
+  const replacement = JSON.stringify({ pid: 2147483647 });
+  await withExamLock(stateDir, () => writeFileSync(lock, replacement));
+  assert.equal(readFileSync(lock, 'utf8'), replacement);
+});
+
+test('a dead writer snapshot is restored before the next baseline measurement', async t => {
+  const stateDir = stateDirOf(t);
+  const topics = seed(stateDir, { 'a.md': 'uncommitted', 'new.md': 'uncommitted' });
+  const memory = join(stateDir, 'memory');
+  const txn = join(memory, '.exam-txn.json');
+  writeFileSync(txn, JSON.stringify({ snapshot: [
+    { path: join(topics, 'a.md'), content: 'sacred zebra rule holds\n' },
+    { path: join(topics, 'new.md'), content: null },
+  ] }));
+  writeFileSync(join(memory, '.write.lock'), JSON.stringify({ pid: 2147483647 }));
+  const gate = await applyWithExamGate({ stateDir, writes: [], corpusPath: corpusFixture(t, pair) });
+  assert.deepEqual(gate.before.hardStopFailures, []);
+  assert.equal(readFileSync(join(topics, 'a.md'), 'utf8'), 'sacred zebra rule holds\n');
+  for (const path of [join(topics, 'new.md'), txn]) assert.equal(statSync(path, { throwIfNoEntry: false }), undefined);
 });
 
 test('a mid-transaction failure restores the snapshot instead of leaving partial writes', async t => {

@@ -9,7 +9,8 @@
 // an empty layer, never an error. No network is used and secret-shaped strings
 // are redacted before anything is emitted.
 
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -23,7 +24,6 @@ const BOOLEAN_OPTIONS = new Set(['json']);
 const WORD = /[\p{L}\p{N}_]+/gu;
 const MAX_QUERY_TOKENS = 32;
 const MAX_TEXT_CHARS = 240;
-const MAX_TOPIC_BYTES = 1024 * 1024;
 const RRF_K = 60;
 const DEFAULT_TOP = 8;
 const MAX_TOP = 100;
@@ -39,11 +39,13 @@ const SECRET_PATTERNS = [
   /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g,
   /\bya29\.[0-9A-Za-z_-]{10,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/g,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
 ];
 
-function redactSecrets(text) {
+export function redactSecrets(text) {
   let out = String(text ?? '');
   for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, '[redacted]');
   return out;
@@ -149,12 +151,46 @@ async function ledgerLayer({ path, tokens, project, poolSize }) {
   return { status: 'ok', hits };
 }
 
-function topicSnippet(content, tokens) {
-  const lines = content.split('\n').map(line => line.trim()).filter(Boolean);
-  for (const line of lines) {
-    if (tokenOverlap(tokens, line) > 0) return line;
-  }
-  return lines[0] ?? '';
+// Stream notes of any size. Keep only the bounded best hits and the current
+// entry's token set/snippet until its trailing supersession marker is known.
+const topicOrder = (a, b) => b.score - a.score || cmpAsc(a.id, b.id);
+async function scoreTopic(file, name, tokens, poolSize) {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return [];
+    const best = [];
+    let id = name, snippet = '', lineScore = 0, retired = false;
+    const matched = new Set();
+    const finish = () => {
+      if (retired || !matched.size) return;
+      best.push({ id, text: snippet, score: matched.size, at: info.mtime.toISOString() });
+      best.sort(topicOrder);
+      if (best.length > poolSize) best.pop();
+    };
+    for await (const line of handle.readLines()) {
+      const header = /^## (mem-[0-9a-f]{12})$/.exec(line);
+      if (header) {
+        if (id !== name) finish(); // A structured file's preamble is not an entry.
+        id = `${name}#${header[1]}`;
+        matched.clear();
+        lineScore = 0;
+        retired = false;
+      } else if (/^- superseded_by:/.test(line)) {
+        retired = true;
+      } else if (!retired) {
+        const words = new Set(line.toLowerCase().match(WORD));
+        const overlap = tokens.filter(token => words.has(token));
+        for (const token of overlap) matched.add(token);
+        if (overlap.length > lineScore) {
+          lineScore = overlap.length;
+          snippet = cleanText(line);
+        }
+      }
+    }
+    finish(); // Also handles legacy notes without any entry headers.
+    return best;
+  } finally { await handle.close(); }
 }
 
 // Layer 2: owner memory topic notes, one markdown file per topic.
@@ -162,24 +198,15 @@ async function topicsLayer({ dir, tokens, poolSize }) {
   const entries = await readdir(dir).catch(() => null);
   if (entries === null) return { status: 'absent', hits: [] };
   const scored = [];
+  let status = 'ok';
   for (const name of entries.filter(entry => entry.endsWith('.md')).sort()) {
     const file = join(dir, name);
-    const info = await stat(file).catch(() => null);
-    if (!info?.isFile() || info.size > MAX_TOPIC_BYTES) continue;
-    const content = await readFile(file, 'utf8').catch(() => null);
-    if (content === null) continue;
-    const score = tokenOverlap(tokens, content);
-    if (score > 0) scored.push({ name, content, at: info.mtime.toISOString(), score });
+    try { scored.push(...await scoreTopic(file, name, tokens, poolSize)); }
+    catch { status = 'error'; }
   }
-  scored.sort((a, b) => b.score - a.score || cmpAsc(a.name, b.name));
-  const hits = scored.slice(0, poolSize).map(({ name, content, at }) => ({
-    layer: 'topics',
-    id: name,
-    at,
-    project: null,
-    text: topicSnippet(content, tokens),
-  }));
-  return { status: 'ok', hits };
+  scored.sort(topicOrder);
+  const hits = scored.slice(0, poolSize).map(({ id, text, at }) => ({ layer: 'topics', id, text, at, project: null }));
+  return { status, hits };
 }
 
 // Layer 3: project memory entries flattened across all sections. A document
@@ -198,7 +225,7 @@ async function memoryLayer({ path, tokens, project, poolSize }) {
   }
   const entries = [];
   const push = entry => {
-    if (entry !== null && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.text === 'string') {
+    if (entry !== null && typeof entry === 'object' && !Array.isArray(entry) && !entry.superseded_by && typeof entry.text === 'string') {
       entries.push(entry);
     }
   };
