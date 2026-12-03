@@ -10,6 +10,7 @@ const exec = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const spec = join(here, 'ControllerProtocol.tla');
 const previewFaults = { TimeoutVsReturn: 'ReturnPreventsPromote', ShaSwap: 'PreviewBoundToSubject', ProtectedTimeout: 'NoProtectedEffectByTimeout' };
+const auditFaults = { CreditUncheckedCopy: 'RestoreCreditRequiresVerifiedSnapshot', PromoteDrift: 'BaselineChangeRequiresOwner' };
 const walMutants = ['SingleLiveWriter', 'NoDuplicateSpawn', 'NoStaleCommit',
   'NoWatermarkRegression', 'NoBlindRoundClose'];
 const productionMutants = { hc: 'HcReceiptAttested', scope: 'ScopeLocksDisjoint',
@@ -27,7 +28,8 @@ export async function runTlc(module, config) {
     await copyFile(spec, join(scratch, 'ControllerProtocol.tla'));
     if (module !== spec) await copyFile(module, join(scratch, basename(module)));
     await writeFile(join(scratch, 'Model.cfg'), config);
-    const args = ['-XX:+UseParallelGC', '-XX:ActiveProcessorCount=2', '-Xmx512m', '-jar', jar,
+    // TLC extracts standard modules into java.io.tmpdir; concurrent cases must not share them.
+    const args = [`-Djava.io.tmpdir=${scratch}`, '-XX:+UseParallelGC', '-XX:ActiveProcessorCount=2', '-Xmx512m', '-jar', jar,
       '-workers', '1', '-deadlock', '-metadir', join(scratch, 'states'), '-config', 'Model.cfg', basename(module)];
     try {
       const r = await exec('java', args, { cwd: scratch, timeout: 25_000, maxBuffer: 4 << 20 });
@@ -48,15 +50,16 @@ export function requireGreen({ code, out }) {
 // Configurations come from the installed verifier, not the candidate's scripts.
 export function expectedMutants(model) {
   if (model === 'specs/tla/ControllerProtocol.tla') return [...walMutants, ...Object.values(productionMutants)];
+  if (model === 'specs/tla/RecoveryAudit.tla') return Object.values(auditFaults);
   if (model === 'specs/tla/OwnerPreview.tla') return Object.values(previewFaults);
   if (model === 'specs/tla/OwnerTwin.tla') return ['ShadowNotAuthoritative'];
   return [];
 }
 
 export async function trustedModelCases(model) {
-  if (!['OwnerTwin', 'ControllerProtocol', 'OwnerPreview'].includes(model)) return null;
+  if (!['OwnerTwin', 'ControllerProtocol', 'OwnerPreview', 'RecoveryAudit'].includes(model)) return null;
   const cfg = await readFile(join(here, `${model}.cfg`), 'utf8');
-  if (model === 'OwnerPreview') return [{ cfg }, ...Object.entries(previewFaults).map(([fault, invariant]) =>
+  if (model === 'OwnerPreview' || model === 'RecoveryAudit') return [{ cfg }, ...Object.entries(model === 'OwnerPreview' ? previewFaults : auditFaults).map(([fault, invariant]) =>
     ({ fault, invariant, cfg: `${cfg}\nCONSTANT Fault = "${fault}"\n` }))];
   if (model === 'OwnerTwin') return [{ cfg }, { cfg: `${cfg}\nCONSTANT AllowShadowAuthority = TRUE\n`, invariant: 'ShadowNotAuthoritative' }];
   const safety = [...new Set(Object.values(productionMutants))].filter(i => !cfg.split('\n').includes(`INVARIANT ${i}`))
@@ -88,7 +91,11 @@ async function main() {
   const [normal, ...faults] = await trustedModelCases('OwnerPreview');
   requireGreen(await runTlc(preview, normal.cfg));
   console.log('OwnerPreview base: OK');
-  const cases = [...mutants.map(m => [spec, m]), [twin, twinMutant], ...faults.map(m => [preview, m])];
+  const audit = join(here, 'RecoveryAudit.tla');
+  const [auditBase, ...auditMutants] = await trustedModelCases('RecoveryAudit');
+  requireGreen(await runTlc(audit, auditBase.cfg));
+  console.log('RecoveryAudit base: OK');
+  const cases = [...mutants.map(m => [spec, m]), [twin, twinMutant], ...faults.map(m => [preview, m]), ...auditMutants.map(m => [audit, m])];
   // Each independent TLC process uses two cores and up to 512 MiB of heap.
   const slots = Math.max(1, Math.floor(Math.min(availableParallelism() / 2,
     Math.min(freemem(), process.availableMemory()) / (768 * 2 ** 20))));
@@ -98,7 +105,7 @@ async function main() {
   }
   const seconds = (performance.now() - start) / 1000;
   if (seconds > 30) throw new Error(`TLC budget exceeded: ${seconds.toFixed(1)}s > 30s`);
-  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, 1/1 OwnerTwin mutant caught, 3/3 OwnerPreview mutants caught, ${seconds.toFixed(1)}s`);
+  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, 1/1 OwnerTwin mutant caught, 3/3 OwnerPreview mutants caught, 2/2 RecoveryAudit mutants caught, ${seconds.toFixed(1)}s`);
   // This is the existing integration entry point; do not leave trace tests orphaned.
   // conformance.test.mjs invokes this gate inside node:test. Inheriting its
   // child marker makes `node --test` silently skip the entire nested suite.

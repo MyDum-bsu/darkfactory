@@ -1,6 +1,7 @@
 // node ops/factory-dispatch.mjs --config /operator/fleet.yaml [--allow-live-pilot]
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -152,19 +153,44 @@ export async function launchProject(p, { allowLive = false, factory = runFactory
   });
 }
 
+// One receipt per completed outer-loop pass. tick is process-local;
+// checkedSlots counts eligibility checks (including active/backed-off slots),
+// not HTTP requests. A failed poll still proves progress, but not health.
+export function completedRounds(stateDir, checkedSlots) {
+  let tick = 0, errors = 0;
+  const path = join(stateDir, 'dispatcher-round.json');
+  return {
+    error() { errors++; },
+    async run(pass, signal) {
+      const { active } = await pass();
+      if (signal?.aborted) return; // drain can interrupt admission mid-pass
+      const receipt = { schema: 'df-dispatch-round.v1', tick: ++tick, timestamp: new Date().toISOString(),
+        activeSlots: active, checkedSlots, outcome: errors ? 'degraded' : 'ok' };
+      errors = 0;
+      const pending = `${path}.${randomUUID()}`;
+      try {
+        await writeFile(pending, JSON.stringify(receipt) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+        await rename(pending, path);
+      } finally { await rm(pending, { force: true }); }
+      return receipt;
+    },
+  };
+}
+
 async function main(argv) {
   const { values } = parseArgs({ args: argv, options: { config: { type: 'string' }, 'allow-live-pilot': { type: 'boolean' } } });
   const opts = { allowLive: values['allow-live-pilot'] === true };
   const fleet = await loadFleet(values.config, opts);
+  const rounds = completedRounds(fleet.projects[0].state, fleet.projects.length);
   const d = createDispatcher({ ...fleet, poll: pollProject, launch: (p, { signal }) => launchProject(p, { ...opts, signal }),
-    onError: (p, e) => console.error(`${p.repo_id}: ${e.message}`) });
+    onError: (p, e) => { rounds.error(); console.error(`${p.repo_id}: ${e.message}`); } });
   const ac = new AbortController();
   let shutdown;
   const stop = () => { ac.abort(); shutdown ??= d.drain(); };
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   try {
     while (!ac.signal.aborted) {
-      await d.tick();
+      await rounds.run(d.tick, ac.signal);
       await delay(fleet.intervalMs, null, { signal: ac.signal }).catch(e => { if (!ac.signal.aborted) throw e; });
     }
   } finally {

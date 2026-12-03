@@ -5,14 +5,17 @@
 // [{target,replacement}]}; evidence of a replacement nominates a deletion,
 // it does NOT authorize one. --dream reads morning reports for tier 4.
 import { readFileSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { roleInvoked, SCORE_ROLES } from '../board_pipeline/model-scorecard.mjs';
 import { TELEMETRY_SCHEMA } from '../board_pipeline/telemetry.mjs';
 import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
+import { verifiedLedgerRestore } from './df-sec-watch.mjs';
+import { roundStatus } from './local/round-freshness.mjs';
 import { runExam } from './df-dream.mjs';
 
-const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--now ISO] [--cto-brief] [--expected-repo ID] (journal/report paths and repo IDs repeatable)
+const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--now ISO] [--cto-brief] [--expected-repo ID] [--expected-host ID --security-report watch.json] (journal/report paths and repo IDs repeatable)
 df-weekly-audit --cto-brief WEEKLY.json projects a saved audit report as a typed CTO brief.
 Schedule on Sundays (e.g. 0 6 * * 0 UTC). Stdout contains private draft proposals; nothing is enqueued or applied.`;
 const DAY = 86_400_000;
@@ -200,19 +203,68 @@ function recurringSkillEdits(causes) {
   return [...edits.values()].filter(edit => edit.before !== edit.after);
 }
 
+// Host coverage measures observations, not green days. A failed check covers
+// a host and contributes findings. No report is not evidence of no findings.
+function securityAudit(expectedHosts, reports, end, inWindow) {
+  if (!Array.isArray(expectedHosts) || !expectedHosts.every(repoId)) throw new Error('expected_hosts_invalid');
+  const hosts = [...new Set(expectedHosts)].sort(compare);
+  const latest = new Map();
+  let lastVerifiedRestore = null;
+  for (const r of reports) {
+    const at = Date.parse(r?.observedAt);
+    if (r?.schema !== 'df-sec-watch-report.v1' || !repoId(r.host) || !Number.isFinite(at) ||
+        typeof r.dryRun !== 'boolean' || !Array.isArray(r.alerts) || r.ok !== (r.alerts.length === 0) ||
+        !Array.isArray(r.observed?.sqlite)) throw new Error('security_report_invalid');
+    if (!hosts.includes(r.host)) throw new Error('security_host_not_enrolled');
+    if (at > end || r.dryRun) continue;
+    if (!latest.has(r.host) || at >= Date.parse(latest.get(r.host).observedAt)) latest.set(r.host, r);
+    for (const { path, restore, error, restoreError } of r.observed.sqlite) {
+      if (!restore) continue;
+      if (!verifiedLedgerRestore(restore, at) || !text(path) || error || restoreError) {
+        throw new Error('security_restore_receipt_invalid');
+      }
+      if (!lastVerifiedRestore || Date.parse(restore.verifiedAt) > Date.parse(lastVerifiedRestore.receipt.verifiedAt)) {
+        lastVerifiedRestore = { host: r.host, path, receipt: restore };
+      }
+    }
+  }
+  const covered = hosts.filter(h => latest.has(h) && inWindow(latest.get(h).observedAt));
+  const missed = hosts.filter(h => !covered.includes(h));
+  const openFindings = [], rounds = [];
+  for (const host of hosts) {
+    const report = latest.get(host), round = report?.observed.dispatcher;
+    const status = roundStatus(round?.receipt, round?.maxAgeMs, end);
+    rounds.push([host, { status: !round?.receipt && round?.status === 'invalid' ? 'invalid' : status,
+      receipt: round?.receipt ?? null }]);
+    for (const alert of report?.alerts ?? []) {
+      if (!text(alert?.type) || !text(alert.severity)) throw new Error('security_alert_invalid');
+      openFindings.push({ ...alert, host, observedAt: report.observedAt, regression: 'ops/df-sec-watch.test.mjs',
+        ...(alert.type === 'sqlite_restore_failed' ? { mutant: 'RecoveryAudit.CreditUncheckedCopy' } :
+          alert.type.startsWith('git_canon_') ? { mutant: 'RecoveryAudit.PromoteDrift' } : {}) });
+    }
+  }
+  return { hostCoverage: { covered, missed, total: hosts.length, rate: rate(covered.length, hosts.length) },
+    lastVerifiedRestore, openFindings, dispatcherRounds: Object.fromEntries(rounds) };
+}
+
 export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], finops = [], expectedRepos = [], skills,
-  workarounds = [], ownerEvidence = [], releaseRadar } = {}) {
+  workarounds = [], ownerEvidence = [], releaseRadar, expectedHosts = [], securityReports = [] } = {}) {
   const end = Date.parse(now), since = end - 7 * DAY;
   if (!Number.isFinite(end)) throw new Error('Invalid audit clock');
   const inWindow = at => { const ms = Date.parse(at); return ms > since && ms <= end; };
   const attempts = weeklyAttempts(telemetry, inWindow);
   const coverage = repoCoverage(attempts, expectedRepos);
+  const security = securityAudit(expectedHosts, securityReports, end, inWindow);
   const metrics = quality(attempts);
   const spend = finances(finops, inWindow, since);
   const proposals = metrics.topReworkCauses.map(evidence => guard(`Catch ${evidence.cause} before handoff`, evidence,
     'Replay a failing round in an offline regression test: reject the bad candidate and pass its corrected counterpart.'));
   if (coverage.missingRepos.length) proposals.push({ priority: 1, kind: 'coverage_gap', status: 'draft',
     missingRepos: coverage.missingRepos, evidence: 'Zero closed fleet telemetry attempts in the audit window.' });
+  for (const finding of security.openFindings.filter(f => f.type.startsWith('git_canon_') && f.type !== 'git_canon_check_failed')) {
+    proposals.push({ priority: 1, kind: 'baseline_review', status: 'pending_owner_approval', evidence: finding,
+      acceptance: 'Investigate drift. Keep the pinned baseline unless the owner explicitly approves the specific replacement.' });
+  }
   for (const vm of spend.deadLoads) proposals.push(guard(`Detect idle running compute: ${vm.resourceId}`, vm,
     'A no-task fixture must raise one idle alert; a claimed-task fixture must raise none. Do not stop resources.'));
   for (const edit of skills ?? recurringSkillEdits(metrics.topReworkCauses)) proposals.push(skillProposal(edit));
@@ -231,7 +283,7 @@ export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], fi
     boardCauses.set(cause, (boardCauses.get(cause) ?? 0) + 1);
   }
   return { window: { sinceExclusive: new Date(since).toISOString(), untilInclusive: new Date(end).toISOString() },
-    ...metrics, coverage, finops: spend, proposals, topBoardCauses: rankedCauses(boardCauses),
+    ...metrics, coverage, security, finops: spend, proposals, topBoardCauses: rankedCauses(boardCauses),
     ...(releaseRadar === undefined ? {} : { releaseRadar: checkedRadar(releaseRadar) }) };
 }
 
@@ -260,6 +312,15 @@ export function buildCtoEvolutionBrief(report) {
     const missing = gap.missingRepos.filter(repoId), shown = missing.slice(0, 8);
     if (shown.length) sections.push(`Zero closed fleet telemetry attempts (expected repos): ${shown.map(quote).join(', ')}` +
       (missing.length > shown.length ? ` (+${missing.length - shown.length} more in the audit)` : ''));
+  }
+  const security = report.security;
+  if (security?.hostCoverage?.total) {
+    const { covered, missed, total } = security.hostCoverage;
+    sections.push(`Security host coverage: ${covered.length}/${total}; missed: ${missed.slice(0, 8).map(quote).join(', ') || 'none'}.`);
+    const restore = security.lastVerifiedRestore;
+    sections.push(restore ? `Last verified local ledger restore: ${quote(restore.host)}, ${quote(restore.receipt.verifiedAt)}, SHA-256 ${quote(restore.receipt.sha256)}.` : 'No verified local ledger restore receipt.');
+    section('Open security findings', security.openFindings, f => `${quote(f.host)}: ${quote(f.type)}; regression: ${quote(f.regression)}`);
+    section('Dispatcher round freshness', Object.entries(security.dispatcherRounds), ([host, r]) => `${quote(host)}: ${quote(r.status)}`);
   }
   if (!sections.length) return null;
   const scores = [];
@@ -291,20 +352,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const paths = { type: 'string', multiple: true };
     const { values: v, positionals } = parseArgs({ allowPositionals: true, options: { telemetry: paths, finops: paths, dream: paths,
-      'expected-repo': paths, inventory: { type: 'string' }, 'release-radar': { type: 'string' }, now: { type: 'string' }, 'cto-brief': { type: 'boolean' },
+      'expected-repo': paths, 'expected-host': paths, 'security-report': paths, inventory: { type: 'string' }, 'release-radar': { type: 'string' }, now: { type: 'string' }, 'cto-brief': { type: 'boolean' },
       help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
       const emit = report => {
         const brief = v['cto-brief'] ? buildCtoEvolutionBrief(report) : null;
-        console.log(JSON.stringify(v['cto-brief'] ? { actionable: brief !== null, brief } : report));
+        return pipeline([JSON.stringify(v['cto-brief'] ? { actionable: brief !== null, brief } : report) + '\n'], process.stdout);
       };
       if (positionals.length) {
         const other = Object.keys(v).some(key => key !== 'cto-brief' && v[key] !== undefined);
         if (!v['cto-brief'] || positionals.length !== 1 || other) throw new Error(usage);
         const report = JSON.parse(readFileSync(positionals[0], 'utf8'));
         if (!Array.isArray(report?.topReworkCauses) || !Array.isArray(report.topFailureCauses) || !Array.isArray(report.proposals)) throw new Error('weekly_report_invalid');
-        emit(report);
+        await emit(report);
       } else {
         if (!v.telemetry?.length) throw new Error(usage);
         const inventory = v.inventory ? JSON.parse(readFileSync(v.inventory, 'utf8')) : {};
@@ -313,7 +374,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           return report.rolledBack === false ? report.learned : [];
         });
         const releaseRadar = v['release-radar'] === undefined ? undefined : JSON.parse(readFileSync(v['release-radar'], 'utf8'));
-        emit(weeklyAudit({ now: v.now, telemetry: readJournal(v.telemetry), finops: readJournal(v.finops),
+        await emit(weeklyAudit({ now: v.now, telemetry: readJournal(v.telemetry), finops: readJournal(v.finops),
+          expectedHosts: v['expected-host'], securityReports: (v['security-report'] ?? []).map(path => JSON.parse(readFileSync(path, 'utf8'))),
           expectedRepos: v['expected-repo'], skills: inventory.skills, workarounds: inventory.workarounds, ownerEvidence, releaseRadar }));
       }
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic read-only security drift watch. Baseline schema:
+// Security drift watch (read-only unless a local ledger backup is enrolled). Baseline schema:
 // {
 //   "schema":"df-sec-baseline.v1",
 //   "network":{"publicListeners":[{"protocol":"tcp4","address":"0.0.0.0","port":22}]},
@@ -9,12 +9,14 @@
 //   "sqlite":[{"path":"/var/lib/app.db","integrity":"ok"}]
 // }
 // Secret bytes are streamed only into the digest primitive. They are never
-// parsed, stored in the report, or printed. --dry-run reports drift but exits zero.
+// parsed, stored in the report, or printed. Dry-run suppresses backup writes, not failures.
+import { roundStatus } from './local/round-freshness.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 
@@ -138,11 +140,21 @@ export function validateBaseline(raw) {
   const sqlite = requiredArray(raw.sqlite, 'sqlite').map((row, i) => {
     if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`sqlite[${i}] must be an object`);
     if (row.integrity !== undefined && row.integrity !== 'ok') fail(`sqlite[${i}].integrity must be ok`);
+    if (row.backupDir !== undefined || row.kind !== undefined) {
+      if (row.kind !== 'decision-ledger') fail('sqlite backup enrollment requires kind decision-ledger');
+      absolutePath(row.backupDir, 'sqlite.backupDir');
+      if ([...secrets, ...sshFiles].some(s => resolve(s.path) === resolve(row.path))) fail('sqlite backup overlaps sensitive inventory');
+    }
     return { ...row, path: absolutePath(row.path, `sqlite[${i}].path`), integrity: row.integrity ?? 'ok' };
   }).sort((a, b) => compare(a.path, b.path));
   const sqlitePaths = new Set(sqlite.map(row => row.path));
   if (sqlitePaths.size !== sqlite.length) fail('sqlite contains duplicate paths');
-  return { schema: raw.schema, network: { publicListeners }, ssh: { directories: sshDirectories, files: sshFiles }, secrets, gitCanon, sqlite };
+  if (raw.host !== undefined && (typeof raw.host !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(raw.host))) fail('host invalid');
+  if (raw.dispatcher !== undefined) {
+    absolutePath(raw.dispatcher?.path, 'dispatcher.path');
+    if (!Number.isSafeInteger(raw.dispatcher.maxAgeMs) || raw.dispatcher.maxAgeMs < 1) fail('dispatcher.maxAgeMs invalid');
+  }
+  return { ...(raw.host === undefined ? {} : { host: raw.host }), ...(raw.dispatcher ? { dispatcher: raw.dispatcher } : {}), schema: raw.schema, network: { publicListeners }, ssh: { directories: sshDirectories, files: sshFiles }, secrets, gitCanon, sqlite };
 }
 
 function parseIpv6(lower) {
@@ -388,7 +400,8 @@ async function collectGitCanon(baseline, { gitExec = defaultGitExec } = {}) {
   return rows.sort((a, b) => compare(a.name, b.name));
 }
 
-async function collectSqlite(baseline, { database } = {}) {
+async function collectSqlite(baseline, options) {
+  const { database, dryRun } = options;
   if (!baseline.sqlite.length) return [];
   const Database = database ?? (await import('node:sqlite')).DatabaseSync;
   const rows = [];
@@ -398,7 +411,19 @@ async function collectSqlite(baseline, { database } = {}) {
       db = new Database(entry.path, { readOnly: true });
       const result = db.prepare('PRAGMA integrity_check').all();
       const values = result.map(row => String(row.integrity_check ?? row.integrityCheck ?? Object.values(row)[0]));
-      rows.push({ path: entry.path, integrity: values.join(';'), rows: result.length });
+      const row = { path: entry.path, integrity: values.join(';'), rows: result.length };
+      if (entry.backupDir && row.integrity === 'ok') {
+        if (dryRun) row.restoreError = 'dry_run_not_verified';
+        else try {
+          const { drillLedger } = await import('./local/ledger-backup.mjs');
+          row.restore = await drillLedger(entry, db, options);
+        } catch (error) {
+          // Never expose driver diagnostics, SQL values, credentials or journal lines.
+          row.restoreError = ['ledger_backup_paths_invalid', 'ledger_backup_schema_invalid', 'ledger_restore_mismatch', 'ledger_restore_stale'].includes(error.message)
+            ? error.message : 'ledger_drill_io_or_integrity_failure';
+        }
+      }
+      rows.push(row);
     } catch (error) {
       rows.push({ path: entry.path, error: safeError(error) });
     } finally { db?.close(); }
@@ -423,7 +448,26 @@ export async function collectSecurityState(baseline, options = {}) {
     collect('gitCanon', () => collectGitCanon(checked, options), []),
     collect('sqlite', () => collectSqlite(checked, options), []),
   ]);
-  return { publicListeners, sshFiles, secrets, gitCanon, sqlite, errors };
+  let dispatcher;
+  if (checked.dispatcher) {
+    const { path, maxAgeMs } = checked.dispatcher;
+    let receipt, status;
+    try {
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > 4096) throw new Error('invalid_round_file');
+        const raw = JSON.parse(await handle.readFile('utf8'));
+        status = roundStatus(raw, maxAgeMs, (options.now ?? Date.now)());
+        if (['fresh', 'stale', 'degraded'].includes(status)) {
+          const { schema, tick, timestamp, activeSlots, checkedSlots, outcome } = raw;
+          receipt = { schema, tick, timestamp, activeSlots, checkedSlots, outcome };
+        }
+      } finally { await handle.close(); }
+    } catch (error) { status = error.code === 'ENOENT' ? 'missing' : 'invalid'; }
+    dispatcher = { maxAgeMs, status, receipt: receipt ?? null };
+  }
+  return { publicListeners, sshFiles, secrets, gitCanon, sqlite, errors, ...(dispatcher && { dispatcher }) };
 }
 
 function alert(type, severity, detail) {
@@ -465,6 +509,13 @@ function compareHashRows({ expectedRows, observedRows, domain, secret = false })
 function alertSort(a, b) {
   return compare(a.type, b.type) || compare(a.path ?? '', b.path ?? '') || compare(a.name ?? '', b.name ?? '') ||
     compare(a.observed?.port ?? 0, b.observed?.port ?? 0) || compare(JSON.stringify(a.expected ?? null), JSON.stringify(b.expected ?? null));
+}
+
+export function verifiedLedgerRestore(r, observedAt = Infinity) {
+  if (r?.schema !== 'df-ledger-restore.v1' || r.kind !== 'decision-ledger' || r.integrity !== 'ok') return false;
+  if (!Number.isSafeInteger(r.rowCount) || r.rowCount < 0 || typeof r.sha256 !== 'string' || !hex64.test(r.sha256)) return false;
+  if (r.rowCount === 0 ? r.tipHash !== null : typeof r.tipHash !== 'string' || !hex64.test(r.tipHash)) return false;
+  return typeof r.artifact === 'string' && r.artifact.startsWith('/') && typeof r.verifiedAt === 'string' && Date.parse(r.verifiedAt) <= observedAt;
 }
 
 export function compareSecurityState(baselineInput, observed) {
@@ -519,17 +570,25 @@ export function compareSecurityState(baselineInput, observed) {
       expected: { integrity: expected.integrity, rows: 1 }, observed: { integrity: row.integrity, rows: row.rows } }));
   }
 
+  for (const entry of baseline.sqlite.filter(s => s.backupDir)) {
+    const row = observedSqlite.get(entry.path);
+    if (!verifiedLedgerRestore(row?.restore)) alerts.push(alert('sqlite_restore_failed', 'high', { path: entry.path, error: row?.restoreError ?? 'restore_not_verified' }));
+  }
+  if (baseline.dispatcher && observed.dispatcher?.status !== 'fresh') alerts.push(alert('dispatcher_round_unhealthy', 'high', {
+    path: baseline.dispatcher.path, status: observed.dispatcher?.status ?? 'missing' }));
   for (const error of observed.errors ?? []) alerts.push(alert('collector_error', 'high', { name: error.collector, error: error.error }));
   return alerts.sort(alertSort);
 }
 
 export async function runSecurityWatch({ baseline, dryRun = false, collectOptions = {} } = {}) {
   const checked = validateBaseline(baseline);
-  const observed = await collectSecurityState(checked, collectOptions);
+  const observed = await collectSecurityState(checked, { ...collectOptions, dryRun });
   const alerts = compareSecurityState(checked, observed);
   return {
     schema: 'df-sec-watch-report.v1',
     dryRun: dryRun === true,
+    ...(checked.host && { host: checked.host, observedAt: new Date((collectOptions.now ?? Date.now)()).toISOString() }),
+    boardBackup: { contract: 'external_native_board', status: 'external_unverified' },
     ok: alerts.length === 0,
     checked: {
       publicListeners: observed.publicListeners.length,
@@ -562,8 +621,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       if (!v.baseline) throw new Error(usage);
       const baseline = JSON.parse(await readFile(v.baseline, 'utf8'));
       const report = await runSecurityWatch({ baseline, dryRun: v['dry-run'] === true, collectOptions: { procRoot: v['proc-root'] } });
-      console.log(v.json ? JSON.stringify(report) : formatSecurityReport(report));
-      if (!report.dryRun && report.alerts.length) process.exitCode = 2;
+      await pipeline([(v.json ? JSON.stringify(report) : formatSecurityReport(report)) + '\n'], process.stdout);
+      if (!report.ok) process.exitCode = 2;
     }
   } catch (error) {
     console.error(error.message);

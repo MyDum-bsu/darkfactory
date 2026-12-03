@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -79,6 +79,51 @@ test('coverage compares expected repo IDs with closed attempts in the reporting 
     assert.ok(!covered.proposals.some(p => p.kind === 'coverage_gap'));
   }
   assert.deepEqual(weeklyAudit({ now, expectedRepos: ['quiet'] }).coverage, { observedRepos: [], missingRepos: ['quiet'] });
+});
+
+test('weekly CLI reports a missed host, keeps the watch read-only, and fails on report storage errors', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'weekly-report-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = join(dir, 'telemetry'), watch = join(dir, 'watch.json');
+  writeFileSync(journal, '');
+  const data = JSON.stringify({ schema: 'df-sec-watch-report.v1', host: 'a', ok: false, dryRun: false, observedAt: now,
+    alerts: [{ type: 'dispatcher_round_unhealthy', severity: 'high' }], observed: { sqlite: [] } });
+  writeFileSync(watch, data);
+  const argv = [join(import.meta.dirname, 'df-weekly-audit.mjs'), '--telemetry', journal, '--now', now,
+    '--expected-host', 'a', '--expected-host', 'b', '--security-report', watch];
+  const brief = JSON.parse(execFileSync(process.execPath, [...argv, '--cto-brief']));
+  assert.match(brief.brief, /Security host coverage: 1\/2; missed: "b"/);
+  assert.match(brief.brief, /dispatcher_round_unhealthy/);
+  assert.equal(readFileSync(watch, 'utf8'), data);
+  const full = openSync('/dev/full', 'w');
+  try { assert.notEqual(spawnSync(process.execPath, argv, { stdio: ['ignore', full, 'pipe'] }).status, 0); }
+  finally { closeSync(full); }
+});
+
+test('weekly security keeps missed hosts, re-ages rounds, and cannot promote drift to canon', () => {
+  const tipHash = 'a'.repeat(64);
+  const restore = { schema: 'df-ledger-restore.v1', verifiedAt: old, kind: 'decision-ledger', rowCount: 2,
+    integrity: 'ok', tipHash, sha256: 'b'.repeat(64), artifact: '/backup/verified.db' };
+  const round = { schema: 'df-dispatch-round.v1', timestamp: '2026-11-28T20:00:00Z', tick: 2, activeSlots: 0, checkedSlots: 1, outcome: 'ok' };
+  const report = { schema: 'df-sec-watch-report.v1', host: 'worker', observedAt: round.timestamp, dryRun: false, ok: false,
+    alerts: [{ type: 'git_canon_commit_drift', name: 'main', severity: 'high' }],
+    observed: { sqlite: [], dispatcher: { receipt: round, maxAgeMs: 1000 } } };
+  const audit = weeklyAudit({ now, expectedHosts: ['worker', 'missed', 'missed'], securityReports: [report,
+    { ...report, observedAt: old, observed: { sqlite: [{ path: '/ledger', restore }] } }] });
+  assert.deepEqual(audit.security.hostCoverage, { covered: ['worker'], missed: ['missed'], total: 2, rate: 0.5 });
+  assert.deepEqual(audit.security.lastVerifiedRestore, { host: 'worker', path: '/ledger', receipt: restore });
+  assert.equal(audit.security.dispatcherRounds.worker.status, 'stale');
+  assert.equal(audit.security.dispatcherRounds.missed.status, 'missing');
+  assert.match(audit.security.openFindings[0].regression, /df-sec-watch.test.mjs/);
+  assert.equal(audit.proposals.find(p => p.kind === 'baseline_review').status, 'pending_owner_approval');
+  const dry = weeklyAudit({ now, expectedHosts: ['worker'], securityReports: [{ ...report, dryRun: true,
+    observed: { sqlite: [{ path: '/ledger', restore }] } }] });
+  for (const invalid of [{ tipHash: null }, { schema: 'backup-copied' }, { sha256: 'absent' }, { verifiedAt: '2030-01-01' }]) {
+    assert.throws(() => weeklyAudit({ now, expectedHosts: ['worker'], securityReports: [{ ...report,
+      observed: { sqlite: [{ path: '/ledger', restore: { ...restore, ...invalid } }] } }] }), /security_restore_receipt_invalid/);
+  }
+  assert.equal(dry.security.lastVerifiedRestore, null);
+  assert.deepEqual(dry.security.hostCoverage.missed, ['worker']);
 });
 
 test('proposals are ordered drafts, and the exam actually blocks a regressing skill', () => {
