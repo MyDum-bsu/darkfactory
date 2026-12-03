@@ -49,9 +49,13 @@ async function main() {
   const safety = [...new Set(Object.values(productionMutants))].filter(i => !base.split('\n').includes(`INVARIANT ${i}`))
     .map(i => `INVARIANT ${i}\n`).join('');
   requireGreen(await runTlc(spec, base + safety));
-  console.log('base: OK');
-  async function mutant(cfg, invariant, fault = invariant) {
-    const { code, out } = await runTlc(spec, cfg);
+  console.log('ControllerProtocol base: OK');
+  const twin = join(here, 'OwnerTwin.tla');
+  const twinConfig = await readFile(join(here, 'OwnerTwin.cfg'), 'utf8');
+  requireGreen(await runTlc(twin, twinConfig));
+  console.log('OwnerTwin base: OK');
+  async function mutant(module, cfg, invariant, fault = invariant) {
+    const { code, out } = await runTlc(module, cfg);
     const violations = [...out.matchAll(/Invariant (\w+) is violated\./g)].map(m => m[1]);
     if (code !== 12 || violations.length !== 1 || violations[0] !== invariant) {
       throw new Error(`expected exit 12 (${invariant}), got ${code}: ${out.slice(-2500)}`);
@@ -59,14 +63,15 @@ async function main() {
     console.log(`mutant: OK (exit 12, ${invariant})${fault === invariant ? '' : ` [${fault}]`}`);
   }
   for (const [i, name] of walMutants.entries()) {
-    await mutant(await readFile(join(here, `Mutant${i + 1}_${name}.cfg`), 'utf8'), name);
+    await mutant(spec, await readFile(join(here, `Mutant${i + 1}_${name}.cfg`), 'utf8'), name);
   }
   for (const [fault, name] of Object.entries(productionMutants)) {
-    await mutant(`${base}${safety}CONSTANT ProductionFault = "${fault}"\n`, name, fault);
+    await mutant(spec, `${base}${safety}CONSTANT ProductionFault = "${fault}"\n`, name, fault);
   }
+  await mutant(twin, `${twinConfig}\nCONSTANT AllowShadowAuthority = TRUE\n`, 'ShadowNotAuthoritative');
   const seconds = (performance.now() - start) / 1000;
   if (seconds > 30) throw new Error(`TLC budget exceeded: ${seconds.toFixed(1)}s > 30s`);
-  console.log(`tla-check: 5/5 mutants caught (WAL), 7/7 production mutants caught, ${seconds.toFixed(1)}s`);
+  console.log(`tla-check: 5/5 mutants caught (WAL), 7/7 production mutants caught, 1/1 OwnerTwin mutant caught, ${seconds.toFixed(1)}s`);
   // This is the existing integration entry point; do not leave trace tests orphaned.
   // conformance.test.mjs invokes this gate inside node:test. Inheriting its
   // child marker makes `node --test` silently skip the entire nested suite.

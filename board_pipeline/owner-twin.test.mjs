@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { advanceWithProjection } from './controller.mjs';
@@ -167,14 +166,16 @@ test('revokeDecision tombstones exactly one active decision and future lookups f
     /owner_twin_decision_not_active/);
 });
 
-test('OwnerTwin TLA module declares the six safety invariants', async () => {
-  const path = join(import.meta.dirname, '../specs/tla/OwnerTwin.tla');
-  assert.equal(existsSync(path), true);
-  const text = await readFile(path, 'utf8');
+test('the OwnerTwin TLC configuration checks all decision and authority invariants', async () => {
+  const model = join(import.meta.dirname, '../specs/tla/OwnerTwin');
+  const text = await readFile(`${model}.tla`, 'utf8');
+  const cfg = await readFile(`${model}.cfg`, 'utf8');
   assert.match(text, /MODULE OwnerTwin/);
   for (const name of ['SingleOutcome', 'InvalidNeverResolved', 'HardStopNeverResolved',
-    'ResolvedQuoteVerified', 'RevokedNeverResolved', 'ShadowNotAuthoritative']) {
+    'ResolvedQuoteVerified', 'RevokedNeverResolved', 'ResolvedOwnerMatch', 'ShadowNotAuthoritative',
+    'AuthorityRequiresResolution', 'LiveResolvedAuthoritative']) {
     assert.match(text, new RegExp(`^${name} ==`, 'm'));
+    assert.match(cfg, new RegExp(`^INVARIANT ${name}$`, 'm'));
   }
 });
 

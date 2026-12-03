@@ -98,7 +98,7 @@ function validApprovalDate(value) {
 
 function verifiedCitation(row, rows) {
   const verbatimQuote = typeof row.decision === 'string' ? row.decision : '';
-  if (!verbatimQuote.trim() || !UUID.test(row.id ?? '') || !validApprovalDate(row.approved_at)) return null;
+  if (verbatimQuote.length > 512 || !verbatimQuote.trim() || !UUID.test(row.id ?? '') || !validApprovalDate(row.approved_at)) return null;
   const sources = rows.filter(candidate => candidate.id === row.id);
   if (sources.length !== 1 || sources[0] !== row || sources[0].decision !== verbatimQuote) return null;
   return { verbatim_quote: verbatimQuote, source_id: row.id, date: row.approved_at };
@@ -119,8 +119,7 @@ export async function judgeOwnerQuestion({ kind, prompt, evidence = '', context 
   if (typeof evidence !== 'string') return invalid(mode, 'invalid_evidence');
   if (typeof context !== 'string') return invalid(mode, 'invalid_context');
 
-  const input = `${projectId ?? ''} ${context} ${prompt} ${evidence}`;
-  const inputGate = alwaysOwnerGate(input);
+  const inputGate = alwaysOwnerGate(`${prompt} ${evidence}`);
   if (inputGate) return alwaysOwner(mode, inputGate);
   if (!dbPath || typeof dbPath !== 'string' || !principal || typeof principal !== 'string') {
     return fresh(mode, 'no_owner_citation');

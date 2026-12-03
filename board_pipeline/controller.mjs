@@ -35,6 +35,10 @@ const STAGE_LABELS = Object.freeze({
 const makeCheckpoint = (text, source, phase) => ({ text, source, phase, updatedAt: new Date().toISOString() });
 const shaRE = /^[a-f0-9]{40}$/;
 const confirmedThreadId = value => isWorkerThreadId(value);
+const twinAuthoritative = t => t?.outcome === 'RESOLVED' && t.mode === 'live' && Boolean(t.citation?.source_id);
+const twinFeedbackEvidence = ({ citation }) => ({ citation: {
+  quote: citation.verbatim_quote, id: citation.source_id, date: citation.date,
+} });
 
 // Верхняя граница подряд идущих транзитных сбоев обновления аренды, после
 // которой попытка всё же переводится в lease_lost: сеть/5xx не доказывают
@@ -1244,11 +1248,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       }
     }
   }
-  const consultTwin = (kind, prompt, evidence, history) => judgeOwnerQuestion({ kind, prompt, evidence,
+  const consultTwin = (kind, prompt, evidence) => judgeOwnerQuestion({ kind, prompt, evidence,
+    mode: route.ownerTwinMode === 'live' ? 'live' : 'shadow',
     principal: questionGate?.principal ?? route.allowlist?.owner,
     dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
-    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
-    context: [attempt.specText, history && JSON.stringify(history)].filter(Boolean).join('\n') });
+    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree });
   const askOwner = async ({ kind, prompt, evidence, result, extraState, releasePlan }) => {
     const sha = await questionGate.capture({ attempt, turnSeq });
     const candidateSha = result?.receipt?.evidence?.sha;
@@ -1268,8 +1272,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       if (!(error instanceof RangeError)) throw error;
       return stopWith('owner_question_too_large', extraState);
     }
-    const twin = kind === 'scope_expansion' ? {} : await consultTwin(kind, prompt, evidence, extraState?.roundsHistory);
-    if (twin.verdict === 'RESOLVE') {
+    const twin = kind === 'scope_expansion' ? {} : await consultTwin(kind, prompt, evidence);
+    if (twinAuthoritative(twin)) {
       if (!await leaseAlive()) return lostLease();
       if (!await questionGate.canResume({ stage: 'claimed', question, threadId: record.threadId, contract: record.contract })) {
         return stopWith('question_resume_checkpoint_drift', extraState);
@@ -1278,7 +1282,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       await save({ ...extraState, phase: 'returning', turnSeq, feedbackId, twinDecision: { question, ...twin },
         intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch, feedbackId, sha, turnSeq } });
       const sent = await workerRuntime.feedback({ attempt, feedbackId, sha, question, contract: record.contract,
-        reason: 'owner_twin_citation', evidence: { citation: twin.citation } }).catch(() => null);
+        reason: 'owner_twin_citation', evidence: twinFeedbackEvidence(twin) }).catch(() => null);
       if (!sent?.confirmed) return reconcileInFlight();
       await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
       return visible();
@@ -1596,11 +1600,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           }
           // Routes without a signed question gate can still cite a decision to
           // the writer via ordinary lease-checked rework. Never synthesize a signature.
-          const twin = await consultTwin('product', ruling.question, '', roundsHistory);
-          if (twin.verdict !== 'RESOLVE') return stopWith('arbiter_escalated_to_owner', { roundsHistory }, ruling.question);
+          const twin = await consultTwin('product', ruling.question, '');
+          if (!twinAuthoritative(twin)) return stopWith('arbiter_escalated_to_owner', { roundsHistory }, ruling.question);
           arbitrationUsed = 1;
           feedbackReason = 'owner_twin_citation';
-          feedbackEvidence = { citation: twin.citation };
+          feedbackEvidence = twinFeedbackEvidence(twin);
           feedbackSuffix = ':twin';
           await save({ twinDecision: { prompt: ruling.question, ...twin } });
         } else {

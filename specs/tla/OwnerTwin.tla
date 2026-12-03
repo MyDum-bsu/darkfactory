@@ -1,29 +1,25 @@
 ---- MODULE OwnerTwin ----
-\* Abstract safety model of the deterministic Owner Twin decision boundary.
-\* The model intentionally contains no LLM behavior: a resolution exists only
-\* after the ALWAYS_OWNER pre-gate, revocation state, and verbatim citation
-\* verification have all been represented as boolean facts.
+\* One lookup, evaluated against the active decisions in its ledger snapshot.
+VARIABLES inputValid, hardStop, mode, principalMatches, uniqueMatch, inScope,
+          applicable, quoteVerified, active, outcome, authoritative, evaluated
 
-EXTENDS Naturals
+\* TLC overrides this guard only in the shadow-authority mutant.
+AllowShadowAuthority == FALSE
 
-VARIABLES
-    inputValid,       \* the question has an eligible kind, shape, size, and mode
-    hardStop,         \* deterministic ALWAYS_OWNER pre-gate fired
-    quoteVerified,    \* verbatim_quote is a programmatically verified substring
-    active,           \* the cited owner decision is active (not revoked/superseded)
-    mode,             \* "shadow" or "live"
-    outcome,          \* exactly one strict outcome
-    authoritative,    \* automation may consume the answer as authority
-    evaluated         \* the deterministic transition has been computed
-
-vars == <<inputValid, hardStop, quoteVerified, active, mode, outcome, authoritative, evaluated>>
+questionFacts == <<inputValid, hardStop, mode, principalMatches, uniqueMatch, inScope,
+                   applicable, quoteVerified>>
+vars == <<questionFacts, active, outcome, authoritative, evaluated>>
 
 Init ==
-    /\ inputValid \in {TRUE, FALSE}
-    /\ hardStop \in {TRUE, FALSE}
-    /\ quoteVerified \in {TRUE, FALSE}
-    /\ active \in {TRUE, FALSE}
+    /\ inputValid \in BOOLEAN
+    /\ hardStop \in BOOLEAN
     /\ mode \in {"shadow", "live"}
+    /\ principalMatches \in BOOLEAN  \* approved by the bound owner
+    /\ uniqueMatch \in BOOLEAN       \* exactly one eligible exact-topic match
+    /\ inScope \in BOOLEAN           \* global or this project
+    /\ applicable \in BOOLEAN        \* reversible or matching
+    /\ quoteVerified \in BOOLEAN     \* full bounded quote, source ID and date verified
+    /\ active \in BOOLEAN
     /\ outcome = "NEW"
     /\ authoritative = FALSE
     /\ evaluated = FALSE
@@ -31,42 +27,32 @@ Init ==
 Evaluate ==
     /\ ~evaluated
     /\ LET nextOutcome ==
-           IF inputValid = FALSE THEN "INVALID_QUESTION"
-           ELSE IF hardStop \/ ~active \/ ~quoteVerified THEN "NEW"
+           IF ~inputValid THEN "INVALID_QUESTION"
+           ELSE IF hardStop \/ ~active \/ ~quoteVerified \/ ~principalMatches \/
+                   ~uniqueMatch \/ ~inScope \/ ~applicable THEN "NEW"
            ELSE "RESOLVED"
        IN
        /\ outcome' = nextOutcome
-       /\ authoritative' = (nextOutcome = "RESOLVED" /\ mode = "live")
-       /\ evaluated' = TRUE
-    /\ UNCHANGED <<inputValid, hardStop, quoteVerified, active, mode>>
+       /\ authoritative' = (nextOutcome = "RESOLVED" /\ (mode = "live" \/ AllowShadowAuthority))
+    /\ evaluated' = TRUE
+    /\ UNCHANGED <<questionFacts, active>>
 
+\* Revocation can affect a pending lookup, never rewrite an issued receipt.
 Revoke ==
-    /\ active
+    /\ ~evaluated /\ active
     /\ active' = FALSE
-    /\ quoteVerified' = FALSE
-    /\ authoritative' = FALSE
-    /\ outcome' = IF outcome = "RESOLVED" THEN "NEW" ELSE outcome
-    /\ UNCHANGED <<inputValid, hardStop, mode, evaluated>>
+    /\ UNCHANGED <<questionFacts, outcome, authoritative, evaluated>>
 
-Next == Evaluate \/ Revoke
+Next == Evaluate \/ Revoke \/ (evaluated /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 
-SingleOutcome ==
-    outcome \in {"RESOLVED", "INVALID_QUESTION", "NEW"}
-
-InvalidNeverResolved ==
-    inputValid = FALSE => outcome /= "RESOLVED"
-
-HardStopNeverResolved ==
-    hardStop => outcome /= "RESOLVED"
-
-ResolvedQuoteVerified ==
-    outcome = "RESOLVED" => quoteVerified
-
-RevokedNeverResolved ==
-    ~active => outcome /= "RESOLVED"
-
-ShadowNotAuthoritative ==
-    mode = "shadow" => authoritative = FALSE
-
+SingleOutcome == outcome \in {"RESOLVED", "INVALID_QUESTION", "NEW"}
+InvalidNeverResolved == ~inputValid => outcome /= "RESOLVED"
+HardStopNeverResolved == hardStop => outcome /= "RESOLVED"
+ResolvedQuoteVerified == outcome = "RESOLVED" => quoteVerified
+RevokedNeverResolved == ~active => outcome /= "RESOLVED"
+ResolvedOwnerMatch == outcome = "RESOLVED" => (principalMatches /\ uniqueMatch /\ inScope /\ applicable)
+ShadowNotAuthoritative == mode = "shadow" => ~authoritative
+AuthorityRequiresResolution == authoritative => outcome = "RESOLVED"
+LiveResolvedAuthoritative == (mode = "live" /\ outcome = "RESOLVED") => authoritative
 ====
