@@ -5,11 +5,37 @@ import test from 'node:test';
 import { buildExecutorCommand, buildFollowUpMessage, buildResumeCommand, createWorkerRuntime,
   deterministicRuntimeId, isWorkerThreadId, scrubbedWorkerChildEnv, workerProgress } from './worker-runtime.mjs';
 
+import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 const SPAWN = {
   taskId: '3840', attemptId: 'attempt-1', worktree: '/tmp/worktree', promptFile: '/tmp/prompt.md',
   executor: { provider: 'acp-devin', model: 'swe-2-1-medium' },
   spaceLabel: 'Factory', tabLabel: 'Task 3840',
 };
+
+test('quota probe is model-specific, refuses before exec, and restores at exact expiry', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-quota-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const quotaStatePath = join(dir, 'quota.json');
+  const key = `${SPAWN.executor.provider}/${SPAWN.executor.model}`;
+  const commands = [];
+  const runtime = createWorkerRuntime({ kind: 'hc', env: {}, exec: async cmd => commands.push(cmd) });
+  for (const reason of ['quota_exhausted', 'rate_limited']) {
+    await writeFile(quotaStatePath, JSON.stringify({ [key]: { cooldownUntilMs: 1000, reason } }));
+    commands.length = 0;
+    for (const now of [0, 1, 999]) {
+      assert.deepEqual(await runtime.probeAvailability(SPAWN.executor, { quotaStatePath, now }),
+        { status: 'confirmed_refusal', activeBackgroundAgentCount: 0, reason });
+    }
+    assert.deepEqual(commands, []);
+    for (const now of [1000, 1001]) assert.equal((await runtime.probeAvailability(SPAWN.executor,
+      { quotaStatePath, now })).status, 'available');
+  }
+  await writeFile(quotaStatePath, '{');
+  assert.equal((await runtime.probeAvailability(SPAWN.executor, { quotaStatePath })).status, 'unknown_outcome');
+});
 
 function hcMock(respond) {
   const calls = [];

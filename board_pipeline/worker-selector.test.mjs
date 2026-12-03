@@ -33,6 +33,11 @@ import { isNeonArbiter, SOL_ARBITER } from './review-policy.mjs';
 import { createWorkerRuntime } from './worker-runtime.mjs';
 import { aggregateScorecard } from './model-scorecard.mjs';
 
+import { createTriadRouter } from './run-adaptive.mjs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 const BASE = 'a'.repeat(40);
 const ATTEMPT = { task_id: '7', epoch: 3, attempt_id: 'att-1', base_sha: BASE };
 const DIGEST = 'd'.repeat(64);
@@ -149,6 +154,35 @@ test('portable probe confirmed_refusal drives fallback end-to-end', async () => 
   assert.deepEqual(probed[0], ['acp-devin',
     { status: 'confirmed_refusal', activeBackgroundAgentCount: 0, reason: 'devin_not_found' }]);
   assert.deepEqual(calls.map(c => c.provider), ['pi']);
+});
+
+test('policy fallback uses exact quota key, not provider-wide refusal, without a wasted launch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'quota.json');
+  const fallback = { provider: 'acp-devin', model: 'swe-2-1-high' };
+  const p = { bb: PRIMARY_WORKER, workerFallbacks: [fallback], route: { checkProfile: 'node' } };
+  const reviewSetup = { critic: DEFAULT_CRITIC, arbiter: DEFAULT_ARBITER };
+  const router = createTriadRouter({ currentScorecard: async () => null, p, reviewSetup, foreman: null });
+  const before = process.env.DF_AGY_KEYRING_ITEM;
+  process.env.DF_AGY_KEYRING_ITEM = 'offline-test';
+  t.after(() => { if (before === undefined) delete process.env.DF_AGY_KEYRING_ITEM; else process.env.DF_AGY_KEYRING_ITEM = before; });
+  const pinned = await router();
+  assert.deepEqual(pinned.plan, [PRIMARY_WORKER, fallback]);
+  await writeFile(path, JSON.stringify({ [`${PRIMARY_WORKER.provider}/${PRIMARY_WORKER.model}`]:
+    { cooldownUntilMs: 100, reason: 'quota_exhausted' } }));
+  const runtime = createWorkerRuntime({ kind: 'hc', exec: async () => ({ stdout: 'ok' }) });
+  for (const [now, expected] of [[99, fallback], [100, PRIMARY_WORKER]]) {
+    const { calls, spawn } = spawnLog([{ threadId: 'thr_devin1' }]);
+    const result = await attemptSpawnWithFallback({ ...pinned, attempt: ATTEMPT, inspectWorktree: cleanTree,
+      probe: spec => runtime.probeAvailability(spec, { quotaStatePath: path, now }), spawn });
+    assert.deepEqual(calls, [expected]);
+    assert.equal(result.fallbackReason, now < 100 ? 'confirmed_refusal:quota_exhausted' : null);
+  }
+  for (const invalid of [null, {}, [null], [FALLBACK_ANTIGRAVITY_NEON], [{ ...fallback, model: 'unapproved' }]]) {
+    p.workerFallbacks = invalid;
+    assert.equal((await router()).outcome, 'rejected');
+  }
 });
 
 test('roundGate classifies scope fence violations as scope_fence', () => {
