@@ -1761,7 +1761,7 @@ process.exit(result.status ?? 1);
 
   const entries = (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.ok(entries.length > 0, 'git shim saw no calls');
-  const hardening = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+  const hardening = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
     '-c', 'diff.external='];
   for (const entry of entries) {
     assert.deepEqual(entry.args.slice(0, hardening.length), hardening);
