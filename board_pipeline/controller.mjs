@@ -280,7 +280,7 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // workerSelector (опционально, обратная совместимость) реализует политику выбора
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
-  authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
+  authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, pilotPorts, decisionLedger, eventBus, splitBoard,
   scopeJudge, auditScopeGrant,
   checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs, workerIdleTimeoutMs = 20 * 60_000,
   workerMaxRoundWallMs = workingTimeoutMs === undefined ? 180 * 60_000 : workingTimeoutMs,
@@ -722,9 +722,44 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         evidence: { questionId: question.question_id, ownerAnswer: answer },
       }), reconcileFeedback: reconcileInFlight, decisionLedger });
   }
+  const publishQuestion = async (question, details) => {
+    const blockText = questionBlockText(question);
+    if (!await leaseAlive()) return lostLease();
+    await save({ ...details, phase: 'blocking', question, ownerAnswer: null,
+      intent: { kind: 'block', reason: 'owner_answer_required', questionId: question.question_id,
+        attemptId: record.attemptId, epoch: record.epoch, blockText } });
+    try { await board.block(record.taskId ?? route.taskId, record.epoch, blockText); }
+    catch { return reconcileInFlight(); }
+    await save({ phase: 'awaiting_answer', reason: 'owner_answer_required', receipt: { kind: 'block' } });
+    return visible();
+  };
+  if (!release && RELEASE_PHASES.has(record.phase) && route.deployPilot !== undefined) {
+    await save({ phase: 'hold', reason: 'deploy_release_port_missing' });
+    return visible();
+  }
   if (release && RELEASE_PHASES.has(record.phase)) {
     if (!questionGate) throw new ReleaseDenied('release_approval_unavailable');
-    return advanceRelease({ record, save, visible, board, release, gate: questionGate, leaseAlive });
+    const rework = async ({ window_id, sha }) => {
+      if (!await leaseAlive()) return lostLease();
+      const feedbackId = `${record.attemptId}:preview:${window_id}`;
+      const turnSeq = record.question.checkpoint.turn_seq;
+      await save({ phase: 'returning', feedbackId, turnSeq, previewWindow: null, previewSubject: null,
+        previewDecision: null, releaseVerification: null, releasePlan: null, releaseApproval: null, deployTrain: null,
+        intent: { kind: 'feedback', feedbackId, sha, epoch: record.epoch, attemptId: record.attemptId, turnSeq } });
+      const sent = await workerRuntime.feedback({ attempt: attemptOf(record, route), feedbackId, sha,
+        reason: 'owner_preview_return', evidence: { window_id } }).catch(() => null);
+      if (!sent?.confirmed) return reconcileInFlight();
+      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId }, reason: null });
+      return visible();
+    };
+    return advanceRelease({ record, save, visible, board, release, gate: questionGate, leaseAlive,
+      pilot: route.deployPilot, pilotPorts, baseSha: route.base, rework, requestPermission: () => {
+        // The signed release question has its own TTL, starting after preview.
+        const { checkpoint, prompt, evidence } = record.question;
+        const fresh = createQuestion({ kind: 'release', attempt: attemptOf(record, route), checkpoint, prompt, evidence,
+          principal: questionGate.principal, ttlMs: questionGate.ttlMs, now: questionGate.now() });
+        return publishQuestion(fresh, {});
+      } });
   }
   if (record.phase === 'release_ready') {
     if (!questionGate) throw new Error('An enrolled owner answer gate is required for release');
@@ -1272,6 +1307,14 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       if (!(error instanceof RangeError)) throw error;
       return stopWith('owner_question_too_large', extraState);
     }
+    const details = { turnSeq, ...(extraState ?? {}), releaseVerification: kind === 'release' ? result.receipt : null,
+      releasePlan: releasePlan ?? null };
+    if (kind === 'release' && route.deployPilot !== undefined) {
+      if (!releasePlan) return stopWith('deploy_release_port_missing', extraState);
+      await save({ ...details, phase: 'release_preview', question, ownerAnswer: null,
+        previewWindow: null, previewSubject: null, previewDecision: null, rollbackReason: null, speedBudget: null });
+      return visible();
+    }
     const twin = kind === 'scope_expansion' ? {} : await consultTwin(kind, prompt, evidence);
     if (twinAuthoritative(twin)) {
       if (!await leaseAlive()) return lostLease();
@@ -1287,17 +1330,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
       return visible();
     }
-    const blockText = questionBlockText(question);
-    await save({ phase: 'blocking', turnSeq, question, ownerAnswer: null, ...(extraState ?? {}),
-      ...(kind === 'product' ? { twinDecision: { question_id: question.question_id, ...twin } } : {}),
-      releaseVerification: kind === 'release' ? result.receipt : null,
-      releasePlan: releasePlan ?? null,
-      intent: { kind: 'block', reason: 'owner_answer_required', questionId: question.question_id,
-        attemptId: attempt.attempt_id, epoch: attempt.epoch, blockText } });
-    try { await board.block(attempt.task_id, attempt.epoch, blockText); }
-    catch { return reconcileInFlight(); }
-    await save({ phase: 'awaiting_answer', reason: 'owner_answer_required', receipt: { kind: 'block' } });
-    return visible();
+    return publishQuestion(question, { ...details,
+      ...(kind === 'product' ? { twinDecision: { question_id: question.question_id, ...twin } } : {}) });
   };
   let prepared;
   const askRelease = result => askOwner({ kind: 'release', result,

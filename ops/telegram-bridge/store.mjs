@@ -2,6 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, chmod
 import { isAbsolute, dirname, basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { renderChunks, styledButton } from './format.mjs';
+import { createPreviewStore } from './preview-store.mjs';
 import { createNeedsYouStore } from './needs-you-store.mjs';
 import { createHerdrQuizStore } from './herdr-quiz-relay.mjs';
 
@@ -199,6 +200,7 @@ export function openStore(dbPath, identity) {
         const inserted = inbound.run(update.update_id, JSON.stringify(update)).changes;
         if (kind === 'callback_query' && inserted > 0) {
           const callback = update.callback_query;
+          if (typeof callback.data === 'string' && callback.data.startsWith('pv:')) preview.callback(callback);
           outbox.run(`telegram:callback:${callback.id}`, 0, 'answerCallbackQuery', callback.message.chat.id,
             JSON.stringify({ callback_query_id: callback.id }));
         }
@@ -344,11 +346,13 @@ export function openStore(dbPath, identity) {
       && Object.keys(params).every(key => ['has_topics_enabled', 'has_topic_sidebar'].includes(key) && typeof params[key] === 'boolean');
   }
 
+  const preview = createPreviewStore({ db, transaction, prepareRows, insertOutbox, identity: trusted });
   const needsYou = createNeedsYouStore({ db, transaction, prepareRows, insertOutbox, isAuthorizedChatId });
   const herdrQuiz = createHerdrQuizStore({ db, transaction, prepareRows, insertOutbox, isAuthorizedChatId, route: needsYou.route });
 
   function markSent(job, result) {
     if (!job || typeof job !== 'object') throw new TypeError('outbox job is required');
+    if (preview.isJob(job)) return preview.sent(job, result);
     if (needsYou.isCardSendJobKey(job.job_key)) {
       needsYou.completeSendSuccess(job, result);
       return;
@@ -477,6 +481,8 @@ export function openStore(dbPath, identity) {
     ingest,
     enqueue,
     nextOutbox,
+    observePreview: preview.observe,
+    claimPreviewSend: preview.claim,
     markSent,
     markFailed,
     isAuthorizedChatId,

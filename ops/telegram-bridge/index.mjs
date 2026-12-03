@@ -28,6 +28,7 @@ export async function dispatchOnce(store, api, signal) {
     store.markFailed(job, { code: 'telegram_rejected' });
     return true;
   }
+  if (store.claimPreviewSend?.(job) === false) return true;
   const cardGate = store.needsYou?.prepareDispatch?.(job);
   if (cardGate?.card && !cardGate.send) return true;
   const quizGate = store.herdrQuiz?.prepareDispatch?.(job);
@@ -41,7 +42,7 @@ export async function dispatchOnce(store, api, signal) {
       store.markFailed(job, error);
       return true;
     }
-    if (store.needsYou?.isCardSendJobKey?.(job.job_key) && error?.code === 'telegram_unavailable') {
+    if ((store.needsYou?.isCardSendJobKey?.(job.job_key) || job.job_key.startsWith('local:owner-preview:')) && error?.code === 'telegram_unavailable') {
       store.markFailed(job, error);
       return true;
     }

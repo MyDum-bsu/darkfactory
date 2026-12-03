@@ -102,7 +102,7 @@ function inspectReceipt(request, receipt) {
   const bytes = Buffer.from(receipt.artifact);
   const digest = createHash('sha256').update(bytes).digest('hex');
   if (digest !== receipt.artifactDigest) throw new Error('playbook_artifact_unconfirmed');
-  const verdict = artifactVerdict(verifier, bytes);
+  const verdict = artifactVerdict(verifier, bytes, binding.candidate_sha);
   if (verdict !== receipt.verdict) throw new Error('playbook_verdict_mismatch');
   return { verdict, digest };
 }

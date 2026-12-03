@@ -27,3 +27,11 @@ Owner writes are deduplicated transactionally: one callback token claim, one per
 Telegram `sendMessage` has no idempotency key. If a card send fails ambiguously, the bridge therefore does not replay it, because replay could duplicate the card. The failed send and ordinary unrelated outbox jobs remain isolated from each other. Terminal card edits target only the recorded Telegram message for the configured Control Room origin.
 
 This implementation and its tests do not activate a live bridge, contact a Board, or use production data.
+
+## Reversible release pilots (disabled by default)
+
+The release pilot uses the **pinned owner's private channel**, not the Control Room topic or a fallback route. A controller-only operator bootstrap can call `installPilotPorts` from `board_pipeline/release-pilot.mjs` before starting the accepted controller. Bind the actual `repoId` and `target`, the normal `createDeployRunner` configuration (mode, effects, repair-ticket and critical-alert ports), `observePreview: store.observePreview` on the same secure bridge database and identity, and the target benchmark port. No bot token belongs in worker state. Do not inject bootstraps via inherited worker environment variables.
+
+The trusted route separately enrolls `deployPilot: {target, mode, reversible: true, protectedBranch, preview_url}`. The `measure({sha,target,stage,run})` port runs the same workload on the requested immutable revision and returns `{sha,elapsedMs,outputDigest}`; `run: 0` is warmup. Do not time different workloads or use candidate-reported timings. Missing ports hold; without an enrolled pilot the existing release flow is unchanged.
+
+An acknowledged Telegram message opens the window (`windowMs`, default 1800000). The bridge serializes callbacks and expiry in its database. A return recorded at the deadline wins; timeout is only final after the deadline. The pinned route defaults `onTimeout` to `hold`. Explicitly enrolling `onTimeout: 'request-signed-approval'` allows a reversible timeout to proceed to the ordinary permission question, not to grant approval. The window ID binds that policy, base, SHA, release plan and target. Neither acceptance nor timeout bypasses the signed, current release approval. Protected targets cannot advance by timeout. An ambiguous send is not confirmation; reconcile rather than resend.

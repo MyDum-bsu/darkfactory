@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { answerBytes, createQuestion, signedAnswerVerifier } from './question-gate.mjs';
 import { createReleasePackage, issueApproval, releaseQuestionDetails } from './release-contract.mjs';
 import { promotingOperation, rollbackOperation } from './local-release.mjs';
 import { advanceRelease } from './release-flow.mjs';
+import { advance } from './controller.mjs';
+import { installedPilotPorts, installPilotPorts, pairedBudget } from './release-pilot.mjs';
 
 const now = 1000_000;
+const baseSha = 'a'.repeat(40); // The comparison base need not be the last live version.
 const source = { task_id: '77', epoch: 4, attempt_id: 'approval-attempt' };
 const resumed = { task_id: '77', epoch: 5, attempt_id: 'release-attempt' };
 const principal = 'local:user:operator';
@@ -243,7 +246,7 @@ test('without the explicit runner opt-in, legacy red smoke still rolls back imme
 async function pilotHarness({ timing = () => 100, decision = 'accept', mutateReceipt, output, policy, ports } = {}) {
   const samples = [];
   const requests = [];
-  const options = { baseSha: 'a'.repeat(40), pilot: { mode: 'surface', target: plan.target, reversible: true,
+  const options = { baseSha, pilot: { mode: 'surface', target: plan.target, reversible: true,
     protectedBranch: false, preview_url: 'https://preview.example/test', ...policy }, pilotPorts: {
     runner: (await runnerPorts()).runner,
     observePreview: async request => {
@@ -291,6 +294,19 @@ test('pilot timeout holds; a return recorded at the deadline goes to rework, nev
   }
 });
 
+test('timeout authorization must match the window and cannot authorize a protected branch or replace a signed approval', async () => {
+  for (const [protectedBranch, signed, allowed] of [[false, true, true], [true, true, false], [false, false, false]]) {
+    let decision = null;
+    const h = await pilotHarness({ policy: { protectedBranch, windowMs: 100, onTimeout: 'request-signed-approval' }, decision: () => decision });
+    await h.run();
+    h.gate.now = () => now + 101;
+    if (!signed) await h.save({ ownerAnswer: null });
+    decision = 'timeout';
+    await h.run();
+    assert.equal(h.calls.promote, Number(allowed));
+  }
+});
+
 test('pilot enrollment cannot fall back to legacy promotion for an unknown mode or missing port', async () => {
   for (const cfg of [{ policy: { mode: 'unknown' } }, { policy: { reversible: false } },
     { ports: { runner: null } }, { ports: { measure: undefined } }]) {
@@ -302,15 +318,66 @@ test('pilot enrollment cannot fall back to legacy promotion for an unknown mode 
 
 test('pilot speed budget: one discarded warmup then five paired samples; median boundary, noise and functional parity', async () => {
   for (const [ms, status] of [[88, 'improvement'], [109, 'pass'], [110, 'regression'], [null, 'undetermined'], ['noise', 'undetermined'], ['different', 'output_mismatch']]) {
-    const h = await pilotHarness({ timing: (sha, run) => run === 0 ? 400 : sha === previous.sha ? (ms === null ? null : 100)
+    const h = await pilotHarness({ timing: (sha, run) => run === 0 ? 400 : sha === baseSha ? (ms === null ? null : 100)
       : ms === 'noise' ? (run === 5 ? 112 : 100) : ms === 'different' ? 80 : ms,
     output: sha => ms === 'different' && sha === candidate.sha ? 'f'.repeat(64) : subjectDigest });
     const out = await h.run();
     assert.equal(h.record().speedBudget?.pre?.status, status);
     assert.equal(h.calls.promote, Number(['pass', 'improvement'].includes(status)));
     if (h.calls.promote) {
-      assert.deepEqual(h.samples.map(({ sha, run }) => [sha, run]), Array.from({ length: 6 }, (_, i) => [[previous.sha, i], [candidate.sha, i]]).flat());
+      assert.deepEqual(h.samples.map(({ sha, run }) => [sha, run]), Array.from({ length: 6 }, (_, i) => [[baseSha, i], [candidate.sha, i]]).flat());
     } else assert.equal(out.phase, 'hold');
+  }
+});
+
+test('controller binds installed ports to the enrolled project and target; return resumes the held worker once', async () => {
+  const h = await pilotHarness({ decision: 'return' });
+  const route = { taskId: source.task_id, base: h.options.baseSha, repoId: 'preview-test', policyVersion: 'v1',
+    checkProfile: 'test', finish: 'deployed', worktree: '/isolated', deployPilot: h.options.pilot };
+  installPilotPorts({ repoId: route.repoId, target: plan.target, ...h.options.pilotPorts,
+    runnerConfig: { targetMode: 'surface', effects: { dbSchemaMigration: false, irreversibleExternal: false },
+      repairTickets: { create: assert.fail, status: assert.fail }, criticalAlerts: { notify: assert.fail } } });
+  assert.equal(installedPilotPorts({ ...route, repoId: 'other' }), undefined);
+  let record = { ...h.record(), binding: createHash('sha256').update(JSON.stringify(route)).digest('hex') };
+  const messages = [];
+  const tick = () => advance({ route, state: { load: async () => structuredClone(record), save: async value => { record = structuredClone(value); } },
+    board: { adopt: async () => {}, verifyHeld: async () => ({ epoch: record.epoch }) }, release: h.release,
+    pilotPorts: installedPilotPorts(route), questionGate: h.gate, authorize: async () => true,
+    worker: { feedback: async message => { messages.push(message); return { confirmed: true }; } } });
+  assert.equal((await tick()).phase, 'working');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].reason, 'owner_preview_return');
+  assert.equal(messages[0].sha, candidate.sha);
+  assert.equal(record.releasePlan, null);
+  assert.equal(h.calls.promote, 0);
+});
+
+test('new pilot preview precedes the signed permission question; accepting it cannot promote', async () => {
+  const h = await pilotHarness();
+  const route = { taskId: source.task_id, base: baseSha, policyVersion: 'v1', checkProfile: 'test',
+    finish: 'deployed', worktree: '/isolated', deployPilot: h.options.pilot };
+  let record = { ...h.record(), phase: 'release_preview', epoch: source.epoch, attemptId: source.attempt_id,
+    ownerAnswer: null, releaseApproval: null, binding: createHash('sha256').update(JSON.stringify(route)).digest('hex') };
+  let block;
+  const out = await advance({ route, state: { load: async () => record, save: async value => { record = structuredClone(value); } },
+    board: { adopt: async () => {}, verifyHeld: async () => ({ epoch: source.epoch }), block: async (_task, _epoch, text) => { block = JSON.parse(text); } },
+    release: h.release, pilotPorts: h.options.pilotPorts, questionGate: { ...h.gate, principal, ttlMs: 60_000 }, authorize: async () => true });
+  assert.equal(out.phase, 'awaiting_answer');
+  assert.equal(block.kind, 'release');
+  assert.notEqual(block.question_id, question.question_id);
+  assert.equal(block.checkpoint.release.package_digest, question.checkpoint.release.package_digest);
+  assert.equal(record.previewDecision, 'accept');
+  assert.equal(record.ownerAnswer, null);
+  assert.equal(h.calls.promote, 0);
+});
+
+test('paired timing classification is independent of positive integer time units and order of measured pairs', async () => {
+  for (const [ms, expected] of [[88,'improvement'], [90,'improvement'], [91,'pass'], [109,'pass'], [110,'regression']]) {
+    for (const unit of [1, 7, 1000]) for (let shift = 0; shift < 5; shift++) {
+      const result = await pairedBudget({ ...plan, baseSha }, 'pre', async ({ sha, run }) => ({ sha, outputDigest: subjectDigest,
+        elapsedMs: unit * ((sha === baseSha ? 100 : ms) + [-2,-1,0,1,2][(run + shift) % 5]) }));
+      assert.equal(result.status, expected);
+    }
   }
 });
 

@@ -34,6 +34,7 @@ import { DEFAULT_INTERVAL_MS, RotatingJournal, runDaemon, TERMINAL_PHASES } from
 import { scopeLockedBoard } from './scope-lock.mjs';
 import { localIntegrationQueue, verifiedCompletionBoard } from './merge-queue.mjs';
 import { createEventBus, DEFAULT_SOCKET_PATH } from './event-bus.mjs';
+import { installedPilotPorts } from './release-pilot.mjs';
 import { localReleasePort } from './local-release.mjs';
 import { ReleaseDenied } from './release-contract.mjs';
 import { arbiterIntakePrompt, projectMemoryPromptBlock, workerIntakePrompt } from './intake-prompt.mjs';
@@ -1523,7 +1524,7 @@ async function execute() {
     }
     return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
-    release: releasePort, recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
+    release: releasePort, pilotPorts: installedPilotPorts(route), recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
     workerIdleTimeoutMs: p.workerIdleTimeoutMs, workerMaxRoundWallMs: p.workerMaxRoundWallMs,
     readWorktreeProgress: () => workerWorktreeProgress(tree, rawGit),
     workerSelector: { ...workerSelector, critic: reviewSetup.critic, arbiter: reviewSetup.arbiter,

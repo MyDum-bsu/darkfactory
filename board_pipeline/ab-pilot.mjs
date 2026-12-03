@@ -200,24 +200,19 @@ export function foremanArtifacts({ candidate, diff, localEvidence, brief, review
         return encode({ type: 'rubric-review', rubric: reviewSha,
           criteria: material.split('\n').filter(line => line.trim()).length,
           blockers: defectMarks(material) });
-      case 'visual-report': {
-        // Только реальная зелёная L3-квитанция: capture — дайджест списка
-        // sha256 артефактов, размеры — из заголовка первого PNG-захвата из
-        // журнала, console/a11y — счётчики строк ошибок в логе проверки.
-        if (visual?.ok !== true || !Array.isArray(visual.artifacts) || !visual.artifacts.length ||
-            journal === undefined || !/^visual-artifact-[A-Za-z0-9_.-]+$/.test(visual.artifacts[0]?.name ?? '') ||
-            !/^visual-[A-Za-z0-9_.-]+$/.test(visual.evidence?.file ?? '')) {
-          throw new Error('ab_pilot_artifact_not_available');
-        }
-        const capture = await readFile(join(journal, visual.artifacts[0].name));
-        if (capture.length < 24 || capture.readUInt32BE(0) !== 0x89504e47 ||
-            capture.readUInt32BE(4) !== 0x0d0a1a0a) throw new Error('ab_pilot_artifact_not_available');
+      case 'visual-report':
+      case 'satisfaction-report': {
+        const report = visual?.ownerPreview;
+        if (visual?.ok !== true || visual.sha !== candidate || report?.sha !== candidate || !Array.isArray(report.checklist) ||
+            !/^visual-[A-Za-z0-9_.-]+$/.test(visual.evidence?.file ?? '') || !journal) throw new Error('ab_pilot_artifact_not_available');
         const log = await readFile(join(journal, visual.evidence.file), 'utf8');
-        return encode({ type: 'visual-report',
-          capture: sha(JSON.stringify(visual.artifacts.map(({ sha256 }) => sha256).sort())),
-          width: capture.readUInt32BE(16), height: capture.readUInt32BE(20),
-          consoleErrors: (log.match(/console\.error|uncaught|pageerror/gi) ?? []).length,
-          a11yViolations: (log.match(/a11y|axe[-\s]|accessibility violation/gi) ?? []).length });
+        if (sha(log) !== visual.evidence.sha256) throw new Error('ab_pilot_artifact_not_available');
+        const metrics = request.verifier === 'satisfaction-report' ? Object.fromEntries(
+          ['unstyledControls', 'uncollapsedLongLists', 'missingStates', 'holdoutFailures', 'satisfactionScore'].map(k => [k, report[k]])) : {};
+        return encode({ type: request.verifier, sha: candidate, checklist: report.checklist,
+          capture: sha(JSON.stringify(report.checklist.map(row => row.png).sort())), ...metrics,
+          consoleErrors: Math.max(...report.checklist.map(row => row.consoleErrors), (log.match(/console\.error|uncaught|pageerror/gi) ?? []).length),
+          a11yViolations: Math.max(report.a11yViolations, (log.match(/a11y|axe[-\s]|accessibility violation/gi) ?? []).length) });
       }
       default:
         throw new Error('ab_pilot_artifact_not_available');

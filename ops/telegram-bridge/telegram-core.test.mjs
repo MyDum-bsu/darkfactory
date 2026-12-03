@@ -103,8 +103,17 @@ test('owner preview starts only at delivery, binds callbacks to the delivered me
   assert.equal(store.observePreview(subject).receipt.expires_at, delivered * 1000 + subject.windowMs);
   click(1, 'Accept', 8); click(2, 'Accept', 7, owner + 1);
   assert.equal(store.observePreview(subject).decision, null);
+  // A timer tick and owner return at the exact deadline, in either order:
+  // the tick must not replace the decision, even after a process restart.
+  let clock = delivered * 1000 + subject.windowMs;
+  t.mock.method(Date, 'now', () => clock);
+  assert.equal(store.observePreview(subject).decision, null);
   click(3, 'Return', 7); click(4, 'Accept', 7);
+  clock++;
   assert.equal(store.observePreview(subject).decision, 'return');
+  const next = { ...subject, window_id: 'e'.repeat(64), sha: 'c'.repeat(40) };
+  assert.equal(store.observePreview(next).receipt, null);
+  assert.throws(() => store.observePreview({ ...subject, target: 'other' }), /preview_subject_changed/);
 });
 
 function decodeHtml(text) {

@@ -1,17 +1,20 @@
 import { canonicalDigest } from './subject.mjs';
-import { issueApproval, ReleaseDenied, sameVersion } from './release-contract.mjs';
+import { issueApproval, releaseQuestionDetails, ReleaseDenied, sameVersion } from './release-contract.mjs';
 import { promotingOperation, rollbackOperation } from './local-release.mjs';
 import { isDeployRunner } from './deploy-runner.mjs';
+import { previewRequest, inspectPreview, pairedBudget } from './release-pilot.mjs';
 
-export const RELEASE_PHASES = new Set(['release_ready', 'release_promoting', 'release_smoke',
+export const RELEASE_PHASES = new Set(['release_preview', 'release_ready', 'release_promoting', 'release_smoke',
   'release_rolling_back', 'release_blocking', 'release_completing']);
 const INTENT = { release_promoting: 'promote', release_smoke: 'promote', release_rolling_back: 'rollback',
   release_blocking: 'release_block', release_completing: 'release_complete' };
 
-export async function advanceRelease({ record, save, visible, board, release, gate, leaseAlive, deployRunner }) {
+export async function advanceRelease({ record, save, visible, board, release, gate, leaseAlive, deployRunner, pilot, pilotPorts, baseSha, rework, requestPermission }) {
   const { releasePlan: plan, question, ownerAnswer: answer, taskId, epoch, attemptId } = record;
   const resumed = { task_id: taskId, epoch, attempt_id: attemptId };
-  const blockReason = `Release smoke failed; restored and checked ${plan?.previous?.sha}.`;
+  const rollbackMessage = reason => `${reason === 'speed_regression' ? 'Paired speed budget regressed' :
+    reason === 'speed_output_mismatch' ? 'Benchmark functional outputs differed' : 'Release smoke failed'}; restored and checked ${plan?.previous?.sha}.`;
+  let blockReason = rollbackMessage(record.rollbackReason);
   const matches = (live, expected) => sameVersion(live, expected) && live.operation === expected.operation;
   const approvalAt = now => issueApproval({ plan, question, answer, resumed, gate, now });
 
@@ -38,6 +41,34 @@ export async function advanceRelease({ record, save, visible, board, release, ga
       throw new ReleaseDenied('release_seal_mismatch');
     }
     const beginning = record.phase === 'release_ready';
+    const previewing = record.phase === 'release_preview';
+    if (previewing || pilot !== undefined || record.previewWindow != null || record.previewSubject != null) {
+      if (!['readBack', 'promote', 'verify', 'rollback'].every(k => typeof release?.[k] === 'function')) throw new ReleaseDenied('deploy_release_port_missing');
+      const request = previewRequest({ pilot, pilotPorts, plan, baseSha, visual: seal.visual, hasUi: record.contract?.has_ui });
+      deployRunner = pilotPorts.runner;
+      if (record.previewSubject != null && record.previewSubject !== request.window_id) throw new ReleaseDenied('preview_subject_changed');
+      if (previewing || beginning) {
+        if (canonicalDigest(question?.checkpoint?.release) !== canonicalDigest(releaseQuestionDetails(plan))) throw new ReleaseDenied('release_approval_scope_mismatch');
+        await authorizeEffect();
+        if (!record.previewSubject) await save({ previewSubject: request.window_id });
+        const { receipt, decision } = await inspectPreview(request, pilotPorts, record.previewWindow, gate.now());
+        if (record.previewDecision && record.previewDecision !== decision) throw new ReleaseDenied('preview_decision_changed');
+        await save({ previewSubject: request.window_id, previewWindow: receipt, previewDecision: decision });
+        if (!decision) return visible();
+        if (decision === 'return') return rework ? await rework(request) : stop('preview_return_requires_rework', 'hold');
+        if (decision === 'timeout') {
+          const protectedEffect = pilot.protectedBranch || record.contract?.labels?.touches_migrations === true ||
+            deployRunner.ownerRequired(deployRunner.deploymentForRelease({ plan, greenStamp: seal }));
+          if (protectedEffect || pilot.onTimeout !== 'request-signed-approval') return stop('preview_timeout', 'hold');
+        }
+        if (previewing) {
+          if (typeof requestPermission !== 'function') throw new ReleaseDenied('release_approval_unavailable');
+          return await requestPermission();
+        }
+      } else if (record.previewWindow?.window_id !== request.window_id || !['accept', 'timeout'].includes(record.previewDecision)) {
+        throw new ReleaseDenied('preview_decision_missing');
+      }
+    }
     approval = approvalAt(beginning ? gate.now() : record.releaseApproval?.approved_at);
     if (!beginning && canonicalDigest(approval) !== canonicalDigest(record.releaseApproval)) {
       throw new ReleaseDenied('release_approval_scope_mismatch');
@@ -57,7 +88,7 @@ export async function advanceRelease({ record, save, visible, board, release, ga
     }
   } catch (cause) {
     return stop(cause instanceof ReleaseDenied ? cause.code : 'release_approval_invalid',
-      record.phase === 'release_ready' ? 'hold' : 'uncertain');
+      ['release_ready', 'release_preview'].includes(record.phase) ? 'hold' : 'uncertain');
   }
 
   // Recheck mutable operator inputs/worktree and the native epoch, not only
@@ -113,6 +144,7 @@ export async function advanceRelease({ record, save, visible, board, release, ga
   async function reconcileRollback() {
     if (!await readExpected(restored)) return stop('release_rollback_unconfirmed');
     const probe = await release.verify(plan, restored, async proof => {
+      if (proof?.ok !== true || !sameVersion(proof, restored)) throw new ReleaseDenied('release_rollback_proof_invalid');
       await save({ phase: 'release_blocking',
         receipt: { kind: 'rolled_back', ...resumed, subject_digest: plan.subject_digest,
           approval_digest: canonicalDigest(approval), observed: restored, smoke: proof.ok },
@@ -125,10 +157,30 @@ export async function advanceRelease({ record, save, visible, board, release, ga
     return reconcileSettlement(true);
   }
 
+  async function speed(stage) {
+    const result = await pairedBudget({ baseSha, sha: plan.sha, target: plan.target }, stage, pilotPorts.measure);
+    await save({ speedBudget: { ...record.speedBudget, [stage]: result } });
+    return result.status;
+  }
+
+  async function rollback(reason) {
+    blockReason = rollbackMessage(reason);
+    await save({ phase: 'release_rolling_back', reason, rollbackReason: reason,
+      intent: { kind: 'rollback', operation: restored.operation, epoch, attemptId } });
+    try { await release.rollback(plan, authorizeEffect); }
+    catch { /* Read-back is the only way to credit the rollback. */ }
+    return reconcileRollback();
+  }
+
   try {
     switch (record.phase) {
       case 'release_ready':
         await authorizeEffect(true);
+        if (pilot) {
+          const status = await speed('pre');
+          if (!['improvement', 'pass'].includes(status)) return stop(`speed_${status}`, 'hold');
+          await authorizeEffect(true);
+        }
         await save({ phase: 'release_promoting', releaseApproval: approval,
           intent: { kind: 'promote', operation: promoted.operation, epoch, attemptId } });
         try { await release.promote(plan, () => authorizeEffect(true)); }
@@ -140,6 +192,12 @@ export async function advanceRelease({ record, save, visible, board, release, ga
         await authorizeEffect();
         // The lock is held across positive read-back/smoke and native complete.
         // If the check throws (as opposed to known red) never guess or roll back.
+        if (pilot && !['rolling_back', 'rolled_back'].includes(record.deployTrain?.phase)) {
+          if (!await readExpected(promoted)) return stop('release_promotion_unconfirmed');
+          const status = await speed('post');
+          if (status === 'undetermined') return stop('speed_undetermined', 'hold');
+          if (status === 'regression' || status === 'output_mismatch') return await rollback(`speed_${status}`);
+        }
         if (deployRunner !== undefined) {
           const outcome = await deployRunner.run({
             deployment: deployDeployment,
@@ -160,11 +218,7 @@ export async function advanceRelease({ record, save, visible, board, release, ga
         }
         const probe = await release.verify(plan, promoted, complete);
         if (probe.ok) return visible();
-        await save({ phase: 'release_rolling_back', reason: 'release_smoke_red',
-          intent: { kind: 'rollback', operation: restored.operation, epoch, attemptId } });
-        try { await release.rollback(plan, authorizeEffect); }
-        catch { /* Read-back is the only way to credit the rollback. */ }
-        return await reconcileRollback();
+        return await rollback('release_smoke_red');
       }
       case 'release_rolling_back':
         return await reconcileRollback();
