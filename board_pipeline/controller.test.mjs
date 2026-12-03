@@ -276,18 +276,18 @@ for (const [path, automatic, ruling] of [['docs/MVP_EVAL_REPORT.md', true], ['do
         assert.deepEqual((await x.cfg.state.load()).scopeAdditions, [path]);
         assert.equal(x.effects.spawn, 1);
       }
-      return;
+    } else {
+      assert.equal(after.phase, 'working');
+      assert.equal(after.epoch, initial.epoch);
+      assert.deepEqual(wal.scopeAdditions, [path]);
+      assert.deepEqual(journal.map(({ sha, epoch, paths }) => ({ sha, epoch, paths })), [{ sha, epoch: initial.epoch, paths: [path] }]);
+      assert.equal((await x.cfg.board.labels(x.headId())).allowed_paths, 'data/');
+      assert.match((await x.cfg.board.labels(x.headId()))['factory.scope_expansion'], /docs\/MVP_EVAL_REPORT.md/);
+      x.cfg.submissions.read = read;
+      x.cfg.verify = async attempt => { assert.deepEqual(attempt.scopeAdditions, [path]); return { outcome: 'hold', reason: 'test_stop' }; };
+      x.submit('c'); await x.tick();
+      assert.equal((await x.cfg.state.load()).reason, 'test_stop');
     }
-    assert.equal(after.phase, 'working');
-    assert.equal(after.epoch, initial.epoch);
-    assert.deepEqual(wal.scopeAdditions, [path]);
-    assert.deepEqual(journal.map(({ sha, epoch, paths }) => ({ sha, epoch, paths })), [{ sha, epoch: initial.epoch, paths: [path] }]);
-    assert.equal((await x.cfg.board.labels(x.headId())).allowed_paths, 'data/');
-    assert.match((await x.cfg.board.labels(x.headId()))['factory.scope_expansion'], /docs\/MVP_EVAL_REPORT.md/);
-    x.cfg.submissions.read = read;
-    x.cfg.verify = async attempt => { assert.deepEqual(attempt.scopeAdditions, [path]); return { outcome: 'hold', reason: 'test_stop' }; };
-    x.submit('c'); await x.tick();
-    assert.equal((await x.cfg.state.load()).reason, 'test_stop');
   });
 }
 

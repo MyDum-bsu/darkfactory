@@ -31,7 +31,7 @@ test('requests accept bounded exact files only; worker prose never substitutes f
   const request = { paths: [path], reason: 'regenerate benchmark', evidence: `L1 expected ${path}` };
   assert.deepEqual(validateScopeExpansionRequest(request), request);
   for (const bad of [null, {}, { ...request, approve: true }, ...[[], [path, path], Array(1), ['docs/'],
-    ['docs/*.md'], ['docs/../ci.yml'], ['docs/a,b.md'], ['a'.repeat(181)]].map(paths => ({ ...request, paths })),
+    ['docs/report-*.md'], ['docs/../ci.yml'], ['docs/a,b.md'], ['a'.repeat(181)]].map(paths => ({ ...request, paths })),
     { ...request, reason: ' ' }, { ...request, reason: 'x'.repeat(241) }, { ...request, evidence: '\x1b[31m' }]) {
     assert.throws(() => validateScopeExpansionRequest(bad), /scope_expansion_request_invalid/);
   }
