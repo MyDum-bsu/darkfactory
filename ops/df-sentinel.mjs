@@ -3,7 +3,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readFile, readdir, realpath, rename, unlink } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { parseDocument } from 'yaml';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -40,7 +41,20 @@ const rules = [
     (/\btick error\b/i.test(s) && (Boolean(obs.stack) || /\b(?:TypeError|ReferenceError)\b|\bat \S+ \(/.test(s))))],
 ];
 
+const structuredCauses = [
+  ['review_harness_bug', /^(?:agy_[\w]+|review_error:[\w.:-]+|review_panel_incomplete|review_tool_use_forbidden)$/],
+  ['worker_runtime_bug', /^(?:worker_working_timeout|worker_launch_outcome_unknown|herdr_\w+|acp_devin)$/],
+  ['task_gate_failure', /^(?:local_checks_failed|scope_fence_violation|tamper_\w+)$/],
+  ['policy_sync', /^(?:policy_digest_mismatch|operator_inputs_changed)$/],
+];
+
 export function classifyObservation(obs) {
+  // Typed causes outrank wrapper prose. Free-text tamper/scope observations
+  // retain their existing agent_misbehavior classification.
+  for (const token of [obs.reason, obs.code, obs.event]) {
+    const match = typeof token === 'string' && structuredCauses.find(([, rule]) => rule.test(token));
+    if (match) return match[0];
+  }
   const text = [obs.source, obs.module, obs.code, obs.event, obs.phase, obs.reason, obs.status,
     normalizeErrorMessage(obs.message), normalizeErrorMessage(obs.stack)]
     .filter(v => v != null).join(' ').replace(/[_-]/g, ' ');
@@ -84,6 +98,15 @@ function collect(state, row, log, ref) {
     fp, source: obs.source, code: obs.code, module: obs.module, message: normalizeErrorMessage(obs.message), class: obs.classification,
     occurrences: 0, attempts: [], firstSeen: null, lastSeen: null, evidence: [],
   };
+  if (log === 'telemetry.jsonl' && row.kind === 'attempt_summary' && row.open === false && blockedOutcomes.has(row.outcome) &&
+      typeof row.task_id === 'string' && /^\d{1,20}$/.test(row.task_id) && Number.isSafeInteger(row.epoch) && row.epoch >= 1 &&
+      typeof attempt === 'string' && /^[\w:-]{1,128}$/.test(attempt)) {
+    // The fleet-wide count is not proof that any particular task is blocked.
+    const refs = item.blockedAttempts ??= [];
+    if (!refs.some(r => r.task_id === row.task_id && r.epoch === row.epoch && r.attempt_id === attempt)) {
+      refs.push({ task_id: row.task_id, epoch: row.epoch, attempt_id: attempt });
+    }
+  }
   item.occurrences++;
   if (attempt != null && !item.attempts.includes(attempt)) item.attempts.push(attempt);
   const time = new Date(row.ts ?? row.timestamp ?? row.ended_at ?? NaN);
@@ -227,11 +250,34 @@ export function detectStaleBoardTasks(tasks, { nowMs, blockedMaxAgeHours = 72, a
   return findings;
 }
 
-export async function scanStateDirs({ stateDirs, cursorPath, outPath, boardTasks, nowMs = Date.now(),
+async function fleetStateDirs(path) {
+  const doc = parseDocument(await readFile(path, 'utf8'), { uniqueKeys: true });
+  if (doc.errors.length || doc.warnings.length) throw new Error('fleet_yaml_invalid');
+  const projects = doc.toJS({ maxAliasCount: 0 })?.projects;
+  if (!Array.isArray(projects)) throw new Error('fleet_projects_invalid');
+  const dirs = [];
+  for (const p of projects) {
+    if (!p || typeof p !== 'object' || [p.enabled, p.active].some(v => v !== undefined && typeof v !== 'boolean')) {
+      throw new Error('fleet_project_invalid');
+    }
+    if (p.enabled === false || p.active === false) continue;
+    if (typeof p.state !== 'string' || !isAbsolute(p.state) || await realpath(p.state) !== resolve(p.state)) {
+      throw new Error('fleet_state_path_invalid');
+    }
+    dirs.push(p.state);
+  }
+  return dirs;
+}
+
+export async function scanStateDirs({ stateDirs = [], fleetConfig, cursorPath, outPath, boardTasks, nowMs = Date.now(),
   blockedMaxAgeHours, activePolicyDigests }) {
-  if (!stateDirs?.length) throw new Error('At least one state directory is required');
   const cursor = await destination(cursorPath);
   const out = await destination(outPath);
+  if (fleetConfig !== undefined) {
+    if ([cursor, out].includes(await realpath(fleetConfig))) throw new Error('Fleet config must be read-only');
+    stateDirs = [...stateDirs, ...await fleetStateDirs(fleetConfig)];
+  }
+  if (!stateDirs.length) throw new Error('At least one state directory is required');
   if (cursor && cursor === out) throw new Error('Cursor and incident destinations must differ');
   const saved = cursor && await optional(() => readFile(cursor, 'utf8'));
   const state = saved == null ? { version: 1, files: {}, groups: {}, telemetry: {} } : JSON.parse(saved);
@@ -290,9 +336,9 @@ export function formatHealthDigest(d) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const { values: v } = parseArgs({ options: { observe: { type: 'boolean' }, 'state-dir': { type: 'string', multiple: true },
-      'board-tasks': { type: 'string' }, 'active-policy-digest': { type: 'string', multiple: true },
+      'fleet-config': { type: 'string' }, 'board-tasks': { type: 'string' }, 'active-policy-digest': { type: 'string', multiple: true },
       'blocked-max-age-hours': { type: 'string' }, cursor: { type: 'string' }, out: { type: 'string' }, digest: { type: 'boolean' }, json: { type: 'boolean' } } });
-    if (!v.observe || !v['state-dir']?.length) throw new Error('Usage: --observe --state-dir <dir> [--cursor <file>] [--out <file>] [--board-tasks <vb-json-file> [--active-policy-digest HEX ...] [--blocked-max-age-hours N]] [--digest] [--json]');
+    if (!v.observe || !(v['state-dir']?.length || v['fleet-config'])) throw new Error('Usage: --observe (--state-dir <dir> | --fleet-config <yaml>) [--cursor <file>] [--out <file>] [--board-tasks <vb-json-file> [--active-policy-digest HEX ...] [--blocked-max-age-hours N]] [--digest] [--json]');
     let boardTasks;
     if (v['board-tasks'] !== undefined) {
       const path = await realpath(v['board-tasks']);
@@ -301,7 +347,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       boardTasks = Array.isArray(page) ? page : page?.tasks;
       if (!Array.isArray(boardTasks)) throw new Error('Invalid Board task snapshot');
     }
-    const result = await scanStateDirs({ stateDirs: v['state-dir'], cursorPath: v.cursor, outPath: v.out, boardTasks,
+    const result = await scanStateDirs({ stateDirs: v['state-dir'], fleetConfig: v['fleet-config'], cursorPath: v.cursor, outPath: v.out, boardTasks,
       blockedMaxAgeHours: v['blocked-max-age-hours'] === undefined ? undefined : Number(v['blocked-max-age-hours']),
       activePolicyDigests: v['active-policy-digest'] });
     if (v.digest) {

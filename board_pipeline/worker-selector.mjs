@@ -230,11 +230,12 @@ export async function attemptSpawnWithFallback({
       // запущенного исполнителя, а не первичного из плана (#1263 r3).
       await onBeforeSpawn?.(worker);
       launched = await spawn({ ...attempt, executor: worker });
-    } catch {
+    } catch (error) {
+      const code = error?.code ?? error?.reason ?? error?.name;
+      const detail = { causeCode: typeof code === 'string' && /^[a-zA-Z0-9_.:-]{1,80}$/.test(code) ? code : 'unknown' };
       return {
-        outcome: 'uncertain',
-        reason: 'worker_launch_outcome_unknown',
-        attemptedWorkers,
+        outcome: 'uncertain', reason: 'worker_launch_outcome_unknown', detail,
+        attemptedWorkers: [...attemptedWorkers, { ...worker, family: workerFamily(worker), verdict: 'unknown_outcome', detail }],
       };
     }
     if (launched?.status === 'confirmed_refusal') {

@@ -126,6 +126,27 @@ function trackSnapshotReads(cwd, enabled) {
   };
 }
 
+const streamDiagnostics = new WeakMap();
+const eventSchemas = new Map([['init', INIT_FIELDS], ['step_update', STEP_FIELDS], ['result', RESULT_FIELDS]]);
+const schemaNames = new Set(['event', ...eventSchemas.keys(), ...INIT_FIELDS, ...STEP_FIELDS, ...RESULT_FIELDS]);
+const enumName = (value, names) => value == null ? null : names.has(value) ? value : 'unknown';
+
+function describeLine(reason, event, line) {
+  const eventType = enumName(event?.event, eventSchemas);
+  const step = eventType === 'step_update' ? event.step_update : null;
+  const envelope = new Set(['event', 'conversation_id', eventType]);
+  const extra = (obj, allowed) => obj && typeof obj === 'object' ? Object.keys(obj).filter(k => !allowed.has(k)) : [];
+  const outer = extra(event, envelope);
+  const fields = eventSchemas.get(eventType);
+  const inner = fields ? extra(event[eventType], fields) : [];
+  // Even a single syntactically valid identifier can be an API key or a name.
+  const unexpectedKeys = [...new Set([...outer, ...inner].map(k => schemaNames.has(k) ? k : 'unknown'))].sort();
+  return { reason, stage: event === undefined ? 'parse' : outer.length || !fields ? 'envelope' : eventType,
+    eventType, stepType: enumName(step?.step_type, new Set([...SAFE_STEPS, 'tool', 'error_message'])),
+    stepState: enumName(step?.state, new Set(['ACTIVE', 'DONE', 'FAILED', 'CANCELLED', 'PENDING'])),
+    unexpectedKeys, lineBytes: Buffer.byteLength(line) };
+}
+
 function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, effort } = {}) {
   const pin = requestedCritic({ provider, model, effort });
   const reader = trackSnapshotReads(cwd, snapshotTools);
@@ -140,10 +161,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
   let usage = null;
   let prompts = 0;
   let answered = false;
-  return {
-    push(line) {
-      let event;
-      try { event = JSON.parse(line); } catch { throw error('agy_stream_corrupt'); }
+  function accept(event) {
       if (result) throw error('agy_stream_extra_result');
       if (event === null || typeof event !== 'object' || Array.isArray(event) ||
           Object.keys(event).some(key => !['event', 'conversation_id', event.event].includes(key))) {
@@ -198,6 +216,20 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
         }
         default:
           throw error('review_tool_use_forbidden');
+      }
+  }
+  return {
+    push(line) {
+      let event;
+      try {
+        try { event = JSON.parse(line); } catch { throw error('agy_stream_corrupt'); }
+        accept(event);
+      } catch (cause) {
+        if (['agy_stream_corrupt', 'review_tool_use_forbidden', 'agy_init_unattested'].includes(cause.reason)) {
+          cause.diagnostic = describeLine(cause.reason, event, line);
+          streamDiagnostics.set(cause, cause.diagnostic);
+        }
+        throw cause;
       }
     },
     finish() {
@@ -341,7 +373,9 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
     if (boundary) await guardedReads(boundary, observed.reads);
     return { code: 0, stdout, cwd };
   } catch (cause) {
-    return { code: 1, stdout: '', stderr: await failureReason(cause, boundary, diagnostic), cwd };
+    const stderr = await failureReason(cause, boundary, diagnostic);
+    const shape = streamDiagnostics.get(cause);
+    return { code: 1, stdout: '', stderr, cwd, ...(shape?.reason === stderr ? { diagnostic: shape } : {}) };
   } finally {
     kill();
   }
