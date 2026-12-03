@@ -10,6 +10,7 @@ import { advance } from '../../board_pipeline/controller.mjs';
 import { createEventBus } from '../../board_pipeline/event-bus.mjs';
 import { memoryBoard } from '../../board_pipeline/board-test-fixture.mjs';
 import { nativeBoardPort } from '../../board_pipeline/native-board.mjs';
+import { mandatoryProof, verifyMandatoryProof } from '../../board_pipeline/mandatory-proof.mjs';
 import { resolveL1Profile } from '../../board_pipeline/l1-profiles.mjs';
 import { validateTrace } from './trace-validate.mjs';
 import { runTlc } from './check.mjs';
@@ -46,6 +47,29 @@ test('image discovers product models before the original recipe, even from a sub
       if (invariant === 'Good') assert.match((await run()).stdout, /No error has been found[\s\S]*recipe_ok/);
       else await assert.rejects(run(), e => e.code === 12 && e.stdout.includes('Invariant Bad is violated.') &&
         !e.stdout.includes('recipe_ok'));
+    }
+
+    // The real proof port must also check the exact changed module, not just
+    // accept a successful image entrypoint or a candidate-supplied script.
+    const git = async (...args) => (await promisify(execFile)('git', ['-C', root, '-c', 'user.name=fixture',
+      '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+    await git('init', '-q'); await git('add', '.'); await git('commit', '-qm', 'base');
+    const base_sha = await git('rev-parse', 'HEAD');
+    const journal = await mkdtemp(join(tmpdir(), 'tlc-proof-journal-'));
+    t.after(() => rm(journal, { recursive: true, force: true }));
+    const source = await readFile(join(dir, 'Counter.tla'), 'utf8');
+    const profile = { checks: [{ image, l1Profile: 'tla-node', timeoutMs: 20000 }] };
+    for (const value of [1, 2]) {
+      await writeFile(join(dir, 'Counter.tla'), source.replace("n' = 1", `n' = ${value} \\* submitted change`));
+      await git('add', '.'); await git('commit', '-qm', `candidate ${value}`);
+      const binding = { worktree: root, task_id: '10', base_sha, candidate_sha: await git('rev-parse', 'HEAD') };
+      const run = () => mandatoryProof(binding, profile, { git, journal });
+      if (value === 2) await assert.rejects(run(), /tlc_runner_failed/);
+      else {
+        const receipt = await run();
+        assert.deepEqual(receipt.required, ['tlc']);
+        assert.equal(verifyMandatoryProof(receipt, binding), true);
+      }
     }
   });
 

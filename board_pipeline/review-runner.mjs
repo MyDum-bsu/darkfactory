@@ -15,7 +15,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { unpackExact } from './runtime.mjs';
 import { withModelProxy } from './model-proxy.mjs';
 import { applySeverityGating, APPROVED_AGY_CRITICS, buildReviewInstruction, isLegacyPiReview,
-  isSubscriptionPiReview } from './review-policy.mjs';
+  isSubscriptionPiReview, ARBITER_SCORE_RUBRIC, validateArbiterScore } from './review-policy.mjs';
 import { sumUsages } from './telemetry.mjs';
 import { createStreamLoopGuard } from './loop-detector.mjs';
 
@@ -696,7 +696,7 @@ function canonicalVerdict(parsed) {
 // назначение textconv/драйверов diff на пути кандидата не действуют.
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-const GIT_HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+const GIT_HARDENING = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
   '-c', 'diff.external='];
 
 // Diff кандидата генерируется по недоверенному worktree воркера: его
@@ -1628,8 +1628,8 @@ function parseArbiterDecision(text) {
 export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
   prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
   maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
-  sandbox = piSandbox, beforeEffect, signal }) {
-  if (!isAbsolute(piRoot ?? '') ||
+  sandbox = piSandbox, beforeEffect, signal, acceptorScore = true }) {
+  if (acceptorScore !== true || !isAbsolute(piRoot ?? '') ||
       (timeoutMs !== undefined && !validPiDuration(timeoutMs)) ||
       !validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs)) {
     throw new ReviewDenied('arbiter_runner_misconfigured');
@@ -1694,6 +1694,7 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
         '"question":"..."}. For an over-scoped card, including repeated REWORK on mixed concerns,',
         'route to Project Teamlead instead: {"verdict":"SPLIT","subject_digest":"...",',
         '"reason":"why separate these concerns","subtasks":["first bounded outcome","second bounded outcome"]}.',
+        ARBITER_SCORE_RUBRIC,
         'You may never waive deterministic gates, DoD, or accept harm 10 findings.',
         '',
         `Trigger: ${JSON.stringify(req.trigger ?? null)}`,
@@ -1745,7 +1746,7 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
         throw new ReviewDenied('arbiter_subject_mismatch');
       }
       // VS-3: решение арбитра с суммарным usage его ходов (null при отсутствии).
-      return { ...(splitVerdict(decision) ?? decision), usage: parsed.usage ?? null };
+      return { ...(splitVerdict(decision) ?? validateArbiterScore(decision)), usage: parsed.usage ?? null };
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

@@ -1,6 +1,6 @@
 // L2 panel policy belongs to the operator profile, never to card labels or
 // model output. Every seat uses the existing isolated, transcript-attested port.
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analyzeBlastRadius, CORE_SENSITIVE_PATHS } from './blast-radius.mjs';
@@ -29,7 +29,7 @@ function sensitivePath(path) {
 // secondary — Sol remains available as an explicit legacy primary/arbiter.
 const extraSeats = [OPUS_ARBITER, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
 
-function needsPanel(risk) {
+export function needsPanel(risk) {
   const report = risk?.blastRadius;
   if (!Number.isSafeInteger(risk?.changedLines) || risk.changedLines < 0 ||
       !['low', 'medium', 'high'].includes(report?.riskLevel) || !Array.isArray(report.changedPaths)) {
@@ -51,7 +51,7 @@ export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEF
   if (!isAgyReview(seats[0]) && !isLegacyPiReview(seats[0]) && !isSubscriptionPiReview(seats[0])) {
     deny('review_profile_not_approved');
   }
-  if (mode === 'single' || (mode === 'dynamic' && !needsPanel(risk))) return seats;
+  if (mode !== 'panel' && !needsPanel(risk)) return seats;
   const used = new Set(Object.values(families));
   for (const critic of extraSeats) {
     if (used.has(executorFamily(critic))) continue;
@@ -124,8 +124,12 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
     const { arbiter = DEFAULT_ARBITER } = profile;
     const policy = reviewPanelPolicy(profile.reviewPanel);
     options.signal?.throwIfAborted();
-    const risk = policy.mode === 'dynamic' ? await measureRisk(binding) : undefined;
-    const seats = planReviewPanel({ policy, risk, primary: profile.review, executor, arbiter });
+    const disputed = binding.prior_findings?.some(f => ['P0', 'P1'].includes(normalizeSeverity(f.severity)));
+    const effective = disputed ? { ...policy, mode: 'panel' } : policy;
+    const risk = effective.mode !== 'panel' ? await measureRisk(binding) : undefined;
+    const seats = planReviewPanel({ policy: effective, risk, primary: profile.review, executor, arbiter });
+    const rubric = await readFile(new URL('../.darkfactory/stations/blind-panel/instructions.md', import.meta.url), 'utf8');
+    const prompt = [options.prompt, rubric, `Candidate: ${binding.candidate_sha}. Base: ${binding.base_sha}.`].filter(Boolean).join('\n\n');
     const stop = new AbortController();
     const signal = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
     signal.throwIfAborted();
@@ -136,9 +140,13 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
         await options.beforeEffect?.();
         signal.throwIfAborted();
       };
-      const receipt = await deferReviewSidecar(() => make({ ...options, signal, beforeEffect })(binding, { ...profile, review: seat }));
+      const receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(binding, { ...profile, review: seat }));
       checkReceipt(receipt, binding, seat);
       const gated = await applySeverityGating(receipt);
+      if (gated.findings.some(f => ['P0', 'P1'].includes(normalizeSeverity(f.severity)) &&
+          (f.red_sha !== binding.candidate_sha || f.green_sha !== binding.base_sha || f.red_sha === f.green_sha || !hasValidFinding([f])))) {
+        deny('review_finding_sha_evidence_missing');
+      }
       if (gated.findings.some(f => f.severity === 'P0' && hasValidFinding([f]))) {
         // The decision is final. Stop every unfinished model call (including
         // the primary) immediately and drain sandbox teardown before handoff.

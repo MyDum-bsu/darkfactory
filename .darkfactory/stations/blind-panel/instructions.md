@@ -11,6 +11,15 @@ and votes are recorded before names are revealed.
 2. Every vote follows the protocol rubric, not author preference.
 3. A vote cast after names are revealed is invalid.
 
+## Interrogate: independent review of a proposed change
+Compare the anonymous base and candidate snapshots against the pinned invariant.
+Vote independently before seeing any other vote. Try to disprove the strongest
+claim: identify the smallest counterexample, expected and observed behavior,
+file and line, and the test or trace that distinguishes the two revisions.
+For each blocking P0/P1 regression, report `red_sha` (candidate) and `green_sha`
+(base) with that evidence. Do not invent a passing comparison: if the evidence
+is unavailable, escalate. Neither popularity nor a numerical score waives L1.
+
 ## Prohibitions
 - No edits and no hints about which candidate belongs to whom.
 - A panel with one candidate is not a panel.

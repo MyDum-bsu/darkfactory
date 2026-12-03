@@ -80,4 +80,27 @@ test('L1 gate jobs measure a pinned tree and run changed mutants against the act
   assert.equal(mutation.ok, true); assert.equal(mutation.killed, 1); assert.equal(mutation.total, 1);
   assert.equal(mutation.results[0].path, path); assert.equal(mutation.evidence.length, 2);
   assert.equal(mutation.sha, job.candidate_sha);
+
+  const { mandatoryProof, verifyMandatoryProof } = await import('./mandatory-proof.mjs');
+  const profile = { checks: [{ image: job.image, timeoutMs: job.timeoutMs }], proofTests: job.tests };
+  const prove = subject => mandatoryProof(subject, profile, { journal, git, execDocker });
+  const red = await prove(job);
+  assert.equal(verifyMandatoryProof(red, job), false);
+  assert.equal(red.crap.functions.find(f => f.name === 'costly').crap, 42);
+  await git('rm', 'uncovered.mjs'); await git('commit', '-qm', 'remove uncovered branch');
+  const fixed = { ...job, candidate_sha: await git('rev-parse', 'HEAD') };
+  const green = await prove(fixed);
+  assert.equal(verifyMandatoryProof(green, fixed), true);
+  assert.equal(verifyMandatoryProof(green, job), false);
+  assert.deepEqual(green.required, ['crap', 'mutation']);
+  assert.ok(green.mutation.evidence.every(e => e.file.includes(fixed.candidate_sha)));
+  assert.equal(verifyMandatoryProof({ ...green, required: [] }, fixed), false);
+  await writeFile(join(worktree, 'gate.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict';\n" +
+    `import { allowed } from './${path}'; test('ordinary case', () => assert.equal(allowed(2), true));\n`);
+  await git('add', 'gate.test.mjs'); await git('commit', '-qm', 'lose boundary coverage');
+  const surviving = { ...job, candidate_sha: await git('rev-parse', 'HEAD') };
+  const incomplete = await prove(surviving);
+  assert.equal(incomplete.mutation.total, 1);
+  assert.equal(incomplete.mutation.killed, 0);
+  assert.equal(verifyMandatoryProof(incomplete, surviving), false);
 });

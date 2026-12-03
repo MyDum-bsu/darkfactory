@@ -55,7 +55,7 @@ const CONTRACT_LABELS = ['profile_id', 'repo_id', 'spec_digest', 'policy_digest'
 // примитивные поля приёмки, violates_dod переносится в dod_violation, строки
 // обрезаются до 2000 символов.
 const PRIOR_FINDING_KEYS = ['file', 'line', 'input', 'expected', 'actual', 'freq',
-  'frequency', 'harm', 'severity', 'dod_violation'];
+  'frequency', 'harm', 'severity', 'dod_violation', 'red_sha', 'green_sha'];
 
 function projectPriorFinding(f) {
   const out = {};
@@ -1583,9 +1583,15 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
             await save({ phase: 'uncertain', reason: sealed.reason ?? 'arbitrated_seal_unconfirmed' });
             return visible();
           }
-          // hold из приёмки: карточка уже заблокирована с причиной.
-          await save({ phase: 'hold', reason: sealed.reason ?? 'arbitrated_seal_failed' });
-          return visible();
+          if (sealed.outcome === 'rework' && sealed.reason === 'fresh_base_conflict') {
+            arbitrationUsed = 1;
+            feedbackReason = sealed.reason;
+            feedbackEvidence = sealed.feedback;
+            feedbackSuffix = ':rebase';
+          } else {
+            await save({ phase: 'hold', reason: sealed.reason ?? 'arbitrated_seal_failed' });
+            return visible();
+          }
         } else if (ruling.decision === 'escalate_owner') {
           if (split) {
             if (!route.teamlead || !record.contract?.verbatim_request_id) {

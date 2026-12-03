@@ -91,11 +91,12 @@ export function isNeonArbiter(arbiter) {
 }
 
 // A score describes the arbiter's assessment; it grants no authority to accept.
-export const ARBITER_SCORE_RUBRIC = 'For directed_rework, accept_with_notes, or escalate_owner, include acceptor_score in the arbitration decision JSON: an integer from 1 (lowest) to 5 (highest). A score cannot waive a gate.';
+export const ARBITER_SCORE_RUBRIC = 'For directed_rework, accept_with_notes, or escalate_owner, include acceptor_score in the arbitration decision JSON: an integer from 1 (lowest) to 5 (highest). Include a nonempty rationale string explaining the score. A score cannot waive a gate.';
 
 export function validateArbiterScore(ruling) {
   const decision = ruling?.decision;
   if (!['accept_with_notes', 'directed_rework', 'escalate_owner'].includes(decision) ||
+      typeof ruling.rationale !== 'string' || !ruling.rationale.trim() ||
       !Number.isInteger(ruling.acceptor_score) || ruling.acceptor_score < 1 || ruling.acceptor_score > 5) {
     throw Object.assign(new Error('arbiter_score_invalid'), { code: 'arbiter_score_invalid' });
   }
@@ -107,9 +108,7 @@ export function validateArbiterScore(ruling) {
 export function scoredArbiterRunner(options) {
   return async request => {
     const { isolatedArbiterRunner } = await import('./review-runner.mjs');
-    const prompt = [options.prompt, ARBITER_SCORE_RUBRIC].filter(Boolean).join('\n\n');
-    const ruling = await isolatedArbiterRunner({ ...options, prompt })(request);
-    return ruling.verdict === 'SPLIT' ? ruling : validateArbiterScore(ruling);
+    return isolatedArbiterRunner(options)(request);
   };
 }
 

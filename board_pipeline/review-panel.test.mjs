@@ -18,7 +18,7 @@ const binding = { task_id: '123', candidate_sha: 'a'.repeat(40), base_sha: 'b'.r
   subject_digest, executor: roles.executor };
 const panel = { reviewPanel: { mode: 'panel' } };
 const bug = { severity: 'P1', file: 'sum.js', line: 3, expected: '4', actual: '5',
-  red_sha: binding.candidate_sha, green_sha: binding.base_sha }; 
+  red_sha: binding.candidate_sha, green_sha: binding.base_sha };
 const soft = { ...bug, severity: 'P2', file: 'doc.md' };
 const vote = (review, status = 'PASS', findings = []) => ({ status, findings,
   verdict: { PASS: 'REVIEW_OK', REWORK: 'REVIEW_BLOCKED', ESCALATE: 'REVIEW_ESCALATE' }[status],
@@ -28,7 +28,8 @@ const vote = (review, status = 'PASS', findings = []) => ({ status, findings,
 
 test('policy: single, panel widths, and dynamic over both exact diff size and blast radius', () => {
   const plan = (policy, risk) => planReviewPanel({ ...roles, policy, risk });
-  assert.deepEqual(plan({ mode: 'single' }), [NEON_CRITIC]);
+  assert.deepEqual(plan({ mode: 'single' }, small), [NEON_CRITIC]);
+  assert.throws(() => plan({ mode: 'single' }), /risk_missing/);
   for (const size of [2, 3]) {
     const seats = plan({ mode: 'panel', size });
     assert.equal(seats.length, size);

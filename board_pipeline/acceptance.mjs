@@ -9,7 +9,7 @@ import path from 'node:path';
 import { buildSubject, canonicalJson, subjectDigest } from './subject.mjs';
 import { assertCrossFamily, hasValidFinding, ReviewDenied } from './review-runner.mjs';
 import { evaluateAutoApprove, isLegacyPiReview, isNeonArbiter, isNeonReview, isReviewSkillList,
-  NEON_ISOLATION, parseApprovalPolicy, partitionFindingsBySeverity } from './review-policy.mjs';
+  NEON_ISOLATION, parseApprovalPolicy, partitionFindingsBySeverity, validateArbiterScore } from './review-policy.mjs';
 import { l2RunnableSpec, runnerReviewSpec } from './review-runner.mjs';
 import { assertTriadIndependent, opencodeGoPolicyViolation,
   retiredProviderViolation, workerFamily } from './worker-selector.mjs';
@@ -19,6 +19,7 @@ import { resolveFieldPolicy } from './field-mode.mjs';
 import { DEFAULT_PROFILE_RELPATH, parseProjectProfileBytes } from './taste-profile.mjs';
 import { compareAgainstBaseline, extractFailedTests } from './baseline-cache.mjs';
 import { analyzeBlastRadius } from './blast-radius.mjs';
+import { verifyMandatoryProof } from './mandatory-proof.mjs';
 import { validateSubmissionNotes } from './scope-fence.mjs';
 
 const HANDOFF_KEYS = [
@@ -331,7 +332,7 @@ function validateAttempt(attempt) {
           !Array.isArray(f) &&
           Object.entries(f).every(([k, v]) =>
             ['file', 'line', 'input', 'expected', 'actual', 'freq', 'frequency', 'harm',
-              'severity', 'dod_violation'].includes(k) &&
+              'severity', 'dod_violation', 'red_sha', 'green_sha'].includes(k) &&
             (v === undefined || v === null || typeof v === 'number' ||
               typeof v === 'boolean' ||
               (typeof v === 'string' && v.length <= 2000)))))) {
@@ -574,6 +575,8 @@ function compactEvidence(evidence, run) {
     typeof evidence.arbitration === 'object'
     ? {
         decision: evidence.arbitration.decision,
+        acceptor_score: evidence.arbitration.acceptor_score,
+        rationale: evidence.arbitration.rationale?.slice(0, 120),
         subject_digest: evidence.arbitration.subject_digest,
         arbiter: typeof evidence.arbitration.arbiter === 'object'
           ? { provider: evidence.arbitration.arbiter.provider,
@@ -586,6 +589,7 @@ function compactEvidence(evidence, run) {
   const base = {
     v: 1,
     sha: evidence.sha,
+    ...(evidence.current_base && { current_base: evidence.current_base }),
     subject_digest: evidence.subject_digest,
     worker: evidence.worker,
     checks: compactChecks(evidence.checks),
@@ -698,6 +702,32 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     return { status: 'hold', reason: 'missing_evidence' };
   }
 
+  if (profile.mandatoryProof) {
+    await intent('proof');
+    try {
+      const proof = await ports.proof(binding, profile);
+      const ok = verifyMandatoryProof(proof, binding);
+      await step('proof', ok, proof);
+      if (!ok) return { status: 'rework', reason: 'mandatory_proof_failed', feedback: { reason: 'mandatory_proof_failed', required: proof?.required } };
+      loc = { ...loc, proof };
+    } catch (error) {
+      await step('proof', false, messageOf(error));
+      return { status: 'hold', reason: `mandatory_proof_error:${messageOf(error)}` };
+    }
+  }
+  const checkFreshBase = async () => {
+    if (!ports.freshBase) return null;
+    try {
+      const fresh = await ports.freshBase(binding);
+      if (!SHA_RE.test(fresh?.sha ?? '')) throw new Error('fresh_base_unknown');
+      await step('fresh_base', fresh.ancestor === true, fresh);
+      if (fresh.ancestor !== true) return { status: 'rework', reason: 'fresh_base_conflict',
+        feedback: { reason: 'fresh_base_conflict', base_sha: fresh.sha, directive: 'Rebase and submit the new clean SHA for full verification.' } };
+      loc = { ...loc, currentBase: fresh.sha };
+      return null;
+    } catch (error) { return { status: 'hold', reason: `fresh_base_error:${messageOf(error)}` }; }
+  };
+
   // L1 tamper-gate: статический diff base..candidate до любых вызовов L3 и L2.
   // Гейт обязателен, пока доверенный профиль явно его не отключил; отсутствие
   // подключённого порта — операционный стоп, а не молчаливый пропуск.
@@ -790,7 +820,9 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     visual = vis;
   }
 
-  if (fieldPolicy.fastTrack && !scopeReceipt) {
+  const stale = await checkFreshBase();
+  if (stale) return stale;
+  if (!profile.disputed && fieldPolicy.fastTrack && !scopeReceipt && !loc.proof?.plan?.high && !binding.prior_findings?.length) {
     const actual = { provider: 'policy', model: 'greenfield-fast-track', reasoningLevel: null };
     const review = { verdict: REVIEW_OK, status: 'PASS', summary: 'greenfield-fast-track', findings: [],
       checked_invariants: ['greenfield_fast_track', 'secrets_only_tamper'], checkpoint: baseProfileDigest ?? '00000000',
@@ -808,7 +840,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   const reReviewRequired = (binding.review_round ?? 1) > 1 ||
     (Array.isArray(binding.prior_findings) && binding.prior_findings.length > 0);
   let autoApprove = null;
-  if (!scopeReceipt && typeof binding.category === 'string' && binding.category && !reReviewRequired) {
+  if (!profile.disputed && !loc.proof?.plan?.high && !scopeReceipt && typeof binding.category === 'string' && binding.category && !reReviewRequired) {
     // Правила auto-approve — операторские, не кандидатские: политика читается
     // из байтов закреплённого base_sha. Кандидат может менять
     // .darkfactory/approval-policy.yaml в своём дереве — это не влияет на
@@ -974,6 +1006,17 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
       }
     } else if (rev.subject_digest !== digestNow) {
       return { status: 'hold', reason: 'review_subject_mismatch' };
+    }
+  }
+  if (profile.mandatoryProof) {
+    if (partitionFindingsBySeverity(rev.findings).blocking.some(f => !hasValidFinding([f]) ||
+        f.red_sha !== binding.candidate_sha || f.green_sha !== binding.base_sha || f.red_sha === f.green_sha)) {
+      return { status: 'hold', reason: 'review_finding_sha_evidence_missing' };
+    }
+    if (rev.panel?.arbitration && rev.status === 'PASS') {
+      try { validateArbiterScore(rev.panel.arbitration.receipt); }
+      catch { return { status: 'hold', reason: 'arbiter_score_invalid' }; }
+      if (rev.panel.arbitration.receipt.subject_digest !== digestNow) return { status: 'hold', reason: 'arbiter_subject_mismatch' };
     }
   }
   // Severity Gating (#1745) дублируется на границе приёмки: REVIEW_OK,
@@ -1315,6 +1358,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
       attempt.task_id, attempt.attempt_id, attempt.epoch, submission.candidate_sha,
       policy.version, attempt.has_ui ?? null, key ?? null,
       ...(unpinnedL1 === null ? [] : [unpinnedL1]),
+      ...(profile.mandatoryProof ? ['v14-subject-proofs', profile.disputed === true] : []),
       ...(attempt.field_mode != null || attempt.task_plan != null
         ? [{ field_mode: attempt.field_mode, task_plan: attempt.task_plan }] : []),
       ...(seq > 0 ? [seq] : []),
@@ -1556,6 +1600,12 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
   // обязателен и для арбитрованного accept_with_notes.
   const doSeal = async () => {
     await intent('seal');
+    if (ports.freshBase) {
+      try {
+        const fresh = await ports.freshBase(binding);
+        if (fresh?.ancestor !== true || fresh.sha !== verdict.loc?.currentBase) return { stale: fresh?.sha };
+      } catch (error) { return { fail: `seal_base_error:${messageOf(error)}` }; }
+    }
     if (typeof ports.verifyPinned === 'function') {
       try {
         await ports.verifyPinned();
@@ -1715,6 +1765,8 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
       let receiptOk = isPlain(arbitrationReceipt) &&
         arbitrationReceipt.decision === 'accept_with_notes' &&
+        Number.isInteger(arbitrationReceipt.acceptor_score) && arbitrationReceipt.acceptor_score >= 1 && arbitrationReceipt.acceptor_score <= 5 &&
+        typeof arbitrationReceipt.rationale === 'string' && !!arbitrationReceipt.rationale.trim() &&
         typeof arbitrationReceipt.notes === 'string' && arbitrationReceipt.notes.trim().length > 0 &&
         Number.isFinite(arbitrationReceipt.max_harm) && arbitrationReceipt.max_harm < 10 &&
         (arbitrationReceipt.dod_violation === false ||
@@ -1774,6 +1826,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         finding?.dod_violation === true);
       if (blockingFindings) return hold('blocking_findings_present');
       const sealed = await doSeal();
+      if ('stale' in sealed) return settle('rework', { reason: 'fresh_base_conflict', feedback: { reason: 'fresh_base_conflict', base_sha: sealed.stale } });
       if (sealed.denied) return settle('denied', { reason: sealed.denied });
       if (sealed.fail) return hold(sealed.fail);
       const sealLive = sealed.live;
@@ -1783,7 +1836,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         sha: binding.candidate_sha,
         subject_digest: digest,
         worker: attempt.bb_thread_id,
-        checks: verdict.loc?.evidence ?? [],
+        checks: verdict.loc?.evidence ?? [], current_base: verdict.loc?.currentBase,
         tamper: verdict.tamper ? 'pass' : 'na',
         visual: verdict.visual,
         review: { verdict: rev.verdict, checkpoint: rev.checkpoint, actual,
@@ -1791,6 +1844,9 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         arbitration: arbitrationReceipt,
       }, id);
       const gateReceipts = {
+        arbitration: arbitrationReceipt,
+        ...(verdict.loc?.proof && { proof: verdict.loc.proof }),
+        ...(verdict.loc?.currentBase && { current_base: verdict.loc.currentBase }),
         tamper: verdict.tamper ? { ok: verdict.tamper.ok === true, sha: verdict.tamper.sha,
           base_sha: verdict.tamper.base_sha, digest: verdict.tamper.digest,
           violations: verdict.tamper.violations ?? [] } : null,
@@ -1810,6 +1866,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         await step('complete', true, { epoch: attempt.epoch });
       } catch (e) {
         await step('complete', false, messageOf(e));
+        if (e.code === 'FRESH_BASE_CONFLICT') return settle('rework', { reason: 'fresh_base_conflict', feedback: { reason: 'fresh_base_conflict', base_sha: e.base } });
         let state = null;
         try {
           state = (await ports.board.lookup(attempt.task_id))?.state ?? null;
@@ -1837,6 +1894,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
   const { loc, review: rev, actual, tamper, visual } = verdict;
 
   const sealed = await doSeal();
+  if ('stale' in sealed) return settle('rework', { reason: 'fresh_base_conflict', feedback: { reason: 'fresh_base_conflict', base_sha: sealed.stale } });
   if (sealed.denied) return settle('denied', { reason: sealed.denied });
   if (sealed.fail) return hold(sealed.fail);
   live = sealed.live;
@@ -1848,6 +1906,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     checks: loc.evidence,
     tamper: tamper ? 'pass' : 'na',
     visual,
+    arbitration: rev.panel?.arbitration?.receipt, current_base: loc.currentBase,
     review: { verdict: rev.verdict, checkpoint: rev.checkpoint, actual,
       transcript_sha256: rev.transcript_sha256 },
   }, id);
@@ -1855,6 +1914,9 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
   // Полные квитанции L1-tamper и L3 остаются в локальном журнале, привязанные к
   // (task_id, epoch, attempt_id, subject_digest) этой же записью settle.
   const gateReceipts = {
+    ...(loc.proof && { proof: loc.proof }),
+    ...(loc.currentBase && { current_base: loc.currentBase }),
+    ...(rev.panel?.arbitration?.receipt && { arbitration: rev.panel.arbitration.receipt }),
     ...(rev.fast_track && actual.provider === 'policy' ? { review: rev } : {}),
     ...(loc.baseline_status ? { baseline_status: loc.baseline_status, preexisting_failures: loc.preexisting_failures } : {}),
     tamper: tamper ? { ok: tamper.ok === true, sha: tamper.sha, base_sha: tamper.base_sha,
@@ -1876,6 +1938,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     await step('complete', true, { epoch: attempt.epoch });
   } catch (e) {
     await step('complete', false, messageOf(e));
+    if (e.code === 'FRESH_BASE_CONFLICT') return settle('rework', { reason: 'fresh_base_conflict', feedback: { reason: 'fresh_base_conflict', base_sha: e.base } });
     let state = null;
     try {
       state = (await ports.board.lookup(attempt.task_id))?.state ?? null;

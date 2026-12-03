@@ -8,7 +8,8 @@ import { parseArgs, promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { canonicalPolicyDigest, canonicalPolicyPath, policySkillPaths } from './config-compiler.mjs';
-import { analyzeBlastRadius } from './blast-radius.mjs';
+import { analyzeBlastRadius, writerProofPlan } from './blast-radius.mjs';
+import { mandatoryProof, proofPlanFor } from './mandatory-proof.mjs';
 import { acceptHeld, baseFieldPolicy } from './acceptance.mjs';
 import { reserveWorktree, saveState } from './slot.mjs';
 import { advanceWithProjection } from './controller.mjs';
@@ -17,11 +18,11 @@ import { isDefinitiveClaimLoss, nativeBoardPort } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
 import { offlineProfileRunner, offlineVisualRunner, readJson,
   worktreeInspector } from './runtime.mjs';
-import { assertRetrySubjectUnchanged, isolatedArbiterRunner, isolatedPiReviewRunner,
+import { assertRetrySubjectUnchanged, isolatedPiReviewRunner,
   l2CriticRunners, l2CriticSpec, l2FreshLeaseCheck, l2LaunchBoundary,
   l2ReviewRetryGuard, l2ReviewWithTransientRetry, runnerReviewSpec } from './review-runner.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { isAgyReview, reviewTasteBlock } from './review-policy.mjs';
+import { isAgyReview, reviewTasteBlock, scoredArbiterRunner } from './review-policy.mjs';
 import { DEFAULT_MAX_CHARS as TASTE_CHARS, DEFAULT_PROFILE_RELPATH, parseOwnerTaste,
   parseProjectProfileBytes, projectTasteBlock } from './taste-profile.mjs';
 import { resolveWorkerSkills, WORKER_SKILL_BYTES } from './skill-picker.mjs';
@@ -66,6 +67,17 @@ export { adaptiveLocalPlanCore, ancestorOrNull, baseWorkerFromPolicy, candidateP
   recordPostReviewMemory, resetQueueWorktree, shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
 
 const exec = promisify(execFile);
+
+// Preparation (including reads of Board and memory) can outlive the operator
+// inputs it started with. Recheck immediately before delivering the effect.
+export function pinnedPreparation(assertPinned, prepare) {
+  return async (...args) => {
+    await assertPinned();
+    const value = await prepare(...args);
+    await assertPinned();
+    return value;
+  };
+}
 
 export function scopeWorkerStoppedEvidence({ workerRuntimeKind, portableRuntime, scopeNamespace, root, route }) {
   return async (row, confirmTerminal) => {
@@ -500,11 +512,14 @@ async function execute() {
     'stop-on-idle': { type: 'boolean' }, 'allow-live-pilot': { type: 'boolean' },
     daemon: { type: 'boolean' }, 'interval-ms': { type: 'string' }, switch: { type: 'string' },
     'l1-profile': { type: 'string' }, 'event-socket': { type: 'string' },
-    runtime: { type: 'string' } } });
+    'acceptor-score': { type: 'boolean', default: true }, runtime: { type: 'string' } } });
   if (!values.execute || !values.policy || !values.state) throw new Error('Use --execute --policy FILE --state DIR');
   const policyFile = await canonicalPolicyPath(values.policy, 'file');
   const policyBytes = await readFile(policyFile);
   const p = JSON.parse(policyBytes);
+  if (p.route?.taskId !== undefined && (typeof p.route.repoId !== 'string' || !p.route.repoId.trim())) {
+    throw Object.assign(new Error('pinned_repo_required'), { code: 'pinned_repo_required' });
+  }
   const workerRuntimeKind = resolveWorkerRuntimeKind({
     cliRuntime: values.runtime, policy: p, env: process.env });
   // P0-1: живая Board-очередь на голом subproc отклоняется до любого
@@ -855,9 +870,10 @@ async function execute() {
   };
   const { currentLessons, currentScorecard, distillClosedAttempt } =
     createWorkerLearning({ ab, root, tree, state, route }, workerRuntimeKind);
-  const { handoffPath, prepareWorkerFeedback } = createWorkerMessages({
+  const { handoffPath, prepareWorkerFeedback: prepareMessage } = createWorkerMessages({
     inbox, root, port, ab, canResume: req => questionGate.canResume(req),
   });
+  const prepareWorkerFeedback = pinnedPreparation(assertPinned, prepareMessage);
   const cardFieldInputs = async attempt => {
     // Keep intake, resume and verification on the same card inputs, even after a restart.
     const pin = join(root, `field-inputs-${attempt.task_id}-${attempt.attempt_id}-${attempt.epoch}.json`);
@@ -876,13 +892,18 @@ async function execute() {
     const project = ab ? { skillBlock: ab.writer && ['Implementation skills (read-only):',
       ...ab.writer.skills.map(skill => skill.text)].join('\n\n') } : await workerProjectInputs({
       tree, base: attempt.base_sha, registry: workerRegistry, allowedPaths, ownerSkills });
+    const prospective = analyzeBlastRadius({ repoRoot: tree, changedPaths: allowedPaths ?? [] });
+    const briefText = queueModeSpecInputs({ route, attempt, operatorBrief: pinned.inputs.get(brief).toString('utf8'), reviewSpec }).workerBrief;
+    const writerPlan = writerProofPlan(briefText, prospective);
+    await saveState(join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`),
+      { base_sha: attempt.base_sha, spec_digest: attempt.spec_digest, ...writerPlan });
     const prompt = await attemptWorkerPrompt({ runtime: workerRuntimeKind, route, attempt, currentLessons, activeProjectMemory,
       operatorBrief: pinned.inputs.get(brief).toString('utf8'), reviewSpec, skillBlock: project.skillBlock,
-      projectContext: [ownerTaste, project.projectContext].filter(Boolean).join('\n\n'),
+      projectContext: [ownerTaste, project.projectContext, `Pre-execution invariant and test plan: ${JSON.stringify(writerPlan)}`].filter(Boolean).join('\n\n'),
       tree, handoffPath: handoffPath(attempt), handoff, productQuestions: Boolean(ownerAnswers),
       executor: execSpec, allowedPaths, derivedPaths,
       fieldMode: fieldPolicy.fieldMode, taskPlan: fieldPolicy.taskPlan,
-      blastRadius: fieldPolicy.computeBlastRadius ? analyzeBlastRadius({ repoRoot: tree, changedPaths: allowedPaths ?? [] }) : undefined });
+      blastRadius: prospective });
     await mkdir(dirname(handoffPath(attempt)), { recursive: true, mode: 0o700 });
     const initial = join(root, `worker-${attempt.attempt_id}-${randomUUID()}.md`);
     await writeFile(initial, prompt, { mode: 0o600, flag: 'wx' });
@@ -902,6 +923,7 @@ async function execute() {
       return { threadId: spawned.id };
     },
     async tellThread(packet, prepared) {
+      await assertPinned();
       const { stdout } = await telemetry.phase('worker_feedback', () => exec('bb',
         ['thread', 'tell', packet.attempt.bb_thread_id, '--mode', 'queue',
         '--permission-mode', permissionMode, '--message-file', prepared.messageFile, '--json'], { timeout: 50_000 }));
@@ -1131,7 +1153,7 @@ async function execute() {
       // Читатели конструируются лениво при вызове — после проверок
       // review-порта ниже, а не на этой строке. Первый читатель — прежний
       // пре-эффект, как до DF-OPS-1, плюс гейт единого сигнала.
-      beforeEffect: async () => { signalGuard(); return beforeEffect?.(); },
+      beforeEffect: async () => { signalGuard(); await assertPinned(); return beforeEffect?.(); },
       // Пре-эффект второго читателя — вся граница запуска: свежее
       // доказательство lease/допуска/контракта/пинов, чистый закреплённый
       // checkout и финальный стоп-файл — в продукционном l2LaunchBoundary.
@@ -1169,7 +1191,7 @@ async function execute() {
     }
     const policy = { version: p.version,
       digest: legacyDigest && attempt.policy_digest === legacyDigest ? legacyDigest : route.policyDigest,
-      profiles: { [attempt.check_profile]: { ...profile, l1Profile: explicitL1,
+      profiles: { [attempt.check_profile]: { ...profile, mandatoryProof: true, disputed: submission.dispute !== undefined, l1Profile: explicitL1,
         l1Default: attemptL1, visual: profile.visual,
       worker: attempt.bb_thread_id, task: attempt.task_id, worktree: tree, base: route.base, finish: route.finish,
       executor: attempt.executor ?? { provider: p.bb.provider, model: p.bb.model },
@@ -1224,10 +1246,22 @@ async function execute() {
       // L2 critic launch. Only a trusted greenfield policy can soften it.
       const warningNotes = [];
       const allowedPaths = await scopeFenceForAttempt(attempt);
+      const freshBase = async binding => {
+        const sha = integration ? await integration.head() : route.base;
+        if (![sha, binding.candidate_sha].every(x => typeof x === 'string' && /^[a-f0-9]{40}$/.test(x))) throw new Error('fresh_base_subject_invalid');
+        try { await rawGit('--no-replace-objects', 'merge-base', '--is-ancestor', sha, binding.candidate_sha); }
+        catch (error) { if (error.code === 1) return { sha, ancestor: false }; throw error; }
+        return { sha, ancestor: true };
+      };
+      const writerPlan = await readJson(join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`));
+      if (writerPlan.base_sha !== attempt.base_sha || writerPlan.spec_digest !== attempt.spec_digest) throw new Error('writer_plan_unbound');
+      const initialBase = await freshBase(submission);
+      if (!initialBase.ancestor) return { outcome: 'rework', reason: 'fresh_base_conflict', feedback: {
+        reason: 'fresh_base_conflict', base_sha: initialBase.sha, directive: 'Rebase and submit the new clean SHA for verification.' } };
       if (allowedPaths !== null) {
         await reportStage?.('scope');
         const names = await rawGit('diff', '--no-renames', '-z', '--name-only',
-          route.base, submission.candidate_sha, '--');
+          initialBase.sha, submission.candidate_sha, '--');
         const changedPaths = names.split('\0').filter(name => name.length > 0);
         let fieldPolicy;
         try { ({ fieldPolicy } = await baseFieldPolicy(acceptanceAttempt)); }
@@ -1249,8 +1283,8 @@ async function execute() {
       const inspect = worktreeInspector(policy);
       const runLocal = offlineProfileRunner(root, { beforeEffect });
       const runVisual = offlineVisualRunner(root, { beforeEffect });
-      let diff, localEvidence, visualEvidence = null;
-      const completionBoard = verifiedCompletionBoard(port, { queue: integration, attempt,
+      let diff, localEvidence, proofPlan, visualEvidence = null;
+      const completionBoard = verifiedCompletionBoard(port, { queue: integration, attempt, exactSubject: true,
         candidate: submission.candidate_sha,
         runL1: sha => runLocal({ ...attempt, candidate_sha: sha }, policy.profiles[attempt.check_profile]),
         record: receipt => saveState(join(root, `integration-${attempt.attempt_id}-${attempt.epoch}.json`), receipt),
@@ -1261,6 +1295,9 @@ async function execute() {
         } });
       const result = await acceptHeld({ attempt: acceptanceAttempt, submission, policy, journal: root, warningNotes, scopeReceipt,
         recoverySeq: controllerOptions?.recoverySeq ?? 0, ports: {
+        freshBase, proof: (binding, trusted) => mandatoryProof(binding, trusted, {
+          plan: { ...proofPlan, invariant: writerPlan }, journal: root,
+          git: (...args) => rawGit('--no-replace-objects', ...args), beforeEffect }),
         board: completionBoard, inspect: telemetry.port('inspect', inspect),
         scopeCandidates: (binding, loc) => l1ScopeCandidates({ binding, loc, root, git: rawGit, allowedPaths, derivedPaths })
           .catch(() => []), // Missing evidence cannot authorize a grant or turn a failing L1 into a pass.
@@ -1269,7 +1306,8 @@ async function execute() {
           enterPhase('l1_l3');
           try {
             if (attemptSignals.signal.aborted) throw attemptSignals.signal.reason;
-            const adaptive = await adaptiveLocalPlan(binding, trusted, { rawGit, route, root, attempt, eventBus });
+            proofPlan = await proofPlanFor(binding);
+            const adaptive = proofPlan.suite === 'full' ? null : await adaptiveLocalPlan(binding, trusted, { rawGit, route, root, attempt, eventBus });
             const planned = adaptive ? { ...trusted, checks: adaptive.plan.syncChecks } : trusted;
             const stamp = result => adaptive && result !== null && typeof result === 'object'
               ? { ...result, adaptiveGate: adaptive.metadata } : result;
@@ -1358,7 +1396,8 @@ async function execute() {
             enterPhase('l2_critic');
             try {
               const critic = await l2ReviewWithTransientRetry({
-                review, retry: retryReview, binding: handoff, profile: trusted,
+                review, retry: retryReview, binding: handoff, profile: proofPlan.high || trusted.disputed ? {
+                  ...trusted, reviewPanel: { ...trusted.reviewPanel, mode: 'panel' } } : trusted,
                 beforeRetry: async () => { signalGuard(); return retryGuard(); },
                 verifySubject: b => assertRetrySubjectUnchanged({ ...b, worktree: tree,
                   branch: profile.branch }),
@@ -1420,14 +1459,14 @@ async function execute() {
   // rootless Docker read-only контуре, что и критик. Создаётся лениво —
   // только когда арбитраж действительно запрошен.
   const arbitrate = async (req) => {
-    const beforeEffect = beforeAttemptEffect(req.task_id, req.epoch);
-    await beforeEffect?.();
+    const beforeEffect = pinnedPreparation(assertPinned, async () => beforeAttemptEffect(req.task_id, req.epoch)?.());
+    await beforeEffect();
     const specInputs = queueModeSpecInputs({ route, attempt: req,
       operatorBrief: pinned.inputs.get(brief).toString('utf8'), reviewSpec });
     // Промпт арбитра форматируется под семейство фактического арбитра триады
     // (тот же нормализованный спек, что исполнит раннер): без пятого аргумента
     // семейственные правила промпта не применялись вообще.
-    const arbiterRunner = isolatedArbiterRunner({ journal: root, beforeEffect,
+    const arbiterRunner = scoredArbiterRunner({ journal: root, beforeEffect, acceptorScore: values['acceptor-score'],
       prompt: arbiterIntakePrompt(specInputs.reviewSpec, typeof p.arbiterPrompt === 'string' ? p.arbiterPrompt : '',
         undefined,
         await activeProjectMemory(`${req.task_id}:${req.attempt_id}:${req.epoch}`,

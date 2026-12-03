@@ -13,7 +13,8 @@ const walMutants = ['SingleLiveWriter', 'NoDuplicateSpawn', 'NoStaleCommit',
   'NoWatermarkRegression', 'NoBlindRoundClose'];
 const productionMutants = { hc: 'HcReceiptAttested', scope: 'ScopeLocksDisjoint',
   review: 'MergeReviewed', owner: 'MergeAuthorized', cas: 'MergeHeadCurrent', smoke: 'RebaseSmokePassed',
-  CooldownDoubleSpawn: 'NoDuplicateSpawn' };
+  CooldownDoubleSpawn: 'NoDuplicateSpawn', ReleaseLiveWriter: 'WriterHoldsLock',
+  ReviewWithoutChecks: 'ReviewImpliesRequiredChecksOnSubject', SealStaleBase: 'SealImpliesCurrentBase' };
 
 export async function runTlc(module, config) {
   const jar = process.env.TLA_TOOLS_JAR;
@@ -43,16 +44,33 @@ export function requireGreen({ code, out }) {
   }
 }
 
+// Configurations come from the installed verifier, not the candidate's scripts.
+export function expectedMutants(model) {
+  if (model === 'specs/tla/ControllerProtocol.tla') return [...walMutants, ...Object.values(productionMutants)];
+  if (model === 'specs/tla/OwnerTwin.tla') return ['ShadowNotAuthoritative'];
+  return [];
+}
+
+export async function trustedModelCases(model) {
+  if (!['OwnerTwin', 'ControllerProtocol'].includes(model)) return null;
+  const cfg = await readFile(join(here, `${model}.cfg`), 'utf8');
+  if (model === 'OwnerTwin') return [{ cfg }, { cfg: `${cfg}\nCONSTANT AllowShadowAuthority = TRUE\n`, invariant: 'ShadowNotAuthoritative' }];
+  const safety = [...new Set(Object.values(productionMutants))].filter(i => !cfg.split('\n').includes(`INVARIANT ${i}`))
+    .map(i => `INVARIANT ${i}\n`).join('');
+  const wal = await Promise.all(walMutants.map(async (invariant, i) => ({ invariant,
+    cfg: await readFile(join(here, `Mutant${i + 1}_${invariant}.cfg`), 'utf8') })));
+  return [{ cfg: cfg + safety }, ...wal, ...Object.entries(productionMutants).map(([fault, invariant]) =>
+    ({ cfg: `${cfg}${safety}CONSTANT ProductionFault = "${fault}"\n`, invariant, fault }))];
+}
+
 async function main() {
   const start = performance.now();
-  const base = await readFile(join(here, 'ControllerProtocol.cfg'), 'utf8');
-  const safety = [...new Set(Object.values(productionMutants))].filter(i => !base.split('\n').includes(`INVARIANT ${i}`))
-    .map(i => `INVARIANT ${i}\n`).join('');
-  requireGreen(await runTlc(spec, base + safety));
+  const [base, ...mutants] = await trustedModelCases('ControllerProtocol');
+  requireGreen(await runTlc(spec, base.cfg));
   console.log('ControllerProtocol base: OK');
   const twin = join(here, 'OwnerTwin.tla');
-  const twinConfig = await readFile(join(here, 'OwnerTwin.cfg'), 'utf8');
-  requireGreen(await runTlc(twin, twinConfig));
+  const [twinBase, twinMutant] = await trustedModelCases('OwnerTwin');
+  requireGreen(await runTlc(twin, twinBase.cfg));
   console.log('OwnerTwin base: OK');
   async function mutant(module, cfg, invariant, fault = invariant) {
     const { code, out } = await runTlc(module, cfg);
@@ -62,16 +80,11 @@ async function main() {
     }
     console.log(`mutant: OK (exit 12, ${invariant})${fault === invariant ? '' : ` [${fault}]`}`);
   }
-  for (const [i, name] of walMutants.entries()) {
-    await mutant(spec, await readFile(join(here, `Mutant${i + 1}_${name}.cfg`), 'utf8'), name);
-  }
-  for (const [fault, name] of Object.entries(productionMutants)) {
-    await mutant(spec, `${base}${safety}CONSTANT ProductionFault = "${fault}"\n`, name, fault);
-  }
-  await mutant(twin, `${twinConfig}\nCONSTANT AllowShadowAuthority = TRUE\n`, 'ShadowNotAuthoritative');
+  for (const { cfg, invariant, fault } of mutants) await mutant(spec, cfg, invariant, fault);
+  await mutant(twin, twinMutant.cfg, twinMutant.invariant);
   const seconds = (performance.now() - start) / 1000;
   if (seconds > 30) throw new Error(`TLC budget exceeded: ${seconds.toFixed(1)}s > 30s`);
-  console.log(`tla-check: 5/5 mutants caught (WAL), 7/7 production mutants caught, 1/1 OwnerTwin mutant caught, ${seconds.toFixed(1)}s`);
+  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, 1/1 OwnerTwin mutant caught, ${seconds.toFixed(1)}s`);
   // This is the existing integration entry point; do not leave trace tests orphaned.
   // conformance.test.mjs invokes this gate inside node:test. Inheriting its
   // child marker makes `node --test` silently skip the entire nested suite.

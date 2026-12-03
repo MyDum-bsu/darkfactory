@@ -89,6 +89,19 @@ function normalizeReferences(references, field) {
   return references.map((ref, i) => cleanText(ref, `${field}.references[${i}]`, { max: 300 }));
 }
 
+function closureProof(row, id, status) {
+  if (row.closed === undefined && row.closure === undefined) return {};
+  if (row.closed === false && row.closure === undefined) return { closed: false };
+  const proof = row.closure;
+  if (row.closed !== true || status !== '[seen]' || proof?.finding_id !== id ||
+      typeof proof.fix_sha !== 'string' || !/^(?!0{40}$)[0-9a-f]{40}$/.test(proof.fix_sha)) fail('invalid closure binding');
+  for (const key of ['protected_invariant', 'red_tla_mutant']) {
+    if (typeof proof[key] !== 'string' || !/^[A-Za-z][A-Za-z0-9_]*$/.test(proof[key])) fail(`invalid closure.${key}`);
+  }
+  return { closed: true, closure: { finding_id: id, fix_sha: proof.fix_sha, protected_invariant: proof.protected_invariant,
+    red_tla_mutant: proof.red_tla_mutant, monitoring_rule: cleanText(proof.monitoring_rule, 'closure.monitoring_rule') } };
+}
+
 function normalizeFinding(row, index) {
   const field = `findings[${index}]`;
   if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`${field} must be an object`);
@@ -111,6 +124,7 @@ function normalizeFinding(row, index) {
     likelihood,
     riskScore,
     evidence,
+    ...closureProof(row, id, status),
     ...(row.impact === undefined ? {} : { impact: cleanText(row.impact, `${field}.impact`) }),
     ...(row.recommendation === undefined ? {} : { recommendation: cleanText(row.recommendation, `${field}.recommendation`) }),
     ...(row.references === undefined ? {} : { references: normalizeReferences(row.references, field) }),
@@ -138,7 +152,7 @@ function evidenceText(rows) {
 }
 
 export function buildBoardTaskTemplate(finding) {
-  if (!Number.isSafeInteger(finding?.riskScore) || finding.riskScore < 10) return null;
+  if (finding?.closed === true || !Number.isSafeInteger(finding?.riskScore) || finding.riskScore < 10) return null;
   const verifyFirst = finding.status === '[seen]' ? [] : [
     'Convert every [inferred] or [unchecked] claim into [seen] evidence, or narrow the finding before remediation.',
   ];
@@ -159,6 +173,7 @@ export function buildBoardTaskTemplate(finding) {
         ...verifyFirst,
         'Add a deterministic red->green regression test that is red on the pre-fix candidate and green on the fixed candidate.',
         'Add a TLA+ red mutant that represents this attack class and is rejected by the safety invariant.',
+        'Link finding_id, fix_sha, protected_invariant, red_tla_mutant and monitoring_rule in the closure proof.',
         'Verify unchanged neighboring behavior, then hand off the exact clean SHAs and deterministic command output.',
       ].join('\n'),
       labels: {
@@ -175,7 +190,7 @@ export function buildBoardTaskTemplate(finding) {
 
 export function orchestrateRedTeamAudit(input) {
   const audit = validateRedTeamAudit(input);
-  const findings = audit.findings.map(row => ({ ...row, ...(row.riskScore >= 10 ? { boardTask: buildBoardTaskTemplate(row) } : {}) }));
+  const findings = audit.findings.map(row => ({ ...row, ...(!row.closed && row.riskScore >= 10 ? { boardTask: buildBoardTaskTemplate(row) } : {}) }));
   const boardTasks = findings.filter(row => row.boardTask)
     .sort((a, b) => b.riskScore - a.riskScore || compare(a.id, b.id))
     .map(row => row.boardTask);

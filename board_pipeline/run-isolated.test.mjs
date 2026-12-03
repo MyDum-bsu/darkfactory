@@ -14,7 +14,7 @@ import { adaptiveLocalPlanCore, allowedPathsFromAttempt, allowedPathsFromLabels,
   scopeFenceReworkResult, shouldStopWorkerOnShutdown } from './run-isolated.mjs';
 import { advance } from './controller.mjs';
 import { saveState } from './slot.mjs';
-import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, isClaimCheckout, recoveryCheckoutAllowed,
+import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, pinnedPreparation, isClaimCheckout, recoveryCheckoutAllowed,
   workerWorktreeProgress } from './run-isolated.mjs';
 import { resolveFieldPolicy } from './field-mode.mjs';
 import { createAttemptLearning } from './run-adaptive.mjs';
@@ -25,6 +25,18 @@ import { DEFAULT_ARBITER, DEFAULT_CRITIC, PRIMARY_WORKER, resolveTriad } from '.
 import { arbiterIntakePrompt, workerIntakePrompt } from './intake-prompt.mjs';
 
 const exec = promisify(execFile);
+
+test('policy drift before or during feedback/arbitration preparation denies delivery', async () => {
+  for (const when of ['before', 'during', 'never']) {
+    let pinned = when !== 'before', prepared = 0;
+    const prepare = pinnedPreparation(async () => { if (!pinned) throw new Error('inputs changed'); }, async () => {
+      prepared++; pinned = when !== 'during'; return 'packet';
+    });
+    if (when === 'never') assert.equal(await prepare(), 'packet');
+    else await assert.rejects(prepare(), /inputs changed/);
+    assert.equal(prepared, Number(when !== 'before'));
+  }
+});
 
 test('raw pinned task without a repository is rejected at policy load', async t => {
   const root = await mkdtemp(join(tmpdir(), 'pinned-policy-'));

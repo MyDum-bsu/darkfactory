@@ -879,7 +879,7 @@ test('acceptHeld sealAndComplete: квитанция Opus-арбитра при�
   assert.equal(typeof res.sealAndComplete, 'function');
   const sealed = await res.sealAndComplete({
     decision: 'accept_with_notes',
-    notes: 'единственная находка — P2 вне scope, принято арбитром',
+    notes: 'единственная находка — P2 вне scope, принято арбитром', acceptor_score: 4, rationale: 'Non-blocking finding.',
     max_harm: 1,
     dod_violation: false,
     subject_digest: res.subject_digest,
@@ -908,7 +908,7 @@ test('acceptHeld sealAndComplete: неаттестованный арбитр к
     assert.equal(res.outcome, 'rework', res.reason ?? '');
     const sealed = await res.sealAndComplete({
       decision: 'accept_with_notes',
-      notes: 'принято арбитром',
+      notes: 'принято арбитром', acceptor_score: 4, rationale: 'Non-blocking finding.',
       max_harm: 1,
       dod_violation: false,
       subject_digest: res.subject_digest,

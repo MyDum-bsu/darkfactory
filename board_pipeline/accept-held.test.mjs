@@ -206,12 +206,32 @@ for (const [gate, report] of [
   const id = await task(handle);
   const { port: board, epoch } = await held(ported, id);
   const { ports, calls } = stubs();
+  const model = 'specs/tla/OwnerTwin.tla';
+  const green = { ok: true, sha: CAND, base_sha: BASE };
+  const proof = { sha: CAND, base_sha: BASE, plan: { changedPaths: gate === 'tlc' ? [model] : ['src/code.mjs'], high: gate === 'mutation' },
+    required: gate === 'mutation' ? ['crap', 'mutation'] : [gate], crap: { ...green, functions: [{ crap: 30 }] },
+    [gate]: report && { ...green, models: [{ model, ok: true, code: 0 }],
+      mutants: [{ model, ok: true, code: 12, invariant: 'ShadowNotAuthoritative' }], ...report } };
   const result = await acceptHeld({ attempt: attempt(id, epoch), submission: submission(id, epoch),
-    journal: await tmpJournal(), policy: policy(id, { mandatoryProof: true }), ports: { ...ports, board,
-      proof: async () => ({ sha: CAND, base_sha: BASE, required: [gate], [gate]: report &&
-        { ok: true, sha: CAND, base_sha: BASE, ...report } }) } });
+    journal: await tmpJournal(), policy: policy(id, { mandatoryProof: true }), ports: { ...ports, board, proof: async () => proof } });
   assert.equal(calls.review, 0);
   assert.notEqual(result.outcome, 'verified');
+});
+
+for (const drift of [false, true]) test(`seal rechecks reviewed base (drift=${drift}) and retains actual L1 proof`, async t => {
+  const { handle, ported } = await isolated(t);
+  const id = await task(handle);
+  const { port: board, epoch } = await held(ported, id);
+  const { ports, calls } = stubs();
+  const proof = { sha: CAND, base_sha: BASE, plan: { changedPaths: ['src/a.mjs'], high: true }, required: ['crap', 'mutation'],
+    crap: { ok: true, sha: CAND, base_sha: BASE, functions: [{ crap: 30 }] },
+    mutation: { ok: true, sha: CAND, base_sha: BASE, total: 5, killed: 4 } };
+  const result = await acceptHeld({ attempt: attempt(id, epoch), submission: submission(id, epoch),
+    journal: await tmpJournal(), policy: policy(id, { mandatoryProof: true }), ports: { ...ports, board,
+      proof: async () => proof, freshBase: async () => ({ sha: drift && calls.review ? CAND_B : BASE, ancestor: true }) } });
+  assert.equal(calls.review, 1);
+  if (drift) { assert.equal(result.outcome, 'rework'); assert.equal(result.feedback.base_sha, CAND_B); }
+  else { assert.equal(result.outcome, 'verified'); assert.deepEqual(result.receipt.proof, proof); assert.equal(result.receipt.current_base, BASE); }
 });
 
 test('fresh integration base conflict returns candidate before L2', async t => {
@@ -1796,7 +1816,7 @@ const l2Blocked = (journal, over = {}) => async (binding) => {
 };
 
 const arbReceipt = (digest, over = {}) => ({
-  kind: 'arbitration', decision: 'accept_with_notes', notes: 'minor note',
+  kind: 'arbitration', decision: 'accept_with_notes', notes: 'minor note', acceptor_score: 4, rationale: 'Cosmetic issue.',
   subject_digest: digest, max_harm: 3, dod_violation: false,
   arbiter: { provider: 'google', model: 'gemini-4-neon' },
   ...over,
@@ -1878,6 +1898,7 @@ test('пункт 1: невалидная arbitration квитанция — hold
     ['не объект', 'text'],
     ['другое решение', arbReceipt(digest, { decision: 'directed_rework' })],
     ['пустые notes', arbReceipt(digest, { notes: ' ' })],
+    ...[undefined, 0, 6].map(score => [`invalid score ${score}`, arbReceipt(digest, { acceptor_score: score })]),
     ['harm>=10', arbReceipt(digest, { max_harm: 10 })],
     ['harm не число', arbReceipt(digest, { max_harm: 'high' })],
     ['dod_violation', arbReceipt(digest, { dod_violation: true })],

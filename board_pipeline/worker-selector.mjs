@@ -102,10 +102,11 @@ export function selectWorker() {
 export function assertTriadIndependent({ executor, critic = DEFAULT_CRITIC, arbiter = DEFAULT_ARBITER },
   { reportSidekick = typeof executor !== 'string' } = {}) {
   const ef = executor !== undefined ? workerFamily(executor) : null;
-  const model = typeof executor === 'string' ? executor.slice(executor.indexOf('/') + 1) : executor?.model;
-  const sidekickFamily = fusionModelMeta(model)?.sidekickFamily;
+  const sidekickOf = seat => fusionModelMeta(typeof seat === 'string' ? seat.slice(seat.indexOf('/') + 1) : seat?.model)?.sidekickFamily;
+  const sidekickFamily = sidekickOf(executor);
   const executorFamilies = new Set([ef]);
   if (sidekickFamily) executorFamilies.add(sidekickFamily);
+  const criticSidekick = sidekickOf(critic), arbiterSidekick = sidekickOf(arbiter);
   const cf = executorFamily(critic);
   const af = arbiter !== undefined && arbiter !== null ? workerFamily(arbiter) : null;
   if (cf === null) throw new ReviewDenied('review_unknown_family');
@@ -119,8 +120,14 @@ export function assertTriadIndependent({ executor, critic = DEFAULT_CRITIC, arbi
       throw new ReviewDenied('arbiter_family_not_independent');
     }
   }
+  const used = new Set([...executorFamilies, cf, af]);
+  for (const [extra, reason] of [[criticSidekick, 'review_same_family'], [arbiterSidekick, 'arbiter_family_not_independent']]) {
+    if (extra && used.has(extra)) throw new ReviewDenied(reason);
+    if (extra) used.add(extra);
+  }
   // Keep legacy string reports at three fields unless the caller needs every occupied family.
-  return { executor: ef, critic: cf, arbiter: af, ...(reportSidekick && sidekickFamily ? { sidekick: sidekickFamily } : {}) };
+  return { executor: ef, critic: cf, arbiter: af, ...(reportSidekick && sidekickFamily ? { sidekick: sidekickFamily } : {}),
+    ...(criticSidekick && { criticSidekick }), ...(arbiterSidekick && { arbiterSidekick }) };
 }
 
 // Нормализация ответа probeAvailability: 'available', 'confirmed_refusal'
@@ -592,7 +599,7 @@ export async function resolveArbitration({
           attempt_id: attempt.attempt_id, subject_digest: subjectDigest,
           arbiter: { provider: arbiter.provider, model: arbiter.model,
             ...(arbiter.reasoningLevel !== undefined ? { reasoningLevel: arbiter.reasoningLevel } : {}) },
-          decision: 'accept_with_notes', notes: ruling.notes,
+          decision: 'accept_with_notes', notes: ruling.notes, acceptor_score: ruling.acceptor_score, rationale: ruling.rationale,
           max_harm: maxHarm, dod_violation: false,
         },
         evidence };

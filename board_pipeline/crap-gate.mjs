@@ -211,14 +211,15 @@ export async function runGateJob(job, evaluate, options) {
     const check = offlineDockerRunner(job.journal, options);
     const evidence = [];
     const gate = await evaluate(subject, async request => {
-      const result = await check(job, { l1Profile: 'node', check: {
+      const result = await check(job, { l1Profile: job.l1Profile ?? 'node', check: {
         cwd: '.', image: job.image, timeoutMs: job.timeoutMs, mounts: job.mounts,
         argv: nodeTestArgv(job.tests, request),
       } });
+      if (result.sha !== job.candidate_sha) fail('gate_subject_mismatch');
       evidence.push(result.evidence);
       const log = await readFile(join(job.journal, result.evidence.file), 'utf8');
       if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
-      const report = JSON.parse(log.trim());
+      const report = JSON.parse(log.trimEnd().split('\n').at(-1));
       return { ...report, exit: result.evidence.exit };
     });
     return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };

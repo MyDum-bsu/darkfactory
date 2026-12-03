@@ -416,11 +416,11 @@ test('arbiter score: every ruling carries its own 1..5 integer without scoring c
   assert.equal(typeof reviewPolicy.validateArbiterScore, 'function', 'score validation belongs to arbitration');
   for (const decision of ['accept_with_notes', 'directed_rework', 'escalate_owner']) {
     for (const score of [1, 2, 3, 4, 5]) {
-      const ruling = Object.freeze({ decision, acceptor_score: score });
+      const ruling = Object.freeze({ decision, acceptor_score: score, rationale: 'Measured impact.' });
       assert.equal(reviewPolicy.validateArbiterScore(ruling), ruling);
     }
     for (const score of [undefined, null, 0, 6, 1.5, '5']) {
-      assert.throws(() => reviewPolicy.validateArbiterScore({ decision, acceptor_score: score }),
+      assert.throws(() => reviewPolicy.validateArbiterScore({ decision, acceptor_score: score, rationale: 'Measured impact.' }),
         { code: 'arbiter_score_invalid' });
     }
   }
@@ -434,7 +434,7 @@ test('scored arbiter binds the requested score to an attested ruling, not a crit
   const subject_digest = 'c'.repeat(64);
   const req = { task_id: '7', subject_digest, arbiter: SOL_ARBITER };
   for (const score of [3, 6]) {
-    const ruling = { subject_digest, decision: 'directed_rework', directive: 'Check bounds.', acceptor_score: score };
+    const ruling = { subject_digest, decision: 'directed_rework', directive: 'Check bounds.', acceptor_score: score, rationale: 'Incorrect bounds.' };
     const run = reviewPolicy.scoredArbiterRunner({ piRoot, sandbox: async opts => {
       assert.match(opts.argv.at(-1), /acceptor_score/);
       const message = { type: 'message_end', message: { role: 'assistant', ...SOL_ARBITER,

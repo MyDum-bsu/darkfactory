@@ -20,7 +20,7 @@ const L1_IMAGE_LABEL = 'df.l1.profile';
 // глушатся тем же набором -c (командная строка сильнее репо-конфига), а
 // системный/глобальный конфиги отключаются переменными окружения.
 async function git(worktree, ...args) {
-  return (await exec('git', [
+  return (await exec('git', ['--no-replace-objects',
     '-c', 'core.fsmonitor=false',
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'diff.external=',
