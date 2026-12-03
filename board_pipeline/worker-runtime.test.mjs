@@ -90,7 +90,7 @@ test('executor command builders map devin, pi and agy to safe argv arrays', () =
     { prompt, interactive: false, followUp: true });
   assert.equal(pi.command, 'pi');
   assert.deepEqual(pi.argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--thinking', 'medium',
-    '--continue', '--print', '--', prompt]);
+    '--continue', '--no-extensions', '--print', '--', prompt]);
   const agy = buildExecutorCommand({ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', effort: 'high' }, { prompt });
   assert.equal(agy.command, 'agy');
   assert.deepEqual(agy.argv, ['--model', 'gemini-4-neon', '--effort', 'high', '--prompt-interactive', '--', prompt]);
@@ -111,11 +111,11 @@ test('executor command builders map devin, pi and agy to safe argv arrays', () =
   const piFull = buildExecutorCommand({ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' },
     { prompt, permissionMode: 'full' });
   assert.deepEqual(piFull.argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--approve',
-    '--', prompt]);
+    '--no-extensions', '--', prompt]);
   const piEdits = buildExecutorCommand({ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' },
     { prompt, permissionMode: 'accept-edits', interactive: false });
   assert.deepEqual(piEdits.argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--approve',
-    '--print', '--', prompt]);
+    '--no-extensions', '--print', '--', prompt]);
   assert.equal(pi.argv.includes('--approve'), false);
   assert.throws(() => buildExecutorCommand({ provider: 'pi', model: 'x' },
     { prompt, permissionMode: 'smart' }), /permission_mode_invalid/);
@@ -142,11 +142,11 @@ test('resume command builders preserve executor flags and session continuation c
   const pi = buildResumeCommand({ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash', effort: 'medium' },
     { prompt: 'continue WIP', interactive: false });
   assert.deepEqual(pi.argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--thinking', 'medium',
-    '--continue', '--print', '--', 'continue WIP']);
+    '--continue', '--no-extensions', '--print', '--', 'continue WIP']);
   const piApproved = buildResumeCommand({ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' },
     { prompt: 'continue WIP', permissionMode: 'full', interactive: false });
   assert.deepEqual(piApproved.argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--approve',
-    '--continue', '--print', '--', 'continue WIP']);
+    '--continue', '--no-extensions', '--print', '--', 'continue WIP']);
   const agy = buildResumeCommand({ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', effort: 'high' },
     { sessionId: 'conv-1', prompt: 'continue WIP', permissionMode: 'full', interactive: false });
   assert.deepEqual(agy.argv, ['--model', 'gemini-4-neon', '--effort', 'high',
@@ -310,6 +310,21 @@ test('hc spawn uses run --bg --keep, labels, and a shell-free argv tail', async 
   assert.equal(argv.includes('bash'), false);
 });
 
+test('hc spawns pi with extensions disabled independently of effort and permissions', async () => {
+  const prompt = 'implement the card';
+  const { calls, exec } = hcMock(async () => ({ stdout: JSON.stringify({ address: 't7' }) }));
+  const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => prompt });
+  for (const permissionMode of [undefined, 'full', 'accept-edits']) {
+    for (const effort of [undefined, 'high']) {
+      await runtime.spawn({ ...SPAWN, executor: { provider: 'pi', model: 'x', effort }, permissionMode });
+      const { argv } = calls.at(-1);
+      assert.deepEqual(argv.slice(argv.indexOf('--') + 1), ['pi', '--model', 'x',
+        ...(effort ? ['--thinking', effort] : []), ...(permissionMode ? ['--approve'] : []),
+        '--no-extensions', '--', prompt]);
+    }
+  }
+});
+
 test('hc spawn requires a top-level attested terminal address', async () => {
   const { exec } = hcMock(async () => ({ stdout: JSON.stringify({ terminal: { address: 'nested-t7' } }) }));
   const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
@@ -417,7 +432,7 @@ test('subproc spawn runs a print-mode turn directly and observes its determinist
   assert.deepEqual(spawned, { runtimeId: 'subproc-d0d63638ee89', transport: 'subproc', pid: 4321 });
   assert.equal(launches[0].command, 'pi');
   assert.deepEqual(launches[0].argv, ['--model', 'openai/gpt-6.2-sol', '--thinking', 'medium',
-    '--print', '--', 'initial prompt']);
+    '--no-extensions', '--print', '--', 'initial prompt']);
   assert.equal(launches[0].options.cwd, '/tmp/worktree');
   assert.equal(launches[0].options.env.SUBPROC_TEST, '1');
   assert.deepEqual(await runtime.observe({ runtimeId: spawned.runtimeId }), { state: 'working' });
@@ -491,7 +506,7 @@ test('subproc resume continues in the worktree after a crashed terminal turn', a
   assert.equal(launches.length, 2);
   assert.equal(launches[1].options.cwd, '/tmp/worktree');
   assert.deepEqual(launches[1].argv, ['--model', 'opencode-go/deepseek-v4.1-flash', '--thinking', 'medium',
-    '--continue', '--print', '--', 'continue after crash']);
+    '--continue', '--no-extensions', '--print', '--', 'continue after crash']);
 });
 
 test('subproc terminal session eviction is bounded without losing the latest exit', async () => {
