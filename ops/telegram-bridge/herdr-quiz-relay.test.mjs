@@ -52,13 +52,13 @@ ${footer}
 
 test('remote relay SSH uses bounded keepalive probes', async t => {
   const dir = await tempdir(t);
-  await writeFile(join(dir, 'ssh'), '#!/bin/sh\nprintf "%s\\n" "$@" > "${0%/*}/args"\nprintf \'{"terminals":[]}\\n\'\n', { mode: 0o700 });
+  await writeFile(join(dir, 'ssh'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nprintf \'{"terminals":[]}\\n\'\n', { mode: 0o700 });
   const path = process.env.PATH;
   process.env.PATH = `${dir}:${path}`;
   try {
     const { store } = await storeFixture(t);
     await createHerdrQuizRelay({ store, api: relayFixture(t).api, hosts: ['cloud-worker'], ownerId: owner }).pollOnce();
-    const args = (await readFile(join(dir, 'args'), 'utf8')).split('\n');
+    const args = (await readFile(join(dir, 'ssh.args'), 'utf8')).split('\n');
     assert.deepEqual(args.filter((_, i) => args[i - 1] === '-o').filter(s => s.startsWith('ServerAlive')).sort(),
       ['ServerAliveCountMax=3', 'ServerAliveInterval=10']);
   } finally { process.env.PATH = path; }
