@@ -939,6 +939,22 @@ test('scrubbedWorkerChildEnv is total on empty and minimal input and determinist
   assert.deepEqual(scrubbedWorkerChildEnv(near), near);
 });
 
+test('guarded exited HC worker recovers only a session flag on the bound executable', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  for (const [argv, expected] of [
+    [[...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-9', '--prompt-file', '/fixture/prompt'], 'ses-9'],
+    [[...hcEnv, 'devin', '--', '-r', 'from-prompt'], undefined],
+    [[...hcEnv, 'other', 'devin', '-r', 'wrong-program'], undefined],
+    [['/usr/bin/env', '-S', 'devin', '-r', 'wrong-prefix'], undefined],
+  ]) {
+    const terminal = { state: 'finished', foreground: null, exit_code: 1, argv, labels: {
+      'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+    const { exec } = hcMock(async () => ({ stdout: JSON.stringify(terminal) }));
+    const observed = await createWorkerRuntime({ kind: 'hc', exec }).observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId });
+    assert.equal(observed.sessionId, expected);
+  }
+});
+
 test('hc trusted recovery evidence requires exact owner labels and typed provider status', async () => {
   const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
   const terminal = { state: 'live', status: { state: 'blocked', code: 'quota_exhausted', msg: 'quota_exhausted' },

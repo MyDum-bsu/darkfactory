@@ -17,6 +17,15 @@ const handoff = { task_id: '492', epoch: 1, attempt_id: 'attempt', worker_thread
   candidate_sha: '<Git SHA>' };
 const worker = { brief: spec, tree: '/worktree', handoffPath: '/outside/submission.json', handoff };
 
+test('fresh rework feedback round-trips multilingual findings as data in an English HC prompt', () => {
+  const freshRework = { findings: [{ actual: 'Сбой\n"例"', expected: 'OK 🧪' }] };
+  const prompt = workerIntakePrompt({ ...worker, runtime: 'hc', freshRework });
+  const line = prompt.split('\n').find(value => value.startsWith('{"findings":'));
+  assert.ok(line);
+  assert.match(line, /^[\x20-\x7e]+$/);
+  assert.deepEqual(JSON.parse(line), freshRework);
+});
+
 test('P1.1 worker receives approved decision and the check before the question format', () => {
   const prompt = workerIntakePrompt({ ...worker, productQuestions: true });
   assert.ok(prompt.startsWith(spec));

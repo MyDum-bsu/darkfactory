@@ -4,6 +4,18 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import { checkCommand } from './cmd-guard.mjs';
 
+test('external dotenv operands stay confined with attached option and file prefixes', () => {
+  const worktree = '/fixture/worktree';
+  for (const prefix of ['--data-binary=@', '-F field=@', '-d@', '-f', '<']) {
+    for (const path of ['/fixture/other/.env', '../other/.env.test']) {
+      const result = checkCommand(`fixture ${prefix}${path}`, { worktree, cwd: worktree });
+      assert.equal(result.decision, 'block');
+      assert.equal(result.rule, 'external_dotenv');
+    }
+    assert.equal(checkCommand(`fixture ${prefix}${worktree}/.env`, { worktree, cwd: worktree }).decision, 'allow');
+  }
+});
+
 const exec = promisify(execFile);
 const block = cmd => checkCommand(cmd);
 const expectBlock = (cmd, severity) => {

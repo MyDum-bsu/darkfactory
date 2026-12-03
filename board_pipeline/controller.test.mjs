@@ -827,6 +827,24 @@ test('repeated REVIEW_BLOCKED dispatches structured feedback to a fresh writer',
   assert.equal((await x.cfg.state.load()).threadId, 'thr_fresh');
 });
 
+test('fresh rework observes a restarted watermark for completion, stale SHA and crash recovery', async t => {
+  for (const mode of ['done', 'hc-done', 'stale', 'crash']) {
+    const x = await lab(t);
+    await x.tick();
+    x.cfg.verify = async () => ({ outcome: 'rework', reason: 'review_verdict:REVIEW_BLOCKED', feedback: { findings: [{ actual: 'absent', expected: 'present' }] } });
+    for (const sha of [BAD1, BAD2]) { x.submit(sha); assert.equal((await x.tick()).phase, 'working'); }
+    x.cfg.submissions.read = async attempt => ({ state: mode === 'crash' ? 'exited' : 'done', turnSeq: 1,
+      ...(mode === 'crash' ? { exitCode: 1 } : {}), ...(mode === 'hc-done' ? { workerStoppedEvidence: true } : {}),
+      ...(mode === 'stale' ? { submission: { task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch, worker_thread_id: attempt.bb_thread_id, candidate_sha: BAD2 } } : {}) });
+    let resumes = 0;
+    x.cfg.bb.resume = async () => { resumes++; return { resumed: true }; };
+    const result = await x.tick();
+    assert.equal(resumes, mode === 'crash' ? 1 : 0, mode);
+    assert.equal(result.phase, mode === 'crash' ? 'working' : 'hold', mode);
+    if (mode !== 'crash') assert.equal(result.reason, 'worker_turn_finished_without_new_handoff');
+  }
+});
+
 test('runaway worker stop reasons reach the Board without crash resume', async t => {
   for (const reason of ['worker_compaction_limit', 'worker_runaway_loop']) {
     const x = await lab(t);

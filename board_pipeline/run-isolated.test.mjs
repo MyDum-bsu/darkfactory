@@ -550,7 +550,7 @@ test('fresh rework retires the bound writer before a guarded clean spawn, never 
       guardRework: async a => { calls.push('guard'); assert.deepEqual(a, attempt); }, prepareFeedback: assert.fail,
       prepareSpawn: async packet => { calls.push('prepare'); assert.equal(packet.resume, undefined); assert.deepEqual(packet.freshRework, fresh); return '/private/prompt'; } });
     assert.deepEqual(await transport.freshRework({ attempt, ...fresh }), { threadId: runtimeId });
-    assert.deepEqual(calls, ['guard', 'retire', 'prepare', 'spawn']);
+    assert.deepEqual(calls, ['prepare', 'guard', 'retire', 'guard', 'spawn']);
     calls.length = 0;
     await assert.rejects(transport.freshRework({ attempt: { ...attempt, bb_thread_id: 'foreign' }, ...fresh }), /fresh_rework_identity_invalid/);
     assert.deepEqual(calls, []);
