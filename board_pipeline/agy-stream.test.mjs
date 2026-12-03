@@ -39,6 +39,40 @@ function streamEvents(cwd, { reads = [], text = 'ok', response = 'done' } = {}) 
 
 const streamText = events => events.map(event => JSON.stringify(event)).join('\n');
 
+test('rejected lines preserve reason and expose schema only, including hostile keys and enum values', () => {
+  const cwd = '/private/candidate';
+  for (const secret of ['PRIVATE_KEY', '/private/candidate', 'prompt: π🚀', 'a'.repeat(1024)]) {
+    const extra = agentEvent(1, 'ACTIVE', secret);
+    Object.assign(extra.step_update, { [secret]: secret, response: secret });
+    const badInit = initEvent(secret);
+    badInit.init.tools = [secret];
+    for (const [line, reason, eventType] of [
+      [`!${secret}`, 'agy_stream_corrupt', null],
+      [JSON.stringify(badInit), 'agy_init_unattested', 'init'],
+      [JSON.stringify(agentEvent(1, secret, secret)), 'agy_stream_corrupt', 'step_update'],
+      [JSON.stringify(extra), 'review_tool_use_forbidden', 'step_update'],
+      [JSON.stringify({ event: secret, [secret]: secret }), 'review_tool_use_forbidden', 'unknown'],
+    ]) {
+      assert.throws(() => agyStream.parseAgyStream(streamText([initEvent(cwd)]) + '\n' + line, cwd), e => {
+        assert.equal(e.reason, reason);
+        const d = e.diagnostic;
+        assert.ok(d, 'missing schema-only diagnostic');
+        assert.deepEqual(Object.keys(d).sort(), ['eventType', 'lineBytes', 'reason', 'stage', 'stepState', 'stepType', 'unexpectedKeys']);
+        assert.equal(d.reason, reason);
+        assert.equal(d.eventType, eventType);
+        assert.equal(d.lineBytes, Buffer.byteLength(line));
+        assert.equal(JSON.stringify(d).includes(secret), false);
+        if (line === JSON.stringify(extra)) {
+          assert.equal(d.stepType, 'agent_response');
+          assert.equal(d.stepState, 'ACTIVE');
+          assert.ok(d.unexpectedKeys.includes('response'));
+        }
+        return true;
+      });
+    }
+  }
+});
+
 function progressiveEvents(cwd, activeSteps = 5) {
   return [
     initEvent(cwd), userEvent,

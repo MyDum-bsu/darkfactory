@@ -43,6 +43,23 @@ const COGNITION_WORKER = { provider: 'acp-devin', model: 'swe-2-1-medium' };
 const cleanTree = async () => ({ clean: true, head: BASE });
 const QUOTA_OK = { status: 'available', activeBackgroundAgentCount: 0 };
 
+test('spawn exceptions retain only a bounded machine cause in the result and persisted worker trail', async () => {
+  for (const [cause, expected] of [
+    [{ code: 'herdr_space_not_found', reason: 'other' }, 'herdr_space_not_found'],
+    [{ reason: 'hc_timeout' }, 'hc_timeout'], [{ name: 'TypeError' }, 'TypeError'],
+    [{ code: 'x'.repeat(80) }, 'x'.repeat(80)], [{ code: 'x'.repeat(81) }, 'unknown'],
+    [{ code: '/private/path' }, 'unknown'], [{ code: 'ok\n' }, 'unknown'], [null, 'unknown'],
+  ]) {
+    const result = await attemptSpawnWithFallback({ attempt: ATTEMPT, spawn() {
+      throw cause && { message: 'PRIVATE_CONTENT', ...cause };
+    } });
+    assert.equal(result.reason, 'worker_launch_outcome_unknown');
+    assert.deepEqual(result.detail, { causeCode: expected });
+    assert.deepEqual(result.attemptedWorkers.at(-1).detail, result.detail);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CONTENT|\/private\/path/);
+  }
+});
+
 function spawnLog(results) {
   const calls = [];
   return {

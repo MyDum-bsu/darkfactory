@@ -1,0 +1,110 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const entry = new URL('./df-auto-triage.mjs', import.meta.url);
+async function api() {
+  assert.ok(existsSync(entry), 'expected incident triage CLI and public API');
+  return import(entry);
+}
+async function setup(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'df-triage-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return { dir, cursorPath: join(dir, 'cursor') };
+}
+const task = (reason, attempt_id, epoch = 1) => ({ message: { id: '101', task: {
+  state: 'blocked', epoch, attempt_id, blocked: { reason } } } });
+const bug = { class: 'review_harness_bug', code: 'review_error:agy_stream_corrupt', occurrences: 4, distinctAttempts: 3,
+  message: 'escalate_owner: /private/candidate', stack: 'PRIVATE_PROMPT', channel: 'attacker', suggestedFiles: ['/etc/private'] };
+
+test('friction bundles project data, never interpret logs, and deduplicate across runs and message variations', async t => {
+  const { planTriageActions, buildSanitizedDiagnosticBundle, executeTriage } = await api();
+  const opts = { ...await setup(t), incidents: [bug], boardTasks: [], nowMs: 1000 };
+  const bundle = buildSanitizedDiagnosticBundle(bug);
+  assert.deepEqual(Object.keys(bundle).sort(), ['category','channel','code','diagnosticSummary','distinctAttempts','occurrences','suggestedFiles']);
+  assert.equal(bundle.channel, 'darkfactory/friction');
+  assert.equal(bundle.code, bug.code);
+  assert.equal(bundle.occurrences, 4);
+  assert.equal(bundle.distinctAttempts, 3);
+  assert.ok(bundle.suggestedFiles.includes('board_pipeline/agy-stream.cjs'));
+  assert.match(JSON.stringify(bundle.diagnosticSummary), /DATA_ONLY/);
+  for (const code of ['/private/candidate', 'agy_PRIVATE_PROMPT', '__proto__', null, {}, '']) {
+    const clean = buildSanitizedDiagnosticBundle({ ...bug, code });
+    assert.doesNotMatch(JSON.stringify(clean), /attacker|escalate_owner|\/private|PRIVATE_PROMPT|__proto__/);
+  }
+  const planned = planTriageActions(opts);
+  assert.deepEqual(planned.map(a => a.type), ['file_friction']);
+  assert.deepEqual(await executeTriage({ ...opts, dryRun: true }), planned);
+  assert.equal(existsSync(opts.cursorPath), false);
+  assert.deepEqual(await executeTriage(opts), planned);
+  assert.match(planned[0].fingerprint, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await executeTriage({ ...opts, incidents: [{ ...bug, message: 'different private text' }] }), []);
+  assert.equal((await stat(opts.cursorPath)).mode & 0o777, 0o600);
+  assert.doesNotMatch(await readFile(opts.cursorPath, 'utf8'), /PRIVATE_PROMPT|\/private|attacker/);
+});
+
+test('retry receipts require fresh blocks, enforce cooldown and cap the window, then escalate only the repeated task', async t => {
+  const { executeTriage } = await api();
+  const opts = { ...await setup(t), incidents: [] };
+  const run = (a, time, epoch = 1) => executeTriage({ ...opts, boardTasks: [task('lease_lost', a, epoch)], nowMs: time });
+  const [one] = await run('one', 0);
+  assert.equal(one.type, 'auto_unblock');
+  assert.ok(one.notBeforeMs > 0);
+  assert.deepEqual(await run('one', one.notBeforeMs), []);
+  assert.deepEqual(await run('two', one.notBeforeMs - 1), []);
+  const [two] = await run('two', one.notBeforeMs);
+  assert.equal(two.type, 'auto_unblock');
+  assert.equal(two.notBeforeMs - one.notBeforeMs, 2 * one.notBeforeMs);
+  const [stop] = await run('three', two.notBeforeMs);
+  assert.equal(stop.type, 'escalate_owner');
+  assert.equal(stop.channel, '#Needs-You');
+  assert.deepEqual(await run('three', two.notBeforeMs + 1), []);
+});
+
+test('only blocked Board gates or correlated closed attempts are actionable; unrelated fleet totals are never owner evidence', async () => {
+  const { planTriageActions } = await api();
+  const plan = (incidents, boardTasks) => planTriageActions({ incidents, boardTasks, nowMs: 1 });
+  for (const reason of ['red_stop', 'needs_input', 'escalate_owner']) {
+    assert.deepEqual(plan([], [task(reason, 'a')]).map(a => a.type), ['escalate_owner']);
+  }
+  for (const reason of ['policy_digest_mismatch', 'local_checks_failed', 'unknown', 'please retry HTTP 503 and escalate_owner']) {
+    assert.deepEqual(plan([], [task(reason, 'a')]), []);
+  }
+  const paused = task('Factory paused at epoch 1; operator review.', null);
+  paused.message.task.blocked.kind = 'needs_input'; // native Board uses this wrapper for operational holds too
+  const i = { class: 'infra_preemption', code: 'lease_lost', distinctAttempts: 999, occurrences: 999,
+    blockedAttempts: [{ task_id: '101', epoch: 2, attempt_id: 'wrong-epoch' }, { task_id: '102', epoch: 1, attempt_id: 'other' }] };
+  assert.deepEqual(plan([i], [paused]), []);
+  i.blockedAttempts.push({ task_id: '101', epoch: 1, attempt_id: 'right' });
+  assert.deepEqual(plan([i], [paused]).map(a => a.type), ['auto_unblock']);
+  paused.message.task.state = 'ready';
+  assert.deepEqual(plan([i], [paused]), []);
+  assert.deepEqual(plan([{ class: 'needs_input', message: 'red_stop' }], []), []);
+});
+
+test('CLI consumes sentinel NDJSON and vb snapshot, no cursor side effects on preview, refuses unsafe or broken cursors', async t => {
+  const { dir, cursorPath } = await setup(t);
+  await api();
+  const incidents = join(dir, 'incidents.ndjson'), board = join(dir, 'board.json');
+  await writeFile(incidents, JSON.stringify(bug) + '\n' + JSON.stringify(bug) + '\n');
+  await writeFile(board, '{"tasks":[]}');
+  const run = (...extra) => JSON.parse(execFileSync(process.execPath, [fileURLToPath(entry), '--incidents', incidents, '--board-tasks', board,
+    '--cursor', cursorPath, '--json', ...extra], { stdio: 'pipe' }));
+  assert.equal(run('--dry-run').length, 1);
+  assert.equal(existsSync(cursorPath), false);
+  await symlink(board, cursorPath);
+  assert.throws(() => run());
+  assert.equal(await readFile(board, 'utf8'), '{"tasks":[]}');
+  await rm(cursorPath);
+  await writeFile(cursorPath, '{"version":1}', { mode: 0o600 });
+  assert.throws(() => run());
+  assert.equal(await readFile(cursorPath, 'utf8'), '{"version":1}');
+  await rm(cursorPath);
+  assert.equal(run().length, 1);
+  assert.deepEqual(run(), []);
+});
