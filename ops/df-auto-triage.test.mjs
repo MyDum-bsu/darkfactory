@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { scanStateDirs } from './df-sentinel.mjs';
 
 const entry = new URL('./df-auto-triage.mjs', import.meta.url);
 async function api() {
@@ -85,6 +86,46 @@ test('only blocked Board gates or correlated closed attempts are actionable; unr
   paused.message.task.state = 'ready';
   assert.deepEqual(plan([i], [paused]), []);
   assert.deepEqual(plan([{ class: 'needs_input', message: 'red_stop' }], []), []);
+});
+
+test('end-to-end: sentinel diagnostic evidence reaches the private outbox without leaking any raw journal fields', async t => {
+  const { dir, cursorPath } = await setup(t);
+  const { executeTriage } = await api();
+  await writeFile(join(dir, 'events.ndjson'), [
+    { reason: bug.code, detail: { diagnostic: { stage: 'step_update', stepType: 'agent_response', stepState: 'unknown',
+      unexpectedKeys: ['response', 'SENSITIVE_IDENTIFIER'], lineBytes: 101, text_delta: 'SENSITIVE_PROMPT' } } },
+    { reason: 'worker_launch_outcome_unknown', detail: { causeCode: 'herdr_space_not_found' } },
+  ].map(x => JSON.stringify(x)).join('\n') + '\n');
+  const { incidents } = await scanStateDirs({ stateDirs: [dir] });
+  const tasks = [task('worker_launch_outcome_unknown', 'a')];
+  const actions = await executeTriage({ incidents, boardTasks: tasks, cursorPath });
+  assert.equal(actions.length, 2);
+  const summaries = actions.map(a => a.bundle.diagnosticSummary);
+  assert.ok(summaries.some(d => d.stage === 'step_update' && d.unexpectedKeys.includes('response') && d.lineBytes === 101));
+  assert.ok(summaries.some(d => d.causeCode === 'herdr_space_not_found'));
+  assert.doesNotMatch(await readFile(cursorPath, 'utf8'), /SENSITIVE_|events\.ndjson/);
+});
+
+test('correlated owner stop wins on a redacted Board hold, conflicting block evidence cannot authorize a retry', async () => {
+  const { planTriageActions } = await api();
+  const board = task('Factory paused at epoch 1; operator review.', 'a');
+  const ref = { task_id: '101', epoch: 1, attempt_id: 'a' };
+  const owner = { class: 'unknown', code: 'red_stop', blockedAttempts: [ref] };
+  const plan = incidents => planTriageActions({ incidents, boardTasks: [board] }).map(a => a.type);
+  assert.deepEqual(plan([owner]), ['escalate_owner']);
+  board.message.task.blocked.reason = 'lease_lost';
+  assert.deepEqual(plan([owner]), []);
+  assert.deepEqual(plan([{ class: 'infra_preemption', code: 'lease_lost', blockedAttempts: [ref] }, owner]), []);
+});
+
+test('replays do not escalate again on each epoch after a repeated-failure decision was emitted', async t => {
+  const { executeTriage } = await api();
+  const opts = { ...await setup(t), incidents: [] };
+  for (const [idx, expected] of [['a', 'file_friction'], ['b', undefined], ['c', 'escalate_owner'], ['d', undefined]].entries()) {
+    const [attempt, type] = expected;
+    const actions = await executeTriage({ ...opts, boardTasks: [task('worker_working_timeout', attempt, idx + 1)] });
+    assert.deepEqual(actions.map(a => a.type), type ? [type] : []);
+  }
 });
 
 test('CLI consumes sentinel NDJSON and vb snapshot, no cursor side effects on preview, refuses unsafe or broken cursors', async t => {
