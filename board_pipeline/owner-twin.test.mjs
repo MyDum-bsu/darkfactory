@@ -90,6 +90,15 @@ test('a ledger hit without a verified quote, source ID, or approval date downgra
   }
 });
 
+test('a whitespace-only decision is not a verified verbatim citation', async t => {
+  const { approve, dbPath, judge } = await fixture(t);
+  const row = approve();
+  const db = new DatabaseSync(dbPath); t.after(() => db.close());
+  openSqliteLedgerJournal(db).write(append => append({ collection: 'decisions', entity: row.id,
+    row: { ...row, decision: '  \n\t  ' } }));
+  assert.deepEqual(await judge(), { outcome: 'NEW', mode: 'live', reason: 'citation_unverified' });
+});
+
 test('deterministic ALWAYS_OWNER pre-gate covers each owner-only category before retrieval', async t => {
   const { approve, judge } = await fixture(t);
   const cases = [

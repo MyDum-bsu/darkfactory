@@ -74,6 +74,14 @@ test('parse structured portfolio entries, newest corrections first, without drop
   assert.equal(entries[0].applicability, 'always_owner');
 });
 
+test('explicit global scope stays global and metadata-like prose remains rule body', () => {
+  const [globalRule] = parsePortfolio('## D-1 — Global rule\n- scope: global\n- date: 2026-11-20\n- applicability: reversible\n\nAlways use UTF-8.');
+  assert.equal(globalRule.scope, 'global');
+  const [fence] = parsePortfolio('## D-15 — Scope fence\n- date: 2026-11-20\n- applicability: matching\n\nDo not widen scope: report external findings in handoff notes.');
+  assert.equal(fence.scope, 'global');
+  assert.equal(fence.decision, 'Do not widen scope: report external findings in handoff notes.');
+});
+
 test('structured corrections supersede their target once and repeat imports are idempotent', t => {
   const dir = fixture(t);
   const db = join(dir, 'unified-ledger.db'), from = join(dir, 'portfolio.md');
