@@ -58,7 +58,7 @@ test('queue findings reflect the current snapshot, with a strict age boundary an
 
 test('structured factory causes precede generic wrappers and timeouts', () => {
   for (const [category, codes] of Object.entries({
-    review_harness_bug: ['agy_stream_corrupt', 'review_error:agy_timeout', 'review_panel_incomplete', 'review_tool_use_forbidden'],
+    review_harness_bug: ['agy_stream_corrupt', 'review_error:agy_timeout', 'review_error:unexpected provider response /private/path', 'review_panel_incomplete', 'review_tool_use_forbidden'],
     worker_runtime_bug: ['worker_working_timeout', 'worker_launch_outcome_unknown', 'herdr_space_not_found', 'acp_devin'],
     task_gate_failure: ['local_checks_failed', 'scope_fence_violation', 'tamper_gate_failed'],
     policy_sync: ['policy_digest_mismatch', 'operator_inputs_changed'],

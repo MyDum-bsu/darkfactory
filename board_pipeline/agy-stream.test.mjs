@@ -73,6 +73,19 @@ test('rejected lines preserve reason and expose schema only, including hostile k
   }
 });
 
+test('tool rejection cannot smuggle private data through argument names on the Error or its diagnostic', () => {
+  const cwd = process.cwd();
+  for (const key of ['PRIVATE_API_KEY', '/private/candidate', 'private prompt π']) {
+    const events = streamEvents(cwd, { reads: [{ name: 'read_file', parameters: { Path: 'diff.patch', [key]: key } }] });
+    assert.throws(() => agyStream.parseAgyStream(streamText(events), cwd, { snapshotTools: true }), e => {
+      assert.equal(e.reason, 'review_tool_use_forbidden');
+      assert.equal(JSON.stringify(e).includes(key), false);
+      assert.deepEqual(e.diagnostic.unexpectedKeys, ['unknown']);
+      return true;
+    });
+  }
+});
+
 function progressiveEvents(cwd, activeSteps = 5) {
   return [
     initEvent(cwd), userEvent,

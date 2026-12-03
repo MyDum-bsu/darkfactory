@@ -128,6 +128,15 @@ test('replays do not escalate again on each epoch after a repeated-failure decis
   }
 });
 
+test('unrecoverable task gates require three distinct locally triaged blocks, not three scans', async t => {
+  const { executeTriage } = await api();
+  const opts = { ...await setup(t), incidents: [] };
+  const run = a => executeTriage({ ...opts, boardTasks: [task('local_checks_failed', a)] });
+  for (const a of ['a', 'a', 'a', 'b']) assert.deepEqual(await run(a), []);
+  assert.deepEqual((await run('c')).map(a => a.type), ['escalate_owner']);
+  assert.deepEqual(await run('c'), []);
+});
+
 test('CLI consumes sentinel NDJSON and vb snapshot, no cursor side effects on preview, refuses unsafe or broken cursors', async t => {
   const { dir, cursorPath } = await setup(t);
   await api();
