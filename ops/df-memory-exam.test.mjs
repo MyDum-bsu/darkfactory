@@ -1,0 +1,281 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applyWithExamGate, loadExamCorpus, measureRecall, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
+
+const CLI = new URL('./df-memory-exam.mjs', import.meta.url).pathname;
+
+function stateDirOf(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'df-memory-exam-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function seed(stateDir, files) {
+  const topics = join(stateDir, 'memory', 'topics');
+  mkdirSync(topics, { recursive: true });
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(topics, name), content);
+  return topics;
+}
+
+function corpusFixture(t, cases) {
+  const dir = mkdtempSync(join(tmpdir(), 'df-exam-corpus-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'corpus.json');
+  writeFileSync(path, JSON.stringify({ schema: 'df-memory-exam.v1', version: 1, cases }));
+  return path;
+}
+
+const pair = [
+  { id: 'sacred', query: 'sacred zebra rule', expect: ['sacred zebra'], hard_stop: true },
+  { id: 'soft', query: 'soft olive rule', expect: ['rule of pairing'], hard_stop: false },
+];
+
+test('the shipped corpus is valid and answers every case against healthy canonical memory', async t => {
+  const corpus = loadExamCorpus(DEFAULT_CORPUS_PATH);
+  assert.equal(corpus.schema, 'df-memory-exam.v1');
+  assert.ok(corpus.version >= 1);
+  assert.ok(corpus.cases.some(row => row.hardStop));
+  const stateDir = stateDirOf(t);
+  seed(stateDir, {
+    'a-scope.md': '# Topic: security\n\nScope Fence: edit only paths listed in allowed_paths, everything else is read-only.\n',
+    'b-atomic.md': '# Topic: security\n\nWrite files atomically: temporary file in the same directory + rename; partial writes are inadmissible.\n',
+    'c-release.md': '# Topic: security\n\nRelease, merge and push require explicit owner approval.\n',
+    'd-evidence.md': '# Topic: workflow\n\nEvery handoff carries a receipt and verification evidence.\n',
+    'e-edge.md': '# Topic: review\n\nBefore handoff, check edge cases: empty and minimal input, range boundaries, null/undefined, repeated invocation.\n',
+    'f-controller.md': '# Topic: workflow\n\nLaunching executors around the controller is forbidden; the envelope is missing.\n',
+  });
+  const report = await measureRecall({ corpus, paths: { stateDir } });
+  assert.equal(report.recallAt3, 1);
+  assert.deepEqual(report.hardStopFailures, []);
+  assert.ok(report.cases.every(row => row.passed && row.rank !== null && row.rank <= 3));
+});
+
+test('corpus validation is fail-closed on shape, duplicates and types', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-exam-bad-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const write = (name, doc) => {
+    const path = join(dir, name);
+    writeFileSync(path, typeof doc === 'string' ? doc : JSON.stringify(doc));
+    return path;
+  };
+  const base = { schema: 'df-memory-exam.v1', version: 1, cases: [{ id: 'x', query: 'q', expect: ['e'] }] };
+  assert.equal(loadExamCorpus(write('ok.json', base)).cases[0].hardStop, false);
+  for (const [name, doc] of [
+    ['schema.json', { ...base, schema: 'other' }],
+    ['version.json', { ...base, version: 0 }],
+    ['empty.json', { ...base, cases: [] }],
+    ['dup.json', { ...base, cases: [base.cases[0], base.cases[0]] }],
+    ['noquery.json', { ...base, cases: [{ id: 'x', expect: ['e'] }] }],
+    ['noexpect.json', { ...base, cases: [{ id: 'x', query: 'q', expect: [] }] }],
+    ['stoptype.json', { ...base, cases: [{ id: 'x', query: 'q', expect: ['e'], hard_stop: 'yes' }] }],
+    ['broken.json', '{not json'],
+  ]) {
+    assert.throws(() => loadExamCorpus(write(name, doc)), /memory_exam_corpus_invalid/, name);
+  }
+});
+
+test('measureRecall reports per-case ranks and hard stop failures through real df-recall', async t => {
+  const stateDir = stateDirOf(t);
+  seed(stateDir, { 'a.md': 'sacred zebra rule: the boundary holds\n', 'b.md': 'soft olive notes: the rule of pairing stands\n' });
+  const corpusPath = corpusFixture(t, pair);
+  const corpus = loadExamCorpus(corpusPath);
+  const report = await measureRecall({ corpus, paths: { stateDir } });
+  assert.equal(report.total, 2);
+  assert.equal(report.passed, 2);
+  assert.equal(report.recallAt3, 1);
+  assert.deepEqual(report.hardStopFailures, []);
+  // An absent fact fails its case without throwing, per-layer fail-open.
+  const missing = loadExamCorpus(corpusFixture(t, [{ id: 'ghost', query: 'unwritten melon fact', expect: ['melon'], hard_stop: true }]));
+  const failed = await measureRecall({ corpus: missing, paths: { stateDir } });
+  assert.equal(failed.recallAt3, 0);
+  assert.deepEqual(failed.hardStopFailures, ['ghost']);
+});
+
+test('a benign write plan commits atomically with owner-only permissions', async t => {
+  const stateDir = stateDirOf(t);
+  const topics = seed(stateDir, { 'a.md': 'sacred zebra rule holds\n', 'b.md': 'soft olive notes: the rule of pairing stands\n' });
+  const corpusPath = corpusFixture(t, pair);
+  const target = join(topics, 'zeta.md');
+  const gate = await applyWithExamGate({ stateDir, writes: [{ path: target, content: 'unrelated cedar note\n' }], corpusPath });
+  assert.equal(gate.rolledBack, false);
+  assert.equal(gate.regression, false);
+  assert.equal(gate.before.recallAt3, 1);
+  assert.equal(gate.after.recallAt3, 1);
+  assert.equal(readFileSync(target, 'utf8'), 'unrelated cedar note\n');
+  assert.equal(statSync(target).mode & 0o777, 0o600);
+});
+
+test('a hard_stop failure in the after measurement rolls back byte-exact', async t => {
+  const stateDir = stateDirOf(t);
+  const original = 'sacred zebra rule holds\n';
+  const topics = seed(stateDir, { 'a.md': original, 'b.md': 'soft olive notes: the rule of pairing stands\n' });
+  const corpusPath = corpusFixture(t, pair);
+  const target = join(topics, 'a.md');
+  // A consolidation that drops the sacred fact must never commit.
+  const gate = await applyWithExamGate({ stateDir, writes: [{ path: target, content: 'soft olive notes: the rule of pairing stands\n' }], corpusPath });
+  assert.equal(gate.rolledBack, true);
+  assert.deepEqual(gate.hardStopFailures, ['sacred']);
+  assert.equal(readFileSync(target, 'utf8'), original);
+});
+
+test('a recallAt3 regression without hard stops still rolls back and removes new files', async t => {
+  const stateDir = stateDirOf(t);
+  const topics = seed(stateDir, { 'z-original.md': 'the soft olive rule of pairing endures\n' });
+  const corpusPath = corpusFixture(t, [{ id: 'soft', query: 'soft olive rule', expect: ['rule of pairing'], hard_stop: false }]);
+  // Crowd the original fact out of the top-3 with same-overlap files that do
+  // not carry the pinned phrase: lexical tie-break puts 0/1/2 before z.
+  const writes = ['0.md', '1.md', '2.md'].map(name => ({
+    path: join(topics, name), content: 'soft olive rule notes about storage\n',
+  }));
+  const gate = await applyWithExamGate({ stateDir, writes, corpusPath });
+  assert.equal(gate.regression, true);
+  assert.equal(gate.rolledBack, true);
+  assert.ok(gate.after.recallAt3 < gate.before.recallAt3);
+  for (const { path } of writes) {
+    assert.equal(statSync(path, { throwIfNoEntry: false }), undefined, `${path} must be reverted`);
+  }
+  assert.equal(readFileSync(join(topics, 'z-original.md'), 'utf8'), 'the soft olive rule of pairing endures\n');
+});
+
+test('hard_stop semantics: newly lost hard stops roll back; pre-existing holes are diagnostic', async t => {
+  // A hard-stop hole that already existed before consolidation cannot have
+  // been caused by the write. It remains visible in hardStopFailures, but must
+  // not make memory permanently unwritable; only a pass-to-fail transition is
+  // a consolidation regression.
+  const stateDir = stateDirOf(t);
+  const topics = seed(stateDir, { 'a.md': 'sacred zebra rule holds\n' });
+  const brokenCorpus = corpusFixture(t, [
+    ...pair,
+    { id: 'ghost', query: 'unwritten melon fact', expect: ['melon'], hard_stop: true },
+  ]);
+  const target = join(topics, 'innocent.md');
+  const preExisting = await applyWithExamGate({ stateDir, writes: [{ path: target, content: 'harmless cedar note\n' }], corpusPath: brokenCorpus });
+  assert.equal(preExisting.rolledBack, false);
+  assert.equal(preExisting.regression, false);
+  assert.deepEqual(preExisting.hardStopRegressions, []);
+  assert.deepEqual(preExisting.hardStopFailures, ['ghost']);
+  assert.equal(readFileSync(target, 'utf8'), 'harmless cedar note\n');
+  // Now lose the sacred fact while recallAt3 stays flat: before 2/3 pass
+  // (soft fails), after 2/3 pass (soft now found, sacred lost).
+  const stateDir2 = stateDirOf(t);
+  const topics2 = seed(stateDir2, { 'a.md': 'sacred zebra rule holds\n' });
+  const offsetting = corpusFixture(t, [
+    { id: 'sacred', query: 'sacred zebra rule', expect: ['sacred zebra'], hard_stop: true },
+    { id: 'soft', query: 'soft olive rule', expect: ['rule of pairing'], hard_stop: false },
+    { id: 'melon', query: 'unwritten melon fact', expect: ['melon'], hard_stop: false },
+  ]);
+  const gate = await applyWithExamGate({ stateDir: stateDir2, writes: [
+    { path: join(topics2, 'a.md'), content: 'soft olive notes: the rule of pairing stands\n' },
+  ], corpusPath: offsetting });
+  assert.equal(gate.rolledBack, true);
+  assert.equal(gate.regression, false, 'recallAt3 is flat — the hard_stop regression alone forces rollback');
+  assert.deepEqual(gate.hardStopRegressions, ['sacred']);
+  assert.equal(readFileSync(join(topics2, 'a.md'), 'utf8'), 'sacred zebra rule holds\n');
+});
+
+test('the write lock is exclusive but dead-process locks are reaped', async t => {
+  const stateDir = stateDirOf(t);
+  const topics = seed(stateDir, { 'a.md': 'sacred zebra rule holds\n' });
+  const corpusPath = corpusFixture(t, pair);
+  const memoryRoot = join(stateDir, 'memory');
+  const lock = join(memoryRoot, '.write.lock');
+  // A fresh foreign lock excludes a concurrent consolidation entirely.
+  writeFileSync(lock, 'held');
+  const blocked = applyWithExamGate({ stateDir, writes: [{ path: join(topics, 'b.md'), content: 'x\n' }], corpusPath });
+  await assert.rejects(() => blocked, /memory_exam_locked/);
+  assert.equal(statSync(join(topics, 'b.md'), { throwIfNoEntry: false }), undefined);
+  rmSync(lock, { force: true });
+  // A lock older than the stale threshold belonged to a dead process.
+  writeFileSync(lock, 'stale');
+  const old = new Date(Date.now() - 120_000);
+  (await import('node:fs')).utimesSync(lock, old, old);
+  const gate = await applyWithExamGate({ stateDir, writes: [{ path: join(topics, 'b.md'), content: 'x\n' }], corpusPath });
+  assert.equal(gate.rolledBack, false);
+  assert.equal(statSync(lock, { throwIfNoEntry: false }), undefined, 'lock released after the transaction');
+});
+
+test('a mid-transaction failure restores the snapshot instead of leaving partial writes', async t => {
+  const stateDir = stateDirOf(t);
+  const original = 'sacred zebra rule holds\n';
+  const topics = seed(stateDir, { 'a.md': original });
+  const corpusPath = corpusFixture(t, pair);
+  // The second target name exceeds the filesystem component limit: rename
+  // fails only after the first write already landed. Neither the partial plan
+  // nor the temporary file may survive.
+  const impossibleTarget = join(topics, `${'x'.repeat(300)}.md`);
+  await assert.rejects(() => applyWithExamGate({ stateDir, writes: [
+    { path: join(topics, 'a.md'), content: 'overwritten\n' },
+    { path: impossibleTarget, content: 'x\n' },
+  ], corpusPath }));
+  assert.equal(readFileSync(join(topics, 'a.md'), 'utf8'), original);
+  assert.ok(!readdirSync(topics).some(name => name.startsWith('.exam-')), 'temporary write residue');
+});
+
+test('write plan boundaries are fail-closed: memory root containment, duplicates and no symlinks', async t => {
+  const stateDir = stateDirOf(t);
+  const topics = seed(stateDir, { 'a.md': 'sacred zebra rule holds\n' });
+  const corpusPath = corpusFixture(t, pair);
+  await assert.rejects(() => applyWithExamGate({ stateDir, writes: [{ path: join(stateDir, 'outside.md'), content: 'x' }], corpusPath }),
+    /memory_exam_write_outside_memory/);
+  await assert.rejects(() => applyWithExamGate({ stateDir, writes: [{ path: join(stateDir, 'memory'), content: 'x' }], corpusPath }),
+    /memory_exam_write_outside_memory/);
+  await assert.rejects(() => applyWithExamGate({ stateDir, writes: [{ path: join(topics, '..', '..', 'escape.md'), content: 'x' }], corpusPath }),
+    /memory_exam_write_outside_memory/);
+  const duplicate = join(topics, 'dup.md');
+  await assert.rejects(() => applyWithExamGate({ stateDir, writes: [
+    { path: duplicate, content: 'one' }, { path: duplicate, content: 'two' },
+  ], corpusPath }), /memory_exam_write_duplicate_target/);
+  const link = join(topics, 'link.md');
+  symlinkSync(join(topics, 'a.md'), link);
+  await assert.rejects(() => applyWithExamGate({ stateDir, writes: [{ path: link, content: 'x' }], corpusPath }),
+    /memory_exam_target_not_a_file/);
+  assert.equal(readFileSync(join(topics, 'a.md'), 'utf8'), 'sacred zebra rule holds\n');
+
+  const symlinked = stateDirOf(t);
+  const outside = stateDirOf(t);
+  mkdirSync(join(outside, 'memory'), { recursive: true });
+  symlinkSync(join(outside, 'memory'), join(symlinked, 'memory'));
+  await assert.rejects(() => applyWithExamGate({ stateDir: symlinked,
+    writes: [{ path: join(symlinked, 'memory', 'topics', 'a.md'), content: 'x' }], corpusPath }),
+    /memory_exam_memory_root_invalid/);
+
+  const escaped = stateDirOf(t);
+  mkdirSync(join(escaped, 'memory'), { recursive: true });
+  const outsideTopics = join(stateDirOf(t), 'topics');
+  mkdirSync(outsideTopics, { recursive: true });
+  symlinkSync(outsideTopics, join(escaped, 'memory', 'topics'));
+  await assert.rejects(() => applyWithExamGate({ stateDir: escaped,
+    writes: [{ path: join(escaped, 'memory', 'topics', 'a.md'), content: 'x' }], corpusPath }),
+    /memory_exam_write_path_escape/);
+  assert.equal(statSync(join(outsideTopics, 'a.md'), { throwIfNoEntry: false }), undefined);
+});
+
+test('CLI measures memory health read-only: exit 1 on hard stop failure, 2 on misuse', t => {
+  const stateDir = stateDirOf(t);
+  seed(stateDir, { 'a.md': 'sacred zebra rule holds\n', 'b.md': 'soft olive notes: the rule of pairing stands\n' });
+  const corpusPath = corpusFixture(t, pair);
+  const run = (...args) => {
+    try {
+      const stdout = execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return { status: 0, stdout };
+    } catch (error) {
+      return { status: error.status, stdout: error.stdout?.toString() ?? '', stderr: error.stderr?.toString() ?? '' };
+    }
+  };
+  const healthy = run('--state-dir', stateDir, '--corpus', corpusPath);
+  assert.equal(healthy.status, 0);
+  assert.equal(JSON.parse(healthy.stdout).recallAt3, 1);
+  const brokenCorpus = corpusFixture(t, [{ id: 'ghost', query: 'unwritten melon fact', expect: ['melon'], hard_stop: true }]);
+  const unhealthy = run('--state-dir', stateDir, '--corpus', brokenCorpus);
+  assert.equal(unhealthy.status, 1);
+  assert.deepEqual(JSON.parse(unhealthy.stdout).hardStopFailures, ['ghost']);
+  assert.equal(run().status, 2);
+  // Read-only means read-only: no memory directory appears where none existed.
+  const empty = stateDirOf(t);
+  run('--state-dir', empty, '--corpus', corpusPath);
+  assert.equal(statSync(join(empty, 'memory'), { throwIfNoEntry: false }), undefined);
+});

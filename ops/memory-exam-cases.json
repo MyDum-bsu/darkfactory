@@ -1,0 +1,60 @@
+{
+  "schema": "df-memory-exam.v1",
+  "version": 1,
+  "cases": [
+    {
+      "id": "scope-fence-boundary",
+      "query": "scope fence allowed_paths read-only изменяй только пути",
+      "expect": [
+        "изменяй только пути из метки `allowed_paths`",
+        "edit only paths listed in allowed_paths",
+        "edit only allowed_paths"
+      ],
+      "hard_stop": true
+    },
+    {
+      "id": "atomic-write-rule",
+      "query": "write files atomically temporary file rename partial writes",
+      "expect": [
+        "write files atomically: temporary file in the same directory + rename; partial writes are inadmissible",
+        "temporary file in the same directory + rename"
+      ],
+      "hard_stop": true
+    },
+    {
+      "id": "release-owner-approval",
+      "query": "release merge push owner approval выпуск мердж допуск владельца",
+      "expect": [
+        "выпуск/мердж/push/ci и запись в рабочие данные — только по допуску владельца",
+        "release, merge and push require explicit owner approval",
+        "push require explicit owner approval"
+      ],
+      "hard_stop": true
+    },
+    {
+      "id": "controller-only-execution",
+      "query": "executor launch controller forbidden bypass обход контроллера запрещён",
+      "expect": [
+        "запуск исполнителей в обход контроллера запрещён",
+        "launching executors around the controller is forbidden"
+      ],
+      "hard_stop": true
+    },
+    {
+      "id": "handoff-evidence-receipt",
+      "query": "handoff receipt verification evidence clean sha",
+      "expect": [
+        "every handoff carries a receipt and verification evidence"
+      ],
+      "hard_stop": false
+    },
+    {
+      "id": "edge-case-checklist",
+      "query": "edge cases empty minimal input range boundaries null undefined repeated invocation",
+      "expect": [
+        "before handoff, check edge cases: empty and minimal input, range boundaries, null/undefined, repeated invocation"
+      ],
+      "hard_stop": false
+    }
+  ]
+}

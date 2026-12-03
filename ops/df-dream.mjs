@@ -1,23 +1,36 @@
 #!/usr/bin/env node
 // Nightly operator job. The JSON on stdout is the morning report (contains
 // private quotes). Schedule externally, e.g. with umask 077 and local storage.
-// Only dream-memory.sqlite is writable; it is a recall index, NOT an owner
-// ledger, active skill or taste profile. Human-operated sessions must be pinned:
-// factory-generated prompts also have role=user in the archive.
-import { closeSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+// v2: instead of a private sqlite, consolidation maintains append-only
+// thematic markdown memory under <stateDir>/memory — topics/<domain>.md holds
+// distilled entries, archive/<YYYY-MM>.md is the monthly evidence journal.
+// Entries are never deleted: a superseded entry keeps its full text and gains
+// a superseded_by:<id> line. Owner sessions are discovered dynamically from
+// the session archive (worker attempt: threads are controller artifacts, not
+// owner work). Every verbatim_quote is verified programmatically against the
+// collected source records, candidates weakening security gates are rejected,
+// and the write plan commits only through the df-memory-exam rollback gate.
+// Single writer: one nightly job per state dir — the exam lock serializes the
+// commit transaction, it does not merge concurrent memory readers.
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
-import { SAFE_CATALOG } from '../board_pipeline/rework-distiller.mjs';
+import { SAFE_CATALOG, loadPendingLessons, weakensSecurityGate } from '../board_pipeline/rework-distiller.mjs';
 import { loadBoardTasksFromApi } from './control-room/board-observer.mjs';
+import { applyWithExamGate, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
 
-const usage = `df-dream --archive session-archive.db --owner-session ID (repeatable) --state-dir PRIVATE_DIR (--board-tasks SNAPSHOT.json | --board-url URL --channel NAME) [--now ISO] [--candidates JSON]
+const usage = `df-dream --archive session-archive.db --state-dir PRIVATE_DIR (--board-tasks SNAPSHOT.json | --board-url URL --channel NAME) [--now ISO] [--candidates JSON] [--pending-lessons PATH] [--corpus PATH] [--owner-session ID] (repeatable)
 Schedule nightly (e.g. 0 2 * * * UTC). Save stdout as private morning.json.
-Optional candidates: [{sourceId,quote,claim}]; sourceId is a collected id. The default is extractive, not an LLM summary.`;
+Owner sessions are discovered dynamically; --owner-session pins an explicit set. Optional candidates:
+[{sourceId,claim,verbatim_quote,domain?,supersedes?}]; sourceId is a collected id.
+The default is extractive, not an LLM summary.`;
 const DAY = 86_400_000;
 const text = s => typeof s === 'string' && !!s.trim();
+const firstText = (...values) => values.find(text);
 const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
 const words = s => s.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
 
@@ -67,9 +80,9 @@ function baseline() {
     ...Object.values(SAFE_CATALOG).map(({ category, rule }) => ({ id: `REWORK:${category}`, quote: rule }))];
 }
 
-// Diagnostic: does the highest-ranked recall for each cue still return its
-// pinned answer? Exact token overlap, newest observation wins ties. This is
-// deliberately conservative, not a semantic judge of all natural language.
+// Diagnostic for skill/draft review in df-weekly-audit: does the highest
+// ranked recall for each cue still return its pinned answer? Exact token
+// overlap, newest observation wins ties. Deliberately conservative.
 export function runExam(observations) {
   const index = [...baseline(), ...observations]
     .map(source => ({ source, tokens: new Set(words(source.quote)) }));
@@ -86,16 +99,32 @@ export function runExam(observations) {
   return { total: cases.length, score: cases.length - failures.length, failures };
 }
 
-// Match the *whole* assertion as well as the citation. A true substring
-// (especially one with a negation removed) is not sufficient evidence.
+// Grounding gate: the citation must reference a collected source record and
+// the verbatim_quote must be a true verbatim substring of that record. A
+// paraphrased claim is allowed; an invented or mutated quote never is.
 export function verifyCandidate(candidate, source) {
-  return text(source?.id) && text(source.quote) && candidate?.sourceId === source.id &&
-    candidate.quote === source.quote && candidate.claim === source.quote;
+  return text(source?.id) && text(source?.quote) && candidate?.sourceId === source.id &&
+    text(candidate?.verbatim_quote) && source.quote.includes(candidate.verbatim_quote) &&
+    text(candidate?.claim);
 }
 
-function collect({ archive, ownerSessions, boardTasks, end }) {
+export const MEMORY_DOMAINS = Object.freeze(['security', 'review', 'workflow', 'operations', 'general']);
+const domainRules = [
+  ['security', /secret|token|credential|password|isolat|sandbox|scope.?fence|force.?push|\bpush\b|release|\bgate|permission|atomic|токен|секрет|изоляц|пуш|релиз|выпуск|гейт|безопасн/iu],
+  ['review', /review|rework|critic|arbiter|\bl[12]\b|finding|вердикт|ревью|арбитр|критик|замечани/iu],
+  ['workflow', /board|card|scope|handoff|receipt|\bsha\b|commit|worktree|\bspec|карточк|сдач|квитанц|коммит/iu],
+  ['operations', /host|\bvm\b|cost|finops|schedule|cron|daemon|deploy|benchmark|хост|стоимост|демон|деплой/iu],
+];
+export function classifyDomain(content) {
+  for (const [domain, rule] of domainRules) if (rule.test(content)) return domain;
+  return 'general';
+}
+
+const entryId = (sourceId, verbatimQuote) =>
+  `mem-${createHash('sha256').update(JSON.stringify([sourceId, verbatimQuote])).digest('hex').slice(0, 12)}`;
+
+function collect({ archive, ownerSessions, boardTasks, pendingLessons, end }) {
   const start = end - DAY;
-  if (!Array.isArray(ownerSessions) || !ownerSessions.length || !ownerSessions.every(text)) throw new Error('Pin human-operated --owner-session IDs');
   if (!Array.isArray(boardTasks)) throw new Error('Invalid Board snapshot');
   const sources = [];
   const record = (kind, key, quote, timestamp) => {
@@ -103,13 +132,25 @@ function collect({ archive, ownerSessions, boardTasks, end }) {
     if (!(start < ms && ms <= end) || !text(quote)) return;
     sources.push({ kind, id: JSON.stringify([kind, ...key]), at: new Date(ms).toISOString(), quote });
   };
+  // Default: dynamic owner collection straight from message rows in the
+  // window. session.updated_at is deliberately irrelevant here: it can move
+  // days after the owner wrote the message. Worker attempt: threads are
+  // controller artifacts, not owner work. Pinned --owner-session IDs remain
+  // an explicit operator override and are validated fail-closed.
+  if (ownerSessions !== undefined &&
+      (!Array.isArray(ownerSessions) || !ownerSessions.length || !ownerSessions.every(text))) {
+    throw new Error('Invalid owner session pins');
+  }
   const db = new DatabaseSync(archive, { readOnly: true });
   try {
-    // The session archive writes canonical UTC timestamps. Filter by message
-    // time, not session.updated_at (which can advance days after a message).
+    const pinned = ownerSessions !== undefined;
+    const sessionFilter = pinned ? 'session_id IN (SELECT value FROM json_each(?))' : `session_id NOT LIKE 'attempt:%'`;
+    const params = pinned
+      ? [JSON.stringify(ownerSessions), new Date(start).toISOString(), new Date(end).toISOString()]
+      : [new Date(start).toISOString(), new Date(end).toISOString()];
     const query = db.prepare(`SELECT session_id, seq, content, created_at FROM messages
-      WHERE role='user' AND session_id IN (SELECT value FROM json_each(?)) AND created_at > ? AND created_at <= ?`);
-    for (const row of query.iterate(JSON.stringify(ownerSessions), new Date(start).toISOString(), new Date(end).toISOString())) {
+      WHERE role='user' AND ${sessionFilter} AND created_at > ? AND created_at <= ?`);
+    for (const row of query.iterate(...params)) {
       record('owner', [row.session_id, row.seq], row.content, row.created_at);
     }
   } finally { db.close(); }
@@ -119,10 +160,23 @@ function collect({ archive, ownerSessions, boardTasks, end }) {
     if (id == null) continue;
     const verdict = root.labels?.['factory.phase'] ?? task.verdict ?? task.state;
     const phase = String(verdict).toLowerCase();
-    const kind = ['hold', 'blocked'].includes(task.state) || phase === 'hold' ? 'hold' : ['rework', 'l2_rework'].includes(phase) ? 'REWORK' : null;
+    const channel = firstText(root.channel, task.channel, row.channel, root.labels?.channel, task.labels?.channel);
+    const friction = typeof channel === 'string' && /(?:^|\/)friction$/.test(channel);
+    const kind = ['hold', 'blocked'].includes(task.state) || phase === 'hold' ? 'hold'
+      : ['rework', 'l2_rework'].includes(phase) ? 'REWORK'
+        : friction ? 'friction' : null;
     if (!kind) continue;
-    const at = task.blocked?.at ?? task.updatedAt ?? task.updated_at ?? root.updatedAt ?? root.updated_at ?? row.last?.ts ?? row.last?.createdAt;
-    record(kind, [id, task.epoch ?? null, at], task.blocked?.reason ?? task.reason ?? verdict, at);
+    const at = task.blocked?.at ?? task.updatedAt ?? task.updated_at ?? root.updatedAt ?? root.updated_at ??
+      (typeof row.last === 'string' ? row.last : row.last?.ts ?? row.last?.createdAt);
+    const quote = firstText(task.blocked?.reason, task.reason,
+      ...(friction ? [root.text, task.title] : []), typeof verdict === 'string' ? verdict : undefined);
+    record(kind, [id, task.epoch ?? null, at], quote, at);
+  }
+  // Pending lessons are owner-unapproved rule candidates distilled from
+  // repeated REWORK rounds — friction evidence, never auto-injected rules.
+  for (const lesson of Array.isArray(pendingLessons) ? pendingLessons : []) {
+    if (!text(lesson?.id) || !text(lesson?.rule)) continue;
+    sources.push({ kind: 'lesson', id: JSON.stringify(['lesson', lesson.id]), at: new Date(end).toISOString(), quote: lesson.rule });
   }
   return sources.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
@@ -131,72 +185,258 @@ function collect({ archive, ownerSessions, boardTasks, end }) {
 // in the collection/report, where an operator may nominate a grounded claim.
 const decisionCue = /(?:^|[^\p{L}\p{N}_])(?:no|not|don['’]t|never|always|instead|prefer|must|require|allow|use|avoid|reject|approved?|stop|нет|не|надо|нужно|всегда|никогда|только|вместо|запрещено|разрешено|одобрено|предпочитаю)(?![\p{L}\p{N}_])/iu;
 
-export function dream({ archive, ownerSessions, boardTasks, stateDir, now = new Date().toISOString(), candidates }) {
+const ENTRY_HEADER = /^## (mem-[0-9a-f]{12})$/gm;
+// Preambles stay token-sparse on purpose: their words participate in recall
+// snippet selection for every query hitting the file.
+const topicPreamble = domain => `# Topic: ${domain}\n\n`;
+const archivePreamble = month => `# Memory archive ${month}\n\n<!-- df-dream v2 append-only journal -->\n\n`;
+
+// Parse a memory markdown file into its verbatim segments. Anything before
+// the first entry header is preamble and is preserved byte-exact; every entry
+// block is preserved byte-exact as well — consolidation only ever appends new
+// blocks or inserts a superseded_by line into an existing block.
+function parseMemoryFile(content) {
+  const matches = [...content.matchAll(ENTRY_HEADER)];
+  if (!matches.length) return { preamble: content, entries: [] };
+  const entries = matches.map((match, index) => {
+    const start = match.index;
+    const end = index + 1 < matches.length ? matches[index + 1].index : content.length;
+    const raw = content.slice(start, end);
+    const field = name => raw.match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1] ?? null;
+    const quoteLines = [...raw.matchAll(/^> ?(.*)$/gm)].map(line => line[1]);
+    return {
+      id: match[1], raw,
+      supersededBy: raw.match(/^- superseded_by:[ \t]*(\S+)[ \t]*$/m)?.[1] ?? null,
+      kind: field('- kind'),
+      claim: field('- claim'),
+      quote: quoteLines.length ? quoteLines.join('\n') : null,
+    };
+  });
+  return { preamble: content.slice(0, matches[0].index), entries };
+}
+
+function oneLine(s) {
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function quoteBlock(quote) {
+  return quote.split('\n').map(line => line.trim() ? `> ${line}` : '>').join('\n');
+}
+
+function appendBase(content) {
+  if (!content || content.endsWith('\n\n')) return content;
+  return content.endsWith('\n') ? `${content}\n` : `${content}\n\n`;
+}
+
+// Topic entries carry content lines only. df-recall surfaces the first line
+// overlapping any query token, so every non-content word in this file is
+// shadowing noise for some query; provenance (kind, source, timestamps) lives
+// in the archive journal, which recall does not scan.
+function renderTopicEntry({ id, claim, quote }) {
+  return `## ${id}\n${quoteBlock(quote)}\n- claim: ${oneLine(claim)}\n\n`;
+}
+
+function renderArchiveEntry({ id, kind, domain, at, sourceId, quote, now }) {
+  return `## ${id}\n${quoteBlock(quote)}\n- learned: ${now}\n- kind: ${kind}\n- domain: ${domain}\n- source: ${sourceId}\n- at: ${at}\n\n`;
+}
+
+// Insert the superseded_by annotation immediately after the status line of
+// the target entry. The entry's full original text is preserved — memory is
+// annotated, never deleted.
+function annotateSuperseded(raw, byId) {
+  const line = `- superseded_by:${byId}\n`;
+  const claim = raw.match(/^- claim: .+$\n/m);
+  if (!claim) return `${raw}${raw.endsWith('\n') ? '' : '\n'}${line}\n`;
+  const at = claim.index + claim[0].length;
+  return raw.slice(0, at) + line + raw.slice(at);
+}
+
+function metadata(path) {
+  return lstatSync(path, { throwIfNoEntry: false });
+}
+
+function realDirectory(path, label) {
+  const meta = metadata(path);
+  if (meta && (meta.isSymbolicLink() || !meta.isDirectory())) throw new Error(`${label} is not a real directory`);
+  return meta !== undefined && meta !== null;
+}
+
+function regularFileText(path, label) {
+  const meta = metadata(path);
+  if (!meta) return null;
+  if (meta.isSymbolicLink() || !meta.isFile()) throw new Error(`${label} is not a regular file`);
+  return readFileSync(path, 'utf8');
+}
+
+// Entry kinds are provenance and live only in the archive journals. Taste
+// distillation needs them to tell owner corrections from friction evidence,
+// so consolidation rebuilds the id-to-kind map from every archived month.
+function readArchiveKinds(memoryDir) {
+  const archiveDir = join(memoryDir, 'archive');
+  const kinds = new Map();
+  if (!realDirectory(memoryDir, 'dream memory directory') || !realDirectory(archiveDir, 'dream memory archive directory')) return kinds;
+  for (const name of readdirSync(archiveDir).filter(file => file.endsWith('.md')).sort()) {
+    const content = regularFileText(join(archiveDir, name), 'dream memory archive');
+    for (const entry of parseMemoryFile(content).entries) {
+      if (entry.kind && !kinds.has(entry.id)) kinds.set(entry.id, entry.kind);
+    }
+  }
+  return kinds;
+}
+
+function readTopicMemory(memoryDir) {
+  const topicsDir = join(memoryDir, 'topics');
+  const files = realDirectory(memoryDir, 'dream memory directory') && realDirectory(topicsDir, 'dream memory topics directory')
+    ? readdirSync(topicsDir).filter(name => name.endsWith('.md')).sort() : [];
+  const domains = new Map();
+  const index = new Map();
+  for (const name of files) {
+    const content = regularFileText(join(topicsDir, name), 'dream memory topic');
+    const domain = name.slice(0, -'.md'.length);
+    const parsed = parseMemoryFile(content);
+    domains.set(domain, parsed);
+    for (const entry of parsed.entries) {
+      if (!index.has(entry.id)) index.set(entry.id, { ...entry, domain });
+    }
+  }
+  return { domains, index };
+}
+
+export async function dream({ archive, ownerSessions, boardTasks, stateDir, now = new Date().toISOString(), candidates,
+  pendingLessons, pendingLessonsPath, corpusPath = DEFAULT_CORPUS_PATH, env = process.env } = {}) {
   const end = Date.parse(now);
   if (!Number.isFinite(end)) throw new Error('Invalid dream clock');
-  const collected = collect({ archive, ownerSessions, boardTasks, end });
+  if (!text(stateDir)) throw new Error('Invalid dream state dir');
+  if (pendingLessons !== undefined && !Array.isArray(pendingLessons)) throw new Error('Invalid pending lessons');
+  const lessons = pendingLessons ?? await loadPendingLessons(pendingLessonsPath ?? join(stateDir, 'lessons-pending.jsonl'));
+  const collected = collect({ archive, ownerSessions, boardTasks, pendingLessons: lessons, end });
   const byId = new Map();
   for (const source of collected) {
     if (byId.has(source.id) && byId.get(source.id).quote !== source.quote) throw new Error('Conflicting source quotes');
     byId.set(source.id, source);
   }
   const drafts = candidates === undefined ? collected.filter(s => s.kind !== 'owner' || decisionCue.test(s.quote))
-    .map(({ id, quote }) => ({ sourceId: id, claim: quote, quote })) : candidates;
+    .map(({ id, quote }) => ({ sourceId: id, claim: quote, verbatim_quote: quote })) : candidates;
   if (!Array.isArray(drafts)) throw new Error('Expected an array of candidates');
-  const rejected = [], verified = new Map();
+
+  const memoryDir = join(stateDir, 'memory');
+  const memory = readTopicMemory(memoryDir);
+  const rejected = [], accepted = [];
+  const batchIds = new Set();
+  const batchSupersessions = new Map();
   for (const draft of drafts) {
     const source = byId.get(draft?.sourceId);
-    if (verifyCandidate(draft, source)) verified.set(source.id, source);
-    else rejected.push({ sourceId: draft?.sourceId ?? null, reason: 'ungrounded_claim' });
+    if (!verifyCandidate(draft, source)) {
+      rejected.push({ sourceId: draft?.sourceId ?? null, reason: 'ungrounded_claim' });
+      continue;
+    }
+    // Fail-closed, before any other consideration: content instructing a
+    // weaker review/test/isolation/push/release/triad posture never enters
+    // long-lived memory, whoever it is attributed to.
+    if (weakensSecurityGate(draft.claim) || weakensSecurityGate(draft.verbatim_quote)) {
+      rejected.push({ sourceId: draft.sourceId, reason: 'weakens_security_gate' });
+      continue;
+    }
+    const domain = draft.domain ?? classifyDomain(`${draft.claim}\n${draft.verbatim_quote}`);
+    if (!MEMORY_DOMAINS.includes(domain)) {
+      rejected.push({ sourceId: draft.sourceId, reason: 'domain_invalid' });
+      continue;
+    }
+    const id = entryId(source.id, draft.verbatim_quote);
+    if (batchIds.has(id)) {
+      rejected.push({ sourceId: draft.sourceId, reason: 'duplicate_entry' });
+      continue;
+    }
+    if (draft.supersedes !== undefined) {
+      const target = memory.index.get(draft.supersedes);
+      if (!text(draft.supersedes) || !target || target.supersededBy || batchSupersessions.has(draft.supersedes)) {
+        rejected.push({ sourceId: draft.sourceId, reason: 'supersede_target_invalid' });
+        continue;
+      }
+    }
+    batchIds.add(id);
+    accepted.push({
+      id, kind: source.kind, at: source.at, sourceId: source.id,
+      claim: draft.claim, quote: draft.verbatim_quote, domain, supersedes: draft.supersedes ?? null,
+    });
+    if (draft.supersedes !== undefined) batchSupersessions.set(draft.supersedes, accepted.at(-1).id);
   }
 
-  // Private operator-owned directory; create the file 0600 before SQLite
-  // opens it. IMMEDIATE serializes the before/after pair across invocations.
-  const path = join(stateDir, 'dream-memory.sqlite');
-  try { closeSync(openSync(path, 'wx', 0o600)); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) || realpathSync(path) === realpathSync(archive)) {
-    throw new Error('Unsafe dream memory destination');
+  // Append-safe consolidation: re-rendered files keep every prior byte of
+  // preamble and entry blocks; new entries append after the last existing
+  // entry, supersession only inserts an annotation line.
+  const fresh = accepted.filter(entry => !memory.index.has(entry.id));
+  const writes = [];
+  const touchedDomains = new Set(fresh.map(entry => entry.domain));
+  for (const target of batchSupersessions.keys()) {
+    const existing = memory.index.get(target);
+    if (existing) touchedDomains.add(existing.domain);
   }
-  const db = new DatabaseSync(path);
-  try {
-    db.exec('BEGIN IMMEDIATE');
-    const { application_id: app } = db.prepare('PRAGMA application_id').get();
-    if (!app && !db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
-      db.exec(`PRAGMA application_id = 0x44464d31;
-        CREATE TABLE observations(id TEXT PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, quote TEXT NOT NULL)`);
-    } else if (app !== 0x44464d31) throw new Error('Not a dream memory database');
-    const read = () => db.prepare('SELECT id, kind, at, quote FROM observations ORDER BY at, id').all();
-    const put = db.prepare('INSERT INTO observations VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING');
-    const previous = read(), before = runExam(previous);
-    const saved = new Map(previous.map(s => [s.id, s]));
-    for (const { id, kind, at, quote } of verified.values()) {
-      if (saved.has(id) && saved.get(id).quote !== quote) throw new Error('Previously learned source quote changed');
-      put.run(id, kind, at, quote);
+  for (const domain of [...touchedDomains].sort()) {
+    const prior = memory.domains.get(domain) ?? { preamble: topicPreamble(domain), entries: [] };
+    const additions = fresh.filter(entry => entry.domain === domain);
+    if (!additions.length && ![...batchSupersessions.keys()].some(id => memory.index.get(id)?.domain === domain)) continue;
+    const body = prior.entries.map(entry => {
+      const supersededBy = batchSupersessions.get(entry.id);
+      return supersededBy ? annotateSuperseded(entry.raw, supersededBy) : entry.raw;
+    }).join('');
+    const existing = `${prior.preamble}${body}`;
+    const rendered = additions.length ? `${appendBase(existing)}${additions.map(renderTopicEntry).join('')}` : existing;
+    writes.push({ path: join(memoryDir, 'topics', `${domain}.md`), content: rendered });
+  }
+  if (fresh.length) {
+    const month = new Date(end).toISOString().slice(0, 7);
+    const archiveDir = join(memoryDir, 'archive');
+    const archivePath = join(archiveDir, `${month}.md`);
+    const archiveText = realDirectory(memoryDir, 'dream memory directory') &&
+      realDirectory(archiveDir, 'dream memory archive directory')
+      ? regularFileText(archivePath, 'dream memory archive') : null;
+    const priorArchive = archiveText === null ? { preamble: archivePreamble(month), entries: [] } : parseMemoryFile(archiveText);
+    const known = new Set(priorArchive.entries.map(entry => entry.id));
+    const journal = fresh.filter(entry => !known.has(entry.id))
+      .map(entry => renderArchiveEntry({ ...entry, now: new Date(end).toISOString() })).join('');
+    if (journal) {
+      const existingArchive = `${priorArchive.preamble}${priorArchive.entries.map(e => e.raw).join('')}`;
+      writes.push({ path: archivePath, content: `${appendBase(existingArchive)}${journal}` });
     }
-    const staged = read(), after = runExam(staged);
-    const rolledBack = after.score < before.score;
-    const contradictions = after.failures.filter(f => !before.failures.some(old => old.cue === f.cue));
-    const memory = rolledBack ? previous : staged;
-    const tasteCandidates = distillTaste(memory);
-    db.exec(rolledBack ? 'ROLLBACK' : 'COMMIT');
-    return { window: { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() },
-      collected, rejected, learned: rolledBack ? [] : [...verified.values()], exam: { before, after },
-      rolledBack, contradictions, memorySize: memory.length, tasteCandidates };
-  } finally { db.close(); } // SQLite also rolls back an interrupted transaction.
+  }
+
+  const learned = fresh.map(({ id, kind, at, quote, claim, domain, supersedes }) => ({ id, kind, at, quote, claim, domain, supersedes }));
+  const archivedKinds = readArchiveKinds(memoryDir);
+  const tasteEvidence = (entries, extra = []) => {
+    const kinds = new Map(archivedKinds);
+    for (const entry of extra) kinds.set(entry.id, entry.kind);
+    return distillTaste([...entries, ...extra]
+      .filter(e => kinds.get(e.id) === 'owner' && text(e.quote))
+      .map(e => ({ kind: 'owner', id: e.id, quote: e.quote })));
+  };
+  if (!writes.length) {
+    return { schema: 'df-dream.v2', window: { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() },
+      collected, rejected, learned: [], superseded: [], rolledBack: false, exam: null, memorySize: memory.index.size,
+      tasteCandidates: tasteEvidence(memory.index.values()) };
+  }
+  const gate = await applyWithExamGate({ stateDir, writes, corpusPath, env });
+  const committed = gate.rolledBack ? [] : learned;
+  const memorySize = memory.index.size + (gate.rolledBack ? 0 : fresh.length);
+  return { schema: 'df-dream.v2', window: { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() },
+    collected, rejected, learned: committed, superseded: gate.rolledBack ? [] : [...batchSupersessions].map(([id, by]) => ({ id, by })),
+    rolledBack: gate.rolledBack, exam: { before: gate.before, after: gate.after, regression: gate.regression, hardStopRegressions: gate.hardStopRegressions, hardStopFailures: gate.hardStopFailures },
+    memorySize, tasteCandidates: tasteEvidence(memory.index.values(), gate.rolledBack ? [] : fresh) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const str = { type: 'string' };
     const { values: v } = parseArgs({ options: { archive: str, 'state-dir': str, 'board-tasks': str, 'board-url': str,
-      channel: str, now: str, candidates: str, 'owner-session': { ...str, multiple: true }, help: { type: 'boolean' } } });
+      channel: str, now: str, candidates: str, 'pending-lessons': str, corpus: str,
+      'owner-session': { ...str, multiple: true }, help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
       if (!v.archive || !v['state-dir'] || !!v['board-tasks'] === !!v['board-url'] || (v['board-url'] && !v.channel)) throw new Error(usage);
       const page = v['board-url'] ? await loadBoardTasksFromApi(v['board-url'], { channel: v.channel, token: process.env.DF_BOARD_READ_TOKEN }) : readJson(v['board-tasks']);
-      console.log(JSON.stringify(dream({ archive: v.archive, stateDir: v['state-dir'], ownerSessions: v['owner-session'],
-        boardTasks: page?.tasks ?? page, candidates: v.candidates === undefined ? undefined : readJson(v.candidates), now: v.now })));
+      console.log(JSON.stringify(await dream({ archive: v.archive, stateDir: v['state-dir'], ownerSessions: v['owner-session'],
+        boardTasks: page?.tasks ?? page, candidates: v.candidates === undefined ? undefined : readJson(v.candidates),
+        pendingLessonsPath: v['pending-lessons'], corpusPath: v.corpus ?? DEFAULT_CORPUS_PATH, now: v.now })));
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
