@@ -17,7 +17,8 @@ const subject_digest = 'd'.repeat(64);
 const binding = { task_id: '123', candidate_sha: 'a'.repeat(40), base_sha: 'b'.repeat(40),
   subject_digest, executor: roles.executor };
 const panel = { reviewPanel: { mode: 'panel' } };
-const bug = { severity: 'P1', file: 'sum.js', line: 3, expected: '4', actual: '5' };
+const bug = { severity: 'P1', file: 'sum.js', line: 3, expected: '4', actual: '5',
+  red_sha: binding.candidate_sha, green_sha: binding.base_sha }; 
 const soft = { ...bug, severity: 'P2', file: 'doc.md' };
 const vote = (review, status = 'PASS', findings = []) => ({ status, findings,
   verdict: { PASS: 'REVIEW_OK', REWORK: 'REVIEW_BLOCKED', ESCALATE: 'REVIEW_ESCALATE' }[status],
@@ -35,6 +36,7 @@ test('policy: single, panel widths, and dynamic over both exact diff size and bl
   }
   for (const changedLines of [0, 1, 300]) assert.deepEqual(plan({}, { ...small, changedLines }), [NEON_CRITIC]);
   assert.equal(plan({}, { ...small, changedLines: 301 }).length, 2);
+  assert.equal(plan({ mode: 'single' }, { ...small, changedLines: 301 }).length, 2);
   for (const path of ['board_pipeline/controller.mjs', 'board_pipeline/tamper-gate.mjs', 'pkg/security/filter.js',
     'db/001-rls.sql', 'auth/token.ts', 'src/audio/dsp/core.c']) {
     assert.equal(plan({}, { ...small, blastRadius: { ...small.blastRadius, changedPaths: [path] } }).length, 2, path);
@@ -238,7 +240,8 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     assert.equal(model, SOL_ARBITER.model);
     assert.match(argv.at(-1), /panel_p1_conflict/);
     assert.ok(argv.at(-1).includes(candidate_sha));
-    const response = { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest };
+    const response = { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest,
+      acceptor_score: 4, rationale: 'The comparison satisfies the invariant.' };
     return { code: 0, stdout: [JSON.stringify({ type: 'message_end', message: { role: 'assistant',
       model, provider: argv[argv.indexOf('--provider') + 1], thinkingLevel: 'medium', stopReason: 'stop',
       content: [{ type: 'text', text: JSON.stringify(response) }] } }), '{"type":"agent_settled","aborted":false}'].join('\n') };
@@ -255,7 +258,7 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     // init.model attests the pin's CLI form: legacy Neon medium keeps the exact
     // bare id, Opus medium uses the dashed effort form.
     const initModel = isOpus ? 'claude-opus-5-5-medium' : NEON_CRITIC.model;
-    const response = isOpus ? { ...voteJson, verdict: 'REWORK', findings: [bug, { ...soft, severity: 'nit' }] }
+    const response = isOpus ? { ...voteJson, verdict: 'REWORK', findings: [{ ...bug, red_sha: candidate_sha, green_sha: base.base_sha }, { ...soft, severity: 'nit' }] }
       : voteJson;
     return { code: 0, cwd: snapshot, stdout: agyStreamFixture(response,
       { cwd: snapshot, model: initModel, reads: ['diff.patch'] }) };
@@ -268,6 +271,7 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     new Set([`${NEON_CRITIC.provider}/${NEON_CRITIC.model}`, `${OPUS_ARBITER.provider}/${OPUS_ARBITER.model}`]));
   assert.deepEqual(sessions, [SOL_ARBITER.model]);
   assert.equal(receipt.panel.arbitration.decision, 'accept_with_notes');
+  assert.equal(receipt.panel.arbitration.receipt.acceptor_score, 4);
   assert.equal(receipt.status, 'PASS');
   assert.deepEqual(receipt.findings, []);
   assert.deepEqual(receipt.sidecar_findings, [soft]);
@@ -281,8 +285,8 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
   sessions.length = 0;
   const single = await review(bound, { review: NEON_CRITIC, arbiter: SOL_ARBITER, reviewPanel: { mode: 'single' } });
   assert.equal(single.status, 'PASS');
-  assert.equal(single.panel.reviews.length, 1);
-  assert.deepEqual(sessions, []);
+  assert.equal(single.panel.reviews.length, 2, 'single policy must not bypass a high-risk dispute');
+  assert.deepEqual(sessions, [SOL_ARBITER.model]);
 });
 
 test('subscription Pi primaries use only their plan endpoint and credential', async (t) => {

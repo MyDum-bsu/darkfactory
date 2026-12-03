@@ -196,6 +196,36 @@ test('действующая эпоха: приёмка без второго cl
   assert.ok(!(await journalText(journal)).includes(seen.token));
 });
 
+for (const [gate, report] of [
+  ['crap', { functions: [{ crap: 31 }] }],
+  ['mutation', { total: 10, killed: 7 }], ['mutation', { total: 0, killed: 0 }],
+  ['tlc', null], ['tlc', { ok: false }], ['tlc', { ok: true, sha: CAND_B }],
+  ['tlc', { ok: true, mutants: [{ code: 0, invariant: 'SealImpliesCurrentBase' }] }],
+]) test(`mandatory ${gate} rejects ${JSON.stringify(report)} before review`, async t => {
+  const { handle, ported } = await isolated(t);
+  const id = await task(handle);
+  const { port: board, epoch } = await held(ported, id);
+  const { ports, calls } = stubs();
+  const result = await acceptHeld({ attempt: attempt(id, epoch), submission: submission(id, epoch),
+    journal: await tmpJournal(), policy: policy(id, { mandatoryProof: true }), ports: { ...ports, board,
+      proof: async () => ({ sha: CAND, base_sha: BASE, required: [gate], [gate]: report &&
+        { ok: true, sha: CAND, base_sha: BASE, ...report } }) } });
+  assert.equal(calls.review, 0);
+  assert.notEqual(result.outcome, 'verified');
+});
+
+test('fresh integration base conflict returns candidate before L2', async t => {
+  const { handle, ported } = await isolated(t);
+  const id = await task(handle);
+  const { port: board, epoch } = await held(ported, id);
+  const { ports, calls } = stubs();
+  const result = await acceptHeld({ attempt: attempt(id, epoch), submission: submission(id, epoch),
+    journal: await tmpJournal(), policy: policy(id), ports: { ...ports, board, freshBase: async () => ({ sha: CAND_B, ancestor: false }) } });
+  assert.equal(calls.review, 0);
+  assert.equal(result.outcome, 'rework');
+  assert.equal(result.reason, 'fresh_base_conflict');
+});
+
 test('finish=deployed: verified с квитанцией, но карточка не закрыта', async (t) => {
   const { handle, ported, seen } = await isolated(t);
   const id = await task(handle);

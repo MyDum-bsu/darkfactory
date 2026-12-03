@@ -125,6 +125,18 @@ test('control characters are stripped, long text bounded, references validated, 
   assert.throws(() => validateRedTeamAudit(base([finding({ references: 'ops/x' })])), /references/);
 });
 
+test('confirmed closure retains each linked proof and cannot create another remediation draft', () => {
+  const closure = { finding_id: 'RT-001', fix_sha: 'a'.repeat(40), protected_invariant: 'WriterHoldsLock',
+    red_tla_mutant: 'ReleaseLiveWriter', monitoring_rule: 'alert-on-unlocked-writer' };
+  const close = proof => orchestrateRedTeamAudit(base([finding({ closed: true, closure: proof })]));
+  for (const key of Object.keys(closure)) assert.throws(() => close({ ...closure, [key]: undefined }), /closure/);
+  for (const bad of [{ finding_id: 'RT-002' }, { fix_sha: 'HEAD' }, { monitoring_rule: ' ' }]) {
+    assert.throws(() => close({ ...closure, ...bad }), /closure/);
+  }
+  assert.deepEqual(close(closure).findings[0].closure, closure);
+  assert.deepEqual(close(closure).boardTasks, []);
+});
+
 test('duplicate ids are rejected and independent findings preserve input order', () => {
   assert.throws(() => validateRedTeamAudit(base([finding({ id: 'same' }), finding({ id: 'same' })])), /unique/);
   const report = orchestrateRedTeamAudit(base([finding({ id: 'b' }), finding({ id: 'a' })]));

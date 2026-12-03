@@ -1196,9 +1196,11 @@ test('Sol arbiter authenticates model effort and subject without mounting the OA
     refresh: 'host-only-refresh', expires: Date.now() + 3_600_000 };
   await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ openai: hostAuth }));
   const subject_digest = 'a'.repeat(64);
-  const decision = { subject_digest, decision: 'directed_rework', directive: 'Correct sum.' };
+  const decision = { subject_digest, decision: 'directed_rework', directive: 'Correct sum.', acceptor_score: 3, rationale: 'Incorrect sum.' };
   const req = { task_id: '9', epoch: 1, attempt_id: 'abc', subject_digest, arbiter: CRITIC };
-  for (const [body, effort, reason] of [[decision, 'medium'], [decision, 'high', 'arbiter_effort_mismatch'],
+  for (const [body, effort, reason] of [[decision, 'medium'], ...[undefined, 0, 6].map(acceptor_score =>
+        [{ ...decision, acceptor_score }, 'medium', 'arbiter_score_invalid']),
+      [{ ...decision, rationale: '' }, 'medium', 'arbiter_score_invalid'], [decision, 'high', 'arbiter_effort_mismatch'],
       [{ ...decision, subject_digest: 'b'.repeat(64) }, 'medium', 'arbiter_subject_mismatch']]) {
     const runner = isolatedArbiterRunner({ piRoot, sandbox: async opts => {
       const source = opts.mounts.find(m => m.dst === '/pi-cfg').src;
@@ -1214,7 +1216,7 @@ test('Sol arbiter authenticates model effort and subject without mounting the OA
       const reply = msg({ thinkingLevel: effort, content: [{ type: 'text', text: JSON.stringify(body) }] });
       return { code: 0, stdout: `${reply}\n${settled}` };
     } });
-    if (reason) await assert.rejects(runner(req), { reason });
+    if (reason) await assert.rejects(runner(req), reason === 'arbiter_score_invalid' ? { code: reason } : { reason });
     // Решение арбитра несёт usage ходов pi (здесь транскрипт без usage — null).
     else assert.deepEqual(await runner(req), { ...decision, usage: null });
   }

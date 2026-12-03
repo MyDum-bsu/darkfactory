@@ -26,6 +26,17 @@ import { arbiterIntakePrompt, workerIntakePrompt } from './intake-prompt.mjs';
 
 const exec = promisify(execFile);
 
+test('raw pinned task without a repository is rejected at policy load', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pinned-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'policy.json');
+  for (const repoId of [undefined, null, '', ' ']) {
+    await writeFile(file, JSON.stringify({ route: { taskId: '1', repoId } }));
+    await assert.rejects(exec(process.execPath, [join(import.meta.dirname, 'run-isolated.mjs'), '--execute',
+      '--policy', file, '--state', root]), error => /pinned_repo_required/.test(error.stderr));
+  }
+});
+
 test('clean reclaim admits the same pinned enrollment before and after native release', async () => {
   const route = { worktree: '/slot', finish: 'verified', base: 'a'.repeat(40), checkProfile: 'lab' };
   const contract = { repo_id: 'lab', allowed_paths: 'src/', spec_digest: 'a'.repeat(64), policy_digest: 'b'.repeat(64) };

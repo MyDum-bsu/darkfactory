@@ -471,6 +471,11 @@ test('assertTriadIndependent требует три разных семейств
 });
 
 for (const role of ['critic', 'arbiter']) {
+  test(`Fusion in the ${role} seat cannot reuse a cognition executor`, () => {
+    const fusion = { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' };
+    assert.throws(() => assertTriadIndependent({ executor: { provider: 'acp-devin', model: 'swe-2-high' },
+      critic: DEFAULT_CRITIC, arbiter: DEFAULT_ARBITER, [role]: fusion }), /family/);
+  });
   test(`Fusion triad excludes the sidekick and host families from the ${role} seat`, () => {
     const model = 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
     for (const executor of [{ provider: 'acp-devin', model }, `acp-devin/${model}`]) {
