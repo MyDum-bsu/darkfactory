@@ -8,6 +8,7 @@ const METHODS = new Set([
   'answerCallbackQuery',
   'getFile',
   'createForumTopic',
+  'pinChatMessage',
   'setMySettings', 'setMyCommands', 'sendDocument',
 ]);
 

@@ -106,7 +106,7 @@ export function loadConfig(env = process.env) {
   }
   if (!match || ownerId === null) failure();
   const config = { token, botId: match[1], ownerId, groupChatId };
-  for (const key of ['TELEGRAM_ROLES_JSON', 'TELEGRAM_CONTROL_SNAPSHOT', 'TELEGRAM_INBOX_DIR']) {
+  for (const key of ['TELEGRAM_ROLES_JSON', 'TELEGRAM_CONTROL_SNAPSHOT', 'TELEGRAM_INBOX_DIR', 'TELEGRAM_TOPIC_ROUTES_JSON']) {
     const value = optionalAbsolute(source, key);
     if (value !== undefined) config[key] = value;
   }

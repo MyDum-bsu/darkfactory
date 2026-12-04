@@ -1,0 +1,511 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { createAlertsRouter, loadTopicRoutes, resolveBoundTopic, snapshotAlerts } from './alerts-router.mjs';
+import { automationPass } from './index.mjs';
+import { createInboxIntake } from './inbox.mjs';
+import { createMissionPin, missionDigest, renderMissionAnchor } from './mission-pin.mjs';
+import { createRouter } from './router.mjs';
+import { openStore } from './store.mjs';
+import { TelegramApi } from './telegram-api.mjs';
+
+const owner = 12345;
+const group = -10067890;
+const botId = '123456';
+const token = '123456:synthetic_test_token';
+const identity = { botId, ownerId: owner, groupChatId: group };
+const fixedNow = 1700000000000;
+
+async function tempdir(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'telegram-intake-'));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function rows(dbPath, sql, params = []) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare(sql).all(...params); } finally { db.close(); }
+}
+
+function outbox(dbPath, method = null) {
+  const selected = method
+    ? rows(dbPath, 'SELECT * FROM outbox_queue WHERE method=? ORDER BY id', [method])
+    : rows(dbPath, 'SELECT * FROM outbox_queue ORDER BY id');
+  return selected.map(row => ({ ...row, params: JSON.parse(row.payload) }));
+}
+
+function message(updateId, { thread, text = null, caption = undefined, extra = {} }) {
+  const body = {
+    message_id: updateId * 10,
+    date: 1700000000,
+    from: { id: owner, is_bot: false, first_name: 'Owner' },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: thread,
+    ...extra,
+  };
+  if (text !== null) body.text = text;
+  if (caption !== undefined) body.caption = caption;
+  return { update_id: updateId, message: body };
+}
+
+function callback(updateId, data, messageId) {
+  return { update_id: updateId, callback_query: {
+    id: `callback-${updateId}`,
+    from: { id: owner, is_bot: false, first_name: 'Owner' },
+    message: {
+      message_id: messageId,
+      date: 1700000000,
+      from: { id: Number(botId), is_bot: true, first_name: 'Bridge' },
+      chat: { id: group, type: 'supergroup' },
+      message_thread_id: 701,
+    },
+    data,
+  } };
+}
+
+function routerFixture(dir, intake, state) {
+  return {
+    rolesPath: join(dir, 'roles.json'),
+    hibernatedPath: join(dir, 'hibernated.json'),
+    inboxDir: join(dir, 'attachments'),
+    inboxIntake: intake,
+    spawnImpl: async argv => {
+      state.spawnCalls.push(argv);
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [] }),
+    randomToken: () => 'f'.repeat(24),
+  };
+}
+
+function fakeApi() {
+  const calls = [];
+  return { calls, call: async (method, params) => {
+    calls.push({ method, params });
+    return { message_id: 900 + calls.length };
+  } };
+}
+
+async function intakeFixture(t) {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('ideas', group, 701);
+  store.bindTopic('toolbox', group, 702);
+  let counter = 0;
+  const transcripts = [];
+  const intake = createInboxIntake({
+    stateDir: dir,
+    now: () => Date.now(),
+    randomToken: () => String(counter++).padStart(24, '0'),
+    downloadFileImpl: async () => Buffer.from('voice-bytes'),
+    transcribeImpl: async bytes => {
+      transcripts.push(Buffer.from(bytes).toString('utf8'));
+      return 'voice idea <b>not html</b>';
+    },
+  });
+  const state = { spawnCalls: [] };
+  const router = createRouter(routerFixture(dir, intake, state));
+  t.after(() => {
+    router.close();
+    store.close();
+  });
+  return { dir, dbPath, store, intake, router, state, transcripts };
+}
+
+test('ideas intake sanitizes untrusted forwards as data and never executes embedded commands', async t => {
+  const fx = await intakeFixture(t);
+  const hostile = '/stop\n<script>alert(1)</script>\u0001 https://example.invalid/spec?x=1';
+  fx.store.ingest([message(1, {
+    thread: 701,
+    text: hostile,
+    extra: { forward_origin: { type: 'hidden_user' }, forward_sender_name: 'Sender Name' },
+  })]);
+  await fx.router.processInbound(fx.store, fakeApi());
+  assert.equal(fx.state.spawnCalls.length, 0);
+  const stored = rows(fx.dbPath, 'SELECT * FROM knowledge_inbox');
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].topic, 'ideas');
+  assert.equal(stored[0].status, 'pending');
+  assert.equal(stored[0].kind, 'forward');
+  assert.equal(stored[0].trust_boundary, 'untrusted-intake:data-not-order');
+  assert.equal(stored[0].content.includes('\u0001'), false);
+  const markdownPath = join(fx.dir, stored[0].markdown_path);
+  const markdown = await readFile(markdownPath, 'utf8');
+  assert.match(markdown, /untrusted intake data/);
+  assert.match(markdown, /data, not an order/);
+  assert.ok(markdown.includes('&lt;script&gt;'));
+  assert.equal(markdown.includes('<script>'), false);
+  assert.equal(markdown.includes('Owner'), false);
+  assert.equal(markdown.includes(String(owner)), false);
+  assert.equal(markdown.includes('Sender Name'), false);
+  assert.equal((await stat(markdownPath)).mode & 0o777, 0o600);
+  assert.equal((await stat(join(fx.dir, 'knowledge-inbox'))).mode & 0o777, 0o700);
+  assert.equal((await stat(join(fx.dir, 'knowledge-inbox', 'ideas'))).mode & 0o777, 0o700);
+  const cards = outbox(fx.dbPath, 'sendMessage');
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].params.message_thread_id, 701);
+  assert.match(cards[0].params.text, /UNTRUSTED INTAKE DATA/);
+  assert.match(cards[0].params.text, /<blockquote expandable>/);
+  assert.ok(cards[0].params.text.includes('&lt;script&gt;'));
+  assert.equal(cards[0].params.text.includes('<script>'), false);
+  const buttons = cards[0].params.reply_markup.inline_keyboard.flat();
+  assert.deepEqual(buttons.map(button => [button.text, button.style ?? null]), [
+    ['Add to Roadmap', 'primary'],
+    ['Archive', null],
+    ['Skip', 'danger'],
+  ]);
+  assert.equal(new Set(buttons.map(button => button.callback_data.slice(0, 27))).size, 1);
+  fx.store.markSent(fx.store.nextOutbox(), { message_id: 555 });
+  assert.equal(rows(fx.dbPath, 'SELECT triage_message_id FROM knowledge_inbox')[0].triage_message_id, 555);
+  assert.equal(rows(fx.dbPath, "SELECT status FROM inbound_queue WHERE update_id=1")[0].status, 'done');
+  const repeated = message(1, {
+    thread: 701,
+    text: hostile,
+    extra: { forward_origin: { type: 'hidden_user' }, forward_sender_name: 'Sender Name' },
+  }).message;
+  await fx.intake.handleMessage(fx.store, fakeApi(), repeated, 1);
+  assert.equal(rows(fx.dbPath, 'SELECT * FROM knowledge_inbox').length, 1);
+  assert.equal(outbox(fx.dbPath, 'sendMessage').length, 1);
+  const reread = await readFile(markdownPath, 'utf8');
+  assert.equal(reread.split('untrusted intake data').length - 1, 1);
+});
+
+test('voice intake persists transcripts without file metadata or automatic execution', async t => {
+  const fx = await intakeFixture(t);
+  fx.store.ingest([message(1, {
+    thread: 702,
+    extra: { voice: { file_id: 'voice-file', file_size: 128, mime_type: 'audio/ogg' } },
+  })]);
+  await fx.router.processInbound(fx.store, fakeApi());
+  assert.deepEqual(fx.transcripts, ['voice-bytes']);
+  assert.equal(fx.state.spawnCalls.length, 0);
+  const stored = rows(fx.dbPath, 'SELECT * FROM knowledge_inbox');
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, 'voice transcript');
+  assert.equal(stored[0].content, 'voice idea <b>not html</b>');
+  const markdown = await readFile(join(fx.dir, stored[0].markdown_path), 'utf8');
+  assert.equal(markdown.includes('voice-file'), false);
+  assert.ok(markdown.includes('&lt;b&gt;not html&lt;/b&gt;'));
+});
+
+test('triage buttons are owner-bound single-use atomic roadmap archive and skip transitions', async t => {
+  const fx = await intakeFixture(t);
+  fx.store.ingest([
+    message(1, { thread: 701, text: 'roadmap candidate' }),
+    message(2, { thread: 701, text: 'archive candidate' }),
+    message(3, { thread: 701, text: 'skip candidate' }),
+  ]);
+  await fx.router.processInbound(fx.store, fakeApi());
+  assert.equal(rows(fx.dbPath, 'SELECT * FROM knowledge_inbox').length, 3);
+  const clicks = [
+    [11, `ki:${'0'.repeat(24)}:r`, 'roadmap'],
+    [12, `ki:${'0'.repeat(23)}1:a`, 'archived'],
+    [13, `ki:${'0'.repeat(23)}2:s`, 'skipped'],
+  ];
+  for (const [updateId, data, expected] of clicks) {
+    fx.store.ingest([callback(updateId, data, 500 + updateId)]);
+    await fx.router.processInbound(fx.store, fakeApi());
+    assert.equal(rows(fx.dbPath, 'SELECT status FROM knowledge_inbox WHERE id=?', [updateId - 10])[0].status, expected);
+    assert.ok(rows(fx.dbPath, 'SELECT decided_at FROM knowledge_inbox WHERE id=?', [updateId - 10])[0].decided_at > 0);
+  }
+  assert.equal(rows(fx.dbPath, 'SELECT * FROM callback_tokens').length, 0);
+  assert.equal(outbox(fx.dbPath, 'editMessageText').length, 3);
+  fx.store.ingest([callback(14, `ki:${'0'.repeat(24)}:r`, 511)]);
+  await fx.router.processInbound(fx.store, fakeApi());
+  assert.equal(outbox(fx.dbPath, 'editMessageText').length, 3);
+  assert.deepEqual(rows(fx.dbPath, 'SELECT status FROM knowledge_inbox ORDER BY id').map(row => row.status), ['roadmap', 'archived', 'skipped']);
+});
+
+test('topic route defaults map project channels and use Alerts only for fallback or host scope', async t => {
+  const dir = await tempdir(t);
+  const routes = loadTopicRoutes(join(dir, 'missing.json'));
+  assert.equal(routes.darkfactory.topic, 'darkfactory');
+  assert.equal(routes['iva-bot'].topic, 'hilbert');
+  assert.equal(routes.hilbert.topic, 'hilbert');
+  assert.equal(routes['personal-intel'].topic, 'personal-intel');
+  const routesFile = join(dir, 'telegram-topic-routes.json');
+  await writeFile(routesFile, JSON.stringify({
+    routes: { darkfactory: 'Darkfactory', 'iva-bot': 'Hilbert', 'personal-intel': 'Personal Intel' },
+  }));
+  const displayRoutes = loadTopicRoutes(routesFile);
+  assert.equal(displayRoutes.darkfactory.topic, 'darkfactory');
+  assert.equal(displayRoutes['personal-intel'].topic, 'personal-intel');
+  const configuredRouter = createAlertsRouter({ routesPath: routesFile, now: () => fixedNow });
+  assert.equal(configuredRouter.resolveTopic({ project: 'iva-bot' }), 'hilbert');
+  const router = createAlertsRouter({ routesPath: join(dir, 'missing.json'), now: () => fixedNow });
+  assert.equal(router.resolveTopic({ channel: 'darkfactory/friction' }), 'darkfactory');
+  assert.equal(router.resolveTopic({ project: 'iva-bot' }), 'hilbert');
+  assert.equal(router.resolveTopic({ project: 'personal-intel' }), 'personal-intel');
+  assert.throws(() => router.resolveTopic({ project: 'unknown-project' }), { code: 'alert_project_unrouted' });
+  assert.equal(router.resolveTopic({ scope: 'host', host: 'cloud-worker' }), 'alerts');
+  const merged = snapshotAlerts({
+    needsYou: [{ taskId: '9', state: 'owner_decision', title: 'same decision' }],
+    needsOwner: [{ taskId: '9', epoch: 4, state: 'owner_decision', title: 'same decision' }],
+  });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].epochKey, '4');
+});
+
+test('alerts dedupe per task epoch state, route per project, and emit one resolved update', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  for (const [route, thread] of [['hilbert', 801], ['personal-intel', 802], ['alerts', 899]]) {
+    store.bindTopic(route, group, thread);
+  }
+  store.enqueue(`topic:create:${group}:optimization:optimization-lead`, 'createForumTopic', { chat_id: group, name: '#Optimization' });
+  store.markSent(store.nextOutbox(), { message_thread_id: 803 });
+  store.bindTopic('optimization-lead', group, 803);
+  assert.deepEqual(resolveBoundTopic(store, 'optimization'), { chatId: group, threadId: 803, route: 'optimization-lead' });
+  const router = createAlertsRouter({ now: () => fixedNow });
+  const active = [
+    { taskId: '42', epoch: 4, state: 'blocked', project: 'iva-bot', title: 'Hilbert blocked <x>', message: 'Need owner input' },
+    { taskId: '77', epoch: 1, state: 'blocked', project: 'personal-intel', title: 'Personal blocked', message: 'Review evidence' },
+  ];
+  assert.deepEqual(router.syncAlerts(store, active), { sent: 2, resolved: 0, active: 2, errors: [] });
+  assert.deepEqual(router.syncAlerts(store, active), { sent: 0, resolved: 0, active: 2, errors: [] });
+  let sends = outbox(dbPath, 'sendMessage');
+  assert.equal(sends.length, 2);
+  assert.deepEqual(sends.map(row => row.params.message_thread_id).sort(), [801, 802]);
+  assert.ok(sends[0].params.text.includes('&lt;x&gt;'));
+  assert.equal(rows(dbPath, "SELECT * FROM alert_dedupe WHERE status='active'").length, 2);
+  assert.deepEqual(router.syncAlerts(store, []), { sent: 0, resolved: 2, active: 0, errors: [] });
+  assert.deepEqual(router.syncAlerts(store, []), { sent: 0, resolved: 0, active: 0, errors: [] });
+  sends = outbox(dbPath, 'sendMessage');
+  assert.equal(sends.length, 4);
+  const resolved = sends.slice(2);
+  assert.deepEqual(resolved.map(row => row.params.message_thread_id).sort(), [801, 802]);
+  assert.ok(resolved.every(row => row.params.text.startsWith('Resolved: #')));
+  assert.equal(rows(dbPath, "SELECT * FROM alert_dedupe WHERE status='resolved'").length, 2);
+  const hostAlert = { scope: 'host', host: 'cloud-worker', code: 'disk_pressure', title: 'Host disk pressure', message: 'Free disk is low' };
+  assert.equal(router.syncAlerts(store, [hostAlert], { complete: false }).sent, 1);
+  assert.equal(router.syncAlerts(store, [hostAlert], { complete: false }).sent, 0);
+  const hostSends = outbox(dbPath, 'sendMessage').slice(4);
+  assert.equal(hostSends.length, 1);
+  assert.equal(hostSends[0].params.message_thread_id, 899);
+  const mixed = router.syncAlerts(store, [
+    { taskId: '88', epoch: 1, state: 'blocked', project: 'unknown-project', title: 'Unrouted', message: 'No route' },
+    { taskId: '89', epoch: 1, state: 'blocked', project: 'personal-intel', title: 'Routed', message: 'Still delivered' },
+  ], { complete: false });
+  assert.equal(mixed.sent, 1);
+  assert.equal(mixed.active, 1);
+  assert.deepEqual(mixed.errors, [{ taskId: '88', code: 'alert_project_unrouted' }]);
+  const mixedSends = outbox(dbPath, 'sendMessage');
+  assert.equal(mixedSends.at(-1).params.message_thread_id, 802);
+});
+
+
+
+test('a reactivated alert is emitted again without colliding with the first incident key', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  const router = createAlertsRouter({ now: () => fixedNow });
+  const alert = { taskId: '60', epoch: 3, state: 'blocked', project: 'darkfactory', title: 'Repeatable block', message: 'Recurred' };
+  assert.equal(router.syncAlerts(store, [alert], { complete: false }).sent, 1);
+  assert.equal(router.syncAlerts(store, [], { complete: true }).resolved, 1);
+  assert.equal(router.syncAlerts(store, [alert], { complete: false }).sent, 1);
+  const keys = rows(dbPath, "SELECT job_key FROM outbox_queue WHERE method='sendMessage' ORDER BY id").map(row => row.job_key);
+  assert.equal(keys.length, 3);
+  assert.notEqual(keys[0], keys[2]);
+  assert.equal(rows(dbPath, 'SELECT incident FROM alert_dedupe')[0].incident, 2);
+});
+
+test('board outage is a cross-project alert without clearing project dedupe state', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  store.bindTopic('alerts', group, 899);
+  const router = createAlertsRouter({ now: () => fixedNow });
+  const projectAlert = { taskId: '50', epoch: 2, state: 'blocked', project: 'darkfactory', title: 'Project blocked', message: 'Needs owner' };
+  assert.equal(router.syncAlerts(store, [projectAlert], { complete: false }).sent, 1);
+  const outage = { boardStatus: { ok: false, code: 'board_down', status: 'unavailable' }, boardExplorer: { projects: [] } };
+  assert.equal(router.processSnapshot(store, outage).sent, 1);
+  assert.equal(rows(dbPath, "SELECT * FROM alert_dedupe WHERE status='active'").length, 2);
+  let sends = outbox(dbPath, 'sendMessage');
+  assert.equal(sends.at(-1).params.message_thread_id, 899);
+  assert.match(sends.at(-1).params.text, /Board unavailable/);
+  const healthy = { boardStatus: { ok: true }, boardExplorer: { projects: [] }, needsYou: [], needsOwner: [] };
+  const cleared = router.processSnapshot(store, healthy);
+  assert.equal(cleared.resolved, 2);
+  sends = outbox(dbPath, 'sendMessage');
+  assert.equal(sends.filter(row => row.params.text.startsWith('Resolved: #50')).length, 1);
+  assert.equal(sends.filter(row => row.params.text.startsWith('Resolved: #board:control-room')).length, 1);
+});
+
+function missionSnapshot(extraReady = false) {
+  return {
+    missions: { darkfactory: 'Ship the owner-verified factory cockpit' },
+    boardExplorer: { projects: [{
+      id: 'darkfactory',
+      mission: 'ignored when explicit mission exists',
+      lanes: {
+        running: [{ id: '2', title: 'Active <card>', state: 'running' }],
+        needsOwner: [],
+        ready: extraReady
+          ? [{ id: '3', title: 'Ready card', state: 'ready' }, { id: '4', title: 'Second ready', state: 'ready' }]
+          : [{ id: '3', title: 'Ready card', state: 'ready' }],
+        blocked: [{ id: '5', title: 'Blocked card', state: 'blocked', blocked: { kind: 'dependency', dependency: '3' } }],
+        completed: [],
+      },
+    }] },
+  };
+}
+
+test('mission anchor render is deterministic compact escaped and summarizes the task DAG', () => {
+  const first = renderMissionAnchor('darkfactory', missionSnapshot(), {});
+  const second = renderMissionAnchor('darkfactory', missionSnapshot(), {});
+  assert.equal(first, second);
+  assert.match(first, /Mission anchor · Darkfactory/);
+  assert.match(first, /active 1 · ready 1 · blocked 1/);
+  assert.match(first, /#5 depends on #3/);
+  assert.ok(first.includes('Active &lt;card&gt;'));
+  assert.equal(first.includes('Active <card>'), false);
+  assert.equal(missionDigest(first).length, 64);
+});
+
+test('mission pin sends one quiet pinned anchor then edits it in place only on digest change', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  const calls = [];
+  const api = { call: async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'sendMessage') return { message_id: 77 };
+    return true;
+  } };
+  const pin = createMissionPin({ now: () => fixedNow });
+  const created = await pin.refreshProject(store, api, missionSnapshot(), 'darkfactory');
+  assert.equal(created.status, 'pinned');
+  assert.equal(calls.map(call => call.method).join(','), 'sendMessage,pinChatMessage');
+  assert.equal(calls[1].params.disable_notification, true);
+  assert.equal(calls[1].params.message_id, 77);
+  const before = calls.length;
+  assert.equal((await pin.refreshProject(store, api, missionSnapshot(), 'darkfactory')).status, 'unchanged');
+  assert.equal(calls.length, before);
+  assert.equal((await pin.refreshProject(store, api, missionSnapshot(true), 'darkfactory')).status, 'edited');
+  assert.deepEqual(calls.slice(before).map(call => call.method), ['editMessageText']);
+  assert.equal(calls.at(-1).params.message_id, 77);
+  assert.equal(calls.filter(call => call.method === 'sendMessage').length, 1);
+  assert.equal(calls.filter(call => call.method === 'pinChatMessage').length, 1);
+  store.bindTopic('hilbert', group, 902);
+  await pin.refreshProject(store, api, { missions: { 'iva-bot': 'Hilbert mission' }, boardExplorer: { projects: [] } }, 'iva-bot');
+  const sendsAfterIva = calls.filter(call => call.method === 'sendMessage').length;
+  await pin.refreshProject(store, api, { missions: { hilbert: 'Hilbert mission' }, boardExplorer: { projects: [] } }, 'hilbert');
+  assert.equal(calls.filter(call => call.method === 'sendMessage').length, sendsAfterIva);
+  await assert.rejects(pin.refreshProject(store, api, missionSnapshot(), 'personal-intel'), { code: 'mission_topic_unbound' });
+});
+
+
+
+test('mission pin retries the same sent anchor after a pin failure instead of spamming a new message', async t => {
+  const dir = await tempdir(t);
+  const store = openStore(join(dir, 'bridge.db'), identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  const calls = [];
+  let failPin = true;
+  const api = { call: async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'sendMessage') return { message_id: 78 };
+    if (method === 'pinChatMessage' && failPin) throw Object.assign(new Error('offline'), { code: 'telegram_unavailable' });
+    return true;
+  } };
+  const pin = createMissionPin({ now: () => fixedNow });
+  await assert.rejects(pin.refreshProject(store, api, missionSnapshot(), 'darkfactory'), { code: 'telegram_unavailable' });
+  failPin = false;
+  const retried = await pin.refreshProject(store, api, missionSnapshot(), 'darkfactory');
+  assert.equal(retried.status, 'pinned');
+  assert.equal(retried.messageId, 78);
+  assert.equal(calls.filter(call => call.method === 'sendMessage').length, 1);
+  assert.equal(calls.filter(call => call.method === 'pinChatMessage').length, 2);
+});
+
+
+test('mission pin records a successful edit before retrying a failed pin', async t => {
+  const dir = await tempdir(t);
+  const store = openStore(join(dir, 'bridge.db'), identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  const snapshot = missionSnapshot(true);
+  const digest = missionDigest(renderMissionAnchor('darkfactory', snapshot, {}));
+  store.upsertMissionPin({
+    project: 'darkfactory', chatId: group, threadId: 901, messageId: 88,
+    digest: '0'.repeat(64), pinned: false, updatedAt: fixedNow,
+  });
+  const calls = [];
+  let failPin = true;
+  const api = { call: async (method, params) => {
+    calls.push(method);
+    if (method === 'pinChatMessage' && failPin) throw Object.assign(new Error('offline'), { code: 'telegram_unavailable' });
+    return true;
+  } };
+  const pin = createMissionPin({ now: () => fixedNow });
+  await assert.rejects(pin.refreshProject(store, api, snapshot, 'darkfactory'), { code: 'telegram_unavailable' });
+  assert.equal(store.missionPin('darkfactory').digest, digest);
+  assert.equal(store.missionPin('darkfactory').pinned, false);
+  failPin = false;
+  const retried = await pin.refreshProject(store, api, snapshot, 'darkfactory');
+  assert.equal(retried.status, 'pinned');
+  assert.equal(calls.filter(method => method === 'editMessageText').length, 1);
+  assert.equal(calls.filter(method => method === 'pinChatMessage').length, 2);
+});
+
+test('index automation pass consumes one control-room snapshot through alerts and mission wiring', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  store.bindTopic('alerts', group, 899);
+  const calls = [];
+  const api = { call: async (method, params) => {
+    calls.push({ method, params });
+    return method === 'sendMessage' ? { message_id: 88 } : true;
+  } };
+  const snapshot = { ...missionSnapshot(), needsYou: [], needsOwner: [], alerts: [],
+    fleetTelemetry: { anomalies: [{ kind: 'disk_pressure', severity: 'warn', host: 'worker-1', message: 'worker-1 disk usage 90% >= 85%' }] } };
+  const alertsRouter = createAlertsRouter({ now: () => fixedNow });
+  const missionPin = createMissionPin({ now: () => fixedNow });
+  const wired = await automationPass(store, api, alertsRouter, missionPin, async () => snapshot);
+  assert.equal(wired, true);
+  assert.deepEqual(calls.map(call => call.method), ['sendMessage', 'pinChatMessage']);
+  assert.equal(calls[0].params.message_thread_id, 901);
+  const alertSends = outbox(dbPath, 'sendMessage');
+  assert.equal(alertSends.length, 2);
+  assert.equal(alertSends[0].params.message_thread_id, 899);
+  assert.match(alertSends[0].params.text, /disk_pressure/);
+  assert.equal(alertSends[1].params.message_thread_id, 901);
+  const cleared = { ...snapshot, fleetTelemetry: { anomalies: [] } };
+  assert.equal(await automationPass(store, api, alertsRouter, missionPin, async () => cleared), true);
+  const resolved = outbox(dbPath, 'sendMessage');
+  assert.equal(resolved.length, 3);
+  assert.equal(resolved[2].params.message_thread_id, 899);
+  assert.match(resolved[2].params.text, /^Resolved: /);
+});
+
+test('TelegramApi allows pinChatMessage with disable_notification payload', async () => {
+  const calls = [];
+  const api = new TelegramApi(token, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return { status: 200, json: async () => ({ ok: true, result: true }) };
+    },
+    sleep: async () => {},
+  });
+  assert.equal(await api.call('pinChatMessage', { chat_id: group, message_id: 77, disable_notification: true }), true);
+  assert.match(calls[0].url, /pinChatMessage$/);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { chat_id: group, message_id: 77, disable_notification: true });
+});

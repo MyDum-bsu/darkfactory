@@ -361,6 +361,7 @@ export function createRouter(deps) {
   const downloadFileImpl = deps.downloadFileImpl ?? defaultDownloadFile;
   const needsYouSync = deps.needsYouSync ?? null;
   const herdrQuizRelay = deps.herdrQuizRelay ?? null;
+  const inboxIntake = deps.inboxIntake ?? null;
   const loadRolesImpl = deps.loadRolesImpl ?? defaultLoadRoles;
   const now = deps.now ?? Date.now;
   const randomToken = deps.randomToken ?? (() => randomBytes(12).toString('hex'));
@@ -942,6 +943,14 @@ export function createRouter(deps) {
       return;
     }
     const rawText = typeof message.text === 'string' ? message.text : null;
+    const intakeRoute = threadId === undefined ? null : store.topicForThread(chatId, threadId);
+    if (inboxIntake && typeof inboxIntake.isIntakeRoute === 'function' && inboxIntake.isIntakeRoute(intakeRoute)) {
+      const handled = await inboxIntake.handleMessage(store, api, message, updateId);
+      if (handled !== false) {
+        store.setInboundStatus(updateId, 'done');
+        return;
+      }
+    }
     if (herdrQuizRelay && typeof herdrQuizRelay.submitQuizWriteIn === 'function') {
       const handled = await herdrQuizRelay.submitQuizWriteIn(message, () => customReplyAnswer(api, message, signal), signal);
       if (handled) {
@@ -1007,6 +1016,10 @@ export function createRouter(deps) {
     const threadId = threadOf(message);
     try {
       const data = typeof callback.data === 'string' ? callback.data : '';
+      if (inboxIntake && typeof inboxIntake.isCallback === 'function' && inboxIntake.isCallback(data)) {
+        inboxIntake.handleCallback(store, callback);
+        return;
+      }
       if (data.startsWith('cp:')) {
         await deps.cockpit?.callback(callback, updateId);
         return;

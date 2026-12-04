@@ -12,6 +12,9 @@ import { openStore } from './store.mjs';
 import { TelegramApi, registerMenu } from './telegram-api.mjs';
 import { createCockpit } from './cockpit.mjs';
 import { acquireOwnerLock } from './quiet-digest.mjs';
+import { createInboxIntake, createAsrTranscriber } from './inbox.mjs';
+import { createAlertsRouter } from './alerts-router.mjs';
+import { createMissionPin } from './mission-pin.mjs';
 
 export async function pollOnce(store, api, signal) {
   const updates = await api.call('getUpdates', {
@@ -129,6 +132,50 @@ function snapshotImplFor(path) {
   };
 }
 
+function controlSnapshotImpl(config) {
+  if (config.TELEGRAM_CONTROL_SNAPSHOT) return snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT);
+  if (!config.DF_CONTROL_ROOM_URL) return async () => null;
+  return async () => {
+    const response = await fetch(new URL('/api/snapshot', config.DF_CONTROL_ROOM_URL), {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+    if (Number(response?.status) !== 200) return null;
+    const parsed = await response.json().catch(() => null);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  };
+}
+
+export async function automationPass(store, api, alertsRouter, missionPin, snapshotImpl) {
+  const snapshot = await snapshotImpl();
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
+  try {
+    const alerts = alertsRouter.processSnapshot(store, snapshot);
+    for (const failure of alerts.errors ?? []) console.error(`telegram_alert_skipped:${failure.taskId}:${failure.code}`);
+  } catch (error) {
+    console.error(`telegram_alerts_skipped:${error?.code ?? 'unknown'}`);
+  }
+  try {
+    const result = await missionPin.refresh(store, api, snapshot);
+    for (const failure of result.errors) console.error(`telegram_mission_skipped:${failure.project}:${failure.code}`);
+  } catch (error) {
+    console.error(`telegram_mission_skipped:${error?.code ?? 'unknown'}`);
+  }
+  return true;
+}
+
+async function automationLoop(store, api, alertsRouter, missionPin, snapshotImpl, signal) {
+  while (!signal.aborted) {
+    try {
+      await automationPass(store, api, alertsRouter, missionPin, snapshotImpl);
+    } catch (error) {
+      if (!signal.aborted) console.error(`telegram_automation_unavailable:${error?.code ?? 'unknown'}`);
+    }
+    await delay(30000, undefined, { signal }).catch(() => {});
+  }
+}
+
 export function rolesLoader(env) {
   return async path => {
     try {
@@ -216,26 +263,39 @@ async function runBridge(env, config, store, controller) {
     snapshotImpl: config.TELEGRAM_CONTROL_SNAPSHOT ? snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT) : undefined,
     loadRegistry: () => loadRolesImpl(rolesPath),
   });
+  const asrUrl = config.TELEGRAM_ASR_URL ?? 'http://127.0.0.1:44130/v1/audio/transcriptions';
+  const downloadFileImpl = async (telegramApi, fileId) => {
+    const info = await telegramApi.call('getFile', { file_id: fileId });
+    return telegramApi.download(info.file_path);
+  };
+  const inboxIntake = createInboxIntake({
+    stateDir: dirname(env.TELEGRAM_DB_PATH),
+    downloadFileImpl,
+    transcribeImpl: createAsrTranscriber({ asrUrl }),
+  });
   const router = createRouter({
     cockpit, needsYouSync,
     herdrQuizRelay,
+    inboxIntake,
     rolesPath,
     hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
     inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
-    asrUrl: config.TELEGRAM_ASR_URL ?? 'http://127.0.0.1:44130/v1/audio/transcriptions',
-    downloadFileImpl: async (telegramApi, fileId) => {
-      const info = await telegramApi.call('getFile', { file_id: fileId });
-      return telegramApi.download(info.file_path);
-    },
+    asrUrl,
+    downloadFileImpl,
     probeWorker: probeWorkerImpl(config.TELEGRAM_WORKER_PROBE_URL),
     wakeWorker: wakeWorkerImpl(config.TELEGRAM_WORKER_GCE_INSTANCE, config.TELEGRAM_WORKER_GCE_ZONE),
     snapshotImpl: snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT),
     workerSshHost: config.TELEGRAM_WORKER_SSH_HOST ?? null,
     loadRolesImpl,
   });
+  const topicRoutesPath = config.TELEGRAM_TOPIC_ROUTES_JSON ?? join(configHome, 'darkfactory', 'telegram-topic-routes.json');
+  const alertsRouter = createAlertsRouter({ routesPath: topicRoutesPath });
+  const missionPin = createMissionPin({ routesPath: topicRoutesPath });
+  const automationSnapshot = controlSnapshotImpl(config);
   const { signal } = controller;
   const running = [registerMenu(api, config, signal), pollLoop(store, api, router, signal),
-    dispatchLoop(store, api, signal), cockpit.digest.run(signal)];
+    dispatchLoop(store, api, signal), cockpit.digest.run(signal),
+    automationLoop(store, api, alertsRouter, missionPin, automationSnapshot, signal)];
   if (needsYouSync) running.push(needsYouSync.run(signal));
   if (herdrQuizRelay) running.push(herdrQuizRelay.run(signal));
   try {
