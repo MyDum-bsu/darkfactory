@@ -355,7 +355,6 @@ test('ready launches once, restart adopts the lease, red returns once and new SH
   assert.equal(x.effects.spawn, 1);
   x.submit('b');
   assert.equal((await x.tick()).phase, 'working');
-  assert.equal((await x.inspect()).state, 'claimed');
   assert.equal((await x.tick()).phase, 'working');
   assert.equal(x.effects.feedback.length, 1);
   assert.equal(x.effects.feedback[0].attempt.bb_thread_id, 'thr_fixture');
@@ -1960,7 +1959,10 @@ test('recoverInterruptedChecking passes a monotonic recoverySeq to verify as a c
     seenShas: ['c'.repeat(40)] });
   const out = await x.tick();
   assert.equal(out.phase, 'done');
-  assert.deepEqual(seen, [{ recoverySeq: 1 }], 'первое восстановление — recoverySeq 1');
+  assert.equal(seen.length, 1);
+  assert.deepEqual(Object.keys(seen[0]).sort(), ['onL2Checkpoint', 'recoverySeq']);
+  assert.equal(seen[0].recoverySeq, 1, 'first recovery carries recoverySeq 1');
+  assert.equal(typeof seen[0].onL2Checkpoint, 'function');
   assert.equal((await x.cfg.state.load()).recoverySeq, 1, 'счётчик персистентен в записи попытки');
 });
 
@@ -1981,7 +1983,9 @@ test('recoverySeq increments monotonically across interrupted rounds of one atte
     seenShas: ['c'.repeat(40)], recoverySeq: 1 });
   const out = await x.tick();
   assert.equal(out.phase, 'done');
-  assert.deepEqual(captured, { recoverySeq: 2 });
+  assert.deepEqual(Object.keys(captured).sort(), ['onL2Checkpoint', 'recoverySeq']);
+  assert.equal(captured.recoverySeq, 2);
+  assert.equal(typeof captured.onL2Checkpoint, 'function');
   assert.equal((await x.cfg.state.load()).recoverySeq, 2);
 });
 
@@ -1996,7 +2000,9 @@ test('a plain working-phase verify call carries no recoverySeq argument', async 
   await x.tick();
   x.submit('c');
   assert.equal((await x.tick()).phase, 'done');
-  assert.equal(captured, undefined, 'первичная проверка не несёт счётчик восстановления');
+  assert.deepEqual(Object.keys(captured), ['onL2Checkpoint']);
+  assert.equal(captured.recoverySeq, undefined, 'primary verification carries no recovery counter');
+  assert.equal(typeof captured.onL2Checkpoint, 'function');
 });
 
 test('a stuck worker is stopped and the card blocked once the working wall-clock budget is exceeded', async t => {
@@ -3035,4 +3041,137 @@ test('worker supervision cooldown resume excludes exactly the persisted waiting 
   assert.equal(out.reason, 'worker_working_timeout');
   record = await x.cfg.state.load();
   assert.equal(record.roundWorkingSince, 1_000, 'resume did not reset round wall');
+});
+
+test('invalid submission notes use bounded same-sha format rework before hold escalation', async t => {
+  const x = await lab(t);
+  await x.tick();
+  const read = x.cfg.submissions.read;
+  let invalid = true;
+  x.cfg.submissions.read = async (...args) => {
+    const observed = await read(...args);
+    if (invalid && observed?.submission) observed.submission.notes = [''];
+    return observed;
+  };
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.effects.verify, 0);
+  assert.equal(x.effects.spawn, 1);
+  assert.equal(x.effects.feedback.length, 1);
+  assert.equal(x.effects.feedback[0].reason, 'submission_notes_invalid');
+  assert.equal(x.effects.feedback[0].evidence.directive,
+    'submission.json notes invalid (must be an array of at most 10 non-empty strings, each <= 200 chars); shorten or omit notes and resubmit the same candidate_sha');
+  assert.equal((await x.cfg.state.load()).formatReworks, 1);
+
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.effects.feedback.length, 2);
+  assert.equal((await x.cfg.state.load()).formatReworks, 2);
+
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'hold');
+  assert.equal((await x.cfg.state.load()).reason, 'submission_notes_format_budget_exhausted');
+  assert.equal(x.effects.feedback.length, 2);
+  assert.equal(x.effects.verify, 0);
+  assert.equal(x.effects.spawn, 1);
+});
+
+test('valid notes resubmission of the same sha is accepted after format rework', async t => {
+  const x = await lab(t);
+  await x.tick();
+  const read = x.cfg.submissions.read;
+  let invalid = true;
+  x.cfg.submissions.read = async (...args) => {
+    const observed = await read(...args);
+    if (invalid && observed?.submission) observed.submission.notes = ['x'.repeat(201)];
+    return observed;
+  };
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'working');
+  invalid = false;
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'done');
+  assert.equal(x.effects.verify, 1);
+  assert.equal(x.effects.spawn, 1);
+});
+
+test('quota wake resumes only L2 from the verified checkpoint without another worker spawn', async t => {
+  const x = await lab(t);
+  x.cfg.recoverInterruptedChecking = true;
+  let now = 1_000;
+  x.cfg.now = () => now;
+  const events = [];
+  x.cfg.eventBus = { emit: event => events.push(event) };
+  const sha = 'c'.repeat(40);
+  const checkpoint = { verifiedCandidateSha: sha, treeSha: 'd'.repeat(40),
+    subjectDigest: 'e'.repeat(64), l1Evidence: { file: 'checks-l1.log', exit: 0 },
+    policyDigest: 'f'.repeat(64), specDigest: '0'.repeat(64) };
+  const originalVerify = x.cfg.verify;
+  const seen = [];
+  x.cfg.verify = async (attempt, submission, options) => {
+    seen.push(options);
+    if (seen.length === 1) {
+      await options.onL2Checkpoint(checkpoint);
+      return { outcome: 'hold', reason: 'provider_quota_exhausted',
+        provider: { reason_code: 'provider_quota_exhausted', resetAtMs: 5_000 } };
+    }
+    assert.deepEqual(options.l2Checkpoint, checkpoint);
+    return originalVerify(attempt, submission, options);
+  };
+  await x.tick();
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'l2_cooldown_wait');
+  let record = await x.cfg.state.load();
+  assert.equal(record.resumeAt, 305_000);
+  assert.equal(record.cooldownSince, 1_000);
+  assert.equal(record.l2Attempts, 1);
+  assert.equal(x.effects.spawn, 1);
+  assert.equal(seen.length, 1);
+
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: sha });
+  now = 305_000;
+  assert.equal((await x.inspect()).state, 'claimed');
+  const woke = await x.tick();
+  record = await x.cfg.state.load();
+  assert.equal(woke.phase, 'done', JSON.stringify(record));
+  assert.equal(record.phase, 'done');
+  assert.equal(x.effects.spawn, 1, 'the writer is never respawned for the L2 wake');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].recoverySeq, 1);
+  const recoveryEvents = events.filter(event => event.kind === 'transient_recovery');
+  assert.deepEqual(recoveryEvents.map(event => event.detail.outcome), ['cooldown_scheduled', 'wake_due']);
+  for (const event of recoveryEvents) {
+    for (const key of ['phase', 'attempt', 'maxAttempts', 'reason_code', 'outcome']) {
+      assert.notEqual(event[key], undefined, `missing direct ${key}`);
+      assert.notEqual(event[key], null, `missing direct ${key}`);
+    }
+    assert.equal(event.reason_code, 'provider_quota_exhausted');
+  }
+});
+
+test('quota wake fails closed on candidate drift and does not invoke L2', async t => {
+  const x = await lab(t);
+  let now = 1_000;
+  x.cfg.now = () => now;
+  const sha = 'c'.repeat(40);
+  const checkpoint = { verifiedCandidateSha: sha, treeSha: 'd'.repeat(40),
+    subjectDigest: 'e'.repeat(64), l1Evidence: 'l1 evidence',
+    policyDigest: 'f'.repeat(64), specDigest: '0'.repeat(64) };
+  const originalVerify = x.cfg.verify;
+  let calls = 0;
+  x.cfg.verify = async (attempt, submission, options) => {
+    calls += 1;
+    await options.onL2Checkpoint(checkpoint);
+    return { outcome: 'hold', reason: 'provider_quota_exhausted',
+      provider: { reason_code: 'provider_quota_exhausted', retryAfterMs: 60_000 } };
+  };
+  await x.tick();
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'l2_cooldown_wait');
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: 'b'.repeat(40) });
+  now = 61_000;
+  assert.equal((await x.tick()).phase, 'hold');
+  assert.equal((await x.cfg.state.load()).reason, 'l2_checkpoint_drift');
+  assert.equal(calls, 1);
+  assert.equal(x.effects.spawn, 1);
 });

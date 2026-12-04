@@ -349,3 +349,21 @@ test('hostAgyTransport remains fail-closed when the snapshot cwd metadata mutate
       return { code: 0, cwd };
     } }), { reason: 'agy_cwd_mutated' });
 });
+
+test('provider error events classify typed bounded failures without raw upstream text', () => {
+  const cwd = process.cwd();
+  for (const [text, reason, status, retryAfterMs] of [
+    ['HTTP 401 unauthorized', 'provider_auth_or_billing', 401, undefined],
+    ['HTTP 429 quota retry_after=30', 'provider_quota_exhausted', 429, 30_000],
+    ['HTTP 503 overloaded', 'provider_transient', 503, undefined],
+  ]) {
+    const failure = { event: 'step_update', step_update: { conversation_id, step_index: 1,
+      state: 'DONE', step_type: 'error_message', text_delta: text } };
+    const events = [initEvent(cwd), userEvent, failure];
+    const error = streamRejection(streamText(events), cwd);
+    assert.equal(error.reason, reason);
+    assert.equal(error.status, status);
+    assert.equal(error.retryAfterMs, retryAfterMs);
+    assert.equal(error.message.includes('HTTP'), false);
+  }
+});

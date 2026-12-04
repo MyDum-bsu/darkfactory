@@ -430,7 +430,7 @@ export async function advanceQuotaAware(options, quotaStatePath) {
       if (!triad) throw new Error('worker_fallback_pin_missing');
       record.triad = triad;
     }
-    if (refused && record.phase === 'cooldown_wait' && record.reason === 'quota_exhausted' && record.workerStoppedEvidence === true) {
+    if (refused && record.phase === 'cooldown_wait' && isQuotaReason(record.reason) && record.workerStoppedEvidence === true) {
       await recordQuotaCooldown(quotaStatePath, refused.executor, { now: record.cooldownSince,
         cooldownUntilMs: record.resumeAt, reason: refused.reason });
       if (indexOf(refused.executor) < triads.length - 1) {
@@ -1312,7 +1312,13 @@ async function execute() {
           await daemonOpen?.();
         } });
       const result = await acceptHeld({ attempt: acceptanceAttempt, submission, policy, journal: root, warningNotes, scopeReceipt,
-        recoverySeq: controllerOptions?.recoverySeq ?? 0, ports: {
+        recoverySeq: controllerOptions?.recoverySeq ?? 0,
+        ...(controllerOptions?.l2Checkpoint === undefined ? {} : { l2Checkpoint: controllerOptions.l2Checkpoint }),
+        ports: {
+        persistL2Checkpoint: async checkpoint => {
+          if (typeof controllerOptions?.onL2Checkpoint !== 'function') throw new Error('l2_checkpoint_state_port_missing');
+          await controllerOptions.onL2Checkpoint(checkpoint);
+        },
         freshBase, proof: (binding, trusted) => mandatoryProof(binding, trusted, {
           plan: { ...proofPlan, invariant: writerPlan }, journal: root,
           git: (...args) => rawGit('--no-replace-objects', ...args), beforeEffect }),
@@ -1419,6 +1425,12 @@ async function execute() {
                 beforeRetry: async () => { signalGuard(); return retryGuard(); },
                 verifySubject: b => assertRetrySubjectUnchanged({ ...b, worktree: tree,
                   branch: profile.branch }),
+                signal: attemptSignals.signal,
+                emitRecovery: detail => eventBus?.emit({ kind: 'transient_recovery',
+                  task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch,
+                  phase: detail.phase ?? 'checking', attempt: detail.attempt ?? null,
+                  maxAttempts: detail.maxAttempts ?? null, reason_code: detail.reason_code ?? null,
+                  outcome: detail.outcome ?? null, detail }),
                 log: note => console.log(JSON.stringify(note)),
               });
               // Просроченный/отменённый результат не принимается: таймер фазы

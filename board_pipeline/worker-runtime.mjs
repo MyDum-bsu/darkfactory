@@ -327,28 +327,44 @@ function trustedSessionId(terminal, input, maxCompactions) {
 
 function providerFailureEvidence(terminal, tail) {
   const status = terminal?.status;
-  const typed = [terminal?.code, terminal?.reason, status?.code, status?.reason]
-    .find(value => ['quota_exhausted', 'rate_limited', 'upstream_empty_response'].includes(value));
+  const statusObject = status !== null && typeof status === 'object' ? status : {};
+  const typed = [terminal?.code, terminal?.reason, statusObject.code, statusObject.reason]
+    .find(value => ['provider_auth_or_billing', 'provider_quota_exhausted', 'provider_transient',
+      'quota_exhausted', 'rate_limited', 'upstream_empty_response'].includes(value));
+  const typedReason = typed === 'quota_exhausted' || typed === 'rate_limited' || typed === 'provider_quota_exhausted'
+    ? 'provider_quota_exhausted'
+    : typed === 'provider_auth_or_billing'
+      ? 'provider_auth_or_billing'
+      : typed === 'provider_transient' || typed === 'upstream_empty_response'
+        ? 'provider_transient'
+        : null;
   const messages = [terminal?.provider_error, terminal?.error?.message,
-    typeof status === 'string' ? status : status?.message ?? status?.msg];
-  let reason = typed ?? messages.find(value => [
-    'quota_exhausted', 'rate_limited', 'upstream_empty_response',
-    'Model returned no response', 'HTTP 429',
-  ].includes(value));
-  if (reason === undefined && typeof tail === 'string') {
+    typeof status === 'string' ? status : statusObject.message ?? statusObject.msg]
+    .filter(value => typeof value === 'string' && value !== '');
+  let evidenceText = messages.join('\n');
+  if (evidenceText === '' && typeof tail === 'string') {
     // Terminal-only provider failure fallback: a whole final diagnostic line,
     // never prose or a prompt merely quoting that diagnostic.
     const lines = tail.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    if (['Model returned no response', 'HTTP 429'].includes(lines.at(-1))) reason = lines.at(-1);
+    if (['Model returned no response', 'HTTP 429'].includes(lines.at(-1))) evidenceText = lines.at(-1);
   }
-  const http = terminal?.http_status ?? terminal?.status_code ?? status?.status ?? status?.http_status;
-  const until = terminal?.until ?? terminal?.reset_at ?? status?.until ?? status?.reset_at;
-  const retryAfterMs = terminal?.retryAfterMs ?? status?.retryAfterMs;
+  const http = terminal?.http_status ?? terminal?.status_code ?? statusObject.status ?? statusObject.http_status;
+  const retryAfterMs = terminal?.retryAfterMs ?? statusObject.retryAfterMs;
+  const resetAtMs = terminal?.resetAtMs ?? terminal?.reset_at_ms ?? statusObject.resetAtMs ?? statusObject.reset_at_ms ??
+    terminal?.until ?? terminal?.reset_at ?? statusObject.until ?? statusObject.reset_at;
+  const classification = agyStream.classifyProviderFailure({
+    stderr: evidenceText,
+    ...(http === undefined ? {} : { http_status: http }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    ...(resetAtMs === undefined ? {} : { resetAtMs }),
+  }, { defaultProvider: typedReason !== null });
+  const reason = typedReason ?? classification?.reason;
+  if (!reason) return {};
   return {
-    ...(reason === undefined ? {} : { reason }),
-    ...(http === 429 ? { status: 429 } : {}),
-    ...(typeof until === 'string' ? { until } : {}),
-    ...(Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0 ? { retryAfterMs } : {}),
+    reason,
+    ...(classification?.status === undefined ? {} : { status: classification.status }),
+    ...(classification?.retryAfterMs === undefined ? {} : { retryAfterMs: classification.retryAfterMs }),
+    ...(classification?.resetAtMs === undefined ? {} : { resetAtMs: classification.resetAtMs }),
   };
 }
 
@@ -394,7 +410,7 @@ function validateRuntimeId(runtimeId) {
   return text(runtimeId, 'runtime_id_invalid');
 }
 
-export const isQuotaReason = reason => reason === 'quota_exhausted' || reason === 'rate_limited';
+export const isQuotaReason = reason => ['quota_exhausted', 'rate_limited', 'provider_quota_exhausted'].includes(reason);
 const quotaKey = /^[a-z0-9][a-z0-9._:-]*\/[a-z0-9][a-z0-9._:/-]{0,191}$/i;
 const quotaMaxBytes = 64 * 1024;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);

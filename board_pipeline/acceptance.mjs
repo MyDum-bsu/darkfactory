@@ -633,9 +633,38 @@ function compactEvidence(evidence, run) {
   throw new Error('Compact Board receipt cannot fit the 1000 character limit');
 }
 
+
+const L2_CHECKPOINT_KEYS = ['verifiedCandidateSha', 'treeSha', 'subjectDigest', 'l1Evidence', 'policyDigest', 'specDigest'];
+
+function validCheckpointDigest(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+function validL1EvidenceEntry(entry) {
+  return entry !== null && typeof entry === 'object' && !Array.isArray(entry) &&
+    typeof entry.file === 'string' && entry.file !== '' && entry.exit === 0 &&
+    (entry.sha256 === undefined || validCheckpointDigest(entry.sha256));
+}
+
+function validL1Evidence(value) {
+  if (Array.isArray(value)) return value.length > 0 && value.every(validL1EvidenceEntry);
+  return validL1EvidenceEntry(value);
+}
+
+function l2CheckpointProblem(checkpoint) {
+  if (checkpoint === null || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) return 'l2_checkpoint_invalid';
+  if (Object.keys(checkpoint).sort().join(',') !== [...L2_CHECKPOINT_KEYS].sort().join(',')) return 'l2_checkpoint_invalid';
+  if (!SHA_RE.test(checkpoint.verifiedCandidateSha ?? '') || !SHA_RE.test(checkpoint.treeSha ?? '') ||
+      !validCheckpointDigest(checkpoint.subjectDigest) || !validCheckpointDigest(checkpoint.policyDigest) ||
+      !validCheckpointDigest(checkpoint.specDigest)) return 'l2_checkpoint_invalid';
+  if (!validL1Evidence(checkpoint.l1Evidence)) return 'l2_checkpoint_invalid';
+  return null;
+}
+
 // Один общий механизм Git-снимка, проверок и ревью для ручного v1 и для приёмки по аренде.
 // Возвращает verified | rework (исправимый дефект) | hold (среда/неизвестный эффект).
-async function runVerification({ binding, profile, ports, intent, step, beforeReview, onInspect, onSnapshot, subjectDigest, journal, basePinned = true, scopeReceipt }) {
+async function runVerification({ binding, profile, ports, intent, step, beforeReview, onInspect, onSnapshot, subjectDigest, journal, basePinned = true, scopeReceipt,
+  l2Checkpoint, checkpointContract }) {
   await intent('inspect');
   let ins;
   try {
@@ -655,6 +684,19 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     if (snapshotVerdict) return snapshotVerdict;
   }
 
+  const hydratingL2 = l2Checkpoint !== undefined && l2Checkpoint !== null;
+  if (hydratingL2) {
+    const invalid = l2CheckpointProblem(l2Checkpoint);
+    if (invalid) return { status: 'hold', reason: invalid };
+    const digestNow = typeof subjectDigest === 'function' ? subjectDigest() : null;
+    if (l2Checkpoint.verifiedCandidateSha !== binding.candidate_sha ||
+        l2Checkpoint.treeSha !== ins.tree || l2Checkpoint.subjectDigest !== digestNow ||
+        l2Checkpoint.policyDigest !== checkpointContract?.policyDigest ||
+        l2Checkpoint.specDigest !== checkpointContract?.specDigest) {
+      return { status: 'hold', reason: 'l2_checkpoint_drift' };
+    }
+  }
+
   let fieldPolicy, baseProfileDigest;
   try {
     ({ fieldPolicy, baseProfileDigest } = basePinned
@@ -663,9 +705,12 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     return { status: 'hold', reason: error.message };
   }
 
+  let loc;
+  if (hydratingL2) {
+    loc = { ok: true, sha: binding.candidate_sha, evidence: l2Checkpoint.l1Evidence };
+  } else {
   // Команды берутся из профиля, не из сдачи.
   await intent('local');
-  let loc;
   try {
     loc = await ports.local(binding, profile);
     await step('local', true, loc);
@@ -715,6 +760,8 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
       return { status: 'hold', reason: `mandatory_proof_error:${messageOf(error)}` };
     }
   }
+  }
+
   const checkFreshBase = async () => {
     if (!ports.freshBase) return null;
     try {
@@ -733,7 +780,9 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   // подключённого порта — операционный стоп, а не молчаливый пропуск.
   // Красный гейт — исправимый дефект воркера, аренда остаётся живой.
   let tamper = null;
-  if (fieldPolicy.fastTrack || profile.tamper !== false) {
+  if (hydratingL2) {
+    tamper = { ok: true, sha: binding.candidate_sha, checkpoint: true };
+  } else if (fieldPolicy.fastTrack || profile.tamper !== false) {
     if (typeof ports.tamper !== 'function') {
       return { status: 'hold', reason: 'tamper_port_missing' };
     }
@@ -766,7 +815,8 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     ? binding.has_ui === true
     : profile.has_ui === true;
   let visual = { status: 'not_applicable' };
-  if (hasUi) {
+  if (hydratingL2 && hasUi) return { status: 'hold', reason: 'l2_checkpoint_visual_unsupported' };
+  if (!hydratingL2 && hasUi) {
     if (typeof ports.visual !== 'function') {
       return { status: 'hold', reason: 'visual_port_missing' };
     }
@@ -822,7 +872,25 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
 
   const stale = await checkFreshBase();
   if (stale) return stale;
-  if (!profile.disputed && fieldPolicy.fastTrack && !scopeReceipt && !loc.proof?.plan?.high && !binding.prior_findings?.length) {
+
+  if (!hydratingL2 && !hasUi && typeof ports.persistL2Checkpoint === 'function') {
+    const digestNow = typeof subjectDigest === 'function' ? subjectDigest() : null;
+    const checkpoint = {
+      verifiedCandidateSha: binding.candidate_sha,
+      treeSha: ins.tree,
+      subjectDigest: digestNow,
+      l1Evidence: loc.evidence,
+      policyDigest: checkpointContract?.policyDigest,
+      specDigest: checkpointContract?.specDigest,
+    };
+    if (l2CheckpointProblem(checkpoint) !== null) return { status: 'hold', reason: 'l2_checkpoint_unavailable' };
+    try {
+      await ports.persistL2Checkpoint(checkpoint);
+    } catch (error) {
+      return { status: 'hold', reason: `l2_checkpoint_persist_failed:${messageOf(error)}` };
+    }
+  }
+  if (!hydratingL2 && !profile.disputed && fieldPolicy.fastTrack && !scopeReceipt && !loc.proof?.plan?.high && !binding.prior_findings?.length) {
     const actual = { provider: 'policy', model: 'greenfield-fast-track', reasoningLevel: null };
     const review = { verdict: REVIEW_OK, status: 'PASS', summary: 'greenfield-fast-track', findings: [],
       checked_invariants: ['greenfield_fast_track', 'secrets_only_tamper'], checkpoint: baseProfileDigest ?? '00000000',
@@ -840,7 +908,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   const reReviewRequired = (binding.review_round ?? 1) > 1 ||
     (Array.isArray(binding.prior_findings) && binding.prior_findings.length > 0);
   let autoApprove = null;
-  if (!profile.disputed && !loc.proof?.plan?.high && !scopeReceipt && typeof binding.category === 'string' && binding.category && !reReviewRequired) {
+  if (!hydratingL2 && !profile.disputed && !loc.proof?.plan?.high && !scopeReceipt && typeof binding.category === 'string' && binding.category && !reReviewRequired) {
     // Правила auto-approve — операторские, не кандидатские: политика читается
     // из байтов закреплённого base_sha. Кандидат может менять
     // .darkfactory/approval-policy.yaml в своём дереве — это не влияет на
@@ -944,6 +1012,15 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     await step('review', true, rev);
   } catch (e) {
     await step('review', false, messageOf(e));
+    if (['provider_transient', 'provider_quota_exhausted', 'provider_auth_or_billing'].includes(e?.reason)) {
+      return { status: 'hold', reason: e.reason,
+        provider: {
+          reason_code: e.reason,
+          ...(Number.isSafeInteger(e.retryAfterMs) && e.retryAfterMs > 0 ? { retryAfterMs: e.retryAfterMs } : {}),
+          ...(Number.isSafeInteger(e.resetAtMs) && e.resetAtMs > 0 ? { resetAtMs: e.resetAtMs } : {}),
+          ...(Number.isSafeInteger(e.providerStatus) ? { providerStatus: e.providerStatus } : {}),
+        } };
+    }
     return { status: 'hold', reason: `review_error:${messageOf(e)}` };
   }
   const actual = rev?.actual ?? {};
@@ -1226,7 +1303,8 @@ export async function accept({ handoff, policy, journal, ports }) {
 // recoverySeq — монотонный счётчик восстановления из доверенного состояния
 // контроллера (Spot preemption, F-02): 0 — первичный запуск, > 0 — повтор
 // прерванной проверки того же кандидата под свежим ключом журнала.
-export async function acceptHeld({ attempt, submission, policy, journal, ports, recoverySeq = 0, warningNotes = [], scopeReceipt }) {
+export async function acceptHeld({ attempt, submission, policy, journal, ports, recoverySeq = 0, warningNotes = [], scopeReceipt,
+  l2Checkpoint }) {
   const journalStat = await stat(journal).catch(() => null);
   if (!journalStat || !journalStat.isDirectory()) {
     throw new Denied('journal_not_directory');
@@ -1549,7 +1627,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
   };
 
   // Видимый операционный стоп: карточка уходит в blocked с причиной.
-  const hold = async (reason) => {
+  const hold = async (reason, extra = {}) => {
     await intent('block');
     try {
       await ports.board.block(attempt.task_id, attempt.epoch, reason);
@@ -1558,7 +1636,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
       await step('block', false, messageOf(e));
       return settle('uncertain', { reason: `block_failed:${reason}`, receipt: { reason } });
     }
-    return settle('hold', { reason, receipt: { reason } });
+    return settle('hold', { reason, ...extra, receipt: { reason } });
   };
 
   // Манифест достраивается на первом снимке: tree_sha из инспекции (или закреплённый),
@@ -1737,7 +1815,9 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     },
     onSnapshot: finalizeSubject,
     subjectDigest: () => digest,
-    scopeReceipt, journal });
+    scopeReceipt, journal,
+    ...(l2Checkpoint === undefined ? {} : { l2Checkpoint }),
+    checkpointContract: { policyDigest: attempt.policy_digest, specDigest: attempt.spec_digest } });
   if (verdict.status === 'lost') return settle('denied', { reason: verdict.reason });
   if (verdict.status === 'verified') await project('L2_PASS');
   if (verdict.status === 'rework' && verdict.review?.verdict === REVIEW_BLOCKED) await project('L2_REWORK');
@@ -1888,7 +1968,12 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     return record;
   }
   if (verdict.status === 'hold') {
-    return hold(verdict.reason);
+    if (verdict.reason === 'provider_quota_exhausted') {
+      return settle('hold', { reason: verdict.reason,
+        ...(verdict.provider ? { provider: verdict.provider } : {}),
+        receipt: { settle: 'deferred', reason: verdict.reason } });
+    }
+    return hold(verdict.reason, verdict.provider ? { provider: verdict.provider } : {});
   }
 
   const { loc, review: rev, actual, tamper, visual } = verdict;

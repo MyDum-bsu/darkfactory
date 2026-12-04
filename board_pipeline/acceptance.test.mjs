@@ -415,13 +415,13 @@ async function fieldFixture({ base = {}, candidate = {} } = {}) {
   };
   git('init', '-q');
   const base_sha = await commit(base), candidate_sha = await commit(candidate);
-  return async ({ attempt = {}, overrides = {}, profile = {} } = {}) => {
+  return async ({ attempt = {}, overrides = {}, profile = {}, acceptOptions = {} } = {}) => {
     const journal = await tmpJournal();
     const policy = heldPolicy();
     Object.assign(policy.profiles.pilot, { base: base_sha, worktree }, profile);
     const { ports, calls } = heldPorts(overrides);
     const result = await acceptHeld({ attempt: heldAttempt({ base_sha, worktree, ...attempt }),
-      submission: heldSubmission({ candidate_sha }), policy, ports, journal });
+      submission: heldSubmission({ candidate_sha }), policy, ports, journal, ...acceptOptions });
     return { result, calls, journal };
   };
 }
@@ -480,6 +480,108 @@ test('high blast radius vetoes otherwise eligible auto-approval', async () => {
   assert.equal(result.outcome, 'verified');
   assert.equal(calls.review, 1);
   assert.ok((await readRunFile(journal)).some(e => e.detail?.auto_approve?.reason === 'auto_approve_high_blast_radius'));
+});
+
+
+test('acceptHeld persists and hydrates the verified checkpoint only around L2', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  const contractBoard = {
+    verifyHeld: async (taskId, epoch) => ({ epoch, until: '2026-01-01T00:00:00.000Z' }),
+    lookup: async () => ({ state: 'claimed', epoch: 1 }),
+    block: async () => undefined,
+    complete: async () => undefined,
+    labels: async () => ({ repo_id: contractAttempt.repo_id, profile_id: 'pilot', finish: 'verified',
+      spec_digest: contractAttempt.spec_digest, policy_digest: contractAttempt.policy_digest }),
+  };
+  let persisted;
+  let tamperCalls = 0;
+  let hydratedLocalCalls = 0;
+  const overrides = {
+    local: async binding => {
+      hydratedLocalCalls++;
+      return { sha: binding.candidate_sha, ok: true, exit: 0,
+        evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } };
+    },
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    tamper: async binding => {
+      tamperCalls += 1;
+      return { ok: true, sha: binding.candidate_sha, violations: [], digest: 't'.repeat(64) };
+    },
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+    board: contractBoard,
+  };
+  const first = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(first.result.outcome, 'verified', first.result.reason ?? '');
+  assert.equal(hydratedLocalCalls, 1);
+  assert.equal(first.calls.review, 1);
+  assert.equal(tamperCalls, 1);
+  assert.deepEqual(Object.keys(persisted).sort(),
+    ['l1Evidence', 'policyDigest', 'specDigest', 'subjectDigest', 'treeSha', 'verifiedCandidateSha']);
+  assert.equal(persisted.verifiedCandidateSha, first.result.candidate_sha);
+  assert.equal(persisted.policyDigest, contractAttempt.policy_digest);
+  assert.equal(persisted.specDigest, contractAttempt.spec_digest);
+  assert.match(persisted.subjectDigest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(persisted.l1Evidence, { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 });
+
+  const second = await verify({ attempt: contractAttempt, overrides,
+    acceptOptions: { l2Checkpoint: persisted } });
+  assert.equal(second.result.outcome, 'verified', second.result.reason ?? '');
+  assert.equal(hydratedLocalCalls, 1, 'resume hydrates L1 evidence instead of rerunning it');
+  assert.equal(tamperCalls, 1, 'resume hydrates the passed tamper gate instead of rerunning it');
+  assert.equal(second.calls.review, 1, 'only the L2 critic runs again');
+});
+
+
+test('acceptHeld provider quota hold keeps the claim unblocked for controller resume', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  let persisted;
+  const failure = new Error('provider_quota_exhausted');
+  Object.assign(failure, { reason: 'provider_quota_exhausted', resetAtMs: 1_700_000_000_000 });
+  let reviewCalls = 0;
+  const overrides = {
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    local: async binding => ({ sha: binding.candidate_sha, ok: true, exit: 0,
+      evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } }),
+    review: async () => { reviewCalls++; throw failure; },
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+  };
+  const { result, calls } = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(result.outcome, 'hold');
+  assert.equal(result.reason, 'provider_quota_exhausted');
+  assert.equal(result.provider.resetAtMs, 1_700_000_000_000);
+  assert.equal(calls.block, 0, 'quota cooldown is not a terminal Board block');
+  assert.equal(reviewCalls, 1);
+  assert.equal(persisted.verifiedCandidateSha, result.candidate_sha);
+});
+
+test('acceptHeld checkpoint drift fails closed before local verification or L2', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  const checkpoint = {
+    verifiedCandidateSha: 'b'.repeat(40), treeSha: 'c'.repeat(40), subjectDigest: '3'.repeat(64),
+    l1Evidence: { file: 'checks-l1.log', exit: 0 }, policyDigest: contractAttempt.policy_digest,
+    specDigest: contractAttempt.spec_digest,
+  };
+  const { result, calls } = await verify({ attempt: contractAttempt,
+    overrides: {
+      inspect: async binding => ({
+        head: binding.candidate_sha, clean: true, baseAncestor: true,
+        tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+      }),
+    },
+    acceptOptions: { l2Checkpoint: checkpoint } });
+  assert.equal(result.outcome, 'hold');
+  assert.equal(result.reason, 'l2_checkpoint_drift');
+  assert.equal(calls.local, 0);
+  assert.equal(calls.review, 0);
 });
 
 test('ratchet records known failures and rejects new or unidentified red tests before L2', async () => {

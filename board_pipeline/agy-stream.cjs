@@ -7,6 +7,7 @@ const { join } = require('node:path');
 const { isDeepStrictEqual, promisify } = require('node:util');
 const { checkSnapshotTool, isSnapshotTool } = require('./agy-tools.cjs');
 const { createStreamLoopGuard, createWorkerBreaker } = require('./loop-detector.cjs');
+const { classifyProviderFailure, copyProviderEvidence, PROVIDER_REASONS } = require('./provider-failure.cjs');
 const APPROVED_AGY_CRITICS = Object.freeze(
   ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
     'claude-sonnet-5.5', 'claude-opus-5.5'].flatMap(model => ['medium', 'high'].map(reasoningLevel =>
@@ -51,6 +52,10 @@ const settings = (cwd, snapshotTools) => JSON.stringify({ toolPermission: 'reque
   ] } });
 
 function error(reason) { return Object.assign(new Error(reason), { reason }); }
+
+function providerError(classification) {
+  return copyProviderEvidence(error(classification.reason), classification);
+}
 
 function timeoutValue(raw) {
   if (raw === undefined || raw === '') return undefined;
@@ -229,7 +234,9 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, maxCompactions, prov
           if (!Number.isSafeInteger(step.step_index) || step.step_index < 0 ||
               !['ACTIVE', 'DONE'].includes(step.state)) throw error('agy_stream_corrupt');
           if (step.step_type === 'tool') { reader.push(step); break; }
-          if (step.step_type === 'error_message') throw error('agy_provider_error');
+          if (step.step_type === 'error_message') {
+            throw providerError(classifyProviderFailure(step, { defaultProvider: true }));
+          }
           // Agy emits a checkpoint for a summarized conversation segment.
           if (['checkpoint', 'compaction'].includes(step.step_type) && !Object.hasOwn(step, 'tool_name') && !Object.hasOwn(step, 'tool_info')) {
             const reason = checkStep(step);
@@ -353,11 +360,20 @@ async function guardedReads(boundary, observed) {
 }
 
 async function failureReason(cause, boundary, diagnostic) {
-  if (boundary && await lstat(join(boundary.events, 'forbidden')).catch(() => null)) return 'review_tool_use_forbidden';
-  if (diagnostic.split('\n').includes('agy_snapshot_sandbox_unavailable')) return 'agy_snapshot_sandbox_unavailable';
+  if (boundary && await lstat(join(boundary.events, 'forbidden')).catch(() => null)) return { reason: 'review_tool_use_forbidden' };
+  if (diagnostic.split('\n').includes('agy_snapshot_sandbox_unavailable')) return { reason: 'agy_snapshot_sandbox_unavailable' };
   const reason = cause.reason ?? 'agy_transport_failed';
-  return ['agy_incomplete_turn', 'agy_process_failed'].includes(reason) &&
-    /authentication required|authentication failed/i.test(diagnostic) ? 'agy_auth_unavailable' : reason;
+  if (PROVIDER_REASONS.includes(reason)) {
+    return copyProviderEvidence({ reason }, cause);
+  }
+  if (['agy_incomplete_turn', 'agy_process_failed', 'agy_transport_failed', 'agy_auth_unavailable'].includes(reason)) {
+    const provider = classifyProviderFailure({ stderr: diagnostic });
+    if (provider) return provider;
+    if (/authentication required|authentication failed/i.test(diagnostic)) {
+      return { reason: 'provider_auth_or_billing' };
+    }
+  }
+  return { reason };
 }
 
 async function deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) {
@@ -408,14 +424,25 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
     if (boundary) await guardedReads(boundary, observed.reads);
     return { code: 0, stdout, cwd };
   } catch (cause) {
-    const stderr = await failureReason(cause, boundary, diagnostic);
+    const failure = await failureReason(cause, boundary, diagnostic);
     const shape = streamDiagnostics.get(cause);
-    return { code: 1, stdout: '', stderr, cwd, ...(shape?.reason === stderr ? { diagnostic: shape } : {}) };
+    const provider = PROVIDER_REASONS.includes(failure.reason)
+      ? { provider: { reason: failure.reason,
+          ...(failure.status === undefined ? {} : { status: failure.status }),
+          ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+          ...(failure.resetAtMs === undefined ? {} : { resetAtMs: failure.resetAtMs }) } }
+      : {};
+    return { code: 1, stdout: '', stderr: failure.reason, reason: failure.reason, cwd,
+      ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+      ...(failure.resetAtMs === undefined ? {} : { resetAtMs: failure.resetAtMs }),
+      ...(failure.status === undefined ? {} : { providerStatus: failure.status }),
+      ...provider,
+      ...(shape?.reason === failure.reason ? { diagnostic: shape } : {}) };
   } finally {
     kill();
   }
 }
 
-module.exports = { parseAgyStream, runAgy, superviseAgy, createAgyStepBreaker, resolveAgyTimeouts,
+module.exports = { parseAgyStream, runAgy, superviseAgy, createAgyStepBreaker, resolveAgyTimeouts, classifyProviderFailure,
   DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_WALL_MS, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
   APPROVED_AGY_CRITICS, NEON_CRITIC, approvedCritic, requestedCritic };

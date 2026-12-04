@@ -962,7 +962,7 @@ test('hc trusted recovery evidence requires exact owner labels and typed provide
       'darkfactory.executor': 'devin' },
     argv: ['devin'], foreground: { name: 'devin', argv: ['devin'] } };
   for (const [mutate, reason] of [
-    [value => value, 'quota_exhausted'],
+    [value => value, 'provider_quota_exhausted'],
     [value => { value.labels['darkfactory.attempt'] = 'other'; return value; }, undefined],
   ]) {
     const candidate = mutate(structuredClone(terminal));
@@ -970,7 +970,7 @@ test('hc trusted recovery evidence requires exact owner labels and typed provide
     const observed = await createWorkerRuntime({ kind: 'hc', exec }).observe({
       runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId });
     assert.equal(observed.reason, reason);
-    assert.equal(observed.workerBoundEvidence, reason === 'quota_exhausted');
+    assert.equal(observed.workerBoundEvidence, reason === 'provider_quota_exhausted');
   }
 });
 

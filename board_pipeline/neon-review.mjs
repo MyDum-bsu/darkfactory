@@ -406,8 +406,17 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs,
       }
       if (live.code !== 0) {
         const reason = (live.stderr ?? '').split('\n').find(line =>
-          /^(?:agy_[a-z_]+|review_tool_use_forbidden|loop_detected)$/.test(line));
-        throw new ReviewDenied(reason ?? 'agy_transport_failed');
+          /^(?:agy_[a-z_]+|provider_(?:auth_or_billing|quota_exhausted|transient)|review_tool_use_forbidden|loop_detected)$/.test(line));
+        const failure = new ReviewDenied(reason ?? 'agy_transport_failed');
+        if (/^provider_/.test(failure.reason)) {
+          if (Number.isSafeInteger(live.retryAfterMs) && live.retryAfterMs > 0) failure.retryAfterMs = live.retryAfterMs;
+          if (Number.isSafeInteger(live.resetAtMs) && live.resetAtMs > 0) failure.resetAtMs = live.resetAtMs;
+          if (Number.isSafeInteger(live.providerStatus)) {
+            failure.providerStatus = live.providerStatus;
+            failure.status = live.providerStatus;
+          }
+        }
+        throw failure;
       }
       if (!snapshot.published() || live.cwd !== snapshot.view) throw new ReviewDenied('agy_init_unattested');
       const observed = agyStream.parseAgyStream(live.stdout, snapshot.view, { snapshotTools: true,
