@@ -234,7 +234,7 @@ async function collectSecondBrain(source, deps, options, now) {
       summary: row.snippet ?? '',
       data: {
         sessionId: row.sessionId, seq: row.seq, role: row.role, createdAt: row.createdAt,
-        host: row.host, project: row.project, score: row.score,
+        host: row.host, project: row.project,
       },
     }, now);
   });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureHerdrSnapshot, createHerdrDiffEvent, diffHerdrSnapshots, extractApiSymbols, extractCliSurface } from './herdr-local-adapter.mjs';
@@ -113,4 +113,45 @@ test('CLI surface extraction ignores indented continuation prose', () => {
   assert.equal(surface['command:run'], 'run <cmd> run it');
   assert.equal(surface['command:signal'], undefined);
   assert.equal(surface['option:--off'], 'keep <t> [--off] replace lost programs');
+});
+
+test('Herdr API extraction captures balanced object types and accepts semicolon-free exports', () => {
+  const beforeText = [
+    'export declare function notify(opts: {',
+    '  title: string;',
+    '  body: string;',
+    '}): void;',
+    '',
+  ].join('\n');
+  const afterText = beforeText.replace('  body: string;', '  body: string;\n  timeout?: number;');
+  const before = extractApiSymbols(beforeText);
+  const after = extractApiSymbols(afterText);
+  assert.notEqual(after.notify, before.notify);
+  assert.match(after.notify, /timeout/);
+  assert.match(after.notify, /body/);
+
+  const aliasBefore = extractApiSymbols('export type Payload = {\n  title: string;\n};\n');
+  const aliasAfter = extractApiSymbols('export type Payload = {\n  title: string;\n  ttl?: number;\n};\n');
+  assert.notEqual(aliasAfter.Payload, aliasBefore.Payload);
+  assert.match(aliasAfter.Payload, /ttl/);
+
+  const semicolonFree = extractApiSymbols('export type Mode = "a" | "b"\nexport declare function after(): void\n');
+  assert.equal(semicolonFree.Mode, 'type Mode = "a" | "b"');
+  assert.equal(semicolonFree.after, 'function after(): void');
+});
+
+test('Herdr snapshot rejects intermediate symbolic links instead of escaping the configured root', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'herdr-root-'));
+  const outside = await mkdtemp(join(tmpdir(), 'herdr-outside-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await mkdir(join(outside, 'notes'), { recursive: true });
+  await writeFile(join(outside, 'notes/external.md'), 'outside the SDK root\n');
+  await symlink(outside, join(root, 'updates'), 'dir');
+  await writeFile(join(root, 'herdr.d.ts'), 'export declare function alpha(): void;\n');
+  await writeFile(join(root, 'AGENTS.md'), '# rules\n');
+  await assert.rejects(
+    () => captureHerdrSnapshot(source(root), { runner }),
+    /ecosystem_herdr_sdk_invalid: snapshot inputs must not be symbolic links/,
+  );
 });

@@ -98,6 +98,28 @@ test('second-brain queries are local, explicit, sanitized, and dependency-inject
   assert.equal(event.trustBoundary, 'DATA_ONLY');
 });
 
+test('volatile second-brain relevance scores do not participate in event identity', async t => {
+  const store = memoryStore(t);
+  const source = {
+    id: 'bb-notes', type: 'second_brain_query', component: 'bb', query: 'bb release changelog',
+    archive_path_env: 'DF_ARCHIVE_DB', limit: 1,
+  };
+  let score = 2.5;
+  const deps = {
+    secondBrainSearch: async () => [{ sessionId: 'sess-1', seq: 0, role: 'assistant',
+      createdAt: '2026-01-01T00:00:00Z', snippet: 'BB release notes', score }],
+  };
+  const config = { schema, sources: [source] };
+  const options = { store, env: { DF_ARCHIVE_DB: '/tmp/archive.db' }, now: '2026-01-02T00:00:00.000Z' };
+  const first = await collectWatchlist(config, options, deps);
+  assert.equal(first.insertedCount, 1);
+  score = 3.75;
+  const second = await collectWatchlist(config, { ...options, now: '2026-01-03T00:00:00.000Z' }, deps);
+  assert.equal(second.insertedCount, 0);
+  assert.equal(second.duplicateCount, 1);
+  assert.equal(second.digest, null);
+});
+
 test('Herdr local SDK diff baselines quietly, detects one changed snapshot, and stays quiet on repeats', async t => {
   const root = await mkdtemp(join(tmpdir(), 'herdr-collect-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -147,6 +169,36 @@ test('default second-brain adapter reads the local session archive read-only and
   assert.equal(result.insertedCount, 1);
   assert.equal(result.insertedEvents[0].releaseKey, 'sess-release:0');
   assert.match(result.insertedEvents[0].summary, /ship room notes/);
+});
+
+test('unchanged second-brain messages remain quiet when unrelated corpus entries shift BM25 scores', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ecosystem-archive-corpus-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const archivePath = join(dir, 'archive.db');
+  const writeArchive = (sessionId, content) => {
+    const archive = openSessionArchive(archivePath);
+    archive.ingestSession({
+      sessionId, host: 'test-host', harness: 'agy', project: 'darkfactory',
+      messages: [{ seq: 0, role: 'assistant', content, createdAt: '2026-01-01T00:00:00Z' }],
+    });
+    archive.close();
+  };
+  writeArchive('sess-1', 'BB release changelog: ship room notes');
+  const source = {
+    id: 'bb-notes', type: 'second_brain_query', component: 'bb', query: 'BB release changelog',
+    archive_path_env: 'DF_ARCHIVE_DB', limit: 2,
+  };
+  const config = { schema, sources: [source] };
+  const store = memoryStore(t);
+  const options = { store, env: { DF_ARCHIVE_DB: archivePath }, now: '2026-01-02T00:00:00.000Z' };
+  const first = await collectWatchlist(config, options);
+  assert.equal(first.insertedCount, 1);
+  assert.equal(Object.hasOwn(first.insertedEvents[0].data, 'score'), false);
+  writeArchive('sess-2', 'routine status check with several ordinary operational words');
+  const second = await collectWatchlist(config, { ...options, now: '2026-01-03T00:00:00.000Z' });
+  assert.equal(second.insertedCount, 0);
+  assert.equal(second.duplicateCount, 1);
+  assert.equal(second.digest, null);
 });
 
 test('malformed second-brain rows fail closed for that source instead of inventing release keys', async t => {

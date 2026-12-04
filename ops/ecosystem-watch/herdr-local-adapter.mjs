@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { lstat, readFile, readdir } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { safeText, sha256Hex, stableStringify } from './json-stable.mjs';
 
@@ -28,35 +28,109 @@ export function extractApiSymbols(declarationText) {
   if (typeof declarationText !== 'string' || declarationText.length > MAX_FILE_BYTES) sdkError('herdr.d.ts is missing or too large');
   const symbols = {};
   const startPattern = /^export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(function|class|interface|type|const|let|var|namespace|enum)\s+([A-Za-z_$][\w$]*)\s*(.*)$/;
-  const braceDelta = value => (value.match(/\{/g) ?? []).length - (value.match(/\}/g) ?? []).length;
   const lines = declarationText.split('\n');
+  const objectLikeKinds = new Set(['class', 'interface', 'namespace', 'enum']);
+  const continuationEnd = /(?:[=(<[,|&?:.]|\b(?:extends|implements|in|of)\b|=>)$/;
+  const continuationStart = /^(?:[|&),.>\]}?:]|=>|\b(?:extends|implements|in|of)\b)/;
+  const boundaryStart = /^(?:$|\/\/|\/\*|\*\/|@|export\b|declare\b|import\b|type\b|interface\b|class\b|function\b|const\b|let\b|var\b|namespace\b|enum\b)/;
+
+  const scanLine = (line, state) => {
+    let clean = '';
+    let terminated = false;
+    for (let position = 0; position < line.length; position += 1) {
+      const char = line[position];
+      const next = line[position + 1];
+      if (state.blockComment) {
+        if (char === '*' && next === '/') {
+          state.blockComment = false;
+          position += 1;
+        }
+        continue;
+      }
+      if (state.quote) {
+        clean += char;
+        if (state.escape) state.escape = false;
+        else if (char === '\\') state.escape = true;
+        else if (char === state.quote) state.quote = null;
+        continue;
+      }
+      if (char === '/' && next === '/') break;
+      if (char === '/' && next === '*') {
+        state.blockComment = true;
+        position += 1;
+        continue;
+      }
+      clean += char;
+      if (char === "'" || char === '"' || char === '`') {
+        state.quote = char;
+        continue;
+      }
+      if (char === '{') {
+        state.braceDepth += 1;
+        state.sawBrace = true;
+      } else if (char === '}') {
+        state.braceDepth -= 1;
+        if (state.braceDepth === 0 && state.sawBrace) state.braceClosed = true;
+      } else if (char === '(') state.parenDepth += 1;
+      else if (char === ')') state.parenDepth -= 1;
+      else if (char === '[') state.bracketDepth += 1;
+      else if (char === ']') state.bracketDepth -= 1;
+      if (state.braceDepth < 0 || state.parenDepth < 0 || state.bracketDepth < 0) state.invalid = true;
+      if (char === ';' && state.braceDepth === 0 && state.parenDepth === 0 && state.bracketDepth === 0) {
+        terminated = true;
+        break;
+      }
+    }
+    return { clean, terminated };
+  };
+
+  const balanced = state => !state.invalid && !state.quote && !state.blockComment &&
+    state.braceDepth === 0 && state.parenDepth === 0 && state.bracketDepth === 0;
+
   for (let index = 0; index < lines.length; index += 1) {
     const firstLine = lines[index].trim();
     const start = firstLine.match(startPattern);
     if (!start) continue;
     if (Object.keys(symbols).length >= MAX_SYMBOLS) sdkError('herdr.d.ts exports exceed the bounded symbol surface');
-    const parts = [firstLine];
-    const objectLike = ['class', 'interface', 'namespace', 'enum'].includes(start[1]);
-    if (objectLike) {
-      let balance = braceDelta(firstLine);
-      while (balance > 0) {
-        index += 1;
-        if (index >= lines.length || parts.length > 100) sdkError(`export ${start[2]} is unterminated`);
-        parts.push(lines[index].trim());
-        balance += braceDelta(lines[index]);
-      }
-    } else {
-      while (!parts.join('\n').includes(';')) {
-        index += 1;
-        if (index >= lines.length || parts.length > 100) sdkError(`export ${start[2]} is unterminated`);
-        parts.push(lines[index].trim());
+    const [, kind, name] = start;
+    const objectLike = objectLikeKinds.has(kind);
+    const parts = [];
+    const state = {
+      braceDepth: 0, parenDepth: 0, bracketDepth: 0, quote: null, escape: false,
+      blockComment: false, invalid: false, sawBrace: false, braceClosed: false,
+    };
+    let cursor = index;
+    let complete = false;
+    while (!complete) {
+      if (cursor >= lines.length || parts.length >= 100) sdkError(`export ${name} is unterminated`);
+      const scan = scanLine(lines[cursor], state);
+      parts.push(scan.clean.trim());
+      if (scan.terminated) {
+        complete = true;
+      } else if (!balanced(state)) {
+        if (cursor === lines.length - 1) sdkError(`export ${name} is unterminated`);
+        cursor += 1;
+      } else if (objectLike && !state.braceClosed) {
+        if (cursor === lines.length - 1) sdkError(`export ${name} is unterminated`);
+        cursor += 1;
+      } else {
+        const cleanEnd = scan.clean.replace(/\s+$/, '');
+        const atEof = cursor === lines.length - 1;
+        const nextLine = atEof ? '' : lines[cursor + 1].trimStart();
+        if (continuationEnd.test(cleanEnd)) {
+          if (atEof) sdkError(`export ${name} is unterminated`);
+          cursor += 1;
+        } else if (!atEof && continuationStart.test(nextLine)) cursor += 1;
+        else if (atEof || boundaryStart.test(nextLine)) complete = true;
+        else cursor += 1;
       }
     }
+    index = cursor;
     const declaration = parts.join(' ').replace(/\s+/g, ' ').trim();
     const match = declaration.match(startPattern);
-    if (!match) sdkError(`export ${start[2]} could not be normalized`);
-    const [, kind, name, rest] = match;
-    const signature = `${kind} ${name} ${rest}`.replace(/[;\s]+$/, '').replace(/\s+\(/g, '(');
+    if (!match) sdkError(`export ${name} could not be normalized`);
+    const [, normalizedKind, normalizedName, rest] = match;
+    const signature = `${normalizedKind} ${normalizedName} ${rest}`.replace(/[;\s]+$/, '').replace(/\s+\(/g, '(');
     symbols[name] = symbols[name] ? `${symbols[name]}\n${normalizeLine(signature)}` : normalizeLine(signature);
   }
   return symbols;
@@ -87,6 +161,29 @@ function insideRoot(root, path) {
   sdkError('snapshot path escapes the configured SDK root');
 }
 
+async function lstatTrustedPath(root, path, fs) {
+  insideRoot(root, path);
+  let info;
+  try {
+    info = await fs.lstat(root);
+  } catch {
+    sdkError('configured SDK root is unavailable');
+  }
+  if (info.isSymbolicLink()) sdkError('snapshot inputs must not be symbolic links');
+  let current = root;
+  for (const segment of relative(root, path).split(sep)) {
+    if (!segment || segment === '.') continue;
+    current = join(current, segment);
+    try {
+      info = await fs.lstat(current);
+    } catch {
+      sdkError('snapshot input is unavailable');
+    }
+    if (info.isSymbolicLink()) sdkError('snapshot inputs must not be symbolic links');
+  }
+  return info;
+}
+
 async function readRegular(path, fs) {
   const info = await fs.lstat(path);
   if (info.isSymbolicLink()) sdkError('snapshot inputs must not be symbolic links');
@@ -98,9 +195,7 @@ async function readRegular(path, fs) {
 
 async function snapshotOne(root, relPath, fs) {
   const full = resolve(root, relPath);
-  insideRoot(root, full);
-  const info = await fs.lstat(full);
-  if (info.isSymbolicLink()) sdkError('snapshot inputs must not be symbolic links');
+  const info = await lstatTrustedPath(root, full, fs);
   if (info.isFile()) {
     const { content, size } = await readRegular(full, fs);
     return { kind: 'file', sha256: sha256Hex(content), size, content };
@@ -115,9 +210,7 @@ async function snapshotOne(root, relPath, fs) {
       if (count > MAX_DIRECTORY_ENTRIES) sdkError('snapshot directory exceeds 500 entries');
       const child = join(directory, name);
       const childRel = prefix ? `${prefix}/${name}` : name;
-      insideRoot(root, child);
-      const childInfo = await fs.lstat(child);
-      if (childInfo.isSymbolicLink()) sdkError('snapshot inputs must not be symbolic links');
+      const childInfo = await lstatTrustedPath(root, child, fs);
       if (childInfo.isDirectory()) await walk(child, childRel);
       else if (childInfo.isFile()) {
         const { content, size } = await readRegular(child, fs);
