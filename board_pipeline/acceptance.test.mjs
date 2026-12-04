@@ -415,8 +415,8 @@ async function fieldFixture({ base = {}, candidate = {} } = {}) {
   };
   git('init', '-q');
   const base_sha = await commit(base), candidate_sha = await commit(candidate);
-  return async ({ attempt = {}, overrides = {}, profile = {}, acceptOptions = {} } = {}) => {
-    const journal = await tmpJournal();
+  return async ({ attempt = {}, overrides = {}, profile = {}, acceptOptions = {}, journalDir } = {}) => {
+    const journal = journalDir ?? await tmpJournal();
     const policy = heldPolicy();
     Object.assign(policy.profiles.pilot, { base: base_sha, worktree }, profile);
     const { ports, calls } = heldPorts(overrides);
@@ -560,6 +560,105 @@ test('acceptHeld provider quota hold keeps the claim unblocked for controller re
   assert.equal(calls.block, 0, 'quota cooldown is not a terminal Board block');
   assert.equal(reviewCalls, 1);
   assert.equal(persisted.verifiedCandidateSha, result.candidate_sha);
+});
+
+
+test('acceptHeld deferred quota hold is resumable rather than terminal journal replay', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  const contractBoard = {
+    verifyHeld: async (taskId, epoch) => ({ epoch, until: '2026-01-01T00:00:00.000Z' }),
+    lookup: async () => ({ state: 'claimed', epoch: 1 }),
+    block: async () => undefined,
+    complete: async () => undefined,
+    labels: async () => ({ repo_id: contractAttempt.repo_id, profile_id: 'pilot', finish: 'verified',
+      spec_digest: contractAttempt.spec_digest, policy_digest: contractAttempt.policy_digest }),
+  };
+  let persisted;
+  let reviewCalls = 0;
+  let localCalls = 0;
+  let tamperCalls = 0;
+  const failure = new Error('provider_quota_exhausted');
+  Object.assign(failure, { reason: 'provider_quota_exhausted', resetAtMs: 1_700_000_000_000 });
+  const overrides = {
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    local: async binding => {
+      localCalls++;
+      return { sha: binding.candidate_sha, ok: true, exit: 0,
+        evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } };
+    },
+    tamper: async binding => {
+      tamperCalls++;
+      return { ok: true, sha: binding.candidate_sha, violations: [], digest: 't'.repeat(64) };
+    },
+    review: async binding => {
+      reviewCalls++;
+      if (reviewCalls === 1) throw failure;
+      return { task: binding.task_id, sha: binding.candidate_sha, actual: { ...HELD_REVIEW },
+        verdict: 'REVIEW_OK', checkpoint: 'feed80ab' };
+    },
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+    board: contractBoard,
+  };
+  const first = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(first.result.outcome, 'hold');
+  assert.equal(first.result.reason, 'provider_quota_exhausted');
+  assert.equal(first.calls.block, 0);
+
+  const second = await verify({ attempt: contractAttempt, overrides, journalDir: first.journal,
+    acceptOptions: { recoverySeq: 1, l2Checkpoint: persisted } });
+  assert.equal(second.result.outcome, 'verified', second.result.reason ?? '');
+  assert.equal(second.result.repeated, undefined, 'deferred quota hold must not replay as a terminal outcome');
+  assert.equal(localCalls, 1, 'hydrated resume does not rerun L1');
+  assert.equal(tamperCalls, 1, 'hydrated resume does not rerun tamper');
+  assert.equal(reviewCalls, 2, 'hydrated resume executes only the L2 critic again');
+});
+
+
+test('acceptHeld hydrated checkpoint fails closed when live contract labels drift', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  let liveSpec = contractAttempt.spec_digest;
+  let persisted;
+  const overrides = {
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    local: async binding => ({ sha: binding.candidate_sha, ok: true, exit: 0,
+      evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } }),
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+    board: {
+      verifyHeld: async (taskId, epoch) => ({ epoch, until: '2026-01-01T00:00:00.000Z' }),
+      lookup: async () => ({ state: 'claimed', epoch: 1 }),
+      block: async () => undefined,
+      complete: async () => undefined,
+      labels: async () => ({ repo_id: contractAttempt.repo_id, profile_id: 'pilot', finish: 'verified',
+        spec_digest: liveSpec, policy_digest: contractAttempt.policy_digest }),
+    },
+  };
+  const first = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(first.result.outcome, 'verified', first.result.reason ?? '');
+  liveSpec = '9'.repeat(64);
+  const second = await verify({ attempt: contractAttempt, overrides,
+    acceptOptions: { recoverySeq: 1, l2Checkpoint: persisted } });
+  assert.equal(second.result.outcome, 'hold');
+  assert.equal(second.calls.local, 0);
+  assert.equal(second.calls.review, 0, 'live drift is rejected before dispatching L2');
+  assert.equal(second.result.reason, 'l2_checkpoint_drift');
+});
+
+test('acceptHeld non-contract verification does not require an L2 checkpoint subject', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  let persistCalls = 0;
+  const { result } = await verify({ overrides: {
+    persistL2Checkpoint: async () => { persistCalls++; },
+  } });
+  assert.equal(result.outcome, 'verified', result.reason ?? '');
+  assert.equal(persistCalls, 0, 'non-contract legacy verification keeps the prior no-checkpoint path');
 });
 
 test('acceptHeld checkpoint drift fails closed before local verification or L2', async () => {

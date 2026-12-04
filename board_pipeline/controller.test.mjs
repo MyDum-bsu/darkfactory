@@ -358,6 +358,7 @@ test('ready launches once, restart adopts the lease, red returns once and new SH
   assert.equal((await x.tick()).phase, 'working');
   assert.equal(x.effects.feedback.length, 1);
   assert.equal(x.effects.feedback[0].attempt.bb_thread_id, 'thr_fixture');
+  assert.equal((await x.inspect()).state, 'claimed');
   x.submit('c');
   assert.equal((await x.tick()).phase, 'done');
   assert.equal((await x.inspect()).result.sha, 'c'.repeat(40));
@@ -3097,7 +3098,6 @@ test('valid notes resubmission of the same sha is accepted after format rework',
 
 test('quota wake resumes only L2 from the verified checkpoint without another worker spawn', async t => {
   const x = await lab(t);
-  x.cfg.recoverInterruptedChecking = true;
   let now = 1_000;
   x.cfg.now = () => now;
   const events = [];
@@ -3147,6 +3147,34 @@ test('quota wake resumes only L2 from the verified checkpoint without another wo
     }
     assert.equal(event.reason_code, 'provider_quota_exhausted');
   }
+});
+
+
+test('quota wake fails closed when live contract labels drift before L2', async t => {
+  const x = await queueLab(t);
+  let now = 1_000;
+  x.cfg.now = () => now;
+  const sha = 'c'.repeat(40);
+  const checkpoint = { verifiedCandidateSha: sha, treeSha: 'd'.repeat(40),
+    subjectDigest: 'e'.repeat(64), l1Evidence: 'l1 evidence',
+    policyDigest: CONTRACT.policy_digest, specDigest: CONTRACT.spec_digest };
+  let calls = 0;
+  x.cfg.verify = async (attempt, submission, options) => {
+    calls += 1;
+    await options.onL2Checkpoint(checkpoint);
+    return { outcome: 'hold', reason: 'provider_quota_exhausted',
+      provider: { reason_code: 'provider_quota_exhausted', retryAfterMs: 60_000 } };
+  };
+  assert.equal((await x.tick()).phase, 'working');
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'l2_cooldown_wait');
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: sha });
+  await x.handle.label(x.headId(), { set: { spec_digest: '9'.repeat(64) } });
+  now = 61_000;
+  assert.equal((await x.tick()).phase, 'hold');
+  assert.equal((await x.cfg.state.load()).reason, 'l2_checkpoint_drift');
+  assert.equal(calls, 1, 'L2 is never dispatched after live contract drift');
+  assert.equal(x.effects.spawn, 1);
 });
 
 test('quota wake fails closed on candidate drift and does not invoke L2', async t => {

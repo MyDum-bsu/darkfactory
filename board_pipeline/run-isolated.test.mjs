@@ -598,6 +598,25 @@ test('portable observeTurn uses the runtime turn watermark and fails closed whil
     { turnSeq: 2, completed: true, state: 'done' });
 });
 
+
+test('portable observeTurn propagates bounded provider reset evidence', async () => {
+  const runtime = {
+    probeAvailability: async () => ({ status: 'available' }),
+    spawn: async input => ({ runtimeId: input.runtimeId }),
+    feedback: async () => ({ delivered: true }),
+    observe: async () => ({ state: 'done', turn: 1, reason: 'provider_quota_exhausted',
+      status: 'quota', resetAtMs: 1_700_000_000_000 }),
+  };
+  const transport = buildWorkerTransport({ kind: 'hc',
+    policy: { bb: { provider: 'acp-devin', model: 'swe-2-1-medium' }, route: {} },
+    runtime, bbTransport: {}, prepareSpawn: async () => '/tmp/prompt',
+    prepareFeedback: async () => 'rework' });
+  const runtimeId = deterministicRuntimeId('hc', '4051', 'attempt-reset');
+  assert.deepEqual(await transport.observeTurn({ runtimeId, after: 0 }),
+    { turnSeq: 1, completed: true, state: 'done', reason: 'provider_quota_exhausted',
+      status: 'quota', resetAtMs: 1_700_000_000_000 });
+});
+
 test('working-phase restart never legacy-resumes a raw missing hc writer', async () => {
   const route = { taskId: '4051', base: 'a'.repeat(40), worktree: '/slot/original',
     policyVersion: 1, checkProfile: 'test', finish: 'verified' };
@@ -1619,6 +1638,16 @@ test('run-isolated controller wiring pins recovery, memory key resolution, arbit
 });
 
 // ── Astra post-fix audit core v1.0.0 blockers: wiring regression pins ──
+
+
+test('run-isolated wiring rehydrates L2 review inputs and propagates reset evidence', () => {
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /if \(proofPlan === undefined\) proofPlan = await proofPlanFor\(handoff\)/);
+  assert.match(source, /if \(diff === undefined\) \{[\s\S]*?diff = ab \? await inspectPilotDiff/);
+  assert.match(source, /const checkpointEvidence = controllerOptions\?\.l2Checkpoint\?\.l1Evidence/);
+  assert.match(source, /throw new Error\('l1_checkpoint_evidence_missing'\)/);
+  assert.match(source, /resetAtMs: refusal\.resetAtMs/);
+});
 
 test('run-isolated wiring pins subproc fail-closed gate, nonblocking handoff open and confirmed stop evidence', () => {
   const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
