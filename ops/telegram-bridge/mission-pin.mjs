@@ -30,20 +30,43 @@ function cmpId(a, b) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function projectRows(snapshot, project) {
-  const board = Array.isArray(snapshot?.boardExplorer?.projects)
-    ? snapshot.boardExplorer.projects.find(row => row?.id === project)
-    : null;
-  if (board?.lanes) {
-    const lane = name => Array.isArray(board.lanes[name]) ? board.lanes[name] : [];
+function normalizedKeys(values) {
+  const keys = [];
+  for (const value of values) {
+    const key = normalizeProjectKey(value);
+    if (key && !keys.includes(key)) keys.push(key);
+  }
+  return keys;
+}
+
+function uniqueTasks(tasks) {
+  const seen = new Set();
+  const output = [];
+  for (const task of tasks) {
+    const id = clean(task?.id ?? task?.taskId ?? task?.task_id, 80);
+    if (id) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    output.push(task);
+  }
+  return output;
+}
+
+function projectRows(snapshot, project, projectKeys = null) {
+  const keys = normalizedKeys([project, ...(Array.isArray(projectKeys) ? projectKeys : [])]);
+  const projects = Array.isArray(snapshot?.boardExplorer?.projects) ? snapshot.boardExplorer.projects : [];
+  const boards = projects.filter(row => keys.includes(normalizeProjectKey(row?.id)));
+  if (boards.some(board => board?.lanes)) {
+    const lane = name => uniqueTasks(boards.flatMap(board => Array.isArray(board?.lanes?.[name]) ? board.lanes[name] : []));
     return {
       active: lane('running'),
       ready: lane('ready'),
-      blocked: [...lane('blocked'), ...lane('needsOwner')],
+      blocked: uniqueTasks([...lane('blocked'), ...lane('needsOwner')]),
     };
   }
-  const matches = row => normalizeProjectKey(row?.project ?? row?.repoId ?? row?.repo_id ?? row?.channel ?? '') === project;
-  const rows = key => (Array.isArray(snapshot?.[key]) ? snapshot[key] : []).filter(matches);
+  const matches = row => keys.includes(normalizeProjectKey(row?.project ?? row?.repoId ?? row?.repo_id ?? row?.channel ?? ''));
+  const rows = key => uniqueTasks((Array.isArray(snapshot?.[key]) ? snapshot[key] : []).filter(matches));
   return {
     active: rows('running'),
     ready: rows('queued'),
@@ -79,16 +102,19 @@ function taskLine(prefix, task) {
   return `${prefix} #${escapeHtml(id)} ${escapeHtml(title)}`;
 }
 
-function missionFor(project, snapshot, route) {
-  const candidates = [
-    route?.mission,
-    snapshot?.missions?.[project],
-    snapshot?.projectMissions?.[project],
-    Array.isArray(snapshot?.boardExplorer?.projects)
-      ? snapshot.boardExplorer.projects.find(row => row?.id === project)?.mission : null,
-    Array.isArray(snapshot?.projects)
-      ? snapshot.projects.find(row => row?.id === project || row?.project === project || row?.repo_id === project)?.mission : null,
-  ];
+function missionFor(project, snapshot, route, projectKeys = null) {
+  const keys = normalizedKeys([project, ...(Array.isArray(projectKeys) ? projectKeys : [])]);
+  const candidates = [route?.mission];
+  for (const key of keys) {
+    candidates.push(snapshot?.missions?.[key], snapshot?.projectMissions?.[key]);
+  }
+  const boards = Array.isArray(snapshot?.boardExplorer?.projects) ? snapshot.boardExplorer.projects : [];
+  for (const key of keys) candidates.push(boards.find(row => normalizeProjectKey(row?.id) === key)?.mission);
+  const snapshotProjects = Array.isArray(snapshot?.projects) ? snapshot.projects : [];
+  for (const key of keys) {
+    candidates.push(snapshotProjects.find(row => [row?.id, row?.project, row?.repo_id]
+      .some(value => normalizeProjectKey(value) === key))?.mission);
+  }
   for (const candidate of candidates) {
     const value = clean(candidate, 300);
     if (value) return value;
@@ -96,10 +122,11 @@ function missionFor(project, snapshot, route) {
   return 'mission not configured';
 }
 
-export function renderMissionAnchor(project, snapshot, route = {}) {
+export function renderMissionAnchor(project, snapshot, route = {}, projectKeys = null) {
   const key = normalizeProjectKey(project);
   if (!key) throw new TypeError('project must be a nonempty project key');
-  const rows = projectRows(snapshot, key);
+  const keys = normalizedKeys([key, ...(Array.isArray(projectKeys) ? projectKeys : [])]);
+  const rows = projectRows(snapshot, key, keys);
   const active = [...rows.active].sort((a, b) => cmpId(taskId(a), taskId(b)));
   const ready = [...rows.ready].sort((a, b) => cmpId(taskId(a), taskId(b)));
   const blocked = [...rows.blocked].sort((a, b) => cmpId(taskId(a), taskId(b)));
@@ -118,7 +145,7 @@ export function renderMissionAnchor(project, snapshot, route = {}) {
   const boardUnavailable = snapshot?.boardStatus?.ok === false;
   const lines = [
     `<b>Mission anchor · ${escapeHtml(title)}</b>`,
-    `Mission: ${escapeHtml(missionFor(key, snapshot, route))}`,
+    `Mission: ${escapeHtml(missionFor(key, snapshot, route, keys))}`,
     boardUnavailable
       ? 'Board DAG: unavailable — Board read failed'
       : `Board DAG: active ${active.length} · ready ${ready.length} · blocked ${blocked.length}`,
@@ -137,6 +164,13 @@ export function missionDigest(rendered) {
   return createHash('sha256').update(rendered, 'utf8').digest('hex');
 }
 
+function anchorKeys(configured, topic, preferred) {
+  const routed = normalizedKeys(Object.keys(configured).filter(project => configured[project]?.topic === topic));
+  const keys = normalizedKeys([...(routed.length ? routed : [preferred]), preferred]);
+  const canonical = MISSION_PROJECTS.find(project => keys.includes(project)) ?? (keys.includes(preferred) ? preferred : keys[0]);
+  return [canonical, ...keys.filter(project => project !== canonical).sort()];
+}
+
 function topicBinding(store, topic) {
   const row = resolveBoundTopic(store, topic);
   if (!row) throw typed('mission_topic_unbound', `mission topic is not bound: ${topic}`);
@@ -152,10 +186,16 @@ export function createMissionPin({ routesPath = null, now = Date.now } = {}) {
 
   async function refreshProject(store, api, snapshot, project) {
     const key = normalizeProjectKey(project);
-    const route = key ? routes()[key] : null;
+    const configured = routes();
+    const route = key ? configured[key] : null;
     if (!route?.topic) throw typed('mission_topic_unbound', `mission topic is not configured: ${project}`);
+    const keys = anchorKeys(configured, route.topic, key);
+    const canonicalKey = keys[0];
+    const canonicalRoute = configured[canonicalKey] ?? route;
+    const routeMission = keys.map(projectKey => configured[projectKey]?.mission).find(value => typeof value === 'string' && value.trim());
+    const anchorRoute = { ...canonicalRoute, ...(routeMission ? { mission: routeMission } : {}) };
     const target = topicBinding(store, route.topic);
-    const rendered = renderMissionAnchor(key, snapshot, route);
+    const rendered = renderMissionAnchor(canonicalKey, snapshot, anchorRoute, keys);
     const digest = missionDigest(rendered);
     const anchorKey = route.topic;
     const existing = store.missionPin(anchorKey);
@@ -199,10 +239,10 @@ export function createMissionPin({ routesPath = null, now = Date.now } = {}) {
           pinned: true,
           updatedAt: now(),
         });
-        return { project: key, status: digestChanged ? 'edited' : 'pinned', messageId: existing.message_id, digest };
+        return { project: canonicalKey, status: digestChanged ? 'edited' : 'pinned', messageId: existing.message_id, digest };
       }
-      if (digestChanged) return { project: key, status: 'edited', messageId: existing.message_id, digest };
-      return { project: key, status: 'unchanged', messageId: existing.message_id, digest };
+      if (digestChanged) return { project: canonicalKey, status: 'edited', messageId: existing.message_id, digest };
+      return { project: canonicalKey, status: 'unchanged', messageId: existing.message_id, digest };
     }
     const sent = await api.call('sendMessage', {
       chat_id: target.chatId,
@@ -236,7 +276,7 @@ export function createMissionPin({ routesPath = null, now = Date.now } = {}) {
       pinned: true,
       updatedAt: now(),
     });
-    return { project: key, status: 'pinned', messageId: sent.message_id, digest };
+    return { project: canonicalKey, status: 'pinned', messageId: sent.message_id, digest };
   }
 
   async function refresh(store, api, snapshot) {

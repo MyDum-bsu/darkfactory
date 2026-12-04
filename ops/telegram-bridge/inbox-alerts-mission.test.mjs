@@ -302,6 +302,61 @@ test('alerts dedupe per task epoch state, route per project, and emit one resolv
 
 
 
+
+test('snapshot board alert rows merge project epoch and state across control-room shapes', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  const snapshot = {
+    needsYou: [{ taskId: '42', project: 'darkfactory', title: 'Fix build', prompt: 'L2 failed' }],
+    needsOwner: [{ task_id: '42', state: 'blocked', epoch: 4, title: 'Fix build', labels: { repo_id: 'darkfactory' }, evidence: 'L2 failed' }],
+    boardExplorer: { projects: [{ id: 'darkfactory', lanes: {
+      running: [], ready: [], needsOwner: [],
+      blocked: [{ id: '42', channel: 'darkfactory', state: 'blocked', repoId: 'darkfactory', title: 'Fix build' }],
+    } }] },
+  };
+  const merged = snapshotAlerts(snapshot);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].taskId, '42');
+  assert.equal(merged[0].epochKey, '4');
+  assert.equal(merged[0].state, 'blocked');
+  assert.equal(merged[0].project, 'darkfactory');
+  const router = createAlertsRouter({ now: () => fixedNow });
+  assert.deepEqual(router.processSnapshot(store, snapshot), { sent: 1, resolved: 0, active: 1, errors: [] });
+  const sends = outbox(dbPath, 'sendMessage');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].params.message_thread_id, 901);
+  assert.equal(rows(dbPath, 'SELECT epoch_key,state,project FROM alert_dedupe')[0].epoch_key, '4');
+});
+
+test('awaiting owner answers keep their real state instead of splitting into a phantom blocked alert', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  const snapshot = {
+    needsYou: [{ taskId: '43', project: 'darkfactory', title: 'Decision needed', prompt: 'Choose an option' }],
+    needsOwner: [{ task_id: '43', state: 'awaiting_answer', epoch: 5, title: 'Decision needed', labels: { repo_id: 'darkfactory' }, question: 'Choose an option' }],
+    boardExplorer: { projects: [{ id: 'darkfactory', lanes: {
+      running: [], ready: [], blocked: [],
+      needsOwner: [{ id: '43', channel: 'darkfactory', state: 'blocked', repoId: 'darkfactory', title: 'Decision needed' }],
+    } }] },
+  };
+  const merged = snapshotAlerts(snapshot);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].epochKey, '5');
+  assert.equal(merged[0].state, 'awaiting_answer');
+  assert.equal(merged[0].project, 'darkfactory');
+  const routed = createAlertsRouter({ now: () => fixedNow }).processSnapshot(store, snapshot);
+  assert.deepEqual(routed, { sent: 1, resolved: 0, active: 1, errors: [] });
+  assert.equal(outbox(dbPath, 'sendMessage').length, 1);
+  assert.equal(rows(dbPath, 'SELECT * FROM alert_dedupe').length, 1);
+  assert.equal(rows(dbPath, 'SELECT state FROM alert_dedupe')[0].state, 'awaiting_answer');
+});
+
 test('a reactivated alert is emitted again without colliding with the first incident key', async t => {
   const dir = await tempdir(t);
   const dbPath = join(dir, 'bridge.db');
@@ -408,6 +463,34 @@ test('mission pin sends one quiet pinned anchor then edits it in place only on d
 });
 
 
+
+
+test('mission refresh aggregates iva-bot tasks and mission metadata into the shared Hilbert anchor', async t => {
+  const dir = await tempdir(t);
+  const store = openStore(join(dir, 'bridge.db'), identity);
+  t.after(() => store.close());
+  store.bindTopic('hilbert', group, 902);
+  const calls = [];
+  const api = { call: async (method, params) => {
+    calls.push({ method, params });
+    return method === 'sendMessage' ? { message_id: 91 } : true;
+  } };
+  const snapshot = {
+    missions: { 'iva-bot': 'Hilbert mission' },
+    boardExplorer: { projects: [{ id: 'iva-bot', lanes: {
+      running: [{ id: '1', title: 'Active task' }],
+      ready: [], blocked: [], needsOwner: [],
+    } }] },
+  };
+  const result = await createMissionPin({ now: () => fixedNow }).refresh(store, api, snapshot);
+  const hilbert = result.results.find(row => row.project === 'hilbert');
+  assert.equal(hilbert.status, 'pinned');
+  const sent = calls.find(call => call.method === 'sendMessage');
+  assert.equal(sent.params.message_thread_id, 902);
+  assert.match(sent.params.text, /Mission: Hilbert mission/);
+  assert.match(sent.params.text, /active 1 · ready 0 · blocked 0/);
+  assert.match(sent.params.text, /Active #1 Active task/);
+});
 
 test('mission pin retries the same sent anchor after a pin failure instead of spamming a new message', async t => {
   const dir = await tempdir(t);

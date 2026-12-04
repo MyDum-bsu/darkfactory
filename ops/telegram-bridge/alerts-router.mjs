@@ -91,7 +91,7 @@ function epochKey(epoch) {
 function alertParts(input) {
   if (!input || typeof input !== 'object') throw new TypeError('alert must be an object');
   let taskId = clean(input.taskId ?? input.task_id, 160);
-  let epoch = input.epoch ?? input.attemptEpoch ?? null;
+  let epoch = input.epoch ?? input.epochKey ?? input.attemptEpoch ?? null;
   let state = clean(input.state ?? input.status ?? (input.host || input.hostname || input.scope === 'host' || input.hostLevel === true ? 'host-alert' : 'blocked'), 80).toLowerCase();
   const host = clean(input.host ?? input.hostname ?? '', 120);
   const hostLevel = host.length > 0 || input.scope === 'host' || input.hostLevel === true;
@@ -132,17 +132,31 @@ function keyOf(row) {
   return `${row.task_id}\u0000${row.epoch_key}\u0000${row.state}`;
 }
 
+function rowProject(row) {
+  const labels = row?.labels && typeof row.labels === 'object' ? row.labels : {};
+  return row?.project ?? row?.repoId ?? row?.repo_id ?? labels.repo_id ?? labels.repoId ?? labels.project
+    ?? row?.channel ?? labels.channel ?? null;
+}
+
+function rowChannel(row) {
+  const labels = row?.labels && typeof row.labels === 'object' ? row.labels : {};
+  return row?.channel ?? labels.channel ?? null;
+}
+
 function collectBoardExplorer(snapshot) {
   const rows = [];
   for (const project of Array.isArray(snapshot?.boardExplorer?.projects) ? snapshot.boardExplorer.projects : []) {
     for (const lane of ['blocked', 'needsOwner']) {
       for (const task of Array.isArray(project?.lanes?.[lane]) ? project.lanes[lane] : []) {
         rows.push({
+          source: 'boardExplorer',
           taskId: task.id,
           epoch: task.epoch,
           state: task.state ?? lane,
-          project: project.id,
+          project: project.id ?? task.project,
+          repoId: task.repoId ?? task.repo_id,
           channel: task.channel,
+          labels: task.labels,
           title: task.title,
           message: task.reason ?? task.question ?? task.title,
         });
@@ -150,6 +164,109 @@ function collectBoardExplorer(snapshot) {
     }
   }
   return rows;
+}
+
+function collectNeedsRows(snapshot) {
+  const rows = [];
+  for (const key of ['needsYou', 'needsOwner']) {
+    if (!Array.isArray(snapshot?.[key])) continue;
+    for (const row of snapshot[key]) {
+      if (!row || typeof row !== 'object' || row.taskId === undefined && row.task_id === undefined) continue;
+      rows.push({
+        source: key,
+        taskId: row.taskId ?? row.task_id,
+        epoch: row.epoch,
+        state: row.state,
+        project: row.project,
+        repoId: row.repoId ?? row.repo_id,
+        channel: row.channel,
+        labels: row.labels,
+        title: row.title,
+        message: row.prompt ?? row.question ?? row.evidence ?? row.title,
+      });
+    }
+  }
+  return rows;
+}
+
+function present(value) {
+  return value !== null && value !== undefined && value !== '';
+}
+
+function prioritizedValues(rows, sources, pick) {
+  const values = [];
+  for (const source of sources) {
+    for (const row of rows) {
+      if (row.source !== source) continue;
+      const value = pick(row);
+      if (present(value)) values.push(value);
+    }
+  }
+  return values;
+}
+
+function firstPrioritized(rows, sources, pick, fallback = null) {
+  const values = prioritizedValues(rows, sources, pick);
+  return values.length ? values[0] : fallback;
+}
+
+function boardProject(rows) {
+  const candidates = prioritizedValues(rows, ['needsYou', 'needsOwner', 'boardExplorer'], rowProject);
+  return candidates.find(value => {
+    const key = normalizeProjectKey(value);
+    return key && key !== 'unassigned';
+  }) ?? candidates[0] ?? null;
+}
+
+function mergeBoardAlertGroup(taskId, rows) {
+  const state = firstPrioritized(rows, ['needsOwner', 'boardExplorer', 'needsYou'], row => row.state, 'blocked');
+  const epoch = firstPrioritized(rows, ['needsOwner', 'boardExplorer', 'needsYou'], row => row.epoch);
+  return {
+    taskId,
+    epoch,
+    state,
+    project: boardProject(rows),
+    channel: firstPrioritized(rows, ['needsOwner', 'boardExplorer', 'needsYou'], rowChannel),
+    title: firstPrioritized(rows, ['needsYou', 'needsOwner', 'boardExplorer'], row => row.title),
+    message: firstPrioritized(rows, ['needsYou', 'needsOwner', 'boardExplorer'], row => row.message),
+  };
+}
+
+function boardAlertRows(snapshot) {
+  const groups = new Map();
+  for (const row of [...collectNeedsRows(snapshot), ...collectBoardExplorer(snapshot)]) {
+    const taskId = clean(row.taskId, 160);
+    if (!taskId) continue;
+    if (!groups.has(taskId)) groups.set(taskId, []);
+    groups.get(taskId).push(row);
+  }
+  return [...groups.entries()].map(([taskId, rows]) => mergeBoardAlertGroup(taskId, rows));
+}
+
+function mergeDuplicateAlert(existing, incoming) {
+  return normalizeAlert({
+    taskId: existing.taskId,
+    epoch: existing.epochKey === 'none' ? null : existing.epochKey,
+    state: existing.state,
+    project: existing.project ?? incoming.project,
+    channel: existing.channel ?? incoming.channel,
+    hostLevel: existing.hostLevel || incoming.hostLevel,
+    title: existing.title || incoming.title,
+    message: existing.message || incoming.message,
+  });
+}
+
+function dedupeNormalizedAlerts(rows) {
+  const deduped = new Map();
+  for (const row of rows) {
+    try {
+      const normalized = normalizeAlert(row);
+      const key = `${normalized.taskId}\u0000${normalized.epochKey}\u0000${normalized.state}`;
+      const existing = deduped.get(key);
+      deduped.set(key, existing ? mergeDuplicateAlert(existing, normalized) : normalized);
+    } catch {}
+  }
+  return [...deduped.values()];
 }
 
 export function snapshotAlerts(snapshot) {
@@ -180,32 +297,8 @@ export function snapshotAlerts(snapshot) {
       message: alert.message,
     });
   }
-  for (const key of ['needsYou', 'needsOwner']) {
-    if (!Array.isArray(snapshot?.[key])) continue;
-    for (const row of snapshot[key]) {
-      if (!row || typeof row !== 'object' || row.taskId === undefined && row.task_id === undefined) continue;
-      rows.push({
-        taskId: row.taskId ?? row.task_id,
-        epoch: row.epoch,
-        state: row.state ?? 'blocked',
-        project: row.project ?? row.channel,
-        channel: row.channel,
-        title: row.title,
-        message: row.prompt ?? row.question ?? row.evidence ?? row.title,
-      });
-    }
-  }
-  rows.push(...collectBoardExplorer(snapshot));
-  const deduped = new Map();
-  for (const row of rows) {
-    try {
-      const normalized = normalizeAlert(row);
-      const key = `${normalized.taskId}\u0000${normalized.state}`;
-      const existing = deduped.get(key);
-      if (!existing || (existing.epochKey === 'none' && normalized.epochKey !== 'none')) deduped.set(key, normalized);
-    } catch {}
-  }
-  return [...deduped.values()];
+  rows.push(...boardAlertRows(snapshot));
+  return dedupeNormalizedAlerts(rows);
 }
 
 export function resolveBoundTopic(store, topic) {
