@@ -383,8 +383,7 @@ test('mission pin sends one quiet pinned anchor then edits it in place only on d
   const calls = [];
   const api = { call: async (method, params) => {
     calls.push({ method, params });
-    if (method === 'sendMessage') return { message_id: 77 };
-    return true;
+    return method === 'sendMessage' ? { message_id: 77 } : true;
   } };
   const pin = createMissionPin({ now: () => fixedNow });
   const created = await pin.refreshProject(store, api, missionSnapshot(), 'darkfactory');
@@ -419,9 +418,8 @@ test('mission pin retries the same sent anchor after a pin failure instead of sp
   let failPin = true;
   const api = { call: async (method, params) => {
     calls.push({ method, params });
-    if (method === 'sendMessage') return { message_id: 78 };
     if (method === 'pinChatMessage' && failPin) throw Object.assign(new Error('offline'), { code: 'telegram_unavailable' });
-    return true;
+    return method === 'sendMessage' ? { message_id: 78 } : true;
   } };
   const pin = createMissionPin({ now: () => fixedNow });
   await assert.rejects(pin.refreshProject(store, api, missionSnapshot(), 'darkfactory'), { code: 'telegram_unavailable' });
@@ -450,7 +448,7 @@ test('mission pin records a successful edit before retrying a failed pin', async
   const api = { call: async (method, params) => {
     calls.push(method);
     if (method === 'pinChatMessage' && failPin) throw Object.assign(new Error('offline'), { code: 'telegram_unavailable' });
-    return true;
+    return method === 'sendMessage' ? { message_id: 88 } : true;
   } };
   const pin = createMissionPin({ now: () => fixedNow });
   await assert.rejects(pin.refreshProject(store, api, snapshot, 'darkfactory'), { code: 'telegram_unavailable' });
