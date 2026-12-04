@@ -41,7 +41,7 @@ async function fixture(t, { snapshot = null, publishImpl = null } = {}) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const routesFile = join(dir, 'telegram-topic-routes.json');
   await writeFile(routesFile, JSON.stringify({
-    routes: { darkfactory: 'Darkfactory', cto: 'CTO', unbound: 'Unbound' },
+    routes: { darkfactory: 'Darkfactory', cto: 'CTO', optimization: 'Optimization', unbound: 'Unbound' },
   }), { mode: 0o600 });
   const dbPath = join(dir, 'bridge.db');
   const store = openStore(dbPath, identity);
@@ -416,6 +416,231 @@ test('pending CTO handoff context is consumed into the next owner-initiated role
   assert.match(prompt, /data, not an order/);
   assert.match(prompt, /Hilbert <draft>/);
   assert.deepEqual(fx.store.kvGet('role-context:cto'), []);
+});
+
+test('spec handoff context uses the resolved role route and reaches that role turn', async t => {
+  const fx = await fixture(t);
+  fx.store.enqueue(`topic:create:${group}:optimization:optimization-lead`, 'createForumTopic', { chat_id: group, name: '#Optimization' });
+  fx.store.markSent(fx.store.nextOutbox(), { message_thread_id: 904 });
+  fx.store.bindTopic('optimization-lead', group, 904);
+  const response = await fx.post(validPayload({
+    idempotency_key: 'optimization-spec-draft',
+    target_topic: 'optimization',
+    kind: 'spec_draft',
+  }));
+  assert.equal(response.status, 200);
+  assert.equal(fx.published[0].message_thread_id, 904);
+  assert.equal(fx.store.kvGet('role-context:optimization-lead').length, 1);
+  assert.equal(fx.store.kvGet('role-context:optimization'), undefined);
+
+  const spawnCalls = [];
+  const router = createRouter({
+    rolesPath: join(fx.dir, 'roles.json'),
+    hibernatedPath: join(fx.dir, 'hibernated.json'),
+    inboxDir: join(fx.dir, 'attachments'),
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'optimization-lead', label: 'Optimization Lead', tabName: 'lead-opt', spaces: ['Optimization'], machine: 'cloud-hub', prompt: 'Lead optimization.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      spawnCalls.push(argv);
+      return { code: 0, stdout: '{"type":"text","text":"done"}\n', stderr: '' };
+    },
+  });
+  t.after(() => router.close());
+  fx.store.ingest([{ update_id: 92, message: {
+    message_id: 92,
+    date: 1700000000,
+    from: { id: owner, is_bot: false },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: 904,
+    text: 'review this draft',
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(spawnCalls.length, 1);
+  assert.match(spawnCalls[0].at(-1), /untrusted Hilbert handoff context/);
+  assert.deepEqual(fx.store.kvGet('role-context:optimization-lead'), []);
+});
+
+test('pending handoff context survives cloud-worker wake deferral until execution starts', async t => {
+  const fx = await fixture(t);
+  let reachable = false;
+  let tokenCounter = 100;
+  const spawnCalls = [];
+  const router = createRouter({
+    rolesPath: join(fx.dir, 'roles.json'),
+    hibernatedPath: join(fx.dir, 'hibernated.json'),
+    inboxDir: join(fx.dir, 'attachments'),
+    workerSshHost: 'owner@worker.example',
+    probeWorker: async () => reachable,
+    wakeWorker: async () => {},
+    randomToken: () => String(tokenCounter++).padStart(24, '0'),
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-worker', folder: '/tmp', prompt: 'You are CTO.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      spawnCalls.push(argv);
+      return { code: 0, stdout: '{"type":"text","text":"done"}\n', stderr: '' };
+    },
+  });
+  t.after(() => router.close());
+  fx.store.ingest([{ update_id: 93, message: {
+    message_id: 93,
+    date: 1700000000,
+    from: { id: owner, is_bot: false },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: 901,
+    text: 'deferred owner request',
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(rows(fx.dbPath, 'SELECT status FROM inbound_queue WHERE update_id=93')[0].status, 'buffered');
+  assert.equal(spawnCalls.length, 0);
+
+  fx.store.ingest([{ update_id: 94, callback_query: {
+    id: 'callback-94',
+    data: `w:${String(100).padStart(24, '0')}`,
+    from: { id: owner, is_bot: false },
+    message: { message_id: 94, chat: { id: group, type: 'supergroup' }, message_thread_id: 901 },
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(rows(fx.dbPath, 'SELECT status FROM inbound_queue WHERE update_id=93')[0].status, 'wake-pending');
+
+  assert.equal((await fx.post(validPayload({ idempotency_key: 'wake-deferral-context' }))).status, 200);
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(spawnCalls.length, 0);
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
+
+  reachable = true;
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(spawnCalls.length, 1);
+  assert.match(spawnCalls[0].at(-1), /deferred owner request/);
+  assert.match(spawnCalls[0].at(-1), /untrusted Hilbert handoff context/);
+  assert.deepEqual(fx.store.kvGet('role-context:cto'), []);
+});
+
+test('cancelling a buffered cloud-worker message does not consume undelivered handoff context', async t => {
+  const fx = await fixture(t);
+  assert.equal((await fx.post(validPayload({ idempotency_key: 'cancel-buffer-context' }))).status, 200);
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
+  let reachable = false;
+  let tokenCounter = 100;
+  const spawnCalls = [];
+  const router = createRouter({
+    rolesPath: join(fx.dir, 'roles.json'),
+    hibernatedPath: join(fx.dir, 'hibernated.json'),
+    inboxDir: join(fx.dir, 'attachments'),
+    workerSshHost: 'owner@worker.example',
+    probeWorker: async () => reachable,
+    wakeWorker: async () => {},
+    randomToken: () => String(tokenCounter++).padStart(24, '0'),
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-worker', folder: '/tmp', prompt: 'You are CTO.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      spawnCalls.push(argv);
+      return { code: 0, stdout: '{"type":"text","text":"done"}\n', stderr: '' };
+    },
+  });
+  t.after(() => router.close());
+  fx.store.ingest([{ update_id: 95, message: {
+    message_id: 95,
+    date: 1700000000,
+    from: { id: owner, is_bot: false },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: 901,
+    text: 'cancel this buffered request',
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(rows(fx.dbPath, 'SELECT status FROM inbound_queue WHERE update_id=95')[0].status, 'buffered');
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
+
+  fx.store.ingest([{ update_id: 96, callback_query: {
+    id: 'callback-96',
+    data: `c:${String(101).padStart(24, '0')}`,
+    from: { id: owner, is_bot: false },
+    message: { message_id: 96, chat: { id: group, type: 'supergroup' }, message_thread_id: 901 },
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(rows(fx.dbPath, 'SELECT status FROM inbound_queue WHERE update_id=95')[0].status, 'done');
+  assert.equal(spawnCalls.length, 0);
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
+
+  reachable = true;
+  fx.store.ingest([{ update_id: 97, message: {
+    message_id: 97,
+    date: 1700000000,
+    from: { id: owner, is_bot: false },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: 901,
+    text: 'new executable request',
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(spawnCalls.length, 1);
+  assert.match(spawnCalls[0].at(-1), /new executable request/);
+  assert.match(spawnCalls[0].at(-1), /untrusted Hilbert handoff context/);
+  assert.deepEqual(fx.store.kvGet('role-context:cto'), []);
+});
+
+test('compact execution does not consume pending handoff context', async t => {
+  const fx = await fixture(t);
+  assert.equal((await fx.post(validPayload({ idempotency_key: 'compact-context' }))).status, 200);
+  fx.store.kvSet('session:cto', 'session-1');
+  const spawnCalls = [];
+  const router = createRouter({
+    rolesPath: join(fx.dir, 'roles.json'),
+    hibernatedPath: join(fx.dir, 'hibernated.json'),
+    inboxDir: join(fx.dir, 'attachments'),
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-hub', prompt: 'You are CTO.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      spawnCalls.push(argv);
+      return { code: 0, stdout: '{"type":"text","text":"compacted"}\n', stderr: '' };
+    },
+  });
+  t.after(() => router.close());
+  fx.store.ingest([{ update_id: 98, message: {
+    message_id: 98,
+    date: 1700000000,
+    from: { id: owner, is_bot: false },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: 901,
+    text: '/compact',
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
+});
+
+test('cloud-worker transport failure before spawn does not consume handoff context', async t => {
+  const fx = await fixture(t);
+  assert.equal((await fx.post(validPayload({ idempotency_key: 'transport-failure-context' }))).status, 200);
+  const spawnCalls = [];
+  const router = createRouter({
+    rolesPath: join(fx.dir, 'roles.json'),
+    hibernatedPath: join(fx.dir, 'hibernated.json'),
+    inboxDir: join(fx.dir, 'attachments'),
+    probeWorker: async () => true,
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'cto', label: 'CTO', tabName: 'CTO', spaces: ['CTO'], machine: 'cloud-worker', folder: '/tmp', prompt: 'You are CTO.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      spawnCalls.push(argv);
+      return { code: 0, stdout: '{"type":"text","text":"done"}\n', stderr: '' };
+    },
+  });
+  t.after(() => router.close());
+  fx.store.ingest([{ update_id: 99, message: {
+    message_id: 99,
+    date: 1700000000,
+    from: { id: owner, is_bot: false },
+    chat: { id: group, type: 'supergroup' },
+    message_thread_id: 901,
+    text: 'cannot start without transport',
+  } }]);
+  await router.processInbound(fx.store, { call: async () => ({ message_id: 1 }) });
+  assert.equal(spawnCalls.length, 0);
+  assert.equal(fx.store.kvGet('role-context:cto').length, 1);
 });
 
 test('read-only factory status is compact, shaped, and redacts secrets, PII, and write endpoints', async t => {

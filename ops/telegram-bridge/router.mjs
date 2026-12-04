@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { executionFailureMessage, formatStatusLines, newReply, normalizeUsage, sanitizeErrorCode, startOf } from './commands.mjs';
 import { validWorkerSshHost } from './config.mjs';
-import { appendReplyContext, consumePendingRoleContext } from './context.mjs';
+import { appendReplyContext, consumePendingRoleContext, peekPendingRoleContext } from './context.mjs';
 
 import { registerMenu } from './telegram-api.mjs';
 
@@ -809,7 +809,12 @@ export function createRouter(deps) {
     const progress = beginProgress(store, api, chatId, threadId, role, updateId);
     const turn = { controller, startedAt: now(), updateId, progress, compact: options.compact === true, sessionEpoch: sessionEpoch(role.id) };
     turns.set(role.id, turn);
+    if (options.compact !== true) {
+      const pendingRoleContext = peekPendingRoleContext(store, role.id);
+      if (pendingRoleContext) text = `${text}\n\n${pendingRoleContext}`;
+    }
     let outcome;
+    let executionStarted = false;
     try {
       let argv;
       let cwd;
@@ -824,6 +829,7 @@ export function createRouter(deps) {
         cwd = typeof role.folder === 'string' && isAbsolute(role.folder) ? role.folder : undefined;
       }
       outcome = spawnImpl(argv, { cwd, signal: controller.signal });
+      executionStarted = true;
     } catch (error) {
       outcome = Promise.reject(error);
     }
@@ -833,6 +839,9 @@ export function createRouter(deps) {
       controller.abort();
       turns.delete(role.id);
       throw error;
+    }
+    if (executionStarted && options.compact !== true) {
+      try { consumePendingRoleContext(store, role.id); } catch {}
     }
     completeTurn(store, updateId, role, chatId, threadId, turn, outcome);
     return true;
@@ -1005,8 +1014,6 @@ export function createRouter(deps) {
       store.setInboundStatus(updateId, 'done');
       return;
     }
-    const pendingRoleContext = consumePendingRoleContext(store, role.id);
-    if (pendingRoleContext) text = `${text}\n\n${pendingRoleContext}`;
     await routeText(store, api, updateId, row.status, role, text, chatId, threadId);
   }
 

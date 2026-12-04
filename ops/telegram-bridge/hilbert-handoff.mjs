@@ -430,7 +430,7 @@ export async function createHilbertHandoffServer({
       });
       if (!record) throw typed('hilbert_handoff_conflict', 'hilbert handoff insert conflict');
       if (payload.kind === 'cto_brief' || payload.kind === 'spec_draft') {
-        appendPendingRoleContext(store, payload.targetTopic, hilbertContextEntry({
+        appendPendingRoleContext(store, target.route, hilbertContextEntry({
           kind: payload.kind,
           title: payload.title,
           summary: payload.summary,
