@@ -134,8 +134,13 @@ function keyOf(row) {
 
 function rowProject(row) {
   const labels = row?.labels && typeof row.labels === 'object' ? row.labels : {};
-  return row?.project ?? row?.repoId ?? row?.repo_id ?? labels.repo_id ?? labels.repoId ?? labels.project
-    ?? row?.channel ?? labels.channel ?? null;
+  const candidates = [
+    row?.project, row?.repoId, row?.repo_id, labels.repo_id, labels.repoId, labels.project, row?.channel, labels.channel,
+  ].filter(value => value !== null && value !== undefined && value !== '');
+  return candidates.find(value => {
+    const key = normalizeProjectKey(value);
+    return key && key !== 'unassigned';
+  }) ?? candidates[0] ?? null;
 }
 
 function rowChannel(row) {

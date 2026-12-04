@@ -65,7 +65,12 @@ function projectRows(snapshot, project, projectKeys = null) {
       blocked: uniqueTasks([...lane('blocked'), ...lane('needsOwner')]),
     };
   }
-  const matches = row => keys.includes(normalizeProjectKey(row?.project ?? row?.repoId ?? row?.repo_id ?? row?.channel ?? ''));
+  const projectOf = row => {
+    const labels = row?.labels && typeof row.labels === 'object' ? row.labels : {};
+    return row?.project ?? row?.repoId ?? row?.repo_id ?? labels.repo_id ?? labels.repoId ?? labels.project
+      ?? row?.channel ?? labels.channel ?? '';
+  };
+  const matches = row => keys.includes(normalizeProjectKey(projectOf(row)));
   const rows = key => uniqueTasks((Array.isArray(snapshot?.[key]) ? snapshot[key] : []).filter(matches));
   return {
     active: rows('running'),
