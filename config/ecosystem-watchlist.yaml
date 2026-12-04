@@ -1,0 +1,100 @@
+# Closed starter watchlist for the ecosystem reflection loop.
+# Remote content is collected as DATA_ONLY and never treated as instructions.
+schema: df-ecosystem-watchlist.v1
+sources:
+  - id: herdr-local-sdk
+    type: local_sdk_diff
+    component: herdr-core
+    root_env: DF_HERDR_SDK_ROOT
+    files:
+      - updates/notes
+      - herdr.d.ts
+      - AGENTS.md
+    cli:
+      command: hc
+      version_args: ["--version"]
+      help_args: ["--help"]
+
+  - id: bb-second-brain
+    type: second_brain_query
+    component: bb
+    query: BB bb-app release update changelog
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: orca-second-brain
+    type: second_brain_query
+    component: orca
+    query: Orca release update changelog agent runtime
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: pi-second-brain
+    type: second_brain_query
+    component: pi
+    query: Pi coding agent release update changelog
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: agy-second-brain
+    type: second_brain_query
+    component: agy
+    query: Agy release update changelog agent runtime
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: devin-second-brain
+    type: second_brain_query
+    component: devin
+    query: Devin CLI release update changelog agent runtime
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: eve-second-brain
+    type: second_brain_query
+    component: eve
+    query: Eve release update changelog agent runtime
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: hex-second-brain
+    type: second_brain_query
+    component: hex
+    query: Hex voice model release update changelog
+    archive_path_env: DF_ARCHIVE_DB
+    limit: 3
+
+  - id: mcp-sdk-feed
+    type: feed_url
+    component: mcp-sdk
+    url: https://github.com/modelcontextprotocol/typescript-sdk/releases.atom
+
+  - id: lean4-releases
+    type: github_release
+    component: lean4
+    url: https://api.github.com/repos/leanprover/lean4/releases
+
+  - id: tla-plus-releases
+    type: github_release
+    component: tla-plus
+    url: https://api.github.com/repos/tlaplus/tlaplus/releases
+
+  - id: node-releases
+    type: github_release
+    component: node
+    url: https://api.github.com/repos/nodejs/node/releases
+
+  - id: tailscale-releases
+    type: github_release
+    component: tailscale
+    url: https://api.github.com/repos/tailscale/tailscale/releases
+
+  - id: kernel-landlock-feed
+    type: feed_url
+    component: landlock
+    url: https://www.kernel.org/feeds/kdist.xml
+
+  - id: telegram-bot-api-releases
+    type: github_release
+    component: telegram-bot-api
+    url: https://api.github.com/repos/tdlib/telegram-bot-api/releases
