@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { sanitizeIntakeText } from './inbox.mjs';
+import { normalizeProjectKey } from './project-key.mjs';
 import { chronicleEvents, healthyDaemonProgress, silentStallAlerts } from './silent-stall-visibility.mjs';
+
+export { normalizeProjectKey } from './project-key.mjs';
 
 export const DEFAULT_TOPIC_ROUTES = Object.freeze({
   darkfactory: 'darkfactory',
@@ -21,13 +24,6 @@ function typed(code, message) {
 
 function clean(value, limit = 240) {
   return sanitizeIntakeText(String(value ?? ''), limit).replaceAll('\n', ' ').trim();
-}
-
-export function normalizeProjectKey(value) {
-  if (typeof value !== 'string') return null;
-  const cleaned = value.trim().toLowerCase().replaceAll('_', '-').replaceAll(' ', '-');
-  if (!cleaned) return null;
-  return cleaned.split('/')[0].trim() || null;
 }
 
 function topicSlug(value) {
@@ -457,10 +453,11 @@ export function createAlertsRouter({ routesPath = null, now = Date.now } = {}) {
         message: detail ? `Board read failed: ${detail}` : 'Board read failed',
       }], { complete: false });
     }
-    const result = syncAlerts(store, snapshotAlerts(snapshot, { nowMs: now() }), {
+    const nowMs = now();
+    const result = syncAlerts(store, snapshotAlerts(snapshot, { nowMs }), {
       complete: true,
       preserveMissing: row => row.state === 'silent-stall' && row.epoch_key === 'repeated_tick_error' &&
-        (!row.project || !healthyDaemonProgress(snapshot, row.project)),
+        (!row.project || !healthyDaemonProgress(snapshot, row.project, { nowMs })),
     });
     let chronicled = 0;
     const chronicleErrors = [];

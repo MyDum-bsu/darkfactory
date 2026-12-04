@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeProjectKey } from './project-key.mjs';
 
 const TICK_ERROR_STALL_MS = 5 * 60 * 1000;
 const READY_STALL_MS = 10 * 60 * 1000;
@@ -35,10 +36,19 @@ function daemonEventName(event) {
   return null;
 }
 
-export function healthyDaemonProgress(snapshot, project) {
-  const wanted = clean(project ?? '', 80);
-  return (Array.isArray(snapshot?.eventsTail) ? snapshot.eventsTail : []).some(event =>
-    daemonEventName(event) === 'tick' && (!wanted || projectOf(event) === wanted));
+export function healthyDaemonProgress(snapshot, project, { nowMs = ms(snapshot?.ts) ?? Date.now() } = {}) {
+  const wanted = normalizeProjectKey(project);
+  if (!wanted) return false;
+  const events = Array.isArray(snapshot?.eventsTail) ? snapshot.eventsTail : [];
+  let latest = null;
+  for (const [index, event] of events.entries()) {
+    const at = ms(event?.ts ?? event?.at ?? event?.timestamp);
+    if (at === null || at > nowMs) continue;
+    const name = daemonEventName(event);
+    if (name === null || normalizeProjectKey(projectOf(event)) !== wanted) continue;
+    if (!latest || at > latest.at || (at === latest.at && index > latest.index)) latest = { at, index, name };
+  }
+  return latest?.name === 'tick';
 }
 
 export function silentStallAlerts(snapshot, { nowMs = ms(snapshot?.ts) ?? Date.now() } = {}) {

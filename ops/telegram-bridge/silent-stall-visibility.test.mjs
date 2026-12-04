@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createAlertsRouter } from './alerts-router.mjs';
 import { openStore } from './store.mjs';
-import { chronicleEvents, silentStallAlerts } from './silent-stall-visibility.mjs';
+import { chronicleEvents, healthyDaemonProgress, silentStallAlerts } from './silent-stall-visibility.mjs';
 
 const iso = ms => new Date(ms).toISOString();
 const tickError = (ms, code, project = 'darkfactory') => ({ ts: iso(ms), kind: 'daemon.tick_error', project,
@@ -17,6 +17,21 @@ test('level 0 emits no notice for healthy working and checking ticks', () => {
   const snapshot = { ts: iso(100_000), eventsTail: [tick(0), tick(60_000)], boardExplorer: { projects: [] }, telemetry: { attempts: [] } };
   assert.deepEqual(silentStallAlerts(snapshot, { nowMs: 100_000 }), []);
   assert.deepEqual(chronicleEvents(snapshot), []);
+});
+
+test('healthy daemon progress requires the latest bounded daemon event and normalizes project keys', () => {
+  const failure = [tick(0), tickError(10_000, 'integration_seed_mismatch')];
+  assert.equal(healthyDaemonProgress({ eventsTail: failure }, 'darkfactory', { nowMs: 320_000 }), false);
+  const recovered = [...failure, tick(320_000)];
+  assert.equal(healthyDaemonProgress({ eventsTail: recovered }, 'darkfactory', { nowMs: 320_000 }), true);
+  const futureOnly = [tickError(10_000, 'integration_seed_mismatch'), tick(321_000)];
+  assert.equal(healthyDaemonProgress({ eventsTail: futureOnly }, 'darkfactory', { nowMs: 320_000 }), false);
+  const otherDaemonState = [...recovered, { ts: iso(330_000), kind: 'daemon.notice', project: 'darkfactory' }];
+  assert.equal(healthyDaemonProgress({ eventsTail: otherDaemonState }, 'darkfactory', { nowMs: 330_000 }), false);
+  for (const [channel, wanted] of [['darkfactory/pilot', 'darkfactory'], ['iva_bot', 'iva-bot']]) {
+    const snapshot = { eventsTail: [{ ts: iso(320_000), kind: 'daemon.tick', project: 'proj_df01', channel }] };
+    assert.equal(healthyDaemonProgress(snapshot, wanted, { nowMs: 320_000 }), true);
+  }
 });
 
 test('level 1 chronicles completion and automatic transient recovery once with silent notification shape', () => {
@@ -103,7 +118,8 @@ test('alerts router sends loud deduplicated stall alerts and silent chronicles t
       detail: { phase: 'resume', attempt: 1, maxAttempts: 3, reason_code: 'provider_transient', outcome: 'recovered' } },
     tickError(10_000, 'integration_seed_mismatch'), tickError(120_000, 'integration_seed_mismatch'), tickError(311_000, 'integration_seed_mismatch'),
   ];
-  const router = createAlertsRouter({ now: () => 311_000 });
+  let clock = 311_000;
+  const router = createAlertsRouter({ now: () => clock });
   const first = router.processSnapshot(store, { ts: iso(311_000), eventsTail: events, boardExplorer: { projects: [] } });
   assert.equal(first.sent, 1);
   assert.equal(first.chronicled, 2);
@@ -121,6 +137,7 @@ test('alerts router sends loud deduplicated stall alerts and silent chronicles t
   assert.equal(repeat.chronicled, 0);
   const withoutEvidence = router.processSnapshot(store, { ts: iso(312_000), eventsTail: [], boardExplorer: { projects: [] } });
   assert.equal(withoutEvidence.resolved, 0, 'missing tail evidence alone is not proof of recovery');
+  clock = 320_000;
   const healthy = { ts: iso(320_000), eventsTail: [tick(320_000)], boardExplorer: { projects: [] } };
   const cleared = router.processSnapshot(store, healthy);
   assert.equal(cleared.resolved, 1);
@@ -144,14 +161,26 @@ test('alerts router uses its clock for stall thresholds and routes internal proj
   assert.equal(early.sent, 0);
   assert.equal(early.active, 0);
 
+  const routedError = at => ({ ts: iso(at), kind: 'daemon.tick_error', project: 'proj_df01', channel: 'darkfactory/pilot',
+    detail: { code: 'integration_seed_mismatch' } });
+  const routedTick = at => ({ ts: iso(at), kind: 'daemon.tick', project: 'proj_df01', channel: 'darkfactory/pilot' });
   const productionEvents = [
-    { ts: iso(0), kind: 'daemon.tick_error', project: 'proj_df01', channel: 'darkfactory', detail: { code: 'integration_seed_mismatch' } },
-    { ts: iso(301_000), kind: 'daemon.tick_error', project: 'proj_df01', channel: 'darkfactory', detail: { code: 'integration_seed_mismatch' } },
-    { ts: iso(302_000), kind: 'completed', project: 'proj_df01', channel: 'darkfactory', task_id: '44', epoch: 2, attempt_id: 'a', detail: { sha: 'abc' } },
+    routedError(0), routedError(301_000),
+    { ts: iso(302_000), kind: 'completed', project: 'proj_df01', channel: 'darkfactory/pilot', task_id: '44', epoch: 2, attempt_id: 'a', detail: { sha: 'abc' } },
   ];
-  const router = createAlertsRouter({ now: () => 302_000 });
+  let clock = 302_000;
+  const router = createAlertsRouter({ now: () => clock });
   const result = router.processSnapshot(store, { ts: iso(302_000), eventsTail: productionEvents, boardExplorer: { projects: [] } });
   assert.deepEqual(result.errors, []);
   assert.equal(result.sent, 1);
   assert.equal(result.chronicled, 1);
+
+  clock = 312_000;
+  const stillFailing = router.processSnapshot(store, { ts: iso(312_000),
+    eventsTail: [routedTick(0), routedError(10_000)], boardExplorer: { projects: [] } });
+  assert.equal(stillFailing.resolved, 0, 'a stale tick before the latest tick_error is not recovery');
+  clock = 320_000;
+  const recovered = router.processSnapshot(store, { ts: iso(320_000),
+    eventsTail: [routedTick(320_000)], boardExplorer: { projects: [] } });
+  assert.equal(recovered.resolved, 1, 'normalized project keys resolve on the latest healthy tick');
 });
