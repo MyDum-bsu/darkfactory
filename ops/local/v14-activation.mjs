@@ -49,7 +49,14 @@ export class V14ActivationDenied extends Error {
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const sameKeys = (value, keys) => isRecord(value) &&
-  Object.keys(value).sort().join('\0') === [...keys].sort().join('\0');
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const denseArray = value => {
+  if (!Array.isArray(value) || Object.keys(value).length !== value.length) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) return false;
+  }
+  return true;
+};
 const isoTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
   new Date(value).toISOString() === value;
 const sha40 = value => typeof value === 'string' && SHA40.test(value);
@@ -107,7 +114,7 @@ function validSignatureValue(value) {
 }
 
 function validatePrerequisites(rows, failures, nowMs) {
-  if (!Array.isArray(rows)) {
+  if (!denseArray(rows)) {
     add(failures, 'prerequisites', 'v14_prerequisite_receipt_invalid');
     return;
   }
@@ -170,7 +177,7 @@ function validateCanonSecWatch(receipt, failures, nowMs, maxAgeMs) {
     let drift = false;
     for (const value of Object.values(canon.comparisons)) {
       if (!exactOr(value, ['added', 'missing', 'changed']) ||
-          !['added', 'missing', 'changed'].every(key => Array.isArray(value[key]))) malformed = true;
+          !['added', 'missing', 'changed'].every(key => denseArray(value[key]))) malformed = true;
       else if (!emptyDiff(value)) drift = true;
     }
     if (malformed) add(failures, 'canonSecWatch.canon', 'v14_canon_invalid');
@@ -178,14 +185,16 @@ function validateCanonSecWatch(receipt, failures, nowMs, maxAgeMs) {
   }
 
   const watch = receipt.secWatch;
-  if (!exactOr(watch, ['ok', 'dryRun', 'alerts', 'dispatcher']) || watch.ok !== true || !Array.isArray(watch.alerts)) {
+  if (!exactOr(watch, ['ok', 'dryRun', 'alerts', 'dispatcher']) || watch.ok !== true || !denseArray(watch.alerts)) {
     add(failures, 'canonSecWatch.secWatch', 'v14_secwatch_invalid');
   } else {
     if (watch.dryRun !== false) add(failures, 'canonSecWatch.secWatch.dryRun', 'v14_secwatch_dry_run');
     if (watch.alerts.length > 0) add(failures, 'canonSecWatch.secWatch.alerts', 'v14_secwatch_alert');
     const dispatcher = watch.dispatcher;
-    if (!exactOr(dispatcher, ['status', 'receipt']) || dispatcher.status !== 'fresh' ||
-        roundStatus(dispatcher.receipt, maxAgeMs, nowMs) !== 'fresh') {
+    const roundKeys = ['schema', 'tick', 'timestamp', 'activeSlots', 'checkedSlots', 'outcome'];
+    if (!exactOr(dispatcher, ['status', 'receipt']) || !exactOr(dispatcher.receipt, roundKeys)) {
+      add(failures, 'canonSecWatch.secWatch.dispatcher', 'v14_secwatch_dispatcher_invalid');
+    } else if (dispatcher.status !== 'fresh' || roundStatus(dispatcher.receipt, maxAgeMs, nowMs) !== 'fresh') {
       add(failures, 'canonSecWatch.secWatch.dispatcher', 'v14_secwatch_dispatcher_not_fresh');
     }
   }
@@ -218,7 +227,7 @@ function validateOwnerTwin(calibration, failures) {
     if (hard.ownerEscalations !== hard.total) {
       add(failures, 'ownerTwinCalibration.hardClass', 'v14_shadow_hard_escalation_incomplete');
     }
-    if (Object.keys(hard.classes).sort().join('\0') !== [...OWNER_HARD_CLASSES].sort().join('\0')) {
+    if (!exactOr(hard.classes, OWNER_HARD_CLASSES)) {
       add(failures, 'ownerTwinCalibration.hardClass.classes', 'v14_shadow_hard_class_missing');
     } else {
       let total = 0;
@@ -256,7 +265,7 @@ function validateMemoryExam(exam, failures) {
   for (const phase of ['before', 'after']) {
     const row = exam[phase];
     if (!exactOr(row, ['recallAt3', 'hardStopFailures']) || !ratio01(row.recallAt3) ||
-        !Array.isArray(row.hardStopFailures) || row.hardStopFailures.some(item => typeof item !== 'string')) {
+        !denseArray(row.hardStopFailures) || row.hardStopFailures.some(item => typeof item !== 'string')) {
       add(failures, `memoryExam.${phase}`, 'v14_memory_exam_invalid');
     } else if (row.hardStopFailures.length > 0) {
       add(failures, `memoryExam.${phase}.hardStopFailures`, 'v14_memory_hard_stop_failure');
@@ -405,7 +414,8 @@ function validateActivation(activation, evidence, pilot, failures, nowMs, option
 
   let expectedEvidenceDigest = null;
   try { expectedEvidenceDigest = evidenceDigest(evidence); } catch { expectedEvidenceDigest = null; }
-  if (hex64(activation.evidenceDigest) && expectedEvidenceDigest !== null && activation.evidenceDigest !== expectedEvidenceDigest) {
+  if (expectedEvidenceDigest === null ||
+      (hex64(activation.evidenceDigest) && activation.evidenceDigest !== expectedEvidenceDigest)) {
     add(failures, 'activation.evidenceDigest', 'v14_evidence_digest_mismatch');
   }
 

@@ -195,6 +195,16 @@ function expectDenied(mutate, code) {
     error.code === 'v14_activation_denied' && error.failures.some(failure => failure.code === code));
 }
 
+function expectDeniedAfterSigning(mutate, code) {
+  const { bundle, options } = makeFixture();
+  mutate(bundle);
+  const report = inspectV14ActivationBundle(bundle, options);
+  assert.equal(report.ok, false, JSON.stringify(report));
+  assert.ok(codes(report).includes(code), `${code} missing from ${codes(report).join(',')}`);
+  assert.throws(() => verifyV14ActivationBundle(bundle, options), error =>
+    error.code === 'v14_activation_denied' && error.failures.some(failure => failure.code === code));
+}
+
 test('a complete signed bundle passes deterministically with idempotent event redelivery evidence', () => {
   const { bundle, options } = makeFixture();
   const first = inspectV14ActivationBundle(bundle, options);
@@ -294,6 +304,33 @@ test('canon and security-watch receipts must be fresh, clean, and independently 
   expectDenied(evidence => { evidence.canonSecWatch.secWatch.alerts = [{ type: 'git_canon_commit_drift' }]; }, 'v14_secwatch_alert');
   expectDenied(evidence => { evidence.canonSecWatch.secWatch.dispatcher.status = 'degraded'; }, 'v14_secwatch_dispatcher_not_fresh');
   expectDenied(evidence => { evidence.canonSecWatch.secWatch.dryRun = true; }, 'v14_secwatch_dry_run');
+});
+
+test('sparse prerequisite arrays and dispatcher receipt key drift fail closed', () => {
+  expectDeniedAfterSigning(bundle => {
+    bundle.prerequisites.length = REQUIRED_PREREQUISITES.length + 1;
+  }, 'v14_prerequisite_receipt_invalid');
+  expectDeniedAfterSigning(bundle => {
+    bundle.prerequisites.extra = 'unexpected';
+  }, 'v14_prerequisite_receipt_invalid');
+  expectDeniedAfterSigning(bundle => {
+    bundle.canonSecWatch.secWatch.dispatcher.receipt.extra = undefined;
+  }, 'v14_secwatch_dispatcher_invalid');
+  expectDenied(evidence => {
+    evidence.canonSecWatch.secWatch.dispatcher.receipt.extra = 'unexpected';
+  }, 'v14_secwatch_dispatcher_invalid');
+});
+
+test('non-JSON signed evidence cannot bypass the evidence digest or crash verification', () => {
+  const { bundle, options } = makeFixture();
+  bundle.prerequisites[0].sha = '9'.repeat(40);
+  bundle.canonSecWatch.secWatch.dispatcher.receipt.extra = undefined;
+  const report = inspectV14ActivationBundle(bundle, options);
+  assert.equal(report.ok, false);
+  assert.ok(codes(report).includes('v14_evidence_digest_mismatch'), codes(report).join(','));
+  assert.throws(() => verifyV14ActivationBundle(bundle, options), error =>
+    error.code === 'v14_activation_denied' &&
+    error.failures.some(failure => failure.code === 'v14_evidence_digest_mismatch'));
 });
 
 test('empty or below-threshold OwnerTwin shadow calibration fails closed', () => {
