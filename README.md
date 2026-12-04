@@ -4,6 +4,11 @@
 
 ## Архитектура и конвейер приёмки
 
+![Darkfactory — Автономный конвейер верифицированной разработки](docs/architecture-sketchnote.jpg)
+
+<details>
+<summary>Текстовая схема пайплайна (Mermaid)</summary>
+
 ```mermaid
 flowchart LR
     Spec["Spec + Digest Pin (--spec-digest, allowed_paths)"] --> Board["Board Queue (Dependencies, Leases)"]
@@ -15,6 +20,8 @@ flowchart LR
     L2 -->|"Findings"| Rework
     Rework --> Worker
 ```
+
+</details>
 
 Три облачных узла:
 
