@@ -3,7 +3,7 @@ import test from 'node:test';
 import { memoryBoardSdk } from './board-test-fixture.mjs';
 import { createDispatcher } from './dispatcher.mjs';
 import { createBoardObserver } from '../ops/control-room/board-observer.mjs';
-import { nativeBoardPort, isDefinitiveClaimLoss, isTransientBoardError, eventSnapshots } from './native-board.mjs';
+import { nativeBoardPort, isDefinitiveClaimLoss, isTransientBoardError, eventSnapshots, boardTransientRetry } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
 
 let sdk;
@@ -364,13 +364,13 @@ test('verifyHeld preserves the held capability through transient renew failures 
       },
     };
   };
-  const port = nativeBoardPort(ported, { channel: 'pilot', lease: 60 });
+  const port = nativeBoardPort(ported, { channel: 'pilot', lease: 60, retryBackoffMs: [1, 2, 3] });
   const claimed = await port.claim(task.id);
-  await assert.rejects(port.verifyHeld(task.id, claimed.epoch), /temporary network timeout/);
-  await assert.rejects(port.verifyHeld(task.id, claimed.epoch), /HTTP 503/);
+  // Both injected transient drops are absorbed inside one bounded lease proof:
+  // the capability is never deleted for a network-class failure.
   const held = await port.verifyHeld(task.id, claimed.epoch);
   assert.equal(held.epoch, claimed.epoch);
-  assert.equal(renews, 3, 'transient failures did not delete the held capability');
+  assert.equal(renews, 3, 'transient failures retried within one bounded proof, capability held');
   definitiveLoss = true;
   await assert.rejects(port.verifyHeld(task.id, claimed.epoch), /claim_lost/);
   await assert.rejects(port.verifyHeld(task.id, claimed.epoch), /no native claim is held/);
@@ -688,4 +688,39 @@ test('no transient retry on definitive claim loss or client auth errors', async 
     await assert.rejects(port.verifyHeld('task-1', claim.epoch), undefined, name);
     assert.equal(calls.renew, 1, `${name}: exactly one attempt, zero retries`);
   }
+});
+
+test('an invalid transient retry policy fails closed before any Board effect', async () => {
+  for (const bad of [{ retryBackoffMs: [-1] }, { retryBackoffMs: [] }, { retryBackoffMs: [1.5] },
+    { retryBackoffMs: 'fast' }, { retrySleep: 42 }]) {
+    const { handle, calls } = syntheticLeaseBoard();
+    const port = nativeBoardPort(handle, { channel: 'ch', ...bad });
+    await assert.rejects(port.lookup('task-1'), /invalid_transient_retry_policy/, JSON.stringify(bad));
+    assert.equal(calls.thread, 0, 'misconfiguration never reaches the Board');
+    assert.equal(calls.renew, 0, 'misconfiguration never reaches the Board');
+  }
+});
+
+test('boardTransientRetry passes success through and applies the injected backoff in order', async () => {
+  const waits = [];
+  const sleep = async ms => { waits.push(ms); };
+  let calls = 0;
+  const value = await boardTransientRetry(async () => {
+    calls++;
+    if (calls < 3) throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    return 'recovered';
+  }, { backoffMs: [5, 9, 17], sleep });
+  assert.equal(value, 'recovered');
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [5, 9], 'one wait before each retry, none after success');
+  const clean = await boardTransientRetry(async () => 'first-try', { sleep });
+  assert.equal(clean, 'first-try');
+  assert.deepEqual(waits, [5, 9], 'a clean attempt never waits');
+  const failing = async () => { throw new Error("the board didn't answer: fetch failed"); };
+  await assert.rejects(boardTransientRetry(failing, { maxAttempts: 3, backoffMs: [1], sleep }),
+    /fetch failed/);
+  assert.deepEqual(waits, [5, 9, 1, 1], 'exhaustion waits once per retry, never after the last attempt');
+  const definitive = async () => { throw Object.assign(new Error('claim_lost'), { code: 'claim_lost' }) };
+  await assert.rejects(boardTransientRetry(definitive, { backoffMs: [1], sleep }), /claim_lost/);
+  assert.equal(waits.length, 4, 'definitive loss never waits for a retry');
 });
