@@ -187,7 +187,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         ...(observed.reason === undefined ? {} : { reason: observed.reason }),
         ...(observed.status === undefined ? {} : { status: observed.status }),
         ...(observed.until === undefined ? {} : { until: observed.until }),
-        ...(observed.retryAfterMs === undefined ? {} : { retryAfterMs: observed.retryAfterMs }) };
+        ...(observed.retryAfterMs === undefined ? {} : { retryAfterMs: observed.retryAfterMs }),
+        ...(observed.resetAtMs === undefined ? {} : { resetAtMs: observed.resetAtMs }) };
       activity.lastTurn = { after, result };
       return result;
     },

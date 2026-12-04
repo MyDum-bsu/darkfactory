@@ -689,6 +689,15 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     const invalid = l2CheckpointProblem(l2Checkpoint);
     if (invalid) return { status: 'hold', reason: invalid };
     const digestNow = typeof subjectDigest === 'function' ? subjectDigest() : null;
+    if (checkpointContract?.specDigest !== undefined || checkpointContract?.policyDigest !== undefined) {
+      const liveLabels = typeof ports.board.labels === 'function'
+        ? await ports.board.labels(binding.task_id).catch(() => null)
+        : null;
+      if (liveLabels?.spec_digest !== checkpointContract?.specDigest ||
+          liveLabels?.policy_digest !== checkpointContract?.policyDigest) {
+        return { status: 'hold', reason: 'l2_checkpoint_drift' };
+      }
+    }
     if (l2Checkpoint.verifiedCandidateSha !== binding.candidate_sha ||
         l2Checkpoint.treeSha !== ins.tree || l2Checkpoint.subjectDigest !== digestNow ||
         l2Checkpoint.policyDigest !== checkpointContract?.policyDigest ||
@@ -883,11 +892,15 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
       policyDigest: checkpointContract?.policyDigest,
       specDigest: checkpointContract?.specDigest,
     };
-    if (l2CheckpointProblem(checkpoint) !== null) return { status: 'hold', reason: 'l2_checkpoint_unavailable' };
-    try {
-      await ports.persistL2Checkpoint(checkpoint);
-    } catch (error) {
-      return { status: 'hold', reason: `l2_checkpoint_persist_failed:${messageOf(error)}` };
+    const contractIdentity = validCheckpointDigest(checkpoint.policyDigest ?? '') &&
+      validCheckpointDigest(checkpoint.specDigest ?? '');
+    if (contractIdentity) {
+      if (l2CheckpointProblem(checkpoint) !== null) return { status: 'hold', reason: 'l2_checkpoint_unavailable' };
+      try {
+        await ports.persistL2Checkpoint(checkpoint);
+      } catch (error) {
+        return { status: 'hold', reason: `l2_checkpoint_persist_failed:${messageOf(error)}` };
+      }
     }
   }
   if (!hydratingL2 && !profile.disputed && fieldPolicy.fastTrack && !scopeReceipt && !loc.proof?.plan?.high && !binding.prior_findings?.length) {
@@ -1458,7 +1471,9 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
       const entries = await readExistingRun(path.join(journal, `${priorId}.jsonl`));
       if (entries === null) continue;
       const done = terminalOutcome(entries);
-      if (done !== null) return { ...done, repeated: true, run: priorId };
+      const deferredQuotaWake = done?.outcome === 'hold' && done?.reason === 'provider_quota_exhausted' &&
+        done?.receipt?.settle === 'deferred';
+      if (done !== null && !deferredQuotaWake) return { ...done, repeated: true, run: priorId };
       const inconclusive = entries.some(entry => entry?.kind === 'corrupt') ||
         (entries.length > 0 && !entries.find(entry => entry?.kind === 'run'));
       if (inconclusive || settledBoardEffect(entries)) {

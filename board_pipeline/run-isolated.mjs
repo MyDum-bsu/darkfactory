@@ -414,7 +414,8 @@ export async function advanceQuotaAware(options, quotaStatePath) {
   const indexOf = spec => triads?.findIndex(t => t.worker.provider === spec?.provider && t.worker.model === spec?.model) ?? -1;
   const onQuotaRefusal = quotaStatePath && (async (worker, refusal) => {
     const now = (options.now ?? Date.now)();
-    const signal = classifyTransientFailure({ reason: refusal.reason, until: refusal.until, retryAfterMs: refusal.retryAfterMs, nowMs: now });
+    const signal = classifyTransientFailure({ reason: refusal.reason, until: refusal.until,
+      retryAfterMs: refusal.retryAfterMs, resetAtMs: refusal.resetAtMs, nowMs: now });
     if (!signal.recoverable) throw new Error('quota_cooldown_invalid');
     await recordQuotaCooldown(quotaStatePath, worker, { reason: refusal.reason, now, cooldownUntilMs: now + signal.retryAfterMs });
   });
@@ -1372,7 +1373,17 @@ async function execute() {
           // снимается: ненастроенные phases ограничены только общим
           // deadline, а не чужим фазовым бюджетом.
           attemptSignals.leavePhase();
+          if (proofPlan === undefined) proofPlan = await proofPlanFor(handoff);
           if (ab?.arm === 'foreman' || foreman) {
+            if (diff === undefined) {
+              diff = ab ? await inspectPilotDiff(ab, { git: rawGit, base: route.base, candidate: handoff.candidate_sha })
+                : await foremanDiff({ git: rawGit, base: route.base, candidate: handoff.candidate_sha });
+            }
+            if (localEvidence === undefined) {
+              const checkpointEvidence = controllerOptions?.l2Checkpoint?.l1Evidence;
+              if (checkpointEvidence === undefined) throw new Error('l1_checkpoint_evidence_missing');
+              localEvidence = { sha: handoff.candidate_sha, ok: true, evidence: checkpointEvidence };
+            }
             // Доверенные артефакты под verifier каждой стадии: 'inventory'
             // и 'change-set' измеряются фактически, прочие — fail-closed.
             const readArtifact = foremanArtifacts({ candidate: handoff.candidate_sha, diff, localEvidence,

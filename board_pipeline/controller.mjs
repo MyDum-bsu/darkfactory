@@ -840,6 +840,15 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return stopL2WakeWith('l2_checkpoint_invalid');
     }
     if (now() < record.resumeAt) return visible();
+    if (record.contract?.spec_digest !== undefined || record.contract?.policy_digest !== undefined) {
+      const labels = typeof board.labels === 'function'
+        ? await board.labels(record.taskId ?? route.taskId).catch(() => null)
+        : null;
+      if (labels?.spec_digest !== record.contract?.spec_digest ||
+          labels?.policy_digest !== record.contract?.policy_digest) {
+        return stopL2WakeWith('l2_checkpoint_drift');
+      }
+    }
     if (typeof workerRuntime.inspectWorktree !== 'function') {
       return stopL2WakeWith('l2_checkpoint_subject_unverified');
     }
@@ -854,7 +863,9 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   }
   let recoveredChecking = false;
   if (IN_FLIGHT.has(record.phase)) {
-    if (record.phase === 'checking' && recoverInterruptedChecking === true &&
+    const l2QuotaWake = record.phase === 'checking' && record.receipt?.kind === 'resume' &&
+      record.receipt?.confirmed === 'l2_quota_wake';
+    if (record.phase === 'checking' && (recoverInterruptedChecking === true || l2QuotaWake) &&
         await interruptedCheckingRecoverable()) {
       recoveredChecking = true;
     } else {
