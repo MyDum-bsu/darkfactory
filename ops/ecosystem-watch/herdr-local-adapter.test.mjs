@@ -140,6 +140,29 @@ test('Herdr API extraction captures balanced object types and accepts semicolon-
   assert.equal(semicolonFree.after, 'function after(): void');
 });
 
+test('Herdr API extraction terminates exports before enclosing ambient module braces', () => {
+  const symbols = extractApiSymbols([
+    'declare module "herdr" {',
+    '  export interface Beta {',
+    '    id: string;',
+    '  }',
+    '  export type Mode = "a" | "b"',
+    '}',
+    '',
+  ].join('\n'));
+  assert.equal(symbols.Beta, 'interface Beta { id: string; }');
+  assert.equal(symbols.Mode, 'type Mode = "a" | "b"');
+
+  const sameLineClose = extractApiSymbols([
+    'declare module "herdr" {',
+    '  export interface Gamma { id: string; } }',
+    '',
+  ].join('\n'));
+  assert.equal(sameLineClose.Gamma, 'interface Gamma { id: string; }');
+  const sameLineTypeClose = extractApiSymbols('declare module "herdr" {\n  export type Mode = "a" }\n');
+  assert.equal(sameLineTypeClose.Mode, 'type Mode = "a"');
+});
+
 test('Herdr snapshot rejects intermediate symbolic links instead of escaping the configured root', async t => {
   const root = await mkdtemp(join(tmpdir(), 'herdr-root-'));
   const outside = await mkdtemp(join(tmpdir(), 'herdr-outside-'));

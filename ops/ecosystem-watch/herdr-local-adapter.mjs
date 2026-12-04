@@ -31,12 +31,13 @@ export function extractApiSymbols(declarationText) {
   const lines = declarationText.split('\n');
   const objectLikeKinds = new Set(['class', 'interface', 'namespace', 'enum']);
   const continuationEnd = /(?:[=(<[,|&?:.]|\b(?:extends|implements|in|of)\b|=>)$/;
-  const continuationStart = /^(?:[|&),.>\]}?:]|=>|\b(?:extends|implements|in|of)\b)/;
-  const boundaryStart = /^(?:$|\/\/|\/\*|\*\/|@|export\b|declare\b|import\b|type\b|interface\b|class\b|function\b|const\b|let\b|var\b|namespace\b|enum\b)/;
+  const continuationStart = /^(?:[|&,.>?:]|=>|\b(?:extends|implements|in|of)\b)/;
+  const boundaryStart = /^(?:$|[\)\]\}]|\/\/|\/\*|\*\/|@|export\b|declare\b|import\b|type\b|interface\b|class\b|function\b|const\b|let\b|var\b|namespace\b|enum\b)/;
 
-  const scanLine = (line, state) => {
+  const scanLine = (line, state, objectLike) => {
     let clean = '';
     let terminated = false;
+    let externalBoundary = false;
     for (let position = 0; position < line.length; position += 1) {
       const char = line[position];
       const next = line[position + 1];
@@ -60,11 +61,18 @@ export function extractApiSymbols(declarationText) {
         position += 1;
         continue;
       }
-      clean += char;
       if (char === "'" || char === '"' || char === '`') {
+        clean += char;
         state.quote = char;
         continue;
       }
+      if ((char === '}' && state.braceDepth === 0) ||
+          (char === ')' && state.parenDepth === 0) ||
+          (char === ']' && state.bracketDepth === 0)) {
+        externalBoundary = true;
+        break;
+      }
+      clean += char;
       if (char === '{') {
         state.braceDepth += 1;
         state.sawBrace = true;
@@ -76,12 +84,16 @@ export function extractApiSymbols(declarationText) {
       else if (char === '[') state.bracketDepth += 1;
       else if (char === ']') state.bracketDepth -= 1;
       if (state.braceDepth < 0 || state.parenDepth < 0 || state.bracketDepth < 0) state.invalid = true;
+      if (objectLike && state.braceClosed) {
+        terminated = true;
+        break;
+      }
       if (char === ';' && state.braceDepth === 0 && state.parenDepth === 0 && state.bracketDepth === 0) {
         terminated = true;
         break;
       }
     }
-    return { clean, terminated };
+    return { clean, terminated, externalBoundary };
   };
 
   const balanced = state => !state.invalid && !state.quote && !state.blockComment &&
@@ -103,9 +115,9 @@ export function extractApiSymbols(declarationText) {
     let complete = false;
     while (!complete) {
       if (cursor >= lines.length || parts.length >= 100) sdkError(`export ${name} is unterminated`);
-      const scan = scanLine(lines[cursor], state);
+      const scan = scanLine(lines[cursor], state, objectLike);
       parts.push(scan.clean.trim());
-      if (scan.terminated) {
+      if (scan.terminated || scan.externalBoundary) {
         complete = true;
       } else if (!balanced(state)) {
         if (cursor === lines.length - 1) sdkError(`export ${name} is unterminated`);
@@ -113,7 +125,8 @@ export function extractApiSymbols(declarationText) {
       } else if (objectLike && !state.braceClosed) {
         if (cursor === lines.length - 1) sdkError(`export ${name} is unterminated`);
         cursor += 1;
-      } else {
+      } else if (objectLike) complete = true;
+      else {
         const cleanEnd = scan.clean.replace(/\s+$/, '');
         const atEof = cursor === lines.length - 1;
         const nextLine = atEof ? '' : lines[cursor + 1].trimStart();
