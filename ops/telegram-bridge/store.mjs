@@ -331,6 +331,10 @@ export function openStore(dbPath, identity) {
     const markup = buttonsMarkup(params.buttons);
     return chunks.map((text, part) => {
       const wire = { chat_id: params.chat_id, text, parse_mode: 'HTML' };
+      if (method === 'sendMessage' && params.disable_notification !== undefined) {
+        if (params.disable_notification !== true) throw new TypeError('disable_notification must be true when present');
+        wire.disable_notification = true;
+      }
       if (method === 'sendMessage' && params.message_thread_id !== undefined) {
         if (!Number.isSafeInteger(params.message_thread_id) || params.message_thread_id <= 0) throw new TypeError('message_thread_id must be a positive integer');
         wire.message_thread_id = params.message_thread_id;
@@ -385,7 +389,7 @@ export function openStore(dbPath, identity) {
     const params = job.params;
     if (['sendMessage', 'editMessageText'].includes(job.method)) {
       const allowed = job.method === 'sendMessage'
-        ? ['chat_id', 'text', 'parse_mode', 'message_thread_id', 'reply_markup']
+        ? ['chat_id', 'text', 'parse_mode', 'message_thread_id', 'reply_markup', 'disable_notification']
         : ['chat_id', 'text', 'parse_mode', 'message_id', 'reply_markup'];
       const validTarget = Number.isSafeInteger(job.chat_id) && Number.isSafeInteger(params.chat_id)
         && job.chat_id === params.chat_id && isAuthorizedChatId(job.chat_id);
@@ -393,6 +397,7 @@ export function openStore(dbPath, identity) {
       if (typeof params.text !== 'string' || params.text.length === 0 || params.text.length > 3900 || params.parse_mode !== 'HTML') return false;
       if (params.message_thread_id !== undefined && (job.method !== 'sendMessage' || !Number.isSafeInteger(params.message_thread_id) || params.message_thread_id <= 0)) return false;
       if (params.reply_markup !== undefined && !validInlineKeyboard(params.reply_markup)) return false;
+      if (params.disable_notification !== undefined && (job.method !== 'sendMessage' || params.disable_notification !== true)) return false;
       if (job.method === 'editMessageText' && (!Number.isSafeInteger(params.message_id) || params.message_id <= 0)) return false;
       return true;
     }

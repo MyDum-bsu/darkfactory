@@ -106,6 +106,50 @@ test('end-to-end: sentinel diagnostic evidence reaches the private outbox withou
   assert.doesNotMatch(await readFile(cursorPath, 'utf8'), /SENSITIVE_|events\.ndjson/);
 });
 
+test('typed provider failures route transient recovery but auth and billing never auto-unblock', async t => {
+  const { executeTriage } = await api();
+  const opts = { ...await setup(t), incidents: [] };
+  const typed = (reason, attempt_id, epoch, id) => ({ message: { id, task: {
+    state: 'blocked', epoch, attempt_id, blocked: { reason } } } });
+  const transientCodes = ['provider_transient', 'provider_quota_exhausted',
+    'review_error:provider_transient', 'review_error:provider_quota_exhausted'];
+  for (const [index, reason] of transientCodes.entries()) {
+    const actions = await executeTriage({ ...opts, boardTasks: [typed(reason, `transient-${index}`, 1, `${101 + index}`)], nowMs: 0 });
+    assert.deepEqual(actions.map(a => [a.type, a.category]), [['auto_unblock', 'provider_outage']]);
+    assert.equal(actions[0].notBeforeMs, 60_000);
+  }
+  const first = await executeTriage({ ...opts, boardTasks: [typed('provider_transient', 'backoff-a', 1, '105')], nowMs: 0 });
+  const second = await executeTriage({ ...opts, boardTasks: [typed('provider_transient', 'backoff-b', 1, '105')], nowMs: first[0].notBeforeMs });
+  assert.equal(second[0].notBeforeMs - first[0].notBeforeMs, 120_000);
+  for (const reason of ['provider_auth_or_billing', 'review_error:provider_auth_or_billing']) {
+    const actions = await executeTriage({ ...opts, boardTasks: [typed(reason, `auth-${reason}`, 1, reason.startsWith('review_error') ? '107' : '106')], nowMs: 30 });
+    assert.deepEqual(actions.map(a => [a.type, a.reason]), [['escalate_owner', 'owner_auth_billing_gate']]);
+    assert.equal(actions.some(a => a.type === 'auto_unblock'), false);
+  }
+});
+
+test('redacted provider holds resolve auth owner gates and typed outage retry despite sentinel class', async () => {
+  const { planTriageActions } = await api();
+  const redacted = id => ({ message: { id, task: { state: 'blocked', epoch: 1, attempt_id: `a${id}`,
+    blocked: { reason: 'Factory paused at epoch 1; operator review.' } } } });
+  const incident = (task, code) => ({ class: 'review_harness_bug', code,
+    blockedAttempts: [{ task_id: task, epoch: 1, attempt_id: `a${task}` }] });
+  for (const code of ['provider_auth_or_billing', 'review_error:provider_auth_or_billing']) {
+    const actions = planTriageActions({ incidents: [incident('201', code)], boardTasks: [redacted('201')], nowMs: 1 });
+    const owner = actions.filter(a => a.type === 'escalate_owner');
+    assert.deepEqual(owner.map(a => a.reason), ['owner_auth_billing_gate']);
+    assert.equal(actions.some(a => a.type === 'auto_unblock'), false);
+  }
+  const transientCodes = ['provider_transient', 'provider_quota_exhausted',
+    'review_error:provider_transient', 'review_error:provider_quota_exhausted'];
+  for (const [index, code] of transientCodes.entries()) {
+    const id = `${202 + index}`;
+    const actions = planTriageActions({ incidents: [incident(id, code)], boardTasks: [redacted(id)], nowMs: 1 });
+    assert.deepEqual(actions.filter(a => a.type === 'auto_unblock').map(a => a.category), ['provider_outage']);
+    assert.equal(actions.some(a => a.type === 'escalate_owner'), false);
+  }
+});
+
 test('correlated owner stop wins on a redacted Board hold, conflicting block evidence cannot authorize a retry', async () => {
   const { planTriageActions } = await api();
   const board = task('Factory paused at epoch 1; operator review.', 'a');

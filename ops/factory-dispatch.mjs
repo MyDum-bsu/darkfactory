@@ -1,8 +1,8 @@
 // node ops/factory-dispatch.mjs --config /operator/fleet.yaml [--allow-live-pilot]
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -67,6 +67,124 @@ export async function loadFleet(path, { allowLive = false } = {}) {
   return { projects: enrolled, intervalMs, pool };
 }
 
+
+const PROVIDER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+
+function validProviderHealth(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    value.schema === 'df-provider-health.v1' && value.providers && typeof value.providers === 'object' &&
+    !Array.isArray(value.providers);
+}
+
+async function withProviderHealthLock(path, operation) {
+  const lockPath = `${path}.lock`;
+  const started = Date.now();
+  for (;;) {
+    try {
+      const handle = await open(lockPath, 'wx', 0o600);
+      await handle.close();
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (Date.now() - started > 5000) fail('provider_health_locked');
+      await delay(10);
+    }
+  }
+  try {
+    return await operation();
+  } finally {
+    await rm(lockPath, { force: true });
+  }
+}
+
+// Small per-provider circuit breaker. The JSON document is the only durable
+// state; it is atomically replaced with private permissions after every mutation.
+export function createProviderCircuitBreaker({ path, now = () => Date.now(), probe, emit } = {}) {
+  if (typeof path !== 'string' || !path) fail('provider_health_path_invalid');
+  let chain = Promise.resolve();
+  const serialize = operation => {
+    const run = chain.then(operation);
+    chain = run.then(() => {}, () => {});
+    return run;
+  };
+  // Reads are intentionally fresh on every operation: an external probe process
+  // can clear quarantine while this dispatcher keeps running.
+  const load = async () => {
+    let value;
+    try { value = JSON.parse(await readFile(path, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      value = { schema: 'df-provider-health.v1', providers: {} };
+    }
+    if (!validProviderHealth(value)) fail('provider_health_invalid');
+    return value;
+  };
+  const save = async state => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const pending = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(pending, JSON.stringify(state) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      await rename(pending, path);
+    } finally {
+      await rm(pending, { force: true });
+    }
+  };
+  const entry = async provider => {
+    if (!PROVIDER_NAME.test(provider ?? '')) fail('provider_name_invalid');
+    return (await load()).providers[provider];
+  };
+  return {
+    isQuarantined(provider) {
+      return serialize(async () => (await entry(provider))?.status === 'quarantined');
+    },
+    recordFailure(provider, code) {
+      return serialize(() => withProviderHealthLock(path, async () => {
+        if (!PROVIDER_NAME.test(provider ?? '')) fail('provider_name_invalid');
+        if (code !== 'provider_auth_or_billing' && code !== 'review_error:provider_auth_or_billing') return false;
+        const state = await load();
+        const current = state.providers[provider];
+        if (current?.status === 'quarantined') return false;
+        state.providers[provider] = { status: 'quarantined', reason: 'provider_auth_or_billing',
+          quarantinedAt: new Date(now()).toISOString(), probeAttempts: 0 };
+        await save(state);
+        await emit?.({ channel: '#Needs-You', action: 'probe_and_resume_provider', provider,
+          reason: 'provider_auth_or_billing', dedupeKey: `provider-auth-billing:${provider}` });
+        return true;
+      }));
+    },
+    probeProviderAndClearQuarantine(provider) {
+      return serialize(() => withProviderHealthLock(path, async () => {
+        if (!PROVIDER_NAME.test(provider ?? '')) fail('provider_name_invalid');
+        const state = await load();
+        const current = state.providers[provider];
+        if (current?.status !== 'quarantined') return false;
+        current.probeAttempts = (Number.isSafeInteger(current.probeAttempts) ? current.probeAttempts : 0) + 1;
+        let result;
+        try { result = await probe?.(provider); } catch { result = null; }
+        if (result !== true && result?.ok !== true) {
+          current.lastProbeAt = new Date(now()).toISOString();
+          await save(state);
+          return false;
+        }
+        state.providers[provider] = { status: 'healthy', reason: null, clearedAt: new Date(now()).toISOString(),
+          probeAttempts: current.probeAttempts };
+        await save(state);
+        return true;
+      }));
+    },
+    snapshot() {
+      return serialize(async () => JSON.parse(JSON.stringify((await load()).providers)));
+    },
+  };
+}
+
+// Operator probe seam: create an independent reader so a probe process sees
+// the current durable state rather than any dispatcher-local cache.
+export async function probeProviderAndClearQuarantine({ path, provider, probe, now } = {}) {
+  const breaker = createProviderCircuitBreaker({ path, now, probe });
+  return breaker.probeProviderAndClearQuarantine(provider);
+}
+
 export async function pollProject(p, { fetchImpl = fetch } = {}) {
   // Recovery must not depend on a fresh ready card. Only the controller may
   // interpret or advance its WAL; never delete it to free a slot.
@@ -105,6 +223,15 @@ async function quotaObservation(result, state) {
   if (['quota_exhausted', 'rate_limit', 'rate_limited'].includes(observation.reason)) {
     return Object.assign(new Error(observation.reason), { code: observation.reason, retryAfterMs: observation.retryAfterMs });
   }
+  const reviewReason = observation.provider?.reason_code === 'provider_auth_or_billing'
+    ? 'review_error:provider_auth_or_billing'
+    : observation.provider?.reason_code === 'review_error:provider_auth_or_billing'
+      ? observation.provider.reason_code
+      : null;
+  const providerReason = reviewReason ??
+    (observation.reason === 'provider_auth_or_billing' || observation.reason === 'review_error:provider_auth_or_billing'
+      ? observation.reason : null);
+  if (providerReason) return Object.assign(new Error(providerReason), { code: providerReason });
 }
 
 // In daemon mode the accepted controller, unlike a one-shot run, stops the
@@ -139,8 +266,42 @@ async function runOneCard(cmd, argv, env, state, signal) {
   return { code: exit.code, ...(exit.exitSignal ? { signal: exit.exitSignal } : {}) };
 }
 
-export async function launchProject(p, { allowLive = false, factory = runFactory, docsPath, signal } = {}) {
+function projectProviders(p) {
+  const review = p.policyData.profiles?.[p.policyData.route?.checkProfile]?.review;
+  return [...new Set([p.policyData.bb?.provider, review?.provider]
+    .filter(provider => typeof provider === 'string' && PROVIDER_NAME.test(provider)))];
+}
+
+function failureProvider(p, code) {
+  if (typeof code === 'string' && code.startsWith('review_error:')) {
+    const provider = p.policyData.profiles?.[p.policyData.route?.checkProfile]?.review?.provider;
+    return typeof provider === 'string' && PROVIDER_NAME.test(provider) ? provider : null;
+  }
+  const provider = p.policyData.bb?.provider;
+  return typeof provider === 'string' && PROVIDER_NAME.test(provider) ? provider : null;
+}
+
+async function quarantinedProvider(p, providerBreaker) {
+  if (!providerBreaker) return null;
+  for (const provider of projectProviders(p)) {
+    if (await providerBreaker.isQuarantined(provider)) return provider;
+  }
+  return null;
+}
+
+async function recordProviderFailure(p, error, providerBreaker) {
+  const reviewCode = error?.provider?.reason_code === 'provider_auth_or_billing' ? 'review_error:provider_auth_or_billing' : null;
+  const code = reviewCode ?? [error?.code, error?.reason, error?.message, error?.provider?.reason_code]
+    .find(value => ['provider_auth_or_billing', 'review_error:provider_auth_or_billing'].includes(value));
+  if (!code) return;
+  const provider = failureProvider(p, code);
+  if (provider) await providerBreaker.recordFailure(provider, code);
+}
+
+export async function launchProject(p, { allowLive = false, factory = runFactory, docsPath, signal, providerBreaker } = {}) {
   if (await readFile(p.policy, 'utf8') !== p.bytes) fail('fleet_policy_changed');
+  const quarantined = await quarantinedProvider(p, providerBreaker);
+  if (quarantined) throw Object.assign(new Error('provider_quarantined'), { code: 'provider_quarantined', provider: quarantined });
   if (await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
   const { repo_id, repo_dir, herdr_space_name, worktree } = p;
   const { bb, route } = p.policyData;
@@ -151,6 +312,32 @@ export async function launchProject(p, { allowLive = false, factory = runFactory
     env: { ...process.env, DF_HERDR_PROJECT: JSON.stringify(owner), DF_PILOT_CHANNEL: p.channel },
     run: (cmd, argv, env) => runOneCard(cmd, argv, env, p.state, signal),
   });
+}
+
+// Dispatcher seam used by main and tests. A quarantined provider is a clean
+// pause (no ready claim and no launch), never a failure storm; a cross-process
+// clear is visible on the next fresh health read.
+export function createProviderDispatchHooks({ providerBreaker, pollProjectImpl = pollProject,
+  launchProjectImpl = launchProject, launchOptions = {} } = {}) {
+  if (!providerBreaker) fail('provider_breaker_required');
+  return {
+    async poll(p, options) {
+      if (await quarantinedProvider(p, providerBreaker)) return false;
+      return pollProjectImpl(p, options);
+    },
+    async launch(p, options) {
+      try {
+        const quarantined = await quarantinedProvider(p, providerBreaker);
+        if (quarantined) {
+          throw Object.assign(new Error('provider_quarantined'), { code: 'provider_quarantined', provider: quarantined });
+        }
+        return await launchProjectImpl(p, { ...launchOptions, ...options, providerBreaker });
+      } catch (error) {
+        await recordProviderFailure(p, error, providerBreaker);
+        throw error;
+      }
+    },
+  };
 }
 
 // One receipt per completed outer-loop pass. tick is process-local;
@@ -181,9 +368,18 @@ async function main(argv) {
   const { values } = parseArgs({ args: argv, options: { config: { type: 'string' }, 'allow-live-pilot': { type: 'boolean' } } });
   const opts = { allowLive: values['allow-live-pilot'] === true };
   const fleet = await loadFleet(values.config, opts);
+  const providerEventsPath = join(fleet.projects[0].state, 'provider-events.ndjson');
+  const providerBreaker = createProviderCircuitBreaker({
+    path: join(fleet.projects[0].state, 'provider-health.json'),
+    emit: async event => writeFile(providerEventsPath, `${JSON.stringify(event)}\n`, { flag: 'a', mode: 0o600 }),
+  });
   const rounds = completedRounds(fleet.projects[0].state, fleet.projects.length);
-  const d = createDispatcher({ ...fleet, poll: pollProject, launch: (p, { signal }) => launchProject(p, { ...opts, signal }),
-    onError: (p, e) => { rounds.error(); console.error(`${p.repo_id}: ${e.message}`); } });
+  const providerHooks = createProviderDispatchHooks({ providerBreaker, launchOptions: opts });
+  const d = createDispatcher({ ...fleet, poll: providerHooks.poll, launch: providerHooks.launch,
+    onError: (p, e) => {
+      rounds.error();
+      console.error(`${p.repo_id}: ${e.message}`);
+    } });
   const ac = new AbortController();
   let shutdown;
   const stop = () => { ac.abort(); shutdown ??= d.drain(); };

@@ -25,7 +25,8 @@ const fixes = new Map([
 const publicCodes = new Set(['agy_stream_corrupt', 'agy_init_unattested', 'agy_timeout', 'agy_idle_timeout',
   'agy_provider_error', 'agy_process_failed', 'review_tool_use_forbidden', 'review_panel_incomplete',
   'worker_launch_outcome_unknown', 'worker_working_timeout', 'acp_devin', 'herdr_space_not_found',
-  'hc_timeout', 'ENOENT', 'ETIMEDOUT', 'controller_exception', 'tick_error']);
+  'hc_timeout', 'ENOENT', 'ETIMEDOUT', 'controller_exception', 'tick_error',
+  'provider_transient', 'provider_quota_exhausted', 'provider_auth_or_billing']);
 function publicCode(code, fallback) {
   if (publicCodes.has(code)) return code;
   if (typeof code === 'string' && code.startsWith('review_error:') && publicCodes.has(code.slice(13))) return code;
@@ -49,12 +50,23 @@ const transient = new Map([
   ...['infra_preemption', 'spot_preemption', 'lease_lost', 'worker_turn_finished_without_handoff',
     'worker_turn_finished_without_new_handoff'].map(k => [k, 'infra_preemption']),
   ...['board_transient', 'board_timeout', 'board_fetch_failed'].map(k => [k, 'board_transient']),
-  ...['provider_outage', 'rate_limit', 'rate_limited', 'quota_exhausted', 'provider_timeout'].map(k => [k, 'provider_outage']),
+  ...['provider_outage', 'rate_limit', 'rate_limited', 'quota_exhausted', 'provider_timeout',
+    'provider_transient', 'provider_quota_exhausted'].map(k => [k, 'provider_outage']),
 ]);
+const typedProviderCodes = new Set(['provider_transient', 'provider_quota_exhausted', 'provider_auth_or_billing']);
+function providerBaseCode(code) {
+  if (typeof code !== 'string' || !code.startsWith('review_error:')) return code;
+  const base = code.slice('review_error:'.length);
+  return typedProviderCodes.has(base) ? base : code;
+}
 function transientClass(code) {
-  return transient.get(code) ?? (typeof code === 'string' && /^board_http_(408|429|5\d\d)$/.test(code) ? 'board_transient' : undefined);
+  return transient.get(code) ?? transient.get(providerBaseCode(code)) ??
+    (typeof code === 'string' && /^board_http_(408|429|5\d\d)$/.test(code) ? 'board_transient' : undefined);
 }
 const emptyState = () => ({ version: 1, outbox: [], tracked: {} });
+
+const providerCategory = code => transientClass(providerBaseCode(code));
+const effectiveCategory = (code, category) => providerCategory(code) ?? category;
 
 function holdEvidence(id, task, refs) {
   const { epoch, blocked } = task;
@@ -63,8 +75,13 @@ function holdEvidence(id, task, refs) {
   let gate = ownerGates.has(code) ? code : null;
   if (['red_stop', 'escalate_owner'].includes(blocked?.kind)) gate = blocked.kind;
   if (blocked?.kind === 'needs_input' && (!code || blocked.question_id || task.question || isQuestion(code, id, epoch))) gate ??= 'needs_input';
-  const typed = typeof code === 'string' && /^[\w:.-]+$/.test(code) ? code : '';
-  let category = transientClass(typed) ?? classifyObservation({ code: typed });
+  let category;
+  const classify = () => {
+    const typed = typeof code === 'string' && /^[\w:.-]+$/.test(code) ? code : '';
+    if (providerBaseCode(typed) === 'provider_auth_or_billing') gate ??= 'owner_auth_billing_gate';
+    category = providerCategory(typed) ?? transientClass(typed) ?? classifyObservation({ code: typed });
+  };
+  classify();
   const matching = new Map(refs.filter(r => attempt == null || r.attempt === attempt).map(r => [JSON.stringify(r), r]));
   let conflict = matching.size > 1;
   if (matching.size === 1) {
@@ -75,9 +92,10 @@ function holdEvidence(id, task, refs) {
       code = ref.code;
       category = ref.category;
       if (ownerGates.has(code)) gate ??= code;
+      classify();
     }
     if (code === ref.code) attempt ??= ref.attempt;
-    conflict = code !== ref.code || category !== ref.category;
+    conflict = code !== ref.code || effectiveCategory(code, category) !== effectiveCategory(ref.code, ref.category);
   }
   return { code, category, attempt, gate, conflict };
 }

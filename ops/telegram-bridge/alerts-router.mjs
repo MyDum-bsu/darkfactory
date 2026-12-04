@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { sanitizeIntakeText } from './inbox.mjs';
+import { chronicleEvents, healthyDaemonProgress, silentStallAlerts } from './silent-stall-visibility.mjs';
 
 export const DEFAULT_TOPIC_ROUTES = Object.freeze({
   darkfactory: 'darkfactory',
@@ -283,7 +284,7 @@ function dedupeNormalizedAlerts(rows) {
   return [...deduped.values()];
 }
 
-export function snapshotAlerts(snapshot) {
+export function snapshotAlerts(snapshot, { nowMs } = {}) {
   const rows = [];
   if (Array.isArray(snapshot?.alerts)) rows.push(...snapshot.alerts.filter(row => row && typeof row === 'object'));
   for (const anomaly of Array.isArray(snapshot?.fleetTelemetry?.anomalies) ? snapshot.fleetTelemetry.anomalies : []) {
@@ -309,6 +310,16 @@ export function snapshotAlerts(snapshot) {
       state: 'finops-alert',
       title: clean(alert.code ?? 'finops alert', 120) || 'finops alert',
       message: alert.message,
+    });
+  }
+  for (const stall of silentStallAlerts(snapshot, { ...(nowMs === undefined ? {} : { nowMs }) })) {
+    rows.push({
+      taskId: `stall:${clean(stall.project, 80)}:${stall.cause}`,
+      epoch: stall.cause,
+      state: 'silent-stall',
+      project: stall.project,
+      title: stall.title,
+      message: stall.message,
     });
   }
   rows.push(...boardAlertRows(snapshot));
@@ -380,7 +391,19 @@ export function createAlertsRouter({ routesPath = null, now = Date.now } = {}) {
     });
   }
 
-  function syncAlerts(store, inputs, { complete = true } = {}) {
+  function enqueueChronicle(store, event) {
+    const topic = resolveTopic({ project: event.project });
+    const target = binding(store, topic);
+    const keyHash = createHash('sha256').update(`chronicle\0${event.dedupeKey}`).digest('hex').slice(0, 32);
+    return store.enqueue(`chronicle:${keyHash}`, 'sendMessage', {
+      chat_id: target.chatId,
+      message_thread_id: target.threadId,
+      text: event.text,
+      disable_notification: true,
+    });
+  }
+
+  function syncAlerts(store, inputs, { complete = true, preserveMissing = null } = {}) {
     if (!Array.isArray(inputs)) throw new TypeError('alerts must be an array');
     const normalized = new Map();
     for (const input of inputs) {
@@ -410,6 +433,7 @@ export function createAlertsRouter({ routesPath = null, now = Date.now } = {}) {
       const current = activeKeys(alerts);
       for (const row of store.activeAlerts()) {
         if (current.has(keyOf(row))) continue;
+        if (preserveMissing?.(row) === true) continue;
         const closed = store.resolveAlert({ taskId: row.task_id, epochKey: row.epoch_key, state: row.state }, at);
         if (!closed) continue;
         enqueueResolved(store, closed);
@@ -433,7 +457,23 @@ export function createAlertsRouter({ routesPath = null, now = Date.now } = {}) {
         message: detail ? `Board read failed: ${detail}` : 'Board read failed',
       }], { complete: false });
     }
-    return syncAlerts(store, snapshotAlerts(snapshot), { complete: true });
+    const result = syncAlerts(store, snapshotAlerts(snapshot, { nowMs: now() }), {
+      complete: true,
+      preserveMissing: row => row.state === 'silent-stall' && row.epoch_key === 'repeated_tick_error' &&
+        (!row.project || !healthyDaemonProgress(snapshot, row.project)),
+    });
+    let chronicled = 0;
+    const chronicleErrors = [];
+    const chronicles = chronicleEvents(snapshot);
+    for (const event of chronicles) {
+      try {
+        if (enqueueChronicle(store, event) > 0) chronicled += 1;
+      } catch (error) {
+        chronicleErrors.push({ project: event.project, code: error?.code ?? 'chronicle_failed' });
+      }
+    }
+    if (!chronicles.length && !chronicleErrors.length) return result;
+    return { ...result, chronicled, chronicleErrors };
   }
 
   return { resolveTopic, syncAlerts, processSnapshot, routes };
