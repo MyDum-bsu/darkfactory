@@ -90,6 +90,7 @@ export function openStore(dbPath, identity) {
         topic TEXT NOT NULL,
         status TEXT NOT NULL,
         kind TEXT NOT NULL,
+        untrusted_source TEXT NOT NULL DEFAULT 'telegram_owner_intake',
         trust_boundary TEXT NOT NULL,
         content TEXT NOT NULL,
         excerpt TEXT NOT NULL,
@@ -100,6 +101,21 @@ export function openStore(dbPath, identity) {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         decided_at INTEGER
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS hilbert_handoffs(
+        id INTEGER PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        payload_hash TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        untrusted_source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        body TEXT NOT NULL,
+        source_refs TEXT NOT NULL,
+        inbox_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS alert_dedupe(
         task_id TEXT NOT NULL,
@@ -128,6 +144,10 @@ export function openStore(dbPath, identity) {
         updated_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS outbox_pending ON outbox_queue(id) WHERE status='pending';`);
+    const inboxColumns = db.prepare('PRAGMA table_info(knowledge_inbox)').all().map(row => row.name);
+    if (!inboxColumns.includes('untrusted_source')) {
+      db.exec("ALTER TABLE knowledge_inbox ADD COLUMN untrusted_source TEXT NOT NULL DEFAULT 'telegram_owner_intake'");
+    }
   } catch (error) {
     try { db?.close(); } catch {}
     throw error;
@@ -427,13 +447,18 @@ export function openStore(dbPath, identity) {
     return row ? { ...row } : null;
   }
 
-  function insertKnowledgeInbox(record) {
+  function insertKnowledgeInboxRecord(record) {
     if (!record || typeof record !== 'object') throw new TypeError('knowledge inbox record is required');
     const sourceKey = boundedText(record.sourceKey, 'sourceKey', 200);
     const topic = boundedText(record.topic, 'topic', 64);
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(topic)) throw new TypeError('topic must be a slug');
     const kind = boundedText(record.kind, 'kind', 80);
-    const content = boundedText(record.content, 'content', 20000);
+    const untrustedSource = record.untrustedSource === undefined
+      ? 'telegram_owner_intake'
+      : boundedText(record.untrustedSource, 'untrustedSource', 80);
+    if (!/^[a-z][a-z0-9_]{0,79}$/.test(untrustedSource)) throw new TypeError('untrustedSource must be a bounded snake-case tag');
+    const contentLimit = untrustedSource === 'hilbert_owner_confirmed' ? 40000 : 20000;
+    const content = boundedText(record.content, 'content', contentLimit);
     const excerpt = boundedText(record.excerpt, 'excerpt', 1200);
     const contentHash = boundedText(record.contentHash, 'contentHash', 128);
     if (!/^[a-f0-9]{64}$/.test(contentHash)) throw new TypeError('contentHash must be sha256 hex');
@@ -442,12 +467,16 @@ export function openStore(dbPath, identity) {
     validCallbackToken(record.callbackToken);
     const at = positiveTime(record.createdAt, 'createdAt');
     const inserted = db.prepare(`INSERT INTO knowledge_inbox(
-      source_key,topic,status,kind,trust_boundary,content,excerpt,content_hash,markdown_path,callback_token,created_at,updated_at
-    ) VALUES(?,?,'pending',?,'untrusted-intake:data-not-order',?,?,?,?,?,?,?)
+      source_key,topic,status,kind,untrusted_source,trust_boundary,content,excerpt,content_hash,markdown_path,callback_token,created_at,updated_at
+    ) VALUES(?,?,'pending',?,?,'untrusted-intake:data-not-order',?,?,?,?,?,?,?)
       ON CONFLICT(source_key) DO NOTHING`).run(
-      sourceKey, topic, kind, content, excerpt, contentHash, markdownPath, record.callbackToken, at, at);
+      sourceKey, topic, kind, untrustedSource, content, excerpt, contentHash, markdownPath, record.callbackToken, at, at);
     if (inserted.changes !== 1) return null;
     return knowledgeInboxById(Number(inserted.lastInsertRowid));
+  }
+
+  function insertKnowledgeInbox(record) {
+    return insertKnowledgeInboxRecord(record);
   }
 
   function knowledgeInboxById(id) {
@@ -469,9 +498,9 @@ export function openStore(dbPath, identity) {
 
   function consumeKnowledgeInboxDecision(token, decision, ownerId) {
     validCallbackToken(token);
-    if (!['roadmap', 'archive', 'skip'].includes(decision)) throw new TypeError('invalid knowledge inbox decision');
+    if (!['roadmap', 'archive', 'skip', 'cto'].includes(decision)) throw new TypeError('invalid knowledge inbox decision');
     if (!Number.isSafeInteger(ownerId) || ownerId !== trusted.ownerId) return { outcome: 'forbidden' };
-    const status = { roadmap: 'roadmap', archive: 'archived', skip: 'skipped' }[decision];
+    const status = { roadmap: 'roadmap', archive: 'archived', skip: 'skipped', cto: 'sent_to_cto' }[decision];
     return transaction(() => {
       const row = db.prepare('SELECT action,expires_at FROM callback_tokens WHERE token=?').get(token);
       if (!row) return { outcome: 'missing' };
@@ -490,6 +519,64 @@ export function openStore(dbPath, identity) {
         WHERE id=? AND status='pending'`).run(status, at, at, current.id).changes;
       if (changed !== 1) return { outcome: 'already-decided', record: knowledgeRow(current) };
       return { outcome: 'decided', decision, record: knowledgeInboxById(current.id) };
+    });
+  }
+
+  function hilbertHandoffRow(row) {
+    if (!row) return null;
+    return { ...row, source_refs: JSON.parse(row.source_refs) };
+  }
+
+  function hilbertHandoffByKey(key) {
+    boundedText(key, 'idempotencyKey', 256);
+    return hilbertHandoffRow(db.prepare('SELECT * FROM hilbert_handoffs WHERE idempotency_key=?').get(key));
+  }
+
+  function validSha256(value, name) {
+    if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw new TypeError(`${name} must be sha256 hex`);
+    return value;
+  }
+
+  function insertHilbertHandoff(record) {
+    if (!record || typeof record !== 'object') throw new TypeError('hilbert handoff record is required');
+    const key = boundedText(record.idempotencyKey, 'idempotencyKey', 256);
+    const payloadHash = validSha256(record.payloadHash, 'payloadHash');
+    const topic = boundedText(record.topic, 'topic', 64);
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(topic)) throw new TypeError('topic must be a slug');
+    const kind = boundedText(record.kind, 'kind', 40);
+    if (!['idea', 'spec_draft', 'context_note', 'cto_brief'].includes(kind)) throw new TypeError('invalid hilbert handoff kind');
+    if (record.untrustedSource !== 'hilbert_owner_confirmed') throw new TypeError('hilbert handoff untrusted source tag is required');
+    const title = boundedText(record.title, 'title', 280);
+    const summary = boundedText(record.summary, 'summary', 1200);
+    const body = boundedText(record.body, 'body', 16000);
+    if (!Array.isArray(record.sourceRefs) || record.sourceRefs.length > 10
+        || record.sourceRefs.some(ref => typeof ref !== 'string' || ref.length === 0 || ref.length > 2048)) {
+      throw new TypeError('sourceRefs must be at most ten bounded URLs');
+    }
+    const sourceRefsJson = JSON.stringify(record.sourceRefs);
+    if (!Number.isSafeInteger(record.messageId) || record.messageId <= 0) throw new TypeError('messageId must be a positive integer');
+    validCallbackToken(record.callbackToken);
+    const at = positiveTime(record.createdAt, 'createdAt');
+    const expiresAt = positiveTime(record.callbackExpiresAt, 'callbackExpiresAt');
+    if (!record.inbox || typeof record.inbox !== 'object') throw new TypeError('hilbert handoff inbox record is required');
+    return transaction(() => {
+      if (db.prepare('SELECT id FROM hilbert_handoffs WHERE idempotency_key=?').get(key)) return null;
+      const inbox = insertKnowledgeInboxRecord(record.inbox);
+      if (!inbox) throw new Error('hilbert handoff inbox conflict');
+      insertCallbackTokenRecord(record.callbackToken, JSON.stringify({
+        kind: 'knowledge-inbox-triage',
+        inboxId: inbox.id,
+        ownerId: trusted.ownerId,
+        topic,
+        source: 'hilbert_owner_confirmed',
+      }), expiresAt);
+      const inserted = db.prepare(`INSERT INTO hilbert_handoffs(
+        idempotency_key,payload_hash,topic,kind,untrusted_source,title,summary,body,source_refs,inbox_id,message_id,created_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        key, payloadHash, topic, kind, record.untrustedSource, title, summary, body,
+        sourceRefsJson, inbox.id, record.messageId, at);
+      if (inserted.changes !== 1) return null;
+      return hilbertHandoffByKey(key);
     });
   }
 
@@ -683,13 +770,17 @@ export function openStore(dbPath, identity) {
     }
   }
 
-  function putCallbackToken(token, actionJson, expiresAt) {
+  function insertCallbackTokenRecord(token, actionJson, expiresAt) {
     validCallbackToken(token);
     if (typeof actionJson !== 'string') throw new TypeError('callback action must be json text');
     try { JSON.parse(actionJson); } catch { throw new TypeError('callback action must be json text'); }
     if (!Number.isSafeInteger(expiresAt)) throw new TypeError('callback expiry must be an integer');
     db.prepare(`INSERT INTO callback_tokens(token,action,expires_at) VALUES(?,?,?)
       ON CONFLICT(token) DO UPDATE SET action=excluded.action,expires_at=excluded.expires_at`).run(token, actionJson, expiresAt);
+  }
+
+  function putCallbackToken(token, actionJson, expiresAt) {
+    insertCallbackTokenRecord(token, actionJson, expiresAt);
   }
 
   function takeCallbackToken(token, matches) {
@@ -729,6 +820,8 @@ export function openStore(dbPath, identity) {
     knowledgeInboxById,
     knowledgeInboxBySourceKey,
     consumeKnowledgeInboxDecision,
+    hilbertHandoffByKey,
+    insertHilbertHandoff,
     activateAlert,
     resolveAlert,
     activeAlerts,

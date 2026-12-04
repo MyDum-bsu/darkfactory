@@ -15,6 +15,7 @@ import { acquireOwnerLock } from './quiet-digest.mjs';
 import { createInboxIntake, createAsrTranscriber } from './inbox.mjs';
 import { createAlertsRouter } from './alerts-router.mjs';
 import { createMissionPin } from './mission-pin.mjs';
+import { createHilbertHandoffServer } from './hilbert-handoff.mjs';
 
 export async function pollOnce(store, api, signal) {
   const updates = await api.call('getUpdates', {
@@ -296,6 +297,22 @@ async function runBridge(env, config, store, controller) {
   const running = [registerMenu(api, config, signal), pollLoop(store, api, router, signal),
     dispatchLoop(store, api, signal), cockpit.digest.run(signal),
     automationLoop(store, api, alertsRouter, missionPin, automationSnapshot, signal)];
+  if (config.DF_HILBERT_HANDOFF_PORT !== undefined) {
+    running.push((async () => {
+      const handoff = await createHilbertHandoffServer({
+        host: '127.0.0.1',
+        port: config.DF_HILBERT_HANDOFF_PORT,
+        token: config.DF_HILBERT_HANDOFF_TOKEN,
+        store,
+        stateDir: dirname(env.TELEGRAM_DB_PATH),
+        topicRoutesPath,
+        publishImpl: payload => api.call('sendMessage', payload, signal),
+        snapshotImpl: automationSnapshot,
+        signal,
+      });
+      await handoff.finished;
+    })());
+  }
   if (needsYouSync) running.push(needsYouSync.run(signal));
   if (herdrQuizRelay) running.push(herdrQuizRelay.run(signal));
   try {

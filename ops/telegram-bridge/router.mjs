@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { executionFailureMessage, formatStatusLines, newReply, normalizeUsage, sanitizeErrorCode, startOf } from './commands.mjs';
 import { validWorkerSshHost } from './config.mjs';
-import { appendReplyContext } from './context.mjs';
+import { appendReplyContext, consumePendingRoleContext } from './context.mjs';
 
 import { registerMenu } from './telegram-api.mjs';
 
@@ -1005,6 +1005,8 @@ export function createRouter(deps) {
       store.setInboundStatus(updateId, 'done');
       return;
     }
+    const pendingRoleContext = consumePendingRoleContext(store, role.id);
+    if (pendingRoleContext) text = `${text}\n\n${pendingRoleContext}`;
     await routeText(store, api, updateId, row.status, role, text, chatId, threadId);
   }
 

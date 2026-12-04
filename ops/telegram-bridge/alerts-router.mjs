@@ -50,10 +50,8 @@ function mergeRoute(target, key, value) {
   target[project] = merged;
 }
 
-export function loadTopicRoutes(path = null) {
-  const routes = {};
-  for (const [project, topic] of Object.entries(DEFAULT_TOPIC_ROUTES)) mergeRoute(routes, project, topic);
-  if (path === null || path === undefined) return routes;
+function readExplicitTopicRoutes(path, routes) {
+  if (typeof path !== 'string' || path.length === 0) return routes;
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
@@ -79,6 +77,17 @@ export function loadTopicRoutes(path = null) {
     }
   }
   return routes;
+}
+
+export function loadExplicitTopicRoutes(path) {
+  return readExplicitTopicRoutes(path, {});
+}
+
+export function loadTopicRoutes(path = null) {
+  const routes = {};
+  for (const [project, topic] of Object.entries(DEFAULT_TOPIC_ROUTES)) mergeRoute(routes, project, topic);
+  if (path === null || path === undefined) return routes;
+  return readExplicitTopicRoutes(path, routes);
 }
 
 function epochKey(epoch) {

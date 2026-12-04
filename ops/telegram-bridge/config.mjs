@@ -131,6 +131,15 @@ export function loadConfig(env = process.env) {
     if (config.DF_CONTROL_ROOM_URL === undefined) failure();
     config.DF_CONTROL_ROOM_WRITE_TOKEN = ownerWriteToken;
   }
+  const hasHandoffPort = Object.hasOwn(source, 'DF_HILBERT_HANDOFF_PORT');
+  const handoffToken = optionalWriteToken(source, 'DF_HILBERT_HANDOFF_TOKEN');
+  if (hasHandoffPort !== (handoffToken !== undefined)) failure();
+  if (hasHandoffPort) {
+    const handoffPort = strictInteger(source.DF_HILBERT_HANDOFF_PORT, value => value > 0 && value <= 65535);
+    if (handoffPort === null) failure();
+    config.DF_HILBERT_HANDOFF_PORT = handoffPort;
+    config.DF_HILBERT_HANDOFF_TOKEN = handoffToken;
+  }
   if (Object.hasOwn(source, 'TELEGRAM_HERDR_QUIZ_HOSTS')) {
     const value = source.TELEGRAM_HERDR_QUIZ_HOSTS;
     if (typeof value !== 'string' || value.length === 0 || value.length > 200) failure();
