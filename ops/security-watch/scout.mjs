@@ -29,6 +29,11 @@ function normalizedAdvisoryText(value, field, max) {
   return value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function boundedAdvisorySummary(value, max = 4000) {
+  if (typeof value !== 'string') return '';
+  return value.replace(NON_WHITESPACE_CONTROL, ' ').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max).trimEnd();
+}
+
 function boundedText(value, field, max = 1000) {
   if (typeof value !== 'string' || value.length > max || CONTROL.test(value)) invalid(`${field} invalid`);
   return value.trim();
@@ -188,7 +193,7 @@ function normalizeAdvisory({
 }) {
   if (!/^CVE-\d{4}-\d{4,7}$/.test(cveId ?? '')) invalid('advisory CVE id invalid');
   const cleanTitle = normalizedAdvisoryText(String(title ?? cveId), 'advisory title', 400);
-  const cleanSummary = typeof summary === 'string' ? normalizedAdvisoryText(summary, 'advisory summary', 4000) : '';
+  const cleanSummary = boundedAdvisorySummary(summary);
   const fixed = {};
   for (const [name, version] of Object.entries(fixedVersions ?? {})) {
     const normalized = baseComponentName(name);

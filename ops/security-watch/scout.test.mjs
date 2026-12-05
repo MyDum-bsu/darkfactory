@@ -282,3 +282,12 @@ test('versioned and linux-gcp kernel package matches always use the running kern
     assert.equal(findings[0].exposureState, 'PATCH_AVAILABLE_REBOOT_NEEDED');
   }
 });
+
+test('oversized advisory summaries are bounded without aborting authoritative feeds', async () => {
+  const { parseSecurityFeed } = await contract('./scout.mjs');
+  const body = JSON.stringify({ vulnerabilities: [{ cve: { id: 'CVE-2026-139281', descriptions: [{ lang: 'en', value: `${'A'.repeat(4001)}\n detail` }] } }] });
+  const [advisory] = parseSecurityFeed('nvd_json', body, { id: 'nvd' });
+  assert.equal(advisory.cveId, 'CVE-2026-139281');
+  assert.equal(advisory.summary.length <= 4000, true);
+  assert.equal(advisory.summary.includes('\n'), false);
+});
