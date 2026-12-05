@@ -747,6 +747,15 @@ test('parseWorkerUsageOutput: provider streams are parsed once and unavailable s
   assert.deepEqual({ input: codex.input, output: codex.output, cached: codex.cached },
     { input: 11, output: 4, cached: 6 });
 
+  const duplicatedTerminalTurn = parse({
+    terminal: { id: 'term-1', usage: { prompt_tokens: 100, completion_tokens: 20, cached_input_tokens: 40 } },
+    text: JSON.stringify({ type: 'turn.completed', usage: {
+      prompt_tokens: 100, completion_tokens: 20, cached_input_tokens: 40 } }),
+    provider: 'codex',
+  });
+  assert.deepEqual(duplicatedTerminalTurn,
+    { input: 100, output: 20, cached: 40, source: 'codex_output' });
+
   assert.deepEqual(parse({ text: 'plain worker text', provider: 'pi' }),
     { unavailable: true, reason: 'usage_unavailable' });
   assert.deepEqual(parse({ events: [{ usage: { input_tokens: -1 } }], provider: 'agy' }),
@@ -806,6 +815,10 @@ test('model pricing and dual cost apply cache discounts and billing modes withou
     assert.equal(typeof pricing?.output, 'number', model);
     assert.equal(typeof pricing?.cached_input, 'number', model);
   }
+  assert.deepEqual(lookupModelPricing({ provider: 'openai', model: 'gpt-5.4' }),
+    { input: 1.25, output: 10, cached_input: 0.125 });
+  assert.deepEqual(lookupModelPricing('gpt-5.2'),
+    { input: 1.25, output: 10, cached_input: 0.125 });
   assert.equal(lookupModelPricing({ provider: 'fixture', model: 'unknown-model' }), null);
 
   const models = {
@@ -835,6 +848,12 @@ test('model pricing and dual cost apply cache discounts and billing modes withou
   const billed = estimateDualCost({ models: { worker: models.worker }, tokens: {}, costUsd: 0.75,
     billingModes: { worker: 'metered_api' } });
   assert.deepEqual(billed, { api_equivalent_usd: 0.75, pocket_usd: 0.75, billing_mode: 'metered_api' });
+  assert.deepEqual(estimateDualCost({ models: {}, tokens: {}, costUsd: 0.75 }),
+    { api_equivalent_usd: 0.75, pocket_usd: 0.75, billing_mode: 'metered_api' });
+  assert.deepEqual(estimateDualCost({
+    models: { worker: { provider: 'pi', model: 'openai/gpt-6.2-sol' } },
+    tokens: { worker: { input: 1_000_000, output: 0, cached: 0 } },
+  }), { api_equivalent_usd: 2, pocket_usd: 0, billing_mode: 'subscription' });
   assert.equal(estimateDualCost({ models: {}, tokens: {}, costUsd: null }), null);
   const unknown = estimateDualCost({ models: { worker: { provider: 'x', model: 'unknown' } },
     tokens: { worker: { input: 1, output: 1, cached: null } }, billingModes: { worker: 'metered_api' } });
