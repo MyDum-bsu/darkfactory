@@ -8,7 +8,6 @@ import { createHash } from 'node:crypto';
 import { manifestSha256 } from './df-canon-check.mjs';
 
 export const DELIVERY_SCHEMA = 'df-canon-delivery.v1';
-const text = s => typeof s === 'string' && !!s.length;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const invalid = code => { throw Object.assign(new Error(code), { code }); };
 

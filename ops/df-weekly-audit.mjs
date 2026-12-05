@@ -279,6 +279,11 @@ function checkedCanonReports(reports) {
         !hostList(report.matchedHosts) || !hostList(report.driftHosts) || !hostList(report.missingHosts) || !validDiffs) {
       throw new Error('canon_report_invalid');
     }
+    // The ok flag must agree with the reported drift exactly, and a report
+    // covering zero hosts can never suppress a drift finding.
+    const consistent = report.ok === (report.driftHosts.length === 0 && report.missingHosts.length === 0);
+    const covered = report.matchedHosts.length + report.driftHosts.length + report.missingHosts.length > 0;
+    if (!consistent || !covered) throw new Error('canon_report_invalid');
     return { schema: report.schema, ok: report.ok, expectedDigest: report.expectedDigest,
       matchedHosts: report.matchedHosts, driftHosts: report.driftHosts, missingHosts: report.missingHosts };
   });

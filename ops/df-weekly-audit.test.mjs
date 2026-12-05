@@ -412,7 +412,10 @@ test('multi-host canon drift is a priority-1 owner finding, never an automatic c
   assert.match(brief, /laptop/);
   assert.deepEqual(report.canonReports.length, 1);
   // A clean parity report produces no finding and no brief section.
-  const clean = weeklyAudit({ now, canonReports: [parityReport({ ok: true, driftHosts: [], missingHosts: [] })] });
+  const hosts = ['cloud-hub', 'cloud-worker', 'laptop'];
+  const cleanDiffs = Object.fromEntries(hosts.map(host => [host, { added: [], missing: [], changed: [] }]));
+  const clean = weeklyAudit({ now, canonReports: [parityReport({ ok: true, matchedHosts: hosts,
+    driftHosts: [], missingHosts: [], perHostDiffs: cleanDiffs })] });
   assert.equal(clean.proposals.some(p => p.kind === 'canon_drift'), false);
   assert.equal(buildCtoEvolutionBrief(clean), null);
   for (const bad of [null, {}, { ...parityReport(), schema: 'v0' }, parityReport({ ok: 'yes' }),
@@ -420,6 +423,25 @@ test('multi-host canon drift is a priority-1 owner finding, never an automatic c
     parityReport({ perHostDiffs: null }), parityReport({ perHostDiffs: { h: { added: [1], missing: [], changed: [] } } })]) {
     assert.throws(() => weeklyAudit({ now, canonReports: [bad] }), /canon_report_invalid/);
   }
+});
+
+test('contradictory or empty-coverage parity reports fail closed instead of suppressing drift findings', () => {
+  // ok true alongside non-empty drift or missing hosts is contradictory.
+  for (const bad of [parityReport({ ok: true }), parityReport({ ok: true, driftHosts: [] }),
+    parityReport({ ok: true, missingHosts: [] })]) {
+    assert.throws(() => weeklyAudit({ now, canonReports: [bad] }), /canon_report_invalid/);
+  }
+  // ok false with zero drift and zero missing is equally contradictory.
+  assert.throws(() => weeklyAudit({ now, canonReports: [parityReport({ driftHosts: [], missingHosts: [] })] }), /canon_report_invalid/);
+  // A report covering zero hosts at all is not evidence of parity.
+  for (const ok of [true, false]) {
+    assert.throws(() => weeklyAudit({ now, canonReports: [parityReport({ ok, matchedHosts: [],
+      driftHosts: [], missingHosts: [], perHostDiffs: {} })] }), /canon_report_invalid/);
+  }
+  // Missing-host-only partial coverage remains a valid drift finding input.
+  const partial = weeklyAudit({ now, canonReports: [parityReport({ driftHosts: [], missingHosts: ['laptop'], perHostDiffs: {} })] });
+  assert.deepEqual(partial.proposals.find(p => p.kind === 'canon_drift').evidence.missingHosts, ['laptop']);
+  assert.equal(weeklyAudit({ now, canonReports: [parityReport()] }).proposals.filter(p => p.kind === 'canon_drift').length, 1);
 });
 
 test('canon-report CLI surfaces drift in the audit and the brief, failing closed on malformed files', t => {
