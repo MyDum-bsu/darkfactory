@@ -236,12 +236,30 @@ function versionFromCommand(text, pattern) {
   return match?.[1] ?? null;
 }
 
+function validateSshTarget(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 253 || CONTROL.test(value) || /\s/.test(value) || value.startsWith('-')) {
+    invalid('sshTarget invalid');
+  }
+  return value;
+}
+
+function posixSingleQuote(value) {
+  const quote = String.fromCharCode(39);
+  const text = String(value);
+  return quote + text.replaceAll(quote, quote + '\\' + quote + quote) + quote;
+}
+
 export function createLocalCommandRunner({ execFileImpl = execFileAsync } = {}) {
   return async (command, args = [], { host } = {}) => {
-    const target = host?.sshTarget;
+    if (!/^[a-z][a-z0-9+.-]{0,80}$/.test(command ?? '')) invalid('inventory command invalid');
+    const hasTarget = host?.sshTarget !== undefined && host?.sshTarget !== null;
+    const target = hasTarget ? validateSshTarget(host.sshTarget) : null;
     const actualCommand = target ? 'ssh' : command;
     const actualArgs = target
-      ? ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=yes', target, command, ...args]
+      ? [
+        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=yes',
+        '--', target, [command, ...args.map(posixSingleQuote)].join(' '),
+      ]
       : args;
     const result = await execFileImpl(actualCommand, actualArgs, { encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
     return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' };

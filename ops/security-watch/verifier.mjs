@@ -1,4 +1,4 @@
-import { normalizeComponentName } from './scout.mjs';
+import { baseComponentName, defaultComponentAliases, isKernelComponent, normalizeComponentName } from './scout.mjs';
 import { isPubliclyExposedListenerAddress } from './net-utils.mjs';
 
 export const EXPOSURE_STATES = Object.freeze([
@@ -81,15 +81,22 @@ function validateHit(hit) {
   return hit;
 }
 
-function isKernelComponent(value) {
-  return ['kernel', 'linux', 'linux-kernel', 'linux-image', 'linux-image-gcp'].includes(normalizeComponentName(value));
-}
-
-function fixedVersionFor(advisory, component, host = {}) {
-  const normalized = normalizeComponentName(component);
-  const candidates = isKernelComponent(normalized)
-    ? [normalized, 'linux-image-gcp', 'kernel', 'linux-kernel', 'linux-image']
-    : [normalized];
+function fixedVersionFor(advisory, component, host = {}, hit = {}) {
+  const candidates = [];
+  const addCandidate = value => {
+    const normalized = normalizeComponentName(value);
+    for (const candidate of [normalized, baseComponentName(normalized)]) {
+      if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
+    }
+  };
+  addCandidate(component);
+  if (hit?.packageName) addCandidate(hit.packageName);
+  for (const alias of Array.isArray(hit?.componentAliases) ? hit.componentAliases : []) addCandidate(alias);
+  for (const alias of defaultComponentAliases(component)) addCandidate(alias);
+  if (hit?.packageName) for (const alias of defaultComponentAliases(hit.packageName)) addCandidate(alias);
+  if (isKernelComponent(component)) {
+    for (const candidate of ['linux-image-gcp', 'linux-gcp', 'kernel', 'linux-kernel', 'linux-image']) addCandidate(candidate);
+  }
   const codename = normalizeComponentName(host?.osRelease?.codename ?? '');
   const byRelease = advisory?.fixedVersionsByRelease && typeof advisory.fixedVersionsByRelease === 'object'
     ? advisory.fixedVersionsByRelease[codename]
@@ -236,7 +243,7 @@ export function verifySecurityHits(hits) {
     const hit = validateHit(input);
     const installedVersion = clean(hit.installedVersion ?? hit.host.kernelVersion, '', 160);
     if (!installedVersion) invalid('installed version missing');
-    const fixedVersion = fixedVersionFor(hit.advisory, hit.component, hit.host);
+    const fixedVersion = fixedVersionFor(hit.advisory, hit.component, hit.host, hit);
     const patched = fixedVersion !== null && (isKernelComponent(hit.component)
     ? kernelVersionAtLeast(installedVersion, fixedVersion)
     : compareVersions(installedVersion, fixedVersion) >= 0);

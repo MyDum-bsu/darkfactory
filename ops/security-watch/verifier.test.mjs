@@ -92,3 +92,37 @@ test('verifier handles empty input and rejects malformed hits instead of guessin
   const badCve = kernelAdvisory({ cveId: 'not-a-cve' });
   assert.throws(() => verifySecurityHits([kernelHit({ advisory: badCve, cveId: 'not-a-cve' })]), /cve/);
 });
+
+test('fixed versions resolve across watchlist ids, package names, and default aliases', async () => {
+  const { verifySecurityHits } = await contract('./verifier.mjs');
+  const cases = [
+    ['openssh', 'openssh-server', '1:9.8p1-4', '1:9.8p1-5'],
+    ['sqlite', 'sqlite3', '3.45.1-1', '3.45.2-1'],
+    ['docker', 'docker-ce', '28.1.1-1', '28.1.2-1'],
+    ['node', 'nodejs', '24.4.0', '24.4.1'],
+  ];
+  for (const [component, packageName, installed, fixed] of cases) {
+    const fixedVersions = {};
+    fixedVersions[packageName] = fixed;
+    const [finding] = verifySecurityHits([kernelHit({
+      component,
+      installedVersion: installed,
+      advisory: { fixedVersions },
+    })]);
+    assert.equal(finding.fixedVersion, fixed, component);
+    assert.equal(finding.exposureState, 'PATCH_AVAILABLE_REBOOT_NEEDED', component);
+    const [patched] = verifySecurityHits([kernelHit({
+      component,
+      installedVersion: fixed,
+      advisory: { fixedVersions },
+    })]);
+    assert.equal(patched.exposureState, 'NOT_APPLICABLE', component);
+  }
+  const [linuxGcp] = verifySecurityHits([kernelHit({
+    component: 'linux-image-gcp',
+    installedVersion: '7.0.0-1018-gcp',
+    advisory: { fixedVersions: { 'linux-gcp': '7.0.0-1019.20' } },
+  })]);
+  assert.equal(linuxGcp.fixedVersion, '7.0.0-1019.20');
+  assert.equal(linuxGcp.exposureState, 'PATCH_AVAILABLE_REBOOT_NEEDED');
+});

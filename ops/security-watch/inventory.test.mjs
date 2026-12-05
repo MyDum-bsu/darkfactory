@@ -108,3 +108,24 @@ test('inventory validation is fail-closed for empty, malformed, duplicate, and u
   assert.throws(() => normalizeInventory({ ...valid, hosts: [{ ...host, listeners: [{ protocol: 'tcp', address: 'bad', port: 22 }] }] }), /listener/);
   assert.throws(() => normalizeInventory({ ...valid, hosts: [{ ...host, kernelModules: ['nf_conntrack; rm -rf /'] }] }), /kernelModules/);
 });
+
+test('default SSH runner validates targets and POSIX-quotes the remote command verbatim', async () => {
+  const { createLocalCommandRunner } = await contract('./inventory.mjs');
+  const invocations = [];
+  const execFileImpl = async (command, args, options) => {
+    invocations.push({ command, args, options });
+    return { stdout: 'ok\n', stderr: '' };
+  };
+  const runner = createLocalCommandRunner({ execFileImpl });
+  const format = '-f=${Package}\\t${Version}\\n';
+  await runner('dpkg-query', ['-W', format], { host: { sshTarget: 'fleet-a.internal' } });
+  assert.equal(invocations.length, 1);
+  assert.equal(invocations[0].command, 'ssh');
+  const separator = invocations[0].args.indexOf('--');
+  assert.notEqual(separator, -1);
+  assert.equal(invocations[0].args[separator + 1], 'fleet-a.internal');
+  assert.equal(invocations[0].args[separator + 2], `dpkg-query '-W' '${format}'`);
+  await assert.rejects(() => runner('uname', ['-r'], { host: { sshTarget: '-oProxyCommand=bad' } }), /sshTarget/);
+  await assert.rejects(() => runner('uname', ['-r'], { host: { sshTarget: 'bad host' } }), /sshTarget/);
+  await assert.rejects(() => runner('uname', ['-r'], { host: { sshTarget: '' } }), /sshTarget/);
+});

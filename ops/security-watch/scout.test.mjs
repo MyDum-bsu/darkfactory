@@ -238,3 +238,47 @@ test('NVD scan windows are deterministic and appended without replacing the clos
   assert.equal(url.searchParams.get('pubEndDate'), '2026-12-05T00:00:00.000Z');
   assert.equal(url.searchParams.get('resultsPerPage'), '200');
 });
+
+test('authoritative parsers ignore non-CVE identifiers and normalize multiline whitespace', async () => {
+  const { parseSecurityFeed } = await contract('./scout.mjs');
+  const ubuntu = parseSecurityFeed('ubuntu_usn_json', JSON.stringify({ notices: [{
+    title: 'Linux kernel\n\tsecurity update',
+    summary: 'nf_conntrack IPv6 bypass\nwith multiline detail',
+    cves_ids: ['https://launchpad.net/bugs/123', '', 'CVE-2026-139281'],
+  }] }), { id: 'ubuntu-usn' });
+  assert.equal(ubuntu.length, 1);
+  assert.equal(ubuntu[0].cveId, 'CVE-2026-139281');
+  assert.equal(ubuntu[0].title, 'Linux kernel security update');
+  assert.equal(ubuntu[0].summary.includes('\n'), false);
+  assert.match(ubuntu[0].summary, /nf_conntrack IPv6 bypass/);
+  const nodeRows = parseSecurityFeed('node_security_json', JSON.stringify({
+    1: { cve: ['', 'CVE-2026-140000'], title: 'Node\nsecurity', overview: 'multiline\noverview', severity: 'critical', cvss: 9.8 },
+  }), { id: 'node-security', component: 'node' });
+  assert.equal(nodeRows.length, 1);
+  assert.equal(nodeRows[0].cveId, 'CVE-2026-140000');
+  assert.equal(nodeRows[0].summary, 'multiline overview');
+});
+
+test('versioned and linux-gcp kernel package matches always use the running kernel version', async () => {
+  const { filterActionableAdvisories } = await contract('./scout.mjs');
+  const { verifySecurityHits } = await contract('./verifier.mjs');
+  const host = hostSnapshot({
+    kernelVersion: '7.0.0-1018-gcp',
+    packages: {
+      'linux-image-7.0.0-1019-gcp': '7.0.0-1019.20',
+      'linux-image-gcp': '7.0.0-1019.20',
+    },
+  });
+  for (const packageName of ['linux-image-7.0.0-1019-gcp', 'linux-gcp']) {
+    const advisory = kernelAdvisory({
+      packages: [packageName],
+      affectedComponents: [packageName],
+      fixedVersions: { 'linux-image-gcp': '7.0.0-1019.20' },
+    });
+    const hits = filterActionableAdvisories([advisory], inventorySnapshot([host]));
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].installedVersion, '7.0.0-1018-gcp');
+    const findings = verifySecurityHits(hits);
+    assert.equal(findings[0].exposureState, 'PATCH_AVAILABLE_REBOOT_NEEDED');
+  }
+});

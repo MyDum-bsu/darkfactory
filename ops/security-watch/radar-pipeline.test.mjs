@@ -164,3 +164,36 @@ test('Ubuntu patch publication still re-alerts when the CVE is outside the fresh
   assert.equal(second.alerts[0].transition.to, 'PATCH_AVAILABLE_REBOOT_NEEDED');
   alertStore.close();
 });
+
+test('end-to-end Ubuntu fixed versions resolve from package names to canonical watchlist components', async () => {
+  const { runSecurityWatchRadar } = await contract('./pipeline.mjs');
+  const { openSecurityAlertStore } = await contract('./store.mjs');
+  const opensshWatchlist = {
+    schema: 'df-security-watchlist.v1',
+    components: [{ id: 'openssh', package: 'openssh-server', aliases: ['openssh', 'openssh-server', 'ssh'] }],
+    feeds: [{ id: 'ubuntu-usn', type: 'ubuntu_usn_json', url: 'https://security.example/notices.json', trust: 'authoritative' }],
+    hintSources: [],
+    hosts: [],
+  };
+  const body = JSON.stringify({ notices: [{
+    title: 'OpenSSH security update',
+    summary: 'network vulnerability',
+    cves: [{ id: 'CVE-2026-140001', cvss: 9.1 }],
+    release_packages: { noble: [{ name: 'openssh-server', version: '1:9.8p1-5' }] },
+  }] });
+  const host = hostSnapshot({ packages: { 'openssh-server': '1:9.8p1-4' } });
+  const alertStore = openSecurityAlertStore(':memory:');
+  const result = await runSecurityWatchRadar({
+    watchlist: opensshWatchlist,
+    inventory: inventorySnapshot([host]),
+    fetcher: async () => ({ status: 200, ok: true, text: async () => body }),
+    resolveHost: async () => ['93.184.216.34'],
+    alertStore,
+    now: () => '2026-12-05T00:00:00.000Z',
+  });
+  assert.equal(result.hits.length, 1);
+  assert.equal(result.hits[0].component, 'openssh');
+  assert.equal(result.findings[0].fixedVersion, '1:9.8p1-5');
+  assert.equal(result.findings[0].exposureState, 'PATCH_AVAILABLE_REBOOT_NEEDED');
+  alertStore.close();
+});

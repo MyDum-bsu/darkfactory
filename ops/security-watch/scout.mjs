@@ -6,7 +6,9 @@ export const HIT_SCHEMA = 'df-security-hit.v1';
 export const CVE_HINT_SCHEMA = 'df-security-cve-hint.v1';
 
 const CVE_PATTERN = /\bCVE-\d{4}-\d{4,7}\b/gi;
+const CVE_EXACT = /^CVE-\d{4}-\d{4,7}$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
+const NON_WHITESPACE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const MAX_URL = 2048;
 const MAX_FEED_BYTES = 16 * 1024 * 1024;
 
@@ -20,6 +22,11 @@ function ssrf(message) {
   const error = new Error(`security_ssrf_blocked: ${message}`);
   error.code = 'security_ssrf_blocked';
   throw error;
+}
+
+function normalizedAdvisoryText(value, field, max) {
+  if (typeof value !== 'string' || value.length > max || NON_WHITESPACE_CONTROL.test(value)) invalid(`${field} invalid`);
+  return value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function boundedText(value, field, max = 1000) {
@@ -180,8 +187,8 @@ function normalizeAdvisory({
   references,
 }) {
   if (!/^CVE-\d{4}-\d{4,7}$/.test(cveId ?? '')) invalid('advisory CVE id invalid');
-  const cleanTitle = boundedText(String(title ?? cveId), 'advisory title', 400);
-  const cleanSummary = typeof summary === 'string' && summary.length <= 4000 && !CONTROL.test(summary) ? summary.trim() : '';
+  const cleanTitle = normalizedAdvisoryText(String(title ?? cveId), 'advisory title', 400);
+  const cleanSummary = typeof summary === 'string' ? normalizedAdvisoryText(summary, 'advisory summary', 4000) : '';
   const fixed = {};
   for (const [name, version] of Object.entries(fixedVersions ?? {})) {
     const normalized = baseComponentName(name);
@@ -266,7 +273,7 @@ function parseUbuntuUsn(text, source) {
       ...(Array.isArray(row?.cves_ids) ? row.cves_ids : []),
     ];
     const ids = [...new Set([
-      ...cveRows.map(cve => typeof cve === 'string' ? cve : cve?.id ?? cve?.cve).filter(Boolean).map(value => String(value).toUpperCase()),
+      ...cveRows.map(cve => typeof cve === 'string' ? cve : cve?.id ?? cve?.cve).filter(Boolean).map(value => String(value).toUpperCase()).filter(value => CVE_EXACT.test(value)),
       ...extractCveIds(`${row?.title ?? ''}\n${row?.summary ?? ''}\n${row?.description ?? ''}`),
     ])];
     const packageParts = packagesFrom(row);
@@ -383,7 +390,7 @@ function parseNodeSecurity(text, source) {
   const advisories = [];
   for (const row of rows) {
     const ids = [...new Set([
-      ...(Array.isArray(row?.cve) ? row.cve.map(value => String(value).toUpperCase()) : []),
+      ...(Array.isArray(row?.cve) ? row.cve.map(value => String(value).toUpperCase()).filter(value => CVE_EXACT.test(value)) : []),
       ...extractCveIds(`${Array.isArray(row?.cve) ? row.cve.join(' ') : row?.cve ?? ''}\n${row?.title ?? ''}\n${row?.summary ?? ''}\n${row?.description ?? ''}\n${row?.overview ?? ''}`),
     ])];
     for (const cveId of ids) {
@@ -482,7 +489,7 @@ function watchlistAliases(watchlist) {
   return map;
 }
 
-function baseComponentName(value) {
+export function baseComponentName(value) {
   return normalizeComponentName(value).replace(/-\d+(?:-\d+)*(?=-|$)/g, '');
 }
 
@@ -500,8 +507,15 @@ function componentsOverlap(left, right, aliasMap) {
   return aliasesFor(right, aliasMap).some(alias => leftAliases.has(alias));
 }
 
-function isKernelComponent(value) {
-  return ['kernel', 'linux', 'linux-kernel', 'linux-image', 'linux-image-gcp'].includes(normalizeComponentName(value));
+const KERNEL_COMPONENT_NAMES = new Set(['kernel', 'linux', 'linux-kernel', 'linux-image', 'linux-image-gcp', 'linux-gcp']);
+
+export function isKernelComponent(value) {
+  const normalized = normalizeComponentName(value);
+  return KERNEL_COMPONENT_NAMES.has(normalized) || KERNEL_COMPONENT_NAMES.has(baseComponentName(normalized));
+}
+
+export function defaultComponentAliases(value) {
+  return aliasesFor(value, new Map());
 }
 
 function advisoryComponents(advisory) {
@@ -524,7 +538,7 @@ function canonicalInventoryComponent(packageName, watchlist, aliasMap) {
     const names = [row?.id, row?.package, ...(Array.isArray(row?.aliases) ? row.aliases : [])];
     if (names.some(name => componentsOverlap(name, packageName, aliasMap))) return normalizeComponentName(row?.id ?? packageName);
   }
-  return normalizeComponentName(packageName);
+  return baseComponentName(packageName);
 }
 
 export function filterActionableAdvisories(advisories, inventory, watchlist = {}, { priorCveIds = [] } = {}) {
@@ -553,6 +567,8 @@ export function filterActionableAdvisories(advisories, inventory, watchlist = {}
           cveId: advisory.cveId,
           hostId: host.hostId,
           component,
+          packageName: normalizeComponentName(packageName),
+          componentAliases: aliasesFor(component, aliasMap).sort(),
           installedVersion: kernelMatch ? host.kernelVersion : packageVersion,
           advisory,
           host,
