@@ -75,6 +75,37 @@ export function diffCanonManifests(expected, actual) {
   };
 }
 
+// One fleet-wide digest for a manifest: independent of key insertion order,
+// bound to the exact relative path set and every file hash.
+export function manifestSha256(manifest) {
+  const files = checkedFiles(manifest);
+  const canonical = JSON.stringify(Object.keys(files).sort().map(rel => [rel, files[rel]]));
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+const hostId = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/.test(id);
+
+// Compare every enrolled host manifest with the trusted reference. Coverage is
+// all-or-nothing: an unreported host is evidence of drift risk, never a pass.
+export function verifyFleetCanonParity({ reference, expectedHosts = [], hostManifests = {} } = {}) {
+  const digest = manifestSha256(reference);
+  if (!Array.isArray(expectedHosts) || !expectedHosts.length || !expectedHosts.every(hostId)) fail('invalid_expected_hosts');
+  if (new Set(expectedHosts).size !== expectedHosts.length) fail('duplicate_host');
+  if (hostManifests === null || typeof hostManifests !== 'object' || Array.isArray(hostManifests)) fail('invalid_host_manifests');
+  for (const host of Object.keys(hostManifests)) {
+    if (!hostId(host) || !expectedHosts.includes(host)) fail('unexpected_host');
+  }
+  const perHostDiffs = {}, matchedHosts = [], driftHosts = [], missingHosts = [];
+  for (const host of [...new Set(expectedHosts)].sort()) {
+    if (!Object.hasOwn(hostManifests, host)) { missingHosts.push(host); continue; }
+    const diff = diffCanonManifests(reference, hostManifests[host]);
+    perHostDiffs[host] = diff;
+    (Object.values(diff).every(paths => !paths.length) ? matchedHosts : driftHosts).push(host);
+  }
+  return { schema: 'df-canon-parity.v1', ok: !missingHosts.length && !driftHosts.length,
+    expectedDigest: digest, matchedHosts, driftHosts, missingHosts, perHostDiffs };
+}
+
 export function runCanonCheck({ root, baseline, remoteManifest } = {}) {
   const local = computeCanonManifest(root), comparisons = {};
   for (const [peer, path] of Object.entries({ baseline, remote: remoteManifest })) {
@@ -85,11 +116,30 @@ export function runCanonCheck({ root, baseline, remoteManifest } = {}) {
   return { ok, comparisons };
 }
 
+function parseHostManifests(entries = []) {
+  const hostManifests = {};
+  for (const entry of entries) {
+    const eq = typeof entry === 'string' ? entry.indexOf('=') : -1;
+    const host = eq > 0 ? entry.slice(0, eq) : '', path = eq > 0 ? entry.slice(eq + 1) : '';
+    if (!hostId(host) || !path) fail('invalid_host_manifest');
+    if (Object.hasOwn(hostManifests, host)) fail('duplicate_host');
+    hostManifests[host] = JSON.parse(readRegularFile(path));
+  }
+  return hostManifests;
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const string = { type: 'string' };
   try {
-    const { values } = parseArgs({ options: { root: string, baseline: string, 'remote-manifest': string, json: { type: 'boolean' } } });
-    const result = runCanonCheck({ root: values.root, baseline: values.baseline, remoteManifest: values['remote-manifest'] });
+    const { values } = parseArgs({ options: { root: string, baseline: string, 'remote-manifest': string,
+      'expected-host': { type: 'string', multiple: true }, 'host-manifest': { type: 'string', multiple: true },
+      json: { type: 'boolean' } } });
+    const parity = values['expected-host'] !== undefined || values['host-manifest'] !== undefined;
+    if (parity && (values.baseline !== undefined || values['remote-manifest'] !== undefined)) fail('invalid_usage');
+    const result = parity
+      ? verifyFleetCanonParity({ reference: computeCanonManifest(values.root), expectedHosts: values['expected-host'],
+        hostManifests: parseHostManifests(values['host-manifest']) })
+      : runCanonCheck({ root: values.root, baseline: values.baseline, remoteManifest: values['remote-manifest'] });
     console.log(JSON.stringify(result, null, values.json ? undefined : 2));
     if (result.ok === false) process.exitCode = 1;
   } catch (err) { console.log(JSON.stringify({ ok: false, code: err.code ?? 'invalid_manifest' })); process.exitCode = 1; }

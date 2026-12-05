@@ -378,3 +378,163 @@ test('hook archives private reports; only an actionable --send contacts the uniq
   assert.doesNotMatch(offline, /herdr-core.*2\.0\.0/);
   assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 3);
 });
+
+test('dream reports are evidence only when committed; rollbacks are counted, malformed learned rejected', () => {
+  const entry = (id, quote) => ({ kind: 'owner', id, quote, at: now });
+  const committed = { rolledBack: false, learned: ['a', 'b'].map(id => entry(id, 'Never omit receipts.')) };
+  const rolledBack = { rolledBack: true, collected: [entry('b', 'Never run checks.')] };
+  const report = weeklyAudit({ now, dream: [committed, rolledBack, rolledBack] });
+  assert.equal(report.dreamRollbacks, 2);
+  assert.deepEqual(report.proposals.filter(p => p.kind === 'taste_rule').map(p => p.text), ['Never omit receipts.']);
+  assert.equal(weeklyAudit({ now }).dreamRollbacks, 0);
+  for (const bad of [{ rolledBack: false }, { rolledBack: false, learned: {} }, { rolledBack: false, learned: 'x' },
+    { rolledBack: 'yes', learned: [] }, null, [], 'x']) {
+    assert.throws(() => weeklyAudit({ now, dream: [bad] }), /dream_report_invalid/);
+  }
+});
+
+const parityReport = overrides => ({ schema: 'df-canon-parity.v1', ok: false, expectedDigest: 'a'.repeat(64),
+  matchedHosts: ['cloud-hub'], driftHosts: ['cloud-worker'], missingHosts: ['laptop'],
+  perHostDiffs: { 'cloud-worker': { added: [], missing: [], changed: ['AGENTS.md'] } }, ...overrides });
+
+test('multi-host canon drift is a priority-1 owner finding, never an automatic canon edit', async () => {
+  const { buildCtoEvolutionBrief } = await import('./df-weekly-audit.mjs');
+  const report = weeklyAudit({ now, canonReports: [parityReport()] });
+  const finding = report.proposals.find(p => p.kind === 'canon_drift');
+  assert.equal(finding.priority, 1);
+  assert.equal(finding.status, 'pending_owner_approval');
+  assert.deepEqual(finding.evidence.driftHosts, ['cloud-worker']);
+  assert.deepEqual(finding.evidence.missingHosts, ['laptop']);
+  assert.match(finding.acceptance, /never edit host canon/i);
+  const brief = buildCtoEvolutionBrief(report);
+  assert.match(brief, /Canon delivery drift/);
+  assert.match(brief, /cloud-worker/);
+  assert.match(brief, /laptop/);
+  assert.deepEqual(report.canonReports.length, 1);
+  // A clean parity report produces no finding and no brief section.
+  const clean = weeklyAudit({ now, canonReports: [parityReport({ ok: true, driftHosts: [], missingHosts: [] })] });
+  assert.equal(clean.proposals.some(p => p.kind === 'canon_drift'), false);
+  assert.equal(buildCtoEvolutionBrief(clean), null);
+  for (const bad of [null, {}, { ...parityReport(), schema: 'v0' }, parityReport({ ok: 'yes' }),
+    parityReport({ expectedDigest: 'xyz' }), parityReport({ driftHosts: 'cloud-worker' }),
+    parityReport({ perHostDiffs: null }), parityReport({ perHostDiffs: { h: { added: [1], missing: [], changed: [] } } })]) {
+    assert.throws(() => weeklyAudit({ now, canonReports: [bad] }), /canon_report_invalid/);
+  }
+});
+
+test('canon-report CLI surfaces drift in the audit and the brief, failing closed on malformed files', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-audit-canon-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const telemetry = join(dir, 'telemetry'), canon = join(dir, 'parity.json');
+  writeFileSync(telemetry, '');
+  writeFileSync(canon, JSON.stringify(parityReport()));
+  const run = (...args) => spawnSync(process.execPath, [auditCli, '--telemetry', telemetry, '--now', now, ...args], { encoding: 'utf8' });
+  const good = run('--canon-report', canon);
+  assert.equal(good.status, 0, good.stderr);
+  const report = JSON.parse(good.stdout);
+  assert.equal(report.proposals.find(p => p.kind === 'canon_drift')?.priority, 1);
+  const brief = JSON.parse(execFileSync(process.execPath, [auditCli, '--telemetry', telemetry, '--now', now, '--canon-report', canon, '--cto-brief']));
+  assert.equal(brief.actionable, true);
+  assert.match(brief.brief, /Canon delivery drift/);
+  writeFileSync(canon, JSON.stringify({ schema: 'wrong' }));
+  assert.notEqual(run('--canon-report', canon).status, 0);
+  writeFileSync(canon, '{bad');
+  assert.notEqual(run('--canon-report', canon).status, 0);
+});
+
+test('malformed dream input fails the CLI rather than silently dropping or accepting evidence', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-audit-dream-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const telemetry = join(dir, 'telemetry'), dream = join(dir, 'dream.json');
+  writeFileSync(telemetry, '');
+  const run = () => spawnSync(process.execPath, [auditCli, '--telemetry', telemetry, '--now', now, '--dream', dream], { encoding: 'utf8' });
+  writeFileSync(dream, JSON.stringify({ rolledBack: false, learned: { not: 'an array' } }));
+  assert.notEqual(run().status, 0);
+  writeFileSync(dream, JSON.stringify({ rolledBack: true, learned: 'ignored anyway' }));
+  const rolled = run();
+  assert.equal(rolled.status, 0, rolled.stderr);
+  assert.equal(JSON.parse(rolled.stdout).dreamRollbacks, 1);
+});
+
+test('hook runs with dynamic owner discovery, live Board feed, and forwarded canon drift', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'df-evolution-live-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  for (const cmd of ['bash', 'date', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'stat']) {
+    symlinkSync(`/usr/bin/${cmd}`, join(bin, cmd));
+  }
+  symlinkSync(process.execPath, join(bin, 'node'));
+  // The hook spawns child processes synchronously, so the fake Board feed must
+  // live in its own detached process to answer while the test process blocks.
+  const serverScript = join(home, 'board-server.mjs');
+  writeFileSync(serverScript, `import { createServer } from 'node:http';
+const server = createServer((req, res) => {
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({ tasks: [] }));
+});
+server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+`);
+  const { spawn } = await import('node:child_process');
+  const serverProc = spawn(process.execPath, [serverScript], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => serverProc.kill());
+  const port = await new Promise((resolve, reject) => {
+    let buf = '';
+    serverProc.stdout.on('data', chunk => {
+      buf += chunk;
+      const line = buf.split('\n')[0];
+      if (/^\d+$/.test(line.trim())) resolve(Number(line.trim()));
+    });
+    serverProc.on('exit', () => reject(new Error('board server died')));
+  });
+  const db = join(home, 'archive');
+  const archive = new DatabaseSync(db);
+  archive.exec('CREATE TABLE messages(session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at TEXT)');
+  archive.close();
+  const telemetry = join(home, 'rows');
+  writeFileSync(telemetry, '');
+  const env = { HOME: home, PATH: bin, DF_NODE: process.execPath, DF_ARCHIVE_DB: db, DF_TELEMETRY: telemetry };
+  const run = (...args) => spawnSync('/bin/bash', [hook, ...args], { env, encoding: 'utf8' });
+
+  // Neither snapshot nor live feed configured: fail closed before any work.
+  assert.match(run('--offline').stderr, /missing_config/);
+
+  // Live Board feed replaces the snapshot; owner session is discovered dynamically.
+  env.DF_BOARD_URL = `http://127.0.0.1:${port}`;
+  env.DF_BOARD_CHANNEL = 'darkfactory';
+  const live = run('--offline');
+  assert.equal(live.status, 0, live.stderr);
+
+  // A drifted parity report forwarded through DF_CANON_REPORT surfaces in the brief.
+  const canon = join(home, 'parity.json');
+  writeFileSync(canon, JSON.stringify({ schema: 'df-canon-parity.v1', ok: false, expectedDigest: 'a'.repeat(64),
+    matchedHosts: [], driftHosts: ['cloud-worker'], missingHosts: ['laptop'],
+    perHostDiffs: { 'cloud-worker': { added: [], missing: [], changed: ['AGENTS.md'] } } }));
+  env.DF_CANON_REPORT = canon;
+  const drifted = run('--offline');
+  assert.equal(drifted.status, 0, drifted.stderr);
+  assert.match(drifted.stdout, /Canon delivery drift/);
+  assert.match(drifted.stdout, /cloud-worker/);
+  // A malformed canon report fails the run closed.
+  writeFileSync(canon, '{bad');
+  assert.notEqual(run('--offline').status, 0);
+  writeFileSync(canon, JSON.stringify({ schema: 'df-canon-parity.v1', ok: true, expectedDigest: 'a'.repeat(64),
+    matchedHosts: ['cloud-hub', 'cloud-worker', 'laptop'], driftHosts: [], missingHosts: [], perHostDiffs: {} }));
+  const clean = run('--offline');
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.doesNotMatch(clean.stdout, /Canon delivery drift/);
+
+  // The pinned snapshot path still wins when both inputs exist.
+  env.DF_BOARD_TASKS = join(home, 'tasks');
+  writeFileSync(env.DF_BOARD_TASKS, '[]');
+  serverProc.kill();
+  const pinned = run('--offline');
+  assert.equal(pinned.status, 0, pinned.stderr);
+  // An explicit owner session pin is still accepted.
+  env.DF_OWNER_SESSION = 'owner';
+  assert.equal(run('--offline').status, 0);
+  // Unrendered placeholders count as unset, not as literal configuration.
+  env.DF_OWNER_SESSION = '@OWNER_SESSION@';
+  env.DF_CANON_REPORT = '@CANON_REPORT@';
+  assert.equal(run('--offline').status, 0);
+});

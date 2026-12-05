@@ -10,9 +10,24 @@ case $#:${1-} in
   1:--offline) mode=offline ;;
   *) fail 'usage: df-evolution-deliver.sh [--dry-run|--send|--offline]' ;;
 esac
-for key in DF_ARCHIVE_DB DF_BOARD_TASKS DF_OWNER_SESSION DF_TELEMETRY; do
+for key in DF_ARCHIVE_DB DF_TELEMETRY; do
   [[ -n ${!key:-} && ${!key} != @*@ ]] || fail "missing_config: $key"
 done
+settable() { [[ -n ${!1:-} && ${!1} != @*@ ]]; }
+# The Board feed is either a pinned snapshot or the live channel pair.
+board_args=()
+if settable DF_BOARD_TASKS; then
+  board_args=(--board-tasks "$DF_BOARD_TASKS")
+elif settable DF_BOARD_URL && settable DF_BOARD_CHANNEL; then
+  board_args=(--board-url "$DF_BOARD_URL" --channel "$DF_BOARD_CHANNEL")
+else
+  fail 'missing_config: DF_BOARD_TASKS or DF_BOARD_URL+DF_BOARD_CHANNEL'
+fi
+# Owner sessions are discovered dynamically unless one is explicitly pinned.
+owner_args=()
+if settable DF_OWNER_SESSION; then
+  owner_args=(--owner-session "$DF_OWNER_SESSION")
+fi
 # Even --dry-run queries release metadata: never implicitly permit egress.
 if [[ $mode != offline ]]; then
   [[ ${DF_ALLOW_RELEASE_LOOKUP:-} == 1 ]] || fail 'release_lookup_not_authorized'
@@ -32,10 +47,13 @@ stage=$(mktemp -d -- "$state/.pending-$stamp.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -- "$stage/index"
 run_node() { "$node" --disable-warning=ExperimentalWarning "$@"; }
-run_node "$ops/df-dream.mjs" --archive "$DF_ARCHIVE_DB" --owner-session "$DF_OWNER_SESSION" \
-  --board-tasks "$DF_BOARD_TASKS" --state-dir "$stage/index" >"$stage/dream.json"
+run_node "$ops/df-dream.mjs" --archive "$DF_ARCHIVE_DB" "${owner_args[@]}" \
+  "${board_args[@]}" --state-dir "$stage/index" >"$stage/dream.json"
 rm -rf -- "$stage/index"
 audit_args=(--telemetry "$DF_TELEMETRY" --dream "$stage/dream.json")
+if settable DF_CANON_REPORT; then
+  audit_args+=(--canon-report "$DF_CANON_REPORT")
+fi
 if [[ $mode != offline ]]; then
   run_node "$ops/df-release-radar.mjs" --dry-run --json >"$stage/release-radar.json"
   audit_args+=(--release-radar "$stage/release-radar.json")
