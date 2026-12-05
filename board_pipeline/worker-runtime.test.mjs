@@ -998,3 +998,59 @@ test('worktree progress helper digests only bounded tail evidence and valid mono
   assert.deepEqual(workerProgress({ tail: 'abc', turn: 1.5 }), {
     tail: hash('sha256').update('abc').digest('hex') });
 });
+
+
+test('subproc observe exposes turn wall duration and parsed worker usage', async () => {
+  const child = childProcess(7001);
+  const runtime = createWorkerRuntime({ kind: 'subproc', exec: async () => ({ stdout: '' }),
+    spawn: () => child, readFile: async () => 'prompt' });
+  const spawned = await runtime.spawn({ ...SPAWN,
+    executor: { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' } });
+  const message = (responseId, usage) => JSON.stringify({ type: 'message_end', message: {
+    role: 'assistant', responseId, usage } });
+  child.stdout.emit('data', `${message('resp-1', { input: 12, output: 4, cacheRead: 3 })}\n`);
+  child.stderr.emit('data', `${message('resp-1', { input: 12, output: 4, cacheRead: 3 })}\n`);
+  child.emit('exit', 0, null);
+  const observed = await runtime.observe({ runtimeId: spawned.runtimeId });
+  assert.equal(Number.isFinite(observed.durationMs), true);
+  assert.equal(observed.durationMs >= 0, true);
+  assert.deepEqual(observed.usage, { input: 12, output: 4, cached: 3, source: 'pi_stream' });
+});
+
+test('subproc observe reports unavailable usage explicitly when the provider emits no usage', async () => {
+  const child = childProcess(7002);
+  const runtime = createWorkerRuntime({ kind: 'subproc', exec: async () => ({ stdout: '' }),
+    spawn: () => child, readFile: async () => 'prompt' });
+  const spawned = await runtime.spawn({ ...SPAWN,
+    executor: { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' } });
+  child.stdout.emit('data', 'plain completion text');
+  child.emit('exit', 0, null);
+  const observed = await runtime.observe({ runtimeId: spawned.runtimeId });
+  assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
+});
+
+test('hc observe exposes terminal duration and parses worker usage without double-counting output copies', async () => {
+  const piLine = JSON.stringify({ type: 'message_end', message: { role: 'assistant', responseId: 'resp-9',
+    usage: { input: 20, output: 6, cacheRead: 8 } } });
+  const terminal = { state: 'finished', started_ms: 1000, finished_ms: 1650, exit_code: 0,
+    labels: { 'darkfactory.executor': 'pi' } };
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: `${piLine}\n${piLine}\n` }) });
+  const observed = await createWorkerRuntime({ kind: 'hc', exec }).observe({ runtimeId: 'df-duration' });
+  assert.equal(observed.durationMs, 650);
+  assert.deepEqual(observed.usage, { input: 20, output: 6, cached: 8, source: 'pi_stream' });
+});
+
+test('hc observe uses duration_ms when terminal start or finish is absent', async () => {
+  for (const terminal of [
+    { state: 'finished', duration_ms: 450, exit_code: 0 },
+    { state: 'finished', started_ms: 1000, duration_ms: 450, exit_code: 0 },
+  ]) {
+    const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+      ? { stdout: JSON.stringify(terminal) }
+      : { stdout: JSON.stringify({ text: '' }) });
+    const observed = await createWorkerRuntime({ kind: 'hc', exec }).observe({ runtimeId: 'df-duration' });
+    assert.equal(observed.durationMs, 450);
+  }
+});
