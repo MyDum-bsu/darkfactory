@@ -362,6 +362,7 @@ export function createRouter(deps) {
   const needsYouSync = deps.needsYouSync ?? null;
   const herdrQuizRelay = deps.herdrQuizRelay ?? null;
   const inboxIntake = deps.inboxIntake ?? null;
+  const ecosystemTriage = deps.ecosystemTriage ?? null;
   const loadRolesImpl = deps.loadRolesImpl ?? defaultLoadRoles;
   const now = deps.now ?? Date.now;
   const randomToken = deps.randomToken ?? (() => randomBytes(12).toString('hex'));
@@ -1035,6 +1036,10 @@ export function createRouter(deps) {
       }
       if (data.startsWith('hq:')) {
         await herdrQuizRelay?.submitQuizChoice(callback, signal);
+        return;
+      }
+      if (ecosystemTriage && typeof ecosystemTriage.isCallback === 'function' && ecosystemTriage.isCallback(data)) {
+        await ecosystemTriage.handleCallback(callback, signal);
         return;
       }
       if (data.startsWith('q:')) {

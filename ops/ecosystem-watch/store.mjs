@@ -70,6 +70,14 @@ export function openEcosystemStore(dbPath, deps = {}) {
       state_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ecosystem_reflection_receipts (
+      source_id TEXT NOT NULL,
+      release_key TEXT NOT NULL,
+      content_sha256 TEXT NOT NULL,
+      reflection_id TEXT NOT NULL,
+      reflected_at TEXT NOT NULL,
+      PRIMARY KEY (source_id, release_key, content_sha256)
+    );
   `);
   const insertEvent = db.prepare(`
     INSERT INTO ecosystem_events
@@ -84,6 +92,13 @@ export function openEcosystemStore(dbPath, deps = {}) {
   `);
   const selectState = db.prepare('SELECT state_json FROM ecosystem_source_state WHERE source_id = ?');
   const list = db.prepare('SELECT event_json FROM ecosystem_events ORDER BY source_id, release_key, content_sha256');
+  const listReflectionKeys = db.prepare('SELECT source_id, release_key, content_sha256 FROM ecosystem_reflection_receipts');
+  const insertReflectionReceipt = db.prepare(`
+    INSERT INTO ecosystem_reflection_receipts
+      (source_id, release_key, content_sha256, reflection_id, reflected_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(source_id, release_key, content_sha256) DO NOTHING
+  `);
 
   const recordRun = ({ events = [], stateUpdates = [], now = new Date().toISOString() } = {}) => {
     if (!Array.isArray(events) || !Array.isArray(stateUpdates)) fail('events and stateUpdates must be arrays');
@@ -121,7 +136,67 @@ export function openEcosystemStore(dbPath, deps = {}) {
     }
   };
 
-  const listEvents = () => list.all().map(row => JSON.parse(row.event_json));
+  const keyParts = event => {
+    if (!event || typeof event !== 'object' || Array.isArray(event)) fail('reflected event must be an object');
+    boundedText(event.sourceId, 'reflected sourceId', 80);
+    boundedText(event.releaseKey, 'reflected releaseKey', 256);
+    if (!SHA256.test(event.contentSha256 ?? '')) fail('reflected contentSha256 invalid');
+    return [event.sourceId, event.releaseKey, event.contentSha256];
+  };
+  const receiptKey = parts => JSON.stringify(parts);
+  const reflectedKeys = () => new Set(listReflectionKeys.all()
+    .map(row => receiptKey([row.source_id, row.release_key, row.content_sha256])));
 
-  return Object.freeze({ recordRun, getState, listEvents, close: () => db.close(), dbPath });
+  const filterTime = (value, name) => {
+    if (value === undefined || value === null) return null;
+    const time = typeof value === 'string' ? Date.parse(value) : NaN;
+    if (!Number.isFinite(time) || new Date(time).toISOString() !== value) fail(`event filter ${name} invalid`);
+    return value;
+  };
+
+  const listEvents = (filter = {}) => {
+    if (!filter || typeof filter !== 'object' || Array.isArray(filter)) fail('event filter invalid');
+    const rows = list.all().map(row => JSON.parse(row.event_json));
+    const since = filterTime(filter.since, 'since');
+    const until = filterTime(filter.until, 'until');
+    return rows.filter(row => (since === null || row.collectedAt >= since) && (until === null || row.collectedAt < until));
+  };
+
+  const listUnreflectedEvents = (filter = {}) => {
+    const seen = reflectedKeys();
+    return listEvents(filter).filter(row => !seen.has(receiptKey(keyParts(row))));
+  };
+
+  const markEventsReflected = ({ events = [], reflectionId, reflectedAt }) => {
+    if (!Array.isArray(events)) fail('reflected events must be an array');
+    if (!SHA256.test(reflectionId ?? '')) fail('reflectionId invalid');
+    const time = Date.parse(reflectedAt);
+    if (!Number.isFinite(time) || new Date(time).toISOString() !== reflectedAt) fail('reflectedAt invalid');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      let markedCount = 0;
+      let duplicateCount = 0;
+      for (const event of events) {
+        const [sourceId, releaseKey, contentSha256] = keyParts(event);
+        const result = insertReflectionReceipt.run(sourceId, releaseKey, contentSha256, reflectionId, reflectedAt);
+        if (Number(result.changes) === 1) markedCount += 1;
+        else duplicateCount += 1;
+      }
+      db.exec('COMMIT');
+      return { markedCount, duplicateCount };
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+
+  return Object.freeze({
+    recordRun,
+    getState,
+    listEvents,
+    listUnreflectedEvents,
+    markEventsReflected,
+    close: () => db.close(),
+    dbPath,
+  });
 }

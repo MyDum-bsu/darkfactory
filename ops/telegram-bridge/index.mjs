@@ -16,6 +16,7 @@ import { createInboxIntake, createAsrTranscriber } from './inbox.mjs';
 import { createAlertsRouter } from './alerts-router.mjs';
 import { createMissionPin } from './mission-pin.mjs';
 import { createHilbertHandoffServer } from './hilbert-handoff.mjs';
+import { createTelegramEcosystemTriage } from './ecosystem-triage.mjs';
 
 export async function pollOnce(store, api, signal) {
   const updates = await api.call('getUpdates', {
@@ -274,10 +275,16 @@ async function runBridge(env, config, store, controller) {
     downloadFileImpl,
     transcribeImpl: createAsrTranscriber({ asrUrl }),
   });
+  const ecosystemTriage = createTelegramEcosystemTriage({
+    store,
+    stateDir: dirname(env.TELEGRAM_DB_PATH),
+    ownerId: config.ownerId,
+  });
   const router = createRouter({
     cockpit, needsYouSync,
     herdrQuizRelay,
     inboxIntake,
+    ecosystemTriage,
     rolesPath,
     hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
     inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
