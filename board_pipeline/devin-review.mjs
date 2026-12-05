@@ -56,6 +56,7 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 export const DEFAULT_MAX_WALL_MS = 1_800_000;
 
 const ALLOWED_DEVIN_TOOLS = new Set(['read', 'grep', 'find_file_by_name']);
+const COMPLETED_OBSERVATION_STATUSES = new Set(['ok', 'success', 'succeeded', 'completed']);
 const PATH_KEYS = ['file_path', 'path', 'directory', 'search_path', 'root'];
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/;
 const DEVIN_CONFIG = JSON.stringify({ version: 1, shell: { setup_complete: true }, permission_mode: 'auto' });
@@ -237,29 +238,58 @@ function parseToolArgs(call) {
   return isPlainObject(raw) ? raw : null;
 }
 
+function hasObservationContent(res) {
+  if (typeof res.content === 'string') return true;
+  if (Array.isArray(res.content) && res.content.length > 0) {
+    return res.content.every(part => isPlainObject(part) && typeof part.text === 'string');
+  }
+  return false;
+}
+
+function isCompletedObservation(res) {
+  if (res.is_error === true || Boolean(res.error)) return false;
+  if (res.ok !== undefined && res.ok !== true) return false;
+  if (res.exit_code !== undefined && res.exit_code !== 0) return false;
+  if (res.status !== undefined && !COMPLETED_OBSERVATION_STATUSES.has(res.status)) return false;
+  return hasObservationContent(res);
+}
+
 function completedCallIds(step) {
   const results = step?.observation?.results;
   if (!Array.isArray(results) || results.length === 0) return new Set();
+  const counts = new Map();
   const succeeded = new Set();
-  const failed = new Set();
   for (const res of results) {
     if (!isPlainObject(res)) continue;
-    const isErr = res.is_error === true || Boolean(res.error) ||
-      res.status === 'error' || res.status === 'failed';
     const id = typeof res.source_call_id === 'string' && res.source_call_id.length > 0
       ? res.source_call_id : null;
-    if (isErr) {
-      failed.add(id ?? '*');
-    } else if (id !== null) {
-      succeeded.add(id);
+    if (id === null) {
+      if (res.is_error === true || Boolean(res.error)) return new Set();
+      continue;
     }
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    if (isCompletedObservation(res)) succeeded.add(id);
   }
-  if (failed.has('*')) return new Set();
-  for (const id of failed) succeeded.delete(id);
+  for (const [id, count] of counts) {
+    if (count !== 1) succeeded.delete(id);
+  }
   return succeeded;
 }
 
-function validateStepTools(step, roots, mode, verifiedReads) {
+function countTranscriptCallIds(steps) {
+  const counts = new Map();
+  for (const step of steps) {
+    if (!isPlainObject(step) || !Array.isArray(step.tool_calls)) continue;
+    for (const call of step.tool_calls) {
+      if (isPlainObject(call) && typeof call.tool_call_id === 'string' && call.tool_call_id.length > 0) {
+        counts.set(call.tool_call_id, (counts.get(call.tool_call_id) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+
+function validateStepTools(step, roots, mode, verifiedReads, callIdCounts) {
   if (step.tool_calls === undefined || step.tool_calls === null) return 0;
   if (!Array.isArray(step.tool_calls)) throw new ReviewDenied('devin_export_invalid');
   const completed = completedCallIds(step);
@@ -285,7 +315,9 @@ function validateStepTools(step, roots, mode, verifiedReads) {
       if (readPath === null) throw forbiddenError('review_tool_use_forbidden', toolName, args);
       const id = typeof call.tool_call_id === 'string' && call.tool_call_id.length > 0
         ? call.tool_call_id : null;
-      if (fromAgent && id !== null && completed.has(id)) verifiedReads.push(readPath);
+      if (fromAgent && id !== null && callIdCounts.get(id) === 1 && completed.has(id)) {
+        verifiedReads.push(readPath);
+      }
     }
   }
   return count;
@@ -337,12 +369,13 @@ export function parseDevinTranscript(raw, snapshotDir, { expectedModel, mode = '
   const mismatchReason = mode === 'arbiter' ? 'arbiter_model_mismatch' : 'review_model_mismatch';
   if (typeof expectedModel !== 'string' || !expectedModel.trim()) throw new ReviewDenied(mismatchReason);
   const roots = resolveSnapshotRoot(snapshotDir);
+  const callIdCounts = countTranscriptCallIds(doc.steps);
   const agentSteps = [];
   const verifiedReads = [];
   let toolCallsCount = 0;
   for (const step of doc.steps) {
     if (!isPlainObject(step)) throw new ReviewDenied('devin_export_invalid');
-    toolCallsCount += validateStepTools(step, roots, mode, verifiedReads);
+    toolCallsCount += validateStepTools(step, roots, mode, verifiedReads, callIdCounts);
     if (step.source === 'agent') {
       validateAgentModel(step, expectedModel, mismatchReason);
       agentSteps.push(step);

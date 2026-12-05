@@ -216,11 +216,113 @@ test('parseDevinTranscript enforces ATIF-v1.7, model match, tool allowlist, snap
       },
       { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
     ],
+    // Pending status with no content (or even with content) is not a completed read.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'p1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'p1', status: 'pending' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'p2', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'p2', status: 'pending', content: '' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Observation with no content payload or failed ok/exit_code is not a completed read.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'nc1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'nc1', status: 'completed' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'ok0', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'ok0', ok: false, content: '+diff' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Duplicate tool_call_id shared between candidate read and diff.patch read is ambiguous and never credited.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [
+          { tool_call_id: 'dup1', function_name: 'read', arguments: { file_path: 'candidate/sum.js' } },
+          { tool_call_id: 'dup1', function_name: 'read', arguments: { file_path: 'diff.patch' } },
+        ],
+        observation: { results: [{ source_call_id: 'dup1', content: 'export const sum = ...' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Duplicate tool_call_id reused across separate steps is ambiguous and never credited.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'dup2', function_name: 'read', arguments: { file_path: 'candidate/sum.js' } }],
+        observation: { results: [{ source_call_id: 'dup2', content: 'export const sum = ...' }] },
+      },
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'dup2', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'dup2', content: '+diff' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Duplicate observation results for the same source_call_id are ambiguous and never credited.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'dupObs', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: {
+          results: [
+            { source_call_id: 'dupObs', status: 'pending' },
+            { source_call_id: 'dupObs', status: 'completed', content: '+diff' },
+          ],
+        },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
   ]) {
     const unverified = mod.parseDevinTranscript(makeAtif({ steps: badSteps }), snap,
       { expectedModel: 'claude-opus-5-5-high', mode: 'critic' });
     assert.deepEqual(unverified.verifiedReads, []);
   }
+
+  // Control: explicit completed status with text-part content array and unique ID is credited.
+  const structuredObs = mod.parseDevinTranscript(makeAtif({
+    steps: [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'ok-parts', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: {
+          results: [{
+            source_call_id: 'ok-parts',
+            status: 'completed',
+            content: [{ type: 'text', text: '+export const sum = (a, b) => a + b;' }],
+          }],
+        },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+  }), snap, { expectedModel: 'claude-opus-5-5-high', mode: 'critic' });
+  assert.deepEqual(structuredObs.verifiedReads, ['diff.patch']);
 
   // Arbiter mode forbids ALL tools, including read.
   assert.throws(() => mod.parseDevinTranscript(makeAtif(), snap,
@@ -709,49 +811,75 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
     { reason: 'devin_diff_unread' },
   );
 
-  // Unobserved read of diff.patch (tool_calls without observation.results) fails PASS with devin_diff_unread.
-  const unobservedReadRunner = mod.isolatedDevinReviewRunner({
-    journal,
-    sandbox: fakeSandbox,
-    devinTransport: async req => ({
-      code: 0,
-      cwd: req.snapshot,
-      exportJson: makeAtif({
-        model: 'claude-opus-5-5-high',
-        steps: [
-          {
-            source: 'agent',
-            model_name: 'claude-opus-5-5-high',
-            tool_calls: [{ tool_call_id: 'u1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
-          },
-          {
-            source: 'agent',
-            model_name: 'claude-opus-5-5-high',
-            message: JSON.stringify({
-              verdict: 'PASS',
-              summary: 'Unobserved read.',
-              findings: [],
-              checked_invariants: ['diff'],
-              subject_digest,
-            }),
-          },
-        ],
-      }),
-    }),
-  });
-  await assert.rejects(
-    unobservedReadRunner(
+  // Unobserved, pending, or duplicate-call-id reads of diff.patch all deny PASS with devin_diff_unread.
+  for (const [label, readSteps] of [
+    ['unobserved', [
       {
-        ...base,
-        task_id: '80',
-        candidate_sha: round2Sha,
-        subject_digest,
-        executor: { provider: 'acp-devin', model: 'swe-2-1-high' },
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'u1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
       },
-      { review: devinOpus },
-    ),
-    { reason: 'devin_diff_unread' },
-  );
+    ]],
+    ['pending', [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'p1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'p1', status: 'pending' }] },
+      },
+    ]],
+    ['shared-tool-call-id', [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [
+          { tool_call_id: 'shared1', function_name: 'read', arguments: { file_path: 'candidate/sum.js' } },
+          { tool_call_id: 'shared1', function_name: 'read', arguments: { file_path: 'diff.patch' } },
+        ],
+        observation: { results: [{ source_call_id: 'shared1', content: 'export const sum = ...' }] },
+      },
+    ]],
+  ]) {
+    const gatedRunner = mod.isolatedDevinReviewRunner({
+      journal,
+      sandbox: fakeSandbox,
+      devinTransport: async req => ({
+        code: 0,
+        cwd: req.snapshot,
+        exportJson: makeAtif({
+          model: 'claude-opus-5-5-high',
+          steps: [
+            ...readSteps,
+            {
+              source: 'agent',
+              model_name: 'claude-opus-5-5-high',
+              message: JSON.stringify({
+                verdict: 'PASS',
+                summary: `Read case ${label}.`,
+                findings: [],
+                checked_invariants: ['diff'],
+                subject_digest,
+              }),
+            },
+          ],
+        }),
+      }),
+    });
+    await assert.rejects(
+      gatedRunner(
+        {
+          ...base,
+          task_id: '80',
+          candidate_sha: round2Sha,
+          subject_digest,
+          executor: { provider: 'acp-devin', model: 'swe-2-1-high' },
+        },
+        { review: devinOpus },
+      ),
+      { reason: 'devin_diff_unread' },
+      `PASS must be denied with devin_diff_unread for ${label}`,
+    );
+  }
 
   // Arbiter edge errors: misconfigured, unapproved model, oversized panel evidence, subject mismatch, invalid JSON, transport failure.
   assert.throws(() => mod.isolatedDevinArbiterRunner({ acceptorScore: false }), { reason: 'arbiter_runner_misconfigured' });
