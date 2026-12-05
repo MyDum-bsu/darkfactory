@@ -2,7 +2,7 @@ export function hostSnapshot(overrides = {}) {
   return {
     hostId: 'fleet-a',
     kernelVersion: '7.0.0-1018-gcp',
-    osRelease: { id: 'ubuntu', versionId: '24.04', prettyName: 'Ubuntu 24.04 LTS' },
+    osRelease: { id: 'ubuntu', versionId: '24.04', prettyName: 'Ubuntu 24.04 LTS', codename: 'noble' },
     packages: {
       'linux-image-gcp': '7.0.0-1018.20',
       'docker-ce': '28.1.1-1',

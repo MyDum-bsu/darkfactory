@@ -49,6 +49,15 @@ test('kernel nf_conntrack IPv6 exposure classifications follow live topology exa
     installedVersion: '7.0.0-1019-gcp',
   })]);
   assert.equal(patched[0].exposureState, 'NOT_APPLICABLE');
+  const ubuntuRevision = verifySecurityHits([kernelHit({
+    advisory: {
+      fixedVersions: { 'linux-image-gcp': '7.0.0-1019.20' },
+      fixedVersionsByRelease: { noble: { 'linux-image-gcp': '7.0.0-1019.20' } },
+    },
+    host: { kernelVersion: '7.0.0-1019-gcp' },
+    installedVersion: '7.0.0-1019-gcp',
+  })]);
+  assert.equal(ubuntuRevision[0].exposureState, 'NOT_APPLICABLE');
 });
 
 test('a published fixed kernel converts a vulnerable host into PATCH_AVAILABLE_REBOOT_NEEDED before exposure fallback', async () => {

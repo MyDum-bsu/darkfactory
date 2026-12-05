@@ -12,7 +12,7 @@ async function contract(path) {
 
 const fixtureOutputs = {
   'uname -r': '7.0.0-1018-gcp\n',
-  'cat /etc/os-release': 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nID=ubuntu\nVERSION_ID="24.04"\n',
+  'cat /etc/os-release': 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nID=ubuntu\nVERSION_ID="24.04"\nUBUNTU_CODENAME=noble\n',
   'dpkg-query -W -f=${Package}\\t${Version}\\n': [
     'linux-image-gcp\t7.0.0-1018.20',
     'docker-ce\t28.1.1-1',
@@ -30,7 +30,9 @@ const fixtureOutputs = {
   'ss -H -lntup': [
     'tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("node",pid=100,fd=20))',
     'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=200,fd=3))',
+    'tcp LISTEN 0 128 *:9443 0.0.0.0:* users:(("legacy",pid=201,fd=4))',
     'tcp LISTEN 0 128 [fd7a:115c:a1e0::8]:18765 [::]:* users:(("tailscaled",pid=300,fd=12))',
+    'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:(("resolved",pid=400,fd=12))',
     '',
   ].join('\n'),
   lsmod: 'Module Size Used by\nnf_conntrack 172032 1\nxfrm_user 53248 0\n',
@@ -65,7 +67,7 @@ test('fleet inventory collection is offline, dependency-injected, read-only, and
   const host = inventory.hosts[0];
   assert.equal(host.hostId, 'fleet-a');
   assert.equal(host.kernelVersion, '7.0.0-1018-gcp');
-  assert.deepEqual(host.osRelease, { id: 'ubuntu', versionId: '24.04', prettyName: 'Ubuntu 24.04.2 LTS' });
+  assert.deepEqual(host.osRelease, { id: 'ubuntu', versionId: '24.04', prettyName: 'Ubuntu 24.04.2 LTS', codename: 'noble' });
   assert.equal(host.packages['linux-image-gcp'], '7.0.0-1018.20');
   assert.equal(host.packages.nodejs, '24.4.1');
   assert.equal(host.interfaces.find(row => row.name === 'ens4').ipv6Enabled, true);
@@ -75,7 +77,9 @@ test('fleet inventory collection is offline, dependency-injected, read-only, and
   assert.deepEqual(host.listeners.map(row => [row.protocol, row.address, row.port, row.scope]), [
     ['tcp', '127.0.0.1', 8080, 'loopback'],
     ['tcp', '0.0.0.0', 22, 'public'],
+    ['tcp', '*', 9443, 'public'],
     ['tcp', 'fd7a:115c:a1e0::8', 18765, 'tailscale'],
+    ['udp', '127.0.0.1', 53, 'loopback'],
   ]);
   assert.ok(host.kernelModules.includes('nf_conntrack'));
   assert.ok(calls.every(line => !line.includes('rm ') && !line.includes('sudo')));

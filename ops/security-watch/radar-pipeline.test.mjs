@@ -130,3 +130,37 @@ test('radar pipeline produces no messages and no sink calls for a clean inventor
   assert.equal(calls, 0);
   alertStore.close();
 });
+
+test('Ubuntu patch publication still re-alerts when the CVE is outside the fresh-severity feed window', async () => {
+  const { runSecurityWatchRadar } = await contract('./pipeline.mjs');
+  const { openSecurityAlertStore } = await contract('./store.mjs');
+  const alertStore = openSecurityAlertStore(':memory:');
+  const fixedWithoutFreshCvss = JSON.stringify({ notices: [{
+    id: 'USN-7812-1',
+    title: 'Linux kernel nf_conntrack IPv6 bypass',
+    summary: 'nf_conntrack IPv6 bypass fixed in the GCP kernel',
+    published: '2026-12-05T00:00:00.000Z',
+    cves_ids: ['CVE-2026-139281'],
+    release_packages: { noble: [{ name: 'linux-image-gcp', version: '7.0.0-1019.20' }] },
+  }] });
+  let body = usnBody;
+  const fetcher = async () => ({ status: 200, ok: true, text: async () => body });
+  const options = {
+    watchlist: watchlist(),
+    inventory: inventorySnapshot([hostSnapshot()]),
+    fetcher,
+    resolveHost: async () => ['93.184.216.34'],
+    alertStore,
+    now: () => '2026-12-05T00:00:00.000Z',
+  };
+  const first = await runSecurityWatchRadar(options);
+  assert.equal(first.alerts.length, 1);
+  body = fixedWithoutFreshCvss;
+  const second = await runSecurityWatchRadar({ ...options, now: () => '2026-12-05T01:00:00.000Z' });
+  assert.equal(second.hits.length, 1);
+  assert.equal(second.findings[0].exposureState, 'PATCH_AVAILABLE_REBOOT_NEEDED');
+  assert.equal(second.alerts.length, 1);
+  assert.equal(second.alerts[0].transition.from, 'EXPLOITABLE_NOW');
+  assert.equal(second.alerts[0].transition.to, 'PATCH_AVAILABLE_REBOOT_NEEDED');
+  alertStore.close();
+});

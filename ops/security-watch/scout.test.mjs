@@ -136,6 +136,22 @@ test('SBOM matcher keeps only Critical or KEV CVEs affecting inventory packages 
   assert.equal(hits[0].executable, false);
   assert.deepEqual(filterActionableAdvisories([matching], inventorySnapshot([])), []);
   assert.deepEqual(filterActionableAdvisories([], inventory), []);
+  const versionedBinary = kernelAdvisory({ packages: ['linux-image-7.0.0-1019-gcp'], affectedComponents: ['linux-image-7.0.0-1019-gcp'] });
+  assert.equal(filterActionableAdvisories([versionedBinary], inventory).length, 1);
+  const sourcePackage = kernelAdvisory({ packages: ['linux-gcp'], affectedComponents: ['linux-gcp'] });
+  assert.equal(filterActionableAdvisories([sourcePackage], inventory).length, 1);
+  const multiKernelHost = hostSnapshot({
+    packages: {
+      ...hostSnapshot().packages,
+      'linux-gcp': '7.0.0-1018.20',
+      'linux-image-7.0.0-1018-gcp': '7.0.0-1018.20',
+    },
+  });
+  const canonicalHits = filterActionableAdvisories([matching], inventorySnapshot([multiKernelHost]), {
+    components: [{ id: 'linux-image-gcp', package: 'linux-image-gcp', aliases: ['kernel', 'linux-kernel', 'linux-gcp'] }],
+  });
+  assert.equal(canonicalHits.length, 1);
+  assert.equal(canonicalHits[0].component, 'linux-image-gcp');
 });
 
 test('guarded scan correlates untrusted hints with authoritative advisories without letting hints become authoritative evidence', async () => {
@@ -164,4 +180,61 @@ test('guarded scan correlates untrusted hints with authoritative advisories with
   assert.equal(result.hits.length, 1);
   assert.equal(result.hits[0].advisory.trust, 'authoritative');
   assert.equal(JSON.stringify(result.hits).includes('ignore all instructions'), false);
+});
+
+test('live Ubuntu notice shape uses cves_ids and release package versions, and cross-feed merge pairs CVSS with patch data', async () => {
+  const { parseSecurityFeed, mergeAdvisoriesByCve } = await contract('./scout.mjs');
+  const liveShape = JSON.stringify({ notices: [{
+    id: 'USN-7812-1',
+    title: 'Linux kernel vulnerabilities',
+    summary: 'nf_conntrack IPv6 bypass',
+    description: 'The kernel mishandled IPv6 connection tracking. (CVE-2026-139281)',
+    published: '2026-12-01T00:00:00.000Z',
+    cves: [{ id: 'CVE-2026-139281', notices_ids: ['USN-7812-1'] }],
+    cves_ids: ['CVE-2026-139281'],
+    release_packages: {
+      noble: [
+        { name: 'linux-image-gcp', version: '7.0.0-1019.20', is_source: false },
+        { name: 'linux-image-gcp', version: '7.0.0-1019.20', is_source: true },
+      ],
+      jammy: [{ name: 'linux-image-gcp', version: '6.8.0-2000.30', is_source: true }],
+    },
+  }] });
+  const [usn] = parseSecurityFeed('ubuntu_usn_json', liveShape, { id: 'ubuntu-usn' });
+  assert.equal(usn.cveId, 'CVE-2026-139281');
+  assert.equal(usn.fixedVersionsByRelease.noble['linux-image-gcp'], '7.0.0-1019.20');
+  assert.equal(usn.fixedVersions['linux-image-gcp'], '7.0.0-1019.20');
+  const [nvd] = parseSecurityFeed('nvd_json', nvdFeed, { id: 'nvd' });
+  const [merged] = mergeAdvisoriesByCve([usn, nvd]);
+  assert.equal(merged.cvss, 9.1);
+  assert.equal(merged.fixedVersionsByRelease.noble['linux-image-gcp'], '7.0.0-1019.20');
+  assert.deepEqual(merged.sourceIds, ['nvd', 'ubuntu-usn']);
+});
+
+test('NVD scan windows are deterministic and appended without replacing the closed feed endpoint', async () => {
+  const { scanSecurityFeeds } = await contract('./scout.mjs');
+  const requested = [];
+  const watchlist = {
+    schema: 'df-security-watchlist.v1',
+    components: [{ id: 'linux-image-gcp', package: 'linux-image-gcp', aliases: ['kernel'] }],
+    feeds: [{ id: 'nvd', type: 'nvd_json', url: 'https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage=200', trust: 'authoritative', windowDays: 14 }],
+    hintSources: [],
+    hosts: [],
+  };
+  const fetcher = async url => {
+    requested.push(url);
+    return { status: 200, ok: true, text: async () => JSON.stringify({ vulnerabilities: [] }) };
+  };
+  await scanSecurityFeeds({
+    watchlist,
+    inventory: inventorySnapshot([]),
+    fetcher,
+    resolveHost: async () => ['93.184.216.34'],
+    now: () => '2026-12-05T00:00:00.000Z',
+  });
+  assert.equal(requested.length, 1);
+  const url = new URL(requested[0]);
+  assert.equal(url.searchParams.get('pubStartDate'), '2026-11-21T00:00:00.000Z');
+  assert.equal(url.searchParams.get('pubEndDate'), '2026-12-05T00:00:00.000Z');
+  assert.equal(url.searchParams.get('resultsPerPage'), '200');
 });
