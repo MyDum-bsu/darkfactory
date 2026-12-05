@@ -15,8 +15,9 @@ import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { unpackExact } from './runtime.mjs';
 import { withModelProxy } from './model-proxy.mjs';
-import { applySeverityGating, APPROVED_AGY_CRITICS, buildReviewInstruction, isLegacyPiReview,
-  isSubscriptionPiReview, ARBITER_SCORE_RUBRIC, validateArbiterScore } from './review-policy.mjs';
+import { applySeverityGating, APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS, buildReviewInstruction,
+  DEVIN_EGRESS, devinModelFamily, isDevinArbiter, isLegacyPiReview, isSubscriptionPiReview,
+  ARBITER_SCORE_RUBRIC, validateArbiterScore } from './review-policy.mjs';
 import { sumUsages } from './telemetry.mjs';
 import { createStreamLoopGuard } from './loop-detector.mjs';
 
@@ -426,6 +427,14 @@ function executorMeta(spec) {
   if (fusion) {
     const harness = provider === undefined ? spec.harness : provider;
     return harness === 'acp-devin' || harness === 'devin' ? fusion : null;
+  }
+  if (typeof provider === 'string' && (provider.toLowerCase() === 'devin' || provider.toLowerCase() === 'acp-devin')) {
+    if (typeof model !== 'string' || !model) return null;
+    const lowered = model.toLowerCase();
+    const devinFamily = devinModelFamily(lowered);
+    if (devinFamily) return { leadFamily: devinFamily };
+    const mf = MODEL_FAMILY.get(lowered);
+    return mf === 'cognition' ? { leadFamily: 'cognition' } : null;
   }
   const pf = typeof provider === 'string' && provider !== ''
     ? PROVIDER_FAMILY.get(provider.toLowerCase()) : undefined;
@@ -1601,6 +1610,8 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
 // Ключ — реальный pi-провайдер из auth.json (pi --list-models): 'opencode-go'
 // обслуживает DeepSeek через свой штатный endpoint, провайдер не
 // переименовывается — иначе телеметрия и auth.json теряют сопоставление.
+const APPROVED_DEVIN_PIN_BY_MODEL = new Map(APPROVED_DEVIN_CRITICS.map(pin => [pin.model, pin]));
+
 const PROVIDER_EGRESS = new Map([
   ['openai', ['api.openai.com:443', 'chatgpt.com:443']],
   ['google', ['generativelanguage.googleapis.com:443']],
@@ -1610,6 +1621,7 @@ const PROVIDER_EGRESS = new Map([
   ['opencode-go', ['opencode.ai:443']],
   ['zcode', ['api.z.ai:443']],
   ['agy', ['daily-cloudcode-pa.googleapis.com:443']],
+  ['devin', DEVIN_EGRESS],
 ]);
 
 // Спек критика/арбитра в форме, реально исполняемой L2-раннером, либо
@@ -1624,11 +1636,16 @@ const PROVIDER_EGRESS = new Map([
 export function runnerReviewSpec(spec) {
   if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null;
   let { provider, model } = spec;
+  if (provider === 'acp-devin' || provider === 'devin') {
+    if (typeof model !== 'string' || !APPROVED_DEVIN_PIN_BY_MODEL.has(model)) return null;
+    return { ...spec, provider: 'devin', model };
+  }
   if (provider === 'acp-antigravity-acp') {
     provider = 'google';
   } else if (provider === 'pi' && typeof model === 'string' && model.includes('/')) {
     const i = model.indexOf('/');
     const inner = model.slice(0, i).toLowerCase();
+    if (inner === 'devin' || inner === 'acp-devin') return null;
     // Вложение с собственным egress — как есть (auth.json ключ и
     // телеметрия совпадают с исходным pi-провайдером); без egress —
     // семейство вложения, если у семейства есть endpoint.
@@ -1658,6 +1675,13 @@ export function l2RunnableSpec(spec) {
 export function l2CriticSpec(spec, { defaultReasoningLevel = 'medium' } = {}) {
   const critic = runnerReviewSpec(spec);
   if (critic === null) return null;
+  if (critic.provider === 'devin') {
+    const pin = APPROVED_DEVIN_PIN_BY_MODEL.get(critic.model);
+    if (pin && critic.reasoningLevel === undefined) {
+      return { ...critic, reasoningLevel: pin.reasoningLevel };
+    }
+    return critic;
+  }
   if (executorFamily(critic) === 'google' || critic.provider === 'agy') {
     return { reasoningLevel: defaultReasoningLevel, ...critic };
   }
@@ -1695,7 +1719,7 @@ function parseArbiterDecision(text) {
 export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
   prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
   maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
-  sandbox = piSandbox, beforeEffect, signal, acceptorScore = true }) {
+  sandbox = piSandbox, devinTransport, beforeEffect, signal, acceptorScore = true }) {
   if (acceptorScore !== true || !isAbsolute(piRoot ?? '') ||
       (timeoutMs !== undefined && !validPiDuration(timeoutMs)) ||
       !validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs)) {
@@ -1705,6 +1729,15 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
     // Та же нормализация, что и у критика: pi-арбитр исполняется только
     // на провайдере с egress-allowlist.
     const arbiter = runnerReviewSpec(req?.arbiter);
+    if (arbiter?.provider === 'devin') {
+      if (!isDevinArbiter(req?.arbiter)) throw new ReviewDenied('arbiter_profile_not_approved');
+      const { isolatedDevinArbiterRunner } = await import('./devin-review.mjs');
+      return isolatedDevinArbiterRunner({
+        journal, prompt, timeoutMs, idleTimeoutMs, maxWallMs,
+        ...(devinTransport !== undefined ? { transport: devinTransport } : {}),
+        beforeEffect, signal, acceptorScore,
+      })({ ...req, arbiter });
+    }
     const effort = arbiter?.reasoningLevel ?? 'high';
     if (arbiter === null || !nonEmpty(arbiter.model)) {
       throw new ReviewDenied('arbiter_profile_not_approved');

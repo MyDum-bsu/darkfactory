@@ -9,11 +9,13 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseDocument } from 'yaml';
 import { checkChannel } from '../board_pipeline/board-stigmergy.mjs';
-import { canonicalPolicyPath } from '../board_pipeline/config-compiler.mjs';
+import { applyRoleRoutingOverride, canonicalPolicyPath,
+  validatePolicyContract } from '../board_pipeline/config-compiler.mjs';
 import { calculateSlotCapacity, createDispatcher } from '../board_pipeline/dispatcher.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { resolveHerdrSpace, worktreeRepoDir } from '../board_pipeline/herdr-spaces.mjs';
 import { boardActivation } from '../board_pipeline/pilot-gate.mjs';
+import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { runFactory } from './factory-run.mjs';
 
 const fail = code => { throw new Error(code); };
@@ -52,12 +54,23 @@ export async function loadFleet(path, { allowLive = false } = {}) {
     boardActivation(policy, { allowLive, pilotChannel: p.channel });
     await canonicalPolicyPath(policy.handoffDir, 'dir');
     if (p.worktree === p.repo_dir || await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
-    enrolled.push({ ...p, bytes, policyData: policy });
+    let roleRoutingBytes = null;
+    let effectivePolicy = policy;
+    if (policy.roleRoutingPath !== undefined) {
+      await canonicalPolicyPath(policy.roleRoutingPath, 'file');
+      roleRoutingBytes = await readFile(policy.roleRoutingPath, 'utf8');
+      let override;
+      try { override = JSON.parse(roleRoutingBytes); } catch { fail('fleet_policy_invalid'); }
+      effectivePolicy = applyRoleRoutingOverride(policy, override);
+    }
+    enrolled.push({ ...p, bytes, policyData: policy, effectivePolicy, roleRoutingBytes });
   }
   // No aliasing across registrations, including controller state or submission
   // inboxes placed under another project's writable checkout.
   const reserved = enrolled.flatMap(p => [p.worktree, p.state, p.policyData.handoffDir]);
-  const operatorFiles = [path, ...enrolled.map(p => p.policy)];
+  const operatorFiles = [path, ...enrolled.flatMap(p => [
+    p.policy, ...(p.policyData.roleRoutingPath ? [p.policyData.roleRoutingPath] : []),
+  ])];
   if (new Set(enrolled.map(p => p.repo_id)).size !== enrolled.length ||
       new Set(enrolled.map(p => p.repo_dir)).size !== enrolled.length ||
       reserved.some((dir, i) => reserved.slice(i + 1).some(other => overlaps(dir, other)) ||
@@ -267,17 +280,19 @@ async function runOneCard(cmd, argv, env, state, signal) {
 }
 
 function projectProviders(p) {
-  const review = p.policyData.profiles?.[p.policyData.route?.checkProfile]?.review;
-  return [...new Set([p.policyData.bb?.provider, review?.provider]
+  const pol = p.effectivePolicy ?? p.policyData;
+  const review = pol.profiles?.[pol.route?.checkProfile]?.review;
+  return [...new Set([pol.bb?.provider, review?.provider]
     .filter(provider => typeof provider === 'string' && PROVIDER_NAME.test(provider)))];
 }
 
 function failureProvider(p, code) {
+  const pol = p.effectivePolicy ?? p.policyData;
   if (typeof code === 'string' && code.startsWith('review_error:')) {
-    const provider = p.policyData.profiles?.[p.policyData.route?.checkProfile]?.review?.provider;
+    const provider = pol.profiles?.[pol.route?.checkProfile]?.review?.provider;
     return typeof provider === 'string' && PROVIDER_NAME.test(provider) ? provider : null;
   }
-  const provider = p.policyData.bb?.provider;
+  const provider = pol.bb?.provider;
   return typeof provider === 'string' && PROVIDER_NAME.test(provider) ? provider : null;
 }
 
@@ -298,13 +313,79 @@ async function recordProviderFailure(p, error, providerBreaker) {
   if (provider) await providerBreaker.recordFailure(provider, code);
 }
 
-export async function launchProject(p, { allowLive = false, factory = runFactory, docsPath, signal, providerBreaker } = {}) {
-  if (await readFile(p.policy, 'utf8') !== p.bytes) fail('fleet_policy_changed');
-  const quarantined = await quarantinedProvider(p, providerBreaker);
+async function validateReloadedPolicy(p, freshBytes, { allowLive }) {
+  try {
+    await canonicalPolicyPath(p.policy, 'file');
+    const policy = JSON.parse(freshBytes);
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
+        policy.channel !== p.channel || policy.route?.repoId !== p.repo_id ||
+        policy.route.taskId !== undefined || policy.route.worktree !== p.worktree ||
+        !policy.bb?.provider || !policy.bb.model || !policy.pilot?.killSwitch) {
+      fail('fleet_policy_invalid');
+    }
+    boardActivation(policy, { allowLive, pilotChannel: p.channel });
+    await canonicalPolicyPath(policy.handoffDir, 'dir');
+    if (p.policyData?.handoffDir !== undefined && policy.handoffDir !== p.policyData.handoffDir) {
+      fail('fleet_policy_invalid');
+    }
+    const contract = await validatePolicyContract(policy, {
+      policyFile: p.policy, cli: { daemon: true, worktree: p.worktree }, env: process.env,
+    });
+    const effective = contract.effectivePolicy ?? policy;
+    await operatorReviewSetup(effective);
+    const roleRoutingBytes = policy.roleRoutingPath !== undefined
+      ? await readFile(policy.roleRoutingPath, 'utf8') : null;
+    return { policy, effective, roleRoutingBytes };
+  } catch {
+    fail('fleet_policy_invalid');
+  }
+}
+
+async function resolveEffectivePolicy(p, { allowLive, log }) {
+  const freshBytes = await readFile(p.policy, 'utf8');
+  if (freshBytes !== p.bytes) {
+    const reloaded = await validateReloadedPolicy(p, freshBytes, { allowLive });
+    p.bytes = freshBytes;
+    p.policyData = reloaded.policy;
+    p.effectivePolicy = reloaded.effective;
+    p.roleRoutingBytes = reloaded.roleRoutingBytes;
+    log(`${p.repo_id}: fleet_policy_reloaded`);
+    return reloaded.effective;
+  }
+  const current = p.policyData;
+  if (current.roleRoutingPath === undefined) {
+    p.effectivePolicy = current;
+    return current;
+  }
+  try {
+    await canonicalPolicyPath(current.roleRoutingPath, 'file');
+    if (overlaps(p.worktree, current.roleRoutingPath) ||
+        (current.handoffDir && overlaps(current.handoffDir, current.roleRoutingPath))) {
+      fail('fleet_policy_invalid');
+    }
+    const freshRouting = await readFile(current.roleRoutingPath, 'utf8');
+    const override = JSON.parse(freshRouting);
+    const effective = applyRoleRoutingOverride(current, override);
+    await operatorReviewSetup(effective);
+    p.effectivePolicy = effective;
+    if (p.roleRoutingBytes !== undefined && freshRouting !== p.roleRoutingBytes) {
+      log(`${p.repo_id}: fleet_policy_reloaded`);
+    }
+    p.roleRoutingBytes = freshRouting;
+    return effective;
+  } catch {
+    fail('fleet_policy_invalid');
+  }
+}
+
+export async function launchProject(p, { allowLive = false, factory = runFactory, docsPath, signal,
+  providerBreaker, log = line => console.log(line) } = {}) {
+  const effectivePolicy = await resolveEffectivePolicy(p, { allowLive, log });
+  const quarantined = await quarantinedProvider({ ...p, policyData: effectivePolicy }, providerBreaker);
   if (quarantined) throw Object.assign(new Error('provider_quarantined'), { code: 'provider_quarantined', provider: quarantined });
   if (await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
   const { repo_id, repo_dir, herdr_space_name, worktree } = p;
-  const { bb, route } = p.policyData;
+  const { bb, route } = effectivePolicy;
   const owner = { repo_id, repo_dir, herdr_space_name, worktree };
   owner.herdrSpaceId = await resolveHerdrSpace({ ...owner, herdrSpaceId: route.herdrSpaceId }, { docsPath });
   return factory(['--runtime', 'hc', '--daemon', '--provider', bb.provider, '--model', bb.model,

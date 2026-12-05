@@ -1,6 +1,58 @@
 import agyStream from './agy-stream.cjs';
 
 export const NEON_ISOLATION = 'docker-ro-pack+host-agy-rotools-v2';
+export const DEVIN_ISOLATION = 'docker-ro-pack+host-devin-landlock-ro-v1';
+export const DEVIN_EGRESS = Object.freeze(['server.codeium.com:443', 'api.devin.ai:443']);
+
+const DEVIN_CRITIC_ENTRIES = [
+  ['claude-opus-5-5-high', 'high', 'anthropic'],
+  ['claude-opus-5-5-medium', 'medium', 'anthropic'],
+  ['claude-opus-5-5-xhigh', 'xhigh', 'anthropic'],
+  ['claude-sonnet-5-5-high', 'high', 'anthropic'],
+  ['claude-sonnet-5-5-medium', 'medium', 'anthropic'],
+  ['gpt-6-2-astra-high', 'high', 'openai'],
+  ['gpt-6-2-astra-medium', 'medium', 'openai'],
+  ['gpt-6-2-sol-high', 'high', 'openai'],
+  ['gpt-6-2-sol-medium', 'medium', 'openai'],
+  ['swe-2-1-high', 'high', 'cognition'],
+  ['swe-2-1-medium', 'medium', 'cognition'],
+  ['swe-2-1-xhigh', 'xhigh', 'cognition'],
+  ['swe-2-high', 'high', 'cognition'],
+  ['swe-2-medium', 'medium', 'cognition'],
+];
+
+export const APPROVED_DEVIN_CRITICS = Object.freeze(
+  DEVIN_CRITIC_ENTRIES.map(([model, reasoningLevel]) =>
+    Object.freeze({ provider: 'devin', model, reasoningLevel })),
+);
+export const DEVIN_OPUS_CRITIC = APPROVED_DEVIN_CRITICS[0];
+
+const DEVIN_CRITIC_BY_MODEL = new Map(APPROVED_DEVIN_CRITICS.map(pin => [pin.model, pin]));
+const DEVIN_FAMILY_BY_MODEL = new Map(DEVIN_CRITIC_ENTRIES.map(([model, , family]) => [model, family]));
+
+export function devinModelFamily(model) {
+  return typeof model === 'string' ? (DEVIN_FAMILY_BY_MODEL.get(model) ?? null) : null;
+}
+
+export function approvedDevinCritic(spec) {
+  if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  if (spec.provider !== 'devin' && spec.provider !== 'acp-devin') return null;
+  const pin = DEVIN_CRITIC_BY_MODEL.get(spec.model);
+  if (!pin) return null;
+  if (spec.reasoningLevel !== undefined && spec.reasoningLevel !== pin.reasoningLevel) return null;
+  return pin;
+}
+
+export function isDevinReview(review) {
+  if (review === null || typeof review !== 'object' || Array.isArray(review)) return false;
+  if (review.provider !== 'devin') return false;
+  const pin = DEVIN_CRITIC_BY_MODEL.get(review.model);
+  return Boolean(pin && review.reasoningLevel === pin.reasoningLevel);
+}
+
+export function isDevinArbiter(arbiter) {
+  return approvedDevinCritic(arbiter) !== null;
+}
 // The pinned Agy critics live in agy-stream.cjs (shared with the watchdog);
 // NEON_CRITIC is the first pin, the legacy Neon medium.
 export const NEON_CRITIC = agyStream.NEON_CRITIC;
@@ -85,7 +137,7 @@ export function isOpusArbiter(arbiter) {
 // только разрешение формы; независимость триады из трёх различных известных
 // семейств по-прежнему доказывается assertTriadIndependent отдельно.
 export function isNeonArbiter(arbiter) {
-  return isSolArbiter(arbiter) || isOpusArbiter(arbiter) ||
+  return isSolArbiter(arbiter) || isOpusArbiter(arbiter) || isDevinArbiter(arbiter) ||
     (arbiter?.provider === NEON_CRITIC.provider && arbiter.model === NEON_CRITIC.model &&
       arbiter.reasoningLevel === NEON_CRITIC.reasoningLevel);
 }

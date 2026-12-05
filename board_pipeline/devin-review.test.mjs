@@ -408,4 +408,296 @@ test('isolatedDevinArbiterRunner runs on empty 0500 dir, enforces zero tools, sc
   await writeFile(realFile, makeAtif());
   await symlink(realFile, linkFile);
   await assert.rejects(mod.readDevinExport(linkFile), { reason: 'devin_export_invalid' });
+  await assert.rejects(mod.readDevinExport(join(expDir, 'missing.json')), { reason: 'devin_export_missing' });
+  await assert.rejects(mod.readDevinExport('relative.json'), { reason: 'devin_export_invalid' });
+  await assert.rejects(mod.readDevinExport(expDir), { reason: 'devin_export_invalid' });
+  const hugeFile = join(expDir, 'huge.json');
+  await writeFile(hugeFile, 'x'.repeat(8 * 1024 * 1024 + 1));
+  await assert.rejects(mod.readDevinExport(hugeFile), { reason: 'devin_export_invalid' });
+});
+
+test('runDevin enforces timeouts, sandbox-unavailable mapping, provider failure classification and clean exit', async t => {
+  const mod = await loadDevinReview();
+  const dir = await mkdtemp(join(tmpdir(), 'devin-run-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const launcher = join(dir, 'fake-launcher.py');
+  await writeFile(launcher, [
+    'import json, sys, time',
+    'cfg = json.loads(sys.argv[1])',
+    'mode = cfg.get("mode", "ok")',
+    'if mode == "ok":',
+    '    sys.stdout.write("ready\\n"); sys.exit(0)',
+    'if mode == "sandbox":',
+    '    sys.stderr.write("agy_snapshot_sandbox_unavailable\\n"); sys.exit(126)',
+    'if mode == "auth":',
+    '    sys.stderr.write("HTTP 401 unauthorized token\\n"); sys.exit(1)',
+    'if mode == "rate":',
+    '    sys.stderr.write("HTTP 429 rate limit exceeded Retry-After: 5\\n"); sys.exit(1)',
+    'if mode == "quota":',
+    '    sys.stderr.write("HTTP 429 quota exhausted for today\\n"); sys.exit(1)',
+    'if mode == "sleep":',
+    '    time.sleep(5)',
+    'sys.stderr.write("unexpected crash\\n"); sys.exit(9)',
+  ].join('\n'), { mode: 0o700 });
+
+  const baseCall = (mode, extra = {}) => mod.runDevin({
+    binary: '/bin/true',
+    cwd: dir,
+    env: { PATH: '/usr/bin:/bin' },
+    argv: ['--prompt-file', '/dev/null'],
+    boundary: { launcher, mode },
+    ...extra,
+  });
+
+  const ok = await baseCall('ok');
+  assert.equal(ok.code, 0);
+
+  const sandboxFail = await baseCall('sandbox');
+  assert.equal(sandboxFail.code, 1);
+  assert.equal(sandboxFail.reason, 'devin_snapshot_sandbox_unavailable');
+
+  const authFail = await baseCall('auth');
+  assert.equal(authFail.code, 1);
+  assert.equal(authFail.reason, 'provider_auth_or_billing');
+
+  const rateFail = await baseCall('rate');
+  assert.equal(rateFail.code, 1);
+  assert.equal(rateFail.reason, 'provider_transient');
+
+  const quotaFail = await baseCall('quota');
+  assert.equal(quotaFail.code, 1);
+  assert.equal(quotaFail.reason, 'provider_quota_exhausted');
+
+  const crashFail = await baseCall('crash');
+  assert.equal(crashFail.code, 1);
+  assert.equal(crashFail.reason, 'devin_transport_failed:9');
+
+  const idleOut = await baseCall('sleep', { idleTimeoutMs: 80, maxWallMs: 5000 });
+  assert.equal(idleOut.code, 1);
+  assert.equal(idleOut.reason, 'devin_idle_timeout');
+
+  const wallOut = await baseCall('sleep', { idleTimeoutMs: 5000, maxWallMs: 80 });
+  assert.equal(wallOut.code, 1);
+  assert.equal(wallOut.reason, 'devin_timeout');
+});
+
+test('devin-review covers round 2+ round.patch, severity gating diff-read enforcement, failed read observation, step metrics fallback, and arbiter errors', async t => {
+  const mod = await loadDevinReview();
+  const { repo, journal, binding: base } = await neonFixture(t);
+  const priorSha = await commitFile(repo, 'export const sum = (a, b) => a + b;\n');
+  const round2Sha = await commitFile(repo, 'export const sum = (a, b) => Number(a) + Number(b);\n');
+  const fakeSandbox = async () => ({ code: 0, stdout: '["candidate/sum.js"]' });
+  const subject_digest = 'd'.repeat(64);
+  const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+
+  // Large catalog fallback + round 2 prompt formatting in devinBody.
+  const manyFiles = Array.from({ length: 400 }, (_, i) => `candidate/dir-${i}/file-${i}.mjs`);
+  const body = mod.devinBody({
+    task_id: '77',
+    candidate_sha: priorSha,
+    subject_digest,
+    review_round: 2,
+    prior_findings: [{ file: 'a.txt', line: 1, expected: 'x', actual: 'y', severity: 'P1' }],
+  }, 'Check diff.', manyFiles, { count: 2 });
+  assert.match(body, /all 400 paths are in files\.json/);
+  assert.match(body, /Diff-scoped re-review round 2/);
+  assert.match(body, /2 validated PNG capture/);
+
+  // Failed read observation (is_error: true) is NOT counted in verifiedReads; step metrics fallback works.
+  const snapDir = await mkdtemp(join(tmpdir(), 'devin-obs-snap-'));
+  t.after(() => rm(snapDir, { recursive: true, force: true }));
+  await writeFile(join(snapDir, 'diff.patch'), 'diff');
+  const failedReadAtif = JSON.stringify({
+    schema_version: 'ATIF-v1.7',
+    session_id: 'sess-obs',
+    agent: { name: 'devin', version: '3000.14.30821' },
+    steps: [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        message: 'Reading diff',
+        metrics: { prompt_tokens: 50, completion_tokens: 10, cached_tokens: 5 },
+        tool_calls: [{ tool_call_id: 'c1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'c1', is_error: true, content: 'denied' }] },
+      },
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        message: 'Done',
+        metrics: { prompt_tokens: 70, completion_tokens: 20 },
+      },
+    ],
+  });
+  const obs = mod.parseDevinTranscript(failedReadAtif, snapDir, { expectedModel: 'claude-opus-5-5-high' });
+  assert.deepEqual(obs.verifiedReads, []);
+  assert.deepEqual(obs.usage, { input: 120, output: 30, cached: 5 });
+
+  // Null usage when neither final_metrics nor step metrics are present.
+  const noUsage = mod.parseDevinTranscript(JSON.stringify({
+    schema_version: 'ATIF-v1.7',
+    session_id: 'sess-no-usage',
+    agent: { name: 'devin' },
+    steps: [{ source: 'agent', model_name: 'claude-opus-5-5-high', message: 'ok' }],
+  }), snapDir, { expectedModel: 'claude-opus-5-5-high' });
+  assert.equal(noUsage.usage, null);
+
+  // Round 2+ requires valid prior_sha and accepts reading round.patch alone for PASS.
+  const round2Runner = mod.isolatedDevinReviewRunner({
+    journal,
+    prompt: 'Re-review.',
+    sandbox: fakeSandbox,
+    devinTransport: async req => ({
+      code: 0,
+      cwd: req.snapshot,
+      exportJson: makeAtif({
+        model: 'claude-opus-5-5-high',
+        steps: [
+          {
+            source: 'agent',
+            model_name: 'claude-opus-5-5-high',
+            message: 'Checking round.patch',
+            tool_calls: [{ function_name: 'read', arguments: { file_path: 'round.patch' } }],
+          },
+          {
+            source: 'agent',
+            model_name: 'claude-opus-5-5-high',
+            message: JSON.stringify({
+              verdict: 'PASS',
+              summary: 'Round 2 clean.',
+              findings: [],
+              checked_invariants: ['round.patch'],
+              subject_digest,
+            }),
+          },
+        ],
+      }),
+    }),
+  });
+  const r2 = await round2Runner(
+    {
+      ...base,
+      task_id: '78',
+      prior_sha: priorSha,
+      candidate_sha: round2Sha,
+      subject_digest,
+      review_round: 2,
+      executor: { provider: 'acp-devin', model: 'swe-2-1-high' },
+    },
+    { review: devinOpus },
+  );
+  assert.equal(r2.verdict, 'REVIEW_OK');
+  assert.equal(r2.snapshot_reads, 1);
+
+  // Missing prior_sha on round 2 fails closed with review_round_diff_missing.
+  await assert.rejects(
+    round2Runner(
+      {
+        ...base,
+        task_id: '78',
+        candidate_sha: round2Sha,
+        subject_digest,
+        review_round: 2,
+        executor: { provider: 'acp-devin', model: 'swe-2-1-high' },
+      },
+      { review: devinOpus },
+    ),
+    { reason: 'review_round_diff_missing' },
+  );
+
+  // P2-only REWORK promoted to PASS by applySeverityGating still requires diff.patch read.
+  const promotedUnreadRunner = mod.isolatedDevinReviewRunner({
+    journal,
+    sandbox: fakeSandbox,
+    devinTransport: async req => ({
+      code: 0,
+      cwd: req.snapshot,
+      exportJson: makeAtif({
+        model: 'claude-opus-5-5-high',
+        steps: [{
+          source: 'agent',
+          model_name: 'claude-opus-5-5-high',
+          message: JSON.stringify({
+            verdict: 'REWORK',
+            summary: 'Only a minor nit.',
+            findings: [{
+              file: 'a.txt', line: 1, input: 'x', expected: 'y', actual: 'z',
+              frequency: 1, harm: 1, severity: 'P2',
+            }],
+            checked_invariants: ['style'],
+            subject_digest,
+          }),
+        }],
+      }),
+    }),
+  });
+  await assert.rejects(
+    promotedUnreadRunner(
+      {
+        ...base,
+        task_id: '79',
+        candidate_sha: round2Sha,
+        subject_digest,
+        executor: { provider: 'acp-devin', model: 'swe-2-1-high' },
+      },
+      { review: devinOpus },
+    ),
+    { reason: 'devin_diff_unread' },
+  );
+
+  // Arbiter edge errors: misconfigured, unapproved model, oversized panel evidence, subject mismatch, invalid JSON, transport failure.
+  assert.throws(() => mod.isolatedDevinArbiterRunner({ acceptorScore: false }), { reason: 'arbiter_runner_misconfigured' });
+  const badArb = mod.isolatedDevinArbiterRunner({
+    journal,
+    transport: async req => ({
+      code: 0,
+      cwd: req.snapshot,
+      exportJson: makeAtif({
+        model: 'gpt-6-2-astra-high',
+        steps: [{
+          source: 'agent',
+          model_name: 'gpt-6-2-astra-high',
+          message: JSON.stringify({
+            decision: 'accept_with_notes',
+            subject_digest: '0'.repeat(64),
+            notes: 'wrong digest',
+            acceptor_score: 5,
+            rationale: 'ok',
+          }),
+        }],
+      }),
+    }),
+  });
+  await assert.rejects(badArb({ task_id: '91', subject_digest, arbiter: { provider: 'devin', model: 'swe-2-1-fake' } }),
+    { reason: 'arbiter_profile_not_approved' });
+  await assert.rejects(badArb({
+    task_id: '91',
+    subject_digest,
+    arbiter: devinAstra,
+    trigger: { kind: 'panel_p1_conflict' },
+    evidence: { blob: 'a'.repeat(70 * 1024) },
+  }), { reason: 'arbiter_evidence_too_large' });
+  await assert.rejects(badArb({ task_id: '91', subject_digest, arbiter: devinAstra }),
+    { reason: 'arbiter_subject_mismatch' });
+
+  const badJsonArb = mod.isolatedDevinArbiterRunner({
+    journal,
+    transport: async req => ({
+      code: 0,
+      cwd: req.snapshot,
+      exportJson: makeAtif({
+        model: 'gpt-6-2-astra-high',
+        steps: [{ source: 'agent', model_name: 'gpt-6-2-astra-high', message: 'not json at all' }],
+      }),
+    }),
+  });
+  await assert.rejects(badJsonArb({ task_id: '92', subject_digest, arbiter: devinAstra }),
+    { reason: 'arbiter_response_invalid' });
+
+  const failTransportArb = mod.isolatedDevinArbiterRunner({
+    journal,
+    transport: async req => ({ code: 1, cwd: req.snapshot, reason: 'provider_quota_exhausted', retryAfterMs: 5000 }),
+  });
+  await assert.rejects(failTransportArb({ task_id: '93', subject_digest, arbiter: devinAstra }),
+    err => err.reason === 'provider_quota_exhausted' && err.retryAfterMs === 5000);
 });

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { parseDocument } from 'yaml';
 import { opencodeGoPolicyViolation, retiredProviderViolation, workerFamily } from './worker-selector.mjs';
 import { fusionModelMeta } from './review-runner.mjs';
+import { APPROVED_DEVIN_CRITICS } from './review-policy.mjs';
 import { isApprovedWorker } from './run-isolated.mjs';
 import { untilMs } from './time-until.mjs';
 
@@ -38,8 +39,9 @@ export const ELIGIBLE_STATUSES = Object.freeze(['promo_free', 'active', 'standby
 // acp-antigravity-acp) в позитивный список не входят — консервативный
 // fail-safe фильтр моста.
 export const L2_RUNNABLE_PROVIDERS = Object.freeze(
-  ['openai', 'google', 'deepseek', 'glm', 'cognition', 'opencode-go']);
+  ['openai', 'google', 'deepseek', 'glm', 'cognition', 'opencode-go', 'devin']);
 const L2_RUNNABLE_SET = new Set(L2_RUNNABLE_PROVIDERS);
+const APPROVED_DEVIN_MODEL_SET = new Set(APPROVED_DEVIN_CRITICS.map(pin => pin.model));
 
 const ROLE_SET = new Set(REGISTRY_ROLES);
 const FAMILY_SET = new Set(MODEL_FAMILIES);
@@ -404,7 +406,12 @@ export function isL2RunnableEntry(entry) {
     if (typeof entry.model !== 'string') return false;
     const slash = entry.model.indexOf('/');
     if (slash < 1) return false;
-    return L2_RUNNABLE_SET.has(entry.model.slice(0, slash).toLowerCase());
+    const inner = entry.model.slice(0, slash).toLowerCase();
+    if (inner === 'devin') return false;
+    return L2_RUNNABLE_SET.has(inner);
+  }
+  if (entry.provider === 'devin' || entry.provider === 'acp-devin') {
+    return typeof entry.model === 'string' && APPROVED_DEVIN_MODEL_SET.has(entry.model);
   }
   return L2_RUNNABLE_SET.has(entry.provider);
 }

@@ -22,7 +22,8 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { canonicalPolicyDigest, policySkillPaths } from '../board_pipeline/config-compiler.mjs';
+import { applyRoleRoutingOverride, normalizePolicyDigestVersion, policyDigestFor,
+  policySkillPaths, readRoleRoutingOverride } from '../board_pipeline/config-compiler.mjs';
 import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { normalizeFieldMode, normalizeTaskPlan } from '../board_pipeline/field-mode.mjs';
 import { resolveL1Profile } from '../board_pipeline/l1-profiles.mjs';
@@ -162,8 +163,27 @@ const policyStoragePath = (cfg, keys) => {
 // Каждый вложенный вход проходит ту же проверку, что и --brief/--policy:
 // не симлинк и строго вне worktree — контроллер отклонил бы такую политику
 // ('Operator files must be outside worker paths'), карточка не создаётся.
-async function pinnedPolicyDigest(policy, { worktrees = [], separate = [] } = {}) {
-  const reviewSetup = await operatorReviewSetup(policy);
+function selectPolicyDigest(digests, policy, digestVersion) {
+  if (digests.version === 'pinned') {
+    if (digestVersion !== undefined) fail('policy_digest_version_mismatch');
+    return digests.primary;
+  }
+  if (digestVersion === undefined) return digests.primary;
+  const explicit = normalizePolicyDigestVersion(policy.policyDigestVersion);
+  const impliedV2 = explicit === 'v2' || policy.roleRoutingPath !== undefined;
+  if (digestVersion === 'v1' && impliedV2) fail('policy_digest_version_mismatch');
+  if (digestVersion === 'v2' && explicit === 'v1') fail('policy_digest_version_mismatch');
+  return digestVersion === 'v2' ? digests.v2 : digests.v1;
+}
+
+async function pinnedPolicyDigest(policy, { worktrees = [], separate = [], digestVersion } = {}) {
+  let effective = policy;
+  if (policy.roleRoutingPath !== undefined) {
+    const routingReal = await canonicalInput(policy.roleRoutingPath, { worktrees, mustBe: 'file', outside: separate });
+    const override = await readRoleRoutingOverride(routingReal);
+    effective = applyRoleRoutingOverride(policy, override);
+  }
+  const reviewSetup = await operatorReviewSetup(effective);
   const check = async p => {
     const real = await canonicalInput(p, { worktrees, mustBe: 'file' });
     // Вложенный операторский вход внутри handoffDir (inbox сдачи —
@@ -171,36 +191,27 @@ async function pinnedPolicyDigest(policy, { worktrees = [], separate = [] } = {}
     if (separate.some(d => within(d, real))) fail('path_inside_worktree');
     return real;
   };
-  const gate = await check(policy.reviewGate);
+  const gate = await check(effective.reviewGate);
   // Исходные пути навыков проверяются до realpath, который заранее делает
   // operatorReviewSetup: иначе wt/link/skill.md проходит через симлинк
   // воркера. Resolved путь обязан совпасть с привязкой допуска.
   for (const [i, skill] of reviewSetup.skills.entries()) {
-    if (await check(policy.reviewSkillFiles?.[skill]) !== reviewSetup.skillPaths[i]) fail('review_skill_path_mismatch');
+    if (await check(effective.reviewSkillFiles?.[skill]) !== reviewSetup.skillPaths[i]) fail('review_skill_path_mismatch');
   }
   // Все привязки reviewSkillFiles — операторские файлы контроллера
   // (factory-run проверяет каждое значение, не только выбранные критиком
   // reviewSetup.skills): невыбранная привязка внутри worktree/handoffDir
   // — отказ до создания карточки.
-  for (const p of Object.values(policy.reviewSkillFiles ?? {})) {
+  for (const p of Object.values(effective.reviewSkillFiles ?? {})) {
     if (p !== undefined) await check(p);
   }
-  const files = [await check(policy.brief), await check(policy.reviewPrompt), gate,
-    await check(join(dirname(gate), 'routes.json')), ...policySkillPaths(policy, reviewSetup)];
+  const files = [await check(effective.brief), await check(effective.reviewPrompt), gate,
+    await check(join(dirname(gate), 'routes.json')), ...policySkillPaths(effective, reviewSetup)];
   const [brief, reviewPrompt, reviewGate, routes, ...skills] = await Promise.all(files.map(path => readFile(path)));
-  const computed = canonicalPolicyDigest({ policy, reviewSetup, brief, reviewPrompt, reviewGate, routes: JSON.parse(routes), skills });
-  // Семантика контроллера (p.policyDigest ?? route.policyDigest): null —
-  // вычисленный отпечаток; ненулевое закреплённое значение обязано быть
-  // строкой из 64 hex (массив/число проходили бы test за счёт приведения).
-  // Границы входов выше проверены всё равно — закрепление дайджеста
-  // проверку путей не отменяет.
-  if (policy?.policyDigest != null) {
-    if (typeof policy.policyDigest !== 'string' || !HEX64.test(policy.policyDigest)) {
-      fail('policy_digest_invalid');
-    }
-    return policy.policyDigest;
-  }
-  return computed;
+  const digests = policyDigestFor({
+    policy: effective, reviewSetup, brief, reviewPrompt, reviewGate, routes: JSON.parse(routes), skills,
+  });
+  return selectPolicyDigest(digests, effective, digestVersion);
 }
 
 // Механический Branch Drift Preflight (V2-3): до постановки проверяем, что
@@ -379,10 +390,15 @@ export async function buildEnqueuePlan(values, deps = {}) {
   const title = values.text ?? (values.brief !== undefined ? briefText : values.title);
   if (typeof title !== 'string' || !title.trim()) fail('title_or_text_required');
 
+  let digestVersion = values['digest-version'];
+  if (digestVersion !== undefined) {
+    if (digestVersion !== 'v1' && digestVersion !== 'v2') fail('policy_digest_version_invalid');
+    if (values.policy === undefined) fail('policy_required');
+  }
   let policyDigest = values['policy-digest'];
   if (values.policy !== undefined) {
     const pinned = await pinnedPolicyDigest(policyJson,
-      { worktrees, separate: handoff === undefined ? [] : [handoff] });
+      { worktrees, separate: handoff === undefined ? [] : [handoff], digestVersion });
     // Явный --policy-digest обязан совпадать с вычисленным/закреплённым
     // значением — иначе в Board ушла бы метка, не сходящаяся с приёмкой.
     if (policyDigest !== undefined && policyDigest !== pinned) fail('policy_digest_mismatch');
@@ -561,6 +577,7 @@ export async function runEnqueue(argv, deps = {}) {
     'repo-id': { type: 'string' }, profile: { type: 'string' }, finish: { type: 'string' },
     'spec-digest': { type: 'string' }, brief: { type: 'string' },
     'policy-digest': { type: 'string' }, policy: { type: 'string' },
+    'digest-version': { type: 'string' },
     label: { type: 'string', multiple: true }, ticket: { type: 'string' },
     supersedes: { type: 'string' }, 'allow-duplicate-ticket': { type: 'boolean' },
     worktree: { type: 'string' }, 'memory-dir': { type: 'string' },

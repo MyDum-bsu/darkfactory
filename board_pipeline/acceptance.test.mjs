@@ -1151,8 +1151,8 @@ test('acceptHeld admits Devin Pro critics with DEVIN_ISOLATION and rejects wrong
       isolation,
     });
     const pol = neonPolicy();
-    pol.profiles.test.review = devinOpus;
-    pol.profiles.test.arbiter = devinAstra;
+    pol.profiles.pilot.review = devinOpus;
+    pol.profiles.pilot.arbiter = devinAstra;
     return acceptHeld({
       attempt: neonAttempt({
         executor: devinWorker,

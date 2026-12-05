@@ -35,6 +35,7 @@ export const SUBPROC_STOP_KILL_GRACE_MS = 1000;
 
 export const EXECUTOR_COMMANDS = Object.freeze({
   'acp-devin': 'devin',
+  devin: 'devin',
   pi: 'pi',
   'acp-antigravity-acp': 'agy',
   agy: 'agy',

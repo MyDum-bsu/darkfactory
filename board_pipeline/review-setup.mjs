@@ -4,7 +4,7 @@
 // политики без подъёма всего контроллера.
 import { realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { agyKeyringEnrolled, defaultReviewRoles, isLegacyPiReview, isNeonArbiter, isNeonReview,
+import { agyKeyringEnrolled, defaultReviewRoles, isDevinReview, isLegacyPiReview, isNeonArbiter, isNeonReview,
   isReviewSkillList, NEON_PI_ARBITER, SOL_ARBITER } from './review-policy.mjs';
 import { l2CriticSpec } from './review-runner.mjs';
 import * as workerSelector from './worker-selector.mjs';
@@ -16,12 +16,16 @@ export async function operatorReviewSetup(policy, { env = process.env } = {}) {
   // зачисленном keyring, иначе Pi/Sol L2 + Neon-арбитр через pi-egress.
   // Явно закреплённые поля профиля сильнее дефолта.
   const roles = defaultReviewRoles(env);
-  const critic = { ...roles.critic, ...(configured ?? {}) };
+  const explicitDevin = configured?.provider === 'devin' || configured?.provider === 'acp-devin';
+  const critic = explicitDevin
+    ? (l2CriticSpec(configured) ?? { ...configured })
+    : { ...roles.critic, ...(configured ?? {}) };
   const neon = isNeonReview(critic);
+  const devin = isDevinReview(critic);
   // Явно выбранный Neon допускается профилем; его fail-closed без
   // зачисленного keyring остаётся у транспорта — agy_keyring_item_not_enrolled,
   // ослабления нет.
-  if (!neon && !isLegacyPiReview(critic)) throw new Error('Review profile is not approved');
+  if (!neon && !devin && !isLegacyPiReview(critic)) throw new Error('Review profile is not approved');
   // Арбитр по умолчанию — третье независимое семейство под фактического
   // критика: Neon-критик допускает утверждённого Sol- или Opus-арбитра
   // (Board #11994; совместимость acceptHeld для Sol сохраняется), Pi/Sol-критик —
@@ -45,7 +49,7 @@ export async function operatorReviewSetup(policy, { env = process.env } = {}) {
     return realpath(path);
   }));
   workerSelector.assertTriadIndependent({ executor: policy.bb, critic, arbiter });
-  return { critic, arbiter, neon, skills: skills ?? [], skillPaths };
+  return { critic, arbiter, neon, devin, skills: skills ?? [], skillPaths };
 }
 
 // Триада попытки поверх resolveTriad (Board #1666 DF-OPS-1.5 r2). Два
@@ -60,14 +64,16 @@ export function pinAttemptTriad({ routed, reviewSetup, env = process.env } = {})
   if (routed?.outcome === 'rejected') return { outcome: 'rejected', reason: routed.reason };
   const critic = routed.selected.critic ?? reviewSetup.critic;
   const arbiter = routed.selected.arbiter ?? reviewSetup.arbiter;
-  const neonCritic = isNeonReview(l2CriticSpec(critic,
-    { defaultReasoningLevel: reviewSetup.critic?.reasoningLevel }));
+  const criticSpec = l2CriticSpec(critic,
+    { defaultReasoningLevel: reviewSetup.critic?.reasoningLevel });
+  const neonCritic = isNeonReview(criticSpec);
+  const devinCritic = isDevinReview(criticSpec);
   const configuredNeon = isNeonReview(l2CriticSpec(reviewSetup.critic));
   if ((neonCritic || configuredNeon) && !agyKeyringEnrolled(env)) {
     return { outcome: 'rejected', reason: 'agy_keyring_item_not_enrolled' };
   }
   const skills = reviewSetup.critic?.skills;
-  const pinnedCritic = neonCritic && critic.skills === undefined && Array.isArray(skills) && skills.length
+  const pinnedCritic = (neonCritic || devinCritic) && critic.skills === undefined && Array.isArray(skills) && skills.length
     ? { ...critic, skills } : critic;
   return { plan: routed.plan, critic: pinnedCritic, arbiter };
 }

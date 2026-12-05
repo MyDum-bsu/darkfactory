@@ -164,3 +164,91 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
   );
   assert.equal(await readFile(routingPath, 'utf8'), beforeRouting);
 });
+
+test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routing-file, corrupted routing fail-closed, path boundary, and human output', async t => {
+  const mod = await loadSwitchRole();
+  // parseRoleSpec supports slash, @reasoningLevel, JSON object, and critic/arbiter defaults.
+  assert.deepEqual(mod.parseRoleSpec('devin/claude-opus-5-5-high', 'critic'), {
+    provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high',
+  });
+  assert.deepEqual(mod.parseRoleSpec('openai/gpt-6.2-sol', 'critic'), {
+    provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium',
+  });
+  assert.deepEqual(mod.parseRoleSpec('zcode/glm-5.3-flash', 'critic'), {
+    provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium',
+  });
+  assert.deepEqual(mod.parseRoleSpec('opencode-go/deepseek-v4.1-flash', 'critic'), {
+    provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high',
+  });
+  assert.deepEqual(mod.parseRoleSpec('agy/claude-opus-5.5', 'arbiter'), {
+    provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium',
+  });
+  assert.deepEqual(mod.parseRoleSpec('openai/gpt-6.2-sol@high', 'arbiter'), {
+    provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'high',
+  });
+  assert.deepEqual(mod.parseRoleSpec('{"provider":"google","model":"gemini-4-neon"}', 'arbiter'), {
+    provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high',
+  });
+  for (const bad of ['', 'no-slash', 'bad/', '/model', '{broken', '{"provider":"a","model":"b","extra":1}']) {
+    assert.throws(() => mod.parseRoleSpec(bad, 'critic'), /role_spec_invalid/);
+  }
+
+  // Error guards for missing policy / no flags.
+  await assert.rejects(mod.runSwitchRole([]), /policy_required/);
+  const { dir, ops, policyPath } = await policyFixture(t);
+  await assert.rejects(mod.runSwitchRole(['--policy', policyPath]), /no_role_change_specified/);
+
+  // --routing-file inside worktree or handoff is rejected before writing.
+  await assert.rejects(mod.runSwitchRole([
+    '--policy', policyPath, '--routing-file', join(dir, 'wt', 'roles.json'),
+    '--worker', 'devin/claude-opus-5-5-high',
+  ]), /path_inside_worktree/);
+  await assert.rejects(mod.runSwitchRole([
+    '--policy', policyPath, '--routing-file', join(dir, 'handoff', 'roles.json'),
+    '--worker', 'devin/claude-opus-5-5-high',
+  ]), /path_inside_worktree/);
+
+  // --upgrade-v2 with --routing-file links roleRoutingPath into policy.json and writes roles.json atomically.
+  const routingPath = join(ops, 'linked-roles.json');
+  const upgraded = await mod.runSwitchRole([
+    '--policy', policyPath,
+    '--upgrade-v2',
+    '--routing-file', routingPath,
+    '--worker', 'devin/claude-opus-5-5-high',
+    '--critic', 'devin/gpt-6-2-astra-high',
+    '--arbiter', 'devin/swe-2-1-high',
+  ]);
+  assert.equal(upgraded.digestVersion, 'v2');
+  assert.equal(upgraded.targetPath, routingPath);
+  const linkedPolicy = JSON.parse(await readFile(policyPath, 'utf8'));
+  assert.equal(linkedPolicy.roleRoutingPath, routingPath);
+  assert.equal(linkedPolicy.policyDigestVersion, 2);
+
+  // Subsequent switch on routing-file (without --upgrade-v2, and even if policyDigestVersion omitted) keeps v2 digest unchanged.
+  delete linkedPolicy.policyDigestVersion;
+  await writeFile(policyPath, JSON.stringify(linkedPolicy, null, 2), { mode: 0o600 });
+  const repeat = await mod.runSwitchRole([
+    '--policy', policyPath,
+    '--routing-file', routingPath,
+    '--worker', 'devin/swe-2-1-high',
+    '--critic', 'devin/claude-opus-5-5-high',
+    '--arbiter', 'devin/gpt-6-2-astra-high',
+  ]);
+  assert.equal(repeat.digestVersion, 'v2');
+  assert.equal(repeat.policyDigestChanged, false);
+
+  // Human-readable output (without --json) exits 0 and prints summary.
+  const { stdout: humanOut } = await execFileAsync(process.execPath, [
+    CLI_PATH, '--policy', policyPath, '--routing-file', routingPath,
+    '--worker', 'devin/swe-2-1-high', '--dry-run',
+  ]);
+  assert.match(humanOut, /digest \(v2\):/);
+  assert.match(humanOut, /\(changed=false\)/);
+
+  // Corrupted existing routing file fails closed (never silently overwritten).
+  await writeFile(routingPath, '{corrupted', { mode: 0o600 });
+  await assert.rejects(mod.runSwitchRole([
+    '--policy', policyPath, '--routing-file', routingPath,
+    '--worker', 'devin/claude-opus-5-5-high',
+  ]), /role_routing_invalid/);
+});

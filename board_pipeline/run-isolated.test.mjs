@@ -2083,4 +2083,81 @@ test('wrapDualDigestClaim tries primary then accepted digests then legacyDigest,
   }, { primary: v2, accepted: [v2, v1], legacyDigest: leg, canUseLegacy: () => false });
   assert.equal(await legClaim({ owner: 'o', policyDigest: v2 }, { token: 't' }), null);
   assert.deepEqual(legSeen, [v2, v1]);
+
+  // Primary hit short-circuits without probing alternates; foreign filter does not probe alternates; canUseLegacy=true claims legacy.
+  const hitSeen = [];
+  const hitClaim = mod.wrapDualDigestClaim(async filter => {
+    hitSeen.push(filter.policyDigest);
+    return filter.policyDigest === v2 ? { taskId: '52', labels: { policy_digest: v2 } } : null;
+  }, { primary: v2, accepted: [v2, v1] });
+  assert.equal((await hitClaim({ owner: 'o', policyDigest: v2 }, { token: 't' })).taskId, '52');
+  assert.deepEqual(hitSeen, [v2]);
+
+  const foreignSeen = [];
+  const foreignClaim = mod.wrapDualDigestClaim(async filter => {
+    foreignSeen.push(filter.policyDigest);
+    return null;
+  }, { primary: v2, accepted: [v2, v1], legacyDigest: leg, canUseLegacy: () => true });
+  assert.equal(await foreignClaim({ owner: 'o', policyDigest: '9'.repeat(64) }, { token: 't' }), null);
+  assert.deepEqual(foreignSeen, ['9'.repeat(64)]);
+
+  const legacyOkSeen = [];
+  const legacyOkClaim = mod.wrapDualDigestClaim(async filter => {
+    legacyOkSeen.push(filter.policyDigest);
+    return filter.policyDigest === leg ? { taskId: '53', labels: { policy_digest: leg } } : null;
+  }, { primary: v2, accepted: [v2, v1], legacyDigest: leg, canUseLegacy: () => true });
+  assert.equal((await legacyOkClaim({ owner: 'o', policyDigest: v2 }, { token: 't' })).taskId, '53');
+  assert.deepEqual(legacyOkSeen, [v2, v1, leg]);
+});
+
+test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and fails closed on invalid paths or JSON', async t => {
+  const mod = await import('./run-isolated.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'df-role-routing-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tree = join(dir, 'wt');
+  const inbox = join(dir, 'inbox');
+  const ops = join(dir, 'ops');
+  await Promise.all([tree, inbox, ops].map(d => mkdir(d, { recursive: true })));
+  const basePolicy = {
+    bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_x', permissionMode: 'full' },
+    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    route: { checkProfile: 'unit' },
+    profiles: { unit: { review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high', skills: ['logika'] } } },
+  };
+
+  // No roleRoutingPath passes through unchanged.
+  const passthrough = await mod.loadPolicyWithRoleRouting(basePolicy, { tree, inbox });
+  assert.equal(passthrough.policy, basePolicy);
+  assert.equal(passthrough.roleRoutingFile, null);
+
+  // Valid external roleRoutingPath applies overrides and returns canonical path + raw bytes.
+  const rolesPath = join(ops, 'roles.json');
+  const rolesJson = JSON.stringify({
+    worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
+    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+  });
+  await writeFile(rolesPath, rolesJson);
+  const loaded = await mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: rolesPath }, { tree, inbox });
+  assert.equal(loaded.roleRoutingFile, rolesPath);
+  assert.equal(loaded.roleRoutingBytes.toString('utf8'), rolesJson);
+  assert.equal(loaded.policy.bb.model, 'claude-opus-5-5-high');
+  assert.equal(loaded.policy.bb.project, 'proj_x');
+  assert.deepEqual(loaded.policy.profiles.unit.review.skills, ['logika']);
+
+  // Paths inside tree or inbox, bad JSON, and missing files fail closed.
+  const inTree = join(tree, 'roles.json');
+  await writeFile(inTree, rolesJson);
+  await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: inTree }, { tree, inbox }),
+    /Operator files must be outside worker paths/);
+  const inInbox = join(inbox, 'roles.json');
+  await writeFile(inInbox, rolesJson);
+  await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: inInbox }, { tree, inbox }),
+    /Operator files must be outside worker paths/);
+  const badJson = join(ops, 'bad.json');
+  await writeFile(badJson, '{invalid');
+  await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: badJson }, { tree, inbox }),
+    /role_routing_invalid/);
+  await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: join(ops, 'missing.json') }, { tree, inbox }),
+    /path_missing/);
 });

@@ -292,4 +292,25 @@ test('launchProject hot-reloads valid between-card policy and roleRoutingPath up
   );
   assert.equal(project.bytes, prevBytes, 'invalid reload must not overwrite cached policy bytes');
   assert.equal(launches.length, 2);
+
+  // Restore valid policy pointing at routingFile, then update ONLY routingFile (policy.json unchanged).
+  await writeFile(policyPath, prevBytes, { mode: 0o600 });
+  const logsBeforeRoutingOnly = logs.length;
+  await writeFile(routingFile, JSON.stringify({
+    worker: { provider: 'devin', model: 'swe-2-1-high' },
+    critic: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+  }), { mode: 0o600 });
+  await launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) });
+  assert.equal(launches.length, 3);
+  assert.equal(launches[2][launches[2].indexOf('--model') + 1], 'swe-2-1-high');
+  assert.ok(logs.slice(logsBeforeRoutingOnly).includes('demo: fleet_policy_reloaded'));
+
+  // Corrupted routingFile fails closed with fleet_policy_invalid.
+  await writeFile(routingFile, '{broken', { mode: 0o600 });
+  await assert.rejects(
+    launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) }),
+    /fleet_policy_invalid/,
+  );
+  assert.equal(launches.length, 3);
 });

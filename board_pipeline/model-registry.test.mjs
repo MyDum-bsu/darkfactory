@@ -686,7 +686,9 @@ test('resolveTriad strictL2: ACP-харнессы отфильтрованы, Ne
   await tmp(async dir => {
     const registry = await loadFixture(dir, catalog => {
       catalog.models.push(...L2_DIRECT_ENTRIES.map(entry => ({ ...entry })));
-      catalog.models.find(entry => entry.id === 'claude-opus-5.5').status = 'active';
+      const unapproved = catalog.models.find(entry => entry.id === 'swe-2-1-max');
+      unapproved.status = 'active';
+      unapproved.capabilities = ['code', 'reasoning', 'review'];
     }, policy => {
       for (const mode of Object.values(policy.modes)) {
         mode.candidates.coder_default = ['deepseek-v4.1-flash'];
@@ -694,7 +696,7 @@ test('resolveTriad strictL2: ACP-харнессы отфильтрованы, Ne
         mode.candidates.arbiter = ['swe-2-1-max', 'glm-direct', 'claude-direct', 'sol-direct'];
       }
     });
-    // Дефолт strictL2=false — прежний контракт: неутверждённый ACP-кандидат допустим без strictL2.
+    // Default strictL2=false preserves legacy contract: unapproved ACP candidate is admitted without strictL2.
     const loose = resolveTriad(registry, { mode: 'balanced', now: NOW });
     assert.equal(loose.reviewer.id, 'swe-2-1-max');
     assert.equal(loose.reviewer.provider, 'acp-devin');

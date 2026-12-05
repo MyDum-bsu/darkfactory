@@ -8,8 +8,9 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { buildSubject, canonicalJson, subjectDigest } from './subject.mjs';
 import { assertCrossFamily, hasValidFinding, ReviewDenied } from './review-runner.mjs';
-import { evaluateAutoApprove, isLegacyPiReview, isNeonArbiter, isNeonReview, isReviewSkillList,
-  NEON_ISOLATION, parseApprovalPolicy, partitionFindingsBySeverity, validateArbiterScore } from './review-policy.mjs';
+import { DEVIN_ISOLATION, evaluateAutoApprove, isDevinReview, isLegacyPiReview, isNeonArbiter, isNeonReview,
+  isReviewSkillList, NEON_ISOLATION, parseApprovalPolicy, partitionFindingsBySeverity,
+  validateArbiterScore } from './review-policy.mjs';
 import { l2RunnableSpec, runnerReviewSpec } from './review-runner.mjs';
 import { assertTriadIndependent, opencodeGoPolicyViolation,
   retiredProviderViolation, workerFamily } from './worker-selector.mjs';
@@ -185,10 +186,12 @@ function validatePolicy(policy, checkProfile, { allowNeon = false, pinned = fals
   }
   const legacy = isLegacyPiReview(profile.review);
   const neon = allowNeon && isNeonReview(profile.review) && isReviewSkillList(profile.review.skills);
+  const devin = isDevinReview(profile.review) &&
+    (profile.review.skills === undefined || isReviewSkillList(profile.review.skills));
   // Routed-допуск только при закреплённой триаде попытки: без пина
   // routed-профиль не подтверждён маршрутом и не допускается.
   const routed = pinned && isRoutedReview(profile.review);
-  if (!legacy && !neon && !routed) {
+  if (!legacy && !neon && !devin && !routed) {
     throw new Denied('review_profile_not_approved');
   }
   return profile;
@@ -203,6 +206,7 @@ function isRoutedReview(review) {
   // reasoningLevel) обслуживается строго neon-веткой со skills-гейтом —
   // routed-допуск не должен обходить isReviewSkillList.
   if (workerFamily(review) === 'google') return false;
+  if (review?.provider === 'devin' || review?.provider === 'acp-devin') return false;
   if (!validWorkerSpec(review) || typeof review.model !== 'string' ||
       review.model.length === 0) return false;
   // Строго аттестованная модель из MODEL_FAMILY: egress у провайдера сам
@@ -1057,9 +1061,10 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   // Полный набор обязателен при любом из признаков аттестации ИЛИ когда
   // профиль требует аттестацию — независимо от наличия манифеста.
   const attestationRequired = hasAttestationFields ||
-    profile.review?.requireAttestation === true || isNeonReview(profile.review);
+    profile.review?.requireAttestation === true || isNeonReview(profile.review) || isDevinReview(profile.review);
   if (attestationRequired) {
-    const isolation = isNeonReview(profile.review) ? NEON_ISOLATION : 'docker-ro-v1';
+    const isolation = isNeonReview(profile.review) ? NEON_ISOLATION
+      : isDevinReview(profile.review) ? DEVIN_ISOLATION : 'docker-ro-v1';
     if (rev.isolation !== isolation) {
       return { status: 'hold', reason: 'review_isolation_missing' };
     }
@@ -1787,7 +1792,10 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         await step('seal', false, 'l1_profile_drift');
         return { fail: 'l1_profile_drift' };
       }
-      if (policy.digest !== undefined && policy.digest !== attempt.policy_digest) {
+      const digestAllowed = policy.acceptedDigests !== undefined
+        ? (Array.isArray(policy.acceptedDigests) && policy.acceptedDigests.includes(attempt.policy_digest))
+        : (policy.digest === undefined || policy.digest === attempt.policy_digest);
+      if (!digestAllowed) {
         await step('seal', false, 'policy_digest_drift');
         return { fail: 'policy_digest_drift' };
       }

@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { canonicalPolicyDigest, canonicalPolicyPath, policySkillPaths } from './config-compiler.mjs';
+import { applyRoleRoutingOverride, canonicalPolicyPath, policyDigestFor, policySkillPaths } from './config-compiler.mjs';
 import { analyzeBlastRadius, writerProofPlan } from './blast-radius.mjs';
 import { mandatoryProof, proofPlanFor } from './mandatory-proof.mjs';
 import { acceptHeld, baseFieldPolicy } from './acceptance.mjs';
@@ -22,7 +22,8 @@ import { assertRetrySubjectUnchanged, isolatedPiReviewRunner,
   l2CriticRunners, l2CriticSpec, l2FreshLeaseCheck, l2LaunchBoundary,
   l2ReviewRetryGuard, l2ReviewWithTransientRetry, runnerReviewSpec } from './review-runner.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { isAgyReview, reviewTasteBlock, scoredArbiterRunner } from './review-policy.mjs';
+import { isolatedDevinReviewRunner } from './devin-review.mjs';
+import { isAgyReview, isDevinArbiter, isDevinReview, reviewTasteBlock, scoredArbiterRunner } from './review-policy.mjs';
 import { DEFAULT_MAX_CHARS as TASTE_CHARS, DEFAULT_PROFILE_RELPATH, parseOwnerTaste,
   parseProjectProfileBytes, projectTasteBlock } from './taste-profile.mjs';
 import { resolveWorkerSkills, WORKER_SKILL_BYTES } from './skill-picker.mjs';
@@ -68,6 +69,43 @@ export { adaptiveLocalPlanCore, ancestorOrNull, baseWorkerFromPolicy, candidateP
   recordPostReviewMemory, resetQueueWorktree, shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
 
 const exec = promisify(execFile);
+
+export function wrapDualDigestClaim(rawClaimReady, { primary, accepted = [], legacyDigest = null,
+  canUseLegacy = () => false } = {}) {
+  const alternates = accepted.filter(digest => typeof digest === 'string' && digest !== primary);
+  return async (filter, claim) => {
+    const primaryHit = await rawClaimReady(filter, claim);
+    if (primaryHit) return primaryHit;
+    if (filter?.policyDigest !== primary) return null;
+    for (const digest of alternates) {
+      const altHit = await rawClaimReady({ ...filter, policyDigest: digest }, claim);
+      if (altHit) return altHit;
+    }
+    if (legacyDigest && !accepted.includes(legacyDigest) && legacyDigest !== primary && canUseLegacy()) {
+      return rawClaimReady({ ...filter, policyDigest: legacyDigest }, claim);
+    }
+    return null;
+  };
+}
+
+export async function loadPolicyWithRoleRouting(rawPolicy, { tree, inbox }) {
+  if (rawPolicy.roleRoutingPath === undefined) {
+    return { policy: rawPolicy, roleRoutingFile: null, roleRoutingBytes: null };
+  }
+  const roleRoutingFile = await canonicalPolicyPath(rawPolicy.roleRoutingPath, 'file');
+  if (inside(tree, roleRoutingFile) || inside(inbox, roleRoutingFile)) {
+    throw new Error('Operator files must be outside worker paths');
+  }
+  const roleRoutingBytes = await readFile(roleRoutingFile);
+  let override;
+  try { override = JSON.parse(roleRoutingBytes.toString('utf8')); }
+  catch { throw new Error('role_routing_invalid'); }
+  return {
+    policy: applyRoleRoutingOverride(rawPolicy, override),
+    roleRoutingFile,
+    roleRoutingBytes,
+  };
+}
 
 // Preparation (including reads of Board and memory) can outlive the operator
 // inputs it started with. Recheck immediately before delivering the effect.
@@ -530,7 +568,7 @@ async function execute() {
   if (!values.execute || !values.policy || !values.state) throw new Error('Use --execute --policy FILE --state DIR');
   const policyFile = await canonicalPolicyPath(values.policy, 'file');
   const policyBytes = await readFile(policyFile);
-  const p = JSON.parse(policyBytes);
+  let p = JSON.parse(policyBytes);
   if (p.route?.taskId !== undefined && (typeof p.route.repoId !== 'string' || !p.route.repoId.trim())) {
     throw Object.assign(new Error('pinned_repo_required'), { code: 'pinned_repo_required' });
   }
@@ -543,6 +581,15 @@ async function execute() {
   const activation = boardActivation(p, {
     allowLive: values['allow-live-pilot'], pilotChannel: process.env.DF_PILOT_CHANNEL,
   });
+  const tree = await canonicalPolicyPath(p.route.worktree, 'dir');
+  const root = await realpath(values.state);
+  const inbox = await canonicalPolicyPath(p.handoffDir, 'dir');
+  if (inside(root, inbox) || inside(inbox, root) || inside(tree, inbox) || inside(inbox, tree)) throw new Error('Handoff inbox must be separate');
+  if (inside(tree, root) || inside(root, tree)) throw new Error('State must be separate');
+  if (inside(tree, policyFile) || inside(inbox, policyFile)) throw new Error('Operator files must be outside worker paths');
+  const roleRouting = await loadPolicyWithRoleRouting(p, { tree, inbox });
+  const { roleRoutingFile, roleRoutingBytes } = roleRouting;
+  p = roleRouting.policy;
   const opencodeViolation = workerSelector.opencodeGoPolicyViolation(p.bb);
   if (opencodeViolation) throw new Error(opencodeViolation);
   if (!p.bb || !isApprovedWorker(p.bb) || !/^proj_[a-z0-9]+$/.test(p.bb.project ?? '')) {
@@ -556,12 +603,6 @@ async function execute() {
   if (!PERMISSION_MODES.has(permissionMode)) {
     throw new Error('Implementation preset is not approved');
   }
-  const tree = await canonicalPolicyPath(p.route.worktree, 'dir');
-  const root = await realpath(values.state);
-  const inbox = await canonicalPolicyPath(p.handoffDir, 'dir');
-  if (inside(root, inbox) || inside(inbox, root) || inside(tree, inbox) || inside(inbox, tree)) throw new Error('Handoff inbox must be separate');
-  if (inside(tree, root) || inside(root, tree)) throw new Error('State must be separate');
-  if (inside(tree, policyFile) || inside(inbox, policyFile)) throw new Error('Operator files must be outside worker paths');
   const quotaStatePath = p.workerFallbacks !== undefined && process.env.DF_QUOTA_STATE_PATH !== undefined
     ? await operatorDatabasePath(process.env.DF_QUOTA_STATE_PATH, { worktree: tree, inbox, allowCreate: true }) : null;
   const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions });
@@ -637,9 +678,12 @@ async function execute() {
       throw new Error('operator_prompt_input_too_large');
     }
   }
-  const files = [policyFile, brief, reviewPrompt, reviewGate, reviewRoutes, ...skillFiles, ...extraFiles];
+  const files = [policyFile, ...(roleRoutingFile ? [roleRoutingFile] : []), brief, reviewPrompt, reviewGate, reviewRoutes, ...skillFiles, ...extraFiles];
   const pinned = await readOperatorInputs(files);
-  if (!pinned.inputs.get(policyFile).equals(policyBytes)) throw new Error('Operator policy changed during load');
+  if (!pinned.inputs.get(policyFile).equals(policyBytes) ||
+      (roleRoutingFile && !pinned.inputs.get(roleRoutingFile).equals(roleRoutingBytes))) {
+    throw new Error('Operator policy changed during load');
+  }
   const utf8 = new TextDecoder('utf-8', { fatal: true });
   const ownerTaste = reviewTasteBlock(parseOwnerTaste(tastePath ? utf8.decode(pinned.inputs.get(tastePath)) : ''));
   const ownerSkills = Object.fromEntries(ownerIds.map(id => [id, utf8.decode(pinned.inputs.get(ownerFiles[id]))]));
@@ -669,10 +713,10 @@ async function execute() {
   // между рестартами дают другой отпечаток, и возобновление попытки падает
   // fail-closed на расхождении binding/пинов, а не исполняет подменённые входы.
   const pinnedInputsDigest = pinned.digest;
-  const rulesDigest = canonicalPolicyDigest({ policy: p, reviewSetup, brief: pinned.inputs.get(brief),
+  const digestInfo = policyDigestFor({ policy: p, reviewSetup, brief: pinned.inputs.get(brief),
     reviewPrompt: pinned.inputs.get(reviewPrompt), reviewGate: pinned.inputs.get(reviewGate),
     routes: JSON.parse(pinned.inputs.get(reviewRoutes)), skills: skillFiles.map(path => pinned.inputs.get(path)) });
-  const enrolledRoute = { ...p.route, policyDigest: p.policyDigest ?? rulesDigest, inputsDigest: pinnedInputsDigest,
+  const enrolledRoute = { ...p.route, policyDigest: digestInfo.primary, inputsDigest: pinnedInputsDigest,
     ...(workerRegistry && { workerSkillsDigest: workerRegistry.digest }) };
   let route = enrolledRoute; // Concrete, per-tick route for all ports (including verification and cleanup).
   // Queue-driven маршрут без route.taskId: карточку берёт board.claimReady по
@@ -829,15 +873,16 @@ async function execute() {
   // Only a byte-exact match of the *current* legacy inputs admits an old
   // static card. Never fall back across policy changes or an operator override.
   const staticRoute = p.dynamicBase !== true && /^[0-9a-f]{40}$/.test(route.base);
-  const legacyDigest = staticRoute && !extraFiles.length && p.policyDigest == null && skillFiles.length === reviewSetup.skills.length
+  const legacyDigest = staticRoute && !extraFiles.length && !roleRoutingFile && p.policyDigest == null && skillFiles.length === reviewSetup.skills.length
     ? pinnedInputsDigest : null;
   const legacyRoute = legacyDigest && legacyDigest !== enrolledRoute.policyDigest && { ...enrolledRoute, policyDigest: legacyDigest };
   const oldBinding = legacyRoute && createHash('sha256').update(JSON.stringify(legacyRoute)).digest('hex');
-  if (legacyRoute) {
-    const claimReady = port.claimReady.bind(port);
-    port.claimReady = async (filter, claim) => await claimReady(filter, claim) ??
-      (route.base === enrolledRoute.base ? await claimReady({ ...filter, policyDigest: legacyDigest }, claim) : null);
-  }
+  port.claimReady = wrapDualDigestClaim(port.claimReady.bind(port), {
+    primary: enrolledRoute.policyDigest,
+    accepted: digestInfo.accepted,
+    legacyDigest,
+    canUseLegacy: () => route.base === enrolledRoute.base,
+  });
   // Компактная строка телеметрии в квитанции закрытия карточки: без секретов
   // и сырых логов; не влезает в лимит 1000 — квитанция уходит без неё.
   const completeCard = port.complete.bind(port);
@@ -1124,6 +1169,7 @@ async function execute() {
         JSON.stringify({ derived: scopeReceipt.derivedMatches ?? [], expanded: scopeReceipt.approved_paths ?? [] })].filter(Boolean).join('\n\n'),
     });
     const agy = isAgyReview(attemptCritic);
+    const devin = isDevinReview(attemptCritic);
     // The writer budget uses roundWorkerElapsedMs, frozen by the controller
     // when the handoff enters checking. Legacy records without that proof do
     // not apply a writer budget; the lease poll still bounds the attempt.
@@ -1176,7 +1222,7 @@ async function execute() {
       }
     };
     const { review, retry: retryReview } = l2CriticRunners({
-      makeRunner: agy ? isolatedNeonReviewRunner : isolatedPiReviewRunner,
+      makeRunner: agy ? isolatedNeonReviewRunner : devin ? isolatedDevinReviewRunner : isolatedPiReviewRunner,
       options: { journal: root, get prompt() { return criticPrompt(); },
         // attemptSignals создаётся внутри try ниже; раннеры ленивы —
         // геттер читается в момент конструирования читателя.
@@ -1220,8 +1266,13 @@ async function execute() {
         }
       }
     }
+    const acceptedPolicyDigests = [...new Set([
+      ...digestInfo.accepted,
+      ...(legacyDigest && route.base === enrolledRoute.base ? [legacyDigest] : []),
+    ])];
     const policy = { version: p.version,
-      digest: legacyDigest && attempt.policy_digest === legacyDigest ? legacyDigest : route.policyDigest,
+      digest: acceptedPolicyDigests.includes(attempt.policy_digest) ? attempt.policy_digest : route.policyDigest,
+      acceptedDigests: acceptedPolicyDigests,
       profiles: { [attempt.check_profile]: { ...profile, mandatoryProof: true, disputed: submission.dispute !== undefined, l1Profile: explicitL1,
         l1Default: attemptL1, visual: profile.visual,
       worker: attempt.bb_thread_id, task: attempt.task_id, worktree: tree, base: route.base, finish: route.finish,
@@ -1465,7 +1516,7 @@ async function execute() {
             }
           });
           lastReviewReceipt = receipt ?? null;
-          telemetry.recordUsage('critic', receipt?.usage, agy ? 'agy_stream' : 'pi_stream');
+          telemetry.recordUsage('critic', receipt?.usage, agy ? 'agy_stream' : devin ? 'devin_export' : 'pi_stream');
           return receipt;
         },
       } });
@@ -1526,7 +1577,8 @@ async function execute() {
           workerRuntimeKind === 'hc' ? (req.repo_id ?? null) : undefined),
         runnerReviewSpec(req?.arbiter) ?? undefined) });
     const decision = await telemetry.phase('arbiter', () => arbiterRunner(req));
-    telemetry.recordUsage('arbiter', decision?.usage, 'pi_stream');
+    telemetry.recordUsage('arbiter', decision?.usage,
+      isDevinArbiter(runnerReviewSpec(req?.arbiter) ?? req?.arbiter) ? 'devin_export' : 'pi_stream');
     telemetry.recordArbitration();
     return decision;
   };

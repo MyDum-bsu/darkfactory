@@ -343,4 +343,27 @@ test('applyRoleRoutingOverride and validatePolicyContract enforce closed overrid
   const linked = join(dir, 'ops', 'roles-link.json');
   await symlink(routingFile, linked);
   await assert.rejects(validatePolicyContract({ ...basePolicy, roleRoutingPath: linked }), /non_canonical_or_symlink_path/);
+
+  // Edge cases: empty override {}, array routes in invariantPolicyDigest, invalid pinned policyDigest, unapproved Devin reasoningLevel.
+  const emptyOverride = compiler.applyRoleRoutingOverride(basePolicy, {});
+  assert.equal(emptyOverride.bb.model, basePolicy.bb.model);
+  const arrDigest1 = compiler.invariantPolicyDigest({
+    policy: basePolicy, brief: Buffer.from('b'), reviewPrompt: Buffer.from('p'), reviewGate: Buffer.from('g'),
+    routes: [{ base: 'a'.repeat(40), worktree: '/tmp/a', gate: 'enforce' }],
+  });
+  const arrDigest2 = compiler.invariantPolicyDigest({
+    policy: basePolicy, brief: Buffer.from('b'), reviewPrompt: Buffer.from('p'), reviewGate: Buffer.from('g'),
+    routes: [{ base: 'b'.repeat(40), worktree: '/tmp/b', gate: 'enforce' }],
+  });
+  assert.equal(arrDigest1, arrDigest2);
+  assert.throws(() => compiler.policyDigestFor({
+    policy: { ...basePolicy, policyDigest: 'not-64-hex' },
+    brief: Buffer.from('b'), reviewPrompt: Buffer.from('p'), reviewGate: Buffer.from('g'), routes: {},
+  }), /policy_digest_invalid/);
+  assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
+    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'medium' },
+  }), /review_profile_not_approved/);
+  assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'medium' },
+  }), /arbiter_profile_not_approved/);
 });

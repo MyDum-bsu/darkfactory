@@ -10,6 +10,7 @@ import * as workerSelector from './worker-selector.mjs';
 import { assertTriadStageCompatible } from './playbook-router.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
 import { operatorReviewSetup, pinAttemptTriad } from './review-setup.mjs';
+import { APPROVED_DEVIN_CRITICS } from './review-policy.mjs';
 import { fusionModelMeta } from './review-runner.mjs';
 
 // V2-9b Adaptive 2-Tier Verification Gates: чистый планировщик разбиения
@@ -393,12 +394,15 @@ const approved = [
   { provider: 'pi', model: 'openai/gpt-6.2-astra' },
   { provider: 'pi', model: 'openai/gpt-6.2-sol' },
 ];
+const approvedDevinModels = new Set(APPROVED_DEVIN_CRITICS.map(pin => pin.model));
 const approvedZcodeModels = new Set(['glm-5.3-flash', 'glm-5.3']);
 for (const account of ['account:zai-start-plan', 'account:zai-individual-coding-plan']) {
   for (const model of ['glm-5.3-flash', 'glm-5.3']) approvedZcodeModels.add(`${account}/${model}`);
 }
 export const isApprovedWorker = bb =>
   approved.some(e => e.provider === bb?.provider && e.model === bb?.model) ||
+  (['acp-devin', 'devin'].includes(bb?.provider) && typeof bb.model === 'string' &&
+    approvedDevinModels.has(bb.model)) ||
   (['acp-zcode-start', 'zcode'].includes(bb?.provider) && typeof bb.model === 'string' &&
     approvedZcodeModels.has(bb.model.toLowerCase())) ||
   (bb?.provider === 'acp-devin' && typeof bb.model === 'string' &&

@@ -363,7 +363,7 @@ test('review panel admits Devin Pro primaries, expands with DEVIN_OPUS_CRITIC, a
   });
   await assert.rejects(
     badRun({ ...binding, executor: 'google/gemini-4-neon' },
-      { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'single' } }),
+      { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'panel', size: 2 } }),
     /review_panel_receipt_invalid|review_panel_incomplete/,
   );
 });
