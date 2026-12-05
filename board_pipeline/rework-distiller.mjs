@@ -521,6 +521,11 @@ export async function appendLessons(path, accepted, { existing = null,
     const merged = [...byId.values()].slice(0, maxLessons);
     const body = merged.map(lesson =>
       JSON.stringify({ schema: LESSONS_SCHEMA, lesson })).join('\n') + (merged.length ? '\n' : '');
+    // V16-01: байтовый потолок — тот же, что у чтения. Запись, чьё
+    // сериализованное тело превышает LESSONS_MAX_BYTES, отклоняется ДО
+    // атомарного rename: стóр никогда не становится нечитаемым для самого
+    // себя, а прежнее содержимое переживает отказанный merge нетронутым.
+    if (Buffer.byteLength(body) > LESSONS_MAX_BYTES) throw new Error('lessons_store_oversized');
     const tmp = join(dirname(path), `.lessons-${randomUUID()}.tmp`);
     await writeFile(tmp, body, { mode: 0o600 });
     await rename(tmp, path);

@@ -254,7 +254,14 @@ export async function attemptWorkerPrompt({ runtime, route, attempt, operatorBri
   currentLessons, activeProjectMemory, ...inputs }) {
   const { workerBrief, block } = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
   const hc = runtime === 'hc';
-  const lessons = await currentLessons(attempt.repo_id).catch(() => []);
+  // Fail-closed store errors (symlink, escape, dir mismatch, oversized)
+  // propagate: dispatching the worker with silently emptied lessons would
+  // degrade the trust boundary instead of refusing it. Only non-typed
+  // unexpected degradations keep the best-effort learning fallback.
+  const lessons = await currentLessons(attempt.repo_id).catch(error => {
+    if (/^lessons_store_/.test(error?.message ?? '')) throw error;
+    return [];
+  });
   const memoryKey = `${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`;
   const memory = hc
     ? (HC_MEMORY_PROJECT.test(attempt.repo_id ?? '')
