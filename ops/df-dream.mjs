@@ -19,12 +19,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
+import { readActiveUnifiedRows } from '../board_pipeline/unified-ledger.mjs';
 import { SAFE_CATALOG, loadPendingLessons, weakensSecurityGate } from '../board_pipeline/rework-distiller.mjs';
 import { loadBoardTasksFromApi } from './control-room/board-observer.mjs';
 import { redactSecrets } from './df-recall.mjs';
 import { withExamLock, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
 
-const usage = `df-dream --archive session-archive.db --state-dir PRIVATE_DIR (--board-tasks SNAPSHOT.json | --board-url URL --channel NAME) [--now ISO] [--candidates JSON] [--pending-lessons PATH] [--corpus PATH] [--allow-degraded] [--owner-session ID] (repeatable)
+const usage = `df-dream --archive session-archive.db --state-dir PRIVATE_DIR (--board-tasks SNAPSHOT.json | --board-url URL --channel NAME) [--now ISO] [--candidates JSON] [--ledger PATH] [--pending-lessons PATH] [--pending-lessons-dir DIR] [--corpus PATH] [--allow-degraded] [--owner-session ID] (channel, owner-session and pending inputs repeatable)
 Schedule nightly (e.g. 0 2 * * * UTC). Save stdout as private morning.json.
 Owner sessions are discovered dynamically; --owner-session pins an explicit set. Optional candidates:
 [{sourceId,claim,verbatim_quote,domain?,supersedes?}]; sourceId is a collected id.
@@ -33,6 +34,29 @@ const DAY = 86_400_000;
 const text = s => typeof s === 'string' && !!s.trim();
 const firstText = (...values) => values.find(text);
 const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
+
+// Board channels are independent read-only feeds. Repeatable --channel input
+// is swept one channel at a time because the observer contract is single-
+// channel; task ids are deduplicated deterministically in feed order.
+export async function loadLiveBoardTasks(boardUrl, { channel, token = process.env.DF_BOARD_READ_TOKEN, fetchImpl, timeoutMs } = {}) {
+  const requested = Array.isArray(channel) ? channel : [channel];
+  if (!requested.length || !requested.every(text)) throw new Error('Invalid Board channels');
+  const channels = [...new Set(requested)];
+  const byId = new Map();
+  let anonymous = 0;
+  for (const name of channels) {
+    const page = await loadBoardTasksFromApi(boardUrl, { channel: name, token, fetchImpl, timeoutMs });
+    const tasks = Array.isArray(page) ? page : page?.tasks;
+    if (!Array.isArray(tasks)) throw new Error('Invalid Board snapshot');
+    for (const task of tasks) {
+      const id = task?.task_id ?? task?.id;
+      const key = id == null ? `anonymous:${anonymous++}` : String(id);
+      if (!byId.has(key)) byId.set(key, task);
+    }
+  }
+  return { tasks: [...byId.values()] };
+}
+
 const words = s => s.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
 
 // Verbatim excerpts of the read-only accepted decision slice supplied to
@@ -124,7 +148,52 @@ export function classifyDomain(content) {
 const entryId = (sourceId, verbatimQuote) =>
   `mem-${createHash('sha256').update(JSON.stringify([sourceId, verbatimQuote])).digest('hex').slice(0, 12)}`;
 
-function collect({ archive, ownerSessions, boardTasks, pendingLessons, end }) {
+function ownerAnswerEvidence(row, root, task) {
+  const answers = [];
+  const consider = (value, fallbackAt, implicitOwner = false) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value) || !text(value.answer)) return;
+    const explicit = value.decision ?? value.status ?? value.state ?? value.resolution;
+    const verifiedAt = value.verified_at ?? value.verifiedAt ?? value.resolved_at ?? value.resolvedAt ??
+      value.answered_at ?? value.answeredAt;
+    if (explicit === undefined && !implicitOwner && verifiedAt === undefined) return;
+    const resolution = String(explicit ?? 'resolve').toLowerCase();
+    if (resolution === 'decline' || resolution === 'declined' || resolution === 'rejected') return;
+    if (!['resolve', 'resolved', 'approve', 'approved'].includes(resolution) &&
+        verifiedAt === undefined) return;
+    const at = verifiedAt ?? value.updatedAt ?? value.updated_at ?? value.at ?? fallbackAt;
+    const answer = value.answer;
+    if (!answers.some(row => row.answer === answer && String(row.at) === String(at))) answers.push({ answer, at });
+  };
+  const containers = [row, root, task, row?.question, root?.question, task?.question,
+    row?.result, root?.result, task?.result];
+  for (const container of containers) {
+    if (container === null || typeof container !== 'object') continue;
+    const fallbackAt = container.updatedAt ?? container.updated_at;
+    consider(container, fallbackAt);
+    for (const key of ['ownerAnswer', 'owner_answer', 'resolvedOwnerAnswer']) {
+      const value = container[key];
+      if (text(value)) {
+        if (!answers.some(row => row.answer === value && String(row.at) === String(fallbackAt))) {
+          answers.push({ answer: value, at: fallbackAt });
+        }
+      } else {
+        consider(value, fallbackAt, true);
+      }
+    }
+  }
+  for (const replies of [row?.replies, root?.replies]) {
+    for (const reply of Array.isArray(replies) ? replies : []) {
+      const labels = reply?.labels ?? {};
+      if (Object.hasOwn(labels, 'owner_answer') || Object.hasOwn(labels, 'owner_decision') || reply?.kind === 'owner_answer') {
+        consider({ answer: reply.answer ?? reply.text, decision: reply.decision ?? 'resolve',
+          verified_at: reply.verified_at ?? reply.createdAt ?? reply.created_at ?? reply.ts }, reply.createdAt ?? reply.created_at ?? reply.ts);
+      }
+    }
+  }
+  return answers;
+}
+
+function collect({ archive, ownerSessions, boardTasks, pendingLessons, ledgerRows = [], end }) {
   const start = end - DAY;
   if (!Array.isArray(boardTasks)) throw new Error('Invalid Board snapshot');
   const sources = [];
@@ -142,36 +211,62 @@ function collect({ archive, ownerSessions, boardTasks, pendingLessons, end }) {
       (!Array.isArray(ownerSessions) || !ownerSessions.length || !ownerSessions.every(text))) {
     throw new Error('Invalid owner session pins');
   }
-  const db = new DatabaseSync(archive, { readOnly: true });
-  try {
-    const pinned = ownerSessions !== undefined;
-    const sessionFilter = pinned ? 'session_id IN (SELECT value FROM json_each(?))' : `session_id NOT LIKE 'attempt:%'`;
-    const params = pinned
-      ? [JSON.stringify(ownerSessions), new Date(start).toISOString(), new Date(end).toISOString()]
-      : [new Date(start).toISOString(), new Date(end).toISOString()];
-    const query = db.prepare(`SELECT session_id, seq, content, created_at FROM messages
-      WHERE role='user' AND ${sessionFilter} AND created_at > ? AND created_at <= ?`);
-    for (const row of query.iterate(...params)) {
-      record('owner', [row.session_id, row.seq], row.content, row.created_at);
-    }
-  } finally { db.close(); }
+  if (!text(archive)) throw new Error('Invalid session archive path');
+  let archiveStatus = 'missing';
+  if (metadata(archive)) {
+    const db = new DatabaseSync(archive, { readOnly: true });
+    try {
+      const pinned = ownerSessions !== undefined;
+      const sessionFilter = pinned ? 'session_id IN (SELECT value FROM json_each(?))' : `session_id NOT LIKE 'attempt:%'`;
+      const params = pinned
+        ? [JSON.stringify(ownerSessions), new Date(start).toISOString(), new Date(end).toISOString()]
+        : [new Date(start).toISOString(), new Date(end).toISOString()];
+      const query = db.prepare(`SELECT session_id, seq, content, created_at FROM messages
+        WHERE role='user' AND ${sessionFilter} AND created_at > ? AND created_at <= ?`);
+      for (const row of query.iterate(...params)) {
+        record('owner', [row.session_id, row.seq], row.content, row.created_at);
+      }
+      archiveStatus = 'ok';
+    } finally { db.close(); }
+  }
   for (const row of boardTasks) {
     const root = row?.message ?? row, task = root?.task ?? root;
     const id = root?.id ?? task?.task_id;
     if (id == null) continue;
-    const verdict = root.labels?.['factory.phase'] ?? task.verdict ?? task.state;
+    const labels = { ...(task?.labels ?? {}), ...(root?.labels ?? {}) };
+    const verdict = labels['factory.phase'] ?? task.verdict ?? task.state;
     const phase = String(verdict).toLowerCase();
-    const channel = firstText(root.channel, task.channel, row.channel, root.labels?.channel, task.labels?.channel);
+    const channel = firstText(root.channel, task.channel, row.channel, labels.channel, task.labels?.channel);
     const friction = typeof channel === 'string' && /(?:^|\/)friction$/.test(channel);
+    const decisionsChannel = typeof channel === 'string' && /(?:^|\/)decisions$/.test(channel);
     const kind = ['hold', 'blocked'].includes(task.state) || phase === 'hold' ? 'hold'
       : ['rework', 'l2_rework'].includes(phase) ? 'REWORK'
         : friction ? 'friction' : null;
-    if (!kind) continue;
-    const at = task.blocked?.at ?? task.updatedAt ?? task.updated_at ?? root.updatedAt ?? root.updated_at ??
+    const updatedAt = task.updatedAt ?? task.updated_at ?? root.updatedAt ?? root.updated_at ??
       (typeof row.last === 'string' ? row.last : row.last?.ts ?? row.last?.createdAt);
-    const quote = firstText(task.blocked?.reason, task.reason,
-      ...(friction ? [root.text, task.title] : []), typeof verdict === 'string' ? verdict : undefined);
-    record(kind, [id, task.epoch ?? null, at], quote, at);
+    const at = task.blocked?.at ?? updatedAt;
+    const decisionAt = updatedAt ?? at;
+    if (kind) {
+      const quote = firstText(task.blocked?.reason, task.reason,
+        ...(friction ? [root.text, task.title] : []), typeof verdict === 'string' ? verdict : undefined);
+      record(kind, [id, task.epoch ?? null, at], quote, at);
+    }
+    const decisionLabel = Object.hasOwn(labels, 'decision') || Object.hasOwn(labels, 'owner_decision') ||
+      Object.hasOwn(labels, 'ownerDecision');
+    if (decisionLabel || decisionsChannel) {
+      const quote = firstText(task.decision_text, task.owner_decision, task.ownerDecision, root.decision_text,
+        root.owner_decision, root.ownerDecision, root.text, task.title,
+        labels.owner_decision, labels.ownerDecision, labels.decision);
+      record('decision', [id, task.epoch ?? null, 'board', decisionAt], quote, decisionAt);
+    }
+    for (const [index, answer] of ownerAnswerEvidence(row, root, task).entries()) {
+      record('decision', [id, task.epoch ?? null, 'answer', index], answer.answer, answer.at ?? at);
+    }
+  }
+  for (const row of Array.isArray(ledgerRows) ? ledgerRows : []) {
+    if (!text(row?.id) || !text(row?.decision)) continue;
+    const quote = text(row.topic) && row.topic !== row.decision ? `${row.topic}: ${row.decision}` : row.decision;
+    record('decision', ['ledger', row.id], quote, row.approved_at ?? row.created_at);
   }
   // Pending lessons are owner-unapproved rule candidates distilled from
   // repeated REWORK rounds — friction evidence, never auto-injected rules.
@@ -179,7 +274,7 @@ function collect({ archive, ownerSessions, boardTasks, pendingLessons, end }) {
     if (!text(lesson?.id) || !text(lesson?.rule)) continue;
     sources.push({ kind: 'lesson', id: JSON.stringify(['lesson', lesson.id]), at: new Date(end).toISOString(), quote: lesson.rule });
   }
-  return sources.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { archiveStatus, sources: sources.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0) };
 }
 
 // Keep casual conversation out of long-lived memory. Ambiguous messages stay
@@ -300,14 +395,51 @@ function readTopicMemory(memoryDir) {
   return { domains, index };
 }
 
+function pathList(value, label) {
+  if (value === undefined) return [];
+  if (text(value)) return [value];
+  if (Array.isArray(value) && value.every(text)) return value;
+  throw new Error(`Invalid ${label}`);
+}
+
+function sweepPendingLessonFiles({ pendingLessonsPath, pendingLessonsDir, fallbackPath }) {
+  const explicitFiles = pathList(pendingLessonsPath, 'pending lessons paths');
+  const directories = pathList(pendingLessonsDir, 'pending lessons directories');
+  const files = [...explicitFiles];
+  for (const dir of directories) {
+    const meta = metadata(dir);
+    if (!meta || meta.isSymbolicLink() || !meta.isDirectory()) throw new Error('Invalid pending lessons directory');
+    files.push(...readdirSync(dir).filter(name => name.endsWith('.pending.jsonl')).sort().map(name => join(dir, name)));
+  }
+  if (!files.length) files.push(fallbackPath);
+  return [...new Set(files.map(path => resolve(path)))].sort();
+}
+
+async function loadPendingLessonSweep(options) {
+  const byId = new Map();
+  for (const path of sweepPendingLessonFiles(options)) {
+    for (const lesson of await loadPendingLessons(path)) {
+      const prior = byId.get(lesson.id);
+      if (prior && prior.rule !== lesson.rule) throw new Error('Conflicting pending lessons');
+      byId.set(lesson.id, lesson);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 export async function dream({ archive, ownerSessions, boardTasks, stateDir, now = new Date().toISOString(), candidates,
-  pendingLessons, pendingLessonsPath, corpusPath = DEFAULT_CORPUS_PATH, env = process.env, allowDegraded = false } = {}) {
+  pendingLessons, pendingLessonsPath, pendingLessonsDir, ledgerPath, corpusPath = DEFAULT_CORPUS_PATH,
+  env = process.env, allowDegraded = false } = {}) {
   const end = Date.parse(now);
   if (!Number.isFinite(end)) throw new Error('Invalid dream clock');
   if (!text(stateDir)) throw new Error('Invalid dream state dir');
   if (pendingLessons !== undefined && !Array.isArray(pendingLessons)) throw new Error('Invalid pending lessons');
-  const lessons = pendingLessons ?? await loadPendingLessons(pendingLessonsPath ?? join(stateDir, 'lessons-pending.jsonl'));
-  const collected = collect({ archive, ownerSessions, boardTasks, pendingLessons: lessons, end });
+  const lessons = pendingLessons ?? await loadPendingLessonSweep({ pendingLessonsPath, pendingLessonsDir,
+    fallbackPath: join(stateDir, 'lessons-pending.jsonl') });
+  const ledgerRows = ledgerPath === undefined ? [] : readActiveUnifiedRows(ledgerPath);
+  const collection = collect({ archive, ownerSessions, boardTasks, pendingLessons: lessons, ledgerRows, end });
+  const collected = collection.sources;
+  const archiveStatus = collection.archiveStatus;
   const byId = new Map();
   for (const source of collected) {
     if (byId.has(source.id) && byId.get(source.id).quote !== source.quote) throw new Error('Conflicting source quotes');
@@ -321,12 +453,13 @@ export async function dream({ archive, ownerSessions, boardTasks, stateDir, now 
   const window = { sinceExclusive: new Date(end - DAY).toISOString(), untilInclusive: new Date(end).toISOString() };
   const sources = collected.map(s => ({ ...s, id: redactSecrets(s.id), quote: redactSecrets(s.quote) }));
   if (!drafts.length && !metadata(memoryDir)) {
-    return { schema: 'df-dream.v2', window, collected: sources, rejected: [], learned: [], superseded: [],
+    return { schema: 'df-dream.v2', archiveStatus, window, collected: sources, rejected: [], learned: [], superseded: [],
       rolledBack: false, exam: null, memorySize: 0, tasteCandidates: [] };
   }
   const bootstrap = candidates === undefined && typeof corpusPath === 'string' && resolve(corpusPath) === DEFAULT_CORPUS_PATH;
-  return withExamLock(stateDir, publish => consolidate({ drafts, byId, end, memoryDir, window, collected: sources,
+  const report = await withExamLock(stateDir, publish => consolidate({ drafts, byId, end, memoryDir, window, collected: sources,
     bootstrap, publish: writes => publish({ writes, corpusPath, env, allowDegraded }) }));
+  return { archiveStatus, ...report };
 }
 
 async function consolidate({ drafts, byId, end, memoryDir, window, collected, bootstrap, publish }) {
@@ -444,7 +577,10 @@ async function consolidate({ drafts, byId, end, memoryDir, window, collected, bo
   const committed = gate.rolledBack ? [] : learned;
   const memorySize = memory.index.size + (gate.rolledBack ? 0 : fresh.length);
   return { schema: 'df-dream.v2', window, collected, rejected, learned: committed, superseded: gate.rolledBack ? [] : [...batchSupersessions].map(([id, by]) => ({ id, by })),
-    rolledBack: gate.rolledBack, exam: { before: gate.before, after: gate.after, regression: gate.regression, hardStopRegressions: gate.hardStopRegressions, hardStopFailures: gate.hardStopFailures },
+    rolledBack: gate.rolledBack, exam: { before: gate.before, after: gate.after, regression: gate.regression,
+      precisionRegression: gate.precisionRegression, mrrRegression: gate.mrrRegression,
+      newForbidViolations: gate.newForbidViolations, hardStopRegressions: gate.hardStopRegressions,
+      hardStopFailures: gate.hardStopFailures },
     memorySize, tasteCandidates: tasteEvidence(memory.index.values(), gate.rolledBack ? [] : fresh) };
 }
 
@@ -452,15 +588,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const str = { type: 'string' };
     const { values: v } = parseArgs({ options: { archive: str, 'state-dir': str, 'board-tasks': str, 'board-url': str,
-      channel: str, now: str, candidates: str, 'pending-lessons': str, corpus: str,
+      channel: { ...str, multiple: true }, now: str, candidates: str, ledger: str,
+      'pending-lessons': { ...str, multiple: true }, 'pending-lessons-dir': { ...str, multiple: true }, corpus: str,
       'allow-degraded': { type: 'boolean' }, 'owner-session': { ...str, multiple: true }, help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
       if (!v.archive || !v['state-dir'] || !!v['board-tasks'] === !!v['board-url'] || (v['board-url'] && !v.channel)) throw new Error(usage);
-      const page = v['board-url'] ? await loadBoardTasksFromApi(v['board-url'], { channel: v.channel, token: process.env.DF_BOARD_READ_TOKEN }) : readJson(v['board-tasks']);
+      const page = v['board-url'] ? await loadLiveBoardTasks(v['board-url'], { channel: v.channel }) : readJson(v['board-tasks']);
       console.log(JSON.stringify(await dream({ archive: v.archive, stateDir: v['state-dir'], ownerSessions: v['owner-session'],
         boardTasks: page?.tasks ?? page, candidates: v.candidates === undefined ? undefined : readJson(v.candidates),
-        pendingLessonsPath: v['pending-lessons'], allowDegraded: v['allow-degraded'], corpusPath: v.corpus ?? DEFAULT_CORPUS_PATH, now: v.now })));
+        ledgerPath: v.ledger, pendingLessonsPath: v['pending-lessons'], pendingLessonsDir: v['pending-lessons-dir'],
+        allowDegraded: v['allow-degraded'], corpusPath: v.corpus ?? DEFAULT_CORPUS_PATH, now: v.now })));
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

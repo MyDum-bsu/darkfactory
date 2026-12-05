@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { dream, runExam, verifyCandidate, classifyDomain, MEMORY_DOMAINS } from './df-dream.mjs';
+import { dream, runExam, verifyCandidate, classifyDomain, MEMORY_DOMAINS, loadLiveBoardTasks } from './df-dream.mjs';
 import { distillTaste, approveTaste } from '../board_pipeline/taste-distiller.mjs';
+import { openUnifiedLedger } from '../board_pipeline/unified-ledger.mjs';
 
 const end = '2026-11-28T00:00:00.000Z', start = '2026-11-27T00:00:00.000Z';
 const rule = 'Do not hide failed checks.';
@@ -379,6 +380,142 @@ test('empty windows consolidate nothing and write nothing', t => {
   assert.equal(report.memorySize, 0);
   assert.equal(report.exam, null);
   assert.equal(existsSync(join(fx.dir, 'memory')), false);
+});
+
+
+const pendingLesson = (suffix, rule) => ({ id: `lesson-repeated_finding-${suffix}`, category: 'repeated_finding',
+  pattern: `signature:${suffix}`, rule, evidence_cards: ['card'], occurrences: 2, risk_level: 'medium',
+  requires_owner_approval: true });
+
+test('a missing session archive is explicit morning evidence, not a blocker for Board and lesson consolidation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-dream-missing-archive-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const archive = join(dir, 'session-archive.db');
+  const lesson = pendingLesson('aa00bb11', 'Write files atomically before every handoff.');
+  const pendingPath = join(dir, 'lessons-pending.jsonl');
+  writeFileSync(pendingPath, JSON.stringify({ schema: 1, lesson }) + '\n');
+  const boardTasks = [{ message: { id: 'hold-1', task: { state: 'blocked',
+    blocked: { reason: 'Missing receipt in handoff.', at: end } }, updatedAt: end } }];
+  const corpus = corpusFile(dir, [
+    { id: 'receipt', query: 'missing receipt handoff', expect: ['missing receipt in handoff'], hard_stop: false },
+  ]);
+  const report = await dream({ archive, boardTasks, stateDir: dir, now: end, pendingLessonsPath: pendingPath, corpusPath: corpus });
+  assert.equal(report.archiveStatus, 'missing');
+  assert.deepEqual(report.collected.map(row => row.kind).sort(), ['hold', 'lesson']);
+  assert.equal(report.rolledBack, false);
+  assert.equal(report.memorySize, 2);
+  for (const pins of [[], [' '], [null]]) {
+    await assert.rejects(dream({ archive, ownerSessions: pins, boardTasks, stateDir: dir, now: end, corpusPath: corpus }),
+      /Invalid owner session pins/);
+  }
+});
+
+test('a corrupt non-SQLite session archive still fails closed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-dream-corrupt-archive-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const archive = join(dir, 'session-archive.db');
+  writeFileSync(archive, 'this is not a sqlite database');
+  await assert.rejects(dream({ archive, boardTasks: [], stateDir: dir, now: end,
+    corpusPath: corpusFile(dir, [{ id: 'x', query: 'x', expect: ['x'] }]) }), /database|sqlite/i);
+});
+
+
+test('live Board input sweeps repeatable channels and deduplicates task ids', async () => {
+  const calls = [];
+  const row = (id, channel) => ({ message: { id, channel, text: `${channel} decision`, task: { task_id: id, state: 'done' } } });
+  const fetchImpl = async url => {
+    const channel = new URL(url).searchParams.get('channel');
+    calls.push(channel);
+    const rows = channel === 'decisions' ? [row('shared', channel), row('decision-only', channel)] : [row('shared', channel), row('friction-only', channel)];
+    return { ok: true, status: 200, json: async () => ({ tasks: rows }) };
+  };
+  const page = await loadLiveBoardTasks('http://127.0.0.1:44100', { channel: ['friction', 'decisions'], fetchImpl });
+  assert.deepEqual(calls, ['friction', 'decisions']);
+  assert.deepEqual(page.tasks.map(task => task.task_id), ['shared', 'friction-only', 'decision-only']);
+  await assert.rejects(loadLiveBoardTasks('http://127.0.0.1:44100', { channel: ['friction', ' '], fetchImpl }), /Invalid Board channels/);
+});
+
+test('Board decision labels, decision channels and resolved owner answers are consolidated as decision evidence', async t => {
+  const { dir, archive } = minimalArchive(t);
+  const boardTasks = [
+    { message: { id: 'd1', channel: 'darkfactory', text: 'Always write handoff receipts atomically.',
+      labels: { owner_decision: 'true' }, task: { state: 'done', updatedAt: end }, updatedAt: end } },
+    { task_id: 'd2', state: 'done', channel: 'darkfactory/decisions', title: 'Always route execution through the controller.', updatedAt: end },
+    { task_id: 'd3', state: 'done', title: 'export format', updatedAt: end,
+      question: { ownerAnswer: { decision: 'resolve', answer: 'Use CSV for the export.', verified_at: end } } },
+  ];
+  const corpus = corpusFile(dir, [
+    { id: 'csv', query: 'csv export decision', expect: ['use csv for the export'], hard_stop: false },
+  ]);
+  const report = await dream({ archive, boardTasks, stateDir: dir, now: end, corpusPath: corpus });
+  const decisions = report.collected.filter(row => row.kind === 'decision');
+  assert.deepEqual(new Set(decisions.map(row => row.quote)), new Set([
+    'Always write handoff receipts atomically.',
+    'Always route execution through the controller.',
+    'Use CSV for the export.',
+  ]));
+  assert.equal(report.learned.filter(row => row.kind === 'decision').length, 3);
+  assert.equal(report.rolledBack, false);
+});
+
+test('active unified-ledger decisions inside the window are dream evidence', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-dream-ledger-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, 'unified-ledger.db');
+  const ledger = openUnifiedLedger(ledgerPath);
+  const decision = 'Always inspect the exact receipt before accepting a handoff.';
+  try {
+    const proposal = ledger.proposeDecision({ scope: 'global', topic: 'receipts', decision,
+      rationale: 'owner correction', applicability: 'handoffs', proposedBy: 'cto' });
+    ledger.approveProposal(proposal.proposal_id, { approvedBy: 'owner' });
+  } finally { ledger.close(); }
+  const now = new Date().toISOString();
+  const corpus = corpusFile(dir, [
+    { id: 'ledger-receipt', query: 'receipt handoff owner decision', expect: ['inspect the exact receipt'], hard_stop: false },
+  ]);
+  const report = await dream({ archive: join(dir, 'absent-archive.db'), boardTasks: [], stateDir: dir, now,
+    ledgerPath, corpusPath: corpus });
+  assert.equal(report.archiveStatus, 'missing');
+  const rows = report.collected.filter(row => row.kind === 'decision');
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].quote.includes(decision));
+  assert.equal(report.learned.length, 1);
+  assert.equal(report.rolledBack, false);
+});
+
+test('repeatable pending lesson files and repo-scoped pending directories merge deterministically', async t => {
+  const { dir, archive } = minimalArchive(t);
+  const pendingDir = join(dir, 'repo-lessons');
+  mkdirSync(pendingDir, { recursive: true });
+  const lessons = [
+    pendingLesson('aa00bb12', 'Check empty input before every handoff.'),
+    pendingLesson('aa00bb13', 'Check null input before every handoff.'),
+    pendingLesson('aa00bb14', 'Check repeated invocation before every handoff.'),
+  ];
+  const encode = lesson => JSON.stringify({ schema: 1, lesson }) + '\n';
+  const explicit = join(dir, 'explicit.pending.jsonl');
+  writeFileSync(explicit, encode(lessons[0]));
+  writeFileSync(join(pendingDir, `lessons.jsonl.${'b'.repeat(64)}.pending.jsonl`), encode(lessons[1]));
+  writeFileSync(join(pendingDir, `lessons.jsonl.${'a'.repeat(64)}.pending.jsonl`), encode(lessons[2]));
+  writeFileSync(join(pendingDir, 'not-pending.jsonl'), encode(pendingLesson('aa00bb15', 'Never collect this file.')));
+  const corpus = corpusFile(dir, [
+    { id: 'edge', query: 'empty input handoff', expect: ['check empty input'], hard_stop: false },
+  ]);
+  const report = await dream({ archive, boardTasks: [], stateDir: dir, now: end,
+    pendingLessonsPath: [explicit], pendingLessonsDir: [pendingDir], corpusPath: corpus });
+  assert.deepEqual(report.collected.map(row => row.quote), lessons.map(row => row.rule));
+  assert.equal(report.learned.length, 3);
+  assert.ok(!JSON.stringify(report).includes('Never collect this file'));
+});
+
+test('the systemd template uses dynamic owner discovery and explicitly supports live or snapshot Board input', () => {
+  const template = readFileSync(new URL('./local/df-dream.service.in', import.meta.url), 'utf8');
+  const execStart = template.split('\n').find(line => line.startsWith('ExecStart='));
+  assert.ok(!execStart.includes('--owner-session'));
+  assert.ok(execStart.includes('@BOARD_ARGS@'));
+  assert.ok(template.includes('--board-url'));
+  assert.ok(template.includes('--board-tasks'));
+  assert.match(template, /dynamic owner-session discovery/i);
 });
 
 test('the v1 diagnostic exam still pins the policy baseline for weekly audit', () => {

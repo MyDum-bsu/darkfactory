@@ -1,6 +1,10 @@
-# Render @NODE@, @REPO@, @ARCHIVE@, @OWNER_SESSION@, @BOARD_TASKS@ and @EXTRA_ARGS@ before use.
-# @OWNER_SESSION@ is one pinned human session ID; repeat --owner-session manually if several are required.
-# @EXTRA_ARGS@ is normally empty; use only reviewed extra CLI arguments.
+# Render @NODE@, @REPO@, @ARCHIVE@, @BOARD_ARGS@ and @EXTRA_ARGS@ before use.
+# Owner sessions use live dynamic owner-session discovery from session-archive.db.
+# @EXTRA_ARGS@ is normally empty and is reserved for reviewed explicit overrides.
+# Render @BOARD_ARGS@ as either:
+#   --board-tasks "/absolute/path/board-snapshot.json"
+# or as a live Board feed:
+#   --board-url "http://127.0.0.1:44100" --channel "darkfactory"
 [Unit]
 Description=Build the private Darkfactory morning dream report
 
@@ -14,7 +18,7 @@ NoNewPrivileges=true
 Nice=15
 IOSchedulingClass=idle
 ExecStartPre=/usr/bin/truncate -s 0 %S/darkfactory-dream/morning.pending
-ExecStart=@NODE@ @REPO@/ops/df-dream.mjs --archive "@ARCHIVE@" --state-dir %S/darkfactory-dream --owner-session "@OWNER_SESSION@" --board-tasks "@BOARD_TASKS@" @EXTRA_ARGS@
+ExecStart=@NODE@ @REPO@/ops/df-dream.mjs --archive "@ARCHIVE@" --state-dir %S/darkfactory-dream @BOARD_ARGS@ @EXTRA_ARGS@
 ExecStartPost=/usr/bin/mv -fT %S/darkfactory-dream/morning.pending %S/darkfactory-dream/morning.json
 StandardOutput=append:%S/darkfactory-dream/morning.pending
 StandardError=journal

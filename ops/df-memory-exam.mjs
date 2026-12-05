@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 // df-memory-exam — deterministic rollback gate for memory consolidation.
-// Runs a versioned corpus (ops/memory-exam-cases.json) through the real
-// df-recall engine before and after a consolidation write plan, and rolls
-// the writes back when the after state fails the rollback contract:
-//   - after.recallAt3 < before.recallAt3, or
-//   - any hard_stop case still fails. A degraded baseline may be healed, but
-//     even an explicit baseline override cannot waive the publication gate.
+// Runs a versioned corpus (ops/memory-exam-cases.json), optionally merged with
+// recorded past failure cases, through the real df-recall engine before and
+// after a consolidation write plan. Writes roll back when recallAt3,
+// precisionAt3 or MRR regresses, a new forbid violation appears, or any
+// hard_stop case still fails. A degraded baseline may be healed, but even an
+// explicit baseline override cannot waive the publication gate.
 // The gate is strictly local and offline: recall itself is read-only and
 // fail-open per layer, so measurements never throw for absent layers.
 import { DatabaseSync } from 'node:sqlite';
 import { isUtf8 } from 'node:buffer';
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
@@ -41,20 +42,94 @@ export function loadExamCorpus(path = DEFAULT_CORPUS_PATH) {
   if (!Array.isArray(doc.cases) || doc.cases.length < 1 || doc.cases.length > MAX_CASES) invalid('cases must be a non-empty bounded array');
   const seen = new Set();
   const cases = doc.cases.map((row, index) => {
-    if (row === null || typeof row !== 'object' || Array.isArray(row)) invalid(`case ${index} is not an object`);
-    if (!text(row.id) || seen.has(row.id)) invalid(`case ${index} id missing or duplicated`);
-    seen.add(row.id);
-    if (!text(row.query)) invalid(`case ${row.id} query missing`);
-    if (!Array.isArray(row.expect) || !row.expect.length || row.expect.length > 10 || !row.expect.every(text)) {
-      invalid(`case ${row.id} expect must be 1-10 non-empty strings`);
-    }
-    if (row.hard_stop !== undefined && typeof row.hard_stop !== 'boolean') invalid(`case ${row.id} hard_stop must be boolean`);
-    return { id: row.id, query: row.query, expect: [...row.expect], hardStop: row.hard_stop === true };
+    const examCase = validateExamCase(row, index);
+    if (seen.has(examCase.id)) invalid(`case ${index} id missing or duplicated`);
+    seen.add(examCase.id);
+    return examCase;
   });
   return { schema: doc.schema, version: doc.version, cases };
 }
 
+function validateExamCase(row, index) {
+  if (row === null || typeof row !== 'object' || Array.isArray(row)) invalid(`case ${index} is not an object`);
+  if (!text(row.id)) invalid(`case ${index} id missing or duplicated`);
+  if (!text(row.query)) invalid(`case ${row.id} query missing`);
+  if (!Array.isArray(row.expect) || !row.expect.length || row.expect.length > 10 || !row.expect.every(text)) {
+    invalid(`case ${row.id} expect must be 1-10 non-empty strings`);
+  }
+  const hardStopValue = row.hard_stop ?? row.hardStop;
+  if (hardStopValue !== undefined && typeof hardStopValue !== 'boolean') invalid(`case ${row.id} hard_stop must be boolean`);
+  if (row.forbid !== undefined &&
+      (!Array.isArray(row.forbid) || !row.forbid.length || row.forbid.length > 10 || !row.forbid.every(text))) {
+    invalid(`case ${row.id} forbid must be 1-10 non-empty strings`);
+  }
+  return { id: row.id, query: row.query, expect: [...row.expect], hardStop: hardStopValue === true,
+    ...(row.forbid === undefined ? {} : { forbid: [...row.forbid] }) };
+}
+
+// Recorded regression cases are data, not executable fixtures. JSON input may
+// be an array, {cases:[...]} or {failures:[...]}; JSONL is one case object per
+// line. Wrapper objects with a `case` property are accepted because that is
+// how failure recorders commonly preserve context around the reusable case.
+export function loadExamFailures(path) {
+  let raw;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    throw invalid(`unreadable failures ${path}: ${error.message}`);
+  }
+  let rows;
+  try {
+    const doc = JSON.parse(raw);
+    rows = Array.isArray(doc) ? doc
+      : Array.isArray(doc?.cases) ? doc.cases
+        : Array.isArray(doc?.failures) ? doc.failures
+          : doc !== null && typeof doc === 'object' ? [doc] : null;
+    if (rows === null) invalid(`failures ${path} must be a case array`);
+  } catch (error) {
+    if (error.message.startsWith('memory_exam_corpus_invalid')) throw error;
+    rows = raw.split(/\r?\n/).filter(line => line.trim()).map((line, index) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        throw invalid(`failures ${path} line ${index + 1} is not JSON`);
+      }
+    });
+  }
+  const seen = new Set();
+  const cases = rows.map((entry, index) => {
+    const embedded = entry?.case ?? entry?.examCase;
+    const row = embedded !== null && typeof embedded === 'object' && !Array.isArray(embedded) ? embedded : entry;
+    const examCase = validateExamCase(row, index);
+    if (seen.has(examCase.id)) invalid(`failure case ${examCase.id} id duplicated`);
+    seen.add(examCase.id);
+    return examCase;
+  }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return cases;
+}
+
+export function mergeExamCases(corpus, failures = []) {
+  if (!corpus?.cases?.length) invalid('corpus required');
+  const seen = new Set(corpus.cases.map(row => row.id));
+  for (const row of failures) {
+    if (seen.has(row.id)) invalid(`failure case ${row.id} duplicates a corpus case`);
+    seen.add(row.id);
+  }
+  if (corpus.cases.length + failures.length > MAX_CASES) invalid('merged cases exceed the bounded corpus size');
+  return { ...corpus, cases: [...corpus.cases, ...failures] };
+}
+
+export function loadMergedExamCorpus(corpusPath = DEFAULT_CORPUS_PATH, failuresPath) {
+  const corpus = loadExamCorpus(corpusPath);
+  return failuresPath === undefined ? corpus : mergeExamCases(corpus, loadExamFailures(failuresPath));
+}
+
 const normalize = s => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+function hitContains(hit, needles) {
+  const haystack = normalize(hit.text);
+  return needles.some(needle => haystack.includes(needle));
+}
 
 // A case passes when any expect string appears (whitespace-insensitive,
 // case-insensitive) in a top-3 hit text. anyOf semantics: alternative
@@ -62,30 +137,68 @@ const normalize = s => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
 function firstPassRank(hits, expect) {
   const needles = expect.map(normalize);
   for (const hit of hits) {
-    const haystack = normalize(hit.text);
-    if (needles.some(needle => haystack.includes(needle))) return hit.rank;
+    if (hitContains(hit, needles)) return hit.rank;
   }
   return null;
 }
 
 // Measure the corpus through the real df-recall fusion pipeline. Sequential
-// and deterministic: same memory bytes in, same measurement out.
-export async function measureRecall({ corpus, paths = {}, env = process.env } = {}) {
+// and deterministic: same memory bytes in, same measurement out. precisionAt3
+// uses the fixed denominator 3 (an absent hit is not relevant); MRR uses the
+// first hit carrying any accepted phrasing.
+export async function measureRecall({ corpus, paths = {}, env = process.env, failuresPath } = {}) {
   if (!corpus?.cases?.length) throw new Error('memory_exam_measure_invalid: corpus required');
+  if (failuresPath !== undefined) corpus = mergeExamCases(corpus, loadExamFailures(failuresPath));
   const cases = [];
   for (const examCase of corpus.cases) {
     const hits = await recall({ query: examCase.query, top: RECALL_TOP, paths, env });
+    const expected = examCase.expect.map(normalize);
+    const forbidden = (examCase.forbid ?? []).map(normalize);
     const rank = firstPassRank(hits, examCase.expect);
-    cases.push({ id: examCase.id, hardStop: examCase.hardStop, passed: rank !== null, rank });
+    const relevantHits = hits.filter(hit => hitContains(hit, expected)).length;
+    const violated = [];
+    for (const hit of hits) {
+      for (const [index, needle] of forbidden.entries()) {
+        if (hitContains(hit, [needle]) && !violated.includes(examCase.forbid[index])) violated.push(examCase.forbid[index]);
+      }
+    }
+    const precisionAt3 = relevantHits / RECALL_TOP;
+    const reciprocalRank = rank === null ? 0 : 1 / rank;
+    cases.push({ id: examCase.id, hardStop: examCase.hardStop, passed: rank !== null, rank,
+      precisionAt3, reciprocalRank, forbidViolations: violated });
   }
   const passed = cases.filter(row => row.passed).length;
+  const mean = key => cases.reduce((sum, row) => sum + row[key], 0) / cases.length;
   return {
     total: cases.length,
     passed,
     recallAt3: cases.length ? passed / cases.length : 0,
+    precisionAt3: mean('precisionAt3'),
+    mrr: mean('reciprocalRank'),
     cases,
+    forbidViolations: cases.filter(row => row.forbidViolations.length).map(row => row.id),
     hardStopFailures: cases.filter(row => row.hardStop && !row.passed).map(row => row.id),
   };
+}
+
+function compareMeasurements(before, after) {
+  const regression = after.recallAt3 < before.recallAt3;
+  const precisionRegression = after.precisionAt3 < before.precisionAt3;
+  const mrrRegression = after.mrr < before.mrr;
+  const violationKeys = report => new Set(report.cases.flatMap(row =>
+    row.forbidViolations.map(forbidden => `${row.id}\u0000${forbidden}`)));
+  const beforeViolations = violationKeys(before);
+  const newViolationCases = new Set();
+  for (const row of after.cases) {
+    for (const forbidden of row.forbidViolations) {
+      if (!beforeViolations.has(`${row.id}\u0000${forbidden}`)) newViolationCases.add(row.id);
+    }
+  }
+  const newForbidViolations = after.forbidViolations.filter(id => newViolationCases.has(id));
+  const hardStopFailures = after.hardStopFailures;
+  const hardStopRegressions = hardStopFailures.filter(id => !before.hardStopFailures.includes(id));
+  return { regression, precisionRegression, mrrRegression, newForbidViolations, hardStopFailures, hardStopRegressions,
+    rolledBack: regression || precisionRegression || mrrRegression || newForbidViolations.length > 0 || hardStopFailures.length > 0 };
 }
 
 function assertWritePlan(stateDir, writes, restoring = false) {
@@ -238,9 +351,9 @@ function restore(memoryRoot, snapshot) {
   }
 }
 
-async function publish(stateDir, memoryRoot, txn, { writes, corpusPath = DEFAULT_CORPUS_PATH, env, allowDegraded }) {
+async function publish(stateDir, memoryRoot, txn, { writes, corpusPath = DEFAULT_CORPUS_PATH, failuresPath, env, allowDegraded }) {
   const plan = assertWritePlan(stateDir, writes);
-  const measure = { corpus: loadExamCorpus(corpusPath), paths: { stateDir }, env };
+  const measure = { corpus: loadMergedExamCorpus(corpusPath, failuresPath), paths: { stateDir }, env };
   const before = await measureRecall(measure);
   const snapshot = plan.map(({ path }) => {
     if (!targetMeta(memoryRoot, path)) return { path, content: null };
@@ -259,15 +372,15 @@ async function publish(stateDir, memoryRoot, txn, { writes, corpusPath = DEFAULT
     syncDirectory(memoryRoot);
     throw error;
   }
-  const regression = after.recallAt3 < before.recallAt3;
-  const hardStopFailures = after.hardStopFailures;
-  const hardStopRegressions = hardStopFailures.filter(id => !before.hardStopFailures.includes(id));
-  const rolledBack = regression || hardStopFailures.length > 0;
+  const outcome = compareMeasurements(before, after);
+  const { rolledBack } = outcome;
   if (rolledBack) restore(memoryRoot, snapshot);
   unlinkSync(txn);
   syncDirectory(memoryRoot);
   if (rolledBack && before.hardStopFailures.length && allowDegraded !== true) throw new Error('memory_exam_baseline_degraded');
-  return { rolledBack, regression, before, after, hardStopRegressions, hardStopFailures };
+  return { rolledBack, regression: outcome.regression, precisionRegression: outcome.precisionRegression,
+    mrrRegression: outcome.mrrRegression, newForbidViolations: outcome.newForbidViolations,
+    before, after, hardStopRegressions: outcome.hardStopRegressions, hardStopFailures: outcome.hardStopFailures };
 }
 
 // Recover before the caller reads memory to construct a write plan, even if
@@ -292,19 +405,224 @@ export function applyWithExamGate({ stateDir, ...options } = {}) {
   return withExamLock(stateDir, publish => publish(options));
 }
 
-const usage = `df-memory-exam --state-dir DIR [--corpus PATH]
-Read-only memory health measurement: runs the versioned corpus through real
-df-recall against DIR and prints the recallAt3 report as JSON. Exit 1 when
-any hard_stop case fails — usable as a memory health gate. Exit 2 on misuse.`;
+const CANON_EXACT = /^(?:AGENTS\.md|owner-taste\.md|docs\/thesaurus\.md)$/;
+const CANON_SKILL = /^(?:\.agents\/)?skills\/(?:[^/]+\/)*SKILL\.md$/;
+const canonInvalid = why => { throw new Error(`memory_exam_canon_edit_invalid: ${why}`); };
+const canonEscape = why => { throw new Error(`memory_exam_canon_path_escape: ${why}`); };
+
+function canonRelPath(value) {
+  if (!text(value) || value.includes('\0') || value.includes('\\') || value.startsWith('/') ||
+      value.split('/').some(part => ['', '.', '..'].includes(part)) ||
+      !(CANON_EXACT.test(value) || CANON_SKILL.test(value))) canonInvalid('target is not a canonical file');
+  return value;
+}
+
+function normalizeCanonEdits(edits) {
+  let rows;
+  if (Array.isArray(edits)) rows = edits;
+  else if (edits !== null && typeof edits === 'object' && Array.isArray(edits.edits)) rows = edits.edits;
+  else if (edits !== null && typeof edits === 'object' && (Object.hasOwn(edits, 'path') || Object.hasOwn(edits, 'target'))) rows = [edits];
+  else if (edits !== null && typeof edits === 'object') {
+    rows = Object.entries(edits).map(([path, value]) => value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? { path, ...value } : { path, content: value });
+  } else canonInvalid('edits must be an array or path-content object');
+  const seen = new Set();
+  const normalized = rows.map((row, index) => {
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) canonInvalid(`edit ${index} is not an object`);
+    const path = canonRelPath(row.path ?? row.target);
+    const content = row.content ?? row.after;
+    if (typeof content !== 'string') canonInvalid(`edit ${path} content must be a string`);
+    if (Object.hasOwn(row, 'before') && row.before !== null && typeof row.before !== 'string') {
+      canonInvalid(`edit ${path} before must be a string or null`);
+    }
+    if (seen.has(path)) canonInvalid(`edit ${path} duplicated`);
+    seen.add(path);
+    return { path, content, ...(Object.hasOwn(row, 'before') ? { before: row.before } : {}) };
+  });
+  if (!normalized.length) canonInvalid('at least one edit is required');
+  return normalized.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+function canonRootPath(canonRoot) {
+  if (!text(canonRoot)) canonInvalid('canonRoot required');
+  const root = resolve(canonRoot);
+  let real;
+  try {
+    real = realpathSync(root);
+  } catch {
+    canonInvalid('canonRoot is not a directory');
+  }
+  if (real !== root || !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) canonInvalid('canonRoot must be a real directory');
+  return root;
+}
+
+function assertCanonTarget(root, rel) {
+  const target = resolve(root, rel);
+  if (target === root || !target.startsWith(root + sep)) canonInvalid('target escapes canonRoot');
+  let current = root;
+  const parts = rel.split('/');
+  for (const part of parts.slice(0, -1)) {
+    current = join(current, part);
+    const meta = lstatSync(current, { throwIfNoEntry: false });
+    if (!meta) break;
+    if (meta.isSymbolicLink() || !meta.isDirectory()) canonEscape(`${rel} has a non-real parent directory`);
+  }
+  const meta = lstatSync(target, { throwIfNoEntry: false });
+  if (meta && (meta.isSymbolicLink() || !meta.isFile())) canonEscape(`${rel} is not a regular file`);
+  return target;
+}
+
+function readCanonFile(root, rel) {
+  const target = assertCanonTarget(root, rel);
+  if (!lstatSync(target, { throwIfNoEntry: false })) return null;
+  const bytes = readFileSync(target);
+  if (!isUtf8(bytes)) canonInvalid(`${rel} is not UTF-8`);
+  return bytes.toString('utf8');
+}
+
+function listCanonFiles(root) {
+  const files = [];
+  for (const rel of ['AGENTS.md', 'owner-taste.md', 'docs/thesaurus.md']) {
+    if (lstatSync(join(root, rel), { throwIfNoEntry: false })) {
+      assertCanonTarget(root, rel);
+      files.push(rel);
+    }
+  }
+  const visit = relDir => {
+    const dir = join(root, relDir);
+    const meta = lstatSync(dir, { throwIfNoEntry: false });
+    if (!meta) return;
+    if (meta.isSymbolicLink() || !meta.isDirectory()) canonEscape(`${relDir} is not a real directory`);
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      const rel = `${relDir}/${entry.name}`;
+      if (entry.isSymbolicLink()) canonEscape(`${rel} is a symlink`);
+      if (entry.isDirectory()) visit(rel);
+      else if (entry.isFile() && entry.name === 'SKILL.md') {
+        assertCanonTarget(root, rel);
+        files.push(rel);
+      }
+    }
+  };
+  visit('skills');
+  visit('.agents/skills');
+  return [...new Set(files)].sort();
+}
+
+const mirrorName = rel => `c-${createHash('sha256').update(rel).digest('hex').slice(0, 16)}.md`;
+
+function writeMirrorFile(dir, rel, content) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, mirrorName(rel)), content, { mode: 0o600 });
+}
+
+function stageCanon(root, edits) {
+  const stageRoot = mkdtempSync(join(tmpdir(), 'df-canon-exam-'));
+  try {
+    const beforeDir = join(stageRoot, 'before');
+    const afterDir = join(stageRoot, 'after');
+    const originals = new Map();
+    const rels = [...new Set([...listCanonFiles(root), ...edits.map(edit => edit.path)])].sort();
+    for (const rel of rels) {
+      const original = readCanonFile(root, rel);
+      originals.set(rel, original);
+      if (original !== null) writeMirrorFile(beforeDir, rel, original);
+      const edit = edits.find(row => row.path === rel);
+      if (edit && Object.hasOwn(edit, 'before') && edit.before !== original) {
+        canonInvalid(`${rel} before bytes do not match the current canonical file`);
+      }
+      const after = edit?.content ?? original;
+      if (after !== null) writeMirrorFile(afterDir, rel, after);
+    }
+    return { stageRoot, beforeDir, afterDir, originals };
+  } catch (error) {
+    rmSync(stageRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function restoreCanon(root, snapshot) {
+  for (const { path, content } of snapshot.toReversed()) {
+    assertCanonTarget(root, path);
+    if (content !== null) writeAtomic(join(root, path), content);
+    else if (lstatSync(join(root, path), { throwIfNoEntry: false })) {
+      unlinkSync(join(root, path));
+      syncDirectory(dirname(join(root, path)));
+    }
+  }
+}
+
+function promoteCanon(root, edits, originals) {
+  const snapshot = edits.map(({ path }) => ({ path, content: originals.get(path) ?? null }));
+  try {
+    for (const { path, content } of edits) {
+      assertCanonTarget(root, path);
+      writeAtomic(join(root, path), content);
+    }
+  } catch (error) {
+    restoreCanon(root, snapshot);
+    throw error;
+  }
+}
+
+// Offline canonical-memory edit gate. Edits are first overlaid onto a private
+// byte-exact mirror of the canonical corpus, then measured through the real
+// df-recall pipeline before and after. Canon itself is touched only after a
+// non-regressing after measurement; each promoted file write is atomic, and a
+// promotion I/O failure restores the original bytes of every target.
+export async function gateCanonEdit({ canonRoot, edits, corpusPath = DEFAULT_CORPUS_PATH, failuresPath, env = process.env } = {}) {
+  const root = canonRootPath(canonRoot);
+  const plan = normalizeCanonEdits(edits);
+  const corpus = loadMergedExamCorpus(corpusPath, failuresPath);
+  const staged = stageCanon(root, plan);
+  try {
+    const measure = dir => measureRecall({ corpus, paths: { stateDir: staged.stageRoot, topicsDir: dir }, env });
+    const before = await measure(staged.beforeDir);
+    const after = await measure(staged.afterDir);
+    const outcome = compareMeasurements(before, after);
+    if (!outcome.rolledBack) promoteCanon(root, plan, staged.originals);
+    return { schema: 'df-memory-exam-canon-gate.v1', rolledBack: outcome.rolledBack,
+      regression: outcome.regression, precisionRegression: outcome.precisionRegression,
+      mrrRegression: outcome.mrrRegression, newForbidViolations: outcome.newForbidViolations,
+      hardStopRegressions: outcome.hardStopRegressions, hardStopFailures: outcome.hardStopFailures,
+      before, after, edits: plan.map(row => row.path), promoted: outcome.rolledBack ? [] : plan.map(row => row.path) };
+  } finally {
+    rmSync(staged.stageRoot, { recursive: true, force: true });
+  }
+}
+
+function readEditsInput(value) {
+  if (!text(value)) canonInvalid('--edits requires a JSON value or path');
+  const source = value.trim().startsWith('[') || value.trim().startsWith('{') ? value : readFileSync(value, 'utf8');
+  try {
+    return JSON.parse(source);
+  } catch (error) {
+    canonInvalid(`--edits is not valid JSON: ${error.message}`);
+  }
+}
+
+const usage = `df-memory-exam --state-dir DIR [--corpus PATH] [--failures PATH]
+df-memory-exam --gate-canon --canon-root DIR --edits JSON [--corpus PATH] [--failures PATH]
+Read-only memory health measurement: runs the versioned corpus (plus recorded
+past failure cases) through real df-recall against DIR and prints the recall,
+precision, MRR, forbid and hard-stop report as JSON. Exit 1 when any hard_stop
+case fails. Canon gating measures a byte-exact offline mirror, rolls back on
+regression, and promotes only clean canonical edits. Exit 2 on misuse.`;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const str = { type: 'string' };
-    const { values: v } = parseArgs({ options: { 'state-dir': str, corpus: str, help: { type: 'boolean' } } });
+    const { values: v } = parseArgs({ options: { 'state-dir': str, corpus: str, failures: str,
+      'gate-canon': { type: 'boolean' }, 'canon-root': str, edits: str, help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
-    else {
-      if (!v['state-dir']) throw new Error(usage);
-      const corpus = loadExamCorpus(v.corpus ?? DEFAULT_CORPUS_PATH);
+    else if (v['gate-canon']) {
+      if (v['state-dir'] || !v['canon-root'] || !v.edits) throw new Error(usage);
+      const report = await gateCanonEdit({ canonRoot: v['canon-root'], edits: readEditsInput(v.edits),
+        corpusPath: v.corpus ?? DEFAULT_CORPUS_PATH, failuresPath: v.failures });
+      console.log(JSON.stringify(report));
+      if (report.rolledBack) process.exitCode = 1;
+    } else {
+      if (!v['state-dir'] || v['canon-root'] || v.edits) throw new Error(usage);
+      const corpus = loadMergedExamCorpus(v.corpus ?? DEFAULT_CORPUS_PATH, v.failures);
       const report = await measureRecall({ corpus, paths: { stateDir: v['state-dir'] } });
       console.log(JSON.stringify({ ...report, hardStopFailures: report.hardStopFailures }));
       if (report.hardStopFailures.length) process.exitCode = 1;

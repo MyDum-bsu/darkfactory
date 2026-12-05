@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applyWithExamGate, withExamLock, loadExamCorpus, measureRecall, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
+import { applyWithExamGate, withExamLock, loadExamCorpus, measureRecall, gateCanonEdit, DEFAULT_CORPUS_PATH } from './df-memory-exam.mjs';
 
 const CLI = new URL('./df-memory-exam.mjs', import.meta.url).pathname;
 
@@ -302,4 +302,165 @@ test('CLI measures memory health read-only: exit 1 on hard stop failure, 2 on mi
   const empty = stateDirOf(t);
   run('--state-dir', empty, '--corpus', corpusPath);
   assert.equal(statSync(join(empty, 'memory'), { throwIfNoEntry: false }), undefined);
+});
+
+test('corpus forbid arrays are validated as bounded non-empty strings', t => {
+  const valid = corpusFixture(t, [{ id: 'x', query: 'q', expect: ['e'], forbid: ['never this'] }]);
+  assert.deepEqual(loadExamCorpus(valid).cases[0].forbid, ['never this']);
+  const dir = mkdtempSync(join(tmpdir(), 'df-exam-bad-forbid-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const write = forbid => {
+    const path = join(dir, 'corpus.json');
+    writeFileSync(path, JSON.stringify({ schema: 'df-memory-exam.v1', version: 1,
+      cases: [{ id: 'x', query: 'q', expect: ['e'], forbid }] }));
+    return path;
+  };
+  for (const forbid of [[], [''], ['ok', 3], Array.from({ length: 11 }, (_, i) => `bad-${i}`), 'bad']) {
+    assert.throws(() => loadExamCorpus(write(forbid)), /memory_exam_corpus_invalid/);
+  }
+});
+
+test('measureRecall reports precisionAt3, MRR and top-3 forbid violations', async t => {
+  const stateDir = stateDirOf(t);
+  seed(stateDir, {
+    '0.md': 'alpha common forbidden-token\n',
+    'a.md': 'alpha common pinned fact\n',
+    'b.md': 'alpha common pinned fact\n',
+  });
+  const corpus = loadExamCorpus(corpusFixture(t, [
+    { id: 'case', query: 'alpha common', expect: ['pinned fact'], forbid: ['forbidden-token'], hard_stop: false },
+  ]));
+  const report = await measureRecall({ corpus, paths: { stateDir } });
+  assert.equal(report.recallAt3, 1);
+  assert.ok(Math.abs(report.precisionAt3 - 2 / 3) < 1e-12);
+  assert.equal(report.mrr, 0.5);
+  assert.deepEqual(report.forbidViolations, ['case']);
+  assert.equal(report.cases[0].rank, 2);
+});
+
+test('precisionAt3, MRR and new forbid regressions each roll back byte-exact', async t => {
+  const queryCase = { id: 'soft', query: 'soft olive rule', expect: ['rule of pairing'], hard_stop: false };
+  {
+    const stateDir = stateDirOf(t);
+    const originalA = 'soft olive rule notes: the rule of pairing endures\n';
+    const originalB = 'soft olive rule notes: the rule of pairing endures\n';
+    const topics = seed(stateDir, { 'a.md': originalA, 'b.md': originalB });
+    const corpusPath = corpusFixture(t, [queryCase]);
+    const gate = await applyWithExamGate({ stateDir,
+      writes: [{ path: join(topics, 'b.md'), content: 'soft olive rule notes without the pinned wording\n' }], corpusPath });
+    assert.equal(gate.precisionRegression, true);
+    assert.equal(gate.rolledBack, true);
+    assert.equal(readFileSync(join(topics, 'b.md'), 'utf8'), originalB);
+  }
+  {
+    const stateDir = stateDirOf(t);
+    const original = 'soft olive rule notes: the rule of pairing endures\n';
+    const topics = seed(stateDir, { 'z.md': original });
+    const corpusPath = corpusFixture(t, [queryCase]);
+    const gate = await applyWithExamGate({ stateDir,
+      writes: [{ path: join(topics, '0.md'), content: 'soft olive rule notes about storage\n' }], corpusPath });
+    assert.equal(gate.mrrRegression, true);
+    assert.equal(gate.regression, false);
+    assert.equal(gate.rolledBack, true);
+    assert.equal(statSync(join(topics, '0.md'), { throwIfNoEntry: false }), undefined);
+  }
+  {
+    const stateDir = stateDirOf(t);
+    const original = 'soft olive rule notes: the rule of pairing endures\n';
+    const topics = seed(stateDir, { 'z.md': original });
+    const corpusPath = corpusFixture(t, [{ ...queryCase, forbid: ['forbidden-token'] }]);
+    const gate = await applyWithExamGate({ stateDir,
+      writes: [{ path: join(topics, '0.md'), content: 'soft olive rule forbidden-token: the rule of pairing endures\n' }], corpusPath });
+    assert.deepEqual(gate.newForbidViolations, ['soft']);
+    assert.equal(gate.rolledBack, true);
+    assert.equal(statSync(join(topics, '0.md'), { throwIfNoEntry: false }), undefined);
+  }
+});
+
+test('recorded past failures merge deterministically with the corpus and reject duplicate ids', async t => {
+  const stateDir = stateDirOf(t);
+  seed(stateDir, {
+    'a.md': 'sacred zebra rule holds\n',
+    'b.md': 'soft olive notes: the rule of pairing stands\n',
+  });
+  const corpusPath = corpusFixture(t, pair);
+  const failuresPath = join(stateDir, 'failures.jsonl');
+  writeFileSync(failuresPath, [
+    JSON.stringify({ id: 'past-olive', query: 'soft olive rule', expect: ['rule of pairing'], hard_stop: true }),
+    JSON.stringify({ id: 'past-zebra', query: 'sacred zebra rule', expect: ['sacred zebra'], forbid: ['forbidden-token'] }),
+  ].join('\n') + '\n');
+  const report = await measureRecall({ corpus: loadExamCorpus(corpusPath), paths: { stateDir }, failuresPath });
+  assert.equal(report.total, 4);
+  assert.deepEqual(report.cases.map(row => row.id), ['sacred', 'soft', 'past-olive', 'past-zebra']);
+  assert.equal(report.recallAt3, 1);
+  assert.deepEqual(report.hardStopFailures, []);
+  const duplicatePath = join(stateDir, 'duplicate.json');
+  writeFileSync(duplicatePath, JSON.stringify({ failures: [{ id: 'sacred', query: 'q', expect: ['e'] }] }));
+  await assert.rejects(measureRecall({ corpus: loadExamCorpus(corpusPath), paths: { stateDir }, failuresPath: duplicatePath }),
+    /memory_exam_corpus_invalid/);
+});
+
+function canonFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'df-canon-gate-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'docs'), { recursive: true });
+  mkdirSync(join(root, 'skills', 'alpha'), { recursive: true });
+  writeFileSync(join(root, 'AGENTS.md'), 'sacred zebra rule holds\n');
+  writeFileSync(join(root, 'docs', 'thesaurus.md'), 'neutral canonical vocabulary\n');
+  writeFileSync(join(root, 'skills', 'alpha', 'SKILL.md'), 'neutral skill guidance\n');
+  return root;
+}
+
+test('gateCanonEdit rolls back a canon regression byte-exact and promotes a clean edit', async t => {
+  const root = canonFixture(t);
+  const target = join(root, 'AGENTS.md');
+  const original = readFileSync(target, 'utf8');
+  const corpusPath = corpusFixture(t, [
+    { id: 'sacred', query: 'sacred zebra rule', expect: ['sacred zebra'], hard_stop: true },
+  ]);
+  const bad = await gateCanonEdit({ canonRoot: root,
+    edits: [{ path: 'AGENTS.md', content: 'neutral replacement\n' }], corpusPath });
+  assert.equal(bad.rolledBack, true);
+  assert.deepEqual(bad.hardStopFailures, ['sacred']);
+  assert.equal(readFileSync(target, 'utf8'), original);
+  const clean = await gateCanonEdit({ canonRoot: root,
+    edits: { 'AGENTS.md': `${original}soft olive rule is secondary\n` }, corpusPath });
+  assert.equal(clean.rolledBack, false);
+  assert.deepEqual(clean.promoted, ['AGENTS.md']);
+  assert.equal(readFileSync(target, 'utf8'), `${original}soft olive rule is secondary\n`);
+});
+
+test('gateCanonEdit is fail-closed on noncanonical paths and symlink containment', async t => {
+  const root = canonFixture(t);
+  const corpusPath = corpusFixture(t, pair);
+  await assert.rejects(gateCanonEdit({ canonRoot: root,
+    edits: [{ path: 'ops/df-memory-exam.mjs', content: 'x' }], corpusPath }), /memory_exam_canon_edit_invalid/);
+  rmSync(join(root, 'skills', 'alpha', 'SKILL.md'));
+  symlinkSync(join(root, 'AGENTS.md'), join(root, 'skills', 'alpha', 'SKILL.md'));
+  await assert.rejects(gateCanonEdit({ canonRoot: root,
+    edits: [{ path: 'skills/alpha/SKILL.md', content: 'x' }], corpusPath }), /memory_exam_canon_path_escape/);
+});
+
+test('gate-canon CLI prints the rollback report and exits 1 without touching canon', t => {
+  const root = canonFixture(t);
+  const target = join(root, 'AGENTS.md');
+  const original = readFileSync(target, 'utf8');
+  const corpusPath = corpusFixture(t, [
+    { id: 'sacred', query: 'sacred zebra rule', expect: ['sacred zebra'], hard_stop: true },
+  ]);
+  const editsPath = join(root, 'edits.json');
+  writeFileSync(editsPath, JSON.stringify([{ path: 'AGENTS.md', content: 'neutral replacement\n' }]));
+  let outcome;
+  try {
+    const stdout = execFileSync(process.execPath, [CLI, '--gate-canon', '--canon-root', root,
+      '--edits', editsPath, '--corpus', corpusPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    outcome = { status: 0, stdout };
+  } catch (error) {
+    outcome = { status: error.status, stdout: error.stdout?.toString() ?? '', stderr: error.stderr?.toString() ?? '' };
+  }
+  assert.equal(outcome.status, 1);
+  const report = JSON.parse(outcome.stdout);
+  assert.equal(report.rolledBack, true);
+  assert.deepEqual(report.hardStopFailures, ['sacred']);
+  assert.equal(readFileSync(target, 'utf8'), original);
 });
