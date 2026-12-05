@@ -908,7 +908,11 @@ function deduplicateTelemetryAttempts(attempts) {
       const prev = latest.get(repo);
       if (!prev || stampOf(row) >= stampOf(prev)) latest.set(repo, row);
     });
-    unique.push(...latest.values());
+    for (const [repo, row] of latest.entries()) {
+      unique.push(repo !== 'unassigned' && repoOf(row) === 'unassigned'
+        ? { ...row, repoId: repo }
+        : row);
+    }
   }
   return [...unique, ...anonymous];
 }

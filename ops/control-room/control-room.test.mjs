@@ -3643,6 +3643,36 @@ test('V16-TEL-02: buildUnifiedScorecard combines Factory 24h/7d and Hilbert 24h/
   assert.equal(crossRepo.factory['24h'].api_equivalent_usd, 1);
   assert.equal(crossRepo.factory['24h'].pocket_usd, 1);
 
+  // When an attempt's latest closed row omits repoId, deduplication preserves the uniquely identified repo.
+  const inheritedRepo = fleet.buildUnifiedScorecard({
+    telemetry: {
+      attempts: [
+        {
+          taskId: '101', attemptId: 'att-A', epoch: 1, repoId: 'alpha', outcome: 'working', open: true,
+          startedAt: new Date(nowMs - 4000).toISOString(),
+        },
+        {
+          taskId: '101', attemptId: 'att-A', epoch: 1, outcome: 'done', open: false,
+          endedAt: new Date(nowMs - 2000).toISOString(),
+          rounds: { total: 1, rework: 0 },
+        },
+        {
+          taskId: '101', attemptId: 'att-B', epoch: 1, repoId: 'beta', outcome: 'working', open: true,
+          startedAt: new Date(nowMs - 3000).toISOString(),
+        },
+        {
+          taskId: '101', attemptId: 'att-B', epoch: 1, outcome: 'done', open: false,
+          endedAt: new Date(nowMs - 1000).toISOString(),
+          rounds: { total: 1, rework: 0 },
+        },
+      ],
+    },
+    hilbertTelemetry: null,
+    now: nowMs,
+  });
+  assert.equal(inheritedRepo.factory['24h'].merged, 2);
+  assert.equal(inheritedRepo.factory['24h'].first_pass_pct, 100);
+
   // Closed 'done' attempt without measured rework counter counts as merged but leaves first_pass_pct null.
   const unmeasuredRework = fleet.buildUnifiedScorecard({
     telemetry: {

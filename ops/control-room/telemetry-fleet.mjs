@@ -793,7 +793,11 @@ function deduplicateAttempts(attempts) {
         latest.set(repo, r);
       }
     });
-    unique.push(...latest.values());
+    for (const [repo, r] of latest.entries()) {
+      unique.push(repo !== 'unassigned' && canonicalProjectForTask(r) === 'unassigned'
+        ? { ...r, repoId: repo }
+        : r);
+    }
   }
   return [...unique, ...anonymous];
 }
