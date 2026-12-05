@@ -1984,3 +1984,55 @@ test('hc lesson injection is capped in count and total chars', async t => {
   assert.ok(lessons.length <= 12);
   assert.ok(lessons.reduce((n, l) => n + l.rule.length, 0) <= 1600);
 });
+
+// ── V16-01 rework: attemptWorkerPrompt propagates fail-closed store errors ──
+
+test('attemptWorkerPrompt fails closed on symlinked, escaping and oversized lessons stores', async t => {
+  const record = { taskId: '42', contract: { repo_id: 'alpha' }, roundsHistory: [] };
+  // Symlinked repo-scoped store: even a valid target is a refusal, not empty lessons.
+  {
+    const { root, render, lessonsPath } = await hcPromptFixture(t, record);
+    const target = join(root, 'real-store.jsonl');
+    await writeFile(target, '', { mode: 0o600 });
+    await symlink(target, lessonsPath);
+    await assert.rejects(render(), /lessons_store_not_a_file/);
+  }
+  // Escaped store: DF_LESSONS_PATH inside the worktree scopes every repo file there.
+  {
+    const { root, tree, render } = await hcPromptFixture(t, record);
+    process.env.DF_LESSONS_PATH = join(tree, 'lessons.jsonl');
+    const scoped = createWorkerLearning({ root, tree, route: {}, state: { load: async () => record } }, 'hc');
+    const renderEscaped = () => attemptWorkerPrompt({ runtime: 'hc', tree, route: {},
+      attempt: { task_id: '42', repo_id: 'alpha', epoch: 1, attempt_id: 'id', specText: 'Fix the bounds check.',
+        spec_digest: createHash('sha256').update('Fix the bounds check.').digest('hex') },
+      currentLessons: scoped.currentLessons, activeProjectMemory: async () => undefined,
+      handoffPath: '/private/submission.json', handoff: { task_id: '42', epoch: 1, attempt_id: 'id',
+        worker_thread_id: 'thread-id', candidate_sha: '<full Git SHA>' }, allowedPaths: ['a.mjs'],
+      operatorBrief: 'Fix the bounds check.', reviewSpec: 'Private reviewer context',
+      projectContext: 'Prefer pure functions.', executor: { provider: 'pi', model: 'openai/gpt-6.2-sol' } });
+    await assert.rejects(renderEscaped(), /lessons_store_in_worktree/);
+    delete process.env.DF_LESSONS_PATH;
+  }
+  // Oversized store above 1 MiB: refusal propagates instead of silent empty injection.
+  {
+    const { lessonsPath, render } = await hcPromptFixture(t, record);
+    await writeFile(lessonsPath, `${'x'.repeat(1024 * 1024)}\n`, { mode: 0o600 });
+    await assert.rejects(render(), /lessons_store_oversized/);
+  }
+});
+
+test('attemptWorkerPrompt ignores a partial trailing JSONL line but loads complete entries', async t => {
+  const record = { taskId: '42', contract: { repo_id: 'alpha' }, roundsHistory: [] };
+  const { lessonsPath, render } = await hcPromptFixture(t, record);
+  const approved = { id: 'lesson-repeated_finding-aaaaaa01', category: 'repeated_finding',
+    pattern: 'signature:blocker-x', rule: 'Check the exact repeated blocker before handoff.',
+    evidence_cards: ['5'], occurrences: 2, risk_level: 'medium',
+    requires_owner_approval: false, approved_by: 'owner', approved_at: '2026-11-26T00:00:00.000Z' };
+  const full = JSON.stringify({ schema: 1, lesson: approved });
+  const partial = JSON.stringify({ schema: 1, lesson: { ...approved, id: 'lesson-repeated_finding-bbbbbb02',
+    rule: 'Check the truncated tail blocker before handoff.' } });
+  await writeFile(lessonsPath, `${full}\n${partial}`, { mode: 0o600 });
+  const prompt = await render();
+  assert.ok(prompt.includes('Check the exact repeated blocker before handoff.'));
+  assert.ok(!prompt.includes('truncated tail blocker'));
+});

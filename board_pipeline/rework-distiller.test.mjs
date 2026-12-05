@@ -612,3 +612,30 @@ test('distill dedupes repeated_finding candidates that sanitize to the same rule
   assert.equal(found.length, 1);
   assert.equal(found[0].occurrences, 4);
 });
+
+test('appendLessons rejects serialized writes beyond 1 MiB before the atomic rename', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lessons-writecap-'));
+  try {
+    const path = join(dir, 'lessons.jsonl');
+    const huge = {
+      id: 'lesson-c-aaaaaa01', category: 'c', pattern: 'p', rule: `rule ${'x'.repeat(1024 * 1024)}`,
+      evidence_cards: ['1'], occurrences: 2, risk_level: 'low',
+    };
+    await assert.rejects(() => appendLessons(path, [huge]), /lessons_store_oversized/);
+    // The rejected write never creates the store, not even partially.
+    assert.equal(await stat(path).then(() => true).catch(() => false), false);
+    // A well-sized write still lands, and growth across merges is capped too:
+    // once the merged body crosses the budget the append is refused wholesale.
+    const small = { ...huge, rule: 'rule one' };
+    await appendLessons(path, [small]);
+    assert.equal((await loadLessons(path)).length, 1);
+    const fattened = { ...small, evidence_cards: Array.from({ length: 200000 }, (_, i) => `card-${i}`) };
+    await assert.rejects(() => appendLessons(path, [fattened]), /lessons_store_oversized/);
+    // The pre-existing content survives the refused merge untouched.
+    const loaded = await loadLessons(path);
+    assert.equal(loaded.length, 1);
+    assert.deepEqual(loaded[0].evidence_cards, ['1']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
