@@ -163,6 +163,50 @@ test('Herdr API extraction terminates exports before enclosing ambient module br
   assert.equal(sameLineTypeClose.Mode, 'type Mode = "a"');
 });
 
+test('Herdr API extraction captures object-like bodies after generic object-type constraints', () => {
+  const before = extractApiSymbols([
+    'export interface Handler<T extends { id: string }> {',
+    '  run(input: T): void;',
+    '}',
+    '',
+  ].join('\n'));
+  assert.equal(before.Handler, 'interface Handler <T extends { id: string }> { run(input: T): void; }');
+  const after = extractApiSymbols([
+    'export interface Handler<T extends { id: string }> {',
+    '  run(input: T): void;',
+    '  stop?(): void;',
+    '}',
+    '',
+  ].join('\n'));
+  assert.notEqual(after.Handler, before.Handler);
+  assert.match(after.Handler, /stop/);
+});
+
+test('Herdr API extraction accepts constant expressions inside enum bodies', () => {
+  const symbols = extractApiSymbols('export enum Flags {\n  Right = 8 >> 2,\n}\n');
+  assert.match(symbols.Flags, /Right = 8 >> 2/);
+});
+
+test('Herdr API extraction keeps const enum names and bodies intact', () => {
+  const symbols = extractApiSymbols('export declare const enum Mode {\n  Off = 0,\n  On = 1,\n}\n');
+  assert.equal(symbols.Mode, 'const enum Mode { Off = 0, On = 1, }');
+  assert.equal(symbols.enum, undefined);
+});
+
+test('Herdr API extraction fails closed for malformed unmatched delimiters', () => {
+  for (const malformed of [
+    'export declare function broken(id: string }\n',
+    'export interface Broken {\n  id: string)\n}\n',
+    'export interface Broken }\n',
+    'export type Broken = }\n',
+    'export type Broken = ;\n',
+    'export interface Broken {\n  run(input: string\n}\n',
+    'export interface Broken {\n  values: string[\n}\n',
+  ]) {
+    assert.throws(() => extractApiSymbols(malformed), /ecosystem_herdr_sdk_invalid: export Broken is unterminated|ecosystem_herdr_sdk_invalid: export broken is unterminated/);
+  }
+});
+
 test('Herdr snapshot rejects intermediate symbolic links instead of escaping the configured root', async t => {
   const root = await mkdtemp(join(tmpdir(), 'herdr-root-'));
   const outside = await mkdtemp(join(tmpdir(), 'herdr-outside-'));
