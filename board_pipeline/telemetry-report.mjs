@@ -7,12 +7,13 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { aggregateTelemetry, formatTelemetryReport, readTelemetryLines } from './telemetry.mjs';
+import { aggregateTelemetry, formatFactoryScorecard, formatTelemetryReport, readTelemetryLines } from './telemetry.mjs';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     json: { type: 'boolean' },
+    scorecard: { type: 'boolean' },
     task: { type: 'string' },
     since: { type: 'string' },
     open: { type: 'boolean' },
@@ -22,7 +23,7 @@ const { values, positionals } = parseArgs({
 
 if (!positionals.length) {
   console.error('Usage: node board_pipeline/telemetry-report.mjs <telemetry.jsonl|dir>... ' +
-    '[--json] [--task ID] [--since ISO] [--open|--closed]');
+    '[--json|--scorecard] [--task ID] [--since ISO] [--open|--closed]');
   process.exitCode = 1;
 } else {
   const files = [];
@@ -42,5 +43,6 @@ if (!positionals.length) {
     open,
   });
   if (values.json) console.log(JSON.stringify(aggregate, null, 2));
+  else if (values.scorecard) console.log(formatFactoryScorecard(aggregate));
   else console.log(formatTelemetryReport(aggregate));
 }

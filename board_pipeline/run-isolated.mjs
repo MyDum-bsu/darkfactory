@@ -979,7 +979,7 @@ async function execute() {
   });
   const bb = buildWorkerTransport({ kind: workerRuntimeKind, policy: p, runtime: portableRuntime,
     bbTransport, worktree: tree, prepareSpawn: prepareWorkerSpawn, guardRework,
-    prepareFeedback: prepareWorkerFeedback, permissionMode });
+    prepareFeedback: prepareWorkerFeedback, permissionMode, telemetry });
   let liveThreadId = null;
   const stopWorkerThread = async threadId => {
     if (!threadId || typeof bb.stop !== 'function') return null;
@@ -1029,7 +1029,8 @@ async function execute() {
     permitDirectory: dir => [tree, inbox, root].every(path => !inside(path, dir) && !inside(dir, path)),
   }) : undefined;
   const observedTurn = createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, root,
-    recordUsage: (...args) => telemetry.recordUsage(...args) });
+    recordUsage: (...args) => telemetry.recordUsage(...args),
+    recordWorkerDuration: ms => telemetry.recordWorkerDuration(ms) });
   const submissions = { async read(attempt, after) {
     telemetry.observe(attempt);
     const observed = await observedTurn(attempt.bb_thread_id, after, attempt);

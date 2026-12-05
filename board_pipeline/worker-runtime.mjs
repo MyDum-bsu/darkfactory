@@ -7,6 +7,7 @@ import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { workerGuardEnv } from './cmd-guard.mjs';
+import { parseWorkerUsageOutput } from './telemetry.mjs';
 import detector from './loop-detector.cjs';
 import agyStream from './agy-stream.cjs';
 import { StringDecoder } from 'node:string_decoder';
@@ -15,6 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const execFileAsync = promisify(execFile);
 const TAIL_LIMIT = 8192;
+const WORKER_OUTPUT_LIMIT = 64 * 1024;
 
 export function workerProgress({ tail, turn } = {}) {
   return {
@@ -202,6 +204,19 @@ function appendTail(session, chunk) {
   session.tail = `${session.tail}${chunk}`.slice(-TAIL_LIMIT);
 }
 
+function appendWorkerOutput(session, channel, chunk) {
+  const text = typeof chunk === 'string' ? chunk : String(chunk);
+  session[channel] = `${session[channel]}${text}`.slice(-WORKER_OUTPUT_LIMIT);
+}
+
+function parseSessionUsage(session) {
+  const executor = normalizeExecutor(session.executor);
+  return parseWorkerUsageOutput({
+    text: `${session.stdoutText}\n${session.stderrText}`,
+    provider: executor.provider,
+  });
+}
+
 export function isWorkerThreadId(value) {
   return typeof value === 'string' &&
     /^(?:thr_[a-z0-9]+|df-[a-z0-9_-]{1,12}-[a-f0-9]{10}|subproc-[a-f0-9]{12})$/.test(value);
@@ -248,6 +263,15 @@ export function scrubbedWorkerChildEnv(env) {
 
 function terminalExitCode(terminal) {
   return Number.isSafeInteger(terminal?.exit_code) ? terminal.exit_code : undefined;
+}
+
+function terminalDurationMs(terminal) {
+  if (Number.isFinite(terminal?.started_ms) && Number.isFinite(terminal?.finished_ms) &&
+      terminal.finished_ms >= terminal.started_ms) {
+    return terminal.finished_ms - terminal.started_ms;
+  }
+  return Number.isFinite(terminal?.duration_ms) && terminal.duration_ms >= 0
+    ? terminal.duration_ms : undefined;
 }
 
 const WORKER_COMMANDS = new Set(Object.values(EXECUTOR_COMMANDS));
@@ -616,11 +640,17 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     session.exitCode = undefined;
     session.signal = undefined;
     session.breakerReason = undefined;
+    session.durationMs = undefined;
+    session.usage = undefined;
+    session.stdoutText = '';
+    session.stderrText = '';
+    session.turnStartedAt = Date.now();
     const checkStep = normalizeExecutor(session.executor).command === 'agy' ? agyStream.createAgyStepBreaker(maxCompactions) : null;
     const decoder = new StringDecoder('utf8');
     let pending = '';
     child.stdout?.on?.('data', chunk => {
       appendTail(session, chunk);
+      appendWorkerOutput(session, 'stdoutText', chunk);
       if (!checkStep || session.breakerReason) return;
       try {
         pending += typeof chunk === 'string' ? chunk : decoder.write(chunk);
@@ -637,11 +667,23 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       } catch { session.breakerReason = 'worker_event_stream_invalid'; }
       if (session.breakerReason) child.kill('SIGKILL');
     });
-    child.stderr?.on?.('data', chunk => appendTail(session, chunk));
+    child.stderr?.on?.('data', chunk => {
+      appendTail(session, chunk);
+      appendWorkerOutput(session, 'stderrText', chunk);
+    });
     const finishTurn = () => {
       if (session.activeTurn !== true) return;
       session.activeTurn = false;
       session.turn += 1;
+      const endedAt = Date.now();
+      if (Number.isFinite(session.turnStartedAt) && Number.isFinite(endedAt) && endedAt >= session.turnStartedAt) {
+        session.durationMs = endedAt - session.turnStartedAt;
+      }
+      try {
+        session.usage = parseSessionUsage(session);
+      } catch {
+        session.usage = { unavailable: true, reason: 'usage_unavailable' };
+      }
     };
     session.activeTurn = true;
     child.on?.('error', () => {
@@ -818,11 +860,27 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const bound = boundHcTerminal(terminal, input);
     const stopped = bound && (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal));
     const sessionId = trustedSessionId(terminal, input, maxCompactions);
+    const durationMs = terminalDurationMs(terminal);
+    const executor = terminal?.labels?.['darkfactory.executor'];
+    const hasUsageEvidence = typeof tail === 'string' && tail !== '' ||
+      Array.isArray(terminal?.events) && terminal.events.length > 0 ||
+      terminal?.usage !== null && typeof terminal?.usage === 'object' ||
+      ['stdout', 'stderr', 'output', 'text'].some(key => typeof terminal?.[key] === 'string' && terminal[key] !== '');
+    let usage;
+    if (['idle', 'done', 'exited'].includes(state) && hasUsageEvidence) {
+      try {
+        usage = parseWorkerUsageOutput({ text: tail ?? '', events: terminal?.events, terminal, provider: executor });
+      } catch {
+        usage = { unavailable: true, reason: 'usage_unavailable' };
+      }
+    }
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),
       ...(Number.isSafeInteger(terminal?.turn) ? { turn: terminal.turn } : {}),
       ...(exitCode === undefined ? {} : { exitCode }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(usage === undefined ? {} : { usage }),
       ...(tail === undefined || tail === '' ? {} : { tail }),
       ...(input.taskId === undefined ? {} : { workerStoppedEvidence: stopped }),
       ...(sessionId === undefined ? {} : { sessionId }),
@@ -843,6 +901,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return Object.freeze({ state: session.state,
       ...(session.turn > 0 ? { turn: session.turn } : {}),
       ...(session.exitCode === undefined ? {} : { exitCode: session.exitCode }),
+      ...(session.durationMs === undefined ? {} : { durationMs: session.durationMs }),
+      ...(session.usage === undefined || session.usage?.unavailable === true && session.stdoutText === '' && session.stderrText === ''
+        ? {} : { usage: session.usage }),
       ...(session.breakerReason ? { reason: session.breakerReason } : {}),
       ...(normalizeExecutor(session.executor).command === 'pi' && breakerReason(session.exitCode) ? { reason: breakerReason(session.exitCode) } : {}),
       ...(session.tail === '' ? {} : { tail: session.tail.slice(-TAIL_LIMIT) }) });

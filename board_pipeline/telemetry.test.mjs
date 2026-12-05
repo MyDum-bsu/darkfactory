@@ -20,6 +20,7 @@ import { aggregateTelemetry, createTelemetryRecorder, formatTelemetryReport, for
   normalizeUsage, roundGateOf, threadUsage, TELEMETRY_MAX_BYTES, TELEMETRY_MAX_ROTATIONS,
   TELEMETRY_PHASES } from './telemetry.mjs';
 import { buildWorkerTransport, createTurnObserver } from './run-transport.mjs';
+import { deterministicRuntimeId } from './worker-runtime.mjs';
 
 const exec = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -943,7 +944,7 @@ test('portable worker transport mirrors spawn feedback resume and freshRework in
     },
     workerResume: input => telemetryEvents.push({ type: 'resume', input }),
   };
-  const runtimeId = 'df-42-0123456789';
+  const runtimeId = deterministicRuntimeId('hc', '42', 'one');
   const runtime = {
     probeAvailability: async () => ({ status: 'available' }),
     spawn: async input => ({ runtimeId: input.runtimeId }),

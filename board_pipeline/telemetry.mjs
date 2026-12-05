@@ -65,7 +65,7 @@ export function normalizeUsage(raw) {
   const input = pick(raw, ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'input']);
   const output = pick(raw, ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'output']);
   const cached = pick(raw, ['cache_read_input_tokens', 'cacheReadInputTokens', 'cached_tokens',
-    'cachedTokens', 'cache_read_tokens', 'cached', 'cacheRead']) ??
+    'cachedTokens', 'cache_read_tokens', 'cached_input_tokens', 'cachedInputTokens', 'cached', 'cacheRead']) ??
     pick(raw?.prompt_tokens_details, ['cached_tokens']);
   const usage = { input, output, cached,
     cacheHitPct: token(raw.cacheHitPct), sidekickSharePct: token(raw.sidekickSharePct),
@@ -146,6 +146,146 @@ export function computeMedian(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+
+// API-equivalent catalog prices in USD per million tokens. Cached input is
+// priced separately so estimates apply the provider cache discount instead of
+// treating cached tokens as free or full-price input.
+export const MODEL_PRICING_USD_PER_MTOK = Object.freeze({
+  'swe-2-1': Object.freeze({ input: 3, output: 15, cached_input: 0.3 }),
+  'swe-2-high': Object.freeze({ input: 6, output: 30, cached_input: 0.6 }),
+  'gemini-4-neon': Object.freeze({ input: 2, output: 12, cached_input: 0.2 }),
+  'gemini-2.5-pro': Object.freeze({ input: 1.25, output: 10, cached_input: 0.125 }),
+  'gemini-2.5-flash': Object.freeze({ input: 0.3, output: 2.5, cached_input: 0.03 }),
+  'deepseek-v4.1-flash': Object.freeze({ input: 0.28, output: 0.42, cached_input: 0.028 }),
+  'claude-opus': Object.freeze({ input: 15, output: 75, cached_input: 1.5 }),
+  'claude-sonnet': Object.freeze({ input: 3, output: 15, cached_input: 0.3 }),
+  'gpt-6.2-sol': Object.freeze({ input: 2, output: 8, cached_input: 0.2 }),
+  'gpt-5': Object.freeze({ input: 1.25, output: 10, cached_input: 0.125 }),
+  'glm-5.3': Object.freeze({ input: 0.6, output: 2.2, cached_input: 0.06 }),
+  'glm-5.3-flash': Object.freeze({ input: 0.2, output: 0.8, cached_input: 0.02 }),
+});
+
+const PRICE_RULES = Object.freeze([
+  [/^swe-2-1(?:-|$)/, 'swe-2-1'],
+  [/^swe-2-high(?:-|$)/, 'swe-2-high'],
+  [/^gemini-4-neon(?:-|$)/, 'gemini-4-neon'],
+  [/^gemini-2\.5-flash(?:-|$)/, 'gemini-2.5-flash'],
+  [/^gemini-2\.5-(?:pro|flash-lite)?/, 'gemini-2.5-pro'],
+  [/^deepseek-v4\.1-flash(?:-|$)/, 'deepseek-v4.1-flash'],
+  [/^claude-opus(?:-|$)/, 'claude-opus'],
+  [/^claude-sonnet(?:-|$)/, 'claude-sonnet'],
+  [/^gpt-6\.2-sol(?:-|$)/, 'gpt-6.2-sol'],
+  [/^gpt-5(?:-|$)/, 'gpt-5'],
+  [/^glm-5\.3-flash(?:-|$)/, 'glm-5.3-flash'],
+  [/^glm-5\.3(?:-|$)/, 'glm-5.3'],
+]);
+
+function canonicalPricingModel(spec) {
+  const raw = typeof spec === 'string' ? spec : spec?.model;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return raw.trim().toLowerCase().split('/').at(-1);
+}
+
+export function lookupModelPricing(spec) {
+  const model = canonicalPricingModel(spec);
+  if (model === null) return null;
+  if (MODEL_PRICING_USD_PER_MTOK[model]) return MODEL_PRICING_USD_PER_MTOK[model];
+  const rule = PRICE_RULES.find(([pattern]) => pattern.test(model));
+  return rule ? MODEL_PRICING_USD_PER_MTOK[rule[1]] : null;
+}
+
+const VALID_BILLING_MODES = new Set(['subscription', 'metered_api']);
+const SUBSCRIPTION_PROVIDERS = new Set([
+  'acp-devin', 'agy', 'acp-antigravity-acp', 'zcode', 'acp-zcode-start', 'opencode-go',
+  'codex', 'codex-pro', 'acp-codex-pro',
+]);
+
+function explicitBillingMode(billingModes, role, spec) {
+  if (billingModes === null || typeof billingModes !== 'object' || Array.isArray(billingModes)) return null;
+  const keys = [role, `${spec?.provider ?? ''}/${spec?.model ?? ''}`, spec?.provider, spec?.model, 'default'];
+  for (const key of keys) {
+    const value = typeof key === 'string' && key ? billingModes[key] : undefined;
+    if (VALID_BILLING_MODES.has(value)) return value;
+  }
+  return null;
+}
+
+function inferredBillingMode(role, spec, billingModes) {
+  const explicit = explicitBillingMode(billingModes, role, spec);
+  if (explicit !== null) return explicit;
+  const provider = typeof spec?.provider === 'string' ? spec.provider.toLowerCase() : '';
+  const rawModel = typeof spec?.model === 'string' ? spec.model.toLowerCase() : '';
+  const nestedProvider = provider === 'pi' && rawModel.includes('/') ? rawModel.split('/')[0] : '';
+  const model = canonicalPricingModel(spec) ?? '';
+  if (SUBSCRIPTION_PROVIDERS.has(provider) || SUBSCRIPTION_PROVIDERS.has(nestedProvider) ||
+      provider === 'openai' && model.startsWith('gpt-6.2-sol') || model.startsWith('gemini-4-')) {
+    return 'subscription';
+  }
+  return 'metered_api';
+}
+
+function hasUsageCounts(usage) {
+  return usage !== null && typeof usage === 'object' &&
+    (Number.isFinite(usage.input) || Number.isFinite(usage.output) || Number.isFinite(usage.cached));
+}
+
+function estimatedRoleCost(spec, usage) {
+  const pricing = lookupModelPricing(spec);
+  if (!pricing || !hasUsageCounts(usage)) return null;
+  const input = Number.isFinite(usage.input) ? usage.input : 0;
+  const output = Number.isFinite(usage.output) ? usage.output : 0;
+  const cached = Number.isFinite(usage.cached) ? Math.min(usage.cached, input) : 0;
+  return ((input - cached) * pricing.input + cached * pricing.cached_input +
+    output * pricing.output) / 1_000_000;
+}
+
+// Dual accounting: API-equivalent values every measured token at catalog API
+// prices (including subscription seats), while pocket USD is the actual billed
+// exposure. Flat subscriptions cost zero pocket money; metered usage uses the
+// provider bill when present and otherwise its priced token estimate.
+export function estimateDualCost({ models = {}, tokens = {}, costUsd = null, billingModes = null } = {}) {
+  const billed = Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : null;
+  const roles = [...new Set([...Object.keys(models ?? {}), ...Object.keys(tokens ?? {})])];
+  const active = roles.filter(role => hasUsageCounts(tokens?.[role]));
+  const evidenceRoles = active.length ? active : roles.filter(role => models?.[role] !== null && typeof models?.[role] === 'object');
+  if (!active.length && billed === null) return null;
+  const estimates = new Map();
+  let unknownUsage = false;
+  for (const role of active) {
+    const estimate = estimatedRoleCost(models?.[role], tokens?.[role]);
+    if (estimate === null) unknownUsage = true;
+    else estimates.set(role, estimate);
+  }
+  const modes = new Set(evidenceRoles.map(role => inferredBillingMode(role, models?.[role], billingModes)));
+  const billingMode = modes.size > 1 ? 'mixed' : modes.has('subscription') ? 'subscription' : 'metered_api';
+  const sumFor = predicate => {
+    let total = 0;
+    let seen = false;
+    for (const [role, value] of estimates.entries()) {
+      if (!predicate(role)) continue;
+      total += value;
+      seen = true;
+    }
+    return seen ? total : null;
+  };
+  const subscriptionEstimate = sumFor(role => inferredBillingMode(role, models?.[role], billingModes) === 'subscription');
+  const meteredEstimate = sumFor(role => inferredBillingMode(role, models?.[role], billingModes) === 'metered_api');
+  const totalEstimate = sumFor(() => true);
+  let apiEquivalent = null;
+  if (!unknownUsage && totalEstimate !== null) apiEquivalent = totalEstimate;
+  else if (billed !== null && ![...active].some(role =>
+      inferredBillingMode(role, models?.[role], billingModes) === 'subscription' && !estimates.has(role))) {
+    apiEquivalent = (subscriptionEstimate ?? 0) + billed;
+  } else if (billed !== null && totalEstimate === null) {
+    apiEquivalent = billed;
+  }
+  let pocket = null;
+  if (!modes.has('metered_api')) pocket = 0;
+  else if (billed !== null) pocket = billed;
+  else pocket = meteredEstimate;
+  return { api_equivalent_usd: apiEquivalent, pocket_usd: pocket, billing_mode: billingMode };
+}
+
 // Разбор JSONL-строк журнала телеметрии с подсчётом битых строк.
 export function parseTelemetryLines(lines) {
   const entries = [];
@@ -170,6 +310,178 @@ export function threadUsage(snapshot) {
     normalizeUsage(snapshot.data?.usage);
 }
 
+
+function usageCounts(raw) {
+  const normalized = normalizeUsage(raw);
+  if (!normalized) return null;
+  const usage = { input: normalized.input, output: normalized.output, cached: normalized.cached };
+  return Number.isFinite(usage.input) || Number.isFinite(usage.output) || Number.isFinite(usage.cached)
+    ? usage : null;
+}
+
+const workerUsageUnavailable = () => ({ unavailable: true, reason: 'usage_unavailable' });
+
+function jsonObject(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function stableJson(value) {
+  try { return JSON.stringify(value); } catch { return null; }
+}
+
+function workerUsageSource(provider) {
+  const key = typeof provider === 'string' ? provider.toLowerCase() : '';
+  if (key.includes('agy') || key.includes('antigravity')) return 'agy_stream';
+  if (key === 'pi' || key.includes('/pi') || key.includes('opencode')) return 'pi_stream';
+  if (key.includes('codex')) return 'codex_output';
+  if (key.includes('claude')) return 'claude_output';
+  if (key.includes('devin')) return 'devin_output';
+  return 'worker_output';
+}
+
+function mergeUsageCounts(total, usage) {
+  return { input: sumTokens(total?.input ?? null, usage.input),
+    output: sumTokens(total?.output ?? null, usage.output),
+    cached: sumTokens(total?.cached ?? null, usage.cached) };
+}
+
+function collectUsageEvents({ text, events, terminal } = {}) {
+  const collected = [];
+  const seen = new Set();
+  const push = value => {
+    const object = jsonObject(value);
+    if (!object) return;
+    const key = stableJson(object);
+    if (key !== null) {
+      if (seen.has(key)) return;
+      seen.add(key);
+    }
+    collected.push(object);
+  };
+  const pushText = value => {
+    if (typeof value !== 'string' || !value.trim()) return;
+    const trimmed = value.trim();
+    const whole = jsonObject(trimmed);
+    if (whole) push(whole);
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (line.trim()) push(line.trim());
+    }
+  };
+  if (Array.isArray(events)) for (const event of events) push(event);
+  if (terminal !== null && typeof terminal === 'object' && !Array.isArray(terminal)) {
+    push(terminal);
+    if (Array.isArray(terminal.events)) for (const event of terminal.events) push(event);
+    for (const key of ['text', 'stdout', 'stderr', 'output', 'tail']) pushText(terminal[key]);
+  }
+  if (text !== null && typeof text === 'object' && !Array.isArray(text)) {
+    if (['text', 'stdout', 'stderr', 'output', 'tail'].some(key => typeof text[key] === 'string')) {
+      for (const key of ['text', 'stdout', 'stderr', 'output', 'tail']) pushText(text[key]);
+    } else {
+      push(text);
+    }
+  } else {
+    pushText(text);
+  }
+  return collected;
+}
+
+function usageCandidate(raw, index, extra = {}) {
+  const usage = usageCounts(raw);
+  return usage ? { usage, index, ...extra } : null;
+}
+
+function eventIdentity(object) {
+  return object?.responseId ?? object?.response_id ?? object?.message_id ?? object?.turn_id ??
+    object?.request_id ?? object?.id ?? null;
+}
+
+// Best-effort parser for worker CLI usage evidence. It understands complete
+// JSON documents and NDJSON event streams; terminal/cumulative results win over
+// per-step usage, while independent Pi message_end events are summed by their
+// response identity. Exact stdout/stderr copies are deduplicated before parsing.
+export function parseWorkerUsageOutput({ text = null, events = null, terminal = null, provider = null } = {}) {
+  const parsedEvents = collectUsageEvents({ text, events, terminal });
+  const source = workerUsageSource(provider ?? terminal?.labels?.['darkfactory.executor']);
+  const pi = [];
+  const results = [];
+  const steps = [];
+  const generic = [];
+  parsedEvents.forEach((event, index) => {
+    if (event.type === 'message_end') {
+      const message = event.message ?? event.data?.message;
+      if ((message?.role === undefined || message.role === 'assistant') && message?.usage) {
+        const candidate = usageCandidate(message.usage, index, {
+          identity: eventIdentity(message) ?? eventIdentity(message.usage) ?? `message:${index}` });
+        if (candidate) pi.push(candidate);
+      }
+    }
+    if (event.event === 'result' || event.type === 'result') {
+      const candidate = usageCandidate(event.result?.usage ?? event.usage, index);
+      if (candidate) results.push(candidate);
+    }
+    if (event.event === 'step_update' || event.type === 'step_update') {
+      const step = event.step_update ?? event.step ?? {};
+      const identity = [step.conversation_id ?? event.conversation_id ?? 'conversation',
+        Number.isSafeInteger(step.step_index) ? step.step_index : `index:${index}`].join(':');
+      const candidate = usageCandidate(step.usage, index, { identity });
+      if (candidate) steps.push(candidate);
+    }
+    const containers = [
+      [event.usage, 'usage'], [event.result?.usage, 'result'], [event.step_update?.usage, 'step_update'],
+      [event.message?.usage, 'message'], [event.data?.usage, 'data'], [event.event?.usage, 'event'],
+      [event.response?.usage, 'response'], [event, 'direct'],
+    ];
+    for (const [raw, path] of containers) {
+      const candidate = usageCandidate(raw, index, {
+        identity: eventIdentity(event) ?? stableJson(raw) ?? `${path}:${index}`,
+        additive: ['message_end', 'turn.completed', 'turn_end', 'agent_end'].includes(event.type),
+        eventType: event.type ?? event.event ?? null,
+      });
+      if (candidate) {
+        generic.push(candidate);
+        break;
+      }
+    }
+  });
+  const sourceOf = fallback => source === 'worker_output' ? fallback : source;
+  if (results.length) {
+    return { ...results.at(-1).usage, source: sourceOf(results.at(-1).eventType === 'result' ? 'worker_result' : source) };
+  }
+  if (pi.length) {
+    const unique = new Map();
+    for (const candidate of pi) if (!unique.has(candidate.identity)) unique.set(candidate.identity, candidate);
+    let total = null;
+    for (const candidate of unique.values()) total = mergeUsageCounts(total, candidate.usage);
+    return { ...total, source: sourceOf('pi_stream') };
+  }
+  if (steps.length) {
+    const unique = new Map();
+    for (const candidate of steps) if (!unique.has(candidate.identity)) unique.set(candidate.identity, candidate);
+    let total = null;
+    for (const candidate of unique.values()) total = mergeUsageCounts(total, candidate.usage);
+    return { ...total, source: sourceOf('agy_stream') };
+  }
+  if (generic.length) {
+    const unique = new Map();
+    for (const candidate of generic) if (!unique.has(candidate.identity)) unique.set(candidate.identity, candidate);
+    const candidates = [...unique.values()];
+    if (candidates.some(candidate => candidate.additive)) {
+      let total = null;
+      for (const candidate of candidates) total = mergeUsageCounts(total, candidate.usage);
+      return { ...total, source };
+    }
+    return { ...candidates.at(-1).usage, source };
+  }
+  return workerUsageUnavailable();
+}
+
 // Причина возврата на доработку → гейт раунда: те же соответствия, что и в
 // worker-selector (GATE_BY_REASON) плюс L2/арбитр.
 export function roundGateOf(reason) {
@@ -183,7 +495,7 @@ export function roundGateOf(reason) {
 }
 
 const fmtSec = ms => `${(ms / 1000).toFixed(1)}s`;
-const fmtTokens = usage => usage === null || typeof usage !== 'object' ? '-' :
+const fmtTokens = usage => usage === null || typeof usage !== 'object' || usage.unavailable === true ? '-' :
   `${usage.input ?? '-'} / ${usage.output ?? '-'} / ${usage.cached ?? '-'}`;
 
 // Компактная строка-сводка попытки: только тайминги, раунды и токены.
@@ -226,6 +538,8 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
   let workerResumeAt = null;
   let workerMs = 0;
   let workerSeen = false;
+  let fallbackWorkerMs = 0;
+  let fallbackWorkerSeen = false;
   let notes = [];
   const phases = new Map();
   const rounds = { total: 0, rework: 0, pass: 0, arbitration: 0, open: 0 };
@@ -355,6 +669,18 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
       }, 'worker_resume');
     },
 
+    // Provider-attested turn duration is only a fallback for attempts whose
+    // spawn/feedback window was not measured in this controller process.
+    recordWorkerDuration(ms) {
+      return guarded(() => {
+        if (!Number.isFinite(ms) || ms < 0 || workerSeen) return null;
+        fallbackWorkerMs += ms;
+        fallbackWorkerSeen = true;
+        events += 1;
+        return ms;
+      }, 'record_worker_duration') ?? null;
+    },
+
     // Раунд приёмки начался (verify): квитанция complete внутри acceptHeld
     // видит текущий раунд как открытый, а не пропущенный.
     roundStart() {
@@ -390,13 +716,23 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
     recordUsage(role, raw, source = null) {
       return guarded(() => {
         if (!ROLES.includes(role)) return null;
+        const embeddedSource = typeof raw?.source === 'string' && raw.source ? raw.source : null;
+        const sourceName = source ?? embeddedSource ?? tokens[role]?.source;
+        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && raw.unavailable === true) {
+          if (!hasUsageCounts(tokens[role])) {
+            tokens[role] = { unavailable: true,
+              reason: typeof raw.reason === 'string' && raw.reason ? raw.reason : 'usage_unavailable',
+              ...(typeof sourceName === 'string' && sourceName ? { source: sourceName } : {}) };
+            events += 1;
+          }
+          return null;
+        }
         const usage = normalizeUsage(raw);
         if (usage) {
-          const prev = tokens[role];
+          const numericBase = hasUsageCounts(tokens[role]) ? tokens[role] : null;
           tokens[role] = {
-            ...mergeTokens(prev, usage),
-            ...(typeof (source ?? prev?.source) === 'string'
-              ? { source: source ?? prev.source } : {}),
+            ...mergeTokens(numericBase, usage),
+            ...(typeof sourceName === 'string' && sourceName ? { source: sourceName } : {}),
           };
         }
         return usage;
@@ -426,7 +762,10 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
         for (const phase of TELEMETRY_PHASES) {
           if (phase === 'total') { phasesMs.total = total; continue; }
           // Окно воркера ни разу не закрыто — фаза не измерена, null вместо 0.
-          if (phase === 'worker') { phasesMs.worker = workerSeen ? workerMs : null; continue; }
+          if (phase === 'worker') {
+            phasesMs.worker = workerSeen ? workerMs : fallbackWorkerSeen ? fallbackWorkerMs : null;
+            continue;
+          }
           const measured = phases.get(phase);
           phasesMs[phase] = measured ? measured.ms : null;
         }
@@ -450,6 +789,7 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
         for (const [name, measured] of phases.entries()) {
           if (!TELEMETRY_PHASES.includes(name)) phasesStatus[name] = measured.lastOk ? 'ok' : 'fail';
         }
+        const dualCost = estimateDualCost({ models: roleModels, tokens, costUsd });
         return {
           task_id: identity.task_id,
           attempt_id: identity.attempt_id,
@@ -467,6 +807,7 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
           models: { ...roleModels },
           tokens: { ...tokens },
           ...(costUsd !== null ? { cost_usd: costUsd } : {}),
+          ...(dualCost !== null ? { cost: dualCost } : {}),
           partial: !spawnSeen && events > 0,
           notes_count: notes.length,
           ...(startedAt !== null ? { started_at: new Date(startedAt).toISOString() } : {}),
@@ -539,14 +880,76 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
   };
 }
 
+function emptyFactoryScorecardBucket() {
+  return {
+    attempts: 0, closed: 0, merged: 0, firstPass: 0,
+    rounds: [], totalMs: [], workerMs: [],
+    tokens: Object.fromEntries(ROLES.map(role => [role,
+      { attempts_with_usage: 0, input: null, output: null, cached: null }])),
+    cost: { api_equivalent_usd: null, pocket_usd: null },
+  };
+}
+
+function addFiniteCost(target, cost) {
+  if (cost === null || typeof cost !== 'object') return;
+  for (const key of ['api_equivalent_usd', 'pocket_usd']) {
+    if (Number.isFinite(cost[key])) target[key] = (target[key] ?? 0) + cost[key];
+  }
+}
+
+function addFactoryScorecardEntry(bucket, entry) {
+  bucket.attempts += 1;
+  const closed = entry.open !== true;
+  if (closed) {
+    bucket.closed += 1;
+    if (entry.outcome === 'done') bucket.merged += 1;
+    if (entry.outcome === 'done' && (entry.rounds?.rework ?? 0) === 0) bucket.firstPass += 1;
+    if (Number.isFinite(entry.rounds?.total)) bucket.rounds.push(entry.rounds.total);
+    if (Number.isFinite(entry.phases_ms?.total)) bucket.totalMs.push(entry.phases_ms.total);
+    if (Number.isFinite(entry.phases_ms?.worker)) bucket.workerMs.push(entry.phases_ms.worker);
+  }
+  for (const role of ROLES) {
+    const usage = entry.tokens?.[role];
+    if (!hasUsageCounts(usage)) continue;
+    const slot = bucket.tokens[role];
+    slot.attempts_with_usage += 1;
+    slot.input = sumTokens(slot.input, Number.isFinite(usage.input) ? usage.input : null);
+    slot.output = sumTokens(slot.output, Number.isFinite(usage.output) ? usage.output : null);
+    slot.cached = sumTokens(slot.cached, Number.isFinite(usage.cached) ? usage.cached : null);
+  }
+  addFiniteCost(bucket.cost, entry.cost);
+}
+
+function finalizeFactoryScorecardBucket(bucket) {
+  let input = null;
+  let cached = null;
+  for (const role of ROLES) {
+    input = sumTokens(input, bucket.tokens[role].input);
+    cached = sumTokens(cached, bucket.tokens[role].cached);
+  }
+  return {
+    attempts: bucket.attempts,
+    merged: bucket.merged,
+    first_pass_pct: bucket.closed > 0 ? bucket.firstPass / bucket.closed * 100 : null,
+    median_rounds: computeMedian(bucket.rounds),
+    median_total_ms: computeMedian(bucket.totalMs),
+    median_worker_ms: computeMedian(bucket.workerMs),
+    tokens: Object.fromEntries(ROLES.map(role => [role, { ...bucket.tokens[role] }])),
+    cache_hit_pct: input !== null && input > 0 && cached !== null ? cached / input * 100 : null,
+    cost: { ...bucket.cost },
+  };
+}
+
 // Одна строка журнала → запись; чужие/битые строки отбрасываются отчётом.
 export function aggregateTelemetry(lines, { task = null, since = null, open = null } = {}) {
   const aggregate = {
     attempts: 0, open_attempts: 0, outcomes: {}, corrupt: 0,
     phases_ms: {}, rounds: { total: 0, rework: 0, pass: 0, arbitration: 0, open: 0 },
     tokens: {}, models: {}, first: null, last: null, cost_usd: null,
+    cost: { api_equivalent_usd: null, pocket_usd: null },
   };
   const sinceTs = Number.isFinite(since) ? since : null;
+  const entries = [];
   for (const line of lines) {
     let entry;
     try { entry = JSON.parse(line); } catch { aggregate.corrupt += 1; continue; }
@@ -557,6 +960,7 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
       const started = Date.parse(entry.started_at ?? '');
       if (!Number.isFinite(started) || started < sinceTs) continue;
     }
+    entries.push(entry);
     aggregate.attempts += 1;
     if (entry.open) aggregate.open_attempts += 1;
     else {
@@ -576,13 +980,12 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     }
     for (const role of ROLES) {
       const usage = entry.tokens?.[role];
-      if (usage !== null && typeof usage === 'object' &&
-          (usage.input !== null || usage.output !== null || usage.cached !== null)) {
+      if (hasUsageCounts(usage)) {
         const slot = aggregate.tokens[role] ?? { attempts_with_usage: 0, input: 0, output: 0, cached: 0 };
         slot.attempts_with_usage += 1;
-        slot.input += usage.input ?? 0;
-        slot.output += usage.output ?? 0;
-        slot.cached += usage.cached ?? 0;
+        slot.input += Number.isFinite(usage.input) ? usage.input : 0;
+        slot.output += Number.isFinite(usage.output) ? usage.output : 0;
+        slot.cached += Number.isFinite(usage.cached) ? usage.cached : 0;
         aggregate.tokens[role] = slot;
       }
       const model = entry.models?.[role];
@@ -598,6 +1001,7 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     if (Number.isFinite(entry.cost_usd)) {
       aggregate.cost_usd = (aggregate.cost_usd ?? 0) + entry.cost_usd;
     }
+    addFiniteCost(aggregate.cost, entry.cost);
     const started = Date.parse(entry.started_at ?? '');
     if (Number.isFinite(started)) {
       aggregate.first = aggregate.first === null ? started : Math.min(aggregate.first, started);
@@ -605,7 +1009,53 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     }
   }
   for (const slot of Object.values(aggregate.phases_ms)) slot.mean = slot.n > 0 ? slot.sum / slot.n : 0;
+  const factory = emptyFactoryScorecardBucket();
+  const repos = new Map();
+  for (const entry of entries) {
+    addFactoryScorecardEntry(factory, entry);
+    const repoId = typeof entry.repo_id === 'string' && entry.repo_id.trim() ? entry.repo_id.trim() :
+      typeof entry.repoId === 'string' && entry.repoId.trim() ? entry.repoId.trim() : 'unknown';
+    if (!repos.has(repoId)) repos.set(repoId, emptyFactoryScorecardBucket());
+    addFactoryScorecardEntry(repos.get(repoId), entry);
+  }
+  aggregate.scorecard = finalizeFactoryScorecardBucket(factory);
+  aggregate.scorecard.repos = Object.fromEntries([...repos.entries()]
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([repo, bucket]) => [repo, finalizeFactoryScorecardBucket(bucket)]));
   return aggregate;
+}
+
+const fmtMoney = value => Number.isFinite(value) ? `$${value.toFixed(4)}` : '-';
+const fmtPct = value => Number.isFinite(value) ? `${value.toFixed(1)}%` : '-';
+const fmtMedian = value => Number.isFinite(value) ? `${Math.round(value * 10) / 10}` : '-';
+const fmtScoreTokens = usage => usage === null || typeof usage !== 'object' || usage.attempts_with_usage === 0
+  ? '-' : `${usage.input ?? '-'} / ${usage.output ?? '-'} / ${usage.cached ?? '-'}`;
+
+// One-screen factory efficiency scorecard over the same filtered journal set.
+export function formatFactoryScorecard(aggregate) {
+  const scorecard = aggregate?.scorecard;
+  if (scorecard === null || typeof scorecard !== 'object') return 'Factory scorecard: unavailable';
+  const lines = [
+    `Factory scorecard: attempts=${scorecard.attempts} merged=${scorecard.merged} ` +
+      `first-pass=${fmtPct(scorecard.first_pass_pct)}`,
+    `Timing: median rounds=${fmtMedian(scorecard.median_rounds)} ` +
+      `total=${Number.isFinite(scorecard.median_total_ms) ? fmtSec(scorecard.median_total_ms) : '-'} ` +
+      `worker=${Number.isFinite(scorecard.median_worker_ms) ? fmtSec(scorecard.median_worker_ms) : '-'}`,
+    `Tokens: worker=${fmtScoreTokens(scorecard.tokens?.worker)} ` +
+      `critic=${fmtScoreTokens(scorecard.tokens?.critic)} arbiter=${fmtScoreTokens(scorecard.tokens?.arbiter)}`,
+    `Cost: cache-hit=${fmtPct(scorecard.cache_hit_pct)} ` +
+      `api-equivalent=${fmtMoney(scorecard.cost?.api_equivalent_usd)} pocket=${fmtMoney(scorecard.cost?.pocket_usd)}`,
+  ];
+  const repos = Object.entries(scorecard.repos ?? {});
+  if (repos.length) {
+    lines.push('Repos:');
+    for (const [repo, slot] of repos) {
+      lines.push(`  ${repo}: attempts=${slot.attempts} merged=${slot.merged} ` +
+        `first-pass=${fmtPct(slot.first_pass_pct)} rounds=${fmtMedian(slot.median_rounds)} ` +
+        `api-equivalent=${fmtMoney(slot.cost?.api_equivalent_usd)} pocket=${fmtMoney(slot.cost?.pocket_usd)}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 export function formatTelemetryReport(aggregate) {

@@ -411,7 +411,7 @@ test('hc observe treats a finished terminal as exited even when its exit code is
     : { stdout: JSON.stringify({ text: 'failure tail' }) });
   const runtime = createWorkerRuntime({ kind: 'hc', exec });
   assert.deepEqual(await runtime.observe({ runtimeId: 't9' }),
-    { state: 'exited', exitCode: 2, tail: 'failure tail' });
+    { state: 'exited', exitCode: 2, usage: { unavailable: true, reason: 'usage_unavailable' }, tail: 'failure tail' });
 });
 
 test('hc observe reports a vanished terminal only for an explicit negative get response', async () => {
@@ -493,8 +493,13 @@ test('subproc spawn runs a print-mode turn directly and observes its determinist
   assert.deepEqual(await runtime.observe({ runtimeId: spawned.runtimeId }), { state: 'working' });
   children[0].stdout.emit('data', 'worker output');
   children[0].emit('exit', 0, null);
-  assert.deepEqual(await runtime.observe({ runtimeId: spawned.runtimeId }),
-    { state: 'done', turn: 1, exitCode: 0, tail: 'worker output' });
+  const terminal = await runtime.observe({ runtimeId: spawned.runtimeId });
+  assert.equal(terminal.state, 'done');
+  assert.equal(terminal.turn, 1);
+  assert.equal(terminal.exitCode, 0);
+  assert.equal(terminal.tail, 'worker output');
+  assert.equal(Number.isFinite(terminal.durationMs), true);
+  assert.deepEqual(terminal.usage, { unavailable: true, reason: 'usage_unavailable' });
   assert.deepEqual(await runtime.observe({ runtimeId: 'missing' }), { state: 'exited' });
 });
 
@@ -554,8 +559,11 @@ test('subproc resume continues in the worktree after a crashed terminal turn', a
   const executor = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash', reasoningLevel: 'medium' };
   const spawned = await runtime.spawn({ ...SPAWN, executor });
   children[0].emit('exit', 9, null);
-  assert.deepEqual(await runtime.observe({ runtimeId: spawned.runtimeId }),
-    { state: 'exited', turn: 1, exitCode: 9 });
+  const crashed = await runtime.observe({ runtimeId: spawned.runtimeId });
+  assert.equal(crashed.state, 'exited');
+  assert.equal(crashed.turn, 1);
+  assert.equal(crashed.exitCode, 9);
+  assert.equal(Number.isFinite(crashed.durationMs), true);
   const resumed = await runtime.resume({ ...SPAWN, executor, runtimeId: spawned.runtimeId });
   assert.equal(resumed.runtimeId, spawned.runtimeId);
   assert.equal(launches.length, 2);
@@ -582,8 +590,11 @@ test('subproc terminal session eviction is bounded without losing the latest exi
   }
   for (const child of children) child.emit('exit', 1, null);
   assert.deepEqual(await runtime.observe({ runtimeId: runtimeIds[0] }), { state: 'exited' });
-  assert.deepEqual(await runtime.observe({ runtimeId: runtimeIds.at(-1) }),
-    { state: 'exited', turn: 1, exitCode: 1 });
+  const latest = await runtime.observe({ runtimeId: runtimeIds.at(-1) });
+  assert.equal(latest.state, 'exited');
+  assert.equal(latest.turn, 1);
+  assert.equal(latest.exitCode, 1);
+  assert.equal(Number.isFinite(latest.durationMs), true);
 });
 
 test('subproc feedback starts a structured continuation turn and stop signals an active child', async () => {
