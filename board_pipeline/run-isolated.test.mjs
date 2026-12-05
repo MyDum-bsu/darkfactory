@@ -2062,8 +2062,7 @@ test('wrapDualDigestClaim tries primary then accepted digests then legacyDigest,
   const seen = [];
   const rawClaim = async filter => {
     seen.push(filter.policyDigest);
-    if (filter.policyDigest === v1) return { taskId: '50', labels: { policy_digest: v1 } };
-    return null;
+    return filter.policyDigest === v1 ? { taskId: '50', labels: { policy_digest: v1 } } : null;
   };
   const claim = mod.wrapDualDigestClaim(rawClaim, {
     primary: v2,
@@ -2096,7 +2095,7 @@ test('wrapDualDigestClaim tries primary then accepted digests then legacyDigest,
   const foreignSeen = [];
   const foreignClaim = mod.wrapDualDigestClaim(async filter => {
     foreignSeen.push(filter.policyDigest);
-    return null;
+    return filter.policyDigest === v2 ? { taskId: '52', labels: { policy_digest: v2 } } : null;
   }, { primary: v2, accepted: [v2, v1], legacyDigest: leg, canUseLegacy: () => true });
   assert.equal(await foreignClaim({ owner: 'o', policyDigest: '9'.repeat(64) }, { token: 't' }), null);
   assert.deepEqual(foreignSeen, ['9'.repeat(64)]);
