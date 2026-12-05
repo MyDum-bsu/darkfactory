@@ -298,6 +298,28 @@ test('parseDevinTranscript enforces ATIF-v1.7, model match, tool allowlist, snap
       },
       { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
     ],
+    // Unattributed failure or incomplete status in the same step invalidates the step's read evidence.
+    ...[
+      { status: 'failed' },
+      { status: 'error' },
+      { status: 'pending' },
+      { ok: false },
+      { exit_code: 1 },
+      { is_error: true },
+    ].map((badUnattributed, idx) => [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: `uerr-${idx}`, function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: {
+          results: [
+            { source_call_id: `uerr-${idx}`, content: '+diff' },
+            badUnattributed,
+          ],
+        },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ]),
   ]) {
     const unverified = mod.parseDevinTranscript(makeAtif({ steps: badSteps }), snap,
       { expectedModel: 'claude-opus-5-5-high', mode: 'critic' });
@@ -837,6 +859,19 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
           { tool_call_id: 'shared1', function_name: 'read', arguments: { file_path: 'diff.patch' } },
         ],
         observation: { results: [{ source_call_id: 'shared1', content: 'export const sum = ...' }] },
+      },
+    ]],
+    ['unattributed-status-failed', [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'd', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: {
+          results: [
+            { source_call_id: 'd', content: '+diff' },
+            { status: 'failed' },
+          ],
+        },
       },
     ]],
   ]) {

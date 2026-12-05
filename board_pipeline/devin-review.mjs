@@ -246,12 +246,15 @@ function hasObservationContent(res) {
   return false;
 }
 
+function isObservationFailedOrIncomplete(res) {
+  return res.is_error === true || Boolean(res.error) ||
+    (res.ok !== undefined && res.ok !== true) ||
+    (res.exit_code !== undefined && res.exit_code !== 0) ||
+    (res.status !== undefined && !COMPLETED_OBSERVATION_STATUSES.has(res.status));
+}
+
 function isCompletedObservation(res) {
-  if (res.is_error === true || Boolean(res.error)) return false;
-  if (res.ok !== undefined && res.ok !== true) return false;
-  if (res.exit_code !== undefined && res.exit_code !== 0) return false;
-  if (res.status !== undefined && !COMPLETED_OBSERVATION_STATUSES.has(res.status)) return false;
-  return hasObservationContent(res);
+  return !isObservationFailedOrIncomplete(res) && hasObservationContent(res);
 }
 
 function completedCallIds(step) {
@@ -260,11 +263,11 @@ function completedCallIds(step) {
   const counts = new Map();
   const succeeded = new Set();
   for (const res of results) {
-    if (!isPlainObject(res)) continue;
+    if (!isPlainObject(res)) return new Set();
     const id = typeof res.source_call_id === 'string' && res.source_call_id.length > 0
       ? res.source_call_id : null;
     if (id === null) {
-      if (res.is_error === true || Boolean(res.error)) return new Set();
+      if (isObservationFailedOrIncomplete(res)) return new Set();
       continue;
     }
     counts.set(id, (counts.get(id) ?? 0) + 1);
