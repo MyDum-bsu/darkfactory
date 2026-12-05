@@ -175,7 +175,7 @@ const PRICE_RULES = Object.freeze([
   [/^claude-opus(?:-|$)/, 'claude-opus'],
   [/^claude-sonnet(?:-|$)/, 'claude-sonnet'],
   [/^gpt-6\.2-sol(?:-|$)/, 'gpt-6.2-sol'],
-  [/^gpt-5(?:-|$)/, 'gpt-5'],
+  [/^gpt-5(?:[.-]|$)/, 'gpt-5'],
   [/^glm-5\.3-flash(?:-|$)/, 'glm-5.3-flash'],
   [/^glm-5\.3(?:-|$)/, 'glm-5.3'],
 ]);
@@ -218,7 +218,8 @@ function inferredBillingMode(role, spec, billingModes) {
   const nestedProvider = provider === 'pi' && rawModel.includes('/') ? rawModel.split('/')[0] : '';
   const model = canonicalPricingModel(spec) ?? '';
   if (SUBSCRIPTION_PROVIDERS.has(provider) || SUBSCRIPTION_PROVIDERS.has(nestedProvider) ||
-      provider === 'openai' && model.startsWith('gpt-6.2-sol') || model.startsWith('gemini-4-')) {
+      (provider === 'openai' || nestedProvider === 'openai') && model.startsWith('gpt-6.2-sol') ||
+      model.startsWith('gemini-4-')) {
     return 'subscription';
   }
   return 'metered_api';
@@ -280,7 +281,7 @@ export function estimateDualCost({ models = {}, tokens = {}, costUsd = null, bil
     apiEquivalent = billed;
   }
   let pocket = null;
-  if (!modes.has('metered_api')) pocket = 0;
+  if (modes.size > 0 && !modes.has('metered_api')) pocket = 0;
   else if (billed !== null) pocket = billed;
   else pocket = meteredEstimate;
   return { api_equivalent_usd: apiEquivalent, pocket_usd: pocket, billing_mode: billingMode };
@@ -474,7 +475,9 @@ export function parseWorkerUsageOutput({ text = null, events = null, terminal = 
     const candidates = [...unique.values()];
     if (candidates.some(candidate => candidate.additive)) {
       let total = null;
-      for (const candidate of candidates) total = mergeUsageCounts(total, candidate.usage);
+      for (const candidate of candidates.filter(candidate => candidate.additive)) {
+        total = mergeUsageCounts(total, candidate.usage);
+      }
       return { ...total, source };
     }
     return { ...candidates.at(-1).usage, source };
