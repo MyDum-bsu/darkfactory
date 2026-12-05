@@ -25,6 +25,16 @@ Enqueue one quiet-by-default owner triage card into the local Telegram outbox. T
 Telegram message and creates no report file when the reflection has no ADOPT_NOW or WATCH items.
 `;
 const ACTIONS = new Set(['queue', 'discuss', 'defer']);
+const CARD_RECEIPT_STATUSES = new Set([
+  'queued',
+  'discuss_requested',
+  'deferred',
+  'no_drafts',
+  'intake_unconfigured',
+  'discussion_unconfigured',
+  'forward_failed',
+  'discussion_failed',
+]);
 
 function typed(code, message) {
   const error = new Error(`${code}: ${message}`);
@@ -319,7 +329,7 @@ export function createEcosystemTriageBridge(options = {}) {
   }
 
   async function finish(callback, payload, status, extra = {}) {
-    recordReceipt(callback, payload, status);
+    if (CARD_RECEIPT_STATUSES.has(status)) recordReceipt(callback, payload, status);
     await answer(callback, status);
     return { handled: true, status, ...extra };
   }

@@ -62,16 +62,18 @@ const bridgeFixture = () => {
   const tokens = new Map();
   const forwarded = [];
   const discussed = [];
+  const receipts = [];
   let counter = 0;
   const bridge = createEcosystemTriageBridge({
     ownerId: 77,
     tokenStore: { putCallbackToken: putToken(tokens), takeCallbackToken: takeToken(tokens) },
+    receiptStore: { enqueue: (key, method, params) => (receipts.push({ key, method, params }), 1) },
     intakeForwarder: async payload => (forwarded.push(payload), { outcome: 'forwarded' }),
     discussionForwarder: async payload => (discussed.push(payload), { outcome: 'discuss' }),
     randomToken: () => (counter += 1, hexToken(counter)),
     now: () => 1_000,
   });
-  return { bridge, tokens, forwarded, discussed };
+  return { bridge, tokens, forwarded, discussed, receipts };
 };
 
 const callback = (data, fromId = 77) => ({
@@ -126,6 +128,29 @@ test('owner-only single-use callback token forwards draft metadata once and neve
   const second = await bridge.handleCallback(callback(queueData));
   assert.equal(second.status, 'already_used_or_expired');
   assert.equal(forwarded.length, 1);
+});
+
+test('unauthorized malformed and replayed callbacks never edit the live triage card', async () => {
+  const { bridge, receipts } = bridgeFixture();
+  const card = bridge.prepareWeeklyReflection(reflection());
+  const queueData = card.buttons[0][0].callback_data;
+
+  const stranger = await bridge.handleCallback(callback(queueData, 12));
+  assert.equal(stranger.status, 'forbidden');
+  assert.deepEqual(receipts, []);
+
+  const malformed = await bridge.handleCallback(callback('er:not-a-token'));
+  assert.equal(malformed.status, 'invalid_callback');
+  assert.deepEqual(receipts, []);
+
+  const first = await bridge.handleCallback(callback(queueData));
+  assert.equal(first.status, 'queued');
+  assert.equal(receipts.length, 1);
+  assert.match(receipts[0].params.text, /queued for human intake/i);
+
+  const replay = await bridge.handleCallback(callback(queueData));
+  assert.equal(replay.status, 'already_used_or_expired');
+  assert.equal(receipts.length, 1);
 });
 
 test('discuss and defer actions are explicit, idempotent, and use separate capabilities', async () => {
@@ -229,8 +254,26 @@ test('telegram adapter forwards owner-confirmed draft references into knowledge 
   };
   const bridge = createTelegramEcosystemTriage(deps);
   const firstCard = bridge.prepareWeeklyReflection(reflection());
-  const first = await bridge.handleCallback(callback(firstCard.buttons[0][0].callback_data));
+  const queueData = firstCard.buttons[0][0].callback_data;
+  const stranger = await bridge.handleCallback(callback(queueData, 12));
+  assert.equal(stranger.status, 'forbidden');
+  assert.equal(store.nextOutbox(), null);
+
+  const first = await bridge.handleCallback(callback(queueData));
   assert.equal(first.status, 'queued');
+  const methods = [];
+  let intakeCard = null;
+  for (let job = store.nextOutbox(); job; job = store.nextOutbox()) {
+    methods.push(job.method);
+    if (job.method === 'sendMessage' && intakeCard === null) intakeCard = job;
+    store.markSent(job, { message_id: 9000 + methods.length });
+  }
+  assert.deepEqual(methods, ['sendMessage', 'editMessageText']);
+  assert.deepEqual(intakeCard.params.reply_markup.inline_keyboard[0].map(row => row.text), ['Add to Roadmap', 'Archive', 'Skip']);
+  assert.match(intakeCard.params.text, /UNTRUSTED INTAKE DATA/);
+  const replay = await bridge.handleCallback(callback(queueData));
+  assert.equal(replay.status, 'already_used_or_expired');
+  assert.equal(store.nextOutbox(), null);
   assert.equal(first.forwardResult.outcome, 'forwarded');
   const sourceKey = `ecosystem-reflection:${'a'.repeat(64)}`;
   const record = store.knowledgeInboxBySourceKey(sourceKey);
@@ -246,9 +289,10 @@ test('telegram adapter forwards owner-confirmed draft references into knowledge 
   assert.equal(second.status, 'queued');
   assert.equal(second.forwardResult.outcome, 'already-present');
   assert.equal(second.forwardResult.inboxId, record.id);
-
-  const intakeCard = store.nextOutbox();
-  assert.equal(intakeCard.method, 'sendMessage');
-  assert.deepEqual(intakeCard.params.reply_markup.inline_keyboard[0].map(row => row.text), ['Add to Roadmap', 'Archive', 'Skip']);
-  assert.match(intakeCard.params.text, /UNTRUSTED INTAKE DATA/);
+  const repeatMethods = [];
+  for (let job = store.nextOutbox(); job; job = store.nextOutbox()) {
+    repeatMethods.push(job.method);
+    store.markSent(job, { message_id: 9100 + repeatMethods.length });
+  }
+  assert.deepEqual(repeatMethods, ['editMessageText']);
 });

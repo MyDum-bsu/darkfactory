@@ -122,6 +122,25 @@ test('invalid evaluator output fails closed and does not consume unseen events',
   assert.equal(second.unseenEventCount, 1);
 });
 
+test('ADOPT_NOW evaluator output fails closed without a portfolio repo or evidence link', async t => {
+  const store = memoryStore(t);
+  store.recordRun({ events: [event('incomplete-adopt', { contentSha256: sha('f'), data: {} })] });
+  for (const output of [
+    { classification: 'ADOPT_NOW', repoId: null, evidenceLinks: ['https://example.com/evidence'] },
+    { classification: 'ADOPT_NOW', repoId: 'darkfactory', evidenceLinks: [] },
+  ]) {
+    await assert.rejects(() => reflectWeekly({ store, weekStart, weekEnd, repos: [{ repoId: 'darkfactory', capabilities: ['node'] }] }, {
+      evaluator: () => output,
+      now: weekEnd,
+    }), /ecosystem_reflection_evaluator_invalid/);
+  }
+  const retry = await reflectWeekly({ store, weekStart, weekEnd, repos: [{ repoId: 'darkfactory', capabilities: ['node'] }] }, {
+    evaluator: () => ({ classification: 'IGNORE', repoId: null, evidenceLinks: [] }),
+    now: weekEnd,
+  });
+  assert.equal(retry.unseenEventCount, 1);
+});
+
 test('offline rule evaluator treats changelog text as data and produces deterministic conservative classifications', async () => {
   const evaluator = createRuleEvaluator();
   const input = {
@@ -136,6 +155,21 @@ test('offline rule evaluator treats changelog text as data and produces determin
   assert.equal(first.repoId, 'darkfactory');
   assert.equal(typeof first.expectedRoi.value, 'string');
   assert.equal(first.breakingChangeRisk === 'low' || first.breakingChangeRisk === 'medium', true);
+});
+
+test('offline rule evaluator never emits ADOPT_NOW without credential-free HTTPS evidence', async () => {
+  const evaluator = createRuleEvaluator();
+  const input = {
+    event: event('evidenceless', {
+      summary: 'security performance deterministic test isolation improvement for node dependencies',
+      data: {},
+    }),
+    repos: [{ repoId: 'darkfactory', capabilities: ['node', 'dependency', 'test'], keywords: ['security'] }],
+    trustBoundary: 'DATA_ONLY',
+  };
+  const result = await evaluator(input);
+  assert.notEqual(result.classification, 'ADOPT_NOW');
+  assert.equal(result.evidenceLinks.length, 0);
 });
 
 test('reflection draft-dir writes only DRAFT artifacts and annotates top adoption candidates', async t => {

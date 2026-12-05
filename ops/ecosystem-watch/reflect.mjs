@@ -227,9 +227,14 @@ function normalizeFinding(raw, event, repos, index) {
   const evidenceInput = Object.hasOwn(source, 'evidenceLinks') ? source.evidenceLinks
     : Object.hasOwn(source, 'evidence_links') ? source.evidence_links : undefined;
   const evidenceLinks = normalizeEvidence(evidenceInput, event);
-  const explicitRepo = source.repoId ?? source.repo_id ?? source.targetRepoId ?? source.target_repo_id;
+  const explicitRepo = Object.hasOwn(source, 'repoId') ? source.repoId
+    : Object.hasOwn(source, 'repo_id') ? source.repo_id
+      : Object.hasOwn(source, 'targetRepoId') ? source.targetRepoId
+        : Object.hasOwn(source, 'target_repo_id') ? source.target_repo_id : undefined;
   const repoId = explicitRepo === null ? null : explicitRepo === undefined ? inferRepo(event, repos) : validRepoIdOrNull(explicitRepo);
   if (repoId !== null && !repos.some(repo => repo.repoId === repoId)) evaluatorInvalid('repoId must belong to the supplied portfolio summary');
+  if (classification === 'ADOPT_NOW' && repoId === null) evaluatorInvalid('ADOPT_NOW requires an affected portfolio repoId');
+  if (classification === 'ADOPT_NOW' && evidenceLinks.length === 0) evaluatorInvalid('ADOPT_NOW requires at least one credential-free HTTPS evidence link');
   const signalScore = source.signalScore ?? source.signal_score ?? (classification === 'ADOPT_NOW' ? 60 : classification === 'WATCH' ? 30 : 0);
   if (!Number.isFinite(signalScore) || signalScore < 0 || signalScore > 100) evaluatorInvalid('signalScore must be finite in range 0..100');
   const finding = {
@@ -335,16 +340,21 @@ export function createRuleEvaluator() {
     const prerelease = /\b(?:alpha|beta|rc| prerelease|preview)\b/.test(haystack) || event.data?.prerelease === true;
     const breaking = /\b(?:breaking change|breaking|major migration|deprecation|removed api)\b/.test(haystack);
     const score = relevance * 20 + benefit - (prerelease ? 25 : 0) - (breaking ? 15 : 0);
-    const classification = relevance > 0 && benefit >= 35 && !breaking && !prerelease ? 'ADOPT_NOW'
+    const evidenceLinks = derivedEvidence(event);
+    const otherwiseAdoptable = relevance > 0 && benefit >= 35 && !breaking && !prerelease;
+    const classification = otherwiseAdoptable && evidenceLinks.length > 0 ? 'ADOPT_NOW'
       : relevance > 0 && (benefit > 0 || breaking) ? 'WATCH' : 'IGNORE';
     const risk = breaking ? 'high' : signals.includes('security') || signals.includes('maintenance') ? 'medium' : 'low';
+    const evidenceNote = otherwiseAdoptable && evidenceLinks.length === 0
+      ? ' No credential-free HTTPS evidence link is available, so the item is held at WATCH.'
+      : '';
     return Object.freeze({
       classification,
       repoId: bestRepo,
       rationale: classification === 'IGNORE'
         ? 'No demonstrated overlap with the supplied portfolio capability summary.'
-        : `Matched portfolio terms [${matchedTerms.slice(0, 5).join(', ')}] with signals [${signals.join(', ') || 'none'}]; deterministic offline heuristic.`,
-      evidenceLinks: derivedEvidence(event),
+        : `Matched portfolio terms [${matchedTerms.slice(0, 5).join(', ')}] with signals [${signals.join(', ') || 'none'}]; deterministic offline heuristic.${evidenceNote}`,
+      evidenceLinks,
       expectedRoi: {
         value: classification === 'ADOPT_NOW' ? 'potentially high' : classification === 'WATCH' ? 'uncertain' : 'negligible',
         unit: 'qualitative',
