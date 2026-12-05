@@ -5,7 +5,7 @@ const { once } = require('node:events');
 const { lstat, readFile, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { isDeepStrictEqual, promisify } = require('node:util');
-const { checkSnapshotTool, isSnapshotTool } = require('./agy-tools.cjs');
+const { checkSnapshotTool, isSnapshotTool, KNOWN_AGY_TOOLS, KNOWN_TOOL_KEYS } = require('./agy-tools.cjs');
 const { createStreamLoopGuard, createWorkerBreaker } = require('./loop-detector.cjs');
 const { classifyProviderFailure, copyProviderEvidence, PROVIDER_REASONS } = require('./provider-failure.cjs');
 const APPROVED_AGY_CRITICS = Object.freeze(
@@ -36,6 +36,9 @@ function isSupportedAgyVersion(raw) {
   return true;
 }
 const LIMIT = 2 * 1024 * 1024;
+const FORBIDDEN_PREFIX = 'review_tool_use_forbidden ';
+const FORBIDDEN_LIMIT = 4096;
+const FORBIDDEN_MAX_KEYS = 32;
 const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_WALL_MS = 1_800_000;
 const MAX_TIMER_MS = 2_147_483_647;
@@ -193,7 +196,7 @@ function guardedLine(accept) {
   };
 }
 
-function monitorAgy(cwd, { snapshotTools = false, loopMode, maxCompactions, provider, model, effort } = {}) {
+function monitorAgy(cwd, { snapshotTools = false, loopMode, maxCompactions, provider, model, effort, agent } = {}) {
   const pin = requestedCritic({ provider, model, effort });
   const checkStep = createAgyStepBreaker(maxCompactions);
   const reader = trackSnapshotReads(cwd, snapshotTools, checkStep);
@@ -220,6 +223,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, maxCompactions, prov
           const { init } = event;
           if (conversation || typeof event.conversation_id !== 'string' || !event.conversation_id ||
               init?.model !== cliModel(pin) || init.cwd !== cwd || init.permission_mode !== 'request-review' ||
+              (agent !== undefined && (typeof agent !== 'string' || !agent.trim() || init.agent !== agent)) ||
               !Array.isArray(init.tools) || !init.tools.every(tool => typeof tool === 'string') ||
               Object.keys(init).some(key => !INIT_FIELDS.has(key))) {
             throw error('agy_init_unattested');
@@ -290,10 +294,10 @@ function parseAgyStream(stream, cwd, options) {
   return monitor.finish();
 }
 
-async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort,
+async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort, agent,
   timeoutMs, idleTimeoutMs, maxWallMs, loopMode, maxCompactions, onProgress, env,
   kill = () => child.kill('SIGKILL') }) {
-  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, loopMode, maxCompactions });
+  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, agent, loopMode, maxCompactions });
   const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   let timeoutReason;
   const timeoutKill = reason => {
@@ -359,8 +363,47 @@ async function guardedReads(boundary, observed) {
   }
 }
 
+function normalizeForbiddenDiagnostic(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Object.hasOwn(raw, 'tool') && !Object.hasOwn(raw, 'keys')) return null;
+  let tool = null;
+  if (raw.tool !== undefined && raw.tool !== null) {
+    if (typeof raw.tool !== 'string') return null;
+    tool = KNOWN_AGY_TOOLS.has(raw.tool) ? raw.tool : 'unknown';
+  }
+  let keys = [];
+  if (raw.keys !== undefined) {
+    if (!Array.isArray(raw.keys)) return null;
+    keys = [...new Set(raw.keys.map(key =>
+      typeof key === 'string' && KNOWN_TOOL_KEYS.has(key) ? key : 'unknown'))]
+      .sort()
+      .slice(0, FORBIDDEN_MAX_KEYS);
+  }
+  return { tool, keys };
+}
+
+async function readForbiddenDiagnostic(boundary) {
+  const path = join(boundary.events, 'forbidden');
+  const st = await lstat(path).catch(() => null);
+  if (!st) return { present: false, forbidden: null };
+  if (!st.isFile() || st.size > FORBIDDEN_LIMIT) return { present: true, forbidden: null };
+  try {
+    const raw = await readFile(path, 'utf8');
+    if (Buffer.byteLength(raw) > FORBIDDEN_LIMIT) return { present: true, forbidden: null };
+    const line = raw.replace(/\r?\n$/, '');
+    if (line.includes('\n') || !line.startsWith(FORBIDDEN_PREFIX)) return { present: true, forbidden: null };
+    const parsed = JSON.parse(line.slice(FORBIDDEN_PREFIX.length));
+    return { present: true, forbidden: normalizeForbiddenDiagnostic(parsed) };
+  } catch {
+    return { present: true, forbidden: null };
+  }
+}
+
 async function failureReason(cause, boundary, diagnostic) {
-  if (boundary && await lstat(join(boundary.events, 'forbidden')).catch(() => null)) return { reason: 'review_tool_use_forbidden' };
+  if (boundary?.events) {
+    const { present, forbidden } = await readForbiddenDiagnostic(boundary);
+    if (present) return { reason: 'review_tool_use_forbidden', ...(forbidden ? { forbidden } : {}) };
+  }
   if (diagnostic.split('\n').includes('agy_snapshot_sandbox_unavailable')) return { reason: 'agy_snapshot_sandbox_unavailable' };
   const reason = cause.reason ?? 'agy_transport_failed';
   if (PROVIDER_REASONS.includes(reason)) {
@@ -398,7 +441,9 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   } catch { throw error('agy_version_unattested'); }
   if (!isSupportedAgyVersion(version.stdout)) throw error('agy_version_unattested');
   await beforeEffect?.();
+  const agent = typeof boundary?.agent === 'string' && boundary.agent.trim() !== '' ? boundary.agent : undefined;
   const args = ['--print', '', '--model', cliModel(pin), '--effort', pin.reasoningLevel,
+    ...(agent ? ['--agent', agent] : []),
     '--mode', 'plan', '--disable-slash-commands', '--settings', settings(cwd, Boolean(boundary)),
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '0s'];
   const command = boundary ? '/usr/bin/python3' : binary;
@@ -418,6 +463,7 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   try {
     const observed = await superviseAgy(child, settled, { cwd, kill, snapshotTools: Boolean(boundary),
       provider: pin.provider, model: pin.model, effort: pin.reasoningLevel,
+      ...(agent ? { agent } : {}),
       idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, maxCompactions, onProgress,
       emit: line => { stdout += line; },
       onInit: () => deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) });
@@ -436,6 +482,7 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
       ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
       ...(failure.resetAtMs === undefined ? {} : { resetAtMs: failure.resetAtMs }),
       ...(failure.status === undefined ? {} : { providerStatus: failure.status }),
+      ...(failure.forbidden === undefined ? {} : { forbidden: failure.forbidden }),
       ...provider,
       ...(shape?.reason === failure.reason ? { diagnostic: shape } : {}) };
   } finally {
@@ -443,6 +490,7 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   }
 }
 
-module.exports = { parseAgyStream, runAgy, superviseAgy, createAgyStepBreaker, resolveAgyTimeouts, classifyProviderFailure,
+module.exports = { parseAgyStream, monitorAgy, runAgy, superviseAgy, createAgyStepBreaker, resolveAgyTimeouts,
+  classifyProviderFailure, normalizeForbiddenDiagnostic,
   DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_WALL_MS, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
   APPROVED_AGY_CRITICS, NEON_CRITIC, approvedCritic, requestedCritic };
