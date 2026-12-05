@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { validatePolicyContract } from '../board_pipeline/config-compiler.mjs';
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = fileURLToPath(new URL('./fleet-switch-role.mjs', import.meta.url));
@@ -148,6 +149,55 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
   assert.equal(override.worker.model, 'claude-opus-5-5-high');
   assert.equal(override.critic.model, 'gpt-6-2-astra-high');
   assert.equal(override.arbiter.model, 'swe-2-1-high');
+  // Linking into policy.json makes the reported after roles effective on the next launch.
+  const linkedPolicy = JSON.parse(await readFile(policyPath, 'utf8'));
+  assert.equal(linkedPolicy.roleRoutingPath, routingPath);
+  const effectiveAfter = (await validatePolicyContract(linkedPolicy, { policyFile: policyPath })).effectivePolicy;
+  assert.equal(effectiveAfter.bb.model, out.after.worker.model);
+  assert.equal(effectiveAfter.profiles.unit.review.model, out.after.critic.model);
+  assert.equal(effectiveAfter.arbiter.model, out.after.arbiter.model);
+
+  // Subsequent switch on the already-linked routing file updates roles.json without rewriting policy.json.
+  const linkedPolicyBytes = await readFile(policyPath, 'utf8');
+  const { stdout: secondOutRaw } = await execFileAsync(process.execPath, [
+    CLI_PATH,
+    '--policy', policyPath,
+    '--routing-file', routingPath,
+    '--worker', 'devin/gpt-6-2-astra-high',
+    '--critic', 'devin/swe-2-1-high',
+    '--arbiter', 'devin/claude-opus-5-5-high',
+    '--json',
+  ]);
+  const secondOut = JSON.parse(secondOutRaw);
+  assert.equal(secondOut.policyDigestChanged, false);
+  assert.equal(await readFile(policyPath, 'utf8'), linkedPolicyBytes);
+  const effectiveSecond = (await validatePolicyContract(
+    JSON.parse(await readFile(policyPath, 'utf8')),
+    { policyFile: policyPath },
+  )).effectivePolicy;
+  assert.equal(effectiveSecond.bb.model, 'gpt-6-2-astra-high');
+  assert.equal(effectiveSecond.profiles.unit.review.model, 'swe-2-1-high');
+  assert.equal(effectiveSecond.arbiter.model, 'claude-opus-5-5-high');
+
+  // Switching a role on a policy that already has roleRoutingPath (without passing --routing-file) updates the linked routing file so the switch takes effect.
+  const { stdout: implicitOutRaw } = await execFileAsync(process.execPath, [
+    CLI_PATH,
+    '--policy', policyPath,
+    '--worker', 'devin/claude-opus-5-5-high',
+    '--critic', 'devin/gpt-6-2-astra-high',
+    '--arbiter', 'devin/swe-2-1-high',
+    '--json',
+  ]);
+  const implicitOut = JSON.parse(implicitOutRaw);
+  assert.equal(implicitOut.targetPath, routingPath);
+  assert.equal(implicitOut.policyDigestChanged, false);
+  const effectiveImplicit = (await validatePolicyContract(
+    JSON.parse(await readFile(policyPath, 'utf8')),
+    { policyFile: policyPath },
+  )).effectivePolicy;
+  assert.equal(effectiveImplicit.bb.model, 'claude-opus-5-5-high');
+  assert.equal(effectiveImplicit.profiles.unit.review.model, 'gpt-6-2-astra-high');
+  assert.equal(effectiveImplicit.arbiter.model, 'swe-2-1-high');
 
   // Same-family collision fails with exit 2 and never touches routingPath.
   const beforeRouting = await readFile(routingPath, 'utf8');
@@ -207,6 +257,22 @@ test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routi
     '--policy', policyPath, '--routing-file', join(dir, 'handoff', 'roles.json'),
     '--worker', 'devin/claude-opus-5-5-high',
   ]), /path_inside_worktree/);
+
+  // Sibling routing file in the common parent of wt and handoff is outside both writable dirs and must be accepted.
+  const siblingRouting = join(dir, 'sibling-roles.json');
+  const siblingRes = await mod.runSwitchRole([
+    '--policy', policyPath,
+    '--routing-file', siblingRouting,
+    '--worker', 'devin/claude-opus-5-5-high',
+    '--critic', 'devin/gpt-6-2-astra-high',
+    '--arbiter', 'devin/swe-2-1-high',
+  ]);
+  assert.equal(siblingRes.targetPath, siblingRouting);
+  const siblingLoaded = (await validatePolicyContract(
+    JSON.parse(await readFile(policyPath, 'utf8')),
+    { policyFile: policyPath },
+  )).effectivePolicy;
+  assert.equal(siblingLoaded.bb.model, 'claude-opus-5-5-high');
 
   // --upgrade-v2 with --routing-file links roleRoutingPath into policy.json and writes roles.json atomically.
   const routingPath = join(ops, 'linked-roles.json');

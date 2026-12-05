@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { completedRounds, createProviderCircuitBreaker, createProviderDispatchHooks,
-  launchProject, probeProviderAndClearQuarantine } from './factory-dispatch.mjs';
+  launchProject, loadFleet, probeProviderAndClearQuarantine } from './factory-dispatch.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -313,4 +313,130 @@ test('launchProject hot-reloads valid between-card policy and roleRoutingPath up
     /fleet_policy_invalid/,
   );
   assert.equal(launches.length, 3);
+});
+
+test('launchProject reload rejects roleRoutingPath placed inside another enrolled project writable directory', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'df-fleet-cross-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const opsDir = join(dir, 'ops');
+  const swDir = join(dir, 'switch');
+  await mkdir(opsDir, { recursive: true });
+  await mkdir(swDir, { mode: 0o700 });
+  const brief = join(opsDir, 'brief.md');
+  const reviewPrompt = join(opsDir, 'review.md');
+  const reviewGate = join(opsDir, 'gate.json');
+  const routes = join(opsDir, 'routes.json');
+  const killSwitch = join(swDir, 'pilot.switch');
+  const docsPath = join(dir, 'herdr-spaces.json');
+  await writeFile(brief, 'brief\n');
+  await writeFile(reviewPrompt, 'review\n');
+  await writeFile(reviewGate, '{}\n');
+  await writeFile(routes, '{"routes":[]}\n');
+  await writeFile(killSwitch, 'run\n', { mode: 0o600 });
+
+  const makeEnrolledProject = async name => {
+    const repoDir = join(dir, `${name}-repo`);
+    const worktree = join(dir, `${name}-wt`);
+    const handoffDir = join(dir, `${name}-handoff`);
+    const state = join(dir, `${name}-state`);
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(handoffDir, { recursive: true });
+    await mkdir(state, { mode: 0o700 });
+    await execFileAsync('git', ['init', '-b', 'main', repoDir]);
+    await execFileAsync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+    await execFileAsync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+    await writeFile(join(repoDir, 'f.txt'), `${name}\n`);
+    await execFileAsync('git', ['-C', repoDir, 'add', 'f.txt']);
+    await execFileAsync('git', ['-C', repoDir, 'commit', '-m', 'init']);
+    const sha = (await execFileAsync('git', ['-C', repoDir, 'rev-parse', 'HEAD'])).stdout.trim();
+    await execFileAsync('git', ['-C', repoDir, 'worktree', 'add', '-b', 'feat', worktree, 'main']);
+    const makePolicy = (extra = {}) => ({
+      version: 1,
+      scope: 'pilot',
+      channel: `pilot-${name}`,
+      owner: 'owner',
+      label: { key: 'queue', value: name },
+      boardUrl: 'http://127.0.0.1:44200/api/board',
+      pilot: { enabled: true, live: false, channel: `pilot-${name}`, killSwitch },
+      brief,
+      reviewPrompt,
+      reviewGate,
+      handoffDir,
+      bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: `proj_${name}` },
+      arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+      route: { worktree, base: sha, repoId: name, policyVersion: 1, checkProfile: 'unit', finish: 'verified' },
+      profiles: {
+        unit: {
+          branch: 'feat',
+          review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+          checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['true'], cwd: '.', timeoutMs: 10 }],
+        },
+      },
+      ...extra,
+    });
+    const policyPath = join(opsDir, `policy-${name}.json`);
+    await writeFile(policyPath, JSON.stringify(makePolicy(), null, 2), { mode: 0o600 });
+    return { name, repoDir, worktree, handoffDir, state, policyPath, makePolicy };
+  };
+
+  const projA = await makeEnrolledProject('alpha');
+  const projB = await makeEnrolledProject('beta');
+  await writeFile(docsPath, JSON.stringify({
+    'herdr-app': { value: { spaces: [
+      { id: 'sp-alpha', name: 'alpha', folder: projA.repoDir, repo_id: 'alpha' },
+      { id: 'sp-beta', name: 'beta', folder: projB.repoDir, repo_id: 'beta' },
+    ] } },
+  }));
+  const fleetYaml = join(opsDir, 'fleet.yaml');
+  await writeFile(fleetYaml, [
+    'intervalMs: 1000',
+    'projects:',
+    ...[projA, projB].flatMap(p => [
+      `  - repo_id: ${p.name}`,
+      `    repo_dir: ${p.repoDir}`,
+      `    herdr_space_name: ${p.name}`,
+      `    channel: pilot-${p.name}`,
+      `    policy: ${p.policyPath}`,
+      `    state: ${p.state}`,
+      `    worktree: ${p.worktree}`,
+    ]),
+  ].join('\n'));
+
+  const fleet = await loadFleet(fleetYaml);
+  const alpha = fleet.projects.find(p => p.repo_id === 'alpha');
+  const launches = [];
+  const fakeFactory = async argv => { launches.push(argv); return { code: 0 }; };
+
+  // Valid routing file in beta's worktree, handoffDir, state, or repoDir must be rejected on reload of alpha.
+  const validOverride = JSON.stringify({
+    worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
+    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+  });
+  for (const [label, targetDir] of [
+    ['beta worktree', projB.worktree],
+    ['beta handoffDir', projB.handoffDir],
+    ['beta state', projB.state],
+    ['beta repoDir', projB.repoDir],
+  ]) {
+    const evilRoles = join(targetDir, 'roles.json');
+    await writeFile(evilRoles, validOverride, { mode: 0o600 });
+    const prevBytes = alpha.bytes;
+    await writeFile(projA.policyPath, JSON.stringify(projA.makePolicy({ roleRoutingPath: evilRoles }), null, 2), { mode: 0o600 });
+    await assert.rejects(
+      launchProject(alpha, { factory: fakeFactory, docsPath, log: () => {} }),
+      /fleet_policy_invalid/,
+      `must reject roleRoutingPath inside ${label}`,
+    );
+    assert.equal(alpha.bytes, prevBytes, `cached bytes must stay intact on rejected ${label}`);
+  }
+  assert.equal(launches.length, 0);
+
+  // Control: a sibling routing file outside every enrolled project's writable directories reloads cleanly.
+  const safeRoles = join(dir, 'alpha-roles.json');
+  await writeFile(safeRoles, validOverride, { mode: 0o600 });
+  await writeFile(projA.policyPath, JSON.stringify(projA.makePolicy({ roleRoutingPath: safeRoles }), null, 2), { mode: 0o600 });
+  await launchProject(alpha, { factory: fakeFactory, docsPath, log: () => {} });
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0][launches[0].indexOf('--model') + 1], 'claude-opus-5-5-high');
 });

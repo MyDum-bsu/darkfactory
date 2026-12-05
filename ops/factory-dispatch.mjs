@@ -68,15 +68,19 @@ export async function loadFleet(path, { allowLive = false } = {}) {
   // No aliasing across registrations, including controller state or submission
   // inboxes placed under another project's writable checkout.
   const reserved = enrolled.flatMap(p => [p.worktree, p.state, p.policyData.handoffDir]);
+  const allWritable = [...reserved, ...enrolled.map(p => p.repo_dir)];
   const operatorFiles = [path, ...enrolled.flatMap(p => [
     p.policy, ...(p.policyData.roleRoutingPath ? [p.policyData.roleRoutingPath] : []),
   ])];
   if (new Set(enrolled.map(p => p.repo_id)).size !== enrolled.length ||
       new Set(enrolled.map(p => p.repo_dir)).size !== enrolled.length ||
       reserved.some((dir, i) => reserved.slice(i + 1).some(other => overlaps(dir, other)) ||
-        operatorFiles.some(file => inside(dir, file)) || enrolled.some(p => overlaps(dir, p.repo_dir)))) {
+        enrolled.some(p => overlaps(dir, p.repo_dir))) ||
+      allWritable.some(dir => operatorFiles.some(file => inside(dir, file)))) {
     fail('fleet_paths_overlap');
   }
+  const fleetReservedDirs = Object.freeze([...new Set(allWritable)]);
+  for (const p of enrolled) p.fleetReservedDirs = fleetReservedDirs;
   return { projects: enrolled, intervalMs, pool };
 }
 
@@ -313,7 +317,27 @@ async function recordProviderFailure(p, error, providerBreaker) {
   if (provider) await providerBreaker.recordFailure(provider, code);
 }
 
-async function validateReloadedPolicy(p, freshBytes, { allowLive }) {
+function projectReservedDirs(p, extraReserved, handoffDir) {
+  const allReserved = [...new Set([
+    ...(extraReserved ?? []),
+    ...(p.fleetReservedDirs ?? []),
+    p.worktree,
+    p.state,
+    p.policyData?.handoffDir,
+    handoffDir,
+    p.repo_dir,
+  ].filter(Boolean))];
+  const contractAliases = allReserved.filter(dir => dir !== p.worktree && dir !== handoffDir);
+  return { allReserved, contractAliases };
+}
+
+function assertOperatorFilesOutside(files, reservedDirs) {
+  for (const file of files) {
+    if (file && reservedDirs.some(dir => inside(dir, file))) fail('fleet_policy_invalid');
+  }
+}
+
+async function validateReloadedPolicy(p, freshBytes, { allowLive, reservedDirs }) {
   try {
     await canonicalPolicyPath(p.policy, 'file');
     const policy = JSON.parse(freshBytes);
@@ -328,9 +352,23 @@ async function validateReloadedPolicy(p, freshBytes, { allowLive }) {
     if (p.policyData?.handoffDir !== undefined && policy.handoffDir !== p.policyData.handoffDir) {
       fail('fleet_policy_invalid');
     }
+    const { allReserved, contractAliases } = projectReservedDirs(p, reservedDirs, policy.handoffDir);
     const contract = await validatePolicyContract(policy, {
-      policyFile: p.policy, cli: { daemon: true, worktree: p.worktree }, env: process.env,
+      policyFile: p.policy,
+      worktreeAliases: contractAliases,
+      cli: { daemon: true, worktree: p.worktree },
+      env: process.env,
     });
+    const operatorFiles = [
+      p.policy,
+      policy.roleRoutingPath,
+      policy.brief,
+      policy.reviewPrompt,
+      policy.reviewGate,
+      ...(policy.reviewGate ? [join(dirname(policy.reviewGate), 'routes.json')] : []),
+      ...Object.values(policy.reviewSkillFiles ?? {}),
+    ];
+    assertOperatorFilesOutside(operatorFiles, allReserved);
     const effective = contract.effectivePolicy ?? policy;
     await operatorReviewSetup(effective);
     const roleRoutingBytes = policy.roleRoutingPath !== undefined
@@ -341,10 +379,10 @@ async function validateReloadedPolicy(p, freshBytes, { allowLive }) {
   }
 }
 
-async function resolveEffectivePolicy(p, { allowLive, log }) {
+async function resolveEffectivePolicy(p, { allowLive, log, reservedDirs }) {
   const freshBytes = await readFile(p.policy, 'utf8');
   if (freshBytes !== p.bytes) {
-    const reloaded = await validateReloadedPolicy(p, freshBytes, { allowLive });
+    const reloaded = await validateReloadedPolicy(p, freshBytes, { allowLive, reservedDirs });
     p.bytes = freshBytes;
     p.policyData = reloaded.policy;
     p.effectivePolicy = reloaded.effective;
@@ -359,8 +397,8 @@ async function resolveEffectivePolicy(p, { allowLive, log }) {
   }
   try {
     await canonicalPolicyPath(current.roleRoutingPath, 'file');
-    if (overlaps(p.worktree, current.roleRoutingPath) ||
-        (current.handoffDir && overlaps(current.handoffDir, current.roleRoutingPath))) {
+    const { allReserved } = projectReservedDirs(p, reservedDirs, current.handoffDir);
+    if (allReserved.some(dir => overlaps(dir, current.roleRoutingPath))) {
       fail('fleet_policy_invalid');
     }
     const freshRouting = await readFile(current.roleRoutingPath, 'utf8');
@@ -379,8 +417,8 @@ async function resolveEffectivePolicy(p, { allowLive, log }) {
 }
 
 export async function launchProject(p, { allowLive = false, factory = runFactory, docsPath, signal,
-  providerBreaker, log = line => console.log(line) } = {}) {
-  const effectivePolicy = await resolveEffectivePolicy(p, { allowLive, log });
+  providerBreaker, reservedDirs, log = line => console.log(line) } = {}) {
+  const effectivePolicy = await resolveEffectivePolicy(p, { allowLive, log, reservedDirs });
   const quarantined = await quarantinedProvider({ ...p, policyData: effectivePolicy }, providerBreaker);
   if (quarantined) throw Object.assign(new Error('provider_quarantined'), { code: 'provider_quarantined', provider: quarantined });
   if (await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
@@ -455,7 +493,10 @@ async function main(argv) {
     emit: async event => writeFile(providerEventsPath, `${JSON.stringify(event)}\n`, { flag: 'a', mode: 0o600 }),
   });
   const rounds = completedRounds(fleet.projects[0].state, fleet.projects.length);
-  const providerHooks = createProviderDispatchHooks({ providerBreaker, launchOptions: opts });
+  const providerHooks = createProviderDispatchHooks({
+    providerBreaker,
+    launchOptions: { ...opts, reservedDirs: fleet.projects[0]?.fleetReservedDirs },
+  });
   const d = createDispatcher({ ...fleet, poll: providerHooks.poll, launch: providerHooks.launch,
     onError: (p, e) => {
       rounds.error();

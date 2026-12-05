@@ -237,23 +237,33 @@ function parseToolArgs(call) {
   return isPlainObject(raw) ? raw : null;
 }
 
-function failedCallIds(step) {
-  const failed = new Set();
+function completedCallIds(step) {
   const results = step?.observation?.results;
-  if (!Array.isArray(results)) return failed;
+  if (!Array.isArray(results) || results.length === 0) return new Set();
+  const succeeded = new Set();
+  const failed = new Set();
   for (const res of results) {
-    if (isPlainObject(res) && (res.is_error === true || Boolean(res.error))) {
-      if (typeof res.source_call_id === 'string') failed.add(res.source_call_id);
-      else failed.add('*');
+    if (!isPlainObject(res)) continue;
+    const isErr = res.is_error === true || Boolean(res.error) ||
+      res.status === 'error' || res.status === 'failed';
+    const id = typeof res.source_call_id === 'string' && res.source_call_id.length > 0
+      ? res.source_call_id : null;
+    if (isErr) {
+      failed.add(id ?? '*');
+    } else if (id !== null) {
+      succeeded.add(id);
     }
   }
-  return failed;
+  if (failed.has('*')) return new Set();
+  for (const id of failed) succeeded.delete(id);
+  return succeeded;
 }
 
 function validateStepTools(step, roots, mode, verifiedReads) {
   if (step.tool_calls === undefined || step.tool_calls === null) return 0;
   if (!Array.isArray(step.tool_calls)) throw new ReviewDenied('devin_export_invalid');
-  const failed = failedCallIds(step);
+  const completed = completedCallIds(step);
+  const fromAgent = step.source === 'agent';
   let count = 0;
   for (const call of step.tool_calls) {
     if (!isPlainObject(call)) throw new ReviewDenied('devin_export_invalid');
@@ -273,9 +283,9 @@ function validateStepTools(step, roots, mode, verifiedReads) {
     }
     if (toolName === 'read') {
       if (readPath === null) throw forbiddenError('review_tool_use_forbidden', toolName, args);
-      const id = typeof call.tool_call_id === 'string' ? call.tool_call_id : null;
-      const errored = failed.has('*') || (id !== null && failed.has(id));
-      if (!errored) verifiedReads.push(readPath);
+      const id = typeof call.tool_call_id === 'string' && call.tool_call_id.length > 0
+        ? call.tool_call_id : null;
+      if (fromAgent && id !== null && completed.has(id)) verifiedReads.push(readPath);
     }
   }
   return count;

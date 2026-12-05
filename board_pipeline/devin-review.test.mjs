@@ -147,10 +147,17 @@ test('parseDevinTranscript enforces ATIF-v1.7, model match, tool allowlist, snap
         source: 'agent',
         model_name: 'claude-opus-5-5-high',
         tool_calls: [
-          { function_name: 'grep', arguments: { search_path: 'candidate', pattern: 'sum' } },
-          { function_name: 'find_file_by_name', arguments: { directory: '.', pattern: '*.js' } },
-          { function_name: 'read', arguments: { file_path: join(snap, 'diff.patch') } },
+          { tool_call_id: 'g1', function_name: 'grep', arguments: { search_path: 'candidate', pattern: 'sum' } },
+          { tool_call_id: 'f1', function_name: 'find_file_by_name', arguments: { directory: '.', pattern: '*.js' } },
+          { tool_call_id: 'r1', function_name: 'read', arguments: { file_path: join(snap, 'diff.patch') } },
         ],
+        observation: {
+          results: [
+            { source_call_id: 'g1', content: 'candidate/sum.js:1' },
+            { source_call_id: 'f1', content: 'candidate/sum.js' },
+            { source_call_id: 'r1', content: '+export const sum = (a, b) => a + b;' },
+          ],
+        },
       },
       { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
     ],
@@ -158,6 +165,62 @@ test('parseDevinTranscript enforces ATIF-v1.7, model match, tool allowlist, snap
   }), snap, { expectedModel: 'claude-opus-5-5-high', mode: 'critic' });
   assert.deepEqual(withSearch.verifiedReads, ['diff.patch']);
   assert.equal(withSearch.usage, null);
+
+  // Unobserved, unattributed, mismatched-id, or non-agent reads are NEVER credited in verifiedReads.
+  for (const badSteps of [
+    // No observation at all.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'r1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Empty observation results.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'r1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Mismatched source_call_id.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ tool_call_id: 'r1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'other', content: '+diff' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Missing tool_call_id on read call.
+    [
+      {
+        source: 'agent',
+        model_name: 'claude-opus-5-5-high',
+        tool_calls: [{ function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'r1', content: '+diff' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+    // Non-agent step attempting to claim a diff read.
+    [
+      {
+        source: 'user',
+        tool_calls: [{ tool_call_id: 'r1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+        observation: { results: [{ source_call_id: 'r1', content: '+diff' }] },
+      },
+      { source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(passVerdict) },
+    ],
+  ]) {
+    const unverified = mod.parseDevinTranscript(makeAtif({ steps: badSteps }), snap,
+      { expectedModel: 'claude-opus-5-5-high', mode: 'critic' });
+    assert.deepEqual(unverified.verifiedReads, []);
+  }
 
   // Arbiter mode forbids ALL tools, including read.
   assert.throws(() => mod.parseDevinTranscript(makeAtif(), snap,
@@ -557,7 +620,8 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
             source: 'agent',
             model_name: 'claude-opus-5-5-high',
             message: 'Checking round.patch',
-            tool_calls: [{ function_name: 'read', arguments: { file_path: 'round.patch' } }],
+            tool_calls: [{ tool_call_id: 'rc1', function_name: 'read', arguments: { file_path: 'round.patch' } }],
+            observation: { results: [{ source_call_id: 'rc1', content: '+Number(a) + Number(b)' }] },
           },
           {
             source: 'agent',
@@ -636,6 +700,50 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
       {
         ...base,
         task_id: '79',
+        candidate_sha: round2Sha,
+        subject_digest,
+        executor: { provider: 'acp-devin', model: 'swe-2-1-high' },
+      },
+      { review: devinOpus },
+    ),
+    { reason: 'devin_diff_unread' },
+  );
+
+  // Unobserved read of diff.patch (tool_calls without observation.results) fails PASS with devin_diff_unread.
+  const unobservedReadRunner = mod.isolatedDevinReviewRunner({
+    journal,
+    sandbox: fakeSandbox,
+    devinTransport: async req => ({
+      code: 0,
+      cwd: req.snapshot,
+      exportJson: makeAtif({
+        model: 'claude-opus-5-5-high',
+        steps: [
+          {
+            source: 'agent',
+            model_name: 'claude-opus-5-5-high',
+            tool_calls: [{ tool_call_id: 'u1', function_name: 'read', arguments: { file_path: 'diff.patch' } }],
+          },
+          {
+            source: 'agent',
+            model_name: 'claude-opus-5-5-high',
+            message: JSON.stringify({
+              verdict: 'PASS',
+              summary: 'Unobserved read.',
+              findings: [],
+              checked_invariants: ['diff'],
+              subject_digest,
+            }),
+          },
+        ],
+      }),
+    }),
+  });
+  await assert.rejects(
+    unobservedReadRunner(
+      {
+        ...base,
+        task_id: '80',
         candidate_sha: round2Sha,
         subject_digest,
         executor: { provider: 'acp-devin', model: 'swe-2-1-high' },

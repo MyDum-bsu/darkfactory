@@ -79,7 +79,9 @@ async function canonicalTargetFile(path, forbiddenDirs) {
   if (typeof path !== 'string' || !isAbsolute(path)) fail('path_not_absolute');
   if (normalize(path) !== path || path.endsWith('/')) fail('non_canonical_or_symlink_path');
   const parent = await canonicalPolicyPath(dirname(path), 'dir');
-  if (forbiddenDirs.some(dir => dir && overlaps(dir, parent))) fail('path_inside_worktree');
+  if (forbiddenDirs.some(dir => dir && (inside(dir, parent) || overlaps(dir, path)))) {
+    fail('path_inside_worktree');
+  }
   const st = await lstat(path).catch(err => (err.code === 'ENOENT' ? null : fail('non_canonical_or_symlink_path')));
   if (st) {
     if (st.isSymbolicLink()) fail('non_canonical_or_symlink_path');
@@ -200,23 +202,25 @@ export async function switchFleetRole(values, { env = process.env } = {}) {
   let routingPayload = null;
   let afterEffective;
 
-  if (values['routing-file'] !== undefined) {
-    targetPath = await canonicalTargetFile(values['routing-file'], [beforeContract.worktree, beforeContract.handoff]);
+  const effectiveRoutingFile = values['routing-file'] ??
+    (Object.keys(overrides).length > 0 ? rawPolicy.roleRoutingPath : undefined);
+
+  if (effectiveRoutingFile !== undefined) {
+    targetPath = await canonicalTargetFile(effectiveRoutingFile, [beforeContract.worktree, beforeContract.handoff]);
     const existing = await loadExistingRoutingFile(targetPath);
     routingPayload = { ...existing, ...overrides };
-    const candidateBase = upgradeV2
-      ? { ...rawPolicy, policyDigestVersion: 2, roleRoutingPath: targetPath }
-      : { ...rawPolicy };
+    const needsPolicyLink = rawPolicy.roleRoutingPath !== targetPath ||
+      (upgradeV2 && rawPolicy.policyDigestVersion !== 2);
+    const candidateBase = {
+      ...rawPolicy,
+      ...(upgradeV2 ? { policyDigestVersion: 2 } : {}),
+      roleRoutingPath: targetPath,
+    };
     const baseWithoutPath = { ...candidateBase };
     delete baseWithoutPath.roleRoutingPath;
     afterEffective = applyRoleRoutingOverride(baseWithoutPath, routingPayload);
-    if (candidateBase.roleRoutingPath !== undefined) {
-      afterEffective.roleRoutingPath = candidateBase.roleRoutingPath;
-    }
-    if (upgradeV2) {
-      afterEffective.policyDigestVersion = 2;
-      afterPolicyForWrite = candidateBase;
-    }
+    afterEffective.roleRoutingPath = targetPath;
+    if (needsPolicyLink) afterPolicyForWrite = candidateBase;
     const validateTarget = { ...afterEffective };
     delete validateTarget.roleRoutingPath;
     await validatePolicyContract(validateTarget, { policyFile: policyPath, env });
