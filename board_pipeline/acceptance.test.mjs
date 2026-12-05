@@ -1119,3 +1119,91 @@ test('acceptHeld sealAndComplete: неаттестованный арбитр к
     assert.equal(sealed.reason, 'arbiter_mismatch', JSON.stringify(arbiter));
   }
 });
+
+test('acceptHeld admits Devin Pro critics with DEVIN_ISOLATION and rejects wrong isolation', async () => {
+  const policyMod = await import('./review-policy.mjs');
+  assert.equal(typeof policyMod.DEVIN_ISOLATION, 'string');
+  const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinWorker = { provider: 'devin', model: 'swe-2-1-high' };
+
+  const runCase = async isolation => {
+    const journal = await tmpJournal();
+    const transcriptFile = 'review-devin.json';
+    const transcriptBytes = Buffer.from('{"schema_version":"ATIF-v1.7"}');
+    await writeFile(path.join(journal, transcriptFile), transcriptBytes, { mode: 0o600 });
+    const transcriptSha = createHash('sha256').update(transcriptBytes).digest('hex');
+    const base = neonPorts(journal);
+    base.ports.review = async binding => ({
+      verdict: 'REVIEW_OK',
+      status: 'PASS',
+      summary: 'All checks match spec',
+      findings: [],
+      checked_invariants: ['spec'],
+      task: binding.task_id,
+      sha: binding.candidate_sha,
+      tree_sha: 'b'.repeat(40),
+      subject_digest: binding.subject_digest,
+      checkpoint: transcriptSha.slice(0, 32),
+      transcript_sha256: transcriptSha,
+      transcript_file: transcriptFile,
+      actual: devinOpus,
+      isolation,
+    });
+    const pol = neonPolicy();
+    pol.profiles.test.review = devinOpus;
+    pol.profiles.test.arbiter = devinAstra;
+    return acceptHeld({
+      attempt: neonAttempt({
+        executor: devinWorker,
+        arbiter: devinAstra,
+        triad: { worker: devinWorker, critic: devinOpus, arbiter: devinAstra },
+      }),
+      submission: heldSubmission(),
+      policy: pol,
+      journal,
+      ports: base.ports,
+    });
+  };
+
+  const ok = await runCase(policyMod.DEVIN_ISOLATION);
+  assert.equal(ok.outcome, 'verified', ok.reason ?? '');
+  const badDocker = await runCase('docker-ro-v1');
+  assert.equal(badDocker.outcome, 'hold');
+  assert.equal(badDocker.reason, 'review_isolation_missing');
+  const badNeon = await runCase(NEON_ISOLATION);
+  assert.equal(badNeon.outcome, 'hold');
+  assert.equal(badNeon.reason, 'review_isolation_missing');
+});
+
+test('acceptHeld verifies dual acceptedDigests on seal while still failing on live label drift', async () => {
+  const v2Digest = 'e'.repeat(64);
+  const v1Digest = 'f'.repeat(64);
+  const foreignDigest = '0'.repeat(64);
+
+  const runSeal = async ({ attemptDigest, liveDigest, acceptedDigests }) => {
+    const journal = await tmpJournal();
+    const { ports } = neonPorts(journal);
+    const origLabels = ports.board.labels;
+    ports.board.labels = async id => ({ ...(await origLabels(id)), policy_digest: liveDigest });
+    const pol = neonPolicy();
+    pol.digest = v2Digest;
+    pol.acceptedDigests = acceptedDigests;
+    return acceptHeld({
+      attempt: neonAttempt({ policy_digest: attemptDigest }),
+      submission: heldSubmission(),
+      policy: pol,
+      journal,
+      ports,
+    });
+  };
+
+  const okV1 = await runSeal({ attemptDigest: v1Digest, liveDigest: v1Digest, acceptedDigests: [v2Digest, v1Digest] });
+  assert.equal(okV1.outcome, 'verified', okV1.reason ?? '');
+  const driftLive = await runSeal({ attemptDigest: v1Digest, liveDigest: v2Digest, acceptedDigests: [v2Digest, v1Digest] });
+  assert.equal(driftLive.outcome, 'hold');
+  assert.equal(driftLive.reason, 'policy_digest_drift');
+  const driftForeign = await runSeal({ attemptDigest: foreignDigest, liveDigest: foreignDigest, acceptedDigests: [v2Digest, v1Digest] });
+  assert.equal(driftForeign.outcome, 'hold');
+  assert.equal(driftForeign.reason, 'policy_digest_drift');
+});

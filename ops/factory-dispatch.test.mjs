@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { completedRounds, createProviderCircuitBreaker, createProviderDispatchHooks,
-  probeProviderAndClearQuarantine } from './factory-dispatch.mjs';
+  launchProject, probeProviderAndClearQuarantine } from './factory-dispatch.mjs';
+
+const execFileAsync = promisify(execFile);
 
 test('only a returned scheduler pass atomically advances the completed-round receipt', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'round-'));
@@ -157,4 +161,135 @@ test('review provider auth failure quarantines the review provider rather than t
   assert.equal(await breaker.isQuarantined('agy'), false);
   assert.equal(events.length, 1);
   assert.equal(events[0].provider, 'google');
+});
+
+async function hotReloadFixture(t) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'dispatch-reload-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repoDir = join(dir, 'repo');
+  const worktree = join(dir, 'wt');
+  const state = join(dir, 'state');
+  const handoff = join(dir, 'handoff');
+  const opsDir = join(dir, 'ops');
+  const swDir = join(dir, 'switch');
+  for (const d of [repoDir, state, handoff, opsDir]) await mkdir(d, { recursive: true });
+  await mkdir(swDir, { mode: 0o700 });
+  const git = (cwd, ...args) => execFileAsync('git', ['-C', cwd, ...args], { timeout: 15_000 });
+  await git(repoDir, 'init', '-q', '-b', 'main');
+  await git(repoDir, 'config', 'user.email', 't@l');
+  await git(repoDir, 'config', 'user.name', 't');
+  await writeFile(join(repoDir, 'README.md'), 'init\n');
+  await git(repoDir, 'add', 'README.md');
+  await git(repoDir, 'commit', '-qm', 'init');
+  await git(repoDir, 'worktree', 'add', '-q', '-b', 'feat', worktree, 'HEAD');
+  const sha = (await git(worktree, 'rev-parse', 'HEAD')).stdout.trim();
+  const brief = join(opsDir, 'brief.md');
+  const reviewPrompt = join(opsDir, 'review.md');
+  const reviewGate = join(opsDir, 'gate.json');
+  const routes = join(opsDir, 'routes.json');
+  const killSwitch = join(swDir, 'pilot.switch');
+  await writeFile(brief, 'brief\n');
+  await writeFile(reviewPrompt, 'review\n');
+  await writeFile(reviewGate, '{}\n');
+  await writeFile(routes, '{"routes":[]}\n');
+  await writeFile(killSwitch, 'run\n', { mode: 0o600 });
+  const docsPath = join(opsDir, 'docs.json');
+  await writeFile(docsPath, JSON.stringify({
+    'herdr-app': { value: { spaces: [{ id: 'sp-1', name: 'Demo', folder: repoDir, repo_id: 'demo' }] } },
+  }));
+  const makePolicy = (extra = {}) => ({
+    version: 1,
+    scope: 'pilot',
+    channel: 'pilot-demo',
+    boardUrl: 'http://127.0.0.1:44200/api/board',
+    owner: 'owner',
+    label: { key: 'queue', value: 'demo' },
+    workerRuntime: 'hc',
+    waitMs: 5000,
+    policyDigestVersion: 2,
+    handoffDir: handoff,
+    brief,
+    reviewPrompt,
+    reviewGate,
+    pilot: { enabled: true, killSwitch },
+    bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_demo' },
+    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    route: { worktree, base: sha, repoId: 'demo', policyVersion: 1, checkProfile: 'unit', finish: 'verified' },
+    profiles: {
+      unit: {
+        branch: 'feat',
+        review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+        checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['true'], cwd: '.', timeoutMs: 10 }],
+      },
+    },
+    ...extra,
+  });
+  const policyPath = join(opsDir, 'policy.json');
+  const initialPolicy = makePolicy();
+  const initialBytes = JSON.stringify(initialPolicy, null, 2);
+  await writeFile(policyPath, initialBytes, { mode: 0o600 });
+  const project = {
+    repo_id: 'demo',
+    repo_dir: repoDir,
+    herdr_space_name: 'Demo',
+    channel: 'pilot-demo',
+    policy: policyPath,
+    state,
+    worktree,
+    bytes: initialBytes,
+    policyData: initialPolicy,
+  };
+  return { dir, opsDir, policyPath, docsPath, project, makePolicy };
+}
+
+test('launchProject hot-reloads valid between-card policy and roleRoutingPath updates, and fails closed on invalid edits', async t => {
+  const { opsDir, policyPath, docsPath, project, makePolicy } = await hotReloadFixture(t);
+  const logs = [];
+  const launches = [];
+  const fakeFactory = async argv => { launches.push(argv); return { code: 0 }; };
+
+  // Switch roles in policy.json between cards (no longer stalls with fleet_policy_changed).
+  const switched = makePolicy({
+    bb: { provider: 'devin', model: 'claude-opus-5-5-high', project: 'proj_demo' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+    profiles: {
+      unit: {
+        branch: 'feat',
+        review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+        checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['true'], cwd: '.', timeoutMs: 10 }],
+      },
+    },
+  });
+  await writeFile(policyPath, JSON.stringify(switched, null, 2), { mode: 0o600 });
+  await launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) });
+  assert.ok(logs.includes('demo: fleet_policy_reloaded'));
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0][launches[0].indexOf('--provider') + 1], 'devin');
+  assert.equal(launches[0][launches[0].indexOf('--model') + 1], 'claude-opus-5-5-high');
+  assert.equal(project.policyData.bb.model, 'claude-opus-5-5-high');
+
+  // roleRoutingPath override supplies effective bb without mutating policy.json base roles.
+  const routingFile = join(opsDir, 'roles.json');
+  await writeFile(routingFile, JSON.stringify({
+    worker: { provider: 'devin', model: 'gpt-6-2-astra-high' },
+    critic: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+  }), { mode: 0o600 });
+  await writeFile(policyPath, JSON.stringify(makePolicy({ roleRoutingPath: routingFile }), null, 2), { mode: 0o600 });
+  await launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) });
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1][launches[1].indexOf('--provider') + 1], 'devin');
+  assert.equal(launches[1][launches[1].indexOf('--model') + 1], 'gpt-6-2-astra-high');
+
+  // Invalid policy edit (e.g., same-family triad or mismatched repoId) fails with fleet_policy_invalid.
+  const prevBytes = project.bytes;
+  await writeFile(policyPath, JSON.stringify(makePolicy({
+    route: { ...project.policyData.route, repoId: 'foreign-repo' },
+  })), { mode: 0o600 });
+  await assert.rejects(
+    launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) }),
+    /fleet_policy_invalid/,
+  );
+  assert.equal(project.bytes, prevBytes, 'invalid reload must not overwrite cached policy bytes');
+  assert.equal(launches.length, 2);
 });

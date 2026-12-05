@@ -639,11 +639,21 @@ const L2_DIRECT_ENTRIES = [
 test('isL2RunnableEntry: ключи PROVIDER_EGRESS, ACP-харнессы и сырой anthropic исключены', () => {
   // Позитивный список — точное зеркало ключей PROVIDER_EGRESS review-runner.
   assert.deepEqual([...L2_RUNNABLE_PROVIDERS],
-    ['openai', 'google', 'deepseek', 'glm', 'cognition', 'opencode-go']);
+    ['openai', 'google', 'deepseek', 'glm', 'cognition', 'opencode-go', 'devin']);
   assert.ok(MODEL_FAMILIES.includes('glm'));
   for (const provider of ['openai', 'google', 'deepseek', 'glm', 'cognition', 'opencode-go']) {
     assert.equal(isL2RunnableEntry({ provider, model: 'm' }), true, provider);
   }
+  // Approved Devin single-family critics are L2-runnable on devin/acp-devin; fusion and unknown models are excluded.
+  for (const provider of ['devin', 'acp-devin']) {
+    assert.equal(isL2RunnableEntry({ provider, model: 'claude-opus-5-5-high' }), true, provider);
+    assert.equal(isL2RunnableEntry({ provider, model: 'gpt-6-2-astra-medium' }), true, provider);
+    assert.equal(isL2RunnableEntry({ provider, model: 'swe-2-1-high' }), true, provider);
+    assert.equal(isL2RunnableEntry({ provider, model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), false, provider);
+    assert.equal(isL2RunnableEntry({ provider, model: 'swe-2-1-max' }), false, provider);
+  }
+  assert.equal(isL2RunnableEntry({ provider: 'devin', model: 'm' }), false);
+  assert.equal(isL2RunnableEntry({ provider: 'pi', model: 'devin/claude-opus-5-5-high' }), false);
   // Сырой 'anthropic' неисполняем: у раннера нет egress anthropic — эмиссия
   // такого провайдера в routing.allowlist отклоняется route_critic_not_runnable.
   // Harness 'pi' без вложения и ACP-харнессы неисполняемы.
@@ -680,22 +690,21 @@ test('resolveTriad strictL2: ACP-харнессы отфильтрованы, Ne
     }, policy => {
       for (const mode of Object.values(policy.modes)) {
         mode.candidates.coder_default = ['deepseek-v4.1-flash'];
-        mode.candidates.reviewer = ['claude-opus-5.5', 'neon-direct', 'claude-direct'];
-        mode.candidates.arbiter = ['claude-opus-5.5', 'glm-direct', 'claude-direct', 'sol-direct'];
+        mode.candidates.reviewer = ['swe-2-1-max', 'neon-direct', 'claude-direct'];
+        mode.candidates.arbiter = ['swe-2-1-max', 'glm-direct', 'claude-direct', 'sol-direct'];
       }
     });
-    // Дефолт strictL2=false — прежний контракт: reviewer ACP-харнесса
-    // допустим резолвом (аудит-дефект воспроизводится и документируется).
+    // Дефолт strictL2=false — прежний контракт: неутверждённый ACP-кандидат допустим без strictL2.
     const loose = resolveTriad(registry, { mode: 'balanced', now: NOW });
-    assert.equal(loose.reviewer.id, 'claude-opus-5.5');
+    assert.equal(loose.reviewer.id, 'swe-2-1-max');
     assert.equal(loose.reviewer.provider, 'acp-devin');
 
     const strict = resolveTriad(registry, { mode: 'balanced', now: NOW, strictL2: true });
     assert.equal(strict.coder.id, 'deepseek-v4.1-flash');
-    // acp-devin кандидат отфильтрован: reviewer — первый L2-исполняемый.
+    // Unapproved acp-devin/swe-2-1-max is filtered out: reviewer is neon-direct.
     assert.equal(strict.reviewer.id, 'neon-direct');
     assert.ok(strict.reviewer.chain.every(isL2RunnableEntry));
-    assert.ok(!strict.reviewer.chain.some(entry => entry.provider === 'acp-devin'));
+    assert.ok(!strict.reviewer.chain.some(entry => entry.id === 'swe-2-1-max'));
     assert.ok(strict.arbiter.chain.every(isL2RunnableEntry));
     // Сырой anthropic неисполняем L2-раннером: claude-direct отфильтрован
     // механически, несмотря на активный статус и подходящее семейство.
@@ -743,10 +752,9 @@ test('resolveTriad strictL2: reviewer=null при отсутствии L2-исп
     const registry = await loadFixture(dir, null, policy => {
       for (const mode of Object.values(policy.modes)) {
         mode.candidates.coder_default = ['deepseek-v4.1-flash'];
-        // Все кандидаты reviewer/arbiter — ACP-харнессы: strictL2 не
-        // выдумывает исполняемость, тройка деградирует fail-closed.
-        mode.candidates.reviewer = ['gemini-4-neon', 'claude-opus-5.5'];
-        mode.candidates.arbiter = ['gemini-4-neon', 'claude-opus-5.5'];
+        // Unapproved ACP candidates only: strictL2 degrades fail-closed to reviewer=null.
+        mode.candidates.reviewer = ['gemini-4-neon', 'swe-2-1-max'];
+        mode.candidates.arbiter = ['gemini-4-neon', 'swe-2-1-max'];
       }
     });
     const strict = resolveTriad(registry, { mode: 'balanced', now: NOW, strictL2: true });
@@ -781,19 +789,16 @@ test('toPipelineAllowlist: worker без фильтра, critic/arbiter толь
     assert.ok(allowlist.worker.some(spec => spec.provider === 'acp-devin'));
     assert.deepEqual(allowlist.worker[0], { provider: 'acp-devin', model: 'swe-2-1-medium' });
     for (const role of ['critic', 'arbiter']) {
-      assert.ok(!allowlist[role].some(spec => spec.provider.startsWith('acp-')), role);
+      assert.ok(!allowlist[role].some(spec => spec.provider === 'acp-antigravity-acp'), role);
       assert.ok(!allowlist[role].some(spec => spec.provider === 'bb'), role);
     }
-    // gpt-6.2-sol example-записи на квота-паузе до 2026-11-27 и в пул не
-    // входит; прямая sol-direct active — входит. Порядок — кандидатный
-    // внутри status_priority. Сырой anthropic (claude-direct) в пул не
-    // эмитируется: раннер отклонил бы его route_critic_not_runnable и
-    // сломал всю политику роутинга — P1-дефект эмиссии устранён на мосту.
+    // Approved Devin critic (claude-opus-5-5-medium) is admitted with family separation; raw anthropic is excluded.
     assert.deepEqual(allowlist.critic, [
       { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' },
       { provider: 'google', model: 'gemini-4-neon' },
       { provider: 'glm', model: 'glm-5.3-flash' },
       { provider: 'openai', model: 'gpt-6.2-sol' },
+      { provider: 'acp-devin', model: 'claude-opus-5-5-medium' },
     ]);
     assert.ok(!allowlist.critic.some(spec => spec.provider === 'anthropic'));
     assert.ok(!allowlist.arbiter.some(spec => spec.provider === 'anthropic'));
@@ -812,16 +817,40 @@ test('toPipelineAllowlist: пустой пул при отсутствии L2-и
   await tmp(async dir => {
     const registry = await loadFixture(dir, null, policy => {
       for (const mode of Object.values(policy.modes)) {
-        mode.candidates.reviewer = ['gemini-4-neon', 'claude-opus-5.5'];
-        mode.candidates.arbiter = ['gemini-4-neon', 'claude-opus-5.5'];
+        mode.candidates.reviewer = ['gemini-4-neon', 'swe-2-1-max'];
+        mode.candidates.arbiter = ['gemini-4-neon', 'swe-2-1-max'];
       }
     });
     const allowlist = toPipelineAllowlist(registry, { mode: 'balanced', now: NOW });
-    // Все кандидаты — ACP-харнессы: пулы критика и арбитра пусты fail-closed,
-    // worker-пул при этом не затронут.
+    // Unapproved ACP candidates only: critic/arbiter pools stay empty fail-closed.
     assert.deepEqual(allowlist.critic, []);
     assert.deepEqual(allowlist.arbiter, []);
     assert.ok(allowlist.worker.length > 0);
+  });
+
+  await tmp(async dir => {
+    // resolveTriad strictL2 admits Devin Pro critics/arbiters with strict 3-family separation.
+    const registry = await loadFixture(dir, catalog => {
+      catalog.models.push(
+        { id: 'devin-astra', provider: 'devin', model: 'gpt-6-2-astra-high', family: 'openai',
+          status: 'active', cost_tier: 'subscription', capabilities: ['code', 'reasoning', 'review'],
+          quota_source: 'devin-usage', notes: 'Devin OpenAI critic' },
+        { id: 'devin-opus', provider: 'devin', model: 'claude-opus-5-5-high', family: 'anthropic',
+          status: 'active', cost_tier: 'subscription', capabilities: ['code', 'reasoning', 'review'],
+          quota_source: 'devin-usage', notes: 'Devin Anthropic arbiter' },
+      );
+    }, policy => {
+      for (const mode of Object.values(policy.modes)) {
+        mode.candidates.coder_default = ['swe-2-1-medium'];
+        mode.candidates.reviewer = ['devin-astra', 'swe-2-1-medium'];
+        mode.candidates.arbiter = ['devin-astra', 'devin-opus'];
+      }
+    });
+    const strict = resolveTriad(registry, { mode: 'balanced', now: NOW, strictL2: true });
+    assert.equal(strict.coder.family, 'cognition');
+    assert.equal(strict.reviewer.id, 'devin-astra');
+    assert.equal(strict.arbiter.id, 'devin-opus');
+    assert.equal(new Set([strict.coder.family, strict.reviewer.family, strict.arbiter.family]).size, 3);
   });
 
   await tmp(async dir => {

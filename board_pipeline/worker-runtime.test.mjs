@@ -141,6 +141,10 @@ test('executor command builders map devin, pi and agy to safe argv arrays', () =
   const devin = buildExecutorCommand({ provider: 'acp-devin', model: 'swe-2-1-medium' }, { prompt });
   assert.equal(devin.command, 'devin');
   assert.deepEqual(devin.argv, ['--model', 'swe-2-1-medium', '--', prompt]);
+  const devinDirect = buildExecutorCommand({ provider: 'devin', model: 'claude-opus-5-5-high' }, { prompt, permissionMode: 'full' });
+  assert.equal(devinDirect.command, 'devin');
+  assert.deepEqual(devinDirect.argv, ['--model', 'claude-opus-5-5-high', '--permission-mode', 'dangerous',
+    '--respect-workspace-trust', 'false', '--', prompt]);
   const pi = buildExecutorCommand({ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash', reasoningLevel: 'medium' },
     { prompt, interactive: false, followUp: true });
   assert.equal(pi.command, 'pi');

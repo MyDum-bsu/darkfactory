@@ -2036,3 +2036,51 @@ test('attemptWorkerPrompt ignores a partial trailing JSONL line but loads comple
   assert.ok(prompt.includes('Check the exact repeated blocker before handoff.'));
   assert.ok(!prompt.includes('truncated tail blocker'));
 });
+
+test('isApprovedWorker admits single-family APPROVED_DEVIN_CRITICS on devin and acp-devin, rejecting fusion on devin', () => {
+  for (const provider of ['devin', 'acp-devin']) {
+    for (const model of [
+      'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh',
+      'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium',
+      'gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium',
+      'swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium',
+    ]) {
+      assert.equal(isApprovedWorker({ provider, model }), true, `${provider}/${model}`);
+    }
+  }
+  assert.equal(isApprovedWorker({ provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), false);
+  assert.equal(isApprovedWorker({ provider: 'devin', model: 'swe-2-1-fake' }), false);
+  assert.equal(isApprovedWorker({ provider: 'devin', model: 'swe-2-1-low' }), false);
+});
+
+test('wrapDualDigestClaim tries primary then accepted digests then legacyDigest, binding matched digest', async () => {
+  const mod = await import('./run-isolated.mjs');
+  assert.equal(typeof mod.wrapDualDigestClaim, 'function');
+  const v2 = '2'.repeat(64);
+  const v1 = '1'.repeat(64);
+  const leg = '0'.repeat(64);
+  const seen = [];
+  const rawClaim = async filter => {
+    seen.push(filter.policyDigest);
+    if (filter.policyDigest === v1) return { taskId: '50', labels: { policy_digest: v1 } };
+    return null;
+  };
+  const claim = mod.wrapDualDigestClaim(rawClaim, {
+    primary: v2,
+    accepted: [v2, v1],
+    legacyDigest: leg,
+    canUseLegacy: () => true,
+  });
+  const claimed = await claim({ owner: 'o', policyDigest: v2 }, { token: 't' });
+  assert.equal(claimed.taskId, '50');
+  assert.deepEqual(seen, [v2, v1]);
+
+  // Falls through to legacyDigest only when canUseLegacy() is true.
+  const legSeen = [];
+  const legClaim = mod.wrapDualDigestClaim(async filter => {
+    legSeen.push(filter.policyDigest);
+    return filter.policyDigest === leg ? { taskId: '51', labels: { policy_digest: leg } } : null;
+  }, { primary: v2, accepted: [v2, v1], legacyDigest: leg, canUseLegacy: () => false });
+  assert.equal(await legClaim({ owner: 'o', policyDigest: v2 }, { token: 't' }), null);
+  assert.deepEqual(legSeen, [v2, v1]);
+});

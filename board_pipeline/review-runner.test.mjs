@@ -1373,8 +1373,16 @@ test('l2CriticSpec: google-критик без reasoningLevel наследует
   assert.equal(ds.reasoningLevel, undefined);
   assert.equal(isNeonReview(ds), false);
 
-  // Неисполняемый спек — null.
-  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-high' }), null);
+  // Unapproved Devin models stay null, while approved Devin critics map to 'devin' and derive suffix reasoningLevel.
+  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-1-max' }), null);
+  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), null);
+  assert.deepEqual(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-high' }),
+    { provider: 'devin', model: 'swe-2-high', reasoningLevel: 'high' });
+  assert.deepEqual(l2CriticSpec({ provider: 'devin', model: 'claude-opus-5-5-xhigh' }),
+    { provider: 'devin', model: 'claude-opus-5-5-xhigh', reasoningLevel: 'xhigh' });
+  // Explicit mismatched reasoningLevel is preserved so downstream isDevinReview rejects it.
+  assert.deepEqual(l2CriticSpec({ provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' }),
+    { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' });
 });
 
 test('runnerReviewSpec: agy-арбитр исполняем, неизвестные провайдеры отклоняются', () => {
@@ -1392,15 +1400,23 @@ test('runnerReviewSpec: agy-арбитр исполняем, неизвестн�
   assert.deepEqual(spec, { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' });
   assert.deepEqual(runnerReviewSpec(spec), runnable);
 
-  // Неизвестные провайдеры и сырой anthropic по-прежнему неисполняемы.
+  // Unknown providers, raw anthropic, and unapproved Devin models remain non-runnable.
   for (const bad of [
     { provider: 'vendor', model: 'claude-opus-5.5', reasoningLevel: 'high' },
     { provider: 'anthropic', model: 'claude-opus-5.5', reasoningLevel: 'high' },
-    { provider: 'acp-devin', model: 'swe-2-high' },
+    { provider: 'acp-devin', model: 'swe-2-1-max' },
+    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+    { provider: 'devin', model: 'swe-2-1-fake' },
+    { provider: 'pi', model: 'devin/claude-opus-5-5-high' },
     { provider: 'AGY', model: 'claude-opus-5.5' },
   ]) {
     assert.equal(runnerReviewSpec(bad), null, JSON.stringify(bad));
   }
+  // Approved Devin critics normalize acp-devin/devin to provider 'devin'.
+  assert.deepEqual(runnerReviewSpec({ provider: 'acp-devin', model: 'claude-opus-5-5-high' }),
+    { provider: 'devin', model: 'claude-opus-5-5-high' });
+  assert.deepEqual(runnerReviewSpec({ provider: 'devin', model: 'gpt-6-2-astra-medium', reasoningLevel: 'medium' }),
+    { provider: 'devin', model: 'gpt-6-2-astra-medium', reasoningLevel: 'medium' });
   // Пустой и вырожденный вход — null, без исключений.
   for (const degenerate of [null, undefined, {}, [], 'agy', 42,
     { model: 'claude-opus-5.5' }, { provider: null, model: 'm' }]) {
@@ -2035,4 +2051,68 @@ test('l2 lease guards never retry definitive claim loss', async () => {
   const leaseCheck = l2FreshLeaseCheck({ port: freshPort, taskId: 'task-1', epoch: 2 });
   await assert.rejects(leaseCheck(), /epoch/);
   assert.equal(fresh.calls.renew, 0, 'no renew attempted for a foreign epoch');
+});
+
+test('executorFamily resolves approved Devin Pro families and keeps strict rejections', () => {
+  for (const provider of ['devin', 'acp-devin']) {
+    for (const model of ['claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh',
+      'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium']) {
+      assert.equal(executorFamily({ provider, model }), 'anthropic', `${provider}/${model}`);
+    }
+    for (const model of ['gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']) {
+      assert.equal(executorFamily({ provider, model }), 'openai', `${provider}/${model}`);
+    }
+    for (const model of ['swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium']) {
+      assert.equal(executorFamily({ provider, model }), 'cognition', `${provider}/${model}`);
+    }
+  }
+  assert.equal(executorFamily({ provider: 'acp-devin', model: 'gpt-6.2-sol' }), null);
+  assert.equal(executorFamily({ provider: 'devin', model: 'gpt-6.2-sol' }), null);
+  assert.equal(executorFamily({ provider: 'acp-devin', model: 'swe-2-1-fake' }), null);
+  assert.equal(executorFamily('acp-devin'), null);
+  assert.equal(executorFamily('devin'), null);
+});
+
+test('isolatedArbiterRunner dispatches approved Devin arbiters via devinTransport without touching Pi', async t => {
+  const journal = await mkdtemp(join(tmpdir(), 'arbiter-devin-'));
+  t.after(() => rm(journal, { recursive: true, force: true }));
+  const digest = 'a'.repeat(64);
+  const ruling = {
+    decision: 'directed_rework',
+    subject_digest: digest,
+    directive: 'Fix the boundary check.',
+    acceptor_score: 4,
+    rationale: 'Clear scope defect.',
+  };
+  let seenTransport = null;
+  const run = isolatedArbiterRunner({
+    journal,
+    sandbox: () => assert.fail('Pi docker sandbox must not run for Devin arbiter'),
+    devinTransport: async req => {
+      seenTransport = req;
+      return {
+        code: 0,
+        cwd: req.snapshot,
+        exportJson: JSON.stringify({
+          schema_version: 'ATIF-v1.7',
+          session_id: 'devin-arb-1',
+          agent: { name: 'devin' },
+          steps: [{ source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(ruling) }],
+          final_metrics: { total_prompt_tokens: 100, total_completion_tokens: 30, total_cached_tokens: 10 },
+        }),
+      };
+    },
+  });
+  const out = await run({
+    task_id: '77',
+    attempt_id: 'att-1',
+    subject_digest: digest,
+    arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+    trigger: { trigger: 'no_progress', kind: 'stalled_findings_signature' },
+    evidence: { findings: [] },
+  });
+  assert.equal(seenTransport?.model, 'claude-opus-5-5-high');
+  assert.equal(out.decision, 'directed_rework');
+  assert.equal(out.acceptor_score, 4);
+  assert.deepEqual(out.usage, { input: 100, output: 30, cached: 10 });
 });

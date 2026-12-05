@@ -446,3 +446,53 @@ test('scored arbiter binds the requested score to an attested ruling, not a crit
     else await assert.rejects(run(req), { code: 'arbiter_score_invalid' });
   }
 });
+
+test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLevel, no fusion, admitted by isNeonArbiter', () => {
+  assert.equal(reviewPolicy.DEVIN_ISOLATION, 'docker-ro-pack+host-devin-landlock-ro-v1');
+  assert.equal(typeof reviewPolicy.isDevinReview, 'function');
+  assert.equal(typeof reviewPolicy.isDevinArbiter, 'function');
+  const expectedModels = [
+    ['claude-opus-5-5-high', 'high'],
+    ['claude-opus-5-5-medium', 'medium'],
+    ['claude-opus-5-5-xhigh', 'xhigh'],
+    ['claude-sonnet-5-5-high', 'high'],
+    ['claude-sonnet-5-5-medium', 'medium'],
+    ['gpt-6-2-astra-high', 'high'],
+    ['gpt-6-2-astra-medium', 'medium'],
+    ['gpt-6-2-sol-high', 'high'],
+    ['gpt-6-2-sol-medium', 'medium'],
+    ['swe-2-1-high', 'high'],
+    ['swe-2-1-medium', 'medium'],
+    ['swe-2-1-xhigh', 'xhigh'],
+    ['swe-2-high', 'high'],
+    ['swe-2-medium', 'medium'],
+  ];
+  assert.deepEqual(
+    new Set(reviewPolicy.APPROVED_DEVIN_CRITICS.map(pin => JSON.stringify([pin.provider, pin.model, pin.reasoningLevel]))),
+    new Set(expectedModels.map(([model, level]) => JSON.stringify(['devin', model, level]))),
+  );
+  assert.deepEqual(reviewPolicy.DEVIN_OPUS_CRITIC, {
+    provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high',
+  });
+  for (const pin of reviewPolicy.APPROVED_DEVIN_CRITICS) {
+    assert.equal(reviewPolicy.isDevinReview(pin), true, pin.model);
+    assert.equal(reviewPolicy.isDevinArbiter(pin), true, pin.model);
+    assert.equal(reviewPolicy.isDevinArbiter({ provider: 'devin', model: pin.model }), true, pin.model);
+    assert.equal(isNeonArbiter(pin), true, pin.model);
+    assert.equal(reviewPolicy.isDevinReview({ provider: 'devin', model: pin.model, reasoningLevel: 'low' }), false);
+    assert.equal(reviewPolicy.isDevinArbiter({ provider: 'devin', model: pin.model, reasoningLevel: 'low' }), false);
+  }
+  for (const bad of [
+    { provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium', reasoningLevel: 'high' },
+    { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' },
+    { provider: 'devin', model: 'swe-2-1-max', reasoningLevel: 'max' },
+    { provider: 'devin', model: 'swe-2-1-fake', reasoningLevel: 'high' },
+    { provider: 'DEVIN', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+    { provider: 'pi', model: 'devin/claude-opus-5-5-high', reasoningLevel: 'high' },
+    null,
+    undefined,
+  ]) {
+    assert.equal(reviewPolicy.isDevinReview(bad), false, JSON.stringify(bad));
+    assert.equal(reviewPolicy.isDevinArbiter(bad), false, JSON.stringify(bad));
+  }
+});

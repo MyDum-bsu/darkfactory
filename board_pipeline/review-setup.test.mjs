@@ -280,3 +280,48 @@ test('Neon-маршрут: неутверждённый арбитр откло�
     }
   }
 });
+
+test('operatorReviewSetup admits Devin Pro critics and Devin Pro arbiters under strict triad independence', async t => {
+  const skillPath = await skillFiles(t);
+  const env = { DF_AGY_KEYRING_ITEM: KEYRING };
+  const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
+
+  // Unified Devin Pro across all three roles (cognition / anthropic / openai).
+  const unified = await operatorReviewSetup(
+    policyOf(devinOpus, { bb: { provider: 'devin', model: 'swe-2-1-high' }, arbiter: devinAstra }),
+    { env: {} },
+  );
+  assert.equal(unified.neon, false);
+  assert.deepEqual(unified.critic, devinOpus);
+  assert.deepEqual(unified.arbiter, devinAstra);
+
+  // Suffix reasoningLevel is derived when omitted on an explicit Devin critic (never inherits medium from default role).
+  const derived = await operatorReviewSetup(
+    policyOf({ provider: 'devin', model: 'claude-opus-5-5-high' }, { bb: BB, arbiter: devinAstra }),
+    { env: {} },
+  );
+  assert.deepEqual(derived.critic, devinOpus);
+
+  // Mismatched explicit reasoningLevel is rejected fail-closed.
+  await assert.rejects(
+    operatorReviewSetup(policyOf({ provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' },
+      { bb: BB, arbiter: devinAstra }), { env: {} }),
+    /Review profile is not approved/,
+  );
+
+  // Neon critic + Devin Opus arbiter is admitted when triad is independent.
+  const neonWithDevin = await operatorReviewSetup(
+    policyOf(NEON, { bb: PI_ASTRA, arbiter: devinOpus, reviewSkillFiles: { logika: skillPath } }),
+    { env },
+  );
+  assert.equal(neonWithDevin.neon, true);
+  assert.deepEqual(neonWithDevin.arbiter, devinOpus);
+
+  // Same-family collision between Devin worker and Devin critic is rejected.
+  await assert.rejects(
+    operatorReviewSetup(policyOf(devinSwe, { bb: BB, arbiter: devinAstra }), { env: {} }),
+    e => e.reason === 'review_same_family',
+  );
+});

@@ -168,3 +168,179 @@ test('empty, ambiguous and unsupported inputs fail rather than producing default
     assert.throws(() => compile({ yamlText: duplicate }), /duplicate:project/);
   }
 });
+
+test('invariantPolicyDigest (v2) decouples mutable model/role routing while pinning safety and verification invariants', async () => {
+  const compiler = await import('./config-compiler.mjs');
+  assert.equal(typeof compiler.invariantPolicyDigest, 'function');
+  assert.equal(typeof compiler.policyDigestFor, 'function');
+  const policy = compile({ configObject: config, baseDir: '/slot' }).compiledPolicy;
+  policy.bb.permissionMode = 'full';
+  policy.tamperGate = { enabled: true };
+  policy.requireCrossFamily = true;
+  policy.tasteProfile = { globalTastePath: '/slot/ops/taste.md' };
+  policy.derivedPaths = ['dist/'];
+  policy.profiles.unit.review.skills = ['logika'];
+  const routes = { routes: [{ base: sha, worktree: '/wt', gate: 'enforce' }], workerPresets: { reviewer: critic } };
+  const baseInputs = (p = policy, r = routes, extra = {}) => ({
+    policy: p,
+    routes: r,
+    brief: 'brief bytes',
+    reviewPrompt: 'review bytes',
+    reviewGate: 'gate bytes',
+    skills: ['skill bytes'],
+    ...extra,
+  });
+
+  const v1 = canonicalPolicyDigest(baseInputs());
+  const v2 = compiler.invariantPolicyDigest(baseInputs());
+  assert.match(v2, /^[0-9a-f]{64}$/);
+  assert.notEqual(v2, v1, 'v2 digest must be domain-separated from v1');
+
+  // Switching mutable roles, fallbacks, routing, roleRouting, workerPresets, slot coordinates, or reviewSetup leaves v2 unchanged.
+  const roleSwitched = structuredClone(policy);
+  roleSwitched.bb.provider = 'devin';
+  roleSwitched.bb.model = 'claude-opus-5-5-high';
+  roleSwitched.bb.reasoningLevel = 'high';
+  roleSwitched.profiles.unit.review.provider = 'devin';
+  roleSwitched.profiles.unit.review.model = 'gpt-6-2-astra-high';
+  roleSwitched.profiles.unit.review.reasoningLevel = 'high';
+  roleSwitched.arbiter = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
+  roleSwitched.route.base = 'HEAD';
+  roleSwitched.route.worktree = '/other-slot';
+  roleSwitched.route.critic = { provider: 'google', model: 'gemini-4-neon' };
+  roleSwitched.route.arbiter = { provider: 'openai', model: 'gpt-6.2-sol' };
+  roleSwitched.workerFallbacks = [{ provider: 'acp-devin', model: 'swe-2-1-high' }];
+  roleSwitched.routing = { mode: 'active', allowlist: { worker: [{ provider: 'devin', model: 'claude-opus-5-5-high' }] } };
+  roleSwitched.roleRouting = { worker: { provider: 'devin', model: 'claude-opus-5-5-high' } };
+  roleSwitched.roleRoutingPath = '/op/roles.json';
+  const routesChanged = structuredClone(routes);
+  routesChanged.routes[0].base = 'b'.repeat(40);
+  routesChanged.routes[0].worktree = '/other';
+  routesChanged.workerPresets = { reviewer: { provider: 'devin', model: 'gpt-6-2-astra-high' } };
+
+  assert.equal(
+    compiler.invariantPolicyDigest(baseInputs(roleSwitched, routesChanged, {
+      reviewSetup: { critic: roleSwitched.profiles.unit.review, arbiter: roleSwitched.arbiter },
+    })),
+    v2,
+  );
+  assert.notEqual(canonicalPolicyDigest(baseInputs(roleSwitched, routesChanged)), v1);
+
+  // Every safety, verification, scope, or input-bytes change MUST alter v2.
+  for (const mutate of [
+    p => { p.scope = 'pilot'; },
+    p => { p.channel = 'other'; },
+    p => { p.owner = 'other'; },
+    p => { p.label.value = 'other'; },
+    p => { p.version = 2; },
+    p => { p.route.repoId = 'other'; },
+    p => { p.route.finish = 'deployed'; },
+    p => { p.bb.project = 'proj_y'; },
+    p => { p.bb.permissionMode = 'accept-edits'; },
+    p => { p.profiles.unit.checks[0].timeoutMs = 2; },
+    p => { p.profiles.unit.l1Profile = 'python-node'; },
+    p => { p.profiles.unit.reviewPanel = { mode: 'panel', size: 2 }; },
+    p => { p.profiles.unit.review.skills = ['logika', 'humanizer']; },
+    p => { p.tamperGate = { enabled: false }; },
+    p => { p.requireCrossFamily = false; },
+    p => { p.tasteProfile.globalTastePath = '/slot/ops/other.md'; },
+    p => { p.derivedPaths = ['build/']; },
+  ]) {
+    const next = structuredClone(policy);
+    mutate(next);
+    assert.notEqual(compiler.invariantPolicyDigest(baseInputs(next)), v2);
+  }
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(policy, routes, { brief: 'changed' })), v2);
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(policy, routes, { reviewPrompt: 'changed' })), v2);
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(policy, routes, { reviewGate: 'changed' })), v2);
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(policy, routes, { skills: ['changed'] })), v2);
+  const routesRuleChanged = structuredClone(routes);
+  routesRuleChanged.routes[0].gate = 'warn';
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(policy, routesRuleChanged)), v2);
+
+  // policyDigestFor version selection & validation.
+  const dDefault = compiler.policyDigestFor(baseInputs());
+  assert.deepEqual(dDefault, { version: 'v1', primary: v1, accepted: [v1, v2], v1, v2 });
+  const dV2Num = compiler.policyDigestFor(baseInputs({ ...policy, policyDigestVersion: 2 }));
+  assert.equal(dV2Num.version, 'v2');
+  assert.equal(dV2Num.primary, v2);
+  assert.deepEqual(dV2Num.accepted, [v2, dV2Num.v1]);
+  const dV2Str = compiler.policyDigestFor(baseInputs({ ...policy, policyDigestVersion: 'v2' }));
+  assert.equal(dV2Str.version, 'v2');
+  assert.equal(dV2Str.primary, v2);
+  const dRoutingPath = compiler.policyDigestFor(baseInputs({ ...policy, roleRoutingPath: '/op/roles.json' }));
+  assert.equal(dRoutingPath.version, 'v2');
+  assert.equal(dRoutingPath.primary, v2);
+  const pinnedHex = 'c'.repeat(64);
+  const dPinned = compiler.policyDigestFor(baseInputs({ ...policy, policyDigest: pinnedHex }));
+  assert.equal(dPinned.version, 'pinned');
+  assert.equal(dPinned.primary, pinnedHex);
+  assert.deepEqual(dPinned.accepted, [pinnedHex]);
+  for (const badVer of [0, 3, 'v3', '2', null, false, {}]) {
+    assert.throws(() => compiler.policyDigestFor(baseInputs({ ...policy, policyDigestVersion: badVer })),
+      /policy_digest_version_invalid/);
+  }
+});
+
+test('applyRoleRoutingOverride and validatePolicyContract enforce closed override schema and path boundaries', async t => {
+  const compiler = await import('./config-compiler.mjs');
+  assert.equal(typeof compiler.applyRoleRoutingOverride, 'function');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'role-routing-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const p of ['wt', 'inbox', 'ops', 'ops/memory']) await mkdir(join(dir, p));
+  for (const f of ['brief', 'review', 'gate', 'routes.json', 'ledger']) await writeFile(join(dir, 'ops', f), f === 'routes.json' ? '{}' : '');
+  const basePolicy = compile({ configObject: config, baseDir: dir }).compiledPolicy;
+  basePolicy.bb.permissionMode = 'full';
+  basePolicy.profiles.unit.review.skills = ['logika'];
+
+  const updated = compiler.applyRoleRoutingOverride(basePolicy, {
+    worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
+    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+  });
+  assert.equal(updated.bb.project, 'proj_x');
+  assert.equal(updated.bb.permissionMode, 'full');
+  assert.equal(updated.bb.provider, 'devin');
+  assert.equal(updated.bb.model, 'claude-opus-5-5-high');
+  assert.deepEqual(updated.profiles.unit.review.skills, ['logika']);
+  assert.equal(updated.profiles.unit.review.model, 'gpt-6-2-astra-high');
+  assert.equal(updated.arbiter.model, 'swe-2-1-high');
+
+  // Unknown keys or invalid shapes fail closed with role_routing_invalid.
+  for (const bad of [null, [], { extra: {} }, { worker: { provider: 'devin', model: 'swe-2-1-high', unknown: 1 } },
+    { worker: { provider: '', model: 'swe-2-1-high' } }, { critic: null }]) {
+    assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, bad), /role_routing_invalid/);
+  }
+  // Same-family override or unrunnable critic/arbiter is rejected.
+  assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
+    worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
+    critic: { provider: 'devin', model: 'claude-sonnet-5-5-high', reasoningLevel: 'high' },
+  }), /review_same_family/);
+  assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
+    critic: { provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+  }), /route_critic_not_runnable|model_not_approved/);
+
+  // validatePolicyContract validates policy.roleRoutingPath outside worktree/handoffDir and matches effective bb against cli.
+  const routingFile = join(dir, 'ops', 'roles.json');
+  await writeFile(routingFile, JSON.stringify({
+    worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
+    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+  }));
+  const withRouting = { ...basePolicy, roleRoutingPath: routingFile };
+  const contract = await validatePolicyContract(withRouting, {
+    cli: { provider: 'devin', model: 'claude-opus-5-5-high' },
+  });
+  assert.equal(contract.worktree, join(dir, 'wt'));
+
+  // roleRoutingPath inside worktree or handoffDir or symlink is rejected.
+  const inWt = join(dir, 'wt', 'roles.json');
+  await writeFile(inWt, '{}');
+  await assert.rejects(validatePolicyContract({ ...basePolicy, roleRoutingPath: inWt }), /path_inside_worktree/);
+  const inInbox = join(dir, 'inbox', 'roles.json');
+  await writeFile(inInbox, '{}');
+  await assert.rejects(validatePolicyContract({ ...basePolicy, roleRoutingPath: inInbox }), /path_inside_worktree/);
+  const linked = join(dir, 'ops', 'roles-link.json');
+  await symlink(routingFile, linked);
+  await assert.rejects(validatePolicyContract({ ...basePolicy, roleRoutingPath: linked }), /non_canonical_or_symlink_path/);
+});

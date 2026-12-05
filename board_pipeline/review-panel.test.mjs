@@ -311,3 +311,59 @@ test('subscription Pi primaries use only their plan endpoint and credential', as
     const r = await run({ ...base, candidate_sha, subject_digest }, { review: pin }); assert.deepEqual(r.actual, pin); assert.equal(r.subject_digest, subject_digest); assert.equal(r.isolation, 'docker-ro-v1');
   }
 });
+
+test('review panel admits Devin Pro primaries, expands with DEVIN_OPUS_CRITIC, and verifies DEVIN_ISOLATION', async () => {
+  const policyMod = await import('./review-policy.mjs');
+  assert.equal(typeof policyMod.isDevinReview, 'function');
+  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
+  const seats = planReviewPanel({
+    executor: 'google/gemini-4-neon',
+    primary: devinAstra,
+    arbiter: devinSwe,
+    policy: { mode: 'panel', size: 2 },
+  });
+  assert.deepEqual(seats, [devinAstra, policyMod.DEVIN_OPUS_CRITIC]);
+
+  const seenDevinSeats = [];
+  const devinVote = review => ({
+    status: 'PASS',
+    findings: [],
+    verdict: 'REVIEW_OK',
+    actual: review,
+    task: binding.task_id,
+    sha: binding.candidate_sha,
+    subject_digest,
+    tree_sha: 'c'.repeat(40),
+    isolation: policyMod.DEVIN_ISOLATION,
+    checkpoint: '1'.repeat(32),
+    transcript_file: 'devin.json',
+    transcript_sha256: '1'.repeat(64),
+  });
+  const run = isolatedReviewPanelRunner({
+    makeDevin: () => async (_, { review }) => {
+      seenDevinSeats.push(review);
+      return devinVote(review);
+    },
+    makeAgy: () => assert.fail('Agy must not run for Devin panel seats'),
+    makePi: () => assert.fail('Pi must not run for Devin panel seats'),
+    makeArbiter: () => assert.fail('arbiter must not run on unanimous PASS'),
+  });
+  const res = await run(
+    { ...binding, executor: 'google/gemini-4-neon' },
+    { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'panel', size: 2 } },
+  );
+  assert.equal(res.status, 'PASS');
+  assert.equal(seenDevinSeats.length, 2);
+
+  // Wrong isolation string on a Devin seat receipt is rejected fail-closed.
+  const badRun = isolatedReviewPanelRunner({
+    makeDevin: () => async (_, { review }) => ({ ...devinVote(review), isolation: 'docker-ro-v1' }),
+    makeArbiter: () => assert.fail(),
+  });
+  await assert.rejects(
+    badRun({ ...binding, executor: 'google/gemini-4-neon' },
+      { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'single' } }),
+    /review_panel_receipt_invalid|review_panel_incomplete/,
+  );
+});
