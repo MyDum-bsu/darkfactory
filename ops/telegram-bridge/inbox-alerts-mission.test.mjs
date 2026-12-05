@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createAlertsRouter, loadTopicRoutes, resolveBoundTopic, snapshotAlerts } from './alerts-router.mjs';
+import { createAlertsRouter, extractSeedThreadRoutes, loadTopicRoutes, resolveBoundTopic, seedTopicRoutes, snapshotAlerts } from './alerts-router.mjs';
 import { automationPass } from './index.mjs';
 import { createInboxIntake } from './inbox.mjs';
-import { createMissionPin, missionDigest, renderMissionAnchor } from './mission-pin.mjs';
+import { MISSION_PROJECTS, createMissionPin, missionDigest, renderMissionAnchor } from './mission-pin.mjs';
 import { createRouter } from './router.mjs';
 import { openStore } from './store.mjs';
 import { TelegramApi } from './telegram-api.mjs';
@@ -589,4 +589,146 @@ test('TelegramApi allows pinChatMessage with disable_notification payload', asyn
   assert.equal(await api.call('pinChatMessage', { chat_id: group, message_id: 77, disable_notification: true }), true);
   assert.match(calls[0].url, /pinChatMessage$/);
   assert.deepEqual(JSON.parse(calls[0].init.body), { chat_id: group, message_id: 77, disable_notification: true });
+});
+
+test('mixed-schema topic routes parse numeric string and object entries with exact seed output', async t => {
+  const dir = await tempdir(t);
+  for (const container of ['topics', 'routes', 'projects']) {
+    const routesFile = join(dir, `${container}.json`);
+    await writeFile(routesFile, JSON.stringify({
+      version: 1,
+      chat_id: String(group),
+      bot_id: botId,
+      missions: { darkfactory: 'Owner mission' },
+      [container]: {
+        Darkfactory: 11,
+        Ideas: 2,
+        'LH Interview Coach': 88,
+        'Iva Bot': 99,
+        'Toolbox/Archive': 66,
+        'Double  Space': 67,
+        coach_alias: '#LH Coach',
+        object_lane: { message_thread_id: 44 },
+        explicit: { topic: '#Darkfactory', threadId: 11, mission: 'Explicit mission' },
+      },
+    }), { mode: 0o600 });
+    const routes = loadTopicRoutes(routesFile);
+    assert.deepEqual(routes.darkfactory, { topic: 'darkfactory', threadId: 11, mission: 'Owner mission' });
+    assert.deepEqual(routes.ideas, { topic: 'ideas', threadId: 2 });
+    assert.deepEqual(routes['lh-interview-coach'], { topic: 'lh-coach', threadId: 88 });
+    assert.deepEqual(routes['lh-coach'], { topic: 'lh-coach' });
+    assert.deepEqual(routes['iva-bot'], { topic: 'hilbert', threadId: 99 });
+    assert.deepEqual(routes.hilbert, { topic: 'hilbert' });
+    assert.deepEqual(routes.toolbox, { topic: 'toolbox', threadId: 66 });
+    assert.deepEqual(routes['double-space'], { topic: 'double-space', threadId: 67 });
+    assert.deepEqual(routes['coach-alias'], { topic: 'lh-coach' });
+    assert.deepEqual(routes['object-lane'], { topic: 'object-lane', threadId: 44 });
+    assert.deepEqual(routes.explicit, { topic: 'darkfactory', threadId: 11, mission: 'Explicit mission' });
+    assert.equal(routes['lh-interview-coach'].topic, 'lh-coach');
+    assert.equal(routes['lh-coach'].topic, 'lh-coach');
+    assert.equal(routes['iva-bot'].topic, 'hilbert');
+    assert.deepEqual(extractSeedThreadRoutes(routesFile), {
+      chatId: group,
+      entries: [
+        { route: 'darkfactory', threadId: 11 },
+        { route: 'ideas', threadId: 2 },
+        { route: 'lh-coach', threadId: 88 },
+        { route: 'hilbert', threadId: 99 },
+        { route: 'toolbox', threadId: 66 },
+        { route: 'double-space', threadId: 67 },
+        { route: 'object-lane', threadId: 44 },
+      ],
+    });
+  }
+  assert.deepEqual(extractSeedThreadRoutes(join(dir, 'missing.json')), { chatId: null, entries: [] });
+});
+
+test('mixed-schema topic routes reject malformed entries and unsafe seeding input', async t => {
+  const dir = await tempdir(t);
+  const invalidDocuments = [
+    { topics: { Bad: '' } },
+    { topics: { Bad: 0 } },
+    { topics: { Bad: -1 } },
+    { topics: { Bad: 1.5 } },
+    { topics: { Bad: [11] } },
+    { topics: { Bad: { topic: 'valid', mission: '' } } },
+    { topics: { Bad: { topic: 'valid', mission: 7 } } },
+    { topics: { Bad: { threadId: 11, message_thread_id: 12 } } },
+    { topics: { Bad: { message_thread_id: 0 } } },
+    { topics: { Bad: { topic: '' } } },
+  ];
+  for (const [index, document] of invalidDocuments.entries()) {
+    const path = join(dir, `invalid-${index}.json`);
+    await writeFile(path, JSON.stringify(document), { mode: 0o600 });
+    assert.throws(() => loadTopicRoutes(path), error => error?.code === 'topic_routes_invalid');
+    assert.throws(() => extractSeedThreadRoutes(path), error => error?.code === 'topic_routes_invalid');
+  }
+  const malformed = join(dir, 'malformed.json');
+  await writeFile(malformed, '{not-json', { mode: 0o600 });
+  assert.throws(() => loadTopicRoutes(malformed), error => error?.code === 'topic_routes_invalid');
+
+  const conflict = join(dir, 'conflict.json');
+  await writeFile(conflict, JSON.stringify({
+    chat_id: group,
+    topics: { Darkfactory: 11, explicit: { topic: '#Darkfactory', threadId: 12 } },
+  }), { mode: 0o600 });
+  assert.throws(() => extractSeedThreadRoutes(conflict), error => error?.code === 'topic_routes_invalid');
+
+  const missingChat = join(dir, 'missing-chat.json');
+  await writeFile(missingChat, JSON.stringify({ topics: { Darkfactory: 11 } }), { mode: 0o600 });
+  const zeroChat = join(dir, 'zero-chat.json');
+  await writeFile(zeroChat, JSON.stringify({ chat_id: 0, topics: { Darkfactory: 11 } }), { mode: 0o600 });
+  const store = openStore(join(dir, 'bridge.db'), identity);
+  t.after(() => store.close());
+  assert.throws(() => seedTopicRoutes(store, missingChat), error => error?.code === 'topic_routes_invalid');
+  assert.throws(() => seedTopicRoutes(store, zeroChat), error => error?.code === 'topic_routes_invalid');
+  assert.equal(store.topicForThread(group, 11), null);
+});
+
+test('seedTopicRoutes binds configured numeric topics once and mission pin skips a frozen unbound topic', async t => {
+  const dir = await tempdir(t);
+  const routesFile = join(dir, 'telegram-topic-routes.json');
+  await writeFile(routesFile, JSON.stringify({
+    chat_id: group,
+    topics: { Darkfactory: 11, Ideas: 2, 'LH Interview Coach': 88 },
+  }), { mode: 0o600 });
+  const store = openStore(join(dir, 'bridge.db'), identity);
+  t.after(() => store.close());
+  assert.deepEqual(seedTopicRoutes(store, routesFile), {
+    chatId: group,
+    entries: [
+      { route: 'darkfactory', threadId: 11 },
+      { route: 'ideas', threadId: 2 },
+      { route: 'lh-coach', threadId: 88 },
+    ],
+  });
+  assert.equal(store.topicForThread(group, 11), 'darkfactory');
+  assert.equal(store.topicForThread(group, 2), 'ideas');
+  assert.equal(store.topicForThread(group, 88), 'lh-coach');
+  assert.equal(store.routesForChat(group).length, 3);
+  seedTopicRoutes(store, routesFile);
+  assert.equal(store.routesForChat(group).length, 3);
+  assert.equal(MISSION_PROJECTS.includes('lh-coach'), true);
+
+  const calls = [];
+  const api = { call: async (method, params) => {
+    calls.push({ method, params });
+    return method === 'sendMessage' ? { message_id: 99 } : true;
+  } };
+  const frozenStore = openStore(join(dir, 'frozen.db'), identity);
+  t.after(() => frozenStore.close());
+  const pin = createMissionPin({ routesPath: routesFile, now: () => fixedNow });
+  const skipped = await pin.refreshProject(frozenStore, api, missionSnapshot(), 'darkfactory');
+  assert.deepEqual(skipped, { project: 'darkfactory', status: 'skipped', reason: 'mission_topic_unbound' });
+  const aliasSkipped = await pin.refreshProject(frozenStore, api, missionSnapshot(), 'lh-interview-coach');
+  assert.deepEqual(aliasSkipped, { project: 'lh-coach', status: 'skipped', reason: 'mission_topic_unbound' });
+  assert.equal(calls.length, 0);
+  const refreshed = await pin.refresh(frozenStore, api, missionSnapshot());
+  assert.deepEqual(refreshed.results.find(row => row.project === 'darkfactory'), {
+    project: 'darkfactory', status: 'skipped', reason: 'mission_topic_unbound',
+  });
+  assert.deepEqual(refreshed.results.find(row => row.project === 'lh-coach'), {
+    project: 'lh-coach', status: 'skipped', reason: 'mission_topic_unbound',
+  });
+  assert.equal(refreshed.errors.some(row => ['darkfactory', 'lh-coach'].includes(row.project)), false);
 });

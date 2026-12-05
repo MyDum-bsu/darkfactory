@@ -192,11 +192,12 @@ test('setup in a supergroup creates and binds standard topics idempotently', asy
       ['toolbox', '#Toolbox'],
       ['alerts', '#Alerts'],
       ['hilbert', '#Hilbert'],
+      ['lh-coach', '#LH Coach'],
       ['personal-intel', '#Personal Intel'],
     ]);
     store.ingest([message(1, { text: '/setup' })]);
     await router.processInbound(store, api);
-    assert.equal(outbox(dbPath, 'createForumTopic').length, 13);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 14);
     assert.deepEqual(outbox(dbPath, 'createForumTopic').map(row => row.params.name), STANDARD_TOPICS.map(topic => topic.title));
     assert.equal(outbox(dbPath, 'setMySettings').length, 0);
     await drainOutbox(store, api);
@@ -211,16 +212,17 @@ test('setup in a supergroup creates and binds standard topics idempotently', asy
       { route: 'generator', message_thread_id: 505 },
       { route: 'hilbert', message_thread_id: 706 },
       { route: 'ideas', message_thread_id: 703 },
+      { route: 'lh-coach', message_thread_id: 707 },
       { route: 'music-restoration', message_thread_id: 701 },
       { route: 'needs-you', message_thread_id: 501 },
-      { route: 'optimization-lead', message_thread_id: 504 },
-      { route: 'personal-intel', message_thread_id: 707 },
+      { route: 'optimization', message_thread_id: 504 },
+      { route: 'personal-intel', message_thread_id: 708 },
       { route: 'toolbox', message_thread_id: 704 },
     ]);
     store.ingest([message(2, { text: '/setup' })]);
     await router.processInbound(store, api);
-    assert.equal(outbox(dbPath, 'createForumTopic').length, 13);
-    assert.equal(rows(dbPath, 'SELECT * FROM topic_routes').length, 13);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 14);
+    assert.equal(rows(dbPath, 'SELECT * FROM topic_routes').length, 14);
   } finally {
     router.close();
     store.close();
@@ -237,7 +239,7 @@ test('setup in the owner private chat also enables bot topic settings', async t 
     store.ingest([message(1, { chatId: owner, type: 'private', text: '/setup' })]);
     await router.processInbound(store, fakeApi());
     assert.deepEqual(outbox(dbPath, 'setMySettings').map(row => row.params), [{ has_topics_enabled: true, has_topic_sidebar: true }]);
-    assert.equal(outbox(dbPath, 'createForumTopic').length, 13);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 14);
   } finally {
     router.close();
     store.close();
@@ -261,7 +263,7 @@ test('topic add validates the role registry and rejects pathological identifiers
     assert.equal(creations.length, 1);
     assert.equal(creations[0].params.name, '#Project Lead');
     const replies = outbox(dbPath, 'sendMessage').map(row => row.params.text).join('\n');
-    assert.match(replies, /invalid|unknown/i);
+    assert.match(replies, /usage: \/topic add/i);
     assert.equal(replies.includes('../x'), false);
   } finally {
     router.close();
@@ -1299,4 +1301,320 @@ test('TelegramApi download validates paths caps bytes and redacts transport fail
     sleep: async () => {},
   });
   await assert.rejects(oversized.download('voice/file.ogg'), error => error?.code === 'telegram_unavailable');
+});
+
+test('seeded numeric topics suppress duplicate setup creation and shared spaces keep lane-isolated sessions', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const routesFile = join(dir, 'telegram-topic-routes.json');
+  await writeFile(routesFile, JSON.stringify({
+    chat_id: group,
+    topics: { Darkfactory: 11, Ideas: 2, 'LH Coach': 88 },
+  }), { mode: 0o600 });
+  const store = openStore(dbPath, identity);
+  const multiSpaceRegistry = { schemaVersion: 1, roles: [
+    { id: 'project-lead', label: 'Project Lead', tabName: 'Project Lead',
+      spaces: ['Darkfactory', 'Autoresearcher', 'Hilbert', 'LH Coach', 'Personal Intel'],
+      machine: 'cloud-hub', prompt: 'You are the shared project lead.', hibernateAfterMin: null },
+  ] };
+  const completions = [];
+  const { deps, state } = fixture(dir, {
+    topicRoutesPath: routesFile,
+    loadRolesImpl: async () => multiSpaceRegistry,
+    spawnImpl: argv => new Promise(resolve => {
+      completions.push({ argv, resolve });
+    }),
+  });
+  const router = createRouter(deps);
+  const api = fakeApi({ topicIds: { '#Autoresearcher': 201, '#Hilbert': 202, '#Personal Intel': 203 } });
+  try {
+    store.ingest([message(1, { text: '/setup' })]);
+    await router.processInbound(store, api);
+    assert.equal(store.topicForThread(group, 11), 'darkfactory');
+    assert.equal(store.topicForThread(group, 2), 'ideas');
+    assert.equal(store.topicForThread(group, 88), 'lh-coach');
+    const createdNames = outbox(dbPath, 'createForumTopic').map(row => row.params.name);
+    assert.equal(createdNames.length, STANDARD_TOPICS.length - 3);
+    for (const seeded of ['#Darkfactory', '#Ideas', '#LH Coach']) assert.equal(createdNames.includes(seeded), false);
+    assert.ok(createdNames.includes('#Autoresearcher'));
+    assert.ok(createdNames.includes('#Hilbert'));
+    await drainOutbox(store, api);
+    await router.processInbound(store, api);
+    assert.equal(store.topicForThread(group, 201), 'autoresearcher');
+    assert.equal(store.topicForThread(group, 202), 'hilbert');
+    assert.equal(store.topicForThread(group, 203), 'personal-intel');
+
+    store.ingest([
+      message(2, { thread: 11, text: 'darkfactory lane task' }),
+      message(3, { thread: 88, text: 'coach lane task' }),
+      message(4, { thread: 202, text: 'hilbert lane task' }),
+    ]);
+    await router.processInbound(store, api);
+    assert.equal(completions.length, 3);
+    assert.deepEqual(router.activeTurns().map(turn => turn.roleId).sort(), ['darkfactory', 'hilbert', 'lh-coach']);
+    assert.ok(completions[0].argv.at(-1).includes('darkfactory lane task'));
+    assert.ok(completions[1].argv.at(-1).includes('coach lane task'));
+    assert.ok(completions[2].argv.at(-1).includes('hilbert lane task'));
+    completions[0].resolve({ code: 0, stdout: '{"type":"session","id":"lane-session-darkfactory"}\n{"type":"text","text":"dark done"}\n', stderr: '' });
+    completions[1].resolve({ code: 0, stdout: '{"type":"session","id":"lane-session-coach"}\n{"type":"text","text":"coach done"}\n', stderr: '' });
+    completions[2].resolve({ code: 0, stdout: '{"type":"session","id":"lane-session-hilbert"}\n{"type":"text","text":"hilbert done"}\n', stderr: '' });
+    await eventually(() => store.kvGet('session:darkfactory') === 'lane-session-darkfactory'
+      && store.kvGet('session:lh-coach') === 'lane-session-coach'
+      && store.kvGet('session:hilbert') === 'lane-session-hilbert', 'lane session persistence');
+    assert.equal(store.kvGet('session:project-lead'), undefined);
+    assert.equal(store.kvGet('session-meta:darkfactory') !== undefined, true);
+    assert.equal(store.kvGet('session-meta:lh-coach') !== undefined, true);
+  } finally {
+    for (const completion of completions.splice(0)) {
+      completion.resolve({ code: null, stdout: '', stderr: '', signal: 'SIGTERM' });
+    }
+    router.close();
+    store.close();
+  }
+});
+
+test('unbound topic guidance is quiet once per topic per twenty-four hours', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  let clock = 1_700_000_000_000;
+  const { deps, state } = fixture(dir, { now: () => clock });
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 999, text: 'first unbound message' }),
+      message(2, { thread: 999, text: 'immediate repeat' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 0);
+    let hints = outbox(dbPath, 'sendMessage');
+    assert.equal(hints.length, 1);
+    assert.equal(hints[0].params.disable_notification, true);
+    assert.match(hints[0].params.text, /no role bound to this topic/);
+    assert.match(hints[0].params.text, /\/setup/);
+    assert.match(hints[0].params.text, /\/topic add &lt;role&gt;/);
+    const key = `unbound-hint:${group}:999`;
+    assert.equal(store.kvGet(key), clock + 24 * 60 * 60 * 1000);
+
+    clock += 24 * 60 * 60 * 1000;
+    store.ingest([message(3, { thread: 999, text: 'after expiry boundary' })]);
+    await router.processInbound(store, fakeApi());
+    hints = outbox(dbPath, 'sendMessage');
+    assert.equal(hints.length, 2);
+    assert.equal(hints[1].params.disable_notification, true);
+    assert.equal(store.kvGet(key), clock + 24 * 60 * 60 * 1000);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('topic command usage lists valid role ids without echoing hostile input', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  const { deps } = fixture(dir);
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { text: '/topic' }),
+      message(2, { text: '/topic nonsense' }),
+      message(3, { text: '/topic add missing-role' }),
+      message(4, { text: '/topic add ../x' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    const replies = outbox(dbPath, 'sendMessage').map(row => row.params.text);
+    assert.equal(replies.length, 4);
+    for (const reply of replies) {
+      assert.match(reply, /usage: \/topic add &lt;role-id&gt;/i);
+      assert.match(reply, /available roles:/i);
+      assert.ok(reply.includes('project-lead'));
+      assert.ok(reply.includes('optimization-lead'));
+    }
+    const joined = replies.join('\n');
+    assert.equal(joined.includes('../x'), false);
+    assert.equal(joined.includes('missing-role'), false);
+    assert.equal(outbox(dbPath, 'createForumTopic').length, 0);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('config and router validate the optional Hilbert bot username', async t => {
+  const dir = await tempdir(t);
+  const base = {
+    TELEGRAM_BOT_TOKEN: token,
+    TELEGRAM_OWNER_USER_ID: String(owner),
+    TELEGRAM_GROUP_CHAT_ID: String(group),
+  };
+  assert.equal(loadConfig({ ...base, DF_HILBERT_BOT_USERNAME: 'hilbert_bot' }).DF_HILBERT_BOT_USERNAME, 'hilbert_bot');
+  assert.equal(loadConfig(base).DF_HILBERT_BOT_USERNAME, undefined);
+  for (const value of ['@hilbert_bot', 'Hilbert_bot', 'hilbert bot', 'hb', 'hilbert', 'hilbert-bot', 'hilbert_bot ', '1abc_bot', '_abc_bot']) {
+    assert.throws(() => loadConfig({ ...base, DF_HILBERT_BOT_USERNAME: value }), error => error?.code === 'config_insecure_or_missing');
+  }
+  const { deps } = fixture(dir);
+  assert.throws(() => createRouter({ ...deps, hilbertBotUsername: '@hilbert_bot' }), TypeError);
+  assert.throws(() => createRouter({ ...deps, hilbertBotUsername: 'Hilbert_bot' }), TypeError);
+});
+
+test('Hilbert mention guard ignores group pings before all routing side effects', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  let intakeCalls = 0;
+  const { deps, state } = fixture(dir, {
+    hilbertBotUsername: 'hilbert_bot',
+    inboxIntake: {
+      isIntakeRoute: () => true,
+      handleMessage: async () => {
+        intakeCalls += 1;
+        return 'handled';
+      },
+    },
+  });
+  const router = createRouter(deps);
+  const api = { calls: [], call: async (method, params) => {
+    api.calls.push({ method, params });
+    return { message_id: 1 };
+  } };
+  try {
+    store.ingest([
+      message(1, { thread: 101, text: '@Hilbert_Bot please answer' }),
+      message(2, {
+        thread: 101,
+        text: null,
+        caption: '@hilbert_bot inspect this',
+        extra: {
+          caption_entities: [{ type: 'mention', offset: 0, length: 12 }],
+          document: { file_id: 'guarded-document', file_size: 10, file_name: 'a.txt', mime_type: 'text/plain' },
+        },
+      }),
+      message(3, {
+        thread: 101,
+        text: 'please inspect this',
+        extra: { entities: [{ type: 'text_mention', offset: 0, length: 6, user: { id: 777, username: 'Hilbert_Bot' } }] },
+      }),
+      message(4, {
+        thread: 101,
+        text: 'owner follow-up',
+        extra: { reply_to_message: { message_id: 50, from: { id: 777, username: 'HILBERT_BOT' }, text: 'bot output' } },
+      }),
+    ]);
+    await router.processInbound(store, api);
+    for (const updateId of [1, 2, 3, 4]) assert.equal(inboundStatus(dbPath, updateId), 'done');
+    assert.equal(state.spawnCalls.length, 0);
+    assert.equal(state.downloads.length, 0);
+    assert.equal(intakeCalls, 0);
+    assert.equal(api.calls.length, 0);
+    assert.equal(outbox(dbPath, 'sendMessage').length, 0);
+    assert.equal(rows(dbPath, 'SELECT * FROM knowledge_inbox').length, 0);
+    assert.equal(router.activeTurns().length, 0);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('Hilbert guard token negatives private messages disabled and nonmatching configuration still route normally', async t => {
+  for (const scenario of ['token-negative', 'private', 'disabled', 'nonmatching']) {
+    const dir = await tempdir(t);
+    const dbPath = join(dir, `${scenario}.db`);
+    const store = openStore(dbPath, identity);
+    store.bindTopic('cto', group, 101);
+    const overrides = scenario === 'disabled' ? {} : { hilbertBotUsername: scenario === 'nonmatching' ? 'other_bot' : 'hilbert_bot' };
+    const { deps, state } = fixture(dir, overrides);
+    const router = createRouter(deps);
+    try {
+      const update = scenario === 'private'
+        ? message(1, { chatId: owner, type: 'private', text: '@hilbert_bot hello' })
+        : scenario === 'token-negative'
+          ? message(1, { thread: 101, text: 'x@hilbert_bot и тест@hilbert_bot are only textual context' })
+          : message(1, { thread: 101, text: '@hilbert_bot hello' });
+      store.ingest([update]);
+      await router.processInbound(store, fakeApi());
+      if (scenario === 'private') {
+        assert.equal(state.spawnCalls.length, 0);
+        assert.equal(outbox(dbPath, 'sendMessage').some(row => /no role bound/.test(row.params.text)), true);
+      } else {
+        assert.equal(state.spawnCalls.length, 1);
+        assert.equal(inboundStatus(dbPath, 1), 'done');
+      }
+    } finally {
+      router.close();
+      store.close();
+    }
+  }
+});
+
+test('space resolution uses the first configured role and exact role ids keep separate lanes', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('optimization', group, 504);
+  store.bindTopic('tracker', group, 505);
+  const { deps, state } = fixture(dir, {
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'optimization-lead', label: 'Optimization Lead', tabName: 'Optimization', spaces: ['Optimization', 'MO Tracker'], machine: 'cloud-hub', prompt: 'Lead prompt.', hibernateAfterMin: null },
+      { id: 'tracker', label: 'Tracker', tabName: 'Tracker', spaces: ['Optimization', 'MO Tracker'], machine: 'cloud-hub', prompt: 'Tracker prompt.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      state.spawnCalls.push({ argv });
+      const lane = argv.at(-1).includes('Lead prompt.') ? 'lead' : 'tracker';
+      return { code: 0, stdout: `{"type":"session","id":"shared-space-${lane}"}\n{"type":"text","text":"done"}\n`, stderr: '' };
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 504, text: 'optimization lane task' }),
+      message(2, { thread: 505, text: 'tracker lane task' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 2);
+    assert.ok(state.spawnCalls[0].argv.at(-1).includes('Lead prompt.'));
+    assert.ok(state.spawnCalls[1].argv.at(-1).includes('Tracker prompt.'));
+    await eventually(() => store.kvGet('session:optimization') === 'shared-space-lead'
+      && store.kvGet('session:tracker') === 'shared-space-tracker', 'shared-space lane sessions');
+    assert.equal(outbox(dbPath, 'sendMessage').some(row => row.params.text === 'role is not configured in roles.json'), false);
+  } finally {
+    router.close();
+    store.close();
+  }
+});
+
+test('lane resolution treats LH coach and Hilbert project aliases as distinct lane bindings', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  store.bindTopic('lh-coach', group, 88);
+  store.bindTopic('hilbert', group, 202);
+  let spawned = 0;
+  const { deps, state } = fixture(dir, {
+    loadRolesImpl: async () => ({ schemaVersion: 1, roles: [
+      { id: 'lh-interview-coach', label: 'LH Coach', tabName: 'LH Coach', spaces: ['LH Interview Coach'], machine: 'cloud-hub', prompt: 'Coach lane.', hibernateAfterMin: null },
+      { id: 'hilbert-helper', label: 'Hilbert Helper', tabName: 'Hilbert', spaces: ['Iva Bot'], machine: 'cloud-hub', prompt: 'Hilbert lane.', hibernateAfterMin: null },
+    ] }),
+    spawnImpl: async argv => {
+      spawned += 1;
+      state.spawnCalls.push({ argv });
+      return { code: 0, stdout: `{"type":"session","id":"alias-session-${spawned}"}\n{"type":"text","text":"done"}\n`, stderr: '' };
+    },
+  });
+  const router = createRouter(deps);
+  try {
+    store.ingest([
+      message(1, { thread: 88, text: 'coach alias task' }),
+      message(2, { thread: 202, text: 'hilbert alias task' }),
+    ]);
+    await router.processInbound(store, fakeApi());
+    assert.equal(state.spawnCalls.length, 2);
+    await eventually(() => store.kvGet('session:lh-coach') === 'alias-session-1'
+      && store.kvGet('session:hilbert') === 'alias-session-2', 'alias lane sessions');
+    assert.equal(store.kvGet('session:lh-interview-coach'), undefined);
+    assert.equal(store.kvGet('session:hilbert-helper'), undefined);
+  } finally {
+    router.close();
+    store.close();
+  }
 });

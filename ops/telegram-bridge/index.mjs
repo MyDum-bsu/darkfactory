@@ -13,7 +13,7 @@ import { TelegramApi, registerMenu } from './telegram-api.mjs';
 import { createCockpit } from './cockpit.mjs';
 import { acquireOwnerLock } from './quiet-digest.mjs';
 import { createInboxIntake, createAsrTranscriber } from './inbox.mjs';
-import { createAlertsRouter } from './alerts-router.mjs';
+import { createAlertsRouter, seedTopicRoutes } from './alerts-router.mjs';
 import { createMissionPin } from './mission-pin.mjs';
 import { createHilbertHandoffServer } from './hilbert-handoff.mjs';
 import { createTelegramEcosystemTriage } from './ecosystem-triage.mjs';
@@ -280,6 +280,8 @@ async function runBridge(env, config, store, controller) {
     stateDir: dirname(env.TELEGRAM_DB_PATH),
     ownerId: config.ownerId,
   });
+  const topicRoutesPath = config.TELEGRAM_TOPIC_ROUTES_JSON ?? join(configHome, 'darkfactory', 'telegram-topic-routes.json');
+  seedTopicRoutes(store, topicRoutesPath);
   const router = createRouter({
     cockpit, needsYouSync,
     herdrQuizRelay,
@@ -294,9 +296,10 @@ async function runBridge(env, config, store, controller) {
     wakeWorker: wakeWorkerImpl(config.TELEGRAM_WORKER_GCE_INSTANCE, config.TELEGRAM_WORKER_GCE_ZONE),
     snapshotImpl: snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT),
     workerSshHost: config.TELEGRAM_WORKER_SSH_HOST ?? null,
+    topicRoutesPath,
+    hilbertBotUsername: config.DF_HILBERT_BOT_USERNAME,
     loadRolesImpl,
   });
-  const topicRoutesPath = config.TELEGRAM_TOPIC_ROUTES_JSON ?? join(configHome, 'darkfactory', 'telegram-topic-routes.json');
   const alertsRouter = createAlertsRouter({ routesPath: topicRoutesPath });
   const missionPin = createMissionPin({ routesPath: topicRoutesPath });
   const automationSnapshot = controlSnapshotImpl(config);

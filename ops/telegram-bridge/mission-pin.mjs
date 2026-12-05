@@ -6,6 +6,7 @@ import { sanitizeIntakeText } from './inbox.mjs';
 export const MISSION_PROJECTS = Object.freeze([
   'darkfactory',
   'hilbert',
+  'lh-coach',
   'personal-intel',
   'optimization',
   'autoresearcher',
@@ -199,7 +200,23 @@ export function createMissionPin({ routesPath = null, now = Date.now } = {}) {
     const canonicalRoute = configured[canonicalKey] ?? route;
     const routeMission = keys.map(projectKey => configured[projectKey]?.mission).find(value => typeof value === 'string' && value.trim());
     const anchorRoute = { ...canonicalRoute, ...(routeMission ? { mission: routeMission } : {}) };
-    const target = topicBinding(store, route.topic);
+    const frozenThreadIds = [...new Set(keys
+      .map(projectKey => configured[projectKey]?.threadId)
+      .filter(candidate => Number.isSafeInteger(candidate) && candidate > 0))];
+    if (frozenThreadIds.length > 1) throw typed('mission_topic_conflict', `mission topic frozen threads conflict: ${key}`);
+    const frozenThreadId = frozenThreadIds[0] ?? null;
+    let target = null;
+    try {
+      target = topicBinding(store, route.topic);
+    } catch (error) {
+      if (frozenThreadId !== null && error?.code === 'mission_topic_unbound') {
+        return { project: canonicalKey, status: 'skipped', reason: 'mission_topic_unbound' };
+      }
+      throw error;
+    }
+    if (frozenThreadId !== null && target.threadId !== frozenThreadId) {
+      throw typed('mission_topic_conflict', `mission topic binding conflicts with configured thread: ${key}`);
+    }
     const rendered = renderMissionAnchor(canonicalKey, snapshot, anchorRoute, keys);
     const digest = missionDigest(rendered);
     const anchorKey = route.topic;

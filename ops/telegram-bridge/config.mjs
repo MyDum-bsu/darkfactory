@@ -74,6 +74,11 @@ function optionalGceName(source, key) {
   return value;
 }
 
+export function validTelegramBotUsername(value) {
+  return typeof value === 'string' && value.length >= 5 && value.length <= 32
+    && /^[a-z][a-z0-9_]*$/.test(value) && value.endsWith('bot');
+}
+
 export function validWorkerSshHost(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 320 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
   const parts = value.split('@');
@@ -139,6 +144,11 @@ export function loadConfig(env = process.env) {
     if (handoffPort === null) failure();
     config.DF_HILBERT_HANDOFF_PORT = handoffPort;
     config.DF_HILBERT_HANDOFF_TOKEN = handoffToken;
+  }
+  if (Object.hasOwn(source, 'DF_HILBERT_BOT_USERNAME')) {
+    const value = source.DF_HILBERT_BOT_USERNAME;
+    if (!validTelegramBotUsername(value)) failure();
+    config.DF_HILBERT_BOT_USERNAME = value;
   }
   if (Object.hasOwn(source, 'TELEGRAM_HERDR_QUIZ_HOSTS')) {
     const value = source.TELEGRAM_HERDR_QUIZ_HOSTS;

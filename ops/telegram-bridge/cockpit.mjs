@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { renderMobileHtmlReport } from './html-report.mjs';
 import { sanitizeFactory, validBaseUrl } from './needs-you-sync.mjs';
-import { STANDARD_TOPICS, standardRoute } from './router.mjs';
+import { STANDARD_TOPICS } from './router.mjs';
 import { createQuietDigest } from './quiet-digest.mjs';
 import { publishProjectReport } from './topic-publisher.mjs';
 
@@ -44,9 +44,8 @@ export function createCockpit({ store, api, baseUrl, actionUrl = baseUrl, writeT
   }
   function projects(registry, chat) {
     const rows = store.routesForChat(chat);
-    const bound = new Set(rows.map(row => row.route));
     return STANDARD_TOPICS.filter(t => !auxiliary.has(t.slug)).map(t => {
-      const route = standardRoute(t, registry, bound);
+      const route = t.slug;
       return { project:t.slug, route, thread:rows.find(row => row.route === route)?.message_thread_id };
     });
   }

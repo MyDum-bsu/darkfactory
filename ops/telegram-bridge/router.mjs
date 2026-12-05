@@ -4,7 +4,8 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { executionFailureMessage, formatStatusLines, newReply, normalizeUsage, sanitizeErrorCode, startOf } from './commands.mjs';
-import { validWorkerSshHost } from './config.mjs';
+import { seedTopicRoutes } from './alerts-router.mjs';
+import { validTelegramBotUsername, validWorkerSshHost } from './config.mjs';
 import { appendReplyContext, consumePendingRoleContext, peekPendingRoleContext } from './context.mjs';
 
 import { registerMenu } from './telegram-api.mjs';
@@ -22,6 +23,7 @@ export const STANDARD_TOPICS = [
   { slug: 'toolbox', title: '#Toolbox' },
   { slug: 'alerts', title: '#Alerts' },
   { slug: 'hilbert', title: '#Hilbert' },
+  { slug: 'lh-coach', title: '#LH Coach' },
   { slug: 'personal-intel', title: '#Personal Intel' },
 ];
 
@@ -335,9 +337,7 @@ function commandParts(text) {
 }
 
 export function standardRoute(topic, registry, bound) {
-  if (topic.slug === 'needs-you' || bound.has(topic.slug)) return topic.slug;
-  const name = topic.title.slice(1).trim().toLowerCase();
-  return registry.roles.find(role => Array.isArray(role?.spaces) && role.spaces.some(space => typeof space === 'string' && space.trim().toLowerCase() === name))?.id ?? topic.slug;
+  return topic.slug;
 }
 
 function emptyRegistry() {
@@ -367,8 +367,12 @@ export function createRouter(deps) {
   const now = deps.now ?? Date.now;
   const randomToken = deps.randomToken ?? (() => randomBytes(12).toString('hex'));
   const workerSshHost = deps.workerSshHost ?? null;
+  const topicRoutesPath = deps.topicRoutesPath ?? null;
+  const hilbertBotUsername = deps.hilbertBotUsername ?? null;
   const typingIntervalMs = deps.typingIntervalMs ?? 4500;
   if (workerSshHost !== null && !validWorkerSshHost(workerSshHost)) throw new TypeError('workerSshHost is invalid');
+  if (topicRoutesPath !== null && (typeof topicRoutesPath !== 'string' || !isAbsolute(topicRoutesPath))) throw new TypeError('topicRoutesPath must be an absolute path');
+  if (hilbertBotUsername !== null && !validTelegramBotUsername(hilbertBotUsername)) throw new TypeError('hilbertBotUsername is invalid');
   if (!Number.isSafeInteger(typingIntervalMs) || typingIntervalMs <= 0 || typingIntervalMs > 60000) throw new TypeError('typingIntervalMs must be 1..60000');
   for (const [name, fn] of Object.entries({ fetchImpl, spawnImpl, probeWorker, wakeWorker, snapshotImpl, downloadFileImpl, loadRolesImpl, now, randomToken })) {
     if (typeof fn !== 'function') throw new TypeError(`${name} must be a function`);
@@ -416,6 +420,7 @@ export function createRouter(deps) {
     if (params.blocks) outgoing.blocks = params.blocks;
     else outgoing.text = params.text;
     if (params.buttons) outgoing.buttons = params.buttons;
+    if (params.disable_notification !== undefined) outgoing.disable_notification = params.disable_notification;
     return store.enqueue(key, 'sendMessage', outgoing);
   }
 
@@ -506,12 +511,47 @@ export function createRouter(deps) {
     return emptyRegistry();
   }
 
+  function usableRole(role) {
+    return role && typeof role.machine === 'string' && role.machine.length > 0
+      && typeof role.tabName === 'string' && role.tabName.length > 0
+      && typeof role.prompt === 'string' && role.prompt.trim().length > 0;
+  }
+
   function findRole(registry, roleId) {
     const role = registry.roles.find(candidate => candidate?.id === roleId) ?? null;
-    if (!role || typeof role.machine !== 'string' || role.machine.length === 0
-        || typeof role.tabName !== 'string' || role.tabName.length === 0
-        || typeof role.prompt !== 'string' || role.prompt.trim().length === 0) return null;
-    return role;
+    return usableRole(role) ? role : null;
+  }
+
+  function normalizedLaneKey(value) {
+    if (typeof value !== 'string') return null;
+    const key = value.trim().replace(/^#+/, '').trim().toLowerCase().replaceAll('_', '-').replace(/\s+/g, '-');
+    return ROLE_ID_PATTERN.test(key) ? key : null;
+  }
+
+  function laneAlias(key) {
+    if (key === 'lh-interview-coach') return 'lh-coach';
+    if (key === 'iva-bot') return 'hilbert';
+    return key;
+  }
+
+  function laneRole(role, route) {
+    if (role.id === route) return role;
+    return { ...role, id: route };
+  }
+
+  function resolveRoleForRoute(registry, route) {
+    const exact = findRole(registry, route);
+    if (exact) return exact;
+    const wanted = laneAlias(normalizedLaneKey(route));
+    if (!wanted) return null;
+    const matches = [];
+    for (const candidate of registry.roles) {
+      if (!usableRole(candidate)) continue;
+      const idKey = laneAlias(normalizedLaneKey(candidate.id));
+      const spaceKeys = (Array.isArray(candidate.spaces) ? candidate.spaces : []).map(normalizedLaneKey).filter(Boolean).map(laneAlias);
+      if (idKey === wanted || spaceKeys.includes(wanted)) matches.push(candidate);
+    }
+    return matches.length > 0 ? laneRole(matches[0], route) : null;
   }
 
   function roleIdForThread(store, chatId, threadId) {
@@ -549,11 +589,20 @@ export function createRouter(deps) {
     reply(store, chatId, threadId, `cmd:${updateId}:setup`, { text });
   }
 
+  function topicUsage(registry) {
+    const ids = [];
+    for (const role of registry.roles) {
+      if (!ROLE_ID_PATTERN.test(role?.id ?? '') || !usableRole(role) || ids.includes(role.id)) continue;
+      ids.push(role.id);
+    }
+    return `usage: /topic add <role-id>\navailable roles: ${ids.length > 0 ? ids.join(', ') : 'none'}`;
+  }
+
   function handleTopicAdd(store, updateId, chatId, threadId, parts, registry) {
-    const roleId = parts.length === 3 ? parts[2] : '';
+    const roleId = parts.length === 3 && parts[1] === 'add' ? parts[2] : '';
     const role = ROLE_ID_PATTERN.test(roleId) ? findRole(registry, roleId) : null;
     if (!role) {
-      reply(store, chatId, threadId, `cmd:${updateId}:topic`, { text: 'invalid or unknown role id' });
+      reply(store, chatId, threadId, `cmd:${updateId}:topic`, { text: topicUsage(registry) });
       return;
     }
     store.enqueue(`topic:create:${chatId}:${role.id}:${role.id}`, 'createForumTopic', { chat_id: chatId, name: `#${role.tabName}` });
@@ -582,7 +631,7 @@ export function createRouter(deps) {
 
   async function handleNew(store, updateId, chatId, threadId, registry) {
     const roleId = roleIdForThread(store, chatId, threadId);
-    const role = roleId ? findRole(registry, roleId) : null;
+    const role = roleId ? resolveRoleForRoute(registry, roleId) : null;
     if (!role) {
       reply(store, chatId, threadId, `cmd:${updateId}:new`, { text: 'no role bound here' });
       return;
@@ -604,7 +653,7 @@ export function createRouter(deps) {
 
   function handleStop(store, updateId, chatId, threadId, registry) {
     const roleId = roleIdForThread(store, chatId, threadId);
-    const role = roleId ? findRole(registry, roleId) : null;
+    const role = roleId ? resolveRoleForRoute(registry, roleId) : null;
     const turn = role ? turns.get(role.id) : null;
     if (!turn) {
       reply(store, chatId, threadId, `cmd:${updateId}:stop`, { text: 'no active turn' });
@@ -641,7 +690,7 @@ export function createRouter(deps) {
     let snapshot = null;
     try { snapshot = await snapshotImpl(); } catch {}
     const route = roleIdForThread(store, chatId, threadId);
-    const role = route ? findRole(registry, route) : null;
+    const role = route ? resolveRoleForRoute(registry, route) : null;
     let sessionMeta = null;
     if (role) {
       try {
@@ -674,7 +723,7 @@ export function createRouter(deps) {
 
   async function handleCompact(store, api, updateId, chatId, threadId, parts, registry, rowStatus = 'pending') {
     const roleId = roleIdForThread(store, chatId, threadId);
-    const role = roleId ? findRole(registry, roleId) : null;
+    const role = roleId ? resolveRoleForRoute(registry, roleId) : null;
     if (!role) {
       reply(store, chatId, threadId, `cmd:${updateId}:compact`, { text: 'no role bound here' });
       return true;
@@ -942,6 +991,59 @@ export function createRouter(deps) {
     return executeRole(store, api, updateId, role, text, chatId, threadId, options);
   }
 
+  function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function textHasUsernameMention(text, username) {
+    if (typeof text !== 'string') return false;
+    const pattern = new RegExp(`(^|[^\\p{L}\\p{N}_])@${escapeRegExp(username)}(?![\\p{L}\\p{N}_])`, 'giu');
+    return pattern.test(text);
+  }
+
+  function entityHasUsernameMention(text, entities, username) {
+    if (typeof text !== 'string' || !Array.isArray(entities)) return false;
+    for (const entity of entities) {
+      if (!entity || typeof entity !== 'object') continue;
+      if (entity.type === 'text_mention' && typeof entity.user?.username === 'string'
+          && entity.user.username.toLowerCase() === username) return true;
+      if (entity.type !== 'mention') continue;
+      if (!Number.isSafeInteger(entity.offset) || entity.offset < 0
+          || !Number.isSafeInteger(entity.length) || entity.length <= 0) continue;
+      const token = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
+      if (token === `@${username}` || token === username) return true;
+    }
+    return false;
+  }
+
+  function hilbertGuardedMessage(message) {
+    if (hilbertBotUsername === null || !['group', 'supergroup'].includes(message?.chat?.type)) return false;
+    const username = hilbertBotUsername.toLowerCase();
+    const repliedUsername = message.reply_to_message?.from?.username;
+    if (typeof repliedUsername === 'string' && repliedUsername.toLowerCase() === username) return true;
+    return textHasUsernameMention(message.text, username)
+      || textHasUsernameMention(message.caption, username)
+      || entityHasUsernameMention(message.text, message.entities, username)
+      || entityHasUsernameMention(message.caption, message.caption_entities, username);
+  }
+
+  function quietUnboundHint(store, chatId, threadId, updateId) {
+    const key = `unbound-hint:${chatId}:${threadId ?? 'none'}`;
+    const at = now();
+    let expiresAt;
+    try { expiresAt = store.kvGet(key); } catch { expiresAt = undefined; }
+    if (Number.isSafeInteger(expiresAt) && expiresAt > at) return;
+    try {
+      store.kvSet(key, at + CALLBACK_TTL_MS);
+    } catch {
+      return;
+    }
+    safeReply(store, chatId, threadId, `route:${updateId}:missing`, {
+      text: 'no role bound to this topic — use /setup or /topic add <role>',
+      disable_notification: true,
+    });
+  }
+
   async function handleMessage(store, api, row, registry, signal) {
     const updateId = row.update_id;
     const message = row.update.message;
@@ -949,6 +1051,10 @@ export function createRouter(deps) {
     const threadId = threadOf(message);
     const hasContent = ['text', 'caption', 'voice', 'audio', 'document', 'photo'].some(key => message[key] !== undefined);
     if (!hasContent) {
+      store.setInboundStatus(updateId, 'done');
+      return;
+    }
+    if (hilbertGuardedMessage(message)) {
       store.setInboundStatus(updateId, 'done');
       return;
     }
@@ -982,7 +1088,7 @@ export function createRouter(deps) {
     }
     const route = threadId === undefined ? null : store.topicForThread(chatId, threadId);
     if (!route) {
-      reply(store, chatId, threadId, `route:${updateId}:missing`, { text: 'no role bound to this topic — use /setup or /topic add' });
+      quietUnboundHint(store, chatId, threadId, updateId);
       store.setInboundStatus(updateId, 'done');
       return;
     }
@@ -991,7 +1097,7 @@ export function createRouter(deps) {
       store.setInboundStatus(updateId, 'done');
       return;
     }
-    const role = findRole(registry, route);
+    const role = resolveRoleForRoute(registry, route);
     if (!role) {
       reply(store, chatId, threadId, `role:${updateId}:missing`, { text: 'role is not configured in roles.json' });
       store.setInboundStatus(updateId, 'done');
@@ -1101,10 +1207,11 @@ export function createRouter(deps) {
     const threadId = threadOf(message);
     const route = threadId === undefined ? null : store.topicForThread(message.chat.id, threadId);
     if (typeof route !== 'string' || route === 'needs-you') return null;
-    return findRole(registry, route);
+    return resolveRoleForRoute(registry, route);
   }
 
   async function scanInbound(store, api, signal) {
+    if (topicRoutesPath !== null) seedTopicRoutes(store, topicRoutesPath);
     reconcileTopics(store);
     const registry = await loadRegistry();
     for (let row of store.inboundRows()) {

@@ -53,7 +53,7 @@ test('menu replaces the exact owner command list; HTML uploads are multipart, no
   assert.equal(await sent[1][1].get('document').text(), '<html></html>');
 });
 
-function bridge(t) {
+function bridge(t, rolesRegistry = null) {
   const dir = temporary(t), owner = 1, group = -1;
   const store = openStore(join(dir,'bridge.db'), { ownerId: owner, groupChatId: group, botId: '2' });
   t.after(() => store.close());
@@ -73,7 +73,13 @@ function bridge(t) {
       throw Error('unexpected path');
     } };
   const cockpit = createCockpit(options);
-  const router = createRouter({ cockpit, rolesPath: dir, inboxDir: dir, hibernatedPath: dir });
+  const router = createRouter({
+    cockpit,
+    rolesPath: dir,
+    inboxDir: dir,
+    hibernatedPath: dir,
+    ...(rolesRegistry ? { loadRolesImpl: async () => rolesRegistry } : {}),
+  });
   t.after(() => router.close());
   let seq = 0;
   async function update(value, cb, actor = owner) {
@@ -167,4 +173,17 @@ test('all destructive actions require a fresh owner confirmation; cancel invalid
       assert.equal(requests.length,count+(cancel?0:2));
     }
   }
+});
+
+test('cockpit uses canonical per-topic-slug bindings for a shared multi-space role', async t => {
+  const shared = { schemaVersion: 1, roles: [
+    { id: 'project-lead', label: 'Project Lead', tabName: 'Project Lead', spaces: ['Hilbert', 'Darkfactory'],
+      machine: 'cloud-hub', prompt: 'Shared lead', hibernateAfterMin: null },
+  ] };
+  const { update, store } = bridge(t, shared);
+  store.bindTopic('darkfactory', -1, 5);
+  const batch = await update('/report hilbert');
+  const document = batch.find(message => message.method === 'sendDocument');
+  assert.ok(document, 'canonical hilbert binding must accept the report destination');
+  assert.equal(document.message_thread_id, 3);
 });

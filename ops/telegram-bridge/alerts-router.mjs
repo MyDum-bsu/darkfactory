@@ -10,6 +10,8 @@ export const DEFAULT_TOPIC_ROUTES = Object.freeze({
   darkfactory: 'darkfactory',
   'iva-bot': 'hilbert',
   hilbert: 'hilbert',
+  'lh-interview-coach': 'lh-coach',
+  'lh-coach': 'lh-coach',
   'personal-intel': 'personal-intel',
   optimization: 'optimization',
   autoresearcher: 'autoresearcher',
@@ -26,20 +28,69 @@ function clean(value, limit = 240) {
   return sanitizeIntakeText(String(value ?? ''), limit).replaceAll('\n', ' ').trim();
 }
 
-function topicSlug(value) {
+function canonicalSlug(value) {
   if (typeof value !== 'string') return null;
-  const slug = value.trim().replace(/^#/, '').trim().toLowerCase().replaceAll('_', '-').replace(/\s+/g, '-');
+  const slug = value.trim().replace(/^#+/, '').trim().toLowerCase().replaceAll('_', '-').replace(/\s+/g, '-');
   return SLUG.test(slug) ? slug : null;
 }
 
+function topicSlug(value) {
+  return canonicalSlug(value);
+}
+
+function routeProjectKey(value) {
+  if (typeof value !== 'string') return null;
+  return canonicalSlug(value.trim().split('/')[0].trim());
+}
+
+function positiveThreadId(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function objectThreadId(entry) {
+  const values = [];
+  for (const key of ['threadId', 'message_thread_id']) {
+    if (!Object.hasOwn(entry, key) || entry[key] === undefined) continue;
+    const value = positiveThreadId(entry[key]);
+    if (value === null) throw typed('topic_routes_invalid', 'topic route thread id is invalid');
+    values.push(value);
+  }
+  if (values.length === 2 && values[0] !== values[1]) throw typed('topic_routes_invalid', 'topic route thread ids conflict');
+  return values[0];
+}
+
+function topicField(entry) {
+  for (const key of ['topic', 'route', 'title', 'name']) {
+    if (Object.hasOwn(entry, key) && entry[key] !== undefined) return entry[key];
+  }
+  return undefined;
+}
+
 function mergeRoute(target, key, value) {
-  const project = normalizeProjectKey(key);
+  const project = routeProjectKey(key);
   if (!project) throw typed('topic_routes_invalid', 'topic route project key is invalid');
-  const entry = typeof value === 'string' ? { topic: value } : value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-  const topic = topicSlug(entry?.topic ?? entry?.route ?? entry?.title ?? entry?.name);
-  if (!entry || !topic) throw typed('topic_routes_invalid', 'topic route target is invalid');
+  let entry;
+  if (Number.isSafeInteger(value) && value > 0) {
+    entry = { threadId: value };
+  } else if (typeof value === 'number' || Array.isArray(value) || value === null || (typeof value !== 'string' && typeof value !== 'object')) {
+    throw typed('topic_routes_invalid', 'topic route target is invalid');
+  } else {
+    entry = typeof value === 'string' ? { topic: value } : value;
+  }
+  const threadId = objectThreadId(entry);
+  const suppliedTopic = topicField(entry);
+  let topic = null;
+  if (suppliedTopic !== undefined) {
+    topic = topicSlug(suppliedTopic);
+    if (!topic) throw typed('topic_routes_invalid', 'topic route target is invalid');
+  } else if (threadId !== undefined) {
+    topic = DEFAULT_TOPIC_ROUTES[project] ?? project;
+  }
+  if (!topic) throw typed('topic_routes_invalid', 'topic route target is invalid');
   const merged = { topic };
+  if (threadId !== undefined) merged.threadId = threadId;
   if (entry.mission !== undefined) {
+    if (typeof entry.mission !== 'string') throw typed('topic_routes_invalid', 'topic route mission is invalid');
     const mission = clean(entry.mission, 500);
     if (!mission) throw typed('topic_routes_invalid', 'topic route mission is invalid');
     merged.mission = mission;
@@ -47,33 +98,79 @@ function mergeRoute(target, key, value) {
   target[project] = merged;
 }
 
-function readExplicitTopicRoutes(path, routes) {
-  if (typeof path !== 'string' || path.length === 0) return routes;
+function readTopicRoutesDocument(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw typed('topic_routes_invalid', 'telegram topic routes are unreadable');
+  }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
-  } catch (error) {
-    if (error?.code === 'ENOENT') return routes;
+    parsed = JSON.parse(text);
+  } catch {
     throw typed('topic_routes_invalid', 'telegram topic routes are unreadable');
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw typed('topic_routes_invalid', 'telegram topic routes must be an object');
+  return parsed;
+}
+
+function readExplicitTopicRoutes(path, routes, document = undefined) {
+  if (typeof path !== 'string' || path.length === 0) return routes;
+  const parsed = document === undefined ? readTopicRoutesDocument(path) : document;
+  if (parsed === null) return routes;
   const nested = ['routes', 'topics', 'projects']
     .map(key => parsed[key])
     .find(value => value && typeof value === 'object' && !Array.isArray(value));
   const source = nested ?? parsed;
   for (const [key, value] of Object.entries(source)) {
-    if (['version', 'missions'].includes(key)) continue;
+    if (['version', 'chat_id', 'bot_id', 'missions'].includes(key)) continue;
     mergeRoute(routes, key, value);
   }
   if (parsed.missions && typeof parsed.missions === 'object' && !Array.isArray(parsed.missions)) {
     for (const [key, mission] of Object.entries(parsed.missions)) {
-      const project = normalizeProjectKey(key);
+      const project = routeProjectKey(key);
       if (!project || typeof mission !== 'string' || !clean(mission, 500)) throw typed('topic_routes_invalid', 'topic route mission is invalid');
       if (!routes[project]) throw typed('topic_routes_invalid', 'mission project has no topic route');
       routes[project] = { ...routes[project], mission: clean(mission, 500) };
     }
   }
   return routes;
+}
+
+function numericChatId(value) {
+  if (Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return null;
+}
+
+export function extractSeedThreadRoutes(routesPath) {
+  const empty = { chatId: null, entries: [] };
+  if (typeof routesPath !== 'string' || routesPath.length === 0) return empty;
+  const document = readTopicRoutesDocument(routesPath);
+  if (document === null) return empty;
+  const routes = readExplicitTopicRoutes(routesPath, {}, document);
+  const byRoute = new Map();
+  for (const entry of Object.values(routes)) {
+    if (!Number.isSafeInteger(entry?.threadId) || entry.threadId <= 0) continue;
+    const existing = byRoute.get(entry.topic);
+    if (existing && existing.threadId !== entry.threadId) throw typed('topic_routes_invalid', 'numeric topic route thread ids conflict');
+    byRoute.set(entry.topic, { route: entry.topic, threadId: entry.threadId });
+  }
+  return { chatId: numericChatId(document.chat_id), entries: [...byRoute.values()] };
+}
+
+export function seedTopicRoutes(store, routesPath) {
+  const seed = extractSeedThreadRoutes(routesPath);
+  if (seed.entries.length > 0 && (!Number.isSafeInteger(seed.chatId) || seed.chatId === 0)) {
+    throw typed('topic_routes_invalid', 'numeric topic routes require a valid chat_id');
+  }
+  for (const entry of seed.entries) store.bindTopic(entry.route, seed.chatId, entry.threadId);
+  return seed;
 }
 
 export function loadExplicitTopicRoutes(path) {
