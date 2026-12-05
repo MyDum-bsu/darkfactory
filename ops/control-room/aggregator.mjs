@@ -41,15 +41,18 @@ import { buildAdaptiveGatesSummary } from '../../board_pipeline/adaptive-gates.m
 import { BOARD_API_PATH, buildBoardColumns, buildBoardExplorer, createBoardObserver,
   createBranchDriftProvider, readBoardTasks } from './board-observer.mjs';
 import { boardId, readAttemptArtifacts, redact } from './attempt-artifacts.mjs';
-import { buildActiveTrees, buildFleetTelemetry, buildRepoSlots, createFleetHostsProvider,
-  createModelsProvider, createTelemetryProvider, projectRunningCheckpoints, readControllerSlots, readEventsTail } from './telemetry-fleet.mjs';
+import { DEFAULT_HILBERT_USAGE_PATH, buildActiveTrees, buildFleetTelemetry, buildRepoSlots,
+  buildUnifiedScorecard, createFleetHostsProvider, createHilbertTelemetryProvider,
+  createModelsProvider, createTelemetryProvider, projectRunningCheckpoints, readControllerSlots,
+  readEventsTail } from './telemetry-fleet.mjs';
 
 export { BOARD_API_PATH, buildBoardExplorer, createBoardObserver, createBranchDriftProvider,
   loadBoardTasksFromApi, normalizeBoardBaseUrl } from './board-observer.mjs';
-export { DEFAULT_TELEMETRY_DIR, EVENTS_TAIL_CHUNK_BYTES, EVENTS_TAIL_MAX_BYTES_PER_FILE,
-  FLEET_MAX_FILE_BYTES, FLEET_STALE_MS, TELEMETRY_MAX_BYTES, TELEMETRY_MAX_FILES,
-  buildActiveTrees, buildFleetTelemetry, buildRepoSlots, createFleetHostsProvider,
-  createModelsProvider, createTelemetryProvider, normalizeFleetHost,
+export { DEFAULT_HILBERT_USAGE_PATH, DEFAULT_TELEMETRY_DIR, EVENTS_TAIL_CHUNK_BYTES,
+  EVENTS_TAIL_MAX_BYTES_PER_FILE, FLEET_MAX_FILE_BYTES, FLEET_STALE_MS, HILBERT_USAGE_MAX_BYTES,
+  TELEMETRY_MAX_BYTES, TELEMETRY_MAX_FILES, buildActiveTrees, buildFleetTelemetry, buildRepoSlots,
+  buildUnifiedScorecard, createFleetHostsProvider, createHilbertTelemetryProvider,
+  createModelsProvider, createTelemetryProvider, normalizeFleetHost, parseHilbertUsageLines,
   readFleetTelemetryFiles } from './telemetry-fleet.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -249,8 +252,11 @@ export function createControlRoomAggregator({
   netHealth = null,
   telemetryProvider = null,
   telemetryDir,
+  hilbertTelemetryProvider = null,
+  hilbertUsagePath,
+  bigqueryBillingPath,
   modelsProvider = createModelsProvider(),
-  finopsProvider = createFinopsProvider(),
+  finopsProvider,
   inspectProvider = async () => ({ text: '', artifacts: [] }),
   webDir = WEB_DIR,
   now = () => Date.now(),
@@ -262,6 +268,11 @@ export function createControlRoomAggregator({
 } = {}) {
   stateDirs = [...new Set([stateDir, ...stateDirs, ...projects.map(p => p.state)].filter(Boolean))];
   const readTelemetry = telemetryProvider ?? createTelemetryProvider({ telemetryDir, stateDirs, now });
+  const readHilbertTelemetry = hilbertTelemetryProvider ??
+    createHilbertTelemetryProvider({ hilbertUsagePath, now });
+  const effectiveFinopsProvider = finopsProvider === undefined
+    ? createFinopsProvider({ bigqueryBillingPath, now })
+    : finopsProvider;
   const effectiveStateDir = stateDir ?? stateDirs[0] ?? null;
   const effectiveFleetDir = fleetDir !== undefined ? fleetDir
     : effectiveStateDir ? join(effectiveStateDir, 'fleet') : null;
@@ -356,12 +367,13 @@ export function createControlRoomAggregator({
   }
 
   async function buildSnapshot() {
-    const [board, threads, telemetry, fleetHosts, killSwitch] = await Promise.all([
+    const [board, threads, telemetry, fleetHosts, killSwitch, hilbertTelemetry] = await Promise.all([
       readBoardTasks(boardTasksProvider),
       bbThreadsProvider().catch(() => []),
       readTelemetry().catch(() => null),
       readFleetHosts().catch(() => []),
-      readKillSwitchState(killSwitchPath)]);
+      readKillSwitchState(killSwitchPath),
+      readHilbertTelemetry().catch(() => null)]);
     const tasks = board.tasks;
     const net = netHealth ? await netHealth.snapshot().catch(() => null) : null;
     const drift = branchDriftProvider
@@ -371,10 +383,11 @@ export function createControlRoomAggregator({
       ? await Promise.resolve().then(() => modelsProvider())
         .catch(error => ({ ok: false, error: sanitizeTerminalText(error.message) }))
       : null;
-    const finops = finopsProvider
-      ? await Promise.resolve().then(() => finopsProvider())
+    const finops = effectiveFinopsProvider
+      ? await Promise.resolve().then(() => effectiveFinopsProvider({ telemetry, hilbertTelemetry }))
         .catch(error => ({ ok: false, error: sanitizeTerminalText(error.message) }))
       : null;
+    const scorecard = buildUnifiedScorecard({ telemetry, hilbertTelemetry, now });
     const sessions = sessionHygiene(threads, tasks, attempts);
     const shiva = shivaCounter(threads, tasks);
     const inputs = { events: ring, tasks, telemetryAttempts: telemetry?.attempts ?? [], threads, now };
@@ -474,6 +487,8 @@ export function createControlRoomAggregator({
       branchDrift: drift,
       netHealth: net,
       telemetry,
+      hilbert_telemetry: hilbertTelemetry,
+      scorecard,
       fleetTelemetry,
       models,
       finops,
@@ -899,6 +914,8 @@ export function parseControlRoomArgs(argv, env = process.env) {
     'resources-budget': { type: 'string' },
     'worker-usage': { type: 'string' },
     'telemetry-dir': { type: 'string' },
+    'hilbert-usage': { type: 'string' },
+    'bigquery-billing': { type: 'string' },
     'fleet-dir': { type: 'string' },
     'fleet-config': { type: 'string' }, // same operator registration file as factory-dispatch --config
     'slot-registry-dir': { type: 'string' },
@@ -909,11 +926,19 @@ export function parseControlRoomArgs(argv, env = process.env) {
   const workerStatePath = values['worker-state-file'] ?? values['cloud-state'] ??
     env.DF_WORKER_STATE_FILE ?? join(env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'),
       'darkfactory', 'cloud-worker-state.json');
-  return { values, workerStatePath };
+  const envHilbert = typeof env.DF_HILBERT_USAGE_PATH === 'string' && env.DF_HILBERT_USAGE_PATH.trim()
+    ? env.DF_HILBERT_USAGE_PATH.trim()
+    : undefined;
+  const envBq = typeof env.DF_BIGQUERY_BILLING_PATH === 'string' && env.DF_BIGQUERY_BILLING_PATH.trim()
+    ? env.DF_BIGQUERY_BILLING_PATH.trim()
+    : undefined;
+  const hilbertUsagePath = (values['hilbert-usage']?.trim() || undefined) ?? envHilbert ?? DEFAULT_HILBERT_USAGE_PATH;
+  const bigqueryBillingPath = (values['bigquery-billing']?.trim() || undefined) ?? envBq ?? undefined;
+  return { values, workerStatePath, hilbertUsagePath, bigqueryBillingPath };
 }
 
 async function cli(argv) {
-  const { values, workerStatePath } = parseControlRoomArgs(argv);
+  const { values, workerStatePath, hilbertUsagePath, bigqueryBillingPath } = parseControlRoomArgs(argv);
   const port = values.port !== undefined ? Number(values.port)
     : Number(process.env.DF_CONTROL_ROOM_PORT ?? DEFAULT_PORT);
   const socketPath = values.socket !== undefined ? values.socket
@@ -951,11 +976,13 @@ async function cli(argv) {
       catalogPath: values['models-catalog'],
       policyPath: values['routing-policy'] }),
     telemetryDir: values['telemetry-dir'],
+    hilbertUsagePath,
+    bigqueryBillingPath,
     fleetDir: values['fleet-dir'],
     finopsProvider: createFinopsProvider({
       budgetPath: values['resources-budget'],
       workerUsagePath: values['worker-usage'], historyPath: values['finops-history'],
-      workerStatePath }),
+      workerStatePath, bigqueryBillingPath }),
     // Owner Write-API: токен доступен из CLI/env, но ownerActions port — это
     // программный мост (Herdr Desktop/Mobile, Telegram/Iva); без живого порта
     // write API остаётся fail-closed write_api_disabled даже с токеном.

@@ -61,6 +61,26 @@ function dfSlotBadge(s) {
   return [sl, tid].filter(Boolean).join(" ") || null;
 }
 
+function finopsProvenanceBadge(prov) {
+  if (!prov || typeof prov !== "object") return null;
+  const source = typeof prov.source === "string"
+    ? prov.source
+    : (typeof prov.provenanceSource === "string" ? prov.provenanceSource : null);
+  const verifiedAt = typeof prov.verified_at === "string"
+    ? prov.verified_at
+    : (typeof prov.verifiedAt === "string" ? prov.verifiedAt : null);
+  if (source === "bigquery_live") return { label: "BQ Live", tone: "done" };
+  if (source === "vm_uptime_estimate") return { label: "VM est.", tone: "dim" };
+  if (source === "metered_api_log") return { label: "API log", tone: "dim" };
+  if (source === "manual_snapshot") {
+    const day = verifiedAt ? String(verifiedAt).match(/^(\d{4}-\d{2}-\d{2})/) : null;
+    return day
+      ? { label: `Snapshot ${day[1]}`, tone: "dim" }
+      : { label: "Snapshot undated", tone: "accent" };
+  }
+  return null;
+}
+
 
 function trunc(s, n) {
   const str = String(s ?? "");
@@ -2678,14 +2698,123 @@ ${check.tail ?? ""}`);
     );
   }
 
-  renderBar(c, label, valueText, pct, color) {
+  renderProvenancePill(c, u, mono, badge, id = null) {
+    if (!badge) return null;
+    const bg = badge.tone === "done" ? c.doneBg : badge.tone === "accent" ? c.accentBg : u.tileBg;
+    const col = badge.tone === "done" ? c.doneText : badge.tone === "accent" ? c.accent : c.dim;
+    const el = div()
+      .px(5.5).py(1).rounded(4)
+      .bg(bg)
+      .text_size(9.5).font_family(mono).font_weight(500)
+      .text_color(col)
+      .whitespace_nowrap()
+      .child(badge.label);
+    return id ? el.id(id) : el;
+  }
+
+  finopsApiSpendInfo() {
+    const totals = this.snap?.finops?.totals;
+    const prov = this.snap?.finops?.provenance?.apiSpend ?? null;
+    const usd = typeof totals?.api_spend_usd === "number" && Number.isFinite(totals.api_spend_usd)
+      ? totals.api_spend_usd
+      : null;
+    const eur = typeof totals?.api_spend_eur === "number" && Number.isFinite(totals.api_spend_eur)
+      ? totals.api_spend_eur
+      : null;
+    const present = (usd !== null && usd > 0) || (eur !== null && eur > 0) ||
+      (usd !== null && Boolean(prov?.verified_at));
+    if (!present) return null;
+    return { usd: usd ?? 0, eur, badge: finopsProvenanceBadge(prov) };
+  }
+
+  renderScorecardCard(c, u, mono) {
+    const sc = this.snap?.scorecard;
+    if (!sc || typeof sc !== "object" || (!sc.factory && !sc.hilbert)) return null;
+    const fmtNum = (v) => (typeof v === "number" && Number.isFinite(v) ? String(Math.round(v)) : "—");
+    const fmtPct = (v) => (typeof v === "number" && Number.isFinite(v)
+      ? (Math.abs(v - Math.round(v)) < 0.05 ? `${Math.round(v)}%` : `${v.toFixed(1)}%`)
+      : "—");
+    const fmtRounds = (v) => (typeof v === "number" && Number.isFinite(v) ? `${Number(v.toFixed(1))}r` : "—");
+    const fmtTok = (v) => (typeof v === "number" && Number.isFinite(v)
+      ? (v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)}M` : v >= 1000 ? `${Math.round(v / 1000)}k` : String(Math.round(v)))
+      : "—");
+    const fmtUsd = (v) => (typeof v === "number" && Number.isFinite(v)
+      ? (v > 0 && v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`)
+      : "—");
+    const fmtDur = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0
+      ? (v === 0 ? "0s" : fmtMs(v))
+      : "—");
+
+    const blocks = [];
+    const renderWinRow = (winKey, primary, secondary) =>
+      v_flex().px(8).py(5.5).gap(2.5).rounded(6).bg(u.tileBg)
+        .child(
+          h_flex().items_center().justify_between().gap(6)
+            .child(div().text_size(9.8).font_family(mono).font_weight(600).text_color(c.dim).whitespace_nowrap().child(winKey))
+            .child(div().flex_1().min_w(0).text_size(10.2).font_family(mono).text_color(u.hero).truncate().child(primary))
+        )
+        .child(div().text_size(9.8).font_family(mono).text_color(c.faint).truncate().child(secondary));
+
+    if (sc.factory && typeof sc.factory === "object") {
+      const fRows = ["24h", "7d"]
+        .filter((k) => sc.factory[k] && typeof sc.factory[k] === "object")
+        .map((k) => {
+          const w = sc.factory[k];
+          const primary = `${fmtNum(w.merged)} merged · ${fmtPct(w.first_pass_pct)} 1st · ${fmtRounds(w.avg_rounds)} · ${fmtDur(w.median_duration_ms)}`;
+          const secondary = `${fmtTok(w.tokens)} tok · ${fmtPct(w.cache_hit_pct)} cache · API ${fmtUsd(w.api_equivalent_usd)} · pocket ${fmtUsd(w.pocket_usd)}`;
+          return renderWinRow(k, primary, secondary);
+        });
+      if (fRows.length) {
+        blocks.push(
+          v_flex().gap(5)
+            .child(div().text_size(10.2).font_weight(500).text_color(c.soft).child("Factory"))
+            .children(fRows)
+        );
+      }
+    }
+
+    if (sc.hilbert && typeof sc.hilbert === "object") {
+      const hRows = ["24h", "7d"]
+        .filter((k) => sc.hilbert[k] && typeof sc.hilbert[k] === "object")
+        .map((k) => {
+          const w = sc.hilbert[k];
+          const primary = `${fmtNum(w.turns)} turns · ${fmtNum(w.tool_calls)} tools · ${fmtPct(w.cache_hit_pct)} cache`;
+          const secondary = `${fmtTok(w.tokens)} tok · API ${fmtUsd(w.api_equivalent_usd)} · pocket ${fmtUsd(w.pocket_usd)}`;
+          return renderWinRow(k, primary, secondary);
+        });
+      if (hRows.length) {
+        blocks.push(
+          v_flex().gap(5)
+            .child(div().text_size(10.2).font_weight(500).text_color(c.soft).child("Hilbert"))
+            .children(hRows)
+        );
+      }
+    }
+
+    if (!blocks.length) return null;
+    return v_flex()
+      .id("scorecard-card")
+      .p(11).gap(8).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
+      .child(
+        h_flex().items_center().justify_between().gap(6)
+          .child(div().text_size(10.5).font_weight(500).text_color(c.dim).child("Scorecard"))
+          .child(div().text_size(9.8).font_family(mono).text_color(c.faint).whitespace_nowrap().child("24h / 7d"))
+      )
+      .children(blocks);
+  }
+
+  renderBar(c, label, valueText, pct, color, badge = null) {
     const u = this.uiTokens(c);
     const mono = this.monoFont();
     const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
     return v_flex().gap(5)
       .child(
         h_flex().items_center().justify_between().gap(8)
-          .child(div().text_size(11.5).text_color(c.soft).truncate().child(label))
+          .child(
+            h_flex().items_center().gap(6).min_w(0)
+              .child(div().text_size(11.5).text_color(c.soft).truncate().child(label))
+              .when(Boolean(badge), (el) => el.child(this.renderProvenancePill(c, u, mono, badge)))
+          )
           .child(div().text_size(11).font_family(mono).text_color(c.dim).whitespace_nowrap().child(valueText))
       )
       .child(
@@ -3242,16 +3371,34 @@ ${check.tail ?? ""}`);
       const statusText = hitsCap
         ? `On pace for €${projMo.toFixed(2)}/mo · exceeds €${effMonthCap.toFixed(2)} credit`
         : `Safe · proj €${projMo.toFixed(2)}/mo · €0 out of pocket`;
+      const cloudBadge = finopsProvenanceBadge(
+        sd.provenance ?? this.snap?.finops?.totals?.provenance ?? this.snap?.finops?.provenance?.billing
+      );
+      const apiSpend = this.finopsApiSpendInfo();
 
       mainCard = v_flex().p(12).gap(10).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
         .child(
           v_flex().gap(3)
             .child(
-              h_flex().items_baseline().justify_between().gap(8)
-                .child(div().text_size(14.5).font_weight(600).text_color(u.hero).truncate().child(`Month €${monthActual.toFixed(2)} spent`))
+              h_flex().items_center().justify_between().gap(8)
+                .child(
+                  h_flex().items_center().gap(6).min_w(0)
+                    .child(div().text_size(14.5).font_weight(600).text_color(u.hero).truncate().child(`Month €${monthActual.toFixed(2)} spent`))
+                    .when(Boolean(cloudBadge), (el) => el.child(this.renderProvenancePill(c, u, mono, cloudBadge, "trends-cloud-provenance")))
+                )
                 .child(div().text_size(10.5).font_family(mono).text_color(c.faint).whitespace_nowrap().child(`${pctOfCap}% of credit`))
             )
             .child(div().text_size(10.5).text_color(c.dim).truncate().child(`Today €${todayActual.toFixed(2)} · AI Ultra credit €${effMonthCap.toFixed(2)}/mo`))
+            .when(Boolean(apiSpend), (el) => {
+              const usdTxt = apiSpend.usd > 0 && apiSpend.usd < 0.01 ? apiSpend.usd.toFixed(4) : apiSpend.usd.toFixed(2);
+              const eurTxt = apiSpend.eur !== null
+                ? (apiSpend.eur > 0 && apiSpend.eur < 0.01 ? apiSpend.eur.toFixed(4) : apiSpend.eur.toFixed(2))
+                : null;
+              return el.child(
+                div().text_size(10.2).font_family(mono).text_color(c.soft).truncate()
+                  .child(`Metered API $${usdTxt}${eurTxt !== null ? ` (€${eurTxt})` : ""}`)
+              );
+            })
             .child(div().text_size(10.8).font_weight(500).text_color(hitsCap ? c.accent : c.doneText).truncate().child(statusText))
         )
         .child(this.renderForecastChart(c, u, mono, {
@@ -3479,10 +3626,12 @@ ${check.tail ?? ""}`);
         })
       );
 
+    const scorecardCard = this.renderScorecardCard(c, u, mono);
     return v_flex().gap(12)
       .child(pillStrip)
       .when(Boolean(mainCard), (el) => el.child(mainCard))
-      .child(summaryCard);
+      .child(summaryCard)
+      .when(Boolean(scorecardCard), (el) => el.child(scorecardCard));
   }
 
   renderFleetView(c) {
@@ -3500,9 +3649,15 @@ ${check.tail ?? ""}`);
     const vms = this.snap?.finops?.computeVms ?? [];
     const credits = this.snap?.finops?.cloudCredits ?? [];
     const computeQuotas = this.snap?.finops?.computeQuotas ?? [];
-    const monthActual = this.snap?.finops?.estimatedMonthCostEur ?? 0;
+    const monthFromTotals = this.snap?.finops?.totals?.spentMonthCostEur;
+    const monthActual = typeof monthFromTotals === "number" && Number.isFinite(monthFromTotals)
+      ? monthFromTotals
+      : (this.snap?.finops?.estimatedMonthCostEur ?? 0);
     const monthProj = this.snap?.finops?.totals?.projectedMonthCostEur;
-    const todayActual = vms.reduce((a, v) => a + (Number(v.costTodayEur) || 0), 0);
+    const todayFromTotals = this.snap?.finops?.totals?.spentTodayCostEur;
+    const todayActual = typeof todayFromTotals === "number" && Number.isFinite(todayFromTotals)
+      ? todayFromTotals
+      : vms.reduce((a, v) => a + (Number(v.costTodayEur) || 0), 0);
     const hubMonth = vms.find((v) => v.id === "cloud-bb-hub");
     const workerMonth = vms.find((v) => v.id === "cloud-bb-worker");
     const colab = computeQuotas.find((q) => q.id === "colab_pro_plus");
@@ -3768,11 +3923,21 @@ ${check.tail ?? ""}`);
               .when(cl > 0, (el) => el.child(div().h_full().w(`${Math.max(4, Math.round(cl))}%`).rounded(3).bg(col)));
           };
 
-          const kpiTile = (title, rightHint, rightHintColor, bigVal, subCap, pct) =>
+          const spendBadge = finopsProvenanceBadge(
+            this.snap?.finops?.totals?.provenance ?? this.snap?.finops?.provenance?.billing ?? this.snap?.finops?.spendDynamics?.provenance
+          );
+          const creditsBadge = finopsProvenanceBadge(this.snap?.finops?.provenance?.credits);
+          const apiSpend = this.finopsApiSpendInfo();
+
+          const kpiTile = (title, rightHint, rightHintColor, bigVal, subCap, pct, badge = null) =>
             v_flex().flex_1().min_w(0).p(11).gap(6).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
               .child(
                 h_flex().items_center().justify_between().gap(4)
-                  .child(div().text_size(10.5).font_weight(500).text_color(c.dim).truncate().child(title))
+                  .child(
+                    h_flex().items_center().gap(5).min_w(0)
+                      .child(div().text_size(10.5).font_weight(500).text_color(c.dim).truncate().child(title))
+                      .when(Boolean(badge), (el) => el.child(this.renderProvenancePill(c, u, mono, badge)))
+                  )
                   .when(Boolean(rightHint), (el) => el.child(div().text_size(10).font_family(mono).text_color(rightHintColor ?? c.faint).whitespace_nowrap().child(rightHint)))
               )
               .child(
@@ -3815,15 +3980,19 @@ ${check.tail ?? ""}`);
             }
             const pct = cap ? Math.min(100, Math.max(0, (rem / cap) * 100)) : 100;
             const col = pct <= 12 ? c.danger : pct < 35 ? c.accent : u.barCalm;
+            const rawLabel = String(cr.label ?? cr.id ?? "Credit");
             const shortLabel = isMonthly
-              ? cr.label.replace(/Google AI Ultra Cloud Credit/i, "AI Ultra")
-              : cr.label.replace(/GCP Welcome Credit/i, "GCP Welcome");
+              ? rawLabel.replace(/Google AI Ultra Cloud Credit/i, "AI Ultra")
+              : rawLabel.replace(/GCP Welcome Credit/i, "GCP Welcome");
+            const rowBadge = finopsProvenanceBadge(
+              cr.provenanceSource ? { source: cr.provenanceSource, verified_at: cr.verifiedAt ?? null } : null
+            );
             const unit = isMonthly
               ? `€${rem.toFixed(2)} / €${monthly.toFixed(2)} · mo`
               : Number.isFinite(total) && total > 0
                 ? `€${rem.toFixed(2)}${cr.expires ? ` · ${fmtExp(cr.expires)}` : ""}`
                 : `€${rem.toFixed(2)}`;
-            return { sortKey: isMonthly ? 0 : 1, el: this.renderBar(c, shortLabel, unit, pct, col) };
+            return { sortKey: isMonthly ? 0 : 1, el: this.renderBar(c, shortLabel, unit, pct, col, rowBadge) };
           }).sort((a, b) => a.sortKey - b.sortKey).map((x) => x.el);
 
           const quotaCell = (label, value, tone) =>
@@ -3868,21 +4037,41 @@ ${check.tail ?? ""}`);
             quotaRows.push(row);
           }
 
-          return [
+          const scorecardCard = this.renderScorecardCard(c, u, mono);
+          const finopsChildren = [
             h_flex().gap(8)
-              .child(kpiTile("Today", null, null, `€${todayActual.toFixed(2)}`, `/ €${DAY_LIMIT_EUR.toFixed(2)}`, effDayPct))
-              .child(kpiTile("Month", monthActual <= effMonthCap ? "€0 pocket" : null, c.doneText, `€${monthActual.toFixed(2)}`, `/ €${effMonthCap.toFixed(2)}`, effMonthPct)),
+              .child(kpiTile("Today", null, null, `€${todayActual.toFixed(2)}`, `/ €${DAY_LIMIT_EUR.toFixed(2)}`, effDayPct, spendBadge))
+              .child(kpiTile("Month", monthActual <= effMonthCap ? "€0 pocket" : null, c.doneText, `€${monthActual.toFixed(2)}`, `/ €${effMonthCap.toFixed(2)}`, effMonthPct, spendBadge)),
+            ...(apiSpend ? [
+              h_flex().id("finops-api-spend").px(11).py(8).items_center().justify_between().gap(8)
+                .rounded(10).bg(u.cardBg).border(1).border_color(u.border)
+                .child(
+                  h_flex().items_center().gap(6).min_w(0)
+                    .child(div().text_size(10.8).font_weight(500).text_color(c.soft).truncate().child("Metered API"))
+                    .when(Boolean(apiSpend.badge), (el) => el.child(this.renderProvenancePill(c, u, mono, apiSpend.badge)))
+                )
+                .child(
+                  div().text_size(11.5).font_family(mono).font_weight(600).text_color(u.hero).whitespace_nowrap()
+                    .child(`$${apiSpend.usd > 0 && apiSpend.usd < 0.01 ? apiSpend.usd.toFixed(4) : apiSpend.usd.toFixed(2)}${apiSpend.eur !== null ? ` · €${apiSpend.eur > 0 && apiSpend.eur < 0.01 ? apiSpend.eur.toFixed(4) : apiSpend.eur.toFixed(2)}` : ""}`)
+                ),
+            ] : []),
             h_flex().gap(8)
               .child(vmTile("cloud-hub", hubMonth))
               .child(vmTile("cloud-worker", workerMonth)),
             v_flex().p(11).gap(9).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
-              .child(div().text_size(10.5).font_weight(500).text_color(c.dim).child("Credits"))
+              .child(
+                h_flex().items_center().justify_between().gap(6)
+                  .child(div().text_size(10.5).font_weight(500).text_color(c.dim).child("Credits"))
+                  .when(Boolean(creditsBadge), (el) => el.child(this.renderProvenancePill(c, u, mono, creditsBadge, "finops-credits-provenance")))
+              )
               .children(creditRows)
               .when(quotaRows.length > 0, (el) => el
                 .child(div().w_full().h(1).bg(u.border).my(1))
                 .child(div().text_size(10.5).font_weight(500).text_color(c.dim).child("Quotas"))
                 .children(quotaRows)),
+            ...(scorecardCard ? [scorecardCard] : []),
           ];
+          return finopsChildren;
         })())
       )
       .child(

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdtemp, mkdir, rm, writeFile, readFile, readdir, utimes } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, rm, symlink, writeFile, readFile, readdir, utimes } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { get, request } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -31,7 +31,7 @@ const execFileAsync = promisify(execFile);
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
 // A test may opt into its own registry; never discover slots from the host.
-const createControlRoomAggregator = options => aggregator.createControlRoomAggregator({ slotRegistryDir: null, ...options });
+const createControlRoomAggregator = options => aggregator.createControlRoomAggregator({ slotRegistryDir: null, hilbertUsagePath: null, ...options });
 
 const httpGet = url => new Promise((resolve, reject) => {
   const req = get(url, res => {
@@ -3376,5 +3376,332 @@ test('Needs You: release evidence counts all branches and unavailable diffs supp
     const second = await snap();
     assert.equal(second.needsYou.some(row => row.kind === 'release_ready'), false,
       'an unavailable diff anywhere in the full branch list suppresses release_ready');
+  });
+});
+
+test('V16-TEL-02: parseHilbertUsageLines and createHilbertTelemetryProvider parse 24h/7d windows, apply pricing and reject symlinks', async t => {
+  assert.equal(typeof fleet.parseHilbertUsageLines, 'function');
+  assert.equal(typeof fleet.createHilbertTelemetryProvider, 'function');
+  assert.equal(aggregator.parseHilbertUsageLines, fleet.parseHilbertUsageLines);
+  assert.equal(aggregator.createHilbertTelemetryProvider, fleet.createHilbertTelemetryProvider);
+
+  const nowMs = Date.parse('2026-12-05T12:00:00Z');
+  const day = 86_400_000;
+  const lines = [
+    JSON.stringify({
+      ts: new Date(nowMs - 2 * 3600_000).toISOString(),
+      source: 'telegram',
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+      in: 1_000_000,
+      out: 100_000,
+      cacheRead: 500_000,
+      total: 1_100_000,
+      request: { toolCount: 3 },
+    }),
+    JSON.stringify({
+      ts: new Date(nowMs - day).toISOString(), // exact 24h boundary (included in 24h)
+      source: 'telegram',
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      in: 500_000,
+      out: 50_000,
+      cacheRead: 250_000,
+      total: 550_000,
+      request: { toolCount: 2 },
+    }),
+    JSON.stringify({
+      ts: new Date(nowMs - 3 * day).toISOString(), // 7d only (not 24h)
+      source: 'telegram',
+      provider: 'deepseek',
+      model: 'deepseek-v4.1-flash',
+      in: 1_000_000,
+      out: 500_000,
+      cacheRead: 0,
+      total: 1_500_000,
+      request: { toolCount: 1 },
+    }),
+    JSON.stringify({
+      ts: new Date(nowMs - 10 * day).toISOString(), // older than 7d (outside 24h & 7d)
+      source: 'telegram',
+      provider: 'google',
+      model: 'gemini-2.5-pro',
+      in: 100_000,
+      out: 10_000,
+      cacheRead: 0,
+      total: 110_000,
+      request: { toolCount: 4 },
+    }),
+    JSON.stringify({
+      ts: new Date(nowMs + 60_000).toISOString(), // future timestamp excluded
+      source: 'telegram',
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+      in: 999_999,
+      out: 999_999,
+      cacheRead: 0,
+      total: 1_999_998,
+      request: { toolCount: 99 },
+    }),
+    '{corrupt line',
+  ];
+
+  const parsed = fleet.parseHilbertUsageLines(lines, nowMs);
+  assert.equal(parsed.corrupt, 1);
+  assert.equal(parsed['24h'].turns, 2);
+  assert.equal(parsed['24h'].tokens, 1_650_000);
+  assert.equal(parsed['24h'].tool_calls, 5);
+  assert.equal(parsed['24h'].cache_hit_pct, 50);
+  // gemini-2.5-flash metered: (0.5*0.3 + 0.5*0.03 + 0.1*2.5) = 0.15 + 0.015 + 0.25 = 0.415 USD (pocket 0.415)
+  // agy/gemini-4-neon subscription: (0.25*2 + 0.25*0.2 + 0.05*12) = 0.5 + 0.05 + 0.6 = 1.15 USD (pocket 0)
+  assert.equal(parsed['24h'].api_equivalent_usd, 1.565);
+  assert.equal(parsed['24h'].pocket_usd, 0.415);
+
+  assert.equal(parsed['7d'].turns, 3);
+  assert.equal(parsed['7d'].tokens, 3_150_000);
+  assert.equal(parsed['7d'].tool_calls, 6);
+  // deepseek-v4.1-flash metered: (1*0.28 + 0.5*0.42) = 0.28 + 0.21 = 0.49 USD
+  assert.equal(parsed['7d'].api_equivalent_usd, 2.055);
+  assert.equal(parsed['7d'].pocket_usd, 0.905);
+
+  // Unknown model never fabricates $0 cost; empty/null input and Anthropic exclusive cacheRead work safely.
+  const unknown = fleet.parseHilbertUsageLines([
+    JSON.stringify({ ts: new Date(nowMs - 1000).toISOString(), provider: 'custom', model: 'unknown-xyz', in: 1000, out: 100 }),
+  ], nowMs);
+  assert.equal(unknown['24h'].turns, 1);
+  assert.equal(unknown['24h'].api_equivalent_usd, null);
+  assert.equal(unknown['24h'].pocket_usd, null);
+
+  const emptyParsed = fleet.parseHilbertUsageLines(null, nowMs);
+  assert.equal(emptyParsed.turns, 0);
+  assert.equal(emptyParsed['24h'].turns, 0);
+  assert.equal(emptyParsed['24h'].cache_hit_pct, null);
+
+  const exclusiveCache = fleet.parseHilbertUsageLines([
+    JSON.stringify({
+      ts: new Date(nowMs - 1000).toISOString(),
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+      in: 200_000,
+      out: 100_000,
+      cacheRead: 800_000,
+      total: 1_100_000,
+    }),
+  ], nowMs);
+  assert.equal(exclusiveCache['24h'].cache_hit_pct, 80);
+  // 0.2*3 + 0.8*0.3 + 0.1*15 = 0.6 + 0.24 + 1.5 = 2.34 USD
+  assert.equal(exclusiveCache['24h'].api_equivalent_usd, 2.34);
+  assert.equal(exclusiveCache['24h'].pocket_usd, 2.34);
+
+  // Provider: absent, symlink, bounded tail read, and repeated invocation.
+  const dir = await mkdtemp(join(tmpdir(), 'cr-hilbert-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const usageFile = join(dir, 'usage.jsonl');
+  assert.equal(await fleet.createHilbertTelemetryProvider({ hilbertUsagePath: usageFile, now: () => nowMs })(), null);
+
+  await writeFile(usageFile, `${'x'.repeat(2048)}\n${lines[0]}\n`);
+  const bounded = await fleet.createHilbertTelemetryProvider({ hilbertUsagePath: usageFile, maxBytes: 512, now: () => nowMs })();
+  assert.equal(bounded['24h'].turns, 1);
+  assert.equal(bounded['24h'].pocket_usd, 0.415);
+
+  const linkFile = join(dir, 'usage-link.jsonl');
+  await symlink(usageFile, linkFile);
+  assert.equal(await fleet.createHilbertTelemetryProvider({ hilbertUsagePath: linkFile, now: () => nowMs })(), null);
+});
+
+test('V16-TEL-02: buildUnifiedScorecard combines Factory 24h/7d and Hilbert 24h/7d and handles null sources', () => {
+  assert.equal(typeof fleet.buildUnifiedScorecard, 'function');
+  assert.equal(aggregator.buildUnifiedScorecard, fleet.buildUnifiedScorecard);
+
+  const nowMs = Date.parse('2026-12-05T12:00:00Z');
+  const day = 86_400_000;
+  const empty = fleet.buildUnifiedScorecard({ telemetry: null, hilbertTelemetry: null, now: nowMs });
+  assert.equal(empty.factory, null);
+  assert.equal(empty.hilbert, null);
+
+  const telemetry = {
+    attempts: [
+      {
+        taskId: '101', attemptId: 'a1', epoch: 1, outcome: 'done', open: false,
+        endedAt: new Date(nowMs - 3600_000).toISOString(),
+        elapsedMs: 60_000,
+        rounds: { total: 1, rework: 0, pass: 1 },
+        tokens: { worker: { input: 1000, output: 200, cached: 500 } },
+        cost: { api_equivalent_usd: 0.5, pocket_usd: 0, billing_mode: 'subscription' },
+      },
+      {
+        taskId: '102', attemptId: 'a2', epoch: 1, outcome: 'done', open: false,
+        endedAt: new Date(nowMs - 2 * 3600_000).toISOString(),
+        elapsedMs: 120_000,
+        rounds: { total: 3, rework: 2, pass: 1 },
+        tokens: { worker: { input: 1000, output: 300, cached: 300 } },
+        cost: { api_equivalent_usd: 0.4, pocket_usd: 0.4, billing_mode: 'metered_api' },
+      },
+      {
+        taskId: '103', attemptId: 'a3', epoch: 1, outcome: 'hold', open: false,
+        endedAt: new Date(nowMs - 3 * day).toISOString(),
+        elapsedMs: 180_000,
+        rounds: { total: 2, rework: 1, pass: 0 },
+        tokens: { worker: { input: 2000, output: 500, cached: 1000 } },
+        cost: { api_equivalent_usd: 0.6, pocket_usd: 0.2, billing_mode: 'mixed' },
+      },
+    ],
+  };
+  const hilbertTelemetry = fleet.parseHilbertUsageLines([
+    JSON.stringify({
+      ts: new Date(nowMs - 1800_000).toISOString(),
+      provider: 'google', model: 'gemini-2.5-flash',
+      in: 1_000_000, out: 100_000, cacheRead: 500_000, total: 1_100_000,
+      request: { toolCount: 2 },
+    }),
+  ], nowMs);
+
+  const first = fleet.buildUnifiedScorecard({ telemetry, hilbertTelemetry, now: nowMs });
+  const second = fleet.buildUnifiedScorecard({ telemetry, hilbertTelemetry, now: nowMs });
+  assert.deepEqual(second, first);
+
+  assert.equal(first.factory['24h'].merged, 2);
+  assert.equal(first.factory['24h'].first_pass_pct, 50);
+  assert.equal(first.factory['24h'].avg_rounds, 2);
+  assert.equal(first.factory['24h'].median_duration_ms, 90_000);
+  assert.equal(first.factory['24h'].tokens, 2500);
+  assert.equal(first.factory['24h'].cache_hit_pct, 40);
+  assert.equal(first.factory['24h'].api_equivalent_usd, 0.9);
+  assert.equal(first.factory['24h'].pocket_usd, 0.4);
+
+  assert.equal(first.factory['7d'].merged, 2);
+  assert.equal(first.factory['7d'].first_pass_pct, 33.33);
+  assert.equal(first.factory['7d'].avg_rounds, 2);
+  assert.equal(first.factory['7d'].median_duration_ms, 120_000);
+  assert.equal(first.factory['7d'].tokens, 5000);
+  assert.equal(first.factory['7d'].cache_hit_pct, 45);
+  assert.equal(first.factory['7d'].api_equivalent_usd, 1.5);
+  assert.equal(first.factory['7d'].pocket_usd, 0.6);
+
+  assert.equal(first.hilbert['24h'].turns, 1);
+  assert.equal(first.hilbert['24h'].tool_calls, 2);
+  assert.equal(first.hilbert['24h'].pocket_usd, 0.415);
+  assert.equal(first.hilbert['7d'].turns, 1);
+
+  // Camel-case attempts without precomputed cost still derive dual cost via telemetry.mjs pricing.
+  const derived = fleet.buildUnifiedScorecard({
+    telemetry: {
+      attempts: [{
+        taskId: '201', attemptId: 'b1', epoch: 1, outcome: 'done', open: false,
+        endedAt: new Date(nowMs - 1000).toISOString(),
+        elapsedMs: 10_000,
+        rounds: { total: 1, rework: 0 },
+        models: { worker: { provider: 'deepseek', model: 'deepseek-v4.1-flash' } },
+        tokens: { worker: { input: 1_000_000, output: 0, cached: 0 } },
+      }],
+    },
+    hilbertTelemetry: null,
+    now: nowMs,
+  });
+  assert.equal(derived.factory['24h'].api_equivalent_usd, 0.28);
+  assert.equal(derived.factory['24h'].pocket_usd, 0.28);
+});
+
+test('V16-TEL-02: CLI parses --hilbert-usage and --bigquery-billing and /api/snapshot exposes hilbert_telemetry, scorecard and feeds API spend to FinOps', async t => {
+  const defaultArgs = aggregator.parseControlRoomArgs([], {});
+  assert.equal(defaultArgs.hilbertUsagePath, '/var/lib/hilbert/data/usage.jsonl');
+  assert.equal(defaultArgs.bigqueryBillingPath, undefined);
+  const envArgs = aggregator.parseControlRoomArgs([], {
+    DF_HILBERT_USAGE_PATH: '/env/hilbert.jsonl',
+    DF_BIGQUERY_BILLING_PATH: '/env/bq.json',
+  });
+  assert.equal(envArgs.hilbertUsagePath, '/env/hilbert.jsonl');
+  assert.equal(envArgs.bigqueryBillingPath, '/env/bq.json');
+  const cliArgs = aggregator.parseControlRoomArgs(
+    ['--hilbert-usage', '/cli/hilbert.jsonl', '--bigquery-billing', '/cli/bq.json'],
+    { DF_HILBERT_USAGE_PATH: '/env/hilbert.jsonl', DF_BIGQUERY_BILLING_PATH: '/env/bq.json' },
+  );
+  assert.equal(cliArgs.hilbertUsagePath, '/cli/hilbert.jsonl');
+  assert.equal(cliArgs.bigqueryBillingPath, '/cli/bq.json');
+
+  const dir = await mkdtemp(join(tmpdir(), 'cr-v16-tel-02-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse('2026-12-05T12:00:00Z');
+  const telemetryDir = join(dir, 'telemetry');
+  await mkdir(telemetryDir, { recursive: true });
+  await writeFile(join(telemetryDir, 'telemetry.jsonl'), JSON.stringify({
+    kind: 'attempt_summary',
+    schema: 1,
+    task_id: '501',
+    attempt_id: 'att-501',
+    epoch: 1,
+    outcome: 'done',
+    open: false,
+    started_at: '2026-12-05T10:00:00Z',
+    ended_at: '2026-12-05T10:02:00Z',
+    phases_ms: { total: 120_000, worker: 90_000 },
+    rounds: { total: 1, rework: 0, pass: 1 },
+    models: { worker: { provider: 'deepseek', model: 'deepseek-v4.1-flash' } },
+    tokens: { worker: { input: 1_000_000, output: 500_000, cached: 0 } },
+    cost: { api_equivalent_usd: 0.49, pocket_usd: 0.49, billing_mode: 'metered_api' },
+  }) + '\n');
+
+  const hilbertUsagePath = join(dir, 'hilbert-usage.jsonl');
+  await writeFile(hilbertUsagePath, JSON.stringify({
+    ts: '2026-12-05T11:00:00Z',
+    source: 'telegram',
+    provider: 'google',
+    model: 'gemini-2.5-flash',
+    in: 1_000_000,
+    out: 100_000,
+    cacheRead: 500_000,
+    total: 1_100_000,
+    request: { toolCount: 2 },
+  }) + '\n');
+
+  const budgetPath = join(dir, 'budget.yaml');
+  await writeFile(budgetPath, `version: 1
+currency: EUR
+usd_to_eur: 1.0
+verified_at: "2026-12-01"
+cloud_credits:
+  - id: gcp_welcome
+    total_eur: 200
+    remaining_eur: 190
+compute_vms:
+  - id: cloud-bb-worker
+    hourly_cost_eur: 1
+    metered: true
+`);
+  const usagePath = join(dir, 'cloud-worker-usage.json');
+  await writeFile(usagePath, JSON.stringify({ runningMinutesMonth: 60, updatedAt: '2026-12-05T10:00:00Z' }));
+  const bqPath = join(dir, 'bq.json');
+  await writeFile(bqPath, JSON.stringify({
+    verified_at: '2026-12-05T11:30:00Z',
+    month_spend_eur: 5.5,
+    credits: [{ id: 'gcp_welcome', remaining_eur: 184.5 }],
+  }));
+
+  await withServer({
+    now: () => nowMs,
+    telemetryDir,
+    hilbertUsagePath,
+    finopsProvider: createFinopsProvider({
+      budgetPath,
+      workerUsagePath: usagePath,
+      bigqueryBillingPath: bqPath,
+      now: () => nowMs,
+    }),
+    modelsProvider: null,
+  }, async (_server, base) => {
+    const snap = JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
+    assert.ok(snap.hilbert_telemetry, 'snapshot exposes hilbert_telemetry');
+    assert.equal(snap.hilbert_telemetry['24h'].turns, 1);
+    assert.equal(snap.hilbert_telemetry['24h'].pocket_usd, 0.415);
+    assert.ok(snap.scorecard, 'snapshot exposes scorecard');
+    assert.equal(snap.scorecard.factory['24h'].merged, 1);
+    assert.equal(snap.scorecard.factory['24h'].pocket_usd, 0.49);
+    assert.equal(snap.scorecard.hilbert['24h'].turns, 1);
+    assert.equal(snap.finops.ok, true);
+    assert.equal(snap.finops.provenance.billing.source, 'bigquery_live');
+    assert.equal(snap.finops.totals.spentMonthCostEur, 5.5);
+    // 0.49 (factory metered) + 0.415 (hilbert metered) = 0.905 USD
+    assert.equal(snap.finops.totals.api_spend_usd, 0.905);
+    assert.equal(snap.finops.totals.api_spend_eur, 0.905);
   });
 });

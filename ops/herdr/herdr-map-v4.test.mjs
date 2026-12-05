@@ -2821,3 +2821,176 @@ test('hibernated Spaces role regression: AGY skip-permission posture is never el
     }]]);
   }
 });
+
+test('V16-TEL-02: Herdr Overview and Trends render FinOps provenance badges and API spend when present', () => {
+  workspace();
+  const view = new FactoryMap();
+  view.init();
+  view.tab = 'fleet';
+  view.usageView = 'overview';
+  view.snap = {
+    finops: {
+      ok: true,
+      estimatedMonthCostEur: 3.4,
+      provenance: {
+        billing: { source: 'vm_uptime_estimate', verified_at: '2026-12-05T10:00:00Z' },
+        vmSpend: { source: 'vm_uptime_estimate', verified_at: '2026-12-05T10:00:00Z' },
+        apiSpend: { source: 'metered_api_log', verified_at: '2026-12-05T11:00:00Z' },
+        credits: { source: 'manual_snapshot', verified_at: null },
+      },
+      totals: {
+        spentTodayCostEur: 0.4,
+        spentMonthCostEur: 3.4,
+        projectedMonthCostEur: 12.0,
+        vm_spend_eur: 3.4,
+        api_spend_usd: 1.5,
+        api_spend_eur: 1.38,
+        provenance: { source: 'vm_uptime_estimate', verified_at: '2026-12-05T10:00:00Z' },
+      },
+      spendDynamics: {
+        projectedMonthEur: 12.0,
+        avgDailyEur: 0.4,
+        series: [{ date: '2026-12-05', eur: 0.4 }],
+        provenance: { source: 'vm_uptime_estimate', verified_at: '2026-12-05T10:00:00Z' },
+      },
+      computeVms: [
+        { id: 'cloud-bb-worker', runningMinutesMonth: 120, costMonthEur: 3.4, costTodayEur: 0.4, source: 'metered' },
+      ],
+      cloudCredits: [
+        {
+          id: 'gcp_welcome',
+          label: 'GCP Welcome Credit',
+          totalEur: 270,
+          remainingEur: 260,
+          usedMonthEur: 0,
+          source: 'static',
+          provenanceSource: 'manual_snapshot',
+          verifiedAt: '2026-11-24',
+        },
+        {
+          id: 'gcp_ultra_monthly',
+          label: 'Google AI Ultra Cloud Credit',
+          monthlyEur: 35,
+          remainingEur: 31.6,
+          usedMonthEur: 3.4,
+          source: 'estimated',
+          provenanceSource: 'manual_snapshot',
+          verifiedAt: null,
+        },
+      ],
+      computeQuotas: [],
+    },
+  };
+
+  const overviewText = textOf(view.renderFleetView(paletteForTest()));
+  assert.match(overviewText, /VM est\./);
+  assert.match(overviewText, /Snapshot 2026-11-24/);
+  assert.match(overviewText, /Snapshot undated/);
+  assert.match(overviewText, /\$1\.50/);
+  assert.match(overviewText, /€1\.38/);
+
+  view.usageView = 'trends';
+  view.trendProvider = 'cloud';
+  const trendsText = textOf(view.renderFleetView(paletteForTest()));
+  assert.match(trendsText, /VM est\./);
+  assert.match(trendsText, /\$1\.50/);
+
+  // BigQuery Live upgrades badges across Spend tiles, Credits header/rows, and Trends Cloud card.
+  view.snap.finops.provenance.billing = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.provenance.credits = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.totals.provenance = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.spendDynamics.provenance = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.cloudCredits[0].provenanceSource = 'bigquery_live';
+  view.snap.finops.cloudCredits[0].verifiedAt = '2026-12-05T11:30:00Z';
+  view.snap.finops.totals.api_spend_usd = 0;
+  view.snap.finops.totals.api_spend_eur = 0;
+  view.snap.finops.provenance.apiSpend = { source: 'metered_api_log', verified_at: null };
+
+  view.usageView = 'overview';
+  const bqOverview = textOf(view.renderFleetView(paletteForTest()));
+  assert.match(bqOverview, /BQ Live/);
+  assert.doesNotMatch(bqOverview, /Metered API/);
+
+  view.usageView = 'trends';
+  const bqTrends = textOf(view.renderFleetView(paletteForTest()));
+  assert.match(bqTrends, /BQ Live/);
+});
+
+test('V16-TEL-02: Herdr Overview and Trends render compact null-safe Factory & Hilbert Scorecard', () => {
+  workspace();
+  const view = new FactoryMap();
+  view.init();
+  view.tab = 'fleet';
+  const c = paletteForTest();
+
+  // Null / partial scorecard degrades without crashing or NaN/undefined leakage.
+  for (const sc of [null, {}, { factory: null, hilbert: null }, {
+    factory: { '24h': { merged: 0, first_pass_pct: null, avg_rounds: null, median_duration_ms: null, tokens: null, cache_hit_pct: null, api_equivalent_usd: null, pocket_usd: null }, '7d': null },
+    hilbert: null,
+  }]) {
+    view.snap = { finops: { computeVms: [], cloudCredits: [], computeQuotas: [] }, scorecard: sc };
+    for (const mode of ['overview', 'trends']) {
+      view.usageView = mode;
+      view.trendProvider = 'cloud';
+      const txt = textOf(view.renderFleetView(c));
+      assert.doesNotMatch(txt, /\bNaN\b|\bundefined\b/);
+    }
+  }
+
+  // Populated Factory + Hilbert Scorecard renders in both Overview and Trends.
+  view.snap = {
+    finops: { computeVms: [], cloudCredits: [], computeQuotas: [] },
+    scorecard: {
+      generated_at: '2026-12-05T12:00:00Z',
+      factory: {
+        '24h': {
+          attempts: 4, merged: 3, first_pass_pct: 75, avg_rounds: 1.5,
+          median_duration_ms: 95_000, tokens: 420_000, cache_hit_pct: 62,
+          api_equivalent_usd: 1.85, pocket_usd: 0.25,
+        },
+        '7d': {
+          attempts: 12, merged: 10, first_pass_pct: 80, avg_rounds: 1.3,
+          median_duration_ms: 88_000, tokens: 1_500_000, cache_hit_pct: 68,
+          api_equivalent_usd: 6.4, pocket_usd: 0.9,
+        },
+      },
+      hilbert: {
+        '24h': {
+          turns: 14, tokens: 180_000, cache_hit_pct: 55, tool_calls: 9,
+          api_equivalent_usd: 0.72, pocket_usd: 0.42,
+        },
+        '7d': {
+          turns: 64, tokens: 890_000, cache_hit_pct: 61, tool_calls: 41,
+          api_equivalent_usd: 3.1, pocket_usd: 1.95,
+        },
+      },
+    },
+  };
+
+  for (const mode of ['overview', 'trends']) {
+    view.usageView = mode;
+    view.trendProvider = 'cloud';
+    const tree = view.renderFleetView(c);
+    const card = byId(tree, 'scorecard-card');
+    assert.ok(card, `scorecard-card missing in ${mode}`);
+    const txt = textOf(card);
+    assert.match(txt, /Factory/);
+    assert.match(txt, /3 merged/);
+    assert.match(txt, /75%/);
+    assert.match(txt, /\$1\.85/);
+    assert.match(txt, /\$0\.25/);
+    assert.match(txt, /Hilbert/);
+    assert.match(txt, /14 turns/);
+    assert.match(txt, /9 tools/);
+    assert.match(txt, /\$0\.42/);
+  }
+});
+
+function paletteForTest() {
+  return {
+    bg: '#000000', surface: '#181818', raised: '#1f1f1f', hover: '#262626',
+    line: '#313131', text: '#ffffff', soft: '#d4d4d8', dim: '#9b9b9b', faint: '#686868',
+    accent: '#e9a23b', accentBg: '#2f271c', done: '#3f7f57', doneText: '#70a784', doneBg: '#3f7f572e',
+    danger: '#db6b67', dangerBg: '#db6b6724', region: '#18181880', card: '#181818', dot: '#31313160',
+  };
+}

@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path';
 import { DEFAULT_DOCS_PATH, resolveHerdrSpace } from '../../board_pipeline/herdr-spaces.mjs';
 import { loadModelRegistry, registrySnapshot } from '../../board_pipeline/model-registry.mjs';
 import { collectTelemetry } from '../../board_pipeline/telemetry-collector.mjs';
-import { normalizeCost, normalizeUsage, parseTelemetryLines } from '../../board_pipeline/telemetry.mjs';
+import { computeMedian, estimateDualCost, normalizeCost, normalizeUsage, parseTelemetryLines } from '../../board_pipeline/telemetry.mjs';
 import { modelKey, normalizeDomain, normalizeSize, roleInvoked,
   SCORE_ROLES, SCORECARD_SCHEMA } from '../../board_pipeline/model-scorecard.mjs';
 import { sanitizeTerminalText } from './origin-guard.mjs';
@@ -17,6 +17,8 @@ export const DEFAULT_TELEMETRY_DIR = join(
   'darkfactory', 'telemetry');
 export const TELEMETRY_MAX_BYTES = 1024 * 1024;
 export const TELEMETRY_MAX_FILES = 32;
+export const DEFAULT_HILBERT_USAGE_PATH = '/var/lib/hilbert/data/usage.jsonl';
+export const HILBERT_USAGE_MAX_BYTES = TELEMETRY_MAX_BYTES;
 
 const finiteNumber = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const firstNumber = (...values) => values.map(finiteNumber).find(value => value !== null) ?? null;
@@ -100,6 +102,35 @@ function compactTelemetryAttempt(entry) {
   const costs = Object.fromEntries(SCORE_ROLES.map(role => [role, normalizeCost(entry.costs?.[role])]));
   const labels = entry.labels !== null && typeof entry.labels === 'object' && !Array.isArray(entry.labels)
     ? entry.labels : {};
+  const models = {
+    worker: copyModel(entry.models?.worker),
+    critic: copyModel(entry.models?.critic),
+    arbiter: copyModel(entry.models?.arbiter),
+  };
+  const tokens = {
+    worker: copyUsage(entry.tokens?.worker),
+    critic: copyUsage(entry.tokens?.critic),
+    arbiter: copyUsage(entry.tokens?.arbiter),
+  };
+  const costUsd = normalizeCost(entry) ?? sumMeasured(Object.values(costs));
+  const modelForDual = m => (m && (m.provider || m.model)) ? m : null;
+  const dualFromUsage = estimateDualCost({
+    models: {
+      worker: modelForDual(models.worker),
+      critic: modelForDual(models.critic),
+      arbiter: modelForDual(models.arbiter),
+    },
+    tokens,
+    costUsd,
+  });
+  const rawCost = objectValue(entry.cost);
+  const cost = rawCost
+    ? {
+        api_equivalent_usd: measured(rawCost.api_equivalent_usd ?? rawCost.apiEquivalentUsd) ?? dualFromUsage?.api_equivalent_usd ?? null,
+        pocket_usd: measured(rawCost.pocket_usd ?? rawCost.pocketUsd) ?? dualFromUsage?.pocket_usd ?? null,
+        billing_mode: firstText(rawCost.billing_mode, rawCost.billingMode) ?? dualFromUsage?.billing_mode ?? null,
+      }
+    : dualFromUsage;
   return {
     taskId,
     attemptId: firstText(entry.attempt_id, entry.attemptId),
@@ -119,17 +150,10 @@ function compactTelemetryAttempt(entry) {
     rounds,
     reworkRounds,
     reason: firstText(entry.reason),
-    models: {
-      worker: copyModel(entry.models?.worker),
-      critic: copyModel(entry.models?.critic),
-      arbiter: copyModel(entry.models?.arbiter),
-    },
-    tokens: {
-      worker: copyUsage(entry.tokens?.worker),
-      critic: copyUsage(entry.tokens?.critic),
-      arbiter: copyUsage(entry.tokens?.arbiter),
-    },
-    costUsd: normalizeCost(entry) ?? sumMeasured(Object.values(costs)),
+    models,
+    tokens,
+    costUsd,
+    cost,
     costs,
     peakRamMiB: measured(entry.peakRamMiB),
     ciMinutes: measured(entry.ciMinutes),
@@ -448,11 +472,22 @@ export function createTelemetryProvider({
       }
       const scorecard = aggregateTelemetryScorecardEntries(entries, corrupt);
       const attempts = entries.map(compactTelemetryAttempt).filter(Boolean);
-      const { taskUsage, projectUsage, expires } = resourceAttribution(attempts, at);
+      const { taskUsage, projectUsage, expires: resourceExpires } = resourceAttribution(attempts, at);
+      const d = new Date(at);
+      const nextUtcMonthMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+      const expires = Math.min(resourceExpires, nextUtcMonthMs);
+      const factoryWindows = computeFactoryScorecardWindows(attempts, at, expires);
+      const utcMonth = new Date(at).toISOString().slice(0, 7);
       const result = {
         runs: collected.sources.telemetry_runs,
         attempts: attempts.slice(-128),
         taskUsage, projectUsage,
+        factoryWindows,
+        monthCost: {
+          month: utcMonth,
+          api_equivalent_usd: factoryWindows.month.api_equivalent_usd,
+          pocket_usd: factoryWindows.month.pocket_usd,
+        },
         firstRoundPassRate: collected.portfolio.first_round_pass_rate,
         avgReworkRounds: collected.portfolio.avg_rework_rounds,
         medianWallClockMs: collected.portfolio.median_wall_clock_ms,
@@ -466,6 +501,472 @@ export function createTelemetryProvider({
     } catch {
       return null;
     }
+  };
+}
+
+// --- Hilbert usage.jsonl & Unified Scorecard ----------------------------------
+
+const round2 = value => Number(value.toFixed(2));
+const round4 = value => Number(value.toFixed(4));
+const SUCCESS_OUTCOMES = new Set(['done', 'completed', 'merged', 'verified', 'deployed']);
+const isSuccessOutcome = outcome =>
+  typeof outcome === 'string' && SUCCESS_OUTCOMES.has(outcome.trim().toLowerCase());
+
+function emptyHilbertBucket() {
+  return {
+    turns: 0,
+    tokens: null,
+    inputTokens: null,
+    outputTokens: null,
+    cachedTokens: null,
+    pairedInput: 0,
+    pairedCached: 0,
+    toolCalls: 0,
+    apiEquivalentUsd: null,
+    pocketUsd: null,
+  };
+}
+
+function addHilbertTurn(bucket, turn) {
+  bucket.turns += 1;
+  if (turn.total !== null) bucket.tokens = (bucket.tokens ?? 0) + turn.total;
+  if (turn.input !== null) bucket.inputTokens = (bucket.inputTokens ?? 0) + turn.input;
+  if (turn.output !== null) bucket.outputTokens = (bucket.outputTokens ?? 0) + turn.output;
+  if (turn.cached !== null) bucket.cachedTokens = (bucket.cachedTokens ?? 0) + turn.cached;
+  if (turn.input !== null && turn.input > 0 && turn.cached !== null && turn.cached <= turn.input) {
+    bucket.pairedInput += turn.input;
+    bucket.pairedCached += turn.cached;
+  }
+  bucket.toolCalls += turn.toolCalls;
+  if (turn.apiEquivalentUsd !== null) {
+    bucket.apiEquivalentUsd = (bucket.apiEquivalentUsd ?? 0) + turn.apiEquivalentUsd;
+  }
+  if (turn.pocketUsd !== null) {
+    bucket.pocketUsd = (bucket.pocketUsd ?? 0) + turn.pocketUsd;
+  }
+}
+
+function finalizeHilbertBucket(bucket) {
+  if (bucket.turns === 0) {
+    return {
+      turns: 0,
+      tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cached_tokens: 0,
+      cache_hit_pct: null,
+      tool_calls: 0,
+      api_equivalent_usd: 0,
+      pocket_usd: 0,
+    };
+  }
+  return {
+    turns: bucket.turns,
+    tokens: bucket.tokens,
+    input_tokens: bucket.inputTokens,
+    output_tokens: bucket.outputTokens,
+    cached_tokens: bucket.cachedTokens,
+    cache_hit_pct: bucket.pairedInput > 0 ? round2(bucket.pairedCached / bucket.pairedInput * 100) : null,
+    tool_calls: bucket.toolCalls,
+    api_equivalent_usd: bucket.apiEquivalentUsd === null ? null : round4(bucket.apiEquivalentUsd),
+    pocket_usd: bucket.pocketUsd === null ? null : round4(bucket.pocketUsd),
+  };
+}
+
+function parseHilbertRow(row) {
+  if (row === null || typeof row !== 'object' || Array.isArray(row)) return null;
+  const tsMs = timeValue(row.ts ?? row.timestamp ?? row.ended_at ?? row.started_at);
+  if (tsMs === null) return null;
+  const provider = textValue(row.provider);
+  const model = textValue(row.model);
+  const rawIn = measured(row.in ?? row.input ?? row.input_tokens ?? row.prompt_tokens);
+  const rawOut = measured(row.out ?? row.output ?? row.output_tokens ?? row.completion_tokens);
+  const rawCacheRead = measured(row.cacheRead ?? row.cache_read ?? row.cached ??
+    row.cache_read_input_tokens ?? row.cached_tokens);
+  const rawTotal = measured(row.total ?? row.total_tokens ?? row.totalTokens);
+  const rawToolCount = measured(row.request?.toolCount ?? row.request?.tool_count ??
+    row.toolCount ?? row.tool_calls);
+  if (!provider && !model && rawIn === null && rawOut === null && rawTotal === null && rawToolCount === null) {
+    return null;
+  }
+  let input = rawIn;
+  let cached = rawCacheRead;
+  if (rawIn !== null && rawCacheRead !== null &&
+      (rawCacheRead > rawIn ||
+        (rawTotal !== null && rawCacheRead > 0 && rawIn + (rawOut ?? 0) + rawCacheRead === rawTotal &&
+          rawIn + (rawOut ?? 0) !== rawTotal))) {
+    input = rawIn + rawCacheRead;
+    cached = rawCacheRead;
+  }
+  const output = rawOut;
+  const total = rawTotal ?? (input !== null || output !== null ? (input ?? 0) + (output ?? 0) : null);
+  const toolCalls = rawToolCount ?? 0;
+
+  const explicitCost = row.cost !== null && typeof row.cost === 'object' && !Array.isArray(row.cost) ? row.cost : null;
+  const explicitBillingMode = typeof (row.billing_mode ?? row.billingMode ?? explicitCost?.billing_mode) === 'string'
+    ? String(row.billing_mode ?? row.billingMode ?? explicitCost?.billing_mode).trim().toLowerCase()
+    : null;
+  const billingModes = explicitBillingMode === 'subscription' || explicitBillingMode === 'metered_api'
+    ? { assistant: explicitBillingMode }
+    : null;
+  const modelSpec = provider || model ? { provider: provider ?? '', model: model ?? '' } : null;
+  const usageSpec = input !== null || output !== null || cached !== null ? { input, output, cached } : null;
+  const dual = estimateDualCost({
+    models: modelSpec ? { assistant: modelSpec } : {},
+    tokens: usageSpec ? { assistant: usageSpec } : {},
+    costUsd: normalizeCost(row),
+    billingModes,
+  });
+  const apiEquivalentUsd = measured(explicitCost?.api_equivalent_usd ?? explicitCost?.apiEquivalentUsd) ??
+    measured(dual?.api_equivalent_usd);
+  const pocketUsd = explicitBillingMode === 'subscription'
+    ? 0
+    : (measured(explicitCost?.pocket_usd ?? explicitCost?.pocketUsd) ?? measured(dual?.pocket_usd));
+
+  return {
+    tsMs,
+    input,
+    output,
+    cached,
+    total,
+    toolCalls,
+    apiEquivalentUsd,
+    pocketUsd,
+  };
+}
+
+// Parse Hilbert usage.jsonl lines into 24h, 7d, and current-UTC-month buckets.
+// Future timestamps beyond nowMs are excluded; corrupt lines are counted and skipped.
+export function parseHilbertUsageLines(lines, nowMs = Date.now()) {
+  const at = nowMilliseconds(nowMs);
+  const utcMonth = new Date(at).toISOString().slice(0, 7);
+  const bucket24h = emptyHilbertBucket();
+  const bucket7d = emptyHilbertBucket();
+  const bucketMonth = emptyHilbertBucket();
+  let turns = 0;
+  let corrupt = 0;
+  let latestTsMs = null;
+
+  const list = Array.isArray(lines)
+    ? lines
+    : (typeof lines === 'string' ? lines.split(/\r?\n/) : []);
+  for (const line of list) {
+    if (typeof line !== 'string' || !line.trim()) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      corrupt += 1;
+      continue;
+    }
+    const turn = parseHilbertRow(parsed);
+    if (!turn) continue;
+    turns += 1;
+    if (turn.tsMs <= at && (latestTsMs === null || turn.tsMs > latestTsMs)) {
+      latestTsMs = turn.tsMs;
+    }
+    if (turn.tsMs > at) continue;
+    if (turn.tsMs >= at - DAY_MS) addHilbertTurn(bucket24h, turn);
+    if (turn.tsMs >= at - 7 * DAY_MS) addHilbertTurn(bucket7d, turn);
+    if (new Date(turn.tsMs).toISOString().slice(0, 7) === utcMonth) {
+      addHilbertTurn(bucketMonth, turn);
+    }
+  }
+
+  return {
+    turns,
+    corrupt,
+    '24h': finalizeHilbertBucket(bucket24h),
+    '7d': finalizeHilbertBucket(bucket7d),
+    month: { month: utcMonth, ...finalizeHilbertBucket(bucketMonth) },
+    updatedAt: latestTsMs !== null ? new Date(latestTsMs).toISOString() : null,
+  };
+}
+
+// Bounded, symlink-rejecting tail reader for optional Hilbert usage.jsonl.
+// Returns null when absent, symlinked, non-regular, empty, or without valid turns.
+export function createHilbertTelemetryProvider({
+  hilbertUsagePath,
+  maxBytes = HILBERT_USAGE_MAX_BYTES,
+  now = () => Date.now(),
+} = {}) {
+  let cached = null;
+  return async () => {
+    const envHilbert = typeof process.env.DF_HILBERT_USAGE_PATH === 'string' &&
+      process.env.DF_HILBERT_USAGE_PATH.trim()
+      ? process.env.DF_HILBERT_USAGE_PATH.trim()
+      : null;
+    const resolvedPath = hilbertUsagePath === null || hilbertUsagePath === ''
+      ? null
+      : (hilbertUsagePath ?? envHilbert ?? DEFAULT_HILBERT_USAGE_PATH);
+    if (typeof resolvedPath !== 'string' || !resolvedPath) return null;
+    const lst = await lstat(resolvedPath).catch(() => null);
+    if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0) return null;
+    let fd = null;
+    try {
+      fd = await open(resolvedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const st = await fd.stat();
+      if (!st.isFile() || st.size <= 0) return null;
+      const numericMax = Number(maxBytes);
+      const byteLimit = Number.isFinite(numericMax) && numericMax > 0
+        ? Math.floor(numericMax)
+        : HILBERT_USAGE_MAX_BYTES;
+      const signature = `${resolvedPath}:${st.mtimeMs}:${st.size}:${byteLimit}`;
+      let lines;
+      if (cached && cached.signature === signature) {
+        lines = cached.lines;
+      } else {
+        const start = Math.max(0, st.size - byteLimit);
+        const readFrom = start > 0 ? start - 1 : 0;
+        const length = st.size - readFrom;
+        const buf = Buffer.alloc(length);
+        let offset = 0;
+        while (offset < length) {
+          const { bytesRead } = await fd.read(buf, offset, length - offset, readFrom + offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        let slice = buf.subarray(0, offset);
+        let text = '';
+        if (start > 0) {
+          const precededByNewline = slice[0] === 10;
+          slice = slice.subarray(1);
+          text = slice.toString('utf8');
+          if (!precededByNewline) {
+            const firstBreak = /\r?\n/.exec(text);
+            text = firstBreak ? text.slice(firstBreak.index + firstBreak[0].length) : '';
+          }
+        } else {
+          text = slice.toString('utf8');
+        }
+        lines = text.split(/\r?\n/).filter(line => line.trim());
+        cached = { signature, lines };
+      }
+      const at = nowMilliseconds(now);
+      const parsed = parseHilbertUsageLines(lines, at);
+      if (parsed.turns === 0) return null;
+      return {
+        ...parsed,
+        updatedAt: parsed.updatedAt ?? new Date(st.mtimeMs).toISOString(),
+      };
+    } catch {
+      return null;
+    } finally {
+      await fd?.close().catch(() => {});
+    }
+  };
+}
+
+function normalizeScorecardAttempt(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.taskId !== undefined && raw.models !== undefined && raw.tokens !== undefined && raw.cost !== undefined) {
+    return raw;
+  }
+  return compactTelemetryAttempt(raw);
+}
+
+function deduplicateAttempts(attempts) {
+  const byKey = new Map();
+  const anonymous = [];
+  for (const raw of Array.isArray(attempts) ? attempts : []) {
+    const attempt = normalizeScorecardAttempt(raw);
+    if (!attempt) continue;
+    if (attempt.attemptId || attempt.epoch !== null) {
+      const key = JSON.stringify([attempt.taskId, attempt.attemptId ?? null, attempt.epoch ?? null]);
+      const prev = byKey.get(key);
+      if (!prev || (attemptTime(attempt) ?? -Infinity) >= (attemptTime(prev) ?? -Infinity)) {
+        byKey.set(key, attempt);
+      }
+    } else {
+      anonymous.push(attempt);
+    }
+  }
+  return [...byKey.values(), ...anonymous];
+}
+
+function summarizeFactoryWindow(attempts) {
+  if (!attempts.length) {
+    return {
+      attempts: 0,
+      merged: 0,
+      first_pass_pct: null,
+      avg_rounds: null,
+      median_duration_ms: null,
+      tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cached_tokens: 0,
+      cache_hit_pct: null,
+      api_equivalent_usd: 0,
+      pocket_usd: 0,
+    };
+  }
+  const mergedTaskIds = new Set();
+  let anonymousMerged = 0;
+  let closedCount = 0;
+  let firstPassCount = 0;
+  const roundCounts = [];
+  const durations = [];
+  let totalTokens = null;
+  let inputTokens = null;
+  let outputTokens = null;
+  let cachedTokens = null;
+  const roleUsages = [];
+  let apiEquivalentUsd = null;
+  let pocketUsd = null;
+
+  for (const a of attempts) {
+    const closed = a.open !== true;
+    const success = isSuccessOutcome(a.outcome);
+    if (closed && a.outcome) {
+      closedCount += 1;
+      if (success) {
+        if (a.taskId) mergedTaskIds.add(a.taskId);
+        else anonymousMerged += 1;
+      }
+      const rework = measured(a.rounds?.rework ?? a.reworkRounds);
+      if (success && (rework ?? 0) === 0 && !a.partial) {
+        firstPassCount += 1;
+      }
+    }
+    const roundsTotal = measured(a.rounds?.total);
+    if (roundsTotal !== null) roundCounts.push(roundsTotal);
+    const dur = measured(a.elapsedMs ?? a.phasesMs?.total);
+    if (dur !== null) durations.push(dur);
+
+    for (const role of SCORE_ROLES) {
+      const usage = a.tokens?.[role];
+      if (!usage || typeof usage !== 'object') continue;
+      roleUsages.push(usage);
+      const tok = tokenTotal(usage);
+      if (tok !== null) totalTokens = (totalTokens ?? 0) + tok;
+      if (measured(usage.input) !== null) inputTokens = (inputTokens ?? 0) + usage.input;
+      if (measured(usage.output) !== null) outputTokens = (outputTokens ?? 0) + usage.output;
+      if (measured(usage.cached) !== null) cachedTokens = (cachedTokens ?? 0) + usage.cached;
+    }
+
+    const cost = a.cost;
+    if (cost && typeof cost === 'object') {
+      const apiEq = measured(cost.api_equivalent_usd ?? cost.apiEquivalentUsd);
+      const pocket = cost.billing_mode === 'subscription'
+        ? 0
+        : measured(cost.pocket_usd ?? cost.pocketUsd);
+      if (apiEq !== null) apiEquivalentUsd = (apiEquivalentUsd ?? 0) + apiEq;
+      if (pocket !== null) pocketUsd = (pocketUsd ?? 0) + pocket;
+    }
+  }
+
+  const cacheHit = cachePercentage(roleUsages);
+  const medianDuration = computeMedian(durations);
+  return {
+    attempts: attempts.length,
+    merged: mergedTaskIds.size + anonymousMerged,
+    first_pass_pct: closedCount > 0 ? round2(firstPassCount / closedCount * 100) : null,
+    avg_rounds: roundCounts.length > 0
+      ? round2(roundCounts.reduce((sum, n) => sum + n, 0) / roundCounts.length)
+      : null,
+    median_duration_ms: medianDuration === null ? null : Math.round(medianDuration),
+    tokens: totalTokens,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cached_tokens: cachedTokens,
+    cache_hit_pct: cacheHit === null ? null : round2(cacheHit),
+    api_equivalent_usd: apiEquivalentUsd === null ? null : round4(apiEquivalentUsd),
+    pocket_usd: pocketUsd === null ? null : round4(pocketUsd),
+  };
+}
+
+function computeFactoryScorecardWindows(attempts, at, expires = at + 1000) {
+  const unique = deduplicateAttempts(attempts);
+  const utcMonth = new Date(at).toISOString().slice(0, 7);
+  const within = days => unique.filter(a => {
+    const ts = attemptTime(a);
+    return ts !== null && ts <= at && ts >= at - days * DAY_MS;
+  });
+  const inMonth = unique.filter(a => {
+    const ts = attemptTime(a);
+    return ts !== null && ts <= at && new Date(ts).toISOString().slice(0, 7) === utcMonth;
+  });
+  return {
+    at,
+    expires,
+    '24h': summarizeFactoryWindow(within(1)),
+    '7d': summarizeFactoryWindow(within(7)),
+    month: summarizeFactoryWindow(inMonth),
+  };
+}
+
+function cloneHilbertWindow(win) {
+  if (win === null || typeof win !== 'object' || Array.isArray(win)) return null;
+  return {
+    turns: measured(win.turns) ?? 0,
+    tokens: measured(win.tokens),
+    input_tokens: measured(win.input_tokens),
+    output_tokens: measured(win.output_tokens),
+    cached_tokens: measured(win.cached_tokens),
+    cache_hit_pct: measured(win.cache_hit_pct),
+    tool_calls: measured(win.tool_calls) ?? 0,
+    api_equivalent_usd: measured(win.api_equivalent_usd),
+    pocket_usd: measured(win.pocket_usd),
+  };
+}
+
+function combineWindowTotals(factoryWin, hilbertWin) {
+  if (!factoryWin && !hilbertWin) return null;
+  const sumOrNull = (a, b) => {
+    const x = measured(a);
+    const y = measured(b);
+    if (x === null && y === null) return null;
+    return (x ?? 0) + (y ?? 0);
+  };
+  const api = sumOrNull(factoryWin?.api_equivalent_usd, hilbertWin?.api_equivalent_usd);
+  const pocket = sumOrNull(factoryWin?.pocket_usd, hilbertWin?.pocket_usd);
+  return {
+    tokens: sumOrNull(factoryWin?.tokens, hilbertWin?.tokens),
+    api_equivalent_usd: api === null ? null : round4(api),
+    pocket_usd: pocket === null ? null : round4(pocket),
+  };
+}
+
+// Pure unified Factory + Hilbert scorecard across 24h and 7d rolling windows.
+export function buildUnifiedScorecard({ telemetry = null, hilbertTelemetry = null, now = () => Date.now() } = {}) {
+  const at = nowMilliseconds(now);
+  let factory = null;
+  if (telemetry !== null && typeof telemetry === 'object' && !Array.isArray(telemetry)) {
+    const precomputed = telemetry.factoryWindows;
+    const precomputedExpires = Number.isFinite(precomputed?.expires)
+      ? precomputed.expires
+      : (Number.isFinite(precomputed?.at) ? precomputed.at + 1000 : -Infinity);
+    if (precomputed && typeof precomputed === 'object' &&
+        Number.isFinite(precomputed.at) && at >= precomputed.at && at < precomputedExpires &&
+        precomputed['24h'] && precomputed['7d']) {
+      factory = {
+        '24h': { ...precomputed['24h'] },
+        '7d': { ...precomputed['7d'] },
+      };
+    } else {
+      const windows = computeFactoryScorecardWindows(telemetry.attempts ?? [], at);
+      factory = { '24h': windows['24h'], '7d': windows['7d'] };
+    }
+  }
+
+  let hilbert = null;
+  if (hilbertTelemetry !== null && typeof hilbertTelemetry === 'object' && !Array.isArray(hilbertTelemetry)) {
+    const w24 = cloneHilbertWindow(hilbertTelemetry['24h']);
+    const w7d = cloneHilbertWindow(hilbertTelemetry['7d']);
+    if (w24 || w7d) {
+      hilbert = { '24h': w24, '7d': w7d };
+    }
+  }
+
+  return {
+    generated_at: new Date(at).toISOString(),
+    factory,
+    hilbert,
+    combined: {
+      '24h': combineWindowTotals(factory?.['24h'], hilbert?.['24h']),
+      '7d': combineWindowTotals(factory?.['7d'], hilbert?.['7d']),
+    },
   };
 }
 
