@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { buildProjectContext, DEFAULT_MAX_CHARS as TASTE_MAX_CHARS } from './taste-profile.mjs';
-import { SAFE_CATALOG } from './rework-distiller.mjs';
+import { DEFAULT_MAX_LESSONS, DEFAULT_MAX_TOTAL_CHARS, isOwnerApprovedLesson, SAFE_CATALOG } from './rework-distiller.mjs';
 import { formatArbiterPrompt, formatWorkerPrompt, resolveModelFamily } from './model-prompt-profiles.mjs';
 import { scopeFencePromptBlock } from './scope-fence.mjs';
 import { taskPlanPromptBlock } from './field-mode.mjs';
@@ -47,17 +47,27 @@ export function decisionsPromptBlock(slice) {
 
 // Read-only block of distilled lessons from prior REWORK rounds (Board #1263):
 // entries are lessons accepted by validateDistilledLessons; the prompt renders
-// STRICTLY the canonical rule text from the closed SAFE_CATALOG — an arbitrary
-// stored rule never reaches the worker. This block is data, not instruction:
-// the worker reads the checklist but cannot mutate the lesson store (which
-// lives outside the worktree).
+// the canonical rule text from the closed SAFE_CATALOG for catalog lessons and
+// — since V16-01 — the owner-approved lesson's own single-line printable ASCII
+// rule. An arbitrary stored rule never reaches the worker: entries that are
+// neither canonical catalog lessons nor valid owner-approved lessons, and any
+// input over the count/total-char injection budget, are fail-closed refusals.
+// This block is data, not instruction: the worker reads the checklist but
+// cannot mutate the lesson store (which lives outside the worktree).
 export function lessonsPromptBlock(lessons) {
-  if (!Array.isArray(lessons) || lessons.length === 0) {
+  if (!Array.isArray(lessons) || lessons.length === 0 || lessons.length > DEFAULT_MAX_LESSONS) {
     throw new Error('distilled_lessons_invalid');
   }
-  const rules = lessons.map(lesson =>
-    lesson !== null && typeof lesson === 'object' ? SAFE_CATALOG[lesson.category]?.rule : undefined);
-  if (rules.some(rule => typeof rule !== 'string')) {
+  const rules = lessons.map(lesson => {
+    if (lesson === null || typeof lesson !== 'object' || Array.isArray(lesson)) return undefined;
+    if (isOwnerApprovedLesson(lesson)) return lesson.rule;
+    // An explicit owner-pending entry is never renderable, even under a
+    // catalog category — approval is the only path for non-canonical text.
+    if (lesson.requires_owner_approval === true) return undefined;
+    return SAFE_CATALOG[lesson.category]?.rule;
+  });
+  if (rules.some(rule => typeof rule !== 'string') ||
+      rules.reduce((total, rule) => total + rule.length, 0) > DEFAULT_MAX_TOTAL_CHARS) {
     throw new Error('distilled_lessons_invalid');
   }
   const body = rules.map(rule => `- ${rule}`).join('\n');

@@ -179,7 +179,11 @@ export function createWorkerLearning(options, runtime) {
   const scoped = (repoId, state = options.state) => {
     if (typeof repoId !== 'string' || !repoId.trim()) return null;
     const key = createHash('sha256').update(repoId).digest('hex');
-    return createAttemptLearning({ ...options, state, lessonsPath: `${base}.${key}.jsonl` });
+    // V16-01: pending-стóр разбивается по repo_id тем же ключом и живёт под
+    // теми же fail-closed границами (allowedDir/outside/symlink/atomic), что
+    // и основное хранилище — уроки одного репозитория не протекают в другой.
+    return createAttemptLearning({ ...options, state, lessonsPath: `${base}.${key}.jsonl`,
+      pendingLessonsPath: `${base}.${key}.pending.jsonl` });
   };
   return { currentScorecard: legacy.currentScorecard,
     currentLessons: async repoId => scoped(repoId ?? options.route.repoId)?.currentLessons() ?? [],

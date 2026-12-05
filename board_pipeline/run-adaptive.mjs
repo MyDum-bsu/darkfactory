@@ -302,22 +302,35 @@ export async function recordPostReviewMemory({
   }
 }
 
-export function createAttemptLearning({ ab, root, tree, state, route, lessonsPath: override }) {
+export function createAttemptLearning({ ab, root, tree, state, route, lessonsPath: override,
+  pendingLessonsPath: pendingOverride }) {
   const configuredPath = override ?? (process.env.DF_LESSONS_PATH || null);
   if (configuredPath !== null) {
     if (!isAbsolute(configuredPath)) throw new Error('lessons_store_path_not_absolute');
     if (typeof tree !== 'string' || !isAbsolute(tree)) throw new Error('lessons_store_worktree_required');
   }
+  if (pendingOverride !== undefined && pendingOverride !== null) {
+    if (!isAbsolute(pendingOverride)) throw new Error('lessons_store_path_not_absolute');
+    if (typeof tree !== 'string' || !isAbsolute(tree)) throw new Error('lessons_store_worktree_required');
+  }
   const lessonsPath = configuredPath ?? join(root, 'lessons.jsonl');
+  // V16-01: pending-стóр настраивается тем же параметром рядом с основным
+  // хранилищем (default — прежний lessons-pending.jsonl в root), чтобы
+  // repo-scoped hc-разбиение покрывало оба файла одинаковыми границами.
+  const pendingPath = pendingOverride ?? join(root, 'lessons-pending.jsonl');
   // run-isolated supplies the canonical worktree. Pin the store's parent so
   // the distiller checks it for symlinks even before the first file exists.
   const storeBounds = { allowedDir: configuredPath === null ? root : dirname(lessonsPath),
     outside: [tree] };
+  const pendingBounds = { allowedDir: dirname(pendingPath), outside: [tree] };
   const currentLessons = async () => {
     if (ab) return [];
     const existing = await loadLessons(lessonsPath, storeBounds);
     if (!existing.length) return [];
-    const { accepted } = validateDistilledLessons(existing);
+    // Инъектируются канонические правила каталога и явно одобренные
+    // владельцем уроки; неодобренные pending, ослабляющие и подделанные
+    // записи отсекаются гейтом, а не доходят до промпта.
+    const { accepted } = validateDistilledLessons(existing, { allowApproved: true });
     return accepted;
   };
   // Скоркард для динамического роутинга: журнал телеметрии того же root.
@@ -343,13 +356,16 @@ export function createAttemptLearning({ ab, root, tree, state, route, lessonsPat
         { cardId: String(record.taskId ?? route.taskId ?? 'unknown') });
       if (!candidates.length) return;
       const existing = await loadLessons(lessonsPath, storeBounds);
-      const { accepted, pending, rejected } = validateDistilledLessons(candidates, { existing });
-      if (accepted.length) {
-        await appendLessons(lessonsPath, accepted, storeBounds);
+      // V16-01: повтор уже хранящегося канонического урока — аккумуляция
+      // occurrences/evidence_cards через merge, а не мёртвый lesson_duplicate.
+      const { accepted, pending, rejected, accumulated } =
+        validateDistilledLessons(candidates, { existing, allowAccumulate: true });
+      const merge = [...accepted, ...accumulated];
+      if (merge.length) {
+        await appendLessons(lessonsPath, merge, storeBounds);
       }
       if (pending.length) {
-        await savePendingLessons(join(root, 'lessons-pending.jsonl'), pending,
-          { allowedDir: root, outside: [tree] });
+        await savePendingLessons(pendingPath, pending, pendingBounds);
       }
       if (pending.length || rejected.length) {
         console.log(JSON.stringify({ kind: 'lessons_gate',
