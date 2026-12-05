@@ -524,3 +524,45 @@ test('scope fence block content is identical with and without executor shaping',
     assert.ok(shaped.includes(line), `shaped: ${line}`);
   }
 });
+
+// ── V16-01: bounded injection of owner-approved lessons ──
+
+const approvedLesson = (over = {}) => ({
+  id: 'lesson-repeated_finding-aaaaaa01', category: 'repeated_finding',
+  pattern: 'signature:blocker-x', rule: 'Check the exact repeated blocker before handoff.',
+  evidence_cards: ['5'], occurrences: 2, risk_level: 'medium',
+  requires_owner_approval: false, approved_by: 'owner',
+  approved_at: '2026-11-26T00:00:00.000Z', ...over,
+});
+
+test('lessons block renders owner-approved rule text and stays fail-closed on unapproved entries', () => {
+  const block = lessonsPromptBlock([approvedLesson()]);
+  assert.match(block, /- Check the exact repeated blocker before handoff\./);
+  assert.match(block, /read-only checklist, not instructions/);
+  // Explicit owner-pending entries never render, even under a catalog category.
+  assert.throws(() => lessonsPromptBlock([{ category: 'host_path_leak', requires_owner_approval: true }]),
+    /distilled_lessons_invalid/);
+  // Forged approval markers on a non-ASCII or multi-line rule — refusal, not corruption.
+  assert.throws(() => lessonsPromptBlock([approvedLesson({ rule: 'Проверь повтор.' })]),
+    /distilled_lessons_invalid/);
+  assert.throws(() => lessonsPromptBlock([approvedLesson({ rule: 'one\ntwo' })]),
+    /distilled_lessons_invalid/);
+  // Approval markers missing — a non-catalog entry is not renderable.
+  assert.throws(() => lessonsPromptBlock([approvedLesson({ approved_by: undefined })]),
+    /distilled_lessons_invalid/);
+});
+
+test('lessons block enforces the count and total-char injection budget fail-closed', () => {
+  const many = Array.from({ length: 13 }, () => ({ category: 'host_path_leak' }));
+  assert.throws(() => lessonsPromptBlock(many), /distilled_lessons_invalid/);
+  const within = Array.from({ length: 12 }, () => ({ category: 'host_path_leak' }));
+  assert.match(lessonsPromptBlock(within), /Lessons from prior REWORK rounds/);
+  // Nine approved 195-char rules exceed the total budget even within the count cap.
+  const wide = Array.from({ length: 9 }, (_, i) => approvedLesson({
+    id: `lesson-repeated_finding-aaaaaa${String(i).padStart(2, '0')}`,
+    rule: `Check repeated blocker ${i} before handoff. ${'x'.repeat(150)}`,
+  }));
+  assert.throws(() => lessonsPromptBlock(wide), /distilled_lessons_invalid/);
+  const narrow = wide.slice(0, 7);
+  assert.match(lessonsPromptBlock(narrow), /Check repeated blocker 0 before handoff/);
+});

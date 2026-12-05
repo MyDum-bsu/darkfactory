@@ -18,6 +18,7 @@ import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, pinnedPrepara
   workerWorktreeProgress } from './run-isolated.mjs';
 import { resolveFieldPolicy } from './field-mode.mjs';
 import { createAttemptLearning } from './run-adaptive.mjs';
+import { approvePendingLesson, loadLessons, loadPendingLessons, SAFE_CATALOG, savePendingLessons } from './rework-distiller.mjs';
 import { deterministicRuntimeId } from './worker-runtime.mjs';
 import { createBbTransport, createTurnObserver } from './run-transport.mjs';
 import { DEFAULT_ARBITER, DEFAULT_CRITIC, PRIMARY_WORKER, resolveTriad } from './worker-selector.mjs';
@@ -1859,4 +1860,127 @@ test('bb active progress uses exact thread log evidence and never crashes on log
   const before = calls.length;
   assert.equal(await observe('thr_bb', 5), undefined, 'unbound callers never read the active log');
   assert.equal(calls.length, before + 1, 'only the thread show probe ran');
+});
+
+// ── V16-01: cross-card accumulation, hc repo-scoped pending, bounded approval injection ──
+
+test('distillClosedAttempt accumulates repeat canonical lessons across cards instead of dropping them', async t => {
+  const { root, learning } = await learningFixture(t);
+  const roundsFor = taskId => ({ load: async () => ({ taskId, roundsHistory: [
+    { excerpt: 'assert disappears under -O' }, { excerpt: 'assert removed by optimization' },
+  ] }) });
+  await learning({ state: roundsFor('42') }).distillClosedAttempt();
+  await learning({ state: roundsFor('43') }).distillClosedAttempt();
+  const lessons = await learning().currentLessons();
+  assert.equal(lessons.length, 1);
+  assert.equal(lessons[0].occurrences, 4);
+  assert.deepEqual(lessons[0].evidence_cards, ['42', '43']);
+  assert.deepEqual(await readdir(root), ['lessons.jsonl']);
+});
+
+test('hc learning partitions pending lessons per repo under the same fail-closed bounds', async t => {
+  const { root, tree } = await learningFixture(t);
+  const record = { taskId: '42', contract: { repo_id: 'alpha' }, roundsHistory: [
+    { signature: 'same blocking finding', excerpt: 'same blocking finding' },
+    { signature: 'same blocking finding', excerpt: 'same blocking finding' },
+  ] };
+  const store = createWorkerLearning({ root, tree, route: {}, state: { load: async () => record } }, 'hc');
+  await store.distillClosedAttempt();
+  const key = createHash('sha256').update('alpha').digest('hex');
+  const names = await readdir(root);
+  assert.ok(names.includes(`lessons.jsonl.${key}.pending.jsonl`), names.join(','));
+  assert.ok(!names.includes('lessons-pending.jsonl'), names.join(','));
+  const rows = readFileSync(join(root, `lessons.jsonl.${key}.pending.jsonl`), 'utf8')
+    .trim().split('\n').map(line => JSON.parse(line).lesson);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].category, 'repeated_finding');
+  assert.equal(rows[0].requires_owner_approval, true);
+  // A repo-scoped pending store is never written for a different repo's distillation.
+  const betaKey = createHash('sha256').update('beta').digest('hex');
+  assert.ok(!names.includes(`lessons.jsonl.${betaKey}.pending.jsonl`), names.join(','));
+});
+
+async function hcPromptFixture(t, record) {
+  const { root, tree } = await learningFixture(t);
+  const store = createWorkerLearning({ root, tree, route: {}, state: { load: async () => record } }, 'hc');
+  const key = createHash('sha256').update('alpha').digest('hex');
+  const base = join(root, 'lessons.jsonl');
+  const specText = 'Fix the bounds check.';
+  const render = () => attemptWorkerPrompt({ runtime: 'hc', tree, route: {},
+    attempt: { task_id: '42', repo_id: 'alpha', epoch: 1, attempt_id: 'id', specText,
+      spec_digest: createHash('sha256').update(specText).digest('hex') },
+    currentLessons: store.currentLessons, activeProjectMemory: async () => undefined,
+    handoffPath: '/private/submission.json', handoff: { task_id: '42', epoch: 1, attempt_id: 'id',
+      worker_thread_id: 'thread-id', candidate_sha: '<full Git SHA>' }, allowedPaths: ['a.mjs'],
+    operatorBrief: specText, reviewSpec: 'Private reviewer context',
+    projectContext: 'Prefer pure functions.', executor: { provider: 'pi', model: 'openai/gpt-6.2-sol' } });
+  return { root, tree, store, render, specText,
+    pendingPath: `${base}.${key}.pending.jsonl`, lessonsPath: `${base}.${key}.jsonl` };
+}
+
+test('owner-approved pending lessons reach the hc worker prompt, unapproved pending never do', async t => {
+  const record = { taskId: '42', contract: { repo_id: 'alpha' }, roundsHistory: [
+    { signature: 'same blocking finding', excerpt: 'same blocking finding' },
+    { signature: 'same blocking finding', excerpt: 'same blocking finding' },
+  ] };
+  const { root, tree, store, render, specText, pendingPath, lessonsPath } = await hcPromptFixture(t, record);
+  await store.distillClosedAttempt();
+  const pending = await loadPendingLessons(pendingPath, { allowedDir: root, outside: [tree] });
+  assert.equal(pending.length, 1);
+  // A second unapproved pending lesson stays out of injection even after the first approval.
+  const other = { ...pending[0], id: 'lesson-repeated_finding-eeeeee05',
+    pattern: 'signature:other-blocker', rule: 'Check the other repeated blocker before handoff.' };
+  await savePendingLessons(pendingPath, [other], { allowedDir: root, outside: [tree] });
+  // Before approval nothing pending reaches the worker.
+  const before = await render();
+  assert.ok(!before.includes('same blocking finding'));
+  assert.ok(!before.includes('Check the other repeated blocker'));
+  await approvePendingLesson({ pendingPath, lessonsPath, lessonId: pending[0].id, approvedBy: 'owner',
+    options: { allowedDir: root, outside: [tree], now: new Date('2026-11-26T00:00:00.000Z') } });
+  const approvedRule = (await loadLessons(lessonsPath, { allowedDir: root, outside: [tree] }))[0].rule;
+  const prompt = await render();
+  assert.ok(prompt.includes(approvedRule), approvedRule);
+  assert.ok(!prompt.includes('Check the other repeated blocker'));
+  // The digest-pinned spec bytes survive injection unmutated.
+  assert.ok(prompt.includes(specText));
+  assert.ok(prompt.includes(createHash('sha256').update(specText).digest('hex')));
+  assert.doesNotMatch(prompt, /(?=\p{Letter})\P{Script=Latin}/u);
+});
+
+test('hc injection excludes non-ASCII approved rules instead of tripping the English invariant', async t => {
+  const record = { taskId: '42', contract: { repo_id: 'alpha' }, roundsHistory: [] };
+  const { root, render, lessonsPath } = await hcPromptFixture(t, record);
+  const canonical = { id: 'lesson-host_path_leak-aaaaaa01', category: 'host_path_leak', pattern: 'p',
+    rule: SAFE_CATALOG.host_path_leak.rule, evidence_cards: ['1'], occurrences: 2, risk_level: 'low' };
+  const forged = { id: 'lesson-repeated_finding-cccccc03', category: 'repeated_finding',
+    pattern: 'signature:cyrillic', rule: 'Проверь повтор перед сдачей.',
+    evidence_cards: ['1'], occurrences: 2, risk_level: 'medium',
+    requires_owner_approval: false, approved_by: 'owner', approved_at: '2026-11-26T00:00:00.000Z' };
+  await writeFile(lessonsPath,
+    [canonical, forged].map(lesson => JSON.stringify({ schema: 1, lesson })).join('\n') + '\n', { mode: 0o600 });
+  const store = createWorkerLearning({ root, tree: join(root, 'worktree'), route: {},
+    state: { load: async () => record } }, 'hc');
+  const lessons = await store.currentLessons('alpha');
+  assert.deepEqual(lessons.map(l => l.id), [canonical.id]);
+  const prompt = await render();
+  assert.ok(prompt.includes('Code and tests must not contain paths like'));
+  assert.doesNotMatch(prompt, /(?=\p{Letter})\P{Script=Latin}/u);
+});
+
+test('hc lesson injection is capped in count and total chars', async t => {
+  const record = { taskId: '42', contract: { repo_id: 'alpha' }, roundsHistory: [] };
+  const { root, tree, lessonsPath } = await hcPromptFixture(t, record);
+  const approved = i => ({ id: `lesson-repeated_finding-aaaaaa${String(i).padStart(2, '0')}`,
+    category: 'repeated_finding', pattern: 'p',
+    rule: `Check repeated blocker ${i} before handoff. ${'x'.repeat(150)}`,
+    evidence_cards: ['1'], occurrences: 2, risk_level: 'medium',
+    requires_owner_approval: false, approved_by: 'owner', approved_at: '2026-11-26T00:00:00.000Z' });
+  const entries = Array.from({ length: 12 }, (_, i) => approved(i));
+  await writeFile(lessonsPath,
+    entries.map(lesson => JSON.stringify({ schema: 1, lesson })).join('\n') + '\n', { mode: 0o600 });
+  const store = createWorkerLearning({ root, tree, route: {}, state: { load: async () => record } }, 'hc');
+  const lessons = await store.currentLessons('alpha');
+  assert.ok(lessons.length > 0);
+  assert.ok(lessons.length <= 12);
+  assert.ok(lessons.reduce((n, l) => n + l.rule.length, 0) <= 1600);
 });
