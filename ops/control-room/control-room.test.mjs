@@ -3492,6 +3492,20 @@ test('V16-TEL-02: parseHilbertUsageLines and createHilbertTelemetryProvider pars
   // 0.2*3 + 0.8*0.3 + 0.1*15 = 0.6 + 0.24 + 1.5 = 2.34 USD
   assert.equal(exclusiveCache['24h'].api_equivalent_usd, 2.34);
   assert.equal(exclusiveCache['24h'].pocket_usd, 2.34);
+  // Unmeasured toolCount must remain null, distinct from an explicit 0.
+  assert.equal(exclusiveCache['24h'].tool_calls, null);
+  const explicitZeroTools = fleet.parseHilbertUsageLines([
+    JSON.stringify({
+      ts: new Date(nowMs - 1000).toISOString(),
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+      in: 1000,
+      out: 100,
+      request: { toolCount: 0 },
+    }),
+  ], nowMs);
+  assert.equal(explicitZeroTools['24h'].turns, 1);
+  assert.equal(explicitZeroTools['24h'].tool_calls, 0);
 
   // Provider: absent, symlink, bounded tail read, and repeated invocation.
   const dir = await mkdtemp(join(tmpdir(), 'cr-hilbert-'));
@@ -3600,6 +3614,58 @@ test('V16-TEL-02: buildUnifiedScorecard combines Factory 24h/7d and Hilbert 24h/
   });
   assert.equal(derived.factory['24h'].api_equivalent_usd, 0.28);
   assert.equal(derived.factory['24h'].pocket_usd, 0.28);
+
+  // Cross-repo task IDs (even with matching attemptId/epoch) stay distinct for merges, tokens and costs.
+  const crossRepo = fleet.buildUnifiedScorecard({
+    telemetry: {
+      attempts: [
+        {
+          taskId: '101', attemptId: 'same-att', epoch: 1, repoId: 'alpha', outcome: 'done', open: false,
+          endedAt: new Date(nowMs - 1000).toISOString(),
+          rounds: { total: 1, rework: 0 },
+          tokens: { worker: { input: 1000, output: 100, cached: 0 } },
+          cost: { api_equivalent_usd: 0.3, pocket_usd: 0.3, billing_mode: 'metered_api' },
+        },
+        {
+          taskId: '101', attemptId: 'same-att', epoch: 1, repoId: 'beta', outcome: 'done', open: false,
+          endedAt: new Date(nowMs - 1000).toISOString(),
+          rounds: { total: 1, rework: 0 },
+          tokens: { worker: { input: 2000, output: 200, cached: 0 } },
+          cost: { api_equivalent_usd: 0.7, pocket_usd: 0.7, billing_mode: 'metered_api' },
+        },
+      ],
+    },
+    hilbertTelemetry: null,
+    now: nowMs,
+  });
+  assert.equal(crossRepo.factory['24h'].merged, 2);
+  assert.equal(crossRepo.factory['24h'].tokens, 3300);
+  assert.equal(crossRepo.factory['24h'].api_equivalent_usd, 1);
+  assert.equal(crossRepo.factory['24h'].pocket_usd, 1);
+
+  // Closed 'done' attempt without measured rework counter counts as merged but leaves first_pass_pct null.
+  const unmeasuredRework = fleet.buildUnifiedScorecard({
+    telemetry: {
+      attempts: [{
+        taskId: '301', attemptId: 'u1', epoch: 1, repoId: 'alpha', outcome: 'done', open: false,
+        endedAt: new Date(nowMs - 1000).toISOString(),
+        rounds: { total: 1 },
+      }],
+    },
+    hilbertTelemetry: fleet.parseHilbertUsageLines([
+      JSON.stringify({
+        ts: new Date(nowMs - 1000).toISOString(),
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+        in: 500,
+        out: 100,
+      }),
+    ], nowMs),
+    now: nowMs,
+  });
+  assert.equal(unmeasuredRework.factory['24h'].merged, 1);
+  assert.equal(unmeasuredRework.factory['24h'].first_pass_pct, null);
+  assert.equal(unmeasuredRework.hilbert['24h'].tool_calls, null);
 });
 
 test('V16-TEL-02: CLI parses --hilbert-usage and --bigquery-billing and /api/snapshot exposes hilbert_telemetry, scorecard and feeds API spend to FinOps', async t => {

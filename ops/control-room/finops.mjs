@@ -872,12 +872,18 @@ function pocketUsdFromRow(row, at) {
 }
 
 function deduplicateTelemetryAttempts(attempts) {
-  const byKey = new Map();
+  const groups = new Map();
   const anonymous = [];
   const stampOf = row => {
     const raw = row?.endedAt ?? row?.ended_at ?? row?.startedAt ?? row?.started_at;
     const ms = typeof raw === 'number' && Number.isFinite(raw) ? raw : Date.parse(String(raw ?? ''));
     return Number.isFinite(ms) ? ms : -Infinity;
+  };
+  const repoOf = row => {
+    const raw = text(row?.repoId ?? row?.repo_id ?? row?.labels?.repo_id ?? row?.labels?.project ??
+      row?.project ?? row?.channel);
+    if (!raw) return 'unassigned';
+    return raw === 'aro-discovery' ? 'autoresearcher' : raw;
   };
   for (const row of attempts) {
     if (!isRecord(row)) continue;
@@ -886,13 +892,25 @@ function deduplicateTelemetryAttempts(attempts) {
     const epoch = Number.isSafeInteger(row.epoch) ? row.epoch : null;
     if (taskId != null && (attemptId || epoch !== null)) {
       const key = JSON.stringify([String(taskId), attemptId, epoch]);
-      const prev = byKey.get(key);
-      if (!prev || stampOf(row) >= stampOf(prev)) byKey.set(key, row);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
     } else {
       anonymous.push(row);
     }
   }
-  return [...byKey.values(), ...anonymous];
+  const unique = [];
+  for (const copies of groups.values()) {
+    const repos = copies.map(repoOf);
+    const named = new Set(repos.filter(repo => repo !== 'unassigned'));
+    const latest = new Map();
+    copies.forEach((row, i) => {
+      const repo = repos[i] === 'unassigned' && named.size === 1 ? [...named][0] : repos[i];
+      const prev = latest.get(repo);
+      if (!prev || stampOf(row) >= stampOf(prev)) latest.set(repo, row);
+    });
+    unique.push(...latest.values());
+  }
+  return [...unique, ...anonymous];
 }
 
 function extractTelemetryApiSpend(telemetry, at) {
@@ -1225,6 +1243,9 @@ function normalize(raw, usageJournal, stateJournal, sourcePath, at, history, bqR
   const vmSpendProvenance = bqVmSpendEur !== null
     ? { source: 'bigquery_live', verified_at: bq.verifiedAt }
     : { source: 'vm_uptime_estimate', verified_at: vmSpendVerifiedAt };
+  const todaySpendProvenance = bqTodaySpendEur !== null
+    ? { source: 'bigquery_live', verified_at: bq.verifiedAt }
+    : { source: 'vm_uptime_estimate', verified_at: vmSpendVerifiedAt };
   const apiSpendUsd = nonNegativeNum(apiSpend?.usd) ?? 0;
   const apiSpendProvenance = {
     source: 'metered_api_log',
@@ -1252,6 +1273,7 @@ function normalize(raw, usageJournal, stateJournal, sourcePath, at, history, bqR
   const provenance = {
     credits: creditsProvenance,
     vmSpend: vmSpendProvenance,
+    todaySpend: todaySpendProvenance,
     apiSpend: apiSpendProvenance,
     billing: billingProvenance,
   };
@@ -1346,6 +1368,7 @@ function normalize(raw, usageJournal, stateJournal, sourcePath, at, history, bqR
     api_spend_usd: round4(apiSpendUsd),
     api_spend_eur: round4(apiSpendUsd * usdToEur),
     provenance: billingProvenance,
+    todayProvenance: todaySpendProvenance,
   };
   const creditRunway = {
     days: dailyBurnEur > 0 ? Math.floor(remainingCreditsEur / dailyBurnEur) : null,

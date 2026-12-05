@@ -521,7 +521,7 @@ function emptyHilbertBucket() {
     cachedTokens: null,
     pairedInput: 0,
     pairedCached: 0,
-    toolCalls: 0,
+    toolCalls: null,
     apiEquivalentUsd: null,
     pocketUsd: null,
   };
@@ -537,7 +537,9 @@ function addHilbertTurn(bucket, turn) {
     bucket.pairedInput += turn.input;
     bucket.pairedCached += turn.cached;
   }
-  bucket.toolCalls += turn.toolCalls;
+  if (turn.toolCalls !== null) {
+    bucket.toolCalls = (bucket.toolCalls ?? 0) + turn.toolCalls;
+  }
   if (turn.apiEquivalentUsd !== null) {
     bucket.apiEquivalentUsd = (bucket.apiEquivalentUsd ?? 0) + turn.apiEquivalentUsd;
   }
@@ -600,7 +602,7 @@ function parseHilbertRow(row) {
   }
   const output = rawOut;
   const total = rawTotal ?? (input !== null || output !== null ? (input ?? 0) + (output ?? 0) : null);
-  const toolCalls = rawToolCount ?? 0;
+  const toolCalls = rawToolCount;
 
   const explicitCost = row.cost !== null && typeof row.cost === 'object' && !Array.isArray(row.cost) ? row.cost : null;
   const explicitBillingMode = typeof (row.billing_mode ?? row.billingMode ?? explicitCost?.billing_mode) === 'string'
@@ -766,22 +768,34 @@ function normalizeScorecardAttempt(raw) {
 }
 
 function deduplicateAttempts(attempts) {
-  const byKey = new Map();
+  const groups = new Map();
   const anonymous = [];
   for (const raw of Array.isArray(attempts) ? attempts : []) {
     const attempt = normalizeScorecardAttempt(raw);
     if (!attempt) continue;
     if (attempt.attemptId || attempt.epoch !== null) {
       const key = JSON.stringify([attempt.taskId, attempt.attemptId ?? null, attempt.epoch ?? null]);
-      const prev = byKey.get(key);
-      if (!prev || (attemptTime(attempt) ?? -Infinity) >= (attemptTime(prev) ?? -Infinity)) {
-        byKey.set(key, attempt);
-      }
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(attempt);
     } else {
       anonymous.push(attempt);
     }
   }
-  return [...byKey.values(), ...anonymous];
+  const unique = [];
+  for (const copies of groups.values()) {
+    const repos = copies.map(r => canonicalProjectForTask(r));
+    const named = new Set(repos.filter(repo => repo !== 'unassigned'));
+    const latest = new Map();
+    copies.forEach((r, i) => {
+      const repo = repos[i] === 'unassigned' && named.size === 1 ? [...named][0] : repos[i];
+      const prev = latest.get(repo);
+      if (!prev || (attemptTime(r) ?? -Infinity) >= (attemptTime(prev) ?? -Infinity)) {
+        latest.set(repo, r);
+      }
+    });
+    unique.push(...latest.values());
+  }
+  return [...unique, ...anonymous];
 }
 
 function summarizeFactoryWindow(attempts) {
@@ -803,7 +817,7 @@ function summarizeFactoryWindow(attempts) {
   }
   const mergedTaskIds = new Set();
   let anonymousMerged = 0;
-  let closedCount = 0;
+  let firstPassEligible = 0;
   let firstPassCount = 0;
   const roundCounts = [];
   const durations = [];
@@ -819,14 +833,18 @@ function summarizeFactoryWindow(attempts) {
     const closed = a.open !== true;
     const success = isSuccessOutcome(a.outcome);
     if (closed && a.outcome) {
-      closedCount += 1;
       if (success) {
-        if (a.taskId) mergedTaskIds.add(a.taskId);
+        if (a.taskId) mergedTaskIds.add(JSON.stringify([canonicalProjectForTask(a), a.taskId]));
         else anonymousMerged += 1;
-      }
-      const rework = measured(a.rounds?.rework ?? a.reworkRounds);
-      if (success && (rework ?? 0) === 0 && !a.partial) {
-        firstPassCount += 1;
+        const rework = measured(a.rounds?.rework ?? a.reworkRounds);
+        // Require measured rework evidence for success attempts; a partial window
+        // can prove rework (> 0), but not its absence.
+        if (rework !== null && (rework > 0 || !a.partial)) {
+          firstPassEligible += 1;
+          if (rework === 0) firstPassCount += 1;
+        }
+      } else {
+        firstPassEligible += 1;
       }
     }
     const roundsTotal = measured(a.rounds?.total);
@@ -861,7 +879,7 @@ function summarizeFactoryWindow(attempts) {
   return {
     attempts: attempts.length,
     merged: mergedTaskIds.size + anonymousMerged,
-    first_pass_pct: closedCount > 0 ? round2(firstPassCount / closedCount * 100) : null,
+    first_pass_pct: firstPassEligible > 0 ? round2(firstPassCount / firstPassEligible * 100) : null,
     avg_rounds: roundCounts.length > 0
       ? round2(roundCounts.reduce((sum, n) => sum + n, 0) / roundCounts.length)
       : null,
@@ -905,7 +923,7 @@ function cloneHilbertWindow(win) {
     output_tokens: measured(win.output_tokens),
     cached_tokens: measured(win.cached_tokens),
     cache_hit_pct: measured(win.cache_hit_pct),
-    tool_calls: measured(win.tool_calls) ?? 0,
+    tool_calls: measured(win.tool_calls),
     api_equivalent_usd: measured(win.api_equivalent_usd),
     pocket_usd: measured(win.pocket_usd),
   };

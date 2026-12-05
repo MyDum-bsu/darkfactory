@@ -1004,6 +1004,18 @@ compute_vms:
     source: 'bigquery_live',
     verified_at: '2026-11-24T11:45:00Z',
   });
+  // BigQuery snapshot with month_spend_eur only keeps todaySpend provenance as vm_uptime_estimate,
+  // whereas partialBq (which included today_spend_eur) marks todaySpend as bigquery_live.
+  assert.deepEqual(partialBq.provenance.todaySpend, {
+    source: 'bigquery_live',
+    verified_at: '2026-11-24T11:30:00Z',
+  });
+  assert.deepEqual(partialBq.totals.todayProvenance, partialBq.provenance.todaySpend);
+  assert.deepEqual(allBq.provenance.todaySpend, {
+    source: 'vm_uptime_estimate',
+    verified_at: '2026-11-24T09:00:00Z',
+  });
+  assert.deepEqual(allBq.totals.todayProvenance, allBq.provenance.todaySpend);
   assert.equal(allBq.totals.remainingCreditsEur, 304);
   assert.deepEqual(await createFinopsProvider({
     budgetPath,

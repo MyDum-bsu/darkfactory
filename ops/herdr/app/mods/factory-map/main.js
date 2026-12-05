@@ -3374,6 +3374,15 @@ ${check.tail ?? ""}`);
       const cloudBadge = finopsProvenanceBadge(
         sd.provenance ?? this.snap?.finops?.totals?.provenance ?? this.snap?.finops?.provenance?.billing
       );
+      const todayCloudBadge = finopsProvenanceBadge(
+        this.snap?.finops?.totals?.todayProvenance ??
+        this.snap?.finops?.provenance?.todaySpend ??
+        this.snap?.finops?.provenance?.vmSpend ??
+        sd.provenance ?? this.snap?.finops?.totals?.provenance ?? this.snap?.finops?.provenance?.billing
+      );
+      const todayBadgeNote = todayCloudBadge && (!cloudBadge || todayCloudBadge.label !== cloudBadge.label)
+        ? ` (${todayCloudBadge.label})`
+        : "";
       const apiSpend = this.finopsApiSpendInfo();
 
       mainCard = v_flex().p(12).gap(10).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
@@ -3388,7 +3397,7 @@ ${check.tail ?? ""}`);
                 )
                 .child(div().text_size(10.5).font_family(mono).text_color(c.faint).whitespace_nowrap().child(`${pctOfCap}% of credit`))
             )
-            .child(div().text_size(10.5).text_color(c.dim).truncate().child(`Today €${todayActual.toFixed(2)} · AI Ultra credit €${effMonthCap.toFixed(2)}/mo`))
+            .child(div().text_size(10.5).text_color(c.dim).truncate().child(`Today €${todayActual.toFixed(2)}${todayBadgeNote} · AI Ultra credit €${effMonthCap.toFixed(2)}/mo`))
             .when(Boolean(apiSpend), (el) => {
               const usdTxt = apiSpend.usd > 0 && apiSpend.usd < 0.01 ? apiSpend.usd.toFixed(4) : apiSpend.usd.toFixed(2);
               const eurTxt = apiSpend.eur !== null
@@ -3923,14 +3932,22 @@ ${check.tail ?? ""}`);
               .when(cl > 0, (el) => el.child(div().h_full().w(`${Math.max(4, Math.round(cl))}%`).rounded(3).bg(col)));
           };
 
-          const spendBadge = finopsProvenanceBadge(
+          const monthSpendBadge = finopsProvenanceBadge(
             this.snap?.finops?.totals?.provenance ?? this.snap?.finops?.provenance?.billing ?? this.snap?.finops?.spendDynamics?.provenance
+          );
+          const todaySpendBadge = finopsProvenanceBadge(
+            this.snap?.finops?.totals?.todayProvenance ??
+            this.snap?.finops?.provenance?.todaySpend ??
+            this.snap?.finops?.provenance?.vmSpend ??
+            this.snap?.finops?.totals?.provenance ??
+            this.snap?.finops?.provenance?.billing ??
+            this.snap?.finops?.spendDynamics?.provenance
           );
           const creditsBadge = finopsProvenanceBadge(this.snap?.finops?.provenance?.credits);
           const apiSpend = this.finopsApiSpendInfo();
 
-          const kpiTile = (title, rightHint, rightHintColor, bigVal, subCap, pct, badge = null) =>
-            v_flex().flex_1().min_w(0).p(11).gap(6).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
+          const kpiTile = (title, rightHint, rightHintColor, bigVal, subCap, pct, badge = null, tileId = null) => {
+            const tile = v_flex().flex_1().min_w(0).p(11).gap(6).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
               .child(
                 h_flex().items_center().justify_between().gap(4)
                   .child(
@@ -3946,6 +3963,8 @@ ${check.tail ?? ""}`);
                   .child(div().text_size(10.5).font_family(mono).text_color(c.faint).truncate().child(subCap))
               )
               .child(miniBar(pct, spendCol(pct)));
+            return tileId ? tile.id(tileId) : tile;
+          };
 
           const vmTile = (name, vm) =>
             v_flex().flex_1().min_w(0).px(11).py(9).gap(4).rounded(10).bg(u.cardBg).border(1).border_color(u.border)
@@ -4040,8 +4059,8 @@ ${check.tail ?? ""}`);
           const scorecardCard = this.renderScorecardCard(c, u, mono);
           const finopsChildren = [
             h_flex().gap(8)
-              .child(kpiTile("Today", null, null, `€${todayActual.toFixed(2)}`, `/ €${DAY_LIMIT_EUR.toFixed(2)}`, effDayPct, spendBadge))
-              .child(kpiTile("Month", monthActual <= effMonthCap ? "€0 pocket" : null, c.doneText, `€${monthActual.toFixed(2)}`, `/ €${effMonthCap.toFixed(2)}`, effMonthPct, spendBadge)),
+              .child(kpiTile("Today", null, null, `€${todayActual.toFixed(2)}`, `/ €${DAY_LIMIT_EUR.toFixed(2)}`, effDayPct, todaySpendBadge, "finops-spend-today"))
+              .child(kpiTile("Month", monthActual <= effMonthCap ? "€0 pocket" : null, c.doneText, `€${monthActual.toFixed(2)}`, `/ €${effMonthCap.toFixed(2)}`, effMonthPct, monthSpendBadge, "finops-spend-month")),
             ...(apiSpend ? [
               h_flex().id("finops-api-spend").px(11).py(8).items_center().justify_between().gap(8)
                 .rounded(10).bg(u.cardBg).border(1).border_color(u.border)

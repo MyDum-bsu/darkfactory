@@ -2895,10 +2895,12 @@ test('V16-TEL-02: Herdr Overview and Trends render FinOps provenance badges and 
   assert.match(trendsText, /VM est\./);
   assert.match(trendsText, /\$1\.50/);
 
-  // BigQuery Live upgrades badges across Spend tiles, Credits header/rows, and Trends Cloud card.
+  // BigQuery Live with month_spend_eur only (no daily BQ spend): Month tile shows BQ Live while Today tile keeps VM est.
   view.snap.finops.provenance.billing = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.provenance.todaySpend = { source: 'vm_uptime_estimate', verified_at: '2026-12-05T10:00:00Z' };
   view.snap.finops.provenance.credits = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
   view.snap.finops.totals.provenance = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.totals.todayProvenance = { source: 'vm_uptime_estimate', verified_at: '2026-12-05T10:00:00Z' };
   view.snap.finops.spendDynamics.provenance = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
   view.snap.finops.cloudCredits[0].provenanceSource = 'bigquery_live';
   view.snap.finops.cloudCredits[0].verifiedAt = '2026-12-05T11:30:00Z';
@@ -2907,9 +2909,25 @@ test('V16-TEL-02: Herdr Overview and Trends render FinOps provenance badges and 
   view.snap.finops.provenance.apiSpend = { source: 'metered_api_log', verified_at: null };
 
   view.usageView = 'overview';
-  const bqOverview = textOf(view.renderFleetView(paletteForTest()));
+  const bqOverviewTree = view.renderFleetView(paletteForTest());
+  const bqOverview = textOf(bqOverviewTree);
   assert.match(bqOverview, /BQ Live/);
   assert.doesNotMatch(bqOverview, /Metered API/);
+  const todayTile = byId(bqOverviewTree, 'finops-spend-today');
+  const monthTile = byId(bqOverviewTree, 'finops-spend-month');
+  assert.ok(todayTile, 'finops-spend-today tile must have stable id');
+  assert.ok(monthTile, 'finops-spend-month tile must have stable id');
+  assert.match(textOf(todayTile), /VM est\./);
+  assert.doesNotMatch(textOf(todayTile), /BQ Live/);
+  assert.match(textOf(monthTile), /BQ Live/);
+  assert.doesNotMatch(textOf(monthTile), /VM est\./);
+
+  // When BigQuery also provides daily spend, Today tile upgrades to BQ Live too.
+  view.snap.finops.provenance.todaySpend = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  view.snap.finops.totals.todayProvenance = { source: 'bigquery_live', verified_at: '2026-12-05T11:30:00Z' };
+  const bothBqTree = view.renderFleetView(paletteForTest());
+  assert.match(textOf(byId(bothBqTree, 'finops-spend-today')), /BQ Live/);
+  assert.match(textOf(byId(bothBqTree, 'finops-spend-month')), /BQ Live/);
 
   view.usageView = 'trends';
   const bqTrends = textOf(view.renderFleetView(paletteForTest()));
@@ -2984,6 +3002,13 @@ test('V16-TEL-02: Herdr Overview and Trends render compact null-safe Factory & H
     assert.match(txt, /9 tools/);
     assert.match(txt, /\$0\.42/);
   }
+
+  // Unmeasured Hilbert tool_calls (null) renders "— tools" rather than fabricating "0 tools".
+  view.snap.scorecard.hilbert['24h'].tool_calls = null;
+  view.usageView = 'overview';
+  const nullToolsText = textOf(byId(view.renderFleetView(c), 'scorecard-card'));
+  assert.match(nullToolsText, /— tools/);
+  assert.doesNotMatch(nullToolsText, /\b0 tools\b/);
 });
 
 function paletteForTest() {
