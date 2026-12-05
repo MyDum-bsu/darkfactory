@@ -8,8 +8,10 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { parse as parseYaml } from 'yaml';
 import { isolatedNeonReviewRunner, neonBody } from './neon-review.mjs';
 import { formatReviewPrompt } from './model-prompt-profiles.mjs';
+import * as agyTransport from './agy-transport.mjs';
 import { hostAgyTransport } from './agy-transport.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 import agyStream from './agy-stream.cjs';
@@ -576,4 +578,215 @@ test('without DF_REVIEW_HERDR_VISIBLE=1 or DF_HERDR_PROJECT the Neon review stay
   assert.equal(receipt.verdict, 'REVIEW_OK');
   assert.equal(sawLaunch, false);
   assert.equal(receipt.criticTerminal, undefined);
+});
+
+test('hostAgyTransport stages the read-only snapshot-reviewer agent profile and passes boundary.agent', async t => {
+  assert.equal(agyTransport.SNAPSHOT_REVIEWER_AGENT, 'snapshot-reviewer');
+  const dir = await mkdtemp(join(tmpdir(), 'df-agy-agent-profile-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const binary = join(dir, 'agy');
+  const token = join(dir, 'oauth-token');
+  const cwd = join(dir, 'review');
+  await writeFile(binary, '#!/bin/sh\n', { mode: 0o500 });
+  await writeFile(token, '{"access_token":"synthetic"}\n', { mode: 0o600 });
+  await mkdir(cwd, { mode: 0o500 });
+  t.after(() => chmod(cwd, 0o700).catch(() => {}));
+
+  let observedBoundary = null;
+  let agentsDirMode = null;
+  let profileMode = null;
+  let profileText = '';
+  let hooksExists = false;
+
+  await hostAgyTransport({
+    snapshot: cwd,
+    publishSnapshot: async () => {},
+    prompt: 'synthetic review prompt',
+    env: { DF_AGY_BINARY: binary, DF_AGY_OAUTH_TOKEN_FILE: token, DF_MODEL_PROXY_DIRECT: '1' },
+    launch: async request => {
+      observedBoundary = request.boundary;
+      const hooksDir = join(request.env.HOME, '.gemini', 'config');
+      const agentsDir = join(hooksDir, 'agents');
+      const profilePath = join(agentsDir, 'snapshot-reviewer.md');
+      agentsDirMode = (await lstat(agentsDir)).mode & 0o777;
+      profileMode = (await lstat(profilePath)).mode & 0o777;
+      profileText = await readFile(profilePath, 'utf8');
+      hooksExists = (await lstat(join(hooksDir, 'hooks.json'))).isFile();
+      await request.sealBootstrap();
+      return { code: 0, cwd: request.cwd };
+    },
+  });
+
+  assert.equal(observedBoundary?.agent, 'snapshot-reviewer');
+  assert.equal(agentsDirMode, 0o700);
+  assert.equal(profileMode, 0o600);
+  assert.equal(hooksExists, true);
+  assert.match(profileText, /^---\n[\s\S]+?\n---\n/);
+  assert.ok(profileText.includes('tools:\n  - read_file\n'), 'agent profile must declare strictly read_file');
+  const frontmatterMatch = /^---\n([\s\S]+?)\n---\n([\s\S]*)$/.exec(profileText);
+  assert.ok(frontmatterMatch, 'frontmatter block must parse');
+  const meta = parseYaml(frontmatterMatch[1]);
+  assert.equal(meta.name, 'snapshot-reviewer');
+  assert.equal(meta.description, 'Read-only snapshot code reviewer');
+  assert.equal(meta.mainAgent, true);
+  assert.equal(meta.subagent, false);
+  assert.equal(meta.commandExecutionPolicy, 'off');
+  assert.deepEqual(meta.tools, ['read_file']);
+  const instructions = frontmatterMatch[2];
+  for (const tokenText of ['diff.patch', 'round.patch', 'files.json', 'candidate/', 'read_file', 'StartLine', 'EndLine', 'ByteOffset']) {
+    assert.ok(instructions.includes(tokenText), `agent instructions missing ${tokenText}`);
+  }
+});
+
+test('isolatedNeonReviewRunner attaches sanitized err.forbidden on ReviewDenied for review_tool_use_forbidden', async t => {
+  const { journal, binding, profile } = await fixture(t);
+  const runWith = live => isolatedNeonReviewRunner({
+    journal,
+    sandbox: snapshot,
+    transport: async () => live,
+  })(binding, profile);
+
+  let caughtKnown;
+  try {
+    await runWith({
+      code: 1,
+      stderr: 'review_tool_use_forbidden',
+      forbidden: { tool: 'run_command', keys: ['toolSummary', 'CommandLine', 'WaitMsBeforeAsync'] },
+    });
+  } catch (err) {
+    caughtKnown = err;
+  }
+  assert.ok(caughtKnown instanceof ReviewDenied);
+  assert.equal(caughtKnown.reason, 'review_tool_use_forbidden');
+  assert.deepEqual(caughtKnown.forbidden, {
+    tool: 'run_command',
+    keys: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+  });
+
+  const secret = 'TOP_SECRET_CREDENTIAL_KEY';
+  let caughtUnsanitized;
+  try {
+    await runWith({
+      code: 1,
+      stderr: 'review_tool_use_forbidden',
+      forbidden: { tool: `evil_${secret}`, keys: [secret, 'CommandLine'], leaked: secret },
+    });
+  } catch (err) {
+    caughtUnsanitized = err;
+  }
+  assert.ok(caughtUnsanitized instanceof ReviewDenied);
+  assert.equal(caughtUnsanitized.reason, 'review_tool_use_forbidden');
+  assert.deepEqual(caughtUnsanitized.forbidden, {
+    tool: 'unknown',
+    keys: ['CommandLine', 'unknown'],
+  });
+  assert.equal(JSON.stringify(caughtUnsanitized.forbidden).includes(secret), false);
+
+  for (const badForbidden of [undefined, 'bad-string', [], { bogus: 1 }, { tool: 'run_command', keys: 'bad' }]) {
+    let caughtBad;
+    try {
+      await runWith({
+        code: 1,
+        stderr: 'review_tool_use_forbidden',
+        ...(badForbidden !== undefined ? { forbidden: badForbidden } : {}),
+      });
+    } catch (err) {
+      caughtBad = err;
+    }
+    assert.ok(caughtBad instanceof ReviewDenied);
+    assert.equal(caughtBad.reason, 'review_tool_use_forbidden');
+    assert.equal(caughtBad.forbidden, undefined);
+  }
+});
+
+test('visible watchdog logs bounded schema-only forbidden summary and propagates err.forbidden', async t => {
+  const { journal, binding, profile } = await fixture(t);
+  const launcher = join(journal, 'forbidden-launcher.cjs');
+  const preload = join(journal, 'forbidden-preload.cjs');
+  await writeFile(preload, `
+    const cp = require('node:child_process');
+    const origSpawn = cp.spawn;
+    cp.spawn = (cmd, args, opts) => origSpawn(
+      cmd === '/usr/bin/python3' && args[0] === ${JSON.stringify(launcher)} ? process.execPath : cmd, args, opts);
+  `);
+  const fakeAgy = join(journal, 'fake-agy-version.cjs');
+  await writeFile(fakeAgy, `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.5.25\\n');
+}
+`, { mode: 0o500 });
+  await writeFile(launcher, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const spec = JSON.parse(process.argv[2]);
+    fs.writeFileSync(path.join(spec.events, 'forbidden'),
+      'review_tool_use_forbidden ' + JSON.stringify({ tool: 'run_command', keys: ['toolSummary', 'CommandLine', 'WaitMsBeforeAsync'] }) + '\\n');
+    process.exit(1);
+  `);
+  let helper;
+  let exited;
+  let watchdogStdout = '';
+  const herdr = {
+    spaceId: 'sp-test',
+    hcExec: async (_bin, args) => {
+      if (args[0] === 'kill') {
+        helper?.kill('SIGKILL');
+        await exited;
+        return { stdout: '{}' };
+      }
+      const [cmd, ...argv] = args.slice(args.indexOf('--') + 1);
+      const nodeAt = argv.indexOf(process.execPath);
+      argv.splice(nodeAt + 1, 0, '--require', preload);
+      helper = spawn(cmd, argv, { cwd: args[args.indexOf('--cwd') + 1], stdio: ['ignore', 'pipe', 'pipe'] });
+      helper.stdout.setEncoding('utf8');
+      helper.stdout.on('data', chunk => { watchdogStdout += chunk; });
+      exited = once(helper, 'close');
+      return { stdout: JSON.stringify({ address: 't9' }) };
+    },
+  };
+  t.after(async () => { helper?.kill(); await exited; });
+  const transport = async ({ launch, snapshot: cwd, publishSnapshot, prompt, timeoutMs, beforeEffect }) =>
+    launch({
+      binary: fakeAgy,
+      boundary: { control: journal, events: journal, launcher, agent: 'snapshot-reviewer' },
+      env: { PATH: process.env.PATH },
+      cwd,
+      prompt,
+      timeoutMs,
+      beforeEffect,
+      sealBootstrap: async () => {},
+      publishSnapshot,
+    });
+
+  let caught;
+  try {
+    await isolatedNeonReviewRunner({ journal, herdr, transport, sandbox: snapshot })(binding, profile);
+  } catch (err) {
+    caught = err;
+  }
+  await exited;
+  assert.ok(caught instanceof ReviewDenied);
+  assert.equal(caught.reason, 'review_tool_use_forbidden');
+  assert.deepEqual(caught.forbidden, {
+    tool: 'run_command',
+    keys: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+  });
+  assert.ok(
+    watchdogStdout.includes('Review stopped: review_tool_use_forbidden {"tool":"run_command","keys":["CommandLine","WaitMsBeforeAsync","toolSummary"]}'),
+    `expected bounded forbidden summary in watchdog stdout, got: ${watchdogStdout}`,
+  );
+});
+
+test('neonBody directs reviewer to use read_file with pagination and omits retired tool names', () => {
+  const binding = { task_id: '88', candidate_sha: 'b'.repeat(40), subject_digest, review_round: 1 };
+  const googlePrompt = formatReviewPrompt({ family: 'google', spec: 'SPEC_TEXT', diffContext: 'DIFF', rules: 'RULES' });
+  const body = neonBody(binding, googlePrompt, ['candidate/sum.js'], null);
+  for (const required of ['read_file', 'StartLine', 'EndLine', 'ByteOffset', 'diff.patch', 'round.patch', 'files.json', 'candidate/']) {
+    assert.ok(body.includes(required), `neonBody must include ${required}`);
+  }
+  for (const retired of ['view_file', 'grep_search', 'find_by_name', 'list_dir']) {
+    assert.equal(body.includes(retired), false, `neonBody must not advertise retired tool ${retired}`);
+  }
+  assert.ok(body.indexOf('Candidate file list:') < body.indexOf('SPEC_TEXT'));
+  assert.ok(body.endsWith('</json_output_contract>'));
 });

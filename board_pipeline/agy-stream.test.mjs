@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import agyStream from './agy-stream.cjs';
+import agyTools from './agy-tools.cjs';
 import { hostAgyTransport } from './agy-transport.mjs';
+
+const execFileAsync = promisify(execFile);
+const streamModulePath = fileURLToPath(new URL('./agy-stream.cjs', import.meta.url));
 
 const conversation_id = 'synthetic-review';
 const initEvent = cwd => ({ event: 'init', conversation_id,
@@ -366,4 +372,287 @@ test('provider error events classify typed bounded failures without raw upstream
     assert.equal(error.retryAfterMs, retryAfterMs);
     assert.equal(error.message.includes('HTTP'), false);
   }
+});
+
+async function runAgyInChildWithBoundary(t, { boundaryAgent, launcherSource, expectFailure = false }) {
+  const dir = await tempDir(t, 'df-agy-boundary-test-');
+  const cwd = join(dir, 'cwd');
+  const control = join(dir, 'control');
+  const events = join(dir, 'events');
+  const capture = join(dir, 'argv.json');
+  await Promise.all([cwd, control, events].map(p => mkdir(p)));
+  const binary = join(dir, 'fake-agy.cjs');
+  await writeFile(binary, `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.5.25\\n');
+}
+`, { mode: 0o500 });
+  const launcher = join(dir, 'launcher.cjs');
+  await writeFile(launcher, launcherSource, { mode: 0o600 });
+  const preload = join(dir, 'preload.cjs');
+  await writeFile(preload, `
+const cp = require('node:child_process');
+const origSpawn = cp.spawn;
+cp.spawn = (cmd, args, opts) => origSpawn(
+  cmd === '/usr/bin/python3' && args[0] === ${JSON.stringify(launcher)} ? process.execPath : cmd,
+  args,
+  opts,
+);
+`, { mode: 0o600 });
+  const runner = join(dir, 'runner.cjs');
+  const boundary = {
+    control,
+    events,
+    launcher,
+    ...(boundaryAgent !== undefined ? { agent: boundaryAgent } : {}),
+  };
+  await writeFile(runner, `
+const agyStream = require(${JSON.stringify(streamModulePath)});
+(async () => {
+  const result = await agyStream.runAgy({
+    binary: ${JSON.stringify(binary)},
+    cwd: ${JSON.stringify(cwd)},
+    env: { ...process.env, CAPTURE_ARGS: ${JSON.stringify(capture)} },
+    prompt: 'synthetic prompt',
+    timeoutMs: 3000,
+    boundary: ${JSON.stringify(boundary)},
+    sealBootstrap: async () => {},
+    publishSnapshot: async () => {},
+  });
+  process.stdout.write(JSON.stringify(result) + '\\n');
+})().catch(err => {
+  process.stderr.write(String(err?.stack ?? err) + '\\n');
+  process.exit(1);
+});
+`, { mode: 0o600 });
+  const { stdout } = await execFileAsync(process.execPath, ['--require', preload, runner], {
+    env: process.env,
+    timeout: 10_000,
+  });
+  const result = JSON.parse(stdout.trim().split('\n').at(-1));
+  const capturedArgs = await readFile(capture, 'utf8').then(raw => JSON.parse(raw), () => []);
+  if (!expectFailure) assert.equal(result.code, 0, result.stderr);
+  return { result, capturedArgs, dir, cwd, control, events };
+}
+
+test('runAgy passes --agent when boundary.agent is set and omits --agent when boundary is omitted or lacks agent', async t => {
+  const dir = await tempDir(t, 'df-agy-no-agent-');
+  const capture = join(dir, 'argv.json');
+  const cwd = join(dir, 'cwd');
+  await mkdir(cwd);
+  const binary = join(dir, 'fake-agy.cjs');
+  await writeFile(binary, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.5.25\\n');
+} else {
+  fs.writeFileSync(process.env.CAPTURE_ARGS, JSON.stringify(process.argv.slice(2)));
+  const write = event => process.stdout.write(JSON.stringify(event) + '\\n');
+  write({ event: 'init', conversation_id: ${JSON.stringify(conversation_id)},
+    init: { model: ${JSON.stringify(agyStream.NEON_CRITIC.model)}, cwd: process.cwd(), permission_mode: 'request-review', tools: [] } });
+  process.stdin.resume();
+  process.stdin.on('end', () => {
+    write(${JSON.stringify(userEvent)});
+    write(${JSON.stringify(agentEvent(1))});
+    write(${JSON.stringify(resultEvent())});
+  });
+}
+`, { mode: 0o500 });
+  const standalone = await agyStream.runAgy({
+    binary,
+    cwd,
+    prompt: 'synthetic prompt',
+    env: { ...process.env, CAPTURE_ARGS: capture },
+    timeoutMs: 2000,
+    sealBootstrap: async () => {},
+  });
+  assert.equal(standalone.code, 0, standalone.stderr);
+  const standaloneArgs = JSON.parse(await readFile(capture, 'utf8'));
+  assert.equal(standaloneArgs.includes('--agent'), false, 'standalone runAgy without boundary must omit --agent');
+
+  const withAgentLauncher = `
+const fs = require('node:fs');
+const path = require('node:path');
+const spec = JSON.parse(process.argv[2]);
+const agyArgs = process.argv.slice(3);
+fs.writeFileSync(process.env.CAPTURE_ARGS, JSON.stringify(agyArgs));
+const write = event => process.stdout.write(JSON.stringify(event) + '\\n');
+write({ event: 'init', conversation_id: ${JSON.stringify(conversation_id)},
+  init: { model: ${JSON.stringify(agyStream.NEON_CRITIC.model)}, cwd: process.cwd(),
+    permission_mode: 'request-review', tools: ['read_file'], agent: 'snapshot-reviewer' } });
+process.stdin.resume();
+process.stdin.on('end', () => {
+  fs.writeFileSync(path.join(spec.events, 'reads.ndjson'),
+    JSON.stringify({ stepIdx: 1, name: 'read_file', path: 'diff.patch' }) + '\\n');
+  write(${JSON.stringify(userEvent)});
+  write({ event: 'step_update', step_update: { conversation_id: ${JSON.stringify(conversation_id)}, step_index: 1,
+    state: 'DONE', step_type: 'tool', tool_name: 'read_file',
+    tool_info: { name: 'read_file', parameters: { Path: 'diff.patch' } } } });
+  write(${JSON.stringify(agentEvent(2))});
+  write(${JSON.stringify(resultEvent())});
+});
+`;
+  const withAgent = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    launcherSource: withAgentLauncher,
+  });
+  const agentFlagIndex = withAgent.capturedArgs.indexOf('--agent');
+  assert.notEqual(agentFlagIndex, -1, 'runAgy with boundary.agent must pass --agent');
+  assert.equal(withAgent.capturedArgs[agentFlagIndex + 1], 'snapshot-reviewer');
+
+  const withoutAgentLauncher = withAgentLauncher.replace(", agent: 'snapshot-reviewer'", '');
+  const withoutAgent = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: undefined,
+    launcherSource: withoutAgentLauncher,
+  });
+  assert.equal(withoutAgent.capturedArgs.includes('--agent'), false, 'boundary without agent must omit --agent');
+
+  const mismatchLauncher = withAgentLauncher.replace("agent: 'snapshot-reviewer'", "agent: 'default'");
+  const mismatch = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    launcherSource: mismatchLauncher,
+    expectFailure: true,
+  });
+  assert.equal(mismatch.result.code, 1);
+  assert.equal(mismatch.result.reason, 'agy_init_unattested');
+});
+
+test('monitorAgy and parseAgyStream enforce init.agent attestation when agent is explicitly supplied', () => {
+  assert.equal(typeof agyStream.monitorAgy, 'function', 'monitorAgy must be exported');
+  const cwd = process.cwd();
+  const buildStream = initAgent => {
+    const events = streamEvents(cwd);
+    if (initAgent !== undefined) events[0].init.agent = initAgent;
+    return streamText(events);
+  };
+
+  assert.doesNotThrow(() => agyStream.parseAgyStream(buildStream('snapshot-reviewer'), cwd, { agent: 'snapshot-reviewer' }));
+  assert.doesNotThrow(() => agyStream.parseAgyStream(buildStream(undefined), cwd));
+  assert.doesNotThrow(() => agyStream.parseAgyStream(buildStream('snapshot-reviewer'), cwd));
+
+  for (const badInitAgent of [undefined, 'default', 'other-agent', '', null]) {
+    const err = streamRejection(buildStream(badInitAgent), cwd, { agent: 'snapshot-reviewer' });
+    assert.equal(err.reason, 'agy_init_unattested');
+    assert.deepEqual(Object.keys(err.diagnostic).sort(),
+      ['eventType', 'lineBytes', 'reason', 'stage', 'stepState', 'stepType', 'unexpectedKeys']);
+  }
+
+  for (const badExpected of ['', '   ', null]) {
+    const err = streamRejection(buildStream('snapshot-reviewer'), cwd, { agent: badExpected });
+    assert.equal(err.reason, 'agy_init_unattested');
+  }
+
+  const monitor = agyStream.monitorAgy(cwd, { agent: 'snapshot-reviewer' });
+  const badInit = initEvent(cwd);
+  badInit.init.agent = 'wrong-agent';
+  assert.throws(() => monitor.push(JSON.stringify(badInit)), { reason: 'agy_init_unattested' });
+});
+
+test('runAgy preserves bounded schema-only forbidden diagnostics and fails closed on untrusted or malformed files', async t => {
+  const launcherFor = bodyCode => `
+const fs = require('node:fs');
+const path = require('node:path');
+const spec = JSON.parse(process.argv[2]);
+const forbiddenPath = path.join(spec.events, 'forbidden');
+${bodyCode}
+process.exit(1);
+`;
+
+  const known = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    expectFailure: true,
+    launcherSource: launcherFor(
+      `fs.writeFileSync(forbiddenPath, 'review_tool_use_forbidden ' + JSON.stringify({ tool: 'run_command', keys: ['toolSummary', 'CommandLine', 'WaitMsBeforeAsync', 'CommandLine'] }) + '\\n');`,
+    ),
+  });
+  assert.equal(known.result.code, 1);
+  assert.equal(known.result.stderr, 'review_tool_use_forbidden');
+  assert.equal(known.result.reason, 'review_tool_use_forbidden');
+  assert.deepEqual(known.result.forbidden, {
+    tool: 'run_command',
+    keys: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
+  });
+
+  const secret = 'PRIVATE_SECRET_KEY_VALUE';
+  const unrecognized = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    expectFailure: true,
+    launcherSource: launcherFor(
+      `fs.writeFileSync(forbiddenPath, 'review_tool_use_forbidden ' + JSON.stringify({ tool: ${JSON.stringify(`evil_${secret}`)}, keys: [${JSON.stringify(secret)}, 'CommandLine', 'ANOTHER_SECRET'] }) + '\\n');`,
+    ),
+  });
+  assert.equal(unrecognized.result.code, 1);
+  assert.equal(unrecognized.result.stderr, 'review_tool_use_forbidden');
+  assert.equal(unrecognized.result.reason, 'review_tool_use_forbidden');
+  assert.deepEqual(unrecognized.result.forbidden, {
+    tool: 'unknown',
+    keys: ['CommandLine', 'unknown'],
+  });
+  assert.equal(JSON.stringify(unrecognized.result).includes(secret), false);
+
+  const absentTool = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    expectFailure: true,
+    launcherSource: launcherFor(
+      `fs.writeFileSync(forbiddenPath, 'review_tool_use_forbidden ' + JSON.stringify({ tool: null, keys: [] }) + '\\n');`,
+    ),
+  });
+  assert.equal(absentTool.result.reason, 'review_tool_use_forbidden');
+  assert.deepEqual(absentTool.result.forbidden, { tool: null, keys: [] });
+
+  const manyKnownKeys = agyTools.KNOWN_TOOL_KEYS instanceof Set ? [...agyTools.KNOWN_TOOL_KEYS].slice(0, 40) : [];
+  assert.ok(manyKnownKeys.length > 32, 'KNOWN_TOOL_KEYS must have > 32 entries to test the 32-key bound');
+  const capped = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    expectFailure: true,
+    launcherSource: launcherFor(
+      `fs.writeFileSync(forbiddenPath, 'review_tool_use_forbidden ' + JSON.stringify({ tool: 'run_command', keys: ${JSON.stringify([...manyKnownKeys].reverse())} }) + '\\n');`,
+    ),
+  });
+  assert.equal(capped.result.reason, 'review_tool_use_forbidden');
+  assert.equal(capped.result.forbidden.keys.length, 32);
+  assert.deepEqual(capped.result.forbidden.keys, [...manyKnownKeys].sort().slice(0, 32));
+
+  const oversized = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    expectFailure: true,
+    launcherSource: launcherFor(
+      `fs.writeFileSync(forbiddenPath, 'review_tool_use_forbidden ' + JSON.stringify({ tool: 'run_command', keys: ['CommandLine'], pad: 'x'.repeat(5000) }) + '\\n');`,
+    ),
+  });
+  assert.equal(oversized.result.code, 1);
+  assert.equal(oversized.result.stderr, 'review_tool_use_forbidden');
+  assert.equal(oversized.result.reason, 'review_tool_use_forbidden');
+  assert.equal(oversized.result.forbidden, undefined);
+
+  for (const malformedContent of [
+    'review_tool_use_forbidden {not-json}\n',
+    'wrong_prefix {"tool":"run_command","keys":["CommandLine"]}\n',
+    'review_tool_use_forbidden ["not-an-object"]\n',
+    'review_tool_use_forbidden {"tool":"run_command","keys":"not-an-array"}\n',
+    'review_tool_use_forbidden {"tool":"run_command","keys":[]}\nextra-line\n',
+  ]) {
+    const malformed = await runAgyInChildWithBoundary(t, {
+      boundaryAgent: 'snapshot-reviewer',
+      expectFailure: true,
+      launcherSource: launcherFor(`fs.writeFileSync(forbiddenPath, ${JSON.stringify(malformedContent)});`),
+    });
+    assert.equal(malformed.result.code, 1);
+    assert.equal(malformed.result.stderr, 'review_tool_use_forbidden');
+    assert.equal(malformed.result.reason, 'review_tool_use_forbidden');
+    assert.equal(malformed.result.forbidden, undefined);
+  }
+
+  const symlinked = await runAgyInChildWithBoundary(t, {
+    boundaryAgent: 'snapshot-reviewer',
+    expectFailure: true,
+    launcherSource: launcherFor(`
+      const target = path.join(spec.events, 'secret-target');
+      fs.writeFileSync(target, 'review_tool_use_forbidden {"tool":"run_command","keys":["CommandLine"]}\\n');
+      fs.symlinkSync(target, forbiddenPath);
+    `),
+  });
+  assert.equal(symlinked.result.code, 1);
+  assert.equal(symlinked.result.reason, 'review_tool_use_forbidden');
+  assert.equal(symlinked.result.forbidden, undefined);
 });
