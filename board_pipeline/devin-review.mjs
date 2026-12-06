@@ -501,6 +501,24 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', chunk => { resetIdle(); stdout = (stdout + chunk).slice(-8192); });
   child.stderr.on('data', chunk => { resetIdle(); stderr = (stderr + chunk).slice(-8192); });
+  const exportIdx = Array.isArray(argv) ? argv.indexOf('--export') : -1;
+  const exportPath = exportIdx >= 0 && typeof argv[exportIdx + 1] === 'string' ? argv[exportIdx + 1] : null;
+  let lastExportSig = null;
+  let exportWatcher = null;
+  if (exportPath) {
+    const pollMs = Math.min(5_000, Math.max(25, Math.floor(timeouts.idleTimeoutMs / 4)));
+    exportWatcher = setInterval(() => {
+      if (timeoutReason) return;
+      lstat(exportPath).then(st => {
+        const sig = `${st.size}:${st.mtimeMs}`;
+        if (sig !== lastExportSig) {
+          lastExportSig = sig;
+          resetIdle();
+        }
+      }).catch(() => {});
+    }, pollMs);
+    exportWatcher.unref?.();
+  }
   try {
     const [code] = await settled;
     if (timeoutReason || code !== 0) {
@@ -509,6 +527,7 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
     }
     return { code: 0, stdout, stderr, cwd };
   } finally {
+    if (exportWatcher) clearInterval(exportWatcher);
     clearTimeout(idleTimer);
     clearTimeout(wallTimer);
     kill();

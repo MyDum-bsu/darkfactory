@@ -146,7 +146,16 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       };
       const receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(binding, { ...profile, review: seat }));
       checkReceipt(receipt, binding, seat);
-      const gated = await applySeverityGating(receipt);
+      const rawGated = await applySeverityGating(receipt);
+      const boundFindings = rawGated.findings.map(f => {
+        if (!['P0', 'P1'].includes(normalizeSeverity(f.severity))) return f;
+        if (f.red_sha === undefined && f.green_sha === undefined && hasValidFinding([f]) &&
+            binding.candidate_sha && binding.base_sha && binding.candidate_sha !== binding.base_sha) {
+          return { ...f, red_sha: binding.candidate_sha, green_sha: binding.base_sha };
+        }
+        return f;
+      });
+      const gated = { ...rawGated, findings: boundFindings };
       if (gated.findings.some(f => ['P0', 'P1'].includes(normalizeSeverity(f.severity)) &&
           (f.red_sha !== binding.candidate_sha || f.green_sha !== binding.base_sha || f.red_sha === f.green_sha || !hasValidFinding([f])))) {
         deny('review_finding_sha_evidence_missing');

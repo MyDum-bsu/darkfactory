@@ -281,6 +281,7 @@ export const SEVERITY_RUBRIC = [
   'secret or gate-bypass for a finding with that consequence; any such impact forces harm=10 and P0.',
   'Set hard_taste=true for an evidenced in-scope Hard Taste violation (at least P1). Otherwise',
   'freq * harm < 5 routes a finding to the sidecar unless it is P0 or violates DoD.',
+  'For every blocking P0/P1 finding, include "red_sha" (candidate SHA) and "green_sha" (base SHA) copied verbatim from the prompt.',
 ].join('\n');
 
 // Shared by the Pi and Neon review paths before model-specific formatting.

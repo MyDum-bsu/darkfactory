@@ -370,3 +370,27 @@ test('review panel admits Devin Pro primaries, expands with DEVIN_OPUS_CRITIC, a
     /review_panel_receipt_invalid|review_panel_incomplete/,
   );
 });
+
+test('panel binds attested snapshot SHAs onto valid P1 findings that omit red_sha/green_sha, and still rejects mismatched SHAs', async () => {
+  const omitted = { severity: 'P1', file: 'merge-queue.mjs', line: 352, expected: 'owner@example.com', actual: 'stale@example.com' };
+  const okRun = isolatedReviewPanelRunner({
+    makePi: () => async (_, { review }) => vote(review, 'REWORK', [omitted]),
+    makeAgy: () => async (_, { review }) => vote(review, 'REWORK', [omitted]),
+    makeDevin: () => async (_, { review }) => vote(review, 'REWORK', [omitted]),
+    makeArbiter: () => assert.fail('arbiter must not run on unanimous REWORK'),
+  });
+  const res = await okRun(binding, { ...panel, review: roles.critic });
+  assert.equal(res.status, 'REWORK');
+  assert.equal(res.findings.length, 1);
+  assert.equal(res.findings[0].red_sha, binding.candidate_sha);
+  assert.equal(res.findings[0].green_sha, binding.base_sha);
+
+  const spoofed = { ...omitted, red_sha: '9'.repeat(40), green_sha: binding.base_sha };
+  const badRun = isolatedReviewPanelRunner({
+    makePi: () => async (_, { review }) => vote(review, 'REWORK', [spoofed]),
+    makeAgy: () => async (_, { review }) => vote(review, 'PASS', []),
+    makeDevin: () => async (_, { review }) => vote(review, 'PASS', []),
+    makeArbiter: () => assert.fail(),
+  });
+  await assert.rejects(badRun(binding, { ...panel, review: roles.critic }), /review_finding_sha_evidence_missing/);
+});
