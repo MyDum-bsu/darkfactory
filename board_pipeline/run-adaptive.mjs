@@ -5,11 +5,12 @@ import { parseTelemetryLines, readTelemetryLines } from './telemetry.mjs';
 import { evaluateAdaptiveGate } from './adaptive-gates.mjs';
 import { aggregateScorecard } from './model-scorecard.mjs';
 import { appendLessons, DEFAULT_MIN_REWORK_ROUNDS, distillReworkLessons,
-  loadLessons, validateDistilledLessons } from './rework-distiller.mjs';
+  loadLessons, savePendingLessons, validateDistilledLessons } from './rework-distiller.mjs';
 import * as workerSelector from './worker-selector.mjs';
 import { assertTriadStageCompatible } from './playbook-router.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
-import { pinAttemptTriad } from './review-setup.mjs';
+import { operatorReviewSetup, pinAttemptTriad } from './review-setup.mjs';
+import { APPROVED_DEVIN_CRITICS } from './review-policy.mjs';
 import { fusionModelMeta } from './review-runner.mjs';
 
 // V2-9b Adaptive 2-Tier Verification Gates: чистый планировщик разбиения
@@ -302,22 +303,35 @@ export async function recordPostReviewMemory({
   }
 }
 
-export function createAttemptLearning({ ab, root, tree, state, route, lessonsPath: override }) {
+export function createAttemptLearning({ ab, root, tree, state, route, lessonsPath: override,
+  pendingLessonsPath: pendingOverride }) {
   const configuredPath = override ?? (process.env.DF_LESSONS_PATH || null);
   if (configuredPath !== null) {
     if (!isAbsolute(configuredPath)) throw new Error('lessons_store_path_not_absolute');
     if (typeof tree !== 'string' || !isAbsolute(tree)) throw new Error('lessons_store_worktree_required');
   }
+  if (pendingOverride !== undefined && pendingOverride !== null) {
+    if (!isAbsolute(pendingOverride)) throw new Error('lessons_store_path_not_absolute');
+    if (typeof tree !== 'string' || !isAbsolute(tree)) throw new Error('lessons_store_worktree_required');
+  }
   const lessonsPath = configuredPath ?? join(root, 'lessons.jsonl');
+  // V16-01: pending-стóр настраивается тем же параметром рядом с основным
+  // хранилищем (default — прежний lessons-pending.jsonl в root), чтобы
+  // repo-scoped hc-разбиение покрывало оба файла одинаковыми границами.
+  const pendingPath = pendingOverride ?? join(root, 'lessons-pending.jsonl');
   // run-isolated supplies the canonical worktree. Pin the store's parent so
   // the distiller checks it for symlinks even before the first file exists.
   const storeBounds = { allowedDir: configuredPath === null ? root : dirname(lessonsPath),
     outside: [tree] };
+  const pendingBounds = { allowedDir: dirname(pendingPath), outside: [tree] };
   const currentLessons = async () => {
     if (ab) return [];
     const existing = await loadLessons(lessonsPath, storeBounds);
     if (!existing.length) return [];
-    const { accepted } = validateDistilledLessons(existing);
+    // Инъектируются канонические правила каталога и явно одобренные
+    // владельцем уроки; неодобренные pending, ослабляющие и подделанные
+    // записи отсекаются гейтом, а не доходят до промпта.
+    const { accepted } = validateDistilledLessons(existing, { allowApproved: true });
     return accepted;
   };
   // Скоркард для динамического роутинга: журнал телеметрии того же root.
@@ -343,9 +357,16 @@ export function createAttemptLearning({ ab, root, tree, state, route, lessonsPat
         { cardId: String(record.taskId ?? route.taskId ?? 'unknown') });
       if (!candidates.length) return;
       const existing = await loadLessons(lessonsPath, storeBounds);
-      const { accepted, pending, rejected } = validateDistilledLessons(candidates, { existing });
-      if (accepted.length) {
-        await appendLessons(lessonsPath, accepted, storeBounds);
+      // V16-01: повтор уже хранящегося канонического урока — аккумуляция
+      // occurrences/evidence_cards через merge, а не мёртвый lesson_duplicate.
+      const { accepted, pending, rejected, accumulated } =
+        validateDistilledLessons(candidates, { existing, allowAccumulate: true });
+      const merge = [...accepted, ...accumulated];
+      if (merge.length) {
+        await appendLessons(lessonsPath, merge, storeBounds);
+      }
+      if (pending.length) {
+        await savePendingLessons(pendingPath, pending, pendingBounds);
       }
       if (pending.length || rejected.length) {
         console.log(JSON.stringify({ kind: 'lessons_gate',
@@ -373,12 +394,15 @@ const approved = [
   { provider: 'pi', model: 'openai/gpt-6.2-astra' },
   { provider: 'pi', model: 'openai/gpt-6.2-sol' },
 ];
+const approvedDevinModels = new Set(APPROVED_DEVIN_CRITICS.map(pin => pin.model));
 const approvedZcodeModels = new Set(['glm-5.3-flash', 'glm-5.3']);
 for (const account of ['account:zai-start-plan', 'account:zai-individual-coding-plan']) {
   for (const model of ['glm-5.3-flash', 'glm-5.3']) approvedZcodeModels.add(`${account}/${model}`);
 }
 export const isApprovedWorker = bb =>
   approved.some(e => e.provider === bb?.provider && e.model === bb?.model) ||
+  (['acp-devin', 'devin'].includes(bb?.provider) && typeof bb.model === 'string' &&
+    approvedDevinModels.has(bb.model)) ||
   (['acp-zcode-start', 'zcode'].includes(bb?.provider) && typeof bb.model === 'string' &&
     approvedZcodeModels.has(bb.model.toLowerCase())) ||
   (bb?.provider === 'acp-devin' && typeof bb.model === 'string' &&
@@ -398,6 +422,41 @@ export function baseWorkerFromPolicy(policy) {
   return workerSelector.PRIMARY_WORKER;
 }
 
+// A configured chain replaces (never extends) the historical implicit reserves.
+// Resolve all roles before the first writer, using the same operator admission
+// and skill bindings as the primary. An invalid reserve rejects the policy.
+async function policyFallbackTriads(p, pinned, reviewSetup) {
+  if (!Array.isArray(p.workerFallbacks) || p.policyDigest !== undefined) throw new Error('worker_fallback_policy_invalid');
+  const primary = pinned.plan[0];
+  if (!isApprovedWorker(primary)) throw new Error('worker_not_approved');
+  const triads = [{ worker: primary, critic: pinned.critic, arbiter: pinned.arbiter }];
+  const { allowlist } = workerSelector.normalizeRoutingPolicy(p);
+  for (const entry of p.workerFallbacks) {
+    if (!isApprovedWorker(entry) || Object.keys(entry).some(k => !['provider', 'model', 'reasoningLevel', 'critic'].includes(k)) ||
+        (entry.reasoningLevel !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(entry.reasoningLevel))) throw new Error('worker_fallback_invalid');
+    const { critic: override, ...worker } = entry;
+    if (triads.some(t => t.worker.provider === worker.provider && t.worker.model === worker.model)) throw new Error('worker_fallback_duplicate');
+    let critic = pinned.critic;
+    if (override !== undefined) {
+      if (!override || typeof override.provider !== 'string' || typeof override.model !== 'string' ||
+          Object.keys(override).some(k => !['provider', 'model', 'reasoningLevel'].includes(k))) throw new Error('worker_fallback_critic_invalid');
+      const key = p.route.checkProfile;
+      const setup = await operatorReviewSetup({ ...p, bb: worker, arbiter: pinned.arbiter,
+        profiles: { ...p.profiles, [key]: { ...p.profiles?.[key], review: { ...override,
+          ...(reviewSetup.skills?.length ? { skills: reviewSetup.skills } : {}) } } } });
+      const approved = pinAttemptTriad({ routed: { selected: setup }, reviewSetup: setup });
+      if (approved.outcome === 'rejected' || JSON.stringify(setup.skills) !== JSON.stringify(reviewSetup.skills)) throw new Error('worker_fallback_critic_not_approved');
+      critic = approved.critic;
+    }
+    for (const [role, spec] of Object.entries({ worker, critic })) {
+      if (allowlist[role].length && !allowlist[role].some(s => s.provider === spec.provider && s.model === spec.model)) throw new Error('worker_fallback_not_in_allowlist');
+    }
+    workerSelector.assertTriadIndependent({ executor: worker, critic, arbiter: pinned.arbiter });
+    triads.push({ worker, critic, arbiter: pinned.arbiter });
+  }
+  return triads;
+}
+
 export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route }) {
   // VS-4.2 (#1263): триада резолвится один раз — при запуске попытки —
   // контроллером через pinTriad и закрепляется в записи (spawn, L2,
@@ -414,6 +473,13 @@ export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, forema
       log: note => console.log(JSON.stringify(note)),
     });
     const pinned = pinAttemptTriad({ routed, reviewSetup });
+    if (pinned.outcome !== 'rejected' && p.workerFallbacks !== undefined) {
+      if (ab) return { outcome: 'rejected', reason: 'worker_fallback_ab_conflict' };
+      try {
+        pinned.triads = await policyFallbackTriads(p, pinned, reviewSetup);
+        pinned.plan = pinned.triads.map(t => t.worker);
+      } catch (error) { return { outcome: 'rejected', reason: error.reason ?? 'worker_fallback_policy_invalid' }; }
+    }
     // Закреплённая триада сверяется с аттестованным RO-транспортом
     // стадий выбранного плейбука ДО запуска писателя: несовместимый слот
     // (например, Devin в executor-стадии или Neon high под Landlock)
@@ -435,7 +501,7 @@ export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, forema
       for (const worker of workers) {
         try {
           assertTriadStageCompatible({ registry, playbook,
-            triad: { worker, critic: pinned.critic, arbiter: pinned.arbiter } });
+            triad: pinned.triads?.find(t => t.worker === worker) ?? { worker, critic: pinned.critic, arbiter: pinned.arbiter } });
         } catch (cause) {
           return { outcome: 'rejected', reason: cause instanceof Error
             ? cause.message : 'foreman_triad_transport_incompatible' };

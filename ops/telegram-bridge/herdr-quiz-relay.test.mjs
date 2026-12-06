@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -1126,4 +1126,19 @@ test('poll hydrates compact hc ls blocked summaries via hc get and uses labels.w
   assert.equal(sent.length, 1);
   assert.match(sent[0].payload.text, /\[MOML Course \/ Lead\]/);
   assert.ok(hcCalls.some(call => call.argv[0] === 'get' && call.argv[1] === 't12'));
+});
+
+test('remote relay SSH uses bounded keepalive probes', async t => {
+  const dir = await tempdir(t);
+  await writeFile(join(dir, 'ssh'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nprintf \'{"terminals":[]}\\n\'\n', { mode: 0o700 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    const { store } = await storeFixture(t);
+    const remoteHost = hostname() === 'cloud-worker' ? 'cloud-hub' : 'cloud-worker';
+    await createHerdrQuizRelay({ store, api: relayFixture(t).api, hosts: [remoteHost], ownerId: owner }).pollOnce();
+    const args = (await readFile(join(dir, 'ssh.args'), 'utf8')).split('\n');
+    assert.deepEqual(args.filter((_, i) => args[i - 1] === '-o').filter(s => s.startsWith('ServerAlive')).sort(),
+      ['ServerAliveCountMax=3', 'ServerAliveInterval=10']);
+  } finally { process.env.PATH = path; }
 });

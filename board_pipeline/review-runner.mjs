@@ -11,11 +11,13 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, writeFi
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { unpackExact } from './runtime.mjs';
 import { withModelProxy } from './model-proxy.mjs';
-import { applySeverityGating, APPROVED_AGY_CRITICS, buildReviewInstruction, isLegacyPiReview,
-  isSubscriptionPiReview } from './review-policy.mjs';
+import { applySeverityGating, APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS, buildReviewInstruction,
+  DEVIN_EGRESS, devinModelFamily, isDevinArbiter, isLegacyPiReview, isSubscriptionPiReview,
+  ARBITER_SCORE_RUBRIC, validateArbiterScore } from './review-policy.mjs';
 import { sumUsages } from './telemetry.mjs';
 import { createStreamLoopGuard } from './loop-detector.mjs';
 
@@ -426,6 +428,14 @@ function executorMeta(spec) {
     const harness = provider === undefined ? spec.harness : provider;
     return harness === 'acp-devin' || harness === 'devin' ? fusion : null;
   }
+  if (typeof provider === 'string' && (provider.toLowerCase() === 'devin' || provider.toLowerCase() === 'acp-devin')) {
+    if (typeof model !== 'string' || !model) return null;
+    const lowered = model.toLowerCase();
+    const devinFamily = devinModelFamily(lowered);
+    if (devinFamily) return { leadFamily: devinFamily };
+    const mf = MODEL_FAMILY.get(lowered);
+    return mf === 'cognition' ? { leadFamily: 'cognition' } : null;
+  }
   const pf = typeof provider === 'string' && provider !== ''
     ? PROVIDER_FAMILY.get(provider.toLowerCase()) : undefined;
   const mf = typeof model === 'string' && model !== ''
@@ -696,7 +706,7 @@ function canonicalVerdict(parsed) {
 // назначение textconv/драйверов diff на пути кандидата не действуют.
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-const GIT_HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+const GIT_HARDENING = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
   '-c', 'diff.external='];
 
 // Diff кандидата генерируется по недоверенному worktree воркера: его
@@ -1170,6 +1180,55 @@ export function l2FreshLeaseCheck({ port, taskId, epoch }) {
   };
 }
 
+
+export const L2_PROVIDER_TRANSIENT_BACKOFF_MS = Object.freeze([60_000, 300_000, 900_000]);
+export const L2_PROVIDER_TRANSIENT_MAX_ATTEMPTS = 3;
+export const L2_VERDICT_INVALID_MAX_ATTEMPTS = 2;
+
+export function l2RetryAbortError() {
+  const error = new Error('l2_retry_aborted');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
+// AbortSignal-aware bounded sleep. The default implementation is the Node
+// timers primitive; tests may inject a sleeper, but the abort contract is
+// still enforced both before and after it resolves.
+export async function abortableSleep(ms, { signal, sleep } = {}) {
+  if (!Number.isSafeInteger(ms) || ms < 0) throw new ReviewDenied('l2_retry_backoff_invalid');
+  if (signal?.aborted) throw l2RetryAbortError();
+  if (sleep === undefined) await timersSleep(ms, undefined, { signal });
+  else {
+    if (signal) await Promise.race([
+      Promise.resolve().then(() => sleep(ms, signal)),
+      new Promise((unused, reject) => {
+        const abort = () => reject(l2RetryAbortError());
+        signal.addEventListener('abort', abort, { once: true });
+      }),
+    ]);
+    else await sleep(ms, signal);
+  }
+  if (signal?.aborted) throw l2RetryAbortError();
+}
+
+function l2RetryPolicy(error) {
+  if (error?.reason === 'provider_auth_or_billing' || error?.reason === 'provider_quota_exhausted') return null;
+  if (error?.reason === 'provider_transient') {
+    return { maxAttempts: L2_PROVIDER_TRANSIENT_MAX_ATTEMPTS,
+      delay: retryNumber => L2_PROVIDER_TRANSIENT_BACKOFF_MS[Math.min(retryNumber - 1, L2_PROVIDER_TRANSIENT_BACKOFF_MS.length - 1)] };
+  }
+  if (error?.reason === 'review_verdict_invalid') {
+    return { maxAttempts: L2_VERDICT_INVALID_MAX_ATTEMPTS,
+      delay: retryNumber => L2_PROVIDER_TRANSIENT_BACKOFF_MS[Math.min(retryNumber - 1, L2_PROVIDER_TRANSIENT_BACKOFF_MS.length - 1)] };
+  }
+  if (error instanceof ReviewRunnerTimeout) {
+    // Preserve the established runner-timeout contract: exactly one immediate retry.
+    return { maxAttempts: 2, delay: () => 0 };
+  }
+  return null;
+}
+
 // Один повторный вызов L2-критика внутри review-порта — только по
 // ReviewRunnerTimeout, без сна и скрытых циклов. Повтор идёт с теми же
 // binding/profile: тот же критик, модель/effort и subject_digest
@@ -1178,25 +1237,42 @@ export function l2FreshLeaseCheck({ port, taskId, epoch }) {
 // любой неуспех гейта отменяет повтор, ошибка уходит в обычный hold.
 // Второй сбой пробрасывается наружу без третьей попытки.
 export async function l2ReviewWithTransientRetry({ review, retry = review, binding, profile,
-  beforeRetry, verifySubject = assertRetrySubjectUnchanged, log }) {
-  try {
-    return await review(binding, profile);
-  } catch (error) {
-    if (!(error instanceof ReviewRunnerTimeout)) throw error;
-    // Сначала неизменность субъекта (fs/git), затем живые контроллерские
-    // гейты непосредственно перед dispatch: дрейф во время subject-check
-    // не должен пропустить второй вызов под устаревшей авторизацией.
-    await verifySubject(binding);
-    await beforeRetry?.();
-    // Дрейф за время живых гейтов: субъект сверяется повторно непосредственно
-    // перед dispatch — смена HEAD/чистоты во время ожидания lease/daemon
-    // проверок не должна пропустить экспорт другого коммита второму читателю.
-    await verifySubject(binding);
-    log?.({ kind: 'l2_review_retry', task: binding?.task_id ?? null,
-      sha: binding?.candidate_sha ?? null, reason: error.reason });
-    // Второй вызов может идти отдельным экземпляром того же раннера с
-    // retry-only пре-эффектом — первый запуск retry-гейтов не несёт.
-    return await retry(binding, profile);
+  beforeRetry, verifySubject = assertRetrySubjectUnchanged, log, signal, sleep, emitRecovery }) {
+  const recovery = (attempt, maxAttempts, reasonCode, outcome) => emitRecovery?.({
+    phase: 'l2_review', attempt, maxAttempts, reason_code: reasonCode, outcome });
+  let providerFailure = null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await (attempt === 1 ? review : retry)(binding, profile);
+      if (providerFailure) {
+        recovery(attempt, providerFailure.maxAttempts, providerFailure.reasonCode, 'succeeded');
+      }
+      return result;
+    } catch (error) {
+      const policy = l2RetryPolicy(error);
+      if (!policy || attempt >= policy.maxAttempts) {
+        if (providerFailure) recovery(attempt, providerFailure.maxAttempts, providerFailure.reasonCode, 'exhausted');
+        throw error;
+      }
+      if (policy.maxAttempts === L2_PROVIDER_TRANSIENT_MAX_ATTEMPTS || error.reason === 'review_verdict_invalid') {
+        providerFailure = { maxAttempts: policy.maxAttempts, reasonCode: error.reason };
+      }
+      // First prove the unchanged subject, then run the live controller gates;
+      // prove the subject again after those gates and after the backoff so drift
+      // in either wait cannot dispatch a different commit to the reader.
+      await verifySubject(binding);
+      await beforeRetry?.();
+      await verifySubject(binding);
+      const backoffMs = policy.delay(attempt);
+      recovery(attempt + 1, policy.maxAttempts, error.reason, 'retry_scheduled');
+      log?.({ kind: 'l2_review_retry', task: binding?.task_id ?? null,
+        sha: binding?.candidate_sha ?? null, reason: error.reason,
+        ...(error instanceof ReviewRunnerTimeout ? {} : { attempt, maxAttempts: policy.maxAttempts, backoffMs }) });
+      if (backoffMs > 0) {
+        await abortableSleep(backoffMs, { signal, sleep });
+        await verifySubject(binding);
+      }
+    }
   }
 }
 
@@ -1535,6 +1611,8 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
 // Ключ — реальный pi-провайдер из auth.json (pi --list-models): 'opencode-go'
 // обслуживает DeepSeek через свой штатный endpoint, провайдер не
 // переименовывается — иначе телеметрия и auth.json теряют сопоставление.
+const APPROVED_DEVIN_PIN_BY_MODEL = new Map(APPROVED_DEVIN_CRITICS.map(pin => [pin.model, pin]));
+
 const PROVIDER_EGRESS = new Map([
   ['openai', ['api.openai.com:443', 'chatgpt.com:443']],
   ['google', ['generativelanguage.googleapis.com:443']],
@@ -1544,6 +1622,7 @@ const PROVIDER_EGRESS = new Map([
   ['opencode-go', ['opencode.ai:443']],
   ['zcode', ['api.z.ai:443']],
   ['agy', ['daily-cloudcode-pa.googleapis.com:443']],
+  ['devin', DEVIN_EGRESS],
 ]);
 
 // Спек критика/арбитра в форме, реально исполняемой L2-раннером, либо
@@ -1558,11 +1637,16 @@ const PROVIDER_EGRESS = new Map([
 export function runnerReviewSpec(spec) {
   if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null;
   let { provider, model } = spec;
+  if (provider === 'acp-devin' || provider === 'devin') {
+    if (typeof model !== 'string' || !APPROVED_DEVIN_PIN_BY_MODEL.has(model)) return null;
+    return { ...spec, provider: 'devin', model };
+  }
   if (provider === 'acp-antigravity-acp') {
     provider = 'google';
   } else if (provider === 'pi' && typeof model === 'string' && model.includes('/')) {
     const i = model.indexOf('/');
     const inner = model.slice(0, i).toLowerCase();
+    if (inner === 'devin' || inner === 'acp-devin') return null;
     // Вложение с собственным egress — как есть (auth.json ключ и
     // телеметрия совпадают с исходным pi-провайдером); без egress —
     // семейство вложения, если у семейства есть endpoint.
@@ -1592,6 +1676,13 @@ export function l2RunnableSpec(spec) {
 export function l2CriticSpec(spec, { defaultReasoningLevel = 'medium' } = {}) {
   const critic = runnerReviewSpec(spec);
   if (critic === null) return null;
+  if (critic.provider === 'devin') {
+    const pin = APPROVED_DEVIN_PIN_BY_MODEL.get(critic.model);
+    if (pin && critic.reasoningLevel === undefined) {
+      return { ...critic, reasoningLevel: pin.reasoningLevel };
+    }
+    return critic;
+  }
   if (executorFamily(critic) === 'google' || critic.provider === 'agy') {
     return { reasoningLevel: defaultReasoningLevel, ...critic };
   }
@@ -1629,8 +1720,8 @@ function parseArbiterDecision(text) {
 export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
   prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
   maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
-  sandbox = piSandbox, beforeEffect, signal }) {
-  if (!isAbsolute(piRoot ?? '') ||
+  sandbox = piSandbox, devinTransport, beforeEffect, signal, acceptorScore = true }) {
+  if (acceptorScore !== true || !isAbsolute(piRoot ?? '') ||
       (timeoutMs !== undefined && !validPiDuration(timeoutMs)) ||
       !validPiDuration(idleTimeoutMs) || !validPiDuration(maxWallMs)) {
     throw new ReviewDenied('arbiter_runner_misconfigured');
@@ -1639,6 +1730,15 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
     // Та же нормализация, что и у критика: pi-арбитр исполняется только
     // на провайдере с egress-allowlist.
     const arbiter = runnerReviewSpec(req?.arbiter);
+    if (arbiter?.provider === 'devin') {
+      if (!isDevinArbiter(req?.arbiter)) throw new ReviewDenied('arbiter_profile_not_approved');
+      const { isolatedDevinArbiterRunner } = await import('./devin-review.mjs');
+      return isolatedDevinArbiterRunner({
+        journal, prompt, timeoutMs, idleTimeoutMs, maxWallMs,
+        ...(devinTransport !== undefined ? { transport: devinTransport } : {}),
+        beforeEffect, signal, acceptorScore,
+      })({ ...req, arbiter });
+    }
     const effort = arbiter?.reasoningLevel ?? 'high';
     if (arbiter === null || !nonEmpty(arbiter.model)) {
       throw new ReviewDenied('arbiter_profile_not_approved');
@@ -1695,6 +1795,7 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
         '"question":"..."}. For an over-scoped card, including repeated REWORK on mixed concerns,',
         'route to Project Teamlead instead: {"verdict":"SPLIT","subject_digest":"...",',
         '"reason":"why separate these concerns","subtasks":["first bounded outcome","second bounded outcome"]}.',
+        ARBITER_SCORE_RUBRIC,
         'You may never waive deterministic gates, DoD, or accept harm 10 findings.',
         '',
         `Trigger: ${JSON.stringify(req.trigger ?? null)}`,
@@ -1746,7 +1847,7 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
         throw new ReviewDenied('arbiter_subject_mismatch');
       }
       // VS-3: решение арбитра с суммарным usage его ходов (null при отсутствии).
-      return { ...(splitVerdict(decision) ?? decision), usage: parsed.usage ?? null };
+      return { ...(splitVerdict(decision) ?? validateArbiterScore(decision)), usage: parsed.usage ?? null };
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

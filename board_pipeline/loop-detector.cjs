@@ -167,4 +167,20 @@ function trimLoop(text, { n = 32, minRepeat = 5 } = {}) {
   return { text, trimmed: false };
 }
 
-module.exports = { createStreamLoopGuard, trimLoop, hashWord };
+// Count completed provider events, not screen refreshes or streamed argument deltas.
+const breakerExits = Object.freeze({ worker_runaway_loop: 76, worker_compaction_limit: 77 });
+function createWorkerBreaker(maxCompactions = 5) {
+  if (!Number.isSafeInteger(maxCompactions) || maxCompactions < 1) throw new Error('worker_compaction_policy_invalid');
+  let compactions = 0, streak = 0, previous = null;
+  return {
+    compact() { return ++compactions >= maxCompactions ? 'worker_compaction_limit' : null; },
+    tool(name, args, error) {
+      const signature = error == null ? null : JSON.stringify([name, args, error], (_, v) =>
+        v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : v);
+      streak = signature === null ? 0 : signature === previous ? streak + 1 : 1;
+      previous = signature;
+      return streak >= 3 ? 'worker_runaway_loop' : null;
+    },
+  };
+}
+module.exports = { createStreamLoopGuard, trimLoop, hashWord, createWorkerBreaker, breakerExits };

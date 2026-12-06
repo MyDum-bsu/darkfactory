@@ -74,6 +74,21 @@ function optionalGceName(source, key) {
   return value;
 }
 
+export function validTelegramBotUsername(value) {
+  return typeof value === 'string' && value.length >= 5 && value.length <= 32
+    && /^[a-z][a-z0-9_]*$/.test(value) && value.endsWith('bot');
+}
+
+export function validWorkerSshHost(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 320 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  const parts = value.split('@');
+  if (parts.length > 2) return false;
+  const host = parts.at(-1);
+  const user = parts.length === 2 ? parts[0] : null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/.test(host) || host.includes('..')) return false;
+  return user === null || /^[A-Za-z0-9._-]{1,64}$/.test(user);
+}
+
 export function loadConfig(env = process.env) {
   let source;
   if (Object.hasOwn(env, 'TELEGRAM_ENV_FILE')) {
@@ -96,7 +111,7 @@ export function loadConfig(env = process.env) {
   }
   if (!match || ownerId === null) failure();
   const config = { token, botId: match[1], ownerId, groupChatId };
-  for (const key of ['TELEGRAM_ROLES_JSON', 'TELEGRAM_CONTROL_SNAPSHOT', 'TELEGRAM_INBOX_DIR']) {
+  for (const key of ['TELEGRAM_ROLES_JSON', 'TELEGRAM_CONTROL_SNAPSHOT', 'TELEGRAM_INBOX_DIR', 'TELEGRAM_TOPIC_ROUTES_JSON']) {
     const value = optionalAbsolute(source, key);
     if (value !== undefined) config[key] = value;
   }
@@ -104,16 +119,36 @@ export function loadConfig(env = process.env) {
     const value = optionalUrl(source, key);
     if (value !== undefined) config[key] = value;
   }
-  if (Object.hasOwn(source, 'DF_CONTROL_ROOM_URL')) {
-    const value = optionalUrl(source, 'DF_CONTROL_ROOM_URL');
-    const parsed = new URL(value);
+  for (const key of ['DF_CONTROL_ROOM_URL', 'DF_CONTROL_ROOM_ACTION_URL']) {
+    if (!Object.hasOwn(source, key)) continue;
+    const parsed = new URL(optionalUrl(source, key));
     if (parsed.pathname !== '/' || parsed.search || parsed.hash) failure();
-    config.DF_CONTROL_ROOM_URL = parsed.href;
+    config[key] = parsed.href;
+  }
+  if (Object.hasOwn(source, 'TELEGRAM_DIGEST_TZ')) {
+    const tz = source.TELEGRAM_DIGEST_TZ;
+    if (typeof tz !== 'string' || !tz) failure();
+    try { new Intl.DateTimeFormat('en', { timeZone: tz }); } catch { failure(); }
+    config.TELEGRAM_DIGEST_TZ = tz;
   }
   const ownerWriteToken = optionalWriteToken(source, 'DF_CONTROL_ROOM_WRITE_TOKEN');
   if (ownerWriteToken !== undefined) {
     if (config.DF_CONTROL_ROOM_URL === undefined) failure();
     config.DF_CONTROL_ROOM_WRITE_TOKEN = ownerWriteToken;
+  }
+  const hasHandoffPort = Object.hasOwn(source, 'DF_HILBERT_HANDOFF_PORT');
+  const handoffToken = optionalWriteToken(source, 'DF_HILBERT_HANDOFF_TOKEN');
+  if (hasHandoffPort !== (handoffToken !== undefined)) failure();
+  if (hasHandoffPort) {
+    const handoffPort = strictInteger(source.DF_HILBERT_HANDOFF_PORT, value => value > 0 && value <= 65535);
+    if (handoffPort === null) failure();
+    config.DF_HILBERT_HANDOFF_PORT = handoffPort;
+    config.DF_HILBERT_HANDOFF_TOKEN = handoffToken;
+  }
+  if (Object.hasOwn(source, 'DF_HILBERT_BOT_USERNAME')) {
+    const value = source.DF_HILBERT_BOT_USERNAME;
+    if (!validTelegramBotUsername(value)) failure();
+    config.DF_HILBERT_BOT_USERNAME = value;
   }
   if (Object.hasOwn(source, 'TELEGRAM_HERDR_QUIZ_HOSTS')) {
     const value = source.TELEGRAM_HERDR_QUIZ_HOSTS;
@@ -122,6 +157,11 @@ export function loadConfig(env = process.env) {
     if (new Set(hosts).size !== hosts.length
         || hosts.some(host => !/^cloud-(?:worker|hub)$/.test(host))) failure();
     config.TELEGRAM_HERDR_QUIZ_HOSTS = hosts;
+  }
+  if (Object.hasOwn(source, 'TELEGRAM_WORKER_SSH_HOST')) {
+    const value = source.TELEGRAM_WORKER_SSH_HOST;
+    if (!validWorkerSshHost(value)) failure();
+    config.TELEGRAM_WORKER_SSH_HOST = value;
   }
   const instance = optionalGceName(source, 'TELEGRAM_WORKER_GCE_INSTANCE');
   const zone = optionalGceName(source, 'TELEGRAM_WORKER_GCE_ZONE');

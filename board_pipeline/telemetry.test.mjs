@@ -19,6 +19,8 @@ import { loadSdk } from './sdk.mjs';
 import { aggregateTelemetry, createTelemetryRecorder, formatTelemetryReport, formatTelemetrySummary,
   normalizeUsage, roundGateOf, threadUsage, TELEMETRY_MAX_BYTES, TELEMETRY_MAX_ROTATIONS,
   TELEMETRY_PHASES } from './telemetry.mjs';
+import { buildWorkerTransport, createTurnObserver } from './run-transport.mjs';
+import { deterministicRuntimeId } from './worker-runtime.mjs';
 
 const exec = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -697,4 +699,313 @@ test('CLI: сводка по журналу — текст, --json, отсутс
   // Fail-open: недоступный файл — пустой отчёт, а не сбой.
   const missing = await exec(process.execPath, [cli, join(journal, 'missing.jsonl')]);
   assert.match(missing.stdout, /0 attempts/);
+});
+
+
+test('parseWorkerUsageOutput: provider streams are parsed once and unavailable stays explicit', async () => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.parseWorkerUsageOutput, 'function');
+  const parse = telemetry.parseWorkerUsageOutput;
+
+  const agyResult = JSON.stringify({ event: 'result', result: { usage: {
+    input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 40 } } });
+  const agy = parse({ text: `${agyResult}\n${agyResult}\n`, provider: 'agy' });
+  assert.deepEqual({ input: agy.input, output: agy.output, cached: agy.cached },
+    { input: 100, output: 20, cached: 40 });
+  assert.equal(typeof agy.source, 'string');
+
+  const step = (index, usage) => ({ event: 'step_update', step_update: {
+    conversation_id: 'conv', step_index: index, usage } });
+  const steps = parse({ events: [
+    step(1, { input_tokens: 10, output_tokens: 2 }),
+    step(1, { input_tokens: 10, output_tokens: 2 }),
+    step(2, { input_tokens: 7, output_tokens: 3, cache_read_input_tokens: 4 }),
+  ], provider: 'acp-antigravity-acp' });
+  assert.deepEqual({ input: steps.input, output: steps.output, cached: steps.cached },
+    { input: 17, output: 5, cached: 4 });
+
+  const piMessage = (responseId, usage) => JSON.stringify({ type: 'message_end', message: {
+    role: 'assistant', responseId, usage } });
+  const piText = [
+    piMessage('resp-1', { input: 30, output: 10, cacheRead: 5 }),
+    piMessage('resp-1', { input: 30, output: 10, cacheRead: 5 }),
+    piMessage('resp-2', { input: 20, output: 7 }),
+  ].join('\n');
+  const pi = parse({ text: piText, provider: 'pi' });
+  assert.deepEqual({ input: pi.input, output: pi.output, cached: pi.cached },
+    { input: 50, output: 17, cached: 5 });
+
+  const claudeJson = JSON.stringify({ type: 'result', usage: {
+    input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 1 } });
+  const claude = parse({ text: claudeJson, provider: 'acp-devin' });
+  assert.deepEqual({ input: claude.input, output: claude.output, cached: claude.cached },
+    { input: 8, output: 3, cached: 1 });
+
+  const codexJson = JSON.stringify({ type: 'turn.completed', usage: {
+    prompt_tokens: 11, completion_tokens: 4, cached_input_tokens: 6 } });
+  const codex = parse({ text: codexJson, provider: 'codex' });
+  assert.deepEqual({ input: codex.input, output: codex.output, cached: codex.cached },
+    { input: 11, output: 4, cached: 6 });
+
+  const duplicatedTerminalTurn = parse({
+    terminal: { id: 'term-1', usage: { prompt_tokens: 100, completion_tokens: 20, cached_input_tokens: 40 } },
+    text: JSON.stringify({ type: 'turn.completed', usage: {
+      prompt_tokens: 100, completion_tokens: 20, cached_input_tokens: 40 } }),
+    provider: 'codex',
+  });
+  assert.deepEqual(duplicatedTerminalTurn,
+    { input: 100, output: 20, cached: 40, source: 'codex_output' });
+
+  assert.deepEqual(parse({ text: 'plain worker text', provider: 'pi' }),
+    { unavailable: true, reason: 'usage_unavailable' });
+  assert.deepEqual(parse({ events: [{ usage: { input_tokens: -1 } }], provider: 'agy' }),
+    { unavailable: true, reason: 'usage_unavailable' });
+});
+
+test('worker usage placeholders never become numbers and numeric usage replaces them', async () => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.createTelemetryRecorder, 'function');
+  const rec = telemetry.createTelemetryRecorder({ clock: () => 0 });
+  rec.recordUsage('worker', { unavailable: true, reason: 'usage_unavailable', source: 'pi_stream' });
+  assert.deepEqual(rec.summary().tokens.worker,
+    { unavailable: true, reason: 'usage_unavailable', source: 'pi_stream' });
+  assert.match(formatTelemetrySummary(rec.summary()), /tok\[worker\]=-(?:\s|$)/);
+  rec.recordUsage('worker', { unavailable: true, reason: 'usage_unavailable' }, 'worker_output');
+  assert.deepEqual(rec.summary().tokens.worker,
+    { unavailable: true, reason: 'usage_unavailable', source: 'worker_output' });
+  rec.recordUsage('worker', { input: 5, output: 2, cached: null }, 'pi_stream');
+  assert.deepEqual(rec.summary().tokens.worker, { input: 5, output: 2, cached: null, source: 'pi_stream' });
+  rec.recordUsage('worker', { unavailable: true, reason: 'usage_unavailable', source: 'stale' });
+  assert.deepEqual(rec.summary().tokens.worker, { input: 5, output: 2, cached: null, source: 'pi_stream' });
+  assert.equal(createTelemetryRecorder({ clock: () => 0 }).summary().tokens.worker, null);
+});
+
+test('recordWorkerDuration is an honest fallback and never overwrites a measured worker window', async () => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.createTelemetryRecorder, 'function');
+  const rec = createTelemetryRecorder({ clock: () => 0 });
+  assert.equal(rec.summary().phases_ms.worker, null);
+  assert.equal(typeof rec.recordWorkerDuration, 'function');
+  rec.recordWorkerDuration(1200);
+  rec.recordWorkerDuration(300);
+  rec.recordWorkerDuration(-1);
+  rec.recordWorkerDuration(Number.POSITIVE_INFINITY);
+  assert.equal(rec.summary().phases_ms.worker, 1500);
+
+  let now = 1000;
+  const measured = createTelemetryRecorder({ clock: () => now });
+  measured.workerResume({ subject: { task_id: '1', attempt_id: 'a', epoch: 1 } });
+  now = 1600;
+  await measured.phase('l1_local', async () => {}, { workerWindow: true });
+  measured.recordWorkerDuration(9999);
+  assert.equal(measured.summary().phases_ms.worker, 600);
+});
+
+test('model pricing and dual cost apply cache discounts and billing modes without inventing missing data', async () => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.MODEL_PRICING_USD_PER_MTOK, 'object');
+  assert.equal(typeof telemetry.lookupModelPricing, 'function');
+  assert.equal(typeof telemetry.estimateDualCost, 'function');
+  const { lookupModelPricing, estimateDualCost } = telemetry;
+  for (const model of ['swe-2-1-medium', 'swe-2-high', 'gemini-4-neon', 'gemini-2.5-pro',
+    'gemini-2.5-flash', 'deepseek-v4.1-flash', 'claude-opus-5.5', 'claude-sonnet-5.5',
+    'gpt-6.2-sol', 'gpt-5', 'glm-5.3', 'glm-5.3-flash']) {
+    const pricing = lookupModelPricing({ provider: 'fixture', model });
+    assert.equal(typeof pricing?.input, 'number', model);
+    assert.equal(typeof pricing?.output, 'number', model);
+    assert.equal(typeof pricing?.cached_input, 'number', model);
+  }
+  assert.deepEqual(lookupModelPricing({ provider: 'openai', model: 'gpt-5.4' }),
+    { input: 1.25, output: 10, cached_input: 0.125 });
+  assert.deepEqual(lookupModelPricing('gpt-5.2'),
+    { input: 1.25, output: 10, cached_input: 0.125 });
+  assert.equal(lookupModelPricing({ provider: 'fixture', model: 'unknown-model' }), null);
+
+  const models = {
+    worker: { provider: 'acp-devin', model: 'swe-2-high' },
+    critic: { provider: 'google', model: 'gemini-4-neon' },
+    arbiter: { provider: 'openai', model: 'gpt-5' },
+  };
+  const tokens = {
+    worker: { input: 1_000_000, output: 500_000, cached: 250_000 },
+    critic: { input: 100_000, output: 20_000, cached: 0 },
+    arbiter: { input: 10_000, output: 2_000, cached: null },
+  };
+  const estimate = estimateDualCost({ models, tokens, billingModes: {
+    worker: 'subscription', critic: 'subscription', arbiter: 'metered_api' } });
+  const part = (model, usage) => {
+    const price = lookupModelPricing(model);
+    return (((usage.input ?? 0) - (usage.cached ?? 0)) * price.input +
+      (usage.cached ?? 0) * price.cached_input + (usage.output ?? 0) * price.output) / 1_000_000;
+  };
+  const api = part(models.worker, tokens.worker) + part(models.critic, tokens.critic) +
+    part(models.arbiter, tokens.arbiter);
+  const pocket = part(models.arbiter, tokens.arbiter);
+  assert.ok(Math.abs(estimate.api_equivalent_usd - api) < 1e-12);
+  assert.ok(Math.abs(estimate.pocket_usd - pocket) < 1e-12);
+  assert.equal(estimate.billing_mode, 'mixed');
+
+  const billed = estimateDualCost({ models: { worker: models.worker }, tokens: {}, costUsd: 0.75,
+    billingModes: { worker: 'metered_api' } });
+  assert.deepEqual(billed, { api_equivalent_usd: 0.75, pocket_usd: 0.75, billing_mode: 'metered_api' });
+  assert.deepEqual(estimateDualCost({ models: {}, tokens: {}, costUsd: 0.75 }),
+    { api_equivalent_usd: 0.75, pocket_usd: 0.75, billing_mode: 'metered_api' });
+  assert.deepEqual(estimateDualCost({
+    models: { worker: { provider: 'pi', model: 'openai/gpt-6.2-sol' } },
+    tokens: { worker: { input: 1_000_000, output: 0, cached: 0 } },
+  }), { api_equivalent_usd: 2, pocket_usd: 0, billing_mode: 'subscription' });
+  assert.equal(estimateDualCost({ models: {}, tokens: {}, costUsd: null }), null);
+  const unknown = estimateDualCost({ models: { worker: { provider: 'x', model: 'unknown' } },
+    tokens: { worker: { input: 1, output: 1, cached: null } }, billingModes: { worker: 'metered_api' } });
+  assert.equal(unknown.api_equivalent_usd, null);
+  assert.equal(unknown.pocket_usd, null);
+});
+
+test('summary attaches dual cost from recorded worker usage while preserving cost_usd', async () => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.createTelemetryRecorder, 'function');
+  const rec = createTelemetryRecorder({ clock: () => 0,
+    subject: { task_id: '1', attempt_id: 'a', epoch: 1,
+      executor: { provider: 'acp-devin', model: 'swe-2-high' } } });
+  await rec.phase('spawn', async () => {});
+  rec.recordUsage('worker', { input: 1000, output: 100, cached: 200 }, 'worker_output');
+  rec.recordCost(0.25);
+  const summary = rec.summary();
+  assert.equal(summary.cost_usd, 0.25);
+  assert.equal(summary.cost.billing_mode, 'subscription');
+  assert.equal(summary.cost.pocket_usd, 0);
+  assert.equal(typeof summary.cost.api_equivalent_usd, 'number');
+});
+
+test('factory scorecard aggregates merge/pass, medians, tokens, cache and per-repo cost', async () => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.formatFactoryScorecard, 'function');
+  const entry = over => JSON.stringify({ kind: 'attempt_summary', schema: 1,
+    task_id: 't', attempt_id: over.attempt_id, epoch: 1, outcome: over.outcome, open: false,
+    repo_id: over.repo, phases_ms: over.phases, rounds: over.rounds,
+    models: over.models ?? {}, tokens: over.tokens ?? {}, cost: over.cost,
+    started_at: '2026-11-23T10:00:00.000Z', ...over.extra });
+  const models = {
+    worker: { provider: 'acp-devin', model: 'swe-2-high' },
+    critic: { provider: 'google', model: 'gemini-4-neon' },
+    arbiter: { provider: 'openai', model: 'gpt-6.2-sol' },
+  };
+  const lines = [
+    entry({ attempt_id: 'a1', outcome: 'done', repo: 'alpha',
+      phases: { total: 60000, worker: 4700 }, rounds: { total: 1, rework: 0, pass: 1, arbitration: 0 }, models,
+      tokens: { worker: { input: 100, output: 50, cached: 10 },
+        critic: { input: 50, output: 10, cached: 25 }, arbiter: { input: 50, output: 10, cached: 25 } },
+      cost: { api_equivalent_usd: 0.2, pocket_usd: 0, billing_mode: 'subscription' } }),
+    entry({ attempt_id: 'a2', outcome: 'hold', repo: 'beta',
+      phases: { total: 30000, worker: 2000 }, rounds: { total: 2, rework: 1, pass: 0, arbitration: 0 }, models,
+      tokens: { worker: { input: 100, output: 100, cached: 40 } },
+      cost: { api_equivalent_usd: 0.1, pocket_usd: 0.05, billing_mode: 'mixed' } }),
+  ];
+  const aggregate = aggregateTelemetry(lines);
+  const scorecard = aggregate.scorecard;
+  assert.equal(scorecard.merged, 1);
+  assert.equal(scorecard.first_pass_pct, 50);
+  assert.equal(scorecard.median_rounds, 1.5);
+  assert.equal(scorecard.median_total_ms, 45000);
+  assert.equal(scorecard.median_worker_ms, 3350);
+  assert.equal(scorecard.tokens.worker.input, 200);
+  assert.equal(scorecard.tokens.critic.input, 50);
+  assert.equal(scorecard.tokens.arbiter.input, 50);
+  assert.ok(Math.abs(scorecard.cache_hit_pct - (100 / 300 * 100)) < 1e-9);
+  assert.equal(scorecard.cost.api_equivalent_usd, 0.30000000000000004);
+  assert.equal(scorecard.cost.pocket_usd, 0.05);
+  assert.equal(scorecard.repos.alpha.merged, 1);
+  assert.equal(scorecard.repos.alpha.first_pass_pct, 100);
+  assert.equal(scorecard.repos.beta.merged, 0);
+  assert.equal(scorecard.repos.beta.median_rounds, 2);
+
+  const formatted = telemetry.formatFactoryScorecard(aggregate);
+  assert.match(formatted, /Factory scorecard/);
+  assert.match(formatted, /merged=1/);
+  assert.match(formatted, /first-pass=50\.0%/);
+  assert.match(formatted, /median rounds=1\.5/);
+  assert.match(formatted, /cache-hit=33\.3%/);
+  assert.match(formatted, /api-equivalent=\$0\.3000/);
+  assert.match(formatted, /pocket=\$0\.0500/);
+  assert.match(formatted, /alpha:/);
+});
+
+test('telemetry report --scorecard prints the factory scorecard without changing default or --json output', async t => {
+  const telemetry = await import('./telemetry.mjs');
+  assert.equal(typeof telemetry.formatFactoryScorecard, 'function');
+  const journal = await mkdtemp(join(tmpdir(), 'telemetry-scorecard-cli-'));
+  t.after(() => rm(journal, { recursive: true, force: true }));
+  const rec = createTelemetryRecorder({ journal, clock: () => 0,
+    subject: { task_id: '9001', attempt_id: 'a1', epoch: 1, repo_id: 'alpha',
+      executor: { provider: 'acp-devin', model: 'swe-2-high' } } });
+  await rec.phase('spawn', async () => {});
+  rec.roundStart();
+  rec.recordRound({ outcome: 'verified' });
+  rec.recordUsage('worker', { input: 10, output: 2, cached: 4 }, 'worker_output');
+  await rec.finish({ outcome: 'done', open: false });
+  const cli = join(here, 'telemetry-report.mjs');
+  const scorecard = await exec(process.execPath, [cli, journal, '--scorecard']);
+  assert.match(scorecard.stdout, /Factory scorecard/);
+  assert.match(scorecard.stdout, /merged=1/);
+  const text = await exec(process.execPath, [cli, journal]);
+  assert.match(text.stdout, /VS-3 telemetry: 1 attempt/);
+  assert.doesNotMatch(text.stdout, /Factory scorecard/);
+  const json = await exec(process.execPath, [cli, journal, '--json']);
+  assert.equal(JSON.parse(json.stdout).attempts, 1);
+});
+
+test('portable worker transport mirrors spawn feedback resume and freshRework into telemetry', async () => {
+  const telemetryEvents = [];
+  const telemetry = {
+    phase: async (name, fn, options) => {
+      telemetryEvents.push({ type: 'phase', name, options });
+      return fn();
+    },
+    workerResume: input => telemetryEvents.push({ type: 'resume', input }),
+  };
+  const runtimeId = deterministicRuntimeId('hc', '42', 'one');
+  const runtime = {
+    probeAvailability: async () => ({ status: 'available' }),
+    spawn: async input => ({ runtimeId: input.runtimeId }),
+    retire: async () => ({}),
+    resume: async input => ({ runtimeId: input.runtimeId }),
+    feedback: async () => ({ delivered: true }),
+    observe: async () => ({ state: 'working' }),
+  };
+  const execSpec = { provider: 'acp-devin', model: 'swe-2-high' };
+  const transport = buildWorkerTransport({ kind: 'hc', runtime, telemetry,
+    policy: { bb: execSpec, route: { worktree: '/tree' } }, worktree: '/tree',
+    guardRework: async () => {}, prepareSpawn: async () => '/private/prompt',
+    prepareFeedback: async () => ({ messageText: 'rework' }) });
+  const attempt = { task_id: '42', epoch: 1, attempt_id: 'one', executor: execSpec };
+  await transport.spawn(attempt);
+  await transport.feedback({ attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: 'fb' });
+  await transport.resume({ attempt: { ...attempt, bb_thread_id: runtimeId }, reason: 'owner_answer_confirmed' });
+  await transport.freshRework({ attempt: { ...attempt, bb_thread_id: runtimeId }, reason: 'review_verdict:REVIEW_BLOCKED',
+    sha: 'a'.repeat(40), evidence: {} });
+
+  const phases = telemetryEvents.filter(event => event.type === 'phase');
+  assert.deepEqual(phases.map(event => event.name), ['spawn', 'worker_feedback', 'spawn', 'spawn']);
+  assert.equal(phases[0].options.subject, attempt);
+  assert.deepEqual(phases[0].options.worker, execSpec);
+  const resumes = telemetryEvents.filter(event => event.type === 'resume');
+  assert.equal(resumes.length, 4);
+  assert.equal(resumes[0].input.subject.bb_thread_id, runtimeId);
+  assert.deepEqual(resumes[0].input.worker, execSpec);
+});
+
+test('createTurnObserver forwards non-bb worker duration and usage exactly once per observed turn', async () => {
+  const usage = { input: 5, output: 2, cached: null, source: 'pi_stream' };
+  const observed = { turnSeq: 1, completed: true, state: 'done', durationMs: 123, usage };
+  const durations = [];
+  const usages = [];
+  const observe = createTurnObserver({ workerRuntimeKind: 'hc',
+    bb: { observeTurn: async () => observed },
+    recordUsage: (...args) => usages.push(args),
+    recordWorkerDuration: ms => durations.push(ms) });
+  const attempt = { task_id: '1', attempt_id: 'a1' };
+  assert.equal((await observe('thread-1', 0, attempt)).turnSeq, 1);
+  assert.equal((await observe('thread-1', 0, attempt)).turnSeq, 1);
+  assert.deepEqual(durations, [123]);
+  assert.deepEqual(usages, [['worker', usage, 'pi_stream']]);
 });

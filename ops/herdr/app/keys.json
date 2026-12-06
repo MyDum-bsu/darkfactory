@@ -72,6 +72,8 @@
     "ctrl-shift-f": "terminal.search",
     "ctrl-v": "draft-guard.paste",
     "ctrl-insert": "terminal.copy",
-    "shift-insert": "draft-guard.paste"
+    "shift-insert": "draft-guard.paste",
+    "alt-q": "df-status:quote",
+    "alt-c": "df-status:quote"
   }
 }

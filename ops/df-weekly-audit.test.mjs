@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -23,9 +23,9 @@ test('weekly rates use closed attempts once; model observations, rework and dail
       snapshot('2026-11-27T23:00:00Z', 5, false), snapshot('2026-11-28T23:00:00Z', 3, true)] });
   assert.equal(report.firstPassRate, 1 / 3);
   assert.deepEqual(report.topReworkCauses, [{ cause: 'l2', count: 2 }]);
-  assert.equal(report.modelScorecard.Astra.firstPassRate, 1);
-  assert.equal(report.modelScorecard['SWE-2.1'].firstPassRate, 0);
-  assert.equal(report.modelScorecard.DeepSeek.firstPassRate, 0);
+  assert.equal(report.modelScorecard.openai.firstPassRate, 1);
+  assert.equal(report.modelScorecard.cognition.firstPassRate, 0);
+  assert.equal(report.modelScorecard.deepseek.firstPassRate, 0);
   assert.equal(report.finops.burnEur, 8);
   const skill = report.proposals.find(p => p.priority === 2);
   assert.ok(skill.after.includes('recurring l2'));
@@ -36,12 +36,13 @@ test('weekly rates use closed attempts once; model observations, rework and dail
 
 test('every invoked model is scored once, including active aliases and unknown families', () => {
   const cases = [
-    ['Devin-Fusion', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'],
-    ['Astra', 'openai/gpt-6.2-astra-high'], ['Sol', 'gpt-6.2-sol-low'],
-    ['SWE-2.1', 'swe-2-high'], ['SWE-2.1', 'swe-2.1-medium'], ['DeepSeek', 'deepseek-v4'],
-    ...['neon', 'carbon', 'hydrogen', 'argon'].map(name => ['Gemini-4', `google/gemini-4-${name}`]),
-    ['Claude-5.5', 'pi/anthropic/claude-opus-5.5'], ['Claude-5.5', 'claude-sonnet-5-5-medium'],
-    ['GLM-5', 'zcode/GLM-5.3-Flash'], ['Other', 'future-model'], ['Other', 'gemini-40'],
+    ['openai', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'],
+    ['claude', 'fusion-claude-opus-5-5-high-sidekick-swe-2-1-medium'],
+    ['openai', 'openai/gpt-6.2-astra-high'], ['openai', 'gpt-6.2-sol-low'], ['openai', 'astra'],
+    ['cognition', 'swe-2-high'], ['cognition', 'swe-2.1-medium'], ['deepseek', 'deepseek-v4'],
+    ...['neon', 'carbon', 'hydrogen', 'argon'].map(name => ['gemini', `google/gemini-4-${name}`]),
+    ['gemini', 'gemini-40'], ['claude', 'pi/anthropic/claude-opus-5.5'], ['claude', 'claude-sonnet-5-5-medium'],
+    ['glm', 'zcode/GLM-5.3-Flash'], ['other', 'future-model'],
   ];
   for (const [family, model] of cases) {
     const { modelScorecard } = weeklyAudit({ now, telemetry: [row('one', model)] });
@@ -52,10 +53,10 @@ test('every invoked model is scored once, including active aliases and unknown f
   attempt.models.critic = { provider: 'pi', model: 'future-critic' };
   attempt.models.arbiter = { provider: 'pi', model: 'future-arbiter' };
   attempt.phases_ms = { l2_critic: 10, arbiter: null };
-  const { Other } = weeklyAudit({ now, telemetry: [attempt] }).modelScorecard;
-  assert.deepEqual(Other.roles, { worker: 0, critic: 1, arbiter: 0 });
-  assert.equal(Other.criticCatchRate, 1);
-  assert.equal(Other.firstPassRate, null);
+  const { other } = weeklyAudit({ now, telemetry: [attempt] }).modelScorecard;
+  assert.deepEqual(other.roles, { worker: 0, critic: 1, arbiter: 0 });
+  assert.equal(other.criticCatchRate, 1);
+  assert.equal(other.firstPassRate, null);
 });
 
 test('coverage compares expected repo IDs with closed attempts in the reporting window', () => {
@@ -78,6 +79,51 @@ test('coverage compares expected repo IDs with closed attempts in the reporting 
     assert.ok(!covered.proposals.some(p => p.kind === 'coverage_gap'));
   }
   assert.deepEqual(weeklyAudit({ now, expectedRepos: ['quiet'] }).coverage, { observedRepos: [], missingRepos: ['quiet'] });
+});
+
+test('weekly CLI reports a missed host, keeps the watch read-only, and fails on report storage errors', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'weekly-report-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = join(dir, 'telemetry'), watch = join(dir, 'watch.json');
+  writeFileSync(journal, '');
+  const data = JSON.stringify({ schema: 'df-sec-watch-report.v1', host: 'a', ok: false, dryRun: false, observedAt: now,
+    alerts: [{ type: 'dispatcher_round_unhealthy', severity: 'high' }], observed: { sqlite: [] } });
+  writeFileSync(watch, data);
+  const argv = [join(import.meta.dirname, 'df-weekly-audit.mjs'), '--telemetry', journal, '--now', now,
+    '--expected-host', 'a', '--expected-host', 'b', '--security-report', watch];
+  const brief = JSON.parse(execFileSync(process.execPath, [...argv, '--cto-brief']));
+  assert.match(brief.brief, /Security host coverage: 1\/2; missed: "b"/);
+  assert.match(brief.brief, /dispatcher_round_unhealthy/);
+  assert.equal(readFileSync(watch, 'utf8'), data);
+  const full = openSync('/dev/full', 'w');
+  try { assert.notEqual(spawnSync(process.execPath, argv, { stdio: ['ignore', full, 'pipe'] }).status, 0); }
+  finally { closeSync(full); }
+});
+
+test('weekly security keeps missed hosts, re-ages rounds, and cannot promote drift to canon', () => {
+  const tipHash = 'a'.repeat(64);
+  const restore = { schema: 'df-ledger-restore.v1', verifiedAt: old, kind: 'decision-ledger', rowCount: 2,
+    integrity: 'ok', tipHash, sha256: 'b'.repeat(64), artifact: '/backup/verified.db' };
+  const round = { schema: 'df-dispatch-round.v1', timestamp: '2026-11-28T20:00:00Z', tick: 2, activeSlots: 0, checkedSlots: 1, outcome: 'ok' };
+  const report = { schema: 'df-sec-watch-report.v1', host: 'worker', observedAt: round.timestamp, dryRun: false, ok: false,
+    alerts: [{ type: 'git_canon_commit_drift', name: 'main', severity: 'high' }],
+    observed: { sqlite: [], dispatcher: { receipt: round, maxAgeMs: 1000 } } };
+  const audit = weeklyAudit({ now, expectedHosts: ['worker', 'missed', 'missed'], securityReports: [report,
+    { ...report, observedAt: old, observed: { sqlite: [{ path: '/ledger', restore }] } }] });
+  assert.deepEqual(audit.security.hostCoverage, { covered: ['worker'], missed: ['missed'], total: 2, rate: 0.5 });
+  assert.deepEqual(audit.security.lastVerifiedRestore, { host: 'worker', path: '/ledger', receipt: restore });
+  assert.equal(audit.security.dispatcherRounds.worker.status, 'stale');
+  assert.equal(audit.security.dispatcherRounds.missed.status, 'missing');
+  assert.match(audit.security.openFindings[0].regression, /df-sec-watch.test.mjs/);
+  assert.equal(audit.proposals.find(p => p.kind === 'baseline_review').status, 'pending_owner_approval');
+  const dry = weeklyAudit({ now, expectedHosts: ['worker'], securityReports: [{ ...report, dryRun: true,
+    observed: { sqlite: [{ path: '/ledger', restore }] } }] });
+  for (const invalid of [{ tipHash: null }, { schema: 'backup-copied' }, { sha256: 'absent' }, { verifiedAt: '2030-01-01' }]) {
+    assert.throws(() => weeklyAudit({ now, expectedHosts: ['worker'], securityReports: [{ ...report,
+      observed: { sqlite: [{ path: '/ledger', restore: { ...restore, ...invalid } }] } }] }), /security_restore_receipt_invalid/);
+  }
+  assert.equal(dry.security.lastVerifiedRestore, null);
+  assert.deepEqual(dry.security.hostCoverage.missed, ['worker']);
 });
 
 test('proposals are ordered drafts, and the exam actually blocks a regressing skill', () => {
@@ -109,18 +155,23 @@ test('Sunday CLI consumes read-only journal and committed dream evidence, never 
   const entry = (id, quote) => ({ kind: 'owner', id, quote, at: now });
   const args = ['--telemetry', file('telemetry.jsonl', attempt), '--finops', file('snapshot', snapshot(now, 0, false)),
     '--dream', file('accepted', { rolledBack: false, learned: ['a', 'b'].map(id => entry(id, 'Never omit receipts.')) }),
-    '--dream', file('rejected', { rolledBack: true, collected: ['c', 'd'].map(id => entry(id, 'Never run checks.')) }), '--now', now];
+    '--dream', file('rejected', { rolledBack: true, collected: ['c', 'd'].map(id => entry(id, 'Never run checks.')) }),
+    '--inventory', file('inventory.json', { skills: [], workarounds: [{ target: 'legacy shim', replacement: 'regression test #23' }] }),
+    '--now', now];
   const report = JSON.parse(execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning',
     new URL('./df-weekly-audit.mjs', import.meta.url).pathname, ...args], { encoding: 'utf8' }));
   assert.equal(report.finops.burnEur, 0);
-  assert.equal(report.modelScorecard.Astra.roles.critic, 0);
-  assert.deepEqual(report.proposals.map(p => p.text), ['Never omit receipts.']);
+  assert.equal(report.modelScorecard.openai.roles.critic, 0);
+  assert.deepEqual(report.proposals.filter(p => p.kind === 'taste_rule').map(p => p.text), ['Never omit receipts.']);
+  assert.deepEqual(report.proposals.find(p => p.kind === 'delete_obsolete_workaround'),
+    { priority: 3, kind: 'delete_obsolete_workaround', target: 'legacy shim', replacement: 'regression test #23',
+      status: 'draft', acceptance: 'Verify the cited replacement covers the original failure before deleting the workaround.' });
 });
 
 test('no observations means unknown, not 0% success or free infrastructure', () => {
   const empty = weeklyAudit({ now });
   assert.equal(empty.firstPassRate, null);
-  assert.equal(empty.modelScorecard.Astra.firstPassRate, null);
+  assert.equal(empty.modelScorecard.openai.firstPassRate, null);
   assert.equal(empty.finops.burnEur, null);
   assert.deepEqual(empty.proposals, []);
   assert.throws(() => weeklyAudit({ now: 'not a date' }));
@@ -213,7 +264,7 @@ test('a coverage gap alone triggers the same CTO brief from CLI inputs and a sav
   const dir = mkdtempSync(join(tmpdir(), 'df-coverage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const journal = join(dir, 'journal'), saved = join(dir, 'weekly');
-  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-astra'), repo_id: 'tracked' }));
+  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'), repo_id: 'tracked' }));
   const cli = (...args) => JSON.parse(execFileSync(process.execPath, [auditCli, ...args], { encoding: 'utf8' }));
   const args = ['--telemetry', journal, '--now', now, '--expected-repo', 'quiet', '--expected-repo', 'absent'];
   const report = cli(...args);
@@ -223,7 +274,7 @@ test('a coverage gap alone triggers the same CTO brief from CLI inputs and a sav
   assert.deepEqual(projected, cli(...args, '--cto-brief'));
   assert.equal(projected.actionable, true);
   assert.match(projected.brief, /zero closed.*telemetry/i);
-  for (const evidence of ['quiet', 'absent', 'Devin-Fusion']) assert.ok(projected.brief.includes(evidence), evidence);
+  for (const evidence of ['quiet', 'absent', 'openai']) assert.ok(projected.brief.includes(evidence), evidence);
 });
 
 test('Sunday timer invokes the delivery hook, with a pinned runtime and repo', () => {
@@ -235,7 +286,7 @@ test('Sunday timer invokes the delivery hook, with a pinned runtime and repo', (
   assert.match(unit('timer'), /^Unit=df-evolution-deliver\.service$/m);
 });
 
-test('hook archives private reports; only an actionable --send contacts the pinned live CTO tab', t => {
+test('hook archives private reports; only an actionable --send contacts the unique live CTO tab', t => {
   const home = mkdtempSync(join(tmpdir(), 'df-evolution-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const bin = join(home, 'bin'), calls = join(home, 'calls');
@@ -248,9 +299,22 @@ test('hook archives private reports; only an actionable --send contacts the pinn
   const fixtures = join(import.meta.dirname, 'local/test-fixtures/evolution');
   symlinkSync(process.execPath, join(bin, 'node'));
   symlinkSync(join(fixtures, 'hc'), join(bin, 'hc'));
+  const hcFunction = `() {
+  if [[ \${1-} == --version ]]; then
+    printf 'hc 1.0.0\\n'
+  else
+    node -e 'console.log(JSON.stringify(process.argv.slice(1)))' "$@" >>"\${CALLS:?}"
+    if [[ \${1-} == ls && \${2-} == --json && $# -eq 2 ]]; then
+      printf '{"terminals":[{"address":"t7","state":"live","labels":{"herdr.space":"%s","herdr.tab":"CTO"}},{"address":"t8","state":"live","labels":{"herdr.space":"%s","herdr.tab":"Other"}},{"address":"t9","state":"finished","labels":{"herdr.space":"%s","herdr.tab":"CTO"}}]}\\n' "$SPACE" "$SPACE" "$SPACE"
+    elif [[ \${1-} != send ]]; then
+      false
+    fi
+  fi
+}`;
   const env = { HOME: home, PATH: bin, DF_NODE: process.execPath, DF_ARCHIVE_DB: join(home, 'archive'),
     DF_BOARD_TASKS: join(home, 'tasks'), DF_OWNER_SESSION: 'owner', DF_TELEMETRY: join(home, 'rows'),
-    DF_ALLOW_RELEASE_LOOKUP: '1', DF_CTO_ADDR: 't7', DF_CTO_SPACE: 'control', CALLS: calls, SPACE: 'control' };
+    DF_ALLOW_RELEASE_LOOKUP: '1', DF_CTO_SPACE: 'control', CALLS: calls, SPACE: 'control',
+    'BASH_FUNC_hc%%': hcFunction };
   const db = new DatabaseSync(env.DF_ARCHIVE_DB);
   db.exec('CREATE TABLE messages(session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at TEXT)');
   db.close();
@@ -283,9 +347,15 @@ test('hook archives private reports; only an actionable --send contacts the pinn
   env.SPACE = 'wrong';
   assert.notEqual(run('--send').status, 0);
   env.SPACE = 'control';
+  const missingSpace = env.DF_CTO_SPACE;
+  delete env.DF_CTO_SPACE;
+  assert.match(run('--send').stderr, /cto_target_missing/);
+  env.DF_CTO_SPACE = '@CTO_SPACE@';
+  assert.match(run('--send').stderr, /cto_target_missing/);
+  env.DF_CTO_SPACE = missingSpace;
   ok('--send');
   assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)), [
-    ['get', '--json', '--', 't7'], ['get', '--json', '--', 't7'], ['send', 't7', '--', preview],
+    ['ls', '--json'], ['ls', '--json'], ['send', 't7', '--', preview],
   ]);
   writeFileSync(env.DF_TELEMETRY, '{bad');
   assert.notEqual(run('--send').status, 0);
@@ -302,4 +372,191 @@ test('hook archives private reports; only an actionable --send contacts the pinn
   assert.match(combined, /herdr-core.*1\.0\.0.*2\.0\.0/);
   assert.match(combined, /Never hide failed checks\./);
   assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 3);
+  delete env.DF_ALLOW_RELEASE_LOOKUP;
+  const offline = ok('--offline');
+  assert.match(offline, /Never hide failed checks\./);
+  assert.doesNotMatch(offline, /herdr-core.*2\.0\.0/);
+  assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 3);
+});
+
+test('dream reports are evidence only when committed; rollbacks are counted, malformed learned rejected', () => {
+  const entry = (id, quote) => ({ kind: 'owner', id, quote, at: now });
+  const committed = { rolledBack: false, learned: ['a', 'b'].map(id => entry(id, 'Never omit receipts.')) };
+  const rolledBack = { rolledBack: true, collected: [entry('b', 'Never run checks.')] };
+  const report = weeklyAudit({ now, dream: [committed, rolledBack, rolledBack] });
+  assert.equal(report.dreamRollbacks, 2);
+  assert.deepEqual(report.proposals.filter(p => p.kind === 'taste_rule').map(p => p.text), ['Never omit receipts.']);
+  assert.equal(weeklyAudit({ now }).dreamRollbacks, 0);
+  for (const bad of [{ rolledBack: false }, { rolledBack: false, learned: {} }, { rolledBack: false, learned: 'x' },
+    { rolledBack: 'yes', learned: [] }, null, [], 'x']) {
+    assert.throws(() => weeklyAudit({ now, dream: [bad] }), /dream_report_invalid/);
+  }
+});
+
+const parityReport = overrides => ({ schema: 'df-canon-parity.v1', ok: false, expectedDigest: 'a'.repeat(64),
+  matchedHosts: ['cloud-hub'], driftHosts: ['cloud-worker'], missingHosts: ['laptop'],
+  perHostDiffs: { 'cloud-worker': { added: [], missing: [], changed: ['AGENTS.md'] } }, ...overrides });
+
+test('multi-host canon drift is a priority-1 owner finding, never an automatic canon edit', async () => {
+  const { buildCtoEvolutionBrief } = await import('./df-weekly-audit.mjs');
+  const report = weeklyAudit({ now, canonReports: [parityReport()] });
+  const finding = report.proposals.find(p => p.kind === 'canon_drift');
+  assert.equal(finding.priority, 1);
+  assert.equal(finding.status, 'pending_owner_approval');
+  assert.deepEqual(finding.evidence.driftHosts, ['cloud-worker']);
+  assert.deepEqual(finding.evidence.missingHosts, ['laptop']);
+  assert.match(finding.acceptance, /never edit host canon/i);
+  const brief = buildCtoEvolutionBrief(report);
+  assert.match(brief, /Canon delivery drift/);
+  assert.match(brief, /cloud-worker/);
+  assert.match(brief, /laptop/);
+  assert.deepEqual(report.canonReports.length, 1);
+  // A clean parity report produces no finding and no brief section.
+  const hosts = ['cloud-hub', 'cloud-worker', 'laptop'];
+  const cleanDiffs = Object.fromEntries(hosts.map(host => [host, { added: [], missing: [], changed: [] }]));
+  const clean = weeklyAudit({ now, canonReports: [parityReport({ ok: true, matchedHosts: hosts,
+    driftHosts: [], missingHosts: [], perHostDiffs: cleanDiffs })] });
+  assert.equal(clean.proposals.some(p => p.kind === 'canon_drift'), false);
+  assert.equal(buildCtoEvolutionBrief(clean), null);
+  for (const bad of [null, {}, { ...parityReport(), schema: 'v0' }, parityReport({ ok: 'yes' }),
+    parityReport({ expectedDigest: 'xyz' }), parityReport({ driftHosts: 'cloud-worker' }),
+    parityReport({ perHostDiffs: null }), parityReport({ perHostDiffs: { h: { added: [1], missing: [], changed: [] } } })]) {
+    assert.throws(() => weeklyAudit({ now, canonReports: [bad] }), /canon_report_invalid/);
+  }
+});
+
+test('contradictory or empty-coverage parity reports fail closed instead of suppressing drift findings', () => {
+  // ok true alongside non-empty drift or missing hosts is contradictory.
+  for (const bad of [parityReport({ ok: true }), parityReport({ ok: true, driftHosts: [] }),
+    parityReport({ ok: true, missingHosts: [] })]) {
+    assert.throws(() => weeklyAudit({ now, canonReports: [bad] }), /canon_report_invalid/);
+  }
+  // ok false with zero drift and zero missing is equally contradictory.
+  assert.throws(() => weeklyAudit({ now, canonReports: [parityReport({ driftHosts: [], missingHosts: [] })] }), /canon_report_invalid/);
+  // A report covering zero hosts at all is not evidence of parity.
+  for (const ok of [true, false]) {
+    assert.throws(() => weeklyAudit({ now, canonReports: [parityReport({ ok, matchedHosts: [],
+      driftHosts: [], missingHosts: [], perHostDiffs: {} })] }), /canon_report_invalid/);
+  }
+  // Missing-host-only partial coverage remains a valid drift finding input.
+  const partial = weeklyAudit({ now, canonReports: [parityReport({ driftHosts: [], missingHosts: ['laptop'], perHostDiffs: {} })] });
+  assert.deepEqual(partial.proposals.find(p => p.kind === 'canon_drift').evidence.missingHosts, ['laptop']);
+  assert.equal(weeklyAudit({ now, canonReports: [parityReport()] }).proposals.filter(p => p.kind === 'canon_drift').length, 1);
+});
+
+test('canon-report CLI surfaces drift in the audit and the brief, failing closed on malformed files', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-audit-canon-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const telemetry = join(dir, 'telemetry'), canon = join(dir, 'parity.json');
+  writeFileSync(telemetry, '');
+  writeFileSync(canon, JSON.stringify(parityReport()));
+  const run = (...args) => spawnSync(process.execPath, [auditCli, '--telemetry', telemetry, '--now', now, ...args], { encoding: 'utf8' });
+  const good = run('--canon-report', canon);
+  assert.equal(good.status, 0, good.stderr);
+  const report = JSON.parse(good.stdout);
+  assert.equal(report.proposals.find(p => p.kind === 'canon_drift')?.priority, 1);
+  const brief = JSON.parse(execFileSync(process.execPath, [auditCli, '--telemetry', telemetry, '--now', now, '--canon-report', canon, '--cto-brief']));
+  assert.equal(brief.actionable, true);
+  assert.match(brief.brief, /Canon delivery drift/);
+  writeFileSync(canon, JSON.stringify({ schema: 'wrong' }));
+  assert.notEqual(run('--canon-report', canon).status, 0);
+  writeFileSync(canon, '{bad');
+  assert.notEqual(run('--canon-report', canon).status, 0);
+});
+
+test('malformed dream input fails the CLI rather than silently dropping or accepting evidence', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-audit-dream-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const telemetry = join(dir, 'telemetry'), dream = join(dir, 'dream.json');
+  writeFileSync(telemetry, '');
+  const run = () => spawnSync(process.execPath, [auditCli, '--telemetry', telemetry, '--now', now, '--dream', dream], { encoding: 'utf8' });
+  writeFileSync(dream, JSON.stringify({ rolledBack: false, learned: { not: 'an array' } }));
+  assert.notEqual(run().status, 0);
+  writeFileSync(dream, JSON.stringify({ rolledBack: true, learned: 'ignored anyway' }));
+  const rolled = run();
+  assert.equal(rolled.status, 0, rolled.stderr);
+  assert.equal(JSON.parse(rolled.stdout).dreamRollbacks, 1);
+});
+
+test('hook runs with dynamic owner discovery, live Board feed, and forwarded canon drift', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'df-evolution-live-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  for (const cmd of ['bash', 'date', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'stat']) {
+    symlinkSync(`/usr/bin/${cmd}`, join(bin, cmd));
+  }
+  symlinkSync(process.execPath, join(bin, 'node'));
+  // The hook spawns child processes synchronously, so the fake Board feed must
+  // live in its own detached process to answer while the test process blocks.
+  const serverScript = join(home, 'board-server.mjs');
+  writeFileSync(serverScript, `import { createServer } from 'node:http';
+const server = createServer((req, res) => {
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({ tasks: [] }));
+});
+server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+`);
+  const { spawn } = await import('node:child_process');
+  const serverProc = spawn(process.execPath, [serverScript], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => serverProc.kill());
+  const port = await new Promise((resolve, reject) => {
+    let buf = '';
+    serverProc.stdout.on('data', chunk => {
+      buf += chunk;
+      const line = buf.split('\n')[0];
+      if (/^\d+$/.test(line.trim())) resolve(Number(line.trim()));
+    });
+    serverProc.on('exit', () => reject(new Error('board server died')));
+  });
+  const db = join(home, 'archive');
+  const archive = new DatabaseSync(db);
+  archive.exec('CREATE TABLE messages(session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at TEXT)');
+  archive.close();
+  const telemetry = join(home, 'rows');
+  writeFileSync(telemetry, '');
+  const env = { HOME: home, PATH: bin, DF_NODE: process.execPath, DF_ARCHIVE_DB: db, DF_TELEMETRY: telemetry };
+  const run = (...args) => spawnSync('/bin/bash', [hook, ...args], { env, encoding: 'utf8' });
+
+  // Neither snapshot nor live feed configured: fail closed before any work.
+  assert.match(run('--offline').stderr, /missing_config/);
+
+  // Live Board feed replaces the snapshot; owner session is discovered dynamically.
+  env.DF_BOARD_URL = `http://127.0.0.1:${port}`;
+  env.DF_BOARD_CHANNEL = 'darkfactory';
+  const live = run('--offline');
+  assert.equal(live.status, 0, live.stderr);
+
+  // A drifted parity report forwarded through DF_CANON_REPORT surfaces in the brief.
+  const canon = join(home, 'parity.json');
+  writeFileSync(canon, JSON.stringify({ schema: 'df-canon-parity.v1', ok: false, expectedDigest: 'a'.repeat(64),
+    matchedHosts: [], driftHosts: ['cloud-worker'], missingHosts: ['laptop'],
+    perHostDiffs: { 'cloud-worker': { added: [], missing: [], changed: ['AGENTS.md'] } } }));
+  env.DF_CANON_REPORT = canon;
+  const drifted = run('--offline');
+  assert.equal(drifted.status, 0, drifted.stderr);
+  assert.match(drifted.stdout, /Canon delivery drift/);
+  assert.match(drifted.stdout, /cloud-worker/);
+  // A malformed canon report fails the run closed.
+  writeFileSync(canon, '{bad');
+  assert.notEqual(run('--offline').status, 0);
+  writeFileSync(canon, JSON.stringify({ schema: 'df-canon-parity.v1', ok: true, expectedDigest: 'a'.repeat(64),
+    matchedHosts: ['cloud-hub', 'cloud-worker', 'laptop'], driftHosts: [], missingHosts: [], perHostDiffs: {} }));
+  const clean = run('--offline');
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.doesNotMatch(clean.stdout, /Canon delivery drift/);
+
+  // The pinned snapshot path still wins when both inputs exist.
+  env.DF_BOARD_TASKS = join(home, 'tasks');
+  writeFileSync(env.DF_BOARD_TASKS, '[]');
+  serverProc.kill();
+  const pinned = run('--offline');
+  assert.equal(pinned.status, 0, pinned.stderr);
+  // An explicit owner session pin is still accepted.
+  env.DF_OWNER_SESSION = 'owner';
+  assert.equal(run('--offline').status, 0);
+  // Unrendered placeholders count as unset, not as literal configuration.
+  env.DF_OWNER_SESSION = '@OWNER_SESSION@';
+  env.DF_CANON_REPORT = '@CANON_REPORT@';
+  assert.equal(run('--offline').status, 0);
 });

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadRoles } from '../herdr/roles-registry.mjs';
 import { loadConfig } from './config.mjs';
@@ -9,7 +9,14 @@ import { createHerdrQuizRelay } from './herdr-quiz-relay.mjs';
 import { createNeedsYouSync } from './needs-you-sync.mjs';
 import { createRouter } from './router.mjs';
 import { openStore } from './store.mjs';
-import { TelegramApi } from './telegram-api.mjs';
+import { TelegramApi, registerMenu } from './telegram-api.mjs';
+import { createCockpit } from './cockpit.mjs';
+import { acquireOwnerLock } from './quiet-digest.mjs';
+import { createInboxIntake, createAsrTranscriber } from './inbox.mjs';
+import { createAlertsRouter, seedTopicRoutes } from './alerts-router.mjs';
+import { createMissionPin } from './mission-pin.mjs';
+import { createHilbertHandoffServer } from './hilbert-handoff.mjs';
+import { createTelegramEcosystemTriage } from './ecosystem-triage.mjs';
 
 export async function pollOnce(store, api, signal) {
   const updates = await api.call('getUpdates', {
@@ -28,6 +35,7 @@ export async function dispatchOnce(store, api, signal) {
     store.markFailed(job, { code: 'telegram_rejected' });
     return true;
   }
+  if (store.claimPreviewSend?.(job) === false) return true;
   const cardGate = store.needsYou?.prepareDispatch?.(job);
   if (cardGate?.card && !cardGate.send) return true;
   const quizGate = store.herdrQuiz?.prepareDispatch?.(job);
@@ -41,7 +49,7 @@ export async function dispatchOnce(store, api, signal) {
       store.markFailed(job, error);
       return true;
     }
-    if (store.needsYou?.isCardSendJobKey?.(job.job_key) && error?.code === 'telegram_unavailable') {
+    if ((store.needsYou?.isCardSendJobKey?.(job.job_key) || job.job_key.startsWith('local:owner-preview:')) && error?.code === 'telegram_unavailable') {
       store.markFailed(job, error);
       return true;
     }
@@ -126,6 +134,50 @@ function snapshotImplFor(path) {
   };
 }
 
+function controlSnapshotImpl(config) {
+  if (config.TELEGRAM_CONTROL_SNAPSHOT) return snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT);
+  if (!config.DF_CONTROL_ROOM_URL) return async () => null;
+  return async () => {
+    const response = await fetch(new URL('/api/snapshot', config.DF_CONTROL_ROOM_URL), {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+    if (Number(response?.status) !== 200) return null;
+    const parsed = await response.json().catch(() => null);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  };
+}
+
+export async function automationPass(store, api, alertsRouter, missionPin, snapshotImpl) {
+  const snapshot = await snapshotImpl();
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
+  try {
+    const alerts = alertsRouter.processSnapshot(store, snapshot);
+    for (const failure of alerts.errors ?? []) console.error(`telegram_alert_skipped:${failure.taskId}:${failure.code}`);
+  } catch (error) {
+    console.error(`telegram_alerts_skipped:${error?.code ?? 'unknown'}`);
+  }
+  try {
+    const result = await missionPin.refresh(store, api, snapshot);
+    for (const failure of result.errors) console.error(`telegram_mission_skipped:${failure.project}:${failure.code}`);
+  } catch (error) {
+    console.error(`telegram_mission_skipped:${error?.code ?? 'unknown'}`);
+  }
+  return true;
+}
+
+async function automationLoop(store, api, alertsRouter, missionPin, snapshotImpl, signal) {
+  while (!signal.aborted) {
+    try {
+      await automationPass(store, api, alertsRouter, missionPin, snapshotImpl);
+    } catch (error) {
+      if (!signal.aborted) console.error(`telegram_automation_unavailable:${error?.code ?? 'unknown'}`);
+    }
+    await delay(30000, undefined, { signal }).catch(() => {});
+  }
+}
+
 export function rolesLoader(env) {
   return async path => {
     try {
@@ -149,11 +201,19 @@ export async function main(env = process.env) {
     process.exitCode = 78;
     return;
   }
-  let store;
+  let store, release;
   try {
+    if (typeof env.TELEGRAM_DB_PATH !== 'string' || !isAbsolute(env.TELEGRAM_DB_PATH)) {
+      throw Object.assign(new Error('invalid database path'), { code: 'store_insecure_or_missing' });
+    }
+    release = acquireOwnerLock(dirname(env.TELEGRAM_DB_PATH));
     store = openStore(env.TELEGRAM_DB_PATH, config);
   } catch (error) {
-    if (error?.code === 'store_insecure_or_missing') {
+    release?.();
+    if (error?.code === 'owner_busy') {
+      console.error('telegram_owner_busy');
+      process.exitCode = 1;
+    } else if (['owner_lock_insecure', 'store_insecure_or_missing'].includes(error?.code)) {
       console.error('config_insecure_or_missing');
       process.exitCode = 78;
     } else {
@@ -166,6 +226,19 @@ export async function main(env = process.env) {
   const stop = () => controller.abort();
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
+  try {
+    await runBridge(env, config, store, controller);
+  } catch {
+    console.error('telegram_bridge_failed');
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
+    try { store.close(); } finally { release(); }
+  }
+}
+
+async function runBridge(env, config, store, controller) {
   const api = new TelegramApi(config.token);
   const needsYouSync = config.DF_CONTROL_ROOM_URL ? createNeedsYouSync({
     store,
@@ -181,41 +254,83 @@ export async function main(env = process.env) {
   }) : null;
   const configHome = env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
   const stateHome = env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state');
+  const rolesPath = config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json');
+  const loadRolesImpl = rolesLoader(env);
+  const cockpit = createCockpit({
+    store, api, signal: controller.signal,
+    baseUrl: config.DF_CONTROL_ROOM_URL,
+    actionUrl: config.DF_CONTROL_ROOM_ACTION_URL,
+    writeToken: config.DF_CONTROL_ROOM_WRITE_TOKEN,
+    timeZone: config.TELEGRAM_DIGEST_TZ,
+    snapshotImpl: config.TELEGRAM_CONTROL_SNAPSHOT ? snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT) : undefined,
+    loadRegistry: () => loadRolesImpl(rolesPath),
+  });
+  const asrUrl = config.TELEGRAM_ASR_URL ?? 'http://127.0.0.1:44130/v1/audio/transcriptions';
+  const downloadFileImpl = async (telegramApi, fileId) => {
+    const info = await telegramApi.call('getFile', { file_id: fileId });
+    return telegramApi.download(info.file_path);
+  };
+  const inboxIntake = createInboxIntake({
+    stateDir: dirname(env.TELEGRAM_DB_PATH),
+    downloadFileImpl,
+    transcribeImpl: createAsrTranscriber({ asrUrl }),
+  });
+  const ecosystemTriage = createTelegramEcosystemTriage({
+    store,
+    stateDir: dirname(env.TELEGRAM_DB_PATH),
+    ownerId: config.ownerId,
+  });
+  const topicRoutesPath = config.TELEGRAM_TOPIC_ROUTES_JSON ?? join(configHome, 'darkfactory', 'telegram-topic-routes.json');
+  seedTopicRoutes(store, topicRoutesPath);
   const router = createRouter({
-    needsYouSync,
+    cockpit, needsYouSync,
     herdrQuizRelay,
-    rolesPath: config.TELEGRAM_ROLES_JSON ?? join(configHome, 'darkfactory', 'roles.json'),
+    inboxIntake,
+    ecosystemTriage,
+    rolesPath,
     hibernatedPath: join(stateHome, 'darkfactory', 'hibernator', 'hibernated-sessions.json'),
     inboxDir: config.TELEGRAM_INBOX_DIR ?? join(stateHome, 'darkfactory', 'telegram-inbox'),
-    asrUrl: config.TELEGRAM_ASR_URL ?? 'http://127.0.0.1:44130/v1/audio/transcriptions',
-    downloadFileImpl: async (telegramApi, fileId) => {
-      const info = await telegramApi.call('getFile', { file_id: fileId });
-      return telegramApi.download(info.file_path);
-    },
+    asrUrl,
+    downloadFileImpl,
     probeWorker: probeWorkerImpl(config.TELEGRAM_WORKER_PROBE_URL),
     wakeWorker: wakeWorkerImpl(config.TELEGRAM_WORKER_GCE_INSTANCE, config.TELEGRAM_WORKER_GCE_ZONE),
     snapshotImpl: snapshotImplFor(config.TELEGRAM_CONTROL_SNAPSHOT),
-    loadRolesImpl: rolesLoader(env),
+    workerSshHost: config.TELEGRAM_WORKER_SSH_HOST ?? null,
+    topicRoutesPath,
+    hilbertBotUsername: config.DF_HILBERT_BOT_USERNAME,
+    loadRolesImpl,
   });
+  const alertsRouter = createAlertsRouter({ routesPath: topicRoutesPath });
+  const missionPin = createMissionPin({ routesPath: topicRoutesPath });
+  const automationSnapshot = controlSnapshotImpl(config);
+  const { signal } = controller;
+  const running = [registerMenu(api, config, signal), pollLoop(store, api, router, signal),
+    dispatchLoop(store, api, signal), cockpit.digest.run(signal),
+    automationLoop(store, api, alertsRouter, missionPin, automationSnapshot, signal)];
+  if (config.DF_HILBERT_HANDOFF_PORT !== undefined) {
+    running.push((async () => {
+      const handoff = await createHilbertHandoffServer({
+        host: '127.0.0.1',
+        port: config.DF_HILBERT_HANDOFF_PORT,
+        token: config.DF_HILBERT_HANDOFF_TOKEN,
+        store,
+        stateDir: dirname(env.TELEGRAM_DB_PATH),
+        topicRoutesPath,
+        publishImpl: payload => api.call('sendMessage', payload, signal),
+        snapshotImpl: automationSnapshot,
+        signal,
+      });
+      await handoff.finished;
+    })());
+  }
+  if (needsYouSync) running.push(needsYouSync.run(signal));
+  if (herdrQuizRelay) running.push(herdrQuizRelay.run(signal));
   try {
-    const running = [pollLoop(store, api, router, controller.signal), dispatchLoop(store, api, controller.signal)];
-    if (needsYouSync) running.push(needsYouSync.run(controller.signal));
-    if (herdrQuizRelay) running.push(herdrQuizRelay.run(controller.signal));
-    try {
-      await Promise.all(running);
-    } finally {
-      controller.abort();
-      router.close();
-      await Promise.allSettled(running);
-    }
-  } catch {
-    console.error('telegram_bridge_failed');
-    process.exitCode = 1;
+    await Promise.all(running);
   } finally {
-    process.off('SIGTERM', stop);
-    process.off('SIGINT', stop);
+    controller.abort();
     router.close();
-    store.close();
+    await Promise.allSettled(running);
   }
 }
 

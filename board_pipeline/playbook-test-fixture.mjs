@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 
 const a = 'a'.repeat(64);
 const b = 'b'.repeat(64);
+const checklist = ['1440x900', '390x844'].map((viewport, index) => ({ viewport, png: index ? b : a,
+  action: 'open', expected: 'visible', observed: 'visible', consoleErrors: 0 }));
 const ARTIFACTS = {
   inventory: { inventory: a, items: 2, unresolved: 0 },
   'change-set': { diff: a, changed: 1, failedChecks: 0 },
-  'visual-report': { capture: a, width: 1280, height: 720, consoleErrors: 0, a11yViolations: 0 },
-  'satisfaction-report': { capture: a, viewports: 2, consoleErrors: 0, a11yViolations: 0,
+  'visual-report': { capture: a, checklist, consoleErrors: 0, a11yViolations: 0 },
+  'satisfaction-report': { capture: a, checklist, consoleErrors: 0, a11yViolations: 0,
     unstyledControls: 0, uncollapsedLongLists: 0, missingStates: 0, holdoutFailures: 0,
     satisfactionScore: 90 },
   conjecture: { statement: a, assumptions: b, bounded: true },
@@ -35,7 +37,7 @@ export const PLAYBOOK_TRIAD = Object.freeze({
 export function stageObservation({ binding, registryDigest, playbook, stage, verifier, model, inputArtifactDigest,
   skills_digest },
   { verdict = 'PASS', changes } = {}) {
-  const artifact = Buffer.from(JSON.stringify({ type: verifier, ...ARTIFACTS[verifier], ...changes }));
+  const artifact = Buffer.from(JSON.stringify({ type: verifier, ...ARTIFACTS[verifier], ...(ARTIFACTS[verifier].checklist ? { sha: binding.candidate_sha } : {}), ...changes }));
   return { binding, registryDigest, playbook, stage, verifier, model, inputArtifactDigest, skills_digest,
     verdict, artifact,
     artifactDigest: createHash('sha256').update(artifact).digest('hex') };

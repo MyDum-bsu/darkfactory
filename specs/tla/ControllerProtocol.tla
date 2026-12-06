@@ -57,7 +57,9 @@ vars == <<walVars, production, transientRecoveries>>
 Footprint(t) == CASE t = 1 -> {"src/a", "src/b"} [] t = 2 -> {"src/a"}
                   [] t = 3 -> {"docs"} [] OTHER -> {"src/a", "src/b", "docs"}
 ProductionFault == "none"  \* overridden one guard at a time by TLC config
-ProdInit == [held |-> {}, stage |-> "idle", attested |-> FALSE,
+ProdInit == [held |-> {}, writerLive |-> [t \in 1..4 |-> FALSE],
+             checked |-> "none", subject |-> "candidate", sealedBase |-> "none",
+             stage |-> "idle", attested |-> FALSE,
              reviewed |-> FALSE, protected |-> FALSE, approved |-> FALSE,
              head |-> "base", expected |-> "base", previous |-> "none",
              rebased |-> FALSE, smokeSha |-> "none"]
@@ -485,7 +487,7 @@ Reserve(t) ==
 HcLaunch ==
     /\ production.stage = "idle" /\ 1 \in production.held
     /\ \E ack \in BOOLEAN : production' = [production EXCEPT
-            !.stage = "launching", !.attested = ack]
+            !.stage = "launching", !.attested = ack, !.writerLive[1] = TRUE]
 HcReceipt ==
     /\ production.stage = "launching"
     /\ production.attested \/ ProductionFault = "hc"
@@ -495,12 +497,18 @@ HcReceipt ==
 \* before update-ref. A rebase creates a DIFFERENT subject needing fresh L1.
 Enqueue ==
     /\ production.stage = "working"
-    /\ \E reviewed, prot, approved, rebase \in BOOLEAN :
-        production' = [production EXCEPT !.stage = "queued", !.expected = production.head,
+    /\ \E reviewed, prot, approved \in BOOLEAN :
+        /\ ~reviewed \/ production.checked = production.subject \/ ProductionFault = "ReviewWithoutChecks"
+        /\ production' = [production EXCEPT !.stage = "queued", !.expected = production.head,
+            !.writerLive[1] = FALSE,
             !.reviewed = reviewed, !.protected = prot, !.approved = approved,
-            !.rebased = rebase, !.smokeSha = "candidate"]
-MergeUpdate ==
+            !.rebased = (production.subject = "rebased"), !.smokeSha = "candidate"]
+Seal ==
     /\ production.stage = "queued"
+    /\ production.expected = production.head \/ ProductionFault = "SealStaleBase"
+    /\ production' = [production EXCEPT !.stage = "sealed", !.sealedBase = production.head]
+MergeUpdate ==
+    /\ production.stage = "sealed"
     /\ production.reviewed \/ ProductionFault = "review"
     /\ ~production.protected \/ production.approved \/ ProductionFault = "owner"
     /\ production.expected = production.head \/ ProductionFault = "cas"
@@ -510,9 +518,15 @@ MergeUpdate ==
 
 ProductionNext ==
     \/ \E t \in 1..4 : Reserve(t)
-    \/ \E t \in production.held \ {1} : production' = [production EXCEPT !.held = @ \ {t}]
-    \/ HcLaunch \/ HcReceipt \/ Enqueue \/ MergeUpdate
-    \/ /\ production.stage = "queued" /\ production.head = "base"
+    \/ \E t \in production.held :
+        /\ ~production.writerLive[t] \/ ProductionFault = "ReleaseLiveWriter"
+        /\ production' = [production EXCEPT !.held = @ \ {t}]
+    \/ HcLaunch \/ HcReceipt \/ Enqueue \/ Seal \/ MergeUpdate
+    \/ /\ production.stage = "working" /\ production.subject = "candidate"
+       /\ production' = [production EXCEPT !.subject = "rebased"]
+    \/ /\ production.stage = "working"
+       /\ production' = [production EXCEPT !.checked = production.subject]
+    \/ /\ production.stage \in {"queued", "sealed"} /\ production.head = "base"
        /\ production' = [production EXCEPT !.head = "competing"]
     \/ /\ production.stage = "queued" /\ production.rebased /\ production.smokeSha # "rebased"
        /\ production' = [production EXCEPT !.smokeSha = "rebased"]
@@ -527,7 +541,10 @@ Spec == Init /\ [][Next]_vars
 
 ScopeLocksDisjoint == \A t, s \in production.held :
     t # s => Footprint(t) \cap Footprint(s) = {}
-HcReceiptAttested == production.stage \in {"working", "queued", "merged"} => production.attested
+WriterHoldsLock == \A t \in 1..4 : production.writerLive[t] => t \in production.held
+ReviewImpliesRequiredChecksOnSubject == production.reviewed => production.checked = production.subject
+SealImpliesCurrentBase == production.stage \in {"sealed", "merged"} => production.expected = production.sealedBase
+HcReceiptAttested == production.stage \in {"working", "queued", "sealed", "merged"} => production.attested
 MergeReviewed == production.stage = "merged" => production.reviewed
 MergeAuthorized == production.stage = "merged" /\ production.protected => production.approved
 MergeHeadCurrent == production.stage = "merged" => production.previous = production.expected

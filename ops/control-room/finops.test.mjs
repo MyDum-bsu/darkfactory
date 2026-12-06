@@ -117,6 +117,46 @@ test('finops: estimatedMonthCostEur считается из worker usage minutes
   }
 });
 
+test('finops: nested VM samples inherit their journal time and only their own state fields', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'finops-vm-samples-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml');
+  const workerUsagePath = join(dir, 'usage.json'), workerStatePath = join(dir, 'state.json');
+  await writeFile(budgetPath, 'compute_vms: [{ id: cloud-bb-worker, state: stopped }]');
+  const now = Date.parse('2026-11-24T12:00:00Z');
+  const stamp = new Date(now).toISOString();
+  const snapshot = createFinopsProvider({ budgetPath, workerUsagePath, workerStatePath, now });
+  async function sample(root, worker, state) {
+    await writeFile(workerUsagePath, JSON.stringify({ ...root, vms: {
+      'cloud-bb-worker': worker, 'cloud-bb-hub': {}, other: { runningMinutesMonth: 15 },
+    } }));
+    await writeFile(workerStatePath, JSON.stringify(state));
+    const snap = await snapshot();
+    assert.equal(snap.ok, true, snap.error);
+    return Object.fromEntries(snap.computeVms.map(vm => [vm.id, [vm.state, vm.claimedTasks, vm.usageUpdatedAt]]));
+  }
+  const state = { vmStatus: 'RUNNING', claimed: 5, hubStatus: 'TERMINATED', updatedAt: stamp };
+  assert.deepEqual(await sample({ updatedAt: now }, {}, state), {
+    'cloud-bb-worker': ['RUNNING', 5, stamp], 'cloud-bb-hub': ['TERMINATED', null, stamp],
+    other: [null, null, stamp],
+  });
+  const older = new Date(now - 180_000).toISOString();
+  assert.deepEqual((await sample({ updatedAt: now }, { state: 'STOPPED', claimedTasks: 0, updatedAt: older }, state))['cloud-bb-worker'],
+    ['STOPPED', 0, older]);
+  assert.deepEqual((await sample({}, {}, { status: 'RUNNING', claimed: 2, updatedAt: now }))['cloud-bb-worker'],
+    ['RUNNING', 2, stamp]);
+  assert.deepEqual((await sample({ updatedAt: now }, {}, { ...state, updatedAt: older }))['cloud-bb-worker'],
+    ['RUNNING', 5, older], 'new usage cannot refresh an old power state');
+  assert.deepEqual((await sample({ updatedAt: older }, { activeSlots: 0 }, state))['cloud-bb-worker'],
+    ['RUNNING', 5, older], 'new power state cannot refresh an old usage sample');
+  assert.deepEqual((await sample({ updatedAt: now }, {}, { vmStatus: 'RUNNING' }))['cloud-bb-worker'],
+    ['RUNNING', null, null], 'an undated power observation is not fresh');
+  assert.deepEqual((await sample({ updatedAt: now }, { activeSlots: 0 }, { ...state, claimed: '€0' }))['cloud-bb-worker'],
+    ['RUNNING', null, null], 'a malformed claim count cannot establish fresh idle telemetry');
+  assert.deepEqual((await sample({ updatedAt: now }, { state: [], claimedTasks: -1, updatedAt: 1e30 }, state))['cloud-bb-worker'],
+    [null, null, null], 'malformed live telemetry must not authorize actions via budget defaults');
+});
+
 test('finops: monthly VM spend draws recurring credits before finite credits', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'finops-credit-draw-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -632,5 +672,431 @@ workspace_links: {}
     assert.equal(busy.deadLoad.vms[0].idleWastePct, 20);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('V16-TEL-02: provenance metadata distinguishes manual_snapshot, vm_uptime_estimate, metered_api_log and blocks YAML spoofing', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'finops-prov-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml');
+  const usagePath = join(dir, 'cloud-worker-usage.json');
+  await writeFile(budgetPath, `version: 1
+currency: EUR
+usd_to_eur: 0.9
+verified_at: "2026-11-20"
+cloud_credits:
+  - id: dated_credit
+    label: Dated credit
+    remaining_eur: 100
+    verified_at: "2026-11-22"
+    source: metered
+    provenanceSource: bigquery_live
+  - id: inherited_credit
+    label: Inherited credit
+    remaining_eur: 50
+    provenanceSource:
+      - bigquery_live
+  - id: malformed_verified
+    label: Malformed verified
+    remaining_eur: 25
+    verified_at:
+      nested: secret-leak
+compute_vms:
+  - id: cloud-bb-worker
+    hourly_cost_eur: 1.0
+    metered: true
+    provenanceSource: bigquery_live
+`);
+  await writeFile(usagePath, JSON.stringify({
+    updatedAt: '2026-11-24T10:00:00Z',
+    runningMinutesToday: 30,
+    runningMinutesMonth: 120,
+  }));
+  const snap = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    now: new Date('2026-11-24T12:00:00Z'),
+  })();
+  assert.equal(snap.ok, true);
+  assert.deepEqual(snap.provenance.billing, {
+    source: 'vm_uptime_estimate',
+    verified_at: '2026-11-24T10:00:00Z',
+  });
+  assert.deepEqual(snap.provenance.vmSpend, {
+    source: 'vm_uptime_estimate',
+    verified_at: '2026-11-24T10:00:00Z',
+  });
+  assert.deepEqual(snap.provenance.apiSpend, {
+    source: 'metered_api_log',
+    verified_at: null,
+  });
+  assert.deepEqual(snap.totals.provenance, snap.provenance.billing);
+  assert.deepEqual(snap.spendDynamics.provenance, snap.provenance.billing);
+  assert.equal(snap.totals.vm_spend_eur, 2);
+  assert.equal(snap.totals.api_spend_usd, 0);
+  assert.equal(snap.totals.api_spend_eur, 0);
+
+  const dated = snap.cloudCredits.find(c => c.id === 'dated_credit');
+  assert.equal(dated.source, 'static');
+  assert.equal(dated.provenanceSource, 'manual_snapshot');
+  assert.equal(dated.verifiedAt, '2026-11-22');
+
+  const inherited = snap.cloudCredits.find(c => c.id === 'inherited_credit');
+  assert.equal(inherited.provenanceSource, 'manual_snapshot');
+  assert.equal(inherited.verifiedAt, '2026-11-20');
+
+  const malformed = snap.cloudCredits.find(c => c.id === 'malformed_verified');
+  assert.equal(malformed.provenanceSource, 'manual_snapshot');
+  assert.equal(malformed.verifiedAt, null);
+  assert.equal(JSON.stringify(snap).includes('secret-leak'), false);
+
+  const worker = snap.computeVms.find(v => v.id === 'cloud-bb-worker');
+  assert.equal(worker.source, 'metered');
+  assert.equal('provenanceSource' in worker, false);
+
+  // When a credit has null verifiedAt, credits block provenance is undated manual_snapshot.
+  assert.deepEqual(snap.provenance.credits, {
+    source: 'manual_snapshot',
+    verified_at: null,
+  });
+
+  // When all active credits have valid YAML verified_at dates, credits block carries earliest date.
+  const allDatedBudget = join(dir, 'dated.yaml');
+  await writeFile(allDatedBudget, `version: 1
+cloud_credits:
+  - id: a
+    remaining_eur: 10
+    verified_at: "2026-11-23"
+  - id: b
+    remaining_eur: 20
+    verified_at: "2026-11-21"
+`);
+  const datedSnap = await createFinopsProvider({
+    budgetPath: allDatedBudget,
+    workerUsagePath: join(dir, 'missing-usage.json'),
+    now: new Date('2026-11-24T12:00:00Z'),
+  })();
+  assert.deepEqual(datedSnap.provenance.credits, {
+    source: 'manual_snapshot',
+    verified_at: '2026-11-21',
+  });
+});
+
+test('V16-TEL-02: metered API spend sums telemetry pocket_usd, Hilbert and optional ledger while keeping subscriptions at $0 pocket', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'finops-api-spend-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml');
+  const usagePath = join(dir, 'usage.json');
+  const ledgerPath = join(dir, 'personal-intel-ledger.jsonl');
+  await writeFile(budgetPath, `version: 1
+usd_to_eur: 0.8
+compute_vms:
+  - id: cloud-bb-worker
+    hourly_cost_eur: 0.5
+    metered: true
+cloud_credits:
+  - id: gcp
+    remaining_eur: 100
+`);
+  await writeFile(usagePath, JSON.stringify({ runningMinutesMonth: 120, updatedAt: '2026-12-05T08:00:00Z' }));
+  await writeFile(ledgerPath, [
+    JSON.stringify({ ts: '2026-12-04T10:00:00Z', pocket_usd: 0.4, billing_mode: 'metered_api' }),
+    JSON.stringify({ ts: '2026-12-04T11:00:00Z', pocket_usd: 99, billing_mode: 'subscription' }),
+    JSON.stringify({ ts: '2026-11-30T23:59:59Z', pocket_usd: 50, billing_mode: 'metered_api' }),
+  ].join('\n') + '\n');
+
+  const provider = createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    apiLedgerPath: ledgerPath,
+    apiSpendProvider: async () => ({ pocket_usd: 0.1, verified_at: '2026-12-05T09:00:00Z' }),
+    now: new Date('2026-12-05T12:00:00Z'),
+  });
+
+  const snap = await provider({
+    telemetry: {
+      updatedAt: '2026-12-05T10:00:00Z',
+      attempts: [
+        {
+          taskId: '1',
+          endedAt: '2026-12-05T09:30:00Z',
+          cost: { api_equivalent_usd: 5.0, pocket_usd: 0, billing_mode: 'subscription' },
+        },
+        {
+          taskId: '2',
+          endedAt: '2026-12-05T09:45:00Z',
+          cost: { api_equivalent_usd: 1.25, pocket_usd: 1.25, billing_mode: 'metered_api' },
+        },
+        {
+          taskId: '3',
+          endedAt: '2026-11-15T09:45:00Z',
+          cost: { api_equivalent_usd: 10, pocket_usd: 10, billing_mode: 'metered_api' },
+        },
+      ],
+    },
+    hilbertTelemetry: {
+      updatedAt: '2026-12-05T11:00:00Z',
+      month: { pocket_usd: 0.75, api_equivalent_usd: 2.0 },
+    },
+  });
+
+  assert.equal(snap.ok, true);
+  assert.equal(snap.totals.vm_spend_eur, 1);
+  // 1.25 (telemetry metered) + 0.75 (hilbert month) + 0.40 (ledger) + 0.10 (apiSpendProvider) = 2.50 USD
+  assert.equal(snap.totals.api_spend_usd, 2.5);
+  assert.equal(snap.totals.api_spend_eur, 2);
+  assert.deepEqual(snap.provenance.apiSpend, {
+    source: 'metered_api_log',
+    verified_at: '2026-12-05T11:00:00Z',
+  });
+
+  // Subscription-only runs yield 0 pocket USD while recording verified_at.
+  const subOnly = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    now: new Date('2026-12-05T12:00:00Z'),
+  })({
+    telemetry: {
+      updatedAt: '2026-12-05T10:30:00Z',
+      attempts: [{
+        taskId: 'sub',
+        endedAt: '2026-12-05T10:00:00Z',
+        cost: { api_equivalent_usd: 12, pocket_usd: 0, billing_mode: 'subscription' },
+      }],
+    },
+  });
+  assert.equal(subOnly.totals.api_spend_usd, 0);
+  assert.equal(subOnly.totals.api_spend_eur, 0);
+  assert.deepEqual(subOnly.provenance.apiSpend, {
+    source: 'metered_api_log',
+    verified_at: '2026-12-05T10:30:00Z',
+  });
+
+  // Duplicate telemetry attempt identities are not double-counted; missing ledger is silent, symlink ledger alerts.
+  const ledgerLink = join(dir, 'ledger-link.jsonl');
+  await symlink(ledgerPath, ledgerLink);
+  const dupAttempt = {
+    taskId: '99', attemptId: 'att-99', epoch: 1,
+    endedAt: '2026-12-05T09:00:00Z',
+    cost: { api_equivalent_usd: 0.5, pocket_usd: 0.5, billing_mode: 'metered_api' },
+  };
+  const deduped = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    apiLedgerPath: join(dir, 'missing-ledger.jsonl'),
+    now: new Date('2026-12-05T12:00:00Z'),
+  })({ telemetry: { attempts: [dupAttempt, dupAttempt] } });
+  assert.equal(deduped.totals.api_spend_usd, 0.5);
+  assert.equal(deduped.alerts.some(a => a.resourceId === 'api_spend_ledger'), false);
+
+  const linkLedgerSnap = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    apiLedgerPath: ledgerLink,
+    now: new Date('2026-12-05T12:00:00Z'),
+  })();
+  assert.equal(linkLedgerSnap.ok, true);
+  assert.equal(linkLedgerSnap.totals.api_spend_usd, 0);
+  assert.equal(linkLedgerSnap.alerts.some(a => a.code === 'api_ledger_symlink_rejected'), true);
+});
+
+test('V16-TEL-02: BigQuery Billing adapter applies valid snapshots and fails closed on symlinks, size, non-files and bad schema', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'finops-bq-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml');
+  const usagePath = join(dir, 'cloud-worker-usage.json');
+  const defaultBqPath = join(dir, 'bigquery-billing-snapshot.json');
+  await writeFile(budgetPath, `version: 1
+currency: EUR
+usd_to_eur: 0.9
+verified_at: "2026-11-10"
+cloud_credits:
+  - id: gcp_welcome
+    total_eur: 270
+    remaining_eur: 269
+  - id: gcp_ultra_monthly
+    monthly_eur: 35
+    remaining_eur: 35
+compute_vms:
+  - id: cloud-bb-worker
+    hourly_cost_eur: 1
+    metered: true
+`);
+  await writeFile(usagePath, JSON.stringify({
+    runningMinutesToday: 30,
+    runningMinutesMonth: 60,
+    updatedAt: '2026-11-24T09:00:00Z',
+  }));
+
+  // 1. Absent file (ENOENT) falls back silently without any BigQuery alert.
+  const absentSnap = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    now: new Date('2026-11-24T12:00:00Z'),
+  })();
+  assert.equal(absentSnap.ok, true);
+  assert.equal(absentSnap.provenance.billing.source, 'vm_uptime_estimate');
+  assert.equal(absentSnap.provenance.credits.source, 'manual_snapshot');
+  assert.equal(absentSnap.alerts.some(a => a.resourceId === 'bigquery_billing'), false);
+
+  // 2. Valid BigQuery snapshot beside usage journal (default path) sets bigquery_live on billing/spend/matched credits.
+  await writeFile(defaultBqPath, JSON.stringify({
+    exported_at: '2026-11-24T11:30:00Z',
+    month_spend_eur: 14.5,
+    today_spend_eur: 1.25,
+    credits: [
+      { id: 'gcp_welcome', remaining_eur: 255.25, used_month_eur: 13.75 },
+    ],
+  }));
+  const partialBq = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    now: new Date('2026-11-24T12:00:00Z'),
+  })();
+  assert.equal(partialBq.ok, true);
+  assert.deepEqual(partialBq.provenance.billing, {
+    source: 'bigquery_live',
+    verified_at: '2026-11-24T11:30:00Z',
+  });
+  assert.deepEqual(partialBq.totals.provenance, partialBq.provenance.billing);
+  assert.deepEqual(partialBq.spendDynamics.provenance, partialBq.provenance.billing);
+  assert.equal(partialBq.totals.spentMonthCostEur, 14.5);
+  assert.equal(partialBq.totals.estimatedMonthCostEur, 14.5);
+  assert.equal(partialBq.estimatedMonthCostEur, 14.5);
+  assert.equal(partialBq.totals.spentTodayCostEur, 1.25);
+  assert.equal(partialBq.totals.vm_spend_eur, 1);
+
+  const welcome = partialBq.cloudCredits.find(c => c.id === 'gcp_welcome');
+  assert.equal(welcome.source, 'metered');
+  assert.equal(welcome.provenanceSource, 'bigquery_live');
+  assert.equal(welcome.verifiedAt, '2026-11-24T11:30:00Z');
+  assert.equal(welcome.remainingEur, 255.25);
+  assert.equal(welcome.usedMonthEur, 13.75);
+
+  const ultra = partialBq.cloudCredits.find(c => c.id === 'gcp_ultra_monthly');
+  assert.equal(ultra.provenanceSource, 'manual_snapshot');
+  assert.equal(ultra.verifiedAt, '2026-11-10');
+  // Unmatched active credit keeps credits block provenance honest as manual_snapshot.
+  assert.deepEqual(partialBq.provenance.credits, {
+    source: 'manual_snapshot',
+    verified_at: '2026-11-10',
+  });
+
+  // 3. Matching all active credits upgrades provenance.credits to bigquery_live; zero month spend is valid.
+  const allCreditsBqPath = join(dir, 'bq-all.json');
+  await writeFile(allCreditsBqPath, JSON.stringify({
+    verified_at: '2026-11-24T11:45:00Z',
+    month_spend_eur: 0,
+    credits: [
+      { id: 'gcp_welcome', remaining_eur: 269 },
+      { id: 'gcp_ultra_monthly', remaining_eur: 35 },
+    ],
+  }));
+  const allBq = await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    bigqueryBillingPath: allCreditsBqPath,
+    now: new Date('2026-11-24T12:00:00Z'),
+  })();
+  assert.equal(allBq.ok, true);
+  assert.equal(allBq.totals.spentMonthCostEur, 0);
+  assert.deepEqual(allBq.provenance.credits, {
+    source: 'bigquery_live',
+    verified_at: '2026-11-24T11:45:00Z',
+  });
+  // BigQuery snapshot with month_spend_eur only keeps todaySpend provenance as vm_uptime_estimate,
+  // whereas partialBq (which included today_spend_eur) marks todaySpend as bigquery_live.
+  assert.deepEqual(partialBq.provenance.todaySpend, {
+    source: 'bigquery_live',
+    verified_at: '2026-11-24T11:30:00Z',
+  });
+  assert.deepEqual(partialBq.totals.todayProvenance, partialBq.provenance.todaySpend);
+  assert.deepEqual(allBq.provenance.todaySpend, {
+    source: 'vm_uptime_estimate',
+    verified_at: '2026-11-24T09:00:00Z',
+  });
+  assert.deepEqual(allBq.totals.todayProvenance, allBq.provenance.todaySpend);
+  assert.equal(allBq.totals.remainingCreditsEur, 304);
+  assert.deepEqual(await createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    bigqueryBillingPath: allCreditsBqPath,
+    now: new Date('2026-11-24T12:00:00Z'),
+  })(), allBq);
+
+  // 4. Fail-closed checks: symlink, dangling symlink, directory, > 256 KiB, malformed JSON, bad schema.
+  // Also verify exact 256 KiB boundary succeeds and DF_BIGQUERY_BILLING_PATH env var works.
+  const exactPath = join(dir, 'bq-exact-256k.json');
+  const exactPrefix = '{"verified_at":"2026-11-24T11:45:00Z","month_spend_eur":2.5,"pad":"';
+  const exactSuffix = '"}';
+  await writeFile(exactPath, exactPrefix + 'a'.repeat(256 * 1024 - exactPrefix.length - exactSuffix.length) + exactSuffix);
+  const prevEnvBq = process.env.DF_BIGQUERY_BILLING_PATH;
+  process.env.DF_BIGQUERY_BILLING_PATH = exactPath;
+  try {
+    const envSnap = await createFinopsProvider({
+      budgetPath,
+      workerUsagePath: usagePath,
+      now: new Date('2026-11-24T12:00:00Z'),
+    })();
+    assert.equal(envSnap.ok, true);
+    assert.equal(envSnap.provenance.billing.source, 'bigquery_live');
+    assert.equal(envSnap.totals.spentMonthCostEur, 2.5);
+  } finally {
+    if (prevEnvBq === undefined) delete process.env.DF_BIGQUERY_BILLING_PATH;
+    else process.env.DF_BIGQUERY_BILLING_PATH = prevEnvBq;
+  }
+
+  const linkPath = join(dir, 'bq-link.json');
+  await symlink(allCreditsBqPath, linkPath);
+  const danglingLinkPath = join(dir, 'bq-dangling-link.json');
+  await symlink(join(dir, 'does-not-exist.json'), danglingLinkPath);
+  const dirPath = join(dir, 'bq-dir');
+  await mkdir(dirPath);
+  const largePath = join(dir, 'bq-large.json');
+  await writeFile(largePath, JSON.stringify({
+    verified_at: '2026-11-24T11:45:00Z',
+    month_spend_eur: 1,
+    pad: 'x'.repeat(256 * 1024),
+  }));
+  const badJsonPath = join(dir, 'bq-bad.json');
+  await writeFile(badJsonPath, '{broken');
+  const badSchemas = [
+    ['missing_ts', { month_spend_eur: 5 }],
+    ['non_iso_ts', { verified_at: 'yesterday', month_spend_eur: 5 }],
+    ['invalid_calendar_ts', { verified_at: '2026-02-30T00:00:00Z', month_spend_eur: 5 }],
+    ['missing_spend', { verified_at: '2026-11-24T11:45:00Z' }],
+    ['negative_spend', { verified_at: '2026-11-24T11:45:00Z', month_spend_eur: -1 }],
+    ['string_spend', { verified_at: '2026-11-24T11:45:00Z', month_spend_eur: '5' }],
+    ['bad_credit', { verified_at: '2026-11-24T11:45:00Z', month_spend_eur: 5, credits: [{ id: 'gcp_welcome', remaining_eur: -10 }] }],
+  ];
+
+  const badCases = [
+    ['symlink', linkPath, /symlink/],
+    ['dangling_symlink', danglingLinkPath, /symlink/],
+    ['directory', dirPath, /not_file/],
+    ['oversized', largePath, /too_large/],
+    ['malformed_json', badJsonPath, /invalid_json/],
+  ];
+  for (const [label, payload] of badSchemas) {
+    const file = join(dir, `bq-schema-${label}.json`);
+    await writeFile(file, JSON.stringify(payload));
+    badCases.push([label, file, /invalid_schema/]);
+  }
+
+  for (const [label, badPath, codePattern] of badCases) {
+    const fallback = await createFinopsProvider({
+      budgetPath,
+      workerUsagePath: usagePath,
+      bigqueryBillingPath: badPath,
+      now: new Date('2026-11-24T12:00:00Z'),
+    })();
+    assert.equal(fallback.ok, true, label);
+    assert.equal(fallback.provenance.billing.source, 'vm_uptime_estimate', label);
+    assert.equal(fallback.provenance.credits.source, 'manual_snapshot', label);
+    assert.equal(fallback.totals.spentMonthCostEur, 1, label);
+    assert.ok(
+      fallback.alerts.some(a => a.resourceId === 'bigquery_billing' && codePattern.test(a.code)),
+      `${label}: expected BigQuery alert matching ${codePattern}, got ${JSON.stringify(fallback.alerts)}`,
+    );
   }
 });

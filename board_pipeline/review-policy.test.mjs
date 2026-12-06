@@ -416,11 +416,11 @@ test('arbiter score: every ruling carries its own 1..5 integer without scoring c
   assert.equal(typeof reviewPolicy.validateArbiterScore, 'function', 'score validation belongs to arbitration');
   for (const decision of ['accept_with_notes', 'directed_rework', 'escalate_owner']) {
     for (const score of [1, 2, 3, 4, 5]) {
-      const ruling = Object.freeze({ decision, acceptor_score: score });
+      const ruling = Object.freeze({ decision, acceptor_score: score, rationale: 'Measured impact.' });
       assert.equal(reviewPolicy.validateArbiterScore(ruling), ruling);
     }
     for (const score of [undefined, null, 0, 6, 1.5, '5']) {
-      assert.throws(() => reviewPolicy.validateArbiterScore({ decision, acceptor_score: score }),
+      assert.throws(() => reviewPolicy.validateArbiterScore({ decision, acceptor_score: score, rationale: 'Measured impact.' }),
         { code: 'arbiter_score_invalid' });
     }
   }
@@ -434,7 +434,7 @@ test('scored arbiter binds the requested score to an attested ruling, not a crit
   const subject_digest = 'c'.repeat(64);
   const req = { task_id: '7', subject_digest, arbiter: SOL_ARBITER };
   for (const score of [3, 6]) {
-    const ruling = { subject_digest, decision: 'directed_rework', directive: 'Check bounds.', acceptor_score: score };
+    const ruling = { subject_digest, decision: 'directed_rework', directive: 'Check bounds.', acceptor_score: score, rationale: 'Incorrect bounds.' };
     const run = reviewPolicy.scoredArbiterRunner({ piRoot, sandbox: async opts => {
       assert.match(opts.argv.at(-1), /acceptor_score/);
       const message = { type: 'message_end', message: { role: 'assistant', ...SOL_ARBITER,
@@ -444,5 +444,55 @@ test('scored arbiter binds the requested score to an attested ruling, not a crit
     } });
     if (score === 3) assert.deepEqual(await run(req), { ...ruling, usage: null });
     else await assert.rejects(run(req), { code: 'arbiter_score_invalid' });
+  }
+});
+
+test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLevel, no fusion, admitted by isNeonArbiter', () => {
+  assert.equal(reviewPolicy.DEVIN_ISOLATION, 'docker-ro-pack+host-devin-landlock-ro-v1');
+  assert.equal(typeof reviewPolicy.isDevinReview, 'function');
+  assert.equal(typeof reviewPolicy.isDevinArbiter, 'function');
+  const expectedModels = [
+    ['claude-opus-5-5-high', 'high'],
+    ['claude-opus-5-5-medium', 'medium'],
+    ['claude-opus-5-5-xhigh', 'xhigh'],
+    ['claude-sonnet-5-5-high', 'high'],
+    ['claude-sonnet-5-5-medium', 'medium'],
+    ['gpt-6-2-astra-high', 'high'],
+    ['gpt-6-2-astra-medium', 'medium'],
+    ['gpt-6-2-sol-high', 'high'],
+    ['gpt-6-2-sol-medium', 'medium'],
+    ['swe-2-1-high', 'high'],
+    ['swe-2-1-medium', 'medium'],
+    ['swe-2-1-xhigh', 'xhigh'],
+    ['swe-2-high', 'high'],
+    ['swe-2-medium', 'medium'],
+  ];
+  assert.deepEqual(
+    new Set(reviewPolicy.APPROVED_DEVIN_CRITICS.map(pin => JSON.stringify([pin.provider, pin.model, pin.reasoningLevel]))),
+    new Set(expectedModels.map(([model, level]) => JSON.stringify(['devin', model, level]))),
+  );
+  assert.deepEqual(reviewPolicy.DEVIN_OPUS_CRITIC, {
+    provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high',
+  });
+  for (const pin of reviewPolicy.APPROVED_DEVIN_CRITICS) {
+    assert.equal(reviewPolicy.isDevinReview(pin), true, pin.model);
+    assert.equal(reviewPolicy.isDevinArbiter(pin), true, pin.model);
+    assert.equal(reviewPolicy.isDevinArbiter({ provider: 'devin', model: pin.model }), true, pin.model);
+    assert.equal(isNeonArbiter(pin), true, pin.model);
+    assert.equal(reviewPolicy.isDevinReview({ provider: 'devin', model: pin.model, reasoningLevel: 'low' }), false);
+    assert.equal(reviewPolicy.isDevinArbiter({ provider: 'devin', model: pin.model, reasoningLevel: 'low' }), false);
+  }
+  for (const bad of [
+    { provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium', reasoningLevel: 'high' },
+    { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' },
+    { provider: 'devin', model: 'swe-2-1-max', reasoningLevel: 'max' },
+    { provider: 'devin', model: 'swe-2-1-fake', reasoningLevel: 'high' },
+    { provider: 'DEVIN', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+    { provider: 'pi', model: 'devin/claude-opus-5-5-high', reasoningLevel: 'high' },
+    null,
+    undefined,
+  ]) {
+    assert.equal(reviewPolicy.isDevinReview(bad), false, JSON.stringify(bad));
+    assert.equal(reviewPolicy.isDevinArbiter(bad), false, JSON.stringify(bad));
   }
 });

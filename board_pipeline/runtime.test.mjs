@@ -4,10 +4,23 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { buildUiVisualL3Profile, evaluateSatisfactionReport, offlineDockerRunner, offlineVisualRunner } from './runtime.mjs';
 
 const IMAGE = `sha256:${'a'.repeat(64)}`;
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+
+function capture(width, height) {
+  const chunk = (type, data) => {
+    const bytes = Buffer.alloc(data.length + 12);
+    bytes.writeUInt32BE(data.length); bytes.write(type, 4); data.copy(bytes, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  };
+  const header = Buffer.alloc(13); header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8;
+  return Buffer.concat([PNG_1X1.subarray(0, 8), chunk('IHDR', header), chunk('IDAT', deflateSync(Buffer.alloc(height * (width + 1)))), chunk('IEND', Buffer.alloc(0))]);
+}
 
 async function temp(t, prefix) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
@@ -36,13 +49,13 @@ test('buildUiVisualL3Profile emits synthetic MO Tracker recipe with two viewport
   const profile = buildUiVisualL3Profile({ image: IMAGE, argv: ['node', 'visual-check.mjs'] });
   assert.equal(profile.id, 'mo-tracker-ui');
   assert.equal(profile.has_ui, true);
-  assert.deepEqual(profile.viewports.map(v => `${v.width}x${v.height}`), ['1440x900', '1024x768']);
+  assert.deepEqual(profile.viewports.map(v => `${v.width}x${v.height}`), ['1440x900', '390x844']);
   assert.equal(profile.database.kind, 'synthetic');
   assert.equal(profile.database.pii, false);
   assert.equal(profile.database.containerPath, '/tmp/mo-tracker-synthetic/tracker.db');
   assert.equal(profile.visual.env.MO_TRACKER_DB, '/tmp/mo-tracker-synthetic/tracker.db');
   assert.equal(profile.visual.env.MO_TRACKER_DATA, '/tmp/mo-tracker-synthetic');
-  for (const needle of ['1440x900', '1024x768', '--axe-core-dump', '/artifacts/axe-core.json',
+  for (const needle of ['1440x900', '390x844', '--axe-core-dump', '/artifacts/axe-core.json',
     '--capture-dir', '/artifacts/captures', 'loading,empty,error,ready']) {
     assert.ok(profile.visual.argv.includes(needle), needle);
   }
@@ -108,8 +121,17 @@ test('offline visual runner mounts validated holdouts read-only through injected
   await writeFile(join(holdouts, 'scenario.json'), '{"id":"s","assertions":{"unstyledControls":0}}');
   const artifactSource = join(root, 'artifact-source');
   await mkdir(join(artifactSource, 'captures'), { recursive: true });
-  await writeFile(join(artifactSource, 'captures', 'mo-tracker-1440x900.png'), PNG_1X1);
-  const artifactTar = execFileSync('tar', ['-C', artifactSource, '-cf', '-', '.'], { encoding: 'buffer' });
+  const checklist = [];
+  for (const [width, height] of [[1440,900], [390,844]]) {
+    const viewport = `${width}x${height}`;
+    const png = capture(width, height);
+    await writeFile(join(artifactSource, 'captures', `${viewport}.png`), png);
+    checklist.push({ viewport, png: createHash('sha256').update(png).digest('hex'), action: 'Open details', expected: 'Details visible', observed: 'Details visible', consoleErrors: 0 });
+  }
+  const report = { sha, checklist, a11yViolations: 0, unstyledControls: 0, uncollapsedLongLists: 0,
+    missingStates: 0, holdoutFailures: 0, satisfactionScore: 100 };
+  await writeFile(join(artifactSource, 'owner-preview.json'), JSON.stringify(report));
+  let artifactTar = execFileSync('tar', ['-C', artifactSource, '-cf', '-', '.'], { encoding: 'buffer' });
   const calls = [];
   const execDocker = async (file, args) => {
     calls.push([file, [...args]]);
@@ -126,8 +148,14 @@ test('offline visual runner mounts validated holdouts read-only through injected
   assert.equal(result.ok, true);
   assert.match(result.holdout_digest, /^[a-f0-9]{64}$/);
   assert.equal(result.holdout_files, 1);
-  assert.equal(result.capture_count, 1);
-  assert.equal((await readFile(join(result.capture_dir, 'mo-tracker-1440x900.png'))).equals(PNG_1X1), true);
+  assert.equal(result.capture_count, 2);
+  assert.deepEqual(result.ownerPreview?.checklist, checklist);
+  assert.equal((await readFile(join(result.capture_dir, '390x844.png'))).equals(capture(390,844)), true);
+  checklist[1].observed = 'Details still hidden';
+  await writeFile(join(artifactSource, 'owner-preview.json'), JSON.stringify(report));
+  artifactTar = execFileSync('tar', ['-C', artifactSource, '-cf', '-', '.'], { encoding: 'buffer' });
+  const mobileRed = await offlineVisualRunner(journal, { execDocker })({ task_id: '1674', worktree: repo, candidate_sha: sha }, { visual: profile.visual });
+  assert.equal(mobileRed.ok, false);
   const run = calls.find(([, args]) => args[0] === 'run')?.[1];
   assert.ok(run, 'docker run happened');
   assert.ok(run.includes(`type=bind,src=${holdouts},dst=/holdouts,readonly`));
@@ -172,7 +200,7 @@ test('offline visual runner rejects invalid capture bytes without leaving a part
 });
 
 test('evaluateSatisfactionReport is deterministic for boundary PASS and blocking counters', () => {
-  const pass = { viewports: ['1440x900', '1024x768'], consoleErrors: 0, a11yViolations: 0,
+  const pass = { viewports: ['1440x900', '390x844'], consoleErrors: 0, a11yViolations: 0,
     unstyledControls: 0, uncollapsedLongLists: 0, missingStates: 0, holdoutFailures: 0,
     satisfactionScore: 85 };
   assert.deepEqual(evaluateSatisfactionReport(pass).defects, []);

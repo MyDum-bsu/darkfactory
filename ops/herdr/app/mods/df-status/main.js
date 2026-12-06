@@ -1,6 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, theme, run, exec, setShared } from "herdr";
+import { checking, spaces, theme, run, exec, setShared, focused, nextCommand, notify } from "herdr";
+import { quoteSelectionIntoTerminal } from "../df-menu/quote.js";
 
 const SNAPSHOT_URL = "__DF_SNAPSHOT_URL__";
 const POLL_MS = 15000;
@@ -126,6 +127,23 @@ export default class DarkfactoryStatus extends View {
         await this.refresh();
         cx.notify();
         await cx.sleep(POLL_MS);
+      }
+    });
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "quote") {
+          const focus = focused();
+          const terminal = focus?.shown ?? focus?.terminal;
+          if (focus?.selection != null && typeof terminal === "string" && terminal.length) {
+            try {
+              await quoteSelectionIntoTerminal({ terminal, run, exec, notify });
+            } catch (error) {
+              notify({ title: "Quote failed", body: String(error?.message ?? error), level: "warning", timeout: 2500 });
+            }
+          }
+        }
+        cx.notify();
       }
     });
   }

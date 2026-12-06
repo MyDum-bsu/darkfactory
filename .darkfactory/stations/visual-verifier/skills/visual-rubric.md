@@ -11,7 +11,7 @@
 - `holdoutFailures`: failure on a rubric holdout scenario.
 
 ## Procedure
-1. Each viewport (≥2) gets a separate pass: structure, alignment, contrast.
+1. Verify desktop `1440x900` and mobile `390x844` separately. For each, inspect structure, alignment and contrast, then the live user action, expected and observed result, console error count and resulting PNG. The owner preview checklist must name the exact candidate SHA and both PNG digests. A missing row, wrong image dimensions or mobile-only failure blocks PASS.
 2. For every control in a capture answer: styled? all states? focus visible?
    No answer means the state is considered missing.
 3. satisfactionScore = weighted fraction of passed rubric items ×100; a score

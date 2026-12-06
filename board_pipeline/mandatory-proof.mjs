@@ -1,0 +1,146 @@
+// Trusted L1 orchestration. The worker supplies neither commands nor gate receipts.
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
+import { evaluateCrapGate, nodeTestArgv, runGateJob } from './crap-gate.mjs';
+import { evaluateMutationGate } from './mutation-gate.mjs';
+import { needsPanel } from './review-panel.mjs';
+import { reviewDiffStats } from './review-runner.mjs';
+import { offlineDockerRunner, unpackExact } from './runtime.mjs';
+import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
+
+const fail = reason => { throw new Error(reason); };
+const jsSource = p => /\.[cm]?js$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?js$/.test(p);
+const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
+
+export async function proofPlanFor(binding) {
+  const { changedPaths, changedLines, binary } = await reviewDiffStats(binding);
+  const scratch = await mkdtemp(join(tmpdir(), 'proof-plan-'));
+  try {
+    const root = join(scratch, 'tree');
+    await mkdir(root);
+    await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), root);
+    const report = analyzeBlastRadius({ repoRoot: root, changedPaths });
+    const high = needsPanel({ binary, changedLines, blastRadius: report }) || changedPaths.some(core);
+    return { ...diffTestPlan(report, binary), changedPaths, high };
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+async function approvedTests(profile, binding, git, plan) {
+  let tests = profile.proofTests;
+  if (tests === undefined) {
+    const list = JSON.parse(await git('show', `${binding.base_sha}:package.json`)).scripts?.test;
+    if (typeof list !== 'string' || !list.startsWith('node --test ')) fail('proof_test_list_required');
+    const tracked = (await git('ls-tree', '-rz', '--name-only', binding.base_sha)).split('\0').filter(Boolean);
+    tests = list.slice('node --test '.length).split(/\s+/).flatMap(p => {
+      if (!p.includes('*')) return [p];
+      if (!/^[\w./-]*\/\*\.test\.[cm]?js$/.test(p)) fail('proof_test_glob_invalid');
+      const [prefix, suffix] = p.split('*');
+      return tracked.filter(t => t.startsWith(prefix) && t.endsWith(suffix) && !t.slice(prefix.length).includes('/'));
+    });
+  }
+  nodeTestArgv(tests);
+  const affected = tests.filter(t => plan.affectedTests.includes(t));
+  return plan.suite === 'affected' && affected.length ? affected : tests;
+}
+
+// Serialized trusted program, run in a read-only, no-network container. Copy
+// only TLA modules; neither candidate Java classes nor check scripts execute.
+async function checkModels(cases) {
+  const fs = await import('node:fs/promises'), path = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+  const results = [];
+  for (const { model, cfg, invariant, fault } of cases) {
+    const source = path.resolve('/candidate', model), dir = path.dirname(source);
+    if (await fs.realpath(source) !== source || !(await fs.stat(source)).isFile()) throw Error('invalid_model');
+    const cwd = await fs.mkdtemp('/tmp/proof-');
+    try {
+      for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+        if (!entry.name.endsWith('.tla')) continue;
+        if (!entry.isFile()) throw Error('invalid_model_module');
+        await fs.copyFile(path.join(dir, entry.name), path.join(cwd, entry.name));
+      }
+      await fs.writeFile(path.join(cwd, 'Proof.cfg'), cfg);
+      const r = spawnSync('java', ['-XX:+UseParallelGC', '-XX:ActiveProcessorCount=2', '-Xmx512m', '-jar',
+        process.env.TLA_TOOLS_JAR, '-workers', '1', '-deadlock', '-config', 'Proof.cfg', path.basename(model)],
+        { cwd, encoding: 'utf8', timeout: 25000, maxBuffer: 4 << 20 });
+      const output = r.stdout + r.stderr;
+      const violations = [...output.matchAll(/Invariant (\w+) is violated\./g)].map(m => m[1]);
+      const ok = invariant ? r.status === 12 && violations.length === 1 && violations[0] === invariant :
+        r.status === 0 && output.includes('No error has been found');
+      results.push({ model, invariant, fault, code: r.status, ok });
+    } finally { await fs.rm(cwd, { recursive: true, force: true }); }
+  }
+  console.log(JSON.stringify(results));
+}
+
+async function tlcProof(binding, profile, models, io) {
+  const recipe = profile.checks?.find(r => (r.l1Profile ?? profile.l1Profile ?? profile.l1Default) === 'tla-node');
+  if (!recipe) fail('tlc_recipe_missing');
+  const cases = [];
+  for (const model of models) {
+    if (!/^(?:[\w.-]+\/)*[A-Za-z][\w]*\.tla$/.test(model)) fail('tlc_model_invalid');
+    const named = model.startsWith('specs/tla/') && model === `specs/tla/${basename(model)}` &&
+      await trustedModelCases(basename(model, '.tla'));
+    const cfg = named || [{ cfg: await io.git('show', `${binding.base_sha}:${model.slice(0, -4)}.cfg`) }];
+    if (!cfg[0].cfg.trim()) fail('tlc_config_missing');
+    cases.push(...cfg.map(c => ({ model, ...c })));
+  }
+  const check = offlineDockerRunner(io.journal, io);
+  const result = await check(binding, { l1Profile: 'tla-node', check: { ...recipe, cwd: '.',
+    argv: ['node', '--input-type=module', '-e', `await (${checkModels})(${JSON.stringify(cases)})`] } });
+  if (!result.ok) fail('tlc_runner_failed');
+  const log = await readFile(join(io.journal, result.evidence.file), 'utf8');
+  const rows = JSON.parse(log.trimEnd().split('\n').at(-1));
+  if (!Array.isArray(rows) || rows.length !== cases.length || !rows.every((r, i) => r.model === cases[i].model &&
+    r.invariant === cases[i].invariant && r.ok === true && r.code === (r.invariant ? 12 : 0))) fail('tlc_case_failed');
+  return { ...result, base_sha: binding.base_sha, models: rows.filter(r => !r.invariant), mutants: rows.filter(r => r.invariant) };
+}
+
+export async function mandatoryProof(binding, profile, io) {
+  const plan = io.plan ?? await proofPlanFor(binding);
+  const proof = { sha: binding.candidate_sha, base_sha: binding.base_sha, plan, required: [] };
+  if (plan.changedPaths.some(jsSource)) {
+    const recipe = profile.checks?.find(r => (r.l1Profile ?? profile.l1Profile ?? 'node') === 'node') ?? profile.checks?.[0];
+    const job = { ...binding, image: recipe?.image, mounts: recipe?.mounts, timeoutMs: recipe?.timeoutMs,
+      l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan) };
+    proof.required.push('crap');
+    proof.crap = await runGateJob(job, evaluateCrapGate, io);
+    if (plan.high) {
+      proof.required.push('mutation');
+      if (proof.crap.ok) proof.mutation = await runGateJob(job, (subject, run) =>
+        evaluateMutationGate({ ...subject, riskLevel: 'high' }, run), io);
+    }
+  }
+  const models = plan.changedPaths.filter(p => p.endsWith('.tla'));
+  if (models.length) {
+    proof.required.push('tlc');
+    proof.tlc = await tlcProof(binding, profile, models, io);
+  }
+  return proof;
+}
+
+export function verifyMandatoryProof(proof, binding) {
+  if (proof?.sha !== binding.candidate_sha || proof.base_sha !== binding.base_sha || !Array.isArray(proof.required)) return false;
+  const paths = proof.plan?.changedPaths;
+  if (!Array.isArray(paths) || !paths.every(p => typeof p === 'string') || typeof proof.plan.high !== 'boolean') return false;
+  const models = paths.filter(p => p.endsWith('.tla'));
+  const js = paths.some(jsSource);
+  const required = [...(js ? ['crap'] : []), ...(js && proof.plan.high ? ['mutation'] : []), ...(models.length ? ['tlc'] : [])];
+  if (JSON.stringify(proof.required) !== JSON.stringify(required)) return false;
+  return required.every(key => {
+    const r = proof[key];
+    if (r?.ok !== true || r.sha !== proof.sha || r.base_sha !== proof.base_sha) return false;
+    switch (key) {
+      case 'crap': return Array.isArray(r.functions) && r.functions.every(f => Number.isFinite(f.crap) && f.crap >= 0 && f.crap <= 30);
+      case 'mutation': return Number.isSafeInteger(r.total) && r.total > 0 && Number.isSafeInteger(r.killed) &&
+        r.killed <= r.total && 5 * r.killed >= 4 * r.total;
+      case 'tlc': return Array.isArray(r.models) && models.every(model => r.models.some(m => m.model === model && m.ok === true && m.code === 0)) &&
+        Array.isArray(r.mutants) && r.mutants.every(m => m.ok === true && m.code === 12 && m.invariant) &&
+        models.every(model => JSON.stringify(r.mutants.filter(m => m.model === model).map(m => m.invariant)) ===
+          JSON.stringify(expectedMutants(model)));
+      default: return false;
+    }
+  });
+}

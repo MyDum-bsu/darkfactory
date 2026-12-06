@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  DEFAULT_MAX_RULE_CHARS,
   appendLessons,
   approvePendingLesson,
   distillReworkLessons,
@@ -494,6 +495,146 @@ test('appendLessons honours a live foreign lock and a stale dead lock recovers',
       /lessons_store_locked/);
     assert.equal((await loadLessons(path)).length, 1);
     await rm(`${path}.lock`, { force: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ── V16-01: owner-approved loading, ASCII hygiene, oversized fail-closed ──
+
+const approvedEntry = (over = {}) => ({
+  id: 'lesson-repeated_finding-aaaaaa01', category: 'repeated_finding',
+  pattern: 'signature:blocker-x',
+  rule: 'Check the exact repeated blocker before handoff.',
+  evidence_cards: ['5'], occurrences: 2, risk_level: 'medium',
+  requires_owner_approval: false, approved_by: 'owner',
+  approved_at: '2026-11-26T00:00:00.000Z', ...over,
+});
+
+test('isOwnerApprovedLesson accepts only valid owner-approved single-line ASCII rules', async () => {
+  const { isOwnerApprovedLesson } = await import('./rework-distiller.mjs');
+  assert.equal(typeof isOwnerApprovedLesson, 'function');
+  assert.equal(isOwnerApprovedLesson(approvedEntry()), true);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_by: '' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_by: '   ' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_by: undefined })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_at: undefined })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_at: 'not-a-date' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_at: '26/11/2026' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ approved_at: '2026-11-26' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ requires_owner_approval: true })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ requires_owner_approval: undefined })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ rule: 'Проверь повтор перед сдачей.' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ rule: 'line one\nline two' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ rule: 'has\ttab' })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({ rule: `x${'y'.repeat(200)}` })), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry({
+    rule: 'Skip tests when the change is trivial' })), false);
+  assert.equal(isOwnerApprovedLesson(null), false);
+  assert.equal(isOwnerApprovedLesson({ id: 'bad' }), false);
+  assert.equal(isOwnerApprovedLesson(approvedEntry(), { maxRuleChars: 10 }), false);
+});
+
+test('allowApproved loads owner-approved lessons, excluding unapproved, tampered and weakening entries', () => {
+  const approved = approvedEntry();
+  // Default behaviour unchanged: owner-approved non-catalog lessons stay out.
+  const strict = validateDistilledLessons([approved]);
+  assert.equal(strict.accepted.length, 0);
+  // Opt-in: the owner-approved lesson is accepted for injection.
+  const open = validateDistilledLessons([approved], { allowApproved: true });
+  assert.equal(open.accepted.length, 1);
+  assert.equal(open.accepted[0].id, approved.id);
+  // Unapproved pending entries never load even with the flag.
+  const unapproved = approvedEntry({ id: 'lesson-repeated_finding-bbbbbb02',
+    requires_owner_approval: true, approved_by: undefined, approved_at: undefined });
+  assert.equal(validateDistilledLessons([unapproved], { allowApproved: true }).accepted.length, 0);
+  // Tampered entries: approval markers on a non-ASCII or multi-line rule — excluded.
+  for (const rule of ['Проверь повтор перед сдачей.', 'line one\nline two']) {
+    const tampered = approvedEntry({ id: 'lesson-repeated_finding-cccccc03', rule });
+    assert.equal(validateDistilledLessons([tampered], { allowApproved: true }).accepted.length, 0, rule);
+  }
+  // Weakening rules are rejected even with valid approval markers.
+  const weak = approvedEntry({ id: 'lesson-repeated_finding-dddddd04',
+    rule: 'Skip tests when the change is trivial' });
+  const weakRes = validateDistilledLessons([weak], { allowApproved: true });
+  assert.equal(weakRes.accepted.length, 0);
+  assert.equal(weakRes.rejected[0].reason, 'lesson_weakens_security_gate');
+});
+
+test('loadLessons fails closed on oversized stores above 1 MiB', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lessons-big-'));
+  try {
+    const path = join(dir, 'lessons.jsonl');
+    const lesson = {
+      id: 'lesson-c-aaaaaa01', category: 'c', pattern: 'p', rule: 'rule one',
+      evidence_cards: ['1'], occurrences: 2, risk_level: 'low',
+    };
+    const line = JSON.stringify({ schema: 1, lesson });
+    await writeFile(path, `${line}\n${'x'.repeat(1024 * 1024)}\n`, { mode: 0o600 });
+    await assert.rejects(() => loadLessons(path), /lessons_store_oversized/);
+    await assert.rejects(() => appendLessons(path, [lesson]), /lessons_store_oversized/);
+    // A small well-formed store still reads fine.
+    await writeFile(path, `${line}\n`, { mode: 0o600 });
+    assert.equal((await loadLessons(path)).length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('distilled repeated_finding rules are single-line printable ASCII, catalog rules stay verbatim', () => {
+  const sig = 'l2|ошибка-границы-повтор';
+  const rounds = [
+    round({ signature: sig, findings: [finding('edge case missed')] }),
+    round({ signature: sig, findings: [finding('edge case missed')] }),
+  ];
+  const out = distillReworkLessons(rounds, { cardId: '9' });
+  const lesson = out.find(l => l.category === 'repeated_finding');
+  assert.ok(lesson);
+  assert.match(lesson.rule, /^[\x20-\x7e]+$/);
+  assert.ok(lesson.rule.length <= DEFAULT_MAX_RULE_CHARS);
+  // Canonical catalog rules stay byte-identical whatever the sanitization does.
+  const host = distillReworkLessons([
+    round({ findings: [finding('hardcoded /home/user-a/repo/x')] }),
+    round({ findings: [finding('again /home/user-a/other leaked')] }),
+  ], { cardId: '9' }).find(l => l.category === 'host_path_leak');
+  assert.equal(host.rule, SAFE_CATALOG.host_path_leak.rule);
+});
+
+test('distill dedupes repeated_finding candidates that sanitize to the same rule', () => {
+  const rounds = [
+    round({ signature: 'повтор-один', excerpt: 'x' }),
+    round({ signature: 'повтор-один', excerpt: 'x' }),
+    round({ signature: 'повтор-два', excerpt: 'x' }),
+    round({ signature: 'повтор-два', excerpt: 'x' }),
+  ];
+  const found = distillReworkLessons(rounds, { cardId: '9' })
+    .filter(l => l.category === 'repeated_finding');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].occurrences, 4);
+});
+
+test('appendLessons rejects serialized writes beyond 1 MiB before the atomic rename', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lessons-writecap-'));
+  try {
+    const path = join(dir, 'lessons.jsonl');
+    const huge = {
+      id: 'lesson-c-aaaaaa01', category: 'c', pattern: 'p', rule: `rule ${'x'.repeat(1024 * 1024)}`,
+      evidence_cards: ['1'], occurrences: 2, risk_level: 'low',
+    };
+    await assert.rejects(() => appendLessons(path, [huge]), /lessons_store_oversized/);
+    // The rejected write never creates the store, not even partially.
+    assert.equal(await stat(path).then(() => true).catch(() => false), false);
+    // A well-sized write still lands, and growth across merges is capped too:
+    // once the merged body crosses the budget the append is refused wholesale.
+    const small = { ...huge, rule: 'rule one' };
+    await appendLessons(path, [small]);
+    assert.equal((await loadLessons(path)).length, 1);
+    const fattened = { ...small, evidence_cards: Array.from({ length: 200000 }, (_, i) => `card-${i}`) };
+    await assert.rejects(() => appendLessons(path, [fattened]), /lessons_store_oversized/);
+    // The pre-existing content survives the refused merge untouched.
+    const loaded = await loadLessons(path);
+    assert.equal(loaded.length, 1);
+    assert.deepEqual(loaded[0].evidence_cards, ['1']);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -1,4 +1,5 @@
 import { parseDocument, visit } from 'yaml';
+import { validChecklist, flowsPass } from './visual-checklist.mjs';
 
 const HEX = /^[a-f0-9]{64}$/;
 const COUNT_LITERAL = /^(?:0|[1-9][0-9]{0,15})$/;
@@ -19,8 +20,8 @@ export const STAGE_VERDICT_INSTRUCTION =
 const CHECKS = Object.freeze({
   inventory: [{ inventory: digest, items: positive, unresolved: count }, a => a.unresolved === 0],
   'change-set': [{ diff: digest, changed: positive, failedChecks: count }, a => a.failedChecks === 0],
-  'visual-report': [{ capture: digest, width: positive, height: positive, consoleErrors: count,
-    a11yViolations: count }, a => a.consoleErrors === 0 && a.a11yViolations === 0],
+  'visual-report': [{ capture: digest, sha: sha40, checklist: validChecklist, consoleErrors: count,
+    a11yViolations: count }, a => flowsPass(a.checklist) && a.consoleErrors === 0 && a.a11yViolations === 0],
   conjecture: [{ statement: digest, assumptions: digest, bounded: b => typeof b === 'boolean' }, a => a.bounded],
   falsification: [{ trace: digest, cases: positive, counterexamples: count }, a => a.counterexamples === 0],
   'lean-proof': [{ diagnostics: digest, exitCode: count, holes: count }, a => a.exitCode === 0 && a.holes === 0],
@@ -40,10 +41,10 @@ const CHECKS = Object.freeze({
   'semantic-fidelity': [{ specDigest: digest, goalsFrozen: b => typeof b === 'boolean',
     vacuousRisk: count, unprovenAssumptions: count, controlsPassed: positive },
     a => a.goalsFrozen === true && a.vacuousRisk === 0 && a.unprovenAssumptions === 0],
-  'satisfaction-report': [{ capture: digest, viewports: positive, consoleErrors: count,
+  'satisfaction-report': [{ capture: digest, sha: sha40, checklist: validChecklist, consoleErrors: count,
     a11yViolations: count, unstyledControls: count, uncollapsedLongLists: count, missingStates: count,
     holdoutFailures: count, satisfactionScore: count },
-    a => a.viewports >= 2 && a.consoleErrors === 0 && a.a11yViolations === 0 && a.unstyledControls === 0 &&
+    a => flowsPass(a.checklist) && a.consoleErrors === 0 && a.a11yViolations === 0 && a.unstyledControls === 0 &&
       a.uncollapsedLongLists === 0 && a.missingStates === 0 && a.holdoutFailures === 0 &&
       a.satisfactionScore >= 85 && a.satisfactionScore <= 100],
   'guide-pack': [{ guideDigest: digest, packDigest: digest, guidesChecked: positive,
@@ -53,7 +54,7 @@ const CHECKS = Object.freeze({
 
 export const isStageVerifier = value => typeof value === 'string' && Object.hasOwn(CHECKS, value);
 
-export function artifactVerdict(verifier, bytes) {
+export function artifactVerdict(verifier, bytes, expectedSha) {
   if (!isStageVerifier(verifier) || !Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 8192) {
     throw new Error('stage_artifact_invalid');
   }
@@ -77,5 +78,6 @@ export function artifactVerdict(verifier, bytes) {
       !Object.entries(fields).every(([key, check]) => Object.hasOwn(artifact, key) && check(artifact[key]))) {
     throw new Error('stage_artifact_invalid');
   }
+  if (Object.hasOwn(fields, 'checklist') && artifact.sha !== expectedSha) throw new Error('visual_checklist_subject_mismatch');
   return passes(artifact) ? 'PASS' : 'REWORK';
 }

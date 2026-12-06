@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -7,6 +8,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { advance, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
+import { answerBytes, signedAnswerVerifier } from './question-gate.mjs';
+import { scopeLockedBoard } from './daemon.mjs';
+import { l1ScopeCandidates } from './run-isolated.mjs';
 import { nativeBoardPort } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
 import { memoryBoardSdk } from './board-test-fixture.mjs';
@@ -135,6 +139,7 @@ async function lab(t, finish = 'verified') {
     route, authorize: async () => true, state: { load: async () => structuredClone(stored), save: async value => { stored = structuredClone(value); } },
     board: nativeBoardPort(handle, { channel: 'pilot', lease: 30 }),
     bb: { async spawn() { effects.spawn++; return { threadId: 'thr_fixture' }; },
+      async freshRework(packet) { effects.feedback.push(packet); return { threadId: `thr_fresh${effects.feedback.length}` }; },
       async feedback(packet) { effects.feedback.push(packet); return { confirmed: true }; } },
     submissions: { async read(attempt, after) {
       if (turnSeq <= after) return;
@@ -226,6 +231,119 @@ async function queueLab(t, { finish = 'verified', owner = 'board:client', labels
     tick: () => advance(cfg), reset: () => { stored = undefined; } };
 }
 
+for (const [path, automatic, ruling] of [['docs/MVP_EVAL_REPORT.md', true], ['docs/config/settings.md', false],
+  ['snapshots/migrations/version.json', false], ['docs/not-cited.md', false], ['docs/denied.md', false, 'deny'],
+  ['docs/advisory.md', false, 'shadow']]) {
+  test(`scope expansion: first L1 failure, classified approval and durable scope (${path})`, async t => {
+    const x = await queueLab(t, { labels: { ...CONTRACT, allowed_paths: 'data/' } });
+    const cited = path === 'docs/not-cited.md' ? 'docs/other.md' : path;
+    const sha = 'b'.repeat(40);
+    x.cfg.verify = async () => ({ outcome: 'rework', reason: 'local_checks_failed', feedback: { scopeCandidates: [cited] } });
+    const principal = 'board:client';
+    x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot', isolatedQuestionOwner: true });
+    x.cfg.questionGate = { principal, ttlMs: 10000, now: () => 1000, capture: async () => sha };
+    let judged = 0;
+    x.cfg.scopeJudge = async ({ prompt }) => { judged++; return { outcome: 'RESOLVED', mode: ruling === 'shadow' ? 'shadow' : 'live',
+      citation: { verbatim_quote: ruling === 'deny' ? 'Decline' : prompt, source_id: 'verified-test-decision' } }; };
+    const journal = [];
+    x.cfg.auditScopeGrant = async receipt => journal.push(structuredClone(receipt));
+    const initial = await x.tick();
+    x.submit('b');
+    await x.tick();
+    assert.match(x.effects.feedback[0].evidence.directive, /scope_expansion_request/);
+    const read = x.cfg.submissions.read;
+    x.cfg.submissions.read = async (...args) => { const packet = await read(...args);
+      packet.submission.scope_expansion_request = { paths: [path], reason: 'Required output', evidence: `L1 cites ${path}` };
+      return packet; };
+    x.submit('b');
+    const after = await x.tick();
+    const wal = await x.cfg.state.load();
+    assert.equal(judged, automatic || ruling ? 1 : 0);
+    if (!automatic) {
+      assert.equal(after.phase, 'awaiting_answer');
+      assert.equal((await x.card(0)).blocked.kind, 'needs_input');
+      const [action] = wal.question.options;
+      assert.equal(action, `Approve +${path} & resume`);
+      assert.equal(wal.scopeAdditions, undefined);
+      if (path === 'docs/config/settings.md') {
+        const keys = generateKeyPairSync('ed25519');
+        const reply = { decision: action, answer: '' };
+        reply.signature = sign(null, answerBytes(wal.question, reply), keys.privateKey).toString('base64url');
+        Object.assign(x.cfg.questionGate, { canResume: async () => true, read: async () => reply,
+          verify: signedAnswerVerifier({ principal, publicKey: keys.publicKey.export({ type: 'spki', format: 'pem' }) }) });
+        assert.equal((await x.tick()).phase, 'resume_pending');
+        assert.equal((await x.tick()).phase, 'expanding_scope');
+        assert.equal((await x.tick()).phase, 'working');
+        assert.deepEqual((await x.cfg.state.load()).scopeAdditions, [path]);
+        assert.equal(x.effects.spawn, 1);
+      }
+    } else {
+      assert.equal(after.phase, 'working');
+      assert.equal(after.epoch, initial.epoch);
+      assert.deepEqual(wal.scopeAdditions, [path]);
+      assert.deepEqual(journal.map(({ sha, epoch, paths }) => ({ sha, epoch, paths })), [{ sha, epoch: initial.epoch, paths: [path] }]);
+      assert.equal((await x.cfg.board.labels(x.headId())).allowed_paths, 'data/');
+      assert.match((await x.cfg.board.labels(x.headId()))['factory.scope_expansion'], /docs\/MVP_EVAL_REPORT.md/);
+      x.cfg.submissions.read = read;
+      x.cfg.verify = async attempt => { assert.deepEqual(attempt.scopeAdditions, [path]); return { outcome: 'hold', reason: 'test_stop' }; };
+      x.submit('c'); await x.tick();
+      assert.equal((await x.cfg.state.load()).reason, 'test_stop');
+    }
+  });
+}
+
+test('an approval without a confirmed audit receipt cannot extend the WAL fence or notify the worker', async t => {
+  const x = await queueLab(t, { labels: { ...CONTRACT, allowed_paths: 'src/' } });
+  await x.tick();
+  const wal = await x.cfg.state.load();
+  await x.cfg.state.save({ ...wal, phase: 'expanding_scope', turnSeq: 1, scopeGrant: {
+    sha: 'b'.repeat(40), request: { paths: ['docs/a.md'], reason: 'update', evidence: 'failed assertion' },
+    approval: { citation: { source_id: 'test-decision' } } } });
+  x.cfg.auditScopeGrant = async () => { throw new Error('journal unavailable'); };
+  assert.equal((await x.tick()).reason, 'scope_receipt_unconfirmed');
+  assert.equal((await x.cfg.state.load()).scopeAdditions, undefined);
+  assert.equal((await x.cfg.board.labels(x.headId()))['factory.scope_expansion'], undefined);
+  assert.deepEqual(x.effects.feedback, []);
+});
+
+test('derived and approved scope reservations survive a controller restart without overlapping another slot', async t => {
+  const registry = await mkdtemp(join(tmpdir(), 'scope-grant-lock-'));
+  t.after(() => rm(registry, { recursive: true, force: true }));
+  const slot = (id, derivedPaths = []) => scopeLockedBoard({}, { registry, slot: id, repoId: 'repo', derivedPaths });
+  const original = { taskId: '1', contract: { allowed_paths: 'src/' } };
+  const other = allowed_paths => ({ taskId: '2', contract: { allowed_paths } });
+  await slot('a', ['docs/report.md']).resume(original);
+  await assert.rejects(slot('b').resume(other('docs/')), /scope_claim_conflict/);
+  await slot('b').resume(other('snapshots/x'));
+  const grant = { ...original, scopeAdditions: ['snapshots/x'] };
+  await assert.rejects(slot('a', ['docs/report.md']).resume(grant), /scope_claim_conflict/);
+  await slot('b').release({ taskId: '2' });
+  await slot('a', ['docs/report.md']).resume(grant);
+  await slot('a', ['docs/report.md']).resume(original);
+  await assert.rejects(slot('b').resume(other('snapshots/x')), /scope_claim_conflict/);
+});
+
+test('catch-22 detector reads only failed SHA-bound evidence and exact committed regular artifacts', async t => {
+  const tree = await mkdtemp(join(tmpdir(), 'scope-detect-'));
+  t.after(() => rm(tree, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: tree, encoding: 'utf8' });
+  git('init', '-q');
+  await mkdir(join(tree, 'docs'));
+  for (const path of ['report.md', 'allowed.md', 'derived.md']) await writeFile(join(tree, 'docs', path), 'committed');
+  await symlink('report.md', join(tree, 'docs/link.md'));
+  git('add', '.'); git('-c', 'user.email=test@example.org', '-c', 'user.name=Test', 'commit', '-qm', 'fixtures');
+  const binding = { task_id: '12', candidate_sha: git('rev-parse', 'HEAD').trim() };
+  const file = `checks-12-${binding.candidate_sha}-test.log`;
+  const log = 'setting up docs/report.md\n\x1b[31mAssertionError: expected docs/report.md vs docs/missing.md, docs/link.md, docs/derived.md, docs/allowed.md\x1b[0m';
+  await writeFile(join(tree, file), log);
+  const evidence = { file, sha256: createHash('sha256').update(log).digest('hex'), exit: 1 };
+  const check = () => l1ScopeCandidates({ binding, loc: { evidence: [evidence] }, git, root: tree,
+    allowedPaths: ['docs/allowed.md'], derivedPaths: ['docs/derived.md'] });
+  assert.deepEqual(await check(), ['docs/report.md']);
+  evidence.exit = 0; assert.deepEqual(await check(), []);
+  evidence.exit = 1; await writeFile(join(tree, file), log + 'more'); assert.deepEqual(await check(), []);
+});
+
 const CONTRACT = { spec_digest: 'a'.repeat(64), policy_digest: 'b'.repeat(64), repo_id: 'fixture-repo',
   profile_id: 'pilot' };
 
@@ -237,10 +355,10 @@ test('ready launches once, restart adopts the lease, red returns once and new SH
   assert.equal(x.effects.spawn, 1);
   x.submit('b');
   assert.equal((await x.tick()).phase, 'working');
-  assert.equal((await x.inspect()).state, 'claimed');
   assert.equal((await x.tick()).phase, 'working');
   assert.equal(x.effects.feedback.length, 1);
   assert.equal(x.effects.feedback[0].attempt.bb_thread_id, 'thr_fixture');
+  assert.equal((await x.inspect()).state, 'claimed');
   x.submit('c');
   assert.equal((await x.tick()).phase, 'done');
   assert.equal((await x.inspect()).result.sha, 'c'.repeat(40));
@@ -693,6 +811,49 @@ test('a fallback violating the triad is skipped, the route continues', async t =
   assert.equal(skipped.verdict, 'skipped');
   assert.match(skipped.reason, /^triad_violation:/);
   assert.equal(x.effects.spawn, 1);
+});
+
+test('repeated REVIEW_BLOCKED dispatches structured feedback to a fresh writer', async t => {
+  const x = await lab(t);
+  const replacements = [];
+  x.cfg.bb.freshRework = async packet => { replacements.push(packet); return { threadId: 'thr_fresh' }; };
+  await x.tick();
+  x.cfg.verify = async (_, submission) => ({ outcome: 'rework', reason: 'review_verdict:REVIEW_BLOCKED',
+    feedback: { findings: [{ file: submission.candidate_sha.slice(-1), actual: 'missing', expected: 'present' }] } });
+  for (const sha of [BAD1, BAD2]) { x.submit(sha); assert.equal((await x.tick()).phase, 'working'); }
+  assert.equal(replacements.length, 1);
+  assert.equal(x.effects.feedback.length, 1);
+  assert.equal(replacements[0].evidence.findings[0].file, BAD2.slice(-1));
+  assert.equal((await x.cfg.state.load()).threadId, 'thr_fresh');
+});
+
+test('fresh rework observes a restarted watermark for completion, stale SHA and crash recovery', async t => {
+  for (const mode of ['done', 'hc-done', 'stale', 'crash']) {
+    const x = await lab(t);
+    await x.tick();
+    x.cfg.verify = async () => ({ outcome: 'rework', reason: 'review_verdict:REVIEW_BLOCKED', feedback: { findings: [{ actual: 'absent', expected: 'present' }] } });
+    for (const sha of [BAD1, BAD2]) { x.submit(sha); assert.equal((await x.tick()).phase, 'working'); }
+    x.cfg.submissions.read = async attempt => ({ state: mode === 'crash' ? 'exited' : 'done', turnSeq: 1,
+      ...(mode === 'crash' ? { exitCode: 1 } : {}), ...(mode === 'hc-done' ? { workerStoppedEvidence: true } : {}),
+      ...(mode === 'stale' ? { submission: { task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch, worker_thread_id: attempt.bb_thread_id, candidate_sha: BAD2 } } : {}) });
+    let resumes = 0;
+    x.cfg.bb.resume = async () => { resumes++; return { resumed: true }; };
+    const result = await x.tick();
+    assert.equal(resumes, mode === 'crash' ? 1 : 0, mode);
+    assert.equal(result.phase, mode === 'crash' ? 'working' : 'hold', mode);
+    if (mode !== 'crash') assert.equal(result.reason, 'worker_turn_finished_without_new_handoff');
+  }
+});
+
+test('runaway worker stop reasons reach the Board without crash resume', async t => {
+  for (const reason of ['worker_compaction_limit', 'worker_runaway_loop']) {
+    const x = await lab(t);
+    await x.tick();
+    x.cfg.submissions.read = async () => ({ state: 'exited', turnSeq: 1, exitCode: 78, reason });
+    const res = await x.tick();
+    assert.equal(res.reason, reason);
+    assert.equal(res.phase, 'hold');
+  }
 });
 
 test('three converging rework rounds complete without a round cap', async t => {
@@ -1799,7 +1960,10 @@ test('recoverInterruptedChecking passes a monotonic recoverySeq to verify as a c
     seenShas: ['c'.repeat(40)] });
   const out = await x.tick();
   assert.equal(out.phase, 'done');
-  assert.deepEqual(seen, [{ recoverySeq: 1 }], 'первое восстановление — recoverySeq 1');
+  assert.equal(seen.length, 1);
+  assert.deepEqual(Object.keys(seen[0]).sort(), ['onL2Checkpoint', 'recoverySeq']);
+  assert.equal(seen[0].recoverySeq, 1, 'first recovery carries recoverySeq 1');
+  assert.equal(typeof seen[0].onL2Checkpoint, 'function');
   assert.equal((await x.cfg.state.load()).recoverySeq, 1, 'счётчик персистентен в записи попытки');
 });
 
@@ -1820,7 +1984,9 @@ test('recoverySeq increments monotonically across interrupted rounds of one atte
     seenShas: ['c'.repeat(40)], recoverySeq: 1 });
   const out = await x.tick();
   assert.equal(out.phase, 'done');
-  assert.deepEqual(captured, { recoverySeq: 2 });
+  assert.deepEqual(Object.keys(captured).sort(), ['onL2Checkpoint', 'recoverySeq']);
+  assert.equal(captured.recoverySeq, 2);
+  assert.equal(typeof captured.onL2Checkpoint, 'function');
   assert.equal((await x.cfg.state.load()).recoverySeq, 2);
 });
 
@@ -1835,7 +2001,9 @@ test('a plain working-phase verify call carries no recoverySeq argument', async 
   await x.tick();
   x.submit('c');
   assert.equal((await x.tick()).phase, 'done');
-  assert.equal(captured, undefined, 'первичная проверка не несёт счётчик восстановления');
+  assert.deepEqual(Object.keys(captured), ['onL2Checkpoint']);
+  assert.equal(captured.recoverySeq, undefined, 'primary verification carries no recovery counter');
+  assert.equal(typeof captured.onL2Checkpoint, 'function');
 });
 
 test('a stuck worker is stopped and the card blocked once the working wall-clock budget is exceeded', async t => {
@@ -2874,4 +3042,164 @@ test('worker supervision cooldown resume excludes exactly the persisted waiting 
   assert.equal(out.reason, 'worker_working_timeout');
   record = await x.cfg.state.load();
   assert.equal(record.roundWorkingSince, 1_000, 'resume did not reset round wall');
+});
+
+test('invalid submission notes use bounded same-sha format rework before hold escalation', async t => {
+  const x = await lab(t);
+  await x.tick();
+  const read = x.cfg.submissions.read;
+  let invalid = true;
+  x.cfg.submissions.read = async (...args) => {
+    const observed = await read(...args);
+    if (invalid && observed?.submission) observed.submission.notes = [''];
+    return observed;
+  };
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.effects.verify, 0);
+  assert.equal(x.effects.spawn, 1);
+  assert.equal(x.effects.feedback.length, 1);
+  assert.equal(x.effects.feedback[0].reason, 'submission_notes_invalid');
+  assert.equal(x.effects.feedback[0].evidence.directive,
+    'submission.json notes invalid (must be an array of at most 10 non-empty strings, each <= 200 chars); shorten or omit notes and resubmit the same candidate_sha');
+  assert.equal((await x.cfg.state.load()).formatReworks, 1);
+
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.effects.feedback.length, 2);
+  assert.equal((await x.cfg.state.load()).formatReworks, 2);
+
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'hold');
+  assert.equal((await x.cfg.state.load()).reason, 'submission_notes_format_budget_exhausted');
+  assert.equal(x.effects.feedback.length, 2);
+  assert.equal(x.effects.verify, 0);
+  assert.equal(x.effects.spawn, 1);
+});
+
+test('valid notes resubmission of the same sha is accepted after format rework', async t => {
+  const x = await lab(t);
+  await x.tick();
+  const read = x.cfg.submissions.read;
+  let invalid = true;
+  x.cfg.submissions.read = async (...args) => {
+    const observed = await read(...args);
+    if (invalid && observed?.submission) observed.submission.notes = ['x'.repeat(201)];
+    return observed;
+  };
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'working');
+  invalid = false;
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'done');
+  assert.equal(x.effects.verify, 1);
+  assert.equal(x.effects.spawn, 1);
+});
+
+test('quota wake resumes only L2 from the verified checkpoint without another worker spawn', async t => {
+  const x = await lab(t);
+  let now = 1_000;
+  x.cfg.now = () => now;
+  const events = [];
+  x.cfg.eventBus = { emit: event => events.push(event) };
+  const sha = 'c'.repeat(40);
+  const checkpoint = { verifiedCandidateSha: sha, treeSha: 'd'.repeat(40),
+    subjectDigest: 'e'.repeat(64), l1Evidence: { file: 'checks-l1.log', exit: 0 },
+    policyDigest: 'f'.repeat(64), specDigest: '0'.repeat(64) };
+  const originalVerify = x.cfg.verify;
+  const seen = [];
+  x.cfg.verify = async (attempt, submission, options) => {
+    seen.push(options);
+    if (seen.length === 1) {
+      await options.onL2Checkpoint(checkpoint);
+      return { outcome: 'hold', reason: 'provider_quota_exhausted',
+        provider: { reason_code: 'provider_quota_exhausted', resetAtMs: 5_000 } };
+    }
+    assert.deepEqual(options.l2Checkpoint, checkpoint);
+    return originalVerify(attempt, submission, options);
+  };
+  await x.tick();
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'l2_cooldown_wait');
+  let record = await x.cfg.state.load();
+  assert.equal(record.resumeAt, 305_000);
+  assert.equal(record.cooldownSince, 1_000);
+  assert.equal(record.l2Attempts, 1);
+  assert.equal(x.effects.spawn, 1);
+  assert.equal(seen.length, 1);
+
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: sha });
+  now = 305_000;
+  assert.equal((await x.inspect()).state, 'claimed');
+  const woke = await x.tick();
+  record = await x.cfg.state.load();
+  assert.equal(woke.phase, 'done', JSON.stringify(record));
+  assert.equal(record.phase, 'done');
+  assert.equal(x.effects.spawn, 1, 'the writer is never respawned for the L2 wake');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].recoverySeq, 1);
+  const recoveryEvents = events.filter(event => event.kind === 'transient_recovery');
+  assert.deepEqual(recoveryEvents.map(event => event.detail.outcome), ['cooldown_scheduled', 'wake_due']);
+  for (const event of recoveryEvents) {
+    for (const key of ['phase', 'attempt', 'maxAttempts', 'reason_code', 'outcome']) {
+      assert.notEqual(event[key], undefined, `missing direct ${key}`);
+      assert.notEqual(event[key], null, `missing direct ${key}`);
+    }
+    assert.equal(event.reason_code, 'provider_quota_exhausted');
+  }
+});
+
+
+test('quota wake fails closed when live contract labels drift before L2', async t => {
+  const x = await queueLab(t);
+  let now = 1_000;
+  x.cfg.now = () => now;
+  const sha = 'c'.repeat(40);
+  const checkpoint = { verifiedCandidateSha: sha, treeSha: 'd'.repeat(40),
+    subjectDigest: 'e'.repeat(64), l1Evidence: 'l1 evidence',
+    policyDigest: CONTRACT.policy_digest, specDigest: CONTRACT.spec_digest };
+  let calls = 0;
+  x.cfg.verify = async (attempt, submission, options) => {
+    calls += 1;
+    await options.onL2Checkpoint(checkpoint);
+    return { outcome: 'hold', reason: 'provider_quota_exhausted',
+      provider: { reason_code: 'provider_quota_exhausted', retryAfterMs: 60_000 } };
+  };
+  assert.equal((await x.tick()).phase, 'working');
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'l2_cooldown_wait');
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: sha });
+  await x.handle.label(x.headId(), { set: { spec_digest: '9'.repeat(64) } });
+  now = 61_000;
+  assert.equal((await x.tick()).phase, 'hold');
+  assert.equal((await x.cfg.state.load()).reason, 'l2_checkpoint_drift');
+  assert.equal(calls, 1, 'L2 is never dispatched after live contract drift');
+  assert.equal(x.effects.spawn, 1);
+});
+
+test('quota wake fails closed on candidate drift and does not invoke L2', async t => {
+  const x = await lab(t);
+  let now = 1_000;
+  x.cfg.now = () => now;
+  const sha = 'c'.repeat(40);
+  const checkpoint = { verifiedCandidateSha: sha, treeSha: 'd'.repeat(40),
+    subjectDigest: 'e'.repeat(64), l1Evidence: 'l1 evidence',
+    policyDigest: 'f'.repeat(64), specDigest: '0'.repeat(64) };
+  const originalVerify = x.cfg.verify;
+  let calls = 0;
+  x.cfg.verify = async (attempt, submission, options) => {
+    calls += 1;
+    await options.onL2Checkpoint(checkpoint);
+    return { outcome: 'hold', reason: 'provider_quota_exhausted',
+      provider: { reason_code: 'provider_quota_exhausted', retryAfterMs: 60_000 } };
+  };
+  await x.tick();
+  x.submit('c');
+  assert.equal((await x.tick()).phase, 'l2_cooldown_wait');
+  x.cfg.bb.inspectWorktree = async () => ({ clean: true, head: 'b'.repeat(40) });
+  now = 61_000;
+  assert.equal((await x.tick()).phase, 'hold');
+  assert.equal((await x.cfg.state.load()).reason, 'l2_checkpoint_drift');
+  assert.equal(calls, 1);
+  assert.equal(x.effects.spawn, 1);
 });

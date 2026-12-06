@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { hasFeedbackHeader, reconcileFeedbackFromBb, reconcileSpawnFromBb } from './bb-reconcile.mjs';
 import { workerIntakePrompt } from './intake-prompt.mjs';
-import { parseAllowedPaths } from './scope-fence.mjs';
+import { parseAllowedPaths, validateScopeExpansionRequest } from './scope-fence.mjs';
 import { threadUsage } from './telemetry.mjs';
 import { writerWorkspaceReady } from './bb-stage-adapter.mjs';
 import { deterministicRuntimeId, workerProgress } from './worker-runtime.mjs';
@@ -32,7 +32,7 @@ export function assertSubprocLiveAllowed({ kind, policy, env } = {}) {
 }
 
 export function buildWorkerTransport({ kind, policy, runtime, bbTransport, worktree,
-  prepareSpawn, prepareFeedback, permissionMode } = {}) {
+  prepareSpawn, prepareFeedback, guardRework, permissionMode, telemetry } = {}) {
   if (kind === undefined || kind === 'bb') return bbTransport;
   if (!['hc', 'subproc'].includes(kind)) throw new Error('worker_runtime_kind_invalid');
   if (runtime === null || typeof runtime !== 'object' ||
@@ -54,11 +54,15 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     }
     return activity;
   };
-  const workerInput = async ({ attempt, runtimeId, resume = false, reason, sessionId }) => {
+  const measuredTelemetry = observed => ({
+    ...(Number.isFinite(observed?.durationMs) && observed.durationMs >= 0 ? { durationMs: observed.durationMs } : {}),
+    ...(observed?.usage !== null && typeof observed?.usage === 'object' ? { usage: observed.usage } : {}),
+  });
+  const workerInput = async ({ attempt, runtimeId, resume = false, reason, sessionId, freshRework }) => {
     const execSpec = attempt.executor ?? policy?.bb;
     const handoff = { task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
       worker_thread_id: runtimeId, candidate_sha: '<full Git SHA>' };
-    const promptFile = await prepareSpawn({ attempt, handoff, execSpec, runtimeId,
+    const promptFile = await prepareSpawn({ attempt, handoff, execSpec, runtimeId, ...(freshRework ? { freshRework } : {}),
       ...(resume ? { resume: true, reason } : {}) });
     const input = { taskId: attempt.task_id, attemptId: attempt.attempt_id,
       worktree: worktree ?? policy?.route?.worktree, promptFile, executor: execSpec,
@@ -76,10 +80,35 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     async spawn(attempt) {
       const runtimeId = runtimeIdFor(attempt);
       const input = await workerInput({ attempt, runtimeId });
-      const launched = await runtime.spawn(input);
+      const launch = () => runtime.spawn(input);
+      const launched = typeof telemetry?.phase === 'function'
+        ? await telemetry.phase('spawn', launch, { subject: attempt, worker: input.executor })
+        : await launch();
       if (launched?.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
       activityFor(runtimeId).seenActive = true;
+      if (typeof telemetry?.workerResume === 'function') {
+        telemetry.workerResume({ subject: { ...attempt, bb_thread_id: launched.runtimeId }, worker: input.executor });
+      }
       return { threadId: launched.runtimeId };
+    },
+    async freshRework({ attempt, evidence, reason, sha }) {
+      const runtimeId = runtimeIdFor(attempt);
+      if (runtimeId !== attempt.bb_thread_id) throw new Error('fresh_rework_identity_invalid');
+      const input = await workerInput({ attempt, runtimeId, freshRework: { reason, sha, evidence } });
+      await guardRework(attempt);
+      await runtime.retire({ runtimeId, taskId: attempt.task_id, attemptId: attempt.attempt_id });
+      turnActivity.delete(runtimeId);
+      await guardRework(attempt);
+      const launch = () => runtime.spawn(input); // No session ID, --continue or prior transcript.
+      const launched = typeof telemetry?.phase === 'function'
+        ? await telemetry.phase('spawn', launch, { subject: attempt, worker: input.executor })
+        : await launch();
+      if (launched.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
+      activityFor(runtimeId).seenActive = true;
+      if (typeof telemetry?.workerResume === 'function') {
+        telemetry.workerResume({ subject: { ...attempt, bb_thread_id: launched.runtimeId }, worker: input.executor });
+      }
+      return { threadId: runtimeId };
     },
     async resume(packet = {}) {
       if (typeof runtime.resume !== 'function') {
@@ -89,9 +118,15 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       const runtimeId = attempt?.bb_thread_id ?? runtimeIdFor(attempt);
       const input = await workerInput({ attempt, runtimeId, resume: true, reason: packet.reason,
         sessionId: packet.sessionId });
-      const launched = await runtime.resume({ ...input, ...(packet.sessionId ? { requireOwnerProof: true } : {}) });
+      const launch = () => runtime.resume({ ...input, ...(packet.sessionId ? { requireOwnerProof: true } : {}) });
+      const launched = typeof telemetry?.phase === 'function'
+        ? await telemetry.phase('spawn', launch, { subject: attempt, worker: input.executor })
+        : await launch();
       if (launched?.runtimeId !== runtimeId) throw new Error('worker_runtime_id_mismatch');
       activityFor(runtimeId).seenActive = true;
+      if (typeof telemetry?.workerResume === 'function') {
+        telemetry.workerResume({ subject: { ...attempt, bb_thread_id: launched.runtimeId }, worker: input.executor });
+      }
       return { resumed: true, threadId: launched.runtimeId };
     },
     async stop(runtimeId) {
@@ -107,12 +142,18 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     async feedback(packet) {
       const prepared = await prepareFeedback(packet);
       const messageText = typeof prepared === 'string' ? prepared : prepared?.messageText;
-      const delivered = await runtime.feedback({
+      const deliver = () => runtime.feedback({
         runtimeId: packet.attempt.bb_thread_id, message: messageText });
+      const delivered = typeof telemetry?.phase === 'function'
+        ? await telemetry.phase('worker_feedback', deliver)
+        : await deliver();
       if (delivered?.delivered === true) {
         const activity = activityFor(packet.attempt.bb_thread_id);
         activity.seenActive = kind === 'subproc' || delivered.started === true ||
           Number.isSafeInteger(delivered.turn);
+      }
+      if (delivered?.delivered === true && typeof telemetry?.workerResume === 'function') {
+        telemetry.workerResume({ subject: packet.attempt });
       }
       return { confirmed: delivered?.delivered === true };
     },
@@ -139,8 +180,14 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       // the transport has no activity history, but the working WAL still does.
       if (observed.missing === true && observed.state === 'exited' && observed.exitCode !== 0) {
         return { turnSeq: after + 1, completed: false, state: 'exited', exitCode: observed.exitCode, missing: true,
+          ...measuredTelemetry(observed),
           ...(observed.workerStoppedEvidence === undefined ? {} : { workerStoppedEvidence: observed.workerStoppedEvidence }),
           ...(observed.workerBoundEvidence === undefined ? {} : { workerBoundEvidence: observed.workerBoundEvidence }) };
+      }
+      // A hard breaker exit may precede the first completed tool turn. It is not a stale handoff.
+      if (observed.state === 'exited' && ['worker_runaway_loop', 'worker_compaction_limit', 'worker_event_stream_invalid'].includes(observed.reason)) {
+        return { state: 'exited', completed: false, turnSeq: after + 1, reason: observed.reason, exitCode: observed.exitCode,
+          ...measuredTelemetry(observed) };
       }
       const observedTurn = Number.isSafeInteger(observed.turn) ? observed.turn : null;
       if (observedTurn !== null && observedTurn <= after) return undefined;
@@ -162,6 +209,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       const completed = observed.state === 'done' || observed.state === 'idle' ||
         (observed.state === 'exited' && observed.exitCode === 0);
       const result = { turnSeq, completed, state: observed.state,
+        ...measuredTelemetry(observed),
         ...(observed.exitCode === undefined ? {} : { exitCode: observed.exitCode }),
         ...(observed.tail === undefined ? {} : { tail: observed.tail }),
         ...(observed.workerStoppedEvidence === undefined ? {} : { workerStoppedEvidence: observed.workerStoppedEvidence }),
@@ -170,7 +218,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         ...(observed.reason === undefined ? {} : { reason: observed.reason }),
         ...(observed.status === undefined ? {} : { status: observed.status }),
         ...(observed.until === undefined ? {} : { until: observed.until }),
-        ...(observed.retryAfterMs === undefined ? {} : { retryAfterMs: observed.retryAfterMs }) };
+        ...(observed.retryAfterMs === undefined ? {} : { retryAfterMs: observed.retryAfterMs }),
+        ...(observed.resetAtMs === undefined ? {} : { resetAtMs: observed.resetAtMs }) };
       activity.lastTurn = { after, result };
       return result;
     },
@@ -269,6 +318,11 @@ export async function readSubmissionEnvelope({ observed, source, seenShas = [], 
           taskId === attempt.task_id && submission.epoch === attempt.epoch &&
           submission.attempt_id === attempt.attempt_id && submission.worker_thread_id === attempt.bb_thread_id;
         if (!bound) return invalid();
+        if (submission.scope_expansion_request !== undefined) {
+          const request = validateScopeExpansionRequest(submission.scope_expansion_request);
+          if (request.paths.every(p => attempt.scopeAdditions?.includes(p))) return { ...base, staleHandoff: true };
+          return { ...base, submission }; // A request can legitimately refer to the last failed SHA.
+        }
         if (submission.question !== undefined) return { ...base, submission };
         if (typeof submission.candidate_sha !== 'string' || !/^[a-f0-9]{40}$/.test(submission.candidate_sha)) {
           return invalid();
@@ -354,7 +408,8 @@ export function createScopeFenceReader(port) {
   const scopeFenceCache = new Map();
   const scopeFenceForAttempt = async attempt => {
     const key = `${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`;
-    if (scopeFenceCache.has(key)) return scopeFenceCache.get(key);
+    const effective = base => base && attempt.scopeAdditions?.length ? [...new Set([...base, ...attempt.scopeAdditions])] : base;
+    if (scopeFenceCache.has(key)) return effective(scopeFenceCache.get(key));
     let labels;
     if (attempt?.allowed_paths === undefined && attempt?.labels?.allowed_paths === undefined &&
         typeof port.labels === 'function') {
@@ -362,7 +417,7 @@ export function createScopeFenceReader(port) {
     }
     const allowedPaths = allowedPathsFromAttempt(attempt, labels);
     scopeFenceCache.set(key, allowedPaths);
-    return allowedPaths;
+    return effective(allowedPaths);
   };
   return scopeFenceForAttempt;
 }
@@ -450,8 +505,8 @@ export function createWorkerMessages({ inbox, root, tree, port, route, ab,
 }
 
 export function createBbTransport({ git, p, tree, ab, port, permissionMode, prepareWorkerSpawn,
-  prepareWorkerFeedback, handoffPath, execBb, spawnThread, tellThread, stop }) {
-  return {
+  prepareWorkerFeedback, guardRework, handoffPath, execBb, spawnThread, tellThread, stop }) {
+  const transport = {
     // Доступность исполнителя и квоты — отдельно от spawn; фактический запуск
     // и конверт проверяются независимо (спека §4, §5).
     async probeAvailability() {
@@ -464,13 +519,16 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
       const dirty = await git('status', '--porcelain=v1', '--untracked-files=all');
       return { clean: dirty === '', head };
     },
-    async spawn(attempt) {
+    async freshRework({ attempt, reason, sha, evidence }) {
+      return transport.spawn(attempt, { reason, sha, evidence });
+    },
+    async spawn(attempt, freshRework) {
       // Фактический исполнитель выбран workerSelector (включая согласованный
       // резерв при подтверждённом отказе первичного провайдера).
       const execSpec = attempt.executor ?? p.bb;
       const handoff = { task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
         worker_thread_id: '<actual BB_THREAD_ID>', candidate_sha: '<full Git SHA>' };
-      const initial = await prepareWorkerSpawn({ attempt, handoff, execSpec });
+      const initial = await prepareWorkerSpawn({ attempt, handoff, execSpec, ...(freshRework ? { freshRework } : {}) });
       const argv = ['thread', 'spawn', '--project', p.bb.project, '--environment', tree,
         '--provider', execSpec.provider, '--model', execSpec.model, '--title', `DF #${attempt.task_id}`,
         '--prompt-file', initial,
@@ -478,6 +536,11 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
       if (ab) argv.push('--parent-thread', ab.parent);
       const effort = execSpec.effort ?? execSpec.reasoningLevel;
       if (effort) argv.push('--reasoning-level', effort);
+      if (freshRework) {
+        await guardRework(attempt);
+        if (!(await stop(attempt.bb_thread_id))?.stopped) throw new Error('fresh_rework_stop_unconfirmed');
+        await guardRework(attempt);
+      }
       const live = await port.verifyHeld(attempt.task_id, attempt.epoch);
       if (live.epoch !== attempt.epoch) throw new Error('lease_lost_before_bb_call');
       await port.guardTask?.(attempt.task_id, attempt.epoch);
@@ -520,12 +583,40 @@ export function createBbTransport({ git, p, tree, ab, port, permissionMode, prep
     },
     stop,
   };
+  return transport;
 }
 
-export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, root, recordUsage }) {
+export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, root, recordUsage,
+  recordWorkerDuration, telemetry } = {}) {
   const activeEvidenceAfter = new Map();
+  const forwardedWorkerTurns = new Map();
+  const usageSink = typeof recordUsage === 'function' ? recordUsage :
+    typeof telemetry?.recordUsage === 'function' ? (...args) => telemetry.recordUsage(...args) : null;
+  const durationSink = typeof recordWorkerDuration === 'function' ? recordWorkerDuration :
+    typeof telemetry?.recordWorkerDuration === 'function' ? ms => telemetry.recordWorkerDuration(ms) : null;
+  const forwardWorkerTelemetry = (threadId, observed) => {
+    if (observed === null || typeof observed !== 'object') return;
+    const fingerprint = JSON.stringify([observed.turnSeq ?? null, observed.state ?? null,
+      observed.exitCode ?? null, observed.durationMs ?? null, observed.usage ?? null]);
+    let seen = forwardedWorkerTurns.get(threadId);
+    if (!seen) {
+      seen = new Set();
+      forwardedWorkerTurns.set(threadId, seen);
+    }
+    if (seen.has(fingerprint)) return;
+    seen.add(fingerprint);
+    if (Number.isFinite(observed.durationMs) && observed.durationMs >= 0) durationSink?.(observed.durationMs);
+    if (observed.usage !== null && typeof observed.usage === 'object') {
+      usageSink?.('worker', observed.usage,
+        typeof observed.usage.source === 'string' && observed.usage.source ? observed.usage.source : 'worker_output');
+    }
+  };
   return async function observedTurn(threadId, after, attempt) {
-    if (workerRuntimeKind !== 'bb') return bb.observeTurn({ runtimeId: threadId, after, attempt });
+    if (workerRuntimeKind !== 'bb') {
+      const observed = await bb.observeTurn({ runtimeId: threadId, after, attempt });
+      if (observed !== undefined) forwardWorkerTelemetry(threadId, observed);
+      return observed;
+    }
     const { stdout } = await exec('bb', ['thread', 'show', threadId, '--json'], { timeout: 9000 });
     const snapshot = JSON.parse(stdout);
     const thread = snapshot.thread;
@@ -573,7 +664,7 @@ export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, r
       ['client/turn/requested', 'turn/started', 'turn/completed'].includes(event.type));
     if (terminal?.type !== 'turn/completed' || terminal.threadId !== thread.id || terminal.seq <= after) return;
     // VS-3: usage воркера из снимка bb, если провайдер его отдал; иначе null.
-    recordUsage('worker', threadUsage({ thread, event: terminal.data }), 'bb_thread');
+    usageSink?.('worker', threadUsage({ thread, event: terminal.data }), 'bb_thread');
     return { turnSeq: terminal.seq, completed: thread.status === 'idle' && terminal.data?.status === 'completed' };
   };
 }

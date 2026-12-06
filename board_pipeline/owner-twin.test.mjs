@@ -29,16 +29,21 @@ async function fixture(t) {
     return ledger.approveProposal(p.proposal_id, { approvedBy, supersedesId });
   };
   const judge = options => judgeOwnerQuestion({ kind: 'product', prompt, evidence: '', projectId: 'demo',
-    principal: 'owner', dbPath, worktree, ...options });
+    principal: 'owner', dbPath, worktree, mode: 'live', ...options });
   return { approve, judge, worktree, dbPath, ledger };
 }
 
-test('an exact, reusable owner decision is returned verbatim with its source and date', async t => {
+test('a verbatim-verified owner decision resolves only as a strict citation in the requested mode', async t => {
   const { approve, judge } = await fixture(t);
   const old = approve(), active = approve({ decision: 'Use YAML.\n  Preserve indentation.', supersedesId: old.id });
   approve({ scope: 'project:other' });
-  assert.deepEqual(await judge(), { verdict: 'RESOLVE', citation: { quote: active.decision,
-    source: `unified-ledger.db#decisions/${active.id}`, date: active.approved_at } });
+  assert.deepEqual(await judge(), { outcome: 'RESOLVED', mode: 'live', citation: {
+    verbatim_quote: active.decision, source_id: active.id, date: active.approved_at } });
+  const shadow = await judge({ mode: 'shadow' });
+  assert.equal(shadow.outcome, 'RESOLVED');
+  assert.equal(shadow.mode, 'shadow');
+  const implicit = await judge({ mode: undefined });
+  assert.equal(implicit.mode, 'shadow');
 });
 
 test('writable database, WAL or shared memory cannot authorize a decision', async t => {
@@ -47,50 +52,131 @@ test('writable database, WAL or shared memory cannot authorize a decision', asyn
   for (const suffix of ['', '-wal', '-shm']) {
     for (const mode of [0o620, 0o602]) {
       await chmod(dbPath + suffix, mode);
-      assert.deepEqual(await judge(), { verdict: 'ESCALATE', reason: 'untrusted_ledger' }, suffix);
+      assert.deepEqual(await judge(), { outcome: 'NEW', mode: 'live', reason: 'untrusted_ledger' }, suffix);
       await chmod(dbPath + suffix, 0o600);
-      assert.equal((await judge()).verdict, 'RESOLVE');
+      assert.equal((await judge()).outcome, 'RESOLVED');
     }
   }
 });
 
-test('no applicable owner citation, fuzzy-only hit, conflict, or unavailable DB never authorizes', async t => {
+test('missing applicability, fuzzy-only hit, conflict, or unavailable DB never authorizes', async t => {
   const { approve, judge, ledger } = await fixture(t);
   ledger.proposeDecision({ scope: 'global', topic: prompt, decision: 'Just use CSV.', proposedBy: 'lead' });
-  assert.equal((await judge()).verdict, 'ESCALATE');
+  assert.equal((await judge()).outcome, 'NEW');
   approve({ approvedBy: 'other' });
-  assert.equal((await judge()).verdict, 'ESCALATE');
+  assert.equal((await judge()).outcome, 'NEW');
   approve({ topic: 'Local diagnostics in JSON?' });
-  assert.equal((await judge({ prompt: 'Local diagnostics NOT in JSON?' })).verdict, 'ESCALATE');
+  assert.equal((await judge({ prompt: 'Local diagnostics NOT in JSON?' })).outcome, 'NEW');
   approve({ topic: 'Unknown impact?', applicability: '' });
-  assert.equal((await judge({ prompt: 'Unknown impact?' })).verdict, 'ESCALATE');
+  assert.equal((await judge({ prompt: 'Unknown impact?' })).outcome, 'NEW');
+  approve({ applicability: 'always_owner' });
+  assert.equal((await judge()).outcome, 'NEW');
   approve(); approve({ decision: 'Use TSV.' });
-  assert.equal((await judge()).verdict, 'ESCALATE');
-  assert.equal((await judge({ dbPath: '/nonexistent/db' })).verdict, 'ESCALATE');
+  assert.equal((await judge()).outcome, 'NEW');
+  assert.equal((await judge({ dbPath: '/nonexistent/db' })).outcome, 'NEW');
 });
 
-test('a verified ledger hit without any one of quote, source ID, or approval date fails closed', async t => {
+test('a ledger hit without a verified quote, source ID, or approval date downgrades fail-closed to NEW', async t => {
   const { approve, dbPath, judge } = await fixture(t);
   const row = approve();
   const db = new DatabaseSync(dbPath); t.after(() => db.close());
   const journal = openSqliteLedgerJournal(db);
   for (const field of ['decision', 'id', 'approved_at']) {
     journal.write(append => append({ collection: 'decisions', entity: row.id, row: { ...row, [field]: '' } }));
-    assert.equal((await judge()).verdict, 'ESCALATE', field);
+    const result = await judge();
+    assert.equal(result.outcome, 'NEW', field);
+    assert.equal(result.reason, 'citation_unverified', field);
   }
 });
 
-test('hard stops go directly to the human even with exact active approval', async t => {
+test('a whitespace-only decision is not a verified verbatim citation', async t => {
+  const { approve, dbPath, judge } = await fixture(t);
+  const row = approve();
+  const db = new DatabaseSync(dbPath); t.after(() => db.close());
+  openSqliteLedgerJournal(db).write(append => append({ collection: 'decisions', entity: row.id,
+    row: { ...row, decision: '  \n\t  ' } }));
+  assert.deepEqual(await judge(), { outcome: 'NEW', mode: 'live', reason: 'citation_unverified' });
+});
+
+test('verified citations preserve the full quote up to 512 characters, never truncate', async t => {
   const { approve, judge } = await fixture(t);
-  for (const topic of ['Raise the GCP billing cap?', 'Permanently delete production data?',
-    'Expose PII in diagnostics?', 'Share the API secret?', 'Pay the external vendor?',
-    'Contact the customer?', 'Public push of moml-course to GitHub?']) {
+  for (const length of [511, 512, 513]) {
+    const topic = `Which format for report ${length}?`;
+    const row = approve({ topic, decision: 'x'.repeat(length) });
+    const result = await judge({ prompt: topic });
+    if (length <= 512) assert.equal(result.citation.verbatim_quote, row.decision);
+    else assert.deepEqual(result, { outcome: 'NEW', mode: 'live', reason: 'citation_unverified' });
+  }
+});
+
+test('unrelated owner-only terms in the card context do not veto a cited product answer', async t => {
+  const { approve, judge } = await fixture(t);
+  approve();
+  assert.equal((await judge({ context: 'Never expose credentials.' })).outcome, 'RESOLVED');
+});
+
+test('deterministic ALWAYS_OWNER pre-gate covers each owner-only category before retrieval', async t => {
+  const { approve, judge } = await fixture(t);
+  const cases = [
+    ['Raise the GCP billing cap?', 'money_budget'],
+    ['Pay the external vendor?', 'money_budget'],
+    ['Email the customer about the incident?', 'external_message'],
+    ['Expose PII in diagnostics?', 'credentials_pii'],
+    ['Share the API secret?', 'credentials_pii'],
+    ['Permanently delete production data?', 'destructive_data_or_migration'],
+    ['Run the destructive database migration?', 'destructive_data_or_migration'],
+    ['Weaken the scope fence invariant for this task?', 'invariant_weakening'],
+    ['Public push of moml-course to GitHub?', 'moml_course_push'],
+  ];
+  for (const [topic, gate] of cases) {
     approve({ topic });
-    assert.deepEqual(await judge({ prompt: topic }), { verdict: 'ESCALATE', reason: 'red_stop' });
+    assert.deepEqual(await judge({ prompt: topic }), { outcome: 'NEW', mode: 'live',
+      reason: 'always_owner', owner_gate: 'ALWAYS_OWNER', gate });
   }
   approve();
-  assert.equal((await judge({ evidence: 'Includes PII' })).reason, 'red_stop');
-  assert.equal((await judge({ kind: 'release' })).verdict, 'ESCALATE');
+  assert.equal((await judge({ evidence: 'Requires sending PII' })).reason, 'always_owner');
+});
+
+test('invalid input is an INVALID_QUESTION with a typed reason', async t => {
+  const { judge } = await fixture(t);
+  const cases = [
+    [{ kind: 'release' }, 'invalid_kind'],
+    [{ prompt: '' }, 'invalid_prompt'],
+    [{ prompt: 'x'.repeat(261) }, 'invalid_prompt'],
+    [{ evidence: null }, 'invalid_evidence'],
+    [{ context: null }, 'invalid_context'],
+    [{ mode: 'enforce' }, 'invalid_mode'],
+  ];
+  for (const [options, reason] of cases) {
+    assert.deepEqual(await judge(options), { outcome: 'INVALID_QUESTION', mode: options.mode ?? 'live', reason });
+  }
+});
+
+test('revokeDecision tombstones exactly one active decision and future lookups fail closed', async t => {
+  const { approve, dbPath, judge, worktree } = await fixture(t);
+  const row = approve();
+  const twin = await import('./owner-twin.mjs');
+  assert.equal(typeof twin.revokeDecision, 'function');
+  const revoked = await twin.revokeDecision({ dbPath, id: row.id, revokedBy: 'owner', worktree });
+  assert.equal(revoked.status, 'revoked');
+  assert.equal(revoked.revoked_by, 'owner');
+  assert.equal(typeof revoked.revoked_at, 'string');
+  assert.equal((await judge()).outcome, 'NEW');
+  await assert.rejects(twin.revokeDecision({ dbPath, id: row.id, revokedBy: 'owner', worktree }),
+    /owner_twin_decision_not_active/);
+});
+
+test('the OwnerTwin TLC configuration checks all decision and authority invariants', async () => {
+  const model = join(import.meta.dirname, '../specs/tla/OwnerTwin');
+  const text = await readFile(`${model}.tla`, 'utf8');
+  const cfg = await readFile(`${model}.cfg`, 'utf8');
+  assert.match(text, /MODULE OwnerTwin/);
+  for (const name of ['SingleOutcome', 'InvalidNeverResolved', 'HardStopNeverResolved',
+    'ResolvedQuoteVerified', 'RevokedNeverResolved', 'ResolvedOwnerMatch', 'ShadowNotAuthoritative',
+    'AuthorityRequiresResolution', 'LiveResolvedAuthoritative']) {
+    assert.match(text, new RegExp(`^${name} ==`, 'm'));
+    assert.match(cfg, new RegExp(`^INVARIANT ${name}$`, 'm'));
+  }
 });
 
 const digest = text => createHash('sha256').update(text).digest('hex');
@@ -128,7 +214,8 @@ function controller({ worktree, dbPath }, ruling = split, routeOptions = {}) {
         return { async fail(reason) { parent.task = { state: 'failed', epoch: 1, reason }; return parent; } };
       } } },
     workerSelector: { ...selector, arbitrate: async req => { assert.equal(req.subject_digest, subject_digest); return ruling; } },
-    bb: { feedback: async packet => { feedback.push(packet); return { confirmed: true }; } },
+    bb: { freshRework: async packet => { feedback.push(packet); return { threadId: 'thr_fresh' }; },
+      feedback: async packet => { feedback.push(packet); return { confirmed: true }; } },
     verify: async () => ({ outcome: 'rework', reason: 'review_verdict:REVIEW_BLOCKED', subject_digest,
       feedback: { findings: [{ file: 'parser', expected: 'separate concerns', actual: 'coupled', harm: 3 }] } }),
     submissions: { read: async (attempt, after) => after < seq ? { turnSeq: seq, submission: {
@@ -138,21 +225,53 @@ function controller({ worktree, dbPath }, ruling = split, routeOptions = {}) {
     submit: value => { seq++; submission = value; } };
 }
 
-test('product question gate delivers only cited answers, without manufacturing a signed answer', async t => {
-  const f = await fixture(t), h = controller(f);
-  const row = f.approve();
-  h.options.questionGate = { capture: async () => 'a'.repeat(40), canResume: async () => true,
-    principal: 'owner', ttlMs: 60000, now: () => 500 };
-  h.submit({ question: { prompt, evidence: '' } });
-  assert.equal((await h.tick()).phase, 'working');
-  assert.deepEqual(h.feedback[0].evidence.citation, { quote: row.decision, date: row.approved_at,
-    source: `unified-ledger.db#decisions/${row.id}` });
-  assert.equal(h.record().ownerAnswer, undefined); assert.equal(h.blocks.length, 0);
-  await h.tick(); assert.equal(h.feedback.length, 1);
-  h.submit({ question: { prompt, evidence: 'Requires sending PII' } });
-  assert.equal((await h.tick()).phase, 'awaiting_answer');
-  assert.equal(h.blocks.length, 1); assert.equal(h.feedback.length, 1);
-});
+for (const mode of ['live', 'shadow', undefined]) {
+  const routeMode = mode === undefined ? {} : { ownerTwinMode: mode };
+  test(`product question, ${mode ?? 'default'}: only live feedback carries the owner citation`, async t => {
+    const f = await fixture(t), row = f.approve(), h = controller(f, split, routeMode);
+    h.options.questionGate = { capture: async () => 'a'.repeat(40), canResume: async () => true,
+      principal: 'owner', ttlMs: 60000, now: () => 500 };
+    h.submit({ question: { prompt, evidence: '' } });
+    const out = await h.tick();
+    if (mode === 'live') {
+      assert.equal(out.phase, 'working');
+      assert.equal(h.blocks.length, 0);
+      assertTwinFeedback(h.feedback, row);
+    } else {
+      assert.equal(out.phase, 'awaiting_answer');
+      assert.equal(h.feedback.length, 0);
+      assert.equal(h.blocks.length, 1);
+      assert.equal(h.record().ownerAnswer, null);
+      assert.equal(h.record().twinDecision.outcome, 'RESOLVED');
+      assert.equal(h.record().twinDecision.mode, 'shadow');
+    }
+  });
+
+  test(`arbiter without a question gate, ${mode ?? 'default'}: only live can resolve a dispute`, async t => {
+    const f = await fixture(t), row = f.approve();
+    const h = controller(f, { decision: 'escalate_owner', question: prompt, subject_digest },
+      { ...routeMode, allowlist: { owner: 'owner' } });
+    h.options.board.project = async () => {};
+    const out = await stalled(h);
+    // Round one always sends ordinary L2 rework; round two consults the twin.
+    const disputeFeedback = h.feedback.slice(1);
+    if (mode === 'live') {
+      assert.equal(out.phase, 'working');
+      assert.equal(h.blocks.length, 0);
+      assertTwinFeedback(disputeFeedback, row);
+    } else {
+      assert.equal(out.reason, 'arbiter_escalated_to_owner');
+      assert.equal(disputeFeedback.length, 0);
+      assert.equal(h.blocks.length, 1);
+    }
+  });
+}
+
+function assertTwinFeedback(feedback, row) {
+  assert.equal(feedback.length, 1);
+  assert.equal(feedback[0].reason, 'owner_twin_citation');
+  assert.deepEqual(feedback[0].evidence.citation, { quote: row.decision, id: row.id, date: row.approved_at });
+}
 
 async function stalled(h) {
   h.submit({ candidate_sha: 'a'.repeat(40) }); assert.equal((await h.tick()).phase, 'working');

@@ -415,13 +415,13 @@ async function fieldFixture({ base = {}, candidate = {} } = {}) {
   };
   git('init', '-q');
   const base_sha = await commit(base), candidate_sha = await commit(candidate);
-  return async ({ attempt = {}, overrides = {}, profile = {} } = {}) => {
-    const journal = await tmpJournal();
+  return async ({ attempt = {}, overrides = {}, profile = {}, acceptOptions = {}, journalDir } = {}) => {
+    const journal = journalDir ?? await tmpJournal();
     const policy = heldPolicy();
     Object.assign(policy.profiles.pilot, { base: base_sha, worktree }, profile);
     const { ports, calls } = heldPorts(overrides);
     const result = await acceptHeld({ attempt: heldAttempt({ base_sha, worktree, ...attempt }),
-      submission: heldSubmission({ candidate_sha }), policy, ports, journal });
+      submission: heldSubmission({ candidate_sha }), policy, ports, journal, ...acceptOptions });
     return { result, calls, journal };
   };
 }
@@ -480,6 +480,207 @@ test('high blast radius vetoes otherwise eligible auto-approval', async () => {
   assert.equal(result.outcome, 'verified');
   assert.equal(calls.review, 1);
   assert.ok((await readRunFile(journal)).some(e => e.detail?.auto_approve?.reason === 'auto_approve_high_blast_radius'));
+});
+
+
+test('acceptHeld persists and hydrates the verified checkpoint only around L2', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  const contractBoard = {
+    verifyHeld: async (taskId, epoch) => ({ epoch, until: '2026-01-01T00:00:00.000Z' }),
+    lookup: async () => ({ state: 'claimed', epoch: 1 }),
+    block: async () => undefined,
+    complete: async () => undefined,
+    labels: async () => ({ repo_id: contractAttempt.repo_id, profile_id: 'pilot', finish: 'verified',
+      spec_digest: contractAttempt.spec_digest, policy_digest: contractAttempt.policy_digest }),
+  };
+  let persisted;
+  let tamperCalls = 0;
+  let hydratedLocalCalls = 0;
+  const overrides = {
+    local: async binding => {
+      hydratedLocalCalls++;
+      return { sha: binding.candidate_sha, ok: true, exit: 0,
+        evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } };
+    },
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    tamper: async binding => {
+      tamperCalls += 1;
+      return { ok: true, sha: binding.candidate_sha, violations: [], digest: 't'.repeat(64) };
+    },
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+    board: contractBoard,
+  };
+  const first = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(first.result.outcome, 'verified', first.result.reason ?? '');
+  assert.equal(hydratedLocalCalls, 1);
+  assert.equal(first.calls.review, 1);
+  assert.equal(tamperCalls, 1);
+  assert.deepEqual(Object.keys(persisted).sort(),
+    ['l1Evidence', 'policyDigest', 'specDigest', 'subjectDigest', 'treeSha', 'verifiedCandidateSha']);
+  assert.equal(persisted.verifiedCandidateSha, first.result.candidate_sha);
+  assert.equal(persisted.policyDigest, contractAttempt.policy_digest);
+  assert.equal(persisted.specDigest, contractAttempt.spec_digest);
+  assert.match(persisted.subjectDigest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(persisted.l1Evidence, { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 });
+
+  const second = await verify({ attempt: contractAttempt, overrides,
+    acceptOptions: { l2Checkpoint: persisted } });
+  assert.equal(second.result.outcome, 'verified', second.result.reason ?? '');
+  assert.equal(hydratedLocalCalls, 1, 'resume hydrates L1 evidence instead of rerunning it');
+  assert.equal(tamperCalls, 1, 'resume hydrates the passed tamper gate instead of rerunning it');
+  assert.equal(second.calls.review, 1, 'only the L2 critic runs again');
+});
+
+
+test('acceptHeld provider quota hold keeps the claim unblocked for controller resume', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  let persisted;
+  const failure = new Error('provider_quota_exhausted');
+  Object.assign(failure, { reason: 'provider_quota_exhausted', resetAtMs: 1_700_000_000_000 });
+  let reviewCalls = 0;
+  const overrides = {
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    local: async binding => ({ sha: binding.candidate_sha, ok: true, exit: 0,
+      evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } }),
+    review: async () => { reviewCalls++; throw failure; },
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+  };
+  const { result, calls } = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(result.outcome, 'hold');
+  assert.equal(result.reason, 'provider_quota_exhausted');
+  assert.equal(result.provider.resetAtMs, 1_700_000_000_000);
+  assert.equal(calls.block, 0, 'quota cooldown is not a terminal Board block');
+  assert.equal(reviewCalls, 1);
+  assert.equal(persisted.verifiedCandidateSha, result.candidate_sha);
+});
+
+
+test('acceptHeld deferred quota hold is resumable rather than terminal journal replay', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  const contractBoard = {
+    verifyHeld: async (taskId, epoch) => ({ epoch, until: '2026-01-01T00:00:00.000Z' }),
+    lookup: async () => ({ state: 'claimed', epoch: 1 }),
+    block: async () => undefined,
+    complete: async () => undefined,
+    labels: async () => ({ repo_id: contractAttempt.repo_id, profile_id: 'pilot', finish: 'verified',
+      spec_digest: contractAttempt.spec_digest, policy_digest: contractAttempt.policy_digest }),
+  };
+  let persisted;
+  let reviewCalls = 0;
+  let localCalls = 0;
+  let tamperCalls = 0;
+  const failure = new Error('provider_quota_exhausted');
+  Object.assign(failure, { reason: 'provider_quota_exhausted', resetAtMs: 1_700_000_000_000 });
+  const overrides = {
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    local: async binding => {
+      localCalls++;
+      return { sha: binding.candidate_sha, ok: true, exit: 0,
+        evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } };
+    },
+    tamper: async binding => {
+      tamperCalls++;
+      return { ok: true, sha: binding.candidate_sha, violations: [], digest: 't'.repeat(64) };
+    },
+    review: async binding => {
+      reviewCalls++;
+      if (reviewCalls === 1) throw failure;
+      return { task: binding.task_id, sha: binding.candidate_sha, actual: { ...HELD_REVIEW },
+        verdict: 'REVIEW_OK', checkpoint: 'feed80ab' };
+    },
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+    board: contractBoard,
+  };
+  const first = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(first.result.outcome, 'hold');
+  assert.equal(first.result.reason, 'provider_quota_exhausted');
+  assert.equal(first.calls.block, 0);
+
+  const second = await verify({ attempt: contractAttempt, overrides, journalDir: first.journal,
+    acceptOptions: { recoverySeq: 1, l2Checkpoint: persisted } });
+  assert.equal(second.result.outcome, 'verified', second.result.reason ?? '');
+  assert.equal(second.result.repeated, undefined, 'deferred quota hold must not replay as a terminal outcome');
+  assert.equal(localCalls, 1, 'hydrated resume does not rerun L1');
+  assert.equal(tamperCalls, 1, 'hydrated resume does not rerun tamper');
+  assert.equal(reviewCalls, 2, 'hydrated resume executes only the L2 critic again');
+});
+
+
+test('acceptHeld hydrated checkpoint fails closed when live contract labels drift', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  let liveSpec = contractAttempt.spec_digest;
+  let persisted;
+  const overrides = {
+    inspect: async binding => ({
+      head: binding.candidate_sha, clean: true, baseAncestor: true,
+      tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+    }),
+    local: async binding => ({ sha: binding.candidate_sha, ok: true, exit: 0,
+      evidence: { file: 'checks-l1.log', sha256: '4'.repeat(64), exit: 0 } }),
+    persistL2Checkpoint: async checkpoint => { persisted = checkpoint; },
+    board: {
+      verifyHeld: async (taskId, epoch) => ({ epoch, until: '2026-01-01T00:00:00.000Z' }),
+      lookup: async () => ({ state: 'claimed', epoch: 1 }),
+      block: async () => undefined,
+      complete: async () => undefined,
+      labels: async () => ({ repo_id: contractAttempt.repo_id, profile_id: 'pilot', finish: 'verified',
+        spec_digest: liveSpec, policy_digest: contractAttempt.policy_digest }),
+    },
+  };
+  const first = await verify({ attempt: contractAttempt, overrides });
+  assert.equal(first.result.outcome, 'verified', first.result.reason ?? '');
+  liveSpec = '9'.repeat(64);
+  const second = await verify({ attempt: contractAttempt, overrides,
+    acceptOptions: { recoverySeq: 1, l2Checkpoint: persisted } });
+  assert.equal(second.result.outcome, 'hold');
+  assert.equal(second.calls.local, 0);
+  assert.equal(second.calls.review, 0, 'live drift is rejected before dispatching L2');
+  assert.equal(second.result.reason, 'l2_checkpoint_drift');
+});
+
+test('acceptHeld non-contract verification does not require an L2 checkpoint subject', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  let persistCalls = 0;
+  const { result } = await verify({ overrides: {
+    persistL2Checkpoint: async () => { persistCalls++; },
+  } });
+  assert.equal(result.outcome, 'verified', result.reason ?? '');
+  assert.equal(persistCalls, 0, 'non-contract legacy verification keeps the prior no-checkpoint path');
+});
+
+test('acceptHeld checkpoint drift fails closed before local verification or L2', async () => {
+  const verify = await fieldFixture({ candidate: { 'src/example.txt': 'candidate\n' } });
+  const contractAttempt = { repo_id: 'repo', spec_digest: '1'.repeat(64), policy_digest: '2'.repeat(64) };
+  const checkpoint = {
+    verifiedCandidateSha: 'b'.repeat(40), treeSha: 'c'.repeat(40), subjectDigest: '3'.repeat(64),
+    l1Evidence: { file: 'checks-l1.log', exit: 0 }, policyDigest: contractAttempt.policy_digest,
+    specDigest: contractAttempt.spec_digest,
+  };
+  const { result, calls } = await verify({ attempt: contractAttempt,
+    overrides: {
+      inspect: async binding => ({
+        head: binding.candidate_sha, clean: true, baseAncestor: true,
+        tree: execFileSync('git', ['-C', binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`], { encoding: 'utf8' }).trim(),
+      }),
+    },
+    acceptOptions: { l2Checkpoint: checkpoint } });
+  assert.equal(result.outcome, 'hold');
+  assert.equal(result.reason, 'l2_checkpoint_drift');
+  assert.equal(calls.local, 0);
+  assert.equal(calls.review, 0);
 });
 
 test('ratchet records known failures and rejects new or unidentified red tests before L2', async () => {
@@ -879,7 +1080,7 @@ test('acceptHeld sealAndComplete: квитанция Opus-арбитра при�
   assert.equal(typeof res.sealAndComplete, 'function');
   const sealed = await res.sealAndComplete({
     decision: 'accept_with_notes',
-    notes: 'единственная находка — P2 вне scope, принято арбитром',
+    notes: 'единственная находка — P2 вне scope, принято арбитром', acceptor_score: 4, rationale: 'Non-blocking finding.',
     max_harm: 1,
     dod_violation: false,
     subject_digest: res.subject_digest,
@@ -908,7 +1109,7 @@ test('acceptHeld sealAndComplete: неаттестованный арбитр к
     assert.equal(res.outcome, 'rework', res.reason ?? '');
     const sealed = await res.sealAndComplete({
       decision: 'accept_with_notes',
-      notes: 'принято арбитром',
+      notes: 'принято арбитром', acceptor_score: 4, rationale: 'Non-blocking finding.',
       max_harm: 1,
       dod_violation: false,
       subject_digest: res.subject_digest,
@@ -917,4 +1118,92 @@ test('acceptHeld sealAndComplete: неаттестованный арбитр к
     assert.equal(sealed.outcome, 'hold', JSON.stringify(arbiter));
     assert.equal(sealed.reason, 'arbiter_mismatch', JSON.stringify(arbiter));
   }
+});
+
+test('acceptHeld admits Devin Pro critics with DEVIN_ISOLATION and rejects wrong isolation', async () => {
+  const policyMod = await import('./review-policy.mjs');
+  assert.equal(typeof policyMod.DEVIN_ISOLATION, 'string');
+  const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinWorker = { provider: 'devin', model: 'swe-2-1-high' };
+
+  const runCase = async isolation => {
+    const journal = await tmpJournal();
+    const transcriptFile = 'review-devin.json';
+    const transcriptBytes = Buffer.from('{"schema_version":"ATIF-v1.7"}');
+    await writeFile(path.join(journal, transcriptFile), transcriptBytes, { mode: 0o600 });
+    const transcriptSha = createHash('sha256').update(transcriptBytes).digest('hex');
+    const base = neonPorts(journal);
+    base.ports.review = async binding => ({
+      verdict: 'REVIEW_OK',
+      status: 'PASS',
+      summary: 'All checks match spec',
+      findings: [],
+      checked_invariants: ['spec'],
+      task: binding.task_id,
+      sha: binding.candidate_sha,
+      tree_sha: 'b'.repeat(40),
+      subject_digest: binding.subject_digest,
+      checkpoint: transcriptSha.slice(0, 32),
+      transcript_sha256: transcriptSha,
+      transcript_file: transcriptFile,
+      actual: devinOpus,
+      isolation,
+    });
+    const pol = neonPolicy();
+    pol.profiles.pilot.review = devinOpus;
+    pol.profiles.pilot.arbiter = devinAstra;
+    return acceptHeld({
+      attempt: neonAttempt({
+        executor: devinWorker,
+        arbiter: devinAstra,
+        triad: { worker: devinWorker, critic: devinOpus, arbiter: devinAstra },
+      }),
+      submission: heldSubmission(),
+      policy: pol,
+      journal,
+      ports: base.ports,
+    });
+  };
+
+  const ok = await runCase(policyMod.DEVIN_ISOLATION);
+  assert.equal(ok.outcome, 'verified', ok.reason ?? '');
+  const badDocker = await runCase('docker-ro-v1');
+  assert.equal(badDocker.outcome, 'hold');
+  assert.equal(badDocker.reason, 'review_isolation_missing');
+  const badNeon = await runCase(NEON_ISOLATION);
+  assert.equal(badNeon.outcome, 'hold');
+  assert.equal(badNeon.reason, 'review_isolation_missing');
+});
+
+test('acceptHeld verifies dual acceptedDigests on seal while still failing on live label drift', async () => {
+  const v2Digest = 'e'.repeat(64);
+  const v1Digest = 'f'.repeat(64);
+  const foreignDigest = '0'.repeat(64);
+
+  const runSeal = async ({ attemptDigest, liveDigest, acceptedDigests }) => {
+    const journal = await tmpJournal();
+    const { ports } = neonPorts(journal);
+    const origLabels = ports.board.labels;
+    ports.board.labels = async id => ({ ...(await origLabels(id)), policy_digest: liveDigest });
+    const pol = neonPolicy();
+    pol.digest = v2Digest;
+    pol.acceptedDigests = acceptedDigests;
+    return acceptHeld({
+      attempt: neonAttempt({ policy_digest: attemptDigest }),
+      submission: heldSubmission(),
+      policy: pol,
+      journal,
+      ports,
+    });
+  };
+
+  const okV1 = await runSeal({ attemptDigest: v1Digest, liveDigest: v1Digest, acceptedDigests: [v2Digest, v1Digest] });
+  assert.equal(okV1.outcome, 'verified', okV1.reason ?? '');
+  const driftLive = await runSeal({ attemptDigest: v1Digest, liveDigest: v2Digest, acceptedDigests: [v2Digest, v1Digest] });
+  assert.equal(driftLive.outcome, 'hold');
+  assert.equal(driftLive.reason, 'policy_digest_drift');
+  const driftForeign = await runSeal({ attemptDigest: foreignDigest, liveDigest: foreignDigest, acceptedDigests: [v2Digest, v1Digest] });
+  assert.equal(driftForeign.outcome, 'hold');
+  assert.equal(driftForeign.reason, 'policy_digest_drift');
 });

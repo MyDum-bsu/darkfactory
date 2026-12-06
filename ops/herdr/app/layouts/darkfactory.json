@@ -201,6 +201,7 @@
     12,
     16
   ],
+  "terminal_menu": "df-menu",
   "link_handlers": [
     "remote-links"
   ]

@@ -43,6 +43,40 @@ export function isTransientBoardError(error) {
   return /timeout|timed out|network|fetch failed|socket hang up/i.test(String(error?.message ?? ''));
 }
 
+// Bounded retry of transient-safe Board read/renew operations. The Board
+// server closes idle keep-alive sockets (observed live: 5s timeout over the
+// loopback tunnel), so the first fetch on a reused half-closed socket fails
+// even though the lease and the card are healthy. Retries are bounded (at
+// most maxAttempts total attempts), deterministic, injectable for tests,
+// and are never applied to definitive claim loss or client/auth errors:
+// those propagate on the first attempt, unchanged and fail-closed.
+export const TRANSIENT_RETRY_BACKOFF_MS = Object.freeze([150, 400, 900]);
+export const TRANSIENT_RETRY_MAX_ATTEMPTS = 3;
+
+export async function boardTransientRetry(operation, {
+  maxAttempts = TRANSIENT_RETRY_MAX_ATTEMPTS,
+  backoffMs = TRANSIENT_RETRY_BACKOFF_MS,
+  sleep = delay,
+} = {}) {
+  if (typeof operation !== 'function' ||
+      !Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10 ||
+      !Array.isArray(backoffMs) || backoffMs.length === 0 ||
+      !backoffMs.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 60_000) ||
+      typeof sleep !== 'function') {
+    throw new Error('invalid_transient_retry_policy');
+  }
+  let failures = 0;
+  for (;;) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isTransientBoardError(error) || failures + 1 >= maxAttempts) throw error;
+      await sleep(backoffMs[Math.min(failures, backoffMs.length - 1)]);
+      failures++;
+    }
+  }
+}
+
 const cursorOf = page => {
   if (typeof page?.cursor !== 'string' || !page.cursor.length || page.cursor.length > 4096) throw new Error('invalid_board_cursor');
   return page.cursor;
@@ -155,10 +189,18 @@ export function boardChanges(handle, channel) {
 // for an enrolled channel; do not silently mutate an existing pilot Board.
 export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestionOwner = false, pilot,
   role = process.env.DF_STIGMERGY_CHANNEL === channel ? process.env.BOARD_PROFILE ?? 'arbiter' : 'arbiter',
-  traceRun = process.env.DF_STIGMERGY_CHANNEL === channel ? cliRunner({ url: process.env.BOARD_URL }) : null }) {
+  traceRun = process.env.DF_STIGMERGY_CHANNEL === channel ? cliRunner({ url: process.env.BOARD_URL }) : null,
+  retryBackoffMs, retrySleep }) {
   if (pilot && (pilot.scope.channel !== channel || typeof pilot.assertOpen !== 'function')) {
     throw new PilotDenied('pilot_route_not_allowed');
   }
+  // Transient retry policy for the read/renew operations below. Defaults are
+  // the production envelope; tests inject a short backoff or a sleep recorder.
+  const retryPolicy = {
+    ...(retryBackoffMs !== undefined ? { backoffMs: retryBackoffMs } : {}),
+    ...(retrySleep !== undefined ? { sleep: retrySleep } : {}),
+  };
+  const withTransientRetry = operation => boardTransientRetry(operation, retryPolicy);
   const held = new Map();
   let idleView, filterKey;
   function pass(taskId, epoch) {
@@ -198,23 +240,25 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
   const blockText = (epoch, detail) => pilot ? `Factory paused at epoch ${epoch}; operator review.` : detail.slice(0, 1000);
 
   async function lookup(taskId) {
-    const { state, epoch, claim, result, blocked } = (await rootOf(taskId)).task;
-    let decoded;
-    if (typeof result === 'string') {
-      try {
-        decoded = JSON.parse(result);
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
+    return withTransientRetry(async () => {
+      const { state, epoch, claim, result, blocked } = (await rootOf(taskId)).task;
+      let decoded;
+      if (typeof result === 'string') {
+        try {
+          decoded = JSON.parse(result);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
       }
-    }
-    // task.claim несёт только actor/until — токен держателя остаётся внутри адаптера.
-    return { state, epoch, claim, result: decoded,
-      ...(blocked && typeof blocked === 'object' ? { blocked } : {}) };
+      // task.claim carries only actor/until - the holder token stays inside the adapter.
+      return { state, epoch, claim, result: decoded,
+        ...(blocked && typeof blocked === 'object' ? { blocked } : {}) };
+    });
   }
 
   // Метки корня карточки: канал контракта приёмки (spec_digest, policy_digest, repo_id, finish).
   async function labels(taskId) {
-    return (await rootOf(taskId)).labels;
+    return withTransientRetry(async () => (await rootOf(taskId)).labels);
   }
 
   function claimFor(taskId, epoch) {
@@ -226,26 +270,28 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
   // Настоящее доказательство удерживаемой аренды: native renew отвечает 409 claim_lost,
   // если эпоха истекла, освобождена или её забрал другой. Токен остаётся внутри адаптера.
   async function verifyHeld(taskId, epoch) {
-    try {
-      const claim = held.get(taskId);
-      if (!claim) {
-        const error = new Error('no native claim is held for this attempt');
-        error.code = 'claim_lost';
+    return withTransientRetry(async () => {
+      try {
+        const claim = held.get(taskId);
+        if (!claim) {
+          const error = new Error('no native claim is held for this attempt');
+          error.code = 'claim_lost';
+          throw error;
+        }
+        if (claim.epoch !== epoch) {
+          const error = new Error(`held epoch ${claim.epoch} is not the attempt epoch ${epoch}`);
+          error.code = 'epoch_mismatch';
+          throw error;
+        }
+        await allowEffect(taskId, 'claimed', epoch);
+        const renewed = await claim.renew(lease);
+        claim.until = renewed?.until ?? claim.until;
+        return { epoch: claim.epoch, until: claim.until };
+      } catch (error) {
+        if (isDefinitiveClaimLoss(error)) held.delete(taskId);
         throw error;
       }
-      if (claim.epoch !== epoch) {
-        const error = new Error(`held epoch ${claim.epoch} is not the attempt epoch ${epoch}`);
-        error.code = 'epoch_mismatch';
-        throw error;
-      }
-      await allowEffect(taskId, 'claimed', epoch);
-      const renewed = await claim.renew(lease);
-      claim.until = renewed?.until ?? claim.until;
-      return { epoch: claim.epoch, until: claim.until };
-    } catch (error) {
-      if (isDefinitiveClaimLoss(error)) held.delete(taskId);
-      throw error;
-    }
+    });
   }
 
   // Минимальный набор контрактных меток, без которых карточка не допускается к захвату.
@@ -360,6 +406,16 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
     postTrace: (taskId, schema, data, evidence) => pass(taskId, data?.epoch).post(schema, data, evidence),
     assign: (taskId, epoch, assignee) => pass(taskId, epoch).assign(epoch, assignee),
     questionState,
+    async recordScopeExpansion(taskId, epoch, original, receipt) {
+      requireRole(role, 'complete');
+      await verifyHeld(taskId, epoch);
+      await allowEffect(taskId, 'claimed', epoch);
+      if ((await labels(taskId)).allowed_paths !== original) throw new Error('allowed_paths_drift');
+      // Projection only: future claims never read this label as authority.
+      const key = 'factory.scope_expansion';
+      if ((await labels(taskId))[key] !== receipt) await handle.label(taskId, { set: { [key]: receipt } });
+      if ((await labels(taskId))[key] !== receipt) throw new Error('scope_receipt_unconfirmed');
+    },
     async unblockQuestion(question, blockText) {
       requireRole(role, 'complete');
       if (await questionState(question, blockText) !== 'blocked') throw new Error('Question hold changed');
@@ -376,9 +432,11 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
     labels,
     verifyHeld,
     async matches(taskId, { owner, label, state }) {
-      const root = await rootOf(taskId);
-      return root.task.state === state && root.task.owner === owner && root.labels?.[label.key] === label.value &&
-        (!pilot || pilotScopeMatches(root, pilot.scope));
+      return withTransientRetry(async () => {
+        const root = await rootOf(taskId);
+        return root.task.state === state && root.task.owner === owner && root.labels?.[label.key] === label.value &&
+          (!pilot || pilotScopeMatches(root, pilot.scope));
+      });
     },
     async claim(taskId, { token } = {}) {
       requireRole(role, 'complete');

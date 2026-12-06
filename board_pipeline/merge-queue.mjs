@@ -283,7 +283,7 @@ export function localIntegrationQueue({ git: command, branch, slotBranch }) {
     }
     return base;
   }
-  async function integrateOnce({ taskId, base, sha, runL1, beforeUpdate }) {
+  async function integrateOnce({ taskId, base, sha, runL1, beforeUpdate, exactSubject, sealedBase }) {
     if (!SHA_RE.test(base) || !SHA_RE.test(sha) || !await ancestor(base, sha)) throw new Error('integration_base_invalid');
     let expected, scratch, tree, added = false;
     const update = async (_, next, { expectedHead }) => {
@@ -300,10 +300,12 @@ export function localIntegrationQueue({ git: command, branch, slotBranch }) {
       return await processMergeCandidate({ taskId, sha, receipt: { outcome: 'verified' }, targetBranch: branch }, {
         getHead: async () => {
           expected = await head();
+          if (exactSubject && expected !== sealedBase) throw new Error('fresh_base_conflict');
           if (!await ancestor(base, expected)) throw new Error('integration_base_diverged');
           return expected;
         }, isAncestor: ancestor, tryFastForward: update, updateBranch: update,
         async tryRebase() {
+          if (exactSubject) throw new Error('fresh_base_conflict');
           if (await git('rev-list', '--merges', '--max-count=1', `${base}..${sha}`)) {
             throw new Error('integration_nonlinear_candidate'); // do not flatten verified merge resolutions
           }
@@ -337,6 +339,9 @@ export function localIntegrationQueue({ git: command, branch, slotBranch }) {
     for (let i = 0; i < 3; ++i) {
       const result = await integrateOnce(subject);
       if (result.status === 'merged') return result;
+      if (subject.exactSubject && ['integration_head_changed', 'fresh_base_conflict'].includes(result.reason)) {
+        throw Object.assign(new Error('fresh_base_conflict'), { code: 'FRESH_BASE_CONFLICT', base: await head() });
+      }
       // Only retry a proven ref race. Re-read head and re-run L1 for the
       // new SHA; never retry a conflict, failed recipe or lost authorization.
       if (result.reason !== 'integration_head_changed') {
@@ -351,7 +356,7 @@ export function localIntegrationQueue({ git: command, branch, slotBranch }) {
 // Native complete immediately exposes dependent cards to *all* dispatchers.
 // Keep it last. Its evidence refers to the original L2 subject; the private
 // integration receipt separately records the actual ref and rebased L1 SHA.
-export function verifiedCompletionBoard(board, { queue, attempt, candidate, runL1, guard, record }) {
+export function verifiedCompletionBoard(board, { queue, attempt, candidate, runL1, guard, record, exactSubject }) {
   if (!queue) return board;
   return { ...board, async complete(id, epoch, evidence) {
     if (id !== attempt.task_id || epoch !== attempt.epoch || evidence.sha !== candidate) {
@@ -359,7 +364,7 @@ export function verifiedCompletionBoard(board, { queue, attempt, candidate, runL
     }
     await guard();
     const merged = await queue.mergeVerified({ taskId: id, base: attempt.base_sha, sha: candidate,
-      beforeUpdate: guard, runL1 });
+      beforeUpdate: guard, runL1, exactSubject, sealedBase: evidence.current_base });
     await record({ taskId: id, candidate, base: attempt.base_sha, targetBranch: queue.branch, ...merged });
     await guard();
     return board.complete(id, epoch, evidence);

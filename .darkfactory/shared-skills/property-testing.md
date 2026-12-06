@@ -5,6 +5,19 @@ Examples check a point; a property checks a region. For every nontrivial
 transformation, formulate an invariant that must hold for every input in the
 domain.
 
+## Writer intake contract
+Before dispatch, include exactly one `invariant-spec` fenced JSON block in the
+pinned brief or digest-bound card specification. Name the property, input
+domain, independent oracle and tests for the proposed diff. For example:
+
+```invariant-spec
+{"property":"Sorting preserves multiplicities","domain":"Arrays of signed integers including empty arrays and duplicates","oracle":"Compare input and output frequency maps","tests":["sort.test.mjs: compare maps and assert monotonic output"]}
+```
+
+These fields describe the proof; they never authorize commands. The controller
+computes the test scope from Git and the import graph. Opaque changes, pipeline
+code and schema changes require the full trusted L1 suite.
+
 ## Protocol
 1. Choose a property from a class: round-trip (f⁻¹∘f=id), invariant (sorting
    preserves the multiset), metamorphic (monotonicity in input), or oracle

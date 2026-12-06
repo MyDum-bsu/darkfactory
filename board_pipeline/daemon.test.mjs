@@ -436,7 +436,8 @@ test('run-isolated --daemon: pinned intake and separate telemetry for two cards'
     .update(JSON.stringify(digestPaths.map(fileDigest))).digest('hex');
   const labels = text => ({ queue: 'daemon-it', repo_id: 'repo-daemon-it', profile_id: 'pilot',
     finish: 'verified', spec_digest: sha256(text), policy_digest: policyDigest });
-  const specs = ['Fixture 1 card specification', 'Fixture 2 card specification'];
+  const specs = [1, 2].map(i => `Fixture ${i} card specification\n\n\`\`\`invariant-spec\n` +
+    JSON.stringify({ property: 'One prompt per card', domain: 'Two daemon ticks', oracle: 'Distinct recorded prompts', tests: ['Check both task ids'] }) + '\n```');
   const first = (await handle.tasks.create('pilot', { text: specs[0], labels: labels(specs[0]) })).task.id;
   const second = (await handle.tasks.create('pilot', { text: specs[1], labels: labels(specs[1]) })).task.id;
   const bin = join(fx.base, 'bin');

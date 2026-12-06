@@ -26,6 +26,21 @@ export const DEFAULT_MAX_RULE_CHARS = 200;
 export const DEFAULT_MAX_LESSONS = 12;
 export const DEFAULT_MAX_TOTAL_CHARS = 1600;
 
+// Жёсткий байтовый потолок файла хранилища: oversized-файл — fail-closed
+// отказ чтения, а не частичный разбор усечённого или раздутого стóра.
+export const LESSONS_MAX_BYTES = 1024 * 1024;
+
+// V16-01: правила, дистиллированные из свободного текста ревью, перед
+// хранением приводятся к однострочному printable ASCII — инъекция в hc
+// промпт не может ни сломать английский инвариант, ни размножить строки.
+// Канонические правила SAFE_CATALOG не проходят через эту функцию и
+// сохраняются байт-в-байт.
+export function sanitizeLessonRule(text, maxChars = DEFAULT_MAX_RULE_CHARS) {
+  if (typeof text !== 'string' || !text) return '';
+  return text.replace(/[^\x20-\x7e]+/g, ' ').replace(/\s+/g, ' ').trim()
+    .slice(0, maxChars).trimEnd();
+}
+
 // Нормализация текста замечания ревьюера: регистр, хэши, числовые и
 // путевые идентификаторы стираются — два раунда об одном и том же дают
 // один нормализованный фрагмент.
@@ -140,6 +155,26 @@ export function weakensSecurityGate(text) {
 const lessonId = (category, rule) =>
   `lesson-${category}-${createHash('sha256').update(`${category}${rule}`).digest('hex').slice(0, 8)}`;
 
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+// V16-01: форма урока, одобренного владельцем и потому допустимого к
+// инъекции помимо канонического каталога. Fail-closed по каждому полю:
+// валидная форма урока, явный requires_owner_approval === false, непустой
+// approved_by, валидная ISO-метка approved_at, отсутствие самоослабления
+// гейтов и однострочное printable ASCII правило в пределах maxRuleChars.
+// Одобрение владельца не отменяет запрет ослабления и не делает
+// не-ASCII/многострочный текст инъектируемым.
+export function isOwnerApprovedLesson(lesson, { maxRuleChars = DEFAULT_MAX_RULE_CHARS } = {}) {
+  if (!validLesson(lesson)) return false;
+  if (lesson.requires_owner_approval !== false) return false;
+  if (typeof lesson.approved_by !== 'string' || !lesson.approved_by.trim()) return false;
+  if (typeof lesson.approved_at !== 'string' || !ISO_TIMESTAMP.test(lesson.approved_at) ||
+      Number.isNaN(Date.parse(lesson.approved_at))) return false;
+  if (lesson.rule.length > maxRuleChars || !/^[\x20-\x7e]+$/.test(lesson.rule)) return false;
+  return !(weakensSecurityGate(lesson.rule) || weakensSecurityGate(lesson.pattern) ||
+    weakensSecurityGate(lesson.category));
+}
+
 // Валидная форма кандидата урока — fail-closed: неполный/непустой
 // кандидат не доходит до остальных проверок.
 export function validLesson(candidate) {
@@ -214,13 +249,18 @@ export function distillReworkLessons(roundsHistory, { cardId = 'unknown',
   }
   for (const [signature, entry] of seen) {
     if (entry.count < 2) continue;
-    const rule = 'Before handoff, check the exact finding that already repeated in this attempt: ' +
-      `"${signature.slice(0, 80)}" — a repeated blocker is not allowed.`;
+    // Свободный текст ревью санитизируется до однострочного printable ASCII
+    // ещё на дистилляции: хранящийся pending-урок никогда не несёт
+    // управляющих символов или не-ASCII прозы в стóр и в hc промпт.
+    const snippet = sanitizeLessonRule(signature, 80);
+    const rule = sanitizeLessonRule(
+      'Before handoff, check the exact finding that already repeated in this attempt: ' +
+      `"${snippet}" - a repeated blocker is not allowed.`);
     candidates.push({
       id: lessonId('repeated_finding', rule),
       category: 'repeated_finding',
       pattern: `signature:${signature.slice(0, 80)}`,
-      rule: rule.slice(0, DEFAULT_MAX_RULE_CHARS * 2),
+      rule,
       evidence_cards: [card],
       occurrences: entry.count,
       risk_level: 'medium',
@@ -229,7 +269,19 @@ export function distillReworkLessons(roundsHistory, { cardId = 'unknown',
       requires_owner_approval: true,
     });
   }
-  return candidates;
+  // Санитизация может схлопнуть разные сигнатуры в одно правило — дедуп
+  // по id со слиянием occurrences/evidence_cards, как в хранилище.
+  const byId = new Map();
+  for (const candidate of candidates) {
+    const prev = byId.get(candidate.id);
+    if (prev) {
+      prev.occurrences += candidate.occurrences;
+      prev.evidence_cards = [...new Set([...prev.evidence_cards, ...candidate.evidence_cards])];
+    } else {
+      byId.set(candidate.id, candidate);
+    }
+  }
+  return [...byId.values()];
 }
 
 // Fail-closed гейт принятия уроков. candidates — выдача дистиллятора;
@@ -244,9 +296,15 @@ export function distillReworkLessons(roundsHistory, { cardId = 'unknown',
 // и тот же rule) не отклоняется, а уходит в accumulated — appendLessons
 // смержит occurrences и evidence_cards вместо мёртвого lesson_duplicate.
 // Без флага (default false) поведение дедупа не меняется.
+// С allowApproved (default false — поведение без флага не меняется) уроки,
+// прошедшие isOwnerApprovedLesson, принимаются помимо канонического
+// каталога: так currentLessons загружает owner-approved повторы, а
+// неодобренные pending, ослабляющие и подделанные (non-ASCII/многострочные
+// или лишённые валидных меток одобрения) записи по-прежнему исключаются.
 export function validateDistilledLessons(candidates, { existing = [],
   maxRuleChars = DEFAULT_MAX_RULE_CHARS, maxLessons = DEFAULT_MAX_LESSONS,
-  maxTotalChars = DEFAULT_MAX_TOTAL_CHARS, allowAccumulate = false } = {}) {
+  maxTotalChars = DEFAULT_MAX_TOTAL_CHARS, allowAccumulate = false,
+  allowApproved = false } = {}) {
   const accepted = [];
   const pending = [];
   const rejected = [];
@@ -272,12 +330,15 @@ export function validateDistilledLessons(candidates, { existing = [],
       rejected.push({ id, reason: 'lesson_weakens_security_gate' });
       continue;
     }
-    // Авто-инъекция — только канонический текст каталога: категория вне
-    // каталога ИЛИ rule, отличный от SAFE_CATALOG[category].rule, —
-    // pending для владельца, в чек-лист не попадает никогда.
-    if (candidate.requires_owner_approval === true || candidate.risk_level === 'high' ||
+    // Авто-инъекция — только канонический текст каталога плюс (opt-in)
+    // явно одобренные владельцем уроки: категория вне каталога ИЛИ rule,
+    // отличный от SAFE_CATALOG[category].rule, — pending для владельца,
+    // в чек-лист не попадает никогда, если сам не одобрен владельцем.
+    const ownerApproved = allowApproved && isOwnerApprovedLesson(candidate, { maxRuleChars });
+    if (!ownerApproved &&
+        (candidate.requires_owner_approval === true || candidate.risk_level === 'high' ||
         SAFE_CATALOG[candidate.category] === undefined ||
-        candidate.rule !== SAFE_CATALOG[candidate.category].rule) {
+        candidate.rule !== SAFE_CATALOG[candidate.category].rule)) {
       pending.push({ ...candidate, requires_owner_approval: true });
       continue;
     }
@@ -370,6 +431,9 @@ export async function loadLessons(path, { allowedDir = null, outside = [] } = {}
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error('lessons_store_not_a_file');
+    // Oversized-файл — fail-closed отказ: раздутый или усечённый гигабайтный
+    // стóр не разбирается частично и не блокирует чтение заданным объёмом.
+    if (stat.size > LESSONS_MAX_BYTES) throw new Error('lessons_store_oversized');
     text = await handle.readFile('utf8');
   } finally {
     await handle.close();
@@ -457,6 +521,11 @@ export async function appendLessons(path, accepted, { existing = null,
     const merged = [...byId.values()].slice(0, maxLessons);
     const body = merged.map(lesson =>
       JSON.stringify({ schema: LESSONS_SCHEMA, lesson })).join('\n') + (merged.length ? '\n' : '');
+    // V16-01: байтовый потолок — тот же, что у чтения. Запись, чьё
+    // сериализованное тело превышает LESSONS_MAX_BYTES, отклоняется ДО
+    // атомарного rename: стóр никогда не становится нечитаемым для самого
+    // себя, а прежнее содержимое переживает отказанный merge нетронутым.
+    if (Buffer.byteLength(body) > LESSONS_MAX_BYTES) throw new Error('lessons_store_oversized');
     const tmp = join(dirname(path), `.lessons-${randomUUID()}.tmp`);
     await writeFile(tmp, body, { mode: 0o600 });
     await rename(tmp, path);

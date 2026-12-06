@@ -11,8 +11,9 @@ import {
   executorFamily, fusionModelMeta, assertCrossFamily, parseReviewTranscript, parseReviewVerdict,
   hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, runInReadOnlySandbox, snapshotDigest, createPiStreamWatchdog,
   worktreeFingerprint, assertToolsAllowed, ReviewDenied, REVIEW_IMAGE, l2CriticSpec,
-  runnerReviewSpec,
+  runnerReviewSpec, l2ReviewRetryGuard, l2FreshLeaseCheck,
 } from './review-runner.mjs';
+import { nativeBoardPort } from './native-board.mjs';
 import { assertTriadIndependent } from './worker-selector.mjs';
 import { isNeonReview } from './review-policy.mjs';
 import { buildSubject, subjectDigest } from './subject.mjs';
@@ -1198,9 +1199,11 @@ test('Sol arbiter authenticates model effort and subject without mounting the OA
     refresh: 'host-only-refresh', expires: Date.now() + 3_600_000 };
   await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ openai: hostAuth }));
   const subject_digest = 'a'.repeat(64);
-  const decision = { subject_digest, decision: 'directed_rework', directive: 'Correct sum.' };
+  const decision = { subject_digest, decision: 'directed_rework', directive: 'Correct sum.', acceptor_score: 3, rationale: 'Incorrect sum.' };
   const req = { task_id: '9', epoch: 1, attempt_id: 'abc', subject_digest, arbiter: CRITIC };
-  for (const [body, effort, reason] of [[decision, 'medium'], [decision, 'high', 'arbiter_effort_mismatch'],
+  for (const [body, effort, reason] of [[decision, 'medium'], ...[undefined, 0, 6].map(acceptor_score =>
+        [{ ...decision, acceptor_score }, 'medium', 'arbiter_score_invalid']),
+      [{ ...decision, rationale: '' }, 'medium', 'arbiter_score_invalid'], [decision, 'high', 'arbiter_effort_mismatch'],
       [{ ...decision, subject_digest: 'b'.repeat(64) }, 'medium', 'arbiter_subject_mismatch']]) {
     const runner = isolatedArbiterRunner({ piRoot, sandbox: async opts => {
       const source = opts.mounts.find(m => m.dst === '/pi-cfg').src;
@@ -1216,7 +1219,7 @@ test('Sol arbiter authenticates model effort and subject without mounting the OA
       const reply = msg({ thinkingLevel: effort, content: [{ type: 'text', text: JSON.stringify(body) }] });
       return { code: 0, stdout: `${reply}\n${settled}` };
     } });
-    if (reason) await assert.rejects(runner(req), { reason });
+    if (reason) await assert.rejects(runner(req), reason === 'arbiter_score_invalid' ? { code: reason } : { reason });
     // Решение арбитра несёт usage ходов pi (здесь транскрипт без usage — null).
     else assert.deepEqual(await runner(req), { ...decision, usage: null });
   }
@@ -1372,8 +1375,16 @@ test('l2CriticSpec: google-критик без reasoningLevel наследует
   assert.equal(ds.reasoningLevel, undefined);
   assert.equal(isNeonReview(ds), false);
 
-  // Неисполняемый спек — null.
-  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-high' }), null);
+  // Unapproved Devin models stay null, while approved Devin critics map to 'devin' and derive suffix reasoningLevel.
+  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-1-max' }), null);
+  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), null);
+  assert.deepEqual(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-high' }),
+    { provider: 'devin', model: 'swe-2-high', reasoningLevel: 'high' });
+  assert.deepEqual(l2CriticSpec({ provider: 'devin', model: 'claude-opus-5-5-xhigh' }),
+    { provider: 'devin', model: 'claude-opus-5-5-xhigh', reasoningLevel: 'xhigh' });
+  // Explicit mismatched reasoningLevel is preserved so downstream isDevinReview rejects it.
+  assert.deepEqual(l2CriticSpec({ provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' }),
+    { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' });
 });
 
 test('runnerReviewSpec: agy-арбитр исполняем, неизвестные провайдеры отклоняются', () => {
@@ -1391,15 +1402,23 @@ test('runnerReviewSpec: agy-арбитр исполняем, неизвестн�
   assert.deepEqual(spec, { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' });
   assert.deepEqual(runnerReviewSpec(spec), runnable);
 
-  // Неизвестные провайдеры и сырой anthropic по-прежнему неисполняемы.
+  // Unknown providers, raw anthropic, and unapproved Devin models remain non-runnable.
   for (const bad of [
     { provider: 'vendor', model: 'claude-opus-5.5', reasoningLevel: 'high' },
     { provider: 'anthropic', model: 'claude-opus-5.5', reasoningLevel: 'high' },
-    { provider: 'acp-devin', model: 'swe-2-high' },
+    { provider: 'acp-devin', model: 'swe-2-1-max' },
+    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+    { provider: 'devin', model: 'swe-2-1-fake' },
+    { provider: 'pi', model: 'devin/claude-opus-5-5-high' },
     { provider: 'AGY', model: 'claude-opus-5.5' },
   ]) {
     assert.equal(runnerReviewSpec(bad), null, JSON.stringify(bad));
   }
+  // Approved Devin critics normalize acp-devin/devin to provider 'devin'.
+  assert.deepEqual(runnerReviewSpec({ provider: 'acp-devin', model: 'claude-opus-5-5-high' }),
+    { provider: 'devin', model: 'claude-opus-5-5-high' });
+  assert.deepEqual(runnerReviewSpec({ provider: 'devin', model: 'gpt-6-2-astra-medium', reasoningLevel: 'medium' }),
+    { provider: 'devin', model: 'gpt-6-2-astra-medium', reasoningLevel: 'medium' });
   // Пустой и вырожденный вход — null, без исключений.
   for (const degenerate of [null, undefined, {}, [], 'agy', 42,
     { model: 'claude-opus-5.5' }, { provider: null, model: 'm' }]) {
@@ -1761,7 +1780,7 @@ process.exit(result.status ?? 1);
 
   const entries = (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.ok(entries.length > 0, 'git shim saw no calls');
-  const hardening = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+  const hardening = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
     '-c', 'diff.external='];
   for (const entry of entries) {
     assert.deepEqual(entry.args.slice(0, hardening.length), hardening);
@@ -1972,4 +1991,161 @@ test('runner: legacy OpenAI critic still rejects pay-as-you-go api_key credentia
     await rm(journal, { recursive: true, force: true });
     await rm(piRoot, { recursive: true, force: true });
   }
+});
+
+// --- V14-REC-02A: L2 lease guards ride out transient Board keep-alive drops ---
+// Production wiring: a real nativeBoardPort over a fault-injecting handle,
+// the same guard pair run-isolated installs on the retry launch boundary.
+function leaseGuardBoard(dropError) {
+  const until = () => new Date(Date.now() + 600_000).toISOString();
+  const labels = { repo_id: 'df-rec', spec_digest: 's'.repeat(64),
+    policy_digest: 'p'.repeat(64), profile_id: 'code', finish: 'verified', queue: 'x' };
+  const root = { id: 'task-1', channel: 'ch', labels,
+    task: { state: 'ready', epoch: 1, owner: 'local:user:t', result: null } };
+  const calls = { thread: 0, renew: 0 };
+  const drops = { thread: 0, renew: 0 };
+  const makeDrop = dropError ?? (() => new Error("the board didn't answer: fetch failed"));
+  const handle = {
+    async thread() {
+      calls.thread++;
+      if (drops.thread > 0) { drops.thread--; throw makeDrop(); }
+      return { message: root };
+    },
+    tasks: { async claim() {
+      root.task.state = 'claimed';
+      root.task.claim = { until: until() };
+      return { epoch: 1, until: root.task.claim.until,
+        async renew() {
+          calls.renew++;
+          if (drops.renew > 0) { drops.renew--; throw makeDrop(); }
+          return { until: until() };
+        } };
+    } },
+  };
+  const contract = { repo_id: labels.repo_id, spec_digest: labels.spec_digest,
+    policy_digest: labels.policy_digest, profile_id: labels.profile_id, finish: labels.finish };
+  return { handle, root, calls, drops, contract };
+}
+
+function leaseGuardArgs(port, contract, seen) {
+  return { port, taskId: 'task-1', epoch: 1, owner: 'local:user:t',
+    label: { key: 'queue', value: 'x' }, contract,
+    assertPinned: async () => { seen.push('assertPinned'); },
+    beforeEffect: async () => { seen.push('beforeEffect'); },
+    daemonOpen: async () => { seen.push('daemonOpen'); } };
+}
+
+test('l2 lease guards recover after transient Board keep-alive drops', async () => {
+  const { handle, calls, drops, contract } = leaseGuardBoard();
+  const port = nativeBoardPort(handle, { channel: 'ch', retryBackoffMs: [1, 2, 3] });
+  await port.claim('task-1', {});
+  drops.renew = 2;
+  drops.thread = 1;
+  const seen = [];
+  const retryGuard = l2ReviewRetryGuard(leaseGuardArgs(port, contract, seen));
+  await retryGuard();
+  assert.deepEqual(seen, ['daemonOpen', 'assertPinned', 'beforeEffect']);
+  assert.equal(calls.renew, 3, 'verifyHeld retried the two transient drops');
+  drops.renew = 1;
+  const leaseCheck = l2FreshLeaseCheck({ port, taskId: 'task-1', epoch: 1 });
+  await leaseCheck();
+  assert.equal(calls.renew, 5, 'fresh lease check recovered after one more drop');
+});
+
+test('l2 lease guards fail closed when transient retries exhaust', async () => {
+  const { handle, calls, drops, contract } = leaseGuardBoard();
+  const port = nativeBoardPort(handle, { channel: 'ch', retryBackoffMs: [1, 2, 3] });
+  await port.claim('task-1', {});
+  drops.renew = 10;
+  const seen = [];
+  const retryGuard = l2ReviewRetryGuard(leaseGuardArgs(port, contract, seen));
+  await assert.rejects(retryGuard(), /fetch failed/);
+  assert.equal(calls.renew, 3, 'bounded attempts before failing closed');
+  assert.deepEqual(seen, [], 'no effect hook ran after the lease proof failed');
+  const leaseCheck = l2FreshLeaseCheck({ port, taskId: 'task-1', epoch: 1 });
+  await assert.rejects(leaseCheck(), /fetch failed/);
+  assert.equal(calls.renew, 6, 'each guard invocation bounded independently');
+});
+
+test('l2 lease guards never retry definitive claim loss', async () => {
+  const lost = () => Object.assign(new Error('claim_lost'), { code: 'claim_lost', statusCode: 409 });
+  const { handle, calls, drops, contract } = leaseGuardBoard(lost);
+  const port = nativeBoardPort(handle, { channel: 'ch', retryBackoffMs: [1, 2, 3] });
+  await port.claim('task-1', {});
+  drops.renew = 10;
+  const seen = [];
+  const retryGuard = l2ReviewRetryGuard(leaseGuardArgs(port, contract, seen));
+  await assert.rejects(retryGuard(), /claim_lost/);
+  assert.equal(calls.renew, 1, 'definitive loss is not retried');
+  assert.deepEqual(seen, []);
+  const fresh = leaseGuardBoard();
+  const freshPort = nativeBoardPort(fresh.handle, { channel: 'ch', retryBackoffMs: [1, 2, 3] });
+  await freshPort.claim('task-1', {});
+  const leaseCheck = l2FreshLeaseCheck({ port: freshPort, taskId: 'task-1', epoch: 2 });
+  await assert.rejects(leaseCheck(), /epoch/);
+  assert.equal(fresh.calls.renew, 0, 'no renew attempted for a foreign epoch');
+});
+
+test('executorFamily resolves approved Devin Pro families and keeps strict rejections', () => {
+  for (const provider of ['devin', 'acp-devin']) {
+    for (const model of ['claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh',
+      'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium']) {
+      assert.equal(executorFamily({ provider, model }), 'anthropic', `${provider}/${model}`);
+    }
+    for (const model of ['gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']) {
+      assert.equal(executorFamily({ provider, model }), 'openai', `${provider}/${model}`);
+    }
+    for (const model of ['swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium']) {
+      assert.equal(executorFamily({ provider, model }), 'cognition', `${provider}/${model}`);
+    }
+  }
+  assert.equal(executorFamily({ provider: 'acp-devin', model: 'gpt-6.2-sol' }), null);
+  assert.equal(executorFamily({ provider: 'devin', model: 'gpt-6.2-sol' }), null);
+  assert.equal(executorFamily({ provider: 'acp-devin', model: 'swe-2-1-fake' }), null);
+  assert.equal(executorFamily('acp-devin'), null);
+  assert.equal(executorFamily('devin'), null);
+});
+
+test('isolatedArbiterRunner dispatches approved Devin arbiters via devinTransport without touching Pi', async t => {
+  const journal = await mkdtemp(join(tmpdir(), 'arbiter-devin-'));
+  t.after(() => rm(journal, { recursive: true, force: true }));
+  const digest = 'a'.repeat(64);
+  const ruling = {
+    decision: 'directed_rework',
+    subject_digest: digest,
+    directive: 'Fix the boundary check.',
+    acceptor_score: 4,
+    rationale: 'Clear scope defect.',
+  };
+  let seenTransport = null;
+  const run = isolatedArbiterRunner({
+    journal,
+    sandbox: () => assert.fail('Pi docker sandbox must not run for Devin arbiter'),
+    devinTransport: async req => {
+      seenTransport = req;
+      return {
+        code: 0,
+        cwd: req.snapshot,
+        exportJson: JSON.stringify({
+          schema_version: 'ATIF-v1.7',
+          session_id: 'devin-arb-1',
+          agent: { name: 'devin' },
+          steps: [{ source: 'agent', model_name: 'claude-opus-5-5-high', message: JSON.stringify(ruling) }],
+          final_metrics: { total_prompt_tokens: 100, total_completion_tokens: 30, total_cached_tokens: 10 },
+        }),
+      };
+    },
+  });
+  const out = await run({
+    task_id: '77',
+    attempt_id: 'att-1',
+    subject_digest: digest,
+    arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+    trigger: { trigger: 'no_progress', kind: 'stalled_findings_signature' },
+    evidence: { findings: [] },
+  });
+  assert.equal(seenTransport?.model, 'claude-opus-5-5-high');
+  assert.equal(out.decision, 'directed_rework');
+  assert.equal(out.acceptor_score, 4);
+  assert.deepEqual(out.usage, { input: 100, output: 30, cached: 10 });
 });

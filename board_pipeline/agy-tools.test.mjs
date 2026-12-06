@@ -188,3 +188,56 @@ test('Landlock permits snapshot reads, denies writes and ambient file reads, and
   await exec('/usr/bin/python3', [launcher, JSON.stringify(spec), '--input-type=module', '-e', script],
     { cwd: snapshot, timeout: 10_000 });
 });
+
+test('KNOWN_AGY_TOOLS and KNOWN_TOOL_KEYS are frozen allowlist sets covering snapshot and built-in Agy tools', () => {
+  assert.ok(tools.KNOWN_AGY_TOOLS instanceof Set, 'KNOWN_AGY_TOOLS must be a Set');
+  assert.ok(tools.KNOWN_TOOL_KEYS instanceof Set, 'KNOWN_TOOL_KEYS must be a Set');
+  assert.equal(Object.isFrozen(tools.KNOWN_AGY_TOOLS), true);
+  assert.equal(Object.isFrozen(tools.KNOWN_TOOL_KEYS), true);
+  assert.throws(() => tools.KNOWN_AGY_TOOLS.add('evil_tool'), TypeError);
+  assert.throws(() => tools.KNOWN_AGY_TOOLS.delete('read_file'), TypeError);
+  assert.throws(() => tools.KNOWN_AGY_TOOLS.clear(), TypeError);
+  assert.throws(() => tools.KNOWN_TOOL_KEYS.add('SECRET_KEY'), TypeError);
+  assert.throws(() => tools.KNOWN_TOOL_KEYS.delete('Path'), TypeError);
+  assert.throws(() => tools.KNOWN_TOOL_KEYS.clear(), TypeError);
+
+  for (const name of [
+    'read_file', 'view_file', 'grep_search', 'grep', 'find_by_name', 'find', 'list_dir', 'ls', 'glob',
+    'run_command', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content',
+    'multi_replace_file_content', 'sed_file', 'update_steps', 'manage_task', 'send_message',
+    'schedule', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'search_web',
+    'run_workflow', 'swarm', 'ask_question', 'read_url_content', 'call_mcp_tool',
+    'list_resources', 'read_resource',
+  ]) {
+    assert.equal(tools.KNOWN_AGY_TOOLS.has(name), true, `missing known tool: ${name}`);
+  }
+  for (const key of [
+    'Path', 'StartLine', 'EndLine', 'ByteOffset', 'Offset', 'Limit', 'AbsolutePath',
+    'CommandLine', 'WaitMsBeforeAsync', 'toolSummary', 'IsDaemon', 'NotificationTimeoutSeconds',
+    'Content', 'Overwrite', 'Target', 'Replacement', 'Edits', 'TargetFile',
+    'Action', 'TaskId', 'Input', 'steps', 'Message', 'Recipient',
+    'Prompt', 'Role', 'TypeName', 'Model', 'Workspace', 'Url', 'query', 'domain',
+    'ServerName', 'ToolName', 'Arguments', 'Uri', 'questions',
+  ]) {
+    assert.equal(tools.KNOWN_TOOL_KEYS.has(key), true, `missing known key: ${key}`);
+  }
+  for (const unknown of ['secret_tool', 'PRIVATE_API_KEY', 'Token', 'Authorization']) {
+    assert.equal(tools.KNOWN_AGY_TOOLS.has(unknown), false);
+    assert.equal(tools.KNOWN_TOOL_KEYS.has(unknown), false);
+  }
+});
+
+test('non-snapshot built-in Agy tools remain rejected by isSnapshotTool and checkSnapshotTool', async t => {
+  const { snapshot } = await fixture(t);
+  for (const [name, args] of [
+    ['run_command', { CommandLine: 'ls', WaitMsBeforeAsync: 5000, toolSummary: 'List files' }],
+    ['manage_task', { Action: 'list' }],
+    ['update_steps', { steps: [{ title: 'Inspect diff', status: 'in_progress' }] }],
+    ['write_file', { Path: 'candidate/ok.txt', Content: 'mutated' }],
+    ['edit_file', { Path: 'candidate/ok.txt', Target: 'snapshot', Replacement: 'mutated' }],
+    ['search_web', { query: 'darkfactory' }],
+  ]) {
+    assert.equal(tools.isSnapshotTool(name), false, `${name} must not be a snapshot tool`);
+    assert.throws(() => tools.checkSnapshotTool(snapshot, name, args), { reason: 'review_tool_use_forbidden' });
+  }
+});

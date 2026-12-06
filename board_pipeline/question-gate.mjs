@@ -13,7 +13,7 @@ export const MAX_QUESTION_TTL_MS = 86_400_000;
 
 export function createQuestion({ attempt, kind, principal, ttlMs, now, checkpoint, prompt, evidence }) {
   const { task_id, epoch, attempt_id } = attempt;
-  if (!['product', 'release'].includes(kind) || !/^[1-9][0-9]{0,14}$/.test(task_id) ||
+  if (!['product', 'release', 'scope_expansion'].includes(kind) || !/^[1-9][0-9]{0,14}$/.test(task_id) ||
       !Number.isSafeInteger(epoch) || epoch < 1 || !/^[a-z0-9-]{1,64}$/.test(attempt_id) ||
       typeof principal !== 'string' || !principal || principal.length > 96 ||
       !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_QUESTION_TTL_MS ||
@@ -24,7 +24,9 @@ export function createQuestion({ attempt, kind, principal, ttlMs, now, checkpoin
     throw new Error('Invalid question envelope');
   }
   const question = { schema: QUESTION, question_id: randomUUID(), task_id, epoch, attempt_id, kind,
-    respondent: principal, created_at: now, expires_at: now + ttlMs, prompt: prompt.trim(), evidence,
+    respondent: principal, created_at: now, expires_at: now + ttlMs,
+    prompt: kind === 'scope_expansion' ? 'Expand the scope fence for this attempt?' : prompt.trim(), evidence,
+    ...(kind === 'scope_expansion' ? { options: [prompt, 'decline'] } : {}),
     decisions: [kind === 'product' ? 'resolve' : 'approve', 'decline'], recommend: 'decline',
     ...(kind === 'release' && checkpoint.release ? {
       consequence: 'Deploy; restore previous on red smoke.',
@@ -57,10 +59,11 @@ export function signedAnswerVerifier({ principal, publicKey }) {
         now < question.created_at || now >= question.expires_at ||
         reply === null || typeof reply !== 'object' || Array.isArray(reply)) return null;
     const { decision, answer, signature } = reply;
-    if (Object.keys(reply).length !== 3 || typeof answer !== 'string' || answer.length > 512 ||
+    if (Object.keys(reply).length !== 3 || typeof decision !== 'string' || typeof answer !== 'string' || answer.length > 512 ||
         typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) return null;
     const resolves = question.kind === 'product' ? decision === 'resolve' && answer.trim() !== ''
-      : question.kind === 'release' && decision === 'approve' && answer === '';
+      : answer === '' && (question.kind === 'release' && decision === 'approve' ||
+        question.kind === 'scope_expansion' && (decision === 'approve' || decision === question.options?.[0]));
     if (!resolves && (decision !== 'decline' || answer !== '')) return null;
     const detached = Buffer.from(signature, 'base64url');
     if (detached.toString('base64url') !== signature ||

@@ -211,3 +211,123 @@ test('enqueue: программный контракт buildEnqueuePlan с дв�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-version v1|v2', async t => {
+  const dir = await tempdir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const at = file => join(dir, file);
+  for (const name of ['slot', 'handoff']) await mkdir(at(name));
+  for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
+  await writeFile(at('routes.json'), JSON.stringify({ routes: [{ gate: 'enforce' }] }));
+  const makePolicy = (extra = {}) => ({
+    brief: at('brief'),
+    reviewPrompt: at('prompt'),
+    reviewGate: at('gate'),
+    reviewSkillFiles: { logika: at('skill') },
+    handoffDir: at('handoff'),
+    bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_x' },
+    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    profiles: { prof: { review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' } } },
+    route: { checkProfile: 'prof', worktree: at('slot'), base: 'a'.repeat(40) },
+    ...extra,
+  });
+
+  // v2 policy keeps identical policy_digest across role switches.
+  await writeFile(at('policy-v2-a.json'), JSON.stringify(makePolicy({ policyDigestVersion: 2 })));
+  await writeFile(at('policy-v2-b.json'), JSON.stringify(makePolicy({
+    policyDigestVersion: 2,
+    bb: { provider: 'devin', model: 'claude-opus-5-5-high', project: 'proj_x' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+    profiles: { prof: { review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' } } },
+  })));
+  const planA = await buildEnqueuePlan({ ...baseValues(), policy: at('policy-v2-a.json'), 'policy-digest': undefined });
+  const planB = await buildEnqueuePlan({ ...baseValues(), policy: at('policy-v2-b.json'), 'policy-digest': undefined });
+  assert.equal(planA.labels.policy_digest, planB.labels.policy_digest);
+
+  // Explicit --digest-version v2 succeeds on v2 policy; --digest-version v1 mismatches fail-closed.
+  const explicitV2 = await runEnqueue([
+    '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+    '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+    '--policy', at('policy-v2-a.json'), '--digest-version', 'v2', '--dry-run',
+  ]);
+  assert.equal(explicitV2.plan.labels.policy_digest, planA.labels.policy_digest);
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+      '--policy', at('policy-v2-a.json'), '--digest-version', 'v1', '--dry-run',
+    ]),
+    /policy_digest_version_mismatch/,
+  );
+
+  // Explicit policyDigestVersion: 1 rejects --digest-version v2.
+  await writeFile(at('policy-v1.json'), JSON.stringify(makePolicy({ policyDigestVersion: 1 })));
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+      '--policy', at('policy-v1.json'), '--digest-version', 'v2', '--dry-run',
+    ]),
+    /policy_digest_version_mismatch/,
+  );
+
+  // Invalid --digest-version rejects fail-closed.
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+      '--policy', at('policy-v2-a.json'), '--digest-version', 'v3', '--dry-run',
+    ]),
+    /policy_digest_version_invalid/,
+  );
+
+  // roleRoutingPath implies v2 digest, rejects --digest-version v1, and rejects routing files inside worktree.
+  await writeFile(at('roles.json'), JSON.stringify({
+    worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
+    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
+  }));
+  await writeFile(at('policy-routing.json'), JSON.stringify(makePolicy({ roleRoutingPath: at('roles.json') })));
+  const routingPlan = await buildEnqueuePlan({ ...baseValues(), policy: at('policy-routing.json'), 'policy-digest': undefined });
+  assert.equal(routingPlan.labels.policy_digest, planA.labels.policy_digest);
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+      '--policy', at('policy-routing.json'), '--digest-version', 'v1', '--dry-run',
+    ]),
+    /policy_digest_version_mismatch/,
+  );
+  await writeFile(at('slot/bad-roles.json'), '{}');
+  await writeFile(at('policy-bad-routing.json'), JSON.stringify(makePolicy({ roleRoutingPath: at('slot/bad-roles.json') })));
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), policy: at('policy-bad-routing.json'), 'policy-digest': undefined }),
+    /path_inside_worktree/,
+  );
+
+  // Unversioned policy accepts explicit --digest-version v2; pinned policyDigest rejects --digest-version; --digest-version without --policy fails.
+  await writeFile(at('policy-unversioned.json'), JSON.stringify(makePolicy()));
+  const unvV2 = await runEnqueue([
+    '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+    '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+    '--policy', at('policy-unversioned.json'), '--digest-version', 'v2', '--dry-run',
+  ]);
+  assert.equal(unvV2.plan.labels.policy_digest, planA.labels.policy_digest);
+  await writeFile(at('policy-pinned.json'), JSON.stringify(makePolicy({ policyDigest: 'f'.repeat(64) })));
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+      '--policy', at('policy-pinned.json'), '--digest-version', 'v2', '--dry-run',
+    ]),
+    /policy_digest_version_mismatch/,
+  );
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'repo', '--profile', 'prof', '--finish', 'verified', '--spec-digest', HEX,
+      '--policy-digest', HEX, '--digest-version', 'v2', '--dry-run',
+    ]),
+    /policy_required/,
+  );
+});

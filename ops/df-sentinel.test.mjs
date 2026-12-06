@@ -56,6 +56,31 @@ test('queue findings reflect the current snapshot, with a strict age boundary an
   assert.deepEqual((await scanStateDirs({ ...opts, boardTasks: [], ...options })).incidents, []);
 });
 
+test('structured factory causes precede generic wrappers and timeouts', () => {
+  for (const [category, codes] of Object.entries({
+    review_harness_bug: ['agy_stream_corrupt', 'review_error:agy_timeout', 'review_error:unexpected provider response /private/path', 'review_panel_incomplete', 'review_tool_use_forbidden'],
+    worker_runtime_bug: ['worker_working_timeout', 'worker_launch_outcome_unknown', 'herdr_space_not_found', 'acp_devin'],
+    task_gate_failure: ['local_checks_failed', 'scope_fence_violation', 'tamper_gate_failed'],
+    policy_sync: ['policy_digest_mismatch', 'operator_inputs_changed'],
+  })) for (const reason of codes) assert.equal(classifyObservation({ reason, message: 'timeout', code: 'tick_error' }), category, reason);
+});
+
+test('fleet observer unions enabled project state paths with explicit paths and pins closed blocked attempts', async t => {
+  const { dir, root } = await fixture(t);
+  const other = join(root, 'other');
+  await mkdir(other);
+  const config = join(root, 'fleet.yaml');
+  await writeFile(config, `projects:\n  - state: ${dir}\n  - state: ${other}\n  - state: ${other}/disabled\n    enabled: false\n`);
+  for (const [idx, d] of [dir, other].entries()) await writeFile(join(d, 'telemetry.jsonl'), line({
+    ...summary(`attempt-${idx}`, 'hold', 0), task_id: String(42 + idx), epoch: 2, reason: 'worker_working_timeout' }));
+  let output;
+  try { output = execFileSync(process.execPath, [cli, '--observe', '--fleet-config', config, '--state-dir', dir, '--json'], { stdio: 'pipe' }); } catch { /* assertion below */ }
+  assert.ok(output, 'fleet-config must discover the configured journals');
+  const [i] = JSON.parse(output).incidents;
+  assert.equal(i.occurrences, 2);
+  assert.deepEqual(i.blockedAttempts.map(x => [x.task_id, x.epoch]).sort(), [['42', 2], ['43', 2]]);
+});
+
 const cases = {
   provider_outage: ['HTTP 429', 'api_503', '5xx', 'quota_exhausted', 'rate limited', 'timeout', 'service unavailable'],
   board_transient: ['board HTTP 502', 'Board ECONNRESET', 'board request timed out', 'board fetch failed'],

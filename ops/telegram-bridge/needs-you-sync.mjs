@@ -56,7 +56,7 @@ function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-function validBaseUrl(value) {
+export function validBaseUrl(value) {
   let parsed;
   try { parsed = new URL(value); } catch { throw typed('control_room_url_invalid'); }
   const loopbackHttp = parsed.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(parsed.hostname);
@@ -65,7 +65,7 @@ function validBaseUrl(value) {
   return parsed.href;
 }
 
-function sanitizeFactory(redaction) {
+export function sanitizeFactory(redaction) {
   return function safeText(value, cap = 8192) {
     let text = String(value ?? '');
     if (redaction) text = text.split(redaction).join('[REDACTED]');

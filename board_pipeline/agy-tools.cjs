@@ -93,4 +93,47 @@ function checkSnapshotTool(root, name, args) {
   return { name, path };
 }
 
-module.exports = { checkSnapshotTool, isSnapshotTool: name => schemas.has(name) };
+function frozenSet(values) {
+  const set = new Set(values);
+  const readOnly = () => { throw new TypeError('Set is read-only'); };
+  Object.defineProperties(set, {
+    add: { value: readOnly },
+    delete: { value: readOnly },
+    clear: { value: readOnly },
+  });
+  return Object.freeze(set);
+}
+
+// Bounded schema-only allowlists for normalizing forbidden-tool diagnostics.
+// These sets never expand checkSnapshotTool(); they only permit reporting
+// static Agy CLI tool/parameter names without leaking arbitrary strings.
+const BUILTIN_AGY_TOOLS = [
+  'run_command', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content',
+  'multi_replace_file_content', 'sed_file', 'update_steps', 'manage_task', 'send_message',
+  'schedule', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'search_web',
+  'run_workflow', 'swarm', 'ask_question', 'read_url_content', 'call_mcp_tool',
+  'list_resources', 'read_resource',
+];
+
+const BUILTIN_TOOL_KEYS = [
+  'CommandLine', 'Cwd', 'IsDaemon', 'NotificationTimeoutSeconds', 'SafeToAutoRun',
+  'WaitMsBeforeAsync', 'toolSummary',
+  'Append', 'ArtifactMetadata', 'Content', 'Overwrite', 'Edits', 'Replacement', 'Target',
+  'TargetFile', 'CodeContent', 'EmptyFile', 'Description', 'Complexity', 'IsArtifact',
+  'TargetContent', 'ReplacementContent', 'AllowMultiple', 'Instruction', 'ReplacementChunks',
+  'Expression', 'InPlace',
+  'Action', 'Input', 'TaskId', 'steps', 'Message', 'Recipient',
+  'CronExpression', 'DurationSeconds', 'ExactTiming', 'MaxIterations', 'Prompt', 'TimerCondition',
+  'Model', 'Role', 'TypeName', 'Workspace', 'EnableMCPTools', 'EnableSubagentTools',
+  'EnableWriteTools', 'Name', 'SystemPrompt', 'ConversationIds',
+  'domain', 'Url',
+  'Args', 'Script', 'ScriptPath',
+  'action', 'all', 'brief', 'fork', 'model', 'n', 'name', 'tasks', 'title', 'workspace',
+  'questions',
+  'ServerName', 'ToolName', 'Arguments', 'Uri',
+];
+
+const KNOWN_AGY_TOOLS = frozenSet([...schemas.keys(), ...BUILTIN_AGY_TOOLS]);
+const KNOWN_TOOL_KEYS = frozenSet([...[...schemas.values()].flat(), ...BUILTIN_TOOL_KEYS]);
+
+module.exports = { checkSnapshotTool, isSnapshotTool: name => schemas.has(name), KNOWN_AGY_TOOLS, KNOWN_TOOL_KEYS };

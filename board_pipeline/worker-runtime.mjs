@@ -1,14 +1,23 @@
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile as readFileDefault, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { open, realpath, rename, stat, unlink, writeFile, readFile as readFileDefault } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
+import { fileURLToPath } from 'node:url';
+import { workerGuardEnv } from './cmd-guard.mjs';
+import { parseWorkerUsageOutput } from './telemetry.mjs';
+import detector from './loop-detector.cjs';
+import agyStream from './agy-stream.cjs';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const execFileAsync = promisify(execFile);
 const TAIL_LIMIT = 8192;
+const WORKER_OUTPUT_LIMIT = 64 * 1024;
 
 export function workerProgress({ tail, turn } = {}) {
   return {
@@ -27,6 +36,7 @@ export const SUBPROC_STOP_KILL_GRACE_MS = 1000;
 
 export const EXECUTOR_COMMANDS = Object.freeze({
   'acp-devin': 'devin',
+  devin: 'devin',
   pi: 'pi',
   'acp-antigravity-acp': 'agy',
   agy: 'agy',
@@ -126,6 +136,7 @@ function buildCommand(spec, { prompt, promptFile, permissionMode, interactive = 
   let model = spec.model;
   if (spec.command === 'zcode') model = zcodeModel(spec);
   const argv = ['--model', model, ...effortArguments(spec), ...permissionArguments(spec, permissionMode), ...continuation];
+  if (spec.command === 'pi') argv.push('--no-extensions');
   const args = promptArguments(spec, { prompt, promptFile });
   let initialInput;
   if (spec.command === 'zcode') {
@@ -200,6 +211,19 @@ function appendTail(session, chunk) {
   session.tail = `${session.tail}${chunk}`.slice(-TAIL_LIMIT);
 }
 
+function appendWorkerOutput(session, channel, chunk) {
+  const text = typeof chunk === 'string' ? chunk : String(chunk);
+  session[channel] = `${session[channel]}${text}`.slice(-WORKER_OUTPUT_LIMIT);
+}
+
+function parseSessionUsage(session) {
+  const executor = normalizeExecutor(session.executor);
+  return parseWorkerUsageOutput({
+    text: `${session.stdoutText}\n${session.stderrText}`,
+    provider: executor.provider,
+  });
+}
+
 export function isWorkerThreadId(value) {
   return typeof value === 'string' &&
     /^(?:thr_[a-z0-9]+|df-[a-z0-9_-]{1,12}-[a-f0-9]{10}|subproc-[a-f0-9]{12})$/.test(value);
@@ -228,6 +252,7 @@ function freshRuntimeId(kind) {
 // дочерним процессом воркера (defense-in-depth): воркеру нужен лишь его
 // собственный CLI/env, а не ssh-agent, токены Board или HMAC-ключ памяти.
 const CONTROLLER_SENSITIVE_ENV = new Set([
+  'DF_QUOTA_STATE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
   'SSH_AUTH_SOCK',
   'BOARD_TOKEN',
   'VB_TOKEN',
@@ -277,6 +302,15 @@ function terminalExitCode(terminal) {
   return Number.isSafeInteger(terminal?.exit_code) ? terminal.exit_code : undefined;
 }
 
+function terminalDurationMs(terminal) {
+  if (Number.isFinite(terminal?.started_ms) && Number.isFinite(terminal?.finished_ms) &&
+      terminal.finished_ms >= terminal.started_ms) {
+    return terminal.finished_ms - terminal.started_ms;
+  }
+  return Number.isFinite(terminal?.duration_ms) && terminal.duration_ms >= 0
+    ? terminal.duration_ms : undefined;
+}
+
 const WORKER_COMMANDS = new Set(Object.values(EXECUTOR_COMMANDS));
 const SHELL_NAMES = new Set(['bash', 'sh', 'zsh']);
 const SHELL_COMMANDS = new Set([...SHELL_NAMES].flatMap(name => [name, `/bin/${name}`, `/usr/bin/${name}`]));
@@ -300,11 +334,25 @@ function executableName(value) {
   return typeof value === 'string' ? value.split('/').pop() : '';
 }
 
+function hcGuardPrefix(worktree, maxCompactions) {
+  return ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(key => ['-u', key]),
+    ...Object.entries(workerGuardEnv(worktree, maxCompactions)).map(([key, value]) => `${key}=${value}`)];
+}
+
 // The only trusted session source is argv of the bound executable itself,
 // before the prompt separator. Terminal text, worker files and "latest"
 // provider state are never identity evidence.
-function sessionFromArgv(argv, command) {
-  const args = argvBeforePrompt(argv);
+function sessionFromArgv(argv, command, maxCompactions) {
+  let args = argvBeforePrompt(argv);
+  if (args?.[0] === '/usr/bin/env') {
+    // Accept only our exact run prefix, never search arbitrary wrapper argv for an executor.
+    const key = 'DF_GUARD_WORKTREE=';
+    const tree = args.find(arg => typeof arg === 'string' && arg.startsWith(key))?.slice(key.length);
+    if (!tree || !isAbsolute(tree)) return null;
+    const prefix = hcGuardPrefix(tree, maxCompactions);
+    if (!prefix.every((arg, i) => args[i] === arg) || args[prefix.length] !== command) return null;
+    args = args.slice(prefix.length);
+  }
   if (!args?.length || executableName(args[0]) !== command) return null;
   let session = null;
   for (let index = 1; index < args.length; index += 1) {
@@ -329,39 +377,55 @@ function boundHcTerminal(terminal, input) {
     WORKER_COMMANDS.has(labels['darkfactory.executor']);
 }
 
-function trustedSessionId(terminal, input) {
+function trustedSessionId(terminal, input, maxCompactions) {
   if (!boundHcTerminal(terminal, input)) return undefined;
   const command = terminal.labels['darkfactory.executor'];
   // pi resumes through --continue in this adapter; an argv token is not a
   // durable named-session capability and must lead to clean reclaim instead.
   if (command === 'pi') return undefined;
-  return sessionFromArgv(terminal?.foreground?.argv, command) ?? sessionFromArgv(terminal?.argv, command) ?? undefined;
+  return sessionFromArgv(terminal?.foreground?.argv, command, maxCompactions) ?? sessionFromArgv(terminal?.argv, command, maxCompactions) ?? undefined;
 }
 
 function providerFailureEvidence(terminal, tail) {
   const status = terminal?.status;
-  const typed = [terminal?.code, terminal?.reason, status?.code, status?.reason]
-    .find(value => ['quota_exhausted', 'rate_limited', 'upstream_empty_response'].includes(value));
+  const statusObject = status !== null && typeof status === 'object' ? status : {};
+  const typed = [terminal?.code, terminal?.reason, statusObject.code, statusObject.reason]
+    .find(value => ['provider_auth_or_billing', 'provider_quota_exhausted', 'provider_transient',
+      'quota_exhausted', 'rate_limited', 'upstream_empty_response'].includes(value));
+  const typedReason = typed === 'quota_exhausted' || typed === 'rate_limited' || typed === 'provider_quota_exhausted'
+    ? 'provider_quota_exhausted'
+    : typed === 'provider_auth_or_billing'
+      ? 'provider_auth_or_billing'
+      : typed === 'provider_transient' || typed === 'upstream_empty_response'
+        ? 'provider_transient'
+        : null;
   const messages = [terminal?.provider_error, terminal?.error?.message,
-    typeof status === 'string' ? status : status?.message ?? status?.msg];
-  let reason = typed ?? messages.find(value => [
-    'quota_exhausted', 'rate_limited', 'upstream_empty_response',
-    'Model returned no response', 'HTTP 429',
-  ].includes(value));
-  if (reason === undefined && typeof tail === 'string') {
+    typeof status === 'string' ? status : statusObject.message ?? statusObject.msg]
+    .filter(value => typeof value === 'string' && value !== '');
+  let evidenceText = messages.join('\n');
+  if (evidenceText === '' && typeof tail === 'string') {
     // Terminal-only provider failure fallback: a whole final diagnostic line,
     // never prose or a prompt merely quoting that diagnostic.
     const lines = tail.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    if (['Model returned no response', 'HTTP 429'].includes(lines.at(-1))) reason = lines.at(-1);
+    if (['Model returned no response', 'HTTP 429'].includes(lines.at(-1))) evidenceText = lines.at(-1);
   }
-  const http = terminal?.http_status ?? terminal?.status_code ?? status?.status ?? status?.http_status;
-  const until = terminal?.until ?? terminal?.reset_at ?? status?.until ?? status?.reset_at;
-  const retryAfterMs = terminal?.retryAfterMs ?? status?.retryAfterMs;
+  const http = terminal?.http_status ?? terminal?.status_code ?? statusObject.status ?? statusObject.http_status;
+  const retryAfterMs = terminal?.retryAfterMs ?? statusObject.retryAfterMs;
+  const resetAtMs = terminal?.resetAtMs ?? terminal?.reset_at_ms ?? statusObject.resetAtMs ?? statusObject.reset_at_ms ??
+    terminal?.until ?? terminal?.reset_at ?? statusObject.until ?? statusObject.reset_at;
+  const classification = agyStream.classifyProviderFailure({
+    stderr: evidenceText,
+    ...(http === undefined ? {} : { http_status: http }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    ...(resetAtMs === undefined ? {} : { resetAtMs }),
+  }, { defaultProvider: typedReason !== null });
+  const reason = typedReason ?? classification?.reason;
+  if (!reason) return {};
   return {
-    ...(reason === undefined ? {} : { reason }),
-    ...(http === 429 ? { status: 429 } : {}),
-    ...(typeof until === 'string' ? { until } : {}),
-    ...(Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0 ? { retryAfterMs } : {}),
+    reason,
+    ...(classification?.status === undefined ? {} : { status: classification.status }),
+    ...(classification?.retryAfterMs === undefined ? {} : { retryAfterMs: classification.retryAfterMs }),
+    ...(classification?.resetAtMs === undefined ? {} : { resetAtMs: classification.resetAtMs }),
   };
 }
 
@@ -407,12 +471,91 @@ function validateRuntimeId(runtimeId) {
   return text(runtimeId, 'runtime_id_invalid');
 }
 
-export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env,
+export const isQuotaReason = reason => ['quota_exhausted', 'rate_limited', 'provider_quota_exhausted'].includes(reason);
+const quotaKey = /^[a-z0-9][a-z0-9._:-]*\/[a-z0-9][a-z0-9._:/-]{0,191}$/i;
+const quotaMaxBytes = 64 * 1024;
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Operator-owned flat map: { "provider/model": { cooldownUntilMs, reason } }.
+async function assertQuotaPath(path) {
+  if (!isAbsolute(path) || resolve(path) !== path || await realpath(dirname(path)) !== dirname(path)) fail('quota_state_path_invalid');
+  const parent = await stat(dirname(path));
+  if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o022)) fail('quota_state_directory_untrusted');
+}
+
+async function readQuotaState(path) {
+  let file;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) || stat.size > quotaMaxBytes) fail('quota_state_invalid');
+    const bytes = Buffer.alloc(quotaMaxBytes + 1);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead > quotaMaxBytes || bytesRead !== stat.size) fail('quota_state_invalid');
+    const data = JSON.parse(bytes.toString('utf8', 0, bytesRead));
+    if (!object(data) || !Object.entries(data).every(([key, row]) => quotaKey.test(key) && object(row) &&
+        Object.keys(row).length === 2 && isQuotaReason(row.reason) && Number.isSafeInteger(row.cooldownUntilMs) && row.cooldownUntilMs >= 0)) fail('quota_state_invalid');
+    return data;
+  } finally { await file.close(); }
+}
+
+// Serialize the read/merge/rename across slots. Brief contention can drain;
+// never steal an orphaned lock on the assumption its owner has stopped.
+export async function recordQuotaCooldown(path, spec, { now, cooldownUntilMs, reason }) {
+  const key = `${spec.provider}/${spec.model}`;
+  if (!quotaKey.test(key) || !isQuotaReason(reason) || !Number.isSafeInteger(now) || now < 0 ||
+      !Number.isSafeInteger(cooldownUntilMs) || cooldownUntilMs <= now || cooldownUntilMs - now > MAX_COOLDOWN_MS) fail('quota_cooldown_invalid');
+  await assertQuotaPath(path);
+  const lock = `${path}.lock`;
+  let handle;
+  for (let retry = 0; !handle; retry++) {
+    try { handle = await open(lock, 'wx', 0o600); } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (retry === 10) fail('quota_state_locked');
+      await delay(20);
+    }
+  }
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    const data = await readQuotaState(path);
+    for (const [k, row] of Object.entries(data)) if (row.cooldownUntilMs <= now) delete data[k];
+    if (!(data[key]?.cooldownUntilMs >= cooldownUntilMs)) data[key] = { cooldownUntilMs, reason };
+    const json = JSON.stringify(data);
+    if (Buffer.byteLength(json) > quotaMaxBytes) fail('quota_state_full');
+    await writeFile(tmp, json, { mode: 0o600, flag: 'wx' });
+    await rename(tmp, path);
+  } finally {
+    await unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await handle.close();
+    await unlink(lock);
+  }
+}
+
+const piHook = fileURLToPath(new URL('./l0-pi-guard.mjs', import.meta.url));
+function guardedArgs(built, headless = false) {
+  if (headless && built.command === 'agy') {
+    const i = built.argv.indexOf('--');
+    return [...built.argv.slice(0, i), '--output-format', 'stream-json', ...built.argv.slice(i)];
+  }
+  if (built.command === 'pi') return ['--extension', piHook, ...built.argv];
+  // The shared Devin daemon does not inherit this launch's guard environment.
+  if (built.command === 'devin') return ['--process-model', 'in-process', ...built.argv];
+  return built.argv;
+}
+const breakerReason = code => Object.keys(detector.breakerExits).find(key => detector.breakerExits[key] === code);
+
+export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
   spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
 
+  detector.createWorkerBreaker(maxCompactions); // Validate policy before the first external effect.
   const sessions = new Map();
 
   const invoke = async (command, argv, options = {}) =>
@@ -428,12 +571,21 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
   }
 
-  async function probeAvailability(spec) {
+  async function probeAvailability(spec, { quotaStatePath: path = quotaStatePath, now = Date.now } = {}) {
     let executor;
     try {
       executor = normalizeExecutor(spec);
     } catch (error) {
       return confirmedProbeRefusal(error.message);
+    }
+    if (path !== undefined && path !== null) {
+      try {
+        const at = typeof now === 'function' ? now() : now;
+        if (!Number.isSafeInteger(at) || at < 0) fail('quota_clock_invalid');
+        await assertQuotaPath(path);
+        const entry = (await readQuotaState(path))[`${executor.provider}/${executor.model}`];
+        if (entry?.cooldownUntilMs > at) return confirmedProbeRefusal(entry.reason);
+      } catch { return { status: 'unknown_outcome', reason: 'quota_state_invalid' }; }
     }
     if (kind === 'hc') {
       const transport = await probeOne('hc');
@@ -462,17 +614,19 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const argv = ['run', '--bg', '--no-parent', '--no-notify', '--json', '--cwd', input.worktree,
       '--name', runtimeId];
     for (const [key, value] of labels) argv.push('--label', `${key}=${value}`);
-    argv.push('--', built.command, ...built.argv);
+    // hc starts the PTY in its server, not in this client. Scrub on the far side.
+    const prefix = hcGuardPrefix(input.worktree, maxCompactions);
+    argv.push('--', ...prefix, built.command, ...guardedArgs(built));
     if (built.command === 'agy' && exec === execFileAsync) {
       await ensureAgyTrustedWorkspace(input.worktree, { homeDir: env?.HOME });
     }
-    const launched = await hc(argv, { timeout: 30_000 });
+    const launched = await hc(argv, { timeout: 30_000, env: scrubbedWorkerChildEnv(env) });
     const terminalId = launched?.address;
     if (typeof terminalId !== 'string' || !terminalId) fail('hc_spawn_unattested');
     if (built.initialInput !== undefined) {
       try {
         const info = await hc(['get', '--json', '--', terminalId]);
-        if (info?.state !== 'live' || hcState(info) === 'exited' || info.argv?.[0] !== built.command ||
+        if (info?.state !== 'live' || hcState(info) === 'exited' || !(info.argv?.[0] === built.command || (prefix.every((arg, i) => info.argv?.[i] === arg) && info.argv?.[prefix.length] === built.command)) ||
             info.labels?.['darkfactory.attempt'] !== input.attemptId || info.labels?.['darkfactory.executor'] !== built.command) {
           fail('hc_prompt_target_mismatch');
         }
@@ -525,12 +679,51 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     session.state = 'working';
     session.exitCode = undefined;
     session.signal = undefined;
-    child.stdout?.on?.('data', chunk => appendTail(session, chunk));
-    child.stderr?.on?.('data', chunk => appendTail(session, chunk));
+    session.breakerReason = undefined;
+    session.durationMs = undefined;
+    session.usage = undefined;
+    session.stdoutText = '';
+    session.stderrText = '';
+    session.turnStartedAt = Date.now();
+    const checkStep = normalizeExecutor(session.executor).command === 'agy' ? agyStream.createAgyStepBreaker(maxCompactions) : null;
+    const decoder = new StringDecoder('utf8');
+    let pending = '';
+    child.stdout?.on?.('data', chunk => {
+      appendTail(session, chunk);
+      appendWorkerOutput(session, 'stdoutText', chunk);
+      if (!checkStep || session.breakerReason) return;
+      try {
+        pending += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+        let end;
+        while ((end = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, end);
+          pending = pending.slice(end + 1);
+          if (line.length > 2 * 1024 * 1024) throw new Error();
+          const event = JSON.parse(line);
+          const reason = event.event === 'step_update' && checkStep(event.step_update);
+          if (reason) { session.breakerReason = reason; break; }
+        }
+        if (pending.length > 2 * 1024 * 1024) throw new Error();
+      } catch { session.breakerReason = 'worker_event_stream_invalid'; }
+      if (session.breakerReason) child.kill('SIGKILL');
+    });
+    child.stderr?.on?.('data', chunk => {
+      appendTail(session, chunk);
+      appendWorkerOutput(session, 'stderrText', chunk);
+    });
     const finishTurn = () => {
       if (session.activeTurn !== true) return;
       session.activeTurn = false;
       session.turn += 1;
+      const endedAt = Date.now();
+      if (Number.isFinite(session.turnStartedAt) && Number.isFinite(endedAt) && endedAt >= session.turnStartedAt) {
+        session.durationMs = endedAt - session.turnStartedAt;
+      }
+      try {
+        session.usage = parseSessionUsage(session);
+      } catch {
+        session.usage = { unavailable: true, reason: 'usage_unavailable' };
+      }
     };
     session.activeTurn = true;
     child.on?.('error', () => {
@@ -542,7 +735,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     });
     child.on?.('exit', (code, signal) => {
       finishTurn();
-      session.state = code === 0 ? 'done' : 'exited';
+      session.state = code === 0 && !session.breakerReason ? 'done' : 'exited';
       session.exitCode = Number.isSafeInteger(code) ? code : undefined;
       session.signal = signal ?? undefined;
       pruneTerminalSessions(session.runtimeId);
@@ -550,8 +743,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   }
 
   function launchSubproc(session, built) {
-    const child = spawnProcess(built.command, [...built.argv], {
-      cwd: session.worktree, env: scrubbedWorkerChildEnv(env), stdio: ['ignore', 'pipe', 'pipe'],
+    const child = spawnProcess(built.command, guardedArgs(built, true), {
+      cwd: session.worktree, env: { ...scrubbedWorkerChildEnv(env), ...workerGuardEnv(session.worktree, maxCompactions) }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     watchChild(session, child);
     return child;
@@ -712,19 +905,37 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const tail = typeof read?.text === 'string' ? read.text.slice(-TAIL_LIMIT) : undefined;
     const bound = boundHcTerminal(terminal, input);
     const stopped = bound && (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal));
-    const sessionId = trustedSessionId(terminal, input);
+    const sessionId = trustedSessionId(terminal, input, maxCompactions);
+    const durationMs = terminalDurationMs(terminal);
+    const executor = terminal?.labels?.['darkfactory.executor'];
+    const hasUsageEvidence = typeof tail === 'string' && tail !== '' ||
+      Array.isArray(terminal?.events) && terminal.events.length > 0 ||
+      terminal?.usage !== null && typeof terminal?.usage === 'object' ||
+      ['stdout', 'stderr', 'output', 'text'].some(key => typeof terminal?.[key] === 'string' && terminal[key] !== '');
+    let usage;
+    if (['idle', 'done', 'exited'].includes(state) && hasUsageEvidence) {
+      try {
+        usage = parseWorkerUsageOutput({ text: tail ?? '', events: terminal?.events, terminal, provider: executor });
+      } catch {
+        usage = { unavailable: true, reason: 'usage_unavailable' };
+      }
+    }
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),
       ...(Number.isSafeInteger(terminal?.turn) ? { turn: terminal.turn } : {}),
       ...(exitCode === undefined ? {} : { exitCode }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(usage === undefined ? {} : { usage }),
       ...(tail === undefined || tail === '' ? {} : { tail }),
       ...(input.taskId === undefined ? {} : { workerStoppedEvidence: stopped }),
       ...(sessionId === undefined ? {} : { sessionId }),
       // Provider/session evidence belongs to the exact bound terminal only.
       // A tail line can corroborate an already-exited terminal, but must never
       // be the evidence that authorizes stopping a still-live blocked/idle agent.
-      ...(bound ? providerFailureEvidence(terminal, state === 'exited' ? tail : undefined) : {}) });
+      ...(bound ? providerFailureEvidence(terminal, state === 'exited' ? tail : undefined) : {}),
+      ...(bound && state === 'exited' && terminal.labels['darkfactory.executor'] === 'pi' && breakerReason(exitCode)
+        ? { reason: breakerReason(exitCode) } : {}) });
   }
 
   async function observe({ runtimeId, taskId, attemptId } = {}) {
@@ -736,6 +947,11 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return Object.freeze({ state: session.state,
       ...(session.turn > 0 ? { turn: session.turn } : {}),
       ...(session.exitCode === undefined ? {} : { exitCode: session.exitCode }),
+      ...(session.durationMs === undefined ? {} : { durationMs: session.durationMs }),
+      ...(session.usage === undefined || session.usage?.unavailable === true && session.stdoutText === '' && session.stderrText === ''
+        ? {} : { usage: session.usage }),
+      ...(session.breakerReason ? { reason: session.breakerReason } : {}),
+      ...(normalizeExecutor(session.executor).command === 'pi' && breakerReason(session.exitCode) ? { reason: breakerReason(session.exitCode) } : {}),
       ...(session.tail === '' ? {} : { tail: session.tail.slice(-TAIL_LIMIT) }) });
   }
 
@@ -806,6 +1022,20 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
   }
 
-  return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, resume: resumeWorker,
+  async function retire({ runtimeId, taskId, attemptId }) {
+    if (runtimeId !== deterministicRuntimeId(kind, taskId, attemptId)) fail('fresh_rework_identity_invalid');
+    if (kind === 'subproc') {
+      const session = sessions.get(runtimeId);
+      if (session?.taskId !== taskId || session.attemptId !== attemptId) fail('fresh_rework_identity_invalid');
+      if (!(await stopSubproc(session)).stopped) fail('fresh_rework_stop_unconfirmed');
+      sessions.delete(runtimeId);
+    } else {
+      const terminal = await hc(['get', '--json', '--', runtimeId]);
+      if (!boundHcTerminal(terminal, { taskId, attemptId }) || !terminal.address || typeof terminal.address !== 'string') fail('fresh_rework_identity_invalid');
+      if (!hcAttestedFinished(terminal)) await stopHc(terminal.address);
+      await hc(['rm', '--json', '--', terminal.address]); // hc rm accepts only a finished PTY.
+    }
+  }
+  return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, retire, resume: resumeWorker,
     feedback, observe, stop, stoppedEvidence });
 }

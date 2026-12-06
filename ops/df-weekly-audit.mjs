@@ -5,14 +5,17 @@
 // [{target,replacement}]}; evidence of a replacement nominates a deletion,
 // it does NOT authorize one. --dream reads morning reports for tier 4.
 import { readFileSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { roleInvoked, SCORE_ROLES } from '../board_pipeline/model-scorecard.mjs';
 import { TELEMETRY_SCHEMA } from '../board_pipeline/telemetry.mjs';
 import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
+import { verifiedLedgerRestore } from './df-sec-watch.mjs';
+import { roundStatus } from './local/round-freshness.mjs';
 import { runExam } from './df-dream.mjs';
 
-const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--now ISO] [--cto-brief] [--expected-repo ID] (journal/report paths and repo IDs repeatable)
+const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--canon-report parity.json] [--now ISO] [--cto-brief] [--expected-repo ID] [--expected-host ID --security-report watch.json] (journal/report paths and repo IDs repeatable)
 df-weekly-audit --cto-brief WEEKLY.json projects a saved audit report as a typed CTO brief.
 Schedule on Sundays (e.g. 0 6 * * 0 UTC). Stdout contains private draft proposals; nothing is enqueued or applied.`;
 const DAY = 86_400_000;
@@ -22,20 +25,28 @@ const text = s => typeof s === 'string' && !!s.trim();
 const rate = (n, total) => total ? n / total : null;
 const rankedCauses = counts => [...counts].map(([cause, count]) => ({ cause, count }))
   .sort((a, b) => b.count - a.count || compare(a.cause, b.cause));
-const familyPatterns = [
-  ['Devin-Fusion', /^fusion-/],
-  ['Astra', /^(?:gpt-[\d.]+-)?astra(?:-|$)/],
-  ['Sol', /^(?:gpt-[\d.]+-)?sol(?:-|$)/],
-  ['SWE-2.1', /^swe-2(?:\.1)?(?:-|$)/],
-  ['DeepSeek', /^deepseek(?:-|$)/],
-  ['Gemini-4', /^gemini-4(?:-|$)/],
-  ['Claude-5.5', /^claude-(?:opus|sonnet)-5[.-]5(?:-|$)/],
-  ['GLM-5', /^glm-5(?:\.\d+)?(?:-|$)/],
-];
-const families = [...familyPatterns.map(([name]) => name), 'Other'];
-function family(model) {
-  const id = model.split('/').at(-1).toLowerCase();
-  return familyPatterns.find(([, pattern]) => pattern.test(id))?.[0] ?? 'Other';
+const families = ['gemini', 'claude', 'openai', 'cognition', 'deepseek', 'glm', 'other'];
+function family(model, provider) {
+  const segments = [provider, model].filter(text).join('/').toLowerCase().split('/');
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const id = segments[index];
+    if (id.startsWith('fusion-claude-')) return 'claude';
+    if (id.startsWith('fusion-gpt-')) return 'openai';
+    if (id.startsWith('claude')) return 'claude';
+    if (id.startsWith('gemini')) return 'gemini';
+    if (id.startsWith('glm')) return 'glm';
+    if (id.includes('deepseek')) return 'deepseek';
+    if (id.startsWith('swe-')) return 'cognition';
+    if (id.startsWith('gpt-') || id === 'codex' || /^(?:gpt-[\d.]+-)?(?:astra|sol)(?:-|$)/.test(id)) return 'openai';
+  }
+  const providerName = typeof provider === 'string' ? provider.toLowerCase() : '';
+  if (['acp-devin', 'cognition'].includes(providerName)) return 'cognition';
+  if (['google', 'acp-antigravity-acp'].includes(providerName)) return 'gemini';
+  if (['anthropic', 'agy'].includes(providerName)) return 'claude';
+  if (['openai'].includes(providerName)) return 'openai';
+  if (['opencode-go', 'deepseek'].includes(providerName)) return 'deepseek';
+  if (['acp-zcode-start', 'zcode', 'glm'].includes(providerName)) return 'glm';
+  return 'other';
 }
 
 function weeklyAttempts(rows, inWindow) {
@@ -78,7 +89,7 @@ function quality(attempts) {
     measured += Number(known); passed += Number(first);
     for (const role of SCORE_ROLES) {
       if (!roleInvoked(row, role)) continue;
-      const cell = scorecard[family(row.models[role].model)];
+      const cell = scorecard[family(row.models[role].model, row.models[role].provider)];
       cell.roles[role]++;
       if (role === 'critic' && row.rounds?.gates?.l2 > 0) cell.criticCatches++;
       if (role === 'worker') { cell.workerAttempts++; cell.measured += Number(known); cell.firstPass += Number(first); }
@@ -192,19 +203,120 @@ function recurringSkillEdits(causes) {
   return [...edits.values()].filter(edit => edit.before !== edit.after);
 }
 
+// Host coverage measures observations, not green days. A failed check covers
+// a host and contributes findings. No report is not evidence of no findings.
+function securityAudit(expectedHosts, reports, end, inWindow) {
+  if (!Array.isArray(expectedHosts) || !expectedHosts.every(repoId)) throw new Error('expected_hosts_invalid');
+  const hosts = [...new Set(expectedHosts)].sort(compare);
+  const latest = new Map();
+  let lastVerifiedRestore = null;
+  for (const r of reports) {
+    const at = Date.parse(r?.observedAt);
+    if (r?.schema !== 'df-sec-watch-report.v1' || !repoId(r.host) || !Number.isFinite(at) ||
+        typeof r.dryRun !== 'boolean' || !Array.isArray(r.alerts) || r.ok !== (r.alerts.length === 0) ||
+        !Array.isArray(r.observed?.sqlite)) throw new Error('security_report_invalid');
+    if (!hosts.includes(r.host)) throw new Error('security_host_not_enrolled');
+    if (at > end || r.dryRun) continue;
+    if (!latest.has(r.host) || at >= Date.parse(latest.get(r.host).observedAt)) latest.set(r.host, r);
+    for (const { path, restore, error, restoreError } of r.observed.sqlite) {
+      if (!restore) continue;
+      if (!verifiedLedgerRestore(restore, at) || !text(path) || error || restoreError) {
+        throw new Error('security_restore_receipt_invalid');
+      }
+      if (!lastVerifiedRestore || Date.parse(restore.verifiedAt) > Date.parse(lastVerifiedRestore.receipt.verifiedAt)) {
+        lastVerifiedRestore = { host: r.host, path, receipt: restore };
+      }
+    }
+  }
+  const covered = hosts.filter(h => latest.has(h) && inWindow(latest.get(h).observedAt));
+  const missed = hosts.filter(h => !covered.includes(h));
+  const openFindings = [], rounds = [];
+  for (const host of hosts) {
+    const report = latest.get(host), round = report?.observed.dispatcher;
+    const status = roundStatus(round?.receipt, round?.maxAgeMs, end);
+    rounds.push([host, { status: !round?.receipt && round?.status === 'invalid' ? 'invalid' : status,
+      receipt: round?.receipt ?? null }]);
+    for (const alert of report?.alerts ?? []) {
+      if (!text(alert?.type) || !text(alert.severity)) throw new Error('security_alert_invalid');
+      openFindings.push({ ...alert, host, observedAt: report.observedAt, regression: 'ops/df-sec-watch.test.mjs',
+        ...(alert.type === 'sqlite_restore_failed' ? { mutant: 'RecoveryAudit.CreditUncheckedCopy' } :
+          alert.type.startsWith('git_canon_') ? { mutant: 'RecoveryAudit.PromoteDrift' } : {}) });
+    }
+  }
+  return { hostCoverage: { covered, missed, total: hosts.length, rate: rate(covered.length, hosts.length) },
+    lastVerifiedRestore, openFindings, dispatcherRounds: Object.fromEntries(rounds) };
+}
+
+// A dream report is evidence only when it committed; a rolled-back report is
+// a counted rollback, never a source of learned entries.
+function checkedDreams(reports) {
+  if (!Array.isArray(reports)) throw new Error('dream_report_invalid');
+  const learned = [];
+  let dreamRollbacks = 0;
+  for (const report of reports) {
+    if (report === null || typeof report !== 'object' || Array.isArray(report) || typeof report.rolledBack !== 'boolean') {
+      throw new Error('dream_report_invalid');
+    }
+    if (report.rolledBack) { dreamRollbacks += 1; continue; }
+    if (!Array.isArray(report.learned)) throw new Error('dream_report_invalid');
+    learned.push(...report.learned);
+  }
+  return { learned, dreamRollbacks };
+}
+
+// Multi-host canon parity reports are observations. Drift nominates an owner
+// review; the audit itself never mutates canon on any host.
+function checkedCanonReports(reports) {
+  if (!Array.isArray(reports)) throw new Error('canon_report_invalid');
+  const hostList = value => Array.isArray(value) && value.every(repoId);
+  const stringList = value => Array.isArray(value) && value.every(entry => typeof entry === 'string');
+  return reports.map(report => {
+    const diffs = report?.perHostDiffs;
+    const validDiffs = diffs !== null && typeof diffs === 'object' && !Array.isArray(diffs) &&
+      Object.values(diffs).every(diff => stringList(diff?.added) && stringList(diff?.missing) && stringList(diff?.changed));
+    if (report?.schema !== 'df-canon-parity.v1' || typeof report.ok !== 'boolean' ||
+        !/^[a-f0-9]{64}$/.test(report.expectedDigest ?? '') ||
+        !hostList(report.matchedHosts) || !hostList(report.driftHosts) || !hostList(report.missingHosts) || !validDiffs) {
+      throw new Error('canon_report_invalid');
+    }
+    // The ok flag must agree with the reported drift exactly, and a report
+    // covering zero hosts can never suppress a drift finding.
+    const consistent = report.ok === (report.driftHosts.length === 0 && report.missingHosts.length === 0);
+    const covered = report.matchedHosts.length + report.driftHosts.length + report.missingHosts.length > 0;
+    if (!consistent || !covered) throw new Error('canon_report_invalid');
+    return { schema: report.schema, ok: report.ok, expectedDigest: report.expectedDigest,
+      matchedHosts: report.matchedHosts, driftHosts: report.driftHosts, missingHosts: report.missingHosts };
+  });
+}
+
 export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], finops = [], expectedRepos = [], skills,
-  workarounds = [], ownerEvidence = [], releaseRadar } = {}) {
+  workarounds = [], ownerEvidence = [], releaseRadar, expectedHosts = [], securityReports = [],
+  dream = [], canonReports } = {}) {
   const end = Date.parse(now), since = end - 7 * DAY;
   if (!Number.isFinite(end)) throw new Error('Invalid audit clock');
   const inWindow = at => { const ms = Date.parse(at); return ms > since && ms <= end; };
   const attempts = weeklyAttempts(telemetry, inWindow);
   const coverage = repoCoverage(attempts, expectedRepos);
+  const security = securityAudit(expectedHosts, securityReports, end, inWindow);
   const metrics = quality(attempts);
   const spend = finances(finops, inWindow, since);
+  const dreams = checkedDreams(dream);
+  ownerEvidence = ownerEvidence.concat(dreams.learned);
+  const canon = canonReports === undefined ? undefined : checkedCanonReports(canonReports);
   const proposals = metrics.topReworkCauses.map(evidence => guard(`Catch ${evidence.cause} before handoff`, evidence,
     'Replay a failing round in an offline regression test: reject the bad candidate and pass its corrected counterpart.'));
   if (coverage.missingRepos.length) proposals.push({ priority: 1, kind: 'coverage_gap', status: 'draft',
     missingRepos: coverage.missingRepos, evidence: 'Zero closed fleet telemetry attempts in the audit window.' });
+  for (const finding of security.openFindings.filter(f => f.type.startsWith('git_canon_') && f.type !== 'git_canon_check_failed')) {
+    proposals.push({ priority: 1, kind: 'baseline_review', status: 'pending_owner_approval', evidence: finding,
+      acceptance: 'Investigate drift. Keep the pinned baseline unless the owner explicitly approves the specific replacement.' });
+  }
+  for (const report of canon ?? []) {
+    if (report.ok) continue;
+    proposals.push({ priority: 1, kind: 'canon_drift', status: 'pending_owner_approval',
+      evidence: { expectedDigest: report.expectedDigest, driftHosts: report.driftHosts, missingHosts: report.missingHosts },
+      acceptance: 'Investigate the drifted or silent hosts. Redeliver canon only through an exam-gated, owner-approved delivery; never edit host canon directly.' });
+  }
   for (const vm of spend.deadLoads) proposals.push(guard(`Detect idle running compute: ${vm.resourceId}`, vm,
     'A no-task fixture must raise one idle alert; a claimed-task fixture must raise none. Do not stop resources.'));
   for (const edit of skills ?? recurringSkillEdits(metrics.topReworkCauses)) proposals.push(skillProposal(edit));
@@ -223,8 +335,10 @@ export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], fi
     boardCauses.set(cause, (boardCauses.get(cause) ?? 0) + 1);
   }
   return { window: { sinceExclusive: new Date(since).toISOString(), untilInclusive: new Date(end).toISOString() },
-    ...metrics, coverage, finops: spend, proposals, topBoardCauses: rankedCauses(boardCauses),
-    ...(releaseRadar === undefined ? {} : { releaseRadar: checkedRadar(releaseRadar) }) };
+    ...metrics, coverage, security, finops: spend, proposals, topBoardCauses: rankedCauses(boardCauses),
+    dreamRollbacks: dreams.dreamRollbacks,
+    ...(releaseRadar === undefined ? {} : { releaseRadar: checkedRadar(releaseRadar) }),
+    ...(canon === undefined ? {} : { canonReports: canon }) };
 }
 
 // Render report strings as bounded, quoted evidence, never as quiz instructions.
@@ -247,11 +361,22 @@ export function buildCtoEvolutionBrief(report) {
     r => `${quote(r.name)}: ${quote(r.installed)} -> ${quote(r.latest)}`);
   section('Candidate taste rules', (report.proposals ?? []).filter(p => p.kind === 'taste_rule' && p.status === 'pending_owner_approval' && text(p.text)),
     p => quote(p.text));
+  section('Canon delivery drift', (report.proposals ?? []).filter(p => p.kind === 'canon_drift' && p.evidence),
+    p => `drifted: ${(p.evidence.driftHosts ?? []).map(quote).join(', ') || 'none'}; silent: ${(p.evidence.missingHosts ?? []).map(quote).join(', ') || 'none'}`);
   const gap = report.proposals?.find(p => p.kind === 'coverage_gap' && p.status === 'draft');
   if (Array.isArray(gap?.missingRepos)) {
     const missing = gap.missingRepos.filter(repoId), shown = missing.slice(0, 8);
     if (shown.length) sections.push(`Zero closed fleet telemetry attempts (expected repos): ${shown.map(quote).join(', ')}` +
       (missing.length > shown.length ? ` (+${missing.length - shown.length} more in the audit)` : ''));
+  }
+  const security = report.security;
+  if (security?.hostCoverage?.total) {
+    const { covered, missed, total } = security.hostCoverage;
+    sections.push(`Security host coverage: ${covered.length}/${total}; missed: ${missed.slice(0, 8).map(quote).join(', ') || 'none'}.`);
+    const restore = security.lastVerifiedRestore;
+    sections.push(restore ? `Last verified local ledger restore: ${quote(restore.host)}, ${quote(restore.receipt.verifiedAt)}, SHA-256 ${quote(restore.receipt.sha256)}.` : 'No verified local ledger restore receipt.');
+    section('Open security findings', security.openFindings, f => `${quote(f.host)}: ${quote(f.type)}; regression: ${quote(f.regression)}`);
+    section('Dispatcher round freshness', Object.entries(security.dispatcherRounds), ([host, r]) => `${quote(host)}: ${quote(r.status)}`);
   }
   if (!sections.length) return null;
   const scores = [];
@@ -283,30 +408,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const paths = { type: 'string', multiple: true };
     const { values: v, positionals } = parseArgs({ allowPositionals: true, options: { telemetry: paths, finops: paths, dream: paths,
-      'expected-repo': paths, inventory: { type: 'string' }, 'release-radar': { type: 'string' }, now: { type: 'string' }, 'cto-brief': { type: 'boolean' },
+      'expected-repo': paths, 'expected-host': paths, 'security-report': paths, 'canon-report': paths, inventory: { type: 'string' },
+      'release-radar': { type: 'string' }, now: { type: 'string' }, 'cto-brief': { type: 'boolean' },
       help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
       const emit = report => {
         const brief = v['cto-brief'] ? buildCtoEvolutionBrief(report) : null;
-        console.log(JSON.stringify(v['cto-brief'] ? { actionable: brief !== null, brief } : report));
+        return pipeline([JSON.stringify(v['cto-brief'] ? { actionable: brief !== null, brief } : report) + '\n'], process.stdout);
       };
       if (positionals.length) {
         const other = Object.keys(v).some(key => key !== 'cto-brief' && v[key] !== undefined);
         if (!v['cto-brief'] || positionals.length !== 1 || other) throw new Error(usage);
         const report = JSON.parse(readFileSync(positionals[0], 'utf8'));
         if (!Array.isArray(report?.topReworkCauses) || !Array.isArray(report.topFailureCauses) || !Array.isArray(report.proposals)) throw new Error('weekly_report_invalid');
-        emit(report);
+        await emit(report);
       } else {
         if (!v.telemetry?.length) throw new Error(usage);
         const inventory = v.inventory ? JSON.parse(readFileSync(v.inventory, 'utf8')) : {};
-        const ownerEvidence = (v.dream ?? []).flatMap(path => {
-          const report = JSON.parse(readFileSync(path, 'utf8'));
-          return report.rolledBack === false ? report.learned : [];
-        });
+        const dream = (v.dream ?? []).map(path => JSON.parse(readFileSync(path, 'utf8')));
         const releaseRadar = v['release-radar'] === undefined ? undefined : JSON.parse(readFileSync(v['release-radar'], 'utf8'));
-        emit(weeklyAudit({ now: v.now, telemetry: readJournal(v.telemetry), finops: readJournal(v.finops),
-          expectedRepos: v['expected-repo'], skills: inventory.skills, workarounds: inventory.workarounds, ownerEvidence, releaseRadar }));
+        await emit(weeklyAudit({ now: v.now, telemetry: readJournal(v.telemetry), finops: readJournal(v.finops), dream,
+          expectedHosts: v['expected-host'], securityReports: (v['security-report'] ?? []).map(path => JSON.parse(readFileSync(path, 'utf8'))),
+          canonReports: v['canon-report']?.map(path => JSON.parse(readFileSync(path, 'utf8'))),
+          expectedRepos: v['expected-repo'], skills: inventory.skills, workarounds: inventory.workarounds, releaseRadar }));
       }
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }

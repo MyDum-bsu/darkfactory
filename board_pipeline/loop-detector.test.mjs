@@ -2,6 +2,23 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createStreamLoopGuard, trimLoop } from './loop-detector.mjs';
 
+import detector from './loop-detector.cjs';
+
+test('tool breaker agrees with a trailing-triple oracle over 729 success/error sequences', () => {
+  for (let n = 0; n < 3 ** 6; ++n) {
+    const breaker = detector.createWorkerBreaker();
+    const seen = [];
+    for (const digit of n.toString(3).padStart(6, '0')) {
+      const error = [null, { code: 'a' }, { code: 'b' }][digit];
+      seen.push(digit);
+      const args = seen.length % 2 ? { x: 1, y: 2 } : { y: 2, x: 1 };
+      const trip = digit !== '0' && seen.length >= 3 && seen.slice(-3).every(x => x === digit);
+      assert.equal(breaker.tool('fixture', args, error), trip ? 'worker_runaway_loop' : null, seen.join(''));
+    }
+  }
+  for (const invalid of [0, -1, null, 1.1, NaN, '5']) assert.throws(() => detector.createWorkerBreaker(invalid), /worker_compaction_policy_invalid/);
+});
+
 const loopText = (phrase, times) => Array.from({ length: times }, () => phrase).join(' ');
 
 test('guard config validation', () => {

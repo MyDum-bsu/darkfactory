@@ -38,4 +38,22 @@ JS
 3. Передайте подписанный JSON атомарным rename как `<question_id>.json` в `inbox`. Работающий foreground-контроллер подхватит его; после остановки запускается с тем же `--state` и теми же входами. Истёкший, повреждённый или подписанный для другого вопроса ответ не снимает hold. После durable intent вызывается native unblock один раз. При потере ack контроллер сверяет прежнюю эпоху и `ready`/`waiting`; неясность оставляет карантин и не повторяет write. Следующий claim закреплён за той же карточкой, получает свежий token, точный следующий `epoch` и новый `attempt_id`.
 4. Product: возобновляется тот же BB-тред. Проверяются чистый HEAD/ветка, совпадение watermark завершённого хода, отсутствие активных фоновых агентов и очереди в BB. Резервирование слота сохраняется, второй кодер не запускается. Release без настроенного ReleasePort: `release_ready` и новая аренда без `spawn`, `tell`, `deploy` или `complete`; одно это решение не является `ApprovalReceipt`. [Маршрут T4](vs2-t4-release.md) добавляет отдельный подписываемый пакет выпуска к вопросу.
 
+### Scope expansion (D-41)
+
+For a known generated artifact, set e.g. `"derivedPaths": ["docs/MVP_EVAL_REPORT.md"]` in operator `policy.json` or the selected profile. Entries ending in `/` are prefixes, not globs. Sensitive files do not inherit derived permission. The check receipt identifies derived matches; the critic still receives the diff.
+
+For an unexpected artifact, keep the tree clean. Use the same bound `submission.json` fields and the failed SHA; add, for example:
+
+```json
+"scope_expansion_request": {
+  "paths": ["docs/MVP_EVAL_REPORT.md"],
+  "reason": "The seed change requires regenerating the benchmark report.",
+  "evidence": "The first L1 assertion referenced docs/MVP_EVAL_REPORT.md."
+}
+```
+
+The request is not an acceptance submission. The controller checks the last L1 receipt, not the worker's claim. Only an exact safe, committed path cited by the failed check is eligible for the Owner Twin. Its active owner decision must explicitly approve the exact action (topic and decision text both `Approve +docs/MVP_EVAL_REPORT.md & resume`). A positive match extends only this attempt, under the same epoch. The original `allowed_paths` label remains pinned; `factory.scope_expansion` is a receipt, not authority for future cards.
+
+Otherwise the signed gate above offers the exact action or `decline`. Sign the chosen option as `decision` with an empty `answer`. Native unblock/reclaim preserves the worktree and uses a new epoch; without an enrolled answer gate the controller holds rather than treating Board prose as approval. Neither route bypasses L1 or L2.
+
 `npm run test:integration` проверяет настоящие loopback Board, файловую систему, Docker и conformance без модельных запросов. `npm run test:live:review` — отдельный обязательный гейт T1 с реальными Pi/Sol и Neon; детерминированный прогон его не заменяет.

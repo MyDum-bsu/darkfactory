@@ -1,13 +1,15 @@
 // Declarative config is compiled without filesystem access. The async contract
 // check is deliberately separate: only the operator can validate host paths.
 import { createHash } from 'node:crypto';
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
+import { validateDerivedPaths } from './scope-fence.mjs';
 import { inside } from './fs-safe.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { assertPolicyModelMatrix } from './model-registry.mjs';
 import { boardActivation, createPilotSwitch } from './pilot-gate.mjs';
-import { isReviewSkillList, reviewPanelPolicy } from './review-policy.mjs';
+import { isDevinArbiter, isDevinReview, isReviewSkillList, reviewPanelPolicy } from './review-policy.mjs';
+import { l2CriticSpec, runnerReviewSpec } from './review-runner.mjs';
 import { isAllowedCandidateNodeModulesTarget } from './runtime.mjs';
 import { assertTriadIndependent } from './worker-selector.mjs';
 import { resolveWorkerRuntimeKind } from './run-transport.mjs';
@@ -36,9 +38,15 @@ const ruleFields = entry => {
   return rules;
 };
 
+function validatePolicyPaths(policy) {
+  validateDerivedPaths(policy.derivedPaths);
+  for (const profile of Object.values(policy.profiles ?? {})) validateDerivedPaths(profile?.derivedPaths);
+}
+
 /** Card identity, not the controller's byte-exact WAL/input integrity pin. */
 export function canonicalPolicyDigest({ policy, brief, reviewPrompt, reviewGate, routes, skills = [], reviewSetup }) {
   if (!record(policy) || (!record(routes) && !Array.isArray(routes))) fail('policy_inputs_invalid');
+  validatePolicyPaths(policy);
   const normalizeEntries = entries => Array.isArray(entries) ? entries.map(ruleFields)
     : record(entries) ? Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, ruleFields(v)])) : entries;
   const reviewRoutes = Array.isArray(routes) ? normalizeEntries(routes)
@@ -53,6 +61,170 @@ export function canonicalPolicyDigest({ policy, brief, reviewPrompt, reviewGate,
     inputs.push(canonicalJson({ critic: reviewSetup.critic, arbiter: reviewSetup.arbiter }));
   }
   return digestBytes(JSON.stringify(inputs.map(digestBytes)));
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const INVARIANT_POLICY_EXCLUDED_TOP = new Set([
+  'arbiter', 'workerFallbacks', 'routing', 'roleRouting', 'roleRoutingPath', 'policyDigestVersion',
+]);
+const INVARIANT_ROUTE_EXCLUDED = new Set(['base', 'worktree', 'critic', 'arbiter']);
+const INVARIANT_MODEL_EXCLUDED = new Set(['provider', 'model', 'reasoningLevel']);
+
+function omitKeys(obj, excluded) {
+  if (!record(obj)) return obj;
+  return Object.fromEntries(Object.entries(obj).filter(([key]) => !excluded.has(key)));
+}
+
+function invariantProfile(profile) {
+  if (!record(profile)) return profile;
+  const out = { ...profile };
+  if (record(out.review)) {
+    const rest = omitKeys(out.review, INVARIANT_MODEL_EXCLUDED);
+    if (Object.keys(rest).length === 0) delete out.review;
+    else out.review = rest;
+  }
+  return out;
+}
+
+function invariantPolicyView(policy) {
+  const out = omitKeys(policy, INVARIANT_POLICY_EXCLUDED_TOP);
+  if (record(out.route)) out.route = omitKeys(out.route, INVARIANT_ROUTE_EXCLUDED);
+  if (record(out.bb)) out.bb = omitKeys(out.bb, INVARIANT_MODEL_EXCLUDED);
+  if (record(out.profiles)) {
+    out.profiles = Object.fromEntries(
+      Object.entries(out.profiles).map(([name, prof]) => [name, invariantProfile(prof)]),
+    );
+  }
+  return out;
+}
+
+function invariantRoutesView(routes) {
+  const normalizeEntries = entries => Array.isArray(entries) ? entries.map(ruleFields)
+    : record(entries) ? Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, ruleFields(v)])) : entries;
+  if (Array.isArray(routes)) return normalizeEntries(routes);
+  const { workerPresets: _ignored, ...rest } = routes;
+  return Object.hasOwn(rest, 'routes') ? { ...rest, routes: normalizeEntries(rest.routes) } : rest;
+}
+
+/** Role-decoupled v2 policy digest: pins safety, verification, and scope invariants. */
+export function invariantPolicyDigest({ policy, brief, reviewPrompt, reviewGate, routes, skills = [] }) {
+  if (!record(policy) || (!record(routes) && !Array.isArray(routes))) fail('policy_inputs_invalid');
+  validatePolicyPaths(policy);
+  const inputs = [
+    'df-policy-digest-v2',
+    canonicalJson(invariantPolicyView(policy)),
+    brief,
+    reviewPrompt,
+    reviewGate,
+    canonicalJson(invariantRoutesView(routes)),
+    ...skills,
+  ];
+  return digestBytes(JSON.stringify(inputs.map(digestBytes)));
+}
+
+export function normalizePolicyDigestVersion(value) {
+  if (value === undefined) return null;
+  if (value === 1 || value === 'v1') return 'v1';
+  if (value === 2 || value === 'v2') return 'v2';
+  fail('policy_digest_version_invalid');
+}
+
+export function policyDigestFor(inputs) {
+  if (!record(inputs) || !record(inputs.policy)) fail('policy_inputs_invalid');
+  const { policy } = inputs;
+  const explicit = normalizePolicyDigestVersion(policy.policyDigestVersion);
+  const v1 = canonicalPolicyDigest(inputs);
+  const v2 = invariantPolicyDigest(inputs);
+  if (policy.policyDigest != null) {
+    if (typeof policy.policyDigest !== 'string' || !HEX64.test(policy.policyDigest)) {
+      fail('policy_digest_invalid');
+    }
+    const primary = policy.policyDigest;
+    return { version: 'pinned', primary, accepted: [primary], v1, v2 };
+  }
+  const useV2 = explicit === 'v2' || policy.roleRoutingPath !== undefined;
+  return useV2
+    ? { version: 'v2', primary: v2, accepted: [v2, v1], v1, v2 }
+    : { version: 'v1', primary: v1, accepted: [v1, v2], v1, v2 };
+}
+
+function validateRoleSpec(spec) {
+  if (!record(spec)) fail('role_routing_invalid');
+  for (const key of Object.keys(spec)) {
+    if (!['provider', 'model', 'reasoningLevel'].includes(key)) fail('role_routing_invalid');
+  }
+  if (!nonempty(spec.provider) || !nonempty(spec.model)) fail('role_routing_invalid');
+  if (Object.hasOwn(spec, 'reasoningLevel') && !nonempty(spec.reasoningLevel)) fail('role_routing_invalid');
+  return {
+    provider: spec.provider,
+    model: spec.model,
+    ...(spec.reasoningLevel !== undefined ? { reasoningLevel: spec.reasoningLevel } : {}),
+  };
+}
+
+function replaceModelFields(base, nextSpec) {
+  const meta = omitKeys(base, INVARIANT_MODEL_EXCLUDED);
+  return { ...meta, ...nextSpec };
+}
+
+export function applyRoleRoutingOverride(policy, override) {
+  if (!record(policy) || !record(policy.bb)) fail('policy_bb_missing');
+  if (!record(override)) fail('role_routing_invalid');
+  for (const key of Object.keys(override)) {
+    if (!['worker', 'critic', 'arbiter'].includes(key)) fail('role_routing_invalid');
+  }
+  const next = { ...policy };
+  if (Object.hasOwn(override, 'worker')) {
+    next.bb = replaceModelFields(policy.bb, validateRoleSpec(override.worker));
+  }
+  const profileName = policy.route?.checkProfile;
+  if (Object.hasOwn(override, 'critic')) {
+    if (!nonempty(profileName) || !record(policy.profiles) || !record(policy.profiles[profileName])) {
+      fail('role_routing_invalid');
+    }
+    const baseProfile = policy.profiles[profileName];
+    const baseReview = record(baseProfile.review) ? baseProfile.review : {};
+    next.profiles = {
+      ...policy.profiles,
+      [profileName]: { ...baseProfile, review: replaceModelFields(baseReview, validateRoleSpec(override.critic)) },
+    };
+  }
+  if (Object.hasOwn(override, 'arbiter')) {
+    next.arbiter = validateRoleSpec(override.arbiter);
+  }
+  assertPolicyModelMatrix({ policy: next });
+  const effectiveCritic = nonempty(profileName) ? next.profiles?.[profileName]?.review : undefined;
+  if (effectiveCritic !== undefined) {
+    const normalizedCritic = l2CriticSpec(effectiveCritic);
+    if (normalizedCritic === null) fail('route_critic_not_runnable');
+    if (normalizedCritic.provider === 'devin' && !isDevinReview(normalizedCritic)) {
+      fail('review_profile_not_approved');
+    }
+  }
+  if (next.arbiter !== undefined) {
+    const normalizedArbiter = runnerReviewSpec(next.arbiter);
+    if (normalizedArbiter === null) fail('route_arbiter_not_runnable');
+    if (normalizedArbiter.provider === 'devin' && !isDevinArbiter(next.arbiter)) {
+      fail('arbiter_profile_not_approved');
+    }
+  }
+  assertTriadIndependent({
+    executor: next.bb,
+    ...(effectiveCritic !== undefined ? { critic: effectiveCritic } : {}),
+    ...(next.arbiter !== undefined ? { arbiter: next.arbiter } : {}),
+  });
+  return next;
+}
+
+export async function readRoleRoutingOverride(path) {
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(path, 'utf8'));
+  } catch {
+    fail('role_routing_invalid');
+  }
+  if (!record(parsed)) fail('role_routing_invalid');
+  return parsed;
 }
 
 // Selected skill order is significant to reviewText. Also pin bytes of the
@@ -130,10 +302,15 @@ export async function validatePolicyContract(policy, {
   env = {}, worktreeAliases = [], cli = {}, policyFile, registry,
 } = {}) {
   if (!record(policy?.bb)) fail('policy_bb_missing');
-  if ((cli.provider !== undefined || cli.model !== undefined) &&
-      (cli.provider !== policy.bb.provider || cli.model !== policy.bb.model)) fail('cli_spec_mismatch_policy_bb');
-  assertPolicyModelMatrix({ policy, cli: cli.provider === undefined ? undefined : cli, registry });
+  normalizePolicyDigestVersion(policy.policyDigestVersion);
+  const hasRoleRouting = policy.roleRoutingPath !== undefined;
+  if (!hasRoleRouting) {
+    if ((cli.provider !== undefined || cli.model !== undefined) &&
+        (cli.provider !== policy.bb.provider || cli.model !== policy.bb.model)) fail('cli_spec_mismatch_policy_bb');
+    assertPolicyModelMatrix({ policy, cli: cli.provider === undefined ? undefined : cli, registry });
+  }
   const runtime = resolveWorkerRuntimeKind({ cliRuntime: cli.runtime, policy, env });
+  validatePolicyPaths(policy);
   for (const p of Object.values(policy.profiles ?? {})) {
     if (!record(p) || (p.checks !== undefined && !Array.isArray(p.checks))) fail('profile_required');
     for (const source of [p, ...recipes(p)]) resolveL1Profile({ l1Profile: source?.l1Profile });
@@ -165,6 +342,11 @@ export async function validatePolicyContract(policy, {
   }
   for (const file of Object.values(policy.reviewSkillFiles ?? {})) files.push(await outside(file, 'file'));
   files.push(await outside(join(dirname(policy.reviewGate), 'routes.json'), 'file'));
+  let roleRoutingFile;
+  if (hasRoleRouting) {
+    roleRoutingFile = await outside(policy.roleRoutingPath, 'file');
+    files.push(roleRoutingFile);
+  }
 
   const mounts = [];
   for (const recipe of recipes(profile)) {
@@ -208,6 +390,16 @@ export async function validatePolicyContract(policy, {
     if (others.some(p => p != null && overlaps(p, path))) fail('path_inside_worktree');
   };
   separate(handoff, [state, memory, receipts, inbox, release, ledger && dirname(ledger), ...files, ...switches]);
+  let effectivePolicy = policy;
+  if (roleRoutingFile !== undefined) {
+    const override = await readRoleRoutingOverride(roleRoutingFile);
+    effectivePolicy = applyRoleRoutingOverride(policy, override);
+    if ((cli.provider !== undefined || cli.model !== undefined) &&
+        (cli.provider !== effectivePolicy.bb.provider || cli.model !== effectivePolicy.bb.model)) {
+      fail('cli_spec_mismatch_policy_bb');
+    }
+    assertPolicyModelMatrix({ policy: effectivePolicy, cli: cli.provider === undefined ? undefined : cli, registry });
+  }
   for (const path of mounts) separate(path, [...trees, handoff]);
   if (state !== undefined) separate(state, [release, ...switches]);
   const catalog = policy.abPilot?.catalog;
@@ -228,7 +420,8 @@ export async function validatePolicyContract(policy, {
     const assertOpen = await createPilotSwitch(policy.pilot.killSwitch, { permitDirectory });
     if (!cli.daemon) await assertOpen();
   }
-  return { worktree, l1Profile, state, ledger, memory, handoff, runtime };
+  return { worktree, l1Profile, state, ledger, memory, handoff, runtime,
+    ...(roleRoutingFile !== undefined ? { roleRoutingFile, effectivePolicy } : {}) };
 }
 
 const invalid = field => fail(`config_invalid:${field}`);
@@ -381,7 +574,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
     }
   }
   if (Object.hasOwn(cfg, 'version') && cfg.version !== 1) invalid('version');
-  const project = fields(cfg.project, 'project', ['id', 'repoId', 'branch']);
+  const project = fields(cfg.project, 'project', ['id', 'repoId', 'branch'], ['derivedPaths']);
   if (!/^proj_[a-z0-9]+$/.test(string(project.id, 'project.id'))) invalid('project.id');
   const topology = fields(cfg.topology, 'topology', ['worktree', 'base', 'handoffDir']);
   if (topology.base !== 'HEAD' && (typeof topology.base !== 'string' || !/^[0-9a-f]{40}$/.test(topology.base))) invalid('topology.base');
@@ -404,7 +597,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   }
   function role(name) { return models.get(roles[name]) ?? invalid(`roles.${name}`); }
   const gates = fields(cfg.gates, 'gates', ['profile', 'checks', 'brief', 'reviewPrompt', 'reviewGate'],
-    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel']);
+    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel', 'derivedPaths']);
   if (!identifier(gates.profile) || !Array.isArray(gates.checks) || !gates.checks.length) invalid('gates.profile');
   resolveL1Profile({ l1Profile: gates.l1Profile });
   const compiledPolicy = {
@@ -421,6 +614,11 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
       ...(gates.visual === undefined ? {} : { visual: recipe(gates.visual, gates.l1Profile) }),
       ...(gates.l1Profile === undefined ? {} : { l1Profile: gates.l1Profile }) } },
   };
+  if (Object.hasOwn(project, 'derivedPaths')) {
+    compiledPolicy.derivedPaths = validateDerivedPaths(project.derivedPaths);
+    consumedBy.project.push('derivedPaths');
+  }
+  if (Object.hasOwn(gates, 'derivedPaths')) compiledPolicy.profiles[gates.profile].derivedPaths = validateDerivedPaths(gates.derivedPaths);
   if (Object.hasOwn(gates, 'reviewPanel')) {
     const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size']);
     try { compiledPolicy.profiles[gates.profile].reviewPanel = reviewPanelPolicy(panel); }

@@ -1,0 +1,14 @@
+# Render absolute @NODE@, @REPO@ and @BASELINE@ paths before installation.
+[Unit]
+Description=Check enrolled host security baselines without remediation
+
+[Service]
+Type=oneshot
+ExecStart="@NODE@" "@REPO@/ops/df-sec-watch.mjs" --baseline "@BASELINE@" --dry-run --json
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/
+UMask=0077
+StandardOutput=journal
+StandardError=journal

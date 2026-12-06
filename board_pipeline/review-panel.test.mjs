@@ -17,7 +17,8 @@ const subject_digest = 'd'.repeat(64);
 const binding = { task_id: '123', candidate_sha: 'a'.repeat(40), base_sha: 'b'.repeat(40),
   subject_digest, executor: roles.executor };
 const panel = { reviewPanel: { mode: 'panel' } };
-const bug = { severity: 'P1', file: 'sum.js', line: 3, expected: '4', actual: '5' };
+const bug = { severity: 'P1', file: 'sum.js', line: 3, expected: '4', actual: '5',
+  red_sha: binding.candidate_sha, green_sha: binding.base_sha };
 const soft = { ...bug, severity: 'P2', file: 'doc.md' };
 const vote = (review, status = 'PASS', findings = []) => ({ status, findings,
   verdict: { PASS: 'REVIEW_OK', REWORK: 'REVIEW_BLOCKED', ESCALATE: 'REVIEW_ESCALATE' }[status],
@@ -27,7 +28,8 @@ const vote = (review, status = 'PASS', findings = []) => ({ status, findings,
 
 test('policy: single, panel widths, and dynamic over both exact diff size and blast radius', () => {
   const plan = (policy, risk) => planReviewPanel({ ...roles, policy, risk });
-  assert.deepEqual(plan({ mode: 'single' }), [NEON_CRITIC]);
+  assert.deepEqual(plan({ mode: 'single' }, small), [NEON_CRITIC]);
+  assert.throws(() => plan({ mode: 'single' }), /risk_missing/);
   for (const size of [2, 3]) {
     const seats = plan({ mode: 'panel', size });
     assert.equal(seats.length, size);
@@ -35,6 +37,7 @@ test('policy: single, panel widths, and dynamic over both exact diff size and bl
   }
   for (const changedLines of [0, 1, 300]) assert.deepEqual(plan({}, { ...small, changedLines }), [NEON_CRITIC]);
   assert.equal(plan({}, { ...small, changedLines: 301 }).length, 2);
+  assert.equal(plan({ mode: 'single' }, { ...small, changedLines: 301 }).length, 2);
   for (const path of ['board_pipeline/controller.mjs', 'board_pipeline/tamper-gate.mjs', 'pkg/security/filter.js',
     'db/001-rls.sql', 'auth/token.ts', 'src/audio/dsp/core.c']) {
     assert.equal(plan({}, { ...small, blastRadius: { ...small.blastRadius, changedPaths: [path] } }).length, 2, path);
@@ -238,7 +241,8 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     assert.equal(model, SOL_ARBITER.model);
     assert.match(argv.at(-1), /panel_p1_conflict/);
     assert.ok(argv.at(-1).includes(candidate_sha));
-    const response = { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest };
+    const response = { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest,
+      acceptor_score: 4, rationale: 'The comparison satisfies the invariant.' };
     return { code: 0, stdout: [JSON.stringify({ type: 'message_end', message: { role: 'assistant',
       model, provider: argv[argv.indexOf('--provider') + 1], thinkingLevel: 'medium', stopReason: 'stop',
       content: [{ type: 'text', text: JSON.stringify(response) }] } }), '{"type":"agent_settled","aborted":false}'].join('\n') };
@@ -255,7 +259,7 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     // init.model attests the pin's CLI form: legacy Neon medium keeps the exact
     // bare id, Opus medium uses the dashed effort form.
     const initModel = isOpus ? 'claude-opus-5-5-medium' : NEON_CRITIC.model;
-    const response = isOpus ? { ...voteJson, verdict: 'REWORK', findings: [bug, { ...soft, severity: 'nit' }] }
+    const response = isOpus ? { ...voteJson, verdict: 'REWORK', findings: [{ ...bug, red_sha: candidate_sha, green_sha: base.base_sha }, { ...soft, severity: 'nit' }] }
       : voteJson;
     return { code: 0, cwd: snapshot, stdout: agyStreamFixture(response,
       { cwd: snapshot, model: initModel, reads: ['diff.patch'] }) };
@@ -268,6 +272,7 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     new Set([`${NEON_CRITIC.provider}/${NEON_CRITIC.model}`, `${OPUS_ARBITER.provider}/${OPUS_ARBITER.model}`]));
   assert.deepEqual(sessions, [SOL_ARBITER.model]);
   assert.equal(receipt.panel.arbitration.decision, 'accept_with_notes');
+  assert.equal(receipt.panel.arbitration.receipt.acceptor_score, 4);
   assert.equal(receipt.status, 'PASS');
   assert.deepEqual(receipt.findings, []);
   assert.deepEqual(receipt.sidecar_findings, [soft]);
@@ -281,8 +286,8 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
   sessions.length = 0;
   const single = await review(bound, { review: NEON_CRITIC, arbiter: SOL_ARBITER, reviewPanel: { mode: 'single' } });
   assert.equal(single.status, 'PASS');
-  assert.equal(single.panel.reviews.length, 1);
-  assert.deepEqual(sessions, []);
+  assert.equal(single.panel.reviews.length, 2, 'single policy must not bypass a high-risk dispute');
+  assert.deepEqual(sessions, [SOL_ARBITER.model]);
 });
 
 test('subscription Pi primaries use only their plan endpoint and credential', async (t) => {
@@ -305,4 +310,60 @@ test('subscription Pi primaries use only their plan endpoint and credential', as
     } });
     const r = await run({ ...base, candidate_sha, subject_digest }, { review: pin }); assert.deepEqual(r.actual, pin); assert.equal(r.subject_digest, subject_digest); assert.equal(r.isolation, 'docker-ro-v1');
   }
+});
+
+test('review panel admits Devin Pro primaries, expands with DEVIN_OPUS_CRITIC, and verifies DEVIN_ISOLATION', async () => {
+  const policyMod = await import('./review-policy.mjs');
+  assert.equal(typeof policyMod.isDevinReview, 'function');
+  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
+  const seats = planReviewPanel({
+    executor: 'google/gemini-4-neon',
+    primary: devinAstra,
+    arbiter: devinSwe,
+    policy: { mode: 'panel', size: 2 },
+  });
+  assert.deepEqual(seats, [devinAstra, policyMod.DEVIN_OPUS_CRITIC]);
+
+  const seenDevinSeats = [];
+  const devinVote = review => ({
+    status: 'PASS',
+    findings: [],
+    verdict: 'REVIEW_OK',
+    actual: review,
+    task: binding.task_id,
+    sha: binding.candidate_sha,
+    subject_digest,
+    tree_sha: 'c'.repeat(40),
+    isolation: policyMod.DEVIN_ISOLATION,
+    checkpoint: '1'.repeat(32),
+    transcript_file: 'devin.json',
+    transcript_sha256: '1'.repeat(64),
+  });
+  const run = isolatedReviewPanelRunner({
+    makeDevin: () => async (_, { review }) => {
+      seenDevinSeats.push(review);
+      return devinVote(review);
+    },
+    makeAgy: () => assert.fail('Agy must not run for Devin panel seats'),
+    makePi: () => assert.fail('Pi must not run for Devin panel seats'),
+    makeArbiter: () => assert.fail('arbiter must not run on unanimous PASS'),
+  });
+  const res = await run(
+    { ...binding, executor: 'google/gemini-4-neon' },
+    { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'panel', size: 2 } },
+  );
+  assert.equal(res.status, 'PASS');
+  assert.equal(seenDevinSeats.length, 2);
+
+  // Wrong isolation string on a Devin seat receipt is rejected fail-closed.
+  const badRun = isolatedReviewPanelRunner({
+    makeDevin: () => async (_, { review }) => ({ ...devinVote(review), isolation: 'docker-ro-v1' }),
+    makeArbiter: () => assert.fail(),
+  });
+  await assert.rejects(
+    badRun({ ...binding, executor: 'google/gemini-4-neon' },
+      { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'panel', size: 2 } }),
+    /review_panel_receipt_invalid|review_panel_incomplete/,
+  );
 });

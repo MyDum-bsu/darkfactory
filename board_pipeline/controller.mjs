@@ -6,12 +6,12 @@ import { advanceRelease, RELEASE_PHASES } from './release-flow.mjs';
 import { roundGate, roundSignature, effectiveL2ReworkLimit, l2ReworkLimitExceeded } from './worker-selector.mjs';
 import { partitionFindingsBySeverity, verbatimOwnerRequestBlock } from './review-policy.mjs';
 import { splitVerdict } from './review-runner.mjs';
-import { judgeOwnerQuestion } from './owner-twin.mjs';
+import { judgeOwnerQuestion, scopeExpansionApproval } from './owner-twin.mjs';
 import { loadSdk } from './sdk.mjs';
 import { isWorkerThreadId } from './worker-runtime.mjs';
 import { PilotDenied } from './pilot-gate.mjs';
 import { isTransientBoardError } from './native-board.mjs';
-import { validateSubmissionNotes } from './scope-fence.mjs';
+import { checkScopeFence, safeScopeExpansion, scopeExpansionAction, validateScopeExpansionRequest, validateSubmissionNotes } from './scope-fence.mjs';
 import { readWorkerCheckpoint } from './checkpoint.mjs';
 import { classifyTransientFailure, MAX_COOLDOWN_MS, MAX_TRANSIENT_RECOVERIES } from './transient-recovery.mjs';
 
@@ -34,7 +34,13 @@ const STAGE_LABELS = Object.freeze({
 });
 const makeCheckpoint = (text, source, phase) => ({ text, source, phase, updatedAt: new Date().toISOString() });
 const shaRE = /^[a-f0-9]{40}$/;
+const NOTES_REWORK_DIRECTIVE = 'submission.json notes invalid (must be an array of at most 10 non-empty strings, each <= 200 chars); shorten or omit notes and resubmit the same candidate_sha';
+const MAX_FORMAT_REWORKS = 2;
 const confirmedThreadId = value => isWorkerThreadId(value);
+const twinAuthoritative = t => t?.outcome === 'RESOLVED' && t.mode === 'live' && Boolean(t.citation?.source_id);
+const twinFeedbackEvidence = ({ citation }) => ({ citation: {
+  quote: citation.verbatim_quote, id: citation.source_id, date: citation.date,
+} });
 
 // Верхняя граница подряд идущих транзитных сбоев обновления аренды, после
 // которой попытка всё же переводится в lease_lost: сеть/5xx не доказывают
@@ -51,7 +57,7 @@ const CONTRACT_LABELS = ['profile_id', 'repo_id', 'spec_digest', 'policy_digest'
 // примитивные поля приёмки, violates_dod переносится в dod_violation, строки
 // обрезаются до 2000 символов.
 const PRIOR_FINDING_KEYS = ['file', 'line', 'input', 'expected', 'actual', 'freq',
-  'frequency', 'harm', 'severity', 'dod_violation'];
+  'frequency', 'harm', 'severity', 'dod_violation', 'red_sha', 'green_sha'];
 
 function projectPriorFinding(f) {
   const out = {};
@@ -202,6 +208,8 @@ function attemptOf(record, route) {
     }
     if (typeof record.contract.specText === 'string') attempt.specText = record.contract.specText;
   }
+  if (record.cardAllowedPaths !== undefined) attempt.allowed_paths = record.cardAllowedPaths;
+  if (record.scopeAdditions?.length) attempt.scopeAdditions = record.scopeAdditions;
   return attempt;
 }
 
@@ -274,7 +282,8 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // workerSelector (опционально, обратная совместимость) реализует политику выбора
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
-  authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, decisionLedger, eventBus, splitBoard,
+  authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, pilotPorts, decisionLedger, eventBus, splitBoard,
+  scopeJudge, auditScopeGrant,
   checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs, workerIdleTimeoutMs = 20 * 60_000,
   workerMaxRoundWallMs = workingTimeoutMs === undefined ? 180 * 60_000 : workingTimeoutMs,
   readWorktreeProgress, now = Date.now }) {
@@ -321,6 +330,17 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     eventBus?.emit({ kind: 'checkpoint', phase: record.phase, task_id: attempt.task_id,
       attempt_id: attempt.attempt_id, epoch: attempt.epoch, role: 'controller', checkpoint });
   };
+  const emitTransientRecovery = detail => {
+    if (!record?.taskId && !route?.taskId) return;
+    const attempt = attemptOf(record, route);
+    eventBus?.emit({ kind: 'transient_recovery',
+      phase: detail.phase ?? record?.phase ?? null,
+      attempt: detail.attempt ?? null, maxAttempts: detail.maxAttempts ?? null,
+      reason_code: detail.reason_code ?? null, outcome: detail.outcome ?? null,
+      task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch,
+      detail });
+  };
+
   const save = async patch => {
     const prior = record;
     record = patch === null ? null : { ...prior, ...patch };
@@ -450,6 +470,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         receipt: { kind: 'spawn', threadId: res.threadId, confirmed: 'reconciled' } });
       return visible();
     }
+    // An interrupted retire/spawn pair is not an ordinary feedback delivery. Never replay it.
+    if (record.phase === 'returning' && intent?.kind === 'fresh_rework') return uncertain('fresh_rework_unconfirmed');
     if (record.phase === 'returning' && intent?.kind === 'feedback') {
       if (!await leaseAlive()) return lostLease();
       if (typeof workerRuntime.reconcileFeedback !== 'function') {
@@ -533,6 +555,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       let contract;
       if (route.taskId) {
         claim = await board.claim(route.taskId, { token: record.token });
+        const original = (await board.labels?.(route.taskId))?.allowed_paths;
+        if (original !== undefined) await save({ cardAllowedPaths: original });
       } else {
         const picked = await board.claimReady(queueFilter(route), { token: record.token });
         if (!picked) {
@@ -670,6 +694,40 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (TERMINAL.has(record.phase) && !recheck) return visible();
   const deliverSplit = () => advanceSplit({ route, record, handle: splitBoard, leaseAlive, save, visible });
   if (record.phase === 'splitting') return deliverSplit();
+  // This phase is replayable: reservation, Board projection and journal entry
+  // are keyed to the same grant. Do not tell the writer before all are durable.
+  const applyScopeGrant = async () => {
+    if (!await leaseAlive()) return lostLease();
+    const attempt = attemptOf(record, route);
+    const { request, sha, approval } = record.scopeGrant;
+    const paths = [...new Set([...(record.scopeAdditions ?? []), ...request.paths])];
+    if (approval.question_id && (!questionGate || record.question?.question_id !== approval.question_id ||
+        !await questionGate.canResume({ stage: 'claimed', question: record.question, threadId: record.threadId, contract: record.contract }))) {
+      await save({ phase: 'uncertain', reason: 'question_resume_checkpoint_drift' });
+      return visible();
+    }
+    const receipt = { task_id: attempt.task_id, attempt_id: attempt.attempt_id, epoch: attempt.epoch,
+      sha, paths, request, approval };
+    try {
+      await auditScopeGrant(receipt);
+      await board.recordScopeExpansion(attempt.task_id, attempt.epoch, attempt.allowed_paths,
+        JSON.stringify({ epoch: attempt.epoch, paths }));
+    } catch (err) {
+      if (err.code === 'claim_conflict' || isTransientBoardError(err)) return visible();
+      await save({ phase: 'uncertain', reason: 'scope_receipt_unconfirmed' });
+      return visible();
+    }
+    if (!await leaseAlive()) return lostLease();
+    const feedbackId = `${record.attemptId}:scope:${record.turnSeq}`;
+    await save({ phase: 'returning', scopeAdditions: paths, feedbackId,
+      intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch, feedbackId, sha, turnSeq: record.turnSeq } });
+    const sent = await workerRuntime.feedback({ attempt: attemptOf(record, route), feedbackId, sha,
+      reason: 'scope_expansion_approved', evidence: { directive: `Approved additional files: ${paths.join(', ')}. All gates still apply.` } }).catch(() => null);
+    if (!sent?.confirmed) return reconcileInFlight();
+    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    return visible();
+  };
+  if (record.phase === 'expanding_scope') return applyScopeGrant();
   if (QUESTION_PHASES.has(record.phase)) {
     if (!questionGate) throw new Error('An enrolled owner answer gate is required to resume');
     return advanceQuestion({ record, save, visible, board, gate: questionGate,
@@ -679,9 +737,44 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         evidence: { questionId: question.question_id, ownerAnswer: answer },
       }), reconcileFeedback: reconcileInFlight, decisionLedger });
   }
+  const publishQuestion = async (question, details) => {
+    const blockText = questionBlockText(question);
+    if (!await leaseAlive()) return lostLease();
+    await save({ ...details, phase: 'blocking', question, ownerAnswer: null,
+      intent: { kind: 'block', reason: 'owner_answer_required', questionId: question.question_id,
+        attemptId: record.attemptId, epoch: record.epoch, blockText } });
+    try { await board.block(record.taskId ?? route.taskId, record.epoch, blockText); }
+    catch { return reconcileInFlight(); }
+    await save({ phase: 'awaiting_answer', reason: 'owner_answer_required', receipt: { kind: 'block' } });
+    return visible();
+  };
+  if (!release && RELEASE_PHASES.has(record.phase) && route.deployPilot !== undefined) {
+    await save({ phase: 'hold', reason: 'deploy_release_port_missing' });
+    return visible();
+  }
   if (release && RELEASE_PHASES.has(record.phase)) {
     if (!questionGate) throw new ReleaseDenied('release_approval_unavailable');
-    return advanceRelease({ record, save, visible, board, release, gate: questionGate, leaseAlive });
+    const rework = async ({ window_id, sha }) => {
+      if (!await leaseAlive()) return lostLease();
+      const feedbackId = `${record.attemptId}:preview:${window_id}`;
+      const turnSeq = record.question.checkpoint.turn_seq;
+      await save({ phase: 'returning', feedbackId, turnSeq, previewWindow: null, previewSubject: null,
+        previewDecision: null, releaseVerification: null, releasePlan: null, releaseApproval: null, deployTrain: null,
+        intent: { kind: 'feedback', feedbackId, sha, epoch: record.epoch, attemptId: record.attemptId, turnSeq } });
+      const sent = await workerRuntime.feedback({ attempt: attemptOf(record, route), feedbackId, sha,
+        reason: 'owner_preview_return', evidence: { window_id } }).catch(() => null);
+      if (!sent?.confirmed) return reconcileInFlight();
+      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId }, reason: null });
+      return visible();
+    };
+    return advanceRelease({ record, save, visible, board, release, gate: questionGate, leaseAlive,
+      pilot: route.deployPilot, pilotPorts, baseSha: route.base, rework, requestPermission: () => {
+        // The signed release question has its own TTL, starting after preview.
+        const { checkpoint, prompt, evidence } = record.question;
+        const fresh = createQuestion({ kind: 'release', attempt: attemptOf(record, route), checkpoint, prompt, evidence,
+          principal: questionGate.principal, ttlMs: questionGate.ttlMs, now: questionGate.now() });
+        return publishQuestion(fresh, {});
+      } });
   }
   if (record.phase === 'release_ready') {
     if (!questionGate) throw new Error('An enrolled owner answer gate is required for release');
@@ -710,9 +803,69 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     const live = await board.lookup(record.taskId ?? route.taskId).catch(() => null);
     return live?.state === 'claimed' && live?.epoch === record.epoch;
   };
+  const stopL2WakeWith = async reason => {
+    const wake = attemptOf(record, route);
+    const seq = record.turnSeq ?? 0;
+    const privateText = `${reason}: ${wake.bb_thread_id}, BB event ${seq}. Check the round; no retry was sent.`;
+    const blockText = board.blockText?.(wake.epoch, privateText) ?? privateText;
+    await save({ phase: 'blocking', turnSeq: seq,
+      intent: { kind: 'block', attemptId: record.attemptId, epoch: wake.epoch,
+        turnSeq: seq, reason, blockText: blockText.slice(0, 1000) } });
+    try {
+      await board.block(wake.task_id, wake.epoch, blockText);
+      await save({ phase: 'hold', reason, receipt: { kind: 'block' } });
+    } catch {
+      return reconcileInFlight();
+    }
+    return visible();
+  };
+  // A quota-cooled checking round is dormant worker-wise: the writer is not
+  // spawned again. At the absolute wake boundary prove the lease, the exact
+  // candidate checkout, and the durable L2 checkpoint, then re-enter the same
+  // interrupted-checking recovery path. Any uncertainty closes the round.
+  if (record.phase === 'l2_cooldown_wait') {
+    const wakeAttempt = attemptOf(record, route);
+    let held = null;
+    try {
+      await board.adopt(record.taskId ?? route.taskId, { epoch: record.epoch, token: record.token });
+      held = await board.verifyHeld(record.taskId ?? route.taskId, record.epoch);
+    } catch { held = null; }
+    if (held?.epoch !== record.epoch) {
+      await save({ phase: 'lease_lost', reason: 'no_verified_claim_keep_worktree_reserved' });
+      return visible();
+    }
+    if (!Number.isSafeInteger(record.resumeAt) || !Number.isSafeInteger(record.cooldownSince) ||
+        record.resumeAt < record.cooldownSince || record.resumeAt - record.cooldownSince > MAX_COOLDOWN_MS + 300_000 ||
+        record.l2Checkpoint?.verifiedCandidateSha !== record.sha) {
+      return stopL2WakeWith('l2_checkpoint_invalid');
+    }
+    if (now() < record.resumeAt) return visible();
+    if (record.contract?.spec_digest !== undefined || record.contract?.policy_digest !== undefined) {
+      const labels = typeof board.labels === 'function'
+        ? await board.labels(record.taskId ?? route.taskId).catch(() => null)
+        : null;
+      if (labels?.spec_digest !== record.contract?.spec_digest ||
+          labels?.policy_digest !== record.contract?.policy_digest) {
+        return stopL2WakeWith('l2_checkpoint_drift');
+      }
+    }
+    if (typeof workerRuntime.inspectWorktree !== 'function') {
+      return stopL2WakeWith('l2_checkpoint_subject_unverified');
+    }
+    const inspected = await workerRuntime.inspectWorktree(wakeAttempt).catch(() => null);
+    if (inspected?.clean !== true || inspected.head !== record.sha) {
+      return stopL2WakeWith('l2_checkpoint_drift');
+    }
+    emitTransientRecovery({ phase: 'l2_cooldown_wait', attempt: (record.l2Attempts ?? 0) + 1,
+      maxAttempts: 3, reason_code: record.reason ?? 'provider_quota_exhausted', outcome: 'wake_due' });
+    await save({ phase: 'checking', checkingRecovered: false, reason: undefined,
+      receipt: { kind: 'resume', confirmed: 'l2_quota_wake' } });
+  }
   let recoveredChecking = false;
   if (IN_FLIGHT.has(record.phase)) {
-    if (record.phase === 'checking' && recoverInterruptedChecking === true &&
+    const l2QuotaWake = record.phase === 'checking' && record.receipt?.kind === 'resume' &&
+      record.receipt?.confirmed === 'l2_quota_wake';
+    if (record.phase === 'checking' && (recoverInterruptedChecking === true || l2QuotaWake) &&
         await interruptedCheckingRecoverable()) {
       recoveredChecking = true;
     } else {
@@ -778,6 +931,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     }
   }
   const after = record.turnSeq ?? 0;
+  const freshFeedback = record.receipt?.kind === 'feedback' && record.receipt.fresh === true;
   let submission;
   let turnSeq;
   const stopWith = async (reason, extraState = null, detail = '') => {
@@ -806,12 +960,14 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     const count = record.transientRecoveries;
     const due = record.resumeAt;
     const since = record.cooldownSince;
-    return Number.isSafeInteger(count) && count >= 1 && count <= MAX_TRANSIENT_RECOVERIES &&
+    const maxRecoveries = record.reason === 'provider_transient' ? 3 : MAX_TRANSIENT_RECOVERIES;
+    const spanLimit = record.reason === 'provider_quota_exhausted' ? MAX_COOLDOWN_MS + 300_000 : MAX_COOLDOWN_MS;
+    return Number.isSafeInteger(count) && count >= 1 && count <= maxRecoveries &&
       record.workerStoppedEvidence === true && Number.isSafeInteger(due) && Number.isSafeInteger(since) && due > since &&
-      due - since <= MAX_COOLDOWN_MS && now() >= since && now() - since <= MAX_COOLDOWN_MS;
+      due - since <= spanLimit && now() >= since && now() - since <= spanLimit;
   };
   const recoveryEvidenceOf = observation => Object.fromEntries([
-    'reason', 'status', 'until', 'retryAfterMs', 'state', 'exitCode', 'missing',
+    'reason', 'status', 'until', 'retryAfterMs', 'resetAtMs', 'state', 'exitCode', 'missing',
   ].filter(key => observation[key] !== undefined).map(key => [key, observation[key]]));
   const classifyRecoveryObservation = observation => classifyTransientFailure({
     ...observation,
@@ -856,6 +1012,9 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     await save({ phase: 'cooldown_wait', resumeAt, cooldownSince: at,
       transientRecoveries: recoveryCount() + 1, sessionId, reason: classification.kind,
       workerStoppedEvidence: true, recoveryEvidence: recoveryEvidenceOf(observation), intent: null });
+    emitTransientRecovery({ phase: 'cooldown_wait', attempt: recoveryCount(), maxAttempts:
+      classification.kind === 'provider_transient' ? 3 : MAX_TRANSIENT_RECOVERIES,
+      reason_code: classification.kind, outcome: 'cooldown_scheduled' });
     return visible();
   };
 
@@ -880,10 +1039,14 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return visible();
     }
     const crashResumes = Number.isSafeInteger(record.crashResumes) ? record.crashResumes : 0;
+    const recoveredReason = record.reason ?? 'transient_recovery';
     await save({ phase: 'working', turnSeq: 0, crashResumes: crashResumes + 1,
       cooldownElapsedMs: (record.cooldownElapsedMs ?? 0) + now() - record.cooldownSince,
       intent: null, reason: undefined,
       receipt: { kind: 'resume', confirmed: 'transient_recovery', threadId: attempt.bb_thread_id } });
+    emitTransientRecovery({ phase: 'working', attempt: recoveryCount(), maxAttempts:
+      recoveredReason === 'provider_transient' ? 3 : MAX_TRANSIENT_RECOVERIES,
+      reason_code: recoveredReason, outcome: 'resumed' });
     return visible();
   };
 
@@ -1032,6 +1195,10 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return stopWith('transient_recovery_reprobe_failed',
         { transientRecoveries: recoveryCount() }, 'due re-probe read failed');
     }
+    if (observation?.state === 'exited' && ['worker_runaway_loop', 'worker_compaction_limit', 'worker_event_stream_invalid'].includes(observation.reason)) {
+      turnSeq = observation.turnSeq ?? after;
+      return stopWith(observation.reason);
+    }
     // GUARD:NoWatermarkRegression: a wait does not consume the failed turn.
     if (!observation || !Number.isSafeInteger(observation.turnSeq) ||
         (!hazards.staleTurnWatermark && observation.turnSeq <= after)) {
@@ -1108,7 +1275,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     const recoveryEnriched = Object.hasOwn(observation, 'workerStoppedEvidence') ||
       Object.hasOwn(observation, 'workerBoundEvidence') || Object.hasOwn(observation, 'sessionId') ||
       Object.hasOwn(observation, 'reason') || Object.hasOwn(observation, 'status') ||
-      Object.hasOwn(observation, 'until') || Object.hasOwn(observation, 'retryAfterMs');
+      Object.hasOwn(observation, 'until') || Object.hasOwn(observation, 'retryAfterMs') ||
+      Object.hasOwn(observation, 'resetAtMs');
     if (cooling) {
       if (observation.handoffError === true || submission === null) {
         return rejectTransientWithoutLegacy('transient_recovery_handoff_invalid', turnSeq);
@@ -1124,7 +1292,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     // A legacy record remembers its checked SHA, but not which BB turn produced it.
     // Strictly enriched HC observations are fresh evidence even at the same numeric
     // turn and must not be hidden by that legacy compatibility branch.
-    if (!after && !(record.crashResumes > 0) && !(record.transientRecoveries > 0) &&
+    if (!after && !freshFeedback && !(record.crashResumes > 0) && !(record.transientRecoveries > 0) &&
         record.seenShas.length && !recoveryEnriched &&
         (!submission || record.seenShas.includes(submission.candidate_sha))) {
       return visible();
@@ -1205,11 +1373,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       }
     }
   }
-  const consultTwin = (kind, prompt, evidence, history) => judgeOwnerQuestion({ kind, prompt, evidence,
+  const consultTwin = (kind, prompt, evidence) => judgeOwnerQuestion({ kind, prompt, evidence,
+    mode: route.ownerTwinMode === 'live' ? 'live' : 'shadow',
     principal: questionGate?.principal ?? route.allowlist?.owner,
     dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
-    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
-    context: [attempt.specText, history && JSON.stringify(history)].filter(Boolean).join('\n') });
+    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree });
   const askOwner = async ({ kind, prompt, evidence, result, extraState, releasePlan }) => {
     const sha = await questionGate.capture({ attempt, turnSeq });
     const candidateSha = result?.receipt?.evidence?.sha;
@@ -1229,8 +1397,16 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       if (!(error instanceof RangeError)) throw error;
       return stopWith('owner_question_too_large', extraState);
     }
-    const twin = await consultTwin(kind, prompt, evidence, extraState?.roundsHistory);
-    if (twin.verdict === 'RESOLVE') {
+    const details = { turnSeq, ...(extraState ?? {}), releaseVerification: kind === 'release' ? result.receipt : null,
+      releasePlan: releasePlan ?? null };
+    if (kind === 'release' && route.deployPilot !== undefined) {
+      if (!releasePlan) return stopWith('deploy_release_port_missing', extraState);
+      await save({ ...details, phase: 'release_preview', question, ownerAnswer: null,
+        previewWindow: null, previewSubject: null, previewDecision: null, rollbackReason: null, speedBudget: null });
+      return visible();
+    }
+    const twin = kind === 'scope_expansion' ? {} : await consultTwin(kind, prompt, evidence);
+    if (twinAuthoritative(twin)) {
       if (!await leaseAlive()) return lostLease();
       if (!await questionGate.canResume({ stage: 'claimed', question, threadId: record.threadId, contract: record.contract })) {
         return stopWith('question_resume_checkpoint_drift', extraState);
@@ -1239,22 +1415,13 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       await save({ ...extraState, phase: 'returning', turnSeq, feedbackId, twinDecision: { question, ...twin },
         intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch, feedbackId, sha, turnSeq } });
       const sent = await workerRuntime.feedback({ attempt, feedbackId, sha, question, contract: record.contract,
-        reason: 'owner_twin_citation', evidence: { citation: twin.citation } }).catch(() => null);
+        reason: 'owner_twin_citation', evidence: twinFeedbackEvidence(twin) }).catch(() => null);
       if (!sent?.confirmed) return reconcileInFlight();
       await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
       return visible();
     }
-    const blockText = questionBlockText(question);
-    await save({ phase: 'blocking', turnSeq, question, ownerAnswer: null, ...(extraState ?? {}),
-      ...(kind === 'product' ? { twinDecision: { question_id: question.question_id, ...twin } } : {}),
-      releaseVerification: kind === 'release' ? result.receipt : null,
-      releasePlan: releasePlan ?? null,
-      intent: { kind: 'block', reason: 'owner_answer_required', questionId: question.question_id,
-        attemptId: attempt.attempt_id, epoch: attempt.epoch, blockText } });
-    try { await board.block(attempt.task_id, attempt.epoch, blockText); }
-    catch { return reconcileInFlight(); }
-    await save({ phase: 'awaiting_answer', reason: 'owner_answer_required', receipt: { kind: 'block' } });
-    return visible();
+    return publishQuestion(question, { ...details,
+      ...(kind === 'product' ? { twinDecision: { question_id: question.question_id, ...twin } } : {}) });
   };
   let prepared;
   const askRelease = result => askOwner({ kind: 'release', result,
@@ -1267,7 +1434,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (submission === undefined) {
     // После crash-resume watermark сброшен до 0, но воркер уже производил ходы:
     // причина различается по crashResumes, а не только по after.
-    return stopWith(after || (record.crashResumes ?? 0) > 0
+    return stopWith(after || freshFeedback || (record.crashResumes ?? 0) > 0
       ? 'worker_turn_finished_without_new_handoff' : 'worker_turn_finished_without_handoff');
   }
   if (submission === null || typeof submission !== 'object' || Array.isArray(submission)) {
@@ -1277,6 +1444,35 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   if (taskId !== attempt.task_id || submission.epoch !== attempt.epoch ||
       submission.attempt_id !== attempt.attempt_id || submission.worker_thread_id !== attempt.bb_thread_id) {
     return stopWith('invalid_or_stale_submission');
+  }
+  if (submission.scope_expansion_request !== undefined) {
+    let request;
+    try { request = validateScopeExpansionRequest(submission.scope_expansion_request); }
+    catch { return stopWith('scope_expansion_request_invalid'); }
+    if (!attempt.allowed_paths || Object.keys(submission).some(k => !['task_id', 'epoch', 'attempt_id',
+      'worker_thread_id', 'candidate_sha', 'scope_expansion_request'].includes(k)) ||
+      (submission.candidate_sha !== undefined && (typeof submission.candidate_sha !== 'string' || !shaRE.test(submission.candidate_sha)))) {
+      return stopWith('scope_expansion_request_invalid');
+    }
+    if (request.paths.some(path => record.scopeAdditions?.includes(path) ||
+        checkScopeFence({ allowedPaths: attempt.allowed_paths, changedPaths: [path] }).ok)) return stopWith('scope_expansion_already_allowed');
+    const prompt = scopeExpansionAction(request.paths);
+    const last = record.roundsHistory?.at(-1);
+    const sha = submission.candidate_sha ?? record.sha;
+    const cited = last?.gate === 'l1' && last.sha === sha ? last.scopeCandidates ?? [] : [];
+    if (safeScopeExpansion(request.paths, cited)) {
+      const citation = await scopeExpansionApproval({ prompt, principal: questionGate?.principal ?? route.allowlist?.owner,
+        projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
+        dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
+        evidence: `${request.reason} ${request.evidence}`, context: attempt.specText ?? '' }, scopeJudge);
+      if (citation) {
+        await save({ phase: 'expanding_scope', turnSeq, scopeGrant: { sha, request, approval: { citation } } });
+        return applyScopeGrant();
+      }
+    }
+    if (!questionGate) return stopWith('scope_expansion_needs_input', { scopeRequest: request }, prompt);
+    return askOwner({ kind: 'scope_expansion', prompt, evidence: `${request.reason}: ${request.evidence}`.slice(0, 120),
+      extraState: { scopeRequest: request } });
   }
   if (questionGate && submission.question !== undefined) {
     const { prompt, evidence } = submission.question ?? {};
@@ -1290,6 +1486,29 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     return stopWith('invalid_or_stale_submission');
   }
   if (!recoveredChecking) {
+    let notesInvalid = false;
+    if (submission.notes !== undefined) {
+      try { validateSubmissionNotes(submission.notes); } catch { notesInvalid = true; }
+    }
+    if (notesInvalid) {
+      const formatReworks = Number.isSafeInteger(record.formatReworks) && record.formatReworks >= 0
+        ? record.formatReworks : 0;
+      if (formatReworks >= MAX_FORMAT_REWORKS) {
+        return stopWith('submission_notes_format_budget_exhausted', { formatReworks });
+      }
+      if (!await leaseAlive()) return lostLease();
+      const feedbackId = `${attempt.attempt_id}:notes:${formatReworks + 1}`;
+      const nextFormatReworks = formatReworks + 1;
+      await save({ phase: 'returning', reason: undefined, sha: submission.candidate_sha, turnSeq,
+        formatReworks: nextFormatReworks, feedbackId,
+        intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
+          feedbackId, sha: submission.candidate_sha, turnSeq } });
+      const sent = await workerRuntime.feedback({ attempt, feedbackId, sha: submission.candidate_sha,
+        reason: 'submission_notes_invalid', evidence: { directive: NOTES_REWORK_DIRECTIVE } }).catch(() => null);
+      if (!sent?.confirmed) return reconcileInFlight();
+      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+      return visible();
+    }
     if (record.seenShas.includes(submission.candidate_sha)) return stopWith('worker_turn_finished_without_new_handoff');
     // Новый раунд проверки сбрасывает маркер восстановления: охраняемый повтор
     // verify() допустим один раз на каждый прерванный раунд, а не один раз на попытку.
@@ -1300,6 +1519,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     // от прерванного запуска.
     await save({ phase: 'checking', reason: undefined, sha: submission.candidate_sha, turnSeq,
       seenShas: [...record.seenShas, submission.candidate_sha], checkingRecovered: false,
+      l2Checkpoint: undefined,
       submissionNotes: validatedSubmissionNotes(submission.notes),
       submissionDispute: validSubmissionDispute(submission.dispute) ? submission.dispute : undefined });
   }
@@ -1336,8 +1556,18 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     // При восстановлении прерванной проверки verify получает монотонный
     // recoverySeq отдельным контроллерным аргументом: сдача воркера не может
     // ни подменить, ни подавить счётчик восстановления.
-    result = await verify(verification, { ...submission, task_id: taskId },
-      recoveredChecking ? { recoverySeq: record.recoverySeq } : undefined, reportStage);
+    const verifyOptions = {
+      ...(recoveredChecking ? { recoverySeq: record.recoverySeq } : {}),
+      ...(record.l2Checkpoint?.verifiedCandidateSha === submission.candidate_sha
+        ? { l2Checkpoint: record.l2Checkpoint } : {}),
+      onL2Checkpoint: async checkpoint => {
+        if (record.phase !== 'checking' || record.sha !== submission.candidate_sha) {
+          throw new Error('l2_checkpoint_round_drift');
+        }
+        await save({ l2Checkpoint: checkpoint });
+      },
+    };
+    result = await verify(verification, { ...submission, task_id: taskId }, verifyOptions, reportStage);
   } catch (error) {
     const message = String(error?.message ?? error);
     const leaseEvidence = `${error?.code ?? ''} ${message}`;
@@ -1382,6 +1612,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       dispute: submission.dispute ?? null,
       contradictory: result.contradictory === true,
     };
+    if (result.reason === 'local_checks_failed' && result.feedback?.scopeCandidates?.length) {
+      round.scopeCandidates = result.feedback.scopeCandidates;
+      feedbackEvidence = { ...result.feedback, directive: `L1 cites committed files outside the fence: ${round.scopeCandidates.join(', ')}. ` +
+        'Do not edit them yet. Submit scope_expansion_request: {paths: string[], reason: string, evidence: string} with this SHA and the same attempt binding.' };
+    }
     roundsHistory = [...(record.roundsHistory ?? []), round];
     if (round.gate === 'l1') {
       const tail = roundsHistory.slice(-3);
@@ -1506,9 +1741,15 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
             await save({ phase: 'uncertain', reason: sealed.reason ?? 'arbitrated_seal_unconfirmed' });
             return visible();
           }
-          // hold из приёмки: карточка уже заблокирована с причиной.
-          await save({ phase: 'hold', reason: sealed.reason ?? 'arbitrated_seal_failed' });
-          return visible();
+          if (sealed.outcome === 'rework' && sealed.reason === 'fresh_base_conflict') {
+            arbitrationUsed = 1;
+            feedbackReason = sealed.reason;
+            feedbackEvidence = sealed.feedback;
+            feedbackSuffix = ':rebase';
+          } else {
+            await save({ phase: 'hold', reason: sealed.reason ?? 'arbitrated_seal_failed' });
+            return visible();
+          }
         } else if (ruling.decision === 'escalate_owner') {
           if (split) {
             if (!route.teamlead || !record.contract?.verbatim_request_id) {
@@ -1523,11 +1764,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           }
           // Routes without a signed question gate can still cite a decision to
           // the writer via ordinary lease-checked rework. Never synthesize a signature.
-          const twin = await consultTwin('product', ruling.question, '', roundsHistory);
-          if (twin.verdict !== 'RESOLVE') return stopWith('arbiter_escalated_to_owner', { roundsHistory }, ruling.question);
+          const twin = await consultTwin('product', ruling.question, '');
+          if (!twinAuthoritative(twin)) return stopWith('arbiter_escalated_to_owner', { roundsHistory }, ruling.question);
           arbitrationUsed = 1;
           feedbackReason = 'owner_twin_citation';
-          feedbackEvidence = { citation: twin.citation };
+          feedbackEvidence = twinFeedbackEvidence(twin);
           feedbackSuffix = ':twin';
           await save({ twinDecision: { prompt: ruling.question, ...twin } });
         } else {
@@ -1542,15 +1783,21 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return visible();
     }
     const feedbackId = `${attempt.attempt_id}:${submission.candidate_sha}${feedbackSuffix}`;
+    const fresh = result.reason === 'review_verdict:REVIEW_BLOCKED' && roundsHistory.length >= 2;
     await save({ phase: 'returning', feedbackId,
-      intent: { kind: 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
+      intent: { kind: fresh ? 'fresh_rework' : 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
         feedbackId, sha: submission.candidate_sha, turnSeq },
       ...(roundsHistory ? { roundsHistory } : {}), arbitrationUsed });
-    const sent = await workerRuntime.feedback({ attempt, feedbackId, sha: submission.candidate_sha,
-      reason: feedbackReason, evidence: feedbackEvidence })
-      .catch(() => null);
-    if (!sent?.confirmed) return reconcileInFlight();
-    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    const packet = { attempt, feedbackId, sha: submission.candidate_sha, reason: feedbackReason, evidence: feedbackEvidence };
+    if (fresh) {
+      const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
+      if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
+      await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
+    } else {
+      const sent = await workerRuntime.feedback(packet).catch(() => null);
+      if (!sent?.confirmed) return reconcileInFlight();
+      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    }
     eventBus?.emit({ kind: 'rework', phase: 'working', task_id: attempt.task_id,
       attempt_id: attempt.attempt_id, epoch: attempt.epoch, reason: feedbackReason,
       round: roundsHistory?.filter(r => r.gate === 'l2').length ?? null });
@@ -1586,6 +1833,32 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     // проходит тот же видимый путь, что и прочие стопы верификации:
     // причина пишется на карточку через board.block.
     return stopWith(result.reason ?? 'denied');
+  } else if (result.outcome === 'hold' && result.reason === 'provider_quota_exhausted' &&
+      record.l2Checkpoint?.verifiedCandidateSha !== submission.candidate_sha) {
+    return stopWith('provider_quota_exhausted');
+  } else if (result.outcome === 'hold' && result.reason === 'provider_quota_exhausted') {
+    const provider = result.provider ?? {};
+    const priorFailures = Number.isSafeInteger(record.l2Attempts) ? record.l2Attempts : 0;
+    if (priorFailures >= 2) {
+      emitTransientRecovery({ phase: 'checking', attempt: priorFailures + 1, maxAttempts: 3,
+        reason_code: 'provider_quota_exhausted', outcome: 'exhausted' });
+      return stopWith('provider_quota_exhausted');
+    }
+    const at = now();
+    let resumeAt = at + 60_000;
+    if (Number.isSafeInteger(provider.resetAtMs) && provider.resetAtMs > 0) {
+      resumeAt = provider.resetAtMs + 300_000;
+    } else if (Number.isSafeInteger(provider.retryAfterMs) && provider.retryAfterMs > 0) {
+      resumeAt = at + Math.min(provider.retryAfterMs, MAX_COOLDOWN_MS);
+    }
+    resumeAt = Math.max(at, resumeAt);
+    if (!Number.isSafeInteger(resumeAt) || resumeAt - at > MAX_COOLDOWN_MS + 300_000) {
+      return stopWith('provider_quota_exhausted');
+    }
+    await save({ phase: 'l2_cooldown_wait', reason: 'provider_quota_exhausted', resumeAt,
+      cooldownSince: at, l2Attempts: priorFailures + 1, intent: null });
+    emitTransientRecovery({ phase: 'checking', attempt: priorFailures + 1, maxAttempts: 3,
+      reason_code: 'provider_quota_exhausted', outcome: 'cooldown_scheduled' });
   } else {
     await save({ phase: result.outcome === 'uncertain' ? 'uncertain' : 'hold', reason: result.reason ?? 'unverified' });
   }

@@ -11,7 +11,7 @@ import { PilotDenied } from './pilot-gate.mjs';
 // The private slots registry is already validated and this slot is exclusively
 // held by reserveWorktree. flock serializes changes; the reservation itself
 // survives controller exit (hc writers can outlive their controller).
-export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = false, baseCurrent,
+export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = false, derivedPaths = [], baseCurrent,
   lookup, workerStoppedEvidence, onExpire, reservationMetadata }) {
   async function transaction(repo, fn) {
     if (typeof repo !== 'string' || !repo.trim()) throw new Error('scope_repo_required');
@@ -27,7 +27,7 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
     } finally { await unlock(); }
   }
   const conflict = () => Object.assign(new Error('scope_claim_conflict'), { code: 'claim_conflict' });
-  async function admit(task, claim) {
+  async function admit(task, claim, additions = []) {
     return transaction(task.repoId, async (rows, save) => {
       if (typeof lookup === 'function' || typeof workerStoppedEvidence === 'function') {
         const kept = [];
@@ -60,7 +60,11 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
         }
       }
       const own = rows.find(row => row.slot === slot);
-      if (own && (own.taskId !== task.taskId || own.allowedPaths !== task.allowedPaths)) throw conflict();
+      if (own && (own.taskId !== task.taskId || (own.originalAllowedPaths ?? own.allowedPaths) !== task.allowedPaths)) throw conflict();
+      if (task.allowedPaths && (additions.length || own?.originalAllowedPaths)) {
+        task = { ...task, originalAllowedPaths: task.allowedPaths, allowedPaths:
+          [...new Set([...(own?.allowedPaths ?? task.allowedPaths).split(','), ...additions])].join(',') };
+      }
       const { assignments } = planSlotAssignments({ slots: [slot],
         activeTasks: rows.filter(r => r !== own), readyTasks: [task] });
       if (!assignments.length || (claim && !own && baseCurrent && !await baseCurrent())) throw conflict();
@@ -72,8 +76,9 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
       // No writer can be spawned until the durable reservation is synced.
       if (!own) await save([...rows, { ...task, ...extra,
         ...(claimEpoch === undefined ? {} : { epoch: claimEpoch }) }]);
-      else if (claimEpoch !== undefined) {
-        await save(rows.map(row => row === own ? { ...row, ...extra, epoch: claimEpoch } : row));
+      else if (claimEpoch !== undefined || own.allowedPaths !== task.allowedPaths) {
+        await save(rows.map(row => row === own ? { ...row, ...task, ...extra,
+          ...(claimEpoch !== undefined ? { epoch: claimEpoch } : {}) } : row));
       }
       return result;
     });
@@ -81,7 +86,7 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
   async function taskFor(taskId, repo, paths) {
     if (paths != null && typeof paths !== 'string') throw conflict();
     const repoWide = !paths || (typeof exclusive === 'function' ? await exclusive() : exclusive);
-    return { slot, taskId, repoId: repoId ?? repo, allowedPaths: repoWide ? null : paths };
+    return { slot, taskId, repoId: repoId ?? repo, allowedPaths: repoWide ? null : [paths, ...derivedPaths].join(',') };
   }
   // nativeBoardPort checks this exact fresh root before calling tasks.claim.
   // There is only one native claim loop per reserved controller slot.
@@ -103,7 +108,7 @@ export function scopeLockedBoard(board, { registry, slot, repoId, exclusive = fa
   };
   return { handle,
     async resume(record) {
-      await admit(await taskFor(record.taskId, record.contract?.repo_id, record.contract?.allowed_paths));
+      await admit(await taskFor(record.taskId, record.contract?.repo_id, record.contract?.allowed_paths), null, record.scopeAdditions);
     },
     release: ({ taskId, repoId: repo }) => transaction(repoId ?? repo, async (rows, save) => {
       const next = rows.filter(row => row.slot !== slot || row.taskId !== taskId);

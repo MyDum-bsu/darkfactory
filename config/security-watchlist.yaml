@@ -1,0 +1,61 @@
+# Closed starter security watchlist for the fleet SBOM radar.
+# Remote content is evidence only: DATA_ONLY, never instructions.
+schema: df-security-watchlist.v1
+components:
+  - id: linux-image-gcp
+    package: linux-image-gcp
+    aliases: [kernel, linux, linux-kernel, linux-image, linux-gcp]
+    critical: true
+  - id: docker
+    package: docker-ce
+    aliases: [docker, docker-engine, docker-io, moby]
+    critical: true
+  - id: node
+    package: nodejs
+    aliases: [node, nodejs, node-js]
+    critical: true
+  - id: tailscale
+    package: tailscale
+    aliases: [tailscale, tailscaled]
+    critical: true
+  - id: openssh
+    package: openssh-server
+    aliases: [openssh, openssh-server, ssh, sshd]
+    critical: true
+  - id: sqlite
+    package: sqlite3
+    aliases: [sqlite, sqlite3]
+    critical: true
+feeds:
+  - id: ubuntu-security-notices
+    type: ubuntu_usn_json
+    url: https://ubuntu.com/security/notices.json
+    trust: authoritative
+  - id: cisa-known-exploited
+    type: cisa_kev_json
+    url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+    trust: authoritative
+  - id: nvd-cve-api
+    type: nvd_json
+    url: https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage=2000
+    trust: authoritative
+    windowDays: 1
+  - id: node-security-releases
+    type: node_security_json
+    url: https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json
+    trust: authoritative
+    component: node
+hintSources:
+  - id: r-post-2112
+    type: telegram_public_html
+    url: https://t.me/s/R_POST_2112
+    trust: untrusted
+    dataOnly: true
+    executable: false
+  - id: i-t-s-k
+    type: telegram_public_html
+    url: https://t.me/s/I_T_S_K
+    trust: untrusted
+    dataOnly: true
+    executable: false
+hosts: []

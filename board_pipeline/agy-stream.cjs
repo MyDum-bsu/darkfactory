@@ -5,8 +5,9 @@ const { once } = require('node:events');
 const { lstat, readFile, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const { isDeepStrictEqual, promisify } = require('node:util');
-const { checkSnapshotTool, isSnapshotTool } = require('./agy-tools.cjs');
-const { createStreamLoopGuard } = require('./loop-detector.cjs');
+const { checkSnapshotTool, isSnapshotTool, KNOWN_AGY_TOOLS, KNOWN_TOOL_KEYS } = require('./agy-tools.cjs');
+const { createStreamLoopGuard, createWorkerBreaker } = require('./loop-detector.cjs');
+const { classifyProviderFailure, copyProviderEvidence, PROVIDER_REASONS } = require('./provider-failure.cjs');
 const APPROVED_AGY_CRITICS = Object.freeze(
   ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
     'claude-sonnet-5.5', 'claude-opus-5.5'].flatMap(model => ['medium', 'high'].map(reasoningLevel =>
@@ -35,6 +36,9 @@ function isSupportedAgyVersion(raw) {
   return true;
 }
 const LIMIT = 2 * 1024 * 1024;
+const FORBIDDEN_PREFIX = 'review_tool_use_forbidden ';
+const FORBIDDEN_LIMIT = 4096;
+const FORBIDDEN_MAX_KEYS = 32;
 const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_WALL_MS = 1_800_000;
 const MAX_TIMER_MS = 2_147_483_647;
@@ -51,6 +55,10 @@ const settings = (cwd, snapshotTools) => JSON.stringify({ toolPermission: 'reque
   ] } });
 
 function error(reason) { return Object.assign(new Error(reason), { reason }); }
+
+function providerError(classification) {
+  return copyProviderEvidence(error(classification.reason), classification);
+}
 
 function timeoutValue(raw) {
   if (raw === undefined || raw === '') return undefined;
@@ -82,7 +90,24 @@ function snapshotSignature(name, checked, args) {
   return JSON.stringify([name, checked.path, startLine, endLine, pattern]);
 }
 
-function trackSnapshotReads(cwd, enabled) {
+// Shared by the read-only reviewer and the L0 stream-json writer. Only a completed
+// step contributes evidence; ACTIVE deltas and replayed indices do not increment counters.
+function createAgyStepBreaker(maxCompactions) {
+  const breaker = createWorkerBreaker(maxCompactions);
+  const seen = new Set();
+  return step => {
+    const type = step?.step_type;
+    if (!['tool', 'checkpoint', 'compaction'].includes(type) || !['DONE', 'FAILED'].includes(step.state)) return null;
+    if (!Number.isSafeInteger(step.step_index) || step.step_index < 0 || typeof step.conversation_id !== 'string') throw error('worker_event_stream_invalid');
+    const key = JSON.stringify([step.conversation_id, step.step_index]);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    if (type !== 'tool') return breaker.compact();
+    return breaker.tool(step.tool_name, step.tool_info?.parameters, step.tool_info?.error ?? (step.state === 'FAILED' ? 'tool_failed' : null));
+  };
+}
+
+function trackSnapshotReads(cwd, enabled, checkStep) {
   const pending = new Map();
   const reads = new Map();
   const successful = new Set();
@@ -103,6 +128,8 @@ function trackSnapshotReads(cwd, enabled) {
         return;
       }
       if (!checked) throw error('review_tool_use_forbidden');
+      const reason = checkStep(step);
+      if (reason) throw error(reason);
       pending.delete(index);
       reads.set(index, { stepIdx: index, ...checked });
       const signature = snapshotSignature(name, checked, args);
@@ -126,9 +153,53 @@ function trackSnapshotReads(cwd, enabled) {
   };
 }
 
-function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, effort } = {}) {
+const streamDiagnostics = new WeakMap();
+const eventSchemas = new Map([['init', INIT_FIELDS], ['step_update', STEP_FIELDS], ['result', RESULT_FIELDS]]);
+const schemaNames = new Set(['event', ...eventSchemas.keys(), ...INIT_FIELDS, ...STEP_FIELDS, ...RESULT_FIELDS]);
+const enumName = (value, names) => value == null ? null : names.has(value) ? value : 'unknown';
+
+const schemaKey = key => schemaNames.has(key) ? key : 'unknown';
+function describeLine(reason, event, line, rejectedKeys = []) {
+  const eventType = enumName(event?.event, eventSchemas);
+  const step = eventType === 'step_update' ? event.step_update : null;
+  const envelope = new Set(['event', 'conversation_id', eventType]);
+  const extra = (obj, allowed) => obj && typeof obj === 'object' ? Object.keys(obj).filter(k => !allowed.has(k)) : [];
+  const outer = extra(event, envelope);
+  const fields = eventSchemas.get(eventType);
+  const inner = fields ? extra(event[eventType], fields) : [];
+  // Even a single syntactically valid identifier can be an API key or a name.
+  if (step && step.step_type !== 'tool') {
+    for (const k of ['tool_name', 'tool_info']) if (Object.hasOwn(step, k)) inner.push(k);
+  }
+  const unexpectedKeys = [...new Set([...outer, ...inner, ...rejectedKeys].map(schemaKey))].sort();
+  return { reason, stage: event === undefined ? 'parse' : outer.length || !fields ? 'envelope' : eventType,
+    eventType, stepType: enumName(step?.step_type, new Set([...SAFE_STEPS, 'tool', 'error_message'])),
+    stepState: enumName(step?.state, new Set(['ACTIVE', 'DONE', 'FAILED', 'CANCELLED', 'PENDING'])),
+    unexpectedKeys, lineBytes: Buffer.byteLength(line) };
+}
+
+function guardedLine(accept) {
+  return line => {
+    let event;
+    try {
+      try { event = JSON.parse(line); } catch { throw error('agy_stream_corrupt'); }
+      accept(event);
+    } catch (cause) {
+      if (['agy_stream_corrupt', 'review_tool_use_forbidden', 'agy_init_unattested'].includes(cause.reason)) {
+        // Nested snapshot validation errors also carry rejected argument names.
+        if (Array.isArray(cause.keys)) cause.keys = [...new Set(cause.keys.map(schemaKey))].sort();
+        cause.diagnostic = describeLine(cause.reason, event, line, cause.keys);
+        streamDiagnostics.set(cause, cause.diagnostic);
+      }
+      throw cause;
+    }
+  };
+}
+
+function monitorAgy(cwd, { snapshotTools = false, loopMode, maxCompactions, provider, model, effort, agent } = {}) {
   const pin = requestedCritic({ provider, model, effort });
-  const reader = trackSnapshotReads(cwd, snapshotTools);
+  const checkStep = createAgyStepBreaker(maxCompactions);
+  const reader = trackSnapshotReads(cwd, snapshotTools, checkStep);
   // Rolling 32-word n-gram loop protection for the model stream.
   // DF_LOOP_GATE_MODE may explicitly select observe, abort, or off;
   // the fail-safe default is abort.
@@ -141,9 +212,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
   let prompts = 0;
   let answered = false;
   return {
-    push(line) {
-      let event;
-      try { event = JSON.parse(line); } catch { throw error('agy_stream_corrupt'); }
+    push: guardedLine(event => {
       if (result) throw error('agy_stream_extra_result');
       if (event === null || typeof event !== 'object' || Array.isArray(event) ||
           Object.keys(event).some(key => !['event', 'conversation_id', event.event].includes(key))) {
@@ -154,6 +223,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
           const { init } = event;
           if (conversation || typeof event.conversation_id !== 'string' || !event.conversation_id ||
               init?.model !== cliModel(pin) || init.cwd !== cwd || init.permission_mode !== 'request-review' ||
+              (agent !== undefined && (typeof agent !== 'string' || !agent.trim() || init.agent !== agent)) ||
               !Array.isArray(init.tools) || !init.tools.every(tool => typeof tool === 'string') ||
               Object.keys(init).some(key => !INIT_FIELDS.has(key))) {
             throw error('agy_init_unattested');
@@ -169,7 +239,15 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
           if (!Number.isSafeInteger(step.step_index) || step.step_index < 0 ||
               (!['ACTIVE', 'DONE'].includes(step.state) && !toolError)) throw error('agy_stream_corrupt');
           if (step.step_type === 'tool') { reader.push(step); break; }
-          if (step.step_type === 'error_message') throw error('agy_provider_error');
+          if (step.step_type === 'error_message') {
+            throw providerError(classifyProviderFailure(step, { defaultProvider: true }));
+          }
+          // Agy emits a checkpoint for a summarized conversation segment.
+          if (['checkpoint', 'compaction'].includes(step.step_type) && !Object.hasOwn(step, 'tool_name') && !Object.hasOwn(step, 'tool_info')) {
+            const reason = checkStep(step);
+            if (reason) throw error(reason);
+            break;
+          }
           if (!SAFE_STEPS.has(step.step_type) || Object.hasOwn(step, 'tool_name') || Object.hasOwn(step, 'tool_info')) {
             throw error('review_tool_use_forbidden');
           }
@@ -200,7 +278,7 @@ function monitorAgy(cwd, { snapshotTools = false, loopMode, provider, model, eff
         default:
           throw error('review_tool_use_forbidden');
       }
-    },
+    }),
     finish() {
       if (!result) throw error('agy_incomplete_turn');
       return { text: result, ...reader.finish(), actual: pin,
@@ -217,10 +295,10 @@ function parseAgyStream(stream, cwd, options) {
   return monitor.finish();
 }
 
-async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort,
-  timeoutMs, idleTimeoutMs, maxWallMs, loopMode, onProgress, env,
+async function superviseAgy(child, settled, { cwd, onInit, emit, snapshotTools, provider, model, effort, agent,
+  timeoutMs, idleTimeoutMs, maxWallMs, loopMode, maxCompactions, onProgress, env,
   kill = () => child.kill('SIGKILL') }) {
-  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, loopMode });
+  const monitor = monitorAgy(cwd, { snapshotTools, provider, model, effort, agent, loopMode, maxCompactions });
   const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   let timeoutReason;
   const timeoutKill = reason => {
@@ -286,12 +364,60 @@ async function guardedReads(boundary, observed) {
   }
 }
 
+function normalizeForbiddenDiagnostic(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Object.hasOwn(raw, 'tool') && !Object.hasOwn(raw, 'keys')) return null;
+  let tool = null;
+  if (raw.tool !== undefined && raw.tool !== null) {
+    if (typeof raw.tool !== 'string') return null;
+    tool = KNOWN_AGY_TOOLS.has(raw.tool) ? raw.tool : 'unknown';
+  }
+  let keys = [];
+  if (raw.keys !== undefined) {
+    if (!Array.isArray(raw.keys)) return null;
+    keys = [...new Set(raw.keys.map(key =>
+      typeof key === 'string' && KNOWN_TOOL_KEYS.has(key) ? key : 'unknown'))]
+      .sort()
+      .slice(0, FORBIDDEN_MAX_KEYS);
+  }
+  return { tool, keys };
+}
+
+async function readForbiddenDiagnostic(boundary) {
+  const path = join(boundary.events, 'forbidden');
+  const st = await lstat(path).catch(() => null);
+  if (!st) return { present: false, forbidden: null };
+  if (!st.isFile() || st.size > FORBIDDEN_LIMIT) return { present: true, forbidden: null };
+  try {
+    const raw = await readFile(path, 'utf8');
+    if (Buffer.byteLength(raw) > FORBIDDEN_LIMIT) return { present: true, forbidden: null };
+    const line = raw.replace(/\r?\n$/, '');
+    if (line.includes('\n') || !line.startsWith(FORBIDDEN_PREFIX)) return { present: true, forbidden: null };
+    const parsed = JSON.parse(line.slice(FORBIDDEN_PREFIX.length));
+    return { present: true, forbidden: normalizeForbiddenDiagnostic(parsed) };
+  } catch {
+    return { present: true, forbidden: null };
+  }
+}
+
 async function failureReason(cause, boundary, diagnostic) {
-  if (boundary && await lstat(join(boundary.events, 'forbidden')).catch(() => null)) return 'review_tool_use_forbidden';
-  if (diagnostic.split('\n').includes('agy_snapshot_sandbox_unavailable')) return 'agy_snapshot_sandbox_unavailable';
+  if (boundary?.events) {
+    const { present, forbidden } = await readForbiddenDiagnostic(boundary);
+    if (present) return { reason: 'review_tool_use_forbidden', ...(forbidden ? { forbidden } : {}) };
+  }
+  if (diagnostic.split('\n').includes('agy_snapshot_sandbox_unavailable')) return { reason: 'agy_snapshot_sandbox_unavailable' };
   const reason = cause.reason ?? 'agy_transport_failed';
-  return ['agy_incomplete_turn', 'agy_process_failed'].includes(reason) &&
-    /authentication required|authentication failed/i.test(diagnostic) ? 'agy_auth_unavailable' : reason;
+  if (PROVIDER_REASONS.includes(reason)) {
+    return copyProviderEvidence({ reason }, cause);
+  }
+  if (['agy_incomplete_turn', 'agy_process_failed', 'agy_transport_failed', 'agy_auth_unavailable'].includes(reason)) {
+    const provider = classifyProviderFailure({ stderr: diagnostic });
+    if (provider) return provider;
+    if (/authentication required|authentication failed/i.test(diagnostic)) {
+      return { reason: 'provider_auth_or_billing' };
+    }
+  }
+  return { reason };
 }
 
 async function deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) {
@@ -306,7 +432,7 @@ async function deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, pub
   child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
 }
 
-async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxWallMs, loopMode, onProgress,
+async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxWallMs, loopMode, maxCompactions, onProgress,
   sealBootstrap, beforeEffect, boundary, publishSnapshot, provider, model, effort }) {
   const pin = requestedCritic({ provider, model, effort });
   const timeouts = resolveAgyTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
@@ -316,7 +442,9 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   } catch { throw error('agy_version_unattested'); }
   if (!isSupportedAgyVersion(version.stdout)) throw error('agy_version_unattested');
   await beforeEffect?.();
+  const agent = typeof boundary?.agent === 'string' && boundary.agent.trim() !== '' ? boundary.agent : undefined;
   const args = ['--print', '', '--model', cliModel(pin), '--effort', pin.reasoningLevel,
+    ...(agent ? ['--agent', agent] : []),
     '--mode', 'plan', '--disable-slash-commands', '--settings', settings(cwd, Boolean(boundary)),
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '0s'];
   const command = boundary ? '/usr/bin/python3' : binary;
@@ -336,18 +464,34 @@ async function runAgy({ binary, cwd, env, prompt, timeoutMs, idleTimeoutMs, maxW
   try {
     const observed = await superviseAgy(child, settled, { cwd, kill, snapshotTools: Boolean(boundary),
       provider: pin.provider, model: pin.model, effort: pin.reasoningLevel,
-      idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, onProgress,
+      ...(agent ? { agent } : {}),
+      idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs, loopMode, maxCompactions, onProgress,
       emit: line => { stdout += line; },
       onInit: () => deliverPrompt(child, { boundary, sealBootstrap, beforeEffect, publishSnapshot, prompt }) });
     if (boundary) await guardedReads(boundary, observed.reads);
     return { code: 0, stdout, cwd };
   } catch (cause) {
-    return { code: 1, stdout: '', stderr: await failureReason(cause, boundary, diagnostic), cwd };
+    const failure = await failureReason(cause, boundary, diagnostic);
+    const shape = streamDiagnostics.get(cause);
+    const provider = PROVIDER_REASONS.includes(failure.reason)
+      ? { provider: { reason: failure.reason,
+          ...(failure.status === undefined ? {} : { status: failure.status }),
+          ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+          ...(failure.resetAtMs === undefined ? {} : { resetAtMs: failure.resetAtMs }) } }
+      : {};
+    return { code: 1, stdout: '', stderr: failure.reason, reason: failure.reason, cwd,
+      ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+      ...(failure.resetAtMs === undefined ? {} : { resetAtMs: failure.resetAtMs }),
+      ...(failure.status === undefined ? {} : { providerStatus: failure.status }),
+      ...(failure.forbidden === undefined ? {} : { forbidden: failure.forbidden }),
+      ...provider,
+      ...(shape?.reason === failure.reason ? { diagnostic: shape } : {}) };
   } finally {
     kill();
   }
 }
 
-module.exports = { parseAgyStream, runAgy, superviseAgy, resolveAgyTimeouts,
+module.exports = { parseAgyStream, monitorAgy, runAgy, superviseAgy, createAgyStepBreaker, resolveAgyTimeouts,
+  classifyProviderFailure, normalizeForbiddenDiagnostic,
   DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_WALL_MS, ATTESTED_AGY_VERSIONS, isSupportedAgyVersion,
   APPROVED_AGY_CRITICS, NEON_CRITIC, approvedCritic, requestedCritic };

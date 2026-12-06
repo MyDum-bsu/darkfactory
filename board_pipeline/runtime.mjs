@@ -20,7 +20,7 @@ const L1_IMAGE_LABEL = 'df.l1.profile';
 // глушатся тем же набором -c (командная строка сильнее репо-конфига), а
 // системный/глобальный конфиги отключаются переменными окружения.
 async function git(worktree, ...args) {
-  return (await exec('git', [
+  return (await exec('git', ['--no-replace-objects',
     '-c', 'core.fsmonitor=false',
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'diff.external=',
@@ -65,6 +65,8 @@ function checkCommand(recipe) {
   return recipe;
 }
 
+import { validChecklist, flowsPass } from './visual-checklist.mjs';
+
 const HOST_SYSTEM_DIRS = new Set(['/usr', '/etc/fonts', '/etc/texmf', '/var/lib/texmf', '/opt/google/chrome']);
 export const SANDBOX_ENV = new Set(['PYTHONPATH', 'PYTHONDONTWRITEBYTECODE',
   'RUFF_CACHE_DIR', 'PYTEST_ADDOPTS', 'MO_TRACKER_DATA', 'MO_TRACKER_DB']);
@@ -72,7 +74,7 @@ export const SANDBOX_ENV = new Set(['PYTHONPATH', 'PYTHONDONTWRITEBYTECODE',
 
 export const MO_TRACKER_VIEWPORTS = Object.freeze([
   Object.freeze({ width: 1440, height: 900, label: 'desktop' }),
-  Object.freeze({ width: 1024, height: 768, label: 'compact-laptop' }),
+  Object.freeze({ width: 390, height: 844, label: 'mobile' }),
 ]);
 
 const SATISFACTION_COUNTERS = Object.freeze([
@@ -108,9 +110,6 @@ function requiredViewportsCovered(report) {
     for (const result of report.viewportResults) add(result?.viewport ?? result);
   }
   add(report?.viewport);
-  // Legacy machine artifacts encode only a count. Two or more captures satisfy
-  // the generic contract; exact labels are enforced whenever they are supplied.
-  if (!seen.size && Number.isSafeInteger(report?.viewports)) return report.viewports >= 2;
   return MO_TRACKER_VIEWPORTS.every(required => seen.has(`${required.width}x${required.height}`));
 }
 
@@ -224,6 +223,7 @@ export function buildUiVisualL3Profile({ image, argv, cwd = 'tracker/web', timeo
     pushOnce(visualArgv, '--viewport', `${viewport.width}x${viewport.height}`);
   }
   pushOnce(visualArgv, '--capture-dir', '/artifacts/captures');
+  pushOnce(visualArgv, '--owner-preview', '/artifacts/owner-preview.json');
   pushOnce(visualArgv, '--axe-core-dump', '/artifacts/axe-core.json');
   pushOnce(visualArgv, '--require-states', 'loading,empty,error,ready');
   const visual = checkCommand({ image, argv: visualArgv, cwd, timeoutMs,
@@ -496,7 +496,7 @@ export async function collectVisualArtifacts(dropped, journal, binding, observeC
     const stored = `visual-artifact-${binding.task_id}-${binding.candidate_sha}-${randomUUID()}-${safe}`;
     await writeFile(join(journal, stored), data, { flag: 'wx', mode: 0o600 });
     total += data.length;
-    const artifact = { name: stored, sha256: createHash('sha256').update(data).digest('hex'), bytes: data.length };
+    const artifact = { name: stored, ...(rel === 'owner-preview.json' ? { kind: 'owner-preview' } : {}), sha256: createHash('sha256').update(data).digest('hex'), bytes: data.length };
     artifacts.push(artifact);
     if (rel.startsWith('captures/')) await observeCapture?.({ rel, data, artifact });
   }
@@ -600,6 +600,7 @@ export function offlineVisualRunner(journal, { beforeEffect, execDocker } = {}) 
         '--pids-limit=256', '--memory=2g', '--memory-swap=2g', '--cpus=2',
         '--ulimit', `fsize=${ARTIFACT_MAX_FILE_BYTES}:${ARTIFACT_MAX_FILE_BYTES}`,
         '--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=64m', '-e', 'HOME=/tmp',
+        '-e', `DF_CANDIDATE_SHA=${binding.candidate_sha}`,
         '--tmpfs=/artifacts:rw,nosuid,nodev,noexec,mode=1777,' +
           `size=${ARTIFACT_MAX_TOTAL_BYTES},nr_inodes=${ARTIFACT_MAX_FILES + 2}`,
         '--mount', `type=bind,src=${source},dst=/candidate,readonly`, ...extras, ...holdoutMount,
@@ -644,8 +645,23 @@ export function offlineVisualRunner(journal, { beforeEffect, execDocker } = {}) 
       const artifacts = await collectVisualArtifacts(dropped, journal, binding,
         capture => { captured.push(capture); });
       const captureReceipt = await persistVisualCaptures(journal, binding, captured);
+      let ownerPreview;
+      let ok = exit === 0;
+      const manifest = artifacts.find(item => item.kind === 'owner-preview');
+      if (ok && (manifest || argv.includes('--owner-preview'))) {
+        if (!manifest || manifest.bytes > 8192) throw new Error('visual_checklist_missing');
+        ownerPreview = JSON.parse(await readFile(join(journal, manifest.name), 'utf8'));
+        if (ownerPreview?.sha !== binding.candidate_sha || !validChecklist(ownerPreview.checklist)) throw new Error('visual_checklist_invalid');
+        const pngs = captured.map(({ data }) => validatePngBytes(data));
+        for (const row of ownerPreview.checklist) {
+          if (!pngs.some(p => p.sha256 === row.png && `${p.width}x${p.height}` === row.viewport)) throw new Error('visual_checklist_png_mismatch');
+        }
+        const consoleErrors = ownerPreview.checklist.reduce((sum, row) => sum + row.consoleErrors, 0);
+        ok = flowsPass(ownerPreview.checklist) && evaluateSatisfactionReport({ ...ownerPreview, consoleErrors,
+          viewports: ownerPreview.checklist.map(row => row.viewport) }).verdict === 'PASS';
+      }
       return {
-        sha: binding.candidate_sha, ok: exit === 0, status: exit === 0 ? 'pass' : 'fail',
+        sha: binding.candidate_sha, ok, status: ok ? 'pass' : 'fail', ...(ownerPreview ? { ownerPreview } : {}),
         ...(holdoutProvenance ?? {}),
         ...(captureReceipt ?? {}),
         artifacts,

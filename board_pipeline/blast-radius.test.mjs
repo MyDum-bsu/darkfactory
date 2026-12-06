@@ -3,7 +3,21 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { analyzeBlastRadius, CORE_SENSITIVE_PATHS, extractImports, formatBlastRadiusSummary } from './blast-radius.mjs';
+import { analyzeBlastRadius, CORE_SENSITIVE_PATHS, extractImports, formatBlastRadiusSummary, writerProofPlan, diffTestPlan } from './blast-radius.mjs';
+
+test('writer needs an unambiguous property; opaque/core/schema plans cannot be narrowed by card text', () => {
+  const block = c => '```invariant-spec\n' + JSON.stringify(c) + '\n```';
+  const spec = { property: 'round trip', domain: 'all bytes', oracle: 'original bytes', tests: ['codec.test.mjs'], suite: 'affected' };
+  const report = { changedPaths: ['codec.mjs'], affectedTests: ['codec.test.mjs'] };
+  for (const text of ['', block({}), block({ ...spec, tests: [] }), block({ ...spec, domain: null }), [block(spec), block(spec)].join('\n')]) {
+    assert.throws(() => writerProofPlan(text, report), /writer_invariant_spec_required/);
+  }
+  assert.equal(writerProofPlan(block(spec), report).suite, 'affected');
+  for (const path of ['board_pipeline/run-isolated.mjs', 'db/schema.json', 'src/']) {
+    assert.equal(writerProofPlan(block(spec), { ...report, changedPaths: [path] }).suite, 'full');
+  }
+  assert.equal(diffTestPlan(report, true).suite, 'full');
+});
 
 function fixture(t, entries) {
   const repoRoot = mkdtempSync(join(tmpdir(), 'blast-radius-'));

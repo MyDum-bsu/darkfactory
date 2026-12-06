@@ -55,16 +55,16 @@ test('transient recovery classifies quota reset exactly and clamps the six hour 
     { status: 429 },
   ]) {
     assert.deepEqual(classify(input({ ...over, until })),
-      { recoverable: true, kind: 'quota_exhausted', retryAfterMs: 1005 });
+      { recoverable: true, kind: 'provider_quota_exhausted', retryAfterMs: 301_000,
+        resetAtMs: 2000, wakeAtMs: 302_000 });
   }
 
   const sixHours = 6 * 60 * 60 * 1000;
-  for (const [offset, expected] of [
-    [sixHours - 5, sixHours],
-    [sixHours, sixHours],
-  ]) {
-    assert.deepEqual(classify(input({ reason: 'quota_exhausted', until: new Date(1000 + offset).toISOString() })),
-      { recoverable: true, kind: 'quota_exhausted', retryAfterMs: expected });
+  for (const offset of [sixHours - 5, sixHours]) {
+    const resetAtMs = 1000 + offset;
+    assert.deepEqual(classify(input({ reason: 'quota_exhausted', until: new Date(resetAtMs).toISOString() })),
+      { recoverable: true, kind: 'provider_quota_exhausted', retryAfterMs: offset + 300_000,
+        resetAtMs, wakeAtMs: resetAtMs + 300_000 });
   }
   assert.equal(classify(input({ reason: 'quota_exhausted', until: new Date(1000 + sixHours + 1).toISOString() })).recoverable,
     false, 'a reset beyond six hours is not a transient retry');
@@ -106,7 +106,9 @@ test('transient recovery rejects conflicting quota resets and uses the latest va
   const base = input({ status: 429, retryAfterMs: 1000 });
   assert.equal(classify({ ...base, until: new Date(1000 + 6 * 60 * 60 * 1000 + 1).toISOString() }).recoverable, false);
   assert.deepEqual(classify({ ...base, until: new Date(5000).toISOString() }),
-    { recoverable: true, kind: 'quota_exhausted', retryAfterMs: 4005 });
+    { recoverable: true, kind: 'provider_quota_exhausted', retryAfterMs: 304_000,
+      resetAtMs: 5000, wakeAtMs: 305_000 });
   assert.deepEqual(classify({ ...base, until: new Date(2000).toISOString() }),
-    { recoverable: true, kind: 'quota_exhausted', retryAfterMs: 1005 });
+    { recoverable: true, kind: 'provider_quota_exhausted', retryAfterMs: 301_000,
+      resetAtMs: 2000, wakeAtMs: 302_000 });
 });

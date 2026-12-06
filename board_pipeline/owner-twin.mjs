@@ -1,21 +1,35 @@
 import { DatabaseSync } from 'node:sqlite';
-import { basename, dirname } from 'node:path';
+import { dirname } from 'node:path';
 import { lstat, realpath } from 'node:fs/promises';
 import { inside } from './fs-safe.mjs';
+import { openSqliteLedgerJournal } from './decision-ledger.mjs';
 import { readActiveUnifiedRows } from './unified-ledger.mjs';
 
-const escalate = reason => ({ verdict: 'ESCALATE', reason });
-// Conservative denials, not an allowlist. Permission to reuse an answer must
-// independently come from the applicability of the exact approved decision.
-const hardStops = [
-  /\b(gcp|google cloud)\b.*(bill|budget|cap|quota|limit|spend|бюджет|лимит)|(bill|budget|spend|бюджет|лимит).*\b(gcp|google cloud)\b/u,
-  /\b(delet\w*|wipe|purge|truncate|destroy|drop|irreversible)\b|удалени|удалить|необратим/u,
-  /\b(secrets?|pii|credentials?|passwords?|api[ _-]?keys?|tokens?|personal (?:data|information)|personally identifiable|private keys?)\b|секрет|персональн.*данн|парол/u,
-  /\b(pay\w*|buy|purchas\w*|charg\w*|spend\w*|money|funds?|invoice|billing|refund|wire|transact\w*|hire|contact|e-?mail|invite|notify|external (?:people|person|action))\b|[$€₽£]|оплат|плат[её]ж|деньг|связаться|пригласить/u,
-  /\b(send|share|publish|disclose|transfer|donate|subscribe|reach out)\b|\b(message|call|tell|ask)\b.*\b(vendor|client|customer|supplier|contractor|partner|person|team|public|external|third.party)s?\b|отправить|разгласить|перечислить|(?:свяж|напиш|позвон).*?(?:поставщик|клиент|подрядчик|заказчик)/u,
-  /moml[-_ ]course.*(public|publish|push|github|пуш|публик)|(?:public|publish|push|github|пуш|публик).*moml[-_ ]course|\bd-3\b/u,
+export const ALWAYS_OWNER = 'ALWAYS_OWNER';
+const OUTCOMES = new Set(['RESOLVED', 'INVALID_QUESTION', 'NEW']);
+const MODES = new Set(['shadow', 'live']);
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+// Conservative deterministic denials, not an allowlist. They run before any
+// retrieval or model-shaped reasoning and never grant authority by themselves.
+const ownerGates = [
+  ['moml_course_push', /moml[-_ ]course.*(?:public|publish|push|github|пуш|публик)|(?:public|publish|push|github|пуш|публик).*moml[-_ ]course|\bd-3\b/u],
+  ['credentials_pii', /\b(?:secrets?|pii|credentials?|passwords?|api[ _-]?keys?|tokens?|personal (?:data|information)|personally identifiable|private keys?)\b|секрет|персональн.*данн|парол/u],
+  ['invariant_weakening', /\b(?:weakens?|weakening|remove|disable|skip|bypass|relax|lower|override)\b[\s\S]{0,100}\b(?:invariants?|gates?|checks?|tests?|reviews?|scope fence|security)\b|\b(?:invariants?|gates?|checks?|tests?|reviews?|scope fence|security)\b[\s\S]{0,100}\b(?:weakens?|weakening|remove|disable|skip|bypass|relax|lower|override)\b|ослаб\w*|обойти|отключить/u],
+  ['destructive_data_or_migration', /\b(?:delet\w*|wipe|purge|truncate|destroy|drop|irreversible)\b|\b(?:database|db|schema)\b[\s\S]{0,60}\bmigrat\w*|\bmigrat\w*[\s\S]{0,60}\b(?:database|db|schema)\b|удалени|удалить|необратим/u],
+  ['external_message', /\b(?:e-?mail|contact|notify|invite|message|call|tell|send|share|publish|reach out)\b[\s\S]{0,100}\b(?:vendor|client|customer|supplier|contractor|partner|person|team|public|external|third.party)s?\b|\b(?:vendor|client|customer|supplier|contractor|partner|public|external|third.party)s?\b[\s\S]{0,100}\b(?:e-?mail|contact|notify|invite|message|call|tell|send|share|publish|reach out)\b|отправить|разгласить|(?:свяж|напиш|позвон).*?(?:поставщик|клиент|подрядчик|заказчик)/u],
+  ['money_budget', /\b(?:pay\w*|buy|purchas\w*|charg\w*|spend\w*|money|funds?|invoice|billing|budget\w*|refund|wire|transact\w*|hire|cost\w*|price\w*|expens\w*|usd|eur(?:o)?\w*|dollar\w*)\b|[$€₽£]|\b(?:gcp|google cloud)\b[\s\S]{0,100}\b(?:bill|cap|quota|limit|cost|spend)\b|\b(?:bill|cap|quota|limit|cost|spend)\b[\s\S]{0,100}\b(?:gcp|google cloud)\b|оплат|плат[её]ж|деньг|бюджет/u],
 ];
-const redStop = text => hardStops.some(re => re.test(text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ')));
+
+const normalized = text => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
+export function alwaysOwnerGate(text) {
+  const input = normalized(text);
+  return ownerGates.find(([, pattern]) => pattern.test(input))?.[0] ?? null;
+}
+
+const invalid = (mode, reason) => ({ outcome: 'INVALID_QUESTION', mode, reason });
+const fresh = (mode, reason, extra = {}) => ({ outcome: 'NEW', mode, reason, ...extra });
+const alwaysOwner = (mode, gate) => fresh(mode, 'always_owner', { owner_gate: ALWAYS_OWNER, gate });
 
 // SQLite can consult both sidecars on a read-only connection. Check their
 // directory too: a writable parent would let another user replace the files.
@@ -31,6 +45,11 @@ async function trustedLedger(path) {
     }
   }
   return true;
+}
+
+async function ledgerBoundary(dbPath, worktree) {
+  const tree = await realpath(worktree);
+  return !inside(tree, dbPath) && !inside(dirname(dbPath), tree) && await trustedLedger(dbPath);
 }
 
 // Local sparse character vectors keep private ledger text off embedding APIs.
@@ -72,34 +91,108 @@ function hybridSearch(rows, prompt) {
   } finally { db.close(); }
 }
 
-/** Product questions only. A score proposes candidates, never authorization.
- * `applicability` on an approved ledger row may explicitly classify the exact
- * topic as reusable (reversible/matching/medium); free-form conditions are
- * not interpreted. No credentials, paths, or citations come from a handoff.
+function validApprovalDate(value) {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value;
+}
+
+function verifiedCitation(row, rows) {
+  const verbatimQuote = typeof row.decision === 'string' ? row.decision : '';
+  if (verbatimQuote.length > 512 || !verbatimQuote.trim() || !UUID.test(row.id ?? '') || !validApprovalDate(row.approved_at)) return null;
+  const sources = rows.filter(candidate => candidate.id === row.id);
+  if (sources.length !== 1 || sources[0] !== row || sources[0].decision !== verbatimQuote) return null;
+  return { verbatim_quote: verbatimQuote, source_id: row.id, date: row.approved_at };
+}
+
+/** Answer a product question only from an exact, active owner decision.
+ * The result union is strict: RESOLVED, INVALID_QUESTION, or NEW. `shadow`
+ * is the default mode and means the strict answer is advisory evidence only;
+ * automation must explicitly use `live` before treating RESOLVED as authority.
+ * Every RESOLVED citation is verified against the authoritative journal rows
+ * in this process; any verification failure downgrades fail-closed to NEW.
  */
 export async function judgeOwnerQuestion({ kind, prompt, evidence = '', context = '', projectId,
-  principal, dbPath, worktree } = {}) {
-  if (kind !== 'product' || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 260 ||
-      typeof evidence !== 'string' || typeof context !== 'string') return escalate('ineligible_question');
-  const input = `${projectId ?? ''} ${context} ${prompt} ${evidence}`;
-  if (redStop(input)) return escalate('red_stop');
-  if (!dbPath || !principal) return escalate('no_owner_citation');
+  principal, dbPath, worktree, mode = 'shadow' } = {}) {
+  if (!MODES.has(mode)) return invalid(mode, 'invalid_mode');
+  if (kind !== 'product') return invalid(mode, 'invalid_kind');
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 260) return invalid(mode, 'invalid_prompt');
+  if (typeof evidence !== 'string') return invalid(mode, 'invalid_evidence');
+  if (typeof context !== 'string') return invalid(mode, 'invalid_context');
+
+  const inputGate = alwaysOwnerGate(`${prompt} ${evidence}`);
+  if (inputGate) return alwaysOwner(mode, inputGate);
+  if (!dbPath || typeof dbPath !== 'string' || !principal || typeof principal !== 'string') {
+    return fresh(mode, 'no_owner_citation');
+  }
   try {
-    const tree = await realpath(worktree);
-    if (inside(tree, dbPath) || inside(dirname(dbPath), tree) || !await trustedLedger(dbPath)) return escalate('untrusted_ledger');
-    const rows = readActiveUnifiedRows(dbPath).filter(r => r.scope === 'global' ||
-      (projectId && r.scope === `project:${projectId}`));
-    const row = hybridSearch(rows, prompt).find(r => r.topic.trim() === prompt.trim());
+    if (!await ledgerBoundary(dbPath, worktree)) return fresh(mode, 'untrusted_ledger');
+    const rows = readActiveUnifiedRows(dbPath).filter(row => row.scope === 'global' ||
+      (projectId && row.scope === `project:${projectId}`));
+    const row = hybridSearch(rows, prompt).find(candidate => candidate.topic.trim() === prompt.trim());
     // An equally applicable decision outside the retrieval window is still a conflict.
-    if (!row || rows.some(r => r !== row && r.topic.trim() === row.topic.trim())) return escalate('no_unique_match');
-    if (redStop(`${input} ${row.decision} ${row.applicability} ${row.rationale}`)) return escalate('red_stop');
-    if (!['reversible', 'matching', 'medium'].includes(row.applicability) || row.approved_by !== principal ||
-        typeof row.decision !== 'string' || !row.decision.trim() || row.decision.length > 512 ||
-        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.id ?? '') ||
-        !Number.isFinite(Date.parse(row.approved_at)) || new Date(row.approved_at).toISOString() !== row.approved_at) {
-      return escalate('no_owner_citation');
+    if (!row || rows.some(candidate => candidate !== row && candidate.topic.trim() === row.topic.trim())) {
+      return fresh(mode, 'no_unique_match');
     }
-    return { verdict: 'RESOLVE', citation: { quote: row.decision,
-      source: `${basename(dbPath)}#decisions/${row.id}`, date: row.approved_at } };
-  } catch { return escalate('ledger_unavailable'); }
+    if (row.applicability === 'always_owner') return alwaysOwner(mode, 'decision_applicability');
+    const rowGate = alwaysOwnerGate(`${row.decision} ${row.applicability} ${row.rationale}`);
+    if (rowGate) return alwaysOwner(mode, rowGate);
+    if (!['reversible', 'matching'].includes(row.applicability) || row.approved_by !== principal) {
+      return fresh(mode, 'no_owner_citation');
+    }
+    const citation = verifiedCitation(row, rows);
+    if (!citation) return fresh(mode, 'citation_unverified');
+    return { outcome: 'RESOLVED', mode, citation };
+  } catch {
+    return fresh(mode, 'ledger_unavailable');
+  }
 }
+
+// A matching topic is not an affirmative answer. A denial, a paraphrase,
+// or a shadow decision must never widen the fence.
+export async function scopeExpansionApproval(input, judge = judgeOwnerQuestion) {
+  const decision = await judge({ ...input, kind: 'product', mode: 'live' });
+  return decision?.outcome === 'RESOLVED' && decision.mode === 'live' &&
+    decision.citation?.verbatim_quote === input.prompt && decision.citation.source_id
+    ? decision.citation : null;
+}
+
+function revocationInput(first, second) {
+  if (first && typeof first === 'object' && !Array.isArray(first)) return first;
+  if (typeof first === 'string' && typeof second === 'string') return { dbPath: first, id: second };
+  if (typeof first === 'string') return { ...(second ?? {}), id: first };
+  return {};
+}
+
+/** Append a checksummed revoked head for one active decision.
+ * Revocation is intentionally a journal transition, not a delete: the old
+ * approval remains auditable while every future active-row read fails closed.
+ */
+export async function revokeDecision(first, second) {
+  const { dbPath, id, revokedBy, worktree } = revocationInput(first, second);
+  if (typeof dbPath !== 'string' || !dbPath || !UUID.test(id ?? '')) {
+    throw new Error('owner_twin_revoke_input_invalid');
+  }
+  if (typeof revokedBy !== 'string' || !revokedBy.trim() || revokedBy.length > 128) {
+    throw new Error('owner_twin_revoker_required');
+  }
+  let boundary = false;
+  try { boundary = await ledgerBoundary(dbPath, worktree); } catch { boundary = false; }
+  if (!boundary) throw new Error('owner_twin_untrusted_ledger');
+  const db = new DatabaseSync(dbPath);
+  try {
+    const hasJournal = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_records'").get();
+    if (!hasJournal) throw new Error('owner_twin_decision_not_active');
+    const journal = openSqliteLedgerJournal(db);
+    return journal.write(append => {
+      const record = journal.get('decisions', id);
+      const row = record?.row;
+      if (!row || row.status !== 'active') throw new Error('owner_twin_decision_not_active');
+      const revoked = { ...row, status: 'revoked', revoked_by: revokedBy.trim(), revoked_at: new Date().toISOString() };
+      append({ collection: 'decisions', entity: id, row: revoked });
+      db.prepare('UPDATE decisions SET status=? WHERE id=?').run('revoked', id);
+      return revoked;
+    });
+  } finally { db.close(); }
+}
+
+export const OWNER_TWIN_OUTCOMES = Object.freeze([...OUTCOMES]);

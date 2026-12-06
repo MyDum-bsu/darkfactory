@@ -1,7 +1,48 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { canonicalPolicyDigest } from './config-compiler.mjs';
 import { checkScopeFence, parseAllowedPaths, scopeFencePromptBlock,
-  validateSubmissionNotes } from './scope-fence.mjs';
+  validateScopeExpansionRequest, safeScopeExpansion, validateSubmissionNotes } from './scope-fence.mjs';
+
+test('derived policy matches are receipted but cannot grant sensitive descendants', () => {
+  const denied = ['.env', '.github/workflows/build.yml', 'policy.json', 'scripts/deploy-prod', 'docs/nested/.env.local'];
+  const result = checkScopeFence({ allowedPaths: ['data/'], derivedPaths: ['docs/', ...denied],
+    changedPaths: ['data/seeds', 'docs/report.md', ...denied] });
+  assert.deepEqual(result.derivedMatches, ['docs/report.md']);
+  assert.deepEqual(result.violations, denied);
+  for (const derivedPaths of [null, 'docs/', ['a/../b'], ['a/./b'], ['d*'], [null]]) {
+    assert.throws(() => checkScopeFence({ allowedPaths: ['data/'], changedPaths: [], derivedPaths }));
+  }
+});
+
+test('project and profile derived paths are validated canonical policy digest inputs', () => {
+  const digest = (project, profile) => canonicalPolicyDigest({ policy: { route: { checkProfile: 'gate' },
+    profiles: { gate: profile }, ...project }, brief: '', reviewPrompt: '', reviewGate: '', routes: {} });
+  const plain = digest({}, {});
+  const derived = { derivedPaths: ['docs/report.md'] };
+  assert.notEqual(digest(derived, {}), plain);
+  assert.notEqual(digest({}, derived), plain);
+  assert.throws(() => digest({ derivedPaths: null }, {}));
+  assert.throws(() => digest({}, { derivedPaths: ['../docs/'] }));
+});
+
+test('requests accept bounded exact files only; worker prose never substitutes for a checked citation', () => {
+  const path = 'snapshots/mvp.json';
+  const request = { paths: [path], reason: 'regenerate benchmark', evidence: `L1 expected ${path}` };
+  assert.deepEqual(validateScopeExpansionRequest(request), request);
+  for (const bad of [null, {}, { ...request, approve: true }, ...[[], [path, path], Array(1), ['docs/'],
+    ['docs/report-*.md'], ['docs/../ci.yml'], ['docs/a,b.md'], ['a'.repeat(181)]].map(paths => ({ ...request, paths })),
+    { ...request, reason: ' ' }, { ...request, reason: 'x'.repeat(241) }, { ...request, evidence: '\x1b[31m' }]) {
+    assert.throws(() => validateScopeExpansionRequest(bad), /scope_expansion_request_invalid/);
+  }
+  assert.equal(safeScopeExpansion([path], []), false);
+  assert.equal(safeScopeExpansion([path], [`${path}.bak`]), false);
+  assert.equal(safeScopeExpansion([path], [path]), true);
+  for (const sensitive of ['docs/AGENTS.md', 'tests/package.json', 'docs/ci/check.md', 'docs/credentials.md',
+    'snapshots/policy.json', 'generated/private-key.json', 'src/app.js']) {
+    assert.equal(safeScopeExpansion([path, sensitive], [path, sensitive]), false);
+  }
+});
 
 test('parseAllowedPaths accepts comma-separated exact files and directory prefixes', () => {
   assert.deepEqual(parseAllowedPaths('board_pipeline/intake-prompt.mjs, ops/control-room/'),

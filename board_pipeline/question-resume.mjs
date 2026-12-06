@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { scopeExpansionAction } from './scope-fence.mjs';
 import { questionBlockText } from './question-gate.mjs';
 
 export const QUESTION_PHASES = new Set(['awaiting_answer', 'unblocking', 'resume_pending', 'resume_claiming']);
@@ -36,6 +37,16 @@ export async function advanceQuestion({ record, save, visible, board, gate, feed
     if (question.kind === 'release') {
       await save({ phase: 'release_ready', epoch, token, attemptId, until: live.until, reason: null,
         receipt: { kind: 'release_resume', questionId: question.question_id, checkpoint: question.checkpoint } });
+      return visible();
+    }
+    if (question.kind === 'scope_expansion') {
+      const action = scopeExpansionAction(record.scopeRequest.paths);
+      if (question.options?.[0] !== action || !['approve', action].includes(record.ownerAnswer?.decision)) {
+        return uncertain('scope_approval_missing');
+      }
+      await save({ phase: 'expanding_scope', epoch, token, attemptId, until: live.until, reason: null,
+        scopeGrant: { request: record.scopeRequest, sha: question.checkpoint.sha,
+          approval: { owner: question.respondent, question_id: question.question_id } } });
       return visible();
     }
     const feedbackId = `${attemptId}:answer:${question.question_id}`;

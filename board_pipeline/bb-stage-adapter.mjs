@@ -147,7 +147,7 @@ export async function createBbStageObserver({ project, workspace, parentThread, 
     // The verified tool evidence is supplied by the host, never by the model.
     const { artifact, material } = await readArtifact(request);
     if (typeof material !== 'string' || !material.trim()) throw new Error('stage_material_unconfirmed');
-    const expectedVerdict = artifactVerdict(request.verifier, artifact);
+    const expectedVerdict = artifactVerdict(request.verifier, artifact, request.binding.candidate_sha);
     const artifactDigest = sha256(artifact);
     const key = canonicalDigest({ binding: request.binding, stage: request.stage, verifier: request.verifier });
     const challenge = sha256(Buffer.from(`${key}:${randomUUID()}`));

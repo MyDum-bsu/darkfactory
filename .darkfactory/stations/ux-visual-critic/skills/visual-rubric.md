@@ -12,9 +12,7 @@
 - `satisfactionScore`: below **85** means REWORK even with zero counters.
 
 ## Mandatory viewports
-Evaluate `1440x900` and `1024x768` separately. If one viewport has no PNG,
-coverage is incomplete and PASS is forbidden. Identify the viewport for every
-deduction.
+Evaluate desktop `1440x900` and mobile `390x844` separately. For each, inspect the live user action, expected and observed result, console error count and resulting PNG. The owner preview checklist must name the exact candidate SHA and each PNG digest. A missing row, wrong image dimensions or mismatch on either viewport blocks PASS.
 
 ## Score
 Start at 100 and subtract only observed defects:

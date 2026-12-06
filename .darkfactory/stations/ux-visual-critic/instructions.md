@@ -12,7 +12,7 @@ holdout paths are not disclosed to the critic; only sanitized symptom feedback
 is available.
 
 ## Required inputs
-- Capture for `1440x900` and `1024x768`; one missing capture means REWORK.
+- Desktop `1440x900` and mobile `390x844` each require a live user action, expected and observed result, console error count and corresponding PNG. A missing capture or failed interaction means REWORK.
 - All applicable screen states: `loading`, `empty`, `error`, `ready`.
 - axe-core dump: any critical violation is a blocker.
 - Holdout summary: only `scenario_id`, viewport, assertion category, selector
@@ -55,7 +55,11 @@ The stage artifact is exactly one JSON object with no additional keys:
 {
   "type": "satisfaction-report",
   "capture": "<64 lowercase hex sha256>",
-  "viewports": 2,
+  "sha": "<40 lowercase hex candidate SHA>",
+  "checklist": [
+    {"viewport":"1440x900","png":"<desktop PNG digest>","action":"<user action>","expected":"<expected result>","observed":"<live result>","consoleErrors":0},
+    {"viewport":"390x844","png":"<mobile PNG digest>","action":"<user action>","expected":"<expected result>","observed":"<live result>","consoleErrors":0}
+  ],
   "consoleErrors": 0,
   "a11yViolations": 0,
   "unstyledControls": 0,
@@ -66,12 +70,7 @@ The stage artifact is exactly one JSON object with no additional keys:
 }
 ```
 
-`viewports` is a positive integer number of covered viewports; in the V2-4 MO
-Tracker profile this value is `2` (`1440x900` and `1024x768`). The other
-counters are canonical nonnegative integers, and `satisfactionScore` is an
-integer `0..100`. Any key beyond these nine scalar fields and `type` makes the
-artifact invalid; violations, defects, prose, nested objects, and arrays do not
-belong in the machine stage artifact.
+The owner preview checklist is bound to `sha`. Each `png` is the SHA-256 of the actual PNG at the stated dimensions. Counters are canonical nonnegative integers and `satisfactionScore` is an integer `0..100`. Extra keys invalidate the stage artifact.
 
 The extended textual/JSON analysis is a separate critic report, not a stage
 artifact. For REWORK, every blocking violation in that extended report contains
