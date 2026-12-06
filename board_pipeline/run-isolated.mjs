@@ -53,6 +53,7 @@ import { combinedKillSwitch, createAttemptSignals } from './signals.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { createWorkerRuntime, deterministicRuntimeId, isQuotaReason, normalizeExecutor, recordQuotaCooldown } from './worker-runtime.mjs';
+import { resolveGitIdentity } from './cmd-guard.mjs';
 import { assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
@@ -67,6 +68,11 @@ export { allowedPathsFromAttempt, allowedPathsFromLabels, assertSubprocLiveAllow
 export { adaptiveLocalPlanCore, ancestorOrNull, baseWorkerFromPolicy, candidatePinRef, filterAdaptiveTelemetry,
   HARDENED_GIT_CONFIG, hardenedGitEnv, isApprovedWorker, planAdaptiveChecks, QUEUE_CHECKOUT_QUARANTINE,
   recordPostReviewMemory, resetQueueWorktree, shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
+export { resolveGitIdentity } from './cmd-guard.mjs';
+
+export function resolvePolicyGitAuthor(policy, env = process.env) {
+  return resolveGitIdentity({ gitAuthor: policy?.gitAuthor, env }) ?? undefined;
+}
 
 const exec = promisify(execFile);
 
@@ -572,6 +578,7 @@ async function execute() {
   if (p.route?.taskId !== undefined && (typeof p.route.repoId !== 'string' || !p.route.repoId.trim())) {
     throw Object.assign(new Error('pinned_repo_required'), { code: 'pinned_repo_required' });
   }
+  const gitAuthor = resolvePolicyGitAuthor(p, process.env);
   const workerRuntimeKind = resolveWorkerRuntimeKind({
     cliRuntime: values.runtime, policy: p, env: process.env });
   // P0-1: живая Board-очередь на голом subproc отклоняется до любого
@@ -605,7 +612,7 @@ async function execute() {
   }
   const quotaStatePath = p.workerFallbacks !== undefined && process.env.DF_QUOTA_STATE_PATH !== undefined
     ? await operatorDatabasePath(process.env.DF_QUOTA_STATE_PATH, { worktree: tree, inbox, allowCreate: true }) : null;
-  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions });
+  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions, gitAuthor });
   const st = await lstat(root);
   if (!st.isDirectory() || st.uid !== process.getuid() || st.mode & 0o077) throw new Error('State must be private');
   // Fail-open Pub/Sub событий попытки (V2-3): события фаз/стадий/демона
@@ -903,7 +910,7 @@ async function execute() {
     (integrationBranch !== undefined || route.base === 'HEAD' || p.dynamicBase === true ||
       (values.daemon && route.repoId && p.dynamicBase !== false))
     ? localIntegrationQueue({ git, branch: integrationBranch ?? 'darkfactory/integration',
-      slotBranch: p.profiles[route.checkProfile].branch }) : null;
+      slotBranch: p.profiles[route.checkProfile].branch, gitAuthor }) : null;
   const authorize = async (state, taskId) => {
     await assertPinned();
     // В queue-режиме на фазе 'ready' карточки ещё нет — allowlist-допуск делает claimReady
