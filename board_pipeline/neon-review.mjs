@@ -52,7 +52,12 @@ process.stdout.write(JSON.stringify(files));
 function neonVerdict(response, digest) {
   // Headless stdout is attested by the watchdog; parse the
   // model's verdict independently of the stream protocol.
-  const text = /^\s*```(?:json)?\s+([\s\S]*?)```\s*$/i.exec(response)?.[1] ?? response;
+  let text = /^\s*```(?:json)?\s+([\s\S]*?)```\s*$/i.exec(response)?.[1];
+  if (text === undefined) {
+    const fences = [...String(response).matchAll(/(?:^|\n)```(?:json)?[ \t]*\n([\s\S]*?)\n```/gi)];
+    text = fences.length === 1 && !String(response).slice(fences[0].index + fences[0][0].length).trim()
+      ? fences[0][1] : response;
+  }
   let verdict;
   try { verdict = JSON.parse(text); } catch (cause) {
     throw new ReviewDenied('review_verdict_invalid', { cause });

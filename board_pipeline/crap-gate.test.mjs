@@ -38,3 +38,36 @@ test('CRAP: pre-existing legacy monolith (>30 cx) ratchets at +2 max complexity 
   const bad = await evaluateCrapGate({ files: [grew] }, async () => ({ exit: 0, passed: 1, coverage: {} }));
   assert.equal(bad.ok, false);
 });
+
+test('CRAP: approvedTests prefers Docker-safe recipe.argv over host-only package.json tests while keeping changed tests', async () => {
+  const { approvedTests } = await import(new URL('./mandatory-proof.mjs', import.meta.url));
+  const pkg = JSON.stringify({
+    scripts: {
+      test: 'node --test board_pipeline/run-isolated.test.mjs board_pipeline/pipeline.test.mjs board_pipeline/merge-queue.test.mjs ops/telegram-bridge/*.test.mjs',
+    },
+  });
+  const tracked = [
+    'board_pipeline/run-isolated.test.mjs',
+    'board_pipeline/pipeline.test.mjs',
+    'board_pipeline/merge-queue.test.mjs',
+    'ops/telegram-bridge/hilbert-handoff.test.mjs',
+  ].join('\0');
+  const git = async (...args) => args[0] === 'show' ? pkg : tracked;
+  const recipe = { argv: ['node', '--test', 'board_pipeline/run-isolated.test.mjs'] };
+  const selected = await approvedTests(
+    {},
+    { base_sha: 'a'.repeat(40) },
+    git,
+    {
+      changedPaths: ['board_pipeline/merge-queue.mjs', 'board_pipeline/merge-queue.test.mjs', 'ops/telegram-bridge/hilbert-handoff.test.mjs'],
+      affectedTests: ['board_pipeline/pipeline.test.mjs', 'board_pipeline/run-isolated.test.mjs'],
+    },
+    recipe,
+  );
+  assert.deepEqual(selected, [
+    'board_pipeline/run-isolated.test.mjs',
+    'board_pipeline/merge-queue.test.mjs',
+    'ops/telegram-bridge/hilbert-handoff.test.mjs',
+  ]);
+  assert.equal(selected.includes('board_pipeline/pipeline.test.mjs'), false);
+});

@@ -27,23 +27,34 @@ export async function proofPlanFor(binding) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-async function approvedTests(profile, binding, git, plan) {
+export async function approvedTests(profile, binding, git, plan, recipe) {
   let tests = profile.proofTests;
+  let packageTests = [];
   if (tests === undefined) {
-    const list = JSON.parse(await git('show', `${binding.base_sha}:package.json`)).scripts?.test;
-    if (typeof list !== 'string' || !list.startsWith('node --test ')) fail('proof_test_list_required');
-    const tracked = (await git('ls-tree', '-rz', '--name-only', binding.base_sha)).split('\0').filter(Boolean);
-    tests = list.slice('node --test '.length).split(/\s+/).flatMap(p => {
-      if (!p.includes('*')) return [p];
-      if (!/^[\w./-]*\/\*\.test\.[cm]?js$/.test(p)) fail('proof_test_glob_invalid');
-      const [prefix, suffix] = p.split('*');
-      return tracked.filter(t => t.startsWith(prefix) && t.endsWith(suffix) && !t.slice(prefix.length).includes('/'));
-    });
+    const recipeTests = Array.isArray(recipe?.argv) && recipe.argv[0] === 'node' && recipe.argv[1] === '--test'
+      ? recipe.argv.slice(2).filter(arg => typeof arg === 'string' && !arg.startsWith('-') && !arg.includes('*'))
+      : [];
+    let list = null;
+    try { list = JSON.parse(await git('show', `${binding.base_sha}:package.json`)).scripts?.test; } catch { /* fallback */ }
+    if (typeof list === 'string' && list.startsWith('node --test ')) {
+      const tracked = (await git('ls-tree', '-rz', '--name-only', binding.base_sha)).split('\0').filter(Boolean);
+      packageTests = list.slice('node --test '.length).split(/\s+/).flatMap(p => {
+        if (!p.includes('*')) return [p];
+        if (!/^[\w./-]*\/\*\.test\.[cm]?js$/.test(p)) fail('proof_test_glob_invalid');
+        const [prefix, suffix] = p.split('*');
+        return tracked.filter(t => t.startsWith(prefix) && t.endsWith(suffix) && !t.slice(prefix.length).includes('/'));
+      });
+    }
+    if (recipeTests.length > 0) tests = recipeTests;
+    else if (packageTests.length > 0) tests = packageTests;
+    else fail('proof_test_list_required');
   }
-  nodeTestArgv(tests);
-  const changedTests = plan.changedPaths.filter(p => tests.includes(p));
+  const changedPool = new Set([...tests, ...packageTests]);
+  const changedTests = plan.changedPaths.filter(p => changedPool.has(p));
   const scoped = [...new Set([...tests.filter(t => plan.affectedTests.includes(t)), ...changedTests])];
-  return scoped.length ? scoped : tests;
+  const selected = scoped.length ? scoped : tests;
+  nodeTestArgv(selected);
+  return selected;
 }
 
 // Serialized trusted program, run in a read-only, no-network container. Copy
@@ -105,7 +116,7 @@ export async function mandatoryProof(binding, profile, io) {
   if (plan.changedPaths.some(jsSource)) {
     const recipe = profile.checks?.find(r => (r.l1Profile ?? profile.l1Profile ?? 'node') === 'node') ?? profile.checks?.[0];
     const job = { ...binding, image: recipe?.image, mounts: recipe?.mounts, timeoutMs: recipe?.timeoutMs,
-      l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan) };
+      l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan, recipe) };
     proof.required.push('crap');
     proof.crap = await runGateJob(job, evaluateCrapGate, io);
     if (plan.high) {
