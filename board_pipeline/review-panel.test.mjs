@@ -8,7 +8,7 @@ import { deduplicateFindings, isolatedReviewPanelRunner, planReviewPanel } from 
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { DEFAULT_ARBITER, PRIMARY_WORKER } from './worker-selector.mjs';
-import { executorFamily, isolatedPiReviewRunner, l2CriticRunners } from './review-runner.mjs';
+import { executorFamily, isolatedPiReviewRunner, l2CriticRunners, ReviewDenied } from './review-runner.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 
 const roles = { executor: 'acp-devin/swe-2-high', arbiter: SOL_ARBITER };
@@ -393,4 +393,39 @@ test('panel binds attested snapshot SHAs onto valid P1 findings that omit red_sh
     makeArbiter: () => assert.fail(),
   });
   await assert.rejects(badRun(binding, { ...panel, review: roles.critic }), /review_finding_sha_evidence_missing/);
+});
+
+test('panel retries only the failed seat on provider_transient without re-running sibling seats, and fails closed after retry budget', async () => {
+  let primaryCalls = 0;
+  let secondaryCalls = 0;
+  const runRecover = isolatedReviewPanelRunner({
+    seatRetryBackoffMs: [5, 5],
+    makePi: () => async (_, { review }) => { primaryCalls++; return vote(review, 'PASS', []); },
+    makeAgy: () => async (_, { review }) => {
+      secondaryCalls++;
+      if (secondaryCalls === 1) throw new ReviewDenied('provider_transient');
+      return vote(review, 'PASS', []);
+    },
+    makeDevin: () => async (_, { review }) => {
+      secondaryCalls++;
+      if (secondaryCalls === 1) throw new ReviewDenied('provider_transient');
+      return vote(review, 'PASS', []);
+    },
+    makeArbiter: () => assert.fail(),
+  });
+  const ok = await runRecover(binding, { ...panel, review: roles.critic });
+  assert.equal(ok.status, 'PASS');
+  assert.equal(primaryCalls, 1);
+  assert.equal(secondaryCalls, 2);
+
+  let exhaustCalls = 0;
+  const runExhaust = isolatedReviewPanelRunner({
+    seatRetryBackoffMs: [5, 5],
+    makePi: () => async (_, { review }) => vote(review, 'PASS', []),
+    makeAgy: () => async () => { exhaustCalls++; throw new ReviewDenied('provider_transient'); },
+    makeDevin: () => async () => { exhaustCalls++; throw new ReviewDenied('provider_transient'); },
+    makeArbiter: () => assert.fail(),
+  });
+  await assert.rejects(runExhaust(binding, { ...panel, review: roles.critic }), /review_panel_incomplete:provider_transient/);
+  assert.equal(exhaustCalls, 3);
 });

@@ -144,7 +144,25 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
         await options.beforeEffect?.();
         signal.throwIfAborted();
       };
-      const receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(binding, { ...profile, review: seat }));
+      const backoffs = Array.isArray(options.seatRetryBackoffMs) ? options.seatRetryBackoffMs : [5_000, 15_000];
+      let receipt;
+      for (let retry = 0; ; retry++) {
+        try {
+          receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(binding, { ...profile, review: seat }));
+          break;
+        } catch (err) {
+          if (err?.reason !== 'provider_transient' || retry >= backoffs.length || signal.aborted) throw err;
+          const waitMs = Number(backoffs[retry]) || 0;
+          if (waitMs > 0) {
+            await new Promise((resolve, reject) => {
+              const onAbort = () => { clearTimeout(t); reject(signal.reason); };
+              const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
+              signal.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+          await beforeEffect();
+        }
+      }
       checkReceipt(receipt, binding, seat);
       const rawGated = await applySeverityGating(receipt);
       const boundFindings = rawGated.findings.map(f => {
