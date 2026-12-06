@@ -44,7 +44,7 @@ const { classifyProviderFailure, copyProviderEvidence, PROVIDER_REASONS } = prov
 
 const SHA = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
-const PROMPT_LIMIT = 24 * 1024;
+const PROMPT_LIMIT = 64 * 1024;
 const INLINE_CATALOG = 8 * 1024;
 const PATCH_LIMIT = 16 * 1024 * 1024;
 const MAX_EXPORT_BYTES = 8 * 1024 * 1024;
