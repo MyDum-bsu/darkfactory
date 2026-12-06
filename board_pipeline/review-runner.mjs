@@ -1377,9 +1377,10 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
         const info = await lstat(src).catch(() => null);
         if (info) mounts.push({ src, dst: `/pi-ro/${component}` });
       }
-      // Legacy OpenAI critics are subscription seats: only the ChatGPT host,
-      // never the pay-as-you-go API endpoint.
-      const allow = isLegacyPiReview(critic) ? ['chatgpt.com:443'] : PROVIDER_EGRESS.get(critic.provider);
+      // Legacy OpenAI critics already reject pay-as-you-go api_key credentials
+      // above (review_subscription_required); allow the provider's full egress
+      // endpoints so pi OAuth seats (e.g. openai/gpt-6.2-sol) can reach api.openai.com:443.
+      const allow = PROVIDER_EGRESS.get(critic.provider);
       const env = { NODE_OPTIONS: '--require /tmp/pi-guard.cjs', PI_OFFLINE: '1',
         PI_ALLOW_CONNECT: allow.join(',') };
 

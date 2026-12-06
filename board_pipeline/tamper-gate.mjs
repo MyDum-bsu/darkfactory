@@ -201,6 +201,13 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
   let newLine = 0;
   let oldBlockComment = false;
   let newBlockComment = false;
+  let pendingBlockOpenLine = null;
+  const flushUnclosedBlockComment = () => {
+    if (inHunk && testHunk && newBlockComment && pendingBlockOpenLine !== null) {
+      push('assertion_weakened', pendingBlockOpenLine, 'unclosed block comment added in test');
+    }
+    pendingBlockOpenLine = null;
+  };
 
   const push = (kind, line, detail, target = file) => violations.push({ kind, file: target, line, detail });
   const scanSecrets = (text) => {
@@ -230,6 +237,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
 
   for (const raw of String(diff).split('\n')) {
     if (raw.startsWith('diff --git ')) {
+      flushUnclosedBlockComment();
       oldName = null;
       file = null;
       inHunk = false;
@@ -256,6 +264,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
     }
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
     if (hunk && file !== null) {
+      flushUnclosedBlockComment();
       inHunk = true;
       testHunk = isTest(file) || isTest(oldName?.replace(/^a\//, ''));
       oldLine = Number(hunk[1]);
@@ -301,9 +310,17 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       oldLine++;
     } else if (raw.startsWith('+')) {
       const rawText = raw.slice(1);
+      const wasInBlockComment = newBlockComment;
       const scanned = stripBlockCommented(rawText, newBlockComment);
       newBlockComment = scanned.state;
       const text = scanned.text;
+      if (testHunk) {
+        if (!wasInBlockComment && newBlockComment) {
+          pendingBlockOpenLine = newLine;
+        } else if (!newBlockComment) {
+          pendingBlockOpenLine = null;
+        }
+      }
       if (!(allowTestDeletion && isDeletedFile) && isTestDef(text)) {
         testDefTally(file).added.push({ line: newLine, text });
       }
@@ -314,11 +331,8 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
         push('test_skipped', newLine, 'added test skip/only marker');
       }
       if (testHunk) {
-        const blockOpen = rawText.indexOf('/*');
-        if (blockOpen >= 0 && rawText.indexOf('*/', blockOpen + 2) < 0) {
-          push('assertion_weakened', newLine, 'unclosed block comment added in test');
-        }
-        if (COMMENT_MARK.test(rawText) && (TEST_DEF.test(rawText) || ASSERT_MARK.test(rawText))) {
+        if ((COMMENT_MARK.test(rawText) || wasInBlockComment || newBlockComment) &&
+            (TEST_DEF.test(rawText) || ASSERT_MARK.test(rawText))) {
           push('assertion_weakened', newLine, 'test or assertion commented out');
         }
         if (/\breturn\s*(?:;|$)/.test(text) ||
@@ -366,6 +380,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       newLine++;
     }
   }
+  flushUnclosedBlockComment();
 
   for (const [name, tally] of testDefs) {
     if (tally.removed.length > tally.added.length) {

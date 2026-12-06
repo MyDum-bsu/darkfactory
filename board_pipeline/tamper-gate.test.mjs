@@ -813,3 +813,34 @@ test('v2: allowTestDeletion строго ограничен удалёнными
   }, { allowTestDeletion: true });
   assert.equal(deleted.ok, true, JSON.stringify(deleted.violations));
 });
+
+test('tamper-gate allows closed multi-line JSDoc in test files while still rejecting unclosed or test-wrapping block comments', async () => {
+  const jsdocOk = await gate({
+    base: { 'README.md': 'ok\n' },
+    candidate: {
+      'tests/fire.test.mjs': [
+        '/**',
+        ' * Build a small DAG fixture for FIRe credit tests.',
+        ' */',
+        'function makeFixture() { return { a: 1 }; }',
+        'test("ok", () => { assert.equal(makeFixture().a, 1); });',
+        '',
+      ].join('\n'),
+    },
+  });
+  assert.equal(jsdocOk.ok, true, JSON.stringify(jsdocOk.violations));
+
+  const wrappedTest = await gate({
+    base: { 'README.md': 'ok\n' },
+    candidate: {
+      'tests/fire.test.mjs': [
+        '/*',
+        'test("disabled", () => { assert.equal(1, 2); });',
+        '*/',
+        '',
+      ].join('\n'),
+    },
+  });
+  assert.equal(wrappedTest.ok, false);
+  assert.ok(wrappedTest.violations.some((v) => v.kind === 'assertion_weakened'));
+});

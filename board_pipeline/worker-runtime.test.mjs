@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createHash as hash } from 'node:crypto';
 import test from 'node:test';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { buildExecutorCommand, buildFollowUpMessage, buildResumeCommand, createWorkerRuntime,
-  deterministicRuntimeId, isWorkerThreadId, scrubbedWorkerChildEnv, workerProgress } from './worker-runtime.mjs';
+  deterministicRuntimeId, ensureAgyTrustedWorkspace, isWorkerThreadId, scrubbedWorkerChildEnv,
+  workerProgress } from './worker-runtime.mjs';
 
 const SPAWN = {
   taskId: '3840', attemptId: 'attempt-1', worktree: '/tmp/worktree', promptFile: '/tmp/prompt.md',
@@ -862,4 +866,37 @@ test('worktree progress helper digests only bounded tail evidence and valid mono
   assert.deepEqual(workerProgress({ tail: '', turn: -1 }), {});
   assert.deepEqual(workerProgress({ tail: 'abc', turn: 1.5 }), {
     tail: hash('sha256').update('abc').digest('hex') });
+});
+
+test('ensureAgyTrustedWorkspace atomically adds resolved worktree and fails open on errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-trust-'));
+  const settingsPath = join(dir, 'settings.json');
+  try {
+    // Missing settings file returns false without throwing or creating a file.
+    assert.equal(await ensureAgyTrustedWorkspace('/tmp/slot-a', { settingsPath }), false);
+
+    // Existing settings keys are preserved and resolved path is appended once.
+    await writeFile(settingsPath, JSON.stringify({
+      model: 'Gemini 4 Neon (XHigh)',
+      toolPermission: 'always-proceed',
+      trustedWorkspaces: ['/existing/ws'],
+    }, null, 2));
+    assert.equal(await ensureAgyTrustedWorkspace('/tmp/slot-a/../slot-b', { settingsPath }), true);
+    const afterFirst = JSON.parse(await readFile(settingsPath, 'utf8'));
+    assert.equal(afterFirst.model, 'Gemini 4 Neon (XHigh)');
+    assert.equal(afterFirst.toolPermission, 'always-proceed');
+    assert.deepEqual(afterFirst.trustedWorkspaces, ['/existing/ws', resolve('/tmp/slot-b')]);
+
+    // Idempotent second call does not duplicate entries.
+    assert.equal(await ensureAgyTrustedWorkspace('/tmp/slot-b', { settingsPath }), true);
+    const afterSecond = JSON.parse(await readFile(settingsPath, 'utf8'));
+    assert.deepEqual(afterSecond.trustedWorkspaces, ['/existing/ws', resolve('/tmp/slot-b')]);
+
+    // Read-only directory fails open without throwing.
+    await chmod(dir, 0o500);
+    assert.equal(await ensureAgyTrustedWorkspace('/tmp/slot-c', { settingsPath }), false);
+  } finally {
+    await chmod(dir, 0o700).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
 });

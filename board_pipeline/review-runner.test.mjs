@@ -1113,6 +1113,8 @@ test('runner: в контейнер уходит кред без refresh и бе
     assert.match(preamble, /chmod 600 \/tmp\/\.pi\/agent\/auth\.json/);
     assert.match(preamble, /exec \/pi-ro\/bin\/pi "\$@" <\/dev\/null/);
     assert.match(preamble, /exec node \/model-proxy\/client\.cjs \/bin\/sh -c/);
+    assert.equal(seen.env.PI_ALLOW_CONNECT, 'api.openai.com:443,chatgpt.com:443');
+    assert.deepEqual(seen.allow, ['api.openai.com:443', 'chatgpt.com:443']);
     assert.ok(!String(seen.env.PI_ALLOW_CONNECT).includes('auth.openai.com'),
       `в allow попал auth.openai.com: ${seen.env.PI_ALLOW_CONNECT}`);
   } finally {
@@ -1939,4 +1941,35 @@ test('Pi watchdog runner duration config is validated before any effect', () => 
   }
   assert.throws(() => isolatedPiReviewRunner({ journal: '/tmp/journal', piRoot: '/tmp/pi', timeoutMs: 2 ** 31 }),
     error => error.reason === 'review_runner_misconfigured');
+});
+
+test('runner: legacy OpenAI critic still rejects pay-as-you-go api_key credentials', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'runner-repo-'));
+  const journal = await mkdtemp(join(tmpdir(), 'runner-journal-'));
+  const piRoot = await mkdtemp(join(tmpdir(), 'runner-pi-'));
+  try {
+    const git = async (...args) =>
+      (await exec('git', ['-C', repo, ...args], { timeout: 15_000 })).stdout.trim();
+    await git('init', '-q', '-b', 'pilot');
+    await git('config', 'user.email', 't@l');
+    await git('config', 'user.name', 't');
+    await writeFile(join(repo, 'a.txt'), 'x\n');
+    await git('add', 'a.txt');
+    await git('commit', '-qm', 'cand');
+    const sha = await git('rev-parse', 'HEAD');
+    await writeFile(join(piRoot, 'auth.json'), JSON.stringify({
+      openai: { type: 'api_key', key: 'sk-test-forbidden' },
+    }));
+    const runner = isolatedPiReviewRunner({ journal, piRoot,
+      sandbox: async () => { throw new Error('sandbox must not run for api_key'); } });
+    await assert.rejects(
+      runner({ task_id: '1', candidate_sha: sha, worktree: repo, executor: 'acp-devin/swe-2-high' },
+        { review: CRITIC }),
+      error => error instanceof ReviewDenied && error.reason === 'review_subscription_required',
+    );
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(journal, { recursive: true, force: true });
+    await rm(piRoot, { recursive: true, force: true });
+  }
 });

@@ -1,7 +1,8 @@
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile as readFileDefault } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { readFile as readFileDefault, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { workerSpace } from './herdr-spaces.mjs';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -234,6 +235,36 @@ const CONTROLLER_SENSITIVE_ENV = new Set([
   'DF_CONTROL_ROOM_WRITE_TOKEN',
 ]);
 
+// Best-effort atomic helper: ensures `worktreePath` is trusted in Agy CLI
+// settings so headless workers never block on interactive workspace trust prompts.
+export async function ensureAgyTrustedWorkspace(worktreePath, { settingsPath, homeDir } = {}) {
+  if (typeof worktreePath !== 'string' || !worktreePath || worktreePath.includes('\0')) return false;
+  const resolved = resolve(worktreePath);
+  const filePath = settingsPath ?? join(homeDir || homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+  try {
+    const [raw, info] = await Promise.all([readFileDefault(filePath, 'utf8'), stat(filePath)]);
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const existing = Array.isArray(parsed.trustedWorkspaces) ? parsed.trustedWorkspaces : [];
+    if (existing.includes(resolved)) return true;
+    const updated = { ...parsed, trustedWorkspaces: [...existing, resolved] };
+    const tmpPath = join(dirname(filePath), `.settings.json.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: info.mode & 0o777,
+      });
+      await rename(tmpPath, filePath);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => {});
+      throw error;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function scrubbedWorkerChildEnv(env) {
   const clean = {};
   for (const [key, value] of Object.entries(env ?? {})) {
@@ -432,6 +463,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       '--name', runtimeId];
     for (const [key, value] of labels) argv.push('--label', `${key}=${value}`);
     argv.push('--', built.command, ...built.argv);
+    if (built.command === 'agy' && exec === execFileAsync) {
+      await ensureAgyTrustedWorkspace(input.worktree, { homeDir: env?.HOME });
+    }
     const launched = await hc(argv, { timeout: 30_000 });
     const terminalId = launched?.address;
     if (typeof terminalId !== 'string' || !terminalId) fail('hc_spawn_unattested');
@@ -543,6 +577,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   async function spawnSubproc(input, prompt) {
     const built = buildExecutorCommand(input.executor, { prompt, promptFile: input.promptFile,
       permissionMode: input.permissionMode, interactive: false });
+    if (built.command === 'agy' && spawnProcess === nodeSpawn) {
+      await ensureAgyTrustedWorkspace(input.worktree, { homeDir: env?.HOME });
+    }
     const runtimeId = input.runtimeId ?? deterministicRuntimeId('subproc', input.taskId, input.attemptId);
     return startSubprocSession(input, built, runtimeId);
   }
@@ -606,6 +643,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       // Cleanup involves several hc round trips. Don't reuse an ID that lost
       // its folder/name binding while waiting for the old terminal to retire.
       return runHc(await bindSpace(bound), built, { resumed: true });
+    }
+    if (built.command === 'agy' && spawnProcess === nodeSpawn) {
+      await ensureAgyTrustedWorkspace(input.worktree, { homeDir: env?.HOME });
     }
     const runtimeId = input.runtimeId ?? freshRuntimeId('subproc');
     return startSubprocSession(input, built, runtimeId, { replaceTerminal: true });
