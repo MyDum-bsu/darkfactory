@@ -1004,3 +1004,30 @@ exit 0
   });
   assert.equal(res.code, 0);
 });
+
+test('runDevin resets idle timer on proxy network activity even when stdout, stderr, and export remain silent', async t => {
+  const mod = await loadDevinReview();
+  const dir = await mkdtemp(join(tmpdir(), 'devin-proxy-idle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'silent-devin');
+  const launcher = join(dir, 'launch.py');
+  await writeFile(launcher, 'import os, json, sys\ncfg = json.loads(sys.argv[1])\nos.execv(cfg["binary"], [cfg["binary"], *sys.argv[2:]])\n');
+  await writeFile(bin, '#!/bin/sh\nsleep 0.25\nexit 0\n', { mode: 0o755 });
+  let pulse = null;
+  const beat = setInterval(() => pulse?.(), 40);
+  try {
+    const res = await mod.runDevin({
+      binary: bin,
+      cwd: dir,
+      env: process.env,
+      argv: ['--verbosity', '0', '-p'],
+      boundary: { launcher },
+      idleTimeoutMs: 110,
+      maxWallMs: 5000,
+      registerActivity: fn => { pulse = fn; },
+    });
+    assert.equal(res.code, 0);
+  } finally {
+    clearInterval(beat);
+  }
+});

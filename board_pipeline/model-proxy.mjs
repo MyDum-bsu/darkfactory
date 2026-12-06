@@ -62,7 +62,7 @@ function denyAndDestroy(socket, code, reason) {
   }
 }
 
-export function connectUpstream(proxy, authority, client, pending, upstreamHead, track, dial = netConnect, ioTimeoutMs) {
+export function connectUpstream(proxy, authority, client, pending, upstreamHead, track, dial = netConnect, ioTimeoutMs, pulse = null) {
   const timeoutMs = normalizeIoTimeoutMs(ioTimeoutMs);
   // Never forward client-controlled headers, including Proxy-Authorization.
   if (proxy.direct) {
@@ -86,6 +86,8 @@ export function connectUpstream(proxy, authority, client, pending, upstreamHead,
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (upstreamHead.length) tunnel.write(upstreamHead);
       client.pipe(tunnel).pipe(client);
+    if (pulse) { pulse(); client.on('data', pulse); tunnel.on('data', pulse); }
+      if (pulse) { pulse(); client.on('data', pulse); tunnel.on('data', pulse); }
     });
     return () => {
       client.destroy();
@@ -135,7 +137,8 @@ async function connectPhase(allowed, startup, authority, beforeConnect) {
 }
 
 export async function withModelProxy({ allow, bootstrap = [], env = process.env, hostClient = false, beforeConnect,
-  ioTimeoutMs, connectUpstreamImpl = connectUpstream }, run) {
+  onActivity, ioTimeoutMs, connectUpstreamImpl = connectUpstream }, run) {
+  const pulse = typeof onActivity === 'function' ? () => { try { onActivity(); } catch { /* ignore */ } } : null;
   const timeoutMs = normalizeIoTimeoutMs(ioTimeoutMs);
   const allowed = permit(allow);
   const startup = bootstrap.length ? permit(bootstrap) : new Set();
@@ -175,7 +178,8 @@ export async function withModelProxy({ allow, bootstrap = [], env = process.env,
       }
       const phase = await connectPhase(allowed, startup, request.url, beforeConnect);
       if (phase === null || client.destroyed) { deny(client, 403, 'Model Destination Denied'); return; }
-      const close = connectUpstreamImpl(proxy, request.url, client, pending, head, track, netConnect, timeoutMs);
+      pulse?.();
+      const close = connectUpstreamImpl(proxy, request.url, client, pending, head, track, netConnect, timeoutMs, pulse);
       if (phase === 'startup') {
         startups.add(close);
         client.once('close', () => startups.delete(close));

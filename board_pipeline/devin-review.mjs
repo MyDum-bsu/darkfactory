@@ -473,7 +473,7 @@ function classifyDevinFailure({ code, stderr, stdout, timeoutReason }) {
   return { reason: `devin_transport_failed:${code ?? 'signal'}` };
 }
 
-export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, idleTimeoutMs, maxWallMs, beforeEffect }) {
+export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, idleTimeoutMs, maxWallMs, beforeEffect, registerActivity }) {
   const timeouts = resolveDevinTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   await beforeEffect?.();
   const child = spawn('/usr/bin/python3',
@@ -495,6 +495,7 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
   };
   const wallTimer = setTimeout(() => fireTimeout('devin_timeout'), timeouts.maxWallMs);
   resetIdle();
+  registerActivity?.(resetIdle);
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8');
@@ -527,6 +528,7 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
     }
     return { code: 0, stdout, stderr, cwd };
   } finally {
+    registerActivity?.(null);
     if (exportWatcher) clearInterval(exportWatcher);
     clearTimeout(idleTimer);
     clearTimeout(wallTimer);
@@ -625,8 +627,10 @@ export async function hostDevinTransport({ prompt, snapshot, model, timeoutMs, i
     const argv = buildDevinArgv({ configPath: staged.configPath, model: pin.model,
       exportPath: staged.exportPath, promptPath: staged.promptPath });
     const proxyEnv = env.DF_DEVIN_HTTPS_PROXY ? { HTTPS_PROXY: env.DF_DEVIN_HTTPS_PROXY } : env;
+    let notifyActivity = null;
     const result = await withModelProxy(
-      { allow: DEVIN_EGRESS, env: proxyEnv, hostClient: true, beforeConnect: beforeEffect },
+      { allow: DEVIN_EGRESS, env: proxyEnv, hostClient: true, beforeConnect: beforeEffect,
+        onActivity: () => notifyActivity?.() },
       async proxy => {
         const proxyPort = Number(new URL(proxy).port);
         if (!Number.isSafeInteger(proxyPort) || proxyPort <= 0 || proxyPort > 65535 || proxyPort === 44100) {
@@ -637,6 +641,7 @@ export async function hostDevinTransport({ prompt, snapshot, model, timeoutMs, i
           configPath: staged.configPath, promptPath: staged.promptPath, exportPath: staged.exportPath,
           timeoutMs, idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs,
           beforeEffect, signal,
+          registerActivity: fn => { notifyActivity = fn; },
           boundary: { ...staged.boundary, proxyPort },
           env: buildMinimalEnv(staged, proxy),
         });
