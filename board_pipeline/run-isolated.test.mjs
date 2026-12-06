@@ -2160,3 +2160,61 @@ test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and
   await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: join(ops, 'missing.json') }, { tree, inbox }),
     /path_missing/);
 });
+
+test('resolvePolicyGitAuthor resolves policy and env identity and fails closed on malformed config', async () => {
+  const mod = await import('./run-isolated.mjs');
+  assert.equal(typeof mod.resolveGitIdentity, 'function');
+  assert.equal(typeof mod.resolvePolicyGitAuthor, 'function');
+
+  assert.equal(mod.resolvePolicyGitAuthor({}, {}), undefined);
+  assert.equal(mod.resolvePolicyGitAuthor(null, {}), undefined);
+  assert.deepEqual(
+    mod.resolvePolicyGitAuthor({ gitAuthor: { name: 'Policy Op', email: 'op@example.org' } }, {
+      DF_GIT_AUTHOR_NAME: 'Env Op',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+    }),
+    {
+      name: 'Policy Op',
+      email: 'op@example.org',
+      committerName: 'Policy Op',
+      committerEmail: 'op@example.org',
+    },
+  );
+  assert.deepEqual(
+    mod.resolvePolicyGitAuthor({}, {
+      DF_GIT_AUTHOR_NAME: 'Env Op',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+      DF_GIT_COMMITTER_NAME: 'Env Bot',
+      DF_GIT_COMMITTER_EMAIL: 'bot@example.org',
+    }),
+    {
+      name: 'Env Op',
+      email: 'env@example.org',
+      committerName: 'Env Bot',
+      committerEmail: 'bot@example.org',
+    },
+  );
+  for (const bad of [null, { name: '', email: 'a@b' }, { name: 'Bad\nOp', email: 'a@b' }]) {
+    assert.throws(
+      () => mod.resolvePolicyGitAuthor({ gitAuthor: bad }, {}),
+      error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+    );
+  }
+});
+
+test('run-isolated rejects malformed policy.gitAuthor at load and wires gitAuthor into runtime and integration queue', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'git-author-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'policy.json');
+  for (const gitAuthor of [null, { name: '', email: 'op@example.org' }, { name: 'Bad\nName', email: 'op@example.org' }]) {
+    await writeFile(file, JSON.stringify({ gitAuthor, route: {} }));
+    await assert.rejects(
+      exec(process.execPath, [join(import.meta.dirname, 'run-isolated.mjs'), '--execute', '--policy', file, '--state', root]),
+      error => /git_author_invalid/.test(error.stderr),
+    );
+  }
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /const gitAuthor = resolvePolicyGitAuthor\(p, process\.env\)/);
+  assert.match(source, /createWorkerRuntime\(\{ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p\.maxCompactions, gitAuthor \}\)/);
+  assert.match(source, /localIntegrationQueue\(\{ git, branch: integrationBranch \?\? 'darkfactory\/integration',\s*\n?\s*slotBranch: p\.profiles\[route\.checkProfile\]\.branch, gitAuthor \}\)/);
+});

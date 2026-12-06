@@ -729,3 +729,129 @@ test('numeric taskId binds into the HMAC exactly like its string form', async ()
   const result = await processMergeCandidate(candidate, portsMock(), options);
   assert.equal(result.status, 'merged');
 });
+
+async function isolatedRebaseFixture(t, { repoName, repoEmail, gitAuthor } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'df-rebase-author-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: 'pipe', env }).trim();
+  git('init', '-qb', 'slot');
+  if (repoName !== undefined) git('config', 'user.name', repoName);
+  if (repoEmail !== undefined) git('config', 'user.email', repoEmail);
+  git('-c', 'user.name=Init', '-c', 'user.email=init@example.org', 'commit', '-qm', 'base', '--allow-empty');
+  const integration = localIntegrationQueue({ git, branch: 'df/integration', slotBranch: 'slot', gitAuthor });
+  const base = await integration.prepare();
+  await writeFile(join(root, 'first'), 'first');
+  git('add', 'first');
+  git('-c', 'user.name=First Author', '-c', 'user.email=first@example.org', 'commit', '-qm', 'first');
+  const first = git('rev-parse', 'HEAD');
+  await integration.mergeVerified({ taskId: '1', base, sha: first, runL1: assert.fail });
+  git('switch', '-qc', 'second-slot', base);
+  await writeFile(join(root, 'second'), 'second');
+  git('add', 'second');
+  git('-c', 'user.name=Original Author', '-c', 'user.email=orig@example.org', 'commit', '-qm', 'second');
+  const sha = git('rev-parse', 'HEAD');
+  return { root, git, integration, base, sha };
+}
+
+test('localIntegrationQueue rebase stamps configured gitAuthor committer while preserving original author', async t => {
+  const { git, integration, base, sha } = await isolatedRebaseFixture(t, {
+    repoName: 'Repo Ignored',
+    repoEmail: 'ignored@example.org',
+    gitAuthor: { name: 'Operator Owner', email: 'owner@github.example' },
+  });
+  const merged = await integration.mergeVerified({
+    taskId: '2',
+    base,
+    sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(merged.mode, 'rebased');
+  assert.equal(git('show', '-s', '--format=%an|%ae|%cn|%ce', merged.sha),
+    'Original Author|orig@example.org|Operator Owner|owner@github.example');
+
+  // Distinct committer identity on resolved gitAuthor overrides committer while keeping author intact.
+  const distinct = await isolatedRebaseFixture(t, {
+    gitAuthor: {
+      name: 'Operator Author',
+      email: 'author@github.example',
+      committerName: 'Operator Committer',
+      committerEmail: 'committer@github.example',
+    },
+  });
+  const distinctMerged = await distinct.integration.mergeVerified({
+    taskId: '3',
+    base: distinct.base,
+    sha: distinct.sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(distinct.git('show', '-s', '--format=%an|%ae|%cn|%ce', distinctMerged.sha),
+    'Original Author|orig@example.org|Operator Committer|committer@github.example');
+
+  for (const bad of [null, '', [], { name: '', email: 'a@b' }, { name: 'Bad\nName', email: 'a@b' }, { name: 'Bad\0', email: 'a@b' }]) {
+    assert.throws(
+      () => localIntegrationQueue({ git, branch: 'df/integration', slotBranch: 'slot', gitAuthor: bad }),
+      error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+      JSON.stringify(bad),
+    );
+  }
+});
+
+test('localIntegrationQueue rebase uses repo git config before falling back to Darkfactory default', async t => {
+  const configured = await isolatedRebaseFixture(t, {
+    repoName: 'Repo Owner',
+    repoEmail: 'repo-owner@example.org',
+  });
+  const configuredMerged = await configured.integration.mergeVerified({
+    taskId: '2',
+    base: configured.base,
+    sha: configured.sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(configured.git('show', '-s', '--format=%an|%ae|%cn|%ce', configuredMerged.sha),
+    'Original Author|orig@example.org|Repo Owner|repo-owner@example.org');
+
+  // Repository with no git config still rebases cleanly using Darkfactory <queue@localhost>.
+  const unconfigured = await isolatedRebaseFixture(t);
+  const unconfiguredMerged = await unconfigured.integration.mergeVerified({
+    taskId: '2',
+    base: unconfigured.base,
+    sha: unconfigured.sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(unconfigured.git('show', '-s', '--format=%an|%ae|%cn|%ce', unconfiguredMerged.sha),
+    'Original Author|orig@example.org|Darkfactory|queue@localhost');
+
+  // Partial or empty repo config falls back per missing/empty field cleanly.
+  const partial = await isolatedRebaseFixture(t, { repoName: 'Only Repo Name', repoEmail: '   ' });
+  const partialMerged = await partial.integration.mergeVerified({
+    taskId: '2',
+    base: partial.base,
+    sha: partial.sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(partial.git('show', '-s', '--format=%an|%ae|%cn|%ce', partialMerged.sha),
+    'Original Author|orig@example.org|Only Repo Name|queue@localhost');
+
+  // Control characters in repo config are ignored in favor of the safe default, while non-exit-1 config errors propagate.
+  const controlName = await isolatedRebaseFixture(t, { repoName: 'Bad\tName', repoEmail: 'valid@example.org' });
+  const controlMerged = await controlName.integration.mergeVerified({
+    taskId: '2',
+    base: controlName.base,
+    sha: controlName.sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(controlName.git('show', '-s', '--format=%an|%ae|%cn|%ce', controlMerged.sha),
+    'Original Author|orig@example.org|Darkfactory|valid@example.org');
+
+  const broken = await isolatedRebaseFixture(t);
+  const failingGit = (...args) => {
+    if (args.includes('config')) throw Object.assign(new Error('git_config_io_error'), { status: 128 });
+    return broken.git(...args);
+  };
+  const brokenQueue = localIntegrationQueue({ git: failingGit, branch: 'df/integration', slotBranch: 'slot' });
+  await assert.rejects(
+    brokenQueue.mergeVerified({ taskId: '2', base: broken.base, sha: broken.sha, runL1: async s => ({ ok: true, sha: s }) }),
+    /git_config_io_error/,
+  );
+});
