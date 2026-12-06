@@ -163,8 +163,13 @@ async function* reporter(events) {
   for await (const { type, data } of events) {
     if (type === 'test:fail') {
       const err = data.details?.error;
-      if (err?.cause?.code === 'ERR_ASSERTION') assertionFailure = true;
-      else if (err?.failureType !== 'subtestsFailed') otherFailure = true;
+      const cause = err?.cause;
+      const infraCause = cause?.message === 'mutation_source_mismatch' ||
+        ['SyntaxError', 'ReferenceError'].includes(cause?.name) ||
+        String(cause?.code ?? '').startsWith('ERR_MODULE_');
+      if (cause?.code === 'ERR_ASSERTION' || (err?.failureType === 'testCodeFailure' && !infraCause)) {
+        assertionFailure = true;
+      } else if (err?.failureType !== 'subtestsFailed') otherFailure = true;
     }
     if (type === 'test:coverage') {
       const prefix = `${data.summary.workingDirectory}/`;

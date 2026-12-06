@@ -104,3 +104,35 @@ test('L1 gate jobs measure a pinned tree and run changed mutants against the act
   assert.equal(incomplete.mutation.killed, 0);
   assert.equal(verifyMandatoryProof(incomplete, surviving), false);
 });
+
+test('mutation: mutant-induced domain Error inside test body counts as killed while SyntaxError stays invalid', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { nodeTestArgv } = await import(new URL('./crap-gate.mjs', import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), 'mut-domain-err-'));
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'a.test.mjs'), "import test from 'node:test'; test('domain', () => { throw new Error('unauthorized'); });\n");
+  let out;
+  try {
+    execFileSync(process.execPath, nodeTestArgv(['a.test.mjs']).slice(1), { cwd: dir, env, encoding: 'utf8' });
+    assert.fail('expected non-zero exit');
+  } catch (e) {
+    assert.equal(e.status, 1);
+    out = JSON.parse(String(e.stdout).trim());
+  }
+  assert.equal(out.assertionFailure, true);
+
+  await writeFile(join(dir, 'b.test.mjs'), "import test from 'node:test'; test('syn', () => { throw new SyntaxError('bad'); });\n");
+  let outSyn;
+  try {
+    execFileSync(process.execPath, nodeTestArgv(['b.test.mjs']).slice(1), { cwd: dir, env, encoding: 'utf8' });
+    assert.fail('expected non-zero exit');
+  } catch (e) {
+    assert.equal(e.status, 1);
+    outSyn = JSON.parse(String(e.stdout).trim());
+  }
+  assert.equal(outSyn.assertionFailure, false);
+});
