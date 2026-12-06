@@ -377,19 +377,19 @@ export function createHerdrQuizStore({ db, transaction, prepareRows, insertOutbo
   };
 }
 
-function remoteHc(host, argv, signal) {
+function remoteHc(host, argv, signal, execFn = execFile) {
   return new Promise((resolve, reject) => {
     let child;
     const isLocal = host === hostname();
     try {
       if (isLocal) {
-        child = execFile('hc', argv, { signal, timeout: SEND_TIMEOUT_MS, maxBuffer: MAX_HO_OUTPUT }, (error, stdout) => {
+        child = execFn('hc', argv, { signal, timeout: SEND_TIMEOUT_MS, maxBuffer: MAX_HO_OUTPUT }, (error, stdout) => {
           if (error) reject(typed('hc_unavailable'));
           else resolve(stdout);
         });
         return;
       }
-      child = execFile('ssh', [
+      child = execFn('ssh', [
         '-T',
         '-o', 'BatchMode=yes',
         '-o', 'StrictHostKeyChecking=yes',
@@ -588,7 +588,7 @@ function validHostList(hosts) {
   return [...unique];
 }
 
-export function createHerdrQuizRelay({ store, api, hosts, ownerId, hcExec = remoteHc, now = Date.now, intervalMs = 15000 } = {}) {
+export function createHerdrQuizRelay({ store, api, hosts, ownerId, execFileFn, hcExec = (h, a, s) => remoteHc(h, a, s, execFileFn), now = Date.now, intervalMs = 15000 } = {}) {
   const allowedHosts = validHostList(hosts);
   if (!store?.herdrQuiz || !api || typeof api.call !== 'function' || typeof hcExec !== 'function'
       || !Number.isSafeInteger(ownerId) || ownerId <= 0 || !Number.isSafeInteger(intervalMs) || intervalMs <= 0) {

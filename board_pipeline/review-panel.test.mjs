@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { compileDarkfactoryConfig } from './config-compiler.mjs';
 import { deduplicateFindings, isolatedReviewPanelRunner, planReviewPanel } from './review-panel.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER } from './review-policy.mjs';
+import { DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { DEFAULT_ARBITER, PRIMARY_WORKER } from './worker-selector.mjs';
 import { executorFamily, isolatedPiReviewRunner, l2CriticRunners } from './review-runner.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
@@ -123,9 +123,12 @@ test('all roles must be known and independent before any reader is created', asy
     [{}, { review: { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'low' } }, /profile_not_approved/],
     [{}, { review: { provider: 'deepseek', model: 'deepseek-v4.1-flash', reasoningLevel: 'medium' } }, /profile_not_approved/],
   ]) await assert.rejects(run({ ...binding, ...change }, { ...panel, ...profile }), error);
+  // Non-Fusion Google worker + Opus primary + Sol arbiter expands via live Devin cognition family.
+  assert.deepEqual(planReviewPanel({ executor: 'acp-antigravity-acp/gemini-4-neon', primary: OPUS_ARBITER,
+    arbiter: SOL_ARBITER, policy: { mode: 'panel', size: 2 } }), [OPUS_ARBITER, DEVIN_SWE_CRITIC]);
   // The next candidate would be a duplicate; never silently shrink to two.
   assert.throws(() => planReviewPanel({ executor: 'opencode-go/deepseek-v4.1-flash',
-    policy: { mode: 'panel', size: 3 } }), /insufficient_families/);
+    policy: { mode: 'panel', size: 3 }, _extraSeats: [OPUS_ARBITER, DEVIN_OPUS_CRITIC, ZCODE_PI_CRITIC] }), /insufficient_families/);
 });
 
 test('dedup is order-independent; distinct files, bucket boundaries and unlocated defects survive', () => {

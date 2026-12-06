@@ -7,7 +7,7 @@ import { analyzeBlastRadius, CORE_SENSITIVE_PATHS } from './blast-radius.mjs';
 import { unpackExact } from './runtime.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { isolatedDevinReviewRunner } from './devin-review.mjs';
-import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC,
+import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC,
   isAgyReview, isDevinReview, isLegacyPiReview, isSubscriptionPiReview, NEON_CRITIC, NEON_ISOLATION,
   normalizeSeverity, OPUS_ARBITER, partitionFindingsBySeverity, reviewPanelPolicy, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, l2CriticSpec,
@@ -28,7 +28,7 @@ function sensitivePath(path) {
 }
 // Panel expansion uses approved subscription pins only; there is no paid Sol
 // secondary — Sol remains available as an explicit legacy primary/arbiter.
-const extraSeats = [OPUS_ARBITER, DEVIN_OPUS_CRITIC, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
+const extraSeats = [OPUS_ARBITER, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
 
 export function needsPanel(risk) {
   const report = risk?.blastRadius;
@@ -42,7 +42,7 @@ export function needsPanel(risk) {
 
 // size is the width when expanded. Primary and arbiter pins are never rerouted
 // to fit a width; an unsatisfiable policy is a denial, not a smaller panel.
-export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk }) {
+export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk, _extraSeats = extraSeats }) {
   const { mode, size } = reviewPanelPolicy(policy);
   if (!executor || !arbiter) deny('review_panel_triad_missing');
   const seats = [l2CriticSpec(primary)];
@@ -54,7 +54,7 @@ export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEF
   }
   if (mode !== 'panel' && !needsPanel(risk)) return seats;
   const used = new Set(Object.values(families));
-  const seatPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ...extraSeats] : extraSeats;
+  const seatPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ..._extraSeats] : _extraSeats;
   for (const critic of seatPool) {
     if (used.has(executorFamily(critic))) continue;
     const family = assertTriadIndependent({ executor, critic, arbiter }).critic;

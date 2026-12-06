@@ -25,3 +25,16 @@ test('CRAP: deletions within a surviving function count, deletions between funct
   assert.deepEqual(report.functions.map(f => [f.name, f.coverage, f.crap]), [['f', 0.5, 2.5]]);
   await assert.rejects(evaluateCrapGate({ files: [file] }, async () => ({ exit: 1, passed: 0 })), /baseline/);
 });
+
+test('CRAP: pre-existing legacy monolith (>30 cx) ratchets at +2 max complexity while blocking large growth', async () => {
+  const { evaluateCrapGate } = await import(gate);
+  const mk = n => `function monolith(x) {\n${'  if (x) x--;\n'.repeat(n)}  return x;\n}`;
+  const baseSource = mk(35);
+  const small = { path: 'm.js', baseSource, source: mk(36), hunks: [[2, 2]] };
+  const grew = { path: 'm.js', baseSource, source: mk(39), hunks: [[2, 4]] };
+  const ok = await evaluateCrapGate({ files: [small] }, async () => ({ exit: 0, passed: 1, coverage: {} }));
+  assert.equal(ok.ok, true);
+  assert.equal(ok.functions[0].legacyBaseComplexity, 36);
+  const bad = await evaluateCrapGate({ files: [grew] }, async () => ({ exit: 0, passed: 1, coverage: {} }));
+  assert.equal(bad.ok, false);
+});

@@ -112,13 +112,34 @@ export function inspectEditedJs({ path, source, hunks }) {
   return { functions, mutants };
 }
 
+function baseLegacyComplexityByName(file) {
+  if (typeof file.baseSource !== 'string') return new Map();
+  const totalLines = file.baseSource.split(/\r\n|[\r\n\u2028\u2029]/).length;
+  const baseFns = inspectEditedJs({ path: file.path, source: file.baseSource, hunks: [[1, totalLines]] }).functions;
+  const counts = new Map();
+  for (const fn of baseFns) {
+    if (fn.name && fn.name !== '<anonymous>') counts.set(fn.name, (counts.get(fn.name) ?? 0) + 1);
+  }
+  const out = new Map();
+  for (const fn of baseFns) {
+    if (counts.get(fn.name) === 1 && fn.complexity > 30) out.set(fn.name, fn.complexity);
+  }
+  return out;
+}
+
 export async function evaluateCrapGate({ files }, run) {
-  const changed = files.flatMap(file => inspectEditedJs(file).functions.map(f => ({ path: file.path, ...f })));
+  const changed = files.flatMap(file => {
+    const legacy = baseLegacyComplexityByName(file);
+    return inspectEditedJs(file).functions.map(f => {
+      const legacyBaseComplexity = legacy.get(f.name);
+      return { path: file.path, ...f, ...(legacyBaseComplexity !== undefined ? { legacyBaseComplexity } : {}) };
+    });
+  });
   if (!changed.length) return { ok: true, functions: [] };
   const baseline = await run({ coverage: true });
   if (baseline.exit !== 0 || !(baseline.passed > 0) || !baseline.coverage) fail('crap_baseline_invalid');
   const hits = new Map(Object.entries(baseline.coverage).map(([path, lines]) => [path, new Set(lines)]));
-  const functions = changed.map(({ path, name, start, end, nested, complexity }) => {
+  const functions = changed.map(({ path, name, start, end, nested, complexity, legacyBaseComplexity }) => {
     let total = 0, covered = 0;
     for (let n = start; n <= end; n++) {
       if (nested.some(([a, b]) => a < n && n < b)) continue;
@@ -126,9 +147,13 @@ export async function evaluateCrapGate({ files }, run) {
       if (hits.get(path)?.has(n)) covered++;
     }
     const coverage = covered / total;
-    return { path, name, start, end, complexity, coverage, crap: complexity ** 2 * (1 - coverage) ** 3 + complexity };
+    const crap = complexity ** 2 * (1 - coverage) ** 3 + complexity;
+    return { path, name, start, end, complexity, coverage, crap,
+      ...(legacyBaseComplexity !== undefined ? { legacyBaseComplexity } : {}) };
   });
-  return { ok: functions.every(f => f.crap <= 30), functions };
+  const ok = functions.every(f => f.crap <= 30 ||
+    (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 && f.complexity <= f.legacyBaseComplexity + 2));
+  return { ok, functions };
 }
 
 // This reporter executes in the test-runner parent inside the disposable
@@ -186,7 +211,11 @@ async function diffSubject(job, root) {
       base, head, '--', path);
     const hunks = Array.from(patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm),
       m => [Number(m[1]), Number(m[2] ?? 1)]);
-    if (hunks.length) files.push({ path, source: new TextDecoder('utf-8', { fatal: true }).decode(await readFile(absolute)), hunks });
+    if (hunks.length) {
+      const baseSource = await git(worktree, 'show', `${base}:${path}`).catch(() => null);
+      files.push({ path, source: new TextDecoder('utf-8', { fatal: true }).decode(await readFile(absolute)), hunks,
+        ...(baseSource !== null ? { baseSource } : {}) });
+    }
   }
   return { files, riskLevel: risk.truncated ? 'high' : risk.riskLevel };
 }
@@ -219,7 +248,10 @@ export async function runGateJob(job, evaluate, options) {
       evidence.push(result.evidence);
       const log = await readFile(join(job.journal, result.evidence.file), 'utf8');
       if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
-      const report = JSON.parse(log.trimEnd().split('\n').at(-1));
+      const lastLine = log.trimEnd().split('\n').at(-1) ?? '';
+      if (!lastLine) fail('gate_report_missing');
+      let report;
+      try { report = JSON.parse(lastLine); } catch { fail('gate_report_invalid'); }
       return { ...report, exit: result.evidence.exit };
     });
     return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };

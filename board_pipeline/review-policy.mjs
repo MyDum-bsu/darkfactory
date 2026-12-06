@@ -26,6 +26,7 @@ export const APPROVED_DEVIN_CRITICS = Object.freeze(
     Object.freeze({ provider: 'devin', model, reasoningLevel })),
 );
 export const DEVIN_OPUS_CRITIC = APPROVED_DEVIN_CRITICS[0];
+export const DEVIN_SWE_CRITIC = APPROVED_DEVIN_CRITICS.find(pin => pin.model === 'swe-2-1-high');
 
 const DEVIN_CRITIC_BY_MODEL = new Map(APPROVED_DEVIN_CRITICS.map(pin => [pin.model, pin]));
 const DEVIN_FAMILY_BY_MODEL = new Map(DEVIN_CRITIC_ENTRIES.map(([model, , family]) => [model, family]));

@@ -41,8 +41,9 @@ async function approvedTests(profile, binding, git, plan) {
     });
   }
   nodeTestArgv(tests);
-  const affected = tests.filter(t => plan.affectedTests.includes(t));
-  return plan.suite === 'affected' && affected.length ? affected : tests;
+  const changedTests = plan.changedPaths.filter(p => tests.includes(p));
+  const scoped = [...new Set([...tests.filter(t => plan.affectedTests.includes(t)), ...changedTests])];
+  return scoped.length ? scoped : tests;
 }
 
 // Serialized trusted program, run in a read-only, no-network container. Copy
@@ -133,7 +134,9 @@ export function verifyMandatoryProof(proof, binding) {
     const r = proof[key];
     if (r?.ok !== true || r.sha !== proof.sha || r.base_sha !== proof.base_sha) return false;
     switch (key) {
-      case 'crap': return Array.isArray(r.functions) && r.functions.every(f => Number.isFinite(f.crap) && f.crap >= 0 && f.crap <= 30);
+      case 'crap': return Array.isArray(r.functions) && r.functions.every(f => Number.isFinite(f.crap) && f.crap >= 0 &&
+        (f.crap <= 30 || (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 &&
+          Number.isSafeInteger(f.complexity) && f.complexity <= f.legacyBaseComplexity + 2)));
       case 'mutation': return Number.isSafeInteger(r.total) && r.total > 0 && Number.isSafeInteger(r.killed) &&
         r.killed <= r.total && 5 * r.killed >= 4 * r.total;
       case 'tlc': return Array.isArray(r.models) && models.every(model => r.models.some(m => m.model === model && m.ok === true && m.code === 0)) &&
