@@ -1109,7 +1109,17 @@ test('resolveGitIdentity and workerGuardEnv validate policy and env operator ide
   const { resolveGitIdentity, workerGuardEnv } = await import('./cmd-guard.mjs');
   assert.equal(typeof resolveGitIdentity, 'function');
 
-  for (const empty of [undefined, null, {}, { env: undefined }, { env: null }, { env: {} }]) {
+  for (const empty of [
+    undefined,
+    null,
+    {},
+    { env: undefined },
+    { env: null },
+    { env: {} },
+    { env: { DF_GIT_COMMITTER_NAME: 'Bot' } },
+    { env: { DF_GIT_COMMITTER_EMAIL: 'bot@example.org' } },
+    { env: { DF_GIT_COMMITTER_NAME: 'Bot', DF_GIT_COMMITTER_EMAIL: 'bot@example.org' } },
+  ]) {
     assert.equal(resolveGitIdentity(empty), null);
   }
   assert.equal(resolveGitIdentity(), null);
@@ -1185,6 +1195,7 @@ test('resolveGitIdentity and workerGuardEnv validate policy and env operator ide
   const malformedAuthors = [
     null,
     [],
+    Object.assign([], { name: 'Alice', email: 'a@b' }),
     'Alice <alice@example.org>',
     42,
     {},
@@ -1198,9 +1209,17 @@ test('resolveGitIdentity and workerGuardEnv validate policy and env operator ide
     { name: 'Alice\0', email: 'a@b' },
     { name: 'Alice\x1b', email: 'a@b' },
     { name: 'Alice\x7f', email: 'a@b' },
+    { name: 'Alice\u0080Bob', email: 'a@b' },
+    { name: 'Alice\u0085Bob', email: 'a@b' },
+    { name: 'Operator\u009bName', email: 'op@example.org' },
+    { name: 'Alice\u009fBob', email: 'a@b' },
+    { name: 'Alice\u2028Bob', email: 'a@b' },
+    { name: 'Alice\u2029Bob', email: 'a@b' },
     { name: 123, email: 'a@b' },
     { name: 'Alice', email: 123 },
     { name: 'Alice', email: 'a\nb@example.org' },
+    { name: 'Alice', email: 'a\u0085b@example.org' },
+    { name: 'Alice', email: 'a\u2028b@example.org' },
     { name: 'Alice', email: 'a@b', committerName: '' },
     { name: 'Alice', email: 'a@b', committerEmail: 'bot\0@b' },
   ];
@@ -1215,11 +1234,12 @@ test('resolveGitIdentity and workerGuardEnv validate policy and env operator ide
   const malformedEnvs = [
     { DF_GIT_AUTHOR_NAME: 'Only Name' },
     { DF_GIT_AUTHOR_EMAIL: 'only@example.org' },
-    { DF_GIT_COMMITTER_NAME: 'Bot Without Author' },
-    { DF_GIT_COMMITTER_EMAIL: 'bot@example.org' },
     { DF_GIT_AUTHOR_NAME: '', DF_GIT_AUTHOR_EMAIL: 'a@b' },
     { DF_GIT_AUTHOR_NAME: 'A', DF_GIT_AUTHOR_EMAIL: 'bad\n@b' },
+    { DF_GIT_AUTHOR_NAME: 'A\u0085B', DF_GIT_AUTHOR_EMAIL: 'a@b' },
+    { DF_GIT_AUTHOR_NAME: 'A\u2028B', DF_GIT_AUTHOR_EMAIL: 'a@b' },
     { DF_GIT_AUTHOR_NAME: 'A', DF_GIT_AUTHOR_EMAIL: 'a@b', DF_GIT_COMMITTER_NAME: 'bad\0bot' },
+    { DF_GIT_AUTHOR_NAME: 'A', DF_GIT_AUTHOR_EMAIL: 'a@b', DF_GIT_COMMITTER_NAME: 'bad\u009bbot' },
   ];
   for (const badEnv of malformedEnvs) {
     assert.throws(
@@ -1370,9 +1390,23 @@ test('hc and subproc worker launches propagate operator git identity, scrub secr
   assert.equal(scrubbedPolicy.GIT_COMMITTER_EMAIL, 'owner@example.org');
   assert.throws(() => scrubbedWorkerChildEnv({ PATH: '/usr/bin' }, { name: '', email: 'a@b' }), /git_author_invalid/);
 
+  // Committer override env alone (without DF_GIT_AUTHOR_*) preserves unconfigured launch behavior.
+  const committerOnlyHc = hcMock(async () => ({ stdout: JSON.stringify({ address: 't-unconf' }) }));
+  const committerOnlyRuntime = createWorkerRuntime({
+    kind: 'hc',
+    exec: committerOnlyHc.exec,
+    env: { PATH: process.env.PATH, DF_GIT_COMMITTER_NAME: 'Bot' },
+    readFile: async () => 'implement task',
+  });
+  await committerOnlyRuntime.spawn({ ...SPAWN, worktree });
+  const unconfTail = committerOnlyHc.calls[0].argv.slice(committerOnlyHc.calls[0].argv.indexOf('--') + 1);
+  assert.equal(unconfTail.some(arg => arg.startsWith('GIT_AUTHOR_') || arg.startsWith('GIT_COMMITTER_')), false);
+  assert.equal(Object.hasOwn(committerOnlyHc.calls[0].options.env, 'GIT_AUTHOR_NAME'), false);
+  assert.equal(Object.hasOwn(committerOnlyHc.calls[0].options.env, 'GIT_COMMITTER_NAME'), false);
+
   // Malformed gitAuthor fails closed at createWorkerRuntime construction on both transports.
   for (const kind of ['hc', 'subproc']) {
-    for (const bad of [null, { name: '', email: 'a@b' }, { name: 'Bad\nName', email: 'a@b' }]) {
+    for (const bad of [null, { name: '', email: 'a@b' }, { name: 'Bad\nName', email: 'a@b' }, { name: 'Bad\u0085Name', email: 'a@b' }]) {
       assert.throws(
         () => createWorkerRuntime({ kind, gitAuthor: bad, env: {} }),
         error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',

@@ -74,6 +74,16 @@ export function resolvePolicyGitAuthor(policy, env = process.env) {
   return resolveGitIdentity({ gitAuthor: policy?.gitAuthor, env }) ?? undefined;
 }
 
+// Strip ambient Git author/committer overrides from the controller Git env so
+// explicit rebase -c identity config always wins over inherited daemon vars.
+export function controllerGitEnv(base = process.env) {
+  const env = hardenedGitEnv(base);
+  for (const key of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) {
+    delete env[key];
+  }
+  return env;
+}
+
 const exec = promisify(execFile);
 
 export function wrapDualDigestClaim(rawClaimReady, { primary, accepted = [], legacyDigest = null,
@@ -900,7 +910,7 @@ async function execute() {
   // ужесточён: явный maxBuffer на большие diff scope-fence/адаптивных гейтов,
   // отключённые hooks/fsmonitor/external diff и изолированная конфигурация.
   const rawGit = async (...args) => (await exec('git', ['-C', tree, ...HARDENED_GIT_CONFIG, ...args],
-    { timeout: 10000, maxBuffer: 16 * 1024 * 1024, env: hardenedGitEnv() })).stdout;
+    { timeout: 10000, maxBuffer: 16 * 1024 * 1024, env: controllerGitEnv() })).stdout;
   const git = async (...args) => (await rawGit(...args)).trim();
   // A per-project daemon queue rolls its local integration branch from
   // the enrolled seed; pinned tasks and explicitly fixed-base pilots do not.

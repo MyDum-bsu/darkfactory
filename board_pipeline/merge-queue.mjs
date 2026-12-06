@@ -239,11 +239,12 @@ export async function processMergeCandidate(candidate, ports, options = {}) {
 }
 
 const DEFAULT_REBASE_AUTHOR = Object.freeze({ name: 'Darkfactory', email: 'queue@localhost' });
+const REPO_CONFIG_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 
 async function readRepoGitConfig(git, key) {
   try {
     const raw = await git('config', '--local', '--get', key);
-    if (typeof raw !== 'string' || CONTROL_CHARS_RE.test(raw)) return null;
+    if (typeof raw !== 'string' || REPO_CONFIG_CONTROL_RE.test(raw)) return null;
     const trimmed = raw.trim();
     return trimmed === '' ? null : trimmed;
   } catch (error) {
@@ -346,7 +347,9 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
           // Rebase the verified range, never a branch name. Do not let local
           // rebase.updateRefs move any other worktree or integration ref.
           try {
-            await git('-C', tree, '-c', `user.name=${committer.name}`, '-c', `user.email=${committer.email}`,
+            await git('-C', tree,
+              '-c', `user.name=${committer.name}`, '-c', `user.email=${committer.email}`,
+              '-c', `committer.name=${committer.name}`, '-c', `committer.email=${committer.email}`,
               '-c', 'rerere.enabled=false', 'rebase', '--no-update-refs', '--no-gpg-sign',
               '--no-autostash', '--no-autosquash', '--no-fork-point', '--onto', expected, base);
           } catch (error) {

@@ -730,14 +730,19 @@ test('numeric taskId binds into the HMAC exactly like its string form', async ()
   assert.equal(result.status, 'merged');
 });
 
-async function isolatedRebaseFixture(t, { repoName, repoEmail, gitAuthor } = {}) {
+async function isolatedRebaseFixture(t, { repoName, repoEmail, repoCommitterName, repoCommitterEmail, gitAuthor, extraEnv } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'df-rebase-author-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const env = { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  const { controllerGitEnv } = await import('./run-isolated.mjs');
+  const env = typeof controllerGitEnv === 'function'
+    ? controllerGitEnv({ PATH: process.env.PATH, ...(extraEnv ?? {}) })
+    : { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...(extraEnv ?? {}) };
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: 'pipe', env }).trim();
   git('init', '-qb', 'slot');
   if (repoName !== undefined) git('config', 'user.name', repoName);
   if (repoEmail !== undefined) git('config', 'user.email', repoEmail);
+  if (repoCommitterName !== undefined) git('config', 'committer.name', repoCommitterName);
+  if (repoCommitterEmail !== undefined) git('config', 'committer.email', repoCommitterEmail);
   git('-c', 'user.name=Init', '-c', 'user.email=init@example.org', 'commit', '-qm', 'base', '--allow-empty');
   const integration = localIntegrationQueue({ git, branch: 'df/integration', slotBranch: 'slot', gitAuthor });
   const base = await integration.prepare();
@@ -758,7 +763,15 @@ test('localIntegrationQueue rebase stamps configured gitAuthor committer while p
   const { git, integration, base, sha } = await isolatedRebaseFixture(t, {
     repoName: 'Repo Ignored',
     repoEmail: 'ignored@example.org',
+    repoCommitterName: 'Sneaky Repo Committer',
+    repoCommitterEmail: 'sneaky@example.org',
     gitAuthor: { name: 'Operator Owner', email: 'owner@github.example' },
+    extraEnv: {
+      GIT_COMMITTER_NAME: 'Stale Daemon Committer',
+      GIT_COMMITTER_EMAIL: 'stale@example.org',
+      GIT_AUTHOR_NAME: 'Stale Daemon Author',
+      GIT_AUTHOR_EMAIL: 'stale-author@example.org',
+    },
   });
   const merged = await integration.mergeVerified({
     taskId: '2',
@@ -833,8 +846,8 @@ test('localIntegrationQueue rebase uses repo git config before falling back to D
   assert.equal(partial.git('show', '-s', '--format=%an|%ae|%cn|%ce', partialMerged.sha),
     'Original Author|orig@example.org|Only Repo Name|queue@localhost');
 
-  // Control characters in repo config are ignored in favor of the safe default, while non-exit-1 config errors propagate.
-  const controlName = await isolatedRebaseFixture(t, { repoName: 'Bad\tName', repoEmail: 'valid@example.org' });
+  // Control characters and Unicode line separators in repo config fall back safely, while non-exit-1 config errors propagate.
+  const controlName = await isolatedRebaseFixture(t, { repoName: 'Bad\u0085Name', repoEmail: 'valid@example.org' });
   const controlMerged = await controlName.integration.mergeVerified({
     taskId: '2',
     base: controlName.base,
@@ -843,6 +856,16 @@ test('localIntegrationQueue rebase uses repo git config before falling back to D
   });
   assert.equal(controlName.git('show', '-s', '--format=%an|%ae|%cn|%ce', controlMerged.sha),
     'Original Author|orig@example.org|Darkfactory|valid@example.org');
+
+  const lineSepEmail = await isolatedRebaseFixture(t, { repoName: 'Valid Repo', repoEmail: 'bad\u2028@example.org' });
+  const lineSepMerged = await lineSepEmail.integration.mergeVerified({
+    taskId: '2',
+    base: lineSepEmail.base,
+    sha: lineSepEmail.sha,
+    runL1: async s => ({ ok: true, sha: s }),
+  });
+  assert.equal(lineSepEmail.git('show', '-s', '--format=%an|%ae|%cn|%ce', lineSepMerged.sha),
+    'Original Author|orig@example.org|Valid Repo|queue@localhost');
 
   const broken = await isolatedRebaseFixture(t);
   const failingGit = (...args) => {

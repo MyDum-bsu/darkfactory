@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 
-const GIT_IDENTITY_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const GIT_IDENTITY_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 
 function gitAuthorInvalid() {
   return Object.assign(new Error('git_author_invalid'), { code: 'git_author_invalid' });
@@ -49,8 +49,7 @@ export function resolveGitIdentity(input) {
     return buildGitIdentity(gitAuthor.name, gitAuthor.email, gitAuthor.committerName, gitAuthor.committerEmail);
   }
   const source = env !== null && typeof env === 'object' ? env : {};
-  const keys = ['DF_GIT_AUTHOR_NAME', 'DF_GIT_AUTHOR_EMAIL', 'DF_GIT_COMMITTER_NAME', 'DF_GIT_COMMITTER_EMAIL'];
-  if (keys.every(key => source[key] === undefined)) return null;
+  if (source.DF_GIT_AUTHOR_NAME === undefined && source.DF_GIT_AUTHOR_EMAIL === undefined) return null;
   return buildGitIdentity(source.DF_GIT_AUTHOR_NAME, source.DF_GIT_AUTHOR_EMAIL,
     source.DF_GIT_COMMITTER_NAME, source.DF_GIT_COMMITTER_EMAIL);
 }
