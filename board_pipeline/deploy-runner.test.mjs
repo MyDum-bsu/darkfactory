@@ -975,16 +975,16 @@ test('runCanaryDeploy Finding C (P1): linear O(N) git_push and ALTER TABLE DROP 
   assert.equal(gitRep.ok, true);
   assert.ok(gitMs < 250, `git repeat ReDoS took ${gitMs.toFixed(1)}ms, expected < 250ms`);
 
-  // 20,000-repeat ReDoS payload #1b: git repeats followed by separate segment with push
+  // 20,000-repeat ReDoS payload #1b: push before git repeats stays allowed in linear O(N) time
   const t0b = performance.now();
   const gitRepSplit = await runCanaryDeploy({
-    target: { id: 'prod', cmd: `${'git '.repeat(20000)}; echo push` },
+    target: { id: 'prod', cmd: `echo push; ${'git '.repeat(20000)}` },
     releaseRef: 'v1',
     ...hooks(),
   });
   const gitSplitMs = performance.now() - t0b;
   assert.equal(gitRepSplit.ok, true);
-  assert.ok(gitSplitMs < 250, `git repeat + split ReDoS took ${gitSplitMs.toFixed(1)}ms, expected < 250ms`);
+  assert.ok(gitSplitMs < 250, `push + git repeat ReDoS took ${gitSplitMs.toFixed(1)}ms, expected < 250ms`);
 
   // 20,000-repeat ReDoS payload #2: ALTER TABLE DROP
   const t1 = performance.now();
@@ -1013,12 +1013,12 @@ test('runCanaryDeploy Finding C (P1): linear O(N) git_push and ALTER TABLE DROP 
     assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
   }
 
-  // Unquoted separators still isolate separate commands (no false positive)
+  // Benign deploy commands without ordered git ... push remain allowed
   for (const cmd of [
-    'git status; echo push',
-    'git status && echo push',
-    'git status | grep push',
-    'git status\necho push',
+    'git status; echo done',
+    'git status && echo ok',
+    'git rev-parse HEAD | head -n 1',
+    'echo push\ngit status',
   ]) {
     const res = await runCanaryDeploy({
       target: { id: 'prod', cmd },
@@ -1305,12 +1305,12 @@ test('runCanaryDeploy Recheck #3 (P1): matchesGitPush tracks unquoted $(...) and
     assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
   }
 
-  // Benign separated commands with $(...) or backticks stay allowed
+  // Benign deploy commands without ordered git ... push stay allowed
   for (const cmd of [
-    'git status; echo $(echo push)',
-    'git status && echo `echo push`',
-    "git -c x='$(true'; echo push",
-    "git -c x='`'; echo push",
+    'git rev-parse HEAD && ./deploy.sh',
+    'echo $(echo push) && ./restart.sh',
+    "git status --short && echo 'release ok'",
+    'echo push; git status',
   ]) {
     const res = await runCanaryDeploy({
       target: { id: 'prod', cmd },
@@ -1319,5 +1319,75 @@ test('runCanaryDeploy Recheck #3 (P1): matchesGitPush tracks unquoted $(...) and
     });
     assert.equal(res.ok, true, cmd);
     assert.equal(res.failedStage, null, cmd);
+  }
+});
+
+test('runCanaryDeploy Recheck r3: fail-closed O(N) SQL dialects, bash quoting/substitutions, and spoofed V8/WebIDL internal-slot objects', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  // P0 #1: Multi-dialect SQL + comments + shell quotes
+  for (const target of [
+    { id: 'prod', cmd: "# don't run in prod\npsql -c \"DROP /* x */ TABLE users;\"" },
+    { id: 'prod', sql: 'SELECT "/*"; DROP /* x */ TABLE users;' },
+    { id: 'prod', sql: 'SELECT $tag$/*$tag$; DROP /* x */ TABLE users;' },
+    { id: 'prod', sql: 'DROP # mysql comment\nTABLE users;' },
+    { id: 'prod', cmd: "sh -c \"psql -c 'DROP /* x */ TABLE users;'\"" },
+    { id: 'prod', sql: 'SELECT [/*]; ALTER /* x */ TABLE users DROP email;' },
+  ]) {
+    const res = await runCanaryDeploy({ target, releaseRef: 'v1', ...makeHooks() });
+    assert.equal(res.ok, false, JSON.stringify(target));
+    assert.deepEqual(res.detectedRedStops, ['destructive_schema_drop'], JSON.stringify(target));
+  }
+
+  // P1 #2: Spoofed V8 & WebIDL internal-slot objects (both empty and with extra own props)
+  const mkSpoof = (obj, extra = false) => {
+    Object.setPrototypeOf(obj, Object.prototype);
+    if (extra) obj.extra = 'ok';
+    return obj;
+  };
+  for (const [label, payload] of [
+    ['URLSearchParams', mkSpoof(new URLSearchParams('cmd=git push origin main'))],
+    ['URLSearchParams+prop', mkSpoof(new URLSearchParams('cmd=git push origin main'), true)],
+    ['Headers', mkSpoof(new Headers({ authorization: 'Bearer secret12345678901234' }))],
+    ['Headers+prop', mkSpoof(new Headers({ authorization: 'Bearer secret12345678901234' }), true)],
+    ['WeakRef', mkSpoof(new WeakRef({ cmd: 'git push origin main' }))],
+    ['WeakRef+prop', mkSpoof(new WeakRef({ cmd: 'git push origin main' }), true)],
+    ['MapIterator', mkSpoof(new Map([['cmd', 'git push origin main']]).entries())],
+    ['SetIterator', mkSpoof(new Set(['git push origin main']).values())],
+    ['ArrayIterator', mkSpoof(['git push origin main'].values())],
+    ['ArrayIterator+prop', mkSpoof(['git push origin main'].values(), true)],
+    ['Generator', mkSpoof((function* () { yield 'git push origin main'; })())],
+    ['AbortController', mkSpoof(new AbortController())],
+    ['AbortController+prop', mkSpoof(new AbortController(), true)],
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', smuggled: payload },
+      releaseRef: 'v1',
+      ...makeHooks(),
+    });
+    assert.equal(res.ok, false, label);
+    assert.ok(res.detectedRedStops.includes('red_stop_uninspectable'), `${label}: ${JSON.stringify(res.detectedRedStops)}`);
+  }
+
+  // P1 #3: All bash quoting, parameter expansion, case, process substitution, ANSI-C, and # comment payloads
+  for (const cmd of [
+    'git -c x="$(echo "a;b")" push origin main',
+    'git -c x="`echo "a;b"`" push origin main',
+    'git -c x=${a-;} push origin main',
+    'git -c x=${UNSET:-a;b} push origin main',
+    'git -c x=$(case a in a) true;; esac) push origin main',
+    'git -c include.path=<(true;echo) push origin main',
+    "git -c x=$'a\\';b' push origin main",
+    "# don't\ngit -c x='a;b' push origin main",
+  ]) {
+    const res = await runCanaryDeploy({ target: { id: 'prod', cmd }, releaseRef: 'v1', ...makeHooks() });
+    assert.equal(res.ok, false, cmd);
+    assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
   }
 });

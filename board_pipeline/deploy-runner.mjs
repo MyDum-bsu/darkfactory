@@ -1,4 +1,5 @@
 import { types as utilTypes } from 'node:util';
+import { serialize as v8Serialize } from 'node:v8';
 import { canonicalDigest } from './subject.mjs';
 import { isReleaseTarget, ReleaseDenied } from './release-contract.mjs';
 
@@ -430,79 +431,38 @@ export function isDeployRunner(value) {
 
 const GIT_WORD_RE = /\bgit\b/i;
 const PUSH_WORD_RE = /\bpush\b/i;
-const ALTER_TABLE_RE = /\bALTER\s+TABLE\b/i;
+const ALTER_WORD_RE = /\bALTER\b/i;
+const TABLE_WORD_RE = /\bTABLE\b/i;
 const DROP_WORD_RE = /\bDROP\b/i;
+const DROP_TARGET_RE = /\b(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW|COLUMN|CONSTRAINT|TRIGGER|FUNCTION|PROCEDURE|SEQUENCE|PARTITION)\b/i;
+const TRUNCATE_WORD_RE = /\bTRUNCATE\b/i;
 
-function checkGitPushSegment(seg) {
-  const gitMatch = GIT_WORD_RE.exec(seg);
-  return gitMatch !== null && PUSH_WORD_RE.test(seg.slice(gitMatch.index + gitMatch[0].length));
+function matchesOrderedKeywords(text, regexes) {
+  let offset = 0;
+  for (const re of regexes) {
+    const slice = offset === 0 ? text : text.slice(offset);
+    const match = re.exec(slice);
+    if (!match) return false;
+    offset += match.index + match[0].length;
+  }
+  return true;
 }
 
 function matchesGitPush(text) {
-  if (!GIT_WORD_RE.test(text) || !PUSH_WORD_RE.test(text)) return false;
-  let quote = 0;
-  let cmdSubDepth = 0;
-  let inBacktick = false;
-  let segStart = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    if (quote === 39) {
-      if (ch === 39) quote = 0;
-      continue;
-    }
-    if (quote === 34) {
-      if (ch === 92 && i + 1 < text.length) {
-        i++;
-        continue;
-      }
-      if (ch === 34) quote = 0;
-      continue;
-    }
-    if (ch === 92 && i + 1 < text.length) {
-      i++;
-      continue;
-    }
-    if (ch === 39 || ch === 34) {
-      quote = ch;
-      continue;
-    }
-    if (ch === 96) {
-      inBacktick = !inBacktick;
-      continue;
-    }
-    if (!inBacktick) {
-      if (ch === 36 && text.charCodeAt(i + 1) === 40) {
-        cmdSubDepth++;
-        i++;
-        continue;
-      }
-      if (ch === 40 && cmdSubDepth > 0) {
-        cmdSubDepth++;
-        continue;
-      }
-      if (ch === 41 && cmdSubDepth > 0) {
-        cmdSubDepth--;
-        continue;
-      }
-    }
-    if (cmdSubDepth === 0 && !inBacktick &&
-        (ch === 10 || ch === 13 || ch === 59 || ch === 38 || ch === 124)) {
-      if (i > segStart && checkGitPushSegment(text.slice(segStart, i))) {
-        return true;
-      }
-      segStart = i + 1;
-    }
-  }
-  if (segStart < text.length && checkGitPushSegment(text.slice(segStart))) {
-    return true;
-  }
-  return false;
+  // Fail-closed O(N) check: any deploy payload mentioning `git` followed by `push`
+  // requires explicit owner approval, immune to shell quoting, $(...), `${...}`,
+  // `<(...)`, `$'...'`, `case ... esac`, and `#` comment desyncs.
+  return matchesOrderedKeywords(text, [GIT_WORD_RE, PUSH_WORD_RE]);
 }
 
-function matchesAlterTableDrop(sql) {
-  const match = ALTER_TABLE_RE.exec(sql);
-  if (!match) return false;
-  return DROP_WORD_RE.test(sql.slice(match.index + match[0].length));
+function matchesAnySqlRedStop(text) {
+  // Fail-closed O(N) ordered-keyword detection across every SQL dialect
+  // (PostgreSQL $$...$$, ANSI "...", SQLite [...], MySQL `#`/backticks, nested or
+  // non-nested /* */, -- comments, arbitrary shell quoting, and line continuations).
+  if (matchesOrderedKeywords(text, [DROP_WORD_RE, DROP_TARGET_RE])) return true;
+  if (matchesOrderedKeywords(text, [ALTER_WORD_RE, TABLE_WORD_RE, DROP_WORD_RE])) return true;
+  if (TRUNCATE_WORD_RE.test(text)) return true;
+  return false;
 }
 
 function matchesRule(rule, text) {
@@ -520,12 +480,6 @@ const CANARY_RED_STOP_RULES = Object.freeze([
   ['secret_leak', /\b(?:BOARD_TOKEN|API_KEY|SECRET_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_PASSWORD)\s*=\s*\S+/i],
 ]);
 
-const CANARY_SQL_RED_STOP_RULES = Object.freeze([
-  ['destructive_schema_drop', /\bDROP\s+(?:(?:MATERIALIZED|RECURSIVE)\s+VIEW|(?:FOREIGN|TEMP(?:ORARY)?|UNLOGGED)\s+TABLE|TABLE|DATABASE|SCHEMA|INDEX|VIEW|COLUMN|CONSTRAINT|TRIGGER|FUNCTION|PROCEDURE|SEQUENCE|PARTITION)\b/i],
-  ['destructive_schema_drop', /\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?["`[]?[A-Za-z_]/i],
-  ['destructive_schema_drop', matchesAlterTableDrop],
-]);
-
 const NON_OVERRIDEABLE_RED_STOPS = new Set(['secret_leak', 'red_stop_uninspectable']);
 const CANARY_MAX_TRAVERSAL_DEPTH = 8;
 
@@ -535,163 +489,6 @@ function isStrictlyPlainObject(value) {
   }
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-function stripSqlComments(text, { nested = false } = {}) {
-  if (!text.includes('/*') && !text.includes('--')) return text;
-  const parts = [];
-  let depth = 0;
-  let inSingleQuote = false;
-  let chunkStart = 0;
-  let i = 0;
-  while (i < text.length) {
-    const ch = text.charCodeAt(i);
-    if (depth === 0) {
-      if (inSingleQuote) {
-        if (ch === 39) {
-          if (text.charCodeAt(i + 1) === 39) {
-            i += 2;
-            continue;
-          }
-          inSingleQuote = false;
-        }
-        i++;
-        continue;
-      }
-      if (ch === 39) {
-        inSingleQuote = true;
-        i++;
-        continue;
-      }
-      if (ch === 45 && text.charCodeAt(i + 1) === 45) {
-        if (i > chunkStart) parts.push(text.slice(chunkStart, i));
-        parts.push(' ');
-        i += 2;
-        while (i < text.length && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) {
-          i++;
-        }
-        chunkStart = i;
-        continue;
-      }
-      if (ch === 47 && text.charCodeAt(i + 1) === 42) {
-        if (i > chunkStart) parts.push(text.slice(chunkStart, i));
-        parts.push(' ');
-        depth = 1;
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    if (nested && ch === 47 && text.charCodeAt(i + 1) === 42) {
-      depth++;
-      i += 2;
-      continue;
-    }
-    if (ch === 42 && text.charCodeAt(i + 1) === 47) {
-      depth--;
-      i += 2;
-      if (depth === 0) chunkStart = i;
-      continue;
-    }
-    i++;
-  }
-  if (depth === 0 && chunkStart < text.length) {
-    parts.push(text.slice(chunkStart));
-  }
-  return parts.join('');
-}
-
-function extractQuotedSubstringsOnce(text, out) {
-  let i = 0;
-  while (i < text.length) {
-    const ch = text.charCodeAt(i);
-    if (ch === 92 && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === 39) {
-      const start = i + 1;
-      i++;
-      while (i < text.length && text.charCodeAt(i) !== 39) {
-        i++;
-      }
-      if (i < text.length && i > start) {
-        out.push(text.slice(start, i));
-      }
-      i++;
-      continue;
-    }
-    if (ch === 34) {
-      const start = i + 1;
-      i++;
-      let parts = null;
-      let chunkStart = start;
-      while (i < text.length) {
-        const c = text.charCodeAt(i);
-        if (c === 92 && i + 1 < text.length) {
-          const next = text.charCodeAt(i + 1);
-          if (next === 34 || next === 92) {
-            if (parts === null) parts = [];
-            if (i > chunkStart) parts.push(text.slice(chunkStart, i));
-            parts.push(next === 34 ? '"' : '\\');
-            i += 2;
-            chunkStart = i;
-            continue;
-          }
-          i += 2;
-          continue;
-        }
-        if (c === 34) break;
-        i++;
-      }
-      if (i < text.length) {
-        if (parts !== null) {
-          if (i > chunkStart) parts.push(text.slice(chunkStart, i));
-          const joined = parts.join('');
-          if (joined.length > 0) out.push(joined);
-        } else if (i > start) {
-          out.push(text.slice(start, i));
-        }
-      }
-      i++;
-      continue;
-    }
-    i++;
-  }
-}
-
-function extractQuotedSubstrings(text) {
-  if (!text.includes('"') && !text.includes("'")) return [];
-  const level1 = [];
-  extractQuotedSubstringsOnce(text, level1);
-  if (level1.length === 0) return level1;
-  const result = [...level1];
-  for (const sub of level1) {
-    if (sub.includes('"') || sub.includes("'")) {
-      extractQuotedSubstringsOnce(sub, result);
-    }
-  }
-  return result;
-}
-
-function matchesAnySqlRedStop(candidate) {
-  for (const [, rule] of CANARY_SQL_RED_STOP_RULES) {
-    if (matchesRule(rule, candidate)) return true;
-  }
-  const nonNested = stripSqlComments(candidate, { nested: false });
-  if (nonNested !== candidate) {
-    for (const [, rule] of CANARY_SQL_RED_STOP_RULES) {
-      if (matchesRule(rule, nonNested)) return true;
-    }
-  }
-  const nested = stripSqlComments(candidate, { nested: true });
-  if (nested !== candidate && nested !== nonNested) {
-    for (const [, rule] of CANARY_SQL_RED_STOP_RULES) {
-      if (matchesRule(rule, nested)) return true;
-    }
-  }
-  return false;
 }
 
 function normalizeShellContinuations(text) {
@@ -768,6 +565,12 @@ const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(DataView.pr
 const ARRAY_BUFFER_DETACHED_GETTER = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get ?? null;
 
 const URL_HREF_GETTER = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+const URL_SEARCH_PARAMS_SIZE_GETTER = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size')?.get ?? null;
+const HEADERS_HAS = typeof globalThis.Headers === 'function' ? globalThis.Headers.prototype.has : null;
+const ABORT_CONTROLLER_SIGNAL_GETTER = typeof globalThis.AbortController === 'function'
+  ? Object.getOwnPropertyDescriptor(globalThis.AbortController.prototype, 'signal')?.get ?? null : null;
+const ABORT_SIGNAL_ABORTED_GETTER = typeof globalThis.AbortSignal === 'function'
+  ? Object.getOwnPropertyDescriptor(globalThis.AbortSignal.prototype, 'aborted')?.get ?? null : null;
 
 function hasUrlInternalBrand(value) {
   try {
@@ -776,6 +579,36 @@ function hasUrlInternalBrand(value) {
   } catch {
     return false;
   }
+}
+
+function hasHostInternalBrand(value) {
+  if (hasUrlInternalBrand(value)) return true;
+  if (URL_SEARCH_PARAMS_SIZE_GETTER) {
+    try { URL_SEARCH_PARAMS_SIZE_GETTER.call(value); return true; } catch {}
+  }
+  if (HEADERS_HAS) {
+    try { HEADERS_HAS.call(value, 'x'); return true; } catch {}
+  }
+  if (ABORT_CONTROLLER_SIGNAL_GETTER) {
+    try { ABORT_CONTROLLER_SIGNAL_GETTER.call(value); return true; } catch {}
+  }
+  if (ABORT_SIGNAL_ABORTED_GETTER) {
+    try { ABORT_SIGNAL_ABORTED_GETTER.call(value); return true; } catch {}
+  }
+  return false;
+}
+
+function isDisallowedUtilType(value) {
+  return utilTypes.isRegExp(value) || utilTypes.isPromise(value) ||
+    utilTypes.isWeakMap(value) || utilTypes.isWeakSet(value) ||
+    utilTypes.isBoxedPrimitive(value) || utilTypes.isNativeError(value) ||
+    utilTypes.isMapIterator(value) || utilTypes.isSetIterator(value) ||
+    utilTypes.isGeneratorObject(value) || utilTypes.isModuleNamespaceObject(value) ||
+    utilTypes.isKeyObject(value) || utilTypes.isCryptoKey(value) ||
+    utilTypes.isExternal(value) || utilTypes.isArgumentsObject(value) ||
+    utilTypes.isAnyArrayBuffer(value) || utilTypes.isArrayBufferView(value) ||
+    utilTypes.isDataView(value) || utilTypes.isDate(value) ||
+    utilTypes.isMap(value) || utilTypes.isSet(value);
 }
 
 function isArrayBufferDetached(ab) {
@@ -1008,10 +841,7 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
     }
     return;
   }
-  if (!isStrictlyPlainObject(value) || hasUrlInternalBrand(value) ||
-      utilTypes.isRegExp(value) || utilTypes.isPromise(value) ||
-      utilTypes.isWeakMap(value) || utilTypes.isWeakSet(value) ||
-      utilTypes.isBoxedPrimitive(value) || utilTypes.isNativeError(value)) {
+  if (!isStrictlyPlainObject(value) || hasHostInternalBrand(value) || isDisallowedUtilType(value)) {
     hits.add('red_stop_uninspectable');
     return;
   }
@@ -1031,12 +861,80 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
   }
 }
 
+function verifyStructuredCloneableWithoutUrls(root) {
+  // Single O(N) pass over an already-validated acyclic, proxy-free, getter-free graph:
+  // clones maximal URL-free subtrees so WebIDL host objects with swapped prototypes
+  // (e.g. Headers, URLSearchParams, FormData, Request, Response, streams) fail closed
+  // even while legitimate URL instances elsewhere in the graph remain allowed.
+  const containsUrl = new Map();
+  function markUrls(node) {
+    if (node === null || typeof node !== 'object') return false;
+    if (containsUrl.has(node)) return containsUrl.get(node);
+    if (Object.getPrototypeOf(node) === URL.prototype && hasUrlInternalBrand(node)) {
+      containsUrl.set(node, true);
+      return true;
+    }
+    let has = false;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        if (markUrls(node[i])) has = true;
+      }
+    } else if (Object.getPrototypeOf(node) === Map.prototype && utilTypes.isMap(node)) {
+      for (const [k, v] of Map.prototype.entries.call(node)) {
+        if (markUrls(k) || markUrls(v)) has = true;
+      }
+    } else if (Object.getPrototypeOf(node) === Set.prototype && utilTypes.isSet(node)) {
+      for (const v of Set.prototype.values.call(node)) {
+        if (markUrls(v)) has = true;
+      }
+    } else if (isStrictlyPlainObject(node)) {
+      for (const key of Object.getOwnPropertyNames(node)) {
+        if (markUrls(node[key])) has = true;
+      }
+    }
+    containsUrl.set(node, has);
+    return has;
+  }
+  function check(node) {
+    if (node === null || typeof node !== 'object') return;
+    if (!containsUrl.get(node)) {
+      structuredClone(node);
+      return;
+    }
+    if (Object.getPrototypeOf(node) === URL.prototype && hasUrlInternalBrand(node)) return;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) check(node[i]);
+    } else if (Object.getPrototypeOf(node) === Map.prototype && utilTypes.isMap(node)) {
+      for (const [k, v] of Map.prototype.entries.call(node)) { check(k); check(v); }
+    } else if (Object.getPrototypeOf(node) === Set.prototype && utilTypes.isSet(node)) {
+      for (const v of Set.prototype.values.call(node)) check(v);
+    } else if (isStrictlyPlainObject(node)) {
+      for (const key of Object.getOwnPropertyNames(node)) check(node[key]);
+    }
+  }
+  markUrls(root);
+  check(root);
+}
+
 function detectRedStops(target, releaseRef) {
   const hits = new Set();
   const strings = [];
   const seen = new Set();
   collectRedStopSignals(target, strings, hits, seen, 0);
   collectRedStopSignals(releaseRef, strings, hits, seen, 0);
+  if (!hits.has('red_stop_uninspectable')) {
+    // O(N) passes after safe graph validation catch any remaining uncloneable
+    // V8/WebIDL internal-slot objects (WeakRef, FinalizationRegistry, ArrayIterator,
+    // Headers, URLSearchParams, etc.) even if prototype was swapped to Object.prototype.
+    try {
+      v8Serialize(target);
+      v8Serialize(releaseRef);
+      verifyStructuredCloneableWithoutUrls(target);
+      verifyStructuredCloneableWithoutUrls(releaseRef);
+    } catch {
+      hits.add('red_stop_uninspectable');
+    }
+  }
   for (const text of strings) {
     const shellText = normalizeShellContinuations(text);
     for (const [label, rule] of CANARY_RED_STOP_RULES) {
@@ -1046,21 +944,8 @@ function detectRedStops(target, releaseRef) {
       }
     }
     if (!hits.has('destructive_schema_drop')) {
-      const sqlCandidates = new Set([text]);
-      if (shellText !== text) sqlCandidates.add(shellText);
-      for (const sub of extractQuotedSubstrings(text)) {
-        sqlCandidates.add(sub);
-      }
-      if (shellText !== text) {
-        for (const sub of extractQuotedSubstrings(shellText)) {
-          sqlCandidates.add(sub);
-        }
-      }
-      for (const candidate of sqlCandidates) {
-        if (matchesAnySqlRedStop(candidate)) {
-          hits.add('destructive_schema_drop');
-          break;
-        }
+      if (matchesAnySqlRedStop(text) || (shellText !== text && matchesAnySqlRedStop(shellText))) {
+        hits.add('destructive_schema_drop');
       }
     }
   }
