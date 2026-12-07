@@ -661,6 +661,225 @@ test('L2 P0 regression: newer amendment cycle never gets pruned away to verify a
   assert.equal(resolveLatestDecision(undatedRows, 'D-1').status, 'ambiguous');
 });
 
+test('L2 rework regressions: superseded newer cycles fail closed and older peer cycles never override newer revoked UUID', async () => {
+  const { resolveLatestDecision, verifyVerbatimQuote } = await loadDecisionQuote();
+  const idA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const idB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const idC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const idD = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const idR = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const idY = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+
+  // P0 exact reproduction: C active (Nov 19) with newer superseded cyclic A <-> B (Nov 20).
+  const rowC = makeRow({
+    id: idC, portfolioId: 'D-1', decision: 'Use CSV.', status: 'active',
+    superseded_by: null, date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z',
+  });
+  const supA = makeRow({
+    id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'superseded',
+    superseded_by: idB, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z',
+  });
+  const supB = makeRow({
+    id: idB, portfolioId: 'D-1', decision: 'Use JSON.', status: 'superseded',
+    superseded_by: idA, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z',
+  });
+  for (const perm of [[rowC, supA, supB], [supA, supB, rowC], [supB, rowC, supA]]) {
+    assert.equal(resolveLatestDecision(perm, 'D-1').status, 'cycle');
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: 'D-1', quote: 'Use CSV.' }), {
+      ok: false, reason: 'supersede_cycle',
+    });
+    assert.equal(resolveLatestDecision(perm, idC).status, 'cycle');
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: idC, quote: 'Use CSV.' }), {
+      ok: false, reason: 'supersede_cycle',
+    });
+    assert.equal(resolveLatestDecision(perm, idA).status, 'cycle');
+  }
+
+  // Superseded cycle via provenance supersedes (superseded_by: null) and split-date superseded cycle.
+  const supMetaCycle = [
+    rowC,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'superseded', supersedes: idB, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'Use JSON.', status: 'superseded', supersedes: idA, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: supMetaCycle, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'supersede_cycle',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: supMetaCycle, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'supersede_cycle',
+  });
+  const splitDateSupCycle = [
+    rowC,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'superseded', superseded_by: idB, date: '2026-11-18', approved_at: '2026-11-18T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'Use JSON.', status: 'superseded', superseded_by: idA, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: splitDateSupCycle, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'supersede_cycle',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: splitDateSupCycle, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'supersede_cycle',
+  });
+
+  // Newer non-active D-1 rows (revoked, superseded->D-2, unlinked superseded, backdated terminal revoked) never verify older active C.
+  const newerRevoked = [
+    rowC,
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Revoked v2.', status: 'revoked', date: '2026-11-21', approved_at: '2026-11-21T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerRevoked, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerRevoked, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+
+  const newerSupToD2 = [
+    rowC,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'v2', status: 'superseded', superseded_by: idD, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idD, portfolioId: 'D-2', decision: 'Use TOML.', status: 'active', date: '2026-11-21', approved_at: '2026-11-21T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerSupToD2, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idD,
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerSupToD2, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idD,
+  });
+
+  const newerUnlinkedSup = [
+    rowC,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'v2', status: 'superseded', superseded_by: null, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerUnlinkedSup, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: null,
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerUnlinkedSup, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idA,
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerUnlinkedSup, decisionId: idA, quote: 'v2' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: null,
+  });
+
+  // Backdated terminal head inherits cohort recency from newer A -> Y so older C never outranks Y.
+  const backdatedRevoked = [
+    rowC,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'v2', status: 'superseded', superseded_by: idY, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idY, portfolioId: 'D-1', decision: 'Backdated revoked.', status: 'revoked', date: '2026-11-17', approved_at: '2026-11-17T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: backdatedRevoked, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: backdatedRevoked, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: backdatedRevoked, decisionId: idY, quote: 'Backdated revoked.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+
+  const backdatedActive = [
+    rowC,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'v2', status: 'superseded', superseded_by: idY, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idY, portfolioId: 'D-1', decision: 'Backdated active.', status: 'active', date: '2026-11-17', approved_at: '2026-11-17T10:00:00.000Z' }),
+  ];
+  const backdatedOk = verifyVerbatimQuote({ rows: backdatedActive, decisionId: 'D-1', quote: 'Backdated active.' });
+  assert.equal(backdatedOk.ok, true);
+  assert.equal(backdatedOk.decisionId, idY);
+  assert.equal(verifyVerbatimQuote({ rows: backdatedActive, decisionId: idY, quote: 'Backdated active.' }).ok, true);
+  assert.deepEqual(verifyVerbatimQuote({ rows: backdatedActive, decisionId: idC, quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idY,
+  });
+
+  // P1 exact reproduction: R revoked on Nov 21 with no links, older active cycle A <-> B on Nov 20, older active C on Nov 19.
+  const rowR = makeRow({
+    id: idR, portfolioId: 'D-1', decision: 'Revoked latest.', status: 'revoked',
+    superseded_by: null, date: '2026-11-21', approved_at: '2026-11-21T10:00:00.000Z',
+  });
+  const actA = makeRow({
+    id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'active',
+    superseded_by: idB, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z',
+  });
+  const actB = makeRow({
+    id: idB, portfolioId: 'D-1', decision: 'Use JSON.', status: 'active',
+    superseded_by: idA, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z',
+  });
+  for (const perm of [[rowR, actA, actB, rowC], [rowC, actB, actA, rowR], [actA, rowR, rowC, actB]]) {
+    const resolvedR = resolveLatestDecision(perm, idR);
+    assert.equal(resolvedR.status, 'revoked');
+    assert.equal(resolvedR.latest.id, idR);
+    assert.equal(resolvedR.supersededBy, null);
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: idR, quote: 'Revoked latest.' }), {
+      ok: false, reason: 'decision_revoked',
+    });
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: 'D-1', quote: 'Revoked latest.' }), {
+      ok: false, reason: 'decision_revoked',
+    });
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: idC, quote: 'Use CSV.' }), {
+      ok: false, reason: 'decision_revoked',
+    });
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: idA, quote: 'Use YAML.' }), {
+      ok: false, reason: 'supersede_cycle',
+    });
+  }
+
+  // Older tied non-cyclic peers also never override newer revoked R.
+  const olderTiedPeers = [
+    rowR,
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Tie A', status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'Tie B', status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: olderTiedPeers, decisionId: idR, quote: 'Revoked latest.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+
+  // Same-timestamp revoked R tied with cyclic peers stays revoked by UUID while D-1 fails closed as ambiguous.
+  const tiedRevokedCycle = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Revoked tied.', status: 'revoked', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    actA,
+    actB,
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedRevokedCycle, decisionId: idR, quote: 'Revoked tied.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedRevokedCycle, decisionId: 'D-1', quote: 'Revoked tied.' }), {
+    ok: false, reason: 'decision_ambiguous',
+  });
+
+  // Older revoked R (Nov 19) with strictly newer cyclic or tied peers fails closed to cycle / ambiguous.
+  const olderRevokedNewerCycle = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Old revoked.', status: 'revoked', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    actA,
+    actB,
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: olderRevokedNewerCycle, decisionId: idR, quote: 'Old revoked.' }), {
+    ok: false, reason: 'supersede_cycle',
+  });
+  const olderRevokedNewerTie = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Old revoked.', status: 'revoked', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'New A', status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'New B', status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: olderRevokedNewerTie, decisionId: idR, quote: 'Old revoked.' }), {
+    ok: false, reason: 'decision_ambiguous',
+  });
+
+  // Older revoked R (Nov 19) with strictly newer single active peer resolves D-1 to active and R to superseded.
+  const olderRevokedNewerActive = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Old revoked.', status: 'revoked', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Re-adopted.', status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.equal(verifyVerbatimQuote({ rows: olderRevokedNewerActive, decisionId: 'D-1', quote: 'Re-adopted.' }).ok, true);
+  assert.deepEqual(verifyVerbatimQuote({ rows: olderRevokedNewerActive, decisionId: idR, quote: 'Old revoked.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idA,
+  });
+
+  // Out-of-scope cross-project chain where target continues in its own scope still fails closed without dropping rows.
+  const crossScopeOutFallback = [
+    makeRow({ id: idA, portfolioId: 'D-1', scope: 'project:alpha', decision: 'Alpha', status: 'superseded', superseded_by: idB, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', scope: 'project:beta', decision: 'Beta v1', status: 'active', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    makeRow({ id: idC, portfolioId: 'D-1', scope: 'project:beta', decision: 'Beta v2', status: 'active', supersedes: idB, date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: crossScopeOutFallback, decisionId: 'D-1', quote: 'Alpha' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idB,
+  });
+});
+
 test('verifyVerbatimQuote reads directly from SQLite dbPath across active, superseded, and revoked rows', async t => {
   const { verifyVerbatimQuote } = await loadDecisionQuote();
   const root = await mkdtemp(join(tmpdir(), 'df-quote-db-'));

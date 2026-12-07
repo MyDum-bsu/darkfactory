@@ -791,7 +791,7 @@ test('unified ledger rows integrate end-to-end with verbatim quote verification 
   ];
   assert.deepEqual(verifyVerbatimQuote({ rows: tiedCycle, decisionId: 'D-1', quote: 'A' }), { ok: false, reason: 'supersede_cycle' });
 
-  // P0 regression: newer amendment cycle never prunes away to verify an older active quote.
+  // P0 regression: newer amendment cycle (active or superseded) never hides behind an older active row.
   const newerCycleWithOlder = [
     row(u3, 'D-1', 'Use CSV.', { status: 'active', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
     row(u1, 'D-1', 'Use YAML.', { status: 'active', superseded_by: u2, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
@@ -799,4 +799,20 @@ test('unified ledger rows integrate end-to-end with verbatim quote verification 
   ];
   assert.deepEqual(verifyVerbatimQuote({ rows: newerCycleWithOlder, decisionId: 'D-1', quote: 'Use CSV.' }), { ok: false, reason: 'supersede_cycle' });
   assert.deepEqual(verifyVerbatimQuote({ rows: newerCycleWithOlder, decisionId: u3, quote: 'Use CSV.' }), { ok: false, reason: 'supersede_cycle' });
+
+  const newerSupersededCycle = [
+    row(u3, 'D-1', 'Use CSV.', { status: 'active', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    row(u1, 'D-1', 'Use YAML.', { status: 'superseded', superseded_by: u2, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    row(u2, 'D-1', 'Use JSON.', { status: 'superseded', superseded_by: u1, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerSupersededCycle, decisionId: 'D-1', quote: 'Use CSV.' }), { ok: false, reason: 'supersede_cycle' });
+  assert.deepEqual(verifyVerbatimQuote({ rows: newerSupersededCycle, decisionId: u3, quote: 'Use CSV.' }), { ok: false, reason: 'supersede_cycle' });
+
+  // P1 regression: older peer cycle never overrides a newer revoked decision verified by UUID.
+  const u4 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const revokedNewerThanCycle = [
+    row(u4, 'D-1', 'Revoked latest.', { status: 'revoked', date: '2026-11-21', approved_at: '2026-11-21T10:00:00.000Z' }),
+    ...newerCycleWithOlder,
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: revokedNewerThanCycle, decisionId: u4, quote: 'Revoked latest.' }), { ok: false, reason: 'decision_revoked' });
 });
