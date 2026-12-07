@@ -20,7 +20,7 @@ import { resolveFieldPolicy } from './field-mode.mjs';
 import { DEFAULT_PROFILE_RELPATH, parseProjectProfileBytes } from './taste-profile.mjs';
 import { compareAgainstBaseline, extractFailedTests } from './baseline-cache.mjs';
 import { analyzeBlastRadius } from './blast-radius.mjs';
-import { verifyMandatoryProof } from './mandatory-proof.mjs';
+import { summarizeMandatoryProofFailure, verifyMandatoryProof } from './mandatory-proof.mjs';
 import { validateSubmissionNotes } from './scope-fence.mjs';
 
 const HANDOFF_KEYS = [
@@ -766,7 +766,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
       const proof = await ports.proof(binding, profile);
       const ok = verifyMandatoryProof(proof, binding);
       await step('proof', ok, proof);
-      if (!ok) return { status: 'rework', reason: 'mandatory_proof_failed', feedback: { reason: 'mandatory_proof_failed', required: proof?.required } };
+      if (!ok) return { status: 'rework', reason: 'mandatory_proof_failed', feedback: { reason: 'mandatory_proof_failed', required: proof?.required, ...summarizeMandatoryProofFailure(proof) } };
       loc = { ...loc, proof };
     } catch (error) {
       await step('proof', false, messageOf(error));

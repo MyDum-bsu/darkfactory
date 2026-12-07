@@ -1104,3 +1104,19 @@ test('hc observe uses duration_ms when terminal start or finish is absent', asyn
     assert.equal(observed.durationMs, 450);
   }
 });
+
+test("hc feedback returns delivered:false when hc send explicitly reports started:false", async () => {
+  const { exec } = hcMock(async (command, argv) => {
+    if (argv[0] === "send") return { stdout: JSON.stringify({ turn: 1, started: false, status: "idle" }) };
+    return { stdout: JSON.stringify({}) };
+  });
+  const runtime = createWorkerRuntime({ kind: "hc", exec });
+  const result = await runtime.feedback({ runtimeId: "df-1-abcdef0123", message: "rework" });
+  assert.deepEqual(result, {
+    delivered: false,
+    reason: "hc_send_not_started",
+    turn: 1,
+    started: false,
+    status: "idle",
+  });
+});

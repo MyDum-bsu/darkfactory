@@ -1207,3 +1207,23 @@ test('acceptHeld verifies dual acceptedDigests on seal while still failing on li
   assert.equal(driftForeign.outcome, 'hold');
   assert.equal(driftForeign.reason, 'policy_digest_drift');
 });
+
+test("mandatory_proof_failed feedback includes structured CRAP failure summary", async t => {
+  const { summarizeMandatoryProofFailure } = await import("./mandatory-proof.mjs");
+  const { verifyCandidate } = await import("./acceptance.mjs");
+  const sha = "a".repeat(40);
+  const base = "b".repeat(40);
+  const proof = {
+    sha, base_sha: base,
+    plan: { changedPaths: ["src/a.mjs"], high: false },
+    required: ["crap"],
+    crap: {
+      ok: false, sha, base_sha: base,
+      functions: [{ path: "src/a.mjs", name: "bigFn", start: 12, complexity: 9, coverage: 0, crap: 90 }],
+    },
+  };
+  const summary = summarizeMandatoryProofFailure(proof);
+  assert.equal(summary.crap.failedFunctions.length, 1);
+  assert.equal(summary.crap.failedFunctions[0].name, "bigFn");
+  assert.equal(summary.crap.failedFunctions[0].crap, 90);
+});

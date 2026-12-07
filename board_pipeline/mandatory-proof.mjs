@@ -1,5 +1,5 @@
 // Trusted L1 orchestration. The worker supplies neither commands nor gate receipts.
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
@@ -13,6 +13,8 @@ import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
 const fail = reason => { throw new Error(reason); };
 const jsSource = p => /\.[cm]?js$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?js$/.test(p);
 const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
+const isSafeNodeTest = p => typeof p === 'string' && /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?js$/.test(p) &&
+  !p.split('/').some(seg => seg === '.' || seg === '..');
 
 export async function proofPlanFor(binding) {
   const { changedPaths, changedLines, binary } = await reviewDiffStats(binding);
@@ -23,7 +25,15 @@ export async function proofPlanFor(binding) {
     await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), root);
     const report = analyzeBlastRadius({ repoRoot: root, changedPaths });
     const high = needsPanel({ binary, changedLines, blastRadius: report }) || changedPaths.some(core);
-    return { ...diffTestPlan(report, binary), changedPaths, high };
+    const changedTestPaths = [];
+    for (const p of changedPaths) {
+      if (!isSafeNodeTest(p)) continue;
+      try {
+        const st = await lstat(join(root, p));
+        if (st.isFile() && !st.isSymbolicLink()) changedTestPaths.push(p);
+      } catch { /* deleted or absent in candidate */ }
+    }
+    return { ...diffTestPlan(report, binary), changedPaths, changedTestPaths, high };
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
@@ -50,7 +60,9 @@ export async function approvedTests(profile, binding, git, plan, recipe) {
     else fail('proof_test_list_required');
   }
   const changedPool = new Set([...tests, ...packageTests]);
-  const changedTests = plan.changedPaths.filter(p => changedPool.has(p));
+  const changedTests = Array.isArray(plan.changedTestPaths)
+    ? plan.changedTestPaths.filter(isSafeNodeTest)
+    : plan.changedPaths.filter(p => changedPool.has(p) || isSafeNodeTest(p));
   const scoped = [...new Set([...tests.filter(t => plan.affectedTests.includes(t)), ...changedTests])];
   const selected = scoped.length ? scoped : tests;
   nodeTestArgv(selected);
@@ -131,6 +143,34 @@ export async function mandatoryProof(binding, profile, io) {
     proof.tlc = await tlcProof(binding, profile, models, io);
   }
   return proof;
+}
+
+const crapFunctionPasses = f => Number.isFinite(f?.crap) && f.crap >= 0 &&
+  (f.crap <= 30 || (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 &&
+    Number.isSafeInteger(f.complexity) && f.complexity <= f.legacyBaseComplexity + 2));
+
+export function summarizeMandatoryProofFailure(proof) {
+  const out = {};
+  if (proof?.crap && proof.crap.ok !== true) {
+    const failedFunctions = (Array.isArray(proof.crap.functions) ? proof.crap.functions : [])
+      .filter(f => !crapFunctionPasses(f))
+      .slice(0, 10)
+      .map(f => ({
+        path: f.path, name: f.name, start: f.start, complexity: f.complexity,
+        coverage: f.coverage, crap: f.crap,
+        ...(f.legacyBaseComplexity === undefined ? {} : { legacyBaseComplexity: f.legacyBaseComplexity }),
+      }));
+    out.crap = { ok: false, failedFunctions };
+  }
+  if (proof?.mutation && proof.mutation.ok !== true) {
+    const killed = Number.isSafeInteger(proof.mutation.killed) ? proof.mutation.killed : 0;
+    const total = Number.isSafeInteger(proof.mutation.total) ? proof.mutation.total : 0;
+    out.mutation = { ok: false, killed, total, rate: total > 0 ? Number((killed / total).toFixed(3)) : 0 };
+  }
+  if (proof?.tlc && proof.tlc.ok !== true) {
+    out.tlc = { ok: false };
+  }
+  return out;
 }
 
 export function verifyMandatoryProof(proof, binding) {

@@ -11,6 +11,14 @@ import { deterministicRuntimeId, workerProgress } from './worker-runtime.mjs';
 
 const sha256Utf8 = value => createHash('sha256').update(Buffer.from(value, 'utf8')).digest('hex');
 
+function formatExitedTurn(observed, after, measured) {
+  const out = { turnSeq: after + 1, completed: false, state: 'exited', ...measured };
+  for (const key of ['exitCode', 'tail', 'workerStoppedEvidence', 'workerBoundEvidence', 'sessionId', 'reason']) {
+    if (observed[key] !== undefined) out[key] = observed[key];
+  }
+  return out;
+}
+
 export function resolveWorkerRuntimeKind({ cliRuntime, policy, env } = {}) {
   // Дефолт — herdr-core (hc); bb остаётся явным opt-in через --runtime bb,
   // policy.workerRuntime='bb' или DF_WORKER_RUNTIME=bb.
@@ -155,7 +163,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       if (delivered?.delivered === true && typeof telemetry?.workerResume === 'function') {
         telemetry.workerResume({ subject: packet.attempt });
       }
-      return { confirmed: delivered?.delivered === true };
+      return { confirmed: delivered?.delivered === true,
+        ...(delivered?.started === false ? { notStarted: true } : {}) };
     },
     async observeTurn({ runtimeId, after = 0, attempt } = {}) {
       let observed;
@@ -190,7 +199,9 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
           ...measuredTelemetry(observed) };
       }
       const observedTurn = Number.isSafeInteger(observed.turn) ? observed.turn : null;
-      if (observedTurn !== null && observedTurn <= after) return undefined;
+      if (observedTurn !== null && observedTurn <= after) {
+        return observed.state === 'exited' ? formatExitedTurn(observed, after, measuredTelemetry(observed)) : undefined;
+      }
       if (observedTurn === null && activity.seenActive !== true && after !== 0 &&
           !(attempt !== undefined && observed.workerStoppedEvidence === true)) {
         // hc-наблюдение без счётчика хода не различает новый и уже учтённый

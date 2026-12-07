@@ -71,3 +71,54 @@ test('CRAP: approvedTests prefers Docker-safe recipe.argv over host-only package
   ]);
   assert.equal(selected.includes('board_pipeline/pipeline.test.mjs'), false);
 });
+
+test("CRAP: approvedTests includes newly added in-scope test files even when profile.proofTests is pinned", async () => {
+  const { approvedTests } = await import(new URL("./mandatory-proof.mjs", import.meta.url));
+  const git = async () => "";
+  const selected = await approvedTests(
+    { proofTests: ["board_pipeline/controller.test.mjs"] },
+    { base_sha: "a".repeat(40) },
+    git,
+    {
+      changedPaths: [
+        "board_pipeline/decision-quote.mjs",
+        "board_pipeline/decision-quote.test.mjs",
+        "ops/local/import-owner-decisions.mjs",
+        "ops/local/import-owner-decisions.test.mjs",
+        "board_pipeline/deleted-old.test.mjs",
+      ],
+      changedTestPaths: [
+        "board_pipeline/decision-quote.test.mjs",
+        "ops/local/import-owner-decisions.test.mjs",
+      ],
+      affectedTests: ["board_pipeline/controller.test.mjs"],
+    },
+    null,
+  );
+  assert.deepEqual(selected, [
+    "board_pipeline/controller.test.mjs",
+    "board_pipeline/decision-quote.test.mjs",
+    "ops/local/import-owner-decisions.test.mjs",
+  ]);
+  assert.equal(selected.includes("board_pipeline/deleted-old.test.mjs"), false);
+});
+
+test("CRAP: summarizeMandatoryProofFailure returns failing CRAP functions and mutation kill stats", async () => {
+  const { summarizeMandatoryProofFailure } = await import(new URL("./mandatory-proof.mjs", import.meta.url));
+  const summary = summarizeMandatoryProofFailure({
+    crap: {
+      ok: false,
+      functions: [
+        { path: "a.mjs", name: "okFn", start: 1, complexity: 3, coverage: 1, crap: 3 },
+        { path: "a.mjs", name: "legacyOk", start: 10, complexity: 42, coverage: 0, crap: 1806, legacyBaseComplexity: 41 },
+        { path: "a.mjs", name: "legacyGrew", start: 50, complexity: 46, coverage: 0, crap: 2162, legacyBaseComplexity: 41 },
+        { path: "b.mjs", name: "uncovered", start: 5, complexity: 8, coverage: 0, crap: 72 },
+      ],
+    },
+    mutation: { ok: false, killed: 7, total: 10 },
+  });
+  assert.equal(summary.crap.ok, false);
+  assert.deepEqual(summary.crap.failedFunctions.map(f => f.name), ["legacyGrew", "uncovered"]);
+  assert.equal(summary.crap.failedFunctions[0].legacyBaseComplexity, 41);
+  assert.deepEqual(summary.mutation, { ok: false, killed: 7, total: 10, rate: 0.7 });
+});

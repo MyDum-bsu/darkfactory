@@ -281,6 +281,37 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // Unconfirmed external effects never become another spawn, tell or settle on restart.
 // workerSelector (опционально, обратная совместимость) реализует политику выбора
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
+async function deliverReworkFeedback({
+  fresh, packet, workerRuntime, record, attempt, submission, feedbackId, turnSeq,
+  save, leaseAlive, lostLease, reconcileInFlight, confirmedThreadId,
+}) {
+  const launchFresh = async () => {
+    const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
+    if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
+    await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
+    return null;
+  };
+  if (fresh) return launchFresh();
+  const sent = await workerRuntime.feedback(packet).catch(() => null);
+  if (sent?.confirmed) {
+    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    return null;
+  }
+  if (sent?.notStarted !== true || typeof workerRuntime.freshRework !== 'function') return reconcileInFlight();
+  const reconciled = typeof workerRuntime.reconcileFeedback === 'function'
+    ? await workerRuntime.reconcileFeedback({ attempt, feedbackId, threadId: record.threadId, afterSeq: turnSeq }).catch(() => null)
+    : { status: 'empty' };
+  if (!await leaseAlive()) return lostLease();
+  if (reconciled?.status === 'delivered') {
+    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId, confirmed: 'reconciled' } });
+    return null;
+  }
+  await save({ phase: 'returning', feedbackId,
+    intent: { kind: 'fresh_rework', attemptId: record.attemptId, epoch: attempt.epoch,
+      feedbackId, sha: submission.candidate_sha, turnSeq } });
+  return launchFresh();
+}
+
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, pilotPorts, decisionLedger, eventBus, splitBoard,
   scopeJudge, auditScopeGrant,
@@ -1789,15 +1820,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         feedbackId, sha: submission.candidate_sha, turnSeq },
       ...(roundsHistory ? { roundsHistory } : {}), arbitrationUsed });
     const packet = { attempt, feedbackId, sha: submission.candidate_sha, reason: feedbackReason, evidence: feedbackEvidence };
-    if (fresh) {
-      const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
-      if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
-      await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
-    } else {
-      const sent = await workerRuntime.feedback(packet).catch(() => null);
-      if (!sent?.confirmed) return reconcileInFlight();
-      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
-    }
+    const stopped = await deliverReworkFeedback({
+      fresh, packet, workerRuntime, record, attempt, submission, feedbackId, turnSeq,
+      save, leaseAlive, lostLease, reconcileInFlight, confirmedThreadId,
+    });
+    if (stopped) return stopped;
     eventBus?.emit({ kind: 'rework', phase: 'working', task_id: attempt.task_id,
       attempt_id: attempt.attempt_id, epoch: attempt.epoch, reason: feedbackReason,
       round: roundsHistory?.filter(r => r.gate === 'l2').length ?? null });

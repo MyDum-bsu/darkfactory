@@ -630,7 +630,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
             info.labels?.['darkfactory.attempt'] !== input.attemptId || info.labels?.['darkfactory.executor'] !== built.command) {
           fail('hc_prompt_target_mismatch');
         }
-        await feedbackHc(terminalId, built.initialInput);
+        const initialSent = await feedbackHc(terminalId, built.initialInput);
+        if (initialSent.delivered !== true) fail('hc_prompt_not_started');
       } catch (error) {
         // Release the launched address without replacing the original delivery error.
         try { await stopHc(terminalId); } catch { /* best effort */ }
@@ -846,7 +847,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
 
   async function feedbackHc(runtimeId, message) {
     const sent = await hc(['send', '--json', '--', runtimeId, message], { timeout: 15_000 });
-    return Object.freeze({ delivered: true,
+    const delivered = sent.started !== false;
+    return Object.freeze({ delivered,
+      ...(delivered ? {} : { reason: 'hc_send_not_started' }),
       ...(sent.turn === undefined ? {} : { turn: sent.turn }),
       ...(sent.started === undefined ? {} : { started: sent.started }),
       ...(sent.status === undefined ? {} : { status: sent.status }) });

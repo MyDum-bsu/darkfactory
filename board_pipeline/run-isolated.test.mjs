@@ -2160,3 +2160,21 @@ test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and
   await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: join(ops, 'missing.json') }, { tree, inbox }),
     /path_missing/);
 });
+
+test("portable transport propagates notStarted on hc feedback and fails fast when an exited terminal has turn <= after", async () => {
+  const runtime = {
+    probeAvailability: async () => ({ status: "available" }),
+    spawn: async input => ({ runtimeId: input.runtimeId }),
+    feedback: async () => ({ delivered: false, reason: "hc_send_not_started", started: false, turn: 1, status: "idle" }),
+    observe: async () => ({ state: "exited", exitCode: 0, turn: 1, workerStoppedEvidence: true }),
+  };
+  const transport = buildWorkerTransport({ kind: "hc",
+    policy: { bb: { provider: "acp-antigravity-acp", model: "gemini-4-neon" }, route: {} },
+    runtime, bbTransport: {}, prepareSpawn: async () => "/tmp/prompt", prepareFeedback: async () => "rework" });
+  const attempt = { task_id: "7777", epoch: 1, attempt_id: "attempt-exited" };
+  const runtimeId = deterministicRuntimeId("hc", attempt.task_id, attempt.attempt_id);
+  const sent = await transport.feedback({ attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: "fb-1" });
+  assert.deepEqual(sent, { confirmed: false, notStarted: true });
+  const obs = await transport.observeTurn({ runtimeId, after: 1, attempt });
+  assert.deepEqual(obs, { turnSeq: 2, completed: false, state: "exited", exitCode: 0, workerStoppedEvidence: true });
+});

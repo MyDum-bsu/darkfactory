@@ -3203,3 +3203,32 @@ test('quota wake fails closed on candidate drift and does not invoke L2', async 
   assert.equal(calls, 1);
   assert.equal(x.effects.spawn, 1);
 });
+
+test("unstarted rework feedback falls back to freshRework when reconcileFeedback confirms empty delivery", async t => {
+  const x = await lab(t);
+  const replacements = [];
+  let reconcileResult = { status: "empty" };
+  x.cfg.bb.feedback = async packet => { x.effects.feedback.push(packet); return { confirmed: false, notStarted: true }; };
+  x.cfg.bb.reconcileFeedback = async () => reconcileResult;
+  x.cfg.bb.freshRework = async packet => { replacements.push(packet); return { threadId: "thr_freshrecover" }; };
+  await x.tick();
+  x.submit(BAD1);
+  const out = await x.tick();
+  assert.equal(out.phase, "working");
+  assert.equal(replacements.length, 1);
+  assert.equal((await x.cfg.state.load()).threadId, "thr_freshrecover");
+  assert.equal((await x.cfg.state.load()).turnSeq, 0);
+
+  // If reconcileFeedback proves delivery actually landed, do NOT respawn.
+  const x2 = await lab(t);
+  const replacements2 = [];
+  x2.cfg.bb.feedback = async packet => { x2.effects.feedback.push(packet); return { confirmed: false, notStarted: true }; };
+  x2.cfg.bb.reconcileFeedback = async () => ({ status: "delivered", turn: 2 });
+  x2.cfg.bb.freshRework = async packet => { replacements2.push(packet); return { threadId: "thr_never" }; };
+  await x2.tick();
+  x2.submit(BAD1);
+  const out2 = await x2.tick();
+  assert.equal(out2.phase, "working");
+  assert.equal(replacements2.length, 0);
+  assert.equal((await x2.cfg.state.load()).threadId, "thr_fixture");
+});
