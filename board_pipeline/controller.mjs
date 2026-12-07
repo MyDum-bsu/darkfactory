@@ -297,15 +297,17 @@ async function deliverReworkFeedback({
     await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
     return null;
   }
-  if (sent?.notStarted !== true || typeof workerRuntime.freshRework !== 'function') return reconcileInFlight();
-  const reconciled = typeof workerRuntime.reconcileFeedback === 'function'
-    ? await workerRuntime.reconcileFeedback({ attempt, feedbackId, threadId: record.threadId, afterSeq: turnSeq }).catch(() => null)
-    : { status: 'empty' };
+  if (sent?.notStarted !== true || typeof workerRuntime.freshRework !== 'function' ||
+      typeof workerRuntime.reconcileFeedback !== 'function') return reconcileInFlight();
+  const reconciled = await workerRuntime.reconcileFeedback({
+    attempt, feedbackId, threadId: record.threadId, afterSeq: turnSeq,
+  }).catch(() => null);
   if (!await leaseAlive()) return lostLease();
   if (reconciled?.status === 'delivered') {
     await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId, confirmed: 'reconciled' } });
     return null;
   }
+  if (reconciled?.status !== 'empty') return reconcileInFlight();
   await save({ phase: 'returning', feedbackId,
     intent: { kind: 'fresh_rework', attemptId: record.attemptId, epoch: attempt.epoch,
       feedbackId, sha: submission.candidate_sha, turnSeq } });

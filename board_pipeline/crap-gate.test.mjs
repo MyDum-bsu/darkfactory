@@ -173,3 +173,106 @@ test("CRAP/runGateJob: classifies mutant container timeout/OOM as killedByTimeou
   assert.equal(out.mut.killedByTimeout, true);
   assert.ok(observedTimeouts[1] <= 30000, `expected tight mutant timeout <=30s, got ${observedTimeouts[1]}`);
 });
+
+test('CRAP: approvedTests preserves full approved suite when affectedTests is empty or plan.suite is full', async () => {
+  const { approvedTests } = await import(new URL('./mandatory-proof.mjs', import.meta.url));
+  const git = async () => '';
+  const pinned = ['board_pipeline/controller.test.mjs', 'board_pipeline/runtime.test.mjs'];
+
+  const noAffected = await approvedTests(
+    { proofTests: pinned },
+    { base_sha: 'a'.repeat(40) },
+    git,
+    {
+      suite: 'targeted',
+      changedPaths: ['board_pipeline/core.mjs', 'board_pipeline/new-feature.test.mjs'],
+      changedTestPaths: ['board_pipeline/new-feature.test.mjs'],
+      affectedTests: [],
+    },
+    null,
+  );
+  assert.deepEqual(noAffected, [
+    'board_pipeline/controller.test.mjs',
+    'board_pipeline/runtime.test.mjs',
+    'board_pipeline/new-feature.test.mjs',
+  ]);
+
+  const fullSuite = await approvedTests(
+    { proofTests: pinned },
+    { base_sha: 'a'.repeat(40) },
+    git,
+    {
+      suite: 'full',
+      changedPaths: ['board_pipeline/controller.mjs', 'board_pipeline/new-feature.test.mjs'],
+      changedTestPaths: ['board_pipeline/new-feature.test.mjs'],
+      affectedTests: ['board_pipeline/controller.test.mjs'],
+    },
+    null,
+  );
+  assert.deepEqual(fullSuite, [
+    'board_pipeline/controller.test.mjs',
+    'board_pipeline/runtime.test.mjs',
+    'board_pipeline/new-feature.test.mjs',
+  ]);
+});
+
+test('CRAP/runGateJob: counts proven Docker OOMKilled=true as killedByTimeout, fails closed on external SIGKILL or empty exit 1', async t => {
+  const { runGateJob } = await import(gate);
+  const { mkdtemp, mkdir, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'mut-oom-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'repo'), journal = join(root, 'journal');
+  await mkdir(worktree); await mkdir(journal);
+  const git = async (...args) => (await exec('git', ['-C', worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+  await git('init', '-q'); await git('commit', '--allow-empty', '-qm', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+  await writeFile(join(worktree, 'loop.mjs'), 'export const f = x => x > 0;\n');
+  await git('add', '.'); await git('commit', '-qm', 'cand');
+  const job = { worktree, journal, base_sha, candidate_sha: await git('rev-parse', 'HEAD'), task_id: '9002',
+    image: `sha256:${'c'.repeat(64)}`, tests: ['loop.test.mjs'], timeoutMs: 120000 };
+
+  const makeRunner = (mode) => {
+    let runCount = 0;
+    return async (_bin, args) => {
+      if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+      if (args[0] === 'rm') return { stdout: '' };
+      if (args[0] === 'inspect') return { stdout: mode === 'oom_true' ? 'true\n' : 'false\n', stderr: '' };
+      runCount++;
+      if (runCount === 1) return { stdout: JSON.stringify({ passed: 2, assertionFailure: false }) + '\n', stderr: '' };
+      if (mode === 'oom_true' || mode === 'oom_false') {
+        throw Object.assign(new Error('Exited 137'), { code: 137, killed: false, signal: null, stdout: '', stderr: '' });
+      }
+      throw Object.assign(new Error('Exited 1'), { code: 1, killed: false, signal: null, stdout: '', stderr: '' });
+    };
+  };
+
+  // 1. Proven cgroup OOMKilled=true on mutant -> killedByTimeout
+  const oomRes = await runGateJob(job, async (_subject, run) => {
+    await run({});
+    return { ok: true, mut: await run({ mutant: { path: 'loop.mjs', line: 1, original: '>', replacement: '>=' }, preload: '' }) };
+  }, { execDocker: makeRunner('oom_true') });
+  assert.equal(oomRes.mut.killedByTimeout, true);
+
+  // 2. External SIGKILL (exit 137, OOMKilled=false) -> fail closed (gate_sandbox_failed)
+  await assert.rejects(
+    runGateJob(job, async (_subject, run) => {
+      await run({});
+      return run({ mutant: { path: 'loop.mjs', line: 1, original: '>', replacement: '>=' }, preload: '' });
+    }, { execDocker: makeRunner('oom_false') }),
+    /gate_sandbox_failed/,
+  );
+
+  // 3. Empty exit 1 without timeout or OOM -> fail closed (gate_report_missing)
+  await assert.rejects(
+    runGateJob(job, async (_subject, run) => {
+      await run({});
+      return run({ mutant: { path: 'loop.mjs', line: 1, original: '>', replacement: '>=' }, preload: '' });
+    }, { execDocker: makeRunner('empty_exit_1') }),
+    /gate_report_missing/,
+  );
+});

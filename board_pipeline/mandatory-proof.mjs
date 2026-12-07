@@ -63,8 +63,9 @@ export async function approvedTests(profile, binding, git, plan, recipe) {
   const changedTests = Array.isArray(plan.changedTestPaths)
     ? plan.changedTestPaths.filter(isSafeNodeTest)
     : plan.changedPaths.filter(p => changedPool.has(p) || isSafeNodeTest(p));
-  const scoped = [...new Set([...tests.filter(t => plan.affectedTests.includes(t)), ...changedTests])];
-  const selected = scoped.length ? scoped : tests;
+  const approvedAffected = tests.filter(t => plan.affectedTests.includes(t));
+  const baseSelected = (plan.suite === 'full' || !approvedAffected.length) ? tests : approvedAffected;
+  const selected = [...new Set([...baseSelected, ...changedTests])];
   nodeTestArgv(selected);
   return selected;
 }

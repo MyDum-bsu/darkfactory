@@ -261,7 +261,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       let observed;
       try { observed = await runtime.observe({ runtimeId }); } catch { observed = null; }
-      if (!observed) return { status: 'empty' };
+      if (!observed) return { status: 'unknown' };
       const tail = typeof observed.tail === 'string' ? observed.tail : '';
       const marked = hasFeedbackHeader(tail, feedbackId) || tail.includes(feedbackId);
       const advanced = Number.isSafeInteger(observed.turn) && Number.isSafeInteger(afterSeq) &&

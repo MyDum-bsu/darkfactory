@@ -245,3 +245,107 @@ test('ontoship OKF frontmatter: query, health, stale_doc, broken_code_link, toc,
   assert.match(htmlText, /Billing Architecture/);
   assert.doesNotMatch(htmlText, /https?:\/\/cdn/i);
 });
+
+test('gitmark P0/P1/P2: symlink write confinement, block-form typed links, boolean count-by, and safe HTML script JSON', async () => {
+  const { symlink, readFile, access } = await import('node:fs/promises');
+  const { dirname } = await import('node:path');
+  const put = async (dir, rel, text) => {
+    const full = join(dir, rel);
+    await mkdir(dirname(full), { recursive: true });
+    await writeFile(full, text);
+  };
+  const outer = await mkdtemp(join(tmpdir(), 'gitmark-l2-outer-'));
+  const root = join(outer, 'repo');
+  const victimDir = join(outer, 'victim-dir');
+  const victimFile = join(outer, 'victim.txt');
+  await mkdir(root, { recursive: true });
+  await mkdir(victimDir, { recursive: true });
+  await writeFile(victimFile, 'DO_NOT_TOUCH\n');
+
+  // 1. Block-form YAML typed links + dangerous HTML script title + non-stale doc
+  await put(root, 'docs/block-link.md', [
+    '---',
+    'node_type: decision',
+    'title: "Break <!-- <script>alert(1)</script> & line"',
+    'service: core',
+    'status: active',
+    'stale_after: 2099-01-01',
+    'links:',
+    '  documents:',
+    '    - ../src/missing-block.mjs',
+    '---',
+    '# Block Link Doc',
+    '',
+    'Body with <!-- <script>tag</script> --> text.',
+    '',
+  ].join('\n'));
+  await put(root, 'docs/stale-doc.md', [
+    '---',
+    'node_type: runbook',
+    'title: Stale One',
+    'service: ops',
+    'status: active',
+    'stale_after: 2020-01-01',
+    '---',
+    '# Stale One',
+    '',
+  ].join('\n'));
+
+  // P1 #5: block-form links.documents missing target is caught by lint --ontology
+  const lintRes = await run(['lint', root, '--ontology', '--json']);
+  assert.equal(lintRes.code, 1);
+  const rules = JSON.parse(lintRes.stdout).violations.map(v => `${v.rule}:${v.path}`);
+  assert.ok(rules.includes('broken_code_link:docs/block-link.md'));
+
+  // P2 #6: query --count-by stale maps False -> 'false' and True -> 'true' (never '(none)')
+  const cntRes = await run(['query', root, '--count-by', 'stale', '--json']);
+  assert.equal(cntRes.code, 0);
+  const counts = JSON.parse(cntRes.stdout).counts;
+  assert.equal(counts.false, 1);
+  assert.equal(counts.true, 1);
+  assert.equal(counts['(none)'], undefined);
+
+  // P2 #7: map escapes <, >, & inside inline <script> JSON so <!-- <script> cannot break HTML
+  const safeOut = join(outer, 'safe-map.html');
+  const safeMap = await run(['map', root, '-o', safeOut, '--json']);
+  assert.equal(safeMap.code, 0);
+  const html = await readFile(safeOut, 'utf8');
+  const m = html.match(/const DATA = (\{[\s\S]*?\});\n/);
+  assert.ok(m, 'DATA assignment must exist');
+  assert.equal(m[1].includes('<!--'), false, 'raw HTML comment opener must be escaped');
+  assert.equal(m[1].includes('<script'), false, 'raw script tag must be escaped');
+  assert.equal(m[1].includes('</script'), false, 'raw closing script tag must be escaped');
+  const parsed = JSON.parse(m[1]);
+  assert.ok(parsed.nodes.some(n => n.title === 'Break <!-- <script>alert(1)</script> & line'));
+
+  // P0 #1a: attrs --write refuses symlinked .gitattributes without modifying external target
+  await symlink(victimFile, join(root, '.gitattributes'));
+  const attrsBad = await run(['attrs', root, '--write', '--json']);
+  assert.equal(attrsBad.code, 2);
+  assert.match(attrsBad.stdout, /symlink_refused/);
+  assert.equal(await readFile(victimFile, 'utf8'), 'DO_NOT_TOUCH\n');
+
+  // P0 #1b: default map refuses symlinked .gitmark directory without writing outside repo
+  await symlink(victimDir, join(root, '.gitmark'));
+  const mapDirBad = await run(['map', root, '--json']);
+  assert.equal(mapDirBad.code, 2);
+  assert.match(mapDirBad.stdout, /symlink_refused/);
+  await assert.rejects(() => access(join(victimDir, 'docs-map.html')));
+
+  // P0 #1c: default map refuses symlinked .gitmark/docs-map.html leaf without touching external file
+  const { unlink } = await import('node:fs/promises');
+  await unlink(join(root, '.gitmark'));
+  await mkdir(join(root, '.gitmark'), { recursive: true });
+  await symlink(victimFile, join(root, '.gitmark', 'docs-map.html'));
+  const mapLeafBad = await run(['map', root, '--json']);
+  assert.equal(mapLeafBad.code, 2);
+  assert.match(mapLeafBad.stdout, /symlink_refused/);
+  assert.equal(await readFile(victimFile, 'utf8'), 'DO_NOT_TOUCH\n');
+
+  // P0 #1d: toc --write never modifies an external README via symlink
+  const victimReadme = join(outer, 'victim-readme.md');
+  await writeFile(victimReadme, '# Victim\n\n<!-- gitmark:toc -->\nold\n<!-- /gitmark:toc -->\n');
+  await symlink(victimReadme, join(root, 'docs', 'README.md'));
+  await run(['toc', root, '--write', '--json']);
+  assert.equal(await readFile(victimReadme, 'utf8'), '# Victim\n\n<!-- gitmark:toc -->\nold\n<!-- /gitmark:toc -->\n');
+});

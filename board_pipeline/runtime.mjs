@@ -420,7 +420,7 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
       await chmod(source, 0o755);
       await unpackExact(handoff.worktree, handoff.candidate_sha, archive, source);
       const extras = await sandboxExtras(effective, source);
-      const args = ['run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only',
+      const args = ['run', '--name', name, '--pull=never', '--network=none', '--read-only',
         '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=65534:65534',
         '--pids-limit=256', '--memory=2g', '--memory-swap=2g', '--cpus=2',
         '--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=256m', '-e', 'HOME=/tmp',
@@ -429,6 +429,7 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
       let output;
       let exit = 0;
       let timedOut = false;
+      let oomKilled = false;
       await beforeEffect?.();
       try {
         const run = await dockerExec('docker', args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
@@ -437,6 +438,16 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
         timedOut = error?.killed === true && (error?.signal === 'SIGTERM' || error?.signal === 'SIGKILL');
         exit = typeof error.code === 'number' ? error.code : null;
         output = `${error.stdout ?? ''}${error.stderr ?? ''}`;
+        if (!timedOut && exit === 137) {
+          try {
+            const inspected = await dockerExec('docker', ['inspect', '--format', '{{.State.OOMKilled}}', name], {
+              timeout: 5_000,
+            });
+            oomKilled = String(inspected.stdout ?? '').trim() === 'true';
+          } catch {
+            oomKilled = false;
+          }
+        }
       } finally {
         await cleanupContainer(name, dockerExec);
       }
@@ -445,6 +456,7 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
       return {
         sha: handoff.candidate_sha, ok: exit === 0,
         ...(timedOut ? { timedOut: true } : {}),
+        ...(oomKilled ? { oomKilled: true } : {}),
         evidence: { file, sha256: createHash('sha256').update(output).digest('hex'), exit },
       };
     } finally {

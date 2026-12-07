@@ -19,11 +19,13 @@ argparse, tarfile, tempfile, collections).
 import argparse
 import collections
 import datetime
+import errno
 import html
 import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -311,6 +313,7 @@ def parse_frontmatter(text: str):
     body = '\n'.join(lines[end_idx + 1:])
     meta = {}
     section = None
+    link_key = None
     for raw_line in fm_lines:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith('#'):
@@ -322,6 +325,7 @@ def parse_frontmatter(text: str):
             key = key.strip()
             val = rest.strip()
             section = None
+            link_key = None
             if not val:
                 if key in ('links', 'generated'):
                     meta[key] = {}
@@ -338,9 +342,16 @@ def parse_frontmatter(text: str):
             else:
                 val = re.sub(r'\s+#.*$', '', val).strip()
                 meta[key] = _unquote(val)
+        elif section == 'links' and stripped.startswith('-'):
+            if link_key:
+                raw_item = re.sub(r'\s+#.*$', '', stripped[1:].strip()).strip()
+                item = _unquote(raw_item)
+                if item:
+                    meta.setdefault('links', {}).setdefault(link_key, []).append(item)
         elif section == 'links' and ':' in stripped:
             lk, lv = stripped.split(':', 1)
-            meta.setdefault('links', {})[lk.strip()] = _parse_inline_list(lv)
+            link_key = lk.strip()
+            meta.setdefault('links', {})[link_key] = _parse_inline_list(lv)
         elif section == 'generated' and ':' in stripped:
             gk, gv = stripped.split(':', 1)
             meta.setdefault('generated', {})[gk.strip()] = _unquote(gv)
@@ -683,12 +694,20 @@ def _match_expr(doc: dict, expr: str) -> bool:
     return expr.lower() in doc['path'].lower()
 
 
+def _format_count_value(val) -> str:
+    if val is None or val == '':
+        return '(none)'
+    if isinstance(val, bool):
+        return 'true' if val else 'false'
+    return str(val)
+
+
 def cmd_query(root: Path, conds: list, count_by: str = None):
     docs = scan_markdown_kb(root)
     matched = [d for d in docs if all(_match_expr(d, c) for c in conds)]
     if count_by:
         key = 'node_type' if count_by == 'type' else count_by
-        counts = collections.Counter(str(d.get(key) or '(none)') for d in matched)
+        counts = collections.Counter(_format_count_value(d.get(key)) for d in matched)
         return 0, {'total': len(matched), 'count_by': count_by, 'counts': dict(counts.most_common())}
     return 0, {
         'total': len(matched),
@@ -792,10 +811,9 @@ def cmd_toc(root: Path, write: bool = False):
     for d in docs:
         if Path(d['path']).name.lower() != 'readme.md':
             continue
-        p = root / d['path']
         try:
-            text = p.read_text(encoding='utf-8')
-        except OSError:
+            text = _read_confined_text(root, d['path'], missing_ok=False)
+        except (OSError, ValueError):
             continue
         if TOC_START not in text or TOC_END not in text:
             continue
@@ -817,19 +835,176 @@ def cmd_toc(root: Path, write: bool = False):
         )
         if new_text != text:
             if write:
-                p.write_text(new_text, encoding='utf-8')
+                _write_confined_text(root, d['path'], new_text, create_parents=False)
             updated.append(d['path'])
     return 0, {'write': write, 'changed_count': len(updated), 'changed': updated}
 
 
+def _split_confined_rel(rel_path: str):
+    parts = Path(rel_path).parts
+    if not parts or Path(rel_path).is_absolute():
+        raise ValueError(f'unsafe_path: {rel_path}')
+    for part in parts:
+        if part in ('', '.', '..') or '/' in part or '\x00' in part:
+            raise ValueError(f'unsafe_path: {rel_path}')
+    return parts[:-1], parts[-1]
+
+
+def _open_confined_dir_fd(root: Path, dir_parts: tuple, create: bool = False) -> int:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
+    nofollow_flags = dir_flags | getattr(os, 'O_NOFOLLOW', 0)
+    cur_fd = os.open(str(root), dir_flags)
+    try:
+        for part in dir_parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            try:
+                next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f'symlink_refused: {part}') from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _read_confined_text(root: Path, rel_path: str, missing_ok: bool = False):
+    dir_parts, leaf = _split_confined_rel(rel_path)
+    try:
+        parent_fd = _open_confined_dir_fd(root, dir_parts, create=False)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    try:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        try:
+            fd = os.open(leaf, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f'symlink_refused: {rel_path}') from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f'not_regular_file: {rel_path}')
+            with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+                fd = -1
+                return fh.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _atomic_write_in_dir_fd(parent_fd: int, leaf: str, content: str, label: str):
+    try:
+        st = os.lstat(leaf, dir_fd=parent_fd)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'symlink_refused: {label}')
+    tmp_name = f'.{leaf}.gitmark-tmp-{os.getpid()}-{secrets.token_hex(6)}'
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+             getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+    fd = os.open(tmp_name, flags, 0o644, dir_fd=parent_fd)
+    try:
+        data = content.encode('utf-8')
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            written += os.write(fd, view[written:])
+        os.close(fd)
+        fd = -1
+        try:
+            st2 = os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            st2 = None
+        if st2 is not None and (stat.S_ISLNK(st2.st_mode) or not stat.S_ISREG(st2.st_mode)):
+            raise ValueError(f'symlink_refused: {label}')
+        os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _write_confined_text(root: Path, rel_path: str, content: str, create_parents: bool = False):
+    dir_parts, leaf = _split_confined_rel(rel_path)
+    parent_fd = _open_confined_dir_fd(root, dir_parts, create=create_parents)
+    try:
+        _atomic_write_in_dir_fd(parent_fd, leaf, content, rel_path)
+    finally:
+        os.close(parent_fd)
+
+
+def _write_map_output(root: Path, out_path: Path, content: str):
+    raw = out_path if out_path.is_absolute() else (Path.cwd() / out_path)
+    rel = None
+    try:
+        cand = raw.relative_to(root)
+        if '..' not in cand.parts and cand.parts:
+            rel = cand.as_posix()
+    except ValueError:
+        rel = None
+    if rel is not None:
+        _write_confined_text(root, rel, content, create_parents=True)
+        return
+    if raw.is_symlink():
+        raise ValueError(f'symlink_refused: {raw}')
+    parent = raw.parent
+    if parent.is_symlink():
+        raise ValueError(f'symlink_refused: {parent}')
+    parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        parent_fd = os.open(str(parent), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f'symlink_refused: {parent}') from exc
+        raise
+    try:
+        _atomic_write_in_dir_fd(parent_fd, raw.name, content, str(raw))
+    finally:
+        os.close(parent_fd)
+
+
+def _safe_script_json(obj) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace('&', r'\u0026')
+        .replace('<', r'\u003c')
+        .replace('>', r'\u003e')
+        .replace('\u2028', r'\u2028')
+        .replace('\u2029', r'\u2029')
+    )
+
+
 def cmd_attrs(root: Path, write: bool = False):
     ga = root / '.gitattributes'
-    existing = ga.read_text(encoding='utf-8') if ga.exists() else ''
+    existing = _read_confined_text(root, '.gitattributes', missing_ok=True) or ''
     present = ATTRS_LINE in [ln.strip() for ln in existing.splitlines()]
     changed = False
     if not present and write:
         sep = '' if (not existing or existing.endswith('\n')) else '\n'
-        ga.write_text(existing + sep + ATTRS_LINE + '\n', encoding='utf-8')
+        _write_confined_text(root, '.gitattributes', existing + sep + ATTRS_LINE + '\n', create_parents=False)
         changed = True
         present = True
     return 0, {'path': str(ga), 'rule': ATTRS_LINE, 'present': present, 'written': changed}
@@ -869,7 +1044,7 @@ def cmd_map(root: Path, out_path: Path):
             if tgt in idx_by_path and (d['path'], tgt, te['kind']) not in seen_e:
                 seen_e.add((d['path'], tgt, te['kind']))
                 edges.append({'source': d['path'], 'target': tgt, 'kind': te['kind']})
-    data_json = json.dumps({'root': root.name, 'health': health, 'nodes': nodes, 'edges': edges}, ensure_ascii=False).replace('</', '<\\/')
+    data_json = _safe_script_json({'root': root.name, 'health': health, 'nodes': nodes, 'edges': edges})
     title_safe = html.escape(f'GitMark Map — {root.name}')
     page = f"""<!doctype html>
 <html lang="en">
@@ -1069,8 +1244,7 @@ resize();
 </body>
 </html>
 """
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(page, encoding='utf-8')
+    _write_map_output(root, out_path, page)
     return 0, {'out': str(out_path), 'nodes': len(nodes), 'edges': len(edges), 'health': health}
 
 def main(argv=None):
@@ -1094,27 +1268,30 @@ def main(argv=None):
     root = Path(args.root).resolve()
     db = db_path(root, args.db)
 
-    if args.cmd == 'index':
-        n = cmd_index(root, db)
-        payload = {'indexed_chunks': n, 'db': str(db)}
-        code = 0
-    elif args.cmd == 'search':
-        code, payload = cmd_search(root, db, args.query, args.limit, args.json)
-    elif args.cmd == 'lint':
-        code, payload = cmd_lint(root, args.baseline, args.json, ontology=args.ontology)
-    elif args.cmd == 'secrets':
-        code, payload = cmd_secrets(root, args.json)
-    elif args.cmd == 'query':
-        code, payload = cmd_query(root, args.conds, count_by=args.count_by)
-    elif args.cmd == 'health':
-        code, payload = cmd_health(root)
-    elif args.cmd == 'toc':
-        code, payload = cmd_toc(root, write=args.write)
-    elif args.cmd == 'attrs':
-        code, payload = cmd_attrs(root, write=args.write)
-    elif args.cmd == 'map':
-        out_p = Path(args.out).resolve() if args.out else (root / '.gitmark' / 'docs-map.html')
-        code, payload = cmd_map(root, out_p)
+    try:
+        if args.cmd == 'index':
+            n = cmd_index(root, db)
+            payload = {'indexed_chunks': n, 'db': str(db)}
+            code = 0
+        elif args.cmd == 'search':
+            code, payload = cmd_search(root, db, args.query, args.limit, args.json)
+        elif args.cmd == 'lint':
+            code, payload = cmd_lint(root, args.baseline, args.json, ontology=args.ontology)
+        elif args.cmd == 'secrets':
+            code, payload = cmd_secrets(root, args.json)
+        elif args.cmd == 'query':
+            code, payload = cmd_query(root, args.conds, count_by=args.count_by)
+        elif args.cmd == 'health':
+            code, payload = cmd_health(root)
+        elif args.cmd == 'toc':
+            code, payload = cmd_toc(root, write=args.write)
+        elif args.cmd == 'attrs':
+            code, payload = cmd_attrs(root, write=args.write)
+        elif args.cmd == 'map':
+            out_p = Path(args.out) if args.out else (root / '.gitmark' / 'docs-map.html')
+            code, payload = cmd_map(root, out_p)
+    except ValueError as exc:
+        code, payload = 2, {'error': str(exc)}
 
     # Не-JSON search печатает человекочитаемые строки path:line score snippet;
     # остальные команды машиночитаемы и потому всегда JSON.

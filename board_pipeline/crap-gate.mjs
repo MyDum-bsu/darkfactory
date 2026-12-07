@@ -274,9 +274,7 @@ export async function runGateJob(job, evaluate, options) {
       const lastLine = log.trimEnd().split('\n').at(-1) ?? '';
       const mutantHungOrOom = isMutant && (
         result.timedOut === true ||
-        result.evidence.exit === 124 ||
-        result.evidence.exit === 137 ||
-        (result.evidence.exit === 1 && !lastLine && elapsedMs >= timeoutMs * 0.9)
+        result.oomKilled === true
       );
       if (mutantHungOrOom) return { exit: 1, assertionFailure: true, killedByTimeout: true };
       if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');

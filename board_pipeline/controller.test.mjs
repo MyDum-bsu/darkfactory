@@ -3232,3 +3232,22 @@ test("unstarted rework feedback falls back to freshRework when reconcileFeedback
   assert.equal(replacements2.length, 0);
   assert.equal((await x2.cfg.state.load()).threadId, "thr_fixture");
 });
+
+test("unstarted rework feedback does NOT trigger freshRework when reconcileFeedback is unknown, rejected, or absent", async t => {
+  for (const mode of ["unknown", "reject", "missing"]) {
+    const x = await lab(t);
+    const replacements = [];
+    x.cfg.bb.feedback = async packet => { x.effects.feedback.push(packet); return { confirmed: false, notStarted: true }; };
+    x.cfg.bb.freshRework = async packet => { replacements.push(packet); return { threadId: "thr_never" }; };
+    if (mode === "unknown") x.cfg.bb.reconcileFeedback = async () => ({ status: "unknown" });
+    else if (mode === "reject") x.cfg.bb.reconcileFeedback = async () => { throw new Error("hc_down"); };
+    else delete x.cfg.bb.reconcileFeedback;
+
+    await x.tick();
+    x.submit(BAD1);
+    const out = await x.tick();
+    assert.equal(out.phase, "uncertain", `mode=${mode} must hold uncertain for reconciliation`);
+    assert.equal(replacements.length, 0, `mode=${mode} must never call freshRework`);
+    assert.equal((await x.cfg.state.load()).threadId, "thr_fixture", `mode=${mode} must keep live threadId`);
+  }
+});

@@ -1119,6 +1119,9 @@ test('portable worker transport forwards permissionMode and exposes stop, resume
   observed = { state: 'working', turn: 2, tail: 'no factory marker here' };
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'empty' });
+  observed = null;
+  assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
+    { status: 'unknown' });
 });
 
 test('portable observeTurn does not reuse stale idle after feedback without a new active turn', async () => {
