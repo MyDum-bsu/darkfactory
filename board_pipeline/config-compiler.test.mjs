@@ -778,3 +778,92 @@ test('roleRoutingPath reviewPanel override preserves v2 invariantPolicyDigest an
   assert.deepEqual(validated.effectivePolicy.profiles.unit.reviewPanel.preferredSecondarySeats, [NEON_CRITIC]);
   assert.equal(compiler.invariantPolicyDigest(baseInputs(validated.effectivePolicy)), v2WithPanel);
 });
+
+test('P1 #2 and P1 #3: validatePolicyContract enforces registry on preferredSecondarySeats and applyRoleRoutingOverride fails closed on malformed reviewPanel', async t => {
+  const compiler = await import('./config-compiler.mjs');
+  const { DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, NEON_CRITIC, PI_SOL_CRITIC } = await import('./review-policy.mjs');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'df-panel-harden-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'wt'));
+  await mkdir(join(dir, 'inbox'));
+  await mkdir(join(dir, 'ops'));
+  for (const name of ['brief', 'review', 'gate', 'routes.json']) await writeFile(join(dir, 'ops', name), '{}');
+
+  const basePolicy = {
+    bb: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    arbiter: DEVIN_OPUS_CRITIC,
+    brief: join(dir, 'ops', 'brief'),
+    reviewPrompt: join(dir, 'ops', 'review'),
+    reviewGate: join(dir, 'ops', 'gate'),
+    handoffDir: join(dir, 'inbox'),
+    route: { repoId: 'sample', worktree: join(dir, 'wt'), base: sha, checkProfile: 'unit' },
+    profiles: {
+      unit: {
+        branch: 'feature',
+        review: DEVIN_SWE_CRITIC,
+        checks: [check],
+      },
+    },
+  };
+
+  // P1 #3: { reviewPanel: undefined } / null / array must fail closed with role_routing_invalid (never TypeError).
+  for (const badPanel of [undefined, null, [], 'panel', 42]) {
+    assert.throws(
+      () => compiler.applyRoleRoutingOverride(basePolicy, { reviewPanel: badPanel }),
+      { message: 'role_routing_invalid' },
+    );
+  }
+
+  // P1 #3: { reviewPanel: { mode: undefined, size: undefined } } must fail closed (never silently downgrade).
+  const panelSize3 = structuredClone(basePolicy);
+  panelSize3.profiles.unit.reviewPanel = { mode: 'panel', size: 3 };
+  assert.throws(
+    () => compiler.applyRoleRoutingOverride(panelSize3, { reviewPanel: { mode: undefined, size: undefined } }),
+    { message: 'review_panel_policy_invalid' },
+  );
+  assert.throws(
+    () => compiler.applyRoleRoutingOverride(panelSize3, { reviewPanel: { mode: undefined } }),
+    { message: 'review_panel_policy_invalid' },
+  );
+  assert.throws(
+    () => compiler.applyRoleRoutingOverride(panelSize3, { reviewPanel: { size: undefined } }),
+    { message: 'review_panel_policy_invalid' },
+  );
+
+  // P1 #2: validatePolicyContract(policy, { registry }) rejects disabled paid PI_SOL_CRITIC in preferredSecondarySeats.
+  const registry = {
+    loadedAt: Date.parse('2026-11-24T12:00:00Z'),
+    catalog: {
+      models: [
+        { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', status: 'active' },
+        { provider: 'devin', model: 'swe-2-1-high', status: 'active' },
+        { provider: 'devin', model: 'claude-opus-5-5-high', status: 'active' },
+        { provider: 'google', model: 'gemini-4-neon', status: 'active' },
+        { provider: 'openai', model: 'gpt-6.2-sol', status: 'disabled' },
+      ],
+    },
+  };
+  const directDisabled = structuredClone(basePolicy);
+  directDisabled.profiles.unit.reviewPanel = { mode: 'panel', size: 2, preferredSecondarySeats: [PI_SOL_CRITIC] };
+  await assert.rejects(
+    validatePolicyContract(directDisabled, { registry }),
+    { message: 'model_not_approved:profiles.unit.reviewPanel.preferredSecondarySeats[0]' },
+  );
+
+  const routingFile = join(dir, 'ops', 'roles-disabled-sol.json');
+  await writeFile(routingFile, JSON.stringify({
+    reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [PI_SOL_CRITIC] },
+  }));
+  await assert.rejects(
+    validatePolicyContract({ ...basePolicy, roleRoutingPath: routingFile }, { registry }),
+    { message: 'model_not_approved:profiles.unit.reviewPanel.preferredSecondarySeats[0]' },
+  );
+
+  // Approved seat in pinned registry passes cleanly.
+  const okRoutingFile = join(dir, 'ops', 'roles-ok-neon.json');
+  await writeFile(okRoutingFile, JSON.stringify({
+    reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+  }));
+  const ok = await validatePolicyContract({ ...basePolicy, roleRoutingPath: okRoutingFile }, { registry });
+  assert.deepEqual(ok.effectivePolicy.profiles.unit.reviewPanel.preferredSecondarySeats, [NEON_CRITIC]);
+});

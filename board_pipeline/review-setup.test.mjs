@@ -325,3 +325,45 @@ test('operatorReviewSetup admits Devin Pro critics and Devin Pro arbiters under 
     e => e.reason === 'review_same_family',
   );
 });
+
+test('P1 #1: operatorReviewSetup honors profile reviewPanel.allowSameFamily === true and keeps strict default', async t => {
+  const skillPath = await skillFiles(t);
+  const env = { DF_AGY_KEYRING_ITEM: KEYRING };
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+
+  // Strict default rejects google worker + NEON critic + NEON arbiter.
+  await assert.rejects(
+    operatorReviewSetup({
+      bb: googleWorker,
+      arbiter: NEON_CRITIC,
+      profiles: { code: { review: NEON, reviewPanel: { mode: 'panel', size: 2 } } },
+      route: { checkProfile: 'code' },
+      reviewSkillFiles: { logika: skillPath },
+    }, { env }),
+    e => e.reason === 'review_same_family',
+  );
+
+  // Explicit operator allowSameFamily: true admits the degraded same-family triad.
+  const allowed = await operatorReviewSetup({
+    bb: googleWorker,
+    arbiter: NEON_CRITIC,
+    profiles: { code: { review: NEON, reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true } } },
+    route: { checkProfile: 'code' },
+    reviewSkillFiles: { logika: skillPath },
+  }, { env });
+  assert.equal(allowed.neon, true);
+  assert.deepEqual(allowed.critic, NEON);
+  assert.deepEqual(allowed.arbiter, NEON_CRITIC);
+
+  // Unknown worker family still fails closed even under allowSameFamily: true.
+  await assert.rejects(
+    operatorReviewSetup({
+      bb: { provider: 'unknown', model: 'mystery' },
+      arbiter: NEON_CRITIC,
+      profiles: { code: { review: NEON, reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true } } },
+      route: { checkProfile: 'code' },
+      reviewSkillFiles: { logika: skillPath },
+    }, { env }),
+    e => e.reason === 'review_unknown_family',
+  );
+});

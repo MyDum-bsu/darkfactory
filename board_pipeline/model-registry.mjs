@@ -110,6 +110,15 @@ export function assertPolicyModelMatrix({ cli, policy, registry }) {
   check('route.arbiter', policy?.route?.arbiter);
   for (const [name, profile] of Object.entries(policy?.profiles ?? {})) {
     check(`profiles.${name}`, profile?.review);
+    const preferred = profile?.reviewPanel?.preferredSecondarySeats;
+    if (preferred !== undefined) {
+      if (!Array.isArray(preferred)) {
+        throw new Error(`model_not_approved:profiles.${name}.reviewPanel.preferredSecondarySeats`);
+      }
+      for (let i = 0; i < preferred.length; i += 1) {
+        check(`profiles.${name}.reviewPanel.preferredSecondarySeats[${i}]`, preferred[i] ?? null);
+      }
+    }
   }
   const allowlist = policy?.routing?.allowlist;
   if (allowlist !== undefined && !isRecord(allowlist)) throw new Error('model_allowlist_invalid');
@@ -123,8 +132,21 @@ export function assertPolicyModelMatrix({ cli, policy, registry }) {
   // excludes the lead, but cannot express a conditional sidekick exclusion.
   const workers = [cli, policy?.bb, ...(allowlist?.worker ?? [])];
   if (workers.some(fusionMetaOf)) {
-    const readers = [policy?.arbiter, policy?.route?.critic, policy?.route?.arbiter,
-      ...Object.values(policy?.profiles ?? {}).map(p => p?.review), ...(allowlist?.critic ?? []), ...(allowlist?.arbiter ?? [])];
+    const checkProfile = policy?.route?.checkProfile;
+    const routeAllowsSameFamily = typeof checkProfile === 'string' &&
+      policy?.profiles?.[checkProfile]?.reviewPanel?.allowSameFamily === true;
+    const readers = [
+      ...(routeAllowsSameFamily ? [] : [
+        policy?.arbiter, policy?.route?.critic, policy?.route?.arbiter,
+        ...(allowlist?.critic ?? []), ...(allowlist?.arbiter ?? []),
+      ]),
+      ...Object.values(policy?.profiles ?? {}).flatMap(p => {
+        if (p?.reviewPanel?.allowSameFamily === true) return [];
+        const seats = Array.isArray(p?.reviewPanel?.preferredSecondarySeats)
+          ? p.reviewPanel.preferredSecondarySeats : [];
+        return [p?.review, ...seats];
+      }),
+    ];
     if (readers.some(spec => !sidekickSafeReader(spec))) throw new Error('fusion_sidekick_family_collision');
   }
 }

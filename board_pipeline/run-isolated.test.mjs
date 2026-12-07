@@ -2261,3 +2261,53 @@ test('run-isolated rejects malformed policy.gitAuthor at load and wires gitAutho
   assert.match(source, /createWorkerRuntime\(\{ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p\.maxCompactions, gitAuthor \}\)/);
   assert.match(source, /localIntegrationQueue\(\{ git, branch: integrationBranch \?\? 'darkfactory\/integration',\s*\n?\s*slotBranch: p\.profiles\[route\.checkProfile\]\.branch, gitAuthor \}\)/);
 });
+
+test('P1 #1: run-isolated wires allowSameFamily into workerSelector and advanceQuotaAware forwards it to attemptSpawnWithFallback', async () => {
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /allowSameFamily:\s*p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true|const allowSameFamily = p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true/);
+  assert.match(source, /workerSelector:\s*\{[\s\S]*?allowSameFamily/);
+
+  const mod = await import('./run-isolated.mjs');
+  const seen = [];
+  const baseSelector = {
+    allowSameFamily: true,
+    selectWorker: () => [{ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' }],
+    assertTriadIndependent: () => ({}),
+    pinTriad: async () => ({
+      plan: [{ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' }],
+      critic: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+      arbiter: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+      triads: [{
+        worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+        critic: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+        arbiter: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+      }],
+    }),
+    attemptSpawnWithFallback: async input => {
+      seen.push(input);
+      return { outcome: 'spawned', worker: input.plan[0], threadId: 'thr_samefamily1', attemptedWorkers: [] };
+    },
+  };
+  let saved = null;
+  const res = await mod.advanceQuotaAware({
+    route: { taskId: '42', base: 'a'.repeat(40), policyVersion: 'offline', checkProfile: 'unit', worktree: '/synthetic', finish: 'verified' },
+    state: { load: async () => saved, save: async next => { saved = next; } },
+    board: {
+      lookup: async () => ({ state: 'ready' }),
+      claim: async () => ({ task_id: '42', epoch: 1, base_sha: 'a'.repeat(40), until: new Date(Date.now() + 60_000).toISOString() }),
+      verifyHeld: async () => ({ epoch: 1, until: new Date(Date.now() + 60_000).toISOString() }),
+      labels: async () => ({}),
+      renew: async () => ({ until: new Date(Date.now() + 60_000).toISOString() }),
+    },
+    bb: {
+      spawn: async () => ({ threadId: 'thr_samefamily1' }),
+      inspectWorktree: async () => ({ clean: true, head: 'a'.repeat(40) }),
+    },
+    submissions: { read: async () => ({ turnSeq: 0 }) },
+    authorize: async () => true,
+    workerSelector: baseSelector,
+  }, null);
+  assert.equal(res.phase, 'working');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].allowSameFamily, true);
+});

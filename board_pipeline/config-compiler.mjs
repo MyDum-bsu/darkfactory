@@ -380,6 +380,7 @@ export function applyRoleRoutingOverride(policy, override) {
     }
     if (Object.hasOwn(override, 'reviewPanel')) {
       const overridePanel = override.reviewPanel;
+      if (!record(overridePanel)) fail('role_routing_invalid');
       reviewPanelPolicy(overridePanel);
       const basePanel = record(baseProfile.reviewPanel) ? baseProfile.reviewPanel : {};
       const validated = reviewPanelPolicy({ ...basePanel, ...overridePanel });

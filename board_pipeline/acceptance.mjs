@@ -605,6 +605,7 @@ function compactEvidence(evidence, run) {
       provider: review.actual?.provider,
       model: review.actual?.model,
       t: typeof review.transcript_sha256 === 'string' ? review.transcript_sha256.slice(0, 16) : undefined,
+      ...(review.same_family_review === true ? { same_family_review: true } : {}),
     },
     run,
   };
@@ -1299,7 +1300,8 @@ export async function accept({ handoff, policy, journal, ports }) {
     await ports.board.complete(handoff.task_id, epoch, {
       sha: handoff.candidate_sha, worker: handoff.worker_thread_id,
       checks: loc.evidence, tamper: tamper ? 'pass' : 'na', visual: compactVisual(visual),
-      review: { verdict: rev.verdict, checkpoint: rev.checkpoint, actual },
+      review: { verdict: rev.verdict, checkpoint: rev.checkpoint, actual,
+        ...(rev.same_family_review === true ? { same_family_review: true } : {}) },
     });
     await step('complete', true, { epoch });
   } catch (e) {
@@ -1882,6 +1884,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         arbitrationReceipt.arbiter.provider.trim().length > 0 &&
         typeof arbitrationReceipt.arbiter.model === 'string' &&
         arbitrationReceipt.arbiter.model.trim().length > 0;
+      let arbitrationSameFamily = false;
       if (receiptOk) {
         try {
           assertTriadIndependent({
@@ -1889,6 +1892,20 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
             critic: profile.review,
             arbiter: arbitrationReceipt.arbiter,
           }, { allowSameFamily: profile.reviewPanel?.allowSameFamily === true });
+          if (profile.reviewPanel?.allowSameFamily === true) {
+            try {
+              assertTriadIndependent({
+                executor: attempt.executor ?? profile.executor,
+                critic: profile.review,
+                arbiter: arbitrationReceipt.arbiter,
+              }, { allowSameFamily: false });
+            } catch (err) {
+              if (err instanceof ReviewDenied &&
+                  ['review_same_family', 'arbiter_family_not_independent'].includes(err.reason)) {
+                arbitrationSameFamily = true;
+              }
+            }
+          }
         } catch {
           receiptOk = false;
         }
@@ -1945,7 +1962,8 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
         tamper: verdict.tamper ? 'pass' : 'na',
         visual: verdict.visual,
         review: { verdict: rev.verdict, checkpoint: rev.checkpoint, actual,
-          transcript_sha256: rev.transcript_sha256 },
+          transcript_sha256: rev.transcript_sha256,
+          ...((rev.same_family_review === true || arbitrationSameFamily) ? { same_family_review: true } : {}) },
         arbitration: arbitrationReceipt,
       }, id);
       const gateReceipts = {
@@ -2018,7 +2036,8 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     visual,
     arbitration: rev.panel?.arbitration?.receipt, current_base: loc.currentBase,
     review: { verdict: rev.verdict, checkpoint: rev.checkpoint, actual,
-      transcript_sha256: rev.transcript_sha256 },
+      transcript_sha256: rev.transcript_sha256,
+      ...(rev.same_family_review === true ? { same_family_review: true } : {}) },
   }, id);
 
   // Полные квитанции L1-tamper и L3 остаются в локальном журнале, привязанные к

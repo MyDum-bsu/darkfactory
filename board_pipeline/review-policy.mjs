@@ -124,9 +124,14 @@ function isApprovedPanelSeat(seat) {
 // size is the number of seats on expansion, not a vote threshold.
 // allowSameFamily and preferredSecondarySeats are operator-only reviewPanel controls.
 export function reviewPanelPolicy(policy = {}) {
-  if (!policy || ![null, Object.prototype].includes(Object.getPrototypeOf(policy)) ||
+  if (!policy || typeof policy !== 'object' || ![null, Object.prototype].includes(Object.getPrototypeOf(policy)) ||
       Object.keys(policy).some(k => !REVIEW_PANEL_KEYS.has(k))) throw new Error('review_panel_policy_invalid');
-  const { mode = 'dynamic', size = 2 } = policy;
+  if ((Object.hasOwn(policy, 'mode') && policy.mode === undefined) ||
+      (Object.hasOwn(policy, 'size') && policy.size === undefined)) {
+    throw new Error('review_panel_policy_invalid');
+  }
+  const mode = Object.hasOwn(policy, 'mode') ? policy.mode : 'dynamic';
+  const size = Object.hasOwn(policy, 'size') ? policy.size : 2;
   if (!['dynamic', 'panel', 'single'].includes(mode) || ![2, 3].includes(size)) throw new Error('review_panel_policy_invalid');
   const out = { mode, size };
   if (Object.hasOwn(policy, 'allowSameFamily')) {

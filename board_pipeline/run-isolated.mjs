@@ -523,6 +523,7 @@ export async function advanceQuotaAware(options, quotaStatePath) {
         triads = pinned.triads;
         return pinned;
       }, attemptSpawnWithFallback: input => selector.attemptSpawnWithFallback({ ...input, triads, onQuotaRefusal,
+        ...(input.allowSameFamily === undefined && selector.allowSameFamily === true ? { allowSameFamily: true } : {}),
         onSwitch: note => emit(input.attempt, note) }) },
       submissions: { async read(attempt, after) {
         const turn = await submissions.read(attempt, after);
@@ -550,6 +551,7 @@ export async function advanceQuotaAware(options, quotaStatePath) {
         if (index < 0 || wal?.phase !== 'launching' || wal.intent?.kind !== 'spawn' || wal.attemptId !== attempt.attempt_id ||
             attempt.task_id !== previous.taskId || attempt.epoch !== pending.epoch + 1) throw unknown;
         const result = await selector.attemptSpawnWithFallback({ attempt, plan: triads.slice(index + 1).map(t => t.worker), triads, onQuotaRefusal,
+          ...(selector.allowSameFamily === true ? { allowSameFamily: true } : {}),
           inspectWorktree: bb.inspectWorktree, probe: bb.probeAvailability, spawn: bb.spawn,
           onBeforeSpawn: async worker => {
             replacement = { attemptId: attempt.attempt_id, executor: worker, triad: triads[indexOf(worker)] };
@@ -1643,12 +1645,18 @@ async function execute() {
       }
       checkRecoveredScope = false;
     }
+    const allowSameFamily = p.profiles?.[route.checkProfile]?.reviewPanel?.allowSameFamily === true;
     return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
     release: releasePort, pilotPorts: installedPilotPorts(route), recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
     workerIdleTimeoutMs: p.workerIdleTimeoutMs, workerMaxRoundWallMs: p.workerMaxRoundWallMs,
     readWorktreeProgress: () => workerWorktreeProgress(tree, rawGit),
     workerSelector: { ...workerSelector, critic: reviewSetup.critic, arbiter: reviewSetup.arbiter,
+      allowSameFamily,
+      attemptSpawnWithFallback: input => workerSelector.attemptSpawnWithFallback({
+        ...input,
+        allowSameFamily: input.allowSameFamily ?? allowSameFamily,
+      }),
       baseWorker: baseWorkerFromPolicy(p),
       ...(ab ? { selectWorker: () => [{ provider: p.bb.provider, model: p.bb.model }] } : {}), arbitrate,
       pinTriad: createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route }) },
