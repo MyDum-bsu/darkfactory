@@ -10,6 +10,7 @@ const DEFAULT_CHECKS = Object.freeze([
 
 const VIEWPORT_RE = /^(\d{1,5})x(\d{1,5})$/;
 const MAX_DIMENSION = 16384;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -63,25 +64,27 @@ function parseViewport(check) {
 }
 
 async function runWithTimeout(fn, timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw Object.assign(new Error('l3 runner timeout budget exhausted'), { l3Timeout: true });
+  }
   const controller = new AbortController();
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(new Error(`l3 runner timeout after ${timeoutMs}ms`));
+      reject(Object.assign(new Error(`l3 runner timeout after ${timeoutMs}ms`), { l3Timeout: true }));
     }, timeoutMs);
   });
+  const work = Promise.resolve().then(() => fn(controller.signal));
+  work.catch(() => {});
   try {
-    return await Promise.race([
-      Promise.resolve().then(() => fn(controller.signal)),
-      timeoutPromise,
-    ]);
+    return await Promise.race([work, timeoutPromise]);
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
 }
 
-async function runCustomAssertions(check, result, viewport, violations) {
+async function runCustomAssertions(check, result, viewport, violations, deadline, totalTimeoutMs) {
   const specs = [];
   if (typeof check.assert === 'function') {
     specs.push({ name: check.assert.name || 'custom_assertion', fn: check.assert });
@@ -116,8 +119,21 @@ async function runCustomAssertions(check, result, viewport, violations) {
   }
 
   for (const spec of specs) {
+    const remainingMs = Math.min(MAX_TIMEOUT_MS, Math.ceil(deadline - performance.now()));
+    if (remainingMs <= 0) {
+      violations.push({
+        code: 'l3_runner_failed',
+        viewport,
+        name: spec.name,
+        detail: `l3 custom assertion timeout budget exhausted (${totalTimeoutMs}ms)`,
+      });
+      break;
+    }
     try {
-      const outcome = await spec.fn(result, { viewport, check });
+      const outcome = await runWithTimeout(
+        (signal) => spec.fn(result, { viewport, check, signal }),
+        remainingMs,
+      );
       if (outcome === true) continue;
       if (isPlainObject(outcome) && outcome.ok === true) continue;
       const code = isPlainObject(outcome) && typeof outcome.code === 'string' && outcome.code.trim()
@@ -128,6 +144,15 @@ async function runCustomAssertions(check, result, viewport, violations) {
         : `custom assertion failed: ${spec.name}`;
       violations.push({ code, viewport, name: spec.name, detail });
     } catch (err) {
+      if (err?.l3Timeout === true) {
+        violations.push({
+          code: 'l3_runner_failed',
+          viewport,
+          name: spec.name,
+          detail: `custom assertion timeout (${spec.name}): ${errorMessage(err)}`,
+        });
+        break;
+      }
       violations.push({
         code: 'l3_custom_assertion_failed',
         viewport,
@@ -161,12 +186,7 @@ async function runCustomAssertions(check, result, viewport, violations) {
   }
 }
 
-export async function evaluateL3VisualGate({
-  url,
-  checks = [],
-  runner,
-  timeoutMs = 30000,
-} = {}) {
+export async function evaluateL3VisualGate(input) {
   const startedAt = performance.now();
   const violations = [];
   const checkedViewports = [];
@@ -178,11 +198,22 @@ export async function evaluateL3VisualGate({
     durationMs: elapsedMs(startedAt),
   });
 
+  if (!isPlainObject(input)) {
+    return failInput('input must be a plain object');
+  }
+
+  const {
+    url,
+    checks = [],
+    runner,
+    timeoutMs = 30000,
+  } = input;
+
   if (!isSafeHttpUrl(url)) {
     return failInput('url must be a valid http or https URL');
   }
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
-    return failInput('timeoutMs must be a positive safe integer');
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    return failInput(`timeoutMs must be a positive safe integer <= ${MAX_TIMEOUT_MS}`);
   }
   if (typeof runner !== 'function') {
     return failInput('runner function is required');
@@ -199,13 +230,22 @@ export async function evaluateL3VisualGate({
     if (vp === null) {
       return failInput(`invalid check or viewport at index ${i}`);
     }
+    if (check.assert !== undefined && typeof check.assert !== 'function') {
+      return failInput(`check.assert must be a function at index ${i}`);
+    }
+    if (check.checkMathRendering !== undefined && typeof check.checkMathRendering !== 'boolean') {
+      return failInput(`check.checkMathRendering must be a boolean at index ${i}`);
+    }
+    if (check.assertions !== undefined && !Array.isArray(check.assertions)) {
+      return failInput(`check.assertions must be an array at index ${i}`);
+    }
     parsedPlan.push({ check, ...vp });
   }
 
   const deadline = startedAt + timeoutMs;
 
   for (const item of parsedPlan) {
-    const remainingMs = Math.ceil(deadline - performance.now());
+    const remainingMs = Math.min(MAX_TIMEOUT_MS, Math.ceil(deadline - performance.now()));
     if (remainingMs <= 0) {
       violations.push({
         code: 'l3_runner_failed',
@@ -265,11 +305,13 @@ export async function evaluateL3VisualGate({
       });
     }
 
-    if (typeof result.horizontalOverflowPx !== 'number' || !Number.isFinite(result.horizontalOverflowPx)) {
+    if (typeof result.horizontalOverflowPx !== 'number' ||
+        !Number.isFinite(result.horizontalOverflowPx) ||
+        result.horizontalOverflowPx < 0) {
       violations.push({
         code: 'l3_runner_failed',
         viewport: item.viewport,
-        detail: 'runner payload missing finite horizontalOverflowPx',
+        detail: 'runner payload missing non-negative finite horizontalOverflowPx',
       });
     } else if (result.horizontalOverflowPx > 0) {
       violations.push({
@@ -313,7 +355,7 @@ export async function evaluateL3VisualGate({
       }
     }
 
-    await runCustomAssertions(item.check, result, item.viewport, violations);
+    await runCustomAssertions(item.check, result, item.viewport, violations, deadline, timeoutMs);
   }
 
   return {

@@ -14,6 +14,7 @@ const sha = /^[0-9a-f]{40}$/;
 const js = /\.[cm]?js$/;
 const testPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?js$/;
 const fail = code => { throw Object.assign(new Error(code), { code }); };
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const bounded = { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 };
 
 // Runs in a parser-only child with Node 22's bundled Acorn. Candidate source
@@ -242,7 +243,8 @@ async function diffSubject(job, root) {
 export async function runGateJob(job, evaluate, options) {
   if (!job || !sha.test(job.base_sha) || !sha.test(job.candidate_sha) ||
       !/^[1-9]\d*$/.test(job.task_id) || !isAbsolute(job.worktree ?? '') || !isAbsolute(job.journal ?? '') ||
-      !/^sha256:[a-f0-9]{64}$/.test(job.image) || !Number.isSafeInteger(job.timeoutMs) || job.timeoutMs < 1) {
+      !/^sha256:[a-f0-9]{64}$/.test(job.image) || !Number.isSafeInteger(job.timeoutMs) ||
+      job.timeoutMs < 1 || job.timeoutMs > MAX_TIMEOUT_MS) {
     fail('gate_job_invalid');
   }
   nodeTestArgv(job.tests);
@@ -270,14 +272,19 @@ export async function runGateJob(job, evaluate, options) {
       const elapsedMs = Date.now() - startedAt;
       if (result.sha !== job.candidate_sha) fail('gate_subject_mismatch');
       evidence.push(result.evidence);
-      const log = await readFile(join(job.journal, result.evidence.file), 'utf8');
-      const lastLine = log.trimEnd().split('\n').at(-1) ?? '';
+      if (!isMutant && (result.timedOut === true || result.oomKilled === true)) {
+        fail('gate_sandbox_failed');
+      }
       const mutantHungOrOom = isMutant && (
         result.timedOut === true ||
         result.oomKilled === true
       );
       if (mutantHungOrOom) return { exit: 1, assertionFailure: true, killedByTimeout: true };
       if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
+      const reportSource = typeof result.stdout === 'string'
+        ? result.stdout
+        : await readFile(join(job.journal, result.evidence.file), 'utf8');
+      const lastLine = reportSource.trimEnd().split('\n').at(-1) ?? '';
       if (!lastLine) fail('gate_report_missing');
       let report;
       try { report = JSON.parse(lastLine); } catch { fail('gate_report_invalid'); }

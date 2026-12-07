@@ -1,3 +1,4 @@
+import { types as utilTypes } from 'node:util';
 import { canonicalDigest } from './subject.mjs';
 import { isReleaseTarget, ReleaseDenied } from './release-contract.mjs';
 
@@ -427,8 +428,67 @@ export function isDeployRunner(value) {
     typeof value.ownerRequired === 'function' && typeof value.run === 'function';
 }
 
+const GIT_WORD_RE = /\bgit\b/i;
+const PUSH_WORD_RE = /\bpush\b/i;
+const ALTER_TABLE_RE = /\bALTER\s+TABLE\b/i;
+const DROP_WORD_RE = /\bDROP\b/i;
+
+function checkGitPushSegment(seg) {
+  const gitMatch = GIT_WORD_RE.exec(seg);
+  return gitMatch !== null && PUSH_WORD_RE.test(seg.slice(gitMatch.index + gitMatch[0].length));
+}
+
+function matchesGitPush(text) {
+  if (!GIT_WORD_RE.test(text) || !PUSH_WORD_RE.test(text)) return false;
+  let quote = 0;
+  let segStart = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (quote === 39) {
+      if (ch === 39) quote = 0;
+      continue;
+    }
+    if (quote === 34) {
+      if (ch === 92 && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === 34) quote = 0;
+      continue;
+    }
+    if (ch === 92 && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === 39 || ch === 34) {
+      quote = ch;
+      continue;
+    }
+    if (ch === 10 || ch === 13 || ch === 59 || ch === 38 || ch === 124) {
+      if (i > segStart && checkGitPushSegment(text.slice(segStart, i))) {
+        return true;
+      }
+      segStart = i + 1;
+    }
+  }
+  if (segStart < text.length && checkGitPushSegment(text.slice(segStart))) {
+    return true;
+  }
+  return false;
+}
+
+function matchesAlterTableDrop(sql) {
+  const match = ALTER_TABLE_RE.exec(sql);
+  if (!match) return false;
+  return DROP_WORD_RE.test(sql.slice(match.index + match[0].length));
+}
+
+function matchesRule(rule, text) {
+  return typeof rule === 'function' ? rule(text) : rule.test(text);
+}
+
 const CANARY_RED_STOP_RULES = Object.freeze([
-  ['git_push', /\bgit\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9-]+)(?:=\S+|\s+[^\s;&|]+)?\s+)*push\b/i],
+  ['git_push', matchesGitPush],
   ['secret_leak', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ['secret_leak', /\bghp_[A-Za-z0-9]{20,}\b/],
   ['secret_leak', /\bgithub_pat_[A-Za-z0-9_]{20,}\b/],
@@ -436,10 +496,100 @@ const CANARY_RED_STOP_RULES = Object.freeze([
   ['secret_leak', /\bAKIA[0-9A-Z]{16}\b/],
   ['secret_leak', /\bBearer\s+[A-Za-z0-9._-]{16,}\b/],
   ['secret_leak', /\b(?:BOARD_TOKEN|API_KEY|SECRET_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_PASSWORD)\s*=\s*\S+/i],
-  ['destructive_schema_drop', /\bDROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW|COLUMN)\b/i],
-  ['destructive_schema_drop', /\bTRUNCATE\s+TABLE\b/i],
-  ['destructive_schema_drop', /\bALTER\s+TABLE\b[\s\S]{0,120}\bDROP\s+(?:COLUMN|CONSTRAINT)\b/i],
 ]);
+
+const CANARY_SQL_RED_STOP_RULES = Object.freeze([
+  ['destructive_schema_drop', /\bDROP\s+(?:(?:MATERIALIZED|RECURSIVE)\s+VIEW|(?:FOREIGN|TEMP(?:ORARY)?|UNLOGGED)\s+TABLE|TABLE|DATABASE|SCHEMA|INDEX|VIEW|COLUMN|CONSTRAINT|TRIGGER|FUNCTION|PROCEDURE|SEQUENCE|PARTITION)\b/i],
+  ['destructive_schema_drop', /\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?["`[]?[A-Za-z_]/i],
+  ['destructive_schema_drop', matchesAlterTableDrop],
+]);
+
+const NON_OVERRIDEABLE_RED_STOPS = new Set(['secret_leak', 'red_stop_uninspectable']);
+const CANARY_MAX_TRAVERSAL_DEPTH = 8;
+
+function isStrictlyPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || utilTypes.isProxy(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function stripSqlBlockComments(text) {
+  const first = text.indexOf('/*');
+  if (first === -1) return text;
+  const parts = [];
+  let depth = 0;
+  let chunkStart = 0;
+  let i = first;
+  while (i < text.length) {
+    if (text.charCodeAt(i) === 47 && text.charCodeAt(i + 1) === 42) {
+      if (depth === 0) {
+        if (i > chunkStart) parts.push(text.slice(chunkStart, i));
+        parts.push(' ');
+      }
+      depth++;
+      i += 2;
+      continue;
+    }
+    if (depth > 0 && text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47) {
+      depth--;
+      i += 2;
+      if (depth === 0) chunkStart = i;
+      continue;
+    }
+    i++;
+  }
+  if (depth === 0 && chunkStart < text.length) {
+    parts.push(text.slice(chunkStart));
+  }
+  return parts.join('');
+}
+
+function stripSqlAllComments(text) {
+  if (!text.includes('/*') && !text.includes('--')) return text;
+  const parts = [];
+  let depth = 0;
+  let chunkStart = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (depth === 0 && ch === 45 && text.charCodeAt(i + 1) === 45) {
+      if (i > chunkStart) parts.push(text.slice(chunkStart, i));
+      parts.push(' ');
+      i += 2;
+      while (i < text.length && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) {
+        i++;
+      }
+      chunkStart = i;
+      continue;
+    }
+    if (ch === 47 && text.charCodeAt(i + 1) === 42) {
+      if (depth === 0) {
+        if (i > chunkStart) parts.push(text.slice(chunkStart, i));
+        parts.push(' ');
+      }
+      depth++;
+      i += 2;
+      continue;
+    }
+    if (depth > 0 && ch === 42 && text.charCodeAt(i + 1) === 47) {
+      depth--;
+      i += 2;
+      if (depth === 0) chunkStart = i;
+      continue;
+    }
+    i++;
+  }
+  if (depth === 0 && chunkStart < text.length) {
+    parts.push(text.slice(chunkStart));
+  }
+  return parts.join('');
+}
+
+function normalizeShellContinuations(text) {
+  return text.replace(/\\\r?\n/g, ' ');
+}
 
 function canaryErrorMessage(err, fallback) {
   if (err instanceof Error && err.message) return err.message;
@@ -451,7 +601,7 @@ function canaryTargetId(target) {
   if (typeof target === 'string' && target.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(target)) {
     return target.trim();
   }
-  if (plain(target)) {
+  if (isStrictlyPlainObject(target)) {
     const raw = target.id ?? target.name;
     if (typeof raw === 'string' && raw.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(raw)) {
       return raw.trim();
@@ -464,7 +614,7 @@ function canaryReleaseId(releaseRef) {
   if (typeof releaseRef === 'string' && releaseRef.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(releaseRef)) {
     return releaseRef.trim();
   }
-  if (plain(releaseRef)) {
+  if (isStrictlyPlainObject(releaseRef)) {
     const raw = releaseRef.ref ?? releaseRef.sha ?? releaseRef.id;
     if (typeof raw === 'string' && raw.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(raw)) {
       return raw.trim();
@@ -473,68 +623,277 @@ function canaryReleaseId(releaseRef) {
   return null;
 }
 
-function collectStringsBounded(value, out, seen, depth = 0) {
-  if (depth > 8 || value === null || value === undefined) return;
+function recordBooleanRedStopFlag(key, val, hits) {
+  if (val !== true) return;
+  if (key === 'gitPush') hits.add('git_push');
+  if (key === 'destructiveSchemaDrop' || key === 'dbSchemaMigration') {
+    hits.add('destructive_schema_drop');
+  }
+  if (key === 'irreversibleExternal') hits.add('irreversible_external');
+  if (key === 'secretLeak') hits.add('secret_leak');
+}
+
+function decodeBinaryPayload(value) {
+  if (utilTypes.isProxy(value)) return null;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  if (ArrayBuffer.isView(value)) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+  }
+  if (value instanceof ArrayBuffer) {
+    return Buffer.from(value).toString('utf8');
+  }
+  return null;
+}
+
+function isCanonicalIndex(key, length) {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  if (key === '0') return length > 0;
+  const first = key.charCodeAt(0);
+  if (first < 49 || first > 57) return false;
+  for (let i = 1; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  const idx = Number(key);
+  return Number.isSafeInteger(idx) && idx < length;
+}
+
+function inspectOwnDataProperty(key, val, out, hits, seen, depth) {
+  out.push(key);
+  recordBooleanRedStopFlag(key, val, hits);
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+    out.push(`${key}=${String(val)}`);
+  } else {
+    const valDecoded = decodeBinaryPayload(val);
+    if (valDecoded !== null) out.push(`${key}=${valDecoded}`);
+  }
+  collectRedStopSignals(val, out, hits, seen, depth + 1);
+}
+
+function inspectContainerExtraProps(value, allowedIndexLength, out, hits, seen, depth) {
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    hits.add('red_stop_uninspectable');
+  }
+  const names = Object.getOwnPropertyNames(value);
+  if (allowedIndexLength !== null) {
+    if (names.length === allowedIndexLength) return;
+    for (const key of names) {
+      if (isCanonicalIndex(key, allowedIndexLength)) continue;
+      hits.add('red_stop_uninspectable');
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc && typeof desc.get !== 'function' && typeof desc.set !== 'function') {
+        inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
+      }
+    }
+    return;
+  }
+  if (names.length === 0) return;
+  hits.add('red_stop_uninspectable');
+  for (const key of names) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && typeof desc.get !== 'function' && typeof desc.set !== 'function') {
+      inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
+    }
+  }
+}
+
+function collectRedStopSignals(value, out, hits, seen, depth = 0) {
+  if (value === null || value === undefined) return;
+  if (depth > CANARY_MAX_TRAVERSAL_DEPTH) {
+    hits.add('red_stop_uninspectable');
+    return;
+  }
   if (typeof value === 'string') {
     out.push(value);
     return;
   }
-  if (typeof value !== 'object') return;
-  if (seen.has(value)) return;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (const item of value) collectStringsBounded(item, out, seen, depth + 1);
+  if (typeof value === 'number' || typeof value === 'boolean') return;
+  if (typeof value === 'bigint') {
+    out.push(String(value));
     return;
   }
-  for (const [key, val] of Object.entries(value)) {
-    out.push(key);
-    collectStringsBounded(val, out, seen, depth + 1);
+  if (typeof value !== 'object') {
+    hits.add('red_stop_uninspectable');
+    return;
+  }
+  if (utilTypes.isProxy(value)) {
+    hits.add('red_stop_uninspectable');
+    return;
+  }
+  if (seen.has(value)) return;
+  seen.add(value);
+  const decoded = decodeBinaryPayload(value);
+  if (decoded !== null) {
+    out.push(decoded);
+    const allowedIndexLength = ArrayBuffer.isView(value) && !(value instanceof DataView)
+      ? value.length
+      : null;
+    inspectContainerExtraProps(value, allowedIndexLength, out, hits, seen, depth);
+    return;
+  }
+  if (value instanceof Date) {
+    if (Number.isFinite(value.getTime())) out.push(value.toISOString());
+    inspectContainerExtraProps(value, null, out, hits, seen, depth);
+    return;
+  }
+  if (value instanceof URL) {
+    out.push(value.href);
+    inspectContainerExtraProps(value, null, out, hits, seen, depth);
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      hits.add('red_stop_uninspectable');
+    }
+    const joinedParts = [];
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (key === 'length') continue;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc || typeof desc.get === 'function' || typeof desc.set === 'function') {
+        hits.add('red_stop_uninspectable');
+        continue;
+      }
+      if (isCanonicalIndex(key, value.length)) {
+        if (!desc.enumerable) hits.add('red_stop_uninspectable');
+        const item = desc.value;
+        if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+          joinedParts.push(String(item));
+        } else {
+          const itemDecoded = decodeBinaryPayload(item);
+          if (itemDecoded !== null) joinedParts.push(itemDecoded);
+        }
+        collectRedStopSignals(item, out, hits, seen, depth + 1);
+      } else {
+        hits.add('red_stop_uninspectable');
+        inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
+      }
+    }
+    if (joinedParts.length > 1) out.push(joinedParts.join(' '));
+    return;
+  }
+  if (value instanceof Set) {
+    inspectContainerExtraProps(value, null, out, hits, seen, depth);
+    const joinedParts = [];
+    for (const item of value) {
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        joinedParts.push(String(item));
+      } else {
+        const itemDecoded = decodeBinaryPayload(item);
+        if (itemDecoded !== null) joinedParts.push(itemDecoded);
+      }
+      collectRedStopSignals(item, out, hits, seen, depth + 1);
+    }
+    if (joinedParts.length > 1) out.push(joinedParts.join(' '));
+    return;
+  }
+  if (value instanceof Map) {
+    inspectContainerExtraProps(value, null, out, hits, seen, depth);
+    for (const [key, val] of value.entries()) {
+      const keyStr = typeof key === 'string' ? key
+        : (typeof key === 'number' || typeof key === 'boolean' || typeof key === 'bigint') ? String(key)
+        : null;
+      if (keyStr !== null) {
+        out.push(keyStr);
+        recordBooleanRedStopFlag(keyStr, val, hits);
+        if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+          out.push(`${keyStr}=${String(val)}`);
+        } else {
+          const valDecoded = decodeBinaryPayload(val);
+          if (valDecoded !== null) out.push(`${keyStr}=${valDecoded}`);
+        }
+      } else {
+        hits.add('red_stop_uninspectable');
+      }
+      collectRedStopSignals(key, out, hits, seen, depth + 1);
+      collectRedStopSignals(val, out, hits, seen, depth + 1);
+    }
+    return;
+  }
+  if (!isStrictlyPlainObject(value)) {
+    hits.add('red_stop_uninspectable');
+    return;
+  }
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    hits.add('red_stop_uninspectable');
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || typeof desc.get === 'function' || typeof desc.set === 'function') {
+      hits.add('red_stop_uninspectable');
+      continue;
+    }
+    if (!desc.enumerable) {
+      hits.add('red_stop_uninspectable');
+    }
+    inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
   }
 }
 
 function detectRedStops(target, releaseRef) {
   const hits = new Set();
-  if (plain(target)) {
-    if (target.gitPush === true) hits.add('git_push');
-    if (target.destructiveSchemaDrop === true || target.dbSchemaMigration === true) {
-      hits.add('destructive_schema_drop');
-    }
-    if (target.irreversibleExternal === true) hits.add('irreversible_external');
-  }
   const strings = [];
   const seen = new Set();
-  collectStringsBounded(target, strings, seen, 0);
-  collectStringsBounded(releaseRef, strings, seen, 0);
+  collectRedStopSignals(target, strings, hits, seen, 0);
+  collectRedStopSignals(releaseRef, strings, hits, seen, 0);
   for (const text of strings) {
+    const shellText = normalizeShellContinuations(text);
     for (const [label, rule] of CANARY_RED_STOP_RULES) {
-      if (rule.test(text)) hits.add(label);
+      if (hits.has(label)) continue;
+      if (matchesRule(rule, text) || (shellText !== text && matchesRule(rule, shellText))) {
+        hits.add(label);
+      }
+    }
+    if (!hits.has('destructive_schema_drop')) {
+      const blockStripped = stripSqlBlockComments(text);
+      const fullStripped = stripSqlAllComments(text);
+      const sqlViews = [text];
+      if (blockStripped !== text) sqlViews.push(blockStripped);
+      if (fullStripped !== text && fullStripped !== blockStripped) sqlViews.push(fullStripped);
+      for (const view of sqlViews) {
+        for (const [label, rule] of CANARY_SQL_RED_STOP_RULES) {
+          if (matchesRule(rule, view)) {
+            hits.add(label);
+            break;
+          }
+        }
+        if (hits.has('destructive_schema_drop')) break;
+      }
     }
   }
   return [...hits].sort();
 }
 
-function isValidOwnerApprovalReceipt(receipt, targetId, releaseId) {
-  if (!plain(receipt)) return false;
+function isValidOwnerApprovalReceipt(receipt, targetId, releaseId, detectedRedStops) {
+  if (!Array.isArray(detectedRedStops) || detectedRedStops.length === 0) return false;
+  if (detectedRedStops.some(stop => NON_OVERRIDEABLE_RED_STOPS.has(stop))) return false;
+  if (!isStrictlyPlainObject(receipt)) return false;
   if (receipt.approved !== true) return false;
   const approver = receipt.approvedBy ?? receipt.owner;
   if (typeof approver !== 'string' || approver.trim().length === 0) return false;
   const receiptId = receipt.id ?? receipt.receiptId;
   if (!validId(receiptId)) return false;
-  if (receipt.target !== undefined && canaryTargetId(receipt.target) !== targetId) return false;
-  if (receipt.releaseRef !== undefined && canaryReleaseId(receipt.releaseRef) !== releaseId) return false;
-  if (receipt.expiresAt !== undefined) {
-    const expMs = typeof receipt.expiresAt === 'number'
-      ? receipt.expiresAt
-      : typeof receipt.expiresAt === 'string'
-        ? Date.parse(receipt.expiresAt)
-        : Number.NaN;
-    if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  if (canaryTargetId(receipt.target) !== targetId) return false;
+  if (canaryReleaseId(receipt.releaseRef) !== releaseId) return false;
+  const expMs = typeof receipt.expiresAt === 'number'
+    ? receipt.expiresAt
+    : typeof receipt.expiresAt === 'string'
+      ? Date.parse(receipt.expiresAt)
+      : Number.NaN;
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  if (!Array.isArray(receipt.approvedRedStops) || receipt.approvedRedStops.length === 0) return false;
+  if (!receipt.approvedRedStops.every(stop => typeof stop === 'string' && stop.trim().length > 0)) {
+    return false;
   }
-  return true;
+  const approvedSet = new Set(receipt.approvedRedStops);
+  return detectedRedStops.every(stop => approvedSet.has(stop));
 }
 
 function isGatePass(result) {
   return result === true || (plain(result) && result.ok === true);
+}
+
+function isHookConfirmed(result) {
+  return result === undefined || isGatePass(result);
 }
 
 function stageFailureReason(result, fallback) {
@@ -546,16 +905,27 @@ function stageFailureReason(result, fallback) {
   return fallback;
 }
 
-export async function runCanaryDeploy({
-  target,
-  releaseRef,
-  stageFn,
-  swapFn,
-  smokeFn,
-  rollbackFn,
-  l3GateFn,
-  ownerApprovalReceipt = null,
-} = {}) {
+export async function runCanaryDeploy(input) {
+  if (!plain(input)) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'validation',
+      reason: 'deploy_input_invalid',
+    };
+  }
+  const {
+    target,
+    releaseRef,
+    stageFn,
+    swapFn,
+    smokeFn,
+    rollbackFn,
+    l3GateFn,
+    ownerApprovalReceipt = null,
+  } = input;
+
   const targetId = canaryTargetId(target);
   const releaseId = canaryReleaseId(releaseRef);
   if (targetId === null || releaseId === null ||
@@ -572,7 +942,8 @@ export async function runCanaryDeploy({
   }
 
   const detectedRedStops = detectRedStops(target, releaseRef);
-  if (detectedRedStops.length > 0 && !isValidOwnerApprovalReceipt(ownerApprovalReceipt, targetId, releaseId)) {
+  if (detectedRedStops.length > 0 &&
+      !isValidOwnerApprovalReceipt(ownerApprovalReceipt, targetId, releaseId, detectedRedStops)) {
     return {
       ok: false,
       rolledBack: false,
@@ -595,7 +966,7 @@ export async function runCanaryDeploy({
       reason: canaryErrorMessage(err, 'deploy_stage_failed'),
     };
   }
-  if (stageResult === false || (plain(stageResult) && stageResult.ok === false)) {
+  if (!isHookConfirmed(stageResult)) {
     return {
       ok: false,
       rolledBack: false,
@@ -606,31 +977,10 @@ export async function runCanaryDeploy({
   }
 
   let swapResult;
-  try {
-    swapResult = await swapFn({ target, releaseRef, stageResult });
-  } catch (err) {
-    return {
-      ok: false,
-      rolledBack: false,
-      rollbackError: null,
-      failedStage: 'swap',
-      reason: canaryErrorMessage(err, 'deploy_swap_failed'),
-    };
-  }
-  if (swapResult === false || (plain(swapResult) && swapResult.ok === false)) {
-    return {
-      ok: false,
-      rolledBack: false,
-      rollbackError: null,
-      failedStage: 'swap',
-      reason: stageFailureReason(swapResult, 'deploy_swap_failed'),
-    };
-  }
-
   async function executeRollback(failedStage, reason, extra = {}) {
     try {
       const rb = await rollbackFn({ target, releaseRef, failedStage, reason, stageResult, swapResult, ...extra });
-      if (rb === false || (plain(rb) && rb.ok === false)) {
+      if (!isHookConfirmed(rb)) {
         return {
           ok: false,
           rolledBack: false,
@@ -655,6 +1005,15 @@ export async function runCanaryDeploy({
         reason,
       };
     }
+  }
+
+  try {
+    swapResult = await swapFn({ target, releaseRef, stageResult });
+  } catch (err) {
+    return executeRollback('swap', canaryErrorMessage(err, 'deploy_swap_failed'));
+  }
+  if (!isHookConfirmed(swapResult)) {
+    return executeRollback('swap', stageFailureReason(swapResult, 'deploy_swap_failed'));
   }
 
   let smokeResult;

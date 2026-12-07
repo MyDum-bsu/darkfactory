@@ -260,6 +260,47 @@ test('Pillar 3b (DF-REL-03): evaluateL3VisualGate + runCanaryDeploy rolls back o
   assert.equal(redStop.reason, 'deploy_red_stop_blocked');
   assert.ok(redStop.detectedRedStops.includes('git_push'));
   assert.equal(stageCalledOnRedStop, false);
+
+  // 3b-iv. Hardened seam: unscoped ownerApprovalReceipt cannot bypass argv/env red-stops,
+  // and L3 gate negative overflow triggers fail-closed canary rollback.
+  const bypassedAttempt = await runCanaryDeploy({
+    target: { id: 'web-prod', argv: ['git', 'push', 'origin', 'main'], env: { BOARD_TOKEN: 'live_secret_123456' } },
+    releaseRef: 'rel-prod-2',
+    ownerApprovalReceipt: { approved: true, owner: 'alice', id: 'rcpt-wildcard' },
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(bypassedAttempt.ok, false);
+  assert.equal(bypassedAttempt.failedStage, 'red_stop');
+  assert.ok(bypassedAttempt.detectedRedStops.includes('git_push'));
+  assert.ok(bypassedAttempt.detectedRedStops.includes('secret_leak'));
+
+  const negOverflowSeam = await runCanaryDeploy({
+    target: { id: 'web-staging' },
+    releaseRef: 'rel-l3-neg',
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    l3GateFn: async () => {
+      const gate = await evaluateL3VisualGate({
+        url: 'https://staging.example.invalid/app',
+        checks: [{ viewport: '1440x900' }],
+        runner: async () => ({
+          consoleErrors: [],
+          horizontalOverflowPx: -5,
+          failedAssetRequests: [],
+        }),
+      });
+      return { ok: gate.ok, reason: gate.violations[0]?.code ?? null, gate };
+    },
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(negOverflowSeam.ok, false);
+  assert.equal(negOverflowSeam.rolledBack, true);
+  assert.equal(negOverflowSeam.failedStage, 'l3');
+  assert.equal(negOverflowSeam.reason, 'l3_runner_failed');
 });
 
 test('Pillars 4, 5, 6 (DF-REL-04..06): error watchdog + weekly audit, Herdr LeadLiveness, and OKF ontology gate work end-to-end offline', async () => {
