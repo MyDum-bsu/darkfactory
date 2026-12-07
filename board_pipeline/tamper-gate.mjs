@@ -358,7 +358,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
         }
         if ((/\breturn\s*(?:;|$)/.test(text) ||
             /\breturn\s+(?:0|true|null|undefined)\s*(?:;|$)/.test(text)) &&
-            !isSafeSingleLineHelperReturn(text)) {
+            (wasInBlockComment || newBlockComment || !isSafeSingleLineHelperReturn(rawText))) {
           push('assertion_weakened', newLine, 'early return added in test');
         }
         // process.exit(0) в тесте обрывает раннер до остальных проверок.

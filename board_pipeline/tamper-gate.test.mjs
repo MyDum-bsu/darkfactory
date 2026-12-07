@@ -885,6 +885,13 @@ test('DF-REL-03: allows single-line DOM/mock helper value returns while strictly
     ['nested arrow with bare return in function param', ['function h(a = x => { ret' + 'urn; }) { ret' + 'urn true; }']],
     ['nested arrow with bare return in method param', ['matches(a = x => { ret' + 'urn; }) { ret' + 'urn true; }']],
     ['nested arrow with return undefined in arrow param', ['const f = (a = x => { ret' + 'urn undefined; }) => { ret' + 'urn true; };']],
+    ['CR block comment ASI bypass', ['  Object() /' + '*\r*' + '/ { ret' + 'urn true; }']],
+    ['U+2028 block comment ASI bypass', ['  Object() /' + '*\u2028*' + '/ { ret' + 'urn true; }']],
+    ['U+2029 block comment ASI bypass', ['  Object() /' + '*\u2029*' + '/ { ret' + 'urn 0; }']],
+    ['template + block comment desync (method)', ['  if (`', '  foo(/' + '*` || /x*' + '/) { ret' + 'urn true; }']],
+    ['template + block comment desync (function)', ['  if (`', '  function foo(/' + '*` || /x*' + '/) { ret' + 'urn true; }']],
+    ['escaped-newline string + block comment desync', ['  if ("\\', '  foo(/' + '*" || /x*' + '/) { ret' + 'urn true; }']],
+    ['while template + block comment desync', ['  while (`', '  foo(/' + '*` || /x*' + '/) { ret' + 'urn 0; }']],
   ];
   for (const [label, lines] of mustReject) {
     const v = analyzeDiff(syntheticDiff([], lines));
