@@ -1783,3 +1783,78 @@ test('runCanaryDeploy Recheck r4 P2: catches both mid-word POSIX and whitespace 
     assert.deepEqual(res.detectedRedStops, [expectedStop], label);
   }
 });
+
+
+test('runCanaryDeploy Recheck r5: decoded URL searchParams/components, revoked Proxies, and bigint scalar values', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  const u1 = new URL('https://api.example.com/deploy');
+  u1.searchParams.set('Authorization', 'Bearer super_secret_token_123456');
+  const u2 = new URL('https://api.example.com/deploy');
+  u2.searchParams.set('key', '-----BEGIN PRIVATE KEY-----');
+  for (const [url, expectedStop] of [
+    [u1, 'secret_leak'],
+    [u2, 'secret_leak'],
+    [new URL('https://api.example.com/deploy?auth=Bearer%20ghp_12345678901234567890'), 'secret_leak'],
+    [new URL('https://api.example.com/deploy?API%5FKEY=supersecret123'), 'secret_leak'],
+    [new URL('https://api.example.com/deploy?cmd=git%20push%20origin%20main'), 'git_push'],
+    [new URL('https://api.example.com/deploy?sql=DROP%20TABLE%20users;'), 'destructive_schema_drop'],
+    [new URL('https://user:Bearer%20secret_token_123456@api.example.com/deploy'), 'secret_leak'],
+    [new URL('https://api.example.com/git%20push%20origin%20main#DROP%20TABLE%20users'), 'git_push'],
+  ]) {
+    const res = await runCanaryDeploy({ target: { id: 'prod', endpoint: url }, releaseRef: 'v1', ...makeHooks() });
+    assert.equal(res.ok, false, url.href);
+    assert.ok(res.detectedRedStops.includes(expectedStop), `${url.href}: ${JSON.stringify(res.detectedRedStops)}`);
+  }
+
+  const { proxy, revoke } = Proxy.revocable({ id: 'prod' }, {});
+  revoke();
+  const topRevoked = await runCanaryDeploy(proxy);
+  assert.equal(topRevoked.ok, false);
+  assert.equal(topRevoked.failedStage, 'validation');
+  assert.equal(topRevoked.reason, 'deploy_input_invalid');
+
+  const recRevoked = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'DROP TABLE x;' },
+    releaseRef: 'v1',
+    ownerApprovalReceipt: proxy,
+    ...makeHooks(),
+  });
+  assert.equal(recRevoked.ok, false);
+  assert.equal(recRevoked.failedStage, 'red_stop');
+
+  const stopsRevoked = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'DROP TABLE x;' },
+    releaseRef: 'v1',
+    ownerApprovalReceipt: {
+      approved: true,
+      approvedBy: 'owner',
+      id: 'r1',
+      target: 'prod',
+      releaseRef: 'v1',
+      expiresAt: Date.now() + 60_000,
+      approvedRedStops: proxy,
+    },
+    ...makeHooks(),
+  });
+  assert.equal(stopsRevoked.ok, false);
+  assert.equal(stopsRevoked.failedStage, 'red_stop');
+
+  const biObj = await runCanaryDeploy({ target: { id: 'prod', API_KEY: 123456789n }, releaseRef: 'v1', ...makeHooks() });
+  assert.equal(biObj.ok, false);
+  assert.deepEqual(biObj.detectedRedStops, ['secret_leak']);
+
+  const biMap = await runCanaryDeploy({
+    target: { id: 'prod', env: new Map([['DATABASE_PASSWORD', 999999999999n]]) },
+    releaseRef: 'v1',
+    ...makeHooks(),
+  });
+  assert.equal(biMap.ok, false);
+  assert.deepEqual(biMap.detectedRedStops, ['secret_leak']);
+});

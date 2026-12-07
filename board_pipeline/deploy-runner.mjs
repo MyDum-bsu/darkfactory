@@ -14,7 +14,7 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}$/;
 const RUNNER_MARK = Symbol('darkfactory.deploy-runner');
 
-const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const plain = value => value !== null && typeof value === 'object' && !utilTypes.isProxy(value) && !Array.isArray(value);
 const validSha = value => typeof value === 'string' && SHA.test(value);
 const validDigest = value => typeof value === 'string' && DIGEST.test(value);
 const validId = value => typeof value === 'string' && ID.test(value);
@@ -484,7 +484,7 @@ const NON_OVERRIDEABLE_RED_STOPS = new Set(['secret_leak', 'red_stop_uninspectab
 const CANARY_MAX_TRAVERSAL_DEPTH = 8;
 
 function isStrictlyPlainObject(value) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value) || utilTypes.isProxy(value)) {
+  if (value === null || typeof value !== 'object' || utilTypes.isProxy(value) || Array.isArray(value)) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
@@ -775,7 +775,7 @@ function isCanonicalIndex(key, length) {
 function inspectOwnDataProperty(key, val, out, hits, seen, depth) {
   out.push(key);
   recordBooleanRedStopFlag(key, val, hits);
-  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') {
     out.push(`${key}=${String(val)}`);
   } else {
     const valDecoded = decodeBinaryPayload(val);
@@ -875,6 +875,18 @@ function sanitizeAndCollectRedStopSignals(value, out, hits, seen, depth = 0) {
     }
     out.push(href);
     const clone = new URL(href);
+    const safeDecodePercent = part => part.replace(/(?:%[0-9A-Fa-f]{2})+/g, m => {
+      try { return decodeURIComponent(m); } catch { return m; }
+    });
+    for (const [k, v] of clone.searchParams) {
+      out.push(k, v, `${k}=${v}`);
+    }
+    for (const part of [clone.username, clone.password, clone.pathname, clone.hash]) {
+      if (part) {
+        const decoded = safeDecodePercent(part);
+        out.push(decoded);
+      }
+    }
     seen.set(value, clone);
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     return clone;
@@ -901,7 +913,7 @@ function sanitizeAndCollectRedStopSignals(value, out, hits, seen, depth = 0) {
       if (isCanonicalIndex(key, value.length)) {
         if (!desc.enumerable) hits.add('red_stop_uninspectable');
         const item = desc.value;
-        if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean' || typeof item === 'bigint') {
           joinedParts.push(String(item));
         } else {
           const itemDecoded = decodeBinaryPayload(item);
@@ -945,7 +957,7 @@ function sanitizeAndCollectRedStopSignals(value, out, hits, seen, depth = 0) {
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     const joinedParts = [];
     for (const item of Set.prototype.values.call(value)) {
-      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean' || typeof item === 'bigint') {
         joinedParts.push(String(item));
       } else {
         const itemDecoded = decodeBinaryPayload(item);
@@ -973,7 +985,7 @@ function sanitizeAndCollectRedStopSignals(value, out, hits, seen, depth = 0) {
       if (keyStr !== null) {
         out.push(keyStr);
         recordBooleanRedStopFlag(keyStr, val, hits);
-        if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+        if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') {
           out.push(`${keyStr}=${String(val)}`);
         } else {
           const valDecoded = decodeBinaryPayload(val);
@@ -1109,7 +1121,7 @@ function isValidOwnerApprovalReceipt(receipt, targetId, releaseId, detectedRedSt
   const stopsProp = readOwnDataProp(receipt, 'approvedRedStops');
   if (stopsProp.accessor || !stopsProp.present || !stopsProp.enumerable) return false;
   const approvedStops = stopsProp.value;
-  if (!Array.isArray(approvedStops) || utilTypes.isProxy(approvedStops) ||
+  if (utilTypes.isProxy(approvedStops) || !Array.isArray(approvedStops) ||
       Object.getPrototypeOf(approvedStops) !== Array.prototype || approvedStops.length === 0) {
     return false;
   }
