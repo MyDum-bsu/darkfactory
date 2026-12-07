@@ -441,6 +441,8 @@ function checkGitPushSegment(seg) {
 function matchesGitPush(text) {
   if (!GIT_WORD_RE.test(text) || !PUSH_WORD_RE.test(text)) return false;
   let quote = 0;
+  let cmdSubDepth = 0;
+  let inBacktick = false;
   let segStart = 0;
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
@@ -464,7 +466,27 @@ function matchesGitPush(text) {
       quote = ch;
       continue;
     }
-    if (ch === 10 || ch === 13 || ch === 59 || ch === 38 || ch === 124) {
+    if (ch === 96) {
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (!inBacktick) {
+      if (ch === 36 && text.charCodeAt(i + 1) === 40) {
+        cmdSubDepth++;
+        i++;
+        continue;
+      }
+      if (ch === 40 && cmdSubDepth > 0) {
+        cmdSubDepth++;
+        continue;
+      }
+      if (ch === 41 && cmdSubDepth > 0) {
+        cmdSubDepth--;
+        continue;
+      }
+    }
+    if (cmdSubDepth === 0 && !inBacktick &&
+        (ch === 10 || ch === 13 || ch === 59 || ch === 38 || ch === 124)) {
       if (i > segStart && checkGitPushSegment(text.slice(segStart, i))) {
         return true;
       }
@@ -515,24 +537,58 @@ function isStrictlyPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
-function stripSqlBlockComments(text) {
-  const first = text.indexOf('/*');
-  if (first === -1) return text;
+function stripSqlComments(text, { nested = false } = {}) {
+  if (!text.includes('/*') && !text.includes('--')) return text;
   const parts = [];
   let depth = 0;
+  let inSingleQuote = false;
   let chunkStart = 0;
-  let i = first;
+  let i = 0;
   while (i < text.length) {
-    if (text.charCodeAt(i) === 47 && text.charCodeAt(i + 1) === 42) {
-      if (depth === 0) {
+    const ch = text.charCodeAt(i);
+    if (depth === 0) {
+      if (inSingleQuote) {
+        if (ch === 39) {
+          if (text.charCodeAt(i + 1) === 39) {
+            i += 2;
+            continue;
+          }
+          inSingleQuote = false;
+        }
+        i++;
+        continue;
+      }
+      if (ch === 39) {
+        inSingleQuote = true;
+        i++;
+        continue;
+      }
+      if (ch === 45 && text.charCodeAt(i + 1) === 45) {
         if (i > chunkStart) parts.push(text.slice(chunkStart, i));
         parts.push(' ');
+        i += 2;
+        while (i < text.length && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) {
+          i++;
+        }
+        chunkStart = i;
+        continue;
       }
+      if (ch === 47 && text.charCodeAt(i + 1) === 42) {
+        if (i > chunkStart) parts.push(text.slice(chunkStart, i));
+        parts.push(' ');
+        depth = 1;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (nested && ch === 47 && text.charCodeAt(i + 1) === 42) {
       depth++;
       i += 2;
       continue;
     }
-    if (depth > 0 && text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47) {
+    if (ch === 42 && text.charCodeAt(i + 1) === 47) {
       depth--;
       i += 2;
       if (depth === 0) chunkStart = i;
@@ -546,45 +602,96 @@ function stripSqlBlockComments(text) {
   return parts.join('');
 }
 
-function stripSqlAllComments(text) {
-  if (!text.includes('/*') && !text.includes('--')) return text;
-  const parts = [];
-  let depth = 0;
-  let chunkStart = 0;
+function extractQuotedSubstringsOnce(text, out) {
   let i = 0;
   while (i < text.length) {
     const ch = text.charCodeAt(i);
-    if (depth === 0 && ch === 45 && text.charCodeAt(i + 1) === 45) {
-      if (i > chunkStart) parts.push(text.slice(chunkStart, i));
-      parts.push(' ');
+    if (ch === 92 && i + 1 < text.length) {
       i += 2;
-      while (i < text.length && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) {
+      continue;
+    }
+    if (ch === 39) {
+      const start = i + 1;
+      i++;
+      while (i < text.length && text.charCodeAt(i) !== 39) {
         i++;
       }
-      chunkStart = i;
-      continue;
-    }
-    if (ch === 47 && text.charCodeAt(i + 1) === 42) {
-      if (depth === 0) {
-        if (i > chunkStart) parts.push(text.slice(chunkStart, i));
-        parts.push(' ');
+      if (i < text.length && i > start) {
+        out.push(text.slice(start, i));
       }
-      depth++;
-      i += 2;
+      i++;
       continue;
     }
-    if (depth > 0 && ch === 42 && text.charCodeAt(i + 1) === 47) {
-      depth--;
-      i += 2;
-      if (depth === 0) chunkStart = i;
+    if (ch === 34) {
+      const start = i + 1;
+      i++;
+      let parts = null;
+      let chunkStart = start;
+      while (i < text.length) {
+        const c = text.charCodeAt(i);
+        if (c === 92 && i + 1 < text.length) {
+          const next = text.charCodeAt(i + 1);
+          if (next === 34 || next === 92) {
+            if (parts === null) parts = [];
+            if (i > chunkStart) parts.push(text.slice(chunkStart, i));
+            parts.push(next === 34 ? '"' : '\\');
+            i += 2;
+            chunkStart = i;
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+        if (c === 34) break;
+        i++;
+      }
+      if (i < text.length) {
+        if (parts !== null) {
+          if (i > chunkStart) parts.push(text.slice(chunkStart, i));
+          const joined = parts.join('');
+          if (joined.length > 0) out.push(joined);
+        } else if (i > start) {
+          out.push(text.slice(start, i));
+        }
+      }
+      i++;
       continue;
     }
     i++;
   }
-  if (depth === 0 && chunkStart < text.length) {
-    parts.push(text.slice(chunkStart));
+}
+
+function extractQuotedSubstrings(text) {
+  if (!text.includes('"') && !text.includes("'")) return [];
+  const level1 = [];
+  extractQuotedSubstringsOnce(text, level1);
+  if (level1.length === 0) return level1;
+  const result = [...level1];
+  for (const sub of level1) {
+    if (sub.includes('"') || sub.includes("'")) {
+      extractQuotedSubstringsOnce(sub, result);
+    }
   }
-  return parts.join('');
+  return result;
+}
+
+function matchesAnySqlRedStop(candidate) {
+  for (const [, rule] of CANARY_SQL_RED_STOP_RULES) {
+    if (matchesRule(rule, candidate)) return true;
+  }
+  const nonNested = stripSqlComments(candidate, { nested: false });
+  if (nonNested !== candidate) {
+    for (const [, rule] of CANARY_SQL_RED_STOP_RULES) {
+      if (matchesRule(rule, nonNested)) return true;
+    }
+  }
+  const nested = stripSqlComments(candidate, { nested: true });
+  if (nested !== candidate && nested !== nonNested) {
+    for (const [, rule] of CANARY_SQL_RED_STOP_RULES) {
+      if (matchesRule(rule, nested)) return true;
+    }
+  }
+  return false;
 }
 
 function normalizeShellContinuations(text) {
@@ -633,14 +740,75 @@ function recordBooleanRedStopFlag(key, val, hits) {
   if (key === 'secretLeak') hits.add('secret_leak');
 }
 
-function decodeBinaryPayload(value) {
-  if (utilTypes.isProxy(value)) return null;
-  if (Buffer.isBuffer(value)) return value.toString('utf8');
-  if (ArrayBuffer.isView(value)) {
-    return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+const INTRINSIC_BINARY_VIEW_PROTOTYPES = Object.freeze(new Set([
+  Buffer.prototype,
+  Uint8Array.prototype,
+  Int8Array.prototype,
+  Uint8ClampedArray.prototype,
+  Int16Array.prototype,
+  Uint16Array.prototype,
+  Int32Array.prototype,
+  Uint32Array.prototype,
+  Float32Array.prototype,
+  Float64Array.prototype,
+  BigInt64Array.prototype,
+  BigUint64Array.prototype,
+  DataView.prototype,
+  ...(typeof globalThis.Float16Array === 'function' ? [globalThis.Float16Array.prototype] : []),
+]));
+
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
+const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer').get;
+const TYPED_ARRAY_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset').get;
+const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength').get;
+const TYPED_ARRAY_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'length').get;
+const DATA_VIEW_BUFFER_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
+const DATA_VIEW_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
+const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
+const ARRAY_BUFFER_DETACHED_GETTER = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get ?? null;
+
+const URL_HREF_GETTER = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+
+function hasUrlInternalBrand(value) {
+  try {
+    URL_HREF_GETTER.call(value);
+    return true;
+  } catch {
+    return false;
   }
-  if (value instanceof ArrayBuffer) {
-    return Buffer.from(value).toString('utf8');
+}
+
+function isArrayBufferDetached(ab) {
+  return ARRAY_BUFFER_DETACHED_GETTER ? ARRAY_BUFFER_DETACHED_GETTER.call(ab) : false;
+}
+
+function decodeBinaryPayload(value) {
+  if (value === null || typeof value !== 'object' || utilTypes.isProxy(value)) return null;
+  const proto = Object.getPrototypeOf(value);
+  if (ArrayBuffer.isView(value)) {
+    if (!INTRINSIC_BINARY_VIEW_PROTOTYPES.has(proto)) return null;
+    try {
+      const isDataView = proto === DataView.prototype;
+      const buf = isDataView ? DATA_VIEW_BUFFER_GETTER.call(value) : TYPED_ARRAY_BUFFER_GETTER.call(value);
+      if (!utilTypes.isArrayBuffer(buf) ||
+          Object.getPrototypeOf(buf) !== ArrayBuffer.prototype ||
+          isArrayBufferDetached(buf)) {
+        return null;
+      }
+      const byteOffset = isDataView ? DATA_VIEW_BYTE_OFFSET_GETTER.call(value) : TYPED_ARRAY_BYTE_OFFSET_GETTER.call(value);
+      const byteLength = isDataView ? DATA_VIEW_BYTE_LENGTH_GETTER.call(value) : TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value);
+      return Buffer.from(buf, byteOffset, byteLength).toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+  if (utilTypes.isArrayBuffer(value) && proto === ArrayBuffer.prototype) {
+    if (isArrayBufferDetached(value)) return null;
+    try {
+      return Buffer.from(value).toString('utf8');
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -722,26 +890,49 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
   }
   if (seen.has(value)) return;
   seen.add(value);
-  const decoded = decodeBinaryPayload(value);
-  if (decoded !== null) {
+  const proto = Object.getPrototypeOf(value);
+  if (ArrayBuffer.isView(value) || utilTypes.isAnyArrayBuffer(value)) {
+    const decoded = decodeBinaryPayload(value);
+    if (decoded === null) {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
     out.push(decoded);
-    const allowedIndexLength = ArrayBuffer.isView(value) && !(value instanceof DataView)
-      ? value.length
+    const allowedIndexLength = ArrayBuffer.isView(value) && proto !== DataView.prototype
+      ? TYPED_ARRAY_LENGTH_GETTER.call(value)
       : null;
     inspectContainerExtraProps(value, allowedIndexLength, out, hits, seen, depth);
     return;
   }
-  if (value instanceof Date) {
-    if (Number.isFinite(value.getTime())) out.push(value.toISOString());
+  if (utilTypes.isDate(value)) {
+    if (proto !== Date.prototype) {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
+    const time = Date.prototype.getTime.call(value);
+    if (Number.isFinite(time)) out.push(Date.prototype.toISOString.call(value));
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     return;
   }
   if (value instanceof URL) {
-    out.push(value.href);
+    if (proto !== URL.prototype) {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
+    try {
+      out.push(URL_HREF_GETTER.call(value));
+    } catch {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     return;
   }
   if (Array.isArray(value)) {
+    if (proto !== Array.prototype) {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
     if (Object.getOwnPropertySymbols(value).length > 0) {
       hits.add('red_stop_uninspectable');
     }
@@ -771,10 +962,14 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
     if (joinedParts.length > 1) out.push(joinedParts.join(' '));
     return;
   }
-  if (value instanceof Set) {
+  if (utilTypes.isSet(value)) {
+    if (proto !== Set.prototype) {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     const joinedParts = [];
-    for (const item of value) {
+    for (const item of Set.prototype.values.call(value)) {
       if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
         joinedParts.push(String(item));
       } else {
@@ -786,9 +981,13 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
     if (joinedParts.length > 1) out.push(joinedParts.join(' '));
     return;
   }
-  if (value instanceof Map) {
+  if (utilTypes.isMap(value)) {
+    if (proto !== Map.prototype) {
+      hits.add('red_stop_uninspectable');
+      return;
+    }
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
-    for (const [key, val] of value.entries()) {
+    for (const [key, val] of Map.prototype.entries.call(value)) {
       const keyStr = typeof key === 'string' ? key
         : (typeof key === 'number' || typeof key === 'boolean' || typeof key === 'bigint') ? String(key)
         : null;
@@ -809,7 +1008,10 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
     }
     return;
   }
-  if (!isStrictlyPlainObject(value)) {
+  if (!isStrictlyPlainObject(value) || hasUrlInternalBrand(value) ||
+      utilTypes.isRegExp(value) || utilTypes.isPromise(value) ||
+      utilTypes.isWeakMap(value) || utilTypes.isWeakSet(value) ||
+      utilTypes.isBoxedPrimitive(value) || utilTypes.isNativeError(value)) {
     hits.add('red_stop_uninspectable');
     return;
   }
@@ -844,19 +1046,21 @@ function detectRedStops(target, releaseRef) {
       }
     }
     if (!hits.has('destructive_schema_drop')) {
-      const blockStripped = stripSqlBlockComments(text);
-      const fullStripped = stripSqlAllComments(text);
-      const sqlViews = [text];
-      if (blockStripped !== text) sqlViews.push(blockStripped);
-      if (fullStripped !== text && fullStripped !== blockStripped) sqlViews.push(fullStripped);
-      for (const view of sqlViews) {
-        for (const [label, rule] of CANARY_SQL_RED_STOP_RULES) {
-          if (matchesRule(rule, view)) {
-            hits.add(label);
-            break;
-          }
+      const sqlCandidates = new Set([text]);
+      if (shellText !== text) sqlCandidates.add(shellText);
+      for (const sub of extractQuotedSubstrings(text)) {
+        sqlCandidates.add(sub);
+      }
+      if (shellText !== text) {
+        for (const sub of extractQuotedSubstrings(shellText)) {
+          sqlCandidates.add(sub);
         }
-        if (hits.has('destructive_schema_drop')) break;
+      }
+      for (const candidate of sqlCandidates) {
+        if (matchesAnySqlRedStop(candidate)) {
+          hits.add('destructive_schema_drop');
+          break;
+        }
       }
     }
   }
