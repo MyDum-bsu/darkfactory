@@ -339,11 +339,12 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   const dir = await tempdir();
   t.after(() => rm(dir, { recursive: true, force: true }));
   const at = file => join(dir, file);
-  for (const name of ['wt', 'wt-pkg', 'wt-bad-pkg', 'wt-json-err', 'wt-link', 'handoff']) await mkdir(at(name));
+  for (const name of ['wt', 'wt-pkg', 'wt-bad-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link', 'handoff']) await mkdir(at(name));
   for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
   await writeFile(at('routes.json'), JSON.stringify({ routes: [{ gate: 'enforce' }] }));
   await writeFile(at('wt-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test ops/*.test.mjs' } }));
   await writeFile(at('wt-bad-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test >out.js' } }));
+  await writeFile(at('wt-nbsp-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test --test-name-pattern=x\u00a0foo.js' } }));
   await writeFile(at('wt-json-err/package.json'), '{not-json');
   await symlink(at('wt-pkg/package.json'), at('wt-link/package.json'));
 
@@ -401,18 +402,24 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
     /proof_test_list_required/,
   );
 
-  // Option-arity trap in recipe argv rejects fail-closed.
-  const arityFile = await writePol('arity.json', makePolicy({
-    checks: [{ image: checkImage, argv: ['node', '--test', '--test-name-pattern', 'foo.js'], cwd: '.', timeoutMs: 1000 }],
-  }));
-  await assert.rejects(
-    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: arityFile, worktree: at('wt') }),
-    /proof_test_list_required/,
-  );
+  // Option-arity traps (hyphenated and underscored Node flags) in recipe argv reject fail-closed.
+  for (const [name, flag] of [['arity.json', '--test-name-pattern'], ['arity-underscore.json', '--test_name_pattern']]) {
+    const arityFile = await writePol(name, makePolicy({
+      checks: [{ image: checkImage, argv: ['node', '--test', flag, 'foo.js'], cwd: '.', timeoutMs: 1000 }],
+    }));
+    await assert.rejects(
+      buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: arityFile, worktree: at('wt') }),
+      /proof_test_list_required/,
+    );
+  }
 
-  // Shell redirection in package.json scripts.test or malformed package.json rejects fail-closed.
+  // Shell redirection, NBSP split-bypass, malformed JSON, and symlinked package.json reject fail-closed.
   await assert.rejects(
     buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-bad-pkg') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-nbsp-pkg') }),
     /proof_test_list_required/,
   );
   await assert.rejects(
@@ -424,12 +431,14 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
     /proof_test_list_required/,
   );
 
-  // Invalid proofTests in policy rejects with proof_tests_invalid.
-  const badProofFile = await writePol('bad-proof.json', makePolicy({ proofTests: ['../evil.test.mjs'] }));
-  await assert.rejects(
-    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: badProofFile, worktree: at('wt') }),
-    /proof_tests_invalid/,
-  );
+  // Invalid proofTests (traversal or non-JS extension rejected by nodeTestArgv) reject with proof_tests_invalid.
+  for (const [name, proofTests] of [['bad-proof.json', ['../evil.test.mjs']], ['bad-ts-proof.json', ['src/unit.test.ts']]]) {
+    const badProofFile = await writePol(name, makePolicy({ proofTests }));
+    await assert.rejects(
+      buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: badProofFile, worktree: at('wt') }),
+      /proof_tests_invalid/,
+    );
+  }
 
   // Valid proofTests, explicit recipe argv, or valid worktree package.json scripts.test all succeed.
   const withProofFile = await writePol('with-proof.json', makePolicy({ proofTests: ['board_pipeline/config-compiler.test.mjs'] }));

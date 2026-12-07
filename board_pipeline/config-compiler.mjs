@@ -38,14 +38,15 @@ const ruleFields = entry => {
   return rules;
 };
 
-const JS_TS_TEST_EXT = /[^/]\.[cm]?[jt]s$/;
-const UNSAFE_PROOF_PATH = /[\x00-\x1f\x7f-\x9f\\*?[\]{}<>|;&`]/;
-const SHELL_UNSAFE = /[<>|;&$`()\\'"#!~\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
-const SAFE_GLOB_SEGMENT = /^(?:\*\*|[A-Za-z0-9_.*-]+)$/;
+const JS_TEST_EXT = /[^/]\.[cm]?js$/;
+const UNSAFE_PROOF_PATH = /[\x00-\x1f\x7f-\x9f\\*?[\]{}<>|;&`]|[^\S ]/;
+const SHELL_UNSAFE = /[<>|;&$`()\\'"#!~]|[^\S \t]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
+const PACKAGE_TEST_GLOB = /^[\w./-]+\/\*\.test\.[cm]?js$/;
 
 // Node CLI options that consume the immediately following argv token as their
 // operand; accounted for so option values like `foo.js` are never miscounted as
-// positional test paths.
+// positional test paths. Long options are matched after normalizing `_` to `-`,
+// matching Node's own CLI parser.
 const NODE_VALUE_FLAGS = new Set([
   '--test-name-pattern',
   '--test-skip-pattern',
@@ -54,6 +55,9 @@ const NODE_VALUE_FLAGS = new Set([
   '--test-shard',
   '--test-concurrency',
   '--test-timeout',
+  '--test-isolation',
+  '--test-global-setup',
+  '--test-rerun-failures',
   '--test-coverage-branches',
   '--test-coverage-exclude',
   '--test-coverage-functions',
@@ -101,6 +105,7 @@ const NODE_VALUE_FLAGS = new Set([
   '--trace-event-categories',
   '--trace-event-file-pattern',
   '--max-http-header-size',
+  '--max-old-space-size-percentage',
   '--v8-pool-size',
   '--disable-proto',
   '--inspect-port',
@@ -130,7 +135,7 @@ function isSafeProofTestPath(path) {
     !/^[A-Za-z]:/.test(path) &&
     !path.split('/').some(s => !s || s === '.' || s === '..') &&
     !UNSAFE_PROOF_PATH.test(path) &&
-    JS_TS_TEST_EXT.test(path);
+    JS_TEST_EXT.test(path);
 }
 
 function hasValidProofTests(proofTests) {
@@ -146,6 +151,10 @@ export function validateProofTests(proofTests) {
   return [...proofTests];
 }
 
+function normalizeNodeFlag(token) {
+  return token.startsWith('--') ? token.replaceAll('_', '-') : token;
+}
+
 function extractNodeTestPositionals(tokens) {
   const positionals = [];
   let afterDoubleDash = false;
@@ -157,7 +166,7 @@ function extractNodeTestPositionals(tokens) {
         afterDoubleDash = true;
         continue;
       }
-      if (NODE_VALUE_FLAGS.has(token)) {
+      if (NODE_VALUE_FLAGS.has(normalizeNodeFlag(token))) {
         i += 1;
         continue;
       }
@@ -176,37 +185,35 @@ function hasExplicitNodeCheckArgv(argv) {
 
 function isSafePackageTestTarget(token) {
   if (isSafeProofTestPath(token)) return true;
-  return token.includes('*') &&
+  return PACKAGE_TEST_GLOB.test(token) &&
     !token.startsWith('-') &&
-    JS_TS_TEST_EXT.test(token) &&
-    token.split('/').every(s => s !== '' && s !== '.' && s !== '..' && SAFE_GLOB_SEGMENT.test(s));
+    !token.split('/').some(s => !s || s === '.' || s === '..');
 }
 
 function hasExplicitPackageTestScript(script) {
   if (typeof script !== 'string' || !script.startsWith('node --test ') || SHELL_UNSAFE.test(script)) {
     return false;
   }
-  const tail = script.slice('node --test '.length).trim();
-  if (!tail) return false;
-  const positionals = extractNodeTestPositionals(tail.split(/\s+/));
-  return positionals.length > 0 && positionals.every(isSafePackageTestTarget);
+  return script.slice('node --test '.length).split(/[ \t]+/).every(isSafePackageTestTarget);
+}
+
+function selectedNodeCheck(profile) {
+  if (!Array.isArray(profile?.checks)) return undefined;
+  return Array.from(profile.checks).find(r => (r?.l1Profile ?? profile.l1Profile ?? 'node') === 'node');
 }
 
 /**
  * Returns true iff at least one trusted source supplies explicit Node proof
- * test paths/globs: validated profile.proofTests, explicit positional test
- * paths in profile.checks (`node --test <files...>`), or shell-safe literal
- * test paths/globs in package.json scripts.test.
+ * test paths/globs accepted by mandatory-proof/nodeTestArgv: validated
+ * profile.proofTests, explicit positional test paths in the selected node
+ * check (`node --test <files...>`), or shell-safe literal test paths/globs in
+ * package.json scripts.test.
  */
 export function hasExplicitNodeProofTests(input) {
   if (!record(input)) return false;
   const { profile, packageTestScript } = input;
   if (profile?.proofTests !== undefined) return hasValidProofTests(profile.proofTests);
-  if (Array.isArray(profile?.checks) &&
-      Array.from(profile.checks).some(r => (r?.l1Profile === undefined || r.l1Profile === 'node') &&
-        hasExplicitNodeCheckArgv(r?.argv))) {
-    return true;
-  }
+  if (hasExplicitNodeCheckArgv(selectedNodeCheck(profile)?.argv)) return true;
   return hasExplicitPackageTestScript(packageTestScript);
 }
 
