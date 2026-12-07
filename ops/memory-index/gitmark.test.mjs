@@ -566,3 +566,173 @@ test('health exposes top-level broken_code_links, stale_docs, and okf_coverage_p
   assert.equal(p2.okf_coverage_pct, 75.0);
   assert.equal(p2.trust_tiers.machine, 2);
 });
+
+test('L2 P0 #1: map refuses .. traversal and intermediate symlinks inside and outside root', async () => {
+  const { access } = await import('node:fs/promises');
+  const outer = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-map-sec-')));
+  const kb = join(outer, 'kb');
+  const target = join(outer, 'target');
+  await mkdir(kb, { recursive: true });
+  await mkdir(target, { recursive: true });
+  await put(kb, 'a.md', '# A\n');
+
+  // 1a. Symlink + .. traversal inside root must fail closed with unsafe_path
+  await symlink(target, join(kb, 'link'));
+  const travOut = `${kb}/link/../escape/map.html`;
+  const rTrav = await run(['map', kb, '-o', travOut, '--json']);
+  assert.equal(rTrav.code, 2);
+  assert.match(rTrav.stdout, /unsafe_path/);
+  await assert.rejects(() => access(join(kb, 'escape')));
+  await assert.rejects(() => access(join(target, 'escape')));
+
+  // 1b. Outside-root absolute path with intermediate symlink must fail closed without creating subdirs
+  await symlink(target, join(outer, 'out_link'));
+  const absLinkOut = join(outer, 'out_link', 'sub', 'map.html');
+  const rAbsLink = await run(['map', kb, '-o', absLinkOut, '--json']);
+  assert.equal(rAbsLink.code, 2);
+  assert.match(rAbsLink.stdout, /symlink_refused/);
+  await assert.rejects(() => access(join(target, 'sub')));
+
+  // 1c. Outside-root relative path with intermediate symlink must fail closed
+  const rRelLink = await run(['map', kb, '-o', 'out_link/relsub/map.html', '--json'], { cwd: outer });
+  assert.equal(rRelLink.code, 2);
+  assert.match(rRelLink.stdout, /symlink_refused/);
+  await assert.rejects(() => access(join(target, 'relsub')));
+
+  // 1d. Relative path with .. traversal must fail closed
+  const rRelTrav = await run(['map', kb, '-o', '../escape/map.html', '--json'], { cwd: kb });
+  assert.equal(rRelTrav.code, 2);
+  assert.match(rRelTrav.stdout, /unsafe_path/);
+});
+
+test('L2 P1 #5: stamp cleanly replaces zero-indented and blank-line YAML verified sequences', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-stamp-yaml-')));
+
+  await put(root, 'docs/zero-indent.md', [
+    '---',
+    'verified:',
+    '- {by: human:dmitry, at: 2026-01-01}',
+    'status: active',
+    '---',
+    '# Zero Indent',
+    '',
+  ].join('\n'));
+
+  await put(root, 'docs/blank-in-seq.md', [
+    '---',
+    'verified:',
+    '  - {by: human:dmitry, at: 2026-01-01}',
+    '',
+    '  - {by: agent:bot, at: 2026-01-02}',
+    '',
+    'status: active',
+    '---',
+    '# Blank In Seq',
+    '',
+  ].join('\n'));
+
+  const res = await run([
+    'stamp', root, 'docs/zero-indent.md', 'docs/blank-in-seq.md',
+    '--verified', '2026-12-07', '--stale-after', '30d', '--json',
+  ]);
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+
+  const zeroText = await readFile(join(root, 'docs/zero-indent.md'), 'utf8');
+  assert.equal(
+    zeroText,
+    [
+      '---',
+      'verified: 2026-12-07',
+      'status: active',
+      'stale_after: 2027-01-06',
+      '---',
+      '# Zero Indent',
+      '',
+    ].join('\n'),
+  );
+
+  const blankText = await readFile(join(root, 'docs/blank-in-seq.md'), 'utf8');
+  assert.equal(
+    blankText,
+    [
+      '---',
+      'verified: 2026-12-07',
+      '',
+      'status: active',
+      'stale_after: 2027-01-06',
+      '---',
+      '# Blank In Seq',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(blankText.includes('agent:bot'), false);
+  assert.equal(blankText.includes('human:dmitry'), false);
+});
+
+test('L2 P1 #6: gitmark fails closed (exit 2) on non-existent, file, or empty root', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-badroot-')));
+  const filePath = join(dir, 'not-a-dir.txt');
+  await writeFile(filePath, 'hello\n');
+
+  const rMissing = await run(['health', join(dir, 'does-not-exist'), '--json']);
+  assert.equal(rMissing.code, 2);
+  assert.match(rMissing.stdout, /root_not_directory/);
+
+  const rFile = await run(['health', filePath, '--json']);
+  assert.equal(rFile.code, 2);
+  assert.match(rFile.stdout, /root_not_directory/);
+
+  const rEmpty = await run(['health', '', '--json']);
+  assert.equal(rEmpty.code, 2);
+  assert.match(rEmpty.stdout, /invalid_root/);
+});
+
+test('L2 P2 #10: frontmatter comments, quoted #, block verified by:, and query --count-by generated.by', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-fm-edge-')));
+  await put(root, 'ops/a.py', 'print(1)\n');
+  await put(root, 'docs/edge.md', [
+    '---',
+    'node_type: decision',
+    'title: Edge Case',
+    'description: "Fixes #123"',
+    'status: active',
+    'generated:',
+    '  by: claude-code/opus-5-5 # trailing comment',
+    'verified:',
+    '  - by: human:dmitry',
+    'links:',
+    '  documents: # comment',
+    '    - ops/a.py # inline link comment',
+    '---',
+    '# Edge Case',
+    '',
+  ].join('\n'));
+
+  const h = await run(['health', root, '--json']);
+  assert.equal(h.code, 0, h.stderr);
+  const hp = JSON.parse(h.stdout);
+  assert.equal(hp.broken_code_links_count, 0);
+  assert.equal(hp.trust_tiers.human, 1);
+
+  const qHuman = await run(['query', root, 'trust=human', '--json']);
+  assert.equal(qHuman.code, 0);
+  assert.equal(JSON.parse(qHuman.stdout).total, 1);
+
+  const qCount = await run(['query', root, '--count-by', 'generated.by', '--json']);
+  assert.equal(qCount.code, 0);
+  const counts = JSON.parse(qCount.stdout).counts;
+  assert.equal(counts['claude-code/opus-5-5'], 1);
+  assert.equal(counts['(none)'], undefined);
+
+  // Verify quoted description with #123 is preserved intact in map JSON
+  const mapOut = join(root, '.gitmark', 'edge-map.html');
+  const mRes = await run(['map', root, '-o', mapOut, '--json']);
+  assert.equal(mRes.code, 0, mRes.stdout);
+  const html = await readFile(mapOut, 'utf8');
+  const m = html.match(/const DATA = (\{[\s\S]*?\});\n/);
+  assert.ok(m);
+  const data = JSON.parse(m[1]);
+  assert.equal(data.nodes[0].description, 'Fixes #123');
+});

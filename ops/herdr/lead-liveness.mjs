@@ -9,7 +9,7 @@ import { open } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { loadRoles, normalizeLiveness } from './roles-registry.mjs';
+import { DEFAULT_ROLE_LIVENESS, loadRoles, normalizeLiveness } from './roles-registry.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -36,29 +36,68 @@ export const ERROR_CODES = Object.freeze({
 const STATUS_SET = new Set(LEAD_STATUSES);
 const LIVE_STATES = new Set(['live', 'running', 'active', 'idle']);
 const DEAD_STATES = new Set(['exited', 'dead', 'stopped', 'closed', 'terminated', 'failed']);
-const BB_PROVIDERS = new Set(['bb', 'blackboard']);
-const BB_KINDS = new Set(['bb', 'bb_thread', 'blackboard']);
-const BB_THREAD_PATTERN = /^thr_/i;
+const ALLOWED_HERDR_RUNTIMES = new Set(['herdr', 'hc', 'herdr-core', 'herdr_core']);
+const ALLOWED_HERDR_KINDS = new Set([
+  'herdr',
+  'hc',
+  'herdr-core',
+  'herdr_core',
+  'herdr_terminal',
+  'herdr-terminal',
+  'terminal',
+  'lead',
+  'role',
+  'tab',
+]);
+const BB_THREAD_PATTERN = /(?:^|[:/\\\s])thr_/i;
+const BB_URI_PATTERN = /(?:^|\s)(?:bb|blackboard):/i;
+const BB_LABEL_KEY_RE = /(?:^|[._-])(?:bb|blackboard|thread|threadid|thread_id)(?:$|[._-])/i;
+const RUNTIME_LABEL_KEY_RE = /(?:^|[._-])(?:runtime|provider|backend|transport)$/i;
+const KIND_LABEL_KEY_RE = /(?:^|[._-])kind$/i;
 const HISTORY_MAX_BYTES = 2 * 1024 * 1024;
 const REVIVE_HISTORY_ACTIONS = new Set(['revive', 'restart']);
 
 const BB_RUNTIME_KEYS = ['runtime', 'provider', 'backend', 'transport'];
-const BB_THREAD_KEYS = ['threadId', 'thread_id', 'bbThreadId', 'bb_thread_id'];
+const BB_THREAD_KEYS = ['thread', 'threadId', 'thread_id', 'bbThread', 'bb_thread', 'bbThreadId', 'bb_thread_id'];
 const BB_ID_KEYS = [
   'id',
   'role',
   'roleId',
+  'role_id',
   'tabName',
+  'tab_name',
   'tab',
   'name',
   'target',
   'address',
   'terminal',
   'terminalId',
+  'terminal_id',
   'terminalAddress',
+  'terminal_address',
   'space',
+  'spaceName',
+  'space_name',
   'spaceId',
+  'space_id',
   'sessionId',
+  'session_id',
+  'uri',
+  'url',
+];
+
+const ACTIVITY_TIMESTAMP_KEYS = [
+  'lastActivityMs',
+  'last_activity_ms',
+  'lastOutputMs',
+  'last_output_ms',
+  'updatedMs',
+  'updated_ms',
+  'lastActivityAt',
+  'updatedAt',
+  'created_ms',
+  'createdMs',
+  'createdAt',
 ];
 
 function typedError(code, message, extra = {}) {
@@ -83,9 +122,16 @@ function readLabels(terminal) {
   return isPlainObject(terminal?.labels) ? terminal.labels : {};
 }
 
+function containsBbTargetRef(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return BB_THREAD_PATTERN.test(trimmed) || BB_URI_PATTERN.test(trimmed);
+}
+
 export function assertHerdrOnlyTarget(target, context = 'target') {
   if (typeof target === 'string') {
-    if (BB_THREAD_PATTERN.test(target.trim())) {
+    if (containsBbTargetRef(target)) {
       throw typedError(
         ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
         `${context} references forbidden BB thread target`,
@@ -96,23 +142,27 @@ export function assertHerdrOnlyTarget(target, context = 'target') {
   if (!isPlainObject(target)) return;
 
   for (const key of BB_RUNTIME_KEYS) {
-    if (typeof target[key] === 'string' && BB_PROVIDERS.has(normText(target[key]))) {
+    if (target[key] !== undefined && target[key] !== null) {
+      if (typeof target[key] !== 'string' || !ALLOWED_HERDR_RUNTIMES.has(normText(target[key]))) {
+        throw typedError(
+          ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
+          `${context}.${key} specifies non-Herdr runtime/provider`,
+        );
+      }
+    }
+  }
+
+  if (target.kind !== undefined && target.kind !== null) {
+    if (typeof target.kind !== 'string' || !ALLOWED_HERDR_KINDS.has(normText(target.kind))) {
       throw typedError(
         ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-        `${context}.${key} specifies forbidden BB runtime/provider`,
+        `${context}.kind specifies non-Herdr target kind`,
       );
     }
   }
 
-  if (typeof target.kind === 'string' && BB_KINDS.has(normText(target.kind))) {
-    throw typedError(
-      ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-      `${context}.kind specifies forbidden BB thread kind`,
-    );
-  }
-
   for (const key of BB_THREAD_KEYS) {
-    if (nonEmptyString(target[key])) {
+    if (target[key] !== undefined && target[key] !== null && String(target[key]).trim() !== '') {
       throw typedError(
         ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
         `${context}.${key} specifies forbidden BB thread`,
@@ -121,47 +171,55 @@ export function assertHerdrOnlyTarget(target, context = 'target') {
   }
 
   for (const key of BB_ID_KEYS) {
-    if (typeof target[key] === 'string' && BB_THREAD_PATTERN.test(target[key].trim())) {
+    if (containsBbTargetRef(target[key])) {
       throw typedError(
         ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-        `${context}.${key} starts with forbidden BB thr_ prefix`,
+        `${context}.${key} references forbidden BB target`,
       );
     }
   }
 
   if (Array.isArray(target.spaces)) {
     for (const space of target.spaces) {
-      if (typeof space === 'string' && BB_THREAD_PATTERN.test(space.trim())) {
+      if (containsBbTargetRef(space)) {
         throw typedError(
           ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-          `${context}.spaces contains forbidden BB thr_ target`,
+          `${context}.spaces contains forbidden BB target`,
         );
       }
     }
   }
 
   const labels = readLabels(target);
-  for (const key of ['bb.thread', 'bb.thread_id', 'darkfactory.thread', 'thread_id', 'threadId']) {
-    if (nonEmptyString(labels[key])) {
-      throw typedError(
-        ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-        `${context}.labels[${key}] specifies forbidden BB thread`,
-      );
+  for (const [labelKey, labelVal] of Object.entries(labels)) {
+    if (BB_LABEL_KEY_RE.test(labelKey)) {
+      if (labelVal !== undefined && labelVal !== null && String(labelVal).trim() !== '') {
+        throw typedError(
+          ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
+          `${context}.labels[${labelKey}] specifies forbidden BB thread`,
+        );
+      }
     }
-  }
-  for (const key of ['darkfactory.runtime', 'darkfactory.provider']) {
-    if (typeof labels[key] === 'string' && BB_PROVIDERS.has(normText(labels[key]))) {
-      throw typedError(
-        ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-        `${context}.labels[${key}] specifies forbidden BB provider`,
-      );
+    if (RUNTIME_LABEL_KEY_RE.test(labelKey)) {
+      if (typeof labelVal !== 'string' || !ALLOWED_HERDR_RUNTIMES.has(normText(labelVal))) {
+        throw typedError(
+          ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
+          `${context}.labels[${labelKey}] specifies non-Herdr runtime/provider`,
+        );
+      }
     }
-  }
-  for (const key of ['herdr.tab', 'herdr.space', 'darkfactory.role', 'herdr.role']) {
-    if (typeof labels[key] === 'string' && BB_THREAD_PATTERN.test(labels[key].trim())) {
+    if (KIND_LABEL_KEY_RE.test(labelKey)) {
+      if (typeof labelVal !== 'string' || !ALLOWED_HERDR_KINDS.has(normText(labelVal))) {
+        throw typedError(
+          ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
+          `${context}.labels[${labelKey}] specifies non-Herdr kind`,
+        );
+      }
+    }
+    if (containsBbTargetRef(labelVal)) {
       throw typedError(
         ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED,
-        `${context}.labels[${key}] starts with forbidden BB thr_ prefix`,
+        `${context}.labels[${labelKey}] references forbidden BB target`,
       );
     }
   }
@@ -221,20 +279,7 @@ function terminalIdleMs(terminal, nowMs) {
   if (typeof direct === 'number' && Number.isFinite(direct) && direct >= 0) {
     return Math.trunc(direct);
   }
-  const activityKeys = [
-    'lastActivityMs',
-    'last_activity_ms',
-    'lastOutputMs',
-    'last_output_ms',
-    'updatedMs',
-    'updated_ms',
-    'lastActivityAt',
-    'updatedAt',
-    'created_ms',
-    'createdMs',
-    'createdAt',
-  ];
-  for (const key of activityKeys) {
+  for (const key of ACTIVITY_TIMESTAMP_KEYS) {
     const ts = parseTimestampMs(terminal[key]);
     if (ts !== null) {
       return Math.max(0, nowMs - ts);
@@ -244,17 +289,7 @@ function terminalIdleMs(terminal, nowMs) {
 }
 
 function terminalActivitySortKey(terminal) {
-  const keys = [
-    'lastActivityMs',
-    'last_activity_ms',
-    'lastOutputMs',
-    'last_output_ms',
-    'updatedMs',
-    'updated_ms',
-    'created_ms',
-    'createdMs',
-  ];
-  for (const key of keys) {
+  for (const key of ACTIVITY_TIMESTAMP_KEYS) {
     const ts = parseTimestampMs(terminal[key]);
     if (ts !== null) return ts;
   }
@@ -301,7 +336,7 @@ function pickBestTerminal(matches) {
     if (leftTs !== rightTs) return rightTs - leftTs;
     const leftAddr = String(left.address ?? left.id ?? '');
     const rightAddr = String(right.address ?? right.id ?? '');
-    return leftAddr.localeCompare(rightAddr);
+    return leftAddr < rightAddr ? -1 : leftAddr > rightAddr ? 1 : 0;
   })[0];
 }
 
@@ -356,10 +391,11 @@ export function evaluateLeadLiveness(options = {}) {
       throw typedError(ERROR_CODES.INVALID_LIVENESS_INPUT, `roles.${index}.id must be a non-empty string`);
     }
     const roleId = role.id.trim();
-    if (seenRoleIds.has(roleId)) {
+    const roleKey = normText(roleId);
+    if (seenRoleIds.has(roleKey)) {
       throw typedError(ERROR_CODES.INVALID_LIVENESS_INPUT, `duplicate role id: ${roleId}`);
     }
-    seenRoleIds.add(roleId);
+    seenRoleIds.add(roleKey);
 
     if (role.enabled !== undefined && typeof role.enabled !== 'boolean') {
       throw typedError(ERROR_CODES.INVALID_LIVENESS_INPUT, `roles.${index}.enabled must be a boolean`);
@@ -419,7 +455,7 @@ export function evaluateLeadLiveness(options = {}) {
       terminalAddress,
       idleMs,
       staleIdleMs: effectiveStaleIdleMs,
-      autoRevive: normalizedRoleLiveness ? normalizedRoleLiveness.autoRevive : true,
+      autoRevive: normalizedRoleLiveness ? normalizedRoleLiveness.autoRevive : DEFAULT_ROLE_LIVENESS.autoRevive,
       maxRestartsPerWindow: normalizedRoleLiveness ? normalizedRoleLiveness.maxRestartsPerWindow : null,
       exitCode,
     });
@@ -450,6 +486,7 @@ function parseHistoryEntry(entry, index) {
   const action = entry.action === undefined ? 'revive' : normText(entry.action);
   return {
     role: role.trim(),
+    roleKey: normText(role),
     atMs,
     isRestart: REVIVE_HISTORY_ACTIONS.has(action),
   };
@@ -494,9 +531,9 @@ export function planLeadRecovery(options = {}) {
   for (const [index, rawEntry] of history.entries()) {
     const parsed = parseHistoryEntry(rawEntry, index);
     if (!parsed.isRestart) continue;
-    const list = restartsByRole.get(parsed.role) ?? [];
+    const list = restartsByRole.get(parsed.roleKey) ?? [];
     list.push(parsed.atMs);
-    restartsByRole.set(parsed.role, list);
+    restartsByRole.set(parsed.roleKey, list);
   }
 
   const windowStart = nowMs - windowMs;
@@ -522,10 +559,11 @@ export function planLeadRecovery(options = {}) {
       throw typedError(ERROR_CODES.INVALID_LIVENESS_INPUT, `evaluations.${index}.role must be a non-empty string`);
     }
     const role = roleRaw.trim();
-    if (seenRoles.has(role)) {
+    const roleKey = normText(role);
+    if (seenRoles.has(roleKey)) {
       throw typedError(ERROR_CODES.INVALID_LIVENESS_INPUT, `duplicate evaluation role: ${role}`);
     }
-    seenRoles.add(role);
+    seenRoles.add(roleKey);
 
     if (typeof evaluation.status !== 'string' || !STATUS_SET.has(evaluation.status)) {
       throw typedError(ERROR_CODES.INVALID_LIVENESS_INPUT, `evaluations.${index}.status is invalid`);
@@ -576,19 +614,24 @@ export function planLeadRecovery(options = {}) {
         terminalAddress,
       };
     } else {
-      const timestamps = restartsByRole.get(role) ?? [];
-      const inWindow = timestamps.filter(ts => ts > windowStart);
-      const lastRestartAtMs = timestamps.length > 0 ? Math.max(...timestamps) : null;
+      const timestamps = restartsByRole.get(roleKey) ?? [];
+      let restartsInWindow = 0;
+      let lastRestartAtMs = null;
+      for (let i = 0; i < timestamps.length; i += 1) {
+        const ts = timestamps[i];
+        if (ts > windowStart) restartsInWindow += 1;
+        if (lastRestartAtMs === null || ts > lastRestartAtMs) lastRestartAtMs = ts;
+      }
 
       // Enforce sliding-window budget before cooldown so exhausted roles escalate immediately.
-      if (inWindow.length >= roleMaxRestarts) {
+      if (restartsInWindow >= roleMaxRestarts) {
         item = {
           action: 'escalate',
           reason: ERROR_CODES.LEAD_RESTART_BUDGET_EXHAUSTED,
           role,
           status: evaluation.status,
           terminalAddress,
-          restartsInWindow: inWindow.length,
+          restartsInWindow,
           maxRestartsPerWindow: roleMaxRestarts,
           windowMs,
         };
@@ -604,7 +647,7 @@ export function planLeadRecovery(options = {}) {
           terminalAddress,
           retryAfterMs,
           lastRestartAtMs,
-          restartsInWindow: inWindow.length,
+          restartsInWindow,
           maxRestartsPerWindow: roleMaxRestarts,
         };
       } else {
@@ -617,7 +660,7 @@ export function planLeadRecovery(options = {}) {
           machine: nonEmptyString(evaluation.machine) ? evaluation.machine.trim() : null,
           spaces: Array.isArray(evaluation.spaces) ? [...evaluation.spaces] : [],
           terminalAddress,
-          restartsInWindow: inWindow.length,
+          restartsInWindow,
           maxRestartsPerWindow: roleMaxRestarts,
         };
       }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // OKF Ontology Freshness Gate: evaluates gitmark health metrics fail-closed.
 import { execFile } from 'node:child_process';
+import { stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
@@ -226,7 +227,45 @@ export async function runOntologyHealthGate({
     okfCoveragePct: null,
     totalDocs: null,
   };
-  const args = [gitmarkPath, 'health', root, '--json'];
+  if (typeof root !== 'string' || !root.trim() || root.includes('\0')) {
+    return {
+      ok: false,
+      violations: [{
+        code: 'invalid_root',
+        detail: 'root must be a non-empty directory path',
+      }],
+      metrics: emptyMetrics,
+      report: null,
+    };
+  }
+  if (runner === null) {
+    let rootStat;
+    try {
+      rootStat = await stat(root);
+    } catch (err) {
+      return {
+        ok: false,
+        violations: [{
+          code: 'invalid_root',
+          detail: `root directory does not exist: ${root} (${String(err?.code ?? err?.message ?? err)})`,
+        }],
+        metrics: emptyMetrics,
+        report: null,
+      };
+    }
+    if (!rootStat.isDirectory()) {
+      return {
+        ok: false,
+        violations: [{
+          code: 'invalid_root',
+          detail: `root path is not a directory: ${root}`,
+        }],
+        metrics: emptyMetrics,
+        report: null,
+      };
+    }
+  }
+  const args = [gitmarkPath, 'health', '--json', '--', root];
   const execRunner = runner ?? defaultGitmarkRunner;
   let res;
   try {
@@ -384,7 +423,9 @@ export async function runCli(
     return 2;
   }
 
-  const root = values.root ? resolve(values.root) : defaultRoot;
+  const root = values.root !== undefined
+    ? (values.root.trim() ? resolve(values.root) : values.root)
+    : defaultRoot;
   const result = await runOntologyHealthGate({
     root,
     gitmarkPath,

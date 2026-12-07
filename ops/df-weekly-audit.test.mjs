@@ -690,3 +690,46 @@ test('weekly CLI accepts --error-watchdog report and fails closed on malformed w
   assert.notEqual(invalid.status, 0);
   assert.equal(invalid.stdout, '');
 });
+
+test('L2 P2 #12: checkedErrorWatchdog strips control chars and redacts secrets in slots and suggestedAction', () => {
+  const dirtyReport = {
+    schema: 'df-error-watchdog.v1',
+    totalLines: 4,
+    matchedLines: 2,
+    signatures: [
+      {
+        signature: 'sig_0123456789abcdef',
+        template: 'HTTP 401 Authorization: Basic dXNlcjpzZWNyZXQ=',
+        count: 2,
+        firstSeen: '2026-11-27T00:00:00.000Z',
+        lastSeen: '2026-11-28T12:00:00.000Z',
+        slots: ['\x1b[31mslot-key=secretSlotVal\x1b[0m'],
+        sampleReason: 'x-api-key: live_secret_999',
+      },
+    ],
+    candidates: [
+      {
+        signature: 'sig_0123456789abcdef',
+        count: 2,
+        slots: ['\x1b[32mpassword: slotPass123\x1b[0m'],
+        suggestedAction: '\x1b[31mcheck token=actSecret42\x1b[0m',
+        summary: 'https://admin:s3cr3tPass@internal.local/api',
+      },
+    ],
+  };
+
+  const audited = weeklyAudit({ now, errorWatchdog: dirtyReport });
+  const serialized = JSON.stringify(audited.errorWatchdog);
+  assert.doesNotMatch(serialized, /\x1b|dXNlcjpzZWNyZXQ=|secretSlotVal|live_secret_999|slotPass123|actSecret42|s3cr3tPass/);
+  assert.match(audited.errorWatchdog.candidates[0].suggestedAction, /token=<redacted>/);
+  assert.match(audited.errorWatchdog.candidates[0].summary, /https:\/\/admin:<redacted>@internal\.local\/api/);
+
+  // Control-only slot or suggestedAction becomes empty and fails closed
+  assert.throws(() => weeklyAudit({
+    now,
+    errorWatchdog: {
+      ...dirtyReport,
+      candidates: [{ ...dirtyReport.candidates[0], suggestedAction: '\x1b[31m\x1b[0m' }],
+    },
+  }), /error_watchdog_invalid/);
+});

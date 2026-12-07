@@ -261,6 +261,29 @@ TOC_END = '<!-- /gitmark:toc -->'
 ATTRS_LINE = '**/README.md merge=union'
 
 
+def _strip_yaml_comment(val: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(val):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == '\\':
+            escaped = True
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '#' and not in_single and not in_double:
+            if idx == 0 or val[idx - 1].isspace():
+                return val[:idx].strip()
+    return val.strip()
+
+
 def _unquote(val: str) -> str:
     s = val.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
@@ -323,7 +346,7 @@ def parse_frontmatter(text: str):
         if indent == 0 and ':' in stripped and not stripped.startswith('-'):
             key, rest = stripped.split(':', 1)
             key = key.strip()
-            val = rest.strip()
+            val = _strip_yaml_comment(rest)
             section = None
             link_key = None
             if not val:
@@ -340,29 +363,39 @@ def parse_frontmatter(text: str):
             elif val.startswith('[') and val.endswith(']'):
                 meta[key] = _parse_inline_list(val)
             else:
-                val = re.sub(r'\s+#.*$', '', val).strip()
                 meta[key] = _unquote(val)
         elif section == 'links' and stripped.startswith('-'):
             if link_key:
-                raw_item = re.sub(r'\s+#.*$', '', stripped[1:].strip()).strip()
+                raw_item = _strip_yaml_comment(stripped[1:])
                 item = _unquote(raw_item)
                 if item:
                     meta.setdefault('links', {}).setdefault(link_key, []).append(item)
         elif section == 'links' and ':' in stripped:
             lk, lv = stripped.split(':', 1)
             link_key = lk.strip()
-            meta.setdefault('links', {})[link_key] = _parse_inline_list(lv)
+            meta.setdefault('links', {})[link_key] = _parse_inline_list(_strip_yaml_comment(lv))
         elif section == 'generated' and ':' in stripped:
             gk, gv = stripped.split(':', 1)
-            meta.setdefault('generated', {})[gk.strip()] = _unquote(gv)
+            meta.setdefault('generated', {})[gk.strip()] = _unquote(_strip_yaml_comment(gv))
         elif section == 'verified' and stripped.startswith('-'):
-            item = stripped[1:].strip()
+            item = _strip_yaml_comment(stripped[1:])
             if item.startswith('{') and item.endswith('}'):
                 meta.setdefault('verified', []).append(_parse_inline_map(item))
             elif item:
-                meta.setdefault('verified', []).append({'by': _unquote(item)})
+                if ':' in item:
+                    vk, vv = item.split(':', 1)
+                    if vk.strip() in ('by', 'at'):
+                        meta.setdefault('verified', []).append({vk.strip(): _unquote(vv)})
+                    else:
+                        meta.setdefault('verified', []).append({'by': _unquote(item)})
+                else:
+                    meta.setdefault('verified', []).append({'by': _unquote(item)})
+        elif section == 'verified' and ':' in stripped and meta.get('verified'):
+            vk, vv = stripped.split(':', 1)
+            if vk.strip() in ('by', 'at') and isinstance(meta['verified'][-1], dict):
+                meta['verified'][-1][vk.strip()] = _unquote(_strip_yaml_comment(vv))
         elif section == 'tags' and stripped.startswith('-'):
-            item = _unquote(stripped[1:].strip())
+            item = _unquote(_strip_yaml_comment(stripped[1:]))
             if item:
                 meta.setdefault('tags', []).append(item)
     return meta, body, True
@@ -713,7 +746,8 @@ def cmd_query(root: Path, conds: list, count_by: str = None):
     docs = scan_markdown_kb(root)
     matched = [d for d in docs if all(_match_expr(d, c) for c in conds)]
     if count_by:
-        key = 'node_type' if count_by == 'type' else count_by
+        aliases = {'type': 'node_type', 'generated.by': 'generated_by'}
+        key = aliases.get(count_by, count_by)
         counts = collections.Counter(_format_count_value(d.get(key)) for d in matched)
         return 0, {'total': len(matched), 'count_by': count_by, 'counts': dict(counts.most_common())}
     return 0, {
@@ -747,6 +781,8 @@ def _has_okf_metadata(doc: dict) -> bool:
 
 
 def cmd_health(root: Path):
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f'root_not_directory: {root}')
     docs = scan_markdown_kb(root)
     n = len(docs)
     typed = sum(1 for d in docs if d['node_type'])
@@ -880,13 +916,21 @@ def _open_confined_dir_fd(root: Path, dir_parts: tuple, create: bool = False) ->
     cur_fd = os.open(str(root), dir_flags)
     try:
         for part in dir_parts:
-            if create:
+            try:
+                next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
                 try:
                     os.mkdir(part, 0o755, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
-            try:
-                next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
+                try:
+                    next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f'symlink_refused: {part}') from exc
+                    raise
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise ValueError(f'symlink_refused: {part}') from exc
@@ -980,32 +1024,43 @@ def _write_confined_text(root: Path, rel_path: str, content: str, create_parents
 
 
 def _write_map_output(root: Path, out_path: Path, content: str):
-    raw = out_path if out_path.is_absolute() else (Path.cwd() / out_path)
+    raw_str = str(out_path)
+    if (
+        not raw_str
+        or '\x00' in raw_str
+        or '..' in out_path.parts
+        or '..' in re.split(r'[/\\]', raw_str)
+        or not out_path.parts
+        or out_path.name in ('', '.', '..')
+    ):
+        raise ValueError(f'unsafe_path: {out_path}')
+    cwd_anchor = Path.cwd().resolve()
+    raw = out_path if out_path.is_absolute() else (cwd_anchor / out_path)
     rel = None
     try:
         cand = raw.relative_to(root)
-        if '..' not in cand.parts and cand.parts:
+        if cand.parts:
             rel = cand.as_posix()
     except ValueError:
         rel = None
     if rel is not None:
         _write_confined_text(root, rel, content, create_parents=True)
         return
-    if raw.is_symlink():
-        raise ValueError(f'symlink_refused: {raw}')
-    parent = raw.parent
-    if parent.is_symlink():
-        raise ValueError(f'symlink_refused: {parent}')
-    parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    if out_path.is_absolute():
+        anchor = Path(out_path.anchor)
+        walk_parts = out_path.parts[1:]
+    else:
+        anchor = cwd_anchor
+        walk_parts = out_path.parts
+    if not walk_parts:
+        raise ValueError(f'unsafe_path: {out_path}')
+    for part in walk_parts:
+        if part in ('', '.', '..') or '/' in part or '\x00' in part:
+            raise ValueError(f'unsafe_path: {out_path}')
+    dir_parts, leaf = walk_parts[:-1], walk_parts[-1]
+    parent_fd = _open_confined_dir_fd(anchor, dir_parts, create=True)
     try:
-        parent_fd = os.open(str(parent), flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise ValueError(f'symlink_refused: {parent}') from exc
-        raise
-    try:
-        _atomic_write_in_dir_fd(parent_fd, raw.name, content, str(raw))
+        _atomic_write_in_dir_fd(parent_fd, leaf, content, str(raw))
     finally:
         os.close(parent_fd)
 
@@ -1099,18 +1154,27 @@ def _stamp_frontmatter_text(text: str, verified_str: str, stale_after_str: str) 
                     key = raw_line.split(':', 1)[0].strip()
                     if key in ('verified', 'stale_after'):
                         i += 1
-                        while (
-                            i < len(fm_lines)
-                            and fm_lines[i].startswith((' ', '\t'))
-                            and fm_lines[i].strip() != ''
-                        ):
-                            i += 1
+                        trailing_blanks = []
+                        while i < len(fm_lines):
+                            nxt = fm_lines[i]
+                            if nxt.strip() == '':
+                                trailing_blanks.append(nxt)
+                                i += 1
+                            elif nxt.startswith((' ', '\t')) or (
+                                nxt.startswith('-') and (len(nxt) == 1 or nxt[1] in (' ', '\t', '\r', '\n'))
+                            ):
+                                trailing_blanks.clear()
+                                i += 1
+                            else:
+                                break
                         if key == 'verified' and not seen_verified:
                             out_fm.append(f'verified: {verified_str}{fm_eol}')
                             seen_verified = True
                         elif key == 'stale_after' and not seen_stale_after:
                             out_fm.append(f'stale_after: {stale_after_str}{fm_eol}')
                             seen_stale_after = True
+                        if trailing_blanks:
+                            out_fm.extend(trailing_blanks)
                         continue
                 out_fm.append(raw_line)
                 i += 1
@@ -1450,7 +1514,13 @@ def main(argv=None):
     sub.choices['stamp'].add_argument('--stale-after', default='30d')
     sub.choices['stamp'].add_argument('--dry-run', action='store_true')
     args = ap.parse_args(argv)
+    if not isinstance(args.root, str) or not args.root.strip() or '\x00' in args.root:
+        print(json.dumps({'error': 'invalid_root', 'root': args.root}, ensure_ascii=False))
+        return 2
     root = Path(args.root).resolve()
+    if not root.exists() or not root.is_dir():
+        print(json.dumps({'error': 'root_not_directory', 'root': str(root)}, ensure_ascii=False))
+        return 2
     db = db_path(root, args.db)
 
     try:
