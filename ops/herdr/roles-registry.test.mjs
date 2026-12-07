@@ -75,7 +75,8 @@ test('role registry: example resolves exact portfolio roles and has no deploy ma
   assert.equal(byId.get('cto').machine, 'cloud-hub');
   assert.equal(byId.get('cto').hibernateAfterMin, null);
   assert.equal(byId.get('optimization-lead').machine, 'cloud-worker');
-  const projectLeads = registry.roles.filter(role => role.id.endsWith('-lead') && role.id !== 'optimization-lead');
+  const projectLeads = registry.roles.filter(role =>
+    (role.id.endsWith('-lead') || role.tabName.startsWith('lead-')) && role.id !== 'optimization-lead');
   assert.ok(projectLeads.length > 0, 'example must include another portfolio project lead');
   for (const role of projectLeads) assert.equal(role.machine, 'cloud-worker', role.id);
   for (const role of registry.roles.filter(role => role.machine === 'cloud-worker')) {
@@ -283,4 +284,97 @@ test('role registry: monitor emits the resolved registry and omits stale roles a
   assert.equal(second.version, 4);
   assert.ok(Array.isArray(second.history));
   assert.ok(second.usage);
+});
+
+test('role registry: optional liveness block applies validated safe defaults and preserves backward compatibility', async t => {
+  const { DEFAULT_ROLE_LIVENESS, loadRoles, rolesForSpace, validateRoles } = await registryModule();
+
+  assert.deepEqual(DEFAULT_ROLE_LIVENESS, {
+    staleIdleMs: 7_200_000,
+    autoRevive: false,
+    maxRestartsPerWindow: 3,
+  });
+
+  // Explicit empty liveness object receives all safe defaults
+  const withDefaults = await loadFixture(t, registryObject([
+    demoRole({ id: 'lead-default', tabName: 'lead-default', liveness: {} }),
+    demoRole({
+      id: 'lead-custom',
+      tabName: 'lead-custom',
+      spaces: ['Custom'],
+      liveness: { staleIdleMs: 600_000, autoRevive: true, maxRestartsPerWindow: 5 },
+    }),
+    demoRole({
+      id: 'lead-legacy',
+      tabName: 'lead-legacy',
+      spaces: ['Legacy'],
+    }),
+  ]));
+
+  const byId = new Map(withDefaults.roles.map(role => [role.id, role]));
+  assert.deepEqual(byId.get('lead-default').liveness, {
+    staleIdleMs: 7_200_000,
+    autoRevive: false,
+    maxRestartsPerWindow: 3,
+  });
+  assert.deepEqual(byId.get('lead-custom').liveness, {
+    staleIdleMs: 600_000,
+    autoRevive: true,
+    maxRestartsPerWindow: 5,
+  });
+  assert.equal(Object.hasOwn(byId.get('lead-legacy'), 'liveness'), false);
+
+  // validateRoles and rolesForSpace work seamlessly with liveness present
+  assert.equal(validateRoles(withDefaults), withDefaults);
+  const matched = rolesForSpace(withDefaults, {
+    id: 'custom-space',
+    name: 'Custom',
+    machine: 'cloud-worker',
+    tabs: [],
+  });
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].id, 'lead-custom');
+  assert.deepEqual(matched[0].liveness, {
+    staleIdleMs: 600_000,
+    autoRevive: true,
+    maxRestartsPerWindow: 5,
+  });
+
+  // Invalid liveness values are rejected fail-closed
+  const invalidCases = [
+    ['null liveness', demoRole({ liveness: null })],
+    ['array liveness', demoRole({ liveness: [] })],
+    ['string liveness', demoRole({ liveness: 'enabled' })],
+    ['unknown liveness key', demoRole({ liveness: { extra: 1 } })],
+    ['too low staleIdleMs', demoRole({ liveness: { staleIdleMs: 1_000 } })],
+    ['too high staleIdleMs', demoRole({ liveness: { staleIdleMs: 100_000_000 } })],
+    ['fractional staleIdleMs', demoRole({ liveness: { staleIdleMs: 60_000.5 } })],
+    ['string staleIdleMs', demoRole({ liveness: { staleIdleMs: '60000' } })],
+    ['non-boolean autoRevive', demoRole({ liveness: { autoRevive: 'true' } })],
+    ['zero maxRestartsPerWindow', demoRole({ liveness: { maxRestartsPerWindow: 0 } })],
+    ['negative maxRestartsPerWindow', demoRole({ liveness: { maxRestartsPerWindow: -2 } })],
+    ['excessive maxRestartsPerWindow', demoRole({ liveness: { maxRestartsPerWindow: 25 } })],
+    ['fractional maxRestartsPerWindow', demoRole({ liveness: { maxRestartsPerWindow: 2.5 } })],
+  ];
+
+  for (const [label, role] of invalidCases) {
+    const { path } = await writeRegistry(t, registryObject([role]));
+    await assert.rejects(loadRoles(path, VARS), { code: 'invalid_roles' }, label);
+  }
+
+  // rolesForSpace returns empty array when liveness is invalid
+  const invalidRegistry = {
+    schemaVersion: 1,
+    roles: [
+      {
+        ...withDefaults.roles[0],
+        liveness: { staleIdleMs: -1, autoRevive: true, maxRestartsPerWindow: 1 },
+      },
+    ],
+  };
+  assert.throws(() => validateRoles(invalidRegistry), { code: 'invalid_roles' });
+  assert.deepEqual(
+    rolesForSpace(invalidRegistry, { id: 'demo-space', name: 'Demo', machine: 'cloud-worker', tabs: [] }),
+    [],
+  );
 });
