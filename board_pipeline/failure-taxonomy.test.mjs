@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  DEFAULT_MAX_TRANSIENT_RETRIES,
+  classifyFailureAction,
+  filterRunnableTasks,
+  shouldQuarantineTask,
+} from './failure-taxonomy.mjs';
+
+test('DEFAULT_MAX_TRANSIENT_RETRIES is 2', () => {
+  assert.equal(DEFAULT_MAX_TRANSIENT_RETRIES, 2);
+});
+
+test('classifyFailureAction maps transient reasons to transient_retry with bounded retries', () => {
+  for (const reason of [
+    'provider_transient',
+    'provider_quota_exhausted',
+    'quota_exhausted',
+    'rate_limited',
+    'upstream_empty_response',
+    'upstream_timeout',
+    'network_timeout',
+    'spot_preemption',
+    'worker_crashed',
+    'http_429',
+    'http_503',
+    'preflight_provider_unavailable',
+    'l3_runner_failed',
+    '  PROVIDER_TRANSIENT  ',
+    'provider_transient:http_502',
+    'network_econnreset',
+  ]) {
+    const out = classifyFailureAction(reason);
+    assert.equal(out.action, 'transient_retry', reason);
+    assert.equal(out.maxRetries, DEFAULT_MAX_TRANSIENT_RETRIES, reason);
+    assert.equal(typeof out.reason, 'string');
+    assert.equal(out.reason.length > 0, true);
+  }
+});
+
+test('classifyFailureAction maps fixable submission and check failures to envelope_rework', () => {
+  for (const reason of [
+    'envelope_invalid',
+    'envelope_missing',
+    'handoff_invalid',
+    'missing_handoff',
+    'submission_notes_invalid',
+    'missing_evidence',
+    'mandatory_proof_failed',
+    'fresh_base_conflict',
+    'completed_sha_not_confirmed',
+    'l2_rework',
+    'l3_console_error',
+    'l3_horizontal_overflow',
+    'l3_raw_math_leak',
+    'l3_asset_failed',
+    'test_failed',
+    'real_test_failed',
+    'lint_failed',
+    'build_failed',
+  ]) {
+    const out = classifyFailureAction(reason);
+    assert.equal(out.action, 'envelope_rework', reason);
+    assert.equal(out.maxRetries >= 1, true, reason);
+    assert.equal(out.reason, reason.trim().toLowerCase());
+  }
+});
+
+test('classifyFailureAction fails closed to hard_hold for security, policy, and unknown reasons', () => {
+  for (const reason of [
+    'tamper_detected',
+    'assertion_weakened',
+    'test_deleted',
+    'gate_bypass',
+    'secret_leak',
+    'scope_fence_violation',
+    'provider_auth_or_billing',
+    'preflight_disk_low',
+    'preflight_branch_drift',
+    'preflight_base_broken',
+    'deploy_red_stop_blocked',
+    'owner_answer_required',
+    'lease_lost',
+    'l2_checkpoint_drift',
+    'completely_unknown_reason',
+    '',
+    '   ',
+    null,
+    undefined,
+    42,
+    {},
+  ]) {
+    const out = classifyFailureAction(reason);
+    assert.equal(out.action, 'hard_hold', String(reason));
+    assert.equal(out.maxRetries, 0, String(reason));
+    assert.equal(typeof out.reason, 'string');
+    assert.equal(out.reason.length > 0, true);
+  }
+});
+
+test('shouldQuarantineTask respects retry limits, immediate hard_hold, and fail-closed inputs', () => {
+  assert.equal(shouldQuarantineTask({ taskId: 'T-1', reason: 'provider_transient', retryCount: 0 }).quarantine, false);
+  assert.equal(shouldQuarantineTask({ taskId: 'T-1', reason: 'provider_transient', retryCount: 1 }).quarantine, false);
+  const atLimit = shouldQuarantineTask({ taskId: 'T-1', reason: 'provider_transient', retryCount: 2 });
+  assert.equal(atLimit.quarantine, true);
+  assert.equal(atLimit.action, 'transient_retry');
+  assert.equal(atLimit.taskId, 'T-1');
+  assert.equal(atLimit.maxRetries, 2);
+
+  assert.equal(
+    shouldQuarantineTask({ taskId: 'T-2', reason: 'provider_transient', retryCount: 3, maxTransientRetries: 4 }).quarantine,
+    false,
+  );
+  assert.equal(
+    shouldQuarantineTask({ taskId: 'T-2', reason: 'provider_transient', retryCount: 4, maxTransientRetries: 4 }).quarantine,
+    true,
+  );
+
+  assert.equal(shouldQuarantineTask({ taskId: 'T-3', reason: 'envelope_invalid', retryCount: 0 }).quarantine, false);
+  assert.equal(shouldQuarantineTask({ taskId: 'T-3', reason: 'envelope_invalid', retryCount: 1 }).quarantine, true);
+
+  const immediate = shouldQuarantineTask({ taskId: 'T-4', reason: 'scope_fence_violation', retryCount: 0 });
+  assert.equal(immediate.quarantine, true);
+  assert.equal(immediate.action, 'hard_hold');
+
+  for (const invalid of [
+    { taskId: '', reason: 'provider_transient', retryCount: 0 },
+    { taskId: null, reason: 'provider_transient', retryCount: 0 },
+    { taskId: 'T-5', reason: 'provider_transient', retryCount: -1 },
+    { taskId: 'T-5', reason: 'provider_transient', retryCount: Number.NaN },
+    { taskId: 'T-5', reason: 'provider_transient', retryCount: 0, maxTransientRetries: -1 },
+  ]) {
+    assert.equal(shouldQuarantineTask(invalid).quarantine, true, JSON.stringify(invalid));
+  }
+});
+
+test('filterRunnableTasks lets independent tasks proceed and blocks transitive dependents of quarantined tasks', () => {
+  const tasks = [
+    { id: 'Q1', needs: [] },
+    { id: 'A', needs: ['Q1'] },
+    { id: 'B', needs: ['A'] },
+    { id: 'C', needs: ['B'] },
+    { id: 'D', needs: [] },
+    { id: 'E', needs: ['D'] },
+    { id: 'F', needs: ['B', 'Q2'] },
+  ];
+
+  const out = filterRunnableTasks({ tasks, quarantinedIds: new Set(['Q1', 'Q2']) });
+  assert.deepEqual(out.runnable.map(t => t.id), ['D', 'E']);
+  assert.deepEqual(out.quarantined.map(t => t.id), ['Q1']);
+  assert.deepEqual(out.blocked.map(t => t.id), ['A', 'B', 'C', 'F']);
+  assert.deepEqual(out.blockedBy.A, ['Q1']);
+  assert.deepEqual(out.blockedBy.B, ['Q1']);
+  assert.deepEqual(out.blockedBy.C, ['Q1']);
+  assert.deepEqual(out.blockedBy.F, ['Q1', 'Q2']);
+});
+
+test('filterRunnableTasks handles cycles, array quarantinedIds, and malformed tasks fail-closed', () => {
+  const tasks = [
+    { id: 'CYC-1', needs: ['CYC-2'] },
+    { id: 'CYC-2', needs: ['CYC-1'] },
+    { id: 'OK-1', needs: [] },
+    { id: 'BAD-NEEDS', needs: 'Q1' },
+    { id: '', needs: [] },
+  ];
+
+  const out = filterRunnableTasks({ tasks, quarantinedIds: ['Q1'] });
+  assert.deepEqual(out.runnable.map(t => t.id), ['OK-1']);
+  assert.equal(out.blocked.some(t => t.id === 'CYC-1'), true);
+  assert.equal(out.blocked.some(t => t.id === 'CYC-2'), true);
+  assert.equal(out.blocked.some(t => t.id === 'BAD-NEEDS'), true);
+
+  assert.throws(() => filterRunnableTasks({ tasks: null, quarantinedIds: [] }), /tasks_invalid/);
+  assert.throws(() => filterRunnableTasks({ tasks: [], quarantinedIds: 123 }), /quarantined_ids_invalid/);
+});

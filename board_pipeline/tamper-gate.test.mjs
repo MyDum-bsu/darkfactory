@@ -844,3 +844,167 @@ test('tamper-gate allows closed multi-line JSDoc in test files while still rejec
   assert.equal(wrappedTest.ok, false);
   assert.ok(wrappedTest.violations.some((v) => v.kind === 'assertion_weakened'));
 });
+
+test('DF-REL-02: helper methods, functions, and arrow blocks with literal returns do not false-positive', async () => {
+  const res = await gate({
+    base: { 'tests/dom.test.mjs': 'import test from "node:test";\n' },
+    candidate: {
+      'tests/dom.test.mjs': [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        'function isReady() { return true; }',
+        'async function lookup() {',
+        '  if (Math.random() < 0) {',
+        '    return null;',
+        '  }',
+        '  return undefined;',
+        '}',
+        'const stubArrow = () => { return 0; };',
+        'const domStub = {',
+        '  matches() { return true; },',
+        '  closest() { return null; },',
+        '  get count() {',
+        '    return 0;',
+        '  },',
+        '};',
+        'class MockNode {',
+        '  matches(sel) { return true; }',
+        '  closest(sel) {',
+        '    return null;',
+        '  }',
+        '}',
+        'test("dom helpers work inside test callback", async () => {',
+        '  const inlineObj = {',
+        '    matches() { return true; },',
+        '    closest() {',
+        '      return null;',
+        '    },',
+        '  };',
+        '  const probe = () => {',
+        '    return 0;',
+        '  };',
+        '  const node = new MockNode();',
+        '  assert.equal(isReady(), true);',
+        '  assert.equal(await lookup(), undefined);',
+        '  assert.equal(stubArrow(), 0);',
+        '  assert.equal(domStub.matches(), true);',
+        '  assert.equal(domStub.closest(), null);',
+        '  assert.equal(domStub.count, 0);',
+        '  assert.equal(node.matches("a"), true);',
+        '  assert.equal(node.closest("a"), null);',
+        '  assert.equal(inlineObj.matches(), true);',
+        '  assert.equal(inlineObj.closest(), null);',
+        '  assert.equal(probe(), 0);',
+        '});',
+        '',
+      ].join('\n'),
+    },
+  });
+  assert.equal(res.ok, true, JSON.stringify(res.violations));
+  assert.deepEqual(res.violations, []);
+});
+
+test('DF-REL-02: genuine early returns inside test/it callbacks and control blocks are still rejected', () => {
+  const badCases = [
+    [
+      'direct return in test callback',
+      [
+        'test("a", () => {',
+        '  ret' + 'urn;',
+        '  assert.equal(1, 2);',
+        '});',
+      ],
+    ],
+    [
+      'direct return true in async it callback',
+      [
+        'it("b", async () => {',
+        '  ret' + 'urn true;',
+        '  assert.equal(1, 2);',
+        '});',
+      ],
+    ],
+    [
+      'return inside if block inside test callback',
+      [
+        'test("c", () => {',
+        '  if (cond) {',
+        '    ret' + 'urn null;',
+        '  }',
+        '  assert.equal(1, 2);',
+        '});',
+      ],
+    ],
+    [
+      'return inside try block inside test callback',
+      [
+        'test("d", function () {',
+        '  try {',
+        '    ret' + 'urn 0;',
+        '  } catch (err) {',
+        '    throw err;',
+        '  }',
+        '});',
+      ],
+    ],
+    [
+      'early return right after helper closes on same line',
+      [
+        'test("e", () => { const f = () => { ret' + 'urn true; }; ret' + 'urn; assert.equal(1, 2); });',
+      ],
+    ],
+    [
+      'early return directly inside describe callback',
+      [
+        'describe("suite", () => {',
+        '  ret' + 'urn;',
+        '  it("skipped", () => { assert.equal(1, 2); });',
+        '});',
+      ],
+    ],
+    [
+      'single-line test callback with bare return before closing brace',
+      [
+        'test("f", () => { ret' + 'urn })',
+      ],
+    ],
+    [
+      'bare block after statement inside test callback',
+      [
+        'test("g", () => {',
+        '  setup()',
+        '  { ret' + 'urn; }',
+        '  assert.equal(1, 2);',
+        '});',
+      ],
+    ],
+  ];
+
+  for (const [name, lines] of badCases) {
+    const violations = analyzeDiff(syntheticDiff([], lines));
+    assert.ok(
+      violations.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+      `${name}: ${JSON.stringify(violations)}`,
+    );
+  }
+});
+
+test('DF-REL-02: python helper return is allowed while python test_ early return is rejected', () => {
+  const helperOk = analyzeDiff(syntheticDiff([], [
+    'def make_stub():',
+    '    ret' + 'urn None',
+    'def test_case():',
+    '    assert make_stub() is None',
+  ], 'tests/helper_test.py'));
+  assert.deepEqual(helperOk, [], JSON.stringify(helperOk));
+
+  const badTest = analyzeDiff(syntheticDiff([], [
+    'def test_short_circuit():',
+    '    ret' + 'urn None',
+    '    assert False',
+  ], 'tests/helper_test.py'));
+  assert.ok(
+    badTest.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    JSON.stringify(badTest),
+  );
+});

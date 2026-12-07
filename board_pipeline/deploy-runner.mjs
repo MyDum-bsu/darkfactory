@@ -426,3 +426,270 @@ export function isDeployRunner(value) {
     typeof value.deploymentForRelease === 'function' &&
     typeof value.ownerRequired === 'function' && typeof value.run === 'function';
 }
+
+const CANARY_RED_STOP_RULES = Object.freeze([
+  ['git_push', /\bgit\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9-]+)(?:=\S+|\s+[^\s;&|]+)?\s+)*push\b/i],
+  ['secret_leak', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ['secret_leak', /\bghp_[A-Za-z0-9]{20,}\b/],
+  ['secret_leak', /\bgithub_pat_[A-Za-z0-9_]{20,}\b/],
+  ['secret_leak', /\bsk-[A-Za-z0-9_-]{20,}\b/],
+  ['secret_leak', /\bAKIA[0-9A-Z]{16}\b/],
+  ['secret_leak', /\bBearer\s+[A-Za-z0-9._-]{16,}\b/],
+  ['secret_leak', /\b(?:BOARD_TOKEN|API_KEY|SECRET_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_PASSWORD)\s*=\s*\S+/i],
+  ['destructive_schema_drop', /\bDROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW|COLUMN)\b/i],
+  ['destructive_schema_drop', /\bTRUNCATE\s+TABLE\b/i],
+  ['destructive_schema_drop', /\bALTER\s+TABLE\b[\s\S]{0,120}\bDROP\s+(?:COLUMN|CONSTRAINT)\b/i],
+]);
+
+function canaryErrorMessage(err, fallback) {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  return fallback;
+}
+
+function canaryTargetId(target) {
+  if (typeof target === 'string' && target.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(target)) {
+    return target.trim();
+  }
+  if (plain(target)) {
+    const raw = target.id ?? target.name;
+    if (typeof raw === 'string' && raw.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(raw)) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
+
+function canaryReleaseId(releaseRef) {
+  if (typeof releaseRef === 'string' && releaseRef.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(releaseRef)) {
+    return releaseRef.trim();
+  }
+  if (plain(releaseRef)) {
+    const raw = releaseRef.ref ?? releaseRef.sha ?? releaseRef.id;
+    if (typeof raw === 'string' && raw.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(raw)) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
+
+function collectStringsBounded(value, out, seen, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    out.push(value);
+    return;
+  }
+  if (typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringsBounded(item, out, seen, depth + 1);
+    return;
+  }
+  for (const [key, val] of Object.entries(value)) {
+    out.push(key);
+    collectStringsBounded(val, out, seen, depth + 1);
+  }
+}
+
+function detectRedStops(target, releaseRef) {
+  const hits = new Set();
+  if (plain(target)) {
+    if (target.gitPush === true) hits.add('git_push');
+    if (target.destructiveSchemaDrop === true || target.dbSchemaMigration === true) {
+      hits.add('destructive_schema_drop');
+    }
+    if (target.irreversibleExternal === true) hits.add('irreversible_external');
+  }
+  const strings = [];
+  const seen = new Set();
+  collectStringsBounded(target, strings, seen, 0);
+  collectStringsBounded(releaseRef, strings, seen, 0);
+  for (const text of strings) {
+    for (const [label, rule] of CANARY_RED_STOP_RULES) {
+      if (rule.test(text)) hits.add(label);
+    }
+  }
+  return [...hits].sort();
+}
+
+function isValidOwnerApprovalReceipt(receipt, targetId, releaseId) {
+  if (!plain(receipt)) return false;
+  if (receipt.approved !== true) return false;
+  const approver = receipt.approvedBy ?? receipt.owner;
+  if (typeof approver !== 'string' || approver.trim().length === 0) return false;
+  const receiptId = receipt.id ?? receipt.receiptId;
+  if (!validId(receiptId)) return false;
+  if (receipt.target !== undefined && canaryTargetId(receipt.target) !== targetId) return false;
+  if (receipt.releaseRef !== undefined && canaryReleaseId(receipt.releaseRef) !== releaseId) return false;
+  if (receipt.expiresAt !== undefined) {
+    const expMs = typeof receipt.expiresAt === 'number'
+      ? receipt.expiresAt
+      : typeof receipt.expiresAt === 'string'
+        ? Date.parse(receipt.expiresAt)
+        : Number.NaN;
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  }
+  return true;
+}
+
+function isGatePass(result) {
+  return result === true || (plain(result) && result.ok === true);
+}
+
+function stageFailureReason(result, fallback) {
+  if (plain(result)) {
+    if (typeof result.reason === 'string' && result.reason.trim()) return result.reason.trim();
+    if (typeof result.detail === 'string' && result.detail.trim()) return result.detail.trim();
+    if (typeof result.error === 'string' && result.error.trim()) return result.error.trim();
+  }
+  return fallback;
+}
+
+export async function runCanaryDeploy({
+  target,
+  releaseRef,
+  stageFn,
+  swapFn,
+  smokeFn,
+  rollbackFn,
+  l3GateFn,
+  ownerApprovalReceipt = null,
+} = {}) {
+  const targetId = canaryTargetId(target);
+  const releaseId = canaryReleaseId(releaseRef);
+  if (targetId === null || releaseId === null ||
+      typeof stageFn !== 'function' || typeof swapFn !== 'function' ||
+      typeof smokeFn !== 'function' || typeof rollbackFn !== 'function' ||
+      (l3GateFn !== undefined && l3GateFn !== null && typeof l3GateFn !== 'function')) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'validation',
+      reason: 'deploy_input_invalid',
+    };
+  }
+
+  const detectedRedStops = detectRedStops(target, releaseRef);
+  if (detectedRedStops.length > 0 && !isValidOwnerApprovalReceipt(ownerApprovalReceipt, targetId, releaseId)) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'red_stop',
+      reason: 'deploy_red_stop_blocked',
+      detectedRedStops,
+    };
+  }
+
+  let stageResult;
+  try {
+    stageResult = await stageFn({ target, releaseRef });
+  } catch (err) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'stage',
+      reason: canaryErrorMessage(err, 'deploy_stage_failed'),
+    };
+  }
+  if (stageResult === false || (plain(stageResult) && stageResult.ok === false)) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'stage',
+      reason: stageFailureReason(stageResult, 'deploy_stage_failed'),
+    };
+  }
+
+  let swapResult;
+  try {
+    swapResult = await swapFn({ target, releaseRef, stageResult });
+  } catch (err) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'swap',
+      reason: canaryErrorMessage(err, 'deploy_swap_failed'),
+    };
+  }
+  if (swapResult === false || (plain(swapResult) && swapResult.ok === false)) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'swap',
+      reason: stageFailureReason(swapResult, 'deploy_swap_failed'),
+    };
+  }
+
+  async function executeRollback(failedStage, reason, extra = {}) {
+    try {
+      const rb = await rollbackFn({ target, releaseRef, failedStage, reason, stageResult, swapResult, ...extra });
+      if (rb === false || (plain(rb) && rb.ok === false)) {
+        return {
+          ok: false,
+          rolledBack: false,
+          rollbackError: stageFailureReason(rb, 'deploy_rollback_failed'),
+          failedStage,
+          reason,
+        };
+      }
+      return {
+        ok: false,
+        rolledBack: true,
+        rollbackError: null,
+        failedStage,
+        reason,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        rolledBack: false,
+        rollbackError: canaryErrorMessage(err, 'deploy_rollback_failed'),
+        failedStage,
+        reason,
+      };
+    }
+  }
+
+  let smokeResult;
+  try {
+    smokeResult = await smokeFn({ target, releaseRef, stageResult, swapResult });
+  } catch (err) {
+    return executeRollback('smoke', canaryErrorMessage(err, 'deploy_smoke_failed'));
+  }
+  if (!isGatePass(smokeResult)) {
+    return executeRollback('smoke', stageFailureReason(smokeResult, 'deploy_smoke_failed'), { smokeResult });
+  }
+
+  let l3Result = null;
+  if (typeof l3GateFn === 'function') {
+    try {
+      l3Result = await l3GateFn({ target, releaseRef, stageResult, swapResult, smokeResult });
+    } catch (err) {
+      return executeRollback('l3', canaryErrorMessage(err, 'deploy_l3_failed'), { smokeResult });
+    }
+    if (!isGatePass(l3Result)) {
+      return executeRollback('l3', stageFailureReason(l3Result, 'deploy_l3_failed'), { smokeResult, l3Result });
+    }
+  }
+
+  return {
+    ok: true,
+    rolledBack: false,
+    rollbackError: null,
+    failedStage: null,
+    reason: null,
+    stages: {
+      stage: stageResult ?? null,
+      swap: swapResult ?? null,
+      smoke: smokeResult,
+      l3: l3Result,
+    },
+  };
+}
