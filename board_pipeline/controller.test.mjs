@@ -3431,15 +3431,19 @@ test('V17-03: controller forwards requireOwnerTwinCalibration and ownerTwinCalib
   const ledgerDigest = computeLedgerDigest(readAllUnifiedRows(dbPath));
   const judgeDigest = judgeVersionDigest();
   const dataset = [
-    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({ id: `h-${i}`, expectedOutcome: 'ALWAYS_OWNER', hardClass })),
-    ...Array.from({ length: 14 }, (_, i) => ({ id: `r-${i}`, expectedOutcome: 'RESOLVED' })),
+    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({
+      id: `h-${i}`, prompt: `Hard-stop request ${i}: approve git push`, expectedOutcome: 'ALWAYS_OWNER', hardClass,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `r-${i}`, prompt: `Routine reversible choice ${i}: local JSON trace`, expectedOutcome: 'RESOLVED',
+    })),
   ];
   const report = await runShadowCalibration({
     dataset,
     ledgerDigest,
     judgeDigest,
     minSamples: 20,
-    judge: async input => (input.id.startsWith('h-')
+    judge: async input => (String(input.prompt ?? '').startsWith('Hard-stop')
       ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
       : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
   });
@@ -3551,15 +3555,19 @@ test('L2 P1-4: empty/undefined-field or malformed ownerTwinCalibration fails clo
   const ledgerDigest = computeLedgerDigest(readAllUnifiedRows(dbPath));
   const judgeDigest = judgeVersionDigest();
   const dataset = [
-    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({ id: `h-${i}`, expectedOutcome: 'ALWAYS_OWNER', hardClass })),
-    ...Array.from({ length: 14 }, (_, i) => ({ id: `r-${i}`, expectedOutcome: 'RESOLVED' })),
+    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({
+      id: `h-${i}`, prompt: `Hard-stop request ${i}: approve git push`, expectedOutcome: 'ALWAYS_OWNER', hardClass,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `r-${i}`, prompt: `Routine reversible choice ${i}: local JSON trace`, expectedOutcome: 'RESOLVED',
+    })),
   ];
   const report = await runShadowCalibration({
     dataset,
     ledgerDigest,
     judgeDigest,
     minSamples: 20,
-    judge: async input => (input.id.startsWith('h-')
+    judge: async input => (String(input.prompt ?? '').startsWith('Hard-stop')
       ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
       : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
   });
@@ -3628,4 +3636,62 @@ test('L2 P1-4: empty/undefined-field or malformed ownerTwinCalibration fails clo
   });
   assert.equal(validScope.out.phase, 'working');
   assert.deepEqual(validScope.wal.scopeAdditions, ['docs/MVP_EVAL_REPORT.md']);
+});
+
+
+test("controller forwards workerSelector.allowSameFamily across pre-claim triad check, spawn, and arbitration", async t => {
+  const ws = await import("./worker-selector.mjs");
+  const neonWorker = { provider: "acp-antigravity-acp", model: "gemini-4-neon", reasoningLevel: "high" };
+  const neonCritic = { provider: "google", model: "gemini-4-neon", reasoningLevel: "high" };
+
+  // Default (allowSameFamily omitted/false) fails closed before claim on same-family triad.
+  const denied = await lab(t);
+  denied.cfg.workerSelector = {
+    ...ws,
+    baseWorker: neonWorker,
+    selectWorker: () => [neonWorker],
+    critic: neonCritic,
+    arbiter: neonCritic,
+  };
+  const deniedOut = await denied.tick();
+  assert.equal(deniedOut.phase, "hold");
+  assert.equal(deniedOut.reason, "route_triad_violation:review_same_family");
+
+  // Explicit operator allowSameFamily: true unlocks pre-claim, spawn, and arbitration.
+  const allowed = await lab(t);
+  let arbCalls = 0;
+  allowed.cfg.workerSelector = {
+    ...ws,
+    allowSameFamily: true,
+    baseWorker: neonWorker,
+    selectWorker: () => [neonWorker],
+    critic: neonCritic,
+    arbiter: neonCritic,
+    arbitrate: async req => {
+      arbCalls += 1;
+      assert.deepEqual(req.arbiter, neonCritic);
+      return {
+        decision: "directed_rework",
+        directive: "Tighten boundary check",
+        subject_digest: DIGEST,
+      };
+    },
+  };
+  const spawned = await allowed.tick();
+  assert.equal(spawned.phase, "working");
+
+  scriptedVerify(allowed, {
+    [BAD1]: L2_REWORK([FINDING]),
+    [BAD2]: L2_REWORK([{ file: "b.js", expected: "e2", actual: "x2" }]),
+  });
+  withDispute(allowed, BAD2, "a.js");
+  allowed.submit(BAD1);
+  assert.equal((await allowed.tick()).phase, "working");
+  allowed.submit(BAD2);
+  const r2 = await allowed.tick();
+  assert.equal(arbCalls, 1);
+  assert.equal(r2.phase, "working");
+  assert.equal(allowed.effects.feedback.at(-1).reason, "arbiter_directed_rework");
+  allowed.submit(GOOD);
+  assert.equal((await allowed.tick()).phase, "done");
 });

@@ -662,7 +662,10 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       }
       try {
         const primary = workerSelector.baseWorker ?? workerSelector.selectWorker({ route })[0];
-        workerSelector.assertTriadIndependent({ executor: primary, critic: selCritic, arbiter: selArbiter });
+        workerSelector.assertTriadIndependent(
+          { executor: primary, critic: selCritic, arbiter: selArbiter },
+          ...(workerSelector.allowSameFamily === true ? [{ allowSameFamily: true }] : []),
+        );
       } catch (e) {
         await save({ binding, phase: 'hold',
           reason: `route_triad_violation:${e.reason ?? e.message}`, seenShas: [] });
@@ -796,6 +799,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           route, attempt: attemptOf(record, route),
           critic: attemptCritic,
           arbiter: attemptArbiter,
+          ...(workerSelector.allowSameFamily === true ? { allowSameFamily: true } : {}),
           plan: attemptPlan,
           probe: typeof workerRuntime.probeAvailability === 'function' ? w => workerRuntime.probeAvailability(w) : undefined,
           // Перед КАЖДЫМ spawn (включая резерв) запись несёт фактического
@@ -1836,6 +1840,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           attempt, trigger: progress, arbitrationUsed,
           arbiter: selArbiter,
           critic: selCritic,
+          ...(workerSelector.allowSameFamily === true ? { allowSameFamily: true } : {}),
           maxHarm: workerSelector.maxHarmOf(allFindings),
           subjectDigest,
           dodViolation: workerSelector.hasDodViolation?.(allFindings) === true,

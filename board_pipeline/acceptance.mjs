@@ -1893,16 +1893,24 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
             arbiter: arbitrationReceipt.arbiter,
           }, { allowSameFamily: profile.reviewPanel?.allowSameFamily === true });
           if (profile.reviewPanel?.allowSameFamily === true) {
-            try {
-              assertTriadIndependent({
-                executor: attempt.executor ?? profile.executor,
-                critic: profile.review,
-                arbiter: arbitrationReceipt.arbiter,
-              }, { allowSameFamily: false });
-            } catch (err) {
-              if (err instanceof ReviewDenied &&
-                  ['review_same_family', 'arbiter_family_not_independent'].includes(err.reason)) {
-                arbitrationSameFamily = true;
+            const seatCritics = [profile.review];
+            const panelSeats = Array.isArray(verdict?.review?.panel?.seats) ? verdict.review.panel.seats : [];
+            for (const seat of panelSeats) {
+              if (seat?.provider && seat?.model) seatCritics.push({ provider: seat.provider, model: seat.model });
+            }
+            for (const criticSeat of seatCritics) {
+              try {
+                assertTriadIndependent({
+                  executor: attempt.executor ?? profile.executor,
+                  critic: criticSeat,
+                  arbiter: arbitrationReceipt.arbiter,
+                }, { allowSameFamily: false });
+              } catch (err) {
+                if (err instanceof ReviewDenied &&
+                    ['review_same_family', 'arbiter_family_not_independent'].includes(err.reason)) {
+                  arbitrationSameFamily = true;
+                  break;
+                }
               }
             }
           }
