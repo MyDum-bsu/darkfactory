@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { advance, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
+import { advance, classifyFailureAction, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
 import { answerBytes, signedAnswerVerifier } from './question-gate.mjs';
 import { scopeLockedBoard } from './daemon.mjs';
 import { l1ScopeCandidates } from './run-isolated.mjs';
@@ -3249,5 +3249,108 @@ test("unstarted rework feedback does NOT trigger freshRework when reconcileFeedb
     assert.equal(out.phase, "uncertain", `mode=${mode} must hold uncertain for reconciliation`);
     assert.equal(replacements.length, 0, `mode=${mode} must never call freshRework`);
     assert.equal((await x.cfg.state.load()).threadId, "thr_fixture", `mode=${mode} must keep live threadId`);
+  }
+});
+
+test('controller re-exports classifyFailureAction with fail-closed defaults', () => {
+  assert.deepEqual(classifyFailureAction('http_429'), {
+    action: 'transient_retry',
+    maxRetries: 2,
+    reason: 'http_429',
+  });
+  assert.deepEqual(classifyFailureAction('tamper_detected'), {
+    action: 'hard_hold',
+    maxRetries: 0,
+    reason: 'tamper_detected',
+  });
+  assert.deepEqual(classifyFailureAction('envelope_invalid'), {
+    action: 'envelope_rework',
+    maxRetries: 1,
+    reason: 'envelope_invalid',
+  });
+  assert.deepEqual(classifyFailureAction('unclassified_mystery_code'), {
+    action: 'hard_hold',
+    maxRetries: 0,
+    reason: 'unclassified_mystery_code',
+  });
+});
+
+test('controller preflight blocks worker spawn fail-closed on disk low and broken base', async t => {
+  const scenarios = [
+    {
+      name: 'preflight_disk_low',
+      preflightConfig: {
+        diskProbe: async () => ({ freeGiB: 2 }),
+        branchSyncProbe: async () => ({ ok: true }),
+        providerProbe: async () => ({ ok: true }),
+      },
+    },
+    {
+      name: 'preflight_base_broken',
+      preflightConfig: {
+        diskProbe: async () => ({ freeGiB: 32 }),
+        branchSyncProbe: async () => ({ ok: true }),
+        providerProbe: async () => ({ ok: true }),
+        baseCheckEnabled: true,
+        checkRunner: async () => ({ ok: false, exitCode: 1, detail: 'base L1 suite red' }),
+      },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const x = await lab(t);
+    const events = [];
+    x.cfg.eventBus = { emit: event => events.push(event) };
+    x.cfg.preflightConfig = scenario.preflightConfig;
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold', `${scenario.name} must transition to hold`);
+    assert.equal(out.reason, scenario.name);
+    assert.equal(x.effects.spawn, 0, `${scenario.name} must never spawn a worker`);
+    assert.equal((await x.inspect()).state, 'blocked');
+    const pfEvent = events.find(e => e.kind === 'preflight.failed');
+    assert.ok(pfEvent, `${scenario.name} must emit preflight.failed`);
+    assert.equal(pfEvent.reason, scenario.name);
+    assert.equal(pfEvent.detail.errorCode, scenario.name);
+  }
+});
+
+test('controller preflight passes with fallback seat selection on 429 and emits preflight.passed', async t => {
+  const x = await lab(t);
+  const events = [];
+  x.cfg.eventBus = { emit: event => events.push(event) };
+  x.cfg.preflightConfig = {
+    diskProbe: async () => ({ freeGiB: 40 }),
+    branchSyncProbe: async () => ({ ok: true }),
+    policy: { primarySeats: ['primary-seat'], fallbackSeats: ['fallback-seat'] },
+    providerProbe: async () => ({
+      ok: false,
+      reason: 'http_429',
+      providers: { 'primary-seat': false, 'fallback-seat': true },
+    }),
+  };
+  const out = await x.tick();
+  assert.equal(out.phase, 'working');
+  assert.equal(x.effects.spawn, 1);
+  assert.deepEqual(out.selectedFallbackSeats, ['fallback-seat']);
+  const pfEvent = events.find(e => e.kind === 'preflight.passed');
+  assert.ok(pfEvent, 'must emit preflight.passed');
+  assert.deepEqual(pfEvent.detail.selectedFallbackSeats, ['fallback-seat']);
+});
+
+test('controller preflight function port fails closed on thrown error or malformed payload', async t => {
+  for (const mode of ['throw', 'malformed']) {
+    const x = await lab(t);
+    const events = [];
+    x.cfg.eventBus = { emit: event => events.push(event) };
+    x.cfg.preflight = async () => {
+      if (mode === 'throw') throw new Error('probe_crashed');
+      return 'not-an-object';
+    };
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold');
+    assert.equal(out.reason, 'preflight_failed');
+    assert.equal(x.effects.spawn, 0);
+    assert.equal((await x.inspect()).state, 'blocked');
+    assert.ok(events.some(e => e.kind === 'preflight.failed' && e.reason === 'preflight_failed'));
   }
 });

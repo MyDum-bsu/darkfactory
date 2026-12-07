@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { loadFleet, launchProject, pollProject } from '../ops/factory-dispatch.mjs';
 import { buildWorkerTransport, readSubmissionEnvelope } from './run-transport.mjs';
 import { deterministicRuntimeId } from './worker-runtime.mjs';
-import { calculateSlotCapacity, createDispatcher } from './dispatcher.mjs';
+import { calculateSlotCapacity, createDispatcher, filterRunnableTasks, shouldQuarantineTask } from './dispatcher.mjs';
 
 const readyQueues = new Set(['a', 'b', 'c']);
 const projects = [...readyQueues].map(repo_id => ({ repo_id }));
@@ -282,4 +282,73 @@ test('capacity is oversubscribed by cpu with sustained five minute load as the p
   for (const value of [null, NaN, 0, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
     assert.throws(() => calculateSlotCapacity(host(1024, 8), { ...pool, cpuOversubscription: value }), /invalid/, `oversub ${value}`);
   }
+});
+
+test('dispatcher quarantines failing task and dependents while independent queued tasks continue running', async () => {
+  const slots = [
+    { repo_id: 'repo-q', worktree: '/wt/t1' },
+    { repo_id: 'repo-q', worktree: '/wt/t2' },
+    { repo_id: 'repo-q', worktree: '/wt/t3' },
+  ];
+  const hintsByWorktree = {
+    '/wt/t1': { taskId: 'T-1', allowed_paths: 'src/a/' },
+    '/wt/t2': { taskId: 'T-2', needs: ['T-1'], allowed_paths: 'src/b/' },
+    '/wt/t3': { taskId: 'T-3', allowed_paths: 'src/c/' },
+  };
+  const launched = [];
+  const d = createDispatcher({
+    projects: slots,
+    pool,
+    resources: () => host(8192, 8),
+    poll: async p => hintsByWorktree[p.worktree],
+    launch: async p => { launched.push(hintsByWorktree[p.worktree].taskId); },
+  });
+
+  const hardHoldVerdict = d.recordTaskFailure({ taskId: 'T-1', reason: 'tamper_detected' });
+  assert.equal(hardHoldVerdict.quarantine, true);
+  assert.deepEqual(d.getQuarantinedIds(), ['T-1']);
+
+  await d.tick();
+  await d.drain();
+  assert.deepEqual(launched, ['T-3']);
+
+  assert.equal(d.releaseQuarantine('T-1'), true);
+  assert.deepEqual(d.getQuarantinedIds(), []);
+  launched.length = 0;
+
+  await d.tick();
+  await d.drain();
+  assert.deepEqual([...launched].sort(), ['T-1', 'T-2', 'T-3']);
+});
+
+test('dispatcher enforces transient retry budget and filters multi-task queue hints with transitive needs', async () => {
+  const launchedTasks = [];
+  const queue = [
+    { id: 'T-10', allowed_paths: 'a/' },
+    { id: 'T-11', needs: ['T-10'], allowed_paths: 'b/' },
+    { id: 'T-12', needs: ['T-11'], allowed_paths: 'c/' },
+    { id: 'T-13', allowed_paths: 'd/' },
+  ];
+  const d = createDispatcher({
+    projects: [{ repo_id: 'repo-multi', worktree: '/wt/multi' }],
+    pool,
+    resources: () => host(4096, 8),
+    poll: async () => ({ tasks: queue }),
+    launch: async (_p, opts) => { launchedTasks.push(opts.task.id); },
+  });
+
+  // Two transient retries stay runnable; the third (retryCount === 2) quarantines T-10.
+  assert.equal(d.recordTaskFailure({ taskId: 'T-10', reason: 'http_429' }).quarantine, false);
+  assert.equal(d.recordTaskFailure({ taskId: 'T-10', reason: 'http_429' }).quarantine, false);
+  assert.equal(d.recordTaskFailure({ taskId: 'T-10', reason: 'http_429' }).quarantine, true);
+
+  await d.tick();
+  await d.drain();
+  assert.deepEqual(launchedTasks, ['T-13']);
+
+  const directFilter = filterRunnableTasks({ tasks: queue, quarantinedIds: d.getQuarantinedIds() });
+  assert.deepEqual(directFilter.runnable.map(t => t.id), ['T-13']);
+  assert.deepEqual(directFilter.blocked.map(t => t.id), ['T-11', 'T-12']);
+  assert.deepEqual(directFilter.blockedBy['T-12'], ['T-10']);
+  assert.equal(shouldQuarantineTask({ taskId: 'T-10', reason: 'http_429', retryCount: 2 }).quarantine, true);
 });
