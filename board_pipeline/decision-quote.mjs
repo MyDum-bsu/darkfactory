@@ -206,13 +206,18 @@ function pickPoolHead(pool, records, byId, duplicateIds, projectId) {
   }
   const winner = remaining.find(cand =>
     remaining.every(other => other === cand || cohortBeats(cand.cohort, other.cohort)));
-  if (winner) return { kind: 'found', record: winner.record };
+  if (winner) return { kind: 'found', record: winner.record, trace: winner.trace };
   const maximal = remaining.filter(item =>
     !remaining.some(other => other !== item && cohortBeats(other.cohort, item.cohort)));
   if (maximal.length > 0 && maximal.every(item => item.trace.kind === 'cycle')) {
     return { kind: 'cycle', record: maximal[0].record };
   }
   return { kind: 'ambiguous', maximal };
+}
+
+function leadsToActiveOrConflict(trace) {
+  if (trace.kind === 'cycle' || trace.kind === 'ambiguous') return true;
+  return trace.kind === 'terminal' && trace.head.status === 'active';
 }
 
 function findPeerSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches) {
@@ -223,10 +228,15 @@ function findPeerSupersedingStep(cur, records, byId, duplicateIds, projectId, sc
   if (peers.some(r => duplicateIds.has(idKey(r.id)))) return { kind: 'ambiguous' };
   const head = pickPoolHead([cur, ...peers], records, byId, duplicateIds, projectId);
   if (head.kind === 'found') {
-    return head.record === cur ? { kind: 'none' } : { kind: 'next', record: head.record };
+    if (head.record === cur) return { kind: 'none' };
+    if (cur.status === 'revoked' && !leadsToActiveOrConflict(head.trace)) return { kind: 'none' };
+    return { kind: 'next', record: head.record };
   }
   if (head.kind === 'cycle') return { kind: 'next', record: head.record };
   if (cur.status !== 'active' && head.maximal.some(item => item.record === cur)) {
+    return { kind: 'none' };
+  }
+  if (cur.status === 'revoked' && !head.maximal.some(item => leadsToActiveOrConflict(item.trace))) {
     return { kind: 'none' };
   }
   return { kind: 'ambiguous' };

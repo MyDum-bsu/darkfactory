@@ -869,6 +869,44 @@ test('L2 rework regressions: superseded newer cycles fail closed and older peer 
     ok: false, reason: 'decision_superseded', supersededBy: idA,
   });
 
+  // L2 P1 regression: revoked R (Nov 19) with newer unlinked superseded S (Nov 20) stays decision_revoked by UUID.
+  const olderRevokedNewerUnlinkedSup = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Old revoked.', status: 'revoked', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Dead superseded.', status: 'superseded', superseded_by: null, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  for (const perm of [olderRevokedNewerUnlinkedSup, [...olderRevokedNewerUnlinkedSup].reverse()]) {
+    const resolvedR = resolveLatestDecision(perm, idR);
+    assert.equal(resolvedR.status, 'revoked');
+    assert.equal(resolvedR.latest.id, idR);
+    assert.equal(resolvedR.supersededBy, null);
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: idR, quote: 'Old revoked.' }), {
+      ok: false, reason: 'decision_revoked',
+    });
+    assert.deepEqual(verifyVerbatimQuote({ rows: perm, decisionId: 'D-1', quote: 'Dead superseded.' }), {
+      ok: false, reason: 'decision_superseded', supersededBy: null,
+    });
+  }
+
+  // Tied newer unlinked superseded peers also keep revoked R as decision_revoked.
+  const olderRevokedNewerTiedSup = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Old revoked.', status: 'revoked', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Dead S1.', status: 'superseded', superseded_by: null, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'Dead S2.', status: 'superseded', superseded_by: null, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: olderRevokedNewerTiedSup, decisionId: idR, quote: 'Old revoked.' }), {
+    ok: false, reason: 'decision_revoked',
+  });
+
+  // Newer superseded S that explicitly chains to an active D-2 still supersedes revoked R.
+  const olderRevokedNewerSupToActive = [
+    makeRow({ id: idR, portfolioId: 'D-1', decision: 'Old revoked.', status: 'revoked', date: '2026-11-19', approved_at: '2026-11-19T10:00:00.000Z' }),
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Bridge sup.', status: 'superseded', superseded_by: idD, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idD, portfolioId: 'D-2', decision: 'Active replacement.', status: 'active', date: '2026-11-21', approved_at: '2026-11-21T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: olderRevokedNewerSupToActive, decisionId: idR, quote: 'Old revoked.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idD,
+  });
+
   // Out-of-scope cross-project chain where target continues in its own scope still fails closed without dropping rows.
   const crossScopeOutFallback = [
     makeRow({ id: idA, portfolioId: 'D-1', scope: 'project:alpha', decision: 'Alpha', status: 'superseded', superseded_by: idB, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
