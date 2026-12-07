@@ -217,7 +217,7 @@ export function shouldQuarantineTask({
   };
 }
 
-export function filterRunnableTasks({ tasks = [], quarantinedIds = [] } = {}) {
+export function filterRunnableTasks({ tasks = [], quarantinedIds = [], allowExternalDeps = false } = {}) {
   if (!Array.isArray(tasks)) {
     throw new TypeError('tasks_invalid');
   }
@@ -225,6 +225,7 @@ export function filterRunnableTasks({ tasks = [], quarantinedIds = [] } = {}) {
     throw new TypeError('quarantined_ids_invalid');
   }
 
+  const allowExternal = allowExternalDeps === true;
   const quarantinedSet = new Set();
   for (const rawId of quarantinedIds) {
     const id = normalizeId(rawId);
@@ -232,6 +233,7 @@ export function filterRunnableTasks({ tasks = [], quarantinedIds = [] } = {}) {
   }
 
   const taskById = new Map();
+  const invalidTaskIds = new Set();
   const normalizedTasks = [];
   for (const task of tasks) {
     const isObj = task !== null && typeof task === 'object' && !Array.isArray(task);
@@ -241,21 +243,24 @@ export function filterRunnableTasks({ tasks = [], quarantinedIds = [] } = {}) {
     const needs = validNeeds ? rawNeeds.map(dep => normalizeId(dep)) : null;
     const entry = { task, id, needs, valid: isObj && id !== null && validNeeds };
     normalizedTasks.push(entry);
-    if (entry.valid && !taskById.has(id)) {
+    if (!entry.valid) {
+      if (id !== null) invalidTaskIds.add(id);
+    } else if (!taskById.has(id)) {
       taskById.set(id, entry);
     }
   }
 
   // Memoize transitive blockers for each valid task id.
-  // Returns sorted array of root blocking ids (or ['dependency_cycle'] if cyclic).
+  // Returns sorted array of root blocking ids or deterministic blocker tags.
   const blockersCache = new Map();
 
   function resolveBlockers(id, stack) {
     if (blockersCache.has(id)) return blockersCache.get(id);
     if (quarantinedSet.has(id)) return [id];
+    if (invalidTaskIds.has(id)) return ['invalid_task_dependency'];
 
     const entry = taskById.get(id);
-    if (!entry) return [];
+    if (!entry) return allowExternal ? [] : ['missing_dependency'];
     if (!entry.valid) return ['invalid_task_dependency'];
 
     if (stack.has(id)) return ['dependency_cycle'];
@@ -265,12 +270,16 @@ export function filterRunnableTasks({ tasks = [], quarantinedIds = [] } = {}) {
     for (const dep of entry.needs) {
       if (quarantinedSet.has(dep)) {
         found.add(dep);
+      } else if (invalidTaskIds.has(dep)) {
+        found.add('invalid_task_dependency');
       } else if (stack.has(dep)) {
         found.add('dependency_cycle');
       } else if (taskById.has(dep)) {
         for (const root of resolveBlockers(dep, stack)) {
           found.add(root);
         }
+      } else if (!allowExternal) {
+        found.add('missing_dependency');
       }
     }
 
@@ -289,7 +298,7 @@ export function filterRunnableTasks({ tasks = [], quarantinedIds = [] } = {}) {
   const blockedBy = {};
 
   for (const entry of normalizedTasks) {
-    if (!entry.valid) {
+    if (!entry.valid || invalidTaskIds.has(entry.id)) {
       blocked.push(entry.task);
       if (entry.id !== null) blockedBy[entry.id] = ['invalid_task_dependency'];
       continue;

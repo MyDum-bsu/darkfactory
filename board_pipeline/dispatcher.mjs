@@ -77,11 +77,15 @@ function collectRunnableSingleHintIds(readyHints, quarantinedSet) {
     if (id === null) continue;
     descriptors.push({
       id,
-      needs: Array.isArray(hint.needs) ? hint.needs : [],
+      needs: hint.needs === undefined ? [] : hint.needs,
     });
   }
   if (descriptors.length === 0) return null;
-  const filtered = filterRunnableTasks({ tasks: descriptors, quarantinedIds: quarantinedSet });
+  const filtered = filterRunnableTasks({
+    tasks: descriptors,
+    quarantinedIds: quarantinedSet,
+    allowExternalDeps: true,
+  });
   return new Set(filtered.runnable.map(t => String(t.id)));
 }
 

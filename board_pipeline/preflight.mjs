@@ -50,7 +50,13 @@ async function defaultBranchSyncProbe({ worktree, baseSha, policy }) {
   if (!isValidPathString(worktree)) {
     throw new Error('worktree path is required for branch_sync probe');
   }
-  const baseRef = isValidGitRef(baseSha) ? baseSha : 'HEAD';
+  const hasExplicitBaseSha = baseSha !== undefined && baseSha !== null && baseSha !== '';
+  if (hasExplicitBaseSha && !isValidGitRef(baseSha)) {
+    const err = new Error('baseSha must be a valid git ref');
+    err.code = 'preflight_invalid_input';
+    throw err;
+  }
+  const baseRef = hasExplicitBaseSha ? baseSha : 'HEAD';
   const touchPaths = Array.isArray(policy?.touchPaths) ? policy.touchPaths : [];
   return inspectWorktreesAndBranches({ repoDir: worktree, baseRef, touchPaths });
 }
@@ -328,9 +334,14 @@ export async function runPreflight({
 
       checks.push({ name: 'branch_sync', ok: true, durationMs: elapsedMs(stepStart) });
     } catch (err) {
-      const detail = `branch_sync probe error: ${errorMessage(err)}`;
+      const code = err?.code === 'preflight_invalid_input'
+        ? 'preflight_invalid_input'
+        : 'preflight_branch_drift';
+      const detail = code === 'preflight_invalid_input'
+        ? errorMessage(err)
+        : `branch_sync probe error: ${errorMessage(err)}`;
       checks.push({ name: 'branch_sync', ok: false, durationMs: elapsedMs(stepStart), detail });
-      return fail('preflight_branch_drift', detail);
+      return fail(code, detail);
     }
   }
 

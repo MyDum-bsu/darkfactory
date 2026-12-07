@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import { runPreflight } from './preflight.mjs';
@@ -287,5 +291,47 @@ test('runPreflight fails closed on invalid input types and unsafe worktree paths
     assert.equal(res.ok, false);
     assert.equal(typeof res.errorCode, 'string');
     assert.equal(res.errorCode.length > 0, true);
+  }
+});
+
+test('L2 P2-1: default branch_sync fails closed with preflight_invalid_input on explicit invalid baseSha while omitted baseSha defaults to HEAD', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'df-preflight-base-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  git('init', '--initial-branch=main');
+  await writeFile(join(repo, 'README.md'), 'ok\n');
+  git('add', 'README.md');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'init');
+
+  for (const omitted of [undefined, null, '']) {
+    const okRes = await runPreflight({
+      worktree: repo,
+      baseSha: omitted,
+      diskProbe: async () => ({ freeGiB: 20 }),
+      providerProbe: async () => ({ ok: true }),
+    });
+    assert.equal(okRes.ok, true, `omitted baseSha=${String(omitted)}: ${JSON.stringify(okRes)}`);
+    assert.equal(okRes.errorCode, null);
+  }
+
+  for (const badBaseSha of ['--upload-pack=evil', 'HEAD..main', 'bad ref', 123, {}]) {
+    let providerCalled = false;
+    const failRes = await runPreflight({
+      worktree: repo,
+      baseSha: badBaseSha,
+      diskProbe: async () => ({ freeGiB: 20 }),
+      providerProbe: async () => {
+        providerCalled = true;
+        return { ok: true };
+      },
+    });
+    assert.equal(failRes.ok, false, `bad baseSha=${String(badBaseSha)}`);
+    assert.equal(failRes.errorCode, 'preflight_invalid_input', `bad baseSha=${String(badBaseSha)}`);
+    assert.deepEqual(failRes.checks.map(c => c.name), ['disk_floor', 'branch_sync']);
+    assert.equal(failRes.checks[1].ok, false);
+    assert.equal(providerCalled, false);
   }
 });

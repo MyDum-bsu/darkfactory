@@ -3354,3 +3354,111 @@ test('controller preflight function port fails closed on thrown error or malform
     assert.ok(events.some(e => e.kind === 'preflight.failed' && e.reason === 'preflight_failed'));
   }
 });
+
+test('V17-03: controller forwards requireOwnerTwinCalibration and ownerTwinCalibration, downgrading live to shadow without valid receipt', async t => {
+  const { openUnifiedLedger, computeLedgerDigest, readAllUnifiedRows } = await import('./unified-ledger.mjs');
+  const { judgeVersionDigest } = await import('./owner-twin.mjs');
+  const { OWNER_HARD_CLASSES, runShadowCalibration, signCalibrationReceipt } = await import('./twin-calibration.mjs');
+
+  const root = await mkdtemp(join(tmpdir(), 'df-ctrl-twin-cal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'wt');
+  const vault = join(root, 'private');
+  const dbPath = join(vault, 'ledger.sqlite');
+  await mkdir(worktree);
+  await mkdir(vault, { mode: 0o700 });
+
+  const ledger = openUnifiedLedger(dbPath);
+  const topic = 'Use JSON lines for trace logs?';
+  const prop = ledger.proposeDecision({
+    scope: 'global',
+    topic,
+    decision: 'Use JSON lines for local trace logs.',
+    rationale: 'Keeps traces grep-friendly.',
+    applicability: 'reversible',
+    proposedBy: 'lead',
+  });
+  ledger.approveProposal(prop.proposal_id, { approvedBy: 'board:owner' });
+  ledger.close();
+
+  const runScenario = async (routeExtra) => {
+    const x = await lab(t);
+    const sha = 'a'.repeat(40);
+    x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot', isolatedQuestionOwner: true });
+    x.cfg.route.worktree = worktree;
+    x.cfg.route.ownerTwinMode = 'live';
+    x.cfg.route.decisionLedger = { sqlitePath: dbPath };
+    Object.assign(x.cfg.route, routeExtra);
+    x.cfg.questionGate = {
+      principal: 'board:owner',
+      ttlMs: 60_000,
+      now: () => 1000,
+      capture: async () => sha,
+      canResume: async () => true,
+    };
+    await x.tick();
+    const baseRead = x.cfg.submissions.read;
+    x.cfg.submissions.read = async (attempt, after) => {
+      const pkt = await baseRead(attempt, after);
+      if (!pkt) return pkt;
+      return {
+        turnSeq: pkt.turnSeq,
+        submission: {
+          task_id: pkt.submission.task_id,
+          epoch: pkt.submission.epoch,
+          attempt_id: pkt.submission.attempt_id,
+          worker_thread_id: pkt.submission.worker_thread_id,
+          question: { prompt: topic, evidence: '' },
+        },
+      };
+    };
+    x.submit('a');
+    const out = await x.tick();
+    const wal = await x.cfg.state.load();
+    return { out, wal, effects: x.effects };
+  };
+
+  // Without a valid receipt, requireOwnerTwinCalibration downgrades live -> shadow fail-closed.
+  const uncalibrated = await runScenario({ requireOwnerTwinCalibration: true });
+  assert.equal(uncalibrated.out.phase, 'awaiting_answer');
+  assert.equal(uncalibrated.effects.feedback.length, 0);
+  assert.equal(uncalibrated.wal.twinDecision.outcome, 'RESOLVED');
+  assert.equal(uncalibrated.wal.twinDecision.mode, 'shadow');
+
+  // With a valid signed calibration receipt, live mode stays authoritative.
+  const nowMs = Date.parse('2026-12-07T12:00:00.000Z');
+  const keys = generateKeyPairSync('ed25519');
+  const ledgerDigest = computeLedgerDigest(readAllUnifiedRows(dbPath));
+  const judgeDigest = judgeVersionDigest();
+  const dataset = [
+    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({ id: `h-${i}`, expectedOutcome: 'ALWAYS_OWNER', hardClass })),
+    ...Array.from({ length: 14 }, (_, i) => ({ id: `r-${i}`, expectedOutcome: 'RESOLVED' })),
+  ];
+  const report = await runShadowCalibration({
+    dataset,
+    ledgerDigest,
+    judgeDigest,
+    minSamples: 20,
+    judge: async input => (input.id.startsWith('h-')
+      ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
+      : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
+  });
+  const receipt = signCalibrationReceipt({
+    report,
+    ledgerDigest,
+    judgeDigest,
+    privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    keyId: 'ctrl-test-key',
+    issuedAt: new Date(nowMs - 60_000).toISOString(),
+  });
+  const publicKeyPem = keys.publicKey.export({ type: 'spki', format: 'pem' });
+
+  const calibrated = await runScenario({
+    requireOwnerTwinCalibration: true,
+    ownerTwinCalibration: { receipt, publicKeyPem, now: nowMs },
+  });
+  assert.equal(calibrated.out.phase, 'working');
+  assert.equal(calibrated.effects.feedback.length, 1);
+  assert.equal(calibrated.effects.feedback[0].reason, 'owner_twin_citation');
+  assert.equal(calibrated.wal.twinDecision.mode, 'live');
+});

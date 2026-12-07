@@ -1008,3 +1008,50 @@ test('DF-REL-02: python helper return is allowed while python test_ early return
     JSON.stringify(badTest),
   );
 });
+
+test('L2 P0-1: bare block after call inside if-block in test is caught as early return, while mock object and class methods pass', () => {
+  const bypassWithIdenticalAssert = analyzeDiff(syntheticDiff([], [
+    "test('critical gate', () => {",
+    '  if (cond) {',
+    '    setup()',
+    '    {',
+    '      ret' + 'urn;',
+    '    }',
+    '  }',
+    '  assert.equal(1, 1);',
+    '});',
+  ]));
+  assert.ok(
+    bypassWithIdenticalAssert.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    JSON.stringify(bypassWithIdenticalAssert),
+  );
+
+  const bypassWithRealAssert = analyzeDiff(syntheticDiff([], [
+    "test('critical gate real assert', () => {",
+    '  if (cond) {',
+    '    setup()',
+    '    {',
+    '      ret' + 'urn;',
+    '    }',
+    '  }',
+    '  assert.equal(result, 1);',
+    '});',
+  ]));
+  assert.ok(
+    bypassWithRealAssert.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    JSON.stringify(bypassWithRealAssert),
+  );
+
+  const legitimateMocks = analyzeDiff(syntheticDiff([], [
+    'const mock = { matches() { ret' + 'urn true; } };',
+    'class Fake { closest() { ret' + 'urn null; } }',
+    "test('uses mocks', () => {",
+    '  const el = { matches() { ret' + 'urn true; }, closest() { ret' + 'urn null; } };',
+    '  const fake = new Fake();',
+    '  assert.equal(mock.matches(), true);',
+    '  assert.equal(el.closest(), null);',
+    '  assert.equal(fake.closest(), null);',
+    '});',
+  ]));
+  assert.deepEqual(legitimateMocks, [], JSON.stringify(legitimateMocks));
+});

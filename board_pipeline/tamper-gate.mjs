@@ -192,6 +192,19 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do',
 ]);
 const EARLY_RETURN_IDENTS = new Set(['true', 'null', 'undefined']);
+const OBJECT_LITERAL_BEFORE_BRACE = new Set([
+  '=', ',', '(', '[', '?', ':', '&', '|', '!', '+', '-', '*', '/', '%', '^', '~', '<', '>',
+]);
+const OBJECT_LITERAL_KEYWORDS = new Set([
+  'return', 'yield', 'await', 'throw', 'default', 'in', 'of', 'typeof', 'void', 'delete',
+]);
+
+function isObjectLiteralStart(prev) {
+  if (!prev) return false;
+  if (prev.type === 'punct') return OBJECT_LITERAL_BEFORE_BRACE.has(prev.value);
+  if (prev.type === 'ident') return OBJECT_LITERAL_KEYWORDS.has(prev.value);
+  return false;
+}
 
 function createEarlyReturnState() {
   return {
@@ -201,6 +214,8 @@ function createEarlyReturnState() {
     pendingArrow: false,
     pendingFuncBody: null,
     pendingMethodBody: false,
+    pendingClassBody: false,
+    pendingClassParenDepth: -1,
     afterDot: false,
     prevToken: null,
     prevIdentBeforeDot: null,
@@ -370,6 +385,19 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
       continue;
     }
 
+    if (tok.type === 'ident' && tok.value === 'class' && !state.afterDot) {
+      state.pendingClassBody = true;
+      state.pendingClassParenDepth = state.parenStack.length;
+      state.pendingFuncKeyword = false;
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
     if (tok.type === 'ident' && tok.value === 'function') {
       state.pendingFuncKeyword = true;
       state.pendingMethodBody = false;
@@ -436,13 +464,20 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
     }
 
     if (tok.type === 'punct' && tok.value === '{') {
+      const enclosing = state.scopeStack[state.scopeStack.length - 1];
       let scope = 'block';
       if (state.pendingArrow) {
         scope = isDirectTestCallArg(state) ? 'test' : 'helper';
       } else if (state.pendingFuncBody !== null) {
         scope = state.pendingFuncBody;
-      } else if (state.pendingMethodBody && state.scopeStack[state.scopeStack.length - 1] !== 'test') {
+      } else if (state.pendingClassBody && state.parenStack.length === state.pendingClassParenDepth) {
+        scope = 'class';
+        state.pendingClassBody = false;
+        state.pendingClassParenDepth = -1;
+      } else if (state.pendingMethodBody && (enclosing === 'object' || enclosing === 'class')) {
         scope = 'helper';
+      } else if (isObjectLiteralStart(state.prevToken)) {
+        scope = 'object';
       }
       state.scopeStack.push(scope);
       state.pendingArrow = false;
@@ -457,6 +492,10 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
 
     if (tok.type === 'punct' && tok.value === '}') {
       if (state.scopeStack.length > 0) state.scopeStack.pop();
+      if (state.pendingClassBody && state.parenStack.length <= state.pendingClassParenDepth) {
+        state.pendingClassBody = false;
+        state.pendingClassParenDepth = -1;
+      }
       state.pendingArrow = false;
       state.pendingFuncBody = null;
       state.pendingMethodBody = false;
@@ -482,10 +521,22 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
       state.pendingArrow = false;
       state.pendingFuncBody = null;
       state.pendingMethodBody = false;
+      state.pendingClassBody = false;
+      state.pendingClassParenDepth = -1;
       state.afterDot = false;
       state.lastClosedWasTestCall = false;
       state.prevToken = tok;
       continue;
+    }
+
+    if (
+      state.pendingClassBody &&
+      tok.type === 'punct' &&
+      ((tok.value === ':' && state.prevToken?.type === 'ident' && state.prevToken.value === 'class') ||
+        (tok.value === ',' && state.parenStack.length === state.pendingClassParenDepth))
+    ) {
+      state.pendingClassBody = false;
+      state.pendingClassParenDepth = -1;
     }
 
     if (tok.type !== 'ident' || tok.value !== 'async') {
@@ -503,6 +554,9 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
     state.prevToken = tok;
   }
 
+  // Expire pendingMethodBody at end-of-line so a call expression on one line
+  // cannot turn a bare statement block on the next line into a helper scope.
+  state.pendingMethodBody = false;
   return flagged;
 }
 

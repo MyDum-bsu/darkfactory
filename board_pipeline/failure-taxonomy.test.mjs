@@ -174,3 +174,59 @@ test('filterRunnableTasks handles cycles, array quarantinedIds, and malformed ta
   assert.throws(() => filterRunnableTasks({ tasks: null, quarantinedIds: [] }), /tasks_invalid/);
   assert.throws(() => filterRunnableTasks({ tasks: [], quarantinedIds: 123 }), /quarantined_ids_invalid/);
 });
+
+test('L2 P1-1: corrupt task blocks dependents fail-closed and missing deps fail closed unless allowExternalDeps is true', () => {
+  const corruptTasks = [
+    { id: 'a', needs: 'corrupt-not-array' },
+    { id: 'b', needs: ['a'] },
+    { id: 'c', needs: ['b'] },
+    { id: 'ok', needs: [] },
+  ];
+
+  const strictOut = filterRunnableTasks({ tasks: corruptTasks, quarantinedIds: [] });
+  assert.deepEqual(strictOut.runnable.map(t => t.id), ['ok']);
+  assert.deepEqual(strictOut.blocked.map(t => t.id), ['a', 'b', 'c']);
+  assert.deepEqual(strictOut.blockedBy.a, ['invalid_task_dependency']);
+  assert.deepEqual(strictOut.blockedBy.b, ['invalid_task_dependency']);
+  assert.deepEqual(strictOut.blockedBy.c, ['invalid_task_dependency']);
+
+  // Even when allowExternalDeps is true, corrupt tasks in the batch still block dependents.
+  const externalAllowedCorrupt = filterRunnableTasks({
+    tasks: corruptTasks,
+    quarantinedIds: [],
+    allowExternalDeps: true,
+  });
+  assert.deepEqual(externalAllowedCorrupt.runnable.map(t => t.id), ['ok']);
+  assert.deepEqual(externalAllowedCorrupt.blocked.map(t => t.id), ['a', 'b', 'c']);
+  assert.deepEqual(externalAllowedCorrupt.blockedBy.b, ['invalid_task_dependency']);
+
+  // Unresolvable dependency fails closed by default (allowExternalDeps: false).
+  const missingTasks = [
+    { id: 'x', needs: ['external-dep'] },
+    { id: 'y', needs: ['x'] },
+    { id: 'z', needs: [] },
+  ];
+  const defaultMissing = filterRunnableTasks({ tasks: missingTasks, quarantinedIds: [] });
+  assert.deepEqual(defaultMissing.runnable.map(t => t.id), ['z']);
+  assert.deepEqual(defaultMissing.blocked.map(t => t.id), ['x', 'y']);
+  assert.deepEqual(defaultMissing.blockedBy.x, ['missing_dependency']);
+  assert.deepEqual(defaultMissing.blockedBy.y, ['missing_dependency']);
+
+  // Explicit allowExternalDeps: true permits unresolved external deps unless quarantined.
+  const allowedMissing = filterRunnableTasks({
+    tasks: missingTasks,
+    quarantinedIds: [],
+    allowExternalDeps: true,
+  });
+  assert.deepEqual(allowedMissing.runnable.map(t => t.id), ['x', 'y', 'z']);
+  assert.deepEqual(allowedMissing.blocked, []);
+
+  const quarantinedExternal = filterRunnableTasks({
+    tasks: missingTasks,
+    quarantinedIds: ['external-dep'],
+    allowExternalDeps: true,
+  });
+  assert.deepEqual(quarantinedExternal.runnable.map(t => t.id), ['z']);
+  assert.deepEqual(quarantinedExternal.blocked.map(t => t.id), ['x', 'y']);
+  assert.deepEqual(quarantinedExternal.blockedBy.x, ['external-dep']);
+});

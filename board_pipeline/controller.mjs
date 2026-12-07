@@ -1522,11 +1522,34 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       }
     }
   }
+  const ownerTwinCal = route.ownerTwinCalibration && typeof route.ownerTwinCalibration === 'object' &&
+    !Array.isArray(route.ownerTwinCalibration)
+    ? route.ownerTwinCalibration
+    : null;
+  const malformedOwnerTwinCal = route.ownerTwinCalibration !== undefined && ownerTwinCal === null;
+  const requireOwnerTwinCal = route.requireOwnerTwinCalibration !== undefined
+    ? Boolean(route.requireOwnerTwinCalibration)
+    : (malformedOwnerTwinCal
+      ? true
+      : (ownerTwinCal?.requireCalibration !== undefined ? Boolean(ownerTwinCal.requireCalibration) : undefined));
+  const ownerTwinReceipt = ownerTwinCal?.receipt !== undefined
+    ? ownerTwinCal.receipt
+    : ownerTwinCal?.calibrationReceipt;
+  const ownerTwinPubKey = ownerTwinCal?.publicKeyPem !== undefined
+    ? ownerTwinCal.publicKeyPem
+    : ownerTwinCal?.calibrationPublicKeyPem;
+  const ownerTwinCalibrationArgs = {
+    ...(requireOwnerTwinCal !== undefined ? { requireCalibration: requireOwnerTwinCal } : {}),
+    ...(ownerTwinReceipt !== undefined ? { calibrationReceipt: ownerTwinReceipt } : {}),
+    ...(ownerTwinPubKey !== undefined ? { calibrationPublicKeyPem: ownerTwinPubKey } : {}),
+    ...(ownerTwinCal?.now !== undefined ? { now: ownerTwinCal.now } : {}),
+  };
   const consultTwin = (kind, prompt, evidence) => judgeOwnerQuestion({ kind, prompt, evidence,
     mode: route.ownerTwinMode === 'live' ? 'live' : 'shadow',
     principal: questionGate?.principal ?? route.allowlist?.owner,
     dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
-    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree });
+    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
+    ...ownerTwinCalibrationArgs });
   const askOwner = async ({ kind, prompt, evidence, result, extraState, releasePlan }) => {
     const sha = await questionGate.capture({ attempt, turnSeq });
     const candidateSha = result?.receipt?.evidence?.sha;
@@ -1613,7 +1636,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       const citation = await scopeExpansionApproval({ prompt, principal: questionGate?.principal ?? route.allowlist?.owner,
         projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
         dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
-        evidence: `${request.reason} ${request.evidence}`, context: attempt.specText ?? '' }, scopeJudge);
+        evidence: `${request.reason} ${request.evidence}`, context: attempt.specText ?? '',
+        ...ownerTwinCalibrationArgs }, scopeJudge);
       if (citation) {
         await save({ phase: 'expanding_scope', turnSeq, scopeGrant: { sha, request, approval: { citation } } });
         return applyScopeGrant();
