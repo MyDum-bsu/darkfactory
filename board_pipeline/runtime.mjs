@@ -431,11 +431,19 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
       let timedOut = false;
       let oomKilled = false;
       await beforeEffect?.();
+      const ac = new AbortController();
+      let execTimedOut = false;
+      const timer = setTimeout(() => {
+        execTimedOut = true;
+        ac.abort();
+      }, timeoutMs);
       try {
-        const run = await dockerExec('docker', args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+        const run = await dockerExec('docker', args, {
+          timeout: timeoutMs, killSignal: 'SIGKILL', signal: ac.signal, maxBuffer: 4 * 1024 * 1024,
+        });
         output = `${run.stdout}${run.stderr}`;
       } catch (error) {
-        timedOut = error?.killed === true && (error?.signal === 'SIGTERM' || error?.signal === 'SIGKILL');
+        timedOut = execTimedOut || (error?.killed === true && (error?.signal === 'SIGTERM' || error?.signal === 'SIGKILL'));
         exit = typeof error.code === 'number' ? error.code : null;
         output = `${error.stdout ?? ''}${error.stderr ?? ''}`;
         if (!timedOut && exit === 137) {
@@ -449,6 +457,7 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
           }
         }
       } finally {
+        clearTimeout(timer);
         await cleanupContainer(name, dockerExec);
       }
       const file = `checks-${handoff.task_id}-${handoff.candidate_sha}-${randomUUID()}.log`;

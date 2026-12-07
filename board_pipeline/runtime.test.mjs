@@ -366,3 +366,29 @@ test('worktreeInspector does not execute repo-local fsmonitor/hooks config of th
   assert.equal(await realpath(marker).catch(() => null), null,
     'fsmonitor-хук репо-конфига исполнился при инспекции');
 });
+
+test('offline docker runner proves timedOut via AbortController deadline and passes killSignal SIGKILL', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+  let observedOpts = null;
+  const execDocker = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'rm') return { stdout: '', stderr: '' };
+    if (args[0] === 'run') {
+      observedOpts = opts;
+      return await new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('docker trapped signal and exited 1'), { code: 1, killed: false, signal: null, stdout: '', stderr: '' }));
+        }, { once: true });
+      });
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+  const result = await offlineDockerRunner(journal, { execDocker })(
+    { task_id: '5030', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['node', '-e', 'while(true){}'], cwd: '.', timeoutMs: 25 } });
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+  assert.equal(observedOpts?.killSignal, 'SIGKILL');
+});
