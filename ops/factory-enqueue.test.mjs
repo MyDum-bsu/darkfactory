@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -330,4 +330,126 @@ test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-ver
     ]),
     /policy_required/,
   );
+});
+
+test('enqueue fail-fast rejects bare node --test configs without explicit proof tests before calling vb', async t => {
+  const dir = await tempdir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const at = file => join(dir, file);
+  for (const name of ['wt', 'wt-pkg', 'wt-bad-pkg', 'wt-json-err', 'wt-link', 'handoff']) await mkdir(at(name));
+  for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
+  await writeFile(at('routes.json'), JSON.stringify({ routes: [{ gate: 'enforce' }] }));
+  await writeFile(at('wt-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test ops/*.test.mjs' } }));
+  await writeFile(at('wt-bad-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test >out.js' } }));
+  await writeFile(at('wt-json-err/package.json'), '{not-json');
+  await symlink(at('wt-pkg/package.json'), at('wt-link/package.json'));
+
+  const checkImage = `sha256:${'b'.repeat(64)}`;
+  const makePolicy = (profileOverrides = {}, routeOverrides = {}) => ({
+    brief: at('brief'),
+    reviewPrompt: at('prompt'),
+    reviewGate: at('gate'),
+    reviewSkillFiles: { logika: at('skill') },
+    handoffDir: at('handoff'),
+    profiles: {
+      prof: {
+        review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' },
+        checks: [{ image: checkImage, argv: ['node', '--test'], cwd: '.', timeoutMs: 1000 }],
+        ...profileOverrides,
+      },
+    },
+    route: { checkProfile: 'prof', worktree: at('wt'), base: 'a'.repeat(40), ...routeOverrides },
+  });
+
+  const writePol = async (name, policy) => {
+    const file = at(name);
+    await writeFile(file, JSON.stringify(policy));
+    return file;
+  };
+
+  // Bare node --test with no proofTests and no package.json fails fast before vb.
+  const bareFile = await writePol('bare.json', makePolicy());
+  let vbCalls = 0;
+  await assert.rejects(
+    runEnqueue([
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'darkfactory', '--profile', 'prof', '--finish', 'verified',
+      '--spec-digest', HEX, '--policy', bareFile, '--worktree', at('wt'),
+    ], { exec: async () => { vbCalls += 1; return '{}'; } }),
+    /proof_test_list_required/,
+  );
+  assert.equal(vbCalls, 0);
+
+  // CLI subprocess exits with code 2 and typed error on stderr.
+  await assert.rejects(
+    execFileAsync(process.execPath, [
+      ENQUEUE_CLI,
+      '--board-url', 'https://board.example', '--channel', 'ops', '--title', 'T',
+      '--repo-id', 'darkfactory', '--profile', 'prof', '--finish', 'verified',
+      '--spec-digest', HEX, '--policy', bareFile, '--worktree', at('wt'), '--dry-run',
+    ]),
+    err => err.code === 2 && err.stdout === '' && err.stderr.includes('proof_test_list_required'),
+  );
+
+  // Bare profile without checks (no bypass) also rejects fail-closed.
+  const noChecksFile = await writePol('no-checks.json', makePolicy({ checks: undefined }));
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: noChecksFile, worktree: at('wt') }),
+    /proof_test_list_required/,
+  );
+
+  // Option-arity trap in recipe argv rejects fail-closed.
+  const arityFile = await writePol('arity.json', makePolicy({
+    checks: [{ image: checkImage, argv: ['node', '--test', '--test-name-pattern', 'foo.js'], cwd: '.', timeoutMs: 1000 }],
+  }));
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: arityFile, worktree: at('wt') }),
+    /proof_test_list_required/,
+  );
+
+  // Shell redirection in package.json scripts.test or malformed package.json rejects fail-closed.
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-bad-pkg') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-json-err') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-link') }),
+    /proof_test_list_required/,
+  );
+
+  // Invalid proofTests in policy rejects with proof_tests_invalid.
+  const badProofFile = await writePol('bad-proof.json', makePolicy({ proofTests: ['../evil.test.mjs'] }));
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: badProofFile, worktree: at('wt') }),
+    /proof_tests_invalid/,
+  );
+
+  // Valid proofTests, explicit recipe argv, or valid worktree package.json scripts.test all succeed.
+  const withProofFile = await writePol('with-proof.json', makePolicy({ proofTests: ['board_pipeline/config-compiler.test.mjs'] }));
+  const proofPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: withProofFile, worktree: at('wt') });
+  assert.equal(proofPlan.meta.l1Profile, 'node');
+
+  const explicitArgvFile = await writePol('explicit-argv.json', makePolicy({
+    checks: [{ image: checkImage, argv: ['node', '--test', 'board_pipeline/config-compiler.test.mjs'], cwd: '.', timeoutMs: 1000 }],
+  }));
+  const argvPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: explicitArgvFile, worktree: at('wt') });
+  assert.equal(argvPlan.meta.l1Profile, 'node');
+
+  const pkgPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-pkg') });
+  assert.equal(pkgPlan.meta.l1Profile, 'node');
+
+  // Also reads package.json from policy.route.worktree when --worktree is omitted.
+  const routePkgFile = await writePol('route-pkg.json', makePolicy({}, { worktree: at('wt-pkg') }));
+  const routePkgPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: routePkgFile });
+  assert.equal(routePkgPlan.meta.l1Profile, 'node');
+
+  // Non-node effective l1Profile is unaffected.
+  const pyPlan = await buildEnqueuePlan({
+    ...baseValues(), 'repo-id': 'optimization', 'policy-digest': undefined, policy: bareFile, worktree: at('wt'),
+  });
+  assert.equal(pyPlan.meta.l1Profile, 'python-node');
 });
