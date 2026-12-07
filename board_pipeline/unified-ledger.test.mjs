@@ -757,4 +757,37 @@ test('unified ledger rows integrate end-to-end with verbatim quote verification 
   assert.equal(resolveLatestDecision([], 'D-1').status, 'not_found');
   assert.equal(resolveLatestDecision([null, { id: null }, row(u1, 'D-1', 'A', { status: 'unknown' })], 'D-1').status, 'corrupt');
   assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A'), row(u1, 'D-1', 'B')], u1).status, 'ambiguous');
+
+  // Regression coverage for explicit null sha256, duplicate UUID via D-N, and timestamp-tied explicit supersedes.
+  const nullSha = row(u1, 'D-1', 'Use YAML.', { rationale: JSON.stringify({ portfolio_id: 'D-1', sha256: null }) });
+  assert.equal(extractDecisionRecord(nullSha).stored_sha256, null);
+  assert.equal(extractDecisionRecord(nullSha).digest_ok, false);
+  assert.deepEqual(verifyVerbatimQuote({ rows: [nullSha], decisionId: 'D-1', quote: 'Use YAML.' }), { ok: false, reason: 'digest_mismatch' });
+  const omittedSha = row(u1, 'D-1', 'Use YAML.', { rationale: JSON.stringify({ portfolio_id: 'D-1' }) });
+  assert.equal(verifyVerbatimQuote({ rows: [omittedSha], decisionId: 'D-1', quote: 'Use YAML.' }).ok, true);
+
+  const dupActiveRevoked = [row(u1, 'D-1', 'Use YAML.', { status: 'active' }), row(u1, 'D-1', 'Use YAML.', { status: 'revoked' })];
+  assert.deepEqual(verifyVerbatimQuote({ rows: dupActiveRevoked, decisionId: u1, quote: 'Use YAML.' }), { ok: false, reason: 'decision_ambiguous' });
+  assert.deepEqual(verifyVerbatimQuote({ rows: dupActiveRevoked, decisionId: 'D-1', quote: 'Use YAML.' }), { ok: false, reason: 'decision_ambiguous' });
+  const dupTargetChain = [row(u1, 'D-1', 'Old'), row(u2, 'D-2', 'New', { supersedes: 'D-1', status: 'active' }), row(u2, 'D-2', 'New', { supersedes: 'D-1', status: 'revoked' })];
+  assert.deepEqual(verifyVerbatimQuote({ rows: dupTargetChain, decisionId: 'D-1', quote: 'Old' }), { ok: false, reason: 'decision_ambiguous' });
+
+  const tiedOrdered = [
+    row(u1, 'D-1', 'Use CSV.', { status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    row(u2, 'D-1', 'Use YAML.', { status: 'active', supersedes: u1, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  const verifiedTied = verifyVerbatimQuote({ rows: tiedOrdered, decisionId: 'D-1', quote: 'Use YAML.' });
+  assert.equal(verifiedTied.ok, true);
+  assert.equal(verifiedTied.decisionId, u2);
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedOrdered, decisionId: u1, quote: 'Use CSV.' }), { ok: false, reason: 'decision_superseded', supersededBy: u2 });
+  const tiedByPtr = [
+    row(u1, 'D-1', 'Use CSV.', { status: 'active', superseded_by: u2, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    row(u2, 'D-1', 'Use YAML.', { status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.equal(verifyVerbatimQuote({ rows: tiedByPtr, decisionId: 'D-1', quote: 'Use YAML.' }).decisionId, u2);
+  const tiedCycle = [
+    row(u1, 'D-1', 'A', { status: 'active', supersedes: u2, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    row(u2, 'D-1', 'B', { status: 'active', supersedes: u1, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedCycle, decisionId: 'D-1', quote: 'A' }), { ok: false, reason: 'supersede_cycle' });
 });

@@ -113,12 +113,12 @@ test('extractDecisionRecord parses provenance metadata and flags stored sha256 m
   assert.equal(extractDecisionRecord(noSha).stored_sha256, null);
   assert.equal(extractDecisionRecord(noSha).digest_ok, true);
 
-  // Mismatched or malformed stored provenance sha256 sets digest_ok=false.
-  for (const badSha of ['0'.repeat(64), 'not-a-digest', '', 12345, sha256Hex('Use private cloud first.').toUpperCase()]) {
+  // Mismatched or malformed stored provenance sha256 (including explicit JSON null) sets digest_ok=false.
+  for (const badSha of [null, '0'.repeat(64), 'not-a-digest', '', 12345, sha256Hex('Use private cloud first.').toUpperCase()]) {
     const tampered = makeRow({ storedSha256: badSha });
     const tamperedRec = extractDecisionRecord(tampered);
     assert.equal(tamperedRec.digest_ok, false, `bad sha must fail digest_ok: ${String(badSha)}`);
-    assert.equal(tamperedRec.stored_sha256, String(badSha));
+    assert.equal(tamperedRec.stored_sha256, badSha === null ? null : String(badSha));
   }
 
   // Non-string decision text sets digest_ok=false and sha256=null.
@@ -359,6 +359,91 @@ test('verifyVerbatimQuote accepts exact and substring matches and fails closed o
       rows, decisionId: 'D-1', quote: badQuote, projectId: 'darkfactory',
     }), { ok: false, reason: 'quote_not_verbatim' }, badQuote);
   }
+});
+
+test('L2 regressions: explicit null sha256, duplicate UUID across statuses, and timestamp-tied explicit supersedes', async () => {
+  const { extractDecisionRecord, resolveLatestDecision, verifyVerbatimQuote } = await loadDecisionQuote();
+  const idA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const idB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  // 1. Present null sha256 in provenance JSON must fail closed with digest_mismatch (omitted sha256 stays valid).
+  const nullShaRow = makeRow({
+    id: idA,
+    portfolioId: 'D-1',
+    decision: 'Use YAML.',
+    rationale: JSON.stringify({ portfolio_id: 'D-1', sha256: null }),
+  });
+  const nullRec = extractDecisionRecord(nullShaRow);
+  assert.equal(nullRec.stored_sha256, null);
+  assert.equal(nullRec.digest_ok, false);
+  assert.equal(resolveLatestDecision([nullShaRow], 'D-1').status, 'corrupt');
+  assert.deepEqual(verifyVerbatimQuote({ rows: [nullShaRow], decisionId: 'D-1', quote: 'Use YAML.' }), {
+    ok: false, reason: 'digest_mismatch',
+  });
+  const omittedShaRow = makeRow({
+    id: idA,
+    portfolioId: 'D-1',
+    decision: 'Use YAML.',
+    rationale: JSON.stringify({ portfolio_id: 'D-1' }),
+  });
+  assert.equal(verifyVerbatimQuote({ rows: [omittedShaRow], decisionId: 'D-1', quote: 'Use YAML.' }).ok, true);
+
+  // 2. Duplicate UUID across active and revoked rows must reject as decision_ambiguous by BOTH UUID and D-1.
+  const dupStatusRows = [
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'active' }),
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'revoked' }),
+  ];
+  assert.equal(resolveLatestDecision(dupStatusRows, idA).status, 'ambiguous');
+  assert.equal(resolveLatestDecision(dupStatusRows, 'D-1').status, 'ambiguous');
+  assert.deepEqual(verifyVerbatimQuote({ rows: dupStatusRows, decisionId: idA, quote: 'Use YAML.' }), {
+    ok: false, reason: 'decision_ambiguous',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: dupStatusRows, decisionId: 'D-1', quote: 'Use YAML.' }), {
+    ok: false, reason: 'decision_ambiguous',
+  });
+  // Also reject when the conflicting duplicate-UUID row omits portfolio_id.
+  const dupCrossRows = [
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Use YAML.', status: 'active' }),
+    makeRow({ id: idA, provenance: null, decision: 'Use YAML.', status: 'revoked' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: dupCrossRows, decisionId: 'D-1', quote: 'Use YAML.' }), {
+    ok: false, reason: 'decision_ambiguous',
+  });
+
+  // 3. Timestamp-tied active D-1 rows ordered by explicit supersedes UUID resolve to B and reject A as superseded.
+  const tiedExplicitRows = [
+    makeRow({
+      id: idA, portfolioId: 'D-1', decision: 'Use CSV.', status: 'active',
+      date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z',
+    }),
+    makeRow({
+      id: idB, portfolioId: 'D-1', decision: 'Use YAML.', status: 'active',
+      supersedes: idA, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z',
+    }),
+  ];
+  const resolvedB = resolveLatestDecision(tiedExplicitRows, 'D-1');
+  assert.equal(resolvedB.status, 'active');
+  assert.equal(resolvedB.latest.id, idB);
+  const verifiedB = verifyVerbatimQuote({ rows: tiedExplicitRows, decisionId: 'D-1', quote: 'Use YAML.' });
+  assert.equal(verifiedB.ok, true);
+  assert.equal(verifiedB.decisionId, idB);
+  assert.equal(verifiedB.matchType, 'exact');
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedExplicitRows, decisionId: 'D-1', quote: 'Use CSV.' }), {
+    ok: false, reason: 'quote_not_verbatim',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedExplicitRows, decisionId: idA, quote: 'Use CSV.' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: idB,
+  });
+  assert.equal(verifyVerbatimQuote({ rows: tiedExplicitRows, decisionId: idB, quote: 'Use YAML.' }).ok, true);
+
+  // Mutual supersedes cycle between timestamp-tied active D-1 rows rejects as supersede_cycle.
+  const tiedCycleRows = [
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'A', status: 'active', supersedes: idB, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'B', status: 'active', supersedes: idA, date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.deepEqual(verifyVerbatimQuote({ rows: tiedCycleRows, decisionId: 'D-1', quote: 'A' }), {
+    ok: false, reason: 'supersede_cycle',
+  });
 });
 
 test('verifyVerbatimQuote reads directly from SQLite dbPath across active, superseded, and revoked rows', async t => {
