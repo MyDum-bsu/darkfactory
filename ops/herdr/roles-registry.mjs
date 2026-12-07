@@ -1,9 +1,23 @@
 import { open, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { validateRoles, rolesForSpace } from './app/mods/spaces/roles.js';
+import {
+  validateRoles as validateBaseRoles,
+  rolesForSpace as baseRolesForSpace,
+} from './app/mods/spaces/roles.js';
 
-export { validateRoles, rolesForSpace };
+export const LIVENESS_BOUNDS = Object.freeze({
+  minStaleIdleMs: 60_000,
+  maxStaleIdleMs: 86_400_000,
+  minMaxRestartsPerWindow: 1,
+  maxMaxRestartsPerWindow: 10,
+});
+
+export const DEFAULT_ROLE_LIVENESS = Object.freeze({
+  staleIdleMs: 7_200_000,
+  autoRevive: false,
+  maxRestartsPerWindow: 3,
+});
 
 const REGISTRY_BYTES = 64 * 1024;
 const PROMPT_BYTES = 16 * 1024;
@@ -11,8 +25,9 @@ const PROMPT_CHARS = 4000;
 const ROOT_KEYS = new Set(['schemaVersion', 'roles']);
 const ROLE_KEYS = new Set([
   'id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'prompt', 'promptFile',
-  'allowContinue', 'hibernateAfterMin',
+  'allowContinue', 'hibernateAfterMin', 'liveness',
 ]);
+const LIVENESS_KEYS = new Set(['staleIdleMs', 'autoRevive', 'maxRestartsPerWindow']);
 
 function typed(code, message, cause) {
   return Object.assign(new Error(`${code}:${message}`, cause ? { cause } : undefined), { code });
@@ -20,6 +35,82 @@ function typed(code, message, cause) {
 
 function invalid(field) {
   return typed('invalid_roles', field);
+}
+
+export function normalizeLiveness(value, field = 'liveness') {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalid(field);
+  }
+  for (const key of Object.keys(value)) {
+    if (!LIVENESS_KEYS.has(key)) throw invalid(`${field}.${key}`);
+  }
+
+  let staleIdleMs = DEFAULT_ROLE_LIVENESS.staleIdleMs;
+  if (Object.hasOwn(value, 'staleIdleMs') && value.staleIdleMs !== undefined) {
+    if (!Number.isSafeInteger(value.staleIdleMs) ||
+        value.staleIdleMs < LIVENESS_BOUNDS.minStaleIdleMs ||
+        value.staleIdleMs > LIVENESS_BOUNDS.maxStaleIdleMs) {
+      throw invalid(`${field}.staleIdleMs`);
+    }
+    staleIdleMs = value.staleIdleMs;
+  }
+
+  let autoRevive = DEFAULT_ROLE_LIVENESS.autoRevive;
+  if (Object.hasOwn(value, 'autoRevive') && value.autoRevive !== undefined) {
+    if (typeof value.autoRevive !== 'boolean') {
+      throw invalid(`${field}.autoRevive`);
+    }
+    autoRevive = value.autoRevive;
+  }
+
+  let maxRestartsPerWindow = DEFAULT_ROLE_LIVENESS.maxRestartsPerWindow;
+  if (Object.hasOwn(value, 'maxRestartsPerWindow') && value.maxRestartsPerWindow !== undefined) {
+    if (!Number.isSafeInteger(value.maxRestartsPerWindow) ||
+        value.maxRestartsPerWindow < LIVENESS_BOUNDS.minMaxRestartsPerWindow ||
+        value.maxRestartsPerWindow > LIVENESS_BOUNDS.maxMaxRestartsPerWindow) {
+      throw invalid(`${field}.maxRestartsPerWindow`);
+    }
+    maxRestartsPerWindow = value.maxRestartsPerWindow;
+  }
+
+  return { staleIdleMs, autoRevive, maxRestartsPerWindow };
+}
+
+function stripLivenessForBase(registry) {
+  return {
+    ...registry,
+    roles: registry.roles.map(role => {
+      if (!role || typeof role !== 'object' || Array.isArray(role) || !Object.hasOwn(role, 'liveness')) {
+        return role;
+      }
+      const { liveness: _liveness, ...rest } = role;
+      return rest;
+    }),
+  };
+}
+
+export function validateRoles(registry) {
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry) || !Array.isArray(registry.roles)) {
+    return validateBaseRoles(registry);
+  }
+  for (const [index, role] of registry.roles.entries()) {
+    if (role && typeof role === 'object' && !Array.isArray(role) &&
+        Object.hasOwn(role, 'liveness') && role.liveness !== undefined) {
+      normalizeLiveness(role.liveness, `roles.${index}.liveness`);
+    }
+  }
+  validateBaseRoles(stripLivenessForBase(registry));
+  return registry;
+}
+
+export function rolesForSpace(registry, space) {
+  try {
+    validateRoles(registry);
+  } catch {
+    return [];
+  }
+  const matchedIds = new Set(baseRolesForSpace(stripLivenessForBase(registry), space).map(role => role.id));
+  return registry.roles.filter(role => matchedIds.has(role.id));
 }
 
 async function readRegular(path, maxBytes, { missingNull = false, expectedReal = null } = {}) {
@@ -89,6 +180,9 @@ function validateRaw(registry) {
     if (hasPrompt === hasPromptFile) throw invalid(`roles.${index}.prompt.source`);
     if (hasPrompt && typeof role.prompt !== 'string') throw invalid(`roles.${index}.prompt`);
     if (hasPromptFile && typeof role.promptFile !== 'string') throw invalid(`roles.${index}.promptFile`);
+    if (Object.hasOwn(role, 'liveness') && role.liveness !== undefined) {
+      normalizeLiveness(role.liveness, `roles.${index}.liveness`);
+    }
   }
 }
 
@@ -136,6 +230,9 @@ export async function loadRoles(path, vars = {}) {
       role.hibernateAfterMin = rawRole.hibernateAfterMin;
     } else {
       role.hibernateAfterMin = role.machine === 'cloud-worker' ? 45 : null;
+    }
+    if (Object.hasOwn(rawRole, 'liveness') && rawRole.liveness !== undefined) {
+      role.liveness = normalizeLiveness(rawRole.liveness, `${field}.liveness`);
     }
 
     if (rawRole.promptFile !== undefined) {
