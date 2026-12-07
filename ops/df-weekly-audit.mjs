@@ -14,8 +14,9 @@ import { distillTaste } from '../board_pipeline/taste-distiller.mjs';
 import { verifiedLedgerRestore } from './df-sec-watch.mjs';
 import { roundStatus } from './local/round-freshness.mjs';
 import { runExam } from './df-dream.mjs';
+import { WATCHDOG_SCHEMA, collectErrorSignaturesSync, rankFrictionToGuardCandidates, redactSecrets } from './df-error-watchdog.mjs';
 
-const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--canon-report parity.json] [--now ISO] [--cto-brief] [--expected-repo ID] [--expected-host ID --security-report watch.json] (journal/report paths and repo IDs repeatable)
+const usage = `df-weekly-audit --telemetry telemetry.jsonl [--finops snapshots.jsonl] [--dream morning.json] [--inventory drafts.json] [--release-radar snapshot.json] [--canon-report parity.json] [--error-watchdog watchdog.json] [--now ISO] [--cto-brief] [--expected-repo ID] [--expected-host ID --security-report watch.json] (journal/report paths and repo IDs repeatable)
 df-weekly-audit --cto-brief WEEKLY.json projects a saved audit report as a typed CTO brief.
 Schedule on Sundays (e.g. 0 6 * * 0 UTC). Stdout contains private draft proposals; nothing is enqueued or applied.`;
 const DAY = 86_400_000;
@@ -289,11 +290,64 @@ function checkedCanonReports(reports) {
   });
 }
 
+function checkedErrorWatchdog(report) {
+  const invalid = () => { throw new Error('error_watchdog_invalid'); };
+  if (report === null || typeof report !== 'object' || Array.isArray(report)) invalid();
+  if (Object.hasOwn(report, 'schema') && report.schema !== WATCHDOG_SCHEMA) invalid();
+  if (!count(report.totalLines) || !count(report.matchedLines) || report.matchedLines > report.totalLines) invalid();
+  if (!Array.isArray(report.signatures)) invalid();
+  const validIsoOrNull = value => value === null || (typeof value === 'string' && Number.isFinite(Date.parse(value)));
+  const signatures = report.signatures.map(entry => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) invalid();
+    if (!text(entry.signature) || !text(entry.template) || !count(entry.count) || entry.count < 1) invalid();
+    if (!validIsoOrNull(entry.firstSeen ?? null) || !validIsoOrNull(entry.lastSeen ?? null)) invalid();
+    if (!Array.isArray(entry.slots) || !entry.slots.every(text)) invalid();
+    if (entry.sampleReason !== undefined && typeof entry.sampleReason !== 'string') invalid();
+    return {
+      signature: entry.signature.trim(),
+      template: redactSecrets(entry.template),
+      count: entry.count,
+      firstSeen: entry.firstSeen == null ? null : new Date(entry.firstSeen).toISOString(),
+      lastSeen: entry.lastSeen == null ? null : new Date(entry.lastSeen).toISOString(),
+      slots: [...new Set(entry.slots.map(s => s.trim()))].sort(compare),
+      sampleReason: entry.sampleReason === undefined ? '' : redactSecrets(entry.sampleReason),
+    };
+  });
+  let candidates;
+  if (Object.hasOwn(report, 'candidates')) {
+    if (!Array.isArray(report.candidates)) invalid();
+    candidates = report.candidates.map(item => {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) invalid();
+      if (!text(item.signature) || !count(item.count) || item.count < 1) invalid();
+      if (!Array.isArray(item.slots) || !item.slots.every(text)) invalid();
+      if (!text(item.suggestedAction) || !text(item.summary)) invalid();
+      return {
+        signature: item.signature.trim(),
+        count: item.count,
+        slots: [...new Set(item.slots.map(s => s.trim()))].sort(compare),
+        suggestedAction: item.suggestedAction.trim(),
+        summary: redactSecrets(item.summary),
+      };
+    });
+  } else {
+    candidates = rankFrictionToGuardCandidates(signatures);
+  }
+  return {
+    schema: WATCHDOG_SCHEMA,
+    totalLines: report.totalLines,
+    matchedLines: report.matchedLines,
+    uniqueSignatures: signatures.length,
+    signatures,
+    candidates,
+  };
+}
+
 export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], finops = [], expectedRepos = [], skills,
   workarounds = [], ownerEvidence = [], releaseRadar, expectedHosts = [], securityReports = [],
-  dream = [], canonReports } = {}) {
+  dream = [], canonReports, errorWatchdog, errorSources } = {}) {
   const end = Date.parse(now), since = end - 7 * DAY;
   if (!Number.isFinite(end)) throw new Error('Invalid audit clock');
+  if (errorWatchdog !== undefined && errorSources !== undefined) throw new Error('error_watchdog_input_conflict');
   const inWindow = at => { const ms = Date.parse(at); return ms > since && ms <= end; };
   const attempts = weeklyAttempts(telemetry, inWindow);
   const coverage = repoCoverage(attempts, expectedRepos);
@@ -303,6 +357,18 @@ export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], fi
   const dreams = checkedDreams(dream);
   ownerEvidence = ownerEvidence.concat(dreams.learned);
   const canon = canonReports === undefined ? undefined : checkedCanonReports(canonReports);
+  let watchdog;
+  if (errorWatchdog !== undefined) {
+    watchdog = checkedErrorWatchdog(errorWatchdog);
+  } else if (errorSources !== undefined) {
+    if (!Array.isArray(errorSources)) throw new Error('error_sources_invalid');
+    const collected = collectErrorSignaturesSync({ sources: errorSources, sinceMs: Math.max(0, since), nowMs: end });
+    watchdog = checkedErrorWatchdog({
+      schema: WATCHDOG_SCHEMA,
+      ...collected,
+      candidates: rankFrictionToGuardCandidates(collected.signatures),
+    });
+  }
   const proposals = metrics.topReworkCauses.map(evidence => guard(`Catch ${evidence.cause} before handoff`, evidence,
     'Replay a failing round in an offline regression test: reject the bad candidate and pass its corrected counterpart.'));
   if (coverage.missingRepos.length) proposals.push({ priority: 1, kind: 'coverage_gap', status: 'draft',
@@ -338,7 +404,8 @@ export function weeklyAudit({ now = new Date().toISOString(), telemetry = [], fi
     ...metrics, coverage, security, finops: spend, proposals, topBoardCauses: rankedCauses(boardCauses),
     dreamRollbacks: dreams.dreamRollbacks,
     ...(releaseRadar === undefined ? {} : { releaseRadar: checkedRadar(releaseRadar) }),
-    ...(canon === undefined ? {} : { canonReports: canon }) };
+    ...(canon === undefined ? {} : { canonReports: canon }),
+    ...(watchdog === undefined ? {} : { errorWatchdog: watchdog }) };
 }
 
 // Render report strings as bounded, quoted evidence, never as quiz instructions.
@@ -363,6 +430,9 @@ export function buildCtoEvolutionBrief(report) {
     p => quote(p.text));
   section('Canon delivery drift', (report.proposals ?? []).filter(p => p.kind === 'canon_drift' && p.evidence),
     p => `drifted: ${(p.evidence.driftHosts ?? []).map(quote).join(', ') || 'none'}; silent: ${(p.evidence.missingHosts ?? []).map(quote).join(', ') || 'none'}`);
+  section('Recurring error signatures (watchdog)',
+    (report.errorWatchdog?.candidates ?? []).filter(c => text(c?.signature) && count(c.count) && c.count > 0),
+    c => `${c.count} x ${quote(text(c.summary) ? c.summary : c.signature)} (${quote(text(c.suggestedAction) ? c.suggestedAction : 'triage')})`);
   const gap = report.proposals?.find(p => p.kind === 'coverage_gap' && p.status === 'draft');
   if (Array.isArray(gap?.missingRepos)) {
     const missing = gap.missingRepos.filter(repoId), shown = missing.slice(0, 8);
@@ -409,7 +479,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const paths = { type: 'string', multiple: true };
     const { values: v, positionals } = parseArgs({ allowPositionals: true, options: { telemetry: paths, finops: paths, dream: paths,
       'expected-repo': paths, 'expected-host': paths, 'security-report': paths, 'canon-report': paths, inventory: { type: 'string' },
-      'release-radar': { type: 'string' }, now: { type: 'string' }, 'cto-brief': { type: 'boolean' },
+      'release-radar': { type: 'string' }, 'error-watchdog': { type: 'string' }, now: { type: 'string' }, 'cto-brief': { type: 'boolean' },
       help: { type: 'boolean' } } });
     if (v.help) console.log(usage);
     else {
@@ -428,10 +498,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         const inventory = v.inventory ? JSON.parse(readFileSync(v.inventory, 'utf8')) : {};
         const dream = (v.dream ?? []).map(path => JSON.parse(readFileSync(path, 'utf8')));
         const releaseRadar = v['release-radar'] === undefined ? undefined : JSON.parse(readFileSync(v['release-radar'], 'utf8'));
+        const errorWatchdog = v['error-watchdog'] === undefined ? undefined : JSON.parse(readFileSync(v['error-watchdog'], 'utf8'));
         await emit(weeklyAudit({ now: v.now, telemetry: readJournal(v.telemetry), finops: readJournal(v.finops), dream,
           expectedHosts: v['expected-host'], securityReports: (v['security-report'] ?? []).map(path => JSON.parse(readFileSync(path, 'utf8'))),
           canonReports: v['canon-report']?.map(path => JSON.parse(readFileSync(path, 'utf8'))),
-          expectedRepos: v['expected-repo'], skills: inventory.skills, workarounds: inventory.workarounds, releaseRadar }));
+          expectedRepos: v['expected-repo'], skills: inventory.skills, workarounds: inventory.workarounds, releaseRadar, errorWatchdog }));
       }
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
