@@ -617,6 +617,48 @@ test('L2 P0 regression: newer amendment cycle never gets pruned away to verify a
   assert.deepEqual(verifyVerbatimQuote({ rows: dupPeerRows, decisionId: idC, quote: 'Use CSV.' }), {
     ok: false, reason: 'decision_ambiguous',
   });
+
+  // Out-of-scope supersession isolates same-project supersedes from other projects.
+  const outOfScopeRows = [
+    makeRow({ id: idA, portfolioId: 'D-1', scope: 'project:alpha', decision: 'Alpha v1', date: '2026-11-19' }),
+    makeRow({ id: idB, portfolioId: 'D-2', scope: 'project:beta', decision: 'Beta', supersedes: 'D-1', date: '2026-11-20' }),
+  ];
+  assert.equal(resolveLatestDecision(outOfScopeRows, 'D-1').status, 'active');
+  const outOfScopeSame = [
+    ...outOfScopeRows,
+    makeRow({ id: idC, portfolioId: 'D-3', scope: 'project:alpha', decision: 'Alpha v2', supersedes: 'D-1', date: '2026-11-19' }),
+  ];
+  assert.equal(resolveLatestDecision(outOfScopeSame, 'D-1').supersededBy, idC);
+
+  // Portfolio-level supersedes matching own portfolio_id never self-loops, and tied portfolio-level supersedes stays ambiguous.
+  const selfPortfolioRef = makeRow({ id: idA, portfolioId: 'D-1', decision: 'Self ref', supersedes: 'D-1', date: '2026-11-20' });
+  assert.equal(resolveLatestDecision([selfPortfolioRef], 'D-1').status, 'active');
+  const tiedPortfolioRef = [
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'A', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'B', supersedes: 'D-1', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.equal(resolveLatestDecision(tiedPortfolioRef, 'D-1').status, 'ambiguous');
+
+  // Multiple viaMeta candidates pick the unique active successor; same-timestamp revoked row stays revoked despite active peer.
+  const multiViaMeta = [
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'base', date: '2026-11-10' }),
+    makeRow({ id: idB, portfolioId: 'D-2', decision: 'old sup', status: 'superseded', supersedes: 'D-1', date: '2026-11-15' }),
+    makeRow({ id: idC, portfolioId: 'D-3', decision: 'active sup', status: 'active', supersedes: 'D-1', date: '2026-11-20' }),
+  ];
+  assert.equal(resolveLatestDecision(multiViaMeta, 'D-1').supersededBy, idC);
+
+  const tiedRevokedAndActive = [
+    makeRow({ id: idA, portfolioId: 'D-1', decision: 'Revoked', status: 'revoked', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+    makeRow({ id: idB, portfolioId: 'D-1', decision: 'Active', status: 'active', date: '2026-11-20', approved_at: '2026-11-20T10:00:00.000Z' }),
+  ];
+  assert.equal(resolveLatestDecision(tiedRevokedAndActive, idA).status, 'revoked');
+
+  // Missing both date and approved_at compares as tie (ambiguous).
+  const undatedRows = [
+    makeRow({ id: idA, decision: 'A', approved_at: null, rationale: JSON.stringify({ portfolio_id: 'D-1', sha256: sha256Hex('A') }) }),
+    makeRow({ id: idB, decision: 'B', approved_at: null, rationale: JSON.stringify({ portfolio_id: 'D-1', sha256: sha256Hex('B') }) }),
+  ];
+  assert.equal(resolveLatestDecision(undatedRows, 'D-1').status, 'ambiguous');
 });
 
 test('verifyVerbatimQuote reads directly from SQLite dbPath across active, superseded, and revoked rows', async t => {

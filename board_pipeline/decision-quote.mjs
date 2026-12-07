@@ -139,25 +139,19 @@ function indexRecords(rows) {
   return { records, byId, duplicateIds };
 }
 
+function scopeMatcherFor(record, projectId) {
+  const inScope = isScopeAllowed(record.scope, projectId);
+  return other => (inScope ? isScopeAllowed(other.scope, projectId) : other.scope === record.scope);
+}
+
 function matchesSupersedesTarget(candidate, target) {
-  if (candidate === target || candidate.supersedes === null) return false;
+  if (candidate.supersedes === null) return false;
   if (candidate.supersedes === idKey(target.id)) return true;
   if (target.portfolio_id === null || candidate.supersedes !== target.portfolio_id) return false;
   return candidate.portfolio_id !== target.portfolio_id || compareRecency(candidate, target) > 0;
 }
 
-function explicitlySupersedes(other, target) {
-  if (other === target) return false;
-  const targetKey = idKey(target.id);
-  return other.supersedes === targetKey ||
-    (target.superseded_by !== null && idKey(target.superseded_by) === idKey(other.id));
-}
-
-function pruneExplicitlySuperseded(group) {
-  return group.filter(target => !group.some(other => explicitlySupersedes(other, target)));
-}
-
-function findSupersedingStep(cur, records, byId, duplicateIds, scopeMatches) {
+function findExplicitSupersedingStep(cur, records, byId, duplicateIds, scopeMatches) {
   if (cur.superseded_by !== null) {
     const refKey = idKey(cur.superseded_by);
     if (duplicateIds.has(refKey)) return { kind: 'ambiguous' };
@@ -165,52 +159,94 @@ function findSupersedingStep(cur, records, byId, duplicateIds, scopeMatches) {
     return next ? { kind: 'next', record: next } : { kind: 'dangling', ref: cur.superseded_by };
   }
   const viaMeta = records.filter(r => scopeMatches(r) && matchesSupersedesTarget(r, cur));
+  if (viaMeta.length === 0) return { kind: 'none' };
   if (viaMeta.length === 1) return { kind: 'next', record: viaMeta[0] };
-  if (viaMeta.length > 1) {
-    const activeMeta = viaMeta.filter(r => r.status === 'active');
-    return activeMeta.length === 1 ? { kind: 'next', record: activeMeta[0] } : { kind: 'ambiguous' };
+  const activeMeta = viaMeta.filter(r => r.status === 'active');
+  return activeMeta.length === 1 ? { kind: 'next', record: activeMeta[0] } : { kind: 'ambiguous' };
+}
+
+function traceExplicitChain(start, records, byId, duplicateIds, projectId) {
+  const scopeMatches = scopeMatcherFor(start, projectId);
+  const visited = new Set([idKey(start.id)]);
+  const hops = [];
+  let cur = start;
+  for (;;) {
+    const step = findExplicitSupersedingStep(cur, records, byId, duplicateIds, scopeMatches);
+    if (step.kind !== 'next') return { kind: step.kind === 'none' ? 'terminal' : step.kind, head: cur, hops };
+    const next = step.record;
+    const nextKey = idKey(next.id);
+    if (duplicateIds.has(nextKey)) return { kind: 'ambiguous', head: cur, hops };
+    if (visited.has(nextKey)) return { kind: 'cycle', head: cur, hops };
+    visited.add(nextKey);
+    hops.push(next);
+    cur = next;
   }
-  if (cur.portfolio_id !== null) {
-    const peers = records.filter(r => r !== cur && r.status === 'active' &&
-      r.portfolio_id === cur.portfolio_id && scopeMatches(r));
-    if (peers.length > 0) {
-      const rawGroup = cur.status === 'active' ? [cur, ...peers] : peers;
-      const group = pruneExplicitlySuperseded(rawGroup);
-      const picked = pickNewestRecord(group);
-      if (!picked.ok) return { kind: 'ambiguous' };
-      if (picked.record !== cur && (cur.status === 'superseded' || compareRecency(picked.record, cur) > 0)) {
-        return { kind: 'next', record: picked.record };
-      }
-    }
+}
+
+function isSupersededInPool(record, trace, poolSet) {
+  if (trace.kind === 'cycle') return false;
+  if (trace.kind === 'terminal' && trace.head !== record && poolSet.has(trace.head)) return true;
+  return trace.hops.some(hop => poolSet.has(hop) && compareRecency(hop, record) >= 0);
+}
+
+function pickPoolHead(pool, records, byId, duplicateIds, projectId) {
+  const poolSet = new Set(pool);
+  const traced = pool.map(record => ({
+    record,
+    trace: traceExplicitChain(record, records, byId, duplicateIds, projectId),
+  }));
+  const remaining = traced.filter(item => !isSupersededInPool(item.record, item.trace, poolSet));
+  const picked = pickNewestRecord(remaining.map(item => item.record));
+  if (picked.ok) return { kind: 'found', record: picked.record };
+  const maximal = remaining.filter(item =>
+    !remaining.some(other => other !== item && compareRecency(other.record, item.record) > 0));
+  if (maximal.length > 0 && maximal.every(item => item.trace.kind === 'cycle')) {
+    return { kind: 'cycle', record: maximal[0].record };
+  }
+  return { kind: 'ambiguous' };
+}
+
+function findPeerSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches) {
+  if (cur.portfolio_id === null) return { kind: 'none' };
+  const peers = records.filter(r => r !== cur && r.status === 'active' &&
+    r.portfolio_id === cur.portfolio_id && scopeMatches(r));
+  if (peers.length === 0) return { kind: 'none' };
+  if (peers.some(r => duplicateIds.has(idKey(r.id)))) return { kind: 'ambiguous' };
+  const rawGroup = cur.status === 'active' ? [cur, ...peers] : peers;
+  const head = pickPoolHead(rawGroup, records, byId, duplicateIds, projectId);
+  if (head.kind === 'ambiguous') return { kind: 'ambiguous' };
+  if (head.kind === 'cycle') return { kind: 'next', record: head.record };
+  if (head.record !== cur && (cur.status === 'superseded' || compareRecency(head.record, cur) > 0)) {
+    return { kind: 'next', record: head.record };
   }
   return { kind: 'none' };
 }
 
-function pickUnprunedHead(pool) {
-  const heads = pruneExplicitlySuperseded(pool);
-  if (heads.length === 0) return { kind: 'found', record: pool[0] };
-  const picked = pickNewestRecord(heads);
-  return picked.ok ? { kind: 'found', record: picked.record } : { kind: 'ambiguous' };
+function findSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches) {
+  const explicit = findExplicitSupersedingStep(cur, records, byId, duplicateIds, scopeMatches);
+  return explicit.kind !== 'none'
+    ? explicit
+    : findPeerSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches);
 }
 
-function selectPortfolioStart(records, portfolioId, projectId, duplicateIds) {
+function selectPortfolioStart(records, byId, portfolioId, projectId, duplicateIds) {
   const all = records.filter(r => r.portfolio_id === portfolioId);
   if (all.length === 0) return { kind: 'not_found' };
   const inScope = all.filter(r => isScopeAllowed(r.scope, projectId));
   const pool = inScope.length > 0 ? inScope : all;
   if (pool.some(r => duplicateIds.has(idKey(r.id)))) return { kind: 'ambiguous' };
   const activePool = pool.filter(r => r.status === 'active');
-  return pickUnprunedHead(activePool.length > 0 ? activePool : pool);
+  const head = pickPoolHead(activePool.length > 0 ? activePool : pool, records, byId, duplicateIds, projectId);
+  return head.kind === 'ambiguous' ? head : { kind: 'found', record: head.record };
 }
 
 function followDecisionChain(start, records, byId, duplicateIds, projectId) {
-  const startInScope = isScopeAllowed(start.scope, projectId);
-  const scopeMatches = r => (startInScope ? isScopeAllowed(r.scope, projectId) : r.scope === start.scope);
+  const scopeMatches = scopeMatcherFor(start, projectId);
   const chain = [start];
   const visited = new Set([idKey(start.id)]);
   let cur = start;
   for (;;) {
-    const step = findSupersedingStep(cur, records, byId, duplicateIds, scopeMatches);
+    const step = findSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches);
     if (step.kind === 'none') break;
     if (step.kind === 'ambiguous') {
       return { status: 'ambiguous', original: start, latest: null, supersededBy: null, chain };
@@ -249,7 +285,7 @@ export function resolveLatestDecision(rows, decisionId, { projectId } = {}) {
   const portfolioId = normalizePortfolioId(raw);
   let start;
   if (portfolioId !== null) {
-    const selected = selectPortfolioStart(records, portfolioId, projectId, duplicateIds);
+    const selected = selectPortfolioStart(records, byId, portfolioId, projectId, duplicateIds);
     if (selected.kind !== 'found') return empty(selected.kind);
     start = selected.record;
   } else {
