@@ -340,6 +340,7 @@ test('runCanaryDeploy blocks red-stop actions without valid ownerApprovalReceipt
       target: 'schema-drop',
       releaseRef: candidateSha,
       expiresAt: Date.now() + 60_000,
+      approvedRedStops: ['destructive_schema_drop'],
     },
     stageFn: async () => { order.push('stage'); return { ok: true }; },
     swapFn: async () => { order.push('swap'); return { ok: true }; },
@@ -442,4 +443,268 @@ test('runCanaryDeploy stops without rollback on stageFn/swapFn failure and fails
   assert.equal(badInput.ok, false);
   assert.equal(badInput.rolledBack, false);
   assert.equal(badInput.reason, 'deploy_input_invalid');
+});
+
+test('runCanaryDeploy P0-1: rejects unscoped/wildcard ownerApprovalReceipt and unconditionally blocks secret_leak', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const fakeGh = 'ghp_' + '12345678901234567890';
+  const hooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  // Wildcard receipt omitting target, releaseRef, expiresAt, approvedRedStops
+  const wildcard = await runCanaryDeploy({
+    target: { id: 'prod', cmd: 'git push origin main; DROP TABLE users', token: fakeGh },
+    releaseRef: candidateSha,
+    ownerApprovalReceipt: { approved: true, owner: 'alice', id: 'rcpt-1' },
+    ...hooks(),
+  });
+  assert.equal(wildcard.ok, false);
+  assert.equal(wildcard.failedStage, 'red_stop');
+
+  // Missing any required binding field fails closed
+  const baseReceipt = {
+    approved: true,
+    owner: 'alice',
+    id: 'rcpt-bound-1',
+    target: 'prod',
+    releaseRef: candidateSha,
+    expiresAt: Date.now() + 60_000,
+    approvedRedStops: ['destructive_schema_drop'],
+  };
+  for (const omitKey of ['target', 'releaseRef', 'expiresAt', 'approvedRedStops']) {
+    const partial = { ...baseReceipt };
+    delete partial[omitKey];
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', sql: 'DROP TABLE temp_cache;' },
+      releaseRef: candidateSha,
+      ownerApprovalReceipt: partial,
+      ...hooks(),
+    });
+    assert.equal(res.ok, false, `missing ${omitKey}`);
+    assert.equal(res.failedStage, 'red_stop', `missing ${omitKey}`);
+  }
+
+  // Receipt covering only destructive_schema_drop cannot bypass git_push
+  const partialStops = await runCanaryDeploy({
+    target: { id: 'prod', cmd: 'git push origin main; DROP TABLE users' },
+    releaseRef: candidateSha,
+    ownerApprovalReceipt: baseReceipt,
+    ...hooks(),
+  });
+  assert.equal(partialStops.ok, false);
+  assert.equal(partialStops.failedStage, 'red_stop');
+  assert.deepEqual(partialStops.detectedRedStops, ['destructive_schema_drop', 'git_push']);
+
+  // Secret leak is unconditionally non-overrideable even with matching receipt listing secret_leak
+  const secretOverrideAttempt = await runCanaryDeploy({
+    target: { id: 'prod', token: fakeGh },
+    releaseRef: candidateSha,
+    ownerApprovalReceipt: { ...baseReceipt, approvedRedStops: ['secret_leak'] },
+    ...hooks(),
+  });
+  assert.equal(secretOverrideAttempt.ok, false);
+  assert.equal(secretOverrideAttempt.failedStage, 'red_stop');
+  assert.deepEqual(secretOverrideAttempt.detectedRedStops, ['secret_leak']);
+});
+
+test('runCanaryDeploy P0-2: catches argv arrays, env key/value maps, depth > 8, nested/releaseRef flags, and Buffer/Map/non-plain objects', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  class OpaqueBox {
+    constructor(val) { this.val = val; }
+  }
+
+  const cases = [
+    {
+      label: 'argv array git push',
+      target: { id: 'prod', argv: ['git', 'push', 'origin', 'main'] },
+      releaseRef: candidateSha,
+      expectedStop: 'git_push',
+    },
+    {
+      label: 'env key/value secret',
+      target: { id: 'prod', env: { BOARD_TOKEN: 'live_secret_123456' } },
+      releaseRef: candidateSha,
+      expectedStop: 'secret_leak',
+    },
+    {
+      label: 'depth > 8 fail-closed',
+      target: { id: 'prod', a: { b: { c: { d: { e: { f: { g: { h: { cmd: 'git push origin main' } } } } } } } } },
+      releaseRef: candidateSha,
+      expectedStop: 'red_stop_uninspectable',
+    },
+    {
+      label: 'nested boolean effects flags',
+      target: { id: 'prod', effects: { dbSchemaMigration: true, irreversibleExternal: true } },
+      releaseRef: candidateSha,
+      expectedStop: 'destructive_schema_drop',
+    },
+    {
+      label: 'releaseRef boolean gitPush flag',
+      target: { id: 'prod' },
+      releaseRef: { ref: 'v1', gitPush: true },
+      expectedStop: 'git_push',
+    },
+    {
+      label: 'Buffer payload destructive SQL',
+      target: { id: 'prod', script: Buffer.from('DROP TABLE users') },
+      releaseRef: candidateSha,
+      expectedStop: 'destructive_schema_drop',
+    },
+    {
+      label: 'Uint8Array payload secret',
+      target: { id: 'prod', raw: new TextEncoder().encode(['BOARD', 'TOKEN'].join('_') + '=live_secret_999') },
+      releaseRef: candidateSha,
+      expectedStop: 'secret_leak',
+    },
+    {
+      label: 'Map key/value secret',
+      target: { id: 'prod', env: new Map([['BOARD_TOKEN', 'live_secret_123456']]) },
+      releaseRef: candidateSha,
+      expectedStop: 'secret_leak',
+    },
+    {
+      label: 'Set argv git push',
+      target: { id: 'prod', words: new Set(['git', 'push', 'origin']) },
+      releaseRef: candidateSha,
+      expectedStop: 'git_push',
+    },
+    {
+      label: 'custom class instance fails closed',
+      target: { id: 'prod', box: new OpaqueBox('hidden') },
+      releaseRef: candidateSha,
+      expectedStop: 'red_stop_uninspectable',
+    },
+  ];
+
+  for (const c of cases) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target: c.target,
+      releaseRef: c.releaseRef,
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, c.label);
+    assert.equal(res.failedStage, 'red_stop', c.label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', c.label);
+    assert.ok(res.detectedRedStops.includes(c.expectedStop), `${c.label}: got ${JSON.stringify(res.detectedRedStops)}`);
+    assert.deepEqual(called, [], c.label);
+  }
+});
+
+test('runCanaryDeploy P0-3: catches attached/quoted git push flags and commented/long/variant destructive SQL', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const cases = [
+    { label: 'attached -C flag', target: { id: 'prod', cmd: 'git -C/srv/repo push origin main' }, stop: 'git_push' },
+    { label: 'quoted -c value', target: { id: 'prod', cmd: 'git -c user.name="a b" push' }, stop: 'git_push' },
+    { label: 'TRUNCATE without TABLE', target: { id: 'prod', sql: 'TRUNCATE users;' }, stop: 'destructive_schema_drop' },
+    { label: 'DROP MATERIALIZED VIEW', target: { id: 'prod', sql: 'DROP MATERIALIZED VIEW v;' }, stop: 'destructive_schema_drop' },
+    { label: 'DROP with SQL comment', target: { id: 'prod', sql: 'DROP /* x */ TABLE users;' }, stop: 'destructive_schema_drop' },
+    { label: 'DROP FOREIGN TABLE', target: { id: 'prod', sql: 'DROP FOREIGN TABLE remote_orders;' }, stop: 'destructive_schema_drop' },
+    { label: 'DROP TEMPORARY TABLE', target: { id: 'prod', sql: 'DROP TEMPORARY TABLE scratch_t;' }, stop: 'destructive_schema_drop' },
+    {
+      label: 'ALTER TABLE DROP >120 chars apart',
+      target: { id: 'prod', sql: 'ALTER TABLE t ' + ' '.repeat(125) + ' DROP CONSTRAINT c;' },
+      stop: 'destructive_schema_drop',
+    },
+  ];
+
+  for (const c of cases) {
+    const res = await runCanaryDeploy({
+      target: c.target,
+      releaseRef: candidateSha,
+      stageFn: async () => ({ ok: true }),
+      swapFn: async () => ({ ok: true }),
+      smokeFn: async () => ({ ok: true }),
+      rollbackFn: async () => ({ ok: true }),
+    });
+    assert.equal(res.ok, false, c.label);
+    assert.equal(res.failedStage, 'red_stop', c.label);
+    assert.ok(res.detectedRedStops.includes(c.stop), `${c.label}: got ${JSON.stringify(res.detectedRedStops)}`);
+  }
+});
+
+test('runCanaryDeploy P1-8: fails closed on malformed hook returns, rolls back on swapFn failure, and handles null input without throwing', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+
+  // Null and undefined input fail closed without TypeError
+  for (const bad of [null, undefined, [], 'prod']) {
+    const res = await runCanaryDeploy(bad);
+    assert.equal(res.ok, false);
+    assert.equal(res.rolledBack, false);
+    assert.equal(res.failedStage, 'validation');
+    assert.equal(res.reason, 'deploy_input_invalid');
+  }
+
+  // Malformed rollbackFn returns fail closed (rolledBack: false)
+  for (const badRb of [{ error: 'rollback_refused' }, { ok: null }, null, false, 'failed']) {
+    const res = await runCanaryDeploy({
+      target: 'staging-web',
+      releaseRef: candidateSha,
+      stageFn: async () => ({ ok: true }),
+      swapFn: async () => ({ ok: true }),
+      smokeFn: async () => ({ ok: false, reason: 'http_500' }),
+      rollbackFn: async () => badRb,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.rolledBack, false);
+    assert.equal(res.failedStage, 'smoke');
+    assert.ok(typeof res.rollbackError === 'string' && res.rollbackError.length > 0);
+  }
+
+  // Malformed stageFn returns fail closed
+  for (const badStage of [{ error: 'stage_bad' }, { ok: null }, null, 'done']) {
+    const res = await runCanaryDeploy({
+      target: 'staging-web',
+      releaseRef: candidateSha,
+      stageFn: async () => badStage,
+      swapFn: async () => ({ ok: true }),
+      smokeFn: async () => ({ ok: true }),
+      rollbackFn: async () => ({ ok: true }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.rolledBack, false);
+    assert.equal(res.failedStage, 'stage');
+  }
+
+  // swapFn throw triggers rollbackFn
+  const swapThrowOrder = [];
+  const swapThrow = await runCanaryDeploy({
+    target: 'staging-web',
+    releaseRef: candidateSha,
+    stageFn: async () => { swapThrowOrder.push('stage'); return { ok: true }; },
+    swapFn: async () => { swapThrowOrder.push('swap'); throw new Error('partial_symlink_failure'); },
+    smokeFn: async () => { swapThrowOrder.push('smoke'); return { ok: true }; },
+    rollbackFn: async ({ failedStage }) => { swapThrowOrder.push(`rollback:${failedStage}`); return { ok: true }; },
+  });
+  assert.equal(swapThrow.ok, false);
+  assert.equal(swapThrow.rolledBack, true);
+  assert.equal(swapThrow.rollbackError, null);
+  assert.equal(swapThrow.failedStage, 'swap');
+  assert.equal(swapThrow.reason, 'partial_symlink_failure');
+  assert.deepEqual(swapThrowOrder, ['stage', 'swap', 'rollback:swap']);
+
+  // swapFn non-confirmed return triggers rollbackFn
+  const swapMalformed = await runCanaryDeploy({
+    target: 'staging-web',
+    releaseRef: candidateSha,
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ error: 'swap_partial_write' }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(swapMalformed.ok, false);
+  assert.equal(swapMalformed.rolledBack, true);
+  assert.equal(swapMalformed.failedStage, 'swap');
+  assert.equal(swapMalformed.reason, 'swap_partial_write');
 });

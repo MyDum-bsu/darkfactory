@@ -276,3 +276,97 @@ test('CRAP/runGateJob: counts proven Docker OOMKilled=true as killedByTimeout, f
     /gate_report_missing/,
   );
 });
+
+test('CRAP/runGateJob P0-4 & P2-10: rejects timeoutMs > 2^31-1, fails closed on baseline timeout/OOM and mutant exit-code race, and ignores trailing stderr warnings', async t => {
+  const { runGateJob } = await import(gate);
+  const { mkdtemp, mkdir, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'mut-hard-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'repo'), journal = join(root, 'journal');
+  await mkdir(worktree); await mkdir(journal);
+  const git = async (...args) => (await exec('git', ['-C', worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+  await git('init', '-q'); await git('commit', '--allow-empty', '-qm', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+  await writeFile(join(worktree, 'loop.mjs'), 'export const f = x => x > 0;\n');
+  await git('add', '.'); await git('commit', '-qm', 'cand');
+  const job = { worktree, journal, base_sha, candidate_sha: await git('rev-parse', 'HEAD'), task_id: '9003',
+    image: `sha256:${'d'.repeat(64)}`, tests: ['loop.test.mjs'], timeoutMs: 120000 };
+
+  // P0-4b: 32-bit setTimeout overflow rejected upfront
+  await assert.rejects(
+    runGateJob({ ...job, timeoutMs: 3_000_000_000 }, async () => ({ ok: true })),
+    /gate_job_invalid/,
+  );
+
+  // P0-4: baseline timeout fails closed with gate_sandbox_failed
+  await assert.rejects(
+    runGateJob(job, async (_subject, run) => run({}), {
+      execDocker: async (_bin, args) => {
+        if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+        if (args[0] === 'rm') return { stdout: '' };
+        throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGKILL', code: null, stdout: '', stderr: '' });
+      },
+    }),
+    /gate_sandbox_failed/,
+  );
+
+  // P0-4: baseline OOMKilled fails closed with gate_sandbox_failed
+  await assert.rejects(
+    runGateJob(job, async (_subject, run) => run({}), {
+      execDocker: async (_bin, args) => {
+        if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+        if (args[0] === 'rm') return { stdout: '' };
+        if (args[0] === 'inspect') return { stdout: 'true\n', stderr: '' };
+        throw Object.assign(new Error('oom'), { code: 137, killed: false, signal: null, stdout: '', stderr: '' });
+      },
+    }),
+    /gate_sandbox_failed/,
+  );
+
+  // P0-4a: mutant numeric exit 125 racing with abort timer does NOT classify as killedByTimeout
+  let raceRun = 0;
+  await assert.rejects(
+    runGateJob({ ...job, timeoutMs: 25 }, async (_subject, run) => {
+      await run({});
+      return run({ mutant: { path: 'loop.mjs', line: 1, original: '>', replacement: '>=' }, preload: '' });
+    }, {
+      execDocker: async (_bin, args, opts) => {
+        if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+        if (args[0] === 'rm') return { stdout: '' };
+        raceRun++;
+        if (raceRun === 1) return { stdout: JSON.stringify({ passed: 1, assertionFailure: false }) + '\n', stderr: '' };
+        return await new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('docker error 125'), { code: 125, killed: false, signal: null, stdout: '', stderr: 'docker error' }));
+          }, { once: true });
+        });
+      },
+    }),
+    /gate_sandbox_failed/,
+  );
+
+  // P2-10: trailing Node stderr warnings after stdout JSON do not break report parsing
+  const stderrWarnOut = await runGateJob(job, async (_subject, run) => {
+    const base = await run({});
+    const mut = await run({ mutant: { path: 'loop.mjs', line: 1, original: '>', replacement: '>=' }, preload: '' });
+    return { ok: true, base, mut };
+  }, {
+    execDocker: async (_bin, args) => {
+      if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+      if (args[0] === 'rm') return { stdout: '' };
+      return {
+        stdout: JSON.stringify({ passed: 2, assertionFailure: false }) + '\n',
+        stderr: '(node:999) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n(Use `node --trace-warnings ...` to show where the warning was created)\n',
+      };
+    },
+  });
+  assert.equal(stderrWarnOut.base.exit, 0);
+  assert.equal(stderrWarnOut.base.passed, 2);
+  assert.equal(stderrWarnOut.mut.exit, 0);
+  assert.equal(stderrWarnOut.mut.passed, 2);
+});
