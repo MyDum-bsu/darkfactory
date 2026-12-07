@@ -371,6 +371,13 @@ def parse_frontmatter(text: str):
 def derive_trust_tier(meta: dict) -> str:
     """OKF trust tier: human > machine > unverified."""
     verified = meta.get('verified')
+    if isinstance(verified, str):
+        s = verified.strip()
+        if not s:
+            return 'unverified'
+        if s.startswith('human:'):
+            return 'human'
+        return 'machine'
     if not isinstance(verified, list) or not verified:
         return 'unverified'
     for entry in verified:
@@ -725,11 +732,26 @@ def cmd_query(root: Path, conds: list, count_by: str = None):
     }
 
 
+def _has_okf_metadata(doc: dict) -> bool:
+    return bool(
+        doc['has_frontmatter'] and (
+            doc['node_type']
+            or doc['stale_after']
+            or doc['trust'] != 'unverified'
+            or doc['status']
+            or doc['typed_edges']
+            or doc['broken_code']
+            or doc['broken_typed']
+        )
+    )
+
+
 def cmd_health(root: Path):
     docs = scan_markdown_kb(root)
     n = len(docs)
     typed = sum(1 for d in docs if d['node_type'])
     described = sum(1 for d in docs if d['description'])
+    okf_covered = sum(1 for d in docs if _has_okf_metadata(d))
     trust_tiers = collections.Counter(d['trust'] for d in docs)
     stale_docs = [d['path'] for d in docs if d['stale']]
     in_deg = collections.Counter()
@@ -775,6 +797,8 @@ def cmd_health(root: Path):
         'total_docs': n,
         'typed_docs': typed,
         'typed_pct': round(100.0 * typed / n, 1) if n else 0.0,
+        'okf_covered_docs': okf_covered,
+        'okf_coverage_pct': round(100.0 * okf_covered / n, 1) if n else 0.0,
         'description_pct': round(100.0 * described / n, 1) if n else 0.0,
         'trust_tiers': {
             'human': trust_tiers.get('human', 0),
@@ -995,6 +1019,163 @@ def _safe_script_json(obj) -> str:
         .replace('\u2028', r'\u2028')
         .replace('\u2029', r'\u2029')
     )
+
+
+def _parse_strict_iso_date(raw: str) -> datetime.date:
+    if not isinstance(raw, str):
+        raise ValueError(f'invalid_date: {raw}')
+    s = raw.strip()
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', s):
+        raise ValueError(f'invalid_date: {raw}')
+    try:
+        return datetime.date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f'invalid_date: {raw}') from exc
+
+
+def _resolve_stale_after(verified_date: datetime.date, raw_stale_after: str) -> str:
+    if not isinstance(raw_stale_after, str) or not raw_stale_after.strip():
+        raise ValueError(f'invalid_duration: {raw_stale_after}')
+    s = raw_stale_after.strip()
+    m = re.fullmatch(r'([1-9]\d*)([dwy])', s)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2)
+        mult = {'d': 1, 'w': 7, 'y': 365}[unit]
+        try:
+            target = verified_date + datetime.timedelta(days=amount * mult)
+        except OverflowError as exc:
+            raise ValueError(f'invalid_duration: {raw_stale_after}') from exc
+        return target.isoformat()
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', s):
+        return _parse_strict_iso_date(s).isoformat()
+    raise ValueError(f'invalid_duration: {raw_stale_after}')
+
+
+def _normalize_stamp_rel_path(root: Path, raw_file: str) -> str:
+    if not isinstance(raw_file, str) or not raw_file.strip() or '\x00' in raw_file:
+        raise ValueError(f'unsafe_path: {raw_file}')
+    p = Path(raw_file)
+    if '..' in p.parts:
+        raise ValueError(f'unsafe_path: {raw_file}')
+    if p.is_absolute():
+        try:
+            cand = p.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f'path_outside_root: {raw_file}') from exc
+        rel = cand.as_posix()
+    else:
+        rel = p.as_posix()
+    _split_confined_rel(rel)
+    return rel
+
+
+def _stamp_frontmatter_text(text: str, verified_str: str, stale_after_str: str) -> str:
+    eol = '\r\n' if '\r\n' in text else '\n'
+    if text.startswith('---\n') or text.startswith('---\r\n'):
+        lines = text.splitlines(keepends=True)
+        end_idx = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == '---':
+                end_idx = idx
+                break
+        if end_idx is not None:
+            open_line = lines[0]
+            fm_eol = '\r\n' if open_line.endswith('\r\n') else '\n'
+            fm_lines = lines[1:end_idx]
+            tail = ''.join(lines[end_idx:])
+            out_fm = []
+            seen_verified = False
+            seen_stale_after = False
+            i = 0
+            while i < len(fm_lines):
+                raw_line = fm_lines[i]
+                if (
+                    not raw_line.startswith((' ', '\t'))
+                    and ':' in raw_line
+                    and not raw_line.lstrip().startswith('#')
+                    and not raw_line.lstrip().startswith('-')
+                ):
+                    key = raw_line.split(':', 1)[0].strip()
+                    if key in ('verified', 'stale_after'):
+                        i += 1
+                        while (
+                            i < len(fm_lines)
+                            and fm_lines[i].startswith((' ', '\t'))
+                            and fm_lines[i].strip() != ''
+                        ):
+                            i += 1
+                        if key == 'verified' and not seen_verified:
+                            out_fm.append(f'verified: {verified_str}{fm_eol}')
+                            seen_verified = True
+                        elif key == 'stale_after' and not seen_stale_after:
+                            out_fm.append(f'stale_after: {stale_after_str}{fm_eol}')
+                            seen_stale_after = True
+                        continue
+                out_fm.append(raw_line)
+                i += 1
+            if not seen_verified:
+                out_fm.append(f'verified: {verified_str}{fm_eol}')
+            if not seen_stale_after:
+                out_fm.append(f'stale_after: {stale_after_str}{fm_eol}')
+            return open_line + ''.join(out_fm) + tail
+    header = (
+        f'---{eol}'
+        f'verified: {verified_str}{eol}'
+        f'stale_after: {stale_after_str}{eol}'
+        f'---{eol}'
+    )
+    return header + text
+
+
+def cmd_stamp(root: Path, files: list, verified: str, stale_after: str = '30d', dry_run: bool = False):
+    if not verified:
+        raise ValueError('missing_verified_date')
+    verified_date = _parse_strict_iso_date(verified)
+    verified_str = verified_date.isoformat()
+    stale_after_str = _resolve_stale_after(verified_date, stale_after)
+    if not files:
+        raise ValueError('no_files_specified')
+    plan = []
+    seen = set()
+    for raw_file in files:
+        rel = _normalize_stamp_rel_path(root, raw_file)
+        if rel in seen:
+            continue
+        seen.add(rel)
+        try:
+            orig = _read_confined_text(root, rel, missing_ok=False)
+        except FileNotFoundError as exc:
+            raise ValueError(f'file_not_found: {rel}') from exc
+        except OSError as exc:
+            raise ValueError(f'file_io_error: {rel}') from exc
+        updated = _stamp_frontmatter_text(orig, verified_str, stale_after_str)
+        plan.append((rel, updated, updated != orig))
+    if not dry_run:
+        for rel, updated, changed in plan:
+            if changed:
+                try:
+                    _write_confined_text(root, rel, updated, create_parents=False)
+                except OSError as exc:
+                    raise ValueError(f'file_io_error: {rel}') from exc
+    results = [{
+        'path': rel,
+        'changed': changed,
+        'verified': verified_str,
+        'stale_after': stale_after_str,
+    } for rel, _updated, changed in plan]
+    changed_paths = [r['path'] for r in results if r['changed']]
+    unchanged_paths = [r['path'] for r in results if not r['changed']]
+    return 0, {
+        'root': str(root),
+        'verified': verified_str,
+        'stale_after': stale_after_str,
+        'dry_run': bool(dry_run),
+        'changed_count': len(changed_paths),
+        'changed': changed_paths,
+        'unchanged': unchanged_paths,
+        'files': results,
+    }
 
 
 def cmd_attrs(root: Path, write: bool = False):
@@ -1250,7 +1431,7 @@ resize();
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='gitmark')
     sub = ap.add_subparsers(dest='cmd', required=True)
-    for name in ('index', 'search', 'lint', 'secrets', 'query', 'health', 'toc', 'attrs', 'map'):
+    for name in ('index', 'search', 'lint', 'secrets', 'query', 'health', 'toc', 'attrs', 'map', 'stamp'):
         p = sub.add_parser(name)
         p.add_argument('root')
         p.add_argument('--db')
@@ -1264,6 +1445,10 @@ def main(argv=None):
     sub.choices['toc'].add_argument('--write', action='store_true')
     sub.choices['attrs'].add_argument('--write', action='store_true')
     sub.choices['map'].add_argument('-o', '--out')
+    sub.choices['stamp'].add_argument('files', nargs='*')
+    sub.choices['stamp'].add_argument('--verified', default=None)
+    sub.choices['stamp'].add_argument('--stale-after', default='30d')
+    sub.choices['stamp'].add_argument('--dry-run', action='store_true')
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
     db = db_path(root, args.db)
@@ -1290,6 +1475,14 @@ def main(argv=None):
         elif args.cmd == 'map':
             out_p = Path(args.out) if args.out else (root / '.gitmark' / 'docs-map.html')
             code, payload = cmd_map(root, out_p)
+        elif args.cmd == 'stamp':
+            code, payload = cmd_stamp(
+                root,
+                args.files,
+                args.verified,
+                stale_after=args.stale_after,
+                dry_run=args.dry_run,
+            )
     except ValueError as exc:
         code, payload = 2, {'error': str(exc)}
 

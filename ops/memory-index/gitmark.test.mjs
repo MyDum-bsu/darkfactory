@@ -349,3 +349,220 @@ test('gitmark P0/P1/P2: symlink write confinement, block-form typed links, boole
   await run(['toc', root, '--write', '--json']);
   assert.equal(await readFile(victimReadme, 'utf8'), '# Victim\n\n<!-- gitmark:toc -->\nold\n<!-- /gitmark:toc -->\n');
 });
+
+test('stamp inserts frontmatter into plain markdown and is idempotent', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-stamp-plain-')));
+  const body = '# Plain Guide\n\nBody text.\n\n---\n\nSecond section.\n';
+  await put(root, 'docs/plain.md', body);
+
+  const first = await run(['stamp', root, 'docs/plain.md', '--verified', '2026-10-01', '--stale-after', '30d', '--json']);
+  assert.equal(first.code, 0, first.stderr || first.stdout);
+  const p1 = JSON.parse(first.stdout);
+  assert.equal(p1.verified, '2026-10-01');
+  assert.equal(p1.stale_after, '2026-10-31');
+  assert.equal(p1.dry_run, false);
+  assert.deepEqual(p1.changed, ['docs/plain.md']);
+  assert.equal(p1.changed_count, 1);
+
+  const stamped = await readFile(join(root, 'docs/plain.md'), 'utf8');
+  assert.equal(
+    stamped,
+    '---\nverified: 2026-10-01\nstale_after: 2026-10-31\n---\n' + body,
+  );
+
+  // Second stamp with identical values must be a no-op
+  const second = await run(['stamp', root, 'docs/plain.md', '--verified', '2026-10-01', '--stale-after', '30d', '--json']);
+  assert.equal(second.code, 0, second.stderr || second.stdout);
+  const p2 = JSON.parse(second.stdout);
+  assert.deepEqual(p2.changed, []);
+  assert.deepEqual(p2.unchanged, ['docs/plain.md']);
+  assert.equal(p2.changed_count, 0);
+  assert.equal(await readFile(join(root, 'docs/plain.md'), 'utf8'), stamped);
+});
+
+test('stamp updates existing frontmatter without corrupting other keys, comments, or body', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-stamp-upd-')));
+  await put(root, 'AGENTS.md', '# Agents\n');
+  await put(root, 'src/ok.mjs', 'export const ok = 1;\n');
+  await put(root, 'docs/existing.md', [
+    '---',
+    '# preserve this comment',
+    'node_type: guide',
+    'title: "Keep Title"',
+    'verified: 2025-01-01',
+    'stale_after: 2025-01-31',
+    'tags:',
+    '  - reliability',
+    'links:',
+    '  documents:',
+    '    - ../src/ok.mjs',
+    '---',
+    '# Keep Title',
+    '',
+    'Body with --- rule and verified: 1999-01-01 text.',
+    '',
+  ].join('\n'));
+  await put(root, 'docs/block.md', [
+    '---',
+    'node_type: decision',
+    'title: Block Verified',
+    'verified:',
+    '  - { by: human:alice, at: 2025-01-01T00:00:00Z }',
+    'stale_after: 2025-02-01',
+    '---',
+    '# Block Verified',
+    '',
+    'Decision body.',
+    '',
+  ].join('\n'));
+
+  const res = await run(['stamp', root, 'docs/existing.md', 'docs/block.md', '--verified', '2029-11-01', '--stale-after', '2w', '--json']);
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.stale_after, '2029-11-15');
+  assert.deepEqual(payload.changed, ['docs/existing.md', 'docs/block.md']);
+
+  const existingText = await readFile(join(root, 'docs/existing.md'), 'utf8');
+  assert.ok(existingText.includes('# preserve this comment'));
+  assert.ok(existingText.includes('node_type: guide'));
+  assert.ok(existingText.includes('title: "Keep Title"'));
+  assert.ok(existingText.includes('verified: 2029-11-01'));
+  assert.ok(existingText.includes('stale_after: 2029-11-15'));
+  assert.ok(existingText.includes('  - ../src/ok.mjs'));
+  assert.ok(existingText.includes('Body with --- rule and verified: 1999-01-01 text.'));
+
+  const blockText = await readFile(join(root, 'docs/block.md'), 'utf8');
+  assert.ok(blockText.includes('verified: 2029-11-01'));
+  assert.equal(blockText.includes('human:alice'), false);
+  assert.ok(blockText.includes('stale_after: 2029-11-15'));
+  assert.ok(blockText.includes('Decision body.'));
+
+  const lintRes = await run(['lint', root, '--ontology', '--json']);
+  assert.equal(lintRes.code, 0, lintRes.stdout);
+});
+
+test('stamp --dry-run reports changes without mutating files', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-stamp-dry-')));
+  const orig = '# Dry Run\n\nOriginal content.\n';
+  await put(root, 'docs/dry.md', orig);
+
+  const res = await run(['stamp', root, 'docs/dry.md', '--verified', '2026-10-01', '--dry-run', '--json']);
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.dry_run, true);
+  assert.equal(payload.stale_after, '2026-10-31');
+  assert.deepEqual(payload.changed, ['docs/dry.md']);
+  assert.equal(await readFile(join(root, 'docs/dry.md'), 'utf8'), orig);
+});
+
+test('stamp rejects invalid dates, durations, symlinks, outside-root paths, and missing files with exit code 2', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const outer = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-stamp-sec-')));
+  const root = join(outer, 'repo');
+  const victim = join(outer, 'victim.md');
+  const victimDir = join(outer, 'victim-dir');
+  await mkdir(root, { recursive: true });
+  await mkdir(victimDir, { recursive: true });
+  await writeFile(victim, '# Victim\n');
+  await writeFile(join(victimDir, 'inside.md'), '# Victim Dir\n');
+  await put(root, 'docs/good.md', '# Good\n');
+  await symlink(victim, join(root, 'docs/link.md'));
+  await symlink(victimDir, join(root, 'linkdir'));
+
+  // Invalid dates
+  for (const badDate of ['2026-02-30', '2026-13-01', 'not-a-date', '2026-1-1']) {
+    const r = await run(['stamp', root, 'docs/good.md', '--verified', badDate, '--json']);
+    assert.equal(r.code, 2, `expected exit 2 for bad date ${badDate}`);
+  }
+
+  // Missing --verified
+  const missingVer = await run(['stamp', root, 'docs/good.md', '--json']);
+  assert.equal(missingVer.code, 2);
+
+  // Invalid durations
+  for (const badDur of ['0d', '-5d', '30x', '30', 'abc', '2026-02-30']) {
+    const r = await run(['stamp', root, 'docs/good.md', '--verified', '2026-10-01', '--stale-after', badDur, '--json']);
+    assert.equal(r.code, 2, `expected exit 2 for bad duration ${badDur}`);
+  }
+
+  // Outside-root paths
+  for (const badPath of ['../victim.md', 'docs/../../victim.md', victim]) {
+    const r = await run(['stamp', root, badPath, '--verified', '2026-10-01', '--json']);
+    assert.equal(r.code, 2, `expected exit 2 for outside path ${badPath}`);
+  }
+
+  // Symlink leaf
+  const linkRes = await run(['stamp', root, 'docs/link.md', '--verified', '2026-10-01', '--json']);
+  assert.equal(linkRes.code, 2);
+  assert.match(linkRes.stdout, /symlink_refused/);
+
+  // Symlink parent directory
+  const dirLinkRes = await run(['stamp', root, 'linkdir/inside.md', '--verified', '2026-10-01', '--json']);
+  assert.equal(dirLinkRes.code, 2);
+  assert.match(dirLinkRes.stdout, /symlink_refused/);
+
+  // Missing file
+  const missingFile = await run(['stamp', root, 'docs/missing.md', '--verified', '2026-10-01', '--json']);
+  assert.equal(missingFile.code, 2);
+
+  // Batch atomicity: failure on second file does not partially mutate first file
+  const batchFail = await run(['stamp', root, 'docs/good.md', 'docs/link.md', '--verified', '2026-10-01', '--json']);
+  assert.equal(batchFail.code, 2);
+  assert.equal(await readFile(join(root, 'docs/good.md'), 'utf8'), '# Good\n');
+  assert.equal(await readFile(victim, 'utf8'), '# Victim\n');
+  assert.equal(await readFile(join(victimDir, 'inside.md'), 'utf8'), '# Victim Dir\n');
+});
+
+test('health exposes top-level broken_code_links, stale_docs, and okf_coverage_pct and tracks stamped docs', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-health-okf-')));
+  await put(root, 'src/live.mjs', 'export const live = true;\n');
+  await put(root, 'README.md', '# Root\n');
+  await put(root, 'docs/plain.md', '# Plain\n');
+  await put(root, 'docs/fresh.md', [
+    '---',
+    'node_type: guide',
+    'title: Fresh Doc',
+    'verified: 2026-10-01',
+    'stale_after: 2030-01-01',
+    'links:',
+    '  documents: [../src/live.mjs]',
+    '---',
+    '# Fresh Doc',
+    '',
+  ].join('\n'));
+  await put(root, 'docs/stale.md', [
+    '---',
+    'node_type: runbook',
+    'title: Stale Doc',
+    'stale_after: 2020-01-01',
+    'links:',
+    '  documents: [../src/deleted.mjs]',
+    '---',
+    '# Stale Doc',
+    '',
+  ].join('\n'));
+
+  const h1 = await run(['health', root, '--json']);
+  assert.equal(h1.code, 0, h1.stderr);
+  const p1 = JSON.parse(h1.stdout);
+  assert.equal(p1.total_docs, 4);
+  assert.equal(p1.stale_count, 1);
+  assert.deepEqual(p1.stale_docs, ['docs/stale.md']);
+  assert.equal(p1.broken_code_links_count, 1);
+  assert.deepEqual(p1.broken_code_links, [{ path: 'docs/stale.md', target: '../src/deleted.mjs' }]);
+  assert.equal(p1.okf_coverage_pct, 50.0);
+  assert.equal(p1.trust_tiers.machine, 1);
+
+  // Stamp docs/plain.md and confirm okf_coverage_pct increases from 50.0 to 75.0
+  const st = await run(['stamp', root, 'docs/plain.md', '--verified', '2029-12-01', '--stale-after', '30d', '--json']);
+  assert.equal(st.code, 0, st.stderr || st.stdout);
+
+  const h2 = await run(['health', root, '--json']);
+  assert.equal(h2.code, 0, h2.stderr);
+  const p2 = JSON.parse(h2.stdout);
+  assert.equal(p2.okf_coverage_pct, 75.0);
+  assert.equal(p2.trust_tiers.machine, 2);
+});
