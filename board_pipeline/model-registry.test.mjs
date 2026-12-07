@@ -864,3 +864,119 @@ test('toPipelineAllowlist: пустой пул при отсутствии L2-и
     assert.ok(Array.isArray(allowlist.worker));
   });
 });
+
+test('P1 #2: assertPolicyModelMatrix enforces pinned registry on preferredSecondarySeats and aligns Fusion sidekick checks', async () => {
+  const solSeat = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+  const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
+  const neonSeat = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
+  const fusionWorker = { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' };
+
+  await tmp(async dir => {
+    const registry = await loadFixture(dir, catalog => {
+      for (const m of catalog.models) {
+        if (m.provider === 'openai' && m.model === 'gpt-6.2-sol') m.status = 'disabled';
+      }
+      catalog.models.push(
+        {
+          id: 'fusion-worker', provider: 'acp-devin', model: fusionWorker.model,
+          family: 'openai', cost_tier: 'subscription', status: 'active',
+          capabilities: ['code', 'reasoning'], quota_source: 'manual', notes: '',
+        },
+        {
+          id: 'devin-swe-critic', provider: 'devin', model: 'swe-2-1-high',
+          family: 'cognition', cost_tier: 'subscription', status: 'active',
+          capabilities: ['code', 'reasoning', 'review'], quota_source: 'manual', notes: '',
+        },
+        {
+          id: 'google-neon', provider: 'google', model: 'gemini-4-neon',
+          family: 'google', cost_tier: 'subscription', status: 'active',
+          capabilities: ['review', 'reasoning'], quota_source: 'manual', notes: '',
+        },
+      );
+    });
+
+    // Disabled paid openai/gpt-6.2-sol in preferredSecondarySeats must fail closed with exact location.
+    assert.throws(
+      () => assertPolicyModelMatrix({
+        registry,
+        policy: {
+          profiles: {
+            unit: {
+              review: neonSeat,
+              reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [solSeat] },
+            },
+          },
+        },
+      }),
+      { message: 'model_not_approved:profiles.unit.reviewPanel.preferredSecondarySeats[0]' },
+    );
+
+    // Second slot index is reported accurately when first slot is approved.
+    assert.throws(
+      () => assertPolicyModelMatrix({
+        registry,
+        policy: {
+          profiles: {
+            unit: {
+              review: neonSeat,
+              reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [neonSeat, solSeat] },
+            },
+          },
+        },
+      }),
+      { message: 'model_not_approved:profiles.unit.reviewPanel.preferredSecondarySeats[1]' },
+    );
+
+    // Fusion worker + cognition preferredSecondarySeats without allowSameFamily fails with fusion_sidekick_family_collision.
+    assert.throws(
+      () => assertPolicyModelMatrix({
+        registry,
+        policy: {
+          bb: fusionWorker,
+          route: { checkProfile: 'unit' },
+          profiles: {
+            unit: {
+              review: neonSeat,
+              reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [devinSwe] },
+            },
+          },
+        },
+      }),
+      /fusion_sidekick_family_collision/,
+    );
+
+    // Fusion worker + cognition preferredSecondarySeats WITH allowSameFamily: true passes when model is catalog-approved.
+    assert.doesNotThrow(() => assertPolicyModelMatrix({
+      registry,
+      policy: {
+        bb: fusionWorker,
+        arbiter: devinSwe,
+        route: { checkProfile: 'unit' },
+        profiles: {
+          unit: {
+            review: devinSwe,
+            reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [devinSwe] },
+          },
+        },
+      },
+    }));
+
+    // Even with allowSameFamily: true, disabled catalog model in preferredSecondarySeats is STILL rejected.
+    assert.throws(
+      () => assertPolicyModelMatrix({
+        registry,
+        policy: {
+          bb: fusionWorker,
+          route: { checkProfile: 'unit' },
+          profiles: {
+            unit: {
+              review: neonSeat,
+              reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [solSeat] },
+            },
+          },
+        },
+      }),
+      { message: 'model_not_approved:profiles.unit.reviewPanel.preferredSecondarySeats[0]' },
+    );
+  });
+});

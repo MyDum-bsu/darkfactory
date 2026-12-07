@@ -1460,3 +1460,94 @@ test('resolveTriad: строгая триада трёх семейств сох
     base: { worker: COGNITION_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: OPUS_ARBITER } });
   assert.equal(cognitionOpus.outcome, 'shadow', cognitionOpus.reason ?? '');
 });
+
+test('P1 #1: allowSameFamily propagates through resolveTriad, routeRole, independent, and attemptSpawnWithFallback', async () => {
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const sameFamilyBase = { worker: googleWorker, critic: NEON_GOOGLE_CRITIC, arbiter: NEON_GOOGLE_CRITIC };
+  const allowPolicy = {
+    route: { checkProfile: 'unit' },
+    profiles: { unit: { reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true } } },
+    routing: {
+      mode: 'active',
+      min_observations: 5,
+      allowlist: {
+        worker: [googleWorker],
+        critic: [NEON_GOOGLE_CRITIC],
+        arbiter: [NEON_GOOGLE_CRITIC],
+      },
+    },
+  };
+  const strictPolicy = {
+    route: { checkProfile: 'unit' },
+    profiles: { unit: { reviewPanel: { mode: 'panel', size: 2 } } },
+    routing: allowPolicy.routing,
+  };
+  const scorecard = aggregateScorecard(
+    neonTriadJournal(googleWorker, NEON_GOOGLE_CRITIC, NEON_GOOGLE_CRITIC, 6), { seed: [] },
+  );
+
+  // Default allowSameFamily=false fails closed across resolveTriad, routeRole, attemptSpawnWithFallback.
+  const rejectedShadow = resolveTriad({ size: 'S', domain: 'backend', policy: strictPolicy, scorecard: null, base: sameFamilyBase });
+  assert.equal(rejectedShadow.outcome, 'rejected');
+  assert.equal(rejectedShadow.reason, 'route_base_triad_violation:review_same_family');
+
+  const rejectedRole = routeRole({
+    role: 'worker', size: 'S', domain: 'backend', policy: strictPolicy, scorecard,
+    base: googleWorker, others: { critic: NEON_GOOGLE_CRITIC, arbiter: NEON_GOOGLE_CRITIC },
+  });
+  assert.equal(rejectedRole.outcome, 'rejected');
+  assert.equal(rejectedRole.reason, 'route_base_triad_violation');
+
+  const rejectedSpawn = await attemptSpawnWithFallback({
+    route: { taskId: '1' },
+    attempt: { task_id: '1', base_sha: 'a'.repeat(40) },
+    plan: [googleWorker],
+    critic: NEON_GOOGLE_CRITIC,
+    arbiter: NEON_GOOGLE_CRITIC,
+    spawn: async () => assert.fail('must not spawn on strict same-family violation'),
+  });
+  assert.equal(rejectedSpawn.outcome, 'rejected');
+  assert.equal(rejectedSpawn.reason, 'route_triad_violation:review_same_family');
+
+  // With operator allowSameFamily: true in profile.reviewPanel, shadow + active resolveTriad and routeRole pass.
+  const allowedShadow = resolveTriad({
+    size: 'S', domain: 'backend',
+    policy: { ...allowPolicy, routing: { mode: 'shadow' } },
+    scorecard: null,
+    base: sameFamilyBase,
+  });
+  assert.equal(allowedShadow.outcome, 'shadow', allowedShadow.reason ?? '');
+  assert.deepEqual(allowedShadow.selected, sameFamilyBase);
+  assert.ok(allowedShadow.plan.some(w => w.provider === FALLBACK_ANTIGRAVITY_NEON.provider && w.model === FALLBACK_ANTIGRAVITY_NEON.model));
+
+  const allowedRole = routeRole({
+    role: 'worker', size: 'S', domain: 'backend', policy: allowPolicy, scorecard,
+    base: googleWorker, others: { critic: NEON_GOOGLE_CRITIC, arbiter: NEON_GOOGLE_CRITIC },
+  });
+  assert.equal(allowedRole.outcome, 'routed', allowedRole.reason ?? '');
+  assert.deepEqual(allowedRole.selected, googleWorker);
+
+  const allowedActive = resolveTriad({
+    size: 'S', domain: 'backend', policy: allowPolicy, scorecard, base: sameFamilyBase,
+  });
+  assert.equal(allowedActive.outcome, 'routed', allowedActive.reason ?? '');
+  assert.deepEqual(allowedActive.selected, sameFamilyBase);
+
+  // attemptSpawnWithFallback accepts same-family primary when allowSameFamily: true.
+  const spawned = await attemptSpawnWithFallback({
+    route: { taskId: '1' },
+    attempt: { task_id: '1', base_sha: 'a'.repeat(40) },
+    plan: [googleWorker],
+    critic: NEON_GOOGLE_CRITIC,
+    arbiter: NEON_GOOGLE_CRITIC,
+    allowSameFamily: true,
+    spawn: async () => ({ threadId: 'thr_samefamily1' }),
+  });
+  assert.equal(spawned.outcome, 'spawned', spawned.reason ?? '');
+  assert.equal(spawned.threadId, 'thr_samefamily1');
+
+  // Default exported allowSameFamily flag on selector module is strictly false.
+  assert.equal(selector.allowSameFamily, false);
+  assert.equal(selector.policyAllowsSameFamily(strictPolicy), false);
+  assert.equal(selector.policyAllowsSameFamily(allowPolicy), true);
+});

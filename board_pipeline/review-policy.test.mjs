@@ -550,7 +550,12 @@ test('reviewPanelPolicy: allowSameFamily and preferredSecondarySeats validation 
     { preferredSecondarySeats: [{ ...reviewPolicy.NEON_CRITIC, extra: true }] },
     { preferredSecondarySeats: [null] },
     { unknownKey: true },
+    { mode: undefined },
+    { size: undefined },
+    { mode: undefined, size: undefined },
   ]) {
     assert.throws(() => reviewPolicy.reviewPanelPolicy(bad), /review_panel_policy_invalid/, JSON.stringify(bad));
   }
+  assert.deepEqual(reviewPolicy.reviewPanelPolicy(), { mode: 'dynamic', size: 2 });
+  assert.deepEqual(reviewPolicy.reviewPanelPolicy(undefined), { mode: 'dynamic', size: 2 });
 });

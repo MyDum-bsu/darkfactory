@@ -42,6 +42,15 @@ export function needsPanel(risk) {
 
 const seatKey = s => `${s.provider}\0${s.model}`;
 const isApprovedCritic = s => isAgyReview(s) || isDevinReview(s) || isLegacyPiReview(s) || isSubscriptionPiReview(s);
+function triadOverlapsFamily({ executor, critic, arbiter }) {
+  try {
+    assertTriadIndependent({ executor, critic, arbiter }, { allowSameFamily: false });
+    return false;
+  } catch (err) {
+    return err instanceof ReviewDenied &&
+      ['review_same_family', 'arbiter_family_not_independent'].includes(err.reason);
+  }
+}
 
 // size is the width when expanded. Primary and arbiter pins are never rerouted
 // to fit a width; an unsatisfiable policy is a denial, not a smaller panel.
@@ -261,6 +270,12 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
         : 'ESCALATE';
     }
     const arbiterUnavailableFallback = arbitration?.decision === 'hold' && arbitration?.reason === 'arbiter_unavailable';
+    const arbitrationArbiter = arbitration?.receipt?.arbiter ?? arbiter;
+    const arbitrationSameFamily = Boolean(
+      arbitration && !arbiterUnavailableFallback && policy.allowSameFamily === true &&
+      seats.some(seat => triadOverlapsFamily({ executor, critic: seat, arbiter: arbitrationArbiter })),
+    );
+    const sameFamilyReview = reviews.some(r => r.same_family_review === true) || arbitrationSameFamily;
     return { ...anchor, status, verdict: verdicts[status], findings: status === 'PASS' ? [] : findings,
       summary: arbiterUnavailableFallback
         ? `Arbiter unavailable; enforcing ${findings.length} evidenced P1 finding(s) as REWORK.`
@@ -268,7 +283,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
           reviews.find(r => r.status === status)?.summary ?? anchor.summary,
       excerpt: status === 'PASS' ? undefined : arbitration?.directive ?? objections.find(r => r.excerpt)?.excerpt,
       severity_gated: reviews.some(r => r.severity_gated), sidecar_findings: soft,
-      ...(reviews.some(r => r.same_family_review === true) ? { same_family_review: true } : {}),
+      ...(sameFamilyReview ? { same_family_review: true } : {}),
       usage: sumUsages(reviews.map(r => r.usage)),
       panel: { mode: policy.mode, seats, reviews, ...(arbitration && { arbitration }) } };
   };

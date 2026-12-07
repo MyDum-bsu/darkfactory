@@ -563,3 +563,39 @@ test('operator allowSameFamily and preferredSecondarySeats: strict default, pref
   assert.equal(seat2.isolation, NEON_ISOLATION);
   assert.equal(seat2.same_family_review, true);
 });
+
+test('P2 #1: panel receipt stamps same_family_review: true when arbitration runs with overlapping family under allowSameFamily: true', async () => {
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const panelBinding = { ...binding, executor: googleWorker };
+
+  // Both review seats are cross-family (cognition + deepseek), neither stamps same_family_review,
+  // but arbiter is NEON_CRITIC (google == googleWorker) under allowSameFamily: true.
+  const runSameFamilyArb = isolatedReviewPanelRunner({
+    makePrimary: () => async (_, { review }) => ({ ...vote(review, 'PASS', []), isolation: DEVIN_ISOLATION }),
+    makePi: () => async (_, { review }) => ({ ...vote(review, 'REWORK', [bug]), excerpt: 'concrete P1 objection' }),
+    makeArbiter: () => async () => ({
+      decision: 'accept_with_notes',
+      notes: 'resolved by same-family arbiter under operator allowSameFamily',
+      acceptor_score: 4,
+      rationale: 'P1 objection addressed by invariant check.',
+      subject_digest,
+    }),
+  });
+  const sameArbReceipt = await runSameFamilyArb(panelBinding, {
+    review: DEVIN_SWE_CRITIC,
+    arbiter: NEON_CRITIC,
+    reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [DEEPSEEK_PI_CRITIC] },
+  });
+  assert.equal(sameArbReceipt.status, 'PASS');
+  assert.equal(sameArbReceipt.panel.reviews.every(r => r.same_family_review !== true), true);
+  assert.equal(sameArbReceipt.same_family_review, true);
+
+  // Control: strictly cross-family arbiter (DEVIN_OPUS_CRITIC -> anthropic) does NOT stamp same_family_review.
+  const crossArbReceipt = await runSameFamilyArb(panelBinding, {
+    review: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [DEEPSEEK_PI_CRITIC] },
+  });
+  assert.equal(crossArbReceipt.status, 'PASS');
+  assert.equal(crossArbReceipt.same_family_review, undefined);
+});

@@ -48,7 +48,10 @@ export async function operatorReviewSetup(policy, { env = process.env } = {}) {
     if (!isAbsolute(path ?? '')) throw new Error(`Missing operator review skill: ${skill}`);
     return realpath(path);
   }));
-  workerSelector.assertTriadIndependent({ executor: policy.bb, critic, arbiter });
+  workerSelector.assertTriadIndependent(
+    { executor: policy.bb, critic, arbiter },
+    { allowSameFamily: workerSelector.policyAllowsSameFamily(policy) },
+  );
   return { critic, arbiter, neon, devin, skills: skills ?? [], skillPaths };
 }
 
