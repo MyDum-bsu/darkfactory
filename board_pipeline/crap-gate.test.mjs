@@ -122,3 +122,14 @@ test("CRAP: summarizeMandatoryProofFailure returns failing CRAP functions and mu
   assert.equal(summary.crap.failedFunctions[0].legacyBaseComplexity, 41);
   assert.deepEqual(summary.mutation, { ok: false, killed: 7, total: 10, rate: 0.7 });
 });
+
+test("CRAP: crap_baseline_invalid surfaces failing test names when provided by the runner", async () => {
+  const { evaluateCrapGate } = await import(gate);
+  const file = { path: "a.js", source: "function f(x) { return x; }", hunks: [[1, 1]] };
+  await assert.rejects(
+    evaluateCrapGate({ files: [file] }, async () => ({
+      exit: 1, passed: 10, failedTests: ["telemetry merges dynamic slots"],
+    })),
+    /crap_baseline_invalid: telemetry merges dynamic slots/,
+  );
+});
