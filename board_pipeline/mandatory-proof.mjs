@@ -134,7 +134,7 @@ export async function mandatoryProof(binding, profile, io) {
     if (plan.high) {
       proof.required.push('mutation');
       if (proof.crap.ok) proof.mutation = await runGateJob(job, (subject, run) =>
-        evaluateMutationGate({ ...subject, riskLevel: 'high' }, run), io);
+        evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency: 4 }, run), io);
     }
   }
   const models = plan.changedPaths.filter(p => p.endsWith('.tla'));

@@ -133,3 +133,43 @@ test("CRAP: crap_baseline_invalid surfaces failing test names when provided by t
     /crap_baseline_invalid: telemetry merges dynamic slots/,
   );
 });
+
+test("CRAP/runGateJob: classifies mutant container timeout/OOM as killedByTimeout while baseline still fails closed", async t => {
+  const { runGateJob } = await import(gate);
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), "mut-timeout-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, "repo"), journal = join(root, "journal");
+  await mkdir(worktree); await mkdir(journal);
+  const git = async (...args) => (await exec("git", ["-C", worktree, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...args])).stdout.trim();
+  await git("init", "-q"); await git("commit", "--allow-empty", "-qm", "base");
+  const base_sha = await git("rev-parse", "HEAD");
+  await writeFile(join(worktree, "loop.mjs"), "export const f = x => x > 0;\n");
+  await git("add", "."); await git("commit", "-qm", "cand");
+  const job = { worktree, journal, base_sha, candidate_sha: await git("rev-parse", "HEAD"), task_id: "9001",
+    image: `sha256:${"b".repeat(64)}`, tests: ["loop.test.mjs"], timeoutMs: 120000 };
+  let call = 0;
+  const observedTimeouts = [];
+  const execDocker = async (bin, args, opts) => {
+    if (args[0] === "info") return { stdout: "[\"name=rootless\"]" };
+    if (args[0] === "rm") return { stdout: "" };
+    call++;
+    observedTimeouts.push(opts?.timeout);
+    if (call === 1) return { stdout: JSON.stringify({ passed: 3, assertionFailure: false }) + "\n", stderr: "" };
+    throw Object.assign(new Error("Command timed out"), { killed: true, signal: "SIGTERM", code: null, stdout: "", stderr: "" });
+  };
+  const out = await runGateJob(job, async (_subject, run) => {
+    const base = await run({});
+    const mut = await run({ mutant: { path: "loop.mjs", line: 1, original: ">", replacement: ">=" }, preload: "" });
+    return { ok: true, base, mut };
+  }, { execDocker });
+  assert.equal(out.base.exit, 0);
+  assert.equal(out.mut.exit, 1);
+  assert.equal(out.mut.killedByTimeout, true);
+  assert.ok(observedTimeouts[1] <= 30000, `expected tight mutant timeout <=30s, got ${observedTimeouts[1]}`);
+});

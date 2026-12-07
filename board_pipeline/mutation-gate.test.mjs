@@ -136,3 +136,34 @@ test('mutation: mutant-induced domain Error inside test body counts as killed wh
   }
   assert.equal(outSyn.assertionFailure, false);
 });
+
+test("mutation: infinite-loop timeout or OOM on a mutant counts as killed while baseline stays strict", async () => {
+  const { evaluateMutationGate } = await import(gate);
+  const report = await evaluateMutationGate({ files, riskLevel: "high", concurrency: 3 }, async ({ mutant }) => {
+    if (!mutant) return { exit: 0, passed: 5 };
+    return { exit: 1, assertionFailure: false, killedByTimeout: true };
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.total, 5);
+  assert.equal(report.killed, 5);
+});
+
+test("mutation: bounded concurrency preserves deterministic mutant order and stops on invalid runner error", async () => {
+  const { evaluateMutationGate } = await import(gate);
+  let active = 0, peak = 0;
+  const report = await evaluateMutationGate({ files, riskLevel: "high", concurrency: 3 }, async ({ mutant }) => {
+    if (!mutant) return { exit: 0, passed: 5 };
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise(r => setTimeout(r, 15));
+    active--;
+    return { exit: 1, assertionFailure: true };
+  });
+  assert.ok(peak >= 2 && peak <= 3, `expected bounded concurrency 2..3, got ${peak}`);
+  assert.equal(report.total, 5);
+  assert.equal(report.killed, 5);
+  assert.deepEqual(
+    report.results.map(r => r.start),
+    [...report.results.map(r => r.start)].sort((a, b) => a - b),
+  );
+});

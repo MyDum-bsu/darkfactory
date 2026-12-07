@@ -428,11 +428,13 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
         '--workdir', posix.join('/candidate', cwd), image, ...argv];
       let output;
       let exit = 0;
+      let timedOut = false;
       await beforeEffect?.();
       try {
         const run = await dockerExec('docker', args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
         output = `${run.stdout}${run.stderr}`;
       } catch (error) {
+        timedOut = error?.killed === true && (error?.signal === 'SIGTERM' || error?.signal === 'SIGKILL');
         exit = typeof error.code === 'number' ? error.code : null;
         output = `${error.stdout ?? ''}${error.stderr ?? ''}`;
       } finally {
@@ -442,6 +444,7 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
       await writeFile(join(journal, file), output, { flag: 'wx', mode: 0o600 });
       return {
         sha: handoff.candidate_sha, ok: exit === 0,
+        ...(timedOut ? { timedOut: true } : {}),
         evidence: { file, sha256: createHash('sha256').update(output).digest('hex'), exit },
       };
     } finally {

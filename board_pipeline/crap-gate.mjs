@@ -256,19 +256,34 @@ export async function runGateJob(job, evaluate, options) {
     const subject = await diffSubject(job, root);
     const check = offlineDockerRunner(job.journal, options);
     const evidence = [];
+    let baselineMs = null;
     const gate = await evaluate(subject, async request => {
+      const isMutant = request?.mutant !== undefined;
+      const timeoutMs = isMutant && baselineMs !== null
+        ? Math.min(job.timeoutMs, Math.max(20_000, Math.ceil(baselineMs * 5)))
+        : job.timeoutMs;
+      const startedAt = Date.now();
       const result = await check(job, { l1Profile: job.l1Profile ?? 'node', check: {
-        cwd: '.', image: job.image, timeoutMs: job.timeoutMs, mounts: job.mounts,
+        cwd: '.', image: job.image, timeoutMs, mounts: job.mounts,
         argv: nodeTestArgv(job.tests, request),
       } });
+      const elapsedMs = Date.now() - startedAt;
       if (result.sha !== job.candidate_sha) fail('gate_subject_mismatch');
       evidence.push(result.evidence);
       const log = await readFile(join(job.journal, result.evidence.file), 'utf8');
-      if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
       const lastLine = log.trimEnd().split('\n').at(-1) ?? '';
+      const mutantHungOrOom = isMutant && (
+        result.timedOut === true ||
+        result.evidence.exit === 124 ||
+        result.evidence.exit === 137 ||
+        (result.evidence.exit === 1 && !lastLine && elapsedMs >= timeoutMs * 0.9)
+      );
+      if (mutantHungOrOom) return { exit: 1, assertionFailure: true, killedByTimeout: true };
+      if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
       if (!lastLine) fail('gate_report_missing');
       let report;
       try { report = JSON.parse(lastLine); } catch { fail('gate_report_invalid'); }
+      if (!isMutant && result.evidence.exit === 0 && baselineMs === null) baselineMs = Math.max(1000, elapsedMs);
       return { ...report, exit: result.evidence.exit };
     });
     return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };
