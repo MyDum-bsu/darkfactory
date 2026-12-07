@@ -491,8 +491,11 @@ function isStrictlyPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
-function normalizeShellContinuations(text) {
-  return text.replace(/\\\r?\n/g, ' ');
+function shellContinuationVariants(text) {
+  if (text.indexOf('\\') === -1 || !/\\\r?\n/.test(text)) return [text];
+  const posix = text.replace(/\\\r?\n/g, '');
+  const spaced = text.replace(/\\\r?\n/g, ' ');
+  return [text, posix, spaced];
 }
 
 function canaryErrorMessage(err, fallback) {
@@ -501,12 +504,26 @@ function canaryErrorMessage(err, fallback) {
   return fallback;
 }
 
+function readOwnDataProp(obj, key) {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc || typeof desc.get === 'function' || typeof desc.set === 'function') {
+    return { present: false, accessor: Boolean(desc), enumerable: false, value: undefined };
+  }
+  return { present: true, accessor: false, enumerable: Boolean(desc.enumerable), value: desc.value };
+}
+
 function canaryTargetId(target) {
   if (typeof target === 'string' && target.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(target)) {
     return target.trim();
   }
   if (isStrictlyPlainObject(target)) {
-    const raw = target.id ?? target.name;
+    const idProp = readOwnDataProp(target, 'id');
+    if (idProp.accessor) return null;
+    const nameProp = readOwnDataProp(target, 'name');
+    if (nameProp.accessor) return null;
+    const raw = (idProp.present && idProp.enumerable && idProp.value !== undefined && idProp.value !== null)
+      ? idProp.value
+      : (nameProp.present && nameProp.enumerable ? nameProp.value : undefined);
     if (typeof raw === 'string' && raw.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(raw)) {
       return raw.trim();
     }
@@ -519,7 +536,17 @@ function canaryReleaseId(releaseRef) {
     return releaseRef.trim();
   }
   if (isStrictlyPlainObject(releaseRef)) {
-    const raw = releaseRef.ref ?? releaseRef.sha ?? releaseRef.id;
+    const refProp = readOwnDataProp(releaseRef, 'ref');
+    if (refProp.accessor) return null;
+    const shaProp = readOwnDataProp(releaseRef, 'sha');
+    if (shaProp.accessor) return null;
+    const idProp = readOwnDataProp(releaseRef, 'id');
+    if (idProp.accessor) return null;
+    const raw = (refProp.present && refProp.enumerable && refProp.value !== undefined && refProp.value !== null)
+      ? refProp.value
+      : (shaProp.present && shaProp.enumerable && shaProp.value !== undefined && shaProp.value !== null)
+        ? shaProp.value
+        : (idProp.present && idProp.enumerable ? idProp.value : undefined);
     if (typeof raw === 'string' && raw.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(raw)) {
       return raw.trim();
     }
@@ -537,22 +564,24 @@ function recordBooleanRedStopFlag(key, val, hits) {
   if (key === 'secretLeak') hits.add('secret_leak');
 }
 
-const INTRINSIC_BINARY_VIEW_PROTOTYPES = Object.freeze(new Set([
-  Buffer.prototype,
-  Uint8Array.prototype,
-  Int8Array.prototype,
-  Uint8ClampedArray.prototype,
-  Int16Array.prototype,
-  Uint16Array.prototype,
-  Int32Array.prototype,
-  Uint32Array.prototype,
-  Float32Array.prototype,
-  Float64Array.prototype,
-  BigInt64Array.prototype,
-  BigUint64Array.prototype,
-  DataView.prototype,
-  ...(typeof globalThis.Float16Array === 'function' ? [globalThis.Float16Array.prototype] : []),
-]));
+const INTRINSIC_BINARY_VIEW_CONSTRUCTORS = new Map([
+  [Buffer.prototype, ab => Buffer.from(ab)],
+  [Uint8Array.prototype, ab => new Uint8Array(ab)],
+  [Int8Array.prototype, ab => new Int8Array(ab)],
+  [Uint8ClampedArray.prototype, ab => new Uint8ClampedArray(ab)],
+  [Int16Array.prototype, ab => new Int16Array(ab)],
+  [Uint16Array.prototype, ab => new Uint16Array(ab)],
+  [Int32Array.prototype, ab => new Int32Array(ab)],
+  [Uint32Array.prototype, ab => new Uint32Array(ab)],
+  [Float32Array.prototype, ab => new Float32Array(ab)],
+  [Float64Array.prototype, ab => new Float64Array(ab)],
+  [BigInt64Array.prototype, ab => new BigInt64Array(ab)],
+  [BigUint64Array.prototype, ab => new BigUint64Array(ab)],
+  [DataView.prototype, ab => new DataView(ab)],
+  ...(typeof globalThis.Float16Array === 'function'
+    ? [[globalThis.Float16Array.prototype, ab => new globalThis.Float16Array(ab)]]
+    : []),
+]);
 
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer').get;
@@ -563,14 +592,56 @@ const DATA_VIEW_BUFFER_GETTER = Object.getOwnPropertyDescriptor(DataView.prototy
 const DATA_VIEW_BYTE_OFFSET_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
 const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
 const ARRAY_BUFFER_DETACHED_GETTER = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get ?? null;
+const ARRAY_BUFFER_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 
 const URL_HREF_GETTER = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
-const URL_SEARCH_PARAMS_SIZE_GETTER = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size')?.get ?? null;
-const HEADERS_HAS = typeof globalThis.Headers === 'function' ? globalThis.Headers.prototype.has : null;
-const ABORT_CONTROLLER_SIGNAL_GETTER = typeof globalThis.AbortController === 'function'
-  ? Object.getOwnPropertyDescriptor(globalThis.AbortController.prototype, 'signal')?.get ?? null : null;
-const ABORT_SIGNAL_ABORTED_GETTER = typeof globalThis.AbortSignal === 'function'
-  ? Object.getOwnPropertyDescriptor(globalThis.AbortSignal.prototype, 'aborted')?.get ?? null : null;
+
+function resolvePrototypeGetter(ctorName, prop) {
+  const ctor = globalThis[ctorName];
+  if (typeof ctor !== 'function' || !ctor.prototype) return null;
+  const getter = Object.getOwnPropertyDescriptor(ctor.prototype, prop)?.get;
+  if (typeof getter !== 'function') return null;
+  try {
+    getter.call({});
+    return null;
+  } catch {
+    return getter;
+  }
+}
+
+function resolvePrototypeSymbolGetters(ctorName) {
+  const ctor = globalThis[ctorName];
+  if (typeof ctor !== 'function' || !ctor.prototype) return [];
+  const getters = [];
+  for (const sym of Object.getOwnPropertySymbols(ctor.prototype)) {
+    const getter = Object.getOwnPropertyDescriptor(ctor.prototype, sym)?.get;
+    if (typeof getter !== 'function') continue;
+    try {
+      getter.call({});
+    } catch {
+      getters.push(getter);
+    }
+  }
+  return getters;
+}
+
+const HOST_INTERNAL_BRAND_PROBES = Object.freeze([
+  URL_HREF_GETTER,
+  resolvePrototypeGetter('URLSearchParams', 'size'),
+  ...resolvePrototypeSymbolGetters('Headers'),
+  resolvePrototypeGetter('AbortController', 'signal'),
+  resolvePrototypeGetter('AbortSignal', 'aborted'),
+  resolvePrototypeGetter('CompressionStream', 'readable'),
+  resolvePrototypeGetter('DecompressionStream', 'readable'),
+  resolvePrototypeGetter('TextEncoderStream', 'readable'),
+  resolvePrototypeGetter('TextDecoderStream', 'readable'),
+  resolvePrototypeGetter('CountQueuingStrategy', 'highWaterMark'),
+  resolvePrototypeGetter('ByteLengthQueuingStrategy', 'highWaterMark'),
+  resolvePrototypeGetter('ReadableStream', 'locked'),
+  resolvePrototypeGetter('WritableStream', 'locked'),
+  resolvePrototypeGetter('TransformStream', 'readable'),
+  resolvePrototypeGetter('Blob', 'size'),
+].filter(Boolean));
 
 function hasUrlInternalBrand(value) {
   try {
@@ -582,18 +653,11 @@ function hasUrlInternalBrand(value) {
 }
 
 function hasHostInternalBrand(value) {
-  if (hasUrlInternalBrand(value)) return true;
-  if (URL_SEARCH_PARAMS_SIZE_GETTER) {
-    try { URL_SEARCH_PARAMS_SIZE_GETTER.call(value); return true; } catch {}
-  }
-  if (HEADERS_HAS) {
-    try { HEADERS_HAS.call(value, 'x'); return true; } catch {}
-  }
-  if (ABORT_CONTROLLER_SIGNAL_GETTER) {
-    try { ABORT_CONTROLLER_SIGNAL_GETTER.call(value); return true; } catch {}
-  }
-  if (ABORT_SIGNAL_ABORTED_GETTER) {
-    try { ABORT_SIGNAL_ABORTED_GETTER.call(value); return true; } catch {}
+  for (let i = 0; i < HOST_INTERNAL_BRAND_PROBES.length; i++) {
+    try {
+      HOST_INTERNAL_BRAND_PROBES[i].call(value);
+      return true;
+    } catch {}
   }
   return false;
 }
@@ -615,11 +679,60 @@ function isArrayBufferDetached(ab) {
   return ARRAY_BUFFER_DETACHED_GETTER ? ARRAY_BUFFER_DETACHED_GETTER.call(ab) : false;
 }
 
+function copyArrayBufferSlice(buf, byteOffset, byteLength) {
+  const freshAb = new ArrayBuffer(byteLength);
+  if (byteLength > 0) {
+    new Uint8Array(freshAb).set(new Uint8Array(buf, byteOffset, byteLength));
+  }
+  return freshAb;
+}
+
+function inspectAndCloneBinary(value) {
+  if (value === null || typeof value !== 'object' || utilTypes.isProxy(value)) return null;
+  const proto = Object.getPrototypeOf(value);
+  if (ArrayBuffer.isView(value)) {
+    const ctor = INTRINSIC_BINARY_VIEW_CONSTRUCTORS.get(proto);
+    if (!ctor) return null;
+    try {
+      const isDataView = proto === DataView.prototype;
+      const buf = isDataView ? DATA_VIEW_BUFFER_GETTER.call(value) : TYPED_ARRAY_BUFFER_GETTER.call(value);
+      if (!utilTypes.isArrayBuffer(buf) ||
+          Object.getPrototypeOf(buf) !== ArrayBuffer.prototype ||
+          isArrayBufferDetached(buf)) {
+        return null;
+      }
+      const byteOffset = isDataView ? DATA_VIEW_BYTE_OFFSET_GETTER.call(value) : TYPED_ARRAY_BYTE_OFFSET_GETTER.call(value);
+      const byteLength = isDataView ? DATA_VIEW_BYTE_LENGTH_GETTER.call(value) : TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value);
+      const freshAb = copyArrayBufferSlice(buf, byteOffset, byteLength);
+      return {
+        decoded: Buffer.from(freshAb).toString('utf8'),
+        clone: ctor(freshAb),
+      };
+    } catch {
+      return null;
+    }
+  }
+  if (utilTypes.isArrayBuffer(value) && proto === ArrayBuffer.prototype) {
+    if (isArrayBufferDetached(value)) return null;
+    try {
+      const byteLength = ARRAY_BUFFER_BYTE_LENGTH_GETTER.call(value);
+      const freshAb = copyArrayBufferSlice(value, 0, byteLength);
+      return {
+        decoded: Buffer.from(freshAb).toString('utf8'),
+        clone: freshAb,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function decodeBinaryPayload(value) {
   if (value === null || typeof value !== 'object' || utilTypes.isProxy(value)) return null;
   const proto = Object.getPrototypeOf(value);
   if (ArrayBuffer.isView(value)) {
-    if (!INTRINSIC_BINARY_VIEW_PROTOTYPES.has(proto)) return null;
+    if (!INTRINSIC_BINARY_VIEW_CONSTRUCTORS.has(proto)) return null;
     try {
       const isDataView = proto === DataView.prototype;
       const buf = isDataView ? DATA_VIEW_BUFFER_GETTER.call(value) : TYPED_ARRAY_BUFFER_GETTER.call(value);
@@ -668,7 +781,7 @@ function inspectOwnDataProperty(key, val, out, hits, seen, depth) {
     const valDecoded = decodeBinaryPayload(val);
     if (valDecoded !== null) out.push(`${key}=${valDecoded}`);
   }
-  collectRedStopSignals(val, out, hits, seen, depth + 1);
+  return sanitizeAndCollectRedStopSignals(val, out, hits, seen, depth + 1);
 }
 
 function inspectContainerExtraProps(value, allowedIndexLength, out, hits, seen, depth) {
@@ -698,74 +811,82 @@ function inspectContainerExtraProps(value, allowedIndexLength, out, hits, seen, 
   }
 }
 
-function collectRedStopSignals(value, out, hits, seen, depth = 0) {
-  if (value === null || value === undefined) return;
+function sanitizeAndCollectRedStopSignals(value, out, hits, seen, depth = 0) {
+  if (value === null || value === undefined) return value;
   if (depth > CANARY_MAX_TRAVERSAL_DEPTH) {
     hits.add('red_stop_uninspectable');
-    return;
+    return undefined;
   }
   if (typeof value === 'string') {
     out.push(value);
-    return;
+    return value;
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return;
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (typeof value === 'bigint') {
     out.push(String(value));
-    return;
+    return value;
   }
   if (typeof value !== 'object') {
     hits.add('red_stop_uninspectable');
-    return;
+    return undefined;
   }
   if (utilTypes.isProxy(value)) {
     hits.add('red_stop_uninspectable');
-    return;
+    return undefined;
   }
-  if (seen.has(value)) return;
-  seen.add(value);
+  if (seen.has(value)) return seen.get(value);
   const proto = Object.getPrototypeOf(value);
   if (ArrayBuffer.isView(value) || utilTypes.isAnyArrayBuffer(value)) {
-    const decoded = decodeBinaryPayload(value);
-    if (decoded === null) {
+    const inspected = inspectAndCloneBinary(value);
+    if (inspected === null) {
       hits.add('red_stop_uninspectable');
-      return;
+      seen.set(value, undefined);
+      return undefined;
     }
-    out.push(decoded);
+    out.push(inspected.decoded);
+    seen.set(value, inspected.clone);
     const allowedIndexLength = ArrayBuffer.isView(value) && proto !== DataView.prototype
       ? TYPED_ARRAY_LENGTH_GETTER.call(value)
       : null;
     inspectContainerExtraProps(value, allowedIndexLength, out, hits, seen, depth);
-    return;
+    return inspected.clone;
   }
   if (utilTypes.isDate(value)) {
     if (proto !== Date.prototype) {
       hits.add('red_stop_uninspectable');
-      return;
+      seen.set(value, undefined);
+      return undefined;
     }
     const time = Date.prototype.getTime.call(value);
     if (Number.isFinite(time)) out.push(Date.prototype.toISOString.call(value));
+    const clone = new Date(time);
+    seen.set(value, clone);
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
-    return;
+    return clone;
   }
-  if (value instanceof URL) {
-    if (proto !== URL.prototype) {
-      hits.add('red_stop_uninspectable');
-      return;
-    }
+  if (proto === URL.prototype && hasUrlInternalBrand(value)) {
+    let href;
     try {
-      out.push(URL_HREF_GETTER.call(value));
+      href = URL_HREF_GETTER.call(value);
     } catch {
       hits.add('red_stop_uninspectable');
-      return;
+      seen.set(value, undefined);
+      return undefined;
     }
+    out.push(href);
+    const clone = new URL(href);
+    seen.set(value, clone);
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
-    return;
+    return clone;
   }
   if (Array.isArray(value)) {
     if (proto !== Array.prototype) {
       hits.add('red_stop_uninspectable');
-      return;
+      seen.set(value, undefined);
+      return undefined;
     }
+    const clone = [];
+    seen.set(value, clone);
     if (Object.getOwnPropertySymbols(value).length > 0) {
       hits.add('red_stop_uninspectable');
     }
@@ -786,20 +907,41 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
           const itemDecoded = decodeBinaryPayload(item);
           if (itemDecoded !== null) joinedParts.push(itemDecoded);
         }
-        collectRedStopSignals(item, out, hits, seen, depth + 1);
+        const clonedItem = sanitizeAndCollectRedStopSignals(item, out, hits, seen, depth + 1);
+        if (desc.enumerable) {
+          Object.defineProperty(clone, key, {
+            value: clonedItem,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
       } else {
         hits.add('red_stop_uninspectable');
         inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
       }
     }
+    if (value.length > 0 && clone.length < value.length) {
+      const lastIdx = String(value.length - 1);
+      Object.defineProperty(clone, lastIdx, {
+        value: undefined,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      delete clone[lastIdx];
+    }
     if (joinedParts.length > 1) out.push(joinedParts.join(' '));
-    return;
+    return clone;
   }
   if (utilTypes.isSet(value)) {
     if (proto !== Set.prototype) {
       hits.add('red_stop_uninspectable');
-      return;
+      seen.set(value, undefined);
+      return undefined;
     }
+    const clone = new Set();
+    seen.set(value, clone);
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     const joinedParts = [];
     for (const item of Set.prototype.values.call(value)) {
@@ -809,16 +951,20 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
         const itemDecoded = decodeBinaryPayload(item);
         if (itemDecoded !== null) joinedParts.push(itemDecoded);
       }
-      collectRedStopSignals(item, out, hits, seen, depth + 1);
+      const clonedItem = sanitizeAndCollectRedStopSignals(item, out, hits, seen, depth + 1);
+      Set.prototype.add.call(clone, clonedItem);
     }
     if (joinedParts.length > 1) out.push(joinedParts.join(' '));
-    return;
+    return clone;
   }
   if (utilTypes.isMap(value)) {
     if (proto !== Map.prototype) {
       hits.add('red_stop_uninspectable');
-      return;
+      seen.set(value, undefined);
+      return undefined;
     }
+    const clone = new Map();
+    seen.set(value, clone);
     inspectContainerExtraProps(value, null, out, hits, seen, depth);
     for (const [key, val] of Map.prototype.entries.call(value)) {
       const keyStr = typeof key === 'string' ? key
@@ -836,18 +982,27 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
       } else {
         hits.add('red_stop_uninspectable');
       }
-      collectRedStopSignals(key, out, hits, seen, depth + 1);
-      collectRedStopSignals(val, out, hits, seen, depth + 1);
+      const clonedKey = sanitizeAndCollectRedStopSignals(key, out, hits, seen, depth + 1);
+      const clonedVal = sanitizeAndCollectRedStopSignals(val, out, hits, seen, depth + 1);
+      Map.prototype.set.call(clone, clonedKey, clonedVal);
     }
-    return;
+    return clone;
   }
-  if (!isStrictlyPlainObject(value) || hasHostInternalBrand(value) || isDisallowedUtilType(value)) {
+  if (!isStrictlyPlainObject(value) || isDisallowedUtilType(value)) {
     hits.add('red_stop_uninspectable');
-    return;
+    seen.set(value, undefined);
+    return undefined;
   }
-  if (Object.getOwnPropertySymbols(value).length > 0) {
+  const hasOwnSymbols = Object.getOwnPropertySymbols(value).length > 0;
+  if (hasOwnSymbols) {
     hits.add('red_stop_uninspectable');
+  } else if (hasHostInternalBrand(value)) {
+    hits.add('red_stop_uninspectable');
+    seen.set(value, undefined);
+    return undefined;
   }
+  const clone = proto === null ? Object.create(null) : {};
+  seen.set(value, clone);
   for (const key of Object.getOwnPropertyNames(value)) {
     const desc = Object.getOwnPropertyDescriptor(value, key);
     if (!desc || typeof desc.get === 'function' || typeof desc.set === 'function') {
@@ -856,124 +1011,117 @@ function collectRedStopSignals(value, out, hits, seen, depth = 0) {
     }
     if (!desc.enumerable) {
       hits.add('red_stop_uninspectable');
+      inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
+      continue;
     }
-    inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
+    const clonedVal = inspectOwnDataProperty(key, desc.value, out, hits, seen, depth);
+    Object.defineProperty(clone, key, {
+      value: clonedVal,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
+  return clone;
 }
 
-function verifyStructuredCloneableWithoutUrls(root) {
-  // Single O(N) pass over an already-validated acyclic, proxy-free, getter-free graph:
-  // clones maximal URL-free subtrees so WebIDL host objects with swapped prototypes
-  // (e.g. Headers, URLSearchParams, FormData, Request, Response, streams) fail closed
-  // even while legitimate URL instances elsewhere in the graph remain allowed.
-  const containsUrl = new Map();
-  function markUrls(node) {
-    if (node === null || typeof node !== 'object') return false;
-    if (containsUrl.has(node)) return containsUrl.get(node);
-    if (Object.getPrototypeOf(node) === URL.prototype && hasUrlInternalBrand(node)) {
-      containsUrl.set(node, true);
-      return true;
-    }
-    let has = false;
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) {
-        if (markUrls(node[i])) has = true;
-      }
-    } else if (Object.getPrototypeOf(node) === Map.prototype && utilTypes.isMap(node)) {
-      for (const [k, v] of Map.prototype.entries.call(node)) {
-        if (markUrls(k) || markUrls(v)) has = true;
-      }
-    } else if (Object.getPrototypeOf(node) === Set.prototype && utilTypes.isSet(node)) {
-      for (const v of Set.prototype.values.call(node)) {
-        if (markUrls(v)) has = true;
-      }
-    } else if (isStrictlyPlainObject(node)) {
-      for (const key of Object.getOwnPropertyNames(node)) {
-        if (markUrls(node[key])) has = true;
-      }
-    }
-    containsUrl.set(node, has);
-    return has;
-  }
-  function check(node) {
-    if (node === null || typeof node !== 'object') return;
-    if (!containsUrl.get(node)) {
-      structuredClone(node);
-      return;
-    }
-    if (Object.getPrototypeOf(node) === URL.prototype && hasUrlInternalBrand(node)) return;
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) check(node[i]);
-    } else if (Object.getPrototypeOf(node) === Map.prototype && utilTypes.isMap(node)) {
-      for (const [k, v] of Map.prototype.entries.call(node)) { check(k); check(v); }
-    } else if (Object.getPrototypeOf(node) === Set.prototype && utilTypes.isSet(node)) {
-      for (const v of Set.prototype.values.call(node)) check(v);
-    } else if (isStrictlyPlainObject(node)) {
-      for (const key of Object.getOwnPropertyNames(node)) check(node[key]);
-    }
-  }
-  markUrls(root);
-  check(root);
-}
-
-function detectRedStops(target, releaseRef) {
+function inspectAndSanitizeCanaryInputs(target, releaseRef) {
   const hits = new Set();
   const strings = [];
-  const seen = new Set();
-  collectRedStopSignals(target, strings, hits, seen, 0);
-  collectRedStopSignals(releaseRef, strings, hits, seen, 0);
+  const seen = new Map();
+  const sanitizedTarget = sanitizeAndCollectRedStopSignals(target, strings, hits, seen, 0);
+  const sanitizedReleaseRef = sanitizeAndCollectRedStopSignals(releaseRef, strings, hits, seen, 0);
   if (!hits.has('red_stop_uninspectable')) {
-    // O(N) passes after safe graph validation catch any remaining uncloneable
-    // V8/WebIDL internal-slot objects (WeakRef, FinalizationRegistry, ArrayIterator,
-    // Headers, URLSearchParams, etc.) even if prototype was swapped to Object.prototype.
+    // Defense-in-depth O(N) pass after safe graph validation catches any
+    // remaining unserializable V8 internal-slot objects (e.g. WeakRef,
+    // FinalizationRegistry, ArrayIterator, Generator) even if their prototype
+    // was swapped to Object.prototype.
     try {
       v8Serialize(target);
       v8Serialize(releaseRef);
-      verifyStructuredCloneableWithoutUrls(target);
-      verifyStructuredCloneableWithoutUrls(releaseRef);
     } catch {
       hits.add('red_stop_uninspectable');
     }
   }
   for (const text of strings) {
-    const shellText = normalizeShellContinuations(text);
+    const variants = shellContinuationVariants(text);
     for (const [label, rule] of CANARY_RED_STOP_RULES) {
       if (hits.has(label)) continue;
-      if (matchesRule(rule, text) || (shellText !== text && matchesRule(rule, shellText))) {
+      if (variants.some(variant => matchesRule(rule, variant))) {
         hits.add(label);
       }
     }
     if (!hits.has('destructive_schema_drop')) {
-      if (matchesAnySqlRedStop(text) || (shellText !== text && matchesAnySqlRedStop(shellText))) {
+      if (variants.some(variant => matchesAnySqlRedStop(variant))) {
         hits.add('destructive_schema_drop');
       }
     }
   }
-  return [...hits].sort();
+  return {
+    detectedRedStops: [...hits].sort(),
+    sanitizedTarget,
+    sanitizedReleaseRef,
+  };
 }
 
 function isValidOwnerApprovalReceipt(receipt, targetId, releaseId, detectedRedStops) {
+  if (targetId === null || releaseId === null) return false;
   if (!Array.isArray(detectedRedStops) || detectedRedStops.length === 0) return false;
   if (detectedRedStops.some(stop => NON_OVERRIDEABLE_RED_STOPS.has(stop))) return false;
   if (!isStrictlyPlainObject(receipt)) return false;
-  if (receipt.approved !== true) return false;
-  const approver = receipt.approvedBy ?? receipt.owner;
-  if (typeof approver !== 'string' || approver.trim().length === 0) return false;
-  const receiptId = receipt.id ?? receipt.receiptId;
-  if (!validId(receiptId)) return false;
-  if (canaryTargetId(receipt.target) !== targetId) return false;
-  if (canaryReleaseId(receipt.releaseRef) !== releaseId) return false;
-  const expMs = typeof receipt.expiresAt === 'number'
-    ? receipt.expiresAt
-    : typeof receipt.expiresAt === 'string'
-      ? Date.parse(receipt.expiresAt)
-      : Number.NaN;
-  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
-  if (!Array.isArray(receipt.approvedRedStops) || receipt.approvedRedStops.length === 0) return false;
-  if (!receipt.approvedRedStops.every(stop => typeof stop === 'string' && stop.trim().length > 0)) {
+
+  const approvedProp = readOwnDataProp(receipt, 'approved');
+  if (approvedProp.accessor || !approvedProp.present || !approvedProp.enumerable || approvedProp.value !== true) {
     return false;
   }
-  const approvedSet = new Set(receipt.approvedRedStops);
+  const approvedByProp = readOwnDataProp(receipt, 'approvedBy');
+  const ownerProp = readOwnDataProp(receipt, 'owner');
+  if (approvedByProp.accessor || ownerProp.accessor) return false;
+  const approver = (approvedByProp.present && approvedByProp.enumerable && approvedByProp.value !== undefined && approvedByProp.value !== null)
+    ? approvedByProp.value
+    : (ownerProp.present && ownerProp.enumerable ? ownerProp.value : undefined);
+  if (typeof approver !== 'string' || approver.trim().length === 0) return false;
+
+  const idProp = readOwnDataProp(receipt, 'id');
+  const receiptIdProp = readOwnDataProp(receipt, 'receiptId');
+  if (idProp.accessor || receiptIdProp.accessor) return false;
+  const receiptId = (idProp.present && idProp.enumerable && idProp.value !== undefined && idProp.value !== null)
+    ? idProp.value
+    : (receiptIdProp.present && receiptIdProp.enumerable ? receiptIdProp.value : undefined);
+  if (!validId(receiptId)) return false;
+
+  const targetProp = readOwnDataProp(receipt, 'target');
+  const releaseProp = readOwnDataProp(receipt, 'releaseRef');
+  if (targetProp.accessor || !targetProp.present || !targetProp.enumerable) return false;
+  if (releaseProp.accessor || !releaseProp.present || !releaseProp.enumerable) return false;
+  if (canaryTargetId(targetProp.value) !== targetId) return false;
+  if (canaryReleaseId(releaseProp.value) !== releaseId) return false;
+
+  const expiresProp = readOwnDataProp(receipt, 'expiresAt');
+  if (expiresProp.accessor || !expiresProp.present || !expiresProp.enumerable) return false;
+  const expMs = typeof expiresProp.value === 'number'
+    ? expiresProp.value
+    : typeof expiresProp.value === 'string'
+      ? Date.parse(expiresProp.value)
+      : Number.NaN;
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+
+  const stopsProp = readOwnDataProp(receipt, 'approvedRedStops');
+  if (stopsProp.accessor || !stopsProp.present || !stopsProp.enumerable) return false;
+  const approvedStops = stopsProp.value;
+  if (!Array.isArray(approvedStops) || utilTypes.isProxy(approvedStops) ||
+      Object.getPrototypeOf(approvedStops) !== Array.prototype || approvedStops.length === 0) {
+    return false;
+  }
+  const approvedSet = new Set();
+  for (let i = 0; i < approvedStops.length; i++) {
+    const itemProp = readOwnDataProp(approvedStops, String(i));
+    if (itemProp.accessor || !itemProp.present || !itemProp.enumerable ||
+        typeof itemProp.value !== 'string' || itemProp.value.trim().length === 0) {
+      return false;
+    }
+    approvedSet.add(itemProp.value);
+  }
   return detectedRedStops.every(stop => approvedSet.has(stop));
 }
 
@@ -995,7 +1143,7 @@ function stageFailureReason(result, fallback) {
 }
 
 export async function runCanaryDeploy(input) {
-  if (!plain(input)) {
+  if (!isStrictlyPlainObject(input)) {
     return {
       ok: false,
       rolledBack: false,
@@ -1004,21 +1152,34 @@ export async function runCanaryDeploy(input) {
       reason: 'deploy_input_invalid',
     };
   }
-  const {
-    target,
-    releaseRef,
-    stageFn,
-    swapFn,
-    smokeFn,
-    rollbackFn,
-    l3GateFn,
-    ownerApprovalReceipt = null,
-  } = input;
+  const targetProp = readOwnDataProp(input, 'target');
+  const releaseProp = readOwnDataProp(input, 'releaseRef');
+  const stageProp = readOwnDataProp(input, 'stageFn');
+  const swapProp = readOwnDataProp(input, 'swapFn');
+  const smokeProp = readOwnDataProp(input, 'smokeFn');
+  const rollbackProp = readOwnDataProp(input, 'rollbackFn');
+  const l3Prop = readOwnDataProp(input, 'l3GateFn');
+  const receiptProp = readOwnDataProp(input, 'ownerApprovalReceipt');
+  if (targetProp.accessor || releaseProp.accessor || stageProp.accessor || swapProp.accessor ||
+      smokeProp.accessor || rollbackProp.accessor || l3Prop.accessor || receiptProp.accessor) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'validation',
+      reason: 'deploy_input_invalid',
+    };
+  }
+  const rawTarget = targetProp.present && targetProp.enumerable ? targetProp.value : undefined;
+  const rawReleaseRef = releaseProp.present && releaseProp.enumerable ? releaseProp.value : undefined;
+  const stageFn = stageProp.present && stageProp.enumerable ? stageProp.value : undefined;
+  const swapFn = swapProp.present && swapProp.enumerable ? swapProp.value : undefined;
+  const smokeFn = smokeProp.present && smokeProp.enumerable ? smokeProp.value : undefined;
+  const rollbackFn = rollbackProp.present && rollbackProp.enumerable ? rollbackProp.value : undefined;
+  const l3GateFn = l3Prop.present && l3Prop.enumerable ? l3Prop.value : undefined;
+  const ownerApprovalReceipt = receiptProp.present && receiptProp.enumerable ? (receiptProp.value ?? null) : null;
 
-  const targetId = canaryTargetId(target);
-  const releaseId = canaryReleaseId(releaseRef);
-  if (targetId === null || releaseId === null ||
-      typeof stageFn !== 'function' || typeof swapFn !== 'function' ||
+  if (typeof stageFn !== 'function' || typeof swapFn !== 'function' ||
       typeof smokeFn !== 'function' || typeof rollbackFn !== 'function' ||
       (l3GateFn !== undefined && l3GateFn !== null && typeof l3GateFn !== 'function')) {
     return {
@@ -1030,7 +1191,15 @@ export async function runCanaryDeploy(input) {
     };
   }
 
-  const detectedRedStops = detectRedStops(target, releaseRef);
+  const {
+    detectedRedStops,
+    sanitizedTarget: target,
+    sanitizedReleaseRef: releaseRef,
+  } = inspectAndSanitizeCanaryInputs(rawTarget, rawReleaseRef);
+
+  const targetId = canaryTargetId(target);
+  const releaseId = canaryReleaseId(releaseRef);
+
   if (detectedRedStops.length > 0 &&
       !isValidOwnerApprovalReceipt(ownerApprovalReceipt, targetId, releaseId, detectedRedStops)) {
     return {
@@ -1040,6 +1209,16 @@ export async function runCanaryDeploy(input) {
       failedStage: 'red_stop',
       reason: 'deploy_red_stop_blocked',
       detectedRedStops,
+    };
+  }
+
+  if (targetId === null || releaseId === null) {
+    return {
+      ok: false,
+      rolledBack: false,
+      rollbackError: null,
+      failedStage: 'validation',
+      reason: 'deploy_input_invalid',
     };
   }
 

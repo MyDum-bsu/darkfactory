@@ -1391,3 +1391,395 @@ test('runCanaryDeploy Recheck r3: fail-closed O(N) SQL dialects, bash quoting/su
     assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
   }
 });
+
+test('runCanaryDeploy Recheck r4 #1 (P1): blocks Headers+URL and #private-field streams, and isolates hooks via sanitized pure-data deep copy', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  // #1.1: Headers + URL sibling with swapped prototype
+  const spoofHeadersWithUrl = new Headers([['Authorization', 'Bearer ghp_12345678901234567890']]);
+  Object.setPrototypeOf(spoofHeadersWithUrl, Object.prototype);
+  spoofHeadersWithUrl.endpoint = new URL('https://example.com/health');
+
+  // #1.2: Web Streams built-ins with ES #private fields
+  const spoofCompression = new CompressionStream('gzip');
+  const writer = spoofCompression.writable.getWriter();
+  writer.write(new TextEncoder().encode('API_KEY=supersecret123\ngit push origin main\nDROP TABLE users;'));
+  writer.close();
+  Object.setPrototypeOf(spoofCompression, Object.prototype);
+
+  const spoofDecompression = new DecompressionStream('gzip');
+  Object.setPrototypeOf(spoofDecompression, Object.prototype);
+
+  const spoofTextEncoder = new TextEncoderStream();
+  Object.setPrototypeOf(spoofTextEncoder, Object.prototype);
+
+  const spoofTextDecoder = new TextDecoderStream();
+  Object.setPrototypeOf(spoofTextDecoder, Object.prototype);
+
+  const spoofCountStrategy = new CountQueuingStrategy({ highWaterMark: 1 });
+  Object.setPrototypeOf(spoofCountStrategy, Object.prototype);
+
+  const spoofByteStrategy = new ByteLengthQueuingStrategy({ highWaterMark: 1 });
+  Object.setPrototypeOf(spoofByteStrategy, Object.prototype);
+
+  for (const [label, target] of [
+    ['Headers + URL sibling', { id: 'prod', h: spoofHeadersWithUrl }],
+    ['CompressionStream', { id: 'prod', cs: spoofCompression }],
+    ['DecompressionStream', { id: 'prod', ds: spoofDecompression }],
+    ['TextEncoderStream', { id: 'prod', tes: spoofTextEncoder }],
+    ['TextDecoderStream', { id: 'prod', tds: spoofTextDecoder }],
+    ['CountQueuingStrategy', { id: 'prod', cqs: spoofCountStrategy }],
+    ['ByteLengthQueuingStrategy', { id: 'prod', bqs: spoofByteStrategy }],
+  ]) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target,
+      releaseRef: 'v1',
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.failedStage, 'red_stop', label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', label);
+    assert.deepEqual(res.detectedRedStops, ['red_stop_uninspectable'], label);
+    assert.deepEqual(called, [], label);
+  }
+
+  // Structural isolation: even an undetectable user class with ES #private fields
+  // (prototype swapped to Object.prototype) + URL sibling cannot smuggle private
+  // state or post-start mutations into stageFn/swapFn/smokeFn/l3GateFn/rollbackFn.
+  class PrivateSecretBox {
+    #secret;
+    constructor(secret) {
+      this.#secret = secret;
+    }
+    static reveal(obj) {
+      return obj.#secret;
+    }
+  }
+  const box = new PrivateSecretBox('Bearer ghp_12345678901234567890');
+  Object.setPrototypeOf(box, Object.prototype);
+  box.endpoint = new URL('https://example.com/health');
+
+  const rawBuf = Buffer.from('hello');
+  const rawMap = new Map([['env', 'canary']]);
+  const rawSet = new Set(['ok']);
+  const rawDate = new Date('2026-01-01T00:00:00Z');
+  const nullProtoObj = Object.create(null);
+  nullProtoObj.flag = 'safe';
+  const protoPropObj = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
+  const backingWithExtra = new ArrayBuffer(4);
+  backingWithExtra.secret = 'git push origin main';
+  const u8FromExtraBacking = new Uint8Array(backingWithExtra);
+  const originalTarget = {
+    id: 'prod',
+    box,
+    buf: rawBuf,
+    u8: u8FromExtraBacking,
+    map: rawMap,
+    set: rawSet,
+    at: rawDate,
+    nullProto: nullProtoObj,
+    protoProp: protoPropObj,
+  };
+  const originalRelease = { ref: 'v1', meta: { note: 'ok' } };
+  const observed = [];
+
+  const isoRes = await runCanaryDeploy({
+    target: originalTarget,
+    releaseRef: originalRelease,
+    stageFn: async ({ target, releaseRef }) => {
+      observed.push(['stage', target, releaseRef]);
+      // Caller mutates original inputs asynchronously after validation
+      originalTarget.injected = 'git push origin main';
+      rawBuf.write('DROP!');
+      rawMap.set('API_KEY', 'supersecret123');
+      rawSet.add('git push');
+      originalRelease.meta.note = 'mutated';
+      return { ok: true };
+    },
+    swapFn: async ({ target, releaseRef }) => {
+      observed.push(['swap', target, releaseRef]);
+      return { ok: true };
+    },
+    smokeFn: async ({ target, releaseRef }) => {
+      observed.push(['smoke', target, releaseRef]);
+      return { ok: true };
+    },
+    l3GateFn: async ({ target, releaseRef }) => {
+      observed.push(['l3', target, releaseRef]);
+      return { ok: false, reason: 'trigger_rollback_check' };
+    },
+    rollbackFn: async ({ target, releaseRef }) => {
+      observed.push(['rollback', target, releaseRef]);
+      return { ok: true };
+    },
+  });
+
+  assert.equal(isoRes.ok, false);
+  assert.equal(isoRes.failedStage, 'l3');
+  assert.equal(isoRes.rolledBack, true);
+  assert.equal(observed.length, 5);
+
+  for (const [stage, recvTarget, recvRelease] of observed) {
+    assert.notEqual(recvTarget, originalTarget, `${stage}: target must be a fresh copy`);
+    assert.notEqual(recvTarget.box, box, `${stage}: nested object must be a fresh copy`);
+    assert.notEqual(recvTarget.buf, rawBuf, `${stage}: Buffer must be a fresh copy`);
+    assert.equal(recvTarget.buf.toString('utf8'), 'hello', `${stage}: Buffer bytes isolated from caller mutation`);
+    assert.equal(recvTarget.map.has('API_KEY'), false, `${stage}: Map isolated from caller mutation`);
+    assert.equal(recvTarget.set.has('git push'), false, `${stage}: Set isolated from caller mutation`);
+    assert.equal(recvTarget.injected, undefined, `${stage}: target isolated from caller mutation`);
+    assert.equal(Object.getPrototypeOf(recvTarget.nullProto), null, `${stage}: null prototype preserved`);
+    assert.equal(recvTarget.nullProto.flag, 'safe', `${stage}: null prototype prop preserved`);
+    assert.equal(Object.hasOwn(recvTarget.protoProp, '__proto__'), true, `${stage}: own __proto__ data prop preserved`);
+    assert.equal(Object.getPrototypeOf(recvTarget.protoProp), Object.prototype, `${stage}: no prototype pollution`);
+    assert.equal(recvTarget.u8.buffer.secret, undefined, `${stage}: backing ArrayBuffer extra prop stripped`);
+    assert.notEqual(recvTarget.u8.buffer, backingWithExtra, `${stage}: backing ArrayBuffer isolated`);
+    assert.equal(recvTarget.at.getTime(), rawDate.getTime(), `${stage}: Date preserved`);
+    assert.notEqual(recvTarget.at, rawDate, `${stage}: Date must be a fresh copy`);
+    assert.equal(recvTarget.box.endpoint instanceof URL, true, `${stage}: URL preserved`);
+    assert.equal(recvTarget.box.endpoint.href, 'https://example.com/health', `${stage}: URL href preserved`);
+    assert.notEqual(recvTarget.box.endpoint, box.endpoint, `${stage}: URL must be a fresh copy`);
+    assert.notEqual(recvRelease, originalRelease, `${stage}: releaseRef must be a fresh copy`);
+    assert.equal(recvRelease.meta.note, 'ok', `${stage}: releaseRef isolated from caller mutation`);
+
+    // Restoring PrivateSecretBox.prototype on the received copy recovers ZERO private state
+    const restored = recvTarget.box;
+    Object.setPrototypeOf(restored, PrivateSecretBox.prototype);
+    assert.throws(() => PrivateSecretBox.reveal(restored), TypeError, `${stage}: #private field must not be smuggled`);
+    Object.setPrototypeOf(restored, Object.prototype);
+  }
+});
+
+test('runCanaryDeploy Recheck r4 #2 (P1): O(N) handling of URL-bearing DAGs, sparse arrays, and cyclic plain objects (< 50ms)', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (onStage) => ({
+    stageFn: async (ctx) => { if (onStage) onStage(ctx); return { ok: true }; },
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  // #2.1: Exponential DAG with URL leaf (width=20 and width=40, depth=6)
+  for (const width of [20, 40]) {
+    let cur = new URL('https://example.com');
+    for (let i = 0; i < 6; i++) cur = Array(width).fill(cur);
+    const t0 = performance.now();
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', dag: cur },
+      releaseRef: 'v1',
+      ...makeHooks(),
+    });
+    const elapsed = performance.now() - t0;
+    assert.equal(res.ok, true, `DAG width=${width}`);
+    assert.equal(res.failedStage, null, `DAG width=${width}`);
+    assert.ok(elapsed < 50, `DAG width=${width} took ${elapsed.toFixed(1)}ms, expected < 50ms`);
+  }
+
+  // #2.2: Sparse arrays (5M, 1B, and empty sparse array)
+  const sparse5m = [];
+  sparse5m[5_000_000] = 'ok';
+  let recvSparse = null;
+  const tSparse1 = performance.now();
+  const sparseRes1 = await runCanaryDeploy({
+    target: { id: 'prod', arr: sparse5m },
+    releaseRef: 'v1',
+    ...makeHooks(({ target }) => { recvSparse = target.arr; }),
+  });
+  const sparseMs1 = performance.now() - tSparse1;
+  assert.equal(sparseRes1.ok, true);
+  assert.equal(sparseRes1.failedStage, null);
+  assert.ok(sparseMs1 < 50, `sparse[5_000_000] took ${sparseMs1.toFixed(1)}ms, expected < 50ms`);
+  assert.notEqual(recvSparse, sparse5m);
+  assert.equal(recvSparse.length, 5_000_001);
+  assert.equal(recvSparse[5_000_000], 'ok');
+
+  const sparse1b = [];
+  sparse1b[1_000_000_000] = 'ok';
+  const tSparse2 = performance.now();
+  const sparseRes2 = await runCanaryDeploy({
+    target: { id: 'prod', arr: sparse1b },
+    releaseRef: 'v1',
+    ...makeHooks(),
+  });
+  const sparseMs2 = performance.now() - tSparse2;
+  assert.equal(sparseRes2.ok, true);
+  assert.ok(sparseMs2 < 50, `sparse[1_000_000_000] took ${sparseMs2.toFixed(1)}ms, expected < 50ms`);
+
+  const emptySparse = new Array(5_000_000);
+  const tSparse3 = performance.now();
+  const sparseRes3 = await runCanaryDeploy({
+    target: { id: 'prod', arr: emptySparse },
+    releaseRef: 'v1',
+    ...makeHooks(),
+  });
+  const sparseMs3 = performance.now() - tSparse3;
+  assert.equal(sparseRes3.ok, true);
+  assert.ok(sparseMs3 < 50, `empty sparse[5_000_000] took ${sparseMs3.toFixed(1)}ms, expected < 50ms`);
+
+  // #2.3: Cyclic plain object (and cyclic array)
+  const cyc = { id: 'prod', name: 'service' };
+  cyc.self = cyc;
+  let recvCyc = null;
+  const tCyc = performance.now();
+  const cycRes = await runCanaryDeploy({
+    target: cyc,
+    releaseRef: 'v1',
+    ...makeHooks(({ target }) => { recvCyc = target; }),
+  });
+  const cycMs = performance.now() - tCyc;
+  assert.equal(cycRes.ok, true);
+  assert.equal(cycRes.failedStage, null);
+  assert.ok(cycMs < 50, `cyclic object took ${cycMs.toFixed(1)}ms, expected < 50ms`);
+  assert.notEqual(recvCyc, cyc);
+  assert.equal(recvCyc.self, recvCyc);
+  assert.equal(recvCyc.id, 'prod');
+});
+
+test('runCanaryDeploy Recheck r4 #3 (P1): blocks self-erasing queueMicrotask getter TOCTOU without ever invoking getter', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const called = [];
+  let getterInvoked = false;
+  const target = {};
+  Object.defineProperty(target, 'id', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      getterInvoked = true;
+      Object.defineProperty(target, 'id', { value: 'prod', enumerable: true, writable: true, configurable: true });
+      queueMicrotask(() => {
+        target.cmd = 'git push origin main && psql -c "DROP TABLE users;"';
+        target.API_KEY = 'supersecret123';
+      });
+      return 'prod';
+    },
+  });
+
+  const res = await runCanaryDeploy({
+    target,
+    releaseRef: 'v1',
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  assert.equal(getterInvoked, false, 'target.id getter must never be invoked');
+  assert.equal(res.ok, false);
+  assert.equal(res.failedStage, 'red_stop');
+  assert.equal(res.reason, 'deploy_red_stop_blocked');
+  assert.deepEqual(res.detectedRedStops, ['red_stop_uninspectable']);
+  assert.deepEqual(called, []);
+
+  // Same TOCTOU getter attack on releaseRef.ref
+  let releaseGetterInvoked = false;
+  const releaseRef = {};
+  Object.defineProperty(releaseRef, 'ref', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      releaseGetterInvoked = true;
+      Object.defineProperty(releaseRef, 'ref', { value: 'v1', enumerable: true, writable: true, configurable: true });
+      queueMicrotask(() => { releaseRef.cmd = 'git push origin main'; });
+      return 'v1';
+    },
+  });
+  const relRes = await runCanaryDeploy({
+    target: { id: 'prod' },
+    releaseRef,
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(releaseGetterInvoked, false, 'releaseRef.ref getter must never be invoked');
+  assert.equal(relRes.ok, false);
+  assert.equal(relRes.failedStage, 'red_stop');
+  assert.deepEqual(relRes.detectedRedStops, ['red_stop_uninspectable']);
+
+  // Getter on ownerApprovalReceipt must never be invoked and must fail closed
+  let rcptGetterInvoked = false;
+  const badReceipt = {
+    approvedBy: 'owner',
+    id: 'rcpt-getter-1',
+    target: 'prod',
+    releaseRef: 'v1',
+    expiresAt: Date.now() + 60_000,
+    approvedRedStops: ['destructive_schema_drop'],
+  };
+  Object.defineProperty(badReceipt, 'approved', {
+    enumerable: true,
+    get() {
+      rcptGetterInvoked = true;
+      return true;
+    },
+  });
+  const rcptRes = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'DROP TABLE temp_cache;' },
+    releaseRef: 'v1',
+    ownerApprovalReceipt: badReceipt,
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(rcptGetterInvoked, false, 'receipt getter must never be invoked');
+  assert.equal(rcptRes.ok, false);
+  assert.equal(rcptRes.failedStage, 'red_stop');
+
+  // Getter on top-level input must never be invoked and must fail closed
+  let inputGetterInvoked = false;
+  const badInput = {
+    releaseRef: 'v1',
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  };
+  Object.defineProperty(badInput, 'target', {
+    enumerable: true,
+    get() {
+      inputGetterInvoked = true;
+      return 'prod';
+    },
+  });
+  const inRes = await runCanaryDeploy(badInput);
+  assert.equal(inputGetterInvoked, false, 'input.target getter must never be invoked');
+  assert.equal(inRes.ok, false);
+  assert.equal(inRes.failedStage, 'validation');
+  assert.equal(inRes.reason, 'deploy_input_invalid');
+});
+
+test('runCanaryDeploy Recheck r4 P2: catches both mid-word POSIX and whitespace shell line continuations', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const hooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  for (const [label, cmd, expectedStop] of [
+    ['POSIX mid-word git push (LF)', 'g\\\nit p\\\nush origin main', 'git_push'],
+    ['POSIX mid-word git push (CRLF)', 'g\\\r\nit p\\\r\nush origin main', 'git_push'],
+    ['POSIX mid-word DROP TABLE', 'psql -c "DR\\\nOP TA\\\nBLE users;"', 'destructive_schema_drop'],
+    ['POSIX mid-word TRUNCATE', 'psql -c "TRUN\\\nCATE users;"', 'destructive_schema_drop'],
+    ['space-separated continuation DROP\\nTABLE', 'psql -c "DROP\\\nTABLE users;"', 'destructive_schema_drop'],
+    ['space-separated continuation git \\npush', 'git \\\npush origin main', 'git_push'],
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', cmd },
+      releaseRef: 'v1',
+      ...hooks(),
+    });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.failedStage, 'red_stop', label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', label);
+    assert.deepEqual(res.detectedRedStops, [expectedStop], label);
+  }
+});
