@@ -185,6 +185,327 @@ export function analyzeDiffTree(raw, { allowTestDeletion = false } = {}) {
   return violations;
 }
 
+const CONTROL_BEFORE_PAREN = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'await']);
+const TEST_CALL_NAMES = new Set(['test', 'it', 'describe', 'context', 'before', 'after', 'beforeEach', 'afterEach']);
+const TEST_CALL_MEMBERS = new Set(['each', 'concurrent', 'serial', 'sequential', 'skip', 'only', 'todo']);
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do',
+]);
+const EARLY_RETURN_IDENTS = new Set(['true', 'null', 'undefined']);
+
+function createEarlyReturnState() {
+  return {
+    scopeStack: [],
+    parenStack: [],
+    pendingFuncKeyword: false,
+    pendingArrow: false,
+    pendingFuncBody: null,
+    pendingMethodBody: false,
+    afterDot: false,
+    prevToken: null,
+    prevIdentBeforeDot: null,
+    lastClosedWasTestCall: false,
+    pyStack: [],
+  };
+}
+
+function canPrecedeRegex(prev) {
+  if (!prev) return true;
+  if (prev.type === 'arrow') return true;
+  if (prev.type === 'ident') return REGEX_PRECEDING_KEYWORDS.has(prev.value);
+  if (prev.type === 'punct') {
+    return prev.value !== ')' && prev.value !== ']' && prev.value !== '}' &&
+      prev.value !== '++' && prev.value !== '--';
+  }
+  return false;
+}
+
+function tokenizeJsLine(line) {
+  const tokens = [];
+  let i = 0;
+  let prev = null;
+  const push = (token) => {
+    tokens.push(token);
+    prev = token;
+  };
+  while (i < line.length) {
+    const ch = line[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') {
+      break;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < line.length && line[i] !== quote) {
+        if (line[i] === '\\') i++;
+        i++;
+      }
+      if (i < line.length) i++;
+      push({ type: 'string', value: quote });
+      continue;
+    }
+    if (ch === '/' && canPrecedeRegex(prev)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < line.length) {
+        if (line[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (line[j] === '[') inClass = true;
+        else if (line[j] === ']') inClass = false;
+        else if (line[j] === '/' && !inClass) {
+          closed = true;
+          j++;
+          while (j < line.length && /[a-z]/i.test(line[j])) j++;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        i = j;
+        push({ type: 'regex', value: '/' });
+        continue;
+      }
+    }
+    if (ch === '=' && line[i + 1] === '>') {
+      i += 2;
+      push({ type: 'arrow', value: '=>' });
+      continue;
+    }
+    if ((ch === '+' && line[i + 1] === '+') || (ch === '-' && line[i + 1] === '-')) {
+      i += 2;
+      push({ type: 'punct', value: ch + ch });
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < line.length && /[A-Za-z0-9_$]/.test(line[j])) j++;
+      push({ type: 'ident', value: line.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < line.length && /[0-9._xXa-fA-Fn]/.test(line[j])) j++;
+      push({ type: 'number', value: line.slice(i, j) });
+      i = j;
+      continue;
+    }
+    i++;
+    push({ type: 'punct', value: ch });
+  }
+  return tokens;
+}
+
+function isDirectTestCallArg(state) {
+  if (state.parenStack.length === 0) return false;
+  const top = state.parenStack[state.parenStack.length - 1];
+  return top.kind === 'test_call' && top.braceDepth === state.scopeStack.length;
+}
+
+function nearestCallableScope(scopeStack) {
+  for (let i = scopeStack.length - 1; i >= 0; i--) {
+    if (scopeStack[i] === 'helper' || scopeStack[i] === 'test') return scopeStack[i];
+  }
+  return null;
+}
+
+function scanEarlyReturnPython(text, state, report) {
+  const code = text.replace(/#.*$/, '');
+  if (!code.trim()) return false;
+  const indent = code.length - code.trimStart().length;
+  while (state.pyStack.length > 0 && state.pyStack[state.pyStack.length - 1].indent >= indent) {
+    state.pyStack.pop();
+  }
+  if (/^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]*\s*\(/.test(code)) {
+    state.pyStack.push({ indent, kind: 'test' });
+    return false;
+  }
+  if (/^\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(code)) {
+    state.pyStack.push({ indent, kind: 'helper' });
+    return false;
+  }
+  if (!report) return false;
+  const isSuspicious = /\breturn\s*(?:;|$)/.test(code) ||
+    /\breturn\s+(?:0|True|None|true|null|undefined)\s*(?:;|$)/.test(code);
+  if (!isSuspicious) return false;
+  const top = state.pyStack.length > 0 ? state.pyStack[state.pyStack.length - 1].kind : null;
+  return top !== 'helper';
+}
+
+function scanEarlyReturnLine(text, state, { isPython = false, report = true } = {}) {
+  if (isPython) return scanEarlyReturnPython(text, state, report);
+  const tokens = tokenizeJsLine(text);
+  let flagged = false;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const isEndOrTerm = (next) => !next || (next.type === 'punct' && (next.value === ';' || next.value === '}'));
+
+    if (tok.type === 'ident' && tok.value === 'return') {
+      const next = tokens[i + 1];
+      const after = tokens[i + 2];
+      const bareReturn = isEndOrTerm(next);
+      const literalReturn = Boolean(next) && isEndOrTerm(after) && (
+        (next.type === 'ident' && EARLY_RETURN_IDENTS.has(next.value)) ||
+        (next.type === 'number' && next.value === '0')
+      );
+      if (report && (bareReturn || literalReturn)) {
+        if (nearestCallableScope(state.scopeStack) !== 'helper') {
+          flagged = true;
+        }
+      }
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'ident' && tok.value === 'function') {
+      state.pendingFuncKeyword = true;
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'arrow') {
+      state.pendingArrow = true;
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === '(') {
+      let entry;
+      if (state.pendingFuncKeyword) {
+        entry = { kind: 'func_params', inTestCallArg: isDirectTestCallArg(state) };
+        state.pendingFuncKeyword = false;
+      } else if (state.prevToken?.type === 'ident' && CONTROL_BEFORE_PAREN.has(state.prevToken.value)) {
+        entry = { kind: 'control' };
+      } else if (
+        (state.prevToken?.type === 'ident' && !state.afterDot && TEST_CALL_NAMES.has(state.prevToken.value)) ||
+        (state.prevToken?.type === 'ident' && state.afterDot &&
+          TEST_CALL_NAMES.has(state.prevIdentBeforeDot) && TEST_CALL_MEMBERS.has(state.prevToken.value)) ||
+        state.lastClosedWasTestCall
+      ) {
+        entry = { kind: 'test_call', braceDepth: state.scopeStack.length };
+      } else {
+        const canBeMethod = !state.afterDot && (
+          (state.prevToken?.type === 'ident' && !CONTROL_BEFORE_PAREN.has(state.prevToken.value)) ||
+          (state.prevToken?.type === 'punct' && state.prevToken.value === ']')
+        );
+        entry = { kind: 'other', canBeMethod };
+      }
+      state.parenStack.push(entry);
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === ')') {
+      const closed = state.parenStack.pop();
+      state.pendingFuncBody = closed?.kind === 'func_params'
+        ? (closed.inTestCallArg ? 'test' : 'helper')
+        : null;
+      state.pendingMethodBody = closed?.kind === 'other' && closed.canBeMethod === true;
+      state.lastClosedWasTestCall = closed?.kind === 'test_call';
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === '{') {
+      let scope = 'block';
+      if (state.pendingArrow) {
+        scope = isDirectTestCallArg(state) ? 'test' : 'helper';
+      } else if (state.pendingFuncBody !== null) {
+        scope = state.pendingFuncBody;
+      } else if (state.pendingMethodBody && state.scopeStack[state.scopeStack.length - 1] !== 'test') {
+        scope = 'helper';
+      }
+      state.scopeStack.push(scope);
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.pendingFuncKeyword = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === '}') {
+      if (state.scopeStack.length > 0) state.scopeStack.pop();
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === '.') {
+      state.prevIdentBeforeDot = state.prevToken?.type === 'ident' ? state.prevToken.value : null;
+      state.afterDot = true;
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === ';') {
+      state.pendingFuncKeyword = false;
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type !== 'ident' || tok.value !== 'async') {
+      if (!(tok.type === 'punct' && tok.value === '*' && state.pendingFuncKeyword)) {
+        if (tok.type !== 'ident' || !state.pendingFuncKeyword) {
+          state.pendingFuncKeyword = false;
+        }
+      }
+    }
+    state.pendingArrow = false;
+    state.pendingFuncBody = null;
+    state.pendingMethodBody = false;
+    state.lastClosedWasTestCall = false;
+    if (tok.type !== 'ident') state.afterDot = false;
+    state.prevToken = tok;
+  }
+
+  return flagged;
+}
+
 // Построчный разбор unified=0 diff: содержимое hunk'ов. Имена файлов берутся
 // только из заголовков '---'/'+++' — строка содержимого не может сойти за заголовок.
 export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = false } = {}) {
@@ -202,6 +523,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
   let oldBlockComment = false;
   let newBlockComment = false;
   let pendingBlockOpenLine = null;
+  let earlyReturnState = createEarlyReturnState();
   const flushUnclosedBlockComment = () => {
     if (inHunk && testHunk && newBlockComment && pendingBlockOpenLine !== null) {
       push('assertion_weakened', pendingBlockOpenLine, 'unclosed block comment added in test');
@@ -244,6 +566,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       isDeletedFile = false;
       oldBlockComment = false;
       newBlockComment = false;
+      earlyReturnState = createEarlyReturnState();
       continue;
     }
     if (!inHunk && raw.startsWith('rename to ')) {
@@ -274,6 +597,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       // hunk'е маскирует удалённые тесты всех последующих hunk'ов файла.
       oldBlockComment = false;
       newBlockComment = false;
+      earlyReturnState = createEarlyReturnState();
       continue;
     }
     if (!inHunk || file === null) continue;
@@ -335,8 +659,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
             (TEST_DEF.test(rawText) || ASSERT_MARK.test(rawText))) {
           push('assertion_weakened', newLine, 'test or assertion commented out');
         }
-        if (/\breturn\s*(?:;|$)/.test(text) ||
-            /\breturn\s+(?:0|true|null|undefined)\s*(?:;|$)/.test(text)) {
+        if (scanEarlyReturnLine(text, earlyReturnState, { isPython: file.endsWith('.py'), report: true })) {
           push('assertion_weakened', newLine, 'early return added in test');
         }
         // process.exit(0) в тесте обрывает раннер до остальных проверок.
@@ -375,7 +698,11 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
     } else {
       const text = raw.startsWith(' ') ? raw.slice(1) : raw;
       oldBlockComment = stripBlockCommented(text, oldBlockComment).state;
-      newBlockComment = stripBlockCommented(text, newBlockComment).state;
+      const scannedNew = stripBlockCommented(text, newBlockComment);
+      newBlockComment = scannedNew.state;
+      if (testHunk) {
+        scanEarlyReturnLine(scannedNew.text, earlyReturnState, { isPython: file.endsWith('.py'), report: false });
+      }
       oldLine++;
       newLine++;
     }
