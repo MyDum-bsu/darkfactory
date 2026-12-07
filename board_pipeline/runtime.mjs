@@ -482,7 +482,7 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
         }
       } finally {
         clearTimeout(timer);
-        await cleanupContainer(name, dockerExec, { retryOnMissing: execTimedOut });
+        await cleanupContainer(name, dockerExec, { retryOnMissing: execTimedOut || timedOut });
       }
       const file = `checks-${handoff.task_id}-${handoff.candidate_sha}-${randomUUID()}.log`;
       await writeFile(join(journal, file), output, { flag: 'wx', mode: 0o600 });

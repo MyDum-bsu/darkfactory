@@ -291,3 +291,38 @@ test('evaluateL3VisualGate P1-7 & P2-11: rejects negative overflow, invalid chec
   assert.equal(overflowTimeout.violations[0].code, 'l3_runner_failed');
   assert.equal(runnerCalls, 0);
 });
+
+test('evaluateL3VisualGate P2-11 follow-up: clamps remainingMs to MAX_TIMEOUT_MS at exact 2^31-1 boundary', async (t) => {
+  const { performance } = await import('node:perf_hooks');
+  const MAX_TIMEOUT_MS = 2_147_483_647;
+  // Float64 arithmetic: Math.ceil((1.3 + 2147483647) - 1.3) === 2147483648 without clamping.
+  t.mock.method(performance, 'now', () => 1.3);
+
+  const warnings = [];
+  const onWarning = (w) => { warnings.push(w); };
+  process.on('warning', onWarning);
+  let observedRunnerTimeout = null;
+  try {
+    const res = await evaluateL3VisualGate({
+      url: 'http://127.0.0.1:8080',
+      timeoutMs: MAX_TIMEOUT_MS,
+      checks: [{
+        viewport: '1440x900',
+        assert: async () => true,
+      }],
+      runner: async ({ timeoutMs }) => {
+        observedRunnerTimeout = timeoutMs;
+        return cleanResult();
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(observedRunnerTimeout, MAX_TIMEOUT_MS);
+    assert.equal(
+      warnings.some(w => w?.name === 'TimeoutOverflowWarning'),
+      false,
+      `unexpected TimeoutOverflowWarning: ${warnings.map(w => w.message).join('; ')}`,
+    );
+  } finally {
+    process.off('warning', onWarning);
+  }
+});

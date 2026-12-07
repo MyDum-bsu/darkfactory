@@ -708,3 +708,324 @@ test('runCanaryDeploy P1-8: fails closed on malformed hook returns, rolls back o
   assert.equal(swapMalformed.failedStage, 'swap');
   assert.equal(swapMalformed.reason, 'swap_partial_write');
 });
+
+test('runCanaryDeploy Finding A (P0): CLI --flags never mask destructive SQL, and catches adjacent -- and nested /* /* */ */ comments', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  const blockedCases = [
+    {
+      label: 'psql --host flag before DROP TABLE',
+      target: { id: 'prod', cmd: 'psql --host=prod.db -c "DROP TABLE users;"' },
+    },
+    {
+      label: 'mysql --user flag before TRUNCATE',
+      target: { id: 'prod', cmd: 'mysql --user=root -e "TRUNCATE users;"' },
+    },
+    {
+      label: 'psql --single-transaction flag before ALTER TABLE DROP',
+      target: { id: 'prod', cmd: 'psql --single-transaction -c "ALTER TABLE users DROP COLUMN email;"' },
+    },
+    {
+      label: 'psql --host flag before block-commented DROP TABLE',
+      target: { id: 'prod', cmd: 'psql --host=prod.db -c "DROP /* x */ TABLE users;"' },
+    },
+    {
+      label: 'adjacent line comment DROP--comment\\nTABLE',
+      target: { id: 'prod', sql: 'DROP--comment\nTABLE users;' },
+    },
+    {
+      label: 'adjacent line comment TRUNCATE--comment\\nusers',
+      target: { id: 'prod', sql: 'TRUNCATE--comment\nusers;' },
+    },
+    {
+      label: 'PostgreSQL nested block comment DROP /* /* a */ b */ TABLE',
+      target: { id: 'prod', sql: 'DROP /* /* a */ b */ TABLE users;' },
+    },
+    {
+      label: 'line comment containing /* before TABLE',
+      target: { id: 'prod', sql: 'DROP -- /*\nTABLE users;' },
+    },
+  ];
+
+  for (const c of blockedCases) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target: c.target,
+      releaseRef: 'v1',
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, c.label);
+    assert.equal(res.failedStage, 'red_stop', c.label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', c.label);
+    assert.deepEqual(res.detectedRedStops, ['destructive_schema_drop'], c.label);
+    assert.deepEqual(called, [], c.label);
+  }
+
+  // Benign CLI command with --flags must still pass
+  const safeRes = await runCanaryDeploy({
+    target: { id: 'prod', cmd: 'psql --host=prod.db -c "SELECT 1;"' },
+    releaseRef: 'v1',
+    ...makeHooks([]),
+  });
+  assert.equal(safeRes.ok, true);
+  assert.equal(safeRes.failedStage, null);
+});
+
+test('runCanaryDeploy Finding B (P1): catches non-enumerable own props, Proxies, and extra own props/symbols on containers', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  // Concrete input B.1: non-enumerable cmd and token on plain object
+  const targetNonEnum = { id: 'prod' };
+  Object.defineProperty(targetNonEnum, 'cmd', {
+    value: 'git push origin main; DROP TABLE users;',
+    enumerable: false,
+  });
+  Object.defineProperty(targetNonEnum, 'token', {
+    value: ['ghp', '12345678901234567890'].join('_'),
+    enumerable: false,
+  });
+
+  // Concrete input B.2: non-enumerable id carrying git push
+  const targetNonEnumId = Object.defineProperty({}, 'id', {
+    value: 'git push origin main',
+    enumerable: false,
+  });
+
+  // Concrete input B.3: extra own property on Array
+  const argvExtra = ['echo', 'ok'];
+  argvExtra.cmd = 'git push origin main';
+
+  // Extra own props and symbols on every container type
+  const setExtra = new Set(['ok']);
+  setExtra.extra = 'git push origin main';
+
+  const mapExtra = new Map([['env', 'prod']]);
+  mapExtra.extra = 'hidden';
+
+  const dateExtra = new Date('2026-01-01T00:00:00Z');
+  dateExtra.extra = 'hidden';
+
+  const urlExtra = new URL('https://example.test/health');
+  urlExtra[Symbol('secret')] = 'hidden';
+
+  const bufExtra = Buffer.from('echo ok');
+  bufExtra.cmd = 'git push origin main';
+
+  const taExtra = new Uint8Array([111, 107]);
+  Object.defineProperty(taExtra, 'hidden', { value: 'secret', enumerable: false });
+
+  const abExtra = new ArrayBuffer(4);
+  abExtra.extra = 'hidden';
+
+  const arraySym = ['echo', 'ok'];
+  arraySym[Symbol('tag')] = 'hidden';
+
+  let proxyTrapCalled = false;
+  const trappedProxy = new Proxy({ a: 'ok' }, {
+    get() {
+      proxyTrapCalled = true;
+      return 'ok';
+    },
+    ownKeys() {
+      proxyTrapCalled = true;
+      return [];
+    },
+  });
+  const bufferProxy = new Proxy(Buffer.from('ok'), {
+    get() {
+      proxyTrapCalled = true;
+      return () => 'ok';
+    },
+  });
+
+  const cases = [
+    {
+      label: 'non-enumerable cmd and token',
+      target: targetNonEnum,
+      expected: ['destructive_schema_drop', 'git_push', 'red_stop_uninspectable', 'secret_leak'],
+    },
+    {
+      label: 'non-enumerable id',
+      target: targetNonEnumId,
+      expected: ['git_push', 'red_stop_uninspectable'],
+    },
+    {
+      label: 'Array extra own property',
+      target: { id: 'prod', argv: argvExtra },
+      expected: ['git_push', 'red_stop_uninspectable'],
+    },
+    {
+      label: 'Array own symbol',
+      target: { id: 'prod', argv: arraySym },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'Set extra own property',
+      target: { id: 'prod', items: setExtra },
+      expected: ['git_push', 'red_stop_uninspectable'],
+    },
+    {
+      label: 'Map extra own property',
+      target: { id: 'prod', env: mapExtra },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'Date extra own property',
+      target: { id: 'prod', at: dateExtra },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'URL own symbol',
+      target: { id: 'prod', endpoint: urlExtra },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'Buffer extra own property',
+      target: { id: 'prod', payload: bufExtra },
+      expected: ['git_push', 'red_stop_uninspectable'],
+    },
+    {
+      label: 'TypedArray non-enumerable extra property',
+      target: { id: 'prod', bytes: taExtra },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'ArrayBuffer extra own property',
+      target: { id: 'prod', raw: abExtra },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'Proxy object fails closed without invoking traps',
+      target: { id: 'prod', wrapped: trappedProxy },
+      expected: ['red_stop_uninspectable'],
+    },
+    {
+      label: 'Proxy wrapping Buffer fails closed without invoking traps',
+      target: { id: 'prod', wrappedBuf: bufferProxy },
+      expected: ['red_stop_uninspectable'],
+    },
+  ];
+
+  for (const c of cases) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target: c.target,
+      releaseRef: 'v1',
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, c.label);
+    assert.equal(res.failedStage, 'red_stop', c.label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', c.label);
+    for (const stop of c.expected) {
+      assert.ok(res.detectedRedStops.includes(stop), `${c.label}: expected ${stop} in ${JSON.stringify(res.detectedRedStops)}`);
+    }
+    assert.deepEqual(called, [], c.label);
+  }
+  assert.equal(proxyTrapCalled, false);
+
+  // Clean containers with benign values still pass
+  const cleanRes = await runCanaryDeploy({
+    target: {
+      id: 'prod',
+      argv: ['echo', 'ok'],
+      tags: new Set(['canary', 'v1']),
+      env: new Map([['MODE', 'canary']]),
+      at: new Date('2026-01-01T00:00:00Z'),
+      endpoint: new URL('https://example.test/health'),
+      buf: Buffer.from('ok'),
+      ta: new Uint8Array([111, 107]),
+      ab: new ArrayBuffer(4),
+    },
+    releaseRef: 'v1',
+    ...makeHooks([]),
+  });
+  assert.equal(cleanRes.ok, true);
+  assert.equal(cleanRes.failedStage, null);
+});
+
+test('runCanaryDeploy Finding C (P1): linear O(N) git_push and ALTER TABLE DROP matchers resist 20,000-repeat ReDoS and catch quoted separators', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const hooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  // 20,000-repeat ReDoS payload #1: git_push
+  const t0 = performance.now();
+  const gitRep = await runCanaryDeploy({
+    target: { id: 'prod', cmd: 'git '.repeat(20000) },
+    releaseRef: 'v1',
+    ...hooks(),
+  });
+  const gitMs = performance.now() - t0;
+  assert.equal(gitRep.ok, true);
+  assert.ok(gitMs < 250, `git repeat ReDoS took ${gitMs.toFixed(1)}ms, expected < 250ms`);
+
+  // 20,000-repeat ReDoS payload #1b: git repeats followed by separate segment with push
+  const t0b = performance.now();
+  const gitRepSplit = await runCanaryDeploy({
+    target: { id: 'prod', cmd: `${'git '.repeat(20000)}; echo push` },
+    releaseRef: 'v1',
+    ...hooks(),
+  });
+  const gitSplitMs = performance.now() - t0b;
+  assert.equal(gitRepSplit.ok, true);
+  assert.ok(gitSplitMs < 250, `git repeat + split ReDoS took ${gitSplitMs.toFixed(1)}ms, expected < 250ms`);
+
+  // 20,000-repeat ReDoS payload #2: ALTER TABLE DROP
+  const t1 = performance.now();
+  const sqlRep = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'ALTER TABLE '.repeat(20000) },
+    releaseRef: 'v1',
+    ...hooks(),
+  });
+  const sqlMs = performance.now() - t1;
+  assert.equal(sqlRep.ok, true);
+  assert.ok(sqlMs < 250, `ALTER TABLE repeat ReDoS took ${sqlMs.toFixed(1)}ms, expected < 250ms`);
+
+  // Quoted ; / & / | inside git flags must still trigger git_push
+  for (const cmd of [
+    'git -c core.sshCommand="ssh; true" push origin main',
+    "git -c core.sshCommand='ssh | true' push origin main",
+    'git -c core.sshCommand="ssh & true" push origin main',
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', cmd },
+      releaseRef: 'v1',
+      ...hooks(),
+    });
+    assert.equal(res.ok, false, cmd);
+    assert.equal(res.failedStage, 'red_stop', cmd);
+    assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
+  }
+
+  // Unquoted separators still isolate separate commands (no false positive)
+  for (const cmd of [
+    'git status; echo push',
+    'git status && echo push',
+    'git status | grep push',
+    'git status\necho push',
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', cmd },
+      releaseRef: 'v1',
+      ...hooks(),
+    });
+    assert.equal(res.ok, true, cmd);
+    assert.equal(res.failedStage, null, cmd);
+  }
+});

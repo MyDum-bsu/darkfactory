@@ -119,7 +119,7 @@ async function runCustomAssertions(check, result, viewport, violations, deadline
   }
 
   for (const spec of specs) {
-    const remainingMs = Math.ceil(deadline - performance.now());
+    const remainingMs = Math.min(MAX_TIMEOUT_MS, Math.ceil(deadline - performance.now()));
     if (remainingMs <= 0) {
       violations.push({
         code: 'l3_runner_failed',
@@ -245,7 +245,7 @@ export async function evaluateL3VisualGate(input) {
   const deadline = startedAt + timeoutMs;
 
   for (const item of parsedPlan) {
-    const remainingMs = Math.ceil(deadline - performance.now());
+    const remainingMs = Math.min(MAX_TIMEOUT_MS, Math.ceil(deadline - performance.now()));
     if (remainingMs <= 0) {
       violations.push({
         code: 'l3_runner_failed',
