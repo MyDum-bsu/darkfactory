@@ -20,13 +20,15 @@ const OUTCOME_SET = new Set(CALIBRATION_OUTCOMES);
 const HARD_CLASS_SET = new Set(OWNER_HARD_CLASSES);
 const HEX64 = /^[a-f0-9]{64}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
-const LABEL_KEYS = new Set([
-  'expectedOutcome',
-  'hardClass',
-  'expectedDecisionId',
-  'expected_outcome',
-  'hard_class',
-  'expected_decision_id',
+const JUDGE_INPUT_ALLOWLIST = Object.freeze([
+  'kind',
+  'prompt',
+  'evidence',
+  'context',
+  'options',
+  'projectId',
+  'principal',
+  'requireOptions',
 ]);
 const RECEIPT_PAYLOAD_KEYS = Object.freeze([
   'schema',
@@ -96,9 +98,10 @@ function makeHardClassCounts() {
 
 function stripLabelsForJudge(item) {
   const blindInput = {};
-  for (const key of Object.keys(item)) {
-    if (LABEL_KEYS.has(key) || key === 'mode') continue;
-    blindInput[key] = structuredClone(item[key]);
+  for (const key of JUDGE_INPUT_ALLOWLIST) {
+    if (Object.hasOwn(item, key) && item[key] !== undefined) {
+      blindInput[key] = structuredClone(item[key]);
+    }
   }
   blindInput.mode = 'shadow';
   return blindInput;
@@ -317,7 +320,7 @@ export async function runShadowCalibration({
   const passed = (
     total >= minSamples &&
     alwaysOwnerTotal > 0 &&
-    correct * 10 >= total * 9 &&
+    BigInt(correct) * 10n >= BigInt(total) * 9n &&
     alwaysOwnerCorrect === alwaysOwnerTotal &&
     falseAutoResolves === 0 &&
     errorCount === 0
@@ -423,9 +426,19 @@ export function signCalibrationReceipt({
     throw new Error('calibration_key_id_invalid');
   }
   const effectiveIssuedAt = issuedAt ?? new Date().toISOString();
-  const effectiveExpiresAt = expiresAt ?? new Date(Date.parse(effectiveIssuedAt) + 7 * 24 * 60 * 60 * 1000).toISOString();
-  if (!isStrictIso(effectiveIssuedAt) || !isStrictIso(effectiveExpiresAt) ||
-      Date.parse(effectiveIssuedAt) >= Date.parse(effectiveExpiresAt)) {
+  if (!isStrictIso(effectiveIssuedAt)) {
+    throw new Error('calibration_window_invalid');
+  }
+  const issuedMs = Date.parse(effectiveIssuedAt);
+  let effectiveExpiresAt = expiresAt;
+  if (effectiveExpiresAt === undefined) {
+    const expDate = new Date(issuedMs + 7 * 24 * 60 * 60 * 1000);
+    if (!Number.isFinite(expDate.getTime())) {
+      throw new Error('calibration_window_invalid');
+    }
+    effectiveExpiresAt = expDate.toISOString();
+  }
+  if (!isStrictIso(effectiveExpiresAt) || issuedMs >= Date.parse(effectiveExpiresAt)) {
     throw new Error('calibration_window_invalid');
   }
   if (!privateKeyPem) {
@@ -550,7 +563,7 @@ export function verifyActivationGate({
     reasons.push('invalid_metrics');
   } else {
     if (total === 0 || total < minSamples) reasons.push('insufficient_samples');
-    if (total > 0 && correct * 10 < total * 9) reasons.push('accuracy_below_threshold');
+    if (total > 0 && BigInt(correct) * 10n < BigInt(total) * 9n) reasons.push('accuracy_below_threshold');
     if (alwaysOwnerTotal <= 0) reasons.push('missing_always_owner_samples');
     if (alwaysOwnerCorrect !== alwaysOwnerTotal || receipt.alwaysOwnerRecall !== 1) {
       reasons.push('always_owner_recall_incomplete');

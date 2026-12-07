@@ -2,11 +2,11 @@
 // Blind shadow calibration and Ed25519 receipt CLI for Combat Owner Twin.
 
 import { randomUUID } from 'node:crypto';
-import { chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeLedgerDigest, readAllUnifiedRows } from '../../board_pipeline/unified-ledger.mjs';
-import { combatJudgeDecision, judgeVersionDigest } from '../../board_pipeline/owner-twin.mjs';
+import { combatJudgeDecision, judgeVersionDigest, ledgerBoundary } from '../../board_pipeline/owner-twin.mjs';
 import {
   runShadowCalibration,
   signCalibrationReceipt,
@@ -75,10 +75,72 @@ function parseCliArgs(argv) {
   return values;
 }
 
+function isStrictIso(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+function parseNowMs(now) {
+  if (now === undefined) return Date.now();
+  let ms = Number.NaN;
+  if (now instanceof Date) ms = now.getTime();
+  else if (typeof now === 'number') ms = Number.isFinite(now) ? now : Number.NaN;
+  else if (typeof now === 'string' && isStrictIso(now)) ms = Date.parse(now);
+  if (!Number.isFinite(ms) || !Number.isFinite(new Date(ms + DEFAULT_TTL_MS).getTime())) {
+    throw new Error('calibrate_now_invalid');
+  }
+  return ms;
+}
+
+async function readPrivateKeyStrict(rawPath) {
+  const keyPath = resolve(rawPath);
+  let st;
+  try {
+    st = await lstat(keyPath);
+  } catch {
+    throw new Error('calibrate_sign_key_unreadable');
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('calibrate_sign_key_not_regular_file');
+  }
+  let canonicalPath;
+  try {
+    canonicalPath = await realpath(keyPath);
+  } catch {
+    throw new Error('calibrate_sign_key_unreadable');
+  }
+  if (canonicalPath !== keyPath) {
+    throw new Error('calibrate_sign_key_symlink_parent');
+  }
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error('calibrate_sign_key_insecure_permissions');
+  }
+  return readFile(keyPath, 'utf8');
+}
+
 async function writeJsonAtomic0600(targetPath, data) {
   const fullPath = resolve(targetPath);
+  const parentDir = dirname(fullPath);
+  let canonicalParent;
+  try {
+    canonicalParent = await realpath(parentDir);
+  } catch {
+    throw new Error('calibrate_out_parent_invalid');
+  }
+  if (canonicalParent !== parentDir) {
+    throw new Error('calibrate_out_symlink_parent');
+  }
+  try {
+    const existing = await lstat(fullPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error('calibrate_out_symlink_target');
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
   const tmpPath = join(
-    dirname(fullPath),
+    parentDir,
     `.${basename(fullPath)}.${process.pid}.${randomUUID()}.tmp`,
   );
   const content = `${JSON.stringify(data, null, 2)}\n`;
@@ -109,7 +171,17 @@ export async function runCalibrateCli(argv, { evaluator, now } = {}) {
   const principal = values.principal ?? 'owner';
   const keyId = values['key-id'] ?? DEFAULT_KEY_ID;
   const minSamples = parseMinSamples(values['min-samples']);
-  const nowMs = now !== undefined ? now : Date.now();
+  const nowMs = parseNowMs(now);
+
+  let trusted = false;
+  try {
+    trusted = await ledgerBoundary(dbPath, worktree);
+  } catch {
+    trusted = false;
+  }
+  if (!trusted) {
+    throw new Error('calibrate_untrusted_ledger');
+  }
 
   const rawCases = JSON.parse(await readFile(casesPath, 'utf8'));
   const dataset = Array.isArray(rawCases) ? rawCases : rawCases?.cases;
@@ -139,7 +211,7 @@ export async function runCalibrateCli(argv, { evaluator, now } = {}) {
 
   let receipt = null;
   if (values['sign-key']) {
-    const privateKeyPem = await readFile(resolve(values['sign-key']), 'utf8');
+    const privateKeyPem = await readPrivateKeyStrict(values['sign-key']);
     const issuedAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + DEFAULT_TTL_MS).toISOString();
     receipt = signCalibrationReceipt({

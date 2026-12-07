@@ -15,6 +15,8 @@ export const COMBAT_TWIN_OUTCOMES = Object.freeze(['RESOLVED', 'INVALID_QUESTION
 const OUTCOMES = new Set(['RESOLVED', 'INVALID_QUESTION', 'NEW']);
 const MODES = new Set(['shadow', 'live']);
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const PROJECT_ID_RE = /^[a-z0-9_-]{1,64}$/;
+const MIN_COMBAT_SUBSTRING_QUOTE_CHARS = 16;
 const VALID_INVALID_EVALUATOR_REASONS = new Set([
   'already_in_spec',
   'already_in_rules',
@@ -41,7 +43,7 @@ const extraOwnerGates = [
   ['money_budget', /\b(?:paid\s+tier|subscription|credit\s+card|billing\s+account|cloud\s+spend|increase\s+(?:quota|budget|spend|cap)|cost\s+increase)\b/u],
 ];
 
-const normalized = text => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
+const normalized = text => text.normalize('NFKC').replace(/\p{Cf}+/gu, '').toLowerCase().replace(/\s+/gu, ' ');
 function flattenGateText(value) {
   if (typeof value === 'string') return value;
   if (Array.isArray(value)) return value.map(flattenGateText).filter(Boolean).join(' ');
@@ -103,7 +105,7 @@ async function trustedLedger(path) {
   return true;
 }
 
-async function ledgerBoundary(dbPath, worktree) {
+export async function ledgerBoundary(dbPath, worktree) {
   const tree = await realpath(worktree);
   return !inside(tree, dbPath) && !inside(dirname(dbPath), tree) && await trustedLedger(dbPath);
 }
@@ -116,7 +118,9 @@ function vector(text) {
     v.set(gram, (v.get(gram) ?? 0) + 1);
   }
   const norm = Math.sqrt([...v.values()].reduce((sum, n) => sum + n * n, 0));
-  for (const [gram, n] of v) v.set(gram, n / norm);
+  if (norm > 0) {
+    for (const [gram, n] of v) v.set(gram, n / norm);
+  }
   return v;
 }
 
@@ -131,7 +135,11 @@ function hybridSearch(rows, prompt) {
     const insert = db.prepare('INSERT INTO docs(rowid, topic, decision) VALUES (?, ?, ?)');
     const query = vector(prompt);
     const vectors = rows.map((row, i) => {
-      insert.run(i + 1, row.topic, row.decision);
+      if (!row || typeof row !== 'object' || typeof row.topic !== 'string') {
+        return { i, similarity: 0 };
+      }
+      const decisionText = typeof row.decision === 'string' ? row.decision : '';
+      insert.run(i + 1, row.topic, decisionText);
       const v = vector(row.topic);
       let similarity = 0;
       for (const [gram, n] of query) similarity += n * (v.get(gram) ?? 0);
@@ -174,7 +182,9 @@ function rowRecencyMs(row) {
 }
 
 function rankActiveCandidates(activeRows, prompt) {
-  const newestFirst = [...activeRows].sort((a, b) => {
+  const validRows = activeRows.filter(row => row && typeof row === 'object' &&
+    typeof row.topic === 'string' && typeof row.decision === 'string');
+  const newestFirst = [...validRows].sort((a, b) => {
     const diff = rowRecencyMs(b) - rowRecencyMs(a);
     if (diff !== 0) return diff;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -209,7 +219,14 @@ function validateCombatOptions(options, requireOptions) {
 }
 
 function verifyProposedCombatCitation({ allRows, decisionId, quote, answer, projectId, principal }) {
-  const verified = verifyVerbatimQuote({ rows: allRows, decisionId, quote, projectId, principal });
+  const verified = verifyVerbatimQuote({
+    rows: allRows,
+    decisionId,
+    quote,
+    projectId,
+    principal,
+    minSubstringChars: MIN_COMBAT_SUBSTRING_QUOTE_CHARS,
+  });
   if (!verified.ok) {
     return {
       ok: false,
@@ -217,9 +234,13 @@ function verifyProposedCombatCitation({ allRows, decisionId, quote, answer, proj
       ...(verified.supersededBy !== undefined ? { supersededBy: verified.supersededBy } : {}),
     };
   }
-  const row = allRows.find(candidate => candidate.id === verified.decisionId && candidate.status === 'active');
+  const row = allRows.find(candidate => candidate && typeof candidate === 'object' &&
+    candidate.id === verified.decisionId && candidate.status === 'active');
   if (!row) {
     return { ok: false, reason: 'decision_not_found' };
+  }
+  if (typeof row.topic !== 'string' || typeof row.decision !== 'string') {
+    return { ok: false, reason: 'ledger_unavailable' };
   }
   if (row.applicability === 'always_owner') {
     return { ok: false, reason: 'always_owner', hardClass: 'decision_applicability' };
@@ -228,9 +249,12 @@ function verifyProposedCombatCitation({ allRows, decisionId, quote, answer, proj
     return { ok: false, reason: 'inapplicable_decision' };
   }
   const effectiveAnswer = typeof answer === 'string' && answer.trim() !== '' ? answer : verified.quote;
-  const rowGate = alwaysOwnerGate(row.decision, row.rationale, effectiveAnswer);
+  const rowGate = alwaysOwnerGate(row.topic, row.decision, row.applicability, row.rationale, effectiveAnswer);
   if (rowGate) {
     return { ok: false, reason: 'always_owner', hardClass: rowGate };
+  }
+  if (!effectiveAnswer.includes(verified.quote)) {
+    return { ok: false, reason: 'answer_not_grounded' };
   }
   return {
     ok: true,
@@ -300,9 +324,19 @@ export async function combatJudgeDecision({
     return escalate('ledger_unavailable');
   }
 
-  const activeInScope = allRows.filter(row => row.status === 'active' &&
-    (row.scope === 'global' || (projectId && row.scope === `project:${projectId}`)));
-  const candidates = rankActiveCandidates(activeInScope, prompt);
+  const validProjectId = typeof projectId === 'string' && PROJECT_ID_RE.test(projectId)
+    ? projectId
+    : undefined;
+  let activeInScope;
+  let candidates;
+  try {
+    activeInScope = allRows.filter(row => row && typeof row === 'object' &&
+      row.status === 'active' &&
+      (row.scope === 'global' || (validProjectId !== undefined && row.scope === `project:${validProjectId}`)));
+    candidates = rankActiveCandidates(activeInScope, prompt);
+  } catch {
+    return escalate('ledger_unavailable');
+  }
 
   // Step 4: V17-03 live activation gate (fail closed to shadow ALWAYS_OWNER).
   if (mode === 'live') {
@@ -329,7 +363,7 @@ export async function combatJudgeDecision({
     if (typeof evaluator !== 'function') return escalate('evaluator_malformed');
     let proposal;
     try {
-      proposal = await evaluator({ prompt, evidence, context, options, projectId, candidates });
+      proposal = await evaluator({ prompt, evidence, context, options, projectId: validProjectId, candidates });
     } catch {
       return escalate('evaluator_error');
     }
@@ -359,14 +393,19 @@ export async function combatJudgeDecision({
     }
     const decisionId = proposal.decisionId ?? proposal.decision_id;
     const quote = proposal.quote ?? proposal.verbatim_quote;
-    const checked = verifyProposedCombatCitation({
-      allRows,
-      decisionId,
-      quote,
-      answer: proposal.answer,
-      projectId,
-      principal,
-    });
+    let checked;
+    try {
+      checked = verifyProposedCombatCitation({
+        allRows,
+        decisionId,
+        quote,
+        answer: proposal.answer,
+        projectId: validProjectId,
+        principal,
+      });
+    } catch {
+      return escalate('ledger_unavailable');
+    }
     if (!checked.ok) {
       return escalate(checked.reason, {
         ...(checked.hardClass ? { hardClass: checked.hardClass } : {}),
@@ -382,19 +421,25 @@ export async function combatJudgeDecision({
     };
   }
 
-  const exactMatches = activeInScope.filter(candidate => candidate.topic.trim() === prompt.trim());
-  if (exactMatches.length !== 1) {
-    return escalate('no_unique_match');
+  let checked;
+  try {
+    const exactMatches = activeInScope.filter(candidate =>
+      typeof candidate.topic === 'string' && candidate.topic.trim() === prompt.trim());
+    if (exactMatches.length !== 1) {
+      return escalate('no_unique_match');
+    }
+    const row = exactMatches[0];
+    checked = verifyProposedCombatCitation({
+      allRows,
+      decisionId: row.id,
+      quote: row.decision,
+      answer: row.decision,
+      projectId: validProjectId,
+      principal,
+    });
+  } catch {
+    return escalate('ledger_unavailable');
   }
-  const row = exactMatches[0];
-  const checked = verifyProposedCombatCitation({
-    allRows,
-    decisionId: row.id,
-    quote: row.decision,
-    answer: row.decision,
-    projectId,
-    principal,
-  });
   if (!checked.ok) {
     return escalate(checked.reason, {
       ...(checked.hardClass ? { hardClass: checked.hardClass } : {}),
@@ -446,22 +491,27 @@ export async function judgeOwnerQuestion({ kind, prompt, evidence = '', context 
       });
       if (!gate.allowed) effectiveMode = 'shadow';
     }
-    const rows = allRows.filter(row => row.status === 'active' && (row.scope === 'global' ||
-      (projectId && row.scope === `project:${projectId}`)));
-    const row = hybridSearch(rows, prompt).find(candidate => candidate.topic.trim() === prompt.trim());
+    const validProjectId = typeof projectId === 'string' && PROJECT_ID_RE.test(projectId)
+      ? projectId
+      : undefined;
+    const rows = allRows.filter(row => row && typeof row === 'object' && row.status === 'active' &&
+      (row.scope === 'global' || (validProjectId !== undefined && row.scope === `project:${validProjectId}`)));
+    const row = hybridSearch(rows, prompt).find(candidate =>
+      typeof candidate.topic === 'string' && candidate.topic.trim() === prompt.trim());
     // An equally applicable decision outside the retrieval window is still a conflict.
-    if (!row || rows.some(candidate => candidate !== row && candidate.topic.trim() === row.topic.trim())) {
+    if (!row || rows.some(candidate => candidate !== row &&
+        typeof candidate.topic === 'string' && candidate.topic.trim() === row.topic.trim())) {
       return fresh(effectiveMode, 'no_unique_match');
     }
     if (row.applicability === 'always_owner') return alwaysOwner(effectiveMode, 'decision_applicability');
-    const rowGate = alwaysOwnerGate(row.decision, row.applicability, row.rationale);
+    const rowGate = alwaysOwnerGate(row.topic, row.decision, row.applicability, row.rationale);
     if (rowGate) return alwaysOwner(effectiveMode, rowGate);
     if (!['reversible', 'matching'].includes(row.applicability) || row.approved_by !== principal) {
       return fresh(effectiveMode, 'no_owner_citation');
     }
     const citation = verifiedCitation(row, rows);
     if (!citation) return fresh(effectiveMode, 'citation_unverified');
-    const verified = verifyVerbatimQuote({ rows: allRows, decisionId: row.id, quote: row.decision, projectId, principal });
+    const verified = verifyVerbatimQuote({ rows: allRows, decisionId: row.id, quote: row.decision, projectId: validProjectId, principal });
     if (!verified.ok) return fresh(effectiveMode, 'citation_unverified');
     return { outcome: 'RESOLVED', mode: effectiveMode, citation };
   } catch {
