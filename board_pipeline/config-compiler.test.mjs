@@ -547,12 +547,9 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
   for (const argv of optionArityCases) {
     assert.equal(has({ profile: { checks: [{ argv }] } }), false, JSON.stringify(argv));
   }
-  // Non-node check recipe does not count, and a bare first node check is not masked by a later check (matches mandatory-proof).
+  // Non-node check recipes (recipe-level or inherited from profile) do not count.
   assert.equal(has({ profile: { checks: [{ l1Profile: 'python-node', argv: ['node', '--test', 'a.test.mjs'] }] } }), false);
-  assert.equal(
-    has({ profile: { checks: [{ argv: ['npm', 'run', 'lint'] }, { l1Profile: 'node', argv: ['node', '--test', 'a.test.mjs'] }] } }),
-    false,
-  );
+  assert.equal(has({ profile: { l1Profile: 'python-node', checks: [{ argv: ['node', '--test', 'a.test.mjs'] }] } }), false);
 
   // Valid explicit check recipes.
   const validArgvCases = [
@@ -570,6 +567,15 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     // Repeated invocation is deterministic.
     assert.equal(has({ profile: { checks: [{ argv }] } }), true, `repeat ${JSON.stringify(argv)}`);
   }
+  // Any node check inside profile.checks may supply the explicit positional test path, even after non-test checks.
+  assert.equal(
+    has({ profile: { checks: [{ argv: ['npm', 'run', 'lint'] }, { l1Profile: 'node', argv: ['node', '--test', 'a.test.mjs'] }] } }),
+    true,
+  );
+  assert.equal(
+    has({ profile: { l1Profile: 'node', checks: [{ argv: ['npm', 'run', 'lint'] }, { argv: ['node', '--test', 'a.test.mjs'] }] } }),
+    true,
+  );
   assert.equal(
     has({ profile: { checks: [{ l1Profile: 'tla-node', argv: ['node', 'specs/tla/check.mjs'] }, { l1Profile: 'node', argv: ['node', '--test', 'a.test.mjs'] }] } }),
     true,
@@ -580,8 +586,7 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     '',
     'node --test',
     'node --test   ',
-    'node --test  a.test.mjs',
-    'node --test a.test.mjs ',
+    'node --test \t  ',
     'vitest run a.test.mjs',
     'node --test >out.js',
     'node --test 2>out.js',
@@ -607,8 +612,11 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     'node --test a.test.mjs\ufeff',
     'node --test --test-name-pattern foo.js',
     'node --test --test_name_pattern foo.js',
-    'node --test --test-concurrency=4 tests/a.test.mjs',
-    'node --test -- tests/a.test.mjs',
+    'node --test --',
+    'node --test -- -a.test.mjs',
+    'node --test -- -*.test.mjs',
+    'node --test -- --test-name-pattern foo.js',
+    'node --test -- --test-only a.test.mjs',
     'node --test -r setup.js',
     'node --test ../a.test.mjs',
     'node --test ../*.test.mjs',
@@ -660,5 +668,20 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
       { argv: ['node', '--test'] },
     );
     assert.ok(selected.length > 0, `approvedTests oracle must accept: ${script}`);
+  }
+
+  // Valid shell-safe packageTestScript forms with extra ASCII whitespace, options, and `--` terminator.
+  const validExtendedScripts = [
+    'node --test  a.test.mjs',
+    'node --test a.test.mjs ',
+    'node --test \t a.test.mjs \t ops/local/*.test.mjs\t',
+    'node --test -- tests/a.test.mjs',
+    'node --test -- tests/*.test.mjs',
+    'node --test --test-concurrency=4 tests/a.test.mjs',
+    'node --test --test-name-pattern foo.js tests/a.test.mjs',
+    'node --test --test_name_pattern foo.js tests/a.test.mjs',
+  ];
+  for (const script of validExtendedScripts) {
+    assert.equal(has({ profile: { checks: [{ argv: ['node', '--test'] }] }, packageTestScript: script }), true, JSON.stringify(script));
   }
 });

@@ -194,26 +194,28 @@ function hasExplicitPackageTestScript(script) {
   if (typeof script !== 'string' || !script.startsWith('node --test ') || SHELL_UNSAFE.test(script)) {
     return false;
   }
-  return script.slice('node --test '.length).split(/[ \t]+/).every(isSafePackageTestTarget);
-}
-
-function selectedNodeCheck(profile) {
-  if (!Array.isArray(profile?.checks)) return undefined;
-  return Array.from(profile.checks).find(r => (r?.l1Profile ?? profile.l1Profile ?? 'node') === 'node');
+  const tail = script.slice('node --test '.length).replace(/^[ \t]+|[ \t]+$/g, '');
+  if (!tail) return false;
+  const positionals = extractNodeTestPositionals(tail.split(/[ \t]+/));
+  return positionals.length > 0 && positionals.every(isSafePackageTestTarget);
 }
 
 /**
  * Returns true iff at least one trusted source supplies explicit Node proof
- * test paths/globs accepted by mandatory-proof/nodeTestArgv: validated
- * profile.proofTests, explicit positional test paths in the selected node
- * check (`node --test <files...>`), or shell-safe literal test paths/globs in
- * package.json scripts.test.
+ * test paths/globs: validated profile.proofTests, explicit positional test
+ * paths in a node check inside profile.checks (`node --test <files...>`),
+ * or shell-safe literal test paths/globs in package.json scripts.test.
  */
 export function hasExplicitNodeProofTests(input) {
   if (!record(input)) return false;
   const { profile, packageTestScript } = input;
   if (profile?.proofTests !== undefined) return hasValidProofTests(profile.proofTests);
-  if (hasExplicitNodeCheckArgv(selectedNodeCheck(profile)?.argv)) return true;
+  if (Array.isArray(profile?.checks) &&
+      Array.from(profile.checks).some(r =>
+        (r?.l1Profile ?? profile.l1Profile ?? 'node') === 'node' &&
+        hasExplicitNodeCheckArgv(r?.argv))) {
+    return true;
+  }
   return hasExplicitPackageTestScript(packageTestScript);
 }
 

@@ -339,10 +339,12 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   const dir = await tempdir();
   t.after(() => rm(dir, { recursive: true, force: true }));
   const at = file => join(dir, file);
-  for (const name of ['wt', 'wt-pkg', 'wt-bad-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link', 'handoff']) await mkdir(at(name));
+  for (const name of ['wt', 'wt-pkg', 'wt-pkg-space', 'wt-pkg-ddash', 'wt-bad-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link', 'handoff']) await mkdir(at(name));
   for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
   await writeFile(at('routes.json'), JSON.stringify({ routes: [{ gate: 'enforce' }] }));
   await writeFile(at('wt-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test ops/*.test.mjs' } }));
+  await writeFile(at('wt-pkg-space/package.json'), JSON.stringify({ scripts: { test: 'node --test  a.test.mjs' } }));
+  await writeFile(at('wt-pkg-ddash/package.json'), JSON.stringify({ scripts: { test: 'node --test -- tests/a.test.mjs' } }));
   await writeFile(at('wt-bad-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test >out.js' } }));
   await writeFile(at('wt-nbsp-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test --test-name-pattern=x\u00a0foo.js' } }));
   await writeFile(at('wt-json-err/package.json'), '{not-json');
@@ -451,8 +453,22 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   const argvPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: explicitArgvFile, worktree: at('wt') });
   assert.equal(argvPlan.meta.l1Profile, 'node');
 
+  const multiCheckFile = await writePol('multi-check.json', makePolicy({
+    checks: [
+      { image: checkImage, argv: ['npm', 'run', 'lint'], cwd: '.', timeoutMs: 1000 },
+      { image: checkImage, l1Profile: 'node', argv: ['node', '--test', 'board_pipeline/config-compiler.test.mjs'], cwd: '.', timeoutMs: 1000 },
+    ],
+  }));
+  const multiCheckPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: multiCheckFile, worktree: at('wt') });
+  assert.equal(multiCheckPlan.meta.l1Profile, 'node');
+
   const pkgPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-pkg') });
   assert.equal(pkgPlan.meta.l1Profile, 'node');
+
+  for (const wtName of ['wt-pkg-space', 'wt-pkg-ddash']) {
+    const plan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at(wtName) });
+    assert.equal(plan.meta.l1Profile, 'node');
+  }
 
   // Also reads package.json from policy.route.worktree when --worktree is omitted.
   const routePkgFile = await writePol('route-pkg.json', makePolicy({}, { worktree: at('wt-pkg') }));
