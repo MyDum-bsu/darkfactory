@@ -278,3 +278,67 @@ test('CLI --ontology-health executes end-to-end against gitmark.py on a temporar
   assert.equal(okPayload.metrics.brokenCodeLinks, 0);
   assert.equal(okPayload.metrics.staleDocs, 0);
 });
+
+test('L2 P1 #6 and P2 #11: docs-fresh fails closed on missing/file/empty --root and prevents option injection', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'docs-fresh-badroot-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const regularFile = join(dir, 'file.txt');
+  await writeFile(regularFile, 'not a dir\n', 'utf8');
+
+  const capture = () => {
+    const out = [];
+    const err = [];
+    return { out, err, stdout: s => out.push(s), stderr: s => err.push(s) };
+  };
+
+  // Non-existent --root fails closed with exit code 2 and ok: false
+  const ioMissing = capture();
+  const codeMissing = await runCli(
+    ['--ontology-health', '--root', join(dir, 'nonexistent'), '--json'],
+    ioMissing,
+  );
+  assert.equal(codeMissing, 2);
+  const missingPayload = JSON.parse(ioMissing.out.join(''));
+  assert.equal(missingPayload.ok, false);
+  assert.equal(missingPayload.violations[0].code, 'invalid_root');
+
+  // Non-directory --root (regular file) fails closed with exit code 2
+  const ioFile = capture();
+  const codeFile = await runCli(
+    ['--ontology-health', '--root', regularFile, '--json'],
+    ioFile,
+  );
+  assert.equal(codeFile, 2);
+  const filePayload = JSON.parse(ioFile.out.join(''));
+  assert.equal(filePayload.ok, false);
+  assert.equal(filePayload.violations[0].code, 'invalid_root');
+
+  // Empty and whitespace --root fail closed (never fall back to defaultRoot)
+  for (const emptyRoot of ['', '   ']) {
+    const ioEmpty = capture();
+    const codeEmpty = await runCli(
+      ['--ontology-health', '--root', emptyRoot, '--json'],
+      ioEmpty,
+    );
+    assert.equal(codeEmpty, 2);
+    const emptyPayload = JSON.parse(ioEmpty.out.join(''));
+    assert.equal(emptyPayload.ok, false);
+    assert.equal(emptyPayload.violations[0].code, 'invalid_root');
+  }
+
+  // P2 #11: option-like root ('--help') is passed after '--' and fails closed
+  const seenArgs = [];
+  await runOntologyHealthGate({
+    root: '--help',
+    runner: async call => {
+      seenArgs.push(call.args);
+      return { code: 2, stdout: '{"error":"root_not_directory"}', stderr: '' };
+    },
+  });
+  assert.equal(seenArgs.length, 1);
+  assert.deepEqual(seenArgs[0].slice(1), ['health', '--json', '--', '--help']);
+
+  const realOptInj = await runOntologyHealthGate({ root: '--help' });
+  assert.equal(realOptInj.ok, false);
+  assert.equal(realOptInj.violations[0].code, 'invalid_root');
+});

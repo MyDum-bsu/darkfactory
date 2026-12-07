@@ -14,9 +14,13 @@ import { parseArgs } from 'node:util';
 export const WATCHDOG_SCHEMA = 'df-error-watchdog.v1';
 
 const MAX_LINE_BYTES = 64 * 1024;
+const DEFAULT_MAX_BYTES_PER_SOURCE = 8 * 1024 * 1024;
+const DEFAULT_MAX_UNIQUE_SIGNATURES = 1000;
 const MAX_TEMPLATE_CHARS = 500;
 const MAX_SAMPLE_CHARS = 240;
 const LOG_FILE_RE = /\.(?:jsonl|ndjson|log)(?:\.\d+)?$/i;
+const PEM_HEADER_RE = /^-----BEGIN [A-Z0-9 ]{1,64}-----/;
+const PEM_FOOTER_RE = /^-----END [A-Z0-9 ]{1,64}-----/;
 
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -30,28 +34,87 @@ function stripControl(value) {
     .replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 }
 
+function redactFullPemBlocks(text) {
+  if (!text.includes('-----BEGIN ') || !text.includes('-----END ')) return text;
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf('-----BEGIN ', pos);
+    if (start === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const headerMatch = PEM_HEADER_RE.exec(text.slice(start, start + 96));
+    if (!headerMatch) {
+      out += text.slice(pos, start + 11);
+      pos = start + 11;
+      continue;
+    }
+    const afterHeader = start + headerMatch[0].length;
+    let searchEnd = afterHeader;
+    let endClose = -1;
+    while (searchEnd < text.length) {
+      const endIdx = text.indexOf('-----END ', searchEnd);
+      if (endIdx === -1) break;
+      const footerMatch = PEM_FOOTER_RE.exec(text.slice(endIdx, endIdx + 96));
+      if (footerMatch) {
+        endClose = endIdx + footerMatch[0].length;
+        break;
+      }
+      searchEnd = endIdx + 9;
+    }
+    if (endClose !== -1) {
+      out += text.slice(pos, start) + '<redacted_pem>';
+      pos = endClose;
+    } else {
+      out += text.slice(pos);
+      break;
+    }
+  }
+  return out;
+}
+
 // Strict secret redaction applied BEFORE normalization and to every sampleReason.
 export function redactSecrets(input) {
   if (typeof input !== 'string') throw new TypeError('invalid_secret_input: expected string');
-  return stripControl(input)
-    // Full PEM blocks (single-line or flattened multiline).
-    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, '<redacted_pem>')
-    // Truncated/standalone PEM header with optional base64 tail on the same line.
-    .replace(/-----BEGIN [A-Z0-9 ]+-----(?:\\n[^\s"']*|\s+[A-Za-z0-9+/=]{8,})?/g, '<redacted_pem>')
-    .replace(/-----END [A-Z0-9 ]+-----/g, '<redacted_pem>')
-    // Bearer tokens.
+  let cleaned = redactFullPemBlocks(stripControl(input));
+  // Truncated/standalone PEM header with space- or \n-separated base64 segments.
+  if (cleaned.includes('-----BEGIN ')) {
+    cleaned = cleaned.replace(
+      /-----BEGIN [A-Z0-9 ]{1,64}-----(?:(?:\s+|\\n)[A-Za-z0-9+/=]{4,})*/g,
+      '<redacted_pem>',
+    );
+  }
+  if (cleaned.includes('-----END ')) {
+    cleaned = cleaned.replace(/-----END [A-Z0-9 ]{1,64}-----/g, '<redacted_pem>');
+  }
+  // Bearer and HTTP Authorization schemes (Basic, Token, Digest, AWS4-HMAC-SHA256).
+  cleaned = cleaned
     .replace(/\b(Bearer)\s+[^\s'",;)}\]]+/gi, 'Bearer <redacted>')
-    // URL/env/KV secret assignments: key=..., api_key=..., token=..., secret=..., password=...
     .replace(
-      /(\b(?:(?:[a-z0-9_-]*[_-])?(?:key|token|secret|password|passwd)|apikey|apiKey|accessToken|authToken|refreshToken|clientSecret)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s&'",;)}\]]+)/gi,
+      /\b(Authorization\s*:\s*(?:Basic|Token|Digest|AWS4-HMAC-SHA256)\s+)[^\s'",;)}\]]+/gi,
       '$1<redacted>',
-    )
-    // JSON string fields carrying secrets.
+    );
+  // URL userinfo credentials (scheme://user:pass@host).
+  if (cleaned.includes('://')) {
+    cleaned = cleaned.replace(
+      /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,15}:\/\/[^\/\s:@'"<>]{1,128}:)([^@\s\/'"<>]+)(@)/gi,
+      '$1<redacted>$3',
+    );
+  }
+  return cleaned
+    // JSON string fields carrying secrets (escaped-quote aware).
     .replace(
-      /("(?:[a-z0-9_-]*(?:key|token|secret|password|passwd|authorization))"\s*:\s*)"[^"]*"/gi,
+      /("(?:[a-z0-9_.-]{0,64}(?:key|token|secret|password|passwd|authorization))"\s*:\s*)"(?:\\.|[^"\\])*"/gi,
       '$1"<redacted>"',
     )
-    // Known provider token prefixes.
+    // URL/env/header/KV secret assignments: key=..., x-api-key: ..., password: ..., token=...
+    .replace(
+      /(?<![A-Za-z0-9_-])((?:(?:[a-z0-9_-]{0,64}[_-])?(?:key|token|secret|password|passwd)|apikey|accesstoken|authtoken|refreshtoken|clientsecret)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&'",;)}\]]+)/gi,
+      '$1<redacted>',
+    )
+    // Known provider token prefixes and AWS access key IDs.
+    .replace(/(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g, '<redacted>')
     .replace(/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9._-]{4,}/g, '<redacted>')
     .replace(/(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]+/g, '<redacted>')
     .replace(/(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]+/g, '<redacted>');
@@ -121,7 +184,7 @@ function inferSlotFromPath(filePath) {
 function normalizeSlotValue(value) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) return `s${value}`;
   if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
+  const trimmed = redactSecrets(value).replace(/\s+/g, ' ').trim();
   if (!trimmed) return null;
   const numeric = trimmed.match(/^0*([1-9]\d*)$/);
   if (numeric) return `s${numeric[1]}`;
@@ -237,10 +300,11 @@ function sortSignaturesDesc(a, b) {
   return compare(a.signature, b.signature);
 }
 
-function createCollectorState({ sinceMs, nowMs }) {
+function createCollectorState({ sinceMs, nowMs, maxUniqueSignatures = DEFAULT_MAX_UNIQUE_SIGNATURES }) {
   return {
     sinceMs,
     nowMs,
+    maxUniqueSignatures,
     totalLines: 0,
     matchedLines: 0,
     groups: new Map(),
@@ -280,6 +344,7 @@ function processLine(state, rawLine, defaultSlot) {
 
   let entry = state.groups.get(signature);
   if (!entry) {
+    if (state.groups.size >= state.maxUniqueSignatures) return;
     entry = {
       signature,
       template,
@@ -320,7 +385,14 @@ function finalizeCollectorState(state) {
   };
 }
 
-function validateCollectOptions({ sources, sinceMs, nowMs, maxLinesPerSource }) {
+function validateCollectOptions({
+  sources,
+  sinceMs,
+  nowMs,
+  maxLinesPerSource,
+  maxBytesPerSource,
+  maxUniqueSignatures,
+}) {
   if (!Array.isArray(sources)) throw new TypeError('invalid_sources: expected array');
   if (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs) || sinceMs < 0) {
     throw new RangeError('invalid_since_ms: expected finite number >= 0');
@@ -333,6 +405,12 @@ function validateCollectOptions({ sources, sinceMs, nowMs, maxLinesPerSource }) 
   }
   if (!Number.isSafeInteger(maxLinesPerSource) || maxLinesPerSource < 1) {
     throw new RangeError('invalid_max_lines_per_source: expected positive integer');
+  }
+  if (!Number.isSafeInteger(maxBytesPerSource) || maxBytesPerSource < 1) {
+    throw new RangeError('invalid_max_bytes_per_source: expected positive integer');
+  }
+  if (!Number.isSafeInteger(maxUniqueSignatures) || maxUniqueSignatures < 1) {
+    throw new RangeError('invalid_max_unique_signatures: expected positive integer');
   }
 }
 
@@ -361,10 +439,10 @@ function normalizeSourceDescriptor(source) {
   throw new TypeError('invalid_source: expected path, lines, or content');
 }
 
-async function readFileBoundedAsync(filePath, maxLines, onLine) {
+async function readFileBoundedAsync(filePath, maxLines, maxBytes, onLine) {
   let handle;
   try {
-    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (error?.code === 'ELOOP') throw new Error(`symlink_rejected: ${filePath}`);
     throw error;
@@ -378,6 +456,7 @@ async function readFileBoundedAsync(filePath, maxLines, onLine) {
     let pendingChunks = [];
     let pendingBytes = 0;
     let linesRead = 0;
+    let totalBytesRead = 0;
     let truncatedLine = false;
 
     const flushLine = () => {
@@ -390,7 +469,15 @@ async function readFileBoundedAsync(filePath, maxLines, onLine) {
     };
 
     try {
-      for await (const chunk of stream) {
+      for await (const rawChunk of stream) {
+        if (totalBytesRead >= maxBytes || linesRead >= maxLines) {
+          stream.destroy();
+          break;
+        }
+        const remaining = maxBytes - totalBytesRead;
+        const chunk = rawChunk.length > remaining ? rawChunk.subarray(0, remaining) : rawChunk;
+        totalBytesRead += chunk.length;
+
         let offset = 0;
         while (offset < chunk.length && linesRead < maxLines) {
           const nl = chunk.indexOf(10, offset);
@@ -410,7 +497,7 @@ async function readFileBoundedAsync(filePath, maxLines, onLine) {
             offset = nl + 1;
           }
         }
-        if (linesRead >= maxLines) {
+        if (linesRead >= maxLines || totalBytesRead >= maxBytes) {
           stream.destroy();
           break;
         }
@@ -427,10 +514,10 @@ async function readFileBoundedAsync(filePath, maxLines, onLine) {
   }
 }
 
-function readFileBoundedSync(filePath, maxLines, onLine) {
+function readFileBoundedSync(filePath, maxLines, maxBytes, onLine) {
   let fd;
   try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (error?.code === 'ELOOP') throw new Error(`symlink_rejected: ${filePath}`);
     throw error;
@@ -444,6 +531,7 @@ function readFileBoundedSync(filePath, maxLines, onLine) {
     let pendingChunks = [];
     let pendingBytes = 0;
     let linesRead = 0;
+    let totalBytesRead = 0;
     let truncatedLine = false;
 
     const flushLine = () => {
@@ -455,9 +543,11 @@ function readFileBoundedSync(filePath, maxLines, onLine) {
       onLine(buf.toString('utf8'));
     };
 
-    while (linesRead < maxLines) {
-      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+    while (linesRead < maxLines && totalBytesRead < maxBytes) {
+      const toRead = Math.min(chunkBuf.length, maxBytes - totalBytesRead);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, null);
       if (bytesRead <= 0) break;
+      totalBytesRead += bytesRead;
       const chunk = Buffer.from(chunkBuf.subarray(0, bytesRead));
       let offset = 0;
       while (offset < chunk.length && linesRead < maxLines) {
@@ -493,19 +583,36 @@ export async function collectErrorSignatures({
   sinceMs = 0,
   nowMs = Date.now(),
   maxLinesPerSource = 2000,
+  maxBytesPerSource = DEFAULT_MAX_BYTES_PER_SOURCE,
+  maxUniqueSignatures = DEFAULT_MAX_UNIQUE_SIGNATURES,
 } = {}) {
-  validateCollectOptions({ sources, sinceMs, nowMs, maxLinesPerSource });
+  validateCollectOptions({
+    sources,
+    sinceMs,
+    nowMs,
+    maxLinesPerSource,
+    maxBytesPerSource,
+    maxUniqueSignatures,
+  });
   const descriptors = sources.map(normalizeSourceDescriptor);
-  const state = createCollectorState({ sinceMs, nowMs });
+  const state = createCollectorState({ sinceMs, nowMs, maxUniqueSignatures });
 
   for (const desc of descriptors) {
     if (desc.kind === 'lines') {
       const bound = Math.min(desc.lines.length, maxLinesPerSource);
-      for (let i = 0; i < bound; i += 1) {
-        processLine(state, desc.lines[i].slice(0, MAX_LINE_BYTES), desc.slot);
+      let bytesConsumed = 0;
+      for (let i = 0; i < bound && bytesConsumed < maxBytesPerSource; i += 1) {
+        const boundedLine = desc.lines[i].slice(0, Math.min(MAX_LINE_BYTES, maxBytesPerSource - bytesConsumed));
+        bytesConsumed += Buffer.byteLength(boundedLine, 'utf8') + 1;
+        processLine(state, boundedLine, desc.slot);
       }
     } else {
-      await readFileBoundedAsync(desc.path, maxLinesPerSource, line => processLine(state, line, desc.slot));
+      await readFileBoundedAsync(
+        desc.path,
+        maxLinesPerSource,
+        maxBytesPerSource,
+        line => processLine(state, line, desc.slot),
+      );
     }
   }
 
@@ -517,19 +624,36 @@ export function collectErrorSignaturesSync({
   sinceMs = 0,
   nowMs = Date.now(),
   maxLinesPerSource = 2000,
+  maxBytesPerSource = DEFAULT_MAX_BYTES_PER_SOURCE,
+  maxUniqueSignatures = DEFAULT_MAX_UNIQUE_SIGNATURES,
 } = {}) {
-  validateCollectOptions({ sources, sinceMs, nowMs, maxLinesPerSource });
+  validateCollectOptions({
+    sources,
+    sinceMs,
+    nowMs,
+    maxLinesPerSource,
+    maxBytesPerSource,
+    maxUniqueSignatures,
+  });
   const descriptors = sources.map(normalizeSourceDescriptor);
-  const state = createCollectorState({ sinceMs, nowMs });
+  const state = createCollectorState({ sinceMs, nowMs, maxUniqueSignatures });
 
   for (const desc of descriptors) {
     if (desc.kind === 'lines') {
       const bound = Math.min(desc.lines.length, maxLinesPerSource);
-      for (let i = 0; i < bound; i += 1) {
-        processLine(state, desc.lines[i].slice(0, MAX_LINE_BYTES), desc.slot);
+      let bytesConsumed = 0;
+      for (let i = 0; i < bound && bytesConsumed < maxBytesPerSource; i += 1) {
+        const boundedLine = desc.lines[i].slice(0, Math.min(MAX_LINE_BYTES, maxBytesPerSource - bytesConsumed));
+        bytesConsumed += Buffer.byteLength(boundedLine, 'utf8') + 1;
+        processLine(state, boundedLine, desc.slot);
       }
     } else {
-      readFileBoundedSync(desc.path, maxLinesPerSource, line => processLine(state, line, desc.slot));
+      readFileBoundedSync(
+        desc.path,
+        maxLinesPerSource,
+        maxBytesPerSource,
+        line => processLine(state, line, desc.slot),
+      );
     }
   }
 
@@ -574,14 +698,17 @@ export function rankFrictionToGuardCandidates(signatures, { minCount = 2, limit 
     }
     const lastSeen = entry.lastSeen == null ? null : (Number.isFinite(Date.parse(entry.lastSeen)) ? new Date(entry.lastSeen).toISOString() : null);
     const slots = Array.isArray(entry.slots)
-      ? [...new Set(entry.slots.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim()))].sort(compare)
+      ? [...new Set(entry.slots
+          .filter(s => typeof s === 'string')
+          .map(s => redactSecrets(s).replace(/\s+/g, ' ').trim().slice(0, 32))
+          .filter(Boolean))].sort(compare)
       : [];
     const safeTemplate = redactSecrets(typeof entry.template === 'string' ? entry.template : (typeof entry.sampleReason === 'string' ? entry.sampleReason : entry.signature))
       .replace(/\s+/g, ' ')
       .trim();
 
     return {
-      signature: entry.signature.trim(),
+      signature: redactSecrets(entry.signature).replace(/\s+/g, ' ').trim(),
       count: entry.count,
       lastSeen,
       slots,

@@ -9,6 +9,7 @@ import {
   collectErrorSignatures,
   collectErrorSignaturesSync,
   rankFrictionToGuardCandidates,
+  redactSecrets,
 } from './df-error-watchdog.mjs';
 
 const cliPath = join(import.meta.dirname, 'df-error-watchdog.mjs');
@@ -331,4 +332,133 @@ test('collectErrorSignatures bounds overlong lines, preserves async/sync parity,
 
   const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
   assert.match(helpOut, /--state-root DIR/);
+});
+
+test('L2 P0 #2: redactSecrets redacts multiline truncated PEM, HTTP Basic/URL creds, colon KV, AWS AKIA, and escaped JSON quotes', () => {
+  const privBegin = ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ');
+  const truncPem = `${privBegin}\nMIIEvQIBADANBgkqhkiG9w0\nSECONDLINEOFSECRETKEY`;
+  const rPem = redactSecrets(truncPem);
+  assert.equal(rPem, '<redacted_pem>');
+  assert.equal(rPem.includes('MIIEvQIBADANBgkqhkiG9w0'), false);
+  assert.equal(rPem.includes('SECONDLINEOFSECRETKEY'), false);
+
+  const rBasic = redactSecrets('Authorization: Basic dXNlcjpzZWNyZXQ=');
+  assert.equal(rBasic, 'Authorization: Basic <redacted>');
+  assert.equal(rBasic.includes('dXNlcjpzZWNyZXQ='), false);
+
+  const rToken = redactSecrets('Authorization: Token tok_secret_42');
+  assert.equal(rToken, 'Authorization: Token <redacted>');
+
+  const rDigest = redactSecrets('Authorization: Digest opaque_digest_secret');
+  assert.equal(rDigest, 'Authorization: Digest <redacted>');
+
+  const akia = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+  const rAws = redactSecrets(`Authorization: AWS4-HMAC-SHA256 Credential=${akia}/20261207/us-east-1/s3/aws4_request`);
+  assert.equal(rAws.includes(akia), false);
+  assert.match(rAws, /Authorization: AWS4-HMAC-SHA256 <redacted>/);
+
+  const rUrl = redactSecrets('fetch failed: https://admin:s3cr3tPass@internal.local/api');
+  assert.equal(rUrl, 'fetch failed: https://admin:<redacted>@internal.local/api');
+  assert.equal(rUrl.includes('s3cr3tPass'), false);
+
+  const rHeader = redactSecrets('x-api-key: live_secret_999');
+  assert.equal(rHeader, 'x-api-key: <redacted>');
+  assert.equal(rHeader.includes('live_secret_999'), false);
+
+  const rPass = redactSecrets('password: my_secret_pass');
+  assert.equal(rPass, 'password: <redacted>');
+  assert.equal(rPass.includes('my_secret_pass'), false);
+
+  const rJson = redactSecrets('{"api_key":"part1\\"part2_real_secret"}');
+  assert.equal(rJson, '{"api_key":"<redacted>"}');
+  assert.equal(rJson.includes('part1'), false);
+  assert.equal(rJson.includes('part2_real_secret'), false);
+
+  const rAkia = redactSecrets(`aws error for ${akia}`);
+  assert.equal(rAkia, 'aws error for <redacted>');
+});
+
+test('L2 P1 #4: redactSecrets executes in linear time on adversarial ReDoS payloads', () => {
+  const repeatedHyphens = 'error: ' + 'a-'.repeat(30_000);
+  const repeatedBegin = '-----BEGIN A-----'.repeat(3_500);
+  const repeatedBeginOneEnd = '-----BEGIN A-----'.repeat(3_500) + '-----END A-----';
+
+  const t0 = performance.now();
+  const out1 = redactSecrets(repeatedHyphens);
+  const out2 = redactSecrets(repeatedBegin);
+  const out3 = redactSecrets(repeatedBeginOneEnd);
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(out1.length, repeatedHyphens.length);
+  assert.equal(out2.includes('-----BEGIN'), false);
+  assert.equal(out3, '<redacted_pem>');
+  assert.ok(elapsedMs < 500, `expected linear redaction (< 500ms), got ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('L2 P1 #9 and P2 #12: FIFO rejects immediately with O_NONBLOCK, byte ceiling bounds newline-free files, groups are capped, and slots are sanitized', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-watchdog-harden-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. FIFO rejected immediately without hanging (async and sync)
+  const fifoPath = join(dir, 'pipe.fifo');
+  execFileSync('mkfifo', [fifoPath]);
+  await assert.rejects(
+    () => collectErrorSignatures({ sources: [fifoPath] }),
+    /not_regular_file/,
+  );
+  assert.throws(
+    () => collectErrorSignaturesSync({ sources: [fifoPath] }),
+    /not_regular_file/,
+  );
+
+  // 2. Newline-free large file stops at maxBytesPerSource (async and sync parity)
+  const noNlFile = join(dir, 'nonl.log');
+  writeFileSync(noNlFile, 'ERROR ' + 'X'.repeat(256 * 1024));
+  const boundedAsync = await collectErrorSignatures({
+    sources: [noNlFile],
+    maxBytesPerSource: 16 * 1024,
+  });
+  const boundedSync = collectErrorSignaturesSync({
+    sources: [noNlFile],
+    maxBytesPerSource: 16 * 1024,
+  });
+  assert.deepEqual(boundedSync, boundedAsync);
+  assert.equal(boundedAsync.totalLines, 1);
+  assert.equal(boundedAsync.matchedLines, 1);
+  await assert.rejects(
+    () => collectErrorSignatures({ sources: [], maxBytesPerSource: 0 }),
+    /invalid_max_bytes_per_source/,
+  );
+
+  // 3. Unique signature map is capped by maxUniqueSignatures across sources
+  const manyLines = Array.from({ length: 40 }, (_, i) => `2026-12-06T10:00:00Z ERROR unique_kind_${i}`);
+  const capped = await collectErrorSignatures({
+    sources: [{ lines: manyLines.slice(0, 20) }, { lines: manyLines.slice(20) }],
+    maxUniqueSignatures: 10,
+    nowMs: Date.parse('2026-12-07T00:00:00Z'),
+  });
+  assert.equal(capped.signatures.length, 10);
+  await assert.rejects(
+    () => collectErrorSignatures({ sources: [], maxUniqueSignatures: 0 }),
+    /invalid_max_unique_signatures/,
+  );
+
+  // 4. Slot values are stripped of control chars and redacted
+  const slotDirty = await collectErrorSignatures({
+    sources: [{
+      lines: [
+        JSON.stringify({
+          ts: '2026-12-06T10:00:00Z',
+          level: 'error',
+          slot: '\x1b[31mtoken=slotSecret99\x1b[0m',
+          message: 'ECONNREFUSED 127.0.0.1:4100',
+        }),
+      ],
+    }],
+    nowMs: Date.parse('2026-12-07T00:00:00Z'),
+  });
+  assert.equal(slotDirty.signatures.length, 1);
+  assert.equal(slotDirty.signatures[0].slots.length, 1);
+  assert.doesNotMatch(slotDirty.signatures[0].slots[0], /\x1b|slotSecret99/);
+  assert.match(slotDirty.signatures[0].slots[0], /token=<redacted>/);
 });

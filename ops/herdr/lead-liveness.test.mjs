@@ -392,7 +392,12 @@ test('CLI --dry-run --json uses DI hc runner without spawning subprocesses and s
 
   const roles = [
     makeRole({ id: 'darkfactory', tabName: 'lead-df', spaces: ['Darkfactory'] }),
-    makeRole({ id: 'autoresearcher', tabName: 'lead-autoresearcher', spaces: ['Autoresearcher'] }),
+    makeRole({
+      id: 'autoresearcher',
+      tabName: 'lead-autoresearcher',
+      spaces: ['Autoresearcher'],
+      liveness: { autoRevive: true },
+    }),
   ];
 
   const result = await runLeadLivenessCli(
@@ -572,4 +577,210 @@ test('CLI loads roles and history files with symlink confinement and supports te
   });
   assert.equal(helpRes.exitCode, 0);
   assert.match(helpOut.join(''), /Usage: lead-liveness\.mjs --dry-run/);
+});
+
+test('L2 P0 #3: assertHerdrOnlyTarget enforces Herdr allowlist, spaceName, URI/prefixed thr_, and arbitrary BB labels', () => {
+  const bypassTargets = [
+    { id: 't1', tabName: 'cto', spaceName: 'thr_abc123', state: 'running' },
+    { id: 't1', tabName: 'cto', address: 'bb:thr_abc123', state: 'running' },
+    { id: 't1', tabName: 'cto', address: 'blackboard:room1', state: 'running' },
+    { id: 't1', tabName: 'cto', address: 'herdr/thr_abc123', state: 'running' },
+    { id: 'cto', runtime: 'bb-thread' },
+    { id: 'cto', provider: 'bb_v2' },
+    { id: 'cto', backend: 'slack' },
+    { id: 'cto', transport: 'bb_ws' },
+    { id: 'cto', kind: 'bb-thread' },
+    { id: 'cto', labels: { 'bb.threadId': 'thr_123' } },
+    { id: 'cto', labels: { 'custom.tag': 'bb:thr_999' } },
+    { id: 'cto', labels: { 'darkfactory.runtime': 'bb-thread' } },
+    { id: 'cto', labels: { 'darkfactory.provider': 'bb_v2' } },
+    { id: 'cto', labels: { 'darkfactory.kind': 'bb-thread' } },
+  ];
+
+  for (const target of bypassTargets) {
+    assert.throws(
+      () => assertHerdrOnlyTarget(target),
+      { code: ERROR_CODES.HERDR_ONLY_ROLE_REQUIRED },
+      `expected D-33 rejection for ${JSON.stringify(target)}`,
+    );
+  }
+
+  // Explicit Herdr allowlist values must remain accepted
+  assert.doesNotThrow(() => assertHerdrOnlyTarget({
+    id: 'cto',
+    tabName: 'cto',
+    spaceName: 'Darkfactory',
+    runtime: 'herdr',
+    provider: 'hc',
+    backend: 'herdr-core',
+    kind: 'terminal',
+    labels: { 'darkfactory.runtime': 'herdr', 'darkfactory.provider': 'herdr-core', 'herdr.tab': 'cto' },
+  }));
+});
+
+test('L2 P1 #7: omitted liveness defaults autoRevive to false identically to empty liveness {}', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-liveness-default-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rolesPath = join(dir, 'roles.json');
+  await writeFile(rolesPath, JSON.stringify({
+    schemaVersion: 1,
+    roles: [
+      {
+        id: 'lead-omitted',
+        label: 'Omitted Liveness',
+        tabName: 'lead-omitted',
+        spaces: ['Alpha'],
+        machine: 'cloud-worker',
+        folder: '__DF_WORKER_HOME__/alpha',
+        prompt: 'Lead Alpha.',
+      },
+      {
+        id: 'lead-empty-obj',
+        label: 'Empty Liveness',
+        tabName: 'lead-empty-obj',
+        spaces: ['Beta'],
+        machine: 'cloud-worker',
+        folder: '__DF_WORKER_HOME__/beta',
+        prompt: 'Lead Beta.',
+        liveness: {},
+      },
+    ],
+  }));
+
+  const report = await runLeadLivenessCheck({
+    rolesPath,
+    rolesVars: { HUB_HOME: '/srv/hub', WORKER_HOME: '/srv/worker' },
+    nowMs: NOW,
+    hcRunner: async () => [
+      makeTerminal({
+        address: 't1',
+        state: 'exited',
+        exitCode: 1,
+        labels: { 'herdr.space': 'Alpha', 'herdr.tab': 'lead-omitted' },
+      }),
+      makeTerminal({
+        address: 't2',
+        state: 'exited',
+        exitCode: 1,
+        labels: { 'herdr.space': 'Beta', 'herdr.tab': 'lead-empty-obj' },
+      }),
+    ],
+  });
+
+  assert.equal(report.evaluations.length, 2);
+  for (const ev of report.evaluations) {
+    assert.equal(ev.status, 'dead_exited');
+    assert.equal(ev.autoRevive, false);
+  }
+  assert.equal(report.recoverySummary.skip, 2);
+  assert.equal(report.recoverySummary.revive, 0);
+  for (const act of report.actions) {
+    assert.equal(act.action, 'skip');
+    assert.equal(act.reason, 'auto_revive_disabled');
+  }
+});
+
+test('L2 P1 #8: case-insensitive role keying enforces cap/cooldown and large history avoids stack overflow', () => {
+  // Case-insensitive cap enforcement ('CTO' history vs 'cto' evaluation)
+  const capPlan = planLeadRecovery({
+    evaluations: [{ role: 'cto', status: 'dead_exited' }],
+    history: [
+      { role: 'CTO', atMs: NOW - 1_000 },
+      { role: 'Cto', atMs: NOW - 2_000 },
+      { role: 'CTO', atMs: NOW - 3_000 },
+    ],
+    nowMs: NOW,
+  });
+  assert.equal(capPlan.actions[0].action, 'escalate');
+  assert.equal(capPlan.actions[0].reason, ERROR_CODES.LEAD_RESTART_BUDGET_EXHAUSTED);
+  assert.equal(capPlan.actions[0].restartsInWindow, 3);
+
+  // Case-insensitive cooldown enforcement
+  const coolPlan = planLeadRecovery({
+    evaluations: [{ role: 'cto', status: 'dead_exited' }],
+    history: [{ role: 'CTO', atMs: NOW - 10_000 }],
+    nowMs: NOW,
+  });
+  assert.equal(coolPlan.actions[0].action, 'defer');
+  assert.equal(coolPlan.actions[0].reason, 'cooldown_active');
+
+  // Case-insensitive duplicate role rejection
+  assert.throws(
+    () => evaluateLeadLiveness({
+      roles: [makeRole({ id: 'cto' }), makeRole({ id: 'CTO', tabName: 'cto-2' })],
+      terminals: [],
+      nowMs: NOW,
+    }),
+    { code: 'invalid_liveness_input' },
+  );
+  assert.throws(
+    () => planLeadRecovery({
+      evaluations: [
+        { role: 'cto', status: 'dead_exited' },
+        { role: 'CTO', status: 'dead_exited' },
+      ],
+      nowMs: NOW,
+    }),
+    { code: 'invalid_liveness_input' },
+  );
+
+  // Large history (130,000 entries) must not throw RangeError from Math.max(...timestamps)
+  const hugeHistory = new Array(130_000);
+  for (let i = 0; i < hugeHistory.length; i += 1) {
+    hugeHistory[i] = { role: 'cto', atMs: NOW - 10_000_000 - i };
+  }
+  hugeHistory[hugeHistory.length - 1] = { role: 'CTO', atMs: NOW - 50_000 };
+  const hugePlan = planLeadRecovery({
+    evaluations: [{ role: 'cto', status: 'dead_exited' }],
+    history: hugeHistory,
+    nowMs: NOW,
+  });
+  assert.equal(hugePlan.actions[0].action, 'defer');
+  assert.equal(hugePlan.actions[0].lastRestartAtMs, NOW - 50_000);
+});
+
+test('L2 P2 #12: terminalActivitySortKey supports ISO timestamps and pickBestTerminal uses code-unit tie-break', () => {
+  const role = makeRole({ id: 'iso-lead', tabName: 'iso-lead', spaces: ['IsoSpace'] });
+
+  // Newer ISO lastActivityAt wins over older ISO lastActivityAt
+  const isoRes = evaluateLeadLiveness({
+    roles: [role],
+    terminals: [
+      {
+        address: 't-older',
+        state: 'live',
+        lastActivityAt: '2026-12-07T09:00:00Z',
+        labels: { 'herdr.space': 'IsoSpace', 'herdr.tab': 'iso-lead' },
+      },
+      {
+        address: 't-newer',
+        state: 'live',
+        lastActivityAt: '2026-12-07T10:00:00Z',
+        labels: { 'herdr.space': 'IsoSpace', 'herdr.tab': 'iso-lead' },
+      },
+    ],
+    nowMs: Date.parse('2026-12-07T10:05:00Z'),
+  });
+  assert.equal(isoRes.evaluations[0].terminalAddress, 't-newer');
+
+  // Code-unit comparison tie-break: 'B' (66) < 'a' (97) regardless of locale
+  const tieRes = evaluateLeadLiveness({
+    roles: [role],
+    terminals: [
+      {
+        address: 'a-term',
+        state: 'live',
+        lastActivityMs: NOW - 10_000,
+        labels: { 'herdr.space': 'IsoSpace', 'herdr.tab': 'iso-lead' },
+      },
+      {
+        address: 'B-term',
+        state: 'live',
+        lastActivityMs: NOW - 10_000,
+        labels: { 'herdr.space': 'IsoSpace', 'herdr.tab': 'iso-lead' },
+      },
+    ],
+    nowMs: NOW,
+  });
+  assert.equal(tieRes.evaluations[0].terminalAddress, 'B-term');
 });

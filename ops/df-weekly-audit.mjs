@@ -296,6 +296,12 @@ function checkedErrorWatchdog(report) {
   if (Object.hasOwn(report, 'schema') && report.schema !== WATCHDOG_SCHEMA) invalid();
   if (!count(report.totalLines) || !count(report.matchedLines) || report.matchedLines > report.totalLines) invalid();
   if (!Array.isArray(report.signatures)) invalid();
+  const sanitizeField = value => redactSecrets(value).replace(/\s+/g, ' ').trim();
+  const sanitizeSlots = slots => {
+    const cleaned = slots.map(s => sanitizeField(s).slice(0, 32));
+    if (!cleaned.every(Boolean)) invalid();
+    return [...new Set(cleaned)].sort(compare);
+  };
   const validIsoOrNull = value => value === null || (typeof value === 'string' && Number.isFinite(Date.parse(value)));
   const signatures = report.signatures.map(entry => {
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) invalid();
@@ -303,14 +309,17 @@ function checkedErrorWatchdog(report) {
     if (!validIsoOrNull(entry.firstSeen ?? null) || !validIsoOrNull(entry.lastSeen ?? null)) invalid();
     if (!Array.isArray(entry.slots) || !entry.slots.every(text)) invalid();
     if (entry.sampleReason !== undefined && typeof entry.sampleReason !== 'string') invalid();
+    const signature = sanitizeField(entry.signature);
+    const template = sanitizeField(entry.template);
+    if (!signature || !template) invalid();
     return {
-      signature: entry.signature.trim(),
-      template: redactSecrets(entry.template),
+      signature,
+      template,
       count: entry.count,
       firstSeen: entry.firstSeen == null ? null : new Date(entry.firstSeen).toISOString(),
       lastSeen: entry.lastSeen == null ? null : new Date(entry.lastSeen).toISOString(),
-      slots: [...new Set(entry.slots.map(s => s.trim()))].sort(compare),
-      sampleReason: entry.sampleReason === undefined ? '' : redactSecrets(entry.sampleReason),
+      slots: sanitizeSlots(entry.slots),
+      sampleReason: entry.sampleReason === undefined ? '' : sanitizeField(entry.sampleReason),
     };
   });
   let candidates;
@@ -321,12 +330,16 @@ function checkedErrorWatchdog(report) {
       if (!text(item.signature) || !count(item.count) || item.count < 1) invalid();
       if (!Array.isArray(item.slots) || !item.slots.every(text)) invalid();
       if (!text(item.suggestedAction) || !text(item.summary)) invalid();
+      const signature = sanitizeField(item.signature);
+      const suggestedAction = sanitizeField(item.suggestedAction);
+      const summary = sanitizeField(item.summary);
+      if (!signature || !suggestedAction || !summary) invalid();
       return {
-        signature: item.signature.trim(),
+        signature,
         count: item.count,
-        slots: [...new Set(item.slots.map(s => s.trim()))].sort(compare),
-        suggestedAction: item.suggestedAction.trim(),
-        summary: redactSecrets(item.summary),
+        slots: sanitizeSlots(item.slots),
+        suggestedAction,
+        summary,
       };
     });
   } else {
