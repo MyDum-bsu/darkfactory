@@ -232,9 +232,10 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     // DF_AGY_KEYRING_ITEM окружения оператора (Neon-выбор требует keyring).
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate,
-      route: { checkProfile: 'p' },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
-        reasoningLevel: 'medium' } } },
+      route: { checkProfile: 'prof' },
+      profiles: { prof: { proofTests: ['a.test.mjs'],
+        review: { provider: 'openai', model: 'gpt-6.2-sol',
+          reasoningLevel: 'medium' } } },
     }));
     const plan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined,
       policy: policyFile });
@@ -306,9 +307,10 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await mkdir(cliInbox);
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate,
-      route: { checkProfile: 'p', worktree: wt },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
-        reasoningLevel: 'medium' } } },
+      route: { checkProfile: 'prof', worktree: wt },
+      profiles: { prof: { proofTests: ['a.test.mjs'],
+        review: { provider: 'openai', model: 'gpt-6.2-sol',
+          reasoningLevel: 'medium' } } },
       handoffDir: cliInbox }));
     const storePlan = await buildEnqueuePlan({ ...baseValues(),
       'policy-digest': undefined, policy: policyFile,
@@ -325,9 +327,10 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await mkdir(wtInbox);
     // Критик закреплён явно (legacy Sol): выбор ревью-профиля не зависит
     // от DF_AGY_KEYRING_ITEM окружения оператора.
-    const pinnedReview = { route: { checkProfile: 'p', worktree: wt },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
-        reasoningLevel: 'medium' } } } };
+    const pinnedReview = { route: { checkProfile: 'prof', worktree: wt },
+      profiles: { prof: { proofTests: ['a.test.mjs'],
+        review: { provider: 'openai', model: 'gpt-6.2-sol',
+          reasoningLevel: 'medium' } } } };
     for (const embedded of [
       { decisionLedger: wtLedger },
       { decisionLedger: { path: wtLedger } },
@@ -411,9 +414,10 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     // рабочего дерева — контроллер отклонил бы такой запуск: отказ
     // worktree_required до вызова vb, и для CLI-флагов, и для путей,
     // закреплённых в политике.
-    const noWtReview = { route: { checkProfile: 'p' },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
-        reasoningLevel: 'medium' } } } };
+    const noWtReview = { route: { checkProfile: 'prof' },
+      profiles: { prof: { proofTests: ['a.test.mjs'],
+        review: { provider: 'openai', model: 'gpt-6.2-sol',
+          reasoningLevel: 'medium' } } } };
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate, ...noWtReview,
       handoffDir: hoInbox }));
@@ -582,9 +586,10 @@ test('enqueue: policy.policyDigest закреплён и сверяется с -
     await writeFile(routes, '{}');
     const write = digest => writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate, policyDigest: digest,
-      route: { checkProfile: 'p' },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
-        reasoningLevel: 'medium' } } },
+      route: { checkProfile: 'prof' },
+      profiles: { prof: { proofTests: ['a.test.mjs'],
+        review: { provider: 'openai', model: 'gpt-6.2-sol',
+          reasoningLevel: 'medium' } } },
     }));
     await write(HEX);
     const plan = await buildEnqueuePlan({ ...baseValues(),

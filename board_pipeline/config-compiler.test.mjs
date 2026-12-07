@@ -385,7 +385,7 @@ test('proofTests compiles, pins digests, and rejects invalid entries fail-closed
     'test/basic.js',
   ];
   const withProof = structuredClone(config);
-  withProof.gates.proofTests = validTests;
+  withProof.gates.proofTests = [...validTests];
   const compiled = compile({ configObject: withProof, baseDir: dir }).compiledPolicy;
   assert.deepEqual(compiled.profiles.unit.proofTests, validTests);
   // Defensive copy: mutating input must not mutate compiledPolicy.
@@ -441,6 +441,9 @@ test('proofTests compiles, pins digests, and rejects invalid entries fail-closed
     ['a/[0].test.mjs'],
     ['a/{b}.test.mjs'],
     ['a\\b.test.mjs'],
+    ['>out.js'],
+    ['<in.js'],
+    ['a;b.test.mjs'],
     ['a//b.test.mjs'],
     ['a/'],
     ['a.py'],
@@ -516,7 +519,11 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     ['node', '--test', '--test-name-pattern'],
     ['node', '--test', '--'],
     ['node', '--test', '--', '--test-name-pattern', 'foo.js'],
+    ['node', '--test', '--', '--test-only', 'a.test.mjs'],
+    ['node', '--test', 42, 'a.test.mjs'],
     ['node', '--test', 'tests/*.test.mjs'],
+    ['node', '--test', '>out.js'],
+    ['node', '--test', '<in.js'],
     ['node', '--test', '../evil.test.mjs'],
     ['node', '--test', '/abs/a.test.mjs'],
     ['node', '--test', 'tests/'],
@@ -585,6 +592,8 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     'node --test tests/[a].test.mjs',
     'node --test tests/a?.test.mjs',
     'node --test tests/{a,b}.test.mjs',
+    'node --test -- -*.test.mjs',
+    'node --test a//*.test.mjs',
     'node --test a.test.mjs ../bad.test.mjs',
   ];
   for (const script of badScripts) {

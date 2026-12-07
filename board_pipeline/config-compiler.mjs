@@ -38,9 +38,184 @@ const ruleFields = entry => {
   return rules;
 };
 
+const JS_TS_TEST_EXT = /[^/]\.[cm]?[jt]s$/;
+const UNSAFE_PROOF_PATH = /[\x00-\x1f\x7f-\x9f\\*?[\]{}<>|;&`]/;
+const SHELL_UNSAFE = /[<>|;&$`()\\'"#!~\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const SAFE_GLOB_SEGMENT = /^(?:\*\*|[A-Za-z0-9_.*-]+)$/;
+
+// Node CLI options that consume the immediately following argv token as their
+// operand; accounted for so option values like `foo.js` are never miscounted as
+// positional test paths.
+const NODE_VALUE_FLAGS = new Set([
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-shard',
+  '--test-concurrency',
+  '--test-timeout',
+  '--test-coverage-branches',
+  '--test-coverage-exclude',
+  '--test-coverage-functions',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+  '--experimental-test-isolation',
+  '--import',
+  '--require',
+  '-r',
+  '--loader',
+  '--experimental-loader',
+  '--conditions',
+  '-C',
+  '--env-file',
+  '--env-file-if-exists',
+  '--input-type',
+  '--experimental-config-file',
+  '--experimental-default-type',
+  '--disable-warning',
+  '--redirect-warnings',
+  '--watch-path',
+  '--watch-kill-signal',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--diagnostic-dir',
+  '--report-dir',
+  '--report-directory',
+  '--report-filename',
+  '--report-signal',
+  '--cpu-prof-dir',
+  '--cpu-prof-interval',
+  '--cpu-prof-name',
+  '--heap-prof-dir',
+  '--heap-prof-interval',
+  '--heap-prof-name',
+  '--title',
+  '--dns-result-order',
+  '--unhandled-rejections',
+  '--trace-require-module',
+  '--localstorage-file',
+  '--openssl-config',
+  '--icu-data-dir',
+  '--tls-cipher-list',
+  '--tls-keylog',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--max-http-header-size',
+  '--v8-pool-size',
+  '--disable-proto',
+  '--inspect-port',
+  '--debug-port',
+  '--inspect-publish-uid',
+  '--snapshot-blob',
+  '--build-snapshot-config',
+  '--experimental-sea-config',
+  '--heapsnapshot-near-heap-limit',
+  '--heapsnapshot-signal',
+  '--network-family-autoselection-attempt-timeout',
+  '--secure-heap',
+  '--secure-heap-min',
+  '--use-largepages',
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '--run',
+]);
+
+function isSafeProofTestPath(path) {
+  return typeof path === 'string' &&
+    path === path.trim() &&
+    !path.startsWith('-') &&
+    !path.startsWith('~') &&
+    !/^[A-Za-z]:/.test(path) &&
+    !path.split('/').some(s => !s || s === '.' || s === '..') &&
+    !UNSAFE_PROOF_PATH.test(path) &&
+    JS_TS_TEST_EXT.test(path);
+}
+
+function hasValidProofTests(proofTests) {
+  if (!Array.isArray(proofTests) || proofTests.length === 0) return false;
+  for (let i = 0; i < proofTests.length; i += 1) {
+    if (!Object.hasOwn(proofTests, i) || !isSafeProofTestPath(proofTests[i])) return false;
+  }
+  return true;
+}
+
+export function validateProofTests(proofTests) {
+  if (!hasValidProofTests(proofTests)) fail('proof_tests_invalid');
+  return [...proofTests];
+}
+
+function extractNodeTestPositionals(tokens) {
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (typeof token !== 'string') return [];
+    if (!afterDoubleDash) {
+      if (token === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (NODE_VALUE_FLAGS.has(token)) {
+        i += 1;
+        continue;
+      }
+      if (token.startsWith('-')) continue;
+    }
+    positionals.push(token);
+  }
+  return positionals;
+}
+
+function hasExplicitNodeCheckArgv(argv) {
+  if (!Array.isArray(argv) || argv[0] !== 'node' || argv[1] !== '--test') return false;
+  const positionals = extractNodeTestPositionals(argv.slice(2));
+  return positionals.length > 0 && positionals.every(isSafeProofTestPath);
+}
+
+function isSafePackageTestTarget(token) {
+  if (isSafeProofTestPath(token)) return true;
+  return token.includes('*') &&
+    !token.startsWith('-') &&
+    JS_TS_TEST_EXT.test(token) &&
+    token.split('/').every(s => s !== '' && s !== '.' && s !== '..' && SAFE_GLOB_SEGMENT.test(s));
+}
+
+function hasExplicitPackageTestScript(script) {
+  if (typeof script !== 'string' || !script.startsWith('node --test ') || SHELL_UNSAFE.test(script)) {
+    return false;
+  }
+  const tail = script.slice('node --test '.length).trim();
+  if (!tail) return false;
+  const positionals = extractNodeTestPositionals(tail.split(/\s+/));
+  return positionals.length > 0 && positionals.every(isSafePackageTestTarget);
+}
+
+/**
+ * Returns true iff at least one trusted source supplies explicit Node proof
+ * test paths/globs: validated profile.proofTests, explicit positional test
+ * paths in profile.checks (`node --test <files...>`), or shell-safe literal
+ * test paths/globs in package.json scripts.test.
+ */
+export function hasExplicitNodeProofTests(input) {
+  if (!record(input)) return false;
+  const { profile, packageTestScript } = input;
+  if (profile?.proofTests !== undefined) return hasValidProofTests(profile.proofTests);
+  if (Array.isArray(profile?.checks) &&
+      Array.from(profile.checks).some(r => (r?.l1Profile === undefined || r.l1Profile === 'node') &&
+        hasExplicitNodeCheckArgv(r?.argv))) {
+    return true;
+  }
+  return hasExplicitPackageTestScript(packageTestScript);
+}
+
 function validatePolicyPaths(policy) {
   validateDerivedPaths(policy.derivedPaths);
-  for (const profile of Object.values(policy.profiles ?? {})) validateDerivedPaths(profile?.derivedPaths);
+  for (const profile of Object.values(policy.profiles ?? {})) {
+    validateDerivedPaths(profile?.derivedPaths);
+    if (profile?.proofTests !== undefined) validateProofTests(profile.proofTests);
+  }
 }
 
 /** Card identity, not the controller's byte-exact WAL/input integrity pin. */
@@ -597,7 +772,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   }
   function role(name) { return models.get(roles[name]) ?? invalid(`roles.${name}`); }
   const gates = fields(cfg.gates, 'gates', ['profile', 'checks', 'brief', 'reviewPrompt', 'reviewGate'],
-    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel', 'derivedPaths']);
+    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel', 'derivedPaths', 'proofTests']);
   if (!identifier(gates.profile) || !Array.isArray(gates.checks) || !gates.checks.length) invalid('gates.profile');
   resolveL1Profile({ l1Profile: gates.l1Profile });
   const compiledPolicy = {
@@ -619,6 +794,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
     consumedBy.project.push('derivedPaths');
   }
   if (Object.hasOwn(gates, 'derivedPaths')) compiledPolicy.profiles[gates.profile].derivedPaths = validateDerivedPaths(gates.derivedPaths);
+  if (gates.proofTests !== undefined) compiledPolicy.profiles[gates.profile].proofTests = validateProofTests(gates.proofTests);
   if (Object.hasOwn(gates, 'reviewPanel')) {
     const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size']);
     try { compiledPolicy.profiles[gates.profile].reviewPanel = reviewPanelPolicy(panel); }

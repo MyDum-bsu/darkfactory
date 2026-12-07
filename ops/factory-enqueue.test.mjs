@@ -39,7 +39,8 @@ test('enqueue hashes validated rule inputs rather than slot locations', async t 
   for (const name of ['slot1', 'slot2', 'handoff']) await mkdir(at(name));
   for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
   const p = { brief: at('brief'), reviewPrompt: at('prompt'), reviewGate: at('gate'), reviewSkillFiles: { logika: at('skill') },
-    handoffDir: at('handoff'), profiles: { prof: { review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' } } },
+    handoffDir: at('handoff'), profiles: { prof: { proofTests: ['a.test.mjs'],
+      review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' } } },
     route: { checkProfile: 'prof', worktree: at('slot1'), base: 'a'.repeat(40) } };
   const routes = { routes: [{ ...p.route, gate: 'enforce' }] };
   const getDigest = async () => {
@@ -227,7 +228,8 @@ test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-ver
     handoffDir: at('handoff'),
     bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_x' },
     arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
-    profiles: { prof: { review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' } } },
+    profiles: { prof: { proofTests: ['a.test.mjs'],
+      review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' } } },
     route: { checkProfile: 'prof', worktree: at('slot'), base: 'a'.repeat(40) },
     ...extra,
   });
@@ -238,7 +240,8 @@ test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-ver
     policyDigestVersion: 2,
     bb: { provider: 'devin', model: 'claude-opus-5-5-high', project: 'proj_x' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
-    profiles: { prof: { review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' } } },
+    profiles: { prof: { proofTests: ['a.test.mjs'],
+      review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' } } },
   })));
   const planA = await buildEnqueuePlan({ ...baseValues(), policy: at('policy-v2-a.json'), 'policy-digest': undefined });
   const planB = await buildEnqueuePlan({ ...baseValues(), policy: at('policy-v2-b.json'), 'policy-digest': undefined });
