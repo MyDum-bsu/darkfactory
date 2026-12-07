@@ -2,7 +2,7 @@
 // df-decisions — operator CLI for the approval-gated Unified Owner Decision Ledger.
 
 import { randomUUID } from 'node:crypto';
-import { rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -107,12 +107,31 @@ function projectOption(values) {
 
 async function writeFileAtomic(path, content) {
   const fullPath = resolve(path);
+  const parentDir = dirname(fullPath);
+  let canonicalParent;
+  try {
+    canonicalParent = await realpath(parentDir);
+  } catch {
+    throw new Error('df_decisions_out_parent_invalid');
+  }
+  if (canonicalParent !== parentDir) {
+    throw new Error('df_decisions_out_symlink_parent');
+  }
+  try {
+    const existing = await lstat(fullPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error('df_decisions_out_symlink_target');
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
   const temporary = join(
-    dirname(fullPath),
+    parentDir,
     `.${basename(fullPath)}.${process.pid}.${randomUUID()}.tmp`,
   );
   await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   try {
+    await chmod(temporary, 0o600);
     await rename(temporary, fullPath);
   } catch (error) {
     await unlink(temporary).catch(() => {});

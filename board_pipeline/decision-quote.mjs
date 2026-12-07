@@ -11,6 +11,7 @@ const PORTFOLIO_ID_RE = /^d-(\d+)$/i;
 const PROJECT_ID_RE = /^[a-z0-9_-]{1,64}$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_QUOTE_CHARS = 4000;
+const MIN_SUBSTRING_QUOTE_CHARS = 10;
 
 const STATUS_REASONS = Object.freeze({
   not_found: 'decision_not_found',
@@ -316,7 +317,15 @@ export function resolveLatestDecision(rows, decisionId, { projectId } = {}) {
   return followDecisionChain(start, records, byId, duplicateIds, projectId);
 }
 
-export function verifyVerbatimQuote({ rows, dbPath, decisionId, quote, projectId, principal } = {}) {
+export function verifyVerbatimQuote({
+  rows,
+  dbPath,
+  decisionId,
+  quote,
+  projectId,
+  principal,
+  minSubstringChars = MIN_SUBSTRING_QUOTE_CHARS,
+} = {}) {
   if (typeof quote !== 'string' || quote.trim() === '' || quote.length > MAX_QUOTE_CHARS) {
     return { ok: false, reason: 'invalid_quote' };
   }
@@ -337,6 +346,13 @@ export function verifyVerbatimQuote({ rows, dbPath, decisionId, quote, projectId
     return { ok: false, reason: 'principal_mismatch' };
   }
   if (!record.text.includes(quote)) return { ok: false, reason: 'quote_not_verbatim' };
+  const isExact = record.text === quote;
+  const minLen = Number.isSafeInteger(minSubstringChars) && minSubstringChars >= 1
+    ? minSubstringChars
+    : MIN_SUBSTRING_QUOTE_CHARS;
+  if (!isExact && quote.trim().length < minLen) {
+    return { ok: false, reason: 'quote_too_short' };
+  }
   return {
     ok: true,
     decisionId: record.id,
@@ -347,6 +363,6 @@ export function verifyVerbatimQuote({ rows, dbPath, decisionId, quote, projectId
     applicability: record.applicability,
     sha256: record.sha256,
     approvedAt: record.approved_at,
-    matchType: record.text === quote ? 'exact' : 'substring',
+    matchType: isExact ? 'exact' : 'substring',
   };
 }

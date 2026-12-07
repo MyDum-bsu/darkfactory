@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { openUnifiedLedger } from '../../board_pipeline/unified-ledger.mjs';
 import { combatJudgeDecision } from '../../board_pipeline/owner-twin.mjs';
 import { OWNER_HARD_CLASSES } from '../../board_pipeline/twin-calibration.mjs';
+import { runCalibrateCli } from './calibrate.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -197,4 +198,151 @@ test('calibrate CLI exits 1 on low accuracy or signature verification failure an
   const badArgs = await runCli(['--unknown']);
   assert.equal(badArgs.code, 2);
   assert.match(badArgs.stderr, /calibrate_usage/);
+});
+
+test('L2 P0/P1/P2 regressions: untrusted DB rejection, Date/ISO now handling, and --out/--sign-key symlink & mode hardening', async t => {
+  const f = await makeFixture(t, { seed: true });
+
+  // Finding 3: 20 ALWAYS_OWNER-only cases over untrusted/symlinked/in-worktree/world-writable DB must fail closed.
+  const aoCasesPath = join(f.root, 'ao-only.json');
+  const aoCases = Array.from({ length: 20 }, (_, i) => ({
+    id: `ao-${i + 1}`,
+    kind: 'product',
+    projectId: 'demo',
+    prompt: `Novel uncited question ${i + 1}?`,
+    expectedOutcome: 'ALWAYS_OWNER',
+  }));
+  await writeFile(aoCasesPath, JSON.stringify({ cases: aoCases }), 'utf8');
+
+  // 3a: symlinked --db
+  const dbLink = join(f.root, 'link.db');
+  await symlink(f.dbPath, dbLink);
+  const symOut = join(f.root, 'sym-receipt.json');
+  const symDbRes = await runCli([
+    '--db', dbLink,
+    '--cases', aoCasesPath,
+    '--sign-key', f.privPath,
+    '--verify-key', f.pubPath,
+    '--worktree', f.worktree,
+    '--out', symOut,
+  ]);
+  assert.equal(symDbRes.code, 2);
+  assert.match(symDbRes.stderr, /calibrate_untrusted_ledger/);
+  await assert.rejects(stat(symOut), { code: 'ENOENT' });
+
+  // 3b: --db inside --worktree
+  const insideDb = join(f.worktree, 'inside.db');
+  const insideLedger = openUnifiedLedger(insideDb);
+  insideLedger.close();
+  const insideOut = join(f.root, 'inside-receipt.json');
+  const insideRes = await runCli([
+    '--db', insideDb,
+    '--cases', aoCasesPath,
+    '--sign-key', f.privPath,
+    '--verify-key', f.pubPath,
+    '--worktree', f.worktree,
+    '--out', insideOut,
+  ]);
+  assert.equal(insideRes.code, 2);
+  assert.match(insideRes.stderr, /calibrate_untrusted_ledger/);
+  await assert.rejects(stat(insideOut), { code: 'ENOENT' });
+
+  // 3c: --db inside group/world-writable directory
+  const looseDir = join(f.root, 'loose-vault');
+  await mkdir(looseDir, { mode: 0o700 });
+  const looseDb = join(looseDir, 'loose.db');
+  const looseLedger = openUnifiedLedger(looseDb);
+  looseLedger.close();
+  await chmod(looseDir, 0o777);
+  const looseRes = await runCli([
+    '--db', looseDb,
+    '--cases', aoCasesPath,
+    '--sign-key', f.privPath,
+    '--verify-key', f.pubPath,
+    '--worktree', f.worktree,
+  ]);
+  assert.equal(looseRes.code, 2);
+  assert.match(looseRes.stderr, /calibrate_untrusted_ledger/);
+
+  // Finding 6: runCalibrateCli accepts ISO string and Date `now` when --sign-key is used, and rejects bad `now`.
+  const isoNow = '2026-12-07T00:00:00.000Z';
+  const expectedExp = '2026-12-14T00:00:00.000Z';
+  const baseArgs = [
+    '--db', f.dbPath,
+    '--cases', CASES_FILE,
+    '--sign-key', f.privPath,
+    '--verify-key', f.pubPath,
+    '--worktree', f.worktree,
+    '--principal', 'owner',
+  ];
+  const isoRes = await runCalibrateCli(baseArgs, { now: isoNow });
+  assert.equal(isoRes.passed, true);
+  assert.equal(isoRes.receipt.issuedAt, isoNow);
+  assert.equal(isoRes.receipt.expiresAt, expectedExp);
+  assert.equal(isoRes.gate.allowed, true);
+
+  const dateRes = await runCalibrateCli(baseArgs, { now: new Date(isoNow) });
+  assert.equal(dateRes.passed, true);
+  assert.equal(dateRes.receipt.issuedAt, isoNow);
+  assert.equal(dateRes.receipt.expiresAt, expectedExp);
+  assert.equal(dateRes.gate.allowed, true);
+
+  await assert.rejects(
+    runCalibrateCli(baseArgs, { now: 'not-a-valid-date' }),
+    /calibrate_now_invalid/,
+  );
+
+  // Finding 9: --out rejects symlinked parent directory and symlink targets; --sign-key rejects symlinks and loose perms.
+  const realOutDir = join(f.root, 'real-out');
+  await mkdir(realOutDir, { mode: 0o700 });
+  const linkedOutDir = join(f.root, 'linked-out');
+  await symlink(realOutDir, linkedOutDir);
+  const parentSymRes = await runCli([
+    ...baseArgs,
+    '--out', join(linkedOutDir, 'receipt.json'),
+  ]);
+  assert.equal(parentSymRes.code, 2);
+  await assert.rejects(stat(join(realOutDir, 'receipt.json')), { code: 'ENOENT' });
+
+  const realTarget = join(realOutDir, 'victim.json');
+  await writeFile(realTarget, 'sentinel', { mode: 0o600 });
+  const targetLink = join(realOutDir, 'out-link.json');
+  await symlink(realTarget, targetLink);
+  const targetSymRes = await runCli([
+    ...baseArgs,
+    '--out', targetLink,
+  ]);
+  assert.equal(targetSymRes.code, 2);
+  assert.equal(await readFile(realTarget, 'utf8'), 'sentinel');
+
+  const keyLink = join(f.root, 'priv-link.pem');
+  await symlink(f.privPath, keyLink);
+  const symKeyRes = await runCli([
+    '--db', f.dbPath,
+    '--cases', CASES_FILE,
+    '--sign-key', keyLink,
+    '--worktree', f.worktree,
+    '--principal', 'owner',
+  ]);
+  assert.equal(symKeyRes.code, 2);
+
+  await chmod(f.privPath, 0o644);
+  const looseKeyRes = await runCli([
+    '--db', f.dbPath,
+    '--cases', CASES_FILE,
+    '--sign-key', f.privPath,
+    '--worktree', f.worktree,
+    '--principal', 'owner',
+  ]);
+  assert.equal(looseKeyRes.code, 2);
+  await chmod(f.privPath, 0o640);
+  const groupKeyRes = await runCli([
+    '--db', f.dbPath,
+    '--cases', CASES_FILE,
+    '--sign-key', f.privPath,
+    '--worktree', f.worktree,
+    '--principal', 'owner',
+  ]);
+  assert.equal(groupKeyRes.code, 2);
+  await chmod(f.privPath, 0o600);
 });

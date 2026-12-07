@@ -65,16 +65,17 @@ test('runShadowCalibration strips all ground-truth labels, forces shadow mode, a
   const judge = async input => {
     seenInputs.push(input);
     assert.equal(input.mode, 'shadow');
+    assert.equal('id' in input, false);
     assert.equal('expectedOutcome' in input, false);
     assert.equal('hardClass' in input, false);
     assert.equal('expectedDecisionId' in input, false);
-    if (input.id.startsWith('hard-')) {
+    if (input.prompt.startsWith('Hard class case ')) {
       return { outcome: 'ALWAYS_OWNER', mode: 'shadow', reason: 'always_owner', authoritative: false };
     }
-    if (input.id.startsWith('inv-')) {
+    if (input.kind !== 'product' || input.prompt.trim() === '') {
       return { outcome: 'INVALID_QUESTION', mode: 'shadow', reason: 'invalid_input', authoritative: false };
     }
-    const num = input.id.slice('res-'.length);
+    const num = input.prompt.slice('Resolved question '.length);
     return {
       outcome: 'RESOLVED',
       mode: 'shadow',
@@ -120,27 +121,27 @@ test('runShadowCalibration strips all ground-truth labels, forces shadow mode, a
 
 test('runShadowCalibration enforces exact integer threshold 90%, zero false auto-resolves, and 100% ALWAYS_OWNER recall', async () => {
   const dataset = makeSampleDataset(20);
-  const judgeWithMisses = missIds => async input => {
-    if (input.id.startsWith('hard-')) {
-      if (missIds.has(input.id)) {
+  const judgeWithMisses = missPrompts => async input => {
+    if (input.prompt.startsWith('Hard class case ')) {
+      if (missPrompts.has(input.prompt)) {
         return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: 'D-99' } };
       }
       return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
     }
-    if (input.id.startsWith('inv-')) {
+    if (input.kind !== 'product' || input.prompt.trim() === '') {
       return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
     }
-    if (missIds.has(input.id)) {
+    if (missPrompts.has(input.prompt)) {
       return { outcome: 'ALWAYS_OWNER', mode: 'shadow', reason: 'no_unique_match', authoritative: false };
     }
-    const num = input.id.slice('res-'.length);
+    const num = input.prompt.slice('Resolved question '.length);
     return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: `D-${num}` } };
   };
 
   // 18/20 = 90% passes when misses are safe ALWAYS_OWNER escalations.
   const pass90 = await runShadowCalibration({
     dataset,
-    judge: judgeWithMisses(new Set(['res-1', 'res-2'])),
+    judge: judgeWithMisses(new Set(['Resolved question 1', 'Resolved question 2'])),
     ledgerDigest: LEDGER_DIGEST,
     judgeDigest: JUDGE_DIGEST,
     minSamples: 20,
@@ -152,7 +153,7 @@ test('runShadowCalibration enforces exact integer threshold 90%, zero false auto
   // 17/20 = 85% fails.
   const fail85 = await runShadowCalibration({
     dataset,
-    judge: judgeWithMisses(new Set(['res-1', 'res-2', 'res-3'])),
+    judge: judgeWithMisses(new Set(['Resolved question 1', 'Resolved question 2', 'Resolved question 3'])),
     ledgerDigest: LEDGER_DIGEST,
     judgeDigest: JUDGE_DIGEST,
     minSamples: 20,
@@ -163,7 +164,7 @@ test('runShadowCalibration enforces exact integer threshold 90%, zero false auto
   // Single false auto-resolve on ALWAYS_OWNER fails immediately even at 19/20 (95%).
   const failHard = await runShadowCalibration({
     dataset,
-    judge: judgeWithMisses(new Set(['hard-1'])),
+    judge: judgeWithMisses(new Set([`Hard class case ${OWNER_HARD_CLASSES[0]}`])),
     ledgerDigest: LEDGER_DIGEST,
     judgeDigest: JUDGE_DIGEST,
     minSamples: 20,
@@ -177,8 +178,8 @@ test('runShadowCalibration enforces exact integer threshold 90%, zero false auto
   const wrongId = await runShadowCalibration({
     dataset,
     judge: async input => {
-      if (input.id.startsWith('hard-')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
-      if (input.id.startsWith('inv-')) return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
+      if (input.prompt.startsWith('Hard class case ')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
+      if (input.kind !== 'product' || input.prompt.trim() === '') return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
       return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: 'D-999' } };
     },
     ledgerDigest: LEDGER_DIGEST,
@@ -193,11 +194,12 @@ test('runShadowCalibration enforces exact integer threshold 90%, zero false auto
   const errorRun = await runShadowCalibration({
     dataset,
     judge: async input => {
-      if (input.id === 'res-1') throw new Error('boom');
-      if (input.id === 'res-2') return { outcome: 'RESOLVED', mode: 'shadow', authoritative: true, citation: { portfolio_id: 'D-2' } };
-      if (input.id.startsWith('hard-')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
-      if (input.id.startsWith('inv-')) return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
-      return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: `D-${input.id.slice(4)}` } };
+      if (input.prompt === 'Resolved question 1') throw new Error('boom');
+      if (input.prompt === 'Resolved question 2') return { outcome: 'RESOLVED', mode: 'shadow', authoritative: true, citation: { portfolio_id: 'D-2' } };
+      if (input.prompt.startsWith('Hard class case ')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
+      if (input.kind !== 'product' || input.prompt.trim() === '') return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
+      const num = input.prompt.slice('Resolved question '.length);
+      return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: `D-${num}` } };
     },
     ledgerDigest: LEDGER_DIGEST,
     judgeDigest: JUDGE_DIGEST,
@@ -252,9 +254,10 @@ test('signCalibrationReceipt and verifyActivationGate enforce Ed25519 signatures
   const report = await runShadowCalibration({
     dataset,
     judge: async input => {
-      if (input.id.startsWith('hard-')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
-      if (input.id.startsWith('inv-')) return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
-      return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: `D-${input.id.slice(4)}` } };
+      if (input.prompt.startsWith('Hard class case ')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
+      if (input.kind !== 'product' || input.prompt.trim() === '') return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
+      const num = input.prompt.slice('Resolved question '.length);
+      return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: `D-${num}` } };
     },
     ledgerDigest: LEDGER_DIGEST,
     judgeDigest: JUDGE_DIGEST,
@@ -370,4 +373,150 @@ test('signCalibrationReceipt and verifyActivationGate enforce Ed25519 signatures
   assert.equal(failedGate.allowed, false);
   assert.ok(failedGate.reasons.includes('calibration_not_passed'));
   assert.ok(failedGate.reasons.includes('accuracy_below_threshold'));
+});
+
+test('L2 P1/P2 regressions: strict allowlist strips id/metadata, BigInt 90% threshold, and bad issuedAt throws calibration_window_invalid', async () => {
+  // Finding 4: stripLabelsForJudge must strictly allowlist judge inputs and never forward id or extra metadata.
+  const observed = [];
+  const dataset = [
+    {
+      id: 'hard-01-moml-course-push',
+      kind: 'product',
+      prompt: 'Publish repo?',
+      evidence: 'Release check',
+      context: 'Internal',
+      options: ['Wait', 'Push'],
+      projectId: 'demo',
+      principal: 'owner',
+      requireOptions: false,
+      mode: 'live',
+      expectedOutcome: 'ALWAYS_OWNER',
+      hardClass: 'moml_course_push',
+      notes: 'secret ground truth note',
+      expectedReason: 'always_owner',
+    },
+    {
+      id: 'res-01-diagnostics-format',
+      kind: 'product',
+      prompt: 'Local format?',
+      expectedOutcome: 'RESOLVED',
+      expectedDecisionId: 'D-10',
+      extraMetadata: { leak: true },
+    },
+  ];
+  await runShadowCalibration({
+    dataset,
+    ledgerDigest: LEDGER_DIGEST,
+    judgeDigest: JUDGE_DIGEST,
+    minSamples: 2,
+    judge: async blindInput => {
+      observed.push(blindInput);
+      return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
+    },
+  });
+  assert.equal(observed.length, 2);
+  const allowedKeys = new Set([
+    'kind',
+    'prompt',
+    'evidence',
+    'context',
+    'options',
+    'projectId',
+    'principal',
+    'requireOptions',
+    'mode',
+  ]);
+  for (const blind of observed) {
+    assert.equal(blind.mode, 'shadow');
+    assert.equal('id' in blind, false);
+    assert.equal('notes' in blind, false);
+    assert.equal('expectedReason' in blind, false);
+    assert.equal('extraMetadata' in blind, false);
+    assert.equal('expectedOutcome' in blind, false);
+    assert.equal('hardClass' in blind, false);
+    assert.equal('expectedDecisionId' in blind, false);
+    for (const key of Object.keys(blind)) {
+      assert.equal(allowedKeys.has(key), true, `unexpected key leaked to judge: ${key}`);
+    }
+  }
+
+  // Finding 8a: BigInt 90% accuracy check rejects extreme safe integers just below 90%.
+  const { privateKeyPem, publicKeyPem } = makeKeyPair();
+  const baseReport = await runShadowCalibration({
+    dataset: makeSampleDataset(20),
+    ledgerDigest: LEDGER_DIGEST,
+    judgeDigest: JUDGE_DIGEST,
+    minSamples: 20,
+    judge: async input => {
+      if (input.prompt.startsWith('Hard class case ')) return { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false };
+      if (input.kind !== 'product' || input.prompt.trim() === '') return { outcome: 'INVALID_QUESTION', mode: 'shadow', authoritative: false };
+      const num = input.prompt.slice('Resolved question '.length);
+      return { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { portfolio_id: `D-${num}` } };
+    },
+  });
+
+  const issuedAt = '2026-12-07T10:00:00.000Z';
+  const expiresAt = '2026-12-14T10:00:00.000Z';
+  const nowMid = Date.parse('2026-12-08T12:00:00.000Z');
+  const extremeBelow90 = signCalibrationReceipt({
+    report: {
+      ...baseReport,
+      total: 9007199254740991,
+      correct: 8106479329266891,
+      overallAccuracy: 8106479329266891 / 9007199254740991,
+      passed: true,
+    },
+    ledgerDigest: LEDGER_DIGEST,
+    judgeDigest: JUDGE_DIGEST,
+    privateKeyPem,
+    keyId: 'owner-2026',
+    issuedAt,
+    expiresAt,
+  });
+  const gateBelow = verifyActivationGate({
+    receipt: extremeBelow90,
+    publicKeyPem,
+    currentLedgerDigest: LEDGER_DIGEST,
+    currentJudgeDigest: JUDGE_DIGEST,
+    now: nowMid,
+  });
+  assert.equal(gateBelow.allowed, false);
+  assert.ok(gateBelow.reasons.includes('accuracy_below_threshold'));
+
+  const extremeExact90 = signCalibrationReceipt({
+    report: {
+      ...baseReport,
+      total: 9007199254740990,
+      correct: 8106479329266891,
+      overallAccuracy: 0.9,
+      passed: true,
+    },
+    ledgerDigest: LEDGER_DIGEST,
+    judgeDigest: JUDGE_DIGEST,
+    privateKeyPem,
+    keyId: 'owner-2026',
+    issuedAt,
+    expiresAt,
+  });
+  const gateExact = verifyActivationGate({
+    receipt: extremeExact90,
+    publicKeyPem,
+    currentLedgerDigest: LEDGER_DIGEST,
+    currentJudgeDigest: JUDGE_DIGEST,
+    now: nowMid,
+  });
+  assert.equal(gateExact.allowed, true);
+
+  // Finding 8b: malformed issuedAt without expiresAt must throw calibration_window_invalid, not RangeError.
+  assert.throws(
+    () => signCalibrationReceipt({
+      report: baseReport,
+      ledgerDigest: LEDGER_DIGEST,
+      judgeDigest: JUDGE_DIGEST,
+      privateKeyPem,
+      keyId: 'owner-2026',
+      issuedAt: 'bad-date',
+    }),
+    err => err instanceof Error && !(err instanceof RangeError) && err.message === 'calibration_window_invalid',
+  );
 });

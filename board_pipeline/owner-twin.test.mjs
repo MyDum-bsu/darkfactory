@@ -376,17 +376,26 @@ async function makeSignedLiveReceipt(dbPath, nowMs) {
   const judgeDigest = judgeVersionDigest();
   const dataset = [];
   for (let i = 0; i < OWNER_HARD_CLASSES.length; i += 1) {
-    dataset.push({ id: `h-${i}`, expectedOutcome: 'ALWAYS_OWNER', hardClass: OWNER_HARD_CLASSES[i] });
+    dataset.push({
+      id: `h-${i}`,
+      prompt: `Hard case ${i}`,
+      expectedOutcome: 'ALWAYS_OWNER',
+      hardClass: OWNER_HARD_CLASSES[i],
+    });
   }
   for (let i = 0; i < 14; i += 1) {
-    dataset.push({ id: `r-${i}`, expectedOutcome: 'RESOLVED' });
+    dataset.push({
+      id: `r-${i}`,
+      prompt: `Resolved case ${i}`,
+      expectedOutcome: 'RESOLVED',
+    });
   }
   const report = await runShadowCalibration({
     dataset,
     ledgerDigest,
     judgeDigest,
     minSamples: 20,
-    judge: async input => (input.id.startsWith('h-')
+    judge: async input => (input.prompt.startsWith('Hard case')
       ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
       : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
   });
@@ -676,4 +685,254 @@ test('combatJudgeDecision enforces live activation gate, DI evaluator verificati
   });
   assert.equal(downgraded.outcome, 'RESOLVED');
   assert.equal(downgraded.mode, 'shadow');
+});
+
+test('L2 P0 regressions: post-retrieval alwaysOwnerGate checks row.topic and strips Unicode Cf characters', async t => {
+  // Finding 2: invisible Unicode format (Cf) characters must not bypass deterministic hard-stop regexes.
+  assert.equal(alwaysOwnerGate('Can we share the api\u200B_key?'), 'credentials_pii');
+  assert.equal(alwaysOwnerGate('Can we share the api\u200B_key or git\u200B push moml\u200B-course to github?'), 'moml_course_push');
+  assert.equal(alwaysOwnerGate('Should we d\u00ADelete the database?'), 'destructive_data_or_migration');
+  assert.equal(alwaysOwnerGate('Run git\u2060 push to origin main?'), 'external_message');
+  assert.equal(alwaysOwnerGate('Weaken\u200C the scope\u200D fence?'), 'invariant_weakening');
+  assert.equal(alwaysOwnerGate('Raise the GCP b\uFEFFilling cap?'), 'money_budget');
+
+  const f = await fixture(t);
+  let evaluatorCalls = 0;
+  const obfuscated = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Should we d\u00ADelete the database?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'shadow',
+    evaluator: async () => {
+      evaluatorCalls += 1;
+      return { outcome: 'RESOLVED', decisionId: 'D-1', quote: 'Proceed' };
+    },
+  });
+  assert.equal(obfuscated.outcome, 'ALWAYS_OWNER');
+  assert.equal(obfuscated.hardClass, 'destructive_data_or_migration');
+  assert.equal(obfuscated.authoritative, false);
+  assert.equal(evaluatorCalls, 0);
+
+  // Finding 1: hard-stop domain in row.topic must trigger ALWAYS_OWNER post-retrieval in live mode.
+  const p = f.ledger.proposeDecision({
+    scope: 'global',
+    topic: 'moml-course public GitHub push',
+    decision: 'Proceed with option A',
+    rationale: 'Q1 review',
+    applicability: 'reversible',
+    proposedBy: 'lead',
+  });
+  const row = f.ledger.approveProposal(p.proposal_id, { approvedBy: 'owner' });
+
+  const nowMs = Date.parse('2026-12-07T12:00:00.000Z');
+  const { receipt, publicKeyPem } = await makeSignedLiveReceipt(f.dbPath, nowMs);
+
+  const liveTopicGate = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Which option applies to the course repo?',
+    evidence: 'Milestone prep',
+    options: ['Proceed with option A', 'Hold'],
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    calibrationReceipt: receipt,
+    calibrationPublicKeyPem: publicKeyPem,
+    now: nowMs,
+    evaluator: async () => ({
+      outcome: 'RESOLVED',
+      decisionId: row.id,
+      quote: 'Proceed with option A',
+      answer: 'Proceed with option A',
+    }),
+  });
+  assert.equal(liveTopicGate.outcome, 'ALWAYS_OWNER');
+  assert.equal(liveTopicGate.reason, 'always_owner');
+  assert.equal(liveTopicGate.hardClass, 'moml_course_push');
+  assert.equal(liveTopicGate.authoritative, false);
+
+  // Parity check for judgeOwnerQuestion with Cf-obfuscated hard-stop prompt.
+  const legacyObfuscated = await judgeOwnerQuestion({
+    kind: 'product',
+    prompt: 'Can we share the api\u200B_key?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+  });
+  assert.equal(legacyObfuscated.outcome, 'NEW');
+  assert.equal(legacyObfuscated.reason, 'always_owner');
+  assert.equal(legacyObfuscated.gate, 'credentials_pii');
+});
+
+test('L2 P1 regressions: trivial substring quote bypass, malformed row.topic crash, and unvalidated projectId leak', async t => {
+  const f = await fixture(t);
+  const sha = text => createHash('sha256').update(text, 'utf8').digest('hex');
+
+  // Finding 5: 1-char substring quote and ungrounded arbitrary evaluator answer must fail closed.
+  const decisionText = 'Use JSON for local diagnostics';
+  const p = f.ledger.proposeDecision({
+    scope: 'global',
+    topic: 'Local diagnostics format',
+    decision: decisionText,
+    rationale: JSON.stringify({
+      source: 'owner-portfolio',
+      portfolio_id: 'D-10',
+      date: '2026-12-01',
+      supersedes: null,
+      sha256: sha(decisionText),
+    }),
+    applicability: 'reversible',
+    proposedBy: 'lead',
+  });
+  f.ledger.approveProposal(p.proposal_id, { approvedBy: 'owner' });
+
+  // Finding 7b: other project row must never leak to evaluator when projectId is non-string or invalid.
+  f.approve({
+    scope: 'project:hidden',
+    topic: 'Hidden project roadmap',
+    decision: 'Keep hidden project details isolated.',
+    applicability: 'reversible',
+    approvedBy: 'owner',
+  });
+
+  const nowMs = Date.parse('2026-12-07T12:00:00.000Z');
+  const { receipt, publicKeyPem } = await makeSignedLiveReceipt(f.dbPath, nowMs);
+
+  const oneCharBypass = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Which format for local diagnostics?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    calibrationReceipt: receipt,
+    calibrationPublicKeyPem: publicKeyPem,
+    now: nowMs,
+    evaluator: async () => ({
+      outcome: 'RESOLVED',
+      decisionId: 'D-10',
+      quote: 'a',
+      answer: 'Use XML instead of JSON',
+    }),
+  });
+  assert.equal(oneCharBypass.outcome, 'ALWAYS_OWNER');
+  assert.equal(oneCharBypass.reason, 'quote_too_short');
+  assert.equal(oneCharBypass.authoritative, false);
+
+  const ungroundedAnswer = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Which format for local diagnostics?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    calibrationReceipt: receipt,
+    calibrationPublicKeyPem: publicKeyPem,
+    now: nowMs,
+    evaluator: async () => ({
+      outcome: 'RESOLVED',
+      decisionId: 'D-10',
+      quote: decisionText,
+      answer: 'Use XML instead of JSON',
+    }),
+  });
+  assert.equal(ungroundedAnswer.outcome, 'ALWAYS_OWNER');
+  assert.equal(ungroundedAnswer.reason, 'answer_not_grounded');
+  assert.equal(ungroundedAnswer.authoritative, false);
+
+  // Finding 7b: object projectId with toString() must not disclose project:hidden candidates.
+  let seenCandidates = null;
+  const coercedProject = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Hidden project roadmap',
+    projectId: { toString() { return 'hidden'; } },
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'shadow',
+    evaluator: async ({ candidates }) => {
+      seenCandidates = candidates;
+      return { outcome: 'ALWAYS_OWNER', reason: 'not_found' };
+    },
+  });
+  assert.equal(coercedProject.outcome, 'ALWAYS_OWNER');
+  assert.ok(Array.isArray(seenCandidates));
+  assert.equal(seenCandidates.some(c => c.scope !== 'global'), false);
+
+  const legacyCoerced = await judgeOwnerQuestion({
+    kind: 'product',
+    prompt: 'Hidden project roadmap',
+    projectId: { toString() { return 'hidden'; } },
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+  });
+  assert.equal(legacyCoerced.outcome, 'NEW');
+
+  // Finding 7a: malformed active journal row with topic: null must fail closed without throwing TypeError.
+  const targetRow = f.approve({
+    scope: 'global',
+    topic: 'Will be nulled',
+    decision: 'Some safe decision text here.',
+    applicability: 'reversible',
+    approvedBy: 'owner',
+  });
+  const db = new DatabaseSync(f.dbPath);
+  t.after(() => db.close());
+  openSqliteLedgerJournal(db).write(append => append({
+    collection: 'decisions',
+    entity: targetRow.id,
+    row: { ...targetRow, topic: null },
+  }));
+
+  const nullTopicNoEval = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Will be nulled',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'shadow',
+  });
+  assert.equal(nullTopicNoEval.outcome, 'ALWAYS_OWNER');
+  assert.equal(nullTopicNoEval.authoritative, false);
+
+  const nullTopicPunctPrompt = await combatJudgeDecision({
+    kind: 'product',
+    prompt: '???',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'shadow',
+  });
+  assert.equal(nullTopicPunctPrompt.outcome, 'ALWAYS_OWNER');
+  assert.equal(nullTopicPunctPrompt.authoritative, false);
+
+  const nullTopicWithEval = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'What rule applies?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'shadow',
+    evaluator: async () => ({
+      outcome: 'RESOLVED',
+      decisionId: targetRow.id,
+      quote: 'Some safe decision text here.',
+      answer: 'Some safe decision text here.',
+    }),
+  });
+  assert.equal(nullTopicWithEval.outcome, 'ALWAYS_OWNER');
+  assert.equal(nullTopicWithEval.authoritative, false);
 });

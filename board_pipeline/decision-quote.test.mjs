@@ -1033,3 +1033,43 @@ test('property: zero fabricated or perturbed quotes accepted and latest amendmen
     }
   }
 });
+
+test('L2 P1 regression: verifyVerbatimQuote rejects trivial short substring quotes while preserving exact short matches', async () => {
+  const { verifyVerbatimQuote } = await loadDecisionQuote();
+  const id1 = '11111111-1111-4111-8111-111111111111';
+  const id2 = '22222222-2222-4222-8222-222222222222';
+  const id3 = '33333333-3333-4333-8333-333333333333';
+  const rows = [
+    makeRow({ id: id1, portfolioId: 'D-10', scope: 'global', decision: 'Use JSON for local diagnostics' }),
+    makeRow({ id: id2, portfolioId: 'D-11', scope: 'global', decision: 'Use YAML.' }),
+    makeRow({ id: id3, portfolioId: 'D-12', scope: 'global', decision: 'Use   a        for local diagnostics' }),
+  ];
+
+  // 1-char and short substrings fail closed with quote_too_short.
+  for (const shortSub of ['a', 'JSON', 'Use JSON']) {
+    assert.deepEqual(verifyVerbatimQuote({ rows, decisionId: 'D-10', quote: shortSub }), {
+      ok: false, reason: 'quote_too_short',
+    }, `expected quote_too_short for ${JSON.stringify(shortSub)}`);
+  }
+  // Whitespace-padded short verbatim substring still fails closed by trimmed length.
+  assert.deepEqual(verifyVerbatimQuote({ rows, decisionId: 'D-12', quote: '   a        ' }), {
+    ok: false, reason: 'quote_too_short',
+  });
+
+  // Exact match on a short decision still succeeds.
+  const exactShort = verifyVerbatimQuote({ rows, decisionId: 'D-11', quote: 'Use YAML.' });
+  assert.equal(exactShort.ok, true);
+  assert.equal(exactShort.matchType, 'exact');
+
+  // Substantive substring passes default threshold, and stricter minSubstringChars is enforced.
+  const validSub = verifyVerbatimQuote({ rows, decisionId: 'D-10', quote: 'local diagnostics' });
+  assert.equal(validSub.ok, true);
+  assert.equal(validSub.matchType, 'substring');
+
+  assert.deepEqual(verifyVerbatimQuote({
+    rows,
+    decisionId: 'D-10',
+    quote: 'for local diag',
+    minSubstringChars: 16,
+  }), { ok: false, reason: 'quote_too_short' });
+});
