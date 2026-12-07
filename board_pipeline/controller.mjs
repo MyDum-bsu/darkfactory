@@ -1527,11 +1527,13 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     ? route.ownerTwinCalibration
     : null;
   const malformedOwnerTwinCal = route.ownerTwinCalibration !== undefined && ownerTwinCal === null;
-  const requireOwnerTwinCal = route.requireOwnerTwinCalibration !== undefined
-    ? Boolean(route.requireOwnerTwinCalibration)
-    : (malformedOwnerTwinCal
-      ? true
-      : (ownerTwinCal?.requireCalibration !== undefined ? Boolean(ownerTwinCal.requireCalibration) : undefined));
+  const requireOwnerTwinCal = malformedOwnerTwinCal
+    ? true
+    : (route.requireOwnerTwinCalibration !== undefined
+      ? route.requireOwnerTwinCalibration !== false
+      : (ownerTwinCal !== null
+        ? (ownerTwinCal.requireCalibration !== undefined ? ownerTwinCal.requireCalibration !== false : true)
+        : undefined));
   const ownerTwinReceipt = ownerTwinCal?.receipt !== undefined
     ? ownerTwinCal.receipt
     : ownerTwinCal?.calibrationReceipt;

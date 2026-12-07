@@ -63,7 +63,7 @@ function resolveQuarantinedSet(internalSet, externalSource) {
 
 function explicitHintTaskId(hint) {
   if (!hint || typeof hint !== 'object' || Array.isArray(hint)) return null;
-  const raw = hint.taskId ?? hint.id;
+  const raw = hint.taskId ?? hint.id ?? hint.task_id;
   if (raw === undefined || raw === null) return null;
   const text = String(raw).trim();
   return text.length > 0 ? text : null;
@@ -93,12 +93,12 @@ function selectSlotCandidate(project, projectIndex, hint, { quarantinedSet, runn
   if (hint && typeof hint === 'object' && Array.isArray(hint.tasks)) {
     const normalized = hint.tasks.map(item => (
       item && typeof item === 'object' && !Array.isArray(item)
-        ? { ...item, id: item.id ?? item.taskId }
+        ? { ...item, id: item.id ?? item.taskId ?? item.task_id }
         : item
     ));
     const filtered = filterRunnableTasks({ tasks: normalized, quarantinedIds: quarantinedSet });
     for (const candidate of filtered.runnable) {
-      const taskId = String(candidate.id ?? candidate.taskId);
+      const taskId = String(candidate.id ?? candidate.taskId ?? candidate.task_id).trim();
       const slotTask = {
         repoId: project.repo_id,
         taskId,

@@ -252,8 +252,7 @@ test('base_l1_baseline fails closed on failing checkRunner, bad exitCode, missin
     { baseSha: VALID_SHA, checkRunner: async () => ({}) },
     { baseSha: VALID_SHA, checkRunner: async () => { throw new Error('runner crashed'); } },
     { baseSha: VALID_SHA, checkRunner: null },
-    { baseSha: '', checkRunner: async () => ({ ok: true }) },
-    { baseSha: '--upload-pack=evil', checkRunner: async () => ({ ok: true }) },
+    { baseSha: undefined, checkRunner: async () => ({ ok: true }) },
   ];
 
   for (const cfg of baseCases) {
@@ -306,32 +305,62 @@ test('L2 P2-1: default branch_sync fails closed with preflight_invalid_input on 
   git('add', 'README.md');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'init');
 
-  for (const omitted of [undefined, null, '']) {
-    const okRes = await runPreflight({
-      worktree: repo,
-      baseSha: omitted,
-      diskProbe: async () => ({ freeGiB: 20 }),
-      providerProbe: async () => ({ ok: true }),
-    });
-    assert.equal(okRes.ok, true, `omitted baseSha=${String(omitted)}: ${JSON.stringify(okRes)}`);
-    assert.equal(okRes.errorCode, null);
-  }
+  const omittedRes = await runPreflight({
+    worktree: repo,
+    baseSha: undefined,
+    diskProbe: async () => ({ freeGiB: 20 }),
+    providerProbe: async () => ({ ok: true }),
+  });
+  assert.equal(omittedRes.ok, true, `omitted baseSha=undefined: ${JSON.stringify(omittedRes)}`);
+  assert.equal(omittedRes.errorCode, null);
 
-  for (const badBaseSha of ['--upload-pack=evil', 'HEAD..main', 'bad ref', 123, {}]) {
+  const badBaseShas = ['', null, '--upload-pack=evil', 'HEAD..main', 'bad ref', 123, {}];
+  for (const badBaseSha of badBaseShas) {
+    let diskCalled = false;
+    let branchCalled = false;
     let providerCalled = false;
-    const failRes = await runPreflight({
+
+    const failDefaultProbe = await runPreflight({
       worktree: repo,
       baseSha: badBaseSha,
-      diskProbe: async () => ({ freeGiB: 20 }),
+      diskProbe: async () => {
+        diskCalled = true;
+        return { freeGiB: 20 };
+      },
       providerProbe: async () => {
         providerCalled = true;
         return { ok: true };
       },
     });
-    assert.equal(failRes.ok, false, `bad baseSha=${String(badBaseSha)}`);
-    assert.equal(failRes.errorCode, 'preflight_invalid_input', `bad baseSha=${String(badBaseSha)}`);
-    assert.deepEqual(failRes.checks.map(c => c.name), ['disk_floor', 'branch_sync']);
-    assert.equal(failRes.checks[1].ok, false);
+    assert.equal(failDefaultProbe.ok, false, `default probe bad baseSha=${String(badBaseSha)}`);
+    assert.equal(failDefaultProbe.errorCode, 'preflight_invalid_input', `default probe bad baseSha=${String(badBaseSha)}`);
+    assert.deepEqual(failDefaultProbe.checks, []);
+    assert.equal(diskCalled, false);
+    assert.equal(providerCalled, false);
+
+    // Custom branchSyncProbe with baseCheckEnabled: false must also fail closed on invalid baseSha.
+    const failCustomProbe = await runPreflight({
+      worktree: repo,
+      baseSha: badBaseSha,
+      baseCheckEnabled: false,
+      diskProbe: async () => {
+        diskCalled = true;
+        return { freeGiB: 20 };
+      },
+      branchSyncProbe: async () => {
+        branchCalled = true;
+        return { ok: true };
+      },
+      providerProbe: async () => {
+        providerCalled = true;
+        return { ok: true };
+      },
+    });
+    assert.equal(failCustomProbe.ok, false, `custom probe bad baseSha=${String(badBaseSha)}`);
+    assert.equal(failCustomProbe.errorCode, 'preflight_invalid_input', `custom probe bad baseSha=${String(badBaseSha)}`);
+    assert.deepEqual(failCustomProbe.checks, []);
+    assert.equal(diskCalled, false);
+    assert.equal(branchCalled, false);
     assert.equal(providerCalled, false);
   }
 });

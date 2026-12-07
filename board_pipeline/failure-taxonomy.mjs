@@ -239,13 +239,32 @@ export function filterRunnableTasks({ tasks = [], quarantinedIds = [], allowExte
     const isObj = task !== null && typeof task === 'object' && !Array.isArray(task);
     const id = isObj ? normalizeId(task.id ?? task.task_id) : null;
     const rawNeeds = isObj ? (task.needs === undefined ? [] : task.needs) : null;
-    const validNeeds = Array.isArray(rawNeeds) && rawNeeds.every(dep => normalizeId(dep) !== null);
-    const needs = validNeeds ? rawNeeds.map(dep => normalizeId(dep)) : null;
+    let validNeeds = Array.isArray(rawNeeds);
+    let needs = null;
+    if (validNeeds) {
+      needs = [];
+      for (let i = 0; i < rawNeeds.length; i++) {
+        if (!Object.hasOwn(rawNeeds, i)) {
+          validNeeds = false;
+          needs = null;
+          break;
+        }
+        const dep = normalizeId(rawNeeds[i]);
+        if (dep === null) {
+          validNeeds = false;
+          needs = null;
+          break;
+        }
+        needs.push(dep);
+      }
+    }
     const entry = { task, id, needs, valid: isObj && id !== null && validNeeds };
     normalizedTasks.push(entry);
     if (!entry.valid) {
       if (id !== null) invalidTaskIds.add(id);
-    } else if (!taskById.has(id)) {
+    } else if (taskById.has(id)) {
+      invalidTaskIds.add(id);
+    } else {
       taskById.set(id, entry);
     }
   }

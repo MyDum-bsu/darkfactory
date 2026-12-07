@@ -352,3 +352,63 @@ test('dispatcher enforces transient retry budget and filters multi-task queue hi
   assert.deepEqual(directFilter.blockedBy['T-12'], ['T-10']);
   assert.equal(shouldQuarantineTask({ taskId: 'T-10', reason: 'http_429', retryCount: 2 }).quarantine, true);
 });
+
+test('L2 P2: dispatcher preserves task_id entries in hint.tasks and single hints instead of producing undefined', async () => {
+  const launchedIds = [];
+  const queue = [
+    { task_id: 'T-90', allowed_paths: 'a/' },
+    { task_id: 'T-91', needs: ['T-90'], allowed_paths: 'b/' },
+    { task_id: 'T-92', allowed_paths: 'c/' },
+  ];
+  const d = createDispatcher({
+    projects: [{ repo_id: 'repo-tid', worktree: '/wt/tid' }],
+    pool,
+    resources: () => host(4096, 8),
+    poll: async () => ({ tasks: queue }),
+    launch: async (_p, opts) => {
+      launchedIds.push(opts.task.id);
+      if (opts.task.id === 'T-90') {
+        const err = new Error('tamper');
+        err.failureReason = 'tamper_detected';
+        throw err;
+      }
+    },
+  });
+
+  await d.tick();
+  await d.drain();
+  assert.deepEqual(launchedIds, ['T-90']);
+  assert.deepEqual(d.getQuarantinedIds(), ['T-90']);
+
+  // On next tick, T-90 is quarantined and T-91 depends on T-90, so T-92 runs.
+  const d2 = createDispatcher({
+    projects: [{ repo_id: 'repo-tid-2', worktree: '/wt/tid-2' }],
+    pool,
+    resources: () => host(4096, 8),
+    quarantinedIds: ['T-90'],
+    poll: async () => ({ tasks: queue }),
+    launch: async (_p, opts) => { launchedIds.push(opts.task.id); },
+  });
+  await d2.tick();
+  await d2.drain();
+  assert.deepEqual(launchedIds, ['T-90', 'T-92']);
+
+  // Single-task hints using task_id also respect quarantine and dependencies.
+  const singleLaunched = [];
+  const d3 = createDispatcher({
+    projects: [
+      { repo_id: 'repo-tid-3', worktree: '/wt/tid-a' },
+      { repo_id: 'repo-tid-3', worktree: '/wt/tid-b' },
+    ],
+    pool,
+    resources: () => host(4096, 8),
+    quarantinedIds: ['T-90'],
+    poll: async p => (p.worktree === '/wt/tid-a'
+      ? { task_id: 'T-93', needs: ['T-90'], allowed_paths: 'x/' }
+      : { task_id: 'T-94', allowed_paths: 'y/' }),
+    launch: async p => { singleLaunched.push(p.worktree); },
+  });
+  await d3.tick();
+  await d3.drain();
+  assert.deepEqual(singleLaunched, ['/wt/tid-b']);
+});

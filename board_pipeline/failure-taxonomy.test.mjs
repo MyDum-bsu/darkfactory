@@ -230,3 +230,35 @@ test('L2 P1-1: corrupt task blocks dependents fail-closed and missing deps fail 
   assert.deepEqual(quarantinedExternal.blocked.map(t => t.id), ['x', 'y']);
   assert.deepEqual(quarantinedExternal.blockedBy.x, ['external-dep']);
 });
+
+test('L2 P2: duplicate task IDs and sparse needs arrays fail closed even when allowExternalDeps is true', () => {
+  const dupTasks = [
+    { id: 'a', needs: [] },
+    { id: 'a', needs: ['q'] },
+    { id: 'b', needs: ['a'] },
+    { id: 'ok', needs: [] },
+  ];
+  const dupOut = filterRunnableTasks({ tasks: dupTasks, quarantinedIds: ['q'], allowExternalDeps: true });
+  assert.deepEqual(dupOut.runnable.map(t => t.id), ['ok']);
+  assert.deepEqual(dupOut.blocked.map(t => t.id), ['a', 'a', 'b']);
+  assert.deepEqual(dupOut.blockedBy.a, ['invalid_task_dependency']);
+  assert.deepEqual(dupOut.blockedBy.b, ['invalid_task_dependency']);
+
+  const sparseNeeds = [];
+  sparseNeeds[1] = 'ok';
+  const allHoles = new Array(2);
+  const sparseTasks = [
+    { id: 'ok', needs: [] },
+    { id: 's1', needs: sparseNeeds },
+    { id: 's2', needs: allHoles },
+    { id: 'dep-s1', needs: ['s1'] },
+  ];
+  for (const allowExternalDeps of [false, true]) {
+    const out = filterRunnableTasks({ tasks: sparseTasks, quarantinedIds: [], allowExternalDeps });
+    assert.deepEqual(out.runnable.map(t => t.id), ['ok'], `allowExternalDeps=${allowExternalDeps}`);
+    assert.deepEqual(out.blocked.map(t => t.id), ['s1', 's2', 'dep-s1'], `allowExternalDeps=${allowExternalDeps}`);
+    assert.deepEqual(out.blockedBy.s1, ['invalid_task_dependency']);
+    assert.deepEqual(out.blockedBy.s2, ['invalid_task_dependency']);
+    assert.deepEqual(out.blockedBy['dep-s1'], ['invalid_task_dependency']);
+  }
+});

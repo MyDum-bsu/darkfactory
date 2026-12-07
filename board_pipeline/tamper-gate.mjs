@@ -102,45 +102,186 @@ const operandKey = (text, index) => {
   return left.slice(cut + sepLen).replace(/\s+/g, '');
 };
 
-// Разбор блочных комментариев с учётом строковых литералов: '/*' внутри
-// "..." или '...' — содержимое строки, а не начало комментария, иначе
-// удалённая строка вида const s = "/*" маскировала бы все последующие
-// удалённые тесты и проверки под видом закомментированных.
-const stripBlockCommented = (text, inBlock) => {
+const isJsLineTerminator = (ch) => ch === '\r' || ch === '\u2028' || ch === '\u2029';
+
+const createCommentState = () => ({ inBlock: false, templateStack: [], prevToken: null });
+
+function scanJsRegexEnd(text, start) {
+  let j = start + 1;
+  let inClass = false;
+  while (j < text.length) {
+    const ch = text[j];
+    if (isJsLineTerminator(ch)) return -1;
+    if (ch === '\\') {
+      if (j + 1 >= text.length || isJsLineTerminator(text[j + 1])) return -1;
+      j += 2;
+      continue;
+    }
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) {
+      j++;
+      while (j < text.length && /[a-z]/i.test(text[j])) j++;
+      return j;
+    }
+    j++;
+  }
+  return -1;
+}
+
+// Strip block comments while tracking JS strings, regex literals, line comments,
+// and multi-line template literals (including nested ${...} expressions).
+const stripBlockCommented = (text, prevState = createCommentState()) => {
+  const normalized = typeof prevState === 'boolean'
+    ? { inBlock: prevState, templateStack: [], prevToken: null }
+    : prevState;
   let out = '';
-  let state = inBlock;
+  let inBlock = normalized.inBlock;
+  const templateStack = normalized.templateStack.map(frame => ({ ...frame }));
+  let prevToken = normalized.prevToken;
   let quote = null;
+
   for (let i = 0; i < text.length; i++) {
-    if (state) {
-      if (text[i] === '*' && text[i + 1] === '/') {
-        state = false;
+    const ch = text[i];
+    if (inBlock) {
+      if (ch === '*' && text[i + 1] === '/') {
+        inBlock = false;
+        out += ' ';
         i++;
+      } else if (isJsLineTerminator(ch)) {
+        out += ch;
       }
       continue;
     }
     if (quote !== null) {
-      out += text[i];
-      if (text[i] === '\\') {
+      out += ch;
+      if (ch === '\\') {
         if (i + 1 < text.length) out += text[i + 1];
         i++;
         continue;
       }
-      if (text[i] === quote) quote = null;
+      if (ch === quote || ch === '\r') {
+        quote = null;
+        prevToken = { type: 'string', value: ch };
+      }
       continue;
     }
-    if (text[i] === '"' || text[i] === "'" || text[i] === '`') {
-      quote = text[i];
-      out += text[i];
+    const tplTop = templateStack.length > 0 ? templateStack[templateStack.length - 1] : null;
+    if (tplTop !== null && !tplTop.inExpr) {
+      out += ch;
+      if (ch === '\\') {
+        if (i + 1 < text.length) out += text[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === '`') {
+        templateStack.pop();
+        prevToken = { type: 'string', value: '`' };
+        continue;
+      }
+      if (ch === '$' && text[i + 1] === '{') {
+        out += '{';
+        tplTop.inExpr = true;
+        tplTop.braceDepth = 0;
+        prevToken = { type: 'template_expr_start', value: '${' };
+        i++;
+        continue;
+      }
       continue;
     }
-    if (text[i] === '/' && text[i + 1] === '*') {
-      state = true;
+    if (ch === '/' && text[i + 1] === '/') {
+      out += '//';
+      i += 2;
+      while (i < text.length && !isJsLineTerminator(text[i])) {
+        out += text[i];
+        i++;
+      }
+      if (i < text.length) out += text[i];
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      inBlock = true;
+      out += ' ';
       i++;
       continue;
     }
-    out += text[i];
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '`') {
+      templateStack.push({ inExpr: false, braceDepth: 0 });
+      prevToken = { type: 'string', value: '`' };
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && canPrecedeRegex(prevToken)) {
+      const end = scanJsRegexEnd(text, i);
+      if (end !== -1) {
+        out += text.slice(i, end);
+        prevToken = { type: 'regex', value: '/' };
+        i = end - 1;
+        continue;
+      }
+    }
+    if (tplTop !== null && tplTop.inExpr) {
+      if (ch === '{') {
+        tplTop.braceDepth++;
+        prevToken = { type: 'punct', value: '{' };
+        out += ch;
+        continue;
+      }
+      if (ch === '}') {
+        if (tplTop.braceDepth > 0) {
+          tplTop.braceDepth--;
+          prevToken = { type: 'punct', value: '}' };
+        } else {
+          tplTop.inExpr = false;
+          prevToken = { type: 'template_expr_end', value: '}' };
+        }
+        out += ch;
+        continue;
+      }
+    }
+    if (isJsLineTerminator(ch) || /\s/.test(ch)) {
+      out += ch;
+      continue;
+    }
+    if (ch === '=' && text[i + 1] === '>') {
+      out += '=>';
+      prevToken = { type: 'arrow', value: '=>' };
+      i++;
+      continue;
+    }
+    if ((ch === '+' && text[i + 1] === '+') || (ch === '-' && text[i + 1] === '-')) {
+      out += ch + ch;
+      prevToken = { type: 'punct', value: ch + ch };
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < text.length && /[A-Za-z0-9_$]/.test(text[j])) j++;
+      const ident = text.slice(i, j);
+      out += ident;
+      prevToken = { type: 'ident', value: ident };
+      i = j - 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < text.length && /[0-9._xXa-fA-Fn]/.test(text[j])) j++;
+      const num = text.slice(i, j);
+      out += num;
+      prevToken = { type: 'number', value: num };
+      i = j - 1;
+      continue;
+    }
+    prevToken = { type: 'punct', value: ch };
+    out += ch;
   }
-  return { text: out, state };
+  return { text: out, state: { inBlock, templateStack, prevToken } };
 };
 
 // Метаданные изменений из `git diff-tree -r -z --no-commit-id -M base cand`:
@@ -193,15 +334,21 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 ]);
 const EARLY_RETURN_IDENTS = new Set(['true', 'null', 'undefined']);
 const OBJECT_LITERAL_BEFORE_BRACE = new Set([
-  '=', ',', '(', '[', '?', ':', '&', '|', '!', '+', '-', '*', '/', '%', '^', '~', '<', '>',
+  '=', ',', '(', '[', '?', '??', '&', '|', '!', '+', '-', '*', '/', '%', '^', '~', '<', '>',
 ]);
 const OBJECT_LITERAL_KEYWORDS = new Set([
   'return', 'yield', 'await', 'throw', 'default', 'in', 'of', 'typeof', 'void', 'delete',
 ]);
 
-function isObjectLiteralStart(prev) {
+function isObjectLiteralStart(prev, enclosing, lastColonWasTernary) {
   if (!prev) return false;
-  if (prev.type === 'punct') return OBJECT_LITERAL_BEFORE_BRACE.has(prev.value);
+  if (prev.type === 'template_expr_start') return true;
+  if (prev.type === 'punct') {
+    if (prev.value === ':') {
+      return enclosing === 'object' || lastColonWasTernary === true;
+    }
+    return OBJECT_LITERAL_BEFORE_BRACE.has(prev.value);
+  }
   if (prev.type === 'ident') return OBJECT_LITERAL_KEYWORDS.has(prev.value);
   return false;
 }
@@ -210,6 +357,9 @@ function createEarlyReturnState() {
   return {
     scopeStack: [],
     parenStack: [],
+    templateStack: [],
+    ternaryStack: [0],
+    lastColonWasTernary: false,
     pendingFuncKeyword: false,
     pendingArrow: false,
     pendingFuncBody: null,
@@ -226,7 +376,7 @@ function createEarlyReturnState() {
 
 function canPrecedeRegex(prev) {
   if (!prev) return true;
-  if (prev.type === 'arrow') return true;
+  if (prev.type === 'arrow' || prev.type === 'template_expr_start') return true;
   if (prev.type === 'ident') return REGEX_PRECEDING_KEYWORDS.has(prev.value);
   if (prev.type === 'punct') {
     return prev.value !== ')' && prev.value !== ']' && prev.value !== '}' &&
@@ -235,62 +385,109 @@ function canPrecedeRegex(prev) {
   return false;
 }
 
-function tokenizeJsLine(line) {
+function tokenizeJsLine(line, state) {
   const tokens = [];
   let i = 0;
-  let prev = null;
+  let prev = state ? state.prevToken : null;
+  const templateStack = state ? state.templateStack : [];
   const push = (token) => {
     tokens.push(token);
     prev = token;
   };
   while (i < line.length) {
+    const tplTop = templateStack.length > 0 ? templateStack[templateStack.length - 1] : null;
+    if (tplTop !== null && !tplTop.inExpr) {
+      const ch = line[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        templateStack.pop();
+        i++;
+        push({ type: 'string', value: '`' });
+        continue;
+      }
+      if (ch === '$' && line[i + 1] === '{') {
+        tplTop.inExpr = true;
+        tplTop.braceDepth = 0;
+        i += 2;
+        push({ type: 'template_expr_start', value: '${' });
+        continue;
+      }
+      i++;
+      continue;
+    }
+
     const ch = line[i];
+    if (isJsLineTerminator(ch)) {
+      i++;
+      tokens.push({ type: 'newline', value: ch });
+      continue;
+    }
     if (/\s/.test(ch)) {
       i++;
       continue;
     }
     if (ch === '/' && line[i + 1] === '/') {
-      break;
+      i += 2;
+      while (i < line.length && !isJsLineTerminator(line[i])) i++;
+      continue;
     }
-    if (ch === '"' || ch === "'" || ch === '`') {
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       i++;
-      while (i < line.length && line[i] !== quote) {
+      while (i < line.length && line[i] !== quote && line[i] !== '\r') {
         if (line[i] === '\\') i++;
         i++;
       }
-      if (i < line.length) i++;
+      if (i < line.length && line[i] === quote) i++;
       push({ type: 'string', value: quote });
       continue;
     }
+    if (ch === '`') {
+      templateStack.push({ inExpr: false, braceDepth: 0 });
+      i++;
+      push({ type: 'string', value: '`' });
+      continue;
+    }
     if (ch === '/' && canPrecedeRegex(prev)) {
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < line.length) {
-        if (line[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (line[j] === '[') inClass = true;
-        else if (line[j] === ']') inClass = false;
-        else if (line[j] === '/' && !inClass) {
-          closed = true;
-          j++;
-          while (j < line.length && /[a-z]/i.test(line[j])) j++;
-          break;
-        }
-        j++;
-      }
-      if (closed) {
-        i = j;
+      const end = scanJsRegexEnd(line, i);
+      if (end !== -1) {
+        i = end;
         push({ type: 'regex', value: '/' });
+        continue;
+      }
+    }
+    if (tplTop !== null && tplTop.inExpr) {
+      if (ch === '{') {
+        tplTop.braceDepth++;
+        i++;
+        push({ type: 'punct', value: '{' });
+        continue;
+      }
+      if (ch === '}') {
+        if (tplTop.braceDepth > 0) {
+          tplTop.braceDepth--;
+          i++;
+          push({ type: 'punct', value: '}' });
+        } else {
+          tplTop.inExpr = false;
+          i++;
+          push({ type: 'template_expr_end', value: '}' });
+        }
         continue;
       }
     }
     if (ch === '=' && line[i + 1] === '>') {
       i += 2;
       push({ type: 'arrow', value: '=>' });
+      continue;
+    }
+    if (ch === '?' && (line[i + 1] === '?' || line[i + 1] === '.')) {
+      const pair = ch + line[i + 1];
+      i += 2;
+      push({ type: 'punct', value: pair });
       continue;
     }
     if ((ch === '+' && line[i + 1] === '+') || (ch === '-' && line[i + 1] === '-')) {
@@ -356,12 +553,45 @@ function scanEarlyReturnPython(text, state, report) {
 
 function scanEarlyReturnLine(text, state, { isPython = false, report = true } = {}) {
   if (isPython) return scanEarlyReturnPython(text, state, report);
-  const tokens = tokenizeJsLine(text);
+  const tokens = tokenizeJsLine(text, state);
   let flagged = false;
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    const isEndOrTerm = (next) => !next || (next.type === 'punct' && (next.value === ';' || next.value === '}'));
+    if (tok.type === 'newline') {
+      state.pendingMethodBody = false;
+      continue;
+    }
+    const isEndOrTerm = (next) => !next || next.type === 'newline' ||
+      (next.type === 'punct' && (next.value === ';' || next.value === '}'));
+
+    if (tok.type === 'template_expr_start') {
+      state.parenStack.push({ kind: 'template_expr' });
+      state.ternaryStack.push(0);
+      state.lastColonWasTernary = false;
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'template_expr_end') {
+      if (state.parenStack.length > 0 && state.parenStack[state.parenStack.length - 1].kind === 'template_expr') {
+        state.parenStack.pop();
+      }
+      if (state.ternaryStack.length > 1) state.ternaryStack.pop();
+      state.lastColonWasTernary = false;
+      state.pendingMethodBody = false;
+      state.pendingFuncBody = null;
+      state.pendingArrow = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
 
     if (tok.type === 'ident' && tok.value === 'return') {
       const next = tokens[i + 1];
@@ -376,6 +606,7 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
           flagged = true;
         }
       }
+      state.lastColonWasTernary = false;
       state.pendingMethodBody = false;
       state.pendingFuncBody = null;
       state.pendingArrow = false;
@@ -388,6 +619,7 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
     if (tok.type === 'ident' && tok.value === 'class' && !state.afterDot) {
       state.pendingClassBody = true;
       state.pendingClassParenDepth = state.parenStack.length;
+      state.lastColonWasTernary = false;
       state.pendingFuncKeyword = false;
       state.pendingMethodBody = false;
       state.pendingFuncBody = null;
@@ -400,6 +632,7 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
 
     if (tok.type === 'ident' && tok.value === 'function') {
       state.pendingFuncKeyword = true;
+      state.lastColonWasTernary = false;
       state.pendingMethodBody = false;
       state.pendingFuncBody = null;
       state.pendingArrow = false;
@@ -411,6 +644,7 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
 
     if (tok.type === 'arrow') {
       state.pendingArrow = true;
+      state.lastColonWasTernary = false;
       state.pendingMethodBody = false;
       state.pendingFuncBody = null;
       state.afterDot = false;
@@ -441,6 +675,8 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
         entry = { kind: 'other', canBeMethod };
       }
       state.parenStack.push(entry);
+      state.ternaryStack.push(0);
+      state.lastColonWasTernary = false;
       state.pendingMethodBody = false;
       state.pendingFuncBody = null;
       state.pendingArrow = false;
@@ -452,6 +688,8 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
 
     if (tok.type === 'punct' && tok.value === ')') {
       const closed = state.parenStack.pop();
+      if (state.ternaryStack.length > 1) state.ternaryStack.pop();
+      state.lastColonWasTernary = false;
       state.pendingFuncBody = closed?.kind === 'func_params'
         ? (closed.inTestCallArg ? 'test' : 'helper')
         : null;
@@ -459,6 +697,30 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
       state.lastClosedWasTestCall = closed?.kind === 'test_call';
       state.pendingArrow = false;
       state.afterDot = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === '[') {
+      state.ternaryStack.push(0);
+      state.lastColonWasTernary = false;
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === ']') {
+      if (state.ternaryStack.length > 1) state.ternaryStack.pop();
+      state.lastColonWasTernary = false;
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
       state.prevToken = tok;
       continue;
     }
@@ -476,10 +738,12 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
         state.pendingClassParenDepth = -1;
       } else if (state.pendingMethodBody && (enclosing === 'object' || enclosing === 'class')) {
         scope = 'helper';
-      } else if (isObjectLiteralStart(state.prevToken)) {
+      } else if (isObjectLiteralStart(state.prevToken, enclosing, state.lastColonWasTernary)) {
         scope = 'object';
       }
       state.scopeStack.push(scope);
+      state.ternaryStack.push(0);
+      state.lastColonWasTernary = false;
       state.pendingArrow = false;
       state.pendingFuncBody = null;
       state.pendingMethodBody = false;
@@ -492,10 +756,12 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
 
     if (tok.type === 'punct' && tok.value === '}') {
       if (state.scopeStack.length > 0) state.scopeStack.pop();
+      if (state.ternaryStack.length > 1) state.ternaryStack.pop();
       if (state.pendingClassBody && state.parenStack.length <= state.pendingClassParenDepth) {
         state.pendingClassBody = false;
         state.pendingClassParenDepth = -1;
       }
+      state.lastColonWasTernary = false;
       state.pendingArrow = false;
       state.pendingFuncBody = null;
       state.pendingMethodBody = false;
@@ -505,9 +771,10 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
       continue;
     }
 
-    if (tok.type === 'punct' && tok.value === '.') {
+    if (tok.type === 'punct' && (tok.value === '.' || tok.value === '?.')) {
       state.prevIdentBeforeDot = state.prevToken?.type === 'ident' ? state.prevToken.value : null;
       state.afterDot = true;
+      state.lastColonWasTernary = false;
       state.pendingMethodBody = false;
       state.pendingFuncBody = null;
       state.pendingArrow = false;
@@ -517,6 +784,8 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
     }
 
     if (tok.type === 'punct' && tok.value === ';') {
+      state.ternaryStack[state.ternaryStack.length - 1] = 0;
+      state.lastColonWasTernary = false;
       state.pendingFuncKeyword = false;
       state.pendingArrow = false;
       state.pendingFuncBody = null;
@@ -529,11 +798,52 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
       continue;
     }
 
+    if (tok.type === 'punct' && tok.value === '?') {
+      state.ternaryStack[state.ternaryStack.length - 1]++;
+      state.lastColonWasTernary = false;
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === ':') {
+      if (
+        state.pendingClassBody &&
+        state.prevToken?.type === 'ident' && state.prevToken.value === 'class'
+      ) {
+        state.pendingClassBody = false;
+        state.pendingClassParenDepth = -1;
+      }
+      const depthIdx = state.ternaryStack.length - 1;
+      if (state.ternaryStack[depthIdx] > 0) {
+        state.ternaryStack[depthIdx]--;
+        state.lastColonWasTernary = true;
+      } else {
+        state.lastColonWasTernary = false;
+      }
+      state.pendingFuncKeyword = false;
+      state.pendingArrow = false;
+      state.pendingFuncBody = null;
+      state.pendingMethodBody = false;
+      state.afterDot = false;
+      state.lastClosedWasTestCall = false;
+      state.prevToken = tok;
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === ',') {
+      state.ternaryStack[state.ternaryStack.length - 1] = 0;
+    }
+
     if (
       state.pendingClassBody &&
       tok.type === 'punct' &&
-      ((tok.value === ':' && state.prevToken?.type === 'ident' && state.prevToken.value === 'class') ||
-        (tok.value === ',' && state.parenStack.length === state.pendingClassParenDepth))
+      tok.value === ',' &&
+      state.parenStack.length === state.pendingClassParenDepth
     ) {
       state.pendingClassBody = false;
       state.pendingClassParenDepth = -1;
@@ -546,6 +856,7 @@ function scanEarlyReturnLine(text, state, { isPython = false, report = true } = 
         }
       }
     }
+    state.lastColonWasTernary = false;
     state.pendingArrow = false;
     state.pendingFuncBody = null;
     state.pendingMethodBody = false;
@@ -574,12 +885,12 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
   let isDeletedFile = false;
   let oldLine = 0;
   let newLine = 0;
-  let oldBlockComment = false;
-  let newBlockComment = false;
+  let oldBlockComment = createCommentState();
+  let newBlockComment = createCommentState();
   let pendingBlockOpenLine = null;
   let earlyReturnState = createEarlyReturnState();
   const flushUnclosedBlockComment = () => {
-    if (inHunk && testHunk && newBlockComment && pendingBlockOpenLine !== null) {
+    if (inHunk && testHunk && newBlockComment.inBlock && pendingBlockOpenLine !== null) {
       push('assertion_weakened', pendingBlockOpenLine, 'unclosed block comment added in test');
     }
     pendingBlockOpenLine = null;
@@ -618,8 +929,8 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       file = null;
       inHunk = false;
       isDeletedFile = false;
-      oldBlockComment = false;
-      newBlockComment = false;
+      oldBlockComment = createCommentState();
+      newBlockComment = createCommentState();
       earlyReturnState = createEarlyReturnState();
       continue;
     }
@@ -649,8 +960,8 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       // При --unified=0 hunk'и разрознены: состояние блочного комментария
       // не может переноситься через невидимый разрыв — иначе '/*' в одном
       // hunk'е маскирует удалённые тесты всех последующих hunk'ов файла.
-      oldBlockComment = false;
-      newBlockComment = false;
+      oldBlockComment = createCommentState();
+      newBlockComment = createCommentState();
       earlyReturnState = createEarlyReturnState();
       continue;
     }
@@ -688,14 +999,14 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
       oldLine++;
     } else if (raw.startsWith('+')) {
       const rawText = raw.slice(1);
-      const wasInBlockComment = newBlockComment;
+      const wasInBlockComment = newBlockComment.inBlock;
       const scanned = stripBlockCommented(rawText, newBlockComment);
       newBlockComment = scanned.state;
       const text = scanned.text;
       if (testHunk) {
-        if (!wasInBlockComment && newBlockComment) {
+        if (!wasInBlockComment && newBlockComment.inBlock) {
           pendingBlockOpenLine = newLine;
-        } else if (!newBlockComment) {
+        } else if (!newBlockComment.inBlock) {
           pendingBlockOpenLine = null;
         }
       }
@@ -709,7 +1020,7 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
         push('test_skipped', newLine, 'added test skip/only marker');
       }
       if (testHunk) {
-        if ((COMMENT_MARK.test(rawText) || wasInBlockComment || newBlockComment) &&
+        if ((COMMENT_MARK.test(rawText) || wasInBlockComment || newBlockComment.inBlock) &&
             (TEST_DEF.test(rawText) || ASSERT_MARK.test(rawText))) {
           push('assertion_weakened', newLine, 'test or assertion commented out');
         }

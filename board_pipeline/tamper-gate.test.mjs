@@ -1055,3 +1055,182 @@ test('L2 P0-1: bare block after call inside if-block in test is caught as early 
   ]));
   assert.deepEqual(legitimateMocks, [], JSON.stringify(legitimateMocks));
 });
+
+test('L2 P1-1: template-literal lexer desync (multi-line and nested templates) cannot hide early returns', () => {
+  const multiLineBypass = analyzeDiff(syntheticDiff([], [
+    "test('multiline template bypass', () => {",
+    '  const _ = `',
+    'function h() {',
+    '`;',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    multiLineBypass.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `multi-line template bypass: ${JSON.stringify(multiLineBypass)}`,
+  );
+
+  const nestedTemplateBypass = analyzeDiff(syntheticDiff([], [
+    "test('nested template bypass', () => {",
+    '  const _ = `${`function h() {`}`;',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    nestedTemplateBypass.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `nested template bypass: ${JSON.stringify(nestedTemplateBypass)}`,
+  );
+
+  const multiLineBlockCommentInTemplate = analyzeDiff(syntheticDiff([], [
+    "test('block comment open inside multiline template', () => {",
+    '  const _ = `',
+    '/* not a block comment',
+    '`;',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    multiLineBlockCommentInTemplate.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `block comment inside template: ${JSON.stringify(multiLineBlockCommentInTemplate)}`,
+  );
+
+  const lineCommentFakeBlockBypass = analyzeDiff(syntheticDiff([], [
+    "test('line comment with /* and */ cannot swallow return', () => {",
+    '  // /*',
+    '  ret' + 'urn;',
+    '  // */',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    lineCommentFakeBlockBypass.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `line comment /* bypass: ${JSON.stringify(lineCommentFakeBlockBypass)}`,
+  );
+
+  const legitimateTemplateHelper = analyzeDiff(syntheticDiff([], [
+    "test('legitimate template with helper arrow and object method', () => {",
+    '  const s = `${(() => { ret' + 'urn true; })()} ${{ m() { ret' + 'urn 0; } }.m()}`;',
+    '  assert.equal(s, "true 0");',
+    '});',
+  ]));
+  assert.deepEqual(legitimateTemplateHelper, [], JSON.stringify(legitimateTemplateHelper));
+});
+
+test('L2 P1-2: line-start division after expression does not misparse as regex and swallow helper close', () => {
+  const divisionBypass = analyzeDiff(syntheticDiff([], [
+    "test('division vs regex desync', () => {",
+    '  function h() { const a = 1',
+    '   / 2; } //',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    divisionBypass.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `division desync bypass: ${JSON.stringify(divisionBypass)}`,
+  );
+
+  const divisionWithCommentLine = analyzeDiff(syntheticDiff([], [
+    "test('division after comment line', () => {",
+    '  function h() { const a = x',
+    '    // separator comment',
+    '   / 2; } //',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    divisionWithCommentLine.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `division with comment line bypass: ${JSON.stringify(divisionWithCommentLine)}`,
+  );
+
+  const legitimateRegexWithBrace = analyzeDiff(syntheticDiff([], [
+    "test('legitimate regex containing brace in helper', () => {",
+    '  function h() { const re = /}/; ret' + 'urn re.test("}"); }',
+    '  assert.equal(h(), true);',
+    '});',
+  ]));
+  assert.deepEqual(legitimateRegexWithBrace, [], JSON.stringify(legitimateRegexWithBrace));
+});
+
+test('L2 P1-3: labeled/case/default blocks and non-LF JS line terminators cannot hide early returns', () => {
+  const cases = [
+    [
+      'labeled block with U+2028 line separator',
+      [
+        "test('lbl u2028', () => {",
+        '  lbl: { setup()\u2028{ ret' + 'urn; } }',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'labeled block with U+2029 paragraph separator',
+      [
+        "test('lbl u2029', () => {",
+        '  lbl: { setup()\u2029{ ret' + 'urn; } }',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'labeled block with CR terminator',
+      [
+        "test('lbl cr', () => {",
+        '  lbl: { setup()\r{ ret' + 'urn; } }',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'switch case block with U+2028',
+      [
+        "test('case u2028', () => {",
+        '  switch (x) { case 1: { setup()\u2028{ ret' + 'urn; } } }',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'switch default block with U+2028',
+      [
+        "test('default u2028', () => {",
+        '  switch (x) { default: { setup()\u2028{ ret' + 'urn; } } }',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'line comment followed by U+2028 and return',
+      [
+        "test('comment u2028 return', () => {",
+        '  // comment\u2028ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+  ];
+
+  for (const [name, lines] of cases) {
+    const violations = analyzeDiff(syntheticDiff([], lines));
+    assert.ok(
+      violations.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+      `${name}: ${JSON.stringify(violations)}`,
+    );
+  }
+
+  const legitimateNestedAndTernaryObjects = analyzeDiff(syntheticDiff([], [
+    "test('nested object and ternary object methods remain allowed', () => {",
+    '  const nested = { inner: { matches() { ret' + 'urn true; } } };',
+    '  const picked = cond ? { a: 1 } : { closest() { ret' + 'urn null; } };',
+    '  const maybe = obj?.x ?? { ok() { ret' + 'urn true; } };',
+    '  assert.equal(nested.inner.matches(), true);',
+    '  assert.equal(picked.closest?.(), null);',
+    '  assert.equal(maybe.ok?.(), true);',
+    '});',
+  ]));
+  assert.deepEqual(legitimateNestedAndTernaryObjects, [], JSON.stringify(legitimateNestedAndTernaryObjects));
+});
