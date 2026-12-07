@@ -264,6 +264,7 @@ async function simpleToolComponent(ctx, name, command, guarded = false) {
 
 async function bbComponent(ctx) {
   const result = baseComponent('bb');
+  if (!['laptop', 'hub'].includes(ctx.role)) return finished(result, 'skipped_role', null, null);
   if (!await ctx.commandExists('bb')) return result;
   if (ctx.blocked('bb')) return finished(result, 'deferred_busy', null, null);
   const before = await toolVersion(ctx, 'bb');
