@@ -7,7 +7,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
 import { fileURLToPath } from 'node:url';
-import { workerGuardEnv } from './cmd-guard.mjs';
+import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
+export { resolveGitIdentity };
 import { parseWorkerUsageOutput } from './telemetry.mjs';
 import detector from './loop-detector.cjs';
 import agyStream from './agy-stream.cjs';
@@ -290,12 +291,13 @@ export async function ensureAgyTrustedWorkspace(worktreePath, { settingsPath, ho
   }
 }
 
-export function scrubbedWorkerChildEnv(env) {
+export function scrubbedWorkerChildEnv(env, gitAuthor) {
   const clean = {};
   for (const [key, value] of Object.entries(env ?? {})) {
     if (!CONTROLLER_SENSITIVE_ENV.has(key)) clean[key] = value;
   }
-  return clean;
+  const identity = resolveGitIdentity({ gitAuthor, env });
+  return identity === null ? clean : { ...clean, ...gitIdentityEnv(identity) };
 }
 
 function terminalExitCode(terminal) {
@@ -334,22 +336,22 @@ function executableName(value) {
   return typeof value === 'string' ? value.split('/').pop() : '';
 }
 
-function hcGuardPrefix(worktree, maxCompactions) {
+function hcGuardPrefix(worktree, maxCompactions, gitAuthor) {
   return ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(key => ['-u', key]),
-    ...Object.entries(workerGuardEnv(worktree, maxCompactions)).map(([key, value]) => `${key}=${value}`)];
+    ...Object.entries(workerGuardEnv(worktree, maxCompactions, gitAuthor)).map(([key, value]) => `${key}=${value}`)];
 }
 
 // The only trusted session source is argv of the bound executable itself,
 // before the prompt separator. Terminal text, worker files and "latest"
 // provider state are never identity evidence.
-function sessionFromArgv(argv, command, maxCompactions) {
+function sessionFromArgv(argv, command, maxCompactions, gitAuthor) {
   let args = argvBeforePrompt(argv);
   if (args?.[0] === '/usr/bin/env') {
     // Accept only our exact run prefix, never search arbitrary wrapper argv for an executor.
     const key = 'DF_GUARD_WORKTREE=';
     const tree = args.find(arg => typeof arg === 'string' && arg.startsWith(key))?.slice(key.length);
     if (!tree || !isAbsolute(tree)) return null;
-    const prefix = hcGuardPrefix(tree, maxCompactions);
+    const prefix = hcGuardPrefix(tree, maxCompactions, gitAuthor);
     if (!prefix.every((arg, i) => args[i] === arg) || args[prefix.length] !== command) return null;
     args = args.slice(prefix.length);
   }
@@ -377,13 +379,14 @@ function boundHcTerminal(terminal, input) {
     WORKER_COMMANDS.has(labels['darkfactory.executor']);
 }
 
-function trustedSessionId(terminal, input, maxCompactions) {
+function trustedSessionId(terminal, input, maxCompactions, gitAuthor) {
   if (!boundHcTerminal(terminal, input)) return undefined;
   const command = terminal.labels['darkfactory.executor'];
   // pi resumes through --continue in this adapter; an argv token is not a
   // durable named-session capability and must lead to clean reclaim instead.
   if (command === 'pi') return undefined;
-  return sessionFromArgv(terminal?.foreground?.argv, command, maxCompactions) ?? sessionFromArgv(terminal?.argv, command, maxCompactions) ?? undefined;
+  return sessionFromArgv(terminal?.foreground?.argv, command, maxCompactions, gitAuthor) ??
+    sessionFromArgv(terminal?.argv, command, maxCompactions, gitAuthor) ?? undefined;
 }
 
 function providerFailureEvidence(terminal, tail) {
@@ -550,12 +553,13 @@ function guardedArgs(built, headless = false) {
 const breakerReason = code => Object.keys(detector.breakerExits).find(key => detector.breakerExits[key] === code);
 
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
-  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath } = {}) {
+  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
 
   detector.createWorkerBreaker(maxCompactions); // Validate policy before the first external effect.
+  const resolvedGitAuthor = resolveGitIdentity({ gitAuthor, env }) ?? undefined;
   const sessions = new Map();
 
   const invoke = async (command, argv, options = {}) =>
@@ -615,12 +619,12 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       '--name', runtimeId];
     for (const [key, value] of labels) argv.push('--label', `${key}=${value}`);
     // hc starts the PTY in its server, not in this client. Scrub on the far side.
-    const prefix = hcGuardPrefix(input.worktree, maxCompactions);
+    const prefix = hcGuardPrefix(input.worktree, maxCompactions, resolvedGitAuthor);
     argv.push('--', ...prefix, built.command, ...guardedArgs(built));
     if (built.command === 'agy' && exec === execFileAsync) {
       await ensureAgyTrustedWorkspace(input.worktree, { homeDir: env?.HOME });
     }
-    const launched = await hc(argv, { timeout: 30_000, env: scrubbedWorkerChildEnv(env) });
+    const launched = await hc(argv, { timeout: 30_000, env: scrubbedWorkerChildEnv(env, resolvedGitAuthor) });
     const terminalId = launched?.address;
     if (typeof terminalId !== 'string' || !terminalId) fail('hc_spawn_unattested');
     if (built.initialInput !== undefined) {
@@ -745,7 +749,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
 
   function launchSubproc(session, built) {
     const child = spawnProcess(built.command, guardedArgs(built, true), {
-      cwd: session.worktree, env: { ...scrubbedWorkerChildEnv(env), ...workerGuardEnv(session.worktree, maxCompactions) }, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: session.worktree,
+      env: { ...scrubbedWorkerChildEnv(env, resolvedGitAuthor), ...workerGuardEnv(session.worktree, maxCompactions, resolvedGitAuthor) },
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     watchChild(session, child);
     return child;
@@ -908,7 +914,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const tail = typeof read?.text === 'string' ? read.text.slice(-TAIL_LIMIT) : undefined;
     const bound = boundHcTerminal(terminal, input);
     const stopped = bound && (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal));
-    const sessionId = trustedSessionId(terminal, input, maxCompactions);
+    const sessionId = trustedSessionId(terminal, input, maxCompactions, resolvedGitAuthor);
     const durationMs = terminalDurationMs(terminal);
     const executor = terminal?.labels?.['darkfactory.executor'];
     const hasUsageEvidence = typeof tail === 'string' && tail !== '' ||

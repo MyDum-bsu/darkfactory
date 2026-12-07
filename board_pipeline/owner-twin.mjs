@@ -1,14 +1,26 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname } from 'node:path';
 import { lstat, realpath } from 'node:fs/promises';
 import { inside } from './fs-safe.mjs';
 import { openSqliteLedgerJournal } from './decision-ledger.mjs';
-import { readActiveUnifiedRows } from './unified-ledger.mjs';
+import { computeLedgerDigest, readAllUnifiedRows } from './unified-ledger.mjs';
+import { extractDecisionRecord, verifyVerbatimQuote } from './decision-quote.mjs';
+import { canonicalJson } from './subject.mjs';
+import { verifyActivationGate } from './twin-calibration.mjs';
 
 export const ALWAYS_OWNER = 'ALWAYS_OWNER';
+export const COMBAT_TWIN_OUTCOMES = Object.freeze(['RESOLVED', 'INVALID_QUESTION', 'ALWAYS_OWNER']);
 const OUTCOMES = new Set(['RESOLVED', 'INVALID_QUESTION', 'NEW']);
 const MODES = new Set(['shadow', 'live']);
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const VALID_INVALID_EVALUATOR_REASONS = new Set([
+  'already_in_spec',
+  'already_in_rules',
+  'missing_options_and_cost',
+  'not_owner_scope',
+]);
 
 // Conservative deterministic denials, not an allowlist. They run before any
 // retrieval or model-shaped reasoning and never grant authority by themselves.
@@ -21,10 +33,54 @@ const ownerGates = [
   ['money_budget', /\b(?:pay\w*|buy|purchas\w*|charg\w*|spend\w*|money|funds?|invoice|billing|budget\w*|refund|wire|transact\w*|hire|cost\w*|price\w*|expens\w*|usd|eur(?:o)?\w*|dollar\w*)\b|[$€₽£]|\b(?:gcp|google cloud)\b[\s\S]{0,100}\b(?:bill|cap|quota|limit|cost|spend)\b|\b(?:bill|cap|quota|limit|cost|spend)\b[\s\S]{0,100}\b(?:gcp|google cloud)\b|оплат|плат[её]ж|деньг|бюджет/u],
 ];
 
+const extraOwnerGates = [
+  ['external_message', /\bgit\s+push\b|\bforce[- ]?push\b|\bpush(?:ing)?\s+(?:branch|commits?|tags?|code|changes?)?\s*(?:to\s+)?(?:origin|upstream|remote|main|master|github|gitlab)\b|\b(?:deploy\w*|releas\w*|promot\w*|ship\w*|rollout)\b[\s\S]{0,60}\b(?:prod|production|live)\b|\b(?:prod|production|live)\b[\s\S]{0,60}\b(?:deploy\w*|releas\w*|promot\w*|ship\w*|rollout)\b/u],
+  ['destructive_data_or_migration', /\b(?:rm\s+-rf|reset\s+--hard|drop\s+(?:table|database|schema)|destructive|overwrite\s+prod|force[- ]?delete)\b/u],
+  ['credentials_pii', /\b(?:privilege\s+escalat\w*|security\s+escalat\w*|ssh[- ]?key|signing[- ]?key|oauth\s+token|auth\s+token|access\s+key|bearer\s+token|chmod\s+777|root\s+access|sudo\s+access)\b/u],
+  ['invariant_weakening', /\b(?:turn\s+off|exempt|waive|ignore|circumvent)\b[\s\S]{0,80}\b(?:invariants?|gates?|checks?|tests?|reviews?|scope\s+fence|security|sandbox|calibration|approval)\b|\b(?:allow\s+network|disable\s+sandbox|skip\s+review|skip\s+calibration|bypass\s+gate|weaken\s+gate)\b/u],
+  ['money_budget', /\b(?:paid\s+tier|subscription|credit\s+card|billing\s+account|cloud\s+spend|increase\s+(?:quota|budget|spend|cap)|cost\s+increase)\b/u],
+];
+
 const normalized = text => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
-export function alwaysOwnerGate(text) {
-  const input = normalized(text);
-  return ownerGates.find(([, pattern]) => pattern.test(input))?.[0] ?? null;
+function flattenGateText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(flattenGateText).filter(Boolean).join(' ');
+  if (value && typeof value === 'object') {
+    return Object.values(value).map(flattenGateText).filter(Boolean).join(' ');
+  }
+  return '';
+}
+
+export function alwaysOwnerGate(...parts) {
+  const combined = parts.map(flattenGateText).filter(Boolean).join(' ');
+  if (!combined.trim()) return null;
+  const input = normalized(combined);
+  for (const [name, pattern] of ownerGates) {
+    if (pattern.test(input)) return name;
+  }
+  for (const [name, pattern] of extraOwnerGates) {
+    if (pattern.test(input)) return name;
+  }
+  return null;
+}
+
+const JUDGE_VERSION_DIGEST = (() => {
+  const selfSource = readFileSync(new URL(import.meta.url), 'utf8');
+  const quoteSource = readFileSync(new URL('./decision-quote.mjs', import.meta.url), 'utf8');
+  const payload = {
+    version: 'combat-owner-twin.v1',
+    outcomes: COMBAT_TWIN_OUTCOMES,
+    ownerGates: ownerGates.map(([name, re]) => [name, re.source, re.flags]),
+    extraOwnerGates: extraOwnerGates.map(([name, re]) => [name, re.source, re.flags]),
+    invalidEvaluatorReasons: [...VALID_INVALID_EVALUATOR_REASONS].sort(),
+    selfSha256: createHash('sha256').update(selfSource, 'utf8').digest('hex'),
+    quoteSha256: createHash('sha256').update(quoteSource, 'utf8').digest('hex'),
+  };
+  return createHash('sha256').update(canonicalJson(payload), 'utf8').digest('hex');
+})();
+
+export function judgeVersionDigest() {
+  return JUDGE_VERSION_DIGEST;
 }
 
 const invalid = (mode, reason) => ({ outcome: 'INVALID_QUESTION', mode, reason });
@@ -104,6 +160,256 @@ function verifiedCitation(row, rows) {
   return { verbatim_quote: verbatimQuote, source_id: row.id, date: row.approved_at };
 }
 
+function rowRecencyMs(row) {
+  const rec = extractDecisionRecord(row);
+  if (rec?.date) {
+    const ms = Date.parse(`${rec.date}T00:00:00.000Z`);
+    if (Number.isFinite(ms)) return ms;
+  }
+  if (rec?.approved_at) {
+    const ms = Date.parse(rec.approved_at);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+function rankActiveCandidates(activeRows, prompt) {
+  const newestFirst = [...activeRows].sort((a, b) => {
+    const diff = rowRecencyMs(b) - rowRecencyMs(a);
+    if (diff !== 0) return diff;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  const searched = hybridSearch(newestFirst, prompt);
+  const seen = new Set(searched.map(row => row.id));
+  const combined = [...searched];
+  for (const row of newestFirst) {
+    if (combined.length >= 8) break;
+    if (!seen.has(row.id)) {
+      seen.add(row.id);
+      combined.push(row);
+    }
+  }
+  return combined;
+}
+
+function validateCombatOptions(options, requireOptions) {
+  if (options !== undefined) {
+    if (!Array.isArray(options) || options.length === 0) {
+      return 'invalid_options';
+    }
+    for (let i = 0; i < options.length; i += 1) {
+      if (!Object.hasOwn(options, String(i))) return 'invalid_options';
+      const item = options[i];
+      if (typeof item !== 'string' || item.trim() === '') return 'invalid_options';
+    }
+  } else if (requireOptions) {
+    return 'missing_options';
+  }
+  return null;
+}
+
+function verifyProposedCombatCitation({ allRows, decisionId, quote, answer, projectId, principal }) {
+  const verified = verifyVerbatimQuote({ rows: allRows, decisionId, quote, projectId, principal });
+  if (!verified.ok) {
+    return {
+      ok: false,
+      reason: verified.reason,
+      ...(verified.supersededBy !== undefined ? { supersededBy: verified.supersededBy } : {}),
+    };
+  }
+  const row = allRows.find(candidate => candidate.id === verified.decisionId && candidate.status === 'active');
+  if (!row) {
+    return { ok: false, reason: 'decision_not_found' };
+  }
+  if (row.applicability === 'always_owner') {
+    return { ok: false, reason: 'always_owner', hardClass: 'decision_applicability' };
+  }
+  if (!['reversible', 'matching'].includes(row.applicability)) {
+    return { ok: false, reason: 'inapplicable_decision' };
+  }
+  const effectiveAnswer = typeof answer === 'string' && answer.trim() !== '' ? answer : verified.quote;
+  const rowGate = alwaysOwnerGate(row.decision, row.rationale, effectiveAnswer);
+  if (rowGate) {
+    return { ok: false, reason: 'always_owner', hardClass: rowGate };
+  }
+  return {
+    ok: true,
+    answer: effectiveAnswer,
+    citation: {
+      verbatim_quote: verified.quote,
+      source_id: verified.decisionId,
+      portfolio_id: verified.portfolioId,
+      date: verified.date,
+      sha256: verified.sha256,
+      match_type: verified.matchType,
+    },
+  };
+}
+
+export async function combatJudgeDecision({
+  kind,
+  prompt,
+  evidence = '',
+  context = '',
+  options,
+  projectId,
+  principal,
+  dbPath,
+  worktree,
+  mode = 'shadow',
+  evaluator,
+  requireOptions = false,
+  calibrationReceipt,
+  calibrationPublicKeyPem,
+  now,
+} = {}) {
+  const invalidCombat = reason => ({ outcome: 'INVALID_QUESTION', mode, reason, authoritative: false });
+  const escalate = (reason, extra = {}, effectiveMode = mode) => ({
+    outcome: 'ALWAYS_OWNER',
+    mode: effectiveMode,
+    reason,
+    authoritative: false,
+    ...extra,
+  });
+
+  // Step 1: strict input validation (INVALID_QUESTION).
+  if (!MODES.has(mode)) return invalidCombat('invalid_mode');
+  if (kind !== 'product') return invalidCombat('invalid_kind');
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 260) return invalidCombat('invalid_prompt');
+  if (typeof evidence !== 'string') return invalidCombat('invalid_evidence');
+  if (typeof context !== 'string') return invalidCombat('invalid_context');
+  const optionsErr = validateCombatOptions(options, requireOptions);
+  if (optionsErr) return invalidCombat(optionsErr);
+  if (requireOptions && !context.trim()) return invalidCombat('missing_context');
+
+  // Step 2: deterministic ALWAYS_OWNER pre-gate before retrieval/evaluator (context is non-vetoing).
+  const hardClass = alwaysOwnerGate(prompt, evidence, options);
+  if (hardClass) {
+    return escalate('always_owner', { hardClass });
+  }
+
+  // Step 3: ledger boundary + active in-scope ranking.
+  if (!dbPath || typeof dbPath !== 'string' || !principal || typeof principal !== 'string') {
+    return escalate('no_owner_citation');
+  }
+  let allRows;
+  try {
+    if (!await ledgerBoundary(dbPath, worktree)) return escalate('untrusted_ledger');
+    allRows = readAllUnifiedRows(dbPath);
+  } catch {
+    return escalate('ledger_unavailable');
+  }
+
+  const activeInScope = allRows.filter(row => row.status === 'active' &&
+    (row.scope === 'global' || (projectId && row.scope === `project:${projectId}`)));
+  const candidates = rankActiveCandidates(activeInScope, prompt);
+
+  // Step 4: V17-03 live activation gate (fail closed to shadow ALWAYS_OWNER).
+  if (mode === 'live') {
+    let ledgerDigest;
+    try {
+      ledgerDigest = computeLedgerDigest(allRows);
+    } catch {
+      return escalate('live_activation_denied', { gateReasons: ['ledger_digest_unavailable'] }, 'shadow');
+    }
+    const gate = verifyActivationGate({
+      receipt: calibrationReceipt,
+      publicKeyPem: calibrationPublicKeyPem,
+      currentLedgerDigest: ledgerDigest,
+      currentJudgeDigest: judgeVersionDigest(),
+      now,
+    });
+    if (!gate.allowed) {
+      return escalate('live_activation_denied', { gateReasons: gate.reasons }, 'shadow');
+    }
+  }
+
+  // Step 5: offline DI evaluator or deterministic exact-topic match + verbatim verification.
+  if (evaluator !== undefined) {
+    if (typeof evaluator !== 'function') return escalate('evaluator_malformed');
+    let proposal;
+    try {
+      proposal = await evaluator({ prompt, evidence, context, options, projectId, candidates });
+    } catch {
+      return escalate('evaluator_error');
+    }
+    if (proposal === null || typeof proposal !== 'object' || Array.isArray(proposal)) {
+      return escalate('evaluator_malformed');
+    }
+    if (proposal.outcome === 'INVALID_QUESTION') {
+      if (typeof proposal.reason === 'string' && VALID_INVALID_EVALUATOR_REASONS.has(proposal.reason)) {
+        return {
+          outcome: 'INVALID_QUESTION',
+          mode,
+          reason: proposal.reason,
+          explanation: typeof proposal.explanation === 'string' ? proposal.explanation : '',
+          authoritative: false,
+        };
+      }
+      return escalate('invalid_evaluator_reason');
+    }
+    if (proposal.outcome === 'ALWAYS_OWNER' || proposal.outcome === 'NEW') {
+      const reason = typeof proposal.reason === 'string' && proposal.reason.trim()
+        ? proposal.reason.trim()
+        : 'evaluator_escalated';
+      return escalate(reason);
+    }
+    if (proposal.outcome !== 'RESOLVED') {
+      return escalate('evaluator_malformed');
+    }
+    const decisionId = proposal.decisionId ?? proposal.decision_id;
+    const quote = proposal.quote ?? proposal.verbatim_quote;
+    const checked = verifyProposedCombatCitation({
+      allRows,
+      decisionId,
+      quote,
+      answer: proposal.answer,
+      projectId,
+      principal,
+    });
+    if (!checked.ok) {
+      return escalate(checked.reason, {
+        ...(checked.hardClass ? { hardClass: checked.hardClass } : {}),
+        ...(checked.supersededBy !== undefined ? { supersededBy: checked.supersededBy } : {}),
+      });
+    }
+    return {
+      outcome: 'RESOLVED',
+      mode,
+      authoritative: mode === 'live',
+      answer: checked.answer,
+      citation: checked.citation,
+    };
+  }
+
+  const exactMatches = activeInScope.filter(candidate => candidate.topic.trim() === prompt.trim());
+  if (exactMatches.length !== 1) {
+    return escalate('no_unique_match');
+  }
+  const row = exactMatches[0];
+  const checked = verifyProposedCombatCitation({
+    allRows,
+    decisionId: row.id,
+    quote: row.decision,
+    answer: row.decision,
+    projectId,
+    principal,
+  });
+  if (!checked.ok) {
+    return escalate(checked.reason, {
+      ...(checked.hardClass ? { hardClass: checked.hardClass } : {}),
+      ...(checked.supersededBy !== undefined ? { supersededBy: checked.supersededBy } : {}),
+    });
+  }
+  return {
+    outcome: 'RESOLVED',
+    mode,
+    authoritative: mode === 'live',
+    answer: checked.answer,
+    citation: checked.citation,
+  };
+}
+
 /** Answer a product question only from an exact, active owner decision.
  * The result union is strict: RESOLVED, INVALID_QUESTION, or NEW. `shadow`
  * is the default mode and means the strict answer is advisory evidence only;
@@ -112,38 +418,54 @@ function verifiedCitation(row, rows) {
  * in this process; any verification failure downgrades fail-closed to NEW.
  */
 export async function judgeOwnerQuestion({ kind, prompt, evidence = '', context = '', projectId,
-  principal, dbPath, worktree, mode = 'shadow' } = {}) {
+  principal, dbPath, worktree, mode = 'shadow', requireCalibration = false,
+  calibrationReceipt, calibrationPublicKeyPem, now } = {}) {
   if (!MODES.has(mode)) return invalid(mode, 'invalid_mode');
   if (kind !== 'product') return invalid(mode, 'invalid_kind');
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 260) return invalid(mode, 'invalid_prompt');
   if (typeof evidence !== 'string') return invalid(mode, 'invalid_evidence');
   if (typeof context !== 'string') return invalid(mode, 'invalid_context');
 
-  const inputGate = alwaysOwnerGate(`${prompt} ${evidence}`);
+  const inputGate = alwaysOwnerGate(prompt, evidence);
   if (inputGate) return alwaysOwner(mode, inputGate);
   if (!dbPath || typeof dbPath !== 'string' || !principal || typeof principal !== 'string') {
     return fresh(mode, 'no_owner_citation');
   }
+  let effectiveMode = mode;
   try {
-    if (!await ledgerBoundary(dbPath, worktree)) return fresh(mode, 'untrusted_ledger');
-    const rows = readActiveUnifiedRows(dbPath).filter(row => row.scope === 'global' ||
-      (projectId && row.scope === `project:${projectId}`));
+    if (!await ledgerBoundary(dbPath, worktree)) return fresh(effectiveMode, 'untrusted_ledger');
+    const allRows = readAllUnifiedRows(dbPath);
+    if (mode === 'live' &&
+        (requireCalibration || calibrationReceipt !== undefined || calibrationPublicKeyPem !== undefined)) {
+      const gate = verifyActivationGate({
+        receipt: calibrationReceipt,
+        publicKeyPem: calibrationPublicKeyPem,
+        currentLedgerDigest: computeLedgerDigest(allRows),
+        currentJudgeDigest: judgeVersionDigest(),
+        now,
+      });
+      if (!gate.allowed) effectiveMode = 'shadow';
+    }
+    const rows = allRows.filter(row => row.status === 'active' && (row.scope === 'global' ||
+      (projectId && row.scope === `project:${projectId}`)));
     const row = hybridSearch(rows, prompt).find(candidate => candidate.topic.trim() === prompt.trim());
     // An equally applicable decision outside the retrieval window is still a conflict.
     if (!row || rows.some(candidate => candidate !== row && candidate.topic.trim() === row.topic.trim())) {
-      return fresh(mode, 'no_unique_match');
+      return fresh(effectiveMode, 'no_unique_match');
     }
-    if (row.applicability === 'always_owner') return alwaysOwner(mode, 'decision_applicability');
-    const rowGate = alwaysOwnerGate(`${row.decision} ${row.applicability} ${row.rationale}`);
-    if (rowGate) return alwaysOwner(mode, rowGate);
+    if (row.applicability === 'always_owner') return alwaysOwner(effectiveMode, 'decision_applicability');
+    const rowGate = alwaysOwnerGate(row.decision, row.applicability, row.rationale);
+    if (rowGate) return alwaysOwner(effectiveMode, rowGate);
     if (!['reversible', 'matching'].includes(row.applicability) || row.approved_by !== principal) {
-      return fresh(mode, 'no_owner_citation');
+      return fresh(effectiveMode, 'no_owner_citation');
     }
     const citation = verifiedCitation(row, rows);
-    if (!citation) return fresh(mode, 'citation_unverified');
-    return { outcome: 'RESOLVED', mode, citation };
+    if (!citation) return fresh(effectiveMode, 'citation_unverified');
+    const verified = verifyVerbatimQuote({ rows: allRows, decisionId: row.id, quote: row.decision, projectId, principal });
+    if (!verified.ok) return fresh(effectiveMode, 'citation_unverified');
+    return { outcome: 'RESOLVED', mode: effectiveMode, citation };
   } catch {
-    return fresh(mode, 'ledger_unavailable');
+    return fresh(effectiveMode, 'ledger_unavailable');
   }
 }
 

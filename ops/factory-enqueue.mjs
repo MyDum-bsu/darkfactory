@@ -22,8 +22,8 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { applyRoleRoutingOverride, normalizePolicyDigestVersion, policyDigestFor,
-  policySkillPaths, readRoleRoutingOverride } from '../board_pipeline/config-compiler.mjs';
+import { applyRoleRoutingOverride, hasExplicitNodeProofTests, normalizePolicyDigestVersion,
+  policyDigestFor, policySkillPaths, readRoleRoutingOverride } from '../board_pipeline/config-compiler.mjs';
 import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { normalizeFieldMode, normalizeTaskPlan } from '../board_pipeline/field-mode.mjs';
 import { resolveL1Profile } from '../board_pipeline/l1-profiles.mjs';
@@ -242,6 +242,30 @@ async function branchDriftPreflight({ worktrees, values, deps }) {
     execGit,
   });
   return report;
+}
+
+async function readPackageTestScript(worktreeDir) {
+  if (worktreeDir === undefined) return undefined;
+  const pkgPath = join(worktreeDir, 'package.json');
+  try {
+    const st = await lstat(pkgPath);
+    if (!st.isFile()) return undefined;
+    const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+    return typeof pkg?.scripts?.test === 'string' ? pkg.scripts.test : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function assertNodeProofTestsReady({ policyJson, profileName, l1Profile, worktreeDir }) {
+  if (policyJson === undefined || l1Profile !== 'node') return;
+  const profile = Object.hasOwn(policyJson.profiles ?? {}, profileName)
+    ? policyJson.profiles[profileName]
+    : undefined;
+  const packageTestScript = await readPackageTestScript(worktreeDir);
+  if (!hasExplicitNodeProofTests({ profile, packageTestScript })) {
+    fail('proof_test_list_required');
+  }
 }
 
 // Собирает проверенный план вызова `vb tasks create`. Ничего не исполняет.
@@ -475,6 +499,12 @@ export async function buildEnqueuePlan(values, deps = {}) {
       }
     }
   }
+  await assertNodeProofTestsReady({
+    policyJson,
+    profileName: values.profile,
+    l1Profile,
+    worktreeDir: worktrees[0],
+  });
 
   const labels = { spec_digest: specDigest, policy_digest: policyDigest,
     repo_id: values['repo-id'], profile_id: values.profile, finish: values.finish, ...extra };

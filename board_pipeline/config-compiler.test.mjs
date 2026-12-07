@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileDarkfactoryConfig as compile, canonicalPolicyDigest, validatePolicyContract } from './config-compiler.mjs';
+import { nodeTestArgv } from './crap-gate.mjs';
+import { approvedTests } from './mandatory-proof.mjs';
 import { operatorReviewSetup } from './review-setup.mjs';
 
 const sha = 'a'.repeat(40);
@@ -366,4 +368,320 @@ test('applyRoleRoutingOverride and validatePolicyContract enforce closed overrid
   assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'medium' },
   }), /arbiter_profile_not_approved/);
+});
+
+test('proofTests compiles, pins digests, and rejects invalid entries fail-closed with proof_tests_invalid', async t => {
+  const compiler = await import('./config-compiler.mjs');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'proof-tests-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const p of ['wt', 'inbox', 'ops', 'ops/memory']) await mkdir(join(dir, p));
+  for (const f of ['brief', 'review', 'gate', 'routes.json', 'ledger']) await writeFile(join(dir, 'ops', f), f === 'routes.json' ? '{}' : '');
+
+  const validTests = [
+    'board_pipeline/config-compiler.test.mjs',
+    'ops/factory-enqueue.test.mjs',
+    'src/compat.cjs',
+    'test/basic.js',
+  ];
+  const withProof = structuredClone(config);
+  withProof.gates.proofTests = [...validTests];
+  const compiled = compile({ configObject: withProof, baseDir: dir }).compiledPolicy;
+  assert.deepEqual(compiled.profiles.unit.proofTests, validTests);
+  // Oracle invariant: every compiled proofTests list must be accepted by nodeTestArgv.
+  assert.doesNotThrow(() => nodeTestArgv(compiled.profiles.unit.proofTests));
+  // Defensive copy: mutating input must not mutate compiledPolicy.
+  withProof.gates.proofTests.push('mutated.test.mjs');
+  assert.deepEqual(compiled.profiles.unit.proofTests, validTests);
+
+  // YAML block sequence compiles identically.
+  const yamlWithProof = `${yaml.replace('  brief: ops/brief', `  proofTests:\n    - board_pipeline/config-compiler.test.mjs\n    - src/unit.test.js\n  brief: ops/brief`)}`;
+  const fromYaml = compile({ yamlText: yamlWithProof, baseDir: dir }).compiledPolicy;
+  assert.deepEqual(fromYaml.profiles.unit.proofTests, ['board_pipeline/config-compiler.test.mjs', 'src/unit.test.js']);
+  assert.doesNotThrow(() => nodeTestArgv(fromYaml.profiles.unit.proofTests));
+  await validatePolicyContract(fromYaml, { env: {} });
+
+  // Changing proofTests alters both v1 and v2 digests.
+  const baseInputs = p => ({
+    policy: p,
+    routes: { routes: [{ base: sha, worktree: '/wt' }] },
+    brief: 'b',
+    reviewPrompt: 'p',
+    reviewGate: 'g',
+    skills: [],
+  });
+  const altered = structuredClone(fromYaml);
+  altered.profiles.unit.proofTests = ['board_pipeline/config-compiler.test.mjs'];
+  assert.notEqual(canonicalPolicyDigest(baseInputs(fromYaml)), canonicalPolicyDigest(baseInputs(altered)));
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(fromYaml)), compiler.invariantPolicyDigest(baseInputs(altered)));
+
+  // Reject empty, non-array, traversal, absolute, flags, globs, control chars, and non-JS/TS fail-closed.
+  const sparse = [];
+  sparse[1] = 'a.test.mjs';
+  const badValues = [
+    [],
+    null,
+    'a.test.mjs',
+    {},
+    42,
+    sparse,
+    [''],
+    ['   '],
+    [' a.test.mjs'],
+    ['a.test.mjs '],
+    ['../evil.test.mjs'],
+    ['a/../b.test.mjs'],
+    ['./a.test.mjs'],
+    ['a/./b.test.mjs'],
+    ['/abs/a.test.mjs'],
+    ['C:/a.test.mjs'],
+    ['~/a.test.mjs'],
+    ['--test-name-pattern'],
+    ['-r'],
+    ['-a.test.mjs'],
+    ['a/*.test.mjs'],
+    ['a/?.test.mjs'],
+    ['a/[0].test.mjs'],
+    ['a/{b}.test.mjs'],
+    ['a\\b.test.mjs'],
+    ['>out.js'],
+    ['<in.js'],
+    ['a;b.test.mjs'],
+    ['a//b.test.mjs'],
+    ['a/'],
+    ['src/unit.test.ts'],
+    ['src/spec.mts'],
+    ['src/typed.cts'],
+    ['a.py'],
+    ['README.md'],
+    ['test'],
+    ['.js'],
+    ['dir/.mjs'],
+    ['a\x00.test.mjs'],
+    ['a\nb.test.mjs'],
+    ['a\x7f.test.mjs'],
+    ['a\x85b.test.mjs'],
+    ['a\u00a0b.test.mjs'],
+    ['a.test.mjs', '../bad.test.mjs'],
+  ];
+  for (const bad of badValues) {
+    const input = structuredClone(config);
+    input.gates.proofTests = bad;
+    assert.throws(() => compile({ configObject: input, baseDir: dir }), /proof_tests_invalid/, JSON.stringify(bad));
+    const policyBad = structuredClone(fromYaml);
+    policyBad.profiles.unit.proofTests = bad;
+    await assert.rejects(validatePolicyContract(policyBad, { env: {} }), /proof_tests_invalid/, JSON.stringify(bad));
+    assert.throws(() => canonicalPolicyDigest(baseInputs(policyBad)), /proof_tests_invalid/, JSON.stringify(bad));
+    assert.throws(() => compiler.invariantPolicyDigest(baseInputs(policyBad)), /proof_tests_invalid/, JSON.stringify(bad));
+  }
+  for (const badYaml of ['proofTests: []', 'proofTests:']) {
+    const doc = yaml.replace('  brief: ops/brief', `  ${badYaml}\n  brief: ops/brief`);
+    assert.throws(() => compile({ yamlText: doc, baseDir: dir }), /proof_tests_invalid/, badYaml);
+  }
+});
+
+test('hasExplicitNodeProofTests validates proofTests, check option arity, and shell-safe packageTestScript', async () => {
+  const compiler = await import('./config-compiler.mjs');
+  assert.equal(typeof compiler.hasExplicitNodeProofTests, 'function');
+  const has = compiler.hasExplicitNodeProofTests;
+
+  // Null/undefined/empty edge cases fail closed without throwing.
+  for (const empty of [undefined, null, {}, { profile: null, packageTestScript: null }, { profile: {} }]) {
+    assert.equal(has(empty), false, JSON.stringify(empty));
+  }
+
+  // (a) Valid profile.proofTests returns true; invalid profile.proofTests fails closed without falling back.
+  assert.equal(has({ profile: { proofTests: ['a.test.mjs'] } }), true);
+  assert.equal(has({ profile: { proofTests: ['src/a.test.js', 'src/b.cjs'] } }), true);
+  for (const badProof of [[], null, ['../evil.test.mjs'], ['--flag'], ['tests/*.test.mjs'], ['src/unit.test.ts'], ['a.py']]) {
+    assert.equal(
+      has({
+        profile: { proofTests: badProof, checks: [{ argv: ['node', '--test', 'ok.test.mjs'] }] },
+        packageTestScript: 'node --test ok.test.mjs',
+      }),
+      false,
+      `invalid proofTests must not bypass via fallback: ${JSON.stringify(badProof)}`,
+    );
+  }
+
+  // (b) profile.checks option-arity regressions: value-taking flags must consume their operand.
+  const optionArityCases = [
+    ['node', '--test'],
+    ['node', '--test', '--test-name-pattern', 'foo.js'],
+    ['node', '--test', '--test_name_pattern', 'foo.js'],
+    ['node', '--test', '--test_name-pattern', 'foo.js'],
+    ['node', '--test', '--test-skip-pattern', 'skip.js'],
+    ['node', '--test', '--test-reporter', 'spec.js'],
+    ['node', '--test', '--test_reporter', 'spec.js'],
+    ['node', '--test', '--test-reporter-destination', 'out.js'],
+    ['node', '--test', '--test_reporter_destination', 'out.js'],
+    ['node', '--test', '--test-shard', '1/2'],
+    ['node', '--test', '--test-concurrency', '4'],
+    ['node', '--test', '--test-timeout', '5000'],
+    ['node', '--test', '--import', 'preload.js'],
+    ['node', '--test', '--require', 'preload.cjs'],
+    ['node', '--test', '-r', 'preload.cjs'],
+    ['node', '--test', '--loader', 'loader.mjs'],
+    ['node', '--test', '--conditions', 'dev.js'],
+    ['node', '--test', '-C', 'dev.js'],
+    ['node', '--test', '--env-file', 'env.js'],
+    ['node', '--test', '--env_file', 'env.js'],
+    ['node', '--test', '--test-name-pattern=foo.js'],
+    ['node', '--test', '--test_name_pattern=foo.js'],
+    ['node', '--test', '--test-only'],
+    ['node', '--test', '--test-name-pattern'],
+    ['node', '--test', '--'],
+    ['node', '--test', '--', '--test-name-pattern', 'foo.js'],
+    ['node', '--test', '--', '--test-only', 'a.test.mjs'],
+    ['node', '--test', 42, 'a.test.mjs'],
+    ['node', '--test', 'src/unit.test.ts'],
+    ['node', '--test', 'tests/*.test.mjs'],
+    ['node', '--test', '>out.js'],
+    ['node', '--test', '<in.js'],
+    ['node', '--test', '../evil.test.mjs'],
+    ['node', '--test', '/abs/a.test.mjs'],
+    ['node', '--test', 'tests/'],
+    ['node', '--test', 'a.test.mjs', '../evil.test.mjs'],
+    ['npm', 'test'],
+    ['node', 'scripts/run.mjs'],
+  ];
+  for (const argv of optionArityCases) {
+    assert.equal(has({ profile: { checks: [{ argv }] } }), false, JSON.stringify(argv));
+  }
+  // Non-node check recipes (recipe-level or inherited from profile) do not count.
+  assert.equal(has({ profile: { checks: [{ l1Profile: 'python-node', argv: ['node', '--test', 'a.test.mjs'] }] } }), false);
+  assert.equal(has({ profile: { l1Profile: 'python-node', checks: [{ argv: ['node', '--test', 'a.test.mjs'] }] } }), false);
+
+  // Valid explicit check recipes.
+  const validArgvCases = [
+    ['node', '--test', 'a.test.mjs'],
+    ['node', '--test', 'board_pipeline/config-compiler.test.mjs', 'ops/factory-enqueue.test.mjs'],
+    ['node', '--test', '--test-name-pattern', 'foo.js', 'bar.test.mjs'],
+    ['node', '--test', '--test_name_pattern', 'foo.js', 'bar.test.mjs'],
+    ['node', '--test', '--test-name-pattern=foo', 'bar.test.js'],
+    ['node', '--test', '-r', 'setup.cjs', '--test-reporter', 'spec', 'tests/unit.test.mjs'],
+    ['node', '--test', '--test-only', 'a.test.mjs'],
+    ['node', '--test', '--', 'a.test.mjs'],
+  ];
+  for (const argv of validArgvCases) {
+    assert.equal(has({ profile: { checks: [{ argv }] } }), true, JSON.stringify(argv));
+    // Repeated invocation is deterministic.
+    assert.equal(has({ profile: { checks: [{ argv }] } }), true, `repeat ${JSON.stringify(argv)}`);
+  }
+  // Any node check inside profile.checks may supply the explicit positional test path, even after non-test checks.
+  assert.equal(
+    has({ profile: { checks: [{ argv: ['npm', 'run', 'lint'] }, { l1Profile: 'node', argv: ['node', '--test', 'a.test.mjs'] }] } }),
+    true,
+  );
+  assert.equal(
+    has({ profile: { l1Profile: 'node', checks: [{ argv: ['npm', 'run', 'lint'] }, { argv: ['node', '--test', 'a.test.mjs'] }] } }),
+    true,
+  );
+  assert.equal(
+    has({ profile: { checks: [{ l1Profile: 'tla-node', argv: ['node', 'specs/tla/check.mjs'] }, { l1Profile: 'node', argv: ['node', '--test', 'a.test.mjs'] }] } }),
+    true,
+  );
+
+  // (c) packageTestScript shell redirection / operator / Unicode whitespace / glob / arity regressions.
+  const badScripts = [
+    '',
+    'node --test',
+    'node --test   ',
+    'node --test \t  ',
+    'vitest run a.test.mjs',
+    'node --test >out.js',
+    'node --test 2>out.js',
+    'node --test <in.js',
+    'node --test a.test.mjs >out.js',
+    'node --test | cat a.test.mjs',
+    'node --test a.test.mjs | cat',
+    'node --test ; echo a.test.mjs',
+    'node --test && echo a.test.mjs',
+    'node --test || true',
+    'node --test $TEST_FILE',
+    'node --test $(echo a.test.mjs)',
+    'node --test `echo a.test.mjs`',
+    'node --test # a.test.mjs',
+    'node --test "a.test.mjs"',
+    "node --test 'a.test.mjs'",
+    'node --test a.test.mjs\nrm -rf /',
+    'node --test ~/a.test.mjs',
+    'node --test --test-name-pattern=x\u00a0foo.js',
+    'node --test a.test.mjs\u00a0b.test.mjs',
+    'node --test a.test.mjs\u2028b.test.mjs',
+    'node --test a.test.mjs\u3000b.test.mjs',
+    'node --test a.test.mjs\ufeff',
+    'node --test --test-name-pattern foo.js',
+    'node --test --test_name_pattern foo.js',
+    'node --test --',
+    'node --test -- -a.test.mjs',
+    'node --test -- -*.test.mjs',
+    'node --test -- --test-name-pattern foo.js',
+    'node --test -- --test-only a.test.mjs',
+    'node --test -r setup.js',
+    'node --test ../a.test.mjs',
+    'node --test ../*.test.mjs',
+    'node --test /abs/a.test.mjs',
+    'node --test ./a.test.mjs',
+    'node --test ./*.test.mjs',
+    'node --test -a/*.test.mjs',
+    'node --test *.test.mjs',
+    'node --test tests/**/*.test.mjs',
+    'node --test tests/*.test.ts',
+    'node --test src/unit.test.ts',
+    'node --test tests/',
+    'node --test tests/*',
+    'node --test tests/*.py',
+    'node --test tests/[a].test.mjs',
+    'node --test tests/a?.test.mjs',
+    'node --test tests/{a,b}.test.mjs',
+    'node --test a//*.test.mjs',
+    'node --test a.test.mjs ../bad.test.mjs',
+  ];
+  for (const script of badScripts) {
+    assert.equal(has({ profile: { checks: [{ argv: ['node', '--test'] }] }, packageTestScript: script }), false, JSON.stringify(script));
+  }
+
+  // Valid shell-safe literal test paths and globs in packageTestScript must also pass approvedTests/nodeTestArgv.
+  const validScripts = [
+    'node --test a.test.mjs',
+    'node --test board_pipeline/config-compiler.test.mjs ops/factory-enqueue.test.mjs',
+    'node --test ops/local/*.test.mjs',
+    'node --test tests/*.test.js tests/*.test.cjs',
+    'node --test a.test.mjs  ops/local/*.test.mjs',
+  ];
+  const tracked = [
+    'a.test.mjs',
+    'board_pipeline/config-compiler.test.mjs',
+    'ops/factory-enqueue.test.mjs',
+    'ops/local/one.test.mjs',
+    'tests/one.test.js',
+    'tests/two.test.cjs',
+  ].join('\0');
+  for (const script of validScripts) {
+    assert.equal(has({ profile: { checks: [{ argv: ['node', '--test'] }] }, packageTestScript: script }), true, script);
+    const git = async (...args) => args[0] === 'show' ? JSON.stringify({ scripts: { test: script } }) : tracked;
+    const selected = await approvedTests(
+      {},
+      { base_sha: sha },
+      git,
+      { changedPaths: [], affectedTests: [] },
+      { argv: ['node', '--test'] },
+    );
+    assert.ok(selected.length > 0, `approvedTests oracle must accept: ${script}`);
+  }
+
+  // Valid shell-safe packageTestScript forms with extra ASCII whitespace, options, and `--` terminator.
+  const validExtendedScripts = [
+    'node --test  a.test.mjs',
+    'node --test a.test.mjs ',
+    'node --test \t a.test.mjs \t ops/local/*.test.mjs\t',
+    'node --test -- tests/a.test.mjs',
+    'node --test -- tests/*.test.mjs',
+    'node --test --test-concurrency=4 tests/a.test.mjs',
+    'node --test --test-name-pattern foo.js tests/a.test.mjs',
+    'node --test --test_name_pattern foo.js tests/a.test.mjs',
+  ];
+  for (const script of validExtendedScripts) {
+    assert.equal(has({ profile: { checks: [{ argv: ['node', '--test'] }] }, packageTestScript: script }), true, JSON.stringify(script));
+  }
 });

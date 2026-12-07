@@ -99,14 +99,48 @@ function openRowJournal(db) {
   };
 }
 
+// Read all checksummed decision heads (active, superseded, revoked) without
+// ever creating or migrating the database.
+export function readAllUnifiedRows(dbPath) {
+  if (typeof dbPath !== 'string' || dbPath === '') throw err('unified_ledger_path_invalid');
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return openSqliteLedgerJournal(db).entries(DECISIONS).map(record => record.row);
+  } finally { db.close(); }
+}
+
 // Read the checksummed heads, not the mutable projection. Never create or
 // migrate a database while resolving inputs for an attempt or v1 snapshot.
 export function readActiveUnifiedRows(dbPath) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return openSqliteLedgerJournal(db).entries(DECISIONS)
-      .map(record => record.row).filter(row => row.status === 'active');
-  } finally { db.close(); }
+  return readAllUnifiedRows(dbPath).filter(row => row.status === 'active');
+}
+
+// Deterministic SHA-256 hex digest over canonical JSON of active rows sorted by id.
+export function computeLedgerDigest(rowsOrDbPath) {
+  let rows;
+  if (typeof rowsOrDbPath === 'string') rows = readActiveUnifiedRows(rowsOrDbPath);
+  else if (Array.isArray(rowsOrDbPath)) rows = rowsOrDbPath;
+  else throw err('unified_ledger_input_invalid');
+
+  const active = [];
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) {
+      throw err('unified_ledger_input_invalid');
+    }
+    if (row.status !== 'active') continue;
+    active.push({
+      id: row.id ?? '',
+      scope: row.scope ?? '',
+      topic: row.topic ?? '',
+      decision: row.decision ?? '',
+      rationale: row.rationale ?? '',
+      applicability: row.applicability ?? '',
+      approved_by: row.approved_by ?? '',
+      approved_at: row.approved_at ?? '',
+    });
+  }
+  active.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return canonicalDigest(active);
 }
 
 const ruleText = row => row.topic === row.decision ? row.topic : `${row.topic}: ${row.decision}`;

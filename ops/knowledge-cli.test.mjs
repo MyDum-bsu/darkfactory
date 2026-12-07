@@ -675,3 +675,77 @@ test('package.json: v1.2.0 release version, test suites and operator scripts are
       `scripts.test must register ${suite}`);
   }
 });
+
+test('df-decisions revoke and verify-quote verify exact quotes, reject paraphrases, and fail closed after revocation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-decisions-v17-'));
+  try {
+    const vault = join(dir, 'vault');
+    const worktree = join(dir, 'worktree');
+    await mkdir(vault, { mode: 0o700 });
+    await mkdir(worktree, { mode: 0o700 });
+    const dbPath = join(vault, 'ledger.db');
+
+    const decisionText = 'Keep diagnostic output in JSON lines.';
+    const proposal = await runJson(DECISIONS_CLI, [
+      'propose', '--db', dbPath, '--scope', 'project:demo', '--topic', 'diagnostics',
+      '--decision', decisionText,
+      '--rationale', JSON.stringify({
+        source: 'owner-portfolio',
+        portfolio_id: 'D-20',
+        date: '2026-12-01',
+        supersedes: null,
+        sha256: sha256(decisionText),
+      }),
+      '--applicability', 'reversible', '--by', 'cto', '--json',
+    ]);
+    const active = await runJson(DECISIONS_CLI, [
+      'approve', '--db', dbPath, '--id', proposal.proposal_id, '--by', 'owner', '--json',
+    ]);
+
+    const verified = await runJson(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', 'D-20', '--quote', 'JSON lines',
+      '--project', 'demo', '--by', 'owner', '--json',
+    ]);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.decisionId, active.id);
+    assert.equal(verified.portfolioId, 'D-20');
+    assert.equal(verified.matchType, 'substring');
+
+    const paraphrase = await runCli(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', active.id, '--quote', 'json lines',
+      '--project', 'demo', '--by', 'owner', '--json',
+    ]);
+    assert.equal(paraphrase.code, 1);
+    assert.deepEqual(JSON.parse(paraphrase.stdout), { ok: false, reason: 'quote_not_verbatim' });
+
+    const wrongScope = await runCli(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', active.id, '--quote', decisionText,
+      '--project', 'other', '--by', 'owner', '--json',
+    ]);
+    assert.equal(wrongScope.code, 1);
+    assert.deepEqual(JSON.parse(wrongScope.stdout), { ok: false, reason: 'scope_mismatch' });
+
+    const revoked = await runJson(DECISIONS_CLI, [
+      'revoke', '--db', dbPath, '--id', active.id, '--by', 'owner',
+      '--worktree', worktree, '--json',
+    ]);
+    assert.equal(revoked.status, 'revoked');
+    assert.equal(revoked.revoked_by, 'owner');
+
+    const afterRevoke = await runCli(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', active.id, '--quote', decisionText,
+      '--project', 'demo', '--by', 'owner', '--json',
+    ]);
+    assert.equal(afterRevoke.code, 1);
+    assert.deepEqual(JSON.parse(afterRevoke.stdout), { ok: false, reason: 'decision_revoked' });
+
+    const repeatRevoke = await runCli(DECISIONS_CLI, [
+      'revoke', '--db', dbPath, '--id', active.id, '--by', 'owner',
+      '--worktree', worktree, '--json',
+    ]);
+    assert.equal(repeatRevoke.code, 2);
+    assert.match(repeatRevoke.stderr, /owner_twin_decision_not_active/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

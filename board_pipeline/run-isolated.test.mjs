@@ -2181,3 +2181,83 @@ test("portable transport propagates notStarted on hc feedback and fails fast whe
   const obs = await transport.observeTurn({ runtimeId, after: 1, attempt });
   assert.deepEqual(obs, { turnSeq: 2, completed: false, state: "exited", exitCode: 0, workerStoppedEvidence: true });
 });
+
+test('resolvePolicyGitAuthor resolves policy and env identity and fails closed on malformed config', async () => {
+  const mod = await import('./run-isolated.mjs');
+  assert.equal(typeof mod.resolveGitIdentity, 'function');
+  assert.equal(typeof mod.resolvePolicyGitAuthor, 'function');
+
+  assert.equal(mod.resolvePolicyGitAuthor({}, {}), undefined);
+  assert.equal(mod.resolvePolicyGitAuthor(null, {}), undefined);
+  assert.equal(mod.resolvePolicyGitAuthor({}, { DF_GIT_COMMITTER_NAME: 'Bot' }), undefined);
+  assert.deepEqual(
+    mod.resolvePolicyGitAuthor({ gitAuthor: { name: 'Policy Op', email: 'op@example.org' } }, {
+      DF_GIT_AUTHOR_NAME: 'Env Op',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+    }),
+    {
+      name: 'Policy Op',
+      email: 'op@example.org',
+      committerName: 'Policy Op',
+      committerEmail: 'op@example.org',
+    },
+  );
+  assert.deepEqual(
+    mod.resolvePolicyGitAuthor({}, {
+      DF_GIT_AUTHOR_NAME: 'Env Op',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+      DF_GIT_COMMITTER_NAME: 'Env Bot',
+      DF_GIT_COMMITTER_EMAIL: 'bot@example.org',
+    }),
+    {
+      name: 'Env Op',
+      email: 'env@example.org',
+      committerName: 'Env Bot',
+      committerEmail: 'bot@example.org',
+    },
+  );
+  for (const bad of [null, { name: '', email: 'a@b' }, { name: 'Bad\nOp', email: 'a@b' }, { name: 'Bad\u0085Op', email: 'a@b' }, { name: 'Bad\u2028Op', email: 'a@b' }]) {
+    assert.throws(
+      () => mod.resolvePolicyGitAuthor({ gitAuthor: bad }, {}),
+      error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+    );
+  }
+
+  assert.equal(typeof mod.controllerGitEnv, 'function');
+  const ambient = {
+    PATH: '/usr/bin',
+    GIT_AUTHOR_NAME: 'Stale A',
+    GIT_AUTHOR_EMAIL: 'stale-a@example.org',
+    GIT_COMMITTER_NAME: 'Stale C',
+    GIT_COMMITTER_EMAIL: 'stale-c@example.org',
+  };
+  const cleanGitEnv = mod.controllerGitEnv(ambient);
+  assert.deepEqual(cleanGitEnv, {
+    PATH: '/usr/bin',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  });
+  assert.equal(ambient.GIT_COMMITTER_EMAIL, 'stale-c@example.org');
+  assert.deepEqual(mod.controllerGitEnv(null), {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  });
+});
+
+test('run-isolated rejects malformed policy.gitAuthor at load and wires gitAuthor into runtime and integration queue', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'git-author-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'policy.json');
+  for (const gitAuthor of [null, { name: '', email: 'op@example.org' }, { name: 'Bad\nName', email: 'op@example.org' }, { name: 'Bad\u0085Name', email: 'op@example.org' }]) {
+    await writeFile(file, JSON.stringify({ gitAuthor, route: {} }));
+    await assert.rejects(
+      exec(process.execPath, [join(import.meta.dirname, 'run-isolated.mjs'), '--execute', '--policy', file, '--state', root]),
+      error => /git_author_invalid/.test(error.stderr),
+    );
+  }
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /const gitAuthor = resolvePolicyGitAuthor\(p, process\.env\)/);
+  assert.match(source, /env: controllerGitEnv\(\)/);
+  assert.match(source, /createWorkerRuntime\(\{ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p\.maxCompactions, gitAuthor \}\)/);
+  assert.match(source, /localIntegrationQueue\(\{ git, branch: integrationBranch \?\? 'darkfactory\/integration',\s*\n?\s*slotBranch: p\.profiles\[route\.checkProfile\]\.branch, gitAuthor \}\)/);
+});

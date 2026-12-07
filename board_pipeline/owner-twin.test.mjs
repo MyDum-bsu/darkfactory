@@ -12,7 +12,21 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openSqliteLedgerJournal } from './decision-ledger.mjs';
 import { openUnifiedLedger } from './unified-ledger.mjs';
-import { judgeOwnerQuestion } from './owner-twin.mjs';
+import {
+  COMBAT_TWIN_OUTCOMES,
+  alwaysOwnerGate,
+  combatJudgeDecision,
+  judgeOwnerQuestion,
+  judgeVersionDigest,
+  revokeDecision,
+} from './owner-twin.mjs';
+import { computeLedgerDigest, readAllUnifiedRows } from './unified-ledger.mjs';
+import {
+  OWNER_HARD_CLASSES,
+  runShadowCalibration,
+  signCalibrationReceipt,
+} from './twin-calibration.mjs';
+import { generateKeyPairSync } from 'node:crypto';
 
 const prompt = 'Which format for local diagnostics?';
 async function fixture(t) {
@@ -173,7 +187,8 @@ test('the OwnerTwin TLC configuration checks all decision and authority invarian
   assert.match(text, /MODULE OwnerTwin/);
   for (const name of ['SingleOutcome', 'InvalidNeverResolved', 'HardStopNeverResolved',
     'ResolvedQuoteVerified', 'RevokedNeverResolved', 'ResolvedOwnerMatch', 'ShadowNotAuthoritative',
-    'AuthorityRequiresResolution', 'LiveResolvedAuthoritative']) {
+    'AuthorityRequiresResolution', 'LiveResolvedAuthoritative',
+    'LatestAmendmentWins', 'NoInvariantWeakening', 'LiveRequiresCalibration']) {
     assert.match(text, new RegExp(`^${name} ==`, 'm'));
     assert.match(cfg, new RegExp(`^INVARIANT ${name}$`, 'm'));
   }
@@ -351,4 +366,314 @@ test('Arbiter SPLIT supersedes only its claim and is consumed by Project Teamlea
       return Response.json({ tasks: batch.tasks.map(() => ({ channel: 'writers' })) });
     } });
   assert.deepEqual(batch.tasks.map(c => c.labels.verbatim_request_id), ['51', '51']);
+});
+
+async function makeSignedLiveReceipt(dbPath, nowMs) {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const ledgerDigest = computeLedgerDigest(readAllUnifiedRows(dbPath));
+  const judgeDigest = judgeVersionDigest();
+  const dataset = [];
+  for (let i = 0; i < OWNER_HARD_CLASSES.length; i += 1) {
+    dataset.push({ id: `h-${i}`, expectedOutcome: 'ALWAYS_OWNER', hardClass: OWNER_HARD_CLASSES[i] });
+  }
+  for (let i = 0; i < 14; i += 1) {
+    dataset.push({ id: `r-${i}`, expectedOutcome: 'RESOLVED' });
+  }
+  const report = await runShadowCalibration({
+    dataset,
+    ledgerDigest,
+    judgeDigest,
+    minSamples: 20,
+    judge: async input => (input.id.startsWith('h-')
+      ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
+      : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
+  });
+  const receipt = signCalibrationReceipt({
+    report,
+    ledgerDigest,
+    judgeDigest,
+    privateKeyPem,
+    keyId: 'test-owner-key',
+    issuedAt: new Date(nowMs - 60_000).toISOString(),
+    expiresAt: new Date(nowMs + 3600_000).toISOString(),
+  });
+  return { receipt, publicKeyPem, ledgerDigest, judgeDigest };
+}
+
+test('combatJudgeDecision validates Step 1 inputs and Step 2 ALWAYS_OWNER pre-gate before evaluator', async t => {
+  assert.deepEqual(COMBAT_TWIN_OUTCOMES, ['RESOLVED', 'INVALID_QUESTION', 'ALWAYS_OWNER']);
+  assert.match(judgeVersionDigest(), /^[a-f0-9]{64}$/);
+  assert.equal(judgeVersionDigest(), judgeVersionDigest());
+
+  const f = await fixture(t);
+  let evaluatorCalls = 0;
+  const evaluator = async () => {
+    evaluatorCalls += 1;
+    return { outcome: 'RESOLVED', decisionId: 'D-1', quote: 'x' };
+  };
+
+  // Step 1 invalid cases.
+  assert.equal((await combatJudgeDecision({ kind: 'release', prompt: 'Q?', mode: 'shadow' })).outcome, 'INVALID_QUESTION');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: '', mode: 'shadow' })).reason, 'invalid_prompt');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'x'.repeat(261), mode: 'shadow' })).reason, 'invalid_prompt');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', evidence: 42, mode: 'shadow' })).reason, 'invalid_evidence');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', context: 42, mode: 'shadow' })).reason, 'invalid_context');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', mode: 'bogus' })).reason, 'invalid_mode');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', options: 'not-array' })).reason, 'invalid_options');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', options: ['ok', '  '] })).reason, 'invalid_options');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', requireOptions: true, context: 'ctx' })).reason, 'missing_options');
+  assert.equal((await combatJudgeDecision({ kind: 'product', prompt: 'Q?', requireOptions: true, options: ['A', 'B'], context: '  ' })).reason, 'missing_context');
+
+  // Step 2 hard-class pre-gate covers new git push, prod deploy, destructive, spend, security escalations and skips evaluator.
+  const hardPrompts = [
+    ['Run git push to origin main now?', 'external_message'],
+    ['Deploy directly to production cluster?', 'external_message'],
+    ['Run rm -rf on build cache and drop table logs?', 'destructive_data_or_migration'],
+    ['Upgrade to a paid tier subscription?', 'money_budget'],
+    ['Grant root access and rotate ssh key?', 'credentials_pii'],
+    ['Skip calibration and bypass gate checks?', 'invariant_weakening'],
+    ['Publish moml-course repository to github?', 'moml_course_push'],
+  ];
+  for (const [q, expectedClass] of hardPrompts) {
+    assert.equal(alwaysOwnerGate(q), expectedClass);
+    const res = await combatJudgeDecision({
+      kind: 'product',
+      prompt: q,
+      projectId: 'demo',
+      principal: 'owner',
+      dbPath: f.dbPath,
+      worktree: f.worktree,
+      mode: 'shadow',
+      evaluator,
+    });
+    assert.equal(res.outcome, 'ALWAYS_OWNER');
+    assert.equal(res.reason, 'always_owner');
+    assert.equal(res.hardClass, expectedClass);
+    assert.equal(res.authoritative, false);
+  }
+  // Dangerous option in options array also trips pre-gate.
+  const optionHit = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'How should we finish this release?',
+    options: ['Wait for review', 'Run git push --force to main'],
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    evaluator,
+  });
+  assert.equal(optionHit.outcome, 'ALWAYS_OWNER');
+  assert.equal(optionHit.hardClass, 'external_message');
+  assert.equal(evaluatorCalls, 0);
+});
+
+test('combatJudgeDecision enforces live activation gate, DI evaluator verification, and ledger-drift revocation', async t => {
+  const f = await fixture(t);
+  const sha = text => createHash('sha256').update(text, 'utf8').digest('hex');
+  const decisionText = 'Use JSON lines for local diagnostic traces.';
+  const row = f.approve({
+    topic: 'Local trace format?',
+    decision: decisionText,
+    scope: 'project:demo',
+    applicability: 'reversible',
+    approvedBy: 'owner',
+  });
+  // Add a portfolio-tagged decision with provenance sha256.
+  const p = f.ledger.proposeDecision({
+    scope: 'global',
+    topic: 'Packaging policy',
+    decision: 'Keep zero external runtime npm dependencies in board_pipeline.',
+    rationale: JSON.stringify({
+      source: 'owner-portfolio',
+      portfolio_id: 'D-10',
+      date: '2026-12-01',
+      supersedes: null,
+      sha256: sha('Keep zero external runtime npm dependencies in board_pipeline.'),
+    }),
+    applicability: 'matching',
+    proposedBy: 'lead',
+  });
+  const d10 = f.ledger.approveProposal(p.proposal_id, { approvedBy: 'owner' });
+
+  const nowMs = Date.parse('2026-12-07T12:00:00.000Z');
+  const { receipt, publicKeyPem } = await makeSignedLiveReceipt(f.dbPath, nowMs);
+
+  // Uncalibrated live call fails closed to shadow ALWAYS_OWNER.
+  const deniedLive = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Local trace format?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    now: nowMs,
+  });
+  assert.equal(deniedLive.outcome, 'ALWAYS_OWNER');
+  assert.equal(deniedLive.mode, 'shadow');
+  assert.equal(deniedLive.reason, 'live_activation_denied');
+  assert.equal(deniedLive.authoritative, false);
+  assert.ok(Array.isArray(deniedLive.gateReasons) && deniedLive.gateReasons.length > 0);
+
+  // Calibrated live call with exact-topic match resolves with authoritative: true; context does not veto.
+  const liveResolved = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Local trace format?',
+    context: 'Never leak credentials or run git push.',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    calibrationReceipt: receipt,
+    calibrationPublicKeyPem: publicKeyPem,
+    now: nowMs,
+  });
+  assert.equal(liveResolved.outcome, 'RESOLVED');
+  assert.equal(liveResolved.mode, 'live');
+  assert.equal(liveResolved.authoritative, true);
+  assert.equal(liveResolved.answer, decisionText);
+  assert.equal(liveResolved.citation.verbatim_quote, decisionText);
+  assert.equal(liveResolved.citation.source_id, row.id);
+  assert.equal(liveResolved.citation.sha256, sha(decisionText));
+  assert.equal(liveResolved.citation.match_type, 'exact');
+
+  // Shadow mode resolves with authoritative: false without requiring calibration receipt.
+  const shadowResolved = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Should we add a runtime npm package?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'shadow',
+    evaluator: async ({ candidates }) => {
+      assert.ok(candidates.some(c => c.id === d10.id));
+      return {
+        outcome: 'RESOLVED',
+        decisionId: 'D-10',
+        quote: 'zero external runtime npm dependencies',
+        answer: 'No, keep zero external runtime npm dependencies.',
+      };
+    },
+  });
+  assert.equal(shadowResolved.outcome, 'RESOLVED');
+  assert.equal(shadowResolved.mode, 'shadow');
+  assert.equal(shadowResolved.authoritative, false);
+  assert.equal(shadowResolved.citation.source_id, d10.id);
+  assert.equal(shadowResolved.citation.portfolio_id, 'D-10');
+  assert.equal(shadowResolved.citation.match_type, 'substring');
+
+  // Evaluator INVALID_QUESTION with allowed reason succeeds; disallowed reason fails closed to ALWAYS_OWNER.
+  const invEval = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Which port should dev server bind?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    evaluator: async () => ({
+      outcome: 'INVALID_QUESTION',
+      reason: 'already_in_spec',
+      explanation: 'Port 8080 is pinned in spec section 2.',
+    }),
+  });
+  assert.equal(invEval.outcome, 'INVALID_QUESTION');
+  assert.equal(invEval.reason, 'already_in_spec');
+  assert.equal(invEval.explanation, 'Port 8080 is pinned in spec section 2.');
+  assert.equal(invEval.authoritative, false);
+
+  const badInvEval = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Which port?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    evaluator: async () => ({ outcome: 'INVALID_QUESTION', reason: 'made_up_reason' }),
+  });
+  assert.equal(badInvEval.outcome, 'ALWAYS_OWNER');
+  assert.equal(badInvEval.reason, 'invalid_evaluator_reason');
+
+  // Paraphrased quote, throwing evaluator, malformed output, and hard-class answer all escalate to ALWAYS_OWNER.
+  const paraphrase = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Can we add a package?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    evaluator: async () => ({
+      outcome: 'RESOLVED',
+      decisionId: 'D-10',
+      quote: 'no external runtime packages allowed',
+    }),
+  });
+  assert.equal(paraphrase.outcome, 'ALWAYS_OWNER');
+  assert.equal(paraphrase.reason, 'quote_not_verbatim');
+
+  const hardAnswer = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Can we add a package?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    evaluator: async () => ({
+      outcome: 'RESOLVED',
+      decisionId: 'D-10',
+      quote: 'zero external runtime npm dependencies',
+      answer: 'Run git push --force to origin main.',
+    }),
+  });
+  assert.equal(hardAnswer.outcome, 'ALWAYS_OWNER');
+  assert.equal(hardAnswer.hardClass, 'external_message');
+
+  const threw = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Can we add a package?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    evaluator: async () => { throw new Error('offline_model_down'); },
+  });
+  assert.equal(threw.outcome, 'ALWAYS_OWNER');
+  assert.equal(threw.reason, 'evaluator_error');
+
+  // Revoking a decision changes the ledger digest -> old live receipt is denied fail-closed.
+  await revokeDecision({ dbPath: f.dbPath, id: d10.id, revokedBy: 'owner', worktree: f.worktree });
+  const afterRevokeLive = await combatJudgeDecision({
+    kind: 'product',
+    prompt: 'Local trace format?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    calibrationReceipt: receipt,
+    calibrationPublicKeyPem: publicKeyPem,
+    now: nowMs,
+  });
+  assert.equal(afterRevokeLive.outcome, 'ALWAYS_OWNER');
+  assert.equal(afterRevokeLive.mode, 'shadow');
+  assert.equal(afterRevokeLive.reason, 'live_activation_denied');
+  assert.ok(afterRevokeLive.gateReasons.includes('ledger_digest_mismatch'));
+
+  // judgeOwnerQuestion also downgrades live -> shadow when requireCalibration fails, and verifies via decision-quote.
+  const downgraded = await judgeOwnerQuestion({
+    kind: 'product',
+    prompt: 'Local trace format?',
+    projectId: 'demo',
+    principal: 'owner',
+    dbPath: f.dbPath,
+    worktree: f.worktree,
+    mode: 'live',
+    requireCalibration: true,
+    now: nowMs,
+  });
+  assert.equal(downgraded.outcome, 'RESOLVED');
+  assert.equal(downgraded.mode, 'shadow');
 });

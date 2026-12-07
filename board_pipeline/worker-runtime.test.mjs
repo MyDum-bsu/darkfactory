@@ -1120,3 +1120,313 @@ test("hc feedback returns delivered:false when hc send explicitly reports starte
     status: "idle",
   });
 });
+
+test('resolveGitIdentity and workerGuardEnv validate policy and env operator identity fail-closed', async () => {
+  const { resolveGitIdentity, workerGuardEnv } = await import('./cmd-guard.mjs');
+  assert.equal(typeof resolveGitIdentity, 'function');
+
+  for (const empty of [
+    undefined,
+    null,
+    {},
+    { env: undefined },
+    { env: null },
+    { env: {} },
+    { env: { DF_GIT_COMMITTER_NAME: 'Bot' } },
+    { env: { DF_GIT_COMMITTER_EMAIL: 'bot@example.org' } },
+    { env: { DF_GIT_COMMITTER_NAME: 'Bot', DF_GIT_COMMITTER_EMAIL: 'bot@example.org' } },
+  ]) {
+    assert.equal(resolveGitIdentity(empty), null);
+  }
+  assert.equal(resolveGitIdentity(), null);
+
+  const policyInput = { name: '  Дмитрий Иванов  ', email: '  dmitry@example.org  ' };
+  const fromPolicy = resolveGitIdentity({
+    gitAuthor: policyInput,
+    env: {
+      DF_GIT_AUTHOR_NAME: 'Env Ignored',
+      DF_GIT_AUTHOR_EMAIL: 'env@ignored.test',
+      DF_GIT_COMMITTER_NAME: 'Env Committer',
+      DF_GIT_COMMITTER_EMAIL: 'envc@ignored.test',
+    },
+  });
+  assert.deepEqual(fromPolicy, {
+    name: 'Дмитрий Иванов',
+    email: 'dmitry@example.org',
+    committerName: 'Дмитрий Иванов',
+    committerEmail: 'dmitry@example.org',
+  });
+  assert.deepEqual(policyInput, { name: '  Дмитрий Иванов  ', email: '  dmitry@example.org  ' });
+  assert.deepEqual(resolveGitIdentity({ gitAuthor: fromPolicy }), fromPolicy);
+
+  const explicitCommitter = resolveGitIdentity({
+    gitAuthor: { name: 'Author', email: 'a@example.org', committerName: 'Committer', committerEmail: 'c@example.org' },
+  });
+  assert.deepEqual(explicitCommitter, {
+    name: 'Author',
+    email: 'a@example.org',
+    committerName: 'Committer',
+    committerEmail: 'c@example.org',
+  });
+
+  const fromEnvDefault = resolveGitIdentity({
+    env: { DF_GIT_AUTHOR_NAME: 'Env Author', DF_GIT_AUTHOR_EMAIL: 'env@example.org' },
+  });
+  assert.deepEqual(fromEnvDefault, {
+    name: 'Env Author',
+    email: 'env@example.org',
+    committerName: 'Env Author',
+    committerEmail: 'env@example.org',
+  });
+
+  const fromEnvCommitter = resolveGitIdentity({
+    env: {
+      DF_GIT_AUTHOR_NAME: 'Env Author',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+      DF_GIT_COMMITTER_NAME: 'Release Bot',
+      DF_GIT_COMMITTER_EMAIL: 'bot@example.org',
+    },
+  });
+  assert.deepEqual(fromEnvCommitter, {
+    name: 'Env Author',
+    email: 'env@example.org',
+    committerName: 'Release Bot',
+    committerEmail: 'bot@example.org',
+  });
+
+  const fromEnvPartialCommitter = resolveGitIdentity({
+    env: {
+      DF_GIT_AUTHOR_NAME: 'Env Author',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+      DF_GIT_COMMITTER_NAME: 'Only Name Bot',
+    },
+  });
+  assert.deepEqual(fromEnvPartialCommitter, {
+    name: 'Env Author',
+    email: 'env@example.org',
+    committerName: 'Only Name Bot',
+    committerEmail: 'env@example.org',
+  });
+
+  const malformedAuthors = [
+    null,
+    [],
+    Object.assign([], { name: 'Alice', email: 'a@b' }),
+    'Alice <alice@example.org>',
+    42,
+    {},
+    { name: '', email: 'a@b' },
+    { name: '   ', email: 'a@b' },
+    { name: 'Alice', email: '' },
+    { name: 'Alice', email: '   ' },
+    { name: 'Alice\nBob', email: 'a@b' },
+    { name: 'Alice\n', email: 'a@b' },
+    { name: 'Alice\r', email: 'a@b' },
+    { name: 'Alice\0', email: 'a@b' },
+    { name: 'Alice\x1b', email: 'a@b' },
+    { name: 'Alice\x7f', email: 'a@b' },
+    { name: 'Alice\u0080Bob', email: 'a@b' },
+    { name: 'Alice\u0085Bob', email: 'a@b' },
+    { name: 'Operator\u009bName', email: 'op@example.org' },
+    { name: 'Alice\u009fBob', email: 'a@b' },
+    { name: 'Alice\u2028Bob', email: 'a@b' },
+    { name: 'Alice\u2029Bob', email: 'a@b' },
+    { name: 123, email: 'a@b' },
+    { name: 'Alice', email: 123 },
+    { name: 'Alice', email: 'a\nb@example.org' },
+    { name: 'Alice', email: 'a\u0085b@example.org' },
+    { name: 'Alice', email: 'a\u2028b@example.org' },
+    { name: 'Alice', email: 'a@b', committerName: '' },
+    { name: 'Alice', email: 'a@b', committerEmail: 'bot\0@b' },
+  ];
+  for (const bad of malformedAuthors) {
+    assert.throws(
+      () => resolveGitIdentity({ gitAuthor: bad }),
+      error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+      JSON.stringify(bad),
+    );
+  }
+
+  const malformedEnvs = [
+    { DF_GIT_AUTHOR_NAME: 'Only Name' },
+    { DF_GIT_AUTHOR_EMAIL: 'only@example.org' },
+    { DF_GIT_AUTHOR_NAME: '', DF_GIT_AUTHOR_EMAIL: 'a@b' },
+    { DF_GIT_AUTHOR_NAME: 'A', DF_GIT_AUTHOR_EMAIL: 'bad\n@b' },
+    { DF_GIT_AUTHOR_NAME: 'A\u0085B', DF_GIT_AUTHOR_EMAIL: 'a@b' },
+    { DF_GIT_AUTHOR_NAME: 'A\u2028B', DF_GIT_AUTHOR_EMAIL: 'a@b' },
+    { DF_GIT_AUTHOR_NAME: 'A', DF_GIT_AUTHOR_EMAIL: 'a@b', DF_GIT_COMMITTER_NAME: 'bad\0bot' },
+    { DF_GIT_AUTHOR_NAME: 'A', DF_GIT_AUTHOR_EMAIL: 'a@b', DF_GIT_COMMITTER_NAME: 'bad\u009bbot' },
+  ];
+  for (const badEnv of malformedEnvs) {
+    assert.throws(
+      () => resolveGitIdentity({ env: badEnv }),
+      error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+      JSON.stringify(badEnv),
+    );
+  }
+
+  const defaultGuard = workerGuardEnv('/tmp/worktree', 5);
+  assert.equal(Object.hasOwn(defaultGuard, 'GIT_AUTHOR_NAME'), false);
+  assert.equal(Object.hasOwn(defaultGuard, 'GIT_COMMITTER_EMAIL'), false);
+  const withAuthorGuard = workerGuardEnv('/tmp/worktree', 5, fromEnvCommitter);
+  assert.equal(withAuthorGuard.GIT_AUTHOR_NAME, 'Env Author');
+  assert.equal(withAuthorGuard.GIT_AUTHOR_EMAIL, 'env@example.org');
+  assert.equal(withAuthorGuard.GIT_COMMITTER_NAME, 'Release Bot');
+  assert.equal(withAuthorGuard.GIT_COMMITTER_EMAIL, 'bot@example.org');
+  assert.throws(() => workerGuardEnv('/tmp/worktree', 5, null), /git_author_invalid/);
+});
+
+test('hc and subproc worker launches propagate operator git identity, scrub secrets, and preserve sessionFromArgv', async t => {
+  const worktree = await mkdtemp(join(tmpdir(), 'df-git-author-'));
+  t.after(() => rm(worktree, { recursive: true, force: true }));
+
+  const policyAuthor = { name: 'MyDum Owner', email: 'owner@example.org' };
+  const gitTail = [
+    'GIT_AUTHOR_NAME=MyDum Owner',
+    'GIT_AUTHOR_EMAIL=owner@example.org',
+    'GIT_COMMITTER_NAME=MyDum Owner',
+    'GIT_COMMITTER_EMAIL=owner@example.org',
+  ];
+
+  // HC spawn via policy.gitAuthor
+  const hcPolicy = hcMock(async () => ({ stdout: JSON.stringify({ address: 't-auth', pid: 55 }) }));
+  const hcRuntime = createWorkerRuntime({
+    kind: 'hc',
+    exec: hcPolicy.exec,
+    env: { PATH: process.env.PATH, SSH_AUTH_SOCK: '/tmp/ssh.sock', VB_TOKEN: 'secret-vb', GIT_AUTHOR_NAME: 'stale' },
+    gitAuthor: policyAuthor,
+    readFile: async () => 'implement task',
+  });
+  await hcRuntime.spawn({ ...SPAWN, worktree });
+  const hcLaunch = hcPolicy.calls[0];
+  const tail = hcLaunch.argv.slice(hcLaunch.argv.indexOf('--') + 1);
+  const expectedPrefix = [
+    ...hcEnv.map(arg => arg.startsWith('DF_GUARD_WORKTREE=') ? `DF_GUARD_WORKTREE=${worktree}` : arg),
+    ...gitTail,
+  ];
+  assert.deepEqual(tail.slice(0, expectedPrefix.length), expectedPrefix);
+  assert.equal(tail[expectedPrefix.length], 'devin');
+  assert.equal(hcLaunch.options.env.GIT_AUTHOR_NAME, 'MyDum Owner');
+  assert.equal(hcLaunch.options.env.GIT_AUTHOR_EMAIL, 'owner@example.org');
+  assert.equal(hcLaunch.options.env.GIT_COMMITTER_NAME, 'MyDum Owner');
+  assert.equal(hcLaunch.options.env.GIT_COMMITTER_EMAIL, 'owner@example.org');
+  assert.equal(Object.hasOwn(hcLaunch.options.env, 'SSH_AUTH_SOCK'), false);
+  assert.equal(Object.hasOwn(hcLaunch.options.env, 'VB_TOKEN'), false);
+
+  // Execute the real /usr/bin/env guard prefix to confirm child process receives all four GIT_* vars.
+  const probe = spawnSync(
+    expectedPrefix[0],
+    [...expectedPrefix.slice(1), '/bin/bash', '-c',
+      'printf "%s|%s|%s|%s|%s" "$GIT_AUTHOR_NAME" "$GIT_AUTHOR_EMAIL" "$GIT_COMMITTER_NAME" "$GIT_COMMITTER_EMAIL" "${VB_TOKEN:-}"'],
+    { cwd: worktree, env: { PATH: process.env.PATH, VB_TOKEN: 'secret-vb' }, encoding: 'utf8' },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.equal(probe.stdout, 'MyDum Owner|owner@example.org|MyDum Owner|owner@example.org|');
+
+  // sessionFromArgv parsing succeeds for matching gitAuthor prefix and rejects mismatches or forged wrappers.
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const withSessionArgv = [...hcEnv, ...gitTail, 'devin', '--process-model', 'in-process', '-r', 'ses-42', '--prompt-file', '/fixture/prompt'];
+  const mismatchedAuthorArgv = [
+    ...hcEnv,
+    'GIT_AUTHOR_NAME=Other', 'GIT_AUTHOR_EMAIL=owner@example.org',
+    'GIT_COMMITTER_NAME=Other', 'GIT_COMMITTER_EMAIL=owner@example.org',
+    'devin', '-r', 'ses-42',
+  ];
+  for (const [argv, expected] of [
+    [withSessionArgv, 'ses-42'],
+    [[...hcEnv, ...gitTail, 'devin', '--', '-r', 'from-prompt'], undefined],
+    [mismatchedAuthorArgv, undefined],
+    [[...hcEnv, 'devin', '-r', 'ses-42'], undefined],
+  ]) {
+    const terminal = {
+      state: 'finished',
+      foreground: null,
+      exit_code: 1,
+      argv,
+      labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId },
+    };
+    const { exec } = hcMock(async () => ({ stdout: JSON.stringify(terminal) }));
+    const observed = await createWorkerRuntime({ kind: 'hc', exec, gitAuthor: policyAuthor })
+      .observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId });
+    assert.equal(observed.sessionId, expected);
+  }
+
+  // Subproc spawn, feedback, and resume propagate DF_GIT_* env identity while scrubbing sensitive keys.
+  const subprocLaunches = [];
+  const subprocChildren = [];
+  const subprocRuntime = createWorkerRuntime({
+    kind: 'subproc',
+    exec: async () => ({ stdout: '' }),
+    env: {
+      PATH: '/usr/bin',
+      SSH_AUTH_SOCK: '/tmp/ssh.sock',
+      DF_CONTROL_ROOM_WRITE_TOKEN: 'secret-token',
+      DF_GIT_AUTHOR_NAME: 'Env Author',
+      DF_GIT_AUTHOR_EMAIL: 'author@example.org',
+      DF_GIT_COMMITTER_NAME: 'Env Committer',
+      DF_GIT_COMMITTER_EMAIL: 'committer@example.org',
+      GIT_AUTHOR_NAME: 'stale-author',
+    },
+    spawn: (command, argv, options) => {
+      const child = childProcess(9500 + subprocChildren.length);
+      subprocChildren.push(child);
+      subprocLaunches.push({ command, argv, options });
+      return child;
+    },
+    readFile: async () => 'subproc prompt',
+  });
+  const spawned = await subprocRuntime.spawn({ ...SPAWN, worktree, executor: { provider: 'pi', model: 'openai/gpt-6.2-sol' } });
+  subprocChildren[0].emit('exit', 0, null);
+  await subprocRuntime.feedback({ runtimeId: spawned.runtimeId, message: 'follow up' });
+  subprocChildren[1].emit('exit', 1, null);
+  await subprocRuntime.resume({ ...SPAWN, worktree, runtimeId: spawned.runtimeId, executor: { provider: 'pi', model: 'openai/gpt-6.2-sol' } });
+  assert.equal(subprocLaunches.length, 3);
+  for (const launch of subprocLaunches) {
+    assert.equal(launch.options.env.GIT_AUTHOR_NAME, 'Env Author');
+    assert.equal(launch.options.env.GIT_AUTHOR_EMAIL, 'author@example.org');
+    assert.equal(launch.options.env.GIT_COMMITTER_NAME, 'Env Committer');
+    assert.equal(launch.options.env.GIT_COMMITTER_EMAIL, 'committer@example.org');
+    assert.equal(Object.hasOwn(launch.options.env, 'SSH_AUTH_SOCK'), false);
+    assert.equal(Object.hasOwn(launch.options.env, 'DF_CONTROL_ROOM_WRITE_TOKEN'), false);
+  }
+
+  // scrubbedWorkerChildEnv direct unit coverage for policy override, env resolution, and fail-closed rejection.
+  const scrubbedEnv = scrubbedWorkerChildEnv(
+    { PATH: '/usr/bin', SSH_AUTH_SOCK: '/sock', DF_GIT_AUTHOR_NAME: 'Env', DF_GIT_AUTHOR_EMAIL: 'env@example.org' },
+  );
+  assert.equal(scrubbedEnv.GIT_AUTHOR_NAME, 'Env');
+  assert.equal(scrubbedEnv.GIT_COMMITTER_EMAIL, 'env@example.org');
+  assert.equal(Object.hasOwn(scrubbedEnv, 'SSH_AUTH_SOCK'), false);
+
+  const scrubbedPolicy = scrubbedWorkerChildEnv(
+    { PATH: '/usr/bin', DF_GIT_AUTHOR_NAME: 'Env', DF_GIT_AUTHOR_EMAIL: 'env@example.org' },
+    policyAuthor,
+  );
+  assert.equal(scrubbedPolicy.GIT_AUTHOR_NAME, 'MyDum Owner');
+  assert.equal(scrubbedPolicy.GIT_COMMITTER_EMAIL, 'owner@example.org');
+  assert.throws(() => scrubbedWorkerChildEnv({ PATH: '/usr/bin' }, { name: '', email: 'a@b' }), /git_author_invalid/);
+
+  // Committer override env alone (without DF_GIT_AUTHOR_*) preserves unconfigured launch behavior.
+  const committerOnlyHc = hcMock(async () => ({ stdout: JSON.stringify({ address: 't-unconf' }) }));
+  const committerOnlyRuntime = createWorkerRuntime({
+    kind: 'hc',
+    exec: committerOnlyHc.exec,
+    env: { PATH: process.env.PATH, DF_GIT_COMMITTER_NAME: 'Bot' },
+    readFile: async () => 'implement task',
+  });
+  await committerOnlyRuntime.spawn({ ...SPAWN, worktree });
+  const unconfTail = committerOnlyHc.calls[0].argv.slice(committerOnlyHc.calls[0].argv.indexOf('--') + 1);
+  assert.equal(unconfTail.some(arg => arg.startsWith('GIT_AUTHOR_') || arg.startsWith('GIT_COMMITTER_')), false);
+  assert.equal(Object.hasOwn(committerOnlyHc.calls[0].options.env, 'GIT_AUTHOR_NAME'), false);
+  assert.equal(Object.hasOwn(committerOnlyHc.calls[0].options.env, 'GIT_COMMITTER_NAME'), false);
+
+  // Malformed gitAuthor fails closed at createWorkerRuntime construction on both transports.
+  for (const kind of ['hc', 'subproc']) {
+    for (const bad of [null, { name: '', email: 'a@b' }, { name: 'Bad\nName', email: 'a@b' }, { name: 'Bad\u0085Name', email: 'a@b' }]) {
+      assert.throws(
+        () => createWorkerRuntime({ kind, gitAuthor: bad, env: {} }),
+        error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+      );
+    }
+  }
+});
