@@ -239,7 +239,22 @@ test('bash syntax for both scheduled scripts', () => {
   for (const script of [sync, ingest]) invoke('bash', ['-n', script]);
 });
 
-test('telemetry merges dynamic slots in order and contacts rclone only in upload mode', t => {
+const canExecTmpStub = (() => {
+  const probeDir = mkdtempSync(join(tmpdir(), 'df-exec-probe-'));
+  try {
+    const stub = join(probeDir, 'probe');
+    writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    return spawnSync(stub, [], { stdio: 'ignore', timeout: 5000 }).status === 0;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true });
+  }
+})();
+
+const stubTest = canExecTmpStub ? test : (name, fn) => test(name, { skip: 'noexec tmpdir cannot execute fixture stubs' }, fn);
+
+stubTest('telemetry merges dynamic slots in order and contacts rclone only in upload mode', t => {
   const dir = fixture(t), out = join(dir, 'merged'), trace = join(dir, 'upload');
   const env = { PATH: `${dir}:${process.env.PATH}`, DF_STATE_ROOT: dir, TMPDIR: dir, TRACE: trace, DF_TELEMETRY_REMOTE: '' };
   writeFileSync(join(dir, 'rclone'), '#!/bin/sh\nprintf "%s\\n" "$1" "$2" "$4" > "$TRACE"\ncat "$3" >> "$TRACE"\n', { mode: 0o700 });
