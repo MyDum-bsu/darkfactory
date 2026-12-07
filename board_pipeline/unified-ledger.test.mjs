@@ -633,6 +633,7 @@ test('computeLedgerDigest hashes canonical active rows sorted by id and ignores 
     assert.throws(() => computeLedgerDigest(invalid));
   }
   assert.throws(() => computeLedgerDigest([null]), /unified_ledger_input_invalid/);
+  assert.throws(() => computeLedgerDigest([[]]), /unified_ledger_input_invalid/);
 });
 
 test('unified ledger rows integrate end-to-end with verbatim quote verification and latest-amendment resolution', async t => {
@@ -738,7 +739,22 @@ test('unified ledger rows integrate end-to-end with verbatim quote verification 
     decisionId: 'D-1', quote: 'A',
   }), { ok: false, reason: 'decision_superseded', supersededBy: u2 });
   assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { approved_at: '2026-11-20T01:00:00.000Z' }), row(u2, 'D-1', 'B', { approved_at: '2026-11-20T05:00:00.000Z' })], 'D-1').latest.id, u2);
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { date: '2026-11-01' }), row(u2, 'D-1', 'B', { date: '2026-11-10' })], u1).status, 'superseded');
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { date: '2026-11-01' }), row(u2, 'D-2', 'B', { supersedes: u1 })], u1).supersededBy, u2);
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { date: '2026-11-01' }), row(u2, 'D-2', 'B', { status: 'superseded', supersedes: 'D-1' }), row(u3, 'D-3', 'C', { supersedes: 'D-1' })], 'D-1').supersededBy, u3);
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { status: 'superseded', superseded_by: u2 }), row(u2, 'D-1', 'B', { status: 'revoked' })], 'D-1').status, 'revoked');
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { status: 'superseded', superseded_by: u2 }), row(u2, 'D-1', 'B', { status: 'superseded', superseded_by: u1 })], 'D-1').status, 'cycle');
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { scope: 'project:alpha' }), row(u2, 'D-2', 'B', { scope: 'project:alpha', supersedes: 'D-1' })], 'D-1').status, 'superseded');
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { rationale: 'plain text', applicability: undefined })], u1).latest.applicability, '');
+  assert.equal(extractDecisionRecord({ ...row(u1, 'D-1', 'A'), rationale: '{invalid json' }).stored_sha256, null);
+  assert.equal(extractDecisionRecord({ ...row(u1, 'D-1', 'A'), rationale: JSON.stringify({ sha256: 99 }) }).stored_sha256, '99');
+  assert.equal(extractDecisionRecord({ ...row(u1, 'D-1', 'A'), decision: null }).digest_ok, false);
+  assert.equal(extractDecisionRecord([]), null);
+  assert.equal(verifyVerbatimQuote({ rows: [row(u1, 'D-1', 'a'.repeat(4000))], decisionId: 'D-1', quote: 'a'.repeat(4000) }).ok, true);
+  assert.deepEqual(verifyVerbatimQuote({ rows: [row(u1, 'D-1', 'A', { scope: null })], decisionId: 'D-1', quote: 'A' }), { ok: false, reason: 'scope_mismatch' });
+  assert.deepEqual(verifyVerbatimQuote({ rows: [row(u1, 'D-1', 'A')], decisionId: 'D-1', quote: 'A', principal: '' }), { ok: false, reason: 'principal_mismatch' });
   assert.equal(resolveLatestDecision(null, 'D-1').status, 'not_found');
   assert.equal(resolveLatestDecision([], 'D-1').status, 'not_found');
-  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { status: 'unknown' })], 'D-1').status, 'corrupt');
+  assert.equal(resolveLatestDecision([null, { id: null }, row(u1, 'D-1', 'A', { status: 'unknown' })], 'D-1').status, 'corrupt');
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A'), row(u1, 'D-1', 'B')], u1).status, 'ambiguous');
 });

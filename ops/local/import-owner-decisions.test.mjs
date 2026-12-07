@@ -478,10 +478,34 @@ test('syncPortfolioLedger stores sha256 provenance, rejects duplicate-ID changes
 
   // Invalid inputs to syncPortfolioLedger fail closed.
   await assert.rejects(portfolioImport.syncPortfolioLedger({ dbPath, approvedBy: 'owner' }), /owner_portfolio_source_required/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ from: '   ', dbPath, approvedBy: 'owner' }), /owner_portfolio_source_required/);
   await assert.rejects(portfolioImport.syncPortfolioLedger({ from: join(dir, 'a.md'), markdown: '', dbPath, approvedBy: 'owner' }), /owner_portfolio_source_ambiguous/);
   await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath: '', approvedBy: 'owner' }), /unified_ledger_path_invalid/);
   await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath, approvedBy: '   ' }), /unified_ledger_approver_required/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath, approvedBy: 'a'.repeat(129) }), /actor limit/);
   await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath, approvedBy: 'owner', allowAmendments: 'yes' }), /owner_portfolio_input_invalid/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath, approvedBy: 'owner', exportJsonl: dbPath }), /--export-jsonl must be separate/);
+
+  // Programmatic sync handles UUID/topic supersedes, topic conflicts, actor boundary 128, and from-file reads.
+  const progDir = fixture(t);
+  const progDb = join(progDir, 'prog.db');
+  const progFrom = join(progDir, 'prog.md');
+  const seedLedger = openUnifiedLedger(progDb);
+  const seeded = approve(seedLedger, 'global', 'Seed Topic', 'Old seed rule');
+  const seededTwo = approve(seedLedger, 'global', 'Keep Topic', 'Stay active');
+  seedLedger.close();
+  writeFileSync(progFrom, `## D-10 — Replacement\n- supersedes: ${seeded.id}\nNew via UUID\n## D-11 — Next\n- supersedes: Replacement\nNew via topic\n`);
+  const progRes = await portfolioImport.syncPortfolioLedger({ from: progFrom, dbPath: progDb, approvedBy: 'a'.repeat(128) });
+  assert.equal(progRes.imported, 2);
+  assert.equal((await portfolioImport.syncPortfolioLedger({ from: progFrom, dbPath: progDb, approvedBy: 'owner' })).skipped, 2);
+  await assert.rejects(
+    portfolioImport.syncPortfolioLedger({ markdown: '## D-12 — Keep Topic\nColliding rule', dbPath: progDb, approvedBy: 'owner' }),
+    /owner_portfolio_topic_conflict/,
+  );
+  await assert.rejects(
+    portfolioImport.syncPortfolioLedger({ markdown: `## D-11 — Next\n- supersedes: ${seededTwo.id}\nAmended invalid ref`, dbPath: progDb, approvedBy: 'owner', allowAmendments: true }),
+    /owner_portfolio_topic_conflict/,
+  );
 
   // Empty markdown sync succeeds deterministically.
   const emptyDir = fixture(t);

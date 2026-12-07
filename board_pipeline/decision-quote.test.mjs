@@ -365,11 +365,12 @@ test('verifyVerbatimQuote reads directly from SQLite dbPath across active, super
   const { verifyVerbatimQuote } = await loadDecisionQuote();
   const root = await mkdtemp(join(tmpdir(), 'df-quote-db-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const dbPath = join(root, 'unified-ledger.db');
+  const vault = join(root, 'vault');
   const worktree = join(root, 'wt');
-  await rm(worktree, { recursive: true, force: true });
   const { mkdir } = await import('node:fs/promises');
+  await mkdir(vault, { mode: 0o700 });
   await mkdir(worktree, { mode: 0o700 });
+  const dbPath = join(vault, 'unified-ledger.db');
   const ledger = openUnifiedLedger(dbPath);
   let oldRow;
   let newRow;
