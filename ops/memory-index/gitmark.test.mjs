@@ -157,3 +157,91 @@ test('symlink escaping root is not indexed nor read', async () => {
   const sec = await run(['secrets', root, '--json']);
   assert.equal(sec.code, 0);
 });
+
+test('ontoship OKF frontmatter: query, health, stale_doc, broken_code_link, toc, attrs, and HTML map', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'gitmark-okf-')));
+  await put(root, 'AGENTS.md', '# Agents Entry\n');
+  await put(root, 'src/billing.mjs', 'export const ok = true;\n');
+  await put(root, 'docs/README.md', '# Docs\n\n<!-- gitmark:toc -->\n<!-- /gitmark:toc -->\n');
+  await put(root, 'docs/billing.md', [
+    '---',
+    'node_type: decision',
+    'title: Billing Architecture',
+    'description: "Payment invariants and retries"',
+    'service: billing',
+    'status: active',
+    'tags: [payments, security]',
+    'generated: { by: claude-code/opus-5-5, at: 2026-10-01T00:00:00Z }',
+    'verified:',
+    '  - { by: human:dmitry, at: 2026-10-02T00:00:00Z }',
+    'stale_after: 2030-01-01',
+    'links:',
+    '  documents: [../src/billing.mjs]',
+    '---',
+    '# Billing Architecture',
+    '',
+    'Verified decision referencing real code.',
+    '',
+  ].join('\n'));
+  await put(root, 'docs/stale-runbook.md', [
+    '---',
+    'node_type: runbook',
+    'title: Old Runbook',
+    'service: ops',
+    'status: active',
+    'stale_after: 2025-01-01',
+    'links:',
+    '  documents: [../src/missing.mjs]',
+    '---',
+    '# Old Runbook',
+    '',
+    'Stale doc pointing to deleted code.',
+    '',
+  ].join('\n'));
+
+  // 1. query structured OKF filters
+  const qHuman = await run(['query', root, 'trust=human', 'type=decision', '--json']);
+  assert.equal(qHuman.code, 0);
+  assert.equal(JSON.parse(qHuman.stdout).total, 1);
+  assert.equal(JSON.parse(qHuman.stdout).results[0].path, 'docs/billing.md');
+
+  const qStale = await run(['query', root, 'stale=true', '--json']);
+  assert.equal(qStale.code, 0);
+  assert.equal(JSON.parse(qStale.stdout).total, 1);
+  assert.equal(JSON.parse(qStale.stdout).results[0].path, 'docs/stale-runbook.md');
+
+  // 2. lint catches stale_doc + broken_code_link
+  const l = await run(['lint', root, '--ontology', '--json']);
+  assert.equal(l.code, 1);
+  const rules = JSON.parse(l.stdout).violations.map(v => `${v.rule}:${v.path}`);
+  assert.ok(rules.includes('stale_doc:docs/stale-runbook.md'));
+  assert.ok(rules.includes('broken_code_link:docs/stale-runbook.md'));
+
+  // 3. health scorecard
+  const h = await run(['health', root, '--json']);
+  assert.equal(h.code, 0);
+  const hp = JSON.parse(h.stdout);
+  assert.equal(hp.trust_tiers.human, 1);
+  assert.equal(hp.stale_count, 1);
+  assert.equal(hp.broken_code_links_count, 1);
+
+  // 4. toc --write updates README marker
+  const tocRes = await run(['toc', root, '--write', '--json']);
+  assert.equal(tocRes.code, 0);
+  assert.deepEqual(JSON.parse(tocRes.stdout).changed, ['docs/README.md']);
+
+  // 5. attrs --write adds merge=union
+  const attrsRes = await run(['attrs', root, '--write', '--json']);
+  assert.equal(attrsRes.code, 0);
+  assert.equal(JSON.parse(attrsRes.stdout).present, true);
+
+  // 6. map generates self-contained offline HTML (0 external CDN links)
+  const outHtml = join(root, '.gitmark', 'map.html');
+  const mapRes = await run(['map', root, '-o', outHtml, '--json']);
+  assert.equal(mapRes.code, 0);
+  assert.ok(JSON.parse(mapRes.stdout).nodes >= 4);
+  const { readFile } = await import('node:fs/promises');
+  const htmlText = await readFile(outHtml, 'utf8');
+  assert.match(htmlText, /Billing Architecture/);
+  assert.doesNotMatch(htmlText, /https?:\/\/cdn/i);
+});
