@@ -102,9 +102,9 @@ export function extractDecisionRecord(row) {
   const hasText = typeof row.decision === 'string';
   const text = hasText ? row.decision : '';
   const sha256 = hasText ? decisionTextSha256(text) : null;
-  const rawStored = prov?.sha256 ?? null;
-  const stored_sha256 = rawStored === null ? null : String(rawStored);
-  const digest_ok = hasText && (rawStored === null || rawStored === sha256);
+  const hasStored = prov !== null && Object.hasOwn(prov, 'sha256');
+  const stored_sha256 = !hasStored || prov.sha256 === null ? null : String(prov.sha256);
+  const digest_ok = hasText && (!hasStored || prov.sha256 === sha256);
   return {
     id: cleanStr(row.id),
     portfolio_id: normalizePortfolioId(prov?.portfolio_id ?? row.portfolio_id),
@@ -146,6 +146,17 @@ function matchesSupersedesTarget(candidate, target) {
   return candidate.portfolio_id !== target.portfolio_id || compareRecency(candidate, target) > 0;
 }
 
+function explicitlySupersedes(other, target) {
+  if (other === target) return false;
+  const targetKey = idKey(target.id);
+  return other.supersedes === targetKey ||
+    (target.superseded_by !== null && idKey(target.superseded_by) === idKey(other.id));
+}
+
+function pruneExplicitlySuperseded(group) {
+  return group.filter(target => !group.some(other => explicitlySupersedes(other, target)));
+}
+
 function findSupersedingStep(cur, records, byId, duplicateIds, scopeMatches) {
   if (cur.superseded_by !== null) {
     const refKey = idKey(cur.superseded_by);
@@ -163,7 +174,8 @@ function findSupersedingStep(cur, records, byId, duplicateIds, scopeMatches) {
     const peers = records.filter(r => r !== cur && r.status === 'active' &&
       r.portfolio_id === cur.portfolio_id && scopeMatches(r));
     if (peers.length > 0) {
-      const group = cur.status === 'active' ? [cur, ...peers] : peers;
+      const rawGroup = cur.status === 'active' ? [cur, ...peers] : peers;
+      const group = pruneExplicitlySuperseded(rawGroup);
       const picked = pickNewestRecord(group);
       if (!picked.ok) return { kind: 'ambiguous' };
       if (picked.record !== cur && (cur.status === 'superseded' || compareRecency(picked.record, cur) > 0)) {
@@ -174,21 +186,21 @@ function findSupersedingStep(cur, records, byId, duplicateIds, scopeMatches) {
   return { kind: 'none' };
 }
 
-function selectPortfolioStart(records, portfolioId, projectId) {
+function pickUnprunedHead(pool) {
+  const heads = pruneExplicitlySuperseded(pool);
+  if (heads.length === 0) return { kind: 'found', record: pool[0] };
+  const picked = pickNewestRecord(heads);
+  return picked.ok ? { kind: 'found', record: picked.record } : { kind: 'ambiguous' };
+}
+
+function selectPortfolioStart(records, portfolioId, projectId, duplicateIds) {
   const all = records.filter(r => r.portfolio_id === portfolioId);
   if (all.length === 0) return { kind: 'not_found' };
   const inScope = all.filter(r => isScopeAllowed(r.scope, projectId));
   const pool = inScope.length > 0 ? inScope : all;
+  if (pool.some(r => duplicateIds.has(idKey(r.id)))) return { kind: 'ambiguous' };
   const activePool = pool.filter(r => r.status === 'active');
-  if (activePool.length > 0) {
-    const picked = pickNewestRecord(activePool);
-    return picked.ok ? { kind: 'found', record: picked.record } : { kind: 'ambiguous' };
-  }
-  const poolIds = new Set(pool.map(r => idKey(r.id)));
-  const heads = pool.filter(r => r.superseded_by === null || !poolIds.has(idKey(r.superseded_by)));
-  if (heads.length === 0) return { kind: 'found', record: pool[0] };
-  const picked = pickNewestRecord(heads);
-  return picked.ok ? { kind: 'found', record: picked.record } : { kind: 'ambiguous' };
+  return pickUnprunedHead(activePool.length > 0 ? activePool : pool);
 }
 
 function followDecisionChain(start, records, byId, duplicateIds, projectId) {
@@ -208,6 +220,9 @@ function followDecisionChain(start, records, byId, duplicateIds, projectId) {
     }
     const next = step.record;
     const nextKey = idKey(next.id);
+    if (duplicateIds.has(nextKey)) {
+      return { status: 'ambiguous', original: start, latest: null, supersededBy: null, chain };
+    }
     if (visited.has(nextKey)) {
       return { status: 'cycle', original: start, latest: null, supersededBy: next.id, chain };
     }
@@ -234,7 +249,7 @@ export function resolveLatestDecision(rows, decisionId, { projectId } = {}) {
   const portfolioId = normalizePortfolioId(raw);
   let start;
   if (portfolioId !== null) {
-    const selected = selectPortfolioStart(records, portfolioId, projectId);
+    const selected = selectPortfolioStart(records, portfolioId, projectId, duplicateIds);
     if (selected.kind !== 'found') return empty(selected.kind);
     start = selected.record;
   } else {
