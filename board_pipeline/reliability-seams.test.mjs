@@ -343,8 +343,9 @@ test('Pillars 4, 5, 6 (DF-REL-04..06): error watchdog + weekly audit, Herdr Lead
   const nowMs = 10_000_000;
   const live = evaluateLeadLiveness({
     roles: [
-      { id: 'lead-a', sessionId: 'hc-lead-a', enabled: true },
-      { id: 'lead-b', sessionId: 'hc-lead-b', enabled: true },
+      { id: 'lead-a', sessionId: 'hc-lead-a', enabled: true, liveness: { autoRevive: true } },
+      { id: 'lead-b', sessionId: 'hc-lead-b', enabled: true, liveness: { autoRevive: true } },
+      { id: 'lead-c', sessionId: 'hc-lead-c', enabled: true },
     ],
     terminals: [
       { id: 'hc-lead-a', roleId: 'lead-a', state: 'exited', exitCode: 137 },
@@ -352,7 +353,7 @@ test('Pillars 4, 5, 6 (DF-REL-04..06): error watchdog + weekly audit, Herdr Lead
     nowMs,
   });
   assert.equal(live.summary.dead_exited, 1);
-  assert.equal(live.summary.missing_terminal, 1);
+  assert.equal(live.summary.missing_terminal, 2);
 
   const plan = planLeadRecovery({
     evaluations: live.evaluations,
@@ -368,6 +369,7 @@ test('Pillars 4, 5, 6 (DF-REL-04..06): error watchdog + weekly audit, Herdr Lead
   });
   assert.ok(plan.actions.some(a => a.role === 'lead-a' && a.action === 'revive'));
   assert.ok(plan.actions.some(a => a.role === 'lead-b' && a.action === 'escalate' && a.reason === 'lead_restart_budget_exhausted'));
+  assert.ok(plan.actions.some(a => a.role === 'lead-c' && a.action === 'skip' && a.reason === 'auto_revive_disabled'));
 
   // Pillar 6: OKF ontology freshness gate via DI runner
   const okfPass = await runOntologyHealthGate({
