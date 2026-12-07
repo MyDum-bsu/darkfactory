@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { recordDigest, resolveActiveDecisions } from './decision-ledger.mjs';
+import * as unifiedLedger from './unified-ledger.mjs';
 import { legacyRuleSummary, openUnifiedLedger, readUnifiedDecisionSlice } from './unified-ledger.mjs';
+import { revokeDecision } from './owner-twin.mjs';
 import { teamleadIntakePrompt } from './intake-prompt.mjs';
 
 test('portfolio import keeps full long decisions and publishes a bounded checksummed v1 view', async t => {
@@ -534,4 +538,207 @@ test('exportMarkdown degenerate tiny budget keeps header and marker without mid-
     // Запись не срезана посередине — её просто нет в выводе.
     assert.ok(!tiny.markdown.includes('very long decision body'));
   } finally { ledger.close(); }
+});
+
+test('readAllUnifiedRows reads active, superseded, and revoked heads read-only without creating or migrating DB', async t => {
+  assert.equal(typeof unifiedLedger.readAllUnifiedRows, 'function', 'readAllUnifiedRows must be exported');
+  const { readAllUnifiedRows, readActiveUnifiedRows } = unifiedLedger;
+  const dir = await mkdtemp(join(tmpdir(), 'unified-read-all-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const missing = join(dir, 'never-created.sqlite');
+  assert.throws(() => readAllUnifiedRows(missing));
+  assert.equal(existsSync(missing), false, 'readAllUnifiedRows must never create a missing database');
+
+  // Unmigrated v1 SQLite database without ledger_records must fail closed without migrating.
+  const v1Path = join(dir, 'v1-only.sqlite');
+  const v1Db = new DatabaseSync(v1Path);
+  v1Db.exec('CREATE TABLE decisions (id TEXT PRIMARY KEY, status TEXT)');
+  v1Db.close();
+  assert.throws(() => readAllUnifiedRows(v1Path));
+  const checkV1 = new DatabaseSync(v1Path, { readOnly: true });
+  try {
+    assert.equal(checkV1.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_records'").get(), undefined);
+  } finally { checkV1.close(); }
+
+  for (const invalidPath of ['', null, undefined, 42]) {
+    assert.throws(() => readAllUnifiedRows(invalidPath), /unified_ledger_path_invalid/);
+  }
+
+  const vault = join(dir, 'vault');
+  const worktree = join(dir, 'wt');
+  await mkdir(vault, { mode: 0o700 });
+  await mkdir(worktree, { mode: 0o700 });
+  const dbPath = join(vault, 'ledger.sqlite');
+  const ledger = openUnifiedLedger(dbPath);
+  const p1 = ledger.proposeDecision(proposal({ topic: 'one', decision: 'first active then superseded' }));
+  const r1 = ledger.approveProposal(p1.proposal_id, { approvedBy: 'owner' });
+  const p2 = ledger.proposeDecision(proposal({ topic: 'one', decision: 'second active' }));
+  const r2 = ledger.approveProposal(p2.proposal_id, { approvedBy: 'owner', supersedesId: r1.id });
+  const p3 = ledger.proposeDecision(proposal({ topic: 'two', decision: 'to be revoked' }));
+  const r3 = ledger.approveProposal(p3.proposal_id, { approvedBy: 'owner' });
+  ledger.close();
+  await revokeDecision({ dbPath, id: r3.id, revokedBy: 'owner', worktree });
+
+  // Read-only permissions on file must still succeed.
+  await chmod(dbPath, 0o400);
+  t.after(() => chmod(dbPath, 0o600).catch(() => {}));
+  const allFirst = readAllUnifiedRows(dbPath);
+  const allSecond = readAllUnifiedRows(dbPath);
+  assert.deepEqual(allFirst, allSecond);
+  assert.equal(allFirst.length, 3);
+  assert.deepEqual(allFirst.map(r => [r.id, r.status]), [
+    [r1.id, 'superseded'],
+    [r2.id, 'active'],
+    [r3.id, 'revoked'],
+  ]);
+  assert.equal(allFirst[0].superseded_by, r2.id);
+  assert.deepEqual(readActiveUnifiedRows(dbPath).map(r => r.id), [r2.id]);
+});
+
+test('computeLedgerDigest hashes canonical active rows sorted by id and ignores non-active rows', async t => {
+  assert.equal(typeof unifiedLedger.computeLedgerDigest, 'function', 'computeLedgerDigest must be exported');
+  const { computeLedgerDigest, readAllUnifiedRows } = unifiedLedger;
+  const dir = await mkdtemp(join(tmpdir(), 'unified-digest-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const ledger = openUnifiedLedger(dbPath);
+  const emptyDigest = computeLedgerDigest([]);
+  assert.match(emptyDigest, /^[a-f0-9]{64}$/);
+  assert.equal(computeLedgerDigest(dbPath), emptyDigest);
+
+  const p1 = ledger.proposeDecision(proposal({ topic: 'alpha', decision: 'rule A' }));
+  const r1 = ledger.approveProposal(p1.proposal_id, { approvedBy: 'owner' });
+  const p2 = ledger.proposeDecision(proposal({ topic: 'beta', decision: 'rule B' }));
+  const r2 = ledger.approveProposal(p2.proposal_id, { approvedBy: 'owner' });
+  const p3 = ledger.proposeDecision(proposal({ topic: 'beta', decision: 'rule B v2' }));
+  const r3 = ledger.approveProposal(p3.proposal_id, { approvedBy: 'owner', supersedesId: r2.id });
+  ledger.close();
+
+  const dbDigest = computeLedgerDigest(dbPath);
+  const allRows = readAllUnifiedRows(dbPath);
+  assert.equal(computeLedgerDigest(allRows), dbDigest);
+  assert.equal(computeLedgerDigest([...allRows].reverse()), dbDigest);
+  assert.equal(computeLedgerDigest([r3, r1]), dbDigest);
+  assert.equal(computeLedgerDigest([r1, r3]), dbDigest);
+
+  // Adding a revoked or superseded row does not alter the active ledger digest.
+  assert.equal(computeLedgerDigest([r1, r3, { ...r2, status: 'revoked' }]), dbDigest);
+
+  // Changing any canonical active field changes the digest.
+  assert.notEqual(computeLedgerDigest([{ ...r1, decision: 'rule A changed' }, r3]), dbDigest);
+  assert.notEqual(computeLedgerDigest([{ ...r1, rationale: 'changed' }, r3]), dbDigest);
+  assert.notEqual(computeLedgerDigest([{ ...r1, approved_by: 'other' }, r3]), dbDigest);
+
+  for (const invalid of [null, undefined, 123, {}, '']) {
+    assert.throws(() => computeLedgerDigest(invalid));
+  }
+  assert.throws(() => computeLedgerDigest([null]), /unified_ledger_input_invalid/);
+});
+
+test('unified ledger rows integrate end-to-end with verbatim quote verification and latest-amendment resolution', async t => {
+  const quoteModulePath = fileURLToPath(new URL('./decision-quote.mjs', import.meta.url));
+  assert.equal(existsSync(quoteModulePath), true, 'board_pipeline/decision-quote.mjs must exist');
+  const { decisionTextSha256, extractDecisionRecord, resolveLatestDecision, verifyVerbatimQuote } = await import('./decision-quote.mjs');
+  const { readAllUnifiedRows } = unifiedLedger;
+  assert.equal(typeof readAllUnifiedRows, 'function');
+
+  const dir = await mkdtemp(join(tmpdir(), 'unified-quote-int-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const vault = join(dir, 'vault');
+  const worktree = join(dir, 'wt');
+  await mkdir(vault, { mode: 0o700 });
+  await mkdir(worktree, { mode: 0o700 });
+  const dbPath = join(vault, 'ledger.sqlite');
+  const ledger = openUnifiedLedger(dbPath);
+  const prov = (id, date, text, supersedes = null) => JSON.stringify({
+    source: 'owner-portfolio', portfolio_id: id, date, supersedes, sha256: decisionTextSha256(text),
+  });
+  const p1 = ledger.proposeDecision(proposal({
+    scope: 'project:demo', topic: 'Format', decision: 'Use CSV.', rationale: prov('D-1', '2026-11-01', 'Use CSV.'), applicability: 'reversible',
+  }));
+  const r1 = ledger.approveProposal(p1.proposal_id, { approvedBy: 'owner' });
+  const p2 = ledger.proposeDecision(proposal({
+    scope: 'project:demo', topic: 'Format', decision: 'Use YAML.\n  Strict indent.', rationale: prov('D-1', '2026-11-10', 'Use YAML.\n  Strict indent.'), applicability: 'reversible',
+  }));
+  const r2 = ledger.approveProposal(p2.proposal_id, { approvedBy: 'owner', supersedesId: r1.id });
+  const p3 = ledger.proposeDecision(proposal({
+    scope: 'global', topic: 'Temp', decision: 'Allow temporary bypass.', rationale: prov('D-2', '2026-11-11', 'Allow temporary bypass.'), applicability: 'matching',
+  }));
+  const r3 = ledger.approveProposal(p3.proposal_id, { approvedBy: 'owner' });
+  const p4 = ledger.proposeDecision(proposal({
+    scope: 'global', topic: 'BadDigest', decision: 'Actual text.', rationale: JSON.stringify({
+      source: 'owner-portfolio', portfolio_id: 'D-3', date: '2026-11-12', supersedes: null, sha256: '0'.repeat(64),
+    }), applicability: 'matching',
+  }));
+  const r4 = ledger.approveProposal(p4.proposal_id, { approvedBy: 'owner' });
+  ledger.close();
+  await revokeDecision({ dbPath, id: r3.id, revokedBy: 'owner', worktree });
+
+  const all = readAllUnifiedRows(dbPath);
+  assert.equal(extractDecisionRecord(all[1]).digest_ok, true);
+  assert.equal(extractDecisionRecord(all[3]).digest_ok, false);
+  assert.equal(extractDecisionRecord(null), null);
+  assert.throws(() => decisionTextSha256(null));
+
+  // Latest amendment wins for D-1; old UUID is superseded; revoked and corrupt fail closed.
+  const latest = resolveLatestDecision(all, 'd-1', { projectId: 'demo' });
+  assert.equal(latest.status, 'active');
+  assert.equal(latest.latest.id, r2.id);
+  const okExact = verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: 'Use YAML.\n  Strict indent.', projectId: 'demo', principal: 'owner' });
+  assert.equal(okExact.ok, true);
+  assert.equal(okExact.matchType, 'exact');
+  assert.equal(okExact.decisionId, r2.id);
+  const okSub = verifyVerbatimQuote({ dbPath, decisionId: r2.id, quote: 'Strict indent.', projectId: 'demo' });
+  assert.equal(okSub.ok, true);
+  assert.equal(okSub.matchType, 'substring');
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: 'Use CSV.', projectId: 'demo' }), { ok: false, reason: 'quote_not_verbatim' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: r1.id, quote: 'Use CSV.', projectId: 'demo' }), { ok: false, reason: 'decision_superseded', supersededBy: r2.id });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-2', quote: 'Allow temporary bypass.' }), { ok: false, reason: 'decision_revoked' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-3', quote: 'Actual text.' }), { ok: false, reason: 'digest_mismatch' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: 'Strict indent.', projectId: 'other' }), { ok: false, reason: 'scope_mismatch' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: 'Strict indent.' }), { ok: false, reason: 'scope_mismatch' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: 'Strict indent.', projectId: 'demo', principal: 'wrong' }), { ok: false, reason: 'principal_mismatch' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-999', quote: 'x' }), { ok: false, reason: 'decision_not_found' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: '', quote: 'x' }), { ok: false, reason: 'invalid_decision_id' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: '   ' }), { ok: false, reason: 'invalid_quote' });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-1', quote: 'a'.repeat(4001) }), { ok: false, reason: 'invalid_quote' });
+
+  // Synthetic cycle, ambiguous tie, unlinked newer amendment, and supersedes link checks.
+  const u1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const u2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const u3 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const row = (id, portfolio_id, decision, extra = {}) => ({
+    id, scope: 'global', topic: portfolio_id, decision, applicability: 'reversible', status: 'active',
+    superseded_by: null, approved_by: 'owner', approved_at: '2026-11-20T00:00:00.000Z', created_at: '2026-11-20T00:00:00.000Z',
+    rationale: JSON.stringify({ source: 'owner-portfolio', portfolio_id, date: extra.date ?? '2026-11-20', supersedes: extra.supersedes ?? null, sha256: decisionTextSha256(decision) }),
+    ...extra,
+  });
+  assert.deepEqual(verifyVerbatimQuote({
+    rows: [row(u1, 'D-1', 'A', { status: 'superseded', superseded_by: u2 }), row(u2, 'D-2', 'B', { status: 'superseded', superseded_by: u1 })],
+    decisionId: 'D-1', quote: 'A',
+  }), { ok: false, reason: 'supersede_cycle' });
+  assert.deepEqual(verifyVerbatimQuote({
+    rows: [row(u1, 'D-1', 'A'), row(u2, 'D-1', 'B')],
+    decisionId: 'D-1', quote: 'A',
+  }), { ok: false, reason: 'decision_ambiguous' });
+  assert.deepEqual(verifyVerbatimQuote({
+    rows: [row(u1, 'D-1', 'old', { date: '2026-11-01' }), row(u2, 'D-1', 'new', { date: '2026-11-10' })],
+    decisionId: 'D-1', quote: 'new',
+  }).decisionId, u2);
+  assert.deepEqual(verifyVerbatimQuote({
+    rows: [row(u1, 'D-1', 'old', { date: '2026-11-01' }), row(u2, 'D-2', 'replacement', { date: '2026-11-10', supersedes: 'D-1' })],
+    decisionId: 'D-1', quote: 'old',
+  }), { ok: false, reason: 'decision_superseded', supersededBy: u2 });
+  assert.deepEqual(verifyVerbatimQuote({
+    rows: [row(u1, 'D-1', 'base'), row(u2, 'D-2', 'fork1', { supersedes: 'D-1' }), row(u3, 'D-3', 'fork2', { supersedes: 'D-1' })],
+    decisionId: 'D-1', quote: 'base',
+  }), { ok: false, reason: 'decision_ambiguous' });
+  assert.deepEqual(verifyVerbatimQuote({
+    rows: [row(u1, 'D-1', 'A', { status: 'superseded', superseded_by: u2 })],
+    decisionId: 'D-1', quote: 'A',
+  }), { ok: false, reason: 'decision_superseded', supersededBy: u2 });
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { approved_at: '2026-11-20T01:00:00.000Z' }), row(u2, 'D-1', 'B', { approved_at: '2026-11-20T05:00:00.000Z' })], 'D-1').latest.id, u2);
+  assert.equal(resolveLatestDecision(null, 'D-1').status, 'not_found');
+  assert.equal(resolveLatestDecision([], 'D-1').status, 'not_found');
+  assert.equal(resolveLatestDecision([row(u1, 'D-1', 'A', { status: 'unknown' })], 'D-1').status, 'corrupt');
 });

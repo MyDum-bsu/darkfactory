@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { resolveActiveDecisions } from '../../board_pipeline/decision-ledger.mjs';
+import * as unifiedLedger from '../../board_pipeline/unified-ledger.mjs';
 import { openUnifiedLedger } from '../../board_pipeline/unified-ledger.mjs';
+import * as portfolioImport from './import-owner-decisions.mjs';
 import { parsePortfolio } from './import-owner-decisions.mjs';
 
 const local = import.meta.dirname;
@@ -331,4 +335,185 @@ test('archive runs bounded best-effort embed batches after ingest unless disable
   for (const RESPONSE of ['{"embedded":0}', '{"skipped":true,"embedded":1}', 'fail', 'not JSON']) {
     check([], { RESPONSE }, [ingestArgs, embedArgs]);
   }
+});
+
+test('parsePortfolioEntries preserves parsePortfolio compatibility and attaches id, text, and exact UTF-8 sha256', () => {
+  assert.equal(typeof portfolioImport.parsePortfolioEntries, 'function', 'parsePortfolioEntries must be exported');
+  const md = [
+    '## D-10 — Storage rule',
+    '- scope: project:darkfactory',
+    '- date: 2026-11-26',
+    '- applicability: reversible',
+    '',
+    'Use SQLite WAL.\n  Keep checksummed heads.',
+  ].join('\n');
+  const legacy = parsePortfolio(md);
+  const entries = portfolioImport.parsePortfolioEntries(md);
+  assert.equal(entries.length, 1);
+  assert.equal(Object.hasOwn(legacy[0], 'sha256'), false);
+  assert.equal(entries[0].id, 'D-10');
+  assert.equal(entries[0].portfolio_id, 'D-10');
+  assert.equal(entries[0].text, 'Use SQLite WAL.\n  Keep checksummed heads.');
+  assert.equal(entries[0].decision, entries[0].text);
+  assert.equal(entries[0].sha256, createHash('sha256').update(entries[0].text, 'utf8').digest('hex'));
+});
+
+test('syncPortfolioLedger stores sha256 provenance, rejects duplicate-ID changes by default, and atomically amends with allowAmendments', async t => {
+  assert.equal(typeof portfolioImport.syncPortfolioLedger, 'function', 'syncPortfolioLedger must be exported');
+  assert.equal(typeof unifiedLedger.computeLedgerDigest, 'function', 'computeLedgerDigest must be exported');
+  assert.equal(typeof unifiedLedger.readAllUnifiedRows, 'function', 'readAllUnifiedRows must be exported');
+  const quoteModulePath = fileURLToPath(new URL('../../board_pipeline/decision-quote.mjs', import.meta.url));
+  assert.equal(existsSync(quoteModulePath), true, 'board_pipeline/decision-quote.mjs must exist');
+  const { verifyVerbatimQuote } = await import('../../board_pipeline/decision-quote.mjs');
+
+  const dir = fixture(t);
+  const dbPath = join(dir, 'unified-ledger.db');
+  const jsonlPath = join(dir, 'snapshot.jsonl');
+  const mdV1 = [
+    '## D-1 — Diagnostics format',
+    '- scope: project:test',
+    '- date: 2026-11-20',
+    '- applicability: matching',
+    '',
+    'Use CSV.  Preserve whitespace.',
+    '',
+    '## D-2 — Diagnostics correction',
+    '- scope: project:test',
+    '- date: 2026-11-21',
+    '- applicability: reversible',
+    '- supersedes: D-1',
+    '',
+    'Use YAML.\n  Preserve indentation.',
+  ].join('\n');
+
+  const first = await portfolioImport.syncPortfolioLedger({
+    markdown: mdV1, dbPath, approvedBy: 'owner', exportJsonl: jsonlPath,
+  });
+  assert.equal(first.imported, 2);
+  assert.equal(first.amended, 0);
+  assert.equal(first.skipped, 0);
+  assert.equal(first.total, 2);
+  assert.equal(first.ledgerDigest, unifiedLedger.computeLedgerDigest(dbPath));
+  assert.match(first.ledgerDigest, /^[a-f0-9]{64}$/);
+
+  // Provenance JSON written to rationale carries exact sha256.
+  const activeV1 = unifiedLedger.readActiveUnifiedRows(dbPath);
+  assert.equal(activeV1.length, 1);
+  const provV1 = JSON.parse(activeV1[0].rationale);
+  assert.equal(provV1.sha256, createHash('sha256').update(activeV1[0].decision, 'utf8').digest('hex'));
+
+  // Idempotent repeat returns zero imported/amended and identical digest.
+  const repeat = await portfolioImport.syncPortfolioLedger({
+    markdown: mdV1, dbPath, approvedBy: 'owner',
+  });
+  assert.deepEqual(repeat, { imported: 0, amended: 0, skipped: 2, total: 2, ledgerDigest: first.ledgerDigest });
+
+  // Changing active D-2 text with default allowAmendments=false rejects duplicate ID without mutating DB.
+  const mdV2 = mdV1.replace('Use YAML.\n  Preserve indentation.', 'Use TOML.\n  Strict schema.');
+  await assert.rejects(
+    portfolioImport.syncPortfolioLedger({ markdown: mdV2, dbPath, approvedBy: 'owner' }),
+    /owner_portfolio_duplicate_id/,
+  );
+  assert.equal(unifiedLedger.computeLedgerDigest(dbPath), first.ledgerDigest);
+
+  // With allowAmendments=true, atomically supersede old active D-2 row with new active D-2 row.
+  const amended = await portfolioImport.syncPortfolioLedger({
+    markdown: mdV2, dbPath, approvedBy: 'owner', allowAmendments: true, exportJsonl: jsonlPath,
+  });
+  assert.equal(amended.imported, 0);
+  assert.equal(amended.amended, 1);
+  assert.equal(amended.skipped, 1);
+  assert.equal(amended.total, 2);
+  assert.notEqual(amended.ledgerDigest, first.ledgerDigest);
+  assert.equal(amended.ledgerDigest, unifiedLedger.computeLedgerDigest(dbPath));
+
+  // Replay amended markdown is idempotent even with allowAmendments=true.
+  const replayAmended = await portfolioImport.syncPortfolioLedger({
+    markdown: mdV2, dbPath, approvedBy: 'owner', allowAmendments: true,
+  });
+  assert.deepEqual(replayAmended, { imported: 0, amended: 0, skipped: 2, total: 2, ledgerDigest: amended.ledgerDigest });
+
+  // Verbatim quote verifier resolves D-2 to new text and rejects old text & old UUID.
+  const oldD2Id = activeV1[0].id;
+  const activeV2 = unifiedLedger.readActiveUnifiedRows(dbPath);
+  assert.equal(activeV2.length, 1);
+  const newD2Id = activeV2[0].id;
+  assert.notEqual(newD2Id, oldD2Id);
+  const verified = verifyVerbatimQuote({ dbPath, decisionId: 'D-2', quote: 'Use TOML.\n  Strict schema.', projectId: 'test', principal: 'owner' });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.decisionId, newD2Id);
+  assert.equal(verified.matchType, 'exact');
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: 'D-2', quote: 'Use YAML.', projectId: 'test' }), {
+    ok: false, reason: 'quote_not_verbatim',
+  });
+  assert.deepEqual(verifyVerbatimQuote({ dbPath, decisionId: oldD2Id, quote: 'Use YAML.', projectId: 'test' }), {
+    ok: false, reason: 'decision_superseded', supersededBy: newD2Id,
+  });
+
+  // Cross-scope amendment on D-2 fails closed without modifying DB.
+  const crossScopeMd = mdV2.replace('- scope: project:test\n- date: 2026-11-21', '- scope: project:other\n- date: 2026-11-22')
+    .replace('Use TOML.\n  Strict schema.', 'Cross-scope change.');
+  await assert.rejects(
+    portfolioImport.syncPortfolioLedger({ markdown: crossScopeMd, dbPath, approvedBy: 'owner', allowAmendments: true }),
+    /owner_portfolio_supersedes_scope_mismatch/,
+  );
+  assert.equal(unifiedLedger.computeLedgerDigest(dbPath), amended.ledgerDigest);
+
+  // Amending already-superseded D-1 is rejected fail-closed (never resurrects non-active D-N).
+  const resurrectD1 = mdV2.replace('Use CSV.  Preserve whitespace.', 'Resurrected D-1 text.');
+  await assert.rejects(
+    portfolioImport.syncPortfolioLedger({ markdown: resurrectD1, dbPath, approvedBy: 'owner', allowAmendments: true }),
+    /owner_portfolio_duplicate_id/,
+  );
+
+  // Reverting D-2 back to original YAML text creates a third active revision (superseded exact match does not mask active change).
+  const reverted = await portfolioImport.syncPortfolioLedger({
+    markdown: mdV1, dbPath, approvedBy: 'owner', allowAmendments: true,
+  });
+  assert.equal(reverted.amended, 1);
+  assert.equal(reverted.imported, 0);
+  assert.equal(reverted.skipped, 1);
+  assert.equal(unifiedLedger.readActiveUnifiedRows(dbPath)[0].decision, 'Use YAML.\n  Preserve indentation.');
+  assert.equal(unifiedLedger.readAllUnifiedRows(dbPath).length, 4);
+
+  // Invalid inputs to syncPortfolioLedger fail closed.
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ dbPath, approvedBy: 'owner' }), /owner_portfolio_source_required/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ from: join(dir, 'a.md'), markdown: '', dbPath, approvedBy: 'owner' }), /owner_portfolio_source_ambiguous/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath: '', approvedBy: 'owner' }), /unified_ledger_path_invalid/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath, approvedBy: '   ' }), /unified_ledger_approver_required/);
+  await assert.rejects(portfolioImport.syncPortfolioLedger({ markdown: '', dbPath, approvedBy: 'owner', allowAmendments: 'yes' }), /owner_portfolio_input_invalid/);
+
+  // Empty markdown sync succeeds deterministically.
+  const emptyDir = fixture(t);
+  const emptyDb = join(emptyDir, 'empty.db');
+  const emptyRes = await portfolioImport.syncPortfolioLedger({ markdown: '', dbPath: emptyDb, approvedBy: 'owner' });
+  assert.deepEqual(emptyRes, { imported: 0, amended: 0, skipped: 0, total: 0, ledgerDigest: unifiedLedger.computeLedgerDigest([]) });
+});
+
+test('CLI --allow-amendments flag atomically amends active D-N and emits structured sync summary', t => {
+  const dir = fixture(t);
+  const db = join(dir, 'cli-amend.db');
+  const from = join(dir, 'portfolio.md');
+  writeFileSync(from, '## D-5 — Policy\n- scope: global\n- date: 2026-11-20\n\nOriginal policy text.\n');
+  const baseArgs = [cli, '--db', db, '--from', from, '--approved-by', 'owner'];
+  assert.deepEqual(JSON.parse(invoke(process.execPath, baseArgs).stdout), { imported: 1, skipped: 0 });
+
+  writeFileSync(from, '## D-5 — Policy\n- scope: global\n- date: 2026-11-26\n\nAmended policy text.\n');
+  // Without --allow-amendments, CLI rejects duplicate ID.
+  assert.match(invoke(process.execPath, baseArgs, {}, 1).stderr, /owner_portfolio_duplicate_id/);
+
+  // With --allow-amendments, CLI atomically supersedes old row and prints structured summary.
+  const amendOut = JSON.parse(invoke(process.execPath, [...baseArgs, '--allow-amendments']).stdout);
+  assert.equal(amendOut.imported, 0);
+  assert.equal(amendOut.amended, 1);
+  assert.equal(amendOut.skipped, 0);
+  assert.equal(amendOut.total, 1);
+  assert.match(amendOut.ledgerDigest, /^[a-f0-9]{64}$/);
+  assert.equal(amendOut.ledgerDigest, unifiedLedger.computeLedgerDigest(db));
+
+  // Whitespace-only text change also alters sha256 and is amended cleanly.
+  writeFileSync(from, '## D-5 — Policy\n- scope: global\n- date: 2026-11-27\n\nAmended  policy text.\n');
+  const wsOut = JSON.parse(invoke(process.execPath, [...baseArgs, '--allow-amendments']).stdout);
+  assert.equal(wsOut.amended, 1);
+  assert.notEqual(wsOut.ledgerDigest, amendOut.ledgerDigest);
 });
