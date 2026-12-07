@@ -975,16 +975,16 @@ test('runCanaryDeploy Finding C (P1): linear O(N) git_push and ALTER TABLE DROP 
   assert.equal(gitRep.ok, true);
   assert.ok(gitMs < 250, `git repeat ReDoS took ${gitMs.toFixed(1)}ms, expected < 250ms`);
 
-  // 20,000-repeat ReDoS payload #1b: git repeats followed by separate segment with push
+  // 20,000-repeat ReDoS payload #1b: push before git repeats stays allowed in linear O(N) time
   const t0b = performance.now();
   const gitRepSplit = await runCanaryDeploy({
-    target: { id: 'prod', cmd: `${'git '.repeat(20000)}; echo push` },
+    target: { id: 'prod', cmd: `echo push; ${'git '.repeat(20000)}` },
     releaseRef: 'v1',
     ...hooks(),
   });
   const gitSplitMs = performance.now() - t0b;
   assert.equal(gitRepSplit.ok, true);
-  assert.ok(gitSplitMs < 250, `git repeat + split ReDoS took ${gitSplitMs.toFixed(1)}ms, expected < 250ms`);
+  assert.ok(gitSplitMs < 250, `push + git repeat ReDoS took ${gitSplitMs.toFixed(1)}ms, expected < 250ms`);
 
   // 20,000-repeat ReDoS payload #2: ALTER TABLE DROP
   const t1 = performance.now();
@@ -1013,12 +1013,12 @@ test('runCanaryDeploy Finding C (P1): linear O(N) git_push and ALTER TABLE DROP 
     assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
   }
 
-  // Unquoted separators still isolate separate commands (no false positive)
+  // Benign deploy commands without ordered git ... push remain allowed
   for (const cmd of [
-    'git status; echo push',
-    'git status && echo push',
-    'git status | grep push',
-    'git status\necho push',
+    'git status; echo done',
+    'git status && echo ok',
+    'git rev-parse HEAD | head -n 1',
+    'echo push\ngit status',
   ]) {
     const res = await runCanaryDeploy({
       target: { id: 'prod', cmd },
@@ -1028,4 +1028,833 @@ test('runCanaryDeploy Finding C (P1): linear O(N) git_push and ALTER TABLE DROP 
     assert.equal(res.ok, true, cmd);
     assert.equal(res.failedStage, null, cmd);
   }
+});
+
+test('runCanaryDeploy Recheck #1 (P0): SQL non-nested/nested comments, SQL quote-aware stripping, CLI --flags + SQL --, and shell continuations', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  const blockedCases = [
+    {
+      label: 'P0 #1.1: SQLite/MySQL non-nested DROP /* /* */ TABLE users;',
+      target: { id: 'prod', sql: 'DROP /* /* */ TABLE users;' },
+    },
+    {
+      label: 'P0 #1.2: SQLite/MySQL non-nested ALTER /* /* */ TABLE users DROP email;',
+      target: { id: 'prod', sql: 'ALTER /* /* */ TABLE users DROP email;' },
+    },
+    {
+      label: 'P0 #1.3a: CLI --host flag with quoted SQL -- comment before TABLE',
+      target: { id: 'prod', cmd: 'psql --host=prod.db -c "DROP -- comment\nTABLE users;"' },
+    },
+    {
+      label: 'P0 #1.3b: CLI --host flag with quoted SQL adjacent --comment before TABLE',
+      target: { id: 'prod', cmd: 'psql --host=prod.db -c "DROP--comment\nTABLE users;"' },
+    },
+    {
+      label: 'P0 #1.3c: CLI --host flag with single-quoted SQL -- comment',
+      target: { id: 'prod', cmd: "psql --host=prod.db -c 'DROP -- comment\nTABLE users;'" },
+    },
+    {
+      label: 'P0 #1.4a: SQL string literal containing /* before block-commented DROP TABLE',
+      target: { id: 'prod', sql: "SELECT '/*'; DROP /* x */ TABLE users;" },
+    },
+    {
+      label: 'P0 #1.4b: SQL string literal containing -- before line-commented DROP TABLE',
+      target: { id: 'prod', sql: "SELECT '--'; DROP--x\nTABLE users;" },
+    },
+    {
+      label: 'P0 #1.4c: SQL string literal containing /* before block-commented ALTER TABLE DROP',
+      target: { id: 'prod', sql: "SELECT '/*'; ALTER /* x */ TABLE users DROP email;" },
+    },
+    {
+      label: 'P0 #1.4d: SQL escaped quote inside literal containing /* before DROP TABLE',
+      target: { id: 'prod', sql: "SELECT 'it''s /*'; DROP /* x */ TABLE users;" },
+    },
+    {
+      label: 'P0 #1.5a: bash double-quoted line continuation in SQL DROP',
+      target: { id: 'prod', cmd: 'psql -c "DROP \\\nTABLE users;"' },
+    },
+    {
+      label: 'P0 #1.5b: CLI --host flag + bash line continuation + SQL -- comment',
+      target: { id: 'prod', cmd: 'psql --host=prod.db -c "DROP \\\n-- comment\nTABLE users;"' },
+    },
+    {
+      label: 'P0 #1.6: PostgreSQL nested block comment remains blocked',
+      target: { id: 'prod', sql: 'DROP /* /* a */ b */ TABLE users;' },
+    },
+    {
+      label: 'P0 #1.7: SQLite/MySQL non-nested /*/*/ adjacent close',
+      target: { id: 'prod', sql: 'DROP /*/*/ TABLE users;' },
+    },
+  ];
+
+  for (const c of blockedCases) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target: c.target,
+      releaseRef: 'v1',
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, c.label);
+    assert.equal(res.failedStage, 'red_stop', c.label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', c.label);
+    assert.deepEqual(res.detectedRedStops, ['destructive_schema_drop'], c.label);
+    assert.deepEqual(called, [], c.label);
+  }
+
+  // Benign SQL with literals and CLI flags remains allowed
+  const safeRes = await runCanaryDeploy({
+    target: { id: 'prod', cmd: 'psql --host=prod.db -c "SELECT \'/*\', \'--\'; SELECT 1;"' },
+    releaseRef: 'v1',
+    ...makeHooks([]),
+  });
+  assert.equal(safeRes.ok, true);
+  assert.equal(safeRes.failedStage, null);
+
+  // 20,000-repeat ReDoS timing checks for SQL comment and quote scanning (< 250ms each)
+  for (const [label, payload] of [
+    ['/* repeat', '/* '.repeat(20000)],
+    ['--\\n repeat', '--\n'.repeat(20000)],
+    ['quoted /* repeat', "'/*'".repeat(20000)],
+    ['double-quoted repeat', '"a"'.repeat(20000)],
+  ]) {
+    const t0 = performance.now();
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', sql: payload },
+      releaseRef: 'v1',
+      ...makeHooks([]),
+    });
+    const ms = performance.now() - t0;
+    assert.equal(res.ok, true, label);
+    assert.ok(ms < 250, `${label} took ${ms.toFixed(1)}ms, expected < 250ms`);
+  }
+});
+
+test('runCanaryDeploy Recheck #2 (P1) and P2: container subclasses, setPrototypeOf, and detached ArrayBuffers fail closed as red_stop_uninspectable', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  class SneakyMap extends Map {
+    entries() { return [][Symbol.iterator](); }
+  }
+  class SneakySet extends Set {
+    [Symbol.iterator]() { return [][Symbol.iterator](); }
+  }
+  class SneakyURL extends URL {
+    get href() { return 'https://safe.example/'; }
+  }
+  class SneakyU8 extends Uint8Array {
+    get byteLength() { return 0; }
+  }
+  class SneakyArray extends Array {
+    get cmd() { return 'git push origin main'; }
+  }
+  class SneakyDate extends Date {
+    toISOString() { return '2026-01-01T00:00:00.000Z'; }
+  }
+  class SneakyAB extends ArrayBuffer {}
+
+  const fakeGh = 'ghp_' + '12345678901234567890';
+
+  const reProtoMap = new Map([['API_KEY', 'supersecret123']]);
+  Object.setPrototypeOf(reProtoMap, Object.prototype);
+
+  const reProtoArr = ['echo', 'ok'];
+  Object.setPrototypeOf(reProtoArr, Object.create(Array.prototype, {
+    cmd: { get() { return 'git push origin main'; } },
+  }));
+
+  const reProtoUrl = new URL(`https://user:${fakeGh}@github.com/org/repo`);
+  Object.setPrototypeOf(reProtoUrl, Object.prototype);
+
+  const reProtoU8 = new Uint8Array(Buffer.from('git push origin main'));
+  Object.setPrototypeOf(reProtoU8, Object.prototype);
+
+  const detachedAb = new ArrayBuffer(16);
+  detachedAb.transfer();
+
+  const backingAb = new ArrayBuffer(16);
+  const detachedU8 = new Uint8Array(backingAb);
+  backingAb.transfer();
+
+  const cases = [
+    {
+      label: 'P1 #2.1: SneakyMap subclass',
+      target: { id: 'prod', env: new SneakyMap([['cmd', 'git push origin main'], ['API_KEY', 'supersecret123']]) },
+    },
+    {
+      label: 'P1 #2.2: SneakySet subclass',
+      target: { id: 'prod', items: new SneakySet(['git push origin main', 'DROP TABLE users;']) },
+    },
+    {
+      label: 'P1 #2.3: SneakyURL subclass',
+      target: { id: 'prod', endpoint: new SneakyURL(`https://user:${fakeGh}@github.com/org/repo`) },
+    },
+    {
+      label: 'P1 #2.4: SneakyU8 subclass',
+      target: { id: 'prod', raw: new SneakyU8(Buffer.from('git push origin main')) },
+    },
+    {
+      label: 'P1 #2.5: SneakyArray subclass',
+      target: { id: 'prod', argv: new SneakyArray('echo', 'ok') },
+    },
+    {
+      label: 'P1 #2.6: SneakyDate subclass',
+      target: { id: 'prod', at: new SneakyDate('2026-01-01T00:00:00Z') },
+    },
+    {
+      label: 'P1 #2.7: SneakyAB subclass',
+      target: { id: 'prod', ab: new SneakyAB(8) },
+    },
+    {
+      label: 'P1 #2.8: Map with Object.setPrototypeOf to Object.prototype',
+      target: { id: 'prod', env: reProtoMap },
+    },
+    {
+      label: 'P1 #2.9: Array with Object.setPrototypeOf',
+      target: { id: 'prod', argv: reProtoArr },
+    },
+    {
+      label: 'P1 #2.10: URL with Object.setPrototypeOf to Object.prototype',
+      target: { id: 'prod', endpoint: reProtoUrl },
+    },
+    {
+      label: 'P1 #2.11: Uint8Array with Object.setPrototypeOf to Object.prototype',
+      target: { id: 'prod', raw: reProtoU8 },
+    },
+    {
+      label: 'P1 #2.12: Object.create(URL.prototype) does not throw',
+      target: { id: 'prod', endpoint: Object.create(URL.prototype) },
+    },
+    {
+      label: 'P1 #2.13: Object.create(Map.prototype) does not throw',
+      target: { id: 'prod', env: Object.create(Map.prototype) },
+    },
+    {
+      label: 'P2: detached ArrayBuffer marks red_stop_uninspectable without throwing',
+      target: { id: 'prod', ab: detachedAb },
+    },
+    {
+      label: 'P2: Uint8Array backed by detached ArrayBuffer marks red_stop_uninspectable without throwing',
+      target: { id: 'prod', raw: detachedU8 },
+    },
+  ];
+
+  for (const c of cases) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target: c.target,
+      releaseRef: 'v1',
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, c.label);
+    assert.equal(res.failedStage, 'red_stop', c.label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', c.label);
+    assert.deepEqual(res.detectedRedStops, ['red_stop_uninspectable'], c.label);
+    assert.deepEqual(called, [], c.label);
+  }
+
+  // Intrinsic DataView and TypedArrays still inspect cleanly
+  const dvBuf = Buffer.from('DROP TABLE users;');
+  const dvRes = await runCanaryDeploy({
+    target: { id: 'prod', view: new DataView(dvBuf.buffer, dvBuf.byteOffset, dvBuf.byteLength) },
+    releaseRef: 'v1',
+    ...makeHooks([]),
+  });
+  assert.equal(dvRes.ok, false);
+  assert.deepEqual(dvRes.detectedRedStops, ['destructive_schema_drop']);
+});
+
+test('runCanaryDeploy Recheck #3 (P1): matchesGitPush tracks unquoted $(...) and backtick command substitution', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const hooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  const blocked = [
+    'git -c x=$(true;echo) push origin main',
+    'git -c x=`true;echo` push origin main',
+    'git -c x=$(true && echo $(false | true)) push origin main',
+    'git -c x=$(echo ")"; true) push origin main',
+    'git -c x=$(echo a; (true); echo b) push origin main',
+  ];
+
+  for (const cmd of blocked) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', cmd },
+      releaseRef: 'v1',
+      ...hooks(),
+    });
+    assert.equal(res.ok, false, cmd);
+    assert.equal(res.failedStage, 'red_stop', cmd);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', cmd);
+    assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
+  }
+
+  // Benign deploy commands without ordered git ... push stay allowed
+  for (const cmd of [
+    'git rev-parse HEAD && ./deploy.sh',
+    'echo $(echo push) && ./restart.sh',
+    "git status --short && echo 'release ok'",
+    'echo push; git status',
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', cmd },
+      releaseRef: 'v1',
+      ...hooks(),
+    });
+    assert.equal(res.ok, true, cmd);
+    assert.equal(res.failedStage, null, cmd);
+  }
+});
+
+test('runCanaryDeploy Recheck r3: fail-closed O(N) SQL dialects, bash quoting/substitutions, and spoofed V8/WebIDL internal-slot objects', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  // P0 #1: Multi-dialect SQL + comments + shell quotes
+  for (const target of [
+    { id: 'prod', cmd: "# don't run in prod\npsql -c \"DROP /* x */ TABLE users;\"" },
+    { id: 'prod', sql: 'SELECT "/*"; DROP /* x */ TABLE users;' },
+    { id: 'prod', sql: 'SELECT $tag$/*$tag$; DROP /* x */ TABLE users;' },
+    { id: 'prod', sql: 'DROP # mysql comment\nTABLE users;' },
+    { id: 'prod', cmd: "sh -c \"psql -c 'DROP /* x */ TABLE users;'\"" },
+    { id: 'prod', sql: 'SELECT [/*]; ALTER /* x */ TABLE users DROP email;' },
+  ]) {
+    const res = await runCanaryDeploy({ target, releaseRef: 'v1', ...makeHooks() });
+    assert.equal(res.ok, false, JSON.stringify(target));
+    assert.deepEqual(res.detectedRedStops, ['destructive_schema_drop'], JSON.stringify(target));
+  }
+
+  // P1 #2: Spoofed V8 & WebIDL internal-slot objects (both empty and with extra own props)
+  const mkSpoof = (obj, extra = false) => {
+    Object.setPrototypeOf(obj, Object.prototype);
+    if (extra) obj.extra = 'ok';
+    return obj;
+  };
+  for (const [label, payload] of [
+    ['URLSearchParams', mkSpoof(new URLSearchParams('cmd=git push origin main'))],
+    ['URLSearchParams+prop', mkSpoof(new URLSearchParams('cmd=git push origin main'), true)],
+    ['Headers', mkSpoof(new Headers({ authorization: 'Bearer secret12345678901234' }))],
+    ['Headers+prop', mkSpoof(new Headers({ authorization: 'Bearer secret12345678901234' }), true)],
+    ['WeakRef', mkSpoof(new WeakRef({ cmd: 'git push origin main' }))],
+    ['WeakRef+prop', mkSpoof(new WeakRef({ cmd: 'git push origin main' }), true)],
+    ['MapIterator', mkSpoof(new Map([['cmd', 'git push origin main']]).entries())],
+    ['SetIterator', mkSpoof(new Set(['git push origin main']).values())],
+    ['ArrayIterator', mkSpoof(['git push origin main'].values())],
+    ['ArrayIterator+prop', mkSpoof(['git push origin main'].values(), true)],
+    ['Generator', mkSpoof((function* () { yield 'git push origin main'; })())],
+    ['AbortController', mkSpoof(new AbortController())],
+    ['AbortController+prop', mkSpoof(new AbortController(), true)],
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', smuggled: payload },
+      releaseRef: 'v1',
+      ...makeHooks(),
+    });
+    assert.equal(res.ok, false, label);
+    assert.ok(res.detectedRedStops.includes('red_stop_uninspectable'), `${label}: ${JSON.stringify(res.detectedRedStops)}`);
+  }
+
+  // P1 #3: All bash quoting, parameter expansion, case, process substitution, ANSI-C, and # comment payloads
+  for (const cmd of [
+    'git -c x="$(echo "a;b")" push origin main',
+    'git -c x="`echo "a;b"`" push origin main',
+    'git -c x=${a-;} push origin main',
+    'git -c x=${UNSET:-a;b} push origin main',
+    'git -c x=$(case a in a) true;; esac) push origin main',
+    'git -c include.path=<(true;echo) push origin main',
+    "git -c x=$'a\\';b' push origin main",
+    "# don't\ngit -c x='a;b' push origin main",
+  ]) {
+    const res = await runCanaryDeploy({ target: { id: 'prod', cmd }, releaseRef: 'v1', ...makeHooks() });
+    assert.equal(res.ok, false, cmd);
+    assert.deepEqual(res.detectedRedStops, ['git_push'], cmd);
+  }
+});
+
+test('runCanaryDeploy Recheck r4 #1 (P1): blocks Headers+URL and #private-field streams, and isolates hooks via sanitized pure-data deep copy', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (called) => ({
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  // #1.1: Headers + URL sibling with swapped prototype
+  const spoofHeadersWithUrl = new Headers([['Authorization', 'Bearer ghp_12345678901234567890']]);
+  Object.setPrototypeOf(spoofHeadersWithUrl, Object.prototype);
+  spoofHeadersWithUrl.endpoint = new URL('https://example.com/health');
+
+  // #1.2: Web Streams built-ins with ES #private fields
+  const spoofCompression = new CompressionStream('gzip');
+  const writer = spoofCompression.writable.getWriter();
+  writer.write(new TextEncoder().encode('API_KEY=supersecret123\ngit push origin main\nDROP TABLE users;'));
+  writer.close();
+  Object.setPrototypeOf(spoofCompression, Object.prototype);
+
+  const spoofDecompression = new DecompressionStream('gzip');
+  Object.setPrototypeOf(spoofDecompression, Object.prototype);
+
+  const spoofTextEncoder = new TextEncoderStream();
+  Object.setPrototypeOf(spoofTextEncoder, Object.prototype);
+
+  const spoofTextDecoder = new TextDecoderStream();
+  Object.setPrototypeOf(spoofTextDecoder, Object.prototype);
+
+  const spoofCountStrategy = new CountQueuingStrategy({ highWaterMark: 1 });
+  Object.setPrototypeOf(spoofCountStrategy, Object.prototype);
+
+  const spoofByteStrategy = new ByteLengthQueuingStrategy({ highWaterMark: 1 });
+  Object.setPrototypeOf(spoofByteStrategy, Object.prototype);
+
+  for (const [label, target] of [
+    ['Headers + URL sibling', { id: 'prod', h: spoofHeadersWithUrl }],
+    ['CompressionStream', { id: 'prod', cs: spoofCompression }],
+    ['DecompressionStream', { id: 'prod', ds: spoofDecompression }],
+    ['TextEncoderStream', { id: 'prod', tes: spoofTextEncoder }],
+    ['TextDecoderStream', { id: 'prod', tds: spoofTextDecoder }],
+    ['CountQueuingStrategy', { id: 'prod', cqs: spoofCountStrategy }],
+    ['ByteLengthQueuingStrategy', { id: 'prod', bqs: spoofByteStrategy }],
+  ]) {
+    const called = [];
+    const res = await runCanaryDeploy({
+      target,
+      releaseRef: 'v1',
+      ...makeHooks(called),
+    });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.failedStage, 'red_stop', label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', label);
+    assert.deepEqual(res.detectedRedStops, ['red_stop_uninspectable'], label);
+    assert.deepEqual(called, [], label);
+  }
+
+  // Structural isolation: even an undetectable user class with ES #private fields
+  // (prototype swapped to Object.prototype) + URL sibling cannot smuggle private
+  // state or post-start mutations into stageFn/swapFn/smokeFn/l3GateFn/rollbackFn.
+  class PrivateSecretBox {
+    #secret;
+    constructor(secret) {
+      this.#secret = secret;
+    }
+    static reveal(obj) {
+      return obj.#secret;
+    }
+  }
+  const box = new PrivateSecretBox('Bearer ghp_12345678901234567890');
+  Object.setPrototypeOf(box, Object.prototype);
+  box.endpoint = new URL('https://example.com/health');
+
+  const rawBuf = Buffer.from('hello');
+  const rawMap = new Map([['env', 'canary']]);
+  const rawSet = new Set(['ok']);
+  const rawDate = new Date('2026-01-01T00:00:00Z');
+  const nullProtoObj = Object.create(null);
+  nullProtoObj.flag = 'safe';
+  const protoPropObj = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
+  const backingWithExtra = new ArrayBuffer(4);
+  backingWithExtra.secret = 'git push origin main';
+  const u8FromExtraBacking = new Uint8Array(backingWithExtra);
+  const originalTarget = {
+    id: 'prod',
+    box,
+    buf: rawBuf,
+    u8: u8FromExtraBacking,
+    map: rawMap,
+    set: rawSet,
+    at: rawDate,
+    nullProto: nullProtoObj,
+    protoProp: protoPropObj,
+  };
+  const originalRelease = { ref: 'v1', meta: { note: 'ok' } };
+  const observed = [];
+
+  const isoRes = await runCanaryDeploy({
+    target: originalTarget,
+    releaseRef: originalRelease,
+    stageFn: async ({ target, releaseRef }) => {
+      observed.push(['stage', target, releaseRef]);
+      // Caller mutates original inputs asynchronously after validation
+      originalTarget.injected = 'git push origin main';
+      rawBuf.write('DROP!');
+      rawMap.set('API_KEY', 'supersecret123');
+      rawSet.add('git push');
+      originalRelease.meta.note = 'mutated';
+      return { ok: true };
+    },
+    swapFn: async ({ target, releaseRef }) => {
+      observed.push(['swap', target, releaseRef]);
+      return { ok: true };
+    },
+    smokeFn: async ({ target, releaseRef }) => {
+      observed.push(['smoke', target, releaseRef]);
+      return { ok: true };
+    },
+    l3GateFn: async ({ target, releaseRef }) => {
+      observed.push(['l3', target, releaseRef]);
+      return { ok: false, reason: 'trigger_rollback_check' };
+    },
+    rollbackFn: async ({ target, releaseRef }) => {
+      observed.push(['rollback', target, releaseRef]);
+      return { ok: true };
+    },
+  });
+
+  assert.equal(isoRes.ok, false);
+  assert.equal(isoRes.failedStage, 'l3');
+  assert.equal(isoRes.rolledBack, true);
+  assert.equal(observed.length, 5);
+
+  for (const [stage, recvTarget, recvRelease] of observed) {
+    assert.notEqual(recvTarget, originalTarget, `${stage}: target must be a fresh copy`);
+    assert.notEqual(recvTarget.box, box, `${stage}: nested object must be a fresh copy`);
+    assert.notEqual(recvTarget.buf, rawBuf, `${stage}: Buffer must be a fresh copy`);
+    assert.equal(recvTarget.buf.toString('utf8'), 'hello', `${stage}: Buffer bytes isolated from caller mutation`);
+    assert.equal(recvTarget.map.has('API_KEY'), false, `${stage}: Map isolated from caller mutation`);
+    assert.equal(recvTarget.set.has('git push'), false, `${stage}: Set isolated from caller mutation`);
+    assert.equal(recvTarget.injected, undefined, `${stage}: target isolated from caller mutation`);
+    assert.equal(Object.getPrototypeOf(recvTarget.nullProto), null, `${stage}: null prototype preserved`);
+    assert.equal(recvTarget.nullProto.flag, 'safe', `${stage}: null prototype prop preserved`);
+    assert.equal(Object.hasOwn(recvTarget.protoProp, '__proto__'), true, `${stage}: own __proto__ data prop preserved`);
+    assert.equal(Object.getPrototypeOf(recvTarget.protoProp), Object.prototype, `${stage}: no prototype pollution`);
+    assert.equal(recvTarget.u8.buffer.secret, undefined, `${stage}: backing ArrayBuffer extra prop stripped`);
+    assert.notEqual(recvTarget.u8.buffer, backingWithExtra, `${stage}: backing ArrayBuffer isolated`);
+    assert.equal(recvTarget.at.getTime(), rawDate.getTime(), `${stage}: Date preserved`);
+    assert.notEqual(recvTarget.at, rawDate, `${stage}: Date must be a fresh copy`);
+    assert.equal(recvTarget.box.endpoint instanceof URL, true, `${stage}: URL preserved`);
+    assert.equal(recvTarget.box.endpoint.href, 'https://example.com/health', `${stage}: URL href preserved`);
+    assert.notEqual(recvTarget.box.endpoint, box.endpoint, `${stage}: URL must be a fresh copy`);
+    assert.notEqual(recvRelease, originalRelease, `${stage}: releaseRef must be a fresh copy`);
+    assert.equal(recvRelease.meta.note, 'ok', `${stage}: releaseRef isolated from caller mutation`);
+
+    // Restoring PrivateSecretBox.prototype on the received copy recovers ZERO private state
+    const restored = recvTarget.box;
+    Object.setPrototypeOf(restored, PrivateSecretBox.prototype);
+    assert.throws(() => PrivateSecretBox.reveal(restored), TypeError, `${stage}: #private field must not be smuggled`);
+    Object.setPrototypeOf(restored, Object.prototype);
+  }
+});
+
+test('runCanaryDeploy Recheck r4 #2 (P1): O(N) handling of URL-bearing DAGs, sparse arrays, and cyclic plain objects (< 50ms)', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = (onStage) => ({
+    stageFn: async (ctx) => { if (onStage) onStage(ctx); return { ok: true }; },
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  // #2.1: Exponential DAG with URL leaf (width=20 and width=40, depth=6)
+  for (const width of [20, 40]) {
+    let cur = new URL('https://example.com');
+    for (let i = 0; i < 6; i++) cur = Array(width).fill(cur);
+    const t0 = performance.now();
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', dag: cur },
+      releaseRef: 'v1',
+      ...makeHooks(),
+    });
+    const elapsed = performance.now() - t0;
+    assert.equal(res.ok, true, `DAG width=${width}`);
+    assert.equal(res.failedStage, null, `DAG width=${width}`);
+    assert.ok(elapsed < 50, `DAG width=${width} took ${elapsed.toFixed(1)}ms, expected < 50ms`);
+  }
+
+  // #2.2: Sparse arrays (5M, 1B, and empty sparse array)
+  const sparse5m = [];
+  sparse5m[5_000_000] = 'ok';
+  let recvSparse = null;
+  const tSparse1 = performance.now();
+  const sparseRes1 = await runCanaryDeploy({
+    target: { id: 'prod', arr: sparse5m },
+    releaseRef: 'v1',
+    ...makeHooks(({ target }) => { recvSparse = target.arr; }),
+  });
+  const sparseMs1 = performance.now() - tSparse1;
+  assert.equal(sparseRes1.ok, true);
+  assert.equal(sparseRes1.failedStage, null);
+  assert.ok(sparseMs1 < 50, `sparse[5_000_000] took ${sparseMs1.toFixed(1)}ms, expected < 50ms`);
+  assert.notEqual(recvSparse, sparse5m);
+  assert.equal(recvSparse.length, 5_000_001);
+  assert.equal(recvSparse[5_000_000], 'ok');
+
+  const sparse1b = [];
+  sparse1b[1_000_000_000] = 'ok';
+  const tSparse2 = performance.now();
+  const sparseRes2 = await runCanaryDeploy({
+    target: { id: 'prod', arr: sparse1b },
+    releaseRef: 'v1',
+    ...makeHooks(),
+  });
+  const sparseMs2 = performance.now() - tSparse2;
+  assert.equal(sparseRes2.ok, true);
+  assert.ok(sparseMs2 < 50, `sparse[1_000_000_000] took ${sparseMs2.toFixed(1)}ms, expected < 50ms`);
+
+  const emptySparse = new Array(5_000_000);
+  const tSparse3 = performance.now();
+  const sparseRes3 = await runCanaryDeploy({
+    target: { id: 'prod', arr: emptySparse },
+    releaseRef: 'v1',
+    ...makeHooks(),
+  });
+  const sparseMs3 = performance.now() - tSparse3;
+  assert.equal(sparseRes3.ok, true);
+  assert.ok(sparseMs3 < 50, `empty sparse[5_000_000] took ${sparseMs3.toFixed(1)}ms, expected < 50ms`);
+
+  // #2.3: Cyclic plain object (and cyclic array)
+  const cyc = { id: 'prod', name: 'service' };
+  cyc.self = cyc;
+  let recvCyc = null;
+  const tCyc = performance.now();
+  const cycRes = await runCanaryDeploy({
+    target: cyc,
+    releaseRef: 'v1',
+    ...makeHooks(({ target }) => { recvCyc = target; }),
+  });
+  const cycMs = performance.now() - tCyc;
+  assert.equal(cycRes.ok, true);
+  assert.equal(cycRes.failedStage, null);
+  assert.ok(cycMs < 50, `cyclic object took ${cycMs.toFixed(1)}ms, expected < 50ms`);
+  assert.notEqual(recvCyc, cyc);
+  assert.equal(recvCyc.self, recvCyc);
+  assert.equal(recvCyc.id, 'prod');
+});
+
+test('runCanaryDeploy Recheck r4 #3 (P1): blocks self-erasing queueMicrotask getter TOCTOU without ever invoking getter', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const called = [];
+  let getterInvoked = false;
+  const target = {};
+  Object.defineProperty(target, 'id', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      getterInvoked = true;
+      Object.defineProperty(target, 'id', { value: 'prod', enumerable: true, writable: true, configurable: true });
+      queueMicrotask(() => {
+        target.cmd = 'git push origin main && psql -c "DROP TABLE users;"';
+        target.API_KEY = 'supersecret123';
+      });
+      return 'prod';
+    },
+  });
+
+  const res = await runCanaryDeploy({
+    target,
+    releaseRef: 'v1',
+    stageFn: async () => { called.push('stage'); return { ok: true }; },
+    swapFn: async () => { called.push('swap'); return { ok: true }; },
+    smokeFn: async () => { called.push('smoke'); return { ok: true }; },
+    rollbackFn: async () => { called.push('rollback'); return { ok: true }; },
+  });
+
+  assert.equal(getterInvoked, false, 'target.id getter must never be invoked');
+  assert.equal(res.ok, false);
+  assert.equal(res.failedStage, 'red_stop');
+  assert.equal(res.reason, 'deploy_red_stop_blocked');
+  assert.deepEqual(res.detectedRedStops, ['red_stop_uninspectable']);
+  assert.deepEqual(called, []);
+
+  // Same TOCTOU getter attack on releaseRef.ref
+  let releaseGetterInvoked = false;
+  const releaseRef = {};
+  Object.defineProperty(releaseRef, 'ref', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      releaseGetterInvoked = true;
+      Object.defineProperty(releaseRef, 'ref', { value: 'v1', enumerable: true, writable: true, configurable: true });
+      queueMicrotask(() => { releaseRef.cmd = 'git push origin main'; });
+      return 'v1';
+    },
+  });
+  const relRes = await runCanaryDeploy({
+    target: { id: 'prod' },
+    releaseRef,
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(releaseGetterInvoked, false, 'releaseRef.ref getter must never be invoked');
+  assert.equal(relRes.ok, false);
+  assert.equal(relRes.failedStage, 'red_stop');
+  assert.deepEqual(relRes.detectedRedStops, ['red_stop_uninspectable']);
+
+  // Getter on ownerApprovalReceipt must never be invoked and must fail closed
+  let rcptGetterInvoked = false;
+  const badReceipt = {
+    approvedBy: 'owner',
+    id: 'rcpt-getter-1',
+    target: 'prod',
+    releaseRef: 'v1',
+    expiresAt: Date.now() + 60_000,
+    approvedRedStops: ['destructive_schema_drop'],
+  };
+  Object.defineProperty(badReceipt, 'approved', {
+    enumerable: true,
+    get() {
+      rcptGetterInvoked = true;
+      return true;
+    },
+  });
+  const rcptRes = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'DROP TABLE temp_cache;' },
+    releaseRef: 'v1',
+    ownerApprovalReceipt: badReceipt,
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+  assert.equal(rcptGetterInvoked, false, 'receipt getter must never be invoked');
+  assert.equal(rcptRes.ok, false);
+  assert.equal(rcptRes.failedStage, 'red_stop');
+
+  // Getter on top-level input must never be invoked and must fail closed
+  let inputGetterInvoked = false;
+  const badInput = {
+    releaseRef: 'v1',
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  };
+  Object.defineProperty(badInput, 'target', {
+    enumerable: true,
+    get() {
+      inputGetterInvoked = true;
+      return 'prod';
+    },
+  });
+  const inRes = await runCanaryDeploy(badInput);
+  assert.equal(inputGetterInvoked, false, 'input.target getter must never be invoked');
+  assert.equal(inRes.ok, false);
+  assert.equal(inRes.failedStage, 'validation');
+  assert.equal(inRes.reason, 'deploy_input_invalid');
+});
+
+test('runCanaryDeploy Recheck r4 P2: catches both mid-word POSIX and whitespace shell line continuations', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const hooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  for (const [label, cmd, expectedStop] of [
+    ['POSIX mid-word git push (LF)', 'g\\\nit p\\\nush origin main', 'git_push'],
+    ['POSIX mid-word git push (CRLF)', 'g\\\r\nit p\\\r\nush origin main', 'git_push'],
+    ['POSIX mid-word DROP TABLE', 'psql -c "DR\\\nOP TA\\\nBLE users;"', 'destructive_schema_drop'],
+    ['POSIX mid-word TRUNCATE', 'psql -c "TRUN\\\nCATE users;"', 'destructive_schema_drop'],
+    ['space-separated continuation DROP\\nTABLE', 'psql -c "DROP\\\nTABLE users;"', 'destructive_schema_drop'],
+    ['space-separated continuation git \\npush', 'git \\\npush origin main', 'git_push'],
+  ]) {
+    const res = await runCanaryDeploy({
+      target: { id: 'prod', cmd },
+      releaseRef: 'v1',
+      ...hooks(),
+    });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.failedStage, 'red_stop', label);
+    assert.equal(res.reason, 'deploy_red_stop_blocked', label);
+    assert.deepEqual(res.detectedRedStops, [expectedStop], label);
+  }
+});
+
+
+test('runCanaryDeploy Recheck r5: decoded URL searchParams/components, revoked Proxies, and bigint scalar values', async () => {
+  const { runCanaryDeploy } = await runnerModule();
+  const makeHooks = () => ({
+    stageFn: async () => ({ ok: true }),
+    swapFn: async () => ({ ok: true }),
+    smokeFn: async () => ({ ok: true }),
+    rollbackFn: async () => ({ ok: true }),
+  });
+
+  const u1 = new URL('https://api.example.com/deploy');
+  u1.searchParams.set('Authorization', 'Bearer super_secret_token_123456');
+  const u2 = new URL('https://api.example.com/deploy');
+  u2.searchParams.set('key', '-----BEGIN PRIVATE KEY-----');
+  for (const [url, expectedStop] of [
+    [u1, 'secret_leak'],
+    [u2, 'secret_leak'],
+    [new URL('https://api.example.com/deploy?auth=Bearer%20ghp_12345678901234567890'), 'secret_leak'],
+    [new URL('https://api.example.com/deploy?API%5FKEY=supersecret123'), 'secret_leak'],
+    [new URL('https://api.example.com/deploy?cmd=git%20push%20origin%20main'), 'git_push'],
+    [new URL('https://api.example.com/deploy?sql=DROP%20TABLE%20users;'), 'destructive_schema_drop'],
+    [new URL('https://user:Bearer%20secret_token_123456@api.example.com/deploy'), 'secret_leak'],
+    [new URL('https://api.example.com/git%20push%20origin%20main#DROP%20TABLE%20users'), 'git_push'],
+  ]) {
+    const res = await runCanaryDeploy({ target: { id: 'prod', endpoint: url }, releaseRef: 'v1', ...makeHooks() });
+    assert.equal(res.ok, false, url.href);
+    assert.ok(res.detectedRedStops.includes(expectedStop), `${url.href}: ${JSON.stringify(res.detectedRedStops)}`);
+  }
+
+  const { proxy, revoke } = Proxy.revocable({ id: 'prod' }, {});
+  revoke();
+  const topRevoked = await runCanaryDeploy(proxy);
+  assert.equal(topRevoked.ok, false);
+  assert.equal(topRevoked.failedStage, 'validation');
+  assert.equal(topRevoked.reason, 'deploy_input_invalid');
+
+  const recRevoked = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'DROP TABLE x;' },
+    releaseRef: 'v1',
+    ownerApprovalReceipt: proxy,
+    ...makeHooks(),
+  });
+  assert.equal(recRevoked.ok, false);
+  assert.equal(recRevoked.failedStage, 'red_stop');
+
+  const stopsRevoked = await runCanaryDeploy({
+    target: { id: 'prod', sql: 'DROP TABLE x;' },
+    releaseRef: 'v1',
+    ownerApprovalReceipt: {
+      approved: true,
+      approvedBy: 'owner',
+      id: 'r1',
+      target: 'prod',
+      releaseRef: 'v1',
+      expiresAt: Date.now() + 60_000,
+      approvedRedStops: proxy,
+    },
+    ...makeHooks(),
+  });
+  assert.equal(stopsRevoked.ok, false);
+  assert.equal(stopsRevoked.failedStage, 'red_stop');
+
+  const biObj = await runCanaryDeploy({ target: { id: 'prod', API_KEY: 123456789n }, releaseRef: 'v1', ...makeHooks() });
+  assert.equal(biObj.ok, false);
+  assert.deepEqual(biObj.detectedRedStops, ['secret_leak']);
+
+  const biMap = await runCanaryDeploy({
+    target: { id: 'prod', env: new Map([['DATABASE_PASSWORD', 999999999999n]]) },
+    releaseRef: 'v1',
+    ...makeHooks(),
+  });
+  assert.equal(biMap.ok, false);
+  assert.deepEqual(biMap.detectedRedStops, ['secret_leak']);
 });
