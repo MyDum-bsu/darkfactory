@@ -429,3 +429,17 @@ test('panel retries only the failed seat on provider_transient without re-runnin
   await assert.rejects(runExhaust(binding, { ...panel, review: roles.critic }), /review_panel_incomplete:provider_transient/);
   assert.equal(exhaustCalls, 3);
 });
+
+test('arbiter_unavailable on a P1-only panel conflict degrades fail-closed to REWORK instead of dead ESCALATE', async () => {
+  const run = isolatedReviewPanelRunner({
+    makePrimary: () => async (_, { review }) => vote(review),
+    makePi: () => async (_, { review }) => ({ ...vote(review, 'REWORK', [bug]), excerpt: 'concrete P1 objection' }),
+    makeArbiter: () => async () => { throw new Error('provider_429_exhausted'); },
+  });
+  const res = await run(binding, panel);
+  assert.equal(res.status, 'REWORK');
+  assert.equal(res.verdict, 'REVIEW_BLOCKED');
+  assert.equal(res.findings.length, 1);
+  assert.equal(res.panel.arbitration.reason, 'arbiter_unavailable');
+  assert.match(res.summary, /Arbiter unavailable; enforcing 1 evidenced P1/);
+});

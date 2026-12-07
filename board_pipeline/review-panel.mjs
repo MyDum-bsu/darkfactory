@@ -220,11 +220,16 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
         arbitrate: makeArbiter(options) });
       options.signal?.throwIfAborted();
       status = arbitration.decision === 'accept_with_notes' ? 'PASS'
-        : arbitration.decision === 'directed_rework' ? 'REWORK' : 'ESCALATE';
+        : arbitration.decision === 'directed_rework' ? 'REWORK'
+        : (arbitration.decision === 'hold' && arbitration.reason === 'arbiter_unavailable') ? 'REWORK'
+        : 'ESCALATE';
     }
+    const arbiterUnavailableFallback = arbitration?.decision === 'hold' && arbitration?.reason === 'arbiter_unavailable';
     return { ...anchor, status, verdict: verdicts[status], findings: status === 'PASS' ? [] : findings,
-      summary: arbitration?.notes ?? arbitration?.directive ?? arbitration?.question ?? arbitration?.reason ??
-        reviews.find(r => r.status === status)?.summary ?? anchor.summary,
+      summary: arbiterUnavailableFallback
+        ? `Arbiter unavailable; enforcing ${findings.length} evidenced P1 finding(s) as REWORK.`
+        : arbitration?.notes ?? arbitration?.directive ?? arbitration?.question ?? arbitration?.reason ??
+          reviews.find(r => r.status === status)?.summary ?? anchor.summary,
       excerpt: status === 'PASS' ? undefined : arbitration?.directive ?? objections.find(r => r.excerpt)?.excerpt,
       severity_gated: reviews.some(r => r.severity_gated), sidecar_findings: soft,
       usage: sumUsages(reviews.map(r => r.usage)),
