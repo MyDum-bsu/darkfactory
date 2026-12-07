@@ -192,17 +192,19 @@ export function analyzeDiffTree(raw, { allowTestDeletion = false } = {}) {
 // without introducing a fragile multi-line JS lexer. Never exempts bare `return;`,
 // `return undefined;`, control blocks (`if`/`for`/`while`/`switch`/`catch`/`with`),
 // test/it/describe callbacks, nested parens/braces, or trailing statements.
+const SAFE_HELPER_FORBIDDEN = '(?:test|it|describe|before|after|beforeEach|afterEach|if|else|for|while|do|switch|case|default|try|catch|finally|with|return|throw|new|delete|void|typeof|await|yield|import|export|class|function|super)';
+const SAFE_HELPER_PARAMS = '[ \\t]*(?:(?:\\.\\.\\.)?[A-Za-z_$][\\w$]*(?:[ \\t]*,[ \\t]*(?:\\.\\.\\.)?[A-Za-z_$][\\w$]*)*[ \\t]*,?)?[ \\t]*';
 const SAFE_SINGLE_LINE_HELPER_RETURN_RE = new RegExp(
-  '^\\s*(?:' +
-    '(?:(?:export\\s+)?(?:async\\s+)?function\\s+(?!(?:test|it|describe)\\b)[A-Za-z_$][\\w$]*\\s*\\([^()\\r\\n]*\\))' +
-    '|(?:(?:(?:async|static|get|set)\\s+){0,2}#?(?!(?:test|it|describe|before|after|beforeEach|afterEach|if|for|while|switch|catch|with|return)\\b)[A-Za-z_$][\\w$]*\\s*\\([^()\\r\\n]*\\))' +
-    '|(?:(?:(?:const|let|var)\\s+)?(?!(?:test|it|describe)\\b)[A-Za-z_$][\\w$]*\\s*(?:=|:)\\s*(?:async\\s+)?(?:\\([^()\\r\\n]*\\)|[A-Za-z_$][\\w$]*)\\s*=>)' +
-  ')\\s*\\{\\s*return\\s+(?:0|true|null)\\s*;?\\s*\\}\\s*[,;]?\\s*$',
+  '^[ \\t]*(?:' +
+    `(?:(?:export[ \\t]+)?(?:async[ \\t]+)?function[ \\t]+(?!${SAFE_HELPER_FORBIDDEN}\\b)[A-Za-z_$][\\w$]*[ \\t]*\\(${SAFE_HELPER_PARAMS}\\))` +
+    `|(?:(?:(?:async|static|get|set)[ \\t]+){0,2}#?(?!${SAFE_HELPER_FORBIDDEN}\\b)[A-Za-z_$][\\w$]*[ \\t]*\\(${SAFE_HELPER_PARAMS}\\))` +
+    `|(?:(?:(?:const|let|var)[ \\t]+)?(?!${SAFE_HELPER_FORBIDDEN}\\b)[A-Za-z_$][\\w$]*[ \\t]*(?:=|:)[ \\t]*(?:async[ \\t]+)?(?:\\(${SAFE_HELPER_PARAMS}\\)|[A-Za-z_$][\\w$]*)[ \\t]*=>)` +
+  ')[ \\t]*\\{[ \\t]*return[ \\t]+(?:0|true|null)[ \\t]*(?:;[ \\t]*)?\\}[ \\t]*(?:[,;][ \\t]*)?$',
 );
 
 function isSafeSingleLineHelperReturn(text) {
   if (typeof text !== 'string' || text.length > 512) return false;
-  if (text.includes('\r') || text.includes('\n')) return false;
+  if (/[\r\n\u2028\u2029]/.test(text)) return false;
   return SAFE_SINGLE_LINE_HELPER_RETURN_RE.test(text);
 }
 

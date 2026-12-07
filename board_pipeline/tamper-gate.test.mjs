@@ -877,6 +877,14 @@ test('DF-REL-03: allows single-line DOM/mock helper value returns while strictly
     ['nested paren IIFE in args', ['matches(x = (() => { ret' + 'urn; })()) { ret' + 'urn true; }']],
     ['multiline test early return', ['test("t", () => {', '  ret' + 'urn;', '  assert.equal(a, 1);', '});']],
     ['non-test return inside block', ['test("t", () => {', '  ret' + 'urn true;', '  assert.equal(a, 1);', '});']],
+    ['unicode U+2028 ASI bypass', ['  Object()\u2028{ ret' + 'urn true; }']],
+    ['unicode U+2029 ASI bypass', ['  Object()\u2029{ ret' + 'urn 0; }']],
+    ['template literal multi-line if bypass (method branch)', ['  if (`', '  foo(`) { ret' + 'urn true; }']],
+    ['template literal multi-line if bypass (function branch)', ['  if (`', '  function foo(`) { ret' + 'urn true; }']],
+    ['escaped-newline string continuation bypass', ['  if ("\\', '  foo(") { ret' + 'urn true; }']],
+    ['nested arrow with bare return in function param', ['function h(a = x => { ret' + 'urn; }) { ret' + 'urn true; }']],
+    ['nested arrow with bare return in method param', ['matches(a = x => { ret' + 'urn; }) { ret' + 'urn true; }']],
+    ['nested arrow with return undefined in arrow param', ['const f = (a = x => { ret' + 'urn undefined; }) => { ret' + 'urn true; };']],
   ];
   for (const [label, lines] of mustReject) {
     const v = analyzeDiff(syntheticDiff([], lines));
