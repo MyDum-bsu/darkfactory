@@ -1167,7 +1167,8 @@ export async function accept({ handoff, policy, journal, ports }) {
     // Кросс-семейственный инвариант до любого эффекта, когда исполнитель известен.
     if (profile.executor !== undefined) {
       try {
-        assertCrossFamily(profile.executor, profile.review);
+        assertCrossFamily(profile.executor, profile.review,
+          { allowSameFamily: profile.reviewPanel?.allowSameFamily === true });
       } catch (e) {
         throw new Denied(e instanceof ReviewDenied ? e.reason : 'review_same_family');
       }
@@ -1368,6 +1369,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     // переключения на резерв.
     const executor = attempt.executor ?? profile.executor;
     const arbiter = attempt.arbiter ?? profile.arbiter;
+    const allowSameFamily = profile.reviewPanel?.allowSameFamily === true;
     // Закреплённая триада попытки (#1263): сама обязана доказать три
     // независимых семейства и совпасть с исполнителем/критиком профиля/
     // арбитром — несогласованная или однофамильная триада отклоняется
@@ -1375,7 +1377,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     if (attempt.triad !== undefined) {
       try {
         assertTriadIndependent({ executor: attempt.triad.worker,
-          critic: attempt.triad.critic, arbiter: attempt.triad.arbiter });
+          critic: attempt.triad.critic, arbiter: attempt.triad.arbiter }, { allowSameFamily });
       } catch (e) {
         throw new Denied(e instanceof ReviewDenied ? `invalid_triad:${e.reason}` : 'invalid_triad');
       }
@@ -1395,9 +1397,9 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
     }
     try {
       if (arbiter !== undefined) {
-        assertTriadIndependent({ executor, critic: profile.review, arbiter });
+        assertTriadIndependent({ executor, critic: profile.review, arbiter }, { allowSameFamily });
       } else if (executor !== undefined) {
-        assertCrossFamily(executor, profile.review);
+        assertCrossFamily(executor, profile.review, { allowSameFamily });
       }
     } catch (e) {
       throw new Denied(e instanceof ReviewDenied ? e.reason : 'review_same_family');
@@ -1886,7 +1888,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
             executor: attempt.executor ?? profile.executor,
             critic: profile.review,
             arbiter: arbitrationReceipt.arbiter,
-          });
+          }, { allowSameFamily: profile.reviewPanel?.allowSameFamily === true });
         } catch {
           receiptOk = false;
         }

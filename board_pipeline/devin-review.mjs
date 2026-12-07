@@ -780,7 +780,8 @@ export function isolatedDevinReviewRunner({ journal, prompt = '', timeoutMs, idl
     if (!isDevinReview(profile?.review)) throw new ReviewDenied('review_profile_not_approved');
     const pin = { provider: profile.review.provider, model: profile.review.model,
       reasoningLevel: profile.review.reasoningLevel };
-    assertCrossFamily(binding.executor ?? profile.executor, pin);
+    const families = assertCrossFamily(binding.executor ?? profile.executor, pin,
+      { allowSameFamily: profile?.reviewPanel?.allowSameFamily === true });
     if (!SHA.test(binding.candidate_sha ?? '') || !SHA.test(binding.base_sha ?? '')) {
       throw new ReviewDenied('review_requires_full_sha');
     }
@@ -829,6 +830,7 @@ export function isolatedDevinReviewRunner({ journal, prompt = '', timeoutMs, idl
         ...verdict,
         sidecar_findings: verdict.sidecar_findings ?? [],
         severity_gated: verdict.severity_gated === true,
+        ...(families.sameFamily ? { same_family_review: true } : {}),
         task: binding.task_id,
         sha: binding.candidate_sha,
         tree_sha: before.tree,

@@ -496,3 +496,61 @@ test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLeve
     assert.equal(reviewPolicy.isDevinArbiter(bad), false, JSON.stringify(bad));
   }
 });
+
+test('reviewPanelPolicy: allowSameFamily and preferredSecondarySeats validation and freezing', () => {
+  assert.deepEqual(reviewPolicy.reviewPanelPolicy(), { mode: 'dynamic', size: 2 });
+  assert.deepEqual(reviewPolicy.reviewPanelPolicy({ size: 3 }), { mode: 'dynamic', size: 3 });
+
+  const withSame = reviewPolicy.reviewPanelPolicy({
+    mode: 'panel',
+    size: 2,
+    allowSameFamily: true,
+    preferredSecondarySeats: [
+      reviewPolicy.NEON_CRITIC,
+      reviewPolicy.DEVIN_SWE_CRITIC,
+      reviewPolicy.PI_SOL_CRITIC,
+      reviewPolicy.ZCODE_PI_CRITIC,
+    ],
+  });
+  assert.equal(withSame.mode, 'panel');
+  assert.equal(withSame.size, 2);
+  assert.equal(withSame.allowSameFamily, true);
+  assert.equal(Object.isFrozen(withSame.preferredSecondarySeats), true);
+  assert.equal(withSame.preferredSecondarySeats.length, 4);
+  for (const seat of withSame.preferredSecondarySeats) {
+    assert.equal(Object.isFrozen(seat), true);
+  }
+  assert.deepEqual(withSame.preferredSecondarySeats[0], reviewPolicy.NEON_CRITIC);
+
+  const explicitFalse = reviewPolicy.reviewPanelPolicy({ allowSameFamily: false });
+  assert.deepEqual(explicitFalse, { mode: 'dynamic', size: 2, allowSameFamily: false });
+
+  // Sparse array must fail closed.
+  const sparse = new Array(2);
+  sparse[0] = reviewPolicy.NEON_CRITIC;
+
+  for (const bad of [
+    { allowSameFamily: 'true' },
+    { allowSameFamily: 1 },
+    { allowSameFamily: null },
+    { allowSameFamily: undefined },
+    { preferredSecondarySeats: [] },
+    { preferredSecondarySeats: 'google/gemini-4-neon' },
+    { preferredSecondarySeats: null },
+    { preferredSecondarySeats: sparse },
+    { preferredSecondarySeats: [
+      reviewPolicy.NEON_CRITIC,
+      reviewPolicy.DEVIN_SWE_CRITIC,
+      reviewPolicy.DEVIN_OPUS_CRITIC,
+      reviewPolicy.ZCODE_PI_CRITIC,
+      reviewPolicy.DEEPSEEK_PI_CRITIC,
+    ] },
+    { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'low' }] },
+    { preferredSecondarySeats: [{ provider: 'devin', model: 'unapproved-model', reasoningLevel: 'high' }] },
+    { preferredSecondarySeats: [{ ...reviewPolicy.NEON_CRITIC, extra: true }] },
+    { preferredSecondarySeats: [null] },
+    { unknownKey: true },
+  ]) {
+    assert.throws(() => reviewPolicy.reviewPanelPolicy(bad), /review_panel_policy_invalid/, JSON.stringify(bad));
+  }
+});

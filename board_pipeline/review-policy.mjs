@@ -97,15 +97,6 @@ export function defaultReviewRoles(env = process.env) {
     : { critic: PI_SOL_CRITIC, arbiter: NEON_PI_ARBITER };
 }
 
-// size is the number of seats on expansion, not a vote threshold.
-export function reviewPanelPolicy(policy = {}) {
-  if (!policy || ![null, Object.prototype].includes(Object.getPrototypeOf(policy)) ||
-      Object.keys(policy).some(k => !['mode', 'size'].includes(k))) throw new Error('review_panel_policy_invalid');
-  const { mode = 'dynamic', size = 2 } = policy;
-  if (!['dynamic', 'panel', 'single'].includes(mode) || ![2, 3].includes(size)) throw new Error('review_panel_policy_invalid');
-  return { mode, size };
-}
-
 const SKILLS = new Set(['logika', 'humanizer']);
 const LEGACY_PI_MODELS = new Set(['gpt-6.2-sol', 'gpt-6.2-astra']);
 
@@ -121,6 +112,49 @@ export function isSubscriptionPiReview(review) {
   return ['medium', 'high'].includes(review?.reasoningLevel) &&
     ((review.provider === ZCODE_PI_CRITIC.provider && review.model === ZCODE_PI_CRITIC.model) ||
      (review.provider === DEEPSEEK_PI_CRITIC.provider && review.model === DEEPSEEK_PI_CRITIC.model));
+}
+
+const REVIEW_PANEL_KEYS = new Set(['mode', 'size', 'allowSameFamily', 'preferredSecondarySeats']);
+const REVIEW_SEAT_KEYS = new Set(['provider', 'model', 'reasoningLevel']);
+
+function isApprovedPanelSeat(seat) {
+  return isAgyReview(seat) || isDevinReview(seat) || isLegacyPiReview(seat) || isSubscriptionPiReview(seat);
+}
+
+// size is the number of seats on expansion, not a vote threshold.
+// allowSameFamily and preferredSecondarySeats are operator-only reviewPanel controls.
+export function reviewPanelPolicy(policy = {}) {
+  if (!policy || ![null, Object.prototype].includes(Object.getPrototypeOf(policy)) ||
+      Object.keys(policy).some(k => !REVIEW_PANEL_KEYS.has(k))) throw new Error('review_panel_policy_invalid');
+  const { mode = 'dynamic', size = 2 } = policy;
+  if (!['dynamic', 'panel', 'single'].includes(mode) || ![2, 3].includes(size)) throw new Error('review_panel_policy_invalid');
+  const out = { mode, size };
+  if (Object.hasOwn(policy, 'allowSameFamily')) {
+    if (typeof policy.allowSameFamily !== 'boolean') throw new Error('review_panel_policy_invalid');
+    out.allowSameFamily = policy.allowSameFamily;
+  }
+  if (Object.hasOwn(policy, 'preferredSecondarySeats')) {
+    const raw = policy.preferredSecondarySeats;
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 4) throw new Error('review_panel_policy_invalid');
+    const normalized = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      if (!Object.hasOwn(raw, i)) throw new Error('review_panel_policy_invalid');
+      const seat = raw[i];
+      if (!seat || typeof seat !== 'object' || Array.isArray(seat) ||
+          ![null, Object.prototype].includes(Object.getPrototypeOf(seat)) ||
+          Object.keys(seat).some(k => !REVIEW_SEAT_KEYS.has(k)) ||
+          !isApprovedPanelSeat(seat)) {
+        throw new Error('review_panel_policy_invalid');
+      }
+      normalized.push(Object.freeze({
+        provider: seat.provider,
+        model: seat.model,
+        reasoningLevel: seat.reasoningLevel,
+      }));
+    }
+    out.preferredSecondarySeats = Object.freeze(normalized);
+  }
+  return out;
 }
 
 export function isSolArbiter(arbiter) {

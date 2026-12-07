@@ -100,7 +100,7 @@ export function selectWorker() {
 // независимого семейства — как для первичного воркера, так и после
 // любого переключения на резерв.
 export function assertTriadIndependent({ executor, critic = DEFAULT_CRITIC, arbiter = DEFAULT_ARBITER },
-  { reportSidekick = typeof executor !== 'string' } = {}) {
+  { reportSidekick = typeof executor !== 'string', allowSameFamily = false } = {}) {
   const ef = executor !== undefined ? workerFamily(executor) : null;
   const sidekickOf = seat => fusionModelMeta(typeof seat === 'string' ? seat.slice(seat.indexOf('/') + 1) : seat?.model)?.sidekickFamily;
   const sidekickFamily = sidekickOf(executor);
@@ -112,18 +112,20 @@ export function assertTriadIndependent({ executor, critic = DEFAULT_CRITIC, arbi
   if (cf === null) throw new ReviewDenied('review_unknown_family');
   if (executor !== undefined) {
     if (ef === null) throw new ReviewDenied('review_unknown_family');
-    if (executorFamilies.has(cf)) throw new ReviewDenied('review_same_family');
+    if (allowSameFamily !== true && executorFamilies.has(cf)) throw new ReviewDenied('review_same_family');
   }
   if (arbiter !== undefined && arbiter !== null) {
     if (af === null) throw new ReviewDenied('arbiter_unknown_family');
-    if (af === cf || executorFamilies.has(af)) {
+    if (allowSameFamily !== true && (af === cf || executorFamilies.has(af))) {
       throw new ReviewDenied('arbiter_family_not_independent');
     }
   }
-  const used = new Set([...executorFamilies, cf, af]);
-  for (const [extra, reason] of [[criticSidekick, 'review_same_family'], [arbiterSidekick, 'arbiter_family_not_independent']]) {
-    if (extra && used.has(extra)) throw new ReviewDenied(reason);
-    if (extra) used.add(extra);
+  if (allowSameFamily !== true) {
+    const used = new Set([...executorFamilies, cf, af]);
+    for (const [extra, reason] of [[criticSidekick, 'review_same_family'], [arbiterSidekick, 'arbiter_family_not_independent']]) {
+      if (extra && used.has(extra)) throw new ReviewDenied(reason);
+      if (extra) used.add(extra);
+    }
   }
   // Keep legacy string reports at three fields unless the caller needs every occupied family.
   return { executor: ef, critic: cf, arbiter: af, ...(reportSidekick && sidekickFamily ? { sidekick: sidekickFamily } : {}),
@@ -514,7 +516,7 @@ export function maxHarmOf(findings) {
 // evidence }) — порт к модели арбитра; ответ — строго типизированное решение.
 export async function resolveArbitration({
   attempt, trigger, arbitrationUsed = 0, arbiter = DEFAULT_ARBITER, critic = DEFAULT_CRITIC,
-  maxHarm = 0, subjectDigest = null, dodViolation = false, verifyHeld, arbitrate,
+  maxHarm = 0, subjectDigest = null, dodViolation = false, verifyHeld, arbitrate, allowSameFamily = false,
 } = {}) {
   const evidence = trigger?.evidence ?? null;
   // Красный детерминированный гейт не арбитрируется: прямой hold владельцу.
@@ -529,7 +531,7 @@ export async function resolveArbitration({
     return { decision: 'hold', reason: 'arbiter_unavailable', evidence };
   }
   try {
-    assertTriadIndependent({ executor: attempt?.executor ?? PRIMARY_WORKER, critic, arbiter });
+    assertTriadIndependent({ executor: attempt?.executor ?? PRIMARY_WORKER, critic, arbiter }, { allowSameFamily });
   } catch {
     return { decision: 'hold', reason: 'arbiter_unavailable', evidence };
   }

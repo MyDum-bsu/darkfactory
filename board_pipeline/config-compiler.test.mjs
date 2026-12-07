@@ -685,3 +685,96 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     assert.equal(has({ profile: { checks: [{ argv: ['node', '--test'] }] }, packageTestScript: script }), true, JSON.stringify(script));
   }
 });
+
+test('roleRoutingPath reviewPanel override preserves v2 invariantPolicyDigest and enforces allowSameFamily/preferredSecondarySeats', async t => {
+  const compiler = await import('./config-compiler.mjs');
+  const { DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, NEON_CRITIC } = await import('./review-policy.mjs');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'role-routing-panel-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const p of ['wt', 'inbox', 'ops', 'ops/memory']) await mkdir(join(dir, p));
+  for (const f of ['brief', 'review', 'gate', 'routes.json', 'ledger']) {
+    await writeFile(join(dir, 'ops', f), f === 'routes.json' ? '{}' : '');
+  }
+
+  const basePolicy = compile({ configObject: config, baseDir: dir }).compiledPolicy;
+  const baseInputs = p => ({
+    policy: p,
+    routes: { routes: [{ base: sha, worktree: '/wt', gate: 'enforce' }] },
+    brief: 'brief',
+    reviewPrompt: 'prompt',
+    reviewGate: 'gate',
+    skills: [],
+  });
+
+  // Case 1: base policy without reviewPanel -- toggling allowSameFamily & preferredSecondarySeats keeps v2 identical.
+  const v2WithoutPanel = compiler.invariantPolicyDigest(baseInputs(basePolicy));
+  const overriddenNoPanel = compiler.applyRoleRoutingOverride(basePolicy, {
+    worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    critic: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    reviewPanel: { allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+  });
+  assert.equal(overriddenNoPanel.profiles.unit.reviewPanel.allowSameFamily, true);
+  assert.deepEqual(overriddenNoPanel.profiles.unit.reviewPanel.preferredSecondarySeats, [NEON_CRITIC]);
+  assert.equal(compiler.invariantPolicyDigest(baseInputs(overriddenNoPanel)), v2WithoutPanel);
+
+  // Case 2: base policy WITH reviewPanel { mode: 'panel', size: 2 } -- toggling quota routing preserves v2.
+  const panelBase = structuredClone(basePolicy);
+  panelBase.profiles.unit.reviewPanel = { mode: 'panel', size: 2 };
+  const v2WithPanel = compiler.invariantPolicyDigest(baseInputs(panelBase));
+  assert.notEqual(v2WithPanel, v2WithoutPanel);
+
+  const overriddenWithPanel = compiler.applyRoleRoutingOverride(panelBase, {
+    worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    critic: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    reviewPanel: { allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+  });
+  assert.equal(overriddenWithPanel.profiles.unit.reviewPanel.mode, 'panel');
+  assert.equal(overriddenWithPanel.profiles.unit.reviewPanel.size, 2);
+  assert.equal(overriddenWithPanel.profiles.unit.reviewPanel.allowSameFamily, true);
+  assert.deepEqual(overriddenWithPanel.profiles.unit.reviewPanel.preferredSecondarySeats, [NEON_CRITIC]);
+  assert.equal(compiler.invariantPolicyDigest(baseInputs(overriddenWithPanel)), v2WithPanel);
+
+  // Changing mode or size still changes v2 (structural safety invariants remain pinned).
+  const resized = compiler.applyRoleRoutingOverride(panelBase, {
+    reviewPanel: { mode: 'panel', size: 3, allowSameFamily: true },
+  });
+  assert.notEqual(compiler.invariantPolicyDigest(baseInputs(resized)), v2WithPanel);
+
+  // Same-family primary triad succeeds ONLY when allowSameFamily: true is explicitly set.
+  assert.throws(() => compiler.applyRoleRoutingOverride(panelBase, {
+    worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    critic: NEON_CRITIC,
+    arbiter: NEON_CRITIC,
+  }), /review_same_family/);
+  const degradedSameFamily = compiler.applyRoleRoutingOverride(panelBase, {
+    worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    critic: NEON_CRITIC,
+    arbiter: NEON_CRITIC,
+    reviewPanel: { allowSameFamily: true },
+  });
+  assert.equal(degradedSameFamily.profiles.unit.review.model, NEON_CRITIC.model);
+  assert.equal(degradedSameFamily.profiles.unit.reviewPanel.allowSameFamily, true);
+
+  // Unapproved pin in preferredSecondarySeats fails closed with review_panel_policy_invalid.
+  assert.throws(() => compiler.applyRoleRoutingOverride(panelBase, {
+    reviewPanel: { preferredSecondarySeats: [{ provider: 'devin', model: 'fake-model', reasoningLevel: 'high' }] },
+  }), /review_panel_policy_invalid/);
+  assert.throws(() => compiler.applyRoleRoutingOverride(panelBase, {
+    reviewPanel: { allowSameFamily: 'yes' },
+  }), /review_panel_policy_invalid/);
+
+  // validatePolicyContract loads roleRoutingPath with reviewPanel override cleanly.
+  const routingFile = join(dir, 'ops', 'roles-panel.json');
+  await writeFile(routingFile, JSON.stringify({
+    worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+    critic: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    reviewPanel: { allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+  }));
+  const validated = await validatePolicyContract({ ...panelBase, roleRoutingPath: routingFile });
+  assert.equal(validated.effectivePolicy.profiles.unit.reviewPanel.allowSameFamily, true);
+  assert.deepEqual(validated.effectivePolicy.profiles.unit.reviewPanel.preferredSecondarySeats, [NEON_CRITIC]);
+  assert.equal(compiler.invariantPolicyDigest(baseInputs(validated.effectivePolicy)), v2WithPanel);
+});

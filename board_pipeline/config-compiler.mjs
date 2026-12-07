@@ -253,6 +253,7 @@ const INVARIANT_POLICY_EXCLUDED_TOP = new Set([
 ]);
 const INVARIANT_ROUTE_EXCLUDED = new Set(['base', 'worktree', 'critic', 'arbiter']);
 const INVARIANT_MODEL_EXCLUDED = new Set(['provider', 'model', 'reasoningLevel']);
+const INVARIANT_REVIEW_PANEL_EXCLUDED = new Set(['allowSameFamily', 'preferredSecondarySeats']);
 
 function omitKeys(obj, excluded) {
   if (!record(obj)) return obj;
@@ -266,6 +267,11 @@ function invariantProfile(profile) {
     const rest = omitKeys(out.review, INVARIANT_MODEL_EXCLUDED);
     if (Object.keys(rest).length === 0) delete out.review;
     else out.review = rest;
+  }
+  if (record(out.reviewPanel)) {
+    const rest = omitKeys(out.reviewPanel, INVARIANT_REVIEW_PANEL_EXCLUDED);
+    if (Object.keys(rest).length === 0) delete out.reviewPanel;
+    else out.reviewPanel = rest;
   }
   return out;
 }
@@ -355,29 +361,48 @@ export function applyRoleRoutingOverride(policy, override) {
   if (!record(policy) || !record(policy.bb)) fail('policy_bb_missing');
   if (!record(override)) fail('role_routing_invalid');
   for (const key of Object.keys(override)) {
-    if (!['worker', 'critic', 'arbiter'].includes(key)) fail('role_routing_invalid');
+    if (!['worker', 'critic', 'arbiter', 'reviewPanel'].includes(key)) fail('role_routing_invalid');
   }
   const next = { ...policy };
   if (Object.hasOwn(override, 'worker')) {
     next.bb = replaceModelFields(policy.bb, validateRoleSpec(override.worker));
   }
   const profileName = policy.route?.checkProfile;
-  if (Object.hasOwn(override, 'critic')) {
+  if (Object.hasOwn(override, 'critic') || Object.hasOwn(override, 'reviewPanel')) {
     if (!nonempty(profileName) || !record(policy.profiles) || !record(policy.profiles[profileName])) {
       fail('role_routing_invalid');
     }
     const baseProfile = policy.profiles[profileName];
-    const baseReview = record(baseProfile.review) ? baseProfile.review : {};
+    const nextProfile = { ...baseProfile };
+    if (Object.hasOwn(override, 'critic')) {
+      const baseReview = record(baseProfile.review) ? baseProfile.review : {};
+      nextProfile.review = replaceModelFields(baseReview, validateRoleSpec(override.critic));
+    }
+    if (Object.hasOwn(override, 'reviewPanel')) {
+      const overridePanel = override.reviewPanel;
+      reviewPanelPolicy(overridePanel);
+      const basePanel = record(baseProfile.reviewPanel) ? baseProfile.reviewPanel : {};
+      const validated = reviewPanelPolicy({ ...basePanel, ...overridePanel });
+      const mergedPanel = {};
+      if (Object.hasOwn(basePanel, 'mode') || Object.hasOwn(overridePanel, 'mode')) mergedPanel.mode = validated.mode;
+      if (Object.hasOwn(basePanel, 'size') || Object.hasOwn(overridePanel, 'size')) mergedPanel.size = validated.size;
+      if (Object.hasOwn(validated, 'allowSameFamily')) mergedPanel.allowSameFamily = validated.allowSameFamily;
+      if (Object.hasOwn(validated, 'preferredSecondarySeats')) mergedPanel.preferredSecondarySeats = validated.preferredSecondarySeats;
+      if (Object.keys(mergedPanel).length > 0) nextProfile.reviewPanel = mergedPanel;
+      else delete nextProfile.reviewPanel;
+    }
     next.profiles = {
       ...policy.profiles,
-      [profileName]: { ...baseProfile, review: replaceModelFields(baseReview, validateRoleSpec(override.critic)) },
+      [profileName]: nextProfile,
     };
   }
   if (Object.hasOwn(override, 'arbiter')) {
     next.arbiter = validateRoleSpec(override.arbiter);
   }
   assertPolicyModelMatrix({ policy: next });
-  const effectiveCritic = nonempty(profileName) ? next.profiles?.[profileName]?.review : undefined;
+  const effectiveProfile = nonempty(profileName) ? next.profiles?.[profileName] : undefined;
+  const effectiveCritic = effectiveProfile?.review;
+  const allowSameFamily = effectiveProfile?.reviewPanel?.allowSameFamily === true;
   if (effectiveCritic !== undefined) {
     const normalizedCritic = l2CriticSpec(effectiveCritic);
     if (normalizedCritic === null) fail('route_critic_not_runnable');
@@ -396,7 +421,7 @@ export function applyRoleRoutingOverride(policy, override) {
     executor: next.bb,
     ...(effectiveCritic !== undefined ? { critic: effectiveCritic } : {}),
     ...(next.arbiter !== undefined ? { arbiter: next.arbiter } : {}),
-  });
+  }, { allowSameFamily });
   return next;
 }
 
@@ -805,7 +830,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   if (Object.hasOwn(gates, 'derivedPaths')) compiledPolicy.profiles[gates.profile].derivedPaths = validateDerivedPaths(gates.derivedPaths);
   if (gates.proofTests !== undefined) compiledPolicy.profiles[gates.profile].proofTests = validateProofTests(gates.proofTests);
   if (Object.hasOwn(gates, 'reviewPanel')) {
-    const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size']);
+    const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size', 'allowSameFamily', 'preferredSecondarySeats']);
     try { compiledPolicy.profiles[gates.profile].reviewPanel = reviewPanelPolicy(panel); }
     catch { invalid('gates.reviewPanel'); }
   }
@@ -826,7 +851,10 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   }
   boardActivation(compiledPolicy);
   assertPolicyModelMatrix({ policy: compiledPolicy });
-  assertTriadIndependent({ executor: compiledPolicy.bb, critic: role('critic'), arbiter: compiledPolicy.arbiter });
+  assertTriadIndependent(
+    { executor: compiledPolicy.bb, critic: role('critic'), arbiter: compiledPolicy.arbiter },
+    { allowSameFamily: compiledPolicy.profiles[gates.profile].reviewPanel?.allowSameFamily === true },
+  );
   const displayOnlyKeys = Object.keys(consumedBy).filter(key => !consumedBy[key].length).sort();
   return { compiledPolicy, consumedBy, displayOnlyKeys };
 }

@@ -40,27 +40,60 @@ export function needsPanel(risk) {
     report.changedPaths.some(sensitivePath);
 }
 
+const seatKey = s => `${s.provider}\0${s.model}`;
+const isApprovedCritic = s => isAgyReview(s) || isDevinReview(s) || isLegacyPiReview(s) || isSubscriptionPiReview(s);
+
 // size is the width when expanded. Primary and arbiter pins are never rerouted
 // to fit a width; an unsatisfiable policy is a denial, not a smaller panel.
 export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk, _extraSeats = extraSeats }) {
-  const { mode, size } = reviewPanelPolicy(policy);
+  const { mode, size, allowSameFamily = false, preferredSecondarySeats } = reviewPanelPolicy(policy);
   if (!executor || !arbiter) deny('review_panel_triad_missing');
   const seats = [l2CriticSpec(primary)];
-  const families = assertTriadIndependent({ executor, critic: seats[0], arbiter }, { reportSidekick: true });
+  const families = assertTriadIndependent({ executor, critic: seats[0], arbiter }, { reportSidekick: true, allowSameFamily });
   // After the family checks, before any effect: the primary is an approved
-  // Agy pin, Devin Pro pin, legacy Pi pin, or exact subscription Pi pin — fail closed.
-  if (!isAgyReview(seats[0]) && !isDevinReview(seats[0]) && !isLegacyPiReview(seats[0]) && !isSubscriptionPiReview(seats[0])) {
+  // Agy pin, Devin Pro pin, legacy Pi pin, or exact subscription Pi pin -- fail closed.
+  if (!isApprovedCritic(seats[0])) {
     deny('review_profile_not_approved');
   }
   if (mode !== 'panel' && !needsPanel(risk)) return seats;
-  const used = new Set(Object.values(families));
-  const seatPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ..._extraSeats] : _extraSeats;
+  const seenSeatKeys = new Set([seatKey(seats[0])]);
+  const fallbackPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ..._extraSeats] : _extraSeats;
+  const seatPool = [...(preferredSecondarySeats ?? []), ...fallbackPool];
+  const tryAdd = (critic, blockedFamilies) => {
+    const spec = l2CriticSpec(critic);
+    if (!spec || !isApprovedCritic(spec)) return false;
+    const key = seatKey(spec);
+    if (seenSeatKeys.has(key)) return false;
+    const family = executorFamily(spec);
+    if (blockedFamilies && blockedFamilies.has(family)) return false;
+    const checked = assertTriadIndependent({ executor, critic: spec, arbiter }, { allowSameFamily }).critic;
+    seenSeatKeys.add(key);
+    blockedFamilies?.add(checked);
+    seats.push({ ...spec });
+    return seats.length === size;
+  };
+  if (!allowSameFamily) {
+    const used = new Set(Object.values(families));
+    for (const critic of seatPool) {
+      if (tryAdd(critic, used)) return seats;
+    }
+    deny('review_panel_insufficient_families');
+  }
+  // When allowSameFamily is enabled by operator policy, executor's family is
+  // eligible for critic seats. Satisfy operator preferredSecondarySeats first
+  // without duplicating critic families, then fallbackPool avoiding arbiter
+  // family, then relax family uniqueness while still preventing duplicate
+  // (provider, model) seats.
+  const usedCriticFamilies = new Set([families.critic, families.criticSidekick].filter(Boolean));
+  for (const critic of preferredSecondarySeats ?? []) {
+    if (tryAdd(critic, usedCriticFamilies)) return seats;
+  }
+  const usedCriticAndArbiter = new Set([...usedCriticFamilies, families.arbiter, families.arbiterSidekick].filter(Boolean));
+  for (const critic of fallbackPool) {
+    if (tryAdd(critic, usedCriticAndArbiter)) return seats;
+  }
   for (const critic of seatPool) {
-    if (used.has(executorFamily(critic))) continue;
-    const family = assertTriadIndependent({ executor, critic, arbiter }).critic;
-    used.add(family);
-    seats.push({ ...critic });
-    if (seats.length === size) return seats;
+    if (tryAdd(critic, null)) return seats;
   }
   deny('review_panel_insufficient_families');
 }
@@ -148,7 +181,10 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       let receipt;
       for (let retry = 0; ; retry++) {
         try {
-          receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(binding, { ...profile, review: seat }));
+          receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(
+            binding,
+            { ...profile, review: seat, ...(profile.reviewPanel !== undefined ? { reviewPanel: policy } : {}) },
+          ));
           break;
         } catch (err) {
           if (err?.reason !== 'provider_transient' || retry >= backoffs.length || signal.aborted) throw err;
@@ -217,7 +253,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       arbitration = await resolveArbitration({ attempt: { ...binding, executor }, critic: seats[0], arbiter,
         subjectDigest: binding.subject_digest, maxHarm: maxHarmOf(blocking), dodViolation: hasDodViolation(blocking),
         trigger: { kind: 'panel_p1_conflict', trigger: 'panel_disagreement', evidence },
-        arbitrate: makeArbiter(options) });
+        arbitrate: makeArbiter(options), allowSameFamily: policy.allowSameFamily === true });
       options.signal?.throwIfAborted();
       status = arbitration.decision === 'accept_with_notes' ? 'PASS'
         : arbitration.decision === 'directed_rework' ? 'REWORK'
@@ -232,6 +268,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
           reviews.find(r => r.status === status)?.summary ?? anchor.summary,
       excerpt: status === 'PASS' ? undefined : arbitration?.directive ?? objections.find(r => r.excerpt)?.excerpt,
       severity_gated: reviews.some(r => r.severity_gated), sidecar_findings: soft,
+      ...(reviews.some(r => r.same_family_review === true) ? { same_family_review: true } : {}),
       usage: sumUsages(reviews.map(r => r.usage)),
       panel: { mode: policy.mode, seats, reviews, ...(arbitration && { arbitration }) } };
   };

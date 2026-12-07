@@ -457,12 +457,14 @@ export function executorFamily(spec) {
 }
 
 // Жёсткий инвариант до любого эффекта: оба семейства известны и различны.
-export function assertCrossFamily(executor, critic) {
+export function assertCrossFamily(executor, critic, { allowSameFamily = false } = {}) {
   const e = executorMeta(executor);
   const c = executorMeta(critic);
   if (!e || !c) throw new ReviewDenied('review_unknown_family');
-  if ([e.leadFamily, e.sidekickFamily].some(f => f && (f === c.leadFamily || f === c.sidekickFamily))) {
-    throw new ReviewDenied('review_same_family');
+  const sameFamily = [e.leadFamily, e.sidekickFamily].some(f => f && (f === c.leadFamily || f === c.sidekickFamily));
+  if (sameFamily) {
+    if (allowSameFamily !== true) throw new ReviewDenied('review_same_family');
+    return { executor: e.leadFamily, critic: c.leadFamily, sameFamily: true };
   }
   return { executor: e.leadFamily, critic: c.leadFamily };
 }
@@ -1359,7 +1361,8 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
       throw new ReviewDenied('review_profile_not_approved');
     }
     // Кросс-семейственный инвариант до запуска контейнера и модели.
-    assertCrossFamily(binding.executor ?? profile.executor, critic);
+    const families = assertCrossFamily(binding.executor ?? profile.executor, critic,
+      { allowSameFamily: profile?.reviewPanel?.allowSameFamily === true });
     if (!SHA.test(binding.candidate_sha ?? '')) {
       throw new ReviewDenied('review_requires_full_sha');
     }
@@ -1599,6 +1602,7 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
         },
         // VS-3: суммарный usage ходов pi; провайдер не отдал — явный null.
         usage: parsed.usage ?? null,
+        ...(families.sameFamily ? { same_family_review: true } : {}),
         isolation: 'docker-ro-v1',
       };
     } finally {
