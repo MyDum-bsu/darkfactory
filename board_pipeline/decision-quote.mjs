@@ -86,9 +86,8 @@ function compareRecency(left, right) {
   return 0;
 }
 
-function pickNewestRecord(candidates) {
-  const best = candidates.find(cand => candidates.every(other => other === cand || compareRecency(cand, other) > 0));
-  return best ? { ok: true, record: best } : { ok: false };
+function cohortBeats(left, right) {
+  return left.some(a => right.every(b => compareRecency(a, b) > 0));
 }
 
 export function decisionTextSha256(text) {
@@ -183,43 +182,54 @@ function traceExplicitChain(start, records, byId, duplicateIds, projectId) {
   }
 }
 
-function isSupersededInPool(record, trace, poolSet) {
-  if (trace.kind === 'cycle') return false;
-  if (trace.kind === 'terminal' && trace.head !== record && poolSet.has(trace.head)) return true;
-  return trace.hops.some(hop => poolSet.has(hop) && compareRecency(hop, record) >= 0);
+function poolRootFor(item, byRecord) {
+  if (item.trace.kind === 'cycle') return null;
+  const hop = [...item.trace.hops].reverse().find(h => byRecord.has(h));
+  const target = hop ? byRecord.get(hop) : null;
+  return target && target.trace.kind !== 'cycle' && !target.trace.hops.some(h => byRecord.has(h))
+    ? target
+    : null;
 }
 
 function pickPoolHead(pool, records, byId, duplicateIds, projectId) {
-  const poolSet = new Set(pool);
   const traced = pool.map(record => ({
     record,
     trace: traceExplicitChain(record, records, byId, duplicateIds, projectId),
+    cohort: [record],
   }));
-  const remaining = traced.filter(item => !isSupersededInPool(item.record, item.trace, poolSet));
-  const picked = pickNewestRecord(remaining.map(item => item.record));
-  if (picked.ok) return { kind: 'found', record: picked.record };
+  const byRecord = new Map(traced.map(item => [item.record, item]));
+  const remaining = [];
+  for (const item of traced) {
+    const root = poolRootFor(item, byRecord);
+    if (root) root.cohort.push(item.record);
+    else remaining.push(item);
+  }
+  const winner = remaining.find(cand =>
+    remaining.every(other => other === cand || cohortBeats(cand.cohort, other.cohort)));
+  if (winner) return { kind: 'found', record: winner.record };
   const maximal = remaining.filter(item =>
-    !remaining.some(other => other !== item && compareRecency(other.record, item.record) > 0));
+    !remaining.some(other => other !== item && cohortBeats(other.cohort, item.cohort)));
   if (maximal.length > 0 && maximal.every(item => item.trace.kind === 'cycle')) {
     return { kind: 'cycle', record: maximal[0].record };
   }
-  return { kind: 'ambiguous' };
+  return { kind: 'ambiguous', maximal };
 }
 
 function findPeerSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches) {
   if (cur.portfolio_id === null) return { kind: 'none' };
-  const peers = records.filter(r => r !== cur && r.status === 'active' &&
+  const peers = records.filter(r => r !== cur &&
     r.portfolio_id === cur.portfolio_id && scopeMatches(r));
   if (peers.length === 0) return { kind: 'none' };
   if (peers.some(r => duplicateIds.has(idKey(r.id)))) return { kind: 'ambiguous' };
-  const rawGroup = cur.status === 'active' ? [cur, ...peers] : peers;
-  const head = pickPoolHead(rawGroup, records, byId, duplicateIds, projectId);
-  if (head.kind === 'ambiguous') return { kind: 'ambiguous' };
-  if (head.kind === 'cycle') return { kind: 'next', record: head.record };
-  if (head.record !== cur && (cur.status === 'superseded' || compareRecency(head.record, cur) > 0)) {
-    return { kind: 'next', record: head.record };
+  const head = pickPoolHead([cur, ...peers], records, byId, duplicateIds, projectId);
+  if (head.kind === 'found') {
+    return head.record === cur ? { kind: 'none' } : { kind: 'next', record: head.record };
   }
-  return { kind: 'none' };
+  if (head.kind === 'cycle') return { kind: 'next', record: head.record };
+  if (cur.status !== 'active' && head.maximal.some(item => item.record === cur)) {
+    return { kind: 'none' };
+  }
+  return { kind: 'ambiguous' };
 }
 
 function findSupersedingStep(cur, records, byId, duplicateIds, projectId, scopeMatches) {
@@ -235,9 +245,8 @@ function selectPortfolioStart(records, byId, portfolioId, projectId, duplicateId
   const inScope = all.filter(r => isScopeAllowed(r.scope, projectId));
   const pool = inScope.length > 0 ? inScope : all;
   if (pool.some(r => duplicateIds.has(idKey(r.id)))) return { kind: 'ambiguous' };
-  const activePool = pool.filter(r => r.status === 'active');
-  const head = pickPoolHead(activePool.length > 0 ? activePool : pool, records, byId, duplicateIds, projectId);
-  return head.kind === 'ambiguous' ? head : { kind: 'found', record: head.record };
+  const head = pickPoolHead(pool, records, byId, duplicateIds, projectId);
+  return head.kind === 'ambiguous' ? { kind: 'ambiguous' } : { kind: 'found', record: head.record };
 }
 
 function followDecisionChain(start, records, byId, duplicateIds, projectId) {
