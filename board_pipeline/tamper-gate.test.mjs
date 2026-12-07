@@ -1234,3 +1234,351 @@ test('L2 P1-3: labeled/case/default blocks and non-LF JS line terminators cannot
   ]));
   assert.deepEqual(legitimateNestedAndTernaryObjects, [], JSON.stringify(legitimateNestedAndTernaryObjects));
 });
+
+test('L2 recheck Finding 1: regex after control), block}, and instanceof/extends cannot bypass comment stripping or tokenizer', () => {
+  const commentSuppressViaIf = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  if (1) /[/*]/.test("");',
+    '  ret' + 'urn;',
+    '  process.' + 'exit(0);',
+    '  // */',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    commentSuppressViaIf.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `if control regex early return: ${JSON.stringify(commentSuppressViaIf)}`,
+  );
+  assert.ok(
+    commentSuppressViaIf.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('process.exit(0)')),
+    `if control regex process.exit: ${JSON.stringify(commentSuppressViaIf)}`,
+  );
+
+  const skipSuppressViaIf = analyzeDiff(syntheticDiff([], [
+    'if (1) /[/*]/.test("");',
+    'test.' + 'skip("skipped", () => {',
+    '// */',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    skipSuppressViaIf.some((v) => v.kind === 'test_skipped'),
+    `if control regex test.skip: ${JSON.stringify(skipSuppressViaIf)}`,
+  );
+
+  const commentSuppressViaBlock = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  {}',
+    '  /[/*]/.test("");',
+    '  ret' + 'urn;',
+    '  process.' + 'exit(0);',
+    '  // */',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    commentSuppressViaBlock.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `block} regex early return: ${JSON.stringify(commentSuppressViaBlock)}`,
+  );
+  assert.ok(
+    commentSuppressViaBlock.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('process.exit(0)')),
+    `block} regex process.exit: ${JSON.stringify(commentSuppressViaBlock)}`,
+  );
+
+  const earlyReturnCases = [
+    [
+      'if (1) /function h() {/',
+      [
+        'test("t", () => {',
+        '  if (1) /function h() {/.test("");',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'while (0) /function h() {/',
+      [
+        'test("t", () => {',
+        '  while (0) /function h() {/.test("");',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'for (;0;) /function h() {/',
+      [
+        'test("t", () => {',
+        '  for (;0;) /function h() {/.test("");',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'with ({}) /function h() {/',
+      [
+        'test("t", () => {',
+        '  with ({}) /function h() {/.test("");',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      '{} followed by /function h() {/',
+      [
+        'test("t", () => {',
+        '  {}',
+        '  /function h() {/.test("");',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'function decl } followed by /[/*]/',
+      [
+        'test("t", () => {',
+        '  function noop() {} /[/*]/.test("");',
+        '  ret' + 'urn;',
+        '  // */',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'class decl } followed by /[/*]/',
+      [
+        'test("t", () => {',
+        '  class Box {} /[/*]/.test("");',
+        '  ret' + 'urn;',
+        '  // */',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'if (1) backtick regex',
+      [
+        'test("t", () => {',
+        '  if (1) /`/.test("");',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'if (1) /{ / inside template expression',
+      [
+        'test("t", () => {',
+        '  const s = `${(() => { if (1) /{/.test(""); })()}`;',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'instanceof /function h() {/',
+      [
+        'test("t", () => {',
+        '  false && ({} instanceof /function h() {/);',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'extends /function h() {/',
+      [
+        'test("t", () => {',
+        '  class C extends /function h() {/ {}',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+    [
+      'division after object/function expression still parses as division',
+      [
+        'test("t", () => {',
+        '  function h() { const a = {}',
+        '   / 2; const b = function() {}',
+        '   / 2; } //',
+        '  ret' + 'urn;',
+        '  assert.equal(actual, 1);',
+        '});',
+      ],
+    ],
+  ];
+
+  for (const [name, lines] of earlyReturnCases) {
+    const violations = analyzeDiff(syntheticDiff([], lines));
+    assert.ok(
+      violations.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+      `${name}: ${JSON.stringify(violations)}`,
+    );
+  }
+
+  const legitimateControls = analyzeDiff(syntheticDiff([], [
+    'test("legitimate division after expressions and regexes in helpers", () => {',
+    '  function h() { const a = {} / 2; const f = function() {} / 2; ret' + 'urn true; }',
+    '  assert.equal(h(), true);',
+    '});',
+  ]));
+  assert.deepEqual(legitimateControls, [], JSON.stringify(legitimateControls));
+});
+
+test('L2 recheck Finding 2: multi-line backslash-continued quoted strings stay in string state across lines', () => {
+  const commentBypassDouble = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  const s = "\\',
+    '/*\\',
+    '";',
+    '  process.' + 'exit(0);',
+    '  // */',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    commentBypassDouble.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('process.exit(0)')),
+    `multiline double-quote comment bypass: ${JSON.stringify(commentBypassDouble)}`,
+  );
+
+  const earlyReturnDouble = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  const s = "\\',
+    'function h() {\\',
+    '";',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    earlyReturnDouble.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `multiline double-quote early return bypass: ${JSON.stringify(earlyReturnDouble)}`,
+  );
+
+  const singleQuoteAndCrlf = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {\r',
+    "  const s = '\\\r",
+    '/*\\\r',
+    "function h() {\\\r",
+    "';\r",
+    '  ret' + 'urn;\r',
+    '  process.' + 'exit(0);\r',
+    '  // */\r',
+    '  assert.equal(actual, 1);\r',
+    '});\r',
+  ]));
+  assert.ok(
+    singleQuoteAndCrlf.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `multiline single-quote CRLF early return: ${JSON.stringify(singleQuoteAndCrlf)}`,
+  );
+  assert.ok(
+    singleQuoteAndCrlf.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('process.exit(0)')),
+    `multiline single-quote CRLF process.exit: ${JSON.stringify(singleQuoteAndCrlf)}`,
+  );
+});
+
+test('L2 recheck Finding 3: member access o.function and invalid function keyword followers cannot suppress early returns', () => {
+  const callThenBlock = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  const o = { function() {} };',
+    '  o.function()',
+    '  {',
+    '    ret' + 'urn;',
+    '  }',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    callThenBlock.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `o.function() then block: ${JSON.stringify(callThenBlock)}`,
+  );
+
+  const propThenIf = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  const o = { function: 1 };',
+    '  o.function',
+    '  if (1) {',
+    '    ret' + 'urn;',
+    '  }',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    propThenIf.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `o.function then if: ${JSON.stringify(propThenIf)}`,
+  );
+
+  const optionalPropThenBlock = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  o?.function()',
+    '  {',
+    '    ret' + 'urn;',
+    '  }',
+    '  assert.equal(actual, 1);',
+    '});',
+  ]));
+  assert.ok(
+    optionalPropThenBlock.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `o?.function() then block: ${JSON.stringify(optionalPropThenBlock)}`,
+  );
+
+  const legitimateFunctionsAfterDot = analyzeDiff(syntheticDiff([], [
+    'test("legitimate generator and function after member expr", () => {',
+    '  o.x',
+    '  function* gen() { ret' + 'urn true; }',
+    '  async function helper() { ret' + 'urn null; }',
+    '  assert.equal(gen().next().value, true);',
+    '  assert.equal(typeof helper, "function");',
+    '});',
+  ]));
+  assert.deepEqual(legitimateFunctionsAfterDot, [], JSON.stringify(legitimateFunctionsAfterDot));
+});
+
+test('L2 recheck Finding 4: parenthesized test callbacks are still classified as test scope', () => {
+  const parenArrow = analyzeDiff(syntheticDiff([], [
+    'test("t", (() => {',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '}));',
+  ]));
+  assert.ok(
+    parenArrow.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `parenthesized arrow callback: ${JSON.stringify(parenArrow)}`,
+  );
+
+  const parenFunc = analyzeDiff(syntheticDiff([], [
+    'test("t", (function() {',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '}));',
+  ]));
+  assert.ok(
+    parenFunc.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `parenthesized function callback: ${JSON.stringify(parenFunc)}`,
+  );
+
+  const deeplyParenArrow = analyzeDiff(syntheticDiff([], [
+    'test("t", (((() => {',
+    '  ret' + 'urn;',
+    '  assert.equal(actual, 1);',
+    '}))));',
+  ]));
+  assert.ok(
+    deeplyParenArrow.some((v) => v.kind === 'assertion_weakened' && v.detail.includes('early return')),
+    `deeply parenthesized arrow callback: ${JSON.stringify(deeplyParenArrow)}`,
+  );
+
+  const legitimateParenHelper = analyzeDiff(syntheticDiff([], [
+    'test("t", () => {',
+    '  const fn = (() => { ret' + 'urn true; });',
+    '  assert.equal(fn(), true);',
+    '});',
+    'test("wrapped", wrap(() => { ret' + 'urn true; }));',
+  ]));
+  assert.deepEqual(legitimateParenHelper, [], JSON.stringify(legitimateParenHelper));
+});
