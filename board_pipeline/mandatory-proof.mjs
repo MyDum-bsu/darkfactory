@@ -150,6 +150,54 @@ const crapFunctionPasses = f => Number.isFinite(f?.crap) && f.crap >= 0 &&
   (f.crap <= 30 || (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 &&
     Number.isSafeInteger(f.complexity) && f.complexity <= f.legacyBaseComplexity + 2));
 
+function pickSurvivingSamples(survivingByFile, byFileSurvivors, limit = 25) {
+  const queues = survivingByFile.map(f => byFileSurvivors.get(f.path) ?? []);
+  const samples = [];
+  for (let round = 0; samples.length < limit; round++) {
+    let added = false;
+    for (const q of queues) {
+      if (round >= q.length || samples.length >= limit) continue;
+      const m = q[round];
+      samples.push({
+        path: m.path.slice(0, 240),
+        ...(Number.isSafeInteger(m.line) && m.line > 0 ? { line: m.line } : {}),
+        ...(typeof m.original === 'string' ? { original: m.original.slice(0, 20) } : {}),
+        ...(typeof m.replacement === 'string' ? { replacement: m.replacement.slice(0, 20) } : {}),
+      });
+      added = true;
+    }
+    if (!added) break;
+  }
+  return samples;
+}
+
+function summarizeSurvivingMutants(results) {
+  if (!Array.isArray(results) || results.length === 0) return {};
+  const byFile = new Map();
+  const byFileSurvivors = new Map();
+  for (const m of results) {
+    if (!m || typeof m.path !== 'string' || !m.path) continue;
+    const filePath = m.path.slice(0, 240);
+    const entry = byFile.get(filePath) ?? { path: filePath, surviving: 0, total: 0, lineSet: new Set() };
+    entry.total++;
+    if (m.killed === false) {
+      entry.surviving++;
+      if (Number.isSafeInteger(m.line) && m.line > 0) entry.lineSet.add(m.line);
+      const list = byFileSurvivors.get(filePath) ?? [];
+      list.push(m);
+      byFileSurvivors.set(filePath, list);
+    }
+    byFile.set(filePath, entry);
+  }
+  const survivingByFile = [...byFile.values()]
+    .filter(e => e.surviving > 0)
+    .sort((a, b) => b.surviving - a.surviving || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .slice(0, 10)
+    .map(e => ({ path: e.path, surviving: e.surviving, total: e.total, lines: [...e.lineSet].sort((a, b) => a - b).slice(0, 20) }));
+  if (survivingByFile.length === 0) return {};
+  return { survivingByFile, survivingSamples: pickSurvivingSamples(survivingByFile, byFileSurvivors) };
+}
+
 export function summarizeMandatoryProofFailure(proof) {
   const out = {};
   if (proof?.crap && proof.crap.ok !== true) {
@@ -166,7 +214,8 @@ export function summarizeMandatoryProofFailure(proof) {
   if (proof?.mutation && proof.mutation.ok !== true) {
     const killed = Number.isSafeInteger(proof.mutation.killed) ? proof.mutation.killed : 0;
     const total = Number.isSafeInteger(proof.mutation.total) ? proof.mutation.total : 0;
-    out.mutation = { ok: false, killed, total, rate: total > 0 ? Number((killed / total).toFixed(3)) : 0 };
+    const details = summarizeSurvivingMutants(proof.mutation.results);
+    out.mutation = { ok: false, killed, total, rate: total > 0 ? Number((killed / total).toFixed(3)) : 0, ...details };
   }
   if (proof?.tlc && proof.tlc.ok !== true) {
     out.tlc = { ok: false };

@@ -370,3 +370,61 @@ test('CRAP/runGateJob P0-4 & P2-10: rejects timeoutMs > 2^31-1, fails closed on 
   assert.equal(stderrWarnOut.mut.exit, 0);
   assert.equal(stderrWarnOut.mut.passed, 2);
 });
+
+test("CRAP: summarizeMandatoryProofFailure includes bounded per-file surviving mutant breakdown when results exist", async () => {
+  const { summarizeMandatoryProofFailure } = await import(new URL("./mandatory-proof.mjs", import.meta.url));
+  const results = [
+    { path: "src/b.js", line: 10, original: "===", replacement: "!==", killed: false },
+    { path: "src/b.js", line: 10, original: "&&", replacement: "||", killed: false },
+    { path: "src/b.js", line: 22, original: "<", replacement: "<=", killed: false },
+    { path: "src/b.js", line: 30, original: "+", replacement: "-", killed: true },
+    { path: "src/a.js", line: 5, original: "true", replacement: "false", killed: false },
+    { path: "__proto__", line: 1, original: "||", replacement: "&&", killed: false },
+    { path: "src/clean.js", line: 9, original: ">", replacement: ">=", killed: true },
+  ];
+  const summary = summarizeMandatoryProofFailure({
+    mutation: { ok: false, killed: 2, total: 7, results },
+  });
+  assert.equal(summary.mutation.ok, false);
+  assert.equal(summary.mutation.killed, 2);
+  assert.equal(summary.mutation.total, 7);
+  assert.equal(summary.mutation.rate, 0.286);
+  assert.deepEqual(summary.mutation.survivingByFile, [
+    { path: "src/b.js", surviving: 3, total: 4, lines: [10, 22] },
+    { path: "__proto__", surviving: 1, total: 1, lines: [1] },
+    { path: "src/a.js", surviving: 1, total: 1, lines: [5] },
+  ]);
+  assert.equal(summary.mutation.survivingSamples.length, 5);
+  assert.deepEqual(summary.mutation.survivingSamples[0], { path: "src/b.js", line: 10, original: "===", replacement: "!==" });
+  assert.deepEqual(summary.mutation.survivingSamples[1], { path: "__proto__", line: 1, original: "||", replacement: "&&" });
+  assert.deepEqual(summary.mutation.survivingSamples[2], { path: "src/a.js", line: 5, original: "true", replacement: "false" });
+});
+
+test("CRAP: summarizeMandatoryProofFailure caps surviving files, lines, and samples and ignores malformed/all-killed entries", async () => {
+  const { summarizeMandatoryProofFailure } = await import(new URL("./mandatory-proof.mjs", import.meta.url));
+  // All-killed or malformed entries omit survivingByFile / survivingSamples
+  const cleanSummary = summarizeMandatoryProofFailure({
+    mutation: { ok: false, killed: 1, total: 1, results: [null, { path: "", killed: false }, { path: "a.js", killed: true }] },
+  });
+  assert.deepEqual(cleanSummary.mutation, { ok: false, killed: 1, total: 1, rate: 1 });
+
+  // Overflow: 12 files, 25 lines in first file, 40 total survivors -> capped at 10 files, 20 lines, 25 samples
+  const results = [];
+  for (let line = 25; line >= 1; line--) {
+    results.push({ path: "src/f00.js", line, original: "x".repeat(30), replacement: "y".repeat(30), killed: false });
+  }
+  for (let f = 1; f < 12; f++) {
+    results.push({ path: `src/f${String(f).padStart(2, "0")}.js`, line: f === 1 ? 0 : f, original: 123, replacement: null, killed: false });
+  }
+  const summary = summarizeMandatoryProofFailure({ mutation: { ok: false, killed: 0, total: results.length, results } });
+  assert.equal(summary.mutation.survivingByFile.length, 10);
+  assert.equal(summary.mutation.survivingByFile[0].path, "src/f00.js");
+  assert.equal(summary.mutation.survivingByFile[0].lines.length, 20);
+  assert.equal(summary.mutation.survivingByFile[0].lines[0], 1);
+  assert.equal(summary.mutation.survivingByFile[0].lines[19], 20);
+  assert.equal(summary.mutation.survivingSamples.length, 25);
+  assert.equal(summary.mutation.survivingSamples[0].original.length, 20);
+  assert.equal(summary.mutation.survivingSamples[0].replacement.length, 20);
+  assert.equal("line" in summary.mutation.survivingSamples[1], false);
+  assert.equal("original" in summary.mutation.survivingSamples[1], false);
+});

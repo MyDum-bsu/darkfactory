@@ -167,3 +167,77 @@ test("mutation: bounded concurrency preserves deterministic mutant order and sto
     [...report.results.map(r => r.start)].sort((a, b) => a - b),
   );
 });
+
+test("mutation: unhandledRejection, uncaughtException, hookFailed, and testTimeoutFailure kill mutants while infra causes stay invalid", async t => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { nodeTestArgv } = await import(new URL("./crap-gate.mjs", import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), "mut-async-kill-"));
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const runCase = async (name, code) => {
+    await writeFile(join(dir, name), code);
+    try {
+      execFileSync(process.execPath, nodeTestArgv([name]).slice(1), { cwd: dir, env, encoding: "utf8", timeout: 10_000 });
+      assert.fail(`expected non-zero exit for ${name}`);
+    } catch (e) {
+      assert.equal(e.status, 1, `unexpected exit for ${name}: ${e.status}`);
+      return JSON.parse(String(e.stdout).trim().split("\n").at(-1));
+    }
+  };
+
+  // Non-infra async/runtime failures count as killed
+  const rejTypeErr = await runCase("rej-type.test.mjs",
+    "import test from 'node:test'; import assert from 'node:assert/strict';\n" +
+    "test('pass', () => assert.equal(1, 1));\n" +
+    "test('assert', () => assert.equal(false, true));\n" +
+    "test('async', async () => { Promise.reject(new TypeError('cannot read replace')); await new Promise(r => setTimeout(r, 25)); });\n");
+  assert.equal(rejTypeErr.assertionFailure, true);
+  assert.equal(rejTypeErr.passed, 1);
+
+  const standaloneRej = await runCase("standalone-rej.test.mjs",
+    "import test from 'node:test';\n" +
+    "test('async-only', async () => { Promise.reject(new TypeError('solo reject')); await new Promise(r => setTimeout(r, 25)); });\n");
+  assert.equal(standaloneRej.assertionFailure, true);
+
+  const uncaughtTypeErr = await runCase("uncaught-type.test.mjs",
+    "import test from 'node:test';\n" +
+    "test('timer', async () => { setTimeout(() => { throw new TypeError('timer boom'); }, 5); await new Promise(r => setTimeout(r, 35)); });\n");
+  assert.equal(uncaughtTypeErr.assertionFailure, true);
+
+  const hookTypeErr = await runCase("hook-type.test.mjs",
+    "import test, { beforeEach } from 'node:test';\n" +
+    "beforeEach(() => { throw new TypeError('hook boom'); });\n" +
+    "test('t1', () => {});\n");
+  assert.equal(hookTypeErr.assertionFailure, true);
+
+  const timeoutSub = await runCase("timeout-sub.test.mjs",
+    "import test from 'node:test';\n" +
+    "test('parent', { timeout: 50 }, async t => { await t.test('child', async () => { await new Promise(r => setTimeout(r, 500)); }); });\n");
+  assert.equal(timeoutSub.assertionFailure, true);
+
+  // Infra causes stay fail-closed even inside unhandledRejection / uncaughtException / hookFailed
+  const rejSyn = await runCase("rej-syn.test.mjs",
+    "import test from 'node:test';\n" +
+    "test('syn', async () => { Promise.reject(new SyntaxError('bad')); await new Promise(r => setTimeout(r, 25)); });\n");
+  assert.equal(rejSyn.assertionFailure, false);
+
+  const uncaughtRef = await runCase("uncaught-ref.test.mjs",
+    "import test from 'node:test';\n" +
+    "test('ref', async () => { setTimeout(() => { throw new ReferenceError('missing'); }, 5); await new Promise(r => setTimeout(r, 35)); });\n");
+  assert.equal(uncaughtRef.assertionFailure, false);
+
+  const hookSyn = await runCase("hook-syn.test.mjs",
+    "import test, { beforeEach } from 'node:test';\n" +
+    "beforeEach(() => { throw new SyntaxError('bad hook'); });\n" +
+    "test('t1', () => {});\n");
+  assert.equal(hookSyn.assertionFailure, false);
+
+  const rejMismatch = await runCase("rej-mismatch.test.mjs",
+    "import test from 'node:test';\n" +
+    "test('mm', async () => { Promise.reject(new Error('mutation_source_mismatch')); await new Promise(r => setTimeout(r, 25)); });\n");
+  assert.equal(rejMismatch.assertionFailure, false);
+});

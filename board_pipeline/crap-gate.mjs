@@ -165,6 +165,14 @@ export async function evaluateCrapGate({ files }, run) {
 async function* reporter(events) {
   let coverage, assertionFailure = false, otherFailure = false;
   const failedTests = [];
+  const killFailureTypes = new Set([
+    'testCodeFailure',
+    'unhandledRejection',
+    'uncaughtException',
+    'testTimeoutFailure',
+    'hookFailed',
+  ]);
+  const cascadeFailureTypes = new Set(['subtestsFailed', 'cancelledByParent']);
   for await (const { type, data } of events) {
     if (type === 'test:fail') {
       const err = data.details?.error;
@@ -172,12 +180,13 @@ async function* reporter(events) {
       const infraCause = cause?.message === 'mutation_source_mismatch' ||
         ['SyntaxError', 'ReferenceError'].includes(cause?.name) ||
         String(cause?.code ?? '').startsWith('ERR_MODULE_');
-      if (err?.failureType !== 'subtestsFailed' && failedTests.length < 10) {
+      const isCascade = cascadeFailureTypes.has(err?.failureType);
+      if (!isCascade && failedTests.length < 10) {
         failedTests.push(String(data.name || data.file || 'unknown').slice(0, 120));
       }
-      if (cause?.code === 'ERR_ASSERTION' || (err?.failureType === 'testCodeFailure' && !infraCause)) {
+      if (!infraCause && !isCascade && (cause?.code === 'ERR_ASSERTION' || killFailureTypes.has(err?.failureType))) {
         assertionFailure = true;
-      } else if (err?.failureType !== 'subtestsFailed') otherFailure = true;
+      } else if (!isCascade) otherFailure = true;
     }
     if (type === 'test:coverage') {
       const prefix = `${data.summary.workingDirectory}/`;
