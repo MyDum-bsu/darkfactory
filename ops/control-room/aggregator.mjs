@@ -79,6 +79,12 @@ const THREAD_ID_KEYS = Object.freeze(['threadId', 'thread_id', 'bb_thread_id', '
 const THREAD_MATCH_ID_KEYS = Object.freeze(['id', 'threadId', 'thread_id']);
 const THREAD_MATCH_TASK_KEYS = Object.freeze(['task_id', 'taskId', 'card_id', 'cardId']);
 const WORKTREE_FORBIDDEN_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\\~]/;
+const BB_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const INACTIVE_BB_THREAD_STATUSES = new Set([
+  'archived', 'stopped', 'completed', 'closed', 'exited', 'failed', 'cancelled', 'canceled', 'done', 'terminated',
+]);
+const BB_SHOW_MAX_THREADS = 32;
+const BB_SHOW_CONCURRENCY = 4;
 
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -194,13 +200,17 @@ function findMatchingThread(threadList, taskId, threadId) {
   return match;
 }
 
-function resolveWorktree(liveSources, thread, fallbackSources) {
+function readThreadWorktree(thread) {
+  const fromField = readFirstOwn([thread], WORKTREE_FIELD_KEYS);
+  if (fromField !== undefined) return fromField;
+  return readFirstOwn([thread.environment], ['path']);
+}
+
+function resolveWorktree(liveSources, thread, fallbackSources, hasThreadId) {
   const fromLive = readFirstOwn(liveSources, WORKTREE_FIELD_KEYS);
-  if (fromLive != null) return fromLive;
-  const fromThread = readFirstOwn([thread], WORKTREE_FIELD_KEYS);
-  if (fromThread != null) return fromThread;
-  const fromEnv = isPlainObject(thread) ? readFirstOwn([thread.environment], ['path']) : undefined;
-  if (fromEnv != null) return fromEnv;
+  if (fromLive !== undefined) return fromLive;
+  if (isPlainObject(thread)) return readThreadWorktree(thread);
+  if (hasThreadId) return undefined;
   return readFirstOwn(fallbackSources, WORKTREE_FIELD_KEYS);
 }
 
@@ -220,6 +230,7 @@ function resolveWriterMetadata(tree, { taskList, eventList, threadList, repoKey 
     [tree, tree.slot, tree.worker, ...eventSources],
     thread,
     [tree.labels, boardTask, boardLabels],
+    threadId !== null,
   );
   return { taskId, scope, worktree: normalizeWorktreePath(rawWorktree) };
 }
@@ -385,14 +396,70 @@ export function readRequestBody(req, limit, { onDestroy } = {}) {
   });
 }
 
-// RO-список BB-тредов через CLI (bb thread list --json).
-export async function loadBbThreadsFromCli({ execImpl } = {}) {
+function extractBbThreadList(parsed) {
+  const raw = Array.isArray(parsed)
+    ? parsed
+    : (isPlainObject(parsed) && Array.isArray(parsed.threads) ? parsed.threads : []);
+  return raw.filter(isPlainObject);
+}
+
+function needsBbThreadHydration(item) {
+  if (typeof item.id !== 'string' || !BB_THREAD_ID_RE.test(item.id)) return false;
+  const status = String(item.status ?? item.state ?? '').trim().toLowerCase();
+  if (INACTIVE_BB_THREAD_STATUSES.has(status)) return false;
+  if (readFirstOwn([item], WORKTREE_FIELD_KEYS) !== undefined) return false;
+  return !Object.hasOwn(item, 'environment');
+}
+
+function mergeBbThreadShow(item, shown) {
+  if (!isPlainObject(shown)) return item;
+  const shownThread = isPlainObject(shown.thread) ? shown.thread : null;
+  const merged = shownThread ? { ...shownThread, ...item } : { ...item };
+  if (Object.hasOwn(shown, 'environment')) merged.environment = shown.environment;
+  const envPath = readFirstOwn([shown, shownThread], WORKTREE_FIELD_KEYS)
+    ?? readFirstOwn([shown.environment], ['path']);
+  if (envPath !== undefined) merged.environmentPath = envPath;
+  return merged;
+}
+
+async function hydrateBbThread(item, exec) {
+  try {
+    const raw = await exec(['thread', 'show', item.id, '--json']);
+    return mergeBbThreadShow(item, JSON.parse(raw));
+  } catch {
+    return item;
+  }
+}
+
+async function hydrateBbThreads(items, exec, maxShow) {
+  const showIndices = [];
+  for (const [idx, item] of items.entries()) {
+    if (showIndices.length >= maxShow) break;
+    if (needsBbThreadHydration(item)) showIndices.push(idx);
+  }
+  if (!showIndices.length) return items;
+  const hydrated = [...items];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < showIndices.length) {
+      const idx = showIndices[cursor];
+      cursor += 1;
+      hydrated[idx] = await hydrateBbThread(items[idx], exec);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(BB_SHOW_CONCURRENCY, showIndices.length) }, worker));
+  return hydrated;
+}
+
+// Read-only BB thread listing via CLI (`bb thread list --json`), hydrating
+// active entries that omit worktree metadata via bounded `bb thread show`.
+export async function loadBbThreadsFromCli({ execImpl, maxShow = BB_SHOW_MAX_THREADS } = {}) {
   const exec = execImpl ?? (async (args) =>
     (await execFileAsync('bb', args, { timeout: 9000 })).stdout);
   try {
     const out = await exec(['thread', 'list', '--json']);
-    const parsed = JSON.parse(out);
-    return Array.isArray(parsed) ? parsed : (parsed.threads ?? []);
+    const items = extractBbThreadList(JSON.parse(out));
+    return await hydrateBbThreads(items, exec, maxShow);
   } catch {
     return [];
   }

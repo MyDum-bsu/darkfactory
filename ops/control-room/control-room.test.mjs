@@ -4406,10 +4406,211 @@ test('V21-03: live bb thread environmentPath and environment.path resolve epheme
         ],
       },
     },
+    {
+      name: 'starting thread with null environmentPath and null environment cannot fall back to static board base worktree',
+      trees: [
+        { taskId: '601', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-601' } },
+        { taskId: '602', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-602' } },
+      ],
+      options: {
+        tasks: [
+          { task_id: '601', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+          { task_id: '602', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+        ],
+        threads: [
+          { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+          { id: 'thr-602', status: 'starting', environmentPath: null, environment: null },
+        ],
+      },
+    },
+    {
+      name: 'matched live thread omitting worktree cannot fall back to static board base worktree',
+      trees: [
+        { taskId: '601', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-601' } },
+        { taskId: '602', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-602' } },
+      ],
+      options: {
+        tasks: [
+          { task_id: '601', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+          { task_id: '602', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+        ],
+        threads: [
+          { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+          { id: 'thr-602', status: 'running' },
+        ],
+      },
+    },
+    {
+      name: 'missing live threadId cannot fall back to static board base worktree',
+      trees: [
+        { taskId: '601', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-601' } },
+        { taskId: '602', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-602' } },
+      ],
+      options: {
+        tasks: [
+          { task_id: '601', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+          { task_id: '602', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+        ],
+        threads: [
+          { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+        ],
+      },
+    },
   ];
   for (const tc of liveFailCases) {
     const res = aggregator.classifyRepoSlots(tc.trees, tc.options);
     assert.deepEqual(res.disjointParallelSlots, [], `expected empty disjointParallelSlots for ${tc.name}`);
     assert.equal(res.multiWriterWarnings.length, 1, `expected hard warning for ${tc.name}`);
   }
+});
+
+test('V21-03: loadBbThreadsFromCli hydrates show.environment.path for live disjoint classification and fails closed on null or failed show', async () => {
+  // Real BB CLI shape from board_pipeline/bb-reconcile.mjs: list omits environmentPath;
+  // bb thread show <id> --json supplies environment.path.
+  const calls = [];
+  const execImpl = async (args) => {
+    calls.push(args);
+    if (args[0] === 'thread' && args[1] === 'list') {
+      return JSON.stringify([
+        { id: 'thr_a' },
+        { id: 'thr_b' },
+        { id: 'thr_archived', status: 'archived' },
+        { id: 'thr_known', status: 'running', environmentPath: '/srv/already-present' },
+        { id: 'thr_env_null', status: 'starting', environment: null },
+        { id: '--flag-injection', status: 'running' },
+        { id: 42, status: 'running' },
+        null,
+      ]);
+    }
+    if (args[0] === 'thread' && args[1] === 'show' && args[2] === 'thr_a') {
+      return JSON.stringify({
+        thread: { id: 'thr_a', status: 'running' },
+        environment: { path: '/srv/repo-wave-t601' },
+      });
+    }
+    if (args[0] === 'thread' && args[1] === 'show' && args[2] === 'thr_b') {
+      return JSON.stringify({
+        thread: { id: 'thr_b', status: 'running' },
+        environment: { path: '/srv/repo-wave-t602' },
+      });
+    }
+    throw new Error(`unexpected bb call: ${args.join(' ')}`);
+  };
+
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => [
+      { task_id: '601', state: 'claimed', title: 'Wave A', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+      { task_id: '602', state: 'claimed', title: 'Wave B', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+    ],
+    bbThreadsProvider: () => aggregator.loadBbThreadsFromCli({ execImpl }),
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '601',
+    attempt_id: 'att-601',
+    epoch: 1,
+    ts: '2026-01-01T00:00:00.000Z',
+    detail: { threadId: 'thr_a' },
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '602',
+    attempt_id: 'att-602',
+    epoch: 1,
+    ts: '2026-01-01T00:00:01.000Z',
+    detail: { threadId: 'thr_b' },
+  });
+
+  const snap = await server.snapshot();
+  assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].slots, [
+    { taskId: '601', worktree: '/srv/repo-wave-t601', allowedPaths: ['src/a.mjs'] },
+    { taskId: '602', worktree: '/srv/repo-wave-t602', allowedPaths: ['src/b.mjs'] },
+  ]);
+  assert.deepEqual(calls, [
+    ['thread', 'list', '--json'],
+    ['thread', 'show', 'thr_a', '--json'],
+    ['thread', 'show', 'thr_b', '--json'],
+  ]);
+
+  // Wrapped { threads: [...] } output, null environmentPath hydration, flat/thread show fields,
+  // non-object show payload, and per-thread show failure handling.
+  const wrappedCalls = [];
+  const hydrated = await aggregator.loadBbThreadsFromCli({
+    execImpl: async (args) => {
+      wrappedCalls.push(args);
+      if (args[1] === 'list') {
+        return JSON.stringify({
+          threads: [
+            { id: 'thr_1', environmentPath: null },
+            { id: 'thr_2', status: 'starting' },
+            { id: 'thr_3', status: 'running' },
+            { id: 'thr_4', status: 'running' },
+            { id: 'thr_5', status: 'idle' },
+          ],
+        });
+      }
+      if (args[2] === 'thr_1') return JSON.stringify({ environment: { path: '/srv/t1' } });
+      if (args[2] === 'thr_2') return JSON.stringify({ thread: { id: 'thr_2', status: 'starting' }, environment: null });
+      if (args[2] === 'thr_3') return JSON.stringify({ thread: { id: 'thr_3', environmentPath: '/srv/t3' } });
+      if (args[2] === 'thr_4') return JSON.stringify(null);
+      throw new Error('bb show timeout');
+    },
+  });
+  assert.equal(wrappedCalls.length, 6);
+  assert.deepEqual(hydrated[0], { id: 'thr_1', environmentPath: '/srv/t1', environment: { path: '/srv/t1' } });
+  assert.deepEqual(hydrated[1], { id: 'thr_2', status: 'starting', environment: null });
+  assert.deepEqual(hydrated[2], { id: 'thr_3', status: 'running', environmentPath: '/srv/t3' });
+  assert.deepEqual(hydrated[3], { id: 'thr_4', status: 'running' });
+  assert.deepEqual(hydrated[4], { id: 'thr_5', status: 'idle' });
+
+  // Hydrated starting thread with environment: null fails closed even with Board base worktree labels.
+  const startingFail = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr_1' } },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr_2' } },
+  ], {
+    tasks: [
+      { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/r' } },
+      { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/r' } },
+    ],
+    threads: hydrated,
+  });
+  assert.deepEqual(startingFail.disjointParallelSlots, []);
+  assert.equal(startingFail.multiWriterWarnings.length, 1);
+
+  // maxShow caps bb thread show calls, fast-path list skips show, and malformed list returns [].
+  const cappedCalls = [];
+  const capped = await aggregator.loadBbThreadsFromCli({
+    maxShow: 2,
+    execImpl: async (args) => {
+      cappedCalls.push(args);
+      if (args[1] === 'list') return JSON.stringify([{ id: 'thr_a' }, { id: 'thr_b' }, { id: 'thr_c' }]);
+      return JSON.stringify({ environment: { path: `/srv/${args[2]}` } });
+    },
+  });
+  assert.equal(cappedCalls.length, 3);
+  assert.equal(capped[0].environmentPath, '/srv/thr_a');
+  assert.equal(capped[1].environmentPath, '/srv/thr_b');
+  assert.equal(capped[2].environmentPath, undefined);
+
+  const fastCalls = [];
+  const fast = await aggregator.loadBbThreadsFromCli({
+    execImpl: async (args) => {
+      fastCalls.push(args);
+      return JSON.stringify([{ id: 'thr_fast', environmentPath: '/srv/fast' }]);
+    },
+  });
+  assert.deepEqual(fastCalls, [['thread', 'list', '--json']]);
+  assert.deepEqual(fast, [{ id: 'thr_fast', environmentPath: '/srv/fast' }]);
+
+  assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => 'null' }), []);
+  assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => '{"ok":false}' }), []);
+  assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => { throw new Error('boom'); } }), []);
 });
