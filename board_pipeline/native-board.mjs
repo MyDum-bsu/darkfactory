@@ -50,8 +50,8 @@ export function isTransientBoardError(error) {
 // most maxAttempts total attempts), deterministic, injectable for tests,
 // and are never applied to definitive claim loss or client/auth errors:
 // those propagate on the first attempt, unchanged and fail-closed.
-export const TRANSIENT_RETRY_BACKOFF_MS = Object.freeze([150, 400, 900]);
-export const TRANSIENT_RETRY_MAX_ATTEMPTS = 3;
+export const TRANSIENT_RETRY_BACKOFF_MS = Object.freeze([250, 1000, 2500, 5000]);
+export const TRANSIENT_RETRY_MAX_ATTEMPTS = 5;
 
 export async function boardTransientRetry(operation, {
   maxAttempts = TRANSIENT_RETRY_MAX_ATTEMPTS,

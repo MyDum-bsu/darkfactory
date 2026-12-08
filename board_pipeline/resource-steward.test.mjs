@@ -1662,3 +1662,28 @@ test('hibernator regression: missing artifact store is uncertainty, not expiry',
   await rm(join(fixture.home, '.codex'), { recursive: true, force: true });
   await assert.rejects(fixture.runHibernator(['claim', entry.spaceId, entry.roleId, entry.ticket, fixture.folder], fixture.io), /session_artifact_unreadable/);
 });
+
+test('orphan test worker reaper targets only PPID=1/systemd-user *.test.mjs over age or RSS threshold', async () => {
+  const { selectOrphanTestWorkers, detectSystemdUserPids, reapOrphanTestWorkers } = await import('./resource-steward.mjs');
+  const psSample = [
+    '  884     1  9000   12000 /lib/systemd/systemd --user',
+    ' 2001   884   120  200000 /usr/bin/node --test board_pipeline/foo.test.mjs',
+    ' 2002     1    10  700000 /usr/bin/node src/web/web-ui.test.mjs',
+    ' 2003   884    15   50000 /usr/bin/node src/web/web-ui.test.mjs',
+    ' 2004  1500   400  900000 /usr/bin/node board_pipeline/active.test.mjs',
+    ' 2005   884   900  800000 /usr/bin/node ops/factory-dispatch.mjs',
+  ].join('\n');
+  const sdPids = detectSystemdUserPids(psSample);
+  assert.deepEqual(sdPids, [884]);
+  const targets = selectOrphanTestWorkers(psSample, { selfPid: 9999, systemdUserPids: sdPids });
+  assert.deepEqual(targets.map(t => t.pid), [2001, 2002]);
+  const killed = [];
+  const res = await reapOrphanTestWorkers({
+    execPs: async () => ({ code: 0, stdout: psSample, stderr: '' }),
+    killFn: (pid, sig) => killed.push([pid, sig]),
+    selfPid: 9999,
+    dryRun: false,
+  });
+  assert.equal(res.reaped, 2);
+  assert.deepEqual(killed, [[2001, 'SIGKILL'], [2002, 'SIGKILL']]);
+});

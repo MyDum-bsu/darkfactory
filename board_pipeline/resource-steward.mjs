@@ -611,6 +611,89 @@ const defaultQuotaTelemetryPath = (env = process.env) =>
 
 const validDays = days => Number.isFinite(days) && days > 0 && days <= 365;
 
+
+export const ORPHAN_TEST_MIN_AGE_SEC = 60;
+export const ORPHAN_TEST_MIN_RSS_BYTES = 512 * 1024 * 1024;
+const ORPHAN_TEST_CMD_RE = /(?:^|\/|\s)node\b.*(?:--test|\.test\.mjs\b)/;
+
+// Pure selector: finds orphaned node *.test.mjs workers reparented to init (PPID 1)
+// or systemd --user that exceed the age or RSS threshold. Never selects selfPid or
+// processes still owned by an active test runner / controller parent.
+export function selectOrphanTestWorkers(psText, {
+  selfPid = process.pid,
+  systemdUserPids = [],
+  minElapsedSec = ORPHAN_TEST_MIN_AGE_SEC,
+  minRssBytes = ORPHAN_TEST_MIN_RSS_BYTES,
+} = {}) {
+  const orphanParents = new Set([1, ...systemdUserPids.filter(n => Number.isSafeInteger(n) && n > 1)]);
+  const targets = [];
+  for (const raw of String(psText ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const elapsedSec = Number(m[3]);
+    const rssBytes = Number(m[4]) * 1024;
+    const cmd = m[5];
+    if (pid === selfPid || !orphanParents.has(ppid)) continue;
+    if (!ORPHAN_TEST_CMD_RE.test(cmd)) continue;
+    if (elapsedSec < minElapsedSec && rssBytes < minRssBytes) continue;
+    targets.push({ pid, ppid, elapsedSec, rssBytes, cmd: cmd.slice(0, 180) });
+  }
+  return targets;
+}
+
+export function detectSystemdUserPids(psText) {
+  const pids = [];
+  for (const raw of String(psText ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+    if (!m) continue;
+    if (/\bsystemd\s+--user\b/.test(m[5])) pids.push(Number(m[1]));
+  }
+  return pids;
+}
+
+export async function reapOrphanTestWorkers({
+  execPs,
+  killFn = (pid, sig) => process.kill(pid, sig),
+  selfPid = process.pid,
+  minElapsedSec = ORPHAN_TEST_MIN_AGE_SEC,
+  minRssBytes = ORPHAN_TEST_MIN_RSS_BYTES,
+  dryRun = false,
+  journal = async () => {},
+} = {}) {
+  const out = { scanned: 0, reaped: 0, planned: [], errors: 0 };
+  if (typeof execPs !== "function") return out;
+  const res = await execPs(["-eo", "pid=,ppid=,etimes=,rss=,args="]);
+  if (res.code !== 0) {
+    out.errors++;
+    await journal({ event: "orphan_reap_error", error: String(res.stderr ?? "").slice(-200) || `exit code ${res.code}` });
+    return out;
+  }
+  const systemdUserPids = detectSystemdUserPids(res.stdout);
+  const targets = selectOrphanTestWorkers(res.stdout, { selfPid, systemdUserPids, minElapsedSec, minRssBytes });
+  out.scanned = targets.length;
+  for (const t of targets) {
+    if (dryRun) {
+      out.planned.push(t.pid);
+      continue;
+    }
+    try {
+      killFn(t.pid, "SIGKILL");
+      out.reaped++;
+      await journal({ event: "orphan_test_reaped", pid: t.pid, ppid: t.ppid, elapsedSec: t.elapsedSec, rssMiB: Math.round(t.rssBytes / 1048576), cmd: t.cmd });
+    } catch (error) {
+      if (error?.code === "ESRCH") continue;
+      out.errors++;
+      await journal({ event: "orphan_test_reap_error", pid: t.pid, error: error.message });
+    }
+  }
+  return out;
+}
+
 export async function runSteward(options) {
   const {
     mounts = DEFAULT_MOUNTS,
@@ -624,6 +707,8 @@ export async function runSteward(options) {
     execDocker,
     execBb,
     execHc,
+    execPs,
+    killFn,
     runtime = 'auto',
     pinnedThreads = [],
     selfThreadId = process.env.BB_THREAD_ID,
@@ -734,6 +819,11 @@ export async function runSteward(options) {
       if (worst) {
         summary.alarm = await raiseAlarm({ mount: worst.mount, availableBytes: worst.bytes, journalPath, escalate, journal, dryRun });
       }
+    }
+
+    // 3b. Reap orphaned node *.test.mjs workers reparented to init/systemd --user.
+    if (typeof execPs === 'function') {
+      summary.orphanReap = await reapOrphanTestWorkers({ execPs, killFn, dryRun, journal });
     }
 
     // 4. Below the RAM floor, a dry run may list idle threads but cannot stop them.
@@ -923,6 +1013,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       execDocker: runCommand('docker', 120_000),
       execBb: runCommand(flags.bbPath ?? 'bb', 30_000),
       execHc: runCommand(flags.hcPath ?? 'hc', 30_000),
+      execPs: runCommand('ps', 10_000),
       runtime: flags.runtime ?? 'auto',
       escalate: flags.escalateCmd ? escalateViaCommand(flags.escalateCmd) : undefined,
     });

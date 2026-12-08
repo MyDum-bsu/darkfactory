@@ -639,7 +639,7 @@ test('verifyHeld applies the deterministic default backoff between bounded attem
   drops.renew = 2;
   const held = await port.verifyHeld('task-1', claim.epoch);
   assert.equal(held.epoch, claim.epoch);
-  assert.deepEqual(waits, [150, 400]);
+  assert.deepEqual(waits, [250, 1000]);
 });
 
 test('transient retries are bounded and the held capability survives exhaustion', async () => {
@@ -648,7 +648,7 @@ test('transient retries are bounded and the held capability survives exhaustion'
   const claim = await port.claim('task-1', {});
   drops.renew = 10;
   await assert.rejects(port.verifyHeld('task-1', claim.epoch), /fetch failed/);
-  assert.equal(calls.renew, 3, 'bounded attempts, no endless retry');
+  assert.equal(calls.renew, 5, 'bounded attempts, no endless retry');
   drops.renew = 0;
   const held = await port.verifyHeld('task-1', claim.epoch);
   assert.equal(held.epoch, claim.epoch, 'capability retained after transient exhaustion');
