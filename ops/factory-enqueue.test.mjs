@@ -339,13 +339,20 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   const dir = await tempdir();
   t.after(() => rm(dir, { recursive: true, force: true }));
   const at = file => join(dir, file);
-  for (const name of ['wt', 'wt-pkg', 'wt-pkg-space', 'wt-pkg-ddash', 'wt-bad-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link', 'handoff']) await mkdir(at(name));
+  for (const name of [
+    'wt', 'wt-pkg', 'wt-pkg-ts', 'wt-pkg-mts-cts', 'wt-pkg-space', 'wt-pkg-ddash',
+    'wt-bad-pkg', 'wt-bad-tsx-pkg', 'wt-bad-ts-semicolon-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link', 'handoff',
+  ]) await mkdir(at(name));
   for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
   await writeFile(at('routes.json'), JSON.stringify({ routes: [{ gate: 'enforce' }] }));
   await writeFile(at('wt-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test ops/*.test.mjs' } }));
+  await writeFile(at('wt-pkg-ts/package.json'), JSON.stringify({ scripts: { test: 'node --test scripts/mcp/*.test.ts' } }));
+  await writeFile(at('wt-pkg-mts-cts/package.json'), JSON.stringify({ scripts: { test: 'node --test tests/*.test.mts tests/*.test.cts' } }));
   await writeFile(at('wt-pkg-space/package.json'), JSON.stringify({ scripts: { test: 'node --test  a.test.mjs' } }));
   await writeFile(at('wt-pkg-ddash/package.json'), JSON.stringify({ scripts: { test: 'node --test -- tests/a.test.mjs' } }));
   await writeFile(at('wt-bad-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test >out.js' } }));
+  await writeFile(at('wt-bad-tsx-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test tests/*.test.tsx' } }));
+  await writeFile(at('wt-bad-ts-semicolon-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test foo;bar.test.ts' } }));
   await writeFile(at('wt-nbsp-pkg/package.json'), JSON.stringify({ scripts: { test: 'node --test --test-name-pattern=x\u00a0foo.js' } }));
   await writeFile(at('wt-json-err/package.json'), '{not-json');
   await symlink(at('wt-pkg/package.json'), at('wt-link/package.json'));
@@ -415,43 +422,61 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
     );
   }
 
-  // Shell redirection, NBSP split-bypass, malformed JSON, and symlinked package.json reject fail-closed.
-  await assert.rejects(
-    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-bad-pkg') }),
-    /proof_test_list_required/,
-  );
-  await assert.rejects(
-    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-nbsp-pkg') }),
-    /proof_test_list_required/,
-  );
-  await assert.rejects(
-    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-json-err') }),
-    /proof_test_list_required/,
-  );
-  await assert.rejects(
-    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-link') }),
-    /proof_test_list_required/,
-  );
+  // Shell redirection, unsupported extensions, metacharacters, NBSP split-bypass, malformed JSON, and symlinked package.json reject fail-closed.
+  for (const badWt of ['wt-bad-pkg', 'wt-bad-tsx-pkg', 'wt-bad-ts-semicolon-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link']) {
+    await assert.rejects(
+      buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at(badWt) }),
+      /proof_test_list_required/,
+      badWt,
+    );
+  }
 
-  // Invalid proofTests (traversal or non-JS extension rejected by nodeTestArgv) reject with proof_tests_invalid.
-  for (const [name, proofTests] of [['bad-proof.json', ['../evil.test.mjs']], ['bad-ts-proof.json', ['src/unit.test.ts']]]) {
+  // Invalid proofTests (traversal, flags, metacharacters, wildcards, bare extensions, non-JS/TS extensions) reject with proof_tests_invalid.
+  for (const [name, proofTests] of [
+    ['bad-proof.json', ['../evil.test.mjs']],
+    ['bad-ts-traversal.json', ['../foo.test.ts']],
+    ['bad-tsx-proof.json', ['src/unit.test.tsx']],
+    ['bad-py-proof.json', ['a.py']],
+    ['bad-flag-proof.json', ['-e']],
+    ['bad-ts-semicolon.json', ['foo;bar.test.ts']],
+    ['bad-bare-ts.json', ['.ts']],
+    ['bad-ts-glob.json', ['tests/*.test.ts']],
+  ]) {
     const badProofFile = await writePol(name, makePolicy({ proofTests }));
     await assert.rejects(
       buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: badProofFile, worktree: at('wt') }),
       /proof_tests_invalid/,
+      name,
     );
   }
 
-  // Valid proofTests, explicit recipe argv, or valid worktree package.json scripts.test all succeed.
+  // Valid proofTests (JS and native Node 24 TypeScript), explicit recipe argv, or valid worktree package.json scripts.test all succeed.
   const withProofFile = await writePol('with-proof.json', makePolicy({ proofTests: ['board_pipeline/config-compiler.test.mjs'] }));
   const proofPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: withProofFile, worktree: at('wt') });
   assert.equal(proofPlan.meta.l1Profile, 'node');
+
+  const withTsProofFile = await writePol('with-ts-proof.json', makePolicy({
+    proofTests: ['scripts/mcp/superbot-tools.test.ts', 'src/unit.test.mts', 'src/compat.test.cts'],
+  }));
+  const tsProofPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: withTsProofFile, worktree: at('wt') });
+  assert.equal(tsProofPlan.meta.l1Profile, 'node');
 
   const explicitArgvFile = await writePol('explicit-argv.json', makePolicy({
     checks: [{ image: checkImage, argv: ['node', '--test', 'board_pipeline/config-compiler.test.mjs'], cwd: '.', timeoutMs: 1000 }],
   }));
   const argvPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: explicitArgvFile, worktree: at('wt') });
   assert.equal(argvPlan.meta.l1Profile, 'node');
+
+  const explicitTsArgvFile = await writePol('explicit-ts-argv.json', makePolicy({
+    checks: [{
+      image: checkImage,
+      argv: ['node', '--test', 'scripts/mcp/superbot-tools.test.ts', 'src/unit.test.mts', 'src/compat.test.cts'],
+      cwd: '.',
+      timeoutMs: 1000,
+    }],
+  }));
+  const tsArgvPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: explicitTsArgvFile, worktree: at('wt') });
+  assert.equal(tsArgvPlan.meta.l1Profile, 'node');
 
   const multiCheckFile = await writePol('multi-check.json', makePolicy({
     checks: [
@@ -462,10 +487,7 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   const multiCheckPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: multiCheckFile, worktree: at('wt') });
   assert.equal(multiCheckPlan.meta.l1Profile, 'node');
 
-  const pkgPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-pkg') });
-  assert.equal(pkgPlan.meta.l1Profile, 'node');
-
-  for (const wtName of ['wt-pkg-space', 'wt-pkg-ddash']) {
+  for (const wtName of ['wt-pkg', 'wt-pkg-ts', 'wt-pkg-mts-cts', 'wt-pkg-space', 'wt-pkg-ddash']) {
     const plan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at(wtName) });
     assert.equal(plan.meta.l1Profile, 'node');
   }
