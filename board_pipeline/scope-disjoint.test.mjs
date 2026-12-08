@@ -181,12 +181,15 @@ test('touchesHotCore detects default and custom hot-core paths and fails closed'
   assert.equal(touchesHotCore('src/package.json'), false);
 
   // Custom hot-core lists
-  assert.equal(touchesHotCore('package.json', []), false);
   assert.equal(touchesHotCore('src/core.mjs', ['src/core.mjs']), true);
   assert.equal(touchesHotCore('src/other.mjs', 'src/core.mjs, Cargo.toml'), false);
   assert.equal(touchesHotCore('Cargo.toml', 'src/core.mjs, Cargo.toml'), true);
 
-  // Fail-closed on invalid scope or invalid hotCorePaths
+  // Fail-closed on empty/invalid scope or empty/invalid hotCorePaths
+  assert.equal(touchesHotCore('package.json', []), true);
+  assert.equal(touchesHotCore('src/a.mjs', []), true);
+  assert.equal(touchesHotCore('', ['src/core.mjs']), true);
+  assert.equal(touchesHotCore(null, ['src/core.mjs']), true);
   assert.equal(touchesHotCore('', []), true);
   assert.equal(touchesHotCore(null, []), true);
   assert.equal(touchesHotCore('../package.json'), true);
@@ -211,11 +214,13 @@ test('areScopesDisjoint requires both valid, non-empty, non-hot-core, and non-ov
   assert.equal(areScopesDisjoint('board_pipeline/', 'docs/readme.md'), false);
 
   // Custom hot-core override
-  assert.equal(areScopesDisjoint('package.json', 'src/b.mjs', { hotCorePaths: [] }), true);
+  assert.equal(areScopesDisjoint('src/a.mjs', 'src/b.mjs', { hotCorePaths: ['src/core/'] }), true);
   assert.equal(areScopesDisjoint('src/core/x.mjs', 'src/b.mjs', { hotCorePaths: ['src/core/'] }), false);
   assert.equal(areScopesDisjoint('src/a.mjs', 'src/b.mjs', {}), true);
 
-  // Invalid inputs or options fail closed
+  // Invalid inputs or options fail closed (including empty hotCorePaths)
+  assert.equal(areScopesDisjoint('package.json', 'src/b.mjs', { hotCorePaths: [] }), false);
+  assert.equal(areScopesDisjoint('src/a.mjs', 'src/b.mjs', { hotCorePaths: [] }), false);
   assert.equal(areScopesDisjoint('', 'src/b.mjs'), false);
   assert.equal(areScopesDisjoint('src/a.mjs', null), false);
   assert.equal(areScopesDisjoint('src/a.mjs', ['../x']), false);
@@ -295,13 +300,18 @@ test('selectDisjointBatch enforces hot-core and invalid exclusivity for active s
   assert.deepEqual(selectDisjointBatch([a, hot, bad, missing, b], [], { maxPerRepo: 4 }), [a, b]);
   assert.deepEqual(selectDisjointBatch([hot, bad, missing, b], [a], { maxPerRepo: 4 }), [b]);
 
-  // Invalid hotCorePaths fails closed to exclusive single-writer mode
+  // Invalid or empty hotCorePaths fails closed to exclusive single-writer mode
   assert.deepEqual(selectDisjointBatch([a, b], [], { maxPerRepo: 3, hotCorePaths: null }), [a]);
   assert.deepEqual(selectDisjointBatch([a, b], [{ allowed_paths: 'docs/x.md' }], { maxPerRepo: 3, hotCorePaths: null }), []);
   assert.deepEqual(selectDisjointBatch([a, b], [], { maxPerRepo: 3, hotCorePaths: ['../bad'] }), [a]);
+  assert.deepEqual(selectDisjointBatch([hot, a], [], { maxPerRepo: 2, hotCorePaths: [] }), [hot]);
+  assert.deepEqual(selectDisjointBatch([a, b], [], { maxPerRepo: 2, hotCorePaths: '' }), [a]);
+  assert.deepEqual(selectDisjointBatch([hot, a], [{ allowed_paths: 'docs/x.md' }], { maxPerRepo: 2, hotCorePaths: [] }), []);
 
-  // Custom empty hotCorePaths permits parallel selection of package.json
-  assert.deepEqual(selectDisjointBatch([hot, a], [], { maxPerRepo: 2, hotCorePaths: [] }), [hot, a]);
+  // Custom non-empty hotCorePaths enforces exclusive lock on matching paths
+  const customCore = { id: 'custom-core', allowed_paths: 'src/core.mjs' };
+  assert.deepEqual(selectDisjointBatch([customCore, a, b], [], { maxPerRepo: 3, hotCorePaths: ['src/core.mjs'] }), [customCore]);
+  assert.deepEqual(selectDisjointBatch([a, customCore, b], [], { maxPerRepo: 3, hotCorePaths: ['src/core.mjs'] }), [a, b]);
 });
 
 test('selectDisjointBatch supports all scope-carrying item shapes and resists prototype inheritance', () => {

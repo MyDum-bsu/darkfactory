@@ -51,11 +51,6 @@ function parseScope(scope) {
   return [...normalized];
 }
 
-function parseHotCore(hotCorePaths) {
-  if (Array.isArray(hotCorePaths) && hotCorePaths.length === 0) return [];
-  return parseScope(hotCorePaths);
-}
-
 function stripTrailingSlash(entry) {
   return entry.endsWith('/') ? entry.slice(0, -1) : entry;
 }
@@ -87,10 +82,7 @@ export function scopesOverlap(scopeA, scopeB) {
 }
 
 export function touchesHotCore(scope, hotCorePaths = DEFAULT_HOT_CORE_PATHS) {
-  const entries = parseScope(scope);
-  const hot = parseHotCore(hotCorePaths);
-  if (entries === null || hot === null) return true;
-  return pairsOverlap(entries, hot);
+  return scopesOverlap(scope, hotCorePaths);
 }
 
 export function areScopesDisjoint(scopeA, scopeB, options = {}) {
@@ -98,7 +90,7 @@ export function areScopesDisjoint(scopeA, scopeB, options = {}) {
   const hotCorePaths = options.hotCorePaths === undefined ? DEFAULT_HOT_CORE_PATHS : options.hotCorePaths;
   const entriesA = parseScope(scopeA);
   const entriesB = parseScope(scopeB);
-  const hot = parseHotCore(hotCorePaths);
+  const hot = parseScope(hotCorePaths);
   if (entriesA === null || entriesB === null || hot === null) return false;
   if (pairsOverlap(entriesA, hot) || pairsOverlap(entriesB, hot)) return false;
   return !pairsOverlap(entriesA, entriesB);
@@ -137,7 +129,7 @@ function resolveBatchConfig(options) {
   const maxPerRepo = options.maxPerRepo === undefined ? 1 : options.maxPerRepo;
   const limit = Number.isSafeInteger(maxPerRepo) && maxPerRepo >= 2 ? maxPerRepo : 1;
   const hotCorePaths = options.hotCorePaths === undefined ? DEFAULT_HOT_CORE_PATHS : options.hotCorePaths;
-  const hot = parseHotCore(hotCorePaths);
+  const hot = parseScope(hotCorePaths);
   return { limit, hot };
 }
 
