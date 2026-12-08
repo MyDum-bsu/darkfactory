@@ -387,11 +387,29 @@ test('proofTests compiles, pins digests, and rejects invalid entries fail-closed
   withProof.gates.proofTests = [...validTests];
   const compiled = compile({ configObject: withProof, baseDir: dir }).compiledPolicy;
   assert.deepEqual(compiled.profiles.unit.proofTests, validTests);
-  // Oracle invariant: every compiled proofTests list must be accepted by nodeTestArgv.
+  // Oracle invariant: every compiled JS proofTests list must be accepted by nodeTestArgv.
   assert.doesNotThrow(() => nodeTestArgv(compiled.profiles.unit.proofTests));
   // Defensive copy: mutating input must not mutate compiledPolicy.
   withProof.gates.proofTests.push('mutated.test.mjs');
   assert.deepEqual(compiled.profiles.unit.proofTests, validTests);
+
+  // Native Node 24 TypeScript test extensions (.ts/.mts/.cts) compile and validate cleanly.
+  const validTsTests = [
+    'scripts/mcp/superbot-tools.test.ts',
+    'src/unit.test.mts',
+    'src/compat.test.cts',
+    'src/spec.ts',
+    'src/mod.mts',
+    'src/cjs.cts',
+  ];
+  assert.deepEqual(compiler.validateProofTests(validTsTests), validTsTests);
+  const withTsProof = structuredClone(config);
+  withTsProof.gates.proofTests = [...validTsTests];
+  const compiledTs = compile({ configObject: withTsProof, baseDir: dir }).compiledPolicy;
+  assert.deepEqual(compiledTs.profiles.unit.proofTests, validTsTests);
+  await validatePolicyContract(compiledTs, { env: {} });
+  withTsProof.gates.proofTests.push('mutated.test.ts');
+  assert.deepEqual(compiledTs.profiles.unit.proofTests, validTsTests);
 
   // YAML block sequence compiles identically.
   const yamlWithProof = `${yaml.replace('  brief: ops/brief', `  proofTests:\n    - board_pipeline/config-compiler.test.mjs\n    - src/unit.test.js\n  brief: ops/brief`)}`;
@@ -448,14 +466,27 @@ test('proofTests compiles, pins digests, and rejects invalid entries fail-closed
     ['a;b.test.mjs'],
     ['a//b.test.mjs'],
     ['a/'],
-    ['src/unit.test.ts'],
-    ['src/spec.mts'],
-    ['src/typed.cts'],
+    ['src/unit.test.tsx'],
+    ['src/unit.test.jsx'],
+    ['../foo.test.ts'],
+    ['a/../foo.test.ts'],
+    ['./foo.test.ts'],
+    ['/abs/foo.test.ts'],
+    ['-e'],
+    ['-foo.test.ts'],
+    ['foo;bar.test.ts'],
+    ['tests/*.test.ts'],
     ['a.py'],
     ['README.md'],
     ['test'],
     ['.js'],
+    ['.ts'],
+    ['.mts'],
+    ['.cts'],
     ['dir/.mjs'],
+    ['dir/.ts'],
+    ['dir/.mts'],
+    ['dir/.cts'],
     ['a\x00.test.mjs'],
     ['a\nb.test.mjs'],
     ['a\x7f.test.mjs'],
@@ -464,6 +495,7 @@ test('proofTests compiles, pins digests, and rejects invalid entries fail-closed
     ['a.test.mjs', '../bad.test.mjs'],
   ];
   for (const bad of badValues) {
+    assert.throws(() => compiler.validateProofTests(bad), /proof_tests_invalid/, JSON.stringify(bad));
     const input = structuredClone(config);
     input.gates.proofTests = bad;
     assert.throws(() => compile({ configObject: input, baseDir: dir }), /proof_tests_invalid/, JSON.stringify(bad));
@@ -492,7 +524,13 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
   // (a) Valid profile.proofTests returns true; invalid profile.proofTests fails closed without falling back.
   assert.equal(has({ profile: { proofTests: ['a.test.mjs'] } }), true);
   assert.equal(has({ profile: { proofTests: ['src/a.test.js', 'src/b.cjs'] } }), true);
-  for (const badProof of [[], null, ['../evil.test.mjs'], ['--flag'], ['tests/*.test.mjs'], ['src/unit.test.ts'], ['a.py']]) {
+  assert.equal(has({ profile: { proofTests: ['scripts/mcp/superbot-tools.test.ts'] } }), true);
+  assert.equal(has({ profile: { proofTests: ['src/unit.test.mts', 'src/compat.test.cts'] } }), true);
+  for (const badProof of [
+    [], null, ['../evil.test.mjs'], ['../foo.test.ts'], ['--flag'], ['-e'],
+    ['tests/*.test.mjs'], ['tests/*.test.ts'], ['foo;bar.test.ts'], ['.ts'],
+    ['src/unit.test.tsx'], ['a.py'],
+  ]) {
     assert.equal(
       has({
         profile: { proofTests: badProof, checks: [{ argv: ['node', '--test', 'ok.test.mjs'] }] },
@@ -533,8 +571,15 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     ['node', '--test', '--', '--test-name-pattern', 'foo.js'],
     ['node', '--test', '--', '--test-only', 'a.test.mjs'],
     ['node', '--test', 42, 'a.test.mjs'],
-    ['node', '--test', 'src/unit.test.ts'],
+    ['node', '--test', '--test-name-pattern', 'foo.ts'],
+    ['node', '--test', '--import', 'preload.ts'],
+    ['node', '--test', 'src/unit.test.tsx'],
+    ['node', '--test', '../foo.test.ts'],
+    ['node', '--test', '-e'],
+    ['node', '--test', 'foo;bar.test.ts'],
+    ['node', '--test', '.ts'],
     ['node', '--test', 'tests/*.test.mjs'],
+    ['node', '--test', 'tests/*.test.ts'],
     ['node', '--test', '>out.js'],
     ['node', '--test', '<in.js'],
     ['node', '--test', '../evil.test.mjs'],
@@ -561,6 +606,10 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     ['node', '--test', '-r', 'setup.cjs', '--test-reporter', 'spec', 'tests/unit.test.mjs'],
     ['node', '--test', '--test-only', 'a.test.mjs'],
     ['node', '--test', '--', 'a.test.mjs'],
+    ['node', '--test', 'scripts/mcp/superbot-tools.test.ts'],
+    ['node', '--test', 'src/unit.test.mts', 'src/compat.test.cts'],
+    ['node', '--test', '--test-name-pattern', 'foo.ts', 'scripts/mcp/superbot-tools.test.ts'],
+    ['node', '--test', '--', 'src/unit.test.ts'],
   ];
   for (const argv of validArgvCases) {
     assert.equal(has({ profile: { checks: [{ argv }] } }), true, JSON.stringify(argv));
@@ -626,8 +675,17 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     'node --test -a/*.test.mjs',
     'node --test *.test.mjs',
     'node --test tests/**/*.test.mjs',
-    'node --test tests/*.test.ts',
-    'node --test src/unit.test.ts',
+    'node --test tests/**/*.test.ts',
+    'node --test tests/*.test.tsx',
+    'node --test src/unit.test.tsx',
+    'node --test ../foo.test.ts',
+    'node --test ../*.test.ts',
+    'node --test *.test.ts',
+    'node --test -e',
+    'node --test foo;bar.test.ts',
+    'node --test .ts',
+    'node --test dir/.ts',
+    'node --test --test-name-pattern foo.ts',
     'node --test tests/',
     'node --test tests/*',
     'node --test tests/*.py',
@@ -680,6 +738,13 @@ test('hasExplicitNodeProofTests validates proofTests, check option arity, and sh
     'node --test --test-concurrency=4 tests/a.test.mjs',
     'node --test --test-name-pattern foo.js tests/a.test.mjs',
     'node --test --test_name_pattern foo.js tests/a.test.mjs',
+    'node --test scripts/mcp/superbot-tools.test.ts',
+    'node --test src/unit.test.mts src/compat.test.cts',
+    'node --test tests/*.test.ts',
+    'node --test tests/*.test.mts tests/*.test.cts',
+    'node --test scripts/mcp/*.test.ts',
+    'node --test -- tests/*.test.ts',
+    'node --test --test-name-pattern foo.ts scripts/mcp/superbot-tools.test.ts',
   ];
   for (const script of validExtendedScripts) {
     assert.equal(has({ profile: { checks: [{ argv: ['node', '--test'] }] }, packageTestScript: script }), true, JSON.stringify(script));
