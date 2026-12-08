@@ -451,7 +451,10 @@ async function policyFallbackTriads(p, pinned, reviewSetup) {
     for (const [role, spec] of Object.entries({ worker, critic })) {
       if (allowlist[role].length && !allowlist[role].some(s => s.provider === spec.provider && s.model === spec.model)) throw new Error('worker_fallback_not_in_allowlist');
     }
-    workerSelector.assertTriadIndependent({ executor: worker, critic, arbiter: pinned.arbiter });
+    workerSelector.assertTriadIndependent(
+      { executor: worker, critic, arbiter: pinned.arbiter },
+      { allowSameFamily: workerSelector.policyAllowsSameFamily(p) },
+    );
     triads.push({ worker, critic, arbiter: pinned.arbiter });
   }
   return triads;

@@ -11,6 +11,7 @@ import { PNG_CAPTURE_LIMITS, validatePngBytes } from './visual-captures.mjs';
 const exec = promisify(execFile);
 const SHA = /^[a-f0-9]{40}$/;
 const IMAGE = /^sha256:[a-f0-9]{64}$/;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 // OCI-метка, которой доверенный образ L1-профиля аттестует себя.
 const L1_IMAGE_LABEL = 'df.l1.profile';
 
@@ -57,7 +58,7 @@ export function worktreeInspector(policy) {
 function checkCommand(recipe) {
   if (!IMAGE.test(recipe.image ?? '') || !Array.isArray(recipe.argv) || !recipe.argv.length ||
       !recipe.argv.every(arg => typeof arg === 'string' && arg.length > 0) ||
-      !Number.isSafeInteger(recipe.timeoutMs) || recipe.timeoutMs <= 0 ||
+      !Number.isSafeInteger(recipe.timeoutMs) || recipe.timeoutMs <= 0 || recipe.timeoutMs > MAX_TIMEOUT_MS ||
       typeof recipe.cwd !== 'string' || posix.isAbsolute(recipe.cwd) ||
       recipe.cwd.split('/').includes('..')) {
     throw new Error('The operator check profile must pin an image, argv, relative cwd and timeout');
@@ -322,11 +323,26 @@ export async function unpackExact(worktree, sha, archive, source) {
   }
 }
 
-async function cleanupContainer(name, execDocker = exec) {
-  try {
-    await execDocker('docker', ['rm', '-f', name], { timeout: 15_000 });
-  } catch (error) {
-    if (!String(error.stderr).includes('No such container')) throw error;
+function isNoSuchContainerError(error) {
+  return String(error?.stderr ?? '').includes('No such container') ||
+    String(error?.message ?? '').includes('No such container');
+}
+
+async function cleanupContainer(name, execDocker = exec, {
+  retryOnMissing = false,
+  maxRetries = 3,
+  retryDelayMs = 50,
+} = {}) {
+  const attempts = retryOnMissing ? maxRetries + 1 : 1;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      await execDocker('docker', ['rm', '-f', name], { timeout: 15_000 });
+      return;
+    } catch (error) {
+      if (!isNoSuchContainerError(error)) throw error;
+      if (attempt + 1 >= attempts) return;
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs * (attempt + 1)));
+    }
   }
 }
 
@@ -420,28 +436,61 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
       await chmod(source, 0o755);
       await unpackExact(handoff.worktree, handoff.candidate_sha, archive, source);
       const extras = await sandboxExtras(effective, source);
-      const args = ['run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only',
+      const args = ['run', '--name', name, '--pull=never', '--network=none', '--read-only',
         '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=65534:65534',
         '--pids-limit=256', '--memory=2g', '--memory-swap=2g', '--cpus=2',
         '--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=256m', '-e', 'HOME=/tmp',
         '--mount', `type=bind,src=${source},dst=/candidate,readonly`, ...extras,
         '--workdir', posix.join('/candidate', cwd), image, ...argv];
-      let output;
+      let stdout = '';
+      let stderr = '';
+      let output = '';
       let exit = 0;
+      let timedOut = false;
+      let oomKilled = false;
       await beforeEffect?.();
+      const ac = new AbortController();
+      let execTimedOut = false;
+      const timer = setTimeout(() => {
+        execTimedOut = true;
+        ac.abort();
+      }, timeoutMs);
       try {
-        const run = await dockerExec('docker', args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
-        output = `${run.stdout}${run.stderr}`;
+        const run = await dockerExec('docker', args, {
+          timeout: timeoutMs, killSignal: 'SIGKILL', signal: ac.signal, maxBuffer: 4 * 1024 * 1024,
+        });
+        stdout = String(run.stdout ?? '');
+        stderr = String(run.stderr ?? '');
+        output = `${stdout}${stderr}`;
       } catch (error) {
-        exit = typeof error.code === 'number' ? error.code : null;
-        output = `${error.stdout ?? ''}${error.stderr ?? ''}`;
+        timedOut =
+          (execTimedOut && (error?.code === 'ABORT_ERR' || error?.name === 'AbortError' || error?.killed === true)) ||
+          (error?.killed === true && error?.code == null && (error?.signal === 'SIGKILL' || error?.signal === 'SIGTERM'));
+        exit = typeof error?.code === 'number' ? error.code : null;
+        stdout = String(error?.stdout ?? '');
+        stderr = String(error?.stderr ?? '');
+        output = `${stdout}${stderr}`;
+        if (!timedOut && exit === 137) {
+          try {
+            const inspected = await dockerExec('docker', ['inspect', '--format', '{{.State.OOMKilled}}', name], {
+              timeout: 5_000,
+            });
+            oomKilled = String(inspected.stdout ?? '').trim() === 'true';
+          } catch {
+            oomKilled = false;
+          }
+        }
       } finally {
-        await cleanupContainer(name, dockerExec);
+        clearTimeout(timer);
+        await cleanupContainer(name, dockerExec, { retryOnMissing: execTimedOut || timedOut });
       }
       const file = `checks-${handoff.task_id}-${handoff.candidate_sha}-${randomUUID()}.log`;
       await writeFile(join(journal, file), output, { flag: 'wx', mode: 0o600 });
       return {
         sha: handoff.candidate_sha, ok: exit === 0,
+        stdout, stderr,
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(oomKilled ? { oomKilled: true } : {}),
         evidence: { file, sha256: createHash('sha256').update(output).digest('hex'), exit },
       };
     } finally {

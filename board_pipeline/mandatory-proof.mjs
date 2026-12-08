@@ -1,5 +1,5 @@
 // Trusted L1 orchestration. The worker supplies neither commands nor gate receipts.
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
@@ -13,6 +13,8 @@ import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
 const fail = reason => { throw new Error(reason); };
 const jsSource = p => /\.[cm]?js$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?js$/.test(p);
 const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
+const isSafeNodeTest = p => typeof p === 'string' && /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?js$/.test(p) &&
+  !p.split('/').some(seg => seg === '.' || seg === '..');
 
 export async function proofPlanFor(binding) {
   const { changedPaths, changedLines, binary } = await reviewDiffStats(binding);
@@ -23,26 +25,49 @@ export async function proofPlanFor(binding) {
     await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), root);
     const report = analyzeBlastRadius({ repoRoot: root, changedPaths });
     const high = needsPanel({ binary, changedLines, blastRadius: report }) || changedPaths.some(core);
-    return { ...diffTestPlan(report, binary), changedPaths, high };
+    const changedTestPaths = [];
+    for (const p of changedPaths) {
+      if (!isSafeNodeTest(p)) continue;
+      try {
+        const st = await lstat(join(root, p));
+        if (st.isFile() && !st.isSymbolicLink()) changedTestPaths.push(p);
+      } catch { /* deleted or absent in candidate */ }
+    }
+    return { ...diffTestPlan(report, binary), changedPaths, changedTestPaths, high };
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-async function approvedTests(profile, binding, git, plan) {
+export async function approvedTests(profile, binding, git, plan, recipe) {
   let tests = profile.proofTests;
+  let packageTests = [];
   if (tests === undefined) {
-    const list = JSON.parse(await git('show', `${binding.base_sha}:package.json`)).scripts?.test;
-    if (typeof list !== 'string' || !list.startsWith('node --test ')) fail('proof_test_list_required');
-    const tracked = (await git('ls-tree', '-rz', '--name-only', binding.base_sha)).split('\0').filter(Boolean);
-    tests = list.slice('node --test '.length).split(/\s+/).flatMap(p => {
-      if (!p.includes('*')) return [p];
-      if (!/^[\w./-]*\/\*\.test\.[cm]?js$/.test(p)) fail('proof_test_glob_invalid');
-      const [prefix, suffix] = p.split('*');
-      return tracked.filter(t => t.startsWith(prefix) && t.endsWith(suffix) && !t.slice(prefix.length).includes('/'));
-    });
+    const recipeTests = Array.isArray(recipe?.argv) && recipe.argv[0] === 'node' && recipe.argv[1] === '--test'
+      ? recipe.argv.slice(2).filter(arg => typeof arg === 'string' && !arg.startsWith('-') && !arg.includes('*'))
+      : [];
+    let list = null;
+    try { list = JSON.parse(await git('show', `${binding.base_sha}:package.json`)).scripts?.test; } catch { /* fallback */ }
+    if (typeof list === 'string' && list.startsWith('node --test ')) {
+      const tracked = (await git('ls-tree', '-rz', '--name-only', binding.base_sha)).split('\0').filter(Boolean);
+      packageTests = list.slice('node --test '.length).split(/\s+/).flatMap(p => {
+        if (!p.includes('*')) return [p];
+        if (!/^[\w./-]*\/\*\.test\.[cm]?js$/.test(p)) fail('proof_test_glob_invalid');
+        const [prefix, suffix] = p.split('*');
+        return tracked.filter(t => t.startsWith(prefix) && t.endsWith(suffix) && !t.slice(prefix.length).includes('/'));
+      });
+    }
+    if (recipeTests.length > 0) tests = recipeTests;
+    else if (packageTests.length > 0) tests = packageTests;
+    else fail('proof_test_list_required');
   }
-  nodeTestArgv(tests);
-  const affected = tests.filter(t => plan.affectedTests.includes(t));
-  return plan.suite === 'affected' && affected.length ? affected : tests;
+  const changedPool = new Set([...tests, ...packageTests]);
+  const changedTests = Array.isArray(plan.changedTestPaths)
+    ? plan.changedTestPaths.filter(isSafeNodeTest)
+    : plan.changedPaths.filter(p => changedPool.has(p) || isSafeNodeTest(p));
+  const approvedAffected = tests.filter(t => plan.affectedTests.includes(t));
+  const baseSelected = (plan.suite === 'full' || !approvedAffected.length) ? tests : approvedAffected;
+  const selected = [...new Set([...baseSelected, ...changedTests])];
+  nodeTestArgv(selected);
+  return selected;
 }
 
 // Serialized trusted program, run in a read-only, no-network container. Copy
@@ -104,13 +129,13 @@ export async function mandatoryProof(binding, profile, io) {
   if (plan.changedPaths.some(jsSource)) {
     const recipe = profile.checks?.find(r => (r.l1Profile ?? profile.l1Profile ?? 'node') === 'node') ?? profile.checks?.[0];
     const job = { ...binding, image: recipe?.image, mounts: recipe?.mounts, timeoutMs: recipe?.timeoutMs,
-      l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan) };
+      l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan, recipe) };
     proof.required.push('crap');
     proof.crap = await runGateJob(job, evaluateCrapGate, io);
     if (plan.high) {
       proof.required.push('mutation');
       if (proof.crap.ok) proof.mutation = await runGateJob(job, (subject, run) =>
-        evaluateMutationGate({ ...subject, riskLevel: 'high' }, run), io);
+        evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency: 4 }, run), io);
     }
   }
   const models = plan.changedPaths.filter(p => p.endsWith('.tla'));
@@ -119,6 +144,83 @@ export async function mandatoryProof(binding, profile, io) {
     proof.tlc = await tlcProof(binding, profile, models, io);
   }
   return proof;
+}
+
+const crapFunctionPasses = f => Number.isFinite(f?.crap) && f.crap >= 0 &&
+  (f.crap <= 30 || (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 &&
+    Number.isSafeInteger(f.complexity) && f.complexity <= f.legacyBaseComplexity + 2));
+
+function pickSurvivingSamples(survivingByFile, byFileSurvivors, limit = 25) {
+  const queues = survivingByFile.map(f => byFileSurvivors.get(f.path) ?? []);
+  const samples = [];
+  for (let round = 0; samples.length < limit; round++) {
+    let added = false;
+    for (const q of queues) {
+      if (round >= q.length || samples.length >= limit) continue;
+      const m = q[round];
+      samples.push({
+        path: m.path.slice(0, 240),
+        ...(Number.isSafeInteger(m.line) && m.line > 0 ? { line: m.line } : {}),
+        ...(typeof m.original === 'string' ? { original: m.original.slice(0, 20) } : {}),
+        ...(typeof m.replacement === 'string' ? { replacement: m.replacement.slice(0, 20) } : {}),
+      });
+      added = true;
+    }
+    if (!added) break;
+  }
+  return samples;
+}
+
+function summarizeSurvivingMutants(results) {
+  if (!Array.isArray(results) || results.length === 0) return {};
+  const byFile = new Map();
+  const byFileSurvivors = new Map();
+  for (const m of results) {
+    if (!m || typeof m.path !== 'string' || !m.path) continue;
+    const filePath = m.path.slice(0, 240);
+    const entry = byFile.get(filePath) ?? { path: filePath, surviving: 0, total: 0, lineSet: new Set() };
+    entry.total++;
+    if (m.killed === false) {
+      entry.surviving++;
+      if (Number.isSafeInteger(m.line) && m.line > 0) entry.lineSet.add(m.line);
+      const list = byFileSurvivors.get(filePath) ?? [];
+      list.push(m);
+      byFileSurvivors.set(filePath, list);
+    }
+    byFile.set(filePath, entry);
+  }
+  const survivingByFile = [...byFile.values()]
+    .filter(e => e.surviving > 0)
+    .sort((a, b) => b.surviving - a.surviving || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .slice(0, 10)
+    .map(e => ({ path: e.path, surviving: e.surviving, total: e.total, lines: [...e.lineSet].sort((a, b) => a - b).slice(0, 20) }));
+  if (survivingByFile.length === 0) return {};
+  return { survivingByFile, survivingSamples: pickSurvivingSamples(survivingByFile, byFileSurvivors) };
+}
+
+export function summarizeMandatoryProofFailure(proof) {
+  const out = {};
+  if (proof?.crap && proof.crap.ok !== true) {
+    const failedFunctions = (Array.isArray(proof.crap.functions) ? proof.crap.functions : [])
+      .filter(f => !crapFunctionPasses(f))
+      .slice(0, 10)
+      .map(f => ({
+        path: f.path, name: f.name, start: f.start, complexity: f.complexity,
+        coverage: f.coverage, crap: f.crap,
+        ...(f.legacyBaseComplexity === undefined ? {} : { legacyBaseComplexity: f.legacyBaseComplexity }),
+      }));
+    out.crap = { ok: false, failedFunctions };
+  }
+  if (proof?.mutation && proof.mutation.ok !== true) {
+    const killed = Number.isSafeInteger(proof.mutation.killed) ? proof.mutation.killed : 0;
+    const total = Number.isSafeInteger(proof.mutation.total) ? proof.mutation.total : 0;
+    const details = summarizeSurvivingMutants(proof.mutation.results);
+    out.mutation = { ok: false, killed, total, rate: total > 0 ? Number((killed / total).toFixed(3)) : 0, ...details };
+  }
+  if (proof?.tlc && proof.tlc.ok !== true) {
+    out.tlc = { ok: false };
+  }
+  return out;
 }
 
 export function verifyMandatoryProof(proof, binding) {
@@ -133,7 +235,9 @@ export function verifyMandatoryProof(proof, binding) {
     const r = proof[key];
     if (r?.ok !== true || r.sha !== proof.sha || r.base_sha !== proof.base_sha) return false;
     switch (key) {
-      case 'crap': return Array.isArray(r.functions) && r.functions.every(f => Number.isFinite(f.crap) && f.crap >= 0 && f.crap <= 30);
+      case 'crap': return Array.isArray(r.functions) && r.functions.every(f => Number.isFinite(f.crap) && f.crap >= 0 &&
+        (f.crap <= 30 || (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 &&
+          Number.isSafeInteger(f.complexity) && f.complexity <= f.legacyBaseComplexity + 2)));
       case 'mutation': return Number.isSafeInteger(r.total) && r.total > 0 && Number.isSafeInteger(r.killed) &&
         r.killed <= r.total && 5 * r.killed >= 4 * r.total;
       case 'tlc': return Array.isArray(r.models) && models.every(model => r.models.some(m => m.model === model && m.ok === true && m.code === 0)) &&

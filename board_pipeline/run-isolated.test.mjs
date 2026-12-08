@@ -1119,6 +1119,9 @@ test('portable worker transport forwards permissionMode and exposes stop, resume
   observed = { state: 'working', turn: 2, tail: 'no factory marker here' };
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'empty' });
+  observed = null;
+  assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
+    { status: 'unknown' });
 });
 
 test('portable observeTurn does not reuse stale idle after feedback without a new active turn', async () => {
@@ -2159,4 +2162,152 @@ test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and
     /role_routing_invalid/);
   await assert.rejects(mod.loadPolicyWithRoleRouting({ ...basePolicy, roleRoutingPath: join(ops, 'missing.json') }, { tree, inbox }),
     /path_missing/);
+});
+
+test("portable transport propagates notStarted on hc feedback and fails fast when an exited terminal has turn <= after", async () => {
+  const runtime = {
+    probeAvailability: async () => ({ status: "available" }),
+    spawn: async input => ({ runtimeId: input.runtimeId }),
+    feedback: async () => ({ delivered: false, reason: "hc_send_not_started", started: false, turn: 1, status: "idle" }),
+    observe: async () => ({ state: "exited", exitCode: 0, turn: 1, workerStoppedEvidence: true }),
+  };
+  const transport = buildWorkerTransport({ kind: "hc",
+    policy: { bb: { provider: "acp-antigravity-acp", model: "gemini-4-neon" }, route: {} },
+    runtime, bbTransport: {}, prepareSpawn: async () => "/tmp/prompt", prepareFeedback: async () => "rework" });
+  const attempt = { task_id: "7777", epoch: 1, attempt_id: "attempt-exited" };
+  const runtimeId = deterministicRuntimeId("hc", attempt.task_id, attempt.attempt_id);
+  const sent = await transport.feedback({ attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: "fb-1" });
+  assert.deepEqual(sent, { confirmed: false, notStarted: true });
+  const obs = await transport.observeTurn({ runtimeId, after: 1, attempt });
+  assert.deepEqual(obs, { turnSeq: 2, completed: false, state: "exited", exitCode: 0, workerStoppedEvidence: true });
+});
+
+test('resolvePolicyGitAuthor resolves policy and env identity and fails closed on malformed config', async () => {
+  const mod = await import('./run-isolated.mjs');
+  assert.equal(typeof mod.resolveGitIdentity, 'function');
+  assert.equal(typeof mod.resolvePolicyGitAuthor, 'function');
+
+  assert.equal(mod.resolvePolicyGitAuthor({}, {}), undefined);
+  assert.equal(mod.resolvePolicyGitAuthor(null, {}), undefined);
+  assert.equal(mod.resolvePolicyGitAuthor({}, { DF_GIT_COMMITTER_NAME: 'Bot' }), undefined);
+  assert.deepEqual(
+    mod.resolvePolicyGitAuthor({ gitAuthor: { name: 'Policy Op', email: 'op@example.org' } }, {
+      DF_GIT_AUTHOR_NAME: 'Env Op',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+    }),
+    {
+      name: 'Policy Op',
+      email: 'op@example.org',
+      committerName: 'Policy Op',
+      committerEmail: 'op@example.org',
+    },
+  );
+  assert.deepEqual(
+    mod.resolvePolicyGitAuthor({}, {
+      DF_GIT_AUTHOR_NAME: 'Env Op',
+      DF_GIT_AUTHOR_EMAIL: 'env@example.org',
+      DF_GIT_COMMITTER_NAME: 'Env Bot',
+      DF_GIT_COMMITTER_EMAIL: 'bot@example.org',
+    }),
+    {
+      name: 'Env Op',
+      email: 'env@example.org',
+      committerName: 'Env Bot',
+      committerEmail: 'bot@example.org',
+    },
+  );
+  for (const bad of [null, { name: '', email: 'a@b' }, { name: 'Bad\nOp', email: 'a@b' }, { name: 'Bad\u0085Op', email: 'a@b' }, { name: 'Bad\u2028Op', email: 'a@b' }]) {
+    assert.throws(
+      () => mod.resolvePolicyGitAuthor({ gitAuthor: bad }, {}),
+      error => error.message === 'git_author_invalid' && error.code === 'git_author_invalid',
+    );
+  }
+
+  assert.equal(typeof mod.controllerGitEnv, 'function');
+  const ambient = {
+    PATH: '/usr/bin',
+    GIT_AUTHOR_NAME: 'Stale A',
+    GIT_AUTHOR_EMAIL: 'stale-a@example.org',
+    GIT_COMMITTER_NAME: 'Stale C',
+    GIT_COMMITTER_EMAIL: 'stale-c@example.org',
+  };
+  const cleanGitEnv = mod.controllerGitEnv(ambient);
+  assert.deepEqual(cleanGitEnv, {
+    PATH: '/usr/bin',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  });
+  assert.equal(ambient.GIT_COMMITTER_EMAIL, 'stale-c@example.org');
+  assert.deepEqual(mod.controllerGitEnv(null), {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  });
+});
+
+test('run-isolated rejects malformed policy.gitAuthor at load and wires gitAuthor into runtime and integration queue', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'git-author-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'policy.json');
+  for (const gitAuthor of [null, { name: '', email: 'op@example.org' }, { name: 'Bad\nName', email: 'op@example.org' }, { name: 'Bad\u0085Name', email: 'op@example.org' }]) {
+    await writeFile(file, JSON.stringify({ gitAuthor, route: {} }));
+    await assert.rejects(
+      exec(process.execPath, [join(import.meta.dirname, 'run-isolated.mjs'), '--execute', '--policy', file, '--state', root]),
+      error => /git_author_invalid/.test(error.stderr),
+    );
+  }
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /const gitAuthor = resolvePolicyGitAuthor\(p, process\.env\)/);
+  assert.match(source, /env: controllerGitEnv\(\)/);
+  assert.match(source, /createWorkerRuntime\(\{ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p\.maxCompactions, gitAuthor \}\)/);
+  assert.match(source, /localIntegrationQueue\(\{ git, branch: integrationBranch \?\? 'darkfactory\/integration',\s*\n?\s*slotBranch: p\.profiles\[route\.checkProfile\]\.branch, gitAuthor \}\)/);
+});
+
+test('P1 #1: run-isolated wires allowSameFamily into workerSelector and advanceQuotaAware forwards it to attemptSpawnWithFallback', async () => {
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /allowSameFamily:\s*p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true|const allowSameFamily = p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true/);
+  assert.match(source, /workerSelector:\s*\{[\s\S]*?allowSameFamily/);
+
+  const mod = await import('./run-isolated.mjs');
+  const seen = [];
+  const baseSelector = {
+    allowSameFamily: true,
+    selectWorker: () => [{ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' }],
+    assertTriadIndependent: () => ({}),
+    pinTriad: async () => ({
+      plan: [{ provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' }],
+      critic: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+      arbiter: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+      triads: [{
+        worker: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' },
+        critic: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+        arbiter: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' },
+      }],
+    }),
+    attemptSpawnWithFallback: async input => {
+      seen.push(input);
+      return { outcome: 'spawned', worker: input.plan[0], threadId: 'thr_samefamily1', attemptedWorkers: [] };
+    },
+  };
+  let saved = null;
+  const res = await mod.advanceQuotaAware({
+    route: { taskId: '42', base: 'a'.repeat(40), policyVersion: 'offline', checkProfile: 'unit', worktree: '/synthetic', finish: 'verified' },
+    state: { load: async () => saved, save: async next => { saved = next; } },
+    board: {
+      lookup: async () => ({ state: 'ready' }),
+      claim: async () => ({ task_id: '42', epoch: 1, base_sha: 'a'.repeat(40), until: new Date(Date.now() + 60_000).toISOString() }),
+      verifyHeld: async () => ({ epoch: 1, until: new Date(Date.now() + 60_000).toISOString() }),
+      labels: async () => ({}),
+      renew: async () => ({ until: new Date(Date.now() + 60_000).toISOString() }),
+    },
+    bb: {
+      spawn: async () => ({ threadId: 'thr_samefamily1' }),
+      inspectWorktree: async () => ({ clean: true, head: 'a'.repeat(40) }),
+    },
+    submissions: { read: async () => ({ turnSeq: 0 }) },
+    authorize: async () => true,
+    workerSelector: baseSelector,
+  }, null);
+  assert.equal(res.phase, 'working');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].allowSameFamily, true);
 });

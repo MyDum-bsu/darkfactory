@@ -13,6 +13,13 @@ const previewFaults = { TimeoutVsReturn: 'ReturnPreventsPromote', ShaSwap: 'Prev
 const auditFaults = { CreditUncheckedCopy: 'RestoreCreditRequiresVerifiedSnapshot', PromoteDrift: 'BaselineChangeRequiresOwner' };
 const activationFaults = { DoneWithoutLiveEvidence: 'DoneImpliesLiveReadbackAndSmoke' };
 const canonFaults = { PromoteUnexamined: 'PromoteRequiresExamPass', CompleteWithPartialDrift: 'CompleteRequiresAllHostsParity' };
+const twinFaults = {
+  ResolveHardStop: 'HardStopNeverResolved',
+  ResolveUnverifiedQuote: 'ResolvedQuoteVerified',
+  StaleAmendmentWins: 'LatestAmendmentWins',
+  WeakenInvariant: 'NoInvariantWeakening',
+  UncalibratedLive: 'LiveRequiresCalibration',
+};
 const walMutants = ['SingleLiveWriter', 'NoDuplicateSpawn', 'NoStaleCommit',
   'NoWatermarkRegression', 'NoBlindRoundClose'];
 const productionMutants = { hc: 'HcReceiptAttested', scope: 'ScopeLocksDisjoint',
@@ -54,7 +61,7 @@ export function expectedMutants(model) {
   if (model === 'specs/tla/ControllerProtocol.tla') return [...walMutants, ...Object.values(productionMutants)];
   if (model === 'specs/tla/RecoveryAudit.tla') return Object.values(auditFaults);
   if (model === 'specs/tla/OwnerPreview.tla') return Object.values(previewFaults);
-  if (model === 'specs/tla/OwnerTwin.tla') return ['ShadowNotAuthoritative'];
+  if (model === 'specs/tla/OwnerTwin.tla') return ['ShadowNotAuthoritative', ...Object.values(twinFaults)];
   if (model === 'specs/tla/V14Activation.tla') return Object.values(activationFaults);
   if (model === 'specs/tla/CanonDelivery.tla') return Object.values(canonFaults);
   return [];
@@ -69,7 +76,14 @@ export async function trustedModelCases(model) {
     return [{ cfg }, ...Object.entries(faults).map(([fault, invariant]) =>
       ({ fault, invariant, cfg: `${cfg}\nCONSTANT Fault = "${fault}"\n` }))];
   }
-  if (model === 'OwnerTwin') return [{ cfg }, { cfg: `${cfg}\nCONSTANT AllowShadowAuthority = TRUE\n`, invariant: 'ShadowNotAuthoritative' }];
+  if (model === 'OwnerTwin') {
+    return [
+      { cfg },
+      { cfg: `${cfg}\nCONSTANT AllowShadowAuthority = TRUE\n`, invariant: 'ShadowNotAuthoritative' },
+      ...Object.entries(twinFaults).map(([fault, invariant]) =>
+        ({ fault, invariant, cfg: `${cfg}\nCONSTANT Fault = "${fault}"\n` })),
+    ];
+  }
   const safety = [...new Set(Object.values(productionMutants))].filter(i => !cfg.split('\n').includes(`INVARIANT ${i}`))
     .map(i => `INVARIANT ${i}\n`).join('');
   const wal = await Promise.all(walMutants.map(async (invariant, i) => ({ invariant,
@@ -84,7 +98,7 @@ async function main() {
   requireGreen(await runTlc(spec, base.cfg));
   console.log('ControllerProtocol base: OK');
   const twin = join(here, 'OwnerTwin.tla');
-  const [twinBase, twinMutant] = await trustedModelCases('OwnerTwin');
+  const [twinBase, ...twinMutants] = await trustedModelCases('OwnerTwin');
   requireGreen(await runTlc(twin, twinBase.cfg));
   console.log('OwnerTwin base: OK');
   async function mutant(module, cfg, invariant, fault = invariant) {
@@ -111,7 +125,7 @@ async function main() {
   const [canonBase, ...canonMutants] = await trustedModelCases('CanonDelivery');
   requireGreen(await runTlc(canon, canonBase.cfg));
   console.log('CanonDelivery base: OK');
-  const cases = [...mutants.map(m => [spec, m]), [twin, twinMutant], ...faults.map(m => [preview, m]),
+  const cases = [...mutants.map(m => [spec, m]), ...twinMutants.map(m => [twin, m]), ...faults.map(m => [preview, m]),
     ...auditMutants.map(m => [audit, m]), ...activationMutants.map(m => [activation, m]),
     ...canonMutants.map(m => [canon, m])];
   // Each independent TLC process uses two cores and up to 512 MiB of heap.
@@ -123,7 +137,7 @@ async function main() {
   }
   const seconds = (performance.now() - start) / 1000;
   if (seconds > 30) throw new Error(`TLC budget exceeded: ${seconds.toFixed(1)}s > 30s`);
-  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, 1/1 OwnerTwin mutant caught, 3/3 OwnerPreview mutants caught, 2/2 RecoveryAudit mutants caught, 1/1 V14Activation mutant caught, 2/2 CanonDelivery mutants caught, ${seconds.toFixed(1)}s`);
+  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, ${twinMutants.length}/${twinMutants.length} OwnerTwin mutants caught, 3/3 OwnerPreview mutants caught, 2/2 RecoveryAudit mutants caught, 1/1 V14Activation mutant caught, 2/2 CanonDelivery mutants caught, ${seconds.toFixed(1)}s`);
   // This is the existing integration entry point; do not leave trace tests orphaned.
   // conformance.test.mjs invokes this gate inside node:test. Inheriting its
   // child marker makes `node --test` silently skip the entire nested suite.

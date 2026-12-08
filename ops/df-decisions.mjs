@@ -2,25 +2,31 @@
 // df-decisions — operator CLI for the approval-gated Unified Owner Decision Ledger.
 
 import { randomUUID } from 'node:crypto';
-import { rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { openUnifiedLedger } from '../board_pipeline/unified-ledger.mjs';
+import { verifyVerbatimQuote } from '../board_pipeline/decision-quote.mjs';
+import { revokeDecision } from '../board_pipeline/owner-twin.mjs';
 
 const USAGE = `usage:
   node ops/df-decisions.mjs propose --db PATH --scope SCOPE --topic TOPIC --decision DECISION [--rationale TEXT] [--applicability TEXT] --by ACTOR [--json]
   node ops/df-decisions.mjs approve --db PATH --id PROPOSAL_ID --by OWNER [--supersedes DECISION_ID] [--json]
   node ops/df-decisions.mjs reject --db PATH --id PROPOSAL_ID --by OWNER [--reason TEXT] [--json]
+  node ops/df-decisions.mjs revoke --db PATH --id DECISION_ID --by OWNER [--worktree PATH] [--json]
+  node ops/df-decisions.mjs verify-quote --db PATH --id DECISION_ID --quote TEXT [--project PROJECT] [--by OWNER] [--json]
   node ops/df-decisions.mjs query --db PATH [--project PROJECT] [--area NAME ...] [--q KEYWORD] [--json]
   node ops/df-decisions.mjs export --db PATH [--project PROJECT] [--area NAME ...] [--out MARKDOWN_PATH] [--json]
   node ops/df-decisions.mjs pending --db PATH [--json]`;
 
-const COMMANDS = new Set(['propose', 'approve', 'reject', 'query', 'export', 'pending']);
+const COMMANDS = new Set(['propose', 'approve', 'reject', 'revoke', 'verify-quote', 'query', 'export', 'pending']);
 const COMMAND_OPTIONS = {
   propose: new Set(['db', 'scope', 'topic', 'decision', 'rationale', 'applicability', 'by', 'json']),
   approve: new Set(['db', 'id', 'by', 'supersedes', 'json']),
   reject: new Set(['db', 'id', 'by', 'reason', 'json']),
+  revoke: new Set(['db', 'id', 'by', 'worktree', 'json']),
+  'verify-quote': new Set(['db', 'id', 'quote', 'project', 'by', 'json']),
   query: new Set(['db', 'project', 'area', 'q', 'json']),
   export: new Set(['db', 'project', 'area', 'out', 'json']),
   pending: new Set(['db', 'json']),
@@ -101,12 +107,31 @@ function projectOption(values) {
 
 async function writeFileAtomic(path, content) {
   const fullPath = resolve(path);
+  const parentDir = dirname(fullPath);
+  let canonicalParent;
+  try {
+    canonicalParent = await realpath(parentDir);
+  } catch {
+    throw new Error('df_decisions_out_parent_invalid');
+  }
+  if (canonicalParent !== parentDir) {
+    throw new Error('df_decisions_out_symlink_parent');
+  }
+  try {
+    const existing = await lstat(fullPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error('df_decisions_out_symlink_target');
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
   const temporary = join(
-    dirname(fullPath),
+    parentDir,
     `.${basename(fullPath)}.${process.pid}.${randomUUID()}.tmp`,
   );
   await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   try {
+    await chmod(temporary, 0o600);
     await rename(temporary, fullPath);
   } catch (error) {
     await unlink(temporary).catch(() => {});
@@ -193,6 +218,30 @@ function pending(values, defaultDbPath) {
   }
 }
 
+async function revoke(values, defaultDbPath) {
+  requireOptions(values, ['id', 'by'], 'revoke');
+  const dbPath = requireDb(values, defaultDbPath, 'revoke');
+  const worktree = values.worktree ?? process.cwd();
+  return revokeDecision({
+    dbPath: resolve(dbPath),
+    id: values.id,
+    revokedBy: values.by,
+    worktree: resolve(worktree),
+  });
+}
+
+function verifyQuote(values, defaultDbPath) {
+  requireOptions(values, ['id', 'quote'], 'verify-quote');
+  const dbPath = requireDb(values, defaultDbPath, 'verify-quote');
+  return verifyVerbatimQuote({
+    dbPath,
+    decisionId: values.id,
+    quote: values.quote,
+    projectId: projectOption(values),
+    principal: values.by,
+  });
+}
+
 async function executeDecisionsCli(argv, { defaultDbPath } = {}) {
   if (!Array.isArray(argv) || argv.some(value => typeof value !== 'string')) {
     throw usageError('argv must be an array of strings');
@@ -205,6 +254,8 @@ async function executeDecisionsCli(argv, { defaultDbPath } = {}) {
   if (command === 'propose') payload = propose(values, defaultDbPath);
   else if (command === 'approve') payload = approve(values, defaultDbPath);
   else if (command === 'reject') payload = reject(values, defaultDbPath);
+  else if (command === 'revoke') payload = await revoke(values, defaultDbPath);
+  else if (command === 'verify-quote') payload = verifyQuote(values, defaultDbPath);
   else if (command === 'query') payload = query(values, defaultDbPath);
   else if (command === 'pending') payload = pending(values, defaultDbPath);
   else payload = await exportLedger(values, defaultDbPath);
@@ -224,6 +275,14 @@ function humanOutput(command, payload) {
   if (command === 'propose') return `proposal ${payload.proposal_id} pending\n`;
   if (command === 'approve') return `decision ${payload.id} active\n`;
   if (command === 'reject') return `proposal ${payload.proposal_id} rejected\n`;
+  if (command === 'revoke') return `decision ${payload.id} revoked\n`;
+  if (command === 'verify-quote') {
+    if (payload.ok) {
+      return `verified ${payload.decisionId} (${payload.matchType}) sha256=${payload.sha256}\n`;
+    }
+    const suffix = payload.supersededBy ? ` superseded_by=${payload.supersededBy}` : '';
+    return `unverified: ${payload.reason}${suffix}\n`;
+  }
   if (command === 'query') {
     if (!payload.length) return 'no active decisions\n';
     return `${payload.map(row =>
@@ -252,6 +311,7 @@ async function cli(argv) {
     process.stdout.write(values.json
       ? `${JSON.stringify(payload, null, 2)}\n`
       : humanOutput(command, payload));
+    if (command === 'verify-quote' && payload.ok === false) return 1;
     return 0;
   } catch (error) {
     process.stderr.write(`df-decisions: ${error.message}\n`);

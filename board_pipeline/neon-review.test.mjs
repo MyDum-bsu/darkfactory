@@ -790,3 +790,24 @@ test('neonBody directs reviewer to use read_file with pagination and omits retir
   assert.ok(body.indexOf('Candidate file list:') < body.indexOf('SPEC_TEXT'));
   assert.ok(body.endsWith('</json_output_contract>'));
 });
+
+test('Neon accepts brief pre-tool-call narration before a single terminal fenced JSON verdict and rejects trailing prose', async t => {
+  const { journal, binding, profile } = await fixture(t);
+  const raw = JSON.stringify(verdict, null, 2);
+  const narrated = "I will inspect diff.patch first.\n```json\n" + raw + "\n```\n";
+  const trailing = narrated + "\nExtra trailing commentary.";
+  const multi = "```json\n" + raw + "\n```\n```json\n" + raw + "\n```\n";
+  const runWith = payload => isolatedNeonReviewRunner({
+    journal,
+    sandbox: snapshot,
+    transport: async ({ snapshot: cwd, publishSnapshot }) => {
+      await publishSnapshot();
+      return wire(cwd, payload);
+    },
+  });
+  const ok = await runWith(narrated)(binding, profile);
+  assert.equal(ok.verdict, 'REVIEW_OK');
+  for (const bad of [trailing, multi]) {
+    await assert.rejects(runWith(bad)(binding, profile), { reason: 'review_verdict_invalid' });
+  }
+});

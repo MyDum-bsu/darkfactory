@@ -578,10 +578,19 @@ for (const role of ['laptop', 'brain', 'hub', 'worker']) {
     assert.equal(report.status, 'dry_run');
     assert.equal(report.ok, true);
     const byName = Object.fromEntries(report.components.map(component => [component.name, component]));
-    for (const name of ['agy', 'devin', 'bb', 'pi', 'darkfactory', 'gitmark']) {
+    for (const name of ['agy', 'devin', 'pi', 'darkfactory', 'gitmark']) {
       assert.equal(byName[name].status, 'dry_run', `${role}/${name}`);
     }
-    assert.equal(byName['bb-app'].status, ['laptop', 'hub'].includes(role) ? 'dry_run' : 'skipped_role');
+    const bbEnabled = ['laptop', 'hub'].includes(role);
+    assert.equal(byName.bb.status, bbEnabled ? 'dry_run' : 'skipped_role');
+    assert.equal(byName['bb-app'].status, bbEnabled ? 'dry_run' : 'skipped_role');
+    if (bbEnabled) {
+      assert.deepEqual(byName.bb.planned, ['bb plugin update --all --yes']);
+    } else {
+      assert.equal(byName.bb.before, null);
+      assert.equal(byName.bb.after, null);
+      assert.ok(!harness.calls.some(([command]) => command === 'bb'));
+    }
     if (role === 'laptop') assert.ok(!byName['bb-app'].planned.some(line => line.startsWith('systemctl ')));
     if (role === 'hub') assert.ok(byName['bb-app'].planned.some(line => line.startsWith('systemctl ')));
     assert.ok(byName.pi.planned.includes(`npm install -g @mariozechner/pi-coding-agent@2.1.0 --prefix ${join(env.home, '.npm-global')}`));
@@ -704,23 +713,139 @@ test('devin dry-run plans devin update and invokes neither update form', async t
   assert.equal(harness.calls.filter(([command, args]) => command === 'script' && args[1] === 'devin update').length, 0);
 });
 
-test('bb uses only the plugin update command in dry-run and real runs', async t => {
-  const env = await fixture(t);
-  const dryHarness = fakeHarness(env);
-  const dry = await runAutoUpdate(options(env, 'worker', { dryRun: true }), dryHarness);
-  assert.deepEqual(componentsByName(dry).bb.planned, ['bb plugin update --all --yes']);
-  assert.ok(!commandLines(dryHarness.calls).includes('bb updates apply'));
+for (const role of ['laptop', 'hub']) {
+  test(`bb uses only the plugin update command on ${role} in dry-run and real runs`, async t => {
+    const env = await fixture(t);
+    const dryHarness = fakeHarness(env);
+    const dry = await runAutoUpdate(options(env, role, { dryRun: true }), dryHarness);
+    assert.equal(componentsByName(dry).bb.status, 'dry_run');
+    assert.deepEqual(componentsByName(dry).bb.planned, ['bb plugin update --all --yes']);
+    assert.ok(!commandLines(dryHarness.calls).includes('bb updates apply'));
+    assert.equal(dryHarness.calls.filter(([command, args]) => command === 'bb' &&
+      args.join(' ') === 'plugin update --all --yes').length, 0);
 
-  const realEnv = await fixture(t);
-  const harness = fakeHarness(realEnv);
-  const report = await runAutoUpdate(options(realEnv, 'worker'), harness);
-  assert.equal(componentsByName(report).bb.status, 'updated');
-  assert.equal(componentsByName(report).bb.before, 'bb 1.0.0');
-  assert.equal(componentsByName(report).bb.after, 'bb 1.1.0');
-  assert.ok(!commandLines(harness.calls).includes('bb updates apply'));
-  assert.equal(harness.calls.filter(([command, args]) => command === 'bb' &&
-    args.join(' ') === 'plugin update --all --yes').length, 1);
-});
+    const realEnv = await fixture(t);
+    const harness = fakeHarness(realEnv);
+    const report = await runAutoUpdate(options(realEnv, role), harness);
+    assert.equal(componentsByName(report).bb.status, 'updated');
+    assert.equal(componentsByName(report).bb.before, 'bb 1.0.0');
+    assert.equal(componentsByName(report).bb.after, 'bb 1.1.0');
+    assert.ok(!commandLines(harness.calls).includes('bb updates apply'));
+    assert.equal(harness.calls.filter(([command, args]) => command === 'bb' &&
+      args.join(' ') === 'plugin update --all --yes').length, 1);
+
+    const repeat = await runAutoUpdate(options(realEnv, role), harness);
+    assert.equal(componentsByName(repeat).bb.status, 'already_current');
+    assert.equal(componentsByName(repeat).bb.before, 'bb 1.1.0');
+    assert.equal(componentsByName(repeat).bb.after, 'bb 1.1.0');
+  });
+
+  test(`bb preserves missing binary, busy deferral, and error handling on ${role}`, async t => {
+    const missingEnv = await fixture(t);
+    const missingHarness = fakeHarness(missingEnv, { commands: ['agy', 'devin', 'python3'] });
+    const missingReport = await runAutoUpdate(options(missingEnv, role), missingHarness);
+    assert.equal(componentsByName(missingReport).bb.status, 'skipped_missing');
+    assert.ok(!missingHarness.calls.some(([command]) => command === 'bb'));
+
+    const busyEnv = await fixture(t);
+    const busyHarness = fakeHarness(busyEnv, { processList: () => { throw new Error('scan unavailable'); } });
+    const busyReport = await runAutoUpdate(options(busyEnv, role), busyHarness);
+    assert.equal(componentsByName(busyReport).bb.status, 'deferred_busy');
+    assert.ok(busyReport.pending.includes('bb'));
+    assert.ok(!busyHarness.calls.some(([command]) => command === 'bb'));
+
+    const failEnv = await fixture(t);
+    const failHarness = fakeHarness(failEnv);
+    const originalRunner = failHarness.runner;
+    failHarness.runner = async (command, args = [], runnerOptions = {}) => {
+      if (command === 'bb' && args.join(' ') === 'plugin update --all --yes') {
+        failHarness.calls.push([command, args, runnerOptions]);
+        return { code: 1, stdout: '', stderr: 'connection refused' };
+      }
+      return originalRunner(command, args, runnerOptions);
+    };
+    const failReport = await runAutoUpdate(options(failEnv, role), failHarness);
+    const bb = componentsByName(failReport).bb;
+    assert.equal(failReport.ok, false);
+    assert.equal(bb.status, 'failed');
+    assert.equal(bb.before, 'bb 1.0.0');
+    assert.equal(bb.after, 'bb 1.0.0');
+    assert.match(bb.error, /connection refused/);
+  });
+}
+
+for (const role of ['worker', 'brain']) {
+  test(`bb returns skipped_role without probing or invoking bb on ${role}`, async t => {
+    const env = await fixture(t);
+    const probedCommands = [];
+    const harness = fakeHarness(env);
+    const originalCommandExists = harness.commandExists;
+    harness.commandExists = async command => {
+      probedCommands.push(command);
+      return originalCommandExists(command);
+    };
+
+    for (const extra of [{ dryRun: true }, {}, { force: true }, {}]) {
+      const report = await runAutoUpdate(options(env, role, extra), harness);
+      const bb = componentsByName(report).bb;
+      assert.equal(report.ok, true);
+      assert.equal(bb.status, 'skipped_role');
+      assert.equal(bb.before, null);
+      assert.equal(bb.after, null);
+      assert.equal(bb.error, null);
+    }
+    assert.ok(!probedCommands.includes('bb'));
+    assert.ok(!harness.calls.some(([command]) => command === 'bb'));
+
+    const missingEnv = await fixture(t);
+    const missingProbed = [];
+    const missingHarness = fakeHarness(missingEnv, { commands: ['agy', 'devin', 'python3'] });
+    const origMissingExists = missingHarness.commandExists;
+    missingHarness.commandExists = async command => {
+      missingProbed.push(command);
+      return origMissingExists(command);
+    };
+    const missingReport = await runAutoUpdate(options(missingEnv, role), missingHarness);
+    assert.equal(componentsByName(missingReport).bb.status, 'skipped_role');
+    assert.ok(!missingProbed.includes('bb'));
+    assert.ok(!missingHarness.calls.some(([command]) => command === 'bb'));
+
+    const busyEnv = await fixture(t);
+    const busyProbed = [];
+    const busyHarness = fakeHarness(busyEnv, { processList: () => { throw new Error('scan unavailable'); } });
+    const origBusyExists = busyHarness.commandExists;
+    busyHarness.commandExists = async command => {
+      busyProbed.push(command);
+      return origBusyExists(command);
+    };
+    const busyReport = await runAutoUpdate(options(busyEnv, role), busyHarness);
+    assert.equal(componentsByName(busyReport).bb.status, 'skipped_role');
+    assert.ok(!busyReport.pending.includes('bb'));
+    assert.ok(!busyProbed.includes('bb'));
+    assert.ok(!busyHarness.calls.some(([command]) => command === 'bb'));
+
+    const drainEnv = await fixture(t);
+    await mkdir(dirname(drainEnv.pendingFile), { recursive: true });
+    await writeFile(drainEnv.pendingFile, JSON.stringify({
+      version: 1,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      items: { bb: { reason: 'deferred_busy', queuedAt: '2026-01-01T00:00:00.000Z' } },
+    }), { mode: 0o600 });
+    const drainProbed = [];
+    const drainHarness = fakeHarness(drainEnv);
+    const origDrainExists = drainHarness.commandExists;
+    drainHarness.commandExists = async command => {
+      drainProbed.push(command);
+      return origDrainExists(command);
+    };
+    const drainReport = await runAutoUpdate(options(drainEnv, role, { drainOnly: true }), drainHarness);
+    assert.equal(drainReport.ok, true);
+    assert.equal(componentsByName(drainReport).bb.status, 'skipped_role');
+    assert.deepEqual(drainReport.pending, []);
+    assert.ok(!drainProbed.includes('bb'));
+    assert.ok(!drainHarness.calls.some(([command]) => command === 'bb'));
+  });
+}
 
 test('dirty darkfactory repository is skipped safely and never reset', async t => {
   const env = await fixture(t);

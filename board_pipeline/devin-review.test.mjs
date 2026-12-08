@@ -972,3 +972,62 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
   await assert.rejects(failTransportArb({ task_id: '93', subject_digest, arbiter: devinAstra }),
     err => err.reason === 'provider_quota_exhausted' && err.retryAfterMs === 5000);
 });
+
+test('runDevin resets idle timer when --export file grows silently across turns', async t => {
+  const mod = await loadDevinReview();
+  const dir = await mkdtemp(join(tmpdir(), 'devin-export-idle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'fake-devin');
+  const exportPath = join(dir, 'session.json');
+  const launcher = join(dir, 'launch.py');
+  await writeFile(launcher, 'import os, json, sys\ncfg = json.loads(sys.argv[1])\nos.execv(cfg["binary"], [cfg["binary"], *sys.argv[2:]])\n');
+  await writeFile(bin, `#!/bin/sh
+OUT=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--export" ]; then OUT="$2"; shift 2; continue; fi
+  shift
+done
+for i in 1 2 3 4 5; do
+  printf "turn-%s\n" "$i" >> "$OUT"
+  sleep 0.05
+done
+exit 0
+`, { mode: 0o755 });
+  const res = await mod.runDevin({
+    binary: bin,
+    cwd: dir,
+    env: process.env,
+    argv: ['--verbosity', '0', '--export', exportPath, '-p'],
+    boundary: { launcher },
+    idleTimeoutMs: 120,
+    maxWallMs: 5000,
+  });
+  assert.equal(res.code, 0);
+});
+
+test('runDevin resets idle timer on proxy network activity even when stdout, stderr, and export remain silent', async t => {
+  const mod = await loadDevinReview();
+  const dir = await mkdtemp(join(tmpdir(), 'devin-proxy-idle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'silent-devin');
+  const launcher = join(dir, 'launch.py');
+  await writeFile(launcher, 'import os, json, sys\ncfg = json.loads(sys.argv[1])\nos.execv(cfg["binary"], [cfg["binary"], *sys.argv[2:]])\n');
+  await writeFile(bin, '#!/bin/sh\nsleep 0.25\nexit 0\n', { mode: 0o755 });
+  let pulse = null;
+  const beat = setInterval(() => pulse?.(), 40);
+  try {
+    const res = await mod.runDevin({
+      binary: bin,
+      cwd: dir,
+      env: process.env,
+      argv: ['--verbosity', '0', '-p'],
+      boundary: { launcher },
+      idleTimeoutMs: 110,
+      maxWallMs: 5000,
+      registerActivity: fn => { pulse = fn; },
+    });
+    assert.equal(res.code, 0);
+  } finally {
+    clearInterval(beat);
+  }
+});

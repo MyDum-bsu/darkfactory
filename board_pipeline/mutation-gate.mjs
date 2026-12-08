@@ -21,7 +21,7 @@ registerHooks({ load(url, context, next) {
 } });`;
 }
 
-export async function evaluateMutationGate({ files, riskLevel }, run) {
+export async function evaluateMutationGate({ files, riskLevel, concurrency = 1 }, run) {
   if (!['high', 'medium', 'low'].includes(riskLevel)) throw new Error('mutation_risk_invalid');
   const empty = { total: 0, killed: 0, killRate: null };
   if (riskLevel !== 'high') return { ok: true, ...empty, reason: 'not_high_risk' };
@@ -29,13 +29,28 @@ export async function evaluateMutationGate({ files, riskLevel }, run) {
   if (!mutants.length) return { ok: false, ...empty, reason: 'no_applicable_mutants' };
   const baseline = await run({});
   if (baseline.exit !== 0 || !(baseline.passed > 0)) throw new Error('mutation_baseline_failed');
-  const results = [];
-  for (const mutant of mutants) {
-    const outcome = await run({ mutant, preload: preloadFor(mutant) });
-    const killed = outcome.exit === 1 && outcome.assertionFailure === true;
-    if (!killed && !(outcome.exit === 0 && outcome.passed > 0)) throw new Error('mutation_run_invalid');
-    results.push({ ...mutant, killed });
-  }
+  const workers = Math.max(1, Math.min(Number.isSafeInteger(concurrency) ? concurrency : 1, mutants.length));
+  const results = new Array(mutants.length);
+  let next = 0;
+  let failed = null;
+  const worker = async () => {
+    while (failed === null) {
+      const index = next++;
+      if (index >= mutants.length) return;
+      const mutant = mutants[index];
+      try {
+        const outcome = await run({ mutant, preload: preloadFor(mutant) });
+        const killed = outcome.exit === 1 && (outcome.assertionFailure === true || outcome.killedByTimeout === true);
+        if (!killed && !(outcome.exit === 0 && outcome.passed > 0)) throw new Error('mutation_run_invalid');
+        results[index] = { ...mutant, killed };
+      } catch (error) {
+        if (failed === null) failed = error;
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workers }, worker));
+  if (failed !== null) throw failed;
   const total = results.length, killed = results.filter(m => m.killed).length;
   return { ok: killed * 5 >= total * 4, total, killed, killRate: killed / total, results };
 }

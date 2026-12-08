@@ -366,3 +366,169 @@ test('worktreeInspector does not execute repo-local fsmonitor/hooks config of th
   assert.equal(await realpath(marker).catch(() => null), null,
     'fsmonitor-хук репо-конфига исполнился при инспекции');
 });
+
+test('offline docker runner proves timedOut via AbortController deadline and passes killSignal SIGKILL', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+  let observedOpts = null;
+  const execDocker = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'rm') return { stdout: '', stderr: '' };
+    if (args[0] === 'run') {
+      observedOpts = opts;
+      return await new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR', stdout: '', stderr: '' }));
+        }, { once: true });
+      });
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+  const result = await offlineDockerRunner(journal, { execDocker })(
+    { task_id: '5030', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['node', '-e', 'while(true){}'], cwd: '.', timeoutMs: 25 } });
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+  assert.equal(observedOpts?.killSignal, 'SIGKILL');
+});
+
+test('offline docker runner P0-4: timer race with numeric non-timeout exit does not set timedOut and rejects timeoutMs > 2^31-1', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  // (a) Timer fires concurrently with a normal numeric exit (killed: false) -> NOT timedOut
+  for (const exitCode of [1, 125]) {
+    const execDocker = async (_file, args, opts) => {
+      if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+      if (args[0] === 'rm') return { stdout: '', stderr: '' };
+      if (args[0] === 'run') {
+        return await new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error(`exited ${exitCode}`), {
+              code: exitCode, killed: false, signal: null, stdout: '', stderr: 'SyntaxError',
+            }));
+          }, { once: true });
+        });
+      }
+      throw new Error(`unexpected docker call ${args.join(' ')}`);
+    };
+    const result = await offlineDockerRunner(journal, { execDocker })(
+      { task_id: '5033', worktree: repo, candidate_sha: sha },
+      { check: { image: IMAGE, argv: ['node', 'test.mjs'], cwd: '.', timeoutMs: 20 } });
+    assert.equal(result.ok, false);
+    assert.equal(result.timedOut, undefined, `exit ${exitCode} with killed=false must not set timedOut`);
+    assert.equal(result.evidence.exit, exitCode);
+  }
+
+  // (b) timeoutMs > 2_147_483_647 is rejected before docker is invoked
+  let dockerCalled = false;
+  const execDocker = async () => { dockerCalled = true; return { stdout: '["name=rootless"]', stderr: '' }; };
+  await assert.rejects(
+    offlineDockerRunner(journal, { execDocker })(
+      { task_id: '5034', worktree: repo, candidate_sha: sha },
+      { check: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 3_000_000_000 } }),
+    /operator check profile/,
+  );
+  assert.equal(dockerCalled, false);
+  assert.throws(
+    () => buildUiVisualL3Profile({ image: IMAGE, argv: ['node', 'v.mjs'], timeoutMs: 3_000_000_000 }),
+    /operator check profile/,
+  );
+});
+
+test('offline docker runner P2-9: retries container cleanup when abort races container creation', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  let rmCalls = 0;
+  const execDocker = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') {
+      return await new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORT_ERR', stdout: '', stderr: '' }));
+        }, { once: true });
+      });
+    }
+    if (args[0] === 'rm') {
+      rmCalls++;
+      if (rmCalls === 1) {
+        throw Object.assign(new Error('rm failed'), { stderr: 'Error response from daemon: No such container: board-check-x' });
+      }
+      return { stdout: args[2], stderr: '' };
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+
+  const result = await offlineDockerRunner(journal, { execDocker })(
+    { task_id: '5035', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['sleep', '10'], cwd: '.', timeoutMs: 20 } });
+  assert.equal(result.timedOut, true);
+  assert.equal(rmCalls, 2);
+});
+
+test('offline docker runner P2-10: returns stdout separate from stderr while preserving combined journal log', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+  const execDocker = async (_file, args) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'rm') return { stdout: '', stderr: '' };
+    if (args[0] === 'run') {
+      return {
+        stdout: '{"passed":2,"assertionFailure":false}\n',
+        stderr: '(node:42) ExperimentalWarning: SQLite is an experimental feature\n',
+      };
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+  const result = await offlineDockerRunner(journal, { execDocker })(
+    { task_id: '5036', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['node', '--test'], cwd: '.', timeoutMs: 1000 } });
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, '{"passed":2,"assertionFailure":false}\n');
+  assert.match(result.stderr, /ExperimentalWarning/);
+  const fullLog = await readFile(join(journal, result.evidence.file), 'utf8');
+  assert.ok(fullLog.includes('{"passed":2,"assertionFailure":false}'));
+  assert.ok(fullLog.includes('ExperimentalWarning'));
+});
+
+test('offline docker runner P2-9 follow-up: retries container cleanup when execFile internal timeout fires before setTimeout', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  let rmCalls = 0;
+  const execDocker = async (_file, args) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') {
+      throw Object.assign(new Error('Command failed: docker run'), {
+        killed: true,
+        code: null,
+        signal: 'SIGKILL',
+        stdout: '',
+        stderr: '',
+      });
+    }
+    if (args[0] === 'rm') {
+      rmCalls++;
+      if (rmCalls === 1) {
+        throw Object.assign(new Error('rm failed'), {
+          stderr: 'Error response from daemon: No such container: board-check-x',
+        });
+      }
+      return { stdout: args[2], stderr: '' };
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+
+  const result = await offlineDockerRunner(journal, { execDocker })(
+    { task_id: '5037', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['sleep', '10'], cwd: '.', timeoutMs: 5000 } });
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+  assert.equal(rmCalls, 2);
+});

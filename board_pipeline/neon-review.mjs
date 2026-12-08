@@ -21,7 +21,7 @@ import agyStream from './agy-stream.cjs';
 const exec = promisify(execFile);
 const SHA = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
-const PROMPT_LIMIT = 24 * 1024;
+const PROMPT_LIMIT = 64 * 1024;
 const INLINE_CATALOG = 8 * 1024;
 const PATCH_LIMIT = 16 * 1024 * 1024;
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -52,7 +52,12 @@ process.stdout.write(JSON.stringify(files));
 function neonVerdict(response, digest) {
   // Headless stdout is attested by the watchdog; parse the
   // model's verdict independently of the stream protocol.
-  const text = /^\s*```(?:json)?\s+([\s\S]*?)```\s*$/i.exec(response)?.[1] ?? response;
+  let text = /^\s*```(?:json)?\s+([\s\S]*?)```\s*$/i.exec(response)?.[1];
+  if (text === undefined) {
+    const fences = [...String(response).matchAll(/(?:^|\n)```(?:json)?[ \t]*\n([\s\S]*?)\n```/gi)];
+    text = fences.length === 1 && !String(response).slice(fences[0].index + fences[0][0].length).trim()
+      ? fences[0][1] : response;
+  }
   let verdict;
   try { verdict = JSON.parse(text); } catch (cause) {
     throw new ReviewDenied('review_verdict_invalid', { cause });
@@ -381,7 +386,8 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs,
     const { provider, model, reasoningLevel } = profile.review;
     const pin = { provider, model, reasoningLevel };
     const modelOptions = { provider, model, effort: reasoningLevel };
-    assertCrossFamily(binding.executor ?? profile.executor, pin);
+    const families = assertCrossFamily(binding.executor ?? profile.executor, pin,
+      { allowSameFamily: profile?.reviewPanel?.allowSameFamily === true });
     if (!SHA.test(binding.candidate_sha ?? '') || !SHA.test(binding.base_sha ?? '')) {
       throw new ReviewDenied('review_requires_full_sha');
     }
@@ -455,6 +461,7 @@ export function isolatedNeonReviewRunner({ journal, prompt = '', timeoutMs,
       }
       return { ...verdict, sidecar_findings: verdict.sidecar_findings ?? [],
         severity_gated: verdict.severity_gated === true,
+        ...(families.sameFamily ? { same_family_review: true } : {}),
         task: binding.task_id, sha: binding.candidate_sha, tree_sha: before.tree, ...terminalEvidence,
         checkpoint: transcript_sha256.slice(0, 32), transcript_sha256, transcript_file: name,
         actual: observed.actual, attestation: observed.evidence, snapshot_reads: observed.verifiedReads.length, isolation: NEON_ISOLATION,

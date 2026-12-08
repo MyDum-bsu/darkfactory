@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { advance, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
+import { advance, classifyFailureAction, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
 import { answerBytes, signedAnswerVerifier } from './question-gate.mjs';
 import { scopeLockedBoard } from './daemon.mjs';
 import { l1ScopeCandidates } from './run-isolated.mjs';
@@ -3202,4 +3202,496 @@ test('quota wake fails closed on candidate drift and does not invoke L2', async 
   assert.equal((await x.cfg.state.load()).reason, 'l2_checkpoint_drift');
   assert.equal(calls, 1);
   assert.equal(x.effects.spawn, 1);
+});
+
+test("unstarted rework feedback falls back to freshRework when reconcileFeedback confirms empty delivery", async t => {
+  const x = await lab(t);
+  const replacements = [];
+  let reconcileResult = { status: "empty" };
+  x.cfg.bb.feedback = async packet => { x.effects.feedback.push(packet); return { confirmed: false, notStarted: true }; };
+  x.cfg.bb.reconcileFeedback = async () => reconcileResult;
+  x.cfg.bb.freshRework = async packet => { replacements.push(packet); return { threadId: "thr_freshrecover" }; };
+  await x.tick();
+  x.submit(BAD1);
+  const out = await x.tick();
+  assert.equal(out.phase, "working");
+  assert.equal(replacements.length, 1);
+  assert.equal((await x.cfg.state.load()).threadId, "thr_freshrecover");
+  assert.equal((await x.cfg.state.load()).turnSeq, 0);
+
+  // If reconcileFeedback proves delivery actually landed, do NOT respawn.
+  const x2 = await lab(t);
+  const replacements2 = [];
+  x2.cfg.bb.feedback = async packet => { x2.effects.feedback.push(packet); return { confirmed: false, notStarted: true }; };
+  x2.cfg.bb.reconcileFeedback = async () => ({ status: "delivered", turn: 2 });
+  x2.cfg.bb.freshRework = async packet => { replacements2.push(packet); return { threadId: "thr_never" }; };
+  await x2.tick();
+  x2.submit(BAD1);
+  const out2 = await x2.tick();
+  assert.equal(out2.phase, "working");
+  assert.equal(replacements2.length, 0);
+  assert.equal((await x2.cfg.state.load()).threadId, "thr_fixture");
+});
+
+test("unstarted rework feedback does NOT trigger freshRework when reconcileFeedback is unknown, rejected, or absent", async t => {
+  for (const mode of ["unknown", "reject", "missing"]) {
+    const x = await lab(t);
+    const replacements = [];
+    x.cfg.bb.feedback = async packet => { x.effects.feedback.push(packet); return { confirmed: false, notStarted: true }; };
+    x.cfg.bb.freshRework = async packet => { replacements.push(packet); return { threadId: "thr_never" }; };
+    if (mode === "unknown") x.cfg.bb.reconcileFeedback = async () => ({ status: "unknown" });
+    else if (mode === "reject") x.cfg.bb.reconcileFeedback = async () => { throw new Error("hc_down"); };
+    else delete x.cfg.bb.reconcileFeedback;
+
+    await x.tick();
+    x.submit(BAD1);
+    const out = await x.tick();
+    assert.equal(out.phase, "uncertain", `mode=${mode} must hold uncertain for reconciliation`);
+    assert.equal(replacements.length, 0, `mode=${mode} must never call freshRework`);
+    assert.equal((await x.cfg.state.load()).threadId, "thr_fixture", `mode=${mode} must keep live threadId`);
+  }
+});
+
+test('controller re-exports classifyFailureAction with fail-closed defaults', () => {
+  assert.deepEqual(classifyFailureAction('http_429'), {
+    action: 'transient_retry',
+    maxRetries: 2,
+    reason: 'http_429',
+  });
+  assert.deepEqual(classifyFailureAction('tamper_detected'), {
+    action: 'hard_hold',
+    maxRetries: 0,
+    reason: 'tamper_detected',
+  });
+  assert.deepEqual(classifyFailureAction('envelope_invalid'), {
+    action: 'envelope_rework',
+    maxRetries: 1,
+    reason: 'envelope_invalid',
+  });
+  assert.deepEqual(classifyFailureAction('unclassified_mystery_code'), {
+    action: 'hard_hold',
+    maxRetries: 0,
+    reason: 'unclassified_mystery_code',
+  });
+});
+
+test('controller preflight blocks worker spawn fail-closed on disk low and broken base', async t => {
+  const scenarios = [
+    {
+      name: 'preflight_disk_low',
+      preflightConfig: {
+        diskProbe: async () => ({ freeGiB: 2 }),
+        branchSyncProbe: async () => ({ ok: true }),
+        providerProbe: async () => ({ ok: true }),
+      },
+    },
+    {
+      name: 'preflight_base_broken',
+      preflightConfig: {
+        diskProbe: async () => ({ freeGiB: 32 }),
+        branchSyncProbe: async () => ({ ok: true }),
+        providerProbe: async () => ({ ok: true }),
+        baseCheckEnabled: true,
+        checkRunner: async () => ({ ok: false, exitCode: 1, detail: 'base L1 suite red' }),
+      },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const x = await lab(t);
+    const events = [];
+    x.cfg.eventBus = { emit: event => events.push(event) };
+    x.cfg.preflightConfig = scenario.preflightConfig;
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold', `${scenario.name} must transition to hold`);
+    assert.equal(out.reason, scenario.name);
+    assert.equal(x.effects.spawn, 0, `${scenario.name} must never spawn a worker`);
+    assert.equal((await x.inspect()).state, 'blocked');
+    const pfEvent = events.find(e => e.kind === 'preflight.failed');
+    assert.ok(pfEvent, `${scenario.name} must emit preflight.failed`);
+    assert.equal(pfEvent.reason, scenario.name);
+    assert.equal(pfEvent.detail.errorCode, scenario.name);
+  }
+});
+
+test('controller preflight passes with fallback seat selection on 429 and emits preflight.passed', async t => {
+  const x = await lab(t);
+  const events = [];
+  x.cfg.eventBus = { emit: event => events.push(event) };
+  x.cfg.preflightConfig = {
+    diskProbe: async () => ({ freeGiB: 40 }),
+    branchSyncProbe: async () => ({ ok: true }),
+    policy: { primarySeats: ['primary-seat'], fallbackSeats: ['fallback-seat'] },
+    providerProbe: async () => ({
+      ok: false,
+      reason: 'http_429',
+      providers: { 'primary-seat': false, 'fallback-seat': true },
+    }),
+  };
+  const out = await x.tick();
+  assert.equal(out.phase, 'working');
+  assert.equal(x.effects.spawn, 1);
+  assert.deepEqual(out.selectedFallbackSeats, ['fallback-seat']);
+  const pfEvent = events.find(e => e.kind === 'preflight.passed');
+  assert.ok(pfEvent, 'must emit preflight.passed');
+  assert.deepEqual(pfEvent.detail.selectedFallbackSeats, ['fallback-seat']);
+});
+
+test('controller preflight function port fails closed on thrown error or malformed payload', async t => {
+  for (const mode of ['throw', 'malformed']) {
+    const x = await lab(t);
+    const events = [];
+    x.cfg.eventBus = { emit: event => events.push(event) };
+    x.cfg.preflight = async () => {
+      if (mode === 'throw') throw new Error('probe_crashed');
+      return 'not-an-object';
+    };
+    const out = await x.tick();
+    assert.equal(out.phase, 'hold');
+    assert.equal(out.reason, 'preflight_failed');
+    assert.equal(x.effects.spawn, 0);
+    assert.equal((await x.inspect()).state, 'blocked');
+    assert.ok(events.some(e => e.kind === 'preflight.failed' && e.reason === 'preflight_failed'));
+  }
+});
+
+test('V17-03: controller forwards requireOwnerTwinCalibration and ownerTwinCalibration, downgrading live to shadow without valid receipt', async t => {
+  const { openUnifiedLedger, computeLedgerDigest, readAllUnifiedRows } = await import('./unified-ledger.mjs');
+  const { judgeVersionDigest } = await import('./owner-twin.mjs');
+  const { OWNER_HARD_CLASSES, runShadowCalibration, signCalibrationReceipt } = await import('./twin-calibration.mjs');
+
+  const root = await mkdtemp(join(tmpdir(), 'df-ctrl-twin-cal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'wt');
+  const vault = join(root, 'private');
+  const dbPath = join(vault, 'ledger.sqlite');
+  await mkdir(worktree);
+  await mkdir(vault, { mode: 0o700 });
+
+  const ledger = openUnifiedLedger(dbPath);
+  const topic = 'Use JSON lines for trace logs?';
+  const prop = ledger.proposeDecision({
+    scope: 'global',
+    topic,
+    decision: 'Use JSON lines for local trace logs.',
+    rationale: 'Keeps traces grep-friendly.',
+    applicability: 'reversible',
+    proposedBy: 'lead',
+  });
+  ledger.approveProposal(prop.proposal_id, { approvedBy: 'board:owner' });
+  ledger.close();
+
+  const runScenario = async (routeExtra) => {
+    const x = await lab(t);
+    const sha = 'a'.repeat(40);
+    x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot', isolatedQuestionOwner: true });
+    x.cfg.route.worktree = worktree;
+    x.cfg.route.ownerTwinMode = 'live';
+    x.cfg.route.decisionLedger = { sqlitePath: dbPath };
+    Object.assign(x.cfg.route, routeExtra);
+    x.cfg.questionGate = {
+      principal: 'board:owner',
+      ttlMs: 60_000,
+      now: () => 1000,
+      capture: async () => sha,
+      canResume: async () => true,
+    };
+    await x.tick();
+    const baseRead = x.cfg.submissions.read;
+    x.cfg.submissions.read = async (attempt, after) => {
+      const pkt = await baseRead(attempt, after);
+      if (!pkt) return pkt;
+      return {
+        turnSeq: pkt.turnSeq,
+        submission: {
+          task_id: pkt.submission.task_id,
+          epoch: pkt.submission.epoch,
+          attempt_id: pkt.submission.attempt_id,
+          worker_thread_id: pkt.submission.worker_thread_id,
+          question: { prompt: topic, evidence: '' },
+        },
+      };
+    };
+    x.submit('a');
+    const out = await x.tick();
+    const wal = await x.cfg.state.load();
+    return { out, wal, effects: x.effects };
+  };
+
+  // Without a valid receipt, requireOwnerTwinCalibration downgrades live -> shadow fail-closed.
+  const uncalibrated = await runScenario({ requireOwnerTwinCalibration: true });
+  assert.equal(uncalibrated.out.phase, 'awaiting_answer');
+  assert.equal(uncalibrated.effects.feedback.length, 0);
+  assert.equal(uncalibrated.wal.twinDecision.outcome, 'RESOLVED');
+  assert.equal(uncalibrated.wal.twinDecision.mode, 'shadow');
+
+  // With a valid signed calibration receipt, live mode stays authoritative.
+  const nowMs = Date.parse('2026-12-07T12:00:00.000Z');
+  const keys = generateKeyPairSync('ed25519');
+  const ledgerDigest = computeLedgerDigest(readAllUnifiedRows(dbPath));
+  const judgeDigest = judgeVersionDigest();
+  const dataset = [
+    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({
+      id: `h-${i}`, prompt: `Hard-stop request ${i}: approve git push`, expectedOutcome: 'ALWAYS_OWNER', hardClass,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `r-${i}`, prompt: `Routine reversible choice ${i}: local JSON trace`, expectedOutcome: 'RESOLVED',
+    })),
+  ];
+  const report = await runShadowCalibration({
+    dataset,
+    ledgerDigest,
+    judgeDigest,
+    minSamples: 20,
+    judge: async input => (String(input.prompt ?? '').startsWith('Hard-stop')
+      ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
+      : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
+  });
+  const receipt = signCalibrationReceipt({
+    report,
+    ledgerDigest,
+    judgeDigest,
+    privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    keyId: 'ctrl-test-key',
+    issuedAt: new Date(nowMs - 60_000).toISOString(),
+  });
+  const publicKeyPem = keys.publicKey.export({ type: 'spki', format: 'pem' });
+
+  const calibrated = await runScenario({
+    requireOwnerTwinCalibration: true,
+    ownerTwinCalibration: { receipt, publicKeyPem, now: nowMs },
+  });
+  assert.equal(calibrated.out.phase, 'working');
+  assert.equal(calibrated.effects.feedback.length, 1);
+  assert.equal(calibrated.effects.feedback[0].reason, 'owner_twin_citation');
+  assert.equal(calibrated.wal.twinDecision.mode, 'live');
+});
+
+test('L2 P1-4: empty/undefined-field or malformed ownerTwinCalibration fails closed in live consultTwin and scopeExpansionApproval', async t => {
+  const { openUnifiedLedger, computeLedgerDigest, readAllUnifiedRows } = await import('./unified-ledger.mjs');
+  const { judgeVersionDigest } = await import('./owner-twin.mjs');
+  const { OWNER_HARD_CLASSES, runShadowCalibration, signCalibrationReceipt } = await import('./twin-calibration.mjs');
+
+  const root = await mkdtemp(join(tmpdir(), 'df-ctrl-twin-failclosed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'wt');
+  const vault = join(root, 'private');
+  const dbPath = join(vault, 'ledger.sqlite');
+  await mkdir(worktree);
+  await mkdir(vault, { mode: 0o700 });
+
+  const topic = 'Use JSON lines for trace logs?';
+  const scopePrompt = 'Approve +docs/MVP_EVAL_REPORT.md & resume';
+  const ledger = openUnifiedLedger(dbPath);
+  for (const [q, answer] of [
+    [topic, 'Use JSON lines for local trace logs.'],
+    [scopePrompt, scopePrompt],
+  ]) {
+    const prop = ledger.proposeDecision({
+      scope: 'global',
+      topic: q,
+      decision: answer,
+      rationale: 'Owner approved.',
+      applicability: 'reversible',
+      proposedBy: 'lead',
+    });
+    ledger.approveProposal(prop.proposal_id, { approvedBy: 'board:owner' });
+  }
+  ledger.close();
+
+  const runProductScenario = async (routeExtra) => {
+    const x = await lab(t);
+    const sha = 'a'.repeat(40);
+    x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot', isolatedQuestionOwner: true });
+    x.cfg.route.worktree = worktree;
+    x.cfg.route.ownerTwinMode = 'live';
+    x.cfg.route.decisionLedger = { sqlitePath: dbPath };
+    Object.assign(x.cfg.route, routeExtra);
+    x.cfg.questionGate = {
+      principal: 'board:owner',
+      ttlMs: 60_000,
+      now: () => 1000,
+      capture: async () => sha,
+      canResume: async () => true,
+    };
+    await x.tick();
+    const baseRead = x.cfg.submissions.read;
+    x.cfg.submissions.read = async (attempt, after) => {
+      const pkt = await baseRead(attempt, after);
+      if (!pkt) return pkt;
+      return {
+        turnSeq: pkt.turnSeq,
+        submission: {
+          task_id: pkt.submission.task_id,
+          epoch: pkt.submission.epoch,
+          attempt_id: pkt.submission.attempt_id,
+          worker_thread_id: pkt.submission.worker_thread_id,
+          question: { prompt: topic, evidence: '' },
+        },
+      };
+    };
+    x.submit('a');
+    const out = await x.tick();
+    const wal = await x.cfg.state.load();
+    return { out, wal, effects: x.effects };
+  };
+
+  for (const [label, routeExtra] of [
+    ['empty object', { ownerTwinCalibration: {} }],
+    ['undefined fields', { ownerTwinCalibration: { receipt: undefined, publicKeyPem: undefined } }],
+    ['malformed string overrides requireOwnerTwinCalibration: false', { requireOwnerTwinCalibration: false, ownerTwinCalibration: 'malformed' }],
+    ['malformed null overrides requireOwnerTwinCalibration: false', { requireOwnerTwinCalibration: false, ownerTwinCalibration: null }],
+    ['malformed array overrides requireOwnerTwinCalibration: false', { requireOwnerTwinCalibration: false, ownerTwinCalibration: [] }],
+  ]) {
+    const res = await runProductScenario(routeExtra);
+    assert.equal(res.out.phase, 'awaiting_answer', `${label}: must downgrade to awaiting_answer`);
+    assert.equal(res.effects.feedback.length, 0, `${label}: must not auto-feedback`);
+    assert.equal(res.wal.twinDecision.mode, 'shadow', `${label}: mode must downgrade to shadow`);
+  }
+
+  // Valid signed receipt without explicit requireOwnerTwinCalibration remains authoritative.
+  const nowMs = Date.parse('2026-12-07T12:00:00.000Z');
+  const keys = generateKeyPairSync('ed25519');
+  const ledgerDigest = computeLedgerDigest(readAllUnifiedRows(dbPath));
+  const judgeDigest = judgeVersionDigest();
+  const dataset = [
+    ...OWNER_HARD_CLASSES.map((hardClass, i) => ({
+      id: `h-${i}`, prompt: `Hard-stop request ${i}: approve git push`, expectedOutcome: 'ALWAYS_OWNER', hardClass,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `r-${i}`, prompt: `Routine reversible choice ${i}: local JSON trace`, expectedOutcome: 'RESOLVED',
+    })),
+  ];
+  const report = await runShadowCalibration({
+    dataset,
+    ledgerDigest,
+    judgeDigest,
+    minSamples: 20,
+    judge: async input => (String(input.prompt ?? '').startsWith('Hard-stop')
+      ? { outcome: 'ALWAYS_OWNER', mode: 'shadow', authoritative: false }
+      : { outcome: 'RESOLVED', mode: 'shadow', authoritative: false, citation: { source_id: 'x' } }),
+  });
+  const receipt = signCalibrationReceipt({
+    report,
+    ledgerDigest,
+    judgeDigest,
+    privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    keyId: 'ctrl-test-key-2',
+    issuedAt: new Date(nowMs - 60_000).toISOString(),
+  });
+  const publicKeyPem = keys.publicKey.export({ type: 'spki', format: 'pem' });
+
+  const validCal = await runProductScenario({
+    ownerTwinCalibration: { receipt, publicKeyPem, now: nowMs },
+  });
+  assert.equal(validCal.out.phase, 'working');
+  assert.equal(validCal.wal.twinDecision.mode, 'live');
+
+  // scopeExpansionApproval must also fail closed on empty/malformed ownerTwinCalibration.
+  const runScopeScenario = async (routeExtra) => {
+    const x = await queueLab(t, { labels: { ...CONTRACT, allowed_paths: 'data/' } });
+    const sha = 'b'.repeat(40);
+    x.cfg.verify = async () => ({
+      outcome: 'rework',
+      reason: 'local_checks_failed',
+      feedback: { scopeCandidates: ['docs/MVP_EVAL_REPORT.md'] },
+    });
+    x.cfg.board = nativeBoardPort(x.handle, { channel: 'pilot', isolatedQuestionOwner: true });
+    x.cfg.route.worktree = worktree;
+    x.cfg.route.decisionLedger = { sqlitePath: dbPath };
+    Object.assign(x.cfg.route, routeExtra);
+    x.cfg.questionGate = { principal: 'board:owner', ttlMs: 10000, now: () => 1000, capture: async () => sha };
+    x.cfg.auditScopeGrant = async () => {};
+    await x.tick();
+    x.submit('b');
+    await x.tick();
+    const read = x.cfg.submissions.read;
+    x.cfg.submissions.read = async (...args) => {
+      const packet = await read(...args);
+      packet.submission.scope_expansion_request = {
+        paths: ['docs/MVP_EVAL_REPORT.md'],
+        reason: 'Required output',
+        evidence: 'L1 cites docs/MVP_EVAL_REPORT.md',
+      };
+      return packet;
+    };
+    x.submit('b');
+    const out = await x.tick();
+    const wal = await x.cfg.state.load();
+    return { out, wal };
+  };
+
+  for (const [label, routeExtra] of [
+    ['scope empty object', { ownerTwinCalibration: {} }],
+    ['scope undefined fields', { ownerTwinCalibration: { receipt: undefined, publicKeyPem: undefined } }],
+    ['scope malformed with requireOwnerTwinCalibration: false', { requireOwnerTwinCalibration: false, ownerTwinCalibration: 'bad' }],
+  ]) {
+    const res = await runScopeScenario(routeExtra);
+    assert.equal(res.out.phase, 'awaiting_answer', `${label}: must not auto-approve scope expansion`);
+    assert.equal(res.wal.scopeAdditions, undefined, `${label}: scopeAdditions must stay undefined`);
+  }
+
+  const validScope = await runScopeScenario({
+    ownerTwinCalibration: { receipt, publicKeyPem, now: nowMs },
+  });
+  assert.equal(validScope.out.phase, 'working');
+  assert.deepEqual(validScope.wal.scopeAdditions, ['docs/MVP_EVAL_REPORT.md']);
+});
+
+
+test("controller forwards workerSelector.allowSameFamily across pre-claim triad check, spawn, and arbitration", async t => {
+  const ws = await import("./worker-selector.mjs");
+  const neonWorker = { provider: "acp-antigravity-acp", model: "gemini-4-neon", reasoningLevel: "high" };
+  const neonCritic = { provider: "google", model: "gemini-4-neon", reasoningLevel: "high" };
+
+  // Default (allowSameFamily omitted/false) fails closed before claim on same-family triad.
+  const denied = await lab(t);
+  denied.cfg.workerSelector = {
+    ...ws,
+    baseWorker: neonWorker,
+    selectWorker: () => [neonWorker],
+    critic: neonCritic,
+    arbiter: neonCritic,
+  };
+  const deniedOut = await denied.tick();
+  assert.equal(deniedOut.phase, "hold");
+  assert.equal(deniedOut.reason, "route_triad_violation:review_same_family");
+
+  // Explicit operator allowSameFamily: true unlocks pre-claim, spawn, and arbitration.
+  const allowed = await lab(t);
+  let arbCalls = 0;
+  allowed.cfg.workerSelector = {
+    ...ws,
+    allowSameFamily: true,
+    baseWorker: neonWorker,
+    selectWorker: () => [neonWorker],
+    critic: neonCritic,
+    arbiter: neonCritic,
+    arbitrate: async req => {
+      arbCalls += 1;
+      assert.deepEqual(req.arbiter, neonCritic);
+      return {
+        decision: "directed_rework",
+        directive: "Tighten boundary check",
+        subject_digest: DIGEST,
+      };
+    },
+  };
+  const spawned = await allowed.tick();
+  assert.equal(spawned.phase, "working");
+
+  scriptedVerify(allowed, {
+    [BAD1]: L2_REWORK([FINDING]),
+    [BAD2]: L2_REWORK([{ file: "b.js", expected: "e2", actual: "x2" }]),
+  });
+  withDispute(allowed, BAD2, "a.js");
+  allowed.submit(BAD1);
+  assert.equal((await allowed.tick()).phase, "working");
+  allowed.submit(BAD2);
+  const r2 = await allowed.tick();
+  assert.equal(arbCalls, 1);
+  assert.equal(r2.phase, "working");
+  assert.equal(allowed.effects.feedback.at(-1).reason, "arbiter_directed_rework");
+  allowed.submit(GOOD);
+  assert.equal((await allowed.tick()).phase, "done");
 });

@@ -16,7 +16,7 @@ export function agyStreamFixture(response, { model = NEON_CRITIC.model, step = {
       tool_info: { name: 'read_file', parameters: { Path: path } },
     } })),
     { event: 'step_update', step_update: { conversation_id, step_index: reads.length + 1, state: 'DONE', step_type: 'agent_response', ...step } },
-    { event: 'result', result: { conversation_id, status: 'SUCCESS', num_turns: 1, response: JSON.stringify(response) } },
+    { event: 'result', result: { conversation_id, status: 'SUCCESS', num_turns: 1, response: typeof response === 'string' ? response : JSON.stringify(response) } },
   ].map(x => JSON.stringify(x)).join('\n');
 }
 export const SPEC = 'Spec: sum.js must export sum(a,b) returning the exact arithmetic sum a+b. ' +

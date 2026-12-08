@@ -53,6 +53,7 @@ import { combinedKillSwitch, createAttemptSignals } from './signals.mjs';
 import { loadRoleRegistry } from './role-registry.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { createWorkerRuntime, deterministicRuntimeId, isQuotaReason, normalizeExecutor, recordQuotaCooldown } from './worker-runtime.mjs';
+import { resolveGitIdentity } from './cmd-guard.mjs';
 import { assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
@@ -67,6 +68,21 @@ export { allowedPathsFromAttempt, allowedPathsFromLabels, assertSubprocLiveAllow
 export { adaptiveLocalPlanCore, ancestorOrNull, baseWorkerFromPolicy, candidatePinRef, filterAdaptiveTelemetry,
   HARDENED_GIT_CONFIG, hardenedGitEnv, isApprovedWorker, planAdaptiveChecks, QUEUE_CHECKOUT_QUARANTINE,
   recordPostReviewMemory, resetQueueWorktree, shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
+export { resolveGitIdentity } from './cmd-guard.mjs';
+
+export function resolvePolicyGitAuthor(policy, env = process.env) {
+  return resolveGitIdentity({ gitAuthor: policy?.gitAuthor, env }) ?? undefined;
+}
+
+// Strip ambient Git author/committer overrides from the controller Git env so
+// explicit rebase -c identity config always wins over inherited daemon vars.
+export function controllerGitEnv(base = process.env) {
+  const env = hardenedGitEnv(base);
+  for (const key of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) {
+    delete env[key];
+  }
+  return env;
+}
 
 const exec = promisify(execFile);
 
@@ -507,6 +523,7 @@ export async function advanceQuotaAware(options, quotaStatePath) {
         triads = pinned.triads;
         return pinned;
       }, attemptSpawnWithFallback: input => selector.attemptSpawnWithFallback({ ...input, triads, onQuotaRefusal,
+        ...(input.allowSameFamily === undefined && selector.allowSameFamily === true ? { allowSameFamily: true } : {}),
         onSwitch: note => emit(input.attempt, note) }) },
       submissions: { async read(attempt, after) {
         const turn = await submissions.read(attempt, after);
@@ -534,6 +551,7 @@ export async function advanceQuotaAware(options, quotaStatePath) {
         if (index < 0 || wal?.phase !== 'launching' || wal.intent?.kind !== 'spawn' || wal.attemptId !== attempt.attempt_id ||
             attempt.task_id !== previous.taskId || attempt.epoch !== pending.epoch + 1) throw unknown;
         const result = await selector.attemptSpawnWithFallback({ attempt, plan: triads.slice(index + 1).map(t => t.worker), triads, onQuotaRefusal,
+          ...(selector.allowSameFamily === true ? { allowSameFamily: true } : {}),
           inspectWorktree: bb.inspectWorktree, probe: bb.probeAvailability, spawn: bb.spawn,
           onBeforeSpawn: async worker => {
             replacement = { attemptId: attempt.attempt_id, executor: worker, triad: triads[indexOf(worker)] };
@@ -572,6 +590,7 @@ async function execute() {
   if (p.route?.taskId !== undefined && (typeof p.route.repoId !== 'string' || !p.route.repoId.trim())) {
     throw Object.assign(new Error('pinned_repo_required'), { code: 'pinned_repo_required' });
   }
+  const gitAuthor = resolvePolicyGitAuthor(p, process.env);
   const workerRuntimeKind = resolveWorkerRuntimeKind({
     cliRuntime: values.runtime, policy: p, env: process.env });
   // P0-1: живая Board-очередь на голом subproc отклоняется до любого
@@ -605,7 +624,7 @@ async function execute() {
   }
   const quotaStatePath = p.workerFallbacks !== undefined && process.env.DF_QUOTA_STATE_PATH !== undefined
     ? await operatorDatabasePath(process.env.DF_QUOTA_STATE_PATH, { worktree: tree, inbox, allowCreate: true }) : null;
-  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions });
+  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions, gitAuthor });
   const st = await lstat(root);
   if (!st.isDirectory() || st.uid !== process.getuid() || st.mode & 0o077) throw new Error('State must be private');
   // Fail-open Pub/Sub событий попытки (V2-3): события фаз/стадий/демона
@@ -893,7 +912,7 @@ async function execute() {
   // ужесточён: явный maxBuffer на большие diff scope-fence/адаптивных гейтов,
   // отключённые hooks/fsmonitor/external diff и изолированная конфигурация.
   const rawGit = async (...args) => (await exec('git', ['-C', tree, ...HARDENED_GIT_CONFIG, ...args],
-    { timeout: 10000, maxBuffer: 16 * 1024 * 1024, env: hardenedGitEnv() })).stdout;
+    { timeout: 10000, maxBuffer: 16 * 1024 * 1024, env: controllerGitEnv() })).stdout;
   const git = async (...args) => (await rawGit(...args)).trim();
   // A per-project daemon queue rolls its local integration branch from
   // the enrolled seed; pinned tasks and explicitly fixed-base pilots do not.
@@ -903,7 +922,7 @@ async function execute() {
     (integrationBranch !== undefined || route.base === 'HEAD' || p.dynamicBase === true ||
       (values.daemon && route.repoId && p.dynamicBase !== false))
     ? localIntegrationQueue({ git, branch: integrationBranch ?? 'darkfactory/integration',
-      slotBranch: p.profiles[route.checkProfile].branch }) : null;
+      slotBranch: p.profiles[route.checkProfile].branch, gitAuthor }) : null;
   const authorize = async (state, taskId) => {
     await assertPinned();
     // В queue-режиме на фазе 'ready' карточки ещё нет — allowlist-допуск делает claimReady
@@ -1626,12 +1645,18 @@ async function execute() {
       }
       checkRecoveredScope = false;
     }
+    const allowSameFamily = p.profiles?.[route.checkProfile]?.reviewPanel?.allowSameFamily === true;
     return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
     release: releasePort, pilotPorts: installedPilotPorts(route), recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
     workerIdleTimeoutMs: p.workerIdleTimeoutMs, workerMaxRoundWallMs: p.workerMaxRoundWallMs,
     readWorktreeProgress: () => workerWorktreeProgress(tree, rawGit),
     workerSelector: { ...workerSelector, critic: reviewSetup.critic, arbiter: reviewSetup.arbiter,
+      allowSameFamily,
+      attemptSpawnWithFallback: input => workerSelector.attemptSpawnWithFallback({
+        ...input,
+        allowSameFamily: input.allowSameFamily ?? allowSameFamily,
+      }),
       baseWorker: baseWorkerFromPolicy(p),
       ...(ab ? { selectWorker: () => [{ provider: p.bb.provider, model: p.bb.model }] } : {}), arbitrate,
       pinTriad: createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route }) },

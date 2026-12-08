@@ -14,6 +14,10 @@ import { isTransientBoardError } from './native-board.mjs';
 import { checkScopeFence, safeScopeExpansion, scopeExpansionAction, validateScopeExpansionRequest, validateSubmissionNotes } from './scope-fence.mjs';
 import { readWorkerCheckpoint } from './checkpoint.mjs';
 import { classifyTransientFailure, MAX_COOLDOWN_MS, MAX_TRANSIENT_RECOVERIES } from './transient-recovery.mjs';
+import { runPreflight } from './preflight.mjs';
+import { classifyFailureAction } from './failure-taxonomy.mjs';
+
+export { classifyFailureAction };
 
 const TERMINAL = new Set(['done', 'hold', 'uncertain', 'lease_lost']);
 const IN_FLIGHT = new Set(['claiming', 'launching', 'checking', 'returning', 'blocking', 'resuming', 'reclaiming']);
@@ -281,9 +285,133 @@ async function advanceSplit({ route, record, handle, leaseAlive, save, visible }
 // Unconfirmed external effects never become another spawn, tell or settle on restart.
 // workerSelector (опционально, обратная совместимость) реализует политику выбора
 // исполнителя, кросс-семейственную триаду и содержательный арбитраж (спека §4).
+async function deliverReworkFeedback({
+  fresh, packet, workerRuntime, record, attempt, submission, feedbackId, turnSeq,
+  save, leaseAlive, lostLease, reconcileInFlight, confirmedThreadId,
+}) {
+  const launchFresh = async () => {
+    const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
+    if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
+    await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
+    return null;
+  };
+  if (fresh) return launchFresh();
+  const sent = await workerRuntime.feedback(packet).catch(() => null);
+  if (sent?.confirmed) {
+    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
+    return null;
+  }
+  if (sent?.notStarted !== true || typeof workerRuntime.freshRework !== 'function' ||
+      typeof workerRuntime.reconcileFeedback !== 'function') return reconcileInFlight();
+  const reconciled = await workerRuntime.reconcileFeedback({
+    attempt, feedbackId, threadId: record.threadId, afterSeq: turnSeq,
+  }).catch(() => null);
+  if (!await leaseAlive()) return lostLease();
+  if (reconciled?.status === 'delivered') {
+    await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId, confirmed: 'reconciled' } });
+    return null;
+  }
+  if (reconciled?.status !== 'empty') return reconcileInFlight();
+  await save({ phase: 'returning', feedbackId,
+    intent: { kind: 'fresh_rework', attemptId: record.attemptId, epoch: attempt.epoch,
+      feedbackId, sha: submission.candidate_sha, turnSeq } });
+  return launchFresh();
+}
+
+function isPlainPreflightObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizePreflightResult(raw) {
+  if (!isPlainPreflightObject(raw) || typeof raw.ok !== 'boolean') {
+    return {
+      ok: false,
+      errorCode: 'preflight_failed',
+      detail: 'malformed preflight result',
+      checks: [],
+      selectedFallbackSeats: [],
+      durationMs: 0,
+    };
+  }
+  const errorCode = raw.ok
+    ? null
+    : (typeof raw.errorCode === 'string' && raw.errorCode.trim() ? raw.errorCode.trim() : 'preflight_failed');
+  return {
+    ok: raw.ok,
+    errorCode,
+    detail: typeof raw.detail === 'string' ? raw.detail : null,
+    checks: Array.isArray(raw.checks) ? raw.checks : [],
+    selectedFallbackSeats: Array.isArray(raw.selectedFallbackSeats) ? raw.selectedFallbackSeats : [],
+    durationMs: typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? raw.durationMs : 0,
+  };
+}
+
+async function executePreflightPort({ preflight, preflightConfig, route, attempt }) {
+  const hasPort = preflight !== undefined && preflight !== null && preflight !== false;
+  const hasConfig = preflightConfig !== undefined && preflightConfig !== null && preflightConfig !== false;
+  if (!hasPort && !hasConfig) return null;
+
+  const baseInput = {
+    worktree: route.worktree,
+    baseSha: route.base,
+    ...(isPlainPreflightObject(preflightConfig) ? preflightConfig : {}),
+  };
+
+  try {
+    if (typeof preflight === 'function') {
+      return normalizePreflightResult(await preflight({ ...baseInput, route, attempt }));
+    }
+    if (isPlainPreflightObject(preflight)) {
+      return normalizePreflightResult(await runPreflight({ ...baseInput, ...preflight }));
+    }
+    if (isPlainPreflightObject(preflightConfig)) {
+      return normalizePreflightResult(await runPreflight(baseInput));
+    }
+    return {
+      ok: false,
+      errorCode: 'preflight_invalid_input',
+      detail: 'preflight port must be a function or plain config object',
+      checks: [],
+      selectedFallbackSeats: [],
+      durationMs: 0,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'preflight_failed',
+      detail: err instanceof Error && err.message ? err.message : String(err ?? 'preflight_error'),
+      checks: [],
+      selectedFallbackSeats: [],
+      durationMs: 0,
+    };
+  }
+}
+
+function emitPreflightEvent(eventBus, pf, { attempt, phase }) {
+  if (!eventBus || typeof eventBus.emit !== 'function') return;
+  eventBus.emit({
+    kind: pf.ok ? 'preflight.passed' : 'preflight.failed',
+    phase,
+    task_id: attempt.task_id,
+    attempt_id: attempt.attempt_id,
+    epoch: attempt.epoch,
+    role: 'preflight',
+    reason: pf.ok ? null : pf.errorCode,
+    detail: {
+      ok: pf.ok,
+      errorCode: pf.errorCode,
+      detail: pf.detail,
+      durationMs: pf.durationMs,
+      selectedFallbackSeats: pf.selectedFallbackSeats,
+      checksCount: pf.checks.length,
+    },
+  });
+}
+
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, pilotPorts, decisionLedger, eventBus, splitBoard,
   scopeJudge, auditScopeGrant,
+  preflight, preflightConfig,
   checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs, workerIdleTimeoutMs = 20 * 60_000,
   workerMaxRoundWallMs = workingTimeoutMs === undefined ? 180 * 60_000 : workingTimeoutMs,
   readWorktreeProgress, now = Date.now }) {
@@ -397,7 +525,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   };
   const visible = () => ({ phase: record.phase, attemptId: record.attemptId,
     epoch: record.epoch, threadId: record.threadId, reason: record.reason, sha: record.sha,
-    ...(record.question ? { question_id: record.question.question_id } : {}) });
+    ...(record.question ? { question_id: record.question.question_id } : {}),
+    ...(record.preflightFallbackSeats?.length ? { selectedFallbackSeats: record.preflightFallbackSeats } : {}) });
 
   // Долговечный WAL: перед spawn/feedback/block пишется intent, после
   // подтверждения — receipt. Рестарт с IN_FLIGHT записью никогда не повторяет
@@ -533,7 +662,10 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       }
       try {
         const primary = workerSelector.baseWorker ?? workerSelector.selectWorker({ route })[0];
-        workerSelector.assertTriadIndependent({ executor: primary, critic: selCritic, arbiter: selArbiter });
+        workerSelector.assertTriadIndependent(
+          { executor: primary, critic: selCritic, arbiter: selArbiter },
+          ...(workerSelector.allowSameFamily === true ? [{ allowSameFamily: true }] : []),
+        );
       } catch (e) {
         await save({ binding, phase: 'hold',
           reason: `route_triad_violation:${e.reason ?? e.message}`, seenShas: [] });
@@ -599,6 +731,26 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         return visible();
       }
       await board.project?.(record.taskId, claim.epoch, 'claimed');
+      const preflightResult = await executePreflightPort({
+        preflight,
+        preflightConfig,
+        route,
+        attempt: attemptOf(record, route),
+      });
+      if (preflightResult !== null) {
+        emitPreflightEvent(eventBus, preflightResult, {
+          attempt: attemptOf(record, route),
+          phase: record.phase,
+        });
+        if (!preflightResult.ok) {
+          return blockBeforeSpawn(preflightResult.errorCode, {
+            preflightError: preflightResult.detail,
+          });
+        }
+        if (preflightResult.selectedFallbackSeats.length > 0) {
+          await save({ preflightFallbackSeats: preflightResult.selectedFallbackSeats });
+        }
+      }
       let launched;
       let workerTrail = null;
       if (workerSelector) {
@@ -647,6 +799,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           route, attempt: attemptOf(record, route),
           critic: attemptCritic,
           arbiter: attemptArbiter,
+          ...(workerSelector.allowSameFamily === true ? { allowSameFamily: true } : {}),
           plan: attemptPlan,
           probe: typeof workerRuntime.probeAvailability === 'function' ? w => workerRuntime.probeAvailability(w) : undefined,
           // Перед КАЖДЫМ spawn (включая резерв) запись несёт фактического
@@ -1373,11 +1526,36 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       }
     }
   }
+  const ownerTwinCal = route.ownerTwinCalibration && typeof route.ownerTwinCalibration === 'object' &&
+    !Array.isArray(route.ownerTwinCalibration)
+    ? route.ownerTwinCalibration
+    : null;
+  const malformedOwnerTwinCal = route.ownerTwinCalibration !== undefined && ownerTwinCal === null;
+  const requireOwnerTwinCal = malformedOwnerTwinCal
+    ? true
+    : (route.requireOwnerTwinCalibration !== undefined
+      ? route.requireOwnerTwinCalibration !== false
+      : (ownerTwinCal !== null
+        ? (ownerTwinCal.requireCalibration !== undefined ? ownerTwinCal.requireCalibration !== false : true)
+        : undefined));
+  const ownerTwinReceipt = ownerTwinCal?.receipt !== undefined
+    ? ownerTwinCal.receipt
+    : ownerTwinCal?.calibrationReceipt;
+  const ownerTwinPubKey = ownerTwinCal?.publicKeyPem !== undefined
+    ? ownerTwinCal.publicKeyPem
+    : ownerTwinCal?.calibrationPublicKeyPem;
+  const ownerTwinCalibrationArgs = {
+    ...(requireOwnerTwinCal !== undefined ? { requireCalibration: requireOwnerTwinCal } : {}),
+    ...(ownerTwinReceipt !== undefined ? { calibrationReceipt: ownerTwinReceipt } : {}),
+    ...(ownerTwinPubKey !== undefined ? { calibrationPublicKeyPem: ownerTwinPubKey } : {}),
+    ...(ownerTwinCal?.now !== undefined ? { now: ownerTwinCal.now } : {}),
+  };
   const consultTwin = (kind, prompt, evidence) => judgeOwnerQuestion({ kind, prompt, evidence,
     mode: route.ownerTwinMode === 'live' ? 'live' : 'shadow',
     principal: questionGate?.principal ?? route.allowlist?.owner,
     dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
-    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree });
+    projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
+    ...ownerTwinCalibrationArgs });
   const askOwner = async ({ kind, prompt, evidence, result, extraState, releasePlan }) => {
     const sha = await questionGate.capture({ attempt, turnSeq });
     const candidateSha = result?.receipt?.evidence?.sha;
@@ -1464,7 +1642,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       const citation = await scopeExpansionApproval({ prompt, principal: questionGate?.principal ?? route.allowlist?.owner,
         projectId: record.contract?.repo_id ?? route.repoId, worktree: route.worktree,
         dbPath: route.decisionLedger?.sqlitePath ?? process.env.DF_UNIFIED_LEDGER_DB,
-        evidence: `${request.reason} ${request.evidence}`, context: attempt.specText ?? '' }, scopeJudge);
+        evidence: `${request.reason} ${request.evidence}`, context: attempt.specText ?? '',
+        ...ownerTwinCalibrationArgs }, scopeJudge);
       if (citation) {
         await save({ phase: 'expanding_scope', turnSeq, scopeGrant: { sha, request, approval: { citation } } });
         return applyScopeGrant();
@@ -1661,6 +1840,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           attempt, trigger: progress, arbitrationUsed,
           arbiter: selArbiter,
           critic: selCritic,
+          ...(workerSelector.allowSameFamily === true ? { allowSameFamily: true } : {}),
           maxHarm: workerSelector.maxHarmOf(allFindings),
           subjectDigest,
           dodViolation: workerSelector.hasDodViolation?.(allFindings) === true,
@@ -1789,15 +1969,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         feedbackId, sha: submission.candidate_sha, turnSeq },
       ...(roundsHistory ? { roundsHistory } : {}), arbitrationUsed });
     const packet = { attempt, feedbackId, sha: submission.candidate_sha, reason: feedbackReason, evidence: feedbackEvidence };
-    if (fresh) {
-      const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
-      if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
-      await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
-    } else {
-      const sent = await workerRuntime.feedback(packet).catch(() => null);
-      if (!sent?.confirmed) return reconcileInFlight();
-      await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
-    }
+    const stopped = await deliverReworkFeedback({
+      fresh, packet, workerRuntime, record, attempt, submission, feedbackId, turnSeq,
+      save, leaseAlive, lostLease, reconcileInFlight, confirmedThreadId,
+    });
+    if (stopped) return stopped;
     eventBus?.emit({ kind: 'rework', phase: 'working', task_id: attempt.task_id,
       attempt_id: attempt.attempt_id, epoch: attempt.epoch, reason: feedbackReason,
       round: roundsHistory?.filter(r => r.gate === 'l2').length ?? null });

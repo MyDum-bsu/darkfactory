@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import { compileDarkfactoryConfig } from './config-compiler.mjs';
 import { deduplicateFindings, isolatedReviewPanelRunner, planReviewPanel } from './review-panel.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
-import { isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER } from './review-policy.mjs';
+import { isolatedDevinReviewRunner } from './devin-review.mjs';
+import { DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { DEFAULT_ARBITER, PRIMARY_WORKER } from './worker-selector.mjs';
-import { executorFamily, isolatedPiReviewRunner, l2CriticRunners } from './review-runner.mjs';
+import { executorFamily, isolatedPiReviewRunner, l2CriticRunners, ReviewDenied } from './review-runner.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 
 const roles = { executor: 'acp-devin/swe-2-high', arbiter: SOL_ARBITER };
@@ -123,9 +124,12 @@ test('all roles must be known and independent before any reader is created', asy
     [{}, { review: { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'low' } }, /profile_not_approved/],
     [{}, { review: { provider: 'deepseek', model: 'deepseek-v4.1-flash', reasoningLevel: 'medium' } }, /profile_not_approved/],
   ]) await assert.rejects(run({ ...binding, ...change }, { ...panel, ...profile }), error);
+  // Non-Fusion Google worker + Opus primary + Sol arbiter expands via live Devin cognition family.
+  assert.deepEqual(planReviewPanel({ executor: 'acp-antigravity-acp/gemini-4-neon', primary: OPUS_ARBITER,
+    arbiter: SOL_ARBITER, policy: { mode: 'panel', size: 2 } }), [OPUS_ARBITER, DEVIN_SWE_CRITIC]);
   // The next candidate would be a duplicate; never silently shrink to two.
   assert.throws(() => planReviewPanel({ executor: 'opencode-go/deepseek-v4.1-flash',
-    policy: { mode: 'panel', size: 3 } }), /insufficient_families/);
+    policy: { mode: 'panel', size: 3 }, _extraSeats: [OPUS_ARBITER, DEVIN_OPUS_CRITIC, ZCODE_PI_CRITIC] }), /insufficient_families/);
 });
 
 test('dedup is order-independent; distinct files, bucket boundaries and unlocated defects survive', () => {
@@ -366,4 +370,232 @@ test('review panel admits Devin Pro primaries, expands with DEVIN_OPUS_CRITIC, a
       { review: devinAstra, arbiter: devinSwe, reviewPanel: { mode: 'panel', size: 2 } }),
     /review_panel_receipt_invalid|review_panel_incomplete/,
   );
+});
+
+test('panel binds attested snapshot SHAs onto valid P1 findings that omit red_sha/green_sha, and still rejects mismatched SHAs', async () => {
+  const omitted = { severity: 'P1', file: 'merge-queue.mjs', line: 352, expected: 'owner@example.com', actual: 'stale@example.com' };
+  const okRun = isolatedReviewPanelRunner({
+    makePi: () => async (_, { review }) => vote(review, 'REWORK', [omitted]),
+    makeAgy: () => async (_, { review }) => vote(review, 'REWORK', [omitted]),
+    makeDevin: () => async (_, { review }) => vote(review, 'REWORK', [omitted]),
+    makeArbiter: () => assert.fail('arbiter must not run on unanimous REWORK'),
+  });
+  const res = await okRun(binding, { ...panel, review: roles.critic });
+  assert.equal(res.status, 'REWORK');
+  assert.equal(res.findings.length, 1);
+  assert.equal(res.findings[0].red_sha, binding.candidate_sha);
+  assert.equal(res.findings[0].green_sha, binding.base_sha);
+
+  const spoofed = { ...omitted, red_sha: '9'.repeat(40), green_sha: binding.base_sha };
+  const badRun = isolatedReviewPanelRunner({
+    makePi: () => async (_, { review }) => vote(review, 'REWORK', [spoofed]),
+    makeAgy: () => async (_, { review }) => vote(review, 'PASS', []),
+    makeDevin: () => async (_, { review }) => vote(review, 'PASS', []),
+    makeArbiter: () => assert.fail(),
+  });
+  await assert.rejects(badRun(binding, { ...panel, review: roles.critic }), /review_finding_sha_evidence_missing/);
+});
+
+test('panel retries only the failed seat on provider_transient without re-running sibling seats, and fails closed after retry budget', async () => {
+  let primaryCalls = 0;
+  let secondaryCalls = 0;
+  const runRecover = isolatedReviewPanelRunner({
+    seatRetryBackoffMs: [5, 5],
+    makePi: () => async (_, { review }) => { primaryCalls++; return vote(review, 'PASS', []); },
+    makeAgy: () => async (_, { review }) => {
+      secondaryCalls++;
+      if (secondaryCalls === 1) throw new ReviewDenied('provider_transient');
+      return vote(review, 'PASS', []);
+    },
+    makeDevin: () => async (_, { review }) => {
+      secondaryCalls++;
+      if (secondaryCalls === 1) throw new ReviewDenied('provider_transient');
+      return vote(review, 'PASS', []);
+    },
+    makeArbiter: () => assert.fail(),
+  });
+  const ok = await runRecover(binding, { ...panel, review: roles.critic });
+  assert.equal(ok.status, 'PASS');
+  assert.equal(primaryCalls, 1);
+  assert.equal(secondaryCalls, 2);
+
+  let exhaustCalls = 0;
+  const runExhaust = isolatedReviewPanelRunner({
+    seatRetryBackoffMs: [5, 5],
+    makePi: () => async (_, { review }) => vote(review, 'PASS', []),
+    makeAgy: () => async () => { exhaustCalls++; throw new ReviewDenied('provider_transient'); },
+    makeDevin: () => async () => { exhaustCalls++; throw new ReviewDenied('provider_transient'); },
+    makeArbiter: () => assert.fail(),
+  });
+  await assert.rejects(runExhaust(binding, { ...panel, review: roles.critic }), /review_panel_incomplete:provider_transient/);
+  assert.equal(exhaustCalls, 3);
+});
+
+test('arbiter_unavailable on a P1-only panel conflict degrades fail-closed to REWORK instead of dead ESCALATE', async () => {
+  const run = isolatedReviewPanelRunner({
+    makePrimary: () => async (_, { review }) => vote(review),
+    makePi: () => async (_, { review }) => ({ ...vote(review, 'REWORK', [bug]), excerpt: 'concrete P1 objection' }),
+    makeArbiter: () => async () => { throw new Error('provider_429_exhausted'); },
+  });
+  const res = await run(binding, panel);
+  assert.equal(res.status, 'REWORK');
+  assert.equal(res.verdict, 'REVIEW_BLOCKED');
+  assert.equal(res.findings.length, 1);
+  assert.equal(res.panel.arbitration.reason, 'arbiter_unavailable');
+  assert.match(res.summary, /Arbiter unavailable; enforcing 1 evidenced P1/);
+});
+
+test('operator allowSameFamily and preferredSecondarySeats: strict default, preferred Neon Seat #2, and honest same_family_review stamp', async t => {
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+
+  // Default allowSameFamily=false MUST still reject google worker + NEON_CRITIC primary.
+  assert.throws(() => planReviewPanel({
+    executor: googleWorker,
+    primary: NEON_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    policy: { mode: 'panel', size: 2 },
+  }), { reason: 'review_same_family' });
+
+  // Without allowSameFamily: true, preferredSecondarySeats containing NEON_CRITIC is skipped for a google worker.
+  const strictPreferred = planReviewPanel({
+    executor: googleWorker,
+    primary: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    policy: { mode: 'panel', size: 2, preferredSecondarySeats: [NEON_CRITIC] },
+  });
+  assert.deepEqual(strictPreferred, [DEVIN_SWE_CRITIC, DEEPSEEK_PI_CRITIC]);
+
+  // With allowSameFamily: true and preferredSecondarySeats: [NEON_CRITIC], plan picks [DEVIN_SWE_CRITIC, NEON_CRITIC].
+  for (const arbiter of [DEVIN_OPUS_CRITIC, SOL_ARBITER, NEON_CRITIC]) {
+    const seats = planReviewPanel({
+      executor: googleWorker,
+      primary: DEVIN_SWE_CRITIC,
+      arbiter,
+      policy: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+    });
+    assert.deepEqual(seats, [DEVIN_SWE_CRITIC, NEON_CRITIC]);
+    assert.ok(!seats.some(s => s.model === DEEPSEEK_PI_CRITIC.model));
+  }
+
+  // Never duplicates the exact same (provider, model) seat even under allowSameFamily: true.
+  assert.throws(() => planReviewPanel({
+    executor: googleWorker,
+    primary: NEON_CRITIC,
+    arbiter: NEON_CRITIC,
+    policy: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+    _extraSeats: [],
+  }), { reason: 'review_panel_insufficient_families' });
+
+  // End-to-end panel runner forwards allowSameFamily to isolatedNeonReviewRunner and stamps same_family_review: true.
+  const { repo, journal, binding: base } = await neonFixture(t);
+  const candidate_sha = await commitFile(repo, 'export const sum = (a, b) => a + b;\n');
+  const bound = { ...base, executor: googleWorker, candidate_sha, subject_digest };
+  const passJson = { verdict: 'PASS', summary: 'looks good', findings: [], checked_invariants: ['sum'], subject_digest };
+  const sandbox = async () => ({ code: 0, stdout: '["candidate/sum.js"]' });
+  const neonTransport = async ({ snapshot, publishSnapshot }) => {
+    await publishSnapshot();
+    return {
+      code: 0,
+      cwd: snapshot,
+      stdout: agyStreamFixture(passJson, { cwd: snapshot, model: NEON_CRITIC.model, reads: ['diff.patch'] }),
+    };
+  };
+  const devinTransport = async ({ snapshot, model }) => ({
+    code: 0,
+    cwd: snapshot,
+    exportJson: JSON.stringify({
+      schema_version: 'ATIF-v1.7',
+      session_id: 'devin-seat-1',
+      agent: { name: 'devin' },
+      steps: [
+        {
+          source: 'agent',
+          model_name: model,
+          tool_calls: [{ tool_call_id: 'call-1', function_name: 'read', arguments: { path: 'diff.patch' } }],
+          observation: { results: [{ source_call_id: 'call-1', content: 'diff' }] },
+          message: 'checking diff',
+        },
+        {
+          source: 'agent',
+          model_name: model,
+          message: JSON.stringify(passJson),
+        },
+      ],
+    }),
+  });
+
+  // 1) Primary NEON_CRITIC for google worker fails without allowSameFamily, succeeds with same_family_review: true when allowed.
+  const rawNeon = isolatedNeonReviewRunner({ journal, sandbox, transport: neonTransport });
+  await assert.rejects(rawNeon(bound, { review: NEON_CRITIC }), { reason: 'review_same_family' });
+  const samePrimaryReceipt = await rawNeon(bound, { review: NEON_CRITIC, reviewPanel: { allowSameFamily: true } });
+  assert.equal(samePrimaryReceipt.status, 'PASS');
+  assert.equal(samePrimaryReceipt.same_family_review, true);
+
+  // 2) Devin runner also respects allowSameFamily and stamps same_family_review: true on same-family cognition worker.
+  const rawDevin = isolatedDevinReviewRunner({ journal, sandbox, transport: devinTransport });
+  const cogBound = { ...bound, executor: { provider: 'acp-devin', model: 'swe-2-1-high' } };
+  await assert.rejects(rawDevin(cogBound, { review: DEVIN_SWE_CRITIC }), { reason: 'review_same_family' });
+  const sameDevinReceipt = await rawDevin(cogBound, { review: DEVIN_SWE_CRITIC, reviewPanel: { allowSameFamily: true } });
+  assert.equal(sameDevinReceipt.status, 'PASS');
+  assert.equal(sameDevinReceipt.same_family_review, true);
+
+  // 3) 2-seat panel: DEVIN_SWE_CRITIC (cross-family Seat #1) + NEON_CRITIC (same-family Seat #2).
+  const runPanel = isolatedReviewPanelRunner({
+    journal,
+    sandbox,
+    transport: neonTransport,
+    makeDevin: opts => isolatedDevinReviewRunner({ ...opts, transport: devinTransport }),
+    makePi: () => assert.fail('Pi must not run when preferredSecondarySeats selects NEON_CRITIC'),
+    makeArbiter: () => assert.fail('arbiter must not run on unanimous PASS'),
+  });
+  const panelReceipt = await runPanel(bound, {
+    review: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [NEON_CRITIC] },
+  });
+  assert.equal(panelReceipt.status, 'PASS');
+  assert.equal(panelReceipt.same_family_review, true);
+  assert.equal(panelReceipt.panel.reviews.length, 2);
+  const seat1 = panelReceipt.panel.reviews.find(r => r.actual.model === DEVIN_SWE_CRITIC.model);
+  const seat2 = panelReceipt.panel.reviews.find(r => r.actual.model === NEON_CRITIC.model);
+  assert.equal(seat1.isolation, DEVIN_ISOLATION);
+  assert.equal(seat1.same_family_review, undefined);
+  assert.equal(seat2.isolation, NEON_ISOLATION);
+  assert.equal(seat2.same_family_review, true);
+});
+
+test('P2 #1: panel receipt stamps same_family_review: true when arbitration runs with overlapping family under allowSameFamily: true', async () => {
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const panelBinding = { ...binding, executor: googleWorker };
+
+  // Both review seats are cross-family (cognition + deepseek), neither stamps same_family_review,
+  // but arbiter is NEON_CRITIC (google == googleWorker) under allowSameFamily: true.
+  const runSameFamilyArb = isolatedReviewPanelRunner({
+    makePrimary: () => async (_, { review }) => ({ ...vote(review, 'PASS', []), isolation: DEVIN_ISOLATION }),
+    makePi: () => async (_, { review }) => ({ ...vote(review, 'REWORK', [bug]), excerpt: 'concrete P1 objection' }),
+    makeArbiter: () => async () => ({
+      decision: 'accept_with_notes',
+      notes: 'resolved by same-family arbiter under operator allowSameFamily',
+      acceptor_score: 4,
+      rationale: 'P1 objection addressed by invariant check.',
+      subject_digest,
+    }),
+  });
+  const sameArbReceipt = await runSameFamilyArb(panelBinding, {
+    review: DEVIN_SWE_CRITIC,
+    arbiter: NEON_CRITIC,
+    reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [DEEPSEEK_PI_CRITIC] },
+  });
+  assert.equal(sameArbReceipt.status, 'PASS');
+  assert.equal(sameArbReceipt.panel.reviews.every(r => r.same_family_review !== true), true);
+  assert.equal(sameArbReceipt.same_family_review, true);
+
+  // Control: strictly cross-family arbiter (DEVIN_OPUS_CRITIC -> anthropic) does NOT stamp same_family_review.
+  const crossArbReceipt = await runSameFamilyArb(panelBinding, {
+    review: DEVIN_SWE_CRITIC,
+    arbiter: DEVIN_OPUS_CRITIC,
+    reviewPanel: { mode: 'panel', size: 2, allowSameFamily: true, preferredSecondarySeats: [DEEPSEEK_PI_CRITIC] },
+  });
+  assert.equal(crossArbReceipt.status, 'PASS');
+  assert.equal(crossArbReceipt.same_family_review, undefined);
 });

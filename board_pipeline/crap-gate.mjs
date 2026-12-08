@@ -14,6 +14,7 @@ const sha = /^[0-9a-f]{40}$/;
 const js = /\.[cm]?js$/;
 const testPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?js$/;
 const fail = code => { throw Object.assign(new Error(code), { code }); };
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const bounded = { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 };
 
 // Runs in a parser-only child with Node 22's bundled Acorn. Candidate source
@@ -112,13 +113,37 @@ export function inspectEditedJs({ path, source, hunks }) {
   return { functions, mutants };
 }
 
+function baseLegacyComplexityByName(file) {
+  if (typeof file.baseSource !== 'string') return new Map();
+  const totalLines = file.baseSource.split(/\r\n|[\r\n\u2028\u2029]/).length;
+  const baseFns = inspectEditedJs({ path: file.path, source: file.baseSource, hunks: [[1, totalLines]] }).functions;
+  const counts = new Map();
+  for (const fn of baseFns) {
+    if (fn.name && fn.name !== '<anonymous>') counts.set(fn.name, (counts.get(fn.name) ?? 0) + 1);
+  }
+  const out = new Map();
+  for (const fn of baseFns) {
+    if (counts.get(fn.name) === 1 && fn.complexity > 30) out.set(fn.name, fn.complexity);
+  }
+  return out;
+}
+
 export async function evaluateCrapGate({ files }, run) {
-  const changed = files.flatMap(file => inspectEditedJs(file).functions.map(f => ({ path: file.path, ...f })));
+  const changed = files.flatMap(file => {
+    const legacy = baseLegacyComplexityByName(file);
+    return inspectEditedJs(file).functions.map(f => {
+      const legacyBaseComplexity = legacy.get(f.name);
+      return { path: file.path, ...f, ...(legacyBaseComplexity !== undefined ? { legacyBaseComplexity } : {}) };
+    });
+  });
   if (!changed.length) return { ok: true, functions: [] };
   const baseline = await run({ coverage: true });
-  if (baseline.exit !== 0 || !(baseline.passed > 0) || !baseline.coverage) fail('crap_baseline_invalid');
+  if (baseline.exit !== 0 || !(baseline.passed > 0) || !baseline.coverage) {
+    const failed = Array.isArray(baseline.failedTests) ? baseline.failedTests.filter(Boolean).slice(0, 5) : [];
+    fail(failed.length ? `crap_baseline_invalid: ${failed.join(', ').slice(0, 240)}` : 'crap_baseline_invalid');
+  }
   const hits = new Map(Object.entries(baseline.coverage).map(([path, lines]) => [path, new Set(lines)]));
-  const functions = changed.map(({ path, name, start, end, nested, complexity }) => {
+  const functions = changed.map(({ path, name, start, end, nested, complexity, legacyBaseComplexity }) => {
     let total = 0, covered = 0;
     for (let n = start; n <= end; n++) {
       if (nested.some(([a, b]) => a < n && n < b)) continue;
@@ -126,20 +151,42 @@ export async function evaluateCrapGate({ files }, run) {
       if (hits.get(path)?.has(n)) covered++;
     }
     const coverage = covered / total;
-    return { path, name, start, end, complexity, coverage, crap: complexity ** 2 * (1 - coverage) ** 3 + complexity };
+    const crap = complexity ** 2 * (1 - coverage) ** 3 + complexity;
+    return { path, name, start, end, complexity, coverage, crap,
+      ...(legacyBaseComplexity !== undefined ? { legacyBaseComplexity } : {}) };
   });
-  return { ok: functions.every(f => f.crap <= 30), functions };
+  const ok = functions.every(f => f.crap <= 30 ||
+    (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 && f.complexity <= f.legacyBaseComplexity + 2));
+  return { ok, functions };
 }
 
 // This reporter executes in the test-runner parent inside the disposable
 // sandbox. Ignore child stdout and the per-file (non-aggregate) summaries.
 async function* reporter(events) {
   let coverage, assertionFailure = false, otherFailure = false;
+  const failedTests = [];
+  const killFailureTypes = new Set([
+    'testCodeFailure',
+    'unhandledRejection',
+    'uncaughtException',
+    'testTimeoutFailure',
+    'hookFailed',
+  ]);
+  const cascadeFailureTypes = new Set(['subtestsFailed', 'cancelledByParent']);
   for await (const { type, data } of events) {
     if (type === 'test:fail') {
       const err = data.details?.error;
-      if (err?.cause?.code === 'ERR_ASSERTION') assertionFailure = true;
-      else if (err?.failureType !== 'subtestsFailed') otherFailure = true;
+      const cause = err?.cause;
+      const infraCause = cause?.message === 'mutation_source_mismatch' ||
+        ['SyntaxError', 'ReferenceError'].includes(cause?.name) ||
+        String(cause?.code ?? '').startsWith('ERR_MODULE_');
+      const isCascade = cascadeFailureTypes.has(err?.failureType);
+      if (!isCascade && failedTests.length < 10) {
+        failedTests.push(String(data.name || data.file || 'unknown').slice(0, 120));
+      }
+      if (!infraCause && !isCascade && (cause?.code === 'ERR_ASSERTION' || killFailureTypes.has(err?.failureType))) {
+        assertionFailure = true;
+      } else if (!isCascade) otherFailure = true;
     }
     if (type === 'test:coverage') {
       const prefix = `${data.summary.workingDirectory}/`;
@@ -147,7 +194,12 @@ async function* reporter(events) {
         .map(f => [f.path.slice(prefix.length), f.lines.filter(l => l.count > 0).map(l => l.line)]));
     }
     if (type === 'test:summary' && data.file === undefined) {
-      yield JSON.stringify({ passed: data.counts.passed, assertionFailure: assertionFailure && !otherFailure, coverage });
+      yield JSON.stringify({
+        passed: data.counts.passed,
+        assertionFailure: assertionFailure && !otherFailure,
+        ...(failedTests.length ? { failedTests } : {}),
+        coverage,
+      });
     }
   }
 }
@@ -186,7 +238,11 @@ async function diffSubject(job, root) {
       base, head, '--', path);
     const hunks = Array.from(patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm),
       m => [Number(m[1]), Number(m[2] ?? 1)]);
-    if (hunks.length) files.push({ path, source: new TextDecoder('utf-8', { fatal: true }).decode(await readFile(absolute)), hunks });
+    if (hunks.length) {
+      const baseSource = await git(worktree, 'show', `${base}:${path}`).catch(() => null);
+      files.push({ path, source: new TextDecoder('utf-8', { fatal: true }).decode(await readFile(absolute)), hunks,
+        ...(baseSource !== null ? { baseSource } : {}) });
+    }
   }
   return { files, riskLevel: risk.truncated ? 'high' : risk.riskLevel };
 }
@@ -196,7 +252,8 @@ async function diffSubject(job, root) {
 export async function runGateJob(job, evaluate, options) {
   if (!job || !sha.test(job.base_sha) || !sha.test(job.candidate_sha) ||
       !/^[1-9]\d*$/.test(job.task_id) || !isAbsolute(job.worktree ?? '') || !isAbsolute(job.journal ?? '') ||
-      !/^sha256:[a-f0-9]{64}$/.test(job.image) || !Number.isSafeInteger(job.timeoutMs) || job.timeoutMs < 1) {
+      !/^sha256:[a-f0-9]{64}$/.test(job.image) || !Number.isSafeInteger(job.timeoutMs) ||
+      job.timeoutMs < 1 || job.timeoutMs > MAX_TIMEOUT_MS) {
     fail('gate_job_invalid');
   }
   nodeTestArgv(job.tests);
@@ -210,16 +267,37 @@ export async function runGateJob(job, evaluate, options) {
     const subject = await diffSubject(job, root);
     const check = offlineDockerRunner(job.journal, options);
     const evidence = [];
+    let baselineMs = null;
     const gate = await evaluate(subject, async request => {
+      const isMutant = request?.mutant !== undefined;
+      const timeoutMs = isMutant && baselineMs !== null
+        ? Math.min(job.timeoutMs, Math.max(20_000, Math.ceil(baselineMs * 5)))
+        : job.timeoutMs;
+      const startedAt = Date.now();
       const result = await check(job, { l1Profile: job.l1Profile ?? 'node', check: {
-        cwd: '.', image: job.image, timeoutMs: job.timeoutMs, mounts: job.mounts,
+        cwd: '.', image: job.image, timeoutMs, mounts: job.mounts,
         argv: nodeTestArgv(job.tests, request),
       } });
+      const elapsedMs = Date.now() - startedAt;
       if (result.sha !== job.candidate_sha) fail('gate_subject_mismatch');
       evidence.push(result.evidence);
-      const log = await readFile(join(job.journal, result.evidence.file), 'utf8');
+      if (!isMutant && (result.timedOut === true || result.oomKilled === true)) {
+        fail('gate_sandbox_failed');
+      }
+      const mutantHungOrOom = isMutant && (
+        result.timedOut === true ||
+        result.oomKilled === true
+      );
+      if (mutantHungOrOom) return { exit: 1, assertionFailure: true, killedByTimeout: true };
       if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
-      const report = JSON.parse(log.trimEnd().split('\n').at(-1));
+      const reportSource = typeof result.stdout === 'string'
+        ? result.stdout
+        : await readFile(join(job.journal, result.evidence.file), 'utf8');
+      const lastLine = reportSource.trimEnd().split('\n').at(-1) ?? '';
+      if (!lastLine) fail('gate_report_missing');
+      let report;
+      try { report = JSON.parse(lastLine); } catch { fail('gate_report_invalid'); }
+      if (!isMutant && result.evidence.exit === 0 && baselineMs === null) baselineMs = Math.max(1000, elapsedMs);
       return { ...report, exit: result.evidence.exit };
     });
     return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };

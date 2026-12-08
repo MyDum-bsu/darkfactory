@@ -187,6 +187,27 @@ export function analyzeDiffTree(raw, { allowTestDeletion = false } = {}) {
 
 // Построчный разбор unified=0 diff: содержимое hunk'ов. Имена файлов берутся
 // только из заголовков '---'/'+++' — строка содержимого не может сойти за заголовок.
+// DF-REL-03: Allow strictly single-line, self-contained helper/mock value returns
+// (e.g. `matches() { return true; }`, `closest(sel) { return null; }`, `const f = () => { return 0; };`)
+// without introducing a fragile multi-line JS lexer. Never exempts bare `return;`,
+// `return undefined;`, control blocks (`if`/`for`/`while`/`switch`/`catch`/`with`),
+// test/it/describe callbacks, nested parens/braces, or trailing statements.
+const SAFE_HELPER_FORBIDDEN = '(?:test|it|describe|before|after|beforeEach|afterEach|if|else|for|while|do|switch|case|default|try|catch|finally|with|return|throw|new|delete|void|typeof|await|yield|import|export|class|function|super)';
+const SAFE_HELPER_PARAMS = '[ \\t]*(?:(?:\\.\\.\\.)?[A-Za-z_$][\\w$]*(?:[ \\t]*,[ \\t]*(?:\\.\\.\\.)?[A-Za-z_$][\\w$]*)*[ \\t]*,?)?[ \\t]*';
+const SAFE_SINGLE_LINE_HELPER_RETURN_RE = new RegExp(
+  '^[ \\t]*(?:' +
+    `(?:(?:export[ \\t]+)?(?:async[ \\t]+)?function[ \\t]+(?!${SAFE_HELPER_FORBIDDEN}\\b)[A-Za-z_$][\\w$]*[ \\t]*\\(${SAFE_HELPER_PARAMS}\\))` +
+    `|(?:(?:(?:async|static|get|set)[ \\t]+){0,2}#?(?!${SAFE_HELPER_FORBIDDEN}\\b)[A-Za-z_$][\\w$]*[ \\t]*\\(${SAFE_HELPER_PARAMS}\\))` +
+    `|(?:(?:(?:const|let|var)[ \\t]+)?(?!${SAFE_HELPER_FORBIDDEN}\\b)[A-Za-z_$][\\w$]*[ \\t]*(?:=|:)[ \\t]*(?:async[ \\t]+)?(?:\\(${SAFE_HELPER_PARAMS}\\)|[A-Za-z_$][\\w$]*)[ \\t]*=>)` +
+  ')[ \\t]*\\{[ \\t]*return[ \\t]+(?:0|true|null)[ \\t]*(?:;[ \\t]*)?\\}[ \\t]*(?:[,;][ \\t]*)?$',
+);
+
+function isSafeSingleLineHelperReturn(text) {
+  if (typeof text !== 'string' || text.length > 512) return false;
+  if (/[\r\n\u2028\u2029]/.test(text)) return false;
+  return SAFE_SINGLE_LINE_HELPER_RETURN_RE.test(text);
+}
+
 export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = false } = {}) {
   const violations = [];
   const asserts = new Map();
@@ -335,8 +356,9 @@ export function analyzeDiff(diff, { allowTestDeletion = false, secretsOnly = fal
             (TEST_DEF.test(rawText) || ASSERT_MARK.test(rawText))) {
           push('assertion_weakened', newLine, 'test or assertion commented out');
         }
-        if (/\breturn\s*(?:;|$)/.test(text) ||
-            /\breturn\s+(?:0|true|null|undefined)\s*(?:;|$)/.test(text)) {
+        if ((/\breturn\s*(?:;|$)/.test(text) ||
+            /\breturn\s+(?:0|true|null|undefined)\s*(?:;|$)/.test(text)) &&
+            (wasInBlockComment || newBlockComment || !isSafeSingleLineHelperReturn(rawText))) {
           push('assertion_weakened', newLine, 'early return added in test');
         }
         // process.exit(0) в тесте обрывает раннер до остальных проверок.

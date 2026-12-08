@@ -1207,3 +1207,113 @@ test('acceptHeld verifies dual acceptedDigests on seal while still failing on li
   assert.equal(driftForeign.outcome, 'hold');
   assert.equal(driftForeign.reason, 'policy_digest_drift');
 });
+
+test("mandatory_proof_failed feedback includes structured CRAP failure summary", async t => {
+  const { summarizeMandatoryProofFailure } = await import("./mandatory-proof.mjs");
+  const { verifyCandidate } = await import("./acceptance.mjs");
+  const sha = "a".repeat(40);
+  const base = "b".repeat(40);
+  const proof = {
+    sha, base_sha: base,
+    plan: { changedPaths: ["src/a.mjs"], high: false },
+    required: ["crap"],
+    crap: {
+      ok: false, sha, base_sha: base,
+      functions: [{ path: "src/a.mjs", name: "bigFn", start: 12, complexity: 9, coverage: 0, crap: 90 }],
+    },
+  };
+  const summary = summarizeMandatoryProofFailure(proof);
+  assert.equal(summary.crap.failedFunctions.length, 1);
+  assert.equal(summary.crap.failedFunctions[0].name, "bigFn");
+  assert.equal(summary.crap.failedFunctions[0].crap, 90);
+});
+
+test('P2 #1: compactEvidence and acceptHeld preserve same_family_review: true in board.complete evidence', async () => {
+  const { _internals: { compactEvidence } } = await import('./acceptance.mjs');
+  const sha = 'a'.repeat(40);
+  const digest = 'd'.repeat(64);
+  const baseEvidence = {
+    sha,
+    subject_digest: digest,
+    worker: 'th-1',
+    checks: [{ i: 0, ok: true }],
+    tamper: 'pass',
+    visual: { status: 'not_applicable' },
+    review: {
+      verdict: 'REVIEW_OK',
+      checkpoint: 'ckpt-1',
+      actual: { provider: 'google', model: 'gemini-4-neon' },
+      transcript_sha256: 'c'.repeat(64),
+      same_family_review: true,
+    },
+  };
+  const compacted = compactEvidence(baseEvidence, 'run-1');
+  assert.equal(compacted.review.same_family_review, true);
+  const compactedClean = compactEvidence({
+    ...baseEvidence,
+    review: { ...baseEvidence.review, same_family_review: undefined },
+  }, 'run-2');
+  assert.equal(Object.hasOwn(compactedClean.review, 'same_family_review'), false);
+
+  // acceptHeld normal PASS completion forwards rev.same_family_review: true to board.complete.
+  const journal1 = await tmpJournal();
+  let completedEvidence1 = null;
+  const { ports: ports1 } = neonPorts(journal1);
+  const origReview1 = ports1.review;
+  ports1.review = async (...args) => ({ ...(await origReview1(...args)), same_family_review: true });
+  const origComplete1 = ports1.board.complete;
+  ports1.board.complete = async (id, epoch, ev) => {
+    completedEvidence1 = ev;
+    return origComplete1(id, epoch, ev);
+  };
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const pol1 = neonPolicy();
+  pol1.profiles.pilot.reviewPanel = { mode: 'panel', size: 2, allowSameFamily: true };
+  const res1 = await acceptHeld({
+    attempt: neonAttempt({
+      executor: googleWorker,
+      triad: { worker: googleWorker, critic: { ...NEON_REVIEW }, arbiter: { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' } },
+    }),
+    submission: heldSubmission(),
+    policy: pol1,
+    journal: journal1,
+    ports: ports1,
+  });
+  assert.equal(res1.outcome, 'verified', res1.reason ?? '');
+  assert.equal(completedEvidence1.review.same_family_review, true);
+
+  // acceptHeld sealAndComplete arbitration path preserves rev.same_family_review: true in board.complete.
+  const journal2 = await tmpJournal();
+  let completedEvidence2 = null;
+  const { ports: ports2 } = neonPorts(journal2, { blocked: true });
+  const origReview2 = ports2.review;
+  ports2.review = async (...args) => ({ ...(await origReview2(...args)), same_family_review: true });
+  const origComplete2 = ports2.board.complete;
+  ports2.board.complete = async (id, epoch, ev) => {
+    completedEvidence2 = ev;
+    return origComplete2(id, epoch, ev);
+  };
+  const res2 = await acceptHeld({
+    attempt: neonAttempt({
+      executor: googleWorker,
+      triad: { worker: googleWorker, critic: { ...NEON_REVIEW }, arbiter: { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' } },
+    }),
+    submission: heldSubmission(),
+    policy: pol1,
+    journal: journal2,
+    ports: ports2,
+  });
+  assert.equal(res2.outcome, 'rework', res2.reason ?? '');
+  const sealed = await res2.sealAndComplete({
+    decision: 'accept_with_notes',
+    notes: 'accepted with same-family review stamp preserved',
+    acceptor_score: 4,
+    rationale: 'Non-blocking finding.',
+    max_harm: 1,
+    dod_violation: false,
+    subject_digest: res2.subject_digest,
+    arbiter: { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' },
+  });
+  assert.equal(sealed.outcome, 'verified', sealed.reason ?? '');
+  assert.equal(completedEvidence2.review.same_family_review, true);
+});

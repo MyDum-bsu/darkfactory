@@ -10,7 +10,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { appendLedgerRecord, LEDGER_SCHEMA, openSqliteLedgerJournal, resolveActiveDecisions } from '../../board_pipeline/decision-ledger.mjs';
-import { legacyRuleSummary, openUnifiedLedger, readActiveUnifiedRows } from '../../board_pipeline/unified-ledger.mjs';
+import { computeLedgerDigest, legacyRuleSummary, openUnifiedLedger, readActiveUnifiedRows } from '../../board_pipeline/unified-ledger.mjs';
+import { decisionTextSha256 } from '../../board_pipeline/decision-quote.mjs';
 
 const APPLICABILITY = new Set(['reversible', 'matching', 'always_owner']);
 const PORTFOLIO_SCOPE = /^(global|project:[a-z0-9_-]{1,64}|area:[a-z0-9_-]{1,64})$/;
@@ -233,6 +234,15 @@ export function parsePortfolio(markdown) {
     .map(({ number, ...entry }) => entry);
 }
 
+export function parsePortfolioEntries(markdown) {
+  return parsePortfolio(markdown).map(entry => ({
+    ...entry,
+    id: entry.portfolio_id,
+    text: entry.decision,
+    sha256: decisionTextSha256(entry.decision),
+  }));
+}
+
 const normalize = value => value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
 const topicKey = row => JSON.stringify([normalize(row.scope), normalize(row.topic)]);
 const exactKey = row => JSON.stringify([normalize(row.scope), normalize(row.topic), normalize(row.decision)]);
@@ -245,8 +255,13 @@ function portfolioIdOf(row) {
 }
 
 function provenance(entry) {
-  return JSON.stringify({ source: 'owner-portfolio', portfolio_id: entry.portfolio_id,
-    date: entry.date, supersedes: entry.supersedes });
+  return JSON.stringify({
+    source: 'owner-portfolio',
+    portfolio_id: entry.portfolio_id,
+    date: entry.date,
+    supersedes: entry.supersedes,
+    sha256: entry.sha256 ?? decisionTextSha256(entry.decision),
+  });
 }
 
 async function exportSnapshot(db, path) {
@@ -282,49 +297,120 @@ async function canonicalTarget(path) {
   }
 }
 
+function buildLedgerMaps(rows) {
+  const exact = new Map();
+  const portfolioLatest = new Map();
+  const portfolioActive = new Map();
+  const active = new Set();
+  for (const row of rows) {
+    if (row.status === 'active') active.add(row);
+    else {
+      exact.set(exactKey(row), row);
+      const pid = portfolioIdOf(row);
+      if (pid) portfolioLatest.set(pid, row);
+    }
+  }
+  for (const row of active) {
+    exact.set(exactKey(row), row);
+    const pid = portfolioIdOf(row);
+    if (pid) {
+      portfolioLatest.set(pid, row);
+      portfolioActive.set(pid, row);
+    }
+  }
+  return { exact, portfolioLatest, portfolioActive, active };
+}
+
+function supersededByChain(target, successor, rowsById) {
+  const successorPid = portfolioIdOf(successor);
+  let cur = target;
+  const seen = new Set();
+  while (cur?.superseded_by) {
+    if (cur.superseded_by === successor.id) return true;
+    if (seen.has(cur.superseded_by)) return false;
+    seen.add(cur.superseded_by);
+    const next = rowsById.get(cur.superseded_by);
+    if (!next || portfolioIdOf(next) !== successorPid) return false;
+    cur = next;
+  }
+  return false;
+}
+
+function resolveSupersedesTarget(entry, ref, known, ctx) {
+  if (/^D-\d+$/.test(ref)) {
+    return ctx.incoming.has(ref) ? ctx.visit(ctx.incoming.get(ref)) : ctx.portfolioLatest.get(ref);
+  }
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref)) {
+    return ctx.rows.find(r => r.id === ref.toLowerCase());
+  }
+  const matches = r => r !== entry && r.scope === entry.scope && normalize(r.topic) === normalize(ref);
+  const candidates = known && ctx.existingRows.has(known)
+    ? ctx.rows.filter(r => supersededByChain(r, known, ctx.rowsById) && matches(r))
+    : [...ctx.active].filter(matches);
+  if (candidates.length > 1) throw new Error('owner_portfolio_topic_conflict');
+  if (candidates[0]) return candidates[0];
+  const deps = ctx.entries.filter(matches);
+  if (deps.length > 1) throw new Error('owner_portfolio_topic_conflict');
+  return deps.length ? ctx.visit(deps[0]) : undefined;
+}
+
+function classifyEntry(entry, state, allowAmendments) {
+  const existingActive = state.portfolioActive.get(entry.portfolio_id) ?? null;
+  const existingAny = state.portfolioLatest.get(entry.portfolio_id) ?? null;
+  const entrySha = entry.sha256 ?? decisionTextSha256(entry.decision);
+  const amending = existingActive !== null && decisionTextSha256(existingActive.decision) !== entrySha;
+  if (amending && !allowAmendments) throw new Error('owner_portfolio_duplicate_id');
+  const known = amending ? undefined : state.exact.get(exactKey(entry));
+  if (!amending && existingAny !== null &&
+      (existingAny !== known || decisionTextSha256(existingAny.decision) !== entrySha)) {
+    throw new Error('owner_portfolio_duplicate_id');
+  }
+  return { amending, existingActive, known };
+}
+
+function recordPlannedEntry(entry, target, amended, state) {
+  if ([...state.active].some(row => topicKey(row) === topicKey(entry))) {
+    throw new Error('owner_portfolio_topic_conflict');
+  }
+  state.plan.push({ entry, target, amended });
+  state.exact.set(exactKey(entry), entry);
+  state.portfolioActive.set(entry.portfolio_id, entry);
+  state.portfolioLatest.set(entry.portfolio_id, entry);
+  state.active.add(entry);
+}
+
 // Visit dependencies before corrections regardless of dates or document order.
 // Simulate the active heads so forks, cycles and collisions fail before approval.
-function planImport(entries, rows) {
+function planImport(entries, rows, allowAmendments) {
   const incoming = new Map(entries.map(e => [e.portfolio_id, e]));
-  const exact = new Map(rows.map(r => [exactKey(r), r]));
-  const portfolio = new Map(rows.map(r => [portfolioIdOf(r), r]));
-  const active = new Set(rows.filter(r => r.status === 'active'));
+  const existingRows = new Set(rows);
+  const rowsById = new Map(rows.map(r => [r.id, r]));
+  const maps = buildLedgerMaps(rows);
   const done = new Map(), visiting = new Set(), plan = [];
+  const state = { ...maps, plan };
   function visit(entry) {
     if (done.has(entry)) return done.get(entry);
     if (visiting.has(entry)) throw new Error('owner_portfolio_supersedes_cycle');
     visiting.add(entry);
-    const known = exact.get(exactKey(entry));
-    if (portfolio.has(entry.portfolio_id) && portfolio.get(entry.portfolio_id) !== known) throw new Error('owner_portfolio_duplicate_id');
+    const { amending, existingActive, known } = classifyEntry(entry, state, allowAmendments);
     let target = null;
     const ref = entry.supersedes;
     if (ref) {
-      if (/^D-\d+$/.test(ref)) target = incoming.has(ref) ? visit(incoming.get(ref)) : portfolio.get(ref);
-      else if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref)) target = rows.find(r => r.id === ref.toLowerCase());
-      else {
-        const matches = r => r !== entry && r.scope === entry.scope && normalize(r.topic) === normalize(ref);
-        const candidates = known?.id
-          ? rows.filter(r => r.superseded_by === known.id && matches(r))
-          : [...active].filter(matches);
-        if (candidates.length > 1) throw new Error('owner_portfolio_topic_conflict');
-        target = candidates[0];
-        if (!target) {
-          const deps = entries.filter(matches);
-          if (deps.length > 1) throw new Error('owner_portfolio_topic_conflict');
-          if (deps.length) target = visit(deps[0]);
-        }
-      }
+      target = resolveSupersedesTarget(entry, ref, amending ? existingActive : known,
+        { incoming, portfolioLatest: state.portfolioLatest, rows, rowsById, existingRows, active: state.active, entries, visit });
       if (!target) throw new Error(`owner_portfolio_supersedes_unresolved:${ref}`);
       if (target.scope !== entry.scope) throw new Error('owner_portfolio_supersedes_scope_mismatch');
     }
-    if (known) {
-      if (ref && (!known.id || target.superseded_by !== known.id)) throw new Error('owner_portfolio_topic_conflict');
+    if (amending) {
+      if (existingActive.scope !== entry.scope) throw new Error('owner_portfolio_supersedes_scope_mismatch');
+      if (ref && !supersededByChain(target, existingActive, rowsById)) throw new Error('owner_portfolio_topic_conflict');
+      state.active.delete(existingActive);
+      recordPlannedEntry(entry, existingActive, true, state);
+    } else if (known) {
+      if (ref && (!existingRows.has(known) || !supersededByChain(target, known, rowsById))) throw new Error('owner_portfolio_topic_conflict');
     } else {
-      if (target && !active.delete(target)) throw new Error(`owner_portfolio_supersedes_unresolved:${ref}`);
-      if ([...active].some(row => topicKey(row) === topicKey(entry))) throw new Error('owner_portfolio_topic_conflict');
-      plan.push({ entry, target });
-      exact.set(exactKey(entry), entry);
-      active.add(entry);
+      if (target && !state.active.delete(target)) throw new Error(`owner_portfolio_supersedes_unresolved:${ref}`);
+      recordPlannedEntry(entry, target, false, state);
     }
     visiting.delete(entry);
     done.set(entry, known ?? entry);
@@ -337,13 +423,14 @@ function planImport(entries, rows) {
 // The approval API owns its transactions. Run it against a private SQLite
 // in-memory batch, then publish only its appended journal and affected projections
 // under the live BEGIN IMMEDIATE reservation taken before planning.
-function applyBatch(dbPath, entries, actor) {
+function applyBatch(dbPath, entries, actor, allowAmendments) {
   openUnifiedLedger(dbPath).close(); // Initialize or migrate via the ledger itself.
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
     const rows = openSqliteLedgerJournal(db).entries('decisions').map(r => r.row);
-    const plan = planImport(entries, rows);
+    const existingRows = new Set(rows);
+    const plan = planImport(entries, rows, allowAmendments);
     if (plan.length) {
       const staged = `file:/owner-portfolio-${randomUUID()}?vfs=memdb`;
       const ledger = openUnifiedLedger(staged);
@@ -353,7 +440,7 @@ function applyBatch(dbPath, entries, actor) {
         try {
           // Approvals consult the checksummed head, not the SQL projection.
           // Only existing supersede targets are needed for the dry-run ledger.
-          const targets = new Set(plan.map(p => p.target).filter(r => r?.id));
+          const targets = new Set(plan.map(p => p.target).filter(r => existingRows.has(r)));
           openSqliteLedgerJournal(batch).write(append => {
             for (const row of targets) append({ collection: 'decisions', entity: row.id, row });
           });
@@ -361,7 +448,8 @@ function applyBatch(dbPath, entries, actor) {
           const ids = new Map();
           for (const { entry, target } of plan) {
             const proposal = ledger.proposeDecision({ ...entry, rationale: provenance(entry), proposedBy: 'import-owner-decisions' });
-            const row = ledger.approveProposal(proposal.proposal_id, { approvedBy: actor, supersedesId: target?.id ?? ids.get(target) });
+            const supersedesId = target ? (ids.get(target) ?? target.id) : undefined;
+            const row = ledger.approveProposal(proposal.proposal_id, { approvedBy: actor, supersedesId });
             ids.set(entry, row.id);
           }
         } finally { batch.close(); }
@@ -375,33 +463,73 @@ function applyBatch(dbPath, entries, actor) {
         db.exec('COMMIT');
       } finally { ledger.close(); }
     } else db.exec('COMMIT');
-    return { imported: plan.length, skipped: entries.length - plan.length };
+    const amended = plan.filter(p => p.amended).length;
+    return { imported: plan.length - amended, amended, skipped: entries.length - plan.length };
   } finally { db.close(); } // An uncommitted transaction is rolled back on close.
 }
 
-async function run(options) {
-  const actor = options['approved-by'].trim();
-  const entries = parsePortfolio(await readFile(options.from, 'utf8'));
-  const db = await canonicalTarget(options.db);
-  const out = options['export-jsonl'] && resolve(options['export-jsonl']);
-  if (out) {
+function validateSyncOptions({ from, markdown, dbPath, approvedBy, allowAmendments }) {
+  const hasFrom = from != null;
+  const hasMarkdown = markdown != null;
+  if (hasFrom && hasMarkdown) throw new Error('owner_portfolio_source_ambiguous');
+  if (!hasFrom && !hasMarkdown) throw new Error('owner_portfolio_source_required');
+  if (hasFrom && (typeof from !== 'string' || !from.trim())) throw new Error('owner_portfolio_source_required');
+  if (hasMarkdown && typeof markdown !== 'string') throw new Error('owner_portfolio_source_required');
+  if (typeof dbPath !== 'string' || !dbPath.trim()) throw new Error('unified_ledger_path_invalid');
+  if (typeof approvedBy !== 'string' || !approvedBy.trim()) throw new Error('unified_ledger_approver_required');
+  if (approvedBy.trim().length > 128) throw new Error('--approved-by exceeds ledger actor limit');
+  if (typeof allowAmendments !== 'boolean') throw new Error('owner_portfolio_input_invalid');
+  return { hasFrom, actor: approvedBy.trim() };
+}
+
+export async function syncPortfolioLedger({
+  from, markdown, dbPath, approvedBy, allowAmendments = false, exportJsonl,
+} = {}) {
+  const { hasFrom, actor } = validateSyncOptions({ from, markdown, dbPath, approvedBy, allowAmendments });
+  const sourceText = hasFrom ? await readFile(from, 'utf8') : markdown;
+  const entries = parsePortfolioEntries(sourceText);
+  const db = await canonicalTarget(dbPath);
+  const out = exportJsonl ? resolve(exportJsonl) : null;
+  if (out !== null) {
     const target = await canonicalTarget(out);
-    if ([db, `${db}-wal`, `${db}-shm`, `${db}-journal`, await realpath(options.from)].includes(target)) {
+    const forbidden = [db, `${db}-wal`, `${db}-shm`, `${db}-journal`];
+    if (hasFrom) forbidden.push(await realpath(from));
+    if (forbidden.includes(target)) {
       throw new Error('--export-jsonl must be separate from the portfolio and database');
     }
   }
-  const result = applyBatch(db, entries, actor);
-  if (out) await exportSnapshot(db, out);
-  return result;
+  const counts = applyBatch(db, entries, actor, allowAmendments);
+  if (out !== null) await exportSnapshot(db, out);
+  return { ...counts, total: entries.length, ledgerDigest: computeLedgerDigest(db) };
+}
+
+async function run(options) {
+  const allowAmendments = Boolean(options['allow-amendments']);
+  const result = await syncPortfolioLedger({
+    from: options.from,
+    dbPath: options.db,
+    approvedBy: options['approved-by'],
+    allowAmendments,
+    exportJsonl: options['export-jsonl'],
+  });
+  return allowAmendments ? result : { imported: result.imported, skipped: result.skipped };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   let values;
   try {
-    ({ values } = parseArgs({ options: Object.fromEntries(
-      ['from', 'db', 'approved-by', 'export-jsonl'].map(name => [name, { type: 'string' }])) }));
-    for (const name of new Set(['approved-by', 'from', 'db', ...Object.keys(values)])) {
+    const stringOptions = ['from', 'db', 'approved-by', 'export-jsonl'];
+    ({ values } = parseArgs({
+      options: {
+        ...Object.fromEntries(stringOptions.map(name => [name, { type: 'string' }])),
+        'allow-amendments': { type: 'boolean' },
+      },
+    }));
+    for (const name of ['approved-by', 'from', 'db']) {
       if (!values[name]?.trim()) throw new Error(`expected non-empty --${name}`);
+    }
+    if (values['export-jsonl'] !== undefined && !values['export-jsonl'].trim()) {
+      throw new Error('expected non-empty --export-jsonl');
     }
     if (values['approved-by'].trim().length > 128) throw new Error('--approved-by exceeds ledger actor limit');
   } catch (error) {

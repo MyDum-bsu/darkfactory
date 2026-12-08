@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -673,5 +673,125 @@ test('package.json: v1.2.0 release version, test suites and operator scripts are
   ]) {
     assert.ok(pkg.scripts.test.split(/\s+/).includes(suite),
       `scripts.test must register ${suite}`);
+  }
+});
+
+test('df-decisions revoke and verify-quote verify exact quotes, reject paraphrases, and fail closed after revocation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-decisions-v17-'));
+  try {
+    const vault = join(dir, 'vault');
+    const worktree = join(dir, 'worktree');
+    await mkdir(vault, { mode: 0o700 });
+    await mkdir(worktree, { mode: 0o700 });
+    const dbPath = join(vault, 'ledger.db');
+
+    const decisionText = 'Keep diagnostic output in JSON lines.';
+    const proposal = await runJson(DECISIONS_CLI, [
+      'propose', '--db', dbPath, '--scope', 'project:demo', '--topic', 'diagnostics',
+      '--decision', decisionText,
+      '--rationale', JSON.stringify({
+        source: 'owner-portfolio',
+        portfolio_id: 'D-20',
+        date: '2026-12-01',
+        supersedes: null,
+        sha256: sha256(decisionText),
+      }),
+      '--applicability', 'reversible', '--by', 'cto', '--json',
+    ]);
+    const active = await runJson(DECISIONS_CLI, [
+      'approve', '--db', dbPath, '--id', proposal.proposal_id, '--by', 'owner', '--json',
+    ]);
+
+    const verified = await runJson(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', 'D-20', '--quote', 'JSON lines',
+      '--project', 'demo', '--by', 'owner', '--json',
+    ]);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.decisionId, active.id);
+    assert.equal(verified.portfolioId, 'D-20');
+    assert.equal(verified.matchType, 'substring');
+
+    const paraphrase = await runCli(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', active.id, '--quote', 'json lines',
+      '--project', 'demo', '--by', 'owner', '--json',
+    ]);
+    assert.equal(paraphrase.code, 1);
+    assert.deepEqual(JSON.parse(paraphrase.stdout), { ok: false, reason: 'quote_not_verbatim' });
+
+    const wrongScope = await runCli(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', active.id, '--quote', decisionText,
+      '--project', 'other', '--by', 'owner', '--json',
+    ]);
+    assert.equal(wrongScope.code, 1);
+    assert.deepEqual(JSON.parse(wrongScope.stdout), { ok: false, reason: 'scope_mismatch' });
+
+    const revoked = await runJson(DECISIONS_CLI, [
+      'revoke', '--db', dbPath, '--id', active.id, '--by', 'owner',
+      '--worktree', worktree, '--json',
+    ]);
+    assert.equal(revoked.status, 'revoked');
+    assert.equal(revoked.revoked_by, 'owner');
+
+    const afterRevoke = await runCli(DECISIONS_CLI, [
+      'verify-quote', '--db', dbPath, '--id', active.id, '--quote', decisionText,
+      '--project', 'demo', '--by', 'owner', '--json',
+    ]);
+    assert.equal(afterRevoke.code, 1);
+    assert.deepEqual(JSON.parse(afterRevoke.stdout), { ok: false, reason: 'decision_revoked' });
+
+    const repeatRevoke = await runCli(DECISIONS_CLI, [
+      'revoke', '--db', dbPath, '--id', active.id, '--by', 'owner',
+      '--worktree', worktree, '--json',
+    ]);
+    assert.equal(repeatRevoke.code, 2);
+    assert.match(repeatRevoke.stderr, /owner_twin_decision_not_active/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('L2 P2 regression: df-decisions export --out enforces 0600 permissions and rejects symlinked parent or target', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'df-decisions-atomic-'));
+  try {
+    const dbPath = join(dir, 'ledger.db');
+    const proposal = await runJson(DECISIONS_CLI, [
+      'propose', '--db', dbPath, '--scope', 'global', '--topic', 'export hardening',
+      '--decision', 'Enforce strict atomic permissions on exported markdown.', '--by', 'cto', '--json',
+    ]);
+    await runJson(DECISIONS_CLI, [
+      'approve', '--db', dbPath, '--id', proposal.proposal_id, '--by', 'owner', '--json',
+    ]);
+
+    const realOutDir = join(dir, 'out-dir');
+    await mkdir(realOutDir, { mode: 0o700 });
+    const outPath = join(realOutDir, 'decisions.md');
+    const okRes = await runJson(DECISIONS_CLI, [
+      'export', '--db', dbPath, '--out', outPath, '--json',
+    ]);
+    assert.equal(okRes.outPath, outPath);
+    const outStat = await stat(outPath);
+    assert.equal(outStat.mode & 0o777, 0o600);
+
+    // Symlinked parent directory must be rejected before creating temp files.
+    const linkedDir = join(dir, 'linked-out-dir');
+    await symlink(realOutDir, linkedDir);
+    const parentSym = await runCli(DECISIONS_CLI, [
+      'export', '--db', dbPath, '--out', join(linkedDir, 'escaped.md'), '--json',
+    ]);
+    assert.equal(parentSym.code, 2);
+    await assert.rejects(stat(join(realOutDir, 'escaped.md')), { code: 'ENOENT' });
+
+    // Existing symlink target must be rejected without modifying the linked file.
+    const victim = join(realOutDir, 'victim.md');
+    await writeFile(victim, 'untouched', { mode: 0o600 });
+    const targetLink = join(realOutDir, 'link-target.md');
+    await symlink(victim, targetLink);
+    const targetSym = await runCli(DECISIONS_CLI, [
+      'export', '--db', dbPath, '--out', targetLink, '--json',
+    ]);
+    assert.equal(targetSym.code, 2);
+    assert.equal(await readFile(victim, 'utf8'), 'untouched');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -2149,3 +2149,106 @@ test('isolatedArbiterRunner dispatches approved Devin arbiters via devinTranspor
   assert.equal(out.acceptor_score, 4);
   assert.deepEqual(out.usage, { input: 100, output: 30, cached: 10 });
 });
+
+test('assertCrossFamily, assertTriadIndependent, and isolatedPiReviewRunner honor operator allowSameFamily fail-closed', async t => {
+  const googleWorker = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high' };
+  const neonCritic = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
+
+  // Default allowSameFamily=false rejects same family; non-boolean truthy also rejects fail-closed.
+  assert.throws(() => assertCrossFamily(googleWorker, neonCritic), { reason: 'review_same_family' });
+  assert.throws(() => assertCrossFamily(googleWorker, neonCritic, { allowSameFamily: 'true' }), { reason: 'review_same_family' });
+
+  // Unknown family ALWAYS rejects fail-closed even with allowSameFamily: true.
+  assert.throws(() => assertCrossFamily('mystery/model', neonCritic, { allowSameFamily: true }), { reason: 'review_unknown_family' });
+  assert.throws(() => assertCrossFamily(googleWorker, { provider: 'x', model: 'y' }, { allowSameFamily: true }), { reason: 'review_unknown_family' });
+
+  // Explicit allowSameFamily: true permits known same-family and marks sameFamily: true only when families overlap.
+  assert.deepEqual(assertCrossFamily(googleWorker, neonCritic, { allowSameFamily: true }),
+    { executor: 'google', critic: 'google', sameFamily: true });
+  assert.deepEqual(assertCrossFamily('acp-devin/swe-2-1-high', neonCritic, { allowSameFamily: true }),
+    { executor: 'cognition', critic: 'google' });
+
+  // assertTriadIndependent rejects unknown families even under allowSameFamily: true, while allowing known degraded triads.
+  assert.throws(() => assertTriadIndependent({ executor: googleWorker, critic: neonCritic, arbiter: neonCritic }),
+    { reason: 'review_same_family' });
+  assert.deepEqual(
+    assertTriadIndependent({ executor: googleWorker, critic: neonCritic, arbiter: neonCritic }, { allowSameFamily: true }),
+    { executor: 'google', critic: 'google', arbiter: 'google' },
+  );
+  assert.throws(
+    () => assertTriadIndependent({ executor: 'unknown/model', critic: neonCritic, arbiter: neonCritic }, { allowSameFamily: true }),
+    { reason: 'review_unknown_family' },
+  );
+  assert.throws(
+    () => assertTriadIndependent({ executor: googleWorker, critic: neonCritic, arbiter: 'unknown/arb' }, { allowSameFamily: true }),
+    { reason: 'arbiter_unknown_family' },
+  );
+
+  // isolatedPiReviewRunner stamps same_family_review: true when profile.reviewPanel.allowSameFamily === true.
+  const dir = await mkdtemp(join(tmpdir(), 'pi-same-family-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  const journal = join(dir, 'journal');
+  const piRoot = join(dir, 'pi');
+  await mkdir(repo);
+  await mkdir(journal, { mode: 0o700 });
+  await mkdir(piRoot);
+  await writeFile(join(piRoot, 'auth.json'), JSON.stringify({
+    openai: { type: 'oauth', access: 'tok', expires: Date.now() + 3600_000 },
+  }));
+  const git = (...args) => exec('git', ['-C', repo, ...args]).then(r => r.stdout.trim());
+  await git('init', '-b', 'main');
+  await git('config', 'user.email', 'test@example.com');
+  await git('config', 'user.name', 'Test');
+  await writeFile(join(repo, 'a.js'), 'export const a = 1;\n');
+  await git('add', 'a.js');
+  await git('commit', '-m', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+  await writeFile(join(repo, 'a.js'), 'export const a = 2;\n');
+  await git('add', 'a.js');
+  await git('commit', '-m', 'cand');
+  const candidate_sha = await git('rev-parse', 'HEAD');
+  const digest = 'f'.repeat(64);
+  const run = isolatedPiReviewRunner({
+    journal,
+    piRoot,
+    sandbox: async () => ({
+      code: 0,
+      stdout: [
+        JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            provider: CRITIC.provider,
+            model: CRITIC.model,
+            thinkingLevel: CRITIC.reasoningLevel,
+            stopReason: 'stop',
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                verdict: 'PASS',
+                summary: 'ok',
+                findings: [],
+                checked_invariants: ['a'],
+                subject_digest: digest,
+              }),
+            }],
+          },
+        }),
+        JSON.stringify({ type: 'agent_settled', aborted: false }),
+      ].join('\n'),
+    }),
+  });
+  const binding = {
+    task_id: '99',
+    worktree: repo,
+    base_sha,
+    candidate_sha,
+    subject_digest: digest,
+    executor: { provider: 'openai', model: 'gpt-6.2-astra' },
+  };
+  await assert.rejects(run(binding, { review: CRITIC }), { reason: 'review_same_family' });
+  const receipt = await run(binding, { review: CRITIC, reviewPanel: { allowSameFamily: true } });
+  assert.equal(receipt.status, 'PASS');
+  assert.equal(receipt.same_family_review, true);
+});

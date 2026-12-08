@@ -44,7 +44,7 @@ const { classifyProviderFailure, copyProviderEvidence, PROVIDER_REASONS } = prov
 
 const SHA = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
-const PROMPT_LIMIT = 24 * 1024;
+const PROMPT_LIMIT = 64 * 1024;
 const INLINE_CATALOG = 8 * 1024;
 const PATCH_LIMIT = 16 * 1024 * 1024;
 const MAX_EXPORT_BYTES = 8 * 1024 * 1024;
@@ -473,7 +473,7 @@ function classifyDevinFailure({ code, stderr, stdout, timeoutReason }) {
   return { reason: `devin_transport_failed:${code ?? 'signal'}` };
 }
 
-export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, idleTimeoutMs, maxWallMs, beforeEffect }) {
+export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, idleTimeoutMs, maxWallMs, beforeEffect, registerActivity }) {
   const timeouts = resolveDevinTimeouts({ timeoutMs, idleTimeoutMs, maxWallMs, env });
   await beforeEffect?.();
   const child = spawn('/usr/bin/python3',
@@ -495,12 +495,31 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
   };
   const wallTimer = setTimeout(() => fireTimeout('devin_timeout'), timeouts.maxWallMs);
   resetIdle();
+  registerActivity?.(resetIdle);
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', chunk => { resetIdle(); stdout = (stdout + chunk).slice(-8192); });
   child.stderr.on('data', chunk => { resetIdle(); stderr = (stderr + chunk).slice(-8192); });
+  const exportIdx = Array.isArray(argv) ? argv.indexOf('--export') : -1;
+  const exportPath = exportIdx >= 0 && typeof argv[exportIdx + 1] === 'string' ? argv[exportIdx + 1] : null;
+  let lastExportSig = null;
+  let exportWatcher = null;
+  if (exportPath) {
+    const pollMs = Math.min(5_000, Math.max(25, Math.floor(timeouts.idleTimeoutMs / 4)));
+    exportWatcher = setInterval(() => {
+      if (timeoutReason) return;
+      lstat(exportPath).then(st => {
+        const sig = `${st.size}:${st.mtimeMs}`;
+        if (sig !== lastExportSig) {
+          lastExportSig = sig;
+          resetIdle();
+        }
+      }).catch(() => {});
+    }, pollMs);
+    exportWatcher.unref?.();
+  }
   try {
     const [code] = await settled;
     if (timeoutReason || code !== 0) {
@@ -509,6 +528,8 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
     }
     return { code: 0, stdout, stderr, cwd };
   } finally {
+    registerActivity?.(null);
+    if (exportWatcher) clearInterval(exportWatcher);
     clearTimeout(idleTimer);
     clearTimeout(wallTimer);
     kill();
@@ -606,8 +627,10 @@ export async function hostDevinTransport({ prompt, snapshot, model, timeoutMs, i
     const argv = buildDevinArgv({ configPath: staged.configPath, model: pin.model,
       exportPath: staged.exportPath, promptPath: staged.promptPath });
     const proxyEnv = env.DF_DEVIN_HTTPS_PROXY ? { HTTPS_PROXY: env.DF_DEVIN_HTTPS_PROXY } : env;
+    let notifyActivity = null;
     const result = await withModelProxy(
-      { allow: DEVIN_EGRESS, env: proxyEnv, hostClient: true, beforeConnect: beforeEffect },
+      { allow: DEVIN_EGRESS, env: proxyEnv, hostClient: true, beforeConnect: beforeEffect,
+        onActivity: () => notifyActivity?.() },
       async proxy => {
         const proxyPort = Number(new URL(proxy).port);
         if (!Number.isSafeInteger(proxyPort) || proxyPort <= 0 || proxyPort > 65535 || proxyPort === 44100) {
@@ -618,6 +641,7 @@ export async function hostDevinTransport({ prompt, snapshot, model, timeoutMs, i
           configPath: staged.configPath, promptPath: staged.promptPath, exportPath: staged.exportPath,
           timeoutMs, idleTimeoutMs: timeouts.idleTimeoutMs, maxWallMs: timeouts.maxWallMs,
           beforeEffect, signal,
+          registerActivity: fn => { notifyActivity = fn; },
           boundary: { ...staged.boundary, proxyPort },
           env: buildMinimalEnv(staged, proxy),
         });
@@ -705,7 +729,12 @@ async function prepareSnapshot(binding, scratch, sandbox, beforeEffect, signal, 
 }
 
 function parseStrictReviewVerdict(response, digest) {
-  const text = /^\s*```(?:json)?\s+([\s\S]*?)```\s*$/i.exec(response)?.[1] ?? response;
+  let text = /^\s*```(?:json)?\s+([\s\S]*?)```\s*$/i.exec(response)?.[1];
+  if (text === undefined) {
+    const fences = [...String(response).matchAll(/(?:^|\n)```(?:json)?[ \t]*\n([\s\S]*?)\n```/gi)];
+    text = fences.length === 1 && !String(response).slice(fences[0].index + fences[0][0].length).trim()
+      ? fences[0][1] : response;
+  }
   let verdict;
   try { verdict = JSON.parse(text); } catch (cause) {
     throw new ReviewDenied('review_verdict_invalid', { cause });
@@ -751,7 +780,8 @@ export function isolatedDevinReviewRunner({ journal, prompt = '', timeoutMs, idl
     if (!isDevinReview(profile?.review)) throw new ReviewDenied('review_profile_not_approved');
     const pin = { provider: profile.review.provider, model: profile.review.model,
       reasoningLevel: profile.review.reasoningLevel };
-    assertCrossFamily(binding.executor ?? profile.executor, pin);
+    const families = assertCrossFamily(binding.executor ?? profile.executor, pin,
+      { allowSameFamily: profile?.reviewPanel?.allowSameFamily === true });
     if (!SHA.test(binding.candidate_sha ?? '') || !SHA.test(binding.base_sha ?? '')) {
       throw new ReviewDenied('review_requires_full_sha');
     }
@@ -800,6 +830,7 @@ export function isolatedDevinReviewRunner({ journal, prompt = '', timeoutMs, idl
         ...verdict,
         sidecar_findings: verdict.sidecar_findings ?? [],
         severity_gated: verdict.severity_gated === true,
+        ...(families.sameFamily ? { same_family_review: true } : {}),
         task: binding.task_id,
         sha: binding.candidate_sha,
         tree_sha: before.tree,

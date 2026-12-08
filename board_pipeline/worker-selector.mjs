@@ -39,6 +39,13 @@ export const FALLBACK_ANTIGRAVITY_NEON = Object.freeze({
 // Дефолтный критик и арбитр третьего независимого семейства.
 export const DEFAULT_CRITIC = NEON_CRITIC;
 export const DEFAULT_ARBITER = Object.freeze({ ...OPUS_ARBITER, reasoningLevel: 'high' });
+export const allowSameFamily = false;
+
+export function policyAllowsSameFamily(policy) {
+  const checkProfile = policy?.route?.checkProfile;
+  return typeof checkProfile === 'string' &&
+    policy?.profiles?.[checkProfile]?.reviewPanel?.allowSameFamily === true;
+}
 
 const DETERMINISTIC_GATES = new Set(['l1', 'tamper', 'l3', 'scope_fence']);
 const GATE_BY_REASON = new Map([
@@ -100,7 +107,7 @@ export function selectWorker() {
 // независимого семейства — как для первичного воркера, так и после
 // любого переключения на резерв.
 export function assertTriadIndependent({ executor, critic = DEFAULT_CRITIC, arbiter = DEFAULT_ARBITER },
-  { reportSidekick = typeof executor !== 'string' } = {}) {
+  { reportSidekick = typeof executor !== 'string', allowSameFamily = false } = {}) {
   const ef = executor !== undefined ? workerFamily(executor) : null;
   const sidekickOf = seat => fusionModelMeta(typeof seat === 'string' ? seat.slice(seat.indexOf('/') + 1) : seat?.model)?.sidekickFamily;
   const sidekickFamily = sidekickOf(executor);
@@ -112,18 +119,20 @@ export function assertTriadIndependent({ executor, critic = DEFAULT_CRITIC, arbi
   if (cf === null) throw new ReviewDenied('review_unknown_family');
   if (executor !== undefined) {
     if (ef === null) throw new ReviewDenied('review_unknown_family');
-    if (executorFamilies.has(cf)) throw new ReviewDenied('review_same_family');
+    if (allowSameFamily !== true && executorFamilies.has(cf)) throw new ReviewDenied('review_same_family');
   }
   if (arbiter !== undefined && arbiter !== null) {
     if (af === null) throw new ReviewDenied('arbiter_unknown_family');
-    if (af === cf || executorFamilies.has(af)) {
+    if (allowSameFamily !== true && (af === cf || executorFamilies.has(af))) {
       throw new ReviewDenied('arbiter_family_not_independent');
     }
   }
-  const used = new Set([...executorFamilies, cf, af]);
-  for (const [extra, reason] of [[criticSidekick, 'review_same_family'], [arbiterSidekick, 'arbiter_family_not_independent']]) {
-    if (extra && used.has(extra)) throw new ReviewDenied(reason);
-    if (extra) used.add(extra);
+  if (allowSameFamily !== true) {
+    const used = new Set([...executorFamilies, cf, af]);
+    for (const [extra, reason] of [[criticSidekick, 'review_same_family'], [arbiterSidekick, 'arbiter_family_not_independent']]) {
+      if (extra && used.has(extra)) throw new ReviewDenied(reason);
+      if (extra) used.add(extra);
+    }
   }
   // Keep legacy string reports at three fields unless the caller needs every occupied family.
   return { executor: ef, critic: cf, arbiter: af, ...(reportSidekick && sidekickFamily ? { sidekick: sidekickFamily } : {}),
@@ -165,8 +174,9 @@ export async function cleanAfterRefusal(source, attempt, inspectWorktree) {
 // { clean, head } — обязателен для любого перехода на резерв.
 export async function attemptSpawnWithFallback({
   route, attempt, probe, spawn, plan, inspectWorktree, onBeforeSpawn, triads, onSwitch, onQuotaRefusal,
-  critic = DEFAULT_CRITIC, arbiter = DEFAULT_ARBITER,
+  critic = DEFAULT_CRITIC, arbiter = DEFAULT_ARBITER, allowSameFamily = false,
 }) {
+  const sameFamily = allowSameFamily === true;
   const order = plan ?? selectWorker({ route });
   // Кросс-семейственная триада проверяется для каждого кандидата до запуска:
   // первичный, нарушивший независимость, отклоняет маршрут; резерв с
@@ -181,7 +191,8 @@ export async function attemptSpawnWithFallback({
       if (violation) throw new ReviewDenied(violation);
       const roles = rolesFor(worker);
       if (triads && !roles) throw new ReviewDenied('worker_not_pinned');
-      assertTriadIndependent({ executor: worker, critic: roles?.critic ?? critic, arbiter: roles?.arbiter ?? arbiter });
+      assertTriadIndependent({ executor: worker, critic: roles?.critic ?? critic, arbiter: roles?.arbiter ?? arbiter },
+        { allowSameFamily: sameFamily });
       order2.push(worker);
     } catch (e) {
       if (index === 0) {
@@ -514,7 +525,7 @@ export function maxHarmOf(findings) {
 // evidence }) — порт к модели арбитра; ответ — строго типизированное решение.
 export async function resolveArbitration({
   attempt, trigger, arbitrationUsed = 0, arbiter = DEFAULT_ARBITER, critic = DEFAULT_CRITIC,
-  maxHarm = 0, subjectDigest = null, dodViolation = false, verifyHeld, arbitrate,
+  maxHarm = 0, subjectDigest = null, dodViolation = false, verifyHeld, arbitrate, allowSameFamily = false,
 } = {}) {
   const evidence = trigger?.evidence ?? null;
   // Красный детерминированный гейт не арбитрируется: прямой hold владельцу.
@@ -529,7 +540,7 @@ export async function resolveArbitration({
     return { decision: 'hold', reason: 'arbiter_unavailable', evidence };
   }
   try {
-    assertTriadIndependent({ executor: attempt?.executor ?? PRIMARY_WORKER, critic, arbiter });
+    assertTriadIndependent({ executor: attempt?.executor ?? PRIMARY_WORKER, critic, arbiter }, { allowSameFamily });
   } catch {
     return { decision: 'hold', reason: 'arbiter_unavailable', evidence };
   }
@@ -683,7 +694,8 @@ function availabilityOf(spec, availability) {
 // в shadow selected === base; в active — лучший доказанный и доступный
 // кандидат allowlist.
 export function routeRole({ role, size, domain, policy, scorecard,
-  base, others = {}, availability = null, log = null } = {}) {
+  base, others = {}, availability = null, log = null, allowSameFamily } = {}) {
+  const sameFamily = allowSameFamily !== undefined ? allowSameFamily === true : policyAllowsSameFamily(policy);
   // Триада оценивается против действующих ролей: незаданные — дефолтные.
   const fixed = { critic: DEFAULT_CRITIC, arbiter: DEFAULT_ARBITER, ...others };
   const routing = normalizeRoutingPolicy(policy);
@@ -722,7 +734,7 @@ export function routeRole({ role, size, domain, policy, scorecard,
       assertTriadIndependent({
         executor: families.executor ?? (role === 'worker' ? candidate : undefined),
         critic, arbiter,
-      });
+      }, { allowSameFamily: sameFamily });
       return true;
     } catch {
       return false;
@@ -790,7 +802,7 @@ export function routeRole({ role, size, domain, policy, scorecard,
 // триада не применяется.
 export function routeTriad({ size, domain, policy, scorecard,
   base = { worker: PRIMARY_WORKER, critic: DEFAULT_CRITIC, arbiter: DEFAULT_ARBITER },
-  availability = null, log = null } = {}) {
+  availability = null, log = null, allowSameFamily } = {}) {
   const selected = {};
   const steps = {};
   for (const role of ['worker', 'critic', 'arbiter']) {
@@ -804,7 +816,7 @@ export function routeTriad({ size, domain, policy, scorecard,
     if (others.arbiter === undefined && base.arbiter !== undefined &&
         role !== 'arbiter') others.arbiter = base.arbiter;
     const step = routeRole({ role, size, domain, policy, scorecard,
-      base: base[role], others, availability, log });
+      base: base[role], others, availability, log, allowSameFamily });
     steps[role] = step;
     if (step.outcome === 'rejected') {
       return { outcome: 'rejected', reason: step.reason, role, steps };
@@ -823,9 +835,9 @@ const admissible = (spec, list) =>
   (list.length === 0 || inAllowlist(spec, list));
 
 // Попарная независимость кандидата от закреплённых критика и арбитра.
-const independent = (candidate, critic, arbiter) => {
+const independent = (candidate, critic, arbiter, { allowSameFamily = false } = {}) => {
   try {
-    assertTriadIndependent({ executor: candidate, critic, arbiter });
+    assertTriadIndependent({ executor: candidate, critic, arbiter }, { allowSameFamily: allowSameFamily === true });
     return true;
   } catch {
     return false;
@@ -846,7 +858,8 @@ const independent = (candidate, critic, arbiter) => {
 // reason?, steps? } — plan готов для attemptSpawnWithFallback.
 export function resolveTriad({ size, domain, policy, scorecard,
   base = { worker: PRIMARY_WORKER, critic: DEFAULT_CRITIC, arbiter: DEFAULT_ARBITER },
-  availability = null, log = null } = {}) {
+  availability = null, log = null, allowSameFamily } = {}) {
+  const sameFamily = allowSameFamily !== undefined ? allowSameFamily === true : policyAllowsSameFamily(policy);
   const emit = note => {
     if (typeof log === 'function') {
       try { log(note); } catch { /* журналирование не ломает выбор */ }
@@ -876,7 +889,8 @@ export function resolveTriad({ size, domain, policy, scorecard,
     if (!l2RunnableSpec(base.critic)) return 'route_base_critic_not_runnable';
     if (!l2RunnableSpec(base.arbiter)) return 'route_base_arbiter_not_runnable';
     try {
-      assertTriadIndependent({ executor: base.worker, critic: base.critic, arbiter: base.arbiter });
+      assertTriadIndependent({ executor: base.worker, critic: base.critic, arbiter: base.arbiter },
+        { allowSameFamily: sameFamily });
     } catch (e) {
       return `route_base_triad_violation:${e?.reason ?? e?.message ?? 'failed'}`;
     }
@@ -906,7 +920,7 @@ export function resolveTriad({ size, domain, policy, scorecard,
     for (const reserve of [NARROW_RESERVE_PI, FALLBACK_ANTIGRAVITY_NEON]) {
       if (modelKey(reserve) === modelKey(worker)) continue;
       if (!admissible(reserve, routing.allowlist.worker)) continue;
-      if (!independent(reserve, critic, arbiter)) continue;
+      if (!independent(reserve, critic, arbiter, { allowSameFamily: sameFamily })) continue;
       plan.push(reserve);
     }
     return plan;
@@ -927,7 +941,7 @@ export function resolveTriad({ size, domain, policy, scorecard,
     scorecard.cells !== null && typeof scorecard.cells === 'object';
   if (scorecardOk) {
     try {
-      routed = routeTriad({ size, domain, policy, scorecard, base, availability, log });
+      routed = routeTriad({ size, domain, policy, scorecard, base, availability, log, allowSameFamily: sameFamily });
     } catch {
       routed = null;
     }
@@ -949,7 +963,7 @@ export function resolveTriad({ size, domain, policy, scorecard,
   // финальной триаде — сбой проверки не может выдать частичный выбор.
   try {
     assertTriadIndependent({ executor: routed.selected.worker,
-      critic: routed.selected.critic, arbiter: routed.selected.arbiter });
+      critic: routed.selected.critic, arbiter: routed.selected.arbiter }, { allowSameFamily: sameFamily });
   } catch (e) {
     return fallback(`route_triad_violation:${e?.reason ?? e?.message ?? 'failed'}`);
   }

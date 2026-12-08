@@ -26,6 +26,8 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { resolveGitIdentity } from './cmd-guard.mjs';
+export { resolveGitIdentity };
 
 const SHA_RE = /^[a-f0-9]{40}$/;
 const CONTROL_CHARS_RE = /[\0-\x1f\x7f]/;
@@ -236,14 +238,42 @@ export async function processMergeCandidate(candidate, ports, options = {}) {
   }
 }
 
+const DEFAULT_REBASE_AUTHOR = Object.freeze({ name: 'Darkfactory', email: 'queue@localhost' });
+const REPO_CONFIG_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+
+async function readRepoGitConfig(git, key) {
+  try {
+    const raw = await git('config', '--local', '--get', key);
+    if (typeof raw !== 'string' || REPO_CONFIG_CONTROL_RE.test(raw)) return null;
+    const trimmed = raw.trim();
+    return trimmed === '' ? null : trimmed;
+  } catch (error) {
+    if ((error.status ?? error.code) === 1) return null;
+    throw error;
+  }
+}
+
+async function resolveRebaseCommitter(git, configuredIdentity) {
+  if (configuredIdentity !== null) {
+    return { name: configuredIdentity.committerName, email: configuredIdentity.committerEmail };
+  }
+  const name = await readRepoGitConfig(git, 'user.name');
+  const email = await readRepoGitConfig(git, 'user.email');
+  return {
+    name: name ?? DEFAULT_REBASE_AUTHOR.name,
+    email: email ?? DEFAULT_REBASE_AUTHOR.email,
+  };
+}
+
 // Local-only Git ports. The target is a dedicated, non-checked-out local
 // branch, never the worker branch or the operator's current checkout. A
 // fresh claim fast-forwards only a clean, enrolled slot. No reset on drift.
-export function localIntegrationQueue({ git: command, branch, slotBranch }) {
+export function localIntegrationQueue({ git: command, branch, slotBranch, gitAuthor }) {
   if (!branch || canonicalizeBranchName(branch) !== branch || isProtectedBranch(branch) ||
       !slotBranch || isProtectedBranch(slotBranch) || branch === slotBranch || branch.startsWith('refs/') || branch.startsWith('-')) {
     throw new Error('integration_branch_invalid');
   }
+  const configuredIdentity = resolveGitIdentity({ gitAuthor });
   const ref = `refs/heads/${branch}`;
   const git = (...args) => command('--no-replace-objects', ...args);
   const head = () => git('rev-parse', '--verify', `${ref}^{commit}`);
@@ -313,10 +343,13 @@ export function localIntegrationQueue({ git: command, branch, slotBranch }) {
           tree = join(scratch, 'rebase');
           await git('worktree', 'add', '--detach', tree, sha);
           added = true;
+          const committer = await resolveRebaseCommitter(git, configuredIdentity);
           // Rebase the verified range, never a branch name. Do not let local
           // rebase.updateRefs move any other worktree or integration ref.
           try {
-            await git('-C', tree, '-c', 'user.name=Darkfactory', '-c', 'user.email=queue@localhost',
+            await git('-C', tree,
+              '-c', `user.name=${committer.name}`, '-c', `user.email=${committer.email}`,
+              '-c', `committer.name=${committer.name}`, '-c', `committer.email=${committer.email}`,
               '-c', 'rerere.enabled=false', 'rebase', '--no-update-refs', '--no-gpg-sign',
               '--no-autostash', '--no-autosquash', '--no-fork-point', '--onto', expected, base);
           } catch (error) {

@@ -38,9 +38,193 @@ const ruleFields = entry => {
   return rules;
 };
 
+const JS_TEST_EXT = /[^/]\.[cm]?js$/;
+const UNSAFE_PROOF_PATH = /[\x00-\x1f\x7f-\x9f\\*?[\]{}<>|;&`]|[^\S ]/;
+const SHELL_UNSAFE = /[<>|;&$`()\\'"#!~]|[^\S \t]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
+const PACKAGE_TEST_GLOB = /^[\w./-]+\/\*\.test\.[cm]?js$/;
+
+// Node CLI options that consume the immediately following argv token as their
+// operand; accounted for so option values like `foo.js` are never miscounted as
+// positional test paths. Long options are matched after normalizing `_` to `-`,
+// matching Node's own CLI parser.
+const NODE_VALUE_FLAGS = new Set([
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-shard',
+  '--test-concurrency',
+  '--test-timeout',
+  '--test-isolation',
+  '--test-global-setup',
+  '--test-rerun-failures',
+  '--test-coverage-branches',
+  '--test-coverage-exclude',
+  '--test-coverage-functions',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+  '--experimental-test-isolation',
+  '--import',
+  '--require',
+  '-r',
+  '--loader',
+  '--experimental-loader',
+  '--conditions',
+  '-C',
+  '--env-file',
+  '--env-file-if-exists',
+  '--input-type',
+  '--experimental-config-file',
+  '--experimental-default-type',
+  '--disable-warning',
+  '--redirect-warnings',
+  '--watch-path',
+  '--watch-kill-signal',
+  '--allow-fs-read',
+  '--allow-fs-write',
+  '--diagnostic-dir',
+  '--report-dir',
+  '--report-directory',
+  '--report-filename',
+  '--report-signal',
+  '--cpu-prof-dir',
+  '--cpu-prof-interval',
+  '--cpu-prof-name',
+  '--heap-prof-dir',
+  '--heap-prof-interval',
+  '--heap-prof-name',
+  '--title',
+  '--dns-result-order',
+  '--unhandled-rejections',
+  '--trace-require-module',
+  '--localstorage-file',
+  '--openssl-config',
+  '--icu-data-dir',
+  '--tls-cipher-list',
+  '--tls-keylog',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+  '--max-http-header-size',
+  '--max-old-space-size-percentage',
+  '--v8-pool-size',
+  '--disable-proto',
+  '--inspect-port',
+  '--debug-port',
+  '--inspect-publish-uid',
+  '--snapshot-blob',
+  '--build-snapshot-config',
+  '--experimental-sea-config',
+  '--heapsnapshot-near-heap-limit',
+  '--heapsnapshot-signal',
+  '--network-family-autoselection-attempt-timeout',
+  '--secure-heap',
+  '--secure-heap-min',
+  '--use-largepages',
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '--run',
+]);
+
+function isSafeProofTestPath(path) {
+  return typeof path === 'string' &&
+    path === path.trim() &&
+    !path.startsWith('-') &&
+    !path.startsWith('~') &&
+    !/^[A-Za-z]:/.test(path) &&
+    !path.split('/').some(s => !s || s === '.' || s === '..') &&
+    !UNSAFE_PROOF_PATH.test(path) &&
+    JS_TEST_EXT.test(path);
+}
+
+function hasValidProofTests(proofTests) {
+  if (!Array.isArray(proofTests) || proofTests.length === 0) return false;
+  for (let i = 0; i < proofTests.length; i += 1) {
+    if (!Object.hasOwn(proofTests, i) || !isSafeProofTestPath(proofTests[i])) return false;
+  }
+  return true;
+}
+
+export function validateProofTests(proofTests) {
+  if (!hasValidProofTests(proofTests)) fail('proof_tests_invalid');
+  return [...proofTests];
+}
+
+function normalizeNodeFlag(token) {
+  return token.startsWith('--') ? token.replaceAll('_', '-') : token;
+}
+
+function extractNodeTestPositionals(tokens) {
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (typeof token !== 'string') return [];
+    if (!afterDoubleDash) {
+      if (token === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (NODE_VALUE_FLAGS.has(normalizeNodeFlag(token))) {
+        i += 1;
+        continue;
+      }
+      if (token.startsWith('-')) continue;
+    }
+    positionals.push(token);
+  }
+  return positionals;
+}
+
+function hasExplicitNodeCheckArgv(argv) {
+  if (!Array.isArray(argv) || argv[0] !== 'node' || argv[1] !== '--test') return false;
+  const positionals = extractNodeTestPositionals(argv.slice(2));
+  return positionals.length > 0 && positionals.every(isSafeProofTestPath);
+}
+
+function isSafePackageTestTarget(token) {
+  if (isSafeProofTestPath(token)) return true;
+  return PACKAGE_TEST_GLOB.test(token) &&
+    !token.startsWith('-') &&
+    !token.split('/').some(s => !s || s === '.' || s === '..');
+}
+
+function hasExplicitPackageTestScript(script) {
+  if (typeof script !== 'string' || !script.startsWith('node --test ') || SHELL_UNSAFE.test(script)) {
+    return false;
+  }
+  const tail = script.slice('node --test '.length).replace(/^[ \t]+|[ \t]+$/g, '');
+  if (!tail) return false;
+  const positionals = extractNodeTestPositionals(tail.split(/[ \t]+/));
+  return positionals.length > 0 && positionals.every(isSafePackageTestTarget);
+}
+
+/**
+ * Returns true iff at least one trusted source supplies explicit Node proof
+ * test paths/globs: validated profile.proofTests, explicit positional test
+ * paths in a node check inside profile.checks (`node --test <files...>`),
+ * or shell-safe literal test paths/globs in package.json scripts.test.
+ */
+export function hasExplicitNodeProofTests(input) {
+  if (!record(input)) return false;
+  const { profile, packageTestScript } = input;
+  if (profile?.proofTests !== undefined) return hasValidProofTests(profile.proofTests);
+  if (Array.isArray(profile?.checks) &&
+      Array.from(profile.checks).some(r =>
+        (r?.l1Profile ?? profile.l1Profile ?? 'node') === 'node' &&
+        hasExplicitNodeCheckArgv(r?.argv))) {
+    return true;
+  }
+  return hasExplicitPackageTestScript(packageTestScript);
+}
+
 function validatePolicyPaths(policy) {
   validateDerivedPaths(policy.derivedPaths);
-  for (const profile of Object.values(policy.profiles ?? {})) validateDerivedPaths(profile?.derivedPaths);
+  for (const profile of Object.values(policy.profiles ?? {})) {
+    validateDerivedPaths(profile?.derivedPaths);
+    if (profile?.proofTests !== undefined) validateProofTests(profile.proofTests);
+  }
 }
 
 /** Card identity, not the controller's byte-exact WAL/input integrity pin. */
@@ -69,6 +253,7 @@ const INVARIANT_POLICY_EXCLUDED_TOP = new Set([
 ]);
 const INVARIANT_ROUTE_EXCLUDED = new Set(['base', 'worktree', 'critic', 'arbiter']);
 const INVARIANT_MODEL_EXCLUDED = new Set(['provider', 'model', 'reasoningLevel']);
+const INVARIANT_REVIEW_PANEL_EXCLUDED = new Set(['allowSameFamily', 'preferredSecondarySeats']);
 
 function omitKeys(obj, excluded) {
   if (!record(obj)) return obj;
@@ -82,6 +267,11 @@ function invariantProfile(profile) {
     const rest = omitKeys(out.review, INVARIANT_MODEL_EXCLUDED);
     if (Object.keys(rest).length === 0) delete out.review;
     else out.review = rest;
+  }
+  if (record(out.reviewPanel)) {
+    const rest = omitKeys(out.reviewPanel, INVARIANT_REVIEW_PANEL_EXCLUDED);
+    if (Object.keys(rest).length === 0) delete out.reviewPanel;
+    else out.reviewPanel = rest;
   }
   return out;
 }
@@ -171,29 +361,49 @@ export function applyRoleRoutingOverride(policy, override) {
   if (!record(policy) || !record(policy.bb)) fail('policy_bb_missing');
   if (!record(override)) fail('role_routing_invalid');
   for (const key of Object.keys(override)) {
-    if (!['worker', 'critic', 'arbiter'].includes(key)) fail('role_routing_invalid');
+    if (!['worker', 'critic', 'arbiter', 'reviewPanel'].includes(key)) fail('role_routing_invalid');
   }
   const next = { ...policy };
   if (Object.hasOwn(override, 'worker')) {
     next.bb = replaceModelFields(policy.bb, validateRoleSpec(override.worker));
   }
   const profileName = policy.route?.checkProfile;
-  if (Object.hasOwn(override, 'critic')) {
+  if (Object.hasOwn(override, 'critic') || Object.hasOwn(override, 'reviewPanel')) {
     if (!nonempty(profileName) || !record(policy.profiles) || !record(policy.profiles[profileName])) {
       fail('role_routing_invalid');
     }
     const baseProfile = policy.profiles[profileName];
-    const baseReview = record(baseProfile.review) ? baseProfile.review : {};
+    const nextProfile = { ...baseProfile };
+    if (Object.hasOwn(override, 'critic')) {
+      const baseReview = record(baseProfile.review) ? baseProfile.review : {};
+      nextProfile.review = replaceModelFields(baseReview, validateRoleSpec(override.critic));
+    }
+    if (Object.hasOwn(override, 'reviewPanel')) {
+      const overridePanel = override.reviewPanel;
+      if (!record(overridePanel)) fail('role_routing_invalid');
+      reviewPanelPolicy(overridePanel);
+      const basePanel = record(baseProfile.reviewPanel) ? baseProfile.reviewPanel : {};
+      const validated = reviewPanelPolicy({ ...basePanel, ...overridePanel });
+      const mergedPanel = {};
+      if (Object.hasOwn(basePanel, 'mode') || Object.hasOwn(overridePanel, 'mode')) mergedPanel.mode = validated.mode;
+      if (Object.hasOwn(basePanel, 'size') || Object.hasOwn(overridePanel, 'size')) mergedPanel.size = validated.size;
+      if (Object.hasOwn(validated, 'allowSameFamily')) mergedPanel.allowSameFamily = validated.allowSameFamily;
+      if (Object.hasOwn(validated, 'preferredSecondarySeats')) mergedPanel.preferredSecondarySeats = validated.preferredSecondarySeats;
+      if (Object.keys(mergedPanel).length > 0) nextProfile.reviewPanel = mergedPanel;
+      else delete nextProfile.reviewPanel;
+    }
     next.profiles = {
       ...policy.profiles,
-      [profileName]: { ...baseProfile, review: replaceModelFields(baseReview, validateRoleSpec(override.critic)) },
+      [profileName]: nextProfile,
     };
   }
   if (Object.hasOwn(override, 'arbiter')) {
     next.arbiter = validateRoleSpec(override.arbiter);
   }
   assertPolicyModelMatrix({ policy: next });
-  const effectiveCritic = nonempty(profileName) ? next.profiles?.[profileName]?.review : undefined;
+  const effectiveProfile = nonempty(profileName) ? next.profiles?.[profileName] : undefined;
+  const effectiveCritic = effectiveProfile?.review;
+  const allowSameFamily = effectiveProfile?.reviewPanel?.allowSameFamily === true;
   if (effectiveCritic !== undefined) {
     const normalizedCritic = l2CriticSpec(effectiveCritic);
     if (normalizedCritic === null) fail('route_critic_not_runnable');
@@ -212,7 +422,7 @@ export function applyRoleRoutingOverride(policy, override) {
     executor: next.bb,
     ...(effectiveCritic !== undefined ? { critic: effectiveCritic } : {}),
     ...(next.arbiter !== undefined ? { arbiter: next.arbiter } : {}),
-  });
+  }, { allowSameFamily });
   return next;
 }
 
@@ -597,7 +807,7 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   }
   function role(name) { return models.get(roles[name]) ?? invalid(`roles.${name}`); }
   const gates = fields(cfg.gates, 'gates', ['profile', 'checks', 'brief', 'reviewPrompt', 'reviewGate'],
-    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel', 'derivedPaths']);
+    ['l1Profile', 'visual', 'reviewSkillFiles', 'reviewPanel', 'derivedPaths', 'proofTests']);
   if (!identifier(gates.profile) || !Array.isArray(gates.checks) || !gates.checks.length) invalid('gates.profile');
   resolveL1Profile({ l1Profile: gates.l1Profile });
   const compiledPolicy = {
@@ -619,8 +829,9 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
     consumedBy.project.push('derivedPaths');
   }
   if (Object.hasOwn(gates, 'derivedPaths')) compiledPolicy.profiles[gates.profile].derivedPaths = validateDerivedPaths(gates.derivedPaths);
+  if (gates.proofTests !== undefined) compiledPolicy.profiles[gates.profile].proofTests = validateProofTests(gates.proofTests);
   if (Object.hasOwn(gates, 'reviewPanel')) {
-    const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size']);
+    const panel = fields(gates.reviewPanel, 'gates.reviewPanel', [], ['mode', 'size', 'allowSameFamily', 'preferredSecondarySeats']);
     try { compiledPolicy.profiles[gates.profile].reviewPanel = reviewPanelPolicy(panel); }
     catch { invalid('gates.reviewPanel'); }
   }
@@ -641,7 +852,10 @@ export function compileDarkfactoryConfig({ yamlText, configObject, baseDir } = {
   }
   boardActivation(compiledPolicy);
   assertPolicyModelMatrix({ policy: compiledPolicy });
-  assertTriadIndependent({ executor: compiledPolicy.bb, critic: role('critic'), arbiter: compiledPolicy.arbiter });
+  assertTriadIndependent(
+    { executor: compiledPolicy.bb, critic: role('critic'), arbiter: compiledPolicy.arbiter },
+    { allowSameFamily: compiledPolicy.profiles[gates.profile].reviewPanel?.allowSameFamily === true },
+  );
   const displayOnlyKeys = Object.keys(consumedBy).filter(key => !consumedBy[key].length).sort();
   return { compiledPolicy, consumedBy, displayOnlyKeys };
 }

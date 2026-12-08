@@ -16,10 +16,60 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 
-export function workerGuardEnv(worktree, maxCompactions) {
+const GIT_IDENTITY_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+
+function gitAuthorInvalid() {
+  return Object.assign(new Error('git_author_invalid'), { code: 'git_author_invalid' });
+}
+
+function gitIdentityText(value) {
+  if (typeof value !== 'string' || GIT_IDENTITY_CONTROL_RE.test(value)) throw gitAuthorInvalid();
+  const trimmed = value.trim();
+  if (trimmed === '') throw gitAuthorInvalid();
+  return trimmed;
+}
+
+function buildGitIdentity(name, email, committerName, committerEmail) {
+  const authorName = gitIdentityText(name);
+  const authorEmail = gitIdentityText(email);
+  return Object.freeze({
+    name: authorName,
+    email: authorEmail,
+    committerName: committerName === undefined ? authorName : gitIdentityText(committerName),
+    committerEmail: committerEmail === undefined ? authorEmail : gitIdentityText(committerEmail),
+  });
+}
+
+// Resolve operator Git identity from explicit policy config or DF_GIT_* env vars.
+// Explicit policy.gitAuthor takes precedence; malformed values fail closed.
+export function resolveGitIdentity(input) {
+  const { gitAuthor, env } = input ?? {};
+  if (gitAuthor !== undefined) {
+    if (gitAuthor === null || typeof gitAuthor !== 'object' || Array.isArray(gitAuthor)) throw gitAuthorInvalid();
+    return buildGitIdentity(gitAuthor.name, gitAuthor.email, gitAuthor.committerName, gitAuthor.committerEmail);
+  }
+  const source = env !== null && typeof env === 'object' ? env : {};
+  if (source.DF_GIT_AUTHOR_NAME === undefined && source.DF_GIT_AUTHOR_EMAIL === undefined) return null;
+  return buildGitIdentity(source.DF_GIT_AUTHOR_NAME, source.DF_GIT_AUTHOR_EMAIL,
+    source.DF_GIT_COMMITTER_NAME, source.DF_GIT_COMMITTER_EMAIL);
+}
+
+export function gitIdentityEnv(gitAuthor) {
+  if (gitAuthor === undefined) return {};
+  const resolved = resolveGitIdentity({ gitAuthor });
+  return {
+    GIT_AUTHOR_NAME: resolved.name,
+    GIT_AUTHOR_EMAIL: resolved.email,
+    GIT_COMMITTER_NAME: resolved.committerName,
+    GIT_COMMITTER_EMAIL: resolved.committerEmail,
+  };
+}
+
+export function workerGuardEnv(worktree, maxCompactions, gitAuthor) {
   // With socketpair stdio a zero shell level selects Bash's remote-login rc path instead of BASH_ENV.
   return { SHELL: '/bin/bash', SHLVL: '1', BASH_ENV: fileURLToPath(new URL('./worker-pre-exec.bash', import.meta.url)),
-    DF_GUARD_WORKTREE: worktree, DF_GUARD_NODE: process.execPath, DF_GUARD_MAX_COMPACTIONS: String(maxCompactions) };
+    DF_GUARD_WORKTREE: worktree, DF_GUARD_NODE: process.execPath, DF_GUARD_MAX_COMPACTIONS: String(maxCompactions),
+    ...gitIdentityEnv(gitAuthor) };
 }
 
 const isDotenv = path => /^\.env(?:\.|$)/.test(basename(path));

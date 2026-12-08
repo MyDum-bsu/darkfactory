@@ -844,3 +844,60 @@ test('tamper-gate allows closed multi-line JSDoc in test files while still rejec
   assert.equal(wrappedTest.ok, false);
   assert.ok(wrappedTest.violations.some((v) => v.kind === 'assertion_weakened'));
 });
+
+
+test('DF-REL-03: allows single-line DOM/mock helper value returns while strictly catching early returns and adversarial bypasses', () => {
+  const safeHelpers = analyzeDiff(syntheticDiff([], [
+    'function createDomMock() {',
+    '  return {',
+    '    matches(sel) { ret' + 'urn true; },',
+    '    closest(sel) { ret' + 'urn null; },',
+    '    get count() { ret' + 'urn 0; },',
+    '    async check(id) { ret' + 'urn true; },',
+    '    fn: (x) => { ret' + 'urn null; },',
+    '  };',
+    '}',
+    'function helperCount() { ret' + 'urn 0; }',
+    'const isReady = () => { ret' + 'urn true; };',
+    'test("dom mock works", () => {',
+    '  assert.equal(createDomMock().matches(".x"), true);',
+    '});',
+  ]));
+  assert.deepEqual(safeHelpers, [], JSON.stringify(safeHelpers));
+
+  // Every early-return and adversarial bypass attempt MUST still fail closed.
+  const mustReject = [
+    ['bare return in method', ['matches() { ret' + 'urn; }']],
+    ['return undefined in method', ['matches() { ret' + 'urn undefined; }']],
+    ['if control block', ['if (ok) { ret' + 'urn true; }']],
+    ['test callback', ['test("t", () => { ret' + 'urn true; });']],
+    ['it callback', ['it("t", () => { ret' + 'urn 0; });']],
+    ['parenthesized test callback', ['(false || test)("t", () => { ret' + 'urn true; });']],
+    ['trailing statement', ['matches() { ret' + 'urn true; }; ret' + 'urn;']],
+    ['nested paren IIFE in args', ['matches(x = (() => { ret' + 'urn; })()) { ret' + 'urn true; }']],
+    ['multiline test early return', ['test("t", () => {', '  ret' + 'urn;', '  assert.equal(a, 1);', '});']],
+    ['non-test return inside block', ['test("t", () => {', '  ret' + 'urn true;', '  assert.equal(a, 1);', '});']],
+    ['unicode U+2028 ASI bypass', ['  Object()\u2028{ ret' + 'urn true; }']],
+    ['unicode U+2029 ASI bypass', ['  Object()\u2029{ ret' + 'urn 0; }']],
+    ['template literal multi-line if bypass (method branch)', ['  if (`', '  foo(`) { ret' + 'urn true; }']],
+    ['template literal multi-line if bypass (function branch)', ['  if (`', '  function foo(`) { ret' + 'urn true; }']],
+    ['escaped-newline string continuation bypass', ['  if ("\\', '  foo(") { ret' + 'urn true; }']],
+    ['nested arrow with bare return in function param', ['function h(a = x => { ret' + 'urn; }) { ret' + 'urn true; }']],
+    ['nested arrow with bare return in method param', ['matches(a = x => { ret' + 'urn; }) { ret' + 'urn true; }']],
+    ['nested arrow with return undefined in arrow param', ['const f = (a = x => { ret' + 'urn undefined; }) => { ret' + 'urn true; };']],
+    ['CR block comment ASI bypass', ['  Object() /' + '*\r*' + '/ { ret' + 'urn true; }']],
+    ['U+2028 block comment ASI bypass', ['  Object() /' + '*\u2028*' + '/ { ret' + 'urn true; }']],
+    ['U+2029 block comment ASI bypass', ['  Object() /' + '*\u2029*' + '/ { ret' + 'urn 0; }']],
+    ['template + block comment desync (method)', ['  if (`', '  foo(/' + '*` || /x*' + '/) { ret' + 'urn true; }']],
+    ['template + block comment desync (function)', ['  if (`', '  function foo(/' + '*` || /x*' + '/) { ret' + 'urn true; }']],
+    ['escaped-newline string + block comment desync', ['  if ("\\', '  foo(/' + '*" || /x*' + '/) { ret' + 'urn true; }']],
+    ['while template + block comment desync', ['  while (`', '  foo(/' + '*` || /x*' + '/) { ret' + 'urn 0; }']],
+  ];
+  for (const [label, lines] of mustReject) {
+    const v = analyzeDiff(syntheticDiff([], lines));
+    assert.ok(
+      v.some((item) => item.kind === 'assertion_weakened' && /early return/i.test(item.detail)),
+      `${label}: expected early return violation, got ${JSON.stringify(v)}`,
+    );
+  }
+});

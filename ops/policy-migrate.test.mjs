@@ -51,6 +51,7 @@ async function fixture(t) {
     route: { worktree, checkProfile: 'default', finish: 'verified', repoId: 'r', base: 'a'.repeat(40) },
     profiles: { default: { branch: 'b',
       review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' },
+      proofTests: ['a.test.mjs'],
       checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['node', '--test'], cwd: '.', timeoutMs: 5 }] } },
     ...overrides,
   });

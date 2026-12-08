@@ -560,3 +560,176 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));
   env.DF_CANON_REPORT = '@CANON_REPORT@';
   assert.equal(run('--offline').status, 0);
 });
+
+test('weeklyAudit attaches optional errorWatchdog summary from errorSources or precomputed report while staying backward compatible', async () => {
+  const { buildCtoEvolutionBrief } = await import('./df-weekly-audit.mjs');
+
+  // Without errorWatchdog or errorSources, the key is omitted completely.
+  const baseline = weeklyAudit({ now });
+  assert.equal(Object.hasOwn(baseline, 'errorWatchdog'), false);
+
+  // Via errorSources: windowed to [now - 7d, now], redacted, and ranked.
+  const fromSources = weeklyAudit({
+    now,
+    errorSources: [
+      {
+        slot: 's1',
+        lines: [
+          JSON.stringify({ ts: '2026-11-20T00:00:00Z', level: 'error', message: 'ECONNREFUSED 127.0.0.1:4000' }), // outside 7d window
+          JSON.stringify({ ts: '2026-11-28T10:00:00Z', level: 'error', message: 'ECONNREFUSED 127.0.0.1:4101 Bearer secret_aaa' }),
+          JSON.stringify({ ts: '2026-11-28T11:00:00Z', level: 'error', message: 'ECONNREFUSED 127.0.0.1:4202 Bearer secret_bbb' }),
+        ],
+      },
+    ],
+  });
+  assert.equal(fromSources.errorWatchdog.schema, 'df-error-watchdog.v1');
+  assert.equal(fromSources.errorWatchdog.totalLines, 3);
+  assert.equal(fromSources.errorWatchdog.matchedLines, 2);
+  assert.equal(fromSources.errorWatchdog.uniqueSignatures, 1);
+  assert.equal(fromSources.errorWatchdog.candidates.length, 1);
+  assert.equal(fromSources.errorWatchdog.candidates[0].count, 2);
+  assert.equal(fromSources.errorWatchdog.candidates[0].suggestedAction, 'add_transient_network_retry_guard');
+  assert.doesNotMatch(JSON.stringify(fromSources.errorWatchdog), /secret_aaa|secret_bbb/);
+
+  const brief = buildCtoEvolutionBrief(fromSources);
+  assert.match(brief, /Recurring error signatures \(watchdog\)/);
+  assert.match(brief, /add_transient_network_retry_guard/);
+
+  // Via precomputed errorWatchdog report (with and without explicit candidates).
+  const precomputed = {
+    schema: 'df-error-watchdog.v1',
+    totalLines: 10,
+    matchedLines: 3,
+    signatures: [
+      {
+        signature: 'sig_0123456789abcdef',
+        template: 'HTTP 429 rate limit exceeded',
+        count: 3,
+        firstSeen: '2026-11-27T00:00:00.000Z',
+        lastSeen: '2026-11-28T12:00:00.000Z',
+        slots: ['s2'],
+        sampleReason: 'HTTP 429 rate limit exceeded sk-leakedToken9999',
+      },
+    ],
+  };
+  const fromReport = weeklyAudit({ now, errorWatchdog: precomputed });
+  assert.equal(fromReport.errorWatchdog.candidates.length, 1);
+  assert.equal(fromReport.errorWatchdog.candidates[0].suggestedAction, 'add_provider_fallback_or_backoff_guard');
+  assert.doesNotMatch(fromReport.errorWatchdog.signatures[0].sampleReason, /leakedToken9999/);
+
+  // Quiet watchdog report (0 candidates) produces no CTO brief on its own.
+  const quiet = weeklyAudit({
+    now,
+    errorWatchdog: { schema: 'df-error-watchdog.v1', totalLines: 5, matchedLines: 0, signatures: [], candidates: [] },
+  });
+  assert.equal(buildCtoEvolutionBrief(quiet), null);
+
+  // Conflicting or invalid watchdog inputs fail closed.
+  assert.throws(() => weeklyAudit({ now, errorWatchdog: precomputed, errorSources: [] }), /error_watchdog_input_conflict/);
+  assert.throws(() => weeklyAudit({ now, errorSources: 'bad' }), /error_sources_invalid/);
+  for (const bad of [null, [], {}, { schema: 'wrong', totalLines: 0, matchedLines: 0, signatures: [] },
+    { totalLines: 1, matchedLines: 2, signatures: [] }, { totalLines: 1, matchedLines: 1, signatures: 'bad' }]) {
+    assert.throws(() => weeklyAudit({ now, errorWatchdog: bad }), /error_watchdog_invalid/);
+  }
+});
+
+test('weekly CLI accepts --error-watchdog report and fails closed on malformed watchdog JSON', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'df-audit-watchdog-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const telemetry = join(dir, 'telemetry.jsonl');
+  const watchdogFile = join(dir, 'watchdog.json');
+  writeFileSync(telemetry, '');
+  const payload = {
+    schema: 'df-error-watchdog.v1',
+    readOnly: true,
+    totalLines: 4,
+    matchedLines: 2,
+    signatures: [
+      {
+        signature: 'sig_abcdef0123456789',
+        template: 'ENOSPC: no space left on device',
+        count: 2,
+        firstSeen: '2026-11-28T01:00:00.000Z',
+        lastSeen: '2026-11-28T02:00:00.000Z',
+        slots: ['s1'],
+        sampleReason: 'ENOSPC: no space left on device',
+      },
+    ],
+    candidates: [
+      {
+        signature: 'sig_abcdef0123456789',
+        count: 2,
+        slots: ['s1'],
+        suggestedAction: 'add_preflight_resource_guard',
+        summary: 'Recurring error (2x across s1): ENOSPC: no space left on device',
+      },
+    ],
+  };
+  writeFileSync(watchdogFile, JSON.stringify(payload));
+
+  const run = (...extra) => spawnSync(
+    process.execPath,
+    [auditCli, '--telemetry', telemetry, '--now', now, '--error-watchdog', watchdogFile, ...extra],
+    { encoding: 'utf8' },
+  );
+
+  const ok = run();
+  assert.equal(ok.status, 0, ok.stderr);
+  const parsed = JSON.parse(ok.stdout);
+  assert.equal(parsed.errorWatchdog.uniqueSignatures, 1);
+  assert.equal(parsed.errorWatchdog.candidates[0].suggestedAction, 'add_preflight_resource_guard');
+
+  const briefRes = run('--cto-brief');
+  assert.equal(briefRes.status, 0, briefRes.stderr);
+  const briefJson = JSON.parse(briefRes.stdout);
+  assert.equal(briefJson.actionable, true);
+  assert.match(briefJson.brief, /Recurring error signatures \(watchdog\)/);
+
+  writeFileSync(watchdogFile, JSON.stringify({ schema: 'bad' }));
+  const invalid = run();
+  assert.notEqual(invalid.status, 0);
+  assert.equal(invalid.stdout, '');
+});
+
+test('L2 P2 #12: checkedErrorWatchdog strips control chars and redacts secrets in slots and suggestedAction', () => {
+  const dirtyReport = {
+    schema: 'df-error-watchdog.v1',
+    totalLines: 4,
+    matchedLines: 2,
+    signatures: [
+      {
+        signature: 'sig_0123456789abcdef',
+        template: 'HTTP 401 Authorization: Basic dXNlcjpzZWNyZXQ=',
+        count: 2,
+        firstSeen: '2026-11-27T00:00:00.000Z',
+        lastSeen: '2026-11-28T12:00:00.000Z',
+        slots: ['\x1b[31mslot-key=secretSlotVal\x1b[0m'],
+        sampleReason: 'x-api-key: live_secret_999',
+      },
+    ],
+    candidates: [
+      {
+        signature: 'sig_0123456789abcdef',
+        count: 2,
+        slots: ['\x1b[32mpassword: slotPass123\x1b[0m'],
+        suggestedAction: '\x1b[31mcheck token=actSecret42\x1b[0m',
+        summary: 'https://admin:s3cr3tPass@internal.local/api',
+      },
+    ],
+  };
+
+  const audited = weeklyAudit({ now, errorWatchdog: dirtyReport });
+  const serialized = JSON.stringify(audited.errorWatchdog);
+  assert.doesNotMatch(serialized, /\x1b|dXNlcjpzZWNyZXQ=|secretSlotVal|live_secret_999|slotPass123|actSecret42|s3cr3tPass/);
+  assert.match(audited.errorWatchdog.candidates[0].suggestedAction, /token=<redacted>/);
+  assert.match(audited.errorWatchdog.candidates[0].summary, /https:\/\/admin:<redacted>@internal\.local\/api/);
+
+  // Control-only slot or suggestedAction becomes empty and fails closed
+  assert.throws(() => weeklyAudit({
+    now,
+    errorWatchdog: {
+      ...dirtyReport,
+      candidates: [{ ...dirtyReport.candidates[0], suggestedAction: '\x1b[31m\x1b[0m' }],
+    },
+  }), /error_watchdog_invalid/);
+});

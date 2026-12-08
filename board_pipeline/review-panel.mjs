@@ -7,7 +7,7 @@ import { analyzeBlastRadius, CORE_SENSITIVE_PATHS } from './blast-radius.mjs';
 import { unpackExact } from './runtime.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { isolatedDevinReviewRunner } from './devin-review.mjs';
-import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC,
+import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC,
   isAgyReview, isDevinReview, isLegacyPiReview, isSubscriptionPiReview, NEON_CRITIC, NEON_ISOLATION,
   normalizeSeverity, OPUS_ARBITER, partitionFindingsBySeverity, reviewPanelPolicy, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, l2CriticSpec,
@@ -28,7 +28,7 @@ function sensitivePath(path) {
 }
 // Panel expansion uses approved subscription pins only; there is no paid Sol
 // secondary — Sol remains available as an explicit legacy primary/arbiter.
-const extraSeats = [OPUS_ARBITER, DEVIN_OPUS_CRITIC, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
+const extraSeats = [OPUS_ARBITER, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
 
 export function needsPanel(risk) {
   const report = risk?.blastRadius;
@@ -40,27 +40,69 @@ export function needsPanel(risk) {
     report.changedPaths.some(sensitivePath);
 }
 
+const seatKey = s => `${s.provider}\0${s.model}`;
+const isApprovedCritic = s => isAgyReview(s) || isDevinReview(s) || isLegacyPiReview(s) || isSubscriptionPiReview(s);
+function triadOverlapsFamily({ executor, critic, arbiter }) {
+  try {
+    assertTriadIndependent({ executor, critic, arbiter }, { allowSameFamily: false });
+    return false;
+  } catch (err) {
+    return err instanceof ReviewDenied &&
+      ['review_same_family', 'arbiter_family_not_independent'].includes(err.reason);
+  }
+}
+
 // size is the width when expanded. Primary and arbiter pins are never rerouted
 // to fit a width; an unsatisfiable policy is a denial, not a smaller panel.
-export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk }) {
-  const { mode, size } = reviewPanelPolicy(policy);
+export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk, _extraSeats = extraSeats }) {
+  const { mode, size, allowSameFamily = false, preferredSecondarySeats } = reviewPanelPolicy(policy);
   if (!executor || !arbiter) deny('review_panel_triad_missing');
   const seats = [l2CriticSpec(primary)];
-  const families = assertTriadIndependent({ executor, critic: seats[0], arbiter }, { reportSidekick: true });
+  const families = assertTriadIndependent({ executor, critic: seats[0], arbiter }, { reportSidekick: true, allowSameFamily });
   // After the family checks, before any effect: the primary is an approved
-  // Agy pin, Devin Pro pin, legacy Pi pin, or exact subscription Pi pin — fail closed.
-  if (!isAgyReview(seats[0]) && !isDevinReview(seats[0]) && !isLegacyPiReview(seats[0]) && !isSubscriptionPiReview(seats[0])) {
+  // Agy pin, Devin Pro pin, legacy Pi pin, or exact subscription Pi pin -- fail closed.
+  if (!isApprovedCritic(seats[0])) {
     deny('review_profile_not_approved');
   }
   if (mode !== 'panel' && !needsPanel(risk)) return seats;
-  const used = new Set(Object.values(families));
-  const seatPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ...extraSeats] : extraSeats;
+  const seenSeatKeys = new Set([seatKey(seats[0])]);
+  const fallbackPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ..._extraSeats] : _extraSeats;
+  const seatPool = [...(preferredSecondarySeats ?? []), ...fallbackPool];
+  const tryAdd = (critic, blockedFamilies) => {
+    const spec = l2CriticSpec(critic);
+    if (!spec || !isApprovedCritic(spec)) return false;
+    const key = seatKey(spec);
+    if (seenSeatKeys.has(key)) return false;
+    const family = executorFamily(spec);
+    if (blockedFamilies && blockedFamilies.has(family)) return false;
+    const checked = assertTriadIndependent({ executor, critic: spec, arbiter }, { allowSameFamily }).critic;
+    seenSeatKeys.add(key);
+    blockedFamilies?.add(checked);
+    seats.push({ ...spec });
+    return seats.length === size;
+  };
+  if (!allowSameFamily) {
+    const used = new Set(Object.values(families));
+    for (const critic of seatPool) {
+      if (tryAdd(critic, used)) return seats;
+    }
+    deny('review_panel_insufficient_families');
+  }
+  // When allowSameFamily is enabled by operator policy, executor's family is
+  // eligible for critic seats. Satisfy operator preferredSecondarySeats first
+  // without duplicating critic families, then fallbackPool avoiding arbiter
+  // family, then relax family uniqueness while still preventing duplicate
+  // (provider, model) seats.
+  const usedCriticFamilies = new Set([families.critic, families.criticSidekick].filter(Boolean));
+  for (const critic of preferredSecondarySeats ?? []) {
+    if (tryAdd(critic, usedCriticFamilies)) return seats;
+  }
+  const usedCriticAndArbiter = new Set([...usedCriticFamilies, families.arbiter, families.arbiterSidekick].filter(Boolean));
+  for (const critic of fallbackPool) {
+    if (tryAdd(critic, usedCriticAndArbiter)) return seats;
+  }
   for (const critic of seatPool) {
-    if (used.has(executorFamily(critic))) continue;
-    const family = assertTriadIndependent({ executor, critic, arbiter }).critic;
-    used.add(family);
-    seats.push({ ...critic });
-    if (seats.length === size) return seats;
+    if (tryAdd(critic, null)) return seats;
   }
   deny('review_panel_insufficient_families');
 }
@@ -144,9 +186,39 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
         await options.beforeEffect?.();
         signal.throwIfAborted();
       };
-      const receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(binding, { ...profile, review: seat }));
+      const backoffs = Array.isArray(options.seatRetryBackoffMs) ? options.seatRetryBackoffMs : [5_000, 15_000];
+      let receipt;
+      for (let retry = 0; ; retry++) {
+        try {
+          receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(
+            binding,
+            { ...profile, review: seat, ...(profile.reviewPanel !== undefined ? { reviewPanel: policy } : {}) },
+          ));
+          break;
+        } catch (err) {
+          if (err?.reason !== 'provider_transient' || retry >= backoffs.length || signal.aborted) throw err;
+          const waitMs = Number(backoffs[retry]) || 0;
+          if (waitMs > 0) {
+            await new Promise((resolve, reject) => {
+              const onAbort = () => { clearTimeout(t); reject(signal.reason); };
+              const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
+              signal.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+          await beforeEffect();
+        }
+      }
       checkReceipt(receipt, binding, seat);
-      const gated = await applySeverityGating(receipt);
+      const rawGated = await applySeverityGating(receipt);
+      const boundFindings = rawGated.findings.map(f => {
+        if (!['P0', 'P1'].includes(normalizeSeverity(f.severity))) return f;
+        if (f.red_sha === undefined && f.green_sha === undefined && hasValidFinding([f]) &&
+            binding.candidate_sha && binding.base_sha && binding.candidate_sha !== binding.base_sha) {
+          return { ...f, red_sha: binding.candidate_sha, green_sha: binding.base_sha };
+        }
+        return f;
+      });
+      const gated = { ...rawGated, findings: boundFindings };
       if (gated.findings.some(f => ['P0', 'P1'].includes(normalizeSeverity(f.severity)) &&
           (f.red_sha !== binding.candidate_sha || f.green_sha !== binding.base_sha || f.red_sha === f.green_sha || !hasValidFinding([f])))) {
         deny('review_finding_sha_evidence_missing');
@@ -190,16 +262,28 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       arbitration = await resolveArbitration({ attempt: { ...binding, executor }, critic: seats[0], arbiter,
         subjectDigest: binding.subject_digest, maxHarm: maxHarmOf(blocking), dodViolation: hasDodViolation(blocking),
         trigger: { kind: 'panel_p1_conflict', trigger: 'panel_disagreement', evidence },
-        arbitrate: makeArbiter(options) });
+        arbitrate: makeArbiter(options), allowSameFamily: policy.allowSameFamily === true });
       options.signal?.throwIfAborted();
       status = arbitration.decision === 'accept_with_notes' ? 'PASS'
-        : arbitration.decision === 'directed_rework' ? 'REWORK' : 'ESCALATE';
+        : arbitration.decision === 'directed_rework' ? 'REWORK'
+        : (arbitration.decision === 'hold' && arbitration.reason === 'arbiter_unavailable') ? 'REWORK'
+        : 'ESCALATE';
     }
+    const arbiterUnavailableFallback = arbitration?.decision === 'hold' && arbitration?.reason === 'arbiter_unavailable';
+    const arbitrationArbiter = arbitration?.receipt?.arbiter ?? arbiter;
+    const arbitrationSameFamily = Boolean(
+      arbitration && !arbiterUnavailableFallback && policy.allowSameFamily === true &&
+      seats.some(seat => triadOverlapsFamily({ executor, critic: seat, arbiter: arbitrationArbiter })),
+    );
+    const sameFamilyReview = reviews.some(r => r.same_family_review === true) || arbitrationSameFamily;
     return { ...anchor, status, verdict: verdicts[status], findings: status === 'PASS' ? [] : findings,
-      summary: arbitration?.notes ?? arbitration?.directive ?? arbitration?.question ?? arbitration?.reason ??
-        reviews.find(r => r.status === status)?.summary ?? anchor.summary,
+      summary: arbiterUnavailableFallback
+        ? `Arbiter unavailable; enforcing ${findings.length} evidenced P1 finding(s) as REWORK.`
+        : arbitration?.notes ?? arbitration?.directive ?? arbitration?.question ?? arbitration?.reason ??
+          reviews.find(r => r.status === status)?.summary ?? anchor.summary,
       excerpt: status === 'PASS' ? undefined : arbitration?.directive ?? objections.find(r => r.excerpt)?.excerpt,
       severity_gated: reviews.some(r => r.severity_gated), sidecar_findings: soft,
+      ...(sameFamilyReview ? { same_family_review: true } : {}),
       usage: sumUsages(reviews.map(r => r.usage)),
       panel: { mode: policy.mode, seats, reviews, ...(arbitration && { arbitration }) } };
   };
