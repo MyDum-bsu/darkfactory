@@ -219,7 +219,7 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
 
   async function allowEffect(taskId, state, epoch, seen) {
     if (!pilot) return;
-    const root = seen ?? await rootOf(taskId);
+    const root = seen ?? await withTransientRetry(() => rootOf(taskId));
     if (!pilotScopeMatches(root, pilot.scope) || root.task.state !== state ||
         (epoch !== undefined && root.task.epoch !== epoch) ||
         (state === 'claimed' && !(Date.parse(root.task.claim?.until) > Date.now()))) {
@@ -230,7 +230,7 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
 
   async function project(taskId, epoch, phase, sha) {
     requireRole(role, 'complete');
-    const root = await rootOf(taskId);
+    const root = await withTransientRetry(() => rootOf(taskId));
     const change = pilotProjection({ phase, epoch, sha }, root, pilot.scope);
     if (!change) return;
     await pilot.assertOpen();

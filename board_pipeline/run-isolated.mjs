@@ -1305,7 +1305,7 @@ async function execute() {
     const timer = setInterval(() => {
       renewal = renewal.then(() => { if (!lost) return port.verifyHeld(attempt.task_id, attempt.epoch); })
         .catch(error => { if (isDefinitiveClaimLoss(error)) lost = true; });
-    }, 20_000);
+    }, 120_000);
     try {
       // VS-5.2: единый сигнал попытки для Stage/Foreman — kill-switch, живая
       // lease (verifyHeld/epoch), фазовые бюджеты и общий deadline. Создание —

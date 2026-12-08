@@ -724,3 +724,20 @@ test('boardTransientRetry passes success through and applies the injected backof
   await assert.rejects(boardTransientRetry(definitive, { backoffMs: [1], sleep }), /claim_lost/);
   assert.equal(waits.length, 4, 'definitive loss never waits for a retry');
 });
+
+test('guardTask recovers from transient fetch failed while failing closed on pilot_route_revoked', async () => {
+  const { handle, drops } = syntheticLeaseBoard();
+  const port = nativeBoardPort(handle, {
+    channel: 'ch',
+    ...FAST_RETRY,
+    pilot: {
+      project: 'p',
+      scope: { channel: 'ch', owner: 'local:user:t', label: { key: 'queue', value: 'x' }, repoId: undefined, profileId: undefined, finish: 'verified' },
+      assertOpen: async () => {},
+    },
+  });
+  const claim = await port.claim('task-1', {});
+  drops.thread = 3;
+  await port.guardTask('task-1', claim.epoch);
+  await assert.rejects(port.guardTask('task-1', claim.epoch + 1), /pilot_route_revoked/);
+});
