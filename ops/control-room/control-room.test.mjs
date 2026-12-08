@@ -4175,3 +4175,241 @@ test('V21-03: classifyRepoSlots handles null options, tilde/whitespace worktrees
   assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
   assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].taskIds, ['501', '502']);
 });
+
+test('V21-03: live bb thread environmentPath and environment.path resolve ephemeral worktrees end-to-end and fail closed on conflicts', async t => {
+  // Exact production bb thread-list shape (environmentPath) without synthetic detail.worktree or board worktree.
+  const direct = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { id: 'thr-1', environmentPath: '/srv/r-t1' },
+      { id: 'thr-2', environmentPath: '/srv/r-t2' },
+    ],
+  });
+  assert.deepEqual(direct.multiWriterWarnings, []);
+  assert.equal(direct.disjointParallelSlots.length, 1);
+  assert.deepEqual(direct.disjointParallelSlots[0].slots, [
+    { taskId: '1', worktree: '/srv/r-t1', allowedPaths: ['src/a.mjs'] },
+    { taskId: '2', worktree: '/srv/r-t2', allowedPaths: ['src/b.mjs'] },
+  ]);
+
+  // Nested bb thread-show environment.path and snake_case environment_path also resolve,
+  // including when environmentPath is explicitly null on a thread object.
+  const nestedEnv = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { id: 'thr-1', environmentPath: null, environment: { path: '/srv/r-t1' } },
+      { id: 'thr-2', environment_path: '/srv/r-t2' },
+    ],
+  });
+  assert.deepEqual(nestedEnv.multiWriterWarnings, []);
+  assert.equal(nestedEnv.disjointParallelSlots.length, 1);
+  assert.deepEqual(nestedEnv.disjointParallelSlots[0].slots.map(s => s.worktree), ['/srv/r-t1', '/srv/r-t2']);
+
+  // Exact threadId match wins over an earlier archived thread sharing task_id, and
+  // threadId is also resolved from Board task or phase events when tree.worker is absent.
+  const exactThread = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+    { taskId: '2', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+  ], {
+    tasks: [
+      { task_id: '1', thread_id: 'thr-1-new', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs' } },
+    ],
+    events: [
+      { kind: 'phase', task_id: '2', detail: { threadId: 'thr-2-new' } },
+    ],
+    threads: [
+      { id: 'thr-1-old', task_id: '1', environmentPath: '/srv/r-t2' },
+      { id: 'thr-1-new', task_id: '1', environmentPath: '/srv/r-t1' },
+      { id: 'thr-2-new', environmentPath: '/srv/r-t2' },
+    ],
+  });
+  assert.deepEqual(exactThread.multiWriterWarnings, []);
+  assert.equal(exactThread.disjointParallelSlots.length, 1);
+  assert.deepEqual(exactThread.disjointParallelSlots[0].slots.map(s => s.worktree), ['/srv/r-t1', '/srv/r-t2']);
+
+  // Unique task_id match works when thread carries an id and worker.threadId is omitted.
+  const taskIdWithThreadId = aggregator.classifyRepoSlots([
+    { taskId: '10', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+    { taskId: '20', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { id: 'thr-10', task_id: '10', environmentPath: '/srv/r-t10' },
+      { id: 'thr-20', task_id: '20', environmentPath: '/srv/r-t20' },
+    ],
+  });
+  assert.deepEqual(taskIdWithThreadId.multiWriterWarnings, []);
+  assert.equal(taskIdWithThreadId.disjointParallelSlots.length, 1);
+
+  // Live thread environmentPath overrides a shared static base worktree label on Board cards
+  // and works in full snapshot() with phase events lacking detail.worktree.
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => [
+      { task_id: '601', state: 'claimed', title: 'Wave A', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+      { task_id: '602', state: 'claimed', title: 'Wave B', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs' } },
+    ],
+    bbThreadsProvider: async () => [
+      { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+      { id: 'thr-602', status: 'running', environmentPath: '/srv/repo-wave-t602' },
+    ],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '601',
+    attempt_id: 'att-601',
+    epoch: 1,
+    ts: '2026-01-01T00:00:00.000Z',
+    detail: { threadId: 'thr-601' },
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '602',
+    attempt_id: 'att-602',
+    epoch: 1,
+    ts: '2026-01-01T00:00:01.000Z',
+    detail: { threadId: 'thr-602' },
+  });
+  const liveSnap = await server.snapshot();
+  assert.deepEqual(liveSnap.repoSlots.multiWriterWarnings, []);
+  assert.equal(liveSnap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(liveSnap.repoSlots.disjointParallelSlots[0].slots, [
+    { taskId: '601', worktree: '/srv/repo-wave-t601', allowedPaths: ['src/a.mjs'] },
+    { taskId: '602', worktree: '/srv/repo-wave-t602', allowedPaths: ['src/b.mjs'] },
+  ]);
+
+  // Controller slot registry with attempt.json threadId + Board allowed_paths (no Board worktree) + live BB threads.
+  const root = await mkdtemp(join(tmpdir(), 'cr-v21-live-slots-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = join(root, 'registry');
+  await mkdir(registry, { mode: 0o700 });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const sha = 'b'.repeat(40);
+  for (const [idx, taskId] of ['701', '702'].entries()) {
+    const dir = join(root, `slot-${idx}`);
+    await mkdir(dir);
+    const { dev, ino } = await lstat(dir);
+    await writeFile(join(registry, `${hash(dir)}.json`), JSON.stringify({ state: dir, device: dev, inode: ino }));
+    await writeFile(join(dir, 'attempt.json'), JSON.stringify({
+      taskId,
+      attemptId: `att-${taskId}`,
+      epoch: 1,
+      phase: 'working',
+      threadId: `thr-${taskId}`,
+      sha,
+      contract: { repo_id: 'repo-live-reg' },
+    }));
+  }
+  const regControl = createControlRoomAggregator({
+    stateDir: join(root, 'slot-0'),
+    slotRegistryDir: registry,
+    boardTasksProvider: async () => [
+      { task_id: '701', state: 'claimed', labels: { repo_id: 'repo-live-reg', allowed_paths: 'ops/a.mjs' } },
+      { task_id: '702', state: 'claimed', labels: { repo_id: 'repo-live-reg', allowed_paths: 'ops/b.mjs' } },
+    ],
+    bbThreadsProvider: async () => [
+      { id: 'thr-701', status: 'running', environmentPath: '/srv/live-reg-t701' },
+      { id: 'thr-702', status: 'running', environment: { path: '/srv/live-reg-t702' } },
+    ],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  const regSnap = await regControl.snapshot();
+  assert.deepEqual(regSnap.repoSlots.multiWriterWarnings, []);
+  assert.equal(regSnap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(regSnap.repoSlots.disjointParallelSlots[0].slots.map(s => s.worktree), [
+    '/srv/live-reg-t701',
+    '/srv/live-reg-t702',
+  ]);
+
+  // Fail-closed cases on live thread metadata:
+  // 1) shared environmentPath, 2) starting thread with environment: null,
+  // 3) invalid empty environmentPath overriding fallback, 4) stale thread with different id
+  // when worker.threadId is missing from threads, 5) ambiguous task_id threads without threadId.
+  const liveFailCases = [
+    {
+      name: 'shared environmentPath',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1', environmentPath: '/srv/r-shared' },
+          { id: 'thr-2', environmentPath: '/srv/r-shared' },
+        ],
+      },
+    },
+    {
+      name: 'starting thread with null environment',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1', environmentPath: '/srv/r-t1' },
+          { id: 'thr-2', environment: null },
+        ],
+      },
+    },
+    {
+      name: 'empty environmentPath fails closed without falling back to board label',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        tasks: [
+          { task_id: '1', labels: { repo_id: 'r', worktree: '/srv/r-t1' } },
+          { task_id: '2', labels: { repo_id: 'r', worktree: '/srv/r-t2' } },
+        ],
+        threads: [
+          { id: 'thr-1', environmentPath: '' },
+          { id: 'thr-2', environmentPath: '/srv/r-t2' },
+        ],
+      },
+    },
+    {
+      name: 'stale thread with different id cannot satisfy missing worker.threadId',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1-new' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1-old', task_id: '1', environmentPath: '/srv/r-t1' },
+          { id: 'thr-2', environmentPath: '/srv/r-t2' },
+        ],
+      },
+    },
+    {
+      name: 'ambiguous task_id threads without worker.threadId',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1a', task_id: '1', environmentPath: '/srv/r-t1a' },
+          { id: 'thr-1b', task_id: '1', environmentPath: '/srv/r-t1b' },
+          { id: 'thr-2', task_id: '2', environmentPath: '/srv/r-t2' },
+        ],
+      },
+    },
+  ];
+  for (const tc of liveFailCases) {
+    const res = aggregator.classifyRepoSlots(tc.trees, tc.options);
+    assert.deepEqual(res.disjointParallelSlots, [], `expected empty disjointParallelSlots for ${tc.name}`);
+    assert.equal(res.multiWriterWarnings.length, 1, `expected hard warning for ${tc.name}`);
+  }
+});

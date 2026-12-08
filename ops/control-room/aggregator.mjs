@@ -68,7 +68,16 @@ const MAX_BODY_BYTES = 0; // тело не читается никогда (GET/
 
 const ACTIVE_WRITER_STATUSES = new Set(['running', 'rework']);
 const SCOPE_FIELD_KEYS = Object.freeze(['allowed_paths', 'allowedPaths', 'scope']);
-const WORKTREE_FIELD_KEYS = Object.freeze(['worktree', 'worktreePath', 'worktree_path']);
+const WORKTREE_FIELD_KEYS = Object.freeze([
+  'worktree',
+  'worktreePath',
+  'worktree_path',
+  'environmentPath',
+  'environment_path',
+]);
+const THREAD_ID_KEYS = Object.freeze(['threadId', 'thread_id', 'bb_thread_id', 'bbThreadId']);
+const THREAD_MATCH_ID_KEYS = Object.freeze(['id', 'threadId', 'thread_id']);
+const THREAD_MATCH_TASK_KEYS = Object.freeze(['task_id', 'taskId', 'card_id', 'cardId']);
 const WORKTREE_FORBIDDEN_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\\~]/;
 
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -86,7 +95,7 @@ function readFirstOwn(sources, keys) {
   for (const obj of sources) {
     if (!isPlainObject(obj)) continue;
     for (const key of keys) {
-      if (Object.hasOwn(obj, key) && obj[key] !== undefined) return obj[key];
+      if (Object.hasOwn(obj, key) && obj[key] != null) return obj[key];
     }
   }
   return undefined;
@@ -161,21 +170,45 @@ function threadMatchesKey(item, keys, expected) {
   return false;
 }
 
-function findMatchingThread(threadList, taskId, threadId) {
-  if (!taskId) return null;
+function findThreadById(threadList, threadId) {
   for (const item of threadList) {
-    if (!isPlainObject(item)) continue;
-    if (threadMatchesKey(item, ['id', 'threadId', 'thread_id'], threadId)) return item;
-    if (threadMatchesKey(item, ['task_id', 'taskId', 'card_id', 'cardId'], taskId)) return item;
+    if (isPlainObject(item) && threadMatchesKey(item, THREAD_MATCH_ID_KEYS, threadId)) return item;
   }
   return null;
+}
+
+function findMatchingThread(threadList, taskId, threadId) {
+  if (!taskId) return null;
+  if (threadId) {
+    const byId = findThreadById(threadList, threadId);
+    if (byId !== null) return byId;
+  }
+  let match = null;
+  for (const item of threadList) {
+    if (!isPlainObject(item)) continue;
+    if (threadId && readFirstOwn([item], THREAD_MATCH_ID_KEYS) != null) continue;
+    if (!threadMatchesKey(item, THREAD_MATCH_TASK_KEYS, taskId)) continue;
+    if (match !== null) return null;
+    match = item;
+  }
+  return match;
+}
+
+function resolveWorktree(liveSources, thread, fallbackSources) {
+  const fromLive = readFirstOwn(liveSources, WORKTREE_FIELD_KEYS);
+  if (fromLive != null) return fromLive;
+  const fromThread = readFirstOwn([thread], WORKTREE_FIELD_KEYS);
+  if (fromThread != null) return fromThread;
+  const fromEnv = isPlainObject(thread) ? readFirstOwn([thread.environment], ['path']) : undefined;
+  if (fromEnv != null) return fromEnv;
+  return readFirstOwn(fallbackSources, WORKTREE_FIELD_KEYS);
 }
 
 function resolveWriterMetadata(tree, { taskList, eventList, threadList, repoKey }) {
   const taskId = readTaskId(tree.taskId);
   const boardTask = findMatchingBoardTask(taskList, taskId, repoKey);
   const eventSources = collectTaskEventSources(eventList, taskId, repoKey, tree);
-  const threadId = isPlainObject(tree.worker) ? readTaskId(tree.worker.threadId) : null;
+  const threadId = readTaskId(readFirstOwn([tree.worker, tree, ...eventSources, boardTask], THREAD_ID_KEYS));
   const thread = findMatchingThread(threadList, taskId, threadId);
   const boardLabels = isPlainObject(boardTask) ? boardTask.labels : null;
 
@@ -183,9 +216,10 @@ function resolveWriterMetadata(tree, { taskList, eventList, threadList, repoKey 
     [tree, tree.labels, tree.slot, boardTask, boardLabels, ...eventSources],
     SCOPE_FIELD_KEYS,
   );
-  const rawWorktree = readFirstOwn(
-    [tree, tree.slot, tree.worker, ...eventSources, thread, tree.labels, boardTask, boardLabels],
-    WORKTREE_FIELD_KEYS,
+  const rawWorktree = resolveWorktree(
+    [tree, tree.slot, tree.worker, ...eventSources],
+    thread,
+    [tree.labels, boardTask, boardLabels],
   );
   return { taskId, scope, worktree: normalizeWorktreePath(rawWorktree) };
 }

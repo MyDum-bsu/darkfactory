@@ -46,5 +46,5 @@ Wave V21 operationalizes bounded multi-writer parallelism inside the canonical p
 ### 6. Disjoint-Aware Control Room Visibility (`ops/control-room/aggregator.mjs`)
 
 - `classifyRepoSlots` imports `areScopesDisjoint` from `board_pipeline/scope-disjoint.mjs` to evaluate concurrent active writers (`running` / `rework`) per `repo_id`.
-- When `>= 2` active tasks run on one `repo_id`, Control Room suppresses false `multiWriterWarnings` and reports them under `repoSlots.disjointParallelSlots` only when every concurrent pair has proven disjoint `allowed_paths` (excluding hot-core paths) and distinct, non-nested worktree paths.
+- When `>= 2` active tasks run on one `repo_id`, Control Room suppresses false `multiWriterWarnings` and reports them under `repoSlots.disjointParallelSlots` only when every concurrent pair has proven disjoint `allowed_paths` (excluding hot-core paths) and distinct, non-nested worktree paths (observed from live controller events/slots, BB thread `environmentPath` / `environment.path`, or fallback task metadata).
 - Any overlapping scope, hot-core touch, missing/invalid scope, or shared/nested/missing worktree fails closed with a hard entry in `repoSlots.multiWriterWarnings`.
