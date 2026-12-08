@@ -3801,3 +3801,338 @@ compute_vms:
     assert.equal(snap.finops.totals.api_spend_eur, 0.905);
   });
 });
+
+// --- V21-03: Disjoint-aware multi-writer repo slot visibility ----------------
+
+test('V21-03: classifyRepoSlots handles empty, single-writer, and terminal trees cleanly', () => {
+  assert.equal(typeof aggregator.classifyRepoSlots, 'function');
+  const empty = aggregator.classifyRepoSlots([]);
+  assert.deepEqual(empty, {
+    defaultMaxPerRepo: 1,
+    activeByRepo: {},
+    disjointParallelSlots: [],
+    multiWriterWarnings: [],
+  });
+  assert.deepEqual(aggregator.classifyRepoSlots(null), empty);
+
+  const singleAndTerminal = aggregator.classifyRepoSlots([
+    { taskId: '10', repoId: 'repo-alpha', status: 'running' },
+    { taskId: '11', repoId: 'repo-alpha', status: 'done' },
+    { taskId: '12', repoId: 'repo-alpha', status: 'hold' },
+  ]);
+  assert.deepEqual(singleAndTerminal.activeByRepo, { 'repo-alpha': 1 });
+  assert.deepEqual(singleAndTerminal.disjointParallelSlots, []);
+  assert.deepEqual(singleAndTerminal.multiWriterWarnings, []);
+});
+
+test('V21-03: snapshot classifies proven pairwise-disjoint distinct-worktree writers into disjointParallelSlots with zero false warnings', async () => {
+  const tasks = [
+    {
+      task_id: '101',
+      state: 'claimed',
+      title: 'Worker A',
+      labels: { repo_id: 'repo-alpha', allowed_paths: 'src/a.mjs,docs/a.md', worktree: '/srv/repo-alpha-t101' },
+    },
+    {
+      task_id: '102',
+      state: 'claimed',
+      title: 'Worker B',
+      labels: { repo_id: 'repo-alpha', allowed_paths: 'src/b/', worktree: '/srv/repo-alpha-t102' },
+    },
+    {
+      task_id: '103',
+      state: 'claimed',
+      title: 'Worker C',
+      labels: { repo_id: 'repo-alpha', allowed_paths: 'tests/c.test.mjs', worktree: '/srv/repo-alpha-t103' },
+    },
+    {
+      task_id: '201',
+      state: 'claimed',
+      title: 'Single Writer Beta',
+      labels: { repo_id: 'repo-beta' },
+    },
+  ];
+  await withServer({
+    boardTasksProvider: async () => tasks,
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  }, async (_server, base) => {
+    const snap = JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
+    assert.equal(snap.repoSlots.defaultMaxPerRepo, 1);
+    assert.deepEqual(snap.repoSlots.activeByRepo, { 'repo-alpha': 3, 'repo-beta': 1 });
+    assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+    assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+    const entry = snap.repoSlots.disjointParallelSlots[0];
+    assert.equal(entry.repoId, 'repo-alpha');
+    assert.equal(entry.count, 3);
+    assert.deepEqual(entry.taskIds, ['101', '102', '103']);
+    assert.deepEqual(entry.slots, [
+      { taskId: '101', worktree: '/srv/repo-alpha-t101', allowedPaths: ['src/a.mjs', 'docs/a.md'] },
+      { taskId: '102', worktree: '/srv/repo-alpha-t102', allowedPaths: ['src/b/'] },
+      { taskId: '103', worktree: '/srv/repo-alpha-t103', allowedPaths: ['tests/c.test.mjs'] },
+    ]);
+  });
+});
+
+test('V21-03: snapshot reads ephemeral worktrees from live events when Board task has allowed_paths', async () => {
+  const tasks = [
+    { task_id: '301', state: 'claimed', title: 'Disjoint 1', labels: { repo_id: 'repo-ev', allowed_paths: 'ops/a.mjs' } },
+    { task_id: '302', state: 'claimed', title: 'Disjoint 2', labels: { repo_id: 'repo-ev', allowed_paths: 'ops/b.mjs' } },
+  ];
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => tasks,
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '301',
+    attempt_id: 'att-301',
+    epoch: 1,
+    ts: '2026-01-01T00:00:00.000Z',
+    detail: { repo_id: 'repo-ev', worktree: '/srv/wt-t301' },
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '302',
+    attempt_id: 'att-302',
+    epoch: 1,
+    ts: '2026-01-01T00:00:01.000Z',
+    detail: { repo_id: 'repo-ev', worktree: '/srv/wt-t302' },
+  });
+  const snap = await server.snapshot();
+  assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.equal(snap.repoSlots.disjointParallelSlots[0].repoId, 'repo-ev');
+  assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].taskIds, ['301', '302']);
+});
+
+test('V21-03: multiWriterWarnings fails closed on overlap, hot-core touch, invalid/missing scope, or shared/missing worktree', async () => {
+  const failCases = [
+    {
+      name: 'exact scope overlap',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'prefix directory overlap',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/sub/file.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'partial overlap in 3-way batch',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b/', worktree: '/srv/wt-2' } },
+        { task_id: '3', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b/nested.mjs', worktree: '/srv/wt-3' } },
+      ],
+    },
+    {
+      name: 'hot-core file touch (package.json)',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'package.json', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/other.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'hot-core parent directory touch (board_pipeline/)',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'board_pipeline/', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'docs/ARCHITECTURE.md', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'missing allowed_paths on one task',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'invalid allowed_paths (traversal / glob / empty)',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: '../escape.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'glob wildcard in allowed_paths',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/*.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'docs/a.md', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'shared worktree exact match',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-shared' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-shared' } },
+      ],
+    },
+    {
+      name: 'shared worktree via trailing slash and dot segment',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-shared/' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/./wt-shared' } },
+      ],
+    },
+    {
+      name: 'nested worktree paths',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt/sub' } },
+      ],
+    },
+    {
+      name: 'mixed absolute and relative worktree paths',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: 'wt-2' } },
+      ],
+    },
+    {
+      name: 'missing worktree on one task',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs' } },
+      ],
+    },
+    {
+      name: 'invalid worktree with parent traversal',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/../wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+  ];
+
+  for (const tc of failCases) {
+    const server = createControlRoomAggregator({
+      port: 0,
+      boardTasksProvider: async () => tc.tasks,
+      telemetryProvider: async () => null,
+      modelsProvider: null,
+      finopsProvider: null,
+    });
+    const snap = await server.snapshot();
+    assert.deepEqual(snap.repoSlots.disjointParallelSlots, [], `disjointParallelSlots must be empty for ${tc.name}`);
+    assert.equal(snap.repoSlots.multiWriterWarnings.length, 1, `expected hard warning for ${tc.name}`);
+    assert.ok(snap.repoSlots.multiWriterWarnings[0].includes('r'), `warning must name repo for ${tc.name}`);
+  }
+});
+
+test('V21-03: mixed multi-repo snapshot separates safe disjoint repos from failing repos and catches case-variant repo aliases', async () => {
+  const tasks = [
+    { task_id: '1', state: 'claimed', labels: { repo_id: 'repo-safe', allowed_paths: 'src/a.mjs', worktree: '/srv/safe-t1' } },
+    { task_id: '2', state: 'claimed', labels: { repo_id: 'repo-safe', allowed_paths: 'src/b.mjs', worktree: '/srv/safe-t2' } },
+    { task_id: '3', state: 'claimed', labels: { repo_id: 'repo-bad', allowed_paths: 'src/x.mjs', worktree: '/srv/bad-t3' } },
+    { task_id: '4', state: 'claimed', labels: { repo_id: 'repo-bad', allowed_paths: 'src/x.mjs', worktree: '/srv/bad-t4' } },
+    { task_id: '5', state: 'claimed', labels: { repo_id: 'Repo-Alias', allowed_paths: 'src/a.mjs', worktree: '/srv/alias-t5' } },
+    { task_id: '6', state: 'claimed', labels: { repo_id: 'repo-alias', allowed_paths: 'src/a.mjs', worktree: '/srv/alias-t6' } },
+  ];
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => tasks,
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  const snap = await server.snapshot();
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.equal(snap.repoSlots.disjointParallelSlots[0].repoId, 'repo-safe');
+  assert.equal(snap.repoSlots.multiWriterWarnings.length, 2);
+  assert.ok(snap.repoSlots.multiWriterWarnings.some(msg => msg.includes('repo-bad')));
+  assert.ok(snap.repoSlots.multiWriterWarnings.some(msg => msg.toLowerCase().includes('repo-alias')));
+
+  // Repeated snapshot invocation remains identical and deterministic.
+  const snap2 = await server.snapshot();
+  assert.deepEqual(snap2.repoSlots, snap.repoSlots);
+});
+
+test('V21-03: classifyRepoSlots handles null options, tilde/whitespace worktrees, duplicate taskIds, and controller slot registries', async t => {
+  assert.deepEqual(aggregator.classifyRepoSlots([], null), {
+    defaultMaxPerRepo: 1,
+    activeByRepo: {},
+    disjointParallelSlots: [],
+    multiWriterWarnings: [],
+  });
+  assert.deepEqual(aggregator.classifyRepoSlots(undefined, 'invalid'), {
+    defaultMaxPerRepo: 1,
+    activeByRepo: {},
+    disjointParallelSlots: [],
+    multiWriterWarnings: [],
+  });
+
+  // Tilde worktree and untrimmed whitespace worktree fail closed.
+  for (const badWorktrees of [['~/wt-1', '/home/u/wt-2'], [' /srv/wt-1', '/srv/wt-2']]) {
+    const res = aggregator.classifyRepoSlots([
+      { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: badWorktrees[0] },
+      { taskId: '2', repoId: 'r', status: 'rework', allowed_paths: 'src/b.mjs', worktree: badWorktrees[1] },
+    ]);
+    assert.deepEqual(res.disjointParallelSlots, []);
+    assert.equal(res.multiWriterWarnings.length, 1);
+  }
+
+  // Duplicate taskId on same repo fails closed even with disjoint scopes and distinct worktrees.
+  const dup = aggregator.classifyRepoSlots([
+    { taskId: '7', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' },
+    { taskId: '7', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' },
+  ]);
+  assert.deepEqual(dup.disjointParallelSlots, []);
+  assert.equal(dup.multiWriterWarnings.length, 1);
+
+  // Empty hotCorePaths override fails closed.
+  const emptyHot = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' },
+    { taskId: '2', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' },
+  ], { hotCorePaths: [] });
+  assert.deepEqual(emptyHot.disjointParallelSlots, []);
+  assert.equal(emptyHot.multiWriterWarnings.length, 1);
+
+  // Controller slot registry with two active slots on one repo + disjoint Board metadata.
+  const root = await mkdtemp(join(tmpdir(), 'cr-v21-slots-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = join(root, 'registry');
+  await mkdir(registry, { mode: 0o700 });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const sha = 'a'.repeat(40);
+  for (const [idx, taskId] of ['501', '502'].entries()) {
+    const dir = join(root, `slot-${idx}`);
+    await mkdir(dir);
+    const { dev, ino } = await lstat(dir);
+    await writeFile(join(registry, `${hash(dir)}.json`), JSON.stringify({ state: dir, device: dev, inode: ino }));
+    await writeFile(join(dir, 'attempt.json'), JSON.stringify({
+      taskId,
+      attemptId: `att-${taskId}`,
+      epoch: 1,
+      phase: 'working',
+      sha,
+      contract: { repo_id: 'repo-reg' },
+    }));
+  }
+  const control = createControlRoomAggregator({
+    stateDir: join(root, 'slot-0'),
+    slotRegistryDir: registry,
+    boardTasksProvider: async () => [
+      { task_id: '501', state: 'claimed', labels: { repo_id: 'repo-reg', allowed_paths: 'ops/a.mjs', worktree: '/srv/reg-t501' } },
+      { task_id: '502', state: 'claimed', labels: { repo_id: 'repo-reg', allowed_paths: 'ops/b.mjs', worktree: '/srv/reg-t502' } },
+    ],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  const snap = await control.snapshot();
+  assert.deepEqual(snap.repoSlots.activeByRepo, { 'repo-reg': 2 });
+  assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].taskIds, ['501', '502']);
+});

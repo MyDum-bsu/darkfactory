@@ -9,6 +9,7 @@
 //     --repo-id R --profile P --finish verified|deployed \
 //     (--spec-digest HEX64 | --brief FILE) \
 //     (--policy-digest HEX64 | --policy FILE) \
+//     [--contract-digest HEX64] \
 //     [--field-mode MODE] [--task-plan PLAN] \
 //     [--label k=v ...] [--ticket ID] [--supersedes TASK | --allow-duplicate-ticket]
 //     [--worktree DIR] [--memory-dir DIR] \
@@ -59,7 +60,7 @@ function validateAllowedPathsLabel(value) {
 // Контрактные метки и ключи проверенных CLI-путей: произвольный --label их
 // не переопределяет (иначе в Board уйдёт путь без проверки).
 const RESERVED_LABELS = new Set(
-  ['spec_digest', 'policy_digest', 'repo_id', 'profile_id', 'finish',
+  ['spec_digest', 'policy_digest', 'contract_digest', 'repo_id', 'profile_id', 'finish',
     'memory_dir', 'ledger_path', 'worktree', 'ticket', 'supersedes', 'l1_profile']);
 
 function fail(code) { throw new Error(code); }
@@ -455,6 +456,12 @@ export async function buildEnqueuePlan(values, deps = {}) {
       if (handoff === undefined) fail('handoff_required');
     }
   }
+  if (values['contract-digest'] !== undefined) {
+    if (typeof values['contract-digest'] !== 'string' || !HEX64.test(values['contract-digest'])) {
+      fail('contract_digest_invalid');
+    }
+    extra.contract_digest = values['contract-digest'];
+  }
   if (values.ticket !== undefined) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(values.ticket)) fail('ticket_invalid');
     extra.ticket = values.ticket;
@@ -607,6 +614,7 @@ export async function runEnqueue(argv, deps = {}) {
     'repo-id': { type: 'string' }, profile: { type: 'string' }, finish: { type: 'string' },
     'spec-digest': { type: 'string' }, brief: { type: 'string' },
     'policy-digest': { type: 'string' }, policy: { type: 'string' },
+    'contract-digest': { type: 'string', multiple: true },
     'digest-version': { type: 'string' },
     label: { type: 'string', multiple: true }, ticket: { type: 'string' },
     supersedes: { type: 'string' }, 'allow-duplicate-ticket': { type: 'boolean' },
@@ -625,6 +633,8 @@ export async function runEnqueue(argv, deps = {}) {
   if (values.brief !== undefined && values.text !== undefined) {
     fail('brief_text_conflict: pass either --brief or --text, not both');
   }
+  if (values['contract-digest']?.length > 1) fail('contract_digest_invalid');
+  values['contract-digest'] = values['contract-digest']?.[0];
   for (const flag of ['field-mode', 'task-plan']) {
     if (values[flag]?.length > 1) fail(`${flag}_duplicate`);
     values[flag] = values[flag]?.[0];
