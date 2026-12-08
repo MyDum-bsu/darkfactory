@@ -235,6 +235,49 @@ async function readWeeklyAuditEvidence(path) {
 
 // --- агрегатор -----------------------------------------------------------------
 
+
+export async function readSkillCatalogStatus(statusPath) {
+  if (typeof statusPath !== "string" || !statusPath.trim()) return null;
+  try {
+    const raw = await readFile(statusPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { ok: false, status: "invalid" };
+    const clusters = {};
+    if (parsed.clusters && typeof parsed.clusters === "object") {
+      for (const [k, v] of Object.entries(parsed.clusters)) {
+        if (typeof v === "number" && Number.isFinite(v)) clusters[String(k).slice(0, 40)] = v;
+      }
+    }
+    const lastCommits = Array.isArray(parsed.lastCommits)
+      ? parsed.lastCommits.slice(0, 5).map(c => ({
+          sha: String(c?.sha ?? "").slice(0, 12),
+          date: String(c?.date ?? "").slice(0, 16),
+          subject: sanitizeTerminalText(String(c?.subject ?? "")).slice(0, 100),
+        }))
+      : [];
+    return {
+      ok: Boolean(parsed.ok),
+      status: parsed.ok ? "ok" : "degraded",
+      host: sanitizeTerminalText(String(parsed.host ?? "")).slice(0, 40),
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+      shortHead: String(parsed.shortHead ?? "").slice(0, 12),
+      activeCount: Number.isSafeInteger(parsed.activeCount) ? parsed.activeCount : 0,
+      activeLimit: Number.isSafeInteger(parsed.activeLimit) ? parsed.activeLimit : 12,
+      libraryCount: Number.isSafeInteger(parsed.libraryCount) ? parsed.libraryCount : 0,
+      clusters,
+      syncOk: Boolean(parsed.syncOk),
+      lintOk: Boolean(parsed.lintOk),
+      error: parsed.syncError || parsed.lintError
+        ? redact(String(parsed.syncError || parsed.lintError), 240)
+        : null,
+      lastCommits,
+    };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { ok: false, status: "unavailable" };
+    return { ok: false, status: "invalid", error: redact(String(error?.message ?? error), 200) };
+  }
+}
+
 export function createControlRoomAggregator({
   port = DEFAULT_PORT,
   host = '127.0.0.1',
@@ -264,6 +307,7 @@ export function createControlRoomAggregator({
   ownerActions = null,
   killSwitchPath = null,
   weeklyAuditPath = null,
+  skillCatalogStatusPath = null,
   snapshotCacheTtlMs = 0,
 } = {}) {
   stateDirs = [...new Set([stateDir, ...stateDirs, ...projects.map(p => p.state)].filter(Boolean))];
@@ -462,6 +506,12 @@ export function createControlRoomAggregator({
     }
 
     const weekly = await readWeeklyAuditEvidence(weeklyAuditPath);
+    const skillCatalog = await readSkillCatalogStatus(skillCatalogStatusPath);
+    if (skillCatalog && skillCatalog.ok === false && skillCatalog.status !== 'unavailable') {
+      systemRows.push(advisory('catalog:health', 'catalog_health', 'Check agent-catalog sync/lint',
+        'Skill catalog sync or linter reported an error; active symlinks were kept safe.',
+        skillCatalog.error || skillCatalog.status, 'warning'));
+    }
     if (weekly.evidence) {
       systemRows.push(advisory('evolution:weekly', 'evolution_digest', 'Review weekly evolution evidence',
         'A saved weekly evolution report has pending evidence for owner review.', weekly.evidence));
@@ -492,6 +542,7 @@ export function createControlRoomAggregator({
       fleetTelemetry,
       models,
       finops,
+      ...(skillCatalog ? { skillCatalog } : {}),
       eventsTail: ring.slice(-50),
       attemptsTracked: attempts.size,
       ...(weekly.diagnostic ? { weeklyAudit: { ok: false, error: weekly.diagnostic } } : {}),
@@ -922,7 +973,8 @@ export function parseControlRoomArgs(argv, env = process.env) {
     'finops-history': { type: 'string' },
     'kill-switch': { type: 'string' },
     'owner-write-token': { type: 'string' },
-    'weekly-audit': { type: 'string' } } });
+    'weekly-audit': { type: 'string' },
+    'skill-catalog-status': { type: 'string' } } });
   const workerStatePath = values['worker-state-file'] ?? values['cloud-state'] ??
     env.DF_WORKER_STATE_FILE ?? join(env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'),
       'darkfactory', 'cloud-worker-state.json');
@@ -990,7 +1042,8 @@ async function cli(argv) {
       process.env.DF_CONTROL_ROOM_WRITE_TOKEN ?? null,
     killSwitchPath: values['kill-switch'] ??
       process.env.DF_CONTROL_ROOM_KILL_SWITCH ?? null,
-    weeklyAuditPath: values['weekly-audit'] ?? null });
+    weeklyAuditPath: values['weekly-audit'] ?? null,
+    skillCatalogStatusPath: values['skill-catalog-status'] ?? process.env.DF_SKILL_CATALOG_STATUS ?? null });
   const { port: actual } = await aggregator.start();
   console.log(JSON.stringify({ control_room: 'listening', host: '127.0.0.1', port: actual,
     socket: socketPath, boardApi: observeBoard.boardUrl, boardChannels: channels,

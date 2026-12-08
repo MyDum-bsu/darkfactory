@@ -3801,3 +3801,27 @@ compute_vms:
     assert.equal(snap.finops.totals.api_spend_eur, 0.905);
   });
 });
+
+test('readSkillCatalogStatus parses healthy and degraded agent-catalog status JSON fail-closed', async () => {
+  const { readSkillCatalogStatus } = await import('./aggregator.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'cr-catalog-'));
+  try {
+    const missing = await readSkillCatalogStatus(join(dir, 'missing.json'));
+    assert.equal(missing.ok, false);
+    assert.equal(missing.status, 'unavailable');
+    const p = join(dir, 'status.json');
+    await writeFile(p, JSON.stringify({
+      ok: true, host: 'cloud-worker', updatedAt: '2026-12-08T07:20:00Z',
+      shortHead: '4567b3f', activeCount: 2, activeLimit: 12, libraryCount: 8,
+      clusters: { design: 7, research: 1 }, syncOk: true, lintOk: true,
+      lastCommits: [{ sha: '4567b3f', date: '2026-12-07', subject: 'init' }],
+    }));
+    const okRes = await readSkillCatalogStatus(p);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.activeCount, 2);
+    assert.equal(okRes.libraryCount, 8);
+    assert.deepEqual(okRes.clusters, { design: 7, research: 1 });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

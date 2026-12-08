@@ -162,6 +162,17 @@ function renderOpsSummary(snap) {
     opsMetric('Burn rate', burn ? `$${burn.toFixed(2)}/h` : '—', 'оценка активных воркеров', burn ? 'warn' : null),
     opsMetric('GCP credits', credits == null ? '—' : eur(credits), creditSources(snap.finops), credits ? 'ok' : null),
     opsMetric('Изоляция repo slots', `${slotCount}/repo ≤ 1`, warnings ? `${warnings} конфликт(а)` : 'по одному писателю', warnings ? 'bad' : 'ok'),
+    (() => {
+      const sc = snap.skillCatalog;
+      if (!sc || sc.status === 'unavailable') return opsMetric('Skill Catalog', '—', 'нет данных синка');
+      const cl = Object.entries(sc.clusters ?? {}).map(([k, v]) => `${k}:${v}`).join(' · ') || 'empty';
+      return opsMetric(
+        'Skill Catalog',
+        `${sc.activeCount}/${sc.activeLimit} act · ${sc.libraryCount} lib`,
+        `${cl} · ${sc.shortHead || '—'} · ${sc.lintOk ? 'lint ok' : 'LINT FAIL'}`,
+        sc.ok ? 'ok' : 'warn',
+      );
+    })(),
   );
 }
 
@@ -426,6 +437,18 @@ function renderStatus(snap) {
     chip('chip-drift', `drift: ${n} bb/thr_*: ${drift.bbThreadWorktrees?.length ?? 0}`, 'warn');
   } else {
     chip('chip-drift', 'drift: clean', 'ok');
+  }
+  const scChip = snap.skillCatalog;
+  if ($('chip-catalog')) {
+    if (!scChip || scChip.status === 'unavailable') {
+      chip('chip-catalog', 'catalog —', 'dim');
+    } else {
+      chip(
+        'chip-catalog',
+        `catalog ${scChip.activeCount}/${scChip.activeLimit} · ${scChip.libraryCount} lib`,
+        scChip.ok ? 'ok' : 'warn',
+      );
+    }
   }
   $('chip-ts').textContent = (snap.ts ?? '').slice(11, 19);
 }
