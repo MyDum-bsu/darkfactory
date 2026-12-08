@@ -422,14 +422,32 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
     );
   }
 
-  // Shell redirection, unsupported extensions, metacharacters, NBSP split-bypass, malformed JSON, and symlinked package.json reject fail-closed.
-  for (const badWt of ['wt-bad-pkg', 'wt-bad-tsx-pkg', 'wt-bad-ts-semicolon-pkg', 'wt-nbsp-pkg', 'wt-json-err', 'wt-link']) {
-    await assert.rejects(
-      buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at(badWt) }),
-      /proof_test_list_required/,
-      badWt,
-    );
-  }
+  // Shell redirection, NBSP split-bypass, malformed JSON, and symlinked package.json reject fail-closed.
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-bad-pkg') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-nbsp-pkg') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-json-err') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-link') }),
+    /proof_test_list_required/,
+  );
+  // Unsupported extensions (.tsx) and shell metacharacters in TS package.json scripts.test also reject fail-closed.
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-bad-tsx-pkg') }),
+    /proof_test_list_required/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-bad-ts-semicolon-pkg') }),
+    /proof_test_list_required/,
+  );
 
   // Invalid proofTests (traversal, flags, metacharacters, wildcards, bare extensions, non-JS/TS extensions) reject with proof_tests_invalid.
   for (const [name, proofTests] of [
@@ -487,7 +505,10 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   const multiCheckPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: multiCheckFile, worktree: at('wt') });
   assert.equal(multiCheckPlan.meta.l1Profile, 'node');
 
-  for (const wtName of ['wt-pkg', 'wt-pkg-ts', 'wt-pkg-mts-cts', 'wt-pkg-space', 'wt-pkg-ddash']) {
+  const pkgPlan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at('wt-pkg') });
+  assert.equal(pkgPlan.meta.l1Profile, 'node');
+
+  for (const wtName of ['wt-pkg-space', 'wt-pkg-ddash', 'wt-pkg-ts', 'wt-pkg-mts-cts']) {
     const plan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined, policy: bareFile, worktree: at(wtName) });
     assert.equal(plan.meta.l1Profile, 'node');
   }
