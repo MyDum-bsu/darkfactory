@@ -297,7 +297,7 @@ async function withScratchBoard(vb, check, spawnBoard) {
   let child, closed, timer;
   try {
     child = spawnBoard(vb, ['serve', '--port', '0', '--dir', dir, '--no-open', '--no-inspect'],
-      { env, cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
+      { env: { ...env }, cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
     closed = new Promise(resolve => child.once('close', resolve));
     const url = await new Promise((resolve, reject) => {
       timer = setTimeout(() => reject(new Error('scratch Board startup timed out')), 20_000);
@@ -310,7 +310,7 @@ async function withScratchBoard(vb, check, spawnBoard) {
         if (match && Number(match[2]) <= 65535 && match[2] !== '44100') resolve(match[1]);
       });
     });
-    await check(url, { env, cwd: dir });
+    await check(url, { env: { ...env }, cwd: dir });
   } finally {
     clearTimeout(timer);
     child?.kill('SIGKILL');

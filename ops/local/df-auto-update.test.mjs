@@ -1331,6 +1331,17 @@ test('successful Board smoke uses a disposable home and removes it; repeated run
   assert.equal(f.calls.filter(a => a.includes('@vercel/board@0.54.1')).length, 1);
 });
 
+test('Board smoke isolates check env even when spawnBoard mutates options.env', async t => {
+  const f = await boardFixture(t);
+  const origSpawn = f.deps.spawnBoard;
+  f.deps.spawnBoard = (vb, args, options) => {
+    options.env.NODE_V8_COVERAGE = '/tmp/injected-coverage';
+    return origSpawn(vb, args, options);
+  };
+  const updated = await f.run();
+  assert.equal(updated.status, 'updated', updated.error);
+});
+
 test('native Herdr updates require an idle window; hex only lists laptop models', async t => {
   const env = await fixture(t);
   const calls = [];
