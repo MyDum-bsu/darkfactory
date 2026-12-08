@@ -7,7 +7,9 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { loadFleet, launchProject, pollProject } from '../ops/factory-dispatch.mjs';
 import { buildWorkerTransport, readSubmissionEnvelope } from './run-transport.mjs';
 import { deterministicRuntimeId } from './worker-runtime.mjs';
+import * as dispatcherModule from './dispatcher.mjs';
 import { calculateSlotCapacity, createDispatcher, filterRunnableTasks, shouldQuarantineTask } from './dispatcher.mjs';
+import { areScopesDisjoint, touchesHotCore } from './scope-disjoint.mjs';
 
 const readyQueues = new Set(['a', 'b', 'c']);
 const projects = [...readyQueues].map(repo_id => ({ repo_id }));
@@ -411,4 +413,408 @@ test('L2 P2: dispatcher preserves task_id entries in hint.tasks and single hints
   await d3.tick();
   await d3.drain();
   assert.deepEqual(singleLaunched, ['/wt/tid-b']);
+});
+
+test('default maxDisjointWritersPerRepo=1 stays strictly single-writer per project and rejects invalid values', async () => {
+  const finish = new Map();
+  const launched = [];
+  const queue = [
+    { id: '101', allowed_paths: 'src/a/' },
+    { id: '102', allowed_paths: 'src/b/' },
+  ];
+  const d = createDispatcher({
+    projects: [{ repo_id: 'repo-single', worktree: '/wt/repo-single' }],
+    pool,
+    resources: () => host(8192, 8),
+    poll: async () => ({ tasks: queue.filter(t => !launched.includes(t.id)) }),
+    launch: (_p, opts) => {
+      launched.push(opts.task.id);
+      return new Promise(resolve => finish.set(opts.task.id, resolve));
+    },
+  });
+
+  await d.tick();
+  await d.tick();
+  assert.deepEqual(launched, ['101'], 'default maxDisjointWritersPerRepo=1 must not launch a second writer concurrently');
+
+  finish.get('101')();
+  await new Promise(resolve => setImmediate(resolve));
+  await d.tick();
+  assert.deepEqual(launched, ['101', '102']);
+  finish.get('102')();
+  await d.drain();
+
+  // Explicit maxDisjointWritersPerRepo=1 also caps multiple project entries sharing one canonical repo.
+  const multiEntryStarts = [];
+  const multiEntryFinish = [];
+  const dExplicitOne = createDispatcher({
+    projects: [
+      { repo_id: 'Repo-Cap', worktree: '/wt/cap-1' },
+      { repo_id: 'repo-cap', worktree: '/wt/cap-2' },
+    ],
+    pool,
+    maxDisjointWritersPerRepo: 1,
+    resources: () => host(8192, 8),
+    poll: async p => ({
+      taskId: p.worktree === '/wt/cap-1' ? '201' : '202',
+      allowed_paths: p.worktree === '/wt/cap-1' ? 'src/a/' : 'src/b/',
+    }),
+    launch: p => {
+      multiEntryStarts.push(p.worktree);
+      return new Promise(resolve => multiEntryFinish.push(resolve));
+    },
+  });
+  await dExplicitOne.tick();
+  assert.deepEqual(multiEntryStarts, ['/wt/cap-1']);
+  for (const done of multiEntryFinish) done();
+  await dExplicitOne.drain();
+
+  for (const bad of [0, -1, 1.5, NaN, Infinity, '2', null]) {
+    assert.throws(
+      () => createDispatcher({ projects: [{ repo_id: 'r', worktree: '/wt/r' }], maxDisjointWritersPerRepo: bad }),
+      /max_disjoint_writers_invalid/,
+      `top-level maxDisjointWritersPerRepo=${String(bad)}`,
+    );
+    assert.throws(
+      () => createDispatcher({
+        projects: [{ repo_id: 'r', worktree: '/wt/r' }],
+        pool: { ...pool, maxDisjointWritersPerRepo: bad },
+      }),
+      /max_disjoint_writers_invalid/,
+      `pool maxDisjointWritersPerRepo=${String(bad)}`,
+    );
+  }
+});
+
+test('maxDisjointWritersPerRepo > 1 dispatches disjoint non-hot-core tasks with distinct ephemeral worktrees', async () => {
+  const activeRuns = new Map();
+  const launched = [];
+  const remaining = [
+    { id: '101', allowed_paths: 'src/a/' },
+    { id: '102', allowed_paths: 'src/a/file.mjs' },
+    { id: '103', allowed_paths: 'src/b/' },
+    { id: '104', allowed_paths: 'docs/' },
+  ];
+  const d = createDispatcher({
+    projects: [{ repo_id: 'repo-par', worktree: '/wt/repo-par' }],
+    pool,
+    maxDisjointWritersPerRepo: 2,
+    resources: () => host(8192, 8),
+    poll: async () => ({ tasks: remaining }),
+    launch: (p, opts) => {
+      launched.push({
+        taskId: opts.task.id,
+        projectWorktree: p.worktree,
+        optionWorktree: opts.worktree,
+        hasHeavyGate: typeof opts.heavyGate?.acquire === 'function',
+      });
+      return new Promise(resolve => activeRuns.set(opts.task.id, resolve));
+    },
+  });
+
+  const tick1 = await d.tick();
+  assert.equal(tick1.active, 2);
+  assert.deepEqual(launched, [
+    { taskId: '101', projectWorktree: '/wt/repo-par-t101', optionWorktree: '/wt/repo-par-t101', hasHeavyGate: true },
+    { taskId: '103', projectWorktree: '/wt/repo-par-t103', optionWorktree: '/wt/repo-par-t103', hasHeavyGate: true },
+  ]);
+
+  // While 101 and 103 are active, another tick launches nothing (cap=2 reached).
+  const tick2 = await d.tick();
+  assert.equal(tick2.active, 2);
+  assert.equal(launched.length, 2);
+
+  // Finish 103 (removing it from queue); 104 is disjoint from active 101, while 102 overlaps 101.
+  remaining.splice(remaining.findIndex(t => t.id === '103'), 1);
+  activeRuns.get('103')();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const tick3 = await d.tick();
+  assert.equal(tick3.active, 2);
+  assert.equal(launched.length, 3);
+  assert.deepEqual(launched[2], {
+    taskId: '104',
+    projectWorktree: '/wt/repo-par-t104',
+    optionWorktree: '/wt/repo-par-t104',
+    hasHeavyGate: true,
+  });
+
+  // Finish 101 and 104 so 102 can finally run.
+  remaining.splice(remaining.findIndex(t => t.id === '101'), 1);
+  remaining.splice(remaining.findIndex(t => t.id === '104'), 1);
+  activeRuns.get('101')();
+  activeRuns.get('104')();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const tick4 = await d.tick();
+  assert.equal(tick4.active, 1);
+  assert.equal(launched[3].taskId, '102');
+  assert.equal(launched[3].optionWorktree, '/wt/repo-par-t102');
+  activeRuns.get('102')();
+  await d.drain();
+});
+
+test('hot-core and invalid tasks run exclusively and two active writers never share a worktree path', async () => {
+  const runs = new Map();
+  const launched = [];
+  let queue = [
+    { id: '301', allowed_paths: 'package.json' },
+    { id: '302', allowed_paths: 'src/clean/' },
+  ];
+  const d = createDispatcher({
+    projects: [{ repo_id: 'repo-exc', worktree: '/wt/repo-exc' }],
+    pool,
+    maxDisjointWritersPerRepo: 3,
+    resources: () => host(8192, 8),
+    poll: async () => ({ tasks: queue }),
+    launch: (p, opts) => {
+      launched.push({ id: opts.task.id, worktree: p.worktree });
+      return new Promise(resolve => runs.set(opts.task.id, resolve));
+    },
+  });
+
+  // Hot-core task first when idle runs alone on base worktree; clean task waits.
+  await d.tick();
+  assert.deepEqual(launched, [{ id: '301', worktree: '/wt/repo-exc' }]);
+  await d.tick();
+  assert.equal(launched.length, 1, 'no concurrent writer may join an active hot-core task');
+
+  runs.get('301')();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Now clean task is first, followed by hot-core, invalid traversal, missing scope, and second clean task.
+  queue = [
+    { id: '302', allowed_paths: 'src/clean/' },
+    { id: '303', allowed_paths: 'board_pipeline/dispatcher.mjs' },
+    { id: '304', allowed_paths: '../escape' },
+    { id: '305' },
+    { id: '306', allowed_paths: 'docs/' },
+  ];
+  await d.tick();
+  assert.deepEqual(launched.slice(1), [
+    { id: '302', worktree: '/wt/repo-exc-t302' },
+    { id: '306', worktree: '/wt/repo-exc-t306' },
+  ]);
+
+  // While 302 and 306 are active, hot-core and invalid candidates remain deferred.
+  queue = [
+    { id: '303', allowed_paths: 'board_pipeline/dispatcher.mjs' },
+    { id: '304', allowed_paths: '../escape' },
+  ];
+  await d.tick();
+  assert.equal(launched.length, 3);
+
+  runs.get('302')();
+  runs.get('306')();
+  await d.drain();
+
+  // Non-numeric IDs on one project entry cannot synthesize ephemeral worktrees, so second writer cannot reuse base worktree.
+  const nonNumericStarts = [];
+  const nonNumericDone = [];
+  const dNonNum = createDispatcher({
+    projects: [{ repo_id: 'repo-nonnum', worktree: '/wt/repo-nonnum' }],
+    pool,
+    maxDisjointWritersPerRepo: 2,
+    resources: () => host(8192, 8),
+    poll: async () => ({
+      tasks: [
+        { id: 'T-1', allowed_paths: 'src/a/' },
+        { id: 'T-2', allowed_paths: 'src/b/' },
+      ],
+    }),
+    launch: (p, opts) => {
+      nonNumericStarts.push({ id: opts.task.id, worktree: p.worktree });
+      return new Promise(resolve => nonNumericDone.push(resolve));
+    },
+  });
+  await dNonNum.tick();
+  assert.deepEqual(nonNumericStarts, [{ id: 'T-1', worktree: '/wt/repo-nonnum' }]);
+  for (const done of nonNumericDone) done();
+  await dNonNum.drain();
+});
+
+test('createHeavyGateSemaphore enforces maxConcurrent, FIFO order, idempotent release, and AbortSignal', async () => {
+  assert.equal(typeof dispatcherModule.createHeavyGateSemaphore, 'function');
+  const { createHeavyGateSemaphore } = dispatcherModule;
+
+  // Invalid config fails closed.
+  for (const badOpts of [null, [], 'bad', 42]) {
+    assert.throws(() => createHeavyGateSemaphore(badOpts), /heavy_gate_semaphore_invalid/);
+  }
+  for (const badMax of [0, -1, 1.5, NaN, Infinity, -Infinity, '1', null, false]) {
+    assert.throws(() => createHeavyGateSemaphore({ maxConcurrent: badMax }), /heavy_gate_max_concurrent_invalid/);
+  }
+
+  // Default maxConcurrent = 1 with strict FIFO and idempotent release().
+  const sem = createHeavyGateSemaphore();
+  assert.equal(sem.maxConcurrent, 1);
+  assert.equal(sem.active, 0);
+  assert.equal(sem.queued, 0);
+
+  const order = [];
+  const r1 = await sem.acquire();
+  assert.equal(sem.active, 1);
+  order.push('a1');
+
+  const p2 = sem.acquire().then(r => { order.push('a2'); return r; });
+  const p3 = sem.acquire().then(r => { order.push('a3'); return r; });
+  assert.equal(sem.queued, 2);
+
+  // Idempotent double release on r1 must wake ONLY p2, never p3.
+  assert.equal(r1(), true);
+  assert.equal(r1(), false);
+  assert.equal(r1.release(), false);
+  const r2 = await p2;
+  assert.equal(sem.active, 1);
+  assert.equal(sem.queued, 1);
+  assert.deepEqual(order, ['a1', 'a2']);
+
+  assert.equal(r2(), true);
+  const r3 = await p3;
+  assert.equal(sem.active, 1);
+  assert.equal(sem.queued, 0);
+  assert.deepEqual(order, ['a1', 'a2', 'a3']);
+  assert.equal(r3(), true);
+  assert.equal(sem.active, 0);
+
+  // Pre-aborted signal never acquires even when semaphore is idle.
+  const preAc = new AbortController();
+  const customReason = new Error('pre_aborted');
+  preAc.abort(customReason);
+  await assert.rejects(() => sem.acquire({ signal: preAc.signal }), err => err === customReason);
+  assert.equal(sem.active, 0);
+  assert.equal(sem.queued, 0);
+
+  // Aborting a queued waiter removes it cleanly while preserving FIFO for remaining waiters.
+  const hold = await sem.acquire();
+  const ac2 = new AbortController();
+  const abortReason = new Error('waiter_cancelled');
+  const w1 = sem.acquire();
+  const w2 = sem.acquire({ signal: ac2.signal });
+  const w3 = sem.acquire();
+  assert.equal(sem.queued, 3);
+  ac2.abort(abortReason);
+  await assert.rejects(() => w2, err => err === abortReason);
+  assert.equal(sem.queued, 2);
+
+  hold();
+  const g1 = await w1;
+  assert.equal(sem.active, 1);
+  g1();
+  const g3 = await w3;
+  assert.equal(sem.active, 1);
+  g3();
+  assert.equal(sem.active, 0);
+
+  // Invalid signal argument and run() error handling.
+  await assert.rejects(() => sem.acquire('not-a-signal'), /heavy_gate_signal_invalid/);
+  await assert.rejects(() => sem.acquire({ signal: {} }), /heavy_gate_signal_invalid/);
+  await assert.rejects(() => sem.run('not-a-fn'), /heavy_gate_fn_invalid/);
+
+  const value = await sem.run(async () => {
+    assert.equal(sem.active, 1);
+    return 'ok';
+  });
+  assert.equal(value, 'ok');
+  assert.equal(sem.active, 0);
+
+  await assert.rejects(() => sem.run(async () => { throw new Error('boom'); }), /boom/);
+  assert.equal(sem.active, 0);
+});
+
+test('property invariant: concurrent dispatcher scopes/worktrees and semaphore bounds hold across random trials', async () => {
+  assert.equal(typeof dispatcherModule.createHeavyGateSemaphore, 'function');
+  const { createHeavyGateSemaphore } = dispatcherModule;
+
+  let seed = 0x5eed2102;
+  const rng = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const scopePool = [
+    'src/a/', 'src/a/x.mjs', 'src/b/', 'src/c/', 'docs/', 'tests/unit.mjs',
+    'package.json', 'board_pipeline/dispatcher.mjs', '../escape', '', null,
+  ];
+
+  for (let trial = 0; trial < 80; trial++) {
+    const maxPerRepo = [1, 2, 3, 4][Math.floor(rng() * 4)];
+    const taskCount = 1 + Math.floor(rng() * 6);
+    const queue = Array.from({ length: taskCount }, (_, idx) => ({
+      id: String(1000 + trial * 10 + idx),
+      allowed_paths: scopePool[Math.floor(rng() * scopePool.length)],
+    }));
+    const activeEntries = [];
+    const resolvers = [];
+    const d = createDispatcher({
+      projects: [{ repo_id: 'prop-repo', worktree: '/wt/prop' }],
+      pool,
+      maxDisjointWritersPerRepo: maxPerRepo,
+      resources: () => host(16_384, 16),
+      poll: async () => ({ tasks: queue }),
+      launch: (p, opts) => {
+        activeEntries.push({
+          id: opts.task.id,
+          scope: opts.task.allowed_paths,
+          worktree: p.worktree,
+        });
+        return new Promise(resolve => resolvers.push(resolve));
+      },
+    });
+    await d.tick();
+
+    assert.ok(activeEntries.length <= maxPerRepo, `trial ${trial}: exceeded maxDisjointWritersPerRepo`);
+    const worktrees = new Set(activeEntries.map(e => e.worktree));
+    assert.equal(worktrees.size, activeEntries.length, `trial ${trial}: duplicate worktree path assigned`);
+
+    if (activeEntries.length >= 2) {
+      for (let i = 0; i < activeEntries.length; i++) {
+        assert.equal(touchesHotCore(activeEntries[i].scope), false, `trial ${trial}: hot-core in parallel`);
+        for (let j = i + 1; j < activeEntries.length; j++) {
+          assert.equal(
+            areScopesDisjoint(activeEntries[i].scope, activeEntries[j].scope),
+            true,
+            `trial ${trial}: overlapping concurrent scopes`,
+          );
+        }
+      }
+    }
+    for (const done of resolvers) done();
+    await d.drain();
+  }
+
+  // Randomized heavy-gate semaphore concurrency and FIFO property across 40 trials.
+  for (let trial = 0; trial < 40; trial++) {
+    const cap = 1 + Math.floor(rng() * 3);
+    const sem = createHeavyGateSemaphore({ maxConcurrent: cap });
+    let observedMax = 0;
+    const tasks = [];
+    const acquiredOrder = [];
+    const expectedNonAborted = [];
+
+    for (let i = 0; i < 8; i++) {
+      const ac = new AbortController();
+      const willAbort = i >= cap && rng() < 0.3;
+      if (!willAbort) expectedNonAborted.push(i);
+      const p = sem.acquire({ signal: ac.signal }).then(async release => {
+        observedMax = Math.max(observedMax, sem.active);
+        assert.ok(sem.active <= cap, `trial ${trial}: semaphore exceeded maxConcurrent`);
+        acquiredOrder.push(i);
+        await new Promise(resolve => setImmediate(resolve));
+        release();
+        release(); // idempotent double release under concurrency
+      }).catch(err => {
+        if (!willAbort) throw err;
+      });
+      if (willAbort) ac.abort(new Error(`abort-${i}`));
+      tasks.push(p);
+    }
+    await Promise.all(tasks);
+    assert.ok(observedMax <= cap);
+    assert.equal(sem.active, 0);
+    assert.equal(sem.queued, 0);
+    assert.deepEqual(acquiredOrder, expectedNonAborted, `trial ${trial}: FIFO order violated`);
+  }
 });
