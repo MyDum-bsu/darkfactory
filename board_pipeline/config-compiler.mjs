@@ -127,13 +127,17 @@ const NODE_VALUE_FLAGS = new Set([
   '--run',
 ]);
 
+function hasSafeRelativeSegments(path) {
+  return !path.startsWith('-') &&
+    !path.split('/').some(s => !s || s === '.' || s === '..');
+}
+
 function isSafeProofTestPath(path) {
   return typeof path === 'string' &&
     path === path.trim() &&
-    !path.startsWith('-') &&
+    hasSafeRelativeSegments(path) &&
     !path.startsWith('~') &&
     !/^[A-Za-z]:/.test(path) &&
-    !path.split('/').some(s => !s || s === '.' || s === '..') &&
     !UNSAFE_PROOF_PATH.test(path) &&
     JS_TEST_EXT.test(path);
 }
@@ -185,9 +189,7 @@ function hasExplicitNodeCheckArgv(argv) {
 
 function isSafePackageTestTarget(token) {
   if (isSafeProofTestPath(token)) return true;
-  return PACKAGE_TEST_GLOB.test(token) &&
-    !token.startsWith('-') &&
-    !token.split('/').some(s => !s || s === '.' || s === '..');
+  return PACKAGE_TEST_GLOB.test(token) && hasSafeRelativeSegments(token);
 }
 
 function hasExplicitPackageTestScript(script) {
