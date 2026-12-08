@@ -73,24 +73,35 @@ const WORKTREE_FORBIDDEN_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\\~]/;
 
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function readOwnFirst(obj, keys) {
-  if (!isPlainObject(obj)) return undefined;
-  for (const key of keys) {
-    if (Object.hasOwn(obj, key) && obj[key] !== undefined) return obj[key];
+function readTaskId(raw) {
+  if (raw == null) return null;
+  return textValue(String(raw));
+}
+
+function matchesTaskId(raw, taskId) {
+  return readTaskId(raw) === taskId;
+}
+
+function readFirstOwn(sources, keys) {
+  for (const obj of sources) {
+    if (!isPlainObject(obj)) continue;
+    for (const key of keys) {
+      if (Object.hasOwn(obj, key) && obj[key] !== undefined) return obj[key];
+    }
   }
   return undefined;
 }
 
 function normalizeWorktreePath(raw) {
-  if (typeof raw !== 'string' || WORKTREE_FORBIDDEN_RE.test(raw) || raw.trim() !== raw) return null;
+  if (typeof raw !== 'string') return null;
+  if (WORKTREE_FORBIDDEN_RE.test(raw) || raw.trim() !== raw) return null;
   if (!raw || raw.split('/').includes('..')) return null;
   const normalized = posix.normalize(raw).replace(/\/+$/, '');
-  if (!normalized || normalized === '.' || normalized === '..') return null;
+  if (!normalized || normalized === '.') return null;
   return normalized;
 }
 
 function areWorktreesDistinct(wtA, wtB) {
-  if (wtA === null || wtB === null) return false;
   if (wtA.startsWith('/') !== wtB.startsWith('/')) return false;
   if (wtA === wtB) return false;
   if (wtB.startsWith(`${wtA}/`) || wtA.startsWith(`${wtB}/`)) return false;
@@ -107,75 +118,127 @@ function normalizeScopeList(raw) {
   return [...seen];
 }
 
+function findMatchingBoardTask(taskList, taskId, repoKey) {
+  if (!taskId) return null;
+  let match = null;
+  for (const task of taskList) {
+    if (!isPlainObject(task)) continue;
+    if (!matchesTaskId(task.task_id ?? task.id, taskId)) continue;
+    const repo = taskRepoId(task);
+    if (repo && repo.toLowerCase() !== repoKey) continue;
+    if (match !== null) return null;
+    match = task;
+  }
+  return match;
+}
+
+function eventMatchesAttempt(ev, tree) {
+  if (tree.attemptId && ev.attempt_id && String(ev.attempt_id) !== String(tree.attemptId)) return false;
+  if (Number.isSafeInteger(tree.epoch) && Number.isSafeInteger(ev.epoch) && ev.epoch !== tree.epoch) return false;
+  return true;
+}
+
+function collectTaskEventSources(eventList, taskId, repoKey, tree) {
+  if (!taskId) return [];
+  const sources = [];
+  for (const ev of [...eventList].reverse()) {
+    if (!isPlainObject(ev) || String(ev.kind ?? '').toLowerCase() === 'checkpoint') continue;
+    if (!matchesTaskId(ev.task_id, taskId)) continue;
+    const evRepo = textValue(readFirstOwn([ev.detail, ev], ['repo_id', 'repoId']));
+    if (evRepo && evRepo.toLowerCase() !== repoKey) continue;
+    if (!eventMatchesAttempt(ev, tree)) continue;
+    if (isPlainObject(ev.detail)) sources.push(ev.detail);
+    sources.push(ev);
+  }
+  return sources;
+}
+
+function threadMatchesKey(item, keys, expected) {
+  if (!expected) return false;
+  for (const key of keys) {
+    if (matchesTaskId(item[key], expected)) return true;
+  }
+  return false;
+}
+
+function findMatchingThread(threadList, taskId, threadId) {
+  if (!taskId) return null;
+  for (const item of threadList) {
+    if (!isPlainObject(item)) continue;
+    if (threadMatchesKey(item, ['id', 'threadId', 'thread_id'], threadId)) return item;
+    if (threadMatchesKey(item, ['task_id', 'taskId', 'card_id', 'cardId'], taskId)) return item;
+  }
+  return null;
+}
+
 function resolveWriterMetadata(tree, { taskList, eventList, threadList, repoKey }) {
-  const taskId = textValue(tree?.taskId !== undefined && tree?.taskId !== null ? String(tree.taskId) : null);
-  const matchingTasks = taskId
-    ? taskList.filter(task => {
-        const id = task?.task_id ?? task?.id;
-        if (id === undefined || id === null || textValue(String(id)) !== taskId) return false;
-        const repo = taskRepoId(task);
-        return !repo || repo.toLowerCase() === repoKey;
-      })
-    : [];
-  const boardTask = matchingTasks.length === 1 ? matchingTasks[0] : null;
-  const matchingEvents = [];
-  if (taskId) {
-    for (let i = eventList.length - 1; i >= 0; i -= 1) {
-      const ev = eventList[i];
-      if (!ev || String(ev.kind ?? '').toLowerCase() === 'checkpoint') continue;
-      if (ev.task_id === undefined || ev.task_id === null || textValue(String(ev.task_id)) !== taskId) continue;
-      const evRepo = textValue(ev.detail?.repo_id ?? ev.detail?.repoId ?? ev.repo_id ?? ev.repoId);
-      if (evRepo && evRepo.toLowerCase() !== repoKey) continue;
-      if (tree?.attemptId && ev.attempt_id && String(ev.attempt_id) !== String(tree.attemptId)) continue;
-      if (Number.isSafeInteger(tree?.epoch) && Number.isSafeInteger(ev.epoch) && ev.epoch !== tree.epoch) continue;
-      matchingEvents.push(ev);
+  const taskId = readTaskId(tree.taskId);
+  const boardTask = findMatchingBoardTask(taskList, taskId, repoKey);
+  const eventSources = collectTaskEventSources(eventList, taskId, repoKey, tree);
+  const threadId = isPlainObject(tree.worker) ? readTaskId(tree.worker.threadId) : null;
+  const thread = findMatchingThread(threadList, taskId, threadId);
+  const boardLabels = isPlainObject(boardTask) ? boardTask.labels : null;
+
+  const scope = readFirstOwn(
+    [tree, tree.labels, tree.slot, boardTask, boardLabels, ...eventSources],
+    SCOPE_FIELD_KEYS,
+  );
+  const rawWorktree = readFirstOwn(
+    [tree, tree.slot, tree.worker, ...eventSources, thread, tree.labels, boardTask, boardLabels],
+    WORKTREE_FIELD_KEYS,
+  );
+  return { taskId, scope, worktree: normalizeWorktreePath(rawWorktree) };
+}
+
+function collectActiveRepoGroups(trees, lookup) {
+  const counts = new Map();
+  const groups = new Map();
+  if (!Array.isArray(trees)) return { counts, groups };
+  for (const tree of trees) {
+    if (!isPlainObject(tree) || !ACTIVE_WRITER_STATUSES.has(tree.status)) continue;
+    const repoId = textValue(tree.repoId);
+    if (!repoId) continue;
+    counts.set(repoId, (counts.get(repoId) ?? 0) + 1);
+    const repoKey = repoId.toLowerCase();
+    if (!groups.has(repoKey)) groups.set(repoKey, { repoId, items: [] });
+    groups.get(repoKey).items.push(resolveWriterMetadata(tree, { ...lookup, repoKey }));
+  }
+  return { counts, groups };
+}
+
+function checkWriterPair(first, second, scopeOptions) {
+  if (first.taskId === second.taskId) return 'duplicate task_id';
+  if (!areWorktreesDistinct(first.worktree, second.worktree)) return 'shared, nested, or invalid worktree';
+  if (!areScopesDisjoint(first.scope, second.scope, scopeOptions)) {
+    return 'overlapping, hot-core, or invalid allowed_paths';
+  }
+  return null;
+}
+
+function findRepoConflictReason(items, scopeOptions) {
+  for (const item of items) {
+    if (!item.taskId) return 'missing task_id';
+    if (item.worktree === null) return 'missing or invalid worktree';
+  }
+  for (const [i, first] of items.entries()) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      const reason = checkWriterPair(first, items[j], scopeOptions);
+      if (reason !== null) return reason;
     }
   }
-  const threadId = tree?.worker?.threadId ?? null;
-  const thread = taskId
-    ? (threadList.find(item => {
-        if (!isPlainObject(item)) return false;
-        if (threadId && [item.id, item.threadId, item.thread_id]
-          .some(value => value !== undefined && value !== null && String(value) === String(threadId))) {
-          return true;
-        }
-        return [item.task_id, item.taskId, item.card_id, item.cardId]
-          .some(value => value !== undefined && value !== null && String(value) === taskId);
-      }) ?? null)
-    : null;
+  return null;
+}
 
-  let eventScope;
-  let eventWorktree;
-  for (const ev of matchingEvents) {
-    if (eventScope === undefined) {
-      eventScope = readOwnFirst(ev.detail, SCOPE_FIELD_KEYS) ?? readOwnFirst(ev, SCOPE_FIELD_KEYS);
-    }
-    if (eventWorktree === undefined) {
-      eventWorktree = readOwnFirst(ev.detail, WORKTREE_FIELD_KEYS) ?? readOwnFirst(ev, WORKTREE_FIELD_KEYS);
-    }
-    if (eventScope !== undefined && eventWorktree !== undefined) break;
-  }
-
-  let scope = readOwnFirst(tree, SCOPE_FIELD_KEYS);
-  if (scope === undefined) scope = readOwnFirst(tree?.labels, SCOPE_FIELD_KEYS);
-  if (scope === undefined) scope = readOwnFirst(tree?.slot, SCOPE_FIELD_KEYS);
-  if (scope === undefined) scope = readOwnFirst(boardTask, SCOPE_FIELD_KEYS);
-  if (scope === undefined) scope = readOwnFirst(boardTask?.labels, SCOPE_FIELD_KEYS);
-  if (scope === undefined) scope = eventScope;
-
-  let rawWorktree = readOwnFirst(tree, WORKTREE_FIELD_KEYS);
-  if (rawWorktree === undefined) rawWorktree = readOwnFirst(tree?.slot, WORKTREE_FIELD_KEYS);
-  if (rawWorktree === undefined) rawWorktree = readOwnFirst(tree?.worker, WORKTREE_FIELD_KEYS);
-  if (rawWorktree === undefined) rawWorktree = eventWorktree;
-  if (rawWorktree === undefined) rawWorktree = readOwnFirst(thread, WORKTREE_FIELD_KEYS);
-  if (rawWorktree === undefined) rawWorktree = readOwnFirst(tree?.labels, WORKTREE_FIELD_KEYS);
-  if (rawWorktree === undefined) rawWorktree = readOwnFirst(boardTask, WORKTREE_FIELD_KEYS);
-  if (rawWorktree === undefined) rawWorktree = readOwnFirst(boardTask?.labels, WORKTREE_FIELD_KEYS);
-
+function formatDisjointSlotGroup(repoId, items) {
   return {
-    taskId,
-    scope,
-    worktree: normalizeWorktreePath(rawWorktree),
+    repoId,
+    count: items.length,
+    taskIds: items.map(item => item.taskId),
+    slots: items.map(item => ({
+      taskId: item.taskId,
+      worktree: sanitizeTerminalText(item.worktree),
+      allowedPaths: normalizeScopeList(item.scope),
+    })),
   };
 }
 
@@ -184,77 +247,19 @@ function resolveWriterMetadata(tree, { taskList, eventList, threadList, repoKey 
 // areScopesDisjoint) and distinct isolated worktrees; otherwise fail closed.
 export function classifyRepoSlots(trees = [], options = {}) {
   const opts = isPlainObject(options) ? options : {};
-  const { tasks = [], events = [], threads = [], hotCorePaths } = opts;
-  const taskList = Array.isArray(tasks) ? tasks : [];
-  const eventList = Array.isArray(events) ? events : [];
-  const threadList = Array.isArray(threads) ? threads : [];
-  const counts = new Map();
-  const groups = new Map();
-
-  for (const tree of Array.isArray(trees) ? trees : []) {
-    if (!ACTIVE_WRITER_STATUSES.has(tree?.status)) continue;
-    const repoId = textValue(tree?.repoId);
-    if (!repoId) continue;
-    counts.set(repoId, (counts.get(repoId) ?? 0) + 1);
-    const repoKey = repoId.toLowerCase();
-    if (!groups.has(repoKey)) groups.set(repoKey, { repoId, items: [] });
-    groups.get(repoKey).items.push(resolveWriterMetadata(tree, { taskList, eventList, threadList, repoKey }));
-  }
-
-  const activeByRepo = Object.fromEntries(counts);
+  const taskList = Array.isArray(opts.tasks) ? opts.tasks : [];
+  const eventList = Array.isArray(opts.events) ? opts.events : [];
+  const threadList = Array.isArray(opts.threads) ? opts.threads : [];
+  const scopeOptions = opts.hotCorePaths === undefined ? {} : { hotCorePaths: opts.hotCorePaths };
+  const { counts, groups } = collectActiveRepoGroups(trees, { taskList, eventList, threadList });
   const disjointParallelSlots = [];
   const multiWriterWarnings = [];
-  const scopeOptions = hotCorePaths === undefined ? {} : { hotCorePaths };
 
   for (const { repoId, items } of groups.values()) {
     if (items.length <= 1) continue;
-    let allDisjoint = true;
-    let failureReason = null;
-    for (let i = 0; i < items.length && allDisjoint; i += 1) {
-      if (!items[i].taskId) {
-        allDisjoint = false;
-        failureReason = 'missing task_id';
-        break;
-      }
-      if (items[i].worktree === null) {
-        allDisjoint = false;
-        failureReason = 'missing or invalid worktree';
-        break;
-      }
-      for (let j = i + 1; j < items.length; j += 1) {
-        if (!items[j].taskId) {
-          allDisjoint = false;
-          failureReason = 'missing task_id';
-          break;
-        }
-        if (items[i].taskId === items[j].taskId) {
-          allDisjoint = false;
-          failureReason = 'duplicate task_id';
-          break;
-        }
-        if (!areWorktreesDistinct(items[i].worktree, items[j].worktree)) {
-          allDisjoint = false;
-          failureReason = 'shared, nested, or invalid worktree';
-          break;
-        }
-        if (!areScopesDisjoint(items[i].scope, items[j].scope, scopeOptions)) {
-          allDisjoint = false;
-          failureReason = 'overlapping, hot-core, or invalid allowed_paths';
-          break;
-        }
-      }
-    }
-    if (allDisjoint) {
-      disjointParallelSlots.push({
-        repoId,
-        count: items.length,
-        taskIds: items.map(item => item.taskId),
-        slots: items.map(item => ({
-          taskId: item.taskId,
-          worktree: sanitizeTerminalText(item.worktree),
-          allowedPaths: normalizeScopeList(item.scope),
-        })),
-      });
+    const failureReason = findRepoConflictReason(items, scopeOptions);
+    if (failureReason === null) {
+      disjointParallelSlots.push(formatDisjointSlotGroup(repoId, items));
     } else {
       multiWriterWarnings.push(
         `repo_id ${repoId} has ${items.length} active writers (${failureReason}); parallelize across repos or isolate disjoint scopes and worktrees`,
@@ -262,7 +267,12 @@ export function classifyRepoSlots(trees = [], options = {}) {
     }
   }
 
-  return { defaultMaxPerRepo: 1, activeByRepo, disjointParallelSlots, multiWriterWarnings };
+  return {
+    defaultMaxPerRepo: 1,
+    activeByRepo: Object.fromEntries(counts),
+    disjointParallelSlots,
+    multiWriterWarnings,
+  };
 }
 
 const jsonHeaders = extra => ({

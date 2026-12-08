@@ -269,6 +269,18 @@ async function assertNodeProofTestsReady({ policyJson, profileName, l1Profile, w
   }
 }
 
+function applyContractDigest(extra, raw) {
+  if (raw === undefined) return;
+  if (typeof raw !== 'string' || !HEX64.test(raw)) fail('contract_digest_invalid');
+  extra.contract_digest = raw;
+}
+
+function normalizeSingleContractDigest(rawList) {
+  if (!Array.isArray(rawList)) return undefined;
+  if (rawList.length > 1) fail('contract_digest_invalid');
+  return rawList[0];
+}
+
 // Собирает проверенный план вызова `vb tasks create`. Ничего не исполняет.
 export async function buildEnqueuePlan(values, deps = {}) {
   const url = values['board-url'];
@@ -456,12 +468,7 @@ export async function buildEnqueuePlan(values, deps = {}) {
       if (handoff === undefined) fail('handoff_required');
     }
   }
-  if (values['contract-digest'] !== undefined) {
-    if (typeof values['contract-digest'] !== 'string' || !HEX64.test(values['contract-digest'])) {
-      fail('contract_digest_invalid');
-    }
-    extra.contract_digest = values['contract-digest'];
-  }
+  applyContractDigest(extra, values['contract-digest']);
   if (values.ticket !== undefined) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(values.ticket)) fail('ticket_invalid');
     extra.ticket = values.ticket;
@@ -633,8 +640,7 @@ export async function runEnqueue(argv, deps = {}) {
   if (values.brief !== undefined && values.text !== undefined) {
     fail('brief_text_conflict: pass either --brief or --text, not both');
   }
-  if (values['contract-digest']?.length > 1) fail('contract_digest_invalid');
-  values['contract-digest'] = values['contract-digest']?.[0];
+  values['contract-digest'] = normalizeSingleContractDigest(values['contract-digest']);
   for (const flag of ['field-mode', 'task-plan']) {
     if (values[flag]?.length > 1) fail(`${flag}_duplicate`);
     values[flag] = values[flag]?.[0];

@@ -4072,8 +4072,13 @@ test('V21-03: classifyRepoSlots handles null options, tilde/whitespace worktrees
     multiWriterWarnings: [],
   });
 
-  // Tilde worktree and untrimmed whitespace worktree fail closed.
-  for (const badWorktrees of [['~/wt-1', '/home/u/wt-2'], [' /srv/wt-1', '/srv/wt-2']]) {
+  // Tilde, root, dot, control-char, and untrimmed whitespace worktrees fail closed.
+  for (const badWorktrees of [
+    ['~/wt-1', '/home/u/wt-2'],
+    [' /srv/wt-1', '/srv/wt-2'],
+    ['/', '/srv/wt-2'],
+    ['.', '/srv/wt-2'],
+  ]) {
     const res = aggregator.classifyRepoSlots([
       { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: badWorktrees[0] },
       { taskId: '2', repoId: 'r', status: 'rework', allowed_paths: 'src/b.mjs', worktree: badWorktrees[1] },
@@ -4081,6 +4086,40 @@ test('V21-03: classifyRepoSlots handles null options, tilde/whitespace worktrees
     assert.deepEqual(res.disjointParallelSlots, []);
     assert.equal(res.multiWriterWarnings.length, 1);
   }
+
+  // Event filtering ignores checkpoints, mismatched attemptId/epoch, and prefers latest event;
+  // thread fallback resolves worktree by threadId and task_id while ignoring unrelated threads.
+  const filtered = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', attemptId: 'att-new', epoch: 2, allowed_paths: 'src/a.mjs', worktree: undefined },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+  ], {
+    events: [
+      { kind: 'phase', task_id: '1', attempt_id: 'att-new', epoch: 2, detail: { worktree: '/srv/wt-1-new' } },
+      { kind: 'phase', task_id: '1', attempt_id: 'att-old', epoch: 2, detail: { worktree: '/srv/wt-2' } },
+      { kind: 'phase', task_id: '1', attempt_id: 'att-new', epoch: 1, detail: { worktree: '/srv/wt-2' } },
+      { kind: 'checkpoint', task_id: '1', attempt_id: 'att-new', epoch: 2, detail: { worktree: '/srv/wt-2' } },
+    ],
+    threads: [
+      { id: 'thr-other', task_id: '999', worktree: '/srv/wt-1-new' },
+      { id: 'thr-2', worktree: '/srv/wt-2' },
+    ],
+  });
+  assert.deepEqual(filtered.multiWriterWarnings, []);
+  assert.equal(filtered.disjointParallelSlots.length, 1);
+  assert.deepEqual(filtered.disjointParallelSlots[0].slots.map(s => s.worktree), ['/srv/wt-1-new', '/srv/wt-2']);
+
+  // Thread fallback also matches by task_id when worker.threadId is absent.
+  const byTaskThread = aggregator.classifyRepoSlots([
+    { taskId: '10', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+    { taskId: '20', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { task_id: '10', worktree: '/srv/t10' },
+      { task_id: '20', worktree: '/srv/t20' },
+    ],
+  });
+  assert.deepEqual(byTaskThread.multiWriterWarnings, []);
+  assert.equal(byTaskThread.disjointParallelSlots.length, 1);
 
   // Duplicate taskId on same repo fails closed even with disjoint scopes and distinct worktrees.
   const dup = aggregator.classifyRepoSlots([
