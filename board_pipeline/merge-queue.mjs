@@ -230,6 +230,9 @@ function checkPorts(ports, options) {
   for (const name of REQUIRED_PORTS) {
     if (typeof ports[name] !== 'function') throw invalid('merge_port_missing');
   }
+  if (ports.getChangedPaths !== undefined && typeof ports.getChangedPaths !== 'function') {
+    throw invalid('merge_port_invalid');
+  }
   const reverify = resolveReverifyHook(ports, options);
   if (reverify === null && typeof ports.runSmokeCheck !== 'function') {
     throw invalid('merge_port_missing');
@@ -239,18 +242,13 @@ function checkPorts(ports, options) {
 
 async function checkFastForwardScope(scopeSpec, head, sha, ports) {
   if (!scopeSpec.provided) return null;
-  if (typeof ports.getChangedPaths === 'function') {
-    const changed = await ports.getChangedPaths(head, sha);
-    const scopeCheck = verifyDiffScope(scopeSpec.value, changed);
-    if (!scopeCheck.ok) {
-      return { status: 'scope_violation', sha, violations: scopeCheck.violations,
-        reason: scopeCheck.reason, action: 'return_to_worker' };
-    }
-    return null;
-  }
-  if (parseStrictAllowedPaths(scopeSpec.value) === null) {
-    return { status: 'scope_violation', sha, violations: [],
-      reason: 'allowed_paths_invalid', action: 'return_to_worker' };
+  const changed = typeof ports.getChangedPaths === 'function'
+    ? await ports.getChangedPaths(head, sha)
+    : null;
+  const scopeCheck = verifyDiffScope(scopeSpec.value, changed);
+  if (!scopeCheck.ok) {
+    return { status: 'scope_violation', sha, violations: scopeCheck.violations,
+      reason: scopeCheck.reason, action: 'return_to_worker' };
   }
   return null;
 }

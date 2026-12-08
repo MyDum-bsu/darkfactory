@@ -2,7 +2,6 @@ import { availableParallelism, loadavg } from 'node:os';
 import { eventSnapshots, httpBoardFeed } from './native-board.mjs';
 import { checkChannel } from './board-stigmergy.mjs';
 import { healProject } from './ci-healer.mjs';
-import { planSlotAssignments } from './scope-lock-scheduler.mjs';
 import { selectDisjointBatch, touchesHotCore } from './scope-disjoint.mjs';
 import { resolveTaskWorktreePath } from './slot.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
@@ -180,43 +179,6 @@ function collectRunnableSingleHintIds(readyHints, quarantinedSet) {
   return new Set(filtered.runnable.map(t => String(t.id)));
 }
 
-function selectSlotCandidate(project, projectIndex, hint, { quarantinedSet, runnableSingleIds, activeTasks }) {
-  if (hint && typeof hint === 'object' && Array.isArray(hint.tasks)) {
-    const normalized = hint.tasks.map(item => (
-      item && typeof item === 'object' && !Array.isArray(item)
-        ? { ...item, id: item.id ?? item.taskId ?? item.task_id }
-        : item
-    ));
-    const filtered = filterRunnableTasks({ tasks: normalized, quarantinedIds: quarantinedSet });
-    for (const candidate of filtered.runnable) {
-      const taskId = String(candidate.id ?? candidate.taskId ?? candidate.task_id).trim();
-      const slotTask = {
-        repoId: project.repo_id,
-        taskId,
-        allowedPaths: candidate.allowed_paths ?? candidate.allowedPaths ?? null,
-      };
-      if (planSlotAssignments({ slots: ['next'], readyTasks: [slotTask], activeTasks }).assignments.length) {
-        return { slotTask, explicitTaskId: taskId, selectedTask: candidate };
-      }
-    }
-    return null;
-  }
-
-  const explicitId = explicitHintTaskId(hint);
-  if (explicitId !== null && runnableSingleIds !== null && !runnableSingleIds.has(explicitId)) {
-    return null;
-  }
-  const slotTask = {
-    repoId: project.repo_id,
-    taskId: String(explicitId ?? projectIndex),
-    allowedPaths: explicitId === null ? null : hint.allowed_paths,
-  };
-  if (!planSlotAssignments({ slots: ['next'], readyTasks: [slotTask], activeTasks }).assignments.length) {
-    return null;
-  }
-  return { slotTask, explicitTaskId: explicitId, selectedTask: null };
-}
-
 function canonicalRepoId(repoId) {
   return repoId.trim().toLowerCase();
 }
@@ -228,7 +190,7 @@ function resolveMaxDisjointWriters(maxDisjointWritersPerRepo, pool) {
   if (pool?.maxDisjointWritersPerRepo !== undefined && !integer(pool.maxDisjointWritersPerRepo, 1)) {
     throw new Error('max_disjoint_writers_invalid');
   }
-  return maxDisjointWritersPerRepo ?? pool?.maxDisjointWritersPerRepo;
+  return maxDisjointWritersPerRepo ?? pool?.maxDisjointWritersPerRepo ?? 1;
 }
 
 function resolveHeavyGate(heavyGateSemaphore, maxHeavyGates) {
@@ -249,7 +211,11 @@ function readCandidateScope(item) {
 
 function extractDisjointCandidates(hint, { quarantinedSet, runnableSingleIds, activeTaskIds }) {
   if (hint && typeof hint === 'object' && Array.isArray(hint.tasks)) {
-    const normalized = hint.tasks.map(item => ({ ...item, id: item.id ?? item.taskId ?? item.task_id }));
+    const normalized = hint.tasks.map(item => (
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? { ...item, id: item.id ?? item.taskId ?? item.task_id }
+        : item
+    ));
     const filtered = filterRunnableTasks({ tasks: normalized, quarantinedIds: quarantinedSet });
     return filtered.runnable.flatMap(candidate => {
       const taskId = String(candidate.id ?? candidate.taskId ?? candidate.task_id).trim();
@@ -267,61 +233,65 @@ function extractDisjointCandidates(hint, { quarantinedSet, runnableSingleIds, ac
   return [{ explicitTaskId: null, selectedTask: null, allowed_paths: null }];
 }
 
+const POSITIVE_TASK_ID_RE = /^[1-9]\d*$/;
 const WORKTREE_UNAVAILABLE = Symbol('worktree_unavailable');
+
+function hasValidNumericTaskId(explicitTaskId) {
+  return typeof explicitTaskId === 'string' && POSITIVE_TASK_ID_RE.test(explicitTaskId);
+}
+
+function isExclusiveCandidate(item, maxDisjointWriters, hotCorePaths) {
+  if (maxDisjointWriters <= 1) return true;
+  if (!hasValidNumericTaskId(item.explicitTaskId)) return true;
+  return touchesHotCore(item.allowed_paths, hotCorePaths);
+}
 
 function resolveAssignedWorktree(project, explicitTaskId, { concurrent, activeWorktrees }) {
   const baseWorktree = project.worktree;
-  if (concurrent && explicitTaskId !== null) {
+  if (concurrent) {
+    if (!hasValidNumericTaskId(explicitTaskId)) return WORKTREE_UNAVAILABLE;
     const base = baseWorktree ?? canonicalRepoId(project.repo_id);
     try {
       const ephemeral = resolveTaskWorktreePath(base, explicitTaskId, { concurrent: true });
       return activeWorktrees.has(ephemeral) ? WORKTREE_UNAVAILABLE : ephemeral;
     } catch {
-      if (baseWorktree === undefined) return WORKTREE_UNAVAILABLE;
-      return activeWorktrees.has(baseWorktree) ? WORKTREE_UNAVAILABLE : baseWorktree;
+      return WORKTREE_UNAVAILABLE;
     }
   }
   if (baseWorktree === undefined) return undefined;
   return activeWorktrees.has(baseWorktree) ? WORKTREE_UNAVAILABLE : baseWorktree;
 }
 
-function canPollProject(project, activeEntries, explicitMaxDisjoint) {
-  if (explicitMaxDisjoint === undefined) {
-    return !activeEntries.some(entry => entry.project === project);
-  }
+function canPollProject(project, activeEntries, maxDisjointWriters) {
   const repoKey = canonicalRepoId(project.repo_id);
   const repoActive = activeEntries.filter(entry => entry.repoKey === repoKey);
-  return repoActive.length < explicitMaxDisjoint && !repoActive.some(entry => entry.exclusive);
+  return repoActive.length < maxDisjointWriters && !repoActive.some(entry => entry.exclusive);
 }
 
 function selectSlotBatch(project, projectIndex, hint, state) {
-  const { explicitMaxDisjoint, hotCorePaths, activeEntries, activeWorktrees, quarantinedSet, runnableSingleIds } = state;
-  if (explicitMaxDisjoint === undefined) {
-    const activeTasks = activeEntries.map(entry => entry.task);
-    const chosen = selectSlotCandidate(project, projectIndex, hint, {
-      quarantinedSet,
-      runnableSingleIds,
-      activeTasks,
-    });
-    if (!chosen) return [];
-    const worktree = project.worktree;
-    return [{ ...chosen, worktree, allowed_paths: chosen.slotTask.allowedPaths, exclusive: false }];
-  }
-
+  const { maxDisjointWriters, hotCorePaths, activeEntries, activeWorktrees, quarantinedSet, runnableSingleIds } = state;
   const repoKey = canonicalRepoId(project.repo_id);
   const repoActive = activeEntries.filter(entry => entry.repoKey === repoKey);
   const activeTaskIds = new Set(repoActive.map(entry => entry.explicitTaskId));
   const candidates = extractDisjointCandidates(hint, { quarantinedSet, runnableSingleIds, activeTaskIds });
+  const plannedCandidates = candidates.map(item => {
+    const exclusive = isExclusiveCandidate(item, maxDisjointWriters, hotCorePaths);
+    return {
+      ...item,
+      exclusive,
+      allowed_paths: exclusive ? null : item.allowed_paths,
+      raw_allowed_paths: item.allowed_paths,
+    };
+  });
   const batchOptions = {
-    maxPerRepo: explicitMaxDisjoint,
+    maxPerRepo: maxDisjointWriters,
     ...(hotCorePaths !== undefined ? { hotCorePaths } : {}),
   };
-  const selected = selectDisjointBatch(candidates, repoActive, batchOptions);
+  const selected = selectDisjointBatch(plannedCandidates, repoActive, batchOptions);
   const batch = [];
   const plannedWorktrees = new Set(activeWorktrees);
   for (const item of selected) {
-    const exclusive = item.explicitTaskId === null || touchesHotCore(item.allowed_paths, hotCorePaths);
-    const concurrent = explicitMaxDisjoint > 1 && !exclusive;
+    const concurrent = maxDisjointWriters > 1 && !item.exclusive;
     const worktree = resolveAssignedWorktree(project, item.explicitTaskId, {
       concurrent,
       activeWorktrees: plannedWorktrees,
@@ -331,15 +301,15 @@ function selectSlotBatch(project, projectIndex, hint, state) {
     const slotTask = {
       repoId: project.repo_id,
       taskId: String(item.explicitTaskId ?? projectIndex),
-      allowedPaths: item.allowed_paths,
+      allowedPaths: item.raw_allowed_paths,
     };
     batch.push({
       slotTask,
       explicitTaskId: item.explicitTaskId,
       selectedTask: item.selectedTask,
       worktree,
-      allowed_paths: item.allowed_paths,
-      exclusive,
+      allowed_paths: item.exclusive ? null : item.raw_allowed_paths,
+      exclusive: item.exclusive,
     });
   }
   return batch;
@@ -361,7 +331,7 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
   }
   for (const p of projects) if (p.channel !== undefined) checkChannel(p.channel);
   if (!integer(ciHealerIntervalMs, 0)) throw new Error('ci_healer_interval_invalid');
-  const explicitMaxDisjoint = resolveMaxDisjointWriters(maxDisjointWritersPerRepo, pool);
+  const maxDisjointWriters = resolveMaxDisjointWriters(maxDisjointWritersPerRepo, pool);
   const heavyGate = resolveHeavyGate(heavyGateSemaphore, maxHeavyGates);
   const active = new Set(), activeWorktrees = new Set(), retryAt = new Map(), launchDelays = new Map(), healAt = new Map();
   const quarantined = new Set(), taskRetries = new Map();
@@ -442,7 +412,7 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
     const ordered = [...projects.slice(cursor), ...projects.slice(0, cursor)];
     const activeSnapshot = [...active];
     const ready = await Promise.all(ordered.map(async p => {
-      if (!canPollProject(p, activeSnapshot, explicitMaxDisjoint) || (retryAt.get(p) ?? 0) > now()) return false;
+      if (!canPollProject(p, activeSnapshot, maxDisjointWriters) || (retryAt.get(p) ?? 0) > now()) return false;
       // CI intake is best effort; provider outages must not strand ready work.
       if ((healAt.get(p) ?? 0) <= now()) {
         healAt.set(p, now() + ciHealerIntervalMs);
@@ -511,7 +481,7 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
       // actual native claim under a shared, durable lock before spawn.
       const hint = ready[index];
       const batch = selectSlotBatch(p, projects.indexOf(p), hint, {
-        explicitMaxDisjoint,
+        maxDisjointWriters,
         hotCorePaths,
         activeEntries: [...active],
         activeWorktrees,

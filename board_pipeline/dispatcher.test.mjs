@@ -147,6 +147,7 @@ test('a Board wake admits disjoint scope during managed intake and CI failure; d
   const calls = [], launched = [], errors = [], subscriptions = [];
   let ready = false, passes = 0;
   const d = createDispatcher({ projects: [writer, managed, overlap], pool,
+    maxDisjointWritersPerRepo: 2,
     feedFor: p => p === managed && { poll: q => q.last ? { cursor: 'initial' } : page.promise },
     watchRequests: (p, { signal }) => { subscriptions.push({ p, signal }); return watchDone.promise; },
     ciHealer: p => { calls.push(`heal:${p.worktree}`); if (p === managed) throw new Error('CI offline'); },
@@ -154,16 +155,17 @@ test('a Board wake admits disjoint scope during managed intake and CI failure; d
     poll: p => {
       calls.push(`poll:${p.worktree}`);
       if (p === managed && !ready) return false;
-      return { taskId: p.worktree, allowed_paths: p === managed ? 'docs/' : 'src/' };
+      const taskId = p === writer ? '1' : p === managed ? '2' : '3';
+      return { taskId, allowed_paths: p === managed ? 'docs/' : 'src/' };
     },
     resources: async () => {
       if (++passes === 2) { inPass.resolve(); await continuePass.promise; }
       return host(4096, 8);
     },
-    launch: p => { launched.push(p); if (p === managed) admitted.resolve(); return writersDone.promise; },
+    launch: p => { launched.push(p.worktree); if (p.worktree === 'managed-t2') admitted.resolve(); return writersDone.promise; },
   });
   await d.tick();
-  assert.deepEqual(launched, [writer]);
+  assert.deepEqual(launched, ['writer-t1']);
   const running = d.tick();
   await inPass.promise;
   assert.equal(d.tick(), running);
@@ -174,7 +176,7 @@ test('a Board wake admits disjoint scope during managed intake and CI failure; d
   continuePass.resolve();
   await running;
   await withAssertTimeout(admitted.promise, 'managed admission'); // no timer or manual third tick
-  assert.deepEqual(launched, [writer, managed]);
+  assert.deepEqual(launched, ['writer-t1', 'managed-t2']);
   assert.equal(passes, 3);
   assert.deepEqual(subscriptions.map(s => s.p), [managed]);
   assert.deepEqual(calls.filter(c => c.endsWith(':managed')), ['heal:managed', 'poll:managed', 'poll:managed', 'poll:managed']);
@@ -298,9 +300,9 @@ test('capacity is oversubscribed by cpu with sustained five minute load as the p
 
 test('dispatcher quarantines failing task and dependents while independent queued tasks continue running', async () => {
   const slots = [
-    { repo_id: 'repo-q', worktree: '/wt/t1' },
-    { repo_id: 'repo-q', worktree: '/wt/t2' },
-    { repo_id: 'repo-q', worktree: '/wt/t3' },
+    { repo_id: 'repo-q-1', worktree: '/wt/t1' },
+    { repo_id: 'repo-q-2', worktree: '/wt/t2' },
+    { repo_id: 'repo-q-3', worktree: '/wt/t3' },
   ];
   const hintsByWorktree = {
     '/wt/t1': { taskId: 'T-1', allowed_paths: 'src/a/' },
@@ -453,6 +455,31 @@ test('default maxDisjointWritersPerRepo=1 stays strictly single-writer per proje
   assert.deepEqual(launched, ['101', '102']);
   finish.get('102')();
   await d.drain();
+
+  // Default maxDisjointWritersPerRepo=1 (when omitted) also caps multiple project entries sharing one canonical repo.
+  const defaultMultiEntryStarts = [];
+  const defaultMultiEntryFinish = [];
+  const dDefaultOne = createDispatcher({
+    projects: [
+      { repo_id: 'Repo-Default-Cap', worktree: '/wt/def-cap-1' },
+      { repo_id: 'repo-default-cap', worktree: '/wt/def-cap-2' },
+    ],
+    pool,
+    resources: () => host(8192, 8),
+    poll: async p => ({
+      taskId: p.worktree === '/wt/def-cap-1' ? '211' : '212',
+      allowed_paths: p.worktree === '/wt/def-cap-1' ? 'src/a/' : 'src/b/',
+    }),
+    launch: p => {
+      defaultMultiEntryStarts.push(p.worktree);
+      return new Promise(resolve => defaultMultiEntryFinish.push(resolve));
+    },
+  });
+  await dDefaultOne.tick();
+  await dDefaultOne.tick();
+  assert.deepEqual(defaultMultiEntryStarts, ['/wt/def-cap-1']);
+  for (const done of defaultMultiEntryFinish) done();
+  await dDefaultOne.drain();
 
   // Explicit maxDisjointWritersPerRepo=1 also caps multiple project entries sharing one canonical repo.
   const multiEntryStarts = [];
@@ -647,6 +674,61 @@ test('hot-core and invalid tasks run exclusively and two active writers never sh
   assert.deepEqual(nonNumericStarts, [{ id: 'T-1', worktree: '/wt/repo-nonnum' }]);
   for (const done of nonNumericDone) done();
   await dNonNum.drain();
+
+  // Valid numeric task followed by malformed non-numeric ID must NEVER admit the malformed ID on base worktree concurrently.
+  const mixedRuns = new Map();
+  const mixedStarts = [];
+  let mixedQueue = [
+    { id: '1', allowed_paths: 'src/a/' },
+    { id: 'T-2', allowed_paths: 'src/b/' },
+  ];
+  const dMixed = createDispatcher({
+    projects: [{ repo_id: 'repo-mixed', worktree: '/wt/repo-mixed' }],
+    pool,
+    maxDisjointWritersPerRepo: 2,
+    resources: () => host(8192, 8),
+    poll: async () => ({ tasks: mixedQueue }),
+    launch: (p, opts) => {
+      mixedStarts.push({ id: opts.task.id, worktree: p.worktree });
+      return new Promise(resolve => mixedRuns.set(opts.task.id, resolve));
+    },
+  });
+  await dMixed.tick();
+  assert.deepEqual(mixedStarts, [{ id: '1', worktree: '/wt/repo-mixed-t1' }]);
+  // Even on a subsequent tick while task 1 is active, T-2 remains deferred.
+  await dMixed.tick();
+  assert.equal(mixedStarts.length, 1);
+
+  // Once task 1 finishes, T-2 runs exclusively on the base worktree and blocks numeric task 3 until done.
+  mixedRuns.get('1')();
+  await new Promise(resolve => setImmediate(resolve));
+  mixedQueue = [
+    { id: 'T-2', allowed_paths: 'src/b/' },
+    { id: '3', allowed_paths: 'src/c/' },
+  ];
+  await dMixed.tick();
+  assert.deepEqual(mixedStarts, [
+    { id: '1', worktree: '/wt/repo-mixed-t1' },
+    { id: 'T-2', worktree: '/wt/repo-mixed' },
+  ]);
+  await dMixed.tick();
+  assert.equal(mixedStarts.length, 2, 'numeric task must not join an active exclusive non-numeric task');
+  mixedRuns.get('T-2')();
+  await dMixed.drain();
+
+  // Invalid base worktree in concurrent mode fails closed instead of falling back to the invalid base path.
+  const badBaseStarts = [];
+  const dBadBase = createDispatcher({
+    projects: [{ repo_id: 'repo-bad-base', worktree: '/wt/../escape' }],
+    pool,
+    maxDisjointWritersPerRepo: 2,
+    resources: () => host(8192, 8),
+    poll: async () => ({ tasks: [{ id: '1', allowed_paths: 'src/a/' }] }),
+    launch: p => { badBaseStarts.push(p.worktree); },
+  });
+  await dBadBase.tick();
+  assert.deepEqual(badBaseStarts, []);
+  await dBadBase.drain();
 });
 
 test('multi-writer dispatcher honors capacity cap, custom hotCorePaths, custom heavyGate, single hints, and derived worktrees', async () => {

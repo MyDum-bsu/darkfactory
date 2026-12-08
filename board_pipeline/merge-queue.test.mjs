@@ -967,7 +967,19 @@ test('processMergeCandidate enforces allowed_paths scope check and reverify hook
   assert.equal(onlyRes.status, 'merged');
   assert.equal(onlyRes.retested, true);
 
-  // Fast-forward path with getChangedPaths also rejects scope violations fail-closed.
+  // Fast-forward path with getChangedPaths merges when diff stays inside allowed_paths and rejects violations.
+  const ffOkPorts = {
+    ...portsMock({ ancestor: true }),
+    getChangedPaths: async (head, sha) => {
+      assert.equal(head, SHA_A);
+      assert.equal(sha, SHA_B);
+      return ['src/mod/ok.mjs'];
+    },
+  };
+  const ffOkRes = await processMergeCandidate(validCandidate({ allowed_paths: 'src/mod/' }), ffOkPorts);
+  assert.deepEqual(ffOkRes, { status: 'merged', mode: 'fast_forward', sha: SHA_B, retested: false });
+  assert.equal(ffOkPorts.calls.fastForward.length, 1);
+
   const ffBadPorts = {
     ...portsMock({ ancestor: true }),
     getChangedPaths: async () => ['outside.mjs'],
@@ -976,7 +988,17 @@ test('processMergeCandidate enforces allowed_paths scope check and reverify hook
   assert.equal(ffBadRes.status, 'scope_violation');
   assert.equal(ffBadPorts.calls.fastForward.length, 0);
 
-  // Fast-forward path without getChangedPaths still rejects invalid allowed_paths fail-closed.
+  // Fast-forward path without getChangedPaths fails closed for BOTH invalid AND valid allowed_paths (no diff proof).
+  const ffMissingProofPorts = portsMock({ ancestor: true });
+  const ffMissingProofRes = await processMergeCandidate(
+    validCandidate({ allowed_paths: 'src/mod/' }),
+    ffMissingProofPorts,
+  );
+  assert.equal(ffMissingProofRes.status, 'scope_violation');
+  assert.equal(ffMissingProofRes.reason, 'changed_paths_invalid');
+  assert.equal(ffMissingProofRes.action, 'return_to_worker');
+  assert.equal(ffMissingProofPorts.calls.fastForward.length, 0);
+
   const ffInvalidScopePorts = portsMock({ ancestor: true });
   const ffInvalidScopeRes = await processMergeCandidate(
     validCandidate({ allowed_paths: '../escape' }),
@@ -985,6 +1007,11 @@ test('processMergeCandidate enforces allowed_paths scope check and reverify hook
   assert.equal(ffInvalidScopeRes.status, 'scope_violation');
   assert.equal(ffInvalidScopeRes.reason, 'allowed_paths_invalid');
   assert.equal(ffInvalidScopePorts.calls.fastForward.length, 0);
+
+  await assert.rejects(
+    () => processMergeCandidate(validCandidate(), { ...portsMock(), getChangedPaths: 'not-a-fn' }),
+    /merge_port_invalid/,
+  );
 
   // Options-level allowed_paths, allowedPaths, and reverify hook are enforced and validated.
   const optReverifyCalls = [];
