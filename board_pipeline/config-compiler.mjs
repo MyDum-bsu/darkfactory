@@ -38,10 +38,10 @@ const ruleFields = entry => {
   return rules;
 };
 
-const JS_TEST_EXT = /[^/]\.[cm]?js$/;
+const JS_TEST_EXT = /[^/]\.[cm]?[jt]s$/;
 const UNSAFE_PROOF_PATH = /[\x00-\x1f\x7f-\x9f\\*?[\]{}<>|;&`]|[^\S ]/;
 const SHELL_UNSAFE = /[<>|;&$`()\\'"#!~]|[^\S \t]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
-const PACKAGE_TEST_GLOB = /^[\w./-]+\/\*\.test\.[cm]?js$/;
+const PACKAGE_TEST_GLOB = /^[\w./-]+\/\*\.test\.[cm]?[jt]s$/;
 
 // Node CLI options that consume the immediately following argv token as their
 // operand; accounted for so option values like `foo.js` are never miscounted as
