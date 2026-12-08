@@ -4,6 +4,46 @@ import { lstat, mkdir, open, readFile, realpath, rename } from 'node:fs/promises
 import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 
+const TASK_ID_RE = /^[1-9]\d*$/;
+const WORKTREE_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+
+function normalizeBaseWorktree(baseWorktree) {
+  if (typeof baseWorktree !== 'string' || WORKTREE_CONTROL_RE.test(baseWorktree) ||
+      baseWorktree.trim() !== baseWorktree) {
+    throw new Error('worktree_base_invalid');
+  }
+  const normalized = baseWorktree.replace(/\/+$/, '');
+  if (!normalized || normalized.split('/').includes('..')) {
+    throw new Error('worktree_base_invalid');
+  }
+  return normalized;
+}
+
+function normalizePositiveTaskId(taskId) {
+  const raw = typeof taskId === 'number' && Number.isSafeInteger(taskId)
+    ? String(taskId)
+    : taskId;
+  if (typeof raw !== 'string' || !TASK_ID_RE.test(raw)) {
+    throw new Error('task_id_invalid');
+  }
+  return raw;
+}
+
+// Resolve a per-task ephemeral worktree path when concurrent multi-writer
+// slots are enabled, failing closed on invalid base paths, task IDs, or options.
+export function resolveTaskWorktreePath(baseWorktree, taskId, options = {}) {
+  const normalizedBase = normalizeBaseWorktree(baseWorktree);
+  const normalizedTaskId = normalizePositiveTaskId(taskId);
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error('worktree_options_invalid');
+  }
+  const { concurrent = false } = options;
+  if (typeof concurrent !== 'boolean') {
+    throw new Error('worktree_options_invalid');
+  }
+  return concurrent ? `${normalizedBase}-t${normalizedTaskId}` : normalizedBase;
+}
+
 export async function syncDir(path) {
   const marker = await open(path, 'r');
   try { await marker.sync(); } finally { await marker.close(); }

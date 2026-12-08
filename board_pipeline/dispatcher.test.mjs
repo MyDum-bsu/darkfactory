@@ -16,6 +16,16 @@ const projects = [...readyQueues].map(repo_id => ({ repo_id }));
 const host = (memoryMiB, cpuCount) => ({ availableMemoryBytes: memoryMiB * 2 ** 20, cpuCount });
 const pool = { memoryPerSlotMiB: 512, minSlots: 1, maxSlots: 12 };
 
+function withAssertTimeout(promise, label, ms = 500) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new assert.AssertionError({ message: `timeout waiting for ${label}` })), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 test('capacity tracks host RAM, CPU and explicit bounds, including zero safe slots', () => {
   assert.equal(calculateSlotCapacity(host(5120, 32), pool), 10);
   assert.equal(calculateSlotCapacity(host(5120, 2), { ...pool, cpuOversubscription: 1 }), 2);
@@ -163,7 +173,7 @@ test('a Board wake admits disjoint scope during managed intake and CI failure; d
   assert.equal(passes, 2, 'feed did not start a concurrent pass');
   continuePass.resolve();
   await running;
-  await admitted.promise; // no timer or manual third tick
+  await withAssertTimeout(admitted.promise, 'managed admission'); // no timer or manual third tick
   assert.deepEqual(launched, [writer, managed]);
   assert.equal(passes, 3);
   assert.deepEqual(subscriptions.map(s => s.p), [managed]);
@@ -495,12 +505,13 @@ test('maxDisjointWritersPerRepo > 1 dispatches disjoint non-hot-core tasks with 
     { id: '103', allowed_paths: 'src/b/' },
     { id: '104', allowed_paths: 'docs/' },
   ];
+  let pollCount = 0;
   const d = createDispatcher({
     projects: [{ repo_id: 'repo-par', worktree: '/wt/repo-par' }],
     pool,
     maxDisjointWritersPerRepo: 2,
     resources: () => host(8192, 8),
-    poll: async () => ({ tasks: remaining }),
+    poll: async () => { pollCount += 1; return { tasks: remaining }; },
     launch: (p, opts) => {
       launched.push({
         taskId: opts.task.id,
@@ -514,14 +525,16 @@ test('maxDisjointWritersPerRepo > 1 dispatches disjoint non-hot-core tasks with 
 
   const tick1 = await d.tick();
   assert.equal(tick1.active, 2);
+  assert.equal(pollCount, 1);
   assert.deepEqual(launched, [
     { taskId: '101', projectWorktree: '/wt/repo-par-t101', optionWorktree: '/wt/repo-par-t101', hasHeavyGate: true },
     { taskId: '103', projectWorktree: '/wt/repo-par-t103', optionWorktree: '/wt/repo-par-t103', hasHeavyGate: true },
   ]);
 
-  // While 101 and 103 are active, another tick launches nothing (cap=2 reached).
+  // While 101 and 103 are active, another tick skips polling because cap=2 is reached.
   const tick2 = await d.tick();
   assert.equal(tick2.active, 2);
+  assert.equal(pollCount, 1, 'must not poll repo when active count reached maxDisjointWritersPerRepo');
   assert.equal(launched.length, 2);
 
   // Finish 103 (removing it from queue); 104 is disjoint from active 101, while 102 overlaps 101.
@@ -561,12 +574,13 @@ test('hot-core and invalid tasks run exclusively and two active writers never sh
     { id: '301', allowed_paths: 'package.json' },
     { id: '302', allowed_paths: 'src/clean/' },
   ];
+  let excPolls = 0;
   const d = createDispatcher({
     projects: [{ repo_id: 'repo-exc', worktree: '/wt/repo-exc' }],
     pool,
     maxDisjointWritersPerRepo: 3,
     resources: () => host(8192, 8),
-    poll: async () => ({ tasks: queue }),
+    poll: async () => { excPolls += 1; return { tasks: queue }; },
     launch: (p, opts) => {
       launched.push({ id: opts.task.id, worktree: p.worktree });
       return new Promise(resolve => runs.set(opts.task.id, resolve));
@@ -576,7 +590,9 @@ test('hot-core and invalid tasks run exclusively and two active writers never sh
   // Hot-core task first when idle runs alone on base worktree; clean task waits.
   await d.tick();
   assert.deepEqual(launched, [{ id: '301', worktree: '/wt/repo-exc' }]);
+  assert.equal(excPolls, 1);
   await d.tick();
+  assert.equal(excPolls, 1, 'must not poll repo while an exclusive hot-core writer is active');
   assert.equal(launched.length, 1, 'no concurrent writer may join an active hot-core task');
 
   runs.get('301')();
@@ -633,6 +649,118 @@ test('hot-core and invalid tasks run exclusively and two active writers never sh
   await dNonNum.drain();
 });
 
+test('multi-writer dispatcher honors capacity cap, custom hotCorePaths, custom heavyGate, single hints, and derived worktrees', async () => {
+  const { createHeavyGateSemaphore } = dispatcherModule;
+
+  // Custom heavyGateSemaphore is wired through; invalid semaphore fails closed.
+  const customGate = createHeavyGateSemaphore({ maxConcurrent: 2 });
+  assert.throws(
+    () => createDispatcher({ projects: [{ repo_id: 'r', worktree: '/wt/r' }], heavyGateSemaphore: null }),
+    /heavy_gate_semaphore_invalid/,
+  );
+  assert.throws(
+    () => createDispatcher({ projects: [{ repo_id: 'r', worktree: '/wt/r' }], heavyGateSemaphore: {} }),
+    /heavy_gate_semaphore_invalid/,
+  );
+
+  // Capacity (2 slots) caps multi-writer batch even when maxDisjointWritersPerRepo=4.
+  const capStarts = [];
+  const capDone = [];
+  const dCap = createDispatcher({
+    projects: [
+      { repo_id: 'repo-a', worktree: '/wt/ra' },
+      { repo_id: 'repo-b', worktree: '/wt/rb' },
+    ],
+    pool,
+    maxDisjointWritersPerRepo: 4,
+    hotCorePaths: ['src/custom-core/'],
+    heavyGateSemaphore: customGate,
+    resources: () => host(1024, 8), // 1024 / 512 = capacity 2
+    poll: async p => (p.repo_id === 'repo-a'
+      ? {
+        tasks: [
+          { id: '401', allowedPaths: ['src/x/'] },
+          { id: '402', labels: { allowed_paths: 'src/custom-core/main.mjs' } },
+          { id: '403', labels: { allowedPaths: ['src/y/'] } },
+          { id: '404', allowed_paths: 'src/z/' },
+        ],
+      }
+      : { taskId: '501', allowed_paths: 'docs/' }),
+    launch: (p, opts) => {
+      assert.equal(opts.heavyGate, customGate);
+      capStarts.push({ repo: p.repo_id, id: opts.task?.id ?? 'single', worktree: p.worktree });
+      return new Promise(resolve => capDone.push(resolve));
+    },
+  });
+  assert.equal(dCap.heavyGate, customGate);
+  const resCap = await dCap.tick();
+  assert.equal(resCap.capacity, 2);
+  assert.equal(resCap.active, 2);
+  assert.deepEqual(capStarts, [
+    { repo: 'repo-a', id: '401', worktree: '/wt/ra-t401' },
+    { repo: 'repo-a', id: '403', worktree: '/wt/ra-t403' },
+  ]);
+  for (const done of capDone) done();
+  await dCap.drain();
+
+  // Single-task hints with quarantine, active dedupe, boolean exclusive hint, and omitted worktree.
+  const singleRuns = new Map();
+  const singleStarts = [];
+  let hintMode = 'single';
+  const singleHints = {
+    quarantined: { taskId: '600', allowed_paths: 'src/a/' },
+    single: { taskId: '601', allowed_paths: 'src/a/' },
+    second: { taskId: '602', allowed_paths: 'src/b/' },
+    'bad-id': { taskId: 'T-bad', allowed_paths: 'src/c/' },
+    bool: true,
+  };
+  const dSingle = createDispatcher({
+    projects: [{ repo_id: 'repo-nowt' }],
+    pool,
+    maxDisjointWritersPerRepo: 2,
+    quarantinedIds: ['600'],
+    resources: () => host(8192, 8),
+    poll: async () => singleHints[hintMode],
+    launch: (p, opts) => {
+      singleStarts.push({ worktree: p.worktree, optWorktree: opts.worktree });
+      return new Promise(resolve => singleRuns.set(singleStarts.length, resolve));
+    },
+  });
+
+  hintMode = 'quarantined';
+  await dSingle.tick();
+  assert.equal(singleStarts.length, 0);
+
+  hintMode = 'single';
+  await dSingle.tick();
+  assert.deepEqual(singleStarts, [{ worktree: 'repo-nowt-t601', optWorktree: 'repo-nowt-t601' }]);
+  // Same active taskId is not re-launched on next tick.
+  await dSingle.tick();
+  assert.equal(singleStarts.length, 1);
+
+  // Non-numeric ID with omitted base worktree fails closed instead of sharing undefined worktree.
+  hintMode = 'bad-id';
+  await dSingle.tick();
+  assert.equal(singleStarts.length, 1);
+
+  // Distinct disjoint numeric task gets distinct derived worktree.
+  hintMode = 'second';
+  await dSingle.tick();
+  assert.equal(singleStarts.length, 2);
+  assert.deepEqual(singleStarts[1], { worktree: 'repo-nowt-t602', optWorktree: 'repo-nowt-t602' });
+
+  for (const done of singleRuns.values()) done();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Boolean hint in multi-writer mode runs exclusively without worktree mutation.
+  hintMode = 'bool';
+  await dSingle.tick();
+  assert.equal(singleStarts.length, 3);
+  assert.deepEqual(singleStarts[2], { worktree: undefined, optWorktree: undefined });
+  singleRuns.get(3)();
+  await dSingle.drain();
+});
+
 test('createHeavyGateSemaphore enforces maxConcurrent, FIFO order, idempotent release, and AbortSignal', async () => {
   assert.equal(typeof dispatcherModule.createHeavyGateSemaphore, 'function');
   const { createHeavyGateSemaphore } = dispatcherModule;
@@ -664,13 +792,13 @@ test('createHeavyGateSemaphore enforces maxConcurrent, FIFO order, idempotent re
   assert.equal(r1(), true);
   assert.equal(r1(), false);
   assert.equal(r1.release(), false);
-  const r2 = await p2;
+  const r2 = await withAssertTimeout(p2, 'p2 acquire');
   assert.equal(sem.active, 1);
   assert.equal(sem.queued, 1);
   assert.deepEqual(order, ['a1', 'a2']);
 
   assert.equal(r2(), true);
-  const r3 = await p3;
+  const r3 = await withAssertTimeout(p3, 'p3 acquire');
   assert.equal(sem.active, 1);
   assert.equal(sem.queued, 0);
   assert.deepEqual(order, ['a1', 'a2', 'a3']);
@@ -694,14 +822,14 @@ test('createHeavyGateSemaphore enforces maxConcurrent, FIFO order, idempotent re
   const w3 = sem.acquire();
   assert.equal(sem.queued, 3);
   ac2.abort(abortReason);
-  await assert.rejects(() => w2, err => err === abortReason);
+  await assert.rejects(() => withAssertTimeout(w2, 'w2 abort'), err => err === abortReason);
   assert.equal(sem.queued, 2);
 
   hold();
-  const g1 = await w1;
+  const g1 = await withAssertTimeout(w1, 'w1 acquire');
   assert.equal(sem.active, 1);
   g1();
-  const g3 = await w3;
+  const g3 = await withAssertTimeout(w3, 'w3 acquire');
   assert.equal(sem.active, 1);
   g3();
   assert.equal(sem.active, 0);
@@ -811,7 +939,7 @@ test('property invariant: concurrent dispatcher scopes/worktrees and semaphore b
       if (willAbort) ac.abort(new Error(`abort-${i}`));
       tasks.push(p);
     }
-    await Promise.all(tasks);
+    await withAssertTimeout(Promise.all(tasks), `semaphore trial ${trial}`);
     assert.ok(observedMax <= cap);
     assert.equal(sem.active, 0);
     assert.equal(sem.queued, 0);

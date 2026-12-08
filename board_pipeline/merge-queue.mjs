@@ -27,6 +27,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveGitIdentity } from './cmd-guard.mjs';
+import { checkScopeFence } from './scope-fence.mjs';
+import { normalizeScopePattern } from './scope-disjoint.mjs';
 export { resolveGitIdentity };
 
 const SHA_RE = /^[a-f0-9]{40}$/;
@@ -167,14 +169,119 @@ export function validateMergeCandidate(candidate) {
   return true;
 }
 
-const REQUIRED_PORTS = ['isAncestor', 'getHead', 'tryFastForward', 'tryRebase',
-  'runSmokeCheck', 'updateBranch'];
+const REQUIRED_PORTS = ['isAncestor', 'getHead', 'tryFastForward', 'tryRebase', 'updateBranch'];
 
-function checkPorts(ports) {
+function parseStrictAllowedPaths(raw) {
+  let entries;
+  if (typeof raw === 'string') {
+    entries = raw.split(',');
+  } else if (Array.isArray(raw)) {
+    entries = raw;
+  } else {
+    return null;
+  }
+  if (entries.length === 0) return null;
+  const normalized = [];
+  for (const item of entries) {
+    const clean = normalizeScopePattern(item);
+    if (clean === null) return null;
+    normalized.push(clean);
+  }
+  return normalized;
+}
+
+function resolveAllowedPathsOption(candidate, options) {
+  if (Object.hasOwn(candidate, 'allowed_paths')) return { provided: true, value: candidate.allowed_paths };
+  if (Object.hasOwn(candidate, 'allowedPaths')) return { provided: true, value: candidate.allowedPaths };
+  if (options && typeof options === 'object') {
+    if (Object.hasOwn(options, 'allowed_paths')) return { provided: true, value: options.allowed_paths };
+    if (Object.hasOwn(options, 'allowedPaths')) return { provided: true, value: options.allowedPaths };
+  }
+  return { provided: false, value: undefined };
+}
+
+function verifyDiffScope(allowedRaw, changedPaths) {
+  const allowed = parseStrictAllowedPaths(allowedRaw);
+  if (allowed === null) {
+    return { ok: false, reason: 'allowed_paths_invalid', violations: [] };
+  }
+  if (!Array.isArray(changedPaths)) {
+    return { ok: false, reason: 'changed_paths_invalid', violations: [] };
+  }
+  const fence = checkScopeFence({ allowedPaths: allowed, changedPaths });
+  if (fence.ok !== true) {
+    return { ok: false, reason: fence.reason ?? 'scope_fence_violation', violations: fence.violations ?? [] };
+  }
+  return { ok: true, violations: [] };
+}
+
+function resolveReverifyHook(ports, options) {
+  if (ports.reverify !== undefined && typeof ports.reverify !== 'function') {
+    throw invalid('merge_port_invalid');
+  }
+  if (options?.reverify !== undefined && typeof options.reverify !== 'function') {
+    throw invalid('merge_reverify_invalid');
+  }
+  return ports.reverify ?? options?.reverify ?? null;
+}
+
+function checkPorts(ports, options) {
   if (ports === null || typeof ports !== 'object') throw invalid('merge_ports_required');
   for (const name of REQUIRED_PORTS) {
     if (typeof ports[name] !== 'function') throw invalid('merge_port_missing');
   }
+  const reverify = resolveReverifyHook(ports, options);
+  if (reverify === null && typeof ports.runSmokeCheck !== 'function') {
+    throw invalid('merge_port_missing');
+  }
+  return reverify;
+}
+
+async function checkFastForwardScope(scopeSpec, head, sha, ports) {
+  if (!scopeSpec.provided) return null;
+  if (typeof ports.getChangedPaths === 'function') {
+    const changed = await ports.getChangedPaths(head, sha);
+    const scopeCheck = verifyDiffScope(scopeSpec.value, changed);
+    if (!scopeCheck.ok) {
+      return { status: 'scope_violation', sha, violations: scopeCheck.violations,
+        reason: scopeCheck.reason, action: 'return_to_worker' };
+    }
+    return null;
+  }
+  if (parseStrictAllowedPaths(scopeSpec.value) === null) {
+    return { status: 'scope_violation', sha, violations: [],
+      reason: 'allowed_paths_invalid', action: 'return_to_worker' };
+  }
+  return null;
+}
+
+async function verifyRebasedDiffAndHooks(rebase, head, branch, candidate, ports, scopeSpec, reverifyHook) {
+  if (scopeSpec.provided) {
+    const changed = typeof ports.getChangedPaths === 'function'
+      ? await ports.getChangedPaths(head, rebase.rebasedSha)
+      : (Array.isArray(rebase.changedPaths) ? rebase.changedPaths : null);
+    const scopeCheck = verifyDiffScope(scopeSpec.value, changed);
+    if (!scopeCheck.ok) {
+      return { status: 'scope_violation', rebasedSha: rebase.rebasedSha,
+        violations: scopeCheck.violations, reason: scopeCheck.reason, action: 'return_to_worker' };
+    }
+  }
+  if (reverifyHook !== null) {
+    const rev = await reverifyHook(rebase.rebasedSha, { branch, expectedHead: head, candidate });
+    const revOk = rev?.ok === true && (rev.sha === undefined || rev.sha === rebase.rebasedSha);
+    if (!revOk) {
+      return { status: 'reverify_failed', rebasedSha: rebase.rebasedSha,
+        reason: rev?.reason ?? 'reverify_failed', action: 'return_to_worker' };
+    }
+  }
+  if (typeof ports.runSmokeCheck === 'function') {
+    const smoke = await ports.runSmokeCheck(rebase.rebasedSha);
+    if (!smoke || smoke.ok !== true) {
+      return { status: 'smoke_failed', rebasedSha: rebase.rebasedSha,
+        reason: smoke?.reason ?? 'smoke_check_failed', action: 'return_to_worker' };
+    }
+  }
+  return null;
 }
 
 function portFailed(result) {
@@ -196,7 +303,8 @@ function transientError(reason) {
 // expectedHead прочитанной головы, чтобы ушедшая голова не приняла merge.
 export async function processMergeCandidate(candidate, ports, options = {}) {
   validateMergeCandidate(candidate);
-  checkPorts(ports);
+  const reverifyHook = checkPorts(ports, options);
+  const scopeSpec = resolveAllowedPathsOption(candidate, options);
   const branch = canonicalizeBranchName(candidate.targetBranch);
   if (isProtectedBranch(branch) &&
       !await ownerApprovalVerified(candidate, branch, ports, options)) {
@@ -205,6 +313,8 @@ export async function processMergeCandidate(candidate, ports, options = {}) {
   try {
     const head = await ports.getHead(branch);
     if (typeof head === 'string' && SHA_RE.test(head) && await ports.isAncestor(head, candidate.sha)) {
+      const ffScopeFailure = await checkFastForwardScope(scopeSpec, head, candidate.sha, ports);
+      if (ffScopeFailure !== null) return ffScopeFailure;
       const ff = await ports.tryFastForward(branch, candidate.sha, { expectedHead: head });
       if (portFailed(ff)) return transientError(ff.reason ?? 'fast_forward_failed');
       return { status: 'merged', mode: 'fast_forward', sha: candidate.sha, retested: false };
@@ -218,13 +328,10 @@ export async function processMergeCandidate(candidate, ports, options = {}) {
     if (typeof rebase.rebasedSha !== 'string' || !SHA_RE.test(rebase.rebasedSha)) {
       throw invalid('rebase_result_invalid');
     }
-    // Перебазированный SHA — новый коммит: L1 smoke повторяется всегда,
-    // кандидат без перепроверки в интеграционную ветку не попадает.
-    const smoke = await ports.runSmokeCheck(rebase.rebasedSha);
-    if (!smoke || smoke.ok !== true) {
-      return { status: 'smoke_failed', rebasedSha: rebase.rebasedSha,
-        reason: smoke?.reason ?? 'smoke_check_failed', action: 'return_to_worker' };
-    }
+    const rebasedFailure = await verifyRebasedDiffAndHooks(
+      rebase, head, branch, candidate, ports, scopeSpec, reverifyHook,
+    );
+    if (rebasedFailure !== null) return rebasedFailure;
     const updated = await ports.updateBranch(branch, rebase.rebasedSha, { expectedHead: head });
     if (portFailed(updated)) return transientError(updated.reason ?? 'update_branch_failed');
     return { status: 'merged', mode: 'rebased', sha: rebase.rebasedSha, retested: true };
@@ -265,6 +372,53 @@ async function resolveRebaseCommitter(git, configuredIdentity) {
   };
 }
 
+function createFifoSerializer() {
+  let tail = Promise.resolve();
+  return function serialize(fn) {
+    const run = tail.then(fn, fn);
+    tail = run.then(() => {}, () => {});
+    return run;
+  };
+}
+
+async function readGitChangedPaths(git, fromSha, toSha) {
+  const raw = await git('diff', '--name-only', '-z', '--no-renames', fromSha, toSha);
+  return raw ? raw.split('\0').filter(Boolean) : [];
+}
+
+function buildIntegrationVerificationPorts(runL1, reverify) {
+  const ports = {};
+  if (reverify !== undefined) {
+    if (typeof reverify !== 'function') throw invalid('reverify_hook_invalid');
+    ports.reverify = async (rebasedSha, ctx) => {
+      const result = await reverify(rebasedSha, ctx);
+      return result && typeof result === 'object' ? result : { ok: false, reason: 'reverify_failed' };
+    };
+  }
+  if (typeof runL1 === 'function') {
+    ports.runSmokeCheck = async rebasedSha => {
+      const result = await runL1(rebasedSha);
+      return { ok: result?.ok === true && result.sha === rebasedSha };
+    };
+  }
+  return ports;
+}
+
+function buildIntegrationCandidate(subject, branch) {
+  const candidate = {
+    taskId: subject.taskId,
+    sha: subject.sha,
+    receipt: { outcome: 'verified' },
+    targetBranch: branch,
+  };
+  if (Object.hasOwn(subject, 'allowedPaths')) {
+    candidate.allowedPaths = subject.allowedPaths;
+  } else if (Object.hasOwn(subject, 'allowed_paths')) {
+    candidate.allowed_paths = subject.allowed_paths;
+  }
+  return candidate;
+}
+
 // Local-only Git ports. The target is a dedicated, non-checked-out local
 // branch, never the worker branch or the operator's current checkout. A
 // fresh claim fast-forwards only a clean, enrolled slot. No reset on drift.
@@ -274,6 +428,7 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
     throw new Error('integration_branch_invalid');
   }
   const configuredIdentity = resolveGitIdentity({ gitAuthor });
+  const serialize = createFifoSerializer();
   const ref = `refs/heads/${branch}`;
   const git = (...args) => command('--no-replace-objects', ...args);
   const head = () => git('rev-parse', '--verify', `${ref}^{commit}`);
@@ -313,9 +468,11 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
     }
     return base;
   }
-  async function integrateOnce({ taskId, base, sha, runL1, beforeUpdate, exactSubject, sealedBase }) {
+  async function integrateOnce(subject) {
+    const { base, sha, runL1, reverify, beforeUpdate, exactSubject, sealedBase } = subject;
     if (!SHA_RE.test(base) || !SHA_RE.test(sha) || !await ancestor(base, sha)) throw new Error('integration_base_invalid');
     let expected, scratch, tree, added = false;
+    const verificationPorts = buildIntegrationVerificationPorts(runL1, reverify);
     const update = async (_, next, { expectedHead }) => {
       await checkTarget();
       if (!await ancestor(expectedHead, next)) throw new Error('integration_not_fast_forward');
@@ -327,13 +484,14 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
       }
     };
     try {
-      return await processMergeCandidate({ taskId, sha, receipt: { outcome: 'verified' }, targetBranch: branch }, {
+      return await processMergeCandidate(buildIntegrationCandidate(subject, branch), {
         getHead: async () => {
           expected = await head();
           if (exactSubject && expected !== sealedBase) throw new Error('fresh_base_conflict');
           if (!await ancestor(base, expected)) throw new Error('integration_base_diverged');
           return expected;
         }, isAncestor: ancestor, tryFastForward: update, updateBranch: update,
+        getChangedPaths: (fromSha, toSha) => readGitChangedPaths(git, fromSha, toSha),
         async tryRebase() {
           if (exactSubject) throw new Error('fresh_base_conflict');
           if (await git('rev-list', '--merges', '--max-count=1', `${base}..${sha}`)) {
@@ -358,10 +516,7 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
           }
           return { ok: true, rebasedSha: await git('-C', tree, 'rev-parse', 'HEAD') };
         },
-        runSmokeCheck: async rebasedSha => {
-          const result = await runL1(rebasedSha);
-          return { ok: result?.ok === true && result.sha === rebasedSha };
-        },
+        ...verificationPorts,
       });
     } finally {
       if (added) await git('worktree', 'remove', '--force', tree);
@@ -369,19 +524,21 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
     }
   }
   async function mergeVerified(subject) {
-    for (let i = 0; i < 3; ++i) {
-      const result = await integrateOnce(subject);
-      if (result.status === 'merged') return result;
-      if (subject.exactSubject && ['integration_head_changed', 'fresh_base_conflict'].includes(result.reason)) {
-        throw Object.assign(new Error('fresh_base_conflict'), { code: 'FRESH_BASE_CONFLICT', base: await head() });
+    return serialize(async () => {
+      for (let i = 0; i < 3; ++i) {
+        const result = await integrateOnce(subject);
+        if (result.status === 'merged') return result;
+        if (subject.exactSubject && ['integration_head_changed', 'fresh_base_conflict'].includes(result.reason)) {
+          throw Object.assign(new Error('fresh_base_conflict'), { code: 'FRESH_BASE_CONFLICT', base: await head() });
+        }
+        // Only retry a proven ref race. Re-read head and re-run L1 for the
+        // new SHA; never retry a conflict, failed recipe or lost authorization.
+        if (result.reason !== 'integration_head_changed') {
+          throw new Error(`integration_${result.status}:${result.reason ?? 'not_merged'}`);
+        }
       }
-      // Only retry a proven ref race. Re-read head and re-run L1 for the
-      // new SHA; never retry a conflict, failed recipe or lost authorization.
-      if (result.reason !== 'integration_head_changed') {
-        throw new Error(`integration_${result.status}:${result.reason ?? 'not_merged'}`);
-      }
-    }
-    throw new Error('integration_head_unstable');
+      throw new Error('integration_head_unstable');
+    });
   }
   return { branch, initialize, prepare, head, mergeVerified };
 }
@@ -389,15 +546,18 @@ export function localIntegrationQueue({ git: command, branch, slotBranch, gitAut
 // Native complete immediately exposes dependent cards to *all* dispatchers.
 // Keep it last. Its evidence refers to the original L2 subject; the private
 // integration receipt separately records the actual ref and rebased L1 SHA.
-export function verifiedCompletionBoard(board, { queue, attempt, candidate, runL1, guard, record, exactSubject }) {
+export function verifiedCompletionBoard(board, { queue, attempt, candidate, runL1, reverify, allowedPaths, guard, record, exactSubject }) {
   if (!queue) return board;
+  const effectiveAllowed = allowedPaths !== undefined ? allowedPaths : attempt?.allowed_paths;
   return { ...board, async complete(id, epoch, evidence) {
     if (id !== attempt.task_id || epoch !== attempt.epoch || evidence.sha !== candidate) {
       throw new Error('integration_subject_mismatch');
     }
     await guard();
     const merged = await queue.mergeVerified({ taskId: id, base: attempt.base_sha, sha: candidate,
-      beforeUpdate: guard, runL1, exactSubject, sealedBase: evidence.current_base });
+      beforeUpdate: guard, runL1, reverify,
+      ...(effectiveAllowed !== undefined ? { allowedPaths: effectiveAllowed } : {}),
+      exactSubject, sealedBase: evidence.current_base });
     await record({ taskId: id, candidate, base: attempt.base_sha, targetBranch: queue.branch, ...merged });
     await guard();
     return board.complete(id, epoch, evidence);

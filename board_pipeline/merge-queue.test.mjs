@@ -975,6 +975,45 @@ test('processMergeCandidate enforces allowed_paths scope check and reverify hook
   const ffBadRes = await processMergeCandidate(validCandidate({ allowed_paths: 'src/mod/' }), ffBadPorts);
   assert.equal(ffBadRes.status, 'scope_violation');
   assert.equal(ffBadPorts.calls.fastForward.length, 0);
+
+  // Fast-forward path without getChangedPaths still rejects invalid allowed_paths fail-closed.
+  const ffInvalidScopePorts = portsMock({ ancestor: true });
+  const ffInvalidScopeRes = await processMergeCandidate(
+    validCandidate({ allowed_paths: '../escape' }),
+    ffInvalidScopePorts,
+  );
+  assert.equal(ffInvalidScopeRes.status, 'scope_violation');
+  assert.equal(ffInvalidScopeRes.reason, 'allowed_paths_invalid');
+  assert.equal(ffInvalidScopePorts.calls.fastForward.length, 0);
+
+  // Options-level allowed_paths, allowedPaths, and reverify hook are enforced and validated.
+  const optReverifyCalls = [];
+  const optPorts = {
+    ...portsMock({ ancestor: false, rebase: { ok: true, rebasedSha: SHA_R, changedPaths: ['src/opt/a.mjs'] } }),
+    runSmokeCheck: undefined,
+  };
+  const optOk = await processMergeCandidate(validCandidate(), optPorts, {
+    allowed_paths: 'src/opt/',
+    reverify: async sha => { optReverifyCalls.push(sha); return { ok: true, sha }; },
+  });
+  assert.equal(optOk.status, 'merged');
+  assert.deepEqual(optReverifyCalls, [SHA_R]);
+
+  const optBad = await processMergeCandidate(
+    validCandidate(),
+    { ...portsMock({ ancestor: false, rebase: { ok: true, rebasedSha: SHA_R, changedPaths: ['other.mjs'] } }) },
+    { allowedPaths: ['src/opt/'] },
+  );
+  assert.equal(optBad.status, 'scope_violation');
+
+  await assert.rejects(
+    () => processMergeCandidate(validCandidate(), { ...portsMock(), reverify: 'not-a-fn' }),
+    /merge_port_invalid/,
+  );
+  await assert.rejects(
+    () => processMergeCandidate(validCandidate(), portsMock(), { reverify: 'not-a-fn' }),
+    /merge_reverify_invalid/,
+  );
 });
 
 test('localIntegrationQueue serializes concurrent disjoint merges and fails closed on scope violation, conflict, or missing reverify', async t => {
@@ -1071,18 +1110,32 @@ test('localIntegrationQueue serializes concurrent disjoint merges and fails clos
   );
   assert.equal(await integration.head(), m2.sha);
 
-  // Failing reverify hook rejects and does not advance head.
+  // Failing reverify hook (explicit false or non-object return) rejects and does not advance head.
+  for (const badReturn of [{ ok: false, reason: 'l1_failed' }, null, true]) {
+    await assert.rejects(
+      integration.mergeVerified({
+        taskId: '105',
+        base,
+        sha: sha5,
+        allowedPaths: ['c.txt'],
+        reverify: async () => badReturn,
+      }),
+      /integration_reverify_failed/,
+    );
+    assert.equal(await integration.head(), m2.sha);
+  }
+
+  // Invalid non-function reverify hook rejects fail-closed.
   await assert.rejects(
     integration.mergeVerified({
       taskId: '105',
       base,
       sha: sha5,
       allowedPaths: ['c.txt'],
-      reverify: async () => ({ ok: false, reason: 'l1_failed' }),
+      reverify: 'not-a-fn',
     }),
-    /integration_reverify_failed/,
+    /reverify_hook_invalid/,
   );
-  assert.equal(await integration.head(), m2.sha);
 
   // Task 4 (conflict) fails closed and does NOT wedge the serialized queue for Task 5 behind it.
   const [r4, r5] = await Promise.allSettled([
@@ -1108,4 +1161,55 @@ test('localIntegrationQueue serializes concurrent disjoint merges and fails clos
   assert.equal(await integration.head(), r5.value.sha);
   assert.equal(git('ls-tree', '--name-only', 'df/integration'), 'a.txt\nb.txt\nc.txt');
   assert.equal(git('worktree', 'list', '--porcelain'), beforeWorktrees);
+
+  // verifiedCompletionBoard forwards allowedPaths and reverify to queue.mergeVerified.
+  git('switch', '-qc', 't6-board', base);
+  await writeFile(join(root, 'd.txt'), 'from-t6');
+  git('add', 'd.txt');
+  git('commit', '-qm', 'task 6');
+  const sha6 = git('rev-parse', 'HEAD');
+  let boardCompleted = false;
+  let boardRecorded = null;
+  let boardReverified = null;
+  const terminal = verifiedCompletionBoard(
+    { complete: async () => { boardCompleted = true; return { ok: true }; } },
+    {
+      queue: integration,
+      attempt: { task_id: '106', epoch: 1, base_sha: base },
+      candidate: sha6,
+      allowedPaths: ['d.txt'],
+      reverify: async sha => { boardReverified = sha; return { ok: true, sha }; },
+      guard: async () => {},
+      record: async r => { boardRecorded = r; },
+    },
+  );
+  await terminal.complete('106', 1, { sha: sha6 });
+  assert.equal(boardCompleted, true);
+  assert.equal(boardReverified, boardRecorded.sha);
+  assert.equal(await integration.head(), boardRecorded.sha);
+
+  // Repeated CAS head races fail closed after exactly 3 attempts with integration_head_unstable.
+  git('switch', '-qc', 't7-race', base);
+  await writeFile(join(root, 'e.txt'), 'from-t7');
+  git('add', 'e.txt');
+  git('commit', '-qm', 'task 7');
+  const sha7 = git('rev-parse', 'HEAD');
+  let raceAttempts = 0;
+  await assert.rejects(
+    integration.mergeVerified({
+      taskId: '107',
+      base,
+      sha: sha7,
+      allowedPaths: ['e.txt'],
+      beforeUpdate: () => {
+        raceAttempts += 1;
+        const current = git('rev-parse', 'refs/heads/df/integration');
+        const raceCommit = git('commit-tree', `${current}^{tree}`, '-p', current, '-m', `race-${raceAttempts}`);
+        git('update-ref', 'refs/heads/df/integration', raceCommit, current);
+      },
+      reverify: async sha => ({ ok: true, sha }),
+    }),
+    /integration_head_unstable/,
+  );
+  assert.equal(raceAttempts, 3);
 });
