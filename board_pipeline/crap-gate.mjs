@@ -11,24 +11,24 @@ import { offlineDockerRunner, unpackExact } from './runtime.mjs';
 
 const exec = promisify(execFile);
 const sha = /^[0-9a-f]{40}$/;
-const js = /\.[cm]?js$/;
-const testPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?js$/;
+const js = /\.[cm]?[jt]s$/;
+const testPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]s$/;
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const bounded = { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 };
 
 // Runs in a parser-only child with Node 22's bundled Acorn. Candidate source
 // is stdin data, never a module import or executable argument on the host.
-function inspectJs(parse, source, path) {
+function inspectJs(parse, source, path, parseSource) {
   const tokens = [];
   const options = { ecmaVersion: 'latest', locations: true, onToken: tokens };
   function ast(type) {
-    return parse(source, { ...options, sourceType: type, allowReturnOutsideFunction: type === 'script' });
+    return parse(parseSource, { ...options, sourceType: type, allowReturnOutsideFunction: type === 'script' });
   }
   let tree;
-  try { tree = ast(path.endsWith('.cjs') ? 'script' : 'module'); }
+  try { tree = ast(/\.c[jt]s$/.test(path) ? 'script' : 'module'); }
   catch (err) {
-    if (!path.endsWith('.js')) throw err;
+    if (!/\.[jt]s$/.test(path)) throw err;
     tokens.length = 0;
     tree = ast('script');
   }
@@ -92,7 +92,14 @@ export function inspectEditedJs({ path, source, hunks }) {
       h[1] >= 0 && h[0] >= (h[1] ? 1 : 0) && h[0] <= lines && h[0] + h[1] - 1 <= lines)) fail('gate_hunk_invalid');
   const program = `const {parse}=require('internal/deps/acorn/acorn/dist/acorn');
     const source=require('node:fs').readFileSync(0,'utf8');
-    process.stdout.write(JSON.stringify((${inspectJs})(parse,source,process.argv[1])));`;
+    const path=process.argv[1];
+    let parseSource=source;
+    if(/\\.[cm]?ts$/.test(path)){
+      const stripped=require('node:module').stripTypeScriptTypes(source,{mode:'strip'});
+      parseSource=source.startsWith('\\uFEFF')&&!stripped.startsWith('\\uFEFF')?'\\uFEFF'+stripped:stripped;
+      if(parseSource.length!==source.length)throw new Error('ts_strip_offset_mismatch');
+    }
+    process.stdout.write(JSON.stringify((${inspectJs})(parse,source,path,parseSource)));`;
   let parsed;
   try {
     parsed = JSON.parse(execFileSync(process.execPath, ['--expose-internals', '-e', program, '--', path],
