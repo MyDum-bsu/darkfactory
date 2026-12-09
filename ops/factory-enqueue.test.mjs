@@ -814,4 +814,21 @@ test('V22-02: --audit-spec enforces static spec contract and --spec-audit-verdic
     runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', passVerdict, '--spec-audit-verdict', passVerdict, '--dry-run']),
     /spec_audit_failed:verdict_duplicate/,
   );
+
+  // Standalone --spec-audit-verdict with valid spec enforces both static contract and PASS receipt, stamping spec_audited=true.
+  const standaloneVerdict = await runEnqueue([...baseCli, '--brief', validBrief, '--spec-audit-verdict', passVerdict, '--dry-run']);
+  assert.equal(standaloneVerdict.plan.labels.spec_audited, 'true');
+  assert.equal(standaloneVerdict.plan.meta.specAudit.audited, true);
+
+  // Non-UTF8 verdict file and invalid programmatic audit-spec value fail closed.
+  const binaryVerdict = at('verdict-bin.json');
+  await writeFile(binaryVerdict, Buffer.from([0xff, 0xfe, 0x00, 0x01]));
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', binaryVerdict, '--dry-run']),
+    /spec_audit_failed:verdict_not_utf8/,
+  );
+  await assert.rejects(
+    buildEnqueuePlan({ ...baseValues(), title: undefined, text: validSpec, 'spec-digest': undefined, 'audit-spec': 'yes' }),
+    /spec_audit_failed:audit_spec_invalid/,
+  );
 });

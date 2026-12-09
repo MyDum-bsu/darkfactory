@@ -30,6 +30,7 @@ import { normalizeFieldMode, normalizeTaskPlan } from '../board_pipeline/field-m
 import { resolveL1Profile } from '../board_pipeline/l1-profiles.mjs';
 import { assertNoBranchDrift } from '../board_pipeline/branch-drift.mjs';
 import { parseAllowedPaths } from '../board_pipeline/scope-fence.mjs';
+import { parseSpecAuditVerdict, validateSpecStaticContract } from '../board_pipeline/spec-audit.mjs';
 
 const execFileAsync = promisify(execFile);
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -61,7 +62,7 @@ function validateAllowedPathsLabel(value) {
 // не переопределяет (иначе в Board уйдёт путь без проверки).
 const RESERVED_LABELS = new Set(
   ['spec_digest', 'policy_digest', 'contract_digest', 'repo_id', 'profile_id', 'finish',
-    'memory_dir', 'ledger_path', 'worktree', 'ticket', 'supersedes', 'l1_profile']);
+    'memory_dir', 'ledger_path', 'worktree', 'ticket', 'supersedes', 'l1_profile', 'spec_audited']);
 
 function fail(code) { throw new Error(code); }
 
@@ -281,6 +282,43 @@ function normalizeSingleContractDigest(rawList) {
   return rawList[0];
 }
 
+function normalizeSingleSpecAuditVerdict(rawList) {
+  if (!Array.isArray(rawList)) return undefined;
+  if (rawList.length > 1) fail('spec_audit_failed:verdict_duplicate');
+  return rawList[0];
+}
+
+async function enforceSpecAudit({ values, specText, worktrees, handoff }) {
+  const auditFlag = values['audit-spec'];
+  if (auditFlag !== undefined && typeof auditFlag !== 'boolean') {
+    fail('spec_audit_failed:audit_spec_invalid');
+  }
+  const verdictPath = values['spec-audit-verdict'];
+  if (auditFlag !== true && verdictPath === undefined) {
+    return { audited: false, meta: null };
+  }
+  const staticCheck = validateSpecStaticContract(specText);
+  if (!staticCheck.ok) {
+    fail(`spec_audit_failed:${staticCheck.reason}`);
+  }
+  if (verdictPath === undefined) {
+    return { audited: false, meta: { staticOk: true, audited: false } };
+  }
+  const verdictReal = await canonicalInput(verdictPath, { worktrees, mustBe: 'file' });
+  if (handoff !== undefined && within(handoff, verdictReal)) {
+    fail('path_inside_worktree');
+  }
+  const verdictBytes = await readFile(verdictReal);
+  if (!isUtf8(verdictBytes)) fail('spec_audit_failed:verdict_not_utf8');
+  const parsed = parseSpecAuditVerdict(verdictBytes.toString('utf8'));
+  if (!parsed.ok) fail(`spec_audit_failed:${parsed.reason}`);
+  if (parsed.verdict !== 'PASS') fail('spec_audit_failed:verdict_rework_spec');
+  return {
+    audited: true,
+    meta: { staticOk: true, audited: true, verdict: parsed.verdict, findingsCount: parsed.findings.length },
+  };
+}
+
 // Собирает проверенный план вызова `vb tasks create`. Ничего не исполняет.
 export async function buildEnqueuePlan(values, deps = {}) {
   const url = values['board-url'];
@@ -426,6 +464,7 @@ export async function buildEnqueuePlan(values, deps = {}) {
   }
   const title = values.text ?? (values.brief !== undefined ? briefText : values.title);
   if (typeof title !== 'string' || !title.trim()) fail('title_or_text_required');
+  const specAudit = await enforceSpecAudit({ values, specText: title, worktrees, handoff });
 
   let digestVersion = values['digest-version'];
   if (digestVersion !== undefined) {
@@ -469,6 +508,7 @@ export async function buildEnqueuePlan(values, deps = {}) {
     }
   }
   applyContractDigest(extra, values['contract-digest']);
+  if (specAudit.audited) extra.spec_audited = 'true';
   if (values.ticket !== undefined) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(values.ticket)) fail('ticket_invalid');
     extra.ticket = values.ticket;
@@ -581,6 +621,7 @@ export async function buildEnqueuePlan(values, deps = {}) {
       ? { list: ['--url', url, 'tasks', values.channel, '--json'] } : null;
   return { tool, argv, labels, ...(preflight && { preflight }),
     meta: { boardUrl: url, channel: values.channel, finish: values.finish, l1Profile,
+      ...(specAudit.meta ? { specAudit: specAudit.meta } : {}),
       ...(driftAllowed ? { branchDrift: { ...drift, allowedByFlag: true } }
         : drift ? { branchDrift: { driftDetected: false, summary: drift.summary } }
         : {}) } };
@@ -631,6 +672,7 @@ export async function runEnqueue(argv, deps = {}) {
     'field-mode': { type: 'string', multiple: true }, 'task-plan': { type: 'string', multiple: true },
     touch: { type: 'string', multiple: true }, 'drift-base': { type: 'string' },
     'allow-drift': { type: 'boolean' }, 'check-drift': { type: 'boolean' },
+    'audit-spec': { type: 'boolean' }, 'spec-audit-verdict': { type: 'string', multiple: true },
     'dry-run': { type: 'boolean' }, json: { type: 'boolean' } } });
   // CLI-контракт оператора: --brief и --text вместе не принимаются. При
   // совместной передаче --brief молча терял бы всякий эффект (тело карточки
@@ -641,6 +683,7 @@ export async function runEnqueue(argv, deps = {}) {
     fail('brief_text_conflict: pass either --brief or --text, not both');
   }
   values['contract-digest'] = normalizeSingleContractDigest(values['contract-digest']);
+  values['spec-audit-verdict'] = normalizeSingleSpecAuditVerdict(values['spec-audit-verdict']);
   for (const flag of ['field-mode', 'task-plan']) {
     if (values[flag]?.length > 1) fail(`${flag}_duplicate`);
     values[flag] = values[flag]?.[0];
