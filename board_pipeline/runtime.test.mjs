@@ -6,7 +6,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { buildUiVisualL3Profile, evaluateSatisfactionReport, offlineDockerRunner, offlineVisualRunner } from './runtime.mjs';
+import {
+  buildUiVisualL3Profile,
+  cleanupContainer,
+  evaluateSatisfactionReport,
+  isTransientContainerCleanupError,
+  offlineDockerRunner,
+  offlineVisualRunner,
+} from './runtime.mjs';
 
 const IMAGE = `sha256:${'a'.repeat(64)}`;
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
@@ -764,4 +771,97 @@ test('cleanupContainer preserves retryOnMissing and immediate No such container 
     { check: { image: IMAGE, argv: ['sleep', '10'], cwd: '.', timeoutMs: 1000 } });
   assert.equal(timedOutAllMissing.timedOut, true);
   assert.equal(missingTimeoutCalls, 4);
+});
+
+test('isTransientContainerCleanupError classifies transient vs permanent cleanup failures', () => {
+  for (const transient of [
+    { stderr: 'Error response from daemon: No such container: board-check-x' },
+    { message: 'No such container: board-check-x' },
+    { killed: true },
+    { code: 'ETIMEDOUT' },
+    { signal: 'SIGTERM' },
+    { signal: 'SIGKILL' },
+    { stderr: 'Error response from daemon: removal of container abc123 is already in progress' },
+    { message: 'Removal of container abc123 IS ALREADY IN PROGRESS' },
+  ]) {
+    assert.equal(isTransientContainerCleanupError(transient), true, JSON.stringify(transient));
+  }
+  for (const permanent of [
+    null,
+    undefined,
+    {},
+    { killed: false, code: 1, signal: null, stderr: 'permission denied', message: 'Command failed' },
+    { signal: 'SIGINT', stderr: 'interrupted' },
+  ]) {
+    assert.equal(isTransientContainerCleanupError(permanent), false, JSON.stringify(permanent));
+  }
+});
+
+test('cleanupContainer enforces linear backoff, skips sleep after final attempt, and stops after contention clears', async () => {
+  // 1) retryOnMissing=true with persistent No such container: 4 attempts, exact sleeps [50, 100, 150], no sleep after attempt 4.
+  {
+    const sleeps = [];
+    const timeouts = [];
+    let calls = 0;
+    await cleanupContainer('board-check-a', async (_file, _args, opts) => {
+      calls++;
+      timeouts.push(opts?.timeout);
+      throw Object.assign(new Error('rm failed'), { stderr: 'No such container: board-check-a' });
+    }, { retryOnMissing: true, sleep: async ms => { sleeps.push(ms); } });
+    assert.equal(calls, 4);
+    assert.deepEqual(timeouts, [30_000, 30_000, 30_000, 30_000]);
+    assert.deepEqual(sleeps, [50, 100, 150]);
+  }
+
+  // 2) retryOnMissing=true when attempt 1 sees already-in-progress contention and attempt 2 sees No such container:
+  // resolves cleanly on attempt 2 without extra missing retries.
+  {
+    const sleeps = [];
+    let calls = 0;
+    await cleanupContainer('board-check-b', async () => {
+      calls++;
+      if (calls === 1) {
+        throw Object.assign(new Error('rm failed'), {
+          stderr: 'Error response from daemon: removal of container board-check-b is already in progress',
+        });
+      }
+      throw Object.assign(new Error('rm failed'), {
+        stderr: 'Error response from daemon: No such container: board-check-b',
+      });
+    }, { retryOnMissing: true, sleep: async ms => { sleeps.push(ms); } });
+    assert.equal(calls, 2);
+    assert.deepEqual(sleeps, [50]);
+  }
+
+  // 3) Persistent transient timeout with custom maxRetries/retryDelayMs: exact backoff and no trailing sleep before throwing.
+  {
+    const sleeps = [];
+    let calls = 0;
+    const timeoutErr = Object.assign(new Error('rm timed out'), { killed: true, signal: 'SIGTERM' });
+    await assert.rejects(
+      cleanupContainer('board-check-c', async () => {
+        calls++;
+        throw timeoutErr;
+      }, { maxRetries: 2, retryDelayMs: 25, sleep: async ms => { sleeps.push(ms); } }),
+      err => err === timeoutErr,
+    );
+    assert.equal(calls, 3);
+    assert.deepEqual(sleeps, [25, 50]);
+  }
+
+  // 4) Non-transient error fails closed immediately with 0 sleeps.
+  {
+    const sleeps = [];
+    let calls = 0;
+    const permErr = Object.assign(new Error('rm failed'), { code: 1, stderr: 'permission denied' });
+    await assert.rejects(
+      cleanupContainer('board-check-d', async () => {
+        calls++;
+        throw permErr;
+      }, { retryOnMissing: true, sleep: async ms => { sleeps.push(ms); } }),
+      err => err === permErr,
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(sleeps, []);
+  }
 });
