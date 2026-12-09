@@ -348,3 +348,70 @@ test('mutation/TS: L1 gate jobs and mandatoryProof run CRAP and byte-exact mutat
   assert.deepEqual(proof.required, ['crap', 'mutation']);
   assert.equal(proof.mutation.killed, 1);
 });
+
+test('mutation: mutant causing unresolved promise event-loop drain is counted as killed, not mutation_run_invalid', async t => {
+  const { runGateJob } = await import('./crap-gate.mjs');
+  const { evaluateMutationGate } = await import('./mutation-gate.mjs');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'mut-pending-promise-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'repo'), journal = join(root, 'journal');
+  await mkdir(worktree); await mkdir(journal);
+  const git = async (...args) => (await exec('git', ['-C', worktree, '-c', 'user.name=fixture',
+    '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+  await git('init', '-q'); await git('commit', '--allow-empty', '-qm', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+
+  const srcPath = 'cleanup.mjs';
+  const testFile = 'cleanup.test.mjs';
+  await writeFile(join(worktree, srcPath), [
+    'export function onChildExit(child, proc, done) {',
+    '  if (child !== proc) return;',
+    '  done();',
+    '}',
+  ].join('\n') + '\n');
+  await writeFile(join(worktree, testFile), [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { onChildExit } from './cleanup.mjs';",
+    "test('resolves when active child exits', async () => {",
+    '  const proc = { pid: 42 };',
+    '  let settled = false;',
+    '  await new Promise(resolve => {',
+    '    queueMicrotask(() => onChildExit(proc, proc, () => { settled = true; resolve(); }));',
+    '  });',
+    '  assert.equal(settled, true);',
+    '});',
+  ].join('\n') + '\n');
+  await git('add', '.'); await git('commit', '-qm', 'cleanup candidate');
+
+  const job = {
+    worktree,
+    journal,
+    base_sha,
+    candidate_sha: await git('rev-parse', 'HEAD'),
+    task_id: '231670',
+    image: `sha256:${'f'.repeat(64)}`,
+    tests: [testFile],
+    timeoutMs: 10000,
+  };
+  const execDocker = async (bin, args) => {
+    assert.equal(bin, 'docker');
+    if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+    if (args[0] === 'rm') return { stdout: '' };
+    const mount = args.find(arg => arg.endsWith(',dst=/candidate,readonly'));
+    const cwd = mount.slice('type=bind,src='.length, mount.indexOf(',dst='));
+    const argv = args.slice(args.indexOf(job.image) + 1);
+    assert.equal(argv.shift(), 'node');
+    return exec(process.execPath, argv, { cwd, env: { PATH: process.env.PATH }, timeout: 10000 });
+  };
+
+  const mutation = await runGateJob(job, (subject, run) =>
+    evaluateMutationGate({ ...subject, riskLevel: 'high' }, run), { execDocker });
+  assert.equal(mutation.ok, true);
+  assert.equal(mutation.total, 1);
+  assert.equal(mutation.killed, 1);
+  assert.equal(mutation.results[0].path, srcPath);
+  assert.equal(mutation.results[0].original, '!==');
+  assert.equal(mutation.results[0].killed, true);
+});
