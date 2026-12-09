@@ -127,8 +127,8 @@ test('scanDiffForSecrets passes clean diffs, ignores removed lines and +++ heade
   const google = `AIza${'A1b2C3d4E5f6G7h8I9j0'}`;
   const skKey = `sk-${'abcdef0123456789'}`;
   const ghp = `ghp_${'0123456789abcdefghij'}`;
-  const pem = '-----BEGIN RSA PRIVATE KEY-----';
-  const slack = 'xoxb-1234567890-abcdef';
+  const pem = ['-----BEGIN', 'RSA', 'PRIVATE KEY-----'].join(' ');
+  const slack = ['xoxb', '1234567890', 'abcdef'].join('-');
 
   assert.deepEqual(scanDiffForSecrets(''), { ok: true, matches: [] });
   assert.deepEqual(scanDiffForSecrets(null), { ok: false, matches: ['invalid_diff_input'] });
