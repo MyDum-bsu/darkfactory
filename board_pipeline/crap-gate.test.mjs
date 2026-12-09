@@ -428,3 +428,218 @@ test("CRAP: summarizeMandatoryProofFailure caps surviving files, lines, and samp
   assert.equal("line" in summary.mutation.survivingSamples[1], false);
   assert.equal("original" in summary.mutation.survivingSamples[1], false);
 });
+
+test('CRAP/TS: nodeTestArgv accepts .ts/.mts/.cts test paths and rejects invalid extensions or unsafe paths', async () => {
+  const { nodeTestArgv } = await import(gate);
+  const valid = [
+    'scripts/mcp/superbot-tools.test.ts',
+    'src/math.spec.ts',
+    'src/esm.test.mts',
+    'src/esm.spec.mts',
+    'src/cjs.test.cts',
+    'src/cjs.spec.cts',
+    'src/legacy.test.js',
+    'src/legacy.test.mjs',
+    'src/legacy.test.cjs',
+  ];
+  const argv = nodeTestArgv(valid);
+  assert.equal(argv[0], 'node');
+  assert.equal(argv[1], '--test');
+  assert.deepEqual(argv.slice(argv.indexOf('--') + 1), valid);
+
+  const invalid = [
+    [],
+    [''],
+    [null],
+    [undefined],
+    ['scripts/mcp/superbot-tools.test.tsx'],
+    ['src/ui.test.jsx'],
+    ['tests/test_app.py'],
+    ['package.json'],
+    ['../superbot-tools.test.ts'],
+    ['scripts/../superbot-tools.test.ts'],
+    ['scripts/./superbot-tools.test.ts'],
+    ['/abs/superbot-tools.test.ts'],
+    ['-flag.test.ts'],
+    ['scripts/mcp/*.test.ts'],
+    ['scripts/mcp/a?.test.ts'],
+    ['scripts/mcp/[a].test.ts'],
+    ['scripts/mcp/{a,b}.test.ts'],
+    ['scripts/mcp/a\nb.test.ts'],
+    ['scripts\\mcp\\a.test.ts'],
+  ];
+  for (const bad of invalid) {
+    assert.throws(() => nodeTestArgv(bad), /gate_tests_invalid/, `expected rejection for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('CRAP/TS: inspectEditedJs parses .ts/.mts/.cts with exact mutant offsets, line ranges, and script fallback', async () => {
+  const { inspectEditedJs, evaluateCrapGate } = await import(gate);
+  const tsSource = [
+    'import type { Foo } from "./foo.ts";',
+    'export type Flag = true | false;',
+    'export interface CheckInput { value: number; label: "привет 🚀"; }',
+    'export function check<T extends CheckInput>(',
+    '  input: T | null,',
+    '  limit: number = 10,',
+    '): boolean {',
+    '  if (input === null) return false;',
+    '  const n = (input.value as number) + 1;',
+    '  return n >= limit && true;',
+    '}',
+  ].join('\n');
+
+  const tsRes = inspectEditedJs({ path: 'scripts/mcp/check.ts', source: tsSource, hunks: [[1, 11]] });
+  assert.deepEqual(
+    tsRes.functions.map(f => [f.name, f.start, f.end, f.complexity]),
+    [['check', 4, 11, 4]],
+  );
+  // Every mutant offset must slice the exact original operator/literal in the raw unstripped TS source,
+  // and type-level `true | false` / `<T extends ...>` must not emit bogus mutants.
+  assert.ok(tsRes.mutants.length >= 5, `expected runtime mutants, got ${tsRes.mutants.length}`);
+  const lines = tsSource.split('\n');
+  for (const m of tsRes.mutants) {
+    assert.equal(tsSource.slice(m.start, m.end), m.original, `offset mismatch for ${JSON.stringify(m)}`);
+    assert.notEqual(m.replacement, m.original);
+    assert.ok(m.line >= 8 && m.line <= 10, `unexpected mutant line ${m.line} (${m.original})`);
+    assert.ok(lines[m.line - 1].includes(m.original));
+  }
+  assert.deepEqual(
+    tsRes.mutants.map(m => [m.line, m.original, m.replacement]),
+    [
+      [8, '===', '!=='],
+      [8, 'false', 'true'],
+      [9, '+', '-'],
+      [10, '&&', '||'],
+      [10, '>=', '>'],
+      [10, 'true', 'false'],
+    ],
+  );
+
+  // .mts ESM parsing
+  const mtsSource = 'export const gt = (a: number, b: number): boolean => a > b;\n';
+  const mtsRes = inspectEditedJs({ path: 'src/gt.mts', source: mtsSource, hunks: [[1, 1]] });
+  assert.deepEqual(mtsRes.functions.map(f => [f.name, f.start, f.end, f.complexity]), [['gt', 1, 1, 1]]);
+  assert.equal(mtsRes.mutants.length, 1);
+  assert.equal(mtsSource.slice(mtsRes.mutants[0].start, mtsRes.mutants[0].end), '>');
+
+  // .cts parses in script mode (non-strict identifier `yield` allowed)
+  const ctsSource = 'function inc(x: number): number { const yield = x + 1; return yield; }\nmodule.exports = { inc };\n';
+  const ctsRes = inspectEditedJs({ path: 'src/inc.cts', source: ctsSource, hunks: [[1, 2]] });
+  assert.deepEqual(ctsRes.functions.map(f => [f.name, f.start, f.end, f.complexity]), [['inc', 1, 1, 1]]);
+  assert.equal(ctsSource.slice(ctsRes.mutants[0].start, ctsRes.mutants[0].end), '+');
+
+  // .ts falls back from module to script like .js, while .mts rejects script-only syntax
+  const tsFallback = inspectEditedJs({ path: 'src/inc.ts', source: ctsSource, hunks: [[1, 2]] });
+  assert.equal(tsFallback.functions[0].name, 'inc');
+  assert.equal(ctsSource.slice(tsFallback.mutants[0].start, tsFallback.mutants[0].end), '+');
+  assert.throws(
+    () => inspectEditedJs({ path: 'src/inc.mts', source: ctsSource, hunks: [[1, 2]] }),
+    /gate_source_unparseable/,
+  );
+
+  // BOM-prefixed .ts preserves exact offsets
+  const bomSource = '\uFEFFexport const ok = (x: number): boolean => x >= 1;\n';
+  const bomRes = inspectEditedJs({ path: 'src/bom.ts', source: bomSource, hunks: [[1, 1]] });
+  assert.equal(bomRes.mutants.length, 1);
+  assert.equal(bomSource.slice(bomRes.mutants[0].start, bomRes.mutants[0].end), '>=');
+
+  // Type-only / empty .ts yields 0 functions and 0 mutants
+  const typeOnly = inspectEditedJs({ path: 'src/types.ts', source: 'export interface Empty { a: number; }\n', hunks: [[1, 1]] });
+  assert.deepEqual(typeOnly, { functions: [], mutants: [] });
+
+  // Non-erasable TS syntax fails closed
+  assert.throws(
+    () => inspectEditedJs({ path: 'src/bad.ts', source: 'enum Color { Red }\n', hunks: [[1, 1]] }),
+    /gate_source_unparseable/,
+  );
+
+  // evaluateCrapGate computes accurate CRAP on .ts source
+  const crap = await evaluateCrapGate(
+    { files: [{ path: 'scripts/mcp/check.ts', source: tsSource, hunks: [[4, 8]] }] },
+    async () => ({ exit: 0, passed: 1, coverage: { 'scripts/mcp/check.ts': [4, 5, 6, 7, 8, 9, 10, 11] } }),
+  );
+  assert.equal(crap.ok, true);
+  assert.deepEqual(crap.functions.map(f => [f.name, f.complexity, f.coverage, f.crap]), [['check', 4, 1, 4]]);
+});
+
+test('CRAP/TS: approvedTests and verifyMandatoryProof support .ts/.mts/.cts tests, globs, and sources while rejecting unsafe paths', async () => {
+  const { approvedTests, verifyMandatoryProof } = await import(new URL('./mandatory-proof.mjs', import.meta.url));
+  const sha = 'a'.repeat(40);
+  const pkg = JSON.stringify({
+    scripts: {
+      test: 'node --test scripts/mcp/*.test.ts tests/*.test.mts tests/*.test.cts',
+    },
+  });
+  const tracked = [
+    'scripts/mcp/superbot-tools.test.ts',
+    'scripts/mcp/nested/skip.test.ts',
+    'tests/esm.test.mts',
+    'tests/cjs.test.cts',
+  ].join('\0');
+  const git = async (...args) => args[0] === 'show' ? pkg : tracked;
+
+  const selected = await approvedTests(
+    {},
+    { base_sha: sha },
+    git,
+    {
+      suite: 'full',
+      changedPaths: ['scripts/mcp/superbot-tools.ts', 'scripts/mcp/extra.spec.ts'],
+      changedTestPaths: ['scripts/mcp/extra.spec.ts'],
+      affectedTests: ['scripts/mcp/superbot-tools.test.ts'],
+    },
+    null,
+  );
+  assert.deepEqual(selected, [
+    'scripts/mcp/superbot-tools.test.ts',
+    'tests/esm.test.mts',
+    'tests/cjs.test.cts',
+    'scripts/mcp/extra.spec.ts',
+  ]);
+
+  // Invalid globs fail closed with proof_test_glob_invalid
+  for (const badGlob of ['tests/*.test.tsx', 'tests/*.test.py', '*.test.ts', '../*.test.ts', '/*.test.ts', 'a//*.test.ts']) {
+    const badPkg = JSON.stringify({ scripts: { test: `node --test ${badGlob}` } });
+    await assert.rejects(
+      approvedTests({}, { base_sha: sha }, async (...args) => args[0] === 'show' ? badPkg : tracked, { changedPaths: [], affectedTests: [] }, null),
+      /proof_test_glob_invalid/,
+      `expected proof_test_glob_invalid for ${badGlob}`,
+    );
+  }
+
+  // Invalid literal paths fail closed with gate_tests_invalid
+  for (const badPath of ['../a.test.ts', '-flag.test.ts', 'src/ui.test.tsx', 'tests/test_a.py']) {
+    await assert.rejects(
+      approvedTests({ proofTests: [badPath] }, { base_sha: sha }, git, { changedPaths: [], affectedTests: [] }, null),
+      /gate_tests_invalid/,
+      `expected gate_tests_invalid for ${badPath}`,
+    );
+  }
+
+  // verifyMandatoryProof requires crap (+ mutation when high) for .ts/.mts/.cts sources,
+  // and requires [] when only TS test files changed.
+  const binding = { base_sha: sha, candidate_sha: 'b'.repeat(40) };
+  assert.equal(verifyMandatoryProof({
+    sha: binding.candidate_sha,
+    base_sha: binding.base_sha,
+    plan: { changedPaths: ['scripts/mcp/superbot-tools.test.ts', 'tests/helper.ts', 'src/a.spec.mts', 'src/b.test.cts'], high: true },
+    required: [],
+  }, binding), true);
+
+  for (const srcPath of ['scripts/mcp/superbot-tools.ts', 'src/a.mts', 'src/b.cts']) {
+    assert.equal(verifyMandatoryProof({
+      sha: binding.candidate_sha,
+      base_sha: binding.base_sha,
+      plan: { changedPaths: [srcPath], high: false },
+      required: [],
+    }, binding), false, `expected crap required for ${srcPath}`);
+    assert.equal(verifyMandatoryProof({
+      sha: binding.candidate_sha,
+      base_sha: binding.base_sha,
+      plan: { changedPaths: [srcPath], high: false },
+      required: ['crap'],
+      crap: { ok: true, sha: binding.candidate_sha, base_sha: binding.base_sha, functions: [] },
+    }, binding), true, `expected valid crap proof for ${srcPath}`);
+  }
+});

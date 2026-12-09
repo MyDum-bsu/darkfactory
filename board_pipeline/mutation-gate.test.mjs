@@ -241,3 +241,110 @@ test("mutation: unhandledRejection, uncaughtException, hookFailed, and testTimeo
     "test('mm', async () => { Promise.reject(new Error('mutation_source_mismatch')); await new Promise(r => setTimeout(r, 25)); });\n");
   assert.equal(rejMismatch.assertionFailure, false);
 });
+
+test('mutation/TS: evaluates typed .ts source with exact byte-slice mutant offsets', async () => {
+  const { evaluateMutationGate } = await import(gate);
+  const tsSource = [
+    'export type Bool = true | false;',
+    'export interface Bounds { min: number; tag: "αβ"; }',
+    'export function inRange<T extends Bounds>(x: number, b: T): boolean {',
+    '  return x >= b.min && true;',
+    '}',
+  ].join('\n');
+  const seen = [];
+  const report = await evaluateMutationGate(
+    { files: [{ path: 'scripts/mcp/range.ts', source: tsSource, hunks: [[1, 5]] }], riskLevel: 'high' },
+    async ({ mutant }) => {
+      if (!mutant) return { exit: 0, passed: 2 };
+      assert.equal(tsSource.slice(mutant.start, mutant.end), mutant.original);
+      assert.equal(mutant.line, 4);
+      seen.push([mutant.original, mutant.replacement]);
+      return { exit: 1, assertionFailure: true };
+    },
+  );
+  assert.equal(report.ok, true);
+  assert.equal(report.total, 3);
+  assert.equal(report.killed, 3);
+  assert.deepEqual(seen, [['&&', '||'], ['>=', '>'], ['true', 'false']]);
+});
+
+test('mutation/TS: L1 gate jobs and mandatoryProof run CRAP and byte-exact mutations end-to-end on native Node .ts files', async t => {
+  const { evaluateCrapGate, runGateJob } = await import('./crap-gate.mjs');
+  const { evaluateMutationGate } = await import('./mutation-gate.mjs');
+  const { mandatoryProof, verifyMandatoryProof } = await import('./mandatory-proof.mjs');
+  const exec = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'shima-ts-check-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = join(root, 'repo'), journal = join(root, 'journal');
+  await mkdir(worktree); await mkdir(journal); await mkdir(join(worktree, 'scripts', 'mcp'), { recursive: true });
+  const git = async (...args) => (await exec('git', ['-C', worktree, '-c', 'user.name=fixture',
+    '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+  await git('init', '-q'); await git('commit', '--allow-empty', '-qm', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+
+  const srcPath = 'scripts/mcp/superbot-tools.ts';
+  const testFile = 'scripts/mcp/superbot-tools.test.ts';
+  await writeFile(join(worktree, srcPath), [
+    'export interface Threshold { min: number; }',
+    'export function allowed(n: number, cfg: Threshold = { min: 1 }): boolean {',
+    '  return n >= cfg.min;',
+    '}',
+  ].join('\n') + '\n');
+  await writeFile(join(worktree, testFile), [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { allowed } from './superbot-tools.ts';",
+    "test('boundary', () => { assert.equal(allowed(1), true); assert.equal(allowed(0), false); });",
+  ].join('\n') + '\n');
+  await git('add', '.'); await git('commit', '-qm', 'ts candidate');
+
+  const job = {
+    worktree,
+    journal,
+    base_sha,
+    candidate_sha: await git('rev-parse', 'HEAD'),
+    task_id: '229359',
+    image: `sha256:${'e'.repeat(64)}`,
+    tests: [testFile],
+    timeoutMs: 10000,
+  };
+  const execDocker = async (bin, args) => {
+    assert.equal(bin, 'docker');
+    if (args[0] === 'info') return { stdout: '["name=rootless"]' };
+    if (args[0] === 'rm') return { stdout: '' };
+    const mount = args.find(arg => arg.endsWith(',dst=/candidate,readonly'));
+    const cwd = mount.slice('type=bind,src='.length, mount.indexOf(',dst='));
+    const argv = args.slice(args.indexOf(job.image) + 1);
+    assert.equal(argv.shift(), 'node');
+    return exec(process.execPath, argv, { cwd, env: { PATH: process.env.PATH }, timeout: 10000 });
+  };
+
+  const crap = await runGateJob(job, evaluateCrapGate, { execDocker });
+  assert.equal(crap.ok, true);
+  assert.deepEqual(crap.functions.map(f => [f.name, f.complexity, f.coverage]), [['allowed', 2, 1]]);
+
+  const mutation = await runGateJob(job, (subject, run) =>
+    evaluateMutationGate({ ...subject, riskLevel: 'high' }, run), { execDocker });
+  assert.equal(mutation.ok, true);
+  assert.equal(mutation.total, 1);
+  assert.equal(mutation.killed, 1);
+  assert.equal(mutation.results[0].path, srcPath);
+  assert.equal(mutation.results[0].original, '>=');
+
+  const profile = { checks: [{ image: job.image, timeoutMs: job.timeoutMs }], proofTests: [testFile] };
+  const proof = await mandatoryProof(job, profile, {
+    journal,
+    git,
+    execDocker,
+    plan: {
+      suite: 'full',
+      affectedTests: [testFile],
+      changedPaths: [srcPath, testFile],
+      changedTestPaths: [testFile],
+      high: true,
+    },
+  });
+  assert.equal(verifyMandatoryProof(proof, job), true);
+  assert.deepEqual(proof.required, ['crap', 'mutation']);
+  assert.equal(proof.mutation.killed, 1);
+});
