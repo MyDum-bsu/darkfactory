@@ -700,3 +700,215 @@ test('CRAP/reporter: Node 22 pending-promise drain sets assertionFailure=true wh
   );
   assert.equal(pendingWithInfra.assertionFailure, false);
 });
+
+test('CRAP/reporter unit: classifies pending-promise text sources, cascades, infra causes, coverage, and failedTests cap', async () => {
+  const { reporter } = await import(gate);
+
+  const collect = async events => {
+    const out = [];
+    for await (const chunk of reporter(events)) out.push(JSON.parse(chunk));
+    return out;
+  };
+  const summary = (passed = 0) => ({ type: 'test:summary', data: { counts: { passed } } });
+
+  // 1. cause as string
+  const [fromCauseString] = await collect([
+    {
+      type: 'test:fail',
+      data: {
+        name: 'string-cause',
+        details: {
+          error: {
+            code: 'ERR_TEST_FAILURE',
+            failureType: 'cancelledByParent',
+            cause: 'Promise resolution is still pending but the event loop has already resolved',
+          },
+        },
+      },
+    },
+    summary(2),
+  ]);
+  assert.deepEqual(fromCauseString, { passed: 2, assertionFailure: true, failedTests: ['string-cause'] });
+
+  // 2. cause as plain object with message (non-Error to verify cause.message extraction, not String(cause))
+  const [fromCauseObj] = await collect([
+    {
+      type: 'test:fail',
+      data: {
+        name: 'obj-cause',
+        details: {
+          error: {
+            failureType: 'cancelledByParent',
+            cause: { message: 'Promise resolution is still pending' },
+          },
+        },
+      },
+    },
+    summary(0),
+  ]);
+  assert.deepEqual(fromCauseObj, { passed: 0, assertionFailure: true, failedTests: ['obj-cause'] });
+
+  // 3. empty/null cause falling back to err.message (case-insensitive)
+  for (const cause of ['', null, undefined]) {
+    const [fromErrMsg] = await collect([
+      {
+        type: 'test:fail',
+        data: {
+          name: 'err-msg-fallback',
+          details: {
+            error: {
+              failureType: 'cancelledByParent',
+              cause,
+              message: 'promise resolution is still pending but the event loop has already resolved',
+            },
+          },
+        },
+      },
+      summary(1),
+    ]);
+    assert.deepEqual(fromErrMsg, { passed: 1, assertionFailure: true, failedTests: ['err-msg-fallback'] });
+  }
+
+  // 4. regular cancelledByParent and subtestsFailed cascades stay assertionFailure=false
+  const [cascadesOnly] = await collect([
+    {
+      type: 'test:fail',
+      data: {
+        name: 'cancelled-child',
+        details: {
+          error: {
+            failureType: 'cancelledByParent',
+            cause: 'test did not finish before its parent and was cancelled',
+          },
+        },
+      },
+    },
+    {
+      type: 'test:fail',
+      data: {
+        name: 'cancelled-empty',
+        details: { error: { failureType: 'cancelledByParent' } },
+      },
+    },
+    {
+      type: 'test:fail',
+      data: {
+        name: 'subtests-parent',
+        details: {
+          error: {
+            failureType: 'subtestsFailed',
+            cause: 'Promise resolution is still pending',
+          },
+        },
+      },
+    },
+    summary(3),
+  ]);
+  assert.deepEqual(cascadesOnly, { passed: 3, assertionFailure: false });
+
+  // 5. infra causes always fail closed (even alongside or inside pending-promise events)
+  const infraCauses = [
+    { message: 'mutation_source_mismatch' },
+    { name: 'SyntaxError', message: 'unexpected token' },
+    { name: 'ReferenceError', message: 'x is not defined' },
+    { name: 'Error', code: 'ERR_MODULE_NOT_FOUND', message: 'missing module' },
+  ];
+  for (const cause of infraCauses) {
+    const [res] = await collect([
+      {
+        type: 'test:fail',
+        data: {
+          name: 'infra-fail',
+          details: { error: { failureType: 'testCodeFailure', cause } },
+        },
+      },
+      {
+        type: 'test:fail',
+        data: {
+          name: 'pending-after-infra',
+          details: {
+            error: {
+              failureType: 'cancelledByParent',
+              cause: 'Promise resolution is still pending',
+            },
+          },
+        },
+      },
+      summary(0),
+    ]);
+    assert.equal(res.assertionFailure, false, `expected infra cause to fail closed: ${JSON.stringify(cause)}`);
+    assert.deepEqual(res.failedTests, ['infra-fail', 'pending-after-infra']);
+  }
+  const [infraPendingSameEvent] = await collect([
+    {
+      type: 'test:fail',
+      data: {
+        name: 'infra-pending',
+        details: {
+          error: {
+            failureType: 'cancelledByParent',
+            cause: { name: 'SyntaxError', message: 'Promise resolution is still pending' },
+          },
+        },
+      },
+    },
+    summary(0),
+  ]);
+  assert.deepEqual(infraPendingSameEvent, { passed: 0, assertionFailure: false, failedTests: ['infra-pending'] });
+
+  // 6. ERR_ASSERTION kills with non-standard failureType, whereas unknown non-assertion failure fails closed
+  const [assertionOnly] = await collect([
+    {
+      type: 'test:fail',
+      data: {
+        name: 'assert-err',
+        details: { error: { failureType: 'customType', cause: { code: 'ERR_ASSERTION' } } },
+      },
+    },
+    summary(0),
+  ]);
+  assert.equal(assertionOnly.assertionFailure, true);
+
+  const [unknownFail] = await collect([
+    {
+      type: 'test:fail',
+      data: {
+        file: 'fallback.test.mjs',
+        details: { error: { failureType: 'customType', cause: { code: 'OTHER' } } },
+      },
+    },
+    summary(0),
+  ]);
+  assert.deepEqual(unknownFail, { passed: 0, assertionFailure: false, failedTests: ['fallback.test.mjs'] });
+
+  // 7. missing error details, fallback name, 10-entry failedTests cap, coverage & per-file summary skip
+  const manyFails = Array.from({ length: 11 }, (_, i) => ({
+    type: 'test:fail',
+    data: {
+      name: i === 0 ? '' : `t-${i}`,
+      details: { error: { failureType: 'testCodeFailure', cause: new Error('boom') } },
+    },
+  }));
+  const reports = await collect([
+    ...manyFails,
+    {
+      type: 'test:coverage',
+      data: {
+        summary: {
+          workingDirectory: '/work',
+          files: [
+            { path: '/work/a.mjs', lines: [{ line: 1, count: 2 }, { line: 2, count: 0 }] },
+            { path: '/other/b.mjs', lines: [{ line: 1, count: 1 }] },
+          ],
+        },
+      },
+    },
+    { type: 'test:summary', data: { file: '/work/a.test.mjs', counts: { passed: 1 } } },
+    summary(5),
+  ]);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].assertionFailure, true);
+  assert.equal(reports[0].failedTests.length, 10);
+  assert.equal(reports[0].failedTests[0], 'unknown');
+  assert.deepEqual(reports[0].coverage, { 'a.mjs': [1] });
+});

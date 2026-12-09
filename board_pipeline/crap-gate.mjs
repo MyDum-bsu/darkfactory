@@ -169,7 +169,7 @@ export async function evaluateCrapGate({ files }, run) {
 
 // This reporter executes in the test-runner parent inside the disposable
 // sandbox. Ignore child stdout and the per-file (non-aggregate) summaries.
-async function* reporter(events) {
+export async function* reporter(events) {
   let coverage, assertionFailure = false, otherFailure = false;
   const failedTests = [];
   const killFailureTypes = new Set([
@@ -180,18 +180,36 @@ async function* reporter(events) {
     'hookFailed',
   ]);
   const cascadeFailureTypes = new Set(['subtestsFailed', 'cancelledByParent']);
+  function isInfraCause(cause) {
+    if (cause == null) return false;
+    return cause.message === 'mutation_source_mismatch' ||
+      ['SyntaxError', 'ReferenceError'].includes(cause.name) ||
+      String(cause.code ?? '').startsWith('ERR_MODULE_');
+  }
+  function isPendingPromiseKill(err, cause) {
+    if (err?.failureType !== 'cancelledByParent') return false;
+    let pendingPromiseText = '';
+    for (const candidate of [cause, cause?.message, err.message]) {
+      if (typeof candidate === 'string' && candidate) {
+        pendingPromiseText = candidate;
+        break;
+      }
+    }
+    return /Promise resolution is still pending/i.test(pendingPromiseText);
+  }
   for await (const { type, data } of events) {
     if (type === 'test:fail') {
       const err = data.details?.error;
       const cause = err?.cause;
-      const infraCause = cause?.message === 'mutation_source_mismatch' ||
-        ['SyntaxError', 'ReferenceError'].includes(cause?.name) ||
-        String(cause?.code ?? '').startsWith('ERR_MODULE_');
-      const isCascade = cascadeFailureTypes.has(err?.failureType);
+      const failureType = err?.failureType;
+      const infraCause = isInfraCause(cause);
+      const pendingPromiseKill = isPendingPromiseKill(err, cause);
+      const isCascade = cascadeFailureTypes.has(failureType) && !pendingPromiseKill;
       if (!isCascade && failedTests.length < 10) {
         failedTests.push(String(data.name || data.file || 'unknown').slice(0, 120));
       }
-      if (!infraCause && !isCascade && (cause?.code === 'ERR_ASSERTION' || killFailureTypes.has(err?.failureType))) {
+      if (!infraCause && !isCascade &&
+          (cause?.code === 'ERR_ASSERTION' || killFailureTypes.has(failureType) || pendingPromiseKill)) {
         assertionFailure = true;
       } else if (!isCascade) otherFailure = true;
     }
