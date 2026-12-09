@@ -366,8 +366,7 @@ test('mutation: mutant causing unresolved promise event-loop drain is counted as
   const testFile = 'cleanup.test.mjs';
   await writeFile(join(worktree, srcPath), [
     'export function onChildExit(child, proc, done) {',
-    '  if (child !== proc) return;',
-    '  done();',
+    '  if (child === proc) done();',
     '}',
   ].join('\n') + '\n');
   await writeFile(join(worktree, testFile), [
@@ -412,6 +411,6 @@ test('mutation: mutant causing unresolved promise event-loop drain is counted as
   assert.equal(mutation.total, 1);
   assert.equal(mutation.killed, 1);
   assert.equal(mutation.results[0].path, srcPath);
-  assert.equal(mutation.results[0].original, '!==');
+  assert.equal(mutation.results[0].original, '===');
   assert.equal(mutation.results[0].killed, true);
 });
