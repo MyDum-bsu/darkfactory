@@ -647,3 +647,56 @@ test('CRAP/TS: approvedTests and verifyMandatoryProof support .ts/.mts/.cts test
     }, binding), true, `expected valid crap proof for ${srcPath}`);
   }
 });
+
+test('CRAP/reporter: Node 22 pending-promise drain sets assertionFailure=true while regular cancelledByParent and infra errors stay false', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { nodeTestArgv } = await import(gate);
+
+  const dir = await mkdtemp(join(tmpdir(), 'crap-pending-promise-'));
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const runSub = async (file, code) => {
+    await writeFile(join(dir, file), code);
+    try {
+      execFileSync(process.execPath, nodeTestArgv([file]).slice(1), { cwd: dir, env, encoding: 'utf8', timeout: 10_000 });
+      assert.fail(`expected non-zero exit for ${file}`);
+    } catch (e) {
+      assert.equal(e.status, 1, `expected exit 1 for ${file}, got ${e.status}`);
+      return JSON.parse(String(e.stdout).trim().split('\n').at(-1));
+    }
+  };
+
+  // Real Node 22 unresolved-promise drain (cancelledByParent + "Promise resolution is still pending...")
+  const pending = await runSub(
+    'pending-promise.test.mjs',
+    "import test from 'node:test';\n" +
+    "test('unsettled promise drains event loop', () => new Promise(() => {}));\n",
+  );
+  assert.equal(pending.assertionFailure, true);
+  assert.ok(Array.isArray(pending.failedTests), 'expected failedTests array');
+  assert.ok(pending.failedTests.includes('unsettled promise drains event loop'));
+
+  // Genuine cancelledByParent without pending-promise message (unfinished child subtest) must stay cascade (false)
+  const parentCancel = await runSub(
+    'parent-cancel.test.mjs',
+    "import test from 'node:test';\n" +
+    "test('parent finishes before child', async t => {\n" +
+    "  t.test('orphan child', async () => { await new Promise(r => setTimeout(r, 200)); });\n" +
+    "});\n",
+  );
+  assert.equal(parentCancel.assertionFailure, false);
+  assert.equal(parentCancel.failedTests, undefined);
+
+  // Infra ReferenceError alongside pending promise must still fail closed (otherFailure=true -> assertionFailure=false)
+  const pendingWithInfra = await runSub(
+    'pending-with-ref.test.mjs',
+    "import test from 'node:test';\n" +
+    "test('ref error', () => { throw new ReferenceError('missing symbol'); });\n" +
+    "test('unsettled after ref', () => new Promise(() => {}));\n",
+  );
+  assert.equal(pendingWithInfra.assertionFailure, false);
+});
