@@ -1348,7 +1348,8 @@ test('aggregator: columns pick the latest attempt per task_id', async () => {
 test('aggregator: snapshot включает read-only models snapshot из явных YAML', async () => {
   const catalogPath = join(MODULE_DIR, '..', 'local', 'models-catalog.example.yaml');
   const policyPath = join(MODULE_DIR, '..', 'local', 'routing-policy.example.yaml');
-  await withServer({ modelsProvider: createModelsProvider({ catalogPath, policyPath }) },
+  await withServer({ modelsProvider: createModelsProvider({ catalogPath, policyPath,
+      now: new Date('2026-11-24T12:00:00Z') }) },
     async (server, base) => {
       const res = await httpGet(`${base}/api/snapshot`);
       assert.equal(res.status, 200);
@@ -1370,7 +1371,8 @@ test('aggregator: повреждённый models config fail-open, сервер
     const policyPath = join(dir, 'routing-policy.yaml');
     await writeFile(catalogPath, 'models: [broken\n');
     await writeFile(policyPath, 'version: 1\n');
-    await withServer({ modelsProvider: createModelsProvider({ catalogPath, policyPath }) },
+    await withServer({ modelsProvider: createModelsProvider({ catalogPath, policyPath,
+        now: new Date('2026-11-24T12:00:00Z') }) },
       async (server, base) => {
         const res = await httpGet(`${base}/api/snapshot`);
         assert.equal(res.status, 200);
@@ -1507,7 +1509,8 @@ test('df-herd: width contract 80/120 на всех вкладках, ANSI зак
       { task_id: 'WIDTH-RUN', state: 'claimed', title: `running-${'x'.repeat(160)}` },
       { task_id: 'WIDTH-QUEUE', state: 'ready', title: `queued-${'y'.repeat(160)}` },
       { task_id: 'WIDTH-OWNER', state: 'blocked', title: `owner-${'z'.repeat(160)}` }],
-    modelsProvider: createModelsProvider({ catalogPath, policyPath }),
+    modelsProvider: createModelsProvider({ catalogPath, policyPath,
+      now: new Date('2026-11-24T12:00:00Z') }),
     finopsProvider: createFinopsProvider({ budgetPath,
       now: new Date('2026-11-24T12:00:00Z') }) },
     async (server, base) => {
