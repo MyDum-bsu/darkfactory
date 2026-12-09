@@ -348,7 +348,7 @@ test('worktreeInspector does not execute repo-local fsmonitor/hooks config of th
   const marker = join(root, 'fsmon-pwned');
   const hook = join(root, 'fsmon-evil.sh');
   await writeFile(hook, `#!/bin/sh\necho x >> "${marker}"\nexit 1\n`, { mode: 0o755 });
-  git(repo, 'config', 'core.fsmonitor', hook);
+  git(repo, 'config', 'core.fsmonitor', `/bin/sh "${hook}"`);
   // Контроль атаки: незащищённый status действительно исполняет хук.
   execFileSync('git', ['-C', repo, 'status', '--porcelain'], { encoding: 'utf8' });
   assert.ok(await realpath(marker).catch(() => null) !== null,
@@ -531,4 +531,237 @@ test('offline docker runner P2-9 follow-up: retries container cleanup when execF
   assert.equal(result.ok, false);
   assert.equal(result.timedOut, true);
   assert.equal(rmCalls, 2);
+});
+
+test('cleanupContainer retries already-in-progress removal and resolves cleanly on subsequent No such container', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  for (const inProgressError of [
+    Object.assign(new Error('Command failed: docker rm -f board-check-x'), {
+      code: 1,
+      stderr: 'Error response from daemon: removal of container board-check-x is already in progress',
+    }),
+    Object.assign(new Error('Removal of container board-check-x IS ALREADY IN PROGRESS'), {
+      code: 1,
+      stderr: '',
+    }),
+  ]) {
+    let rmCalls = 0;
+    const rmTimeouts = [];
+    const execDocker = async (_file, args, opts) => {
+      if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+      if (args[0] === 'run') return { stdout: 'checks ok', stderr: '' };
+      if (args[0] === 'rm') {
+        rmCalls++;
+        rmTimeouts.push(opts?.timeout);
+        if (rmCalls === 1) throw inProgressError;
+        if (rmCalls === 2) {
+          throw Object.assign(new Error('rm failed'), {
+            code: 1,
+            stderr: 'Error response from daemon: No such container: board-check-x',
+          });
+        }
+        throw new Error('should not retry after No such container on completed run');
+      }
+      throw new Error(`unexpected docker call ${args.join(' ')}`);
+    };
+
+    const result = await offlineDockerRunner(journal, { execDocker })(
+      { task_id: '5038', worktree: repo, candidate_sha: sha },
+      { check: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 1000 } });
+    assert.equal(result.ok, true);
+    assert.equal(rmCalls, 2);
+    assert.deepEqual(rmTimeouts, [30_000, 30_000]);
+  }
+});
+
+test('cleanupContainer retries transient timeout and signal kill errors with 30s timeout and succeeds on retry', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  let rmCalls = 0;
+  const rmTimeouts = [];
+  const execDocker = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') return { stdout: 'checks ok', stderr: '' };
+    if (args[0] === 'rm') {
+      rmCalls++;
+      rmTimeouts.push(opts?.timeout);
+      if (rmCalls === 1) {
+        throw Object.assign(new Error('Command failed: docker rm -f board-check-x'), {
+          killed: true,
+          code: null,
+          signal: 'SIGTERM',
+          stdout: '',
+          stderr: '',
+        });
+      }
+      return { stdout: args[2], stderr: '' };
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+
+  const result = await offlineDockerRunner(journal, { execDocker })(
+    { task_id: '5039', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 1000 } });
+  assert.equal(result.ok, true);
+  assert.equal(rmCalls, 2);
+  assert.deepEqual(rmTimeouts, [30_000, 30_000]);
+
+  // Also verify ETIMEDOUT and SIGKILL transient retry sequence through visual runner cleanup.
+  const artifactSource = join(root, 'cleanup-visual-artifacts');
+  await mkdir(artifactSource);
+  const artifactTar = execFileSync('tar', ['-C', artifactSource, '-cf', '-', '.'], { encoding: 'buffer' });
+  let visualRmCalls = 0;
+  const visualRmTimeouts = [];
+  const visualExecDocker = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') return { stdout: 'container\n', stderr: '' };
+    if (args[0] === 'exec' && args.includes('tar')) return { stdout: artifactTar, stderr: '' };
+    if (args[0] === 'exec') return { stdout: 'visual ok', stderr: '' };
+    if (args[0] === 'rm') {
+      visualRmCalls++;
+      visualRmTimeouts.push(opts?.timeout);
+      if (visualRmCalls === 1) {
+        throw Object.assign(new Error('rm timed out'), { code: 'ETIMEDOUT', killed: false, signal: null });
+      }
+      if (visualRmCalls === 2) {
+        throw Object.assign(new Error('rm killed'), { code: null, killed: false, signal: 'SIGKILL' });
+      }
+      return { stdout: args[2], stderr: '' };
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+
+  const visualResult = await offlineVisualRunner(journal, { execDocker: visualExecDocker })(
+    { task_id: '5039', worktree: repo, candidate_sha: sha },
+    { visual: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 1000 } });
+  assert.equal(visualResult.ok, true);
+  assert.equal(visualRmCalls, 3);
+  assert.deepEqual(visualRmTimeouts, [30_000, 30_000, 30_000]);
+});
+
+test('cleanupContainer fails closed on non-transient errors and on persistent transient failures after retries', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  // Non-transient error (e.g. permission denied or bare error) must throw immediately without retrying.
+  for (const permanentError of [
+    Object.assign(new Error('Command failed: docker rm -f board-check-x'), {
+      code: 1,
+      killed: false,
+      signal: null,
+      stderr: 'permission denied while trying to connect to the Docker daemon socket',
+    }),
+    new Error(''),
+  ]) {
+    let rmCalls = 0;
+    const rmTimeouts = [];
+    const execDocker = async (_file, args, opts) => {
+      if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+      if (args[0] === 'run') return { stdout: 'checks ok', stderr: '' };
+      if (args[0] === 'rm') {
+        rmCalls++;
+        rmTimeouts.push(opts?.timeout);
+        throw permanentError;
+      }
+      throw new Error(`unexpected docker call ${args.join(' ')}`);
+    };
+
+    await assert.rejects(
+      offlineDockerRunner(journal, { execDocker })(
+        { task_id: '5040', worktree: repo, candidate_sha: sha },
+        { check: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 1000 } }),
+      err => err === permanentError,
+    );
+    assert.equal(rmCalls, 1);
+    assert.deepEqual(rmTimeouts, [30_000]);
+  }
+
+  // Persistent transient timeout across all bounded retries (maxRetries = 3 => 4 attempts) must fail closed.
+  let persistentCalls = 0;
+  const persistentTimeouts = [];
+  const persistentErr = Object.assign(new Error('Command failed: docker rm -f board-check-x'), {
+    killed: true,
+    code: null,
+    signal: 'SIGTERM',
+    stderr: '',
+  });
+  const execPersistent = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') return { stdout: 'checks ok', stderr: '' };
+    if (args[0] === 'rm') {
+      persistentCalls++;
+      persistentTimeouts.push(opts?.timeout);
+      throw persistentErr;
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+
+  await assert.rejects(
+    offlineDockerRunner(journal, { execDocker: execPersistent })(
+      { task_id: '5041', worktree: repo, candidate_sha: sha },
+      { check: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 1000 } }),
+    err => err === persistentErr,
+  );
+  assert.equal(persistentCalls, 4);
+  assert.deepEqual(persistentTimeouts, [30_000, 30_000, 30_000, 30_000]);
+});
+
+test('cleanupContainer preserves retryOnMissing and immediate No such container resolution', async t => {
+  const { root, repo, sha } = await repoFixture(t);
+  const journal = join(root, 'journal');
+  await mkdir(journal);
+
+  // Completed run (retryOnMissing: false): immediate No such container resolves in 1 call.
+  let singleMissingCalls = 0;
+  const execSingleMissing = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') return { stdout: 'checks ok', stderr: '' };
+    if (args[0] === 'rm') {
+      singleMissingCalls++;
+      assert.equal(opts?.timeout, 30_000);
+      throw Object.assign(new Error('rm failed'), {
+        stderr: 'Error response from daemon: No such container: board-check-x',
+      });
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+  const okSingle = await offlineDockerRunner(journal, { execDocker: execSingleMissing })(
+    { task_id: '5042', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['true'], cwd: '.', timeoutMs: 1000 } });
+  assert.equal(okSingle.ok, true);
+  assert.equal(singleMissingCalls, 1);
+
+  // Timed-out run (retryOnMissing: true): repeated No such container retries maxRetries+1 times then resolves cleanly.
+  let missingTimeoutCalls = 0;
+  const execAllMissing = async (_file, args, opts) => {
+    if (args[0] === 'info') return { stdout: '["name=rootless"]', stderr: '' };
+    if (args[0] === 'run') {
+      throw Object.assign(new Error('Command failed: docker run'), {
+        killed: true,
+        code: null,
+        signal: 'SIGKILL',
+        stdout: '',
+        stderr: '',
+      });
+    }
+    if (args[0] === 'rm') {
+      missingTimeoutCalls++;
+      assert.equal(opts?.timeout, 30_000);
+      throw Object.assign(new Error('rm failed'), {
+        stderr: 'Error response from daemon: No such container: board-check-x',
+      });
+    }
+    throw new Error(`unexpected docker call ${args.join(' ')}`);
+  };
+  const timedOutAllMissing = await offlineDockerRunner(journal, { execDocker: execAllMissing })(
+    { task_id: '5043', worktree: repo, candidate_sha: sha },
+    { check: { image: IMAGE, argv: ['sleep', '10'], cwd: '.', timeoutMs: 1000 } });
+  assert.equal(timedOutAllMissing.timedOut, true);
+  assert.equal(missingTimeoutCalls, 4);
 });
