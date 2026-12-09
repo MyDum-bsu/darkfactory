@@ -139,8 +139,14 @@ function hasNonLatinProse(text) {
   return /(?=\p{Letter})(?!\p{Math})\P{Script=Latin}/u.test(prose);
 }
 
+function codeContextPromptBlock(codeContextMap) {
+  if (codeContextMap === undefined || codeContextMap === null) return '';
+  if (typeof codeContextMap !== 'string') throw new Error('prompt_input_invalid:codeContextMap');
+  return codeContextMap.trim() === '' ? '' : `Code context map (allowed_paths + 1-hop dependencies):\n${codeContextMap}`;
+}
+
 export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQuestions, runtime, freshRework,
-  projectMemory, lessons, executor, allowedPaths, derivedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius }) {
+  projectMemory, lessons, executor, allowedPaths, derivedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius, codeContextMap }) {
   const hc = runtime === 'hc';
   const instructions = [brief];
   if (freshRework !== undefined) {
@@ -150,6 +156,8 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
   }
   if (taskPlan != null) instructions.push(taskPlanPromptBlock(taskPlan, fieldMode));
   if (blastRadius != null) instructions.push(formatBlastRadiusSummary(blastRadius));
+  const codeContextBlock = codeContextPromptBlock(codeContextMap);
+  if (codeContextBlock) instructions.push(codeContextBlock);
   // Read-only project conventions/taste (AGENTS.md or project guide excerpt),
   // embedded before the execution instructions; omitted when undefined/empty.
   if (projectContext !== undefined && projectContext !== null) {
