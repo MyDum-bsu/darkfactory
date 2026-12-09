@@ -125,6 +125,16 @@ async function tlcProof(binding, profile, models, io) {
   return { ...result, base_sha: binding.base_sha, models: rows.filter(r => !r.invariant), mutants: rows.filter(r => r.invariant) };
 }
 
+export const DEFAULT_MUTATION_CONCURRENCY = 2;
+
+export function resolveMutationConcurrency(env = process.env) {
+  const raw = env?.DF_MUTATION_CONCURRENCY;
+  if (typeof raw !== 'string') return DEFAULT_MUTATION_CONCURRENCY;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return DEFAULT_MUTATION_CONCURRENCY;
+  return Math.min(4, Math.max(1, Number.parseInt(trimmed, 10)));
+}
+
 export async function mandatoryProof(binding, profile, io) {
   const plan = io.plan ?? await proofPlanFor(binding);
   const proof = { sha: binding.candidate_sha, base_sha: binding.base_sha, plan, required: [] };
@@ -136,8 +146,13 @@ export async function mandatoryProof(binding, profile, io) {
     proof.crap = await runGateJob(job, evaluateCrapGate, io);
     if (plan.high) {
       proof.required.push('mutation');
-      if (proof.crap.ok) proof.mutation = await runGateJob(job, (subject, run) =>
-        evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency: 4 }, run), io);
+      if (proof.crap.ok) {
+        const concurrency = Number.isSafeInteger(io?.mutationConcurrency) && io.mutationConcurrency >= 1 && io.mutationConcurrency <= 4
+          ? io.mutationConcurrency
+          : resolveMutationConcurrency();
+        proof.mutation = await runGateJob(job, (subject, run) =>
+          evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency }, run), io);
+      }
     }
   }
   const models = plan.changedPaths.filter(p => p.endsWith('.tla'));
