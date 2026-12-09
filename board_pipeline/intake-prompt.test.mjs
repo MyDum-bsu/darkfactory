@@ -566,3 +566,32 @@ test('lessons block enforces the count and total-char injection budget fail-clos
   const narrow = wide.slice(0, 7);
   assert.match(lessonsPromptBlock(narrow), /Check repeated blocker 0 before handoff/);
 });
+
+test('worker prompt renders optional codeContextMap read-only before execution instructions', () => {
+  const codeContextMap = '- src/api.mjs: exports=[fetchUser] imports=[src/db.mjs] importedBy=[src/app.mjs]';
+  const legacy = workerIntakePrompt({ ...worker, productQuestions: false });
+  assert.doesNotMatch(legacy, /Code context map \(allowed_paths \+ 1-hop dependencies\):/);
+  for (const empty of [undefined, null, '', '   ', '\n\t ']) {
+    assert.equal(workerIntakePrompt({ ...worker, productQuestions: false, codeContextMap: empty }), legacy);
+  }
+  const prompt = workerIntakePrompt({ ...worker, productQuestions: false, codeContextMap });
+  const header = 'Code context map (allowed_paths + 1-hop dependencies):';
+  const ctxAt = prompt.indexOf(header);
+  assert.ok(ctxAt > 0, 'code context section is present after the brief');
+  assert.ok(ctxAt < prompt.indexOf('Write JSON atomically'), 'code context precedes execution instructions');
+  assert.ok(prompt.includes(`${header}\n${codeContextMap}`));
+  assert.equal(prompt, workerIntakePrompt({ ...worker, productQuestions: false, codeContextMap }));
+
+  const hcPrompt = workerIntakePrompt({ ...worker, runtime: 'hc',
+    handoff: { ...handoff, candidate_sha: '<full Git SHA>' },
+    executor: { provider: 'acp-devin', model: 'swe-2-1-medium' }, codeContextMap });
+  assert.ok(hcPrompt.includes(`${header}\n${codeContextMap}`));
+
+  for (const invalid of [42, {}, ['a.mjs']]) {
+    assert.throws(() => workerIntakePrompt({ ...worker, productQuestions: false, codeContextMap: invalid }),
+      /prompt_input_invalid:codeContextMap/);
+  }
+  assert.throws(() => workerIntakePrompt({ ...worker, runtime: 'hc',
+    handoff: { ...handoff, candidate_sha: '<full Git SHA>' },
+    codeContextMap: '- src/a.mjs: exports=[Данные]' }), /worker_prompt_english_required/);
+});
