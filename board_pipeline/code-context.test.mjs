@@ -144,7 +144,29 @@ test('extracts JS/MJS/CJS/TS exports and 1-hop local imports and direct importer
   assert.deepEqual(repeated, result);
 });
 
-test('extracts Python exports and 1-hop local relative and package imports', t => {
+test('masks JS block and line comments containing slashes after newlines or punctuation without leaking or dropping exports', t => {
+  const root = makeRepo(t, {
+    'src/multiline-comment.mjs': [
+      'const a = 1;',
+      '/* src/foo.mjs',
+      ' * export function fakeFromComment() {}',
+      ' */',
+      'export function realFn() {}',
+    ].join('\n'),
+    'src/inline-comment.mjs': "const a = 1; /* see a/b: don't touch */ export const realFn = 'ok';\n",
+    'src/line-comment.mjs': 'const a = 1;\n// path/to/file.mjs\nexport const afterLine = 1;\n',
+  });
+
+  const result = buildCodeContextMap({ repoRoot: root, allowedPaths: ['src/'] });
+  assert.deepEqual(result.summary.split('\n'), [
+    "- src/inline-comment.mjs: exports=[realFn] imports=[] importedBy=[]",
+    "- src/line-comment.mjs: exports=[afterLine] imports=[] importedBy=[]",
+    "- src/multiline-comment.mjs: exports=[realFn] imports=[] importedBy=[]",
+  ]);
+  assert.doesNotMatch(result.summary, /fakeFromComment/);
+});
+
+test('extracts Python exports and 1-hop local relative and package imports including from-imported submodules', t => {
   const root = makeRepo(t, {
     'pkg/__init__.py': 'PKG_VERSION = "1.0"\n',
     'pkg/core.py': [
@@ -169,18 +191,38 @@ test('extracts Python exports and 1-hop local relative and package imports', t =
     ].join('\n'),
     'pkg/helper.py': 'def assist():\n    pass\n',
     'pkg/utils.py': 'def clean():\n    pass\n',
-    'app.py': 'import pkg.core\nfrom pkg.core import Engine\ndef main():\n    pass\n',
+    'pkg/lib/__init__.py': '',
+    'pkg/lib/mod.py': 'def compute():\n    pass\n',
+    'pkg/sub/use.py': 'from ..lib import (\n    mod,\n)\ndef run():\n    pass\n',
+    'app.py': 'from pkg import core\ndef main():\n    pass\n',
   });
 
   const result = buildCodeContextMap({ repoRoot: root, allowedPaths: ['pkg/core.py'] });
   assert.equal(result.truncated, false);
-  assert.deepEqual(result.filesIncluded, ['pkg/core.py', 'app.py', 'pkg/__init__.py', 'pkg/helper.py']);
+  assert.deepEqual(result.filesIncluded, [
+    'pkg/core.py',
+    'app.py',
+    'pkg/__init__.py',
+    'pkg/helper.py',
+    'pkg/utils.py',
+  ]);
   const lines = result.summary.split('\n');
   assert.equal(
     lines[0],
-    '- pkg/core.py: exports=[DEFAULT_NAME, Engine, MAX_ITEMS, fetch_data] imports=[pkg/__init__.py, pkg/helper.py] importedBy=[app.py]',
+    '- pkg/core.py: exports=[DEFAULT_NAME, Engine, MAX_ITEMS, fetch_data] imports=[pkg/__init__.py, pkg/helper.py, pkg/utils.py] importedBy=[app.py]',
+  );
+  assert.equal(
+    lines[4],
+    '- pkg/utils.py: exports=[clean] imports=[] importedBy=[pkg/core.py]',
   );
   assert.doesNotMatch(result.summary, /fake_docstring|fake_comment|_private_fn|_PrivateClass|method/);
+
+  const modResult = buildCodeContextMap({ repoRoot: root, allowedPaths: ['pkg/lib/mod.py'] });
+  assert.deepEqual(modResult.filesIncluded, ['pkg/lib/mod.py', 'pkg/sub/use.py']);
+  assert.equal(
+    modResult.summary.split('\n')[0],
+    '- pkg/lib/mod.py: exports=[compute] imports=[] importedBy=[pkg/sub/use.py]',
+  );
 });
 
 test('handles directory prefixes, dot root, new/non-existent paths, and empty inputs safely', t => {
