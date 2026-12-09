@@ -179,6 +179,74 @@ test('scanDiffForSecrets passes clean diffs, ignores removed lines and +++ heade
   for (const rawSecret of [google, skKey, ghp, pem, slack]) {
     assert.equal(serialized.includes(rawSecret), false, 'raw secret value must never be echoed');
   }
+
+  // Unified-diff hunk: added line starting with "++ " appears as "+++ " and must be scanned.
+  const skP0 = `sk-${'abcdefghijklmnop'}`;
+  const plusSpaceInHunk = [
+    'diff --git a/x.txt b/x.txt',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/x.txt',
+    '@@ -0,0 +1 @@',
+    `+++ ${skP0}`,
+    '',
+  ].join('\n');
+  const p0Res = scanDiffForSecrets(plusSpaceInHunk);
+  assert.deepEqual(p0Res, { ok: false, matches: ['sk_secret_key:line_6'] });
+  assert.equal(JSON.stringify(p0Res).includes(skP0), false);
+
+  // Inside a hunk: context line, deleted "--- foo", "\ No newline", empty context line, and "+++ b/..." must stay in hunk.
+  const trickyHunk = [
+    'diff --git a/x.txt b/x.txt',
+    '--- a/x.txt',
+    '+++ b/x.txt',
+    '@@ -1,4 +1,5 @@',
+    ' context before',
+    '--- foo',
+    '\\ No newline at end of file',
+    '',
+    `+++ b/fake ${skP0}`,
+    `+++ ${ghp}`,
+  ].join('\n');
+  assert.deepEqual(scanDiffForSecrets(trickyHunk), {
+    ok: false,
+    matches: ['sk_secret_key:line_9', 'github_pat:line_10'],
+  });
+
+  // Multi-file git diff and diff -u: file headers after completed hunks must be ignored while hunk content is scanned.
+  const multiGitDiff = [
+    'diff --git a/x.txt b/x.txt',
+    '--- /dev/null',
+    '+++ b/x.txt',
+    '@@ -0,0 +1 @@',
+    `+++ ${skP0}`,
+    `diff --git a/${google} b/${google}`,
+    '--- /dev/null',
+    `+++ b/${google}`,
+    '@@ -0,0 +1 @@',
+    '+const clean = true;',
+  ].join('\n');
+  assert.deepEqual(scanDiffForSecrets(multiGitDiff), { ok: false, matches: ['sk_secret_key:line_5'] });
+
+  const multiUnifiedNoGit = [
+    '--- a/x.txt',
+    '+++ b/x.txt',
+    '@@ -1,2 +1,2 @@',
+    ' ctx',
+    '-old',
+    '+new',
+    '--- a/y.txt',
+    `+++ b/${google}`,
+    '@@ -1 +0,0 @@',
+    '-gone',
+    '--- /dev/null',
+    `+++ b/${ghp}`,
+    '@@ -0,0 +1 @@',
+    '+ok',
+  ].join('\n');
+  assert.deepEqual(scanDiffForSecrets(multiUnifiedNoGit), { ok: true, matches: [] });
+
+  assert.deepEqual(scanDiffForSecrets(`+++\n+++ b/${skP0}\n+safe\n`), { ok: true, matches: [] });
 });
 
 test('promoteProject validates spec and fails closed before calling any dependencies', async () => {
@@ -318,6 +386,30 @@ test('promoteProject returns blocked_secret_scan before any branch update or pus
   assert.equal(JSON.stringify(res).includes(secret), false);
   assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
   assert.equal(cmdCalls.length, 0);
+
+  const skP0 = `sk-${'abcdefghijklmnop'}`;
+  const p0Diff = [
+    'diff --git a/x.txt b/x.txt',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/x.txt',
+    '@@ -0,0 +1 @@',
+    `+++ ${skP0}`,
+    '',
+  ].join('\n');
+  const p0Env = createMockEnv({ diffOut: p0Diff });
+  const p0Res = await promoteProject({ name: 'df', repoDir: '/repo', deployCmd: 'deploy-app', pushAllowed: true }, p0Env.deps);
+  assert.deepEqual(p0Res, {
+    name: 'df',
+    status: 'blocked_secret_scan',
+    oldSha: OLD_SHA,
+    newSha: NEW_SHA,
+    matches: ['sk_secret_key:line_6'],
+    timestamp: FIXED_NOW(),
+  });
+  assert.equal(JSON.stringify(p0Res).includes(skP0), false);
+  assert.equal(p0Env.gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(p0Env.cmdCalls.length, 0);
 });
 
 test('promoteProject promotes cleanly and is idempotent on repeated invocation', async () => {
@@ -481,4 +573,18 @@ test('CLI dry-run and offline real local git promote + smoke-failure rollback wo
   assert.equal(git('rev-parse', 'main'), sha2);
   assert.equal(readFileSync(join(repo, 'app.txt'), 'utf8'), 'v2\n');
   assert.equal(existsSync(marker), true);
+
+  // Real git diff for an added line starting with "++ " containing a secret must block promotion.
+  const skP0 = `sk-${'abcdefghijklmnop'}`;
+  git('checkout', 'darkfactory/integration');
+  writeFileSync(join(repo, 'secret-plus.txt'), `++ ${skP0}\n`);
+  git('add', 'secret-plus.txt');
+  git('commit', '-m', 'add ++ secret line');
+  git('checkout', 'main');
+
+  const secretBlocked = await promoteProject({ name: 'local-app', repoDir: repo });
+  assert.equal(secretBlocked.status, 'blocked_secret_scan');
+  assert.equal(secretBlocked.matches.some(m => m.startsWith('sk_secret_key:line_')), true);
+  assert.equal(JSON.stringify(secretBlocked).includes(skP0), false);
+  assert.equal(git('rev-parse', 'main'), sha2);
 });

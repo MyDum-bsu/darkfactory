@@ -13,6 +13,7 @@ const SAFE_GIT_TOKEN_RE = /^(?!-)[^\s\x00-\x1f\x7f]+$/;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const GIT_LOCK_FILES = Object.freeze(['index.lock', 'MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']);
 const NON_BLOCKING_STATUSES = new Set(['up_to_date', 'deferred_busy', 'promoted', 'promoted_and_pushed', 'dry_run']);
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const SECRET_PATTERNS = Object.freeze([
   { name: 'google_api_key', re: /AIza[0-9A-Za-z_-]{20,}/ },
   { name: 'sk_secret_key', re: /sk-[A-Za-z0-9_-]{16,}/ },
@@ -31,25 +32,46 @@ export function isAllowlistedPushRemote(remoteUrl) {
   return !BLOCKED_REPOS.has(repo.toLowerCase());
 }
 
+function parseHunk(state, line) {
+  const hunk = HUNK_HEADER_RE.exec(line);
+  if (!hunk) return false;
+  state.inHunk = true;
+  state.oldRem = Number(hunk[2] ?? 1);
+  state.newRem = Number(hunk[4] ?? 1);
+  return true;
+}
+
+function stepInHunk(state, line) {
+  const ch = line[0];
+  if (ch === '+') { state.newRem = Math.max(0, state.newRem - 1); return true; }
+  if (ch === '-') {
+    if (state.oldRem === 0 && state.newRem === 0 && line.startsWith('--- ')) state.inHunk = false;
+    else state.oldRem = Math.max(0, state.oldRem - 1);
+    return false;
+  }
+  if (ch === ' ') { state.oldRem = Math.max(0, state.oldRem - 1); state.newRem = Math.max(0, state.newRem - 1); }
+  else if (line !== '' && ch !== '\\') state.inHunk = false;
+  return false;
+}
+
 export function scanDiffForSecrets(diffText) {
   if (typeof diffText !== 'string') return { ok: false, matches: ['invalid_diff_input'] };
   if (diffText.length === 0) return { ok: true, matches: [] };
   const matches = [];
+  const state = { inHunk: false, oldRem: 0, newRem: 0 };
   const lines = diffText.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (!line.startsWith('+') || line === '+++' || line.startsWith('+++ ')) continue;
+    if (parseHunk(state, line)) continue;
+    const isAdded = state.inHunk ? stepInHunk(state, line) : line.startsWith('+') && line !== '+++' && !line.startsWith('+++ ');
+    if (!isAdded) continue;
     const body = line.slice(1);
-    for (const { name, re } of SECRET_PATTERNS) {
-      if (re.test(body)) matches.push(`${name}:line_${i + 1}`);
-    }
+    for (const { name, re } of SECRET_PATTERNS) if (re.test(body)) matches.push(`${name}:line_${i + 1}`);
   }
   return { ok: matches.length === 0, matches };
 }
 
-function invalidSpec(message) {
-  return Object.assign(new TypeError(`invalid_spec: ${message}`), { code: 'invalid_spec' });
-}
+const invalidSpec = message => Object.assign(new TypeError(`invalid_spec: ${message}`), { code: 'invalid_spec' });
 
 function validateCmd(value, field) {
   if (value === undefined || value === null) return null;
@@ -57,16 +79,12 @@ function validateCmd(value, field) {
     if (!value.trim()) throw invalidSpec(`${field} must be a non-empty string`);
     return value;
   }
-  if (Array.isArray(value) && value.length > 0 && value.every(s => typeof s === 'string' && s.length > 0)) {
-    return [...value];
-  }
+  if (Array.isArray(value) && value.length > 0 && value.every(s => typeof s === 'string' && s.length > 0)) return [...value];
   throw invalidSpec(`${field} must be a non-empty string or string array`);
 }
 
 function validateGitToken(value, field) {
-  if (typeof value !== 'string' || !SAFE_GIT_TOKEN_RE.test(value) || value.includes('..')) {
-    throw invalidSpec(`${field} must be a safe git ref or remote name`);
-  }
+  if (typeof value !== 'string' || !SAFE_GIT_TOKEN_RE.test(value) || value.includes('..')) throw invalidSpec(`${field} must be a safe git ref or remote name`);
   return value;
 }
 
@@ -88,9 +106,7 @@ function normalizeSpec(spec) {
   };
 }
 
-function errDetail(res, fallback) {
-  return (res.stderr.trim() || res.stdout.trim() || fallback).slice(0, 240);
-}
+const errDetail = (res, fallback) => (res.stderr.trim() || res.stdout.trim() || fallback).slice(0, 240);
 
 async function runExec(bin, args, cwd, maxBuffer, timeout) {
   try {
@@ -111,9 +127,7 @@ async function invokeTool(fn, repoDir, arg) {
   try {
     const res = await fn(repoDir, arg);
     if (typeof res === 'string') return { ok: true, stdout: res, stderr: '' };
-    if (res && typeof res === 'object') {
-      return { ok: Boolean(res.ok), stdout: res.stdout || '', stderr: res.stderr || '' };
-    }
+    if (res && typeof res === 'object') return { ok: Boolean(res.ok), stdout: res.stdout || '', stderr: res.stderr || '' };
     return { ok: false, stdout: '', stderr: 'invalid_tool_result' };
   } catch (err) {
     return { ok: false, stdout: '', stderr: err.message || String(err) };
@@ -172,14 +186,10 @@ async function rollbackTarget(ctx, oldSha, newSha, error) {
   const { execGit, runCmd, spec, timestamp } = ctx;
   const { name, repoDir, rollbackCmd } = spec;
   const resetRes = await invokeTool(execGit, repoDir, ['reset', '--hard', oldSha]);
-  if (!resetRes.ok) {
-    return { name, status: 'rollback_failed', oldSha, newSha, error, rollbackError: errDetail(resetRes, 'git_reset_failed'), timestamp };
-  }
+  if (!resetRes.ok) return { name, status: 'rollback_failed', oldSha, newSha, error, rollbackError: errDetail(resetRes, 'git_reset_failed'), timestamp };
   if (rollbackCmd) {
     const rbRes = await invokeTool(runCmd, repoDir, rollbackCmd);
-    if (!rbRes.ok) {
-      return { name, status: 'rollback_failed', oldSha, newSha, error, rollbackError: errDetail(rbRes, 'rollback_cmd_failed'), timestamp };
-    }
+    if (!rbRes.ok) return { name, status: 'rollback_failed', oldSha, newSha, error, rollbackError: errDetail(rbRes, 'rollback_cmd_failed'), timestamp };
   }
   return { name, status: 'rolled_back', oldSha, newSha, error, timestamp };
 }
@@ -201,9 +211,7 @@ async function finalizePush(ctx, oldSha, newSha) {
   const { execGit, spec, timestamp } = ctx;
   const { name, repoDir, pushRemote, targetBranch, pushAllowed } = spec;
   if (!pushAllowed) return { name, status: 'promoted', oldSha, newSha, timestamp };
-  if (!await isRemoteAllowlisted(execGit, repoDir, pushRemote)) {
-    return { name, status: 'blocked_remote_not_allowlisted', oldSha, newSha, timestamp };
-  }
+  if (!await isRemoteAllowlisted(execGit, repoDir, pushRemote)) return { name, status: 'blocked_remote_not_allowlisted', oldSha, newSha, timestamp };
   const pushRes = await invokeTool(execGit, repoDir, ['push', pushRemote, targetBranch]);
   if (!pushRes.ok) return { name, status: 'push_failed', oldSha, newSha, error: errDetail(pushRes, 'git_push_failed'), timestamp };
   return { name, status: 'promoted_and_pushed', oldSha, newSha, timestamp };
@@ -215,12 +223,8 @@ function buildContext(rawSpec, deps) {
   const nowVal = typeof d.now === 'function' ? d.now() : Date.now();
   const timestamp = typeof nowVal === 'string' ? nowVal : new Date(nowVal).toISOString();
   return {
-    spec,
-    execGit: d.execGit || defaultExecGit,
-    runCmd: d.runCmd || defaultRunCmd,
-    isBusy: d.isBusy || defaultIsBusy,
-    dryRun: d.dryRun === true,
-    timestamp,
+    spec, execGit: d.execGit || defaultExecGit, runCmd: d.runCmd || defaultRunCmd,
+    isBusy: d.isBusy || defaultIsBusy, dryRun: d.dryRun === true, timestamp,
   };
 }
 
@@ -237,9 +241,7 @@ export async function promoteProject(rawSpec, deps) {
   const blocked = await checkFfAndSecrets(ctx, refs.oldSha, refs.newSha);
   if (blocked) return blocked;
   if (ctx.dryRun) {
-    if (spec.pushAllowed && !await isRemoteAllowlisted(ctx.execGit, spec.repoDir, spec.pushRemote)) {
-      return { name: spec.name, status: 'blocked_remote_not_allowlisted', oldSha: refs.oldSha, newSha: refs.newSha, timestamp };
-    }
+    if (spec.pushAllowed && !await isRemoteAllowlisted(ctx.execGit, spec.repoDir, spec.pushRemote)) return { name: spec.name, status: 'blocked_remote_not_allowlisted', oldSha: refs.oldSha, newSha: refs.newSha, timestamp };
     return { name: spec.name, status: 'dry_run', oldSha: refs.oldSha, newSha: refs.newSha, wouldPush: spec.pushAllowed, timestamp };
   }
   const ffErr = await fastForwardTarget(ctx, refs.oldSha, refs.newSha);
@@ -251,9 +253,8 @@ export async function promoteProject(rawSpec, deps) {
 
 async function runCli(argv) {
   const { values } = parseArgs({
-    args: argv,
+    args: argv, strict: true,
     options: { config: { type: 'string' }, 'dry-run': { type: 'boolean', default: false } },
-    strict: true,
   });
   if (!values.config) throw new Error('usage: df-auto-promote --config <path.json> [--dry-run]');
   const parsed = JSON.parse(readFileSync(values.config, 'utf8'));
