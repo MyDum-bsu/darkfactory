@@ -11,9 +11,10 @@ import { offlineDockerRunner, unpackExact } from './runtime.mjs';
 import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
 
 const fail = reason => { throw new Error(reason); };
-const jsSource = p => /\.[cm]?js$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?js$/.test(p);
+const jsSource = p => /\.[cm]?[jt]s$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]s$/.test(p);
 const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
-const isSafeNodeTest = p => typeof p === 'string' && /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?js$/.test(p) &&
+const isSafeNodeTest = p => typeof p === 'string' && !p.startsWith('-') &&
+  /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]s$/.test(p) &&
   !p.split('/').some(seg => seg === '.' || seg === '..');
 
 export async function proofPlanFor(binding) {
@@ -50,7 +51,8 @@ export async function approvedTests(profile, binding, git, plan, recipe) {
       const tracked = (await git('ls-tree', '-rz', '--name-only', binding.base_sha)).split('\0').filter(Boolean);
       packageTests = list.slice('node --test '.length).split(/\s+/).flatMap(p => {
         if (!p.includes('*')) return [p];
-        if (!/^[\w./-]*\/\*\.test\.[cm]?js$/.test(p)) fail('proof_test_glob_invalid');
+        if (!/^[\w./-]*\/\*\.test\.[cm]?[jt]s$/.test(p) || p.startsWith('-') ||
+            p.split('/').some(seg => !seg || seg === '.' || seg === '..')) fail('proof_test_glob_invalid');
         const [prefix, suffix] = p.split('*');
         return tracked.filter(t => t.startsWith(prefix) && t.endsWith(suffix) && !t.slice(prefix.length).includes('/'));
       });

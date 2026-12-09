@@ -529,6 +529,10 @@ test('CRAP/TS: inspectEditedJs parses .ts/.mts/.cts with exact mutant offsets, l
   assert.deepEqual(ctsRes.functions.map(f => [f.name, f.start, f.end, f.complexity]), [['inc', 1, 1, 1]]);
   assert.equal(ctsSource.slice(ctsRes.mutants[0].start, ctsRes.mutants[0].end), '+');
 
+  // .cjs parses in script mode with top-level return allowed
+  const cjsReturn = inspectEditedJs({ path: 'src/early.cjs', source: 'if (globalThis.stop) return 1;\nfunction keep(x) { return x + 1; }\n', hunks: [[1, 2]] });
+  assert.equal(cjsReturn.functions[0].name, 'keep');
+
   // .ts falls back from module to script like .js, while .mts rejects script-only syntax
   const tsFallback = inspectEditedJs({ path: 'src/inc.ts', source: ctsSource, hunks: [[1, 2]] });
   assert.equal(tsFallback.functions[0].name, 'inc');
@@ -585,8 +589,8 @@ test('CRAP/TS: approvedTests and verifyMandatoryProof support .ts/.mts/.cts test
     git,
     {
       suite: 'full',
-      changedPaths: ['scripts/mcp/superbot-tools.ts', 'scripts/mcp/extra.spec.ts'],
-      changedTestPaths: ['scripts/mcp/extra.spec.ts'],
+      changedPaths: ['scripts/mcp/superbot-tools.ts', 'scripts/mcp/extra.spec.ts', '../evil.test.ts', '-flag.test.ts'],
+      changedTestPaths: ['scripts/mcp/extra.spec.ts', '../evil.test.ts', '-flag.test.ts'],
       affectedTests: ['scripts/mcp/superbot-tools.test.ts'],
     },
     null,
@@ -599,7 +603,7 @@ test('CRAP/TS: approvedTests and verifyMandatoryProof support .ts/.mts/.cts test
   ]);
 
   // Invalid globs fail closed with proof_test_glob_invalid
-  for (const badGlob of ['tests/*.test.tsx', 'tests/*.test.py', '*.test.ts', '../*.test.ts', '/*.test.ts', 'a//*.test.ts']) {
+  for (const badGlob of ['tests/*.test.tsx', 'tests/*.test.py', '*.test.ts', '../*.test.ts', './*.test.ts', 'a/./*.test.ts', '/*.test.ts', 'a//*.test.ts', '-dir/*.test.ts']) {
     const badPkg = JSON.stringify({ scripts: { test: `node --test ${badGlob}` } });
     await assert.rejects(
       approvedTests({}, { base_sha: sha }, async (...args) => args[0] === 'show' ? badPkg : tracked, { changedPaths: [], affectedTests: [] }, null),
