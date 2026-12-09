@@ -199,6 +199,8 @@ test('promoteProject validates spec and fails closed before calling any dependen
     { name: 'proj', repoDir: '/repo', pushAllowed: 'true' },
     { name: 'proj', repoDir: '/repo', deployCmd: '   ' },
     { name: 'proj', repoDir: '/repo', smokeCmd: [] },
+    { name: 'proj', repoDir: '/repo', smokeCmd: ['sh', ''] },
+    { name: 'proj', repoDir: '/repo', rollbackCmd: [123] },
   ]) {
     await assert.rejects(() => promoteProject(badSpec, deps), { code: 'invalid_spec' });
   }
@@ -223,18 +225,66 @@ test('promoteProject returns blocked_dirty_worktree with zero mutations when tre
   assert.equal(cmdCalls.length, 0);
 });
 
-test('promoteProject fails closed on busy-check, git status, or git diff errors', async () => {
+test('promoteProject fails closed on busy-check, git status, ref, tool, or git diff errors', async () => {
   const busyErr = createMockEnv({ busyError: new Error('probe down') });
   assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, busyErr.deps)).status, 'error');
   assert.equal(busyErr.gitCalls.length, 0);
 
   const statusErr = createMockEnv({ statusOk: false, statusOut: '' });
-  assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, statusErr.deps)).status, 'error');
+  const statusRes = await promoteProject({ name: 'df', repoDir: '/repo' }, statusErr.deps);
+  assert.equal(statusRes.status, 'error');
+  assert.equal(statusRes.error, 'git_status_failed');
   assert.equal(statusErr.gitCalls.length, 1);
+
+  const badOld = createMockEnv({ oldSha: 'not-a-sha' });
+  assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, badOld.deps)).status, 'error');
+
+  const badNew = createMockEnv({ newSha: 'short' });
+  assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, badNew.deps)).status, 'error');
 
   const diffErr = createMockEnv({ diffOk: false, diffOut: '' });
   assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, diffErr.deps)).status, 'error');
   assert.equal(diffErr.gitCalls.some(c => c.args[0] === 'merge'), false);
+
+  const nullToolRes = await promoteProject({ name: 'df', repoDir: '/repo' }, {
+    now: () => 1700000000000,
+    isBusy: async () => false,
+    execGit: async () => null,
+  });
+  assert.equal(nullToolRes.status, 'error');
+  assert.equal(nullToolRes.error, 'invalid_tool_result');
+  assert.equal(nullToolRes.timestamp, '2023-11-14T22:13:20.000Z');
+
+  const throwToolRes = await promoteProject({ name: 'df', repoDir: '/repo' }, {
+    now: FIXED_NOW,
+    isBusy: async () => false,
+    execGit: async () => { throw new Error('git crashed'); },
+  });
+  assert.equal(throwToolRes.status, 'error');
+  assert.equal(throwToolRes.error, 'git crashed');
+
+  const strToolRes = await promoteProject({ name: 'df', repoDir: '/repo' }, {
+    now: FIXED_NOW,
+    isBusy: async () => false,
+    execGit: async (_dir, args) => (args[0] === 'status' ? '' : `${OLD_SHA}\n`),
+  });
+  assert.equal(strToolRes.status, 'up_to_date');
+});
+
+test('promoteProject dryRun previews cleanly and rejects disallowed remotes with zero mutations', async () => {
+  const cleanEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git' });
+  const preview = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, { ...cleanEnv.deps, dryRun: true });
+  assert.deepEqual(preview, { name: 'df', status: 'dry_run', oldSha: OLD_SHA, newSha: NEW_SHA, wouldPush: true, timestamp: FIXED_NOW() });
+  assert.equal(cleanEnv.gitCalls.some(c => ['checkout', 'merge', 'reset', 'push'].includes(c.args[0])), false);
+
+  const blockedEnv = createMockEnv({ remoteUrl: '' });
+  const blocked = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, { ...blockedEnv.deps, dryRun: true });
+  assert.deepEqual(blocked, { name: 'df', status: 'blocked_remote_not_allowlisted', oldSha: OLD_SHA, newSha: NEW_SHA, timestamp: FIXED_NOW() });
+  assert.equal(blockedEnv.gitCalls.some(c => ['checkout', 'merge', 'reset', 'push'].includes(c.args[0])), false);
+
+  const noPushEnv = createMockEnv({ remoteUrl: 'git@github.com:smixs/iva-agent.git' });
+  const noPush = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: false }, { ...noPushEnv.deps, dryRun: true });
+  assert.deepEqual(noPush, { name: 'df', status: 'dry_run', oldSha: OLD_SHA, newSha: NEW_SHA, wouldPush: false, timestamp: FIXED_NOW() });
 });
 
 test('promoteProject returns up_to_date when targetBranch equals integrationRef', async () => {
