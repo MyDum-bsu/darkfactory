@@ -610,3 +610,208 @@ test('V21-03: --contract-digest accepts 64-hex sha256, omits when unset, and rej
     );
   }
 });
+
+test('V22-02: --audit-spec enforces static spec contract and --spec-audit-verdict enforces PASS receipt before vb', async t => {
+  const dir = await tempdir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const at = file => join(dir, file);
+  await mkdir(at('wt'));
+
+  const validSpec = [
+    '# Sample Spec',
+    '',
+    'Implement deterministic check.',
+    '',
+    '```invariant-spec',
+    JSON.stringify({
+      property: 'All invalid inputs fail closed',
+      domain: 'Strings and JSON receipts',
+      oracle: 'node --test passes',
+      tests: ['board_pipeline/spec-audit.test.mjs'],
+    }, null, 2),
+    '```',
+    '',
+  ].join('\n');
+
+  const missingInvariantSpec = '# Missing Contract\n\nNo invariant block here.\n';
+  const placeholderSpec = validSpec.replace('Implement deterministic check.', 'Implement TBD check.');
+  const todoSpec = validSpec.replace('Implement deterministic check.', 'TODO: fill requirements.');
+  const fixmeSpec = validSpec.replace('Implement deterministic check.', 'FIXME: tighten limits.');
+
+  const validBrief = at('valid-spec.md');
+  const badBrief = at('bad-spec.md');
+  const tbdBrief = at('tbd-spec.md');
+  await writeFile(validBrief, validSpec);
+  await writeFile(badBrief, missingInvariantSpec);
+  await writeFile(tbdBrief, placeholderSpec);
+
+  const passVerdict = at('verdict-pass.json');
+  const passWithNitVerdict = at('verdict-pass-nit.json');
+  const reworkVerdict = at('verdict-rework.json');
+  const forgedPassVerdict = at('verdict-forged.json');
+  const malformedVerdict = at('verdict-malformed.json');
+  const badAxisVerdict = at('verdict-bad-axis.json');
+  const insideWtVerdict = at('wt/verdict.json');
+  const symlinkVerdict = at('verdict-link.json');
+
+  await writeFile(passVerdict, JSON.stringify({ verdict: 'PASS', findings: [] }));
+  await writeFile(passWithNitVerdict, JSON.stringify({
+    verdict: 'PASS',
+    findings: [{
+      axis: 'ambiguity',
+      severity: 'P2',
+      specQuote: 'deterministic check',
+      sourceQuote: 'owner said deterministic',
+      detail: 'Minor phrasing note',
+    }],
+  }));
+  await writeFile(reworkVerdict, JSON.stringify({
+    verdict: 'REWORK_SPEC',
+    findings: [{
+      axis: 'contradiction',
+      severity: 'P1',
+      specQuote: 'forbid caching',
+      sourceQuote: 'owner asked for caching',
+      detail: 'Spec contradicts owner instruction',
+    }],
+  }));
+  await writeFile(forgedPassVerdict, JSON.stringify({
+    verdict: 'PASS',
+    findings: [{
+      axis: 'unilateral_decision',
+      severity: 'P0',
+      specQuote: 'drop legacy flag',
+      sourceQuote: '',
+      detail: 'Unapproved removal',
+    }],
+  }));
+  await writeFile(malformedVerdict, '{not valid json');
+  await writeFile(badAxisVerdict, JSON.stringify({
+    verdict: 'REWORK_SPEC',
+    findings: [{
+      axis: 'style_opinion',
+      severity: 'P1',
+      specQuote: 'a',
+      sourceQuote: 'b',
+      detail: 'Invalid axis',
+    }],
+  }));
+  await writeFile(insideWtVerdict, JSON.stringify({ verdict: 'PASS', findings: [] }));
+  await symlink(passVerdict, symlinkVerdict);
+
+  const baseCli = [
+    '--board-url', 'https://board.example', '--channel', 'ops',
+    '--repo-id', 'darkfactory', '--profile', 'prof', '--finish', 'verified',
+    '--policy-digest', HEX2,
+  ];
+
+  // Programmatic buildEnqueuePlan with --audit-spec rejects specs missing invariant-spec or containing TBD/TODO/FIXME.
+  for (const [specBody, pattern] of [
+    [missingInvariantSpec, /spec_audit_failed:invariant_spec_missing/],
+    [placeholderSpec, /spec_audit_failed:unresolved_placeholder/],
+    [todoSpec, /spec_audit_failed:unresolved_placeholder/],
+    [fixmeSpec, /spec_audit_failed:unresolved_placeholder/],
+  ]) {
+    await assert.rejects(
+      buildEnqueuePlan({ ...baseValues(), title: undefined, text: specBody, 'spec-digest': undefined, 'audit-spec': true }),
+      pattern,
+    );
+  }
+
+  // CLI --audit-spec blocks non-passing brief before calling vb.
+  for (const [briefFile, pattern] of [
+    [badBrief, /spec_audit_failed:invariant_spec_missing/],
+    [tbdBrief, /spec_audit_failed:unresolved_placeholder/],
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      runEnqueue([...baseCli, '--brief', briefFile, '--audit-spec'], {
+        exec: async () => { calls += 1; return '{}'; },
+      }),
+      pattern,
+    );
+    assert.equal(calls, 0);
+  }
+
+  // CLI subprocess exits with code 2 and typed error when --audit-spec fails.
+  await assert.rejects(
+    execFileAsync(process.execPath, [ENQUEUE_CLI, ...baseCli, '--brief', badBrief, '--audit-spec', '--dry-run']),
+    err => err.code === 2 && err.stdout === '' && err.stderr.includes('spec_audit_failed:invariant_spec_missing'),
+  );
+
+  // Valid spec with --audit-spec alone passes static check without stamping spec_audited=true.
+  const staticOnly = await runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--dry-run']);
+  assert.equal(staticOnly.dryRun, true);
+  assert.equal(Object.hasOwn(staticOnly.plan.labels, 'spec_audited'), false);
+  assert.equal(staticOnly.plan.argv.includes('spec_audited=true'), false);
+
+  // Valid spec + PASS verdict receipt (clean or P2-only) stamps spec_audited=true on Board card.
+  for (const verdictFile of [passVerdict, passWithNitVerdict]) {
+    const calls = [];
+    const res = await runEnqueue(
+      [...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', verdictFile],
+      { exec: async (_cmd, argv) => { calls.push(argv); return '{"id":1}'; } },
+    );
+    assert.equal(res.dryRun, false);
+    assert.equal(calls.length, 1);
+    assert.equal(res.plan.labels.spec_audited, 'true');
+    assert.ok(res.plan.argv.includes('spec_audited=true'));
+  }
+
+  // Subprocess dry-run with valid PASS receipt prints spec_audited=true in plan JSON.
+  const { stdout } = await execFileAsync(process.execPath, [
+    ENQUEUE_CLI, ...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', passVerdict, '--dry-run',
+  ], { encoding: 'utf8' });
+  const parsedDry = JSON.parse(stdout);
+  assert.equal(parsedDry.labels.spec_audited, 'true');
+  assert.ok(parsedDry.argv.includes('spec_audited=true'));
+
+  // Non-PASS, forged, malformed, or bad-axis verdicts fail closed before calling vb.
+  for (const [verdictFile, pattern] of [
+    [reworkVerdict, /spec_audit_failed:verdict_rework_spec/],
+    [forgedPassVerdict, /spec_audit_failed:pass_with_blocking_findings/],
+    [malformedVerdict, /spec_audit_failed:verdict_malformed_json/],
+    [badAxisVerdict, /spec_audit_failed:finding_axis_invalid/],
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', verdictFile], {
+        exec: async () => { calls += 1; return '{}'; },
+      }),
+      pattern,
+    );
+    assert.equal(calls, 0);
+  }
+
+  // --spec-audit-verdict without --audit-spec still enforces static spec contract (no bypass).
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', badBrief, '--spec-audit-verdict', passVerdict, '--dry-run']),
+    /spec_audit_failed:invariant_spec_missing/,
+  );
+
+  // Operator boundary: verdict file inside worktree or via symlink is rejected fail-closed.
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', validBrief, '--worktree', at('wt'), '--audit-spec', '--spec-audit-verdict', insideWtVerdict, '--dry-run']),
+    /path_inside_worktree/,
+  );
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', symlinkVerdict, '--dry-run']),
+    /non_canonical_or_symlink_path/,
+  );
+
+  // Spoofed --label spec_audited=true is rejected fail-closed with label_invalid.
+  let spoofCalls = 0;
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', validBrief, '--label', 'spec_audited=true'], {
+      exec: async () => { spoofCalls += 1; return '{}'; },
+    }),
+    /label_invalid/,
+  );
+  assert.equal(spoofCalls, 0);
+
+  // Duplicate --spec-audit-verdict flags fail closed.
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', passVerdict, '--spec-audit-verdict', passVerdict, '--dry-run']),
+    /spec_audit_failed:verdict_duplicate/,
+  );
+});
