@@ -1,0 +1,434 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { isAllowlistedPushRemote, promoteProject, scanDiffForSecrets } from './df-auto-promote.mjs';
+
+const CLI = fileURLToPath(new URL('./df-auto-promote.mjs', import.meta.url));
+const OLD_SHA = '1'.repeat(40);
+const NEW_SHA = '2'.repeat(40);
+const FIXED_NOW = () => '2026-12-09T07:00:00.000Z';
+
+function createMockEnv(overrides = {}) {
+  const gitCalls = [];
+  const cmdCalls = [];
+  const state = {
+    busy: false,
+    statusOut: '',
+    oldSha: OLD_SHA,
+    newSha: NEW_SHA,
+    isAncestor: true,
+    diffOut: 'diff --git a/a.js b/a.js\n+export const ok = true;\n',
+    headBranch: 'main',
+    remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git',
+    remoteOk: true,
+    checkoutOk: true,
+    ffOk: true,
+    resetOk: true,
+    pushOk: true,
+    deployOk: true,
+    smokeOk: true,
+    rollbackOk: true,
+    ...overrides,
+  };
+
+  const deps = {
+    now: FIXED_NOW,
+    isBusy: async () => {
+      if (state.busyError) throw state.busyError;
+      return state.busy;
+    },
+    execGit: async (repoDir, args) => {
+      gitCalls.push({ repoDir, args });
+      const [cmd] = args;
+      if (cmd === 'status') return { ok: state.statusOk ?? true, code: 0, stdout: state.statusOut, stderr: '' };
+      if (cmd === 'rev-parse' && args[1] === '--verify') {
+        const ref = args[2];
+        if (ref === (state.targetBranch ?? 'main')) return { ok: Boolean(state.oldSha), code: state.oldSha ? 0 : 128, stdout: state.oldSha ? `${state.oldSha}\n` : '', stderr: state.oldSha ? '' : 'bad target' };
+        if (ref === (state.integrationRef ?? 'darkfactory/integration')) return { ok: Boolean(state.newSha), code: state.newSha ? 0 : 128, stdout: state.newSha ? `${state.newSha}\n` : '', stderr: state.newSha ? '' : 'bad integration' };
+      }
+      if (cmd === 'rev-parse' && args[1] === '--abbrev-ref') return { ok: true, code: 0, stdout: `${state.headBranch}\n`, stderr: '' };
+      if (cmd === 'merge-base') return { ok: state.isAncestor, code: state.isAncestor ? 0 : 1, stdout: '', stderr: '' };
+      if (cmd === 'diff') return { ok: state.diffOk ?? true, code: 0, stdout: state.diffOut, stderr: '' };
+      if (cmd === 'checkout') {
+        if (!state.checkoutOk) return { ok: false, code: 1, stdout: '', stderr: 'checkout failed' };
+        state.headBranch = args[1];
+        return { ok: true, code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'merge') {
+        if (!state.ffOk) return { ok: false, code: 1, stdout: '', stderr: 'ff failed' };
+        state.oldSha = args[2];
+        return { ok: true, code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'reset') {
+        if (!state.resetOk) return { ok: false, code: 1, stdout: '', stderr: 'reset failed' };
+        state.oldSha = args[2];
+        return { ok: true, code: 0, stdout: '', stderr: '' };
+      }
+      if (cmd === 'remote') {
+        return { ok: state.remoteOk, code: state.remoteOk ? 0 : 2, stdout: state.remoteOk ? `${state.remoteUrl}\n` : '', stderr: state.remoteOk ? '' : 'no remote' };
+      }
+      if (cmd === 'push') return { ok: state.pushOk, code: state.pushOk ? 0 : 1, stdout: '', stderr: state.pushOk ? '' : 'push rejected' };
+      throw new Error(`unexpected git args: ${args.join(' ')}`);
+    },
+    runCmd: async (repoDir, cmd) => {
+      cmdCalls.push({ repoDir, cmd });
+      if (cmd === 'deploy-app') return { ok: state.deployOk, code: state.deployOk ? 0 : 1, stdout: '', stderr: state.deployOk ? '' : 'deploy boom' };
+      if (cmd === 'smoke-app') return { ok: state.smokeOk, code: state.smokeOk ? 0 : 1, stdout: '', stderr: state.smokeOk ? '' : 'smoke red' };
+      if (cmd === 'rollback-app') return { ok: state.rollbackOk, code: state.rollbackOk ? 0 : 1, stdout: '', stderr: state.rollbackOk ? '' : 'rollback failed' };
+      return { ok: true, code: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  return { state, deps, gitCalls, cmdCalls };
+}
+
+test('isAllowlistedPushRemote enforces strict MyDum-bsu SSH allowlist and denylist', () => {
+  for (const okUrl of [
+    'git@github.com:MyDum-bsu/darkfactory.git',
+    'git@github.com:MyDum-bsu/darkfactory',
+    'git@github.com:MyDum-bsu/my_app-2.0.git',
+    'git@github.com:MyDum-bsu/service.v1',
+  ]) {
+    assert.equal(isAllowlistedPushRemote(okUrl), true, `expected allowlisted: ${okUrl}`);
+  }
+
+  for (const badUrl of [
+    'git@github.com:MyDum-bsu/moml-course.git',
+    'git@github.com:MyDum-bsu/moml-course',
+    'git@github.com:MyDum-bsu/MOML-COURSE.git',
+    'git@github.com:MyDum-bsu/moml-course.git.git',
+    'git@github.com:MyDum-bsu/optimization.git',
+    'git@github.com:MyDum-bsu/optimization',
+    'git@github.com:MyDum-bsu/Optimization.git',
+    'git@github.com:smixs/iva-agent.git',
+    'git@github.com:mydum-bsu/darkfactory.git',
+    'https://github.com/MyDum-bsu/darkfactory.git',
+    'ssh://git@github.com/MyDum-bsu/darkfactory.git',
+    'git@github.com:MyDum-bsu/darkfactory/sub.git',
+    'git@github.com:MyDum-bsu/.git',
+    'git@github.com:MyDum-bsu/..',
+    'git@github.com:MyDum-bsu/darkfactory.git\n',
+    ' git@github.com:MyDum-bsu/darkfactory.git',
+    '',
+    null,
+    undefined,
+    123,
+    {},
+  ]) {
+    assert.equal(isAllowlistedPushRemote(badUrl), false, `expected rejected: ${String(badUrl)}`);
+  }
+});
+
+test('scanDiffForSecrets passes clean diffs, ignores removed lines and +++ headers, and never echoes secret values', () => {
+  const google = `AIza${'A1b2C3d4E5f6G7h8I9j0'}`;
+  const skKey = `sk-${'abcdef0123456789'}`;
+  const ghp = `ghp_${'0123456789abcdefghij'}`;
+  const pem = '-----BEGIN RSA PRIVATE KEY-----';
+  const slack = 'xoxb-1234567890-abcdef';
+
+  assert.deepEqual(scanDiffForSecrets(''), { ok: true, matches: [] });
+  assert.deepEqual(scanDiffForSecrets(null), { ok: false, matches: ['invalid_diff_input'] });
+  assert.deepEqual(scanDiffForSecrets(undefined), { ok: false, matches: ['invalid_diff_input'] });
+
+  const cleanAndRemoved = [
+    'diff --git a/app.mjs b/app.mjs',
+    '--- a/app.mjs',
+    `+++ b/${google}.mjs`,
+    '@@ -1,4 +1,4 @@',
+    `-${google}`,
+    `-${skKey}`,
+    `-${ghp}`,
+    `-${pem}`,
+    `-${slack}`,
+    ` const unchanged = "${google}";`,
+    '+const shortAiza = "AIza1234567890123456789";',
+    '+const shortSk = "sk-123456789012345";',
+    '+const shortGhp = "ghp_1234567890123456789";',
+    '+const safe = "hello world";',
+  ].join('\n');
+  assert.deepEqual(scanDiffForSecrets(cleanAndRemoved), { ok: true, matches: [] });
+
+  const leaky = [
+    'diff --git a/secrets.txt b/secrets.txt',
+    `+++ b/${google}`,
+    `+g=${google}`,
+    `+s=${skKey}`,
+    `+p=${ghp}`,
+    `+${pem}`,
+    `+x=${slack}`,
+    `+++${skKey}`,
+  ].join('\r\n');
+
+  const first = scanDiffForSecrets(leaky);
+  const second = scanDiffForSecrets(leaky);
+  assert.deepEqual(first, second);
+  assert.equal(first.ok, false);
+  assert.deepEqual(first.matches, [
+    'google_api_key:line_3',
+    'sk_secret_key:line_4',
+    'github_pat:line_5',
+    'private_key:line_6',
+    'slack_token:line_7',
+    'sk_secret_key:line_8',
+  ]);
+  const serialized = JSON.stringify(first);
+  for (const rawSecret of [google, skKey, ghp, pem, slack]) {
+    assert.equal(serialized.includes(rawSecret), false, 'raw secret value must never be echoed');
+  }
+});
+
+test('promoteProject validates spec and fails closed before calling any dependencies', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv();
+  let busyCalled = false;
+  deps.isBusy = async () => { busyCalled = true; return false; };
+
+  for (const badSpec of [
+    null,
+    undefined,
+    [],
+    {},
+    { name: '', repoDir: '/repo' },
+    { name: 'proj', repoDir: '   ' },
+    { name: 'proj', repoDir: '/repo', targetBranch: '--force' },
+    { name: 'proj', repoDir: '/repo', integrationRef: 'main..other' },
+    { name: 'proj', repoDir: '/repo', pushRemote: '-origin' },
+    { name: 'proj', repoDir: '/repo', pushAllowed: 'true' },
+    { name: 'proj', repoDir: '/repo', deployCmd: '   ' },
+    { name: 'proj', repoDir: '/repo', smokeCmd: [] },
+  ]) {
+    await assert.rejects(() => promoteProject(badSpec, deps), { code: 'invalid_spec' });
+  }
+  assert.equal(busyCalled, false);
+  assert.equal(gitCalls.length, 0);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject returns deferred_busy with zero mutations when busy', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({ busy: true });
+  const res = await promoteProject({ name: 'df', repoDir: '/repo', deployCmd: 'deploy-app', pushAllowed: true }, deps);
+  assert.deepEqual(res, { name: 'df', status: 'deferred_busy', timestamp: FIXED_NOW() });
+  assert.equal(gitCalls.length, 0);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject returns blocked_dirty_worktree with zero mutations when tree is dirty', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({ statusOut: ' M ops/file.mjs\n' });
+  const res = await promoteProject({ name: 'df', repoDir: '/repo', deployCmd: 'deploy-app' }, deps);
+  assert.deepEqual(res, { name: 'df', status: 'blocked_dirty_worktree', timestamp: FIXED_NOW() });
+  assert.deepEqual(gitCalls.map(c => c.args), [['status', '--porcelain']]);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject fails closed on busy-check, git status, or git diff errors', async () => {
+  const busyErr = createMockEnv({ busyError: new Error('probe down') });
+  assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, busyErr.deps)).status, 'error');
+  assert.equal(busyErr.gitCalls.length, 0);
+
+  const statusErr = createMockEnv({ statusOk: false, statusOut: '' });
+  assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, statusErr.deps)).status, 'error');
+  assert.equal(statusErr.gitCalls.length, 1);
+
+  const diffErr = createMockEnv({ diffOk: false, diffOut: '' });
+  assert.equal((await promoteProject({ name: 'df', repoDir: '/repo' }, diffErr.deps)).status, 'error');
+  assert.equal(diffErr.gitCalls.some(c => c.args[0] === 'merge'), false);
+});
+
+test('promoteProject returns up_to_date when targetBranch equals integrationRef', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({ oldSha: OLD_SHA, newSha: OLD_SHA });
+  const res = await promoteProject({ name: 'df', repoDir: '/repo' }, deps);
+  assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: OLD_SHA, timestamp: FIXED_NOW() });
+  assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject returns blocked_non_ff when branches have diverged', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({ isAncestor: false });
+  const res = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, deps);
+  assert.deepEqual(res, { name: 'df', status: 'blocked_non_ff', oldSha: OLD_SHA, newSha: NEW_SHA, timestamp: FIXED_NOW() });
+  assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject returns blocked_secret_scan before any branch update or push', async () => {
+  const secret = `ghp_${'AbCdEfGhIj0123456789'}`;
+  const { deps, gitCalls, cmdCalls } = createMockEnv({ diffOut: `diff --git a/x b/x\n+const token = "${secret}";\n` });
+  const res = await promoteProject({ name: 'df', repoDir: '/repo', deployCmd: 'deploy-app', pushAllowed: true }, deps);
+  assert.deepEqual(res, {
+    name: 'df',
+    status: 'blocked_secret_scan',
+    oldSha: OLD_SHA,
+    newSha: NEW_SHA,
+    matches: ['github_pat:line_2'],
+    timestamp: FIXED_NOW(),
+  });
+  assert.equal(JSON.stringify(res).includes(secret), false);
+  assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject promotes cleanly and is idempotent on repeated invocation', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({ headBranch: 'darkfactory/integration' });
+  const spec = { name: 'df', repoDir: '/repo', deployCmd: 'deploy-app', smokeCmd: 'smoke-app' };
+
+  const first = await promoteProject(spec, deps);
+  assert.deepEqual(first, { name: 'df', status: 'promoted', oldSha: OLD_SHA, newSha: NEW_SHA, timestamp: FIXED_NOW() });
+  assert.deepEqual(cmdCalls.map(c => c.cmd), ['deploy-app', 'smoke-app']);
+  assert.equal(gitCalls.some(c => c.args[0] === 'checkout' && c.args[1] === 'main'), true);
+  assert.equal(gitCalls.some(c => c.args[0] === 'merge' && c.args[1] === '--ff-only' && c.args[2] === NEW_SHA), true);
+  assert.equal(gitCalls.some(c => c.args[0] === 'push'), false);
+
+  const second = await promoteProject(spec, deps);
+  assert.deepEqual(second, { name: 'df', status: 'up_to_date', sha: NEW_SHA, timestamp: FIXED_NOW() });
+  assert.equal(cmdCalls.length, 2);
+});
+
+test('promoteProject rolls back exact oldSha and invokes rollbackCmd on smoke or deploy failure without pushing', async () => {
+  const smokeEnv = createMockEnv({ smokeOk: false });
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    deployCmd: 'deploy-app',
+    smokeCmd: 'smoke-app',
+    rollbackCmd: 'rollback-app',
+    pushAllowed: true,
+  }, smokeEnv.deps);
+  assert.equal(res.status, 'rolled_back');
+  assert.equal(res.oldSha, OLD_SHA);
+  assert.equal(res.newSha, NEW_SHA);
+  assert.match(res.error, /smoke red/);
+  assert.equal(smokeEnv.state.oldSha, OLD_SHA);
+  assert.equal(smokeEnv.gitCalls.some(c => c.args[0] === 'reset' && c.args[1] === '--hard' && c.args[2] === OLD_SHA), true);
+  assert.deepEqual(smokeEnv.cmdCalls.map(c => c.cmd), ['deploy-app', 'smoke-app', 'rollback-app']);
+  assert.equal(smokeEnv.gitCalls.some(c => c.args[0] === 'push'), false);
+
+  const depEnv = createMockEnv({ deployOk: false });
+  const depRes = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    deployCmd: 'deploy-app',
+    smokeCmd: 'smoke-app',
+    rollbackCmd: 'rollback-app',
+  }, depEnv.deps);
+  assert.equal(depRes.status, 'rolled_back');
+  assert.match(depRes.error, /deploy boom/);
+  assert.equal(depEnv.state.oldSha, OLD_SHA);
+  assert.deepEqual(depEnv.cmdCalls.map(c => c.cmd), ['deploy-app', 'rollback-app']);
+
+  const rbFailEnv = createMockEnv({ smokeOk: false, resetOk: false });
+  const rbFailRes = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    smokeCmd: 'smoke-app',
+    rollbackCmd: 'rollback-app',
+  }, rbFailEnv.deps);
+  assert.equal(rbFailRes.status, 'rollback_failed');
+  assert.deepEqual(rbFailEnv.cmdCalls.map(c => c.cmd), ['smoke-app']);
+});
+
+test('promoteProject blocks push on non-allowlisted remote and multi-pushurl bypass', async () => {
+  for (const remoteUrl of [
+    'git@github.com:MyDum-bsu/moml-course.git',
+    'git@github.com:MyDum-bsu/optimization.git',
+    'git@github.com:smixs/iva-agent.git',
+    'git@github.com:MyDum-bsu/darkfactory.git\ngit@github.com:smixs/iva-agent.git',
+  ]) {
+    const { deps, gitCalls } = createMockEnv({ remoteUrl });
+    const res = await promoteProject({ name: 'df', repoDir: '/repo', pushRemote: 'origin', pushAllowed: true }, deps);
+    assert.deepEqual(res, {
+      name: 'df',
+      status: 'blocked_remote_not_allowlisted',
+      oldSha: OLD_SHA,
+      newSha: NEW_SHA,
+      timestamp: FIXED_NOW(),
+    });
+    assert.equal(gitCalls.some(c => c.args[0] === 'push'), false);
+  }
+});
+
+test('promoteProject pushes to allowlisted MyDum-bsu remote and reports push_failed on push error', async () => {
+  const okEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git' });
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    pushRemote: 'origin',
+    pushAllowed: true,
+    deployCmd: 'deploy-app',
+    smokeCmd: 'smoke-app',
+  }, okEnv.deps);
+  assert.deepEqual(res, {
+    name: 'df',
+    status: 'promoted_and_pushed',
+    oldSha: OLD_SHA,
+    newSha: NEW_SHA,
+    timestamp: FIXED_NOW(),
+  });
+  assert.equal(okEnv.gitCalls.some(c => c.args[0] === 'push' && c.args[1] === 'origin' && c.args[2] === 'main'), true);
+
+  const failEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git', pushOk: false });
+  const failRes = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, failEnv.deps);
+  assert.equal(failRes.status, 'push_failed');
+});
+
+test('CLI dry-run and offline real local git promote + smoke-failure rollback work end-to-end', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'df-auto-promote-e2e-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const marker = join(root, 'rollback-marker.txt');
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  spawnSync('git', ['init', '-b', 'main', repo], { encoding: 'utf8' });
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'app.txt'), 'v1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v1');
+  const sha1 = git('rev-parse', 'HEAD');
+
+  git('checkout', '-b', 'darkfactory/integration');
+  writeFileSync(join(repo, 'app.txt'), 'v2\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v2');
+  const sha2 = git('rev-parse', 'HEAD');
+  git('checkout', 'main');
+
+  const cfgPath = join(root, 'config.json');
+  writeFileSync(cfgPath, JSON.stringify({ projects: [{ name: 'local-app', repoDir: repo }] }));
+
+  const dry = spawnSync(process.execPath, [CLI, '--config', cfgPath, '--dry-run'], { encoding: 'utf8' });
+  assert.equal(dry.status, 0, dry.stderr);
+  const dryOut = JSON.parse(dry.stdout);
+  assert.equal(dryOut[0].status, 'dry_run');
+  assert.equal(dryOut[0].oldSha, sha1);
+  assert.equal(dryOut[0].newSha, sha2);
+  assert.equal(git('rev-parse', 'main'), sha1);
+
+  const promoted = await promoteProject({ name: 'local-app', repoDir: repo });
+  assert.equal(promoted.status, 'promoted');
+  assert.equal(git('rev-parse', 'main'), sha2);
+
+  // Add v3 on integration and force smoke failure to verify real git reset + rollbackCmd.
+  git('checkout', 'darkfactory/integration');
+  writeFileSync(join(repo, 'app.txt'), 'v3-bad\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v3');
+  git('checkout', 'main');
+
+  const rolledBack = await promoteProject({
+    name: 'local-app',
+    repoDir: repo,
+    smokeCmd: ['sh', '-c', 'exit 1'],
+    rollbackCmd: ['touch', marker],
+  });
+  assert.equal(rolledBack.status, 'rolled_back');
+  assert.equal(git('rev-parse', 'main'), sha2);
+  assert.equal(readFileSync(join(repo, 'app.txt'), 'utf8'), 'v2\n');
+  assert.equal(existsSync(marker), true);
+});
