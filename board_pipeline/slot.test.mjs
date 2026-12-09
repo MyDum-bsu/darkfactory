@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import * as slotModule from './slot.mjs';
 import { reserveWorktree } from './slot.mjs';
 
 async function paths(t) {
@@ -139,4 +140,65 @@ test('stateDir option: same tree and same state dir twice concurrently is reject
   await assert.rejects(reserveWorktree(x.registry, x.tree, x.first, { stateDir: x.first }),
     /already running|already locked/);
   await first();
+});
+
+test('resolveTaskWorktreePath formats concurrent ephemeral paths and preserves base when non-concurrent', () => {
+  assert.equal(typeof slotModule.resolveTaskWorktreePath, 'function');
+  const { resolveTaskWorktreePath } = slotModule;
+  assert.equal(resolveTaskWorktreePath('/wt/repo', '42'), '/wt/repo');
+  assert.equal(resolveTaskWorktreePath('/wt/repo', '42', { concurrent: false }), '/wt/repo');
+  assert.equal(resolveTaskWorktreePath('/wt/repo/', 42, { concurrent: false }), '/wt/repo');
+  assert.equal(resolveTaskWorktreePath('/wt/repo', '42', { concurrent: true }), '/wt/repo-t42');
+  assert.equal(resolveTaskWorktreePath('/wt/repo///', 7, { concurrent: true }), '/wt/repo-t7');
+  assert.equal(resolveTaskWorktreePath('slot-a', '217686', { concurrent: true }), 'slot-a-t217686');
+
+  // Distinct numeric task IDs always map to distinct ephemeral worktree paths.
+  const seen = new Set();
+  for (let id = 1; id <= 50; id++) {
+    const resolved = resolveTaskWorktreePath('/wt/repo', String(id), { concurrent: true });
+    assert.equal(resolved, `/wt/repo-t${id}`);
+    assert.equal(seen.has(resolved), false);
+    seen.add(resolved);
+  }
+});
+
+test('resolveTaskWorktreePath rejects invalid taskId, baseWorktree, and options fail-closed', () => {
+  assert.equal(typeof slotModule.resolveTaskWorktreePath, 'function');
+  const { resolveTaskWorktreePath } = slotModule;
+
+  for (const badId of [
+    '', '0', 0, '01', '007', '-1', -1, '1.5', 1.5, NaN, Infinity, -Infinity,
+    ' 42', '42 ', '42\n', 'T-1', '1/2', '../1', null, undefined, {}, [], true,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    assert.throws(
+      () => resolveTaskWorktreePath('/wt/repo', badId, { concurrent: false }),
+      /task_id_invalid/,
+      `non-concurrent badId=${String(badId)}`,
+    );
+    assert.throws(
+      () => resolveTaskWorktreePath('/wt/repo', badId, { concurrent: true }),
+      /task_id_invalid/,
+      `concurrent badId=${String(badId)}`,
+    );
+  }
+
+  for (const badBase of [
+    '', '   ', '/', '///', ' /wt/repo', '/wt/repo ', '/wt/\0repo', '/wt/repo\n',
+    '/wt/repo\u2028', '/wt/../etc', '..', '../repo', null, undefined, 42, {}, [],
+  ]) {
+    assert.throws(
+      () => resolveTaskWorktreePath(badBase, '1', { concurrent: true }),
+      /worktree_base_invalid/,
+      `badBase=${String(badBase)}`,
+    );
+  }
+
+  for (const badOpts of [null, [], 'true', 123, { concurrent: 'true' }, { concurrent: 1 }, { concurrent: null }]) {
+    assert.throws(
+      () => resolveTaskWorktreePath('/wt/repo', '1', badOpts),
+      /worktree_options_invalid/,
+      `badOpts=${String(badOpts)}`,
+    );
+  }
 });

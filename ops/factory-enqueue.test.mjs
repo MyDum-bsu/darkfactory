@@ -524,3 +524,89 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
   });
   assert.equal(pyPlan.meta.l1Profile, 'python-node');
 });
+
+test('V21-03: --contract-digest accepts 64-hex sha256, omits when unset, and rejects invalid or spoofed labels fail-closed', async () => {
+  const validDigest = '0123456789abcdef'.repeat(4);
+
+  // Omitting --contract-digest does not emit a contract_digest label.
+  const omitted = await runEnqueue(fieldArgs);
+  assert.equal(Object.hasOwn(omitted.plan.labels, 'contract_digest'), false);
+  assert.equal(omitted.plan.argv.some(arg => arg.startsWith('contract_digest=')), false);
+
+  // Valid 64-hex lowercase digest emits contract_digest=<sha> via programmatic API and CLI.
+  const plan = await buildEnqueuePlan({ ...baseValues(), 'contract-digest': validDigest });
+  assert.equal(plan.labels.contract_digest, validDigest);
+  assert.ok(plan.argv.includes(`contract_digest=${validDigest}`));
+
+  const dryRun = await runEnqueue([...fieldArgs, '--contract-digest', validDigest]);
+  assert.equal(dryRun.plan.labels.contract_digest, validDigest);
+  assert.ok(dryRun.plan.argv.includes(`contract_digest=${validDigest}`));
+
+  const { stdout } = await execFileAsync(process.execPath, [
+    ENQUEUE_CLI, ...fieldArgs, '--contract-digest', validDigest,
+  ], { encoding: 'utf8' });
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.labels.contract_digest, validDigest);
+  assert.ok(parsed.argv.includes(`contract_digest=${validDigest}`));
+
+  // Invalid --contract-digest values reject with contract_digest_invalid before calling vb.
+  const invalidDigests = [
+    '',
+    ' ',
+    'a'.repeat(63),
+    'a'.repeat(65),
+    'A'.repeat(64),
+    'g'.repeat(64),
+    ` ${validDigest}`,
+    `${validDigest}\n`,
+  ];
+  for (const bad of invalidDigests) {
+    let calls = 0;
+    await assert.rejects(
+      runEnqueue([...fieldArgs.slice(0, -1), '--contract-digest', bad], {
+        exec: async () => { calls += 1; return '{}'; },
+      }),
+      /contract_digest_invalid/,
+    );
+    assert.equal(calls, 0);
+  }
+  for (const nonString of [null, 123, {}]) {
+    await assert.rejects(
+      buildEnqueuePlan({ ...baseValues(), 'contract-digest': nonString }),
+      /contract_digest_invalid/,
+    );
+  }
+
+  // Duplicate --contract-digest CLI flags reject fail-closed.
+  await assert.rejects(
+    runEnqueue([...fieldArgs, '--contract-digest', validDigest, '--contract-digest', HEX]),
+    /contract_digest_invalid/,
+  );
+
+  // CLI subprocess exits with code 2 and typed error on invalid --contract-digest.
+  await assert.rejects(
+    execFileAsync(process.execPath, [ENQUEUE_CLI, ...fieldArgs, '--contract-digest', 'not-a-digest']),
+    err => err.code === 2 && err.stdout === '' && err.stderr.includes('contract_digest_invalid'),
+  );
+
+  // Spoofed --label contract_digest=... is rejected fail-closed with label_invalid even with valid 64-hex.
+  for (const spoofArgs of [
+    ['--label', `contract_digest=${validDigest}`],
+    ['--label', 'contract_digest=spoofed'],
+    ['--label', 'contract_digest='],
+    ['--contract-digest', validDigest, '--label', `contract_digest=${HEX}`],
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      runEnqueue([...fieldArgs.slice(0, -1), ...spoofArgs], {
+        exec: async () => { calls += 1; return '{}'; },
+      }),
+      /label_invalid/,
+    );
+    assert.equal(calls, 0);
+    await assert.rejects(
+      execFileAsync(process.execPath, [ENQUEUE_CLI, ...fieldArgs, ...spoofArgs]),
+      err => err.code === 2 && err.stdout === '' && err.stderr.includes('label_invalid'),
+    );
+  }
+});

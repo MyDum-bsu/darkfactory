@@ -3828,3 +3828,815 @@ test('readSkillCatalogStatus parses healthy and degraded agent-catalog status JS
     await rm(dir, { recursive: true, force: true });
   }
 });
+// --- V21-03: Disjoint-aware multi-writer repo slot visibility ----------------
+
+test('V21-03: classifyRepoSlots handles empty, single-writer, and terminal trees cleanly', () => {
+  assert.equal(typeof aggregator.classifyRepoSlots, 'function');
+  const empty = aggregator.classifyRepoSlots([]);
+  assert.deepEqual(empty, {
+    defaultMaxPerRepo: 1,
+    activeByRepo: {},
+    disjointParallelSlots: [],
+    multiWriterWarnings: [],
+  });
+  assert.deepEqual(aggregator.classifyRepoSlots(null), empty);
+
+  const singleAndTerminal = aggregator.classifyRepoSlots([
+    { taskId: '10', repoId: 'repo-alpha', status: 'running' },
+    { taskId: '11', repoId: 'repo-alpha', status: 'done' },
+    { taskId: '12', repoId: 'repo-alpha', status: 'hold' },
+  ]);
+  assert.deepEqual(singleAndTerminal.activeByRepo, { 'repo-alpha': 1 });
+  assert.deepEqual(singleAndTerminal.disjointParallelSlots, []);
+  assert.deepEqual(singleAndTerminal.multiWriterWarnings, []);
+});
+
+test('V21-03: snapshot classifies proven pairwise-disjoint distinct-worktree writers into disjointParallelSlots with zero false warnings', async () => {
+  const tasks = [
+    {
+      task_id: '101',
+      state: 'claimed',
+      title: 'Worker A',
+      labels: { repo_id: 'repo-alpha', allowed_paths: 'src/a.mjs,docs/a.md', worktree: '/srv/repo-alpha-t101' },
+    },
+    {
+      task_id: '102',
+      state: 'claimed',
+      title: 'Worker B',
+      labels: { repo_id: 'repo-alpha', allowed_paths: 'src/b/', worktree: '/srv/repo-alpha-t102' },
+    },
+    {
+      task_id: '103',
+      state: 'claimed',
+      title: 'Worker C',
+      labels: { repo_id: 'repo-alpha', allowed_paths: 'tests/c.test.mjs', worktree: '/srv/repo-alpha-t103' },
+    },
+    {
+      task_id: '201',
+      state: 'claimed',
+      title: 'Single Writer Beta',
+      labels: { repo_id: 'repo-beta' },
+    },
+  ];
+  await withServer({
+    boardTasksProvider: async () => tasks,
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  }, async (_server, base) => {
+    const snap = JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
+    assert.equal(snap.repoSlots.defaultMaxPerRepo, 1);
+    assert.deepEqual(snap.repoSlots.activeByRepo, { 'repo-alpha': 3, 'repo-beta': 1 });
+    assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+    assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+    const entry = snap.repoSlots.disjointParallelSlots[0];
+    assert.equal(entry.repoId, 'repo-alpha');
+    assert.equal(entry.count, 3);
+    assert.deepEqual(entry.taskIds, ['101', '102', '103']);
+    assert.deepEqual(entry.slots, [
+      { taskId: '101', worktree: '/srv/repo-alpha-t101', allowedPaths: ['src/a.mjs', 'docs/a.md'] },
+      { taskId: '102', worktree: '/srv/repo-alpha-t102', allowedPaths: ['src/b/'] },
+      { taskId: '103', worktree: '/srv/repo-alpha-t103', allowedPaths: ['tests/c.test.mjs'] },
+    ]);
+  });
+});
+
+test('V21-03: snapshot reads ephemeral worktrees from live events when Board task has allowed_paths', async () => {
+  const tasks = [
+    { task_id: '301', state: 'claimed', title: 'Disjoint 1', labels: { repo_id: 'repo-ev', allowed_paths: 'ops/a.mjs' } },
+    { task_id: '302', state: 'claimed', title: 'Disjoint 2', labels: { repo_id: 'repo-ev', allowed_paths: 'ops/b.mjs' } },
+  ];
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => tasks,
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '301',
+    attempt_id: 'att-301',
+    epoch: 1,
+    ts: '2026-01-01T00:00:00.000Z',
+    detail: { repo_id: 'repo-ev', worktree: '/srv/wt-t301' },
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '302',
+    attempt_id: 'att-302',
+    epoch: 1,
+    ts: '2026-01-01T00:00:01.000Z',
+    detail: { repo_id: 'repo-ev', worktree: '/srv/wt-t302' },
+  });
+  const snap = await server.snapshot();
+  assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.equal(snap.repoSlots.disjointParallelSlots[0].repoId, 'repo-ev');
+  assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].taskIds, ['301', '302']);
+});
+
+test('V21-03: multiWriterWarnings fails closed on overlap, hot-core touch, invalid/missing scope, or shared/missing worktree', async () => {
+  const failCases = [
+    {
+      name: 'exact scope overlap',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'prefix directory overlap',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/sub/file.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'partial overlap in 3-way batch',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b/', worktree: '/srv/wt-2' } },
+        { task_id: '3', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b/nested.mjs', worktree: '/srv/wt-3' } },
+      ],
+    },
+    {
+      name: 'hot-core file touch (package.json)',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'package.json', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/other.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'hot-core parent directory touch (board_pipeline/)',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'board_pipeline/', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'docs/ARCHITECTURE.md', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'missing allowed_paths on one task',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'invalid allowed_paths (traversal / glob / empty)',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: '../escape.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'glob wildcard in allowed_paths',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/*.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'docs/a.md', worktree: '/srv/wt-2' } },
+      ],
+    },
+    {
+      name: 'shared worktree exact match',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-shared' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-shared' } },
+      ],
+    },
+    {
+      name: 'shared worktree via trailing slash and dot segment',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-shared/' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/./wt-shared' } },
+      ],
+    },
+    {
+      name: 'nested worktree paths',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt/sub' } },
+      ],
+    },
+    {
+      name: 'mixed absolute and relative worktree paths',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: 'wt-2' } },
+      ],
+    },
+    {
+      name: 'missing worktree on one task',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs' } },
+      ],
+    },
+    {
+      name: 'invalid worktree with parent traversal',
+      tasks: [
+        { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/../wt-1' } },
+        { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' } },
+      ],
+    },
+  ];
+
+  for (const tc of failCases) {
+    const server = createControlRoomAggregator({
+      port: 0,
+      boardTasksProvider: async () => tc.tasks,
+      telemetryProvider: async () => null,
+      modelsProvider: null,
+      finopsProvider: null,
+    });
+    const snap = await server.snapshot();
+    assert.deepEqual(snap.repoSlots.disjointParallelSlots, [], `disjointParallelSlots must be empty for ${tc.name}`);
+    assert.equal(snap.repoSlots.multiWriterWarnings.length, 1, `expected hard warning for ${tc.name}`);
+    assert.ok(snap.repoSlots.multiWriterWarnings[0].includes('r'), `warning must name repo for ${tc.name}`);
+  }
+});
+
+test('V21-03: mixed multi-repo snapshot separates safe disjoint repos from failing repos and catches case-variant repo aliases', async () => {
+  const tasks = [
+    { task_id: '1', state: 'claimed', labels: { repo_id: 'repo-safe', allowed_paths: 'src/a.mjs', worktree: '/srv/safe-t1' } },
+    { task_id: '2', state: 'claimed', labels: { repo_id: 'repo-safe', allowed_paths: 'src/b.mjs', worktree: '/srv/safe-t2' } },
+    { task_id: '3', state: 'claimed', labels: { repo_id: 'repo-bad', allowed_paths: 'src/x.mjs', worktree: '/srv/bad-t3' } },
+    { task_id: '4', state: 'claimed', labels: { repo_id: 'repo-bad', allowed_paths: 'src/x.mjs', worktree: '/srv/bad-t4' } },
+    { task_id: '5', state: 'claimed', labels: { repo_id: 'Repo-Alias', allowed_paths: 'src/a.mjs', worktree: '/srv/alias-t5' } },
+    { task_id: '6', state: 'claimed', labels: { repo_id: 'repo-alias', allowed_paths: 'src/a.mjs', worktree: '/srv/alias-t6' } },
+  ];
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => tasks,
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  const snap = await server.snapshot();
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.equal(snap.repoSlots.disjointParallelSlots[0].repoId, 'repo-safe');
+  assert.equal(snap.repoSlots.multiWriterWarnings.length, 2);
+  assert.ok(snap.repoSlots.multiWriterWarnings.some(msg => msg.includes('repo-bad')));
+  assert.ok(snap.repoSlots.multiWriterWarnings.some(msg => msg.toLowerCase().includes('repo-alias')));
+
+  // Repeated snapshot invocation remains identical and deterministic.
+  const snap2 = await server.snapshot();
+  assert.deepEqual(snap2.repoSlots, snap.repoSlots);
+});
+
+test('V21-03: classifyRepoSlots handles null options, tilde/whitespace worktrees, duplicate taskIds, and controller slot registries', async t => {
+  assert.deepEqual(aggregator.classifyRepoSlots([], null), {
+    defaultMaxPerRepo: 1,
+    activeByRepo: {},
+    disjointParallelSlots: [],
+    multiWriterWarnings: [],
+  });
+  assert.deepEqual(aggregator.classifyRepoSlots(undefined, 'invalid'), {
+    defaultMaxPerRepo: 1,
+    activeByRepo: {},
+    disjointParallelSlots: [],
+    multiWriterWarnings: [],
+  });
+
+  // Tilde, root, dot, control-char, and untrimmed whitespace worktrees fail closed.
+  for (const badWorktrees of [
+    ['~/wt-1', '/home/u/wt-2'],
+    [' /srv/wt-1', '/srv/wt-2'],
+    ['/', '/srv/wt-2'],
+    ['.', '/srv/wt-2'],
+  ]) {
+    const res = aggregator.classifyRepoSlots([
+      { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: badWorktrees[0] },
+      { taskId: '2', repoId: 'r', status: 'rework', allowed_paths: 'src/b.mjs', worktree: badWorktrees[1] },
+    ]);
+    assert.deepEqual(res.disjointParallelSlots, []);
+    assert.equal(res.multiWriterWarnings.length, 1);
+  }
+
+  // Event filtering ignores checkpoints, mismatched attemptId/epoch, and prefers latest event;
+  // thread fallback resolves worktree by threadId and task_id while ignoring unrelated threads.
+  const filtered = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', attemptId: 'att-new', epoch: 2, allowed_paths: 'src/a.mjs', worktree: undefined },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+  ], {
+    events: [
+      { kind: 'phase', task_id: '1', attempt_id: 'att-new', epoch: 2, detail: { worktree: '/srv/wt-1-new' } },
+      { kind: 'phase', task_id: '1', attempt_id: 'att-old', epoch: 2, detail: { worktree: '/srv/wt-2' } },
+      { kind: 'phase', task_id: '1', attempt_id: 'att-new', epoch: 1, detail: { worktree: '/srv/wt-2' } },
+      { kind: 'checkpoint', task_id: '1', attempt_id: 'att-new', epoch: 2, detail: { worktree: '/srv/wt-2' } },
+    ],
+    threads: [
+      { id: 'thr-other', task_id: '999', worktree: '/srv/wt-1-new' },
+      { id: 'thr-2', worktree: '/srv/wt-2' },
+    ],
+  });
+  assert.deepEqual(filtered.multiWriterWarnings, []);
+  assert.equal(filtered.disjointParallelSlots.length, 1);
+  assert.deepEqual(filtered.disjointParallelSlots[0].slots.map(s => s.worktree), ['/srv/wt-1-new', '/srv/wt-2']);
+
+  // Thread fallback also matches by task_id when worker.threadId is absent.
+  const byTaskThread = aggregator.classifyRepoSlots([
+    { taskId: '10', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+    { taskId: '20', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { task_id: '10', worktree: '/srv/t10' },
+      { task_id: '20', worktree: '/srv/t20' },
+    ],
+  });
+  assert.deepEqual(byTaskThread.multiWriterWarnings, []);
+  assert.equal(byTaskThread.disjointParallelSlots.length, 1);
+
+  // Duplicate taskId on same repo fails closed even with disjoint scopes and distinct worktrees.
+  const dup = aggregator.classifyRepoSlots([
+    { taskId: '7', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' },
+    { taskId: '7', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' },
+  ]);
+  assert.deepEqual(dup.disjointParallelSlots, []);
+  assert.equal(dup.multiWriterWarnings.length, 1);
+
+  // Empty hotCorePaths override fails closed.
+  const emptyHot = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs', worktree: '/srv/wt-1' },
+    { taskId: '2', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs', worktree: '/srv/wt-2' },
+  ], { hotCorePaths: [] });
+  assert.deepEqual(emptyHot.disjointParallelSlots, []);
+  assert.equal(emptyHot.multiWriterWarnings.length, 1);
+
+  // Controller slot registry with two active slots on one repo + disjoint Board metadata.
+  const root = await mkdtemp(join(tmpdir(), 'cr-v21-slots-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = join(root, 'registry');
+  await mkdir(registry, { mode: 0o700 });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const sha = 'a'.repeat(40);
+  for (const [idx, taskId] of ['501', '502'].entries()) {
+    const dir = join(root, `slot-${idx}`);
+    await mkdir(dir);
+    const { dev, ino } = await lstat(dir);
+    await writeFile(join(registry, `${hash(dir)}.json`), JSON.stringify({ state: dir, device: dev, inode: ino }));
+    await writeFile(join(dir, 'attempt.json'), JSON.stringify({
+      taskId,
+      attemptId: `att-${taskId}`,
+      epoch: 1,
+      phase: 'working',
+      sha,
+      contract: { repo_id: 'repo-reg' },
+    }));
+  }
+  const control = createControlRoomAggregator({
+    stateDir: join(root, 'slot-0'),
+    slotRegistryDir: registry,
+    boardTasksProvider: async () => [
+      { task_id: '501', state: 'claimed', labels: { repo_id: 'repo-reg', allowed_paths: 'ops/a.mjs', worktree: '/srv/reg-t501' } },
+      { task_id: '502', state: 'claimed', labels: { repo_id: 'repo-reg', allowed_paths: 'ops/b.mjs', worktree: '/srv/reg-t502' } },
+    ],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  const snap = await control.snapshot();
+  assert.deepEqual(snap.repoSlots.activeByRepo, { 'repo-reg': 2 });
+  assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].taskIds, ['501', '502']);
+});
+
+test('V21-03: live bb thread environmentPath and environment.path resolve ephemeral worktrees end-to-end and fail closed on conflicts', async t => {
+  // Exact production bb thread-list shape (environmentPath) without synthetic detail.worktree or board worktree.
+  const direct = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { id: 'thr-1', environmentPath: '/srv/r-t1' },
+      { id: 'thr-2', environmentPath: '/srv/r-t2' },
+    ],
+  });
+  assert.deepEqual(direct.multiWriterWarnings, []);
+  assert.equal(direct.disjointParallelSlots.length, 1);
+  assert.deepEqual(direct.disjointParallelSlots[0].slots, [
+    { taskId: '1', worktree: '/srv/r-t1', allowedPaths: ['src/a.mjs'] },
+    { taskId: '2', worktree: '/srv/r-t2', allowedPaths: ['src/b.mjs'] },
+  ]);
+
+  // Nested bb thread-show environment.path and snake_case environment_path also resolve,
+  // including when environmentPath is explicitly null on a thread object.
+  const nestedEnv = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { id: 'thr-1', environmentPath: null, environment: { path: '/srv/r-t1' } },
+      { id: 'thr-2', environment_path: '/srv/r-t2' },
+    ],
+  });
+  assert.deepEqual(nestedEnv.multiWriterWarnings, []);
+  assert.equal(nestedEnv.disjointParallelSlots.length, 1);
+  assert.deepEqual(nestedEnv.disjointParallelSlots[0].slots.map(s => s.worktree), ['/srv/r-t1', '/srv/r-t2']);
+
+  // Exact threadId match wins over an earlier archived thread sharing task_id, and
+  // threadId is also resolved from Board task or phase events when tree.worker is absent.
+  const exactThread = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+    { taskId: '2', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+  ], {
+    tasks: [
+      { task_id: '1', thread_id: 'thr-1-new', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs' } },
+    ],
+    events: [
+      { kind: 'phase', task_id: '2', detail: { threadId: 'thr-2-new' } },
+    ],
+    threads: [
+      { id: 'thr-1-old', task_id: '1', environmentPath: '/srv/r-t2' },
+      { id: 'thr-1-new', task_id: '1', environmentPath: '/srv/r-t1' },
+      { id: 'thr-2-new', environmentPath: '/srv/r-t2' },
+    ],
+  });
+  assert.deepEqual(exactThread.multiWriterWarnings, []);
+  assert.equal(exactThread.disjointParallelSlots.length, 1);
+  assert.deepEqual(exactThread.disjointParallelSlots[0].slots.map(s => s.worktree), ['/srv/r-t1', '/srv/r-t2']);
+
+  // Unique task_id match works when thread carries an id and worker.threadId is omitted.
+  const taskIdWithThreadId = aggregator.classifyRepoSlots([
+    { taskId: '10', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+    { taskId: '20', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+  ], {
+    threads: [
+      { id: 'thr-10', task_id: '10', environmentPath: '/srv/r-t10' },
+      { id: 'thr-20', task_id: '20', environmentPath: '/srv/r-t20' },
+    ],
+  });
+  assert.deepEqual(taskIdWithThreadId.multiWriterWarnings, []);
+  assert.equal(taskIdWithThreadId.disjointParallelSlots.length, 1);
+
+  // Live thread environmentPath overrides a shared static base worktree label on Board cards
+  // and works in full snapshot() with phase events lacking detail.worktree.
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => [
+      { task_id: '601', state: 'claimed', title: 'Wave A', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+      { task_id: '602', state: 'claimed', title: 'Wave B', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs' } },
+    ],
+    bbThreadsProvider: async () => [
+      { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+      { id: 'thr-602', status: 'running', environmentPath: '/srv/repo-wave-t602' },
+    ],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '601',
+    attempt_id: 'att-601',
+    epoch: 1,
+    ts: '2026-01-01T00:00:00.000Z',
+    detail: { threadId: 'thr-601' },
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '602',
+    attempt_id: 'att-602',
+    epoch: 1,
+    ts: '2026-01-01T00:00:01.000Z',
+    detail: { threadId: 'thr-602' },
+  });
+  const liveSnap = await server.snapshot();
+  assert.deepEqual(liveSnap.repoSlots.multiWriterWarnings, []);
+  assert.equal(liveSnap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(liveSnap.repoSlots.disjointParallelSlots[0].slots, [
+    { taskId: '601', worktree: '/srv/repo-wave-t601', allowedPaths: ['src/a.mjs'] },
+    { taskId: '602', worktree: '/srv/repo-wave-t602', allowedPaths: ['src/b.mjs'] },
+  ]);
+
+  // Controller slot registry with attempt.json threadId + Board allowed_paths (no Board worktree) + live BB threads.
+  const root = await mkdtemp(join(tmpdir(), 'cr-v21-live-slots-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = join(root, 'registry');
+  await mkdir(registry, { mode: 0o700 });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const sha = 'b'.repeat(40);
+  for (const [idx, taskId] of ['701', '702'].entries()) {
+    const dir = join(root, `slot-${idx}`);
+    await mkdir(dir);
+    const { dev, ino } = await lstat(dir);
+    await writeFile(join(registry, `${hash(dir)}.json`), JSON.stringify({ state: dir, device: dev, inode: ino }));
+    await writeFile(join(dir, 'attempt.json'), JSON.stringify({
+      taskId,
+      attemptId: `att-${taskId}`,
+      epoch: 1,
+      phase: 'working',
+      threadId: `thr-${taskId}`,
+      sha,
+      contract: { repo_id: 'repo-live-reg' },
+    }));
+  }
+  const regControl = createControlRoomAggregator({
+    stateDir: join(root, 'slot-0'),
+    slotRegistryDir: registry,
+    boardTasksProvider: async () => [
+      { task_id: '701', state: 'claimed', labels: { repo_id: 'repo-live-reg', allowed_paths: 'ops/a.mjs' } },
+      { task_id: '702', state: 'claimed', labels: { repo_id: 'repo-live-reg', allowed_paths: 'ops/b.mjs' } },
+    ],
+    bbThreadsProvider: async () => [
+      { id: 'thr-701', status: 'running', environmentPath: '/srv/live-reg-t701' },
+      { id: 'thr-702', status: 'running', environment: { path: '/srv/live-reg-t702' } },
+    ],
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  const regSnap = await regControl.snapshot();
+  assert.deepEqual(regSnap.repoSlots.multiWriterWarnings, []);
+  assert.equal(regSnap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(regSnap.repoSlots.disjointParallelSlots[0].slots.map(s => s.worktree), [
+    '/srv/live-reg-t701',
+    '/srv/live-reg-t702',
+  ]);
+
+  // Fail-closed cases on live thread metadata:
+  // 1) shared environmentPath, 2) starting thread with environment: null,
+  // 3) invalid empty environmentPath overriding fallback, 4) stale thread with different id
+  // when worker.threadId is missing from threads, 5) ambiguous task_id threads without threadId.
+  const liveFailCases = [
+    {
+      name: 'shared environmentPath',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1', environmentPath: '/srv/r-shared' },
+          { id: 'thr-2', environmentPath: '/srv/r-shared' },
+        ],
+      },
+    },
+    {
+      name: 'starting thread with null environment',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1', environmentPath: '/srv/r-t1' },
+          { id: 'thr-2', environment: null },
+        ],
+      },
+    },
+    {
+      name: 'empty environmentPath fails closed without falling back to board label',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        tasks: [
+          { task_id: '1', labels: { repo_id: 'r', worktree: '/srv/r-t1' } },
+          { task_id: '2', labels: { repo_id: 'r', worktree: '/srv/r-t2' } },
+        ],
+        threads: [
+          { id: 'thr-1', environmentPath: '' },
+          { id: 'thr-2', environmentPath: '/srv/r-t2' },
+        ],
+      },
+    },
+    {
+      name: 'stale thread with different id cannot satisfy missing worker.threadId',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr-1-new' }, allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr-2' }, allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1-old', task_id: '1', environmentPath: '/srv/r-t1' },
+          { id: 'thr-2', environmentPath: '/srv/r-t2' },
+        ],
+      },
+    },
+    {
+      name: 'ambiguous task_id threads without worker.threadId',
+      trees: [
+        { taskId: '1', repoId: 'r', status: 'running', allowed_paths: 'src/a.mjs' },
+        { taskId: '2', repoId: 'r', status: 'running', allowed_paths: 'src/b.mjs' },
+      ],
+      options: {
+        threads: [
+          { id: 'thr-1a', task_id: '1', environmentPath: '/srv/r-t1a' },
+          { id: 'thr-1b', task_id: '1', environmentPath: '/srv/r-t1b' },
+          { id: 'thr-2', task_id: '2', environmentPath: '/srv/r-t2' },
+        ],
+      },
+    },
+    {
+      name: 'starting thread with null environmentPath and null environment cannot fall back to static board base worktree',
+      trees: [
+        { taskId: '601', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-601' } },
+        { taskId: '602', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-602' } },
+      ],
+      options: {
+        tasks: [
+          { task_id: '601', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+          { task_id: '602', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+        ],
+        threads: [
+          { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+          { id: 'thr-602', status: 'starting', environmentPath: null, environment: null },
+        ],
+      },
+    },
+    {
+      name: 'matched live thread omitting worktree cannot fall back to static board base worktree',
+      trees: [
+        { taskId: '601', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-601' } },
+        { taskId: '602', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-602' } },
+      ],
+      options: {
+        tasks: [
+          { task_id: '601', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+          { task_id: '602', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+        ],
+        threads: [
+          { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+          { id: 'thr-602', status: 'running' },
+        ],
+      },
+    },
+    {
+      name: 'missing live threadId cannot fall back to static board base worktree',
+      trees: [
+        { taskId: '601', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-601' } },
+        { taskId: '602', repoId: 'repo-wave', status: 'running', worker: { threadId: 'thr-602' } },
+      ],
+      options: {
+        tasks: [
+          { task_id: '601', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+          { task_id: '602', state: 'claimed', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+        ],
+        threads: [
+          { id: 'thr-601', status: 'running', environmentPath: '/srv/repo-wave-t601' },
+        ],
+      },
+    },
+  ];
+  for (const tc of liveFailCases) {
+    const res = aggregator.classifyRepoSlots(tc.trees, tc.options);
+    assert.deepEqual(res.disjointParallelSlots, [], `expected empty disjointParallelSlots for ${tc.name}`);
+    assert.equal(res.multiWriterWarnings.length, 1, `expected hard warning for ${tc.name}`);
+  }
+});
+
+test('V21-03: loadBbThreadsFromCli hydrates show.environment.path for live disjoint classification and fails closed on null or failed show', async () => {
+  // Real BB CLI shape from board_pipeline/bb-reconcile.mjs: list omits environmentPath;
+  // bb thread show <id> --json supplies environment.path.
+  const calls = [];
+  const execImpl = async (args) => {
+    calls.push(args);
+    if (args[0] === 'thread' && args[1] === 'list') {
+      return JSON.stringify([
+        { id: 'thr_a' },
+        { id: 'thr_b' },
+        { id: 'thr_archived', status: 'archived' },
+        { id: 'thr_known', status: 'running', environmentPath: '/srv/already-present' },
+        { id: 'thr_env_null', status: 'starting', environment: null },
+        { id: '--flag-injection', status: 'running' },
+        { id: 42, status: 'running' },
+        null,
+      ]);
+    }
+    if (args[0] === 'thread' && args[1] === 'show' && args[2] === 'thr_a') {
+      return JSON.stringify({
+        thread: { id: 'thr_a', status: 'running' },
+        environment: { path: '/srv/repo-wave-t601' },
+      });
+    }
+    if (args[0] === 'thread' && args[1] === 'show' && args[2] === 'thr_b') {
+      return JSON.stringify({
+        thread: { id: 'thr_b', status: 'running' },
+        environment: { path: '/srv/repo-wave-t602' },
+      });
+    }
+    throw new Error(`unexpected bb call: ${args.join(' ')}`);
+  };
+
+  const server = createControlRoomAggregator({
+    port: 0,
+    boardTasksProvider: async () => [
+      { task_id: '601', state: 'claimed', title: 'Wave A', labels: { repo_id: 'repo-wave', allowed_paths: 'src/a.mjs', worktree: '/srv/repo-wave' } },
+      { task_id: '602', state: 'claimed', title: 'Wave B', labels: { repo_id: 'repo-wave', allowed_paths: 'src/b.mjs', worktree: '/srv/repo-wave' } },
+    ],
+    bbThreadsProvider: () => aggregator.loadBbThreadsFromCli({ execImpl }),
+    telemetryProvider: async () => null,
+    modelsProvider: null,
+    finopsProvider: null,
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '601',
+    attempt_id: 'att-601',
+    epoch: 1,
+    ts: '2026-01-01T00:00:00.000Z',
+    detail: { threadId: 'thr_a' },
+  });
+  server.ingest({
+    kind: 'phase',
+    phase: 'working',
+    task_id: '602',
+    attempt_id: 'att-602',
+    epoch: 1,
+    ts: '2026-01-01T00:00:01.000Z',
+    detail: { threadId: 'thr_b' },
+  });
+
+  const snap = await server.snapshot();
+  assert.deepEqual(snap.repoSlots.multiWriterWarnings, []);
+  assert.equal(snap.repoSlots.disjointParallelSlots.length, 1);
+  assert.deepEqual(snap.repoSlots.disjointParallelSlots[0].slots, [
+    { taskId: '601', worktree: '/srv/repo-wave-t601', allowedPaths: ['src/a.mjs'] },
+    { taskId: '602', worktree: '/srv/repo-wave-t602', allowedPaths: ['src/b.mjs'] },
+  ]);
+  assert.deepEqual(calls, [
+    ['thread', 'list', '--json'],
+    ['thread', 'show', 'thr_a', '--json'],
+    ['thread', 'show', 'thr_b', '--json'],
+  ]);
+
+  // Wrapped { threads: [...] } output, null environmentPath hydration, flat/thread show fields,
+  // non-object show payload, and per-thread show failure handling.
+  const wrappedCalls = [];
+  const hydrated = await aggregator.loadBbThreadsFromCli({
+    execImpl: async (args) => {
+      wrappedCalls.push(args);
+      if (args[1] === 'list') {
+        return JSON.stringify({
+          threads: [
+            { id: 'thr_1', environmentPath: null },
+            { id: 'thr_2', status: 'starting' },
+            { id: 'thr_3', status: 'running' },
+            { id: 'thr_4', status: 'running' },
+            { id: 'thr_5', status: 'idle' },
+          ],
+        });
+      }
+      if (args[2] === 'thr_1') return JSON.stringify({ environment: { path: '/srv/t1' } });
+      if (args[2] === 'thr_2') return JSON.stringify({ thread: { id: 'thr_2', status: 'starting' }, environment: null });
+      if (args[2] === 'thr_3') return JSON.stringify({ thread: { id: 'thr_3', environmentPath: '/srv/t3' } });
+      if (args[2] === 'thr_4') return JSON.stringify(null);
+      throw new Error('bb show timeout');
+    },
+  });
+  assert.equal(wrappedCalls.length, 6);
+  assert.deepEqual(hydrated[0], { id: 'thr_1', environmentPath: '/srv/t1', environment: { path: '/srv/t1' } });
+  assert.deepEqual(hydrated[1], { id: 'thr_2', status: 'starting', environment: null });
+  assert.deepEqual(hydrated[2], { id: 'thr_3', status: 'running', environmentPath: '/srv/t3' });
+  assert.deepEqual(hydrated[3], { id: 'thr_4', status: 'running' });
+  assert.deepEqual(hydrated[4], { id: 'thr_5', status: 'idle' });
+
+  // Hydrated starting thread with environment: null fails closed even with Board base worktree labels.
+  const startingFail = aggregator.classifyRepoSlots([
+    { taskId: '1', repoId: 'r', status: 'running', worker: { threadId: 'thr_1' } },
+    { taskId: '2', repoId: 'r', status: 'running', worker: { threadId: 'thr_2' } },
+  ], {
+    tasks: [
+      { task_id: '1', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/a.mjs', worktree: '/srv/r' } },
+      { task_id: '2', state: 'claimed', labels: { repo_id: 'r', allowed_paths: 'src/b.mjs', worktree: '/srv/r' } },
+    ],
+    threads: hydrated,
+  });
+  assert.deepEqual(startingFail.disjointParallelSlots, []);
+  assert.equal(startingFail.multiWriterWarnings.length, 1);
+
+  // maxShow caps bb thread show calls, fast-path list skips show, and malformed list returns [].
+  const cappedCalls = [];
+  const capped = await aggregator.loadBbThreadsFromCli({
+    maxShow: 2,
+    execImpl: async (args) => {
+      cappedCalls.push(args);
+      if (args[1] === 'list') return JSON.stringify([{ id: 'thr_a' }, { id: 'thr_b' }, { id: 'thr_c' }]);
+      return JSON.stringify({ environment: { path: `/srv/${args[2]}` } });
+    },
+  });
+  assert.equal(cappedCalls.length, 3);
+  assert.equal(capped[0].environmentPath, '/srv/thr_a');
+  assert.equal(capped[1].environmentPath, '/srv/thr_b');
+  assert.equal(capped[2].environmentPath, undefined);
+
+  const fastCalls = [];
+  const fast = await aggregator.loadBbThreadsFromCli({
+    execImpl: async (args) => {
+      fastCalls.push(args);
+      return JSON.stringify([{ id: 'thr_fast', environmentPath: '/srv/fast' }]);
+    },
+  });
+  assert.deepEqual(fastCalls, [['thread', 'list', '--json']]);
+  assert.deepEqual(fast, [{ id: 'thr_fast', environmentPath: '/srv/fast' }]);
+
+  assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => 'null' }), []);
+  assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => '{"ok":false}' }), []);
+  assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => { throw new Error('boom'); } }), []);
+});
