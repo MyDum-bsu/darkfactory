@@ -323,9 +323,23 @@ export async function unpackExact(worktree, sha, archive, source) {
   }
 }
 
+const REMOVAL_IN_PROGRESS = /removal of container .* is already in progress/i;
+const CLEANUP_TIMEOUT_MS = 30_000;
+
 function isNoSuchContainerError(error) {
   return String(error?.stderr ?? '').includes('No such container') ||
     String(error?.message ?? '').includes('No such container');
+}
+
+function isTransientContainerCleanupError(error) {
+  if (!error) return false;
+  if (isNoSuchContainerError(error)) return true;
+  if (error.killed === true || error.code === 'ETIMEDOUT' ||
+      error.signal === 'SIGTERM' || error.signal === 'SIGKILL') {
+    return true;
+  }
+  return REMOVAL_IN_PROGRESS.test(String(error.stderr ?? '')) ||
+    REMOVAL_IN_PROGRESS.test(String(error.message ?? ''));
 }
 
 async function cleanupContainer(name, execDocker = exec, {
@@ -333,15 +347,23 @@ async function cleanupContainer(name, execDocker = exec, {
   maxRetries = 3,
   retryDelayMs = 50,
 } = {}) {
-  const attempts = retryOnMissing ? maxRetries + 1 : 1;
+  const retries = Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 0;
+  const delayMs = Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : 0;
+  const attempts = retries + 1;
+  let sawContainerContention = false;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      await execDocker('docker', ['rm', '-f', name], { timeout: 15_000 });
+      await execDocker('docker', ['rm', '-f', name], { timeout: CLEANUP_TIMEOUT_MS });
       return;
     } catch (error) {
-      if (!isNoSuchContainerError(error)) throw error;
-      if (attempt + 1 >= attempts) return;
-      await new Promise(resolve => setTimeout(resolve, retryDelayMs * (attempt + 1)));
+      if (isNoSuchContainerError(error)) {
+        if (!retryOnMissing || sawContainerContention || attempt + 1 >= attempts) return;
+      } else if (!isTransientContainerCleanupError(error) || attempt + 1 >= attempts) {
+        throw error;
+      } else {
+        sawContainerContention = true;
+      }
+      await new Promise(resolve => setTimeout(resolve, delayMs * (attempt + 1)));
     }
   }
 }
