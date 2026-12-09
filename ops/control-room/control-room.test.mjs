@@ -417,6 +417,12 @@ test('aggregator V2-8: activeTrees hierarchy, boardExplorer groups and repoSlots
   assert.deepEqual(ideas.counts, { ready: 1, claimed: 0, waiting: 0, blocked: 1, completed: 0 });
   assert.equal(friction.counts.waiting, 1);
   assert.equal(optimization.counts.completed, 1);
+  const betaProject = snap.boardExplorer.projects.find(project => project.id === 'repo-beta');
+  assert.ok(betaProject, 'repo-beta project board exists');
+  assert.deepEqual(betaProject.lanes.ready.map(task => task.id), ['T3', 'T4']);
+  assert.deepEqual(betaProject.lanes.blocked.map(task => task.id), ['T5']);
+  assert.equal(betaProject.counts.ready, 2);
+  assert.equal(betaProject.counts.blocked, 1);
   const readyIdea = ideas.tasks.find(task => task.id === 'T3');
   assert.equal(readyIdea.priority, 'P3');
   assert.equal(readyIdea.repoId, 'repo-beta');
@@ -4639,4 +4645,44 @@ test('V21-03: loadBbThreadsFromCli hydrates show.environment.path for live disjo
   assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => 'null' }), []);
   assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => '{"ok":false}' }), []);
   assert.deepEqual(await aggregator.loadBbThreadsFromCli({ execImpl: async () => { throw new Error('boom'); } }), []);
+});
+
+test('DF-ALERT-NOISE-01a: waiting tasks map to project ready lane while channel counts.waiting stays 1', () => {
+  const tasks = [
+    { task_id: 'W1', state: 'waiting', title: 'Sequential DAG child', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'W2', state: ' WAITING ', title: 'Trimmed uppercase waiting', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'Q1', state: 'queued', title: 'Queued task', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'R1', state: 'ready', title: 'Ready task', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'C1', state: 'claimed', title: 'Claimed task', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'H1', state: 'awaiting_answer', title: 'Awaiting owner', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'B1', state: 'blocked', title: 'Hard blocked', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'U1', state: 'mystery_state', title: 'Unknown state fallback', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+    { task_id: 'D1', state: 'completed', title: 'Completed task', channel: 'darkfactory/core',
+      labels: { repo_id: 'repo-dag' } },
+  ];
+  const explorer = board.buildBoardExplorer(tasks);
+  const project = explorer.projects.find(item => item.id === 'repo-dag');
+  assert.ok(project, 'repo-dag project exists');
+  assert.deepEqual(project.lanes.ready.map(task => task.id), ['Q1', 'R1', 'W1', 'W2']);
+  assert.deepEqual(project.lanes.blocked.map(task => task.id), ['B1', 'U1']);
+  assert.deepEqual(project.lanes.running.map(task => task.id), ['C1']);
+  assert.deepEqual(project.lanes.needsOwner.map(task => task.id), ['H1']);
+  assert.deepEqual(project.lanes.completed.map(task => task.id), ['D1']);
+  assert.equal(project.counts.ready, 4);
+  assert.equal(project.counts.blocked, 2);
+
+  const singleWaiting = board.buildBoardExplorer([tasks[0]]);
+  const channel = singleWaiting.channels.find(item => item.name === 'darkfactory/core');
+  const singleProject = singleWaiting.projects.find(item => item.id === 'repo-dag');
+  assert.equal(channel.counts.waiting, 1);
+  assert.deepEqual(singleProject.lanes.ready.map(task => task.id), ['W1']);
+  assert.deepEqual(singleProject.lanes.blocked, []);
 });

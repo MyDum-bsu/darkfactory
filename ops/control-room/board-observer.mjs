@@ -391,7 +391,7 @@ function projectLane(task) {
   switch (String(task.state ?? '').trim().toLowerCase()) {
     case 'claimed': case 'running': case 'working': case 'rework': return 'running';
     case 'awaiting_answer': case 'hold': return 'needsOwner';
-    case 'ready': case 'queued': return 'ready';
+    case 'ready': case 'queued': case 'waiting': return 'ready';
     case 'completed': case 'done': return 'completed';
     case 'blocked': {
       const need = ownerNeedDetails(task);

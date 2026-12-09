@@ -538,7 +538,19 @@ test('analyzeDeadLoad: активные/взятые задачи или ост�
   const belowThreshold = analyzeDeadLoad({ vmUsage: [runningWorker],
     activeTasks: 0, claimedTasks: 0, idleMinutesSinceLastTask: 19,
     deadLoadThresholdMinutes: 20 });
-  assert.equal(belowThreshold.deadLoadDetected, true, 'explicit zero tasks no longer needs the legacy idle timer');
+  assert.equal(belowThreshold.deadLoadDetected, false,
+    'explicit idleMinutesSinceLastTask below threshold suppresses noWork dead load');
+
+  const atThreshold = analyzeDeadLoad({ vmUsage: [runningWorker],
+    activeTasks: 0, claimedTasks: 0, idleMinutesSinceLastTask: 20,
+    deadLoadThresholdMinutes: 20 });
+  assert.equal(atThreshold.deadLoadDetected, true,
+    'explicit idleMinutesSinceLastTask at threshold triggers noWork dead load');
+
+  const omittedIdleWithZeroSlots = analyzeDeadLoad({
+    vmUsage: [{ ...runningWorker, activeSlots: 0 }] });
+  assert.equal(omittedIdleWithZeroSlots.deadLoadDetected, true,
+    'omitted idleMinutesSinceLastTask with activeSlots 0 preserves dead load detection');
 
   const controlPlane = analyzeDeadLoad({ vmUsage: [
     { id: 'cloud-brain', pricing: 'Always Free', state: 'running',
@@ -1099,4 +1111,136 @@ compute_vms:
       `${label}: expected BigQuery alert matching ${codePattern}, got ${JSON.stringify(fallback.alerts)}`,
     );
   }
+});
+
+test('DF-ALERT-NOISE-01a: analyzeDeadLoad and finops provider enforce idle grace while preserving legacy and unusedToday detection', async t => {
+  const runningWorker = {
+    id: 'cloud-bb-worker',
+    pricing: 'spot',
+    state: 'running',
+    runningMinutesToday: 120,
+    activeMinutesToday: 30,
+  };
+
+  // Explicit idle below threshold (0 and 19 < 20) suppresses noWork dead load.
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 0,
+    deadLoadThresholdMinutes: 20,
+  }).deadLoadDetected, false);
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeSlots: 0,
+    idleMinutesSinceLastTask: 19,
+    deadLoadThresholdMinutes: 20,
+  }).deadLoadDetected, false);
+
+  // Explicit idle at and above threshold triggers dead load.
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 20,
+    deadLoadThresholdMinutes: 20,
+  }).deadLoadDetected, true);
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 21,
+    deadLoadThresholdMinutes: 20,
+  }).deadLoadDetected, true);
+
+  // Threshold 0 disables idle grace even for explicit 0 idle minutes.
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 0,
+    deadLoadThresholdMinutes: 0,
+  }).deadLoadDetected, true);
+
+  // Omitted or null idleMinutesSinceLastTask preserves legacy activeSlots: 0 detection.
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeSlots: 0,
+  }).deadLoadDetected, true);
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [runningWorker],
+    activeSlots: 0,
+    idleMinutesSinceLastTask: null,
+  }).deadLoadDetected, true);
+
+  // unusedToday and stopped VM handling stay intact regardless of idle timer.
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [{ ...runningWorker, runningMinutesToday: 45, activeMinutesToday: 0 }],
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 5,
+    deadLoadThresholdMinutes: 20,
+  }).deadLoadDetected, true);
+  assert.equal(analyzeDeadLoad({
+    vmUsage: [{ ...runningWorker, state: 'stopped' }],
+    activeSlots: 0,
+  }).deadLoadDetected, false);
+
+  // End-to-end finops provider snapshot honors explicit idle grace and omits default 0 when absent.
+  const dir = await mkdtemp(join(tmpdir(), 'finops-idle-grace-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetPath = join(dir, 'budget.yaml');
+  const usagePath = join(dir, 'usage.json');
+  await writeFile(budgetPath, `version: 1
+compute_vms:
+  - id: cloud-bb-worker
+    hourly_cost_usd: 0.10
+    pricing: spot
+    metered: true
+workspace_links: {}
+`);
+  const provider = createFinopsProvider({
+    budgetPath,
+    workerUsagePath: usagePath,
+    now: new Date('2026-11-24T12:00:00Z'),
+  });
+
+  await writeFile(usagePath, JSON.stringify({
+    state: 'running',
+    runningMinutesToday: 90,
+    activeMinutesToday: 30,
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 19,
+    updatedAt: '2026-11-24T11:55:00Z',
+  }));
+  const quietSnap = await provider();
+  assert.equal(quietSnap.ok, true);
+  assert.equal(quietSnap.deadLoad.deadLoadDetected, false);
+  assert.equal(quietSnap.deadLoads.length, 0);
+
+  await writeFile(usagePath, JSON.stringify({
+    state: 'running',
+    runningMinutesToday: 90,
+    activeMinutesToday: 30,
+    activeTasks: 0,
+    claimedTasks: 0,
+    idleMinutesSinceLastTask: 20,
+    updatedAt: '2026-11-24T11:56:00Z',
+  }));
+  const alertSnap = await provider();
+  assert.equal(alertSnap.ok, true);
+  assert.equal(alertSnap.deadLoad.deadLoadDetected, true);
+  assert.equal(alertSnap.deadLoads.some(a => a.code === 'dead_load_detected'), true);
+
+  await writeFile(usagePath, JSON.stringify({
+    state: 'running',
+    runningMinutesToday: 90,
+    activeMinutesToday: 30,
+    activeSlots: 0,
+    updatedAt: '2026-11-24T11:57:00Z',
+  }));
+  const legacySnap = await provider();
+  assert.equal(legacySnap.ok, true);
+  assert.equal(legacySnap.deadLoad.deadLoadDetected, true);
 });

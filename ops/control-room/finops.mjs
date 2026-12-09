@@ -353,11 +353,13 @@ const round2 = n => Number(n.toFixed(2));
 const round4 = n => Number(n.toFixed(4));
 
 export function analyzeDeadLoad({ vmUsage, activeTasks = null, claimedTasks = null, activeSlots = null,
-  idleMinutesSinceLastTask = 0, deadLoadThresholdMinutes = 20 } = {}) {
+  idleMinutesSinceLastTask = null, deadLoadThresholdMinutes = 20 } = {}) {
   activeTasks = nonNegativeNum(activeTasks);
   claimedTasks = nonNegativeNum(claimedTasks);
-  idleMinutesSinceLastTask = Math.max(0, num(idleMinutesSinceLastTask) ?? 0);
+  const observedIdle = nonNegativeNum(idleMinutesSinceLastTask);
+  idleMinutesSinceLastTask = observedIdle ?? 0;
   deadLoadThresholdMinutes = Math.max(0, num(deadLoadThresholdMinutes) ?? 20);
+  const idleGraceElapsed = observedIdle === null || observedIdle >= deadLoadThresholdMinutes;
   const vms = (Array.isArray(vmUsage) ? vmUsage : []).filter(isRecord).map(entry => {
     const runningMinutes = Math.max(0, num(entry.runningMinutesToday ??
       entry.runningMinutes) ?? 0);
@@ -369,7 +371,7 @@ export function analyzeDeadLoad({ vmUsage, activeTasks = null, claimedTasks = nu
     const running = typeof entry.state === 'string' && entry.state.trim().toLowerCase() === 'running';
     const counts = [entry.activeSlots ?? activeSlots, entry.activeTasks ?? activeTasks,
       entry.claimedTasks ?? claimedTasks].map(nonNegativeNum).filter(n => n !== null);
-    const noWork = counts.every(n => n === 0) &&
+    const noWork = idleGraceElapsed && counts.every(n => n === 0) &&
       [entry.activeSlots ?? activeSlots, entry.activeTasks ?? activeTasks].some(n => nonNegativeNum(n) === 0);
     const idleObserved = !counts.length && idleMinutesSinceLastTask > 0 && idleMinutesSinceLastTask >= deadLoadThresholdMinutes;
     const unusedToday = runningMinutes > 30 && nonNegativeNum(entry.activeMinutesToday ?? entry.activeMinutes) === 0;
@@ -1320,7 +1322,7 @@ function normalize(raw, usageJournal, stateJournal, sourcePath, at, history, bqR
     activeTasks: journalNumber('activeTasks', 'active_tasks') ?? nonNegativeNum(raw.active_tasks),
     claimedTasks: journalNumber('claimedTasks', 'claimed_tasks') ?? nonNegativeNum(raw.claimed_tasks),
     idleMinutesSinceLastTask: journalNumber('idleMinutesSinceLastTask',
-      'idle_minutes_since_last_task', 'idleMinutes') ?? 0,
+      'idle_minutes_since_last_task', 'idleMinutes'),
     deadLoadThresholdMinutes: nonNegativeNum(raw.dead_load_threshold_minutes) ?? 20,
   });
   alerts.push(...deadLoadAnalysis.alerts);
