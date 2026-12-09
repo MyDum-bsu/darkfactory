@@ -20,7 +20,6 @@ const BLOCKING_SEVERITIES = new Set(['P0', 'P1']);
 
 const INVARIANT_BLOCK_RE = /^```invariant-spec[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gm;
 const PLACEHOLDER_RE = /\b(?:TBD|TODO|FIXME)\b/gi;
-const FENCED_JSON_RE = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/;
 const TRUNCATION_MARKER = '\n[TRUNCATED]';
 
 const PROMPT_HEADER = [
@@ -34,7 +33,7 @@ const PROMPT_HEADER = [
   '3. ambiguity: underspecified requirements, missing boundaries, or vague criteria left open to arbitrary interpretation.',
   '4. requirement_conflict: internal conflicts between requirements, invariants, or existing constraints inside the spec.',
   '',
-  'Return ONLY a strict JSON object with no surrounding prose:',
+  'Return ONLY a strict bare JSON object with no surrounding prose or Markdown code fences:',
   '{"verdict":"PASS"|"REWORK_SPEC","findings":[{"axis":"contradiction"|"unilateral_decision"|"ambiguity"|"requirement_conflict","severity":"P0"|"P1"|"P2"|"nit","specQuote":"...","sourceQuote":"...","detail":"..."}]}',
   'Fail-closed rule: any P0 or P1 finding requires verdict "REWORK_SPEC". Emit "PASS" only when there are zero P0/P1 findings.',
   '',
@@ -172,11 +171,9 @@ function parseJsonObject(rawText) {
   if (typeof rawText !== 'string') return { ok: false, reason: 'verdict_invalid_input' };
   const trimmed = rawText.trim();
   if (!trimmed) return { ok: false, reason: 'verdict_empty' };
-  const fenced = FENCED_JSON_RE.exec(trimmed);
-  const payload = fenced ? fenced[1].trim() : trimmed;
   let parsed;
   try {
-    parsed = JSON.parse(payload);
+    parsed = JSON.parse(trimmed);
   } catch {
     return { ok: false, reason: 'verdict_malformed_json' };
   }
@@ -213,15 +210,15 @@ export function parseSpecAuditVerdict(rawText) {
 
 function extractInvariantContract(specText) {
   const blocks = [...specText.matchAll(INVARIANT_BLOCK_RE)];
-  if (blocks.length === 0) return { ok: false, reason: 'invariant_spec_missing', contract: null };
-  if (blocks.length > 1) return { ok: false, reason: 'invariant_spec_multiple', contract: null };
+  if (blocks.length === 0) return { ok: false, reason: 'invariant_spec_missing', contract: null, parsed: null };
+  if (blocks.length > 1) return { ok: false, reason: 'invariant_spec_multiple', contract: null, parsed: null };
   let parsed;
   try {
     parsed = JSON.parse(blocks[0][1]);
   } catch {
-    return { ok: false, reason: 'invariant_spec_invalid_json', contract: null };
+    return { ok: false, reason: 'invariant_spec_invalid_json', contract: null, parsed: null };
   }
-  if (!isRecord(parsed)) return { ok: false, reason: 'invariant_spec_invalid_json', contract: null };
+  if (!isRecord(parsed)) return { ok: false, reason: 'invariant_spec_invalid_json', contract: null, parsed };
   const hasStrings = isNonEmptyString(parsed.property) &&
     isNonEmptyString(parsed.domain) &&
     isNonEmptyString(parsed.oracle);
@@ -229,11 +226,12 @@ function extractInvariantContract(specText) {
     parsed.tests.length > 0 &&
     parsed.tests.every(isNonEmptyString);
   if (!hasStrings || !hasTests) {
-    return { ok: false, reason: 'invariant_spec_fields_invalid', contract: null };
+    return { ok: false, reason: 'invariant_spec_fields_invalid', contract: null, parsed };
   }
   return {
     ok: true,
     reason: null,
+    parsed,
     contract: {
       property: parsed.property.trim(),
       domain: parsed.domain.trim(),
@@ -243,11 +241,33 @@ function extractInvariantContract(specText) {
   };
 }
 
-function findPlaceholders(specText) {
-  const seen = new Set();
-  for (const match of specText.matchAll(PLACEHOLDER_RE)) {
+function addPlaceholders(text, seen) {
+  for (const match of text.matchAll(PLACEHOLDER_RE)) {
     seen.add(match[0].toUpperCase());
   }
+}
+
+function scanDecodedJsonPlaceholders(value, seen) {
+  if (typeof value === 'string') {
+    addPlaceholders(value, seen);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) scanDecodedJsonPlaceholders(item, seen);
+    return;
+  }
+  if (isRecord(value)) {
+    for (const [key, entry] of Object.entries(value)) {
+      addPlaceholders(key, seen);
+      scanDecodedJsonPlaceholders(entry, seen);
+    }
+  }
+}
+
+function findPlaceholders(specText, parsedContract) {
+  const seen = new Set();
+  addPlaceholders(specText, seen);
+  scanDecodedJsonPlaceholders(parsedContract, seen);
   return [...seen];
 }
 
@@ -256,7 +276,7 @@ export function validateSpecStaticContract(specText) {
     return { ok: false, reason: 'spec_empty', reasons: ['spec_empty'], contract: null, placeholders: [] };
   }
   const invariant = extractInvariantContract(specText);
-  const placeholders = findPlaceholders(specText);
+  const placeholders = findPlaceholders(specText, invariant.parsed);
   const reasons = [];
   if (!invariant.ok) reasons.push(invariant.reason);
   if (placeholders.length > 0) reasons.push('unresolved_placeholder');

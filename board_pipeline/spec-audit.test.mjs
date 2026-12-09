@@ -170,11 +170,6 @@ test('parseSpecAuditVerdict accepts valid PASS and REWORK_SPEC verdicts and comp
   assert.equal(passAdvisory.findings[0].detail, 'Clarify timeout');
   assert.deepEqual(passAdvisory.blockingFindings, []);
 
-  // Single anchored fenced JSON block is accepted.
-  const fencedPass = parseSpecAuditVerdict('```json\n{"verdict":"PASS","findings":[]}\n```');
-  assert.equal(fencedPass.ok, true);
-  assert.equal(fencedPass.verdict, 'PASS');
-
   // REWORK_SPEC covering all 4 axes splits P0/P1 into blockingFindings.
   const rework = parseSpecAuditVerdict(JSON.stringify({
     verdict: 'REWORK_SPEC',
@@ -205,10 +200,12 @@ test('parseSpecAuditVerdict fails closed on malformed JSON, unknown verdict, inv
     assert.equal(res.reason, 'verdict_empty');
   }
 
-  // Malformed JSON and chatter around JSON fail closed.
+  // Malformed JSON, Markdown code fences, and chatter around JSON fail closed.
   for (const malformed of [
     '{not json',
     'PASS',
+    '```json\n{"verdict":"PASS","findings":[]}\n```',
+    '```\n{"verdict":"PASS","findings":[]}\n```',
     'Here is the JSON: {"verdict":"PASS","findings":[]}',
     '```json\n{"verdict":"PASS","findings":[]}\n```\nLooks good!',
   ]) {
@@ -360,6 +357,33 @@ test('validateSpecStaticContract verifies non-empty spec, valid invariant-spec b
   }
   const tbdInsideContract = makeValidSpec('Clean body.', { oracle: 'TBD' });
   assert.equal(validateSpecStaticContract(tbdInsideContract).reason, 'unresolved_placeholder');
+
+  // JSON unicode-escaped placeholders inside invariant-spec fail closed after JSON decoding.
+  const escapedOracleSpec = [
+    '# Spec',
+    '',
+    '```invariant-spec',
+    '{"property":"p","domain":"d","oracle":"T\\u0042D","tests":["t"]}',
+    '```',
+    '',
+  ].join('\n');
+  const escapedOracleRes = validateSpecStaticContract(escapedOracleSpec);
+  assert.equal(escapedOracleRes.ok, false);
+  assert.equal(escapedOracleRes.reason, 'unresolved_placeholder');
+  assert.deepEqual(escapedOracleRes.placeholders, ['TBD']);
+
+  const escapedTestsAndKeySpec = [
+    '# Spec',
+    '',
+    '```invariant-spec',
+    '{"property":"p","domain":"d","oracle":"ok","tests":["T\\u004fDO"],"FIXM\\u0045":"note"}',
+    '```',
+    '',
+  ].join('\n');
+  const escapedMultiRes = validateSpecStaticContract(escapedTestsAndKeySpec);
+  assert.equal(escapedMultiRes.ok, false);
+  assert.equal(escapedMultiRes.reason, 'unresolved_placeholder');
+  assert.deepEqual(escapedMultiRes.placeholders, ['TODO', 'FIXME']);
 
   // Combined failures report all reasons.
   const combined = validateSpecStaticContract('# Draft\n\nOwner decision: TBD.');

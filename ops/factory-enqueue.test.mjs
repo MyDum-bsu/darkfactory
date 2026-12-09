@@ -831,4 +831,31 @@ test('V22-02: --audit-spec enforces static spec contract and --spec-audit-verdic
     buildEnqueuePlan({ ...baseValues(), title: undefined, text: validSpec, 'spec-digest': undefined, 'audit-spec': 'yes' }),
     /spec_audit_failed:audit_spec_invalid/,
   );
+
+  // Markdown-fenced JSON verdict receipt fails closed before vb.
+  const fencedVerdict = at('verdict-fenced.json');
+  await writeFile(fencedVerdict, '```json\n{"verdict":"PASS","findings":[]}\n```\n');
+  let fencedCalls = 0;
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', validBrief, '--audit-spec', '--spec-audit-verdict', fencedVerdict], {
+      exec: async () => { fencedCalls += 1; return '{}'; },
+    }),
+    /spec_audit_failed:verdict_malformed_json/,
+  );
+  assert.equal(fencedCalls, 0);
+
+  // JSON unicode-escaped TBD inside invariant-spec fails --audit-spec before vb.
+  const escapedTbdBrief = at('escaped-tbd-spec.md');
+  await writeFile(
+    escapedTbdBrief,
+    '# Spec\n\n```invariant-spec\n{"property":"p","domain":"d","oracle":"T\\u0042D","tests":["t"]}\n```\n',
+  );
+  let escapedCalls = 0;
+  await assert.rejects(
+    runEnqueue([...baseCli, '--brief', escapedTbdBrief, '--audit-spec'], {
+      exec: async () => { escapedCalls += 1; return '{}'; },
+    }),
+    /spec_audit_failed:unresolved_placeholder/,
+  );
+  assert.equal(escapedCalls, 0);
 });
