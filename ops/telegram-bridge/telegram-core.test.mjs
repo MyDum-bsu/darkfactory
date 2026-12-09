@@ -799,3 +799,243 @@ test('service template invokes bridge index and points only to a secure env file
   assert.equal(text.includes(token), false);
   assert.equal(/TELEGRAM_BOT_TOKEN\s*=\s*\S/.test(text), false);
 });
+
+test('config strictly parses TELEGRAM_ALERTS_ENABLED and TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY', async t => {
+  const { loadConfig } = await mod('config');
+  const base = {
+    TELEGRAM_BOT_TOKEN: token,
+    TELEGRAM_OWNER_USER_ID: String(owner),
+    TELEGRAM_GROUP_CHAT_ID: String(group),
+  };
+  const defaults = loadConfig(base);
+  assert.equal(Object.hasOwn(defaults, 'TELEGRAM_ALERTS_ENABLED'), false);
+  assert.equal(Object.hasOwn(defaults, 'TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY'), false);
+
+  for (const key of ['TELEGRAM_ALERTS_ENABLED', 'TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY']) {
+    for (const raw of ['1', 'true', 'yes', 'on', ' 1 ', ' TRUE ', ' Yes ', '\tOn\n']) {
+      assert.equal(loadConfig({ ...base, [key]: raw })[key], true, `${key}=${JSON.stringify(raw)}`);
+    }
+    for (const raw of ['0', 'false', 'no', 'off', ' 0 ', ' FALSE ', ' No ', '\tOff\n']) {
+      assert.equal(loadConfig({ ...base, [key]: raw })[key], false, `${key}=${JSON.stringify(raw)}`);
+    }
+    for (const bad of ['', '   ', '2', '-1', 'maybe', 'enabled', 'true1', 't', 'f', null, undefined, true, false, 1, 0]) {
+      await rejectsConfig(async () => loadConfig({ ...base, [key]: bad }));
+    }
+  }
+
+  const dir = await tempdir(t);
+  const file = await envFile(dir, `${envText()}TELEGRAM_ALERTS_ENABLED=0\nTELEGRAM_NEEDS_YOU_QUESTIONS_ONLY=true\n`);
+  const fromFile = loadConfig({
+    TELEGRAM_ENV_FILE: file,
+    TELEGRAM_ALERTS_ENABLED: '1',
+    TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY: '0',
+  });
+  assert.equal(fromFile.TELEGRAM_ALERTS_ENABLED, false);
+  assert.equal(fromFile.TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY, true);
+});
+
+test('automationPass and automationLoop skip alertsRouter when alertsEnabled is false while refreshing missionPin', async t => {
+  const dir = await tempdir(t);
+  const { openStore } = await mod('store');
+  const { automationPass, automationLoop } = await mod('index');
+  const store = openStore(join(dir, 'bridge.db'), identity);
+  t.after(() => store.close());
+  const api = { call: async () => true };
+  const snapshot = { ts: new Date().toISOString(), boardStatus: { ok: true } };
+  let alertCalls = 0;
+  let missionCalls = 0;
+  const alertsRouter = {
+    processSnapshot(passedStore, passedSnapshot) {
+      assert.equal(passedStore, store);
+      assert.equal(passedSnapshot, snapshot);
+      alertCalls += 1;
+      return { sent: 1, resolved: 0, active: 1, errors: [] };
+    },
+  };
+  const missionPin = {
+    async refresh(passedStore, passedApi, passedSnapshot) {
+      assert.equal(passedStore, store);
+      assert.equal(passedApi, api);
+      assert.equal(passedSnapshot, snapshot);
+      missionCalls += 1;
+      return { results: [], errors: [] };
+    },
+  };
+
+  assert.equal(await automationPass(store, api, alertsRouter, missionPin, async () => snapshot, { alertsEnabled: false }), true);
+  assert.equal(alertCalls, 0);
+  assert.equal(missionCalls, 1);
+
+  assert.equal(await automationPass(store, api, alertsRouter, missionPin, async () => snapshot), true);
+  assert.equal(alertCalls, 1);
+  assert.equal(missionCalls, 2);
+
+  assert.equal(await automationPass(store, api, alertsRouter, missionPin, async () => snapshot, { alertsEnabled: true }), true);
+  assert.equal(alertCalls, 2);
+  assert.equal(missionCalls, 3);
+
+  const defaultController = new AbortController();
+  let defaultLoopAlerts = 0;
+  let defaultLoopMissions = 0;
+  await automationLoop(
+    store,
+    api,
+    { processSnapshot: () => { defaultLoopAlerts += 1; return { errors: [] }; } },
+    { refresh: async () => { defaultLoopMissions += 1; defaultController.abort(); return { errors: [] }; } },
+    async () => snapshot,
+    defaultController.signal,
+  );
+  assert.equal(defaultLoopAlerts, 1);
+  assert.equal(defaultLoopMissions, 1);
+
+  const quietController = new AbortController();
+  let quietLoopAlerts = 0;
+  let quietLoopMissions = 0;
+  await automationLoop(
+    store,
+    api,
+    { processSnapshot: () => { quietLoopAlerts += 1; return { errors: [] }; } },
+    { refresh: async () => { quietLoopMissions += 1; quietController.abort(); return { errors: [] }; } },
+    async () => snapshot,
+    quietController.signal,
+    { alertsEnabled: false },
+  );
+  assert.equal(quietLoopAlerts, 0);
+  assert.equal(quietLoopMissions, 1);
+});
+
+test('runBridge wires TELEGRAM_ALERTS_ENABLED and TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY into automationLoop and needsYouSync', async t => {
+  const { loadConfig } = await mod('config');
+  const { openStore } = await mod('store');
+  const { runBridge } = await mod('index');
+
+  const scenarios = [
+    {
+      label: 'quiet questions-only',
+      envFlags: { TELEGRAM_ALERTS_ENABLED: '0', TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY: '1' },
+      expectItems: ['board:q1'],
+      expectAlerts: false,
+    },
+    {
+      label: 'defaults',
+      envFlags: {},
+      expectItems: ['board:blocked', 'board:q1'],
+      expectAlerts: true,
+    },
+    {
+      label: 'explicit enabled and all rows',
+      envFlags: { TELEGRAM_ALERTS_ENABLED: 'true', TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY: 'false' },
+      expectItems: ['board:blocked', 'board:q1'],
+      expectAlerts: true,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const dir = await tempdir(t, 'telegram-bridge-wiring-');
+    const dbPath = join(dir, 'bridge.db');
+    const snapshotPath = join(dir, 'snapshot.json');
+    const snapshot = {
+      ts: new Date().toISOString(),
+      boardStatus: { ok: true },
+      ownerWriteEnabled: true,
+      needsYouCount: 2,
+      needsYou: [
+        {
+          id: 'board:q1',
+          kind: 'question',
+          project: 'darkfactory',
+          taskId: 'T1',
+          severity: 'warning',
+          title: 'Owner decision',
+          prompt: 'Pick one',
+          options: ['Approve'],
+          action: { type: 'answer', questionId: 'Q1' },
+        },
+        {
+          id: 'board:blocked',
+          kind: 'blocked_task',
+          project: 'darkfactory',
+          taskId: 'T2',
+          severity: 'warning',
+          title: 'Blocked task warning',
+          prompt: 'Waiting on check',
+          action: { type: 'review' },
+        },
+      ],
+      needsOwner: [],
+      alerts: [],
+      fleetTelemetry: {
+        anomalies: [{ kind: 'disk_pressure', severity: 'warn', host: 'worker-1', message: 'disk usage high' }],
+      },
+      missions: { darkfactory: 'Test mission' },
+      boardExplorer: {
+        projects: [{ id: 'darkfactory', lanes: { running: [], ready: [], blocked: [], needsOwner: [], completed: [] } }],
+      },
+    };
+    await writeFile(snapshotPath, JSON.stringify(snapshot), { mode: 0o600 });
+
+    const env = {
+      TELEGRAM_BOT_TOKEN: token,
+      TELEGRAM_OWNER_USER_ID: String(owner),
+      TELEGRAM_GROUP_CHAT_ID: String(group),
+      TELEGRAM_DB_PATH: dbPath,
+      TELEGRAM_CONTROL_SNAPSHOT: snapshotPath,
+      DF_CONTROL_ROOM_URL: 'http://127.0.0.1:44110/',
+      XDG_CONFIG_HOME: join(dir, 'config'),
+      XDG_STATE_HOME: join(dir, 'state'),
+      ...scenario.envFlags,
+    };
+    const config = loadConfig(env);
+    const store = openStore(dbPath, config);
+    store.bindTopic('needs-you', group, 501);
+    store.bindTopic('darkfactory', group, 901);
+    store.bindTopic('alerts', group, 899);
+
+    let nextMessageId = 100;
+    const mockFetch = t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+      const target = String(url);
+      if (target.startsWith('http://127.0.0.1:44110/api/snapshot')) {
+        return Response.json(snapshot);
+      }
+      if (target.endsWith('/getUpdates')) {
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => reject(new DOMException('aborted', 'AbortError'));
+          if (init.signal?.aborted) onAbort();
+          else init.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      if (target.endsWith('/sendMessage')) {
+        return response(200, { ok: true, result: { message_id: nextMessageId++ } });
+      }
+      return response(200, { ok: true, result: true });
+    });
+
+    const controller = new AbortController();
+    const running = runBridge(env, config, store, controller);
+    try {
+      let settled = false;
+      for (let i = 0; i < 200; i += 1) {
+        const syncedItems = rows(dbPath, 'SELECT item_id FROM notified_needs_you');
+        const pins = rows(dbPath, 'SELECT project FROM mission_pins');
+        if (syncedItems.length > 0 && pins.length > 0) {
+          settled = true;
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(settled, true, `${scenario.label}: bridge did not finish initial sync and mission refresh`);
+    } finally {
+      controller.abort();
+      await running;
+      mockFetch.mock.restore();
+      store.close();
+    }
+
+    const syncedIds = rows(dbPath, 'SELECT item_id FROM notified_needs_you ORDER BY item_id').map(row => row.item_id);
+    assert.deepEqual(syncedIds, scenario.expectItems, scenario.label);
+    const activeAlerts = rows(dbPath, 'SELECT * FROM alert_dedupe');
+    assert.equal(activeAlerts.length > 0, scenario.expectAlerts, scenario.label);
+    const pins = rows(dbPath, 'SELECT project FROM mission_pins').map(row => row.project);
+    assert.ok(pins.includes('darkfactory'), `${scenario.label}: missionPin must still refresh`);
+  }
+});

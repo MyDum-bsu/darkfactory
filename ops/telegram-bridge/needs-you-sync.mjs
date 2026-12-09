@@ -5,7 +5,7 @@ import { escapeHtml, renderChunks } from './format.mjs';
 import { notificationKeyFor } from './needs-you-store.mjs';
 
 const POLL_MS = 15000;
-const SNAPSHOT_FRESH_MS = 20000;
+const SNAPSHOT_FRESH_MS = 60000;
 const CALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_WRITE_BYTES = 16 * 1024;
 const RENDER_TARGET = 3400;
@@ -144,6 +144,7 @@ export function createNeedsYouSync({
   baseUrl,
   ownerWriteToken,
   ownerId,
+  questionsOnly = false,
   fetchImpl = fetch,
   now = Date.now,
   sleep = (ms, signal) => delay(ms, undefined, { signal }),
@@ -325,14 +326,17 @@ export function createNeedsYouSync({
     cards.reconcileStrandedSends();
     expireInterruptedClaims();
     for (const foreign of cards.activeCardsNotForOrigin(origin)) cards.retireForeignOrigin(foreign, now());
-    const present = new Set(snapshot.rows.map(row => row.id));
+    const rows = questionsOnly === true
+      ? snapshot.rows.filter(row => row.kind === 'question')
+      : snapshot.rows;
+    const present = new Set(rows.map(row => row.id));
     if (snapshot.boardOk) {
       for (const card of cards.activeCardsForOrigin(origin)) {
         if (!present.has(card.item_id)) cards.resolveCard(card.notification_key, now());
       }
     }
     if (!route) return;
-    for (const row of snapshot.rows) insertCard(row, snapshot, route);
+    for (const row of rows) insertCard(row, snapshot, route);
   }
 
   async function pollOnce(signal) {

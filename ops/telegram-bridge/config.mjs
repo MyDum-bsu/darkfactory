@@ -67,6 +67,26 @@ function optionalWriteToken(source, key) {
   return value;
 }
 
+const BOOLEAN_VALUES = new Map([
+  ['1', true],
+  ['true', true],
+  ['yes', true],
+  ['on', true],
+  ['0', false],
+  ['false', false],
+  ['no', false],
+  ['off', false],
+]);
+
+function optionalBoolean(source, key) {
+  if (!Object.hasOwn(source, key)) return undefined;
+  const value = source[key];
+  if (typeof value !== 'string') failure();
+  const parsed = BOOLEAN_VALUES.get(value.trim().toLowerCase());
+  if (parsed === undefined) failure();
+  return parsed;
+}
+
 function optionalGceName(source, key) {
   if (!Object.hasOwn(source, key)) return undefined;
   const value = source[key];
@@ -169,6 +189,10 @@ export function loadConfig(env = process.env) {
   if (instance !== undefined) {
     config.TELEGRAM_WORKER_GCE_INSTANCE = instance;
     config.TELEGRAM_WORKER_GCE_ZONE = zone;
+  }
+  for (const key of ['TELEGRAM_ALERTS_ENABLED', 'TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY']) {
+    const value = optionalBoolean(source, key);
+    if (value !== undefined) config[key] = value;
   }
   return config;
 }

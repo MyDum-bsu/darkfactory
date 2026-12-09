@@ -149,14 +149,16 @@ function controlSnapshotImpl(config) {
   };
 }
 
-export async function automationPass(store, api, alertsRouter, missionPin, snapshotImpl) {
+export async function automationPass(store, api, alertsRouter, missionPin, snapshotImpl, { alertsEnabled = true } = {}) {
   const snapshot = await snapshotImpl();
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
-  try {
-    const alerts = alertsRouter.processSnapshot(store, snapshot);
-    for (const failure of alerts.errors ?? []) console.error(`telegram_alert_skipped:${failure.taskId}:${failure.code}`);
-  } catch (error) {
-    console.error(`telegram_alerts_skipped:${error?.code ?? 'unknown'}`);
+  if (alertsEnabled !== false) {
+    try {
+      const alerts = alertsRouter.processSnapshot(store, snapshot);
+      for (const failure of alerts.errors ?? []) console.error(`telegram_alert_skipped:${failure.taskId}:${failure.code}`);
+    } catch (error) {
+      console.error(`telegram_alerts_skipped:${error?.code ?? 'unknown'}`);
+    }
   }
   try {
     const result = await missionPin.refresh(store, api, snapshot);
@@ -167,10 +169,10 @@ export async function automationPass(store, api, alertsRouter, missionPin, snaps
   return true;
 }
 
-async function automationLoop(store, api, alertsRouter, missionPin, snapshotImpl, signal) {
+export async function automationLoop(store, api, alertsRouter, missionPin, snapshotImpl, signal, { alertsEnabled = true } = {}) {
   while (!signal.aborted) {
     try {
-      await automationPass(store, api, alertsRouter, missionPin, snapshotImpl);
+      await automationPass(store, api, alertsRouter, missionPin, snapshotImpl, { alertsEnabled });
     } catch (error) {
       if (!signal.aborted) console.error(`telegram_automation_unavailable:${error?.code ?? 'unknown'}`);
     }
@@ -238,13 +240,14 @@ export async function main(env = process.env) {
   }
 }
 
-async function runBridge(env, config, store, controller) {
+export async function runBridge(env, config, store, controller) {
   const api = new TelegramApi(config.token);
   const needsYouSync = config.DF_CONTROL_ROOM_URL ? createNeedsYouSync({
     store,
     baseUrl: config.DF_CONTROL_ROOM_URL,
     ownerWriteToken: config.DF_CONTROL_ROOM_WRITE_TOKEN,
     ownerId: config.ownerId,
+    questionsOnly: config.TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY === true,
   }) : null;
   const herdrQuizRelay = config.TELEGRAM_HERDR_QUIZ_HOSTS ? createHerdrQuizRelay({
     store,
@@ -306,7 +309,9 @@ async function runBridge(env, config, store, controller) {
   const { signal } = controller;
   const running = [registerMenu(api, config, signal), pollLoop(store, api, router, signal),
     dispatchLoop(store, api, signal), cockpit.digest.run(signal),
-    automationLoop(store, api, alertsRouter, missionPin, automationSnapshot, signal)];
+    automationLoop(store, api, alertsRouter, missionPin, automationSnapshot, signal, {
+      alertsEnabled: config.TELEGRAM_ALERTS_ENABLED !== false,
+    })];
   if (config.DF_HILBERT_HANDOFF_PORT !== undefined) {
     running.push((async () => {
       const handoff = await createHilbertHandoffServer({

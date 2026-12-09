@@ -233,14 +233,16 @@ async function fixture(t, options = {}) {
       signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
     }
   });
-  const makeSync = storeInstance => createNeedsYouSync({
+  const makeSync = (storeInstance, syncOverrides = {}) => createNeedsYouSync({
     store: storeInstance,
     baseUrl,
     ownerWriteToken,
     ownerId: owner,
+    ...(Object.hasOwn(options, 'questionsOnly') ? { questionsOnly: options.questionsOnly } : {}),
     fetchImpl: control.fetchImpl,
     now: () => clock,
     sleep,
+    ...syncOverrides,
   });
   const sync = makeSync(store);
   const api = fakeTelegramApi();
@@ -1090,4 +1092,72 @@ test('control-room sync configuration is opt-in, strict-origin, write-token sepa
   });
   assert.equal(scoped.DF_CONTROL_ROOM_URL, undefined, 'ambient control-room URL must not leak through TELEGRAM_ENV_FILE');
   assert.equal(scoped.DF_CONTROL_ROOM_WRITE_TOKEN, undefined, 'ambient write token must not leak through TELEGRAM_ENV_FILE');
+});
+
+test('questionsOnly mode creates cards only for question rows, ignores blocked_task rows, and resolves prior non-question cards when boardOk', async t => {
+  const question = questionRow();
+  const blocked = questionRow({
+    id: 'board:blocked',
+    kind: 'blocked_task',
+    title: 'Blocked task warning',
+    prompt: 'Worker waiting on dependency',
+  });
+  const advisory = advisoryRow();
+
+  const filteredFx = await publishedFixture(t, [question, blocked, advisory], { questionsOnly: true });
+  const cards = sentCards(filteredFx.api);
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].params.text, /Release &lt;candidate&gt;/);
+  assert.equal(cards[0].params.text.includes('Blocked task warning'), false);
+  assert.equal(cards[0].params.text.includes('Review release drift'), false);
+  assert.deepEqual(
+    rows(filteredFx.dbPath, 'SELECT item_id FROM notified_needs_you ORDER BY item_id').map(row => row.item_id),
+    ['board:q1'],
+  );
+
+  const transitionFx = await publishedFixture(t, [question, blocked]);
+  const initialCards = sentCards(transitionFx.api);
+  assert.equal(initialCards.length, 2);
+  const blockedCard = initialCards.find(call => call.params.text.includes('Blocked task warning'));
+  assert.ok(blockedCard, 'expected blocked_task card before enabling questionsOnly');
+
+  const questionsOnlySync = transitionFx.makeSync(transitionFx.store, { questionsOnly: true });
+  transitionFx.control.state.snapshot = transitionFx.snapshot([question, blocked], { boardStatus: { ok: false } });
+  await questionsOnlySync.pollOnce();
+  await transitionFx.drain();
+  assert.equal(edits(transitionFx.api).length, 0, 'unhealthy board must not resolve existing non-question cards');
+
+  transitionFx.control.state.snapshot = transitionFx.snapshot([question, blocked], { boardStatus: { ok: true } });
+  await questionsOnlySync.pollOnce();
+  await transitionFx.drain();
+  assert.equal(edits(transitionFx.api).length, 1, 'previously active non-question card must resolve cleanly when boardOk');
+  assert.equal(edits(transitionFx.api)[0].params.message_id, blockedCard.result.message_id);
+  assert.match(edits(transitionFx.api)[0].params.text, /Resolved in Herdr/);
+  const states = rows(transitionFx.dbPath, 'SELECT item_id, state FROM notified_needs_you ORDER BY item_id')
+    .map(row => [row.item_id, row.state]);
+  assert.deepEqual(states, [
+    ['board:blocked', 'resolved'],
+    ['board:q1', 'delivered'],
+  ]);
+});
+
+test('snapshot freshness accepts snapshots up to 60 seconds old and rejects stale or future snapshots fail-closed', async t => {
+  const fx = await fixture(t, { items: [questionRow()] });
+
+  fx.control.state.snapshot = snapshotFor([questionRow()], fx.getClock() - 45_000);
+  await fx.sync.pollOnce();
+  await fx.drain();
+  assert.equal(sentCards(fx.api).length, 1, '45-second-old snapshot must be accepted');
+
+  fx.control.state.snapshot = snapshotFor([questionRow()], fx.getClock() - 60_000);
+  await fx.sync.pollOnce();
+
+  for (const ageMs of [60_001, 65_000, -1, -5_000]) {
+    fx.control.state.snapshot = snapshotFor([questionRow()], fx.getClock() - ageMs);
+    await assert.rejects(
+      fx.sync.pollOnce(),
+      { code: 'control_room_stale' },
+      `expected control_room_stale for snapshot age ${ageMs}ms`,
+    );
+  }
 });
