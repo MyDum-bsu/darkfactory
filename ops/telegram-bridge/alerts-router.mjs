@@ -258,6 +258,7 @@ function collectBoardExplorer(snapshot) {
       for (const task of Array.isArray(project?.lanes?.[lane]) ? project.lanes[lane] : []) {
         rows.push({
           source: 'boardExplorer',
+          lane,
           taskId: task.id,
           epoch: task.epoch,
           state: task.state ?? lane,
@@ -340,6 +341,22 @@ function mergeBoardAlertGroup(taskId, rows) {
   };
 }
 
+function isUnrunEpoch(epoch) {
+  const key = epochKey(epoch).toLowerCase();
+  return key === 'none' || key === '0';
+}
+
+function isBlockedLaneOnly(rows) {
+  return rows.every(row => row.lane === 'blocked');
+}
+
+function isAlertableBoardGroup(merged, rows) {
+  const state = clean(merged.state, 80).toLowerCase();
+  if (state === 'waiting') return false;
+  if (isBlockedLaneOnly(rows) && state === 'blocked' && isUnrunEpoch(merged.epoch)) return false;
+  return true;
+}
+
 function boardAlertRows(snapshot) {
   const groups = new Map();
   for (const row of [...collectNeedsRows(snapshot), ...collectBoardExplorer(snapshot)]) {
@@ -348,7 +365,12 @@ function boardAlertRows(snapshot) {
     if (!groups.has(taskId)) groups.set(taskId, []);
     groups.get(taskId).push(row);
   }
-  return [...groups.entries()].map(([taskId, rows]) => mergeBoardAlertGroup(taskId, rows));
+  const merged = [];
+  for (const [taskId, rows] of groups.entries()) {
+    const alert = mergeBoardAlertGroup(taskId, rows);
+    if (isAlertableBoardGroup(alert, rows)) merged.push(alert);
+  }
+  return merged;
 }
 
 function mergeDuplicateAlert(existing, incoming) {

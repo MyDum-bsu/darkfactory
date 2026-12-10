@@ -410,7 +410,7 @@ function missionSnapshot(extraReady = false) {
         ready: extraReady
           ? [{ id: '3', title: 'Ready card', state: 'ready' }, { id: '4', title: 'Second ready', state: 'ready' }]
           : [{ id: '3', title: 'Ready card', state: 'ready' }],
-        blocked: [{ id: '5', title: 'Blocked card', state: 'blocked', blocked: { kind: 'dependency', dependency: '3' } }],
+        blocked: [{ id: '5', title: 'Blocked card', state: 'blocked', epoch: 1, blocked: { kind: 'dependency', dependency: '3' } }],
         completed: [],
       },
     }] },
@@ -731,4 +731,115 @@ test('seedTopicRoutes binds configured numeric topics once and mission pin skips
     project: 'lh-coach', status: 'skipped', reason: 'mission_topic_unbound',
   });
   assert.equal(refreshed.errors.some(row => ['darkfactory', 'lh-coach'].includes(row.project)), false);
+});
+
+test('snapshotAlerts filters waiting and unrun parked lanes.blocked tasks while preserving active and owner alerts', () => {
+  const snapshot = {
+    needsYou: [
+      { taskId: '105', state: 'waiting', project: 'darkfactory', title: 'Waiting in needsYou' },
+      { taskId: '306', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'Needs you blocked epoch 0' },
+      { taskId: '307', project: 'darkfactory', title: 'Shared blocked lane and needsYou', prompt: 'Owner input needed' },
+    ],
+    needsOwner: [
+      { task_id: '104', state: 'waiting', epoch: 1, project: 'darkfactory', title: 'Waiting in needsOwner' },
+      { task_id: '305', state: 'awaiting_answer', epoch: null, project: 'darkfactory', title: 'Owner question' },
+    ],
+    fleetTelemetry: {
+      anomalies: [{ kind: 'disk_pressure', host: 'worker-1', message: 'Disk above threshold' }],
+    },
+    finops: {
+      alerts: [{ resourceId: 'vm-1', code: 'idle_vm', message: 'Idle VM detected' }],
+    },
+    boardExplorer: {
+      projects: [{
+        id: 'darkfactory',
+        lanes: {
+          running: [],
+          ready: [],
+          completed: [],
+          blocked: [
+            { id: '101', state: 'waiting', epoch: 0, title: 'DAG waiting epoch 0' },
+            { id: '102', state: ' WAITING ', epoch: 2, title: 'Uppercase waiting with epoch' },
+            { id: '201', state: 'blocked', epoch: 0, title: 'Parked epoch 0' },
+            { id: '202', state: 'blocked', epoch: '0', title: 'Parked string zero' },
+            { id: '203', state: 'blocked', epoch: null, title: 'Parked null epoch' },
+            { id: '204', state: 'blocked', title: 'Parked undefined epoch' },
+            { id: '205', state: 'blocked', epoch: '', title: 'Parked empty epoch' },
+            { id: '206', state: 'blocked', epoch: 'none', title: 'Parked none epoch' },
+            { id: '207', state: 'BLOCKED', epoch: 'NONE', title: 'Parked uppercase NONE' },
+            { id: '208', epoch: 0, title: 'Parked implicit blocked state' },
+            { id: '301', state: 'blocked', epoch: 1, title: 'Active blocked epoch 1' },
+            { id: '302', state: 'blocked', epoch: 3, title: 'Active blocked epoch 3' },
+            { id: '303', state: 'awaiting_answer', epoch: 0, title: 'Awaiting answer in blocked lane' },
+            { id: '307', state: 'blocked', epoch: 0, title: 'Shared blocked lane and needsYou' },
+          ],
+          needsOwner: [
+            { id: '103', state: 'waiting', epoch: 1, title: 'Waiting in needsOwner lane' },
+            { id: '304', state: 'blocked', epoch: 0, title: 'Needs owner lane epoch 0' },
+          ],
+        },
+      }],
+    },
+  };
+
+  const alerts = snapshotAlerts(snapshot);
+  const byId = new Map(alerts.map(alert => [alert.taskId, alert]));
+
+  for (const ignoredId of ['101', '102', '103', '104', '105', '201', '202', '203', '204', '205', '206', '207', '208']) {
+    assert.equal(byId.has(ignoredId), false, `expected task ${ignoredId} to be filtered out`);
+  }
+
+  assert.deepEqual([...byId.keys()].sort(), [
+    '301', '302', '303', '304', '305', '306', '307', 'finops:vm-1', 'host:worker-1',
+  ]);
+  assert.equal(byId.get('301').epochKey, '1');
+  assert.equal(byId.get('301').state, 'blocked');
+  assert.equal(byId.get('302').epochKey, '3');
+  assert.equal(byId.get('303').state, 'awaiting_answer');
+  assert.equal(byId.get('304').state, 'blocked');
+  assert.equal(byId.get('305').state, 'awaiting_answer');
+  assert.equal(byId.get('306').state, 'blocked');
+  assert.equal(byId.get('307').state, 'blocked');
+});
+
+test('processSnapshot emits neither Alert nor Resolved noise for waiting or unrun parked blocked tasks', async t => {
+  const dir = await tempdir(t);
+  const dbPath = join(dir, 'bridge.db');
+  const store = openStore(dbPath, identity);
+  t.after(() => store.close());
+  store.bindTopic('darkfactory', group, 901);
+  store.bindTopic('alerts', group, 899);
+
+  const router = createAlertsRouter({ now: () => fixedNow });
+  const parkedSnapshot = {
+    needsYou: [],
+    needsOwner: [],
+    boardExplorer: {
+      projects: [{
+        id: 'darkfactory',
+        lanes: {
+          running: [],
+          ready: [],
+          needsOwner: [],
+          completed: [],
+          blocked: [
+            { id: '401', state: 'waiting', epoch: 0, title: 'Waiting task' },
+            { id: '402', state: 'blocked', epoch: 0, title: 'Unrun parked zero' },
+            { id: '403', state: 'blocked', epoch: null, title: 'Unrun parked null' },
+            { id: '404', state: 'blocked', epoch: 'none', title: 'Unrun parked none' },
+          ],
+        },
+      }],
+    },
+  };
+
+  assert.deepEqual(router.processSnapshot(store, parkedSnapshot), { sent: 0, resolved: 0, active: 0, errors: [] });
+  const clearedSnapshot = {
+    needsYou: [],
+    needsOwner: [],
+    boardExplorer: { projects: [{ id: 'darkfactory', lanes: { running: [], ready: [], needsOwner: [], blocked: [], completed: [] } }] },
+  };
+  assert.deepEqual(router.processSnapshot(store, clearedSnapshot), { sent: 0, resolved: 0, active: 0, errors: [] });
+  assert.equal(outbox(dbPath, 'sendMessage').length, 0);
+  assert.equal(rows(dbPath, 'SELECT * FROM alert_dedupe').length, 0);
 });
