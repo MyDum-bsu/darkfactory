@@ -323,7 +323,10 @@ test('promoteProject validates spec and fails closed before calling any dependen
     { name: 'proj', repoDir: '/repo', pushBranch: 'release@{x' },
     { name: 'proj', repoDir: '/repo', pushBranch: '@' },
     { name: 'proj', repoDir: '/repo', pushBranch: 'HEAD' },
-    { name: 'proj', repoDir: '/repo', targetBranch: '+main' },
+    { name: 'proj', repoDir: '/repo', targetBranch: '+main', pushAllowed: true },
+    { name: 'proj', repoDir: '/repo', targetBranch: 'main..other' },
+    { name: 'proj', repoDir: '/repo', targetBranch: 'bad ref' },
+    { name: 'proj', repoDir: '/repo', targetBranch: 42 },
     { name: 'proj', repoDir: '/repo', pushAllowed: 'true' },
     { name: 'proj', repoDir: '/repo', deployCmd: '   ' },
     { name: 'proj', repoDir: '/repo', smokeCmd: [] },
@@ -378,6 +381,60 @@ test('promoteProject accepts a fully qualified refs/heads targetBranch for local
   }, deps);
   assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: OLD_SHA, timestamp: FIXED_NOW() });
   assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject accepts a plus-prefixed targetBranch for local-only up_to_date when push is disabled', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({
+    targetBranch: '+topic',
+    integrationRef: '+topic',
+    oldSha: OLD_SHA,
+    newSha: OLD_SHA,
+  });
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    targetBranch: '+topic',
+    integrationRef: '+topic',
+    pushBranch: 'main',
+    pushAllowed: false,
+  }, deps);
+  assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: OLD_SHA, timestamp: FIXED_NOW() });
+  assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject promotes a plus-prefixed targetBranch locally without pushing when push is disabled', async () => {
+  const env = createMockEnv({ targetBranch: '+topic' });
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    targetBranch: '+topic',
+  }, env.deps);
+  assert.equal(res.status, 'promoted');
+  assert.equal(env.gitCalls.some(c => c.args[0] === 'push'), false);
+  assert.deepEqual(env.gitCalls.find(c => c.args[0] === 'checkout').args, ['checkout', '+topic']);
+});
+
+test('promoteProject rejects a plus-prefixed targetBranch when push is enabled even if refs already match', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({
+    targetBranch: '+topic',
+    integrationRef: '+topic',
+    oldSha: OLD_SHA,
+    newSha: OLD_SHA,
+  });
+  await assert.rejects(
+    () => promoteProject({
+      name: 'df',
+      repoDir: '/repo',
+      targetBranch: '+topic',
+      integrationRef: '+topic',
+      pushBranch: 'main',
+      pushAllowed: true,
+    }, deps),
+    { code: 'invalid_spec' },
+  );
+  assert.equal(gitCalls.length, 0);
   assert.equal(cmdCalls.length, 0);
 });
 
@@ -955,6 +1012,78 @@ test('real git resolves a fully qualified refs/heads targetBranch as up_to_date 
     integrationRef: 'refs/heads/main',
   }, { now: FIXED_NOW });
   assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: sha1, timestamp: FIXED_NOW() });
+});
+
+test('real git resolves a plus-prefixed targetBranch as up_to_date when push is disabled', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'df-auto-promote-plus-local-uptodate-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  spawnSync('git', ['init', '-b', 'main', repo], { encoding: 'utf8' });
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'app.txt'), 'v1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v1');
+  writeFileSync(join(repo, 'app.txt'), 'v2\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v2');
+  const sha2 = git('rev-parse', 'HEAD');
+  git('branch', '+topic', sha2);
+
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: repo,
+    targetBranch: '+topic',
+    integrationRef: '+topic',
+    pushBranch: 'main',
+    pushAllowed: false,
+  }, { now: FIXED_NOW });
+  assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: sha2, timestamp: FIXED_NOW() });
+});
+
+test('real git fast-forwards a plus-prefixed targetBranch locally when push is disabled', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'df-auto-promote-plus-local-promote-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  spawnSync('git', ['init', '-b', 'main', repo], { encoding: 'utf8' });
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'app.txt'), 'v1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v1');
+  const sha1 = git('rev-parse', 'HEAD');
+  git('branch', '+topic', sha1);
+
+  git('checkout', '-b', 'darkfactory/integration');
+  writeFileSync(join(repo, 'app.txt'), 'v2\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v2');
+  const sha2 = git('rev-parse', 'HEAD');
+  git('checkout', 'main');
+
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: repo,
+    targetBranch: '+topic',
+    pushAllowed: false,
+  }, { now: FIXED_NOW });
+  assert.equal(res.status, 'promoted');
+  assert.equal(res.oldSha, sha1);
+  assert.equal(res.newSha, sha2);
+  assert.equal(git('rev-parse', '+topic'), sha2);
+  assert.equal(git('rev-parse', 'main'), sha1);
 });
 
 test('CLI treats deferred_fetch_unreachable as non-blocking', t => {

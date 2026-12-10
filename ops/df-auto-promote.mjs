@@ -120,7 +120,9 @@ function normalizeSpec(spec) {
   if (typeof spec.name !== 'string' || !spec.name.trim()) throw invalidSpec('name is required');
   if (typeof spec.repoDir !== 'string' || !spec.repoDir.trim()) throw invalidSpec('repoDir is required');
   if (spec.pushAllowed !== undefined && typeof spec.pushAllowed !== 'boolean') throw invalidSpec('pushAllowed must be a boolean');
-  const targetBranch = validateGitRef(spec.targetBranch ?? 'main', 'targetBranch');
+  const pushAllowed = spec.pushAllowed ?? false;
+  const targetBranchInput = spec.targetBranch ?? 'main';
+  const targetBranch = pushAllowed ? validateGitRef(targetBranchInput, 'targetBranch') : validateGitToken(targetBranchInput, 'targetBranch');
   return {
     name: spec.name.trim(),
     repoDir: spec.repoDir.trim(),
@@ -132,7 +134,7 @@ function normalizeSpec(spec) {
     fetchRemote: spec.fetchRemote == null ? null : validateGitToken(spec.fetchRemote, 'fetchRemote'),
     pushRemote: validateGitToken(spec.pushRemote ?? 'origin', 'pushRemote'),
     pushBranch: spec.pushBranch == null ? targetBranch : validateGitBranch(spec.pushBranch, 'pushBranch'),
-    pushAllowed: spec.pushAllowed ?? false,
+    pushAllowed,
   };
 }
 
