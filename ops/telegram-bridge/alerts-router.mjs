@@ -251,6 +251,62 @@ function rowChannel(row) {
   return row?.channel ?? labels.channel ?? null;
 }
 
+function hasText(value) {
+  return typeof value === 'string' && Boolean(value.trim());
+}
+
+function plainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function structuredObject(value) {
+  if (plainObject(value)) return value;
+  if (!hasText(value)) return null;
+  try {
+    const parsed = JSON.parse(value);
+    return plainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function objectQuestionEvidence(value) {
+  const obj = structuredObject(value);
+  if (!obj) return false;
+  return [obj.question, obj.prompt, obj.question_id, obj.questionId].some(hasText);
+}
+
+function blockedQuestionEvidence(value) {
+  const blocked = structuredObject(value);
+  if (!blocked) return false;
+  if (clean(blocked.kind, 80).toLowerCase() === 'needs_input') return true;
+  return objectQuestionEvidence(blocked) || objectQuestionEvidence(blocked.reason);
+}
+
+function actionQuestionEvidence(action) {
+  if (!plainObject(action)) return false;
+  return clean(action.type, 80).toLowerCase() === 'answer' ||
+    [action.questionId, action.question_id].some(hasText);
+}
+
+function rowHasOwnerQuestion(row, lane) {
+  if (lane === 'needsOwner') return true;
+  const kind = clean(row.kind, 80).toLowerCase();
+  if (kind === 'question' || kind === 'needs_input') return true;
+  if (actionQuestionEvidence(row.action)) return true;
+  if ([row.questionId, row.question_id, row.cli].some(hasText)) return true;
+  if (Array.isArray(row.options) && row.options.some(hasText)) return true;
+  if (blockedQuestionEvidence(row.blocked)) return true;
+  const questionObj = structuredObject(row.question);
+  return questionObj ? objectQuestionEvidence(questionObj) : hasText(row.question);
+}
+
+function questionText(value) {
+  const obj = structuredObject(value);
+  if (obj) return [obj.prompt, obj.question].find(hasText) ?? null;
+  return hasText(value) ? value : null;
+}
+
 function collectBoardExplorer(snapshot) {
   const rows = [];
   for (const project of Array.isArray(snapshot?.boardExplorer?.projects) ? snapshot.boardExplorer.projects : []) {
@@ -259,6 +315,7 @@ function collectBoardExplorer(snapshot) {
         rows.push({
           source: 'boardExplorer',
           lane,
+          ownerQuestion: rowHasOwnerQuestion(task, lane),
           taskId: task.id,
           epoch: task.epoch,
           state: task.state ?? lane,
@@ -267,7 +324,7 @@ function collectBoardExplorer(snapshot) {
           channel: task.channel,
           labels: task.labels,
           title: task.title,
-          message: task.reason ?? task.question ?? task.title,
+          message: task.reason ?? questionText(task.question) ?? task.title,
         });
       }
     }
@@ -283,6 +340,7 @@ function collectNeedsRows(snapshot) {
       if (!row || typeof row !== 'object' || row.taskId === undefined && row.task_id === undefined) continue;
       rows.push({
         source: key,
+        ownerQuestion: rowHasOwnerQuestion(row, null),
         taskId: row.taskId ?? row.task_id,
         epoch: row.epoch,
         state: row.state,
@@ -291,7 +349,7 @@ function collectNeedsRows(snapshot) {
         channel: row.channel,
         labels: row.labels,
         title: row.title,
-        message: row.prompt ?? row.question ?? row.evidence ?? row.title,
+        message: row.prompt ?? questionText(row.question) ?? row.evidence ?? row.title,
       });
     }
   }
@@ -346,14 +404,10 @@ function isUnrunEpoch(epoch) {
   return key === 'none' || key === '0';
 }
 
-function isBlockedLaneOnly(rows) {
-  return rows.every(row => row.lane === 'blocked');
-}
-
 function isAlertableBoardGroup(merged, rows) {
   const state = clean(merged.state, 80).toLowerCase();
   if (state === 'waiting') return false;
-  if (isBlockedLaneOnly(rows) && state === 'blocked' && isUnrunEpoch(merged.epoch)) return false;
+  if (state === 'blocked' && isUnrunEpoch(merged.epoch) && !rows.some(row => row.ownerQuestion)) return false;
   return true;
 }
 

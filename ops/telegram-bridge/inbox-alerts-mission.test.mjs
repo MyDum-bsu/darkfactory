@@ -733,16 +733,55 @@ test('seedTopicRoutes binds configured numeric topics once and mission pin skips
   assert.equal(refreshed.errors.some(row => ['darkfactory', 'lh-coach'].includes(row.project)), false);
 });
 
-test('snapshotAlerts filters waiting and unrun parked lanes.blocked tasks while preserving active and owner alerts', () => {
+test('snapshotAlerts filters waiting and unrun parked tasks while preserving active and owner-question alerts', () => {
   const snapshot = {
     needsYou: [
       { taskId: '105', state: 'waiting', project: 'darkfactory', title: 'Waiting in needsYou' },
-      { taskId: '306', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'Needs you blocked epoch 0' },
-      { taskId: '307', project: 'darkfactory', title: 'Shared blocked lane and needsYou', prompt: 'Owner input needed' },
+      {
+        id: 'board:501',
+        kind: 'blocked_task',
+        severity: 'warning',
+        project: 'darkfactory',
+        taskId: '501',
+        title: 'Production parked task',
+        prompt: 'Review the blocked task.',
+        options: [],
+        evidence: 'Waiting on dependency #500',
+        action: { type: 'review' },
+      },
+      {
+        id: 'board:501b',
+        kind: 'blocked_task',
+        project: 'darkfactory',
+        taskId: '501b',
+        title: 'Production parked null epoch',
+        prompt: 'Review the blocked task.',
+        options: ['   '],
+        action: { type: 'review' },
+      },
+      {
+        id: 'board:301p',
+        kind: 'blocked_task',
+        project: 'darkfactory',
+        taskId: '301p',
+        title: 'Production active blocked epoch 2',
+        prompt: 'Review the blocked task.',
+        options: [],
+        action: { type: 'review' },
+      },
+      { taskId: '306', kind: 'question', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'NeedsYou kind question' },
+      { taskId: '307', kind: 'needs_input', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'NeedsYou kind needs_input' },
+      { taskId: '308', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'NeedsYou answer action', action: { type: 'answer' } },
+      { taskId: '309', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'NeedsYou action questionId', action: { type: 'review', questionId: 'q-309' } },
+      { taskId: '310', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'NeedsYou options', options: ['Approve', 'Reject'] },
     ],
     needsOwner: [
       { task_id: '104', state: 'waiting', epoch: 1, project: 'darkfactory', title: 'Waiting in needsOwner' },
+      { task_id: '501', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'Production parked task', question: null, evidence: 'Waiting on dependency #500', cli: null },
+      { task_id: '501b', state: 'blocked', epoch: null, project: 'darkfactory', title: 'Production parked null epoch', question: null, evidence: null, cli: null },
+      { task_id: '301p', state: 'blocked', epoch: 2, project: 'darkfactory', title: 'Production active blocked epoch 2', question: null, evidence: 'Gate failed', cli: null },
       { task_id: '305', state: 'awaiting_answer', epoch: null, project: 'darkfactory', title: 'Owner question' },
+      { task_id: '311', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'NeedsOwner cli question', cli: 'question-gate answer q-311' },
     ],
     fleetTelemetry: {
       anomalies: [{ kind: 'disk_pressure', host: 'worker-1', message: 'Disk above threshold' }],
@@ -768,10 +807,22 @@ test('snapshotAlerts filters waiting and unrun parked lanes.blocked tasks while 
             { id: '206', state: 'blocked', epoch: 'none', title: 'Parked none epoch' },
             { id: '207', state: 'BLOCKED', epoch: 'NONE', title: 'Parked uppercase NONE' },
             { id: '208', epoch: 0, title: 'Parked implicit blocked state' },
+            { id: '209', state: 'blocked', epoch: 0, title: 'Parked dependency block', blocked: { kind: 'dependency', dependency: '100' }, question: '   ' },
+            { id: '210', state: 'blocked', epoch: 0, title: 'Parked empty json question', blocked: '[]', question: '{}' },
+            { id: '211', state: 'blocked', epoch: 0, title: 'Parked malformed json blocked', blocked: 'not-json' },
+            { id: '501', state: 'blocked', title: 'Production parked task' },
+            { id: '501b', state: 'blocked', title: 'Production parked null epoch' },
             { id: '301', state: 'blocked', epoch: 1, title: 'Active blocked epoch 1' },
+            { id: '301p', state: 'blocked', title: 'Production active blocked epoch 2' },
             { id: '302', state: 'blocked', epoch: 3, title: 'Active blocked epoch 3' },
             { id: '303', state: 'awaiting_answer', epoch: 0, title: 'Awaiting answer in blocked lane' },
-            { id: '307', state: 'blocked', epoch: 0, title: 'Shared blocked lane and needsYou' },
+            { id: '502', state: 'blocked', epoch: 0, title: 'Decision needed', question: 'Choose an option', blocked: { kind: 'needs_input' } },
+            { id: '503', state: 'blocked', epoch: 0, title: 'Needs input kind only', blocked: { kind: 'needs_input' } },
+            { id: '504', state: 'blocked', epoch: 0, title: 'Needs input json string', blocked: '{"kind":"needs_input"}' },
+            { id: '505', state: 'blocked', epoch: 0, title: 'Blocked prompt evidence', blocked: { prompt: 'Pick a path' } },
+            { id: '506', state: 'blocked', epoch: 0, title: 'Blocked reason json evidence', blocked: { reason: '{"question":"Confirm release"}' } },
+            { id: '507', state: 'blocked', epoch: 0, title: 'Plain question string only', question: 'Pick a branch' },
+            { id: '508', state: 'blocked', epoch: 0, title: 'Structured question object', question: { prompt: 'Select target' } },
           ],
           needsOwner: [
             { id: '103', state: 'waiting', epoch: 1, title: 'Waiting in needsOwner lane' },
@@ -785,21 +836,30 @@ test('snapshotAlerts filters waiting and unrun parked lanes.blocked tasks while 
   const alerts = snapshotAlerts(snapshot);
   const byId = new Map(alerts.map(alert => [alert.taskId, alert]));
 
-  for (const ignoredId of ['101', '102', '103', '104', '105', '201', '202', '203', '204', '205', '206', '207', '208']) {
+  for (const ignoredId of [
+    '101', '102', '103', '104', '105',
+    '201', '202', '203', '204', '205', '206', '207', '208', '209', '210', '211',
+    '501', '501b',
+  ]) {
     assert.equal(byId.has(ignoredId), false, `expected task ${ignoredId} to be filtered out`);
   }
 
   assert.deepEqual([...byId.keys()].sort(), [
-    '301', '302', '303', '304', '305', '306', '307', 'finops:vm-1', 'host:worker-1',
+    '301', '301p', '302', '303', '304', '305', '306', '307', '308', '309', '310', '311',
+    '502', '503', '504', '505', '506', '507', '508',
+    'finops:vm-1', 'host:worker-1',
   ]);
   assert.equal(byId.get('301').epochKey, '1');
   assert.equal(byId.get('301').state, 'blocked');
+  assert.equal(byId.get('301p').epochKey, '2');
   assert.equal(byId.get('302').epochKey, '3');
   assert.equal(byId.get('303').state, 'awaiting_answer');
   assert.equal(byId.get('304').state, 'blocked');
   assert.equal(byId.get('305').state, 'awaiting_answer');
-  assert.equal(byId.get('306').state, 'blocked');
-  assert.equal(byId.get('307').state, 'blocked');
+  assert.equal(byId.get('502').state, 'blocked');
+  assert.equal(byId.get('502').epochKey, '0');
+  assert.equal(byId.get('502').message, 'Choose an option');
+  assert.equal(byId.get('508').message, 'Select target');
 });
 
 test('processSnapshot emits neither Alert nor Resolved noise for waiting or unrun parked blocked tasks', async t => {
@@ -812,8 +872,23 @@ test('processSnapshot emits neither Alert nor Resolved noise for waiting or unru
 
   const router = createAlertsRouter({ now: () => fixedNow });
   const parkedSnapshot = {
-    needsYou: [],
-    needsOwner: [],
+    needsYou: [
+      {
+        id: 'board:405',
+        kind: 'blocked_task',
+        severity: 'warning',
+        project: 'darkfactory',
+        taskId: '405',
+        title: 'Production parked task',
+        prompt: 'Review the blocked task.',
+        options: [],
+        evidence: 'Waiting on dependency',
+        action: { type: 'review' },
+      },
+    ],
+    needsOwner: [
+      { task_id: '405', state: 'blocked', epoch: 0, project: 'darkfactory', title: 'Production parked task', question: null, evidence: 'Waiting on dependency', cli: null },
+    ],
     boardExplorer: {
       projects: [{
         id: 'darkfactory',
@@ -827,6 +902,7 @@ test('processSnapshot emits neither Alert nor Resolved noise for waiting or unru
             { id: '402', state: 'blocked', epoch: 0, title: 'Unrun parked zero' },
             { id: '403', state: 'blocked', epoch: null, title: 'Unrun parked null' },
             { id: '404', state: 'blocked', epoch: 'none', title: 'Unrun parked none' },
+            { id: '405', state: 'blocked', title: 'Production parked task' },
           ],
         },
       }],
@@ -842,4 +918,26 @@ test('processSnapshot emits neither Alert nor Resolved noise for waiting or unru
   assert.deepEqual(router.processSnapshot(store, clearedSnapshot), { sent: 0, resolved: 0, active: 0, errors: [] });
   assert.equal(outbox(dbPath, 'sendMessage').length, 0);
   assert.equal(rows(dbPath, 'SELECT * FROM alert_dedupe').length, 0);
+
+  const questionSnapshot = {
+    needsYou: [],
+    needsOwner: [],
+    boardExplorer: {
+      projects: [{
+        id: 'darkfactory',
+        lanes: {
+          running: [],
+          ready: [],
+          needsOwner: [],
+          completed: [],
+          blocked: [
+            { id: '502', state: 'blocked', epoch: 0, title: 'Decision needed', question: 'Choose an option', blocked: { kind: 'needs_input' } },
+          ],
+        },
+      }],
+    },
+  };
+  assert.deepEqual(router.processSnapshot(store, questionSnapshot), { sent: 1, resolved: 0, active: 1, errors: [] });
+  assert.equal(outbox(dbPath, 'sendMessage').length, 1);
+  assert.match(outbox(dbPath, 'sendMessage')[0].params.text, /Choose an option/);
 });
