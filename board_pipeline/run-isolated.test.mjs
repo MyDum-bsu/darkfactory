@@ -2311,3 +2311,493 @@ test('P1 #1: run-isolated wires allowSameFamily into workerSelector and advanceQ
   assert.equal(seen.length, 1);
   assert.equal(seen[0].allowSameFamily, true);
 });
+
+test('candidateResume: synthetic resumed thread IDs satisfy stopped-worker invariants and transport wiring', async () => {
+  const mod = await import('./run-isolated.mjs');
+  const { resumedCandidateThreadId } = await import('./candidate-resume.mjs');
+  assert.equal(typeof mod.stopWorkerThreadSafe, 'function');
+  assert.equal(typeof mod.buildResumableWorkerTransport, 'function');
+
+  const resumedTid = resumedCandidateThreadId('247519', '9de99553-6f93-421b-b7fc-dd73333671ad');
+  let stopCalls = 0;
+  const stopSpy = async tid => {
+    stopCalls++;
+    return { stopped: tid === 'thr_ok' };
+  };
+
+  assert.deepEqual(await mod.stopWorkerThreadSafe(resumedTid, stopSpy), { stopped: true });
+  assert.equal(stopCalls, 0);
+  assert.deepEqual(await mod.stopWorkerThreadSafe('thr_ok', stopSpy), { stopped: true });
+  assert.equal(stopCalls, 1);
+  assert.deepEqual(await mod.stopWorkerThreadSafe('thr_fail', stopSpy), { stopped: false });
+  assert.equal(await mod.stopWorkerThreadSafe('', stopSpy), null);
+  assert.equal(await mod.stopWorkerThreadSafe('thr_ok', null), null);
+  assert.equal(await mod.stopWorkerThreadSafe('thr_err', async () => { throw new Error('boom'); }), null);
+
+  // bb transport wrapper skips stop for synthetic resumed thread IDs
+  let bbStopCalls = 0;
+  const legacyBb = {
+    async stop(tid) {
+      bbStopCalls++;
+      return { stopped: tid === 'thr_real' };
+    },
+  };
+  const wrappedBb = mod.buildResumableWorkerTransport({ kind: 'bb', bbTransport: legacyBb });
+  assert.deepEqual(await wrappedBb.stop(resumedTid), { stopped: true });
+  assert.equal(bbStopCalls, 0);
+  assert.deepEqual(await wrappedBb.stop('thr_real'), { stopped: true });
+  assert.equal(bbStopCalls, 1);
+
+  // hc transport wrapper skips stop and retire on resumed freshRework, preserves normal retire
+  const retireCalls = [];
+  const spawnCalls = [];
+  const hcStopCalls = [];
+  const runtime = {
+    probeAvailability: async () => ({ status: 'available' }),
+    spawn: async input => { spawnCalls.push(input); return { runtimeId: input.runtimeId }; },
+    retire: async input => { retireCalls.push(input); },
+    feedback: async () => ({ delivered: true, started: true, turn: 1 }),
+    observe: async () => ({ state: 'idle', turn: 1 }),
+    stop: async input => { hcStopCalls.push(input); return { stopped: true }; },
+  };
+  const hcTransport = mod.buildResumableWorkerTransport({
+    kind: 'hc',
+    policy: { bb: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' }, route: { worktree: '/wt' } },
+    runtime,
+    bbTransport: {},
+    worktree: '/wt',
+    prepareSpawn: async () => '/tmp/prompt.md',
+    prepareFeedback: async () => 'feedback',
+    guardRework: async () => {},
+  });
+  assert.deepEqual(await hcTransport.stop(resumedTid), { stopped: true });
+  assert.equal(hcStopCalls.length, 0);
+  assert.deepEqual(await hcTransport.stop('df-247519-0123456789'), { stopped: true });
+  assert.equal(hcStopCalls.length, 1);
+
+  const attempt = { task_id: '247519', epoch: 1, attempt_id: '9de99553-6f93-421b-b7fc-dd73333671ad' };
+  const expectedRuntimeId = deterministicRuntimeId('hc', attempt.task_id, attempt.attempt_id);
+  const freshFromResume = await hcTransport.freshRework({
+    attempt: { ...attempt, bb_thread_id: resumedTid },
+    reason: 'local_checks_failed',
+    sha: 'a'.repeat(40),
+    evidence: {},
+  });
+  assert.deepEqual(freshFromResume, { threadId: expectedRuntimeId });
+  assert.equal(retireCalls.length, 0);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].runtimeId, expectedRuntimeId);
+
+  const freshNormal = await hcTransport.freshRework({
+    attempt: { ...attempt, bb_thread_id: expectedRuntimeId },
+    reason: 'review_verdict:REVIEW_BLOCKED',
+    sha: 'b'.repeat(40),
+    evidence: {},
+  });
+  assert.deepEqual(freshNormal, { threadId: expectedRuntimeId });
+  assert.equal(retireCalls.length, 1);
+  assert.equal(retireCalls[0].runtimeId, expectedRuntimeId);
+
+  // Source wiring checks in run-isolated.mjs
+  const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
+  assert.match(source, /createResumableCandidateStore\(root\)/);
+  assert.match(source, /candidateResume:\s*candidateResumePort/);
+  assert.match(source, /stopWorkerThreadSafe\(threadId, bb\.stop\)/);
+  assert.match(source, /buildResumableWorkerTransport\(/);
+  assert.match(source, /handleDaemonTick\(/);
+});
+
+test('candidateResume: createCandidateResumePort validates, checks git ancestry, consumes, checks out, writes writer-proof, and fails closed', async t => {
+  const mod = await import('./run-isolated.mjs');
+  const { createResumableCandidateStore, resumedCandidateThreadId } = await import('./candidate-resume.mjs');
+  assert.equal(typeof mod.createCandidateResumePort, 'function');
+
+  const dir = await mkdtemp(join(tmpdir(), 'df-resume-port-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tree = join(dir, 'repo');
+  const root = join(dir, 'state');
+  await mkdir(tree, { recursive: true });
+  await mkdir(root, { recursive: true, mode: 0o700 });
+
+  const git = async (...args) => (await exec('git', ['-C', tree, ...HARDENED_GIT_CONFIG, ...args], {
+    env: {
+      ...mod.controllerGitEnv(),
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.org',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.org',
+    },
+  })).stdout.trim();
+
+  await git('init', '-b', 'slot-branch');
+  await writeFile(join(tree, 'a.mjs'), 'export const a = 1;\n');
+  await git('add', 'a.mjs');
+  await git('commit', '-m', 'base');
+  const baseSha = await git('rev-parse', 'HEAD');
+
+  await writeFile(join(tree, 'a.mjs'), 'export const a = 2;\n');
+  await git('add', 'a.mjs');
+  await git('commit', '-m', 'candidate');
+  const candidateSha = await git('rev-parse', 'HEAD');
+  await git('update-ref', 'refs/darkfactory/held/247519/att-1', candidateSha);
+
+  // Create an unrelated orphan commit not descending from baseSha
+  await git('checkout', '--orphan', 'orphan-branch');
+  await writeFile(join(tree, 'orphan.txt'), 'orphan\n');
+  await git('add', 'orphan.txt');
+  await git('commit', '-m', 'orphan');
+  const orphanSha = await git('rev-parse', 'HEAD');
+
+  // Reset slot-branch back to baseSha and leave an untracked file to prove clean -fd
+  await git('checkout', '-B', 'slot-branch', baseSha);
+  await git('clean', '-fd');
+  await writeFile(join(tree, 'untracked.tmp'), 'dirty');
+
+  const specText = [
+    '# Spec',
+    '```invariant-spec',
+    JSON.stringify({
+      property: 'Preserves candidate SHA',
+      domain: 'Resumable infra holds',
+      oracle: 'Tests pass',
+      tests: ['board_pipeline/run-isolated.test.mjs'],
+    }),
+    '```',
+  ].join('\n');
+  const specDigest = sha256(specText);
+  const policyDigest = '3'.repeat(64);
+  const allowedPaths = 'a.mjs';
+  const contract = { spec_digest: specDigest, policy_digest: policyDigest, allowed_paths: allowedPaths, specText };
+  const store = createResumableCandidateStore(root);
+  await store.save({
+    taskId: '247519',
+    attemptId: 'att-1',
+    epoch: 1,
+    candidateSha,
+    baseSha,
+    specDigest,
+    policyDigest,
+    allowedPaths,
+    reason: 'provider_quota_exhausted',
+    heldRef: 'refs/darkfactory/held/247519/att-1',
+    resumedCount: 0,
+  });
+
+  const route = { worktree: tree, base: baseSha, checkProfile: 'unit', finish: 'verified' };
+  let branchName = 'slot-branch';
+  const port = mod.createCandidateResumePort({
+    store,
+    tree,
+    root,
+    getRoute: () => route,
+    getBranch: () => branchName,
+    git,
+    operatorBrief: 'Operator brief',
+    reviewSpec: 'Review spec',
+  });
+
+  // Missing invariant-spec fails closed without consuming resume count or changing branch HEAD
+  const badBriefPort = mod.createCandidateResumePort({
+    store,
+    tree,
+    root,
+    getRoute: () => route,
+    getBranch: () => branchName,
+    git,
+    operatorBrief: 'No invariant block',
+    reviewSpec: 'Review spec',
+  });
+  const badSpecText = 'No invariant block';
+  const badSpecRes = await badBriefPort.prepare({
+    taskId: '247519',
+    attemptId: 'att-bad',
+    epoch: 2,
+    baseSha,
+    contract: { ...contract, spec_digest: sha256(badSpecText), specText: badSpecText },
+    allowedPaths,
+  });
+  assert.equal(badSpecRes.ok, false);
+  assert.equal((await store.load('247519')).resumed_count, 0);
+
+  // Missing slot branch fails closed
+  branchName = '';
+  const noBranchRes = await port.prepare({ taskId: '247519', attemptId: 'att-2', epoch: 2, baseSha, contract, allowedPaths });
+  assert.deepEqual(noBranchRes, { ok: false, reason: 'slot_branch_missing' });
+  branchName = 'slot-branch';
+
+  // Valid prepare succeeds, consumes, checks out cleanly, writes writer-proof
+  const okRes = await port.prepare({
+    taskId: '247519',
+    attemptId: 'att-2',
+    epoch: 2,
+    baseSha,
+    contract,
+    allowedPaths,
+  });
+  assert.deepEqual(okRes, {
+    ok: true,
+    candidateSha,
+    threadId: resumedCandidateThreadId('247519', 'att-2'),
+    priorReason: 'provider_quota_exhausted',
+    resumedCount: 1,
+  });
+  assert.equal(await git('rev-parse', 'HEAD'), candidateSha);
+  assert.equal(await git('branch', '--show-current'), 'slot-branch');
+  assert.equal(await git('status', '--porcelain=v1', '--untracked-files=all'), '');
+  const writerProof = JSON.parse(readFileSync(join(root, 'writer-proof-att-2-2.json'), 'utf8'));
+  assert.equal(writerProof.base_sha, baseSha);
+  assert.equal(writerProof.spec_digest, specDigest);
+  assert.equal(writerProof.property, 'Preserves candidate SHA');
+  assert.equal((await store.load('247519')).resumed_count, 1);
+
+  // Non-descendant orphan commit fails closed
+  await store.save({
+    taskId: '247520',
+    attemptId: 'att-o',
+    epoch: 1,
+    candidateSha: orphanSha,
+    baseSha,
+    specDigest,
+    policyDigest,
+    allowedPaths,
+    reason: 'local_checks_error:oom',
+    resumedCount: 0,
+  });
+  const orphanRes = await port.prepare({
+    taskId: '247520',
+    attemptId: 'att-o2',
+    epoch: 2,
+    baseSha,
+    contract,
+    allowedPaths,
+  });
+  assert.deepEqual(orphanRes, { ok: false, reason: 'candidate_not_descendant_of_base' });
+
+  // Non-existent / non-commit SHA fails closed
+  await store.save({
+    taskId: '247521',
+    attemptId: 'att-m',
+    epoch: 1,
+    candidateSha: 'f'.repeat(40),
+    baseSha,
+    specDigest,
+    policyDigest,
+    allowedPaths,
+    reason: 'review_error:503',
+    resumedCount: 0,
+  });
+  const missingRes = await port.prepare({
+    taskId: '247521',
+    attemptId: 'att-m2',
+    epoch: 2,
+    baseSha,
+    contract,
+    allowedPaths,
+  });
+  assert.deepEqual(missingRes, { ok: false, reason: 'candidate_commit_missing' });
+
+  // Failure during checkout/clean restores baseSha and returns ok: false without throwing
+  await git('checkout', '-B', 'slot-branch', baseSha);
+  const failingGitCalls = [];
+  const failingPort = mod.createCandidateResumePort({
+    store,
+    tree,
+    root,
+    getRoute: () => route,
+    getBranch: () => 'slot-branch',
+    git: async (...args) => {
+      failingGitCalls.push(args.join(' '));
+      if (args[0] === 'clean' && failingGitCalls.filter(c => c.startsWith('clean')).length === 1) {
+        throw new Error('clean_io_failed');
+      }
+      return git(...args);
+    },
+    operatorBrief: 'Operator brief',
+    reviewSpec: 'Review spec',
+  });
+  const failCleanRes = await failingPort.prepare({
+    taskId: '247519',
+    attemptId: 'att-3',
+    epoch: 3,
+    baseSha,
+    contract,
+    allowedPaths,
+  });
+  assert.deepEqual(failCleanRes, { ok: false, reason: 'clean_io_failed' });
+  assert.equal(await git('rev-parse', 'HEAD'), baseSha);
+});
+
+test('candidateResume: syncResumableCandidateOnClose and handleDaemonTick save infra holds and clear on done or non-infra hold', async t => {
+  const mod = await import('./run-isolated.mjs');
+  const { createResumableCandidateStore, resumedCandidateThreadId } = await import('./candidate-resume.mjs');
+  assert.equal(typeof mod.syncResumableCandidateOnClose, 'function');
+  assert.equal(typeof mod.handleDaemonTick, 'function');
+
+  const dir = await mkdtemp(join(tmpdir(), 'df-resume-close-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createResumableCandidateStore(dir);
+  const baseSha = '1'.repeat(40);
+  const candidateSha = 'a'.repeat(40);
+  const specDigest = '2'.repeat(64);
+  const policyDigest = '3'.repeat(64);
+  const route = { base: baseSha, checkProfile: 'unit' };
+
+  assert.equal(await mod.syncResumableCandidateOnClose({ store: null, phase: 'done', closedRecord: { taskId: '1' }, route }), null);
+  assert.equal(await mod.syncResumableCandidateOnClose({ store, phase: 'done', closedRecord: null, route }), null);
+
+  // Infra hold saves record with heldRef and resumedCount = 0
+  const closedInfra = {
+    taskId: '247519',
+    attemptId: 'att-1',
+    epoch: 1,
+    sha: candidateSha,
+    base_sha: baseSha,
+    reason: 'mandatory_proof_error:docker_cleanup_timeout',
+    contract: { spec_digest: specDigest, policy_digest: policyDigest, allowed_paths: 'a.mjs', repo_id: 'darkfactory' },
+  };
+  const saved1 = await mod.syncResumableCandidateOnClose({ store, phase: 'hold', closedRecord: closedInfra, route });
+  assert.ok(saved1);
+  assert.equal(saved1.resumed_count, 0);
+  assert.equal(saved1.held_ref, 'refs/darkfactory/held/247519/att-1');
+
+  // Re-saving when closedRecord omits resumedCount carries forward prior store resumed_count
+  await store.consume('247519', { baseSha, specDigest, policyDigest, allowedPaths: 'a.mjs' });
+  const saved2 = await mod.syncResumableCandidateOnClose({
+    store,
+    phase: 'hold',
+    closedRecord: { ...closedInfra, attemptId: 'att-2', epoch: 2, reason: 'provider_quota_exhausted' },
+    route,
+  });
+  assert.equal(saved2.resumed_count, 1);
+
+  // Explicit resumedCount on closedRecord overrides store lookup
+  const saved3 = await mod.syncResumableCandidateOnClose({
+    store,
+    phase: 'hold',
+    closedRecord: { ...closedInfra, attemptId: 'att-3', epoch: 3, resumedCount: 2, reason: 'l2_review_infra_error' },
+    route,
+  });
+  assert.equal(saved3.resumed_count, 2);
+
+  // Non-infra hold clears stored record
+  await mod.syncResumableCandidateOnClose({
+    store,
+    phase: 'hold',
+    closedRecord: { ...closedInfra, reason: 'l1_rework_loop' },
+    route,
+  });
+  assert.equal(await store.load('247519'), null);
+
+  // Done clears stored record
+  await mod.syncResumableCandidateOnClose({ store, phase: 'hold', closedRecord: closedInfra, route });
+  assert.ok(await store.load('247519'));
+  await mod.syncResumableCandidateOnClose({ store, phase: 'done', closedRecord: { ...closedInfra, reason: undefined }, route });
+  assert.equal(await store.load('247519'), null);
+
+  // handleDaemonTick covers non-terminal, release_ready, pinned task, queue infra-hold, queue done, errors
+  const origExitCode = process.exitCode;
+  t.after(() => { process.exitCode = origExitCode; });
+  const makeCtx = (overrides = {}) => {
+    let savedState = overrides.record ?? closedInfra;
+    const calls = { observed: 0, finishedWorker: 0, released: [], distill: 0, telemetry: 0, reset: 0, git: [], saved: [] };
+    const ctx = {
+      observeTick: () => { calls.observed++; },
+      releasePort: undefined,
+      finishTerminalWorker: async result => {
+        calls.finishedWorker++;
+        return mod.stopWorkerThreadSafe(result.threadId, async () => ({ stopped: true }));
+      },
+      route,
+      workerStoppedEvidence: (tid, out) => !tid || out?.stopped === true,
+      liveThreadId: null,
+      scoped: { release: async info => { calls.released.push(info); } },
+      state: {
+        load: async () => savedState,
+        save: async val => { calls.saved.push(val); savedState = val; },
+      },
+      distillClosedAttempt: async () => { calls.distill++; },
+      finishTelemetry: async () => { calls.telemetry++; },
+      git: async (...args) => {
+        calls.git.push(args.join(' '));
+        if (args[0] === 'branch') return 'slot-branch';
+        if (args[0] === 'rev-parse') return candidateSha;
+        return '';
+      },
+      p: { profiles: { unit: { branch: 'slot-branch' } } },
+      candidateResumeStore: store,
+      onQueueReset: () => { calls.reset++; },
+      ...overrides,
+    };
+    return { ctx, calls };
+  };
+
+  // Non-terminal returns undefined
+  {
+    const { ctx, calls } = makeCtx();
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'working' } }), undefined);
+    assert.equal(calls.observed, 1);
+    assert.equal(calls.finishedWorker, 0);
+  }
+  // release_ready without releasePort stops daemon
+  {
+    const { ctx } = makeCtx();
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'release_ready' } }), 'stop');
+  }
+  // Pinned task done stops daemon and releases scope without setting exitCode=1
+  {
+    process.exitCode = 0;
+    const { ctx, calls } = makeCtx({ route: { ...route, taskId: '247519', repoId: 'darkfactory' } });
+    const tid = resumedCandidateThreadId('247519', 'att-1');
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'done', threadId: tid } }), 'stop');
+    assert.equal(process.exitCode, 0);
+    assert.deepEqual(calls.released, [{ taskId: '247519', repoId: 'darkfactory' }]);
+  }
+  // Pinned task hold sets exitCode=1
+  {
+    process.exitCode = 0;
+    const { ctx, calls } = makeCtx({ route: { ...route, taskId: '247519', repoId: 'darkfactory' } });
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'hold', threadId: 'thr_1' } }), 'stop');
+    assert.equal(process.exitCode, 1);
+    assert.equal(calls.released.length, 1);
+  }
+  // Queue mode infra hold pins ref, resets worktree, saves resumable candidate, clears attempt state
+  {
+    process.exitCode = 0;
+    const tid = resumedCandidateThreadId('247519', 'att-1');
+    const { ctx, calls } = makeCtx({ record: { ...closedInfra, threadId: tid } });
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'hold', threadId: tid } }), undefined);
+    assert.equal(calls.distill, 1);
+    assert.equal(calls.telemetry, 1);
+    assert.equal(calls.reset, 1);
+    assert.deepEqual(calls.saved, [null]);
+    assert.equal((await store.load('247519')).candidate_sha, candidateSha);
+  }
+  // Queue mode done clears resumable candidate
+  {
+    const { ctx, calls } = makeCtx({ record: { ...closedInfra, reason: undefined } });
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'done', threadId: 'thr_1' } }), undefined);
+    assert.equal(await store.load('247519'), null);
+    assert.equal(calls.reset, 1);
+  }
+  // Queue mode missing taskId stops with exitCode=1
+  {
+    process.exitCode = 0;
+    const { ctx } = makeCtx({ record: {} });
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'done', threadId: 'thr_1' } }), 'stop');
+    assert.equal(process.exitCode, 1);
+  }
+  // Queue mode reset failure stops with exitCode=1
+  {
+    process.exitCode = 0;
+    const { ctx } = makeCtx({ git: async () => { throw new Error('git_broken'); } });
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'hold', threadId: 'thr_1' } }), 'stop');
+    assert.equal(process.exitCode, 1);
+  }
+  // Uncertain terminal phase stops with exitCode=1
+  {
+    process.exitCode = 0;
+    const { ctx } = makeCtx();
+    assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'uncertain' } }), 'stop');
+    assert.equal(process.exitCode, 1);
+  }
+});

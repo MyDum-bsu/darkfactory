@@ -3695,3 +3695,227 @@ test("controller forwards workerSelector.allowSameFamily across pre-claim triad 
   allowed.submit(GOOD);
   assert.equal((await allowed.tick()).phase, "done");
 });
+
+test('candidateResume: valid infra-held candidate skips worker spawn, verifies directly, and settles done with and without workerSelector', async t => {
+  const { resumedCandidateThreadId } = await import('./candidate-resume.mjs');
+
+  // Without workerSelector (queue mode with contract + allowed_paths)
+  const q = await queueLab(t, { labels: { ...CONTRACT, allowed_paths: 'board_pipeline/controller.mjs' } });
+  const prepareCalls = [];
+  let expectedThreadId;
+  q.cfg.candidateResume = {
+    async prepare(input) {
+      prepareCalls.push(structuredClone(input));
+      expectedThreadId = resumedCandidateThreadId(input.taskId, input.attemptId);
+      return {
+        ok: true,
+        candidateSha: GOOD,
+        threadId: expectedThreadId,
+        priorReason: 'provider_quota_exhausted',
+        resumedCount: 1,
+      };
+    },
+  };
+
+  const t1 = await q.tick();
+  assert.equal(t1.phase, 'checking');
+  assert.equal(t1.sha, GOOD);
+  assert.equal(t1.threadId, expectedThreadId);
+  assert.equal(q.effects.spawn, 0);
+  assert.equal(q.effects.verify, 0);
+  assert.equal(prepareCalls.length, 1);
+  assert.equal(prepareCalls[0].taskId, q.headId());
+  assert.equal(prepareCalls[0].baseSha, q.route.base);
+  assert.equal(prepareCalls[0].allowedPaths, 'board_pipeline/controller.mjs');
+  assert.equal(prepareCalls[0].contract.spec_digest, CONTRACT.spec_digest);
+  assert.equal(prepareCalls[0].contract.policy_digest, CONTRACT.policy_digest);
+
+  const wal1 = await q.cfg.state.load();
+  assert.deepEqual(wal1.seenShas, [GOOD]);
+  assert.equal(wal1.checkingRecovered, false);
+  assert.equal(wal1.resumedWithoutWorker, true);
+  assert.equal(wal1.resumedCount, 1);
+  assert.deepEqual(wal1.receipt, {
+    kind: 'resume',
+    confirmed: 'candidate_resume',
+    priorReason: 'provider_quota_exhausted',
+  });
+
+  // Next tick enters recoveredChecking even with recoverInterruptedChecking omitted/false
+  const t2 = await q.tick();
+  assert.equal(t2.phase, 'done');
+  assert.equal(q.effects.spawn, 0);
+  assert.equal(q.effects.verify, 1);
+  assert.equal(q.effects.attempts[0].bb_thread_id, expectedThreadId);
+
+  // With workerSelector: pins triad before candidateResume and skips attemptSpawnWithFallback
+  const w = await lab(t);
+  let fallbackCalls = 0;
+  const primaryWorker = { provider: 'acp-devin', model: 'swe-2-1-high' };
+  const critic = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
+  const arbiter = { provider: 'pi', model: 'openai/gpt-6.2-sol' };
+  w.cfg.workerSelector = workerSelector({
+    baseWorker: primaryWorker,
+    selectWorker: () => [primaryWorker],
+    critic,
+    arbiter,
+    pinTriad: async () => ({ plan: [primaryWorker], critic, arbiter }),
+    attemptSpawnWithFallback: async () => {
+      fallbackCalls++;
+      return { outcome: 'spawned', worker: primaryWorker, threadId: 'thr_unexpected', attemptedWorkers: [] };
+    },
+  });
+  w.cfg.candidateResume = {
+    async prepare(input) {
+      return {
+        ok: true,
+        candidateSha: GOOD,
+        threadId: resumedCandidateThreadId(input.taskId, input.attemptId),
+      };
+    },
+  };
+  const wt1 = await w.tick();
+  assert.equal(wt1.phase, 'checking');
+  assert.equal(fallbackCalls, 0);
+  assert.equal(w.effects.spawn, 0);
+  const wWal = await w.cfg.state.load();
+  assert.deepEqual(wWal.executor, primaryWorker);
+  assert.deepEqual(wWal.triad, { worker: primaryWorker, critic, arbiter });
+  assert.equal(wWal.resumedCount, 1);
+  assert.equal(wWal.receipt.priorReason, null);
+  const wt2 = await w.tick();
+  assert.equal(wt2.phase, 'done');
+  assert.equal(w.effects.spawn, 0);
+  assert.equal(w.effects.verify, 1);
+
+  // Preflight failure blocks before candidateResume.prepare is ever invoked
+  const pf = await lab(t);
+  let pfResumeCalls = 0;
+  pf.cfg.preflight = async () => ({ ok: false, errorCode: 'disk_low', detail: 'no space' });
+  pf.cfg.candidateResume = {
+    async prepare() {
+      pfResumeCalls++;
+      return { ok: true, candidateSha: GOOD, threadId: 'df-resume-0123456789' };
+    },
+  };
+  const pfRes = await pf.tick();
+  assert.equal(pfRes.phase, 'hold');
+  assert.equal(pfRes.reason, 'disk_low');
+  assert.equal(pfResumeCalls, 0);
+});
+
+test('candidateResume: rework on resumed candidate triggers freshRework and clears resumedWithoutWorker', async t => {
+  const x = await lab(t);
+  const freshCalls = [];
+  const feedbackCalls = [];
+  x.cfg.bb = {
+    async spawn() { x.effects.spawn++; return { threadId: 'thr_spawn' }; },
+    async freshRework(packet) {
+      freshCalls.push(structuredClone(packet));
+      return { threadId: `thr_fresh${freshCalls.length}` };
+    },
+    async feedback(packet) {
+      feedbackCalls.push(structuredClone(packet));
+      return { confirmed: true };
+    },
+  };
+  x.cfg.candidateResume = {
+    async prepare() {
+      return {
+        ok: true,
+        candidateSha: BAD1,
+        threadId: 'df-resume-abcdef0123',
+        priorReason: 'review_error:503',
+        resumedCount: 2,
+      };
+    },
+  };
+
+  const t1 = await x.tick();
+  assert.equal(t1.phase, 'checking');
+  assert.equal(x.effects.spawn, 0);
+
+  // First verify returns rework (non-REVIEW_BLOCKED, round 1) -> must use freshRework
+  const t2 = await x.tick();
+  assert.equal(t2.phase, 'working');
+  assert.equal(t2.threadId, 'thr_fresh1');
+  assert.equal(freshCalls.length, 1);
+  assert.equal(feedbackCalls.length, 0);
+  assert.equal(freshCalls[0].sha, BAD1);
+  const walAfterFresh = await x.cfg.state.load();
+  assert.equal(walAfterFresh.resumedWithoutWorker, false);
+  assert.equal(walAfterFresh.resumedCount, 2);
+  assert.equal(walAfterFresh.turnSeq, 0);
+
+  // Subsequent rework on new SHA uses normal feedback because resumedWithoutWorker was cleared
+  x.submit(BAD2);
+  const t3 = await x.tick();
+  assert.equal(t3.phase, 'working');
+  assert.equal(freshCalls.length, 1);
+  assert.equal(feedbackCalls.length, 1);
+  assert.equal(feedbackCalls[0].sha, BAD2);
+
+  x.submit(GOOD);
+  const t4 = await x.tick();
+  assert.equal(t4.phase, 'done');
+  assert.equal(x.effects.spawn, 0);
+
+  // Non-candidate_resume checking receipt without recoverInterruptedChecking stays uncertain
+  const badWake = await lab(t);
+  await badWake.tick();
+  const bw = await badWake.cfg.state.load();
+  await badWake.cfg.state.save({
+    ...bw,
+    phase: 'checking',
+    sha: GOOD,
+    checkingRecovered: false,
+    receipt: { kind: 'resume', confirmed: 'unexpected_wake' },
+  });
+  const bwOut = await badWake.tick();
+  assert.equal(bwOut.phase, 'uncertain');
+});
+
+test('candidateResume: rejected, malformed, or throwing prepare falls back cleanly to normal worker spawn', async t => {
+  const cases = [
+    ['non-ok result', async () => ({ ok: false, reason: 'base_sha_mismatch' })],
+    ['null result', async () => null],
+    ['invalid sha', async () => ({ ok: true, candidateSha: 'not-a-sha', threadId: 'df-resume-0123456789' })],
+    ['empty threadId', async () => ({ ok: true, candidateSha: GOOD, threadId: '' })],
+    ['non-string threadId', async () => ({ ok: true, candidateSha: GOOD, threadId: 42 })],
+    ['throwing prepare', async () => { throw new Error('store_read_failed'); }],
+  ];
+
+  for (const [label, prepare] of cases) {
+    const x = await lab(t);
+    x.cfg.candidateResume = { prepare };
+    const out = await x.tick();
+    assert.equal(out.phase, 'working', `${label}: must fall back to working`);
+    assert.equal(x.effects.spawn, 1, `${label}: must spawn normal worker`);
+    const wal = await x.cfg.state.load();
+    assert.equal(wal.resumedWithoutWorker, undefined, `${label}: must not set resumedWithoutWorker`);
+  }
+
+  // Fallback with workerSelector also runs attemptSpawnWithFallback cleanly
+  const wsLab = await lab(t);
+  let fallbackCalls = 0;
+  const primaryWorker = { provider: 'acp-devin', model: 'swe-2-1-high' };
+  const critic = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
+  const arbiter = { provider: 'pi', model: 'openai/gpt-6.2-sol' };
+  wsLab.cfg.workerSelector = workerSelector({
+    baseWorker: primaryWorker,
+    selectWorker: () => [primaryWorker],
+    critic,
+    arbiter,
+    pinTriad: async () => ({ plan: [primaryWorker], critic, arbiter }),
+    attemptSpawnWithFallback: async input => {
+      fallbackCalls++;
+      const spawned = await input.spawn(input.attempt);
+      return { outcome: 'spawned', worker: primaryWorker, threadId: spawned.threadId, attemptedWorkers: [primaryWorker] };
+    },
+  });
+  wsLab.cfg.candidateResume = { prepare: async () => ({ ok: false, reason: 'resume_limit_exceeded' }) };
+  const out = await wsLab.tick();
+  assert.equal(out.phase, 'working');
+  assert.equal(fallbackCalls, 1);
+  assert.equal(wsLab.effects.spawn, 1);
+});
