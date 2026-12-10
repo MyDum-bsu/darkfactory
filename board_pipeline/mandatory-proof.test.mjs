@@ -275,3 +275,46 @@ test('mandatoryProof respects DF_MUTATION_CONCURRENCY and bounded io.mutationCon
     assert.equal(peakMutants, c.expectedPeak, `${c.label}: expected peak ${c.expectedPeak}, got ${peakMutants}`);
   }
 });
+
+test('verifyMandatoryProof requires no crap/mutation gates for commits touching only vendored or minified JS', () => {
+  const { verifyMandatoryProof } = mandatoryProofModule;
+  const base_sha = 'a'.repeat(40);
+  const candidate_sha = 'b'.repeat(40);
+  const binding = { base_sha, candidate_sha };
+
+  // Vendor-only or minified-only changes require neither crap nor mutation, even when high-risk.
+  for (const path of ['src/web/vendor/katex/katex.min.js', 'vendor/lib.js', 'dist/app.min.mjs']) {
+    for (const high of [false, true]) {
+      assert.equal(verifyMandatoryProof({
+        sha: candidate_sha,
+        base_sha,
+        plan: { changedPaths: [path], high },
+        required: [],
+      }, binding), true, `expected no gates required for ${path} (high=${high})`);
+    }
+  }
+
+  // Mixed changes that include a normal source file still strictly require crap (+ mutation when high).
+  for (const path of ['src/web/chapter-reader.js', 'board_pipeline/foo.mjs']) {
+    assert.equal(verifyMandatoryProof({
+      sha: candidate_sha,
+      base_sha,
+      plan: { changedPaths: ['vendor/lib.js', path], high: false },
+      required: [],
+    }, binding), false, `expected crap required for mixed change with ${path}`);
+    assert.equal(verifyMandatoryProof({
+      sha: candidate_sha,
+      base_sha,
+      plan: { changedPaths: ['vendor/lib.js', path], high: false },
+      required: ['crap'],
+      crap: { ok: true, sha: candidate_sha, base_sha, functions: [] },
+    }, binding), true, `expected valid crap proof for mixed change with ${path}`);
+    assert.equal(verifyMandatoryProof({
+      sha: candidate_sha,
+      base_sha,
+      plan: { changedPaths: [path], high: true },
+      required: ['crap'],
+      crap: { ok: true, sha: candidate_sha, base_sha, functions: [] },
+    }, binding), false, `expected mutation also required for high-risk ${path}`);
+  }
+});
