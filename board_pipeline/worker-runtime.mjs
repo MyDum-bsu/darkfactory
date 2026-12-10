@@ -558,7 +558,7 @@ export const MAX_PROBE_TIMEOUT_MS = 30_000;
 
 // Resolve bounded CLI probe timeout for cold Spot disk startups.
 export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
-  const raw = explicitTimeoutMs ?? env?.DF_WORKER_PROBE_TIMEOUT_MS;
+  const raw = explicitTimeoutMs !== undefined ? explicitTimeoutMs : env?.DF_WORKER_PROBE_TIMEOUT_MS;
   let value;
   if (typeof raw === 'number') {
     value = raw;

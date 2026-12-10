@@ -1485,13 +1485,13 @@ test('resolveProbeTimeoutMs handles defaults, env overrides, boundaries, explici
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '30000' }), 30_000);
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: 12_500 }), 12_500);
 
-  // Explicit timeout takes precedence over env, including boundaries.
+  // Explicit timeout takes precedence over env, including boundaries; explicit null returns default.
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, 25_000), 25_000);
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, '25000'), 25_000);
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, 5_000), 5_000);
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, 30_000), 30_000);
   assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }, undefined), 20_000);
-  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }, null), 20_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }, null), 15_000);
 
   // Invalid, non-integer, non-finite, and out-of-range values fall back safely without throwing.
   const invalidValues = [
@@ -1595,6 +1595,17 @@ test('probeAvailability forwards resolved probe timeout to exec for hc and execu
     ['hc', ['--version'], 27_500],
     ['agy', ['--version'], 27_500],
   ]);
+
+  // Explicit probeTimeoutMs: null returns default 15_000 ms rather than falling through to env.
+  const explicitNullMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
+  const explicitNullRuntime = createWorkerRuntime({
+    kind: 'hc',
+    env: { DF_WORKER_PROBE_TIMEOUT_MS: '22000' },
+    probeTimeoutMs: null,
+    exec: explicitNullMock.exec,
+  });
+  assert.deepEqual(await explicitNullRuntime.probeAvailability(spec), { status: 'available' });
+  assert.deepEqual(explicitNullMock.calls.map(c => c.options.timeout), [15_000, 15_000]);
 
   // Invalid DF_WORKER_PROBE_TIMEOUT_MS falls back cleanly to 15_000 ms.
   const invalidMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
