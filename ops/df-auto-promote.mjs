@@ -89,24 +89,29 @@ function validateGitToken(value, field) {
   return value;
 }
 
-function validateGitBranch(value, field) {
-  const branch = validateGitToken(value, field);
-  const components = branch.split('/');
+function validateGitRef(value, field) {
+  const ref = validateGitToken(value, field);
+  const components = ref.split('/');
   if (
-    INVALID_GIT_REF_CHARS_RE.test(branch)
-    || branch === '@'
-    || branch === 'HEAD'
-    || branch.startsWith('/')
-    || branch.endsWith('/')
-    || branch.endsWith('.')
-    || branch.includes('//')
-    || branch.includes('@{')
-    || branch.startsWith('+')
-    || branch.startsWith('refs/')
+    INVALID_GIT_REF_CHARS_RE.test(ref)
+    || ref === '@'
+    || ref === 'HEAD'
+    || ref.startsWith('/')
+    || ref.endsWith('/')
+    || ref.endsWith('.')
+    || ref.includes('//')
+    || ref.includes('@{')
+    || ref.startsWith('+')
     || components.some(part => !part || part.startsWith('.') || part.endsWith('.lock'))
   ) {
-    throw invalidSpec(`${field} must be an unambiguous git branch name`);
+    throw invalidSpec(`${field} must be an unambiguous git ref`);
   }
+  return ref;
+}
+
+function validateGitBranch(value, field) {
+  const branch = validateGitRef(value, field);
+  if (branch.startsWith('refs/')) throw invalidSpec(`${field} must be an unambiguous git branch name`);
   return branch;
 }
 
@@ -115,7 +120,7 @@ function normalizeSpec(spec) {
   if (typeof spec.name !== 'string' || !spec.name.trim()) throw invalidSpec('name is required');
   if (typeof spec.repoDir !== 'string' || !spec.repoDir.trim()) throw invalidSpec('repoDir is required');
   if (spec.pushAllowed !== undefined && typeof spec.pushAllowed !== 'boolean') throw invalidSpec('pushAllowed must be a boolean');
-  const targetBranch = validateGitToken(spec.targetBranch ?? 'main', 'targetBranch');
+  const targetBranch = validateGitRef(spec.targetBranch ?? 'main', 'targetBranch');
   return {
     name: spec.name.trim(),
     repoDir: spec.repoDir.trim(),
@@ -126,7 +131,7 @@ function normalizeSpec(spec) {
     rollbackCmd: validateCmd(spec.rollbackCmd, 'rollbackCmd'),
     fetchRemote: spec.fetchRemote == null ? null : validateGitToken(spec.fetchRemote, 'fetchRemote'),
     pushRemote: validateGitToken(spec.pushRemote ?? 'origin', 'pushRemote'),
-    pushBranch: validateGitBranch(spec.pushBranch ?? targetBranch, 'pushBranch'),
+    pushBranch: spec.pushBranch == null ? targetBranch : validateGitBranch(spec.pushBranch, 'pushBranch'),
     pushAllowed: spec.pushAllowed ?? false,
   };
 }

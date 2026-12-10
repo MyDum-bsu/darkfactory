@@ -350,6 +350,63 @@ test('promoteProject rejects a refspec-shaped pushBranch before any fetch in dry
   assert.equal(cmdCalls.length, 0);
 });
 
+test('promoteProject rejects ambiguous targetBranch push sources before any git call', async () => {
+  for (const targetBranch of ['+topic', 'main~1', 'main^0', 'foo:bar', 'refs/heads/main~1', 'refs/heads/a:b', 'HEAD', '@', 'topic@{1}', '+refs/heads/main']) {
+    const { deps, gitCalls, cmdCalls } = createMockEnv();
+    await assert.rejects(
+      () => promoteProject({ name: 'df', repoDir: '/repo', targetBranch, pushBranch: 'main', pushAllowed: true }, deps),
+      { code: 'invalid_spec' },
+      `expected invalid_spec for targetBranch: ${targetBranch}`,
+    );
+    assert.equal(gitCalls.length, 0);
+    assert.equal(cmdCalls.length, 0);
+  }
+});
+
+test('promoteProject accepts a fully qualified refs/heads targetBranch for local-only up_to_date', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv({
+    targetBranch: 'refs/heads/main',
+    integrationRef: 'refs/heads/main',
+    oldSha: OLD_SHA,
+    newSha: OLD_SHA,
+  });
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    targetBranch: 'refs/heads/main',
+    integrationRef: 'refs/heads/main',
+  }, deps);
+  assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: OLD_SHA, timestamp: FIXED_NOW() });
+  assert.equal(gitCalls.some(c => ['merge', 'checkout', 'reset', 'push'].includes(c.args[0])), false);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject pushes a fully qualified targetBranch source with an unambiguous refspec', async () => {
+  const env = createMockEnv({ targetBranch: 'refs/heads/main' });
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    targetBranch: 'refs/heads/main',
+    pushBranch: 'main',
+    pushAllowed: true,
+  }, env.deps);
+  assert.equal(res.status, 'promoted_and_pushed');
+  assert.deepEqual(env.gitCalls.find(c => c.args[0] === 'push').args, ['push', 'origin', 'refs/heads/main:main']);
+
+  const strictEnv = createMockEnv({ targetBranch: 'refs/heads/main' });
+  await assert.rejects(
+    () => promoteProject({
+      name: 'df',
+      repoDir: '/repo',
+      targetBranch: 'refs/heads/main',
+      pushBranch: 'refs/heads/main',
+      pushAllowed: true,
+    }, strictEnv.deps),
+    { code: 'invalid_spec' },
+  );
+  assert.equal(strictEnv.gitCalls.length, 0);
+});
+
 test('promoteProject returns deferred_busy with zero mutations when busy', async () => {
   const { deps, gitCalls, cmdCalls } = createMockEnv({ busy: true });
   const res = await promoteProject({ name: 'df', repoDir: '/repo', deployCmd: 'deploy-app', pushAllowed: true }, deps);
@@ -831,6 +888,73 @@ test('real git catch-up ignores a local origin/main branch when the remote-track
   assert.deepEqual(res, { name: 'real-git', status: 'up_to_date', sha: sha2, timestamp: FIXED_NOW() });
   const missing = spawnSync('git', ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/main'], { cwd: repo, encoding: 'utf8' });
   assert.notEqual(missing.status, 0);
+});
+
+test('real git rejects plus-prefixed targetBranch that resolves differently in refspec position', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'df-auto-promote-plus-refspec-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  spawnSync('git', ['init', '-b', 'main', repo], { encoding: 'utf8' });
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'app.txt'), 'v1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v1');
+  writeFileSync(join(repo, 'app.txt'), 'v2\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v2');
+  const sha2 = git('rev-parse', 'HEAD');
+  git('branch', 'darkfactory/integration', sha2);
+
+  // Real git accepts a branch literally named '+topic', but a refspec '+topic:main'
+  // force-pushes the DIFFERENT branch 'topic'; the spec must be rejected before resolution.
+  git('branch', '+topic', sha2);
+  assert.equal(git('rev-parse', '--verify', '+topic'), sha2);
+
+  await assert.rejects(
+    () => promoteProject({
+      name: 'df',
+      repoDir: repo,
+      targetBranch: '+topic',
+      integrationRef: 'darkfactory/integration',
+      pushBranch: 'main',
+      pushAllowed: true,
+    }, { now: FIXED_NOW }),
+    { code: 'invalid_spec' },
+  );
+});
+
+test('real git resolves a fully qualified refs/heads targetBranch as up_to_date when push is disabled', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'df-auto-promote-qualified-ref-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  spawnSync('git', ['init', '-b', 'main', repo], { encoding: 'utf8' });
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'app.txt'), 'v1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v1');
+  const sha1 = git('rev-parse', 'HEAD');
+
+  const res = await promoteProject({
+    name: 'df',
+    repoDir: repo,
+    targetBranch: 'refs/heads/main',
+    integrationRef: 'refs/heads/main',
+  }, { now: FIXED_NOW });
+  assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: sha1, timestamp: FIXED_NOW() });
 });
 
 test('CLI treats deferred_fetch_unreachable as non-blocking', t => {
