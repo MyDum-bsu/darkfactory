@@ -587,14 +587,20 @@ export async function stopWorkerThreadSafe(threadId, stopFn) {
   try { return await stopFn(threadId); } catch { return null; }
 }
 
+function wrapResumableStop(stop) {
+  if (typeof stop !== 'function') return stop;
+  return threadId => (isResumedCandidateThreadId(threadId)
+    ? Promise.resolve({ stopped: true })
+    : stop(threadId));
+}
+
+export function createResumableBbTransport(options = {}) {
+  return createBbTransport({ ...options, stop: wrapResumableStop(options.stop) });
+}
+
 export function buildResumableWorkerTransport({ kind, runtime, bbTransport, ...rest }) {
   const safeBbTransport = bbTransport && typeof bbTransport.stop === 'function'
-    ? {
-        ...bbTransport,
-        stop: threadId => (isResumedCandidateThreadId(threadId)
-          ? Promise.resolve({ stopped: true })
-          : bbTransport.stop(threadId)),
-      }
+    ? { ...bbTransport, stop: wrapResumableStop(bbTransport.stop) }
     : bbTransport;
   if (kind === undefined || kind === 'bb') {
     return buildWorkerTransport({ kind, runtime, bbTransport: safeBbTransport, ...rest });
@@ -1219,7 +1225,7 @@ async function execute() {
     await ab?.assertOpen();
     return initial;
   };
-  const bbTransport = createBbTransport({ git, p, tree, ab, port, permissionMode, prepareWorkerSpawn,
+  const bbTransport = createResumableBbTransport({ git, p, tree, ab, port, permissionMode, prepareWorkerSpawn,
     prepareWorkerFeedback, guardRework, handoffPath, execBb: (args, opts) => exec('bb', args, opts),
     async spawnThread(argv, attempt, execSpec) {
       const { stdout } = await telemetry.phase('spawn', () => exec('bb', argv, { timeout: 60_000 }),

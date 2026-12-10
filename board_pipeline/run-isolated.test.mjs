@@ -2354,6 +2354,84 @@ test('candidateResume: synthetic resumed thread IDs satisfy stopped-worker invar
   const noStopBb = { spawn: async () => ({ threadId: 'thr_1' }) };
   assert.equal(mod.buildResumableWorkerTransport({ kind: 'bb', bbTransport: noStopBb }), noStopBb);
 
+  // createResumableBbTransport guards closed-over stop for bb freshRework on synthetic resumed IDs
+  assert.equal(typeof mod.createResumableBbTransport, 'function');
+  const bbReworkStops = [];
+  const bbReworkGuards = [];
+  const bbReworkPrepares = [];
+  const bbReworkSpawns = [];
+  let bbRealStopResult = { stopped: true };
+  const resumableBbBase = mod.createResumableBbTransport({
+    git: async () => '',
+    p: { bb: { project: 'proj_test', provider: 'openai', model: 'gpt-6.2-sol' } },
+    tree: '/wt',
+    ab: null,
+    port: { verifyHeld: async (_taskId, epoch) => ({ epoch }), guardTask: async () => {} },
+    permissionMode: 'full',
+    prepareWorkerSpawn: async input => {
+      bbReworkPrepares.push(input);
+      return '/tmp/bb-rework-prompt.md';
+    },
+    prepareWorkerFeedback: async () => ({ messageFile: '/tmp/fb.md' }),
+    guardRework: async att => { bbReworkGuards.push(att.bb_thread_id); },
+    handoffPath: () => '/tmp/submission.json',
+    execBb: async () => ({ stdout: '{}' }),
+    spawnThread: async (argv, att, execSpec) => {
+      bbReworkSpawns.push({ argv, att, execSpec });
+      return { threadId: `thr_bb_fresh_${bbReworkSpawns.length}` };
+    },
+    tellThread: async () => ({ confirmed: true }),
+    stop: async tid => {
+      bbReworkStops.push(tid);
+      return bbRealStopResult;
+    },
+  });
+  const bbTransportWrapped = mod.buildResumableWorkerTransport({ kind: 'bb', bbTransport: resumableBbBase });
+  assert.deepEqual(await bbTransportWrapped.stop(resumedTid), { stopped: true });
+  assert.equal(bbReworkStops.length, 0);
+
+  const bbAttempt = { task_id: '247519', epoch: 1, attempt_id: '9de99553-6f93-421b-b7fc-dd73333671ad' };
+  const bbFreshFromResume = await bbTransportWrapped.freshRework({
+    attempt: { ...bbAttempt, bb_thread_id: resumedTid },
+    reason: 'local_checks_failed',
+    sha: 'a'.repeat(40),
+    evidence: { summary: 'red test' },
+  });
+  assert.deepEqual(bbFreshFromResume, { threadId: 'thr_bb_fresh_1' });
+  assert.equal(bbReworkStops.length, 0, 'bb freshRework must not call raw stop on synthetic resumed thread ID');
+  assert.deepEqual(bbReworkGuards, [resumedTid, resumedTid]);
+  assert.equal(bbReworkPrepares.length, 1);
+  assert.deepEqual(bbReworkPrepares[0].freshRework, {
+    reason: 'local_checks_failed',
+    sha: 'a'.repeat(40),
+    evidence: { summary: 'red test' },
+  });
+  assert.equal(bbReworkSpawns.length, 1);
+
+  const bbFreshReal = await bbTransportWrapped.freshRework({
+    attempt: { ...bbAttempt, bb_thread_id: 'thr_real_bb' },
+    reason: 'review_verdict:REVIEW_BLOCKED',
+    sha: 'b'.repeat(40),
+    evidence: {},
+  });
+  assert.deepEqual(bbFreshReal, { threadId: 'thr_bb_fresh_2' });
+  assert.deepEqual(bbReworkStops, ['thr_real_bb']);
+  assert.equal(bbReworkSpawns.length, 2);
+
+  bbRealStopResult = { stopped: false };
+  await assert.rejects(() => bbTransportWrapped.freshRework({
+    attempt: { ...bbAttempt, bb_thread_id: 'thr_real_bb_unstopped' },
+    reason: 'local_checks_failed',
+    sha: 'c'.repeat(40),
+    evidence: {},
+  }), /fresh_rework_stop_unconfirmed/);
+  assert.deepEqual(bbReworkStops, ['thr_real_bb', 'thr_real_bb_unstopped']);
+  assert.equal(bbReworkSpawns.length, 2);
+
+  // createResumableBbTransport preserves undefined stop cleanly
+  const noStopResumableBb = mod.createResumableBbTransport({ p: { bb: {} } });
+  assert.equal(noStopResumableBb.stop, undefined);
+
   // hc transport wrapper skips stop and retire on resumed freshRework, preserves normal retire
   const retireCalls = [];
   const spawnCalls = [];
@@ -2422,6 +2500,7 @@ test('candidateResume: synthetic resumed thread IDs satisfy stopped-worker invar
   assert.match(source, /createResumableCandidateStore\(root\)/);
   assert.match(source, /candidateResume:\s*candidateResumePort/);
   assert.match(source, /stopWorkerThreadSafe\(threadId, bb\.stop\)/);
+  assert.match(source, /const bbTransport = createResumableBbTransport\(/);
   assert.match(source, /buildResumableWorkerTransport\(/);
   assert.match(source, /handleDaemonTick\(/);
 });
