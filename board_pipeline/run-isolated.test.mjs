@@ -2348,6 +2348,12 @@ test('candidateResume: synthetic resumed thread IDs satisfy stopped-worker invar
   assert.deepEqual(await wrappedBb.stop('thr_real'), { stopped: true });
   assert.equal(bbStopCalls, 1);
 
+  const defaultKindBb = mod.buildResumableWorkerTransport({ bbTransport: legacyBb });
+  assert.deepEqual(await defaultKindBb.stop(resumedTid), { stopped: true });
+  assert.equal(bbStopCalls, 1);
+  const noStopBb = { spawn: async () => ({ threadId: 'thr_1' }) };
+  assert.equal(mod.buildResumableWorkerTransport({ kind: 'bb', bbTransport: noStopBb }), noStopBb);
+
   // hc transport wrapper skips stop and retire on resumed freshRework, preserves normal retire
   const retireCalls = [];
   const spawnCalls = [];
@@ -2398,6 +2404,19 @@ test('candidateResume: synthetic resumed thread IDs satisfy stopped-worker invar
   assert.equal(retireCalls.length, 1);
   assert.equal(retireCalls[0].runtimeId, expectedRuntimeId);
 
+  const noRetireRuntime = { ...runtime, retire: undefined };
+  const noRetireTransport = mod.buildResumableWorkerTransport({
+    kind: 'hc',
+    policy: { bb: { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' }, route: { worktree: '/wt' } },
+    runtime: noRetireRuntime,
+    bbTransport: {},
+    worktree: '/wt',
+    prepareSpawn: async () => '/tmp/prompt.md',
+    prepareFeedback: async () => 'feedback',
+    guardRework: async () => {},
+  });
+  assert.deepEqual(await noRetireTransport.stop(resumedTid), { stopped: true });
+
   // Source wiring checks in run-isolated.mjs
   const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
   assert.match(source, /createResumableCandidateStore\(root\)/);
@@ -2431,7 +2450,8 @@ test('candidateResume: createCandidateResumePort validates, checks git ancestry,
 
   await git('init', '-b', 'slot-branch');
   await writeFile(join(tree, 'a.mjs'), 'export const a = 1;\n');
-  await git('add', 'a.mjs');
+  await writeFile(join(tree, 'a.test.mjs'), 'import { a } from "./a.mjs";\nconsole.log(a);\n');
+  await git('add', 'a.mjs', 'a.test.mjs');
   await git('commit', '-m', 'base');
   const baseSha = await git('rev-parse', 'HEAD');
 
@@ -2496,14 +2516,18 @@ test('candidateResume: createCandidateResumePort validates, checks git ancestry,
     reviewSpec: 'Review spec',
   });
 
-  // Missing invariant-spec fails closed without consuming resume count or changing branch HEAD
+  // Missing invariant-spec fails closed without consuming resume count or checking out
+  let preFailCheckoutCalls = 0;
   const badBriefPort = mod.createCandidateResumePort({
     store,
     tree,
     root,
     getRoute: () => route,
     getBranch: () => branchName,
-    git,
+    git: async (...args) => {
+      if (args[0] === 'checkout') preFailCheckoutCalls++;
+      return git(...args);
+    },
     operatorBrief: 'No invariant block',
     reviewSpec: 'Review spec',
   });
@@ -2517,7 +2541,58 @@ test('candidateResume: createCandidateResumePort validates, checks git ancestry,
     allowedPaths,
   });
   assert.equal(badSpecRes.ok, false);
+  assert.equal(preFailCheckoutCalls, 0);
   assert.equal((await store.load('247519')).resumed_count, 0);
+
+  // Store consume failure returns ok: false with exact reason and no checkout
+  let consumeFailCheckouts = 0;
+  const consumeFailPort = mod.createCandidateResumePort({
+    store: {
+      load: id => store.load(id),
+      consume: async () => ({ ok: false, reason: 'consume_race_lost' }),
+    },
+    tree,
+    root,
+    getRoute: () => route,
+    getBranch: () => branchName,
+    git: async (...args) => {
+      if (args[0] === 'checkout') consumeFailCheckouts++;
+      return git(...args);
+    },
+    operatorBrief: 'Operator brief',
+    reviewSpec: 'Review spec',
+  });
+  assert.deepEqual(
+    await consumeFailPort.prepare({ taskId: '247519', attemptId: 'att-race', epoch: 2, baseSha, contract, allowedPaths }),
+    { ok: false, reason: 'consume_race_lost' },
+  );
+  assert.equal(consumeFailCheckouts, 0);
+
+  // Empty allowedPaths string does not throw in allowedPathsFromLabels
+  await store.save({
+    taskId: '247522',
+    attemptId: 'att-empty',
+    epoch: 1,
+    candidateSha,
+    baseSha,
+    specDigest,
+    policyDigest,
+    allowedPaths: '',
+    reason: 'provider_quota_exhausted',
+    resumedCount: 0,
+  });
+  const emptyAllowedRes = await port.prepare({
+    taskId: '247522',
+    attemptId: 'att-empty2',
+    epoch: 2,
+    baseSha,
+    contract: { ...contract, allowed_paths: '' },
+    allowedPaths: '',
+  });
+  assert.equal(emptyAllowedRes.ok, true);
+  await git('checkout', '-B', 'slot-branch', baseSha);
+  await git('clean', '-fd');
+  await writeFile(join(tree, 'untracked.tmp'), 'dirty');
 
   // Missing slot branch fails closed
   branchName = '';
@@ -2548,6 +2623,8 @@ test('candidateResume: createCandidateResumePort validates, checks git ancestry,
   assert.equal(writerProof.base_sha, baseSha);
   assert.equal(writerProof.spec_digest, specDigest);
   assert.equal(writerProof.property, 'Preserves candidate SHA');
+  assert.deepEqual(writerProof.affectedTests, ['a.test.mjs']);
+  assert.equal(writerProof.suite, 'affected');
   assert.equal((await store.load('247519')).resumed_count, 1);
 
   // Non-descendant orphan commit fails closed
@@ -2752,13 +2829,22 @@ test('candidateResume: syncResumableCandidateOnClose and handleDaemonTick save i
     assert.equal(process.exitCode, 0);
     assert.deepEqual(calls.released, [{ taskId: '247519', repoId: 'darkfactory' }]);
   }
-  // Pinned task hold sets exitCode=1
+  // Pinned task hold sets exitCode=1; unproved stop skips scope release
   {
     process.exitCode = 0;
     const { ctx, calls } = makeCtx({ route: { ...route, taskId: '247519', repoId: 'darkfactory' } });
     assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'hold', threadId: 'thr_1' } }), 'stop');
     assert.equal(process.exitCode, 1);
     assert.equal(calls.released.length, 1);
+
+    process.exitCode = 0;
+    const unstopped = makeCtx({
+      route: { ...route, taskId: '247519', repoId: 'darkfactory' },
+      workerStoppedEvidence: () => false,
+    });
+    assert.equal(await mod.handleDaemonTick({ ...unstopped.ctx, result: { phase: 'hold', threadId: 'thr_1' } }), 'stop');
+    assert.equal(process.exitCode, 1);
+    assert.equal(unstopped.calls.released.length, 0);
   }
   // Queue mode infra hold pins ref, resets worktree, saves resumable candidate, clears attempt state
   {

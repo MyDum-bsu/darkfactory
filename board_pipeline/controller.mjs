@@ -292,7 +292,8 @@ async function deliverReworkFeedback({
   const launchFresh = async () => {
     const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
     if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
-    await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0, receipt: { kind: 'feedback', feedbackId, fresh: true } });
+    await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0,
+      resumedWithoutWorker: false, receipt: { kind: 'feedback', feedbackId, fresh: true } });
     return null;
   };
   if (fresh) return launchFresh();
@@ -408,10 +409,51 @@ function emitPreflightEvent(eventBus, pf, { attempt, phase }) {
   });
 }
 
+function validResumedCandidate(resumed) {
+  return resumed?.ok === true && shaRE.test(resumed.candidateSha ?? '') &&
+    typeof resumed.threadId === 'string' && resumed.threadId.length > 0;
+}
+
+async function tryResumeCandidate({ candidateResume, record, route, workerTrail, save, visible }) {
+  if (typeof candidateResume?.prepare !== 'function') return null;
+  const resumed = await candidateResume.prepare({
+    taskId: record.taskId ?? route.taskId,
+    attemptId: record.attemptId,
+    epoch: record.epoch,
+    baseSha: route.base,
+    contract: record.contract,
+    allowedPaths: record.cardAllowedPaths ?? record.contract?.allowed_paths ?? null,
+  }).catch(() => null);
+  if (!validResumedCandidate(resumed)) return null;
+  await save({
+    phase: 'checking',
+    threadId: resumed.threadId,
+    sha: resumed.candidateSha,
+    turnSeq: 0,
+    seenShas: [resumed.candidateSha],
+    checkingRecovered: false,
+    resumedWithoutWorker: true,
+    resumedCount: Number.isSafeInteger(resumed.resumedCount) ? resumed.resumedCount : 1,
+    receipt: { kind: 'resume', confirmed: 'candidate_resume', priorReason: resumed.priorReason ?? null },
+    ...(workerTrail ?? {}),
+  });
+  return visible();
+}
+
+function isResumeCheckingWake(record) {
+  if (record.phase !== 'checking' || record.receipt?.kind !== 'resume') return false;
+  return record.receipt.confirmed === 'l2_quota_wake' || record.receipt.confirmed === 'candidate_resume';
+}
+
+function requiresFreshRework(result, roundsHistory, record) {
+  return (result.reason === 'review_verdict:REVIEW_BLOCKED' && roundsHistory.length >= 2) ||
+    record.resumedWithoutWorker === true;
+}
+
 export async function advance({ route, state, board, worker, bb, submissions, verify, authorize,
   authorizeRecovery, recheckRejectedHandoff, workerSelector, mutants, questionGate, release, pilotPorts, decisionLedger, eventBus, splitBoard,
   scopeJudge, auditScopeGrant,
-  preflight, preflightConfig,
+  preflight, preflightConfig, candidateResume,
   checkpointInbox, recoverInterruptedChecking = false, workingTimeoutMs, workerIdleTimeoutMs = 20 * 60_000,
   workerMaxRoundWallMs = workingTimeoutMs === undefined ? 180 * 60_000 : workingTimeoutMs,
   readWorktreeProgress, now = Date.now }) {
@@ -794,6 +836,11 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         // ответе reconcileSpawn восстанавливает попытку уже с триадой —
         // worker пишется по факту после выбора исполнителя.
         await save({ triad: { worker: attemptPlan[0], critic: attemptCritic, arbiter: attemptArbiter } });
+        const resumedVisible = await tryResumeCandidate({
+          candidateResume, record, route, save, visible,
+          workerTrail: { executor: attemptPlan[0], triad: { worker: attemptPlan[0], critic: attemptCritic, arbiter: attemptArbiter } },
+        });
+        if (resumedVisible) return resumedVisible;
         // An unknown launch outcome must not start a second writer.
         const selection = await workerSelector.attemptSpawnWithFallback({
           route, attempt: attemptOf(record, route),
@@ -828,6 +875,10 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
           // подменить первичного), критик и арбитр — из пина выше.
           triad: { worker: selection.worker, critic: attemptCritic, arbiter: attemptArbiter } };
       } else {
+        const resumedVisible = await tryResumeCandidate({
+          candidateResume, record, route, save, visible, workerTrail: null,
+        });
+        if (resumedVisible) return resumedVisible;
         launched = await workerRuntime.spawn({ ...attemptOf(record, route), bb_thread_id: undefined });
       }
       if (!confirmedThreadId(launched?.threadId)) throw new Error('No confirmed BB thread');
@@ -1016,9 +1067,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
   }
   let recoveredChecking = false;
   if (IN_FLIGHT.has(record.phase)) {
-    const l2QuotaWake = record.phase === 'checking' && record.receipt?.kind === 'resume' &&
-      record.receipt?.confirmed === 'l2_quota_wake';
-    if (record.phase === 'checking' && (recoverInterruptedChecking === true || l2QuotaWake) &&
+    if (record.phase === 'checking' && (recoverInterruptedChecking === true || isResumeCheckingWake(record)) &&
         await interruptedCheckingRecoverable()) {
       recoveredChecking = true;
     } else {
@@ -1963,7 +2012,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return visible();
     }
     const feedbackId = `${attempt.attempt_id}:${submission.candidate_sha}${feedbackSuffix}`;
-    const fresh = result.reason === 'review_verdict:REVIEW_BLOCKED' && roundsHistory.length >= 2;
+    const fresh = requiresFreshRework(result, roundsHistory, record);
     await save({ phase: 'returning', feedbackId,
       intent: { kind: fresh ? 'fresh_rework' : 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
         feedbackId, sha: submission.candidate_sha, turnSeq },

@@ -55,13 +55,15 @@ import { loadRoleRegistry } from './role-registry.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { createWorkerRuntime, deterministicRuntimeId, isQuotaReason, normalizeExecutor, recordQuotaCooldown } from './worker-runtime.mjs';
 import { resolveGitIdentity } from './cmd-guard.mjs';
-import { assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
+import { allowedPathsFromLabels, assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
 import { canonicalJson } from './subject.mjs';
-import { adaptiveLocalPlan, ancestorOrNull, baseWorkerFromPolicy, createAttemptLearning, createTriadRouter,
+import { adaptiveLocalPlan, ancestorOrNull, baseWorkerFromPolicy, candidatePinRef, createAttemptLearning, createTriadRouter,
   HARDENED_GIT_CONFIG, hardenedGitEnv, isApprovedWorker, recordPostReviewMemory, resetQueueWorktree,
   shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
+import { createResumableCandidateStore, isInfraHoldReason, isResumedCandidateThreadId,
+  resumedCandidateThreadId, validateResumableCandidate } from './candidate-resume.mjs';
 
 export { allowedPathsFromAttempt, allowedPathsFromLabels, assertSubprocLiveAllowed,
   buildWorkerTransport, queueModeSpecInputs, readSubmissionEnvelope,
@@ -577,6 +579,213 @@ export async function advanceQuotaAware(options, quotaStatePath) {
   }
 }
 
+// Resumed candidate attempts never spawn a worker process, so stopping a
+// synthetic resumed thread ID succeeds immediately without invoking hc or bb.
+export async function stopWorkerThreadSafe(threadId, stopFn) {
+  if (isResumedCandidateThreadId(threadId)) return { stopped: true };
+  if (!threadId || typeof stopFn !== 'function') return null;
+  try { return await stopFn(threadId); } catch { return null; }
+}
+
+export function buildResumableWorkerTransport({ kind, runtime, bbTransport, ...rest }) {
+  const safeBbTransport = bbTransport && typeof bbTransport.stop === 'function'
+    ? {
+        ...bbTransport,
+        stop: threadId => (isResumedCandidateThreadId(threadId)
+          ? Promise.resolve({ stopped: true })
+          : bbTransport.stop(threadId)),
+      }
+    : bbTransport;
+  if (kind === undefined || kind === 'bb') {
+    return buildWorkerTransport({ kind, runtime, bbTransport: safeBbTransport, ...rest });
+  }
+  const resumedFreshIds = new Set();
+  const safeRuntime = runtime && typeof runtime.retire === 'function'
+    ? {
+        ...runtime,
+        async retire(input) {
+          if (resumedFreshIds.delete(input?.runtimeId)) return;
+          return runtime.retire(input);
+        },
+      }
+    : runtime;
+  const transport = buildWorkerTransport({ kind, runtime: safeRuntime, bbTransport: safeBbTransport, ...rest });
+  return Object.freeze({
+    ...transport,
+    async stop(threadId) {
+      if (isResumedCandidateThreadId(threadId)) return { stopped: true };
+      return transport.stop(threadId);
+    },
+    async freshRework(packet) {
+      const attempt = packet?.attempt;
+      if (!attempt || !isResumedCandidateThreadId(attempt.bb_thread_id)) {
+        return transport.freshRework(packet);
+      }
+      const runtimeId = deterministicRuntimeId(kind, attempt.task_id, attempt.attempt_id);
+      resumedFreshIds.add(runtimeId);
+      try {
+        return await transport.freshRework({ ...packet, attempt: { ...attempt, bb_thread_id: runtimeId } });
+      } finally {
+        resumedFreshIds.delete(runtimeId);
+      }
+    },
+  });
+}
+
+function buildResumeWriterPlan({ taskId, attemptId, epoch, baseSha, contract, allowedPaths,
+  tree, route, operatorBrief, reviewSpec }) {
+  const changedPaths = typeof allowedPaths === 'string' && allowedPaths.length > 0
+    ? allowedPathsFromLabels({ allowed_paths: allowedPaths })
+    : [];
+  const specAttempt = {
+    task_id: taskId,
+    attempt_id: attemptId,
+    epoch,
+    base_sha: baseSha,
+    spec_digest: contract?.spec_digest,
+    ...(typeof contract?.specText === 'string' ? { specText: contract.specText } : {}),
+  };
+  const briefText = queueModeSpecInputs({ route, attempt: specAttempt, operatorBrief, reviewSpec }).workerBrief;
+  const prospective = analyzeBlastRadius({ repoRoot: tree, changedPaths });
+  return writerProofPlan(briefText, prospective);
+}
+
+export function createCandidateResumePort({ store, tree, root, getRoute, getBranch, git, operatorBrief, reviewSpec }) {
+  return {
+    async prepare({ taskId, attemptId, epoch, baseSha, contract, allowedPaths }) {
+      let checkedOut = false;
+      const branch = getBranch();
+      try {
+        const expected = {
+          taskId,
+          baseSha,
+          specDigest: contract?.spec_digest,
+          policyDigest: contract?.policy_digest,
+          allowedPaths,
+        };
+        const saved = await store.load(taskId);
+        const verdict = validateResumableCandidate(saved, expected);
+        if (!verdict.ok) return { ok: false, reason: verdict.reason };
+        const objectType = await git('cat-file', '-t', saved.candidate_sha).catch(() => null);
+        if (objectType !== 'commit') return { ok: false, reason: 'candidate_commit_missing' };
+        if (await ancestorOrNull(git, baseSha, saved.candidate_sha) !== saved.candidate_sha) {
+          return { ok: false, reason: 'candidate_not_descendant_of_base' };
+        }
+        if (typeof branch !== 'string' || !branch) return { ok: false, reason: 'slot_branch_missing' };
+        const writerPlan = buildResumeWriterPlan({
+          taskId, attemptId, epoch, baseSha, contract, allowedPaths,
+          tree, route: getRoute(), operatorBrief, reviewSpec,
+        });
+        const consumed = await store.consume(taskId, expected);
+        if (!consumed?.ok) return { ok: false, reason: consumed?.reason ?? 'candidate_consume_failed' };
+        checkedOut = true;
+        await git('checkout', '-B', branch, saved.candidate_sha);
+        await git('clean', '-fd');
+        await saveState(join(root, `writer-proof-${attemptId}-${epoch}.json`), {
+          base_sha: baseSha,
+          spec_digest: contract?.spec_digest,
+          ...writerPlan,
+        });
+        return {
+          ok: true,
+          candidateSha: saved.candidate_sha,
+          threadId: resumedCandidateThreadId(taskId, attemptId),
+          priorReason: saved.reason,
+          resumedCount: consumed.resumedCount,
+        };
+      } catch (error) {
+        if (checkedOut && branch && typeof baseSha === 'string') {
+          await git('checkout', '-B', branch, baseSha).catch(() => {});
+          await git('clean', '-fd').catch(() => {});
+        }
+        return { ok: false, reason: error?.message || 'candidate_resume_failed' };
+      }
+    },
+  };
+}
+
+export async function syncResumableCandidateOnClose({ store, phase, closedRecord, route }) {
+  if (!store || !closedRecord?.taskId) return null;
+  if (phase === 'hold' && isInfraHoldReason(closedRecord.reason)) {
+    const pin = candidatePinRef({ phase, record: closedRecord });
+    const resumedCount = Number.isSafeInteger(closedRecord.resumedCount)
+      ? closedRecord.resumedCount
+      : ((await store.load(closedRecord.taskId))?.resumed_count ?? 0);
+    return store.save({
+      taskId: closedRecord.taskId,
+      attemptId: closedRecord.attemptId,
+      epoch: closedRecord.epoch,
+      candidateSha: closedRecord.sha,
+      baseSha: closedRecord.base_sha ?? route?.base,
+      specDigest: closedRecord.contract?.spec_digest,
+      policyDigest: closedRecord.contract?.policy_digest,
+      allowedPaths: closedRecord.cardAllowedPaths ?? closedRecord.contract?.allowed_paths ?? null,
+      reason: closedRecord.reason,
+      heldRef: pin?.ref ?? null,
+      resumedCount,
+    });
+  }
+  await store.clear(closedRecord.taskId);
+  return null;
+}
+
+async function closeQueueAttempt({ result, terminalStop, route, workerStoppedEvidence, liveThreadId,
+  scoped, state, distillClosedAttempt, finishTelemetry, git, p, candidateResumeStore, onQueueReset }) {
+  const closedRecord = await state.load();
+  if (!closedRecord?.taskId) {
+    process.exitCode = 1;
+    return 'stop';
+  }
+  await distillClosedAttempt();
+  await finishTelemetry();
+  try {
+    await resetQueueWorktree({ git, base: route.base, phase: result.phase,
+      record: closedRecord, branch: p.profiles[route.checkProfile].branch,
+      workerStopped: workerStoppedEvidence(result?.threadId ?? liveThreadId, terminalStop) });
+  } catch (error) {
+    process.exitCode = 1;
+    console.error(`queue worktree reset failed: ${String(error?.message ?? error).split('\n')[0]}`);
+    return 'stop';
+  }
+  await syncResumableCandidateOnClose({
+    store: candidateResumeStore,
+    phase: result.phase,
+    closedRecord,
+    route,
+  });
+  await scoped?.release({ taskId: closedRecord.taskId, repoId: closedRecord.contract?.repo_id });
+  await state.save(null);
+  onQueueReset();
+  return undefined;
+}
+
+export async function handleDaemonTick({ result, observeTick, releasePort, finishTerminalWorker,
+  route, workerStoppedEvidence, liveThreadId, scoped, state, distillClosedAttempt,
+  finishTelemetry, git, p, candidateResumeStore, onQueueReset }) {
+  observeTick(result);
+  if (result.phase === 'release_ready' && !releasePort) return 'stop';
+  if (!TERMINAL_PHASES.has(result.phase)) return;
+  let terminalStop = null;
+  if (['done', 'hold', 'lease_lost'].includes(result.phase)) {
+    terminalStop = await finishTerminalWorker(result);
+  }
+  if (route.taskId !== undefined) {
+    if (result.phase !== 'done') process.exitCode = 1;
+    if (['done', 'hold'].includes(result.phase) && workerStoppedEvidence(result.threadId ?? liveThreadId, terminalStop)) {
+      await scoped?.release({ taskId: route.taskId, repoId: route.repoId });
+    }
+    return 'stop';
+  }
+  if (result.phase === 'done' || result.phase === 'hold') {
+    return closeQueueAttempt({
+      result, terminalStop, route, workerStoppedEvidence, liveThreadId, scoped, state,
+      distillClosedAttempt, finishTelemetry, git, p, candidateResumeStore, onQueueReset,
+    });
+  }
+  process.exitCode = 1;
+  return 'stop';
+}
+
 async function execute() {
   const { values } = parseArgs({ options: { execute: { type: 'boolean' }, policy: { type: 'string' },
     state: { type: 'string' }, 'recheck-rejected-handoff': { type: 'boolean' },
@@ -628,6 +837,7 @@ async function execute() {
   const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions, gitAuthor });
   const st = await lstat(root);
   if (!st.isDirectory() || st.uid !== process.getuid() || st.mode & 0o077) throw new Error('State must be private');
+  const candidateResumeStore = createResumableCandidateStore(root);
   // Fail-open Pub/Sub событий попытки (V2-3): события фаз/стадий/демона
   // пишутся в <state>/events.ndjson и best-effort push'ятся в Unix socket
   // Control Room. Приоритет пути сокета: --event-socket >
@@ -1043,14 +1253,11 @@ async function execute() {
         ...(typeof thread?.status === 'string' ? { state: thread.status } : {}) };
     },
   });
-  const bb = buildWorkerTransport({ kind: workerRuntimeKind, policy: p, runtime: portableRuntime,
+  const bb = buildResumableWorkerTransport({ kind: workerRuntimeKind, policy: p, runtime: portableRuntime,
     bbTransport, worktree: tree, prepareSpawn: prepareWorkerSpawn, guardRework,
     prepareFeedback: prepareWorkerFeedback, permissionMode, telemetry });
   let liveThreadId = null;
-  const stopWorkerThread = async threadId => {
-    if (!threadId || typeof bb.stop !== 'function') return null;
-    try { return await bb.stop(threadId); } catch { return null; }
-  };
+  const stopWorkerThread = threadId => stopWorkerThreadSafe(threadId, bb.stop);
   let lastWorkerOutput = null;
   const finishTerminalWorker = async result => {
     const stopped = await stopWorkerThread(result?.threadId ?? liveThreadId);
@@ -1606,8 +1813,19 @@ async function execute() {
   let lastResult = null;
   let previous;
   let recheck = values['recheck-rejected-handoff'];
-  const tick = guardedEffect(assertOpen, p.workerFallbacks === undefined ? advanceWithProjection
+  const candidateResumePort = createCandidateResumePort({
+    store: candidateResumeStore,
+    tree,
+    root,
+    getRoute: () => route,
+    getBranch: () => p.profiles[route.checkProfile].branch,
+    git,
+    operatorBrief: pinned.inputs.get(brief).toString('utf8'),
+    reviewSpec,
+  });
+  const baseTick = guardedEffect(assertOpen, p.workerFallbacks === undefined ? advanceWithProjection
     : options => advanceQuotaAware(options, quotaStatePath));
+  const tick = options => baseTick({ ...options, candidateResume: candidateResumePort });
   // Зонд активной попытки по долговременной записи: любая запись попытки —
   // in-flight работа (lease maintenance, reconciliation или терминальная
   // очистка), которая не должна молча пропускаться при деградированном
@@ -1707,55 +1925,16 @@ async function execute() {
       await runDaemon({
         intervalMs, journal, diskPath: tree, assertOpen: daemonOpen,
         tick: runTick, eventBus, hasActiveAttempt,
-        onTick: async result => {
-          observeTick(result);
-          if (result.phase === 'release_ready' && !releasePort) return 'stop';
-          if (!TERMINAL_PHASES.has(result.phase)) return;
-          let terminalStop = null;
-          if (['done', 'hold', 'lease_lost'].includes(result.phase)) {
-            terminalStop = await finishTerminalWorker(result);
-          }
-          // Закреплённая карточка: терминал завершает демон. Очередь: done/hold
-          // освобождают слот для следующей карточки; неопределённый исход стопит.
-          if (route.taskId !== undefined) {
-            if (result.phase !== 'done') process.exitCode = 1;
-            if (['done', 'hold'].includes(result.phase) && workerStoppedEvidence(result.threadId ?? liveThreadId, terminalStop)) {
-              await scoped?.release({ taskId: route.taskId, repoId: route.repoId });
-            }
-            return 'stop';
-          }
-          if (result.phase === 'done' || result.phase === 'hold') {
-            const closedRecord = await state.load();
-            if (!closedRecord?.taskId) {
-              process.exitCode = 1;
-              return 'stop';
-            }
-            // Дистилляция уроков ревью до сброса записи попытки (#1263).
-            await distillClosedAttempt();
-            // Иначе сводка следующей карточки унаследует счётчики предыдущей.
-            await finishTelemetry();
-            try {
-              // Деструктивная очистка — только на доказанной ветке слота (или
-              // отделённом HEAD base/candidate) при остановленном воркере; иначе
-              // карантин с журналированием внутри resetQueueWorktree.
-              await resetQueueWorktree({ git, base: route.base, phase: result.phase,
-                record: closedRecord, branch: p.profiles[route.checkProfile].branch,
-                workerStopped: workerStoppedEvidence(result?.threadId ?? liveThreadId, terminalStop) });
-            } catch (error) {
-              process.exitCode = 1;
-              console.error(`queue worktree reset failed: ${String(error?.message ?? error).split('\n')[0]}`);
-              return 'stop';
-            }
-            await scoped?.release({ taskId: closedRecord.taskId, repoId: closedRecord.contract?.repo_id });
-            await state.save(null);
+        onTick: result => handleDaemonTick({
+          result, observeTick, releasePort, finishTerminalWorker, route,
+          workerStoppedEvidence, liveThreadId, scoped, state, distillClosedAttempt,
+          finishTelemetry, git, p, candidateResumeStore,
+          onQueueReset: () => {
             telemetry = newTelemetry();
             lastResult = null;
             liveThreadId = null;
-            return;
-          }
-          process.exitCode = 1;
-          return 'stop';
-        },
+          },
+        }),
       });
       return;
     }

@@ -3861,18 +3861,23 @@ test('candidateResume: rework on resumed candidate triggers freshRework and clea
   assert.equal(x.effects.spawn, 0);
 
   // Non-candidate_resume checking receipt without recoverInterruptedChecking stays uncertain
-  const badWake = await lab(t);
-  await badWake.tick();
-  const bw = await badWake.cfg.state.load();
-  await badWake.cfg.state.save({
-    ...bw,
-    phase: 'checking',
-    sha: GOOD,
-    checkingRecovered: false,
-    receipt: { kind: 'resume', confirmed: 'unexpected_wake' },
-  });
-  const bwOut = await badWake.tick();
-  assert.equal(bwOut.phase, 'uncertain');
+  for (const badReceipt of [
+    { kind: 'resume', confirmed: 'unexpected_wake' },
+    { kind: 'spawn', confirmed: 'candidate_resume' },
+  ]) {
+    const badWake = await lab(t);
+    await badWake.tick();
+    const bw = await badWake.cfg.state.load();
+    await badWake.cfg.state.save({
+      ...bw,
+      phase: 'checking',
+      sha: GOOD,
+      checkingRecovered: false,
+      receipt: badReceipt,
+    });
+    const bwOut = await badWake.tick();
+    assert.equal(bwOut.phase, 'uncertain');
+  }
 });
 
 test('candidateResume: rejected, malformed, or throwing prepare falls back cleanly to normal worker spawn', async t => {
