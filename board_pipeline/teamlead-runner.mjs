@@ -8,9 +8,11 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { checkChannel } from './board-stigmergy.mjs';
+import { buildCodeContextMap } from './code-context.mjs';
+import { policyDigestFor } from './config-compiler.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
 import { inside } from './fs-safe.mjs';
 import { resolveHerdrSpace } from './herdr-spaces.mjs';
@@ -32,6 +34,9 @@ const fail = code => { throw new Error(code); };
 // exposed to the model. Only the trusted wrapper writes stdout to a private
 // scratch file (hc screen output is not a lossless structured transport).
 export async function runProjectTeamlead(project, prompt, { docsPath, execFile = exec, signal } = {}) {
+  const leadProvider = project.policyData?.teamlead?.provider ?? 'google';
+  const leadModel = project.policyData?.teamlead?.model ?? 'gemini-4-neon';
+  if (!token(leadProvider) || !token(leadModel)) fail('teamlead_model_invalid');
   const cwd = await realpath(project.repo_dir);
   const space = await resolveHerdrSpace({ ...project, repo_dir: cwd,
     herdrSpaceId: project.policyData?.route?.herdrSpaceId ?? project.herdrSpaceId }, { docsPath });
@@ -46,7 +51,7 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
     const argv = ['run', '--no-parent', '--no-notify', '--rm', '--timeout', '240', '--cwd', cwd,
       '--label', `herdr.space=${space}`, '--label', 'darkfactory.role=teamlead', '--',
       '/bin/sh', '-c', 'umask 077; exec "$@" > "$0"', output, 'timeout', '-k', '5s', '180s',
-      'pi', '--print', '--provider', 'google', '--model', 'gemini-4-neon', '--no-session', '--no-tools',
+      'pi', '--print', '--provider', leadProvider, '--model', leadModel, '--no-session', '--no-tools',
       '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-approve', '--', `@${input}`];
     // Keep private terminal diagnostics out of dispatcher logs.
     await execFile('hc', argv, { signal, timeout: 250_000, env: scrubbedWorkerChildEnv(process.env) })
@@ -101,6 +106,50 @@ async function projectKnowledge(project) {
   };
 }
 
+// Digest of record for card labels: an explicit pin stays strict, an enrolled
+// resolvedPolicyDigest is accepted when valid, and otherwise the digest is
+// derived from the pinned operator files. Anything missing or malformed fails
+// closed before a single event is processed.
+async function resolveTeamleadPolicyDigest(policy) {
+  const hex = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  if (policy.policyDigest != null) {
+    if (!hex(policy.policyDigest)) fail('teamlead_policy_invalid');
+    return policy.policyDigest;
+  }
+  if (policy.resolvedPolicyDigest != null) {
+    if (!hex(policy.resolvedPolicyDigest)) fail('teamlead_policy_invalid');
+    return policy.resolvedPolicyDigest;
+  }
+  const { brief, reviewPrompt, reviewGate } = policy;
+  if (![brief, reviewPrompt, reviewGate].every(path => typeof path === 'string' && path.trim())) {
+    fail('teamlead_policy_invalid');
+  }
+  try {
+    const [briefBytes, promptBytes, gateBytes] =
+      await Promise.all([brief, reviewPrompt, reviewGate].map(path => readFile(path)));
+    let routes = {};
+    try {
+      routes = JSON.parse(await readFile(join(dirname(reviewGate), 'routes.json'), 'utf8'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    return policyDigestFor({ policy, brief: briefBytes, reviewPrompt: promptBytes, reviewGate: gateBytes, routes }).primary;
+  } catch {
+    fail('teamlead_policy_invalid');
+  }
+}
+
+// Bounded, read-only repository orientation for the decomposition prompt.
+// Fail-open: an unreadable or non-code repository simply yields no map.
+function teamleadCodeContext(repoRoot, fence) {
+  try {
+    return buildCodeContextMap({ repoRoot, allowedPaths: fence ? parseAllowedPaths(fence) : ['.'],
+      maxFiles: 30, maxChars: 6000 }).summary;
+  } catch {
+    return '';
+  }
+}
+
 // Single project's Board long-poll subscription, independent of ready-card
 // polls and writer capacity. A batch ID is also its durable Board receipt:
 // replay (including after a lost POST reply) does not invoke the lead again.
@@ -111,8 +160,8 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
   const channel = checkChannel(project.channel);
   if (!token(project.repo_id) || policy.route?.repoId !== project.repo_id ||
       channel !== policy.channel || !actor(lead?.owner_actor) || !actor(lead.arbiter_actor) ||
-      lead.owner_actor === lead.arbiter_actor || !/^[0-9a-f]{64}$/.test(policy.policyDigest ?? '') ||
-      policy.route.finish !== 'verified') fail('teamlead_policy_invalid');
+      lead.owner_actor === lead.arbiter_actor || policy.route.finish !== 'verified') fail('teamlead_policy_invalid');
+  const policyDigest = await resolveTeamleadPolicyDigest(policy);
   const requests = checkChannel(`${project.repo_id}/requests`);
   const checkSwitch = await createPilotSwitch(policy.pilot.killSwitch);
   async function guard() {
@@ -163,9 +212,9 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
       const fence = owner.labels?.allowed_paths;
       if (fence !== undefined) parseAllowedPaths(fence);
       const prompt = teamleadIntakePrompt({ requestBlock: block, splitContext: split && trigger.text, fence,
-        ...await projectKnowledge(project) });
+        codeContext: teamleadCodeContext(project.repo_dir, fence), ...await projectKnowledge(project) });
       const plan = await runProjectTeamlead(project, prompt, { docsPath, execFile, signal });
-      const tasks = boardCards(plan, policy, owner, block);
+      const tasks = boardCards(plan, { ...policy, policyDigest }, owner, block);
       await guard();
       const receipt = await board('/tasks/batch', { body: { channel, id: batch, tasks } });
       if (receipt?.tasks?.length !== tasks.length || !receipt.tasks.every(t => t.channel === channel)) {
