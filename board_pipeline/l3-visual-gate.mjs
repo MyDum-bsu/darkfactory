@@ -11,9 +11,107 @@ const DEFAULT_CHECKS = Object.freeze([
 const VIEWPORT_RE = /^(\d{1,5})x(\d{1,5})$/;
 const MAX_DIMENSION = 16384;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_MAX_REGRESSION_PCT = 10;
+const MAX_ALLOWED_REGRESSION_PCT = 1000;
+const DEFAULT_MIN_ABSOLUTE_DELTA_MS = 25;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPositiveFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isNonNegativeFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function medianTimingMs(samples) {
+  if (!Array.isArray(samples) || samples.length === 0) {
+    return null;
+  }
+  const values = new Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i];
+    if (!isPositiveFinite(sample)) {
+      return null;
+    }
+    values[i] = sample;
+  }
+  values.sort((a, b) => a - b);
+  const mid = Math.floor(values.length / 2);
+  if (values.length % 2 === 1) {
+    return values[mid];
+  }
+  return (values[mid - 1] + values[mid]) / 2;
+}
+
+export function evaluatePerfRegression(input) {
+  if (!isPlainObject(input)) {
+    return { ok: false, reason: 'l3_perf_input_invalid' };
+  }
+  const {
+    baselineMs,
+    candidateMs,
+    maxRegressionPct = DEFAULT_MAX_REGRESSION_PCT,
+    minAbsoluteDeltaMs = DEFAULT_MIN_ABSOLUTE_DELTA_MS,
+  } = input;
+
+  if (
+    !isPositiveFinite(baselineMs) ||
+    !isNonNegativeFinite(candidateMs) ||
+    !isPositiveFinite(maxRegressionPct) ||
+    maxRegressionPct > MAX_ALLOWED_REGRESSION_PCT ||
+    !isNonNegativeFinite(minAbsoluteDeltaMs)
+  ) {
+    return { ok: false, reason: 'l3_perf_input_invalid' };
+  }
+
+  const deltaMs = candidateMs - baselineMs;
+  const rawRegressionPct = (deltaMs / baselineMs) * 100;
+  const regressed = rawRegressionPct >= maxRegressionPct && deltaMs >= minAbsoluteDeltaMs;
+  const roundedPct = Number(rawRegressionPct.toFixed(2));
+  const regressionPct = roundedPct === 0 ? 0 : roundedPct;
+
+  return {
+    ok: !regressed,
+    reason: regressed ? 'l3_perf_regression' : null,
+    baselineMs,
+    candidateMs,
+    deltaMs,
+    regressionPct,
+    maxRegressionPct,
+  };
+}
+
+function buildPerfViolation(perf) {
+  if (perf.reason === 'l3_perf_regression') {
+    return {
+      code: 'l3_perf_regression',
+      viewport: null,
+      baselineMs: perf.baselineMs,
+      candidateMs: perf.candidateMs,
+      deltaMs: perf.deltaMs,
+      regressionPct: perf.regressionPct,
+      maxRegressionPct: perf.maxRegressionPct,
+      detail: `performance regression ${perf.regressionPct}% (+${perf.deltaMs}ms) exceeds ${perf.maxRegressionPct}% budget`,
+    };
+  }
+  return {
+    code: perf.reason,
+    viewport: null,
+    detail: 'invalid performance budget configuration',
+  };
+}
+
+function applyPerfBudget(perfBudget, violations) {
+  if (perfBudget === undefined) return {};
+  const perf = evaluatePerfRegression(perfBudget);
+  if (!perf.ok) {
+    violations.push(buildPerfViolation(perf));
+  }
+  return { perf };
 }
 
 function elapsedMs(start) {
@@ -207,6 +305,7 @@ export async function evaluateL3VisualGate(input) {
     checks = [],
     runner,
     timeoutMs = 30000,
+    perfBudget,
   } = input;
 
   if (!isSafeHttpUrl(url)) {
@@ -358,10 +457,13 @@ export async function evaluateL3VisualGate(input) {
     await runCustomAssertions(item.check, result, item.viewport, violations, deadline, timeoutMs);
   }
 
+  const perfFields = applyPerfBudget(perfBudget, violations);
+
   return {
     ok: violations.length === 0 && checkedViewports.length === parsedPlan.length,
     violations,
     checkedViewports,
     durationMs: elapsedMs(startedAt),
+    ...perfFields,
   };
 }
