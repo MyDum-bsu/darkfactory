@@ -552,14 +552,38 @@ function guardedArgs(built, headless = false) {
 }
 const breakerReason = code => Object.keys(detector.breakerExits).find(key => detector.breakerExits[key] === code);
 
+export const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+export const MIN_PROBE_TIMEOUT_MS = 5_000;
+export const MAX_PROBE_TIMEOUT_MS = 30_000;
+
+// Resolve bounded CLI probe timeout for cold Spot disk startups.
+export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
+  const raw = explicitTimeoutMs ?? env?.DF_WORKER_PROBE_TIMEOUT_MS;
+  let value;
+  if (typeof raw === 'number') {
+    value = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_PROBE_TIMEOUT_MS;
+    value = Number(trimmed);
+  } else {
+    return DEFAULT_PROBE_TIMEOUT_MS;
+  }
+  if (!Number.isSafeInteger(value) || value < MIN_PROBE_TIMEOUT_MS || value > MAX_PROBE_TIMEOUT_MS) {
+    return DEFAULT_PROBE_TIMEOUT_MS;
+  }
+  return value;
+}
+
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
-  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor } = {}) {
+  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
 
   detector.createWorkerBreaker(maxCompactions); // Validate policy before the first external effect.
   const resolvedGitAuthor = resolveGitIdentity({ gitAuthor, env }) ?? undefined;
+  const resolvedProbeTimeoutMs = resolveProbeTimeoutMs(env, probeTimeoutMs);
   const sessions = new Map();
 
   const invoke = async (command, argv, options = {}) =>
@@ -568,7 +592,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
 
   async function probeOne(command) {
     try {
-      await invoke(command, ['--version'], { timeout: 5_000 });
+      await invoke(command, ['--version'], { timeout: resolvedProbeTimeoutMs });
       return null;
     } catch (error) {
       return probeFailure(command, error);
