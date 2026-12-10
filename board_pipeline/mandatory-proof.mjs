@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
-import { evaluateCrapGate, nodeTestArgv, runGateJob } from './crap-gate.mjs';
+import { evaluateCrapGate, isAnalyzableJsPath, nodeTestArgv, runGateJob } from './crap-gate.mjs';
 import { evaluateMutationGate } from './mutation-gate.mjs';
 import { needsPanel } from './review-panel.mjs';
 import { reviewDiffStats } from './review-runner.mjs';
@@ -11,7 +11,6 @@ import { offlineDockerRunner, unpackExact } from './runtime.mjs';
 import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
 
 const fail = reason => { throw new Error(reason); };
-const jsSource = p => /\.[cm]?[jt]s$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]s$/.test(p);
 const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
 const isSafeNodeTest = p => typeof p === 'string' && !p.startsWith('-') &&
   /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]s$/.test(p) &&
@@ -138,7 +137,7 @@ export function resolveMutationConcurrency(env = process.env) {
 export async function mandatoryProof(binding, profile, io) {
   const plan = io.plan ?? await proofPlanFor(binding);
   const proof = { sha: binding.candidate_sha, base_sha: binding.base_sha, plan, required: [] };
-  if (plan.changedPaths.some(jsSource)) {
+  if (plan.changedPaths.some(isAnalyzableJsPath)) {
     const recipe = profile.checks?.find(r => (r.l1Profile ?? profile.l1Profile ?? 'node') === 'node') ?? profile.checks?.[0];
     const job = { ...binding, image: recipe?.image, mounts: recipe?.mounts, timeoutMs: recipe?.timeoutMs,
       l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan, recipe) };
@@ -245,7 +244,7 @@ export function verifyMandatoryProof(proof, binding) {
   const paths = proof.plan?.changedPaths;
   if (!Array.isArray(paths) || !paths.every(p => typeof p === 'string') || typeof proof.plan.high !== 'boolean') return false;
   const models = paths.filter(p => p.endsWith('.tla'));
-  const js = paths.some(jsSource);
+  const js = paths.some(isAnalyzableJsPath);
   const required = [...(js ? ['crap'] : []), ...(js && proof.plan.high ? ['mutation'] : []), ...(models.length ? ['tlc'] : [])];
   if (JSON.stringify(proof.required) !== JSON.stringify(required)) return false;
   return required.every(key => {
