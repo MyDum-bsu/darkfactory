@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { policyDigestFor } from './config-compiler.mjs';
 import { createDispatcher } from './dispatcher.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
 import { queueModeSpecInputs } from './run-transport.mjs';
@@ -167,6 +168,106 @@ test('wrong Herdr Space is refused before hc; invalid model plans cannot publish
   }
   await assert.rejects(run([posted({ ...owner, labels: { allowed_paths: 'src/' } })]), /teamlead_scope_invalid/);
   assert.equal(batches.size, 0);
+});
+
+test('teamlead prompt injects the bounded repository code-context map and D-103 atomic guidance', async t => {
+  const { project, run, prompts } = await fixture(t);
+  await writeFile(join(project.repo_dir, 'alpha.mjs'), 'export function alpha() { return 1; }\n');
+  await writeFile(join(project.repo_dir, 'beta.mjs'), 'import { alpha } from "./alpha.mjs";\nexport const beta = alpha;\n');
+  await run([posted(owner)]);
+  assert.match(prompts[0], /Repository code-context map \(read-only\):\n- alpha\.mjs: exports=\[alpha\]/);
+  assert.match(prompts[0], /- beta\.mjs: exports=\[beta\] imports=\[alpha\.mjs\]/);
+  assert.match(prompts[0], /small and atomic/);
+  assert.match(prompts[0], /exact test file paths/);
+});
+
+test('repositories without code files add no code-context block to the teamlead prompt', async t => {
+  const { run, prompts } = await fixture(t);
+  await run([posted(owner)]);
+  assert.ok(!prompts[0].includes('Repository code-context map'));
+});
+
+const piTail = (provider, model) => ['pi', '--print', '--provider', provider, '--model', model,
+  '--no-session', '--no-tools', '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files',
+  '--no-prompt-templates', '--no-approve', '--'];
+
+test('teamlead provider and model come from policy and keep the exact google/gemini defaults', async t => {
+  {
+    const { project, run, launches } = await fixture(t);
+    project.policyData.teamlead.provider = 'anthropic';
+    project.policyData.teamlead.model = 'claude-opus-5';
+    await run([posted(owner)]);
+    assert.equal(launches.length, 1);
+    assert.deepEqual(launches[0][1].slice(launches[0][1].indexOf('pi'), -1), piTail('anthropic', 'claude-opus-5'));
+  }
+  {
+    const { run, launches } = await fixture(t);
+    await run([posted(owner)]);
+    assert.deepEqual(launches[0][1].slice(launches[0][1].indexOf('pi'), -1), piTail('google', 'gemini-4-neon'));
+  }
+});
+
+test('invalid teamlead provider or model fails closed before any hc launch', async t => {
+  for (const patch of [{ model: 'bad model' }, { model: '' }, { model: 42 }, { provider: 'has space' }, { provider: '' }]) {
+    const { project, run, launches, batches } = await fixture(t);
+    Object.assign(project.policyData.teamlead, patch);
+    await assert.rejects(run([posted(owner)]), /teamlead_model_invalid/);
+    assert.equal(launches.length, 0);
+    assert.equal(batches.size, 0);
+  }
+});
+
+test('policy_digest resolves from resolvedPolicyDigest or operator files and fails closed otherwise', async t => {
+  {
+    const { project, run, batches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    project.policyData.resolvedPolicyDigest = 'c'.repeat(64);
+    await run([posted(owner)]);
+    for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, 'c'.repeat(64));
+  }
+  {
+    const { project, run, launches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    project.policyData.resolvedPolicyDigest = 'not-hex';
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
+  {
+    const { project, run, launches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
+  {
+    const { project, run, launches } = await fixture(t);
+    project.policyData.policyDigest = 'Z'.repeat(64);
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
+  {
+    const { project, run, batches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    const dir = dirname(project.repo_dir);
+    const brief = join(dir, 'op-brief.md'), reviewPrompt = join(dir, 'op-review.md'), reviewGate = join(dir, 'op-gate.md');
+    await writeFile(brief, 'Implement the request.\n');
+    await writeFile(reviewPrompt, 'Verify the result.\n');
+    await writeFile(reviewGate, 'Gate the merge.\n');
+    Object.assign(project.policyData, { brief, reviewPrompt, reviewGate });
+    await run([posted(owner)]);
+    const expected = policyDigestFor({ policy: project.policyData, brief: Buffer.from('Implement the request.\n'),
+      reviewPrompt: Buffer.from('Verify the result.\n'), reviewGate: Buffer.from('Gate the merge.\n'), routes: {} }).primary;
+    assert.match(expected, /^[0-9a-f]{64}$/);
+    for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, expected);
+  }
+  {
+    const { project, run, launches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    const dir = dirname(project.repo_dir);
+    Object.assign(project.policyData, { brief: join(dir, 'missing-brief'), reviewPrompt: join(dir, 'missing-prompt'),
+      reviewGate: join(dir, 'missing-gate') });
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
 });
 
 test('direct_lead default does not subscribe; fleet starts one feed for each managed project and drains it', async () => {
