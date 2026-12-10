@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { buildExecutorCommand, buildFollowUpMessage, buildResumeCommand, createWorkerRuntime,
   deterministicRuntimeId, ensureAgyTrustedWorkspace, isWorkerThreadId, recordQuotaCooldown,
   scrubbedWorkerChildEnv, workerProgress } from './worker-runtime.mjs';
+import * as workerRuntimeModule from './worker-runtime.mjs';
 
 const piGuard = ['--extension', new URL('./l0-pi-guard.mjs', import.meta.url).pathname];
 const hcEnv = ['/usr/bin/env', ...['DF_QUOTA_STATE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
@@ -1429,4 +1430,191 @@ test('hc and subproc worker launches propagate operator git identity, scrub secr
       );
     }
   }
+});
+
+function withProbeTimeoutEnv(value, fn) {
+  const prev = process.env.DF_WORKER_PROBE_TIMEOUT_MS;
+  if (value === undefined) delete process.env.DF_WORKER_PROBE_TIMEOUT_MS;
+  else process.env.DF_WORKER_PROBE_TIMEOUT_MS = value;
+  try {
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.DF_WORKER_PROBE_TIMEOUT_MS;
+    else process.env.DF_WORKER_PROBE_TIMEOUT_MS = prev;
+  }
+}
+
+test('probe timeout constants are exported with bounded cold-disk defaults', () => {
+  assert.equal(workerRuntimeModule.DEFAULT_PROBE_TIMEOUT_MS, 15_000);
+  assert.equal(workerRuntimeModule.MIN_PROBE_TIMEOUT_MS, 5_000);
+  assert.equal(workerRuntimeModule.MAX_PROBE_TIMEOUT_MS, 30_000);
+});
+
+test('resolveProbeTimeoutMs handles defaults, env overrides, boundaries, explicit precedence, and invalid fallbacks', () => {
+  assert.equal(typeof workerRuntimeModule.resolveProbeTimeoutMs, 'function');
+  const {
+    DEFAULT_PROBE_TIMEOUT_MS,
+    MIN_PROBE_TIMEOUT_MS,
+    MAX_PROBE_TIMEOUT_MS,
+    resolveProbeTimeoutMs,
+  } = workerRuntimeModule;
+
+  // Missing, null, undefined, and blank values fall back to default 15_000 ms.
+  assert.equal(resolveProbeTimeoutMs({}), 15_000);
+  assert.equal(resolveProbeTimeoutMs(null), 15_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: undefined }), 15_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: null }), 15_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '' }), 15_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '   \t\n ' }), 15_000);
+
+  // Default env argument reads process.env cleanly.
+  withProbeTimeoutEnv(undefined, () => {
+    assert.equal(resolveProbeTimeoutMs(), 15_000);
+  });
+  withProbeTimeoutEnv('20000', () => {
+    assert.equal(resolveProbeTimeoutMs(), 20_000);
+  });
+  withProbeTimeoutEnv('4999', () => {
+    assert.equal(resolveProbeTimeoutMs(), 15_000);
+  });
+
+  // Valid env overrides and exact boundaries 5000 and 30000 are accepted.
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }), 20_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: ' 20000 ' }), 20_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '5000' }), 5_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '30000' }), 30_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: 12_500 }), 12_500);
+
+  // Explicit timeout takes precedence over env, including boundaries.
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, 25_000), 25_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, '25000'), 25_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, 5_000), 5_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '10000' }, 30_000), 30_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }, undefined), 20_000);
+  assert.equal(resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }, null), 20_000);
+
+  // Invalid, non-integer, non-finite, and out-of-range values fall back safely without throwing.
+  const invalidValues = [
+    4999,
+    30001,
+    0,
+    -1,
+    -5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    12.5,
+    15000.5,
+    '4999',
+    '30001',
+    '0',
+    '-1',
+    '-5',
+    'NaN',
+    'Infinity',
+    '12.5',
+    '15000.5',
+    '15000.0',
+    '1e4',
+    '0x2710',
+    '+15000',
+    'foo',
+    'abc',
+    '',
+    '   ',
+    true,
+    false,
+    {},
+    ['20000'],
+    Object.create(null),
+    Symbol('timeout'),
+    15000n,
+  ];
+  for (const invalid of invalidValues) {
+    assert.equal(
+      resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: invalid }),
+      DEFAULT_PROBE_TIMEOUT_MS,
+      `env fallback failed for ${typeof invalid === 'symbol' ? invalid.toString() : Object.prototype.toString.call(invalid)}`,
+    );
+    assert.equal(
+      resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: '20000' }, invalid),
+      DEFAULT_PROBE_TIMEOUT_MS,
+      `explicit fallback failed for ${typeof invalid === 'symbol' ? invalid.toString() : Object.prototype.toString.call(invalid)}`,
+    );
+  }
+
+  // Invariant check: deterministic output is always a safe integer in [MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS].
+  const domain = [undefined, null, '', '   ', '5000', '15000', '20000', '30000', '4999', '30001',
+    '0', '-5', 'NaN', '12.5', 'foo', 5000, 15000, 30000, 4999, 30001, 0, -1, NaN, 15000.5, {}, true];
+  for (const envVal of domain) {
+    for (const explicitVal of domain) {
+      const first = resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: envVal }, explicitVal);
+      const second = resolveProbeTimeoutMs({ DF_WORKER_PROBE_TIMEOUT_MS: envVal }, explicitVal);
+      assert.equal(first, second);
+      assert.equal(Number.isSafeInteger(first), true);
+      assert.equal(first >= MIN_PROBE_TIMEOUT_MS && first <= MAX_PROBE_TIMEOUT_MS, true);
+    }
+  }
+});
+
+test('probeAvailability forwards resolved probe timeout to exec for hc and executor CLI', async () => {
+  const spec = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' };
+
+  // Default 15_000 ms on hc transport probes both hc and executor CLI.
+  const defaultMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
+  const defaultRuntime = createWorkerRuntime({ kind: 'hc', env: {}, exec: defaultMock.exec });
+  assert.deepEqual(await defaultRuntime.probeAvailability(spec), { status: 'available' });
+  assert.deepEqual(defaultMock.calls.map(c => [c.command, c.argv, c.options.timeout]), [
+    ['hc', ['--version'], 15_000],
+    ['agy', ['--version'], 15_000],
+  ]);
+
+  // Custom DF_WORKER_PROBE_TIMEOUT_MS env override is forwarded to both probes.
+  const envMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
+  const envRuntime = createWorkerRuntime({
+    kind: 'hc',
+    env: { DF_WORKER_PROBE_TIMEOUT_MS: '22000' },
+    exec: envMock.exec,
+  });
+  assert.deepEqual(await envRuntime.probeAvailability(spec), { status: 'available' });
+  assert.deepEqual(envMock.calls.map(c => [c.command, c.argv, c.options.timeout]), [
+    ['hc', ['--version'], 22_000],
+    ['agy', ['--version'], 22_000],
+  ]);
+
+  // Explicit probeTimeoutMs option takes precedence over DF_WORKER_PROBE_TIMEOUT_MS.
+  const explicitMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
+  const explicitRuntime = createWorkerRuntime({
+    kind: 'hc',
+    env: { DF_WORKER_PROBE_TIMEOUT_MS: '22000' },
+    probeTimeoutMs: 27_500,
+    exec: explicitMock.exec,
+  });
+  assert.deepEqual(await explicitRuntime.probeAvailability(spec), { status: 'available' });
+  assert.deepEqual(explicitMock.calls.map(c => [c.command, c.argv, c.options.timeout]), [
+    ['hc', ['--version'], 27_500],
+    ['agy', ['--version'], 27_500],
+  ]);
+
+  // Invalid DF_WORKER_PROBE_TIMEOUT_MS falls back cleanly to 15_000 ms.
+  const invalidMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
+  const invalidRuntime = createWorkerRuntime({
+    kind: 'hc',
+    env: { DF_WORKER_PROBE_TIMEOUT_MS: '4999' },
+    exec: invalidMock.exec,
+  });
+  assert.deepEqual(await invalidRuntime.probeAvailability(spec), { status: 'available' });
+  assert.deepEqual(invalidMock.calls.map(c => c.options.timeout), [15_000, 15_000]);
+
+  // Subproc transport forwards resolved timeout to executor CLI probe without invoking hc.
+  const subprocMock = hcMock(async () => ({ stdout: 'ok 1.0' }));
+  const subprocRuntime = createWorkerRuntime({
+    kind: 'subproc',
+    env: { DF_WORKER_PROBE_TIMEOUT_MS: '30000' },
+    exec: subprocMock.exec,
+  });
+  assert.deepEqual(await subprocRuntime.probeAvailability(spec), { status: 'available' });
+  assert.deepEqual(subprocMock.calls.map(c => [c.command, c.argv, c.options.timeout]), [
+    ['agy', ['--version'], 30_000],
+  ]);
 });
