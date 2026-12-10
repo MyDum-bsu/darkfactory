@@ -35,6 +35,7 @@ function createMockEnv(overrides = {}) {
     fetchOk: true,
     fetchPushOk: true,
     remoteSha: null,
+    localRemoteBranchSha: null,
     ...overrides,
   };
 
@@ -56,9 +57,17 @@ function createMockEnv(overrides = {}) {
         const ref = args[2];
         const targetBranch = state.targetBranch ?? 'main';
         const pushBranch = state.pushBranch ?? targetBranch;
-        if (ref === `${state.pushRemote ?? 'origin'}/${pushBranch}`) {
+        const shortRemoteRef = `${state.pushRemote ?? 'origin'}/${pushBranch}`;
+        const fullRemoteRef = `refs/remotes/${shortRemoteRef}`;
+        if (ref === fullRemoteRef) {
           const exists = state.remoteSha !== null && state.remoteSha !== undefined;
           return { ok: exists, code: exists ? 0 : 128, stdout: exists ? `${state.remoteSha}\n` : '', stderr: exists ? '' : 'missing remote ref' };
+        }
+        if (ref === shortRemoteRef) {
+          const hasLocalShadow = state.localRemoteBranchSha !== null && state.localRemoteBranchSha !== undefined;
+          const sha = hasLocalShadow ? state.localRemoteBranchSha : state.remoteSha;
+          const exists = sha !== null && sha !== undefined;
+          return { ok: exists, code: exists ? 0 : 128, stdout: exists ? `${sha}\n` : '', stderr: exists ? '' : 'missing remote ref' };
         }
         if (ref === targetBranch) return { ok: Boolean(state.oldSha), code: state.oldSha ? 0 : 128, stdout: state.oldSha ? `${state.oldSha}\n` : '', stderr: state.oldSha ? '' : 'bad target' };
         if (ref === (state.integrationRef ?? 'darkfactory/integration')) return { ok: Boolean(state.newSha), code: state.newSha ? 0 : 128, stdout: state.newSha ? `${state.newSha}\n` : '', stderr: state.newSha ? '' : 'bad integration' };
@@ -296,6 +305,25 @@ test('promoteProject validates spec and fails closed before calling any dependen
     { name: 'proj', repoDir: '/repo', fetchRemote: '-worker' },
     { name: 'proj', repoDir: '/repo', pushBranch: '--upload-pack=evil' },
     { name: 'proj', repoDir: '/repo', pushBranch: 'main..release' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'main:refs/heads/staging' },
+    { name: 'proj', repoDir: '/repo', pushBranch: '+main' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'refs/heads/main' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release~1' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release^x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release?x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release*x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release[x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release\\x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: '/release' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release/' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release//x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release.' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release/.x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release/x.lock' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'release@{x' },
+    { name: 'proj', repoDir: '/repo', pushBranch: '@' },
+    { name: 'proj', repoDir: '/repo', pushBranch: 'HEAD' },
+    { name: 'proj', repoDir: '/repo', targetBranch: '+main' },
     { name: 'proj', repoDir: '/repo', pushAllowed: 'true' },
     { name: 'proj', repoDir: '/repo', deployCmd: '   ' },
     { name: 'proj', repoDir: '/repo', smokeCmd: [] },
@@ -305,6 +333,19 @@ test('promoteProject validates spec and fails closed before calling any dependen
     await assert.rejects(() => promoteProject(badSpec, deps), { code: 'invalid_spec' });
   }
   assert.equal(busyCalled, false);
+  assert.equal(gitCalls.length, 0);
+  assert.equal(cmdCalls.length, 0);
+});
+
+test('promoteProject rejects a refspec-shaped pushBranch before any fetch in dryRun', async () => {
+  const { deps, gitCalls, cmdCalls } = createMockEnv();
+  await assert.rejects(() => promoteProject({
+    name: 'df',
+    repoDir: '/repo',
+    fetchRemote: 'worker',
+    pushAllowed: true,
+    pushBranch: 'main:refs/heads/staging',
+  }, { ...deps, dryRun: true }), { code: 'invalid_spec' });
   assert.equal(gitCalls.length, 0);
   assert.equal(cmdCalls.length, 0);
 });
@@ -448,6 +489,11 @@ test('promoteProject pushes targetBranch to pushBranch with the exact cross-bran
   assert.equal(sameRes.status, 'promoted_and_pushed');
   assert.deepEqual(sameEnv.gitCalls.find(c => c.args[0] === 'push').args, ['push', 'origin', 'main']);
   assert.equal(sameEnv.gitCalls.some(c => c.args[0] === 'fetch'), false);
+
+  const nestedEnv = createMockEnv();
+  const nestedRes = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true, pushBranch: 'release/v2' }, nestedEnv.deps);
+  assert.equal(nestedRes.status, 'promoted_and_pushed');
+  assert.deepEqual(nestedEnv.gitCalls.find(c => c.args[0] === 'push').args, ['push', 'origin', 'main:release/v2']);
 });
 
 test('promoteProject catches up unpushed commits with scan, allowlist, and cross-branch refspec', async () => {
@@ -475,7 +521,7 @@ test('promoteProject catches up unpushed commits with scan, allowlist, and cross
   });
   assert.deepEqual(
     env.gitCalls.filter(c => c.args[0] === 'rev-parse' && c.args[1] === '--verify').map(c => c.args[2]),
-    ['darkfactory/integration', 'worker/integration', 'origin/main'],
+    ['darkfactory/integration', 'worker/integration', 'refs/remotes/origin/main'],
   );
   assert.deepEqual(env.gitCalls.find(c => c.args[0] === 'merge-base').args, ['merge-base', '--is-ancestor', OLD_SHA, NEW_SHA]);
   assert.deepEqual(env.gitCalls.find(c => c.args[0] === 'diff').args, ['diff', `${OLD_SHA}..${NEW_SHA}`]);
@@ -534,9 +580,18 @@ test('promoteProject preserves up_to_date when push is disabled, remote ref is m
     const env = createCatchupEnv({ remoteSha });
     const res = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, env.deps);
     assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: NEW_SHA, timestamp: FIXED_NOW() });
-    assert.equal(env.gitCalls.some(c => c.args[0] === 'rev-parse' && c.args[2] === 'origin/main'), true);
+    assert.equal(env.gitCalls.some(c => c.args[0] === 'rev-parse' && c.args[2] === 'refs/remotes/origin/main'), true);
     assert.equal(env.gitCalls.some(c => ['diff', 'push'].includes(c.args[0])), false);
   }
+});
+
+test('promoteProject catch-up ignores a local branch shadowing the remote-tracking ref name', async () => {
+  const env = createCatchupEnv({ remoteSha: null, localRemoteBranchSha: OLD_SHA });
+  const res = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, env.deps);
+  assert.deepEqual(res, { name: 'df', status: 'up_to_date', sha: NEW_SHA, timestamp: FIXED_NOW() });
+  assert.equal(env.gitCalls.some(c => c.args[0] === 'rev-parse' && c.args[2] === 'refs/remotes/origin/main'), true);
+  assert.equal(env.gitCalls.some(c => c.args[0] === 'rev-parse' && c.args[2] === 'origin/main'), false);
+  assert.equal(env.gitCalls.some(c => ['merge-base', 'diff', 'push'].includes(c.args[0])), false);
 });
 
 test('promoteProject catch-up fails closed on non-ff, secret scan, and non-allowlisted remote', async () => {
@@ -746,6 +801,36 @@ test('promoteProject pushes to allowlisted MyDum-bsu remote and reports push_fai
   const failEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git', pushOk: false });
   const failRes = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, failEnv.deps);
   assert.equal(failRes.status, 'push_failed');
+});
+
+test('real git catch-up ignores a local origin/main branch when the remote-tracking ref is absent', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'df-auto-promote-shadow-ref-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const git = (...args) => {
+    const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  spawnSync('git', ['init', '-b', 'main', repo], { encoding: 'utf8' });
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'app.txt'), 'v1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v1');
+  const sha1 = git('rev-parse', 'HEAD');
+  writeFileSync(join(repo, 'app.txt'), 'v2\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'v2');
+  const sha2 = git('rev-parse', 'HEAD');
+  git('branch', 'darkfactory/integration', sha2);
+  git('branch', 'origin/main', sha1);
+
+  const res = await promoteProject({ name: 'real-git', repoDir: repo, pushAllowed: true }, { dryRun: true, now: FIXED_NOW });
+  assert.deepEqual(res, { name: 'real-git', status: 'up_to_date', sha: sha2, timestamp: FIXED_NOW() });
+  const missing = spawnSync('git', ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/main'], { cwd: repo, encoding: 'utf8' });
+  assert.notEqual(missing.status, 0);
 });
 
 test('CLI treats deferred_fetch_unreachable as non-blocking', t => {
