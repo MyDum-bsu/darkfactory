@@ -1098,6 +1098,21 @@ test('hc observe falls back to session usage when terminal output has no usage',
   assert.deepEqual(observed.usage, extracted);
 });
 
+test('hc observe falls back to session usage when terminal output evidence is absent', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-empty-tail', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: '' }) });
+  const extracted = { input: 12, output: 4, cached: 2, source: 'devin_session_export' };
+  const runtime = createWorkerRuntime({ kind: 'hc', exec, extractSessionUsage: async () => extracted });
+  const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+    worktree: '/tmp/worktree' });
+  assert.deepEqual(observed.usage, extracted);
+});
+
 test('hc observe keeps valid inline usage ahead of the session fallback', async () => {
   const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
   const terminal = { state: 'finished', exit_code: 0,

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
 export { resolveGitIdentity };
 import { parseWorkerUsageOutput } from './telemetry.mjs';
+import { extractWorkerSessionUsage } from './worker-session-usage.mjs';
 import detector from './loop-detector.cjs';
 import agyStream from './agy-stream.cjs';
 import { StringDecoder } from 'node:string_decoder';
@@ -223,6 +224,12 @@ function parseSessionUsage(session) {
     text: `${session.stdoutText}\n${session.stderrText}`,
     provider: executor.provider,
   });
+}
+
+function validRecoveredUsage(usage) {
+  return usage !== null && typeof usage === 'object' && !Array.isArray(usage) && usage.unavailable !== true &&
+    ['input', 'output', 'cached'].some(key => typeof usage[key] === 'number' &&
+      Number.isFinite(usage[key]) && usage[key] >= 0);
 }
 
 export function isWorkerThreadId(value) {
@@ -576,7 +583,8 @@ export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
 }
 
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
-  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs } = {}) {
+  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs,
+  extractSessionUsage, homeDir } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
@@ -946,12 +954,22 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       terminal?.usage !== null && typeof terminal?.usage === 'object' ||
       ['stdout', 'stderr', 'output', 'text'].some(key => typeof terminal?.[key] === 'string' && terminal[key] !== '');
     let usage;
-    if (['idle', 'done', 'exited'].includes(state) && hasUsageEvidence) {
+    const terminalState = ['idle', 'done', 'exited'].includes(state);
+    if (terminalState && hasUsageEvidence) {
       try {
         usage = parseWorkerUsageOutput({ text: tail ?? '', events: terminal?.events, terminal, provider: executor });
       } catch {
         usage = { unavailable: true, reason: 'usage_unavailable' };
       }
+    }
+    if (terminalState && (usage === undefined || usage?.unavailable === true) &&
+        typeof sessionId === 'string' && sessionId !== '') {
+      try {
+        const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
+        const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
+          sessionId, worktree: input.worktree, homeDir });
+        if (validRecoveredUsage(recovered)) usage = recovered;
+      } catch {}
     }
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
@@ -971,9 +989,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
         ? { reason: breakerReason(exitCode) } : {}) });
   }
 
-  async function observe({ runtimeId, taskId, attemptId } = {}) {
+  async function observe({ runtimeId, ...input } = {}) {
     const id = validateRuntimeId(runtimeId);
-    if (kind === 'hc') return observeHc(id, { taskId, attemptId });
+    if (kind === 'hc') return observeHc(id, input);
     const session = sessions.get(id);
     if (!session) return Object.freeze({ state: 'exited' });
     if (session.state !== 'working') pruneTerminalSessions(id);
