@@ -500,8 +500,8 @@ test('verifyMandatoryProof accepts a valid l3_visual receipt and rejects tamperi
   assert.equal(verifyMandatoryProof(valid, binding), true);
   assert.equal(verifyMandatoryProof(valid, binding, {}), false);
 
+  assert.equal(verifyMandatoryProof({ ...valid, required: [] }, binding, profile), false);
   const tamperedProofs = [
-    { ...valid, required: [] },
     { ...valid, l3_visual: undefined },
     { ...valid, sha: 'c'.repeat(40) },
     { ...valid, base_sha: 'c'.repeat(40) },
