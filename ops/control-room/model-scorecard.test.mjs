@@ -215,6 +215,86 @@ test('computeModelScorecard aggregates critic rejects, latency, and critic cost'
   assert.equal(scorecard.critics[1].l2_reject_pct, 0);
 });
 
+test('computeModelScorecard counts each independent critic invocation evidence exactly once', () => {
+  const neon = { provider: 'google', model: 'gemini-4-neon' };
+  const opus = { provider: 'anthropic', model: 'claude-opus-5-5-high' };
+  const base = overrides => attempt({
+    models: { critic: neon },
+    phasesMs: { l2_critic: null },
+    rounds: { total: 1, rework: 0, gates: {} },
+    tokens: { critic: null },
+    costs: { critic: null },
+    ...overrides,
+  });
+  const statusOnly = base({ taskId: 'E-status' });
+  statusOnly.phasesStatus = { l2_critic: 'done' };
+  const legacy = base({ taskId: 'E-legacy', models: { critic: opus } });
+  delete legacy.phasesMs;
+
+  const rows = [
+    base({ taskId: 'E-duration', phasesMs: { l2_critic: 10 } }),
+    base({ taskId: 'E-gate', rounds: { total: 2, rework: 1, gates: { l2: 1 } } }),
+    statusOnly,
+    base({ taskId: 'E-tokens', tokens: { critic: { input: 10 } } }),
+    base({ taskId: 'E-cost', costs: { critic: 0.1 } }),
+    base({ taskId: 'E-none' }),
+    legacy,
+  ];
+  const scorecard = computeModelScorecard(rows);
+  const neonRow = scorecard.critics.find(row => row.key === 'google/gemini-4-neon');
+  assert.equal(neonRow.reviews, 5);
+  assert.equal(neonRow.total_usd, 0.1);
+  assert.equal(neonRow.avg_usd, 0.1);
+  const legacyRow = scorecard.critics.find(row => row.key === 'anthropic/claude-opus-5-5-high');
+  assert.equal(legacyRow.reviews, 1);
+  assert.equal(legacyRow.avg_usd, null);
+  assert.equal(legacyRow.total_usd, null);
+});
+
+test('computeModelScorecard isolates first-pass outcomes and orders workers deterministically', () => {
+  const model = { provider: 'openai', model: 'gpt-6.2-astra' };
+  const firstPass = computeModelScorecard([
+    attempt({ taskId: 'FP-zero', models: { worker: model }, rounds: { total: 1, rework: 0, gates: {} } }),
+  ]).workers[0];
+  assert.equal(firstPass.first_pass_pct, 100);
+  const reworked = computeModelScorecard([
+    attempt({ taskId: 'FP-rework', models: { worker: model }, rounds: { total: 2, rework: 1, gates: {} } }),
+  ]).workers[0];
+  assert.equal(reworked.first_pass_pct, 0);
+  const partial = computeModelScorecard([
+    attempt({ taskId: 'FP-partial', models: { worker: model }, partial: true,
+      rounds: { total: 1, rework: 0, gates: {} } }),
+  ]).workers[0];
+  assert.equal(partial.first_pass_pct, null);
+
+  const openRow = attempt({ taskId: 'FP-open', models: { worker: model }, open: true,
+    outcome: 'hold', reason: 'review_verdict:REVIEW_BLOCKED' });
+  const unknownOutcome = attempt({ taskId: 'FP-unknown', models: { worker: model } });
+  unknownOutcome.outcome = null;
+  const incomplete = computeModelScorecard([openRow, unknownOutcome]).workers[0];
+  assert.equal(incomplete.first_pass_pct, null);
+
+  const low = { provider: 'openai', model: 'aaa-low' };
+  const high = { provider: 'openai', model: 'zzz-high' };
+  const ordered = computeModelScorecard([
+    attempt({ taskId: 'O-low', models: { worker: low } }),
+    attempt({ taskId: 'O-high-1', models: { worker: high } }),
+    attempt({ taskId: 'O-high-2', models: { worker: high } }),
+  ]);
+  assert.deepEqual(ordered.workers.map(row => row.key), [
+    'openai/zzz-high',
+    'openai/aaa-low',
+  ]);
+  const tied = computeModelScorecard([
+    attempt({ taskId: 'T-z', models: { worker: { provider: 'openai', model: 'zzz' } } }),
+    attempt({ taskId: 'T-a', models: { worker: { provider: 'openai', model: 'aaa' } } }),
+  ]);
+  assert.deepEqual(tied.workers.map(row => row.key), [
+    'openai/aaa',
+    'openai/zzz',
+  ]);
+});
+
 test('computeModelScorecard handles empty, invalid, and minimal input deterministically', () => {
   const empty = { workers: [], critics: [] };
   assert.deepEqual(computeModelScorecard([]), empty);
@@ -239,6 +319,14 @@ test('computeModelScorecard handles empty, invalid, and minimal input determinis
   assert.equal(first.workers[0].api_equivalent_usd, null);
   assert.equal(first.workers[0].pocket_usd, null);
   assert.equal(first.workers[0].first_pass_pct, null);
+  assert.equal(first.workers[0].avg_rounds, null);
+
+  const gaugeOnly = computeModelScorecard([attempt({
+    taskId: 'gauge-only',
+    tokens: { worker: { ciMinutes: 1 } },
+  })]).workers[0];
+  assert.equal(gaugeOnly.worker_tokens_available, false);
+  assert.equal(gaugeOnly.tokens, null);
 });
 
 test('computeModelScorecard accepts raw telemetry field names and canonicalizes pi harness models', () => {
@@ -272,6 +360,21 @@ test('computeModelScorecard accepts raw telemetry field names and canonicalizes 
   assert.equal(scorecard.critics[0].median_l2_ms, 200);
   assert.equal(scorecard.critics[0].total_usd, 2.3);
   assert.equal(scorecard.critics[0].avg_usd, 2.3);
+
+  const nonPiSlashed = computeModelScorecard([{
+    outcome: 'done',
+    open: false,
+    models: { worker: { provider: 'openai', model: 'nested/model' } },
+  }]).workers[0];
+  assert.equal(nonPiSlashed.provider, 'openai');
+  assert.equal(nonPiSlashed.model, 'nested/model');
+  const piUnslashed = computeModelScorecard([{
+    outcome: 'done',
+    open: false,
+    models: { worker: { provider: 'pi', model: 'gpt-6.2-sol' } },
+  }]).workers[0];
+  assert.equal(piUnslashed.provider, 'pi');
+  assert.equal(piUnslashed.model, 'gpt-6.2-sol');
 });
 
 test('buildUnifiedScorecard attaches byModel windows while preserving existing scorecard fields', () => {
@@ -332,6 +435,25 @@ test('buildUnifiedScorecard attaches byModel windows while preserving existing s
   assert.equal(timeless.factory.byModel['24h'].workers.length, 0);
   assert.equal(timeless.factory.byModel['7d'].workers.length, 0);
   assert.equal(timeless.factory.byModel.all.workers.length, 1);
+
+  const exactNow = buildUnifiedScorecard({
+    telemetry: { attempts: [attempt({ taskId: 'NOW', endedAt: iso(NOW_MS), models: { worker: astra } })] },
+    hilbertTelemetry: null,
+    now: NOW_MS,
+  });
+  assert.equal(exactNow.factory.byModel['24h'].workers.length, 1);
+
+  const whitespaceRows = [
+    attempt({ taskId: '   ', attemptId: 'same', epoch: 1, models: { worker: astra } }),
+    attempt({ taskId: '   ', attemptId: 'same', epoch: 1, models: { worker: astra } }),
+  ];
+  const anonymous = buildUnifiedScorecard({
+    telemetry: { attempts: whitespaceRows },
+    hilbertTelemetry: null,
+    now: NOW_MS,
+  });
+  assert.equal(anonymous.factory.byModel.all.workers.length, 1);
+  assert.equal(anonymous.factory.byModel.all.workers[0].attempts, 2);
 });
 
 test('buildUnifiedScorecard keeps precomputed factory windows and still emits byModel', () => {
@@ -352,4 +474,44 @@ test('buildUnifiedScorecard keeps precomputed factory windows and still emits by
   assert.equal(result.factory['24h'].custom_preserved, true);
   assert.equal(result.factory.byModel['24h'].workers.length, 1);
   assert.equal(result.factory.byModel['24h'].workers[0].model_success_pct, 100);
+
+  const freshAttempt = attempt({ taskId: 'P-fresh', endedAt: iso(now - 1_000) });
+  const fallbackExpected = windows => {
+    const fallback = buildUnifiedScorecard({
+      telemetry: { factoryWindows: windows, attempts: [freshAttempt] },
+      hilbertTelemetry: null,
+      now,
+    });
+    assert.equal(fallback.factory['24h'].attempts, 1);
+    assert.equal(fallback.factory['24h'].custom_preserved, undefined);
+  };
+  const valid24 = { attempts: 9, custom_preserved: true };
+  const valid7d = { attempts: 10 };
+  const defaultExpiry = buildUnifiedScorecard({
+    telemetry: {
+      factoryWindows: { at: now, '24h': valid24, '7d': valid7d },
+      attempts: [freshAttempt],
+    },
+    hilbertTelemetry: null,
+    now,
+  });
+  assert.equal(defaultExpiry.factory['24h'].attempts, 9);
+
+  fallbackExpected({ at: Number.NaN, '24h': valid24, '7d': valid7d });
+  fallbackExpected({ at: now + 1, '24h': valid24, '7d': valid7d });
+  fallbackExpected({ at: now - 2_000, expires: now, '24h': valid24, '7d': valid7d });
+  fallbackExpected({ at: now, '7d': valid7d });
+  fallbackExpected({ at: now, '24h': valid24 });
+
+  const partialHilbert = buildUnifiedScorecard({
+    telemetry: null,
+    hilbertTelemetry: {
+      '24h': { turns: 1, tokens: 10, input_tokens: 8, output_tokens: 2 },
+      '7d': null,
+    },
+    now,
+  });
+  assert.notEqual(partialHilbert.hilbert, null);
+  assert.equal(partialHilbert.hilbert['24h'].turns, 1);
+  assert.equal(partialHilbert.hilbert['7d'], null);
 });

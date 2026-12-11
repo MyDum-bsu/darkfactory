@@ -657,75 +657,96 @@ function finalizeCriticAggregate(slot) {
   };
 }
 
+function attemptOutcomeFacts(attempt) {
+  const outcome = textValue(attempt.outcome)?.toLowerCase() ?? null;
+  const closed = attempt.open !== true;
+  const done = closed && isSuccessOutcome(outcome);
+  return {
+    outcome,
+    closed,
+    done,
+    infraHold: !done && isInfraHoldReason(textValue(attempt.reason), outcome),
+    rounds: attemptRounds(attempt),
+    phases: attemptPhases(attempt),
+  };
+}
+
+function accumulateFirstPass(slot, facts, attempt) {
+  if (facts.infraHold || !facts.closed || facts.outcome === null) return;
+  if (!facts.done) {
+    slot.firstPassEligible += 1;
+    return;
+  }
+  const rework = measured(facts.rounds.rework ?? attempt.reworkRounds ?? attempt.rework_rounds);
+  if (rework === null || (rework === 0 && attempt.partial)) return;
+  slot.firstPassEligible += 1;
+  if (rework === 0) slot.firstPass += 1;
+}
+
+function accumulateWorkerMetrics(slot, attempt, facts) {
+  const roundsTotal = measured(facts.rounds.total);
+  if (roundsTotal !== null) slot.rounds.push(roundsTotal);
+  const workerMs = measured(facts.phases.worker);
+  if (workerMs !== null) slot.workerMs.push(workerMs);
+  const totalMs = measured(attempt.elapsedMs ?? attempt.elapsed_ms ?? facts.phases.total);
+  if (totalMs !== null) slot.totalMs.push(totalMs);
+  const usage = roleUsage(attempt, 'worker');
+  if (usageHasTokenEvidence(usage)) slot.workerTokensAvailable = true;
+  const tokens = tokenTotal(usage);
+  if (tokens !== null) slot.tokens = (slot.tokens ?? 0) + tokens;
+  const cost = attemptCost(attempt);
+  slot.apiEquivalentUsd = addMeasured(slot.apiEquivalentUsd, cost.apiEquivalentUsd);
+  slot.pocketUsd = addMeasured(slot.pocketUsd, cost.pocketUsd);
+}
+
+function accumulateWorkerAttempt(workers, attempt, facts) {
+  const workerModel = scorecardModel(scorecardObject(attempt.models)?.worker);
+  if (workerModel === null) return;
+  const slot = workers.get(workerModel.key) ?? newWorkerAggregate(workerModel);
+  slot.attempts += 1;
+  if (facts.done) slot.done += 1;
+  if (facts.infraHold) slot.infraHolds += 1;
+  accumulateFirstPass(slot, facts, attempt);
+  accumulateWorkerMetrics(slot, attempt, facts);
+  workers.set(workerModel.key, slot);
+}
+
+function accumulateCriticMetrics(slot, facts, cost) {
+  slot.reviews += 1;
+  if ((measured(facts.rounds.gates?.l2) ?? 0) > 0) slot.l2Rejects += 1;
+  const l2Ms = measured(facts.phases.l2_critic);
+  if (l2Ms !== null) slot.l2Ms.push(l2Ms);
+  if (cost === null) return;
+  slot.costUsd = (slot.costUsd ?? 0) + cost;
+  slot.costSamples += 1;
+}
+
+function accumulateCriticAttempt(critics, attempt, facts) {
+  const criticModel = scorecardModel(scorecardObject(attempt.models)?.critic);
+  if (criticModel === null) return;
+  const usage = roleUsage(attempt, 'critic');
+  const cost = criticCost(attempt);
+  if (!criticInvoked(attempt, usage, cost)) return;
+  const slot = critics.get(criticModel.key) ?? newCriticAggregate(criticModel);
+  accumulateCriticMetrics(slot, facts, cost);
+  critics.set(criticModel.key, slot);
+}
+
+const byScorecardVolume = field => (a, b) => (b[field] - a[field]) ||
+  (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
 export function computeModelScorecard(attempts) {
   const workers = new Map();
   const critics = new Map();
   for (const attempt of Array.isArray(attempts) ? attempts : []) {
     if (scorecardObject(attempt) === null) continue;
-    const outcome = textValue(attempt.outcome)?.toLowerCase() ?? null;
-    const reason = textValue(attempt.reason);
-    const closed = attempt.open !== true;
-    const done = closed && isSuccessOutcome(outcome);
-    const infraHold = !done && isInfraHoldReason(reason, outcome);
-    const rounds = attemptRounds(attempt);
-    const phases = attemptPhases(attempt);
-
-    const workerModel = scorecardModel(scorecardObject(attempt.models)?.worker);
-    if (workerModel !== null) {
-      const slot = workers.get(workerModel.key) ?? newWorkerAggregate(workerModel);
-      slot.attempts += 1;
-      if (done) slot.done += 1;
-      if (infraHold) slot.infraHolds += 1;
-      if (!infraHold && closed && outcome !== null) {
-        if (done) {
-          const rework = measured(rounds.rework ?? attempt.reworkRounds ?? attempt.rework_rounds);
-          if (rework !== null && (rework > 0 || !attempt.partial)) {
-            slot.firstPassEligible += 1;
-            if (rework === 0) slot.firstPass += 1;
-          }
-        } else {
-          slot.firstPassEligible += 1;
-        }
-      }
-      const roundsTotal = measured(rounds.total);
-      if (roundsTotal !== null) slot.rounds.push(roundsTotal);
-      const workerMs = measured(phases.worker);
-      if (workerMs !== null) slot.workerMs.push(workerMs);
-      const totalMs = measured(attempt.elapsedMs ?? attempt.elapsed_ms ?? phases.total);
-      if (totalMs !== null) slot.totalMs.push(totalMs);
-      const usage = roleUsage(attempt, 'worker');
-      if (usageHasTokenEvidence(usage)) slot.workerTokensAvailable = true;
-      const tokens = tokenTotal(usage);
-      if (tokens !== null) slot.tokens = (slot.tokens ?? 0) + tokens;
-      const cost = attemptCost(attempt);
-      slot.apiEquivalentUsd = addMeasured(slot.apiEquivalentUsd, cost.apiEquivalentUsd);
-      slot.pocketUsd = addMeasured(slot.pocketUsd, cost.pocketUsd);
-      workers.set(workerModel.key, slot);
-    }
-
-    const criticModel = scorecardModel(scorecardObject(attempt.models)?.critic);
-    if (criticModel !== null) {
-      const usage = roleUsage(attempt, 'critic');
-      const cost = criticCost(attempt);
-      if (criticInvoked(attempt, usage, cost)) {
-        const slot = critics.get(criticModel.key) ?? newCriticAggregate(criticModel);
-        slot.reviews += 1;
-        if ((measured(rounds.gates?.l2) ?? 0) > 0) slot.l2Rejects += 1;
-        const l2Ms = measured(phases.l2_critic);
-        if (l2Ms !== null) slot.l2Ms.push(l2Ms);
-        if (cost !== null) {
-          slot.costUsd = (slot.costUsd ?? 0) + cost;
-          slot.costSamples += 1;
-        }
-        critics.set(criticModel.key, slot);
-      }
-    }
+    const facts = attemptOutcomeFacts(attempt);
+    accumulateWorkerAttempt(workers, attempt, facts);
+    accumulateCriticAttempt(critics, attempt, facts);
   }
-  const byVolume = field => (a, b) => (b[field] - a[field]) ||
-    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
   return {
-    workers: [...workers.values()].map(finalizeWorkerAggregate).sort(byVolume('attempts')),
-    critics: [...critics.values()].map(finalizeCriticAggregate).sort(byVolume('reviews')),
+    workers: [...workers.values()].map(finalizeWorkerAggregate).sort(byScorecardVolume('attempts')),
+    critics: [...critics.values()].map(finalizeCriticAggregate).sort(byScorecardVolume('reviews')),
   };
 }
 
@@ -1212,39 +1233,52 @@ function combineWindowTotals(factoryWin, hilbertWin) {
   };
 }
 
+function precomputedFactoryExpires(precomputed) {
+  if (Number.isFinite(precomputed?.expires)) return precomputed.expires;
+  return Number.isFinite(precomputed?.at) ? precomputed.at + 1000 : -Infinity;
+}
+
+function usablePrecomputedFactoryWindows(precomputed, at) {
+  if (scorecardObject(precomputed) === null) return false;
+  return Number.isFinite(precomputed.at) &&
+    at >= precomputed.at &&
+    at < precomputedFactoryExpires(precomputed) &&
+    Boolean(precomputed['24h']) &&
+    Boolean(precomputed['7d']);
+}
+
+function precomputedFactoryScorecard(precomputed, attempts, at) {
+  return {
+    '24h': { ...precomputed['24h'] },
+    '7d': { ...precomputed['7d'] },
+    byModel: cloneFactoryByModel(precomputed.byModel) ??
+      computeFactoryByModelWindows(attempts ?? [], at),
+  };
+}
+
+function buildFactoryScorecard(telemetry, at) {
+  if (scorecardObject(telemetry) === null) return null;
+  const precomputed = telemetry.factoryWindows;
+  if (usablePrecomputedFactoryWindows(precomputed, at)) {
+    return precomputedFactoryScorecard(precomputed, telemetry.attempts, at);
+  }
+  const windows = computeFactoryScorecardWindows(telemetry.attempts ?? [], at);
+  return { '24h': windows['24h'], '7d': windows['7d'], byModel: windows.byModel };
+}
+
+function buildHilbertScorecard(hilbertTelemetry) {
+  if (scorecardObject(hilbertTelemetry) === null) return null;
+  const w24 = cloneHilbertWindow(hilbertTelemetry['24h']);
+  const w7d = cloneHilbertWindow(hilbertTelemetry['7d']);
+  if (!w24 && !w7d) return null;
+  return { '24h': w24, '7d': w7d };
+}
+
 // Pure unified Factory + Hilbert scorecard across 24h and 7d rolling windows.
 export function buildUnifiedScorecard({ telemetry = null, hilbertTelemetry = null, now = () => Date.now() } = {}) {
   const at = nowMilliseconds(now);
-  let factory = null;
-  if (telemetry !== null && typeof telemetry === 'object' && !Array.isArray(telemetry)) {
-    const precomputed = telemetry.factoryWindows;
-    const precomputedExpires = Number.isFinite(precomputed?.expires)
-      ? precomputed.expires
-      : (Number.isFinite(precomputed?.at) ? precomputed.at + 1000 : -Infinity);
-    if (precomputed && typeof precomputed === 'object' &&
-        Number.isFinite(precomputed.at) && at >= precomputed.at && at < precomputedExpires &&
-        precomputed['24h'] && precomputed['7d']) {
-      factory = {
-        '24h': { ...precomputed['24h'] },
-        '7d': { ...precomputed['7d'] },
-        byModel: cloneFactoryByModel(precomputed.byModel) ??
-          computeFactoryByModelWindows(telemetry.attempts ?? [], at),
-      };
-    } else {
-      const windows = computeFactoryScorecardWindows(telemetry.attempts ?? [], at);
-      factory = { '24h': windows['24h'], '7d': windows['7d'], byModel: windows.byModel };
-    }
-  }
-
-  let hilbert = null;
-  if (hilbertTelemetry !== null && typeof hilbertTelemetry === 'object' && !Array.isArray(hilbertTelemetry)) {
-    const w24 = cloneHilbertWindow(hilbertTelemetry['24h']);
-    const w7d = cloneHilbertWindow(hilbertTelemetry['7d']);
-    if (w24 || w7d) {
-      hilbert = { '24h': w24, '7d': w7d };
-    }
-  }
-
+  const factory = buildFactoryScorecard(telemetry, at);
+  const hilbert = buildHilbertScorecard(hilbertTelemetry);
   return {
     generated_at: new Date(at).toISOString(),
     factory,
