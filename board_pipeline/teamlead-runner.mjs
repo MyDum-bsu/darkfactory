@@ -125,14 +125,14 @@ async function resolveTeamleadPolicyDigest(policy) {
     fail('teamlead_policy_invalid');
   }
   try {
-    const [briefBytes, promptBytes, gateBytes] =
-      await Promise.all([brief, reviewPrompt, reviewGate].map(path => readFile(path)));
-    let routes = {};
-    try {
-      routes = JSON.parse(await readFile(join(dirname(reviewGate), 'routes.json'), 'utf8'));
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-    }
+    // routes.json beside the review gate is a required digest input, exactly as
+    // in the controller and enqueue paths: substituting empty routes for a
+    // missing file would mint a digest no controller ever shares, so the cards
+    // could never be admitted — fail fast instead of publishing dead labels.
+    const [briefBytes, promptBytes, gateBytes, routesText] =
+      await Promise.all([...([brief, reviewPrompt, reviewGate].map(path => readFile(path))),
+        readFile(join(dirname(reviewGate), 'routes.json'), 'utf8')]);
+    const routes = JSON.parse(routesText);
     return policyDigestFor({ policy, brief: briefBytes, reviewPrompt: promptBytes, reviewGate: gateBytes, routes }).primary;
   } catch {
     fail('teamlead_policy_invalid');
