@@ -285,7 +285,7 @@ test('buildMilestoneRollup truncates cleanly with a marker strictly within maxCh
     assert.match(rollup.text, /truncated/);
     assert.equal(rollup.text.endsWith('(truncated)'), true);
   }
-  const full = buildMilestoneRollup({ repoId: 'darkfactory', requestId: 'req-8', cards });
+  const full = buildMilestoneRollup({ repoId: 'darkfactory', requestId: 'req-8', cards, maxChars: 10_000 });
   assert.equal(full.text.includes('truncated'), false);
   assert.deepEqual(full.counts, { total: 40, completed: 0, held: 14, open: 26 });
 });
