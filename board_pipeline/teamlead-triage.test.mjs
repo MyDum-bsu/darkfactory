@@ -125,12 +125,51 @@ test('parseLeadTriageDecision accepts a valid split_cards decision as JSON strin
   }
 });
 
-test('parseLeadTriageDecision falls back to the ceiling fence when a card omits allowed_paths', () => {
-  const parsed = parseLeadTriageDecision({
-    action: 'split_cards',
-    cards: [{ key: 'only', text: 'Do one thing.', needs: [] }],
-  }, { ceilingFence: ['src/', 'ops/x.mjs'] });
-  assert.equal(parsed.cards[0].allowed_paths, 'src/,ops/x.mjs');
+test('parseLeadTriageDecision rejects split cards without their own allowed_paths even when a ceiling exists', () => {
+  // The ceiling bounds the request; it is never the requested scope itself.
+  const wrap = cards => ({ action: 'split_cards', cards });
+  for (const card of [
+    { key: 'only', text: 'Do one thing.', needs: [] },
+    { key: 'only', text: 'Do one thing.', needs: [], allowed_paths: null },
+    { key: 'only', text: 'Do one thing.', needs: [], allowed_paths: undefined },
+    { key: 'only', text: 'Do one thing.', needs: [], allowed_paths: ['src/'] },
+  ]) {
+    assert.throws(() => parseLeadTriageDecision(wrap([card]), { ceilingFence: ['src/', 'ops/x.mjs'] }),
+      /teamlead_triage_invalid/, JSON.stringify(card));
+    assert.throws(() => parseLeadTriageDecision(wrap([card])), /teamlead_triage_invalid/, JSON.stringify(card));
+  }
+});
+
+test('parseLeadTriageDecision treats ceiling array elements as literal entries, never CSV-joined', () => {
+  const wrap = cards => JSON.stringify({ action: 'split_cards', cards });
+  const card = { key: 'a', text: 'Fine.', needs: [], allowed_paths: 'docs/' };
+  // In scope-fence semantics the single array element 'reports,docs/' is one
+  // literal directory entry; it does not contain or grant 'docs/'.
+  assert.throws(() => parseLeadTriageDecision(wrap([card]), { ceilingFence: ['reports,docs/'] }),
+    /teamlead_triage_scope_invalid/);
+  // Two separate array elements are two separate grants.
+  const two = parseLeadTriageDecision(wrap([card]), { ceilingFence: ['reports/', 'docs/'] });
+  assert.equal(two.cards[0].allowed_paths, 'docs/');
+  const expand = { action: 'expand_scope_requeue', allowed_paths: 'docs/', note: 'Update docs.' };
+  assert.throws(() => parseLeadTriageDecision(expand, { ceilingFence: ['reports,docs/'] }),
+    /teamlead_triage_scope_invalid/);
+  assert.equal(parseLeadTriageDecision(expand, { ceilingFence: ['reports/', 'docs/'] }).allowed_paths, 'docs/');
+});
+
+test('parseLeadTriageDecision rejects non-string card keys even when they stringify into the key pattern', () => {
+  const wrap = cards => JSON.stringify({ action: 'split_cards', cards });
+  for (const cards of [
+    [{ key: 1, text: 'A real card.', needs: [], allowed_paths: 'src/' }],
+    [{ key: ['a'], text: 'A real card.', needs: [], allowed_paths: 'src/' }],
+    [{ key: true, text: 'A real card.', needs: [], allowed_paths: 'src/' }],
+    [{ key: 1, text: 'A real card.', needs: [], allowed_paths: 'src/' },
+      { key: '1', text: 'Another real card.', needs: [], allowed_paths: 'src/' }],
+    [{ key: ['a'], text: 'A real card.', needs: [], allowed_paths: 'src/' },
+      { key: ['a'], text: 'Another real card.', needs: [], allowed_paths: 'src/' }],
+  ]) {
+    assert.throws(() => parseLeadTriageDecision(wrap(cards), { ceilingFence: 'src/' }),
+      /teamlead_triage_invalid/, JSON.stringify(cards));
+  }
 });
 
 test('parseLeadTriageDecision rejects malformed input, unknown keys and invalid actions fail-closed', () => {
@@ -165,6 +204,9 @@ test('parseLeadTriageDecision enforces unique keys, topological needs and Englis
     [{ ...card, needs: ['x', 'x'] }],
     [{ ...card, text: '' }],
     [{ ...card, text: '   ' }],
+    [{ ...card, text: '!!!' }],
+    [{ ...card, text: '--- ~~~ ...' }],
+    [{ ...card, text: '42' }],
     [{ ...card, text: 'Текст на русском' }],
     [{ ...card, text: 'x'.repeat(10_001) }],
     [{ ...card, unknown: true }],
@@ -223,6 +265,9 @@ test('parseLeadTriageDecision validates expand_scope_requeue decisions', () => {
     { ...valid, note: 'x'.repeat(501) },
     { ...valid, allowed_paths: '../x' },
     { ...valid, allowed_paths: '' },
+    { ...valid, allowed_paths: null },
+    { ...valid, allowed_paths: undefined },
+    { ...valid, allowed_paths: ['src/a.mjs', 'src/b.mjs'] },
     { action: 'expand_scope_requeue', note: 'x' },
   ]) {
     assert.throws(() => parseLeadTriageDecision(bad, { ceilingFence: 'src/' }), /teamlead_triage_invalid/);
@@ -353,8 +398,16 @@ test('buildMilestoneRollup honors exact length, sha and lineage boundaries', () 
   const shorter = buildMilestoneRollup({ ...base, maxChars: full.text.length - 1 });
   assert.ok(shorter.text.length <= full.text.length - 1);
   assert.match(shorter.text, /truncated/);
-  // Degenerate budgets at or below the marker length hard-slice without a marker.
-  for (const maxChars of [16, 17, 1]) {
+  // Budgets that fit the 16-character marker keep the truncation indicator.
+  for (const maxChars of [16, 17, 18]) {
+    const tiny = buildMilestoneRollup({ ...base, maxChars });
+    assert.ok(tiny.text.length <= maxChars, `${tiny.text.length} <= ${maxChars}`);
+    assert.match(tiny.text, /truncated/);
+    assert.equal(tiny.text.endsWith('(truncated)'), true);
+  }
+  assert.equal(buildMilestoneRollup({ ...base, maxChars: 16 }).text, '\n... (truncated)');
+  // Below the marker length no indicator can fit; hard-slice without a marker.
+  for (const maxChars of [1, 15]) {
     const tiny = buildMilestoneRollup({ ...base, maxChars });
     assert.ok(tiny.text.length <= maxChars);
     assert.equal(tiny.text, full.text.slice(0, maxChars));

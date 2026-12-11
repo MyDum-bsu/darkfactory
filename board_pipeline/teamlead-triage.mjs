@@ -4,7 +4,7 @@
 // Unknown or ambiguous holds never auto-retry: the strict default is
 // escalation to the CTO/owner.
 import { decisionsPromptBlock, projectMemoryPromptBlock } from './intake-prompt.mjs';
-import { parseAllowedPaths } from './scope-fence.mjs';
+import { checkScopeFence, parseAllowedPaths } from './scope-fence.mjs';
 
 const INFRA_REASON = /^(?:transient_recovery_|worker_idle_timeout|local_error:|board_http_|worker_launch_outcome_unknown|spot_)/i;
 const TECHNICAL_REASON = /^(?:scope_fence_violation|scope_expansion_request|mutation_budget_exceeded|mandatory_proof_error:|l2_rework_limit_exceeded|crap_gate_failed|mutation_gate_failed)/i;
@@ -68,15 +68,31 @@ export function buildLeadTriagePrompt({ card, holdReceipt, codeContext, memory, 
   ].filter(Boolean).join('\n\n');
 }
 
+// Normalize the ceiling fence. A string is a comma-separated allowlist parsed
+// by parseAllowedPaths; array elements are individual literal fence entries,
+// exactly as normalizeAllowed treats them in scope-fence.mjs — never joined
+// and reparsed as CSV, which would split one literal entry into several
+// grants. Each array entry is validated through the scope-fence module itself
+// and canonicalized to the trimmed form validateRelativePrefix returns.
 function ceilingEntries(ceilingFence) {
   if (ceilingFence === null || ceilingFence === undefined) return null;
-  if (typeof ceilingFence !== 'string' && !Array.isArray(ceilingFence)) invalid();
-  if (Array.isArray(ceilingFence) && ceilingFence.length === 0) invalid();
-  try {
-    return parseAllowedPaths(Array.isArray(ceilingFence) ? ceilingFence.join(',') : ceilingFence);
-  } catch {
-    invalid();
+  if (typeof ceilingFence === 'string') {
+    try {
+      return parseAllowedPaths(ceilingFence);
+    } catch {
+      invalid();
+    }
   }
+  if (!Array.isArray(ceilingFence) || ceilingFence.length === 0) invalid();
+  return ceilingFence.map(entry => {
+    if (typeof entry !== 'string') invalid();
+    try {
+      checkScopeFence({ allowedPaths: [entry], changedPaths: [] });
+    } catch {
+      invalid();
+    }
+    return entry.trim();
+  });
 }
 
 function insideCeiling(path, ceiling) {
@@ -84,14 +100,13 @@ function insideCeiling(path, ceiling) {
 }
 
 // Parse and validate one card fence; malformed syntax is an invalid decision,
-// escaping the ceiling is a scope violation. A missing per-card fence falls
-// back to the ceiling itself, exactly like the batch fence in teamlead-runner.
+// escaping the ceiling is a scope violation. allowed_paths is mandatory: the
+// ceiling bounds the request, it is never the requested scope itself.
 function cardAllowedPaths(raw, ceiling) {
-  const source = raw ?? (ceiling ? ceiling.join(',') : undefined);
-  if (typeof source !== 'string') invalid();
+  if (typeof raw !== 'string') invalid();
   let paths;
   try {
-    paths = parseAllowedPaths(source);
+    paths = parseAllowedPaths(raw);
   } catch {
     invalid();
   }
@@ -110,7 +125,7 @@ function hasNonLatinProse(text) {
 function englishCardText(value) {
   if (typeof value !== 'string') invalid();
   const text = value.trim();
-  if (!text || text.length > CARD_TEXT_MAX || hasNonLatinProse(text)) invalid();
+  if (!text || text.length > CARD_TEXT_MAX || hasNonLatinProse(text) || !/\p{Script=Latin}/u.test(text)) invalid();
   return text;
 }
 
@@ -131,7 +146,7 @@ function splitCards(value, ceiling, maxSplitCards) {
   const keys = new Set();
   return value.map(card => {
     if (!plainObject(card) || Object.keys(card).some(k => !['key', 'text', 'needs', 'allowed_paths'].includes(k))) invalid();
-    if (!KEY.test(card.key) || keys.has(card.key)) invalid();
+    if (typeof card.key !== 'string' || !KEY.test(card.key) || keys.has(card.key)) invalid();
     const needs = card.needs === undefined ? [] : card.needs;
     if (!Array.isArray(needs) || needs.length > 20 || new Set(needs).size !== needs.length ||
         !needs.every(dep => typeof dep === 'string' && keys.has(dep))) invalid();
@@ -183,7 +198,8 @@ function printable(value) {
 
 function truncateCleanly(draft, maxChars) {
   if (draft.length <= maxChars) return draft;
-  if (maxChars <= TRUNCATION_MARKER.length + 1) return draft.slice(0, maxChars);
+  // Below the marker length no truncation indicator can fit; hard-slice.
+  if (maxChars < TRUNCATION_MARKER.length) return draft.slice(0, maxChars);
   // Drop the trailing partial line so the marker never saws a row in half;
   // a newline at offset 0 is impossible because the draft starts with '#'.
   const cut = draft.slice(0, maxChars - TRUNCATION_MARKER.length).replace(/\n[^\n]*$/, '');
