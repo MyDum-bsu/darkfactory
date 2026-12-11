@@ -517,6 +517,50 @@ test('verifyMandatoryProof accepts a valid l3_visual receipt and rejects tamperi
   }
 });
 
+test('summarizeMandatoryProofFailure preserves crap, mutation, and tlc failure details', () => {
+  const { summarizeMandatoryProofFailure } = mandatoryProofModule;
+  const summary = summarizeMandatoryProofFailure({
+    crap: {
+      ok: false,
+      functions: [
+        { path: 'src/low.js', name: 'low', start: 1, complexity: 2, coverage: 1, crap: 2 },
+        { path: 'src/high.js', name: 'high', start: 10, complexity: 8, coverage: 0, crap: 72 },
+        { path: 'src/legacy-ok.js', name: 'legacyOk', start: 20, complexity: 42, coverage: 0, crap: 1806, legacyBaseComplexity: 41 },
+        { path: 'src/legacy-grew.js', name: 'legacyGrew', start: 30, complexity: 46, coverage: 0, crap: 2162, legacyBaseComplexity: 41 },
+      ],
+    },
+    mutation: {
+      ok: false,
+      killed: 1,
+      total: 2,
+      results: [
+        { path: 'src/a.js', line: 9, original: '===', replacement: '!==', killed: false },
+        { path: 'src/a.js', line: 12, original: '+', replacement: '-', killed: true },
+      ],
+    },
+    tlc: { ok: false },
+  });
+
+  assert.deepEqual(summary, {
+    crap: {
+      ok: false,
+      failedFunctions: [
+        { path: 'src/high.js', name: 'high', start: 10, complexity: 8, coverage: 0, crap: 72 },
+        { path: 'src/legacy-grew.js', name: 'legacyGrew', start: 30, complexity: 46, coverage: 0, crap: 2162, legacyBaseComplexity: 41 },
+      ],
+    },
+    mutation: {
+      ok: false,
+      killed: 1,
+      total: 2,
+      rate: 0.5,
+      survivingByFile: [{ path: 'src/a.js', surviving: 1, total: 2, lines: [9] }],
+      survivingSamples: [{ path: 'src/a.js', line: 9, original: '===', replacement: '!==' }],
+    },
+    tlc: { ok: false },
+  });
+});
+
 test('summarizeMandatoryProofFailure summarizes l3_visual failures with bounded violations and reason', () => {
   const { summarizeMandatoryProofFailure } = mandatoryProofModule;
   const violations = Array.from({ length: 12 }, (_, i) => `violation_${i}`);
