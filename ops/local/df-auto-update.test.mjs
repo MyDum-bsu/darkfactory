@@ -506,7 +506,7 @@ test('pending drain retains queuedAt, atomically rewrites, consumes only obligat
   assert.deepEqual(idleDrain.components.map(component => component.name).sort(), ['agy', 'bb-app']);
   const idleDrainCalls = harness.calls.slice(beforeIdleDrain);
   const restartCalls = idleDrainCalls.filter(([command, args]) => command === 'systemctl' &&
-    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service');
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service bb-hub.service');
   assert.equal(restartCalls.length, 1);
   assert.equal(idleDrainCalls.filter(([command, args]) => command === 'agy' && args[0] === 'update').length, 1);
   assert.equal(idleDrainCalls.filter(([command, args]) => command === 'npm' && args[0] === 'install').length, 0);
@@ -593,7 +593,7 @@ test('concurrent drains serialize exactly one queue consumption and restart', as
   assert.deepEqual(results.map(report => report.status).sort(), ['noop_empty_queue', 'ok']);
   const drainCalls = harness.calls.slice(beforeCalls);
   assert.equal(drainCalls.filter(([command, args]) => command === 'systemctl' &&
-    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service bb-hub.service').length, 1);
   assert.deepEqual((await readPendingQueue(env.pendingFile)).items, {});
 });
 
@@ -902,8 +902,8 @@ test('one tool failure does not stop remaining updates; atomic state report is v
   assert.equal(byName.darkfactory.status, 'updated');
   assert.equal(byName.gitmark.status, 'updated');
   assert.ok(harness.calls.some(([command, args]) => command === 'systemctl' &&
-    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service'));
-  assert.ok(!harness.calls.some(([, args]) => args.includes('bb-hub.service')));
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service bb-hub.service'));
+  assert.ok(harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('bb-hub.service')));
   const persistedRaw = await readFile(env.stateFile, 'utf8');
   const persisted = JSON.parse(persistedRaw);
   assert.equal(persisted.status, 'partial_failure');
@@ -960,7 +960,7 @@ test('pre-install bb-app deferral drains as an update rather than a restart-only
   assert.equal(drainCalls.filter(([command, args]) => command === 'npm' && args[0] === 'install' &&
     args.includes('bb-app@1.1.0')).length, 1);
   assert.equal(drainCalls.filter(([command, args]) => command === 'systemctl' &&
-    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service bb-hub.service').length, 1);
 });
 
 test('hub bb-app installs and restarts when the active probe is idle before and after install', async t => {
@@ -976,7 +976,8 @@ test('hub bb-app installs and restarts when the active probe is idle before and 
   assert.equal(harness.calls.filter(([command, args]) => command === 'npm' && args[0] === 'install' &&
     args.includes('bb-app@1.1.0')).length, 1);
   assert.equal(harness.calls.filter(([command, args]) => command === 'systemctl' &&
-    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service bb-hub.service').length, 1);
+  assert.ok(harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart') && args.includes('bb-hub.service')));
 });
 
 test('hub bb-app busy dry-run remains a dry-run plan without probing or mutating', async t => {
@@ -1112,7 +1113,7 @@ test('scan-unavailable full run keeps bb-app update and restart obligations comb
     args.join(' ') === 'view bb-app version').length, 1);
   assert.equal(drainCalls.filter(([command, args]) => command === 'npm' && args[0] === 'install').length, 0);
   assert.equal(drainCalls.filter(([command, args]) => command === 'systemctl' &&
-    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service bb-hub.service').length, 1);
 });
 
 test('agent observed by the post-install rescan blocks its remaining update', async t => {

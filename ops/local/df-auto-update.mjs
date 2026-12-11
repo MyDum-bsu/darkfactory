@@ -540,7 +540,7 @@ function componentSpecs(ctx) {
     ['bb', () => bbComponent(ctx)],
     ['bb-app', () => npmPackageComponent(ctx, {
       name: 'bb-app', packageName: 'bb-app', roles: ['laptop', 'hub'],
-      smokeCommand: 'bb', restartServices: ['darkfactory-daemon*.service', 'control-room.service'],
+      smokeCommand: 'bb', restartServices: ['darkfactory-daemon*.service', 'control-room.service', 'bb-hub.service'],
     })],
     ['pi', () => npmPackageComponent(ctx, {
       name: 'pi', packageName: ['@mariozechner/pi-coding-agent', '@earendil-works/pi-coding-agent'], roles: ['laptop', 'brain', 'hub', 'worker'],
