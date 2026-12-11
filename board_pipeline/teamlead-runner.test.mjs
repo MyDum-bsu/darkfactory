@@ -209,7 +209,8 @@ test('teamlead provider and model come from policy and keep the exact google/gem
 });
 
 test('invalid teamlead provider or model fails closed before any hc launch', async t => {
-  for (const patch of [{ model: 'bad model' }, { model: '' }, { model: 42 }, { provider: 'has space' }, { provider: '' }]) {
+  for (const patch of [{ model: 'bad model' }, { model: '' }, { model: 42 }, { model: null },
+    { provider: 'has space' }, { provider: '' }, { provider: null }]) {
     const { project, run, launches, batches } = await fixture(t);
     Object.assign(project.policyData.teamlead, patch);
     await assert.rejects(run([posted(owner)]), /teamlead_model_invalid/);
@@ -232,6 +233,33 @@ test('policy_digest resolves from resolvedPolicyDigest or operator files and fai
     project.policyData.resolvedPolicyDigest = 'not-hex';
     await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
     assert.equal(launches.length, 0);
+  }
+  {
+    // An explicit null pin is supplied, not omitted: it never permits fallback.
+    const { project, run, launches } = await fixture(t);
+    project.policyData.policyDigest = null;
+    project.policyData.resolvedPolicyDigest = 'c'.repeat(64);
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
+  {
+    // A malformed resolvedPolicyDigest is not valid 64-hex, so it is simply not
+    // used: resolution falls through to the valid operator files.
+    const { project, run, batches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    project.policyData.resolvedPolicyDigest = 'not-hex';
+    const dir = dirname(project.repo_dir);
+    const brief = join(dir, 'op-brief.md'), reviewPrompt = join(dir, 'op-review.md'), reviewGate = join(dir, 'op-gate.md');
+    await writeFile(brief, 'Implement the request.\n');
+    await writeFile(reviewPrompt, 'Verify the result.\n');
+    await writeFile(reviewGate, 'Gate the merge.\n');
+    await writeFile(join(dir, 'routes.json'), '{"routes":[]}\n');
+    Object.assign(project.policyData, { brief, reviewPrompt, reviewGate });
+    await run([posted(owner)]);
+    const expected = policyDigestFor({ policy: project.policyData, brief: Buffer.from('Implement the request.\n'),
+      reviewPrompt: Buffer.from('Verify the result.\n'), reviewGate: Buffer.from('Gate the merge.\n'),
+      routes: { routes: [] } }).primary;
+    for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, expected);
   }
   {
     const { project, run, launches } = await fixture(t);
