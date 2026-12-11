@@ -34,8 +34,12 @@ const fail = code => { throw new Error(code); };
 // exposed to the model. Only the trusted wrapper writes stdout to a private
 // scratch file (hc screen output is not a lossless structured transport).
 export async function runProjectTeamlead(project, prompt, { docsPath, execFile = exec, signal } = {}) {
-  const leadProvider = project.policyData?.teamlead?.provider ?? 'google';
-  const leadModel = project.policyData?.teamlead?.model ?? 'gemini-4-neon';
+  // Defaults apply only when a setting is omitted entirely; any supplied
+  // non-string value (including null) is a configuration error, not a default.
+  const configuredProvider = project.policyData?.teamlead?.provider;
+  const configuredModel = project.policyData?.teamlead?.model;
+  const leadProvider = configuredProvider === undefined ? 'google' : configuredProvider;
+  const leadModel = configuredModel === undefined ? 'gemini-4-neon' : configuredModel;
   if (!token(leadProvider) || !token(leadModel)) fail('teamlead_model_invalid');
   const cwd = await realpath(project.repo_dir);
   const space = await resolveHerdrSpace({ ...project, repo_dir: cwd,
@@ -112,14 +116,16 @@ async function projectKnowledge(project) {
 // closed before a single event is processed.
 async function resolveTeamleadPolicyDigest(policy) {
   const hex = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-  if (policy.policyDigest != null) {
+  // Only an omitted (undefined) explicit pin permits fallback: any supplied
+  // value, including null, is validated strictly and rejects when malformed.
+  if (policy.policyDigest !== undefined) {
     if (!hex(policy.policyDigest)) fail('teamlead_policy_invalid');
     return policy.policyDigest;
   }
-  if (policy.resolvedPolicyDigest != null) {
-    if (!hex(policy.resolvedPolicyDigest)) fail('teamlead_policy_invalid');
-    return policy.resolvedPolicyDigest;
-  }
+  // The enrolled resolvedPolicyDigest is used when it is valid 64-hex; a
+  // malformed or absent value is simply not usable and resolution falls
+  // through to the operator files.
+  if (hex(policy.resolvedPolicyDigest)) return policy.resolvedPolicyDigest;
   const { brief, reviewPrompt, reviewGate } = policy;
   if (![brief, reviewPrompt, reviewGate].every(path => typeof path === 'string' && path.trim())) {
     fail('teamlead_policy_invalid');
