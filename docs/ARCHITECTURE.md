@@ -48,3 +48,36 @@ Wave V21 operationalizes bounded multi-writer parallelism inside the canonical p
 - `classifyRepoSlots` imports `areScopesDisjoint` from `board_pipeline/scope-disjoint.mjs` to evaluate concurrent active writers (`running` / `rework`) per `repo_id`.
 - When `>= 2` active tasks run on one `repo_id`, Control Room suppresses false `multiWriterWarnings` and reports them under `repoSlots.disjointParallelSlots` only when every concurrent pair has proven disjoint `allowed_paths` (excluding hot-core paths) and distinct, non-nested worktree paths (observed from live controller events/slots, BB thread `environmentPath` / `bb thread show` `environment.path`, or fallback task metadata when no live thread is bound).
 - Any overlapping scope, hot-core touch, missing/invalid scope, shared/nested/missing worktree, or live BB thread with an unallocated (`null`) environment fails closed with a hard entry in `repoSlots.multiWriterWarnings` instead of falling back to static base worktree labels.
+
+## Wave V22 & Reliability Hardening
+
+Wave V22 hardens the canonical pipeline end to end: workers receive deterministic repository context before the first edit, specification quality is audited before execution, visual and performance regressions can be gated opt-in, infrastructure-only holds no longer discard verified work, and promotion to GitHub is split into two secret-scanned stages.
+
+### 1. 1-Hop `code-context` Map in Worker Intake (`board_pipeline/code-context.mjs`)
+
+- Worker intake prompts carry a deterministic, bounded 1-hop map of the code surrounding the task's blast radius: direct importers, direct imports, and exported symbols of the affected modules.
+- The builder is pure-ESM with zero external dependencies, never executes candidate code, never follows symlinks, rejects path traversal outside the repo root, and caps output size (`DEFAULT_MAX_FILES`, `DEFAULT_MAX_CHARS`) so the prompt stays within budget.
+- Workers therefore start from verified repository facts instead of re-deriving the dependency graph by trial and error, reducing scope drift and rework rounds.
+
+### 2. Stage-2 `spec-audit` Contract (`board_pipeline/spec-audit.mjs`)
+
+- Before execution, a clean-session read-only audit inspects the draft specification against the owner source words on exactly four axes: `contradiction`, `unilateral_decision`, `ambiguity`, `requirement_conflict`.
+- The audit contract is fail-closed: verdicts are limited to `PASS` / `REWORK_SPEC`, blocking severities (`P0`, `P1`) force spec rework, and malformed or truncated auditor output never passes silently.
+- A fast deterministic static validator additionally rejects placeholder markers (`TBD`/`TODO`/`FIXME`) and malformed `invariant-spec` blocks before any model call, keeping the audit cheap and reproducible.
+
+### 3. Optional L3 Visual + Performance Regression Gate (`board_pipeline/l3-visual-gate.mjs`)
+
+- `[CODE ONLY — opt-in]` The L3 gate renders the candidate UI at desktop (`1440x900`) and mobile (`390x844`) viewports and compares performance timings against the baseline with a default maximum regression budget of 10% (`DEFAULT_MAX_REGRESSION_PCT`).
+- The gate fails closed on invalid URLs, malformed runner payloads, timeouts, and runner errors; small absolute timing noise is absorbed by `DEFAULT_MIN_ABSOLUTE_DELTA_MS` so the gate stays deterministic rather than flaky.
+- The gate is strictly opt-in and is not enabled across all fleets by default; the mandatory-proof pipeline requires it only when `profile.l3Visual.enabled === true`, and an enabled gate without a runner fails closed with `l3_visual_runner_missing` rather than passing silently.
+
+### 4. Fail-Closed Infra-Hold Candidate Resume (`board_pipeline/candidate-resume.mjs`)
+
+- Candidates stopped by infrastructure-only holds (`provider_quota_exhausted`, `local_checks_error`, L2 review or mandatory-proof infrastructure errors) are persisted controller-side and resumed in a dedicated `df-resume-<hash>` thread instead of losing the verified work.
+- Resume is bounded (`DEFAULT_MAX_CANDIDATE_RESUMES = 2`) and fail-closed: hold reasons outside the explicit infrastructure set never resume, task IDs, SHAs, and digests are strictly validated, and persistence is atomic (write-then-rename) so a crash mid-write cannot corrupt the resume envelope.
+
+### 5. Two-Stage Local + `cloud-hub` Secret-Scanned GitHub Promotion (`ops/df-auto-promote.mjs`)
+
+- Stage one runs locally on `cloud-worker`: `ops/df-auto-promote.mjs` promotes verified branches only while the host is idle, scans the diff for secret patterns (API keys, tokens, private keys), executes a smoke check with automatic rollback on failure, and pushes fail-closed only to allowlisted `git@github.com:MyDum-bsu/<repo>` remotes with an explicit blocklist.
+- Stage two runs on `cloud-hub`: GitHub-bound promotion repeats the secret scan on exactly the commits being promoted, so no candidate reaches the remote without an independent scan on the hub side.
+- Both stages are idle-safe and fail-closed: dirty worktrees, active git lock files, unreachable remotes, or non-allowlisted targets defer or reject the promotion instead of forcing it, and protected-branch merges continue to require explicit owner approval.
