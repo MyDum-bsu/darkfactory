@@ -4,9 +4,10 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { policyDigestFor } from './config-compiler.mjs';
+import { canonicalPolicyDigest, invariantPolicyDigest, policyDigestFor } from './config-compiler.mjs';
 import { createDispatcher } from './dispatcher.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
+import { teamleadIntakePrompt } from './intake-prompt.mjs';
 import { queueModeSpecInputs } from './run-transport.mjs';
 import { watchProjectRequests } from './teamlead-runner.mjs';
 import { openUnifiedLedger } from './unified-ledger.mjs';
@@ -252,12 +253,41 @@ test('policy_digest resolves from resolvedPolicyDigest or operator files and fai
     await writeFile(brief, 'Implement the request.\n');
     await writeFile(reviewPrompt, 'Verify the result.\n');
     await writeFile(reviewGate, 'Gate the merge.\n');
+    await writeFile(join(dir, 'routes.json'), '{"routes":[]}\n');
     Object.assign(project.policyData, { brief, reviewPrompt, reviewGate });
     await run([posted(owner)]);
     const expected = policyDigestFor({ policy: project.policyData, brief: Buffer.from('Implement the request.\n'),
-      reviewPrompt: Buffer.from('Verify the result.\n'), reviewGate: Buffer.from('Gate the merge.\n'), routes: {} }).primary;
+      reviewPrompt: Buffer.from('Verify the result.\n'), reviewGate: Buffer.from('Gate the merge.\n'),
+      routes: { routes: [] } }).primary;
     assert.match(expected, /^[0-9a-f]{64}$/);
     for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, expected);
+  }
+  {
+    // The canonical digest always binds routes.json beside the review gate;
+    // silently substituting empty routes would mint a digest no controller shares.
+    const { project, run, launches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    const dir = dirname(project.repo_dir);
+    const brief = join(dir, 'op-brief.md'), reviewPrompt = join(dir, 'op-review.md'), reviewGate = join(dir, 'op-gate.md');
+    await writeFile(brief, 'Implement the request.\n');
+    await writeFile(reviewPrompt, 'Verify the result.\n');
+    await writeFile(reviewGate, 'Gate the merge.\n');
+    Object.assign(project.policyData, { brief, reviewPrompt, reviewGate });
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
+  {
+    const { project, run, launches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    const dir = dirname(project.repo_dir);
+    const brief = join(dir, 'op-brief.md'), reviewPrompt = join(dir, 'op-review.md'), reviewGate = join(dir, 'op-gate.md');
+    await writeFile(brief, 'Implement the request.\n');
+    await writeFile(reviewPrompt, 'Verify the result.\n');
+    await writeFile(reviewGate, 'Gate the merge.\n');
+    await writeFile(join(dir, 'routes.json'), '{corrupt\n');
+    Object.assign(project.policyData, { brief, reviewPrompt, reviewGate });
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
   }
   {
     const { project, run, launches } = await fixture(t);
@@ -267,6 +297,71 @@ test('policy_digest resolves from resolvedPolicyDigest or operator files and fai
       reviewGate: join(dir, 'missing-gate') });
     await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
     assert.equal(launches.length, 0);
+  }
+});
+
+test('policy_digest precedence: explicit pin beats resolvedPolicyDigest, resolvedPolicyDigest beats operator files', async t => {
+  {
+    const { project, run, batches } = await fixture(t);
+    project.policyData.resolvedPolicyDigest = 'c'.repeat(64);
+    await run([posted(owner)]);
+    for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, 'b'.repeat(64));
+  }
+  {
+    // Operator file paths that do not exist prove the files are never consulted
+    // when a valid resolvedPolicyDigest is enrolled.
+    const { project, run, batches } = await fixture(t);
+    delete project.policyData.policyDigest;
+    project.policyData.resolvedPolicyDigest = 'c'.repeat(64);
+    const dir = dirname(project.repo_dir);
+    Object.assign(project.policyData, { brief: join(dir, 'missing-brief'), reviewPrompt: join(dir, 'missing-prompt'),
+      reviewGate: join(dir, 'missing-gate') });
+    await run([posted(owner)]);
+    for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, 'c'.repeat(64));
+  }
+  {
+    // An explicit invalid pin fails closed even when every fallback is available.
+    const { project, run, launches } = await fixture(t);
+    project.policyData.policyDigest = 'Z'.repeat(64);
+    project.policyData.resolvedPolicyDigest = 'c'.repeat(64);
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+  }
+});
+
+test('operator-file resolution follows the policy digest version: v2 pins the role-decoupled invariant digest', async t => {
+  const { project, run, batches } = await fixture(t);
+  delete project.policyData.policyDigest;
+  project.policyData.policyDigestVersion = 'v2';
+  const dir = dirname(project.repo_dir);
+  const brief = join(dir, 'op-brief.md'), reviewPrompt = join(dir, 'op-review.md'), reviewGate = join(dir, 'op-gate.md');
+  await writeFile(brief, 'Implement the request.\n');
+  await writeFile(reviewPrompt, 'Verify the result.\n');
+  await writeFile(reviewGate, 'Gate the merge.\n');
+  await writeFile(join(dir, 'routes.json'), '{"routes":[]}\n');
+  Object.assign(project.policyData, { brief, reviewPrompt, reviewGate });
+  await run([posted(owner)]);
+  const inputs = { policy: project.policyData, brief: Buffer.from('Implement the request.\n'),
+    reviewPrompt: Buffer.from('Verify the result.\n'), reviewGate: Buffer.from('Gate the merge.\n'), routes: { routes: [] } };
+  const v2 = invariantPolicyDigest(inputs);
+  assert.notEqual(v2, canonicalPolicyDigest(inputs));
+  assert.equal(policyDigestFor(inputs).primary, v2);
+  for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, v2);
+});
+
+test('teamleadIntakePrompt code-context block appears only for non-blank text and never alters the baseline', () => {
+  const slice = { digest: 'b'.repeat(64), ids: [], text: '' };
+  const base = { requestBlock: 'Request.', splitContext: undefined, fence: undefined, memory: slice, decisions: slice };
+  const baseline = teamleadIntakePrompt(base);
+  for (const blank of [undefined, null, '', '  \n\t ']) {
+    assert.equal(teamleadIntakePrompt({ ...base, codeContext: blank }), baseline);
+  }
+  const withMap = teamleadIntakePrompt({ ...base, codeContext: '  - a.mjs: exports=[a] imports=[] importedBy=[]\n' });
+  assert.ok(withMap.includes('Repository code-context map (read-only):\n- a.mjs: exports=[a] imports=[] importedBy=[]'));
+  assert.ok(!withMap.includes('  - a.mjs'));
+  for (const prompt of [baseline, withMap]) {
+    assert.match(prompt, /small and atomic/);
+    assert.match(prompt, /exact test file paths/);
   }
 });
 
