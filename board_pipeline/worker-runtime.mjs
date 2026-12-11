@@ -228,9 +228,9 @@ function parseSessionUsage(session) {
 
 function validRecoveredUsage(usage) {
   if (usage === null || typeof usage !== 'object' || Array.isArray(usage) || usage.unavailable === true) return false;
-  // Every present counter must be a non-negative finite number; a single
-  // corrupt sibling invalidates the whole recovered object.
-  const counters = ['input', 'output', 'cached'].filter(key => usage[key] !== undefined);
+  // Nullish counters are unreported; every non-nullish counter must be a
+  // non-negative finite number, and one corrupt sibling invalidates the object.
+  const counters = ['input', 'output', 'cached'].filter(key => usage[key] !== undefined && usage[key] !== null);
   return counters.length > 0 && counters.every(key => typeof usage[key] === 'number' &&
     Number.isFinite(usage[key]) && usage[key] >= 0);
 }

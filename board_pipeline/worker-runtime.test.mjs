@@ -1145,6 +1145,8 @@ test('hc observe session usage fallback fails open on errors and invalid results
     // A valid sibling counter must not whitewash a corrupt negative one.
     async () => ({ input: -1, output: 6, cached: 0, source: 'devin_session_export' }),
     async () => ({ input: 5, output: Number.POSITIVE_INFINITY, cached: 0, source: 'devin_session_export' }),
+    async () => ({ input: 5, output: 6, cached: 'corrupt', source: 'devin_session_export' }),
+    async () => ({ input: null, output: null, cached: null, source: 'devin_session_export' }),
     async () => ({ unavailable: true, input: 1, output: 1, cached: 1, source: 'devin_session_export' }),
   ]) {
     const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
@@ -1176,6 +1178,21 @@ test('hc observe session usage fallback reports unavailable when no inline evide
     assert.equal(observed.state, 'exited');
     assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
   }
+});
+
+test('hc observe treats null recovered usage counters as unreported', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-null-usage', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: 'plain completion text' }) });
+  const extracted = { input: 100, output: 20, cached: null, source: 'devin_session_export' };
+  const observed = await createWorkerRuntime({ kind: 'hc', exec,
+    extractSessionUsage: async () => extracted }).observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+    worktree: '/tmp/worktree' });
+  assert.deepEqual(observed.usage, extracted);
 });
 
 test('hc observe accepts zero-valued session usage counters', async () => {
