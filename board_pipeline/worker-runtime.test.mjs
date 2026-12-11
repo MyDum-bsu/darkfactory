@@ -1080,6 +1080,62 @@ test('subproc observe reports unavailable usage explicitly when the provider emi
   assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
 });
 
+test('hc observe falls back to session usage when terminal output has no usage', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-usage', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: 'plain completion text' }) });
+  const calls = [];
+  const extracted = { input: 101, output: 23, cached: 7, source: 'devin_session_export' };
+  const runtime = createWorkerRuntime({ kind: 'hc', exec, homeDir: '/tmp/usage-home',
+    extractSessionUsage: async args => { calls.push(args); return extracted; } });
+  const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+    worktree: '/tmp/worktree', executor: { provider: 'acp-devin' } });
+  assert.deepEqual(calls, [{ provider: 'devin', sessionId: 'ses-usage', worktree: '/tmp/worktree', homeDir: '/tmp/usage-home' }]);
+  assert.deepEqual(observed.usage, extracted);
+});
+
+test('hc observe keeps valid inline usage ahead of the session fallback', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-inline', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  const line = JSON.stringify({ type: 'result', usage: { input: 20, output: 6, cached: 8 } });
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: `${line}\n` }) });
+  const calls = [];
+  const runtime = createWorkerRuntime({ kind: 'hc', exec,
+    extractSessionUsage: async args => { calls.push(args); return { input: 1, output: 1, cached: 1, source: 'wrong' }; } });
+  const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+    worktree: '/tmp/worktree' });
+  assert.deepEqual(observed.usage, { input: 20, output: 6, cached: 8, source: 'devin_output' });
+  assert.deepEqual(calls, []);
+});
+
+test('hc observe session usage fallback fails open on errors and unavailable results', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-fail-open', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  for (const extractSessionUsage of [
+    async () => { throw new Error('export failed'); },
+    async () => ({ unavailable: true, reason: 'export_failed' }),
+  ]) {
+    const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+      ? { stdout: JSON.stringify(terminal) }
+      : { stdout: JSON.stringify({ text: 'plain completion text' }) });
+    const runtime = createWorkerRuntime({ kind: 'hc', exec, extractSessionUsage });
+    const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+      worktree: '/tmp/worktree' });
+    assert.equal(observed.state, 'exited');
+    assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
+  }
+});
+
 test('hc observe exposes terminal duration and parses worker usage without double-counting output copies', async () => {
   const piLine = JSON.stringify({ type: 'message_end', message: { role: 'assistant', responseId: 'resp-9',
     usage: { input: 20, output: 6, cacheRead: 8 } } });
