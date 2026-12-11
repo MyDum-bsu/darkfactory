@@ -108,7 +108,7 @@ function compactTelemetryAttempt(entry) {
   const reworkRounds = finiteNumber(rounds.rework) ?? firstNumber(entry.rework_rounds, entry.reworkRounds);
   if (rounds.rework === null) rounds.rework = reworkRounds;
   const costs = Object.fromEntries(SCORE_ROLES.map(role =>
-    [role, normalizeCost(entry.costs?.[role])]));
+    [role, normalizeCost(entry.costs?.[role]) ?? normalizeCost(objectValue(entry.tokens?.[role]))]));
   const labels = entry.labels !== null && typeof entry.labels === 'object' && !Array.isArray(entry.labels)
     ? entry.labels : {};
   const models = {
@@ -578,7 +578,10 @@ function attemptCost(attempt) {
 
 function criticCost(attempt) {
   const costs = scorecardObject(attempt?.costs);
-  return normalizeCost(costs?.critic);
+  // Object-shaped usage can carry an explicitly labeled provider bill; a bare
+  // numeric total is a token count and never reaches normalizeCost.
+  const usage = scorecardObject(scorecardObject(attempt?.tokens)?.critic);
+  return normalizeCost(costs?.critic) ?? normalizeCost(usage);
 }
 
 function criticInvoked(attempt, usage, cost) {

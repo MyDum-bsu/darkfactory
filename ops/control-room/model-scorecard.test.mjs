@@ -547,6 +547,98 @@ test('bare critic token totals are usage evidence, not USD billing evidence', ()
   assert.equal(unified.factory['24h'].pocket_usd, null);
 });
 
+test('labeled critic usage cost is billing evidence in direct and unified paths', () => {
+  const rawAttempt = {
+    task_id: 'T1',
+    outcome: 'done',
+    open: false,
+    ended_at: iso(NOW_MS - 1_000),
+    models: { critic: { provider: 'google', model: 'gemini-4-neon' } },
+    tokens: { critic: { input: 1_200, cost_usd: 0.25 } },
+    phases_ms: { l2_critic: 10 },
+  };
+
+  const direct = computeModelScorecard([rawAttempt]);
+  assert.equal(direct.critics.length, 1);
+  assert.equal(direct.critics[0].reviews, 1);
+  assert.equal(direct.critics[0].total_usd, 0.25);
+  assert.equal(direct.critics[0].avg_usd, 0.25);
+
+  const unified = buildUnifiedScorecard({
+    telemetry: { attempts: [rawAttempt] },
+    hilbertTelemetry: null,
+    now: NOW_MS,
+  });
+  const compacted = unified.factory.byModel.all.critics[0];
+  assert.equal(compacted.reviews, 1);
+  assert.equal(compacted.total_usd, 0.25);
+  assert.equal(compacted.avg_usd, 0.25);
+});
+
+test('explicit critic cost wins over the usage-labeled bill without double counting', () => {
+  const rawAttempt = {
+    task_id: 'T2',
+    outcome: 'done',
+    open: false,
+    ended_at: iso(NOW_MS - 1_000),
+    models: { critic: { provider: 'google', model: 'gemini-4-neon' } },
+    tokens: { critic: { input: 1_200, cost_usd: 0.25 } },
+    costs: { critic: 0.1 },
+    phases_ms: { l2_critic: 10 },
+  };
+
+  for (const row of [
+    computeModelScorecard([rawAttempt]).critics[0],
+    buildUnifiedScorecard({
+      telemetry: { attempts: [rawAttempt] },
+      hilbertTelemetry: null,
+      now: NOW_MS,
+    }).factory.byModel.all.critics[0],
+  ]) {
+    assert.equal(row.reviews, 1);
+    assert.equal(row.total_usd, 0.1);
+    assert.equal(row.avg_usd, 0.1);
+  }
+});
+
+test('cost-only critic usage objects and alternate cost labels survive as billing evidence', () => {
+  const camel = {
+    task_id: 'T3',
+    outcome: 'done',
+    open: false,
+    ended_at: iso(NOW_MS - 1_000),
+    models: { critic: { provider: 'google', model: 'gemini-4-neon' } },
+    tokens: { critic: { costUsd: 0.4 } },
+    phases_ms: { l2_critic: 10 },
+  };
+  const direct = computeModelScorecard([camel]).critics[0];
+  assert.equal(direct.reviews, 1);
+  assert.equal(direct.total_usd, 0.4);
+  assert.equal(direct.avg_usd, 0.4);
+  const compacted = buildUnifiedScorecard({
+    telemetry: { attempts: [camel] },
+    hilbertTelemetry: null,
+    now: NOW_MS,
+  }).factory.byModel.all.critics[0];
+  assert.equal(compacted.reviews, 1);
+  assert.equal(compacted.total_usd, 0.4);
+  assert.equal(compacted.avg_usd, 0.4);
+
+  const invalid = {
+    task_id: 'T4',
+    outcome: 'done',
+    open: false,
+    ended_at: iso(NOW_MS - 1_000),
+    models: { critic: { provider: 'google', model: 'gemini-4-neon' } },
+    tokens: { critic: { input: 1_200, cost_usd: -5 } },
+    phases_ms: { l2_critic: 10 },
+  };
+  const invalidRow = computeModelScorecard([invalid]).critics[0];
+  assert.equal(invalidRow.reviews, 1);
+  assert.equal(invalidRow.total_usd, null);
+  assert.equal(invalidRow.avg_usd, null);
+});
+
 test('buildUnifiedScorecard preserves critic phase-status invocation evidence through compaction', () => {
   const unified = buildUnifiedScorecard({
     telemetry: {
