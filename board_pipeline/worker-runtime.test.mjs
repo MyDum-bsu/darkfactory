@@ -1142,11 +1142,34 @@ test('hc observe session usage fallback fails open on errors and invalid results
     async () => ({}),
     async () => ({ input: Number.NaN }),
     async () => ({ input: -1 }),
+    // A valid sibling counter must not whitewash a corrupt negative one.
+    async () => ({ input: -1, output: 6, cached: 0, source: 'devin_session_export' }),
+    async () => ({ input: 5, output: Number.POSITIVE_INFINITY, cached: 0, source: 'devin_session_export' }),
     async () => ({ unavailable: true, input: 1, output: 1, cached: 1, source: 'devin_session_export' }),
   ]) {
     const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
       ? { stdout: JSON.stringify(terminal) }
       : { stdout: JSON.stringify({ text: 'plain completion text' }) });
+    const runtime = createWorkerRuntime({ kind: 'hc', exec, extractSessionUsage });
+    const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+      worktree: '/tmp/worktree' });
+    assert.equal(observed.state, 'exited');
+    assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
+  }
+});
+
+test('hc observe session usage fallback reports unavailable when no inline evidence seeds usage', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-empty-fail', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  for (const extractSessionUsage of [
+    async () => { throw new Error('export failed'); },
+    async () => ({ unavailable: true, reason: 'session_not_found' }),
+  ]) {
+    const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+      ? { stdout: JSON.stringify(terminal) }
+      : { stdout: JSON.stringify({ text: '' }) });
     const runtime = createWorkerRuntime({ kind: 'hc', exec, extractSessionUsage });
     const observed = await runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
       worktree: '/tmp/worktree' });

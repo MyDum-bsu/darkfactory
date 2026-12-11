@@ -227,22 +227,26 @@ function parseSessionUsage(session) {
 }
 
 function validRecoveredUsage(usage) {
-  return usage !== null && typeof usage === 'object' && !Array.isArray(usage) && usage.unavailable !== true &&
-    ['input', 'output', 'cached'].some(key => typeof usage[key] === 'number' &&
-      Number.isFinite(usage[key]) && usage[key] >= 0);
+  if (usage === null || typeof usage !== 'object' || Array.isArray(usage) || usage.unavailable === true) return false;
+  // Every present counter must be a non-negative finite number; a single
+  // corrupt sibling invalidates the whole recovered object.
+  const counters = ['input', 'output', 'cached'].filter(key => usage[key] !== undefined);
+  return counters.length > 0 && counters.every(key => typeof usage[key] === 'number' &&
+    Number.isFinite(usage[key]) && usage[key] >= 0);
 }
 
 async function recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir }) {
   if (!['idle', 'done', 'exited'].includes(state) ||
       !(usage === undefined || usage?.unavailable === true) ||
       typeof sessionId !== 'string' || sessionId === '') return usage;
+  const fallback = usage ?? { unavailable: true, reason: 'usage_unavailable' };
   try {
     const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
     const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
       sessionId, worktree: input.worktree, homeDir });
-    return validRecoveredUsage(recovered) ? recovered : usage;
+    return validRecoveredUsage(recovered) ? recovered : fallback;
   } catch {
-    return usage;
+    return fallback;
   }
 }
 
