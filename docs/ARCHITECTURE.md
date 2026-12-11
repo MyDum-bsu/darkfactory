@@ -68,7 +68,8 @@ Wave V22 hardens the canonical pipeline end to end: workers receive deterministi
 ### 3. Optional L3 Visual + Performance Regression Gate (`board_pipeline/l3-visual-gate.mjs`)
 
 - `[CODE ONLY — opt-in]` The L3 gate renders the candidate UI at desktop (`1440x900`) and mobile (`390x844`) viewports and compares performance timings against the baseline with a default maximum regression budget of 10% (`DEFAULT_MAX_REGRESSION_PCT`).
-- The gate fails closed on invalid URLs, malformed runner payloads, timeouts, and runner errors; small absolute timing noise is absorbed by `DEFAULT_MIN_ABSOLUTE_DELTA_MS` so the gate stays deterministic rather than flaky.
+- A regression is flagged only when both conditions hold: the relative increase reaches the percentage threshold and the absolute delta reaches the 25 ms noise floor (`DEFAULT_MIN_ABSOLUTE_DELTA_MS`). For example, baseline 100 ms → candidate 115 ms is a 15% increase but only 15 ms absolute, so `evaluatePerfRegression` returns `ok=true`; this keeps the gate deterministic rather than flaky on small absolute timing noise.
+- The gate fails closed on invalid URLs, malformed runner payloads, timeouts, and runner errors.
 - The gate is strictly opt-in and is not enabled across all fleets by default; the mandatory-proof pipeline requires it only when `profile.l3Visual.enabled === true`, and an enabled gate without a runner fails closed with `l3_visual_runner_missing` rather than passing silently.
 
 ### 4. Fail-Closed Infra-Hold Candidate Resume (`board_pipeline/candidate-resume.mjs`)
@@ -78,6 +79,6 @@ Wave V22 hardens the canonical pipeline end to end: workers receive deterministi
 
 ### 5. Two-Stage Local + `cloud-hub` Secret-Scanned GitHub Promotion (`ops/df-auto-promote.mjs`)
 
-- Stage one runs locally on `cloud-worker`: `ops/df-auto-promote.mjs` promotes verified branches only while the host is idle, scans the diff for secret patterns (API keys, tokens, private keys), executes a smoke check with automatic rollback on failure, and pushes fail-closed only to allowlisted `git@github.com:MyDum-bsu/<repo>` remotes with an explicit blocklist.
+- Stage one runs locally on `cloud-worker`: `ops/df-auto-promote.mjs` promotes verified branches locally only while the host is idle, scans the diff for secret patterns (API keys, tokens, private keys), and executes a smoke check with automatic rollback on failure. With the default `pushAllowed = false` the script returns `promoted` without calling `git push`: the secret-scanned GitHub push is reserved for `cloud-hub`. (The script does support an opt-in push — fail-closed to allowlisted `git@github.com:MyDum-bsu/<repo>` remotes with an explicit blocklist — but that is not the worker's role in this deployment.)
 - Stage two runs on `cloud-hub`: GitHub-bound promotion repeats the secret scan on exactly the commits being promoted, so no candidate reaches the remote without an independent scan on the hub side.
 - Both stages are idle-safe and fail-closed: dirty worktrees, active git lock files, unreachable remotes, or non-allowlisted targets defer or reject the promotion instead of forcing it, and protected-branch merges continue to require explicit owner approval.
