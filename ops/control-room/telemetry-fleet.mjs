@@ -86,6 +86,14 @@ function compactTelemetryAttempt(entry) {
       }
     }
   }
+  const rawPhasesStatus = objectValue(entry.phases_status) ?? objectValue(entry.phasesStatus) ?? {};
+  const phasesStatus = Object.fromEntries(Object.entries(rawPhasesStatus)
+    .map(([key, value]) => {
+      const phase = textValue(key);
+      const status = textValue(value);
+      return phase === null || status === null ? null : [phase, status];
+    })
+    .filter(Boolean));
   const rawRounds = objectValue(entry.rounds);
   const rounds = rawRounds
     ? {
@@ -100,7 +108,7 @@ function compactTelemetryAttempt(entry) {
   const reworkRounds = finiteNumber(rounds.rework) ?? firstNumber(entry.rework_rounds, entry.reworkRounds);
   if (rounds.rework === null) rounds.rework = reworkRounds;
   const costs = Object.fromEntries(SCORE_ROLES.map(role =>
-    [role, normalizeCost(entry.costs?.[role]) ?? normalizeCost(entry.tokens?.[role])]));
+    [role, normalizeCost(entry.costs?.[role])]));
   const labels = entry.labels !== null && typeof entry.labels === 'object' && !Array.isArray(entry.labels)
     ? entry.labels : {};
   const models = {
@@ -147,6 +155,7 @@ function compactTelemetryAttempt(entry) {
     elapsedMs: finiteNumber(phasesMs.total) ?? firstNumber(entry.elapsed_ms, entry.elapsedMs) ??
       (startedMs !== null && endedMs !== null && endedMs >= startedMs ? endedMs - startedMs : null),
     phasesMs,
+    phasesStatus,
     phaseFailures,
     rounds,
     reworkRounds,
@@ -569,7 +578,7 @@ function attemptCost(attempt) {
 
 function criticCost(attempt) {
   const costs = scorecardObject(attempt?.costs);
-  return normalizeCost(costs?.critic) ?? normalizeCost(scorecardObject(attempt?.tokens)?.critic);
+  return normalizeCost(costs?.critic);
 }
 
 function criticInvoked(attempt, usage, cost) {

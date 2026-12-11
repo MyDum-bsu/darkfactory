@@ -515,3 +515,58 @@ test('buildUnifiedScorecard keeps precomputed factory windows and still emits by
   assert.equal(partialHilbert.hilbert['24h'].turns, 1);
   assert.equal(partialHilbert.hilbert['7d'], null);
 });
+
+test('bare critic token totals are usage evidence, not USD billing evidence', () => {
+  const rawAttempt = {
+    task_id: 'T1',
+    outcome: 'done',
+    open: false,
+    ended_at: iso(NOW_MS - 1_000),
+    models: { critic: { provider: 'google', model: 'gemini-4-neon' } },
+    tokens: { critic: 1_200 },
+    phases_ms: { l2_critic: null },
+  };
+
+  const direct = computeModelScorecard([rawAttempt]);
+  assert.equal(direct.critics.length, 1);
+  assert.equal(direct.critics[0].reviews, 1);
+  assert.equal(direct.critics[0].total_usd, null);
+  assert.equal(direct.critics[0].avg_usd, null);
+
+  const unified = buildUnifiedScorecard({
+    telemetry: { attempts: [rawAttempt] },
+    hilbertTelemetry: null,
+    now: NOW_MS,
+  });
+  const compacted = unified.factory.byModel.all.critics[0];
+  assert.equal(compacted.reviews, 1);
+  assert.equal(compacted.total_usd, null);
+  assert.equal(compacted.avg_usd, null);
+  assert.equal(unified.factory['24h'].tokens, 1_200);
+  assert.equal(unified.factory['24h'].api_equivalent_usd, null);
+  assert.equal(unified.factory['24h'].pocket_usd, null);
+});
+
+test('buildUnifiedScorecard preserves critic phase-status invocation evidence through compaction', () => {
+  const unified = buildUnifiedScorecard({
+    telemetry: {
+      attempts: [{
+        task_id: 'T1',
+        outcome: 'done',
+        open: false,
+        ended_at: iso(NOW_MS - 1_000),
+        models: { critic: { provider: 'google', model: 'gemini-4-neon' } },
+        phases_ms: { l2_critic: null },
+        phases_status: { l2_critic: 'done' },
+        rounds: { total: 1, rework: 0, gates: {} },
+      }],
+    },
+    hilbertTelemetry: null,
+    now: NOW_MS,
+  });
+
+  assert.equal(unified.factory.byModel.all.critics.length, 1);
+  assert.equal(unified.factory.byModel.all.critics[0].key, 'google/gemini-4-neon');
+  assert.equal(unified.factory.byModel.all.critics[0].reviews, 1);
+  assert.equal(unified.factory.byModel.all.critics[0].median_l2_ms, null);
+});
