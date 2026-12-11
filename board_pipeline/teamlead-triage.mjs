@@ -70,9 +70,13 @@ export function buildLeadTriagePrompt({ card, holdReceipt, codeContext, memory, 
 
 function ceilingEntries(ceilingFence) {
   if (ceilingFence === null || ceilingFence === undefined) return null;
-  if (typeof ceilingFence === 'string') return parseAllowedPaths(ceilingFence);
-  if (!Array.isArray(ceilingFence) || ceilingFence.length === 0) invalid();
-  return ceilingEntries(ceilingFence.join(','));
+  if (typeof ceilingFence !== 'string' && !Array.isArray(ceilingFence)) invalid();
+  if (Array.isArray(ceilingFence) && ceilingFence.length === 0) invalid();
+  try {
+    return parseAllowedPaths(Array.isArray(ceilingFence) ? ceilingFence.join(',') : ceilingFence);
+  } catch {
+    invalid();
+  }
 }
 
 function insideCeiling(path, ceiling) {
@@ -84,7 +88,7 @@ function insideCeiling(path, ceiling) {
 // back to the ceiling itself, exactly like the batch fence in teamlead-runner.
 function cardAllowedPaths(raw, ceiling) {
   const source = raw ?? (ceiling ? ceiling.join(',') : undefined);
-  if (source === undefined || typeof source !== 'string') invalid();
+  if (typeof source !== 'string') invalid();
   let paths;
   try {
     paths = parseAllowedPaths(source);
@@ -180,9 +184,9 @@ function printable(value) {
 function truncateCleanly(draft, maxChars) {
   if (draft.length <= maxChars) return draft;
   if (maxChars <= TRUNCATION_MARKER.length + 1) return draft.slice(0, maxChars);
-  let cut = draft.slice(0, maxChars - TRUNCATION_MARKER.length);
-  const newline = cut.lastIndexOf('\n');
-  if (newline > 0) cut = cut.slice(0, newline);
+  // Drop the trailing partial line so the marker never saws a row in half;
+  // a newline at offset 0 is impossible because the draft starts with '#'.
+  const cut = draft.slice(0, maxChars - TRUNCATION_MARKER.length).replace(/\n[^\n]*$/, '');
   return cut + TRUNCATION_MARKER;
 }
 

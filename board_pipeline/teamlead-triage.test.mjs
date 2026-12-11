@@ -290,6 +290,91 @@ test('buildMilestoneRollup truncates cleanly with a marker strictly within maxCh
   assert.deepEqual(full.counts, { total: 40, completed: 0, held: 14, open: 26 });
 });
 
+test('buildLeadTriagePrompt renders contiguous instructions and enforces exact size boundaries', () => {
+  const prompt = buildLeadTriagePrompt({
+    card: { id: 'c' }, holdReceipt: { reason: 'x' }, memory, decisions,
+  });
+  // The instruction sentence must survive concatenation ungarbled.
+  assert.match(prompt, /hold triage\. You have no tools/);
+  // Receipt serialized to exactly 4000 chars passes; one char more is invalid.
+  const base = JSON.stringify({ reason: '' }).length;
+  const receipt = n => ({ reason: 'x'.repeat(n) });
+  assert.equal(JSON.stringify(receipt(4000 - base)).length, 4000);
+  assert.doesNotThrow(() => buildLeadTriagePrompt({
+    card: { id: 'c' }, holdReceipt: receipt(4000 - base), memory, decisions }));
+  assert.throws(() => buildLeadTriagePrompt({
+    card: { id: 'c' }, holdReceipt: receipt(4001 - base), memory, decisions }), /teamlead_triage_invalid/);
+  // A code context of exactly 6000 characters passes; 6001 is invalid.
+  assert.doesNotThrow(() => buildLeadTriagePrompt({
+    card: { id: 'c' }, holdReceipt: { reason: 'x' }, codeContext: 'x'.repeat(6000), memory, decisions }));
+  assert.throws(() => buildLeadTriagePrompt({
+    card: { id: 'c' }, holdReceipt: { reason: 'x' }, codeContext: 'x'.repeat(6001), memory, decisions }),
+    /teamlead_triage_invalid/);
+});
+
+test('parseLeadTriageDecision enforces exact card text, needs and maxSplitCards boundaries', () => {
+  const wrap = cards => JSON.stringify({ action: 'split_cards', cards });
+  const chain = n => Array.from({ length: n }, (_, i) => ({
+    key: `k${i}`, text: `Card ${i}.`, needs: i ? [`k${i - 1}`] : [], allowed_paths: 'src/',
+  }));
+  // Card text of exactly 10000 characters passes; 10001 is invalid.
+  const edge = { key: 'a', text: 'x'.repeat(10_000), needs: [], allowed_paths: 'src/' };
+  assert.equal(parseLeadTriageDecision(wrap([edge]), { ceilingFence: 'src/' }).cards[0].text.length, 10_000);
+  // A card may need at most 20 earlier keys; 21 is invalid even when all are valid.
+  const twenty = [...chain(20), { key: 'final', text: 'Final.', needs: chain(20).map(c => c.key), allowed_paths: 'src/' }];
+  assert.equal(parseLeadTriageDecision(wrap(twenty), { ceilingFence: 'src/', maxSplitCards: 25 }).cards.length, 21);
+  const twentyOne = [...chain(21), { key: 'final', text: 'Final.', needs: chain(21).map(c => c.key), allowed_paths: 'src/' }];
+  assert.throws(() => parseLeadTriageDecision(wrap(twentyOne), { ceilingFence: 'src/', maxSplitCards: 25 }),
+    /teamlead_triage_invalid/);
+  // maxSplitCards boundaries with a single card: 1 and 100 pass, 0, 2.5 and 101 are invalid.
+  const one = wrap([{ key: 'a', text: 'One.', needs: [], allowed_paths: 'src/' }]);
+  assert.doesNotThrow(() => parseLeadTriageDecision(one, { ceilingFence: 'src/', maxSplitCards: 1 }));
+  assert.doesNotThrow(() => parseLeadTriageDecision(one, { ceilingFence: 'src/', maxSplitCards: 100 }));
+  for (const maxSplitCards of [0, 2.5, 101, -3]) {
+    assert.throws(() => parseLeadTriageDecision(one, { ceilingFence: 'src/', maxSplitCards }), /teamlead_triage_invalid/);
+  }
+  // Non-string per-card allowed_paths are invalid even when a ceiling fallback exists.
+  assert.throws(() => parseLeadTriageDecision(wrap([{ key: 'a', text: 'One.', needs: [], allowed_paths: 42 }]),
+    { ceilingFence: 'src/' }), /teamlead_triage_invalid/);
+  // Malformed ceiling fences are invalid typed input, never a scope-fence error leak.
+  for (const ceilingFence of [42, [], '../bad', ['src/', '../escape']]) {
+    assert.throws(() => parseLeadTriageDecision(one, { ceilingFence }), /teamlead_triage_invalid/);
+  }
+});
+
+test('buildMilestoneRollup honors exact length, sha and lineage boundaries', () => {
+  const cards = Array.from({ length: 8 }, (_, i) => ({
+    id: `card-${i}`, ticket: `${100 + i}`, status: i % 2 ? 'held' : 'open', sha: null,
+  }));
+  const base = { repoId: 'darkfactory', requestId: 'req-9', cards };
+  const full = buildMilestoneRollup({ ...base, maxChars: 10_000 });
+  // A budget exactly equal to the draft length truncates nothing.
+  assert.equal(buildMilestoneRollup({ ...base, maxChars: full.text.length }).text, full.text);
+  const shorter = buildMilestoneRollup({ ...base, maxChars: full.text.length - 1 });
+  assert.ok(shorter.text.length <= full.text.length - 1);
+  assert.match(shorter.text, /truncated/);
+  // Degenerate budgets at or below the marker length hard-slice without a marker.
+  for (const maxChars of [16, 17, 1]) {
+    const tiny = buildMilestoneRollup({ ...base, maxChars });
+    assert.ok(tiny.text.length <= maxChars);
+    assert.equal(tiny.text, full.text.slice(0, maxChars));
+    assert.equal(tiny.text.includes('truncated'), false);
+  }
+  // A sha of exactly 64 hex characters passes and renders; 65 is invalid.
+  const sha64 = 'a'.repeat(64);
+  const withSha = buildMilestoneRollup({ ...base, cards: [{ id: 'c', ticket: '1', status: 'completed', sha: sha64 }] });
+  assert.match(withSha.text, new RegExp(sha64.slice(0, 12)));
+  assert.throws(() => buildMilestoneRollup({ ...base,
+    cards: [{ id: 'c', ticket: '1', status: 'completed', sha: 'a'.repeat(65) }] }), /teamlead_rollup_invalid/);
+  // Exactly 50 lineage updates pass; 51 are invalid; an update of exactly 500 characters passes.
+  const fifty = Array.from({ length: 50 }, (_, i) => `update ${i}`);
+  assert.doesNotThrow(() => buildMilestoneRollup({ ...base, lineageUpdates: fifty }));
+  assert.throws(() => buildMilestoneRollup({ ...base, lineageUpdates: [...fifty, 'one too many'] }),
+    /teamlead_rollup_invalid/);
+  assert.doesNotThrow(() => buildMilestoneRollup({ ...base, lineageUpdates: ['x'.repeat(500)] }));
+  assert.throws(() => buildMilestoneRollup({ ...base, lineageUpdates: ['x'.repeat(501)] }), /teamlead_rollup_invalid/);
+});
+
 test('buildMilestoneRollup rejects invalid input fail-closed', () => {
   const card = { id: 'c1', ticket: '1', status: 'open', sha: null };
   const base = { repoId: 'repo', requestId: 'req', cards: [card] };
