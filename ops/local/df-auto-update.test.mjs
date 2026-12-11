@@ -982,8 +982,11 @@ test('hub bb-app installs and restarts when the active probe is idle before and 
 test('hub bb-app busy dry-run remains a dry-run plan without probing or mutating', async t => {
   const env = await fixture(t);
   const harness = fakeHarness(env);
-  let activeProbes = 0;
-  harness.checkActiveBusy = async () => { activeProbes += 1; return true; };
+  const probe = { calls: 0, busy: true };
+  harness.checkActiveBusy = async () => {
+    probe.calls += 1;
+    return probe.busy;
+  };
   const report = await runAutoUpdate(options(env, 'hub', { dryRun: true }), harness);
   const bbApp = componentsByName(report)['bb-app'];
   assert.equal(bbApp.status, 'dry_run');
@@ -991,7 +994,7 @@ test('hub bb-app busy dry-run remains a dry-run plan without probing or mutating
   assert.equal(bbApp.after, bbApp.before);
   assert.ok(bbApp.planned.some(line => line.startsWith('npm install -g bb-app@1.1.0')));
   assert.ok(bbApp.planned.some(line => line.startsWith('systemctl --user restart')));
-  assert.equal(activeProbes, 0);
+  assert.equal(probe.calls, 0);
   assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install'));
   assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
 });
