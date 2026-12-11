@@ -99,7 +99,8 @@ function compactTelemetryAttempt(entry) {
     : { total: null, rework: null, pass: null, arbitration: null, open: null, gates: {} };
   const reworkRounds = finiteNumber(rounds.rework) ?? firstNumber(entry.rework_rounds, entry.reworkRounds);
   if (rounds.rework === null) rounds.rework = reworkRounds;
-  const costs = Object.fromEntries(SCORE_ROLES.map(role => [role, normalizeCost(entry.costs?.[role])]));
+  const costs = Object.fromEntries(SCORE_ROLES.map(role =>
+    [role, normalizeCost(entry.costs?.[role]) ?? normalizeCost(entry.tokens?.[role])]));
   const labels = entry.labels !== null && typeof entry.labels === 'object' && !Array.isArray(entry.labels)
     ? entry.labels : {};
   const models = {
@@ -512,6 +513,266 @@ const SUCCESS_OUTCOMES = new Set(['done', 'completed', 'merged', 'verified', 'de
 const isSuccessOutcome = outcome =>
   typeof outcome === 'string' && SUCCESS_OUTCOMES.has(outcome.trim().toLowerCase());
 
+const INFRA_HOLD_REASON_RE = /^(?:transient_recovery_|worker_idle_timeout|local_error:|mandatory_proof_error:|review_error:|attempt_not_terminal|board_http_|worker_launch_outcome_unknown|spot_)/i;
+
+export function isInfraHoldReason(reason, outcome) {
+  const outcomeText = textValue(outcome)?.toLowerCase() ?? null;
+  if (outcomeText !== null && SUCCESS_OUTCOMES.has(outcomeText)) return false;
+  if (outcomeText === 'lease_lost' || outcomeText === 'working') return true;
+  const reasonText = textValue(reason);
+  return reasonText !== null && INFRA_HOLD_REASON_RE.test(reasonText);
+}
+
+const scorecardObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  ? value : null;
+
+function scorecardModel(raw) {
+  const copied = copyModel(raw);
+  const key = modelKey(copied);
+  if (key === null) return null;
+  if (copied.provider === 'pi' && typeof copied.model === 'string' && copied.model.includes('/')) {
+    const slash = copied.model.indexOf('/');
+    return { provider: copied.model.slice(0, slash), model: copied.model.slice(slash + 1), key };
+  }
+  return { provider: copied.provider, model: copied.model, key };
+}
+
+const addMeasured = (total, value) => measured(value) === null ? total : (total ?? 0) + value;
+
+function usageHasTokenEvidence(usage) {
+  return usage !== null && typeof usage === 'object' &&
+    [usage.input, usage.output, usage.cached, usage.totalTokens].some(value => measured(value) !== null);
+}
+
+function roleUsage(attempt, role) {
+  return copyUsage(scorecardObject(attempt?.tokens)?.[role]);
+}
+
+function attemptPhases(attempt) {
+  return scorecardObject(attempt?.phasesMs) ?? scorecardObject(attempt?.phases_ms) ?? {};
+}
+
+function attemptRounds(attempt) {
+  return scorecardObject(attempt?.rounds) ?? {};
+}
+
+function attemptCost(attempt) {
+  const cost = scorecardObject(attempt?.cost);
+  const billingMode = textValue(cost?.billing_mode ?? cost?.billingMode)?.toLowerCase() ?? null;
+  return {
+    apiEquivalentUsd: measured(cost?.api_equivalent_usd ?? cost?.apiEquivalentUsd),
+    pocketUsd: billingMode === 'subscription'
+      ? 0
+      : measured(cost?.pocket_usd ?? cost?.pocketUsd),
+  };
+}
+
+function criticCost(attempt) {
+  const costs = scorecardObject(attempt?.costs);
+  return normalizeCost(costs?.critic) ?? normalizeCost(scorecardObject(attempt?.tokens)?.critic);
+}
+
+function criticInvoked(attempt, usage, cost) {
+  const phases = scorecardObject(attempt?.phasesMs) ?? scorecardObject(attempt?.phases_ms);
+  if (phases === null || !Object.hasOwn(phases, 'l2_critic')) return true;
+  const rounds = attemptRounds(attempt);
+  const phasesStatus = scorecardObject(attempt?.phasesStatus) ?? scorecardObject(attempt?.phases_status);
+  return measured(phases.l2_critic) !== null ||
+    (measured(rounds.gates?.l2) ?? 0) > 0 ||
+    phasesStatus?.l2_critic != null ||
+    usageHasTokenEvidence(usage) ||
+    cost !== null;
+}
+
+function newWorkerAggregate(model) {
+  return {
+    key: model.key,
+    provider: model.provider,
+    model: model.model,
+    attempts: 0,
+    done: 0,
+    infraHolds: 0,
+    firstPassEligible: 0,
+    firstPass: 0,
+    rounds: [],
+    workerMs: [],
+    totalMs: [],
+    workerTokensAvailable: false,
+    tokens: null,
+    apiEquivalentUsd: null,
+    pocketUsd: null,
+  };
+}
+
+function finalizeWorkerAggregate(slot) {
+  const effectiveAttempts = slot.attempts - slot.infraHolds;
+  const medianWorkerMs = computeMedian(slot.workerMs);
+  const medianTotalMs = computeMedian(slot.totalMs);
+  return {
+    key: slot.key,
+    provider: slot.provider,
+    model: slot.model,
+    attempts: slot.attempts,
+    done: slot.done,
+    infra_holds: slot.infraHolds,
+    raw_done_pct: round2(100 * slot.done / slot.attempts),
+    model_success_pct: effectiveAttempts > 0 ? round2(100 * slot.done / effectiveAttempts) : null,
+    first_pass_pct: slot.firstPassEligible > 0 ? round2(100 * slot.firstPass / slot.firstPassEligible) : null,
+    avg_rounds: slot.rounds.length > 0
+      ? round2(slot.rounds.reduce((sum, value) => sum + value, 0) / slot.rounds.length)
+      : null,
+    median_worker_ms: medianWorkerMs,
+    median_total_ms: medianTotalMs,
+    worker_tokens_available: slot.workerTokensAvailable,
+    tokens: slot.tokens,
+    api_equivalent_usd: slot.apiEquivalentUsd === null ? null : round4(slot.apiEquivalentUsd),
+    pocket_usd: slot.pocketUsd === null ? null : round4(slot.pocketUsd),
+  };
+}
+
+function newCriticAggregate(model) {
+  return {
+    key: model.key,
+    provider: model.provider,
+    model: model.model,
+    reviews: 0,
+    l2Rejects: 0,
+    l2Ms: [],
+    costUsd: null,
+    costSamples: 0,
+  };
+}
+
+function finalizeCriticAggregate(slot) {
+  return {
+    key: slot.key,
+    provider: slot.provider,
+    model: slot.model,
+    reviews: slot.reviews,
+    l2_rejects: slot.l2Rejects,
+    l2_reject_pct: slot.reviews > 0 ? round2(100 * slot.l2Rejects / slot.reviews) : null,
+    median_l2_ms: computeMedian(slot.l2Ms),
+    avg_usd: slot.costSamples > 0 ? round4(slot.costUsd / slot.costSamples) : null,
+    total_usd: slot.costUsd === null ? null : round4(slot.costUsd),
+  };
+}
+
+export function computeModelScorecard(attempts) {
+  const workers = new Map();
+  const critics = new Map();
+  for (const attempt of Array.isArray(attempts) ? attempts : []) {
+    if (scorecardObject(attempt) === null) continue;
+    const outcome = textValue(attempt.outcome)?.toLowerCase() ?? null;
+    const reason = textValue(attempt.reason);
+    const closed = attempt.open !== true;
+    const done = closed && isSuccessOutcome(outcome);
+    const infraHold = !done && isInfraHoldReason(reason, outcome);
+    const rounds = attemptRounds(attempt);
+    const phases = attemptPhases(attempt);
+
+    const workerModel = scorecardModel(scorecardObject(attempt.models)?.worker);
+    if (workerModel !== null) {
+      const slot = workers.get(workerModel.key) ?? newWorkerAggregate(workerModel);
+      slot.attempts += 1;
+      if (done) slot.done += 1;
+      if (infraHold) slot.infraHolds += 1;
+      if (!infraHold && closed && outcome !== null) {
+        if (done) {
+          const rework = measured(rounds.rework ?? attempt.reworkRounds ?? attempt.rework_rounds);
+          if (rework !== null && (rework > 0 || !attempt.partial)) {
+            slot.firstPassEligible += 1;
+            if (rework === 0) slot.firstPass += 1;
+          }
+        } else {
+          slot.firstPassEligible += 1;
+        }
+      }
+      const roundsTotal = measured(rounds.total);
+      if (roundsTotal !== null) slot.rounds.push(roundsTotal);
+      const workerMs = measured(phases.worker);
+      if (workerMs !== null) slot.workerMs.push(workerMs);
+      const totalMs = measured(attempt.elapsedMs ?? attempt.elapsed_ms ?? phases.total);
+      if (totalMs !== null) slot.totalMs.push(totalMs);
+      const usage = roleUsage(attempt, 'worker');
+      if (usageHasTokenEvidence(usage)) slot.workerTokensAvailable = true;
+      const tokens = tokenTotal(usage);
+      if (tokens !== null) slot.tokens = (slot.tokens ?? 0) + tokens;
+      const cost = attemptCost(attempt);
+      slot.apiEquivalentUsd = addMeasured(slot.apiEquivalentUsd, cost.apiEquivalentUsd);
+      slot.pocketUsd = addMeasured(slot.pocketUsd, cost.pocketUsd);
+      workers.set(workerModel.key, slot);
+    }
+
+    const criticModel = scorecardModel(scorecardObject(attempt.models)?.critic);
+    if (criticModel !== null) {
+      const usage = roleUsage(attempt, 'critic');
+      const cost = criticCost(attempt);
+      if (criticInvoked(attempt, usage, cost)) {
+        const slot = critics.get(criticModel.key) ?? newCriticAggregate(criticModel);
+        slot.reviews += 1;
+        if ((measured(rounds.gates?.l2) ?? 0) > 0) slot.l2Rejects += 1;
+        const l2Ms = measured(phases.l2_critic);
+        if (l2Ms !== null) slot.l2Ms.push(l2Ms);
+        if (cost !== null) {
+          slot.costUsd = (slot.costUsd ?? 0) + cost;
+          slot.costSamples += 1;
+        }
+        critics.set(criticModel.key, slot);
+      }
+    }
+  }
+  const byVolume = field => (a, b) => (b[field] - a[field]) ||
+    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  return {
+    workers: [...workers.values()].map(finalizeWorkerAggregate).sort(byVolume('attempts')),
+    critics: [...critics.values()].map(finalizeCriticAggregate).sort(byVolume('reviews')),
+  };
+}
+
+const modelAttemptTime = row => attemptTime(row) ??
+  timeValue(row?.ended_at ?? row?.endedAt ?? row?.completed_at ?? row?.completedAt) ??
+  timeValue(row?.started_at ?? row?.startedAt ?? row?.created_at ?? row?.createdAt);
+
+function hasModelAttemptTaskId(raw) {
+  const id = raw?.taskId ?? raw?.task_id ?? raw?.id;
+  return Number.isSafeInteger(id) || (typeof id === 'string' && id.trim().length > 0);
+}
+
+function modelScorecardWindowsFromUnique(unique, at) {
+  const within = days => unique.filter(a => {
+    const ts = modelAttemptTime(a);
+    return ts !== null && ts <= at && ts >= at - days * DAY_MS;
+  });
+  return {
+    '24h': computeModelScorecard(within(1)),
+    '7d': computeModelScorecard(within(7)),
+    all: computeModelScorecard(unique),
+  };
+}
+
+function computeFactoryByModelWindows(attempts, at) {
+  const rows = (Array.isArray(attempts) ? attempts : []).filter(scorecardObject);
+  const identified = rows.filter(hasModelAttemptTaskId);
+  const anonymous = rows.filter(row => !hasModelAttemptTaskId(row));
+  return modelScorecardWindowsFromUnique([...deduplicateAttempts(identified), ...anonymous], at);
+}
+
+function cloneModelScorecard(scorecard) {
+  return {
+    workers: Array.isArray(scorecard?.workers) ? scorecard.workers.map(row => ({ ...row })) : [],
+    critics: Array.isArray(scorecard?.critics) ? scorecard.critics.map(row => ({ ...row })) : [],
+  };
+}
+
+function cloneFactoryByModel(byModel) {
+  if (scorecardObject(byModel) === null) return null;
+  return {
+    '24h': cloneModelScorecard(byModel['24h']),
+    '7d': cloneModelScorecard(byModel['7d']),
+    all: cloneModelScorecard(byModel.all),
+  };
+}
+
 function emptyHilbertBucket() {
   return {
     turns: 0,
@@ -915,6 +1176,7 @@ function computeFactoryScorecardWindows(attempts, at, expires = at + 1000) {
     '24h': summarizeFactoryWindow(within(1)),
     '7d': summarizeFactoryWindow(within(7)),
     month: summarizeFactoryWindow(inMonth),
+    byModel: computeFactoryByModelWindows(attempts, at),
   };
 }
 
@@ -965,10 +1227,12 @@ export function buildUnifiedScorecard({ telemetry = null, hilbertTelemetry = nul
       factory = {
         '24h': { ...precomputed['24h'] },
         '7d': { ...precomputed['7d'] },
+        byModel: cloneFactoryByModel(precomputed.byModel) ??
+          computeFactoryByModelWindows(telemetry.attempts ?? [], at),
       };
     } else {
       const windows = computeFactoryScorecardWindows(telemetry.attempts ?? [], at);
-      factory = { '24h': windows['24h'], '7d': windows['7d'] };
+      factory = { '24h': windows['24h'], '7d': windows['7d'], byModel: windows.byModel };
     }
   }
 
