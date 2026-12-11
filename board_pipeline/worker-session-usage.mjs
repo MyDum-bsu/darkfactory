@@ -18,7 +18,10 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const unavailable = reason => ({ unavailable: true, reason });
 
 function validSessionId(sessionId) {
-  return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId);
+  // The character class admits dots, so the bare traversal segments '.' and
+  // '..' (and longer dot-only spellings) need an explicit reject: joined into
+  // a brain/ session path they escape the sessions root.
+  return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId) && !/^\.+$/.test(sessionId);
 }
 
 function normalizeProvider(provider) {
@@ -83,9 +86,7 @@ function accumulatePiLine(acc, object, key) {
   if (acc.seen.has(key)) return;
   const input = token(usage.input);
   const output = token(usage.output);
-  const cacheRead = token(usage.cacheRead);
-  const cacheWrite = token(usage.cacheWrite);
-  const cached = cacheRead === null && cacheWrite === null ? null : (cacheRead ?? 0) + (cacheWrite ?? 0);
+  const cached = (token(usage.cacheRead) ?? 0) + (token(usage.cacheWrite) ?? 0);
   const reasoning = token(usage.reasoning);
   const cost = token(usage.cost?.total);
   if ([input, output, cached, reasoning, cost].every(value => value === null)) return;
@@ -112,7 +113,7 @@ async function extractPiUsage({ sessionId, worktree, homeDir }) {
       let object = null;
       try { object = JSON.parse(trimmed); } catch { object = null; }
       if (object === null || typeof object !== 'object') return;
-      const key = typeof object.id === 'string' && object.id ? object.id : `line:${fileIndex}:${lineIndex}`;
+      const key = typeof object.id === 'string' && object.id ? `id:${object.id}` : `line:${fileIndex}:${lineIndex}`;
       accumulatePiLine(acc, object, key);
     });
   }
