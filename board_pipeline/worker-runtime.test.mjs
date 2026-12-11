@@ -1131,7 +1131,7 @@ test('hc observe keeps valid inline usage ahead of the session fallback', async 
   assert.deepEqual(calls, []);
 });
 
-test('hc observe session usage fallback fails open on errors and unavailable results', async () => {
+test('hc observe session usage fallback fails open on errors and invalid results', async () => {
   const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
   const terminal = { state: 'finished', exit_code: 0,
     argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-fail-open', '--prompt-file', '/fixture/prompt'],
@@ -1139,6 +1139,10 @@ test('hc observe session usage fallback fails open on errors and unavailable res
   for (const extractSessionUsage of [
     async () => { throw new Error('export failed'); },
     async () => ({ unavailable: true, reason: 'export_failed' }),
+    async () => ({}),
+    async () => ({ input: Number.NaN }),
+    async () => ({ input: -1 }),
+    async () => ({ unavailable: true, input: 1, output: 1, cached: 1, source: 'devin_session_export' }),
   ]) {
     const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
       ? { stdout: JSON.stringify(terminal) }
@@ -1149,6 +1153,37 @@ test('hc observe session usage fallback fails open on errors and unavailable res
     assert.equal(observed.state, 'exited');
     assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
   }
+});
+
+test('hc observe accepts zero-valued session usage counters', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '-r', 'ses-zero-usage', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: 'plain completion text' }) });
+  const extracted = { input: 0, output: 0, cached: 0, source: 'devin_session_export' };
+  const observed = await createWorkerRuntime({ kind: 'hc', exec,
+    extractSessionUsage: async () => extracted }).observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+    worktree: '/tmp/worktree' });
+  assert.deepEqual(observed.usage, extracted);
+});
+
+test('hc observe does not recover session usage without a trusted session id', async () => {
+  const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+  const terminal = { state: 'finished', exit_code: 0,
+    argv: [...hcEnv, 'devin', '--process-model', 'in-process', '--prompt-file', '/fixture/prompt'],
+    labels: { 'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+  const { exec } = hcMock(async (command, argv) => argv[0] === 'get'
+    ? { stdout: JSON.stringify(terminal) }
+    : { stdout: JSON.stringify({ text: 'plain completion text' }) });
+  const calls = [];
+  const observed = await createWorkerRuntime({ kind: 'hc', exec,
+    extractSessionUsage: async args => { calls.push(args); return { input: 1, output: 1, cached: 1, source: 'wrong' }; } })
+    .observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId, worktree: '/tmp/worktree' });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(observed.usage, { unavailable: true, reason: 'usage_unavailable' });
 });
 
 test('hc observe exposes terminal duration and parses worker usage without double-counting output copies', async () => {

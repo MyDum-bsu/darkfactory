@@ -232,6 +232,20 @@ function validRecoveredUsage(usage) {
       Number.isFinite(usage[key]) && usage[key] >= 0);
 }
 
+async function recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir }) {
+  if (!['idle', 'done', 'exited'].includes(state) ||
+      !(usage === undefined || usage?.unavailable === true) ||
+      typeof sessionId !== 'string' || sessionId === '') return usage;
+  try {
+    const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
+    const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
+      sessionId, worktree: input.worktree, homeDir });
+    return validRecoveredUsage(recovered) ? recovered : usage;
+  } catch {
+    return usage;
+  }
+}
+
 export function isWorkerThreadId(value) {
   return typeof value === 'string' &&
     /^(?:thr_[a-z0-9]+|df-[a-z0-9_-]{1,12}-[a-f0-9]{10}|subproc-[a-f0-9]{12})$/.test(value);
@@ -954,23 +968,14 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       terminal?.usage !== null && typeof terminal?.usage === 'object' ||
       ['stdout', 'stderr', 'output', 'text'].some(key => typeof terminal?.[key] === 'string' && terminal[key] !== '');
     let usage;
-    const terminalState = ['idle', 'done', 'exited'].includes(state);
-    if (terminalState && hasUsageEvidence) {
+    if (['idle', 'done', 'exited'].includes(state) && hasUsageEvidence) {
       try {
         usage = parseWorkerUsageOutput({ text: tail ?? '', events: terminal?.events, terminal, provider: executor });
       } catch {
         usage = { unavailable: true, reason: 'usage_unavailable' };
       }
     }
-    if (terminalState && (usage === undefined || usage?.unavailable === true) &&
-        typeof sessionId === 'string' && sessionId !== '') {
-      try {
-        const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
-        const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
-          sessionId, worktree: input.worktree, homeDir });
-        if (validRecoveredUsage(recovered)) usage = recovered;
-      } catch {}
-    }
+    usage = await recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir });
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),
