@@ -689,6 +689,32 @@ function pendingErrorReport(report, error) {
   return report;
 }
 
+function reconcilePendingItems(items, components, scopes, startedAt, drainOnly) {
+  const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required']);
+  for (const component of components) {
+    const prior = items[component.name];
+    const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
+    if (deferred) {
+      let reason;
+      if (component.restart === 'deferred_busy' && component.status !== 'deferred_busy') {
+        reason = RESTART_DEFERRED_BUSY;
+      } else if (component.name === 'bb-app' &&
+          [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {
+        reason = drainOnly && prior.reason === RESTART_DEFERRED_BUSY ?
+          RESTART_DEFERRED_BUSY : UPDATE_AND_RESTART_DEFERRED_BUSY;
+      } else {
+        reason = scopes.has('process_scan_unavailable') ? 'process_scan_unavailable' : 'deferred_busy';
+      }
+      items[component.name] = {
+        reason,
+        queuedAt: prior?.queuedAt ?? startedAt,
+      };
+    } else if (resolved.has(component.status)) {
+      delete items[component.name];
+    }
+  }
+}
+
 export async function runAutoUpdate(options = {}, deps = {}) {
   const normalized = normalizeOptions(options, deps);
   const home = defaultHome(deps);
@@ -792,31 +818,7 @@ export async function runAutoUpdate(options = {}, deps = {}) {
       components.push(component);
     }
 
-    const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required']);
-    if (!ctx.dryRun) {
-      for (const component of components) {
-        const prior = items[component.name];
-        const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
-        if (deferred) {
-          let reason;
-          if (component.restart === 'deferred_busy' && component.status !== 'deferred_busy') {
-            reason = RESTART_DEFERRED_BUSY;
-          } else if (component.name === 'bb-app' &&
-              [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {
-            reason = ctx.drainOnly && prior.reason === RESTART_DEFERRED_BUSY ?
-              RESTART_DEFERRED_BUSY : UPDATE_AND_RESTART_DEFERRED_BUSY;
-          } else {
-            reason = scopes.has('process_scan_unavailable') ? 'process_scan_unavailable' : 'deferred_busy';
-          }
-          items[component.name] = {
-            reason,
-            queuedAt: prior?.queuedAt ?? startedAt,
-          };
-        } else if (resolved.has(component.status)) {
-          delete items[component.name];
-        }
-      }
-    }
+    if (!ctx.dryRun) reconcilePendingItems(items, components, scopes, startedAt, ctx.drainOnly);
 
     const failed = components.some(component => component.status === 'failed');
     const anyDeferred = components.some(component => component.status === 'deferred_busy' || component.restart === 'deferred_busy');
