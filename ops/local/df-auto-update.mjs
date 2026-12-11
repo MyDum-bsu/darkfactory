@@ -376,14 +376,18 @@ async function readPackageVersion(ctx, file) {
   }
 }
 
-async function restartHubServices(ctx, services) {
+async function isActiveHubBusy(ctx) {
   let busy = true;
   try {
     busy = (await ctx.checkActiveBusy()) !== false;
   } catch {
     // The initial busy value already fails closed.
   }
-  if (busy) {
+  return busy;
+}
+
+async function restartHubServices(ctx, services) {
+  if (await isActiveHubBusy(ctx)) {
     return {
       restart: 'deferred_busy',
       note: 'restart deferred: active work detected after install',
@@ -447,6 +451,13 @@ async function npmPackageComponent(ctx, spec) {
     const planned = [commandLine('npm', viewArgs), commandLine('npm', installArgs)];
     if (canRestart) planned.push(restartPlan);
     return finished(result, 'dry_run', before, before, { planned });
+  }
+  if (canRestart && await isActiveHubBusy(ctx)) {
+    return finished(result, 'deferred_busy', before, before, {
+      latest,
+      restart: 'deferred_busy',
+      note: 'install deferred: active work detected before install',
+    });
   }
   await mustRun(ctx, 'npm', installArgs, { timeoutMs: 10 * 60_000 });
   const after = await readPackageVersion(ctx, packageFile);
@@ -788,7 +799,7 @@ export async function runAutoUpdate(options = {}, deps = {}) {
         const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
         if (deferred) {
           let reason;
-          if (component.restart === 'deferred_busy') {
+          if (component.restart === 'deferred_busy' && component.status !== 'deferred_busy') {
             reason = RESTART_DEFERRED_BUSY;
           } else if (component.name === 'bb-app' &&
               [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {

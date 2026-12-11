@@ -173,7 +173,7 @@ for (const [line, tool] of [
   ['123 /usr/local/bin/pi --print task', 'pi'],
   ['123 node /bin/pi-acp', 'pi'],
 ]) {
-  test(`busy ${tool} defers only that tool and the restart obligation: ${line}`, async t => {
+  test(`busy ${tool} defers that tool and the bb-app install: ${line}`, async t => {
     const env = await fixture(t);
     const harness = fakeHarness(env, { processList: line });
     const report = await runAutoUpdate(options(env, 'hub'), harness);
@@ -189,9 +189,14 @@ for (const [line, tool] of [
     for (const name of ['agy', 'devin', 'pi', 'bb', 'darkfactory', 'gitmark'].filter(name => name !== tool)) {
       assert.equal(byName[name].status, 'updated', name);
     }
-    assert.equal(byName['bb-app'].status, 'updated');
+    assert.equal(byName['bb-app'].status, 'deferred_busy');
     assert.equal(byName['bb-app'].restart, 'deferred_busy');
+    assert.equal(byName['bb-app'].note, 'install deferred: active work detected before install');
+    assert.equal(byName['bb-app'].before, '1.0.0');
+    assert.equal(byName['bb-app'].after, byName['bb-app'].before);
     assertNoToolMutation(harness.calls, tool);
+    assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install' &&
+      args.some(arg => arg.startsWith('bb-app@'))));
     assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
 
     const persisted = JSON.parse(await readFile(env.stateFile, 'utf8'));
@@ -255,8 +260,11 @@ function assertFactoryControllerDeferral(report, harness, busyProcesses) {
   for (const name of ['agy', 'devin', 'bb', 'pi']) assert.equal(byName[name].status, 'updated', name);
   assert.equal(byName.darkfactory.status, 'deferred_busy');
   assert.equal(byName.gitmark.status, 'deferred_busy');
-  assert.equal(byName['bb-app'].status, 'updated');
+  assert.equal(byName['bb-app'].status, 'deferred_busy');
   assert.equal(byName['bb-app'].restart, 'deferred_busy');
+  assert.equal(byName['bb-app'].note, 'install deferred: active work detected before install');
+  assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.some(arg => arg.startsWith('bb-app@'))));
   assert.ok(!harness.calls.some(([command, args]) => command === 'git' &&
     (args.includes('fetch') || args.includes('pull') || args.includes('reset'))));
   assert.ok(!harness.calls.some(([command, args]) => command === 'python3' && args.includes('index')));
@@ -291,7 +299,7 @@ for (const processList of [
   '999 node /factory/ops/factory-benchmark.mjs',
   '999 node /factory/board_pipeline/daemon.mjs',
 ]) {
-  test(`factory controller variant defers repository and restart obligations: ${processList}`, async t => {
+  test(`factory controller variant defers repository and bb-app install obligations: ${processList}`, async t => {
     const env = await fixture(t);
     const harness = fakeHarness(env, { processList });
     const report = await runAutoUpdate(options(env, 'hub'), harness);
@@ -430,14 +438,33 @@ async function assertAtomicRewriteWhenChanged(file, before) {
 
 test('pending drain retains queuedAt, atomically rewrites, consumes only obligations, then noops', async t => {
   const env = await fixture(t);
-  let processList = () => '123 /usr/local/bin/agy worker';
-  const harness = fakeHarness(env, { processList: () => processList() });
+  const busyLine = '123 /usr/local/bin/agy worker';
+  let mode = 'seed';
+  let seedScans = 0;
+  let installCompleted = false;
+  const harness = fakeHarness(env, {
+    processList: () => {
+      if (mode === 'busy') return busyLine;
+      if (mode === 'unavailable') throw new Error('scan unavailable');
+      if (mode === 'idle') return idleProcesses;
+      seedScans += 1;
+      return seedScans === 1 || installCompleted ? busyLine : idleProcesses;
+    },
+  });
+  const originalRunner = harness.runner;
+  harness.runner = async (command, args = [], runnerOptions = {}) => {
+    const result = await originalRunner(command, args, runnerOptions);
+    if (command === 'npm' && args[0] === 'install' && args.includes('bb-app@1.1.0')) installCompleted = true;
+    return result;
+  };
 
   const seeded = await runAutoUpdate(options(env, 'hub'), harness);
   assert.equal(seeded.status, 'partial_deferred');
   assert.deepEqual(seeded.pending, ['agy', 'bb-app']);
   let queue = await readPendingQueue(env.pendingFile);
   assertQueueShape(queue, ['agy', 'bb-app']);
+  assert.equal(queue.items['bb-app'].reason, 'restart_deferred_busy');
+  mode = 'busy';
   const originalQueuedAt = {
     agy: queue.items.agy.queuedAt,
     bbApp: queue.items['bb-app'].queuedAt,
@@ -461,7 +488,7 @@ test('pending drain retains queuedAt, atomically rewrites, consumes only obligat
   assert.ok(!busyDrainCalls.some(([command]) =>
     ['devin', 'bb', 'pi', 'git', 'python3', 'systemctl', 'script'].includes(command)));
 
-  processList = () => { throw new Error('scan unavailable'); };
+  mode = 'unavailable';
   const forcedScanFailure = await runAutoUpdate(options(env, 'hub', { force: true, drainOnly: true }), harness);
   assert.equal(forcedScanFailure.status, 'deferred_busy');
   queue = await readPendingQueue(env.pendingFile);
@@ -469,7 +496,7 @@ test('pending drain retains queuedAt, atomically rewrites, consumes only obligat
   assert.equal(queue.items['bb-app'].queuedAt, originalQueuedAt.bbApp);
   queueSnapshot = await assertAtomicRewriteWhenChanged(env.pendingFile, queueSnapshot);
 
-  processList = () => idleProcesses;
+  mode = 'idle';
   const beforeIdleDrain = harness.calls.length;
   const idleDrain = await runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness);
   assert.equal(idleDrain.drainOnly, true);
@@ -884,6 +911,112 @@ test('one tool failure does not stop remaining updates; atomic state report is v
   assert.equal((await stat(env.stateFile)).mode & 0o777, 0o600);
 });
 
+for (const [label, probe] of [
+  ['returns true', async () => true],
+  ['throws', async () => { throw new Error('active-work probe unavailable'); }],
+]) {
+  test(`hub bb-app install is deferred before any npm disk write when the active probe ${label}`, async t => {
+    const env = await fixture(t);
+    await rm(join(env.home, '.npm-global/lib/node_modules/@mariozechner/pi-coding-agent/package.json'), { force: true });
+    const harness = fakeHarness(env);
+    harness.checkActiveBusy = probe;
+    const report = await runAutoUpdate(options(env, 'hub'), harness);
+    const bbApp = componentsByName(report)['bb-app'];
+    assert.equal(bbApp.status, 'deferred_busy');
+    assert.equal(bbApp.before, '1.0.0');
+    assert.equal(bbApp.after, bbApp.before);
+    assert.equal(bbApp.restart, 'deferred_busy');
+    assert.equal(bbApp.note, 'install deferred: active work detected before install');
+    assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install'));
+    assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+    const installed = JSON.parse(await readFile(join(env.home, '.npm-global/lib/node_modules/bb-app/package.json'), 'utf8'));
+    assert.equal(installed.version, '1.0.0');
+  });
+}
+
+test('pre-install bb-app deferral drains as an update rather than a restart-only obligation', async t => {
+  const env = await fixture(t);
+  let busy = true;
+  const harness = fakeHarness(env, {
+    processList: () => busy ? '123 /usr/local/bin/agy worker' : idleProcesses,
+  });
+  const seeded = await runAutoUpdate(options(env, 'hub'), harness);
+  const seededBbApp = componentsByName(seeded)['bb-app'];
+  assert.equal(seededBbApp.status, 'deferred_busy');
+  assert.equal(seededBbApp.note, 'install deferred: active work detected before install');
+  assert.equal((await readPendingQueue(env.pendingFile)).items['bb-app'].reason, 'deferred_busy');
+
+  busy = false;
+  const beforeDrain = harness.calls.length;
+  const drained = await runAutoUpdate(options(env, 'hub', { drainOnly: true }), harness);
+  assert.equal(drained.status, 'ok');
+  assert.deepEqual(drained.pending, []);
+  const bbApp = componentsByName(drained)['bb-app'];
+  assert.equal(bbApp.status, 'updated');
+  assert.equal(bbApp.before, '1.0.0');
+  assert.equal(bbApp.after, '1.1.0');
+  assert.equal(bbApp.restart, 'restarted');
+  const drainCalls = harness.calls.slice(beforeDrain);
+  assert.equal(drainCalls.filter(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.includes('bb-app@1.1.0')).length, 1);
+  assert.equal(drainCalls.filter(([command, args]) => command === 'systemctl' &&
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+});
+
+test('hub bb-app installs and restarts when the active probe is idle before and after install', async t => {
+  const env = await fixture(t);
+  const harness = fakeHarness(env);
+  let activeProbes = 0;
+  harness.checkActiveBusy = async () => { activeProbes += 1; return false; };
+  const report = await runAutoUpdate(options(env, 'hub'), harness);
+  const bbApp = componentsByName(report)['bb-app'];
+  assert.equal(bbApp.status, 'updated');
+  assert.equal(bbApp.restart, 'restarted');
+  assert.equal(activeProbes, 2);
+  assert.equal(harness.calls.filter(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.includes('bb-app@1.1.0')).length, 1);
+  assert.equal(harness.calls.filter(([command, args]) => command === 'systemctl' &&
+    args.join(' ') === '--user restart darkfactory-daemon*.service control-room.service').length, 1);
+});
+
+test('hub bb-app busy dry-run remains a dry-run plan without probing or mutating', async t => {
+  const env = await fixture(t);
+  const harness = fakeHarness(env);
+  let activeProbes = 0;
+  harness.checkActiveBusy = async () => { activeProbes += 1; return true; };
+  const report = await runAutoUpdate(options(env, 'hub', { dryRun: true }), harness);
+  const bbApp = componentsByName(report)['bb-app'];
+  assert.equal(bbApp.status, 'dry_run');
+  assert.equal(bbApp.before, '1.0.0');
+  assert.equal(bbApp.after, bbApp.before);
+  assert.ok(bbApp.planned.some(line => line.startsWith('npm install -g bb-app@1.1.0')));
+  assert.ok(bbApp.planned.some(line => line.startsWith('systemctl --user restart')));
+  assert.equal(activeProbes, 0);
+  assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install'));
+  assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+});
+
+test('hub bb-app defense-in-depth defers restart when the probe becomes busy during install', async t => {
+  const env = await fixture(t);
+  let busy = false;
+  const harness = fakeHarness(env);
+  harness.checkActiveBusy = async () => busy;
+  const originalRunner = harness.runner;
+  harness.runner = async (command, args = [], runnerOptions = {}) => {
+    const result = await originalRunner(command, args, runnerOptions);
+    if (command === 'npm' && args[0] === 'install' && args.includes('bb-app@1.1.0')) busy = true;
+    return result;
+  };
+  const report = await runAutoUpdate(options(env, 'hub'), harness);
+  const bbApp = componentsByName(report)['bb-app'];
+  assert.equal(bbApp.status, 'updated');
+  assert.equal(bbApp.before, '1.0.0');
+  assert.equal(bbApp.after, '1.1.0');
+  assert.equal(bbApp.restart, 'deferred_busy');
+  assert.match(bbApp.note, /active work detected after install/);
+  assert.ok(!harness.calls.some(([command, args]) => command === 'systemctl' && args.includes('restart')));
+});
+
 test('busy flip after npm install defers daemon/control-room restart at the final gate', async t => {
   const env = await fixture(t);
   let busy = false;
@@ -942,15 +1075,22 @@ test('late process scan failure latches and blocks all remaining mutations', asy
 test('scan-unavailable full run keeps bb-app update and restart obligations combined', async t => {
   const env = await fixture(t);
   let phase = 'seed';
+  let installCompleted = false;
   const harness = fakeHarness(env, {
     processList: () => {
-      if (phase === 'seed') return '123 /usr/local/bin/agy worker';
+      if (phase === 'seed') return installCompleted ? '123 /usr/local/bin/agy worker' : idleProcesses;
       if (phase === 'unavailable') throw new Error('scan unavailable');
       return idleProcesses;
     },
   });
+  const originalRunner = harness.runner;
+  harness.runner = async (command, args = [], runnerOptions = {}) => {
+    const result = await originalRunner(command, args, runnerOptions);
+    if (command === 'npm' && args[0] === 'install' && args.includes('bb-app@1.1.0')) installCompleted = true;
+    return result;
+  };
   const seeded = await runAutoUpdate(options(env, 'hub'), harness);
-  assert.deepEqual(seeded.pending, ['agy', 'bb-app']);
+  assert.deepEqual(seeded.pending, ['bb-app']);
   assert.equal((await readPendingQueue(env.pendingFile)).items['bb-app'].reason, 'restart_deferred_busy');
 
   phase = 'unavailable';
@@ -999,13 +1139,15 @@ test('agent observed by the post-install rescan blocks its remaining update', as
     args.some(arg => arg.includes('pi-coding-agent'))));
 });
 
-test('forced run still does not restart daemon/control-room services while agents are active', async t => {
+test('forced run still defers the bb-app install and restart while agents are active', async t => {
   const env = await fixture(t);
   const harness = fakeHarness(env, { processList: '123 /usr/local/bin/agy worker' });
   const report = await runAutoUpdate(options(env, 'hub', { force: true }), harness);
   assert.equal(report.busy, true);
   assert.equal(report.components.find(component => component.name === 'agy').status, 'updated');
-  assert.equal(report.components.find(component => component.name === 'bb-app').status, 'updated');
+  assert.equal(report.components.find(component => component.name === 'bb-app').status, 'deferred_busy');
+  assert.ok(!harness.calls.some(([command, args]) => command === 'npm' && args[0] === 'install' &&
+    args.some(arg => arg.startsWith('bb-app@'))));
   assert.ok(!harness.calls.some(([command]) => command === 'systemctl'));
 });
 
@@ -1213,7 +1355,7 @@ test('findBusyProcesses: hc CLI invocations match without false positives', () =
   assert.deepEqual(findBusyProcesses(undefined), []);
 });
 
-test('active hc orchestration defers repository and restart obligations selectively', async t => {
+test('active hc orchestration defers repository and bb-app install obligations selectively', async t => {
   const env = await fixture(t);
   const processList = '999 /usr/local/bin/hc send task';
   const harness = fakeHarness(env, { processList });
