@@ -207,6 +207,10 @@ test('parseLeadTriageDecision enforces unique keys, topological needs and Englis
     [{ ...card, text: '!!!' }],
     [{ ...card, text: '--- ~~~ ...' }],
     [{ ...card, text: '42' }],
+    [{ ...card, text: 'Ⅻ' }],
+    [{ ...card, text: 'Ⅻ Ⅶ' }],
+    [{ ...card, text: '𝑎𝑏𝑐' }],
+    [{ ...card, text: 'ℂℝℕ' }],
     [{ ...card, text: 'Текст на русском' }],
     [{ ...card, text: 'x'.repeat(10_001) }],
     [{ ...card, unknown: true }],
@@ -223,6 +227,10 @@ test('parseLeadTriageDecision enforces unique keys, topological needs and Englis
     { key: 'b', text: 'Two.', needs: ['a'], allowed_paths: 'src/' },
     { key: 'c', text: 'Three.', needs: ['a', 'b'], allowed_paths: 'src/' },
   ];
+  // Numerals and math letters embedded in real English prose are fine.
+  for (const text of ['Step Ⅻ: fix the fence.', 'Use x7 retries for the 𝑎-parameter.', 'naïve parser fix']) {
+    assert.equal(parseLeadTriageDecision(wrap([{ ...card, text }]), { ceilingFence: 'src/' }).cards[0].text, text);
+  }
   assert.equal(parseLeadTriageDecision(wrap(three), { ceilingFence: 'src/', maxSplitCards: 3 }).cards.length, 3);
   assert.throws(() => parseLeadTriageDecision(wrap(three), { ceilingFence: 'src/', maxSplitCards: 2 }),
     /teamlead_triage_invalid/);

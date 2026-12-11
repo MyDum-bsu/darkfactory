@@ -116,6 +116,9 @@ function cardAllowedPaths(raw, ceiling) {
 
 const CARD_TEXT_MAX = 10_000;
 const KEY = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+// Positive English-evidence probe: an actual Latin-script letter, so Roman
+// numerals (Nl) like U+216B and math-only letters never count as prose.
+const LATIN_LETTER = /[[\p{Script=Latin}&&\p{Letter}]--\p{Math}]/v;
 
 function hasNonLatinProse(text) {
   const prose = text.replace(/(?<!\p{Script=Greek})[\p{Script=Greek}µ](?!\p{Script=Greek})/gu, '');
@@ -125,7 +128,7 @@ function hasNonLatinProse(text) {
 function englishCardText(value) {
   if (typeof value !== 'string') invalid();
   const text = value.trim();
-  if (!text || text.length > CARD_TEXT_MAX || hasNonLatinProse(text) || !/\p{Script=Latin}/u.test(text)) invalid();
+  if (!text || text.length > CARD_TEXT_MAX || hasNonLatinProse(text) || !LATIN_LETTER.test(text)) invalid();
   return text;
 }
 
