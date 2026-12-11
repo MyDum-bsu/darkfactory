@@ -57,6 +57,23 @@ test('pi regression: absent cacheRead/cacheWrite still yield cached 0, never nul
   assert.equal(usage.cached, 0);
 });
 
+test('pi regression: usage-less rows neither count nor consume dedupe ids', async t => {
+  const { home } = await fixture(t);
+  const sid = 'sess-empty-usage';
+  await writePiSession(home, null, `ts_${sid}.jsonl`, [
+    piRow('m1', {}),
+    piRow('m1', { input: 8, output: 2 }),
+    piRow('m2', { input: 'bad', output: null }),
+  ]);
+  const usage = await extractWorkerSessionUsage({ provider: 'pi', sessionId: sid, homeDir: home });
+  assert.deepEqual(usage, { input: 8, output: 2, cached: 0, source: 'pi_session_jsonl' });
+
+  const { home: emptyHome } = await fixture(t);
+  await writePiSession(emptyHome, null, `ts_${sid}.jsonl`, [piRow('empty', {})]);
+  const empty = await extractWorkerSessionUsage({ provider: 'pi', sessionId: sid, homeDir: emptyHome });
+  assert.deepEqual(empty, { unavailable: true, reason: 'usage_unavailable' });
+});
+
 test('pi deduplicates rows by id and falls back to line index for missing ids', async t => {
   const { home } = await fixture(t);
   const sid = 'sess-dedupe';
@@ -254,7 +271,7 @@ test('sessionId validation rejects traversal and control characters for every pr
   let calls = 0;
   const execDevinExport = () => { calls += 1; return ''; };
   const invalid = [
-    '../etc/passwd', 'a/b', 'a\\b', '', 'x'.repeat(129), 'a\nb', 'a\0b', 'a b', 'a;b', '.', '..', '...',
+    '../etc/passwd', 'a/b', 'a\\b', '', 'x'.repeat(129), 'a\nb', 'a\0b', 'a b', 'a;b', '.', '..',
     null, undefined, 42,
   ];
   for (const provider of ['pi', 'devin', 'agy']) {
@@ -268,6 +285,19 @@ test('sessionId validation rejects traversal and control characters for every pr
   // Exactly 128 characters remain valid and reach the provider path.
   const ok = await extractWorkerSessionUsage({ provider: 'pi', sessionId: 'x'.repeat(128), homeDir: home });
   assert.deepEqual(ok, { unavailable: true, reason: 'session_not_found' });
+});
+
+test('sessionId regression: three or more dots are ordinary valid path components', async () => {
+  const text = JSON.stringify({ type: 'result', usage: {
+    input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 1 } });
+  const calls = [];
+  const usage = await extractWorkerSessionUsage({
+    provider: 'devin', sessionId: '...', execDevinExport: async sessionId => {
+      calls.push(sessionId);
+      return text;
+    } });
+  assert.deepEqual(calls, ['...']);
+  assert.deepEqual(usage, { input: 8, output: 3, cached: 1, source: 'devin_session_export' });
 });
 
 test('fail-open contract: unknown providers and missing arguments never throw', async () => {

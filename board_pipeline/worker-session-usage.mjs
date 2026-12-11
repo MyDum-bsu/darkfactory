@@ -19,9 +19,9 @@ const unavailable = reason => ({ unavailable: true, reason });
 
 function validSessionId(sessionId) {
   // The character class admits dots, so the bare traversal segments '.' and
-  // '..' (and longer dot-only spellings) need an explicit reject: joined into
-  // a brain/ session path they escape the sessions root.
-  return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId) && !/^\.+$/.test(sessionId);
+  // '..' need an explicit reject. Longer dot-only names such as '...' are
+  // ordinary path components and remain valid session ids.
+  return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId) && sessionId !== '.' && sessionId !== '..';
 }
 
 function normalizeProvider(provider) {
@@ -86,10 +86,12 @@ function accumulatePiLine(acc, object, key) {
   if (acc.seen.has(key)) return;
   const input = token(usage.input);
   const output = token(usage.output);
-  const cached = (token(usage.cacheRead) ?? 0) + (token(usage.cacheWrite) ?? 0);
+  const cacheRead = token(usage.cacheRead);
+  const cacheWrite = token(usage.cacheWrite);
   const reasoning = token(usage.reasoning);
   const cost = token(usage.cost?.total);
-  if ([input, output, cached, reasoning, cost].every(value => value === null)) return;
+  if ([input, output, cacheRead, cacheWrite, reasoning, cost].every(value => value === null)) return;
+  const cached = (cacheRead ?? 0) + (cacheWrite ?? 0);
   acc.seen.add(key);
   acc.rows += 1;
   acc.input = sum(acc.input, input);
