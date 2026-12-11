@@ -44,6 +44,19 @@ test('pi aggregates usage across assistant rows with cache, cost, and reasoning 
   closeTo(usage.cost_usd, 0.75);
 });
 
+
+test('pi regression: absent cacheRead/cacheWrite still yield cached 0, never null', async t => {
+  const { home } = await fixture(t);
+  const sid = 'sess-cache-zero';
+  await writePiSession(home, null, 'ts_' + sid + '.jsonl', [piRow('r1', { input: 8, output: 2 })]);
+  const usage = await extractWorkerSessionUsage({ provider: 'pi', sessionId: sid, homeDir: home });
+  assert.equal(usage.source, 'pi_session_jsonl');
+  assert.equal(usage.input, 8);
+  assert.equal(usage.output, 2);
+  // cached = (cacheRead ?? 0) + (cacheWrite ?? 0) is 0 for cache-less rows, not null.
+  assert.equal(usage.cached, 0);
+});
+
 test('pi deduplicates rows by id and falls back to line index for missing ids', async t => {
   const { home } = await fixture(t);
   const sid = 'sess-dedupe';
@@ -60,6 +73,21 @@ test('pi deduplicates rows by id and falls back to line index for missing ids', 
   // duplicated id counted once; two anonymous rows live on distinct lines and both count.
   assert.equal(usage.input, 10 + 20 + 5 + 7);
   assert.equal(usage.output, 1 + 2 + 1 + 1);
+});
+
+
+test('pi regression: positional fallback keys never collide with explicit row ids', async t => {
+  const { home } = await fixture(t);
+  const sid = 'sess-key-collision';
+  // The first row carries an explicit id that mimics the positional scheme;
+  // the anonymous second row is a distinct message and must count too.
+  await writePiSession(home, null, 'ts_' + sid + '.jsonl', [
+    piRow('line:0:1', { input: 3, output: 1 }),
+    JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { input: 5, output: 2 } } }),
+  ]);
+  const usage = await extractWorkerSessionUsage({ provider: 'pi', sessionId: sid, homeDir: home });
+  assert.equal(usage.input, 8);
+  assert.equal(usage.output, 3);
 });
 
 test('pi prefers the encoded worktree directory before scanning anywhere else', async t => {
@@ -226,7 +254,7 @@ test('sessionId validation rejects traversal and control characters for every pr
   let calls = 0;
   const execDevinExport = () => { calls += 1; return ''; };
   const invalid = [
-    '../etc/passwd', 'a/b', 'a\\b', '', 'x'.repeat(129), 'a\nb', 'a\0b', 'a b', 'a;b',
+    '../etc/passwd', 'a/b', 'a\\b', '', 'x'.repeat(129), 'a\nb', 'a\0b', 'a b', 'a;b', '.', '..', '...',
     null, undefined, 42,
   ];
   for (const provider of ['pi', 'devin', 'agy']) {
