@@ -80,7 +80,7 @@ test('fleet-switch-role upgrades to v2 and switches roles with policyDigestChang
     '--upgrade-v2',
     '--worker', 'devin/swe-2-1-high',
     '--critic', 'devin/claude-opus-5-5-high',
-    '--arbiter', 'devin/gpt-6-2-astra-high',
+    '--arbiter', 'devin/gpt-6-3-astra-high',
     '--dry-run',
     '--json',
   ]);
@@ -96,7 +96,7 @@ test('fleet-switch-role upgrades to v2 and switches roles with policyDigestChang
     '--upgrade-v2',
     '--worker', 'devin/swe-2-1-high',
     '--critic', 'devin/claude-opus-5-5-high',
-    '--arbiter', 'devin/gpt-6-2-astra-high',
+    '--arbiter', 'devin/gpt-6-3-astra-high',
     '--json',
   ]);
   assert.equal(upgraded.dryRun, false);
@@ -113,7 +113,7 @@ test('fleet-switch-role upgrades to v2 and switches roles with policyDigestChang
   const switched = await mod.runSwitchRole([
     '--policy', policyPath,
     '--worker', 'devin/claude-opus-5-5-high',
-    '--critic', 'devin/gpt-6-2-astra-high',
+    '--critic', 'devin/gpt-6-3-astra-high',
     '--arbiter', 'devin/swe-2-1-high',
     '--json',
   ]);
@@ -136,7 +136,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
     '--policy', policyPath,
     '--routing-file', routingPath,
     '--worker', 'devin/claude-opus-5-5-high',
-    '--critic', 'devin/gpt-6-2-astra-high',
+    '--critic', 'devin/gpt-6-3-astra-high',
     '--arbiter', 'devin/swe-2-1-high',
     '--json',
   ]);
@@ -147,7 +147,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
   assert.equal((await lstat(routingPath)).mode & 0o777, 0o600);
   const override = JSON.parse(await readFile(routingPath, 'utf8'));
   assert.equal(override.worker.model, 'claude-opus-5-5-high');
-  assert.equal(override.critic.model, 'gpt-6-2-astra-high');
+  assert.equal(override.critic.model, 'gpt-6-3-astra-high');
   assert.equal(override.arbiter.model, 'swe-2-1-high');
   // Linking into policy.json makes the reported after roles effective on the next launch.
   const linkedPolicy = JSON.parse(await readFile(policyPath, 'utf8'));
@@ -163,7 +163,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
     CLI_PATH,
     '--policy', policyPath,
     '--routing-file', routingPath,
-    '--worker', 'devin/gpt-6-2-astra-high',
+    '--worker', 'devin/gpt-6-3-astra-high',
     '--critic', 'devin/swe-2-1-high',
     '--arbiter', 'devin/claude-opus-5-5-high',
     '--json',
@@ -175,7 +175,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
     JSON.parse(await readFile(policyPath, 'utf8')),
     { policyFile: policyPath },
   )).effectivePolicy;
-  assert.equal(effectiveSecond.bb.model, 'gpt-6-2-astra-high');
+  assert.equal(effectiveSecond.bb.model, 'gpt-6-3-astra-high');
   assert.equal(effectiveSecond.profiles.unit.review.model, 'swe-2-1-high');
   assert.equal(effectiveSecond.arbiter.model, 'claude-opus-5-5-high');
 
@@ -184,7 +184,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
     CLI_PATH,
     '--policy', policyPath,
     '--worker', 'devin/claude-opus-5-5-high',
-    '--critic', 'devin/gpt-6-2-astra-high',
+    '--critic', 'devin/gpt-6-3-astra-high',
     '--arbiter', 'devin/swe-2-1-high',
     '--json',
   ]);
@@ -196,7 +196,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
     { policyFile: policyPath },
   )).effectivePolicy;
   assert.equal(effectiveImplicit.bb.model, 'claude-opus-5-5-high');
-  assert.equal(effectiveImplicit.profiles.unit.review.model, 'gpt-6-2-astra-high');
+  assert.equal(effectiveImplicit.profiles.unit.review.model, 'gpt-6-3-astra-high');
   assert.equal(effectiveImplicit.arbiter.model, 'swe-2-1-high');
 
   // Same-family collision fails with exit 2 and never touches routingPath.
@@ -207,7 +207,7 @@ test('fleet-switch-role writes --routing-file atomically and rejects invalid tri
       '--policy', policyPath,
       '--routing-file', routingPath,
       '--worker', 'devin/claude-opus-5-5-high',
-      '--critic', 'devin/claude-sonnet-5-5-high',
+      '--critic', 'devin/claude-opus-5-5-medium',
       '--arbiter', 'devin/swe-2-1-high',
     ]),
     err => err.code === 2 && /review_same_family/.test(err.stderr),
@@ -264,7 +264,7 @@ test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routi
     '--policy', policyPath,
     '--routing-file', siblingRouting,
     '--worker', 'devin/claude-opus-5-5-high',
-    '--critic', 'devin/gpt-6-2-astra-high',
+    '--critic', 'devin/gpt-6-3-astra-high',
     '--arbiter', 'devin/swe-2-1-high',
   ]);
   assert.equal(siblingRes.targetPath, siblingRouting);
@@ -281,7 +281,7 @@ test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routi
     '--upgrade-v2',
     '--routing-file', routingPath,
     '--worker', 'devin/claude-opus-5-5-high',
-    '--critic', 'devin/gpt-6-2-astra-high',
+    '--critic', 'devin/gpt-6-3-astra-high',
     '--arbiter', 'devin/swe-2-1-high',
   ]);
   assert.equal(upgraded.digestVersion, 'v2');
@@ -298,7 +298,7 @@ test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routi
     '--routing-file', routingPath,
     '--worker', 'devin/swe-2-1-high',
     '--critic', 'devin/claude-opus-5-5-high',
-    '--arbiter', 'devin/gpt-6-2-astra-high',
+    '--arbiter', 'devin/gpt-6-3-astra-high',
   ]);
   assert.equal(repeat.digestVersion, 'v2');
   assert.equal(repeat.policyDigestChanged, false);

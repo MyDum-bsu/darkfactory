@@ -10,6 +10,7 @@ import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { retiredModelViolation } from './model-retirement.mjs';
 import { checkChannel } from './board-stigmergy.mjs';
 import { buildCodeContextMap } from './code-context.mjs';
 import { applyRoleRoutingOverride, assertQueueCard, canonicalPolicyPath, policyFileDigests } from './config-compiler.mjs';
@@ -45,7 +46,7 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
   const configuredModel = project.policyData?.teamlead?.model;
   const leadProvider = configuredProvider === undefined ? 'google' : configuredProvider;
   const leadModel = configuredModel === undefined ? 'gemini-4-neon' : configuredModel;
-  if (!token(leadProvider) || !token(leadModel) ||
+  if (!token(leadProvider) || !token(leadModel) || retiredModelViolation({ provider: leadProvider, model: leadModel }) ||
       /(?:claude|anthropic|sonnet|opus|opencode-go|zcode|(?:^|[-/.])sol(?:$|[-/.]))/i.test(leadProvider + '/' + leadModel)) {
     fail('teamlead_model_invalid');
   }

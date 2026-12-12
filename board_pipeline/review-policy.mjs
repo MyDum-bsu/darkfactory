@@ -9,10 +9,9 @@ const DEVIN_CRITIC_ENTRIES = [
   ['claude-opus-5-5-high', 'high', 'anthropic'],
   ['claude-opus-5-5-medium', 'medium', 'anthropic'],
   ['claude-opus-5-5-xhigh', 'xhigh', 'anthropic'],
-  ['claude-sonnet-5-5-high', 'high', 'anthropic'],
-  ['claude-sonnet-5-5-medium', 'medium', 'anthropic'],
-  ['gpt-6-2-astra-high', 'high', 'openai'],
-  ['gpt-6-2-astra-medium', 'medium', 'openai'],
+  ['gpt-6-3-astra-high', 'high', 'openai'],
+  ['gpt-6-3-astra-xhigh', 'xhigh', 'openai'],
+  ['gpt-6-3-astra-medium', 'medium', 'openai'],
   ['gpt-6-2-sol-high', 'high', 'openai'],
   ['gpt-6-2-sol-medium', 'medium', 'openai'],
   ['swe-2-1-high', 'high', 'cognition'],
@@ -67,7 +66,7 @@ export const isNeonReview = isAgyReview;
 export const SOL_ARBITER = Object.freeze({ provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
 
 // Anthropic-арбитр Neon-маршрутов (Board #11994): допускает first-class
-// OpenAI-воркеров (pi + openai/gpt-6.2-astra) под Neon-критиком — семейство
+// OpenAI-воркеров (pi + openai/gpt-6.3-astra) под Neon-критиком — семейство
 // anthropic независимо и от executor openai, и от critic google, поэтому
 // строгая триада трёх различных известных семейств сохраняется там, где
 // Sol-арбитр (openai) конфликтовал бы с OpenAI-исполнителем.
@@ -99,7 +98,7 @@ export function defaultReviewRoles(env = process.env) {
 }
 
 const SKILLS = new Set(['logika', 'humanizer']);
-const LEGACY_PI_MODELS = new Set(['gpt-6.2-sol', 'gpt-6.2-astra']);
+const LEGACY_PI_MODELS = new Set(['gpt-6.2-sol', 'gpt-6.3-astra']);
 
 export function isLegacyPiReview(review) {
   return review?.provider === 'openai' && review.reasoningLevel === 'medium' && LEGACY_PI_MODELS.has(review.model);

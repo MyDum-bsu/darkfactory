@@ -304,15 +304,15 @@ test('isApprovedWorker rejects unapproved SWE-2.1 variants and provider/model mi
 });
 
 test('isApprovedWorker accepts attested pi openai workers and rejects unattested variants', () => {
-  assert.equal(isApprovedWorker({ provider: 'pi', model: 'openai/gpt-6.2-astra' }), true);
+  assert.equal(isApprovedWorker({ provider: 'pi', model: 'openai/gpt-6.3-astra' }), true);
   assert.equal(isApprovedWorker({ provider: 'pi', model: 'openai/gpt-6.2-sol' }), true);
   for (const spec of [
     { provider: 'pi', model: 'openai/gpt-6.1-terra' },
     { provider: 'pi', model: 'openai/gpt-6.2-fake' },
-    { provider: 'pi', model: 'openai-fake/gpt-6.2-astra' },
-    { provider: 'openai', model: 'gpt-6.2-astra' },
+    { provider: 'pi', model: 'openai-fake/gpt-6.3-astra' },
+    { provider: 'openai', model: 'gpt-6.3-astra' },
     { provider: 'openai', model: 'gpt-6.2-sol' },
-    { provider: 'pi', model: 'openai/gpt-6.2-astra-extra' },
+    { provider: 'pi', model: 'openai/gpt-6.3-astra-extra' },
   ]) {
     assert.equal(isApprovedWorker(spec), false);
   }
@@ -328,7 +328,7 @@ test('isApprovedWorker admits only the enrolled zcode model and provider pairs',
 });
 
 test('isApprovedWorker admits attested Devin Fusion workers only on the acp-devin harness', () => {
-  for (const model of ['fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium',
+  for (const model of ['fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium',
     'fusion-claude-opus-5-5-high-sidekick-swe-2-1-medium']) {
     assert.equal(isApprovedWorker({ provider: 'acp-devin', model }), true);
   }
@@ -337,10 +337,10 @@ test('isApprovedWorker admits attested Devin Fusion workers only on the acp-devi
 test('isApprovedWorker rejects unknown fusion strings, wrong providers and disallowed fusion leads', () => {
   for (const spec of [
     { provider: 'acp-devin', model: 'fusion-gpt-6-1-terra-high-sidekick-swe-2-1-medium' },
-    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high' },
+    { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high' },
     { provider: 'acp-devin', model: 'fusion-unknown-lead-sidekick-swe-2-1-medium' },
-    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium-extra' },
-    { provider: 'pi', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+    { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium-extra' },
+    { provider: 'pi', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' },
     { provider: 'openai', model: 'fusion-claude-opus-5-5-high-sidekick-swe-2-1-medium' },
     { provider: 'acp-devin', model: 'gpt-6.1-terra' },
   ]) {
@@ -2055,14 +2055,14 @@ test('isApprovedWorker admits single-family APPROVED_DEVIN_CRITICS on devin and 
   for (const provider of ['devin', 'acp-devin']) {
     for (const model of [
       'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh',
-      'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium',
-      'gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium',
+      'gpt-6-3-astra-xhigh',
+      'gpt-6-3-astra-high', 'gpt-6-3-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium',
       'swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium',
     ]) {
       assert.equal(isApprovedWorker({ provider, model }), true, `${provider}/${model}`);
     }
   }
-  assert.equal(isApprovedWorker({ provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), false);
+  assert.equal(isApprovedWorker({ provider: 'devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' }), false);
   assert.equal(isApprovedWorker({ provider: 'devin', model: 'swe-2-1-fake' }), false);
   assert.equal(isApprovedWorker({ provider: 'devin', model: 'swe-2-1-low' }), false);
 });
@@ -2133,7 +2133,7 @@ test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and
   await Promise.all([tree, inbox, ops].map(d => mkdir(d, { recursive: true })));
   const basePolicy = {
     bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_x', permissionMode: 'full' },
-    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     route: { checkProfile: 'unit' },
     profiles: { unit: { review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high', skills: ['logika'] } } },
   };
@@ -2147,7 +2147,7 @@ test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and
   const rolesPath = join(ops, 'roles.json');
   const rolesJson = JSON.stringify({
     worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
-    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    critic: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
   });
   await writeFile(rolesPath, rolesJson);

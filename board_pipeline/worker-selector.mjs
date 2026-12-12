@@ -8,6 +8,7 @@
 // чистый worktree и HEAD === base_sha. Неизвестный исход — uncertain без
 // второго писателя.
 
+import { retiredModelViolation as retiredProviderViolation } from './model-retirement.mjs';
 import { assertCrossFamily, executorFamily, fusionModelMeta, l2RunnableSpec, ReviewDenied } from './review-runner.mjs';
 import { isQuotaReason, isWorkerThreadId } from './worker-runtime.mjs';
 import { NEON_CRITIC, OPUS_ARBITER, detectStalledReview, isNeonArbiter } from './review-policy.mjs';
@@ -24,7 +25,7 @@ import {
 // кросс-семейственную триаду конкретного маршрута, пропускается — маршрут
 // продолжается по следующему кандидату.
 export const PRIMARY_WORKER = Object.freeze({
-  provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium',
+  provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-medium-sidekick-swe-2-1-medium',
 });
 export const NARROW_RESERVE_PI = Object.freeze({
   provider: 'pi',
@@ -90,13 +91,8 @@ export function opencodeGoPolicyViolation(spec) {
     ? null : 'opencode_go_non_deepseek_disallowed';
 }
 
-// Owner Decision #18: acp-zcode-start/zcode и glm допускаются при наличии
-// квоты — выбывших провайдеров в действующей политике нет. Сигнатура
-// сохраняется для обратной совместимости вызовов (stage-sandbox-transport
-// и маршрутизатор): отсутствие нарушения обозначается null, как прежде.
-export function retiredProviderViolation(spec) {
-  return null;
-}
+// Existing admission points also guard fallback pools and nested harness names.
+export { retiredProviderViolation };
 
 // Try Fusion first; only a confirmed refusal on a clean worktree permits a reserve.
 export function selectWorker() {

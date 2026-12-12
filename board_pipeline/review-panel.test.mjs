@@ -87,7 +87,7 @@ test('the deepseek secondary seat plans with high reasoning to match its enrolle
 });
 
 test('Fusion/openai with Neon primary and Opus arbiter in width 3 gets exactly DeepSeek and ZCode secondaries', () => {
-  const model = 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
+  const model = 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium';
   for (const executor of [{ provider: 'acp-devin', model }, `acp-devin/${model}`]) {
     const seats = planReviewPanel({ executor, primary: NEON_CRITIC, arbiter: OPUS_ARBITER,
       policy: { mode: 'panel', size: 3 } });
@@ -332,7 +332,7 @@ test('subscription Pi primaries use only their plan endpoint and credential', as
 test('review panel admits Devin Pro primaries, expands with DEVIN_OPUS_CRITIC, and verifies DEVIN_ISOLATION', async () => {
   const policyMod = await import('./review-policy.mjs');
   assert.equal(typeof policyMod.isDevinReview, 'function');
-  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' };
   const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
   const seats = planReviewPanel({
     executor: 'google/gemini-4-neon',
@@ -662,7 +662,7 @@ test('both arbiters receive one copy of a voted finding and no truncated evidenc
 });
 
 test('HC preflights the expanded panel from explicit eligible pins and never relaxes family checks', async () => {
-  const executor = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
+  const executor = { provider: 'acp-devin', model: 'gpt-6-3-astra-high' };
   const policy = { preferredSecondarySeats: [NEON_CRITIC] };
   const base = { executor, primary: DEVIN_SWE_CRITIC, arbiter: DEVIN_OPUS_CRITIC, policy };
   assert.deepEqual(planHcPanel(base), [DEVIN_SWE_CRITIC, NEON_CRITIC]);
@@ -676,7 +676,7 @@ test('HC preflights the expanded panel from explicit eligible pins and never rel
     assert.throws(() => planHcPanel({ ...base, policy: { preferredSecondarySeats: [NEON_CRITIC, seat] } }),
       { reason: 'hc_reader_not_enrolled' });
   }
-  for (const model of ['claude-opus-5-5-high', 'claude-sonnet-5-5-medium', 'gpt-6-2-sol-high']) {
+  for (const model of ['claude-opus-5-5-high', 'gpt-6-2-sol-high']) {
     assert.throws(() => planHcPanel({ ...base, executor: { ...executor, model } }), { reason: 'hc_worker_not_enrolled' });
   }
   const sol = { ...base, executor: { provider: 'pi', model: 'openai/gpt-6.2-sol' }, experiment: true };
@@ -688,14 +688,14 @@ test('HC preflights the expanded panel from explicit eligible pins and never rel
 });
 
 test('HC router retains enrolled reserves and drops the historical implicit reserve chain', async () => {
-  const bb = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
+  const bb = { provider: 'acp-devin', model: 'gpt-6-3-astra-high' };
   const p = { bb, arbiter: DEVIN_OPUS_CRITIC, route: { checkProfile: 'code' },
     profiles: { code: { review: DEVIN_SWE_CRITIC, reviewPanel: { preferredSecondarySeats: [NEON_CRITIC] } } } };
   const reviewSetup = { critic: DEVIN_SWE_CRITIC, arbiter: DEVIN_OPUS_CRITIC };
   const pin = extra => createTriadRouter({ p: { ...p, ...extra }, hc: true,
     reviewSetup, foreman: null, currentScorecard: async () => null })();
   assert.deepEqual((await pin()).plan, [bb]);
-  const fallback = { provider: 'pi', model: 'openai/gpt-6.2-astra' };
+  const fallback = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
   assert.deepEqual((await pin({ workerFallbacks: [fallback] })).plan, [bb, fallback]);
   const failed = await pin({ workerFallbacks: [{ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' }] });
   assert.deepEqual(failed, { outcome: 'rejected', reason: 'hc_worker_not_enrolled' });

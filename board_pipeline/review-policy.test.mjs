@@ -31,8 +31,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const SHA = 'a'.repeat(40);
 const f = (severity, extra = {}) => ({ file: 'a.js', line: 3, expected: 'e', actual: 'x', severity, ...extra });
 
-const agyModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
-  'claude-sonnet-5.5', 'claude-opus-5.5'];
+const agyModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'claude-opus-5.5'];
 const agyPins = agyModels.flatMap(model => ['medium', 'high'].map(reasoningLevel => ({
   provider: model.startsWith('claude') ? 'agy' : 'google', model, reasoningLevel,
 })));
@@ -80,9 +79,9 @@ test('subscription critics: pinned Agy reviews cannot enter Pi, even through a h
 });
 
 test('subscription critics: four known families, both Fusion roles excluded', async () => {
-  const fusion = 'acp-devin/fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
+  const fusion = 'acp-devin/fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium';
   const swe = 'acp-devin/swe-2-1';
-  const claude = { provider: 'agy', model: 'claude-sonnet-5.5', reasoningLevel: 'medium' };
+  const claude = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
   const google = reviewPolicy.NEON_CRITIC;
   for (const [pin, family] of [[claude, 'anthropic'], [google, 'google'],
     [{ provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' }, 'glm'],
@@ -396,7 +395,7 @@ test('Neon arbiter admission: Sol или Opus medium|high, прочее откл
     { provider: 'anthropic', model: 'claude-opus-5.5', reasoningLevel: 'medium' },
     { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'low' },
     { provider: 'openai', model: 'gpt-6.2-sol' },
-    { provider: 'openai', model: 'gpt-6.2-astra', reasoningLevel: 'medium' },
+    { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
     { provider: 'pi', model: 'openai/gpt-6.2-sol', reasoningLevel: 'medium' },
     NEON_PI_ARBITER,
     { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high' },
@@ -455,10 +454,9 @@ test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLeve
     ['claude-opus-5-5-high', 'high'],
     ['claude-opus-5-5-medium', 'medium'],
     ['claude-opus-5-5-xhigh', 'xhigh'],
-    ['claude-sonnet-5-5-high', 'high'],
-    ['claude-sonnet-5-5-medium', 'medium'],
-    ['gpt-6-2-astra-high', 'high'],
-    ['gpt-6-2-astra-medium', 'medium'],
+    ['gpt-6-3-astra-high', 'high'],
+    ['gpt-6-3-astra-xhigh', 'xhigh'],
+    ['gpt-6-3-astra-medium', 'medium'],
     ['gpt-6-2-sol-high', 'high'],
     ['gpt-6-2-sol-medium', 'medium'],
     ['swe-2-1-high', 'high'],
@@ -483,7 +481,7 @@ test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLeve
     assert.equal(reviewPolicy.isDevinArbiter({ provider: 'devin', model: pin.model, reasoningLevel: 'low' }), false);
   }
   for (const bad of [
-    { provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium', reasoningLevel: 'high' },
+    { provider: 'devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium', reasoningLevel: 'high' },
     { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'medium' },
     { provider: 'devin', model: 'swe-2-1-max', reasoningLevel: 'max' },
     { provider: 'devin', model: 'swe-2-1-fake', reasoningLevel: 'high' },

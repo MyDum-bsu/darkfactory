@@ -13,6 +13,7 @@ import {
   policyFileDigests,
   validatePolicyContract,
 } from '../board_pipeline/config-compiler.mjs';
+import { retiredModelViolation } from '../board_pipeline/model-retirement.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { isDevinArbiter, isDevinReview } from '../board_pipeline/review-policy.mjs';
 import { l2CriticSpec, runnerReviewSpec } from '../board_pipeline/review-runner.mjs';
@@ -35,7 +36,7 @@ function defaultReasoningFor(role, spec) {
     if (criticNorm?.reasoningLevel) {
       return { provider: criticNorm.provider, model: criticNorm.model, reasoningLevel: criticNorm.reasoningLevel };
     }
-    if (spec.provider === 'openai' && (spec.model === 'gpt-6.2-sol' || spec.model === 'gpt-6.2-astra')) {
+    if (spec.provider === 'openai' && (spec.model === 'gpt-6.2-sol' || spec.model === 'gpt-6.3-astra')) {
       return { ...spec, reasoningLevel: 'medium' };
     }
     if (spec.provider === 'zcode' && spec.model === 'glm-5.3-flash') return { ...spec, reasoningLevel: 'medium' };
@@ -71,6 +72,7 @@ export function parseRoleSpec(raw, role) {
   }
   if (!nonempty(spec.provider) || !nonempty(spec.model)) fail('role_spec_invalid');
   if (spec.reasoningLevel !== undefined && !nonempty(spec.reasoningLevel)) fail('role_spec_invalid');
+  if (retiredModelViolation(spec)) fail('model_retired');
   return defaultReasoningFor(role, spec);
 }
 

@@ -26,7 +26,7 @@ async function fixture(t) {
   await writeFile(reviewGate, '{}');
   await writeFile(join(ops, 'routes.json'), '{}');
   const profile = extra => ({ branch: 'b',
-    review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    review: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
       reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] }, ...extra });
   const makePolicy = (overrides = {}) => ({
     version: 1,

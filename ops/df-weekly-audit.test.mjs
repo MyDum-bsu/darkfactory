@@ -15,7 +15,7 @@ const snapshot = (generatedAt, cost, deadLoad) => ({ ok: true, generatedAt,
   totals: { spentTodayCostEur: cost }, deadLoad: { vms: [{ id: 'worker', deadLoad }] } });
 
 test('weekly rates use closed attempts once; model observations, rework and daily burn are windowed', () => {
-  const a = row('a', 'openai/gpt-6.2-astra'), b = row('b', 'swe-2-1-max', 2);
+  const a = row('a', 'openai/gpt-6.3-astra'), b = row('b', 'swe-2-1-max', 2);
   const c = { ...row('c', 'opencode-go/deepseek-v4.1-flash'), outcome: 'hold' };
   const report = weeklyAudit({ now, telemetry: [a, b, b, c, { ...row('d', 'swe-2-1-low'), open: true },
     { ...a, attempt_id: 'old', ended_at: old }, { ...a, ended_at: '2026-11-30' }],
@@ -36,9 +36,9 @@ test('weekly rates use closed attempts once; model observations, rework and dail
 
 test('every invoked model is scored once, including active aliases and unknown families', () => {
   const cases = [
-    ['openai', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'],
+    ['openai', 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium'],
     ['claude', 'fusion-claude-opus-5-5-high-sidekick-swe-2-1-medium'],
-    ['openai', 'openai/gpt-6.2-astra-high'], ['openai', 'gpt-6.2-sol-low'], ['openai', 'astra'],
+    ['openai', 'openai/gpt-6.3-astra-high'], ['openai', 'gpt-6.2-sol-low'], ['openai', 'astra'],
     ['cognition', 'swe-2-high'], ['cognition', 'swe-2.1-medium'], ['deepseek', 'deepseek-v4'],
     ...['neon', 'carbon', 'hydrogen', 'argon'].map(name => ['gemini', `google/gemini-4-${name}`]),
     ['gemini', 'gemini-40'], ['claude', 'pi/anthropic/claude-opus-5.5'], ['claude', 'claude-sonnet-5-5-medium'],
@@ -151,7 +151,7 @@ test('Sunday CLI consumes read-only journal and committed dream evidence, never 
   }
   const attempt = row('one', 'swe-2-1');
   attempt.phases_ms = { l2_critic: null, arbiter: null };
-  attempt.models.critic = { provider: 'openai', model: 'gpt-6.2-astra' };
+  attempt.models.critic = { provider: 'openai', model: 'gpt-6.3-astra' };
   const entry = (id, quote) => ({ kind: 'owner', id, quote, at: now });
   const args = ['--telemetry', file('telemetry.jsonl', attempt), '--finops', file('snapshot', snapshot(now, 0, false)),
     '--dream', file('accepted', { rolledBack: false, learned: ['a', 'b'].map(id => entry(id, 'Never omit receipts.')) }),
@@ -264,7 +264,7 @@ test('a coverage gap alone triggers the same CTO brief from CLI inputs and a sav
   const dir = mkdtempSync(join(tmpdir(), 'df-coverage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const journal = join(dir, 'journal'), saved = join(dir, 'weekly');
-  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'), repo_id: 'tracked' }));
+  writeFileSync(journal, JSON.stringify({ ...row('a', 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium'), repo_id: 'tracked' }));
   const cli = (...args) => JSON.parse(execFileSync(process.execPath, [auditCli, ...args], { encoding: 'utf8' }));
   const args = ['--telemetry', journal, '--now', now, '--expected-repo', 'quiet', '--expected-repo', 'absent'];
   const report = cli(...args);

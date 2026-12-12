@@ -17,7 +17,13 @@ export async function loadFactory(root) {
 }
 
 const [hard, soft] = (await readFile(new URL('./conventions.md', import.meta.url), 'utf8')).split('## Preferences');
-const astra = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
+// Replay the same role against each revision's own pinned, historical registry.
+// This adapter only renders offline fixtures. It cannot launch a provider.
+function replayAstra(api) {
+  const pin = api.APPROVED_DEVIN_CRITICS.find(item => /^gpt-\d+-\d+-astra-high$/.test(item.model));
+  assert.ok(pin, 'missing Astra replay pin');
+  return { provider: 'acp-devin', model: pin.model };
+}
 const reviewSpec = 'Verify the card, the changed behavior and the independent regression cases against the exact revision.';
 const operatorBrief = 'Make the smallest complete change within the approved file scope. Keep the existing interface.';
 const skills = [
@@ -30,6 +36,7 @@ const skills = [
 
 export async function intake(api, p, before, ordinal) {
   const agy = { provider: 'acp-antigravity-acp', model: api.NEON_CRITIC.model, reasoningLevel: 'high' };
+  const astra = replayAstra(api);
   const executor = Object.hasOwn(p.panels[0], 'pi') ? agy : astra;
   const owner = { verbatim_request_id: 'request-' + ordinal, verbatim_owner_quote: p.goal };
   const quote = api.verbatimOwnerRequestBlock(owner);
@@ -236,7 +243,8 @@ export async function review(api, root, p, input, state, index, prior) {
     } };
   const { review } = api.l2CriticRunners({ makeRunner: api.isolatedDevinReviewRunner, options });
   const second = Object.hasOwn(p.panels[index], 'pi')
-    ? { provider: 'openai', model: 'gpt-6.2-astra', reasoningLevel: 'medium' } : api.NEON_CRITIC;
+    ? { provider: 'openai', model: replayAstra(api).model.replace(/^(gpt-\d+)-(\d+)-astra-high$/, '$1.$2-astra'),
+      reasoningLevel: 'medium' } : api.NEON_CRITIC;
   const receipt = await review(binding, { review: primary, executor, arbiter: api.DEVIN_OPUS_CRITIC,
     reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [second] } });
   assert.equal(receipt.status, state.objection ? 'REWORK' : 'PASS');

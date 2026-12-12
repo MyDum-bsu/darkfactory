@@ -17,7 +17,7 @@ async function loadDevinReview() {
 
 const subject_digest = 'a'.repeat(64);
 const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
-const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+const devinAstra = { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' };
 const passVerdict = {
   verdict: 'PASS',
   subject_digest,
@@ -57,7 +57,7 @@ test('devin-review exports catalog, isolation, egress, and timeout resolver', as
   const mod = await loadDevinReview();
   assert.equal(mod.DEVIN_ISOLATION, 'docker-ro-pack+host-devin-landlock-ro-v1');
   assert.deepEqual([...mod.DEVIN_EGRESS], ['server.codeium.com:443', 'api.devin.ai:443']);
-  assert.equal(mod.APPROVED_DEVIN_CRITICS.length, 14);
+  assert.equal(mod.APPROVED_DEVIN_CRITICS.length, 13);
   assert.deepEqual(mod.resolveDevinTimeouts({ env: {} }), { idleTimeoutMs: 180_000, maxWallMs: 1_800_000 });
   assert.deepEqual(mod.resolveDevinTimeouts({ timeoutMs: 5_000, env: {} }), { idleTimeoutMs: 5_000, maxWallMs: 5_000 });
   assert.deepEqual(
@@ -531,8 +531,8 @@ test('isolatedDevinArbiterRunner runs on empty 0500 dir, enforces zero tools, sc
         code: 0,
         cwd: req.snapshot,
         exportJson: makeAtif({
-          model: 'gpt-6-2-astra-high',
-          steps: [{ source: 'agent', model_name: 'gpt-6-2-astra-high', message: JSON.stringify(decision) }],
+          model: 'gpt-6-3-astra-high',
+          steps: [{ source: 'agent', model_name: 'gpt-6-3-astra-high', message: JSON.stringify(decision) }],
         }),
       };
     },
@@ -557,10 +557,10 @@ test('isolatedDevinArbiterRunner runs on empty 0500 dir, enforces zero tools, sc
       code: 0,
       cwd: req.snapshot,
       exportJson: makeAtif({
-        model: 'gpt-6-2-astra-high',
+        model: 'gpt-6-3-astra-high',
         steps: [{
           source: 'agent',
-          model_name: 'gpt-6-2-astra-high',
+          model_name: 'gpt-6-3-astra-high',
           message: JSON.stringify({
             verdict: 'SPLIT',
             subject_digest,
@@ -581,7 +581,7 @@ test('isolatedDevinArbiterRunner runs on empty 0500 dir, enforces zero tools, sc
     transport: async req => ({
       code: 0,
       cwd: req.snapshot,
-      exportJson: makeAtif({ model: 'gpt-6-2-astra-high' }),
+      exportJson: makeAtif({ model: 'gpt-6-3-astra-high' }),
     }),
   });
   await assert.rejects(toolRun({ task_id: '90', subject_digest, arbiter: devinAstra }),
@@ -676,7 +676,7 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
   const fakeSandbox = async () => ({ code: 0, stdout: '["candidate/sum.js"]' });
   const subject_digest = 'd'.repeat(64);
   const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
-  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' };
 
   // Large catalog fallback + round 2 prompt formatting in devinBody.
   const manyFiles = Array.from({ length: 400 }, (_, i) => `candidate/dir-${i}/file-${i}.mjs`);
@@ -926,10 +926,10 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
       code: 0,
       cwd: req.snapshot,
       exportJson: makeAtif({
-        model: 'gpt-6-2-astra-high',
+        model: 'gpt-6-3-astra-high',
         steps: [{
           source: 'agent',
-          model_name: 'gpt-6-2-astra-high',
+          model_name: 'gpt-6-3-astra-high',
           message: JSON.stringify({
             decision: 'accept_with_notes',
             subject_digest: '0'.repeat(64),
@@ -959,8 +959,8 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
       code: 0,
       cwd: req.snapshot,
       exportJson: makeAtif({
-        model: 'gpt-6-2-astra-high',
-        steps: [{ source: 'agent', model_name: 'gpt-6-2-astra-high', message: 'not json at all' }],
+        model: 'gpt-6-3-astra-high',
+        steps: [{ source: 'agent', model_name: 'gpt-6-3-astra-high', message: 'not json at all' }],
       }),
     }),
   });

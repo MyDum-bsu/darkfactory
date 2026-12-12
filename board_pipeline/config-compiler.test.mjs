@@ -204,7 +204,7 @@ test('invariantPolicyDigest (v2) decouples mutable model/role routing while pinn
   roleSwitched.bb.model = 'claude-opus-5-5-high';
   roleSwitched.bb.reasoningLevel = 'high';
   roleSwitched.profiles.unit.review.provider = 'devin';
-  roleSwitched.profiles.unit.review.model = 'gpt-6-2-astra-high';
+  roleSwitched.profiles.unit.review.model = 'gpt-6-3-astra-high';
   roleSwitched.profiles.unit.review.reasoningLevel = 'high';
   roleSwitched.arbiter = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
   roleSwitched.route.base = 'HEAD';
@@ -218,7 +218,7 @@ test('invariantPolicyDigest (v2) decouples mutable model/role routing while pinn
   const routesChanged = structuredClone(routes);
   routesChanged.routes[0].base = 'b'.repeat(40);
   routesChanged.routes[0].worktree = '/other';
-  routesChanged.workerPresets = { reviewer: { provider: 'devin', model: 'gpt-6-2-astra-high' } };
+  routesChanged.workerPresets = { reviewer: { provider: 'devin', model: 'gpt-6-3-astra-high' } };
 
   assert.equal(
     compiler.invariantPolicyDigest(baseInputs(roleSwitched, routesChanged, {
@@ -297,7 +297,7 @@ test('applyRoleRoutingOverride and validatePolicyContract enforce closed overrid
 
   const updated = compiler.applyRoleRoutingOverride(basePolicy, {
     worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
-    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    critic: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
   });
   assert.equal(updated.bb.project, 'proj_x');
@@ -305,7 +305,7 @@ test('applyRoleRoutingOverride and validatePolicyContract enforce closed overrid
   assert.equal(updated.bb.provider, 'devin');
   assert.equal(updated.bb.model, 'claude-opus-5-5-high');
   assert.deepEqual(updated.profiles.unit.review.skills, ['logika']);
-  assert.equal(updated.profiles.unit.review.model, 'gpt-6-2-astra-high');
+  assert.equal(updated.profiles.unit.review.model, 'gpt-6-3-astra-high');
   assert.equal(updated.arbiter.model, 'swe-2-1-high');
 
   // Unknown keys or invalid shapes fail closed with role_routing_invalid.
@@ -316,17 +316,17 @@ test('applyRoleRoutingOverride and validatePolicyContract enforce closed overrid
   // Same-family override or unrunnable critic/arbiter is rejected.
   assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
     worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
-    critic: { provider: 'devin', model: 'claude-sonnet-5-5-high', reasoningLevel: 'high' },
+    critic: { provider: 'devin', model: 'claude-opus-5-5-medium', reasoningLevel: 'medium' },
   }), /review_same_family/);
   assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
-    critic: { provider: 'devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+    critic: { provider: 'devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' },
   }), /route_critic_not_runnable|model_not_approved/);
 
   // validatePolicyContract validates policy.roleRoutingPath outside worktree/handoffDir and matches effective bb against cli.
   const routingFile = join(dir, 'ops', 'roles.json');
   await writeFile(routingFile, JSON.stringify({
     worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
-    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    critic: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
   }));
   const withRouting = { ...basePolicy, roleRoutingPath: routingFile };
@@ -363,7 +363,7 @@ test('applyRoleRoutingOverride and validatePolicyContract enforce closed overrid
     brief: Buffer.from('b'), reviewPrompt: Buffer.from('p'), reviewGate: Buffer.from('g'), routes: {},
   }), /policy_digest_invalid/);
   assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
-    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'medium' },
+    critic: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'medium' },
   }), /review_profile_not_approved/);
   assert.throws(() => compiler.applyRoleRoutingOverride(basePolicy, {
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'medium' },

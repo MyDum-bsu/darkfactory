@@ -124,13 +124,14 @@ function modelSpec(spec) {
 // Offline counterpart of review-runner's attested provider/model pairs.
 // Do not import the execution stack (including its YAML policy loader), or
 // infer independence from two different harness/provider display names.
+const HISTORICAL_OPENAI = ['gpt-6.2-astra'];
 const FAMILY_PAIRS = [
   ['cognition', ['acp-devin', 'cognition'], ['swe-2-high', 'swe-2-medium', 'swe-2-low', 'swe-2-1',
     ...['low', 'medium', 'high', 'xhigh', 'max'].map(tier => `swe-2-1-${tier}`)]],
   ['deepseek', ['deepseek', 'opencode-go'], ['deepseek-v4.1-flash', 'deepseek-v4', 'deepseek-reasoner']],
   ['google', ['google', 'acp-antigravity-acp'], ['gemini-4-neon']],
   ['glm', ['glm', 'acp-zcode-start'], ['glm-5.3-flash', 'builtin:zai-start-plan\\glm-5.3-flash']],
-  ['openai', ['openai'], ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.6-sol', 'codex']],
+  ['openai', ['openai'], [...HISTORICAL_OPENAI, 'gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.6-sol', 'codex']],
   ['anthropic', ['agy'], ['claude-opus-5.5']],
 ];
 function executorFamily(spec) {

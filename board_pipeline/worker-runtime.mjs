@@ -5,6 +5,7 @@ import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
+import { retiredModelViolation } from './model-retirement.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
@@ -71,6 +72,7 @@ export function normalizeExecutor(executor) {
     source = slash < 0 ? { provider: source } : { provider: source.slice(0, slash), model: source.slice(slash + 1) };
   }
   if (source === null || typeof source !== 'object' || Array.isArray(source)) fail('executor_invalid');
+  if (retiredModelViolation(source)) fail('model_retired');
   const provider = token(source.provider, 'executor_invalid');
   const command = EXECUTOR_COMMANDS[provider];
   if (command === undefined) fail('executor_unsupported');

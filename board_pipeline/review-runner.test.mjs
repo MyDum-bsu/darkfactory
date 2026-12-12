@@ -53,7 +53,7 @@ test('family: строгая таблица provider/model без подстро
   }
   assert.equal(executorFamily('opencode-go/deepseek-v4'), 'deepseek');
   assert.equal(executorFamily('openai/gpt-6.2-sol'), 'openai');
-  assert.equal(executorFamily({ provider: 'openai', model: 'gpt-6.2-astra' }), 'openai');
+  assert.equal(executorFamily({ provider: 'openai', model: 'gpt-6.3-astra' }), 'openai');
   assert.equal(executorFamily({ provider: 'acp-antigravity-acp', model: 'gemini-4-neon' }), 'google');
   // Routing Policy v2: escalation-слот Opus 5.5 — семейство anthropic.
   assert.equal(executorFamily({ provider: 'agy', model: 'claude-opus-5.5' }), 'anthropic');
@@ -87,8 +87,8 @@ test('family: противоречивая пара provider/model и подст
 
 test('Devin Fusion: only enrolled ids attest the lead; independence includes the sidekick', () => {
   const neon = 'google/gemini-4-neon';
-  for (const lead of ['gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium',
-    'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-sonnet-5-5-high']) {
+  for (const lead of ['gpt-6-3-astra-high', 'gpt-6-3-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium',
+    'claude-opus-5-5-high', 'claude-opus-5-5-medium']) {
     const family = lead.startsWith('gpt') ? 'openai' : 'anthropic';
     for (const sidekick of ['swe-2-medium', 'swe-2-1-medium']) {
       const model = `fusion-${lead}-sidekick-${sidekick}`;
@@ -133,7 +133,7 @@ test('family: кросс-семейственный инвариант', () => {
   assert.throws(() => assertCrossFamily({ provider: 'acp-devin' }, CRITIC),
     (e) => e.reason === 'review_unknown_family');
   assert.throws(
-    () => assertCrossFamily({ provider: 'openai', model: 'gpt-6.2-astra' }, CRITIC),
+    () => assertCrossFamily({ provider: 'openai', model: 'gpt-6.3-astra' }, CRITIC),
     (e) => e instanceof ReviewDenied && e.reason === 'review_same_family');
   assert.throws(() => assertCrossFamily('mystery', CRITIC),
     (e) => e.reason === 'review_unknown_family');
@@ -160,7 +160,7 @@ test('transcript: аттестация actual и checkpoint-данных из ND
 
 test('transcript: подмена модели/провайдера в одном из ходов — отказ', () => {
   assert.throws(() => parseReviewTranscript([
-    msg(), msg({ model: 'gpt-6.2-astra' }),
+    msg(), msg({ model: 'gpt-6.3-astra' }),
   ].join('\n')), (e) => e.reason === 'review_model_mismatch');
   assert.throws(() => parseReviewTranscript([
     msg(), msg({ provider: 'anthropic' }),
@@ -173,7 +173,7 @@ test('transcript: подмена модели/провайдера в одном
 test('transcript: responseModel и providerThinkingLevel сверяются, toolsAdded объединяются', () => {
   // responseModel/actualModel, расходящийся с профилем, — отказ.
   assert.throws(() => parseReviewTranscript([
-    msg(), msg({ responseModel: 'gpt-6.2-astra' }),
+    msg(), msg({ responseModel: 'gpt-6.3-astra' }),
   ].join('\n')), (e) => e.reason === 'review_model_mismatch');
   assert.throws(() => parseReviewTranscript([
     msg(), msg({ actualModel: 'gpt-4o' }),
@@ -1377,7 +1377,7 @@ test('l2CriticSpec: google-критик без reasoningLevel наследует
 
   // Unapproved Devin models stay null, while approved Devin critics map to 'devin' and derive suffix reasoningLevel.
   assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-1-max' }), null);
-  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), null);
+  assert.equal(l2CriticSpec({ provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' }), null);
   assert.deepEqual(l2CriticSpec({ provider: 'acp-devin', model: 'swe-2-high' }),
     { provider: 'devin', model: 'swe-2-high', reasoningLevel: 'high' });
   assert.deepEqual(l2CriticSpec({ provider: 'devin', model: 'claude-opus-5-5-xhigh' }),
@@ -1391,7 +1391,7 @@ test('runnerReviewSpec: agy-арбитр исполняем, неизвестн�
   // agy (Anthropic Claude Opus 5.5) — escalation-слот Routing Policy v2 на
   // Neon-роутах OpenAI/Astra: у провайдера есть egress-endpoint, спек
   // нормализуется к исполняемой форме вместо null
-  // (route_base_arbiter_not_runnable при запуске pi + openai/gpt-6.2-astra).
+  // (route_base_arbiter_not_runnable при запуске pi + openai/gpt-6.3-astra).
   const spec = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' };
   const runnable = runnerReviewSpec(spec);
   assert.notEqual(runnable, null);
@@ -1407,7 +1407,7 @@ test('runnerReviewSpec: agy-арбитр исполняем, неизвестн�
     { provider: 'vendor', model: 'claude-opus-5.5', reasoningLevel: 'high' },
     { provider: 'anthropic', model: 'claude-opus-5.5', reasoningLevel: 'high' },
     { provider: 'acp-devin', model: 'swe-2-1-max' },
-    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+    { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' },
     { provider: 'devin', model: 'swe-2-1-fake' },
     { provider: 'pi', model: 'devin/claude-opus-5-5-high' },
     { provider: 'AGY', model: 'claude-opus-5.5' },
@@ -1417,8 +1417,8 @@ test('runnerReviewSpec: agy-арбитр исполняем, неизвестн�
   // Approved Devin critics normalize acp-devin/devin to provider 'devin'.
   assert.deepEqual(runnerReviewSpec({ provider: 'acp-devin', model: 'claude-opus-5-5-high' }),
     { provider: 'devin', model: 'claude-opus-5-5-high' });
-  assert.deepEqual(runnerReviewSpec({ provider: 'devin', model: 'gpt-6-2-astra-medium', reasoningLevel: 'medium' }),
-    { provider: 'devin', model: 'gpt-6-2-astra-medium', reasoningLevel: 'medium' });
+  assert.deepEqual(runnerReviewSpec({ provider: 'devin', model: 'gpt-6-3-astra-medium', reasoningLevel: 'medium' }),
+    { provider: 'devin', model: 'gpt-6-3-astra-medium', reasoningLevel: 'medium' });
   // Пустой и вырожденный вход — null, без исключений.
   for (const degenerate of [null, undefined, {}, [], 'agy', 42,
     { model: 'claude-opus-5.5' }, { provider: null, model: 'm' }]) {
@@ -2088,11 +2088,10 @@ test('l2 lease guards never retry definitive claim loss', async () => {
 
 test('executorFamily resolves approved Devin Pro families and keeps strict rejections', () => {
   for (const provider of ['devin', 'acp-devin']) {
-    for (const model of ['claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh',
-      'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium']) {
+    for (const model of ['claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh']) {
       assert.equal(executorFamily({ provider, model }), 'anthropic', `${provider}/${model}`);
     }
-    for (const model of ['gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']) {
+    for (const model of ['gpt-6-3-astra-high', 'gpt-6-3-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']) {
       assert.equal(executorFamily({ provider, model }), 'openai', `${provider}/${model}`);
     }
     for (const model of ['swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium']) {
@@ -2245,7 +2244,7 @@ test('assertCrossFamily, assertTriadIndependent, and isolatedPiReviewRunner hono
     base_sha,
     candidate_sha,
     subject_digest: digest,
-    executor: { provider: 'openai', model: 'gpt-6.2-astra' },
+    executor: { provider: 'openai', model: 'gpt-6.3-astra' },
   };
   await assert.rejects(run(binding, { review: CRITIC }), { reason: 'review_same_family' });
   const receipt = await run(binding, { review: CRITIC, reviewPanel: { allowSameFamily: true } });

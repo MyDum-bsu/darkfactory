@@ -423,6 +423,7 @@ function publicEntry(entry, status, index, rank, quota) {
 // нет). Вырожденные вложения-харнессы без собственного egress
 // консервативно отфильтровываются — fail-safe направление.
 export function isL2RunnableEntry(entry) {
+  if (retiredProviderViolation(entry)) return false;
   if (!isRecord(entry) || typeof entry.provider !== 'string') return false;
   if (entry.provider === 'pi') {
     if (typeof entry.model !== 'string') return false;

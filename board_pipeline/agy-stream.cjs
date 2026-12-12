@@ -9,8 +9,7 @@ const { checkSnapshotTool, isSnapshotTool, KNOWN_AGY_TOOLS, KNOWN_TOOL_KEYS } = 
 const { createStreamLoopGuard, createWorkerBreaker } = require('./loop-detector.cjs');
 const { classifyProviderFailure, copyProviderEvidence, PROVIDER_REASONS } = require('./provider-failure.cjs');
 const APPROVED_AGY_CRITICS = Object.freeze(
-  ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
-    'claude-sonnet-5.5', 'claude-opus-5.5'].flatMap(model => ['medium', 'high'].map(reasoningLevel =>
+  ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'claude-opus-5.5'].flatMap(model => ['medium', 'high'].map(reasoningLevel =>
       Object.freeze({ provider: model.startsWith('claude-') ? 'agy' : 'google', model, reasoningLevel }))));
 const NEON_CRITIC = APPROVED_AGY_CRITICS[0];
 function approvedCritic(spec) {

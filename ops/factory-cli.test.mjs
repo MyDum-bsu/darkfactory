@@ -641,7 +641,7 @@ const policySpec = worktree => ({
   version: 1,
   bb: { provider: 'acp-devin', model: 'swe-2-high', project: 'proj_x' },
   route: { worktree, checkProfile: 'default', finish: 'verified', repoId: 'r' },
-  profiles: { default: { branch: 'b', review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+  profiles: { default: { branch: 'b', review: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
       reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] } } },
   arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
 });

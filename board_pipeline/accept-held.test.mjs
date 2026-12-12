@@ -2554,11 +2554,11 @@ test('sealAndComplete: Neon-ревью требует аттестованног
     assert.equal(typeof res.sealAndComplete, 'function');
     return { res, handle, id };
   };
-  // Квитанция от openai/gpt-6.2-astra — семейство независимо от Neon-критика,
+  // Квитанция от openai/gpt-6.3-astra — семейство независимо от Neon-критика,
   // но это не аттестованный Sol-арбитр: provider/model не совпадают с пином.
   const foreign = await setup();
   const deniedForeign = await foreign.res.sealAndComplete(arbReceipt(expectedDigest(), {
-    arbiter: { provider: 'openai', model: 'gpt-6.2-astra', reasoningLevel: 'medium' } }));
+    arbiter: { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' } }));
   assert.equal(deniedForeign.outcome, 'hold');
   assert.equal(deniedForeign.reason, 'arbiter_mismatch');
   // Provider/model совпадают с Sol-пином, но без reasoningLevel квитанция не

@@ -518,7 +518,7 @@ async function managedEnrollment(t, routing = false) {
     brief: await file('brief', 'Public contract'), reviewPrompt: await file('prompt', 'Review this'),
     reviewGate: await file('gate', '{}'), bb: { provider: 'acp-devin', model: 'swe-2-high' },
     profiles: { checks: {
-      review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high', skills: ['logika'] },
+      review: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high', skills: ['logika'] },
       reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] },
     } },
     arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },

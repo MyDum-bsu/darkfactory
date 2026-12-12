@@ -49,8 +49,8 @@ test('Devin Fusion: score identical tasks with pinned arms, complete accounting 
   const plan = { schema: 1, preset: 'devin-fusion-ab', runners: { baseline: runners, fusion: runners },
     tasks: Array.from({ length: 8 }, (_, i) => ({ id: `t-${i}`, domain: ['Code', 'UI', 'Math/Lean', 'DSP/Docs'][i % 4],
       baseSha: 'b'.repeat(40), maxTokens: 1000, maxCostUsd: 5 })) };
-  const workers = { baseline: { provider: 'pi', model: 'openai/gpt-6.2-astra' },
-    fusion: { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' } };
+  const workers = { baseline: { provider: 'pi', model: 'openai/gpt-6.3-astra' },
+    fusion: { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-medium-sidekick-swe-2-1-medium' } };
   const schedule = pairedPlan(plan);
   assert.deepEqual(schedule.slice(0, 4).map(r => r.arm), ['baseline', 'fusion', 'fusion', 'baseline']);
   const rows = schedule.map(({ id, arm, baseSha }) => ({ id, arm, baseSha, runnerSha: runners.sha, worker: workers[arm],

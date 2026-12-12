@@ -81,7 +81,7 @@ test('static matrix checks all locations, including inactive profiles and routin
   for (const spec of [null, undefined, '', {}, 'other/swe-2-high', 'acp-devin/unknown']) {
     assert.equal(isApprovedModel(spec), false);
   }
-  assert.equal(isApprovedModel('pi/openai/gpt-6.2-astra'), true);
+  assert.equal(isApprovedModel('pi/openai/gpt-6.3-astra'), true);
   const reviewOnly = { provider: 'openai', model: 'gpt-6.2-sol' };
   assert.doesNotThrow(() => assertPolicyModelMatrix({ policy: { arbiter: reviewOnly } }));
   assert.throws(() => assertPolicyModelMatrix({ policy: { bb: reviewOnly } }), /model_not_approved:policy.bb/);
@@ -107,7 +107,7 @@ test('a pinned registry restricts exact pairs and effective status; a catalog ca
     assert.equal(isApprovedModel(banned, registry), false);
     assert.equal(isApprovedModel(registry.modelById.get('gpt-6.2-sol'), registry), false, 'quota pause at pinned loadedAt');
     assert.ok(!resolveRoleChain(registry, 'coder_default', { now: NOW }).some(e => e.id === banned.id));
-    assert.throws(() => assertPolicyModelMatrix({ registry, cli: 'openai/gpt-6.2-astra' }), /model_not_approved:cli/);
+    assert.throws(() => assertPolicyModelMatrix({ registry, cli: 'openai/gpt-6.3-astra' }), /model_not_approved:cli/);
     assert.doesNotThrow(() => assertPolicyModelMatrix({ registry, cli: good }));
   });
 });
@@ -169,7 +169,7 @@ test('config discovery: user pair имеет приоритет, половин�
 test('Devin Fusion: catalog attests the lead, triad excludes both families from reviewer and arbiter', async () => {
   await tmp(async dir => {
     for (const [lead, family, cost_tier, same] of [
-      ['gpt-6-2-astra-high', 'openai', 'subscription', 'gpt-6.2-sol'],
+      ['gpt-6-3-astra-high', 'openai', 'subscription', 'gpt-6.2-sol'],
       ['claude-opus-5-5-high', 'anthropic', 'paid_api', 'claude-opus-5.5'],
     ]) {
       const entry = { id: 'fusion-worker', provider: 'acp-devin', model: `fusion-${lead}-sidekick-swe-2-1-medium`,
@@ -647,9 +647,9 @@ test('isL2RunnableEntry: ключи PROVIDER_EGRESS, ACP-харнессы и с�
   // Approved Devin single-family critics are L2-runnable on devin/acp-devin; fusion and unknown models are excluded.
   for (const provider of ['devin', 'acp-devin']) {
     assert.equal(isL2RunnableEntry({ provider, model: 'claude-opus-5-5-high' }), true, provider);
-    assert.equal(isL2RunnableEntry({ provider, model: 'gpt-6-2-astra-medium' }), true, provider);
+    assert.equal(isL2RunnableEntry({ provider, model: 'gpt-6-3-astra-medium' }), true, provider);
     assert.equal(isL2RunnableEntry({ provider, model: 'swe-2-1-high' }), true, provider);
-    assert.equal(isL2RunnableEntry({ provider, model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' }), false, provider);
+    assert.equal(isL2RunnableEntry({ provider, model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' }), false, provider);
     assert.equal(isL2RunnableEntry({ provider, model: 'swe-2-1-max' }), false, provider);
   }
   assert.equal(isL2RunnableEntry({ provider: 'devin', model: 'm' }), false);
@@ -834,7 +834,7 @@ test('toPipelineAllowlist: пустой пул при отсутствии L2-и
     // resolveTriad strictL2 admits Devin Pro critics/arbiters with strict 3-family separation.
     const registry = await loadFixture(dir, catalog => {
       catalog.models.push(
-        { id: 'devin-astra', provider: 'devin', model: 'gpt-6-2-astra-high', family: 'openai',
+        { id: 'devin-astra', provider: 'devin', model: 'gpt-6-3-astra-high', family: 'openai',
           status: 'active', cost_tier: 'subscription', capabilities: ['code', 'reasoning', 'review'],
           quota_source: 'devin-usage', notes: 'Devin OpenAI critic' },
         { id: 'devin-opus', provider: 'devin', model: 'claude-opus-5-5-high', family: 'anthropic',
@@ -869,7 +869,7 @@ test('P1 #2: assertPolicyModelMatrix enforces pinned registry on preferredSecond
   const solSeat = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
   const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
   const neonSeat = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
-  const fusionWorker = { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' };
+  const fusionWorker = { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' };
 
   await tmp(async dir => {
     const registry = await loadFixture(dir, catalog => {

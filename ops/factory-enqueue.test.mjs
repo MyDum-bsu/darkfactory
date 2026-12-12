@@ -232,7 +232,7 @@ test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-ver
     reviewSkillFiles: { logika: at('skill') },
     handoffDir: at('handoff'),
     bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_x' },
-    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     profiles: { prof: { proofTests: ['a.test.mjs'],
       review: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' } } },
     route: { repoId: 'repo', finish: 'verified', checkProfile: 'prof', worktree: at('slot'), base: 'a'.repeat(40) },
@@ -246,7 +246,7 @@ test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-ver
     bb: { provider: 'devin', model: 'claude-opus-5-5-high', project: 'proj_x' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
     profiles: { prof: { proofTests: ['a.test.mjs'],
-      review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' } } },
+      review: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' } } },
   })));
   const planA = await buildEnqueuePlan({ ...request, policy: at('policy-v2-a.json'), 'policy-digest': undefined });
   const planB = await buildEnqueuePlan({ ...request, policy: at('policy-v2-b.json'), 'policy-digest': undefined });
@@ -288,7 +288,7 @@ test('enqueue uses policyDigestFor (v2 role-decoupled) and enforces --digest-ver
   // roleRoutingPath implies v2 digest, rejects --digest-version v1, and rejects routing files inside worktree.
   await writeFile(at('roles.json'), JSON.stringify({
     worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
-    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    critic: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
   }));
   await writeFile(at('policy-routing.json'), JSON.stringify(makePolicy({ roleRoutingPath: at('roles.json') })));

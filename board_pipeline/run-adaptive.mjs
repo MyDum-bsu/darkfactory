@@ -383,7 +383,7 @@ export function createAttemptLearning({ ab, root, tree, state, route, lessonsPat
 // Routing Policy v2: зависимость от acp-zcode-start снята. Допущены
 // acp-devin/swe-2-1-* (плюс legacy swe-2-high) и
 // acp-antigravity-acp/gemini-4-neon; харнесс pi — с аттестованными
-// openai/gpt-6.2-astra и openai/gpt-6.2-sol либо моделями
+// openai/gpt-6.3-astra и openai/gpt-6.2-sol либо моделями
 // opencode-go/deepseek-* (см. opencodeGoPolicyViolation).
 const approved = [
   { provider: 'acp-devin', model: 'swe-2-high' },
@@ -392,7 +392,7 @@ const approved = [
   { provider: 'acp-devin', model: 'swe-2-1-xhigh' },
   { provider: 'acp-devin', model: 'swe-2-1-max' },
   { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' },
-  { provider: 'pi', model: 'openai/gpt-6.2-astra' },
+  { provider: 'pi', model: 'openai/gpt-6.3-astra' },
   { provider: 'pi', model: 'openai/gpt-6.2-sol' },
 ];
 const approvedDevinModels = new Set(APPROVED_DEVIN_CRITICS.map(pin => pin.model));

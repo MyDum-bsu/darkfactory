@@ -69,10 +69,10 @@ test('requested 6.2 cannot hide actual 6.1, missing effort or a different checkp
 
 // Same route-binding regression as before the migration; hc argv is now the startup evidence.
 test('explicit Astra requires Astra at BB startup and at the native checkpoint', () => {
-  const expected = { ...preset, model: 'openai/gpt-6.2-astra' };
+  const expected = { ...preset, model: 'openai/gpt-6.3-astra' };
   const astra = { ...job(), ...prepareReview(request, expected) };
   const observed = evidence(astra);
-  assert.equal(parseReviewOutcome(astra, observed).actual.model, 'gpt-6.2-astra');
+  assert.equal(parseReviewOutcome(astra, observed).actual.model, 'gpt-6.3-astra');
   assert.throws(() => parseReviewOutcome(astra, evidence(astra, 'REVIEW_OK', { model: 'gpt-6.2-sol' })), /runtime route/);
   observed.reviewer.argv = evidence(job()).reviewer.argv;
   assert.throws(() => parseReviewOutcome(astra, observed), /terminal or route changed/);
@@ -107,7 +107,7 @@ test('gate only launches direct hc and pins a read-only Pi invocation to the tas
 });
 
 test('receipt comes from the bound final native checkpoint, deterministically for either approved route', () => {
-  for (const model of [preset.model, 'openai/gpt-6.2-astra']) {
+  for (const model of [preset.model, 'openai/gpt-6.3-astra']) {
     const j = { ...job(), ...prepareReview(request, { ...preset, model }) };
     const proof = parseReviewOutcome(j, evidence(j));
     assert.deepEqual(proof, parseReviewOutcome(j, evidence(j)));

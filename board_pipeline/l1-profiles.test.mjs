@@ -827,7 +827,7 @@ function runFixture(dir) {
     bb: { provider: 'acp-devin', model: 'swe-2-high', project: 'proj_x' },
     route: { worktree: wt, checkProfile: 'default', finish: 'verified', repoId: 'r' },
     profiles: { default: { branch: 'b',
-      review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+      review: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
       reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] }, ...profiles } },
     arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
   });

@@ -13,7 +13,7 @@ import { NEON_CRITIC, NEON_ISOLATION } from './review-policy.mjs';
 import { commitFile, neonFixture, SPEC } from './review-test-fixture.mjs';
 
 const exec = promisify(execFile);
-const CRITIC = { provider: 'openai', model: 'gpt-6.2-astra', reasoningLevel: 'medium' };
+const CRITIC = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 const ARBITER = { provider: 'devin', model: 'claude-opus-5-5-medium', reasoningLevel: 'medium' };
 
 async function candidateSubject(repo, baseSha, candidateSha, review) {
@@ -69,7 +69,7 @@ test('Pi critic live reads an exact patch in the isolated snapshot', async t => 
   // Отказ кросс-семейственного инварианта до запуска контейнера.
   await assert.rejects(
     runner(second,
-      { review: CRITIC, executor: 'openai/gpt-6.2-astra' }),
+      { review: CRITIC, executor: 'openai/gpt-6.3-astra' }),
     (e) => e.reason === 'review_same_family');
 });
 

@@ -204,11 +204,11 @@ test('headless DF_AGY_OAUTH_TOKEN_FILE enrolls Neon, enforces 0600, and revokes 
   );
 });
 
-// Board #11994: first-class OpenAI-воркер (pi + openai/gpt-6.2-astra) на
+// Board #11994: first-class OpenAI-воркер (pi + openai/gpt-6.3-astra) на
 // Neon-reviewed маршруте. Sol-арбитр (openai) конфликтует с исполнителем по
 // семейству, поэтому утверждён Opus-арбитр (agy/claude-opus-5.5, anthropic) —
 // триада openai/google/anthropic остаётся строго независимой.
-const PI_ASTRA = { provider: 'pi', model: 'openai/gpt-6.2-astra' };
+const PI_ASTRA = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
 
 test('OpenAI-воркер + Neon-критик + Opus-арбитр допускается (строгая триада)', async t => {
   const skillPath = await skillFiles(t);
@@ -267,7 +267,7 @@ test('Neon-маршрут: неутверждённый арбитр откло�
     { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'low' },
     { provider: 'agy', model: 'claude-opus-5.5' },
     // Прочие формы: Astra, сам Neon, произвольный и пустой спеки.
-    { provider: 'openai', model: 'gpt-6.2-astra', reasoningLevel: 'medium' },
+    { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
     NEON_PI_ARBITER,
     { provider: 'unknown', model: 'mystery', reasoningLevel: 'medium' },
     {},
@@ -285,7 +285,7 @@ test('operatorReviewSetup admits Devin Pro critics and Devin Pro arbiters under 
   const skillPath = await skillFiles(t);
   const env = { DF_AGY_KEYRING_ITEM: KEYRING };
   const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
-  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' };
   const devinSwe = { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' };
 
   // Unified Devin Pro across all three roles (cognition / anthropic / openai).

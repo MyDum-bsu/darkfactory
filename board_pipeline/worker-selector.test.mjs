@@ -85,7 +85,7 @@ function spawnLog(results) {
 
 test('selectWorker: acp-devin первым, затем pi/deepseek и antigravity/gemini', () => {
   assert.deepEqual(PRIMARY_WORKER,
-    { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' });
+    { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-medium-sidekick-swe-2-1-medium' });
   // Routing Policy v2: резервы ZCode в плане нет; два согласованных резерва
   // независимых семейств идут сразу за первичным.
   assert.deepEqual(selectWorker({ route: {} }),
@@ -472,12 +472,12 @@ test('assertTriadIndependent требует три разных семейств
 
 for (const role of ['critic', 'arbiter']) {
   test(`Fusion in the ${role} seat cannot reuse a cognition executor`, () => {
-    const fusion = { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' };
+    const fusion = { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' };
     assert.throws(() => assertTriadIndependent({ executor: { provider: 'acp-devin', model: 'swe-2-high' },
       critic: DEFAULT_CRITIC, arbiter: DEFAULT_ARBITER, [role]: fusion }), /family/);
   });
   test(`Fusion triad excludes the sidekick and host families from the ${role} seat`, () => {
-    const model = 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium';
+    const model = 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium';
     for (const executor of [{ provider: 'acp-devin', model }, `acp-devin/${model}`]) {
       const triad = { executor, critic: DEFAULT_CRITIC, arbiter: ESCALATION_REVIEWER_OPUS };
       const reason = role === 'critic' ? 'review_same_family' : 'arbiter_family_not_independent';
@@ -490,7 +490,7 @@ for (const role of ['critic', 'arbiter']) {
 }
 
 test('Fusion triad reports both executor families for independent seats', () => {
-  const executor = { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' };
+  const executor = { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-high-sidekick-swe-2-1-medium' };
   assert.deepEqual(assertTriadIndependent({ executor, critic: DEFAULT_CRITIC, arbiter: ESCALATION_REVIEWER_OPUS }),
     { executor: 'openai', sidekick: 'cognition', critic: 'google', arbiter: 'anthropic' });
 });
@@ -1347,11 +1347,11 @@ test('строковые id в plan: zcode и не-DeepSeek opencode-go откл
 });
 
 // ── Board #11994: Opus-арбитр (agy/claude-opus-5.5) на Neon-маршрутах ──────
-// First-class OpenAI-воркер (pi + openai/gpt-6.2-astra) под Neon-критиком:
+// First-class OpenAI-воркер (pi + openai/gpt-6.3-astra) под Neon-критиком:
 // Sol-арбитр (openai) конфликтовал бы с исполнителем по семейству, поэтому
 // утверждённый арбитр маршрута — Opus (anthropic). Роутинг обязан пропускать
 // такую триаду и по-прежнему отклонять неутверждённых арбитров.
-const PI_ASTRA = { provider: 'pi', model: 'openai/gpt-6.2-astra' };
+const PI_ASTRA = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
 const OPUS_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
 const NEON_GOOGLE_CRITIC = DEFAULT_CRITIC; // google/gemini-4-neon
 const DS_ARBITER = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
@@ -1442,7 +1442,7 @@ test('resolveTriad: неутверждённые арбитры под Neon-кр
 
 test('resolveTriad: строгая триада трёх семейств сохраняется — Sol-арбитр с OpenAI-воркером отклоняется (#11994)', () => {
   // Sol-арбитр формально утверждён для Neon-маршрута, но его семейство openai
-  // совпадает с исполнителем pi+openai/gpt-6.2-astra: независимость триады
+  // совпадает с исполнителем pi+openai/gpt-6.3-astra: независимость триады
   // проверяется отдельно и не ослабляется допуском isNeonArbiter.
   const res = resolveTriad({ size: 'S', domain: 'backend',
     policy: { routing: { mode: 'shadow' } }, scorecard: null,

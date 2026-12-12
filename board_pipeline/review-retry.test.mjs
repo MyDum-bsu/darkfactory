@@ -654,10 +654,10 @@ gitTest('runner: завершённый REWORK при коде 143 — hold, к�
 gitTest('runner: завершённый, но misattested ответ при 143 — отказ без повтора', async (t) => {
   for (const bad of [
       // message.model отличается от закреплённого критика.
-      stream('REVIEW_OK', { model: 'gpt-6.2-astra' }),
+      stream('REVIEW_OK', { model: 'gpt-6.3-astra' }),
       // model совпадает, но responseModel сообщает другую модель —
       // review_model_mismatch внутри парсера тоже не transient.
-      stream('REVIEW_OK', { responseModel: 'gpt-6.2-astra' })]) {
+      stream('REVIEW_OK', { responseModel: 'gpt-6.3-astra' })]) {
     const { review, binding, profile, calls } = await fixture(t, [
       { code: 143, stdout: bad, stderr: '' },
       { code: 0, stdout: PASS, stderr: '' }]);
@@ -682,7 +682,7 @@ gitTest('runner: незавершённый, но дисквалифицирую
     { stdout: ['{"type":"error"', JSON.stringify({ type: 'error', message: 'refused' })].join('\n'),
       reason: 'review_runner_reported_error' },
     // Assistant-сообщение чужой модели без settled: mismatch, не transient.
-    { stdout: msg({ model: 'gpt-6.2-astra' }), reason: 'review_model_mismatch' },
+    { stdout: msg({ model: 'gpt-6.3-astra' }), reason: 'review_model_mismatch' },
     // Целое message_end с subject-bound REWORK, но до agent_settled:
     // вердикт уже издан — потеря settlement-события не открывает повтор.
     { stdout: msg({ content: [{ type: 'text', text: JSON.stringify({

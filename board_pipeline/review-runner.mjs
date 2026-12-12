@@ -13,6 +13,7 @@ import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
+import { retiredModelViolation } from './model-retirement.mjs';
 import { unpackExact } from './runtime.mjs';
 import { assertSnapshotLinksBounded, git, gitRaw, ReviewDenied, snapshotDigest,
   verifiedPatchRead, verifySnapshotUnchanged, writeReviewEvidence } from './review-evidence.mjs';
@@ -363,7 +364,7 @@ const MODEL_FAMILY = new Map([
   ['deepseek-v4', 'deepseek'],
   ['deepseek-reasoner', 'deepseek'],
   ['gpt-6.2-sol', 'openai'],
-  ['gpt-6.2-astra', 'openai'],
+  ['gpt-6.3-astra', 'openai'],
   ['gpt-6.1-sol', 'openai'],
   ['gpt-6.1-terra', 'openai'],
   ['gpt-5.6-sol', 'openai'],
@@ -384,8 +385,8 @@ for (const { provider, model, reasoningLevel } of APPROVED_AGY_CRITICS) {
 // recognizable vendor prefix alone is not evidence of an enrolled model.
 const FUSION_MODELS = new Map();
 for (const [leadFamily, leads] of [
-  ['openai', ['gpt-6-2-astra-high', 'gpt-6-2-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']],
-  ['anthropic', ['claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-sonnet-5-5-high']],
+  ['openai', ['gpt-6-3-astra-high', 'gpt-6-3-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']],
+  ['anthropic', ['claude-opus-5-5-high', 'claude-opus-5-5-medium']],
 ]) {
   const meta = Object.freeze({ isFusion: true, leadFamily, sidekickFamily: 'cognition' });
   for (const lead of leads) for (const sidekick of ['swe-2-medium', 'swe-2-1-medium']) {
@@ -1418,7 +1419,7 @@ const PROVIDER_EGRESS = new Map([
 // — прямые pi-провайдеры из PROVIDER_EGRESS — как есть.
 // 'acp-devin' и прочие → null: адреса для них не выдумываются.
 export function runnerReviewSpec(spec) {
-  if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  if (retiredModelViolation(spec) || spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null;
   let { provider, model } = spec;
   if (provider === 'acp-devin' || provider === 'devin') {
     if (typeof model !== 'string' || !APPROVED_DEVIN_PIN_BY_MODEL.has(model)) return null;

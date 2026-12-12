@@ -34,7 +34,7 @@ test('subscription quota guard: inclusive Gemini floor, strict Claude reserve, n
     const before = structuredClone(snap);
     const result = steward.evaluateQuotaGuard(snap);
     if (gemini <= 7) assert.deepEqual(result, { status: 'switch_critic', reason: 'quota_guard_gemini_7d_low',
-      recommendedCritic: claude > 10 ? { provider: 'agy', model: 'claude-sonnet-5.5', reasoningLevel: 'medium' } :
+      recommendedCritic: claude > 10 ? { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' } :
         { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' },
       gemini7dRemPct: gemini, claude7dRemPct: claude });
     else assert.ok(!result.recommendedCritic);
@@ -64,7 +64,7 @@ test('subscription quota guard: steward reads fresh cache only and never rewrite
   const text = JSON.stringify({ ...quotaSnapshot(5, 60), ts: now });
   await writeFile(telemetryPath, text);
   await utimes(telemetryPath, now / 1000, now / 1000);
-  assert.equal((await tick()).quotaGuard?.recommendedCritic?.model, 'claude-sonnet-5.5');
+  assert.equal((await tick()).quotaGuard?.recommendedCritic?.model, 'claude-opus-5.5');
   assert.equal(await readFile(telemetryPath, 'utf8'), text);
   await utimes(telemetryPath, (now - DAY_MS) / 1000, (now - DAY_MS) / 1000);
   assert.ok(!(await tick()).quotaGuard.recommendedCritic);
@@ -80,7 +80,7 @@ test('subscription quota guard: steward reads fresh cache only and never rewrite
   mixed.quotas.providers[0].ts = now - DAY_MS;
   await writeFile(telemetryPath, JSON.stringify({ ...mixed, ts: now }));
   await utimes(telemetryPath, now / 1000, now / 1000);
-  assert.equal((await tick()).quotaGuard?.recommendedCritic?.model, 'claude-sonnet-5.5');
+  assert.equal((await tick()).quotaGuard?.recommendedCritic?.model, 'claude-opus-5.5');
 });
 
 const sandbox = async label => mkdtemp(join(tmpdir(), `rsteward-${label}-`));

@@ -517,7 +517,7 @@ export async function raiseAlarm({ mount, availableBytes, journalPath, escalate,
 const QUOTA_GEMINI_LABELS = new Set(['Gemini 7d', 'Gemini Weekly']);
 const QUOTA_CLAUDE_LABELS = new Set(['Claude/GPT 7d', 'Claude/GPT Weekly']);
 const quotaPct = n => Number.isFinite(n) && n >= 0 && n <= 100;
-const QUOTA_CLAUDE_CRITIC = Object.freeze({ provider: 'agy', model: 'claude-sonnet-5.5', reasoningLevel: 'medium' });
+const QUOTA_CLAUDE_CRITIC = Object.freeze({ provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' });
 const QUOTA_ZCODE_CRITIC = Object.freeze({ provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' });
 
 export function evaluateQuotaGuard(snapshot, { gemini7dFloorPct = 7, claude7dMinPct = 10 } = {}) {

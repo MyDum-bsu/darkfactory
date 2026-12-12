@@ -896,12 +896,12 @@ test('acceptHeld: журнал с осевшим эффектом Board не п�
 });
 
 // ── Board #11994: OpenAI/Astra-воркер + Neon-критик + Opus-арбитр ──────────
-// Триада pi+openai/gpt-6.2-astra (openai) / gemini-4-neon (google) /
+// Триада pi+openai/gpt-6.3-astra (openai) / gemini-4-neon (google) /
 // agy/claude-opus-5.5 (anthropic) — три независимых известных семейства;
 // Opus — утверждённый арбитр Neon-маршрута наряду с Sol.
 const NEON_REVIEW = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
 const OPUS_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
-const PI_ASTRA_WORKER = { provider: 'pi', model: 'openai/gpt-6.2-astra' };
+const PI_ASTRA_WORKER = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
 const NEON_TREE = 'c'.repeat(40);
 const NEON_SPEC_DIGEST = '1'.repeat(64);
 const NEON_POLICY_DIGEST = '2'.repeat(64);
@@ -1055,7 +1055,7 @@ test('acceptHeld: неутверждённый арбитр Neon-маршрут�
 
 test('acceptHeld: Sol-арбитр с OpenAI-воркером отклоняется строгой триадой (#11994)', async () => {
   // Sol (openai) формально утверждён для Neon-маршрута, но семейство совпадает
-  // с исполнителем pi+openai/gpt-6.2-astra: assertTriadIndependent не ослабляется.
+  // с исполнителем pi+openai/gpt-6.3-astra: assertTriadIndependent не ослабляется.
   const sol = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
   const journal = await tmpJournal();
   const { ports, calls } = neonPorts(journal);
@@ -1149,7 +1149,7 @@ test('acceptHeld admits Devin Pro critics with DEVIN_ISOLATION and rejects wrong
   const policyMod = await import('./review-policy.mjs');
   assert.equal(typeof policyMod.DEVIN_ISOLATION, 'string');
   const devinOpus = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
-  const devinAstra = { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' };
+  const devinAstra = { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' };
   const devinWorker = { provider: 'devin', model: 'swe-2-1-high' };
 
   const runCase = async isolation => {

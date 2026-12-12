@@ -213,7 +213,7 @@ async function hotReloadFixture(t) {
     reviewGate,
     pilot: { enabled: true, killSwitch },
     bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_demo' },
-    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     route: { worktree, base: sha, repoId: 'demo', policyVersion: 1, checkProfile: 'unit', finish: 'verified' },
     profiles: {
       unit: {
@@ -255,7 +255,7 @@ test('launchProject hot-reloads valid between-card policy and roleRoutingPath up
     profiles: {
       unit: {
         branch: 'feat',
-        review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+        review: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
         checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['true'], cwd: '.', timeoutMs: 10 }],
       },
     },
@@ -271,7 +271,7 @@ test('launchProject hot-reloads valid between-card policy and roleRoutingPath up
   // roleRoutingPath override supplies effective bb without mutating policy.json base roles.
   const routingFile = join(opsDir, 'roles.json');
   await writeFile(routingFile, JSON.stringify({
-    worker: { provider: 'devin', model: 'gpt-6-2-astra-high' },
+    worker: { provider: 'devin', model: 'gpt-6-3-astra-high' },
     critic: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
     arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
   }), { mode: 0o600 });
@@ -279,7 +279,7 @@ test('launchProject hot-reloads valid between-card policy and roleRoutingPath up
   await launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) });
   assert.equal(launches.length, 2);
   assert.equal(launches[1][launches[1].indexOf('--provider') + 1], 'devin');
-  assert.equal(launches[1][launches[1].indexOf('--model') + 1], 'gpt-6-2-astra-high');
+  assert.equal(launches[1][launches[1].indexOf('--model') + 1], 'gpt-6-3-astra-high');
 
   // Invalid policy edit (e.g., same-family triad or mismatched repoId) fails with fleet_policy_invalid.
   const prevBytes = project.bytes;
@@ -299,7 +299,7 @@ test('launchProject hot-reloads valid between-card policy and roleRoutingPath up
   await writeFile(routingFile, JSON.stringify({
     worker: { provider: 'devin', model: 'swe-2-1-high' },
     critic: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
-    arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    arbiter: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
   }), { mode: 0o600 });
   await launchProject(project, { factory: fakeFactory, docsPath, log: line => logs.push(line) });
   assert.equal(launches.length, 3);
@@ -363,7 +363,7 @@ test('launchProject reload rejects roleRoutingPath placed inside another enrolle
       reviewGate,
       handoffDir,
       bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: `proj_${name}` },
-      arbiter: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+      arbiter: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
       route: { worktree, base: sha, repoId: name, policyVersion: 1, checkProfile: 'unit', finish: 'verified' },
       profiles: {
         unit: {
@@ -410,7 +410,7 @@ test('launchProject reload rejects roleRoutingPath placed inside another enrolle
   // Valid routing file in beta's worktree, handoffDir, state, or repoDir must be rejected on reload of alpha.
   const validOverride = JSON.stringify({
     worker: { provider: 'devin', model: 'claude-opus-5-5-high' },
-    critic: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+    critic: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     arbiter: { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' },
   });
   for (const [label, targetDir] of [

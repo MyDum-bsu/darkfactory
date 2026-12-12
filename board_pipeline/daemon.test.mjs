@@ -356,7 +356,7 @@ test('run-isolated --daemon: empty ticks, kill-switch stop and SIGTERM (real chi
   const cfg = JSON.parse(await readFile(fx.policy, 'utf8'));
   cfg.arbiter = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
   cfg.profiles.pilot.reviewPanel = { preferredSecondarySeats: [
-    { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' }] };
+    { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' }] };
   await writeFile(fx.policy, JSON.stringify(cfg));
   await writeFile(fx.switchFile, 'run\n', { mode: 0o600 });
   assert.equal((await lstat(fx.switchFile)).mode & 0o777, 0o600);

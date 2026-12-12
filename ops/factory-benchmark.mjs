@@ -519,8 +519,8 @@ export async function runLive({ root, cases = 'policy,docs', out = null, execImp
 // and fusion at the SAME factory revision. Only the worker pair may differ.
 const FUSION_AB = 'devin-fusion-ab';
 const FUSION_WORKERS = {
-  baseline: { provider: 'pi', model: 'openai/gpt-6.2-astra' },
-  fusion: { provider: 'acp-devin', model: 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium' },
+  baseline: { provider: 'pi', model: 'openai/gpt-6.3-astra' },
+  fusion: { provider: 'acp-devin', model: 'fusion-gpt-6-3-astra-medium-sidekick-swe-2-1-medium' },
 };
 function pairedArms(plan) {
   if (plan.preset === undefined) return ['v15', 'v12'];

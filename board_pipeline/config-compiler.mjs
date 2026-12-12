@@ -669,7 +669,7 @@ const identifier = v => nonempty(v) && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(v) &&
 // scalars and JSON flow values. No tags, merge keys,
 // anchors, implicit dates or interpolation. Reject unsupported syntax rather
 // than silently giving it a different meaning. JSON documents also work.
-function parseJson(text) {
+export function parseJson(text) {
   const value = JSON.parse(text); // check grammar before scanning for duplicate keys
   const maps = [];
   for (const token of text.matchAll(/"(?:\\.|[^"\\])*"\s*:?|[{}]/g)) {

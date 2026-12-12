@@ -31,7 +31,7 @@ function attempt(overrides = {}) {
     phasesMs: overrides.phasesMs ?? { total: 10_000, worker: 8_000, l2_critic: 2_000 },
     rounds: overrides.rounds ?? { total: 1, rework: 0, gates: {} },
     models: {
-      worker: models.worker ?? { provider: 'openai', model: 'gpt-6.2-astra' },
+      worker: models.worker ?? { provider: 'openai', model: 'gpt-6.3-astra' },
       critic: models.critic ?? null,
       arbiter: models.arbiter ?? null,
     },
@@ -85,7 +85,7 @@ test('isInfraHoldReason classifies infrastructure holds without masking model fa
 });
 
 test('computeModelScorecard separates raw completion from unconfounded worker model success', () => {
-  const astra = { provider: 'openai', model: 'gpt-6.2-astra' };
+  const astra = { provider: 'openai', model: 'gpt-6.3-astra' };
   const sol = { provider: 'openai', model: 'gpt-6.2-sol' };
   const swe = { provider: 'acp-devin', model: 'swe-2-1' };
   const neon = { provider: 'google', model: 'gemini-4-neon' };
@@ -122,7 +122,7 @@ test('computeModelScorecard separates raw completion from unconfounded worker mo
 
   const scorecard = computeModelScorecard(rows);
   assert.deepEqual(scorecard.workers.map(row => row.key), [
-    'openai/gpt-6.2-astra',
+    'openai/gpt-6.3-astra',
     'openai/gpt-6.2-sol',
     'acp-devin/swe-2-1',
     'google/gemini-4-neon',
@@ -130,7 +130,7 @@ test('computeModelScorecard separates raw completion from unconfounded worker mo
 
   const row = scorecard.workers[0];
   assert.equal(row.provider, 'openai');
-  assert.equal(row.model, 'gpt-6.2-astra');
+  assert.equal(row.model, 'gpt-6.3-astra');
   assert.equal(row.attempts, 4);
   assert.equal(row.done, 2);
   assert.equal(row.infra_holds, 1);
@@ -154,7 +154,7 @@ test('computeModelScorecard separates raw completion from unconfounded worker mo
 });
 
 test('computeModelScorecard keeps Spot, Docker, and review-error holds out of model_success_pct', () => {
-  const model = { provider: 'openai', model: 'gpt-6.2-astra' };
+  const model = { provider: 'openai', model: 'gpt-6.3-astra' };
   const rows = [
     attempt({ taskId: 'ok', models: { worker: model } }),
     attempt({ taskId: 'spot', models: { worker: model }, outcome: 'hold', reason: 'spot_reclaim_detected' }),
@@ -252,7 +252,7 @@ test('computeModelScorecard counts each independent critic invocation evidence e
 });
 
 test('computeModelScorecard isolates first-pass outcomes and orders workers deterministically', () => {
-  const model = { provider: 'openai', model: 'gpt-6.2-astra' };
+  const model = { provider: 'openai', model: 'gpt-6.3-astra' };
   const firstPass = computeModelScorecard([
     attempt({ taskId: 'FP-zero', models: { worker: model }, rounds: { total: 1, rework: 0, gates: {} } }),
   ]).workers[0];
@@ -304,7 +304,7 @@ test('computeModelScorecard handles empty, invalid, and minimal input determinis
   const minimal = {
     outcome: 'done',
     open: false,
-    models: { worker: { provider: 'openai', model: 'gpt-6.2-astra' } },
+    models: { worker: { provider: 'openai', model: 'gpt-6.3-astra' } },
   };
   const first = computeModelScorecard([minimal]);
   const second = computeModelScorecard([minimal]);
@@ -378,7 +378,7 @@ test('computeModelScorecard accepts raw telemetry field names and canonicalizes 
 });
 
 test('buildUnifiedScorecard attaches byModel windows while preserving existing scorecard fields', () => {
-  const astra = { provider: 'openai', model: 'gpt-6.2-astra' };
+  const astra = { provider: 'openai', model: 'gpt-6.3-astra' };
   const sol = { provider: 'openai', model: 'gpt-6.2-sol' };
   const neon = { provider: 'google', model: 'gemini-4-neon' };
   const telemetry = {
@@ -414,7 +414,7 @@ test('buildUnifiedScorecard attaches byModel windows while preserving existing s
   assert.ok(byModel, 'factory exposes byModel');
   const dayRows = byModel['24h'].workers;
   assert.equal(dayRows.length, 1);
-  assert.equal(dayRows[0].key, 'openai/gpt-6.2-astra');
+  assert.equal(dayRows[0].key, 'openai/gpt-6.3-astra');
   assert.equal(dayRows[0].attempts, 2);
   assert.equal(dayRows[0].done, 2);
   assert.equal(dayRows[0].raw_done_pct, 100);
