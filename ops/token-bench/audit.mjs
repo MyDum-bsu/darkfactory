@@ -44,7 +44,8 @@ const pack = /(?:^|\/)review(?:-\d+)?\.pack$/;
 const inventory = /(?:^|\/)files\.json$/;
 const fields = ['bytes', 'tokens', 'turns', 'history', 'reads', 'repeatedPaths', 'fullReads', 'roundReads',
   'inventoryReads', 'packReads', 'rechecks', 'bothPatches', 'observationBytes', 'observations', 'full', 'round',
-  'pack', 'source', 'search', 'inventory', 'other', 'input', 'cached', 'output'];
+  'pack', 'source', 'search', 'inventory', 'other', 'input', 'cached', 'output',
+  'packedSeat', 'distinctParts', 'readsAbovePlan', 'turnsAbovePlan'];
 
 function transcript(data, ndjson) {
   const row = {};
@@ -109,9 +110,21 @@ function transcript(data, ndjson) {
     }
   }
   paths = paths.filter(p => typeof p === 'string');
+  // HC records snapshot-relative verified reads. Pi records attempted
+  // /review/... paths. Candidate files with these names are never packets.
+  const packetPath = ndjson ? /^\/review\/review(?:-[1-8])?\.pack$/ : /^review(?:-[1-8])?\.pack$/;
+  const parts = paths.filter(p => packetPath.test(p));
   const n = re => paths.filter(p => re.test(p)).length;
+  row.packedSeat = Number(parts.length > 0);
+  if (row.packedSeat) {
+    row.distinctParts = new Set(parts).size;
+    row.readsAbovePlan = paths.length - row.distinctParts;
+    // Replay charges one turn per part plus one for the verdict. Parallel
+    // calls can cancel out extra reads. AGY has no comparable turn counter.
+    if (numeric(row.turns)) row.turnsAbovePlan = Math.max(0, row.turns - row.distinctParts - 1);
+  }
   return { provider, ...row, ...request, reads: paths.length, repeatedPaths: paths.length - new Set(paths).size,
-    fullReads: n(full), roundReads: n(round), packReads: n(pack), inventoryReads: n(inventory),
+    fullReads: n(full), roundReads: n(round), packReads: parts.length, inventoryReads: n(inventory),
     bothPatches: Number(Boolean(request?.rechecks && n(full) && n(round))) };
 }
 

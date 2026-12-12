@@ -55,10 +55,37 @@ test('read-only retention audit checks evidence hashes, bounded time, replay, mi
   assert.equal(result.reviews.devin.history.sum, measure(request).tokens * 2 + measure(output).tokens);
   assert.equal(result.reviews.devin.pack.sum, measure(output).tokens);
   assert.equal(result.reviews.devin.repeatedPaths.sum, 1);
+  assert.equal(result.reviews.devin.packedSeat.sum, 1);
+  assert.equal(result.reviews.devin.readsAbovePlan.sum, 1);
+  assert.equal(result.reviews.devin.turnsAbovePlan.sum, 0);
+  assert.equal(result.reviews.pi.packedSeat.sum, 0);
+  assert.deepEqual(result.reviews.pi.readsAbovePlan, { n: 0 });
   assert.equal(result.reviews.pi.cached.sum, 9);
   assert.equal(result.reviews.agy.fullReads.sum, 1);
   assert.deepEqual(result.reviews.agy.tokens, { n: 0 });
   assert.equal(result.proof.mutants.sum, 8);
   assert.equal(result.proof.mutation.fail, 1);
   assert.throws(() => audit({ ...options, until: options.since }), /time_range/);
+});
+
+test('packet adoption separates surplus reads from serial turns without guessing AGY turns', t => {
+  const root = mkdtempSync(join(tmpdir(), 'packet-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'daemon-state-fleet-canary');
+  mkdirSync(dir);
+  const paths = ['review-1.pack', 'review-2.pack', 'candidate/review-3.pack', 'diff.patch', 'review-1.pack'];
+  const reads = paths.map(path => ({ type: 'tool_execution_start', toolName: 'read', args: { path: '/review/' + path } }));
+  const turn = { type: 'message_end', message: { role: 'assistant', content: [] } };
+  writeFileSync(join(dir, 'review-pi.ndjson'), [...reads, ...Array(5).fill(turn)].map(e => JSON.stringify(e)).join('\n'));
+  writeFileSync(join(dir, 'review-agy.json'), JSON.stringify({ reads: paths.map(path => ({ path })) }));
+  writeFileSync(join(dir, 'review-other.json'), JSON.stringify({ reads: ['candidate/review.pack'] }));
+  const { pi, agy } = audit({ root, until: '2099-01-01T00:00:00Z' }).reviews;
+  for (const provider of [pi, agy]) {
+    assert.equal(provider.packedSeat.sum, 1);
+    assert.equal(provider.distinctParts.sum, 2);
+    assert.equal(provider.readsAbovePlan.sum, 3);
+    assert.equal(provider.packReads.sum, 3);
+  }
+  assert.equal(pi.turnsAbovePlan.sum, 2);
+  assert.deepEqual(agy.turnsAbovePlan, { n: 0 });
 });
