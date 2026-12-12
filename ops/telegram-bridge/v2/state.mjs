@@ -49,7 +49,7 @@ export function openState(path, config) {
     const holdId = card => digest({ key: card.key, sending: card.sending });
     function save(card) {
       const needsDelivery = !card.sending && (card.posted !== card.desired || (card.pin && !card.pinned));
-      const r = upsert.run(card.key, card.kind, card.nonce ?? null, card.mid ?? null, +!card.done,
+      const r = upsert.run(card.key, card.kind, card.nonce ?? null, card.mid ?? null, +!(card.done || card.dormant),
         +!!needsDelivery, JSON.stringify(card));
       if (!r.changes) throw new Error('wrong card kind');
     }

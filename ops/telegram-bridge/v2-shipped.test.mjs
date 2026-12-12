@@ -126,6 +126,51 @@ test('fresh gate rejects a different build or mutated rollback, including after 
   await f.step();
   assert.equal(f.all('cutover').length, 0);
   assert.match(f.message('shipped').text, /Условия изменились/);
+  r.planDigest = digest({ project: r.project, taskId: r.taskId, sha: r.sha, plan: r.plan });
+  await f.step(16_000);
+  const fresh = f.message('shipped');
+  assert.match(fresh.text, /Другой план/);
+  assert.notEqual(button(fresh, 'Выкатить').callback_data, button(first, 'Выкатить').callback_data);
+  assert.equal(f.all('cutover').length, 0);
+});
+
+test('historical cards leave the active scan, keep buttons and wake for an enriched receipt', async t => {
+  const f = await fixture(t);
+  const old = release(f, { completedAt: f.now() - 10_000, sha: 'c'.repeat(40), plan: null });
+  f.snapshot.telegramOps.releases = [old];
+  await boot(f);
+  assert.equal(releases(f).length, 0);
+  const current = release(f, { plan: null, tests: [] });
+  f.snapshot.telegramOps.releases = [current];
+  await f.step(16_000);
+  await f.step();
+  const m = f.message('shipped');
+  assert.ok(m);
+  assert.equal(f.ctx.state.active('shipped').length, 0);
+  f.restart();
+  f.tap(m, button(m, 'Подробнее'));
+  await f.step();
+  assert.ok(button(f.message('shipped'), 'Кратко'));
+  f.snapshot.telegramOps.releases = [release(f, { completedAt: current.completedAt })];
+  await f.step(16_000);
+  assert.ok(button(f.message('shipped'), 'Выкатить'));
+  assert.equal(releases(f).length, 1);
+  assert.equal(f.ctx.state.active('shipped').length, 1);
+});
+
+test('conflicting Board and Astra SHAs block even when a later feed agrees with the first SHA', async t => {
+  const f = await fixture(t);
+  const r = release(f);
+  f.config.astraFile = join(f.dir, 'astra-conflict');
+  writeFileSync(f.config.astraFile, JSON.stringify({ version: 2, runs: [run(f, { sha: 'f'.repeat(40) })] }), { mode: 0o600 });
+  f.snapshot.boardExplorer = { channels: [{ tasks: [{ repoId: r.project, state: 'completed',
+    id: r.taskId, receiptSha: r.sha, updatedAt: new Date(f.now()).toISOString() }] }] };
+  f.snapshot.telegramOps.releases = [r];
+  await boot(f);
+  const m = f.message('shipped');
+  assert.match(m.text, /Расхождение квитанций/);
+  assert.ok(!JSON.stringify(m).includes('Выкатить'));
+  assert.equal(f.all('cutover').length, 0);
 });
 
 test('quiet window persists pending releases overnight and never delays owner questions or critical alerts', async t => {
