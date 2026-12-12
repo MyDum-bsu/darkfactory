@@ -10,7 +10,8 @@ export function inForum(m, config) {
   return m?.chat?.id === config.groupChatId && m.chat.type === 'supergroup'
     && m.chat.is_forum === true && m.is_topic_message === true && positive(m.message_thread_id)
     && positive(m.message_id) && positive(m.date) && !m.forward_origin && !m.forward_date
-    && !m.sender_chat && !m.via_bot && !m.is_automatic_forward && !m.business_connection_id;
+    && !m.forward_from && !m.forward_sender_name && !m.forward_from_chat && !m.sender_chat
+    && !m.via_bot && !m.is_automatic_forward && !m.business_connection_id && !m.sender_business_bot;
 }
 
 export function ownMessage(m, config, card) {
@@ -93,6 +94,7 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
   // Do not queue a series of intermediate edits. Pick the latest projection
   // at send time and leave headroom below the group rate limit across restarts.
   async function flush() {
+    if (signal?.aborted) return;
     const t = now();
     const recent = (state.get('writes') ?? []).filter(at => at > t - 60_000);
     if (paused() || recent.length >= 16 || t - recent.at(-1) < 1100) return;

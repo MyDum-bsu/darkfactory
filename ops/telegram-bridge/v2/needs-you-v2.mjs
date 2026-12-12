@@ -1,4 +1,4 @@
-import { short, utc } from './html-cards.mjs';
+import { escapeText, short, utc } from './html-cards.mjs';
 import { array, claim, enabled, hash, intentStatus, ops, reconcile, sha, token, waiting } from './ports.mjs';
 import { digest } from './state.mjs';
 import { object, positive } from './config.mjs';
@@ -37,6 +37,8 @@ function eligible(row) {
     && Array.isArray(q.options) && q.options.length >= 2 && q.options.length <= 4
     && q.options.every(o => exact(o, ['id', 'label', 'tradeoff']) && token(o.id)
       && plain(o.label, 38) && plain(o.tradeoff, 86))
+    && escapeText(q.prompt).length <= 430
+    && q.options.every(o => escapeText(o.label + o.tradeoff).length <= 390)
     && new Set(q.options.map(o => o.id)).size === q.options.length
     && new Set(q.options.map(o => o.label)).size === q.options.length
     && q.options.some(o => o.id === q.recommend)

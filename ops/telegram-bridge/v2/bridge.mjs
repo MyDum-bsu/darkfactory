@@ -83,6 +83,7 @@ export function bridge({ config, state, signal, now = Date.now, fetchImpl, log =
     // Never race an owner click still waiting in a full Telegram batch.
     if (now() >= nextProjection) {
       lastSnapshot = await ctx.ports.snapshot();
+      if (signal?.aborted) return;
       await project(ctx, lastSnapshot, updates.length < 25);
       nextProjection = now() + (updates.length === 25 ? 0 : 15_000);
       // A refresh just before the deadline must not postpone it a full cycle.

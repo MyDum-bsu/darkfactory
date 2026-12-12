@@ -263,6 +263,15 @@ test('a digest drift without a version bump locks the card, a new version starts
   assert.equal(writes(f)[0].body.payload.epoch, 4);
 });
 
+test('a question too large after HTML escaping has no hidden actionable consequence', async t => {
+  const f = await fixture(t);
+  const row = question(f, { prompt: '&'.repeat(125) + ' Подтвердить?' });
+  const m = await show(f, row);
+  assert.deepEqual(m.reply_markup.inline_keyboard, []);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+});
+
 test('a remote answer that wins just before validation closes the card permanently', async t => {
   const f = await fixture(t);
   const row = question(f);

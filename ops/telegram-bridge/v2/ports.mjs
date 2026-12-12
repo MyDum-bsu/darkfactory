@@ -92,7 +92,7 @@ export const waiting = card => ['queued', 'unknown', 'pending', 'awaiting_signat
 
 export async function reconcile(ctx, card, allowed) {
   const i = card.intent;
-  if (!waiting(card)) return;
+  if (!waiting(card) || ctx.signal?.aborted) return;
   const req = i.request;
   if (i.status === 'queued') {
     if (allowed === undefined) return;
