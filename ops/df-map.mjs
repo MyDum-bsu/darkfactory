@@ -29,6 +29,11 @@ const FIXED_ENTRYPOINTS = Object.freeze([
   'ops/check-host.mjs',
   'ops/check-fleet.mjs',
   'ops/control-room/aggregator.mjs',
+  'ops/control-room/telegram-authority.mjs',
+  'ops/herdr/interactive-role.mjs',
+  'ops/local/migrate-fleet-policies-v2.mjs',
+  'ops/tool-capability-radar.mjs',
+  'ops/verify-board-compat.mjs',
   'ops/control-room/df-herd.mjs',
   'ops/herdr/deploy-herdr.mjs',
   // Copied into a control directory and invoked by the AGY pre-tool hook.

@@ -8,35 +8,37 @@
 flowchart LR
   subgraph entries["Production entrypoints"]
     entry_pipeline["Pipeline entrypoints<br/>7 modules"]
-    entry_ops["Ops CLI entrypoints<br/>39 modules"]
-    entry_control["Control Room entrypoints<br/>2 modules"]
+    entry_ops["Ops CLI entrypoints<br/>43 modules"]
+    entry_control["Control Room entrypoints<br/>3 modules"]
   end
   subgraph modules["Reachable production modules"]
     core_pipeline["Core controller and runtime<br/>8 modules"]
-    board_support["Board pipeline support<br/>101 modules"]
-    ops_control["Control Room modules<br/>6 modules"]
+    board_support["Board pipeline support<br/>107 modules"]
+    ops_control["Control Room modules<br/>10 modules"]
     ops_local["Operator/local modules<br/>2 modules"]
-    ops_tools["Other ops modules<br/>40 modules"]
+    ops_tools["Other ops modules<br/>44 modules"]
   end
   entry_pipeline -->|8 static imports| core_pipeline
-  entry_pipeline -->|45 static imports| board_support
+  entry_pipeline -->|47 static imports| board_support
   entry_ops -->|1 static import| entry_pipeline
-  entry_ops -->|3 static imports| core_pipeline
-  entry_ops -->|40 static imports| board_support
-  entry_ops -->|1 static import| ops_control
+  entry_ops -->|6 static imports| core_pipeline
+  entry_ops -->|49 static imports| board_support
+  entry_ops -->|2 static imports| ops_control
   entry_ops -->|3 static imports| ops_local
-  entry_ops -->|30 static imports| ops_tools
+  entry_ops -->|39 static imports| ops_tools
   entry_control -->|1 static import| entry_ops
   entry_control -->|3 static imports| board_support
-  entry_control -->|7 static imports| ops_control
-  core_pipeline -->|44 static imports| board_support
+  entry_control -->|11 static imports| ops_control
+  core_pipeline -->|50 static imports| board_support
   board_support -->|2 static imports| entry_pipeline
   board_support -->|1 static import| entry_ops
   board_support -->|30 static imports| core_pipeline
-  ops_control -->|1 static import| core_pipeline
-  ops_control -->|9 static imports| board_support
+  ops_control -->|2 static imports| core_pipeline
+  ops_control -->|16 static imports| board_support
   ops_local -->|2 static imports| board_support
   ops_tools -->|1 static import| entry_ops
+  ops_tools -->|1 static import| core_pipeline
+  ops_tools -->|2 static imports| board_support
   ops_tools -->|1 static import| ops_control
 ```
 
@@ -46,15 +48,15 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 
 | Metric | Count |
 |---|---:|
-| Production modules scanned | 247 |
-| Entrypoints | 48 |
-| Wired production modules | 205 |
-| Unwired production modules under `board_pipeline/` and `ops/` | 41 |
+| Production modules scanned | 265 |
+| Entrypoints | 53 |
+| Wired production modules | 224 |
+| Unwired production modules under `board_pipeline/` and `ops/` | 40 |
 | `board_pipeline/` → `ops/` reverse leaks | 0 |
 | Production files over 700 LOC | 38 |
-| Static production graph edges | 575 |
+| Static production graph edges | 643 |
 
-### Entrypoints (48)
+### Entrypoints (53)
 
 - `board_pipeline/agy-pre-tool.cjs`
 - `board_pipeline/daemon.mjs`
@@ -67,6 +69,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/check-host.mjs`
 - `ops/control-room/aggregator.mjs`
 - `ops/control-room/df-herd.mjs`
+- `ops/control-room/telegram-authority.mjs`
 - `ops/df-archive.mjs`
 - `ops/df-auto-promote.mjs`
 - `ops/df-auto-triage.mjs`
@@ -98,14 +101,18 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/factory-enqueue.mjs`
 - `ops/factory-run.mjs`
 - `ops/herdr/deploy-herdr.mjs`
+- `ops/herdr/interactive-role.mjs`
 - `ops/local/df-auto-update.mjs`
 - `ops/local/df-hibernator.mjs`
 - `ops/local/df-interactive-sessions.mjs`
+- `ops/local/migrate-fleet-policies-v2.mjs`
 - `ops/security-watch/security-watch.mjs`
 - `ops/telegram-bridge/index.mjs`
+- `ops/tool-capability-radar.mjs`
+- `ops/verify-board-compat.mjs`
 - `specs/tla/check.mjs`
 
-### Wired production modules (205)
+### Wired production modules (224)
 
 - `board_pipeline/ab-pilot.mjs`
 - `board_pipeline/acceptance.mjs`
@@ -114,6 +121,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `board_pipeline/agy-stream.cjs`
 - `board_pipeline/agy-tools.cjs`
 - `board_pipeline/agy-transport.mjs`
+- `board_pipeline/astra-responses.mjs`
 - `board_pipeline/baseline-cache.mjs`
 - `board_pipeline/bb-reconcile.mjs`
 - `board_pipeline/bb-stage-adapter.mjs`
@@ -139,7 +147,9 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `board_pipeline/field-mode.mjs`
 - `board_pipeline/fs-safe.mjs`
 - `board_pipeline/github-issues-mirror.mjs`
+- `board_pipeline/herdr-intake.mjs`
 - `board_pipeline/herdr-spaces.mjs`
+- `board_pipeline/herdr-status-view.mjs`
 - `board_pipeline/holdout-runner.mjs`
 - `board_pipeline/intake-prompt.mjs`
 - `board_pipeline/l0-pi-guard.mjs`
@@ -154,6 +164,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `board_pipeline/model-proxy-client.cjs`
 - `board_pipeline/model-proxy.mjs`
 - `board_pipeline/model-registry.mjs`
+- `board_pipeline/model-retirement.mjs`
 - `board_pipeline/model-scorecard-report.mjs`
 - `board_pipeline/model-scorecard.mjs`
 - `board_pipeline/mutation-gate.mjs`
@@ -204,6 +215,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `board_pipeline/spec-audit.mjs`
 - `board_pipeline/stage-sandbox-transport.mjs`
 - `board_pipeline/stage-verifier.mjs`
+- `board_pipeline/status-7501.mjs`
 - `board_pipeline/subject.mjs`
 - `board_pipeline/tamper-gate.mjs`
 - `board_pipeline/taste-distiller.mjs`
@@ -219,6 +231,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `board_pipeline/usage-accounting.mjs`
 - `board_pipeline/visual-captures.mjs`
 - `board_pipeline/visual-checklist.mjs`
+- `board_pipeline/worker-receipt.mjs`
 - `board_pipeline/worker-runtime.mjs`
 - `board_pipeline/worker-selector.mjs`
 - `board_pipeline/worker-session-usage.mjs`
@@ -232,6 +245,11 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/control-room/finops.mjs`
 - `ops/control-room/net-health.mjs`
 - `ops/control-room/origin-guard.mjs`
+- `ops/control-room/telegram-authority.mjs`
+- `ops/control-room/telegram-contract.mjs`
+- `ops/control-room/telegram-delivery.mjs`
+- `ops/control-room/telegram-http.mjs`
+- `ops/control-room/telegram-store.mjs`
 - `ops/control-room/telemetry-fleet.mjs`
 - `ops/df-archive.mjs`
 - `ops/df-auto-promote.mjs`
@@ -270,13 +288,17 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/factory-run.mjs`
 - `ops/herdr/app/mods/spaces/roles.js`
 - `ops/herdr/deploy-herdr.mjs`
+- `ops/herdr/interactive-role.mjs`
+- `ops/herdr/resume-7577.mjs`
 - `ops/herdr/roles-registry.mjs`
 - `ops/herdr/task-hyperlink.mjs`
 - `ops/local/df-auto-update.mjs`
 - `ops/local/df-hibernator.mjs`
 - `ops/local/df-interactive-sessions.mjs`
 - `ops/local/ledger-backup.mjs`
+- `ops/local/migrate-fleet-policies-v2.mjs`
 - `ops/local/round-freshness.mjs`
+- `ops/policy-migrate.mjs`
 - `ops/security-watch/alert-formatter.mjs`
 - `ops/security-watch/inventory.mjs`
 - `ops/security-watch/net-utils.mjs`
@@ -311,9 +333,13 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/telegram-bridge/store.mjs`
 - `ops/telegram-bridge/telegram-api.mjs`
 - `ops/telegram-bridge/topic-publisher.mjs`
+- `ops/tool-capability-radar.mjs`
+- `ops/tool-inventory.mjs`
+- `ops/tool-radar-store.mjs`
+- `ops/verify-board-compat.mjs`
 - `specs/tla/check.mjs`
 
-### Unwired production modules under board_pipeline/ and ops/ (41)
+### Unwired production modules under board_pipeline/ and ops/ (40)
 
 - `board_pipeline/teamlead-triage.mjs`
 - `ops/ab-pilot-compare.mjs`
@@ -354,7 +380,6 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/local/pick-personal-worker.mjs`
 - `ops/local/v14-activation.mjs`
 - `ops/owner-twin/calibrate.mjs`
-- `ops/policy-migrate.mjs`
 - `ops/security-watch/test-fixtures.mjs`
 
 ### Reverse leaks (0)
@@ -370,34 +395,34 @@ _None._
 | `board_pipeline/config-compiler.mjs` | 888 |
 | `board_pipeline/controller.mjs` | 2130 |
 | `board_pipeline/deploy-runner.mjs` | 1334 |
-| `board_pipeline/devin-review.mjs` | 771 |
+| `board_pipeline/devin-review.mjs` | 772 |
 | `board_pipeline/pi-guard.cjs` | 756 |
 | `board_pipeline/project-memory.mjs` | 1325 |
-| `board_pipeline/resource-steward.mjs` | 1031 |
-| `board_pipeline/review-runner.mjs` | 1638 |
-| `board_pipeline/run-isolated.mjs` | 2042 |
-| `board_pipeline/run-transport.mjs` | 813 |
+| `board_pipeline/resource-steward.mjs` | 1051 |
+| `board_pipeline/review-runner.mjs` | 1657 |
+| `board_pipeline/run-isolated.mjs` | 2048 |
+| `board_pipeline/run-transport.mjs` | 819 |
 | `board_pipeline/runtime.mjs` | 810 |
 | `board_pipeline/session-archive.mjs` | 1040 |
 | `board_pipeline/tamper-gate.mjs` | 774 |
 | `board_pipeline/telemetry-collector.mjs` | 1520 |
 | `board_pipeline/telemetry.mjs` | 1216 |
-| `board_pipeline/worker-runtime.mjs` | 1135 |
-| `board_pipeline/worker-selector.mjs` | 1070 |
-| `ops/control-room/aggregator.mjs` | 1369 |
+| `board_pipeline/worker-runtime.mjs` | 1215 |
+| `board_pipeline/worker-selector.mjs` | 1066 |
+| `ops/control-room/aggregator.mjs` | 1365 |
 | `ops/control-room/finops.mjs` | 1443 |
 | `ops/control-room/telemetry-fleet.mjs` | 2125 |
 | `ops/control-room/web/app.js` | 1370 |
 | `ops/df-error-watchdog.mjs` | 842 |
 | `ops/df-sec-watch.mjs` | 800 |
 | `ops/factory-benchmark.mjs` | 925 |
-| `ops/factory-enqueue.mjs` | 725 |
+| `ops/factory-enqueue.mjs` | 735 |
 | `ops/herdr/app/mods/draft-guard/main.js` | 774 |
 | `ops/herdr/app/mods/factory-map/main.js` | 4346 |
 | `ops/herdr/app/mods/spaces/main.js` | 904 |
 | `ops/herdr/deploy-herdr.mjs` | 755 |
 | `ops/herdr/lead-liveness.mjs` | 977 |
-| `ops/local/df-auto-update.mjs` | 909 |
+| `ops/local/df-auto-update.mjs` | 856 |
 | `ops/local/df-hibernator.mjs` | 1008 |
 | `ops/security-watch/scout.mjs` | 704 |
 | `ops/telegram-bridge/herdr-quiz-relay.mjs` | 939 |
