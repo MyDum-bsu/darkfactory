@@ -472,7 +472,7 @@ export function reworkEvidence(reason, evidence) {
   return copy;
 }
 
-export function createWorkerMessages({ inbox, root, port, ab, canResume }) {
+export function createWorkerMessages({ inbox, root, port, ab, onPrepared, canResume }) {
   const handoffPath = attempt => join(inbox, attempt.attempt_id, 'submission.json');
   const prepareWorkerFeedback = async packet => {
     await port.guardTask?.(packet.attempt.task_id, packet.attempt.epoch);
@@ -511,6 +511,7 @@ export function createWorkerMessages({ inbox, root, port, ab, canResume }) {
     await mkdir(dirname(handoffPath(packet.attempt)), { recursive: true, mode: 0o700 });
     const messageText = `Factory feedback ${packet.feedbackId}. SHA ${packet.sha}.\nReason: ${packet.reason}.\n${detail}\nReceipt: ${JSON.stringify(evidence)}\n${action}\nSubmit atomically via ${handoffPath(packet.attempt)} with candidate_sha and fields ${handoff}. End the turn.\n`;
     await writeFile(message, messageText, { flag: 'wx', mode: 0o600 });
+    onPrepared?.('feedback', Buffer.byteLength(messageText));
     if (resumed && !await canResume({ stage: 'claimed', question: packet.question,
       threadId: packet.attempt.bb_thread_id, contract: packet.contract })) {
       throw new Error('question_resume_checkpoint_drift_before_feedback');

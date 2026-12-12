@@ -599,3 +599,51 @@ test('P2 #1: panel receipt stamps same_family_review: true when arbitration runs
   assert.equal(crossArbReceipt.status, 'PASS');
   assert.equal(crossArbReceipt.same_family_review, undefined);
 });
+
+test('each critic and internal arbiter is metered before reducing the panel', async () => {
+  const counted = [];
+  const run = isolatedReviewPanelRunner({
+    onUsage: (role, usage, source, seat) => counted.push([role, usage.input, source, seat.model]),
+    makePrimary: () => async (_, { review }) => ({ ...vote(review), usage: { input: 50 } }),
+    makePi: () => async (_, { review }) => ({ ...vote(review, 'REWORK', [bug]), usage: { input: 70 } }),
+    makeArbiter: () => async () => ({ decision: 'directed_rework', directive: 'Fix the sum.', subject_digest,
+      usage: { input: 40 } }),
+  });
+  const result = await run({ ...binding, executor: PRIMARY_WORKER }, { reviewPanel: { mode: 'panel', size: 2 } });
+  assert.equal(result.usage.input, 120);
+  assert.deepEqual(counted.sort(), [
+    ['critic', 50, 'agy_stream', NEON_CRITIC.model],
+    ['critic', 70, 'pi_stream', DEEPSEEK_PI_CRITIC.model],
+    ['arbiter', 40, DEFAULT_ARBITER.provider === 'devin' ? 'devin_export' : 'pi_stream', DEFAULT_ARBITER.model],
+  ].sort());
+});
+
+test('failed and successful seats are visible on incomplete panels and metering cannot change a vote', async () => {
+  const seen = [];
+  const run = isolatedReviewPanelRunner({
+    onUsage: (_, usage) => { seen.push(usage?.input ?? null); throw new Error('broken sink'); },
+    makePrimary: () => async (_, { review }) => ({ ...vote(review), usage: { input: 51 } }),
+    makePi: () => async () => { throw new ReviewDenied('provider_transient'); }, seatRetryBackoffMs: [0],
+  });
+  await assert.rejects(run({ ...binding, executor: PRIMARY_WORKER }, panel), /review_panel_incomplete:provider_transient/);
+  assert.deepEqual(seen.sort(), [51, null, null]);
+});
+
+test('both arbiters receive one copy of a voted finding and no truncated evidence on a non-panel dispute', async () => {
+  const { buildArbiterInstruction } = await import('./review-runner.mjs');
+  const include = 'last property changed in this round';
+  const duplicate = { ...bug, input: include };
+  const counted = [];
+  const text = buildArbiterInstruction({ ...binding, trigger: { kind: 'panel_p1_conflict' },
+    evidence: { votes: [{ findings: [duplicate] }], findings: [duplicate, { ...bug, actual: 'other objection' }] } },
+    'Specimen', (...args) => counted.push(args));
+  assert.equal(text.split(include).length, 2);
+  assert.match(text, /other objection/);
+  assert.match(text, /No tools/);
+  assert.equal(text.split(subject_digest).length, 2);
+  assert.deepEqual(counted, [['arbiter', Buffer.byteLength(text)]]);
+  const long = 'x'.repeat(9000) + include;
+  assert.ok(buildArbiterInstruction({ ...binding, evidence: { text: long } }).includes(long));
+  assert.throws(() => buildArbiterInstruction({ ...binding, evidence: { text: long.repeat(10) } }),
+    /arbiter_evidence_too_large/);
+});

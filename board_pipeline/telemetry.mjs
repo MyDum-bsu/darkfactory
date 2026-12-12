@@ -68,6 +68,7 @@ export function normalizeUsage(raw) {
     'cachedTokens', 'cache_read_tokens', 'cached_input_tokens', 'cachedInputTokens', 'cached', 'cacheRead']) ??
     pick(raw?.prompt_tokens_details, ['cached_tokens']);
   const usage = { input, output, cached,
+    ...(token(raw.cacheWrite) !== null ? { cacheWrite: raw.cacheWrite } : {}),
     cacheHitPct: token(raw.cacheHitPct), sidekickSharePct: token(raw.sidekickSharePct),
     peakRamMiB: token(raw.peakRamMiB), ciMinutes: token(raw.ciMinutes), quotaDeltaPct: token(raw.quotaDeltaPct) };
   return Object.values(usage).some(value => value !== null) ? usage : null;
@@ -90,6 +91,7 @@ function mergeTokens(prev, usage) {
   // Keep legacy token-only receipts compact. Minutes and quota deltas accrue;
   // percentages with different values need denominators, not a simple mean.
   for (const [key, value] of Object.entries({
+    cacheWrite: sumTokens(prev?.cacheWrite, usage.cacheWrite),
     ciMinutes: sumTokens(prev?.ciMinutes, usage.ciMinutes),
     quotaDeltaPct: sumTokens(prev?.quotaDeltaPct, usage.quotaDeltaPct),
     peakRamMiB: usage.peakRamMiB === null ? prev?.peakRamMiB : Math.max(prev?.peakRamMiB ?? 0, usage.peakRamMiB),
@@ -541,6 +543,51 @@ export function formatTelemetrySummary(record) {
   return parts.join(' ');
 }
 
+// A role can use several models, even inside a single panel. Never divide
+// the mixed v1 totals or price them as the primary model. These are observed
+// counters. Missing invocations and unknown cache conventions stay explicit.
+function addSample(groups, role, spec, source, usage, ms) {
+  const provider = spec?.provider ?? null;
+  const model = spec?.model ?? null;
+  const key = JSON.stringify([role, source, provider, model]);
+  const basis = ['devin_export', 'devin_session_export'].includes(source) ? 'inclusive'
+    : ['pi_stream', 'pi_session_jsonl'].includes(source) ? 'separate' : 'unknown';
+  const row = groups.get(key) ?? { role, source, provider, model, basis, samples: 0, missing: 0,
+    input: null, output: null, cached: null, cache_write: null, elapsed_ms: null };
+  row.samples++;
+  row.elapsed_ms = sumTokens(row.elapsed_ms, token(ms));
+  if (!hasUsageCounts(usage)) row.missing++;
+  else {
+    row.input = sumTokens(row.input, usage.input);
+    row.output = sumTokens(row.output, usage.output);
+    // Legacy Pi session totals combine reads and writes. Pi stream usage
+    // and ATIF have distinct fields. Keep the new read count comparable.
+    const read = source === 'pi_session_jsonl' && usage.cached != null
+      ? usage.cached - (usage.cacheWrite ?? 0) : usage.cached;
+    row.cached = sumTokens(row.cached, token(read));
+    row.cache_write = sumTokens(row.cache_write, usage.cacheWrite);
+  }
+  row.logical_input = row.missing || row.input === null || basis === 'unknown' ? null
+    : basis === 'inclusive' ? (row.cached > row.input ? null : row.input)
+      : row.cached === null ? null : row.input + row.cached + (row.cache_write ?? 0);
+  groups.set(key, row);
+}
+
+// Preserve the legacy estimate for untyped readers. If measured seats cannot
+// be normalized, withhold an aggregate prediction rather than invent a bill.
+function measuredCost(samples, legacy) {
+  if (!samples.length || samples.every(s => s.basis === 'unknown' && s.source === 'worker_output')) {
+    return estimateDualCost(legacy);
+  }
+  if (samples.some(s => s.logical_input === null || s.output === null || !s.provider || !s.model)) return null;
+  const models = {}, tokens = {};
+  for (const [i, sample] of samples.entries()) {
+    models[i] = { provider: sample.provider, model: sample.model };
+    tokens[i] = { input: sample.logical_input, cached: sample.cached, output: sample.output };
+  }
+  return estimateDualCost({ models, tokens, costUsd: legacy.costUsd });
+}
+
 export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clock = Date.now,
   models = {}, subject = null, maxBytes = TELEMETRY_MAX_BYTES,
   maxRotations = TELEMETRY_MAX_ROTATIONS } = {}) {
@@ -567,6 +614,8 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
   const rounds = { total: 0, rework: 0, pass: 0, arbitration: 0, open: 0 };
   const gateCounts = new Map();
   const tokens = { worker: null, critic: null, arbiter: null };
+  const samples = new Map();
+  const prepared = new Map();
   const identity = { task_id: null, attempt_id: null, epoch: null, bb_thread_id: null };
   const roleModels = { worker: null, critic: null, arbiter: null };
   // Метаданные субъекта попытки: repo_id и метки разреза (size/domain) —
@@ -733,13 +782,24 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
       }, 'record_arbitration');
     },
 
-    // Токены роли: многораундовое СУММИРОВАНИЕ — числа разных раундов/ходов
-    // складываются, null остаётся null; источник — последний известный.
-    recordUsage(role, raw, source = null) {
+    recordPrepared(kind, bytes) {
+      guarded(() => {
+        if (!['worker', 'fresh_rework', 'feedback', 'critic', 'arbiter'].includes(kind) ||
+            !Number.isSafeInteger(bytes) || bytes < 0) return;
+        const old = prepared.get(kind);
+        prepared.set(kind, { count: (old?.count ?? 0) + 1, bytes: (old?.bytes ?? 0) + bytes });
+      }, 'prepared');
+    },
+
+    recordUsage(role, raw, source = null, spec = null, elapsedMs = null) {
       return guarded(() => {
         if (!ROLES.includes(role)) return null;
         const embeddedSource = typeof raw?.source === 'string' && raw.source ? raw.source : null;
         const sourceName = source ?? embeddedSource ?? tokens[role]?.source;
+        const usage = raw?.unavailable ? null : normalizeUsage(raw);
+        if (spec || usage || raw?.unavailable) {
+          addSample(samples, role, spec ?? roleModels[role], sourceName ?? null, usage, elapsedMs);
+        }
         if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && raw.unavailable === true) {
           if (!hasUsageCounts(tokens[role])) {
             tokens[role] = { unavailable: true,
@@ -749,13 +809,14 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
           }
           return null;
         }
-        const usage = normalizeUsage(raw);
         if (usage) {
           const numericBase = hasUsageCounts(tokens[role]) ? tokens[role] : null;
+          const mixed = numericBase?.source && sourceName !== numericBase.source;
           tokens[role] = {
             ...mergeTokens(numericBase, usage),
-            ...(typeof sourceName === 'string' && sourceName ? { source: sourceName } : {}),
+            ...(typeof sourceName === 'string' && sourceName ? { source: mixed ? 'mixed' : sourceName } : {}),
           };
+          events++;
         }
         return usage;
       }, 'record_usage') ?? null;
@@ -811,7 +872,8 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
         for (const [name, measured] of phases.entries()) {
           if (!TELEMETRY_PHASES.includes(name)) phasesStatus[name] = measured.lastOk ? 'ok' : 'fail';
         }
-        const dualCost = estimateDualCost({ models: roleModels, tokens, costUsd });
+        const sources = [...samples.values()].map(row => ({ ...row }));
+        const dualCost = measuredCost(sources, { models: roleModels, tokens, costUsd });
         return {
           task_id: identity.task_id,
           attempt_id: identity.attempt_id,
@@ -828,6 +890,8 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
             ...(gateCounts.size ? { gates: Object.fromEntries([...gateCounts.entries()].sort()) } : {}) },
           models: { ...roleModels },
           tokens: { ...tokens },
+          ...(sources.length ? { usage_by_source: sources } : {}),
+          ...(prepared.size ? { prepared: Object.fromEntries(prepared) } : {}),
           ...(costUsd !== null ? { cost_usd: costUsd } : {}),
           ...(dualCost !== null ? { cost: dualCost } : {}),
           partial: !spawnSeen && events > 0,

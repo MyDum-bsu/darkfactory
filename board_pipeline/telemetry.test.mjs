@@ -286,15 +286,15 @@ test('recordUsage: суммирует токены по раундам, null н�
   const rec = createTelemetryRecorder({ journal, clock: () => 0 });
   rec.recordUsage('critic', { input: 100, output: 50, cacheRead: 10 }, 'pi_stream');
   rec.recordUsage('critic', { input_tokens: 30, output_tokens: 20 }, 'agy_stream');
-  // Числа раундов сложились, cached первого раунда сохранился, источник — последний.
+  // Preserve cache observations and label mixed sources explicitly.
   assert.deepEqual(rec.summary().tokens.critic,
-    { input: 130, output: 70, cached: 10, source: 'agy_stream' });
+    { input: 130, output: 70, cached: 10, source: 'mixed' });
   assert.deepEqual(rec.summary().tokens.worker, null);
   // Раунд без чисел (null) не ломает накопленное и не выдумывает нули.
   rec.recordUsage('critic', null);
   rec.recordUsage('critic', { garbage: true });
   assert.deepEqual(rec.summary().tokens.critic,
-    { input: 130, output: 70, cached: 10, source: 'agy_stream' });
+    { input: 130, output: 70, cached: 10, source: 'mixed' });
   // Первый вызов без cached: null сохраняется, а не превращается в 0.
   const first = createTelemetryRecorder({ journal, clock: () => 0 });
   first.recordUsage('critic', { input_tokens: 10, output_tokens: 2 });
@@ -1035,4 +1035,30 @@ test('Devin worker parsing prefers final ATIF metrics and excludes user step met
   assert.equal(parse(row).input, 63);
   assert.deepEqual(parse({ ...row, final_metrics: { total_prompt_tokens: 384, total_cached_tokens: 324,
     total_completion_tokens: 48 } }), { input: 384, output: 48, cached: 324, source: 'devin_output' });
+});
+
+test('mixed seats retain separate cache conventions, missing attempts and prepared bytes without body or IDs', () => {
+  const telemetry = createTelemetryRecorder();
+  const first = { provider: 'devin', model: 'swe-2-1-high', secret: 'do-not-store' };
+  const second = { provider: 'opencode-go', model: 'deepseek-v4.1-flash' };
+  telemetry.recordPrepared('worker', 1273);
+  telemetry.recordPrepared('critic', 1000);
+  telemetry.recordPrepared('critic', 2000);
+  telemetry.recordPrepared('do-not-store', 4);
+  telemetry.recordUsage('critic', { input: 140, cached: 121, output: 4 }, 'devin_export', first, 310);
+  telemetry.recordUsage('critic', { input: 114, cached: 142, cacheWrite: 12, output: 56 }, 'pi_stream', second, 410);
+  telemetry.recordUsage('worker', { input: 114, cached: 154, cacheWrite: 12, output: 56 }, 'pi_session_jsonl', second);
+  const result = telemetry.summary();
+  assert.equal(result.tokens.critic.source, 'mixed');
+  assert.deepEqual(result.prepared, { worker: { count: 1, bytes: 1273 }, critic: { count: 2, bytes: 3000 } });
+  assert.deepEqual(result.usage_by_source.map(s => s.logical_input), [140, 268, 268]);
+  assert.equal(result.usage_by_source[2].cached, 142);
+  telemetry.recordUsage('critic', null, 'pi_stream', second, 860);
+  telemetry.recordUsage('arbiter', { input: 87, cached: 987, output: 3 }, 'agy_stream', NEON_CRITIC);
+  const updated = telemetry.summary();
+  assert.equal(updated.usage_by_source[1].missing, 1);
+  assert.equal(updated.usage_by_source[1].elapsed_ms, 1270);
+  assert.deepEqual(updated.usage_by_source.map(s => s.logical_input), [140, null, 268, null]);
+  assert.equal(updated.cost, undefined);
+  assert.doesNotMatch(JSON.stringify(updated), /do-not-store/);
 });

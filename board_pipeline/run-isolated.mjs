@@ -1167,8 +1167,9 @@ async function execute() {
   };
   const { currentLessons, currentScorecard, distillClosedAttempt } =
     createWorkerLearning({ ab, root, tree, state, route }, workerRuntimeKind);
+  const onPrepared = (kind, bytes) => telemetry.recordPrepared(kind, bytes);
   const { handoffPath, prepareWorkerFeedback: prepareMessage } = createWorkerMessages({
-    inbox, root, port, ab, canResume: req => questionGate.canResume(req),
+    inbox, root, port, ab, onPrepared, canResume: req => questionGate.canResume(req),
   });
   const prepareWorkerFeedback = pinnedPreparation(assertPinned, prepareMessage);
   const cardFieldInputs = async attempt => {
@@ -1223,6 +1224,7 @@ async function execute() {
     await mkdir(dirname(handoffPath(attempt)), { recursive: true, mode: 0o700 });
     const initial = join(root, `worker-${attempt.attempt_id}-${randomUUID()}.md`);
     await writeFile(initial, prompt, { mode: 0o600, flag: 'wx' });
+    onPrepared(freshRework ? 'fresh_rework' : 'worker', Buffer.byteLength(prompt));
     const live = await port.verifyHeld(attempt.task_id, attempt.epoch);
     if (live.epoch !== attempt.epoch) throw new Error('lease_lost_before_bb_call');
     await port.guardTask?.(attempt.task_id, attempt.epoch);
@@ -1455,10 +1457,14 @@ async function execute() {
     };
     const { review, retry: retryReview } = l2CriticRunners({
       makeRunner: agy ? isolatedNeonReviewRunner : devin ? isolatedDevinReviewRunner : isolatedPiReviewRunner,
-      options: { journal: root, prompt: specInputs.reviewSpec,
+      options: { journal: root, prompt: specInputs.reviewSpec, onPrepared,
+        onUsage(role, usage, source, seat, durationMs) {
+          telemetry.recordUsage(role, usage, source, seat, durationMs);
+          if (role === 'arbiter') telemetry.recordArbitration();
+        },
         get proofRisk() { return reviewRisk; },
         get reviewContext() {
-          return { skills: reviewSkills, taste: ownerTaste, rules: reviewRules,
+          return { skills: reviewSkills, taste: ownerTaste, rules: reviewRules, onPrepared,
             ...(scopeReceipt && { scope: { derived: scopeReceipt.derivedMatches ?? [],
               expanded: scopeReceipt.approved_paths ?? [] } }) };
         },
@@ -1753,7 +1759,6 @@ async function execute() {
             }
           });
           lastReviewReceipt = receipt ?? null;
-          telemetry.recordUsage('critic', receipt?.usage, agy ? 'agy_stream' : devin ? 'devin_export' : 'pi_stream');
           return receipt;
         },
       } });
@@ -1807,17 +1812,21 @@ async function execute() {
     // Промпт арбитра форматируется под семейство фактического арбитра триады
     // (тот же нормализованный спек, что исполнит раннер): без пятого аргумента
     // семейственные правила промпта не применялись вообще.
-    const arbiterRunner = scoredArbiterRunner({ journal: root, beforeEffect, acceptorScore: values['acceptor-score'],
+    const arbiterRunner = scoredArbiterRunner({ journal: root, beforeEffect, onPrepared, acceptorScore: values['acceptor-score'],
       prompt: arbiterIntakePrompt(specInputs.reviewSpec, typeof p.arbiterPrompt === 'string' ? p.arbiterPrompt : '',
         undefined,
         await activeProjectMemory(`${req.task_id}:${req.attempt_id}:${req.epoch}`,
           workerRuntimeKind === 'hc' ? (req.repo_id ?? null) : undefined),
         runnerReviewSpec(req?.arbiter) ?? undefined) });
-    const decision = await telemetry.phase('arbiter', () => arbiterRunner(req));
-    telemetry.recordUsage('arbiter', decision?.usage,
-      isDevinArbiter(runnerReviewSpec(req?.arbiter) ?? req?.arbiter) ? 'devin_export' : 'pi_stream');
-    telemetry.recordArbitration();
-    return decision;
+    let decision;
+    try {
+      decision = await telemetry.phase('arbiter', () => arbiterRunner(req));
+      return decision;
+    } finally {
+      const seat = runnerReviewSpec(req?.arbiter) ?? req?.arbiter;
+      telemetry.recordUsage('arbiter', decision?.usage, isDevinArbiter(seat) ? 'devin_export' : 'pi_stream', seat);
+      telemetry.recordArbitration();
+    }
   };
   let lastResult = null;
   let previous;

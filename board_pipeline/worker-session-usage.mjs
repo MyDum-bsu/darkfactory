@@ -133,6 +133,7 @@ function accumulatePiLine(acc, object, key) {
   acc.input = sum(acc.input, input);
   acc.output = sum(acc.output, output);
   acc.cached = sum(acc.cached, cached);
+  acc.cacheWrite = sum(acc.cacheWrite ?? null, cacheWrite);
   acc.reasoning = sum(acc.reasoning, reasoning);
   acc.cost = sum(acc.cost, cost);
 }
@@ -162,6 +163,7 @@ async function extractPiUsage({ sessionId, worktree, homeDir, exactWorktree }) {
     input: acc.input,
     output: acc.output,
     cached: acc.cached,
+    ...(acc.cacheWrite > 0 ? { cacheWrite: acc.cacheWrite } : {}),
     ...(acc.reasoning !== null && acc.reasoning > 0 ? { reasoning: acc.reasoning } : {}),
     ...(acc.cost !== null && acc.cost > 0 ? { cost_usd: acc.cost } : {}),
     source: 'pi_session_jsonl',

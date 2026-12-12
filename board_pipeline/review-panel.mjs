@@ -10,7 +10,7 @@ import { isolatedDevinReviewRunner } from './devin-review.mjs';
 import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC,
   isAgyReview, isDevinReview, isLegacyPiReview, isSubscriptionPiReview, NEON_CRITIC, NEON_ISOLATION,
   normalizeSeverity, OPUS_ARBITER, partitionFindingsBySeverity, reviewPanelPolicy, ZCODE_PI_CRITIC } from './review-policy.mjs';
-import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, l2CriticSpec,
+import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, l2CriticSpec, measuredReviewCall,
   ReviewDenied, reviewDiffStats } from './review-runner.mjs';
 import { canonicalJson } from './subject.mjs';
 import { sumUsages } from './telemetry.mjs';
@@ -193,10 +193,10 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       let receipt;
       for (let retry = 0; ; retry++) {
         try {
-          receipt = await deferReviewSidecar(() => make({ ...options, signal, beforeEffect })(
-            binding,
-            { ...profile, review: seat, ...(profile.reviewPanel !== undefined ? { reviewPanel: policy } : {}) },
-          ));
+          receipt = await measuredReviewCall(options, 'critic', seat, () =>
+            deferReviewSidecar(() => make({ ...options, signal, beforeEffect })(
+              binding, { ...profile, review: seat, ...(profile.reviewPanel !== undefined ? { reviewPanel: policy } : {}) },
+            )));
           break;
         } catch (err) {
           if (err?.reason !== 'provider_transient' || retry >= backoffs.length || signal.aborted) throw err;
@@ -265,8 +265,10 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       arbitration = await resolveArbitration({ attempt: { ...binding, executor }, critic: seats[0], arbiter,
         subjectDigest: binding.subject_digest, maxHarm: maxHarmOf(blocking), dodViolation: hasDodViolation(blocking),
         trigger: { kind: 'panel_p1_conflict', trigger: 'panel_disagreement', evidence },
-        arbitrate: makeArbiter({ ...options, prompt: [options.reviewContext?.skills, options.reviewContext?.taste,
-          options.reviewContext?.rules, options.prompt].filter(Boolean).join('\n\n') }), allowSameFamily: policy.allowSameFamily === true });
+        arbitrate: req => measuredReviewCall(options, 'arbiter', req.arbiter, () => makeArbiter({
+          ...options, prompt: [options.reviewContext?.skills, options.reviewContext?.taste,
+            options.reviewContext?.rules, options.prompt].filter(Boolean).join('\n\n') })(req)),
+        allowSameFamily: policy.allowSameFamily === true });
       options.signal?.throwIfAborted();
       status = arbitration.decision === 'accept_with_notes' ? 'PASS'
         : arbitration.decision === 'directed_rework' ? 'REWORK'

@@ -422,9 +422,11 @@ export function buildReviewInstruction({ binding, card = binding, diffLine, subj
   if (!reviewContext) {
     return [rules, JSON_REVIEW_CONTRACT, subject, scope, spec].filter(Boolean).join('\n');
   }
-  return rules + '\n\n' + formatReviewPrompt({
+  const instruction = rules + '\n\n' + formatReviewPrompt({
     family: resolveModelFamily(seat), spec, diffContext: subject, rules: scope,
   });
+  try { reviewContext.onPrepared?.('critic', Buffer.byteLength(instruction)); } catch { /* Metrics only. */ }
+  return instruction;
 }
 
 // Детерминированная SHA-256 сигнатура блокирующих находок раунда:
