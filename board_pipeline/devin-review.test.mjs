@@ -976,35 +976,39 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
 });
 
 test('runDevin resets idle timer when --export file grows silently across turns', async t => {
-  const mod = await loadDevinReview();
+  const { runDevin } = await loadDevinReview();
   const dir = await mkdtemp(join(tmpdir(), 'devin-export-idle-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const bin = join(dir, 'fake-devin');
   const exportPath = join(dir, 'session.json');
   const launcher = join(dir, 'launch.py');
-  await writeFile(launcher, 'import os, json, sys\ncfg = json.loads(sys.argv[1])\nos.execv(cfg["binary"], [cfg["binary"], *sys.argv[2:]])\n');
-  await writeFile(bin, `#!/bin/sh
-OUT=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--export" ]; then OUT="$2"; shift 2; continue; fi
-  shift
-done
-for i in 1 2 3 4 5; do
-  printf "turn-%s\n" "$i" >> "$OUT"
-  sleep 0.05
-done
-exit 0
-`, { mode: 0o755 });
-  const res = await mod.runDevin({
-    binary: bin,
-    cwd: dir,
-    env: process.env,
-    argv: ['--verbosity', '0', '--export', exportPath, '-p'],
-    boundary: { launcher },
-    idleTimeoutMs: 120,
-    maxWallMs: 5000,
+  await writeFile(launcher, 'import os,time\nuntil=time.monotonic()+30\nwhile not os.path.exists("done"):\n if time.monotonic()>until: raise SystemExit(1)\n time.sleep(0.01)\n');
+  // Advance the real watchdog across four idle deadlines. Wait for each
+  // asynchronous export stat instead of racing Python startup on a busy host.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let poll;
+  t.mock.method(globalThis, 'setInterval', (fn, ms) => {
+    assert.equal(ms, 30);
+    poll = fn;
+    return { unref() {} };
   });
-  assert.equal(res.code, 0);
+  const started = Promise.withResolvers();
+  const result = runDevin({
+    binary: 'synthetic', cwd: dir, env: process.env,
+    argv: ['--verbosity', '0', '--export', exportPath, '-p'],
+    boundary: { launcher }, idleTimeoutMs: 120, maxWallMs: 5000,
+    registerActivity: fn => { if (fn) started.resolve(); },
+  });
+  try {
+    await Promise.race([started.promise, result]);
+    for (let i = 1; i <= 5; i++) {
+      t.mock.timers.tick(100);
+      await writeFile(exportPath, 'turn-' + i + '\n', { flag: 'a' });
+      await poll();
+    }
+  } finally {
+    await writeFile(join(dir, 'done'), '');
+  }
+  assert.equal((await result).code, 0);
 });
 
 test('runDevin resets idle timer on proxy network activity even when stdout, stderr, and export remain silent', async t => {
