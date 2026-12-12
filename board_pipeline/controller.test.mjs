@@ -4000,3 +4000,45 @@ test('candidateResume: rejected, malformed, or throwing prepare falls back clean
   assert.equal(fallbackCalls, 1);
   assert.equal(wsLab.effects.spawn, 1);
 });
+
+test('a lost replacement ACK needs the exact fresh launch ID, terminal and lease, without replay', async t => {
+  for (const mode of ['match', 'old', 'wrongThread', 'error', 'leaseLost', 'legacy']) {
+    const x = await lab(t);
+    let launches = 0, probes = 0, issued;
+    x.cfg.bb.feedback = async () => ({ confirmed: false, notStarted: true });
+    x.cfg.bb.reconcileFeedback = async () => ({ status: 'empty' });
+    x.cfg.bb.freshRework = async ({ launchId }) => {
+      launches++;
+      issued = launchId;
+      assert.match(issued, /^[a-f0-9]{32}$/);
+      assert.equal((await x.cfg.state.load()).intent.launchId, issued);
+      throw new Error('lost HC response');
+    };
+    if (mode !== 'legacy') x.cfg.bb.reconcileFreshRework = async ({ attempt, launchId }) => {
+      probes++;
+      assert.equal(launchId, issued);
+      if (mode === 'error') throw new Error('no observation');
+      if (mode === 'leaseLost') x.cfg.board.verifyHeld = async () => null;
+      return { status: 'found', threadId: mode === 'wrongThread' ? 'thr_other' : attempt.bb_thread_id,
+        launchId: mode === 'old' ? 'previous' : launchId };
+    };
+    await x.tick();
+    x.submit(BAD1);
+    const out = await x.tick();
+    const stored = await x.cfg.state.load();
+    assert.equal(launches, 1);
+    assert.equal(probes, mode === 'legacy' ? 0 : 1);
+    assert.equal(x.effects.spawn, 1);
+    if (mode === 'match') {
+      assert.equal(out.phase, 'working');
+      assert.equal(stored.turnSeq, 0);
+      assert.equal(stored.receipt.fresh, true);
+      assert.equal(stored.receipt.confirmed, 'reconciled');
+    } else if (mode === 'leaseLost') {
+      assert.equal(out.phase, 'lease_lost');
+    } else {
+      assert.equal(out.phase, 'uncertain');
+      assert.equal(stored.reason, 'fresh_rework_unconfirmed');
+    }
+  }
+});

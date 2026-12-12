@@ -7,7 +7,7 @@ import { hasFeedbackHeader, reconcileFeedbackFromBb, reconcileSpawnFromBb } from
 import { parseAllowedPaths, validateScopeExpansionRequest } from './scope-fence.mjs';
 import { threadUsage } from './telemetry.mjs';
 import { writerWorkspaceReady } from './bb-stage-adapter.mjs';
-import { deterministicRuntimeId, normalizeExecutor, workerProgress } from './worker-runtime.mjs';
+import { deterministicRuntimeId, isFreshLaunchId, normalizeExecutor, workerProgress } from './worker-runtime.mjs';
 
 const sha256Utf8 = value => createHash('sha256').update(Buffer.from(value, 'utf8')).digest('hex');
 
@@ -59,7 +59,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
   };
   // One delayed probe covers a lagging HC read after a lost reply. A probe
   // cannot kill a replacement shell, consume metering, send, or launch.
-  const reconcileHc = async (attempt, id, feedbackId, afterSeq) => {
+  const reconcileHc = async (attempt, id, feedbackId, afterSeq, launchId) => {
     const runtimeId = runtimeIdFor(attempt);
     if ((id && id !== runtimeId) || (attempt.bb_thread_id && attempt.bb_thread_id !== runtimeId)) {
       return { status: 'unknown' };
@@ -75,6 +75,11 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         continue;
       }
       if (observed.workerBoundEvidence !== true) return { status: 'unknown' };
+      if (launchId) {
+        if (observed.launchId === launchId) return { status: 'found', threadId: runtimeId, launchId };
+        status = 'unknown';
+        continue;
+      }
       if (!feedbackId) return { status: 'found', threadId: runtimeId };
       const { tail, turn } = observed;
       if (typeof tail === 'string' && hasFeedbackHeader(tail, feedbackId)) {
@@ -133,11 +138,13 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       return { threadId: launched.runtimeId };
     },
-    async freshRework({ attempt, evidence, reason, sha }) {
+    async freshRework({ attempt, evidence, reason, sha, launchId }) {
       const runtimeId = runtimeIdFor(attempt);
       if (runtimeId !== attempt.bb_thread_id) throw new Error('fresh_rework_identity_invalid');
       const input = await workerInput({ attempt, runtimeId,
         freshRework: { reason, sha, evidence: reworkEvidence(reason, evidence) } });
+      if (launchId !== undefined && !isFreshLaunchId(launchId)) throw new Error('worker_launch_id_invalid');
+      if (kind === 'hc' && launchId) input.launchId = launchId;
       await guardRework(attempt);
       await runtime.retire({ runtimeId, taskId: attempt.task_id, attemptId: attempt.attempt_id });
       turnActivity.delete(runtimeId);
@@ -287,6 +294,11 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         return { status: 'found', threadId: runtimeId };
       }
       return { status: 'empty' };
+    },
+    async reconcileFreshRework({ attempt, launchId } = {}) {
+      if (kind !== 'hc' || !isFreshLaunchId(launchId) || !attempt?.bb_thread_id) return { status: 'unknown' };
+      try { return await reconcileHc(attempt, attempt.bb_thread_id, null, null, launchId); }
+      catch { return { status: 'unknown' }; }
     },
     async reconcileFeedback({ attempt, feedbackId, threadId, afterSeq } = {}) {
       if (kind !== 'hc' || typeof feedbackId !== 'string' || feedbackId.length === 0) {

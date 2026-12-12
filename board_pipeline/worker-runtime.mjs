@@ -28,6 +28,7 @@ export function workerProgress({ tail, turn } = {}) {
     ...(Number.isSafeInteger(turn) && turn >= 0 ? { turn } : {}),
   };
 }
+export const isFreshLaunchId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const MAX_TERMINAL_SUBPROC_SESSIONS = 32;
 // Короткое подтверждение фактического выхода процесса после сигнала: SIGTERM
 // даёт писателю шанс завершиться штатно, SIGKILL — uncatchable, его ожидание
@@ -453,7 +454,9 @@ function hcState(terminal) {
 
 function validateSpawnInput(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) fail('worker_spawn_invalid');
+  if (input.launchId !== undefined && !isFreshLaunchId(input.launchId)) fail('worker_launch_id_invalid');
   return Object.freeze({
+    ...(input.launchId === undefined ? {} : { launchId: input.launchId }),
     taskId: token(input.taskId, 'task_id_invalid'),
     attemptId: token(input.attemptId, 'attempt_id_invalid'),
     worktree: absolutePath(input.worktree, 'worktree_invalid'),
@@ -637,7 +640,10 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     if (!/^[a-z0-9_-]{1,32}$/.test(runtimeId)) fail('runtime_id_invalid');
     // A continuation must retain Pi's original session selection.
     const meter = resumed && built.command === 'pi' ? null : meterPort.plan(runtimeId, built.command, randomUUID());
+    // A post-launch PTY send (Zcode) cannot be attested by a launch label.
+    const tagged = !resumed && built.initialInput === undefined && isFreshLaunchId(input.launchId);
     const labels = [
+      ...(tagged ? [['darkfactory.fresh', input.launchId]] : []),
       ...(meter ? [['darkfactory.usage', meter.id]] : []),
       ['darkfactory.task', input.taskId],
       ['darkfactory.attempt', input.attemptId],
@@ -953,7 +959,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
     let read = null;
     try {
-      read = await hc(['read', '--json', '--lines', '40', '--', runtimeId]);
+      const target = input.reconcile ? terminal.address : runtimeId;
+      if (typeof target === 'string' && target) read = await hc(['read', '--json', '--lines', '40', '--', target]);
     } catch {
       read = null;
     }
@@ -970,6 +977,8 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: owned }),
+      ...(owned && input.reconcile && executor !== 'zcode' && isFreshLaunchId(terminal.labels['darkfactory.fresh'])
+        ? { launchId: terminal.labels['darkfactory.fresh'] } : {}),
       ...(Number.isSafeInteger(terminal?.turn) ? { turn: terminal.turn } : {}),
       ...(exitCode === undefined ? {} : { exitCode }),
       ...(durationMs === undefined ? {} : { durationMs }),

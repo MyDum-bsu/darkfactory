@@ -8,7 +8,7 @@ import { partitionFindingsBySeverity, verbatimOwnerRequestBlock } from './review
 import { splitVerdict } from './review-runner.mjs';
 import { judgeOwnerQuestion, scopeExpansionApproval } from './owner-twin.mjs';
 import { loadSdk } from './sdk.mjs';
-import { isWorkerThreadId } from './worker-runtime.mjs';
+import { isFreshLaunchId, isWorkerThreadId } from './worker-runtime.mjs';
 import { PilotDenied } from './pilot-gate.mjs';
 import { isTransientBoardError } from './native-board.mjs';
 import { checkScopeFence, safeScopeExpansion, scopeExpansionAction, validateScopeExpansionRequest, validateSubmissionNotes } from './scope-fence.mjs';
@@ -289,14 +289,14 @@ async function deliverReworkFeedback({
   fresh, packet, workerRuntime, record, attempt, submission, feedbackId, turnSeq,
   save, leaseAlive, lostLease, reconcileInFlight, confirmedThreadId,
 }) {
-  const launchFresh = async () => {
-    const launched = await workerRuntime.freshRework?.(packet).catch(() => null);
+  const launchFresh = async request => {
+    const launched = await workerRuntime.freshRework?.(request).catch(() => null);
     if (!confirmedThreadId(launched?.threadId)) return reconcileInFlight();
     await save({ phase: 'working', threadId: launched.threadId, turnSeq: 0,
       resumedWithoutWorker: false, receipt: { kind: 'feedback', feedbackId, fresh: true } });
     return null;
   };
-  if (fresh) return launchFresh();
+  if (fresh) return launchFresh(packet);
   const sent = await workerRuntime.feedback(packet).catch(() => null);
   if (sent?.confirmed) {
     await save({ phase: 'working', receipt: { kind: 'feedback', feedbackId } });
@@ -313,10 +313,11 @@ async function deliverReworkFeedback({
     return null;
   }
   if (reconciled?.status !== 'empty') return reconcileInFlight();
+  const launchId = randomBytes(16).toString('hex');
   await save({ phase: 'returning', feedbackId,
-    intent: { kind: 'fresh_rework', attemptId: record.attemptId, epoch: attempt.epoch,
+    intent: { kind: 'fresh_rework', launchId, attemptId: record.attemptId, epoch: attempt.epoch,
       feedbackId, sha: submission.candidate_sha, turnSeq } });
-  return launchFresh();
+  return launchFresh({ ...packet, launchId });
 }
 
 function isPlainPreflightObject(value) {
@@ -641,8 +642,23 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         receipt: { kind: 'spawn', threadId: res.threadId, confirmed: 'reconciled' } });
       return visible();
     }
-    // An interrupted retire/spawn pair is not an ordinary feedback delivery. Never replay it.
-    if (record.phase === 'returning' && intent?.kind === 'fresh_rework') return uncertain('fresh_rework_unconfirmed');
+    // Old and replacement workers share a terminal name. Only the new launch
+    // label can settle this WAL. Never retry retirement, spawn or delivery.
+    if (record.phase === 'returning' && intent?.kind === 'fresh_rework') {
+      if (!await leaseAlive()) return lostLease();
+      if (!isFreshLaunchId(intent.launchId) || intent.attemptId !== record.attemptId ||
+          intent.epoch !== record.epoch || !intent.feedbackId || intent.feedbackId !== record.feedbackId ||
+          typeof workerRuntime.reconcileFreshRework !== 'function') return uncertain('fresh_rework_unconfirmed');
+      const res = await workerRuntime.reconcileFreshRework({
+        attempt: attemptOf(record, route), launchId: intent.launchId,
+      }).catch(() => null);
+      if (res?.status !== 'found' || !confirmedThreadId(res.threadId) || res.threadId !== record.threadId ||
+          res.launchId !== intent.launchId) return uncertain('fresh_rework_unconfirmed');
+      if (!await leaseAlive()) return lostLease();
+      await save({ phase: 'working', turnSeq: 0, resumedWithoutWorker: false,
+        receipt: { kind: 'feedback', feedbackId: intent.feedbackId, fresh: true, confirmed: 'reconciled' } });
+      return visible();
+    }
     if (record.phase === 'returning' && intent?.kind === 'feedback') {
       if (!await leaseAlive()) return lostLease();
       if (typeof workerRuntime.reconcileFeedback !== 'function') {
@@ -2021,11 +2037,12 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
     }
     const feedbackId = `${attempt.attempt_id}:${submission.candidate_sha}${feedbackSuffix}`;
     const fresh = requiresFreshRework(result, roundsHistory, record);
+    const launch = fresh ? { launchId: randomBytes(16).toString('hex') } : {};
     await save({ phase: 'returning', feedbackId,
-      intent: { kind: fresh ? 'fresh_rework' : 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
+      intent: { ...launch, kind: fresh ? 'fresh_rework' : 'feedback', attemptId: record.attemptId, epoch: attempt.epoch,
         feedbackId, sha: submission.candidate_sha, turnSeq },
       ...(roundsHistory ? { roundsHistory } : {}), arbitrationUsed });
-    const packet = { attempt, feedbackId, sha: submission.candidate_sha, reason: feedbackReason, evidence: feedbackEvidence };
+    const packet = { ...launch, attempt, feedbackId, sha: submission.candidate_sha, reason: feedbackReason, evidence: feedbackEvidence };
     const stopped = await deliverReworkFeedback({
       fresh, packet, workerRuntime, record, attempt, submission, feedbackId, turnSeq,
       save, leaseAlive, lostLease, reconcileInFlight, confirmedThreadId,

@@ -19,7 +19,7 @@ import { attemptWorkerPrompt, bindClaimBase, createWorkerLearning, pinnedPrepara
 import { resolveFieldPolicy } from './field-mode.mjs';
 import { createAttemptLearning } from './run-adaptive.mjs';
 import { approvePendingLesson, loadLessons, loadPendingLessons, SAFE_CATALOG, savePendingLessons } from './rework-distiller.mjs';
-import { deterministicRuntimeId } from './worker-runtime.mjs';
+import { createWorkerRuntime, deterministicRuntimeId } from './worker-runtime.mjs';
 import { createBbTransport, createTurnObserver } from './run-transport.mjs';
 import { DEFAULT_ARBITER, DEFAULT_CRITIC, PRIMARY_WORKER, resolveTriad } from './worker-selector.mjs';
 
@@ -2995,4 +2995,36 @@ test('HC lag after a lost reply is recovered by one passive recheck without repl
   assert.equal(seen.length, 4);
   for (const req of seen) assert.deepEqual(req, { taskId: attempt.task_id, attemptId: attempt.attempt_id,
     runtimeId, expectedCommand: 'devin', reconcile: true });
+});
+
+test('fresh HC probe binds the controller launch label without resending or trusting an echoed ID', async () => {
+  const launchId = '6c'.repeat(16);
+  const runtimeId = deterministicRuntimeId('hc', '6242', 'attempt-transport');
+  const attempt = { task_id: '6242', epoch: 1, attempt_id: 'attempt-transport', bb_thread_id: runtimeId };
+  let labels, launches = 0, retires = 0;
+  const runtime = createWorkerRuntime({ kind: 'hc', readFile: async () => 'fixed prompt', exec: async (_, argv) => {
+    if (argv[0] === 'run') {
+      launches++;
+      labels = Object.fromEntries(argv.flatMap((arg, i) => arg === '--label' ? [argv[i + 1].split('=')] : []));
+      return { stdout: JSON.stringify({ address: 'bound-1' }) };
+    }
+    if (argv[0] === 'get') return { stdout: JSON.stringify({ state: 'live', labels, address: 'bound-1' }) };
+    if (argv[0] === 'read') return { stdout: JSON.stringify({ text: launchId }) };
+    throw new Error('unexpected effect ' + argv[0]);
+  } });
+  const transport = buildWorkerTransport({ kind: 'hc', worktree: '/tmp/worktree',
+    runtime: { ...runtime, retire: async () => { retires++; } },
+    policy: { bb: { provider: 'acp-devin', model: 'swe-2-1-medium' }, route: { repoId: 'repo-1' } },
+    guardRework: async () => {}, prepareFeedback: assert.fail, prepareSpawn: async () => '/private/prompt' });
+  await assert.rejects(transport.freshRework({ attempt, launchId: 'stale-id' }), /worker_launch_id_invalid/);
+  await transport.freshRework({ attempt, launchId, reason: 'test_failed', sha: 'b'.repeat(40) });
+  assert.equal(labels['darkfactory.fresh'], launchId);
+  const probe = () => transport.reconcileFreshRework({ attempt, launchId });
+  assert.deepEqual(await probe(), { status: 'found', threadId: runtimeId, launchId });
+  labels['darkfactory.fresh'] = 'd'.repeat(32);
+  assert.equal((await probe()).status, 'unknown');
+  delete labels['darkfactory.fresh'];
+  assert.equal((await probe()).status, 'unknown');
+  assert.equal(launches, 1);
+  assert.equal(retires, 1);
 });
