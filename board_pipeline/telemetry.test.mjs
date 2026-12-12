@@ -980,7 +980,7 @@ test('portable worker transport mirrors spawn feedback resume and freshRework in
     spawn: async input => ({ runtimeId: input.runtimeId }),
     retire: async () => ({}),
     resume: async input => ({ runtimeId: input.runtimeId }),
-    feedback: async () => ({ delivered: true }),
+    feedback: async () => ({ delivered: true, started: true }),
     observe: async () => ({ state: 'working' }),
   };
   const execSpec = { provider: 'acp-devin', model: 'swe-2-high' };
@@ -990,7 +990,8 @@ test('portable worker transport mirrors spawn feedback resume and freshRework in
     prepareFeedback: async () => ({ messageText: 'rework' }) });
   const attempt = { task_id: '42', epoch: 1, attempt_id: 'one', executor: execSpec };
   await transport.spawn(attempt);
-  await transport.feedback({ attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: 'fb' });
+  const packet = { attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: 'fb' };
+  assert.deepEqual(await transport.feedback(packet), { confirmed: true });
   await transport.resume({ attempt: { ...attempt, bb_thread_id: runtimeId }, reason: 'owner_answer_confirmed' });
   await transport.freshRework({ attempt: { ...attempt, bb_thread_id: runtimeId }, reason: 'review_verdict:REVIEW_BLOCKED',
     sha: 'a'.repeat(40), evidence: {} });
@@ -1003,6 +1004,13 @@ test('portable worker transport mirrors spawn feedback resume and freshRework in
   assert.equal(resumes.length, 4);
   assert.equal(resumes[0].input.subject.bb_thread_id, runtimeId);
   assert.deepEqual(resumes[0].input.worker, execSpec);
+
+  // A delivered keystroke alone never starts a billable worker window.
+  for (const ack of [{}, { started: null }, { started: false }]) {
+    runtime.feedback = async () => ({ delivered: true, ...ack });
+    assert.deepEqual(await transport.feedback(packet), { confirmed: false });
+    assert.equal(telemetryEvents.filter(event => event.type === 'resume').length, 4);
+  }
 });
 
 test('createTurnObserver forwards non-bb worker duration and usage exactly once per observed turn', async () => {
