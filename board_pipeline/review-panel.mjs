@@ -107,8 +107,9 @@ export function planHcPanel({ executor, primary, arbiter, policy, risk, experime
     policy: { ...pins, allowSameFamily: false, ...(risk === undefined && { mode: 'panel' }) } });
 }
 
-// Fixed 1-based five-line buckets (1..5, 6..10, ...), not transitive
-// proximity clusters. Unlocated findings only coalesce when identical.
+// Location alone is insufficient. Two different blockers can be on the
+// same line. Coalesce equal witnesses in a five-line bucket and retain
+// their strongest severity, harm and DoD flags. Keep vague reports verbatim.
 export function deduplicateFindings(findings) {
   const best = new Map();
   const order = ['P0', 'P1', 'P2', 'nit'];
@@ -116,8 +117,11 @@ export function deduplicateFindings(findings) {
     const text = canonicalJson(f);
     const line = typeof f.line === 'string' && /^\d+$/.test(f.line) ? Number(f.line) : f.line;
     const file = typeof f.file === 'string' && f.file.replace(/^\/candidate\//, '').replace(/^(?:\.\/)+/, '');
-    const key = file && Number.isSafeInteger(line) && line > 0
-      ? JSON.stringify([file, Math.floor((line - 1) / 5)]) : text;
+    let key = text;
+    if (file && Number.isSafeInteger(line) && line > 0 && hasValidFinding([f])) {
+      const { file: _path, line: _line, severity, harm, dod_violation, violates_dod, ...witness } = f;
+      key = canonicalJson([file, Math.floor((line - 1) / 5), witness]);
+    }
     // Keep evidenced objections ahead of vague reports of the same severity.
     const rank = order.indexOf(normalizeSeverity(f.severity)) * 2 + Number(!hasValidFinding([f]));
     const prev = best.get(key);

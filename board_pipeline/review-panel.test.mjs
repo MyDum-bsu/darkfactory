@@ -147,6 +147,18 @@ test('dedup is order-independent; distinct files, bucket boundaries and unlocate
   assert.equal(merged.dod_violation, true);
 });
 
+test('different blockers at the same location reach the writer even if the higher severity report wins a duplicate', () => {
+  const first = { ...bug, input: 'at the boundary' };
+  const second = { ...first, input: 'malformed input', expected: 'reject', actual: 'accepted' };
+  const third = { ...second, input: 'expired input' };
+  const stronger = { ...first, severity: 'P0', harm: 10 };
+  const vague = { file: bug.file, line: bug.line, severity: 'P1', note: 'needs review' };
+  const batch = [first, second, third, vague, stronger, vague];
+  const merged = deduplicateFindings(batch);
+  assert.deepEqual(new Set(merged), new Set([stronger, second, third, vague]));
+  assert.deepEqual(merged, deduplicateFindings(batch.reverse()));
+});
+
 test('panel dispatch is parallel, not serial; severity gating happens before counting votes', async () => {
   const arrived = [], barrier = Promise.withResolvers();
   const make = () => async (pinned, { review }) => {
