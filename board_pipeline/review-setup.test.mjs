@@ -204,10 +204,8 @@ test('headless DF_AGY_OAUTH_TOKEN_FILE enrolls Neon, enforces 0600, and revokes 
   );
 });
 
-// Board #11994: first-class OpenAI-воркер (pi + openai/gpt-6.3-astra) на
-// Neon-reviewed маршруте. Sol-арбитр (openai) конфликтует с исполнителем по
-// семейству, поэтому утверждён Opus-арбитр (agy/claude-opus-5.5, anthropic) —
-// триада openai/google/anthropic остаётся строго независимой.
+// Board #11994. Sol conflicts with an OpenAI worker. Use Opus to keep
+// the Astra worker, Neon critic and arbiter independent.
 const PI_ASTRA = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
 
 test('OpenAI-воркер + Neon-критик + Opus-арбитр допускается (строгая триада)', async t => {

@@ -23,20 +23,16 @@ export class ReviewDenied extends Error {
   }
 }
 
-// Общеизвестный пустой объект-дерево Git: чтение атрибутов из него
-// обезвреживает .gitattributes и info/attributes враждебного worktree —
-// ни '* -diff' (скрытие содержимого патча под «Binary files differ»), ни
-// назначение textconv/драйверов diff на пути кандидата не действуют.
+// Use Git's empty tree for attributes. A candidate must not hide a patch
+// with -diff or select a text conversion or diff driver.
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 const GIT_HARDENING = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
   '-c', 'diff.external='];
 
-// Diff кандидата генерируется по недоверенному worktree воркера: его
-// репо-локальный конфиг и глобальный конфиг пользователя не должны ни
-// исполнять код от имени контроллера (core.fsmonitor, hooks, diff.external,
-// textconv), ни влиять на состав патча. -c на командной строке сильнее
-// репо-конфига; атрибуты читаются только из пустого дерева.
+// Treat the worker checkout and its Git configuration as untrusted.
+// Override external commands, filesystem monitors and hooks. Read the
+// patch without text conversion, color or candidate-selected attributes.
 function hardenedGitEnv() {
   const env = { ...process.env };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_DIFF_OPTS',
@@ -104,12 +100,9 @@ export async function withReviewRisk(binding, inspect = risk => risk) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-// Симлинки распакованного снимка обязаны резолвиться строго внутрь него:
-// в контейнере снимок смонтирован как /candidate, и ссылка, уводящая за его
-// пределы (абсолютная, относительная с выходом за корень, битая или петля),
-// открыла бы критику чужие монтирования раннера (/pi-cfg, /pi-ro). Семантика
-// — как у инвентаризации neon-review.mjs: realpath обязан существовать и
-// начинаться с канонического корня снимка, сам корень не считается внутри.
+// Links must resolve strictly inside the unpacked snapshot. The reviewer
+// sees it at /candidate alongside private runner mounts. Match the same
+// boundary as the Neon inventory, including denial of the root itself.
 export async function assertSnapshotLinksBounded(source) {
   const root = await realpath(source);
   const inside = `${root}/`;
@@ -123,13 +116,10 @@ export async function assertSnapshotLinksBounded(source) {
       }
       if (!entry.isSymbolicLink()) continue;
       const target = await readlink(full);
-      // Абсолютная цель — отказ даже без резолва: в контейнере она
-      // резолвится от корня контейнера, на хосте — от корня хоста;
-      // обе точки вне /candidate (как в neon-review inventory).
+      // Absolute targets change meaning across the mount boundary.
       if (target.startsWith('/')) throw new ReviewDenied('review_snapshot_unsafe_link');
       const resolved = await realpath(full).catch(() => null);
-      // Битая цель или петля — realpath невозможен (exit(3) neon-inventory);
-      // резолв в сам корень снимка или наружу — тот же отказ.
+      // Reject missing targets, cycles, the root and escapes.
       if (resolved === null || !resolved.startsWith(inside)) {
         throw new ReviewDenied('review_snapshot_unsafe_link');
       }
@@ -138,8 +128,8 @@ export async function assertSnapshotLinksBounded(source) {
   await walk(source);
 }
 
-// Побайтовый дайджест снимка: sha256 над упорядоченными (path, mode, sha1 байтов).
-// Независим от Git: перепроверяет фактические байты распакованного дерева.
+// Verify the unpacked bytes independently of Git. Hash the sorted path,
+// mode and content SHA-1 entries with SHA-256.
 export async function snapshotDigest(source) {
   const entries = [];
   const walk = async (dir, prefix) => {

@@ -1,22 +1,16 @@
-// Control Room Aggregator (V2-3, Hybrid Variant B) — единый
-// владелец Unix socket (push-события контроллеров через event-bus.mjs) и
-// HTTP/SSE сервера на 127.0.0.1:<port> (дефолт 44110, --port /
-// DF_CONTROL_ROOM_PORT, 0 для ephemeral).
+// The Control Room aggregator owns the controller event socket and
+// loopback HTTP/SSE server. DF_CONTROL_ROOM_PORT or --port overrides
+// the default port 44110. Zero requests an ephemeral port.
 //
-// По умолчанию только чтение. Для /api/owner/* нужны ownerWriteToken и
-// ownerActions. Для /api/telegram/* действуют отдельные bearer, локальная
-// политика и kill-switch. Порт хранит квитанции в приватном SQLite.
-// Только отдельный локальный шлюз может передать intake в Board и Herdr.
-// У обоих API есть проверки Origin/Host и предел тела 16 KiB.
+// Read-only by default. Legacy owner actions require ownerWriteToken
+// and ownerActions. Telegram uses separate credentials, local policy,
+// a kill switch and private SQLite receipts. Only a separate local
+// gateway can deliver intake to Board or Herdr. Both APIs check Origin
+// and Host and limit request bodies to 16 KiB.
 //
-// Агрегация по ключу (project, task_id, attempt_id, epoch):
-//   - push-события Unix socket + хвост events.ndjson (ring-buffer ≤ 2000);
-//   - read-only poll Board (boardTasksProvider);
-//   - read-only BB threads (bbThreadsProvider) + гигиена сессий и
-//     Шива-счётчик (lead_session_id → Set<task_id>, clean: count ≤ 1);
-//   - Branch Drift индикатор (branchDriftProvider / branch-drift.mjs);
-//   - netHealth + telemetry провайдеры.
-// Только Node stdlib.
+// Group by project, task, attempt and epoch. Combine controller events,
+// read-only Board and thread observations, branch drift, network health
+// and telemetry. Count distinct tasks per lead session.
 
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';

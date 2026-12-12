@@ -1346,11 +1346,8 @@ test('строковые id в plan: zcode и не-DeepSeek opencode-go откл
   assert.equal(opencodeGoPolicyViolation('pi/opencode-go/deepseek-v4'), null);
 });
 
-// ── Board #11994: Opus-арбитр (agy/claude-opus-5.5) на Neon-маршрутах ──────
-// First-class OpenAI-воркер (pi + openai/gpt-6.3-astra) под Neon-критиком:
-// Sol-арбитр (openai) конфликтовал бы с исполнителем по семейству, поэтому
-// утверждённый арбитр маршрута — Opus (anthropic). Роутинг обязан пропускать
-// такую триаду и по-прежнему отклонять неутверждённых арбитров.
+// Board #11994. Accept Opus for Astra and Neon while retaining the
+// route allowlist and the three-family constraint.
 const PI_ASTRA = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
 const OPUS_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
 const NEON_GOOGLE_CRITIC = DEFAULT_CRITIC; // google/gemini-4-neon
@@ -1441,9 +1438,7 @@ test('resolveTriad: неутверждённые арбитры под Neon-кр
 });
 
 test('resolveTriad: строгая триада трёх семейств сохраняется — Sol-арбитр с OpenAI-воркером отклоняется (#11994)', () => {
-  // Sol-арбитр формально утверждён для Neon-маршрута, но его семейство openai
-  // совпадает с исполнителем pi+openai/gpt-6.3-astra: независимость триады
-  // проверяется отдельно и не ослабляется допуском isNeonArbiter.
+  // Route eligibility alone cannot override a worker family conflict.
   const res = resolveTriad({ size: 'S', domain: 'backend',
     policy: { routing: { mode: 'shadow' } }, scorecard: null,
     base: { worker: PI_ASTRA, critic: NEON_GOOGLE_CRITIC, arbiter: SOL_ARBITER } });

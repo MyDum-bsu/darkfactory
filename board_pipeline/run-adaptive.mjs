@@ -380,11 +380,8 @@ export function createAttemptLearning({ ab, root, tree, state, route, lessonsPat
   return { currentLessons, currentScorecard, distillClosedAttempt };
 }
 
-// Routing Policy v2: зависимость от acp-zcode-start снята. Допущены
-// acp-devin/swe-2-1-* (плюс legacy swe-2-high) и
-// acp-antigravity-acp/gemini-4-neon; харнесс pi — с аттестованными
-// openai/gpt-6.3-astra и openai/gpt-6.2-sol либо моделями
-// opencode-go/deepseek-* (см. opencodeGoPolicyViolation).
+// Routing v2 accepts enrolled Devin, Antigravity and Pi workers.
+// Check OpenCode Go separately with opencodeGoPolicyViolation.
 const approved = [
   { provider: 'acp-devin', model: 'swe-2-high' },
   { provider: 'acp-devin', model: 'swe-2-1-medium' },

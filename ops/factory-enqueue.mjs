@@ -1,8 +1,6 @@
-// Тонкий операторский CLI постановки одной задачи на Board через
-// `vb tasks create`. Только безопасная постановка: без обхода очереди,
-// без claim/spawn — исполнение идёт строго через принятый контроллер
-// (board_pipeline/run-isolated.mjs / daemon.mjs, см. ops/factory-run.mjs).
-// Проверки входа идут до записи. --dry-run печатает план без вызова vb.
+// Enqueue one Board task with vb tasks create. Validate the request
+// before writing. The controller retains exclusive ownership of claims
+// and launches. --dry-run prints the plan without invoking vb.
 //
 //   node ops/factory-enqueue.mjs \
 //     --board-url URL --channel CH (--title T | --text BODY) \

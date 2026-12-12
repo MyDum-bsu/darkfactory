@@ -1388,10 +1388,8 @@ test('l2CriticSpec: google-критик без reasoningLevel наследует
 });
 
 test('runnerReviewSpec: agy-арбитр исполняем, неизвестные провайдеры отклоняются', () => {
-  // agy (Anthropic Claude Opus 5.5) — escalation-слот Routing Policy v2 на
-  // Neon-роутах OpenAI/Astra: у провайдера есть egress-endpoint, спек
-  // нормализуется к исполняемой форме вместо null
-  // (route_base_arbiter_not_runnable при запуске pi + openai/gpt-6.3-astra).
+  // The approved Opus arbiter must resolve to a runnable AGY route
+  // when Astra writes and Neon reviews.
   const spec = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' };
   const runnable = runnerReviewSpec(spec);
   assert.notEqual(runnable, null);

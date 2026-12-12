@@ -65,11 +65,8 @@ export function isAgyReview(review) {
 export const isNeonReview = isAgyReview;
 export const SOL_ARBITER = Object.freeze({ provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
 
-// Anthropic-арбитр Neon-маршрутов (Board #11994): допускает first-class
-// OpenAI-воркеров (pi + openai/gpt-6.3-astra) под Neon-критиком — семейство
-// anthropic независимо и от executor openai, и от critic google, поэтому
-// строгая триада трёх различных известных семейств сохраняется там, где
-// Sol-арбитр (openai) конфликтовал бы с OpenAI-исполнителем.
+// Board #11994. For an Astra worker and Neon critic, an Opus arbiter
+// keeps all three families distinct. Sol shares the worker's family.
 export const OPUS_ARBITER = Object.freeze({ provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' });
 
 // Дефолтная пара без зачисленного keyring: исторический Pi/Sol-критик и

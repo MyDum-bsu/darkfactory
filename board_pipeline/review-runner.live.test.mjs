@@ -38,7 +38,7 @@ test('Pi critic live reads an exact patch in the isolated snapshot', async t => 
   const profile = { review: CRITIC, executor: 'acp-devin/swe-2-1-high' };
   const bind = async candidate_sha => ({ task_id: '9001', worktree: repo, candidate_sha, base_sha,
     subject_digest: await candidateSubject(repo, base_sha, candidate_sha, CRITIC) });
-  // Кандидат с явным семантическим дефектом против спеки → аттестованный REWORK.
+  // A semantic error in the candidate must yield an attested REWORK.
   const buggy = await commitFile(repo,
     'export function sum(a, b) {\n  return a + b + 1;\n}\n');
   const first = await bind(buggy);
@@ -55,7 +55,7 @@ test('Pi critic live reads an exact patch in the isolated snapshot', async t => 
   assert.equal(rework.isolation, 'docker-ro-v1');
   assert.equal((await lstat(join(journal, rework.transcript_file))).mode & 0o777, 0o600);
 
-  // Исправленный коммит → PASS.
+  // The fixed commit must pass.
   const fixed = await commitFile(repo,
     'export function sum(a, b) {\n  return a + b;\n}\n');
   const second = await bind(fixed);
@@ -66,7 +66,7 @@ test('Pi critic live reads an exact patch in the isolated snapshot', async t => 
   assert.equal(pass.status, 'PASS');
   assert.deepEqual(pass.actual, CRITIC);
 
-  // Отказ кросс-семейственного инварианта до запуска контейнера.
+  // Reject a family conflict before starting a container.
   await assert.rejects(
     runner(second,
       { review: CRITIC, executor: 'openai/gpt-6.3-astra' }),

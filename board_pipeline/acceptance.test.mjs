@@ -895,10 +895,7 @@ test('acceptHeld: журнал с осевшим эффектом Board не п�
   assert.equal((await runFiles(journal)).length, 1, 'свежий журнал не создаётся');
 });
 
-// ── Board #11994: OpenAI/Astra-воркер + Neon-критик + Opus-арбитр ──────────
-// Триада pi+openai/gpt-6.3-astra (openai) / gemini-4-neon (google) /
-// agy/claude-opus-5.5 (anthropic) — три независимых известных семейства;
-// Opus — утверждённый арбитр Neon-маршрута наряду с Sol.
+// Board #11994. Astra, Neon and Opus form three independent families.
 const NEON_REVIEW = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' };
 const OPUS_ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
 const PI_ASTRA_WORKER = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
@@ -1054,8 +1051,7 @@ test('acceptHeld: неутверждённый арбитр Neon-маршрут�
 });
 
 test('acceptHeld: Sol-арбитр с OpenAI-воркером отклоняется строгой триадой (#11994)', async () => {
-  // Sol (openai) формально утверждён для Neon-маршрута, но семейство совпадает
-  // с исполнителем pi+openai/gpt-6.3-astra: assertTriadIndependent не ослабляется.
+  // An approved Sol arbiter still conflicts with the OpenAI worker.
   const sol = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
   const journal = await tmpJournal();
   const { ports, calls } = neonPorts(journal);

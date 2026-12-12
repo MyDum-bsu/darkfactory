@@ -14,7 +14,7 @@ WorkingDirectory=@REPO@
 # The switch defaults to @STATEDIR@/telegram-ops/kill-switch (missing means stop).
 EnvironmentFile=-%h/.config/darkfactory/control-room.env
 ExecStart=@NODE@ @REPO@/ops/control-room/aggregator.mjs --port 44110 --board-url @BOARD@ --state-dir @STATEDIR@ --drift-repo @REPO@ --cloud-state @STATEDIR@/cloud-worker-state.json --worker-usage @STATEDIR@/cloud-worker-usage.json
-# Запись квитанций разрешена только при явном подключении порта вне worktree.
+# Persist receipts only through an explicitly enrolled port outside the checkout.
 Restart=on-failure
 RestartSec=10
 MemoryMax=512M
