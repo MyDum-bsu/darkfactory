@@ -317,7 +317,7 @@ async function deliverReworkFeedback({
   await save({ phase: 'returning', feedbackId,
     intent: { kind: 'fresh_rework', launchId, attemptId: record.attemptId, epoch: attempt.epoch,
       feedbackId, sha: submission.candidate_sha, turnSeq } });
-  return launchFresh({ ...packet, launchId });
+  return launchFresh({ ...packet, launchId, stoppedOnly: true });
 }
 
 function isPlainPreflightObject(value) {

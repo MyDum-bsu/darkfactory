@@ -3292,6 +3292,7 @@ test("unstarted rework feedback falls back to freshRework when reconcileFeedback
   const out = await x.tick();
   assert.equal(out.phase, "working");
   assert.equal(replacements.length, 1);
+  assert.equal(replacements[0].stoppedOnly, true);
   assert.equal((await x.cfg.state.load()).threadId, "thr_freshrecover");
   assert.equal((await x.cfg.state.load()).turnSeq, 0);
 

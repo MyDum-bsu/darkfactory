@@ -725,20 +725,19 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     if (typeof terminalId !== 'string' || !terminalId) fail('hc_spawn_unattested');
     await meterPort.opened(runtimeId, meter);
     if (built.initialInput !== undefined) {
-      try {
-        const info = await hc(['get', '--json', '--', terminalId]);
-        if (info?.state !== 'live' || hcState(info) === 'exited' || !(info.argv?.[0] === built.command || (prefix.every((arg, i) => info.argv?.[i] === arg) && info.argv?.[prefix.length] === built.command)) ||
-            info.labels?.['darkfactory.attempt'] !== input.attemptId || info.labels?.['darkfactory.executor'] !== built.command) {
-          fail('hc_prompt_target_mismatch');
-        }
-        const initialSent = await feedbackHc(terminalId, built.initialInput);
-        if (initialSent.delivered !== true) fail('hc_prompt_not_started');
-      } catch (error) {
-        // Release the launched address without replacing the original delivery error.
-        try { await stopHc(terminalId); } catch { /* best effort */ }
-        try { await hc(['rm', '--json', '--', terminalId], { timeout: 15_000 }); } catch { /* best effort */ }
-        throw error;
-      }
+      // The TUI launch is a separate effect from sending its first prompt.
+      // Never kill an unverified address or a process after an ambiguous send.
+      const info = await hc(['get', '--json', '--', terminalId]);
+      if (info?.state !== 'live' || info.address !== terminalId || hcState(info) === 'exited' ||
+          !boundHcTerminal(info, { ...input, expectedCommand: built.command }) ||
+          !(info.argv?.[0] === built.command || (prefix.every((arg, i) => info.argv?.[i] === arg) &&
+            info.argv?.[prefix.length] === built.command))) fail('hc_prompt_target_mismatch');
+      const initialSent = await feedbackHc(terminalId, built.initialInput, info);
+      if (!initialSent.delivered) fail('hc_prompt_start_unconfirmed');
+      // This post-send label lets recovery distinguish an acknowledged turn
+      // from a bare TUI. A lost label response is reconciled by reading it.
+      await hc(['label', '--json', '--', terminalId, 'darkfactory.input=started',
+        ...(input.launchId ? ['darkfactory.fresh=' + input.launchId] : [])]);
     }
     display(runtimeId, { state: 'working', phase: resumed ? 'resumed' : 'running' }, { input, terminalId });
     return Object.freeze({ runtimeId, transport: 'hc', terminalId,
@@ -909,20 +908,20 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   // Both recovery and fresh rework must retire the exact inspected PTY.
   // HC rm itself refuses a running terminal. Only fresh rework may displace
   // a live, bound worker. A finished PTY needs no signal.
-  async function retireHc(runtimeId, owner, fresh = false) {
+  async function retireHc(runtimeId, owner, fresh = false, stoppedOnly = false) {
     let terminal;
     try {
       terminal = await hc(['get', '--json', '--', runtimeId]);
     } catch (error) {
-      if (!fresh && hcProbeNotFound(error, runtimeId)) return;
+      if ((!fresh || stoppedOnly) && hcProbeNotFound(error, runtimeId)) return;
       throw error;
     }
-    if (!fresh && terminal?.error?.kind === 'not_found') return;
+    if ((!fresh || stoppedOnly) && terminal?.error?.kind === 'not_found') return;
     if (!boundHcTerminal(terminal, owner) || typeof terminal.address !== 'string' || !terminal.address.trim()) {
       fail(fresh ? 'fresh_rework_identity_invalid' : 'worker_runtime_exists');
     }
     if (!hcAttestedFinished(terminal)) {
-      if (!fresh && !isRespawnedWorkerShell(terminal)) fail('worker_runtime_exists');
+      if ((!fresh || stoppedOnly) && !isRespawnedWorkerShell(terminal)) fail('worker_runtime_exists');
       await stopHc(terminal.address);
     }
     await hc(['rm', '--json', '--', terminal.address], { timeout: 15_000 });
@@ -951,14 +950,19 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return startSubprocSession(input, built, runtimeId, { replaceTerminal: true });
   }
 
-  async function feedbackHc(runtimeId, message) {
-    const sent = await hc(['send', '--json', '--', runtimeId, message], { timeout: 15_000 });
-    const delivered = sent.started !== false;
+  async function feedbackHc(runtimeId, message, inspected) {
+    // A send may wait 60s for a person's draft. When the program reports
+    // status, guard against changing from idle to working between get/send.
+    const guard = inspected?.status == null ? [] : ['--if', 'idle'];
+    const sent = await hc(['send', '--json', ...guard, '--', runtimeId, message], { timeout: 75_000 });
+    // started=false means working wasn't observed. Text can still be in
+    // the PTY. Neither that nor a null/absent field authorizes a replay.
+    const delivered = sent?.started === true;
     return Object.freeze({ delivered,
-      ...(delivered ? {} : { reason: 'hc_send_not_started' }),
-      ...(sent.turn === undefined ? {} : { turn: sent.turn }),
-      ...(sent.started === undefined ? {} : { started: sent.started }),
-      ...(sent.status === undefined ? {} : { status: sent.status }) });
+      ...(delivered ? {} : { reason: 'hc_send_start_unconfirmed' }),
+      ...(sent?.turn === undefined ? {} : { turn: sent.turn }),
+      ...(sent?.started === undefined ? {} : { started: sent.started }),
+      ...(sent?.status === undefined ? {} : { status: sent.status }) });
   }
 
   async function feedbackSubproc(runtimeId, message) {
@@ -983,12 +987,13 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     try { terminal = await hc(['get', '--json', '--', id]); }
     catch (error) {
       if (!hcProbeNotFound(error, id)) throw error;
-      return { delivered: false, started: false };
+      return { delivered: false, unsent: true, workerStoppedEvidence: true };
     }
     if (!boundHcTerminal(terminal, owner)) fail('hc_feedback_target_mismatch');
-    if (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal)) return { delivered: false, started: false };
+    if (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal)) return { delivered: false, unsent: true, workerStoppedEvidence: true };
+    if (terminal.state !== 'live') fail('hc_feedback_target_mismatch');
     // Address the exact inspected terminal, never a reused human-readable name.
-    const result = await feedbackHc(text(terminal.address, 'hc_feedback_target_mismatch'), body);
+    const result = await feedbackHc(text(terminal.address, 'hc_feedback_target_mismatch'), body, terminal);
     if (result.delivered) display(id, { state: 'working', phase: 'feedback' });
     return result;
   }
@@ -1050,7 +1055,10 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: owned }),
-      ...(owned && input.reconcile && executor !== 'zcode' && isFreshLaunchId(terminal.labels['darkfactory.fresh'])
+      ...(owned && input.reconcile && executor === 'zcode'
+        ? { promptStarted: terminal.labels['darkfactory.input'] === 'started' } : {}),
+      ...(owned && input.reconcile && (executor !== 'zcode' || terminal.labels['darkfactory.input'] === 'started') &&
+          isFreshLaunchId(terminal.labels['darkfactory.fresh'])
         ? { launchId: terminal.labels['darkfactory.fresh'] } : {}),
       ...(Number.isSafeInteger(terminal?.turn) ? { turn: terminal.turn } : {}),
       ...(exitCode === undefined ? {} : { exitCode }),
@@ -1191,7 +1199,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
   }
 
-  async function retire({ runtimeId, taskId, attemptId, expectedCommand }) {
+  async function retire({ runtimeId, taskId, attemptId, expectedCommand, stoppedOnly = false }) {
     if (runtimeId !== deterministicRuntimeId(kind, taskId, attemptId)) fail('fresh_rework_identity_invalid');
     if (kind === 'subproc') {
       const session = sessions.get(runtimeId);
@@ -1199,7 +1207,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       if (!(await stopSubproc(session)).stopped) fail('fresh_rework_stop_unconfirmed');
       sessions.delete(runtimeId);
     } else {
-      await retireHc(runtimeId, { taskId, attemptId, expectedCommand }, true);
+      await retireHc(runtimeId, { taskId, attemptId, expectedCommand }, true, stoppedOnly);
     }
   }
   return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, retire, resume: resumeWorker,

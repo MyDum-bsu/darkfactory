@@ -479,7 +479,7 @@ test('portable worker transport probes, spawns, sends feedback and reconciles wi
       },
       async feedback(input) {
         runtimeCalls.push(['feedback', input]);
-        return { delivered: true };
+        return { delivered: true, started: true };
       },
       async observe(input) {
         runtimeCalls.push(['observe', input]);
@@ -1119,6 +1119,9 @@ test('portable worker transport forwards permissionMode and exposes stop, resume
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'delivered', threadId: runtimeId, turn: 2 });
   observed = { workerBoundEvidence: true, state: 'working', turn: 2, tail: 'no factory marker here' };
+  assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
+    { status: 'unknown' });
+  observed = { workerBoundEvidence: true, state: 'exited', workerStoppedEvidence: true, turn: 2 };
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'empty' });
   observed = { workerBoundEvidence: false, state: 'working', turn: 3, tail: 'Factory feedback fb-7.' };
@@ -2175,11 +2178,12 @@ test('loadPolicyWithRoleRouting applies valid overrides outside worker paths and
     /path_missing/);
 });
 
-test("portable transport propagates notStarted on hc feedback and fails fast when an exited terminal has turn <= after", async () => {
+test("portable transport reserves notStarted for proved non-delivery with a stopped worker", async () => {
+  let delivery;
   const runtime = {
     probeAvailability: async () => ({ status: "available" }),
     spawn: async input => ({ runtimeId: input.runtimeId }),
-    feedback: async () => ({ delivered: false, reason: "hc_send_not_started", started: false, turn: 1, status: "idle" }),
+    feedback: async () => delivery,
     observe: async () => ({ state: "exited", exitCode: 0, turn: 1, workerStoppedEvidence: true }),
   };
   const transport = buildWorkerTransport({ kind: "hc",
@@ -2187,8 +2191,15 @@ test("portable transport propagates notStarted on hc feedback and fails fast whe
     runtime, bbTransport: {}, prepareSpawn: async () => "/tmp/prompt", prepareFeedback: async () => "rework" });
   const attempt = { task_id: "7777", epoch: 1, attempt_id: "attempt-exited" };
   const runtimeId = deterministicRuntimeId("hc", attempt.task_id, attempt.attempt_id);
-  const sent = await transport.feedback({ attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: "fb-1" });
-  assert.deepEqual(sent, { confirmed: false, notStarted: true });
+  const send = () => transport.feedback({ attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: "fb-1" });
+  for (delivery of [
+    { delivered: false, started: false, turn: 1, status: "idle" },
+    { delivered: true, started: false }, { delivered: true, started: null }, { delivered: true },
+    { delivered: false, unsent: true }, { delivered: false, workerStoppedEvidence: true },
+    { delivered: false, unsent: true, workerStoppedEvidence: true, started: false },
+  ]) assert.deepEqual(await send(), { confirmed: false });
+  delivery = { delivered: false, unsent: true, workerStoppedEvidence: true };
+  assert.deepEqual(await send(), { confirmed: false, notStarted: true });
   const obs = await transport.observeTurn({ runtimeId, after: 1, attempt });
   assert.deepEqual(obs, { turnSeq: 2, completed: false, state: "exited", exitCode: 0, workerStoppedEvidence: true });
 });

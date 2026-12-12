@@ -276,8 +276,8 @@ test('hc delivers the zcode TUI prompt on spawn and resume to the launched addre
   const prompt = 'implement the card\nwithout interpreting $HOME';
   for (const method of ['spawn', 'resume']) {
     const { calls, exec } = hcMock(async (_, argv) => ({ stdout: JSON.stringify(argv[0] === 'run' ? { address: 't7' } :
-      argv[0] === 'get' ? { state: 'live', argv: ['zcode'],
-        labels: { 'darkfactory.attempt': SPAWN.attemptId, 'darkfactory.executor': 'zcode' } } : { started: true }) }));
+      argv[0] === 'get' ? { address: 't7', state: 'live', argv: ['zcode'],
+        labels: { 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId, 'darkfactory.executor': 'zcode' } } : { started: true }) }));
     const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => prompt });
     const launched = await runtime[method]({ ...SPAWN, executor: { provider: 'zcode', model: 'GLM-5.3-Flash' }, permissionMode: 'accept-edits' });
     assert.equal(launched.terminalId, 't7');
@@ -285,6 +285,7 @@ test('hc delivers the zcode TUI prompt on spawn and resume to the launched addre
     assert.ok(calls[0].argv.includes('darkfactory.executor=zcode'));
     assert.deepEqual(calls[1].argv, ['get', '--json', '--', 't7']);
     assert.deepEqual(calls[2].argv, ['send', '--json', '--', 't7', prompt]);
+    assert.deepEqual(calls[3].argv, ['label', '--json', '--', 't7', 'darkfactory.input=started']);
   }
 });
 
@@ -292,31 +293,32 @@ test('hc refuses to deliver the zcode prompt to a terminal that is not the launc
   const prompt = 'implement the card';
   for (const method of ['spawn', 'resume']) {
     const { calls, exec } = hcMock(async (_, argv) => ({ stdout: JSON.stringify(argv[0] === 'run' ? { address: 't7' } :
-      argv[0] === 'get' ? { state: 'live', argv: ['/bin/bash'],
-        labels: { 'darkfactory.attempt': SPAWN.attemptId, 'darkfactory.executor': 'zcode' } } : { started: true }) }));
+      argv[0] === 'get' ? { address: 't7', state: 'live', argv: ['/bin/bash'],
+        labels: { 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId, 'darkfactory.executor': 'zcode' } } : { started: true }) }));
     const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => prompt });
     await assert.rejects(() => runtime[method]({ ...SPAWN, executor: { provider: 'zcode', model: 'GLM-5.3-Flash' },
       permissionMode: 'accept-edits' }), /hc_prompt_target_mismatch/);
     assert.equal(calls[0].argv[0], 'run');
-    assert.deepEqual(calls.slice(1).map(c => c.argv), ['get', 'kill', 'rm'].map(op => [op, '--json', '--', 't7']));
+    assert.deepEqual(calls.slice(1).map(c => c.argv), [['get', '--json', '--', 't7']]);
   }
 });
 
-for (const stage of ['get', 'send']) {
-  test(`zcode launch cleanup preserves a ${stage} error even when kill and rm fail`, async () => {
+for (const stage of ['get', 'send', 'label']) {
+  test(`zcode launch preserves a ${stage} error without killing a possible writer`, async () => {
     const original = new Error(`${stage} failed`);
     const { calls, exec } = hcMock(async (_, [op]) => {
       if (op === stage) throw original;
       if (op === 'run') return { stdout: JSON.stringify({ address: 't7' }) };
-      if (op === 'get') return { stdout: JSON.stringify({ state: 'live', argv: ['zcode'],
-        labels: { 'darkfactory.attempt': SPAWN.attemptId, 'darkfactory.executor': 'zcode' } }) };
-      throw new Error(`${op} failed during cleanup`);
+      if (op === 'get') return { stdout: JSON.stringify({ address: 't7', state: 'live', argv: ['zcode'],
+        labels: { 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId, 'darkfactory.executor': 'zcode' } }) };
+      if (op === 'send') return { stdout: JSON.stringify({ started: true }) };
+      assert.fail(op);
     });
     const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
     await assert.rejects(runtime.spawn({ ...SPAWN, executor: { provider: 'zcode', model: 'GLM-5.3' } }),
       error => error === original);
-    assert.deepEqual(calls.map(c => c.argv[0]), ['run', 'get', ...(stage === 'send' ? ['send'] : []), 'kill', 'rm']);
-    assert.deepEqual(calls.slice(-2).map(c => c.argv), [['kill', '--json', '--', 't7'], ['rm', '--json', '--', 't7']]);
+    const operations = ['run', 'get', 'send', 'label'];
+    assert.deepEqual(calls.map(c => c.argv[0]), operations.slice(0, operations.indexOf(stage) + 1));
   });
 }
 
@@ -1271,7 +1273,7 @@ test("hc feedback returns delivered:false when hc send explicitly reports starte
   const result = await runtime.feedback({ runtimeId: "df-1-abcdef0123", message: "rework" });
   assert.deepEqual(result, {
     delivered: false,
-    reason: "hc_send_not_started",
+    reason: "hc_send_start_unconfirmed",
     turn: 1,
     started: false,
     status: "idle",
@@ -1975,4 +1977,66 @@ test('HC status projection tracks a bound worker without becoming its send or st
   assert.deepEqual(events, ['Factory', { role: 'worker', taskId: '3840' }, { state: 'working', phase: 'running' },
     { state: 'blocked', phase: 'auth' }, { state: 'working', phase: 'feedback' }, { state: 'done', phase: 'exit' }]);
   assert.ok(calls.find(c => c.argv[0] === 'send').argv.includes('t7'));
+});
+
+test('HC reconciles ambiguous send receipts and guards an idle interactive worker', async () => {
+  const { taskId, attemptId } = SPAWN;
+  const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+  const packet = { runtimeId, taskId, attemptId, expectedCommand: 'devin', message: 'repair' };
+  const terminal = { address: 't19', state: 'live', status: { state: 'idle' },
+    labels: { 'darkfactory.task': taskId, 'darkfactory.attempt': attemptId, 'darkfactory.executor': 'devin' } };
+  for (const result of [null, {}, { turn: 3 }, { started: false }, { started: null }, { started: 'true' }]) {
+    const { exec, calls } = hcMock(async (_, [op]) => ({ stdout: JSON.stringify(op === 'get' ? terminal : result) }));
+    const runtime = createWorkerRuntime({ kind: 'hc', exec });
+    const observed = await runtime.feedback(packet);
+    assert.equal(observed.delivered, false);
+    assert.equal(observed.reason, 'hc_send_start_unconfirmed');
+    assert.equal(observed.unsent, undefined);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].argv, ['send', '--json', '--if', 'idle', '--', 't19', 'repair']);
+    assert.ok(calls[1].options.timeout > 60_000);
+  }
+  for (const missing of [true, false]) {
+    const { exec, calls } = hcMock(async () => {
+      if (calls.length === 1) {
+        if (missing) throw new Error('not_found');
+        return { stdout: JSON.stringify({ ...terminal, state: 'finished' }) };
+      }
+      return { stdout: JSON.stringify({ ...terminal, address: 't20' }) };
+    });
+    const runtime = createWorkerRuntime({ kind: 'hc', exec });
+    assert.deepEqual(await runtime.feedback(packet), { delivered: false, unsent: true, workerStoppedEvidence: true });
+    await assert.rejects(runtime.retire({ ...packet, stoppedOnly: true }), /worker_runtime_exists/);
+    assert.deepEqual(calls.map(c => c.argv[0]), ['get', 'get']);
+  }
+});
+
+test('zcode recovery needs the post-send receipt before recognizing a fresh launch', async () => {
+  const { taskId, attemptId } = SPAWN;
+  const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+  const launchId = 'b'.repeat(32);
+  const labels = { 'darkfactory.task': taskId, 'darkfactory.attempt': attemptId, 'darkfactory.executor': 'zcode' };
+  const terminal = { address: 't7', state: 'live', labels, argv: ['zcode'] };
+  const input = { ...SPAWN, executor: { provider: 'zcode', model: 'GLM-5.3' }, runtimeId, launchId };
+  const owner = { taskId, attemptId, runtimeId, expectedCommand: 'zcode', reconcile: true };
+  let started = null;
+  const { exec, calls } = hcMock(async (_, [op]) => ({ stdout: JSON.stringify(
+    op === 'run' || op === 'get' ? terminal : op === 'send' ? { started } : {}) }));
+  const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
+  await assert.rejects(runtime.spawn(input), /hc_prompt_start_unconfirmed/);
+  assert.deepEqual(calls.map(c => c.argv[0]), ['run', 'get', 'send']);
+  assert.equal(calls[0].argv.includes('darkfactory.fresh=' + launchId), false);
+  labels['darkfactory.fresh'] = launchId;
+  const before = await runtime.observe(owner);
+  assert.equal(before.promptStarted, false);
+  assert.equal(before.launchId, undefined);
+  started = true;
+  const next = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
+  await next.spawn(input);
+  assert.deepEqual(calls.at(-1).argv, ['label', '--json', '--', 't7',
+    'darkfactory.input=started', 'darkfactory.fresh=' + launchId]);
+  labels['darkfactory.input'] = 'started';
+  const after = await next.observe(owner);
+  assert.equal(after.promptStarted, true);
+  assert.equal(after.launchId, launchId);
 });

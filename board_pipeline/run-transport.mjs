@@ -76,6 +76,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         continue;
       }
       if (observed.workerBoundEvidence !== true) return { status: 'unknown' };
+      if (input.expectedCommand === 'zcode' && observed.promptStarted !== true) return { status: 'unknown' };
       if (launchId) {
         if (observed.launchId === launchId) return { status: 'found', threadId: runtimeId, launchId };
         status = 'unknown';
@@ -86,6 +87,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       if (typeof tail === 'string' && hasFeedbackHeader(tail, feedbackId)) {
         return { status: 'delivered', threadId: runtimeId, ...(Number.isSafeInteger(turn) ? { turn } : {}) };
       }
+      // A live writer and a missing header never authorize a replacement.
+      if (observed.workerStoppedEvidence !== true) status = 'unknown';
       // A later turn cannot prove which feedback reached it.
       if (Number.isSafeInteger(turn) && Number.isSafeInteger(afterSeq) && turn > afterSeq) status = 'unknown';
     }
@@ -140,7 +143,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       return { threadId: launched.runtimeId };
     },
-    async freshRework({ attempt, evidence, reason, sha, launchId }) {
+    async freshRework({ attempt, evidence, reason, sha, launchId, stoppedOnly }) {
       const runtimeId = runtimeIdFor(attempt);
       if (runtimeId !== attempt.bb_thread_id) throw new Error('fresh_rework_identity_invalid');
       const input = await workerInput({ attempt, runtimeId,
@@ -148,7 +151,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       if (launchId !== undefined && !isFreshLaunchId(launchId)) throw new Error('worker_launch_id_invalid');
       if (kind === 'hc' && launchId) input.launchId = launchId;
       await guardRework(attempt);
-      await runtime.retire({ runtimeId, ...(kind === 'hc' ? ownerOf(attempt)
+      await runtime.retire({ runtimeId, ...(stoppedOnly === true ? { stoppedOnly } : {}), ...(kind === 'hc' ? ownerOf(attempt)
         : { taskId: attempt.task_id, attemptId: attempt.attempt_id }) });
       turnActivity.delete(runtimeId);
       await guardRework(attempt);
@@ -204,16 +207,16 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       const delivered = typeof telemetry?.phase === 'function'
         ? await telemetry.phase('worker_feedback', deliver)
         : await deliver();
-      if (delivered?.delivered === true) {
-        const activity = activityFor(packet.attempt.bb_thread_id);
-        activity.seenActive = kind === 'subproc' || delivered.started === true ||
-          Number.isSafeInteger(delivered.turn);
+      const confirmed = delivered?.delivered === true && (kind === 'subproc' || delivered.started === true);
+      if (confirmed) {
+        activityFor(packet.attempt.bb_thread_id).seenActive = true;
+        telemetry?.workerResume?.({ subject: packet.attempt });
       }
-      if (delivered?.delivered === true && typeof telemetry?.workerResume === 'function') {
-        telemetry.workerResume({ subject: packet.attempt });
-      }
-      return { confirmed: delivered?.delivered === true,
-        ...(delivered?.started === false ? { notStarted: true } : {}) };
+      // Only an attested pre-send refusal for a stopped worker licenses
+      // the controller's guarded fresh-rework fallback.
+      const unsent = kind === 'hc' && delivered?.delivered === false && delivered.unsent === true &&
+        delivered.workerStoppedEvidence === true && delivered.started === undefined;
+      return { confirmed, ...(unsent ? { notStarted: true } : {}) };
     },
     async observeTurn({ runtimeId, after = 0, attempt, checkpoint = false } = {}) {
       let observed;
