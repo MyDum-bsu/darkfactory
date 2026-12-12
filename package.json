@@ -7,6 +7,8 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "test:tokens": "node --test ops/bench-token-efficiency.test.mjs",
+    "bench:tokens": "node ops/bench-token-efficiency.mjs",
     "doctor": "node ops/check-host.mjs",
     "fleet:smoke": "node ops/check-fleet.mjs",
     "graduate": "node ops/df-graduate.mjs",
@@ -31,5 +33,8 @@
   },
   "dependencies": {
     "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "gpt-tokenizer": "4.1.2"
   }
 }
