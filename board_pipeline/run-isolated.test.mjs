@@ -1656,7 +1656,7 @@ test('run-isolated controller wiring pins recovery, memory key resolution, arbit
 
 test('run-isolated wiring rehydrates L2 review inputs and propagates reset evidence', () => {
   const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
-  assert.match(source, /if \(proofPlan === undefined\) proofPlan = await proofPlanFor\(handoff\)/);
+  assert.match(source, /if \(proofPlan === undefined\) proofPlan = await proofPlanFor\(handoff, measured => \{ reviewRisk = measured; \}\)/);
   assert.match(source, /if \(diff === undefined\) \{[\s\S]*?diff = ab \? await inspectPilotDiff/);
   assert.match(source, /const checkpointEvidence = controllerOptions\?\.l2Checkpoint\?\.l1Evidence/);
   assert.match(source, /throw new Error\('l1_checkpoint_evidence_missing'\)/);
@@ -2275,7 +2275,7 @@ test('run-isolated rejects malformed policy.gitAuthor at load and wires gitAutho
 
 test('P1 #1: run-isolated wires allowSameFamily into workerSelector and advanceQuotaAware forwards it to attemptSpawnWithFallback', async () => {
   const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
-  assert.match(source, /allowSameFamily:\s*p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true|const allowSameFamily = p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true/);
+  assert.match(source, /const allowSameFamily = !hc && p\.profiles\?\.\[route\.checkProfile\]\?\.reviewPanel\?\.allowSameFamily === true/);
   assert.match(source, /workerSelector:\s*\{[\s\S]*?allowSameFamily/);
 
   const mod = await import('./run-isolated.mjs');

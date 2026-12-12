@@ -1555,6 +1555,7 @@ async function execute() {
       acceptedDigests: acceptedPolicyDigests,
       profiles: { [attempt.check_profile]: { ...profile, mandatoryProof: true, disputed: submission.dispute !== undefined, l1Profile: explicitL1,
         l1Default: attemptL1, visual: profile.visual,
+        ...(hc && { reviewPanel: { ...profile.reviewPanel, allowSameFamily: false } }),
       worker: attempt.bb_thread_id, task: attempt.task_id, worktree: tree, base: route.base, finish: route.finish,
       executor: attempt.executor ?? { provider: p.bb.provider, model: p.bb.model },
       arbiter: attemptArbiter,
@@ -1674,7 +1675,7 @@ async function execute() {
           try {
             if (attemptSignals.signal.aborted) throw attemptSignals.signal.reason;
             proofPlan = await proofPlanFor(binding, measured => { reviewRisk = measured; });
-            const adaptive = proofPlan.suite === 'full' ? null : await adaptiveLocalPlan(binding, trusted, { rawGit, route, root, attempt, eventBus });
+            const adaptive = proofPlan.high || proofPlan.suite === 'full' ? null : await adaptiveLocalPlan(binding, trusted, { rawGit, route, root, attempt, eventBus });
             const planned = adaptive ? { ...trusted, checks: adaptive.plan.syncChecks } : trusted;
             const stamp = result => adaptive && result !== null && typeof result === 'object'
               ? { ...result, adaptiveGate: adaptive.metadata } : result;
@@ -1715,7 +1716,7 @@ async function execute() {
           // снимается: ненастроенные phases ограничены только общим
           // deadline, а не чужим фазовым бюджетом.
           attemptSignals.leavePhase();
-          if (proofPlan === undefined) proofPlan = await proofPlanFor(handoff);
+          if (proofPlan === undefined) proofPlan = await proofPlanFor(handoff, measured => { reviewRisk = measured; });
           if (ab?.arm === 'foreman' || foreman) {
             if (diff === undefined) {
               diff = ab ? await inspectPilotDiff(ab, { git: rawGit, base: route.base, candidate: handoff.candidate_sha })
@@ -1922,7 +1923,7 @@ async function execute() {
       }
       checkRecoveredScope = false;
     }
-    const allowSameFamily = p.profiles?.[route.checkProfile]?.reviewPanel?.allowSameFamily === true;
+    const allowSameFamily = !hc && p.profiles?.[route.checkProfile]?.reviewPanel?.allowSameFamily === true;
     return tick({ route, state: bound.state, preflight, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
     release: releasePort, pilotPorts: installedPilotPorts(route), recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,

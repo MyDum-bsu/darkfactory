@@ -2,8 +2,11 @@
 // A focus index is optional. No size or parser fallback can remove a change.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, readlink, realpath, rename, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, rm, readFile, readlink, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { blastRadiusFromIndex, isSensitiveChange } from './blast-radius.mjs';
+import { buildSourceIndex } from './source-index.mjs';
 import { promisify } from 'node:util';
 import { focusIndex, reviewPages } from './review-focus.mjs';
 import { unpackExact } from './runtime.mjs';
@@ -71,6 +74,34 @@ export async function reviewDiffStats({ worktree, base_sha, candidate_sha }) {
     else changedLines += Number(match[1]) + Number(match[2]);
   }
   return { changedPaths, changedLines, binary };
+}
+
+export function needsPanel(risk) {
+  const report = risk?.blastRadius;
+  if (!Number.isSafeInteger(risk?.changedLines) || risk.changedLines < 0 ||
+      !['low', 'medium', 'high'].includes(report?.riskLevel) || !Array.isArray(report.changedPaths)) {
+    throw new ReviewDenied('review_panel_risk_missing');
+  }
+  return risk.changedLines > 300 || risk.binary || report.truncated || report.riskLevel === 'high' ||
+    report.changedPaths.some(isSensitiveChange);
+}
+
+// One authoritative graph at the candidate, even during a checkpoint
+// restart. Do not inspect imports in the mutable worker checkout.
+export async function withReviewRisk(binding, inspect = risk => risk) {
+  const { changedLines, changedPaths, binary } = await reviewDiffStats(binding);
+  const scratch = await mkdtemp(join(tmpdir(), 'subject-risk-'));
+  try {
+    const repoRoot = join(scratch, 'tree');
+    await mkdir(repoRoot);
+    await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), repoRoot);
+    const index = buildSourceIndex(repoRoot);
+    const blastRadius = blastRadiusFromIndex(index, changedPaths);
+    // A second change can have an affected test even when a deletion, data
+    // file or unusual Git path is invisible to the candidate import graph.
+    const unindexed = changedPaths.some(p => !index.importsByFile.has(p) || p.trim() !== p || /[\\\0-\x1f]/.test(p));
+    return await inspect({ changedLines, binary, blastRadius, unindexed }, repoRoot, changedPaths);
+  } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
 // Симлинки распакованного снимка обязаны резолвиться строго внутрь него:

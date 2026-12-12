@@ -260,7 +260,6 @@ async function diffSubject(job, root) {
   await git(worktree, 'merge-base', '--is-ancestor', base, head);
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'];
   const paths = (await git(worktree, ...diff, '--name-only', '-z', base, head, '--')).split('\0').filter(Boolean);
-  const risk = analyzeBlastRadius({ repoRoot: root, changedPaths: paths });
   const files = [];
   for (const path of paths.filter(isAnalyzableJsPath)) {
     const absolute = join(root, path);
@@ -277,7 +276,11 @@ async function diffSubject(job, root) {
         ...(baseSource !== null ? { baseSource } : {}) });
     }
   }
-  return { files, riskLevel: risk.truncated ? 'high' : risk.riskLevel };
+  // The standalone mutation CLI needs this classification. The controller
+  // has already measured this pair and requests mutation only at high risk.
+  return { files, get riskLevel() {
+    return analyzeBlastRadius({ repoRoot: root, changedPaths: paths }).riskLevel;
+  } };
 }
 
 // Only the trusted operator supplies the job, image and test list. Actual test

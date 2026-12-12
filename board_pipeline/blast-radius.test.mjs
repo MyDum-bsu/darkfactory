@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { analyzeBlastRadius, CORE_SENSITIVE_PATHS, extractImports, formatBlastRadiusSummary, writerProofHint, writerProofPlan, diffTestPlan } from './blast-radius.mjs';
+import { analyzeBlastRadius, isSensitiveChange, extractImports, formatBlastRadiusSummary, writerProofHint, writerProofPlan, diffTestPlan } from './blast-radius.mjs';
 
 test('writer needs an unambiguous property; opaque/core/schema plans cannot be narrowed by card text', () => {
   const block = c => '```invariant-spec\n' + JSON.stringify(c) + '\n```';
@@ -60,7 +60,7 @@ test('extracts Python modules without aliases, comments or docstring examples', 
   ['a.b', 'c', '.foo', '..pkg']);
 });
 
-test('JS cycles and mixed ESM/CJS/TS: two reverse hops, normalized roots, sorted unique results', t => {
+test('JS cycles and mixed ESM/CJS/TS: full reverse closure, normalized roots, sorted unique results', t => {
   const { analyze } = fixture(t, {
     'src/core.ts': "import './ui';", // back edge to first-hop importer
     'src/ui/index.js': "export * from '../core';",
@@ -73,8 +73,8 @@ test('JS cycles and mixed ESM/CJS/TS: two reverse hops, normalized roots, sorted
   const report = analyze([' src\\core.ts ', 'src/./core.ts', '', 'tests/own.txt']);
   assert.deepEqual(report, {
     changedPaths: ['src/core.ts', 'tests/own.txt'], directImporters: ['src/bridge.cjs', 'src/ui/index.js'],
-    transitiveDependents: ['spec/smoke.jsx', 'src/bridge.cjs', 'src/ui.test.tsx', 'src/ui/index.js'],
-    affectedTests: ['spec/smoke.jsx', 'src/ui.test.tsx', 'tests/own.txt'], riskLevel: 'medium', truncated: false,
+    transitiveDependents: ['spec/smoke.jsx', 'src/bridge.cjs', 'src/ui.test.tsx', 'src/ui/index.js', 'tests/third.js'],
+    affectedTests: ['spec/smoke.jsx', 'src/ui.test.tsx', 'tests/own.txt', 'tests/third.js'], riskLevel: 'medium', truncated: false,
   });
   assert.ok(Object.isFrozen(report));
   assert.deepEqual(analyze(['src/core.ts', 'src/bridge.cjs']).directImporters,
@@ -112,10 +112,15 @@ test('empty changes and sensitive-path risk do not require importers', t => {
     affectedTests: [], riskLevel: 'low', truncated: false });
   for (const name of ['acceptance.mjs', 'controller.mjs', 'tamper-gate.mjs', 'scope-fence.mjs',
     'pi-guard.cjs', 'cmd-guard.mjs', 'agy-landlock.py', 'review-runner.mjs', 'review-evidence.mjs', 'review-focus.mjs']) {
-    assert.ok(CORE_SENSITIVE_PATHS.has('board_pipeline/' + name), name);
+    assert.ok(isSensitiveChange('board_pipeline/' + name), name);
   }
-  assert.ok(Object.isFrozen(CORE_SENSITIVE_PATHS));
-  for (const path of CORE_SENSITIVE_PATHS) assert.equal(analyze([path]).riskLevel, 'high');
+  for (const path of ['board_pipeline/new-port.mjs', 'src/authFlow.js', 'db/migrations/01.py',
+    'ops/factory-run.mjs', 'ops/local/slot.service.in', '.github/workflows/release.yml', 'db/bootstrap.sql']) {
+    const report = analyze([path]);
+    assert.equal(report.riskLevel, 'high', path);
+    assert.equal(diffTestPlan({ ...report, affectedTests: ['one.test.js'] }).suite, 'full', path);
+  }
+  assert.equal(isSensitiveChange('src/author.js'), false);
   const many = Array.from({ length: 11 }, (_, i) => `${i}.js`);
   assert.equal(analyze(many.slice(1)).riskLevel, 'low');
   assert.equal(analyze(many).riskLevel, 'high');

@@ -1,17 +1,14 @@
 // L2 panel policy belongs to the operator profile, never to card labels or
 // model output. Every seat uses the existing isolated, transcript-attested port.
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { analyzeBlastRadius, CORE_SENSITIVE_PATHS } from './blast-radius.mjs';
-import { unpackExact } from './runtime.mjs';
+import { needsPanel, withReviewRisk } from './review-evidence.mjs';
+export { needsPanel } from './review-evidence.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { isolatedDevinReviewRunner } from './devin-review.mjs';
 import { applySeverityGating, deferReviewSidecar, DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC,
   isAgyReview, isDevinReview, isLegacyPiReview, isSubscriptionPiReview, NEON_CRITIC, NEON_ISOLATION,
   normalizeSeverity, OPUS_ARBITER, partitionFindingsBySeverity, reviewPanelPolicy, ZCODE_PI_CRITIC } from './review-policy.mjs';
 import { executorFamily, hasValidFinding, isolatedArbiterRunner, isolatedPiReviewRunner, l2CriticSpec, measuredReviewCall,
-  ReviewDenied, reviewDiffStats } from './review-runner.mjs';
+  ReviewDenied } from './review-runner.mjs';
 import { canonicalJson } from './subject.mjs';
 import { sumUsages } from './telemetry.mjs';
 import { assertTriadIndependent, DEFAULT_ARBITER, hasDodViolation, maxHarmOf, resolveArbitration } from './worker-selector.mjs';
@@ -19,26 +16,9 @@ import { assertTriadIndependent, DEFAULT_ARBITER, hasDodViolation, maxHarmOf, re
 const sha = /^[a-f0-9]{40}$/;
 const digest = /^[a-f0-9]{64}$/;
 const deny = reason => { throw new ReviewDenied(reason); };
-const panelCore = new Set(['board_pipeline/run-isolated.mjs', 'board_pipeline/daemon.mjs',
-  'board_pipeline/config-compiler.mjs', 'board_pipeline/review-policy.mjs', 'board_pipeline/review-panel.mjs']);
-function sensitivePath(path) {
-  if (CORE_SENSITIVE_PATHS.has(path) || panelCore.has(path)) return true;
-  const words = path.replace(/([a-z\d])([A-Z])/g, '$1-$2').replace(/([A-Z])([A-Z][a-z])/g, '$1-$2');
-  return /(?:^|[/_.-])(?:controller|security|oauth2?|auth(?:entication|orization|n|z)?|rls|dsp)(?:[/_.-]|$)/i.test(words);
-}
 // Only the compatibility planner has implicit historical reserves. HC must
 // satisfy the entire expanded width from the enrolled secondary list.
 const extraSeats = [OPUS_ARBITER, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
-
-export function needsPanel(risk) {
-  const report = risk?.blastRadius;
-  if (!Number.isSafeInteger(risk?.changedLines) || risk.changedLines < 0 ||
-      !['low', 'medium', 'high'].includes(report?.riskLevel) || !Array.isArray(report.changedPaths)) {
-    deny('review_panel_risk_missing');
-  }
-  return risk.changedLines > 300 || risk.binary || report.truncated || report.riskLevel === 'high' ||
-    report.changedPaths.some(sensitivePath);
-}
 
 const seatKey = s => `${s.provider}\0${s.model}`;
 const isApprovedCritic = s => isAgyReview(s) || isDevinReview(s) || isLegacyPiReview(s) || isSubscriptionPiReview(s);
@@ -166,19 +146,6 @@ function checkReceipt(receipt, binding, seat) {
       receipt.verdict !== verdicts[receipt.status] || !Array.isArray(receipt.findings)) deny('review_panel_receipt_invalid');
 }
 
-async function measureRisk(binding) {
-  const { changedLines, changedPaths, binary } = await reviewDiffStats(binding);
-  // Analyze imports at the reviewed revision, not an untracked file, newer
-  // checkout or symlink in the live worker directory.
-  const scratch = await mkdtemp(join(tmpdir(), 'board-panel-risk-'));
-  try {
-    const repoRoot = join(scratch, 'tree');
-    await mkdir(repoRoot);
-    await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), repoRoot);
-    return { changedLines, binary, blastRadius: analyzeBlastRadius({ repoRoot, changedPaths }) };
-  } finally { await rm(scratch, { recursive: true, force: true }); }
-}
-
 export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonReviewRunner,
   makeDevin = isolatedDevinReviewRunner, makePi = isolatedPiReviewRunner,
   makeArbiter = isolatedArbiterRunner, ...options } = {}) {
@@ -198,7 +165,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
     const prior = options.proofRisk;
     const measured = prior?.base === binding.base_sha && prior.candidate === binding.candidate_sha &&
       prior.worktree === binding.worktree ? prior.risk : null;
-    const risk = effective.mode === 'panel' ? undefined : measured ?? await measureRisk(binding);
+    const risk = effective.mode === 'panel' ? undefined : measured ?? await withReviewRisk(binding);
     const plan = { policy: effective, risk, primary: profile.review, executor, arbiter };
     const seats = options.hc ? planHcPanel({ ...plan, experiment: options.experiment }) : planReviewPanel(plan);
     const stop = new AbortController();

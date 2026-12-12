@@ -2,18 +2,15 @@ import { posix } from 'node:path';
 import { buildSourceIndex } from './source-index.mjs';
 export { extractImports, resolveLocalImports } from './source-index.mjs';
 
-export const CORE_SENSITIVE_PATHS = Object.freeze(new Set([
-  'board_pipeline/source-index.mjs', 'board_pipeline/blast-radius.mjs', 'board_pipeline/code-context.mjs',
-  'board_pipeline/acceptance.mjs', 'board_pipeline/controller.mjs',
-  'board_pipeline/tamper-gate.mjs', 'board_pipeline/scope-fence.mjs',
-  'board_pipeline/pi-guard.cjs', 'board_pipeline/cmd-guard.mjs',
-  'board_pipeline/agy-landlock.py', 'board_pipeline/review-runner.mjs', 'board_pipeline/review-evidence.mjs',
-  'board_pipeline/review-focus.mjs', 'board_pipeline/scope-lock.mjs', 'board_pipeline/scope-lock-scheduler.mjs',
-  'board_pipeline/run-isolated.mjs', 'board_pipeline/run-transport.mjs', 'board_pipeline/native-board.mjs',
-  'board_pipeline/mandatory-proof.mjs', 'board_pipeline/mutation-gate.mjs', 'board_pipeline/crap-gate.mjs',
-  'board_pipeline/worker-runtime.mjs', 'board_pipeline/worker-session-usage.mjs', 'board_pipeline/runtime.mjs',
-  'board_pipeline/review-policy.mjs', 'board_pipeline/review-panel.mjs', 'board_pipeline/devin-review.mjs',
-]));
+// Keep L1 selection, panel width and auto-approval on the same floor.
+// A new controller module inherits protection without a hand-updated list.
+export function isSensitiveChange(path) {
+  if (typeof path !== 'string' || !path || path.startsWith('board_pipeline/') ||
+      /(?:schema|migration)|\.sql$/i.test(path) || path.startsWith('.github/workflows/') ||
+      /^ops\/(?:factory-(?:run|dispatch)\.mjs|local\/[^/]+\.service(?:\.in)?)$/.test(path)) return true;
+  const words = path.replace(/([a-z\d])([A-Z])/g, '$1-$2').replace(/([A-Z])([A-Z][a-z])/g, '$1-$2');
+  return /(?:^|[/_.-])(?:controller|security|oauth2?|auth(?:entication|orization|n|z)?|rls|dsp)(?:[/_.-]|$)/i.test(words);
+}
 
 const TEST_PATH = /(^|\/)(tests?|__tests__|spec)\/|\.(test|spec)\.[a-z]+$|(^|\/)test_[^/]*\.py$|_test\.py$/;
 
@@ -40,8 +37,12 @@ export function blastRadiusFromIndex({ importersByFile: graph, truncated }, chan
     return next;
   }
   const direct = expand(changed);
-  expand(direct);
-  const high = truncated || changed.size > 10 || dependents.size >= 8 || [...changed].some(path => CORE_SENSITIVE_PATHS.has(path));
+  // Discover tests through the whole bounded graph. 'dependents' marks
+  // visited nodes, including every importer in a cycle. Only the compact
+  // prompt projection is limited to one hop.
+  let frontier = direct;
+  while (frontier.size) frontier = expand(frontier);
+  const high = truncated || changed.size > 10 || dependents.size >= 8 || [...changed].some(isSensitiveChange);
   const medium = direct.size >= 2 || dependents.size >= 3;
   return Object.freeze({
     changedPaths: sorted(changed), directImporters: sorted(direct), transitiveDependents: sorted(dependents),
@@ -86,7 +87,7 @@ export function writerProofHint(brief, plan, hasBlastSummary) {
 export function diffTestPlan(report, opaque = false) {
   const paths = report.changedPaths;
   const full = opaque || report.truncated || !paths.length || !report.affectedTests.length ||
-    paths.some(p => p.endsWith('/') || p.startsWith('board_pipeline/') || /(?:schema|migration)|\.sql$/i.test(p));
+    paths.some(p => isSensitiveChange(p) || p.endsWith('/'));
   return { suite: full ? 'full' : 'affected', affectedTests: report.affectedTests };
 }
 

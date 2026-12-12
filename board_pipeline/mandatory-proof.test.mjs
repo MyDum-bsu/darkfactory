@@ -582,3 +582,39 @@ test('summarizeMandatoryProofFailure summarizes l3_visual failures with bounded 
   assert.deepEqual(summarizeMandatoryProofFailure({ l3_visual: { ok: true, violations: [] } }), {});
   assert.deepEqual(summarizeMandatoryProofFailure({}), {});
 });
+
+test('affected L1 takes the full reverse closure at the reviewed SHA and widens when a deleted path has no graph', async t => {
+  const worktree = await mkdtemp(join(tmpdir(), 'proof-graph-'));
+  t.after(() => rm(worktree, { recursive: true, force: true }));
+  const git = async (...args) => (await exec('git', ['-C', worktree, '-c', 'core.hooksPath=/dev/null',
+    '-c', 'user.name=Fixture', '-c', 'user.email=proof@invalid', '-c', 'commit.gpgsign=false', ...args])).stdout.trim();
+  const put = (file, body) => writeFile(join(worktree, file), body);
+  const commit = async () => {
+    await git('add', '-A');
+    await git('commit', '-qm', 'fixture');
+    return git('rev-parse', 'HEAD');
+  };
+  await git('init', '-q');
+  await put('entry.js', 'export default 1');
+  await put('gone.js', 'export default 1');
+  await put('direct.test.js', "import './entry.js'");
+  await put('layer.js', "export * from './entry.js'");
+  await put('consumer.js', "import('./layer.js')");
+  await put('deep.test.js', "import './consumer.js'");
+  const base_sha = await commit();
+  await put('entry.js', 'export default 2');
+  const candidate_sha = await commit();
+  await rm(join(worktree, 'gone.js'));
+  const deleted = await commit();
+  await put('layer.js', 'uncommitted');
+  let measured;
+  const plan = await mandatoryProofModule.proofPlanFor({ base_sha, candidate_sha, worktree }, r => { measured = r; });
+  assert.deepEqual(plan.affectedTests, ['deep.test.js', 'direct.test.js']);
+  assert.equal(plan.suite, 'affected');
+  assert.equal(measured.risk.unindexed, false);
+  assert.equal(measured.candidate, candidate_sha);
+  assert.equal(measured.base, base_sha);
+  const mixed = await mandatoryProofModule.proofPlanFor({ base_sha, candidate_sha: deleted, worktree });
+  assert.deepEqual(mixed.affectedTests, plan.affectedTests);
+  assert.equal(mixed.suite, 'full');
+});

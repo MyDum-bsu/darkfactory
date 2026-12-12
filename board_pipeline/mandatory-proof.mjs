@@ -1,32 +1,22 @@
 // Trusted L1 orchestration. The worker supplies neither commands nor gate receipts.
-import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { lstat, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
+import { diffTestPlan } from './blast-radius.mjs';
 import { evaluateCrapGate, isAnalyzableJsPath, nodeTestArgv, withGateJob } from './crap-gate.mjs';
 import { evaluateL3VisualGate } from './l3-visual-gate.mjs';
 import { evaluateMutationGate } from './mutation-gate.mjs';
-import { needsPanel } from './review-panel.mjs';
-import { reviewDiffStats } from './review-runner.mjs';
-import { offlineDockerRunner, unpackExact } from './runtime.mjs';
+import { needsPanel, withReviewRisk } from './review-evidence.mjs';
+import { offlineDockerRunner } from './runtime.mjs';
 import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
 
 const fail = reason => { throw new Error(reason); };
-const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
 const isSafeNodeTest = p => typeof p === 'string' && !p.startsWith('-') &&
   /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]s$/.test(p) &&
   !p.split('/').some(seg => seg === '.' || seg === '..');
 
 export async function proofPlanFor(binding, onRisk) {
-  const { changedPaths, changedLines, binary } = await reviewDiffStats(binding);
-  const scratch = await mkdtemp(join(tmpdir(), 'proof-plan-'));
-  try {
-    const root = join(scratch, 'tree');
-    await mkdir(root);
-    await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), root);
-    const report = analyzeBlastRadius({ repoRoot: root, changedPaths });
-    const risk = { binary, changedLines, blastRadius: report };
-    const high = needsPanel(risk) || changedPaths.some(core);
+  return withReviewRisk(binding, async (risk, root, changedPaths) => {
+    const high = needsPanel(risk);
     onRisk?.({ base: binding.base_sha, candidate: binding.candidate_sha, worktree: binding.worktree, risk });
     const changedTestPaths = [];
     for (const p of changedPaths) {
@@ -36,8 +26,8 @@ export async function proofPlanFor(binding, onRisk) {
         if (st.isFile() && !st.isSymbolicLink()) changedTestPaths.push(p);
       } catch { /* deleted or absent in candidate */ }
     }
-    return { ...diffTestPlan(report, binary), changedPaths, changedTestPaths, high };
-  } finally { await rm(scratch, { recursive: true, force: true }); }
+    return { ...diffTestPlan(risk.blastRadius, risk.binary || risk.unindexed), changedPaths, changedTestPaths, high };
+  });
 }
 
 export async function approvedTests(profile, binding, git, plan, recipe) {
@@ -153,7 +143,7 @@ export async function mandatoryProof(binding, profile, io) {
         ? io.mutationConcurrency
         : resolveMutationConcurrency();
       proof.mutation = await measure((subject, run, inspect) =>
-        evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency }, run, inspect));
+        evaluateMutationGate({ files: subject.files, riskLevel: 'high', concurrency }, run, inspect));
     });
   }
   const models = plan.changedPaths.filter(p => p.endsWith('.tla'));
