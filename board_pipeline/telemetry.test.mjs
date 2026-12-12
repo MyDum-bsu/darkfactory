@@ -695,7 +695,8 @@ test('CLI: сводка по журналу — текст, --json, отсутс
   const text = await exec(process.execPath, [cli, journal]);
   assert.match(text.stdout, /VS-3 telemetry: 1 attempt/);
   assert.match(text.stdout, /Outcomes: done=1/);
-  assert.match(text.stdout, /critic: in 10 \/ out 2 \/ cached 0/);
+  assert.match(text.stdout, /critic: in 10 \/ out 2 \/ cached -/);
+  assert.equal(agg.tokens.critic.cached, null);
   // Fail-open: недоступный файл — пустой отчёт, а не сбой.
   const missing = await exec(process.execPath, [cli, join(journal, 'missing.jsonl')]);
   assert.match(missing.stdout, /0 attempts/);
@@ -1061,4 +1062,43 @@ test('mixed seats retain separate cache conventions, missing attempts and prepar
   assert.deepEqual(updated.usage_by_source.map(s => s.logical_input), [140, null, 268, null]);
   assert.equal(updated.cost, undefined);
   assert.doesNotMatch(JSON.stringify(updated), /do-not-store/);
+});
+
+test('journal report normalizes mixed seat input before a cache ratio and exposes missing coverage', () => {
+  const rec = createTelemetryRecorder();
+  const entry = row => JSON.stringify({ ...row, schema: 1, kind: 'attempt_summary', repo_id: 'lab' });
+  rec.recordPrepared('worker', 180);
+  rec.recordPrepared('critic', 210);
+  rec.recordUsage('worker', { input: 27, output: 6, cached: 105, cacheWrite: 5 }, 'pi_session_jsonl',
+    { provider: 'pi', model: 'writer' });
+  rec.recordUsage('critic', { input: 120, output: 18, cached: 80 }, 'devin_export', { provider: 'devin', model: 'first' });
+  rec.recordUsage('critic', { input: 10, output: 10, cached: 130, cacheWrite: 8 }, 'pi_stream',
+    { provider: 'pi', model: 'second' });
+  const first = entry(rec.summary());
+  const agg = aggregateTelemetry([first, first]);
+  const card = agg.scorecard;
+  assert.equal(card.cache_hit_pct, 310 / 400 * 100);
+  assert.equal(card.repos.lab.cache_hit_pct, card.cache_hit_pct);
+  assert.deepEqual(card.usage_by_source.map(g => g.logical_input), [264, 240, 296]);
+  assert.deepEqual(card.usage_by_source.map(g => g.cached), [200, 160, 260]);
+  assert.deepEqual(card.prepared, { worker: { bytes: 360, count: 2 }, critic: { bytes: 420, count: 2 } });
+  assert.match(formatTelemetryReport(agg), /pi\/second pi_stream logical-in=296 read=260 write=16/);
+  rec.recordUsage('critic', null, 'pi_stream', { provider: 'pi', model: 'second' });
+  const partial = aggregateTelemetry([first, entry(rec.summary())]).scorecard;
+  assert.equal(partial.cache_hit_pct, null);
+  assert.equal(partial.usage_by_source[2].logical_input, null);
+  assert.equal(partial.usage_by_source[2].missing, 1);
+  assert.equal(aggregateTelemetry([entry({ tokens: { critic: { source: 'agy_stream', input: 5, cached: 50 } } })])
+    .scorecard.cache_hit_pct, null);
+});
+
+test('later input never hides impossible provider counters or missing output', () => {
+  const rec = createTelemetryRecorder();
+  const seat = { provider: 'devin', model: 'swe-2-1-high' };
+  rec.recordUsage('critic', { input: 1, cached: 2 }, 'devin_export', seat);
+  rec.recordUsage('critic', { input: 100, cached: 12, output: 3 }, 'devin_export', seat);
+  const report = rec.summary();
+  assert.equal(report.usage_by_source[0].logical_input, null);
+  assert.equal(report.usage_by_source[0].incomplete_output, true);
+  assert.equal(report.cost, undefined);
 });

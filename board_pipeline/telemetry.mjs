@@ -6,6 +6,7 @@
 
 import { appendFile, lstat, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { addAccounting, addSample, hasUsageCounts, PREPARED_KINDS, sumTokens, summarizeAccounting, token } from './usage-accounting.mjs';
 
 export const TELEMETRY_SCHEMA = 1;
 
@@ -45,9 +46,6 @@ const NOTE_LIMIT = 16;
 // только вместе с квитанцией; не влезла — квитанция уходит без неё.
 const EMBED_LIMIT = 1000;
 
-// Токены принимаются только конечные неотрицательные числа; всё прочее —
-// null: явная недоступность вместо выдуманных цифр. Ноль — валидное значение.
-const token = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 const pick = (raw, keys) => {
   for (const key of keys) {
     const value = token(raw?.[key]);
@@ -74,10 +72,6 @@ export function normalizeUsage(raw) {
   return Object.values(usage).some(value => value !== null) ? usage : null;
 }
 
-// Суммирование токенов: null остаётся null, пока не появится число; числа
-// разных раундов/ходов складываются. `== null` ловит и undefined от `prev?.`
-// при первом вызове, иначе отсутствие поля превращается в выдуманный 0.
-const sumTokens = (a, b) => a == null && b == null ? null : (a ?? 0) + (b ?? 0);
 function mergeGauge(prev, usage, key, weight) {
   const a = prev?.[key], b = usage[key];
   if (a == null || b == null || a === b) return b ?? a;
@@ -225,11 +219,6 @@ function inferredBillingMode(role, spec, billingModes) {
     return 'subscription';
   }
   return 'metered_api';
-}
-
-function hasUsageCounts(usage) {
-  return usage !== null && typeof usage === 'object' &&
-    (Number.isFinite(usage.input) || Number.isFinite(usage.output) || Number.isFinite(usage.cached));
 }
 
 function estimatedRoleCost(spec, usage) {
@@ -543,43 +532,13 @@ export function formatTelemetrySummary(record) {
   return parts.join(' ');
 }
 
-// A role can use several models, even inside a single panel. Never divide
-// the mixed v1 totals or price them as the primary model. These are observed
-// counters. Missing invocations and unknown cache conventions stay explicit.
-function addSample(groups, role, spec, source, usage, ms) {
-  const provider = spec?.provider ?? null;
-  const model = spec?.model ?? null;
-  const key = JSON.stringify([role, source, provider, model]);
-  const basis = ['devin_export', 'devin_session_export'].includes(source) ? 'inclusive'
-    : ['pi_stream', 'pi_session_jsonl'].includes(source) ? 'separate' : 'unknown';
-  const row = groups.get(key) ?? { role, source, provider, model, basis, samples: 0, missing: 0,
-    input: null, output: null, cached: null, cache_write: null, elapsed_ms: null };
-  row.samples++;
-  row.elapsed_ms = sumTokens(row.elapsed_ms, token(ms));
-  if (!hasUsageCounts(usage)) row.missing++;
-  else {
-    row.input = sumTokens(row.input, usage.input);
-    row.output = sumTokens(row.output, usage.output);
-    // Legacy Pi session totals combine reads and writes. Pi stream usage
-    // and ATIF have distinct fields. Keep the new read count comparable.
-    const read = source === 'pi_session_jsonl' && usage.cached != null
-      ? usage.cached - (usage.cacheWrite ?? 0) : usage.cached;
-    row.cached = sumTokens(row.cached, token(read));
-    row.cache_write = sumTokens(row.cache_write, usage.cacheWrite);
-  }
-  row.logical_input = row.missing || row.input === null || basis === 'unknown' ? null
-    : basis === 'inclusive' ? (row.cached > row.input ? null : row.input)
-      : row.cached === null ? null : row.input + row.cached + (row.cache_write ?? 0);
-  groups.set(key, row);
-}
-
 // Preserve the legacy estimate for untyped readers. If measured seats cannot
 // be normalized, withhold an aggregate prediction rather than invent a bill.
 function measuredCost(samples, legacy) {
   if (!samples.length || samples.every(s => s.basis === 'unknown' && s.source === 'worker_output')) {
     return estimateDualCost(legacy);
   }
-  if (samples.some(s => s.logical_input === null || s.output === null || !s.provider || !s.model)) return null;
+  if (samples.some(s => s.logical_input === null || s.output === null || s.incomplete_output || s.incomplete_cache || !s.provider || !s.model)) return null;
   const models = {}, tokens = {};
   for (const [i, sample] of samples.entries()) {
     models[i] = { provider: sample.provider, model: sample.model };
@@ -784,7 +743,7 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
 
     recordPrepared(kind, bytes) {
       guarded(() => {
-        if (!['worker', 'fresh_rework', 'feedback', 'critic', 'arbiter'].includes(kind) ||
+        if (!PREPARED_KINDS.includes(kind) ||
             !Number.isSafeInteger(bytes) || bytes < 0) return;
         const old = prepared.get(kind);
         prepared.set(kind, { count: (old?.count ?? 0) + 1, bytes: (old?.bytes ?? 0) + bytes });
@@ -969,6 +928,7 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
 function emptyFactoryScorecardBucket() {
   return {
     attempts: 0, closed: 0, merged: 0, firstPass: 0,
+    groups: new Map(), prepared: {}, cacheIncomplete: false, legacyInput: 0, legacyCached: 0,
     rounds: [], totalMs: [], workerMs: [],
     tokens: Object.fromEntries(ROLES.map(role => [role,
       { attempts_with_usage: 0, input: null, output: null, cached: null }])),
@@ -985,6 +945,7 @@ function addFiniteCost(target, cost) {
 
 function addFactoryScorecardEntry(bucket, entry) {
   bucket.attempts += 1;
+  addAccounting(bucket, entry, ROLES);
   const closed = entry.open !== true;
   if (closed) {
     bucket.closed += 1;
@@ -1007,12 +968,6 @@ function addFactoryScorecardEntry(bucket, entry) {
 }
 
 function finalizeFactoryScorecardBucket(bucket) {
-  let input = null;
-  let cached = null;
-  for (const role of ROLES) {
-    input = sumTokens(input, bucket.tokens[role].input);
-    cached = sumTokens(cached, bucket.tokens[role].cached);
-  }
   return {
     attempts: bucket.attempts,
     merged: bucket.merged,
@@ -1021,7 +976,7 @@ function finalizeFactoryScorecardBucket(bucket) {
     median_total_ms: computeMedian(bucket.totalMs),
     median_worker_ms: computeMedian(bucket.workerMs),
     tokens: Object.fromEntries(ROLES.map(role => [role, { ...bucket.tokens[role] }])),
-    cache_hit_pct: input !== null && input > 0 && cached !== null ? cached / input * 100 : null,
+    ...summarizeAccounting(bucket),
     cost: { ...bucket.cost },
   };
 }
@@ -1067,11 +1022,9 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     for (const role of ROLES) {
       const usage = entry.tokens?.[role];
       if (hasUsageCounts(usage)) {
-        const slot = aggregate.tokens[role] ?? { attempts_with_usage: 0, input: 0, output: 0, cached: 0 };
+        const slot = aggregate.tokens[role] ?? { attempts_with_usage: 0, input: null, output: null, cached: null };
         slot.attempts_with_usage += 1;
-        slot.input += Number.isFinite(usage.input) ? usage.input : 0;
-        slot.output += Number.isFinite(usage.output) ? usage.output : 0;
-        slot.cached += Number.isFinite(usage.cached) ? usage.cached : 0;
+        for (const key of ['input', 'output', 'cached']) slot[key] = sumTokens(slot[key], token(usage[key]));
         aggregate.tokens[role] = slot;
       }
       const model = entry.models?.[role];
@@ -1167,14 +1120,24 @@ export function formatTelemetryReport(aggregate) {
     (rounds.open ? `, open=${rounds.open}` : ''));
   const tokenRoles = Object.entries(aggregate.tokens);
   if (tokenRoles.length) {
-    lines.push('Tokens (sum):');
+    lines.push('Raw counters (sum of observed fields, conventions vary by adapter):');
     for (const [role, slot] of tokenRoles) {
-      lines.push(`  ${role}: in ${slot.input} / out ${slot.output} / cached ${slot.cached}` +
+      lines.push(`  ${role}: in ${slot.input ?? '-'} / out ${slot.output ?? '-'} / cached ${slot.cached ?? '-'}` +
         ` (attempts with usage: ${slot.attempts_with_usage})`);
     }
   } else {
     lines.push('Tokens: unavailable (null — провайдер не отдал usage)');
   }
+  const groups = aggregate.scorecard?.usage_by_source ?? [];
+  if (groups.length) {
+    lines.push('Provider samples (logical input counts cache reads once, - means unknown):');
+    for (const g of groups) lines.push(`  ${g.role} ${g.provider ?? '-'}/${g.model ?? '-'} ${g.source ?? '-'}` +
+      ` logical-in=${g.logical_input ?? '-'} read=${g.incomplete_cache ? '-' : g.cached} write=${g.cache_write ?? '-'}` +
+      ` samples=${g.samples} missing=${g.missing}`);
+  }
+  const prepared = Object.entries(aggregate.scorecard?.prepared ?? {});
+  if (prepared.length) lines.push('Prepared prompt bytes: ' +
+    prepared.map(([kind, s]) => `${kind}=${s.bytes} (n=${s.count})`).join(', '));
   const models = Object.entries(aggregate.models);
   if (models.length) {
     lines.push(`Models: ${models.map(([role, slot]) =>
