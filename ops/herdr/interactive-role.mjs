@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ASTRA_MODEL, ASTRA_EFFORT } from '../../board_pipeline/astra-responses.mjs';
@@ -105,7 +106,6 @@ export async function interactiveLead(args, {
   const folder = join(home, '.local/bin');
   const launcher = join(folder, 'df-herdr-interactive');
   const codex = await program(join(folder, 'codex'));
-  const helper = env.DF_HERDR_RECOVERY === '1' ? await program(join(folder, 'df-herdr-resume')) : null;
   const ref = randomBytes(16).toString('hex');
   const release = await leadLock(home, cwd);
   let createdMs, recover, timer, polling, pending, stream, finished = false;
@@ -138,8 +138,13 @@ export async function interactiveLead(args, {
     await hc(['label', '--json', '--', address, 'darkfactory.role=lead', 'darkfactory.space=' + space,
       'darkfactory.registration=' + ref, 'herdr.space=' + space, 'herdr.tab=Lead']);
     if ((await read(true)).keep) deny();
-    if (helper) recover = recovery({ token, helper, call, hc, write,
-      binding: { ref, roleId: id, role: 'lead', address, createdMs, space, cwd, rebootQualified: true } });
+    // Core does not forward arbitrary client environment variables.
+    // Only the worker registry can opt this specific Lead into recovery.
+    if (role.recovery === 'osc7577') {
+      const helper = await program(join(folder, 'df-herdr-resume'));
+      recover = recovery({ token, helper, call, hc, write,
+        binding: { ref, roleId: id, role: 'lead', address, createdMs, space, cwd, rebootQualified: true } });
+    }
     const prompt = role.prompt.includes(ROLE_GUARD) ? role.prompt : ROLE_GUARD + '\n' + role.prompt;
     await report({ state: 'working', phase: 'start' });
     const child = start(codex, ['--no-daemon', '--model', ASTRA_MODEL, '--sandbox', 'read-only',
@@ -174,7 +179,17 @@ export async function interactiveLead(args, {
     stopObserving();
     await polling;
     if (recover) await recover.close();
-    await report(code === 0 ? { state: 'done', phase: 'exit' } : { state: 'error', phase: 'failed' });
+    // Core clears a program's status when its PTY exits. Confirm the last
+    // frame on the same live terminal before returning the child's exit code.
+    const final = code === 0 ? { state: 'done', phase: 'exit' } : { state: 'error', phase: 'failed' };
+    await report(final);
+    for (const pause of [0, 50, 150]) {
+      if (pause) await delay(pause);
+      const last = await read(true).catch(() => null);
+      if (!last) break;
+      if (last.reported === true && last.status?.app === 'dflead' && last.status.state === final.state) return code;
+    }
+    log('lead_final_status_unconfirmed');
     return code;
   } finally {
     stopObserving();

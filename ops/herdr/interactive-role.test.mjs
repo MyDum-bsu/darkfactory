@@ -19,10 +19,14 @@ test('Lead launch is an enrolled worker operation with no prompt or session in t
   assert.deepEqual(validateRoles(registry(role)), registry(role));
   assert.deepEqual(roleArgs(space, role).argv, ['__DF_WORKER_HOME__/.local/bin/df-herdr-interactive', 'demo', 's4']);
   assert.equal(roleArgs(space, role, true), null);
+  const enrolled = { ...role, recovery: 'osc7577' };
+  assert.deepEqual(validateRoles(registry(enrolled)), registry(enrolled));
+  assert.deepEqual(roleArgs(space, enrolled), roleArgs(space, role));
   for (const invalid of [{ machine: 'other' }, { id: '../s4' }, { name: 'Other' }, { folder: '/srv' }]) {
     assert.equal(roleArgs({ ...space, ...invalid }, role), null);
   }
   for (const invalid of [{ interactive: 'bin' }, { tabName: 'other' }, { allowContinue: true },
+    { recovery: true }, { recovery: 'shell' }, { recovery: 'osc7577', interactive: undefined },
     { machine: 'cloud-hub' }, { hibernateAfterMin: 60 }, { spaces: ['Demo', 'Other'] }]) {
     assert.throws(() => validateRoles(registry({ ...role, ...invalid })), /interactive/);
   }
@@ -32,7 +36,7 @@ test('Lead launch is an enrolled worker operation with no prompt or session in t
   assert.equal(roleArgs(space, { ...legacy, prompt }).argv.at(-1), prompt);
 });
 
-async function fixture(t) {
+async function fixture(t, config = {}) {
   const home = await mkdtemp(join(tmpdir(), 'lead-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cwd = join(home, 'demo'), folder = join(home, '.local/bin');
@@ -43,7 +47,7 @@ async function fixture(t) {
   await mkdir(cwd);
   // Non-executable contents and an injected event source. No actual model process.
   for (const bin of ['codex', 'df-herdr-resume']) await writeFile(join(folder, bin), '', { mode: 0o700 });
-  await writeFile(env.DF_HERDR_ROLES_PATH, JSON.stringify(registry({ ...role, folder: cwd })), { mode: 0o600 });
+  await writeFile(env.DF_HERDR_ROLES_PATH, JSON.stringify(registry({ ...role, ...config, folder: cwd })), { mode: 0o600 });
   await writeFile(docsPath, JSON.stringify({ 'herdr-app': { value: { spaces: [
     { id: 's4', repo_id: 'demo', name: 'Demo', folder: cwd },
   ] } } }));
@@ -54,7 +58,10 @@ async function fixture(t) {
     start(...args) { commands.push(args); return child; },
     write(frame) {
       frames.push(frame.toString());
-      if (frame.includes(']7501;')) row.status = { app: 'dflead' };
+      if (frame.includes(']7501;')) {
+        row.reported = true;
+        row.status = { app: 'dflead', state: /7501;state=([a-z]+)/.exec(frame)[1] };
+      }
       if (frame.includes(']7577;')) calls.push(frame.includes('clear=1') ? 'clear' : 'set');
     },
     async call(bin, args) {
@@ -89,6 +96,7 @@ async function until(predicate) {
 
 test('Lead binds the actual PTY and fresh read-only profile, refuses a concurrent launch and preserves real states', async t => {
   const x = await fixture(t);
+  x.options.env.DF_HERDR_RECOVERY = '1'; // A caller cannot opt in an unenrolled role.
   const result = x.run();
   try {
     await until(() => x.commands.length);
@@ -132,8 +140,7 @@ test('Lead denies a mismatched address, startup owner, folder or enrollment befo
 });
 
 test('only a qualified checkpoint arms Lead recovery, then planned end closes, disables and clears', async t => {
-  const x = await fixture(t);
-  x.options.env.DF_HERDR_RECOVERY = '1';
+  const x = await fixture(t, { recovery: 'osc7577' });
   const result = x.run();
   try {
     await until(() => x.commands.length);
@@ -146,6 +153,44 @@ test('only a qualified checkpoint arms Lead recovery, then planned end closes, d
   assert.equal(x.row.keep, false);
   assert.match(x.frames.at(-1), /state=error:app=dflead/);
   assert.doesNotMatch(x.frames.join(''), /private/);
+});
+
+test('enrolled recovery requires a Core-issued secret and excludes competing restart policies', async t => {
+  const x = await fixture(t, { recovery: 'osc7577' });
+  delete x.options.env.OSC7577_TOKEN;
+  await assert.rejects(x.run(), /resume_denied/);
+  assert.equal(x.row.keep, false);
+  assert.deepEqual(x.calls, ['off']);
+  assert.deepEqual(x.commands, []);
+  const y = await fixture(t, { recovery: 'osc7577', liveness: { autoRevive: true } });
+  await assert.rejects(y.run(), /autoRevive/);
+  assert.deepEqual(y.commands, []);
+  assert.deepEqual(y.calls, []);
+});
+
+test('Lead waits for Core readback of the final status, without treating failure as a new launch', async t => {
+  for (const lost of [false, true]) {
+    const x = await fixture(t);
+    const notices = [];
+    let reads = 0;
+    x.options.log = event => notices.push(event);
+    const call = x.options.call;
+    x.options.call = async (bin, args) => {
+      const result = await call(bin, args);
+      if (args[0] !== 'get' || result.status?.state !== 'done') return result;
+      reads++;
+      if (lost) return { ...result, pid: 0 };
+      if (reads === 1) return { ...result, status: { state: 'done', app: 'other' } };
+      return result;
+    };
+    const result = x.run();
+    await until(() => x.commands.length);
+    x.child.emit('exit', 0);
+    assert.equal(await result, 0);
+    assert.equal(reads, lost ? 1 : 2);
+    assert.equal(x.commands.length, 1);
+    assert.deepEqual(notices, lost ? ['lead_final_status_unconfirmed'] : []);
+  }
 });
 
 test('Lead observer invalidates on the local stream, reconnects once and only stops its own client', () => {

@@ -25,7 +25,7 @@ const PROMPT_CHARS = 4000;
 const ROOT_KEYS = new Set(['schemaVersion', 'roles']);
 const ROLE_KEYS = new Set([
   'id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'prompt', 'promptFile',
-  'allowContinue', 'hibernateAfterMin', 'liveness', 'interactive',
+  'allowContinue', 'hibernateAfterMin', 'liveness', 'interactive', 'recovery',
 ]);
 const LIVENESS_KEYS = new Set(['staleIdleMs', 'autoRevive', 'maxRestartsPerWindow']);
 
@@ -96,7 +96,8 @@ export function validateRoles(registry) {
   for (const [index, role] of registry.roles.entries()) {
     if (role && typeof role === 'object' && !Array.isArray(role) &&
         Object.hasOwn(role, 'liveness') && role.liveness !== undefined) {
-      normalizeLiveness(role.liveness, `roles.${index}.liveness`);
+      const policy = normalizeLiveness(role.liveness, `roles.${index}.liveness`);
+      if (role.interactive !== undefined && policy.autoRevive) throw invalid(`roles.${index}.liveness.autoRevive`);
     }
   }
   validateBaseRoles(stripLivenessForBase(registry));
@@ -223,7 +224,7 @@ export async function loadRoles(path, vars = {}) {
   for (const [index, rawRole] of raw.roles.entries()) {
     const field = `roles.${index}`;
     const role = {};
-    for (const key of ['id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'allowContinue', 'interactive']) {
+    for (const key of ['id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'allowContinue', 'interactive', 'recovery']) {
       if (rawRole[key] !== undefined) role[key] = substitute(rawRole[key], vars, `${field}.${key}`);
     }
     if (Object.hasOwn(rawRole, 'hibernateAfterMin')) {
