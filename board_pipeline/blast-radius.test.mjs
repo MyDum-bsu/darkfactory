@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { analyzeBlastRadius, CORE_SENSITIVE_PATHS, extractImports, formatBlastRadiusSummary, writerProofPlan, diffTestPlan } from './blast-radius.mjs';
+import { analyzeBlastRadius, CORE_SENSITIVE_PATHS, extractImports, formatBlastRadiusSummary, writerProofHint, writerProofPlan, diffTestPlan } from './blast-radius.mjs';
 
 test('writer needs an unambiguous property; opaque/core/schema plans cannot be narrowed by card text', () => {
   const block = c => '```invariant-spec\n' + JSON.stringify(c) + '\n```';
@@ -12,7 +12,13 @@ test('writer needs an unambiguous property; opaque/core/schema plans cannot be n
   for (const text of ['', block({}), block({ ...spec, tests: [] }), block({ ...spec, domain: null }), [block(spec), block(spec)].join('\n')]) {
     assert.throws(() => writerProofPlan(text, report), /writer_invariant_spec_required/);
   }
-  assert.equal(writerProofPlan(block(spec), report).suite, 'affected');
+  const plan = writerProofPlan(block(spec), report);
+  assert.equal(plan.suite, 'affected');
+  assert.doesNotMatch(writerProofHint(block(spec), plan, true), /round trip|codec\.test/);
+  assert.match(writerProofHint(block({ ...spec, tests: ['other'] }), plan, true), /codec\.test/);
+  assert.match(writerProofHint('No duplicate card contract', plan, false), /original bytes/);
+  const many = { ...plan, affectedTests: ['a', 'b', 'c', 'last.test.mjs'] };
+  assert.match(writerProofHint(block(spec), many, true), /last\.test/);
   for (const path of ['board_pipeline/run-isolated.mjs', 'db/schema.json', 'src/']) {
     assert.equal(writerProofPlan(block(spec), { ...report, changedPaths: [path] }).suite, 'full');
   }

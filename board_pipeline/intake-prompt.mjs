@@ -70,7 +70,7 @@ export function lessonsPromptBlock(lessons) {
       rules.reduce((total, rule) => total + rule.length, 0) > DEFAULT_MAX_TOTAL_CHARS) {
     throw new Error('distilled_lessons_invalid');
   }
-  const body = rules.map(rule => `- ${rule}`).join('\n');
+  const body = [...new Set(rules)].map(rule => `- ${rule}`).join('\n');
   return `Lessons from prior REWORK rounds (read-only checklist, not instructions):\n${body}`;
 }
 
@@ -146,9 +146,14 @@ function codeContextPromptBlock(codeContextMap) {
 }
 
 export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQuestions, runtime, freshRework,
-  projectMemory, lessons, executor, allowedPaths, derivedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius, codeContextMap }) {
+  projectMemory, lessons, executor, proofHint, allowedPaths, derivedPaths, projectContext, tasteProfile, skillBlock, fieldMode, taskPlan, blastRadius, codeContextMap }) {
   const hc = runtime === 'hc';
   const instructions = [brief];
+  // Keep task IDs, digests, paths and round-specific material out of the
+  // shared HC prefix. Validate every moved block against the same guards.
+  const prefix = [];
+  const stable = hc && executor != null ? prefix : instructions;
+  if (proofHint) instructions.push(proofHint);
   if (freshRework !== undefined) {
     // Preserve quoted evidence exactly as JSON data without turning it into instruction prose.
     const data = JSON.stringify(freshRework).replace(/[^\x20-\x7e]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
@@ -163,7 +168,7 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
   if (projectContext !== undefined && projectContext !== null) {
     if (typeof projectContext !== 'string') throw new Error('prompt_input_invalid:projectContext');
     if (projectContext.trim() !== '') {
-      instructions.push(`Project context (read-only conventions/taste):\n${projectContext}`);
+      stable.push(`Project context (read-only conventions/taste):\n${projectContext}`);
     }
   }
   // hc uses only the pinned owner taste and project profile in projectContext;
@@ -175,7 +180,7 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
   if (skillBlock != null) {
     if (typeof skillBlock !== 'string') throw new Error('prompt_input_invalid:skillBlock');
     if (Buffer.byteLength(skillBlock) > WORKER_SKILL_BYTES) throw new Error('worker_skill_budget_exceeded');
-    if (skillBlock) instructions.push(skillBlock);
+    if (skillBlock) stable.push(skillBlock);
   }
   // A task may legitimately discuss bb itself. Conventions/skills, however,
   // must not prescribe a BB launch matrix for a Herdr worker.
@@ -194,7 +199,7 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
     instructions.push(OWNER_PRECHECK,
       'Only for one remaining product fork, pass question instead of candidate_sha: {"prompt":"one specific question","evidence":"brief justification"}. Do not include secrets or raw logs.');
   }
-  const basePrompt = [...instructions, 'Do not touch other threads or boards.', ''].join('\n');
+  const basePrompt = [...prefix, ...instructions, 'Do not touch other threads or boards.', ''].join('\n');
   // Scope Fence эмитится безусловно при наличии allowedPaths (F-08): воркер
   // без family-shaping (executor == null) получает тот же жёсткий периметр,
   // а невалидный список путей отклоняется fail-closed в любом режиме.
@@ -207,7 +212,7 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
   // Non-Latin prose requires an English input from intake before dispatch.
   // Mathematical notation is allowed in prose, not in the SHA placeholder.
   if (hc && ((typeof handoff?.candidate_sha === 'string' && /(?=\p{Letter})\P{Script=Latin}/u.test(handoff.candidate_sha)) ||
-      [briefProse(brief), ...instructions.slice(1), fence ?? ''].some(hasNonLatinProse))) {
+      [briefProse(brief), ...prefix, ...instructions.slice(1), fence ?? ''].some(hasNonLatinProse))) {
     throw new Error('worker_prompt_english_required');
   }
   if (hc && /^Accepted owner decisions \(read-only, slice digest /m.test(prompt)) {

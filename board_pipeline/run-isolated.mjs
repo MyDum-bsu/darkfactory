@@ -8,7 +8,7 @@ import { parseArgs, promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { applyRoleRoutingOverride, canonicalPolicyPath, policyDigestFor, policySkillPaths } from './config-compiler.mjs';
-import { analyzeBlastRadius, writerProofPlan } from './blast-radius.mjs';
+import { analyzeBlastRadius, writerProofHint, writerProofPlan } from './blast-radius.mjs';
 import { buildCodeContextMap } from './code-context.mjs';
 import { mandatoryProof, proofPlanFor } from './mandatory-proof.mjs';
 import { acceptHeld, baseFieldPolicy } from './acceptance.mjs';
@@ -307,7 +307,7 @@ function hcProjectMemorySlice(slice, repoId) {
 }
 
 export async function attemptWorkerPrompt({ runtime, route, attempt, operatorBrief, reviewSpec,
-  currentLessons, activeProjectMemory, codeContextMap, ...inputs }) {
+  currentLessons, activeProjectMemory, codeContextMap, writerPlan, ...inputs }) {
   const { workerBrief, block } = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
   const hc = runtime === 'hc';
   // Fail-closed store errors (symlink, escape, dir mismatch, oversized)
@@ -331,8 +331,10 @@ export async function attemptWorkerPrompt({ runtime, route, attempt, operatorBri
   const projectContext = memoryBlock
     ? [inputs.projectContext, memoryBlock].filter(text => typeof text === 'string' && text.trim()).join('\n\n')
     : inputs.projectContext;
-  return workerIntakePrompt({ ...inputs, runtime, projectContext, codeContextMap,
-    brief: hc && block ? block : workerBrief, projectMemory,
+  const brief = hc && block ? block : workerBrief;
+  const proofHint = writerPlan && writerProofHint(brief, writerPlan, Boolean(inputs.blastRadius));
+  return workerIntakePrompt({ ...inputs, runtime, projectContext, codeContextMap, proofHint,
+    brief, projectMemory,
     lessons: lessons.length ? lessons : undefined });
 }
 
@@ -1184,37 +1186,39 @@ async function execute() {
     await port.guardTask?.(attempt.task_id, attempt.epoch);
     await ab?.assertOpen();
   };
-  const initialWorkerPrompt = async (attempt, common, operatorBrief) => {
-    const { allowedPaths } = common;
-    const { fieldPolicy } = await baseFieldPolicy({ ...attempt, ...await cardFieldInputs(attempt) });
-    const project = ab ? { skillBlock: ab.writer && ['Implementation skills (read-only):',
-      ...ab.writer.skills.map(skill => skill.text)].join('\n\n') } : await workerProjectInputs({
-      tree, base: attempt.base_sha, registry: workerRegistry, allowedPaths, ownerSkills });
-    const prospective = analyzeBlastRadius({ repoRoot: tree, changedPaths: allowedPaths ?? [] });
-    const codeContextMap = buildCodeContextMap({ repoRoot: tree, allowedPaths }).summary;
-    const briefText = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec }).workerBrief;
-    const writerPlan = writerProofPlan(briefText, prospective);
-    await saveState(join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`),
-      { base_sha: attempt.base_sha, spec_digest: attempt.spec_digest, ...writerPlan });
-    return attemptWorkerPrompt({ ...common, route, attempt, currentLessons, activeProjectMemory,
-      operatorBrief, reviewSpec, skillBlock: project.skillBlock,
-      projectContext: [ownerTaste, project.projectContext, `Pre-execution invariant and test plan: ${JSON.stringify(writerPlan)}`].filter(Boolean).join('\n\n'),
-      productQuestions: Boolean(ownerAnswers), fieldMode: fieldPolicy.fieldMode, taskPlan: fieldPolicy.taskPlan,
-      blastRadius: prospective, codeContextMap });
+  const writerPlanPath = attempt => join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`);
+  const readWriterPlan = async attempt => {
+    const plan = await readJson(writerPlanPath(attempt));
+    if (plan.base_sha !== attempt.base_sha || plan.spec_digest !== attempt.spec_digest) throw new Error('writer_plan_unbound');
+    return plan;
   };
   const prepareWorkerSpawn = async ({ attempt, handoff, execSpec, freshRework }) => {
     await assertPinned();
     await port.guardTask?.(attempt.task_id, attempt.epoch);
-    const common = { tree, handoffPath: handoffPath(attempt), handoff, executor: execSpec, runtime: workerRuntimeKind,
-      allowedPaths: await scopeFenceForAttempt(attempt), derivedPaths };
+    const allowedPaths = await scopeFenceForAttempt(attempt);
     const operatorBrief = pinned.inputs.get(brief).toString('utf8');
-    let prompt;
+    const { fieldPolicy } = await baseFieldPolicy({ ...attempt, ...await cardFieldInputs(attempt) });
+    const project = ab ? { skillBlock: ab.writer && ['Implementation skills (read-only):',
+      ...ab.writer.skills.map(skill => skill.text)].join('\n\n') } : await workerProjectInputs({
+      tree, base: attempt.base_sha, registry: workerRegistry, allowedPaths, ownerSkills });
+    let blastRadius, codeContextMap, writerPlan;
     if (freshRework) {
-      const spec = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
-      prompt = workerIntakePrompt({ ...common, brief: spec.block ?? spec.workerBrief, freshRework });
+      // No rescan of a mutable worker checkout or replay of old tool output.
+      writerPlan = await readWriterPlan(attempt);
     } else {
-      prompt = await initialWorkerPrompt(attempt, common, operatorBrief);
+      blastRadius = analyzeBlastRadius({ repoRoot: tree, changedPaths: allowedPaths ?? [] });
+      const map = buildCodeContextMap({ repoRoot: tree, allowedPaths, compact: true });
+      codeContextMap = map.summary + (map.truncated ? '\n(partial index)' : '');
+      const spec = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
+      writerPlan = writerProofPlan(spec.workerBrief, blastRadius);
+      await saveState(writerPlanPath(attempt), { base_sha: attempt.base_sha, spec_digest: attempt.spec_digest, ...writerPlan });
     }
+    const prompt = await attemptWorkerPrompt({ tree, handoffPath: handoffPath(attempt), handoff, executor: execSpec,
+      runtime: workerRuntimeKind, allowedPaths, derivedPaths, route, attempt, currentLessons, activeProjectMemory,
+      operatorBrief, reviewSpec, skillBlock: project.skillBlock, writerPlan, freshRework,
+      projectContext: [ownerTaste, project.projectContext].filter(Boolean).join('\n\n'),
+      productQuestions: Boolean(ownerAnswers), fieldMode: fieldPolicy.fieldMode, taskPlan: fieldPolicy.taskPlan,
+      blastRadius, codeContextMap });
     await mkdir(dirname(handoffPath(attempt)), { recursive: true, mode: 0o700 });
     const initial = join(root, `worker-${attempt.attempt_id}-${randomUUID()}.md`);
     await writeFile(initial, prompt, { mode: 0o600, flag: 'wx' });
@@ -1566,8 +1570,7 @@ async function execute() {
         catch (error) { if (error.code === 1) return { sha, ancestor: false }; throw error; }
         return { sha, ancestor: true };
       };
-      const writerPlan = await readJson(join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`));
-      if (writerPlan.base_sha !== attempt.base_sha || writerPlan.spec_digest !== attempt.spec_digest) throw new Error('writer_plan_unbound');
+      const writerPlan = await readWriterPlan(attempt);
       const initialBase = await freshBase(submission);
       if (!initialBase.ancestor) return { outcome: 'rework', reason: 'fresh_base_conflict', feedback: {
         reason: 'fresh_base_conflict', base_sha: initialBase.sha, directive: 'Rebase and submit the new clean SHA for verification.' } };

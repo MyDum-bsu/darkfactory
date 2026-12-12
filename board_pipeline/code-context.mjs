@@ -264,6 +264,7 @@ function orderedTargetAndNeighbors(seedFiles, importsByFile, importersByFile) {
 export function buildCodeContextMap({
   repoRoot,
   allowedPaths,
+  compact = false,
   maxFiles = DEFAULT_MAX_FILES,
   maxChars = DEFAULT_MAX_CHARS,
 } = {}) {
@@ -293,7 +294,9 @@ export function buildCodeContextMap({
   const seedFiles = [...readableFiles].filter(file => matchesAllowed(file, allowedEntries)).sort();
   if (seedFiles.length === 0) return emptyResult();
 
-  const ordered = orderedTargetAndNeighbors(seedFiles, importsByFile, importersByFile);
+  // Seed rows already name every direct importer and dependency. Listing
+  // every neighbor's own exports and edges expands the view to two hops.
+  const ordered = compact ? seedFiles : orderedTargetAndNeighbors(seedFiles, importsByFile, importersByFile);
   const lines = [];
   const filesIncluded = [];
   let usedChars = 0;

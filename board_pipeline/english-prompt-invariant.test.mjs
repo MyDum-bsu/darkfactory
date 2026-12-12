@@ -101,3 +101,47 @@ test('factory prompt sources contain no Cyrillic code outside the legacy feedbac
     }
   }
 });
+
+test('HC keeps pins before changing bytes without bypassing English, fence or lesson validation', () => {
+  const input = { runtime: 'hc', executor: { provider: 'acp-devin', model: 'swe-2-1-medium' },
+    projectContext: 'Stable rules', skillBlock: 'Stable skill', tree: '/candidate',
+    handoffPath: '/inbox/submission.json', handoff: { candidate_sha: '<full Git SHA>' }, allowedPaths: ['src/a.py'] };
+  const first = workerIntakePrompt({ ...input, brief: 'First verified spec' });
+  const next = workerIntakePrompt({ ...input, brief: 'Second verified spec', freshRework: { sha } });
+  assert.ok(first.indexOf(input.skillBlock) < first.indexOf('First verified spec'));
+  assert.equal(first.split('First verified spec')[0], next.split('Second verified spec')[0]);
+  for (const text of [first, next]) {
+    for (const pin of [input.projectContext, input.skillBlock, 'src/a.py', JSON.stringify(input.handoff)]) {
+      assert.equal(text.split(pin).length, 2);
+    }
+  }
+  assert.throws(() => workerIntakePrompt({ ...input, brief: 'Task', projectContext: '\u041d\u0435\u0442' }), /english_required/);
+  assert.throws(() => workerIntakePrompt({ ...input, brief: 'Task', lessons: [{ category: 'fake' }] }), /lessons_invalid/);
+});
+
+test('structured L2 feedback carries every blocker once, through the last line, with no critic session', async t => {
+  const root = await temporaryRoot(t);
+  const findings = Array.from({ length: 12 }, (_, i) => ({
+    severity: i ? 'P1' : 'P0', file: 'example.js', line: i + 1, input: 'case-' + i,
+    expected: 'expected-' + i, actual: 'x'.repeat(220) + 'tail-' + i,
+  }));
+  const excerpt = findings.map(f => `${f.file}:${f.line}: expected ${f.expected}, actual ${f.actual}`).join('\n').slice(0, 1400);
+  const text = await feedback(root, 'review_verdict:REVIEW_BLOCKED', { verdict: 'REVIEW_BLOCKED', findings,
+    excerpt, threadId: 'private-critic-reference', directive: 'Repair the invariant.' });
+  const data = JSON.parse(text.split('Receipt: ')[1].split('\n')[0]);
+  assert.equal(data.directive, 'Repair the invariant.');
+  assert.deepEqual(data.findings, findings);
+  assert.ok(!text.includes('private-critic-reference'));
+  assert.equal(text.split('tail-0').length, 2);
+});
+
+test('grouped tamper reports keep all locations and late, distinct violations', async t => {
+  const root = await temporaryRoot(t);
+  const violations = Array.from({ length: 30 }, (_, i) =>
+    ({ file: 'example.js', line: i + 1, kind: i === 29 ? 'secret_leak' : 'test_skipped' }));
+  const text = await feedback(root, 'tamper_gate_failed', { violations });
+  const data = JSON.parse(text.split('Receipt: ')[1].split('\n')[0]);
+  assert.equal(data.totalViolations, 30);
+  assert.deepEqual(data.violations.flatMap(({ lines, ...rest }) =>
+    lines.map(line => ({ ...rest, line }))), violations);
+});

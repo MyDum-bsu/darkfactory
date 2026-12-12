@@ -164,17 +164,35 @@ export function analyzeBlastRadius({ repoRoot = '.', changedPaths = [], maxFiles
 
 // The pre-execution contract is data in the digest-bound brief, never argv.
 // Every writer needs it; a directory fence is an opaque prospective diff.
-export function writerProofPlan(brief, report) {
+function writerInvariant(brief) {
   const blocks = [...String(brief).matchAll(/^```invariant-spec\s*\n([\s\S]*?)^```[ \t]*$/gm)];
   let contract;
   if (blocks.length === 1) try { contract = JSON.parse(blocks[0][1]); } catch { /* Reject below. */ }
   const text = v => typeof v === 'string' && !!v.trim();
   if (!text(contract?.property) || !text(contract.domain) || !text(contract.oracle) ||
       !Array.isArray(contract.tests) || !contract.tests.length || !contract.tests.every(text)) {
-    throw new Error('writer_invariant_spec_required');
+    return null;
   }
-  return { property: contract.property, domain: contract.domain, oracle: contract.oracle, tests: contract.tests,
-    ...diffTestPlan(report) };
+  return { property: contract.property, domain: contract.domain, oracle: contract.oracle, tests: contract.tests };
+}
+
+export function writerProofPlan(brief, report) {
+  const invariant = writerInvariant(brief);
+  if (!invariant) throw new Error('writer_invariant_spec_required');
+  return { ...invariant, ...diffTestPlan(report) };
+}
+
+// HC may receive just the card while the earlier validator saw a combined
+// operator brief. Preserve any absent or different proof fields verbatim.
+export function writerProofHint(brief, plan, hasBlastSummary) {
+  const { property, domain, oracle, tests, suite, affectedTests } = plan;
+  const proof = JSON.stringify({ property, domain, oracle, tests });
+  return [
+    JSON.stringify(writerInvariant(brief)) !== proof && 'Pinned invariant: ' + proof,
+    'Pre-execution test scope: ' + suite + '. The controller selects final L1 from the committed change.',
+    suite === 'affected' && (!hasBlastSummary || affectedTests.length > 3 ||
+      affectedTests.some(path => path.length > 80)) && 'Affected tests: ' + affectedTests.join(', '),
+  ].filter(Boolean).join('\n');
 }
 
 export function diffTestPlan(report, opaque = false) {
