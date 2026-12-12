@@ -89,6 +89,9 @@ test('analyzeWiring is deterministic on the real repository and formatArchitectu
   for (const entrypoint of [
     'board_pipeline/run-isolated.mjs',
     'ops/factory-run.mjs',
+    'ops/factory-dispatch.mjs',
+    'board_pipeline/resource-steward.mjs',
+    'board_pipeline/model-scorecard-report.mjs',
     'ops/control-room/aggregator.mjs',
     'ops/df-map.mjs',
     'ops/check-fleet.mjs',
@@ -97,7 +100,10 @@ test('analyzeWiring is deterministic on the real repository and formatArchitectu
     assert.equal(report.entrypoints.includes(entrypoint), true, entrypoint);
     assert.equal(report.wired.includes(entrypoint), true, entrypoint);
   }
-  assert.equal(report.wired.includes('board_pipeline/controller.mjs'), true);
+  for (const file of ['controller.mjs', 'dispatcher.mjs', 'teamlead-runner.mjs', 'ci-healer.mjs',
+    'agy-pre-tool.cjs', 'agy-tools.cjs', 'pi-guard.cjs', 'l0-pi-guard.mjs']) {
+    assert.ok(report.wired.includes('board_pipeline/' + file), file);
+  }
   assert.equal(report.wired.includes('board_pipeline/worker-runtime.mjs'), true);
   assert.equal(report.wired.includes('board_pipeline/workspace-budget.mjs'), true);
   assert.equal(report.wired.some(path => path.includes('.test.')), false);
@@ -112,4 +118,29 @@ test('analyzeWiring is deterministic on the real repository and formatArchitectu
   assert.match(markdown, /## Wiring inventory/);
   assert.match(markdown, /### Reverse leaks/);
   assert.match(markdown, /`board_pipeline\/run-isolated\.mjs`/);
+});
+
+test('service and script roots include literal CLI dependencies and exclude private state, examples and computed paths', t => {
+  const root = tempRepo(t);
+  writeModule(root, 'package.json', JSON.stringify({
+    scripts: { good: 'node ops/report.mjs --json', example: 'echo node ops/sample.mjs', bad: 'node --test ops/test.mjs' },
+  }));
+  writeModule(root, 'ops/local/watch.service.in',
+    '# ExecStart=node ops/sample.mjs\nExecStart=@NODE@ @REPO@/ops/check.mjs --config test\n');
+  writeModule(root, 'ops/check.mjs', "await import('./lazy.mjs'); require('./guard.cjs');");
+  writeModule(root, 'ops/report.mjs', [
+    "const child = new URL('./worker.cjs', import.meta.url);",
+    `const doc = "require('./sample.mjs')";`,
+    "new URL('./sample.mjs', another); import('./sample.mjs' + suffix);",
+    "loader.require('./sample.mjs'); // import('./sample.mjs')",
+  ].join('\n'));
+  for (const path of ['ops/lazy.mjs', 'ops/guard.cjs', 'ops/worker.cjs', 'ops/test.mjs', 'ops/sample.mjs',
+    'ops/token-bench/runners.mjs', '.board/candidate/source.mjs', '.audit-inputs/example.js']) {
+    writeModule(root, path, '');
+  }
+  const report = analyzeWiring(root);
+  assert.deepEqual(report.entrypoints, ['ops/check.mjs', 'ops/report.mjs']);
+  assert.deepEqual(report.wired, ['ops/check.mjs', 'ops/guard.cjs', 'ops/lazy.mjs', 'ops/report.mjs', 'ops/worker.cjs']);
+  assert.deepEqual(report.unwired, ['ops/sample.mjs', 'ops/test.mjs']);
+  assert.equal(report.productionFiles.length, 7);
 });

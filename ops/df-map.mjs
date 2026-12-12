@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// df-map — deterministic wiring census for the production ESM graph.
+// df-map — deterministic wiring census for the production module graph.
 // The library functions are pure filesystem readers; CLI effects are confined
 // to stdout and the explicitly requested generated document.
 
@@ -8,10 +8,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { posix } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { moduleReferences } from '../board_pipeline/source-index.mjs';
 
 const MODULE_EXTENSIONS = new Set(['.mjs', '.cjs', '.js']);
 const SKIPPED_DIRECTORIES = new Set([
   '.git',
+  '.board',
+  '.audit-inputs',
   'node_modules',
   'out',
   'review-jobs',
@@ -28,6 +31,8 @@ const FIXED_ENTRYPOINTS = Object.freeze([
   'ops/control-room/aggregator.mjs',
   'ops/control-room/df-herd.mjs',
   'ops/herdr/deploy-herdr.mjs',
+  // Copied into a control directory and invoked by the AGY pre-tool hook.
+  'board_pipeline/agy-pre-tool.cjs',
   'board_pipeline/daemon.mjs',
   'board_pipeline/run-isolated.mjs',
   'board_pipeline/run-release-watch.mjs',
@@ -37,6 +42,7 @@ const compareString = (left, right) => left < right ? -1 : left > right ? 1 : 0;
 const sortStrings = values => [...values].sort(compareString);
 
 function isProductionModule(path) {
+  if (path === 'ops/bench-token-efficiency.mjs' || path.startsWith('ops/token-bench/')) return false;
   const name = posix.basename(path);
   if (!MODULE_EXTENSIONS.has(posix.extname(name))) return false;
   if (/\.test\.[^/]+$/.test(name)) return false;
@@ -53,6 +59,7 @@ function countLines(source) {
 
 function walkModuleFiles(rootDir) {
   const files = [];
+  const manifests = new Map();
   const directories = new Set(['.']);
   const walk = relativeDirectory => {
     const absoluteDirectory = relativeDirectory === '.' ? rootDir : join(rootDir, relativeDirectory);
@@ -66,191 +73,19 @@ function walkModuleFiles(rootDir) {
         walk(relativePath);
       } else if (entry.isFile() && MODULE_EXTENSIONS.has(posix.extname(entry.name))) {
         files.push(relativePath);
+      } else if (entry.isFile() && (relativePath === 'package.json' ||
+          /^ops\/local\/[^/]+\.service(?:\.in)?$/.test(relativePath))) {
+        manifests.set(relativePath, join(rootDir, relativePath));
       }
     }
   };
   walk('.');
-  return { files: sortStrings(files), directories };
+  return { files: sortStrings(files), directories, manifests };
 }
 
-const identifierStart = character => /[A-Za-z_$]/.test(character ?? '');
-const identifierPart = character => /[A-Za-z0-9_$]/.test(character ?? '');
-
-function skipLineComment(source, index) {
-  const end = source.indexOf('\n', index + 2);
-  return end === -1 ? source.length : end + 1;
-}
-
-function skipBlockComment(source, index) {
-  const end = source.indexOf('*/', index + 2);
-  return end === -1 ? source.length : end + 2;
-}
-
-function skipComment(source, index) {
-  if (source[index] === '/' && source[index + 1] === '/') return skipLineComment(source, index);
-  if (source[index] === '/' && source[index + 1] === '*') return skipBlockComment(source, index);
-  return index;
-}
-
-function skipQuoted(source, index) {
-  const quote = source[index];
-  let cursor = index + 1;
-  while (cursor < source.length) {
-    if (source[cursor] === '\\') {
-      cursor += 2;
-      continue;
-    }
-    if (source[cursor] === quote) return cursor + 1;
-    cursor += 1;
-  }
-  return cursor;
-}
-
-function readSimpleString(source, index) {
-  const quote = source[index];
-  if (quote !== '\'' && quote !== '"') return null;
-  let value = '';
-  let cursor = index + 1;
-  while (cursor < source.length) {
-    if (source[cursor] === '\\') {
-      value += source[cursor + 1] ?? '';
-      cursor += 2;
-      continue;
-    }
-    if (source[cursor] === quote) return { value, end: cursor + 1 };
-    value += source[cursor];
-    cursor += 1;
-  }
-  return null;
-}
-
-function skipWhitespaceAndComments(source, index) {
-  let cursor = index;
-  for (;;) {
-    while (cursor < source.length && /\s/.test(source[cursor])) cursor += 1;
-    const afterComment = skipComment(source, cursor);
-    if (afterComment === cursor) return cursor;
-    cursor = afterComment;
-  }
-}
-
-function readIdentifier(source, index) {
-  if (!identifierStart(source[index])) return null;
-  let cursor = index + 1;
-  while (identifierPart(source[cursor])) cursor += 1;
-  return { word: source.slice(index, cursor), end: cursor };
-}
-
-function readImportSpecifier(source, start) {
-  let cursor = skipWhitespaceAndComments(source, start);
-  if (source[cursor] === '(' || source[cursor] === '.') return null;
-  if (source[cursor] === '\'' || source[cursor] === '"') return readSimpleString(source, cursor);
-  while (cursor < source.length) {
-    cursor = skipWhitespaceAndComments(source, cursor);
-    if (source[cursor] === ';' || cursor >= source.length) return null;
-    if (source[cursor] === '\'' || source[cursor] === '"' || source[cursor] === '`') {
-      cursor = skipQuoted(source, cursor);
-      continue;
-    }
-    const identifier = readIdentifier(source, cursor);
-    if (identifier) {
-      if (identifier.word === 'from') {
-        const afterFrom = skipWhitespaceAndComments(source, identifier.end);
-        return readSimpleString(source, afterFrom);
-      }
-      cursor = identifier.end;
-      continue;
-    }
-    cursor += 1;
-  }
-  return null;
-}
-
-function readExportSpecifier(source, start) {
-  let cursor = skipWhitespaceAndComments(source, start);
-  const first = source[cursor];
-  if (first !== '*' && first !== '{') return null;
-
-  if (first === '{') {
-    let depth = 0;
-    while (cursor < source.length) {
-      cursor = skipWhitespaceAndComments(source, cursor);
-      if (source[cursor] === '\'' || source[cursor] === '"' || source[cursor] === '`') {
-        cursor = skipQuoted(source, cursor);
-        continue;
-      }
-      if (source[cursor] === '{') depth += 1;
-      if (source[cursor] === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          cursor = skipWhitespaceAndComments(source, cursor + 1);
-          const keyword = readIdentifier(source, cursor);
-          if (keyword?.word !== 'from') return null;
-          cursor = skipWhitespaceAndComments(source, keyword.end);
-          return readSimpleString(source, cursor);
-        }
-      }
-      if (source[cursor] === ';' && depth <= 0) return null;
-      cursor += 1;
-    }
-    return null;
-  }
-
-  while (cursor < source.length) {
-    cursor = skipWhitespaceAndComments(source, cursor);
-    if (source[cursor] === ';') return null;
-    if (source[cursor] === '\'' || source[cursor] === '"' || source[cursor] === '`') {
-      cursor = skipQuoted(source, cursor);
-      continue;
-    }
-    const identifier = readIdentifier(source, cursor);
-    if (identifier) {
-      if (identifier.word === 'from') {
-        const afterFrom = skipWhitespaceAndComments(source, identifier.end);
-        return readSimpleString(source, afterFrom);
-      }
-      cursor = identifier.end;
-      continue;
-    }
-    cursor += 1;
-  }
-  return null;
-}
-
-function keywordCanStartHere(source, index) {
-  let cursor = index - 1;
-  while (cursor >= 0 && /\s/.test(source[cursor])) cursor -= 1;
-  return cursor < 0 || (source[cursor] !== '.' && !identifierPart(source[cursor]));
-}
-
-export function extractStaticSpecifiers(source) {
-  const specifiers = [];
-  let cursor = 0;
-  while (cursor < source.length) {
-    const commentEnd = skipComment(source, cursor);
-    if (commentEnd !== cursor) {
-      cursor = commentEnd;
-      continue;
-    }
-    if (source[cursor] === '\'' || source[cursor] === '"' || source[cursor] === '`') {
-      cursor = skipQuoted(source, cursor);
-      continue;
-    }
-    const identifier = readIdentifier(source, cursor);
-    if (identifier) {
-      if ((identifier.word === 'import' || identifier.word === 'export') && keywordCanStartHere(source, cursor)) {
-        const result = identifier.word === 'import'
-          ? readImportSpecifier(source, identifier.end)
-          : readExportSpecifier(source, identifier.end);
-        if (result?.value) specifiers.push(result.value);
-      }
-      cursor = identifier.end;
-      continue;
-    }
-    cursor += 1;
-  }
-  return specifiers;
-}
+// The impact scanner also sees literal require(), import() and module-relative
+// URLs. Computed paths and arbitrary shell commands remain outside this graph.
+export const extractStaticSpecifiers = moduleReferences;
 
 function resolveLogicalSpecifier(fromPath, specifier) {
   if (!specifier.startsWith('./') && !specifier.startsWith('../')) return null;
@@ -280,12 +115,30 @@ function resolveModuleSpecifier(fromPath, specifier, moduleFiles, directories) {
   };
 }
 
-function discoverEntrypoints(productionFiles) {
+function discoverEntrypoints(productionFiles, manifests) {
   const production = new Set(productionFiles);
   const entrypoints = new Set();
-  for (const path of FIXED_ENTRYPOINTS) if (production.has(path)) entrypoints.add(path);
+  function add(path) {
+    if (production.has(path)) entrypoints.add(path);
+  }
+  FIXED_ENTRYPOINTS.forEach(add);
   for (const path of productionFiles) {
-    if (/^ops\/df-[^/]*\.mjs$/.test(path)) entrypoints.add(path);
+    if (/^ops\/df-[^/]*\.mjs$/.test(path)) add(path);
+  }
+  // Read only regular files already discovered by the no-symlink walk.
+  // Never source unit files or execute commands from a manifest.
+  for (const [path, full] of manifests) {
+    const text = readFileSync(full, 'utf8');
+    if (path === 'package.json') {
+      for (const cmd of Object.values(JSON.parse(text)?.scripts ?? {})) {
+        if (typeof cmd === 'string') add(/^node\s+(?:\.\/)?([\w./-]+\.[cm]?js)(?:\s|$)/.exec(cmd)?.[1]);
+      }
+    } else {
+      for (const line of text.split(/\r?\n/)) {
+        if (!/^ExecStart(?:Pre|Post)?=/.test(line)) continue;
+        add(/(?:^|[\s"'/=])((?:ops|board_pipeline)\/[\w./-]+\.[cm]?js)(?=$|[\s"'])/.exec(line)?.[1]);
+      }
+    }
   }
   return sortStrings(entrypoints);
 }
@@ -305,11 +158,11 @@ function compareReverseLeak(left, right) {
 export function analyzeWiring(rootDir) {
   if (typeof rootDir !== 'string' || rootDir.length === 0) throw new Error('rootDir is required');
   const root = resolve(rootDir);
-  const { files: moduleFilesList, directories } = walkModuleFiles(root);
+  const { files: moduleFilesList, directories, manifests } = walkModuleFiles(root);
   const moduleFiles = new Set(moduleFilesList);
   const productionFiles = moduleFilesList.filter(isProductionModule);
   const productionSet = new Set(productionFiles);
-  const entrypoints = discoverEntrypoints(productionFiles);
+  const entrypoints = discoverEntrypoints(productionFiles, manifests);
 
   const edgeKeys = new Set();
   const edges = [];
@@ -514,7 +367,7 @@ export function formatArchitectureMarkdown(report) {
 
   return `# Architecture Wiring Census
 
-> Generated by \`node ops/df-map.mjs --write-doc\`. Do not edit manually; update the source wiring or the generator instead.
+> Generated by \`node ops/df-map.mjs --write-doc\`. Update the generator or the source wiring to change this document.
 
 ## Mermaid architecture diagram
 
@@ -522,7 +375,7 @@ export function formatArchitectureMarkdown(report) {
 ${mermaid.join('\n')}
 \`\`\`
 
-The diagram aggregates cross-category static ESM edges so cycles and fan-out remain readable. The inventory below is the exact deterministic census; test files and \`*-fixture.mjs\` files are excluded from production counts.
+The graph includes relative ESM, CommonJS, literal lazy imports and module-relative URLs. Roots include explicit CLI and hook files, direct Node package scripts and local service templates. Tests, test fixtures and the token replay harness are excluded. Reachability does not establish a live deployment. Check external callers and computed paths before deleting any unreached module.
 
 ## Wiring inventory
 
