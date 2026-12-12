@@ -546,7 +546,8 @@ test('fresh rework retires the bound writer before a guarded clean spawn, never 
     const fresh = { reason: 'review_verdict:REVIEW_BLOCKED', sha: 'a'.repeat(40), evidence: { findings: [{ actual: 'A', expected: 'B' }] } };
     const calls = [];
     const runtime = { probeAvailability: assert.fail, feedback: assert.fail, observe: assert.fail, resume: assert.fail,
-      retire: async input => { calls.push('retire'); assert.deepEqual(input, { runtimeId, taskId: '42', attemptId: 'one' }); },
+      retire: async input => { calls.push('retire'); assert.deepEqual(input, { runtimeId, taskId: '42', attemptId: 'one',
+        ...(kind === 'hc' ? { expectedCommand: 'pi' } : {}) }); },
       spawn: async input => { calls.push('spawn'); assert.equal(input.sessionId, undefined); return { runtimeId: input.runtimeId }; } };
     const transport = buildWorkerTransport({ kind, runtime, worktree: '/tree', policy: { bb: { provider: 'pi', model: 'test' } },
       guardRework: async a => { calls.push('guard'); assert.deepEqual(a, attempt); }, prepareFeedback: assert.fail,
@@ -1675,7 +1676,8 @@ test('run-isolated wiring pins subproc fail-closed gate, nonblocking handoff ope
   assert.match(source, /recoverySeq: controllerOptions\?\.recoverySeq \?\? 0/);
   // P1-6: зонд активной попытки и preflightFailed подключены к циклу демона.
   assert.match(source, /tick: runTick, eventBus, hasActiveAttempt/);
-  assert.match(source, /preflightFailed && !await state\.load\(\)/);
+  assert.match(source, /\(preflightFailed \|\| hc\) && !await state\.load\(\)/);
+  assert.match(source, /if \(preflightFailed\) return \{ phase: 'idle', reason: 'disk_preflight_failed' \};\s*assertHcRoles/);
   // P1-7/P2-1: отпечаток входов в binding маршрута и неизменный якорь writer.
   assert.match(source, /inputsDigest: pinnedInputsDigest/);
   assert.match(source, /roundWorkerElapsedMs/);
@@ -2508,7 +2510,8 @@ test('candidateResume: synthetic resumed thread IDs satisfy stopped-worker invar
   const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
   assert.match(source, /createResumableCandidateStore\(root\)/);
   assert.match(source, /candidateResume:\s*candidateResumePort/);
-  assert.match(source, /stopWorkerThreadSafe\(threadId, bb\.stop\)/);
+  assert.match(source, /stopWorkerThreadSafe\(threadId, async id =>/);
+  assert.match(source, /const owner = await savedWorker\(id\);\s*return owner \? bb\.stop\(id, owner\) : \{ stopped: false/);
   assert.match(source, /const bbTransport = createResumableBbTransport\(/);
   assert.match(source, /buildResumableWorkerTransport\(/);
   assert.match(source, /handleDaemonTick\(/);
@@ -3027,4 +3030,28 @@ test('fresh HC probe binds the controller launch label without resending or trus
   assert.equal((await probe()).status, 'unknown');
   assert.equal(launches, 1);
   assert.equal(retires, 1);
+});
+
+test('HC checkpoints require a bound terminal and cannot replay a private tail or re-meter the previous turn', async () => {
+  const attempt = { task_id: '300', attempt_id: 'checked', executor: { provider: 'acp-devin', model: 'swe-2-1-medium' } };
+  const runtimeId = deterministicRuntimeId('hc', attempt.task_id, attempt.attempt_id);
+  const probes = [];
+  let bound = true;
+  const transport = buildWorkerTransport({ kind: 'hc', policy: {}, prepareSpawn: assert.fail, prepareFeedback: assert.fail,
+    runtime: { probeAvailability: assert.fail, spawn: assert.fail, feedback: assert.fail, observe: async input => {
+      probes.push(input);
+      return { state: 'idle', tail: 'sensitive stdout', workerBoundEvidence: bound, usage: { input: 3 } };
+    } } });
+  const query = { runtimeId, attempt, after: 1 };
+  const first = await transport.observeTurn({ ...query, after: 0 });
+  assert.equal(first.tail, 'sensitive stdout');
+  assert.equal(probes[0].expectedCommand, 'devin');
+  assert.equal(await transport.observeTurn(query), undefined);
+  bound = false;
+  assert.equal(await transport.observeTurn({ ...query, after: 0, checkpoint: true }), undefined);
+  bound = true;
+  assert.deepEqual(await transport.observeTurn({ ...query, after: 0, checkpoint: true }), { turnSeq: 1, completed: true });
+  assert.equal(probes.at(-1).reconcile, true);
+  assert.equal(await transport.observeTurn({ ...query, checkpoint: true }), undefined,
+    'a checkpoint cannot advance the watermark on its own');
 });

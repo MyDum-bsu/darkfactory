@@ -437,8 +437,8 @@ function providerFailureEvidence(terminal, tail) {
 
 function hcAttestedFinished(terminal) {
   return terminal?.state === 'finished' ||
-    terminal?.finished_ms !== null && terminal?.finished_ms !== undefined ||
-    terminal?.exit_code !== null && terminal?.exit_code !== undefined ||
+    Number.isSafeInteger(terminal?.finished_ms) && terminal.finished_ms >= 0 ||
+    terminalExitCode(terminal) !== undefined ||
     terminal?.reason === 'killed';
 }
 
@@ -846,26 +846,27 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     });
   }
 
-  // Retire only an exited terminal or a confirmed replacement shell before reusing its name.
-  async function removeCrashedHcTerminal(runtimeId, owner) {
+  // Both recovery and fresh rework must retire the exact inspected PTY.
+  // HC rm itself refuses a running terminal. Only fresh rework may displace
+  // a live, bound worker. A finished PTY needs no signal.
+  async function retireHc(runtimeId, owner, fresh = false) {
     let terminal;
     try {
       terminal = await hc(['get', '--json', '--', runtimeId]);
     } catch (error) {
-      if (hcProbeNotFound(error, runtimeId)) return;
+      if (!fresh && hcProbeNotFound(error, runtimeId)) return;
       throw error;
     }
-    if (terminal?.error?.kind === 'not_found') return;
-    if (owner && (!boundHcTerminal(terminal, owner) || typeof terminal?.address !== 'string' ||
-        !(hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal)))) fail('worker_runtime_exists');
-    const terminalId = terminal?.address ?? runtimeId;
-    if (hcState(terminal) !== 'exited') {
-      if (!isRespawnedWorkerShell(terminal)) fail('worker_runtime_exists');
-      await stopHc(terminalId);
-    } else {
-      try { await stopHc(terminalId); } catch { /* An exited terminal may already be stopped. */ }
+    if (!fresh && terminal?.error?.kind === 'not_found') return;
+    if (!boundHcTerminal(terminal, owner) || typeof terminal.address !== 'string' || !terminal.address.trim()) {
+      fail(fresh ? 'fresh_rework_identity_invalid' : 'worker_runtime_exists');
     }
-    await hc(['rm', '--json', '--', terminalId], { timeout: 15_000 });
+    if (!hcAttestedFinished(terminal)) {
+      if (!fresh && !isRespawnedWorkerShell(terminal)) fail('worker_runtime_exists');
+      await stopHc(terminal.address);
+    }
+    await hc(['rm', '--json', '--', terminal.address], { timeout: 15_000 });
+    await meterPort.clear(runtimeId);
   }
 
   async function resumeWorker(rawInput) {
@@ -877,7 +878,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     if (kind === 'hc') {
       const bound = await bindSpace(input);
       if (input.runtimeId === undefined) return runHc(bound, built, { resumed: true });
-      await removeCrashedHcTerminal(input.runtimeId, rawInput.requireOwnerProof === true ? input : null);
+      await retireHc(input.runtimeId, { ...input, expectedCommand: built.command });
       // Cleanup involves several hc round trips. Don't reuse an ID that lost
       // its folder/name binding while waiting for the old terminal to retire.
       return runHc(await bindSpace(bound), built, { resumed: true });
@@ -944,13 +945,16 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       return Object.freeze({ state: 'exited', exitCode: 137, missing: true,
         ...(input.taskId === undefined ? {} : { workerStoppedEvidence: proved }) });
     }
-    if (input.reconcile && !boundHcTerminal(terminal, input)) return { workerBoundEvidence: false };
+    if ((input.reconcile || input.expectedCommand !== undefined) &&
+        !boundHcTerminal(terminal, input)) return { workerBoundEvidence: false };
     const state = hcState(terminal);
     if (state !== 'exited' && isRespawnedWorkerShell(terminal) &&
         (input.taskId === undefined || boundHcTerminal(terminal, input))) {
       // The worker is already gone even if the replacement shell races cleanup.
-      if (!input.reconcile) {
-        try { await stopHc(terminal.address ?? runtimeId); } catch { /* best effort */ }
+      if (!input.reconcile && boundHcTerminal(terminal, input) &&
+          runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) &&
+          typeof terminal.address === 'string' && terminal.address) {
+        try { await stopHc(terminal.address); } catch { /* best effort */ }
       }
       return Object.freeze({ state: 'exited', exitCode: 137, missing: true, respawnedShell: true,
         ...(input.taskId === undefined ? {} : {
@@ -959,7 +963,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
     let read = null;
     try {
-      const target = input.reconcile ? terminal.address : runtimeId;
+      const target = (input.reconcile || input.expectedCommand !== undefined) ? terminal.address : runtimeId;
       if (typeof target === 'string' && target) read = await hc(['read', '--json', '--lines', '40', '--', target]);
     } catch {
       read = null;
@@ -1052,11 +1056,44 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     return Object.freeze({ stopped: false, state: session.state });
   }
 
-  async function stop({ runtimeId } = {}) {
+  // A successful kill acknowledgement alone must never authorize resetting
+  // the worktree. Address the inspected PTY, then check the name again. This
+  // also reconciles a lost acknowledgement without sending another signal.
+  async function stopOwnedHc(runtimeId, owner) {
+    const unproved = { stopped: false, reason: 'hc_stop_unproved' };
+    if (owner.taskId === undefined || owner.attemptId === undefined ||
+        runtimeId !== deterministicRuntimeId('hc', owner.taskId, owner.attemptId)) return unproved;
+    const current = async () => {
+      try {
+        const row = await hc(['get', '--json', '--', runtimeId]);
+        if (!row || typeof row !== 'object') fail('hc_stop_probe_invalid');
+        return row;
+      }
+      catch (error) {
+        if (hcProbeNotFound(error, runtimeId)) return null;
+        throw error;
+      }
+    };
+    const first = await current();
+    if (first !== null) {
+      if (!boundHcTerminal(first, owner)) return unproved;
+      if (!hcAttestedFinished(first)) {
+        if (typeof first.address !== 'string' || !first.address.trim()) return unproved;
+        try { await stopHc(first.address); } catch { /* proof below */ }
+      }
+    }
+    const last = await current();
+    if (last !== null && (!first || last.address !== first.address ||
+        !boundHcTerminal(last, owner) || last.state === 'live' || !hcAttestedFinished(last))) return unproved;
+    const exitCode = terminalExitCode(last ?? first ?? {});
+    return { stopped: true, state: 'exited', ...(exitCode === undefined ? {} : { exitCode }) };
+  }
+
+  async function stop({ runtimeId, ...input } = {}) {
     const id = validateRuntimeId(runtimeId);
     if (kind === 'hc') {
-      const result = await stopHc(id);
-      await meterPort.clear(id);
+      const result = await stopOwnedHc(id, input);
+      if (result.stopped) await meterPort.clear(id);
       return result;
     }
     const session = sessions.get(id);
@@ -1082,7 +1119,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     }
   }
 
-  async function retire({ runtimeId, taskId, attemptId }) {
+  async function retire({ runtimeId, taskId, attemptId, expectedCommand }) {
     if (runtimeId !== deterministicRuntimeId(kind, taskId, attemptId)) fail('fresh_rework_identity_invalid');
     if (kind === 'subproc') {
       const session = sessions.get(runtimeId);
@@ -1090,11 +1127,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       if (!(await stopSubproc(session)).stopped) fail('fresh_rework_stop_unconfirmed');
       sessions.delete(runtimeId);
     } else {
-      const terminal = await hc(['get', '--json', '--', runtimeId]);
-      if (!boundHcTerminal(terminal, { taskId, attemptId }) || !terminal.address || typeof terminal.address !== 'string') fail('fresh_rework_identity_invalid');
-      if (!hcAttestedFinished(terminal)) await stopHc(terminal.address);
-      await hc(['rm', '--json', '--', terminal.address]); // hc rm accepts only a finished PTY.
-      await meterPort.clear(runtimeId);
+      await retireHc(runtimeId, { taskId, attemptId, expectedCommand }, true);
     }
   }
   return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, retire, resume: resumeWorker,

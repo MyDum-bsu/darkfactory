@@ -614,9 +614,9 @@ export function buildResumableWorkerTransport({ kind, runtime, bbTransport, ...r
   const transport = buildWorkerTransport({ kind, runtime: safeRuntime, bbTransport: safeBbTransport, ...rest });
   return Object.freeze({
     ...transport,
-    async stop(threadId) {
+    async stop(threadId, attempt) {
       if (isResumedCandidateThreadId(threadId)) return { stopped: true };
-      return transport.stop(threadId);
+      return transport.stop(threadId, attempt);
     },
     async freshRework(packet) {
       const attempt = packet?.attempt;
@@ -888,7 +888,6 @@ async function execute() {
   const reviewRoutes = await operatorFile(join(dirname(reviewGate), 'routes.json'));
   for (const file of Object.values(p.reviewSkillFiles ?? {})) await operatorFile(file);
   const reviewSetup = await operatorReviewSetup(p);
-  if (workerRuntimeKind === 'hc') assertHcRoles(p, { worker: p.bb, ...reviewSetup }, ab);
   if (reviewSetup.skills.some((skill, i) => p.reviewSkillFiles[skill] !== reviewSetup.skillPaths[i])) {
     throw new Error('review_skill_path_mismatch');
   }
@@ -1296,7 +1295,19 @@ async function execute() {
     // The daemon replaces this recorder after each card.
     telemetry: { phase: (...args) => telemetry.phase(...args), workerResume: (...args) => telemetry.workerResume(...args) } });
   let liveThreadId = null;
-  const stopWorkerThread = threadId => stopWorkerThreadSafe(threadId, bb.stop);
+  // A mutable HC name does not authorize stopping a writer during cleanup.
+  // Reconstruct the owner from the slot WAL even after a daemon restart.
+  const savedWorker = async threadId => {
+    const saved = await state.load();
+    if (!saved?.attemptId || !saved.taskId || saved.threadId !== threadId) return null;
+    return { task_id: saved.taskId, attempt_id: saved.attemptId, bb_thread_id: threadId,
+      executor: saved.executor ?? saved.triad?.worker ?? p.bb };
+  };
+  const stopWorkerThread = threadId => stopWorkerThreadSafe(threadId, async id => {
+    if (!hc) return bb.stop(id);
+    const owner = await savedWorker(id);
+    return owner ? bb.stop(id, owner) : { stopped: false, reason: 'stop_owner_missing' };
+  });
   let lastWorkerOutput = null;
   const finishTerminalWorker = async result => {
     const stopped = await stopWorkerThread(result?.threadId ?? liveThreadId);
@@ -1358,7 +1369,9 @@ async function execute() {
   } };
   async function stableCheckpoint(threadId, turnSeq) {
     await assertPinned();
-    const turn = await observedTurn(threadId, turnSeq - 1);
+    const owner = hc ? await savedWorker(threadId) : undefined;
+    if (hc && !owner) return null;
+    const turn = await observedTurn(threadId, turnSeq - 1, owner, hc);
     if (turn?.completed !== true || turn.turnSeq !== turnSeq ||
         await git('rev-parse', '--show-toplevel') !== tree ||
         await git('branch', '--show-current') !== p.profiles[route.checkProfile].branch ||
@@ -1878,8 +1891,11 @@ async function execute() {
     // Деградированный preflight гейтует только НОВЫЕ захваты: без записи
     // попытки тик пошёл бы в claim — пропускаем его, пока диск не восстановится.
     // Активная попытка тикается обычным путём и продолжает продлевать lease.
-    if (preflightFailed && !await state.load()) {
-      return { phase: 'idle', reason: 'disk_preflight_failed' };
+    // The kill switch wins over enrollment checks. Do not crash-loop a stopped
+    // daemon or strand a lease while looking at a future card's base triad.
+    if ((preflightFailed || hc) && !await state.load()) {
+      if (preflightFailed) return { phase: 'idle', reason: 'disk_preflight_failed' };
+      assertHcRoles(p, { worker: p.bb, ...reviewSetup }, ab);
     }
     const bound = await bindClaimBase({ route: enrolledRoute, dynamicBase: p.dynamicBase, state, git,
       legacyStaticBase: staticRoute ? enrolledRoute.base : undefined,

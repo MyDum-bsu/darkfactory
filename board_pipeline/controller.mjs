@@ -1483,7 +1483,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
             : null;
           if (reason) {
             if (typeof workerRuntime.stop === 'function') {
-              try { await workerRuntime.stop(record.threadId); } catch { /* best effort: stop never cancels the block */ }
+              try { await workerRuntime.stop(record.threadId, attempt); } catch { /* best effort: stop never cancels the block */ }
             }
             turnSeq = after;
             return stopWith(reason);
@@ -1548,7 +1548,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         }
         await save({ intent: { kind: 'stop_transient', attemptId: record.attemptId,
           epoch: record.epoch, threadId: record.threadId, turnSeq } });
-        const stopped = await workerRuntime.stop(record.threadId).catch(() => null);
+        const stopped = await workerRuntime.stop(record.threadId, attempt).catch(() => null);
         if (stopped?.stopped !== true) {
           return rejectTransientWithoutLegacy('transient_recovery_stop_unproved', turnSeq);
         }

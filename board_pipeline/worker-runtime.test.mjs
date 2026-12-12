@@ -341,7 +341,15 @@ test('hc retires only a confirmed live shell replacement for a labeled worker', 
     const observed = await createWorkerRuntime({ kind: 'hc', exec }).observe({ runtimeId: 'worker-name' });
     assert.deepEqual(observed, respawned ? { state: 'exited', exitCode: 137, missing: true, respawnedShell: true } :
       terminal.exit_code ? { state: 'exited', exitCode: 2 } : { state: 'working' }, JSON.stringify(terminal));
-    assert.deepEqual(calls.filter(c => c.argv[0] === 'kill').map(c => c.argv), respawned ? [['kill', '--json', '--', 't9']] : []);
+    assert.equal(calls.filter(c => c.argv[0] === 'kill').length, 0, 'unowned observation cannot signal a PTY');
+    if (respawned) {
+      const { taskId, attemptId } = SPAWN;
+      terminal.labels['darkfactory.task'] = taskId;
+      terminal.labels['darkfactory.attempt'] = attemptId;
+      const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+      await createWorkerRuntime({ kind: 'hc', exec }).observe({ runtimeId, taskId, attemptId });
+      assert.deepEqual(calls.filter(c => c.argv[0] === 'kill').map(c => c.argv), [['kill', '--json', '--', 't9']]);
+    }
   }
 });
 
@@ -406,11 +414,11 @@ test('hc feedback, observe and stop map CLI results to the runtime contract', as
   assert.deepEqual(await runtime.feedback({ runtimeId: 't7', message: 'fix the red test' }),
     { delivered: true, turn: 3, started: true, status: 'idle' });
   assert.deepEqual(await runtime.observe({ runtimeId: 't7' }), { state: 'blocked', turn: 3, tail: 'line 1\nline 2\n' });
-  assert.deepEqual(await runtime.stop({ runtimeId: 't7' }), { stopped: true, state: 'exited', exitCode: 0 });
+  assert.deepEqual(await runtime.stop({ runtimeId: 't7' }), { stopped: false, reason: 'hc_stop_unproved' });
   assert.deepEqual(calls[0].argv, ['send', '--json', '--', 't7', 'fix the red test']);
   assert.deepEqual(calls[1].argv, ['get', '--json', '--', 't7']);
   assert.deepEqual(calls[2].argv, ['read', '--json', '--lines', '40', '--', 't7']);
-  assert.deepEqual(calls[3].argv, ['kill', '--json', '--', 't7']);
+  assert.equal(calls.length, 3);
 });
 
 test('hc observe treats a finished terminal as exited even when its exit code is non-zero', async () => {
@@ -526,8 +534,11 @@ test('subproc devin spawn uses prompt files and permission flags instead of argv
   assert.equal(launches[0].argv.includes('large worker prompt'), false);
 });
 
+const oldHcTerminal = { state: 'finished', address: 't-old', labels: {
+  'darkfactory.executor': 'devin', 'darkfactory.task': SPAWN.taskId, 'darkfactory.attempt': SPAWN.attemptId } };
+
 test('runtime.resume launches an hc continuation with resume labels and a fresh runtime id', async () => {
-  const { calls, exec } = hcMock(async () => ({ stdout: JSON.stringify({ address: 't-resume', pid: 3210 }) }));
+  const { calls, exec } = hcMock(async (_, [op]) => ({ stdout: JSON.stringify(op === 'get' ? oldHcTerminal : { address: 't-resume', pid: 3210 }) }));
   const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'resume the WIP' });
   const resumed = await runtime.resume({ ...SPAWN, sessionId: 'ses-9', permissionMode: 'full' });
   assert.equal(resumed.transport, 'hc');
@@ -546,8 +557,7 @@ test('runtime.resume launches an hc continuation with resume labels and a fresh 
   const specifiedId = 'df-specified-abcdef1234';
   const specified = await runtime.resume({ ...SPAWN, runtimeId: specifiedId, sessionId: 'ses-9' });
   assert.equal(specified.runtimeId, specifiedId);
-  // Возобновление под занятым именем сначала зондирует и убирает мёртвый
-  // терминал (get/kill/rm), затем перезапускает — run остаётся тем же именем.
+  // Remove the bound finished terminal, then run under the same name.
   const runCalls = calls.filter(call => call.argv[0] === 'run');
   assert.equal(runCalls.length, 2);
   assert.deepEqual(runCalls[1].argv.slice(7, 9), ['--name', specifiedId]);
@@ -746,7 +756,7 @@ test('hc option separator protects positional ids and markdown rework text', asy
   assert.deepEqual(calls[0].argv, ['send', '--json', '--', 'df-task-0123456789', rework]);
   assert.deepEqual(calls[1].argv, ['get', '--json', '--', 'df-task-0123456789']);
   assert.deepEqual(calls[2].argv, ['read', '--json', '--lines', '40', '--', 'df-task-0123456789']);
-  assert.deepEqual(calls[3].argv, ['kill', '--json', '--', 'df-task-0123456789']);
+  assert.equal(calls.length, 3, 'unowned stop is refused before any HC effect');
 });
 
 test('deterministic runtime ids round-trip through hc --name and subproc sessions', async () => {
@@ -780,7 +790,7 @@ test('deterministic runtime ids round-trip through hc --name and subproc session
 
 test('hc resume under an existing runtimeId removes the dead terminal before re-running', async () => {
   const { calls, exec } = hcMock(async (command, argv) => {
-    if (argv[0] === 'get') return { stdout: JSON.stringify({ state: 'finished', exit_code: 9, reason: 'exited' }) };
+    if (argv[0] === 'get') return { stdout: JSON.stringify({ ...oldHcTerminal, exit_code: 9, reason: 'exited' }) };
     if (argv[0] === 'kill') return { stdout: JSON.stringify({ state: 'finished', exit_code: 9 }) };
     if (argv[0] === 'rm') return { stdout: JSON.stringify({ removed: 't-dead' }) };
     if (argv[0] === 'run') return { stdout: JSON.stringify({ address: 't-new', pid: 42 }) };
@@ -791,15 +801,12 @@ test('hc resume under an existing runtimeId removes the dead terminal before re-
   const resumed = await runtime.resume({ ...SPAWN, runtimeId, sessionId: 'ses-7' });
   assert.equal(resumed.runtimeId, runtimeId);
   assert.equal(resumed.terminalId, 't-new');
-  // Строгий порядок: зонд, идемпотентный kill, обязательный rm, затем run.
-  assert.deepEqual(calls.map(call => call.argv[0]), ['get', 'kill', 'rm', 'run']);
+  assert.deepEqual(calls.map(call => call.argv[0]), ['get', 'rm', 'run']);
   assert.deepEqual(calls[0].argv, ['get', '--json', '--', runtimeId]);
-  assert.deepEqual(calls[1].argv, ['kill', '--json', '--', runtimeId]);
-  assert.deepEqual(calls[2].argv, ['rm', '--json', '--', runtimeId]);
-  assert.deepEqual(calls[3].argv.slice(7, 9), ['--name', runtimeId]);
-  // sessionId проваливается в devin -r внутри терминала.
-  const separator = calls[3].argv.indexOf('--');
-  assert.deepEqual(calls[3].argv.slice(separator + 1), [...hcEnv, 'devin', '--process-model', 'in-process', '--model', 'swe-2-1-medium',
+  assert.deepEqual(calls[1].argv, ['rm', '--json', '--', 't-old']);
+  assert.deepEqual(calls[2].argv.slice(7, 9), ['--name', runtimeId]);
+  const separator = calls[2].argv.indexOf('--');
+  assert.deepEqual(calls[2].argv.slice(separator + 1), [...hcEnv, 'devin', '--process-model', 'in-process', '--model', 'swe-2-1-medium',
     '-r', 'ses-7', '--prompt-file', '/tmp/prompt.md']);
 });
 
@@ -807,7 +814,7 @@ test('hc resume stops and removes a live replacement shell before reusing the wo
   const runtimeId = 'df-3840-d0d63638ee';
   const { calls, exec } = hcMock(async (_, [op]) => ({ stdout: JSON.stringify(op === 'get' ?
     { state: 'live', keep: true, address: 't-old', argv: ['/bin/bash'],
-      foreground: { name: 'bash', argv: ['/bin/bash'] }, labels: { 'darkfactory.executor': 'devin' } } : op === 'run' ? { address: 't-new' } : {}) }));
+      foreground: { name: 'bash', argv: ['/bin/bash'] }, labels: oldHcTerminal.labels } : op === 'run' ? { address: 't-new' } : {}) }));
   const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
   const resumed = await runtime.resume({ ...SPAWN, runtimeId });
   assert.equal(resumed.terminalId, 't-new');
@@ -864,9 +871,9 @@ test('hc resume fails closed on an unconfirmed terminal probe instead of duplica
   assert.deepEqual(calls.map(call => call.argv[0]), ['get']);
 });
 
-test('hc resume tolerates a kill failure on a finished terminal but requires the removal', async () => {
+test('hc resume skips the kill on a finished terminal but requires the removal', async () => {
   const tolerate = hcMock(async (command, argv) => {
-    if (argv[0] === 'get') return { stdout: JSON.stringify({ state: 'finished', exit_code: 1 }) };
+    if (argv[0] === 'get') return { stdout: JSON.stringify({ ...oldHcTerminal, exit_code: 1 }) };
     if (argv[0] === 'kill') throw new Error('kill unsupported');
     if (argv[0] === 'rm') return { stdout: JSON.stringify({ removed: 't-dead' }) };
     if (argv[0] === 'run') return { stdout: JSON.stringify({ address: 't-new' }) };
@@ -877,7 +884,7 @@ test('hc resume tolerates a kill failure on a finished terminal but requires the
   assert.equal(resumed.terminalId, 't-new');
 
   const rmFails = hcMock(async (command, argv) => {
-    if (argv[0] === 'get') return { stdout: JSON.stringify({ state: 'finished', exit_code: 1 }) };
+    if (argv[0] === 'get') return { stdout: JSON.stringify({ ...oldHcTerminal, exit_code: 1 }) };
     if (argv[0] === 'kill') return { stdout: JSON.stringify({ state: 'finished' }) };
     if (argv[0] === 'rm') throw new Error('rm refused');
     if (argv[0] === 'run') return { stdout: JSON.stringify({ address: 't-dup' }) };
@@ -1882,4 +1889,60 @@ test('bound HC feedback uses the verified address and refuses a foreign owner or
   }
   assert.equal(calls.filter(c => c.argv[0] === 'send').length, 1);
   assert.equal(calls.filter(c => c.argv[0] === 'read').length, 0);
+});
+
+test('HC stop verifies the exact owner, kills only the inspected address and independently proves exit', async () => {
+  const { taskId, attemptId } = SPAWN;
+  const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+  const owner = { taskId, attemptId, runtimeId, expectedCommand: 'devin' };
+  const live = { address: '-inspected', state: 'live',
+    labels: { 'darkfactory.task': taskId, 'darkfactory.attempt': attemptId, 'darkfactory.executor': 'devin' } };
+  const finished = { ...live, state: 'finished', exit_code: 0 };
+  const foreign = { ...live, labels: { ...live.labels, 'darkfactory.attempt': 'other' } };
+  for (const [before, after, ok, kills, lost = false] of [
+    [live, finished, true, 1], [live, finished, true, 1, true], [finished, finished, true, 0],
+    [live, 'not_found', true, 1], ['not_found', 'not_found', true, 0],
+    ['not_found', live, false, 0], [live, live, false, 1], [live, live, false, 1, true],
+    [live, { ...finished, address: 'reused' }, false, 1],
+    [live, { ...finished, labels: foreign.labels }, false, 1],
+    [live, { ...live, state: 'other', exit_code: false, finished_ms: '' }, false, 1],
+    [foreign, finished, false, 0], [{ ...live, address: '' }, finished, false, 0],
+    [{ ...live, labels: { ...live.labels, 'darkfactory.executor': 'pi' } }, finished, false, 0],
+  ]) {
+    const snapshots = [before, after];
+    const { exec, calls } = hcMock(async (_, argv) => {
+      if (argv[0] === 'get') {
+        assert.deepEqual(argv, ['get', '--json', '--', runtimeId]);
+        const value = snapshots.shift();
+        if (value === 'not_found') throw new Error(value);
+        return { stdout: JSON.stringify(value) };
+      }
+      assert.deepEqual(argv, ['kill', '--json', '--', live.address]);
+      if (lost) throw new Error('reply dropped');
+      return { stdout: JSON.stringify(finished) };
+    });
+    const runtime = createWorkerRuntime({ kind: 'hc', exec });
+    const result = await runtime.stop(owner);
+    assert.equal(result.stopped, ok);
+    if (ok && after === finished) assert.deepEqual(result, { stopped: true, state: 'exited', exitCode: 0 });
+    assert.equal(calls.filter(c => c.argv[0] === 'kill').length, kills);
+    if (ok || kills) assert.equal(snapshots.length, 0, 'probe the name again after stopping');
+    const n = calls.length;
+    assert.equal((await runtime.stop({ ...owner, attemptId: 'other' })).stopped, false);
+    assert.equal(calls.length, n);
+  }
+});
+
+test('plain and named HC resume cannot remove a finished terminal belonging to another executor or attempt', async () => {
+  for (const sessionId of [undefined, 'session']) {
+    for (const labels of [undefined, { ...oldHcTerminal.labels, 'darkfactory.executor': 'pi' },
+      { ...oldHcTerminal.labels, 'darkfactory.attempt': 'other' }]) {
+      const { exec, calls } = hcMock(async () => ({ stdout: JSON.stringify({ ...oldHcTerminal, labels }) }));
+      const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'prompt' });
+      const runtimeId = deterministicRuntimeId('hc', SPAWN.taskId, SPAWN.attemptId);
+      await assert.rejects(runtime.resume({ ...SPAWN, runtimeId, sessionId }), /worker_runtime_exists/);
+      await assert.rejects(runtime.retire({ ...SPAWN, runtimeId, expectedCommand: 'devin' }), /fresh_rework_identity_invalid/);
+      assert.deepEqual(calls.map(c => c.argv[0]), ['get', 'get']);
+    }
+  }
 });

@@ -97,6 +97,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     if (!activity) {
       activity = { seenActive: false };
       turnActivity.set(runtimeId, activity);
+      if (turnActivity.size > 64) turnActivity.delete(turnActivity.keys().next().value);
     }
     return activity;
   };
@@ -146,7 +147,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       if (launchId !== undefined && !isFreshLaunchId(launchId)) throw new Error('worker_launch_id_invalid');
       if (kind === 'hc' && launchId) input.launchId = launchId;
       await guardRework(attempt);
-      await runtime.retire({ runtimeId, taskId: attempt.task_id, attemptId: attempt.attempt_id });
+      await runtime.retire({ runtimeId, ...(kind === 'hc' ? ownerOf(attempt)
+        : { taskId: attempt.task_id, attemptId: attempt.attempt_id }) });
       turnActivity.delete(runtimeId);
       await guardRework(attempt);
       const launch = () => runtime.spawn(input); // No session ID, --continue or prior transcript.
@@ -166,9 +168,10 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       const attempt = packet.attempt ?? packet;
       const runtimeId = attempt?.bb_thread_id ?? runtimeIdFor(attempt);
+      if (kind === 'hc' && runtimeId !== runtimeIdFor(attempt)) throw new Error('worker_runtime_id_mismatch');
       const input = await workerInput({ attempt, runtimeId, resume: true, reason: packet.reason,
         sessionId: packet.sessionId });
-      const launch = () => runtime.resume({ ...input, ...(packet.sessionId ? { requireOwnerProof: true } : {}) });
+      const launch = () => runtime.resume(input);
       const launched = typeof telemetry?.phase === 'function'
         ? await telemetry.phase('spawn', launch, { subject: attempt, worker: input.executor })
         : await launch();
@@ -179,12 +182,14 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       return { resumed: true, threadId: launched.runtimeId };
     },
-    async stop(runtimeId) {
+    async stop(runtimeId, attempt) {
       if (typeof runtime.stop !== 'function') {
         return { stopped: false, reason: 'runtime_stop_unavailable' };
       }
       try {
-        return await runtime.stop({ runtimeId });
+        const outcome = await runtime.stop({ runtimeId, ...(kind === 'hc' && attempt ? ownerOf(attempt) : {}) });
+        if (outcome?.stopped === true) turnActivity.delete(runtimeId);
+        return outcome;
       } catch (error) {
         return { stopped: false, reason: String(error?.message ?? error) };
       }
@@ -209,17 +214,30 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       return { confirmed: delivered?.delivered === true,
         ...(delivered?.started === false ? { notStarted: true } : {}) };
     },
-    async observeTurn({ runtimeId, after = 0, attempt } = {}) {
+    async observeTurn({ runtimeId, after = 0, attempt, checkpoint = false } = {}) {
       let observed;
       try {
         observed = await runtime.observe({ runtimeId,
           ...(kind === 'hc' && worktree && attempt ? { worktree } : {}),
-          ...(attempt?.task_id === undefined ? {} : { taskId: attempt.task_id }),
-          ...(attempt?.attempt_id === undefined ? {} : { attemptId: attempt.attempt_id }) });
+          ...(kind === 'hc' && attempt ? ownerOf(attempt) : {
+            ...(attempt?.task_id === undefined ? {} : { taskId: attempt.task_id }),
+            ...(attempt?.attempt_id === undefined ? {} : { attemptId: attempt.attempt_id }) }),
+          ...(checkpoint ? { reconcile: true } : {}) });
       } catch { observed = null; }
       if (!observed) return undefined;
+      if (kind === 'hc' && attempt && !observed.missing &&
+          (observed.workerBoundEvidence === false || (checkpoint && observed.workerBoundEvidence !== true))) {
+        return undefined;
+      }
       const terminal = ['idle', 'done', 'blocked', 'exited'].includes(observed.state);
       const activity = activityFor(runtimeId);
+      if (checkpoint) {
+        if (!terminal || observed.missing || !(observed.state === 'idle' || observed.state === 'done' ||
+            (observed.state === 'exited' && observed.exitCode === 0))) return undefined;
+        const turnSeq = Number.isSafeInteger(observed.turn) ? observed.turn :
+          activity.lastTurn?.after === after && activity.lastTurn.result.completed ? activity.lastTurn.result.turnSeq : null;
+        return turnSeq === after + 1 ? { completed: true, turnSeq } : undefined;
+      }
       if (!terminal) {
         if (observed.state === 'working') {
           activity.seenActive = true;
@@ -256,7 +274,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         // Новый ход после feedback так не подтверждается: memo не совпадает
         // по after, и свежая активность всё ещё требуется.
         const retained = activity.lastTurn;
-        if (attempt === undefined && retained !== undefined && retained.after === after) return retained.result;
+        if (attempt === undefined && retained?.after === after) return retained.result;
         return undefined;
       }
       const turnSeq = observedTurn ?? after + 1;
@@ -275,7 +293,9 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
         ...(observed.until === undefined ? {} : { until: observed.until }),
         ...(observed.retryAfterMs === undefined ? {} : { retryAfterMs: observed.retryAfterMs }),
         ...(observed.resetAtMs === undefined ? {} : { resetAtMs: observed.resetAtMs }) };
-      activity.lastTurn = { after, result };
+      // Checkpoints only need a sequence and completion bit. Do not
+      // retain private terminal output or resume IDs across queue cards.
+      activity.lastTurn = { after, result: attempt === undefined ? result : { turnSeq, completed } };
       return result;
     },
     async reconcileSpawn(attempt) {
@@ -731,10 +751,10 @@ export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, r
     }
     usageSink?.('worker', usage, typeof usage.source === 'string' && usage.source ? usage.source : 'worker_output');
   };
-  return async function observedTurn(threadId, after, attempt) {
+  return async function observedTurn(threadId, after, attempt, checkpoint = false) {
     if (workerRuntimeKind !== 'bb') {
-      const observed = await bb.observeTurn({ runtimeId: threadId, after, attempt });
-      if (observed !== undefined) forwardWorkerTelemetry(threadId, observed);
+      const observed = await bb.observeTurn({ runtimeId: threadId, after, attempt, ...(checkpoint && { checkpoint }) });
+      if (!checkpoint && observed !== undefined) forwardWorkerTelemetry(threadId, observed);
       return observed;
     }
     const { stdout } = await exec('bb', ['thread', 'show', threadId, '--json'], { timeout: 9000 });
@@ -772,7 +792,10 @@ export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, r
                 (latest === undefined || event.seq > latest)) latest = event.seq;
           }
         }
-        if (latest !== undefined && latest > since) activeEvidenceAfter.set(thread.id, latest);
+        if (latest !== undefined && latest > since) {
+          activeEvidenceAfter.set(thread.id, latest);
+          if (activeEvidenceAfter.size > 64) activeEvidenceAfter.delete(activeEvidenceAfter.keys().next().value);
+        }
         return { state: 'working', progress: workerProgress({ turn: latest }) };
       } catch {
         return { state: 'working', progress: {} };

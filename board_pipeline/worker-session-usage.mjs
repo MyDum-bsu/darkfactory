@@ -323,7 +323,7 @@ export function createHcUsageMeter({ usageRoot, extractSessionUsage, homeDir }) 
           usage = sample.usage;
           meterKey = sample.usageKey;
           // --export rewrites the full ATIF document after each turn.
-          await unlink(meter.file).catch(() => {});
+          await clearExport(runtimeId);
         }
       } else {
         // Provider conversation metadata is usable for measurement only.

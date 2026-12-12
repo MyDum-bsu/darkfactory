@@ -353,6 +353,11 @@ test('run-isolated --daemon: empty ticks, kill-switch stop and SIGTERM (real chi
     catch (error) { if (attempt === 5) throw error; await delay(300); }
   }
   const fx = await daemonFixture(t, url);
+  const cfg = JSON.parse(await readFile(fx.policy, 'utf8'));
+  cfg.arbiter = { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' };
+  cfg.profiles.pilot.reviewPanel = { preferredSecondarySeats: [
+    { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' }] };
+  await writeFile(fx.policy, JSON.stringify(cfg));
   await writeFile(fx.switchFile, 'run\n', { mode: 0o600 });
   assert.equal((await lstat(fx.switchFile)).mode & 0o777, 0o600);
   assert.equal((await lstat(fx.switchDir)).mode & 0o777, 0o700);
