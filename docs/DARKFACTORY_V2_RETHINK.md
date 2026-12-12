@@ -129,7 +129,7 @@ Run `node ops/df-map.mjs` for the census or pass `--write-doc` to regenerate the
 | v1.2, original analyzer | 243 | 34 | 141 | 101 | 534 | 37 |
 | v1.2, same new analyzer | 243 | 48 | 200 | 42 | 558 | 37 |
 | v2 after Phase 2 | 247 | 48 | 205 | 41 | 575 | 38 |
-| v2 after Phase 3 | 265 | 53 | 224 | 40 | 643 | 38 |
+| v2 after Phase 3 | 266 | 53 | 225 | 40 | 651 | 38 |
 
 The scan also counts `specs/tla/trace-validate.mjs`. The unreached column covers only `board_pipeline/` and `ops/`, which explains the one-file difference. All four reported zero reverse leaks. The 59-file change on identical input is a measurement bug in the old dead-code argument. Literal late imports, URL references, CLI roots, deployment templates and guards matter. Of 113 pipeline files in v1.2, 13 looked orphaned. After correcting the walk only `submit.mjs` and `teamlead-triage.mjs` were unconnected. The former offered an alternate write/acceptance surface. The latter is currently a tested parser without a production caller.
 
@@ -143,7 +143,7 @@ The scan also counts `specs/tla/trace-validate.mjs`. The unreached column covers
 | `worker-runtime.mjs` / `worker-selector.mjs` | 1,101 / 1,070 | 1,215 / 1,066 | Runtime identity, provider capability and model family can diverge. Separate historical recognition from eligibility to run today. |
 | `daemon.mjs` | 330 | 219 | Duplicated the scope lock registry. Keep the cross-process implementation in `scope-lock.mjs`. |
 | `mandatory-proof.mjs` | 290 | 290 | Risk, graph selection and proof had separate scans. Reuse the measured subject for the panel. |
-| `ops/factory-run.mjs` / `factory-dispatch.mjs` | 174 / 527 | 180 / 545 | Bad routing could burn a worker before failing. A dispatcher could churn an ambiguous slot. Preflight enrollment and quarantine per project. |
+| `ops/factory-run.mjs` / `factory-dispatch.mjs` | 174 / 527 | 180 / 505 | Bad routing could burn a worker before failing. A dispatcher could churn an ambiguous slot. Preflight enrollment and quarantine per project. |
 | `ops/df-map.mjs` | 611 | 469 | Parallel path-resolution grammar led to inconsistent impact and deletion decisions. Share import extraction. |
 
 The redesign shrinks some adapters and **adds** explicit checks and measurements. It has not finished decomposing the three main stateful files. Counting lines removed would reward moving the recovery obligations into a less visible script.
@@ -424,15 +424,19 @@ The reference SHA-256 of the complete JSON replay, including the trailing newlin
 
 ### Nine-slot policy cutover
 
-Run [the fleet migration](../ops/local/migrate-fleet-policies-v2.mjs) with the exact deployed compiler inputs and lock registry. The root contains `<id>/policy.json` or `<id>/operator/policy.json`. Supply `--state-root` for `daemon-state-fleet-<id>`, otherwise each slot uses `state/`. For a nonstandard layout use `--manifest` instead of `--state-root`, with an array of exactly nine unique `{id, policy, state}` records and absolute paths. Policies must remain inside the canonical root. Protect reports, manifests, credentials and backups outside Git.
+Run [the fleet migration](../ops/local/migrate-fleet-policies-v2.mjs) with the exact deployed compiler inputs, dispatcher YAML and controller lock registry. Use absolute paths. The [shared enrollment parser](../ops/fleet-registration.mjs) binds exactly nine policies to their registered repositories, channels, checkouts and state directories. It handles `<key>-op/policy.json` and `daemon-state-fleet-<id>` without assuming the two names match. Use a private canonical root containing the policies. Keep the YAML byte-for-byte stable, including formatting, and use the same registry through preview, apply and rollback. Protect reports, manifests, credentials and backups outside Git.
+
+For a deployment without dispatcher enrollment, use **one** alternative layout. With no layout flag the helper discovers `<id>/policy.json` or `<id>/operator/policy.json` and `<id>/state/`. Use `--state-root "$STATES"` to discover separate `daemon-state-fleet-<id>` directories, or `--manifest "$MANIFEST"` to give exactly nine unique `{id, policy, state}` records as a JSON array. These layouts lack the dispatcher YAML cross-check.
 
 ```sh
-node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --state-root "$STATES" --registry "$LOCKS" --dry-run
-node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --state-root "$STATES" --registry "$LOCKS" --apply --expect "$REVIEWED_PLAN_SHA256"
-node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --state-root "$STATES" --registry "$LOCKS" --dry-run
+node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --fleet-config "$FLEET_CONFIG" --registry "$LOCKS" --dry-run
+node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --fleet-config "$FLEET_CONFIG" --registry "$LOCKS" --apply --expect "$REVIEWED_PLAN_SHA256"
+node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --fleet-config "$FLEET_CONFIG" --registry "$LOCKS" --dry-run
 ```
 
 The first command is a preview. Apply only after approval, with all nine slots drained and admission fenced. Check each reported replacement, removed fixed digest, new v2 policy digest and file hash. Resolve incompatible external role files through their own reviewed cutover. The helper validates the compiler and review setup, takes the root and all nine controller state locks, journals original bytes privately, installs via per-file durable rename and revalidates all nine. An error triggers guarded recovery. A group of nine separate files has no single filesystem commit point. Keep admission fenced through a crash. Inspect `.df-v2-rollback.json`, use the same arguments with `--rollback --apply` if needed and refuse drift. A restored policy containing a retired model is for recovery only. It must pass the current gate before any launch.
+
+[Slot locks](../board_pipeline/slot.mjs) use the controller's own open file descriptions. A short `flock` process acquires each lock and exits. In one synthetic root-plus-nine run under host contention, acquiring ten locks took 3,094 ms with ten resident helpers (69,548 KiB of private dirty memory in the children) and 661 ms with zero resident helpers. Timing is illustrative. [Exclusion tests](../board_pipeline/slot.test.mjs) exercise external contenders, waiters, descriptor reuse, aliases and controller death.
 
 Require `changed=0` on the final preview. The helper never edits Board cards. Compare the actual changed digests with queued pins, migrate eligible labels with the existing reviewed path, then verify readback. Keep the previous and new SHA, ordered inputs, role bindings and private receipts together.
 
@@ -483,11 +487,11 @@ Implementation and verification commits grouped by review surface. The baseline 
 | [Accounting](../board_pipeline/usage-accounting.mjs) | `1ef1281e` worker counters, `28f92c84` seats, retries and arbiter, `db0303d4` comparable input and cache semantics, `dc961437` qualified journal windows |
 | [Wiring](../ops/df-map.mjs), [replay](../ops/bench-token-efficiency.mjs) and [retention](../ops/token-bench/audit.mjs) | `db4c6758` map roots, `9a83a830` paired replay, `c89f79ee` private census, `53806855` enrolled panels and prefix controls, `c02865dd` output and combined stress, `603e5453` observed packet use and extra turns |
 | [Conformance](../board_pipeline/conformance.test.mjs) | `70466343` align stale fixtures, `4704a42b` live profile smoke definitions, `dd8fdc79` deterministic lease-loss ordering, `cb516d0f` bounded TLC execution and outcome assertions |
-| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation, `85067366` separate observed tool streams from sessions |
-| [Astra defaults](../board_pipeline/model-retirement.test.mjs) | `ced5764e` runtime retirement checks and nine-slot migration, `0fcea4a3` Responses and positional updates |
-| [Board upgrade](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) | `e8be16d9` bounded settlement recovery and SDK qualification, `a80d0119` observer isolation and storage restore |
-| [Herdr](../board_pipeline/herdr-status-view.mjs) | `a9f3110e` role status and signed recovery, `d8e1910c` ambiguous input and stop evidence, `a36b1315` interactive Lead |
-| [Tool radar](../ops/tool-capability-radar.mjs) | `8f183768` normalized captures, upgrade alerts and durable proposal deltas |
+| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation, `85067366` separate observed tool streams from sessions, `2f014caf` operator entrypoints, `83b8e682` Phase 3 runbooks |
+| [Astra defaults](../board_pipeline/model-retirement.test.mjs) | `ced5764e` runtime retirement checks and nine-slot migration, `0fcea4a3` Responses and positional updates, `5c7f1a61` alias checks, `b614b7d1` dispatcher-bound enrollment |
+| [Board upgrade](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) | `e8be16d9` bounded settlement recovery and SDK qualification, `a80d0119` observer isolation and storage restore, `fe127616` keyed replay and schema checks |
+| [Herdr](../board_pipeline/herdr-status-view.mjs) | `a9f3110e` role status and signed recovery, `d8e1910c` ambiguous input and stop evidence, `a36b1315` interactive Lead, `7a40ef9a` attested turn accounting |
+| [Tool radar](../ops/tool-capability-radar.mjs) | `8f183768` normalized captures, upgrade alerts and durable proposal deltas, `657dfeb0` credentials and interrupted replay |
 | [Control Room](CONTROL_ROOM_TELEGRAM_PORT.md) | `4ac90f5a` credential isolation, `2052e054` transactional operations and delivery, `9d0f902e` exact terminal and input checks |
 | [Prompt and receipt safety](../ops/bench-token-efficiency.mjs) | `ff6a112d` bounded rework, `08619ca8` part coverage, `92b71c3b` partial reads, `a873be09` stress gates and cache decisions |
-| [Process reliability](../board_pipeline/resource-steward.mjs) | `cc4a8bec` orphan evidence, `2f487a6f` and `13b63483` watchdog ordering, `a7aa5080` shell-free intake, `58243a49` signal timing |
+| [Process reliability](../board_pipeline/resource-steward.mjs) | `cc4a8bec` orphan evidence, `2f487a6f` and `13b63483` watchdog ordering, `a7aa5080` shell-free intake, `58243a49` signal timing, `f50342d0` descriptor locks |

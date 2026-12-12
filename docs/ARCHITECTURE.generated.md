@@ -16,7 +16,7 @@ flowchart LR
     board_support["Board pipeline support<br/>107 modules"]
     ops_control["Control Room modules<br/>10 modules"]
     ops_local["Operator/local modules<br/>2 modules"]
-    ops_tools["Other ops modules<br/>44 modules"]
+    ops_tools["Other ops modules<br/>45 modules"]
   end
   entry_pipeline -->|8 static imports| core_pipeline
   entry_pipeline -->|47 static imports| board_support
@@ -25,7 +25,7 @@ flowchart LR
   entry_ops -->|49 static imports| board_support
   entry_ops -->|2 static imports| ops_control
   entry_ops -->|3 static imports| ops_local
-  entry_ops -->|39 static imports| ops_tools
+  entry_ops -->|41 static imports| ops_tools
   entry_control -->|1 static import| entry_ops
   entry_control -->|3 static imports| board_support
   entry_control -->|11 static imports| ops_control
@@ -37,8 +37,8 @@ flowchart LR
   ops_control -->|16 static imports| board_support
   ops_local -->|2 static imports| board_support
   ops_tools -->|1 static import| entry_ops
-  ops_tools -->|1 static import| core_pipeline
-  ops_tools -->|2 static imports| board_support
+  ops_tools -->|2 static imports| core_pipeline
+  ops_tools -->|5 static imports| board_support
   ops_tools -->|1 static import| ops_control
 ```
 
@@ -48,13 +48,13 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 
 | Metric | Count |
 |---|---:|
-| Production modules scanned | 265 |
+| Production modules scanned | 266 |
 | Entrypoints | 53 |
-| Wired production modules | 224 |
+| Wired production modules | 225 |
 | Unwired production modules under `board_pipeline/` and `ops/` | 40 |
 | `board_pipeline/` → `ops/` reverse leaks | 0 |
 | Production files over 700 LOC | 38 |
-| Static production graph edges | 643 |
+| Static production graph edges | 651 |
 
 ### Entrypoints (53)
 
@@ -112,7 +112,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/verify-board-compat.mjs`
 - `specs/tla/check.mjs`
 
-### Wired production modules (224)
+### Wired production modules (225)
 
 - `board_pipeline/ab-pilot.mjs`
 - `board_pipeline/acceptance.mjs`
@@ -286,6 +286,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 - `ops/factory-dispatch.mjs`
 - `ops/factory-enqueue.mjs`
 - `ops/factory-run.mjs`
+- `ops/fleet-registration.mjs`
 - `ops/herdr/app/mods/spaces/roles.js`
 - `ops/herdr/deploy-herdr.mjs`
 - `ops/herdr/interactive-role.mjs`
@@ -416,7 +417,7 @@ _None._
 | `ops/df-error-watchdog.mjs` | 842 |
 | `ops/df-sec-watch.mjs` | 800 |
 | `ops/factory-benchmark.mjs` | 925 |
-| `ops/factory-enqueue.mjs` | 735 |
+| `ops/factory-enqueue.mjs` | 757 |
 | `ops/herdr/app/mods/draft-guard/main.js` | 774 |
 | `ops/herdr/app/mods/factory-map/main.js` | 4346 |
 | `ops/herdr/app/mods/spaces/main.js` | 904 |
