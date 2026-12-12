@@ -60,11 +60,12 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
   }
   async function verify() {
     const bot = await call('getMe');
-    if (!bot?.is_bot || bot.id !== Number(config.botId) || bot.username?.toLowerCase() !== config.username) {
+    if (bot?.is_bot !== true || bot.id !== Number(config.botId) || typeof bot.username !== 'string'
+        || bot.username.toLowerCase() !== config.username) {
       throw Object.assign(new Error('wrong bot'), { code: 'identity_mismatch' });
     }
     const forum = await call('getChat', { chat_id });
-    if (forum?.id !== chat_id || forum.type !== 'supergroup' || !forum.is_forum) {
+    if (forum?.id !== chat_id || forum.type !== 'supergroup' || forum.is_forum !== true) {
       throw Object.assign(new Error('wrong forum'), { code: 'identity_mismatch' });
     }
     return bot;

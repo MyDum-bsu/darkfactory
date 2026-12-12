@@ -46,6 +46,7 @@ export function openState(path, config) {
     const active = db.prepare('SELECT body FROM ops_cards WHERE active=1 AND kind=?');
     const dirty = db.prepare('SELECT body FROM ops_cards WHERE dirty=1 ORDER BY rowid');
     const holds = db.prepare("SELECT body FROM ops_cards WHERE mid IS NULL AND json_type(body, '$.sending')='object'");
+    const holdId = card => digest({ key: card.key, sending: card.sending });
     function save(card) {
       const needsDelivery = !card.sending && (card.posted !== card.desired || (card.pin && !card.pinned));
       const r = upsert.run(card.key, card.kind, card.nonce ?? null, card.mid ?? null, +!card.done,
@@ -89,6 +90,19 @@ export function openState(path, config) {
       byMessage: id => parse(byMessage.get(id)),
       active: kind => active.all(kind).map(parse),
       holds: () => holds.all().map(parse),
+      // Operator-only recovery, under the same lock as the service. No chat
+      // command can requeue a send or release an ambiguous port operation.
+      listHolds: () => holds.all().map(parse).map(c => ({
+        kind: c.kind, since: new Date(c.sending.at).toISOString(), id: holdId(c), closed: !!c.done,
+      })),
+      confirmAbsent(id) {
+        const card = holds.all().map(parse).find(c => holdId(c) === id);
+        if (!card || card.intent || card.done || card.mid) return false;
+        card.confirmedAbsent = { id, at: Date.now() };
+        delete card.sending;
+        save(card);
+        return true;
+      },
       dirty: () => dirty.all().map(parse),
       close: () => db.close(),
     };

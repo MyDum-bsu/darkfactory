@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { configSource, loadConfig } from './config.mjs';
 import { acquireOwnerLock } from './owner-lock.mjs';
@@ -35,7 +36,14 @@ export async function main(env = process.env, args = []) {
       console.log('telegram_ops_v2_config_ok');
       return;
     }
-    if (args.length || typeof db !== 'string' || !isAbsolute(db)) throw new Error('invalid startup');
+    if (typeof db !== 'string' || !isAbsolute(db)) throw new Error('invalid startup');
+    if (args.length) {
+      const inspect = args.length === 1 && args[0] === '--holds';
+      const recover = args.length === 2 && args[0] === '--confirm-absent' && /^[0-9a-f]{64}$/.test(args[1]);
+      if (version !== '2' || (!inspect && !recover) || !existsSync(db + '.ops-v2.sqlite')) {
+        throw new Error('invalid recovery command');
+      }
+    }
   } catch {
     console.error('config_insecure_or_missing');
     process.exitCode = 78;
@@ -49,8 +57,14 @@ export async function main(env = process.env, args = []) {
     release = acquireOwnerLock(dirname(db));
     if (version === '2') {
       const { openState } = await import('./v2/state.mjs');
-      const { bridge } = await import('./v2/bridge.mjs');
       store = openState(db + '.ops-v2.sqlite', config);
+      if (args.length) {
+        if (args[0] === '--holds') console.log(JSON.stringify(store.listHolds()));
+        else if (store.confirmAbsent(args[1])) console.log('telegram_ops_v2_requeued');
+        else throw new Error('hold not eligible');
+        return;
+      }
+      const { bridge } = await import('./v2/bridge.mjs');
       await bridge({ config, state: store, signal: controller.signal }).run();
     } else {
       const { openStore } = await import('./store.mjs');

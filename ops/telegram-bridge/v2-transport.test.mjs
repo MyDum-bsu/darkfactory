@@ -89,6 +89,17 @@ test('ambiguous sends quarantine even through restart, 429 defers without blocki
   assert.ok(f.ctx.state.card('panel').sending);
   assert.equal(f.all('sendMessage').length, 2);
   assert.ok(f.events.includes('delivery_unknown'));
+  const [hold] = f.ctx.state.listHolds();
+  assert.deepEqual(Object.keys(hold).sort(), ['closed', 'id', 'kind', 'since']);
+  assert.equal(f.ctx.state.confirmAbsent('unknown'), false);
+  assert.equal(f.ctx.state.confirmAbsent(hold.id), true);
+  assert.equal(f.ctx.state.confirmAbsent(hold.id), false);
+  assert.equal(f.all('sendMessage').length, 2);
+  f.intercept = null;
+  f.restart();
+  await f.ctx.tg.flush();
+  assert.equal(f.all('sendMessage').length, 3);
+  assert.equal(f.ctx.state.listHolds().length, 0);
 });
 
 test('failed pin and unchanged edit never duplicate the cockpit across restart', async t => {
