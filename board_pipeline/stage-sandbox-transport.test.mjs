@@ -294,19 +294,28 @@ test('отменённый вызов не запускает модель; abor
   // Abort во время исполнения: сигнал передаётся раннеру, активный процесс
   // останавливается, отказ возвращается только после cleanup раннера.
   const live = new AbortController();
+  const entered = Promise.withResolvers(), cleanup = Promise.withResolvers();
   let seenSignal, cleaned = false;
   const transport = createStageSandboxTransport({ worktree, journal, piRoot, unpack,
     probeDocker: async () => true, worktreeFingerprintImpl: fp, signal: live.signal,
     dockerSandbox: async opts => {
       seenSignal = opts.signal;
+      entered.resolve();
       try {
-        await new Promise(resolve => setTimeout(resolve, 15_000));
+        await cleanup.promise;
         return { code: 0, stdout: 'T' };
       } finally { cleaned = true; }
     } });
   const pending = transport.observe(request(sol));
-  await new Promise(resolve => setTimeout(resolve, 30));
+  // Guarantee cancellation during the run, even on a busy host. Keep the
+  // runner open until the transport has had a chance to reject prematurely.
+  await Promise.race([entered.promise, pending]);
+  let settled = false;
+  pending.then(() => { settled = true; }, () => { settled = true; });
   live.abort(new Error('lease_lost'));
+  await new Promise(resolve => setImmediate(resolve));
+  cleanup.resolve();
+  assert.equal(settled, false, 'transport must wait for the runner to finish cleanup');
   await assert.rejects(pending, /lease_lost/);
   assert.equal(seenSignal, live.signal, 'signal передаётся в sandbox-раннер');
   assert.equal(cleaned, true, 'cleanup раннера завершён до отказа');
