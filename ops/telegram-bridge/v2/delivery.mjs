@@ -19,19 +19,26 @@ export function ownMessage(m, config, card) {
     && m.from?.id === Number(config.botId) && m.from.is_bot === true;
 }
 
+// Only editMessageText can inherit the optional topic flag from a previously
+// verified post. Explicit false/null, a different thread or sender still fail.
+function editReceipt(m, config, card) {
+  return m?.message_id === card.mid && ownMessage({ is_topic_message: true, ...m }, config, card);
+}
+
 // Only a reply to the actual bot post is proof of delivery. Re-edit before
-// trusting its keyboard or starting an operational clock.
+// trusting its keyboard. A recovered timed send stays manual for that offer.
 export function recoverReply(ctx, message) {
   const reply = message.reply_to_message;
   if (typeof reply?.text !== 'string' || reply.message_thread_id !== message.message_thread_id
       || !positive(reply.message_id) || ctx.state.byMessage(reply.message_id)) return false;
   const proof = digest(reply.text);
-  const matches = ctx.state.holds().filter(c => c.sending.proof === proof
+  const matches = ctx.state.holds().filter(c => c.previousMid !== reply.message_id && c.sending.proof === proof
     && reply.date >= Math.floor(c.sending.at / 1000) && ownMessage(reply, ctx.config, c));
   if (matches.length !== 1) return false;
   const [card] = matches;
   card.mid = reply.message_id;
   card.deliveredAt = ctx.now();
+  if (card.sending.clockFor) card.recoveredClockFor = card.sending.clockFor;
   delete card.sending;
   ctx.state.save(card);
   return true;
@@ -109,6 +116,7 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
       // Telegram has no idempotency key for sendMessage. A crash after this
       // point requires reconciliation, never a blind second copy.
       card.sending = { at: t, hash: card.desired, proof: digest(telegramText(card.message.text)) };
+      if (card.clockFor) card.sending.clockFor = card.clockFor;
       state.save(card);
     }
     try {
@@ -121,12 +129,16 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
           ? await call('sendMessage', { chat_id, message_thread_id: card.thread,
             disable_notification: card.silent, ...card.message })
           : await call('editMessageText', { chat_id, message_id: card.mid, ...card.message });
-        if (!ownMessage(sent, config, card) || (!create && sent.message_id !== card.mid)) {
-          throw new Error('unbound Telegram receipt');
-        }
+        const bound = create ? ownMessage(sent, config, card) && sent.message_id !== card.previousMid
+          : editReceipt(sent, config, card);
+        if (!bound) throw new Error('unbound Telegram receipt');
         if (create) {
           card.mid = sent.message_id;
           card.deliveredAt = now();
+          // Edits (including "not modified") never prove a notification.
+          if (card.clockFor && card.silent === false) {
+            card.offered = { binding: card.clockFor, at: card.deliveredAt, mid: card.mid };
+          }
           delete card.sending;
         }
         card.posted = card.desired;
@@ -142,12 +154,7 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
         log('delivery_unknown');
       }
     }
-    if (card.posted === card.desired) {
-      card.shownBinding = card.binding;
-      if (card.clockFor && card.offered?.binding !== card.clockFor) {
-        card.offered = { binding: card.clockFor, at: now() };
-      }
-    }
+    if (card.posted === card.desired) card.shownBinding = card.binding;
     state.save(card);
     return card;
   }

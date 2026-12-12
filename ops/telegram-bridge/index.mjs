@@ -38,8 +38,9 @@ export async function main(env = process.env, args = []) {
     }
     if (typeof db !== 'string' || !isAbsolute(db)) throw new Error('invalid startup');
     if (args.length) {
-      const inspect = args.length === 1 && args[0] === '--holds';
-      const recover = args.length === 2 && args[0] === '--confirm-absent' && /^[0-9a-f]{64}$/.test(args[1]);
+      const inspect = args.length === 1 && ['--holds', '--intents'].includes(args[0]);
+      const recover = args.length === 2 && ['--confirm-absent', '--confirm-unsent'].includes(args[0])
+        && /^[0-9a-f]{64}$/.test(args[1]);
       if (version !== '2' || (!inspect && !recover) || !existsSync(db + '.ops-v2.sqlite')) {
         throw new Error('invalid recovery command');
       }
@@ -60,8 +61,10 @@ export async function main(env = process.env, args = []) {
       store = openState(db + '.ops-v2.sqlite', config);
       if (args.length) {
         if (args[0] === '--holds') console.log(JSON.stringify(store.listHolds()));
-        else if (store.confirmAbsent(args[1])) console.log('telegram_ops_v2_requeued');
-        else throw new Error('hold not eligible');
+        else if (args[0] === '--intents') console.log(JSON.stringify(store.listIntents()));
+        else if (args[0] === '--confirm-absent' && store.confirmAbsent(args[1])) console.log('telegram_ops_v2_requeued');
+        else if (args[0] === '--confirm-unsent' && store.confirmUnsent(args[1])) console.log('telegram_ops_v2_unsent_confirmed');
+        else throw new Error('recovery not eligible');
         return;
       }
       const { bridge } = await import('./v2/bridge.mjs');

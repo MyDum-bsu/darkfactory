@@ -1,11 +1,81 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, button } from './v2-fixture.mjs';
-import { propose } from './v2/intake-router.mjs';
+import { intakeChoice, projectIntake, propose } from './v2/intake-router.mjs';
+import { redStop } from './v2/needs-you-v2.mjs';
+import { claim } from './v2/ports.mjs';
 
 const voice = { file_id: 'voice_id', file_size: 11, duration: 8 };
 const sent = f => f.all('intake');
 const reactions = f => f.all('setMessageReaction').map(c => c.body.reaction[0]);
+
+test('Red Stop rejects inflections, production slang and disguised words without blocking ordinary routing', () => {
+  for (const scope of [
+    'pushed to main', 'merged into main', 'force-pushed', 'force_push', 'FORCE', 'merging',
+    'deleted', 'deleting', 'destroyed', 'deploying', 'releases', 'rebase', 'rebasing', 'rebased',
+    'purged', 'wiping', 'dropped', 'truncated', 'resetting', 'published', 'signed', 'rm -rf',
+    'деплой', 'ЗАДЕПЛОИТЬ НА ПРОД', 'залей в прод', 'залить', 'в прод', 'на проде', 'форс',
+    'ресет', 'ребейз', 'ребэйз', 'ребеи\u0306з', 'замёрджить', 'запушенный', 'выкатить', 'оплата',
+    'опубликуй', 'обнулить базу', 'на боевой', 'в паблик',
+    'рush to main', 'рuѕh', 'mеrgе', 'deplоy', 'prodакшен', 'зaдеплоить', 'пpод',
+    'aбв', 'confusаble', 'рυѕһ', 'ＰＵＳＨ', '𝐦𝐞𝐫𝐠𝐞𝐝', 'pu\u200dsh', 'd\u2060eploy',
+    'pu\u0301sh', 'púsh', 'p\u034fu\u00adsh', 'р\uFE0Fush', 'p.u.s.h', 'p_u_s_h', 'p u s h',
+    'dе-plоy', 'depl0y', 'pu5h', 'red_stop', 'новый бюджет', 'поднять лимит $5',
+  ]) assert.equal(redStop(scope), true, scope);
+  for (const scope of [
+    'Продолжим через час', 'Обзор продукта', 'Профиль без доплат', 'Проверить API и L1',
+    'Сравнить UI-интерфейсы', 'Проверить очередь', 'Requeue task', 'Check signal quality',
+  ]) assert.equal(redStop(scope), false, scope);
+});
+
+test('Red Stop survives Unicode marks, hidden blanks and punctuation inserted inside each stem', () => {
+  for (const word of ['pushed', 'merged', 'force-pushed', 'задеплоить', 'прод', 'ребейз', 'ресет', 'запушить']) {
+    for (const mark of ['\u200b', '\u0301', '\u034f', '\u00ad', '\u202e', '\u2063', '\ufe0f',
+      '\u180e', '\u2800', '\u3164', '.', '_', '·', '–']) {
+      for (let i = 1; i < word.length; i++) {
+        const value = word.slice(0, i) + mark + word.slice(i);
+        assert.equal(redStop(value), true, value);
+      }
+    }
+  }
+});
+
+test('Red Stop guards the intake keyboard, a stale launch callback and an already queued launch', async t => {
+  const f = await fixture(t);
+  const scope = 'рush to main';
+  f.send(f.inbound(f.config.topics.intake, scope));
+  await f.step(0);
+  const m = f.message('intake');
+  assert.match(m.text, /Red Stop/);
+  assert.ok(!m.reply_markup.inline_keyboard.flat().some(b => b.text.includes('Запустить')));
+  assert.ok(button(m, 'бэклог'));
+  const card = f.ctx.state.byMessage(m.message_id);
+  assert.equal(intakeChoice(f.ctx, card, 'launch'), false);
+  assert.equal(card.proposal.scope, scope);
+  // Simulate a pre-upgrade claim that had not reached the POST boundary.
+  assert.ok(claim(f.ctx, card, 'intake', card.proposal, 'Herdr'));
+  f.restart();
+  await projectIntake(f.ctx, await f.ctx.ports.snapshot());
+  assert.equal(f.ctx.state.card(card.key).intent.status, 'stale');
+  assert.equal(sent(f).length, 0);
+});
+
+test('voice intake applies the same Red Stop and can only keep the scope as backlog data', async t => {
+  const f = await fixture(t);
+  f.transcript = '#alpha P1 /tui Залей в прод';
+  f.send({ ...f.inbound(f.config.topics.intake), voice });
+  await f.step(0);
+  const m = f.message('intake');
+  assert.match(m.text, /Red Stop/);
+  assert.ok(!m.reply_markup.inline_keyboard.flat().some(b => b.text.includes('Запустить')));
+  f.tap(m, button(m, 'бэклог'));
+  await f.step();
+  assert.equal(sent(f).length, 1);
+  const { payload } = sent(f)[0].body;
+  assert.equal(payload.type, 'DATA_ONLY');
+  assert.equal(payload.route, 'backlog');
+  assert.equal(payload.scope, 'Залей в прод');
+});
 
 test('one-handed edits cycle only enrolled projects, priority and model tier without launching', async t => {
   const f = await fixture(t);
@@ -156,6 +226,36 @@ test('bad voice paths and oversized media stop before ASR', async t => {
   assert.equal(f.all('asr').length, 0);
   assert.deepEqual(reactions(f).map(r => r.emoji), ['👀', '👎', '👀', '👎']);
   assert.equal(sent(f).length, 0);
+});
+
+test('intake expiry closes a lost POST receipt, and proving absence cannot resurrect an expired launch', async t => {
+  const f = await fixture(t);
+  f.send(f.inbound(f.config.topics.intake, 'Сравнить очереди'));
+  await f.step(0);
+  const proposal = f.message('intake');
+  f.intercept = ({ method }, _, res) => {
+    if (method !== 'intake') return;
+    res.destroy();
+    return true;
+  };
+  f.tap(proposal, button(proposal, 'Запустить'));
+  await f.step(1200);
+  assert.match(f.message('intake').text, /Сверяю квитанцию/);
+  const { idempotencyKey } = sent(f)[0].body;
+  f.restart();
+  await f.step(86_400_000 - 1200);
+  assert.match(f.message('intake').text, /Не подтверждено · см. журнал порта/);
+  assert.deepEqual(reactions(f).map(r => r.emoji), ['👀']);
+  assert.equal(f.ctx.state.active('intake').length, 0);
+  assert.equal(f.ctx.state.byMessage(proposal.message_id).done, true);
+  assert.equal(f.ctx.state.confirmUnsent(idempotencyKey), true);
+  f.restart();
+  f.tap(proposal, button(proposal, 'Запустить'));
+  await f.step();
+  assert.deepEqual(f.message('intake').reply_markup.inline_keyboard, []);
+  assert.match(f.message('intake').text, /Срок истёк/);
+  assert.equal(sent(f).length, 1);
+  assert.equal(f.all(idempotencyKey).length, 1);
 });
 
 test('cancellation, expiry and lost capabilities are final without a dispatch', async t => {

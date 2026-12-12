@@ -77,7 +77,7 @@ function present(ctx, card, s) {
     status,
     clock: open ? { label: 'До закрытия', at: card.expiresAt } : null,
     proof: [`Объём · ${p.scope}`, 'DATA_ONLY · приём через Board и контроль полномочий',
-      card.intent?.ref && `Квитанция · ${card.intent.ref}`],
+      card.previous, card.intent?.ref && `Квитанция · ${card.intent.ref}`],
   }, rows, { guard: digest({ p, revision: card.revision, editing: card.editing }) });
 }
 
@@ -147,12 +147,14 @@ export function intakeChoice(ctx, card, action) {
 export async function projectIntake(ctx, s) {
   for (const card of ctx.state.active('intake')) {
     if (card.intent) {
-      const valid = card.expiresAt > ctx.now() && (card.intent.request.payload.route === 'backlog'
-        || !redStop(card.proposal.scope));
+      const { route, scope } = card.intent.request.payload;
+      const valid = card.expiresAt > ctx.now() && scope === card.proposal.scope
+        && (route === 'backlog' || !redStop(scope));
       await reconcile(ctx, card, valid && !s ? undefined : valid && enabled(ctx, s, 'intake'));
     }
     present(ctx, card, s);
-    if (card.done && card.intent) {
+    // An expired readback says nothing about the effect at the port.
+    if (card.done && card.intent && card.intent.status !== 'unconfirmed') {
       await ctx.tg.react(card.sourceId, card.intent.status === 'applied' ? 'applied' : 'blocked');
     }
   }

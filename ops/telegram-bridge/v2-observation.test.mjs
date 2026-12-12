@@ -73,7 +73,7 @@ test('one cockpit and pin, authenticated updates, no churn, scoped metrics and n
   assert.equal(f.all('setMyCommands').length, 0);
 });
 
-test('one incident across cooldown, flapping and restart, degraded/partial snapshots never resolve', async t => {
+test('incidents deduplicate across cooldown and restart, only confirmed recovery permits a new page', async t => {
   const f = await fixture(t);
   const incident = { project: 'alpha', id: 'disk', severity: 'bad', status: 'open',
     title: 'Заканчивается место', next: 'Проверьте кэш', proof: '92% & растёт' };
@@ -107,12 +107,71 @@ test('one incident across cooldown, flapping and restart, degraded/partial snaps
   assert.match(f.message('alerts').text, /🟢 RESOLVED/);
   room.incidents = [incident];
   await f.step(20_000);
-  assert.match(f.message('alerts').text, /🔴/);
+  const reopened = f.message('alerts');
+  assert.match(reopened.text, /🔴/);
+  assert.notEqual(reopened.message_id, m.message_id);
+  assert.equal(reopened.disable_notification, false);
+  assert.match(f.messages.get(m.message_id).text, /🟢 RESOLVED/);
   incident.status = 'resolved';
   await f.step(20_000);
   assert.match(f.message('alerts').text, /🟢 RESOLVED/);
-  assert.equal(f.all('sendMessage').filter(c => c.body.message_thread_id === m.message_thread_id).length, 1);
-  assert.equal(f.all('editMessageText').filter(c => c.body.message_id === m.message_id).length, 4);
+  assert.equal(f.all('sendMessage').filter(c => c.body.message_thread_id === m.message_thread_id).length, 2);
+  assert.equal(f.all('editMessageText').filter(c => c.body.message_id === m.message_id).length, 2);
+  assert.equal(f.all('editMessageText').filter(c => c.body.message_id === reopened.message_id).length, 1);
+});
+
+test('warn → bad and RESOLVED → warn each notify once, even in the same minute and quiet hours', async t => {
+  const f = await fixture(t, { TELEGRAM_OPS_QUIET_HOURS: '23-11' });
+  const incident = { project: 'alpha', id: 'cpu', severity: 'warn', status: 'open',
+    title: 'Нагрузка', next: 'Проверьте узел' };
+  f.snapshot.telegramOps.incidents = [incident];
+  await f.step(0);
+  const warn = f.message('alerts');
+  assert.equal(warn.disable_notification, true);
+  incident.severity = 'bad';
+  await f.step(15_000);
+  const bad = f.message('alerts');
+  assert.match(bad.text, /🔴 Инцидент/);
+  assert.notEqual(bad.message_id, warn.message_id);
+  assert.equal(bad.disable_notification, false);
+  incident.status = 'resolved';
+  await f.step(15_000);
+  assert.match(f.messages.get(bad.message_id).text, /RESOLVED/);
+  incident.severity = 'warn';
+  incident.status = 'open';
+  f.restart();
+  await f.step(15_000);
+  const again = f.message('alerts');
+  assert.equal(again.text, warn.text);
+  assert.equal(again.disable_notification, false);
+  assert.notEqual(again.message_id, bad.message_id);
+  assert.equal(f.ctx.state.active('alert')[0].previousMid, bad.message_id);
+  f.restart();
+  await f.step(15_000);
+  assert.equal(f.all('sendMessage').filter(c => c.body.message_thread_id === warn.message_thread_id).length, 3);
+});
+
+test('an ambiguous warn stays held separately and never swallows a distinct escalation', async t => {
+  const f = await fixture(t);
+  const incident = { project: 'alpha', id: 'cpu', severity: 'warn', status: 'open',
+    title: 'Нагрузка', next: 'Проверьте узел' };
+  f.snapshot.telegramOps.incidents = [incident];
+  f.intercept = ({ method }, _, res) => {
+    if (method !== 'sendMessage') return;
+    res.destroy();
+    return true;
+  };
+  await f.step(0);
+  assert.equal(f.ctx.state.holds().length, 1);
+  f.intercept = null;
+  incident.severity = 'bad';
+  await f.step(15_000);
+  assert.equal(f.message('alerts').disable_notification, false);
+  assert.match(f.message('alerts').text, /🔴/);
+  assert.equal(f.ctx.state.active('alert').length, 1);
+  const [prior] = f.ctx.state.listHolds();
+  assert.equal(prior.closed, true);
+  assert.equal(f.ctx.state.confirmAbsent(prior.id), false);
 });
 
 test('real fleet anomaly recovers only from a fresh measurement of the same host', async t => {

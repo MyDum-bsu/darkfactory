@@ -3,6 +3,7 @@ import { digest } from './state.mjs';
 import { utc } from './html-cards.mjs';
 
 const methods = { answers: 'owner-answer-port', intake: 'intake', cutover: 'cutover' };
+const DAY = 86_400_000;
 export const array = x => Array.isArray(x) ? x : [];
 export const token = x => typeof x === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,127}$/.test(x);
 export const sha = x => typeof x === 'string' && /^[a-f0-9]{40}$/.test(x);
@@ -23,7 +24,7 @@ async function json(url, options, signal, limit) {
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (!response.ok || !response.body) {
     await response.body?.cancel();
-    throw new Error('port unavailable');
+    throw Object.assign(new Error('port unavailable'), { status: response.status });
   }
   const chunks = [];
   let size = 0;
@@ -90,20 +91,51 @@ export function claim(ctx, card, operation, payload, label, actor = 'owner') {
 
 export const waiting = card => ['queued', 'unknown', 'pending', 'awaiting_signature'].includes(card.intent?.status);
 
+// Only the POST can prove a pre-processing refusal. A 404 on the receipt GET
+// says nothing about whether the server has accepted the original request.
+function refused(error) {
+  const cause = error?.cause ?? error;
+  const status = error?.status;
+  if (status >= 400 && status < 500) return ![408, 409, 425, 429].includes(status);
+  // Node can report one connect error for each address of the same host.
+  const attempts = cause instanceof AggregateError ? cause.errors : [cause];
+  return attempts.length > 0 && attempts.every(e => e?.code === 'ECONNREFUSED' && e.syscall === 'connect');
+}
+
 export async function reconcile(ctx, card, allowed) {
   const i = card.intent;
   if (!waiting(card) || ctx.signal?.aborted) return;
   const req = i.request;
+  // Cutover has no payload expiry. Bound readback locally without changing
+  // the plan, the request digest or any server-side decision.
+  const deadline = Math.min(req.requestedAt + DAY, req.payload.expiresAt ?? Infinity,
+    card.decision?.bound.expiresAt ?? Infinity, card.expiresAt ?? Infinity);
   if (i.status === 'queued') {
-    if (allowed === undefined) return;
-    if (!allowed) {
+    if (allowed === undefined && ctx.now() < deadline) return;
+    if (!allowed || ctx.now() >= deadline) {
       i.status = 'stale';
       ctx.state.save(card);
       return;
     }
     i.status = 'unknown';
     ctx.state.save(card);
-    try { await ctx.ports.post(i); } catch { ctx.log('write_needs_readback'); }
+    try { await ctx.ports.post(i); } catch (error) {
+      if (refused(error)) {
+        i.status = 'stale';
+        ctx.state.save(card);
+        ctx.log('write_refused');
+        return;
+      }
+      ctx.log('write_needs_readback');
+    }
+  }
+  // Check expiry before backoff and token checks, including on restart.
+  if (i.status === 'unknown' && ctx.now() >= deadline) {
+    i.status = 'unconfirmed';
+    delete i.nextCheck;
+    ctx.state.save(card);
+    ctx.log('receipt_unconfirmed');
+    return;
   }
   if (i.nextCheck > ctx.now() || !ctx.config.portToken) return;
   try {
@@ -127,8 +159,11 @@ export function intentStatus({ intent: i }) {
   const actor = i.request.actor === 'owner_twin' ? 'owner_twin · D-108' : 'Владелец';
   const status = {
     applied: '✅ Подтверждено', pending: '⏳ На проверке', awaiting_signature: '🔐 Нужна отдельная подпись',
+    unconfirmed: '⌛ Не подтверждено · см. журнал порта',
     queued: '⏳ Жду проверки', unknown: '🟠 Сверяю квитанцию', rejected: '🛑 Отклонено',
     conflict: '🛑 Другой ответ принят · ваш выбор отклонён', stale: '🛑 Условия изменились',
   }[i.status];
-  return `${status} · ${i.label}\n${actor} · ${utc(i.request.requestedAt)}${i.ref ? ' · ' + i.ref : ''}`;
+  const title = i.operation === 'cutover' && i.status === 'applied'
+    ? '📨 Запрос принят шлюзом · нужна подпись' : `${status} · ${i.label}`;
+  return `${title}\n${actor} · ${utc(i.request.requestedAt)}${i.ref ? ' · ' + i.ref : ''}`;
 }

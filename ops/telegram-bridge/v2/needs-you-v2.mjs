@@ -1,6 +1,6 @@
 import { escapeText, short, utc } from './html-cards.mjs';
 import { array, claim, enabled, hash, intentStatus, ops, reconcile, sha, token, waiting } from './ports.mjs';
-import { digest } from './state.mjs';
+import { digest, freshPost } from './state.mjs';
 import { object, positive } from './config.mjs';
 
 export const DEFAULT_MS = 20 * 60_000;
@@ -10,15 +10,41 @@ const keyFor = (project, id) => 'decision:' + digest([project, id]);
 const exact = (o, keys) => object(o) && Object.keys(o).every(key => keys.includes(key));
 const plain = (s, max) => typeof s === 'string' && s.length <= max && short(s, max) === s && !!s && !s.includes('[скрыто]');
 
-// Typed authorization is primary. A suspect description can only *remove*
-// authority. It can never turn prose, terminal output or a signed question
-// into an eligible operational choice.
+// Stems include inflections (merging, rebased, deleted, etc.). Use Unicode
+// letter boundaries for short words so "прод" blocks, but "продолжим" does not.
+const english = [
+  /(?<!\p{L})(?:(?:git|auto|re)?(?:push|merg|deploy|releas|delet|rebas|reset)|forc(?:e|ing)|publish|production)/u,
+  /(?<!\p{L})(?:eras|destroy|destruct|purg|wip[ei]|drop|truncat|sudo|chmod|privacy|security|credential|access|scop[ei]|red.?stop)/u,
+  /(?<!\p{L})(?:sign(?:ed|ing|ature|s)?|rm|rmdir|pii|prod)(?!\p{L})/u,
+];
+const russian = [
+  /пуш|мер[дж]|слияни|слить|слеи|форс|ресет|реб[еэ]и[зс]|удал|стереть|стира|очист|снес[тим]|уничтож|обнул/u,
+  /продак|(?<!\p{L})прод(?:[аеуы]|ом|ов\p{L}*)?(?!\p{L})|выкат|депло|залеи|зали[влт]|публик(?:ац|ов|у)|релиз|в паблик|на боевои/u,
+  /доступ|персональн|приват|безопасн|расшир.*границ|секрет|парол/u,
+];
+const money = /(?:[$€£₽]|usd(?!\p{L})|доллар|платн|оплат|spend|spent|billed|billing|budget|бюджет)/u;
+const lookalikes = { а: 'a', в: 'b', е: 'e', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c',
+  т: 't', у: 'y', х: 'x', і: 'i', ј: 'j', ѕ: 's', һ: 'h', ӏ: 'l', ԁ: 'd', υ: 'u', ρ: 'p', ο: 'o',
+  0: 'o', 1: 'i', 3: 'e', 5: 's' };
+
+// Normalize a comparison copy only. The scope shown to the owner and its
+// digest stay unchanged. A match can revoke authority, never grant it.
 export function redStop(text) {
-  const s = text.normalize('NFKC').replace(/\p{Cf}/gu, '').replaceAll('_', ' ').toLowerCase();
-  if (/\b(?:push|merge|deploy|release|delete|erase|destroy|purge|wipe|drop|rm|truncate|reset|sudo|chmod|pii|privacy|security|credentials?|access|production|scope|sign|publish|red.?stop)\b/u.test(s)
-      || /пуш|мер[дж]|слияни|слить|удал|стереть|очист|снес[тим]|уничтож|продак|выкат|публикац|релиз|доступ|персональн|приват|безопасн|расшир.*границ|секрет|парол/u.test(s)) return true;
-  const money = /(?:[$€£₽]|usd\b|доллар|платн|оплат|spend|billed|billing|budget|бюджет)/u;
-  return money.test(s.replace(/(?<!\p{L})без доплат(?!\p{L})/gu, ''));
+  if (typeof text !== 'string') return true;
+  // Decompose compatibility forms and accents before NFC (й → и, ё → е).
+  const s = text.normalize('NFKD').toLowerCase()
+    .replace(/[\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '').normalize('NFC');
+  for (const word of s.match(/[\p{L}\p{N}]+/gu) ?? []) {
+    if (/\p{Script=Latin}/u.test(word) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(word)) return true;
+  }
+  const compact = s.replace(/(?<=\p{L})[\p{P}\p{S}]+(?=\p{L})/gu, '')
+    .replace(/(?<!\p{L})(?:\p{L}\s+){2,}\p{L}(?!\p{L})/gu, word => word.replace(/\s+/gu, ''));
+  for (const form of new Set([s, compact])) {
+    const folded = form.replace(/[\p{L}\p{N}]/gu, c => lookalikes[c] ?? c);
+    if (english.some(re => re.test(form) || re.test(folded)) || russian.some(re => re.test(form))
+        || money.test(form.replace(/(?<!\p{L})без доплат(?!\p{L})/gu, ''))) return true;
+  }
+  return false;
 }
 
 function eligible(row) {
@@ -105,9 +131,12 @@ function decisions(ctx, s) {
 
 function offer(ctx, card, s, d) {
   const unlocked = !d.reason && enabled(ctx, s, 'answers');
-  const automatic = unlocked && d.delegated && enabled(ctx, s, 'defaults');
+  const automatic = unlocked && d.delegated && enabled(ctx, s, 'defaults')
+    && card.confirmedUnsent?.expectedVersion !== d.bound.expectedVersion;
   const guard = digest({ bound: d.bound, automatic });
-  const since = automatic && card.offered?.binding === guard ? card.offered.at : null;
+  // Legacy offers lack mid and might have been armed by a silent edit.
+  const since = automatic && card.mid && card.offered?.mid === card.mid && card.offered.binding === guard
+    ? card.offered.at : null;
   const deadline = since && since + DEFAULT_MS;
   return { unlocked, automatic, guard, since, deadline };
 }
@@ -117,7 +146,9 @@ function present(ctx, card, s, d, override) {
   const { bound, choices } = d;
   const { unlocked, automatic, guard, since, deadline } = offer(ctx, card, s, d);
   const canAnswer = unlocked && !override && !card.intent;
-  const timed = canAnswer && automatic && (deadline || ctx.now() + DEFAULT_MS) < bound.expiresAt;
+  const timed = canAnswer && automatic && card.recoveredClockFor !== guard
+    && (deadline || ctx.now() + DEFAULT_MS) < bound.expiresAt;
+  if (timed && !since) freshPost(card);
   const rows = canAnswer ? choices.map((o, n) => [{
     label: n === 0 ? `${o.label} (Recommended)` : o.label,
     style: n === 0 ? 'primary' : undefined, action: o.id,

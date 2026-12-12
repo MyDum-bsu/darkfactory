@@ -72,7 +72,7 @@ export async function fixture(t, env = {}) {
       if (path.startsWith('/api/telegram/')) {
         assert.equal(req.method, 'POST');
         assert.equal(req.headers['idempotency-key'], body.idempotencyKey);
-        f.record(body);
+        f.record(body, body.operation === 'cutover' ? 'awaiting_signature' : 'applied');
         return reply({ accepted: true });
       }
       if (path === '/asr') return reply({ text: f.transcript });
@@ -141,7 +141,7 @@ export async function fixture(t, env = {}) {
       f.advance(ms);
       return app.step();
     };
-    f.message = name => [...messages.values()].find(m => m.message_thread_id === config.topics[name]);
+    f.message = name => [...messages.values()].findLast(m => m.message_thread_id === config.topics[name]);
     return ctx;
   }
   restart();

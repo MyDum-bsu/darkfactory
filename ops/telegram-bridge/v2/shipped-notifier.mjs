@@ -81,7 +81,7 @@ function present(ctx, card, s) {
   const writable = !postponed && r.binding && enabled(ctx, s, 'cutover');
   const ref = r.subject.taskId ? '#' + r.subject.taskId : r.subject.runId;
   const rows = [];
-  if (writable && !card.intent) rows.push([{ label: '⚡ Выкатить в прод', action: 'cutover', style: 'primary' }]);
+  if (writable && !card.intent) rows.push([{ label: 'Запросить выкатку', action: 'cutover', style: 'primary' }]);
   rows.push([{ label: card.details ? '↩️ Кратко' : '🔍 Подробнее', action: 'details' }]);
   if (!card.intent) rows.at(-1).push(postponed
     ? { label: 'Вернуть', action: 'resume' } : { label: '⏸ Отложить', action: 'defer' });

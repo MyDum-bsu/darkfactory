@@ -11,6 +11,21 @@ export function digest(value) {
 
 const parse = row => row && JSON.parse(row.body);
 
+// A new notification supersedes a known post. Forget its delivery proof even
+// when the next rendered text is identical (e.g. a recurrence within a minute).
+export function freshPost(card) {
+  if (!card.mid) return;
+  card.previousMid = card.mid;
+  delete card.mid;
+  delete card.posted;
+  delete card.deliveredAt;
+  delete card.shownBinding;
+  delete card.binding;
+  delete card.nonce;
+  delete card.offered;
+  delete card.retryAt;
+}
+
 // One owner lock and one serial event loop. Every transition is one FULL
 // synchronous SQLite statement, including the claim before an external send.
 export function openState(path, config) {
@@ -46,6 +61,8 @@ export function openState(path, config) {
     const active = db.prepare('SELECT body FROM ops_cards WHERE active=1 AND kind=?');
     const dirty = db.prepare('SELECT body FROM ops_cards WHERE dirty=1 ORDER BY rowid');
     const holds = db.prepare("SELECT body FROM ops_cards WHERE mid IS NULL AND json_type(body, '$.sending')='object'");
+    const intents = db.prepare(`SELECT body FROM ops_cards
+      WHERE json_extract(body, '$.intent.status') IN ('unknown', 'unconfirmed')`);
     const holdId = card => digest({ key: card.key, sending: card.sending });
     function save(card) {
       const needsDelivery = !card.sending && (card.posted !== card.desired || (card.pin && !card.pinned));
@@ -100,6 +117,34 @@ export function openState(path, config) {
         if (!card || card.intent || card.done || card.mid) return false;
         card.confirmedAbsent = { id, at: Date.now() };
         delete card.sending;
+        save(card);
+        return true;
+      },
+      listIntents: () => intents.all().map(parse).map(({ intent: { status, request } }) => ({
+        operation: request.operation, actor: request.actor, status,
+        since: new Date(request.requestedAt).toISOString(),
+        idempotencyKey: request.idempotencyKey, payloadDigest: request.payloadDigest,
+      })),
+      confirmUnsent(idempotencyKey) {
+        const matches = intents.all().map(parse).filter(c => c.intent.request.idempotencyKey === idempotencyKey);
+        if (matches.length !== 1) return false;
+        const [card] = matches;
+        const { request, ref, confirmedAt } = card.intent;
+        if (ref || confirmedAt || card.sending) return false;
+        // No replay. Re-project under fresh authority and require a new click,
+        // even if the released request was an automatic D-108 answer.
+        card.confirmedUnsent = { idempotencyKey, at: Date.now(), payloadDigest: request.payloadDigest,
+          actor: request.actor, requestedAt: request.requestedAt, expectedVersion: request.payload.expectedVersion };
+        card.previous = 'Оператор подтвердил отсутствие запроса в порту';
+        delete card.intent;
+        delete card.offered;
+        delete card.clockFor;
+        delete card.shownBinding;
+        delete card.binding;
+        card.nonce = null;
+        card.actions = [];
+        card.done = false;
+        card.dormant = false;
         save(card);
         return true;
       },

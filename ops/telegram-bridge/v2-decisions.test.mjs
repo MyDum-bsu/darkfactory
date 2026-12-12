@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fixture, button } from './v2-fixture.mjs';
 import { digest } from './v2/state.mjs';
 import { DEFAULT_MS } from './v2/needs-you-v2.mjs';
+import { telegramText } from './v2/html-cards.mjs';
 
 function question(f, patch = {}, metadata = {}) {
   const q = {
@@ -76,6 +77,112 @@ test('degraded snapshots revoke buttons and a fresh offer requires a new confirm
   assert.equal(writes(f).length, 0);
   const [card] = f.ctx.state.active('decision');
   assert.equal(card.offered.at, f.now());
+});
+
+test('a silent read-only card needs a fresh notifying send before D-108 gets its full 20 minutes', async t => {
+  const f = await fixture(t);
+  const caps = f.snapshot.telegramOps.capabilities;
+  caps.answers = false;
+  const locked = await show(f);
+  assert.equal(locked.disable_notification, true);
+  assert.deepEqual(locked.reply_markup.inline_keyboard, []);
+  caps.answers = true;
+  f.intercept = ({ method }, reply) => {
+    if (method !== 'sendMessage') return;
+    reply({ ok: false, error_code: 429, parameters: { retry_after: 1201 } }, 429);
+    return true;
+  };
+  await f.step(15_000);
+  const [pending] = f.ctx.state.active('decision');
+  assert.equal(pending.offered, undefined);
+  assert.equal(pending.mid, undefined);
+  assert.equal(pending.previousMid, locked.message_id);
+  assert.equal(f.all('editMessageText').length, 0);
+  f.intercept = null;
+  f.restart();
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+  assert.equal(f.ctx.state.card(pending.key).offered, undefined);
+  await f.step(1000);
+  const live = f.message('decisions');
+  const deliveredAt = f.now();
+  assert.notEqual(live.message_id, locked.message_id);
+  assert.equal(live.disable_notification, false);
+  assert.match(live.text, /через 20 мин после доставки/);
+  assert.equal(f.ctx.state.card(pending.key).offered.mid, live.message_id);
+  f.tap(locked, button(live, 'Ждать'));
+  await f.step(DEFAULT_MS - 1);
+  assert.equal(writes(f).length, 0);
+  await f.step(1);
+  assert.equal(writes(f).length, 1);
+  assert.equal(writes(f)[0].body.actor, 'owner_twin');
+  assert.equal(writes(f)[0].body.payload.defaultAudit.deliveredAt, deliveredAt);
+});
+
+test('a legacy clock without notification proof cannot fire after upgrade', async t => {
+  const f = await fixture(t);
+  const first = await show(f);
+  const [card] = f.ctx.state.active('decision');
+  delete card.offered.mid;
+  f.ctx.state.save(card);
+  f.restart();
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+  const next = f.message('decisions');
+  assert.notEqual(next.message_id, first.message_id);
+  assert.notEqual(button(next, 'Ждать').callback_data, button(first, 'Ждать').callback_data);
+  assert.equal(next.disable_notification, false);
+  assert.equal(f.ctx.state.card(card.key).offered.at, f.now());
+});
+
+test('a replay of the prior message ID cannot prove a new timed offer, even on recovery', async t => {
+  const f = await fixture(t);
+  f.snapshot.telegramOps.capabilities.defaults = false;
+  const manual = await show(f);
+  f.snapshot.telegramOps.capabilities.defaults = true;
+  let replay;
+  f.intercept = ({ method, body }, reply) => {
+    if (method !== 'sendMessage') return;
+    replay = { ...manual, ...body, date: Math.floor(f.now() / 1000), text: telegramText(body.text) };
+    reply({ ok: true, result: replay });
+    return true;
+  };
+  await f.step(15_000);
+  assert.equal(f.ctx.state.holds().length, 1);
+  f.intercept = null;
+  f.send({ ...f.inbound(manual.message_thread_id, '/recover'), reply_to_message: replay });
+  await f.step(DEFAULT_MS);
+  const [held] = f.ctx.state.holds();
+  assert.equal(held.previousMid, manual.message_id);
+  assert.equal(held.offered, undefined);
+  assert.equal(writes(f).length, 0);
+});
+
+test('recovering an ambiguous timed send enables a manual choice without duplicating or arming it', async t => {
+  const f = await fixture(t);
+  f.snapshot.telegramOps.questions = [question(f)];
+  let delivered;
+  f.intercept = ({ method, body }, _, res) => {
+    if (method !== 'sendMessage') return;
+    delivered = { ...f.inbound(body.message_thread_id, telegramText(body.text)), from: f.bot };
+    f.messages.set(delivered.message_id, delivered);
+    res.destroy();
+    return true;
+  };
+  await f.step(0);
+  f.intercept = null;
+  f.restart();
+  f.send({ ...f.inbound(delivered.message_thread_id, '/recover'), reply_to_message: delivered });
+  await f.step();
+  assert.match(f.message('decisions').text, /Только ваш выбор/);
+  assert.equal(f.ctx.state.active('decision')[0].offered, undefined);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+  assert.equal(f.all('sendMessage').filter(c => c.body.message_thread_id === delivered.message_thread_id).length, 1);
+  const m = f.message('decisions');
+  f.tap(m, button(m, 'Отложить'));
+  await f.step();
+  assert.equal(writes(f)[0].body.actor, 'owner');
 });
 
 test('owner-only, exact thread, original bot message, nonce and ID required before any effect', async t => {
@@ -177,6 +284,29 @@ test('Red Stops, unproven authority, signed questions, stale TTL and manual-only
   await f.step(DEFAULT_MS + 1);
   assert.equal(writes(f).length, 0);
   assert.ok([...f.messages.values()].some(m => m.text.includes('Только ваш выбор')));
+});
+
+test('a disguised Red Stop in any owner choice field vetoes both manual and D-108 answers', async t => {
+  const f = await fixture(t);
+  const { policy, options } = question(f).question;
+  const patches = [
+    { prompt: 'рush to main' }, { evidence: 'merged into main' },
+    { policy: { ...policy, basis: 'задеплоить на прод' } },
+    ...Object.entries({ id: 'force-pushed', label: 'залей в прод', tradeoff: 'dеploying' })
+      .map(([key, value]) => ({ options: [{ ...options[0], [key]: value }, options[1]] })),
+  ];
+  f.snapshot.telegramOps.questions = patches.map((patch, i) =>
+    question(f, { ...patch, question_id: 'q' + i }, { itemId: 'board:' + i }));
+  await f.step(0);
+  const cards = f.ctx.state.active('decision');
+  assert.equal(cards.length, patches.length);
+  for (const card of cards) {
+    assert.match(card.message.text, /Red Stop/);
+    assert.deepEqual(card.actions, []);
+    assert.equal(card.clockFor, null);
+  }
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
 });
 
 test('fresh snapshot rejects changed checkpoint and missing capability, never sends to legacy batch', async t => {
@@ -288,6 +418,67 @@ test('a remote answer that wins just before validation closes the card permanent
   await f.step(DEFAULT_MS);
   assert.equal(writes(f).length, 0);
   assert.deepEqual(f.message('decisions').reply_markup.inline_keyboard, []);
+});
+
+test('unknown decisions expire even during receipt backoff, without a token or fresh snapshot', async t => {
+  const f = await fixture(t);
+  const m = await show(f, question(f, { expires_at: f.now() + 20_000 }));
+  f.intercept = ({ method }, reply) => {
+    if (method !== 'owner-answer-port') return;
+    reply({}, 503);
+    return true;
+  };
+  f.tap(m, button(m, 'Отложить'));
+  await f.step(1200);
+  assert.match(f.message('decisions').text, /Сверяю квитанцию/);
+  const { idempotencyKey } = writes(f)[0].body;
+  f.config.portToken = undefined;
+  f.snapshot.boardStatus.ok = false;
+  f.restart();
+  await f.step(18_800);
+  const terminal = f.ctx.state.byMessage(m.message_id);
+  assert.equal(terminal.intent.status, 'unconfirmed');
+  assert.ok(terminal.done);
+  assert.match(f.message('decisions').text, /⌛ Не подтверждено · см. журнал порта/);
+  assert.deepEqual(f.message('decisions').reply_markup.inline_keyboard, []);
+  assert.equal(f.ctx.state.listIntents()[0].status, 'unconfirmed');
+  f.restart();
+  await f.step(60_000);
+  assert.equal(writes(f).length, 1);
+  assert.equal(f.all(idempotencyKey).length, 1);
+  assert.equal(f.ctx.state.active('decision').length, 0);
+});
+
+test('confirming an unsent D-108 request requires a new manual choice on the same version', async t => {
+  const f = await fixture(t);
+  const first = await show(f);
+  f.intercept = ({ method }, reply) => {
+    if (method !== 'owner-answer-port') return;
+    reply({}, 503);
+    return true;
+  };
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f)[0].body.actor, 'owner_twin');
+  const [unknown] = f.ctx.state.listIntents();
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(f.ctx.state.confirmUnsent(unknown.idempotencyKey), true);
+  assert.equal(f.ctx.state.confirmUnsent(unknown.idempotencyKey), false);
+  f.intercept = null;
+  f.restart();
+  f.tap(first, button(first, 'Ждать'));
+  await f.step();
+  const manual = f.message('decisions');
+  assert.match(manual.text, /Только ваш выбор/);
+  assert.notEqual(button(manual, 'Ждать').callback_data, button(first, 'Ждать').callback_data);
+  assert.equal(f.ctx.state.byMessage(manual.message_id).offered, undefined);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 1);
+  f.tap(manual, button(manual, 'Отложить'));
+  await f.step();
+  assert.equal(writes(f).length, 2);
+  assert.equal(writes(f)[1].body.actor, 'owner');
+  assert.equal(writes(f)[1].body.payload.choice, 'hold');
+  assert.equal(f.ctx.state.confirmUnsent(writes(f)[1].body.idempotencyKey), false);
 });
 
 test('simulated Herdr wins after revalidation, persistent server receipt survives a lost response and restart', async t => {

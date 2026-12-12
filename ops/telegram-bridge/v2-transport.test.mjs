@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, linkSync } from 'node:fs';
-import { fixture } from './v2-fixture.mjs';
+import { button, fixture } from './v2-fixture.mjs';
 import { loadOpsConfig, topicMap } from './v2/config.mjs';
 import { openState } from './v2/state.mjs';
 import { claim, reconcile, enabled } from './v2/ports.mjs';
@@ -133,6 +133,69 @@ test('failed pin and unchanged edit never duplicate the cockpit across restart',
   assert.deepEqual(f.ctx.state.dirty(), []);
 });
 
+test('editMessageText may omit is_topic_message on a known post, but a callback still needs it', async t => {
+  const f = await fixture(t);
+  f.send(f.inbound(f.config.topics.intake, 'Проверить очередь'));
+  await f.step(0);
+  const first = f.message('intake');
+  f.intercept = ({ method, body }, reply) => {
+    if (method !== 'editMessageText') return;
+    const current = { ...first, ...body };
+    f.messages.set(body.message_id, current);
+    const { is_topic_message, ...result } = current;
+    reply({ ok: true, result });
+    return true;
+  };
+  f.tap(first, button(first, 'В Board'));
+  await f.step();
+  const updated = f.message('intake');
+  const launch = button(updated, 'Запустить');
+  assert.notEqual(launch.callback_data, button(first, 'Запустить').callback_data);
+  const card = f.ctx.state.byMessage(first.message_id);
+  assert.equal(card.shownBinding, card.binding);
+  assert.equal(card.posted, card.desired);
+  assert.ok(!f.events.includes('delivery_deferred'));
+  const { is_topic_message, ...missing } = updated;
+  f.tap(missing, launch);
+  await f.step();
+  assert.equal(f.all('intake').length, 0);
+  f.tap(updated, launch);
+  await f.step();
+  assert.equal(f.all('intake').length, 1);
+  assert.equal(f.all('intake')[0].body.payload.route, 'board');
+});
+
+test('a missing topic flag is never inferred on send or from a mismatched edit receipt', async t => {
+  const f = await fixture(t);
+  const { state, tg } = f.ctx;
+  state.present({ ...panel }, view);
+  const posted = await tg.flush();
+  const { is_topic_message, ...receipt } = f.message('cockpit');
+  state.present(posted, { ...view, lead: 'Изменено' }, [], { guard: 'updated' });
+  for (const patch of [{ message_id: posted.mid + 1 }, { message_thread_id: 99 }, { message_thread_id: undefined },
+    { is_topic_message: false }, { is_topic_message: null }, { from: f.owner }, { from: { ...f.bot, id: 33 } },
+    { chat: { ...f.chat, id: -9 } }, { chat: { ...f.chat, is_forum: false } }, { forward_origin: {} }]) {
+    f.intercept = (_, reply) => {
+      reply({ ok: true, result: { ...receipt, ...patch } });
+      return true;
+    };
+    f.advance(60_000);
+    const failed = await tg.flush();
+    assert.notEqual(failed.shownBinding, failed.binding);
+    assert.equal(failed.retryAt, f.now() + 60_000);
+  }
+  f.intercept = (_, reply) => {
+    reply({ ok: true, result: { ...receipt, message_id: posted.mid + 1 } });
+    return true;
+  };
+  state.present({ ...panel, key: 'new' }, view);
+  f.advance(1200);
+  const held = await tg.flush();
+  assert.equal(held.mid, undefined);
+  assert.equal(held.shownBinding, undefined);
+  assert.ok(held.sending);
+});
+
 test('CAS write claims survive crashes, ambiguous POST only reads matching receipts', async t => {
   const f = await fixture(t);
   const snap = await f.ctx.ports.snapshot();
@@ -162,4 +225,62 @@ test('CAS write claims survive crashes, ambiguous POST only reads matching recei
   assert.equal(f.all('owner-answer-port').length, 1);
   assert.equal(f.all('snapshot')[0].headers.authorization, undefined);
   assert.equal(f.all('owner-answer-port')[0].headers.authorization, 'Bearer ' + f.config.portToken);
+});
+
+test('only definitive POST refusals go stale, ambiguous errors and GET 404 never cause a second POST', async t => {
+  const f = await fixture(t);
+  const { ctx } = f;
+  for (const status of [400, 401, 403, 404, 408, 409, 422, 425, 429, 500, 503]) {
+    const card = { ...panel, key: 'post-' + status };
+    assert.ok(claim(ctx, card, 'intake', { scope: 'test' }, 'Board'));
+    const key = card.intent.request.idempotencyKey;
+    f.intercept = ({ method }, reply) => {
+      if (method !== 'intake') return;
+      reply({}, status);
+      return true;
+    };
+    await reconcile(ctx, card, true);
+    const uncertain = [408, 409, 425, 429, 500, 503].includes(status);
+    assert.equal(card.intent.status, uncertain ? 'unknown' : 'stale', String(status));
+    f.advance(31_000);
+    await reconcile(ctx, ctx.state.card(card.key), true);
+    assert.equal(f.all(key).length, uncertain ? 2 : 0);
+    assert.equal(f.all('intake').filter(c => c.body.idempotencyKey === key).length, 1);
+    if (!uncertain) assert.equal(ctx.state.confirmUnsent(key), false);
+  }
+  const refused = { code: 'ECONNREFUSED', syscall: 'connect' };
+  const reset = { code: 'ECONNRESET', syscall: 'read' };
+  for (const [key, cause, expected] of [
+    ['refused', refused, 'stale'], ['reset', reset, 'unknown'], ['timeout', { code: 'ETIMEDOUT' }, 'unknown'],
+    ['all-refused', new AggregateError([refused, refused]), 'stale'],
+    ['ambiguous', new AggregateError([refused, reset]), 'unknown'],
+  ]) {
+    const card = { ...panel, key };
+    assert.ok(claim(ctx, card, 'intake', { scope: 'test' }, 'Board'));
+    ctx.ports.post = async () => { throw new TypeError('fetch failed', { cause }); };
+    await reconcile(ctx, card, true);
+    assert.equal(ctx.state.card(card.key).intent.status, expected);
+  }
+});
+
+test('a crash between saving unknown and POST is recoverable locally, a bound receipt is never released', async t => {
+  const f = await fixture(t);
+  const card = { ...panel };
+  assert.ok(claim(f.ctx, card, 'intake', { scope: 'test' }, 'Board'));
+  const key = card.intent.request.idempotencyKey;
+  assert.equal(f.ctx.state.confirmUnsent(key), false);
+  card.intent.status = 'unknown';
+  f.ctx.state.save(card);
+  const ctx = f.restart();
+  const restored = ctx.state.card(card.key);
+  await reconcile(ctx, restored, true);
+  assert.equal(ctx.state.listIntents().length, 1);
+  assert.equal(f.all('intake').length, 0);
+  f.record(restored.intent.request, 'pending');
+  f.advance(30_000);
+  await reconcile(ctx, restored, true);
+  assert.equal(restored.intent.status, 'pending');
+  assert.equal(ctx.state.confirmUnsent(key), false);
+  assert.deepEqual(ctx.state.listIntents(), []);
+  assert.equal(f.all('intake').length, 0);
 });

@@ -50,23 +50,63 @@ test('Board receipt and verified Astra unify by subject, details and defer edit 
   await f.step();
   assert.match(f.message('shipped').text, /Отложено/);
   f.restart();
-  f.tap(first, button(first, 'Выкатить'));
+  f.tap(first, button(first, 'Запросить выкатку'));
   await f.step(30 * 60_000);
   assert.equal(f.all('cutover').length, 0);
   const deferred = f.message('shipped');
   f.tap(deferred, button(deferred, 'Вернуть'));
   await f.step();
   const current = f.message('shipped');
-  f.tap(current, button(current, 'Выкатить'));
-  f.tap(current, button(current, 'Выкатить'));
+  assert.equal(button(current, 'Запросить выкатку').text, 'Запросить выкатку');
+  f.tap(current, button(current, 'Запросить выкатку'));
+  f.tap(current, button(current, 'Запросить выкатку'));
   await f.step();
   assert.equal(f.all('cutover').length, 1);
   assert.deepEqual(f.all('cutover')[0].body.payload, { project: 'alpha', taskId: '42', action: 'request_cutover',
     sha: r.sha, planDigest: r.planDigest, target: 'factory' });
-  assert.match(f.message('shipped').text, /Запрос выкатки/);
+  const request = f.all('cutover')[0].body;
+  const card = f.ctx.state.byMessage(first.message_id);
+  assert.equal(card.intent.status, 'awaiting_signature');
+  assert.equal(f.ctx.state.confirmUnsent(request.idempotencyKey), false);
+  assert.match(f.message('shipped').text, /Нужна отдельная подпись · Запрос выкатки/);
+  f.record(request, 'applied');
+  await f.step(30_000);
+  assert.match(f.message('shipped').text, /Запрос принят шлюзом · нужна подпись/);
+  assert.doesNotMatch(f.message('shipped').text, /✅ Подтверждено/);
   assert.match(f.message('shipped').text, /прод не подтверждён/);
+  assert.equal(f.all('cutover').length, 1);
   assert.equal(releases(f).length, 1);
   assert.equal(f.message('shipped').message_id, first.message_id);
+});
+
+test('an unknown cutover without a payload TTL stops polling after one day and never resubmits', async t => {
+  const f = await fixture(t);
+  f.snapshot.telegramOps.releases = [release(f)];
+  await boot(f);
+  const m = f.message('shipped');
+  f.intercept = ({ method }, reply) => {
+    if (method !== 'cutover') return;
+    reply({}, 503);
+    return true;
+  };
+  f.tap(m, button(m, 'Запросить выкатку'));
+  await f.step();
+  assert.match(f.message('shipped').text, /Сверяю квитанцию/);
+  const { idempotencyKey } = f.all('cutover')[0].body;
+  f.restart();
+  await f.step(86_400_000);
+  await f.step();
+  assert.match(f.message('shipped').text, /Не подтверждено · см. журнал порта/);
+  assert.equal(f.ctx.state.active('shipped').length, 0);
+  assert.equal(f.ctx.state.byMessage(m.message_id).intent.status, 'unconfirmed');
+  await f.step(31_000);
+  assert.equal(f.all('cutover').length, 1);
+  assert.equal(f.all(idempotencyKey).length, 1);
+  assert.equal(f.ctx.state.confirmUnsent(idempotencyKey), true);
+  f.restart();
+  await f.step();
+  assert.ok(button(f.message('shipped'), 'Запросить выкатку'));
+  assert.equal(f.all('cutover').length, 1);
 });
 
 test('Astra requires final invocation, successful exit, turn and artifact validation, no status-only sends', async t => {
@@ -94,7 +134,7 @@ test('Astra requires final invocation, successful exit, turn and artifact valida
   assert.equal(releases(f).length, 1);
   assert.match(f.message('shipped').text, /Astra/);
   assert.match(f.message('shipped').text, /Артефакт/);
-  assert.ok(!JSON.stringify(f.message('shipped')).includes('Выкатить'));
+  assert.ok(!JSON.stringify(f.message('shipped')).includes('Запросить выкатку'));
 });
 
 test('no historic flood, no fake metrics, Board without a verified cutover plan remains inspectable', async t => {
@@ -111,7 +151,7 @@ test('no historic flood, no fake metrics, Board without a verified cutover plan 
   assert.match(m.text, /нет замеров/);
   assert.match(m.text, /eeeeeeeeee/);
   assert.match(m.text, /Квитанции тестов не переданы/);
-  assert.ok(!JSON.stringify(m).includes('Выкатить'));
+  assert.ok(!JSON.stringify(m).includes('Запросить выкатку'));
 });
 
 test('fresh gate rejects a different build or mutated rollback, including after restart', async t => {
@@ -122,7 +162,7 @@ test('fresh gate rejects a different build or mutated rollback, including after 
   const first = f.message('shipped');
   f.restart();
   r.plan.rollback = 'Другой план';
-  f.tap(first, button(first, 'Выкатить'));
+  f.tap(first, button(first, 'Запросить выкатку'));
   await f.step();
   assert.equal(f.all('cutover').length, 0);
   assert.match(f.message('shipped').text, /Условия изменились/);
@@ -130,7 +170,7 @@ test('fresh gate rejects a different build or mutated rollback, including after 
   await f.step(16_000);
   const fresh = f.message('shipped');
   assert.match(fresh.text, /Другой план/);
-  assert.notEqual(button(fresh, 'Выкатить').callback_data, button(first, 'Выкатить').callback_data);
+  assert.notEqual(button(fresh, 'Запросить выкатку').callback_data, button(first, 'Запросить выкатку').callback_data);
   assert.equal(f.all('cutover').length, 0);
 });
 
@@ -153,7 +193,7 @@ test('historical cards leave the active scan, keep buttons and wake for an enric
   assert.ok(button(f.message('shipped'), 'Кратко'));
   f.snapshot.telegramOps.releases = [release(f, { completedAt: current.completedAt })];
   await f.step(16_000);
-  assert.ok(button(f.message('shipped'), 'Выкатить'));
+  assert.ok(button(f.message('shipped'), 'Запросить выкатку'));
   assert.equal(releases(f).length, 1);
   assert.equal(f.ctx.state.active('shipped').length, 1);
 });
@@ -169,7 +209,7 @@ test('conflicting Board and Astra SHAs block even when a later feed agrees with 
   await boot(f);
   const m = f.message('shipped');
   assert.match(m.text, /Расхождение квитанций/);
-  assert.ok(!JSON.stringify(m).includes('Выкатить'));
+  assert.ok(!JSON.stringify(m).includes('Запросить выкатку'));
   assert.equal(f.all('cutover').length, 0);
 });
 

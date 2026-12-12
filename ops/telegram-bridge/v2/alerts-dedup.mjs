@@ -1,6 +1,6 @@
 import { short, utc } from './html-cards.mjs';
 import { array, ops, token } from './ports.mjs';
-import { digest } from './state.mjs';
+import { digest, freshPost } from './state.mjs';
 
 export const COOLDOWN = 10 * 60_000;
 const kinds = {
@@ -61,11 +61,23 @@ function update(ctx, item, key) {
   const escalation = item.severity === 'bad' && card.item?.severity !== 'bad';
   if (!resolved && old && !card.done && !escalation &&
       (digest(card.item) === digest(item) || now - card.changed < COOLDOWN)) return;
+  const notify = !resolved && (escalation || card.done);
+  if (notify && old) {
+    if (card.sending) {
+      // Keep the old ambiguous send recoverable, without letting it suppress
+      // a distinct escalation or recurrence. Both changes share the alert batch.
+      ctx.state.present({ ...card, key: 'past:' + digest([key, card.sending]), done: true },
+        { title: 'Инцидент обновлён', lead: 'См. новое сообщение · ' + card.item.id });
+      delete card.sending;
+    }
+    freshPost(card);
+  }
   if (!old || old.done) card.opened = now;
   if (!resolved) card.item = item;
   card.changed = now;
   card.done = resolved;
   const detail = card.item;
+  const audible = notify || detail.severity === 'bad' || (!card.mid && card.silent === false);
   const header = resolved ? '🟢 RESOLVED' : detail.severity === 'bad' ? '🔴 Инцидент' : '🟠 Внимание';
   if (resolved && !card.mid && !card.sending) {
     // A short incident that cleared while backlogged shouldn't generate a page.
@@ -78,7 +90,7 @@ function update(ctx, item, key) {
     lead: `${detail.title} · ${resolved ? 'норма восстановлена' : detail.next}`,
     proof: [`С ${utc(card.opened)}${resolved ? ' до ' + utc(now) : ''} · ${detail.id}`,
       detail.proof, resolved && item.proof !== detail.proof && item.proof],
-  }, [], { silent: resolved || detail.severity !== 'bad' });
+  }, [], { silent: resolved || !audible });
 }
 
 export function projectAlerts(ctx, s) {
