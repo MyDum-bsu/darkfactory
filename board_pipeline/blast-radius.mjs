@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { extractInvariantContract } from './spec-audit.mjs';
 import { buildSourceIndex } from './source-index.mjs';
 export { extractImports, resolveLocalImports } from './source-index.mjs';
 
@@ -53,17 +54,7 @@ export function blastRadiusFromIndex({ importersByFile: graph, truncated }, chan
 
 // The pre-execution contract is data in the digest-bound brief, never argv.
 // Every writer needs it; a directory fence is an opaque prospective diff.
-function writerInvariant(brief) {
-  const blocks = [...String(brief).matchAll(/^```invariant-spec\s*\n([\s\S]*?)^```[ \t]*$/gm)];
-  let contract;
-  if (blocks.length === 1) try { contract = JSON.parse(blocks[0][1]); } catch { /* Reject below. */ }
-  const text = v => typeof v === 'string' && !!v.trim();
-  if (!text(contract?.property) || !text(contract.domain) || !text(contract.oracle) ||
-      !Array.isArray(contract.tests) || !contract.tests.length || !contract.tests.every(text)) {
-    return null;
-  }
-  return { property: contract.property, domain: contract.domain, oracle: contract.oracle, tests: contract.tests };
-}
+const writerInvariant = brief => extractInvariantContract(String(brief)).contract;
 
 export function writerProofPlan(brief, report) {
   const invariant = writerInvariant(brief);

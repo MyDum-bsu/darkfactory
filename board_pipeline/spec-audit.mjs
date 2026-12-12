@@ -208,7 +208,7 @@ export function parseSpecAuditVerdict(rawText) {
   return { ok: true, verdict: parsed.verdict, findings, blockingFindings, reason: null };
 }
 
-function extractInvariantContract(specText) {
+export function extractInvariantContract(specText) {
   const blocks = [...specText.matchAll(INVARIANT_BLOCK_RE)];
   if (blocks.length === 0) return { ok: false, reason: 'invariant_spec_missing', contract: null, parsed: null };
   if (blocks.length > 1) return { ok: false, reason: 'invariant_spec_multiple', contract: null, parsed: null };

@@ -9,6 +9,7 @@ import { createDispatcher } from './dispatcher.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
 import { teamleadIntakePrompt } from './intake-prompt.mjs';
 import { queueModeSpecInputs } from './run-transport.mjs';
+import { writerProofPlan } from './blast-radius.mjs';
 import { watchProjectRequests } from './teamlead-runner.mjs';
 import { openUnifiedLedger } from './unified-ledger.mjs';
 import { buildReviewInstruction } from './review-policy.mjs';
@@ -32,9 +33,10 @@ const posted = message => ({ type: 'message.posted', message });
 const owner = { id: '51', channel: 'demo/requests', re: null, by: { actor: 'owner' }, labels: {}, text: quote };
 const split = { ...owner, id: '60', by: { actor: 'arbiter' }, text: 'Separate compatibility checks.',
   labels: { decision: 'SPLIT', verbatim_request_id: owner.id } };
+const invariant = { property: 'Preserve API', domain: 'valid inputs', oracle: 'unchanged output', tests: ['tests/api'] };
 const plan = { cards: [
-  { key: 'build', text: 'Implement API', allowed_paths: 'src/api', needs: [] },
-  { key: 'check', text: 'Check compatibility', allowed_paths: 'tests/api', needs: ['build'] },
+  { key: 'build', invariant, text: 'Implement API', allowed_paths: 'src/api', needs: [] },
+  { key: 'check', invariant, text: 'Check compatibility', allowed_paths: 'tests/api', needs: ['build'] },
 ] };
 
 async function fixture(t, channel = 'writers') {
@@ -118,8 +120,9 @@ test('managed Board event → project-bound tool-less hc → atomic DAG → dige
     assert.equal(card.labels.verbatim_request_id, '51');
     assert.equal(card.labels.spec_digest, createHash('sha256').update(card.text).digest('hex'));
     // Production queue transport has only text + spec_digest, not a request object.
-    const { reviewSpec } = queueModeSpecInputs({ route: {}, attempt: { specText: card.text, spec_digest: card.labels.spec_digest },
+    const { reviewSpec, workerBrief } = queueModeSpecInputs({ route: {}, attempt: { specText: card.text, spec_digest: card.labels.spec_digest },
       operatorBrief: 'implement', reviewSpec: 'verify' });
+    assert.equal(writerProofPlan(workerBrief, { changedPaths: [], affectedTests: [] }).property, invariant.property);
     for (const round of [1, 2]) {
       assert.ok(buildReviewInstruction({ binding, prompt: reviewSpec, round }).includes(quote));
       assert.ok(buildReviewInstruction({ binding, card, prompt: 'Lead summary only', round }).includes(quote));
@@ -195,11 +198,11 @@ const piTail = (provider, model) => ['pi', '--print', '--provider', provider, '-
 test('teamlead provider and model come from policy and keep the exact google/gemini defaults', async t => {
   {
     const { project, run, launches } = await fixture(t);
-    project.policyData.teamlead.provider = 'anthropic';
-    project.policyData.teamlead.model = 'claude-opus-5';
+    project.policyData.teamlead.provider = 'google-ai-ultra';
+    project.policyData.teamlead.model = 'gemini-4-carbon';
     await run([posted(owner)]);
     assert.equal(launches.length, 1);
-    assert.deepEqual(launches[0][1].slice(launches[0][1].indexOf('pi'), -1), piTail('anthropic', 'claude-opus-5'));
+    assert.deepEqual(launches[0][1].slice(launches[0][1].indexOf('pi'), -1), piTail('google-ai-ultra', 'gemini-4-carbon'));
   }
   {
     const { run, launches } = await fixture(t);
@@ -210,7 +213,9 @@ test('teamlead provider and model come from policy and keep the exact google/gem
 
 test('invalid teamlead provider or model fails closed before any hc launch', async t => {
   for (const patch of [{ model: 'bad model' }, { model: '' }, { model: 42 }, { model: null },
-    { provider: 'has space' }, { provider: '' }, { provider: null }]) {
+    { provider: 'has space' }, { provider: '' }, { provider: null }, { provider: 'opencode-go' },
+    { provider: 'anthropic', model: 'claude-opus-5' }, { model: 'claude-sonnet-5-5-high' },
+    { model: 'gpt-6.2-sol' }, { model: 'claude-opus-5-5-medium' }]) {
     const { project, run, launches, batches } = await fixture(t);
     Object.assign(project.policyData.teamlead, patch);
     await assert.rejects(run([posted(owner)]), /teamlead_model_invalid/);
@@ -336,13 +341,15 @@ test('policy_digest precedence: explicit pin beats resolvedPolicyDigest, resolve
     for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, 'b'.repeat(64));
   }
   {
-    // Operator file paths that do not exist prove the files are never consulted
-    // when a valid resolvedPolicyDigest is enrolled.
+    // Missing review files prove no fallback digest was computed. The brief
+    // remains a separate input to the mandatory writer contract check.
     const { project, run, batches } = await fixture(t);
     delete project.policyData.policyDigest;
     project.policyData.resolvedPolicyDigest = 'c'.repeat(64);
     const dir = dirname(project.repo_dir);
-    Object.assign(project.policyData, { brief: join(dir, 'missing-brief'), reviewPrompt: join(dir, 'missing-prompt'),
+    const brief = join(dir, 'brief');
+    await writeFile(brief, 'Keep the API stable.');
+    Object.assign(project.policyData, { brief, reviewPrompt: join(dir, 'missing-prompt'),
       reviewGate: join(dir, 'missing-gate') });
     await run([posted(owner)]);
     for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, 'c'.repeat(64));
@@ -405,4 +412,43 @@ test('direct_lead default does not subscribe; fleet starts one feed for each man
     }) });
   await d.tick(); await d.tick(); await d.drain();
   assert.deepEqual(starts, ['two']); assert.deepEqual(stops, ['two']);
+});
+
+test('managed cards are admissible by the writer without duplicating the pinned brief contract', async t => {
+  const { project, run, prompts, batches } = await fixture(t);
+  const brief = 'Implement this.\r\n```invariant-spec\r\n' + JSON.stringify(invariant) + '\r\n```\r\n';
+  project.policyData.brief = join(dirname(project.repo_dir), 'op-brief');
+  await writeFile(project.policyData.brief, brief);
+  const result = { cards: plan.cards.map(({ invariant, ...card }) => card) };
+  await run([posted(owner)], { result });
+  assert.ok(prompts[0].includes('already contains the invariant'));
+  for (const task of [...batches.values()][0].tasks) {
+    assert.ok(!task.text.includes('invariant-spec'));
+    const { workerBrief } = queueModeSpecInputs({ route: {}, operatorBrief: brief,
+      attempt: { specText: task.text, spec_digest: task.labels.spec_digest }, reviewSpec: 'verify' });
+    assert.equal(writerProofPlan(workerBrief, { changedPaths: [], affectedTests: [] }).oracle, invariant.oracle);
+  }
+});
+
+test('a missing, malformed or duplicate proof blocks the entire DAG before Board publication', async t => {
+  for (const issue of [{ invariant: undefined }, { invariant: { ...invariant, tests: [] } },
+    { invariant: { ...invariant, extra: 'unexpected' } },
+    { text: 'Extra\n```invariant-spec\n' + JSON.stringify(invariant) + '\n```' }]) {
+    const { run, batches, prompts } = await fixture(t);
+    const result = { cards: [plan.cards[0], { ...plan.cards[1], ...issue }] };
+    await assert.rejects(run([posted(owner)], { result }), /teamlead_invariant_invalid/);
+    assert.equal(batches.size, 0);
+    assert.match(prompts[0], /"invariant":\{"property":/);
+  }
+});
+
+test('an invalid pinned brief is rejected even with an enrolled digest and never billed', async t => {
+  for (const source of [null, '```invariant-spec\n{}\n```']) {
+    const { project, run, launches, batches } = await fixture(t);
+    project.policyData.brief = join(dirname(project.repo_dir), 'op-brief');
+    if (source) await writeFile(project.policyData.brief, source);
+    await assert.rejects(run([posted(owner)]), /teamlead_(?:policy|invariant)_invalid/);
+    assert.equal(launches.length, 0);
+    assert.equal(batches.size, 0);
+  }
 });

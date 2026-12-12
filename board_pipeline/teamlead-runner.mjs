@@ -6,7 +6,7 @@
 // verbatim_request_id pointing to the owner root, or replies to that root.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -21,6 +21,7 @@ import { createPilotSwitch } from './pilot-gate.mjs';
 import { resolveMemoryStoreDir, resolveProjectMemory } from './project-memory.mjs';
 import { verbatimOwnerRequestBlock } from './review-policy.mjs';
 import { parseAllowedPaths } from './scope-fence.mjs';
+import { extractInvariantContract } from './spec-audit.mjs';
 import { readUnifiedDecisionSlice } from './unified-ledger.mjs';
 import { scrubbedWorkerChildEnv } from './worker-runtime.mjs';
 
@@ -40,7 +41,10 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
   const configuredModel = project.policyData?.teamlead?.model;
   const leadProvider = configuredProvider === undefined ? 'google' : configuredProvider;
   const leadModel = configuredModel === undefined ? 'gemini-4-neon' : configuredModel;
-  if (!token(leadProvider) || !token(leadModel)) fail('teamlead_model_invalid');
+  if (!token(leadProvider) || !token(leadModel) ||
+      /(?:claude|anthropic|sonnet|opus|opencode-go|zcode|(?:^|[-/.])sol(?:$|[-/.]))/i.test(leadProvider + '/' + leadModel)) {
+    fail('teamlead_model_invalid');
+  }
   const cwd = await realpath(project.repo_dir);
   const space = await resolveHerdrSpace({ ...project, repo_dir: cwd,
     herdrSpaceId: project.policyData?.route?.herdrSpaceId ?? project.herdrSpaceId }, { docsPath });
@@ -67,14 +71,14 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
 
 // Require topological order: a dependency can only name an earlier key in
 // this batch. Model output supplies no labels, routing, IDs or owner quotes.
-function boardCards(plan, policy, message, block) {
+function boardCards(plan, policy, message, block, brief) {
   const { cards } = plan ?? {};
   if (!Array.isArray(cards) || !cards.length || cards.length > 100) fail('teamlead_plan_invalid');
   const keys = new Set();
   const fence = message.labels?.allowed_paths;
   const ceiling = fence === undefined ? null : parseAllowedPaths(fence);
   return cards.map(card => {
-    if (!card || Object.keys(card).some(k => !['key', 'text', 'needs', 'allowed_paths'].includes(k)) ||
+    if (!card || Object.keys(card).some(k => !['key', 'text', 'needs', 'allowed_paths', 'invariant'].includes(k)) ||
         !token(card.key) || card.key.length > 64 || keys.has(card.key) ||
         typeof card.text !== 'string' || !card.text.trim() || !Array.isArray(card.needs) ||
         card.needs.length > 20 || new Set(card.needs).size !== card.needs.length ||
@@ -84,7 +88,15 @@ function boardCards(plan, policy, message, block) {
     if (allowed.length > 256 || (ceiling && paths.some(path => !ceiling.some(limit =>
       path === limit || (limit.endsWith('/') && path.startsWith(limit)))))) fail('teamlead_scope_invalid');
     keys.add(card.key);
-    const text = `${card.text}\n\n${block}`;
+    if (card.invariant !== undefined && (!card.invariant || typeof card.invariant !== 'object' ||
+        Object.keys(card.invariant).some(k => !['property', 'domain', 'oracle', 'tests'].includes(k)))) {
+      fail('teamlead_invariant_invalid');
+    }
+    const proof = card.invariant === undefined ? '' :
+      '\n\n```invariant-spec\n' + JSON.stringify(card.invariant) + '\n```';
+    const text = `${card.text}${proof}\n\n${block}`;
+    // Validate the same composite the queue writer will later consume.
+    if (!extractInvariantContract(brief + '\n\n' + text).ok) fail('teamlead_invariant_invalid');
     if (text.length > 10_000) fail('teamlead_card_too_long'); // never truncate the original
     return { key: card.key, text, needs: card.needs.map(key => ({ key })), noSync: true,
       labels: { [policy.label.key]: policy.label.value, repo_id: policy.route.repoId,
@@ -167,12 +179,22 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
   if (!token(project.repo_id) || policy.route?.repoId !== project.repo_id ||
       channel !== policy.channel || !actor(lead?.owner_actor) || !actor(lead.arbiter_actor) ||
       lead.owner_actor === lead.arbiter_actor || policy.route.finish !== 'verified') fail('teamlead_policy_invalid');
+  const readBrief = async () => {
+    if (policy.brief === undefined) return '';
+    if (typeof policy.brief !== 'string' || !policy.brief ||
+        [project.repo_dir, project.worktree, policy.handoffDir].some(dir => inside(dir, policy.brief)) ||
+        await realpath(policy.brief).catch(() => null) !== policy.brief || !(await lstat(policy.brief)).isFile()) {
+      fail('teamlead_policy_invalid');
+    }
+    return readFile(policy.brief, 'utf8');
+  };
+  const brief = await readBrief();
   const policyDigest = await resolveTeamleadPolicyDigest(policy);
   const requests = checkChannel(`${project.repo_id}/requests`);
   const checkSwitch = await createPilotSwitch(policy.pilot.killSwitch);
   async function guard() {
     signal?.throwIfAborted();
-    if (await readFile(project.policy, 'utf8') !== project.bytes) fail('fleet_policy_changed');
+    if (await readFile(project.policy, 'utf8') !== project.bytes || await readBrief() !== brief) fail('fleet_policy_changed');
     await checkSwitch();
   }
   async function board(path, { body, missingBatch = false } = {}) {
@@ -217,10 +239,12 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
       const block = verbatimOwnerRequestBlock({ verbatim_request_id: owner.id, verbatim_owner_quote: owner.text });
       const fence = owner.labels?.allowed_paths;
       if (fence !== undefined) parseAllowedPaths(fence);
-      const prompt = teamleadIntakePrompt({ requestBlock: block, splitContext: split && trigger.text, fence,
+      const inherited = extractInvariantContract(brief + '\n\n' + block);
+      if (!inherited.ok && inherited.reason !== 'invariant_spec_missing') fail('teamlead_invariant_invalid');
+      const prompt = teamleadIntakePrompt({ inheritedInvariant: inherited.ok, requestBlock: block, splitContext: split && trigger.text, fence,
         codeContext: teamleadCodeContext(project.repo_dir, fence), ...await projectKnowledge(project) });
       const plan = await runProjectTeamlead(project, prompt, { docsPath, execFile, signal });
-      const tasks = boardCards(plan, { ...policy, policyDigest }, owner, block);
+      const tasks = boardCards(plan, { ...policy, policyDigest }, owner, block, brief);
       await guard();
       const receipt = await board('/tasks/batch', { body: { channel, id: batch, tasks } });
       if (receipt?.tasks?.length !== tasks.length || !receipt.tasks.every(t => t.channel === channel)) {
