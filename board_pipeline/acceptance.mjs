@@ -1157,6 +1157,8 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   return { status: 'verified', loc, review: rev, actual, tamper, visual };
 }
 
+// Deprecated v1 injected-port contract for replay and compatibility tests.
+// No production entrypoint binds it to a Board. HC uses acceptHeld below.
 export async function accept({ handoff, policy, journal, ports }) {
   const journalStat = await stat(journal).catch(() => null);
   if (!journalStat || !journalStat.isDirectory()) {

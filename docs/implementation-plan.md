@@ -95,7 +95,7 @@
 
 | Модуль | Изменение и граница |
 |---|---|
-| `board_pipeline/acceptance.mjs`, `submit.mjs` | Один механизм тестов/ревью/seal. Новый вход `acceptHeld(attemptRef, candidateSha)` не вызывает `claim`; возвращает `verified`/`rework`/`hold` с receipt. Операторский `submit` сохраняется как совместимый ручной путь v1; не копировать приёмку |
+| `board_pipeline/acceptance.mjs` | One verification and seal path. `acceptHeld` consumes the current attempt without claiming again. The standalone v1 submit CLI is retired in [v2](DARKFACTORY_V2_RETHINK.md#cutover). |
 | `board_pipeline/native-board.mjs` | Изолировать claim/renew/held/release/settle. Native `ready`, реальный `epoch/until`; контроллер не подменяет Board и не опирается только на проекцию статуса одного события. Секреты только в доверенном состоянии процесса |
 | Новый небольшой контроллер в `board_pipeline/` | Узкий pull/claim, один активный слот, записанный intent, привязка запуска BB и восстановление, сдача/возврат, состояние и один вопрос. Начать foreground, не устанавливать демона на живую Board до доказательства. Пользовательский view — та же карточка |
 | `runtime.mjs`, существующий `board-review.mjs` | Повторно использовать точный Git snapshot и локальный runner. Квитанция ревью в v2 привязана к зарегистрированной попытке/версии политики; повторный старый checkpoint не выдаётся за новый ход. Тестовый URL, путь к журналу и область ревью изолированы **обеими** сторонами; актуальный установленный gateway не переписывать для пилота без отдельного решения |
