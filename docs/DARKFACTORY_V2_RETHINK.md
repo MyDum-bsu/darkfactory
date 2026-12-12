@@ -16,7 +16,7 @@ The accounting unit matters. A Board card may have several attempts. An attempt 
 
 ### Attempt summaries
 
-Read-only cut at 2026-12-12 03:22:51 UTC. Eleven fleet journals, 467 `attempt_summary` rows from 2026-11-28 06:32:59.409 to 2026-12-12 01:58:21.797 UTC. **445** distinct nonempty attempt IDs, **304** identifiable cards and 295 partial summaries. Eighteen partial rows, including six done, have no repository, task or attempt ID. A null ID is never a card. Counts below are per **row** unless specified. To reproduce the quantiles, drop missing values, sort finite observations ascending and take zero-based rank `floor(n × q)`. No imputation. Aggregated durations can overlap across slots.
+Read-only cut at 2026-12-12 03:22:51 UTC. Eleven fleet journals, 467 `attempt_summary` rows from 2026-11-28 06:32:59.409 to 2026-12-12 01:58:21.797 UTC. **445** distinct nonempty attempt IDs, **304** identifiable cards by `(repo_id, task_id)` and 295 partial summaries. Eighteen partial rows, including six done, have no repository, task or attempt ID. A null ID is never a card. Counts below are per **row** unless specified. To reproduce the quantiles, drop missing values, sort finite observations ascending and take zero-based rank `floor(n × q)`. No imputation. Aggregated durations can overlap across slots.
 
 | Measured field | Observations | Total ms | p50 ms | p95 ms | Max ms |
 |---|---:|---:|---:|---:|---:|
@@ -51,7 +51,7 @@ Outcomes were 241 done, 198 hold, 17 uncertain, 6 lease lost, 5 working. A done 
 | Pi stream | 57 | 21,436,637 | 582,526 | 43,441,421 | 51 |
 | Raw critic fields | 253 | 161,400,831 | 5,949,700 | 320,469,534 | 216 |
 
-The old panel puts a sum under the primary source. These labels do not identify the individual providers in a bill. A Pi stream can report cache reads separately from fresh input. A Devin export can include cached input inside prompt totals. Subtracting cache globally would produce **negative** fresh input. Adding it globally double counts. Critic input median 170,143 and maximum 9,536,250 describe only the 253 populated rows. Worker coverage is **0/467** numeric (180 explicitly unavailable, 287 null). There are no numeric arbiter summaries. Neither zero tokens nor a historical end-to-end ratio can be inferred.
+The `summaries.rawCriticBySource` table selects rows with a numeric critic input and groups the two other raw fields under the same source. None of those rows fell outside the three named adapters. The old panel puts a sum under the primary source. These labels do not identify the individual providers in a bill. A Pi stream can report cache reads separately from fresh input. A Devin export can include cached input inside prompt totals. Subtracting cache globally would produce **negative** fresh input. Adding it globally double counts. Critic input median 170,143 and maximum 9,536,250 describe only the 253 populated rows. Worker coverage is **0/467** numeric (180 explicitly unavailable, 287 null). There are no numeric arbiter summaries. Neither zero tokens nor a historical end-to-end ratio can be inferred.
 
 ### Direct evidence from retained artifacts
 
@@ -66,8 +66,10 @@ For text counts use UTF-8 byte length and the `o200k_base` BPE per recovered mes
 | Devin request matched by request digest | 126 | 2,398,600 | 574,537 | 4,510 | 6,190 |
 | Devin tool observations | 127 | 23,246,772 | 6,885,095 | 49,077 | 114,871 |
 | Pi critic request | 180 | 3,316,911 | 799,473 | 4,321 | 5,692 |
-| Pi tool observations | 180 | 11,615,123 | 3,039,106 | 12,780 | 49,269 |
+| Pi tool observations | 169 | 11,615,123 | 3,039,106 | 14,061 | 49,269 |
 | Arbiter request | 4 | 85,112 | 20,526 | 5,434 | 6,128 |
+
+The Pi request sample covers 180 sessions. Only 169 have retained tool-result events. The other 11 contribute no measured tool text. Including empty streams at zero would give a median of 12,780 tokens per session. The table and the audit CLI restrict that row to observed results. Neither treatment changes the recovered total.
 
 543 initial launches consumed 2,456,544 tokens (p50 4,525). 113 fresh rework launches consumed 275,131 (p50 2,319). Detected sections include 647,495 tokens of brief in 543 messages, 460,035 of skills in 480, 405,451 of taste in 222, 56,459 of writing plan in 222, 54,254 of code map in 71. Sections vary by route. These are diagnostics, not independent amounts to sum or permission to delete operator rules.
 
@@ -96,7 +98,7 @@ Count the request plus all preceding tool results at each assistant turn. On the
 
 There were 27,131 check logs totalling 114,184,353 bytes. 21,679 files were referenced from proof artifacts (21,430 mutation and 249 CRAP). For 181 mutation runs with timestamped files the interval between first and last evidence write had a median of 739.35 s, p95 2,874.29 s and maximum 3,322.40 s. These are elapsed spans between writes. They exclude setup and can include queueing. They are neither process timers nor paid tokens. Feeding 114 MB of logs back into prompts would be an avoidable new cost.
 
-One counterfactual is exact **given the recorded completion order**. In 32 red, nonempty runs with 9,301 mutants planned, stopping the serial schedule immediately when the 80% threshold becomes impossible would skip 5,070 tests (23.86% of all 21,249). Allowing one or three more completions per such run leaves 5,038 or 4,974. Wall time saved depends on worker count, which mutants finish first and their duration. The v2 implementation never cancels an in-flight failure or uses a partial sample for green.
+One counterfactual is exact **given the recorded completion order**. In 32 red, nonempty runs with 9,301 mutants planned, stopping the serial schedule immediately when the 80% threshold becomes impossible would skip 5,070 tests (23.86% of all 21,249). Allowing one or three more completions per such run leaves 5,038 or 4,974. To reproduce this from `proof.redSchedule`, drop the initial passing baseline. Count only exit 0 as a survivor in the remaining evidence, which is appended in completion order. Reconcile with the reported kill total and exclude incomplete runs. All 32 reconcile. A nonzero exit alone does not certify a kill. Wall time saved depends on worker count, which mutants finish first and their duration. The v2 implementation never cancels an in-flight failure or uses a partial sample for green.
 
 ### Reproduce the private census
 
@@ -352,6 +354,8 @@ This adds 204,109 and 204,031 tokens to the respective input totals. The resulti
 
 Mutation control on the last task executes real variants. The weak suite used to kill 3 of 9 and fail. With two confirmed survivors the best possible outcome is 7 of 9, so the serial v2 run fails after **2 of 9 executions** with no extrapolated rate. The stronger suite executes and kills **9 of 9** on both revisions. This saves seven red-path executions. The benchmark assigns no token or wall-time credit to them.
 
+[Mutation tests](../board_pipeline/mutation-gate.test.mjs) also enumerate all kill patterns for one to ten variants at widths one through four. The full-score oracle agrees on **8,184** schedules, including 200 exactly on the 80% boundary. All 400 passing schedules execute every variant. Separate checks inject invalid results while work is in flight.
+
 ### What would disprove the claim
 
 | Condition | v1 tokens | v2 tokens | Ratio | v1 bytes | v2 bytes | Ratio |
@@ -392,6 +396,8 @@ The offline full run requires `TLA_TOOLS_JAR` and a locally built, pinned `TLA_N
 This branch was qualified locally with Node 22.23.5, the isolated Board SDK, rootless Docker, Java 17 and the TLA+ tools 1.7.4 release. The parent test namespace has no network or live credentials. A local Java class-data archive built from the installed jar and `-XX:TieredStopAtLevel=1` reduce startup cost. No JVM, image or cached verification result is included in Git.
 
 [The formal harness](../specs/tla/check.mjs) dispatches six bases and 29 negative controls through one CPU- and memory-bounded queue. Each still has its own JVM, configuration, state and extraction directory. The executable drains active jobs after failure. [The integration suite](../specs/tla/trace-validate.test.mjs) can overlap its independent container and Board fixtures. A standalone run caught all 29 at the expected invariant in **23.8 s**, followed by **10/10** trace and image tests in **22.9 s**. During concurrent host load earlier runs exceeded the hard deadline, including a 45.0 s run with all faults detected. Those failed. Timing is hardware-dependent. No time limit was raised.
+
+Use fast local scratch for the disposable Docker and Board fixtures. A separate run under severe filesystem contention timed out during container and local Board startup. Retain the network and teardown checks. A signal or a missing service URL is a failed test.
 
 The reference SHA-256 of the complete JSON replay, including the trailing newline, is `72675e1f79071b98906e8991358ef45b4a577ab0469b5acc97ac45d268c637f5`. A mismatch calls for rechecking the raw per-role and paired-case counts. Verify the exact checkout separately with `git rev-parse HEAD` and `git status --short`.
 
@@ -442,3 +448,4 @@ Implementation and verification commits grouped by review surface. The baseline 
 | [Accounting](../board_pipeline/usage-accounting.mjs) | `1ef1281e` worker counters, `28f92c84` seats, retries and arbiter, `db0303d4` comparable input and cache semantics, `dc961437` qualified journal windows |
 | [Wiring](../ops/df-map.mjs), [replay](../ops/bench-token-efficiency.mjs) and [retention](../ops/token-bench/audit.mjs) | `db4c6758` map roots, `9a83a830` paired replay, `c89f79ee` private census, `53806855` enrolled panels and prefix controls, `c02865dd` output and combined stress, `603e5453` observed packet use and extra turns |
 | [Conformance](../board_pipeline/conformance.test.mjs) | `70466343` align stale fixtures, `4704a42b` live profile smoke definitions, `dd8fdc79` deterministic lease-loss ordering, `cb516d0f` bounded TLC execution and outcome assertions |
+| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation |
