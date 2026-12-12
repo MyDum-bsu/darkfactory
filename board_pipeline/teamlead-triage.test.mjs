@@ -7,22 +7,34 @@ const digest = 'a'.repeat(64);
 const memory = { digest, ids: ['m1'], text: 'Memory line one.' };
 const decisions = { digest, ids: ['d1'], text: 'D-17 English internals.' };
 
-test('classifyHoldForLeadTriage routes lease loss and transient infrastructure reasons to infra_retry', () => {
+test('offline triage never authorizes replay after lease loss, ambiguities or infrastructure failures', () => {
   for (const input of [
     { outcome: 'lease_lost' },
     { outcome: 'lease_lost', reason: 'scope_fence_violation' },
+    { reason: 'worker_launch_outcome_unknown' },
+    { outcome: 'uncertain', reason: 'http_503' },
+    { phase: 'uncertain', reason: 'scope_fence_violation' },
+    { reason: 'verify_interrupted' },
+    { reason: 'completed_sha_not_confirmed' },
+    { reason: 'spot_preemption' },
+    { reason: 'http_429' },
+  ]) {
+    assert.deepEqual(classifyHoldForLeadTriage(input),
+      { kind: 'reconcile_controller', retryable: false, code: 'teamlead_hold_reconcile_controller' }, JSON.stringify(input));
+  }
+  for (const input of [
     { reason: 'transient_recovery_exhausted' },
     { reason: 'worker_idle_timeout' },
     { reason: 'local_error:spawn failed' },
     { reason: 'board_http_503' },
-    { reason: 'worker_launch_outcome_unknown' },
-    { reason: 'spot_preemption' },
+    { reason: 'transient_recovery_stop_unproved' },
+    { reason: 'transient_recovery_not_authorized' },
     { reason: 'SPOT_VM_RECLAIMED' },
     { reason: 'Board_HTTP_500' },
     { reason: 'TRANSIENT_RECOVERY_LOCK_LOST' },
   ]) {
     assert.deepEqual(classifyHoldForLeadTriage(input),
-      { kind: 'infra_retry', retryable: true, code: 'teamlead_hold_infra_retry' }, JSON.stringify(input));
+      { kind: 'escalate_cto_owner', retryable: false, code: 'teamlead_hold_escalate_cto_owner' }, JSON.stringify(input));
   }
 });
 

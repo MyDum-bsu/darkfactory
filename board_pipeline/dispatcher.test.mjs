@@ -1051,3 +1051,21 @@ test('quarantined controller WAL backs off the affected poll and resumes when th
   assert.equal(starts, 1);
   assert.deepEqual(errors, ['controller_quarantined', 'controller_quarantined']);
 });
+
+test('ambiguous effects fence an explicit task despite a retryable nested cause', async () => {
+  for (const mode of [{ phase: 'uncertain' }, { outcome: 'lease_lost' }, { quarantine: true },
+    { code: 'controller_quarantined' }]) {
+    const d = createDispatcher({
+      projects: [{ repo_id: 'lab', worktree: '/wt/unit' }], pool, resources: () => host(4096, 8),
+      poll: async () => ({ tasks: [{ id: 'task', allowed_paths: 'a/' }] }),
+      launch: async () => { throw Object.assign(new Error('lost response'), { failureReason: 'http_503', ...mode }); },
+    });
+    await d.tick();
+    await d.drain();
+    assert.deepEqual(d.getQuarantinedIds(), ['task']);
+    const result = filterRunnableTasks({ quarantinedIds: d.getQuarantinedIds(), tasks: [
+      { id: 'task' }, { id: 'follows', needs: ['task'] }, { id: 'independent' },
+    ] });
+    assert.deepEqual(result.runnable.map(task => task.id), ['independent']);
+  }
+});

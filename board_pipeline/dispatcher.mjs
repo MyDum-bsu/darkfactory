@@ -339,12 +339,11 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
   const feeds = new Map(), feedRetryAt = new Map(), feedDelays = new Map();
   let lifetime = new AbortController();
   let cursor = 0, running, draining = false, wakeRequested = false;
-  function recordTaskFailure({ taskId, reason, retryCount } = {}) {
+  function recordTaskFailure({ taskId, phase, reason, retryCount } = {}) {
     const key = taskId !== null && taskId !== undefined ? String(taskId).trim() : null;
     const effectiveRetries = retryCount !== undefined ? retryCount : (key ? (taskRetries.get(key) ?? 0) : retryCount);
     const verdict = shouldQuarantineTask({
-      taskId,
-      reason,
+      taskId, phase, reason,
       retryCount: effectiveRetries,
       ...(maxTransientRetries !== undefined ? { maxTransientRetries } : {}),
     });
@@ -456,13 +455,11 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
         }, error => {
           if (!signal.aborted || error !== signal.reason) {
             if (explicitTaskId !== null && error && typeof error === 'object') {
-              const failureReason = typeof error.failureReason === 'string'
-                ? error.failureReason
-                : (error.quarantine === true && typeof (error.reason ?? error.code) === 'string'
-                  ? (error.reason ?? error.code)
-                  : null);
-              if (failureReason !== null) {
-                recordTaskFailure({ taskId: explicitTaskId, reason: failureReason });
+              const fenced = error.quarantine === true || error.code === 'controller_quarantined' ||
+                [error.phase, error.outcome].some(value => value === 'uncertain' || value === 'lease_lost');
+              if (fenced || typeof error.failureReason === 'string') {
+                recordTaskFailure({ taskId: explicitTaskId, reason: error.failureReason,
+                  phase: fenced ? 'uncertain' : undefined });
               }
             }
             record(p, error, true);

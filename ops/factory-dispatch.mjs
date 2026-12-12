@@ -12,6 +12,7 @@ import { checkChannel } from '../board_pipeline/board-stigmergy.mjs';
 import { applyRoleRoutingOverride, canonicalPolicyPath,
   validatePolicyContract } from '../board_pipeline/config-compiler.mjs';
 import { calculateSlotCapacity, createDispatcher } from '../board_pipeline/dispatcher.mjs';
+import { reconciliationCode } from '../board_pipeline/failure-taxonomy.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { resolveHerdrSpace, worktreeRepoDir } from '../board_pipeline/herdr-spaces.mjs';
 import { boardActivation } from '../board_pipeline/pilot-gate.mjs';
@@ -202,16 +203,6 @@ export async function probeProviderAndClearQuarantine({ path, provider, probe, n
   return breaker.probeProviderAndClearQuarantine(provider);
 }
 
-// Expose only known reason codes. A controller error may carry provider
-// output, paths or a private Board message. Never relay arbitrary WAL text.
-const uncertaintyReasons = new Set([
-  'claim_target_unknown', 'claim_outcome_unconfirmed', 'worker_launch_outcome_unknown',
-  'spawn_outcome_unconfirmed_quarantine', 'feedback_delivery_unconfirmed', 'fresh_rework_unconfirmed',
-  'verify_interrupted', 'block_outcome_unconfirmed', 'blocking_reason_mismatch',
-  'reclaim_outcome_unconfirmed', 'resume_outcome_unconfirmed', 'scope_receipt_unconfirmed',
-  'completed_sha_not_confirmed', 'pilot_stopped', 'pilot_route_revoked',
-]);
-
 export async function pollProject(p, { fetchImpl = fetch } = {}) {
   // Recovery must not depend on a fresh ready card. Only the controller may
   // interpret or advance its WAL; never delete it to free a slot.
@@ -223,7 +214,7 @@ export async function pollProject(p, { fetchImpl = fetch } = {}) {
   if (record?.phase === 'uncertain') {
     // advance() cannot progress a terminal uncertain WAL. Spawning another
     // controller would only bill startup and record the same outcome again.
-    const reason = uncertaintyReasons.has(record.reason) ? record.reason : 'see_private_attempt';
+    const reason = reconciliationCode(record.reason) ?? 'see_private_attempt';
     throw Object.assign(new Error('controller_quarantined:' + reason), { code: 'controller_quarantined' });
   }
   if (record !== null) return true;

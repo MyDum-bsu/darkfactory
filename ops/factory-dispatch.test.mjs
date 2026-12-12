@@ -445,12 +445,14 @@ test('terminal uncertainty reports one bounded diagnostic without claiming, rela
   const state = await mkdtemp(join(tmpdir(), 'dispatch-uncertain-'));
   t.after(() => rm(state, { recursive: true, force: true }));
   const path = join(state, 'attempt.json');
-  for (const reason of ['feedback_delivery_unconfirmed', 'private provider text', 'secret', null]) {
+  const known = ['feedback_delivery_unconfirmed', 'split_post_unconfirmed', 'completed_sha_not_confirmed',
+    'transient_stop_interrupted', 'question_resume_claim_unconfirmed'];
+  for (const reason of [...known, 'private provider text', 'split_private_payload', 'secret', null]) {
     const original = JSON.stringify({ phase: 'uncertain', reason });
     await writeFile(path, original);
     await assert.rejects(pollProject({ state }, { fetchImpl: assert.fail }), {
       code: 'controller_quarantined',
-      message: 'controller_quarantined:' + (reason === 'feedback_delivery_unconfirmed' ? reason : 'see_private_attempt'),
+      message: 'controller_quarantined:' + (known.includes(reason) ? reason : 'see_private_attempt'),
     });
     assert.equal(await readFile(path, 'utf8'), original);
   }

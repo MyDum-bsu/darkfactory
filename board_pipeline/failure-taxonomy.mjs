@@ -4,53 +4,26 @@
 export const DEFAULT_MAX_TRANSIENT_RETRIES = 2;
 const DEFAULT_MAX_ENVELOPE_RETRIES = 1;
 
-const HARD_HOLD_EXACT = new Set([
-  'tamper_detected',
-  'tamper_gate_failed',
-  'tamper_sha_mismatch',
-  'tamper_port_missing',
-  'test_deleted',
-  'test_file_deleted',
-  'file_type_changed',
-  'test_skipped',
-  'assertion_weakened',
-  'gate_bypass',
-  'secret_leak',
-  'scope_fence_violation',
-  'scope_violation',
-  'allowed_paths_violation',
-  'provider_auth_or_billing',
-  'auth_failed',
-  'billing_exhausted',
-  'invalid_api_key',
-  'preflight_disk_low',
-  'preflight_branch_drift',
-  'preflight_base_broken',
-  'preflight_invalid_input',
-  'branch_drift_detected',
-  'deploy_red_stop_blocked',
-  'owner_answer_required',
-  'owner_approval_required',
-  'release_not_authorized',
-  'route_not_authorized',
-  'pilot_stopped',
-  'lease_lost',
-  'lease_lost_before_spawn',
-  'lease_lost_before_feedback',
-  'lease_expired_during_transient_renewal_failure',
-  'lease_renewal_transient_failures_exhausted',
-  'checkpoint_drift',
-  'l2_checkpoint_drift',
-  'question_resume_checkpoint_drift',
-  'review_profile_mismatch',
-  'spawn_outcome_unconfirmed_quarantine',
-  'fresh_rework_unconfirmed',
-  'reclaim_outcome_unconfirmed',
-  'resume_outcome_unconfirmed',
-  'scope_receipt_unconfirmed',
-  'deploy_release_port_missing',
+// A diagnostic allowlist, never an authority to reissue an effect. Other
+// outcomes and arbitrary provider text stay in the private journal.
+const RECONCILE = new Set([
+  'claim_target_unknown', 'claim_outcome_unconfirmed', 'worker_launch_outcome_unknown',
+  'spawn_outcome_unconfirmed_quarantine', 'feedback_delivery_unconfirmed', 'fresh_rework_unconfirmed',
+  'verify_interrupted', 'block_outcome_unconfirmed', 'blocking_reason_mismatch',
+  'reclaim_outcome_unconfirmed', 'resume_outcome_unconfirmed', 'scope_receipt_unconfirmed',
+  'completed_sha_not_confirmed', 'pilot_stopped', 'pilot_route_revoked', 'transient_stop_interrupted',
+  'arbitrated_seal_unconfirmed', 'scope_approval_missing', 'decision_ledger_unconfirmed',
+  'owner_answer_intent_unverified', 'question_hold_changed', 'question_new_epoch_unconfirmed',
+  'question_resume_checkpoint_drift', 'question_resume_claim_unconfirmed',
+  'question_unblock_state_changed', 'question_unblock_unconfirmed',
+  'split_route_unconfirmed', 'split_actor_unconfirmed', 'split_card_changed', 'split_request_changed',
+  'split_lease_unconfirmed', 'split_post_unconfirmed', 'split_supersession_unconfirmed', 'split_handoff_unconfirmed',
 ]);
 
+export const reconciliationCode = reason => RECONCILE.has(reason) ? reason : null;
+
+// Only enumerated causes are retryable. A prefix such as transient_ also
+// matches exhausted recovery, unproved stops and denied authorization.
 const TRANSIENT_EXACT = new Set([
   'provider_transient',
   'provider_quota_exhausted',
@@ -65,6 +38,11 @@ const TRANSIENT_EXACT = new Set([
   'upstream_timeout',
   'network_timeout',
   'network_error',
+  'network_econnreset',
+  'provider_transient:http_429',
+  'provider_transient:http_502',
+  'provider_transient:http_503',
+  'provider_transient:http_504',
   'econnreset',
   'etimedout',
   'econnrefused',
@@ -74,8 +52,6 @@ const TRANSIENT_EXACT = new Set([
   'worker_timeout',
   'session_lost',
   'hc_transient',
-  'transient_stop_interrupted',
-  'verify_interrupted',
   'lease_renewal_transient',
   'board_unavailable',
   'board_timeout',
@@ -97,7 +73,6 @@ const ENVELOPE_REWORK_EXACT = new Set([
   'missing_evidence',
   'mandatory_proof_failed',
   'fresh_base_conflict',
-  'completed_sha_not_confirmed',
   'no_commit',
   'l1_failed',
   'l2_rework',
@@ -114,27 +89,6 @@ const ENVELOPE_REWORK_EXACT = new Set([
   'lint_failed',
   'typecheck_failed',
   'build_failed',
-]);
-
-const HARD_HOLD_PREFIXES = Object.freeze([
-  'tamper_',
-  'scope_fence_',
-  'pilot_',
-  'deploy_red_stop',
-]);
-
-const TRANSIENT_PREFIXES = Object.freeze([
-  'provider_transient:',
-  'network_',
-  'transient_',
-  'upstream_',
-]);
-
-const ENVELOPE_PREFIXES = Object.freeze([
-  'envelope_',
-  'handoff_',
-  'l2_rework:',
-  'rework:',
 ]);
 
 function normalizeId(value) {
@@ -155,15 +109,11 @@ export function classifyFailureAction(reason) {
     return { action: 'hard_hold', maxRetries: 0, reason: 'empty_reason' };
   }
 
-  if (HARD_HOLD_EXACT.has(normalized) || HARD_HOLD_PREFIXES.some(p => normalized.startsWith(p))) {
-    return { action: 'hard_hold', maxRetries: 0, reason: normalized };
-  }
-
-  if (TRANSIENT_EXACT.has(normalized) || TRANSIENT_PREFIXES.some(p => normalized.startsWith(p))) {
+  if (TRANSIENT_EXACT.has(normalized)) {
     return { action: 'transient_retry', maxRetries: DEFAULT_MAX_TRANSIENT_RETRIES, reason: normalized };
   }
 
-  if (ENVELOPE_REWORK_EXACT.has(normalized) || ENVELOPE_PREFIXES.some(p => normalized.startsWith(p))) {
+  if (ENVELOPE_REWORK_EXACT.has(normalized)) {
     return { action: 'envelope_rework', maxRetries: DEFAULT_MAX_ENVELOPE_RETRIES, reason: normalized };
   }
 
@@ -174,10 +124,13 @@ export function shouldQuarantineTask({
   taskId,
   reason,
   retryCount,
+  phase,
   maxTransientRetries = DEFAULT_MAX_TRANSIENT_RETRIES,
 } = {}) {
   const id = normalizeId(taskId);
-  const classification = classifyFailureAction(reason);
+  const classification = phase === 'uncertain' || phase === 'lease_lost'
+    ? { action: 'hard_hold', maxRetries: 0, reason: reconciliationCode(reason) ?? phase }
+    : classifyFailureAction(reason);
 
   if (id === null ||
       !Number.isSafeInteger(retryCount) || retryCount < 0 ||

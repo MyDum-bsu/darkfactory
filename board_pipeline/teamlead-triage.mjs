@@ -5,20 +5,22 @@
 // escalation to the CTO/owner.
 import { decisionsPromptBlock, projectMemoryPromptBlock } from './intake-prompt.mjs';
 import { checkScopeFence, parseAllowedPaths } from './scope-fence.mjs';
+import { classifyFailureAction, reconciliationCode } from './failure-taxonomy.mjs';
 
-const INFRA_REASON = /^(?:transient_recovery_|worker_idle_timeout|local_error:|board_http_|worker_launch_outcome_unknown|spot_)/i;
-const TECHNICAL_REASON = /^(?:scope_fence_violation|scope_expansion_request|mutation_budget_exceeded|mandatory_proof_error:|l2_rework_limit_exceeded|crap_gate_failed|mutation_gate_failed)/i;
+const TECHNICAL_REASON = /^(?:scope_fence_violation|scope_expansion_request|mutation_budget_exceeded|mandatory_proof_error:[a-z0-9_]+|l2_rework_limit_exceeded|crap_gate_failed|mutation_gate_failed)$/;
 
-// Deterministic hold classification. Infrastructure noise is retryable;
-// technical gate failures route to automated triage; everything else —
-// product forks, security/secret/tamper blocks, missing owner approval and
-// any unknown or malformed reason — fails closed to the CTO/owner.
-export function classifyHoldForLeadTriage({ outcome, reason } = {}) {
-  const text = typeof reason === 'string' ? reason : '';
-  if (outcome === 'lease_lost' || INFRA_REASON.test(text)) {
-    return { kind: 'infra_retry', retryable: true, code: 'teamlead_hold_infra_retry' };
+// This offline advisory reader has no authority to retry an effect. Even
+// routine provider failures must respect the controller's current budget.
+export function classifyHoldForLeadTriage(receipt) {
+  const { outcome, phase, reason } = receipt ?? {};
+  const text = typeof reason === 'string' ? reason.trim().toLowerCase() : '';
+  const ambiguous = [phase, outcome].some(v => v === 'uncertain' || v === 'lease_lost');
+  const hold = [phase, outcome].every(v => v === undefined || v === 'hold');
+  if (ambiguous || reconciliationCode(text) ||
+      (hold && classifyFailureAction(text).action === 'transient_retry')) {
+    return { kind: 'reconcile_controller', retryable: false, code: 'teamlead_hold_reconcile_controller' };
   }
-  if (TECHNICAL_REASON.test(text)) {
+  if (hold && TECHNICAL_REASON.test(text)) {
     return { kind: 'technical_auto_triage', retryable: false, code: 'teamlead_hold_technical_auto_triage' };
   }
   return { kind: 'escalate_cto_owner', retryable: false, code: 'teamlead_hold_escalate_cto_owner' };
