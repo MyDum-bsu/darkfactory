@@ -22,8 +22,24 @@ function fleetAlerts(fleet) {
   });
 }
 
-function recovered(fleet, item) {
+function recovered(snapshot, item) {
+  const { fleetTelemetry: fleet, telemetry } = snapshot;
   if (!Array.isArray(fleet?.anomalies) || !Array.isArray(fleet.hosts)) return false;
+  // A computed zero from an empty fleet is not evidence of cost recovery.
+  if (item.id === 'burn_rate_high' && telemetry?.ok !== false) {
+    const usd = telemetry?.burnRatePerHrUsd ?? telemetry?.hourlyBurnUsd
+      ?? telemetry?.liveFactory?.burnRatePerHrUsd ?? telemetry?.liveFactoryBurnRatePerHrUsd;
+    return Number.isFinite(usd) && usd >= 0 && usd <= 2;
+  }
+  if (item.id === 'high_rework_rate' && telemetry?.ok !== false) {
+    const counts = array(telemetry?.attempts).slice(-32).map(a => a?.rounds?.rework)
+      .filter(n => Number.isFinite(n) && n >= 0);
+    const ratio = telemetry?.reworkRatio ?? telemetry?.reworkRate ?? telemetry?.rework_rate ?? telemetry?.recentReworkRatio;
+    if (Number.isFinite(ratio) && Number.isFinite(telemetry?.runs) && telemetry.runs >= 3) {
+      return ratio >= 0 && ratio <= 0.5;
+    }
+    return counts.length >= 3 && counts.filter(n => n > 0).length * 2 <= counts.length;
+  }
   const h = fleet.hosts.find(h => h?.host === item.project);
   if (h?.stale !== false) return false;
   const below = (n, limit) => Number.isFinite(n) && n >= 0 && n < limit;
@@ -92,7 +108,7 @@ export function projectAlerts(ctx, s) {
   for (const [key, item] of items) if (item) update(ctx, item, key);
   for (const { key, item } of ctx.state.active('alert')) {
     if (items.has(key)) continue;
-    if (item.source === 'fleet' ? recovered(s.fleetTelemetry, item) : complete) {
+    if (item.source === 'fleet' ? recovered(s, item) : complete) {
       update(ctx, { ...item, status: 'resolved' }, key);
     }
   }

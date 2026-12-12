@@ -2,7 +2,7 @@ import { readSecureFile } from '../config.mjs';
 import { positive } from './config.mjs';
 import { short } from './html-cards.mjs';
 import { boardRows } from './live-cockpit.mjs';
-import { array, claim, enabled, hash, intentStatus, ops, reconcile, sha, token, waiting } from './ports.mjs';
+import { array, claim, enabled, hash, intentStatus, ops, reconcile, sha, token } from './ports.mjs';
 import { digest } from './state.mjs';
 
 const DAY = 86_400_000;
@@ -61,7 +61,7 @@ function releases(ctx, s) {
       if (!r) continue;
       const prior = entries.get(r.key);
       // Different builds claiming the same completion must never share a gate.
-      if ((prior?.sha && prior.sha !== r.sha) || canonical.has(r.key)) {
+      if (prior?.conflict || (prior?.sha && prior.sha !== r.sha) || canonical.has(r.key)) {
         prior.binding = null;
         prior.conflict = true;
         continue;

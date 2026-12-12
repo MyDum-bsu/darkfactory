@@ -154,3 +154,24 @@ test('coalescing suppresses resolved backlogs, delivery budgets survive a restar
   assert.equal(f.all('sendMessage').length, 21);
   assert.equal(f.ctx.state.dirty().length, 0);
 });
+
+test('aggregate incident recovery requires evidence rather than an empty anomaly list', async t => {
+  const f = await fixture(t);
+  const fleet = f.snapshot.fleetTelemetry;
+  fleet.anomalies = [{ kind: 'burn_rate_high', host: null, severity: 'bad', metric: 3, threshold: 2 },
+    { kind: 'high_rework_rate', host: null, severity: 'warn', metric: 0.8, threshold: 0.5 }];
+  await f.step(0);
+  await f.step();
+  assert.equal(f.ctx.state.active('alert').length, 2);
+  fleet.anomalies = [];
+  fleet.summary = { hourlyBurnUsd: 0 };
+  await f.step(16_000);
+  assert.equal(f.ctx.state.active('alert').length, 2);
+  f.snapshot.telemetry = { hourlyBurnUsd: 1, runs: 5, reworkRatio: 0.2 };
+  await f.step(16_000);
+  await f.step();
+  assert.equal(f.ctx.state.active('alert').length, 0);
+  const cards = [...f.messages.values()].filter(m => m.message_thread_id === f.config.topics.alerts);
+  assert.equal(cards.length, 2);
+  assert.ok(cards.every(m => m.text.includes('🟢 RESOLVED')));
+});

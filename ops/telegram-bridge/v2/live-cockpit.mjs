@@ -4,22 +4,25 @@ import { digest } from './state.mjs';
 
 const pct = n => Number.isFinite(n) && n >= 0 && n <= 100;
 const percent = n => pct(n) ? Math.round(n) + '%' : '—';
-const projectOf = t => t?.repoId ?? t?.labels?.repo_id ?? t?.labels?.project ?? t?.channel?.split?.('/')[0];
+const projectOf = t => t?.repoId ?? t?.labels?.repo_id ?? t?.labels?.project
+  ?? (typeof t?.channel === 'string' ? t.channel.split('/')[0] : null);
+const taskId = t => t?.id ?? t?.task_id;
+const identified = t => token(taskId(t)) || (Number.isSafeInteger(taskId(t)) && taskId(t) > 0);
 
 export function boardRows(snapshot, projects, lane) {
   const explorer = snapshot.boardExplorer;
   if (Array.isArray(explorer?.projects)) {
     const boards = explorer.projects.filter(b => projects.includes(b?.id));
     if (boards.some(b => !Array.isArray(b.lanes?.[lane]))) return null;
-    return boards.flatMap(b => b.lanes[lane].filter(t => t?.id != null).map(t => ({ ...t, project: b.id })));
+    return boards.flatMap(b => b.lanes[lane].filter(identified).map(t => ({ ...t, id: String(taskId(t)), project: b.id })));
   }
   const field = { running: 'running', ready: 'queued', completed: 'recentlyCompleted' }[lane];
   const fromChannels = lane === 'completed' && Array.isArray(explorer?.channels);
   const tasks = fromChannels ? explorer.channels.flatMap(c => array(c?.tasks)
     .filter(t => ['completed', 'done'].includes(t?.state))) : snapshot[field];
   if (!Array.isArray(tasks)) return null;
-  return tasks.filter(t => projects.includes(projectOf(t))).map(t => ({
-    ...t, id: String(t.id ?? t.task_id), project: projectOf(t),
+  return tasks.filter(t => identified(t) && projects.includes(projectOf(t))).map(t => ({
+    ...t, id: String(taskId(t)), project: projectOf(t),
   }));
 }
 
@@ -42,9 +45,9 @@ function view(ctx, s) {
   const hosts = array(s.fleetTelemetry?.hosts).filter(h => token(h?.host));
   const health = hosts.length && hosts.every(h => Array.isArray(h.alerts) && typeof h.stale === 'boolean')
     ? `${hosts.filter(h => !h.stale && !h.alerts.length).length}/${hosts.length} в норме` : 'нет данных';
-  const disks = hosts.filter(h => !h.stale && pct(h.diskPct)).map(h => h.diskPct);
+  const disks = hosts.filter(h => h.stale === false && pct(h.diskPct)).map(h => h.diskPct);
   const quotas = s.models?.ok === true ? array(s.models.models).filter(m => m && m.effectiveStatus !== 'disabled' && pct(m.quotaPct)) : [];
-  const quota = quotas.length ? percent(Math.max(...quotas.map(m => m.quotaPct))) : '—';
+  const quota = percent(quotas.reduce((max, m) => Math.max(max, m.quotaPct), -1));
   const streams = new Map();
   for (const task of active ?? []) streams.set(task.project, (streams.get(task.project) ?? 0) + 1);
   const flows = Array.from(streams, ([name, count]) => `${name} ×${count}`).sort();
@@ -56,7 +59,7 @@ function view(ctx, s) {
     title, lead: `В работе ${active?.length ?? '—'}   ·   Очередь ${queued?.length ?? '—'}   ·   Потоки ${active ? streams.size : '—'}`,
     lines: [short(flows.join('  /  '), 72),
       `L1   ${stages(s, active, 'l1_local')}`, `L2   ${stages(s, active, 'l2_critic')}`,
-      `Узлы ${health} · диск ${percent(Math.max(...disks))}`,
+      `Узлы ${health} · диск ${percent(disks.reduce((max, p) => Math.max(max, p), -1))}`,
       `Квоты · пик ${quota} · SHA ${sha(last?.sha) ? last.sha.slice(0, 9) : '—'}`],
     status: ['answers', 'intake', 'cutover'].some(k => enabled(ctx, s, k)) ? null : '🔎 Только чтение',
     proof: [

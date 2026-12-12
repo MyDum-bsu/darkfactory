@@ -111,7 +111,9 @@ export async function intake(ctx, m, topic) {
   card ??= { key, thread: m.message_thread_id, kind: 'intake', revision: 0, sourceId: m.message_id };
   Object.assign(card, { proposal, voice: !!m.voice, editing: false, revision: card.revision + 1,
     expiresAt: ctx.now() + TTL });
-  present(ctx, card, await ctx.ports.snapshot());
+  // Persist the proposal before acknowledging the update. One fresh snapshot
+  // per poll batch then determines which controls can be displayed.
+  present(ctx, card, null);
   return true;
 }
 
@@ -127,8 +129,7 @@ export function intakeChoice(ctx, card, action) {
     else if (action === 'project' && !p.create && card.thread === ctx.config.topics.intake) {
       p.project = projects[(projects.indexOf(p.project) + 1) % projects.length];
     } else return false;
-  }
-  else if (action === 'refine') card.editing = true;
+  } else if (action === 'refine') card.editing = true;
   else if (action === 'route' && !p.create) p.route = p.route === 'board' ? 'herdr' : 'board';
   else if (action === 'backlog' || (action === 'launch' && !redStop(p.scope))) {
     const route = action === 'backlog' ? 'backlog' : p.route;
