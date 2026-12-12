@@ -17,7 +17,7 @@
     "test:integration": "node --test board_pipeline/pipeline.test.mjs board_pipeline/subject-flow.test.mjs board_pipeline/review-runner.integration.test.mjs board_pipeline/conformance.test.mjs board_pipeline/model-routing.integration.test.mjs",
     "test:live:review": "node --test board_pipeline/review-runner.live.test.mjs",
     "test:neon:live": "node --test --test-name-pattern='Neon live' board_pipeline/review-runner.live.test.mjs",
-    "test:sol-arbiter:live": "node --test --test-name-pattern='Sol arbiter live' board_pipeline/review-runner.live.test.mjs",
+    "test:opus-arbiter:live": "node --test --test-name-pattern='Opus arbiter live' board_pipeline/review-runner.live.test.mjs",
     "test:tla": "node specs/tla/check.mjs",
     "telemetry": "node board_pipeline/telemetry-report.mjs",
     "scorecard": "node board_pipeline/model-scorecard-report.mjs",
