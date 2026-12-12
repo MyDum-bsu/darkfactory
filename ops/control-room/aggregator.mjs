@@ -1313,7 +1313,8 @@ async function cli(argv) {
   const channels = [...new Set([...(values['board-channels'] ?? 'darkfactory').split(','),
     ...projects.map(p => p.channel)].filter(c => typeof c === 'string').map(c => c.trim()).filter(Boolean))];
   const boardToken = await loadBoardToken(values['board-token']);
-  const observeBoard = createBoardObserver({ boardUrl, token: boardToken, channels });
+  const observeBoard = createBoardObserver({ boardUrl, token: boardToken, channels,
+    recentCompletions: Boolean(process.env.TELEGRAM_OPS_PORT_TOKEN) });
   const driftRepos = await resolveDriftRepos(values['drift-repo']);
   const driftProvider = driftRepos.length
     ? createBranchDriftProvider(driftRepos,

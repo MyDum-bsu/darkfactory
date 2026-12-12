@@ -70,7 +70,7 @@ export async function loadBoardTasksFromApi(boardUrl, { fetchImpl, token = null,
 // снапшоте как boardStatus. Ответ {"version":"0.54.0","sync":[]} без
 // задач — корректный пустой срез, а не сбой.
 export function createBoardObserver({ boardUrl, token = null,
-  channels = ['darkfactory'], fetchImpl, timeoutMs = 5000, eventFeed } = {}) {
+  channels = ['darkfactory'], fetchImpl, timeoutMs = 5000, eventFeed, recentCompletions = false } = {}) {
   const fetcher = fetchImpl ?? fetch;
   const channelList = (Array.isArray(channels) ? channels : [channels])
     .filter(c => typeof c === 'string' && c);
@@ -84,12 +84,13 @@ export function createBoardObserver({ boardUrl, token = null,
   };
 
   // Одна страница канала → либо { ok: true, status, body }, либо явный сбой.
-  const readPage = async (channel, cursor = null) => {
+  const readPage = async (channel, cursor = null, completed = false) => {
     let res;
     const cursorQuery = cursor === null ? '' : `&after=${encodeURIComponent(String(cursor))}`;
+    const query = completed ? 'state=completed&latest=true&limit=50' : 'limit=500' + cursorQuery;
     try {
       res = await fetcher(
-        `${base}/tasks?channel=${encodeURIComponent(channel)}&limit=500${cursorQuery}`,
+        `${base}/tasks?channel=${encodeURIComponent(channel)}&${query}`,
         { method: 'GET', headers, redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs) });
     } catch (error) {
@@ -189,6 +190,22 @@ export function createBoardObserver({ boardUrl, token = null,
     };
   };
 
+  // GET /tasks defaults to open work on both SDKs. A bounded display page
+  // shares the event checkpoint but is never queried for writer admission.
+  async function readDisplay(channel) {
+    const current = await readChannel(channel);
+    if (!recentCompletions || !current.ok) return current;
+    const completed = await readPage(channel, null, true);
+    if (!completed.ok) return completed;
+    const rows = completed.body?.tasks;
+    if (!Array.isArray(rows) || rows.length > 50 || rows.some(row => {
+      const task = toTask(row);
+      return task?.task_id == null || task.channel !== channel || task.state !== 'completed';
+    })) return { ok: false, code: 'invalid_board_completions', error: 'Bad completed task page' };
+    current.body.tasks.push(...rows);
+    return current;
+  }
+
   // The same GET-only, non-redirecting credential is used for the Board
   // event feed. Each channel has its own checkpoint; pagination cursors are
   // local to readChannel. A one-shot snapshot never leaves a watcher behind.
@@ -200,7 +217,7 @@ export function createBoardObserver({ boardUrl, token = null,
     const found = new Map();
     let failure = null;
     for (const channel of channelList) {
-      const outcome = await views.get(channel).read(() => readChannel(channel), page => page.ok);
+      const outcome = await views.get(channel).read(() => readDisplay(channel), page => page.ok);
       if (!outcome.ok) {
         failure ??= { ...outcome, channel };
         continue;

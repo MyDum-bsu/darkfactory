@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Local, disposable Board only. Never resolve the operator's default endpoint.
+// Optional --scratch accepts only a private parent for a new synthetic store.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { cp, lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadSdk, loadBoardCli } from '../board_pipeline/sdk.mjs';
 import { embeddedRunner, createRolePass, schemas } from '../board_pipeline/board-stigmergy.mjs';
+import { createBoardObserver } from './control-room/board-observer.mjs';
 import { nativeBoardPort } from '../board_pipeline/native-board.mjs';
 
 export async function verifyBoard(root) {
@@ -35,6 +37,10 @@ export async function verifyBoard(root) {
     const create = id => ['tasks', 'create', channel, 'Synthetic task', '--no-sync', '--idempotency-key', id];
     const { task } = await ok(create('df-qualification'));
     assert.equal((await ok(create('df-qualification'))).task.id, task.id);
+    const picked = await ok(['tasks', 'claim', '--ready', channel, '--wait', '1s']);
+    assert.equal(picked.task.id, task.id);
+    assert.equal(picked.claim.token, undefined);
+    await ok(['tasks', 'release', task.id]);
     await ok(['label', task.id, 'verified=yes', '--if-unset', 'verified']);
     assert.equal((await call(['label', task.id, 'verified=no', '--if-unset', 'verified'])).code, 1);
     assert.equal((await handle.thread(task.id)).message.labels.verified, 'yes');
@@ -45,8 +51,9 @@ export async function verifyBoard(root) {
     const registered = await ok(['schemas', 'list']);
     for (const id of Object.keys(schemas)) assert.ok(JSON.stringify(registered).includes(id));
     const run = embeddedRunner({ handle, vb });
-    const pass = createRolePass({ role: 'critic', channel, taskId: task.id, epoch: 0, run });
-    const data = { epoch: 0, verdict: 'REVIEW_OK', sha: '1'.repeat(40) };
+    const epoch = (await handle.thread(task.id)).message.task.epoch;
+    const pass = createRolePass({ role: 'critic', channel, taskId: task.id, epoch, run });
+    const data = { epoch, verdict: 'REVIEW_OK', sha: '1'.repeat(40) };
     const post = () => pass.post('df.l2_verdict@1', data, { 'verdict.json': JSON.stringify(data) });
     assert.equal((await post()).message.id, (await post()).message.id);
     assert.equal((await handle.thread(task.id)).replies.length, 1);
@@ -79,13 +86,102 @@ export async function verifyBoard(root) {
     }
     assert.equal(writes, 2);
     return { version, backend: 'memory', schemas: Object.keys(schemas).length, duplicateTasks: 0,
-      duplicateReplies: 0, conditionalLabel: true, replyAttachment: true, createAttachment: attachment.code === 0,
+      duplicateReplies: 0, readyWait: true, conditionalLabel: true, replyAttachment: true, createAttachment: attachment.code === 0,
       lostAcknowledgementsRecovered: 2, settlementWrites: writes };
   } finally { await backend.close(); }
 }
 
+
+
+// Synthetic cold snapshot only. Never accept an existing database as input.
+// Restore from the untouched source image, never by reopening a newer store
+// in an older runtime. The post-cutover write is deliberately disposable.
+async function storageRehearsal(oldRoot, newRoot, parent) {
+  if (!isAbsolute(parent) || await realpath(parent) !== parent) throw Error('private_scratch_required');
+  const stat = await lstat(parent);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || stat.mode & 0o077) throw Error('private_scratch_required');
+  const dir = await mkdtemp(join(parent, 'df-board-test-'));
+  const channel = 'qualification';
+  const seed = { id: 'df-seed', text: 'synthetic', labels: { phase: 'prepared' }, noSync: true };
+  const bytes = Buffer.from('synthetic-evidence');
+  async function open(root, copy, fn) {
+    const { board, local } = loadSdk(root);
+    const backend = local({ dir: join(dir, copy) });
+    try {
+      return await fn(board({ backend, url: 'https://fixture.invalid/api/board',
+        authenticate: async () => ({ id: 'local:user:qa', handle: 'qa', kind: 'person' }) }));
+    }
+    finally { await backend.close(); }
+  }
+  try {
+    const sample = await open(oldRoot, 'old', async b => {
+      await b.createChannel(channel);
+      await b.createSchema({ name: 'df.l2_verdict', version: 1, schema: schemas['df.l2_verdict@1'] });
+      const { task } = await b.tasks.create(channel, seed);
+      const { task: next } = await b.tasks.create(channel, { text: 'review', needs: [task.id] });
+      const claim = await b.tasks.claim(task.id);
+      const attachment = await b.upload({ name: 'evidence.txt', data: bytes });
+      const reply = await b.reply(task.id, { text: 'proof', attachments: [attachment], id: 'df-proof' });
+      await claim.complete('accepted');
+      await b.tasks.block(next.id, 'check', { kind: 'needs_input' });
+      return { id: task.id, next: next.id, epoch: claim.epoch, reply: reply.id, file: attachment.id };
+    });
+    async function check(b) {
+      const { tasks } = await b.tasks.list({ channel, state: 'all' });
+      assert.equal(tasks.length, 2);
+      const observer = createBoardObserver({ boardUrl: 'https://fixture.invalid', channels: [channel],
+        recentCompletions: true, fetchImpl: (url, options) => b.fetch(new Request(url, options)) });
+      try {
+        const display = await observer.fetchTasks();
+        assert.equal(display.ok, true);
+        assert.deepEqual(display.tasks.map(t => t.state).sort(), ['blocked', 'completed']);
+        const admission = await observer.fetchAdmission(channel);
+        assert.equal(admission.ok, true);
+        assert.deepEqual(admission.tasks.map(t => t.state), ['blocked']);
+      } finally { observer.close(); }
+      const { message, replies } = await b.thread(sample.id);
+      assert.equal(message.channel, channel);
+      assert.equal(message.labels.phase, 'prepared');
+      assert.equal(message.task.epoch, sample.epoch);
+      assert.equal(message.task.state, 'completed');
+      assert.equal(message.task.result, 'accepted');
+      assert.equal(message.task.claim, null);
+      assert.deepEqual(replies.map(r => r.id), [sample.reply]);
+      assert.equal(replies[0].attachments[0].id, sample.file);
+      assert.deepEqual(Buffer.from(await (await b.download(sample.file)).arrayBuffer()), bytes);
+      const next = (await b.thread(sample.next)).message.task;
+      assert.equal(next.state, 'blocked');
+      assert.equal(next.blocked.reason, 'check');
+      assert.equal(next.blocked.kind, 'needs_input');
+      assert.deepEqual(next.needs, [sample.id]);
+      assert.ok(await b.schema('df.l2_verdict@1'));
+      assert.equal((await b.tasks.create(channel, seed)).task.id, sample.id);
+    }
+    await cp(join(dir, 'old'), join(dir, 'new'), { recursive: true });
+    await open(newRoot, 'new', async b => {
+      await check(b);
+      await b.tasks.create(channel, 'disposable canary');
+      assert.equal((await b.tasks.list({ channel, state: 'all' })).tasks.length, 3);
+    });
+    await cp(join(dir, 'old'), join(dir, 'restored'), { recursive: true });
+    await open(oldRoot, 'restored', check);
+    return { storage: 'synthetic-cold-copy', originalTasks: 2, canaryTasks: 3, restoredTasks: 2,
+      verified: ['epoch', 'state', 'result', 'needs', 'block', 'files', 'replies', 'labels', 'schema', 'dedup', 'display', 'admission'] };
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const { values } = parseArgs({ options: { 'sdk-root': { type: 'string', multiple: true } } });
-  if (!values['sdk-root']) throw Error('provide --sdk-root per installed Board version');
-  for (const root of values['sdk-root']) console.log(JSON.stringify(await verifyBoard(root)));
+  const { values } = parseArgs({ options: { 'sdk-root': { type: 'string', multiple: true }, scratch: { type: 'string' } } });
+  const roots = values['sdk-root'];
+  if (!roots) throw Error('provide --sdk-root per installed Board version');
+  const versions = new Map();
+  for (const root of roots) {
+    const report = await verifyBoard(root);
+    versions.set(report.version, root);
+    console.log(JSON.stringify(report));
+  }
+  if (values.scratch !== undefined) {
+    if (versions.size !== 2) throw Error('both_board_versions_required');
+    console.log(JSON.stringify(await storageRehearsal(versions.get('0.54.0'), versions.get('0.78.0'), values.scratch)));
+  }
 }

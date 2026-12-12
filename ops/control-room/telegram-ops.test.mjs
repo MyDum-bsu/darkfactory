@@ -616,3 +616,24 @@ test('preflight refuses a new writer, while a revocation or missing ack after di
     assert.equal(g.calls.filter(args => args[0] === 'run').length, launched ? 1 : 0);
   }
 });
+
+test('the v2 display gets recent completed work separately from open writer admission', async t => {
+  const calls = [];
+  const entry = (id, state) => ({ message: { id, channel: 'alpha', task: { state } } });
+  const observe = createBoardObserver({ boardUrl: 'https://board.invalid', channels: ['alpha'],
+    recentCompletions: true, eventFeed: { poll: async () => { throw Error('offline'); } },
+    fetchImpl: async url => {
+      const query = Object.fromEntries(new URL(url).searchParams);
+      calls.push(query);
+      const task = query.state === 'completed' ? entry('8', 'completed') : entry('9', 'claimed');
+      return Response.json({ tasks: [task] });
+    } });
+  t.after(observe.close);
+  const display = await observe.fetchTasks();
+  assert.equal(display.ok, true);
+  assert.deepEqual(display.tasks.map(t => t.state), ['claimed', 'completed']);
+  const admission = await observe.fetchAdmission('alpha');
+  assert.deepEqual(admission.tasks.map(t => t.state), ['claimed']);
+  const open = { channel: 'alpha', limit: '500' };
+  assert.deepEqual(calls, [open, { channel: 'alpha', state: 'completed', latest: 'true', limit: '50' }, open]);
+});
