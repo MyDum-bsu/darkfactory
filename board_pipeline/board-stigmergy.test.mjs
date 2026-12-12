@@ -207,3 +207,42 @@ if (installedSdk) {
     await checkTraceBoard(await installedTraceBoard(t, requireBoard));
   });
 }
+
+test('embedded traces use only checked in-memory bytes and a bounded command set', async () => {
+  const { embeddedRunner } = await import('./board-stigmergy.mjs');
+  const handle = {};
+  let commands = 0;
+  const run = embeddedRunner({ handle, async vb(actual, [format, ...args], options) {
+    commands++;
+    assert.equal(actual, handle);
+    assert.equal(format, '--json');
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.deepEqual(options.refuse, ['tail', 'wait']);
+    await assert.rejects(options.readFile('/not/approved'), /invalid_evidence/);
+    if (args[2] === 'read') return { code: 0, stdout: JSON.stringify(root) };
+    const name = args[args.indexOf('--attach') + 1];
+    assert.equal(name, 'l1-tail.txt');
+    const bytes = await options.readFile(name);
+    assert.equal(bytes.toString(), 'успех');
+    return { code: 0, stdout: JSON.stringify(ack(args, [{ name, size: bytes.length }])) };
+  } });
+  await createRolePass({ ...opts, run }).post('df.submission@1', trace, { 'l1-tail.txt': 'успех' });
+  for (const command of [['tasks', 'claim'], ['wait'], ['tail'], ['hooks']]) {
+    await assert.rejects(run(['--as', 'worker', ...command]), /command_denied/);
+  }
+  assert.equal(commands, 2);
+});
+
+test('embedded errors are redacted and never replayed', async () => {
+  const { embeddedRunner } = await import('./board-stigmergy.mjs');
+  for (const response of [{ code: 130, stderr: 'private' }, { code: 0, stdout: 'private' }, null]) {
+    let calls = 0;
+    const run = embeddedRunner({ handle: {}, async vb() {
+      calls++;
+      if (!response) throw Error('private');
+      return response;
+    } });
+    await assert.rejects(run(['--as', 'worker', 'read', '42']), /^Error: board_(?:embedded_command_failed|response_invalid)$/);
+    assert.equal(calls, 1);
+  }
+});

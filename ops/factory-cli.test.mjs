@@ -1955,3 +1955,20 @@ test('enqueue: --text первичен над --brief для spec_digest без 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('enqueue binds an explicit Board idempotency key to stable sorted task bytes and the logical request', async () => {
+  const key = async overrides => {
+    const { argv } = await buildEnqueuePlan({ ...baseValues(), 'idempotency-key': 'retry-A', ...overrides });
+    assert.equal(argv.filter(x => x === '--idempotency-key').length, 1);
+    return argv[argv.indexOf('--idempotency-key') + 1];
+  };
+  assert.match(await key(), /^df-[a-f0-9]{64}$/);
+  assert.equal(await key({ label: ['foo=a', 'bar=b'] }), await key({ label: ['bar=b', 'foo=a'] }));
+  assert.notEqual(await key(), await key({ title: 'another' }));
+  assert.notEqual(await key(), await key({ 'idempotency-key': 'retry-B' }));
+  assert.notEqual(await key(), await key({ 'policy-digest': 'c'.repeat(64) }));
+  assert.equal((await buildEnqueuePlan(baseValues())).argv.includes('--idempotency-key'), false);
+  for (const bad of ['--flag', '', 'space here', 'x'.repeat(129)]) {
+    await assert.rejects(key({ 'idempotency-key': bad }), /invalid_idempotency_key/);
+  }
+});

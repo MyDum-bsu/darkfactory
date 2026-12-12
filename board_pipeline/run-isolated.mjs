@@ -1068,7 +1068,7 @@ async function execute() {
   const stateHome = process.env.XDG_STATE_HOME?.startsWith('/')
     ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
   const handle = board();
-  const nativeReader = nativeBoardPort(handle, { channel: p.channel });
+  const nativeReader = nativeBoardPort(handle, { channel: p.channel, traceRun: null });
   const scopeNamespace = createHash('sha256').update(JSON.stringify([
     p.boardUrl, p.channel, process.env.HC_SCOPE ?? '', process.env.HC_SESSION ?? '',
     process.env.HERDR_CONTEXT ?? '', process.env.HC_CONTEXT ?? '', stateHome,
@@ -1099,7 +1099,7 @@ async function execute() {
     },
   }) : null;
   const port = guardAbBoard(ab, nativeBoardPort(scoped?.handle ?? handle, { channel: p.channel,
-    isolatedQuestionOwner: Boolean(ownerAnswers), lease: boardLeaseSec,
+    traceHandle: handle, isolatedQuestionOwner: Boolean(ownerAnswers), lease: boardLeaseSec,
     pilot: activation && { scope: activation.scope, assertOpen } }));
   // Only a byte-exact match of the *current* legacy inputs admits an old
   // static card. Never fall back across policy changes or an operator override.

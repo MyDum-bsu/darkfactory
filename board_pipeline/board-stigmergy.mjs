@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { loadBoardCli } from './sdk.mjs';
 
 const fail = code => { throw new Error(code); };
 const record = x => x !== null && typeof x === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(x));
@@ -51,6 +52,35 @@ export function cliRunner({ url, executable = 'board' }) {
     child.stdin.on('error', e => { if (e.code !== 'EPIPE') reject(e); });
     child.stdin.end(input);
   });
+}
+
+// Only used by a trusted, channel-bound pass. Never expose this to a worker.
+// vb serializes commands. A long poll or claim on this path would starve
+// receipts. A timed-out write may have landed, so never fail over to a CLI.
+const virtualFiles = Symbol('boardEvidence');
+export function embeddedRunner({ handle, vb = loadBoardCli() }) {
+  if (!handle || typeof vb !== 'function') fail('board_embedded_cli_unavailable');
+  const run = async (args, files = []) => {
+    if (args[0] !== '--as' || !Object.hasOwn(roleActions, args[1]) ||
+        !(args[2] === 'read' || args[2] === 'post' || (args[2] === 'tasks' && args[3] === 'assign'))) {
+      fail('board_embedded_command_denied');
+    }
+    const data = new Map(files);
+    let response;
+    try {
+      response = await vb(handle, ['--json', ...args], {
+        signal: AbortSignal.timeout(30_000), refuse: ['tail', 'wait'],
+        async readFile(name) {
+          if (!data.has(name)) fail('invalid_evidence');
+          return Buffer.from(data.get(name), 'utf8');
+        },
+      });
+    } catch { fail('board_embedded_command_failed'); }
+    if (response?.code !== 0) fail('board_embedded_command_failed');
+    if (typeof response.stdout !== 'string' || Buffer.byteLength(response.stdout) > 2 ** 20) fail('board_response_invalid');
+    try { return JSON.parse(response.stdout); } catch { fail('board_response_invalid'); }
+  };
+  return Object.defineProperty(run, virtualFiles, { value: true });
 }
 
 // Normalize once before any await. Only JSON scalar fields reach the Board;
@@ -103,14 +133,14 @@ export function createRolePass({ role, channel, taskId, epoch: pinnedEpoch, run,
       const argv = [...as, 'post', taskId, JSON.stringify(data), '--schema', schema, '--no-sync', '--idempotency-key', key];
       let dir;
       try {
-        if (files.length) dir = await mkdtemp(join(tmpdir(), 'df-evidence-'));
+        if (files.length && !run[virtualFiles]) dir = await mkdtemp(join(tmpdir(), 'df-evidence-'));
         for (const [name, text] of files) {
-          const path = join(dir, name);
-          await writeFile(path, text, { flag: 'wx', mode: 0o600 });
+          const path = dir ? join(dir, name) : name;
+          if (dir) await writeFile(path, text, { flag: 'wx', mode: 0o600 });
           argv.push('--attach', path);
         }
         await check(data.epoch, schema);
-        const result = await run(argv);
+        const result = run[virtualFiles] ? await run(argv, files) : await run(argv);
         // Board deduplicates by key, not by re-validating a retry's body.
         // Require the acknowledged typed reply (including its evidence) before
         // allowing a caller such as native complete to proceed to settlement.

@@ -13,7 +13,7 @@
 //     [--field-mode MODE] [--task-plan PLAN] \
 //     [--label k=v ...] [--ticket ID] [--supersedes TASK | --allow-duplicate-ticket]
 //     [--worktree DIR] [--memory-dir DIR] \
-//     [--ledger-path FILE] [--vb PATH] [--dry-run] [--json]
+//     [--ledger-path FILE] [--idempotency-key ID] [--vb PATH] [--dry-run] [--json]
 //
 // --policy FILE uses the controller's canonical rule digest (not its slot-specific WAL pin).
 import { isUtf8 } from 'node:buffer';
@@ -602,6 +602,15 @@ export async function buildEnqueuePlan(values, deps = {}) {
   // Реальный синтаксис vb: `vb --url URL tasks create CHANNEL TITLE --label k=v --json`.
   const argv = ['--url', url, 'tasks', 'create', values.channel, title];
   for (const [key, value] of Object.entries(labels)) argv.push('--label', `${key}=${value}`);
+  // Caller supplies a stable logical request id. Bind it to the normalized
+  // content since Board deduplicates a key even if a later body differs.
+  // A new request can intentionally create an identical task with a new id.
+  const request = values['idempotency-key'];
+  if (request !== undefined) {
+    if (typeof request !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(request)) fail('invalid_idempotency_key');
+    const body = [request, values.channel, title, Object.keys(labels).sort().map(k => [k, labels[k]])];
+    argv.push('--idempotency-key', 'df-' + createHash('sha256').update(JSON.stringify(body)).digest('hex'));
+  }
   argv.push('--json');
   // --vb без флага — команда по умолчанию 'vb'; явный исполняемый файл
   // разрешается до realpath, а все префиксные и конечные witness-пути
@@ -662,6 +671,7 @@ export async function runEnqueue(argv, deps = {}) {
     'digest-version': { type: 'string' },
     label: { type: 'string', multiple: true }, ticket: { type: 'string' },
     supersedes: { type: 'string' }, 'allow-duplicate-ticket': { type: 'boolean' },
+    'idempotency-key': { type: 'string' },
     worktree: { type: 'string' }, 'memory-dir': { type: 'string' },
     'ledger-path': { type: 'string' }, vb: { type: 'string' },
     'l1-profile': { type: 'string' },

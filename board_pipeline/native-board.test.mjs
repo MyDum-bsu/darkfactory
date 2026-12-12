@@ -759,3 +759,64 @@ test('guardTask recovers from transient fetch failed while failing closed on pil
   await port.guardTask('task-1', claim.epoch);
   await assert.rejects(port.guardTask('task-1', claim.epoch + 1), /pilot_route_revoked/);
 });
+
+for (const action of ['block', 'complete']) {
+  test('lost ' + action + ' acknowledgement is recovered with an exact read, never a write retry', async t => {
+    const handle = await isolated(t);
+    const { task } = await handle.tasks.create('pilot', { text: 'Acknowledgement', noSync: true });
+    let writes = 0, reads = 0;
+    const sleeps = [];
+    const port = nativeBoardPort({ ...handle,
+      async thread(...args) {
+        if (writes && ++reads === 1) throw Object.assign(Error('busy'), { code: 'SQLITE_BUSY_SNAPSHOT' });
+        return handle.thread(...args);
+      },
+      tasks: { ...handle.tasks, async claim(...args) {
+        const claim = await handle.tasks.claim(...args);
+        return { epoch: claim.epoch, async [action](...args) {
+          writes++;
+          await claim[action](...args);
+          throw Object.assign(Error('lost response'), { code: 'ECONNRESET' });
+        } };
+      } },
+    }, { channel: 'pilot', retrySleep: ms => sleeps.push(ms) });
+    const { epoch } = await port.claim(task.id);
+    const arg = action === 'block' ? 'Operator input' : { sha: 'a'.repeat(40) };
+    await port[action](task.id, epoch, arg);
+    assert.deepEqual(sleeps, [250]);
+    assert.equal(reads, 2);
+    await assert.rejects(port[action](task.id, epoch, arg), /No native Board claim/);
+    assert.equal(writes, 1);
+  });
+}
+
+test('settlement refuses divergent evidence, errors without transient proof and unobservable results', async () => {
+  for (const action of ['block', 'complete']) {
+    for (const variant of ['epoch', 'claim', 'state', 'channel', 'deleted', 'data', 'missing', 'conflict', 'denied', 'unavailable']) {
+      const failure = Object.assign(Error('write failed'), { status: { conflict: 409, denied: 403 }[variant] ?? 503 });
+      let writes = 0, reads = 0;
+      const claim = { epoch: 3, async [action]() { writes++; throw failure; } };
+      const port = nativeBoardPort({ tasks: { claim: async () => claim }, async thread() {
+        const task = { state: writes ? (action === 'block' ? 'blocked' : 'completed') : 'ready', epoch: 3,
+          claim: null, result: '{"n":1}', blocked: { kind: 'needs_input', reason: 'exact' } };
+        const message = { channel: 'pilot', id: '1', task };
+        if (writes) {
+          reads++;
+          if (variant === 'unavailable') throw Object.assign(Error('locked'), { code: 'SQLITE_LOCKED' });
+          if (variant === 'epoch') task.epoch++;
+          if (variant === 'claim') task.claim = {};
+          if (variant === 'state') task.state = 'claimed';
+          if (variant === 'channel') message.channel = 'other';
+          if (variant === 'deleted') message.deleted = true;
+          if (variant === 'data') { task.result = '{ "n":1}'; task.blocked.reason += ': another'; }
+          if (variant === 'missing') { delete task.result; delete task.blocked.kind; }
+        }
+        return { message };
+      } }, { channel: 'pilot', retrySleep: () => {} });
+      await port.claim('1');
+      await assert.rejects(port[action]('1', 3, action === 'block' ? 'exact' : { n: 1 }), err => err === failure);
+      assert.equal(reads, ['conflict', 'denied'].includes(variant) ? 0 : variant === 'unavailable' ? 5 : 1, variant);
+      assert.equal(writes, 1);
+    }
+  }
+});

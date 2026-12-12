@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { checkChannel, cliRunner, createRolePass, requireRole } from './board-stigmergy.mjs';
+import { checkChannel, cliRunner, embeddedRunner, createRolePass, requireRole } from './board-stigmergy.mjs';
 import { PilotDenied } from './pilot-gate.mjs';
 import { pilotProjection, pilotScopeMatches } from './pilot-projection.mjs';
 
@@ -58,7 +58,8 @@ export function isTransientBoardError(error) {
   if (error === null || typeof error !== 'object' || isDefinitiveClaimLoss(error)) return false;
   const status = boardErrorStatus(error);
   if (status !== null) return status >= 500 && status < 600;
-  const code = typeof error?.code === 'string' ? error.code : '';
+  const code = boardErrorCode(error);
+  if (typeof code === 'string' && /^SQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)*$/.test(code)) return true;
   if (['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'EAI_AGAIN',
     'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EHOSTDOWN', 'UND_ERR_CONNECT_TIMEOUT',
     'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET'].includes(code)) {
@@ -213,7 +214,9 @@ export function boardChanges(handle, channel) {
 // for an enrolled channel; do not silently mutate an existing pilot Board.
 export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestionOwner = false, pilot,
   role = process.env.DF_STIGMERGY_CHANNEL === channel ? process.env.BOARD_PROFILE ?? 'arbiter' : 'arbiter',
-  traceRun = process.env.DF_STIGMERGY_CHANNEL === channel ? cliRunner({ url: process.env.BOARD_URL }) : null,
+  traceHandle = handle,
+  traceRun = process.env.DF_STIGMERGY_CHANNEL !== channel ? null : process.env.DF_BOARD_EMBEDDED === '1'
+    ? embeddedRunner({ handle: traceHandle }) : cliRunner({ url: process.env.BOARD_URL }),
   retryBackoffMs, retrySleep }) {
   if (pilot && (pilot.scope.channel !== channel || typeof pilot.assertOpen !== 'function')) {
     throw new PilotDenied('pilot_route_not_allowed');
@@ -250,6 +253,21 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
       throw new PilotDenied('pilot_route_revoked');
     }
     await pilot.assertOpen();
+  }
+
+  // A lost acknowledgement is not permission to replay a write. Accept only
+  // the exact terminal state of the same claim. When the read itself fails,
+  // preserve the original failure for the controller's uncertainty journal.
+  async function settle(taskId, epoch, write, matches) {
+    try {
+      await write();
+    } catch (error) {
+      if (!isTransientBoardError(error)) throw error;
+      const root = await withTransientRetry(() => rootOf(taskId)).catch(() => null);
+      if (!root || root.deleted || root.task.epoch !== epoch || root.task.claim !== null ||
+          (pilot && !pilotScopeMatches(root, pilot.scope)) || !matches(root.task)) throw error;
+    }
+    if (held.get(taskId)?.epoch === epoch) held.delete(taskId);
   }
 
   async function project(taskId, epoch, phase, sha) {
@@ -476,8 +494,9 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
     async block(taskId, epoch, reason) {
       const claim = claimFor(taskId, epoch);
       await allowEffect(taskId, 'claimed', epoch);
-      await claim.block(blockText(epoch, reason), { kind: 'needs_input' });
-      held.delete(taskId);
+      const text = blockText(epoch, reason);
+      await settle(taskId, epoch, () => claim.block(text, { kind: 'needs_input' }), task =>
+        task.state === 'blocked' && task.blocked?.kind === 'needs_input' && task.blocked.reason === text);
     },
     async complete(taskId, epoch, evidence) {
       requireRole(role, 'complete');
@@ -506,8 +525,8 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
         }
         await allowEffect(taskId, 'claimed', epoch);
       }
-      await claim.complete(text);
-      held.delete(taskId);
+      await settle(taskId, epoch, () => claim.complete(text), task =>
+        task.state === 'completed' && task.result === text);
     },
   };
 
