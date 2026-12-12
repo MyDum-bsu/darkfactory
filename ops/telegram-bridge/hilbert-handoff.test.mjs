@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { loadConfig } from './config.mjs';
-import { createHilbertHandoffServer } from './hilbert-handoff.mjs';
-import { createInboxIntake } from './inbox.mjs';
-import { createRouter } from './router.mjs';
+import { createHilbertHandoffServer } from './v1/hilbert-handoff.mjs';
+import { createInboxIntake } from './v1/inbox.mjs';
+import { createRouter } from './v1/router.mjs';
 import { openStore } from './store.mjs';
 
 const owner = 12345;

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { loadTopicRoutes, normalizeProjectKey, resolveBoundTopic } from './alerts-router.mjs';
-import { escapeHtml } from './format.mjs';
+import { escapeHtml } from '../format.mjs';
 import { sanitizeIntakeText } from './inbox.mjs';
 
 export const MISSION_PROJECTS = Object.freeze([

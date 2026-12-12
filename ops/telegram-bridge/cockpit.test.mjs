@@ -5,10 +5,10 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStore } from './store.mjs';
-import { createRouter } from './router.mjs';
+import { createRouter } from './v1/router.mjs';
 import { TelegramApi, registerMenu } from './telegram-api.mjs';
-import { createCockpit } from './cockpit.mjs';
-import { acquireOwnerLock } from './quiet-digest.mjs';
+import { createCockpit } from './v1/cockpit.mjs';
+import { acquireOwnerLock } from './owner-lock.mjs';
 import { dispatchOnce } from './index.mjs';
 
 function temporary(t) {
@@ -25,7 +25,7 @@ test('owner lock rejects contention, recovers a dead PID, retains ambiguous evid
     assert.equal(statSync(dir).mode & 0o777, 0o700);
     assert.throws(() => acquireOwnerLock(dir), { code: 'owner_busy' });
     const child = spawnSync(process.execPath, ['--input-type=module','-e',
-      `import { acquireOwnerLock } from ${JSON.stringify(new URL('./quiet-digest.mjs', import.meta.url).href)};\n       try { acquireOwnerLock(process.argv[1])(); } catch (err) { process.exitCode = err.code === 'owner_busy' ? 23 : 1; }`, dir]);
+      `import { acquireOwnerLock } from ${JSON.stringify(new URL('./owner-lock.mjs', import.meta.url).href)};\n       try { acquireOwnerLock(process.argv[1])(); } catch (err) { process.exitCode = err.code === 'owner_busy' ? 23 : 1; }`, dir]);
     assert.equal(child.status,23);
     release();
     writeFileSync(path, `${process.pid}\n`, {mode:0o600});

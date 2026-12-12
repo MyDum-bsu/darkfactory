@@ -1,9 +1,9 @@
 import { prepareDatabaseFile } from './database-file.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { renderChunks, styledButton } from './format.mjs';
-import { createPreviewStore } from './preview-store.mjs';
-import { createNeedsYouStore } from './needs-you-store.mjs';
-import { createHerdrQuizStore } from './herdr-quiz-relay.mjs';
+import { createPreviewStore } from './v1/preview-store.mjs';
+import { createNeedsYouStore } from './v1/needs-you-store.mjs';
+import { createHerdrQuizStore } from './v1/herdr-quiz-relay.mjs';
 
 const STALE_CURSOR_MS = 48 * 60 * 60 * 1000;
 const METHODS = new Set(['sendMessage', 'editMessageText', 'answerCallbackQuery', 'getFile', 'createForumTopic', 'pinChatMessage', 'setMySettings']);

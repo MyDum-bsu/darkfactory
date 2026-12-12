@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createAlertsRouter, extractSeedThreadRoutes, loadTopicRoutes, resolveBoundTopic, seedTopicRoutes, snapshotAlerts } from './alerts-router.mjs';
+import { createAlertsRouter, extractSeedThreadRoutes, loadTopicRoutes, resolveBoundTopic, seedTopicRoutes, snapshotAlerts } from './v1/alerts-router.mjs';
 import { automationPass } from './index.mjs';
-import { createInboxIntake } from './inbox.mjs';
-import { MISSION_PROJECTS, createMissionPin, missionDigest, renderMissionAnchor } from './mission-pin.mjs';
-import { createRouter } from './router.mjs';
+import { createInboxIntake } from './v1/inbox.mjs';
+import { MISSION_PROJECTS, createMissionPin, missionDigest, renderMissionAnchor } from './v1/mission-pin.mjs';
+import { createRouter } from './v1/router.mjs';
 import { openStore } from './store.mjs';
 import { TelegramApi } from './telegram-api.mjs';
 

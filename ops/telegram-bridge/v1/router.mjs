@@ -5,10 +5,10 @@ import { chmod, lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { executionFailureMessage, formatStatusLines, newReply, normalizeUsage, sanitizeErrorCode, startOf } from './commands.mjs';
 import { seedTopicRoutes } from './alerts-router.mjs';
-import { validTelegramBotUsername, validWorkerSshHost } from './config.mjs';
+import { validTelegramBotUsername, validWorkerSshHost } from '../config.mjs';
 import { appendReplyContext, consumePendingRoleContext, peekPendingRoleContext } from './context.mjs';
 
-import { registerMenu } from './telegram-api.mjs';
+import { registerMenu } from '../telegram-api.mjs';
 
 export const STANDARD_TOPICS = [
   { slug: 'needs-you', title: '#Needs-You' },

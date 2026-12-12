@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { escapeHtml, styledButton } from './format.mjs';
+import { escapeHtml, styledButton } from '../format.mjs';
 import { MAX_HTML_REPORT_BYTES } from './html-report.mjs';
 
 const ROUTE_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;

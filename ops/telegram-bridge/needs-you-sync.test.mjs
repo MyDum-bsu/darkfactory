@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { loadConfig } from './config.mjs';
 import { dispatchOnce } from './index.mjs';
-import { createRouter } from './router.mjs';
+import { createRouter } from './v1/router.mjs';
 import { openStore } from './store.mjs';
 
 const owner = 12;
@@ -204,7 +204,7 @@ async function drainOutbox(store, api, limit = 100) {
 }
 
 async function loadCreateNeedsYouSync() {
-  const imported = await import('./needs-you-sync.mjs');
+  const imported = await import('./v1/needs-you-sync.mjs');
   assert.equal(typeof imported.createNeedsYouSync, 'function');
   return imported.createNeedsYouSync;
 }

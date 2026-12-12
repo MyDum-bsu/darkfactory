@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendReplyContext, extractReplyContext } from './context.mjs';
+import { appendReplyContext, extractReplyContext } from './v1/context.mjs';
 import {
   formatExecutionFailure,
   formatNewContext,
   formatStatusLines,
   messageSnippet,
-} from './commands.mjs';
-import { parseExecutionOutput, posixShellQuote, remoteExecutionArgv } from './router.mjs';
+} from './v1/commands.mjs';
+import { parseExecutionOutput, posixShellQuote, remoteExecutionArgv } from './v1/router.mjs';
 
 test('reply context prefers a selected quote over the replied message and renders the exact suffix', () => {
   const message = {

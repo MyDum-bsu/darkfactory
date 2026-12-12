@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { redact } from '../control-room/attempt-artifacts.mjs';
-import { escapeHtml, renderChunks } from './format.mjs';
+import { redact } from '../../control-room/attempt-artifacts.mjs';
+import { escapeHtml, renderChunks } from '../format.mjs';
 import { notificationKeyFor } from './needs-you-store.mjs';
 
 const POLL_MS = 15000;

@@ -3,9 +3,9 @@ import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { MAX_HTML_REPORT_BYTES, renderMobileHtmlReport } from './html-report.mjs';
+import { MAX_HTML_REPORT_BYTES, renderMobileHtmlReport } from './v1/html-report.mjs';
 import { openStore } from './store.mjs';
-import { publishProjectReport } from './topic-publisher.mjs';
+import { publishProjectReport } from './v1/topic-publisher.mjs';
 
 const group = -10067890;
 

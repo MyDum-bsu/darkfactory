@@ -7,10 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 import { loadConfig } from './config.mjs';
-import { parseAgyQuestionScreen } from './herdr-quiz-parser.mjs';
-import { createHerdrQuizRelay } from './herdr-quiz-relay.mjs';
+import { parseAgyQuestionScreen } from './v1/herdr-quiz-parser.mjs';
+import { createHerdrQuizRelay } from './v1/herdr-quiz-relay.mjs';
 import { dispatchOnce } from './index.mjs';
-import { createRouter } from './router.mjs';
+import { createRouter } from './v1/router.mjs';
 import { openStore } from './store.mjs';
 
 const owner = 12345;

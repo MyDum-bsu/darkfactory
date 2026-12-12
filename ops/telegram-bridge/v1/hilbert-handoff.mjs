@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { isAbsolute } from 'node:path';
 import { loadExplicitTopicRoutes, resolveBoundTopic } from './alerts-router.mjs';
 import { appendPendingRoleContext, hilbertContextEntry } from './context.mjs';
-import { escapeHtml, styledButton } from './format.mjs';
+import { escapeHtml, styledButton } from '../format.mjs';
 import { sanitizeIntakeText, writeHilbertHandoffMarkdown } from './inbox.mjs';
 
 export const HILBERT_HANDOFF_BODY_LIMIT = 32 * 1024;
