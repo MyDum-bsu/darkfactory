@@ -212,7 +212,7 @@ export function formatWorkerPrompt(options = {}) {
   }
 }
 
-const JSON_REVIEW_CONTRACT = [
+export const JSON_REVIEW_CONTRACT = [
   'Return exactly one JSON object with verdict PASS, REWORK, or ESCALATE.',
   'Include summary, findings, checked_invariants, and the required subject_digest when one is supplied.',
   'A REWORK verdict requires at least one concrete finding with file, expected, and actual.',

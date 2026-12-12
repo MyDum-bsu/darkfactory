@@ -104,7 +104,8 @@ test('empty changes and sensitive-path risk do not require importers', t => {
   const { analyze } = fixture(t, {});
   assert.deepEqual(analyze(), { changedPaths: [], directImporters: [], transitiveDependents: [],
     affectedTests: [], riskLevel: 'low', truncated: false });
-  assert.equal(CORE_SENSITIVE_PATHS.size, 8);
+  assert.equal(CORE_SENSITIVE_PATHS.size, 9);
+  assert.ok(CORE_SENSITIVE_PATHS.has('board_pipeline/review-evidence.mjs'));
   assert.ok(Object.isFrozen(CORE_SENSITIVE_PATHS));
   for (const path of CORE_SENSITIVE_PATHS) assert.equal(analyze([path]).riskLevel, 'high');
   const many = Array.from({ length: 11 }, (_, i) => `${i}.js`);

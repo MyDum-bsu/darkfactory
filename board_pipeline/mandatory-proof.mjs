@@ -17,7 +17,7 @@ const isSafeNodeTest = p => typeof p === 'string' && !p.startsWith('-') &&
   /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]s$/.test(p) &&
   !p.split('/').some(seg => seg === '.' || seg === '..');
 
-export async function proofPlanFor(binding) {
+export async function proofPlanFor(binding, onRisk) {
   const { changedPaths, changedLines, binary } = await reviewDiffStats(binding);
   const scratch = await mkdtemp(join(tmpdir(), 'proof-plan-'));
   try {
@@ -25,7 +25,9 @@ export async function proofPlanFor(binding) {
     await mkdir(root);
     await unpackExact(binding.worktree, binding.candidate_sha, join(scratch, 'tree.tar'), root);
     const report = analyzeBlastRadius({ repoRoot: root, changedPaths });
-    const high = needsPanel({ binary, changedLines, blastRadius: report }) || changedPaths.some(core);
+    const risk = { binary, changedLines, blastRadius: report };
+    const high = needsPanel(risk) || changedPaths.some(core);
+    onRisk?.({ base: binding.base_sha, candidate: binding.candidate_sha, worktree: binding.worktree, risk });
     const changedTestPaths = [];
     for (const p of changedPaths) {
       if (!isSafeNodeTest(p)) continue;

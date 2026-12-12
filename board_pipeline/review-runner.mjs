@@ -14,6 +14,9 @@ import { promisify } from 'node:util';
 import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { unpackExact } from './runtime.mjs';
+import { assertSnapshotLinksBounded, git, gitRaw, ReviewDenied, snapshotDigest,
+  verifySnapshotUnchanged, writeReviewEvidence } from './review-evidence.mjs';
+export { assertSnapshotLinksBounded, ReviewDenied, reviewDiffStats, snapshotDigest } from './review-evidence.mjs';
 import { withModelProxy } from './model-proxy.mjs';
 import { applySeverityGating, APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS, buildReviewInstruction,
   DEVIN_EGRESS, devinModelFamily, isDevinArbiter, isLegacyPiReview, isSubscriptionPiReview,
@@ -308,13 +311,6 @@ async function sandboxedPiConfig(file, src) {
 }
 const GUARD_FILE = new URL('./pi-guard.cjs', import.meta.url).pathname;
 
-export class ReviewDenied extends Error {
-  constructor(reason, options) {
-    super(reason, options);
-    this.reason = reason;
-  }
-}
-
 // Доказанный transient-сбой read-only раннера L2: хостовый таймаут exec или
 // подтверждённый SIGTERM контейнера (код 143). Единственный класс ошибок, по
 // которому контроллер делает один повтор того же закреплённого критика и
@@ -487,6 +483,27 @@ export function hasValidFinding(findings) {
 // providerThinkingLevel/reasoningEffort, когда те присутствуют), объединение
 // ВСЕХ toolsAdded по потоку, суммарный usage ассистентских message_end
 // (null, если провайдер токены не отдал) и текст строго последнего хода.
+export function piReadActivePatch(events, evidence) {
+  const targets = new Set([evidence.active, evidence.preferred].filter(Boolean).map(path => '/review/' + path));
+  const calls = new Map();
+  for (const event of events) {
+    if (event?.type !== 'tool_execution_start' && event?.type !== 'tool_execution_end') continue;
+    const id = event.toolCallId;
+    if (typeof id !== 'string' || !id.trim()) continue;
+    const start = event.type === 'tool_execution_start';
+    if (start && !calls.has(id)) {
+      calls.set(id, event.toolName === 'read' && targets.has(event.args?.path) ? 'open' : 'invalid');
+    } else if (!start && calls.get(id) === 'open' && event.toolName === 'read' && event.isError === false &&
+        Array.isArray(event.result?.content) &&
+        event.result.content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.trim())) {
+      calls.set(id, 'done');
+    } else {
+      calls.set(id, 'invalid'); // orphan, failed read or ambiguous reuse
+    }
+  }
+  return [...calls.values()].includes('done');
+}
+
 export function parseReviewTranscript(ndjson) {
   const events = [];
   for (const line of String(ndjson).split('\n')) {
@@ -700,134 +717,6 @@ function canonicalVerdict(parsed) {
     excerpt,
     subject_digest: typeof parsed.subject_digest === 'string' ? parsed.subject_digest : undefined,
   };
-}
-
-// Общеизвестный пустой объект-дерево Git: чтение атрибутов из него
-// обезвреживает .gitattributes и info/attributes враждебного worktree —
-// ни '* -diff' (скрытие содержимого патча под «Binary files differ»), ни
-// назначение textconv/драйверов diff на пути кандидата не действуют.
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
-
-const GIT_HARDENING = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
-  '-c', 'diff.external='];
-
-// Diff кандидата генерируется по недоверенному worktree воркера: его
-// репо-локальный конфиг и глобальный конфиг пользователя не должны ни
-// исполнять код от имени контроллера (core.fsmonitor, hooks, diff.external,
-// textconv), ни влиять на состав патча. -c на командной строке сильнее
-// репо-конфига; атрибуты читаются только из пустого дерева.
-function hardenedGitEnv() {
-  return { ...process.env,
-    GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_ATTR_SOURCE: EMPTY_TREE };
-}
-
-async function git(worktree, ...args) {
-  return (await exec('git', [...GIT_HARDENING, '-C', worktree, ...args],
-    { timeout: 20_000, env: hardenedGitEnv() })).stdout.trimEnd();
-}
-
-async function hardenedGitDiff(worktree, range, flags = ['--text']) {
-  return exec('git', [...GIT_HARDENING, '-C', worktree, 'diff',
-    ...flags, '--no-textconv', '--no-ext-diff', range, '--'],
-    { timeout: 30_000, maxBuffer: 16 * 1024 * 1024, env: hardenedGitEnv() });
-}
-
-// -z and --no-renames preserve both changed paths, including tabs/newlines.
-export async function reviewDiffStats({ worktree, base_sha, candidate_sha }) {
-  if (!SHA.test(base_sha ?? '') || !SHA.test(candidate_sha ?? '')) throw new ReviewDenied('review_requires_full_sha');
-  const { stdout } = await hardenedGitDiff(worktree, `${base_sha}..${candidate_sha}`,
-    ['--numstat', '-z', '--no-renames', '--ignore-submodules=none']);
-  let changedLines = 0, binary = false;
-  const changedPaths = [];
-  for (const row of stdout.split('\0').filter(Boolean)) {
-    const match = /^(\d+|-)\t(\d+|-)\t(.+)$/s.exec(row);
-    if (!match) throw new ReviewDenied('review_diff_invalid');
-    changedPaths.push(match[3]);
-    if (match[1] === '-' || match[2] === '-') binary = true;
-    else changedLines += Number(match[1]) + Number(match[2]);
-  }
-  return { changedPaths, changedLines, binary };
-}
-
-// Симлинки распакованного снимка обязаны резолвиться строго внутрь него:
-// в контейнере снимок смонтирован как /candidate, и ссылка, уводящая за его
-// пределы (абсолютная, относительная с выходом за корень, битая или петля),
-// открыла бы критику чужие монтирования раннера (/pi-cfg, /pi-ro). Семантика
-// — как у инвентаризации neon-review.mjs: realpath обязан существовать и
-// начинаться с канонического корня снимка, сам корень не считается внутри.
-export async function assertSnapshotLinksBounded(source) {
-  const root = await realpath(source);
-  const inside = `${root}/`;
-  const walk = async (dir) => {
-    const { opendir } = await import('node:fs/promises');
-    for await (const entry of await opendir(dir)) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full);
-        continue;
-      }
-      if (!entry.isSymbolicLink()) continue;
-      const target = await readlink(full);
-      // Абсолютная цель — отказ даже без резолва: в контейнере она
-      // резолвится от корня контейнера, на хосте — от корня хоста;
-      // обе точки вне /candidate (как в neon-review inventory).
-      if (target.startsWith('/')) throw new ReviewDenied('review_snapshot_unsafe_link');
-      const resolved = await realpath(full).catch(() => null);
-      // Битая цель или петля — realpath невозможен (exit(3) neon-inventory);
-      // резолв в сам корень снимка или наружу — тот же отказ.
-      if (resolved === null || !resolved.startsWith(inside)) {
-        throw new ReviewDenied('review_snapshot_unsafe_link');
-      }
-    }
-  };
-  await walk(source);
-}
-
-// Побайтовый дайджест снимка: sha256 над упорядоченными (path, mode, sha1 байтов).
-// Независим от Git: перепроверяет фактические байты распакованного дерева.
-export async function snapshotDigest(source) {
-  const entries = [];
-  const walk = async (dir, prefix) => {
-    const { opendir } = await import('node:fs/promises');
-    for await (const entry of await opendir(dir)) {
-      const full = join(dir, entry.name);
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      const info = await lstat(full);
-      if (info.isDirectory()) await walk(full, rel);
-      else if (info.isSymbolicLink()) {
-        const { readlink } = await import('node:fs/promises');
-        const target = await readlink(full);
-        entries.push({ rel, mode: '120000',
-          sha1: createHash('sha1').update(target).digest('hex') });
-      } else if (info.isFile()) {
-        const data = await readFile(full);
-        entries.push({ rel, mode: (info.mode & 0o111) ? '100755' : '100644',
-          sha1: createHash('sha1').update(data).digest('hex') });
-      } else {
-        throw new ReviewDenied('snapshot_unsupported_entry');
-      }
-    }
-  };
-  await walk(source, '');
-  entries.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
-  const hash = createHash('sha256');
-  for (const e of entries) hash.update(`${e.mode} ${e.sha1} ${e.rel}\0`);
-  return { digest: hash.digest('hex'), files: entries.length };
-}
-
-async function verifySnapshotUnchanged(source, before) {
-  const after = await snapshotDigest(source);
-  if (after.digest !== before.digest || after.files !== before.files) {
-    throw new ReviewDenied('snapshot_mutated');
-  }
-}
-
-async function gitRaw(worktree, ...args) {
-  return (await exec('git', [...GIT_HARDENING, '-C', worktree, ...args],
-    { timeout: 20_000, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024,
-      env: hardenedGitEnv() })).stdout;
 }
 
 // Полный отпечаток рабочего дерева: HEAD, дерево HEAD, статус, байтовый diff
@@ -1338,7 +1227,7 @@ function subscriptionPiCredential(credential) {
 }
 
 // Legacy Pi/Sol ReviewPort on the hardened snapshot; VS-2 uses the Neon adapter.
-export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi', 'agent'),
+export function isolatedPiReviewRunner({ journal, reviewContext, piRoot = join(homedir(), '.pi', 'agent'),
   prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
   maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
   sandbox = piSandbox, beforeEffect, signal }) {
@@ -1380,40 +1269,18 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
       // использования снимка — как инвентаризация neon-review.
       await assertSnapshotLinksBounded(source);
 
-      // Точный diff base→candidate: снимок read-only без .git, поэтому
-      // ревьюеру монтируется готовый patch — иначе он реконструирует историю
-      // умозрительно и выдумывает находки. Генерация — только hardenedGitDiff:
-      // репо-конфиг и атрибуты воркера не исполняются и не скрывают патч.
-      const diffFile = join(scratch, 'candidate.diff');
-      try {
-        const { stdout: patch } = await hardenedGitDiff(binding.worktree,
-          `${binding.base_sha}..${binding.candidate_sha}`);
-        if (patch.trim()) await writeFile(diffFile, patch, { mode: 0o600 });
-      } catch { /* без diff ревью всё равно идёт по снимку */ }
-
-      // Раунд 2+: инкрементальный diff предыдущий кандидат → текущий.
-      // Именно он отделяет новые регрессии от уже проверенных изменений —
-      // без него diff-scoped пересмотр невозможен: отказ до запуска критика,
-      // без вердикта (слепой base-diff не различает новые регрессии).
-      const roundFile = join(scratch, 'round.diff');
-      const reviewRound = Number.isSafeInteger(binding.review_round) ? binding.review_round : 1;
-      if (reviewRound > 1) {
-        if (!SHA.test(binding.prior_sha ?? '') ||
-            binding.prior_sha === binding.candidate_sha) {
-          throw new ReviewDenied('review_round_diff_missing');
-        }
-        try {
-          const { stdout: patch } = await hardenedGitDiff(binding.worktree,
-            `${binding.prior_sha}..${binding.candidate_sha}`);
-          await writeFile(roundFile, patch, { mode: 0o600 });
-        } catch (cause) {
-          throw new ReviewDenied(`review_round_diff_failed:${String(cause?.message ?? cause)}`);
-        }
-      }
+      const evidenceDir = join(scratch, 'evidence');
+      await mkdir(evidenceDir);
+      const evidence = await writeReviewEvidence(binding, evidenceDir, source, { pi: true, unbound: !reviewContext });
+      const evidenceBefore = await snapshotDigest(evidenceDir);
 
       // Контрольные значения ДО запуска: дерево, байты снимка и worktree.
       const treeSha = await git(binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`);
       const before = await snapshotDigest(source);
+      const verifySnapshot = async () => {
+        await verifySnapshotUnchanged(source, before);
+        await verifySnapshotUnchanged(evidenceDir, evidenceBefore);
+      };
       const fpBefore = await worktreeFingerprint(binding.worktree);
 
       // Монтирования критика: только каталоги кода ~/.pi/agent — ни sessions/,
@@ -1445,12 +1312,7 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
         { src: cfgDir, dst: '/pi-cfg' },
         { src: GUARD_FILE, dst: '/pi-guard/pi-guard.cjs' },
       ];
-      if (await lstat(diffFile).catch(() => null)) {
-        mounts.push({ src: diffFile, dst: '/review/diff.patch' });
-      }
-      if (await lstat(roundFile).catch(() => null)) {
-        mounts.push({ src: roundFile, dst: '/review/round.diff' });
-      }
+      for (const file of evidence.names) mounts.push({ src: join(evidenceDir, file), dst: '/review/' + file });
       for (const component of PI_MOUNT_DIRS) {
         const src = join(piRoot, component);
         const info = await lstat(src).catch(() => null);
@@ -1463,21 +1325,9 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
       const env = { NODE_OPTIONS: '--require /tmp/pi-guard.cjs', PI_OFFLINE: '1',
         PI_ALLOW_CONNECT: allow.join(',') };
 
-      const hasDiff = mounts.some((m) => m.dst === '/review/diff.patch');
-      const hasRound = mounts.some((m) => m.dst === '/review/round.diff');
-      const diffLine = hasDiff
-        ? 'and the exact diff base→candidate is mounted read-only at /review/diff.patch' +
-          (hasRound ? ', and the incremental previous-candidate→current diff is at /review/round.diff — ' +
-            'only changes inside it are new this round' : '')
-        : 'and the base→candidate diff is not available (review the tree as a whole)';
-      const subjectLine = binding.subject_digest
-        ? `The required subject_digest for this candidate is "${binding.subject_digest}". ` +
-          'Echo that exact string as "subject_digest" inside the verdict JSON — ' +
-          'copy it verbatim, do NOT compute or invent a digest yourself.'
-        : '';
-      const instruction = buildReviewInstruction({ binding, diffLine, subjectLine,
-        prompt, round: reviewRound,
-        priorBlockingFindings: binding.prior_findings ?? [] });
+      const instruction = buildReviewInstruction({ binding, prompt, seat: critic, reviewContext, evidence,
+        diffLine: reviewContext ? undefined : evidence.active ? 'Read /review/' + evidence.active +
+          ' and inspect relevant sources under /candidate/.' : 'Read the candidate tree under /candidate/.' });
 
       // Каталоги pi — симлинки на read-only монтирования кода; конфиги
       // копируются в tmpfs (pi кладёт <name>.lock рядом), guard — в /tmp.
@@ -1530,7 +1380,7 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
             // Прежде чем выход станет повторяемым — снимок первого читателя
             // обязан быть нетронут: нарушение read-only границы — hold,
             // не transient, иначе повтор сотрёт следы инцидента.
-            await verifySnapshotUnchanged(source, before);
+            await verifySnapshot();
           }
           throw exitError;
         }
@@ -1559,6 +1409,10 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
         throw new ReviewDenied('review_verdict_subject_mismatch');
       }
 
+      if (reviewContext && verdict.status === 'PASS' && !piReadActivePatch(parsed.events, evidence)) {
+        throw new ReviewDenied('pi_diff_unread');
+      }
+
       // Ненулевой выход не даёт квитанции вообще: завершённый поток прошёл
       // обычную валидацию выше (mismatch-модели — уже hold со своей причиной),
       // но любой вердикт по грязному выходу, включая REWORK/ESCALATE при
@@ -1568,7 +1422,7 @@ export function isolatedPiReviewRunner({ journal, piRoot = join(homedir(), '.pi'
       }
 
       // После завершения: снимок и worktree обязаны быть побайтово неизменны.
-      await verifySnapshotUnchanged(source, before);
+      await verifySnapshot();
       const fpAfter = await worktreeFingerprint(binding.worktree);
       if (!sameFingerprint(fpBefore, fpAfter) ||
           await git(binding.worktree, 'rev-parse', `${binding.candidate_sha}^{tree}`) !== treeSha) {

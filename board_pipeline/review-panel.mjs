@@ -1,6 +1,6 @@
 // L2 panel policy belongs to the operator profile, never to card labels or
 // model output. Every seat uses the existing isolated, transcript-attested port.
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analyzeBlastRadius, CORE_SENSITIVE_PATHS } from './blast-radius.mjs';
@@ -172,10 +172,13 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
     options.signal?.throwIfAborted();
     const disputed = binding.prior_findings?.some(f => ['P0', 'P1'].includes(normalizeSeverity(f.severity)));
     const effective = disputed ? { ...policy, mode: 'panel' } : policy;
-    const risk = effective.mode !== 'panel' ? await measureRisk(binding) : undefined;
+    // Only a controller measurement on this exact pair may save a second
+    // unpack + blast scan. Card and worker fields cannot seed the cache.
+    const prior = options.proofRisk;
+    const measured = prior?.base === binding.base_sha && prior.candidate === binding.candidate_sha &&
+      prior.worktree === binding.worktree ? prior.risk : null;
+    const risk = effective.mode === 'panel' ? undefined : measured ?? await measureRisk(binding);
     const seats = planReviewPanel({ policy: effective, risk, primary: profile.review, executor, arbiter });
-    const rubric = await readFile(new URL('../.darkfactory/stations/blind-panel/instructions.md', import.meta.url), 'utf8');
-    const prompt = [options.prompt, rubric, `Candidate: ${binding.candidate_sha}. Base: ${binding.base_sha}.`].filter(Boolean).join('\n\n');
     const stop = new AbortController();
     const signal = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
     signal.throwIfAborted();
@@ -190,7 +193,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       let receipt;
       for (let retry = 0; ; retry++) {
         try {
-          receipt = await deferReviewSidecar(() => make({ ...options, prompt, signal, beforeEffect })(
+          receipt = await deferReviewSidecar(() => make({ ...options, signal, beforeEffect })(
             binding,
             { ...profile, review: seat, ...(profile.reviewPanel !== undefined ? { reviewPanel: policy } : {}) },
           ));
@@ -262,7 +265,8 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       arbitration = await resolveArbitration({ attempt: { ...binding, executor }, critic: seats[0], arbiter,
         subjectDigest: binding.subject_digest, maxHarm: maxHarmOf(blocking), dodViolation: hasDodViolation(blocking),
         trigger: { kind: 'panel_p1_conflict', trigger: 'panel_disagreement', evidence },
-        arbitrate: makeArbiter(options), allowSameFamily: policy.allowSameFamily === true });
+        arbitrate: makeArbiter({ ...options, prompt: [options.reviewContext?.skills, options.reviewContext?.taste,
+          options.reviewContext?.rules, options.prompt].filter(Boolean).join('\n\n') }), allowSameFamily: policy.allowSameFamily === true });
       options.signal?.throwIfAborted();
       status = arbitration.decision === 'accept_with_notes' ? 'PASS'
         : arbitration.decision === 'directed_rework' ? 'REWORK'
