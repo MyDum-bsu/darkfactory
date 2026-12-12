@@ -355,8 +355,12 @@ test('Arbiter SPLIT supersedes only its claim and is consumed by Project Teamlea
     execFile: async (cmd, argv) => {
       assert.equal(cmd, 'hc'); const prompt = await readFile(argv.at(-1).slice(1), 'utf8');
       for (const text of [owner.text, split.reason, ...split.subtasks]) assert.ok(prompt.includes(text));
-      await writeFile(argv[argv.indexOf('-c') + 2], JSON.stringify({ cards: split.subtasks.map((text, i) =>
-        ({ key: `s${i}`, text, allowed_paths: 'src/', needs: [] })) }));
+      const cards = split.subtasks.map((text, i) => ({ key: `s${i}`, text, allowed_paths: 'src/', needs: [],
+        invariant: { property: text, domain: 'requested inputs', oracle: 'specified outcome', tests: [`src/part${i}.test.mjs`] } }));
+      const end = { type: 'message_end', message: { role: 'assistant', provider: 'google', model: 'gemini-4-neon',
+        content: [{ type: 'text', text: JSON.stringify({ cards }) }], stopReason: 'stop' } };
+      await writeFile(argv[argv.indexOf('-c') + 2], [end, { type: 'agent_settled', aborted: false }]
+        .map(e => JSON.stringify(e)).join('\n'));
     }, fetchImpl: async (url, init) => {
       const { pathname } = new URL(url);
       if (pathname.endsWith('/events')) return Response.json({ cursor: '60', events: [{ type: 'message.posted', message: h.posts[0] }] });
@@ -366,6 +370,11 @@ test('Arbiter SPLIT supersedes only its claim and is consumed by Project Teamlea
       return Response.json({ tasks: batch.tasks.map(() => ({ channel: 'writers' })) });
     } });
   assert.deepEqual(batch.tasks.map(c => c.labels.verbatim_request_id), ['51', '51']);
+  for (const [i, task] of batch.tasks.entries()) {
+    assert.ok(task.text.includes(owner.text));
+    assert.ok(task.text.includes(`src/part${i}.test.mjs`));
+    assert.equal(task.labels.spec_digest, digest(task.text));
+  }
 });
 
 async function makeSignedLiveReceipt(dbPath, nowMs) {
