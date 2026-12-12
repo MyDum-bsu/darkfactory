@@ -75,6 +75,37 @@ test('mutation: threshold stop drains every started check, including faults, and
   assert.equal(full.killRate, 0.8);
 });
 
+test('early red agrees with exhaustive scoring for all kill patterns up to ten mutants at widths 1–4', async () => {
+  const { evaluateMutationGate } = await import(gate);
+  for (let n = 1; n <= 10; n++) {
+    const mutants = Array.from({ length: n }, (_, id) => ({ id }));
+    for (let bits = 0; bits < 2 ** n; bits++) {
+      const killed = m => Boolean(bits & (1 << m.id));
+      const expected = mutants.filter(killed).length / n >= 0.8;
+      for (let concurrency = 1; concurrency <= 4; concurrency++) {
+        const started = new Set();
+        const r = await evaluateMutationGate({ files: ['fixture'], riskLevel: 'high', concurrency }, async ({ mutant }) => {
+          if (!mutant) return { exit: 0, passed: 1 };
+          assert.ok(!started.has(mutant.id));
+          started.add(mutant.id);
+          // Vary completion order deterministically without relying on timers.
+          for (let i = 0; i < (bits + mutant.id) % 4; i++) await Promise.resolve();
+          return killed(mutant) ? { exit: 1, assertionFailure: true } : { exit: 0, passed: 1 };
+        }, () => ({ mutants }));
+        assert.equal(r.ok, expected);
+        assert.equal(r.executed, started.size);
+        assert.equal(r.skipped, n - started.size);
+        assert.equal(r.killed, mutants.filter(m => started.has(m.id) && killed(m)).length);
+        if (r.ok) assert.equal(r.executed, n);
+        if (r.skipped) {
+          assert.equal(r.killRate, null);
+          assert.ok(5 * (r.executed - r.killed) > n);
+        }
+      }
+    }
+  }
+});
+
 test('mutation: no baseline, no mutants or a runner failure cannot yield a passing kill rate', async () => {
   assert.ok(existsSync(gate), 'mutation checks must distinguish infrastructure failures');
   const { evaluateMutationGate } = await import(gate);
