@@ -38,7 +38,7 @@ async function rotateTelemetryFile(path, lineBytes, maxBytes, maxRotations) {
 // подтверждённым spawn/feedback и следующей приёмкой), детерминированные
 // гейты (L1 local, tamper, L3 visual), L2 critic, арбитр и total. Замер других
 // фаз (например worker_feedback) попадает в журнал, но не в компактную сводку.
-export const TELEMETRY_PHASES = ['spawn', 'worker', 'l1_local', 'tamper', 'l3_visual', 'l2_critic', 'arbiter', 'total'];
+export const TELEMETRY_PHASES = ['spawn', 'worker', 'l1_local', 'l1_proof', 'tamper', 'l3_visual', 'l2_critic', 'arbiter', 'total'];
 const ROLES = ['worker', 'critic', 'arbiter'];
 const NOTE_LIMIT = 16;
 // Лимит компактной квитанции Board.complete — строка телеметрии влезает
@@ -370,7 +370,7 @@ function collectUsageEvents({ text, events, terminal } = {}) {
     if (typeof value !== 'string' || !value.trim()) return;
     const trimmed = value.trim();
     const whole = jsonObject(trimmed);
-    if (whole) push(whole);
+    if (whole) return push(whole);
     for (const line of trimmed.split(/\r?\n/)) {
       if (line.trim()) push(line.trim());
     }
@@ -403,6 +403,20 @@ function eventIdentity(object) {
     object?.request_id ?? object?.id ?? null;
 }
 
+// ATIF final metrics describe the entire session. Never add individual
+// steps on top of them. Use only actual agent steps as the fallback.
+export function devinExportUsage(doc) {
+  const metrics = doc?.final_metrics;
+  const totals = metrics && {
+    input: pick(metrics, ['total_prompt_tokens', 'prompt_tokens', 'input_tokens']),
+    output: pick(metrics, ['total_completion_tokens', 'completion_tokens', 'output_tokens']),
+    cached: pick(metrics, ['total_cached_tokens', 'cached_tokens', 'cache_read_input_tokens']),
+  };
+  if (hasUsageCounts(totals)) return totals;
+  if (!Array.isArray(doc?.steps)) return null;
+  return sumUsages(doc.steps.filter(step => step?.source === 'agent').map(step => step.metrics));
+}
+
 // Best-effort parser for worker CLI usage evidence. It understands complete
 // JSON documents and NDJSON event streams; terminal/cumulative results win over
 // per-step usage, while independent Pi message_end events are summed by their
@@ -415,6 +429,11 @@ export function parseWorkerUsageOutput({ text = null, events = null, terminal = 
   const steps = [];
   const generic = [];
   parsedEvents.forEach((event, index) => {
+    if (source === 'devin_output' && event.agent?.name === 'devin' && event.schema_version === 'ATIF-v1.7') {
+      const candidate = usageCandidate(devinExportUsage(event), index);
+      if (candidate) results.push(candidate);
+      return;
+    }
     if (event.type === 'message_end') {
       const message = event.message ?? event.data?.message;
       if ((message?.role === undefined || message.role === 'assistant') && message?.usage) {

@@ -841,7 +841,8 @@ async function execute() {
   }
   const quotaStatePath = p.workerFallbacks !== undefined && process.env.DF_QUOTA_STATE_PATH !== undefined
     ? await operatorDatabasePath(process.env.DF_QUOTA_STATE_PATH, { worktree: tree, inbox, allowCreate: true }) : null;
-  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p.maxCompactions, gitAuthor });
+  const portableRuntime = workerRuntimeKind === 'bb' ? undefined : createWorkerRuntime({ kind: workerRuntimeKind,
+    quotaStatePath, maxCompactions: p.maxCompactions, gitAuthor, usageRoot: root });
   const st = await lstat(root);
   if (!st.isDirectory() || st.uid !== process.getuid() || st.mode & 0o077) throw new Error('State must be private');
   const candidateResumeStore = createResumableCandidateStore(root);
@@ -1264,7 +1265,9 @@ async function execute() {
   });
   const bb = buildResumableWorkerTransport({ kind: workerRuntimeKind, policy: p, runtime: portableRuntime,
     bbTransport, worktree: tree, prepareSpawn: prepareWorkerSpawn, guardRework,
-    prepareFeedback: prepareWorkerFeedback, permissionMode, telemetry });
+    prepareFeedback: prepareWorkerFeedback, permissionMode,
+    // The daemon replaces this recorder after each card.
+    telemetry: { phase: (...args) => telemetry.phase(...args), workerResume: (...args) => telemetry.workerResume(...args) } });
   let liveThreadId = null;
   const stopWorkerThread = threadId => stopWorkerThreadSafe(threadId, bb.stop);
   let lastWorkerOutput = null;
@@ -1617,9 +1620,9 @@ async function execute() {
           if (typeof controllerOptions?.onL2Checkpoint !== 'function') throw new Error('l2_checkpoint_state_port_missing');
           await controllerOptions.onL2Checkpoint(checkpoint);
         },
-        freshBase, proof: (binding, trusted) => mandatoryProof(binding, trusted, {
+        freshBase, proof: telemetry.port('l1_proof', (binding, trusted) => mandatoryProof(binding, trusted, {
           plan: { ...proofPlan, invariant: writerPlan }, journal: root,
-          git: (...args) => rawGit('--no-replace-objects', ...args), beforeEffect }),
+          git: (...args) => rawGit('--no-replace-objects', ...args), beforeEffect })),
         board: completionBoard, inspect: telemetry.port('inspect', inspect),
         scopeCandidates: (binding, loc) => l1ScopeCandidates({ binding, loc, root, git: rawGit, allowedPaths, derivedPaths })
           .catch(() => []), // Missing evidence cannot authorize a grant or turn a failing L1 into a pass.

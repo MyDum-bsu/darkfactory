@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createHash as hash } from 'node:crypto';
 import test from 'node:test';
-import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { buildExecutorCommand, buildFollowUpMessage, buildResumeCommand, createWorkerRuntime,
@@ -1774,4 +1774,86 @@ test('probeAvailability forwards resolved probe timeout to exec for hc and execu
   assert.deepEqual(subprocMock.calls.map(c => [c.command, c.argv, c.options.timeout]), [
     ['agy', ['--version'], 30_000],
   ]);
+});
+
+async function meteredHc(t, executor) {
+  const usageRoot = await mkdtemp(join(tmpdir(), 'worker-accounting-'));
+  t.after(() => rm(usageRoot, { recursive: true, force: true }));
+  const terminal = { state: 'finished', exit_code: 0 };
+  const runtime = createWorkerRuntime({ kind: 'hc', usageRoot, homeDir: usageRoot, env: {}, readFile: async () => 'test',
+    exec: async (cmd, argv) => {
+      assert.equal(cmd, 'hc');
+      if (argv[0] === 'run') {
+        terminal.argv = argv.slice(argv.indexOf('--') + 1);
+        terminal.labels = Object.fromEntries(argv.flatMap((v, i) => v === '--label' ? [argv[i + 1].split('=')] : []));
+        return { stdout: '{"address":"terminal"}' };
+      }
+      if (argv[0] === 'get') return { stdout: JSON.stringify(terminal) };
+      assert.equal(argv[0], 'read');
+      return { stdout: JSON.stringify({ text: JSON.stringify({ usage: { input: 999999 } }) }) };
+    } });
+  const { runtimeId } = await runtime.spawn({ ...SPAWN, executor });
+  const observe = over => runtime.observe({ runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId,
+    worktree: SPAWN.worktree, ...over });
+  return { terminal, usageRoot, observe };
+}
+
+test('first HC Devin turn counts its private ATIF export once, never trusting the terminal echo or a stray ID', async t => {
+  const { terminal, usageRoot, observe } = await meteredHc(t, SPAWN.executor);
+  const flag = terminal.argv.indexOf('--export');
+  assert.ok(flag > 0 && flag < terminal.argv.indexOf('--prompt-file'));
+  const file = terminal.argv[flag + 1];
+  assert.ok(file.startsWith(usageRoot + '/'));
+  const row = JSON.stringify({ schema_version: 'ATIF-v1.7', session_id: 'opaque', agent: { name: 'devin' },
+    steps: [{ source: 'agent', metrics: { input: 1 } }], final_metrics: {
+      total_prompt_tokens: 199, total_completion_tokens: 47, total_cached_tokens: 62 } });
+  await writeFile(file, row);
+  assert.equal((await observe({ attemptId: 'other' })).usage, undefined);
+  assert.equal((await observe({ runtimeId: 'other' })).usage, undefined);
+  const result = await observe();
+  assert.equal(result.sessionId, undefined);
+  assert.match(result.usageKey, /^[a-f0-9]{64}$/);
+  assert.deepEqual(result.usage, { input: 199, output: 47, cached: 62, source: 'devin_session_export' });
+  assert.deepEqual(await readdir(usageRoot), []);
+  assert.ok((await observe()).usage.unavailable);
+  const other = join(usageRoot, 'another-file');
+  await writeFile(other, row);
+  await symlink(other, file);
+  assert.ok((await observe()).usage.unavailable);
+  assert.equal(await readFile(other, 'utf8'), row);
+});
+
+test('HC Pi counts only the newly named session in this checkout and never offers named recovery', async t => {
+  const { terminal, usageRoot, observe } = await meteredHc(t, { provider: 'pi', model: 'fixture' });
+  const id = terminal.labels['darkfactory.usage'];
+  assert.equal(terminal.argv[terminal.argv.indexOf('--session-id') + 1], id);
+  const root = join(usageRoot, '.pi/agent/sessions');
+  const dir = join(root, '--tmp-worktree--');
+  await mkdir(dir, { recursive: true });
+  const row = input => JSON.stringify({ type: 'message', message: {
+    role: 'assistant', usage: { input, output: 4, cacheRead: 55 } } });
+  await writeFile(join(root, id + '.jsonl'), row(900));
+  assert.ok((await observe()).usage.unavailable);
+  await writeFile(join(dir, 'ts_' + id + '.jsonl'), row(44));
+  const result = await observe();
+  assert.equal(result.sessionId, undefined);
+  assert.equal(result.usage.input, 44);
+  assert.equal(result.usage.cached, 55);
+  assert.notEqual(result.usageKey, id);
+  terminal.labels['darkfactory.usage'] = 'other';
+  assert.ok((await observe()).usage.unavailable);
+});
+
+test('bound AGY conversation metadata allows measurement only, never a named resume', async t => {
+  const { terminal, usageRoot, observe } = await meteredHc(t, { provider: 'acp-antigravity-acp', model: 'fixture' });
+  assert.ok((await observe()).usage.unavailable);
+  terminal.conversation_id = 'opaque';
+  const dir = join(usageRoot, '.gemini/antigravity-cli/brain/opaque/.system_generated/logs');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'transcript.jsonl'), JSON.stringify({ event: 'result',
+    result: { usage: { input_tokens: 100, output_tokens: 27 } } }));
+  const result = await observe();
+  assert.equal(result.sessionId, undefined);
+  assert.equal(result.usage.input, 100);
+  assert.equal(result.usage.source, 'agy_transcript');
 });

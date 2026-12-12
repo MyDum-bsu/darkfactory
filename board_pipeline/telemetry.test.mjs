@@ -151,7 +151,7 @@ test('телеметрия попытки: фазы, окно воркера, р
   assert.equal(record.task_id, '9001');
   assert.equal(record.attempt_id, 'att-1');
   assert.equal(record.epoch, 3);
-  assert.deepEqual(record.phases_ms, { spawn: 1200, worker: 4600, l1_local: 900, tamper: 200,
+  assert.deepEqual(record.phases_ms, { spawn: 1200, worker: 4600, l1_local: 900, l1_proof: null, tamper: 200,
     l3_visual: null, l2_critic: 3500, arbiter: null, total: 10500, worker_feedback: 100 });
   assert.deepEqual(record.rounds, { total: 2, rework: 1, pass: 1, arbitration: 0, open: 0,
     gates: { l1: 1 } });
@@ -1008,4 +1008,31 @@ test('createTurnObserver forwards non-bb worker duration and usage exactly once 
   assert.equal((await observe('thread-1', 0, attempt)).turnSeq, 1);
   assert.deepEqual(durations, [123]);
   assert.deepEqual(usages, [['worker', usage, 'pi_stream']]);
+});
+
+test('HC session totals count only increments, resist stale snapshots and reset on fresh context', async () => {
+  const telemetry = createTelemetryRecorder();
+  const samples = [];
+  const observe = createTurnObserver({ workerRuntimeKind: 'hc', bb: { observeTurn: async () => samples.shift() }, telemetry });
+  const turn = async (turnSeq, input, output, cached, usageKey = 'one', state = 'idle') => {
+    samples.push({ state, turnSeq, usageKey, usage: { source: 'devin_session_export', input, output, cached } });
+    await observe('runtime', turnSeq - 1);
+  };
+  await turn(1, 100, 70, null);
+  await turn(1, 100, 70, null, 'one', 'exited');
+  await turn(2, 250, 99, 140);
+  await turn(3, 110, 70, null);
+  await turn(4, 310, 140, 150);
+  await turn(5, 50, 5, 10, 'two');
+  assert.deepEqual(telemetry.summary().tokens.worker, { input: 360, output: 145, cached: 160, source: 'devin_session_export' });
+});
+
+test('Devin worker parsing prefers final ATIF metrics and excludes user step metrics', async () => {
+  const { parseWorkerUsageOutput } = await import('./telemetry.mjs');
+  const row = { schema_version: 'ATIF-v1.7', agent: { name: 'devin' }, steps: [
+    { source: 'user', metrics: { input: 180 } }, { source: 'agent', metrics: { input: 63 } }] };
+  const parse = event => parseWorkerUsageOutput({ provider: 'devin', text: JSON.stringify(event) });
+  assert.equal(parse(row).input, 63);
+  assert.deepEqual(parse({ ...row, final_metrics: { total_prompt_tokens: 384, total_cached_tokens: 324,
+    total_completion_tokens: 48 } }), { input: 384, output: 48, cached: 324, source: 'devin_output' });
 });

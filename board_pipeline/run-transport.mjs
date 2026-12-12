@@ -64,6 +64,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
   const measuredTelemetry = observed => ({
     ...(Number.isFinite(observed?.durationMs) && observed.durationMs >= 0 ? { durationMs: observed.durationMs } : {}),
     ...(observed?.usage !== null && typeof observed?.usage === 'object' ? { usage: observed.usage } : {}),
+    ...(observed?.usageKey ? { usageKey: observed.usageKey } : {}),
   });
   const workerInput = async ({ attempt, runtimeId, resume = false, reason, sessionId, freshRework }) => {
     const execSpec = attempt.executor ?? policy?.bb;
@@ -170,6 +171,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       let observed;
       try {
         observed = await runtime.observe({ runtimeId,
+          ...(kind === 'hc' && worktree && attempt ? { worktree } : {}),
           ...(attempt?.task_id === undefined ? {} : { taskId: attempt.task_id }),
           ...(attempt?.attempt_id === undefined ? {} : { attemptId: attempt.attempt_id }) });
       } catch { observed = null; }
@@ -614,20 +616,43 @@ export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, r
     typeof telemetry?.recordWorkerDuration === 'function' ? ms => telemetry.recordWorkerDuration(ms) : null;
   const forwardWorkerTelemetry = (threadId, observed) => {
     if (observed === null || typeof observed !== 'object') return;
-    const fingerprint = JSON.stringify([observed.turnSeq ?? null, observed.state ?? null,
-      observed.exitCode ?? null, observed.durationMs ?? null, observed.usage ?? null]);
     let seen = forwardedWorkerTurns.get(threadId);
     if (!seen) {
-      seen = new Set();
+      seen = { durations: new Set(), usages: new Set(), totals: new Map() };
       forwardedWorkerTurns.set(threadId, seen);
+      if (forwardedWorkerTurns.size > 64) forwardedWorkerTurns.delete(forwardedWorkerTurns.keys().next().value);
     }
-    if (seen.has(fingerprint)) return;
-    seen.add(fingerprint);
-    if (Number.isFinite(observed.durationMs) && observed.durationMs >= 0) durationSink?.(observed.durationMs);
-    if (observed.usage !== null && typeof observed.usage === 'object') {
-      usageSink?.('worker', observed.usage,
-        typeof observed.usage.source === 'string' && observed.usage.source ? observed.usage.source : 'worker_output');
+    // A terminal can go idle -> exited without completing another turn.
+    const turn = JSON.stringify([observed.turnSeq, observed.usageKey]);
+    if (!seen.durations.has(turn) && Number.isFinite(observed.durationMs) && observed.durationMs >= 0) {
+      seen.durations.add(turn);
+      durationSink?.(observed.durationMs);
     }
+    let usage = observed.usage;
+    if (!usage || typeof usage !== 'object') return;
+    if (observed.usageKey && !usage.unavailable) {
+      // Session exports are cumulative even across rework. Count only
+      // monotone increments. Never infer a reset from a stale snapshot.
+      const previous = seen.totals.get(observed.usageKey);
+      const totals = { ...previous };
+      const delta = { source: usage.source };
+      let changed = false;
+      for (const k of ['input', 'output', 'cached', 'cacheWrite', 'cost_usd']) {
+        if (!Number.isFinite(usage[k]) || usage[k] < 0) continue;
+        if (usage[k] < totals[k]) return;
+        if (usage[k] !== totals[k]) changed = true;
+        delta[k] = usage[k] - (totals[k] ?? 0);
+        totals[k] = usage[k];
+      }
+      if (!changed) return;
+      seen.totals.set(observed.usageKey, totals);
+      usage = delta;
+    } else {
+      const key = JSON.stringify([turn, Boolean(usage.unavailable)]);
+      if (seen.usages.has(key)) return;
+      seen.usages.add(key);
+    }
+    usageSink?.('worker', usage, typeof usage.source === 'string' && usage.source ? usage.source : 'worker_output');
   };
   return async function observedTurn(threadId, after, attempt) {
     if (workerRuntimeKind !== 'bb') {

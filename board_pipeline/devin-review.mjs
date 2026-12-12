@@ -32,7 +32,7 @@ import {
   splitVerdict,
   worktreeFingerprint,
 } from './review-runner.mjs';
-import { sumUsages } from './telemetry.mjs';
+import { devinExportUsage } from './telemetry.mjs';
 
 export { APPROVED_DEVIN_CRITICS, DEVIN_EGRESS, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC };
 
@@ -55,7 +55,6 @@ const LANDLOCK_LAUNCHER = fileURLToPath(new URL('./agy-landlock.py', import.meta
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
-const finiteNonNeg = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 
 function timeoutValue(raw) {
   if (raw === undefined || raw === '') return undefined;
@@ -295,18 +294,6 @@ function validateStepTools(step, roots, mode, verifiedReads, callIdCounts) {
   return count;
 }
 
-function extractUsage(doc, agentSteps) {
-  const fm = doc.final_metrics;
-  if (isPlainObject(fm)) {
-    const input = finiteNonNeg(fm.total_prompt_tokens ?? fm.prompt_tokens ?? fm.input_tokens);
-    const output = finiteNonNeg(fm.total_completion_tokens ?? fm.completion_tokens ?? fm.output_tokens);
-    const cached = finiteNonNeg(fm.total_cached_tokens ?? fm.cached_tokens ?? fm.cache_read_input_tokens);
-    if (input !== null || output !== null || cached !== null) return { input, output, cached };
-  }
-  const metrics = agentSteps.map(s => s.metrics).filter(isPlainObject);
-  return metrics.length ? sumUsages(metrics) : null;
-}
-
 function extractMessageText(message) {
   if (typeof message === 'string') return message;
   if (Array.isArray(message)) {
@@ -363,7 +350,7 @@ export function parseDevinTranscript(raw, snapshotDir, { expectedModel, mode = '
     verifiedReads,
     toolCallsCount,
     stepsCount: doc.steps.length,
-    usage: extractUsage(doc, agentSteps),
+    usage: devinExportUsage(doc),
     evidence: {
       schema_version: doc.schema_version,
       agent: doc.agent.name,

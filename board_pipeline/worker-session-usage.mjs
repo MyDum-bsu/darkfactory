@@ -5,13 +5,49 @@
 // and never throw, so callers can treat usage as best-effort evidence.
 
 import { execFile } from 'node:child_process';
-import { readdir, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readdir, realpath, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { parseWorkerUsageOutput } from './telemetry.mjs';
+import { devinExportUsage, parseWorkerUsageOutput } from './telemetry.mjs';
 
 const execFileAsync = promisify(execFile);
+
+// Private, controller-derived paths only. A replaced file, FIFO, link,
+// excessive output or a partial write is missing telemetry, never a hold.
+async function sessionText(file) {
+  if (await realpath(file).catch(() => null) !== file) return null;
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+  if (!handle) return null;
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.uid !== process.getuid() || st.nlink !== 1 ||
+        st.size < 1 || st.size > 16 * 1024 * 1024) return null;
+    const data = Buffer.alloc(st.size);
+    const read = await handle.read(data, 0, st.size, 0);
+    if (read.bytesRead !== st.size || (await handle.stat()).size !== st.size) return null;
+    return data.toString('utf8');
+  } finally { await handle.close(); }
+}
+
+// A one-way accounting key. No session ID from an export becomes a
+// capability to resume, stop a worker or authorize any factory effect.
+function usageKey(provider, id) {
+  return createHash('sha256').update(JSON.stringify([provider, id])).digest('hex');
+}
+
+async function workerExportTotals(file) {
+  try {
+    const doc = JSON.parse(await sessionText(file));
+    if (doc?.schema_version !== 'ATIF-v1.7' || doc.agent?.name !== 'devin' ||
+        typeof doc.session_id !== 'string' || !doc.session_id || !Array.isArray(doc.steps)) return null;
+    const counts = devinExportUsage(doc);
+    return counts && { usage: { ...counts, source: 'devin_session_export' },
+      usageKey: usageKey('devin', doc.session_id) };
+  } catch { return null; }
+}
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -101,13 +137,15 @@ function accumulatePiLine(acc, object, key) {
   acc.cost = sum(acc.cost, cost);
 }
 
-async function extractPiUsage({ sessionId, worktree, homeDir }) {
+async function extractPiUsage({ sessionId, worktree, homeDir, exactWorktree }) {
   const root = join(homeDir, '.pi/agent/sessions');
-  const files = await findPiSessionFiles(root, worktree, sessionId);
+  const files = exactWorktree ? await matchingFilesIn(join(root, encodePiWorktree(worktree)), sessionId)
+    : await findPiSessionFiles(root, worktree, sessionId);
+  if (exactWorktree && files.length > 1) return unavailable('ambiguous_worker_session');
   if (files.length === 0) return unavailable('session_not_found');
   const acc = { seen: new Set(), rows: 0, input: null, output: null, cached: null, reasoning: null, cost: null };
   for (const [fileIndex, file] of files.entries()) {
-    const text = await readFile(file, 'utf8').catch(() => null);
+    const text = await sessionText(file).catch(() => null);
     if (typeof text !== 'string') continue;
     text.split(/\r?\n/).forEach((line, lineIndex) => {
       const trimmed = line.trim();
@@ -180,7 +218,7 @@ async function extractDevinUsage({ sessionId, execDevinExport, timeoutMs }) {
 async function extractAgyUsage({ sessionId, homeDir }) {
   const transcript = join(homeDir, '.gemini/antigravity-cli/brain', sessionId,
     '.system_generated/logs/transcript.jsonl');
-  const text = await readFile(transcript, 'utf8').catch(() => null);
+  const text = await sessionText(transcript).catch(() => null);
   if (typeof text !== 'string') return unavailable('session_not_found');
   return adoptParsed(parseWorkerUsageOutput({ text, provider: 'agy' }), 'agy_transcript');
 }
@@ -193,14 +231,116 @@ export async function extractWorkerSessionUsage(args = {}) {
   try {
     // Destructuring inside the guard keeps even a null argument object fail-open.
     const { provider, sessionId, worktree, homeDir, execDevinExport, timeoutMs } = args ?? {};
-    if (!validSessionId(sessionId)) return unavailable('invalid_session_id');
+    if (!validSessionId(sessionId) || sessionId.startsWith('-')) return unavailable('invalid_session_id');
     const kind = normalizeProvider(provider);
     if (kind === null) return unavailable('unsupported_provider');
     const home = typeof homeDir === 'string' && homeDir ? homeDir : homedir();
-    if (kind === 'pi') return await extractPiUsage({ sessionId, worktree, homeDir: home });
+    if (kind === 'pi') return await extractPiUsage({ sessionId, worktree, homeDir: home, exactWorktree: args.exactWorktree });
     if (kind === 'devin') return await extractDevinUsage({ sessionId, execDevinExport, timeoutMs });
     return await extractAgyUsage({ sessionId, homeDir: home });
   } catch {
     return unavailable('usage_unavailable');
   }
+}
+
+function validRecoveredUsage(usage) {
+  if (usage === null || typeof usage !== 'object' || Array.isArray(usage) || usage.unavailable === true) return false;
+  // Nullish counters are unreported; every non-nullish counter must be a
+  // non-negative finite number, and one corrupt sibling invalidates the object.
+  const counters = ['input', 'output', 'cached'].filter(key => usage[key] !== undefined && usage[key] !== null);
+  return counters.length > 0 && counters.every(key => typeof usage[key] === 'number' &&
+    Number.isFinite(usage[key]) && usage[key] >= 0);
+}
+
+async function recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir }) {
+  if (!['idle', 'done', 'exited'].includes(state) ||
+      !(usage === undefined || usage?.unavailable === true) ||
+      typeof sessionId !== 'string' || sessionId === '') return usage;
+  const fallback = usage ?? { unavailable: true, reason: 'usage_unavailable' };
+  try {
+    const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
+    const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
+      sessionId, worktree: input.worktree, homeDir,
+      ...(executor === 'pi' ? { exactWorktree: true } : {}) });
+    return validRecoveredUsage(recovered) ? recovered : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// An HC label binds a new meter to each launch, including fresh rework on
+// the same terminal name. Only the controller can choose a destination.
+function hcMeter(root, runtimeId, command, id) {
+  if (!root || typeof id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) return null;
+  if (command === 'pi') return { id, args: ['--session-id', id] };
+  if (command !== 'devin') return null;
+  const file = join(root, `.usage-${runtimeId}-${id}.json`);
+  return { id, file, args: ['--export', file] };
+}
+
+export function createHcUsageMeter({ usageRoot, extractSessionUsage, homeDir }) {
+  const exportsByRuntime = new Map();
+  async function clearExport(id) {
+    const file = exportsByRuntime.get(id);
+    if (file) await unlink(file).catch(() => {});
+    exportsByRuntime.delete(id);
+  }
+
+  async function opened(runtimeId, meter) {
+    if (meter?.file) {
+      await clearExport(runtimeId);
+      exportsByRuntime.set(runtimeId, meter.file);
+    }
+  }
+
+  async function sample({ owned, runtimeId, state, sessionId, input, terminal, executor, tail, args }) {
+    const hasUsageEvidence = typeof tail === 'string' && tail !== '' ||
+      Array.isArray(terminal?.events) && terminal.events.length > 0 ||
+      terminal?.usage !== null && typeof terminal?.usage === 'object' ||
+      ['stdout', 'stderr', 'output', 'text'].some(key => typeof terminal?.[key] === 'string' && terminal[key] !== '');
+    let usage;
+    if (['idle', 'done', 'exited'].includes(state) && hasUsageEvidence) {
+      try {
+        // Production PTY text can echo arbitrary source code. Count provider
+        // metadata, never JSON printed by a shell in the checkout.
+        usage = usageRoot
+          ? parseWorkerUsageOutput({ events: terminal?.events, terminal: { usage: terminal?.usage }, provider: executor })
+          : parseWorkerUsageOutput({ text: tail ?? '', events: terminal?.events, terminal, provider: executor });
+      } catch {
+        usage = { unavailable: true, reason: 'usage_unavailable' };
+      }
+    }
+    let meterKey;
+    if (owned && ['idle', 'done', 'exited'].includes(state)) {
+      const meter = hcMeter(usageRoot, runtimeId, executor, terminal.labels['darkfactory.usage']);
+      const matched = meter && args?.some((arg, i) => arg === meter.args[0] && args[i + 1] === meter.args[1]);
+      if (matched && meter.file) {
+        exportsByRuntime.set(runtimeId, meter.file);
+        const sample = await workerExportTotals(meter.file);
+        if (sample) {
+          usage = sample.usage;
+          meterKey = sample.usageKey;
+          // --export rewrites the full ATIF document after each turn.
+          await unlink(meter.file).catch(() => {});
+        }
+      } else {
+        // Provider conversation metadata is usable for measurement only.
+        // Never turn it into a named-resume argument.
+        const agy = usageRoot && executor === 'agy' && typeof terminal.conversation_id === 'string' &&
+          /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(terminal.conversation_id) ? terminal.conversation_id : undefined;
+        const id = matched && executor === 'pi' ? meter.id : sessionId ?? agy;
+        const recovered = await recoverHcSessionUsage({ state, usage, sessionId: id, executor, input, extractSessionUsage, homeDir });
+        if (recovered !== usage && validRecoveredUsage(recovered)) meterKey = usageKey(executor, id);
+        usage = recovered;
+      }
+      if (usageRoot) usage ??= { unavailable: true, reason: 'usage_unavailable' };
+    }
+    if (usageRoot && !owned) usage = undefined;
+    return { ...(usage === undefined ? {} : { usage }), ...(meterKey ? { usageKey: meterKey } : {}) };
+  }
+  return {
+    plan: (runtimeId, command, id) => hcMeter(usageRoot, runtimeId, command, id),
+    opened, clear: clearExport,
+    observe: args => sample(args).catch(() => ({ usage: unavailable('usage_unavailable') })),
+  };
 }

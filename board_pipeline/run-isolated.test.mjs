@@ -2258,7 +2258,7 @@ test('run-isolated rejects malformed policy.gitAuthor at load and wires gitAutho
   const source = readFileSync(new URL('./run-isolated.mjs', import.meta.url), 'utf8');
   assert.match(source, /const gitAuthor = resolvePolicyGitAuthor\(p, process\.env\)/);
   assert.match(source, /env: controllerGitEnv\(\)/);
-  assert.match(source, /createWorkerRuntime\(\{ kind: workerRuntimeKind, quotaStatePath, maxCompactions: p\.maxCompactions, gitAuthor \}\)/);
+  assert.match(source, /createWorkerRuntime\(\{ kind: workerRuntimeKind,\s+quotaStatePath, maxCompactions: p\.maxCompactions, gitAuthor, usageRoot: root \}\)/);
   assert.match(source, /localIntegrationQueue\(\{ git, branch: integrationBranch \?\? 'darkfactory\/integration',\s*\n?\s*slotBranch: p\.profiles\[route\.checkProfile\]\.branch, gitAuthor \}\)/);
 });
 

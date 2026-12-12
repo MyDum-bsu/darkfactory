@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
 export { resolveGitIdentity };
 import { parseWorkerUsageOutput } from './telemetry.mjs';
-import { extractWorkerSessionUsage } from './worker-session-usage.mjs';
+import { createHcUsageMeter } from './worker-session-usage.mjs';
 import detector from './loop-detector.cjs';
 import agyStream from './agy-stream.cjs';
 import { StringDecoder } from 'node:string_decoder';
@@ -224,30 +224,6 @@ function parseSessionUsage(session) {
     text: `${session.stdoutText}\n${session.stderrText}`,
     provider: executor.provider,
   });
-}
-
-function validRecoveredUsage(usage) {
-  if (usage === null || typeof usage !== 'object' || Array.isArray(usage) || usage.unavailable === true) return false;
-  // Nullish counters are unreported; every non-nullish counter must be a
-  // non-negative finite number, and one corrupt sibling invalidates the object.
-  const counters = ['input', 'output', 'cached'].filter(key => usage[key] !== undefined && usage[key] !== null);
-  return counters.length > 0 && counters.every(key => typeof usage[key] === 'number' &&
-    Number.isFinite(usage[key]) && usage[key] >= 0);
-}
-
-async function recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir }) {
-  if (!['idle', 'done', 'exited'].includes(state) ||
-      !(usage === undefined || usage?.unavailable === true) ||
-      typeof sessionId !== 'string' || sessionId === '') return usage;
-  const fallback = usage ?? { unavailable: true, reason: 'usage_unavailable' };
-  try {
-    const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
-    const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
-      sessionId, worktree: input.worktree, homeDir });
-    return validRecoveredUsage(recovered) ? recovered : fallback;
-  } catch {
-    return fallback;
-  }
 }
 
 export function isWorkerThreadId(value) {
@@ -565,14 +541,14 @@ export async function recordQuotaCooldown(path, spec, { now, cooldownUntilMs, re
 }
 
 const piHook = fileURLToPath(new URL('./l0-pi-guard.mjs', import.meta.url));
-function guardedArgs(built, headless = false) {
+function guardedArgs(built, headless = false, flags = []) {
   if (headless && built.command === 'agy') {
     const i = built.argv.indexOf('--');
     return [...built.argv.slice(0, i), '--output-format', 'stream-json', ...built.argv.slice(i)];
   }
-  if (built.command === 'pi') return ['--extension', piHook, ...built.argv];
+  if (built.command === 'pi') return ['--extension', piHook, ...flags, ...built.argv];
   // The shared Devin daemon does not inherit this launch's guard environment.
-  if (built.command === 'devin') return ['--process-model', 'in-process', ...built.argv];
+  if (built.command === 'devin') return ['--process-model', 'in-process', ...flags, ...built.argv];
   return built.argv;
 }
 const breakerReason = code => Object.keys(detector.breakerExits).find(key => detector.breakerExits[key] === code);
@@ -602,7 +578,7 @@ export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
 
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
   spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs,
-  extractSessionUsage, homeDir } = {}) {
+  extractSessionUsage, homeDir, usageRoot } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
@@ -611,6 +587,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   const resolvedGitAuthor = resolveGitIdentity({ gitAuthor, env }) ?? undefined;
   const resolvedProbeTimeoutMs = resolveProbeTimeoutMs(env, probeTimeoutMs);
   const sessions = new Map();
+  const meterPort = createHcUsageMeter({ usageRoot, extractSessionUsage, homeDir });
 
   const invoke = async (command, argv, options = {}) =>
     exec(command, argv, { env, timeout: 10_000, ...options });
@@ -657,7 +634,10 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const runtimeId = input.runtimeId ?? (resumed
       ? freshRuntimeId('hc') : deterministicRuntimeId('hc', input.taskId, input.attemptId));
     if (!/^[a-z0-9_-]{1,32}$/.test(runtimeId)) fail('runtime_id_invalid');
+    // A continuation must retain Pi's original session selection.
+    const meter = resumed && built.command === 'pi' ? null : meterPort.plan(runtimeId, built.command, randomUUID());
     const labels = [
+      ...(meter ? [['darkfactory.usage', meter.id]] : []),
       ['darkfactory.task', input.taskId],
       ['darkfactory.attempt', input.attemptId],
       ['darkfactory.executor', built.command],
@@ -670,13 +650,14 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     for (const [key, value] of labels) argv.push('--label', `${key}=${value}`);
     // hc starts the PTY in its server, not in this client. Scrub on the far side.
     const prefix = hcGuardPrefix(input.worktree, maxCompactions, resolvedGitAuthor);
-    argv.push('--', ...prefix, built.command, ...guardedArgs(built));
+    argv.push('--', ...prefix, built.command, ...guardedArgs(built, false, meter?.args));
     if (built.command === 'agy' && exec === execFileAsync) {
       await ensureAgyTrustedWorkspace(input.worktree, { homeDir: env?.HOME });
     }
     const launched = await hc(argv, { timeout: 30_000, env: scrubbedWorkerChildEnv(env, resolvedGitAuthor) });
     const terminalId = launched?.address;
     if (typeof terminalId !== 'string' || !terminalId) fail('hc_spawn_unattested');
+    await meterPort.opened(runtimeId, meter);
     if (built.initialInput !== undefined) {
       try {
         const info = await hc(['get', '--json', '--', terminalId]);
@@ -967,26 +948,16 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const sessionId = trustedSessionId(terminal, input, maxCompactions, resolvedGitAuthor);
     const durationMs = terminalDurationMs(terminal);
     const executor = terminal?.labels?.['darkfactory.executor'];
-    const hasUsageEvidence = typeof tail === 'string' && tail !== '' ||
-      Array.isArray(terminal?.events) && terminal.events.length > 0 ||
-      terminal?.usage !== null && typeof terminal?.usage === 'object' ||
-      ['stdout', 'stderr', 'output', 'text'].some(key => typeof terminal?.[key] === 'string' && terminal[key] !== '');
-    let usage;
-    if (['idle', 'done', 'exited'].includes(state) && hasUsageEvidence) {
-      try {
-        usage = parseWorkerUsageOutput({ text: tail ?? '', events: terminal?.events, terminal, provider: executor });
-      } catch {
-        usage = { unavailable: true, reason: 'usage_unavailable' };
-      }
-    }
-    usage = await recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir });
+    const owned = bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId);
+    const sample = await meterPort.observe({ owned, runtimeId, state, sessionId, input, terminal, executor, tail,
+      args: argvBeforePrompt(terminal?.argv) });
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
-        workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),
+        workerBoundEvidence: owned }),
       ...(Number.isSafeInteger(terminal?.turn) ? { turn: terminal.turn } : {}),
       ...(exitCode === undefined ? {} : { exitCode }),
       ...(durationMs === undefined ? {} : { durationMs }),
-      ...(usage === undefined ? {} : { usage }),
+      ...sample,
       ...(tail === undefined || tail === '' ? {} : { tail }),
       ...(input.taskId === undefined ? {} : { workerStoppedEvidence: stopped }),
       ...(sessionId === undefined ? {} : { sessionId }),
@@ -1058,7 +1029,11 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
 
   async function stop({ runtimeId } = {}) {
     const id = validateRuntimeId(runtimeId);
-    if (kind === 'hc') return stopHc(id);
+    if (kind === 'hc') {
+      const result = await stopHc(id);
+      await meterPort.clear(id);
+      return result;
+    }
     const session = sessions.get(id);
     if (!session) return Object.freeze({ stopped: false });
     return stopSubproc(session);
@@ -1094,6 +1069,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       if (!boundHcTerminal(terminal, { taskId, attemptId }) || !terminal.address || typeof terminal.address !== 'string') fail('fresh_rework_identity_invalid');
       if (!hcAttestedFinished(terminal)) await stopHc(terminal.address);
       await hc(['rm', '--json', '--', terminal.address]); // hc rm accepts only a finished PTY.
+      await meterPort.clear(runtimeId);
     }
   }
   return Object.freeze({ kind, probeAvailability, spawn: spawnWorker, retire, resume: resumeWorker,
