@@ -1,8 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './v2-fixture.mjs';
-import { COOLDOWN } from './v2/alerts-dedup.mjs';
-import { projectAlerts } from './v2/alerts-dedup.mjs';
+import { COOLDOWN, projectAlerts } from './v2/alerts-dedup.mjs';
+import { loadOpsConfig } from './v2/config.mjs';
+
+test('the optional cockpit URL accepts a private Serve root only and never becomes a callback', async t => {
+  const url = 'https://room.synthetic.ts.net/';
+  const f = await fixture(t, { TELEGRAM_OPS_COCKPIT_URL: url });
+  for (const invalid of ['http://room.synthetic.ts.net/', 'https://public.example/', url + '?key=123',
+    url + 'action', 'https://user@room.synthetic.ts.net/', url + '#token']) {
+    assert.throws(() => loadOpsConfig({ ...f.source, TELEGRAM_OPS_COCKPIT_URL: invalid }));
+  }
+  await f.step(0);
+  const b = f.message('cockpit').reply_markup.inline_keyboard.flat()[0];
+  assert.equal(b.url, url);
+  assert.equal(b.callback_data, undefined);
+  assert.equal(f.ctx.state.card('cockpit').nonce, null);
+});
 
 function cockpit(f) {
   f.snapshot.boardExplorer = { projects: [

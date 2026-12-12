@@ -49,7 +49,14 @@ function present(ctx, card, s) {
   const open = !card.intent && !expired && !card.cancelled;
   const rows = [];
   if (open) {
-    if (!card.editing) {
+    if (card.editing) {
+      if (!p.create && card.thread === ctx.config.topics.intake && ctx.config.projects.length > 1) {
+        rows.push([{ label: 'Проект · ' + p.project + ' ›', action: 'project' }]);
+      }
+      rows.push([{ label: 'Приоритет · ' + p.priority + ' ›', action: 'priority' },
+        { label: p.tier === 'heavy' ? 'Усиленный ›' : 'Стандартный ›', action: 'tier' }]);
+      rows.push([{ label: 'К подтверждению', action: 'review', style: 'primary' }]);
+    } else {
       if (write && !held) rows.push([{ label: '🚀 Запустить', style: 'success', action: 'launch' }]);
       const refine = [{ label: '✏️ Уточнить', action: 'refine' }];
       if (!p.create) refine.push({ label: p.route === 'herdr' ? '⇄ В Board' : '⇄ В Herdr', action: 'route' });
@@ -59,7 +66,7 @@ function present(ctx, card, s) {
     rows.push([{ label: '🗑 Отмена', style: 'danger', action: 'cancel' }]);
   }
   const status = card.intent ? intentStatus(card) : card.cancelled ? 'Отменено' : expired ? 'Срок истёк'
-    : card.editing ? '↩️ Ответьте на эту карточку полным новым описанием'
+    : card.editing ? '↩️ Ответьте полным новым описанием или измените параметры'
     : held ? '🛑 Red Stop · запуск заблокирован' : !write ? '🔎 Только чтение · порт запуска закрыт'
     : p.create ? 'Запрос на регистрацию · без создания инфраструктуры' : 'Проверьте план перед запуском';
   card.done = !open && !waiting(card);
@@ -112,7 +119,15 @@ export function intakeChoice(ctx, card, action) {
   const p = card.proposal;
   if (card.cancelled || card.intent || card.expiresAt <= ctx.now()) return false;
   if (action === 'cancel') card.cancelled = true;
-  else if (card.editing) return false;
+  else if (card.editing) {
+    const projects = ctx.config.projects;
+    if (action === 'review') card.editing = false;
+    else if (action === 'priority') p.priority = 'P' + ((Number(p.priority[1]) + 1) % 4);
+    else if (action === 'tier') p.tier = p.tier === 'standard' ? 'heavy' : 'standard';
+    else if (action === 'project' && !p.create && card.thread === ctx.config.topics.intake) {
+      p.project = projects[(projects.indexOf(p.project) + 1) % projects.length];
+    } else return false;
+  }
   else if (action === 'refine') card.editing = true;
   else if (action === 'route' && !p.create) p.route = p.route === 'board' ? 'herdr' : 'board';
   else if (action === 'backlog' || (action === 'launch' && !redStop(p.scope))) {

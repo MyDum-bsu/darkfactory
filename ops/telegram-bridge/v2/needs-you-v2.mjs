@@ -14,7 +14,7 @@ const plain = (s, max) => typeof s === 'string' && s.length <= max && short(s, m
 // authority. It can never turn prose, terminal output or a signed question
 // into an eligible operational choice.
 export function redStop(text) {
-  const s = text.normalize('NFKC').replace(/\p{Cf}/gu, '').toLowerCase();
+  const s = text.normalize('NFKC').replace(/\p{Cf}/gu, '').replaceAll('_', ' ').toLowerCase();
   if (/\b(?:push|merge|deploy|release|delete|erase|destroy|purge|wipe|drop|rm|truncate|reset|sudo|chmod|pii|privacy|security|credentials?|access|production|scope|sign|publish|red.?stop)\b/u.test(s)
       || /пуш|мер[дж]|слияни|слить|удал|стереть|очист|снес[тим]|уничтож|продак|выкат|публикац|релиз|доступ|персональн|приват|безопасн|расшир.*границ|секрет|парол/u.test(s)) return true;
   const money = /(?:[$€£₽]|usd\b|доллар|платн|оплат|spend|billed|billing|budget|бюджет)/u;
@@ -188,7 +188,7 @@ export async function projectDecisions(ctx, snapshot, allowDefaults = false) {
     present(ctx, card, snapshot, d);
     const { since, deadline } = offer(ctx, card, snapshot, d);
     if (!allowDefaults || !deadline || deadline > ctx.now() || deadline >= d.bound.expiresAt
-        || !card.mid || card.posted !== card.desired) continue;
+        || !card.mid || card.shownBinding !== card.binding) continue;
     const fresh = await ctx.ports.snapshot();
     const current = decisions(ctx, fresh).get(key);
     if (!current || current.reason || digest(current.bound) !== digest(d.bound)

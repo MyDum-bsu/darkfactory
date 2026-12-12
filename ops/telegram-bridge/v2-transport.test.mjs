@@ -5,9 +5,40 @@ import { fixture } from './v2-fixture.mjs';
 import { loadOpsConfig, topicMap } from './v2/config.mjs';
 import { openState } from './v2/state.mjs';
 import { claim, reconcile, enabled } from './v2/ports.mjs';
+import { telegramText } from './v2/html-cards.mjs';
 
 const panel = { key: 'panel', kind: 'cockpit', thread: 1 };
 const view = { title: 'Фабрика', lead: 'Тест' };
+
+test('owner can reconcile an ambiguous Telegram send only by replying to the exact original bot post', async t => {
+  const f = await fixture(t);
+  let delivered;
+  f.intercept = ({ method, body }, _, res) => {
+    if (method !== 'sendMessage') return;
+    delivered = { ...f.inbound(body.message_thread_id, telegramText(body.text)), from: f.bot };
+    f.messages.set(delivered.message_id, delivered);
+    res.destroy();
+    return true;
+  };
+  await f.step(0);
+  assert.equal(f.ctx.state.holds().length, 1);
+  f.intercept = null;
+  f.restart();
+  const request = () => f.inbound(f.config.topics.cockpit, '/recover');
+  for (const fake of [{ text: 'Подмена' }, { from: f.owner }, { message_thread_id: 99 }, { date: 0 }]) {
+    f.send({ ...request(), reply_to_message: { ...delivered, ...fake } });
+  }
+  f.send({ ...request(), reply_to_message: delivered }, { ...f.owner, id: 1 });
+  await f.step();
+  assert.equal(f.ctx.state.holds().length, 1);
+  f.send({ ...request(), reply_to_message: delivered });
+  await f.step();
+  await f.step();
+  assert.equal(f.ctx.state.holds().length, 0);
+  assert.equal(f.all('sendMessage').length, 1);
+  assert.equal(f.all('editMessageText')[0].body.message_id, delivered.message_id);
+  assert.equal(f.all('pinChatMessage')[0].body.message_id, delivered.message_id);
+});
 
 test('pinned identity, private files and numeric aliases only, no personal route inheritance', async t => {
   const { config, routes, source, ctx, path, bot } = await fixture(t);

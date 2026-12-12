@@ -25,7 +25,7 @@ function release(ctx, raw, canonical) {
   if (isRun && (!token(raw.runId) || !token(raw.invocationId) || raw.invocationId !== raw.registeredInvocationId
       || raw.exitCode !== 0 || raw.turnCompleted !== true || raw.artifactsVerified !== true
       || raw.terminalFailure !== false || !hash(raw.artifactDigest))) return;
-  const task = raw.taskId == null ? null : String(raw.taskId);
+  const task = positive(raw.taskId) ? String(raw.taskId) : raw.taskId ?? null;
   if ((!task && !isRun) || (task !== null && !token(task))) return;
   const subject = { project: raw.project, ...(task ? { taskId: task } : { runId: raw.runId, invocationId: raw.invocationId }) };
   const key = 'shipped:' + digest(subject);
@@ -82,7 +82,7 @@ function present(ctx, card, s) {
   const rows = [];
   if (writable && !card.intent) rows.push([{ label: '⚡ Выкатить в прод', action: 'cutover', style: 'primary' }]);
   rows.push([{ label: card.details ? '↩️ Кратко' : '🔍 Подробнее', action: 'details' }]);
-  if (!card.intent) rows[1 - Number(!writable)].push(postponed
+  if (!card.intent) rows.at(-1).push(postponed
     ? { label: 'Вернуть', action: 'resume' } : { label: '⏸ Отложить', action: 'defer' });
   const status = card.intent ? intentStatus(card) : postponed ? '⏸ Отложено на сутки'
     : r.conflict ? '🛑 Расхождение квитанций' : writable ? 'D-109 · запрос на выкатку через шлюз'
@@ -122,27 +122,34 @@ export async function projectShipped(ctx, s) {
   const current = releases(ctx, s);
   let last = state.get('lastShipped');
   const active = state.active('shipped');
-  for (const r of current.values()) {
-    if (r.completedAt && r.sha && !r.conflict && (!last || last.at < r.completedAt)) {
-      last = { at: r.completedAt, project: r.subject.project, sha: r.sha };
-      state.set('lastShipped', last);
+  state.batch(() => {
+    const seeded = state.get('boardSeeded');
+    for (const r of current.values()) {
+      if (r.completedAt && r.sha && !r.conflict && (!last || last.at < r.completedAt)) {
+        last = { at: r.completedAt, project: r.subject.project, sha: r.sha };
+        state.set('lastShipped', last);
+      }
+      if (state.card(r.key)) continue;
+      // Bootstrap quietly. Untimed rows on the first complete read are history.
+      if (r.completedAt ? r.completedAt < start : !seeded) {
+        state.save({ key: r.key, kind: 'shipped', done: true });
+        continue;
+      }
+      active.push({ key: r.key, kind: 'shipped', thread: ctx.config.topics.shipped, release: r });
     }
-    if (state.card(r.key)) continue;
-    // Bootstrap quietly. Untimed Board rows become a baseline, not a burst.
-    if (r.completedAt ? r.completedAt < start : !state.get('boardSeeded')) {
-      state.save({ key: r.key, kind: 'shipped', done: true });
-      continue;
-    }
-    active.push({ key: r.key, kind: 'shipped', thread: ctx.config.topics.shipped, release: r });
-  }
-  if (s && !state.get('boardSeeded')) state.set('boardSeeded', true);
+    if (s && !seeded) state.set('boardSeeded', true);
+  });
   for (const card of active) {
     const r = current.get(card.key);
     if (card.intent) {
       const valid = r?.binding && digest(r.binding) === digest(card.release.binding) && enabled(ctx, s, 'cutover');
       await reconcile(ctx, card, s ? !!valid : undefined);
     } else if (r) {
-      card.release = r;
+      const previous = card.release;
+      if (r.sha && r.sha === previous.sha && !r.plan && !r.conflict && previous.plan) {
+        // Preserve the proof, but revoke the gate on a partial feed.
+        card.release = { ...previous, binding: null };
+      } else card.release = r;
     } else {
       card.release.binding = null;
     }

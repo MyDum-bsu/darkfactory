@@ -95,3 +95,10 @@ export function keyboard(rows, nonce) {
   return { inline_keyboard: rows.map(row => row.map(({ label, style }) =>
     styledButton({ text: short(label, 62), style, callback_data: `v2.${nonce}.${n++}` }))) };
 }
+
+// Telegram returns parsed text, without the tags we sent. Decode once, with
+// ampersands last so a literal "&lt;" is never confused with "<".
+export function telegramText(html) {
+  return html.replace(/<[^>]+>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&amp;', '&');
+}

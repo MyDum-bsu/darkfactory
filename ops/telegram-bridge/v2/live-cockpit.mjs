@@ -1,5 +1,5 @@
 import { progress, short } from './html-cards.mjs';
-import { array, ops, sha, token } from './ports.mjs';
+import { array, enabled, ops, sha, token } from './ports.mjs';
 import { digest } from './state.mjs';
 
 const pct = n => Number.isFinite(n) && n >= 0 && n <= 100;
@@ -50,14 +50,15 @@ function view(ctx, s) {
   const flows = Array.from(streams, ([name, count]) => `${name} ×${count}`).sort();
   const last = ctx.state.get('lastShipped');
   const blocked = ctx.state.active('alert').length;
-  const title = s.killSwitch === true ? '🛑 Фабрика остановлена'
+  const title = s.killSwitch === true ? '🛑 Включена блокировка'
     : blocked ? `🟠 Фабрика · инциденты ${blocked}` : '🏭 Фабрика · обзор';
   return {
     title, lead: `В работе ${active?.length ?? '—'}   ·   Очередь ${queued?.length ?? '—'}   ·   Потоки ${active ? streams.size : '—'}`,
     lines: [short(flows.join('  /  '), 72),
       `L1   ${stages(s, active, 'l1_local')}`, `L2   ${stages(s, active, 'l2_critic')}`,
       `Узлы ${health} · диск ${percent(Math.max(...disks))}`,
-      `Квота до ${quota} занято · SHA ${sha(last?.sha) ? last.sha.slice(0, 9) : '—'}`],
+      `Квоты · пик ${quota} · SHA ${sha(last?.sha) ? last.sha.slice(0, 9) : '—'}`],
+    status: ['answers', 'intake', 'cutover'].some(k => enabled(ctx, s, k)) ? null : '🔎 Только чтение',
     proof: [
       ...hosts.slice(0, 12).map(h => `${h.stale ? '⚪' : h.alerts?.length ? '🟠' : '·'} ${h.host} · ${h.stale ? 'устарело' : 'диск ' + percent(h.diskPct) + ' · ОЗУ ' + percent(h.memPct)}`),
       ...quotas.slice(0, 8).map(m => `Квота · ${short(m.id, 42)} · ${percent(m.quotaPct)}`),
@@ -79,7 +80,7 @@ export function projectCockpit(ctx, snapshot) {
   if (hash !== card.contentHash || (snapshot && ctx.now() - card.asOf >= 15 * 60_000)) {
     card.contentHash = hash;
     if (snapshot) card.asOf = Date.parse(snapshot.ts);
-    if (card.asOf) content.clock = { label: snapshot ? 'Снимок' : 'Последний снимок', at: card.asOf };
-    ctx.state.present(card, content, [], { pin: true });
   }
+  if (card.asOf) content.clock = { label: snapshot ? 'Снимок' : 'Последний снимок', at: card.asOf };
+  ctx.state.present(card, content, [], { pin: true });
 }

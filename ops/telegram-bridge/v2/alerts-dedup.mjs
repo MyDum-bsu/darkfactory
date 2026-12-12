@@ -71,8 +71,9 @@ export function projectAlerts(ctx, s) {
   const incidents = array(ext.incidents);
   let complete = ext.incidentsComplete === true && Array.isArray(ext.incidents);
   const items = new Map();
-  for (const raw of [...incidents, ...fleetAlerts(s.fleetTelemetry)]) {
-    const fleet = raw?.source === 'fleet' && !incidents.includes(raw);
+  const entries = [...incidents, ...fleetAlerts(s.fleetTelemetry)];
+  for (const [index, raw] of entries.entries()) {
+    const fleet = index >= incidents.length;
     if (!token(raw?.id) || (!fleet && !ctx.config.projects.includes(raw?.project))
         || !['open', 'resolved'].includes(raw.status) || (raw.status === 'open'
           && (!['warn', 'bad'].includes(raw.severity) || !short(raw.title) || !short(raw.next)))) {

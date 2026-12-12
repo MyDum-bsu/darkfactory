@@ -82,7 +82,7 @@ export async function fixture(t, env = {}) {
       if (method === 'getMe') result = bot;
       else if (method === 'getChat') result = chat;
       else if (method === 'getFile') result = { file_id: body.file_id, file_size: 11, file_path: 'voice/fixture.oga' };
-      else if (method === 'getUpdates') result = updates.filter(u => u.update_id >= body.offset);
+      else if (method === 'getUpdates') result = updates.filter(u => u.update_id >= body.offset).slice(0, body.limit);
       else if (['sendMessage', 'editMessageText'].includes(method)) {
         validHtml(body.text);
         assert.equal(body.chat_id, chatId);

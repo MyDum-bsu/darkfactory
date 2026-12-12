@@ -7,6 +7,26 @@ const voice = { file_id: 'voice_id', file_size: 11, duration: 8 };
 const sent = f => f.all('intake');
 const reactions = f => f.all('setMessageReaction').map(c => c.body.reaction[0]);
 
+test('one-handed edits cycle only enrolled projects, priority and model tier without launching', async t => {
+  const f = await fixture(t);
+  f.send(f.inbound(f.config.topics.intake, 'Сравнить задержку'));
+  await f.step(0);
+  for (const label of ['Уточнить', 'Проект', 'Приоритет', 'Стандартный', 'К подтверждению', 'В Board']) {
+    const m = f.message('intake');
+    f.tap(m, button(m, label));
+    await f.step();
+    assert.equal(sent(f).length, 0);
+  }
+  const review = f.message('intake');
+  assert.match(review.text, /darkfactory/);
+  assert.match(review.text, /P3 · усиленный · Board/);
+  f.tap(review, button(review, 'Запустить'));
+  await f.step();
+  assert.equal(sent(f)[0].body.payload.project, 'darkfactory');
+  assert.equal(sent(f)[0].body.payload.tier, 'heavy');
+  assert.equal(sent(f)[0].body.payload.priority, 'P3');
+});
+
 test('text intake is inert until a bound owner click, with explicit Herdr target and DATA_ONLY scope', async t => {
   const f = await fixture(t);
   const m = f.inbound(f.config.topics.intake, '#alpha P1 ~heavy /tui Подготовить <i>обзор</i> A & B');

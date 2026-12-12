@@ -101,6 +101,9 @@ export function loadOpsConfig(source) {
   requireConfig(!quiet || /^(?:[01]\d|2[0-3])-(?:[01]\d|2[0-3])$/.test(quiet) && quiet.slice(0, 2) !== quiet.slice(3));
   const emoji = { applied: source.TELEGRAM_REACTION_APPLIED_ID, blocked: source.TELEGRAM_REACTION_BLOCKED_ID };
   requireConfig(Object.values(emoji).every(id => id === undefined || /^[1-9]\d{0,19}$/.test(id)));
-  return { ...base, username, projects, topics, writes, portToken, astraFile, emoji, asrModel,
+  const cockpitUrl = source.TELEGRAM_OPS_COCKPIT_URL;
+  // Only a pre-authorized Serve root. No auth parameters or action paths.
+  requireConfig(cockpitUrl === undefined || /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\/$/.test(cockpitUrl));
+  return { ...base, username, projects, topics, writes, portToken, astraFile, emoji, asrModel, cockpitUrl,
     asrToken: secret(source.TELEGRAM_ASR_TOKEN), quiet: quiet ? quiet.split('-').map(Number) : null };
 }

@@ -29,6 +29,28 @@ async function show(f, row = question(f)) {
 
 const writes = f => f.all('owner-answer-port');
 
+test('owner click immediately after send is accepted while the countdown edit is still queued', async t => {
+  const f = await fixture(t);
+  const m = await show(f);
+  f.tap(m, button(m, 'Отложить'));
+  await f.step(100);
+  assert.equal(writes(f).length, 1);
+  assert.equal(writes(f)[0].body.payload.choice, 'hold');
+  assert.equal(writes(f)[0].body.actor, 'owner');
+});
+
+test('a full poll batch cannot overtake an owner answer queued at the deadline', async t => {
+  const f = await fixture(t);
+  const m = await show(f);
+  for (let i = 0; i < 25; i++) f.send(f.inbound(99, 'шум'), { ...f.owner, id: 1 });
+  f.tap(m, button(m, 'Отложить'));
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+  await f.step();
+  assert.equal(writes(f).length, 1);
+  assert.equal(writes(f)[0].body.actor, 'owner');
+});
+
 test('owner-only, exact thread, original bot message, nonce and ID required before any effect', async t => {
   const f = await fixture(t);
   const m = await show(f);

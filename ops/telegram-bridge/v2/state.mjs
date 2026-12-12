@@ -19,7 +19,8 @@ export function openState(path, config) {
     db.exec('PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
     if (tables.some(t => !['ops_meta', 'ops_cards'].includes(t.name))) throw new Error('wrong database');
-    db.exec(`CREATE TABLE IF NOT EXISTS ops_meta (key TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS ops_meta (key TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS ops_cards (
         key TEXT PRIMARY KEY, kind TEXT NOT NULL, nonce TEXT UNIQUE, mid INTEGER UNIQUE,
         active INTEGER NOT NULL, dirty INTEGER NOT NULL, body TEXT NOT NULL
@@ -34,6 +35,7 @@ export function openState(path, config) {
     const identity = digest({ v: 2, botId, ownerId, groupChatId, username, topics, projects, DF_CONTROL_ROOM_URL });
     if (!tables.length) set('binding', identity);
     if (get('binding') !== identity) throw new Error('wrong binding');
+    db.exec('COMMIT');
 
     const byKey = db.prepare('SELECT body FROM ops_cards WHERE key=?');
     const byNonce = db.prepare('SELECT body FROM ops_cards WHERE nonce=?');
@@ -43,6 +45,7 @@ export function openState(path, config) {
         dirty=excluded.dirty,body=excluded.body WHERE kind=excluded.kind`);
     const active = db.prepare('SELECT body FROM ops_cards WHERE active=1 AND kind=?');
     const dirty = db.prepare('SELECT body FROM ops_cards WHERE dirty=1 ORDER BY rowid');
+    const holds = db.prepare("SELECT body FROM ops_cards WHERE mid IS NULL AND json_type(body, '$.sending')='object'");
     function save(card) {
       const needsDelivery = !card.sending && (card.posted !== card.desired || (card.pin && !card.pinned));
       const r = upsert.run(card.key, card.kind, card.nonce ?? null, card.mid ?? null, +!card.done,
@@ -59,6 +62,9 @@ export function openState(path, config) {
       }
       const text = render(view);
       const markup = keyboard(rows, card.nonce);
+      if (card.kind === 'cockpit' && config.cockpitUrl) {
+        markup.inline_keyboard.push([{ text: 'Открыть Control Room ↗', url: config.cockpitUrl }]);
+      }
       card.message = { text, parse_mode: 'HTML', reply_markup: markup, link_preview_options: { is_disabled: true } };
       card.desired = digest(card.message);
       card.pin = pin;
@@ -68,10 +74,21 @@ export function openState(path, config) {
     }
     return {
       get, set, save, present,
+      batch(fn) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          fn();
+          db.exec('COMMIT');
+        } catch (e) {
+          db.exec('ROLLBACK');
+          throw e;
+        }
+      },
       card: key => parse(byKey.get(key)),
       byNonce: n => parse(byNonce.get(n)),
       byMessage: id => parse(byMessage.get(id)),
       active: kind => active.all(kind).map(parse),
+      holds: () => holds.all().map(parse),
       dirty: () => dirty.all().map(parse),
       close: () => db.close(),
     };

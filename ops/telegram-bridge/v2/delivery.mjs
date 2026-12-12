@@ -1,5 +1,7 @@
 import { positive } from './config.mjs';
 import { TelegramApi } from '../telegram-api.mjs';
+import { telegramText } from './html-cards.mjs';
+import { digest } from './state.mjs';
 
 const emoji = { received: '👀', applied: '👍', blocked: '👎' };
 const priority = { intake: 0, decision: 1, alert: 2, cockpit: 3, shipped: 4 };
@@ -7,12 +9,31 @@ const priority = { intake: 0, decision: 1, alert: 2, cockpit: 3, shipped: 4 };
 export function inForum(m, config) {
   return m?.chat?.id === config.groupChatId && m.chat.type === 'supergroup'
     && m.chat.is_forum === true && m.is_topic_message === true && positive(m.message_thread_id)
-    && positive(m.message_id) && !m.forward_origin && !m.sender_chat && !m.via_bot && !m.is_automatic_forward;
+    && positive(m.message_id) && positive(m.date) && !m.forward_origin && !m.forward_date
+    && !m.sender_chat && !m.via_bot && !m.is_automatic_forward && !m.business_connection_id;
 }
 
 export function ownMessage(m, config, card) {
   return inForum(m, config) && m.message_thread_id === card.thread
     && m.from?.id === Number(config.botId) && m.from.is_bot === true;
+}
+
+// Only a reply to the actual bot post is proof of delivery. Re-edit before
+// trusting its keyboard or starting an operational clock.
+export function recoverReply(ctx, message) {
+  const reply = message.reply_to_message;
+  if (typeof reply?.text !== 'string' || reply.message_thread_id !== message.message_thread_id
+      || !positive(reply.message_id) || ctx.state.byMessage(reply.message_id)) return false;
+  const proof = digest(reply.text);
+  const matches = ctx.state.holds().filter(c => c.sending.proof === proof
+    && reply.date >= Math.floor(c.sending.at / 1000) && ownMessage(reply, ctx.config, c));
+  if (matches.length !== 1) return false;
+  const [card] = matches;
+  card.mid = reply.message_id;
+  card.deliveredAt = ctx.now();
+  delete card.sending;
+  ctx.state.save(card);
+  return true;
 }
 
 export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
@@ -53,7 +74,15 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
     const reaction = id ? { type: 'custom_emoji', custom_emoji_id: id } : { type: 'emoji', emoji: emoji[kind] };
     try {
       await call('setMessageReaction', { chat_id, message_id, reaction: [reaction] });
-    } catch { log('reaction_unavailable'); }
+    } catch (e) {
+      if (id && e.code === 'telegram_rejected') {
+        try {
+          await call('setMessageReaction', { chat_id, message_id, reaction: [{ type: 'emoji', emoji: emoji[kind] }] });
+          return;
+        } catch { /* Reactions do not control the operation. */ }
+      }
+      log('reaction_unavailable');
+    }
   }
   async function toast(id, text) {
     try { await call('answerCallbackQuery', { callback_query_id: id, text, cache_time: 0 }); }
@@ -76,7 +105,7 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
     if (create) {
       // Telegram has no idempotency key for sendMessage. A crash after this
       // point requires reconciliation, never a blind second copy.
-      card.sending = { at: t, hash: card.desired };
+      card.sending = { at: t, hash: card.desired, proof: digest(telegramText(card.message.text)) };
       state.save(card);
     }
     try {
@@ -110,8 +139,11 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
         log('delivery_unknown');
       }
     }
-    if (card.clockFor && card.posted === card.desired && card.offered?.binding !== card.clockFor) {
-      card.offered = { binding: card.clockFor, at: now() };
+    if (card.posted === card.desired) {
+      card.shownBinding = card.binding;
+      if (card.clockFor && card.offered?.binding !== card.clockFor) {
+        card.offered = { binding: card.clockFor, at: now() };
+      }
     }
     state.save(card);
     return card;

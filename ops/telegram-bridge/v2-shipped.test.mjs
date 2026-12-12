@@ -97,7 +97,7 @@ test('Astra requires final invocation, successful exit, turn and artifact valida
   assert.ok(!JSON.stringify(f.message('shipped')).includes('Выкатить'));
 });
 
-test('no historic flood, no fake metrics, Board without a signed cutover plan remains inspectable', async t => {
+test('no historic flood, no fake metrics, Board without a verified cutover plan remains inspectable', async t => {
   const f = await fixture(t);
   const tasks = [{ id: 'one', repoId: 'alpha', updatedAt: new Date(f.now() - 10000).toISOString(),
     receiptSha: 'b'.repeat(40), state: 'completed' }, { id: 'two', repoId: 'alpha', state: 'done' }];

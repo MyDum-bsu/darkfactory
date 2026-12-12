@@ -1,6 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { positive } from './config.mjs';
-import { createDelivery, inForum, ownMessage } from './delivery.mjs';
+import { createDelivery, inForum, ownMessage, recoverReply } from './delivery.mjs';
 import { createPorts } from './ports.mjs';
 import { projectAlerts } from './alerts-dedup.mjs';
 import { projectCockpit } from './live-cockpit.mjs';
@@ -17,7 +16,7 @@ async function callback(ctx, q) {
   const match = typeof q.data === 'string' && /^v2\.([\w-]{22})\.(0|[1-9]\d?)$/.exec(q.data);
   const card = match && ctx.state.byNonce(match[1]);
   if (!card || !ownMessage(m, ctx.config, card) || card.mid !== m.message_id || card.done
-      || card.posted !== card.desired || !card.actions[match[2]]
+      || !card.binding || card.shownBinding !== card.binding || !card.actions[match[2]]
       || !handlers[card.kind]?.(ctx, card, card.actions[match[2]])) {
     await ctx.tg.toast(q.id, '🛑 Недоступно или уже принято');
     return false;
@@ -29,16 +28,21 @@ async function callback(ctx, q) {
 async function handle(ctx, update) {
   if (update.callback_query && !update.message) return callback(ctx, update.callback_query);
   const m = update.message;
-  if (!owner(ctx, m?.from) || !inForum(m, ctx.config) || !positive(m.date)
-      || m.date < Math.floor(ctx.state.get('since') / 1000) || m.edit_date || m.forward_date
-      || (!m.voice && typeof m.text !== 'string')) return false;
+  if (!owner(ctx, m?.from) || !inForum(m, ctx.config)
+      || m.date < Math.floor(ctx.state.get('since') / 1000) || m.edit_date
+      || (m.voice ? m.text !== undefined : typeof m.text !== 'string')) return false;
+  if (m.text === '/recover') {
+    const matched = recoverReply(ctx, m);
+    await ctx.tg.react(m.message_id, matched ? 'applied' : 'blocked');
+    return matched;
+  }
   const topic = intakeTopic(ctx.config, m.message_thread_id);
   if (!topic || (m.text?.startsWith('/') && !/^\/(board|tui) /.test(m.text))) return false;
   return intake(ctx, m, topic);
 }
 
 export async function project(ctx, s, allowDefaults = false) {
-  projectAlerts(ctx, s);
+  ctx.state.batch(() => projectAlerts(ctx, s));
   await projectDecisions(ctx, s, allowDefaults);
   await projectIntake(ctx, s);
   await projectShipped(ctx, s);
@@ -66,10 +70,12 @@ export function bridge({ config, state, signal, now = Date.now, fetchImpl, log =
     const updates = await ctx.tg.call('getUpdates', {
       offset, timeout, limit: 25, allowed_updates: ['message', 'callback_query'],
     });
-    if (!Array.isArray(updates)) throw new Error('invalid poll');
+    if (!Array.isArray(updates) || updates.length > 25 || updates.some((u, i) =>
+      !Number.isSafeInteger(u?.update_id) || u.update_id < 0 || u.update_id >= Number.MAX_SAFE_INTEGER
+      || (i && u.update_id <= updates[i - 1].update_id))) throw new Error('invalid poll');
     let next = offset;
     for (const update of updates) {
-      if (!Number.isSafeInteger(update?.update_id) || update.update_id < next) continue;
+      if (update.update_id < next) continue;
       if (await handle(ctx, update)) nextProjection = 0;
       next = update.update_id + 1;
       state.set('cursor', { next, at: now() });
