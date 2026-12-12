@@ -5,16 +5,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { compareVersions, defaultRunner, managedNpmInstall, parseSemver, probeHex } from './local/df-auto-update.mjs';
-
-const stack = [
-  { name: '@vercel/board', bin: 'vb', packages: ['@vercel/board'] },
-  { name: 'herdr-core', bin: 'hc' },
-  { name: 'herdr-app', bin: 'herdr-app', packages: ['herdr-app'] },
-  { name: 'pi', bin: 'pi', packages: ['@mariozechner/pi-coding-agent', '@earendil-works/pi-coding-agent'] },
-  { name: 'bb-app', bin: 'bb', packages: ['bb-app'] },
-  { name: 'agy', bin: 'agy' }, { name: 'devin', bin: 'devin' },
-];
+import { probeHex } from './local/df-auto-update.mjs';
+import { compareVersions, coreManifest, defaultRunner, managedNpmInstall, parseSemver, fleetTools as stack } from './tool-inventory.mjs';
 
 async function optionalJson(file) {
   try { return JSON.parse(await readFile(file, 'utf8')); }
@@ -104,7 +96,7 @@ async function inspect(spec, ctx) {
       latest = await output(ctx.runner, 'npm', ['view', current.pkg, 'version']);
       row.source = 'npm';
     } else if (spec.bin === 'hc') {
-      latest = JSON.parse(await output(ctx.runner, 'curl', ['-fsSL', '--max-time', '15', 'https://releases.herdr.dev/core/latest.json'])).version;
+      latest = JSON.parse(await output(ctx.runner, 'curl', ['-fsSL', '--max-time', '15', coreManifest])).version;
       row.source = 'herdr_manifest';
     } else throw new Error(`supply a local release snapshot: --candidate-dir DIR (${spec.bin}.json)`);
     const to = parseSemver(latest);

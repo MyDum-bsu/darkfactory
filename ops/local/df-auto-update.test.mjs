@@ -112,6 +112,9 @@ function fakeHarness(env, overrides = {}) {
   return {
     calls,
     runner,
+    // These fixtures count update I/O only. Radar integration below uses a
+    // dedicated fixture for installed help, OpenRPC and registry queries.
+    radarRunner: async () => ({ code: 127 }),
     homedir: env.home,
     processList: overrides.processList ?? idleProcesses,
     commandExists: async command => (overrides.commands ?? ['agy', 'devin', 'bb', 'python3']).includes(command),
@@ -1492,6 +1495,8 @@ test('native Herdr updates require an idle window; hex only lists laptop models'
   const env = await fixture(t);
   const calls = [];
   const deps = { ...fakeHarness(env), commandExists: cmd => ['hc', 'hex', 'herdr-app'].includes(cmd),
+    radarRunner: async (cmd, args) => cmd === 'curl' ? { code: 0, stdout: '{"version":"1.2.3"}' } :
+      cmd === 'hc' && args[0] === '--version' ? { code: 0, stdout: 'hc 1.2.2' } : { code: 127 },
     runner: async (cmd, args) => {
       calls.push([cmd, ...args]);
       if (['hc', 'herdr-app'].includes(cmd)) return { code: 0, stdout: '1.2.3' };
@@ -1520,4 +1525,104 @@ test('native Herdr updates require an idle window; hex only lists laptop models'
   const appBusy = await runAutoUpdate(options(env, 'laptop', { force: true }), deps);
   assert.equal(componentsByName(appBusy)['herdr-app'].status, 'deferred_busy');
   assert.ok(!calls.some(a => a[0] === 'herdr-app' && a.includes('update')));
+});
+
+test('busy and forced hosts report Board, core and Codex 0.x lag without installing or duplicating proposals', async t => {
+  const env = await fixture(t);
+  const ordered = [];
+  for (const [pkg, version] of [['@openai/codex', '0.177.3'], ['@vercel/board', '0.54.0']]) {
+    const root = join(env.home, '.npm-global/lib/node_modules', pkg);
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ version }));
+  }
+  const deps = { ...fakeHarness(env), commandExists: cmd => cmd === 'hc', processList: '/bin/hc run task' };
+  const ok = stdout => ({ code: 0, stdout });
+  deps.radarRunner = async (cmd, args) => {
+    if (cmd === 'curl') return ok('{"version":"0.2.0"}');
+    if (cmd === 'npm') return ok(({ '@openai/codex': '0.179.0', '@vercel/board': '0.78.0' })[args[1]]);
+    if (cmd === 'hc' && args[0] === '--version') return ok('hc 0.1.23');
+    return { code: 127 };
+  };
+  for (const force of [false, true]) {
+    const report = await runAutoUpdate(options(env, 'worker', { force }), deps);
+    const byName = componentsByName(report);
+    for (const [tool, current, latest, minorLag] of [
+      ['@openai/codex', '0.177.3', '0.179.0', 2], ['@vercel/board', '0.54.0', '0.78.0', 24], ['herdr-core', '0.1.23', '0.2.0', 1],
+    ]) {
+      assert.equal(byName[tool].status, 'deferred_busy');
+      assert.deepEqual(byName[tool].alert, { type: 'minor_upgrade_available', tool, current, latest, minorLag });
+      assert.ok(report.alerts.some(x => x.tool === tool));
+    }
+    ordered.push(report.radar.deltas.length);
+    assert.ok(!deps.calls.some(([cmd, args]) => cmd === 'hc' && args.includes('update') ||
+      cmd === 'npm' && args.some(x => /^(?:@vercel\/board|@openai\/codex)@/.test(x))));
+  }
+  // The fixture also simulates an independent Pi minor release on the first pass.
+  const history = await readFile(join(dirname(env.stateFile), 'radars', 'tool-deltas.jsonl'), 'utf8');
+  const records = history.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(records.map(x => x.tool).sort(), ['@openai/codex', '@vercel/board', 'herdr-core', 'pi']);
+  const extra = records.find(x => x.tool === 'pi');
+  assert.deepEqual([extra.previous, extra.current], ['2.0.0', '2.1.0']);
+  assert.deepEqual(ordered, [4, 0]);
+  deps.processList = idleProcesses;
+  const run = await runAutoUpdate(options(env, 'worker', { force: true }), deps);
+  for (const tool of ['@openai/codex', '@vercel/board', 'herdr-core']) {
+    assert.equal(componentsByName(run)[tool].status, 'review_required');
+  }
+  const proposals = JSON.parse(await readFile(join(dirname(env.stateFile), 'radars', 'action-proposals.json')));
+  assert.equal(proposals.filter(x => x.alert === 'minor_upgrade_available').length, 3);
+});
+
+test('managed Codex patch waits for active sessions and records pre/post feature and flag changes', async t => {
+  const env = await fixture(t);
+  const root = join(env.home, '.npm-global/lib/node_modules/@openai/codex');
+  await mkdir(root, { recursive: true });
+  const versionFile = join(root, 'package.json');
+  await writeFile(versionFile, '{"version":"0.177.3"}');
+  const deps = fakeHarness(env);
+  const original = deps.runner;
+  delete deps.radarRunner;
+  let upgraded = false;
+  const versions = [];
+  deps.runner = async (cmd, args, options) => {
+    if (cmd === 'npm' && args[1] === '@openai/codex') return { code: 0, stdout: '0.177.4' };
+    if (cmd === 'npm' && args.includes('@openai/codex@0.177.4')) {
+      assert.equal(upgraded, false);
+      upgraded = true;
+      await writeFile(versionFile, '{"version":"0.177.4"}');
+      return { code: 0, stdout: '' };
+    }
+    if (cmd.endsWith('/bin/codex')) {
+      if (args[0] === '--version') return { code: 0, stdout: 'codex ' + (upgraded ? '0.177.4' : '0.177.3') };
+      if (args.join(' ') === 'features list') {
+        versions.push(upgraded);
+        return { code: 0, stdout: 'goals stable ' + upgraded };
+      }
+      return { code: 0, stdout: 'Options:\n  --json  format\n' + (upgraded ? '  --resume  continue\n' : '') };
+    }
+    return original(cmd, args, options);
+  };
+  deps.processList = '123 /opt/codex exec resume';
+  const deferred = await runAutoUpdate(options(env, 'worker', { force: true }), deps);
+  assert.equal(componentsByName(deferred)['@openai/codex'].status, 'deferred_busy');
+  assert.equal(upgraded, false);
+  deps.processList = idleProcesses;
+  const report = await runAutoUpdate(options(env, 'worker', { drainOnly: true }), deps);
+  assert.equal(componentsByName(report)['@openai/codex'].status, 'updated');
+  assert.deepEqual(versions, [false, false, true]);
+  const log = await readFile(join(dirname(env.stateFile), 'radars', 'tool-deltas.jsonl'), 'utf8');
+  const delta = log.trim().split('\n').map(row => JSON.parse(row)).find(row => row.tool === '@openai/codex' && row.current === '0.177.4');
+  assert.ok(delta.added.flags.includes('--resume'));
+  assert.equal(delta.changed.features[0].id, 'goals');
+  assert.equal(delta.changed.features[0].after.enabled, true);
+});
+
+test('HC without a verifiable manifest never runs the blind updater', async t => {
+  const env = await fixture(t);
+  const deps = fakeHarness(env, { commands: ['hc'] });
+  deps.radarRunner = async (cmd, args) => cmd === 'hc' && args[0] === '--version'
+    ? { code: 0, stdout: 'hc 0.1.23' } : { code: 1, stderr: 'offline' };
+  const result = await runAutoUpdate(options(env, 'worker'), deps);
+  assert.equal(componentsByName(result)['herdr-core'].reason, 'core_version_unverified');
+  assert.ok(!deps.calls.some(([cmd, args]) => cmd === 'hc' && args.includes('update')));
 });

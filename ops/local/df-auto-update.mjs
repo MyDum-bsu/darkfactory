@@ -1,16 +1,21 @@
 #!/usr/bin/env node
-import { execFile, spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir as osHomedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseArgs, promisify } from 'node:util';
+import { parseArgs } from 'node:util';
 
-const execFileAsync = promisify(execFile);
+import { compareVersions, defaultCommandExists, defaultPathExists, defaultRunner, managedNpmInstall,
+  minorAlert, NPM_PREFIX, parseSemver, withQueueLock } from '../tool-inventory.mjs';
+import { captureSnapshot, radarAlerts } from '../tool-capability-radar.mjs';
+import { recordSnapshots } from '../tool-radar-store.mjs';
+export { compareVersions, defaultRunner, managedNpmInstall, parseSemver };
+
 const ROLES = new Set(['laptop', 'brain', 'hub', 'worker']);
 const DEFAULT_STATE = '.local/state/darkfactory/auto-update.json';
-const NPM_PREFIX = '.npm-global';
 const AGENT_PATTERNS = Object.freeze({
+  '@openai/codex': /(?:^|[/\s])codex(?:\.js)?(?:\s|$)|@openai\/codex\//,
   agy: /(^|[/\s])agy(?:\s|$)/,
   devin: /(^|[/\s])devin(?:\s|$)/,
   pi: /(?:^|[/\s])pi(?:\s|$)|pi-acp/,
@@ -24,7 +29,7 @@ const RUNTIME_PATTERNS = Object.freeze([
   /(?:^|\/)@vercel\/board\/dist\/cli(?:-embedded)?\.mjs(?:\s|$)/,
   /(?:^|[/\s])@vercel\/board(?:\s|$)/,
 ]);
-const STRICT_MANAGED = new Set(['@vercel/board', 'herdr-core', 'herdr-app']);
+const STRICT_MANAGED = new Set(['@vercel/board', '@openai/codex', 'herdr-core', 'herdr-app']);
 const RESTART_DEFERRED_BUSY = 'restart_deferred_busy';
 const UPDATE_AND_RESTART_DEFERRED_BUSY = 'update_and_restart_deferred_busy';
 const SCOPE_PATTERNS = Object.freeze([
@@ -58,40 +63,6 @@ function expandHome(path, home) {
   return path.startsWith('~/') ? join(home, path.slice(2)) : path;
 }
 
-async function defaultPathExists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function defaultRunner(command, args = [], options = {}) {
-  try {
-    const result = await execFileAsync(command, args, {
-      timeout: options.timeoutMs ?? 120_000,
-      maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024,
-      encoding: 'utf8',
-      env: options.env,
-      cwd: options.cwd,
-    });
-    return { code: 0, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-  } catch (error) {
-    const code = error.code === 'ENOENT' ? 127 : Number.isInteger(error.code) ? error.code : 1;
-    return { code, stdout: error.stdout ?? '', stderr: error.stderr ?? error.message };
-  }
-}
-
-async function defaultCommandExists(command, env = process.env) {
-  if (!command) return false;
-  if (command.includes('/')) return defaultPathExists(command);
-  for (const dir of String(env.PATH ?? '').split(':')) {
-    if (dir && await defaultPathExists(join(dir, command))) return true;
-  }
-  return false;
-}
-
 function outputVersion(output) {
   const line = String(output ?? '').split('\n').map(x => x.trim()).find(Boolean);
   return line ? line.slice(0, 200) : null;
@@ -110,76 +81,6 @@ async function mustRun(ctx, command, args, options) {
   const result = await ctx.runner(command, args, options);
   if (result.code !== 0) throw failure(command, args, result);
   return result;
-}
-
-// Strict SemVer 2.0.0 x.y.z with optional prerelease/build: the suffix is
-// not silently stripped, because a prerelease changes precedence
-// (1.2.3-beta is lower than the 1.2.3 release) while build metadata does
-// not. Numeric identifiers with leading zeros ('01') are rejected exactly
-// as the spec demands — accepting them would make distinct strings
-// numerically equal and break the comparator's total order. An invalid
-// string is not a version: compareVersions answers false (no update —
-// the conservative direction without mutations).
-const CORE_PART = '(0|[1-9]\\d*)';
-const PRERELEASE_PART = '(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)';
-const SEMVER = new RegExp(
-  `^${CORE_PART}\\.${CORE_PART}\\.${CORE_PART}` +
-  `(?:-(${PRERELEASE_PART}(?:\\.${PRERELEASE_PART})*))?` +
-  '(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$');
-const NUMERIC_IDENTIFIER = /^\d+$/;
-
-export function parseSemver(value) {
-  if (typeof value !== 'string') return null;
-  const match = SEMVER.exec(value.trim());
-  if (!match) return null;
-  return {
-    core: match.slice(1, 4),
-    prerelease: match[4] === undefined ? null : match[4].split('.'),
-  };
-}
-
-// Numeric identifiers compare without Number precision loss: leading
-// zeros do not change the value, then by length and lexicographically.
-function compareNumericIdentifiers(a, b) {
-  const na = a.replace(/^0+(?=\d)/, '');
-  const nb = b.replace(/^0+(?=\d)/, '');
-  if (na.length !== nb.length) return na.length < nb.length ? -1 : 1;
-  if (na !== nb) return na < nb ? -1 : 1;
-  return 0;
-}
-
-// Semver prerelease precedence: a numeric identifier is lower than an
-// alphanumeric one; with an equal prefix fewer fields rank lower.
-function comparePrerelease(a, b) {
-  const common = Math.min(a.length, b.length);
-  for (let i = 0; i < common; i += 1) {
-    if (a[i] === b[i]) continue;
-    const aNumeric = NUMERIC_IDENTIFIER.test(a[i]);
-    const bNumeric = NUMERIC_IDENTIFIER.test(b[i]);
-    if (aNumeric && bNumeric) return compareNumericIdentifiers(a[i], b[i]);
-    if (aNumeric) return -1;
-    if (bNumeric) return 1;
-    return a[i] < b[i] ? -1 : 1;
-  }
-  if (a.length === b.length) return 0;
-  return a.length < b.length ? -1 : 1;
-}
-
-// true only when latest is strictly newer than current: equality or any
-// unparsable input is false and the update never starts.
-export function compareVersions(latest, current) {
-  const a = parseSemver(latest);
-  const b = parseSemver(current);
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i += 1) {
-    const order = compareNumericIdentifiers(a.core[i], b.core[i]);
-    if (order !== 0) return order > 0;
-  }
-  // With equal x.y.z a release outranks every prerelease of it: an
-  // installed 1.2.3-beta must update to the released 1.2.3, not stick.
-  if (a.prerelease === null) return b.prerelease !== null;
-  if (b.prerelease === null) return false;
-  return comparePrerelease(a.prerelease, b.prerelease) > 0;
 }
 
 export function findBusyProcesses(processText) {
@@ -237,7 +138,7 @@ async function toolVersion(ctx, command) {
 
 async function strictlyBusy(ctx, name) {
   if (ctx.blocked(name)) return true;
-  try { return (await ctx.checkManagedBusy()) !== false; } catch { return true; }
+  try { return (await ctx.checkManagedBusy()) !== false || ctx.blocked(name); } catch { return true; }
 }
 
 async function simpleToolComponent(ctx, name, command, guarded = false) {
@@ -277,18 +178,6 @@ async function bbComponent(ctx) {
   return finished(result, before && after && before !== after ? 'updated' : 'already_current', before, after);
 }
 
-export async function managedNpmInstall(home, name, command, exists = defaultPathExists) {
-  const prefixes = [[join(home, NPM_PREFIX), true]];
-  if (name === '@vercel/board') prefixes.unshift([join(home, '.local/share/vercel-board'), false]);
-  for (const [prefix, global] of prefixes) {
-    const modules = join(prefix, global ? 'lib/node_modules' : 'node_modules');
-    const file = join(modules, name, 'package.json');
-    const bin = global ? join(prefix, 'bin', command) : join(modules, '.bin', command);
-    if (await exists(file)) return { prefix, global, file, bin };
-  }
-  return null;
-}
-
 // Conformance posts messages and changes grants. Never inherit the operator's
 // Board URL, credentials, working directory or home, even for local checks.
 async function withScratchBoard(vb, check, spawnBoard) {
@@ -319,15 +208,46 @@ async function withScratchBoard(vb, check, spawnBoard) {
   }
 }
 
+async function coreComponent(ctx) {
+  const name = 'herdr-core';
+  const result = baseComponent(name);
+  const row = ctx.inventory?.[name];
+  if (!row && !await ctx.commandExists('hc')) return result;
+  const before = row?.installed, latest = row?.latest;
+  if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before, { latest });
+  const from = parseSemver(before), to = parseSemver(latest);
+  // hc update --version is a lower bound. Never use it as an exact pin.
+  if (!from || !to) return finished(result, 'review_required', before, before,
+    { latest, reason: 'core_version_unverified' });
+  if (!compareVersions(latest, before)) return finished(result, 'already_current', before, before, { latest });
+  if (to.prerelease || from.core[0] !== to.core[0] || minorAlert(name, before, latest)) {
+    return finished(result, 'review_required', before, before, { latest });
+  }
+  const applied = await simpleToolComponent(ctx, name, 'hc', true);
+  if (applied.status === 'updated' || applied.status === 'already_current') {
+    if (!applied.after?.trim().split(/\s+/).includes(latest)) {
+      return finished(result, 'failed', before, applied.after, { latest, error: 'unexpected_core_version' });
+    }
+  }
+  return { ...applied, latest };
+}
+
 async function managedPackageComponent(ctx, name, command) {
   const result = baseComponent(name);
   const layout = await managedNpmInstall(ctx.home, name, command, ctx.pathExists);
-  if (!layout) return name === 'herdr-app' ? simpleToolComponent(ctx, name, command, true) : result;
+  if (!layout) {
+    if (name === 'herdr-app') return simpleToolComponent(ctx, name, command, true);
+    const row = ctx.inventory?.[name];
+    if (!row) return result;
+    return finished(result, 'review_required', row.installed, row.installed,
+      { latest: row.latest, reason: 'unmanaged_installation' });
+  }
   const { file, prefix, global, bin } = layout;
   const before = await readPackageVersion(ctx, file);
   if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
-  const view = await mustRun(ctx, 'npm', ['view', name, 'version'], { timeoutMs: 60_000 });
-  const latest = view.stdout.trim(), from = parseSemver(before), to = parseSemver(latest);
+  const latest = ctx.inventory?.[name]?.latest ??
+    (await mustRun(ctx, 'npm', ['view', name, 'version'], { timeoutMs: 60_000 })).stdout.trim();
+  const from = parseSemver(before), to = parseSemver(latest);
   if (!from || !to) throw new Error(`invalid installed or registry ${name} version`);
   if (!compareVersions(latest, before)) return finished(result, 'already_current', before, before, { latest });
   // A 0.x minor can break the protocol just as a stable major can.
@@ -434,8 +354,8 @@ async function npmPackageComponent(ctx, spec) {
   }
 
   const viewArgs = ['view', packageName, 'version'];
-  const latestRun = await mustRun(ctx, 'npm', viewArgs, { timeoutMs: 60_000 });
-  const latest = latestRun.stdout.trim();
+  const latest = ctx.inventory?.[spec.name]?.latest ??
+    (await mustRun(ctx, 'npm', viewArgs, { timeoutMs: 60_000 })).stdout.trim();
   if (!compareVersions(latest, before)) {
     if (ctx.dryRun) {
       const planned = [commandLine('npm', viewArgs)];
@@ -546,7 +466,8 @@ function componentSpecs(ctx) {
       name: 'pi', packageName: ['@mariozechner/pi-coding-agent', '@earendil-works/pi-coding-agent'], roles: ['laptop', 'brain', 'hub', 'worker'],
     })],
     ['@vercel/board', () => managedPackageComponent(ctx, '@vercel/board', 'vb')],
-    ['herdr-core', () => simpleToolComponent(ctx, 'herdr-core', 'hc', true)],
+    ['@openai/codex', () => managedPackageComponent(ctx, '@openai/codex', 'codex')],
+    ['herdr-core', () => coreComponent(ctx)],
     ['herdr-app', () => managedPackageComponent(ctx, 'herdr-app', 'herdr-app')],
     ['hex', () => hexComponent(ctx)],
     ['darkfactory', () => gitRepoComponent(ctx)],
@@ -663,23 +584,6 @@ async function readPending(file, names) {
     items[name] = { reason: entry.reason, queuedAt: entry.queuedAt };
   }
   return { items };
-}
-
-async function withQueueLock(file, run) {
-  const dir = dirname(file);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const handle = await open(dir, 'r');
-  try {
-    // flock inherits the open file description; our descriptor keeps the lock until close.
-    await new Promise((resolve, reject) => {
-      const child = spawn('flock', ['--exclusive', '3'], { stdio: ['ignore', 'ignore', 'ignore', handle.fd] });
-      child.once('error', reject);
-      child.once('exit', code => code === 0 ? resolve() : reject(new Error('pending_file_lock_failed')));
-    });
-    return await run();
-  } finally {
-    await handle.close();
-  }
 }
 
 function pendingErrorReport(report, error) {
@@ -801,9 +705,18 @@ export async function runAutoUpdate(options = {}, deps = {}) {
     await scan();
     ctx.blocked = name => scopes.has('process_scan_unavailable') ||
       (scopes.has('runtime') && (STRICT_MANAGED.has(name) || !ctx.force && ['darkfactory', 'gitmark'].includes(name))) ||
-      (!ctx.force && scopes.has(name));
+      (scopes.has(name) && (!ctx.force || STRICT_MANAGED.has(name)));
 
     const selectedSpecs = ctx.drainOnly ? specs.filter(([name]) => Object.hasOwn(items, name)) : specs;
+    // Only read installed help and release metadata. Before/after probes also
+    // cover updates outside this job and hosts that are continuously busy.
+    const tools = selectedSpecs.map(([name]) => name === 'bb' ? 'bb-app' : name)
+      .filter(name => name !== 'bb-app' || ['hub', 'laptop'].includes(ctx.role));
+    const capture = (tools, knownLatest) => captureSnapshot({ tools, knownLatest, now: new Date(ctx.nowMs()),
+      runner: deps.radarRunner ?? ctx.runner, env: ctx.env, home, commandExists: ctx.commandExists,
+      pathExists: ctx.pathExists });
+    const before = await capture(tools);
+    ctx.inventory = before.tools;
     const components = [];
     for (const [name, spec] of selectedSpecs) {
       const started = ctx.nowMs();
@@ -818,9 +731,41 @@ export async function runAutoUpdate(options = {}, deps = {}) {
       components.push(component);
     }
 
+    const observedTools = before.tools;
+    report.alerts = radarAlerts(before);
+    for (const component of components) {
+      const tool = component.name;
+      const current = observedTools[tool];
+      const latest = component.latest ?? current?.latest;
+      const alert = minorAlert(tool, component.before ?? current?.installed, latest);
+      if (alert && !report.alerts.some(x => x.tool === tool)) report.alerts.push(alert);
+      const notice = report.alerts.find(x => x.tool === tool);
+      if (notice) Object.assign(component, { alert: notice, latest: notice.latest });
+    }
+    try {
+      const snapshots = [before];
+      const refreshed = components.filter(row => ['updated', 'failed'].includes(row.status) ||
+        (row.status === 'already_current' && ['agy', 'devin', 'pi', 'bb'].includes(row.name)))
+        .map(row => row.name === 'bb' ? 'bb-app' : row.name);
+      if (!ctx.dryRun && refreshed.length) {
+        const known = Object.fromEntries(Object.entries(observedTools).map(([key, row]) => [key, row.latest]));
+        snapshots.push(await capture(refreshed, known));
+      }
+      const dir = ctx.env.DF_TOOL_RADAR_DIR ?? join(dirname(ctx.stateFile), 'radars');
+      if (resolve(dir) === resolve(dirname(ctx.pendingFile))) throw Error('radar_lock_collision');
+      const { deltas } = await recordSnapshots(dir, snapshots, { dryRun: ctx.dryRun });
+      report.radar = { status: ctx.dryRun ? 'dry_run' : 'recorded', deltas: deltas.map(row => row.id),
+        unavailable: Object.fromEntries(Object.entries({ ...observedTools, ...snapshots.at(-1).tools })
+          .filter(([, row]) => row.unavailable.length).map(([tool, row]) => [tool, row.unavailable])) };
+    } catch {
+      // Preserve update receipts and pending obligations even on a corrupt
+      // radar store. No tool diagnostics or argv in this report.
+      report.radar = { status: 'failed', reason: 'capability_radar_failed' };
+    }
+
     if (!ctx.dryRun) reconcilePendingItems(items, components, scopes, startedAt, ctx.drainOnly);
 
-    const failed = components.some(component => component.status === 'failed');
+    const failed = report.radar.status === 'failed' || components.some(component => component.status === 'failed');
     const anyDeferred = components.some(component => component.status === 'deferred_busy' || component.restart === 'deferred_busy');
     const anyCompletedApplicable = components.some(component =>
       ['updated', 'already_current', 'checked', 'review_required'].includes(component.status) &&
@@ -886,6 +831,8 @@ function printHuman(report) {
     const error = component.error ? ` error=${component.error}` : '';
     console.log(`${component.name}: ${component.status}${versions}${detail}${error}`);
   }
+  for (const alert of report.alerts ?? []) console.log(JSON.stringify(alert));
+  if (report.radar?.status === 'failed') console.error(report.radar.reason);
   if (report.error) console.log(`error: ${report.error}; state not written`);
   else if (report.status === 'noop_empty_queue') console.log('state: not written (noop empty queue)');
   else console.log(`state: report written atomically`);

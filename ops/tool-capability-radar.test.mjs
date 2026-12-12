@@ -1,0 +1,241 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { captureSnapshot, parseToolHelp, parseOpenRpc, parseFeatures, parseBoardSchemas, runRadar,
+  radarAlerts } from './tool-capability-radar.mjs';
+import { isoTime, recordSnapshots, mergeProposals } from './tool-radar-store.mjs';
+import { minorAlert } from './tool-inventory.mjs';
+
+const t0 = '2026-12-12T03:04:05.000Z';
+const t1 = '2026-12-12T04:04:05.000Z';
+const ok = value => ({ code: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value) });
+const denied = { code: 1, stderr: 'private failure' };
+const names = { vb: '0.54.0', hc: '0.1.23', codex: '0.177.3', pi: '1.10.0', agy: '1.5.29', devin: '3000.14.30821', bb: '0.52.0' };
+const schema = (type = 'string') => ({ type: 'object', properties: { x: { type } } });
+const rpc = after => ({ openrpc: '1.3.2', info: { version: '0.1.23' }, methods: [
+  { name: 'terminal.' + (after ? 'keep' : 'legacy'), params: [] },
+  { name: 'terminal.run', params: [{ name: 'labels', required: !after }] },
+], components: { schemas: { Terminal: schema(after ? 'integer' : 'string'), [after ? 'Resume' : 'Legacy']: schema() } } });
+
+async function fixture(t) {
+  const home = await mkdtemp(join(tmpdir(), 'tool-radar-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, 'radars');
+  const calls = [];
+  let after = false;
+  const failures = new Set();
+  const runner = async (bin, args, opts) => {
+    const query = args.join(' ');
+    calls.push([bin, query, opts]);
+    if (failures.has(bin + ' ' + query)) return denied;
+    if (bin === 'npm') {
+      assert.equal(args[0], 'view');
+      return ok(({ '@vercel/board': '0.78.0', '@openai/codex': '0.177.3', 'bb-app': '0.52.0' })[args[1]]);
+    }
+    if (bin === 'curl') return ok({ version: '0.2.0' });
+    if (query === '--version') return ok(bin + ' ' + (bin === 'vb' && after ? '0.78.0' : names[bin]));
+    if (query === 'schema') return ok(rpc(after));
+    if (query === 'schemas list --json') {
+      assert.equal(opts.env.BOARD_TOKEN, 'test-credential');
+      return ok({ schemas: [{ id: 'df.result@1', schema: schema(), by: 'private' },
+        { id: after ? 'df.l2@1' : 'df.legacy@1', schema: schema() }] });
+    }
+    if (query === 'features list') return ok(
+      (after ? 'goals  stable  true\nresume   beta true' : 'goals   experimental false\nold_mode   removed false') +
+      '\nlogin: private\n');
+    if (query === '--help') return ok('Usage: ' + bin + '\nCommands:\n  run [cmd]  launch\n' +
+      (after ? '  resume <ref>  recover\n' : '  old  legacy\n') +
+      'Options:\n  -j, --json    print safely\n' + (after ? '  --keep  keep alive\n' : '  --drop  obsolete\n') +
+      '  --token <KEY>   private, never stored\nExamples:\n  example --fake private\n');
+    if (query.endsWith('--help')) return ok('Options:\n  --name <' + (after ? 'ID' : 'TEXT') +
+      '>  identity\n' + (after && query === 'tasks create --help' ? '  --attach <file>  new\n' : ''));
+    throw Error('unexpected command');
+  };
+  return { home, dir, calls, failures, upgrade() { after = true; }, options: {
+    dir, home, runner, now: t0, commandExists: async bin => Object.hasOwn(names, bin),
+    env: { PATH: '/bin', DF_RADAR_BOARD_URL: 'https://board.invalid/board', DF_RADAR_BOARD_TOKEN: 'test-credential',
+      BOARD_TOKEN: 'private', OPENAI_API_KEY: 'private', OSC7577_TOKEN: 'private' },
+  } };
+}
+
+test('machine snapshots use ISO 8601 UTC, ISO 639-1 en, all seven binaries and strictly read-only probes', async t => {
+  const f = await fixture(t);
+  const snap = await captureSnapshot(f.options);
+  assert.equal(snap.language, 'en');
+  assert.equal(snap.observedAt, t0);
+  assert.deepEqual(Object.keys(snap.tools).sort(), ['@openai/codex', '@vercel/board', 'agy', 'bb-app', 'devin', 'herdr-core', 'pi']);
+  assert.equal(snap.tools['@vercel/board'].installed, '0.54.0');
+  assert.equal(snap.tools['herdr-core'].latest, '0.2.0');
+  assert.deepEqual(radarAlerts(snap).map(a => [a.tool, a.minorLag]), [['@vercel/board', 24], ['herdr-core', 1]]);
+  assert.equal(minorAlert('x', '0.4.1', '0.4.2'), null);
+  assert.equal(minorAlert('x', '0.4.1', '1.5.0'), null);
+  assert.equal(minorAlert('x', '1.4.1', '1.5.0'), null);
+  assert.equal(minorAlert('x', '0.2.1', '0.1.9'), null);
+  assert.deepEqual(snap, await captureSnapshot(f.options));
+  for (const [bin, query, options] of f.calls) {
+    assert.ok(['npm', 'curl'].includes(bin) || query.endsWith('--help') ||
+      ['--version', 'schema', 'schemas list --json', 'features list'].includes(query));
+    if (query !== 'schemas list --json') assert.ok(!Object.hasOwn(options.env ?? {}, 'BOARD_TOKEN'));
+    assert.ok(!Object.hasOwn(options.env ?? {}, 'OPENAI_API_KEY'));
+    assert.ok(!Object.hasOwn(options.env ?? {}, 'OSC7577_TOKEN'));
+  }
+  assert.ok(f.calls.some(([bin, args]) => bin === 'codex' && args === 'exec resume --help'));
+  assert.ok(f.calls.some(([bin, args]) => bin === 'vb' && args === 'tasks claim --help'));
+  assert.doesNotMatch(JSON.stringify(snap), /private|fake|test-credential|board\.invalid/);
+  assert.throws(() => isoTime('2026-12-12'), /invalid_state/);
+  assert.throws(() => isoTime('2026-12-12T00:00:00+00:00'), /invalid_state/);
+  await assert.rejects(recordSnapshots(f.dir, [{ ...snap, language: 'eng' }]), /invalid_state/);
+  await assert.rejects(recordSnapshots(f.dir, [{ ...snap, tools: { bad: {} } }]), /invalid_state/);
+  assert.deepEqual(await readdir(f.home), []);
+});
+
+test('parsers retain identifiers and contract changes only, including nested Board commands, CLI short flags and HC verbs', () => {
+  const board = parseToolHelp('usage: board <command> [options]\n  tasks create <ch> [text]   create a task\n' +
+    '  tasks claim <task>     claim a task\n  inbox add <id>     add it\n  xoxb-redacted   do not keep\n' +
+    'global:   --url <url>  --as <profile>  --json\n  -m, --model <NAME>  choose\n' +
+    'examples:\n  board run --fake\n  \x1b]0;private\x07  ignored', { bin: 'vb' });
+  assert.deepEqual(Object.keys(board.commands), ['inbox add', 'tasks claim', 'tasks create']);
+  assert.deepEqual(Object.keys(board.flags), ['--as', '--json', '--model', '--url', '-m']);
+  const hc = parseToolHelp('Terminals\n  run <cmd>     run\n  keep <t> [--off]   keep\nNo terminal\n  file read|edit <p>  io\n', { bin: 'hc' });
+  assert.deepEqual(Object.keys(hc.commands), ['file edit', 'file read', 'keep', 'run']);
+  assert.ok(Object.hasOwn(hc.flags, 'keep --off'));
+  assert.deepEqual(parseFeatures('goals  under development   false\n'), { features: {
+    goals: { stage: 'under development', enabled: false } } });
+  assert.throws(() => parseFeatures('login required'));
+  assert.throws(() => parseOpenRpc('{}'));
+  assert.throws(() => parseBoardSchemas('{"error":{}}'));
+  assert.throws(() => parseToolHelp('error: private'));
+  const shuffled = rpc(false);
+  shuffled.methods.reverse();
+  shuffled.components.schemas.Terminal.title = 'private';
+  assert.deepEqual(parseOpenRpc(JSON.stringify(shuffled)), parseOpenRpc(JSON.stringify(rpc(false))));
+});
+
+test('nonempty deltas are exact and actionable, merge safely and survive a concurrent repeat', async t => {
+  const f = await fixture(t);
+  const dry = await runRadar(f.options);
+  assert.equal(dry.deltas.length, 2);
+  assert.deepEqual(await readdir(f.home), []);
+  await mkdir(f.dir);
+  const proposals = join(f.dir, 'action-proposals.json');
+  const kept = { id: 'other', source: 'other', status: 'accepted' };
+  await writeFile(proposals, JSON.stringify({ version: 2, items: [kept], meta: 'kept' }));
+  const [first, second] = await Promise.all([1, 2].map(() => runRadar({ ...f.options, dryRun: false })));
+  assert.deepEqual([first.deltas.length, second.deltas.length].sort(), [0, 2]);
+  const initial = JSON.parse(await readFile(proposals));
+  assert.deepEqual(initial.items[0], kept);
+  assert.equal(initial.items.length, 3);
+  assert.equal(initial.items[1].alert, 'minor_upgrade_available');
+  initial.items[1].status = 'dismissed';
+  await writeFile(proposals, JSON.stringify(initial));
+  f.upgrade();
+  const next = await runRadar({ ...f.options, now: t1, dryRun: false });
+  assert.equal(next.deltas.length, 7);
+  const byTool = Object.fromEntries(next.deltas.map(row => [row.tool, row]));
+  const vb = byTool['@vercel/board'];
+  assert.equal(vb.breaking, true);
+  assert.deepEqual(vb.added.commands, ['resume']);
+  assert.deepEqual(vb.removed.commands, ['old']);
+  assert.deepEqual(vb.added.flags, ['--keep', 'tasks create --attach']);
+  assert.deepEqual(vb.removed.flags, ['--drop']);
+  assert.ok(vb.changed.flags.some(x => x.id === 'tasks claim --name' && x.before !== x.after));
+  assert.deepEqual(vb.added.schemas, ['df.l2@1']);
+  assert.deepEqual(vb.removed.schemas, ['df.legacy@1']);
+  assert.equal(vb.previous, '0.54.0');
+  assert.equal(vb.current, '0.78.0');
+  const hc = byTool['herdr-core'];
+  assert.deepEqual(hc.added.methods, ['terminal.keep']);
+  assert.deepEqual(hc.removed.methods, ['terminal.legacy']);
+  assert.equal(hc.changed.methods[0].id, 'terminal.run');
+  assert.equal(hc.changed.schemas[0].id, 'Terminal');
+  const codex = byTool['@openai/codex'];
+  assert.deepEqual(codex.changed.features, [{ id: 'goals', before: { stage: 'experimental', enabled: false },
+    after: { stage: 'stable', enabled: true } }]);
+  assert.deepEqual(codex.removed.features, ['old_mode']);
+  const current = JSON.parse(await readFile(proposals));
+  assert.deepEqual(current.items.slice(0, 3), initial.items);
+  assert.equal(current.meta, 'kept');
+  assert.ok(current.items.at(-1).action && current.items.at(-1).priority === 'high');
+  assert.equal((await runRadar({ ...f.options, dryRun: false })).deltas.length, 0);
+  const journal = (await readFile(join(f.dir, 'tool-deltas.jsonl'), 'utf8')).trim().split('\n').map(x => JSON.parse(x));
+  assert.equal(journal.length, 9);
+  assert.equal(new Set(journal.map(x => x.id)).size, 9);
+  for (const file of await readdir(f.dir)) {
+    assert.equal((await stat(join(f.dir, file))).mode & 0o777, 0o600);
+    assert.doesNotMatch(await readFile(join(f.dir, file), 'utf8'), /test-credential|board\.invalid|private/);
+  }
+});
+
+test('unavailable probes do not invent removed methods, schemas or features and a later success compares to last known state', async t => {
+  const f = await fixture(t);
+  const opts = { ...f.options, dryRun: false };
+  await runRadar(opts);
+  f.failures.add('hc schema');
+  f.failures.add('vb schemas list --json');
+  f.failures.add('codex features list');
+  f.failures.add('pi --help');
+  const unavailable = await runRadar(opts);
+  assert.deepEqual(unavailable.deltas, []);
+  assert.ok(unavailable.snapshot.tools['herdr-core'].unavailable.includes('openrpc'));
+  f.upgrade();
+  f.failures.clear();
+  const again = await runRadar(opts);
+  assert.deepEqual(again.deltas.find(row => row.tool === 'herdr-core').added.schemas, ['Resume']);
+});
+
+test('corrupt envelopes and symlinks fail closed, no foreign state is discarded', async t => {
+  const f = await fixture(t);
+  await mkdir(f.dir);
+  const other = join(f.home, 'sentinel');
+  await writeFile(other, '{"metadata":true}');
+  const proposals = join(f.dir, 'action-proposals.json');
+  await symlink(other, proposals);
+  await assert.rejects(runRadar({ ...f.options, dryRun: false }), /invalid_state/);
+  assert.equal(await readFile(other, 'utf8'), '{"metadata":true}');
+  assert.throws(() => mergeProposals({ metadata: true }, []));
+  assert.deepEqual(await readdir(f.dir), ['action-proposals.json']);
+});
+
+test('package docs are hashed deterministically without retaining release prose or following links', async t => {
+  const f = await fixture(t);
+  const prefix = join(f.home, '.local/share/vercel-board/node_modules/@vercel/board');
+  const docs = join(prefix, 'docs', '01-board');
+  await mkdir(docs, { recursive: true });
+  await writeFile(join(prefix, 'package.json'), '{"version":"0.54.0"}');
+  const file = join(docs, '11-tasks.md');
+  await writeFile(file, 'private original');
+  await symlink(file, join(docs, 'injected.md'));
+  const options = { ...f.options, tools: ['@vercel/board'], dryRun: false, runner: async (cmd, ...rest) =>
+    f.options.runner(cmd.endsWith('/vb') ? 'vb' : cmd, ...rest) };
+  const before = await runRadar(options);
+  assert.deepEqual(Object.keys(before.snapshot.tools['@vercel/board'].probes.docs.docs), ['01-board/11-tasks.md']);
+  await writeFile(file, 'private changed');
+  const after = await runRadar(options);
+  assert.equal(after.deltas[0].changed.docs[0].id, '01-board/11-tasks.md');
+  assert.equal(after.deltas[0].breaking, false);
+  assert.doesNotMatch(JSON.stringify(after), /private/);
+});
+
+test('avoid ambiguous proposal envelopes and directory aliases under the updater lock', async t => {
+  const f = await fixture(t);
+  assert.throws(() => mergeProposals({ actions: [], proposals: [] }, []), /invalid_state/);
+  await symlink(f.home, f.dir);
+  await assert.rejects(runRadar({ ...f.options, dryRun: false }), /invalid_state/);
+  assert.deepEqual(await readdir(f.home), ['radars']);
+});
+
+test('do not send scoped credentials over remote HTTP or report parser drift as feature removal', async t => {
+  const f = await fixture(t);
+  const opts = { ...f.options, dryRun: false };
+  const first = await runRadar(opts);
+  const failed = await runRadar({ ...opts, env: { ...opts.env, DF_RADAR_BOARD_URL: 'http://board.invalid' },
+    runner: async (bin, args, options) => args.join(' ') === 'features list'
+      ? ok('goals preview true\nold_mode removed false') : opts.runner(bin, args, options) });
+  assert.equal(f.calls.filter(([, query]) => query === 'schemas list --json').length, 1);
+  assert.ok(first.deltas.length);
+  assert.deepEqual(failed.deltas, []);
+  assert.ok(failed.snapshot.tools['@vercel/board'].unavailable.includes('schemas'));
+  assert.ok(failed.snapshot.tools['@openai/codex'].unavailable.includes('features'));
+});
