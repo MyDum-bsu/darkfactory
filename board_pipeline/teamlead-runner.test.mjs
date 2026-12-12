@@ -77,7 +77,7 @@ async function fixture(t, channel = 'writers') {
         provider: argv[argv.indexOf('--provider') + 1], model: argv[argv.indexOf('--model') + 1],
         content: [{ type: 'text', text: JSON.stringify(result) }], stopReason: 'stop',
         usage: { input: 101, output: 17, cacheRead: 34, cacheWrite: 2 } } }, { type: 'agent_settled', aborted: false }]);
-      await writeFile(argv[argv.indexOf('-c') + 2], transcript.map(v => JSON.stringify(v)).join('\n'));
+      await writeFile(argv[argv.indexOf('pi') - 1], transcript.map(v => JSON.stringify(v)).join('\n'));
       return { stdout: '' };
     }, fetchImpl: async (url, init) => {
       const { pathname, searchParams } = new URL(url);
@@ -114,6 +114,12 @@ test('managed Board event → project-bound tool-less hc → atomic DAG → dige
   assert.equal(command, 'hc'); assert.equal(args[0], 'run');
   assert.equal(args[args.indexOf('--cwd') + 1], project.repo_dir);
   assert.ok(args.includes('herdr.space=sp-demo'));
+  assert.ok(args.includes('darkfactory.role=intake'));
+  assert.ok(args.includes('herdr.tab=Intake'));
+  assert.ok(args.includes('OSC7577_TOKEN'));
+  assert.equal(args.includes('--keep'), false);
+  assert.equal(args.includes('/bin/sh'), false);
+  assert.match(args[args.indexOf('pi') - 2], /herdr-intake\.mjs$/);
   assert.deepEqual(args.slice(args.indexOf('pi'), -1), ['pi', '--print', '--mode', 'json', '--provider', 'google', '--model', 'gemini-4-neon',
     '--no-session', '--no-tools', '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-approve', '--']);
   assert.ok(!args.join(' ').includes(quote));

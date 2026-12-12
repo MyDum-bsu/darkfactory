@@ -20,9 +20,10 @@ import { loadSdk } from './sdk.mjs';
 import { offlineProfileRunner, offlineVisualRunner, readJson,
   worktreeInspector } from './runtime.mjs';
 import { assertRetrySubjectUnchanged, isolatedPiReviewRunner,
-  l2CriticRunners, l2CriticSpec, l2FreshLeaseCheck, l2LaunchBoundary,
+  l2CriticRunners, l2CriticSpec, l2FreshLeaseCheck, l2LaunchBoundary, measuredReviewCall,
   l2ReviewRetryGuard, l2ReviewWithTransientRetry, runnerReviewSpec } from './review-runner.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
+import { createReviewStatus } from './herdr-status-view.mjs';
 import { isolatedDevinReviewRunner } from './devin-review.mjs';
 import { isAgyReview, isDevinArbiter, isDevinReview, reviewTasteBlock, scoredArbiterRunner } from './review-policy.mjs';
 import { DEFAULT_MAX_CHARS as TASTE_CHARS, DEFAULT_PROFILE_RELPATH, parseOwnerTaste,
@@ -1119,6 +1120,8 @@ async function execute() {
   const completeCard = port.complete.bind(port);
   port.complete = (taskId, epoch, evidence) => completeCard(taskId, epoch, telemetry.embed(evidence));
   const hc = workerRuntimeKind === 'hc';
+  const onReviewStart = hc && process.env.DF_HERDR_STATUS !== '0'
+    ? createReviewStatus({ spaceLabel: route.herdrSpaceId ?? route.repoId }) : undefined;
   const scopeFenceForAttempt = createScopeFenceReader(port, { requirePinned: hc });
   const record = join(root, 'attempt.json');
   // Каждый git-вызов доверенного контроллера на worker-writable дереве
@@ -1491,7 +1494,7 @@ async function execute() {
     };
     const { review, retry: retryReview } = l2CriticRunners({
       makeRunner: agy ? isolatedNeonReviewRunner : devin ? isolatedDevinReviewRunner : isolatedPiReviewRunner,
-      options: { journal: root, prompt: specInputs.reviewSpec, onPrepared, hc, experiment: Boolean(ab),
+      options: { journal: root, prompt: specInputs.reviewSpec, onPrepared, hc, onReviewStart, experiment: Boolean(ab),
         onUsage(role, usage, source, seat, durationMs) {
           telemetry.recordUsage(role, usage, source, seat, durationMs);
           if (role === 'arbiter') telemetry.recordArbitration();
@@ -1855,7 +1858,8 @@ async function execute() {
         runnerReviewSpec(req?.arbiter) ?? undefined) });
     let decision;
     try {
-      decision = await telemetry.phase('arbiter', () => arbiterRunner(req));
+      decision = await telemetry.phase('arbiter', () => measuredReviewCall({ onReviewStart },
+        'arbiter', req.arbiter, () => arbiterRunner(req), { binding: req }));
       return decision;
     } finally {
       const seat = runnerReviewSpec(req?.arbiter) ?? req?.arbiter;

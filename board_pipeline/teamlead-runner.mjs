@@ -30,7 +30,8 @@ import { verbatimOwnerRequestBlock } from './review-policy.mjs';
 import { parseAllowedPaths } from './scope-fence.mjs';
 import { extractInvariantContract } from './spec-audit.mjs';
 import { readUnifiedDecisionSlice } from './unified-ledger.mjs';
-import { scrubbedWorkerChildEnv } from './worker-runtime.mjs';
+import { hcCleanPrefix, scrubbedWorkerChildEnv } from './worker-runtime.mjs';
+import { displayLabels } from './status-7501.mjs';
 
 const exec = promisify(execFile);
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -65,8 +66,8 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
     const input = join(scratch, 'request.txt');
     await writeFile(input, prompt, { mode: 0o600 });
     const argv = ['run', '--no-parent', '--no-notify', '--rm', '--timeout', '240', '--cwd', cwd,
-      '--label', `herdr.space=${space}`, '--label', 'darkfactory.role=teamlead', '--',
-      '/bin/sh', '-c', 'umask 077; exec "$@" > "$0"', output, 'timeout', '-k', '5s', '180s',
+      ...displayLabels(space, { role: 'intake' }), '--',
+      ...hcCleanPrefix(), process.execPath, fileURLToPath(new URL('./herdr-intake.mjs', import.meta.url)), output,
       'pi', '--print', '--mode', 'json', '--provider', leadProvider, '--model', leadModel,
       ...(isAstra({ provider: leadProvider, model: leadModel }) ? ['--thinking', ASTRA_EFFORT, '--extension',
         fileURLToPath(new URL('./astra-responses.mjs', import.meta.url))] : []), '--no-session', '--no-tools',

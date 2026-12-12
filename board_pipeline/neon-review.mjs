@@ -4,6 +4,7 @@ import { connect, createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { workerSpace } from './herdr-spaces.mjs';
+import { displayLabels, status7501 } from './status-7501.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -59,7 +60,7 @@ async function freshScratch(worktree) {
   return mkdtemp(join(tempRoot, 'neon-review-'));
 }
 
-async function reviewerSpace(herdr, binding) {
+async function reviewerSpace(herdr, binding, position) {
   if (herdr === undefined) {
     const visible = process.env.DF_REVIEW_HERDR_VISIBLE === '1' ||
       (Boolean(process.env.DF_HERDR_PROJECT?.trim()) && process.env.DF_REVIEW_HERDR_VISIBLE !== '0');
@@ -75,7 +76,9 @@ async function reviewerSpace(herdr, binding) {
     (herdr?.taskId !== undefined && String(herdr.taskId) !== String(task))) throw new ReviewDenied('review_herdr_scope_invalid');
   const tab = herdr?.tabLabel ?? `L2 #${task}`;
   if (tab !== `L2 #${task}`) throw new ReviewDenied('review_herdr_scope_invalid');
-  return { space, task, tab, hcExec: herdr?.hcExec ?? exec };
+  const identity = { role: 'critic', taskId: String(task), ...(position && {
+    seat: position.seat, round: binding.review_round, retry: position.retry }) };
+  return { space, identity, hcExec: herdr?.hcExec ?? exec };
 }
 
 const send = (socket, data) => socket.write(JSON.stringify(data) + '\n');
@@ -97,36 +100,36 @@ async function receive(lines) {
 // Only the watchdog sees this one-shot channel; none of its fds reach agy.
 async function runTerminalWatchdog(path) {
   const socket = connect(path);
+  let identity;
+  const report = (state, phase) => {
+    try { if (identity) process.stdout.write(status7501(identity, { state, phase })); } catch { /* PTY only. */ }
+  };
   try {
     await once(socket, 'connect');
     const lines = messages(socket);
     send(socket, await readFile(path + '.key', 'utf8'));
-    const options = await receive(lines);
+    const packet = await receive(lines);
+    identity = packet.identity;
+    const options = packet.options;
     const call = async op => {
       send(socket, { op });
       if (await receive(lines) !== 'ok') throw new Error('critic authorization refused');
     };
-    const pin = agyStream.requestedCritic(options);
-    console.log(`Agy ${pin.model}: starting isolated read-only review`);
+    agyStream.requestedCritic(options);
+    report('working', 'review');
     const result = await agyStream.runAgy({ ...options, beforeEffect: () => call('check'),
       onProgress: () => {
         try { send(socket, { op: 'progress' }); } catch { socket.destroy(); }
       },
       sealBootstrap: () => call('seal'), publishSnapshot: async () => {
         await call('publish');
-        console.log('Bootstrap sealed; reviewing published snapshot');
+        report('working', 'snapshot');
       } });
-    if (result.code === 0) {
-      const final = JSON.parse(result.stdout.trimEnd().split('\n').at(-1));
-      console.log(JSON.stringify(final.result.response)); // escape terminal controls in model output
-    } else {
-      const forbidden = agyStream.normalizeForbiddenDiagnostic(result.forbidden);
-      console.log(forbidden
-        ? `Review stopped: ${result.stderr} ${JSON.stringify(forbidden)}`
-        : `Review stopped: ${result.stderr}`);
-    }
+    if (result.code === 0) report('done', 'review');
+    else report('error', 'failed');
     socket.end(JSON.stringify({ op: 'result', result }) + '\n');
   } catch (error) {
+    report('error', 'failed');
     socket.destroy();
     throw error;
   }
@@ -182,8 +185,7 @@ async function visibleTransport(scope, scratch, transport, request) {
       await beforeEffect?.();
       signal.throwIfAborted();
       const { stdout } = await hc(['run', '--bg', '--no-parent', '--no-notify', '--json', '--cwd', options.cwd,
-        '--label', `herdr.space=${scope.space}`, '--label', `herdr.tab=${scope.tab}`, '--label', 'darkfactory.role=critic',
-        '--label', `darkfactory.task=${scope.task}`, '--', '/usr/bin/env', '-i',
+        ...displayLabels(scope.space, scope.identity), '--', '/usr/bin/env', '-i',
         `DF_LOOP_GATE_MODE=${options.loopMode ?? process.env.DF_LOOP_GATE_MODE ?? 'abort'}`, process.execPath,
         fileURLToPath(import.meta.url), '--hc-watchdog', path]);
       const { address } = JSON.parse(stdout);
@@ -196,7 +198,7 @@ async function visibleTransport(scope, scratch, transport, request) {
       const lines = messages(socket);
       if (await receive(lines) !== key) throw new ReviewDenied('review_herdr_peer_invalid');
       signal.throwIfAborted();
-      send(socket, options);
+      send(socket, { identity: scope.identity, options });
       let sealed = false;
       for (;;) {
         const msg = await receive(lines);
@@ -242,12 +244,13 @@ async function visibleTransport(scope, scratch, transport, request) {
 }
 
 if (process.argv[2] === '--hc-watchdog' && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  await runTerminalWatchdog(process.argv[3]);
+  try { await runTerminalWatchdog(process.argv[3]); }
+  catch { process.exitCode = 1; } // Never echo raw provider diagnostics to a terminal.
 }
 
 export function isolatedNeonReviewRunner({ journal, reviewContext, prompt = '', timeoutMs,
   idleTimeoutMs, maxWallMs, loopMode,
-  sandbox = runInReadOnlySandbox, transport = hostAgyTransport, capturesDir, beforeEffect, signal, herdr }) {
+  sandbox = runInReadOnlySandbox, transport = hostAgyTransport, capturesDir, beforeEffect, signal, herdr, position }) {
   if (!isAbsolute(journal ?? '')) throw new ReviewDenied('review_runner_misconfigured');
   return async (binding, profile) => {
     if (!isAgyReview(profile?.review)) throw new ReviewDenied('review_profile_not_approved');
@@ -261,7 +264,7 @@ export function isolatedNeonReviewRunner({ journal, reviewContext, prompt = '', 
     }
     if (!SHA256.test(binding.subject_digest ?? '')) throw new ReviewDenied('review_subject_missing');
 
-    const scope = await reviewerSpace(herdr, binding);
+    const scope = await reviewerSpace(herdr, binding, position);
     const scratch = await freshScratch(binding.worktree);
     try {
       const before = await worktreeFingerprint(binding.worktree);

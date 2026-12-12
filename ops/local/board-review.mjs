@@ -48,7 +48,7 @@ function reviewerCommand(job) {
   requireThat(job.policy === policy, 'invalid review receipt policy');
   requireThat(SESSION_ID.test(job.sessionId) && isAbsolute(job.sessionDir) && isAbsolute(job.promptFile),
     'review requires an enrolled session and prompt');
-  return [process.execPath, fileURLToPath(import.meta.url), 'run-pi', '--print',
+  return [process.execPath, fileURLToPath(import.meta.url), 'run-pi', job.task, '--print',
     ...(preset.model === 'openai/gpt-6.3-astra' ? ['--extension',
       fileURLToPath(new URL('../../board_pipeline/astra-responses.mjs', import.meta.url))] : []),
     '--no-approve', '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files',
@@ -166,7 +166,7 @@ async function start(values) {
   requireThat(body.trim() && Buffer.byteLength(body) <= 65536, 'review prompt must be nonempty and at most 64 KiB');
   await mkdir(JOB_DIR,{recursive:true,mode:0o700});
   const receipt = jobPath(plan.task,plan.sha);
-  const intent = { ...plan, spaceId: source.labels['herdr.space'], worktree, phase:'intent', createdAt:new Date().toISOString(),
+  const intent = { ...plan, spaceId: source.labels['darkfactory.space'] ?? source.labels['herdr.space'], worktree, phase:'intent', createdAt:new Date().toISOString(),
     sessionId: randomUUID(), sessionDir: receipt + '.sessions', promptFile: receipt + '.md',
     promptSha256:createHash('sha256').update(body).digest('hex') };
   const args = hcReviewerArguments(intent);
@@ -204,12 +204,22 @@ async function nativeSession(dir, sessionId) {
 
 // Executed *inside* the terminal. Seal the evidence when Pi exits, not when
 // an operator later asks to verify it. A stale/edited JSONL is not a receipt.
-async function runPi(args) {
-  execFileSync('pi', args, { stdio: 'inherit' });
-  const dir = args[args.indexOf('--session-dir') + 1];
-  const sessionId = args[args.indexOf('--session-id') + 1];
-  const session = await nativeSession(dir, sessionId);
-  console.log('\n' + checkpointStamp(session, session.findLast(e => e.type === 'message')?.id));
+async function runPi([taskId, ...args]) {
+  delete process.env.OSC7577_TOKEN;
+  const { status7501 } = await import('../../board_pipeline/status-7501.mjs');
+  const status = (state, phase) => process.stdout.write(status7501({ role: 'critic', taskId }, { state, phase }));
+  status('working', 'review');
+  try {
+    execFileSync('pi', args, { stdio: 'ignore' });
+    const dir = args[args.indexOf('--session-dir') + 1];
+    const sessionId = args[args.indexOf('--session-id') + 1];
+    const session = await nativeSession(dir, sessionId);
+    console.log('\n' + checkpointStamp(session, session.findLast(e => e.type === 'message')?.id));
+    status('done', 'review');
+  } catch {
+    status('error', 'failed');
+    throw Error('review_failed');
+  }
 }
 
 async function verify(values) {

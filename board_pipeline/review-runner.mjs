@@ -940,8 +940,13 @@ export function l2LaunchBoundary({ retryGuard, verifySubject, assertOpen,
 
 // Observe each invocation at the seat boundary, before a partial panel,
 // provider retry or a P0 cancellation can discard the aggregate receipt.
-export async function measuredReviewCall(options, role, seat, invoke) {
-  if (typeof options?.onUsage !== 'function') return invoke();
+export async function measuredReviewCall(options, role, seat, invoke, detail = {}) {
+  let finish;
+  try {
+    const visible = options?.herdr === undefined ? process.env.DF_REVIEW_HERDR_VISIBLE === '1' ||
+      (Boolean(process.env.DF_HERDR_PROJECT?.trim()) && process.env.DF_REVIEW_HERDR_VISIBLE !== '0') : Boolean(options.herdr);
+    finish = options?.onReviewStart?.({ ...detail, role, watchdog: role === 'critic' && isAgyReview(seat) && visible });
+  } catch { /* Observability must not change the call or the verdict. */ }
   const start = performance.now();
   let receipt;
   try {
@@ -952,8 +957,9 @@ export async function measuredReviewCall(options, role, seat, invoke) {
       // Opus is approved on AGY as a critic but uses Pi for arbitration.
       const source = isDevinArbiter(seat) ? 'devin_export'
         : role === 'critic' && isAgyReview(seat) ? 'agy_stream' : 'pi_stream';
-      options.onUsage(role, receipt?.usage ?? null, source, seat, Math.round(performance.now() - start));
+      options?.onUsage?.(role, receipt?.usage ?? null, source, seat, Math.round(performance.now() - start));
     } catch { /* Counters cannot change a gate. */ }
+    try { finish?.(receipt != null); } catch { /* PTY is never a verdict. */ }
   }
 }
 
@@ -984,7 +990,7 @@ export function l2CriticRunners({ makeRunner, options, beforeEffect, retryBefore
         return receipt;
       }
       return measuredReviewCall(options, 'critic', profile?.review,
-        () => (runner ??= makeRunner({ ...options, beforeEffect: hook }))(binding, profile));
+        () => (runner ??= makeRunner({ ...options, beforeEffect: hook }))(binding, profile), { binding, seat: 1, retry: 0 });
     };
   };
   return { review: lazy(beforeEffect), retry: lazy(retryBeforeEffect) };

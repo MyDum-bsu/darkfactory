@@ -156,6 +156,8 @@ test('hc argv runs Pi and emits a completion stamp for the actual native file', 
   await unlink(pi);
   await symlink('/bin/true', pi);
   o.terminalRead = { text: run() };
+  assert.match(o.terminalRead.text, /7501;state=working:app=dfcritic/);
+  assert.match(o.terminalRead.text, /7501;state=done:app=dfcritic/);
   assert.equal(parseReviewOutcome(j, o).checkpoint, 'cafebabe');
   o.session.at(-1).message.content[0].text = 'objection\nREVIEW_REWORK';
   assert.throws(() => parseReviewOutcome(j, o), /checkpoint/);

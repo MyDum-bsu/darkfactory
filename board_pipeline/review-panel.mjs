@@ -186,10 +186,11 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
       let receipt;
       for (let retry = 0; ; retry++) {
         try {
+          const position = { seat: i + 1, retry };
           receipt = await measuredReviewCall(options, 'critic', seat, () =>
-            deferReviewSidecar(() => make({ ...options, signal, beforeEffect })(
+            deferReviewSidecar(() => make({ ...options, signal, beforeEffect, position })(
               binding, { ...profile, review: seat, ...(profile.reviewPanel !== undefined ? { reviewPanel: policy } : {}) },
-            )));
+            )), { binding, ...position });
           break;
         } catch (err) {
           if (err?.reason !== 'provider_transient' || retry >= backoffs.length || signal.aborted) throw err;
@@ -260,7 +261,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
         trigger: { kind: 'panel_p1_conflict', trigger: 'panel_disagreement', evidence },
         arbitrate: req => measuredReviewCall(options, 'arbiter', req.arbiter, () => makeArbiter({
           ...options, prompt: [options.reviewContext?.skills, options.reviewContext?.taste,
-            options.reviewContext?.rules, options.prompt].filter(Boolean).join('\n\n') })(req)),
+            options.reviewContext?.rules, options.prompt].filter(Boolean).join('\n\n') })(req), { binding }),
         allowSameFamily: policy.allowSameFamily === true });
       options.signal?.throwIfAborted();
       status = arbitration.decision === 'accept_with_notes' ? 'PASS'

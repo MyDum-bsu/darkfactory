@@ -97,7 +97,7 @@ async function visibleFixture(t, reads = ['diff.patch']) {
     cp.spawn = (cmd, args, opts) => spawn(
       cmd === '/usr/bin/python3' && args[0] === ${JSON.stringify(launcher)} ? process.execPath : cmd, args, opts);
   `);
-  let helper, exited;
+  let helper, exited, screen = '';
   const herdr = { spaceId: 'sp-test', hcExec: async (bin, args) => {
     assert.equal(bin, 'hc'); calls.push(args[0]);
     if (args[0] === 'kill') {
@@ -112,7 +112,8 @@ async function visibleFixture(t, reads = ['diff.patch']) {
     const nodeAt = argv.indexOf(process.execPath);
     assert.notEqual(nodeAt, -1, 'hc must run the Node watchdog');
     argv.splice(nodeAt + 1, 0, '--require', preload);
-    helper = spawn(cmd, argv, { cwd: args[args.indexOf('--cwd')+1], stdio: 'ignore' });
+    helper = spawn(cmd, argv, { cwd: args[args.indexOf('--cwd')+1], stdio: ['ignore', 'pipe', 'ignore'] });
+    helper.stdout.on('data', part => { screen += part; });
     exited = once(helper, 'close');
     return { stdout: JSON.stringify({ address: 't9' }) };
   } };
@@ -135,7 +136,7 @@ async function visibleFixture(t, reads = ['diff.patch']) {
       async sealBootstrap() { phases.push('sealed'); },
       async publishSnapshot() { phases.push('published'); await publishSnapshot(); } });
   };
-  return { journal, binding, profile, labels, calls, phases, herdr, transport };
+  return { journal, binding, profile, labels, calls, phases, herdr, transport, screen: async () => { await exited; return screen; } };
 }
 
 test('visible Neon launches the guarded review inside a labeled terminal and binds both session IDs', async t => {
@@ -147,6 +148,10 @@ test('visible Neon launches the guarded review inside a labeled terminal and bin
   }
   assert.deepEqual(f.phases, ['sealed', 'published']);
   assert.equal(receipt.criticTerminal, 't9');
+  const visible = await f.screen();
+  assert.match(visible, /7501;state=working:app=dfcritic/);
+  assert.match(visible, /7501;state=done:app=dfcritic/);
+  assert.doesNotMatch(visible, /PASS|synthetic-review|REVIEW_OK|snapshot|subject_digest/);
   assert.equal(receipt.sessionId, 'synthetic-review');
   const transcript = JSON.parse(await readFile(join(f.journal, receipt.transcript_file), 'utf8'));
   assert.equal(transcript.threadId, receipt.criticTerminal); // Control Room's attach field
@@ -699,7 +704,7 @@ test('isolatedNeonReviewRunner attaches sanitized err.forbidden on ReviewDenied 
   }
 });
 
-test('visible watchdog logs bounded schema-only forbidden summary and propagates err.forbidden', async t => {
+test('visible watchdog keeps bounded err.forbidden private and reports a public error', async t => {
   const { journal, binding, profile } = await fixture(t);
   const launcher = join(journal, 'forbidden-launcher.cjs');
   const preload = join(journal, 'forbidden-preload.cjs');
@@ -771,10 +776,8 @@ if (process.argv.includes('--version')) {
     tool: 'run_command',
     keys: ['CommandLine', 'WaitMsBeforeAsync', 'toolSummary'],
   });
-  assert.ok(
-    watchdogStdout.includes('Review stopped: review_tool_use_forbidden {"tool":"run_command","keys":["CommandLine","WaitMsBeforeAsync","toolSummary"]}'),
-    `expected bounded forbidden summary in watchdog stdout, got: ${watchdogStdout}`,
-  );
+  assert.match(watchdogStdout, /7501;state=error:app=dfcritic/);
+  assert.doesNotMatch(watchdogStdout, /run_command|CommandLine|WaitMsBeforeAsync|review_tool_use_forbidden/);
 });
 
 test('neonBody directs reviewer to use read_file with pagination and omits retired tool names', () => {

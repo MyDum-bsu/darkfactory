@@ -8,6 +8,8 @@ import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { retiredModelViolation } from './model-retirement.mjs';
 import { astraEffort, isAstra } from './astra-responses.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
+import { workerDisplayState } from './status-7501.mjs';
+import { startStatusView } from './herdr-status-view.mjs';
 import { fileURLToPath } from 'node:url';
 import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
 export { resolveGitIdentity };
@@ -264,7 +266,7 @@ const CONTROLLER_SENSITIVE_ENV = new Set([
   'BOARD_TOKEN',
   'VB_TOKEN',
   'DF_PROJECT_MEMORY_HMAC_KEY',
-  'DF_CONTROL_ROOM_WRITE_TOKEN',
+  'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN',
 ]);
 
 // Best-effort atomic helper: ensures `worktreePath` is trusted in Agy CLI
@@ -342,8 +344,11 @@ function executableName(value) {
   return typeof value === 'string' ? value.split('/').pop() : '';
 }
 
+export function hcCleanPrefix() {
+  return ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(key => ['-u', key])];
+}
 function hcGuardPrefix(worktree, maxCompactions, gitAuthor) {
-  return ['/usr/bin/env', ...[...CONTROLLER_SENSITIVE_ENV].flatMap(key => ['-u', key]),
+  return [...hcCleanPrefix(),
     ...Object.entries(workerGuardEnv(worktree, maxCompactions, gitAuthor)).map(([key, value]) => `${key}=${value}`)];
 }
 
@@ -586,7 +591,8 @@ export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
 
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
   spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs,
-  extractSessionUsage, homeDir, usageRoot } = {}) {
+  extractSessionUsage, homeDir, usageRoot,
+  statusView = kind === 'hc' && exec === execFileAsync && env.DF_HERDR_STATUS !== '0' ? startStatusView : null } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
@@ -596,6 +602,51 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
   const resolvedProbeTimeoutMs = resolveProbeTimeoutMs(env, probeTimeoutMs);
   const sessions = new Map();
   const meterPort = createHcUsageMeter({ usageRoot, extractSessionUsage, homeDir });
+  // View identities and PTY addresses never enter the worker transport. A
+  // failed view is replaceable only after a fresh, owner-bound observation.
+  const views = new Map();
+  function display(id, event, { input, terminalId, end = false } = {}) {
+    if (!statusView) return;
+    try {
+      let current = views.get(id);
+      if (current && terminalId && current.address !== terminalId) {
+        views.delete(id);
+        current.view.end({ state: 'error', phase: 'lost' });
+        current = undefined;
+      }
+      if (end) {
+        views.delete(id);
+        current?.view.end(event);
+      } else if (current) {
+        current.view.update(event);
+      } else if (input?.spaceLabel && terminalId) {
+        const view = statusView({ space: input.spaceLabel, identity: { role: 'worker', taskId: input.taskId },
+          initial: event });
+        views.set(id, { view, address: terminalId, started: Date.now() });
+      }
+    } catch { /* PTY projection cannot change execution. */ }
+  }
+  function reportOwned(id, input, terminal, state) {
+    if (!statusView) return;
+    const current = views.get(id);
+    const event = workerDisplayState(state, terminal);
+    if (state === 'exited') return display(id, event, { end: true });
+    if (current?.address === terminal.address &&
+        (!current.view.disconnected || Date.now() - current.started < 30_000)) return display(id, event);
+    if (!input.worktree || !terminal.address) return;
+    // A restarted controller owns no views. Resolve the folder again before
+    // representing a surviving invocation. Never infer an owner from a label.
+    const spaceLabel = terminal.labels?.['darkfactory.space'] ?? terminal.labels?.['herdr.space'];
+    if (!spaceLabel || current?.pending) return;
+    const pending = { address: terminal.address, pending: true, view: { update() {}, end() {} } };
+    if (current) display(id, { state: 'error', phase: 'lost' }, { end: true });
+    views.set(id, pending);
+    bindSpace({ ...input, spaceLabel }).then(bound => {
+      if (views.get(id) !== pending) return;
+      views.delete(id);
+      if (bound.spaceLabel === spaceLabel) display(id, event, { input: bound, terminalId: terminal.address });
+    }).catch(() => { if (views.get(id) === pending) views.delete(id); });
+  }
 
   const invoke = async (command, argv, options = {}) =>
     exec(command, argv, { env, timeout: 10_000, ...options });
@@ -653,8 +704,11 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       ['darkfactory.attempt', input.attemptId],
       ['darkfactory.executor', built.command],
       ...(resumed ? [['darkfactory.resumed', 'true']] : []),
-      ...(input.spaceLabel === undefined ? [] : [['herdr.space', input.spaceLabel]]),
-      ...(input.tabLabel === undefined ? [] : [['herdr.tab', input.tabLabel]]),
+      ['darkfactory.role', 'worker'],
+      ...(input.spaceLabel === undefined ? [] : [['darkfactory.space', input.spaceLabel]]),
+      // The executor is private when a status view owns the public tab.
+      ...(statusView || input.spaceLabel === undefined ? [] : [['herdr.space', input.spaceLabel]]),
+      ...(statusView || input.tabLabel === undefined ? [] : [['herdr.tab', input.tabLabel]]),
     ];
     const argv = ['run', '--bg', '--no-parent', '--no-notify', '--json', '--cwd', input.worktree,
       '--name', runtimeId];
@@ -685,6 +739,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
         throw error;
       }
     }
+    display(runtimeId, { state: 'working', phase: resumed ? 'resumed' : 'running' }, { input, terminalId });
     return Object.freeze({ runtimeId, transport: 'hc', terminalId,
       ...(Number.isSafeInteger(launched.pid) ? { pid: launched.pid } : {}) });
   }
@@ -870,6 +925,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       await stopHc(terminal.address);
     }
     await hc(['rm', '--json', '--', terminal.address], { timeout: 15_000 });
+    display(runtimeId, { state: 'done', phase: 'stopped' }, { end: true });
     await meterPort.clear(runtimeId);
   }
 
@@ -931,7 +987,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     if (!boundHcTerminal(terminal, owner)) fail('hc_feedback_target_mismatch');
     if (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal)) return { delivered: false, started: false };
     // Address the exact inspected terminal, never a reused human-readable name.
-    return feedbackHc(text(terminal.address, 'hc_feedback_target_mismatch'), body);
+    const result = await feedbackHc(text(terminal.address, 'hc_feedback_target_mismatch'), body);
+    if (result.delivered) display(id, { state: 'working', phase: 'feedback' });
+    return result;
   }
 
   async function observeHc(runtimeId, input = {}) {
@@ -946,11 +1004,15 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       // that binding the missing field remains observational, not proof.
       const proved = input.taskId !== undefined && input.attemptId !== undefined &&
         runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId);
+      if (proved) display(runtimeId, { state: 'error', phase: 'lost' }, { end: true });
       return Object.freeze({ state: 'exited', exitCode: 137, missing: true,
         ...(input.taskId === undefined ? {} : { workerStoppedEvidence: proved }) });
     }
     if ((input.reconcile || input.expectedCommand !== undefined) &&
-        !boundHcTerminal(terminal, input)) return { workerBoundEvidence: false };
+        !boundHcTerminal(terminal, input)) {
+      display(runtimeId, { state: 'error', phase: 'lost' }, { end: true });
+      return { workerBoundEvidence: false };
+    }
     const state = hcState(terminal);
     if (state !== 'exited' && isRespawnedWorkerShell(terminal) &&
         (input.taskId === undefined || boundHcTerminal(terminal, input))) {
@@ -960,6 +1022,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
           typeof terminal.address === 'string' && terminal.address) {
         try { await stopHc(terminal.address); } catch { /* best effort */ }
       }
+      display(runtimeId, { state: 'error', phase: 'lost' }, { end: true });
       return Object.freeze({ state: 'exited', exitCode: 137, missing: true, respawnedShell: true,
         ...(input.taskId === undefined ? {} : {
           workerStoppedEvidence: boundHcTerminal(terminal, input) &&
@@ -980,6 +1043,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const durationMs = terminalDurationMs(terminal);
     const executor = terminal?.labels?.['darkfactory.executor'];
     const owned = bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId);
+    if (owned) reportOwned(runtimeId, input, terminal, state);
     const sample = input.reconcile ? {} : await meterPort.observe({ owned, runtimeId, state, sessionId, input, terminal, executor, tail,
       args: argvBeforePrompt(terminal?.argv) });
     return Object.freeze({ state,
@@ -1097,7 +1161,10 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const id = validateRuntimeId(runtimeId);
     if (kind === 'hc') {
       const result = await stopOwnedHc(id, input);
-      if (result.stopped) await meterPort.clear(id);
+      if (result.stopped) {
+        display(id, { state: 'done', phase: 'stopped' }, { end: true });
+        await meterPort.clear(id);
+      }
       return result;
     }
     const session = sessions.get(id);

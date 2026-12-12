@@ -412,7 +412,11 @@ test('panel binds attested snapshot SHAs onto valid P1 findings that omit red_sh
 test('panel retries only the failed seat on provider_transient without re-running sibling seats, and fails closed after retry budget', async () => {
   let primaryCalls = 0;
   let secondaryCalls = 0;
+  const lifecycle = [];
   const runRecover = isolatedReviewPanelRunner({
+    onReviewStart({ binding, role, seat, retry }) {
+      return ok => lifecycle.push([binding.task_id, role, seat, retry, ok]);
+    },
     seatRetryBackoffMs: [5, 5],
     makePi: () => async (_, { review }) => { primaryCalls++; return vote(review, 'PASS', []); },
     makeAgy: () => async (_, { review }) => {
@@ -431,6 +435,9 @@ test('panel retries only the failed seat on provider_transient without re-runnin
   assert.equal(ok.status, 'PASS');
   assert.equal(primaryCalls, 1);
   assert.equal(secondaryCalls, 2);
+  assert.deepEqual(lifecycle.sort(), [
+    ['123', 'critic', 1, 0, false], ['123', 'critic', 1, 1, true], ['123', 'critic', 2, 0, true],
+  ]);
 
   let exhaustCalls = 0;
   const runExhaust = isolatedReviewPanelRunner({

@@ -13,7 +13,7 @@ import * as workerRuntimeModule from './worker-runtime.mjs';
 
 const piGuard = ['--extension', new URL('./l0-pi-guard.mjs', import.meta.url).pathname];
 const hcEnv = ['/usr/bin/env', ...['DF_QUOTA_STATE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
-  'SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN', 'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN'].flatMap(k => ['-u', k]),
+  'SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN', 'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN'].flatMap(k => ['-u', k]),
   'SHELL=/bin/bash', 'SHLVL=1', `BASH_ENV=${new URL('./worker-pre-exec.bash', import.meta.url).pathname}`, 'DF_GUARD_WORKTREE=/tmp/worktree',
   `DF_GUARD_NODE=${process.execPath}`, 'DF_GUARD_MAX_COMPACTIONS=5'];
 const SPAWN = {
@@ -353,7 +353,7 @@ test('hc retires only a confirmed live shell replacement for a labeled worker', 
   }
 });
 
-test('hc spawn uses run --bg --keep, labels, and a shell-free argv tail', async () => {
+test('hc spawn uses run --bg, non-kept labels and a shell-free argv tail', async () => {
   const prompt = 'worker prompt with spaces; $(not_shell) `literal`';
   const { calls, exec } = hcMock(async () => ({ stdout: JSON.stringify({ address: 't7', pid: 123 }) }));
   const runtime = createWorkerRuntime({ kind: 'hc', exec, env: { MARKER: '1' }, readFile: async () => prompt });
@@ -911,7 +911,7 @@ test('subproc child env scrubs sensitive controller variables as defense-in-dept
   const env = {
     PATH: '/usr/bin', HOME: '/home/op', EDITOR: 'vi',
     SSH_AUTH_SOCK: '/run/agent.sock', BOARD_TOKEN: 'secret-board', VB_TOKEN: 'secret-vb',
-    DF_PROJECT_MEMORY_HMAC_KEY: 'secret-hmac', DF_CONTROL_ROOM_WRITE_TOKEN: 'secret-cr',
+    DF_PROJECT_MEMORY_HMAC_KEY: 'secret-hmac', DF_CONTROL_ROOM_WRITE_TOKEN: 'secret-cr', OSC7577_TOKEN: 'ephemeral',
   };
   const runtime = createWorkerRuntime({ kind: 'subproc', exec: async () => ({ stdout: '' }),
     env, spawn, readFile: async () => 'prompt' });
@@ -921,7 +921,7 @@ test('subproc child env scrubs sensitive controller variables as defense-in-dept
   assert.equal(childEnv.HOME, '/home/op');
   assert.equal(childEnv.EDITOR, 'vi');
   for (const key of ['SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN',
-    'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN']) {
+    'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN']) {
     assert.equal(Object.hasOwn(childEnv, key), false, key);
   }
 });
@@ -1945,4 +1945,31 @@ test('plain and named HC resume cannot remove a finished terminal belonging to a
       assert.deepEqual(calls.map(c => c.argv[0]), ['get', 'get']);
     }
   }
+});
+
+test('HC status projection tracks a bound worker without becoming its send or stop target', async () => {
+  const events = [];
+  let status = { state: 'working' };
+  const { calls, exec } = hcMock(async (_, [op]) => ({ stdout: JSON.stringify(
+    op === 'run' ? { address: 't7' } : op === 'get'
+      ? { address: 't7', state: 'live', ...status, labels: oldHcTerminal.labels }
+      : op === 'send' ? { started: true } : { text: 'untrusted model output' }) }));
+  const runtime = createWorkerRuntime({ kind: 'hc', exec, readFile: async () => 'private',
+    statusView: ({ space, identity, initial }) => {
+      events.push(space, identity, initial);
+      return { update: value => events.push(value), end: value => events.push(value) };
+    } });
+  const { runtimeId } = await runtime.spawn(SPAWN);
+  assert.ok(calls[0].argv.includes('darkfactory.space=Factory'));
+  assert.ok(!calls[0].argv.some(arg => arg.startsWith('herdr.tab=')));
+  const owner = { runtimeId, taskId: SPAWN.taskId, attemptId: SPAWN.attemptId };
+  status = { status: { state: 'blocked', kind: 'auth', msg: 'private' } };
+  await runtime.observe(owner);
+  status = { status: { state: 'idle' } };
+  await runtime.feedback({ ...owner, message: 'follow up' });
+  status = { state: 'finished', exit_code: 0 };
+  await runtime.observe(owner);
+  assert.deepEqual(events, ['Factory', { role: 'worker', taskId: '3840' }, { state: 'working', phase: 'running' },
+    { state: 'blocked', phase: 'auth' }, { state: 'working', phase: 'feedback' }, { state: 'done', phase: 'exit' }]);
+  assert.ok(calls.find(c => c.argv[0] === 'send').argv.includes('t7'));
 });
