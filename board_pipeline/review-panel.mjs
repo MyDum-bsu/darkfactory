@@ -26,8 +26,8 @@ function sensitivePath(path) {
   const words = path.replace(/([a-z\d])([A-Z])/g, '$1-$2').replace(/([A-Z])([A-Z][a-z])/g, '$1-$2');
   return /(?:^|[/_.-])(?:controller|security|oauth2?|auth(?:entication|orization|n|z)?|rls|dsp)(?:[/_.-]|$)/i.test(words);
 }
-// Panel expansion uses approved subscription pins only; there is no paid Sol
-// secondary — Sol remains available as an explicit legacy primary/arbiter.
+// Only the compatibility planner has implicit historical reserves. HC must
+// satisfy the entire expanded width from the enrolled secondary list.
 const extraSeats = [OPUS_ARBITER, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, NEON_CRITIC];
 
 export function needsPanel(risk) {
@@ -54,7 +54,7 @@ function triadOverlapsFamily({ executor, critic, arbiter }) {
 
 // size is the width when expanded. Primary and arbiter pins are never rerouted
 // to fit a width; an unsatisfiable policy is a denial, not a smaller panel.
-export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk, _extraSeats = extraSeats }) {
+export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk, _extraSeats = extraSeats, enrolledOnly = false }) {
   const { mode, size, allowSameFamily = false, preferredSecondarySeats } = reviewPanelPolicy(policy);
   if (!executor || !arbiter) deny('review_panel_triad_missing');
   const seats = [l2CriticSpec(primary)];
@@ -66,7 +66,7 @@ export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEF
   }
   if (mode !== 'panel' && !needsPanel(risk)) return seats;
   const seenSeatKeys = new Set([seatKey(seats[0])]);
-  const fallbackPool = isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ..._extraSeats] : _extraSeats;
+  const fallbackPool = enrolledOnly ? [] : isDevinReview(seats[0]) ? [DEVIN_OPUS_CRITIC, ..._extraSeats] : _extraSeats;
   const seatPool = [...(preferredSecondarySeats ?? []), ...fallbackPool];
   const tryAdd = (critic, blockedFamilies) => {
     const spec = l2CriticSpec(critic);
@@ -105,6 +105,26 @@ export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEF
     if (tryAdd(critic, null)) return seats;
   }
   deny('review_panel_insufficient_families');
+}
+
+// Compatibility tables also cover archived receipts. A known family or an
+// available CLI does not grant a seat on the HC fleet. Check the full width
+// before the writer runs, then use this same planner on the committed diff.
+export function planHcPanel({ executor, primary, arbiter, policy, risk, experiment = false }) {
+  const pins = reviewPanelPolicy(policy);
+  if (!pins.preferredSecondarySeats?.length) deny('hc_secondary_seats_required');
+  if (!executor || !primary || !arbiter) deny('hc_role_pin_required');
+  const id = spec => (typeof spec === 'string' ? spec : [spec.provider, spec.model].join('/')).toLowerCase();
+  const excluded = spec => /sonnet|opencode-go|zcode/.test(id(spec));
+  const sol = spec => /(?:^|[-/])sol(?:$|[-/])/.test(id(spec));
+  if (excluded(executor) || id(executor).includes('opus') ||
+      (sol(executor) && !(experiment && id(primary).includes('opus')))) deny('hc_worker_not_enrolled');
+  if ([primary, arbiter, ...pins.preferredSecondarySeats].some(s => excluded(s) || sol(s))) {
+    deny('hc_reader_not_enrolled');
+  }
+  // HC cannot use the legacy same-family escape for any voting seat.
+  return planReviewPanel({ executor, primary, arbiter, risk, enrolledOnly: true,
+    policy: { ...pins, allowSameFamily: false, ...(risk === undefined && { mode: 'panel' }) } });
 }
 
 // Fixed 1-based five-line buckets (1..5, 6..10, ...), not transitive
@@ -167,6 +187,7 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
     if (!sha.test(binding.candidate_sha) || !sha.test(binding.base_sha)) deny('review_requires_full_sha');
     if (!digest.test(binding.subject_digest)) deny('review_subject_missing');
     const executor = binding.executor ?? profile.executor;
+    if (options.hc && !profile.arbiter) deny('hc_role_pin_required');
     const { arbiter = DEFAULT_ARBITER } = profile;
     const policy = reviewPanelPolicy(profile.reviewPanel);
     options.signal?.throwIfAborted();
@@ -178,7 +199,8 @@ export function isolatedReviewPanelRunner({ makePrimary, makeAgy = isolatedNeonR
     const measured = prior?.base === binding.base_sha && prior.candidate === binding.candidate_sha &&
       prior.worktree === binding.worktree ? prior.risk : null;
     const risk = effective.mode === 'panel' ? undefined : measured ?? await measureRisk(binding);
-    const seats = planReviewPanel({ policy: effective, risk, primary: profile.review, executor, arbiter });
+    const plan = { policy: effective, risk, primary: profile.review, executor, arbiter };
+    const seats = options.hc ? planHcPanel({ ...plan, experiment: options.experiment }) : planReviewPanel(plan);
     const stop = new AbortController();
     const signal = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
     signal.throwIfAborted();

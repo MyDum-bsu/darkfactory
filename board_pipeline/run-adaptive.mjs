@@ -12,6 +12,7 @@ import { loadRoleRegistry } from './role-registry.mjs';
 import { operatorReviewSetup, pinAttemptTriad } from './review-setup.mjs';
 import { APPROVED_DEVIN_CRITICS } from './review-policy.mjs';
 import { fusionModelMeta } from './review-runner.mjs';
+import { planHcPanel } from './review-panel.mjs';
 
 // V2-9b Adaptive 2-Tier Verification Gates: чистый планировщик разбиения
 // проверок доверенного профиля на синхронные (L1 Docker) и отложенные
@@ -460,7 +461,13 @@ async function policyFallbackTriads(p, pinned, reviewSetup) {
   return triads;
 }
 
-export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route }) {
+export function assertHcRoles(p, { worker, critic, arbiter }, ab) {
+  const profile = p.profiles?.[p.route.checkProfile];
+  if (!p.arbiter || !profile?.review) throw new Error('hc_role_pin_required');
+  return planHcPanel({ executor: worker, primary: critic, arbiter, policy: profile.reviewPanel, experiment: Boolean(ab) });
+}
+
+export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route, hc = false }) {
   // VS-4.2 (#1263): триада резолвится один раз — при запуске попытки —
   // контроллером через pinTriad и закрепляется в записи (spawn, L2,
   // арбитраж, seal идут на одной тройке; скоркард не перечитывается на
@@ -482,6 +489,16 @@ export function createTriadRouter({ currentScorecard, p, reviewSetup, ab, forema
         pinned.triads = await policyFallbackTriads(p, pinned, reviewSetup);
         pinned.plan = pinned.triads.map(t => t.worker);
       } catch (error) { return { outcome: 'rejected', reason: error.reason ?? 'worker_fallback_policy_invalid' }; }
+    }
+    if (hc && pinned.outcome !== 'rejected') {
+      // Reserves are explicitly enrolled workerFallbacks, never the historical
+      // implicit list appended to scorecard selections.
+      if (!pinned.triads) pinned.plan = pinned.plan.slice(0, 1);
+      try {
+        for (const triad of pinned.triads ?? [{ worker: pinned.plan[0], critic: pinned.critic, arbiter: pinned.arbiter }]) {
+          assertHcRoles(p, triad, ab);
+        }
+      } catch (err) { return { outcome: 'rejected', reason: err.reason ?? 'hc_invalid_role_plan' }; }
     }
     // Закреплённая триада сверяется с аттестованным RO-транспортом
     // стадий выбранного плейбука ДО запуска писателя: несовместимый слот

@@ -26,7 +26,8 @@ async function fixture(t) {
   await writeFile(reviewGate, '{}');
   await writeFile(join(ops, 'routes.json'), '{}');
   const profile = extra => ({ branch: 'b',
-    review: { provider: 'google', model: 'gemini-4-neon' }, ...extra });
+    review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+      reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] }, ...extra });
   const makePolicy = (overrides = {}) => ({
     version: 1,
     handoffDir,
@@ -36,7 +37,7 @@ async function fixture(t) {
     bb: { provider: 'acp-devin', model: 'swe-2-high', project: 'proj_x' },
     route: { worktree, checkProfile: 'default', finish: 'verified', repoId: 'r' },
     profiles: { default: profile() },
-    arbiter: { provider: 'openai', model: 'gpt-6.2-sol' },
+    arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
     ...overrides,
   });
   const policy = join(root, 'policy.json');
@@ -235,4 +236,18 @@ test('ensureFilemodeGuard fails closed when neither write makes the effective va
     return git(args);
   };
   await assert.rejects(() => ensureFilemodeGuard(worktree, { git: rigged }), /filemode_guard_ineffective/);
+});
+
+test('HC dry-run rejects missing enrollment and an ineligible reader before any checkout effect', async t => {
+  const f = await fixture(t);
+  const args = ['--runtime', 'hc', '--dry-run', '--provider', 'acp-devin', '--model', 'swe-2-high',
+    '--policy', f.policy, '--state', f.state];
+  for (const [reviewPanel, reason] of [
+    [undefined, 'hc_secondary_seats_required'],
+    [{ preferredSecondarySeats: [{ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningLevel: 'high' }] },
+      'hc_reader_not_enrolled'],
+  ]) {
+    await f.writePolicy({ profiles: { default: f.profile({ reviewPanel }) } });
+    await assert.rejects(runFactory(args, { env: {}, git: assert.fail, run: assert.fail }), { reason });
+  }
 });

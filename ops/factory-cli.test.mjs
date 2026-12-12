@@ -641,8 +641,9 @@ const policySpec = worktree => ({
   version: 1,
   bb: { provider: 'acp-devin', model: 'swe-2-high', project: 'proj_x' },
   route: { worktree, checkProfile: 'default', finish: 'verified', repoId: 'r' },
-  profiles: { default: { branch: 'b', review: { provider: 'google', model: 'gemini-4-neon' } } },
-  arbiter: { provider: 'openai', model: 'gpt-6.2-sol' },
+  profiles: { default: { branch: 'b', review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high' },
+      reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] } } },
+  arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
 });
 
 async function withPolicy(dir, policy) {
@@ -747,7 +748,8 @@ test('run: запрещённая модель в CLI, критике, арби�
     const allowedArbiter = { ...policySpec(wt), arbiter: { provider: 'acp-zcode-start',
       model: 'builtin:zai-start-plan\\GLM-5.3-Flash' } };
     const f2 = await withPolicy(dir, allowedArbiter);
-    const zcodePlan = await runPlan(runValues(f2, state));
+    await assert.rejects(runPlan(runValues(f2, state)), { reason: 'hc_reader_not_enrolled' });
+    const zcodePlan = await runPlan(runValues(f2, state, { runtime: 'bb' }));
     assert.equal(zcodePlan.policy, f2);
     // Кандидат в routing.allowlist.critic с активным роутингом — тот же запрет.
     const routed = { ...policySpec(wt),
@@ -802,8 +804,7 @@ test('run: --worktree обязан совпадать с policy.route.worktree',
       argv: ['pytest'], cwd: '.', timeoutMs: 60_000,
       mounts: [{ from: depsLink, to: '/deps' }] };
     const withChecks = checks => ({ ...policySpec(wt),
-      profiles: { default: { branch: 'b',
-        review: { provider: 'google', model: 'gemini-4-neon' },
+      profiles: { default: { ...policySpec(wt).profiles.default,
         checks } } });
     const mountPolicy = await withPolicy(dir, withChecks([mountRecipe]));
     await assert.rejects(() => runPlan(runValues(mountPolicy, state)),
@@ -811,8 +812,7 @@ test('run: --worktree обязан совпадать с policy.route.worktree',
     // Та же каноничность действует и на visual.mounts — offlineVisualRunner
     // передаёт рецепт в тот же sandboxExtras.
     const visualPolicy = await withPolicy(dir, { ...policySpec(wt),
-      profiles: { default: { branch: 'b',
-        review: { provider: 'google', model: 'gemini-4-neon' },
+      profiles: { default: { ...policySpec(wt).profiles.default,
         checks: [], visual: mountRecipe } } });
     await assert.rejects(() => runPlan(runValues(visualPolicy, state)),
       /non_canonical_or_symlink_path/);
@@ -1772,8 +1772,7 @@ test('run: node_modules mount allowlist — multi-repo цели внутри /ca
       argv: ['npm', 'test'], cwd: '.', timeoutMs: 60_000,
       mounts: [{ from: nodeModules, to }] });
     const withMounts = mounts => ({ ...policySpec(wt),
-      profiles: { default: { branch: 'b',
-        review: { provider: 'google', model: 'gemini-4-neon' },
+      profiles: { default: { ...policySpec(wt).profiles.default,
         checks: mounts.map(recipe) } } });
     // Multi-repo раскладка допускается: корень кандидата, вложенный пакет
     // и прежняя tracker/web цель — все канонические node_modules внутри
@@ -1801,8 +1800,7 @@ test('run: node_modules mount allowlist — multi-repo цели внутри /ca
     const deps = join(dir, 'deps');
     await mkdir(deps);
     const badFrom = { ...policySpec(wt),
-      profiles: { default: { branch: 'b',
-        review: { provider: 'google', model: 'gemini-4-neon' },
+      profiles: { default: { ...policySpec(wt).profiles.default,
         checks: [{ image: 'sha256:' + 'a'.repeat(64), argv: ['npm', 'test'],
           cwd: '.', timeoutMs: 60_000,
           mounts: [{ from: deps, to: '/candidate/node_modules' }] }] } } };

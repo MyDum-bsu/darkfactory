@@ -1064,7 +1064,7 @@ export function l2CriticRunners({ makeRunner, options, beforeEffect, retryBefore
     return async (binding, profile) => {
       // The legacy unbound port retains its single pinned reader. Queue routes
       // have a manifest and an independent arbiter: apply the panel policy.
-      if (profile?.reviewPanel !== undefined || (binding.subject_digest != null && profile?.arbiter)) {
+      if (options?.hc || profile?.reviewPanel !== undefined || (binding.subject_digest != null && profile?.arbiter)) {
         const { isolatedReviewPanelRunner } = await import('./review-panel.mjs');
         const receipt = await isolatedReviewPanelRunner({ ...options, beforeEffect: hook, makePrimary: makeRunner })(binding, profile);
         // A fast P0 can cancel the pinned primary before it attests. The

@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { compileDarkfactoryConfig } from './config-compiler.mjs';
-import { deduplicateFindings, isolatedReviewPanelRunner, planReviewPanel } from './review-panel.mjs';
+import { createTriadRouter } from './run-adaptive.mjs';
+import { deduplicateFindings, isolatedReviewPanelRunner, planHcPanel, planReviewPanel } from './review-panel.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { isolatedDevinReviewRunner } from './devin-review.mjs';
 import { DEEPSEEK_PI_CRITIC, DEVIN_ISOLATION, DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, isAgyReview, NEON_CRITIC, NEON_ISOLATION, OPUS_ARBITER, SOL_ARBITER, ZCODE_PI_CRITIC } from './review-policy.mjs';
@@ -646,4 +647,44 @@ test('both arbiters receive one copy of a voted finding and no truncated evidenc
   assert.ok(buildArbiterInstruction({ ...binding, evidence: { text: long } }).includes(long));
   assert.throws(() => buildArbiterInstruction({ ...binding, evidence: { text: long.repeat(10) } }),
     /arbiter_evidence_too_large/);
+});
+
+test('HC preflights the expanded panel from explicit eligible pins and never relaxes family checks', async () => {
+  const executor = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
+  const policy = { preferredSecondarySeats: [NEON_CRITIC] };
+  const base = { executor, primary: DEVIN_SWE_CRITIC, arbiter: DEVIN_OPUS_CRITIC, policy };
+  assert.deepEqual(planHcPanel(base), [DEVIN_SWE_CRITIC, NEON_CRITIC]);
+  assert.deepEqual(planHcPanel({ ...base, risk: small }), [DEVIN_SWE_CRITIC]);
+  assert.deepEqual(planHcPanel({ ...base, risk: { ...small, binary: true } }), [DEVIN_SWE_CRITIC, NEON_CRITIC]);
+  assert.throws(() => planHcPanel({ ...base, policy: {} }), { reason: 'hc_secondary_seats_required' });
+  assert.throws(() => planHcPanel({ ...base, policy: { ...policy, size: 3 } }), { reason: 'review_panel_insufficient_families' });
+  assert.throws(() => planHcPanel({ ...base, policy: { allowSameFamily: true, preferredSecondarySeats: [DEVIN_OPUS_CRITIC] } }),
+    { reason: 'review_panel_insufficient_families' });
+  for (const seat of [DEEPSEEK_PI_CRITIC, ZCODE_PI_CRITIC, SOL_ARBITER]) {
+    assert.throws(() => planHcPanel({ ...base, policy: { preferredSecondarySeats: [NEON_CRITIC, seat] } }),
+      { reason: 'hc_reader_not_enrolled' });
+  }
+  for (const model of ['claude-opus-5-5-high', 'claude-sonnet-5-5-medium', 'gpt-6-2-sol-high']) {
+    assert.throws(() => planHcPanel({ ...base, executor: { ...executor, model } }), { reason: 'hc_worker_not_enrolled' });
+  }
+  const sol = { ...base, executor: { provider: 'pi', model: 'openai/gpt-6.2-sol' }, experiment: true };
+  assert.throws(() => planHcPanel(sol), { reason: 'hc_worker_not_enrolled' });
+  assert.equal(planHcPanel({ ...sol, primary: DEVIN_OPUS_CRITIC, arbiter: DEVIN_SWE_CRITIC }).length, 2);
+  const live = isolatedReviewPanelRunner({ hc: true, makePrimary: assert.fail, makePi: assert.fail, makeAgy: assert.fail });
+  await assert.rejects(live({ ...binding, executor }, { review: base.primary, arbiter: base.arbiter, ...panel }),
+    { reason: 'hc_secondary_seats_required' });
+});
+
+test('HC router retains enrolled reserves and drops the historical implicit reserve chain', async () => {
+  const bb = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
+  const p = { bb, arbiter: DEVIN_OPUS_CRITIC, route: { checkProfile: 'code' },
+    profiles: { code: { review: DEVIN_SWE_CRITIC, reviewPanel: { preferredSecondarySeats: [NEON_CRITIC] } } } };
+  const reviewSetup = { critic: DEVIN_SWE_CRITIC, arbiter: DEVIN_OPUS_CRITIC };
+  const pin = extra => createTriadRouter({ p: { ...p, ...extra }, hc: true,
+    reviewSetup, foreman: null, currentScorecard: async () => null })();
+  assert.deepEqual((await pin()).plan, [bb]);
+  const fallback = { provider: 'pi', model: 'openai/gpt-6.2-astra' };
+  assert.deepEqual((await pin({ workerFallbacks: [fallback] })).plan, [bb, fallback]);
+  const failed = await pin({ workerFallbacks: [{ provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' }] });
+  assert.deepEqual(failed, { outcome: 'rejected', reason: 'hc_worker_not_enrolled' });
 });

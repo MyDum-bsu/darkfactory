@@ -58,7 +58,7 @@ import { allowedPathsFromLabels, assertSubprocLiveAllowed, buildWorkerTransport,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
 import { canonicalJson } from './subject.mjs';
-import { adaptiveLocalPlan, ancestorOrNull, baseWorkerFromPolicy, candidatePinRef, createAttemptLearning, createTriadRouter,
+import { adaptiveLocalPlan, ancestorOrNull, assertHcRoles, baseWorkerFromPolicy, candidatePinRef, createAttemptLearning, createTriadRouter,
   HARDENED_GIT_CONFIG, hardenedGitEnv, isApprovedWorker, recordPostReviewMemory, resetQueueWorktree,
   shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
 import { createResumableCandidateStore, isInfraHoldReason, isResumedCandidateThreadId,
@@ -888,6 +888,7 @@ async function execute() {
   const reviewRoutes = await operatorFile(join(dirname(reviewGate), 'routes.json'));
   for (const file of Object.values(p.reviewSkillFiles ?? {})) await operatorFile(file);
   const reviewSetup = await operatorReviewSetup(p);
+  if (workerRuntimeKind === 'hc') assertHcRoles(p, { worker: p.bb, ...reviewSetup }, ab);
   if (reviewSetup.skills.some((skill, i) => p.reviewSkillFiles[skill] !== reviewSetup.skillPaths[i])) {
     throw new Error('review_skill_path_mismatch');
   }
@@ -1170,6 +1171,11 @@ async function execute() {
   const prepareWorkerFeedback = pinnedPreparation(assertPinned, prepareMessage);
   const checkCard = async (attempt, supplied) => {
     if (!hc) return { ok: true };
+    // A resumed WAL can predate the current role policy.
+    if (attempt.triad) {
+      try { assertHcRoles(p, attempt.triad, ab); }
+      catch (err) { return { ok: false, errorCode: err.reason ?? 'hc_invalid_role_plan' }; }
+    }
     const labels = supplied ?? await port.labels(attempt.task_id).catch(() => null);
     return hcCardAdmission({ route, attempt, labels });
   };
@@ -1207,6 +1213,14 @@ async function execute() {
   const prepareWorkerSpawn = async ({ attempt, handoff, execSpec, freshRework }) => {
     await assertPinned();
     await port.guardTask?.(attempt.task_id, attempt.epoch);
+    if (hc) {
+      const saved = await state.load();
+      if (!saved?.triad || saved.attemptId !== attempt.attempt_id || saved.epoch !== attempt.epoch ||
+          saved.triad.worker?.model !== execSpec.model || saved.triad.worker?.provider !== execSpec.provider) {
+        throw new Error('hc_role_pin_drift');
+      }
+      assertHcRoles(p, saved.triad, ab);
+    }
     const allowedPaths = await scopeFenceForAttempt(attempt);
     const operatorBrief = pinned.inputs.get(brief).toString('utf8');
     const { fieldPolicy } = await baseFieldPolicy({ ...attempt, ...await cardFieldInputs(attempt) });
@@ -1466,7 +1480,7 @@ async function execute() {
     };
     const { review, retry: retryReview } = l2CriticRunners({
       makeRunner: agy ? isolatedNeonReviewRunner : devin ? isolatedDevinReviewRunner : isolatedPiReviewRunner,
-      options: { journal: root, prompt: specInputs.reviewSpec, onPrepared,
+      options: { journal: root, prompt: specInputs.reviewSpec, onPrepared, hc, experiment: Boolean(ab),
         onUsage(role, usage, source, seat, durationMs) {
           telemetry.recordUsage(role, usage, source, seat, durationMs);
           if (role === 'arbiter') telemetry.recordArbitration();
@@ -1906,7 +1920,7 @@ async function execute() {
       }),
       baseWorker: baseWorkerFromPolicy(p),
       ...(ab ? { selectWorker: () => [{ provider: p.bb.provider, model: p.bb.model }] } : {}), arbitrate,
-      pinTriad: createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route }) },
+      pinTriad: createTriadRouter({ currentScorecard, p, reviewSetup, ab, foreman, route, hc }) },
     auditScopeGrant: async receipt => {
       await assertPinned();
       await assertOpen?.();

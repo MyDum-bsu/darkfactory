@@ -22,6 +22,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { canonicalPolicyPath, runtimeKind, validatePolicyContract } from '../board_pipeline/config-compiler.mjs';
+import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
+import { assertHcRoles } from '../board_pipeline/run-adaptive.mjs';
 export { forbiddenModelViolation, modelViolation, assertPolicyModelMatrix as assertModelMatrix }
   from '../board_pipeline/model-registry.mjs';
 
@@ -44,8 +46,12 @@ export async function buildRunPlan(values, { env = process.env } = {}) {
 
   const policyPathReal = await canonicalPolicyPath(values.policy, 'file');
   const policy = JSON.parse(await readFile(policyPathReal, 'utf8'));
-  const { worktree: worktreeReal, l1Profile, state, ledger, memory, handoff, runtime } =
+  const { worktree: worktreeReal, l1Profile, state, ledger, memory, handoff, runtime, effectivePolicy = policy } =
     await validatePolicyContract(policy, { env, cli: values, policyFile: policyPathReal });
+  if (runtime === 'hc') {
+    const resolved = await operatorReviewSetup(effectivePolicy, { env });
+    assertHcRoles(effectivePolicy, { worker: effectivePolicy.bb, ...resolved }, effectivePolicy.abPilot);
+  }
   const envOverrides = { DF_WORKER_RUNTIME: runtime };
   if (values['ledger-path'] !== undefined) envOverrides.DF_DECISION_LEDGER_PATH = ledger;
   if (values['memory-dir'] !== undefined) envOverrides.DF_PROJECT_MEMORY_DIR = memory;
