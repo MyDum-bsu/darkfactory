@@ -11,7 +11,7 @@ import { operatorReviewSetup } from './review-setup.mjs';
 const sha = 'a'.repeat(40);
 const check = { image: `sha256:${'b'.repeat(64)}`, argv: ['node', '--test'], cwd: '.', timeoutMs: 1 };
 const coder = { provider: 'acp-devin', model: 'swe-2-high' };
-const critic = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const critic = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 const arbiter = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high' };
 const config = {
   project: { id: 'proj_x', repoId: 'sample', branch: 'feature' },
@@ -116,6 +116,7 @@ test('golden: YAML, JSON and structured input compile to the same executable v1 
   await assert.rejects(validatePolicyContract(policy, { worktreeAliases: [join(dir, 'ops')] }), /path_inside_worktree/);
   const neon = structuredClone(config);
   neon.roles = { worker: 'coder', critic: 'arbiter', arbiter: 'critic' };
+  neon.models.critic = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
   neon.models.arbiter.reasoningLevel = 'medium';
   neon.gates.reviewSkillFiles = { logika: 'ops/review' };
   const neonPolicy = compile({ configObject: neon, baseDir: dir }).compiledPolicy;
@@ -846,7 +847,8 @@ test('roleRoutingPath reviewPanel override preserves v2 invariantPolicyDigest an
 
 test('P1 #2 and P1 #3: validatePolicyContract enforces registry on preferredSecondarySeats and applyRoleRoutingOverride fails closed on malformed reviewPanel', async t => {
   const compiler = await import('./config-compiler.mjs');
-  const { DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, NEON_CRITIC, PI_SOL_CRITIC } = await import('./review-policy.mjs');
+  const { DEVIN_OPUS_CRITIC, DEVIN_SWE_CRITIC, NEON_CRITIC } = await import('./review-policy.mjs');
+  const disabledSeat = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'df-panel-harden-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'wt'));
@@ -895,7 +897,7 @@ test('P1 #2 and P1 #3: validatePolicyContract enforces registry on preferredSeco
     { message: 'review_panel_policy_invalid' },
   );
 
-  // P1 #2: validatePolicyContract(policy, { registry }) rejects disabled paid PI_SOL_CRITIC in preferredSecondarySeats.
+  // P1 #2: validatePolicyContract(policy, { registry }) rejects a disabled model in preferredSecondarySeats.
   const registry = {
     loadedAt: Date.parse('2026-11-24T12:00:00Z'),
     catalog: {
@@ -904,20 +906,20 @@ test('P1 #2 and P1 #3: validatePolicyContract enforces registry on preferredSeco
         { provider: 'devin', model: 'swe-2-1-high', status: 'active' },
         { provider: 'devin', model: 'claude-opus-5-5-high', status: 'active' },
         { provider: 'google', model: 'gemini-4-neon', status: 'active' },
-        { provider: 'openai', model: 'gpt-6.2-sol', status: 'disabled' },
+        { provider: 'openai', model: 'gpt-6.3-astra', status: 'disabled' },
       ],
     },
   };
   const directDisabled = structuredClone(basePolicy);
-  directDisabled.profiles.unit.reviewPanel = { mode: 'panel', size: 2, preferredSecondarySeats: [PI_SOL_CRITIC] };
+  directDisabled.profiles.unit.reviewPanel = { mode: 'panel', size: 2, preferredSecondarySeats: [disabledSeat] };
   await assert.rejects(
     validatePolicyContract(directDisabled, { registry }),
     { message: 'model_not_approved:profiles.unit.reviewPanel.preferredSecondarySeats[0]' },
   );
 
-  const routingFile = join(dir, 'ops', 'roles-disabled-sol.json');
+  const routingFile = join(dir, 'ops', 'roles-disabled-astra.json');
   await writeFile(routingFile, JSON.stringify({
-    reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [PI_SOL_CRITIC] },
+    reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [disabledSeat] },
   }));
   await assert.rejects(
     validatePolicyContract({ ...basePolicy, roleRoutingPath: routingFile }, { registry }),

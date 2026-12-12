@@ -1,5 +1,6 @@
 // L2 panel policy belongs to the operator profile, never to card labels or
 // model output. Every seat uses the existing isolated, transcript-attested port.
+import { isSolReviewer } from './model-retirement.mjs';
 import { needsPanel, withReviewRisk } from './review-evidence.mjs';
 export { needsPanel } from './review-evidence.mjs';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
@@ -37,6 +38,7 @@ function triadOverlapsFamily({ executor, critic, arbiter }) {
 export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEFAULT_ARBITER, policy = {}, risk, _extraSeats = extraSeats, enrolledOnly = false }) {
   const { mode, size, allowSameFamily = false, preferredSecondarySeats } = reviewPanelPolicy(policy);
   if (!executor || !arbiter) deny('review_panel_triad_missing');
+  if (isSolReviewer(primary) || isSolReviewer(arbiter)) deny('review_profile_not_approved');
   const seats = [l2CriticSpec(primary)];
   const families = assertTriadIndependent({ executor, critic: seats[0], arbiter }, { reportSidekick: true, allowSameFamily });
   // After the family checks, before any effect: the primary is an approved
@@ -91,6 +93,10 @@ export function planReviewPanel({ executor, primary = NEON_CRITIC, arbiter = DEF
 // available CLI does not grant a seat on the HC fleet. Check the full width
 // before the writer runs, then use this same planner on the committed diff.
 export function planHcPanel({ executor, primary, arbiter, policy, risk, experiment = false }) {
+  const secondary = policy?.preferredSecondarySeats;
+  if (Array.isArray(secondary) && secondary.length <= 4 && secondary.some(isSolReviewer)) {
+    deny('hc_reader_not_enrolled');
+  }
   const pins = reviewPanelPolicy(policy);
   if (!pins.preferredSecondarySeats?.length) deny('hc_secondary_seats_required');
   if (!executor || !primary || !arbiter) deny('hc_role_pin_required');

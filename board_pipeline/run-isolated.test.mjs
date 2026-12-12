@@ -2059,7 +2059,7 @@ test('isApprovedWorker admits single-family APPROVED_DEVIN_CRITICS on devin and 
     for (const model of [
       'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh',
       'gpt-6-3-astra-xhigh',
-      'gpt-6-3-astra-high', 'gpt-6-3-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium',
+      'gpt-6-3-astra-high', 'gpt-6-3-astra-medium',
       'swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium',
     ]) {
       assert.equal(isApprovedWorker({ provider, model }), true, `${provider}/${model}`);

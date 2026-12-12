@@ -50,7 +50,7 @@ async function fixture(t) {
     arbiter: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high' },
     route: { worktree, checkProfile: 'default', finish: 'verified', repoId: 'r', base: 'a'.repeat(40) },
     profiles: { default: { branch: 'b',
-      review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' },
+      review: { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
       proofTests: ['a.test.mjs'],
       checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['node', '--test'], cwd: '.', timeoutMs: 5 }] } },
     ...overrides,
@@ -187,7 +187,7 @@ test('prepare fails closed on invalid input policies and paths', async t => {
 
   // Past the model matrix but not an approved review admission: fail-closed.
   const unapproved = f.makePolicy();
-  unapproved.profiles.default.review = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'high' };
+  unapproved.profiles.default.review = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'high' };
   await f.writeJson(f.candidate, unapproved);
   await assert.rejects(runMigration(['--prepare', f.candidate, '--slot-policy', f.policy], { env: {} }),
     /not approved|model_not_approved/);

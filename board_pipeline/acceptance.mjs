@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { buildSubject, canonicalJson, subjectDigest } from './subject.mjs';
 import { assertCrossFamily, hasValidFinding, ReviewDenied } from './review-runner.mjs';
-import { DEVIN_ISOLATION, evaluateAutoApprove, isDevinReview, isLegacyPiReview, isNeonArbiter, isNeonReview,
+import { DEVIN_ISOLATION, evaluateAutoApprove, isDevinReview, isLegacyPiReview, isNeonArbiter, isNeonReview, isSolArbiter,
   isReviewSkillList, NEON_ISOLATION, parseApprovalPolicy, partitionFindingsBySeverity,
   validateArbiterScore } from './review-policy.mjs';
 import { l2RunnableSpec, runnerReviewSpec } from './review-runner.mjs';
@@ -184,7 +184,8 @@ function validatePolicy(policy, checkProfile, { allowNeon = false, pinned = fals
       throw new Denied('l1_profile_mismatch');
     }
   }
-  const legacy = isLegacyPiReview(profile.review);
+  const legacy = isLegacyPiReview(profile.review) ||
+    (isSolArbiter(profile.review) && profile.review.reasoningLevel === 'medium');
   const neon = allowNeon && isNeonReview(profile.review) && isReviewSkillList(profile.review.skills);
   const devin = isDevinReview(profile.review) &&
     (profile.review.skills === undefined || isReviewSkillList(profile.review.skills));
@@ -1399,7 +1400,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
       }
     }
     if (isNeonReview(profile.review)) {
-      if (!isNeonArbiter(arbiter) || executor === undefined) throw new Denied('vs2_review_triad_not_approved');
+      if (executor === undefined || (!isNeonArbiter(arbiter) && !isSolArbiter(arbiter))) throw new Denied('vs2_review_triad_not_approved');
       if (attempt.policy_digest === undefined) throw new Denied('subject_contract_incomplete');
     }
     try {
@@ -1949,7 +1950,7 @@ export async function acceptHeld({ attempt, submission, policy, journal, ports, 
           expected?.model === presented?.model;
       }
       if (arbiterOk && isNeonReview(profile.review)) {
-        arbiterOk = isNeonArbiter(arbitrationReceipt.arbiter);
+        arbiterOk = isNeonArbiter(arbitrationReceipt.arbiter) || isSolArbiter(arbitrationReceipt.arbiter);
       }
       if (!arbiterOk) return hold('arbiter_mismatch');
       // AUDIT-0b (P1-11/P2-2): max harm и dod_violation вычисляются

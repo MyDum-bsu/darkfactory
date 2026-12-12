@@ -3,14 +3,16 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
+import { SEED_PROFILE } from './model-scorecard.mjs';
 import { fileURLToPath } from 'node:url';
-import { isApprovedModel, isL2RunnableEntry } from './model-registry.mjs';
+import { assertPolicyModelMatrix, isApprovedModel, isL2RunnableEntry } from './model-registry.mjs';
 import { retiredModelViolation } from './model-retirement.mjs';
 import { APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS, defaultReviewRoles, isLegacyPiReview } from './review-policy.mjs';
 import { executorFamily, l2CriticSpec, runnerReviewSpec } from './review-runner.mjs';
 import { isApprovedWorker } from './run-adaptive.mjs';
 import { normalizeExecutor } from './worker-runtime.mjs';
-import { selectWorker } from './worker-selector.mjs';
+import { DEFAULT_ARBITER, DEFAULT_CRITIC, selectEscalationReviewer, selectWorker } from './worker-selector.mjs';
 import { parseRoleSpec } from '../ops/fleet-switch-role.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -90,5 +92,41 @@ test('Astra 6.3 is runnable on both transports and all generated policy defaults
     ...Object.values(defaultReviewRoles({})), ...Object.values(defaultReviewRoles({ DF_AGY_KEYRING_ITEM: 'fixture' }))]) {
     assert.doesNotMatch(spec.model, pin);
     assert.equal(retiredModelViolation(spec), null);
+  }
+});
+
+test('Sol cannot be selected by L2 defaults, escalation, routing templates or overrides', () => {
+  const sol = /gpt[-_ ]6[._-]2[-_ ]sol/i;
+  const clean = value => assert.doesNotMatch(JSON.stringify(value), sol);
+  clean([DEFAULT_CRITIC, DEFAULT_ARBITER, APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS,
+    defaultReviewRoles({}), defaultReviewRoles({ DF_AGY_KEYRING_ITEM: 'fixture' }),
+    SEED_PROFILE.filter(entry => entry.role !== 'worker')]);
+  const worker = { provider: 'acp-devin', model: 'swe-2-1-high' };
+  for (const critic of [DEFAULT_CRITIC, DEFAULT_ARBITER]) {
+    const result = selectEscalationReviewer({ trigger: 'security_gate', triad: { worker, critic } });
+    assert.equal(result.outcome, 'fallback');
+    clean(result.reviewer);
+  }
+  const template = name => readFileSync(join(root, 'ops/local', name), 'utf8');
+  clean(JSON.parse(template('routes.example.json')).workerPresets.reviewer);
+  const catalog = parse(template('models-catalog.example.yaml')).models;
+  for (const entry of catalog.filter(m => sol.test(m.id) || sol.test(m.model))) {
+    assert.ok(!entry.capabilities.includes('review'));
+    assert.equal(entry.status, 'disabled');
+    assert.equal(entry.until, undefined);
+  }
+  for (const { candidates } of Object.values(parse(template('routing-policy.example.yaml')).modes)) {
+    for (const id of [...candidates.reviewer, ...candidates.arbiter, ...candidates.ux_critic]) {
+      clean([id, catalog.find(m => m.id === id)?.model]);
+    }
+  }
+  for (const spec of [{ provider: 'openai', model: 'gpt-6.2-sol' },
+    { provider: 'pi', model: 'openai/GPT-6.2-SOL' }, { provider: 'devin', model: 'gpt-6-2-sol-high' }]) {
+    assert.equal(isL2RunnableEntry(spec), false);
+    assert.throws(() => assertPolicyModelMatrix({ policy: { arbiter: spec } }), /model_not_approved:arbiter/);
+    assert.equal(runnerReviewSpec(spec), null);
+    for (const role of ['critic', 'arbiter']) {
+      assert.throws(() => parseRoleSpec(JSON.stringify(spec), role), /sol_reviewer_forbidden/);
+    }
   }
 });

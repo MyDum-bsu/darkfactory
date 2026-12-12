@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 import { canonicalPolicyPath, parseJson, policyFileDigests, validatePolicyContract } from '../../board_pipeline/config-compiler.mjs';
 import { inside } from '../../board_pipeline/fs-safe.mjs';
 import { retiredModelViolation } from '../../board_pipeline/model-retirement.mjs';
+import { planHcPanel } from '../../board_pipeline/review-panel.mjs';
 import { operatorReviewSetup } from '../../board_pipeline/review-setup.mjs';
 import { kernelLock, syncDir } from '../../board_pipeline/slot.mjs';
 import { attemptStatus } from '../policy-migrate.mjs';
@@ -124,6 +125,9 @@ async function plan(slot, env) {
     policyFile: slot.policy, cli: { state: slot.state, daemon: policy.pilot?.killSwitch !== undefined }, env,
   });
   const setup = await operatorReviewSetup(effectivePolicy, { env });
+  const profile = effectivePolicy.profiles[effectivePolicy.route.checkProfile];
+  planHcPanel({ executor: effectivePolicy.bb, primary: setup.critic, arbiter: setup.arbiter,
+    policy: profile.reviewPanel, experiment: Boolean(effectivePolicy.abPilot) });
   const after = await policyFileDigests(effectivePolicy, setup);
   if (after.version !== 'v2') fail('migration_digest_not_computed');
   // The old executable may already be retired. Only fingerprint its data.

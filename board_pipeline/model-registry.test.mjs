@@ -82,7 +82,7 @@ test('static matrix checks all locations, including inactive profiles and routin
     assert.equal(isApprovedModel(spec), false);
   }
   assert.equal(isApprovedModel('pi/openai/gpt-6.3-astra'), true);
-  const reviewOnly = { provider: 'openai', model: 'gpt-6.2-sol' };
+  const reviewOnly = { provider: 'openai', model: 'gpt-6.3-astra' };
   assert.doesNotThrow(() => assertPolicyModelMatrix({ policy: { arbiter: reviewOnly } }));
   assert.throws(() => assertPolicyModelMatrix({ policy: { bb: reviewOnly } }), /model_not_approved:policy.bb/);
   for (const [location, args] of [
@@ -105,22 +105,22 @@ test('a pinned registry restricts exact pairs and effective status; a catalog ca
     assert.equal(isApprovedModel(`${good.provider}/${good.model}`, registry), true);
     assert.equal(isApprovedModel({ ...good, provider: 'pi' }, registry), false);
     assert.equal(isApprovedModel(banned, registry), false);
-    assert.equal(isApprovedModel(registry.modelById.get('gpt-6.2-sol'), registry), false, 'quota pause at pinned loadedAt');
+    assert.equal(isApprovedModel(registry.modelById.get('gpt-6.2-sol'), registry), false, 'disabled at pinned loadedAt');
     assert.ok(!resolveRoleChain(registry, 'coder_default', { now: NOW }).some(e => e.id === banned.id));
     assert.throws(() => assertPolicyModelMatrix({ registry, cli: 'openai/gpt-6.3-astra' }), /model_not_approved:cli/);
     assert.doesNotThrow(() => assertPolicyModelMatrix({ registry, cli: good }));
   });
 });
 
-test('example registry загружается: 9 моделей, строгая схема, balanced mode', async () => {
+test('example registry загружается: 10 моделей, строгая схема, balanced mode', async () => {
   await tmp(async dir => {
     const registry = await loadFixture(dir);
     assert.equal(registry.catalog.models.length, 10);
     assert.equal(registry.policy.mode, 'balanced');
     const gpt = registry.modelById.get('gpt-6.2-sol');
     assert.equal(gpt.family, 'openai');
-    assert.equal(gpt.status, 'quota_paused');
-    assert.equal(gpt.until, '2026-11-27');
+    assert.equal(gpt.status, 'disabled');
+    assert.equal(gpt.until, undefined);
     const neon = registry.modelById.get('gemini-4-neon');
     assert.deepEqual(neon.capabilities, ['code', 'reasoning', 'vision', 'review']);
   });
@@ -246,7 +246,7 @@ test('effectiveStatus: promo/quota_paused истекают по until, quotaPct 
   await tmp(async dir => {
     const registry = await loadFixture(dir);
     const swe = registry.modelById.get('swe-2-1-medium');
-    const sol = registry.modelById.get('gpt-6.2-sol');
+    const sol = { ...registry.modelById.get('gpt-6.2-sol'), status: 'quota_paused', until: '2026-11-27' };
     assert.equal(effectiveStatus(swe, '2026-12-08T23:59:59.999Z'), 'promo_free');
     assert.equal(effectiveStatus(swe, '2026-12-09T00:00:00Z'), 'standby');
     assert.equal(effectiveStatus(sol, '2026-11-27T23:59:59.999Z'), 'quota_paused');
@@ -289,7 +289,7 @@ test('resolveRoleChain: quota/disabled/cost_tier механически искл
   });
 });
 
-test('expiry-aware routing: после конца promo и quota паузы тройка перестраивается', async () => {
+test('expiry-aware routing: после конца promo тройка перестраивается', async () => {
   await tmp(async dir => {
     const registry = await loadFixture(dir);
     const before = resolveTriad(registry, { mode: 'balanced', now: NOW });
@@ -299,10 +299,10 @@ test('expiry-aware routing: после конца promo и quota паузы тр
     const after = resolveTriad(registry, { mode: 'balanced', now: '2026-12-10T00:00:00Z' });
     assert.equal(after.coder.family, 'deepseek');
     assert.equal(after.reviewer.family, 'google');
-    assert.equal(after.arbiter.family, 'openai');
+    assert.equal(after.arbiter.family, 'anthropic');
     assert.equal(new Set([after.coder.family, after.reviewer.family, after.arbiter.family]).size, 3);
     const reviewers = resolveRoleChain(registry, 'reviewer', { mode: 'balanced', now: '2026-12-10T00:00:00Z' });
-    assert.equal(reviewers.some(entry => entry.id === 'gpt-6.2-sol'), true);
+    assert.equal(reviewers.some(entry => entry.id === 'gpt-6.2-sol'), false);
   });
 });
 
@@ -384,7 +384,7 @@ test('registrySnapshot: компактный срез моделей, contextual
     const snapshot = registrySnapshot(registry, { now: NOW });
     assert.equal(snapshot.mode, 'balanced');
     assert.equal(snapshot.models.length, 10);
-    assert.equal(snapshot.models.find(m => m.id === 'gpt-6.2-sol').effectiveStatus, 'quota_paused');
+    assert.equal(snapshot.models.find(m => m.id === 'gpt-6.2-sol').effectiveStatus, 'disabled');
     assert.ok(Array.isArray(snapshot.roles.coder_default));
     assert.equal(snapshot.triad.coder.family, 'cognition');
     assert.equal(snapshot.triad.reviewer.family, 'google');
@@ -662,11 +662,11 @@ test('isL2RunnableEntry: ключи PROVIDER_EGRESS, ACP-харнессы и с�
     assert.equal(isL2RunnableEntry({ provider, model: 'm' }), false, provider);
   }
   // pi-харнессы: исполняемость определяет вложение 'provider/model'.
-  for (const model of ['openai/gpt-6.2-sol', 'opencode-go/deepseek-v4.1-flash',
-    'google/gemini-4-neon', 'glm/glm-5.3-flash', 'OpenAI/gpt-6.2-sol']) {
+  for (const model of ['opencode-go/deepseek-v4.1-flash',
+    'google/gemini-4-neon', 'glm/glm-5.3-flash', 'OpenAI/gpt-6.3-astra']) {
     assert.equal(isL2RunnableEntry({ provider: 'pi', model }), true, model);
   }
-  for (const model of ['anthropic/claude-opus-5.5', 'm', '/gpt-6.2-sol', '', 42, null]) {
+  for (const model of ['openai/gpt-6.2-sol', 'anthropic/claude-opus-5.5', 'm', '/gpt-6.2-sol', '', 42, null]) {
     assert.equal(isL2RunnableEntry({ provider: 'pi', model }), false, String(model));
   }
   // Не-объект, пустой объект и нестроковый provider — неисполняемы.
@@ -676,13 +676,13 @@ test('isL2RunnableEntry: ключи PROVIDER_EGRESS, ACP-харнессы и с�
   }
   // Форма публичной записи цепочки (provider/model/family/...) — та же проверка.
   assert.equal(isL2RunnableEntry({ provider: 'pi', model: 'openai/gpt-6.2-sol',
-    family: 'openai', status: 'active' }), true);
+    family: 'openai', status: 'active' }), false);
   // Запись glm-семейства валидна схемой каталога и исполняема напрямую.
   assert.equal(isL2RunnableEntry({ provider: 'glm', model: 'glm-5.3-flash',
     family: 'glm', status: 'active' }), true);
 });
 
-test('resolveTriad strictL2: ACP-харнессы отфильтрованы, Neon поднимает Sol арбитром', async () => {
+test('resolveTriad strictL2: ACP-харнессы отфильтрованы, Sol исключён', async () => {
   await tmp(async dir => {
     const registry = await loadFixture(dir, catalog => {
       catalog.models.push(...L2_DIRECT_ENTRIES.map(entry => ({ ...entry })));
@@ -712,11 +712,8 @@ test('resolveTriad strictL2: ACP-харнессы отфильтрованы, Ne
     // механически, несмотря на активный статус и подходящее семейство.
     assert.ok(!strict.reviewer.chain.some(entry => entry.provider === 'anthropic'));
     assert.ok(!strict.arbiter.chain.some(entry => entry.provider === 'anthropic'));
-    // При reviewer Neon арбитр Sol идёт первым, хотя общий порядок
-    // кандидатов ставил glm-direct раньше.
-    assert.equal(strict.arbiter.id, 'sol-direct');
-    assert.deepEqual(strict.arbiter.chain.map(entry => entry.id),
-      ['sol-direct', 'glm-direct']);
+    assert.equal(strict.arbiter.id, 'glm-direct');
+    assert.deepEqual(strict.arbiter.chain.map(entry => entry.id), ['glm-direct']);
 
     // Sol на паузе по квоте — не допустим, приоритизация не действует:
     // арбитром остаётся следующий L2-исполняемый кандидат.
@@ -740,12 +737,9 @@ test('resolveTriad strictL2: без reviewer Neon порядок арбитра 
     });
     const strict = resolveTriad(registry, { mode: 'balanced', now: NOW, strictL2: true });
     assert.equal(strict.reviewer.id, 'glm-direct');
-    // Reviewer не Neon: кандидатный порядок режима сохраняется, Sol
-    // искусственно не поднимается — первый допустимый arbiter Neon.
-    // claude-direct (сырой anthropic) отфильтрован механически.
     assert.equal(strict.arbiter.id, 'neon-direct');
     assert.deepEqual(strict.arbiter.chain.map(entry => entry.id),
-      ['neon-direct', 'sol-direct']);
+      ['neon-direct']);
   });
 });
 
@@ -799,7 +793,6 @@ test('toPipelineAllowlist: worker без фильтра, critic/arbiter толь
       { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' },
       { provider: 'google', model: 'gemini-4-neon' },
       { provider: 'glm', model: 'glm-5.3-flash' },
-      { provider: 'openai', model: 'gpt-6.2-sol' },
       { provider: 'acp-devin', model: 'claude-opus-5-5-medium' },
     ]);
     assert.ok(!allowlist.critic.some(spec => spec.provider === 'anthropic'));

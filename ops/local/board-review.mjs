@@ -8,7 +8,7 @@ import { requireWorkspaceSpace } from './check-workspace-space.mjs';
 
 const home = dirname(fileURLToPath(import.meta.url));
 const POLICIES = new Map([
-  ['openai/gpt-6.2-sol', 'review.pi.sol62.medium.v1'],
+  ['google/gemini-4-neon', 'review.pi.neon.medium.v1'],
   ['openai/gpt-6.3-astra', 'review.pi.astra63.medium.v1'],
 ]);
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;

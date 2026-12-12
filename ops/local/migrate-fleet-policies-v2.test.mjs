@@ -31,6 +31,7 @@ async function fixture(t) {
       arbiter: { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' },
       route: { worktree, repoId: id, checkProfile: 'unit', base: 'b'.repeat(40), finish: 'verified' },
       profiles: { unit: { branch: 'feat', checks: [{ argv: ['echo', old] }],
+        reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] },
         review: pi ? { provider: 'devin', model: 'swe-2-1-high', reasoningLevel: 'high' }
           : { provider: 'openai', model: old, reasoningLevel: 'medium' } } },
       routing: { allowlist: { worker: [{ provider: 'devin', model: 'gpt-6-2-astra-high' }] } },
@@ -189,4 +190,16 @@ test('dispatcher YAML binds nonmatching policy and state names to the approved p
   assert.equal((await runMigration([...args, '--rollback', '--apply'])).restored, 9);
   assert.deepEqual(await all(), policies);
   assert.deepEqual(await readdir(switches), [], 'admission remains stopped throughout');
+});
+
+test('HC panel preflight rejects an unenrolled ninth slot before installing any policy', async t => {
+  const { opts, slots, originals, all } = await fixture(t);
+  const last = JSON.parse(originals[8]);
+  last.profiles.unit.reviewPanel.preferredSecondarySeats = [
+    { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium' },
+  ];
+  await writeFile(slots[8].policy, JSON.stringify(last));
+  const before = await all();
+  await assert.rejects(migrateFleet({ ...opts, apply: true }), { reason: 'hc_reader_not_enrolled' });
+  assert.deepEqual(await all(), before);
 });

@@ -206,14 +206,9 @@ test('df-models check: половинчатая установка конфиг�
   }
 });
 
-test('df-models check: example-конфиг с самовосстанавливающейся паузой Sol валиден в устоявшемся состоянии', async () => {
+test('df-models check: example-конфиг без Sol валиден в устоявшемся состоянии', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'df-models-test-'));
   try {
-    // Канонический example: единственные L2-исполняемые кандидаты —
-    // deepseek-v4.1-flash (active) и gpt-6.2-sol (quota_paused с until).
-    // Пауза с until самовосстанавливается по расписанию и не является
-    // дефектом конфигурации: strictL2-тройка в устоявшемся состоянии
-    // полная, check обязан пройти независимо от текущей даты.
     for (const file of ['models-catalog.example.yaml', 'routing-policy.example.yaml']) {
       const target = file.replace('.example', '');
       await writeFile(join(dir, target),

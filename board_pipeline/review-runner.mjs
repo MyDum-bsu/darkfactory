@@ -13,7 +13,7 @@ import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
-import { retiredModelViolation } from './model-retirement.mjs';
+import { isSolReviewer, retiredModelViolation } from './model-retirement.mjs';
 import { astraEffort, isAstra } from './astra-responses.mjs';
 import { unpackExact } from './runtime.mjs';
 import { assertSnapshotLinksBounded, git, gitRaw, ReviewDenied, snapshotDigest,
@@ -402,7 +402,7 @@ export function fusionModelMeta(modelId) {
 }
 
 // Семейство по идентификатору исполнителя/критика. Строка вида 'acp-devin'
-// или 'openai/gpt-6.2-sol', либо объект { provider, model }. Пара
+// или 'openai/gpt-6.3-astra', либо объект { provider, model }. Пара
 // provider+model обязана состоять в одном семействе; противоречивая пара
 // и неизвестный id дают null → отказ review_unknown_family.
 function executorMeta(spec) {
@@ -1162,7 +1162,7 @@ function subscriptionPiCredential(credential) {
   return type === 'api_key' ? { type, key } : {};
 }
 
-// Legacy Pi/Sol ReviewPort on the hardened snapshot; VS-2 uses the Neon adapter.
+// Pi ReviewPort on the hardened snapshot; VS-2 uses the Neon adapter.
 export function isolatedPiReviewRunner({ journal, reviewContext, piRoot = join(homedir(), '.pi', 'agent'),
   prompt = '', image = REVIEW_IMAGE, timeoutMs, idleTimeoutMs = 180_000,
   maxWallMs = timeoutMs === undefined ? 1_800_000 : timeoutMs,
@@ -1257,7 +1257,7 @@ export function isolatedPiReviewRunner({ journal, reviewContext, piRoot = join(h
       }
       // Legacy OpenAI critics already reject pay-as-you-go api_key credentials
       // above (review_subscription_required); allow the provider's full egress
-      // endpoints so pi OAuth seats (e.g. openai/gpt-6.2-sol) can reach api.openai.com:443.
+      // endpoints so pi OAuth seats (e.g. openai/gpt-6.3-astra) can reach api.openai.com:443.
       const allow = PROVIDER_EGRESS.get(critic.provider);
       const env = { NODE_OPTIONS: '--require /tmp/pi-guard.cjs', PI_OFFLINE: '1',
         PI_ALLOW_CONNECT: allow.join(',') };
@@ -1431,6 +1431,11 @@ const PROVIDER_EGRESS = new Map([
 // — прямые pi-провайдеры из PROVIDER_EGRESS — как есть.
 // 'acp-devin' и прочие → null: адреса для них не выдумываются.
 export function runnerReviewSpec(spec) {
+  return isSolReviewer(spec) ? null : normalizeTransportSpec(spec);
+}
+
+// Read-only stages share transport normalization but have their own model policy.
+export function normalizeTransportSpec(spec) {
   if (retiredModelViolation(spec) || spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null;
   let { provider, model } = spec;
   if (provider === 'acp-devin' || provider === 'devin') {

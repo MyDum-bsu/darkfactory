@@ -20,8 +20,6 @@ import {
 } from './worker-selector.mjs';
 import { ReviewDenied } from './review-runner.mjs';
 
-import { SOL_ARBITER } from './review-policy.mjs';
-
 // Fusion spans Cognition and OpenAI. Pin the one-family fixture in cases
 // exercising independence from an OpenAI reviewer or arbiter.
 const COGNITION = { provider: 'acp-devin', model: 'swe-2-1-medium' };
@@ -149,12 +147,12 @@ test('гистерезис в active: недоказанный кандидат 
 });
 
 test('routeTriad: три роли разных семейств, частичная триада не применяется', () => {
-  const DEVIN = COGNITION, SOL = SOL_ARBITER;
+  const DEVIN = COGNITION, ASTRA = { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' };
   // Критик-замена: openai-модель в allowlist критиков ломает триаду с арбитром.
   const openaiCritic = { provider: 'openai', model: 'gpt-6.1-sol' };
   const badCriticJournal = Array.from({ length: 6 }, () => JSON.stringify({
     kind: 'attempt_summary', schema: 1,
-    models: { worker: DEVIN, critic: openaiCritic, arbiter: SOL },
+    models: { worker: DEVIN, critic: openaiCritic, arbiter: ASTRA },
     labels: { size: 'S', domain: 'backend' },
     rounds: { total: 2, rework: 1, pass: 1, arbitration: 0, open: 0, gates: { l2: 1 } },
     phases_ms: { total: 60000 }, outcome: 'done', open: false,
@@ -163,12 +161,12 @@ test('routeTriad: три роли разных семейств, частичн�
   const res = routeTriad({
     size: 'S', domain: 'backend',
     policy: policy('active', {
-      worker: [DEVIN, DS], critic: [NEON, openaiCritic], arbiter: [SOL] }),
+      worker: [DEVIN, DS], critic: [NEON, openaiCritic], arbiter: [ASTRA] }),
     scorecard,
-    base: { worker: DEVIN, critic: NEON, arbiter: SOL },
+    base: { worker: DEVIN, critic: NEON, arbiter: ASTRA },
   });
   // Критик: сильнейший кандидат — openai (ловит больше), но ломает триаду
-  // с арбитром SOL и пропускается; следующий в allowlist — NEON.
+  // с арбитром ASTRA и пропускается; следующий в allowlist — NEON.
   assert.equal(res.outcome, 'routed');
   assert.deepEqual(res.selected.critic, NEON);
   assert.equal(res.steps.critic.skipped[0].reason, 'triad_violation');
@@ -340,7 +338,7 @@ test('Opus 5.5 escalation: все три условия → anthropic; инач�
   // Семейство ревьюера независимо от воркера и критика триады.
   const fams = new Set([opus.family, workerFamily(DEVIN), workerFamily(NEON)]);
   assert.equal(fams.size, 3);
-  // Исчерпанная квота → детерминированный fallback Pi/Sol с явной причиной.
+  // Исчерпанная квота → детерминированный fallback Pi/Astra с явной причиной.
   const fb = selectEscalationReviewer({
     trigger: { dispute_rounds: 3 }, quota: { status: 'available', remaining: 0 }, triad });
   assert.equal(fb.outcome, 'fallback');
@@ -541,7 +539,7 @@ test('критик L2 только на провайдерах с реальны
   // acp-antigravity-acp (Neon-транспорт).
   const ok = normalizeRoutingPolicy(policy('active', {
     worker: [DEVIN],
-    critic: [NEON, { provider: 'pi', model: 'openai/gpt-6.2-sol' },
+    critic: [NEON, { provider: 'pi', model: 'openai/gpt-6.3-astra' },
       { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' }],
     arbiter: [SOL, { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' }] }));
   assert.equal(ok.allowlist.critic.length, 3);
@@ -593,12 +591,12 @@ test('телеметрия раннера матчит allowlist: runner-фор�
   assert.deepEqual(res.selected.critic, allowlistCritic);
 });
 
-test('Neon-критик без Sol-арбитра несовместим с acceptHeld — фильтрация и fallback (#1263 r4)', () => {
+test('Neon-критик без утверждённого арбитра несовместим с acceptHeld — фильтрация и fallback (#1263 r4)', () => {
   // Allowlist допускает Neon-критика и DeepSeek-арбитра, но acceptHeld
-  // требует Neon ⇒ Sol. Devin/Neon/DeepSeek не должен выходить из resolveTriad.
+  // требует Neon ⇒ утверждённый арбитр. Devin/Neon/DeepSeek не должен выходить из resolveTriad.
   const DEVIN = COGNITION;
   const dsArbiter = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
-  const solCritic = { provider: 'pi', model: 'openai/gpt-6.2-sol' };
+  const astraCritic = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
   const lines = [
     ...journal(DEVIN, 6),
     // Наблюдения за Neon-критиком и DS-арбитром в форме раннера.
@@ -610,19 +608,19 @@ test('Neon-критик без Sol-арбитра несовместим с acce
       phases_ms: { total: 60000 }, outcome: 'done', open: false })),
   ];
   const scorecard = aggregateScorecard(lines, { seed: [] });
-  // Действующая база (Devin/Sol-критик/DS-арбитр) допустима и совместима —
+  // Действующая база (Devin/Astra-критик/DS-арбитр) допустима и совместима —
   // откат есть куда, но несовместимая routed-триада не выходит.
   const res = resolveTriad({ size: 'S', domain: 'backend', scorecard,
-    policy: policy('active', { worker: [DEVIN], critic: [NEON, solCritic],
+    policy: policy('active', { worker: [DEVIN], critic: [NEON, astraCritic],
       arbiter: [dsArbiter] }),
-    base: { worker: DEVIN, critic: solCritic, arbiter: dsArbiter } });
+    base: { worker: DEVIN, critic: astraCritic, arbiter: dsArbiter } });
   // Кандидат-критик Neon доказан, но DS-арбитр с ним несовместим:
   // безопасный откат, а не Devin/Neon/DeepSeek.
   assert.equal(res.outcome, 'fallback', res.reason);
   assert.match(res.reason, /^route_active_rejected:/);
   assert.notDeepEqual(res.selected, { worker: DEVIN, critic: NEON, arbiter: dsArbiter });
 
-  // Несовместимая база (Neon + не-Sol арбитр) — явный rejected.
+  // Несовместимая база (Neon + неутверждённый арбитр) — явный rejected.
   const bad = resolveTriad({ size: 'S', domain: 'backend', scorecard,
     policy: policy('active', { worker: [DEVIN], critic: [NEON], arbiter: [dsArbiter] }),
     base: { worker: DEVIN, critic: NEON, arbiter: dsArbiter } });
@@ -630,7 +628,7 @@ test('Neon-критик без Sol-арбитра несовместим с acce
   assert.equal(bad.reason, 'route_base_acceptance_incompatible');
 });
 
-test('Neon без reasoningLevel в allowlist тоже требует Sol — Devin/Neon/DeepSeek не выходит (#1263 r5)', () => {
+test('Neon без reasoningLevel в allowlist тоже требует утверждённого арбитра — Devin/Neon/DeepSeek не выходит (#1263 r5)', () => {
   // Критик google-семейства БЕЗ reasoningLevel: isNeonReview его не видит,
   // но runner позже наследует 'medium' из профиля и acceptHeld отклонит
   // триаду. Селектор считает Neon-shaped ЛЮБОЙ google-семейный критик.
@@ -638,7 +636,7 @@ test('Neon без reasoningLevel в allowlist тоже требует Sol — De
   const agyNeon = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' };
   const DEVIN = COGNITION;
   const dsArbiter = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
-  const solCritic = { provider: 'pi', model: 'openai/gpt-6.2-sol' };
+  const astraCritic = { provider: 'pi', model: 'openai/gpt-6.3-astra' };
   for (const critic of [neonNoLevel, agyNeon]) {
     const lines = [
       ...journal(DEVIN, 6),
@@ -651,9 +649,9 @@ test('Neon без reasoningLevel в allowlist тоже требует Sol — De
     ];
     const scorecard = aggregateScorecard(lines, { seed: [] });
     const res = resolveTriad({ size: 'S', domain: 'backend', scorecard,
-      policy: policy('active', { worker: [DEVIN], critic: [critic, solCritic],
+      policy: policy('active', { worker: [DEVIN], critic: [critic, astraCritic],
         arbiter: [dsArbiter] }),
-      base: { worker: DEVIN, critic: solCritic, arbiter: dsArbiter } });
+      base: { worker: DEVIN, critic: astraCritic, arbiter: dsArbiter } });
     assert.equal(res.outcome, 'fallback', `${critic.provider}: ${res.reason}`);
     assert.match(res.reason, /^route_active_rejected:/);
     assert.notDeepEqual(res.selected,

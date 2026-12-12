@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { hostAgyTransport } from './agy-transport.mjs';
-import { defaultReviewRoles, NEON_CRITIC, NEON_PI_ARBITER, OPUS_ARBITER, PI_SOL_CRITIC,
+import { defaultReviewRoles, NEON_CRITIC, NEON_PI_ARBITER, OPUS_ARBITER, DEVIN_OPUS_CRITIC,
   SOL_ARBITER } from './review-policy.mjs';
 import { operatorReviewSetup } from './review-setup.mjs';
 
@@ -12,6 +12,7 @@ const KEYRING = '/org/freedesktop/secrets/collection/login/0';
 const BB = { provider: 'acp-devin', model: 'swe-2-high' };
 const NEON = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium', skills: ['logika'] };
 const PI_SOL = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const PI_REVIEW = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 
 const policyOf = (review, extra = {}) => ({
   bb: BB,
@@ -29,18 +30,18 @@ async function skillFiles(t) {
 }
 
 // Board #1666 DF-OPS-1.5: дефолтный профиль (модель не закреплена) выбирает
-// Neon medium + Sol-арбитр только при зачисленном DF_AGY_KEYRING_ITEM.
-test('дефолтный профиль: keyring зачислен — Neon medium primary + Sol-арбитр', async t => {
+// Neon medium + Opus-арбитр только при зачисленном DF_AGY_KEYRING_ITEM.
+test('дефолтный профиль: keyring зачислен — Neon medium primary + Opus-арбитр', async t => {
   const skillPath = await skillFiles(t);
   const env = { DF_AGY_KEYRING_ITEM: KEYRING };
-  assert.deepEqual(defaultReviewRoles(env), { critic: NEON_CRITIC, arbiter: SOL_ARBITER });
+  assert.deepEqual(defaultReviewRoles(env), { critic: NEON_CRITIC, arbiter: OPUS_ARBITER });
   // Профиль без review: дефолт выбирает Neon и наследует допустимую
   // операторскую привязку навыка из reviewSkillFiles.
   const setup = await operatorReviewSetup(
     policyOf(undefined, { reviewSkillFiles: { logika: skillPath } }), { env });
   assert.equal(setup.neon, true);
   assert.deepEqual(setup.critic, { ...NEON_CRITIC, skills: ['logika'] });
-  assert.deepEqual(setup.arbiter, SOL_ARBITER);
+  assert.deepEqual(setup.arbiter, OPUS_ARBITER);
   assert.deepEqual(setup.skillPaths, [skillPath]);
   // Явный список навыков в review сильнее дефолта.
   const pinned = await operatorReviewSetup(policyOf({ skills: ['logika'] },
@@ -52,22 +53,22 @@ test('дефолтный профиль: keyring зачислен — Neon mediu
     /Invalid review skill binding/);
 });
 
-// Без keyring тот же дефолтный профиль остаётся Pi/Sol L2 с Neon-арбитром
+// Без keyring тот же дефолтный профиль остаётся Devin Opus L2 с Neon-арбитром
 // через pi-egress — ослабления или молчаливого Neon нет.
-test('дефолтный профиль: keyring не зачислен — Pi/Sol L2 + Neon pi-арбитр', async t => {
+test('дефолтный профиль: keyring не зачислен — Devin Opus L2 + Neon pi-арбитр', async t => {
   const skillPath = await skillFiles(t);
   for (const env of [{}, { DF_AGY_KEYRING_ITEM: '' }, { DF_AGY_KEYRING_ITEM: '   ' }]) {
-    assert.deepEqual(defaultReviewRoles(env), { critic: PI_SOL_CRITIC, arbiter: NEON_PI_ARBITER });
+    assert.deepEqual(defaultReviewRoles(env), { critic: DEVIN_OPUS_CRITIC, arbiter: NEON_PI_ARBITER });
     const policy = policyOf({ skills: ['logika'] }, { reviewSkillFiles: { logika: skillPath } });
     const setup = await operatorReviewSetup(policy, { env });
     assert.equal(setup.neon, false);
-    assert.deepEqual(setup.critic, { ...PI_SOL_CRITIC, skills: ['logika'] });
+    assert.deepEqual(setup.critic, { ...DEVIN_OPUS_CRITIC, skills: ['logika'] });
     assert.deepEqual(setup.arbiter, NEON_PI_ARBITER);
   }
-  // Профиль вообще без review — тот же Pi/Sol дефолт.
+  // Профиль вообще без review — тот же Devin Opus дефолт.
   const setup = await operatorReviewSetup(policyOf(), { env: {} });
   assert.equal(setup.neon, false);
-  assert.deepEqual(setup.critic, PI_SOL_CRITIC);
+  assert.deepEqual(setup.critic, DEVIN_OPUS_CRITIC);
   assert.deepEqual(setup.arbiter, NEON_PI_ARBITER);
 });
 
@@ -97,13 +98,8 @@ test('явный Neon без keyring — fail-closed agy_keyring_item_not_enroll
   }
 });
 
-// Явный legacy Pi/Sol без keyring — прежний допуск без изменений; арбитр
-// по умолчанию — третье семейство (Neon через pi), не конфликтный Sol.
-test('явный Pi/Sol без keyring допускается', async () => {
-  const setup = await operatorReviewSetup(policyOf(PI_SOL), { env: {} });
-  assert.equal(setup.neon, false);
-  assert.deepEqual(setup.critic, PI_SOL);
-  assert.deepEqual(setup.arbiter, NEON_PI_ARBITER);
+test('explicit Sol review is forbidden even without a keyring', async () => {
+  await assert.rejects(operatorReviewSetup(policyOf(PI_SOL), { env: {} }), /sol_reviewer_forbidden/);
 });
 
 // Board #1666 DF-OPS-1.5 r2: pinAttemptTriad — триада попытки поверх
@@ -117,16 +113,16 @@ const ALLOWLIST_NEON = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon'
 
 test('pinAttemptTriad: выбранный роутингом Neon наследует навыки допуска', () => {
   const routed = { outcome: 'routed', plan: [BB],
-    selected: { worker: BB, critic: ALLOWLIST_NEON, arbiter: SOL_ARBITER } };
-  const pinned = pinAttemptTriad({ routed, reviewSetup: { critic: { ...NEON_CRITIC, skills: ['logika'] }, arbiter: SOL_ARBITER },
+    selected: { worker: BB, critic: ALLOWLIST_NEON, arbiter: OPUS_ARBITER } };
+  const pinned = pinAttemptTriad({ routed, reviewSetup: { critic: { ...NEON_CRITIC, skills: ['logika'] }, arbiter: OPUS_ARBITER },
     env: { DF_AGY_KEYRING_ITEM: KEYRING } });
   assert.deepEqual(pinned.critic, { ...ALLOWLIST_NEON, skills: ['logika'] });
-  assert.deepEqual(pinned.arbiter, SOL_ARBITER);
+  assert.deepEqual(pinned.arbiter, OPUS_ARBITER);
   assert.deepEqual(pinned.plan, [BB]);
   // Собственный список навыков у выбранного критика сильнее привязки setup.
   const own = { ...ALLOWLIST_NEON, skills: ['logika'] };
-  assert.deepEqual(pinAttemptTriad({ routed: { ...routed, selected: { worker: BB, critic: own, arbiter: SOL_ARBITER } },
-    reviewSetup: { critic: { ...NEON_CRITIC, skills: ['chukovsky'] }, arbiter: SOL_ARBITER },
+  assert.deepEqual(pinAttemptTriad({ routed: { ...routed, selected: { worker: BB, critic: own, arbiter: OPUS_ARBITER } },
+    reviewSetup: { critic: { ...NEON_CRITIC, skills: ['chukovsky'] }, arbiter: OPUS_ARBITER },
     env: { DF_AGY_KEYRING_ITEM: KEYRING } }).critic, own);
 });
 
@@ -134,19 +130,19 @@ test('pinAttemptTriad: явный Neon без keyring — fail-closed до spawn
   // Скоркард выбирает DeepSeek, но подмена явно закреплённого Neon без
   // зачисленного DF_AGY_KEYRING_ITEM не допускается.
   const routed = { outcome: 'routed', plan: [BB],
-    selected: { worker: BB, critic: DEEPSEEK, arbiter: SOL_ARBITER } };
-  const reviewSetup = { critic: { ...NEON_CRITIC, skills: ['logika'] }, arbiter: SOL_ARBITER };
+    selected: { worker: BB, critic: DEEPSEEK, arbiter: OPUS_ARBITER } };
+  const reviewSetup = { critic: { ...NEON_CRITIC, skills: ['logika'] }, arbiter: OPUS_ARBITER };
   assert.deepEqual(pinAttemptTriad({ routed, reviewSetup, env: {} }),
     { outcome: 'rejected', reason: 'agy_keyring_item_not_enrolled' });
   // Выбранный роутингом Neon без keyring — тот же отказ до spawn.
-  assert.deepEqual(pinAttemptTriad({ routed: { ...routed, selected: { worker: BB, critic: ALLOWLIST_NEON, arbiter: SOL_ARBITER } },
+  assert.deepEqual(pinAttemptTriad({ routed: { ...routed, selected: { worker: BB, critic: ALLOWLIST_NEON, arbiter: OPUS_ARBITER } },
     reviewSetup, env: { DF_AGY_KEYRING_ITEM: '' } }),
     { outcome: 'rejected', reason: 'agy_keyring_item_not_enrolled' });
   // С keyring явный Neon допускается; незачисленный Neon не блокирует
-  // legacy Pi/Sol-маршрут.
-  const piSetup = { critic: PI_SOL, arbiter: NEON_PI_ARBITER };
+  // legacy Pi/Astra-маршрут.
+  const piSetup = { critic: PI_REVIEW, arbiter: NEON_PI_ARBITER };
   assert.equal(pinAttemptTriad({ routed: { outcome: 'routed', plan: [BB],
-      selected: { worker: BB, critic: PI_SOL, arbiter: NEON_PI_ARBITER } },
+      selected: { worker: BB, critic: PI_REVIEW, arbiter: NEON_PI_ARBITER } },
     reviewSetup: piSetup, env: {} }).critic.provider, 'openai');
   assert.equal(pinAttemptTriad({ routed: { outcome: 'rejected', reason: 'x' }, reviewSetup: piSetup, env: {} }).outcome, 'rejected');
 });
@@ -230,27 +226,21 @@ test('OpenAI-воркер + Neon-критик + Opus-арбитр допуска
     policyOf(NEON, { arbiter: OPUS_ARBITER, reviewSkillFiles: { logika: skillPath } }), { env });
   assert.equal(cognition.neon, true);
   assert.deepEqual(cognition.arbiter, OPUS_ARBITER);
-  // Прежнее поведение сохраняется: cognition-воркер + Neon + Sol проходит.
-  const legacy = await operatorReviewSetup(
-    policyOf(NEON, { arbiter: SOL_ARBITER, reviewSkillFiles: { logika: skillPath } }), { env });
-  assert.deepEqual(legacy.arbiter, SOL_ARBITER);
+  await assert.rejects(operatorReviewSetup(
+    policyOf(NEON, { arbiter: SOL_ARBITER, reviewSkillFiles: { logika: skillPath } }), { env }),
+    /sol_reviewer_forbidden/);
 });
 
-test('OpenAI-воркер + Neon-критик + Sol-арбитр отклоняется: arbiter_family_not_independent', async t => {
+test('OpenAI-воркер + Neon-критик + Sol-арбитр отклоняется: sol_reviewer_forbidden', async t => {
   const skillPath = await skillFiles(t);
   const env = { DF_AGY_KEYRING_ITEM: KEYRING };
-  // Явно закреплённый Sol-арбитр — тот же отказ, что и до допуска Opus:
-  // семейство openai совпадает с семейством исполнителя.
   for (const arbiter of [SOL_ARBITER, { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'high' }]) {
     const policy = policyOf(NEON, { bb: PI_ASTRA, arbiter, reviewSkillFiles: { logika: skillPath } });
     await assert.rejects(operatorReviewSetup(policy, { env }),
-      e => e.reason === 'arbiter_family_not_independent');
+      /sol_reviewer_forbidden/);
   }
-  // Дефолтный (незакреплённый) арбитр Neon-маршрута — Sol: для OpenAI-воркера
-  // он отклоняется той же независимостью триады, молчаливого ослабления нет.
   const unpinned = policyOf(NEON, { bb: PI_ASTRA, reviewSkillFiles: { logika: skillPath } });
-  await assert.rejects(operatorReviewSetup(unpinned, { env }),
-    e => e.reason === 'arbiter_family_not_independent');
+  assert.deepEqual((await operatorReviewSetup(unpinned, { env })).arbiter, OPUS_ARBITER);
 });
 
 test('Neon-маршрут: неутверждённый арбитр отклоняется прежней ошибкой допуска', async t => {
@@ -274,7 +264,7 @@ test('Neon-маршрут: неутверждённый арбитр откло�
     for (const bb of [BB, PI_ASTRA]) {
       const policy = policyOf(NEON, { bb, arbiter, reviewSkillFiles: { logika: skillPath } });
       await assert.rejects(operatorReviewSetup(policy, { env }),
-        /Neon requires a subject-bound queue route, fingerprinted policy and Sol arbiter/);
+        /Neon requires a subject-bound queue route, fingerprinted policy and an approved arbiter/);
     }
   }
 });

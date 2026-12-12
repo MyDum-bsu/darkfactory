@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { acceptHeld } from './acceptance.mjs';
 import { advance } from './controller.mjs';
-import { NEON_PI_ARBITER, PI_SOL_CRITIC } from './review-policy.mjs';
+import { NEON_PI_ARBITER } from './review-policy.mjs';
 import * as ws from './worker-selector.mjs';
 import { nativeBoardPort } from './native-board.mjs';
 import { buildSubject, subjectDigest } from './subject.mjs';
@@ -19,7 +19,7 @@ import { loadSdk } from './sdk.mjs';
 import { worktreeInspector } from './runtime.mjs';
 import { tamperGate } from './tamper-gate.mjs';
 
-const REVIEW = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const REVIEW = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 const SPEC = 'a'.repeat(64);
 const POLICY_DIGEST = 'b'.repeat(64);
 const REPO = 'darkfactory-vs1-fixture';
@@ -282,7 +282,7 @@ test('четыре L2 REWORK на реальном vb serve — l2_rework_limit_
           excerpt: `defect at ${binding.candidate_sha.slice(0, 8)}` }),
       } });
     },
-    workerSelector: { ...ws, critic: PI_SOL_CRITIC, arbiter: NEON_PI_ARBITER,
+    workerSelector: { ...ws, critic: REVIEW, arbiter: NEON_PI_ARBITER,
       selectWorker: () => [ws.NARROW_RESERVE_PI],
       arbitrate: async () => { effects.arbitrations++; return { decision: 'escalate_owner', question: 'q' }; } },
   };

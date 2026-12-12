@@ -7,7 +7,7 @@
     },
     "reviewer": {
       "provider": "pi",
-      "model": "openai/gpt-6.2-sol",
+      "model": "google/gemini-4-neon",
       "reasoningLevel": "medium"
     },
     "localFlash": {

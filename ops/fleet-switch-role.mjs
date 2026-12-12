@@ -13,7 +13,7 @@ import {
   policyFileDigests,
   validatePolicyContract,
 } from '../board_pipeline/config-compiler.mjs';
-import { retiredModelViolation } from '../board_pipeline/model-retirement.mjs';
+import { isSolReviewer, retiredModelViolation } from '../board_pipeline/model-retirement.mjs';
 import { astraEffort, isAstra } from '../board_pipeline/astra-responses.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { isDevinArbiter, isDevinReview } from '../board_pipeline/review-policy.mjs';
@@ -38,14 +38,10 @@ function defaultReasoningFor(role, spec) {
     if (criticNorm?.reasoningLevel) {
       return { provider: criticNorm.provider, model: criticNorm.model, reasoningLevel: criticNorm.reasoningLevel };
     }
-    if (spec.provider === 'openai' && spec.model === 'gpt-6.2-sol') {
-      return { ...spec, reasoningLevel: 'medium' };
-    }
     if (spec.provider === 'zcode' && spec.model === 'glm-5.3-flash') return { ...spec, reasoningLevel: 'medium' };
     if (spec.provider === 'opencode-go' && spec.model === 'deepseek-v4.1-flash') return { ...spec, reasoningLevel: 'high' };
     return spec;
   }
-  if (spec.provider === 'openai' && spec.model === 'gpt-6.2-sol') return { ...spec, reasoningLevel: 'medium' };
   if (spec.provider === 'agy' && spec.model === 'claude-opus-5.5') return { ...spec, reasoningLevel: 'medium' };
   if (spec.provider === 'google' && spec.model === 'gemini-4-neon') return { ...spec, reasoningLevel: 'high' };
   return spec;
@@ -75,6 +71,7 @@ export function parseRoleSpec(raw, role) {
   if (!nonempty(spec.provider) || !nonempty(spec.model)) fail('role_spec_invalid');
   if (spec.reasoningLevel !== undefined && !nonempty(spec.reasoningLevel)) fail('role_spec_invalid');
   if (retiredModelViolation(spec)) fail('model_retired');
+  if (role !== 'worker' && isSolReviewer(spec)) fail('sol_reviewer_forbidden');
   return defaultReasoningFor(role, spec);
 }
 

@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseDocument } from 'yaml';
+import { isSolReviewer } from './model-retirement.mjs';
 import { opencodeGoPolicyViolation, retiredProviderViolation, workerFamily } from './worker-selector.mjs';
 import { fusionModelMeta } from './review-runner.mjs';
 import { APPROVED_DEVIN_CRITICS } from './review-policy.mjs';
@@ -94,14 +95,16 @@ function sidekickSafeReader(spec) {
 }
 
 export function assertPolicyModelMatrix({ cli, policy, registry }) {
-  function check(where, spec) {
+  function check(where, spec, role = 'reader') {
     if (spec === undefined) return;
     const reason = modelViolation(spec);
     if (reason) throw new Error(`${reason}:${where}`);
-    if (!isApprovedModel(spec, registry)) throw new Error(`model_not_approved:${where}`);
+    if (!isApprovedModel(spec, registry) || (role !== 'worker' && isSolReviewer(spec))) {
+      throw new Error(`model_not_approved:${where}`);
+    }
   }
-  check('cli', cli);
-  check('policy.bb', policy?.bb);
+  check('cli', cli, 'worker');
+  check('policy.bb', policy?.bb, 'worker');
   // A known review model is not necessarily an enrolled startup worker.
   // Reuse the controller's admission predicate rather than copying its list.
   if (policy?.bb !== undefined && !isApprovedWorker(policy.bb)) throw new Error('model_not_approved:policy.bb');
@@ -126,7 +129,7 @@ export function assertPolicyModelMatrix({ cli, policy, registry }) {
     if (!['worker', 'critic', 'arbiter'].includes(role) || !Array.isArray(entries)) {
       throw new Error(`model_allowlist_invalid:${role}`);
     }
-    for (const entry of entries) check(`routing.allowlist.${role}`, entry ?? null);
+    for (const entry of entries) check(`routing.allowlist.${role}`, entry ?? null, role);
   }
   // Runtime allowlists are independent pools. Its scalar family check already
   // excludes the lead, but cannot express a conditional sidekick exclusion.
@@ -418,12 +421,12 @@ function publicEntry(entry, status, index, rank, quota) {
 // неисполняема, как и нестроковый/отсутствующий provider или не-объект.
 // Harness 'pi' сам egress не несёт: как в runnerReviewSpec, исполняемость
 // определяет вложение 'provider/model' — первый сегмент модели в нижнем
-// регистре обязан быть провайдером с egress ('pi/openai/gpt-6.2-sol'
+// регистре обязан быть провайдером с egress ('pi/openai/gpt-6.3-astra'
 // исполняем, 'pi/anthropic/claude-opus-5.5' и pi-запись без вложения —
 // нет). Вырожденные вложения-харнессы без собственного egress
 // консервативно отфильтровываются — fail-safe направление.
 export function isL2RunnableEntry(entry) {
-  if (retiredProviderViolation(entry)) return false;
+  if (retiredProviderViolation(entry) || isSolReviewer(entry)) return false;
   if (!isRecord(entry) || typeof entry.provider !== 'string') return false;
   if (entry.provider === 'pi') {
     if (typeof entry.model !== 'string') return false;
@@ -439,16 +442,6 @@ export function isL2RunnableEntry(entry) {
   return L2_RUNNABLE_SET.has(entry.provider);
 }
 
-// Закреплённая пара дефолтного контура (review-policy NEON_CRITIC /
-// SOL_ARBITER): модель сопоставляется по финальному сегменту, чтобы обе
-// формы записи — прямой провайдер ('google', 'gemini-4-neon') и вложение
-// харнесса ('pi', 'openai/gpt-6.2-sol') — узнавались одинаково.
-const finalModelSegment = model => typeof model === 'string'
-  ? model.slice(model.lastIndexOf('/') + 1) : '';
-const isNeonEntry = entry => entry?.family === 'google' &&
-  finalModelSegment(entry?.model) === 'gemini-4-neon';
-const isSolEntry = entry => entry?.family === 'openai' &&
-  finalModelSegment(entry?.model) === 'gpt-6.2-sol';
 
 // Ordinary catalog models carry one family; Fusion occupies two seats for
 // independence purposes even though its public family is always the lead.
@@ -483,6 +476,7 @@ export function resolveRoleChain(registry, role, {
   candidates.forEach((id, index) => {
     const entry = registry.modelById.get(id);
     if (!entry || isForbiddenModel(entry)) return;
+    if (['reviewer', 'arbiter', 'ux_critic'].includes(role) && isSolReviewer(entry)) return;
     const quota = quotaForEntry(quotas, entry);
     const status = effectiveStatus(entry, now, quota);
     if (status === 'disabled' || status === 'quota_paused') return;
@@ -563,18 +557,6 @@ export function resolveTriad(registry, { mode, now = new Date(), quotas, strictL
   const coderCandidate = chosen.coder;
   const reviewerCandidate = chosen.reviewer;
 
-  // Закреплённая пара дефолтного контура: при reviewer Neon арбитр Sol
-  // идёт первым в цепочке арбитра, если он вообще допустим (прошёл
-  // фильтры статуса, квоты, стоимости и кросс-семейных исключений), —
-  // независимо от общего порядка кандидатов режима.
-  if (strictL2 && reviewerCandidate && isNeonEntry(reviewerCandidate) &&
-      chosen.arbiterChain.length > 1) {
-    const solIndex = chosen.arbiterChain.findIndex(isSolEntry);
-    if (solIndex > 0) {
-      chosen.arbiterChain = [chosen.arbiterChain[solIndex],
-        ...chosen.arbiterChain.filter((_, index) => index !== solIndex)];
-    }
-  }
 
   return Object.freeze({
     coder: coderCandidate ? selection([coderCandidate,

@@ -54,7 +54,7 @@ async function policyFixture(t, extra = {}) {
     reviewGate,
     reviewSkillFiles: { logika: skill },
     bb: { provider: 'acp-devin', model: 'swe-2-1-high', project: 'proj_demo', permissionMode: 'full' },
-    arbiter: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' },
+    arbiter: { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' },
     route: { worktree: wt, base: 'a'.repeat(40), repoId: 'demo', policyVersion: 1, checkProfile: 'unit', finish: 'verified' },
     profiles: {
       unit: {
@@ -221,9 +221,7 @@ test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routi
   assert.deepEqual(mod.parseRoleSpec('devin/claude-opus-5-5-high', 'critic'), {
     provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high',
   });
-  assert.deepEqual(mod.parseRoleSpec('openai/gpt-6.2-sol', 'critic'), {
-    provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium',
-  });
+  assert.throws(() => mod.parseRoleSpec('openai/gpt-6.2-sol', 'critic'), /sol_reviewer_forbidden/);
   assert.deepEqual(mod.parseRoleSpec('zcode/glm-5.3-flash', 'critic'), {
     provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'medium',
   });
@@ -233,9 +231,7 @@ test('fleet-switch-role covers parseRoleSpec variants, --upgrade-v2 with --routi
   assert.deepEqual(mod.parseRoleSpec('agy/claude-opus-5.5', 'arbiter'), {
     provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium',
   });
-  assert.deepEqual(mod.parseRoleSpec('openai/gpt-6.2-sol@high', 'arbiter'), {
-    provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'high',
-  });
+  assert.throws(() => mod.parseRoleSpec('openai/gpt-6.2-sol@high', 'arbiter'), /sol_reviewer_forbidden/);
   assert.deepEqual(mod.parseRoleSpec('{"provider":"google","model":"gemini-4-neon"}', 'arbiter'), {
     provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high',
   });

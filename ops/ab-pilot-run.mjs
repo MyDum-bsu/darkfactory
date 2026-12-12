@@ -14,7 +14,7 @@ const SOURCE = join(import.meta.dirname, '..');
 const BASE = '6872d3cbb23aa90908a8f530671816a3620ff972';
 const WORKER = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
 const CRITIC = { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium', skills: ['logika'] };
-const ARBITER = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const ARBITER = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const trim = async (cmd, args, opts) => (await exec(cmd, args, opts)).stdout.trim();
 

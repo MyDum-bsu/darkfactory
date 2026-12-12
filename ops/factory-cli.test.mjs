@@ -234,7 +234,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
       brief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'prof' },
       profiles: { prof: { proofTests: ['a.test.mjs'],
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' } } },
     }));
     const plan = await buildEnqueuePlan({ ...baseValues(), 'policy-digest': undefined,
@@ -251,7 +251,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await writeFile(policyFile, JSON.stringify({
       brief: innerBrief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'p' },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium' } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),
@@ -262,7 +262,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await writeFile(policyFile, JSON.stringify({
       brief: innerBrief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'p', worktree: wt },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium' } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),
@@ -272,7 +272,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'p', worktree: wt },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium' } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),
@@ -309,7 +309,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
       brief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'prof', worktree: wt },
       profiles: { prof: { proofTests: ['a.test.mjs'],
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' } } },
       handoffDir: cliInbox }));
     const storePlan = await buildEnqueuePlan({ ...baseValues(),
@@ -329,7 +329,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     // от DF_AGY_KEYRING_ITEM окружения оператора.
     const pinnedReview = { route: { checkProfile: 'prof', worktree: wt },
       profiles: { prof: { proofTests: ['a.test.mjs'],
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' } } } };
     for (const embedded of [
       { decisionLedger: wtLedger },
@@ -416,7 +416,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     // закреплённых в политике.
     const noWtReview = { route: { checkProfile: 'prof' },
       profiles: { prof: { proofTests: ['a.test.mjs'],
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' } } } };
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate, ...noWtReview,
@@ -505,7 +505,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await writeFile(innerPolicy, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'p', worktree: wt },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium' } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),
@@ -546,7 +546,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate, reviewSkillFiles: { logika: skill },
       route: { checkProfile: 'p', worktree: wt },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium', skills: ['logika'] } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),
@@ -557,7 +557,7 @@ test('enqueue: --policy вычисляет закреплённый policy_diges
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: gate,
       route: { checkProfile: 'p', worktree: extAlias },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium' } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),
@@ -588,7 +588,7 @@ test('enqueue: policy.policyDigest закреплён и сверяется с -
       brief, reviewPrompt, reviewGate: gate, policyDigest: digest,
       route: { checkProfile: 'prof' },
       profiles: { prof: { proofTests: ['a.test.mjs'],
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' } } },
     }));
     await write(HEX);
@@ -754,7 +754,7 @@ test('run: запрещённая модель в CLI, критике, арби�
     // Кандидат в routing.allowlist.critic с активным роутингом — тот же запрет.
     const routed = { ...policySpec(wt),
       routing: { mode: 'active', allowlist: {
-        critic: [{ provider: 'openai', model: 'gpt-6.2-sol' },
+        critic: [{ provider: 'openai', model: 'gpt-6.3-astra' },
           { provider: 'openai', model: 'gpt-6.1-terra' }] } } };
     const f3 = await withPolicy(dir, routed);
     await assert.rejects(() => runPlan(runValues(f3, 's')),
@@ -1548,7 +1548,7 @@ test('enqueue: явный --vb через симлинк отклоняется,
     await writeFile(policyFile, JSON.stringify({
       brief, reviewPrompt, reviewGate: join(gateDir, 'board-review.mjs'),
       route: { checkProfile: 'p', worktree: wtFile },
-      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.2-sol',
+      profiles: { p: { review: { provider: 'openai', model: 'gpt-6.3-astra',
         reasoningLevel: 'medium' } } },
     }));
     await assert.rejects(() => buildEnqueuePlan({ ...baseValues(),

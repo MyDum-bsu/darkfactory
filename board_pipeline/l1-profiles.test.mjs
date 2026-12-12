@@ -735,7 +735,7 @@ test('enqueue: l1Profile политики валидируется и сверя
       // проверок L1 — фикстура обязана быть независима от окружения.
       arbiter: { provider: 'google', model: 'gemini-4-neon' },
       profiles: { prof: { l1Profile: l1,
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' } } },
     }));
     await write('python-node');
@@ -763,7 +763,7 @@ test('enqueue: l1Profile политики валидируется и сверя
       route: { checkProfile: 'prof' },
       arbiter: { provider: 'google', model: 'gemini-4-neon' },
       profiles: { prof: {
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' },
         checks: [{ l1Profile: l1, argv: ['npm', 'test'], cwd: '.',
           timeoutMs: 1000 }] } },
@@ -788,7 +788,7 @@ test('enqueue: l1Profile политики валидируется и сверя
       route: { checkProfile: 'prof' },
       arbiter: { provider: 'google', model: 'gemini-4-neon' },
       profiles: { prof: {
-        review: { provider: 'openai', model: 'gpt-6.2-sol',
+        review: { provider: 'openai', model: 'gpt-6.3-astra',
           reasoningLevel: 'medium' },
         check: { l1Profile: l1, argv: ['npm', 'test'], cwd: '.',
           timeoutMs: 1000 } } },

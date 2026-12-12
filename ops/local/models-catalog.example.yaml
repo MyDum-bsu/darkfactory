@@ -91,12 +91,11 @@ models:
     provider: pi
     model: openai/gpt-6.2-sol
     family: openai
-    status: quota_paused
+    status: disabled
     cost_tier: subscription
-    until: "2026-11-27"
-    capabilities: [code, reasoning, review]
+    capabilities: [code, reasoning]
     quota_source: manual
-    notes: Sol временно на паузе по квоте; автоматически возвращается после until.
+    notes: Disabled for routing. Never use for L2 review.
 
   - id: glm-5.3-flash
     provider: zcode

@@ -8,7 +8,7 @@ import test from 'node:test';
 import { hcReviewerArguments, parseReviewOutcome, prepareReview } from './board-review.mjs';
 
 const sha = '1'.repeat(40);
-const preset = { provider: 'pi', model: 'openai/gpt-6.2-sol', reasoningLevel: 'medium' };
+const preset = { provider: 'pi', model: 'google/gemini-4-neon', reasoningLevel: 'medium' };
 const request = { task: '66', source: 'df-66-0123456789', sha };
 const sessionId = '12345678-0123-4567-8901-123456789012';
 const job = () => ({ ...prepareReview(request, preset), spaceId: 'space-one', worktree: '/repo',
@@ -21,7 +21,7 @@ function evidence(j, text = 'REVIEW_OK', { model = j.preset.model.split('/')[1],
     { type: 'session', id: sessionId, cwd: j.worktree },
     { type: 'thinking_level_change', id: 'deadbeef', parentId: null, thinkingLevel: effort },
     { type: 'message', id: 'feedface', parentId: 'deadbeef', message: { role: 'user' } },
-    { type: 'message', id: 'cafebabe', parentId: 'feedface', message: { role: 'assistant', provider: 'openai',
+    { type: 'message', id: 'cafebabe', parentId: 'feedface', message: { role: 'assistant', provider: j.preset.model.split('/')[0],
       model, stopReason: 'stop', content: [{ type: 'text', text }] } },
   ] };
   const digest = createHash('sha256').update(JSON.stringify(observed.session)).digest('base64url');
@@ -29,7 +29,7 @@ function evidence(j, text = 'REVIEW_OK', { model = j.preset.model.split('/')[1],
 }
 
 test('reject Codex or a 6.1 request before producing any spawn arguments', () => {
-  assert.throws(() => prepareReview({...request,provider:'codex',model:'gpt-6.1-sol'},preset), /review.*pi.*6\.2/i);
+  assert.throws(() => prepareReview({...request,provider:'codex',model:'gpt-6.1-sol'},preset), /review.*pi.*neon/i);
   assert.throws(() => prepareReview(request,{...preset,model:'openai/gpt-6.1-sol'}), /preset/i);
 });
 
@@ -38,7 +38,7 @@ test('the one valid route pins provider, model, effort and environment', () => {
   const args = hcReviewerArguments(j);
   assert.equal(args[args.indexOf('--cwd') + 1], j.worktree);
   assert.ok(args.includes('run-pi'));
-  assert.equal(args[args.indexOf('--model') + 1], 'openai/gpt-6.2-sol');
+  assert.equal(args[args.indexOf('--model') + 1], 'google/gemini-4-neon');
   assert.equal(args[args.indexOf('--thinking') + 1], 'medium');
   assert.equal(args[args.indexOf('--tools') + 1], 'read,grep,find,ls');
   assert.ok(args.includes('--no-approve'));
@@ -50,15 +50,15 @@ test('the one valid route pins provider, model, effort and environment', () => {
 test('accepts real runtime metadata only when it matches the pinned route and SHA', () => {
   const j = job();
   const proof = parseReviewOutcome(j, evidence(j));
-  assert.equal(proof.actual.provider,'openai');
-  assert.equal(proof.actual.model,'gpt-6.2-sol');
+  assert.equal(proof.actual.provider,'google');
+  assert.equal(proof.actual.model,'gemini-4-neon');
   assert.equal(proof.actual.reasoningLevel,'medium');
   assert.equal(proof.verdict,'REVIEW_OK');
   assert.equal(proof.sha,sha);
   assert.equal(proof.task, request.task);
 });
 
-test('requested 6.2 cannot hide actual 6.1, missing effort or a different checkpoint', () => {
+test('requested Neon cannot hide actual 6.1, missing effort or a different checkpoint', () => {
   const j = job();
   // Even an internally consistent completion stamp cannot authorize route drift.
   assert.throws(() => parseReviewOutcome(j, evidence(j, 'REVIEW_OK', { model: 'gpt-6.1-sol' })), /runtime route/);
@@ -118,7 +118,7 @@ test('receipt comes from the bound final native checkpoint, deterministically fo
     assert.equal(proof.sessionId, sessionId);
     assert.equal(proof.criticTerminal, 't7');
     assert.equal(proof.checkpoint, 'cafebabe');
-    assert.deepEqual(proof.actual, { provider: 'openai', model: model.split('/')[1], reasoningLevel: 'medium' });
+    assert.deepEqual(proof.actual, { provider: model.split('/')[0], model: model.split('/')[1], reasoningLevel: 'medium' });
     const rework = parseReviewOutcome(j, evidence(j, 'Fix missing lookup\nREVIEW_REWORK'));
     assert.equal(rework.verdict, 'REVIEW_REWORK');
     assert.equal(rework.excerpt, 'Fix missing lookup');

@@ -14,17 +14,17 @@ import {
   runInReadOnlySandbox,
 } from './review-runner.mjs';
 import { nativeBoardPort } from './native-board.mjs';
-import { isNeonReview, isSolArbiter } from './review-policy.mjs';
+import { isNeonReview, isOpusArbiter } from './review-policy.mjs';
 import { operatorReviewSetup } from './review-setup.mjs';
 
 const exec = promisify(execFile);
 
-const CRITIC = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const CRITIC = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 const DIGEST = 'f'.repeat(64);
 const SHA1 = 'a'.repeat(40);
 
 const msg = (over = {}) => JSON.stringify({ type: 'message_end', message: {
-  role: 'assistant', provider: 'openai', model: 'gpt-6.2-sol',
+  role: 'assistant', provider: 'openai', model: 'gpt-6.3-astra',
   thinkingLevel: 'medium', responseId: 'resp_abc123', stopReason: 'stop',
   content: [{ type: 'text', text: 'looks fine\nREVIEW_OK' }], ...over } });
 const settled = JSON.stringify({ type: 'agent_settled', aborted: false });
@@ -387,7 +387,7 @@ test('retry: отказ проверки субъекта до повтора �
 
 test('retry: Neon-профиль допускается реальным operatorReviewSetup', async (t) => {
   // Полный операторский путь без модели: документированный Neon medium со
-  // скиллами на subject-bound очереди и Sol-арбитре — реальный
+  // скиллами на subject-bound очереди и Opus-арбитре — реальный
   // operatorReviewSetup проверяет профиль, скилл-файлы и триаду.
   const dir = await mkdtemp(join(tmpdir(), 'retry-skills-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -397,14 +397,14 @@ test('retry: Neon-профиль допускается реальным operato
     bb: { provider: 'acp-devin', model: 'swe-2-high' },
     profiles: { code: { review: { provider: 'google', model: 'gemini-4-neon',
       reasoningLevel: 'medium', skills: ['logika'] } } },
-    arbiter: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' },
+    arbiter: { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' },
     route: { checkProfile: 'code' },
     reviewSkillFiles: { logika: skillFile },
   };
   const setup = await operatorReviewSetup(policy);
   assert.equal(setup.neon, true);
   assert.ok(isNeonReview(l2CriticSpec(setup.critic)));
-  assert.ok(isSolArbiter(setup.arbiter));
+  assert.ok(isOpusArbiter(setup.arbiter));
   assert.deepEqual(setup.skillPaths, [skillFile]);
   // Повтор runner-агностик: любой read-only раннер с typed timeout.
   const { review, calls } = scriptedReview([
@@ -654,10 +654,10 @@ gitTest('runner: завершённый REWORK при коде 143 — hold, к�
 gitTest('runner: завершённый, но misattested ответ при 143 — отказ без повтора', async (t) => {
   for (const bad of [
       // message.model отличается от закреплённого критика.
-      stream('REVIEW_OK', { model: 'gpt-6.3-astra' }),
+      stream('REVIEW_OK', { model: 'gpt-6.2-sol' }),
       // model совпадает, но responseModel сообщает другую модель —
       // review_model_mismatch внутри парсера тоже не transient.
-      stream('REVIEW_OK', { responseModel: 'gpt-6.3-astra' })]) {
+      stream('REVIEW_OK', { responseModel: 'gpt-6.2-sol' })]) {
     const { review, binding, profile, calls } = await fixture(t, [
       { code: 143, stdout: bad, stderr: '' },
       { code: 0, stdout: PASS, stderr: '' }]);
@@ -682,7 +682,7 @@ gitTest('runner: незавершённый, но дисквалифицирую
     { stdout: ['{"type":"error"', JSON.stringify({ type: 'error', message: 'refused' })].join('\n'),
       reason: 'review_runner_reported_error' },
     // Assistant-сообщение чужой модели без settled: mismatch, не transient.
-    { stdout: msg({ model: 'gpt-6.3-astra' }), reason: 'review_model_mismatch' },
+    { stdout: msg({ model: 'gpt-6.2-sol' }), reason: 'review_model_mismatch' },
     // Целое message_end с subject-bound REWORK, но до agent_settled:
     // вердикт уже издан — потеря settlement-события не открывает повтор.
     { stdout: msg({ content: [{ type: 'text', text: JSON.stringify({

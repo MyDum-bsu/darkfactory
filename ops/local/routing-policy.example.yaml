@@ -46,8 +46,8 @@ modes:
       lead: [swe-2-1-high, swe-2-1-medium, gemini-4-neon]
       coder_default: [swe-2-1-medium, swe-2-1-high, deepseek-v4.1-flash, gemini-4-neon, swe-2-high]
       coder_heavy: [swe-2-1-xhigh, swe-2-1-high, swe-2-1-max, deepseek-v4.1-flash, gemini-4-neon]
-      reviewer: [gemini-4-neon, claude-opus-5.5, deepseek-v4.1-flash, gpt-6.2-sol]
-      arbiter: [deepseek-v4.1-flash, gpt-6.2-sol, claude-opus-5.5, gemini-4-neon]
+      reviewer: [gemini-4-neon, claude-opus-5.5, deepseek-v4.1-flash]
+      arbiter: [deepseek-v4.1-flash, claude-opus-5.5, gemini-4-neon]
       ux_critic: [gemini-4-neon]
 
   sprint:
@@ -57,6 +57,6 @@ modes:
       lead: [swe-2-1-xhigh, swe-2-1-high, gemini-4-neon]
       coder_default: [swe-2-1-high, swe-2-1-xhigh, deepseek-v4.1-flash, gemini-4-neon]
       coder_heavy: [swe-2-1-max, swe-2-1-xhigh, deepseek-v4.1-flash, gemini-4-neon]
-      reviewer: [gemini-4-neon, claude-opus-5.5, gpt-6.2-sol, deepseek-v4.1-flash]
-      arbiter: [gpt-6.2-sol, deepseek-v4.1-flash, claude-opus-5.5, gemini-4-neon]
+      reviewer: [gemini-4-neon, claude-opus-5.5, deepseek-v4.1-flash]
+      arbiter: [deepseek-v4.1-flash, claude-opus-5.5, gemini-4-neon]
       ux_critic: [gemini-4-neon]

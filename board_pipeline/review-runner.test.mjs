@@ -21,7 +21,7 @@ import { acceptHeld } from './acceptance.mjs';
 
 const exec = promisify(execFile);
 
-const CRITIC = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const CRITIC = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 const inputJson = input => JSON.parse(Buffer.isBuffer(input) ? input.toString('utf8') : String(input));
 
 async function nodePreloadHarness(dir, name, source) {
@@ -142,7 +142,7 @@ test('family: кросс-семейственный инвариант', () => {
 });
 
 const msg = (over = {}) => JSON.stringify({ type: 'message_end', message: {
-  role: 'assistant', provider: 'openai', model: 'gpt-6.2-sol',
+  role: 'assistant', provider: 'openai', model: 'gpt-6.3-astra',
   thinkingLevel: 'medium', responseId: 'resp_abc123', stopReason: 'stop',
   content: [{ type: 'text', text: 'looks fine\nREVIEW_OK' }], ...over } });
 const settled = JSON.stringify({ type: 'agent_settled', aborted: false });
@@ -152,7 +152,7 @@ test('transcript: аттестация actual и checkpoint-данных из ND
     JSON.stringify({ type: 'session_info', toolsAdded: ['read', 'grep', 'find', 'ls'] }),
     msg(), msg({ content: [{ type: 'text', text: 'final\nREVIEW_OK' }] }), settled,
   ].join('\n'));
-  assert.deepEqual(parsed.actual, { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
+  assert.deepEqual(parsed.actual, { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' });
   assert.equal(parsed.responseId, 'resp_abc123');
   assert.match(parsed.finalText, /REVIEW_OK/);
   assert.deepEqual(parsed.toolsAdded, ['read', 'grep', 'find', 'ls']);
@@ -160,7 +160,7 @@ test('transcript: аттестация actual и checkpoint-данных из ND
 
 test('transcript: подмена модели/провайдера в одном из ходов — отказ', () => {
   assert.throws(() => parseReviewTranscript([
-    msg(), msg({ model: 'gpt-6.3-astra' }),
+    msg(), msg({ model: 'gpt-6.2-sol' }),
   ].join('\n')), (e) => e.reason === 'review_model_mismatch');
   assert.throws(() => parseReviewTranscript([
     msg(), msg({ provider: 'anthropic' }),
@@ -173,7 +173,7 @@ test('transcript: подмена модели/провайдера в одном
 test('transcript: responseModel и providerThinkingLevel сверяются, toolsAdded объединяются', () => {
   // responseModel/actualModel, расходящийся с профилем, — отказ.
   assert.throws(() => parseReviewTranscript([
-    msg(), msg({ responseModel: 'gpt-6.3-astra' }),
+    msg(), msg({ responseModel: 'gpt-6.2-sol' }),
   ].join('\n')), (e) => e.reason === 'review_model_mismatch');
   assert.throws(() => parseReviewTranscript([
     msg(), msg({ actualModel: 'gpt-4o' }),
@@ -187,9 +187,9 @@ test('transcript: responseModel и providerThinkingLevel сверяются, too
   ].join('\n')), (e) => e.reason === 'review_effort_mismatch');
   // Совпадающие допполя — проходят.
   const ok = parseReviewTranscript([
-    msg({ providerThinkingLevel: 'medium', responseModel: 'gpt-6.2-sol' }), settled,
+    msg({ providerThinkingLevel: 'medium', responseModel: 'gpt-6.3-astra' }), settled,
   ].join('\n'));
-  assert.equal(ok.actual.model, 'gpt-6.2-sol');
+  assert.equal(ok.actual.model, 'gpt-6.3-astra');
   // Union toolsAdded: инструмент из любого события виден в объединении,
   // включая НЕ первое сообщение в agent_end.messages.
   const union = parseReviewTranscript([
@@ -848,7 +848,7 @@ const POLICY_D = 'b'.repeat(64);
 const TREE = 'c'.repeat(40);
 const BASE = '0'.repeat(40);
 const CAND = 'd'.repeat(40);
-const ROUTE = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' };
+const ROUTE = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 
 function heldAttempt(taskId, epoch) {
   return {
@@ -1192,7 +1192,7 @@ process.exit(0);
   }
 });
 
-test('Sol arbiter authenticates model effort and subject without mounting the OAuth refresh token', async t => {
+test('Astra arbiter authenticates model effort and subject without mounting the OAuth refresh token', async t => {
   const piRoot = await mkdtemp(join(tmpdir(), 'arbiter-pi-'));
   t.after(() => rm(piRoot, { recursive: true, force: true }));
   const hostAuth = { type: 'oauth', access: 'short-lived',
@@ -1348,7 +1348,7 @@ test('runner: routed-критик с egress исполняется, acp-devin �
 });
 
 test('l2CriticSpec: google-критик без reasoningLevel наследует его и идёт в Neon-раннер (#1263 r6)', () => {
-  // Neon без reasoningLevel + Sol: наследование 'medium' до проверки —
+  // Neon без reasoningLevel + Astra: наследование 'medium' до проверки —
   // выбирается Neon-раннер (isNeonReview), а не Pi-раннер, иначе acceptHeld
   // отклонил бы квитанцию review_isolation_missing.
   const noLevel = l2CriticSpec({ provider: 'google', model: 'gemini-4-neon' });
@@ -2089,7 +2089,7 @@ test('executorFamily resolves approved Devin Pro families and keeps strict rejec
     for (const model of ['claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-xhigh']) {
       assert.equal(executorFamily({ provider, model }), 'anthropic', `${provider}/${model}`);
     }
-    for (const model of ['gpt-6-3-astra-high', 'gpt-6-3-astra-medium', 'gpt-6-2-sol-high', 'gpt-6-2-sol-medium']) {
+    for (const model of ['gpt-6-3-astra-high', 'gpt-6-3-astra-medium']) {
       assert.equal(executorFamily({ provider, model }), 'openai', `${provider}/${model}`);
     }
     for (const model of ['swe-2-1-high', 'swe-2-1-medium', 'swe-2-1-xhigh', 'swe-2-high', 'swe-2-medium']) {

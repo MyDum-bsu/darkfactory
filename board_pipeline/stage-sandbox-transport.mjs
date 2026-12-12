@@ -29,7 +29,7 @@ import { unpackExact } from './runtime.mjs';
 import { STAGE_VERDICT_INSTRUCTION } from './stage-verifier.mjs';
 import { withModelProxy } from './model-proxy.mjs';
 import { assertToolsAllowed, parseReviewTranscript, ReviewDenied, REVIEW_IMAGE,
-  runInReadOnlySandbox, runnerReviewSpec, snapshotDigest, worktreeFingerprint } from './review-runner.mjs';
+  runInReadOnlySandbox, normalizeTransportSpec, snapshotDigest, worktreeFingerprint } from './review-runner.mjs';
 import { hostAgyTransport } from './agy-transport.mjs';
 import { killProcessGroupByMarker } from './signals.mjs';
 import { opencodeGoPolicyViolation, retiredProviderViolation } from './worker-selector.mjs';
@@ -316,7 +316,7 @@ export function createStageSandboxTransport({
   });
 
   const observeDocker = async ({ binding, model, prompt, challenge, artifactDigest, timeoutMs: callMs }) => {
-    const spec = runnerReviewSpec(model);
+    const spec = normalizeTransportSpec(model);
     if (spec === null || typeof spec.model !== 'string' || !spec.model ||
         !STAGE_EGRESS.has(spec.provider)) throw new StageDenied('stage_model_denied');
     if (!SHA.test(binding?.candidate_sha ?? '')) throw new StageDenied('stage_requires_full_sha');

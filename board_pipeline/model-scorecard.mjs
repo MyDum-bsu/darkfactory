@@ -42,13 +42,6 @@ export const SEED_PROFILE = Object.freeze([
     first_pass_rate: null, avg_rounds: null, avg_wall_ms: 120000,
     tokens_per_round: 30000, defect_catch_rate: 0.6,
   },
-  {
-    model: { provider: 'openai', model: 'gpt-6.2-sol' },
-    role: 'arbiter', domain: '*', size: '*',
-    observations: 4,
-    first_pass_rate: null, avg_rounds: null, avg_wall_ms: 90000,
-    tokens_per_round: 25000,
-  },
 ]);
 
 // Канонизация меток разреза — единая для журнала, роутинга и CLI:

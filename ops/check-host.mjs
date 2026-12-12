@@ -115,7 +115,7 @@ export function checkLegacyHost({ env = process.env, exec = execFileSync,
   verify(validateImplementationPreset(profiles.implementation), 'Unexpected SWE-2 preset');
   verify(profiles.zcodeStart.provider === 'acp-zcode-start' && profiles.zcodeStart.model.endsWith('GLM-5.3-Flash') &&
     profiles.zcodeStart.reasoningLevel === 'max', 'Unexpected ZCode Start preset');
-  verify(profiles.reviewer.provider === 'pi' && profiles.reviewer.model === 'openai/gpt-6.2-sol' &&
+  verify(profiles.reviewer.provider === 'pi' && profiles.reviewer.model === 'google/gemini-4-neon' &&
     profiles.reviewer.reasoningLevel === 'medium', 'Unexpected review preset');
 
   const childEnv = { ...env, XDG_CONFIG_HOME: join(runtimeRoot, 'config') };
@@ -148,7 +148,7 @@ const main = () => {
     if (report.runtime === 'bb') {
       console.log(`OK Board SDK ${report.boardSdk}`);
       console.log('OK operational sources match the installed copies');
-      console.log(`OK manual-bb; implementation acp-devin/${report.implementationModel}; ZCode Start GLM-5.3 Flash/max; review Pi/Sol 6.2/medium`);
+      console.log(`OK manual-bb; implementation acp-devin/${report.implementationModel}; ZCode Start GLM-5.3 Flash/max; review Pi/Neon/medium`);
       console.log('OK existing Board is reachable; BB CLI available (no agent started)');
     } else {
       console.log(`OK runtime ${report.runtime}; Board /channels reachable; hc/devin/agy/pi CLIs available (no agent started)`);

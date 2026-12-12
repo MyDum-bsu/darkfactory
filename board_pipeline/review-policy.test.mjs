@@ -27,6 +27,7 @@ import {
   SOL_ARBITER,
 } from './review-policy.mjs';
 
+const ASTRA = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
 const root = fileURLToPath(new URL('..', import.meta.url));
 const SHA = 'a'.repeat(40);
 const f = (severity, extra = {}) => ({ file: 'a.js', line: 3, expected: 'e', actual: 'x', severity, ...extra });
@@ -95,7 +96,7 @@ test('subscription critics: four known families, both Fusion roles excluded', as
     }
     assert.throws(() => assertCrossFamily(pin, pin), { reason: 'review_same_family' });
   }
-  for (const [bb, arbiter] of [[fusion, google], [swe, SOL_ARBITER]]) {
+  for (const [bb, arbiter] of [[fusion, google], [swe, { provider: 'devin', model: 'gpt-6-3-astra-medium', reasoningLevel: 'medium' }]]) {
     const setup = await operatorReviewSetup({ route: { checkProfile: 'unit' }, bb, arbiter,
       profiles: { unit: { review: claude } }, reviewSkillFiles: { logika: fileURLToPath(import.meta.url) } });
     assert.equal(setup.critic.model, claude.model);
@@ -360,26 +361,22 @@ test('severity gating: P2/nit-only ESCALATE нейтрализуется так 
   assert.equal(blocking.verdict, 'REVIEW_ESCALATE');
 });
 
-// Board #11994: утверждённый арбитр Neon-reviewed маршрутов — Sol (openai)
-// или Opus (agy/claude-opus-5.5, anthropic) с reasoningLevel medium|high.
-// Допуск первого Anthropic-арбитра освобождает OpenAI-воркеров от конфликта
-// семейств: triad openai/google/anthropic остаётся строго независимой.
-test('Neon arbiter admission: Sol или Opus medium|high, прочее отклоняется', () => {
+test('Neon arbiter admission: Opus medium|high, Sol только в истории, прочее отклоняется', () => {
   assert.deepEqual(OPUS_ARBITER, { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' });
   assert.equal(Object.isFrozen(OPUS_ARBITER), true);
   for (const reasoningLevel of ['medium', 'high']) {
     const sol = { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel };
     const opus = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel };
-    // Прежний допуск Sol-арбитра — без изменений.
+    // Historical receipt only.
     assert.equal(isSolArbiter(sol), true);
-    assert.equal(isNeonArbiter(sol), true);
+    assert.equal(isNeonArbiter(sol), false);
     assert.equal(isOpusArbiter(sol), false);
     // Новый допуск Opus-арбитра.
     assert.equal(isOpusArbiter(opus), true);
     assert.equal(isNeonArbiter(opus), true);
     assert.equal(isSolArbiter(opus), false);
   }
-  assert.equal(isNeonArbiter(SOL_ARBITER), true);
+  assert.equal(isNeonArbiter(SOL_ARBITER), false);
   assert.equal(isNeonArbiter(OPUS_ARBITER), true);
   // Неправильный/отсутствующий reasoningLevel, чужая модель или провайдер,
   // pi-обёртки, строки и пустые формы — не утверждены.
@@ -431,12 +428,12 @@ test('scored arbiter binds the requested score to an attested ruling, not a crit
   t.after(() => rm(piRoot, { recursive: true, force: true }));
   await writeFile(join(piRoot, 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'fixture' } }));
   const subject_digest = 'c'.repeat(64);
-  const req = { task_id: '7', subject_digest, arbiter: SOL_ARBITER };
+  const req = { task_id: '7', subject_digest, arbiter: ASTRA };
   for (const score of [3, 6]) {
     const ruling = { subject_digest, decision: 'directed_rework', directive: 'Check bounds.', acceptor_score: score, rationale: 'Incorrect bounds.' };
     const run = reviewPolicy.scoredArbiterRunner({ piRoot, sandbox: async opts => {
       assert.match(opts.argv.at(-1), /acceptor_score/);
-      const message = { type: 'message_end', message: { role: 'assistant', ...SOL_ARBITER,
+      const message = { type: 'message_end', message: { role: 'assistant', ...ASTRA,
         thinkingLevel: 'medium', responseId: 'resp_fixture', stopReason: 'stop',
         content: [{ type: 'text', text: JSON.stringify(ruling) }] } };
       return { code: 0, stdout: [message, { type: 'agent_settled', aborted: false }].map(x => JSON.stringify(x)).join('\n') };
@@ -446,7 +443,7 @@ test('scored arbiter binds the requested score to an attested ruling, not a crit
   }
 });
 
-test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLevel, no fusion, admitted by isNeonArbiter', () => {
+test('Devin Pro critics and arbiters: exact 11-pin catalog, suffix reasoningLevel, no fusion, admitted by isNeonArbiter', () => {
   assert.equal(reviewPolicy.DEVIN_ISOLATION, 'docker-ro-pack+host-devin-landlock-ro-v1');
   assert.equal(typeof reviewPolicy.isDevinReview, 'function');
   assert.equal(typeof reviewPolicy.isDevinArbiter, 'function');
@@ -457,8 +454,6 @@ test('Devin Pro critics and arbiters: exact 14-pin catalog, suffix reasoningLeve
     ['gpt-6-3-astra-high', 'high'],
     ['gpt-6-3-astra-xhigh', 'xhigh'],
     ['gpt-6-3-astra-medium', 'medium'],
-    ['gpt-6-2-sol-high', 'high'],
-    ['gpt-6-2-sol-medium', 'medium'],
     ['swe-2-1-high', 'high'],
     ['swe-2-1-medium', 'medium'],
     ['swe-2-1-xhigh', 'xhigh'],
@@ -506,7 +501,7 @@ test('reviewPanelPolicy: allowSameFamily and preferredSecondarySeats validation 
     preferredSecondarySeats: [
       reviewPolicy.NEON_CRITIC,
       reviewPolicy.DEVIN_SWE_CRITIC,
-      reviewPolicy.PI_SOL_CRITIC,
+      reviewPolicy.DEVIN_OPUS_CRITIC,
       reviewPolicy.ZCODE_PI_CRITIC,
     ],
   });

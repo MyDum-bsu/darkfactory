@@ -1,20 +1,17 @@
-// Операторский допуск L2-ревью: утверждённый критик (Neon или legacy Pi/Sol),
+// Операторский допуск L2-ревью: утверждённый критик,
 // файлы скиллов по каноническим путям и независимость триады. Выделено из
 // run-isolated, чтобы детерминированные тесты проверяли реальный путь
 // политики без подъёма всего контроллера.
+import { isSolReviewer } from './model-retirement.mjs';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { agyKeyringEnrolled, defaultReviewRoles, isDevinReview, isLegacyPiReview, isNeonArbiter, isNeonReview,
-  isReviewSkillList, NEON_PI_ARBITER, SOL_ARBITER } from './review-policy.mjs';
+  isReviewSkillList, NEON_PI_ARBITER, OPUS_ARBITER } from './review-policy.mjs';
 import { l2CriticSpec } from './review-runner.mjs';
 import * as workerSelector from './worker-selector.mjs';
 
 export async function operatorReviewSetup(policy, { env = process.env } = {}) {
   const configured = policy.profiles?.[policy.route.checkProfile]?.review;
-  // Дефолтный профиль (Board #1666 DF-OPS-1.5): незакреплённые поля review
-  // решает зачисление DF_AGY_KEYRING_ITEM — Neon medium + Sol-арбитр при
-  // зачисленном keyring, иначе Pi/Sol L2 + Neon-арбитр через pi-egress.
-  // Явно закреплённые поля профиля сильнее дефолта.
   const roles = defaultReviewRoles(env);
   const explicitDevin = configured?.provider === 'devin' || configured?.provider === 'acp-devin';
   const critic = explicitDevin
@@ -25,16 +22,11 @@ export async function operatorReviewSetup(policy, { env = process.env } = {}) {
   // Явно выбранный Neon допускается профилем; его fail-closed без
   // зачисленного keyring остаётся у транспорта — agy_keyring_item_not_enrolled,
   // ослабления нет.
+  const arbiter = policy.arbiter ?? (neon ? OPUS_ARBITER : NEON_PI_ARBITER);
+  if ([critic, arbiter].some(isSolReviewer)) throw new Error('sol_reviewer_forbidden');
   if (!neon && !devin && !isLegacyPiReview(critic)) throw new Error('Review profile is not approved');
-  // Арбитр по умолчанию — третье независимое семейство под фактического
-  // критика: Neon-критик допускает утверждённого Sol- или Opus-арбитра
-  // (Board #11994; совместимость acceptHeld для Sol сохраняется), Pi/Sol-критик —
-  // Neon-арбитр через pi. Конкретный выбор ограничен строгой независимостью
-  // триады: OpenAI-исполнитель под Neon требует Opus-арбитра, Sol остаётся
-  // допустимым для исполнителей не-openai семейств.
-  const arbiter = policy.arbiter ?? (neon ? SOL_ARBITER : NEON_PI_ARBITER);
   if (neon && (!isNeonArbiter(arbiter) || policy.route.taskId !== undefined || policy.policyDigest !== undefined)) {
-    throw new Error('Neon requires a subject-bound queue route, fingerprinted policy and Sol arbiter');
+    throw new Error('Neon requires a subject-bound queue route, fingerprinted policy and an approved arbiter');
   }
   // Незакреплённый список навыков Neon-критика: дефолт наследует все
   // допустимые привязки оператора (reviewSkillFiles) и фиксируется в самом
@@ -67,6 +59,7 @@ export function pinAttemptTriad({ routed, reviewSetup, env = process.env } = {})
   if (routed?.outcome === 'rejected') return { outcome: 'rejected', reason: routed.reason };
   const critic = routed.selected.critic ?? reviewSetup.critic;
   const arbiter = routed.selected.arbiter ?? reviewSetup.arbiter;
+  if ([critic, arbiter].some(isSolReviewer)) return { outcome: 'rejected', reason: 'sol_reviewer_forbidden' };
   const criticSpec = l2CriticSpec(critic,
     { defaultReasoningLevel: reviewSetup.critic?.reasoningLevel });
   const neonCritic = isNeonReview(criticSpec);

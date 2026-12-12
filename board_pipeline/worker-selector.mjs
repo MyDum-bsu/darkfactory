@@ -707,7 +707,7 @@ export function routeRole({ role, size, domain, policy, scorecard,
   const skipped = [];
   // Полная совместимость с acceptHeld ДО запуска воркера: помимо трёх
   // семейств, критик Neon допустим только с утверждённым арбитром
-  // Neon-маршрута (Sol или Opus, #11994) — иначе acceptHeld отклонит
+  // Neon-маршрута — иначе acceptHeld отклонит
   // триаду vs2_review_triad_not_approved уже после
   // spawn. Несовместимые комбинации отфильтровываются здесь.
   const triadOk = candidate => {
@@ -720,7 +720,7 @@ export function routeRole({ role, size, domain, policy, scorecard,
     // сверка идёт по нормализованному спеку.
     // Любой критик google-семейства (Neon в любой форме — 'google',
     // 'acp-antigravity-acp', 'pi/google/…', независимо от reasoningLevel)
-    // требует утверждённого арбитра Neon-маршрута (Sol или Opus):
+    // требует утверждённого арбитра Neon-маршрута:
     // acceptHeld отклонит Neon+неутверждённый арбитр на приёмке
     // уже после spawn (#1263 r5).
     if (workerFamily(critic) === 'google' && !isNeonArbiter(arbiter)) {
@@ -891,7 +891,7 @@ export function resolveTriad({ size, domain, policy, scorecard,
       return `route_base_triad_violation:${e?.reason ?? e?.message ?? 'failed'}`;
     }
     // Совместимость с acceptHeld: любой критик google-семейства требует
-    // утверждённого арбитра Neon-маршрута (Sol или Opus) — иначе триада
+    // утверждённого арбитра Neon-маршрута — иначе триада
     // отвалится на приёмке уже после spawn.
     if (workerFamily(base.critic) === 'google' && !isNeonArbiter(base.arbiter)) {
       return 'route_base_acceptance_incompatible';
@@ -970,8 +970,7 @@ export function resolveTriad({ size, domain, policy, scorecard,
     return fallback('route_role_not_runnable');
   }
   // Полная совместимость с acceptHeld на финальной триаде: критик
-  // google-семейства без утверждённого арбитра Neon-маршрута (Sol или
-  // Opus) не выходит — безопасный fallback на проверенную базу.
+  // google-семейства требует утверждённого арбитра.
   if (workerFamily(routed.selected.critic) === 'google' &&
       !isNeonArbiter(routed.selected.arbiter)) {
     return fallback('route_acceptance_incompatible');
@@ -986,19 +985,19 @@ export function resolveTriad({ size, domain, policy, scorecard,
 // ТОЛЬКО при одновременном выполнении (а) явного high-stakes триггера,
 // (б) подтверждённой квоты с жёстким cap и (в) инварианта трёх независимых
 // семейств (anthropic ≠ worker ≠ primary critic). Иначе — детерминированный
-// graceful fallback на Pi/Sol или Gemini 4 Neon high с явной причиной.
+// graceful fallback на Pi/Astra или Gemini 4 Neon high с явной причиной.
 
 export const ESCALATION_REVIEWER_OPUS = Object.freeze({
   provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high',
 });
-export const ESCALATION_FALLBACK_PI_SOL = Object.freeze({
-  provider: 'pi', model: 'openai/gpt-6.2-sol', reasoningLevel: 'high',
+export const ESCALATION_FALLBACK_PI_ASTRA = Object.freeze({
+  provider: 'pi', model: 'openai/gpt-6.3-astra', reasoningLevel: 'high',
 });
 export const ESCALATION_FALLBACK_NEON_HIGH = Object.freeze({
   provider: 'acp-antigravity-acp', model: 'gemini-4-neon', reasoningLevel: 'high',
 });
 const ESCALATION_FALLBACKS = Object.freeze([
-  ESCALATION_FALLBACK_PI_SOL, ESCALATION_FALLBACK_NEON_HIGH,
+  ESCALATION_FALLBACK_NEON_HIGH, ESCALATION_FALLBACK_PI_ASTRA,
 ]);
 
 const HIGH_STAKES_TRIGGERS = new Set(['security_gate', 'release_gate', 'critical_math_or_arch']);
@@ -1028,7 +1027,7 @@ function opusQuotaAvailable(quota) {
 // triad — { worker, critic } действующей пары (семейства обязаны быть
 // аттестованы: неизвестное семейство не доказывает независимость).
 // Возврат: { outcome: 'selected', reviewer, family } — слот Opus 5.5;
-// { outcome: 'fallback', reason, reviewer, family } — Pi/Sol либо
+// { outcome: 'fallback', reason, reviewer, family } — Pi/Astra либо
 // Gemini 4 Neon high с причиной ('no_escalation_trigger',
 // 'opus_quota_exhausted', 'opus_triad_violation'); { outcome: 'rejected',
 // reason: 'escalation_reviewer_unavailable' } — ни один вариант не

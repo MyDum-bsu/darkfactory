@@ -6,7 +6,7 @@ import {
   DEFAULT_ARBITER,
   DEFAULT_CRITIC,
   ESCALATION_FALLBACK_NEON_HIGH,
-  ESCALATION_FALLBACK_PI_SOL,
+  ESCALATION_FALLBACK_PI_ASTRA,
   ESCALATION_REVIEWER_OPUS,
   evaluateReworkProgress,
   FALLBACK_ANTIGRAVITY_NEON,
@@ -200,7 +200,7 @@ test('policy fallback persists the admitted critic before spawn; stopped quota r
   const skill = join(dir, 'review');
   await writeFile(skill, 'offline review');
   const critic = { provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'high' };
-  const p = { bb: COGNITION_WORKER, route: { checkProfile: 'fixture' }, arbiter: SOL_ARBITER,
+  const p = { bb: COGNITION_WORKER, route: { checkProfile: 'fixture' }, arbiter: { provider: 'devin', model: 'gpt-6-3-astra-high', reasoningLevel: 'high' },
     reviewSkillFiles: { logika: skill }, workerFallbacks: [{ ...FALLBACK_ANTIGRAVITY_NEON, critic }] };
   const setup = await operatorReviewSetup(p);
   const pinTriad = createTriadRouter({ p, reviewSetup: setup, currentScorecard: async () => null, foreman: null });
@@ -818,8 +818,7 @@ test('resolveArbitration: accept_with_notes фиксирует ArbitrationReceip
 });
 
 test('accept_with_notes preserves the selected arbiter identity for the Neon seal', async () => {
-  for (const arbiter of [SOL_ARBITER, DEFAULT_ARBITER,
-    { provider: SOL_ARBITER.provider, model: SOL_ARBITER.model }]) {
+  for (const arbiter of [DEFAULT_ARBITER, { provider: DEFAULT_ARBITER.provider, model: DEFAULT_ARBITER.model }]) {
     const result = await resolveArbitration({ attempt: { ...arbAttempt, executor: COGNITION_WORKER },
       trigger: disputeTrigger,
       subjectDigest: DIGEST, arbiter, verifyHeld: liveHeld,
@@ -1065,13 +1064,13 @@ test('selectEscalationReviewer: триггер + квота + триада → �
   }
 });
 
-test('selectEscalationReviewer: нет триггера — детерминированный fallback на Pi/Sol', () => {
+test('selectEscalationReviewer: нет триггера — детерминированный fallback на Pi/Astra', () => {
   for (const trigger of [undefined, null, 'visual_gate_failed', { dispute_rounds: 1 },
       { kind: 'no_progress' }]) {
     const sel = selectEscalationReviewer({ trigger, quota: OPUS_QUOTA_OK, triad: TRIAD });
     assert.equal(sel.outcome, 'fallback', JSON.stringify(trigger));
     assert.equal(sel.reason, 'no_escalation_trigger');
-    assert.equal(sel.reviewer, ESCALATION_FALLBACK_PI_SOL);
+    assert.equal(sel.reviewer, ESCALATION_FALLBACK_PI_ASTRA);
     assert.equal(sel.family, 'openai');
   }
 });
@@ -1085,7 +1084,7 @@ test('selectEscalationReviewer: исчерпанная квота — fallback �
     const sel = selectEscalationReviewer({ trigger: 'security_gate', quota, triad: TRIAD });
     assert.equal(sel.outcome, 'fallback', JSON.stringify(quota));
     assert.equal(sel.reason, 'opus_quota_exhausted');
-    assert.equal(sel.reviewer, ESCALATION_FALLBACK_PI_SOL);
+    assert.equal(sel.reviewer, ESCALATION_FALLBACK_PI_ASTRA);
   }
 });
 
@@ -1096,20 +1095,19 @@ test('selectEscalationReviewer: семейство Opus совпало с кри
   });
   assert.equal(sel.outcome, 'fallback');
   assert.equal(sel.reason, 'opus_triad_violation');
-  // Pi/Sol (openai) независим от cognition-воркера и anthropic-критика.
-  assert.equal(sel.reviewer, ESCALATION_FALLBACK_PI_SOL);
+  // Neon (google) независим от cognition-воркера и anthropic-критика.
+  assert.equal(sel.reviewer, ESCALATION_FALLBACK_NEON_HIGH);
 });
 
 test('selectEscalationReviewer: fallback тоже ломает триаду — следующий кандидат', () => {
-  // Воркер openai + критик deepseek: Pi/Sol (openai) ломает инвариант,
-  // Gemini 4 Neon high (google) — сохраняет.
+  // OpenAI and DeepSeek leave Neon available.
   const triad = { worker: { provider: 'openai', model: 'gpt-6.2-sol' },
     critic: { provider: 'opencode-go', model: 'deepseek-v4' } };
   const sel = selectEscalationReviewer({
     trigger: { dispute_rounds: 2 }, quota: OPUS_QUOTA_OK, triad });
   // anthropic ≠ openai ≠ deepseek — Opus доступен.
   assert.equal(sel.outcome, 'selected');
-  // А при исчерпанной квоте fallback пропускает Pi/Sol → Neon high.
+  // Without Opus quota the first independent fallback is Neon.
   const fb = selectEscalationReviewer({
     trigger: { dispute_rounds: 2 }, quota: { status: 'available', remaining: 0 }, triad });
   assert.equal(fb.outcome, 'fallback');
@@ -1119,7 +1117,7 @@ test('selectEscalationReviewer: fallback тоже ломает триаду — 
 });
 
 test('selectEscalationReviewer: ни один вариант не сохраняет триаду — rejected', () => {
-  // Воркер openai + критик google: Pi/Sol = openai, Neon = google — оба ломают.
+  // Воркер openai + критик google: Pi/Astra = openai, Neon = google — оба ломают.
   const sel = selectEscalationReviewer({
     trigger: 'security_gate', quota: { status: 'available', remaining: 0 },
     triad: { worker: { provider: 'openai', model: 'gpt-6.2-sol' }, critic: DEFAULT_CRITIC },
@@ -1437,19 +1435,14 @@ test('resolveTriad: неутверждённые арбитры под Neon-кр
   }
 });
 
-test('resolveTriad: строгая триада трёх семейств сохраняется — Sol-арбитр с OpenAI-воркером отклоняется (#11994)', () => {
-  // Route eligibility alone cannot override a worker family conflict.
-  const res = resolveTriad({ size: 'S', domain: 'backend',
-    policy: { routing: { mode: 'shadow' } }, scorecard: null,
-    base: { worker: PI_ASTRA, critic: NEON_GOOGLE_CRITIC, arbiter: SOL_ARBITER } });
-  assert.equal(res.outcome, 'rejected');
-  assert.equal(res.reason, 'route_base_triad_violation:arbiter_family_not_independent');
-  // Контроль: cognition-воркер + Neon + Sol — прежняя валидная комбинация проходит.
-  const legacy = resolveTriad({ size: 'S', domain: 'backend',
-    policy: { routing: { mode: 'shadow' } }, scorecard: null,
-    base: { worker: COGNITION_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: SOL_ARBITER } });
-  assert.equal(legacy.outcome, 'shadow', legacy.reason ?? '');
-  // И cognition-воркер + Neon + Opus — тоже строгая триада (cognition/google/anthropic).
+test('resolveTriad rejects a Sol arbiter even for independent worker families', () => {
+  for (const worker of [PI_ASTRA, COGNITION_WORKER]) {
+    const res = resolveTriad({ size: 'S', domain: 'backend',
+      policy: { routing: { mode: 'shadow' } }, scorecard: null,
+      base: { worker, critic: NEON_GOOGLE_CRITIC, arbiter: SOL_ARBITER } });
+    assert.equal(res.outcome, 'rejected');
+    assert.equal(res.reason, 'route_base_arbiter_not_runnable');
+  }
   const cognitionOpus = resolveTriad({ size: 'S', domain: 'backend',
     policy: { routing: { mode: 'shadow' } }, scorecard: null,
     base: { worker: COGNITION_WORKER, critic: NEON_GOOGLE_CRITIC, arbiter: OPUS_ARBITER } });

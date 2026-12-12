@@ -40,7 +40,7 @@ test('enqueue hashes validated rule inputs rather than slot locations', async t 
   for (const name of ['brief', 'prompt', 'gate', 'skill']) await writeFile(at(name), name);
   const p = { brief: at('brief'), reviewPrompt: at('prompt'), reviewGate: at('gate'), reviewSkillFiles: { logika: at('skill') },
     handoffDir: at('handoff'), profiles: { prof: { proofTests: ['a.test.mjs'],
-      review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' } } },
+      review: { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' } } },
     route: { checkProfile: 'prof', worktree: at('slot1'), base: 'a'.repeat(40) } };
   const routes = { routes: [{ ...p.route, gate: 'enforce' }] };
   const getDigest = async () => {
@@ -363,7 +363,7 @@ test('enqueue fail-fast rejects bare node --test configs without explicit proof 
     handoffDir: at('handoff'),
     profiles: {
       prof: {
-        review: { provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' },
+        review: { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
         checks: [{ image: checkImage, argv: ['node', '--test'], cwd: '.', timeoutMs: 1000 }],
         ...profileOverrides,
       },

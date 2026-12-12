@@ -13,7 +13,8 @@ import { DEFAULT_ARBITER, PRIMARY_WORKER } from './worker-selector.mjs';
 import { executorFamily, isolatedPiReviewRunner, l2CriticRunners, ReviewDenied } from './review-runner.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 
-const roles = { executor: 'acp-devin/swe-2-high', arbiter: SOL_ARBITER };
+const ASTRA = { provider: 'openai', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
+const roles = { executor: 'acp-devin/swe-2-high', arbiter: ASTRA };
 const small = { changedLines: 300, blastRadius: { changedPaths: ['src/helper.js'], riskLevel: 'low' } };
 const subject_digest = 'd'.repeat(64);
 const binding = { task_id: '123', candidate_sha: 'a'.repeat(40), base_sha: 'b'.repeat(40),
@@ -66,7 +67,7 @@ test('Fusion reserves Opus for arbitration when the panel profile omits an arbit
   const policy = { mode: 'panel', size: 2 };
   const plan = { executor: PRIMARY_WORKER, policy };
   assert.deepEqual(planReviewPanel(plan).map(executorFamily), ['google', 'deepseek']);
-  assert.throws(() => planReviewPanel({ ...plan, arbiter: SOL_ARBITER }), { reason: 'arbiter_family_not_independent' });
+  assert.throws(() => planReviewPanel({ ...plan, arbiter: ASTRA }), { reason: 'arbiter_family_not_independent' });
   let judge;
   const run = isolatedReviewPanelRunner({ makePrimary: () => async (_, { review }) => vote(review),
     makePi: () => async (_, { review }) => vote(review, 'REWORK', [bug]),
@@ -103,7 +104,7 @@ test('compiler binds reviewPanel to the trusted profile and rejects unknown swit
   const compile = reviewPanel => compileDarkfactoryConfig({ baseDir: '/slot', configObject: {
     project: { id: 'proj_x', repoId: 'sample', branch: 'feature' }, topology: { worktree: 'wt', base: 'HEAD', handoffDir: 'in' },
     board: { url: 'http://127.0.0.1:44200/api/board', owner: 'test', label: { key: 'queue', value: 'sample' } },
-    models: { worker: { provider: 'acp-devin', model: 'swe-2-high' }, critic: NEON_CRITIC, arbiter: SOL_ARBITER },
+    models: { worker: { provider: 'acp-devin', model: 'swe-2-high' }, critic: NEON_CRITIC, arbiter: ASTRA },
     roles: { worker: 'worker', critic: 'critic', arbiter: 'arbiter' },
     gates: { profile: 'unit', checks: [{ image: `sha256:${'b'.repeat(64)}`, argv: ['true'], cwd: '.', timeoutMs: 1 }],
       brief: 'brief', reviewPrompt: 'prompt', reviewGate: 'gate', reviewPanel },
@@ -125,9 +126,9 @@ test('all roles must be known and independent before any reader is created', asy
     [{}, { review: { provider: 'zcode', model: 'glm-5.3-flash', reasoningLevel: 'low' } }, /profile_not_approved/],
     [{}, { review: { provider: 'deepseek', model: 'deepseek-v4.1-flash', reasoningLevel: 'medium' } }, /profile_not_approved/],
   ]) await assert.rejects(run({ ...binding, ...change }, { ...panel, ...profile }), error);
-  // Non-Fusion Google worker + Opus primary + Sol arbiter expands via live Devin cognition family.
+  // Non-Fusion Google worker + Opus primary + Astra arbiter expands via live Devin cognition family.
   assert.deepEqual(planReviewPanel({ executor: 'acp-antigravity-acp/gemini-4-neon', primary: OPUS_ARBITER,
-    arbiter: SOL_ARBITER, policy: { mode: 'panel', size: 2 } }), [OPUS_ARBITER, DEVIN_SWE_CRITIC]);
+    arbiter: ASTRA, policy: { mode: 'panel', size: 2 } }), [OPUS_ARBITER, DEVIN_SWE_CRITIC]);
   // The next candidate would be a duplicate; never silently shrink to two.
   assert.throws(() => planReviewPanel({ executor: 'opencode-go/deepseek-v4.1-flash',
     policy: { mode: 'panel', size: 3 }, _extraSeats: [OPUS_ARBITER, DEVIN_OPUS_CRITIC, ZCODE_PI_CRITIC] }), /insufficient_families/);
@@ -235,7 +236,7 @@ test('arbiter decisions are subject-bound; no acceptance of harm 10, escalations
 
 // Exercise the actual controller runner seam, Git snapshots, model/subject
 // attestation, sidecar file and arbiter parser. Only sandbox/transport I/O is fake.
-test('bound dynamic route: exact large diff launches Neon and Opus over the subscription transport; Sol judges their P1 conflict', async t => {
+test('bound dynamic route: exact large diff launches Neon and Opus over the subscription transport; Astra judges their P1 conflict', async t => {
   const { repo, journal, binding: base } = await neonFixture(t);
   const body = 'export const n = 1;\n' + '// more\n'.repeat(300);
   const candidate_sha = await commitFile(repo, body);
@@ -254,9 +255,9 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     }
     const model = argv[argv.indexOf('--model') + 1];
     sessions.push(model);
-    // Only the Sol arbiter enters the Pi sandbox: both panel readers are Agy
+    // Only the Astra arbiter enters the Pi sandbox: both panel readers are Agy
     // pins and use the subscription transport instead.
-    assert.equal(model, SOL_ARBITER.model);
+    assert.equal(model, ASTRA.model);
     assert.match(argv.at(-1), /panel_p1_conflict/);
     assert.ok(argv.at(-1).includes(candidate_sha));
     const response = { decision: 'accept_with_notes', notes: 'the cited case meets spec', subject_digest,
@@ -286,12 +287,12 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
       { cwd: snapshot, model: initModel, reads }) };
   } };
   const { review } = l2CriticRunners({ makeRunner: isolatedNeonReviewRunner, options });
-  const receipt = await review(bound, { review: NEON_CRITIC, arbiter: SOL_ARBITER });
+  const receipt = await review(bound, { review: NEON_CRITIC, arbiter: ASTRA });
   // Seats run in parallel: call order is open, the exact set is not.
   assert.equal(agyCalls.length, 2);
   assert.deepEqual(new Set(agyCalls.map(call => `${call.provider}/${call.model}`)),
     new Set([`${NEON_CRITIC.provider}/${NEON_CRITIC.model}`, `${OPUS_ARBITER.provider}/${OPUS_ARBITER.model}`]));
-  assert.deepEqual(sessions, [SOL_ARBITER.model]);
+  assert.deepEqual(sessions, [ASTRA.model]);
   assert.equal(receipt.panel.arbitration.decision, 'accept_with_notes');
   assert.equal(receipt.panel.arbitration.receipt.acceptor_score, 4);
   assert.equal(receipt.status, 'PASS');
@@ -305,10 +306,10 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     assert.equal(createHash('sha256').update(await readFile(join(journal, r.transcript_file))).digest('hex'), r.transcript_sha256);
   }
   sessions.length = 0;
-  const single = await review(bound, { review: NEON_CRITIC, arbiter: SOL_ARBITER, reviewPanel: { mode: 'single' } });
+  const single = await review(bound, { review: NEON_CRITIC, arbiter: ASTRA, reviewPanel: { mode: 'single' } });
   assert.equal(single.status, 'PASS');
   assert.equal(single.panel.reviews.length, 2, 'single policy must not bypass a high-risk dispute');
-  assert.deepEqual(sessions, [SOL_ARBITER.model]);
+  assert.deepEqual(sessions, [ASTRA.model]);
 });
 
 test('subscription Pi primaries use only their plan endpoint and credential', async (t) => {
@@ -490,7 +491,7 @@ test('operator allowSameFamily and preferredSecondarySeats: strict default, pref
   assert.deepEqual(strictPreferred, [DEVIN_SWE_CRITIC, DEEPSEEK_PI_CRITIC]);
 
   // With allowSameFamily: true and preferredSecondarySeats: [NEON_CRITIC], plan picks [DEVIN_SWE_CRITIC, NEON_CRITIC].
-  for (const arbiter of [DEVIN_OPUS_CRITIC, SOL_ARBITER, NEON_CRITIC]) {
+  for (const arbiter of [DEVIN_OPUS_CRITIC, ASTRA, NEON_CRITIC]) {
     const seats = planReviewPanel({
       executor: googleWorker,
       primary: DEVIN_SWE_CRITIC,

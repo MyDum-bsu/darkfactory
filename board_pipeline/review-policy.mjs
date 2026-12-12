@@ -12,8 +12,6 @@ const DEVIN_CRITIC_ENTRIES = [
   ['gpt-6-3-astra-high', 'high', 'openai'],
   ['gpt-6-3-astra-xhigh', 'xhigh', 'openai'],
   ['gpt-6-3-astra-medium', 'medium', 'openai'],
-  ['gpt-6-2-sol-high', 'high', 'openai'],
-  ['gpt-6-2-sol-medium', 'medium', 'openai'],
   ['swe-2-1-high', 'high', 'cognition'],
   ['swe-2-1-medium', 'medium', 'cognition'],
   ['swe-2-1-xhigh', 'xhigh', 'cognition'],
@@ -63,16 +61,13 @@ export function isAgyReview(review) {
 }
 // Legacy acceptance and setup gates use this name to select the attested host transport.
 export const isNeonReview = isAgyReview;
+// Historical receipt identity only.
 export const SOL_ARBITER = Object.freeze({ provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
 
 // Board #11994. For an Astra worker and Neon critic, an Opus arbiter
 // keeps all three families distinct. Sol shares the worker's family.
 export const OPUS_ARBITER = Object.freeze({ provider: 'agy', model: 'claude-opus-5.5', reasoningLevel: 'medium' });
 
-// Дефолтная пара без зачисленного keyring: исторический Pi/Sol-критик и
-// Neon-арбитр через pi-egress (host-agy/keyring не нужен — арбитр идёт
-// изолированным pi-раннером на egress generativelanguage.googleapis.com).
-export const PI_SOL_CRITIC = Object.freeze({ provider: 'openai', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
 export const NEON_PI_ARBITER = Object.freeze({ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high' });
 
 // Зачисление host-agy credential: непустой DF_AGY_KEYRING_ITEM (desktop) или
@@ -84,21 +79,17 @@ export function agyKeyringEnrolled(env = process.env) {
   return hasKeyring || hasTokenFile;
 }
 
-// Дефолтные роли L2 (Board #1666 DF-OPS-1.5): Neon medium primary +
-// Pi/Sol-арбитр — только при зачисленном keyring; без него дефолт
-// остаётся Pi/Sol L2 с Neon-арбитром через pi. Явно выбранный Neon сюда
-// не попадает: его fail-closed — agy_keyring_item_not_enrolled.
+// Use Devin Opus without a host Agy credential.
 export function defaultReviewRoles(env = process.env) {
   return agyKeyringEnrolled(env)
-    ? { critic: NEON_CRITIC, arbiter: SOL_ARBITER }
-    : { critic: PI_SOL_CRITIC, arbiter: NEON_PI_ARBITER };
+    ? { critic: NEON_CRITIC, arbiter: OPUS_ARBITER }
+    : { critic: DEVIN_OPUS_CRITIC, arbiter: NEON_PI_ARBITER };
 }
 
 const SKILLS = new Set(['logika', 'humanizer']);
-const LEGACY_PI_MODELS = new Set(['gpt-6.2-sol', 'gpt-6.3-astra']);
 
 export function isLegacyPiReview(review) {
-  return review?.provider === 'openai' && review.reasoningLevel === 'medium' && LEGACY_PI_MODELS.has(review.model);
+  return review?.provider === 'openai' && review.reasoningLevel === 'medium' && review.model === 'gpt-6.3-astra';
 }
 
 // Pinned subscription Pi critics: exact provider/model pairs at medium|high,
@@ -169,12 +160,9 @@ export function isOpusArbiter(arbiter) {
     ['medium', 'high'].includes(arbiter.reasoningLevel);
 }
 
-// Утверждённый арбитр Neon-reviewed маршрута: Sol (openai) или Opus
-// (anthropic), оба с reasoningLevel medium|high. Допуск арбитра здесь —
-// только разрешение формы; независимость триады из трёх различных известных
-// семейств по-прежнему доказывается assertTriadIndependent отдельно.
+// Family independence is checked separately by assertTriadIndependent.
 export function isNeonArbiter(arbiter) {
-  return isSolArbiter(arbiter) || isOpusArbiter(arbiter) || isDevinArbiter(arbiter) ||
+  return isOpusArbiter(arbiter) || isDevinArbiter(arbiter) ||
     (arbiter?.provider === NEON_CRITIC.provider && arbiter.model === NEON_CRITIC.model &&
       arbiter.reasoningLevel === NEON_CRITIC.reasoningLevel);
 }
