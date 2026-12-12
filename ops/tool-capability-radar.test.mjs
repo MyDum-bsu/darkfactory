@@ -90,7 +90,10 @@ test('machine snapshots use ISO 8601 UTC, ISO 639-1 en, all seven binaries and s
     assert.ok(!Object.hasOwn(options.env ?? {}, 'OSC7577_TOKEN'));
   }
   assert.ok(f.calls.some(([bin, args]) => bin === 'codex' && args === 'exec resume --help'));
-  assert.ok(f.calls.some(([bin, args]) => bin === 'vb' && args === 'tasks claim --help'));
+  for (const [tool, paths] of [['vb', ['tasks claim', 'tasks run', 'tasks assign', 'tasks needs', 'serve']],
+    ['hc', ['ls', 'events', 'file read', 'file edit', 'file write']], ['bb', ['thread']]]) {
+    for (const path of paths) assert.ok(f.calls.some(([bin, args]) => bin === tool && args === path + ' --help'), path);
+  }
   assert.doesNotMatch(JSON.stringify(snap), /private|fake|test-credential|board\.invalid/);
   assert.throws(() => isoTime('2026-12-12'), /invalid_state/);
   assert.throws(() => isoTime('2026-12-12T00:00:00+00:00'), /invalid_state/);
@@ -119,6 +122,59 @@ test('parsers retain identifiers and contract changes only, including nested Boa
   shuffled.methods.reverse();
   shuffled.components.schemas.Terminal.title = 'private';
   assert.deepEqual(parseOpenRpc(JSON.stringify(shuffled)), parseOpenRpc(JSON.stringify(rpc(false))));
+});
+
+test('AGY available subcommands survive while BB context and quick-start examples stay out of proposals', async t => {
+  const f = await fixture(t);
+  let changed = false;
+  const runner = async (bin, args, opts) => {
+    if (bin === 'bb' && args.join(' ') === 'thread --help') return ok(
+      'Commands:\n  wait <id>       wait\n  spawn|create [options]  start\n  queue     manage\n');
+    if (args.join(' ') !== '--help') return f.options.runner(bin, args, opts);
+    if (bin === 'agy') return ok('Usage of agy:\n  --sandbox     use a sandbox\n\nAvailable subcommands:\n' +
+      '  acp       protocol\n  ' + (changed ? 'remote-control' : 'agent') + '    session\n');
+    return ok('Usage: bb [options] [command]\nOptions:\n  -h, --help      show help\nCommands:\n  thread    manage\n' +
+      'Current context:\n  private   value\nQuick start:\n  bb thread spawn --provider private\n  --example fake\n');
+  };
+  const opts = { ...f.options, runner, dryRun: false, tools: ['agy', 'bb-app'] };
+  const first = await runRadar(opts);
+  const agy = first.snapshot.tools.agy.probes.help;
+  assert.deepEqual(Object.keys(agy.commands), ['acp', 'agent']);
+  assert.deepEqual(Object.keys(agy.flags), ['--sandbox']);
+  const bb = first.snapshot.tools['bb-app'].probes.help;
+  assert.deepEqual(Object.keys(bb.commands), ['thread']);
+  assert.deepEqual(Object.keys(bb.flags), ['--help', '-h']);
+  assert.deepEqual(Object.keys(first.snapshot.tools['bb-app'].probes['help thread'].commands),
+    ['thread create', 'thread queue', 'thread spawn', 'thread wait']);
+  changed = true;
+  const result = await runRadar({ ...opts, now: t1 });
+  assert.deepEqual(result.deltas.map(x => x.tool), ['agy']);
+  assert.deepEqual(result.deltas[0].removed.commands, ['agent']);
+  assert.deepEqual(result.deltas[0].added.commands, ['remote-control']);
+  assert.equal(result.proposals[0].priority, 'high');
+  assert.doesNotMatch(JSON.stringify([first, result]), /private|bb thread spawn|--example/);
+});
+
+test('Board source verbs have independent signatures and wrapped descriptions never become flags', () => {
+  const read = target => parseToolHelp('usage: board <command>\n  sources [key]             list\n' +
+    '  sources <key> read ' + target + '   read\n  sources <key> events [channel]  events\n' +
+    '  sources <key> join <id>   join\n  tasks claim <id>   with\n                       --ready to select\n' +
+    'filters:  --text <text>   --after <id>\n          --mentions [@handle]\n', { bin: 'vb' });
+  const before = read('<target>'), after = read('[target]');
+  assert.deepEqual(Object.keys(before.commands), ['sources', 'sources events', 'sources join', 'sources read', 'tasks claim']);
+  assert.deepEqual(Object.keys(before.flags), ['--after', '--mentions', '--text']);
+  assert.deepEqual(Object.keys(before.commands).filter(k => before.commands[k] !== after.commands[k]), ['sources read']);
+  const option = suffix => parseToolHelp('options:\n  --file <path>' + suffix + '  read input',
+    { bin: 'vb', command: 'post' }).flags['post --file'];
+  assert.notEqual(option(''), option('...'));
+});
+
+test('Herdr root help distinguishes inline global declarations, scoped alternatives and narrative examples', () => {
+  const hc = parseToolHelp('Terminals\n  ls    list\n                --table also available\nMore\n' +
+    '  update [--version X|--from <file>]    update\nOptions: --json (see --ignored), -V --version,\n' +
+    '--licenses (terms).\nExamples\n  hc run --bg example\n  --private example', { bin: 'hc' });
+  assert.deepEqual(Object.keys(hc.commands), ['ls', 'update']);
+  assert.deepEqual(Object.keys(hc.flags), ['--json', '--licenses', '--version', '-V', 'update --from', 'update --version']);
 });
 
 test('nonempty deltas are exact and actionable, merge safely and survive a concurrent repeat', async t => {

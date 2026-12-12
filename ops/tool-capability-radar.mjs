@@ -13,9 +13,11 @@ import { releaseManifest, defaultCommandExists, defaultRunner, fleetTools, manag
 import { recordSnapshots, isoTime } from './tool-radar-store.mjs';
 
 const groups = Object.freeze({
-  vb: ['tasks', 'tasks create', 'tasks claim', 'post', 'label', 'tail', 'schedule', 'schedules', 'schemas', 'read', 'inbox'],
-  hc: ['run', 'wait', 'keep', 'file'],
+  vb: ['tasks', 'tasks create', 'tasks claim', 'tasks assign', 'tasks needs', 'tasks run', 'tasks block',
+    'tasks complete', 'post', 'label', 'tail', 'schedule', 'schedules', 'schemas', 'read', 'inbox', 'serve'],
+  hc: ['run', 'wait', 'keep', 'ls', 'events', 'file', 'file read', 'file write', 'file edit'],
   codex: ['exec', 'exec resume', 'resume', 'features'],
+  bb: ['thread'],
 });
 const deny = () => { throw Error('tool_probe_invalid'); };
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -118,35 +120,51 @@ export function parseToolHelp(input, { bin, command = '' } = {}) {
   for (let line of plain(input)) {
     if (line.length > 2048 || /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(line)) continue;
     if (/^(?:usage|board \d+\.)/i.test(line)) { section = bin === 'vb' && !command ? 'commands' : ''; continue; }
-    if (/^(?:commands?|subcommands?|terminals|talk to programs|no terminal|more|available commands)\s*:?\s*$/i.test(line)) {
+    if (/^(?:(?:available )?(?:sub)?commands?|terminals|talk to programs|no terminal|more)\s*:?\s*$/i.test(line)) {
       section = 'commands'; continue;
     }
-    if (/^(?:options?|arguments?|examples?|env|environment|flags|global options?)\s*:/i.test(line)) {
-      section = /^(?:options?|flags|global)/i.test(line) ? 'flags' : 'ignore';
+    // Core prints global flags as a comma-separated sentence over two
+    // lines. Accept only declaration tokens outside the parentheticals.
+    if (bin === 'hc' && !command && (/^Options: --/.test(line) || (section === 'inline' && /^--/.test(line)))) {
+      const row = line.replace(/^Options:\s*/, '').replace(/\([^()]*\)/g, '');
+      for (const group of row.split(',')) {
+        const keys = group.trim().replace(/\.$/, '').trim().split(/\s+/);
+        if (keys.every(k => /^--?[a-zA-Z][\w-]*$/.test(k))) for (const k of keys) addFlag('', k);
+      }
+      section = line.endsWith(',') ? 'inline' : 'ignore';
       continue;
     }
+    if (/^(?:options?|flags|global options?)\s*:/i.test(line)) { section = 'flags'; continue; }
     if (/^(?:filters|global):/i.test(line)) {
-      section = 'flags';
+      section = 'grouped';
       line = line.replace(/^\w+:/, '  ');
+    } else if (/^(?:examples?\s*$|[A-Za-z][\w -]*:)/i.test(line)) {
+      // End the declaration table at unrecognized headings too. BB appends
+      // context, a URL and command examples directly below the real verbs.
+      section = 'ignore'; continue;
     }
     if (section === 'ignore') continue;
-    if (/^\s+-{1,2}[a-zA-Z]/.test(line)) {
-      const declaration = line.trim().split(/\s{2,}(?!-)/, 1)[0];
-      for (const [, flag, param] of declaration.matchAll(/(?:^|[\s,])(--?[a-zA-Z][\w-]*)(?:[= ]+(<[^>]{1,48}>|\[[^\]]{1,48}\]|[A-Z_]{2,24}))?/g)) {
+    if (section !== 'commands' && /^\s{1,10}--?[a-zA-Z]/.test(line)) {
+      const declaration = line.trim().split(section === 'grouped' ? /\s{2,}(?![\s-])/ : /\s{2,}/, 1)[0];
+      for (const [, flag, param] of declaration.matchAll(/(?:^|[\s,])(--?[a-zA-Z][\w-]*)(?:[= ]+((?:<[^>]{1,48}>|\[[^\]]{1,48}\]|[A-Z_]{2,24})(?:\.\.\.)?))?/g)) {
         addFlag(command, flag, param);
       }
       continue;
     }
-    if (section !== 'commands' || !/^ {1,4}[a-z][\w-]*(?:[ |\t]|$)/.test(line)) continue;
+    if (section !== 'commands' || !/^ {1,4}[a-z]/.test(line)) continue;
     const syntax = line.trim().split(/\s{2,}|\t/, 1)[0];
-    const names = syntax.match(/^[a-z][\w-]*(?: [a-z][\w-]*(?:\|[a-z][\w-]*)*){0,2}(?=\s*(?:<|\[|-|$))/)?.[0];
+    // "sources <key> read" and "sources <key> join" are distinct Board
+    // verbs. Keep the positional slot in the signature, never in the ID.
+    const sourceVerb = bin === 'vb' && /^sources <[\w-]+> ([a-z][\w-]*)(?= |$)/.exec(syntax);
+    const names = sourceVerb ? 'sources ' + sourceVerb[1] :
+      syntax.match(/^(?:[a-z][\w-]* ){0,2}[a-z][\w-]*(?:\|[a-z][\w-]*)*(?=\s*(?:<|\[|\(|-|$))/)?.[0];
     if (!names) continue;
     const parts = names.split(' '), last = parts.pop();
     for (const verb of last.split('|')) {
       const path = commandPath([...parts, verb].join(' '));
       if (!path) continue;
-      commands.set(path, hash(syntax.slice(names.length).trim()));
-      for (const [, flag] of syntax.matchAll(/(?:^|[\s[])(--[a-z][\w-]*)/g)) addFlag(path, flag);
+      commands.set(path, hash(syntax.slice(sourceVerb ? 'sources'.length : names.length).trim()));
+      for (const [, flag] of syntax.matchAll(/(?:^|[\s[(|])(--[a-z][\w-]*)/g)) addFlag(path, flag);
     }
   }
   if (!commands.size && !flags.size) deny();
