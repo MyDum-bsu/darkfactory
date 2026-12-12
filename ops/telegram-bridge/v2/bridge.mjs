@@ -3,7 +3,7 @@ import { createDelivery, inForum, ownMessage, recoverReply } from './delivery.mj
 import { createPorts } from './ports.mjs';
 import { projectAlerts } from './alerts-dedup.mjs';
 import { projectCockpit } from './live-cockpit.mjs';
-import { answer, projectDecisions } from './needs-you-v2.mjs';
+import { answer, DEFAULT_MS, projectDecisions } from './needs-you-v2.mjs';
 import { intake, intakeChoice, intakeTopic, projectIntake } from './intake-router.mjs';
 import { projectShipped, shippedChoice } from './shipped-notifier.mjs';
 
@@ -85,6 +85,13 @@ export function bridge({ config, state, signal, now = Date.now, fetchImpl, log =
       lastSnapshot = await ctx.ports.snapshot();
       await project(ctx, lastSnapshot, updates.length < 25);
       nextProjection = now() + (updates.length === 25 ? 0 : 15_000);
+      // A refresh just before the deadline must not postpone it a full cycle.
+      for (const card of state.active('decision')) {
+        if (card.intent) continue;
+        for (const due of [card.offered?.at + DEFAULT_MS, card.decision.bound.expiresAt]) {
+          if (due > now()) nextProjection = Math.min(due, nextProjection);
+        }
+      }
     }
     const posted = await ctx.tg.flush();
     if (posted?.kind === 'decision' && posted.clockFor && posted.offered && !posted.intent) {
@@ -101,7 +108,8 @@ export function bridge({ config, state, signal, now = Date.now, fetchImpl, log =
           await delay(Math.min(pause, 60_000), undefined, { signal });
           continue;
         }
-        await step(state.dirty().length ? 1 : 5);
+        const seconds = Math.max(0, Math.ceil((nextProjection - now()) / 1000));
+        await step(Math.min(state.dirty().length ? 1 : 5, seconds));
         backoff = 1000;
       } catch (e) {
         if (signal.aborted) break;

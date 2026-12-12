@@ -185,8 +185,9 @@ export async function projectDecisions(ctx, snapshot, allowDefaults = false) {
     if (card.intent) {
       await settle(ctx, card, snapshot, d);
       map.delete(card.key);
-    } else if (!d && snapshot) {
-      present(ctx, card, snapshot, card.decision, '🛑 Нет актуального вопроса · выбор закрыт');
+    } else if (!d) {
+      present(ctx, card, snapshot, card.decision, snapshot
+        ? '🛑 Нет актуального вопроса · выбор закрыт' : '🔎 Нет свежего снимка · выбор на паузе');
     }
   }
   for (const [key, d] of map) {

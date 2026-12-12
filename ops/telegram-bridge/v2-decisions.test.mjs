@@ -51,6 +51,33 @@ test('a full poll batch cannot overtake an owner answer queued at the deadline',
   assert.equal(writes(f)[0].body.actor, 'owner');
 });
 
+test('a projection at 19:59 schedules the exact deadline even without a restart', async t => {
+  const f = await fixture(t);
+  await show(f);
+  await f.step(1200);
+  await f.step(DEFAULT_MS - 2200);
+  assert.equal(writes(f).length, 0);
+  await f.step(1000);
+  assert.equal(writes(f).length, 1);
+  assert.equal(writes(f)[0].body.requestedAt, f.now());
+});
+
+test('degraded snapshots revoke buttons and a fresh offer requires a new confirmed clock', async t => {
+  const f = await fixture(t);
+  const m = await show(f);
+  f.snapshot.boardStatus.ok = false;
+  await f.step(16_000);
+  assert.match(f.message('decisions').text, /выбор на паузе/);
+  assert.deepEqual(f.message('decisions').reply_markup.inline_keyboard, []);
+  f.tap(m, button(m, 'Ждать'));
+  f.snapshot.boardStatus.ok = true;
+  await f.step(DEFAULT_MS);
+  assert.notEqual(button(f.message('decisions'), 'Ждать').callback_data, button(m, 'Ждать').callback_data);
+  assert.equal(writes(f).length, 0);
+  const [card] = f.ctx.state.active('decision');
+  assert.equal(card.offered.at, f.now());
+});
+
 test('owner-only, exact thread, original bot message, nonce and ID required before any effect', async t => {
   const f = await fixture(t);
   const m = await show(f);
