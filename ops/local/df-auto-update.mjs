@@ -691,7 +691,6 @@ export async function runAutoUpdate(options = {}, deps = {}) {
     }
 
     const scopes = new Set();
-    const observed = new Set();
     const scan = async (strict = false) => {
       const lines = await scanBusyProcesses(ctx, deps, strict);
       for (const line of lines) {
@@ -700,10 +699,7 @@ export async function runAutoUpdate(options = {}, deps = {}) {
           scopes.add(line);
         } else {
           const scope = busyScope(line);
-          if (scope !== null && globallyRelevant) {
-            scopes.add(scope);
-            observed.add(line);
-          }
+          if (scope !== null && globallyRelevant) scopes.add(scope);
         }
       }
       return lines;
@@ -786,8 +782,9 @@ export async function runAutoUpdate(options = {}, deps = {}) {
       component.restart !== 'deferred_busy');
     report.status = failed ? 'partial_failure' : ctx.dryRun ? 'dry_run' :
       anyDeferred ? (anyCompletedApplicable ? 'partial_deferred' : 'deferred_busy') : 'ok';
-    report.busyProcesses = (scopes.has('process_scan_unavailable') ?
-      ['process_scan_unavailable', ...observed] : [...observed]).slice(0, 20);
+    // Process arguments can contain full worker prompts and session secrets.
+    // Keep only the fixed scope names used to make the deferral decision.
+    report.busyProcesses = [...scopes].sort();
     report.busy = report.busyProcesses.length > 0;
     report.components = components;
     report.pending = Object.keys(items).sort();

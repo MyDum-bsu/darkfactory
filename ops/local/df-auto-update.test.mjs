@@ -184,7 +184,8 @@ for (const [line, tool] of [
     assert.equal(report.busy, true);
     assert.equal(report.ok, true);
     assert.equal(report.status, 'partial_deferred');
-    assert.deepEqual(report.busyProcesses, [line]);
+    assert.deepEqual(findBusyProcesses(line), [line]);
+    assert.deepEqual(report.busyProcesses, [tool]);
     assert.deepEqual(report.pending, [tool, 'bb-app'].sort());
 
     const byName = componentsByName(report);
@@ -206,6 +207,26 @@ for (const [line, tool] of [
     assert.deepEqual(persisted, report);
   });
 }
+
+test('active process reports contain only deduplicated scopes, never commands, prompts or credentials', async t => {
+  const env = await fixture(t);
+  const processList = [
+    '41 hc send target internal-payload',
+    '42 /opt/codex exec resume private-session',
+    '43 node /apps/@openai/codex/bin/codex.js --config private-value',
+    '44 /opt/devin run private-prompt',
+  ].join('\n');
+  const harness = fakeHarness(env, { processList });
+  const report = await runAutoUpdate(options(env, 'hub'), harness);
+  assert.equal(report.busy, true);
+  assert.deepEqual(report.busyProcesses, ['@openai/codex', 'devin', 'runtime']);
+  assert.equal(componentsByName(report).devin.status, 'deferred_busy');
+  assert.equal(componentsByName(report).darkfactory.status, 'deferred_busy');
+  const state = await readFile(env.stateFile, 'utf8');
+  assert.deepEqual(JSON.parse(state), report);
+  const pending = await readFile(env.pendingFile, 'utf8');
+  assert.doesNotMatch(state + pending, /internal-payload|private-|\/opt\/|\/apps\/|--config/);
+});
 
 test('controller daemon detection parses --state forms and attempt phase conservatively', async t => {
   const env = await fixture(t);
@@ -253,11 +274,12 @@ test('continuously running idle controller daemons do not defer updates', async 
   }
 });
 
-function assertFactoryControllerDeferral(report, harness, busyProcesses) {
+function assertFactoryControllerDeferral(report, harness, processList) {
   assert.equal(report.status, 'partial_deferred');
   assert.equal(report.busy, true);
   assert.equal(report.ok, true);
-  assert.deepEqual(report.busyProcesses, busyProcesses);
+  assert.deepEqual(findBusyProcesses(processList), [processList]);
+  assert.deepEqual(report.busyProcesses, ['runtime']);
   assert.deepEqual(report.pending, ['bb-app', 'darkfactory', 'gitmark']);
   const byName = componentsByName(report);
   for (const name of ['agy', 'devin', 'bb', 'pi']) assert.equal(byName[name].status, 'updated', name);
@@ -282,7 +304,7 @@ test('controller daemon with an active attempt phase defers updates', async t =>
   const processList = `999 node /factory/board_pipeline/run-isolated.mjs --execute --daemon --state ${stateDir}`;
   const harness = fakeHarness(env, { processList });
   const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assertFactoryControllerDeferral(report, harness, [processList]);
+  assertFactoryControllerDeferral(report, harness, processList);
 });
 
 test('non-daemon controller workers remain busy even when their attempt is idle', async t => {
@@ -293,7 +315,7 @@ test('non-daemon controller workers remain busy even when their attempt is idle'
   const processList = `999 node /factory/board_pipeline/run-isolated.mjs --execute --state ${stateDir}`;
   const harness = fakeHarness(env, { processList });
   const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assertFactoryControllerDeferral(report, harness, [processList]);
+  assertFactoryControllerDeferral(report, harness, processList);
 });
 
 for (const processList of [
@@ -306,7 +328,7 @@ for (const processList of [
     const env = await fixture(t);
     const harness = fakeHarness(env, { processList });
     const report = await runAutoUpdate(options(env, 'hub'), harness);
-    assertFactoryControllerDeferral(report, harness, [processList]);
+    assertFactoryControllerDeferral(report, harness, processList);
   });
 }
 
@@ -1135,7 +1157,8 @@ test('agent observed by the post-install rescan blocks its remaining update', as
   const report = await runAutoUpdate(options(env, 'hub'), harness);
   const byName = componentsByName(report);
   assert.equal(report.busy, true);
-  assert.deepEqual(report.busyProcesses, [busy]);
+  assert.deepEqual(findBusyProcesses(busy), [busy]);
+  assert.deepEqual(report.busyProcesses, ['pi']);
   assert.equal(byName['bb-app'].status, 'updated');
   assert.equal(byName['bb-app'].restart, 'deferred_busy');
   assert.equal(byName.pi.status, 'deferred_busy');
@@ -1367,7 +1390,7 @@ test('active hc orchestration defers repository and bb-app install obligations s
   const processList = '999 /usr/local/bin/hc send task';
   const harness = fakeHarness(env, { processList });
   const report = await runAutoUpdate(options(env, 'hub'), harness);
-  assertFactoryControllerDeferral(report, harness, [processList]);
+  assertFactoryControllerDeferral(report, harness, processList);
 });
 
 test('which/dhcpcd process lines do not defer updates', async t => {
