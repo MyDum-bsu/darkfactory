@@ -344,7 +344,7 @@ test('Neon rejects same-family and drifting worktree', async t => {
   await assert.rejects(run(binding, profile), { reason: 'worktree_drift_during_review' });
 });
 
-test('a 640 KiB candidate patch remains complete on disk, not clipped or embedded in the Agy prompt', async t => {
+test('a 640 KiB line stays complete on disk and a lone legacy Agy event cannot prove full coverage', async t => {
   const { repo, journal, binding, profile } = await neonFixture(t);
   const body = 'a'.repeat(640 * 1024) + '\nLARGE_PATCH_TRAILER\n';
   const candidate_sha = await commitFile(repo, body);
@@ -356,8 +356,9 @@ test('a 640 KiB candidate patch remains complete on disk, not clipped or embedde
     assert.ok(patch.includes(`+${body.split('\n')[0]}\n+LARGE_PATCH_TRAILER\n`));
     return wire(cwd);
   } });
-  const receipt = await run({ ...binding, candidate_sha, subject_digest }, profile);
-  assert.equal(receipt.snapshot_reads, 1);
+  // An unsupported packet still exists intact. A PASS from the legacy
+  // direct adapter must be refused even after a matching read event.
+  await assert.rejects(run({ ...binding, candidate_sha, subject_digest }, profile), { reason: 'agy_diff_unread' });
 });
 
 test('Agy transport launches in the read-only staged snapshot and never inherits task authority', async t => {

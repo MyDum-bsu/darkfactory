@@ -79,6 +79,10 @@ test('parseDevinTranscript enforces ATIF-v1.7, model match, tool allowlist, snap
     { expectedModel: 'claude-opus-5-5-high', mode: 'critic' });
   assert.equal(ok.sessionId, 'devin-sess-1');
   assert.deepEqual(ok.verifiedReads, ['diff.patch']);
+  const partial = JSON.parse(makeAtif());
+  partial.steps[0].tool_calls[0].arguments.limit = 1;
+  assert.deepEqual(mod.parseDevinTranscript(JSON.stringify(partial), snap,
+    { expectedModel: 'claude-opus-5-5-high', mode: 'critic' }).verifiedReads, []);
   assert.deepEqual(ok.usage, { input: 120, output: 40, cached: 20 });
   assert.equal(JSON.parse(ok.text).verdict, 'PASS');
 

@@ -143,18 +143,20 @@ async function adjacentEvidence(root, { path, name, content }, changed) {
   return rows;
 }
 
-// Conservative line windows fit ordinary read output limits including line
-// numbers. Unsupported or oversized inputs use the original manual protocol.
+// The navigation index has a smaller limit than the evidence itself.
+// Keep each receipt below the readers' line and byte ceilings.
+const MAX_PARTS = 32;
+const PART_BYTES = 16 * 1024;
 export function reviewPages(packet) {
-  if (packet.length > PATCH_LIMIT + FOCUS_LIMIT + 128 || packet.includes(0) || !isUtf8(packet)) return [];
+  if (packet.length > MAX_PARTS * PART_BYTES || packet.includes(0) || !isUtf8(packet)) return [];
   const pages = [];
   let start = 1, bytes = 0, n = 0;
   for (const line of packet.toString('utf8').match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const size = Buffer.byteLength(line);
-    if (size > 16 * 1024) return [];
-    if (bytes + size > 16 * 1024 || n + 1 - start >= 300) {
+    if (size > PART_BYTES) return [];
+    if (bytes + size > PART_BYTES || n + 1 - start >= 300) {
       pages.push([start, n]);
-      if (pages.length >= 8) return [];
+      if (pages.length >= MAX_PARTS) return [];
       start = n + 1;
       bytes = 0;
     }

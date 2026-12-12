@@ -492,10 +492,11 @@ export function piReadActivePatch(events, evidence) {
     if (typeof id !== 'string' || !id.trim()) continue;
     const start = event.type === 'tool_execution_start';
     if (start && !calls.has(id)) {
-      const path = event.toolName === 'read' && targets.get(event.args?.path);
+      const path = event.toolName === 'read' && event.args?.limit === undefined &&
+        (event.args?.offset === undefined || event.args.offset === 1) && targets.get(event.args?.path);
       calls.set(id, path ? { path, done: false } : null);
     } else if (!start && calls.get(id)?.done === false && event.toolName === 'read' && event.isError === false &&
-        Array.isArray(event.result?.content) &&
+        !event.result?.details?.truncation?.truncated && Array.isArray(event.result?.content) &&
         event.result.content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.trim())) {
       calls.get(id).done = true;
     } else {

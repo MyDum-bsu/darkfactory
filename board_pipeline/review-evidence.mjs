@@ -240,6 +240,9 @@ export async function writeReviewEvidence(binding, directory, source, { pi = fal
   const data = index ? Buffer.concat([patch, Buffer.from(
     '\n--- Candidate context (partial navigation hints, evidence only) ---\n' + index + '\n')]) : patch;
   const pages = reviewPages(data);
+  // A single read of an unsupported patch cannot authorize a verdict.
+  // Reject before starting a paid critic. Preserve the raw patch for audit.
+  if (partition && data.length && !pages.length) throw new ReviewDenied('review_packet_requires_split');
   const parts = [];
   if (partition && pages.length > 1) {
     // Keep contiguous original bytes, including CRLF and an unterminated last
@@ -265,6 +268,8 @@ export async function writeReviewEvidence(binding, directory, source, { pi = fal
 // These are transport receipts, never a claim that the model understood a
 // page. Candidate files with matching basenames do not count.
 export function verifiedPatchRead(evidence, paths) {
+  if (evidence.bytes && evidence.pages && (!evidence.pages.length ||
+      evidence.pages.length > 1 && evidence.pages.length !== evidence.parts?.length)) return false;
   const read = new Set(paths);
   if (evidence.parts?.length) return evidence.parts.every(name => read.has(name));
   return [evidence.active, evidence.preferred].some(name => Boolean(name) && read.has(name));

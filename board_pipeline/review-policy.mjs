@@ -355,7 +355,7 @@ function reviewOwnerBlock(card, prompt) {
 }
 
 const readerRules = {
-  agy: 'Use only read_file (StartLine, EndLine, ByteOffset) on the published snapshot.',
+  agy: 'Use only read_file. Paginate sources via StartLine, EndLine, ByteOffset.',
   devin: 'Use only read, grep, find_file_by_name inside the snapshot.',
   pi: 'Use only read, grep, find and ls on the read-only mounts.',
 };
@@ -374,11 +374,11 @@ function reviewNavigation({ transport, evidence, files, captures }) {
   if (evidence?.preferred) {
     if (evidence.parts?.length) {
       const parts = evidence.parts.map(name => root + name).join(', ');
-      lines.push(`Read all parts in order, in one batch where possible. PASS requires every part. Files: ${parts}.`,
+      lines.push(`Read parts in order (path only). Batch if possible. PASS requires every part. Files: ${parts}.`,
         `Together they contain the entire ${evidence.active} and any adjacent context (${evidence.bytes} bytes).`);
     } else {
       const pack = evidence.preferred !== evidence.active;
-      lines.push(`Read ${root}${evidence.preferred} completely (${evidence.bytes} bytes)${pack
+      lines.push(`Read ${root}${evidence.preferred} completely (path only, ${evidence.bytes} bytes)${pack
         ? `, including the entire ${evidence.active} and nearby source excerpts` : ''}.`);
     }
     lines.push(`Use ${pi ? '/candidate/' : 'candidate/'} for missing dependencies and evidence. Batch targeted reads. Reopen only for gaps or conflicts.`);

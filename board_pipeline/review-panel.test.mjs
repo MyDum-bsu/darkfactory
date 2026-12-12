@@ -246,7 +246,8 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
   const voteJson = { verdict: 'PASS', summary: 'reviewed', findings: [soft], checked_invariants: ['sum'], subject_digest };
   const sessions = [];
   const agyCalls = [];
-  const options = { journal, piRoot, sandbox: async ({ argv, snapshot }) => {
+  const options = { journal, piRoot, reviewContext: { skills: 'Review', rules: 'Check the diff', taste: 'Exact' },
+    sandbox: async ({ argv, snapshot }) => {
     if (argv[0] === 'node') {
       assert.equal(await readFile(join(snapshot, 'sum.js'), 'utf8'), body);
       return { code: 0, stdout: '["candidate/sum.js"]' };
@@ -278,8 +279,11 @@ test('bound dynamic route: exact large diff launches Neon and Opus over the subs
     const initModel = isOpus ? 'claude-opus-5-5-medium' : NEON_CRITIC.model;
     const response = isOpus ? { ...voteJson, verdict: 'REWORK', findings: [{ ...bug, red_sha: candidate_sha, green_sha: base.base_sha }, { ...soft, severity: 'nit' }] }
       : voteJson;
+    const reads = ['review-1.pack', 'review-2.pack'];
+    const packet = (await Promise.all(reads.map(part => readFile(join(snapshot, part), 'utf8')))).join('');
+    assert.ok(packet.startsWith(await readFile(join(snapshot, 'diff.patch'), 'utf8')));
     return { code: 0, cwd: snapshot, stdout: agyStreamFixture(response,
-      { cwd: snapshot, model: initModel, reads: ['diff.patch'] }) };
+      { cwd: snapshot, model: initModel, reads }) };
   } };
   const { review } = l2CriticRunners({ makeRunner: isolatedNeonReviewRunner, options });
   const receipt = await review(bound, { review: NEON_CRITIC, arbiter: SOL_ARBITER });

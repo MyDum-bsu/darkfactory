@@ -90,7 +90,11 @@ function checkSnapshotTool(root, name, args) {
   for (const key of keys.slice(1)) {
     if (Object.hasOwn(args, key) && !safeArgument(key, args[key])) throw forbidden(name, [key]);
   }
-  return { name, path };
+  // Include range use in both the trusted pre-tool log and the stream.
+  // Ranged source navigation remains valid but cannot prove a packet read.
+  const ranged = (name === 'read_file' || name === 'view_file') &&
+    (args.StartLine > 1 || args.EndLine !== undefined || args.Offset > 0 || args.ByteOffset > 0 || args.Limit !== undefined);
+  return { name, path, ...(ranged && { ranged: true }) };
 }
 
 function frozenSet(values) {

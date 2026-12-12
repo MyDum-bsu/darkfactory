@@ -5,7 +5,7 @@ import test from 'node:test';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { isolatedPiReviewRunner, piReadActivePatch } from './review-runner.mjs';
 import { focusIndex, reviewPages } from './review-focus.mjs';
-import { writeReviewEvidence } from './review-evidence.mjs';
+import { verifiedPatchRead, writeReviewEvidence } from './review-evidence.mjs';
 import { buildReviewInstruction, NEON_CRITIC, SEVERITY_RUBRIC } from './review-policy.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
 
@@ -142,7 +142,9 @@ test('read plan partitions exact UTF-8 lines within the page bounds, including a
     return part;
   }).join(''), text);
   assert.deepEqual(reviewPages(Buffer.from('x\n'.repeat(301))), [[1, 300], [301, 301]]);
-  for (const other of ['x'.repeat(16385), '\0', 'x\n'.repeat(2600), '']) {
+  assert.equal(reviewPages(Buffer.from('x\n'.repeat(2600))).length, 9);
+  assert.equal(reviewPages(Buffer.from('x\n'.repeat(9600))).length, 32);
+  for (const other of ['x'.repeat(16385), '\0', 'x\n'.repeat(9601), '']) {
     assert.deepEqual(reviewPages(Buffer.from(other)), []);
   }
 });
@@ -178,10 +180,11 @@ test('navigation ignores links and never resolves synthetic paths outside a snap
 
 test('a partial packet, a repeated page and a whole-file alias cannot satisfy a multipart review', async t => {
   const { repo, journal, binding, profile } = await neonFixture(t);
-  const candidate_sha = await commitFile(repo, '// µ bytes and a marker\r\n'.repeat(755) + 'export const done = true;');
+  const candidate_sha = await commitFile(repo, '// µ bytes and a marker\r\n'.repeat(4400) + 'export const done = true;');
   const active = { ...binding, candidate_sha, subject_digest };
   const evidence = await writeReviewEvidence(active, journal, repo, { partition: true });
-  assert.ok(evidence.parts.length >= 3);
+  assert.ok(evidence.bytes > 100 * 1024);
+  assert.ok(evidence.parts.length >= 15);
   const blocks = await Promise.all(evidence.parts.map(name => readFile(join(journal, name))));
   assert.ok(blocks.every(bytes => bytes.length > 0 && bytes.length <= 16 * 1024));
   const original = await readFile(join(journal, 'diff.patch'));
@@ -192,6 +195,15 @@ test('a partial packet, a repeated page and a whole-file alias cannot satisfy a 
   const partial = [...evidence.parts.slice(0, -1), evidence.parts[0], 'diff.patch'];
   assert.equal(piReadActivePatch(events(partial), evidence), false);
   assert.equal(piReadActivePatch(events(evidence.parts), evidence), true);
+  for (const range of [{ offset: 2 }, { limit: 1 }]) {
+    const subset = structuredClone(events(evidence.parts));
+    Object.assign(subset[0].args, range);
+    assert.equal(piReadActivePatch(subset, evidence), false);
+  }
+  const truncated = structuredClone(events(evidence.parts));
+  truncated[1].result.details = { truncation: { truncated: true } };
+  assert.equal(piReadActivePatch(truncated, evidence), false);
+  let ranged = false;
   let reads = partial;
   const review = isolatedNeonReviewRunner({ journal, reviewContext, prompt: 'Check all files.',
     sandbox: async () => ({ code: 0, stdout: '["candidate/sum.js"]' }),
@@ -201,10 +213,30 @@ test('a partial packet, a repeated page and a whole-file alias cannot satisfy a 
       for (const [i, name] of evidence.parts.entries()) {
         assert.deepEqual(await readFile(join(snapshot, name)), blocks[i]);
       }
-      return { code: 0, cwd: snapshot, stdout: agyStreamFixture(verdict, { cwd: snapshot, reads }) };
+      const stream = agyStreamFixture(verdict, { cwd: snapshot, reads });
+      return { code: 0, cwd: snapshot, stdout: ranged ? stream.replace('"Path":', '"Limit":1,"Path":') : stream };
     } });
   await assert.rejects(review(active, profile), { reason: 'agy_diff_unread' });
   reads = evidence.parts;
+  ranged = true;
+  await assert.rejects(review(active, profile), { reason: 'agy_diff_unread' });
+  ranged = false;
   assert.equal((await review(active, profile)).status, 'PASS');
   assert.deepEqual(reviewPages(Buffer.from([0xff, 0x0a, 0x61])), []);
+});
+
+test('unsupported L2 packets deny a single-file receipt and stop before critic launch', async t => {
+  for (const source of ['x'.repeat(16 * 1024 + 1), '// line\n'.repeat(9601)]) {
+    const { repo, journal, binding, profile } = await neonFixture(t);
+    const candidate_sha = await commitFile(repo, source);
+    const active = { ...binding, candidate_sha, subject_digest };
+    const raw = await writeReviewEvidence(active, journal, repo);
+    assert.equal(verifiedPatchRead(raw, ['diff.patch', 'review.pack']), false);
+    let launches = 0;
+    const review = isolatedNeonReviewRunner({ journal, reviewContext, prompt: 'Check all files.',
+      sandbox: async () => ({ code: 0, stdout: '["candidate/sum.js"]' }),
+      transport: async () => { launches++; throw Error('unexpected_critic_launch'); } });
+    await assert.rejects(review(active, profile), { reason: 'review_packet_requires_split' });
+    assert.equal(launches, 0);
+  }
 });

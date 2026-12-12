@@ -328,7 +328,7 @@ export function isolatedNeonReviewRunner({ journal, reviewContext, prompt = '', 
           round: binding.review_round ?? 1 });
       // Check the effective verdict: severity gating can promote a non-blocking review to PASS.
       if (verdict.status === 'PASS' && !verifiedPatchRead(snapshot.evidence,
-        observed.verifiedReads.filter(r => r.name === 'read_file' || r.name === 'view_file').map(r => r.path))) {
+        observed.verifiedReads.filter(r => !r.ranged && (r.name === 'read_file' || r.name === 'view_file')).map(r => r.path))) {
         throw new ReviewDenied('agy_diff_unread');
       }
       return { ...verdict, sidecar_findings: verdict.sidecar_findings ?? [],

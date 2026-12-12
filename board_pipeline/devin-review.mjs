@@ -288,7 +288,8 @@ function validateStepTools(step, roots, mode, verifiedReads, callIdCounts) {
       if (readPath === null) throw forbiddenError('review_tool_use_forbidden', toolName, args);
       const id = typeof call.tool_call_id === 'string' && call.tool_call_id.length > 0
         ? call.tool_call_id : null;
-      if (fromAgent && id !== null && callIdCounts.get(id) === 1 && completed.has(id)) {
+      if (fromAgent && id !== null && callIdCounts.get(id) === 1 && completed.has(id) &&
+          Object.keys(args).every(key => PATH_KEYS.includes(key))) {
         verifiedReads.push(readPath);
       }
     }
