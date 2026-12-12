@@ -16,9 +16,18 @@ import { parseRoleSpec } from '../ops/fleet-switch-role.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 // Independent of production checks. Scan new files as well as today's list of
 // registries, shell scripts, nested presets, live probes and templates. Only
-// offline tests can contain negative fixtures. Telemetry's unversioned family
-// key and display regex are not versioned model pins.
-const pin = /(?:gpt[-_ ]6[._-]2[-_ ]astra|astra62\b|claude[-_ ]sonnet[-_ ][a-z0-9*]|gemini[-_ ]4[-_ ]argon)/i;
+// offline tests can contain negative fixtures. Exempt exact historical lines
+// so adding a launch target in the same file still fails the build.
+const pin = /(?:gpt[-_ ]6[._-]2[-_ ]astra|astra[-_ ]?6[._-]?2(?![a-z0-9])|claude[-_ ]sonnet(?![a-z0-9])|gemini[-_ ]4[-_ ]argon)/i;
+
+const historical = new Map([
+  ['ops/df-explain.mjs', ["const HISTORICAL_OPENAI = ['gpt-6.2-astra'];"]],
+  ['board_pipeline/telemetry.mjs', [
+    "'claude-sonnet': Object.freeze({ input: 3, output: 15, cached_input: 0.3 }),",
+    "[/^claude-sonnet(?:-|$)/, 'claude-sonnet'],",
+  ]],
+  ['ops/herdr/app/mods/df-status/main.js', ['.replace(/^claude-sonnet-/i, "sonnet-")']],
+]);
 
 test('no retired model in runnable code, live tests, catalogs or policy templates', () => {
   const files = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
@@ -34,7 +43,7 @@ test('no retired model in runnable code, live tests, catalogs or policy template
     seen.add(file);
     const content = readFileSync(path, 'utf8');
     content.split('\n').forEach((line, index) => {
-      if (file === 'ops/df-explain.mjs' && line === "const HISTORICAL_OPENAI = ['gpt-6.2-astra'];") return;
+      if (historical.get(file)?.includes(line.trim())) return;
       if (pin.test(line)) violations.push(file + ':' + (index + 1));
     });
   }
@@ -48,7 +57,8 @@ test('retirement applies to explicit overrides, nested aliases, old Fusion pins 
   for (const [provider, model] of [['openai', 'gpt-6.2-astra'], ['pi', 'openai/GPT-6.2-ASTRA'],
     ['devin', 'gpt-6-2-astra-medium'], ['acp-devin', 'fusion-gpt-6-2-astra-high-sidekick-swe-2-1-medium'],
     ['agy', 'claude-sonnet-5.5'], ['devin', 'claude-sonnet-5-5-high'], ['google', 'gemini-4-argon'],
-    ['pi', 'google/gemini-4-argon-medium']]) {
+    ['pi', 'google/gemini-4-argon-medium'], ['openai', 'astra62'], ['openai', 'GPT_6_2_ASTRA'],
+    ['devin', 'claude-sonnet'], ['devin', 'claude_sonnet_5'], ['agy', 'gemini_4_argon']]) {
     const spec = { provider, model, reasoningLevel: 'medium' };
     assert.match(model, pin);
     assert.equal(retiredModelViolation(spec), 'model_retired');
