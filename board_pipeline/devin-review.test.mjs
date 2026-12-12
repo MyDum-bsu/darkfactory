@@ -57,7 +57,7 @@ test('devin-review exports catalog, isolation, egress, and timeout resolver', as
   const mod = await loadDevinReview();
   assert.equal(mod.DEVIN_ISOLATION, 'docker-ro-pack+host-devin-landlock-ro-v1');
   assert.deepEqual([...mod.DEVIN_EGRESS], ['server.codeium.com:443', 'api.devin.ai:443']);
-  assert.equal(mod.APPROVED_DEVIN_CRITICS.length, 13);
+  assert.equal(mod.APPROVED_DEVIN_CRITICS.length, 11);
   assert.deepEqual(mod.resolveDevinTimeouts({ env: {} }), { idleTimeoutMs: 180_000, maxWallMs: 1_800_000 });
   assert.deepEqual(mod.resolveDevinTimeouts({ timeoutMs: 5_000, env: {} }), { idleTimeoutMs: 5_000, maxWallMs: 5_000 });
   assert.deepEqual(
