@@ -4,6 +4,7 @@ const MAX = 4096;
 const OPEN = '<blockquote expandable>';
 const CLOSE = '</blockquote>';
 const graphemes = new Intl.Segmenter('ru', { granularity: 'grapheme' });
+export const escapeText = s => escapeHtml(s).replaceAll('*', '&#42;');
 
 // Treat every external string as DATA_ONLY. The renderer owns all tags.
 // Do not pass raw logs, private prompts or arbitrary JSON into this boundary.
@@ -14,10 +15,12 @@ export function clean(value) {
     .replace(/\r\n?/g, '\n')
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu, '')
     .replace(/<\/?(?:b|i|em|u|s|a|ins|del|span|strong|strike|code|pre|blockquote|tg-[\w-]+)(?:\s[^<>]*)?>/gi, '')
-    .replace(/[*`]/g, '')
+    .replace(/(^|[\s(&])(\*{1,2})([^\s*][^*\n]*?)\2(?=$|[\s.,!?&)])/gu, '$1$3')
+    .replaceAll('`', '')
     .replace(/(?:\bBearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '[скрыто]')
     .replace(/\b\d{5,}:[a-zA-Z0-9_-]{12,}\b|\b(?:gh[pousr]_|sk-|github_pat_)[\w-]{12,}/g, '[скрыто]')
-    .replace(/https?:\/\/[^\s]+|[\w.+-]+@[\w.-]+\.\w+|\/(?:home|Users)\/[^\s/]+/gi, '[скрыто]')
+    .replace(/https?:\/\/[^\s]+|[\w.+-]{1,128}@[\w.-]+\.\w+|\/(?:home|Users)\/[^\s/]+/gi, '[скрыто]')
+    .replace(/(?<!\w)@[a-z][a-z0-9_]{4,31}\b|\+\d{10,15}\b|(?:chat|user)_id\s*[:=]\s*-?\d+/gi, '[скрыто]')
     .trim();
 }
 
@@ -36,9 +39,9 @@ export function short(value, limit = 96) {
 // than a whole message is divisible into complete code points and entities.
 function* escapedUnits(source, capacity) {
   for (const { segment } of graphemes.segment(source.toWellFormed())) {
-    const unit = escapeHtml(segment);
+    const unit = escapeText(segment);
     if (unit.length <= capacity) yield unit;
-    else for (const point of segment) yield escapeHtml(point);
+    else for (const point of segment) yield escapeText(point);
   }
 }
 
@@ -59,7 +62,7 @@ export function* splitHtml(source, { details = false, limit = MAX } = {}) {
 
 function fit(value, capacity) {
   const s = clean(value);
-  const escaped = escapeHtml(s);
+  const escaped = escapeText(s);
   if (escaped.length <= capacity) return escaped;
   const chunk = splitHtml(s, { limit: capacity - 1 }).next().value;
   return chunk.trimEnd() + '…';
@@ -100,5 +103,5 @@ export function keyboard(rows, nonce) {
 // ampersands last so a literal "&lt;" is never confused with "<".
 export function telegramText(html) {
   return html.replace(/<[^>]+>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&amp;', '&');
+    .replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&#42;', '*').replaceAll('&amp;', '&');
 }

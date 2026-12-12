@@ -1,7 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clean, keyboard, progress, render, short, splitHtml } from './v2/html-cards.mjs';
+import { clean, keyboard, progress, render, short, splitHtml, telegramText } from './v2/html-cards.mjs';
 import { escapeHtml } from './format.mjs';
+
+test('technical glob and multiplication stay exact, Markdown decoration and mentions stay out', () => {
+  const proof = 'node --test checks/*.test.mjs · 3*4';
+  const html = render({ title: '**Тест**', lead: 'Готово', proof: [proof, '@fixture_bot'] });
+  assert.doesNotMatch(html, /\*|@fixture_bot/);
+  assert.match(html, /<b>Тест<\/b>/);
+  assert.ok(telegramText(html).includes(proof));
+  assert.equal(telegramText('&amp;lt;'), '&lt;');
+});
 
 test('source is DATA_ONLY, entities and complete graphemes survive chunking', () => {
   const source = '️🤝🏾👩‍🚀e\u0301🇷🇺<&>\'"\n'.repeat(500) + '\ud800';

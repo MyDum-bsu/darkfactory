@@ -20,7 +20,7 @@ export function validHtml(html) {
       return '';
     });
   assert.deepEqual(stack, []);
-  assert.doesNotMatch(text, /[<>*]|&(?!amp;|lt;|gt;|quot;|#39;)/);
+  assert.doesNotMatch(text, /[<>*]|&(?!amp;|lt;|gt;|quot;|#39;|#42;)/);
 }
 
 export async function fixture(t, env = {}) {

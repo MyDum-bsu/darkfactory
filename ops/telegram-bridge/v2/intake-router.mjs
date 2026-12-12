@@ -1,7 +1,6 @@
-import { escapeHtml } from '../format.mjs';
 import { factoryProject, positive } from './config.mjs';
 import { ownMessage } from './delivery.mjs';
-import { clean, short } from './html-cards.mjs';
+import { clean, escapeText, short } from './html-cards.mjs';
 import { redStop } from './needs-you-v2.mjs';
 import { claim, enabled, intentStatus, reconcile, waiting } from './ports.mjs';
 import { digest } from './state.mjs';
@@ -35,7 +34,8 @@ export function propose(raw, config, project, previous) {
   const target = explicit ?? project ?? previous?.project ?? config.projects[0];
   const create = sign ? sign === '+' : !!previous?.create;
   if (!factoryProject(target) || (project && project !== target) || config.projects.includes(target) === create
-      || (create && project) || /^[#+/~]/.test(scope) || scope.length > 720 || escapeHtml(scope).length > 1100) return;
+      || (create && project) || /^[#+/~]/.test(scope) || scope.length > 720
+      || escapeText(scope).length > 1100) return;
   return { type: 'DATA_ONLY', project: target, create, scope, priority: priority ?? previous?.priority ?? 'P2',
     tier: tier?.slice(1) ?? previous?.tier ?? 'standard',
     route: create || route === '/board' ? 'board' : route === '/tui' ? 'herdr' : previous?.route ?? 'herdr' };
