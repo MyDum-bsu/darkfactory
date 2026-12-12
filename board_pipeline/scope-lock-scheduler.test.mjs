@@ -52,13 +52,14 @@ test('dispatcher reserves a whole repo for a boolean hint; scoped admissions las
   const projects = ['a', 'b', 'c'].map((worktree, i) => ({ repo_id: i === 1 ? 'REPO' : 'repo', worktree }));
   const held = new Map(), starts = [];
   const hints = new Map(projects.map(p => [p, true]));
-  const dispatcher = createDispatcher({ projects, resources: () => ({ cpuCount: 4, availableMemoryBytes: 12 * 2 ** 30 }),
-    poll: p => hints.get(p), launch: p => { starts.push(p.worktree); return new Promise(r => held.set(p, r)); } });
+  const dispatcher = createDispatcher({ projects, maxDisjointWritersPerRepo: 2,
+    resources: () => ({ cpuCount: 4, availableMemoryBytes: 12 * 2 ** 30 }),
+    poll: p => hints.get(p), launch: p => { starts.push(p.worktree); return new Promise(r => held.set(p.worktree, r)); } });
   await dispatcher.tick(); await dispatcher.tick(); assert.deepEqual(starts, ['a']);
-  hints.set(projects[0], false); held.get(projects[0])(); await dispatcher.drain();
-  for (const [i, scope] of ['src/one', 'docs/', 'src/'].entries()) hints.set(projects[i], { taskId: String(i), allowed_paths: scope });
-  await dispatcher.tick(); await dispatcher.tick(); assert.deepEqual(starts, ['a','b','c']);
-  held.get(projects[1])(); held.get(projects[2])(); await dispatcher.drain();
+  hints.set(projects[0], false); held.get('a')(); await dispatcher.drain();
+  for (const [i, scope] of ['src/one', 'docs/', 'src/'].entries()) hints.set(projects[i], { taskId: String(i + 1), allowed_paths: scope });
+  await dispatcher.tick(); await dispatcher.tick(); assert.deepEqual(starts, ['a', 'b-t2', 'c-t3']);
+  held.get('b-t2')(); held.get('c-t3')(); await dispatcher.drain();
 });
 
 test('normalizeScopePaths parses comma-separated strings and arrays verbatim', () => {

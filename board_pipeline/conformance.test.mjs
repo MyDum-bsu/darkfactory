@@ -272,7 +272,8 @@ async function lab(t, { finish = 'verified', lease = 900, mutants, questions = f
     releaseSlot,
     tick: () => tick(cfg),
     workerSelector: over => { cfg.workerSelector = { ...ws, critic: REVIEW,
-      // This conformance fixture intentionally uses the legacy Pi/Sol critic.
+      // Keep the fixture independent of Fusion's OpenAI side of the family.
+      selectWorker: () => [PLAYBOOK_TRIAD.worker],
       arbiter: { provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'high' },
       arbitrate: async req => { effects.arbiterCalls++;
         return { decision: 'escalate_owner', question: 'owner?', subject_digest: 'd'.repeat(64) }; },

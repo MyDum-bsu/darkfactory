@@ -131,7 +131,7 @@ test('две связанные карточки на реальном vb serve:
             task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
             worker_thread_id: attempt.bb_thread_id, candidate_sha: effects.completed[turnSeq - 1] } };
         } },
-        async verify(attempt, submission) {
+        async verify({ specText, ...attempt }, submission) {
           effects.verify++;
           const policy = { version: 'vs1-1', digest: POLICY_DIGEST, profiles: { pilot: {
             task: attempt.task_id, worker: attempt.bb_thread_id, worktree: tree, branch: 'pilot',
@@ -243,7 +243,7 @@ test('четыре L2 REWORK на реальном vb serve — l2_rework_limit_
   const port = nativeBoardPort(handle, { channel: 'pilot', lease: 900 });
   const card = async () => (await handle.thread(task.id, { limit: 1 })).message.task;
 
-  const effects = { spawn: 0, verify: 0, feedback: [], arbitrations: 0 };
+  const effects = { spawn: 0, verify: 0, feedback: [], fresh: 0, arbitrations: 0 };
   const submitted = [];
   let stored;
   const cfg = {
@@ -253,6 +253,10 @@ test('четыре L2 REWORK на реальном vb serve — l2_rework_limit_
     state: { load: async () => structuredClone(stored), save: async value => { stored = structuredClone(value); } },
     board: port,
     bb: { async spawn() { effects.spawn++; return { threadId: 'thr_l2cb' }; },
+      async freshRework(packet) {
+        effects.feedback.push(packet);
+        return { threadId: 'thr_fresh' + ++effects.fresh };
+      },
       async feedback(packet) { effects.feedback.push(packet); return { confirmed: true }; } },
     submissions: { async read(attempt, after) {
       if (submitted.length <= after) return;
@@ -261,7 +265,7 @@ test('четыре L2 REWORK на реальном vb serve — l2_rework_limit_
         task_id: attempt.task_id, epoch: attempt.epoch, attempt_id: attempt.attempt_id,
         worker_thread_id: attempt.bb_thread_id, candidate_sha: submitted[turnSeq - 1] } };
     } },
-    async verify(attempt, submission) {
+    async verify({ specText, ...attempt }, submission) {
       effects.verify++;
       const policy = { version: 'vs1-1', digest: POLICY_DIGEST, profiles: { pilot: {
         task: attempt.task_id, worker: attempt.bb_thread_id, worktree: tree, branch: 'pilot',
@@ -279,6 +283,7 @@ test('четыре L2 REWORK на реальном vb serve — l2_rework_limit_
       } });
     },
     workerSelector: { ...ws, critic: PI_SOL_CRITIC, arbiter: NEON_PI_ARBITER,
+      selectWorker: () => [ws.NARROW_RESERVE_PI],
       arbitrate: async () => { effects.arbitrations++; return { decision: 'escalate_owner', question: 'q' }; } },
   };
 
@@ -287,14 +292,14 @@ test('четыре L2 REWORK на реальном vb serve — l2_rework_limit_
   assert.equal(effects.spawn, 1);
   assert.equal((await card()).state, 'claimed');
 
-  // Три L2-раунда возвращаются воркеру обычным feedback; handoff
-  // закрепляет candidate_sha — worktree обязан стоять на нём.
+  // One same-session correction, then two fresh contexts on the exact submitted SHA.
   const submitRound = sha => { git(tree, 'reset', '--hard', '-q', sha); submitted.push(sha); };
   for (const sha of candidates.slice(0, 3)) {
     submitRound(sha);
     assert.equal((await advance(cfg)).phase, 'working', `раунд ${sha.slice(-2)} — обычный возврат`);
   }
   assert.equal(effects.feedback.length, 3);
+  assert.equal(effects.fresh, 2);
 
   // Четвёртый L2-раунд — лимитный: hold до арбитража, feedback не уходит.
   submitRound(candidates[3]);

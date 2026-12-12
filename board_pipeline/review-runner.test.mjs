@@ -13,7 +13,7 @@ import {
   worktreeFingerprint, assertToolsAllowed, ReviewDenied, REVIEW_IMAGE, l2CriticSpec,
   runnerReviewSpec, l2ReviewRetryGuard, l2FreshLeaseCheck,
 } from './review-runner.mjs';
-import { nativeBoardPort } from './native-board.mjs';
+import { nativeBoardPort, TRANSIENT_RETRY_MAX_ATTEMPTS } from './native-board.mjs';
 import { assertTriadIndependent } from './worker-selector.mjs';
 import { isNeonReview } from './review-policy.mjs';
 import { buildSubject, subjectDigest } from './subject.mjs';
@@ -2056,15 +2056,15 @@ test('l2 lease guards fail closed when transient retries exhaust', async () => {
   const { handle, calls, drops, contract } = leaseGuardBoard();
   const port = nativeBoardPort(handle, { channel: 'ch', retryBackoffMs: [1, 2, 3] });
   await port.claim('task-1', {});
-  drops.renew = 10;
+  drops.renew = 2 * TRANSIENT_RETRY_MAX_ATTEMPTS;
   const seen = [];
   const retryGuard = l2ReviewRetryGuard(leaseGuardArgs(port, contract, seen));
   await assert.rejects(retryGuard(), /fetch failed/);
-  assert.equal(calls.renew, 3, 'bounded attempts before failing closed');
+  assert.equal(calls.renew, TRANSIENT_RETRY_MAX_ATTEMPTS, 'bounded attempts before failing closed');
   assert.deepEqual(seen, [], 'no effect hook ran after the lease proof failed');
   const leaseCheck = l2FreshLeaseCheck({ port, taskId: 'task-1', epoch: 1 });
   await assert.rejects(leaseCheck(), /fetch failed/);
-  assert.equal(calls.renew, 6, 'each guard invocation bounded independently');
+  assert.equal(calls.renew, 2 * TRANSIENT_RETRY_MAX_ATTEMPTS, 'each guard invocation bounded independently');
 });
 
 test('l2 lease guards never retry definitive claim loss', async () => {

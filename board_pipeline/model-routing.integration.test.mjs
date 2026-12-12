@@ -20,10 +20,15 @@ import {
 } from './worker-selector.mjs';
 import { ReviewDenied } from './review-runner.mjs';
 
-const DEVIN = PRIMARY_WORKER; // cognition
+import { SOL_ARBITER } from './review-policy.mjs';
+
+// Fusion spans Cognition and OpenAI. Pin the one-family fixture in cases
+// exercising independence from an OpenAI reviewer or arbiter.
+const COGNITION = { provider: 'acp-devin', model: 'swe-2-1-medium' };
+const DEVIN = PRIMARY_WORKER;
 const DS = { provider: 'opencode-go', model: 'deepseek-v4' };
 const NEON = DEFAULT_CRITIC; // google
-const SOL = DEFAULT_ARBITER; // openai
+const SOL = DEFAULT_ARBITER;
 const DEEPSEEK = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
 
 const attempt = (worker, { labels, rework = 0, rounds = 1, wall = 60000,
@@ -144,6 +149,7 @@ test('гистерезис в active: недоказанный кандидат 
 });
 
 test('routeTriad: три роли разных семейств, частичная триада не применяется', () => {
+  const DEVIN = COGNITION, SOL = SOL_ARBITER;
   // Критик-замена: openai-модель в allowlist критиков ломает триаду с арбитром.
   const openaiCritic = { provider: 'openai', model: 'gpt-6.1-sol' };
   const badCriticJournal = Array.from({ length: 6 }, () => JSON.stringify({
@@ -323,6 +329,7 @@ test('opencode-go: не-DeepSeek модель в allowlist — явный отк
 });
 
 test('Opus 5.5 escalation: все три условия → anthropic; иначе graceful fallback', () => {
+  const DEVIN = COGNITION;
   const triad = { worker: DEVIN, critic: NEON };
   const quota = { status: 'available', remaining: 1, used: 0, cap: 3 };
   // High-stakes триггер + квота + инвариант → слот Opus 5.5.
@@ -589,6 +596,7 @@ test('телеметрия раннера матчит allowlist: runner-фор�
 test('Neon-критик без Sol-арбитра несовместим с acceptHeld — фильтрация и fallback (#1263 r4)', () => {
   // Allowlist допускает Neon-критика и DeepSeek-арбитра, но acceptHeld
   // требует Neon ⇒ Sol. Devin/Neon/DeepSeek не должен выходить из resolveTriad.
+  const DEVIN = COGNITION;
   const dsArbiter = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
   const solCritic = { provider: 'pi', model: 'openai/gpt-6.2-sol' };
   const lines = [
@@ -628,6 +636,7 @@ test('Neon без reasoningLevel в allowlist тоже требует Sol — De
   // триаду. Селектор считает Neon-shaped ЛЮБОЙ google-семейный критик.
   const neonNoLevel = { provider: 'google', model: 'gemini-4-neon' };
   const agyNeon = { provider: 'acp-antigravity-acp', model: 'gemini-4-neon' };
+  const DEVIN = COGNITION;
   const dsArbiter = { provider: 'pi', model: 'opencode-go/deepseek-v4.1-flash' };
   const solCritic = { provider: 'pi', model: 'openai/gpt-6.2-sol' };
   for (const critic of [neonNoLevel, agyNeon]) {
