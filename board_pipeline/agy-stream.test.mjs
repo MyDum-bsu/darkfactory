@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { execFile } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,92 +107,69 @@ function progressiveEvents(cwd, activeSteps = 5) {
   ];
 }
 
-function spawnScriptedLines(lines, intervalMs, { hang = false } = {}) {
-  const source = `
-const lines = ${JSON.stringify(lines)};
-let index = 0;
-function writeNext() {
-  if (index < lines.length) {
-    process.stdout.write(lines[index++] + '\\n');
-    setTimeout(writeNext, ${Number(intervalMs)});
-  } else if (${hang ? 'true' : 'false'}) {
-    setInterval(() => {}, 1000);
-  }
-}
-writeNext();
-`;
-  return spawn(process.execPath, ['-e', source], { stdio: ['ignore', 'pipe', 'ignore'] });
-}
-
 async function tempDir(t, prefix) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
 
-test('continuous valid stream progress resets the idle watchdog and reports progress', async () => {
-  const cwd = process.cwd();
-  const events = progressiveEvents(cwd, 6);
-  const child = spawnScriptedLines(events.map(event => JSON.stringify(event)), 35);
-  const settled = once(child, 'close');
-  let progress = 0;
-  try {
-    const observed = await agyStream.superviseAgy(child, settled, { cwd,
-      idleTimeoutMs: 110, maxWallMs: 1000, onInit: () => {}, emit: () => {},
-      onProgress: () => { progress += 1; } });
-    assert.equal(observed.text, 'done');
-    assert.equal(progress, events.length);
-  } finally {
-    child.kill('SIGKILL');
-    await settled.catch(() => {});
+// Advance the real supervisor's idle and wall timers independently of
+// process startup, disk pressure and scheduler latency.
+function controlledStream(t, { idleTimeoutMs, maxWallMs }) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stdout = new PassThrough();
+  const settled = Promise.withResolvers();
+  const clock = { progress: 0, killed: false };
+  function close(code = 0) {
+    if (!stdout.writableEnded) stdout.end();
+    settled.resolve([code]);
   }
+  const result = agyStream.superviseAgy({ stdout }, settled.promise, { cwd: process.cwd(),
+    idleTimeoutMs, maxWallMs, onInit() {}, emit() {}, onProgress() { clock.progress++; },
+    kill() { clock.killed = true; close(1); } });
+  return { result, clock, close, async send(event) {
+    stdout.write(JSON.stringify(event) + '\n');
+    await new Promise(resolve => setImmediate(resolve));
+  } };
+}
+
+test('continuous valid stream progress resets the idle watchdog and reports progress', async t => {
+  const events = progressiveEvents(process.cwd(), 6);
+  const stream = controlledStream(t, { idleTimeoutMs: 110, maxWallMs: 1000 });
+  for (const event of events) {
+    t.mock.timers.tick(35);
+    await stream.send(event);
+  }
+  stream.close();
+  assert.equal((await stream.result).text, 'done');
+  assert.equal(stream.clock.killed, false);
+  assert.equal(stream.clock.progress, events.length);
 });
 
-test('stream silence fails fast with agy_idle_timeout', { timeout: 2000 }, async () => {
-  const cwd = process.cwd();
-  const lines = [initEvent(cwd), userEvent].map(event => JSON.stringify(event));
-  const child = spawnScriptedLines(lines, 0, { hang: true });
-  const settled = once(child, 'close');
-  const failsafe = setTimeout(() => child.kill('SIGKILL'), 600);
-  try {
-    await assert.rejects(agyStream.superviseAgy(child, settled, { cwd,
-      idleTimeoutMs: 70, maxWallMs: 1000, onInit: () => {}, emit: () => {} }),
-      { reason: 'agy_idle_timeout' });
-  } finally {
-    clearTimeout(failsafe);
-    child.kill('SIGKILL');
-    await settled.catch(() => {});
-  }
+test('stream silence fails fast with agy_idle_timeout', async t => {
+  const stream = controlledStream(t, { idleTimeoutMs: 70, maxWallMs: 1000 });
+  await stream.send(initEvent(process.cwd()));
+  t.mock.timers.tick(60);
+  await stream.send(userEvent);
+  t.mock.timers.tick(69);
+  assert.equal(stream.clock.killed, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(stream.result, { reason: 'agy_idle_timeout' });
+  assert.equal(stream.clock.progress, 2);
 });
 
-test('continuous progress cannot exceed the maxWallMs zombie ceiling', { timeout: 2000 }, async () => {
-  const cwd = process.cwd();
-  const source = `
-const conversation_id = ${JSON.stringify(conversation_id)};
-const write = event => process.stdout.write(JSON.stringify(event) + '\\n');
-write(${JSON.stringify(initEvent(cwd))});
-write(${JSON.stringify(userEvent)});
-let index = 0;
-setInterval(() => {
-  index += 1;
-  write({ event: 'step_update', step_update: { conversation_id, step_index: index,
-    state: 'ACTIVE', step_type: 'agent_response', text_delta: 'unique progress ' + index } });
-}, 15);
-`;
-  const child = spawn(process.execPath, ['-e', source], { stdio: ['ignore', 'pipe', 'ignore'] });
-  const settled = once(child, 'close');
-  let progress = 0;
-  const failsafe = setTimeout(() => child.kill('SIGKILL'), 600);
-  try {
-    await assert.rejects(agyStream.superviseAgy(child, settled, { cwd,
-      idleTimeoutMs: 1000, maxWallMs: 90, onInit: () => {}, emit: () => {},
-      onProgress: () => { progress += 1; } }), { reason: 'agy_timeout' });
-    assert.ok(progress >= 3, `expected live progress before the wall clock, got ${progress}`);
-  } finally {
-    clearTimeout(failsafe);
-    child.kill('SIGKILL');
-    await settled.catch(() => {});
+test('continuous progress cannot exceed the maxWallMs zombie ceiling', async t => {
+  const stream = controlledStream(t, { idleTimeoutMs: 20, maxWallMs: 90 });
+  for (const event of progressiveEvents(process.cwd()).slice(0, 6)) {
+    await stream.send(event);
+    t.mock.timers.tick(14);
   }
+  assert.equal(stream.clock.progress, 6);
+  t.mock.timers.tick(5);
+  assert.equal(stream.clock.killed, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(stream.result, { reason: 'agy_timeout' });
+  assert.equal(stream.clock.killed, true);
 });
 
 test('runaway breaker counts completed compactions independently of text loops', () => {
