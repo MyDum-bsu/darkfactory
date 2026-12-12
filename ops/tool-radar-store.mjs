@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readFile, realpath, rename, rm } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { compareVersions, fleetTools, minorAlert, minorLag, parseSemver, withQueueLock } from './tool-inventory.mjs';
 
 const source = 'DF-TOOL-RADAR-01';
@@ -22,11 +22,15 @@ export function isoTime(value) {
   return iso;
 }
 
+const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length &&
+  keys.every(k => Object.hasOwn(value, k));
+
 function checkSnapshot(snapshot) {
-  if (snapshot?.schema !== 'df.tool-snapshot.v1' || snapshot.language !== 'en' || !object(snapshot.tools)) invalid();
+  if (!exact(snapshot, ['schema', 'language', 'observedAt', 'tools']) || snapshot.schema !== 'df.tool-snapshot.v1' || snapshot.language !== 'en' || !object(snapshot.tools)) invalid();
   isoTime(snapshot.observedAt);
   for (const [tool, item] of Object.entries(snapshot.tools)) {
-    if (!validTool(tool) || item?.tool !== tool || !validVersion(item.installed) || !validVersion(item.latest) ||
+    if (!validTool(tool) || !exact(item, ['tool', 'installed', 'latest', 'probes', 'unavailable']) ||
+        item.tool !== tool || !validVersion(item.installed) || !validVersion(item.latest) ||
         !object(item.probes) || !Array.isArray(item.unavailable) ||
         item.unavailable.some(key => !/^(?:version|runtime_version|latest|help(?: [a-z]+){0,2}|openrpc|schemas|docs|features)$/.test(key))) invalid();
     for (const [scope, parts] of Object.entries(item.probes)) {
@@ -36,7 +40,7 @@ function checkSnapshot(snapshot) {
         for (const [key, value] of Object.entries(entries)) {
           if (!/^[A-Za-z0-9_.@/ -]{1,320}$/.test(key) || key.startsWith('/') || key.includes('..')) invalid();
           if (kind === 'features') {
-            if (!object(value) || typeof value.enabled !== 'boolean' || Object.keys(value).length !== 2 ||
+            if (!exact(value, ['enabled', 'stage']) || typeof value.enabled !== 'boolean' ||
                 !['stable', 'experimental', 'under development', 'beta', 'deprecated', 'removed'].includes(value.stage)) invalid();
           } else if (value !== null && (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) invalid();
         }
@@ -128,56 +132,88 @@ async function read(path, fallback, raw = false) {
   } catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
 
+async function syncDirectory(path) {
+  const handle = await open(dirname(path), 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
 async function atomic(path, value) {
+  const body = JSON.stringify(value) + '\n';
+  if (Buffer.byteLength(body) > 32 * 2 ** 20) invalid();
   const tmp = path + '.' + randomUUID();
   const handle = await open(tmp, 'wx', 0o600);
   try {
-    try { await handle.writeFile(JSON.stringify(value) + '\n'); await handle.sync(); }
+    try { await handle.writeFile(body); await handle.sync(); }
     finally { await handle.close(); }
     await rename(tmp, path);
+    await syncDirectory(path);
   } finally { await rm(tmp, { force: true }); }
 }
 
+function compareBatch(previous, snapshots) {
+  const tools = { ...previous?.tools };
+  let cursor = previous?.cursor ?? null;
+  const deltas = [];
+  for (const snapshot of snapshots) {
+    for (const tool of Object.keys(snapshot.tools).sort()) {
+      const current = observed(tools[tool], snapshot.tools[tool]);
+      const delta = diffTool(tools[tool], current);
+      tools[tool] = current;
+      if (!delta) continue;
+      const id = digest([cursor, delta]);
+      deltas.push({ schema: 'df.tool-delta.v1', source, id, observedAt: snapshot.observedAt, language: 'en', ...delta });
+      cursor = id;
+    }
+  }
+  return { deltas, next: { ...snapshots.at(-1), cursor, tools } };
+}
+
+// The lock covers a complete recovery and publish. Until both downstream
+// files are durable, keep the old baseline plus the observations needed to
+// regenerate exactly the same events (including the original timestamp).
+// A new scan may already show a different version, e.g. an urgent rollback.
 export async function recordSnapshots(dir, snapshots, { dryRun = true } = {}) {
-  if (!isAbsolute(dir) || !snapshots.length) invalid();
+  if (!isAbsolute(dir) || !Array.isArray(snapshots) || !snapshots.length) invalid();
   snapshots.forEach(checkSnapshot);
   const state = join(dir, 'tool-snapshots.json');
   const log = join(dir, 'tool-deltas.jsonl');
   const proposals = join(dir, 'action-proposals.json');
   const run = async () => {
     if (!dryRun && await realpath(dir) !== resolve(dir)) invalid();
-    const prior = await read(state, null);
-    if (prior !== null) checkSnapshot(prior);
-    const tools = { ...prior?.tools };
+    const { pending = [], cursor = null, ...base } = await read(state, {
+      ...snapshots[0], tools: {},
+    });
+    checkSnapshot(base);
+    if (!Array.isArray(pending) || (cursor !== null && (typeof cursor !== 'string' || !/^[a-f0-9]{64}$/.test(cursor)))) invalid();
+    pending.forEach(checkSnapshot);
+    let prior = { ...base, cursor };
     const deltas = [];
-    let cursor = prior?.cursor ?? null;
-    for (const snapshot of snapshots) {
-      for (const tool of Object.keys(snapshot.tools).sort()) {
-        const current = observed(tools[tool], snapshot.tools[tool]);
-        const delta = diffTool(tools[tool], current);
-        tools[tool] = current;
-        if (!delta) continue;
-        const id = digest([cursor, delta]);
-        deltas.push({ schema: 'df.tool-delta.v1', source, id, observedAt: snapshot.observedAt, language: 'en', ...delta });
-        cursor = id;
-      }
-    }
-    if (!dryRun) {
-      if (deltas.length) {
-        const old = await read(proposals, []);
-        const next = mergeProposals(old, deltas);
+    for (const batch of [pending, snapshots]) {
+      if (!batch.length) continue;
+      const { deltas: events, next } = compareBatch(prior, batch);
+      if (!dryRun && events.length) {
+        const merged = mergeProposals(await read(proposals, []), events);
         const history = await read(log, '', true);
-        if (history && !history.endsWith('\n')) invalid();
-        const seen = new Set(history.split('\n').filter(Boolean).map(row => JSON.parse(row).id));
-        const pending = deltas.filter(row => !seen.has(row.id));
-        if (pending.length) {
+        const rows = history.split('\n');
+        const fragment = rows.pop();
+        const seen = new Set(rows.filter(Boolean).map(row => JSON.parse(row).id));
+        const missing = events.filter(row => !seen.has(row.id)).map(row => JSON.stringify(row) + '\n').join('');
+        // Only finish an interrupted write if every trailing byte matches
+        // our own durable intent. Never truncate or repair foreign data.
+        if (fragment && (batch !== pending || !missing.startsWith(fragment))) invalid();
+        const additions = missing.slice(fragment.length);
+        if (batch !== pending) await atomic(state, { ...prior, pending: batch });
+        if (additions) {
           const fd = await open(log, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-          try { await fd.writeFile(pending.map(row => JSON.stringify(row) + '\n').join('')); await fd.sync(); }
+          try { await fd.writeFile(additions); await fd.sync(); }
           finally { await fd.close(); }
+          await syncDirectory(log);
         }
-        await atomic(proposals, next);
+        await atomic(proposals, merged);
       }
-      await atomic(state, { ...snapshots.at(-1), cursor, tools });
+      if (!dryRun) await atomic(state, next);
+      prior = next;
+      deltas.push(...events);
     }
     return { deltas, proposals: deltas.map(proposal) };
   };

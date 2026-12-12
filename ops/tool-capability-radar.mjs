@@ -2,7 +2,7 @@
 // Installed tools only. Candidate versions are data. Never download and run a
 // candidate, open a model session, or put raw help, URLs or diagnostics in state.
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -120,14 +120,15 @@ export function parseToolHelp(input, { bin, command = '' } = {}) {
     if (/^(?:commands?|subcommands?|terminals|talk to programs|no terminal|more|available commands)\s*:?\s*$/i.test(line)) {
       section = 'commands'; continue;
     }
-    if (/^(?:options?|arguments?|examples?|env|flags|global options?)\s*:/i.test(line)) {
-      section = /^(?:options?|flags|global)/i.test(line) ? 'flags' : '';
+    if (/^(?:options?|arguments?|examples?|env|environment|flags|global options?)\s*:/i.test(line)) {
+      section = /^(?:options?|flags|global)/i.test(line) ? 'flags' : 'ignore';
       continue;
     }
     if (/^(?:filters|global):/i.test(line)) {
       section = 'flags';
       line = line.replace(/^\w+:/, '  ');
     }
+    if (section === 'ignore') continue;
     if (/^\s+-{1,2}[a-zA-Z]/.test(line)) {
       const declaration = line.trim().split(/\s{2,}(?!-)/, 1)[0];
       for (const [, flag, param] of declaration.matchAll(/(?:^|[\s,])(--?[a-zA-Z][\w-]*)(?:[= ]+(<[^>]{1,48}>|\[[^\]]{1,48}\]|[A-Z_]{2,24}))?/g)) {
@@ -172,7 +173,18 @@ async function docHashes(dir) {
   return { docs: ordered(docs) };
 }
 
-export async function latestVersion({ bin, packages }, { runner = defaultRunner, pkg, candidateDir } = {}) {
+// An env allowlist alone does not isolate these network probes. Board can
+// silently mint a development token from a Vercel login on disk. npm reads
+// user and project configs. Give both a disposable, unconfigured home.
+async function publicProbe(path, run) {
+  const cwd = await mkdtemp(join(tmpdir(), 'df-radar-'));
+  try {
+    return await run({ cwd, env: { PATH: path, HOME: cwd, XDG_CONFIG_HOME: cwd, XDG_STATE_HOME: cwd,
+      XDG_CACHE_HOME: cwd, TMPDIR: cwd, LANG: 'C', LC_ALL: 'C', CI: '1', NO_COLOR: '1', TERM: 'dumb' } });
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+}
+
+export async function latestVersion({ bin, packages }, { runner = defaultRunner, pkg, candidateDir, env = process.env } = {}) {
   if (candidateDir) {
     try {
       const row = JSON.parse(await readFile(join(candidateDir, bin + '.json'), 'utf8'));
@@ -183,9 +195,9 @@ export async function latestVersion({ bin, packages }, { runner = defaultRunner,
   const dependency = pkg ?? (packages?.length === 1 ? packages[0] : undefined);
   if (!core && !dependency) return null;
   try {
-    const result = await runner(core ? 'curl' : 'npm',
+    const result = await publicProbe(env.PATH, sandbox => runner(core ? 'curl' : 'npm',
       core ? ['-qfsS', '--proto', '=https', '--max-time', '15', coreManifest] : ['view', dependency, 'version'],
-      { timeoutMs: 20_000, maxBuffer: 262144 });
+      { ...sandbox, timeoutMs: 20_000, maxBuffer: 262144 }));
     if (result.code !== 0) return null;
     return version(core ? JSON.parse(result.stdout).version : result.stdout.trim());
   } catch { return null; }
@@ -205,9 +217,9 @@ export async function captureTool(spec, { runner = defaultRunner, home = homedir
   for (const key of ['XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'HC_SESSION']) {
     if (env[key]) isolated[key] = env[key];
   }
-  async function read(args, extra) {
+  async function read(args, sandbox = { env: isolated, cwd: tmpdir() }) {
     const result = await runner(layout?.bin ?? bin, args, {
-      env: { ...isolated, ...extra }, cwd: tmpdir(), timeoutMs: 12_000, maxBuffer: 2 ** 20 });
+      ...sandbox, timeoutMs: 12_000, maxBuffer: 2 ** 20 });
     if (result.code !== 0) deny();
     const out = result.stdout || result.stderr;
     if (!out || Buffer.byteLength(out) > 2 ** 20) deny();
@@ -226,7 +238,7 @@ export async function captureTool(spec, { runner = defaultRunner, home = homedir
     } catch { /* report below */ }
   }
   if (!installed) unavailable.push('version');
-  const latest = knownLatest === undefined ? await latestVersion(spec, { runner, pkg, candidateDir }) : version(knownLatest);
+  const latest = knownLatest === undefined ? await latestVersion(spec, { runner, pkg, candidateDir, env }) : version(knownLatest);
   if (!latest) unavailable.push('latest');
   await probe('help', async () => parseToolHelp(await read(['--help']), { bin }));
   if (probes.help) for (const command of groups[bin] ?? []) {
@@ -242,10 +254,11 @@ export async function captureTool(spec, { runner = defaultRunner, home = homedir
       const url = new URL(env.DF_RADAR_BOARD_URL ?? env.BOARD_URL);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) deny();
       const token = env.DF_RADAR_BOARD_TOKEN;
-      if (token && url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) deny();
-      return parseBoardSchemas(await read(['schemas', 'list', '--json'], {
-        BOARD_URL: url.href, ...(token && { BOARD_TOKEN: token }),
-      }));
+      if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) deny();
+      if (token && !/^[!-~]+$/.test(token)) deny();
+      return publicProbe(env.PATH, async ({ cwd, env: clean }) => parseBoardSchemas(
+        await read(['schemas', 'list', '--json'], { cwd,
+          env: { ...clean, BOARD_URL: url.href, ...(token && { BOARD_TOKEN: token }) } })));
     });
   }
   return { tool, installed, latest, probes: ordered(Object.entries(probes)), unavailable: unavailable.sort() };

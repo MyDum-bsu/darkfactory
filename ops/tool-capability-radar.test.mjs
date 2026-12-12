@@ -239,3 +239,73 @@ test('do not send scoped credentials over remote HTTP or report parser drift as 
   assert.ok(failed.snapshot.tools['@vercel/board'].unavailable.includes('schemas'));
   assert.ok(failed.snapshot.tools['@openai/codex'].unavailable.includes('features'));
 });
+
+test('remote metadata and schema probes cannot inherit a local login, project or updater environment', async t => {
+  const f = await fixture(t);
+  const env = { ...f.options.env, HC_SESSION: 'private', XDG_CONFIG_HOME: f.home, VERCEL_AUTH_TOKEN: 'private' };
+  const before = await captureSnapshot({ ...f.options, env });
+  assert.equal(before.tools['@vercel/board'].probes.schemas.schemas['df.result@1'].length, 64);
+  const network = f.calls.filter(([bin, query]) => bin === 'npm' || bin === 'curl' || query === 'schemas list --json');
+  assert.equal(network.length, 5);
+  assert.equal(new Set(network.map(([, , opts]) => opts.cwd)).size, network.length);
+  for (const [bin, query, opts] of network) {
+    assert.notEqual(opts.cwd, f.home);
+    for (const k of ['HOME', 'XDG_CONFIG_HOME', 'TMPDIR', 'XDG_STATE_HOME', 'XDG_CACHE_HOME']) {
+      assert.equal(opts.env[k], opts.cwd);
+    }
+    assert.equal(opts.env.PATH, env.PATH);
+    assert.doesNotMatch(JSON.stringify(opts), /private/);
+    assert.equal(opts.env.BOARD_TOKEN, bin === 'vb' && query === 'schemas list --json' ? 'test-credential' : undefined);
+    await assert.rejects(stat(opts.cwd), { code: 'ENOENT' });
+  }
+  const first = f.calls.length;
+  await captureSnapshot({ ...f.options, env: { PATH: env.PATH, BOARD_URL: 'http://remote.invalid' } });
+  assert.ok(!f.calls.slice(first).some(([, query]) => query === 'schemas list --json'));
+  const help = parseToolHelp('Options:\n  --yes   OK\nExamples:\n  --not-a-flag example\nEnv:\n  -x user\n', { bin: 'vb' });
+  assert.deepEqual(help.flags, { '--yes': null });
+});
+
+test('a crash between journal and proposals preserves the exact interrupted update through a later rollback', async t => {
+  const f = await fixture(t);
+  const before = await captureSnapshot(f.options);
+  await recordSnapshots(f.dir, [before], { dryRun: false });
+  const path = file => join(f.dir, file);
+  const checkpoint = JSON.parse(await readFile(path('tool-snapshots.json')));
+  f.upgrade();
+  const after = await captureSnapshot({ ...f.options, now: t1 });
+  const { deltas } = await recordSnapshots(f.dir, [after]);
+  assert.equal(deltas.length, 7);
+  // Simulate a power loss mid-append, before publishing to the digest.
+  // The next scan already sees the old tool again.
+  await writeFile(path('tool-snapshots.json'), JSON.stringify({ ...checkpoint, pending: [after] }));
+  const partial = [await readFile(path('tool-deltas.jsonl'), 'utf8'), ...deltas.map(x => JSON.stringify(x) + '\n')].join('').slice(0, -120);
+  await writeFile(path('tool-deltas.jsonl'), partial);
+  const rollback = { ...before, observedAt: '2026-12-12T05:04:05.000Z' };
+  const preview = await recordSnapshots(f.dir, [rollback]);
+  assert.deepEqual(preview.deltas.slice(0, 7), deltas);
+  assert.equal(await readFile(path('tool-deltas.jsonl'), 'utf8'), partial);
+  await writeFile(path('tool-deltas.jsonl'), partial + 'mismatched');
+  await assert.rejects(recordSnapshots(f.dir, [rollback], { dryRun: false }), /invalid_state/);
+  assert.equal(await readFile(path('tool-deltas.jsonl'), 'utf8'), partial + 'mismatched');
+  await writeFile(path('tool-deltas.jsonl'), partial);
+  const recovered = await recordSnapshots(f.dir, [rollback], { dryRun: false });
+  assert.deepEqual(recovered, preview);
+  assert.equal(recovered.deltas.length, 14);
+  const proposals = JSON.parse(await readFile(path('action-proposals.json')));
+  const history = (await readFile(path('tool-deltas.jsonl'), 'utf8')).trim().split('\n').map(x => JSON.parse(x));
+  assert.equal(history.length, 16);
+  assert.deepEqual(proposals.map(row => row.id), history.map(row => 'tool-' + row.id));
+  assert.equal(new Set(history.map(row => row.id)).size, history.length);
+  assert.equal(JSON.parse(await readFile(path('tool-snapshots.json'))).pending, undefined);
+  assert.deepEqual((await recordSnapshots(f.dir, [rollback], { dryRun: false })).deltas, []);
+});
+
+test('closed snapshot schema refuses extra data before it reaches any on-disk state', async t => {
+  const f = await fixture(t);
+  const snap = await captureSnapshot(f.options);
+  for (const injected of [{ ...snap, auth: 'private' },
+    { ...snap, tools: { ...snap.tools, agy: { ...snap.tools.agy, diagnostics: 'private' } } }]) {
+    await assert.rejects(recordSnapshots(f.dir, [injected], { dryRun: false }), /invalid_state/);
+  }
+  assert.deepEqual(await readdir(f.home), []);
+});
