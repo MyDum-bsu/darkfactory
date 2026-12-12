@@ -10,7 +10,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { canonicalPolicyDigest, policySkillPaths } from '../board_pipeline/config-compiler.mjs';
+import { canonicalPolicyDigest, invariantPolicyDigest, policySkillPaths } from '../board_pipeline/config-compiler.mjs';
 import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { buildEnqueuePlan } from './factory-enqueue.mjs';
 import { attemptStatus, diffPolicies, partitionTasks, runMigration } from './policy-migrate.mjs';
@@ -514,9 +514,9 @@ test('partitionTasks scopes strictly and tolerates malformed entries', () => {
 test('migration digest is exactly the digest factory-enqueue pins on cards', async t => {
   const f = await fixture(t);
   const enqueue = await buildEnqueuePlan({
-    'board-url': 'https://board.example', channel: 'ops', title: 'T',
+    'board-url': 'https://board.example', channel: 'ops', text: 'T',
     'repo-id': 'r', profile: 'default', finish: 'verified',
-    'spec-digest': 'a'.repeat(64), policy: f.policy, worktree: f.worktree }, {});
+    label: ['queue=test-q', 'allowed_paths=src/'], policy: f.policy, worktree: f.worktree }, {});
   const result = await runMigration(['--prepare', f.policy, '--slot-policy', f.policy], { env: {}, now: NOW });
   assert.equal(result.before.digest, enqueue.labels.policy_digest);
   assert.match(result.before.digest, /^[0-9a-f]{64}$/);
@@ -539,4 +539,41 @@ test('CLI prepare prints JSON and usage failure exits typed', async t => {
   assert.ok(failure, 'usage failure must exit non-zero');
   assert.equal(failure.code, 2);
   assert.match(failure.stderr, /policy-migrate: usage_error/);
+});
+
+test('prepare reports the actual v2 label used for admission instead of the v1 compatibility value', async t => {
+  const f = await fixture(t);
+  const policy = f.makePolicy({ policyDigestVersion: 'v2' });
+  await f.writeJson(f.candidate, policy);
+  const result = await runMigration(['--prepare', f.candidate, '--slot-policy', f.policy], { env: {}, now: NOW });
+  const routes = JSON.parse(await readFile(join(f.ops, 'routes.json'), 'utf8'));
+  const expected = invariantPolicyDigest({ policy, brief: await readFile(policy.brief),
+    reviewPrompt: await readFile(policy.reviewPrompt), reviewGate: await readFile(policy.reviewGate), routes });
+  assert.notEqual(expected, await referenceDigest(policy));
+  assert.equal(result.after.digest, expected);
+});
+
+test('manual HC enqueue refuses unclaimable or misbound cards before invoking Board', async t => {
+  const f = await fixture(t);
+  const labels = ['queue=test-q', 'allowed_paths=src/'];
+  const request = { 'board-url': 'https://board.example', channel: 'ops', text: 'Check this request',
+    'repo-id': 'r', profile: 'default', finish: 'verified', label: labels, policy: f.policy, worktree: f.worktree };
+  for (const [patch, code] of [
+    [{ label: [labels[0]] }, 'allowed_paths_required'],
+    [{ label: [...labels, 'allowed_paths=other/'] }, 'allowed_paths_duplicate'],
+    [{ 'spec-digest': 'b'.repeat(64) }, 'spec_digest_mismatch'],
+    [{ channel: 'other' }, 'card_route_mismatch'],
+    [{ 'repo-id': 'other' }, 'card_route_mismatch'],
+    [{ label: [labels[1], 'queue=other'] }, 'card_route_mismatch'],
+  ]) await assert.rejects(buildEnqueuePlan({ ...request, ...patch }), new RegExp(code));
+  const policy = f.makePolicy();
+  policy.route.required = ['release_train'];
+  await f.writeJson(f.policy, policy);
+  await assert.rejects(buildEnqueuePlan(request), /card_route_mismatch/);
+  let touched;
+  const result = await buildEnqueuePlan({ ...request, touch: ['docs/'], label: [...labels, 'release_train=unit'] }, {
+    checkBranchDrift: async ({ touchPaths }) => { touched = touchPaths; return { driftDetected: false }; },
+  });
+  assert.equal(result.labels.release_train, 'unit');
+  assert.deepEqual(touched, ['docs/', 'src/']);
 });

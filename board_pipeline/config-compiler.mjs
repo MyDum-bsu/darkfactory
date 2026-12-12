@@ -3,7 +3,8 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
-import { validateDerivedPaths } from './scope-fence.mjs';
+import { admitsQueueLabels } from './native-board.mjs';
+import { parseAllowedPaths, validateDerivedPaths } from './scope-fence.mjs';
 import { inside } from './fs-safe.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { assertPolicyModelMatrix } from './model-registry.mjs';
@@ -444,6 +445,30 @@ export async function readRoleRoutingOverride(path) {
 export function policySkillPaths(policy, setup) {
   const files = policy.reviewSkillFiles ?? {};
   return [...setup.skillPaths, ...Object.keys(files).filter(k => !setup.skills.includes(k)).sort().map(k => files[k])];
+}
+
+// Static single-card and BB routes have separate brief contracts. For a
+// native queue, reject cards the slot could never claim or hydrate.
+export function assertQueueCard(policy, { channel, labels, text }) {
+  if (!policy?.bb || policy.route?.taskId !== undefined || resolveWorkerRuntimeKind({ policy }) !== 'hc') return;
+  const { route } = policy;
+  if (!labels.allowed_paths) fail('allowed_paths_required');
+  parseAllowedPaths(labels.allowed_paths);
+  if (labels.spec_digest !== digestBytes(text)) fail('spec_digest_mismatch');
+  if (!route || channel !== policy.channel || !admitsQueueLabels({ label: policy.label, finish: route.finish,
+    repoId: route.repoId, profileId: route.checkProfile, required: route.required ?? [] }, labels)) {
+    fail('card_route_mismatch');
+  }
+}
+
+// Read the same ordered bytes for intake, queue labels, role changes and
+// acceptance. The controller supplies its already pinned in-memory snapshot.
+export async function policyFileDigests(policy, reviewSetup, read = readFile) {
+  const skillPaths = policySkillPaths(policy, reviewSetup ?? { skills: [], skillPaths: [] });
+  const files = [policy.brief, policy.reviewPrompt, policy.reviewGate,
+    join(dirname(policy.reviewGate), 'routes.json'), ...skillPaths];
+  const [brief, reviewPrompt, reviewGate, routes, ...skills] = await Promise.all(files.map(path => read(path)));
+  return policyDigestFor({ policy, reviewSetup, brief, reviewPrompt, reviewGate, routes: JSON.parse(routes), skills });
 }
 
 export async function canonicalPolicyPath(path, kind, missing = 'path_missing') {

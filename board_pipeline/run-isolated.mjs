@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { applyRoleRoutingOverride, canonicalPolicyPath, policyDigestFor, policySkillPaths } from './config-compiler.mjs';
+import { applyRoleRoutingOverride, canonicalPolicyPath, policyFileDigests, policySkillPaths } from './config-compiler.mjs';
 import { analyzeBlastRadius, writerProofHint, writerProofPlan } from './blast-radius.mjs';
 import { buildIntakeContext } from './code-context.mjs';
 import { mandatoryProof, proofPlanFor } from './mandatory-proof.mjs';
@@ -946,9 +946,7 @@ async function execute() {
   // между рестартами дают другой отпечаток, и возобновление попытки падает
   // fail-closed на расхождении binding/пинов, а не исполняет подменённые входы.
   const pinnedInputsDigest = pinned.digest;
-  const digestInfo = policyDigestFor({ policy: p, reviewSetup, brief: pinned.inputs.get(brief),
-    reviewPrompt: pinned.inputs.get(reviewPrompt), reviewGate: pinned.inputs.get(reviewGate),
-    routes: JSON.parse(pinned.inputs.get(reviewRoutes)), skills: skillFiles.map(path => pinned.inputs.get(path)) });
+  const digestInfo = await policyFileDigests(p, reviewSetup, path => pinned.inputs.get(path));
   const enrolledRoute = { ...p.route, policyDigest: digestInfo.primary, inputsDigest: pinnedInputsDigest,
     ...(workerRegistry && { workerSkillsDigest: workerRegistry.digest }) };
   let route = enrolledRoute; // Concrete, per-tick route for all ports (including verification and cleanup).

@@ -26,7 +26,7 @@ function validateRelativePrefix(entry) {
 // Split only the CSV wire string. Array entries are always literal paths.
 export function scopeEntry(entry) {
   const path = validateRelativePrefix(entry);
-  if (path.includes('*')) throw invalid();
+  if (path.startsWith('~') || path.includes('*')) throw invalid();
   return path;
 }
 

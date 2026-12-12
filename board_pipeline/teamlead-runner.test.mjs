@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { canonicalPolicyDigest, invariantPolicyDigest, policyDigestFor } from './config-compiler.mjs';
+import { applyRoleRoutingOverride, canonicalPolicyDigest, invariantPolicyDigest, policyDigestFor } from './config-compiler.mjs';
+import { operatorReviewSetup } from './review-setup.mjs';
 import { createDispatcher } from './dispatcher.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
 import { teamleadIntakePrompt } from './intake-prompt.mjs';
@@ -72,7 +73,7 @@ async function fixture(t, channel = 'writers') {
     await watchProjectRequests(project, { docsPath, signal: stop.signal, execFile: async (command, argv) => {
       launches.push([command, argv]);
       prompts.push(await readFile(argv.at(-1).slice(1), 'utf8'));
-      const transcript = adjust([{ type: 'message_end', message: { role: 'assistant',
+      const transcript = await adjust([{ type: 'message_end', message: { role: 'assistant',
         provider: argv[argv.indexOf('--provider') + 1], model: argv[argv.indexOf('--model') + 1],
         content: [{ type: 'text', text: JSON.stringify(result) }], stopReason: 'stop',
         usage: { input: 101, output: 17, cacheRead: 34, cacheWrite: 2 } } }, { type: 'agent_settled', aborted: false }]);
@@ -496,5 +497,87 @@ test('unattested or tool-enabled Pi lead responses never publish or supply trust
     const entry = JSON.parse(await readFile(join(project.state, 'intake.jsonl'), 'utf8'));
     assert.equal(entry.completed, false);
     assert.equal(entry.usage_by_source[0].missing, 1);
+  }
+});
+
+async function managedEnrollment(t, routing = false) {
+  const ctx = await fixture(t);
+  const { project } = ctx;
+  const p = project.policyData;
+  const root = dirname(project.repo_dir);
+  const file = async (name, body) => {
+    const path = join(root, name);
+    await writeFile(path, body);
+    return path;
+  };
+  delete p.policyDigest;
+  project.worktree = join(root, 'worker');
+  await mkdir(project.worktree);
+  await file('routes.json', '{"routes":[]}');
+  Object.assign(p, {
+    brief: await file('brief', 'Public contract'), reviewPrompt: await file('prompt', 'Review this'),
+    reviewGate: await file('gate', '{}'), bb: { provider: 'acp-devin', model: 'swe-2-high' },
+    profiles: { checks: {
+      review: { provider: 'devin', model: 'gpt-6-2-astra-high', reasoningLevel: 'high', skills: ['logika'] },
+      reviewPanel: { preferredSecondarySeats: [{ provider: 'google', model: 'gemini-4-neon', reasoningLevel: 'medium' }] },
+    } },
+    arbiter: { provider: 'devin', model: 'claude-opus-5-5-high', reasoningLevel: 'high' },
+    reviewSkillFiles: { humanizer: await file('other', 'Reserve'), logika: await file('selected', 'Primary') },
+  });
+  const override = { worker: { provider: 'acp-devin', model: 'swe-2-1-high' } };
+  if (routing) p.roleRoutingPath = await file('routing', JSON.stringify(override));
+  project.bytes = JSON.stringify(p);
+  await writeFile(project.policy, project.bytes);
+  const policy = routing ? applyRoleRoutingOverride(p, override) : p;
+  const reviewSetup = await operatorReviewSetup(policy);
+  const inputs = { policy, reviewSetup, brief: Buffer.from('Public contract'), reviewPrompt: Buffer.from('Review this'),
+    reviewGate: Buffer.from('{}'), routes: { routes: [] }, skills: [Buffer.from('Primary'), Buffer.from('Reserve')] };
+  return { ...ctx, inputs };
+}
+
+test('managed HC cards use the same selected and reserve skill bytes and effective roles as the queue', async t => {
+  for (const routing of [false, true]) {
+    const { inputs, run, batches } = await managedEnrollment(t, routing);
+    const expected = policyDigestFor(inputs);
+    assert.equal(expected.version, routing ? 'v2' : 'v1');
+    assert.notEqual(expected.primary, policyDigestFor({ ...inputs, skills: [] }).primary);
+    await run([posted(owner)]);
+    for (const card of [...batches.values()][0].tasks) assert.equal(card.labels.policy_digest, expected.primary);
+  }
+});
+
+test('an in-flight policy reload, routing override or changed review file cannot publish a stale managed DAG', async t => {
+  for (const scenario of ['policy', 'routing', 'routes', 'prompt', 'primary', 'reserve']) {
+    const { project, run, batches, launches } = await managedEnrollment(t, true);
+    const p = project.policyData;
+    const changed = { routing: p.roleRoutingPath, routes: join(dirname(p.reviewGate), 'routes.json'),
+      prompt: p.reviewPrompt, primary: p.reviewSkillFiles.logika, reserve: p.reviewSkillFiles.humanizer };
+    await assert.rejects(run([posted(owner)], { async adjust(events) {
+      if (scenario === 'policy') {
+        project.policyData = { ...p, policyDigestVersion: 'v2' };
+        project.bytes = JSON.stringify(project.policyData);
+        await writeFile(project.policy, project.bytes);
+      } else await writeFile(changed[scenario], 'changed');
+      return events;
+    } }), /fleet_policy_changed/);
+    assert.equal(launches.length, 1);
+    assert.equal(batches.size, 0);
+  }
+});
+
+test('managed HC refuses a stale supplied digest, in-tree skills and missing seats before spending', async t => {
+  for (const scenario of ['skill', 'digest', 'panel']) {
+    const { project, run, batches, launches } = await managedEnrollment(t);
+    const p = project.policyData;
+    if (scenario === 'skill') {
+      p.reviewSkillFiles.humanizer = join(project.worktree, 'untrusted');
+      await writeFile(p.reviewSkillFiles.humanizer, 'untrusted');
+    } else if (scenario === 'digest') p.resolvedPolicyDigest = 'd'.repeat(64);
+    else delete p.profiles.checks.reviewPanel;
+    project.bytes = JSON.stringify(p);
+    await writeFile(project.policy, project.bytes);
+    await assert.rejects(run([posted(owner)]), /teamlead_policy_invalid/);
+    assert.equal(launches.length, 0);
+    assert.equal(batches.size, 0);
   }
 });

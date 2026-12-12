@@ -463,3 +463,21 @@ test('terminal uncertainty reports one bounded diagnostic without claiming, rela
     assert.equal(await pollProject({ state }, { fetchImpl: assert.fail }), true);
   }
 });
+
+test('managed subscription can reload policy with no ready task or worker launch', async t => {
+  const { project, makePolicy, policyPath } = await hotReloadFixture(t);
+  const calls = [], logs = [];
+  const hooks = createProviderDispatchHooks({ providerBreaker: {}, launchProjectImpl: assert.fail,
+    launchOptions: { log: line => logs.push(line) },
+    watchRequestsImpl: async p => calls.push(p.policyData.waitMs) });
+  await writeFile(policyPath, JSON.stringify(makePolicy({ waitMs: 8000 })));
+  await hooks.watchRequests(project, {});
+  assert.deepEqual(calls, [8000]);
+  assert.deepEqual(logs, ['demo: fleet_policy_reloaded']);
+  await writeFile(policyPath, JSON.stringify(makePolicy({ channel: 'other' })));
+  await assert.rejects(hooks.watchRequests(project, {}), /fleet_policy_invalid/);
+  assert.deepEqual(calls, [8000]);
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(hooks.watchRequests(project, { signal: stop.signal }), { name: 'AbortError' });
+});

@@ -8,11 +8,13 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { checkChannel } from './board-stigmergy.mjs';
 import { buildCodeContextMap } from './code-context.mjs';
-import { policyDigestFor } from './config-compiler.mjs';
+import { applyRoleRoutingOverride, assertQueueCard, canonicalPolicyPath, policyFileDigests } from './config-compiler.mjs';
+import { operatorReviewSetup } from './review-setup.mjs';
+import { assertHcRoles } from './run-adaptive.mjs';
 import { resolveIntakeMode } from './field-mode.mjs';
 import { inside } from './fs-safe.mjs';
 import { resolveHerdrSpace } from './herdr-spaces.mjs';
@@ -129,10 +131,11 @@ function boardCards(plan, policy, message, block, brief) {
     // Validate the same composite the queue writer will later consume.
     if (!extractInvariantContract(brief + '\n\n' + text).ok) fail('teamlead_invariant_invalid');
     if (text.length > 10_000) fail('teamlead_card_too_long'); // never truncate the original
-    return { key: card.key, text, needs: card.needs.map(key => ({ key })), noSync: true,
-      labels: { [policy.label.key]: policy.label.value, repo_id: policy.route.repoId,
-        profile_id: policy.route.checkProfile, finish: 'verified', policy_digest: policy.policyDigest,
-        allowed_paths: allowed, verbatim_request_id: message.id, spec_digest: digest(text) } };
+    const labels = { [policy.label.key]: policy.label.value, repo_id: policy.route.repoId,
+      profile_id: policy.route.checkProfile, finish: 'verified', policy_digest: policy.policyDigest,
+      allowed_paths: allowed, verbatim_request_id: message.id, spec_digest: digest(text) };
+    assertQueueCard(policy, { channel: policy.channel, text, labels });
+    return { key: card.key, text, needs: card.needs.map(key => ({ key })), noSync: true, labels };
   });
 }
 
@@ -153,39 +156,57 @@ async function projectKnowledge(project) {
   };
 }
 
-// Digest of record for card labels: an explicit pin stays strict, an enrolled
-// resolvedPolicyDigest is accepted when valid, and otherwise the digest is
-// derived from the pinned operator files. Anything missing or malformed fails
-// closed before a single event is processed.
-async function resolveTeamleadPolicyDigest(policy) {
-  const hex = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-  // Only an omitted (undefined) explicit pin permits fallback: any supplied
-  // value, including null, is validated strictly and rejects when malformed.
-  if (policy.policyDigest !== undefined) {
-    if (!hex(policy.policyDigest)) fail('teamlead_policy_invalid');
-    return policy.policyDigest;
-  }
-  // The enrolled resolvedPolicyDigest is used when it is valid 64-hex; a
-  // malformed or absent value is simply not usable and resolution falls
-  // through to the operator files.
-  if (hex(policy.resolvedPolicyDigest)) return policy.resolvedPolicyDigest;
-  const { brief, reviewPrompt, reviewGate } = policy;
-  if (![brief, reviewPrompt, reviewGate].every(path => typeof path === 'string' && path.trim())) {
-    fail('teamlead_policy_invalid');
+// The feed may live longer than the dispatcher's current policy object.
+// Pin the same role override, resolved review and ordered skill bytes as the
+// controller, then re-check that snapshot before spending and before POST.
+async function pinManagedInputs(project) {
+  const { policyData: policy, bytes } = project;
+  const roots = [project.repo_dir, project.worktree, policy.handoffDir].filter(Boolean);
+  const files = new Map();
+  const read = async path => {
+    await canonicalPolicyPath(path, 'file');
+    if (roots.some(root => inside(root, path))) fail('teamlead_policy_invalid');
+    return readFile(path);
+  };
+  const pin = async path => {
+    const data = await read(path);
+    if (files.has(path) && !files.get(path).equals(data)) fail('teamlead_policy_invalid');
+    files.set(path, data);
+    return data;
+  };
+  async function check(full = true) {
+    if (project.policyData !== policy || project.bytes !== bytes ||
+        await readFile(project.policy, 'utf8') !== bytes) fail('fleet_policy_changed');
+    if (!full) return;
+    for (const [path, data] of files) {
+      const current = await read(path).catch(() => null);
+      if (!current || !data.equals(current)) fail('fleet_policy_changed');
+    }
   }
   try {
-    // routes.json beside the review gate is a required digest input, exactly as
-    // in the controller and enqueue paths: substituting empty routes for a
-    // missing file would mint a digest no controller ever shares, so the cards
-    // could never be admitted — fail fast instead of publishing dead labels.
-    const [briefBytes, promptBytes, gateBytes, routesText] =
-      await Promise.all([...([brief, reviewPrompt, reviewGate].map(path => readFile(path))),
-        readFile(join(dirname(reviewGate), 'routes.json'), 'utf8')]);
-    const routes = JSON.parse(routesText);
-    return policyDigestFor({ policy, brief: briefBytes, reviewPrompt: promptBytes, reviewGate: gateBytes, routes }).primary;
-  } catch {
-    fail('teamlead_policy_invalid');
-  }
+    const hex = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+    if (policy.policyDigest !== undefined && !hex(policy.policyDigest)) fail('teamlead_policy_invalid');
+    const resolved = hex(policy.resolvedPolicyDigest) ? policy.resolvedPolicyDigest : undefined;
+    const supplied = policy.policyDigest ?? resolved;
+    let policyDigest = supplied;
+    // Standalone lead-only subscriptions may carry an enrolled digest.
+    // A fleet project must always compute it from the actual controller inputs.
+    const controller = project.worktree || policy.bb || policy.roleRoutingPath || policy.reviewSkillFiles;
+    if (controller || !supplied) {
+      const effective = policy.roleRoutingPath === undefined ? policy :
+        applyRoleRoutingOverride(policy, JSON.parse(await pin(policy.roleRoutingPath)));
+      const setup = controller ? await operatorReviewSetup(effective) : undefined;
+      if (setup) {
+        assertHcRoles(effective, { worker: effective.bb, ...setup }, effective.abPilot);
+        if (setup.skills.some((id, i) => effective.reviewSkillFiles[id] !== setup.skillPaths[i])) {
+          fail('teamlead_policy_invalid');
+        }
+      }
+      policyDigest = (await policyFileDigests(effective, setup, pin)).primary;
+      if (supplied && supplied !== policyDigest) fail('teamlead_policy_invalid');
+    } else if (policy.brief !== undefined) await pin(policy.brief);
+    return { policyDigest, brief: files.get(policy.brief)?.toString('utf8') ?? '', check };
+  } catch { fail('teamlead_policy_invalid'); }
 }
 
 // Bounded, read-only repository orientation for the decomposition prompt.
@@ -210,22 +231,12 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
   if (!token(project.repo_id) || policy.route?.repoId !== project.repo_id ||
       channel !== policy.channel || !actor(lead?.owner_actor) || !actor(lead.arbiter_actor) ||
       lead.owner_actor === lead.arbiter_actor || policy.route.finish !== 'verified') fail('teamlead_policy_invalid');
-  const readBrief = async () => {
-    if (policy.brief === undefined) return '';
-    if (typeof policy.brief !== 'string' || !policy.brief ||
-        [project.repo_dir, project.worktree, policy.handoffDir].some(dir => inside(dir, policy.brief)) ||
-        await realpath(policy.brief).catch(() => null) !== policy.brief || !(await lstat(policy.brief)).isFile()) {
-      fail('teamlead_policy_invalid');
-    }
-    return readFile(policy.brief, 'utf8');
-  };
-  const brief = await readBrief();
-  const policyDigest = await resolveTeamleadPolicyDigest(policy);
+  const { brief, policyDigest, check } = await pinManagedInputs(project);
   const requests = checkChannel(`${project.repo_id}/requests`);
   const checkSwitch = await createPilotSwitch(policy.pilot.killSwitch);
-  async function guard() {
+  async function guard(full) {
     signal?.throwIfAborted();
-    if (await readFile(project.policy, 'utf8') !== project.bytes || await readBrief() !== brief) fail('fleet_policy_changed');
+    await check(full);
     await checkSwitch();
   }
   async function board(path, { body, missingBatch = false } = {}) {
@@ -242,6 +253,7 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
   }
   let after = '0';
   while (!signal?.aborted) {
+    await guard(false);
     const page = await board(`/events?${new URLSearchParams({ channel: requests, after, wait: '25' })}`);
     if (!Array.isArray(page.events) || !token(page.cursor)) fail('teamlead_events_invalid');
     for (const { type, message: trigger } of page.events) {
@@ -250,7 +262,7 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
       if (!split && (trigger.re !== null || trigger.by?.actor !== lead.owner_actor ||
           typeof trigger.text !== 'string' || !trigger.text.trim())) continue; // e.g. attachment-only post
       if (!token(trigger.id)) fail('teamlead_event_invalid');
-      await guard();
+      await guard(false);
       const batch = digest(JSON.stringify(['teamlead', project.repo_id, channel, trigger.id]));
       const existing = await board(`/tasks/batch/${batch}`, { missingBatch: true });
       if (existing !== undefined) {
@@ -274,6 +286,7 @@ export async function watchProjectRequests(project, { signal, docsPath, execFile
       if (!inherited.ok && inherited.reason !== 'invariant_spec_missing') fail('teamlead_invariant_invalid');
       const prompt = teamleadIntakePrompt({ inheritedInvariant: inherited.ok, requestBlock: block, splitContext: split && trigger.text, fence,
         codeContext: teamleadCodeContext(project.repo_dir, fence), ...await projectKnowledge(project) });
+      await guard();
       const plan = await runProjectTeamlead(project, prompt, { docsPath, execFile, signal });
       const tasks = boardCards(plan, { ...policy, policyDigest }, owner, block, brief);
       await guard();

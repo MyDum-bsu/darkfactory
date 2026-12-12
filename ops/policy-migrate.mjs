@@ -21,13 +21,12 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { canonicalPolicyDigest, canonicalPolicyPath, policySkillPaths, validatePolicyContract }
+import { canonicalPolicyPath, policyFileDigests, validatePolicyContract }
   from '../board_pipeline/config-compiler.mjs';
 import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { syncDir } from '../board_pipeline/slot.mjs';
 
 const execFileAsync = promisify(execFile);
-const HEX64 = /^[0-9a-f]{64}$/;
 const TASK_ID = /^[1-9][0-9]{0,14}$/;
 // WAL phases after which nothing resumes the recorded attempt. 'hold' and
 // 'uncertain' are deliberately NOT inactive: --recheck-rejected-handoff
@@ -108,23 +107,11 @@ async function loadPolicyFile(path, flag, { tolerantParse = false } = {}) {
 // inputs as bytes. An operator-pinned policyDigest override wins but never
 // skips validation of the inputs it hides.
 async function validatedDigest({ path, policy }, { env }) {
-  await validatePolicyContract(policy, { env, policyFile: path });
-  const reviewSetup = await operatorReviewSetup(policy, { env });
-  const gate = await canonicalPolicyPath(policy.reviewGate, 'file');
-  const routesPath = await canonicalPolicyPath(join(dirname(gate), 'routes.json'), 'file');
-  const skillFiles = [];
-  for (const p of policySkillPaths(policy, reviewSetup)) {
-    skillFiles.push(await canonicalPolicyPath(p, 'file'));
-  }
-  const [brief, reviewPrompt, reviewGate, routes, ...skills] = await Promise.all(
-    [policy.brief, policy.reviewPrompt, gate, routesPath, ...skillFiles].map(p => readFile(p)));
-  const computed = canonicalPolicyDigest({ policy, reviewSetup, brief, reviewPrompt, reviewGate,
-    routes: JSON.parse(routes.toString('utf8')), skills });
-  if (policy.policyDigest != null) {
-    if (typeof policy.policyDigest !== 'string' || !HEX64.test(policy.policyDigest)) fail('policy_digest_invalid');
-    return { digest: policy.policyDigest, source: 'override' };
-  }
-  return { digest: computed, source: 'computed' };
+  const { effectivePolicy = policy } = await validatePolicyContract(policy, { env, policyFile: path });
+  const setup = await operatorReviewSetup(effectivePolicy, { env });
+  const digests = await policyFileDigests(effectivePolicy, setup, async file =>
+    readFile(await canonicalPolicyPath(file, 'file')));
+  return { digest: digests.primary, source: digests.version === 'pinned' ? 'override' : 'computed' };
 }
 
 const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);

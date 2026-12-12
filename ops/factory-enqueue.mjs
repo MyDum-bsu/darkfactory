@@ -23,8 +23,8 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { applyRoleRoutingOverride, hasExplicitNodeProofTests, normalizePolicyDigestVersion,
-  policyDigestFor, policySkillPaths, readRoleRoutingOverride } from '../board_pipeline/config-compiler.mjs';
+import { applyRoleRoutingOverride, assertQueueCard, hasExplicitNodeProofTests, normalizePolicyDigestVersion,
+  policyFileDigests, readRoleRoutingOverride } from '../board_pipeline/config-compiler.mjs';
 import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { normalizeFieldMode, normalizeTaskPlan } from '../board_pipeline/field-mode.mjs';
 import { resolveL1Profile } from '../board_pipeline/l1-profiles.mjs';
@@ -42,20 +42,13 @@ const FINISH = new Set(['verified', 'deployed']);
 // символы) доезжало бы до Board и отклонялось бы поздно на verify/seal —
 // отказ здесь, до вызова vb.
 const ALLOWED_PATHS_LIMIT = 256;
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 function validateAllowedPathsLabel(value) {
   if (typeof value !== 'string' || value.length === 0) fail('allowed_paths_invalid');
   if (value.length > ALLOWED_PATHS_LIMIT) fail('allowed_paths_too_long');
   try {
-    parseAllowedPaths(value);
+    return parseAllowedPaths(value);
   } catch {
     fail('allowed_paths_invalid');
-  }
-  for (const entry of value.split(',')) {
-    const trimmed = entry.trim();
-    if (trimmed.startsWith('~') || CONTROL_CHARS.test(trimmed)) {
-      fail('allowed_paths_invalid');
-    }
   }
 }
 // Контрактные метки и ключи проверенных CLI-путей: произвольный --label их
@@ -207,12 +200,10 @@ async function pinnedPolicyDigest(policy, { worktrees = [], separate = [], diges
   for (const p of Object.values(effective.reviewSkillFiles ?? {})) {
     if (p !== undefined) await check(p);
   }
-  const files = [await check(effective.brief), await check(effective.reviewPrompt), gate,
-    await check(join(dirname(gate), 'routes.json')), ...policySkillPaths(effective, reviewSetup)];
-  const [brief, reviewPrompt, reviewGate, routes, ...skills] = await Promise.all(files.map(path => readFile(path)));
-  const digests = policyDigestFor({
-    policy: effective, reviewSetup, brief, reviewPrompt, reviewGate, routes: JSON.parse(routes), skills,
-  });
+  await check(effective.brief);
+  await check(effective.reviewPrompt);
+  await check(join(dirname(gate), 'routes.json'));
+  const digests = await policyFileDigests(effective, reviewSetup);
   return selectPolicyDigest(digests, effective, digestVersion);
 }
 
@@ -427,7 +418,13 @@ export async function buildEnqueuePlan(values, deps = {}) {
   }
   // Branch Drift Preflight до любого эффекта: дрейф без --allow-drift
   // блокирует постановку (branch_drift_detected в error.drift — отчёт).
-  const drift = await branchDriftPreflight({ worktrees, values, deps });
+  const fences = (values.label ?? []).filter(item => item.startsWith('allowed_paths='));
+  if (fences.length > 1) fail('allowed_paths_duplicate');
+  const scope = fences.length ? validateAllowedPathsLabel(fences[0].slice('allowed_paths='.length)) : [];
+  // An explicit preflight hint can widen the drift check but cannot hide
+  // another path granted by the card. The default remains the whole tree.
+  const touch = values.touch?.length ? [...new Set([...values.touch, ...scope])] : [];
+  const drift = await branchDriftPreflight({ worktrees, values: { ...values, touch }, deps });
   const driftAllowed = drift?.driftDetected === true;
 
   let specDigest = values['spec-digest'];
@@ -592,9 +589,6 @@ export async function buildEnqueuePlan(values, deps = {}) {
     // 'false' в нижнем регистре, любое другое значение ('TRUE', '1')
     // молча меняло бы смысл карточки — отказ до вызова vb.
     if (key === 'has_ui' && value !== 'true' && value !== 'false') fail('has_ui_invalid');
-    // allowed_paths — scope fence воркера: malformed-пути отклоняются
-    // здесь, а не поздно на verify/seal.
-    if (key === 'allowed_paths') validateAllowedPathsLabel(value);
     if (Object.hasOwn(fieldLabels, key)) {
       if (Object.hasOwn(labels, key)) fail(`${key}_duplicate`);
       labels[key] = fieldLabels[key](value);
@@ -602,6 +596,8 @@ export async function buildEnqueuePlan(values, deps = {}) {
       labels[key] = value;
     }
   }
+
+  assertQueueCard(policyJson, { channel: values.channel, labels, text: title });
 
   // Реальный синтаксис vb: `vb --url URL tasks create CHANNEL TITLE --label k=v --json`.
   const argv = ['--url', url, 'tasks', 'create', values.channel, title];

@@ -4,14 +4,13 @@
 //     [--upgrade-v2] [--routing-file FILE] [--dry-run] [--json]
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { dirname, isAbsolute, normalize } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   applyRoleRoutingOverride,
   canonicalPolicyPath,
-  policyDigestFor,
-  policySkillPaths,
+  policyFileDigests,
   validatePolicyContract,
 } from '../board_pipeline/config-compiler.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
@@ -132,23 +131,6 @@ function roleSummary(policy, setup) {
   };
 }
 
-async function computeDigestInfo(policy, setup) {
-  const skillFiles = policySkillPaths(policy, setup);
-  const routesPath = join(dirname(policy.reviewGate), 'routes.json');
-  const [brief, reviewPrompt, reviewGate, routesRaw, ...skills] = await Promise.all(
-    [policy.brief, policy.reviewPrompt, policy.reviewGate, routesPath, ...skillFiles].map(p => readFile(p)),
-  );
-  return policyDigestFor({
-    policy,
-    reviewSetup: setup,
-    brief,
-    reviewPrompt,
-    reviewGate,
-    routes: JSON.parse(routesRaw.toString('utf8')),
-    skills,
-  });
-}
-
 function updatePolicyRoles(policy, overrides, upgradeV2) {
   const next = structuredClone(policy);
   if (upgradeV2) next.policyDigestVersion = 2;
@@ -195,7 +177,7 @@ export async function switchFleetRole(values, { env = process.env } = {}) {
   const beforeContract = await validatePolicyContract(rawPolicy, { policyFile: policyPath, env });
   const beforeEffective = beforeContract.effectivePolicy ?? rawPolicy;
   const beforeSetup = await operatorReviewSetup(beforeEffective, { env });
-  const beforeDigests = await computeDigestInfo(beforeEffective, beforeSetup);
+  const beforeDigests = await policyFileDigests(beforeEffective, beforeSetup);
 
   let targetPath = policyPath;
   let afterPolicyForWrite = null;
@@ -238,7 +220,7 @@ export async function switchFleetRole(values, { env = process.env } = {}) {
     critic: afterSetup.critic,
     arbiter: afterSetup.arbiter,
   });
-  const afterDigests = await computeDigestInfo(afterEffective, afterSetup);
+  const afterDigests = await policyFileDigests(afterEffective, afterSetup);
   const beforeDigest = beforeDigests.primary;
   const afterDigest = afterDigests.primary;
   const result = {

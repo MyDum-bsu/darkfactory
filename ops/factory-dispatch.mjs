@@ -11,7 +11,7 @@ import { parseDocument } from 'yaml';
 import { checkChannel } from '../board_pipeline/board-stigmergy.mjs';
 import { applyRoleRoutingOverride, canonicalPolicyPath,
   validatePolicyContract } from '../board_pipeline/config-compiler.mjs';
-import { calculateSlotCapacity, createDispatcher } from '../board_pipeline/dispatcher.mjs';
+import { calculateSlotCapacity, createDispatcher, watchManaged } from '../board_pipeline/dispatcher.mjs';
 import { reconciliationCode } from '../board_pipeline/failure-taxonomy.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { resolveHerdrSpace, worktreeRepoDir } from '../board_pipeline/herdr-spaces.mjs';
@@ -451,9 +451,17 @@ export async function launchProject(p, { allowLive = false, factory = runFactory
 // pause (no ready claim and no launch), never a failure storm; a cross-process
 // clear is visible on the next fresh health read.
 export function createProviderDispatchHooks({ providerBreaker, pollProjectImpl = pollProject,
-  launchProjectImpl = launchProject, launchOptions = {} } = {}) {
+  launchProjectImpl = launchProject, watchRequestsImpl = watchManaged, launchOptions = {} } = {}) {
   if (!providerBreaker) fail('provider_breaker_required');
   return {
+    // A stale managed subscription must be able to re-enroll before there
+    // is a ready card. Otherwise no launch can refresh its policy.
+    async watchRequests(p, options) {
+      options?.signal?.throwIfAborted();
+      await resolveEffectivePolicy(p, { log: line => console.log(line), ...launchOptions });
+      options?.signal?.throwIfAborted();
+      return watchRequestsImpl(p, options);
+    },
     async poll(p, options) {
       if (await quarantinedProvider(p, providerBreaker)) return false;
       return pollProjectImpl(p, options);
@@ -512,6 +520,7 @@ async function main(argv) {
     launchOptions: { ...opts, reservedDirs: fleet.projects[0]?.fleetReservedDirs },
   });
   const d = createDispatcher({ ...fleet, poll: providerHooks.poll, launch: providerHooks.launch,
+    watchRequests: providerHooks.watchRequests,
     onError: (p, e) => {
       rounds.error();
       console.error(`${p.repo_id}: ${e.message}`);

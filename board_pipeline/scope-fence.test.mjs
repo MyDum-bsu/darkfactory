@@ -61,7 +61,7 @@ test('parseAllowedPaths rejects empty entries and unsafe path forms fail-closed'
   for (const raw of [
     '', ' ', ',', 'a.mjs,', ',a.mjs', 'a.mjs,,b.mjs', '/abs/path', '//server/share',
     'a/./b', 'a*', 'a\tb', 'x\n', '\u200bname', 'src/\u202efile',
-    'C:/temp/file', '../x', 'a/../b', '..', 'a\\b', 'a\0b', './a.mjs', '.', 'a//b',
+    '~/src', '~user/src', 'C:/temp/file', '../x', 'a/../b', '..', 'a\\b', 'a\0b', './a.mjs', '.', 'a//b',
   ]) {
     assert.throws(() => parseAllowedPaths(raw), /scope_fence_(path_invalid|input_invalid)/, JSON.stringify(raw));
   }

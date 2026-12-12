@@ -3,6 +3,27 @@ import { checkChannel, cliRunner, createRolePass, requireRole } from './board-st
 import { PilotDenied } from './pilot-gate.mjs';
 import { pilotProjection, pilotScopeMatches } from './pilot-projection.mjs';
 
+const REPO_LABEL = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+// Both producers and the native claim reader see the same Board wire labels.
+// Only checkFilter can authorize the owner, channel and claim capability.
+export function admitsQueueLabels(filter, labels) {
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels) || !filter.label ||
+      !Object.hasOwn(labels, filter.label.key) || labels[filter.label.key] !== filter.label.value) return false;
+  if (typeof labels.profile_id !== 'string' || !labels.profile_id || labels.profile_id !== filter.profileId ||
+      typeof labels.repo_id !== 'string' || !REPO_LABEL.test(labels.repo_id) ||
+      !['verified', 'deployed'].includes(labels.finish) || labels.finish !== filter.finish) return false;
+  if (filter.repoId !== undefined && labels.repo_id !== filter.repoId) return false;
+  if (filter.policyDigest !== undefined && labels.policy_digest !== filter.policyDigest) return false;
+  for (const field of ['spec_digest', 'policy_digest', 'fixtures_digest']) {
+    if (field === 'fixtures_digest' && labels[field] === undefined) continue;
+    if (typeof labels[field] !== 'string' || !HEX64.test(labels[field])) return false;
+  }
+  return Array.isArray(filter.required) && filter.required.every(key =>
+    Object.hasOwn(labels, key) && typeof labels[key] === 'string' && labels[key]);
+}
+
 function boardErrorCode(error) {
   return error?.code ?? error?.error?.code ?? error?.response?.data?.error?.code ?? null;
 }
@@ -299,8 +320,6 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
 
   // Минимальный набор контрактных меток, без которых карточка не допускается к захвату.
   const CONTRACT_MIN = ['profile_id', 'repo_id', 'spec_digest', 'policy_digest'];
-  const REPO_LABEL = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
-  const HEX64 = /^[0-9a-f]{64}$/;
 
   // Фильтр должен быть явным и полным: пустой или частичный allowlist захват не делает.
   function checkFilter(filter) {
@@ -337,40 +356,10 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
       ...(filter.policyDigest !== undefined ? { policyDigest: filter.policyDigest } : {}) };
   }
 
-  // Значения контрактных меток валидируются, не только presence: дайджесты — 64 hex,
-  // repo_id — канонический идентификатор, finish — целевой статус выпуска.
-  function contractLabelsValid(labels) {
-    if (typeof labels.profile_id !== 'string' || !labels.profile_id) return false;
-    if (typeof labels.repo_id !== 'string' || !REPO_LABEL.test(labels.repo_id)) return false;
-    if (!HEX64.test(labels.spec_digest) || !HEX64.test(labels.policy_digest)) return false;
-    if (labels.finish !== 'verified' && labels.finish !== 'deployed') return false;
-    if (labels.fixtures_digest !== undefined &&
-        (typeof labels.fixtures_digest !== 'string' || !HEX64.test(labels.fixtures_digest))) return false;
-    return true;
-  }
-
-  // Авторизация карточки по allowlist оператора: владелец, маршрутная метка, целевой finish,
-  // разрешённый профиль и полный валидный контракт. Метка маршрутизирует, но не выдаёт полномочий.
+  // The shared label predicate is necessary but cannot authorize a claim.
   function admits(filter, root) {
-    if (root.task?.state !== 'ready') return false;
-    if (root.task.owner !== filter.owner) return false;
-    if (root.labels?.[filter.label.key] !== filter.label.value) return false;
-    if (root.labels?.finish !== filter.finish) return false;
-    if (root.labels?.profile_id !== filter.profileId) return false;
-    // Явный repoId фильтра: карточка чужого repo_id никогда не захватывается.
-    if (filter.repoId !== undefined && root.labels?.repo_id !== filter.repoId) return false;
-    // Явный policyDigest фильтра: карточка, поставленная под другой политикой,
-    // никогда не захватывается этим слотом — слоты с разными политиками не
-    // крадут карточки друг друга даже при совпадающих owner/метке/профиле.
-    if (filter.policyDigest !== undefined && root.labels?.policy_digest !== filter.policyDigest) {
-      return false;
-    }
-    const labels = root.labels;
-    if (labels === null || typeof labels !== 'object' || !contractLabelsValid(labels)) return false;
-    for (const key of filter.required) {
-      if (typeof labels[key] !== 'string' || !labels[key]) return false;
-    }
-    return true;
+    return root.task?.state === 'ready' && root.task.owner === filter.owner &&
+      admitsQueueLabels(filter, root.labels);
   }
 
   async function acquire(taskId, token, seen) {

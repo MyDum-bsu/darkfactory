@@ -10,7 +10,7 @@ import { shouldQuarantineTask, filterRunnableTasks } from './failure-taxonomy.mj
 export { shouldQuarantineTask, filterRunnableTasks };
 
 // Direct-lead fleets never load the managed runtime (including SQLite).
-const watchManaged = async (project, options) => (await import('./teamlead-runner.mjs')).watchProjectRequests(project, options);
+export const watchManaged = async (project, options) => (await import('./teamlead-runner.mjs')).watchProjectRequests(project, options);
 
 const MiB = 2 ** 20;
 export const hostResources = () => ({ availableMemoryBytes: process.availableMemory(),
