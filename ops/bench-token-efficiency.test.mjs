@@ -58,7 +58,7 @@ test('paired, pinned controller replay clears 5x on logical input and keeps both
       assert.ok(r.components[side][role].tokens > 0);
     }
   }
-  for (const role of ['critic', 'worker']) {
+  for (const role of ['critic', 'worker', 'workerDevin', 'workerAgy']) {
     assert.ok(r.sharedPrefix.after[role] >= 1024);
     assert.ok(r.sharedPrefix.after[role] > r.sharedPrefix.before[role]);
   }

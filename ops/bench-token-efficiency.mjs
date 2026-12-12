@@ -62,7 +62,7 @@ async function run() {
   const apis = await factories();
   const aggregate = collect(() => ({}));
   const cases = [], mutations = [];
-  const prefixes = apis.map(() => ({ worker: [], critic: [] }));
+  const prefixes = apis.map(() => ({ workerDevin: [], workerAgy: [], mixedWorker: [], critic: [] }));
   let seats = 0, arbiters = 0, rounds = 0, oldTurns = 0, newTurns = 0;
   for (const [ordinal, name] of scenarios.entries()) {
     const p = await fixture(scratch, name);
@@ -100,7 +100,8 @@ async function run() {
         const result = await review(api, scratch, p, inputs[j], state, i, last[j]);
         if (state.objection) repairs[j] = await feedback(api, scratch, inputs[j], state, result.finding);
         if (p.repo === 'darkfactory' && i === 0) {
-          prefixes[j].worker.push(inputs[j].worker);
+          for (const [key, text] of Object.entries(inputs[j].prefixControl)) prefixes[j][key].push(text);
+          prefixes[j].mixedWorker.push(inputs[j].worker);
           prefixes[j].critic.push(result.packets.dev.text);
         }
         last[j] = result;
@@ -134,8 +135,11 @@ async function run() {
     cases.push({ name, patches, before: totals(records.before.rows), after: totals(records.after.rows) });
   }
   const results = collect(mode => totals(aggregate[mode]));
-  const [before, after] = prefixes.map(group =>
-    Object.fromEntries(Object.entries(group).map(([role, texts]) => [role, sharedPrefix(texts)])));
+  const [before, after] = prefixes.map(group => {
+    for (const texts of Object.values(group)) assert.equal(texts.length, 3);
+    const measured = Object.fromEntries(Object.entries(group).map(([role, texts]) => [role, sharedPrefix(texts)]));
+    return { ...measured, worker: Math.min(measured.workerDevin, measured.workerAgy) };
+  });
   return { base, tokenizer: 'o200k_base', scenarios: cases.length, rounds, seats, arbiters, oldTurns, newTurns,
     ...results, cases, mutations, sharedPrefix: { before, after }, components: { before: aggregate.before, after: aggregate.after } };
 }
@@ -157,7 +161,7 @@ function format(r) {
   for (const mode of modes.slice(2)) lines.push(row(mode, r.before, r[mode], 'withHistory', 'bytesWithHistory'));
   for (const c of r.cases) lines.push(row(c.name, c.before, c.after, 'withHistory', 'bytesWithHistory'));
   const { before, after } = r.sharedPrefix;
-  lines.push(`Shared factory prefix tokens, worker ${before.worker} -> ${after.worker}, critic ${before.critic} -> ${after.critic}.`);
+  lines.push(`Same-model factory prefix tokens, minimum worker ${before.worker} -> ${after.worker}, critic ${before.critic} -> ${after.critic}.`);
   for (const row of r.mutations) {
     lines.push(`Mutation ${row.before.ok ? 'green' : 'red'}, variants run ${row.before.runs} -> ${row.after.runs} of ${row.after.planned}.`);
   }

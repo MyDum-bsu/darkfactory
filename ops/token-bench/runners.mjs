@@ -17,7 +17,7 @@ export async function loadFactory(root) {
 }
 
 const [hard, soft] = (await readFile(new URL('./conventions.md', import.meta.url), 'utf8')).split('## Preferences');
-const executor = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
+const astra = { provider: 'acp-devin', model: 'gpt-6-2-astra-high' };
 const reviewSpec = 'Verify the card, the changed behavior and the independent regression cases against the exact revision.';
 const operatorBrief = 'Make the smallest complete change within the approved file scope. Keep the existing interface.';
 const skills = [
@@ -29,6 +29,8 @@ const skills = [
 ].join('\n');
 
 export async function intake(api, p, before, ordinal) {
+  const agy = { provider: 'acp-antigravity-acp', model: api.NEON_CRITIC.model, reasoningLevel: 'high' };
+  const executor = Object.hasOwn(p.panels[0], 'pi') ? agy : astra;
   const owner = { verbatim_request_id: 'request-' + ordinal, verbatim_owner_quote: p.goal };
   const quote = api.verbatimOwnerRequestBlock(owner);
   const invariant = { property: p.goal, domain: 'Finite nonnegative ticks, nonmatching keys and duplicate records',
@@ -92,9 +94,15 @@ export async function intake(api, p, before, ordinal) {
     projectContext: [taste, project.projectContext, before && `Pre-execution invariant and test plan: ${JSON.stringify(writerPlan)}`]
       .filter(Boolean).join('\n\n'), skillBlock: project.skillBlock,
     writerPlan: before ? undefined : writerPlan };
-  const worker = await api.attemptWorkerPrompt({ ...pinned, blastRadius,
-    codeContextMap: map.summary + (!before && map.truncated ? '\n(partial index)' : ''),
-  });
+  const render = seat => api.attemptWorkerPrompt({ ...pinned, executor: seat, attempt: { ...attempt, executor: seat },
+    blastRadius, codeContextMap: map.summary + (!before && map.truncated ? '\n(partial index)' : '') });
+  const worker = await render(executor);
+  // Counterfactual prefixes use all three cards with each writer held fixed.
+  // Only the actual assigned worker above enters either token ledger.
+  const prefixControl = p.repo === 'darkfactory' ? {
+    workerDevin: executor === astra ? worker : await render(astra),
+    workerAgy: executor === agy ? worker : await render(agy),
+  } : {};
   async function fresh(reason, state, evidence) {
     const freshRework = { reason, sha: state.sha, evidence: before ? evidence : api.reworkEvidence(reason, evidence) };
     const message = before ? api.workerIntakePrompt({ ...common, brief: specs.block ?? specs.workerBrief, freshRework })
@@ -113,7 +121,7 @@ export async function intake(api, p, before, ordinal) {
     spec: [specs.reviewSpec, skills].join('\n\n'),
     diffContext: 'The review runner supplies the exact base-to-candidate diff and, for re-review rounds, the incremental previous-candidate-to-current diff as read-only evidence.',
     rules: [rules, taste].join('\n\n') }) : specs.reviewSpec;
-  return { lead, worker, fresh, attempt, owner, prompt, primary, reviewContext: before ? undefined : { skills, taste, rules } };
+  return { lead, worker, prefixControl, fresh, attempt, owner, prompt, primary, reviewContext: before ? undefined : { skills, taste, rules } };
 }
 
 export async function feedback(api, root, setup, state, finding) {
@@ -147,6 +155,7 @@ function atif(model, response, parts = []) {
 
 export async function review(api, root, p, input, state, index, prior) {
   const { attempt, primary, prompt, reviewContext } = input;
+  const { executor } = attempt;
   const subject_digest = sha([attempt.spec_digest, p.base, state.sha].join('/'));
   const binding = { worktree: p.tree, task_id: attempt.task_id, attempt_id: attempt.attempt_id,
     executor, candidate_sha: state.sha, base_sha: p.base, subject_digest, review_round: index + 1,
@@ -176,8 +185,8 @@ export async function review(api, root, p, input, state, index, prior) {
   };
   const piRoot = join(root, 'pi');
   await mkdir(piRoot, { recursive: true });
-  await writeFile(join(piRoot, 'auth.json'), '{"opencode-go":{}}', { mode: 0o600 });
-  const options = { journal: root, piRoot, prompt, reviewContext, herdr: false,
+  await writeFile(join(piRoot, 'auth.json'), '{"openai":{}}', { mode: 0o600 });
+  const options = { journal: root, piRoot, prompt, reviewContext, hc: true, herdr: false,
     sandbox: async ({ snapshot, argv, mounts }) => {
       if (argv[0] === 'node') return { code: 0, stdout: JSON.stringify(await inventory(snapshot)) };
       const arg = key => argv[argv.indexOf(key) + 1];
@@ -218,7 +227,8 @@ export async function review(api, root, p, input, state, index, prior) {
       return atif(model, vote, parts);
     } };
   const { review } = api.l2CriticRunners({ makeRunner: api.isolatedDevinReviewRunner, options });
-  const second = Object.hasOwn(p.panels[index], 'pi') ? api.DEEPSEEK_PI_CRITIC : api.NEON_CRITIC;
+  const second = Object.hasOwn(p.panels[index], 'pi')
+    ? { provider: 'openai', model: 'gpt-6.2-astra', reasoningLevel: 'medium' } : api.NEON_CRITIC;
   const receipt = await review(binding, { review: primary, executor, arbiter: api.DEVIN_OPUS_CRITIC,
     reviewPanel: { mode: 'panel', size: 2, preferredSecondarySeats: [second] } });
   assert.equal(receipt.status, state.objection ? 'REWORK' : 'PASS');
