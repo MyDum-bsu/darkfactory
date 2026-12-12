@@ -6,9 +6,15 @@
 
 - Основной расход виден в истории чтений. В 127 разборах Devin инструменты вернули **6 885 095** токенов. В 126 из них сам текст задания, подтверждённый хешем, занял **574 537**. В 36 из 41 повторной проверки критик открыл обе версии патча.
 - 233 из 467 записей содержат доработки. На них приходится 79,5% измеренного времени. Мутации съедают минуты без вызовов модели. Экономию минут и токенов считаем отдельно.
-- Шесть воспроизводимых задач дают **4 375 592 → 437 773 входных токена с историей (9,995×)**. С текстом результатов всех ролей и его повторениями получаем **4 579 701 → 641 804 (7,136×)**. Если добавить ещё два последовательных чтения на критика, запас исчерпан, остаётся 4,413×. Однократная передача входов сокращена в 2,410 раза. Самая короткая задача даёт 1,37×.
+- На шести задачах получено **4 375 592 → 437 275 входных токенов с историей (10,006×)**. С текстом результатов ролей и его повторениями выходит **4 579 701 → 641 306 (7,141×)**. Если к этому добавить ещё два последовательных чтения на критика, останется 4,414×. Однократная передача входов сокращена в 2,412 раза. Самая короткая задача даёт 1,37×.
 - В журнале нет ни одного численного счётчика воркера. Эффект на входном контексте воспроизводится офлайн. Коэффициент по полному счёту провайдера можно установить только после разрешённого запуска с раздельным учётом ролей.
 - Оставляем Board, Herdr Core, проверку точного SHA, scope fence, обязательные доказательства и независимые семейства. Убираем повторную передачу одних и тех же данных. Неясный результат внешнего действия требует сверки до любого повтора.
+
+## Phase 3 · Board 0.78, Herdr OS and Tool Radar
+
+**Для оператора.** Проверены две версии Board. В 9 из 17 неопределённых исходов неизвестно, прошла ли запись в Board. Причина не всегда связана с замком. После потери ответа сверяем эпоху и точный результат. Статусы исполнителя, критика, арбитра и лида передаются в Herdr отдельно от текста задачи. Автообновление теперь показывает пропущенные минорные версии 0.x. Рабочий парк не менялся.
+
+**Engineering summary.** [Board and Herdr qualification](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) covers the two real SDKs, the local server tests, a synthetic storage restore, role-bound OSC 7501 and opt-in 7577. The [radar](../ops/tool-capability-radar.mjs) records a sanitized delta and a triage proposal, including Codex. [Astra](../board_pipeline/astra-responses.mjs) defaults to 6.3 medium with a Responses guard, a retirement gate and a [locked nine-slot migration](../ops/local/migrate-fleet-policies-v2.mjs). The [Control Room port](CONTROL_ROOM_TELEGRAM_PORT.md) binds owner answers, intake, cutover requests and receipt reads on the server. Live activation and independent approval remain separate.
 
 ## 1. Evidence and denominators
 
@@ -116,28 +122,29 @@ For each provider, compare `reviews.<provider>.packedSeat.sum` with its `n`. Thi
 
 ### Reachability and ownership
 
-Run `node ops/df-map.mjs`. [The generated map](ARCHITECTURE.generated.md) records roots, dependencies, large files and exceptions. Counts exclude tests and the development-only replay. An edge proves a possible import. Neither an import nor a service template proves a running service.
+Run `node ops/df-map.mjs` for the census or pass `--write-doc` to regenerate the inventory. [The generated map](ARCHITECTURE.generated.md) records roots, dependencies, large files and exceptions. Counts exclude tests and the development-only replay. An edge proves a possible import. Neither an import nor a service template proves a running service.
 
 | Source and analyzer | Production files | Roots | Reached | Unreached | Edges | >700 lines |
 |---|---:|---:|---:|---:|---:|---:|
 | v1.2, original analyzer | 243 | 34 | 141 | 101 | 534 | 37 |
 | v1.2, same new analyzer | 243 | 48 | 200 | 42 | 558 | 37 |
-| v2, new analyzer | 247 | 48 | 205 | 41 | 575 | 38 |
+| v2 after Phase 2 | 247 | 48 | 205 | 41 | 575 | 38 |
+| v2 after Phase 3 | 265 | 53 | 224 | 40 | 643 | 38 |
 
-The scan also counts `specs/tla/trace-validate.mjs`. The unreached column covers only `board_pipeline/` and `ops/`, which explains the one-file difference. All three reported zero reverse leaks. The 59-file change on identical input is a measurement bug in the old dead-code argument. Literal late imports, URL references, CLI roots, deployment templates and guards matter. Of 113 pipeline files in v1.2, 13 looked orphaned. After correcting the walk only `submit.mjs` and `teamlead-triage.mjs` were unconnected. The former offered an alternate write/acceptance surface. The latter is currently a tested parser without a production caller.
+The scan also counts `specs/tla/trace-validate.mjs`. The unreached column covers only `board_pipeline/` and `ops/`, which explains the one-file difference. All four reported zero reverse leaks. The 59-file change on identical input is a measurement bug in the old dead-code argument. Literal late imports, URL references, CLI roots, deployment templates and guards matter. Of 113 pipeline files in v1.2, 13 looked orphaned. After correcting the walk only `submit.mjs` and `teamlead-triage.mjs` were unconnected. The former offered an alternate write/acceptance surface. The latter is currently a tested parser without a production caller.
 
 | Concentration of responsibility | Lines in v1.2 | Lines in v2 | Failure mode and disposition |
 |---|---:|---:|---|
-| `board_pipeline/run-isolated.mjs` | 1,992 | 2,042 | Composes the real ports, owns recovery, chooses policy and renders user data. Moved decisions to pure preflight, evidence and usage helpers. Wiring still needs a separate lifecycle adapter. |
+| `board_pipeline/run-isolated.mjs` | 1,992 | 2,048 | Composes the real ports, owns recovery, chooses policy and renders user data. Moved decisions to pure preflight, evidence and usage helpers. Wiring still needs a separate lifecycle adapter. |
 | `controller.mjs` | 2,105 | 2,130 | An awaited effect can succeed before its acknowledgement is written. Persist claim and relaunch identity before the effect. Keep one transition owner. |
 | `acceptance.mjs` | 2,110 | 2,115 | Reads binding, proof, tamper and release evidence. Prevent a fast route from authorizing its own gate exemptions. |
-| `review-runner.mjs` | 1,859 | 1,638 | Mixed isolated execution, evidence creation, parsers, policy and arbitration. Git packing and navigation now shared. Keep independent transport parsers. |
-| `review-panel.mjs` / `review-policy.mjs` | 290 / 564 | 289 / 578 | Fallback enrollment and prompt assembly differed by seat. Single planner for HC and one text contract. |
-| `worker-runtime.mjs` / `worker-selector.mjs` | 1,101 / 1,070 | 1,135 / 1,070 | Runtime identity, provider capability and model family can diverge. Separate historical recognition from eligibility to run today. |
+| `review-runner.mjs` | 1,859 | 1,657 | Mixed isolated execution, evidence creation, parsers, policy and arbitration. Git packing and navigation now shared. Keep independent transport parsers. |
+| `review-panel.mjs` / `review-policy.mjs` | 290 / 564 | 290 / 578 | Fallback enrollment and prompt assembly differed by seat. Single planner for HC and one text contract. |
+| `worker-runtime.mjs` / `worker-selector.mjs` | 1,101 / 1,070 | 1,215 / 1,066 | Runtime identity, provider capability and model family can diverge. Separate historical recognition from eligibility to run today. |
 | `daemon.mjs` | 330 | 219 | Duplicated the scope lock registry. Keep the cross-process implementation in `scope-lock.mjs`. |
 | `mandatory-proof.mjs` | 290 | 290 | Risk, graph selection and proof had separate scans. Reuse the measured subject for the panel. |
 | `ops/factory-run.mjs` / `factory-dispatch.mjs` | 174 / 527 | 180 / 545 | Bad routing could burn a worker before failing. A dispatcher could churn an ambiguous slot. Preflight enrollment and quarantine per project. |
-| `ops/df-map.mjs` | 611 | 464 | Parallel path-resolution grammar led to inconsistent impact and deletion decisions. Share import extraction. |
+| `ops/df-map.mjs` | 611 | 469 | Parallel path-resolution grammar led to inconsistent impact and deletion decisions. Share import extraction. |
 
 The redesign shrinks some adapters and **adds** explicit checks and measurements. It has not finished decomposing the three main stateful files. Counting lines removed would reward moving the recovery obligations into a less visible script.
 
@@ -236,7 +243,21 @@ Private measurement observes each edge. It authorizes none of them.
 3. Form the worker prefix from the stable model guidance, station skills, enrolled taste and project inputs. Keep request text, attempt data, absolute paths, SHA, feedback ID, task plan and commit-specific evidence in the changing portion. Never hide them from the verifier. If a stable input changes its digest, re-pin on a new attempt. Never use a semantic cache to reuse a verdict.
 4. Use the one-hop map for navigation. Index at most 2,000 files, 512 KiB per eligible source and 64 MiB total source. Do not follow links or index private audit/state directories. Record truncation. The mandatory proof pass walks the **complete reverse closure** of resolvable edges with cycle detection, including static references, supported literal lazy imports and package/script Python roots. Widen if a changed path has no entry, including deletions. A missing code map cannot narrow a gate.
 5. Pass the approved memory slice, decision excerpts, current scoped lessons and relevant taste. No database access for writers. Keep the ledger independent of candidate code. Reuse the pinned plan for fresh rework, never derive it from a dirty checkout. In a continuing session send one feedback envelope and only new evidence. Do not forward positive check logs, private session data, a second JSON copy or a clipped list of blockers.
-6. Measure the longest token-identical prefix only within one project, provider and model. In the replay across the three factory cards it rose from 10 to 1,427 tokens for Devin writers, 12 to 1,429 for AGY writers and 8 to 1,424 for the primary critic. Mixed writer routes shared zero tokens on both sides. The additional constant-model probes are excluded from the cost ledger. No cache savings are credited.
+6. Measure the longest token-identical prefix only within one project, provider and model. In the replay across the three factory cards it rose from 10 to 1,491 tokens for Devin writers, 12 to 1,429 for AGY writers and 8 to 1,422 for the primary critic. Mixed writer routes shared zero tokens on both sides. The additional constant-model probes are excluded from the cost ledger. No cache savings are credited.
+
+### When to pin a skill and when to switch models
+
+The [budget helpers](../ops/token-bench/budget.mjs) use the same units for lost cache, input, output, latency and quality penalties after explicit conversion. The benchmark supplies **illustrative** prices in uncached input-token equivalents, visible under `sensitivity`. These are routing thresholds, with no discount in the measured ledger. Calibrate them per project, role, provider, model and cache retention window before automated economic routing.
+
+**Five-Minute Rule.** Keeping a skill resident has a recurring cost on every turn. Let `S` be its measured tokens, `T` the expected number of inferences sharing the prefix, `c` the cached price fraction and `L` the incremental cost of loading it on demand, including the tool call, bytes and subsequent history. For one cold call and `T−1` hits, the average residence cost per turn is `S × (1 + (T−1)c) / T`. At use probability `p` per turn, keep an optional skill resident only when `pL` exceeds that cost. If a loaded skill persists, charge the expected number of distinct loads per turn and the actual remaining history. Avoid charging the same retention twice. For intermittent cache hits replace `c` by `1 − hitRate × (1−c)`.
+
+For the measured 136-token sample, ten turns, a 0.10 cached price fraction and a 236-token-equivalent fetch, residence costs 25.84 per turn. The break-even frequency is **10.95%** or about one use per 9.13 turns. At 10% use the catalog costs 23.6 per turn. At 20% pin the skill. With no hits the threshold rises to 57.63%. The name of the rule sets no literal timer. Never defer required safety, role isolation, invariant, scope or review skills. Decide before building the static prefix. No skill reshuffle within the session.
+
+**Ski Rental.** Replacing a model can invalidate the KV cache once. Let `B` include the cost of rebuilding context, reattestation and safe handoff. Let `D` be expected savings per remaining inference after quality-adjusted rework. Only consider a switch at a drained boundary when `D > 0` and expected remaining calls strictly exceed `B / D`. For uncertain horizons accumulate observed excess cost and reassess at the threshold, without claiming an optimal stochastic policy. The replay's minimum same-model worker prefix is 1,429 tokens. Losing a 90% discount on just that prefix costs 1,286.1. At 100 saved per turn the optimistic threshold is **12.861 turns**. Stay for five. Thirteen is the first candidate for a switch before additional handoff costs. The measured mixed-model common prefix is zero.
+
+**Routing order.** Reject retired, unapproved or conflicting families first. A forced provider failure follows the independently approved fallback and recovery policy. Never override a hard gate to preserve cache. Prefer a same-model effort change after a proven failure. Within a continued Responses input keep the initial request effort and append a positional `configuration_update` after the new input. Preserve previous such items. Finish pending tools first. A fork or compaction resets the prefix history. The [adapter](../board_pipeline/astra-responses.mjs) preserves a supported native update. Enable `DF_ASTRA_CONFIGURATION_UPDATE=1` only for an endpoint qualified to accept synthesized items. Unsupported changes fail closed. See the [Responses request reference](https://developers.openai.com/api/reference/resources/responses/methods/create).
+
+Routine direct Astra workers and critics use `gpt-6.3-astra` with `medium` over Responses. An opaque provider alias cannot attest its internal HTTP protocol. Choose the directly guarded route when that proof is required. Experimental persistent reasoning is separate. The explicit API helper requires a clock tool and a 24-hour deadline, rejects a mixed `reasoning.effort`, and is disabled in routine calls. Long-running roles must re-read missing files, metrics and SHAs from disk or rerun verification after compaction. A summary alone cannot supply evidence.
 
 ### The decision table
 
@@ -257,7 +278,7 @@ The graph threshold is over ten changed paths or at least eight known dependents
 
 * Generate Git evidence with full object IDs, literal paths and hardened Git configuration. Keep the base-to-candidate patch. On a validated later round, designate the previous-to-current patch as active. All adapters receive byte-identical active content.
 * The optional `review.pack` starts with the **verbatim active patch**. Append up to 4 KiB of uncovered enclosing function ranges and nearby code. Use the JS/TS parser or Python indentation hints. No evaluation of candidate code. Index at most eight changed sources of at most 256 KiB each, on patches up to 96 KiB. Bound caller discovery to supported sibling imports, at most sixteen candidate callers of at most 32 KiB each. This is a navigation aid, never a substitute for inspecting a missing dependency.
-* Give each supported packet at most eight consecutive named parts, each at most 16 KiB and 300 lines. Require successful reads of the named parts for an effective PASS. A read of the old full diff cannot stand in for the current multipart contract. Unsupported shapes fall back to the raw patch protocol. Keep `candidate/`, the full patch and required captures accessible. The model can read further. It must escalate when it cannot establish correctness.
+* Split a supported packet into at most 32 consecutive named parts, each at most 16 KiB and 300 lines. Require complete reads of every part for an effective PASS. A partial range, truncated tool output or the previous full diff cannot satisfy multipart coverage. Unsupported shapes fail before the paid critic with `review_packet_requires_split`. Keep `candidate/`, the full patch and required captures accessible. Read further when needed and escalate when correctness cannot be established.
 * The host adapters publish a staged read-only snapshot. Pi uses its isolated mount. Keep independent tool restrictions, transcript validation, digest binding and snapshot-integrity checks. The three providers share data and instructions, never a vote or a writable workspace.
 * Merge only equal witnesses in a fixed five-line location bucket. Different inputs or different expected/actual values survive even on the same line. Keep maximum harm and DoD flags on duplicates. A soft sidecar never erases a hard finding. Keep the complete conflict for the arbiter and the exact blockers for the next writer.
 
@@ -313,18 +334,18 @@ The last two columns are with-history totals divided by six. Round only for disp
 
 | Component | v1 once | v2 once | v1 with history | v2 with history | v1 per card | v2 per card |
 |---|---:|---:|---:|---:|---:|---:|
-| Teamlead, decisions and map | 6,987 | 3,288 | 6,987 | 3,288 | 1,164.5 | 548.0 |
-| Worker, rules, task and memory | 24,154 | 16,995 | 87,160 | 62,381 | 14,526.7 | 10,396.8 |
+| Teamlead, decisions and map | 6,987 | 3,252 | 6,987 | 3,252 | 1,164.5 | 542.0 |
+| Worker, rules, task and memory | 24,154 | 16,803 | 87,160 | 61,709 | 14,526.7 | 10,284.8 |
 | Worker source hydration | 20,856 | 20,856 | 48,786 | 48,786 | 8,131.0 | 8,131.0 |
 | Test receipts | 114 | 114 | 156 | 156 | 26.0 | 26.0 |
 | Continuing feedback | 859 | 540 | 1,718 | 1,080 | 286.3 | 180.0 |
-| Fresh rework | 2,666 | 5,533 | 7,998 | 16,599 | 1,333.0 | 2,766.5 |
-| L2 instructions | 52,408 | 43,005 | 455,628 | 114,529 | 75,938.0 | 19,088.2 |
+| Fresh rework | 2,666 | 5,508 | 7,998 | 16,524 | 1,333.0 | 2,754.0 |
+| L2 instructions | 52,408 | 43,116 | 455,628 | 114,814 | 75,938.0 | 19,135.7 |
 | L2 evidence and tools | 382,076 | 109,150 | 3,758,923 | 183,650 | 626,487.2 | 30,608.3 |
 | Arbiter | 8,236 | 7,304 | 8,236 | 7,304 | 1,372.7 | 1,217.3 |
-| **Total** | **498,356** | **206,785** | **4,375,592** | **437,773** | **729,265.3** | **72,962.2** |
+| **Total** | **498,356** | **206,643** | **4,375,592** | **437,275** | **729,265.3** | **72,879.2** |
 
-The measured saving is 3,937,819 replayed input tokens. Removing the repeated reader history is the dominant mechanism. Fresh launches cost **more** in v2 because the necessary context is restored. Worker source and test reads are held constant. No savings come from skipping a critical vote, inventing a cheap model, extrapolating from lines deleted or billing deterministic tests as tokens.
+The measured saving is 3,938,317 replayed input tokens. Removing the repeated reader history is the dominant mechanism. Fresh launches cost **more** in v2 because the necessary context is restored. Worker source and test reads are held constant. No savings come from skipping a critical vote, inventing a cheap model, extrapolating from lines deleted or billing deterministic tests as tokens.
 
 ### Work products and their history
 
@@ -339,20 +360,20 @@ The second gate charges the replies themselves once, then charges them again as 
 | Arbiter decisions | 224 | 224 | 0 |
 | **Total** | **84,574** | **84,496** | **119,535** |
 
-This adds 204,109 and 204,031 tokens to the respective input totals. The resulting **4,579,701 → 641,804** gives **763,283.5 → 106,967.3 per card**. Files and cards are generated artifacts, not recorded completions. This is a deterministic output sensitivity test. It still excludes hidden reasoning, tool syntax and unobserved interactions.
+This adds 204,109 and 204,031 tokens to the respective input totals. The resulting **4,579,701 → 641,306** gives **763,283.5 → 106,884.3 per card**. The test charges generated files, cards, handoffs and scripted verdicts. It excludes hidden reasoning, tool syntax and unobserved interactions.
 
 ### Per-case paired results
 
 | Shape | Active patch bytes by round | v1 / v2 once, tokens | v1 / v2 with history, tokens | v1 / v2 with history, bytes | Token ratio |
 |---|---:|---:|---:|---:|---:|
-| Darkfactory first pass | 13,534 | 35,624 / 19,282 | 184,423 / 31,489 | 710,347 / 135,641 | 5.86× |
-| Darkfactory rework | 40,335 + 17,744 | 159,657 / 56,209 | 1,361,561 / 139,665 | 4,908,535 / 532,749 | 9.75× |
-| Autoresearcher rework | 24,242 + 5,036 | 123,803 / 37,757 | 1,926,484 / 80,011 | 7,686,027 / 332,382 | 24.08× |
-| Personal-Intel first pass | 19,238 | 50,368 / 22,749 | 355,930 / 50,186 | 1,332,269 / 203,203 | 7.09× |
-| Personal-Intel rework | 14,730 + 8,733 | 83,820 / 40,379 | 452,768 / 67,393 | 1,672,751 / 284,731 | 6.72× |
-| Darkfactory short review and red mutation | 17,974 | 45,084 / 30,409 | 94,426 / 69,029 | 364,989 / 275,916 | 1.37× |
+| Darkfactory first pass | 13,534 | 35,624 / 19,231 | 184,423 / 31,345 | 710,347 / 134,724 | 5.88× |
+| Darkfactory rework | 40,335 + 17,744 | 159,657 / 56,255 | 1,361,561 / 139,841 | 4,908,535 / 533,474 | 9.74× |
+| Autoresearcher rework | 24,242 + 5,036 | 123,803 / 37,701 | 1,926,484 / 79,756 | 7,686,027 / 330,791 | 24.15× |
+| Personal-Intel first pass | 19,238 | 50,368 / 22,690 | 355,930 / 50,021 | 1,332,269 / 202,202 | 7.12× |
+| Personal-Intel rework | 14,730 + 8,733 | 83,820 / 40,441 | 452,768 / 67,523 | 1,672,751 / 285,233 | 6.71× |
+| Darkfactory short review and red mutation | 17,974 | 45,084 / 30,325 | 94,426 / 68,789 | 364,989 / 274,309 | 1.37× |
 
-Mutation control on the last task executes real variants. The weak suite used to kill 3 of 9 and fail. With two confirmed survivors the best possible outcome is 7 of 9, so the serial v2 run fails after **2 of 9 executions** with no extrapolated rate. The stronger suite executes and kills **9 of 9** on both revisions. This saves seven red-path executions. The benchmark assigns no token or wall-time credit to them.
+The mutation control executes real variants with the default parallelism of two. The weak suite killed 3 of 9 and failed on v1. Two confirmed survivors cap the best possible outcome at 7 of 9. V2 stops scheduling and drains the outstanding job, failing after **3 of 9 executions** with no extrapolated rate. The stronger suite executes and kills **9 of 9** on both revisions. This saves six red-path executions. The benchmark assigns no token or wall-time credit to them.
 
 [Mutation tests](../board_pipeline/mutation-gate.test.mjs) also enumerate all kill patterns for one to ten variants at widths one through four. The full-score oracle agrees on **8,184** schedules, including 200 exactly on the 80% boundary. All 400 passing schedules execute every variant. Separate checks inject invalid results while work is in flight.
 
@@ -360,17 +381,17 @@ Mutation control on the last task executes real variants. The weak suite used to
 
 | Condition | v1 tokens | v2 tokens | Ratio | v1 bytes | v2 bytes | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| One copy, no history | 498,356 | 206,785 | 2.410× | 1,892,032 | 793,475 | 2.384× |
-| **With history, packed reads** | **4,375,592** | **437,773** | **9.995×** | **16,674,918** | **1,764,622** | **9.450×** |
-| Preserve every prior read and turn | 4,375,592 | 4,271,587 | 1.024× | 16,674,918 | 16,239,069 | 1.027× |
-| Preserve every prior observation in a single batch, hypothetical | 4,375,592 | 607,680 | 7.200× | 16,674,918 | 2,417,706 | 6.897× |
-| Two additional sequential source reads per seat | 4,375,592 | 833,709 | 5.248× | 16,674,918 | 3,266,724 | 5.104× |
-| **Input + work products and their history** | **4,579,701** | **641,804** | **7.136×** | **17,319,077** | **2,408,607** | **7.190×** |
-| Both stresses together | 4,579,701 | 1,037,740 | **4.413×** | 17,319,077 | 3,910,709 | **4.429×** |
+| One copy, no history | 498,356 | 206,643 | 2.412× | 1,892,032 | 792,269 | 2.388× |
+| **With history, packed reads** | **4,375,592** | **437,275** | **10.006×** | **16,674,918** | **1,760,733** | **9.470×** |
+| Preserve every prior read and turn | 4,375,592 | 4,271,542 | 1.024× | 16,674,918 | 16,236,583 | 1.027× |
+| Preserve every prior observation in a single batch, hypothetical | 4,375,592 | 607,119 | 7.207× | 16,674,918 | 2,413,586 | 6.909× |
+| Two additional sequential source reads per seat | 4,375,592 | 833,433 | 5.250× | 16,674,918 | 3,263,595 | 5.109× |
+| **Input + work products and their history** | **4,579,701** | **641,306** | **7.141×** | **17,319,077** | **2,404,718** | **7.202×** |
+| Both stresses together | 4,579,701 | 1,037,464 | **4.414×** | 17,319,077 | 3,907,580 | **4.432×** |
 
-Integer gate, no rounding loophole. 4,375,592 ≥ 5 × 437,773 = 2,188,865. Also 16,674,918 ≥ 5 × 1,764,622 = 8,823,110. Drop the largest baseline case and the remaining traffic still clears 6.845× tokens and 6.276× bytes. [Tests](../ops/bench-token-efficiency.test.mjs) enforce both units, the no-outlier control, two extra reads, prefix reuse opportunities, complete evidence and identical red/green outcomes. This is a paired workload result. One short case reaches only 1.37×. The fixtures deliberately include review-heavy work. They are neither a random fleet sample nor a forecast for short cards.
+The integer gate compares totals before rounding. 4,375,592 ≥ 5 × 437,275 = 2,186,375. Also 16,674,918 ≥ 5 × 1,760,733 = 8,803,665. Drop the largest baseline case and the remaining traffic yields 6.850× tokens and 6.286× bytes. [Tests](../ops/bench-token-efficiency.test.mjs) enforce both units, the no-outlier control, the product scenario, two extra reads, batched evidence, no regression with unchanged reads, prefix reuse opportunities, complete evidence and identical red/green outcomes. One short case reaches only 1.37×. The paired fixtures deliberately include review-heavy work. They are neither a random fleet sample nor a forecast for short cards.
 
-The honest end-to-end constraint for omitted traffic is `before + old_extra ≥ 5 × (after + new_extra)`. If omitted traffic is identical on both sides, the six-card replay tolerates at most (4,375,592 − 5 × 437,773) / 4 = **546,681.75** additional tokens in total, about **91,114 per card**, before falling below 5×. With work products already charged, the corresponding reserve falls to (4,579,701 − 5 × 641,804) / 4 = **342,670.25**, about **57,112 per card**. Adding two sequential source reads per critic to this second test exceeds that reserve. Compare the private census of `readsAbovePlan` and `turnsAbovePlan` with the canary's measured logical input per done card. Investigate missing dependency evidence and improve packet selection before expanding. Never forbid an independent read to preserve a ratio.
+The end-to-end constraint for omitted traffic is `before + old_extra ≥ 5 × (after + new_extra)`. For identical extra traffic the six-card input reserve in tokens is (4,375,592 − 5 × 437,275) / 4 = **547,304.25**, about **91,217 per card**. With work products included the reserve falls to (4,579,701 − 5 × 641,306) / 4 = **343,292.75**, about **57,215 per card**. Adding two sequential source reads per critic to this second test exceeds that reserve. Compare the private census of `readsAbovePlan` and `turnsAbovePlan` with the canary’s measured logical input per done card. Improve packet selection when relevant dependencies are missing. Never forbid an independent read to preserve a ratio.
 
 An unchanged long writer session, a different compaction strategy, extra model outputs or many missing dependencies can erase the margin. No historical data supports filling those cells with zero. Verify provider-side savings separately.
 
@@ -399,7 +420,21 @@ This branch was qualified locally with Node 22.23.5, the isolated Board SDK, roo
 
 Use fast local scratch for the disposable Docker and Board fixtures. A separate run under severe filesystem contention timed out during container and local Board startup. Retain the network and teardown checks. A signal or a missing service URL is a failed test.
 
-The reference SHA-256 of the complete JSON replay, including the trailing newline, is `72675e1f79071b98906e8991358ef45b4a577ab0469b5acc97ac45d268c637f5`. A mismatch calls for rechecking the raw per-role and paired-case counts. Verify the exact checkout separately with `git rev-parse HEAD` and `git status --short`.
+The reference SHA-256 of the complete JSON replay, including the trailing newline, is `6c61c902ca35bb71debea21cb8e42e403980e8e9db17073446e2f6bfcdf70199`. A mismatch calls for rechecking the raw per-role and paired-case counts. Verify the exact checkout separately with `git rev-parse HEAD` and `git status --short`.
+
+### Nine-slot policy cutover
+
+Run [the fleet migration](../ops/local/migrate-fleet-policies-v2.mjs) with the exact deployed compiler inputs and lock registry. The root contains `<id>/policy.json` or `<id>/operator/policy.json`. Supply `--state-root` for `daemon-state-fleet-<id>`, otherwise each slot uses `state/`. For a nonstandard layout use `--manifest` instead of `--state-root`, with an array of exactly nine unique `{id, policy, state}` records and absolute paths. Policies must remain inside the canonical root. Protect reports, manifests, credentials and backups outside Git.
+
+```sh
+node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --state-root "$STATES" --registry "$LOCKS" --dry-run
+node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --state-root "$STATES" --registry "$LOCKS" --apply --expect "$REVIEWED_PLAN_SHA256"
+node ops/local/migrate-fleet-policies-v2.mjs --root "$FLEET" --state-root "$STATES" --registry "$LOCKS" --dry-run
+```
+
+The first command is a preview. Apply only after approval, with all nine slots drained and admission fenced. Check each reported replacement, removed fixed digest, new v2 policy digest and file hash. Resolve incompatible external role files through their own reviewed cutover. The helper validates the compiler and review setup, takes the root and all nine controller state locks, journals original bytes privately, installs via per-file durable rename and revalidates all nine. An error triggers guarded recovery. A group of nine separate files has no single filesystem commit point. Keep admission fenced through a crash. Inspect `.df-v2-rollback.json`, use the same arguments with `--rollback --apply` if needed and refuse drift. A restored policy containing a retired model is for recovery only. It must pass the current gate before any launch.
+
+Require `changed=0` on the final preview. The helper never edits Board cards. Compare the actual changed digests with queued pins, migrate eligible labels with the existing reviewed path, then verify readback. Keep the previous and new SHA, ordered inputs, role bindings and private receipts together.
 
 ### Migration checklist
 
@@ -448,4 +483,11 @@ Implementation and verification commits grouped by review surface. The baseline 
 | [Accounting](../board_pipeline/usage-accounting.mjs) | `1ef1281e` worker counters, `28f92c84` seats, retries and arbiter, `db0303d4` comparable input and cache semantics, `dc961437` qualified journal windows |
 | [Wiring](../ops/df-map.mjs), [replay](../ops/bench-token-efficiency.mjs) and [retention](../ops/token-bench/audit.mjs) | `db4c6758` map roots, `9a83a830` paired replay, `c89f79ee` private census, `53806855` enrolled panels and prefix controls, `c02865dd` output and combined stress, `603e5453` observed packet use and extra turns |
 | [Conformance](../board_pipeline/conformance.test.mjs) | `70466343` align stale fixtures, `4704a42b` live profile smoke definitions, `dd8fdc79` deterministic lease-loss ordering, `cb516d0f` bounded TLC execution and outcome assertions |
-| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation |
+| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation, `85067366` separate observed tool streams from sessions |
+| [Astra defaults](../board_pipeline/model-retirement.test.mjs) | `ced5764e` runtime retirement checks and nine-slot migration, `0fcea4a3` Responses and positional updates |
+| [Board upgrade](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) | `e8be16d9` bounded settlement recovery and SDK qualification, `a80d0119` observer isolation and storage restore |
+| [Herdr](../board_pipeline/herdr-status-view.mjs) | `a9f3110e` role status and signed recovery, `d8e1910c` ambiguous input and stop evidence, `a36b1315` interactive Lead |
+| [Tool radar](../ops/tool-capability-radar.mjs) | `8f183768` normalized captures, upgrade alerts and durable proposal deltas |
+| [Control Room](CONTROL_ROOM_TELEGRAM_PORT.md) | `4ac90f5a` credential isolation, `2052e054` transactional operations and delivery, `9d0f902e` exact terminal and input checks |
+| [Prompt and receipt safety](../ops/bench-token-efficiency.mjs) | `ff6a112d` bounded rework, `08619ca8` part coverage, `92b71c3b` partial reads, `a873be09` stress gates and cache decisions |
+| [Process reliability](../board_pipeline/resource-steward.mjs) | `cc4a8bec` orphan evidence, `2f487a6f` and `13b63483` watchdog ordering, `a7aa5080` shell-free intake, `58243a49` signal timing |
