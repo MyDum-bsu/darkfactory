@@ -406,42 +406,53 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
     if (!child.pid) return;
     try { process.kill(-child.pid, 'SIGKILL'); } catch (cause) { if (cause.code !== 'ESRCH') throw cause; }
   };
-  let timeoutReason = null;
-  let idleTimer = null;
-  const fireTimeout = reason => { timeoutReason ??= reason; kill(); };
-  const resetIdle = () => {
-    if (timeoutReason) return;
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => fireTimeout('devin_idle_timeout'), timeouts.idleTimeoutMs);
+  const exportIdx = Array.isArray(argv) ? argv.indexOf('--export') : -1;
+  const exportPath = exportIdx >= 0 && typeof argv[exportIdx + 1] === 'string' ? argv[exportIdx + 1] : null;
+  let lastExportSig = null, timeoutReason = null, idleTimer = null, closed = false;
+  const fireTimeout = reason => {
+    if (closed || timeoutReason) return;
+    timeoutReason = reason;
+    kill();
   };
+  // Polls may complete out of order, after another activity signal or even
+  // after close. Only the timer that requested the observation can use it.
+  const current = timer => !closed && !timeoutReason && timer === idleTimer;
+  async function checkExport(timer) {
+    if (!exportPath || !current(timer)) return;
+    const st = await lstat(exportPath).catch(() => null);
+    if (!current(timer) || !st?.isFile()) return;
+    const sig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+    if (sig === lastExportSig) return;
+    lastExportSig = sig;
+    resetIdle();
+  }
+  function resetIdle() {
+    if (closed || timeoutReason) return;
+    clearTimeout(idleTimer);
+    const timer = setTimeout(async () => {
+      // A loaded event loop can deliver the idle deadline before the last
+      // poll. Recheck visible progress. The wall deadline stays absolute.
+      await checkExport(timer);
+      if (current(timer)) fireTimeout('devin_idle_timeout');
+    }, timeouts.idleTimeoutMs);
+    idleTimer = timer;
+  }
   const wallTimer = setTimeout(() => fireTimeout('devin_timeout'), timeouts.maxWallMs);
   resetIdle();
-  registerActivity?.(resetIdle);
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', chunk => { resetIdle(); stdout = (stdout + chunk).slice(-8192); });
   child.stderr.on('data', chunk => { resetIdle(); stderr = (stderr + chunk).slice(-8192); });
-  const exportIdx = Array.isArray(argv) ? argv.indexOf('--export') : -1;
-  const exportPath = exportIdx >= 0 && typeof argv[exportIdx + 1] === 'string' ? argv[exportIdx + 1] : null;
-  let lastExportSig = null;
   let exportWatcher = null;
   if (exportPath) {
     const pollMs = Math.min(5_000, Math.max(25, Math.floor(timeouts.idleTimeoutMs / 4)));
-    exportWatcher = setInterval(() => {
-      if (timeoutReason) return;
-      lstat(exportPath).then(st => {
-        const sig = `${st.size}:${st.mtimeMs}`;
-        if (sig !== lastExportSig) {
-          lastExportSig = sig;
-          resetIdle();
-        }
-      }).catch(() => {});
-    }, pollMs);
+    exportWatcher = setInterval(() => checkExport(idleTimer), pollMs);
     exportWatcher.unref?.();
   }
   try {
+    registerActivity?.(resetIdle);
     const [code] = await settled;
     if (timeoutReason || code !== 0) {
       const failure = classifyDevinFailure({ code, stderr, stdout, timeoutReason });
@@ -449,11 +460,12 @@ export async function runDevin({ binary, cwd, env, argv, boundary, timeoutMs, id
     }
     return { code: 0, stdout, stderr, cwd };
   } finally {
-    registerActivity?.(null);
+    closed = true;
     if (exportWatcher) clearInterval(exportWatcher);
     clearTimeout(idleTimer);
     clearTimeout(wallTimer);
     kill();
+    registerActivity?.(null);
   }
 }
 

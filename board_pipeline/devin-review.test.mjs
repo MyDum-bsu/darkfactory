@@ -1033,3 +1033,26 @@ test('runDevin resets idle timer on proxy network activity even when stdout, std
     clearInterval(beat);
   }
 });
+
+test('idle deadline observes an export before the scheduled poll has completed', async t => {
+  const { runDevin } = await loadDevinReview();
+  const dir = await mkdtemp(join(tmpdir(), 'export-deadline-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const launcher = join(dir, 'launch.py');
+  const file = join(dir, 'session.json');
+  await writeFile(launcher, 'pass\n');
+  await writeFile(file, '{"steps":[{}]}');
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let detached = false;
+  const result = await runDevin({
+    binary: 'synthetic', cwd: dir, env: process.env, argv: ['--export', file], boundary: { launcher },
+    idleTimeoutMs: 120, maxWallMs: 5000,
+    registerActivity(fn) {
+      if (fn) t.mock.timers.tick(120);
+      else detached = true;
+    },
+  });
+  assert.equal(detached, true);
+  assert.equal(result.code, 0);
+  t.mock.timers.tick(5000);
+});
