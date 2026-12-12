@@ -376,14 +376,18 @@ async function readPackageVersion(ctx, file) {
   }
 }
 
-async function restartHubServices(ctx, services) {
+async function isActiveHubBusy(ctx) {
   let busy = true;
   try {
     busy = (await ctx.checkActiveBusy()) !== false;
   } catch {
     // The initial busy value already fails closed.
   }
-  if (busy) {
+  return busy;
+}
+
+async function restartHubServices(ctx, services) {
+  if (await isActiveHubBusy(ctx)) {
     return {
       restart: 'deferred_busy',
       note: 'restart deferred: active work detected after install',
@@ -447,6 +451,13 @@ async function npmPackageComponent(ctx, spec) {
     const planned = [commandLine('npm', viewArgs), commandLine('npm', installArgs)];
     if (canRestart) planned.push(restartPlan);
     return finished(result, 'dry_run', before, before, { planned });
+  }
+  if (canRestart && await isActiveHubBusy(ctx)) {
+    return finished(result, 'deferred_busy', before, before, {
+      latest,
+      restart: 'deferred_busy',
+      note: 'install deferred: active work detected before install',
+    });
   }
   await mustRun(ctx, 'npm', installArgs, { timeoutMs: 10 * 60_000 });
   const after = await readPackageVersion(ctx, packageFile);
@@ -529,7 +540,7 @@ function componentSpecs(ctx) {
     ['bb', () => bbComponent(ctx)],
     ['bb-app', () => npmPackageComponent(ctx, {
       name: 'bb-app', packageName: 'bb-app', roles: ['laptop', 'hub'],
-      smokeCommand: 'bb', restartServices: ['darkfactory-daemon*.service', 'control-room.service'],
+      smokeCommand: 'bb', restartServices: ['darkfactory-daemon*.service', 'control-room.service', 'bb-hub.service'],
     })],
     ['pi', () => npmPackageComponent(ctx, {
       name: 'pi', packageName: ['@mariozechner/pi-coding-agent', '@earendil-works/pi-coding-agent'], roles: ['laptop', 'brain', 'hub', 'worker'],
@@ -678,6 +689,32 @@ function pendingErrorReport(report, error) {
   return report;
 }
 
+function reconcilePendingItems(items, components, scopes, startedAt, drainOnly) {
+  const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required']);
+  for (const component of components) {
+    const prior = items[component.name];
+    const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
+    if (deferred) {
+      let reason;
+      if (component.restart === 'deferred_busy' && component.status !== 'deferred_busy') {
+        reason = RESTART_DEFERRED_BUSY;
+      } else if (component.name === 'bb-app' &&
+          [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {
+        reason = drainOnly && prior.reason === RESTART_DEFERRED_BUSY ?
+          RESTART_DEFERRED_BUSY : UPDATE_AND_RESTART_DEFERRED_BUSY;
+      } else {
+        reason = scopes.has('process_scan_unavailable') ? 'process_scan_unavailable' : 'deferred_busy';
+      }
+      items[component.name] = {
+        reason,
+        queuedAt: prior?.queuedAt ?? startedAt,
+      };
+    } else if (resolved.has(component.status)) {
+      delete items[component.name];
+    }
+  }
+}
+
 export async function runAutoUpdate(options = {}, deps = {}) {
   const normalized = normalizeOptions(options, deps);
   const home = defaultHome(deps);
@@ -781,31 +818,7 @@ export async function runAutoUpdate(options = {}, deps = {}) {
       components.push(component);
     }
 
-    const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required']);
-    if (!ctx.dryRun) {
-      for (const component of components) {
-        const prior = items[component.name];
-        const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
-        if (deferred) {
-          let reason;
-          if (component.restart === 'deferred_busy') {
-            reason = RESTART_DEFERRED_BUSY;
-          } else if (component.name === 'bb-app' &&
-              [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {
-            reason = ctx.drainOnly && prior.reason === RESTART_DEFERRED_BUSY ?
-              RESTART_DEFERRED_BUSY : UPDATE_AND_RESTART_DEFERRED_BUSY;
-          } else {
-            reason = scopes.has('process_scan_unavailable') ? 'process_scan_unavailable' : 'deferred_busy';
-          }
-          items[component.name] = {
-            reason,
-            queuedAt: prior?.queuedAt ?? startedAt,
-          };
-        } else if (resolved.has(component.status)) {
-          delete items[component.name];
-        }
-      }
-    }
+    if (!ctx.dryRun) reconcilePendingItems(items, components, scopes, startedAt, ctx.drainOnly);
 
     const failed = components.some(component => component.status === 'failed');
     const anyDeferred = components.some(component => component.status === 'deferred_busy' || component.restart === 'deferred_busy');

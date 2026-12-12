@@ -8,11 +8,12 @@ import { parseArgs, promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const ALLOWLIST_REMOTE_RE = /^git@github\.com:MyDum-bsu\/([A-Za-z0-9._-]+)$/;
-const BLOCKED_REPOS = new Set(['moml-course', 'optimization']);
+const BLOCKED_REPOS = new Set(['moml-course', 'optimization', 'personal-intel']);
 const SAFE_GIT_TOKEN_RE = /^(?!-)[^\s\x00-\x1f\x7f]+$/;
+const INVALID_GIT_REF_CHARS_RE = /[~^:?*\[\\]/;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const GIT_LOCK_FILES = Object.freeze(['index.lock', 'MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']);
-const NON_BLOCKING_STATUSES = new Set(['up_to_date', 'deferred_busy', 'promoted', 'promoted_and_pushed', 'dry_run']);
+const NON_BLOCKING_STATUSES = new Set(['up_to_date', 'deferred_busy', 'deferred_fetch_unreachable', 'promoted', 'promoted_and_pushed', 'dry_run']);
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const SECRET_PATTERNS = Object.freeze([
   { name: 'google_api_key', re: /AIza[0-9A-Za-z_-]{20,}/ },
@@ -88,21 +89,52 @@ function validateGitToken(value, field) {
   return value;
 }
 
+function validateGitRef(value, field) {
+  const ref = validateGitToken(value, field);
+  const components = ref.split('/');
+  if (
+    INVALID_GIT_REF_CHARS_RE.test(ref)
+    || ref === '@'
+    || ref === 'HEAD'
+    || ref.startsWith('/')
+    || ref.endsWith('/')
+    || ref.endsWith('.')
+    || ref.includes('//')
+    || ref.includes('@{')
+    || ref.startsWith('+')
+    || components.some(part => !part || part.startsWith('.') || part.endsWith('.lock'))
+  ) {
+    throw invalidSpec(`${field} must be an unambiguous git ref`);
+  }
+  return ref;
+}
+
+function validateGitBranch(value, field) {
+  const branch = validateGitRef(value, field);
+  if (branch.startsWith('refs/')) throw invalidSpec(`${field} must be an unambiguous git branch name`);
+  return branch;
+}
+
 function normalizeSpec(spec) {
   if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) throw invalidSpec('spec must be a plain object');
   if (typeof spec.name !== 'string' || !spec.name.trim()) throw invalidSpec('name is required');
   if (typeof spec.repoDir !== 'string' || !spec.repoDir.trim()) throw invalidSpec('repoDir is required');
   if (spec.pushAllowed !== undefined && typeof spec.pushAllowed !== 'boolean') throw invalidSpec('pushAllowed must be a boolean');
+  const pushAllowed = spec.pushAllowed ?? false;
+  const targetBranchInput = spec.targetBranch ?? 'main';
+  const targetBranch = pushAllowed ? validateGitRef(targetBranchInput, 'targetBranch') : validateGitToken(targetBranchInput, 'targetBranch');
   return {
     name: spec.name.trim(),
     repoDir: spec.repoDir.trim(),
     integrationRef: validateGitToken(spec.integrationRef ?? 'darkfactory/integration', 'integrationRef'),
-    targetBranch: validateGitToken(spec.targetBranch ?? 'main', 'targetBranch'),
+    targetBranch,
     deployCmd: validateCmd(spec.deployCmd, 'deployCmd'),
     smokeCmd: validateCmd(spec.smokeCmd, 'smokeCmd'),
     rollbackCmd: validateCmd(spec.rollbackCmd, 'rollbackCmd'),
+    fetchRemote: spec.fetchRemote == null ? null : validateGitToken(spec.fetchRemote, 'fetchRemote'),
     pushRemote: validateGitToken(spec.pushRemote ?? 'origin', 'pushRemote'),
-    pushAllowed: spec.pushAllowed ?? false,
+    pushBranch: spec.pushBranch == null ? targetBranch : validateGitBranch(spec.pushBranch, 'pushBranch'),
+    pushAllowed,
   };
 }
 
@@ -140,6 +172,16 @@ async function isRemoteAllowlisted(execGit, repoDir, pushRemote) {
   return res.ok && urls.length > 0 && urls.every(isAllowlistedPushRemote);
 }
 
+async function fetchInputRefs(ctx) {
+  const { execGit, spec, timestamp } = ctx;
+  const { name, repoDir, fetchRemote, pushAllowed, pushRemote, pushBranch } = spec;
+  if (!fetchRemote) return null;
+  const fetchRes = await invokeTool(execGit, repoDir, ['fetch', fetchRemote]);
+  if (!fetchRes.ok) return { name, status: 'deferred_fetch_unreachable', timestamp };
+  if (pushAllowed) await invokeTool(execGit, repoDir, ['fetch', pushRemote, pushBranch]);
+  return null;
+}
+
 async function resolveTargetShas(ctx) {
   const { execGit, spec, timestamp } = ctx;
   const { name, repoDir, targetBranch, integrationRef } = spec;
@@ -152,7 +194,7 @@ async function resolveTargetShas(ctx) {
   const newRes = await invokeTool(execGit, repoDir, ['rev-parse', '--verify', integrationRef]);
   const newSha = newRes.stdout.trim();
   if (!newRes.ok || !SHA_RE.test(newSha)) return { done: { name, status: 'error', error: errDetail(newRes, 'invalid_integration_ref'), timestamp } };
-  if (oldSha === newSha) return { done: { name, status: 'up_to_date', sha: oldSha, timestamp } };
+  if (oldSha === newSha) return { oldSha, newSha, alreadyIntegrated: true };
   return { oldSha, newSha };
 }
 
@@ -166,6 +208,26 @@ async function checkFfAndSecrets(ctx, oldSha, newSha) {
   const scan = scanDiffForSecrets(diffRes.stdout);
   if (!scan.ok) return { name, status: 'blocked_secret_scan', oldSha, newSha, matches: scan.matches, timestamp };
   return null;
+}
+
+async function pushAlreadyIntegrated(ctx, localSha) {
+  const { execGit, spec, timestamp } = ctx;
+  const { name, repoDir, pushAllowed, pushRemote, pushBranch } = spec;
+  const upToDate = { name, status: 'up_to_date', sha: localSha, timestamp };
+  if (!pushAllowed) return upToDate;
+  const remoteRes = await invokeTool(execGit, repoDir, ['rev-parse', '--verify', `refs/remotes/${pushRemote}/${pushBranch}`]);
+  if (!remoteRes.ok) return upToDate;
+  const remoteSha = remoteRes.stdout.trim();
+  if (!SHA_RE.test(remoteSha)) return { name, status: 'error', error: 'invalid_remote_ref', timestamp };
+  if (remoteSha === localSha) return upToDate;
+
+  const blocked = await checkFfAndSecrets(ctx, remoteSha, localSha);
+  if (blocked) return blocked;
+  if (ctx.dryRun) {
+    if (!await isRemoteAllowlisted(execGit, repoDir, pushRemote)) return { name, status: 'blocked_remote_not_allowlisted', oldSha: remoteSha, newSha: localSha, timestamp };
+    return { name, status: 'dry_run', oldSha: remoteSha, newSha: localSha, wouldPush: true, timestamp };
+  }
+  return finalizePush(ctx, remoteSha, localSha);
 }
 
 async function fastForwardTarget(ctx, oldSha, newSha) {
@@ -209,10 +271,11 @@ async function deployAndSmoke(ctx, oldSha, newSha) {
 
 async function finalizePush(ctx, oldSha, newSha) {
   const { execGit, spec, timestamp } = ctx;
-  const { name, repoDir, pushRemote, targetBranch, pushAllowed } = spec;
+  const { name, repoDir, pushRemote, pushBranch, targetBranch, pushAllowed } = spec;
   if (!pushAllowed) return { name, status: 'promoted', oldSha, newSha, timestamp };
   if (!await isRemoteAllowlisted(execGit, repoDir, pushRemote)) return { name, status: 'blocked_remote_not_allowlisted', oldSha, newSha, timestamp };
-  const pushRes = await invokeTool(execGit, repoDir, ['push', pushRemote, targetBranch]);
+  const refspec = pushBranch === targetBranch ? targetBranch : `${targetBranch}:${pushBranch}`;
+  const pushRes = await invokeTool(execGit, repoDir, ['push', pushRemote, refspec]);
   if (!pushRes.ok) return { name, status: 'push_failed', oldSha, newSha, error: errDetail(pushRes, 'git_push_failed'), timestamp };
   return { name, status: 'promoted_and_pushed', oldSha, newSha, timestamp };
 }
@@ -236,8 +299,11 @@ export async function promoteProject(rawSpec, deps) {
   } catch (err) {
     return { name: spec.name, status: 'error', error: `busy_check_failed: ${err.message || String(err)}`, timestamp };
   }
+  const fetchDeferred = await fetchInputRefs(ctx);
+  if (fetchDeferred) return fetchDeferred;
   const refs = await resolveTargetShas(ctx);
   if (refs.done) return refs.done;
+  if (refs.alreadyIntegrated) return pushAlreadyIntegrated(ctx, refs.newSha);
   const blocked = await checkFfAndSecrets(ctx, refs.oldSha, refs.newSha);
   if (blocked) return blocked;
   if (ctx.dryRun) {

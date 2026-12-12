@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
 export { resolveGitIdentity };
 import { parseWorkerUsageOutput } from './telemetry.mjs';
+import { extractWorkerSessionUsage } from './worker-session-usage.mjs';
 import detector from './loop-detector.cjs';
 import agyStream from './agy-stream.cjs';
 import { StringDecoder } from 'node:string_decoder';
@@ -223,6 +224,30 @@ function parseSessionUsage(session) {
     text: `${session.stdoutText}\n${session.stderrText}`,
     provider: executor.provider,
   });
+}
+
+function validRecoveredUsage(usage) {
+  if (usage === null || typeof usage !== 'object' || Array.isArray(usage) || usage.unavailable === true) return false;
+  // Nullish counters are unreported; every non-nullish counter must be a
+  // non-negative finite number, and one corrupt sibling invalidates the object.
+  const counters = ['input', 'output', 'cached'].filter(key => usage[key] !== undefined && usage[key] !== null);
+  return counters.length > 0 && counters.every(key => typeof usage[key] === 'number' &&
+    Number.isFinite(usage[key]) && usage[key] >= 0);
+}
+
+async function recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir }) {
+  if (!['idle', 'done', 'exited'].includes(state) ||
+      !(usage === undefined || usage?.unavailable === true) ||
+      typeof sessionId !== 'string' || sessionId === '') return usage;
+  const fallback = usage ?? { unavailable: true, reason: 'usage_unavailable' };
+  try {
+    const extractFn = extractSessionUsage ?? extractWorkerSessionUsage;
+    const recovered = await extractFn({ provider: executor ?? input.executor?.provider,
+      sessionId, worktree: input.worktree, homeDir });
+    return validRecoveredUsage(recovered) ? recovered : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 export function isWorkerThreadId(value) {
@@ -576,7 +601,8 @@ export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
 }
 
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
-  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs } = {}) {
+  spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs,
+  extractSessionUsage, homeDir } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
@@ -953,6 +979,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
         usage = { unavailable: true, reason: 'usage_unavailable' };
       }
     }
+    usage = await recoverHcSessionUsage({ state, usage, sessionId, executor, input, extractSessionUsage, homeDir });
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {
         workerBoundEvidence: bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId) }),
@@ -971,9 +998,9 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
         ? { reason: breakerReason(exitCode) } : {}) });
   }
 
-  async function observe({ runtimeId, taskId, attemptId } = {}) {
+  async function observe({ runtimeId, ...input } = {}) {
     const id = validateRuntimeId(runtimeId);
-    if (kind === 'hc') return observeHc(id, { taskId, attemptId });
+    if (kind === 'hc') return observeHc(id, input);
     const session = sessions.get(id);
     if (!session) return Object.freeze({ state: 'exited' });
     if (session.state !== 'working') pruneTerminalSessions(id);

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { evaluateL3VisualGate } from './l3-visual-gate.mjs';
 import * as mandatoryProofModule from './mandatory-proof.mjs';
 
 const exec = promisify(execFile);
@@ -274,4 +275,310 @@ test('mandatoryProof respects DF_MUTATION_CONCURRENCY and bounded io.mutationCon
     const { peakMutants } = await runWithTracking(c);
     assert.equal(peakMutants, c.expectedPeak, `${c.label}: expected peak ${c.expectedPeak}, got ${peakMutants}`);
   }
+});
+
+test('verifyMandatoryProof requires no crap/mutation gates for commits touching only vendored or minified JS', () => {
+  const { verifyMandatoryProof } = mandatoryProofModule;
+  const base_sha = 'a'.repeat(40);
+  const candidate_sha = 'b'.repeat(40);
+  const binding = { base_sha, candidate_sha };
+
+  // Vendor-only or minified-only changes require neither crap nor mutation, even when high-risk.
+  for (const path of ['src/web/vendor/katex/katex.min.js', 'vendor/lib.js', 'dist/app.min.mjs']) {
+    for (const high of [false, true]) {
+      assert.equal(verifyMandatoryProof({
+        sha: candidate_sha,
+        base_sha,
+        plan: { changedPaths: [path], high },
+        required: [],
+      }, binding), true, `expected no gates required for ${path} (high=${high})`);
+    }
+  }
+
+  // Mixed changes that include a normal source file still strictly require crap (+ mutation when high).
+  for (const path of ['src/web/chapter-reader.js', 'board_pipeline/foo.mjs']) {
+    assert.equal(verifyMandatoryProof({
+      sha: candidate_sha,
+      base_sha,
+      plan: { changedPaths: ['vendor/lib.js', path], high: false },
+      required: [],
+    }, binding), false, `expected crap required for mixed change with ${path}`);
+    assert.equal(verifyMandatoryProof({
+      sha: candidate_sha,
+      base_sha,
+      plan: { changedPaths: ['vendor/lib.js', path], high: false },
+      required: ['crap'],
+      crap: { ok: true, sha: candidate_sha, base_sha, functions: [] },
+    }, binding), true, `expected valid crap proof for mixed change with ${path}`);
+    assert.equal(verifyMandatoryProof({
+      sha: candidate_sha,
+      base_sha,
+      plan: { changedPaths: [path], high: true },
+      required: ['crap'],
+      crap: { ok: true, sha: candidate_sha, base_sha, functions: [] },
+    }, binding), false, `expected mutation also required for high-risk ${path}`);
+  }
+});
+
+
+const L3_BASE_SHA = 'a'.repeat(40);
+const L3_CANDIDATE_SHA = 'b'.repeat(40);
+const l3Binding = () => ({ base_sha: L3_BASE_SHA, candidate_sha: L3_CANDIDATE_SHA });
+const l3Plan = () => ({ changedPaths: ['web/app.css'], high: false });
+const cleanVisualPayload = () => ({
+  consoleErrors: [],
+  horizontalOverflowPx: 0,
+  failedAssetRequests: [],
+  rawMathDelimitersFound: 0,
+});
+const enabledL3Profile = (overrides = {}) => ({
+  l3Visual: {
+    enabled: true,
+    url: 'http://127.0.0.1:4173/app',
+    checks: [{ viewport: '800x600' }],
+    ...overrides,
+  },
+});
+
+test('mandatoryProof leaves profiles without enabled l3Visual completely unchanged', async () => {
+  const { mandatoryProof, verifyMandatoryProof } = mandatoryProofModule;
+  const binding = l3Binding();
+  let runnerCalls = 0;
+  const io = {
+    plan: l3Plan(),
+    l3VisualRunner: async () => {
+      runnerCalls++;
+      return cleanVisualPayload();
+    },
+  };
+
+  for (const profile of [
+    {},
+    { l3Visual: undefined },
+    { l3Visual: {} },
+    { l3Visual: { enabled: false, url: 'http://127.0.0.1:4173/app' } },
+    { l3Visual: { enabled: 'true', url: 'http://127.0.0.1:4173/app' } },
+  ]) {
+    const proof = await mandatoryProof(binding, profile, io);
+    assert.deepEqual(proof.required, []);
+    assert.equal('l3_visual' in proof, false);
+    assert.equal(verifyMandatoryProof(proof, binding, profile), true);
+    assert.equal(verifyMandatoryProof(proof, binding), true);
+  }
+  assert.equal(runnerCalls, 0);
+});
+
+test('mandatoryProof wires enabled l3Visual through direct runner and passes visual plus perf budget', async () => {
+  const { mandatoryProof, verifyMandatoryProof } = mandatoryProofModule;
+  const binding = l3Binding();
+  const profile = enabledL3Profile({
+    perfBudget: { baselineMs: 500, candidateMs: 540 },
+  });
+  const seen = [];
+  const proof = await mandatoryProof(binding, profile, {
+    plan: l3Plan(),
+    l3VisualRunner: async args => {
+      seen.push(args);
+      return cleanVisualPayload();
+    },
+  });
+
+  assert.deepEqual(proof.required, ['l3_visual']);
+  assert.equal(proof.l3_visual.ok, true);
+  assert.deepEqual(proof.l3_visual.violations, []);
+  assert.deepEqual(proof.l3_visual.checkedViewports, ['800x600']);
+  assert.equal(proof.l3_visual.perf.ok, true);
+  assert.equal(proof.l3_visual.perf.regressionPct, 8);
+  assert.equal(proof.l3_visual.sha, binding.candidate_sha);
+  assert.equal(proof.l3_visual.base_sha, binding.base_sha);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, profile.l3Visual.url);
+  assert.equal(seen[0].viewport, '800x600');
+  assert.equal(verifyMandatoryProof(proof, binding, profile), true);
+  assert.equal(verifyMandatoryProof(proof, binding), true);
+});
+
+test('mandatoryProof prefers io.runL3VisualGate and passes binding, config, and evaluator', async () => {
+  const { mandatoryProof, verifyMandatoryProof } = mandatoryProofModule;
+  const binding = l3Binding();
+  const profile = enabledL3Profile();
+  let hookArgs = null;
+  let directRunnerCalls = 0;
+  const proof = await mandatoryProof(binding, profile, {
+    plan: l3Plan(),
+    runL3VisualGate: async (...args) => {
+      hookArgs = args;
+      return evaluateL3VisualGate({ ...profile.l3Visual, runner: async () => cleanVisualPayload() });
+    },
+    l3VisualRunner: async () => {
+      directRunnerCalls++;
+      return cleanVisualPayload();
+    },
+  });
+
+  assert.equal(directRunnerCalls, 0);
+  assert.notEqual(hookArgs, null);
+  assert.equal(hookArgs.length, 3);
+  assert.equal(hookArgs[0], binding);
+  assert.equal(hookArgs[1], profile.l3Visual);
+  assert.equal(hookArgs[2], evaluateL3VisualGate);
+  assert.deepEqual(proof.required, ['l3_visual']);
+  assert.equal(proof.l3_visual.ok, true);
+  assert.equal(proof.l3_visual.sha, binding.candidate_sha);
+  assert.equal(proof.l3_visual.base_sha, binding.base_sha);
+  assert.equal(verifyMandatoryProof(proof, binding, profile), true);
+});
+
+test('mandatoryProof records visual and perf regression failures without weakening either gate', async () => {
+  const { mandatoryProof, verifyMandatoryProof } = mandatoryProofModule;
+  const binding = l3Binding();
+  const profile = enabledL3Profile({
+    checks: [{ viewport: '800x600', checkMathRendering: true }],
+    perfBudget: { baselineMs: 400, candidateMs: 460 },
+  });
+  const proof = await mandatoryProof(binding, profile, {
+    plan: l3Plan(),
+    l3VisualRunner: async () => ({
+      consoleErrors: ['ReferenceError: app is not defined'],
+      horizontalOverflowPx: 7,
+      failedAssetRequests: [{ url: '/app.css', status: 500 }],
+      rawMathDelimitersFound: 2,
+    }),
+  });
+
+  assert.deepEqual(proof.required, ['l3_visual']);
+  assert.equal(proof.l3_visual.ok, false);
+  assert.equal(proof.l3_visual.sha, binding.candidate_sha);
+  assert.equal(proof.l3_visual.base_sha, binding.base_sha);
+  assert.deepEqual(proof.l3_visual.violations.map(v => v.code).sort(), [
+    'l3_asset_failed',
+    'l3_console_error',
+    'l3_horizontal_overflow',
+    'l3_perf_regression',
+    'l3_raw_math_leak',
+  ]);
+  assert.equal(proof.l3_visual.perf.ok, false);
+  assert.equal(proof.l3_visual.perf.reason, 'l3_perf_regression');
+  assert.equal(verifyMandatoryProof(proof, binding, profile), false);
+});
+
+test('mandatoryProof fails closed when enabled l3Visual has no runner', async () => {
+  const { mandatoryProof, verifyMandatoryProof } = mandatoryProofModule;
+  const binding = l3Binding();
+  const profile = enabledL3Profile();
+  const proof = await mandatoryProof(binding, profile, { plan: l3Plan() });
+
+  assert.deepEqual(proof.required, ['l3_visual']);
+  assert.deepEqual(proof.l3_visual, {
+    ok: false,
+    reason: 'l3_visual_runner_missing',
+    violations: ['l3_visual_runner_missing'],
+    sha: binding.candidate_sha,
+    base_sha: binding.base_sha,
+  });
+  assert.equal(verifyMandatoryProof(proof, binding, profile), false);
+});
+
+test('verifyMandatoryProof accepts a valid l3_visual receipt and rejects tampering', () => {
+  const { verifyMandatoryProof } = mandatoryProofModule;
+  const binding = l3Binding();
+  const profile = enabledL3Profile();
+  const valid = {
+    sha: binding.candidate_sha,
+    base_sha: binding.base_sha,
+    plan: l3Plan(),
+    required: ['l3_visual'],
+    l3_visual: {
+      ok: true,
+      violations: [],
+      sha: binding.candidate_sha,
+      base_sha: binding.base_sha,
+    },
+  };
+
+  assert.equal(verifyMandatoryProof(valid, binding, profile), true);
+  assert.equal(verifyMandatoryProof(valid, binding), true);
+  assert.equal(verifyMandatoryProof(valid, binding, {}), false);
+
+  assert.equal(verifyMandatoryProof({ ...valid, required: [] }, binding, profile), false);
+  const tamperedProofs = [
+    { ...valid, l3_visual: undefined },
+    { ...valid, sha: 'c'.repeat(40) },
+    { ...valid, base_sha: 'c'.repeat(40) },
+    { ...valid, l3_visual: { ...valid.l3_visual, ok: false } },
+    { ...valid, l3_visual: { ...valid.l3_visual, sha: 'c'.repeat(40) } },
+    { ...valid, l3_visual: { ...valid.l3_visual, base_sha: 'c'.repeat(40) } },
+    { ...valid, l3_visual: { ...valid.l3_visual, violations: ['l3_console_error'] } },
+    { ...valid, l3_visual: { ...valid.l3_visual, violations: 'not-an-array' } },
+  ];
+  for (const [index, proof] of tamperedProofs.entries()) {
+    assert.equal(verifyMandatoryProof(proof, binding, profile), false, `tampered proof ${index} must reject`);
+    assert.equal(verifyMandatoryProof(proof, binding), false, `tampered proof ${index} must reject without profile`);
+  }
+});
+
+test('summarizeMandatoryProofFailure preserves crap, mutation, and tlc failure details', () => {
+  const { summarizeMandatoryProofFailure } = mandatoryProofModule;
+  const summary = summarizeMandatoryProofFailure({
+    crap: {
+      ok: false,
+      functions: [
+        { path: 'src/low.js', name: 'low', start: 1, complexity: 2, coverage: 1, crap: 2 },
+        { path: 'src/high.js', name: 'high', start: 10, complexity: 8, coverage: 0, crap: 72 },
+        { path: 'src/legacy-ok.js', name: 'legacyOk', start: 20, complexity: 42, coverage: 0, crap: 1806, legacyBaseComplexity: 41 },
+        { path: 'src/legacy-grew.js', name: 'legacyGrew', start: 30, complexity: 46, coverage: 0, crap: 2162, legacyBaseComplexity: 41 },
+      ],
+    },
+    mutation: {
+      ok: false,
+      killed: 1,
+      total: 2,
+      results: [
+        { path: 'src/a.js', line: 9, original: '===', replacement: '!==', killed: false },
+        { path: 'src/a.js', line: 12, original: '+', replacement: '-', killed: true },
+      ],
+    },
+    tlc: { ok: false },
+  });
+
+  assert.deepEqual(summary, {
+    crap: {
+      ok: false,
+      failedFunctions: [
+        { path: 'src/high.js', name: 'high', start: 10, complexity: 8, coverage: 0, crap: 72 },
+        { path: 'src/legacy-grew.js', name: 'legacyGrew', start: 30, complexity: 46, coverage: 0, crap: 2162, legacyBaseComplexity: 41 },
+      ],
+    },
+    mutation: {
+      ok: false,
+      killed: 1,
+      total: 2,
+      rate: 0.5,
+      survivingByFile: [{ path: 'src/a.js', surviving: 1, total: 2, lines: [9] }],
+      survivingSamples: [{ path: 'src/a.js', line: 9, original: '===', replacement: '!==' }],
+    },
+    tlc: { ok: false },
+  });
+});
+
+test('summarizeMandatoryProofFailure summarizes l3_visual failures with bounded violations and reason', () => {
+  const { summarizeMandatoryProofFailure } = mandatoryProofModule;
+  const violations = Array.from({ length: 12 }, (_, i) => `violation_${i}`);
+
+  assert.deepEqual(summarizeMandatoryProofFailure({
+    l3_visual: { ok: false, violations, reason: 'l3_visual_runner_missing' },
+  }), {
+    l3_visual: {
+      ok: false,
+      violations: violations.slice(0, 10),
+      reason: 'l3_visual_runner_missing',
+    },
+  });
+  assert.deepEqual(summarizeMandatoryProofFailure({
+    l3_visual: { ok: false, violations: 'malformed' },
+  }), {
+    l3_visual: { ok: false, violations: [] },
+  });
+  assert.deepEqual(summarizeMandatoryProofFailure({ l3_visual: { ok: true, violations: [] } }), {});
+  assert.deepEqual(summarizeMandatoryProofFailure({}), {});
 });

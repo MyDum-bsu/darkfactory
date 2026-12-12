@@ -912,3 +912,47 @@ test('CRAP/reporter unit: classifies pending-promise text sources, cascades, inf
   assert.equal(reports[0].failedTests[0], 'unknown');
   assert.deepEqual(reports[0].coverage, { 'a.mjs': [1] });
 });
+
+test('CRAP/vendor+min: isAnalyzableJsPath excludes vendored and minified bundles while strictly analyzing normal sources', async () => {
+  const mod = await import(gate);
+  assert.equal(typeof mod.isAnalyzableJsPath, 'function', 'crap-gate.mjs must export isAnalyzableJsPath');
+  const { isAnalyzableJsPath } = mod;
+
+  // Excluded: vendored third-party libraries and minified bundles.
+  for (const excluded of [
+    'src/web/vendor/katex/katex.min.js',
+    'vendor/lib.js',
+    'vendor/lib.mjs',
+    'dist/app.min.mjs',
+    'dist/app.min.js',
+    'dist/app.min.cjs',
+    'dist/app.min.ts',
+    'a/vendor/deep/nested/file.js',
+    'src/web/vendor/katex/katex.js',
+  ]) {
+    assert.equal(isAnalyzableJsPath(excluded), false, `expected ${excluded} to be excluded`);
+  }
+
+  // Analyzed: normal source files must stay strictly analyzed.
+  for (const analyzed of [
+    'src/web/chapter-reader.js',
+    'board_pipeline/foo.mjs',
+    'src/vendorlib/util.js',
+    'vendorlib/a.js',
+    'src/minified/app.js',
+    'src/app.js',
+    'src/app.mts',
+    'src/app.cts',
+  ]) {
+    assert.equal(isAnalyzableJsPath(analyzed), true, `expected ${analyzed} to be analyzed`);
+  }
+
+  // Non-strings, non-JS, test paths, and lookalikes stay excluded.
+  for (const bad of [
+    undefined, null, 42, {}, ['a.js'], true,
+    'src/foo.test.js', 'src/foo.spec.mjs', 'tests/helper.js', 'src/__tests__/helper.js',
+    'README.md', 'src/style.css', '', 'vendor',
+  ]) {
+    assert.equal(isAnalyzableJsPath(bad), false, `expected ${JSON.stringify(bad)} to be excluded`);
+  }
+});

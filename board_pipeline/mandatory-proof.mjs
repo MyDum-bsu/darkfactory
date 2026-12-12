@@ -3,7 +3,8 @@ import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
-import { evaluateCrapGate, nodeTestArgv, runGateJob } from './crap-gate.mjs';
+import { evaluateCrapGate, isAnalyzableJsPath, nodeTestArgv, runGateJob } from './crap-gate.mjs';
+import { evaluateL3VisualGate } from './l3-visual-gate.mjs';
 import { evaluateMutationGate } from './mutation-gate.mjs';
 import { needsPanel } from './review-panel.mjs';
 import { reviewDiffStats } from './review-runner.mjs';
@@ -11,7 +12,6 @@ import { offlineDockerRunner, unpackExact } from './runtime.mjs';
 import { expectedMutants, trustedModelCases } from '../specs/tla/check.mjs';
 
 const fail = reason => { throw new Error(reason); };
-const jsSource = p => /\.[cm]?[jt]s$/.test(p) && !/(?:^|\/)(?:__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]s$/.test(p);
 const core = p => p.startsWith('board_pipeline/') || /schema|migration|\.sql$/i.test(p);
 const isSafeNodeTest = p => typeof p === 'string' && !p.startsWith('-') &&
   /^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]s$/.test(p) &&
@@ -138,7 +138,7 @@ export function resolveMutationConcurrency(env = process.env) {
 export async function mandatoryProof(binding, profile, io) {
   const plan = io.plan ?? await proofPlanFor(binding);
   const proof = { sha: binding.candidate_sha, base_sha: binding.base_sha, plan, required: [] };
-  if (plan.changedPaths.some(jsSource)) {
+  if (plan.changedPaths.some(isAnalyzableJsPath)) {
     const recipe = profile.checks?.find(r => (r.l1Profile ?? profile.l1Profile ?? 'node') === 'node') ?? profile.checks?.[0];
     const job = { ...binding, image: recipe?.image, mounts: recipe?.mounts, timeoutMs: recipe?.timeoutMs,
       l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan, recipe) };
@@ -159,6 +159,18 @@ export async function mandatoryProof(binding, profile, io) {
   if (models.length) {
     proof.required.push('tlc');
     proof.tlc = await tlcProof(binding, profile, models, io);
+  }
+  if (profile?.l3Visual?.enabled === true) {
+    proof.required.push('l3_visual');
+    let result;
+    if (typeof io?.runL3VisualGate === 'function') {
+      result = await io.runL3VisualGate(binding, profile.l3Visual, evaluateL3VisualGate);
+    } else if (typeof io?.l3VisualRunner === 'function') {
+      result = await evaluateL3VisualGate({ ...profile.l3Visual, runner: io.l3VisualRunner });
+    } else {
+      result = { ok: false, reason: 'l3_visual_runner_missing', violations: ['l3_visual_runner_missing'] };
+    }
+    proof.l3_visual = { ...result, sha: binding.candidate_sha, base_sha: binding.base_sha };
   }
   return proof;
 }
@@ -237,16 +249,26 @@ export function summarizeMandatoryProofFailure(proof) {
   if (proof?.tlc && proof.tlc.ok !== true) {
     out.tlc = { ok: false };
   }
+  if (proof?.l3_visual && proof.l3_visual.ok !== true) {
+    out.l3_visual = {
+      ok: false,
+      violations: Array.isArray(proof.l3_visual.violations) ? proof.l3_visual.violations.slice(0, 10) : [],
+      ...(proof.l3_visual.reason ? { reason: proof.l3_visual.reason } : {}),
+    };
+  }
   return out;
 }
 
-export function verifyMandatoryProof(proof, binding) {
+export function verifyMandatoryProof(proof, binding, profile) {
   if (proof?.sha !== binding.candidate_sha || proof.base_sha !== binding.base_sha || !Array.isArray(proof.required)) return false;
   const paths = proof.plan?.changedPaths;
   if (!Array.isArray(paths) || !paths.every(p => typeof p === 'string') || typeof proof.plan.high !== 'boolean') return false;
   const models = paths.filter(p => p.endsWith('.tla'));
-  const js = paths.some(jsSource);
-  const required = [...(js ? ['crap'] : []), ...(js && proof.plan.high ? ['mutation'] : []), ...(models.length ? ['tlc'] : [])];
+  const js = paths.some(isAnalyzableJsPath);
+  const needL3 = profile?.l3Visual?.enabled === true ||
+    (profile === undefined && Array.isArray(proof?.required) && proof.required.includes('l3_visual'));
+  const required = [...(js ? ['crap'] : []), ...(js && proof.plan.high ? ['mutation'] : []), ...(models.length ? ['tlc'] : []),
+    ...(needL3 ? ['l3_visual'] : [])];
   if (JSON.stringify(proof.required) !== JSON.stringify(required)) return false;
   return required.every(key => {
     const r = proof[key];
@@ -261,6 +283,7 @@ export function verifyMandatoryProof(proof, binding) {
         Array.isArray(r.mutants) && r.mutants.every(m => m.ok === true && m.code === 12 && m.invariant) &&
         models.every(model => JSON.stringify(r.mutants.filter(m => m.model === model).map(m => m.invariant)) ===
           JSON.stringify(expectedMutants(model)));
+      case 'l3_visual': return Array.isArray(r.violations) && r.violations.length === 0;
       default: return false;
     }
   });

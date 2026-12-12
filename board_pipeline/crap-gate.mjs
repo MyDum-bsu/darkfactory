@@ -13,6 +13,15 @@ const exec = promisify(execFile);
 const sha = /^[0-9a-f]{40}$/;
 const js = /\.[cm]?[jt]s$/;
 const testPath = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]s$/;
+const vendorPath = /(?:^|\/)vendor\//;
+const minifiedPath = /\.min\.[cm]?[jt]s$/;
+
+// Vendored third-party libraries and minified bundles are not hand-written
+// source: neither CRAP nor mutation analysis applies to them.
+export function isAnalyzableJsPath(path) {
+  return typeof path === 'string' && js.test(path) && !testPath.test(path) &&
+    !vendorPath.test(path) && !minifiedPath.test(path);
+}
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const bounded = { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 };
@@ -254,7 +263,7 @@ async function diffSubject(job, root) {
   const paths = (await git(worktree, ...diff, '--name-only', '-z', base, head, '--')).split('\0').filter(Boolean);
   const risk = analyzeBlastRadius({ repoRoot: root, changedPaths: paths });
   const files = [];
-  for (const path of paths.filter(p => js.test(p) && !testPath.test(p))) {
+  for (const path of paths.filter(isAnalyzableJsPath)) {
     const absolute = join(root, path);
     const entry = await lstat(absolute).catch(err => err.code === 'ENOENT' ? null : Promise.reject(err));
     if (!entry) continue; // Removed functions have no candidate score or mutant.
