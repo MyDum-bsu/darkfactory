@@ -359,7 +359,8 @@ test('Arbiter SPLIT supersedes only its claim and is consumed by Project Teamlea
         invariant: { property: text, domain: 'requested inputs', oracle: 'specified outcome', tests: [`src/part${i}.test.mjs`] } }));
       const end = { type: 'message_end', message: { role: 'assistant', provider: 'google', model: 'gemini-4-neon',
         content: [{ type: 'text', text: JSON.stringify({ cards }) }], stopReason: 'stop' } };
-      await writeFile(argv[argv.indexOf('-c') + 2], [end, { type: 'agent_settled', aborted: false }]
+      assert.match(argv[argv.indexOf('pi') - 2], /herdr-intake\.mjs$/);
+      await writeFile(argv[argv.indexOf('pi') - 1], [end, { type: 'agent_settled', aborted: false }]
         .map(e => JSON.stringify(e)).join('\n'));
     }, fetchImpl: async (url, init) => {
       const { pathname } = new URL(url);
