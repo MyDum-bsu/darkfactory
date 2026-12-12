@@ -1,8 +1,9 @@
 // Shared, side-effect-free tool inventory for both radars and the updater.
-import { execFile, spawn } from 'node:child_process';
-import { access, mkdir, open, realpath } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { access, mkdir, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { kernelLock } from '../board_pipeline/slot.mjs';
 
 const execFileAsync = promisify(execFile);
 export const NPM_PREFIX = '.npm-global';
@@ -139,18 +140,8 @@ export async function withQueueLock(file, run, { canonical = false } = {}) {
   // The radar can be called under the pending queue lock. Reject aliases
   // before attempting to lock that same directory a second time.
   if (canonical && await realpath(dir) !== resolve(dir)) throw Error('tool_radar_invalid_state');
-  const handle = await open(dir, 'r');
-  try {
-    // flock inherits the open file description; our descriptor keeps the lock until close.
-    await new Promise((resolve, reject) => {
-      const child = spawn('flock', ['--exclusive', '3'], { stdio: ['ignore', 'ignore', 'ignore', handle.fd] });
-      child.once('error', reject);
-      child.once('exit', code => code === 0 ? resolve() : reject(new Error('pending_file_lock_failed')));
-    });
-    return await run();
-  } finally {
-    await handle.close();
-  }
+  const unlock = await kernelLock(dir, { wait: true });
+  try { return await run(); } finally { await unlock(); }
 }
 
 export function minorLag(installed, latest) {

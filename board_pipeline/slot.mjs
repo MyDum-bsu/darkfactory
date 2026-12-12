@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, open, readFile, realpath, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { constants } from 'node:fs';
 import { once } from 'node:events';
 
 const TASK_ID_RE = /^[1-9]\d*$/;
@@ -57,22 +58,35 @@ export async function saveState(path, value) {
   await syncDir(dirname(path));
 }
 
-export async function kernelLock(path) {
-  // The helper owns flock while this process holds its stdin open. SIGKILL closes the pipe too.
-  const child = spawn('flock', ['--no-fork', '--nonblock', path, process.execPath, '-e',
-    'process.stdout.write("held\\n");process.stdin.resume()'], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const stopped = once(child, 'exit');
+// flock(2) locks the open file description. Pass the descriptor itself,
+// never /proc/.../fd/3 (which would open it again). The helper exits as soon
+// as it acquires the lock. The controller keeps the same description until
+// release or process death. Keep a strong reference even if a caller loses
+// its release function, so a GC cycle can never release a live writer lock.
+const held = new Set();
+export async function kernelLock(path, { wait = false } = {}) {
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const handle = await open(path, flags).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return open(path, flags | constants.O_CREAT, 0o600);
+  });
   try {
-    const marker = await Promise.race([
-      once(child.stdout, 'data').then(([data]) => data.toString()),
-      stopped.then(() => ''),
-    ]);
-    if (marker !== 'held\n') throw new Error('Worktree controller is already running');
+    const file = await handle.stat();
+    if (!file.isDirectory() && (!file.isFile() || file.nlink !== 1)) throw new Error('invalid_lock_file');
+    const args = ['--exclusive', ...(wait ? [] : ['--nonblock', '--conflict-exit-code', '73']), '3'];
+    const child = spawn('flock', args, { stdio: ['ignore', 'ignore', 'ignore', handle.fd] });
+    const [code] = await once(child, 'exit');
+    if (code === 73) throw new Error('Worktree controller is already running');
+    if (code !== 0) throw new Error('kernel_lock_failed');
+    const current = await lstat(path);
+    if (current.dev !== file.dev || current.ino !== file.ino) throw new Error('lock_file_changed');
+    held.add(handle);
   } catch (error) {
-    child.stdin.end();
+    await handle.close();
     throw error;
   }
-  return async () => { child.stdin.end(); await stopped; };
+  let closing;
+  return () => closing ??= handle.close().finally(() => held.delete(handle));
 }
 
 // The durable reservation is independent of the process lock. A dead CLI does not free a writer.

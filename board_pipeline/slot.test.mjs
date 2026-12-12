@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { link, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as slotModule from './slot.mjs';
-import { reserveWorktree } from './slot.mjs';
+import { kernelLock, reserveWorktree } from './slot.mjs';
 
 async function paths(t) {
   const parent = await mkdtemp(join(tmpdir(), 'pilot-slot-test-'));
@@ -29,14 +30,15 @@ test('a SIGKILL leaves the reservation but releases the kernel process lock', as
   const x = await paths(t);
   const url = new URL('./slot.mjs', import.meta.url).href;
   const worker = spawn(process.execPath, ['--input-type=module', '-e',
-    `import {reserveWorktree} from ${JSON.stringify(url)}; await reserveWorktree(...process.argv.slice(1)); console.log('ready')`,
-    x.registry, x.tree, x.first], { stdio: ['ignore', 'pipe', 'pipe'] });
+    `import {reserveWorktree} from ${JSON.stringify(url)}; await reserveWorktree(...process.argv.slice(1)); process.stdin.resume(); console.log('ready')`,
+    x.registry, x.tree, x.first], { stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = once(worker, 'exit');
   t.after(() => { if (worker.exitCode === null && worker.signalCode === null) worker.kill(); });
   const ready = await Promise.race([once(worker.stdout, 'data').then(([data]) => data.toString().trim()), exited.then(() => 'exit')]);
   assert.equal(ready, 'ready');
+  await assert.rejects(reserveWorktree(x.registry, x.tree, x.first), /already running/);
   worker.kill('SIGKILL');
-  await exited;
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
   let release;
   for (let i = 0; i < 10; i++) {
     try { release = await reserveWorktree(x.registry, x.tree, x.first); break; }
@@ -201,4 +203,31 @@ test('resolveTaskWorktreePath rejects invalid taskId, baseWorktree, and options 
       `badOpts=${String(badOpts)}`,
     );
   }
+});
+
+test('descriptor locks conflict with external flock, serialize waiters, close once and reject aliases', async t => {
+  const { first } = await paths(t);
+  const file = join(first, 'state.lock');
+  const external = path => promisify(execFile)('flock', ['--nonblock', path, 'true']);
+  for (const path of [first, file]) {
+    const unlock = await kernelLock(path);
+    let second;
+    try {
+      await assert.rejects(external(path), { code: 1 });
+      await assert.rejects(kernelLock(path), /already running/);
+      const pending = kernelLock(path, { wait: true });
+      await Promise.all([unlock(), unlock()]);
+      second = await pending;
+      await unlock(); // An old release cannot close a descriptor reused by another writer.
+      await assert.rejects(external(path), { code: 1 });
+    } finally {
+      await unlock();
+      await second?.();
+    }
+    await external(path);
+  }
+  await symlink(file, file + '.symlink');
+  await assert.rejects(kernelLock(file + '.symlink'), { code: 'ELOOP' });
+  await link(file, file + '.alias');
+  await assert.rejects(kernelLock(file), /invalid_lock_file/);
 });
