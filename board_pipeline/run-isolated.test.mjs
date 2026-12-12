@@ -483,7 +483,7 @@ test('portable worker transport probes, spawns, sends feedback and reconciles wi
       },
       async observe(input) {
         runtimeCalls.push(['observe', input]);
-        return { state: kind === 'hc' ? 'exited' : 'working', exitCode: 0 };
+        return { state: kind === 'hc' ? 'exited' : 'working', exitCode: 0, workerBoundEvidence: true };
       },
     };
     const bbTransport = {
@@ -529,7 +529,8 @@ test('portable worker transport probes, spawns, sends feedback and reconciles wi
 
     const packet = { attempt: { ...attempt, bb_thread_id: runtimeId }, feedbackId: 'fb-1' };
     assert.deepEqual(await transport.feedback(packet), { confirmed: true });
-    assert.deepEqual(runtimeCalls[2], ['feedback', { runtimeId, message: '- Fix line 10\n- Add test' }]);
+    assert.deepEqual(runtimeCalls[2], ['feedback', { runtimeId, message: '- Fix line 10\n- Add test',
+      ...(kind === 'hc' ? { taskId: '4051', attemptId: 'attempt-1', expectedCommand: 'devin' } : {}) }]);
     assert.deepEqual(preparedFeedback, ['fb-1']);
 
     assert.deepEqual(await transport.reconcileSpawn(attempt), { status: 'found', threadId: runtimeId });
@@ -1110,15 +1111,23 @@ test('portable worker transport forwards permissionMode and exposes stop, resume
   assert.deepEqual(await transport.stop(runtimeId), { stopped: true });
   assert.deepEqual(calls[2], ['stop', { runtimeId }]);
 
-  observed = { state: 'working', turn: 2, tail: 'Замечание фабрики fb-7. Исправь найденное.' };
+  observed = { workerBoundEvidence: true, state: 'working', turn: 2, tail: 'Замечание фабрики fb-7. Исправь найденное.' };
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'delivered', threadId: runtimeId, turn: 2 });
-  observed = { state: 'working', turn: 2, tail: 'Factory feedback fb-7. SHA deadbeef.' };
+  observed = { workerBoundEvidence: true, state: 'working', turn: 2, tail: 'Factory feedback fb-7. SHA deadbeef.' };
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'delivered', threadId: runtimeId, turn: 2 });
-  observed = { state: 'working', turn: 2, tail: 'no factory marker here' };
+  observed = { workerBoundEvidence: true, state: 'working', turn: 2, tail: 'no factory marker here' };
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'empty' });
+  observed = { workerBoundEvidence: false, state: 'working', turn: 3, tail: 'Factory feedback fb-7.' };
+  assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
+    { status: 'unknown' });
+  assert.deepEqual(await transport.reconcileSpawn(attempt), { status: 'unknown' });
+  observed = { workerBoundEvidence: true, state: 'working', turn: 3, tail: 'fb-7' };
+  assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
+    { status: 'unknown' });
+  assert.deepEqual(await transport.reconcileSpawn({ ...attempt, bb_thread_id: 'other' }), { status: 'unknown' });
   observed = null;
   assert.deepEqual(await transport.reconcileFeedback({ attempt, feedbackId: 'fb-7', afterSeq: 2 }),
     { status: 'unknown' });
@@ -2965,4 +2974,25 @@ test('candidateResume: syncResumableCandidateOnClose and handleDaemonTick save i
     assert.equal(await mod.handleDaemonTick({ ...ctx, result: { phase: 'uncertain' } }), 'stop');
     assert.equal(process.exitCode, 1);
   }
+});
+
+test('HC lag after a lost reply is recovered by one passive recheck without replaying the effect', async () => {
+  const attempt = { task_id: '6242', attempt_id: 'probe-lag', executor: { provider: 'acp-devin', model: 'swe-2-1-medium' } };
+  const runtimeId = deterministicRuntimeId('hc', attempt.task_id, attempt.attempt_id);
+  const seen = [];
+  const transport = buildWorkerTransport({ kind: 'hc', runtime: {
+    probeAvailability: assert.fail, feedback: assert.fail, spawn: assert.fail, stop: assert.fail,
+    async observe(req) {
+      seen.push(req);
+      if (seen.length === 1) return { missing: true };
+      if (seen.length === 3) throw new Error('read timed out');
+      return { workerBoundEvidence: true, state: 'working', tail: 'Factory feedback fb-bound. SHA abc.' };
+    },
+  }, prepareSpawn: assert.fail, prepareFeedback: assert.fail });
+  assert.deepEqual(await transport.reconcileSpawn(attempt), { status: 'found', threadId: runtimeId });
+  assert.deepEqual(await transport.reconcileFeedback({ attempt, threadId: runtimeId, feedbackId: 'fb-bound' }),
+    { status: 'delivered', threadId: runtimeId });
+  assert.equal(seen.length, 4);
+  for (const req of seen) assert.deepEqual(req, { taskId: attempt.task_id, attemptId: attempt.attempt_id,
+    runtimeId, expectedCommand: 'devin', reconcile: true });
 });

@@ -1028,3 +1028,26 @@ test('property invariant: concurrent dispatcher scopes/worktrees and semaphore b
     assert.deepEqual(acquiredOrder, expectedNonAborted, `trial ${trial}: FIFO order violated`);
   }
 });
+
+test('quarantined controller WAL backs off the affected poll and resumes when the controller clears it', async () => {
+  let now = 0, failed = true, starts = 0, polls = 0;
+  const errors = [];
+  const d = createDispatcher({ projects: [projects[0]], now: () => now, resources: () => host(4096, 8),
+    poll() {
+      polls++;
+      if (failed) throw Object.assign(Error('see_private_attempt'), { code: 'controller_quarantined' });
+      return true;
+    },
+    onError: (_, e) => errors.push(e.code), launch: async () => { starts++; } });
+  await d.tick();
+  now = 9999; await d.tick();
+  assert.equal(polls, 1);
+  now++; await d.tick();
+  assert.equal(polls, 2);
+  failed = false;
+  now += 19999; await d.tick();
+  assert.equal(starts, 0);
+  now++; await d.tick(); await d.drain();
+  assert.equal(starts, 1);
+  assert.deepEqual(errors, ['controller_quarantined', 'controller_quarantined']);
+});

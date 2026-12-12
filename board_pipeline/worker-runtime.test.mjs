@@ -1857,3 +1857,29 @@ test('bound AGY conversation metadata allows measurement only, never a named res
   assert.equal(result.usage.input, 100);
   assert.equal(result.usage.source, 'agy_transcript');
 });
+
+test('bound HC feedback uses the verified address and refuses a foreign owner or executor', async () => {
+  const { taskId, attemptId } = SPAWN;
+  const runtimeId = deterministicRuntimeId('hc', taskId, attemptId);
+  const owner = { taskId, attemptId, runtimeId, expectedCommand: 'devin' };
+  const terminal = { address: 'hc:42', state: 'live',
+    labels: { 'darkfactory.task': taskId, 'darkfactory.attempt': attemptId, 'darkfactory.executor': 'devin' } };
+  const { exec, calls } = hcMock(async (_, argv) => {
+    if (argv[0] === 'get') return { stdout: JSON.stringify(terminal) };
+    if (argv[0] === 'send') return { stdout: JSON.stringify({ started: true }) };
+    assert.fail('read-only reconciliation cannot act on a different terminal');
+  });
+  const runtime = createWorkerRuntime({ kind: 'hc', exec });
+  const packet = { ...owner, message: 'repair' };
+  assert.equal((await runtime.feedback(packet)).delivered, true);
+  assert.deepEqual(calls[1].argv, ['send', '--json', '--', 'hc:42', 'repair']);
+  for (const key of ['darkfactory.task', 'darkfactory.attempt', 'darkfactory.executor']) {
+    const original = terminal.labels[key];
+    terminal.labels[key] = key.endsWith('executor') ? 'pi' : 'foreign';
+    await assert.rejects(runtime.feedback(packet), /hc_feedback_target_mismatch/);
+    assert.equal((await runtime.observe({ ...owner, reconcile: true })).workerBoundEvidence, false);
+    terminal.labels[key] = original;
+  }
+  assert.equal(calls.filter(c => c.argv[0] === 'send').length, 1);
+  assert.equal(calls.filter(c => c.argv[0] === 'read').length, 0);
+});

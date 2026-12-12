@@ -382,7 +382,7 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
     if (error.status === 429 || ['quota_exhausted', 'rate_limited', 'rate_limit'].includes(error.code)) {
       const ms = integer(error.retryAfterMs, 0) ? error.retryAfterMs : 60_000;
       retryAt.set(p, now() + ms);
-    } else if (launchFailure) {
+    } else if (launchFailure || error.code === 'controller_quarantined') {
       retryAt.set(p, now() + backoff(launchDelays, p));
     }
     onError(p, error);
@@ -420,7 +420,9 @@ export function createDispatcher({ projects, pool, poll, launch, resources = hos
       }
       try {
         const view = views.get(p);
-        return view ? await view.read(() => poll(p), hint => !hint) : await poll(p);
+        const hint = view ? await view.read(() => poll(p), value => !value) : await poll(p);
+        if (!hint) launchDelays.delete(p);
+        return hint;
       } catch (error) { record(p, error); return false; }
     }));
     const capacity = calculateSlotCapacity(await resources(), pool);

@@ -377,7 +377,8 @@ function boundHcTerminal(terminal, input) {
       labels === null || typeof labels !== 'object') return false;
   return labels['darkfactory.task'] === String(input.taskId) &&
     labels['darkfactory.attempt'] === String(input.attemptId) &&
-    WORKER_COMMANDS.has(labels['darkfactory.executor']);
+    WORKER_COMMANDS.has(labels['darkfactory.executor']) &&
+    (input.expectedCommand === undefined || input.expectedCommand === labels['darkfactory.executor']);
 }
 
 function trustedSessionId(terminal, input, maxCompactions, gitAuthor) {
@@ -904,10 +905,22 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       ...(Number.isSafeInteger(child.pid) ? { pid: child.pid } : {}) });
   }
 
-  async function feedback({ runtimeId, message } = {}) {
+  async function feedback({ runtimeId, message, ...owner } = {}) {
     const id = validateRuntimeId(runtimeId);
     const body = text(message, 'feedback_message_invalid');
-    return kind === 'hc' ? feedbackHc(id, body) : feedbackSubproc(id, body);
+    if (kind !== 'hc') return feedbackSubproc(id, body);
+    if (owner.taskId === undefined && owner.attemptId === undefined) return feedbackHc(id, body);
+    if (id !== deterministicRuntimeId('hc', owner.taskId, owner.attemptId)) fail('hc_feedback_target_mismatch');
+    let terminal;
+    try { terminal = await hc(['get', '--json', '--', id]); }
+    catch (error) {
+      if (!hcProbeNotFound(error, id)) throw error;
+      return { delivered: false, started: false };
+    }
+    if (!boundHcTerminal(terminal, owner)) fail('hc_feedback_target_mismatch');
+    if (hcAttestedFinished(terminal) || isRespawnedWorkerShell(terminal)) return { delivered: false, started: false };
+    // Address the exact inspected terminal, never a reused human-readable name.
+    return feedbackHc(text(terminal.address, 'hc_feedback_target_mismatch'), body);
   }
 
   async function observeHc(runtimeId, input = {}) {
@@ -925,11 +938,14 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
       return Object.freeze({ state: 'exited', exitCode: 137, missing: true,
         ...(input.taskId === undefined ? {} : { workerStoppedEvidence: proved }) });
     }
+    if (input.reconcile && !boundHcTerminal(terminal, input)) return { workerBoundEvidence: false };
     const state = hcState(terminal);
     if (state !== 'exited' && isRespawnedWorkerShell(terminal) &&
         (input.taskId === undefined || boundHcTerminal(terminal, input))) {
       // The worker is already gone even if the replacement shell races cleanup.
-      try { await stopHc(terminal.address ?? runtimeId); } catch { /* best effort */ }
+      if (!input.reconcile) {
+        try { await stopHc(terminal.address ?? runtimeId); } catch { /* best effort */ }
+      }
       return Object.freeze({ state: 'exited', exitCode: 137, missing: true, respawnedShell: true,
         ...(input.taskId === undefined ? {} : {
           workerStoppedEvidence: boundHcTerminal(terminal, input) &&
@@ -949,7 +965,7 @@ export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.
     const durationMs = terminalDurationMs(terminal);
     const executor = terminal?.labels?.['darkfactory.executor'];
     const owned = bound && runtimeId === deterministicRuntimeId('hc', input.taskId, input.attemptId);
-    const sample = await meterPort.observe({ owned, runtimeId, state, sessionId, input, terminal, executor, tail,
+    const sample = input.reconcile ? {} : await meterPort.observe({ owned, runtimeId, state, sessionId, input, terminal, executor, tail,
       args: argvBeforePrompt(terminal?.argv) });
     return Object.freeze({ state,
       ...(input.taskId === undefined ? {} : {

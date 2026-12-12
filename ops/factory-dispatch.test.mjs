@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { completedRounds, createProviderCircuitBreaker, createProviderDispatchHooks,
-  launchProject, loadFleet, probeProviderAndClearQuarantine } from './factory-dispatch.mjs';
+  launchProject, loadFleet, pollProject, probeProviderAndClearQuarantine } from './factory-dispatch.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -439,4 +439,25 @@ test('launchProject reload rejects roleRoutingPath placed inside another enrolle
   await launchProject(alpha, { factory: fakeFactory, docsPath, log: () => {} });
   assert.equal(launches.length, 1);
   assert.equal(launches[0][launches[0].indexOf('--model') + 1], 'claude-opus-5-5-high');
+});
+
+test('terminal uncertainty reports one bounded diagnostic without claiming, relaunching or changing the WAL', async t => {
+  const state = await mkdtemp(join(tmpdir(), 'dispatch-uncertain-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const path = join(state, 'attempt.json');
+  for (const reason of ['feedback_delivery_unconfirmed', 'private provider text', 'secret', null]) {
+    const original = JSON.stringify({ phase: 'uncertain', reason });
+    await writeFile(path, original);
+    await assert.rejects(pollProject({ state }, { fetchImpl: assert.fail }), {
+      code: 'controller_quarantined',
+      message: 'controller_quarantined:' + (reason === 'feedback_delivery_unconfirmed' ? reason : 'see_private_attempt'),
+    });
+    assert.equal(await readFile(path, 'utf8'), original);
+  }
+  await writeFile(path, '{broken WAL, private');
+  await assert.rejects(pollProject({ state }), { message: 'controller_wal_invalid' });
+  for (const phase of ['working', 'claiming', 'checking', 'returning', 'hold', 'lease_lost']) {
+    await writeFile(path, JSON.stringify({ phase }));
+    assert.equal(await pollProject({ state }, { fetchImpl: assert.fail }), true);
+  }
 });

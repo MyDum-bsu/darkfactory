@@ -2,11 +2,12 @@ import { constants as fsConstants } from 'node:fs';
 import { mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { hasFeedbackHeader, reconcileFeedbackFromBb, reconcileSpawnFromBb } from './bb-reconcile.mjs';
 import { parseAllowedPaths, validateScopeExpansionRequest } from './scope-fence.mjs';
 import { threadUsage } from './telemetry.mjs';
 import { writerWorkspaceReady } from './bb-stage-adapter.mjs';
-import { deterministicRuntimeId, workerProgress } from './worker-runtime.mjs';
+import { deterministicRuntimeId, normalizeExecutor, workerProgress } from './worker-runtime.mjs';
 
 const sha256Utf8 = value => createHash('sha256').update(Buffer.from(value, 'utf8')).digest('hex');
 
@@ -51,6 +52,39 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
     throw new Error('worker_transport_callbacks_invalid');
   }
   const runtimeIdFor = attempt => deterministicRuntimeId(kind, attempt.task_id, attempt.attempt_id);
+  const ownerOf = attempt => {
+    const executor = attempt.executor ?? policy?.bb;
+    return { taskId: attempt.task_id, attemptId: attempt.attempt_id,
+      ...(executor ? { expectedCommand: normalizeExecutor(executor).command } : {}) };
+  };
+  // One delayed probe covers a lagging HC read after a lost reply. A probe
+  // cannot kill a replacement shell, consume metering, send, or launch.
+  const reconcileHc = async (attempt, id, feedbackId, afterSeq) => {
+    const runtimeId = runtimeIdFor(attempt);
+    if ((id && id !== runtimeId) || (attempt.bb_thread_id && attempt.bb_thread_id !== runtimeId)) {
+      return { status: 'unknown' };
+    }
+    const input = { ...ownerOf(attempt), runtimeId, reconcile: true };
+    let status = 'empty';
+    for (let i = 0; i < 2; i++) {
+      if (i) await delay(180);
+      let observed;
+      try { observed = await runtime.observe(input); } catch { observed = null; }
+      if (!observed || observed.missing) {
+        if (!observed || (feedbackId && observed.workerStoppedEvidence !== true)) status = 'unknown';
+        continue;
+      }
+      if (observed.workerBoundEvidence !== true) return { status: 'unknown' };
+      if (!feedbackId) return { status: 'found', threadId: runtimeId };
+      const { tail, turn } = observed;
+      if (typeof tail === 'string' && hasFeedbackHeader(tail, feedbackId)) {
+        return { status: 'delivered', threadId: runtimeId, ...(Number.isSafeInteger(turn) ? { turn } : {}) };
+      }
+      // A later turn cannot prove which feedback reached it.
+      if (Number.isSafeInteger(turn) && Number.isSafeInteger(afterSeq) && turn > afterSeq) status = 'unknown';
+    }
+    return { status };
+  };
   const effectivePermissionMode = permissionMode ?? policy?.bb?.permissionMode;
   const turnActivity = new Map();
   const activityFor = runtimeId => {
@@ -152,7 +186,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       const prepared = await prepareFeedback(packet);
       const messageText = typeof prepared === 'string' ? prepared : prepared?.messageText;
       const deliver = () => runtime.feedback({
-        runtimeId: packet.attempt.bb_thread_id, message: messageText });
+        runtimeId: packet.attempt.bb_thread_id, message: messageText,
+        ...(kind === 'hc' ? ownerOf(packet.attempt) : {}) });
       const delivered = typeof telemetry?.phase === 'function'
         ? await telemetry.phase('worker_feedback', deliver)
         : await deliver();
@@ -237,6 +272,9 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       return result;
     },
     async reconcileSpawn(attempt) {
+      if (kind === 'hc') {
+        try { return await reconcileHc(attempt); } catch { return { status: 'unknown' }; }
+      }
       let runtimeId;
       try {
         runtimeId = attempt?.bb_thread_id ?? runtimeIdFor(attempt);
@@ -245,8 +283,7 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       }
       let observed;
       try { observed = await runtime.observe({ runtimeId }); } catch { observed = null; }
-      if (observed && observed.missing !== true && (kind === 'hc' ||
-          ['working', 'idle', 'done', 'blocked'].includes(observed.state))) {
+      if (observed && observed.missing !== true && ['working', 'idle', 'done', 'blocked'].includes(observed.state)) {
         return { status: 'found', threadId: runtimeId };
       }
       return { status: 'empty' };
@@ -255,22 +292,8 @@ export function buildWorkerTransport({ kind, policy, runtime, bbTransport, workt
       if (kind !== 'hc' || typeof feedbackId !== 'string' || feedbackId.length === 0) {
         return { status: 'empty' };
       }
-      let runtimeId;
-      try {
-        runtimeId = threadId ?? attempt?.bb_thread_id ?? runtimeIdFor(attempt);
-      } catch {
-        return { status: 'empty' };
-      }
-      let observed;
-      try { observed = await runtime.observe({ runtimeId }); } catch { observed = null; }
-      if (!observed) return { status: 'unknown' };
-      const tail = typeof observed.tail === 'string' ? observed.tail : '';
-      const marked = hasFeedbackHeader(tail, feedbackId) || tail.includes(feedbackId);
-      const advanced = Number.isSafeInteger(observed.turn) && Number.isSafeInteger(afterSeq) &&
-        observed.turn > afterSeq;
-      if (!marked && !advanced) return { status: 'empty' };
-      return { status: 'delivered', threadId: runtimeId,
-        ...(Number.isSafeInteger(observed.turn) ? { turn: observed.turn } : {}) };
+      try { return await reconcileHc(attempt, threadId, feedbackId, afterSeq); }
+      catch { return { status: 'unknown' }; }
     },
   });
 }

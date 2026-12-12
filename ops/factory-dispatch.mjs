@@ -202,13 +202,31 @@ export async function probeProviderAndClearQuarantine({ path, provider, probe, n
   return breaker.probeProviderAndClearQuarantine(provider);
 }
 
+// Expose only known reason codes. A controller error may carry provider
+// output, paths or a private Board message. Never relay arbitrary WAL text.
+const uncertaintyReasons = new Set([
+  'claim_target_unknown', 'claim_outcome_unconfirmed', 'worker_launch_outcome_unknown',
+  'spawn_outcome_unconfirmed_quarantine', 'feedback_delivery_unconfirmed', 'fresh_rework_unconfirmed',
+  'verify_interrupted', 'block_outcome_unconfirmed', 'blocking_reason_mismatch',
+  'reclaim_outcome_unconfirmed', 'resume_outcome_unconfirmed', 'scope_receipt_unconfirmed',
+  'completed_sha_not_confirmed', 'pilot_stopped', 'pilot_route_revoked',
+]);
+
 export async function pollProject(p, { fetchImpl = fetch } = {}) {
   // Recovery must not depend on a fresh ready card. Only the controller may
   // interpret or advance its WAL; never delete it to free a slot.
   const wal = await readFile(join(p.state, 'attempt.json'), 'utf8').catch(e => {
     if (e.code === 'ENOENT') return 'null'; throw e;
   });
-  if (JSON.parse(wal) !== null) return true;
+  let record;
+  try { record = JSON.parse(wal); } catch { fail('controller_wal_invalid'); }
+  if (record?.phase === 'uncertain') {
+    // advance() cannot progress a terminal uncertain WAL. Spawning another
+    // controller would only bill startup and record the same outcome again.
+    const reason = uncertaintyReasons.has(record.reason) ? record.reason : 'see_private_attempt';
+    throw Object.assign(new Error('controller_quarantined:' + reason), { code: 'controller_quarantined' });
+  }
+  if (record !== null) return true;
   const policy = p.policyData;
   const url = new URL(`${policy.boardUrl}/tasks`);
   url.search = new URLSearchParams({ channel: p.channel, state: 'ready', owner: policy.owner, limit: '1' });
