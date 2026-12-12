@@ -1,0 +1,118 @@
+import { positive } from './config.mjs';
+import { TelegramApi } from '../telegram-api.mjs';
+
+const emoji = { received: '👀', applied: '👍', blocked: '👎' };
+const priority = { intake: 0, decision: 1, alert: 2, cockpit: 3, shipped: 4 };
+
+export function inForum(m, config) {
+  return m?.chat?.id === config.groupChatId && m.chat.type === 'supergroup'
+    && m.chat.is_forum === true && m.is_topic_message === true && positive(m.message_thread_id)
+    && positive(m.message_id) && !m.forward_origin && !m.sender_chat && !m.via_bot && !m.is_automatic_forward;
+}
+
+export function ownMessage(m, config, card) {
+  return inForum(m, config) && m.message_thread_id === card.thread
+    && m.from?.id === Number(config.botId) && m.from.is_bot === true;
+}
+
+export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
+  const api = new TelegramApi(config.token, { fetchImpl, retry: false });
+  const chat_id = config.groupChatId;
+  const clock = new Intl.DateTimeFormat('en-GB', {
+    timeZone: config.TELEGRAM_DIGEST_TZ ?? 'UTC', hourCycle: 'h23', hour: '2-digit',
+  });
+  function quiet() {
+    if (!config.quiet) return false;
+    const [a, b] = config.quiet;
+    const h = Number(clock.format(now()));
+    return a < b ? h >= a && h < b : h >= a || h < b;
+  }
+  function paused() { return Math.max(0, (state.get('retryAt') ?? 0) - now()); }
+  async function call(method, payload) {
+    if (paused()) throw Object.assign(new Error('rate limited'), { retryAfter: paused() });
+    try {
+      return await api.call(method, payload, signal);
+    } catch (e) {
+      if (e.retryAfter) state.set('retryAt', now() + e.retryAfter);
+      throw e;
+    }
+  }
+  async function verify() {
+    const bot = await call('getMe');
+    if (!bot?.is_bot || bot.id !== Number(config.botId) || bot.username?.toLowerCase() !== config.username) {
+      throw Object.assign(new Error('wrong bot'), { code: 'identity_mismatch' });
+    }
+    const forum = await call('getChat', { chat_id });
+    if (forum?.id !== chat_id || forum.type !== 'supergroup' || !forum.is_forum) {
+      throw Object.assign(new Error('wrong forum'), { code: 'identity_mismatch' });
+    }
+    return bot;
+  }
+  async function react(message_id, kind) {
+    const id = config.emoji[kind];
+    const reaction = id ? { type: 'custom_emoji', custom_emoji_id: id } : { type: 'emoji', emoji: emoji[kind] };
+    try {
+      await call('setMessageReaction', { chat_id, message_id, reaction: [reaction] });
+    } catch { log('reaction_unavailable'); }
+  }
+  async function toast(id, text) {
+    try { await call('answerCallbackQuery', { callback_query_id: id, text, cache_time: 0 }); }
+    catch { log('callback_ack_unavailable'); }
+  }
+
+  // Do not queue a series of intermediate edits. Pick the latest projection
+  // at send time and leave headroom below the group rate limit across restarts.
+  async function flush() {
+    const t = now();
+    const recent = (state.get('writes') ?? []).filter(at => at > t - 60_000);
+    if (paused() || recent.length >= 16 || t - recent.at(-1) < 1100) return;
+    const card = state.dirty()
+      .filter(c => !(c.retryAt > t) && (c.mid || c.kind !== 'shipped' || !quiet()))
+      .sort((a, b) => priority[a.kind] - priority[b.kind])[0];
+    if (!card) return;
+    state.set('writes', [...recent, t]);
+    const create = !card.mid;
+    const pin = !create && card.posted === card.desired && card.pin && !card.pinned;
+    if (create) {
+      // Telegram has no idempotency key for sendMessage. A crash after this
+      // point requires reconciliation, never a blind second copy.
+      card.sending = { at: t, hash: card.desired };
+      state.save(card);
+    }
+    try {
+      if (pin) {
+        const ok = await call('pinChatMessage', { chat_id, message_id: card.mid, disable_notification: true });
+        if (ok !== true) throw new Error('pin unconfirmed');
+        card.pinned = true;
+      } else {
+        const sent = create
+          ? await call('sendMessage', { chat_id, message_thread_id: card.thread,
+            disable_notification: card.silent, ...card.message })
+          : await call('editMessageText', { chat_id, message_id: card.mid, ...card.message });
+        if (!ownMessage(sent, config, card) || (!create && sent.message_id !== card.mid)) {
+          throw new Error('unbound Telegram receipt');
+        }
+        if (create) {
+          card.mid = sent.message_id;
+          card.deliveredAt = now();
+          delete card.sending;
+        }
+        card.posted = card.desired;
+      }
+      delete card.retryAt;
+    } catch (e) {
+      if (!create && !pin && e.code === 'telegram_not_modified') card.posted = card.desired;
+      else if (e.retryAfter || e.code === 'telegram_rejected' || e.code === 'telegram_unauthorized' || !create) {
+        delete card.sending;
+        card.retryAt = now() + (e.retryAfter || 60_000);
+        log(pin ? 'pin_unavailable' : 'delivery_deferred');
+      } else {
+        log('delivery_unknown');
+      }
+    }
+    state.save(card);
+    return card;
+  }
+  return { call, flush, verify, react, toast, paused,
+    download: path => api.download(path, signal, 20 * 1024 * 1024) };
+}
