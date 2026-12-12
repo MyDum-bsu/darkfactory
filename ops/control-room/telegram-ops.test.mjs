@@ -138,6 +138,14 @@ test('snapshot v2 uses the dedicated realm, exact enrollment and a live switch, 
   assert.deepEqual(offline.telegramOps.capabilities, emptyOps().capabilities);
   f.state.healthy = true;
   assert.equal((await client.snapshot()).ownerWriteEnabled, true);
+  for (const killSwitchPath of [null, '', 'relative']) {
+    const invalid = await f.serve({ killSwitchPath });
+    assert.equal((await invalid.snapshot()).killSwitch, true);
+    assert.equal((await invalid.snapshot()).ownerWriteEnabled, false);
+  }
+  assert.throws(() => f.store.publish({ ...doc, revision: 2, incidents: [
+    ...doc.incidents, { ...doc.incidents[0], status: 'resolved' },
+  ] }), /invalid_authority/);
   const disabled = await f.serve({ telegramPortToken: null, herdrPortToken: null, ownerWriteToken: legacy });
   assert.deepEqual((await disabled.snapshot()).telegramOps, emptyOps());
   assert.equal((await disabled.post(answer(), legacy)).code, 403);
@@ -254,6 +262,8 @@ test('Red Stop is enforced on direct intake requests before any writer or downst
     'задеплоить на прод', 'залей в прод', 'на проде', 'на боевой', 'обнулить таблицу', 'в паблик', 'опубликуй', 'результат ребейза', 'release it', 'rebase main', 'рush to main',
     'PŪSH release', 'püsh', 'рuѕһ', 'p-u-s-h', 'p!u!s!h', 'p u s h', 'p\u200bush', 'pu5h', 'расширить границы',
     'change security', 'drop the table', 'share credentials', 'оплатить внешнюю услугу', 'Spend 5 dollars',
+    'Купи лицензию', 'Выпусти новую версию', 'Потрать пять рублей', 'заплати 5 EUR',
+    'service 10руб', '10 USD', 'pay for a tool', 'purchase new app', 'remove all files',
     '@bob inspect', 'sudo helper', 'run --flags', 'execute /tmp/example', 'run | sh', 'rm -rf', 'touch ../outside',
   ];
   for (const scope of blocked) {
@@ -517,10 +527,13 @@ async function gateway(f, hooks = {}) {
       if (args[0] === 'run') {
         labels = Object.fromEntries(args.flatMap((arg, i) => arg === '--label' ? [args[i + 1].split('=')] : []));
         await hooks.launch?.(labels);
-        return { stdout: JSON.stringify({ address: 'test-terminal' }) };
+        return { stdout: JSON.stringify({ address: 't7' }) };
       }
-      assert.deepEqual(args, ['get', '--json', '--', 'test-terminal']);
-      return { stdout: JSON.stringify({ state: 'live', keep: false, labels }) };
+      assert.deepEqual(args, ['get', '--json', '--', 't7']);
+      const launched = calls.find(c => c[0] === 'run');
+      return { stdout: JSON.stringify({ state: 'live', keep: false, labels, address: 't7', pid: 52,
+        name: launched[launched.indexOf('--name') + 1], cwd, argv: launched.slice(launched.indexOf('--') + 1),
+        ...hooks.observation }) };
     },
   };
   return { posts, calls, io, enrollment,
@@ -555,13 +568,29 @@ test('a local gateway creates one isolated Board intent and opens only a bound i
   assert.ok(args.includes('darkfactory.space=space-a'));
   assert.equal(args.includes('--keep'), false);
   assert.equal(JSON.stringify(g.calls).includes(r.payload.scope), false);
-  assert.deepEqual(args.slice(args.indexOf(g.enrollment.codex) + 1), ['--model', ASTRA_MODEL,
+  assert.deepEqual(args.slice(args.indexOf(g.enrollment.codex) + 1), ['--no-daemon', '--model', ASTRA_MODEL,
     '--sandbox', 'read-only', '--ask-for-approval', 'never', '-c', 'model_provider="openai"',
     '-c', 'model_reasoning_effort="medium"']);
   assert.deepEqual(f.store.unresolved(), []);
   bound(await c.post(r), r, 'applied');
   bound(await c.read(r), r, 'applied');
   await assert.rejects(g.deliver(r), /not_deliverable/);
+});
+
+test('a login shell, swapped identity or pending spawn never closes an intake receipt', async t => {
+  for (const observation of [{ argv: ['bash'] }, { cwd: '/elsewhere' }, { name: 'other' }, { address: 't8' },
+    { pid: null }, { keep: true }, { reason: 'spawn_pending' }]) {
+    const f = await setup(t);
+    const c = await f.serve();
+    const g = await gateway(f, { observation });
+    const r = intake();
+    bound(await c.post(r), r, 'pending');
+    await assert.rejects(g.deliver(r), /intake_session_unconfirmed/);
+    await assert.rejects(g.deliver(r), /intake_not_deliverable/);
+    assert.equal(g.calls.filter(args => args[0] === 'run').length, 1);
+    assert.equal(f.store.unresolved()[0].delivery, 'board-1');
+    bound(await c.read(r), r, 'pending');
+  }
 });
 
 test('Board and backlog never start a process, even when the gateway has a registered Herdr Space', async t => {

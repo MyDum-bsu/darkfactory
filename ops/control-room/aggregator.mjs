@@ -822,7 +822,7 @@ export function createControlRoomAggregator({
       ownerWriteEnabled: telegram.configured ? telegramOps.capabilities.answers : legacyOwnerWriteEnabled,
       legacyOwnerWriteEnabled,
       telegramOps,
-      killSwitch,
+      killSwitch: killSwitch !== false,
       ...columns,
       needsYou,
       needsYouCount: needsYou.length,

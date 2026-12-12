@@ -73,17 +73,20 @@ async function openSession({ cwd, space }, program, key, boardId, run) {
   } };
   const hc = async args => JSON.parse((await run('hc', args, options)).stdout);
   // No prompt or batch command. Only an owner can type into this session.
+  const argv = ['/usr/bin/env', '-i', 'HOME=' + homedir(), 'PATH=' + options.env.PATH,
+    'TERM=xterm-256color', program, '--no-daemon', '--model', ASTRA_MODEL,
+    '--sandbox', 'read-only', '--ask-for-approval', 'never',
+    '-c', 'model_provider="openai"', '-c', 'model_reasoning_effort="' + ASTRA_EFFORT + '"'];
   const terminal = await hc(['run', '--bg', '--no-parent', '--no-notify', '--rm', '--json', '--cwd', cwd,
-    '--name', name, ...labels, '--label', 'darkfactory.intake=' + key, '--', '/usr/bin/env', '-i',
-    'HOME=' + homedir(), 'PATH=' + options.env.PATH, 'TERM=xterm-256color', program,
-    '--model', ASTRA_MODEL, '--sandbox', 'read-only', '--ask-for-approval', 'never',
-    '-c', 'model_provider="openai"', '-c', 'model_reasoning_effort="' + ASTRA_EFFORT + '"']);
+    '--name', name, ...labels, '--label', 'darkfactory.intake=' + key, '--', ...argv]);
   const address = terminal?.address;
-  if (typeof address !== 'string' || !address || address.length > 256 || /[\p{C}]/u.test(address)) {
+  if (typeof address !== 'string' || !/^t[a-z0-9]{1,12}$/.test(address)) {
     fail('intake_session_unconfirmed');
   }
   const info = await hc(['get', '--json', '--', address]);
-  if (info?.state !== 'live' || info.keep !== false || info.labels?.['darkfactory.intake'] !== key ||
+  if (info?.state !== 'live' || info.address !== address || info.name !== name || info.cwd !== cwd ||
+      JSON.stringify(info.argv) !== JSON.stringify(argv) || !Number.isSafeInteger(info.pid) || info.pid < 1 ||
+      info.reason === 'spawn_pending' || info.keep !== false || info.labels?.['darkfactory.intake'] !== key ||
       info.labels['darkfactory.task'] !== boardId || info.labels['darkfactory.space'] !== space ||
       info.labels['darkfactory.role'] !== 'intake') fail('intake_session_unconfirmed');
   return name;

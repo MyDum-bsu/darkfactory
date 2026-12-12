@@ -37,17 +37,18 @@ export function redStop(text) {
   if (typeof text !== 'string' || /[\p{C}\p{Zl}\p{Zp}]/u.test(text)) return true;
 
   const comparison = text.normalize('NFKD').toLowerCase().replace(/[\p{M}\p{Default_Ignorable_Code_Point}]/gu, '').normalize('NFC');
-  if ((comparison.match(/[\p{L}\d]+/gu) ?? []).some(w => /\p{Script=Latin}/u.test(w) &&
+  if ((comparison.match(/[\p{L}\p{N}]+/gu) ?? []).some(w => /\p{Script=Latin}/u.test(w) &&
       /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(w))) return true;
   if (/[@$€£₽]|(?:^|\s)--?[\w-]|[|;&\x60\\]|(?:^|\s)(?:~?\/|\.\.?\/)|\w+:\/\//u.test(comparison)) return true;
   const compact = comparison.replace(/(?<=\p{L})[\p{P}\p{S}]+(?=\p{L})/gu, '')
     .replace(/(?<!\p{L})(?:\p{L}\s+){2,}\p{L}(?!\p{L})/gu, s => s.replace(/\s+/g, ''));
-  const english = /(?<!\p{L})(?:(?:git|auto|re)?(?:push|merg|delet|deploy|releas|publish|rebas|reset)|eras|destroy|destruct|purg|wip[ei]|drop|truncat|forc|chmod|sudo|privacy|security|secret|credential|password|access|production|scop[ei]|sign(?:ature|ing|ed|s)?(?!\p{L})|spen[dt]|bill(?:ing|ed)|budget|red.?stop|(?:rm|rmdir|prod|pii|usd|curl|wget|bash|sh|eval)\b)/u;
-  const russian = /пуш|мер[дж]|слияни|слить|слеи|удал|стереть|стира|очист|снес[тим]|уничтож|обнул|в паблик|на боевои|продак|(?<!\p{L})прод(?:[аеуы]|ом|ов\p{L}*)?(?!\p{L})|выкат|депло|залеи|зали[влт]|форс|ресет|реб[еэ]и[зс]|публик(?:ац|ов|у)|релиз|доступ|персональн|приват|безопасн|расшир.*границ|секрет|парол|платн|оплат|бюджет|доллар/u;
+  const english = /(?<!\p{L})(?:(?:git|auto|re)?(?:push|merg|delet|deploy|releas|publish|rebas|reset)|eras|destroy|destruct|remove\s+(?:all|everything|the\s+database)|purg|wip[ei]|drop|truncat|forc|chmod|sudo|privacy|security|secret|credential|password|access|production|scop[ei]|sign(?:ature|ing|ed|s)?(?!\p{L})|spen[dt]|pay(?:ment|ing|s)?\b|paid\b|purchas|buy\b|bill(?:ing|ed)|budget|red.?stop|(?:rm|rmdir|prod|pii|usd|curl|wget|bash|sh|eval)\b)/u;
+  const russian = /пуш|мер[дж]|слияни|слить|слеи|удал|стереть|стира|очист|снес[тим]|уничтож|обнул|в паблик|на боевои|продак|(?<!\p{L})прод(?:[аеуы]|ом|ов\p{L}*)?(?!\p{L})|выкат|депло|залеи|зали[влт]|форс|ресет|реб[еэ]и[зс]|публик(?:ац|ов|у)|релиз|выпус(?:к|ти)|доступ|персональн|приват|безопасн|расшир.*границ|секрет|парол|платн|оплат|заплат|купи(?:ть|те|(?!\p{L}))|потрат|бюджет|доллар|рубл(?:еи|я|ь|и)|евро/u;
   const map = { а: 'a', в: 'b', е: 'e', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c', т: 't', у: 'y',
     х: 'x', і: 'i', ј: 'j', ѕ: 's', һ: 'h', ӏ: 'l', ԁ: 'd', υ: 'u', ρ: 'p', ο: 'o', 0: 'o', 1: 'i', 3: 'e', 5: 's' };
-  return [comparison, compact].some(form => english.test(form) ||
-    english.test(form.replace(/[\p{L}\d]/gu, c => map[c] ?? c)) ||
+  const money = /(?:\d\s*(?:usd|eur|rub|руб)(?!\p{L})|[\p{Sc}])/u;
+  return [comparison, compact].some(form => english.test(form) || money.test(form) ||
+    english.test(form.replace(/[\p{L}\p{N}]/gu, c => map[c] ?? c)) ||
     russian.test(form.replace(/(?<!\p{L})без доплат(?!\p{L})/gu, '')));
 }
 
@@ -161,7 +162,8 @@ export function validAuthority(doc, now) {
     typeof doc.incidentsComplete === 'boolean' && Array.isArray(doc.incidents) &&
     doc.incidents.every(i => exact(i, ['project', 'id', 'status', 'severity', 'title', 'next', 'proof']) &&
       find(i) && token(i.id) && ['open', 'resolved'].includes(i.status) && ['warn', 'bad'].includes(i.severity) &&
-      plain(i.title, 140) && plain(i.next, 160) && plain(i.proof, 250));
+      plain(i.title, 140) && plain(i.next, 160) && plain(i.proof, 250)) &&
+    unique(doc.incidents.map(i => digest([i.project, i.id])));
 }
 
 const conflict = { status: 'conflict' };
