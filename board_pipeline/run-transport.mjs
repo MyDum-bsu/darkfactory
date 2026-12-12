@@ -732,7 +732,7 @@ export function createTurnObserver({ workerRuntimeKind, bb, exec, ab, p, tree, r
       // monotone increments. Never infer a reset from a stale snapshot.
       const previous = seen.totals.get(observed.usageKey);
       const totals = { ...previous };
-      const delta = { source: usage.source };
+      const delta = { source: usage.source, ...(usage.incomplete ? { incomplete: true } : {}) };
       let changed = false;
       for (const k of ['input', 'output', 'cached', 'cacheWrite', 'cost_usd']) {
         if (!Number.isFinite(usage[k]) || usage[k] < 0) continue;

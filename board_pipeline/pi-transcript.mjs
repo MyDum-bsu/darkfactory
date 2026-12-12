@@ -44,10 +44,7 @@ export function parseReviewTranscript(ndjson) {
     if (event?.type !== 'message_end') continue;
     const message = event.message ?? event.data?.message;
     if (message?.role !== 'assistant') continue;
-    if (message.usage !== null && typeof message.usage === 'object' &&
-        !Array.isArray(message.usage)) {
-      usages.push(message.usage);
-    }
+    usages.push(message.usage);
     const parts = Array.isArray(message.content) ? message.content : [];
     const text = parts.filter(p => p?.type === 'text').map(p => p.text).join('\n');
     seen.push({
@@ -89,6 +86,6 @@ export function parseReviewTranscript(ndjson) {
     actual: { provider: actual.provider, model: actual.model,
       reasoningLevel: actual.reasoningLevel },
     seen, toolsAdded, finalText: last.text, responseId: last.responseId, events,
-    usage: sumUsages(usages),
+    usage: sumUsages(usages, { perTurn: true }),
   };
 }

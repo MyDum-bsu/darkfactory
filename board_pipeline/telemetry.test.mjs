@@ -529,7 +529,16 @@ test('parseReviewTranscript: usage ассистентских message_end сум
     piMsg({ usage: 'bogus' }), piMsg({ usage: { input: 7 },
       content: [{ type: 'text', text: 'final\nREVIEW_OK' }] }), settledEvent,
   ].join('\n'));
-  assert.deepEqual(garbage.usage, { input: 7, output: null, cached: null });
+  assert.deepEqual(garbage.usage, { input: 7, output: null, cached: null, incomplete: true });
+  const partial = parseReviewTranscript([
+    piMsg(), piMsg({ usage: { input: 12, output: 3, cacheRead: 11 } }), settledEvent,
+  ].join('\n'));
+  assert.deepEqual(partial.usage, { input: 12, output: 3, cached: 11, incomplete: true });
+  const rec = createTelemetryRecorder();
+  rec.recordUsage('critic', partial.usage, 'pi_stream', { provider: 'pi', model: 'reviewer' });
+  const [sample] = rec.summary().usage_by_source;
+  assert.equal(sample.missing, 1);
+  assert.equal(sample.logical_input, null);
 });
 
 test('neon-review: usage из потока попадает в квитанцию критика', async t => {
@@ -923,7 +932,7 @@ test('factory scorecard aggregates merge/pass, medians, tokens, cache and per-re
 
   const formatted = telemetry.formatFactoryScorecard(aggregate);
   assert.match(formatted, /Factory scorecard/);
-  assert.match(formatted, /merged=1/);
+  assert.match(formatted, /done=1/);
   assert.match(formatted, /first-pass=50\.0%/);
   assert.match(formatted, /median rounds=1\.5/);
   assert.match(formatted, /cache-hit=33\.3%/);
@@ -948,7 +957,7 @@ test('telemetry report --scorecard prints the factory scorecard without changing
   const cli = join(here, 'telemetry-report.mjs');
   const scorecard = await exec(process.execPath, [cli, journal, '--scorecard']);
   assert.match(scorecard.stdout, /Factory scorecard/);
-  assert.match(scorecard.stdout, /merged=1/);
+  assert.match(scorecard.stdout, /done=1/);
   const text = await exec(process.execPath, [cli, journal]);
   assert.match(text.stdout, /VS-3 telemetry: 1 attempt/);
   assert.doesNotMatch(text.stdout, /Factory scorecard/);
@@ -1118,4 +1127,85 @@ test('journal writes cannot follow a symlink or append to an existing hard link'
     assert.equal(await readFile(target, 'utf8'), 'unrelated\n');
     await rm(file);
   }
+});
+
+async function meteredAttempt() {
+  const rec = createTelemetryRecorder();
+  const worker = { provider: 'pi', model: 'writer' };
+  await rec.phase('spawn', async () => {}, { subject: {
+    repo_id: 'lab', task_id: 'card', attempt_id: 'a', executor: worker,
+  } });
+  rec.recordPrepared('worker', 100);
+  rec.recordPrepared('feedback', 80);
+  for (let i = 0; i < 2; i++) {
+    rec.recordUsage('worker', { input: 20, cached: 30, cacheWrite: 5, output: 8 }, 'pi_session_jsonl', worker);
+  }
+  rec.recordPrepared('critic', 90);
+  rec.recordPrepared('critic', 90);
+  rec.recordUsage('critic', { input: 120, output: 18, cached: 80 }, 'devin_export', { provider: 'devin', model: 'first' });
+  rec.recordUsage('critic', { input: 10, output: 10, cached: 130, cacheWrite: 8 }, 'pi_stream',
+    { provider: 'pi', model: 'second' });
+  return { kind: 'attempt_summary', schema: 1, ...(await rec.finish({ outcome: 'done' })).record };
+}
+
+test('coverage charges intake once, includes holds and divides by distinct completed cards', async t => {
+  const journal = await mkdtemp(join(tmpdir(), 'usage-window-'));
+  t.after(() => rm(journal, { recursive: true, force: true }));
+  const { recordManagedIntake } = await import('./telemetry.mjs');
+  await recordManagedIntake({ journal, spec: { provider: 'pi', model: 'planner' }, startedAt: Date.now(),
+    bytes: 56, usage: { input: 10, output: 3, cached: 7, cacheWrite: 2 }, completed: true });
+  const good = await meteredAttempt();
+  const first = join(journal, 'telemetry.jsonl.1');
+  await writeFile(first, JSON.stringify({ ...good, attempt_id: 'b', outcome: 'hold' }) + '\n');
+  await writeFile(join(journal, 'telemetry.jsonl'), [good, { ...good, attempt_id: 'c' },
+    { ...good, attempt_id: 'd', repo_id: 'other' }].map(r => JSON.stringify(r)).join('\n'));
+  const cli = join(here, 'telemetry-report.mjs');
+  const args = [cli, journal, first, journal];
+  const json = async (...more) => JSON.parse((await exec(process.execPath, [...args, '--json', ...more])).stdout);
+  const report = await json();
+  assert.deepEqual(report.coverage, { rows: 5, covered: 5, cards: 2, distinct_attempts: 4, done_cards: 2,
+    gaps: {}, logical_input: 4 * 368 + 19, output: 4 * 44 + 3, tokens_per_done_card: 835 });
+  assert.match((await exec(process.execPath, [...args, '--scorecard'])).stdout, /metered=5\/5 distinct-done=2 tokens\/done=835/);
+  assert.equal((await json('--task', 'card')).coverage.tokens_per_done_card, 824);
+  const linkPath = join(journal, 'link');
+  await symlink(first, linkPath);
+  const missing = (await json(linkPath, join(journal, 'absent'))).coverage;
+  assert.deepEqual(missing.gaps, { unreadable: 2 });
+  assert.equal(missing.tokens_per_done_card, null);
+});
+
+test('coverage withholds totals for partial, missing, invalid and repeated observations', async () => {
+  const good = await meteredAttempt();
+  const bad = { ...good, attempt_id: 'bad', outcome: 'hold' };
+  const samples = bad.usage_by_source;
+  const replace = patch => ({ usage_by_source: [{ ...samples[0], ...patch }, ...samples.slice(1)] });
+  for (const [change, reason] of [
+    [{ repo_id: null }, 'identity'], [{ partial: true }, 'partial'], [{ open: true }, 'open'],
+    [{ attempt_id: 'a' }, 'repeated_attempt'], [{ schema: 9 }, 'unsupported'],
+    [{ prepared: undefined }, 'prepared'], [{ usage_by_source: [] }, 'seat_count'],
+    [{ prepared: { ...bad.prepared, fresh_rework: { bytes: 400, count: 1 } } }, 'seat_count'],
+    [{ rounds: { arbitration: 1 } }, 'seat_count'], [replace({ source: 'agy_stream' }), 'basis'],
+    [replace({ output: null }), 'missing'], [replace({ incomplete_cache: true }), 'missing'],
+    [replace({ input: -5 }), 'missing'], [replace({ logical_input: 77 }), 'basis'],
+    [replace({ missing: 1 }), 'missing'], [replace({ samples: 1 }), 'seat_count'],
+    [replace({ model: null }), 'missing'], [replace({ provider: ' ' }), 'missing'],
+  ]) {
+    const result = aggregateTelemetry([JSON.stringify(good), JSON.stringify({ ...bad, ...change })]);
+    assert.deepEqual(result.coverage.gaps, { [reason]: 1 });
+    assert.equal(result.coverage.logical_input, null);
+    assert.equal(result.coverage.output, null);
+    assert.equal(result.coverage.tokens_per_done_card, null);
+    assert.match(formatTelemetryReport(result), /tokens\/done=- gaps:/);
+  }
+  assert.equal(aggregateTelemetry([JSON.stringify(good), '{']).coverage.tokens_per_done_card, null);
+  assert.equal(aggregateTelemetry([JSON.stringify(bad)]).coverage.tokens_per_done_card, null);
+  assert.equal(aggregateTelemetry([]).coverage.logical_input, null);
+});
+
+test('untrusted phase names stay local to the report', () => {
+  const row = '{"kind":"attempt_summary","schema":1,"phases_ms":{"__proto__":44},"outcome":"constructor"}';
+  const agg = aggregateTelemetry([row]);
+  assert.equal(agg.outcomes.constructor, 1);
+  assert.equal(agg.phases_ms.__proto__.sum, 44);
+  assert.equal({}.sum, undefined);
 });

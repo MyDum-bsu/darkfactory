@@ -117,9 +117,10 @@ async function findPiSessionFiles(root, worktree, sessionId) {
 function accumulatePiLine(acc, object, key) {
   const message = object?.message;
   if (message?.role !== 'assistant') return;
-  const usage = message.usage;
-  if (usage === null || typeof usage !== 'object' || Array.isArray(usage)) return;
   if (acc.seen.has(key)) return;
+  const usage = message.usage;
+  acc.missing.add(key);
+  if (usage === null || typeof usage !== 'object' || Array.isArray(usage)) return;
   const input = token(usage.input);
   const output = token(usage.output);
   const cacheRead = token(usage.cacheRead);
@@ -128,6 +129,7 @@ function accumulatePiLine(acc, object, key) {
   const cost = token(usage.cost?.total);
   if ([input, output, cacheRead, cacheWrite, reasoning, cost].every(value => value === null)) return;
   const cached = (cacheRead ?? 0) + (cacheWrite ?? 0);
+  if (input !== null && output !== null && cacheRead !== null) acc.missing.delete(key);
   acc.seen.add(key);
   acc.rows += 1;
   acc.input = sum(acc.input, input);
@@ -144,22 +146,23 @@ async function extractPiUsage({ sessionId, worktree, homeDir, exactWorktree }) {
     : await findPiSessionFiles(root, worktree, sessionId);
   if (exactWorktree && files.length > 1) return unavailable('ambiguous_worker_session');
   if (files.length === 0) return unavailable('session_not_found');
-  const acc = { seen: new Set(), rows: 0, input: null, output: null, cached: null, reasoning: null, cost: null };
+  const acc = { seen: new Set(), missing: new Set(), rows: 0, input: null, output: null, cached: null, reasoning: null, cost: null };
   for (const [fileIndex, file] of files.entries()) {
     const text = await sessionText(file).catch(() => null);
-    if (typeof text !== 'string') continue;
+    if (typeof text !== 'string') { acc.malformed = true; continue; }
     text.split(/\r?\n/).forEach((line, lineIndex) => {
       const trimmed = line.trim();
       if (!trimmed) return;
       let object = null;
       try { object = JSON.parse(trimmed); } catch { object = null; }
-      if (object === null || typeof object !== 'object') return;
+      if (object === null || typeof object !== 'object') { acc.malformed = true; return; }
       const key = typeof object.id === 'string' && object.id ? `id:${object.id}` : `line:${fileIndex}:${lineIndex}`;
       accumulatePiLine(acc, object, key);
     });
   }
   if (acc.rows === 0) return unavailable('usage_unavailable');
   return {
+    ...(exactWorktree && (acc.malformed || acc.missing.size) ? { incomplete: true } : {}),
     input: acc.input,
     output: acc.output,
     cached: acc.cached,

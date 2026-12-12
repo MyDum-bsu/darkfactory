@@ -337,3 +337,21 @@ test('module purity: only node builtins and telemetry imports', async () => {
       `unexpected import: ${specifier}`);
   }
 });
+
+test('HC exact Pi session keeps partial counts visible without claiming a complete turn', async t => {
+  const { home } = await fixture(t);
+  const sessionId = 'session-window', worktree = '/work/unit';
+  const read = () => extractWorkerSessionUsage({
+    provider: 'pi', sessionId, homeDir: home, exactWorktree: true, worktree,
+  });
+  const row = piRow('first', { input: 18, output: 2, cacheRead: 5 });
+  const write = lines => writePiSession(home, encodePiWorktree(worktree), `ts_${sessionId}.jsonl`, lines);
+  for (const missing of ['{', piRow('second', {}), piRow('second', { output: 1, input: 12 })]) {
+    await write([row, missing]);
+    const result = await read();
+    assert.equal(result.incomplete, true);
+    assert.equal(result.cached, 5);
+  }
+  await write([piRow('first', undefined), row, row]);
+  assert.deepEqual(await read(), { input: 18, output: 2, cached: 5, source: 'pi_session_jsonl' });
+});

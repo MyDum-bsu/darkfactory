@@ -5,9 +5,9 @@
 // и эффекты контроллера. Никаких секретов и сырых логов в сводке.
 
 import { constants } from 'node:fs';
-import { open, lstat, readFile, rename, rm } from 'node:fs/promises';
+import { open, lstat, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { addAccounting, addSample, hasUsageCounts, PREPARED_KINDS, sumTokens, summarizeAccounting, token } from './usage-accounting.mjs';
+import { addAccounting, addSample, hasUsageCounts, PREPARED_KINDS, sumTokens, summarizeAccounting, token, usageCoverage } from './usage-accounting.mjs';
 
 export const TELEMETRY_SCHEMA = 1;
 
@@ -122,14 +122,17 @@ function mergeTokens(prev, usage) {
 
 // Суммарный usage нескольких ходов/раундов (pi-транскрипт, повторные вызовы);
 // ни одного числового значения — null.
-export function sumUsages(raws) {
+export function sumUsages(raws, { perTurn = false } = {}) {
   if (!Array.isArray(raws)) return null;
-  let totals = null;
+  let totals = null, incomplete = false;
   for (const raw of raws) {
     const usage = normalizeUsage(raw);
+    if (perTurn && (!usage || usage.input === null || usage.output === null || usage.cached === null)) incomplete = true;
     if (!usage) continue;
     totals = mergeTokens(totals ?? { input: null, output: null, cached: null }, usage);
   }
+  // A reported total can have all three numbers and still omit a model call.
+  if (totals && incomplete) totals.incomplete = true;
   return totals;
 }
 
@@ -430,7 +433,7 @@ export function devinExportUsage(doc) {
   };
   if (hasUsageCounts(totals)) return totals;
   if (!Array.isArray(doc?.steps)) return null;
-  return sumUsages(doc.steps.filter(step => step?.source === 'agent').map(step => step.metrics));
+  return sumUsages(doc.steps.filter(step => step?.source === 'agent').map(step => step.metrics), { perTurn: true });
 }
 
 // Best-effort parser for worker CLI usage evidence. It understands complete
@@ -781,6 +784,7 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
         const embeddedSource = typeof raw?.source === 'string' && raw.source ? raw.source : null;
         const sourceName = source ?? embeddedSource ?? tokens[role]?.source;
         const usage = raw?.unavailable ? null : normalizeUsage(raw);
+        if (usage && raw?.incomplete) usage.incomplete = true;
         if (spec || usage || raw?.unavailable) {
           addSample(samples, role, spec ?? roleModels[role], sourceName ?? null, usage, elapsedMs);
         }
@@ -1003,27 +1007,32 @@ function finalizeFactoryScorecardBucket(bucket) {
 }
 
 // Одна строка журнала → запись; чужие/битые строки отбрасываются отчётом.
-export function aggregateTelemetry(lines, { task = null, since = null, open = null } = {}) {
+export function aggregateTelemetry(lines, { task = null, since = null, open = null, unreadable = 0 } = {}) {
   const aggregate = {
-    attempts: 0, open_attempts: 0, outcomes: {}, corrupt: 0,
-    phases_ms: {}, rounds: { total: 0, rework: 0, pass: 0, arbitration: 0, open: 0 },
+    attempts: 0, open_attempts: 0, outcomes: Object.create(null), corrupt: 0,
+    phases_ms: Object.create(null), rounds: { total: 0, rework: 0, pass: 0, arbitration: 0, open: 0 },
     tokens: {}, models: {}, first: null, last: null, cost_usd: null,
     cost: { api_equivalent_usd: null, pocket_usd: null },
   };
   const sinceTs = Number.isFinite(since) ? since : null;
   const intake = emptyFactoryScorecardBucket();
-  const entries = [];
+  const entries = [], intakes = [];
+  let unsupported = 0;
   for (const line of lines) {
     let entry;
     try { entry = JSON.parse(line); } catch { aggregate.corrupt += 1; continue; }
-    if (entry?.kind === 'intake_summary' && entry.schema === TELEMETRY_SCHEMA) {
+    if (entry?.schema !== TELEMETRY_SCHEMA || !['attempt_summary', 'intake_summary'].includes(entry.kind)) {
+      unsupported++;
+      continue;
+    }
+    if (entry.kind === 'intake_summary') {
       if (task !== null || open !== null || sinceTs !== null && !(Date.parse(entry.started_at) >= sinceTs)) continue;
+      intakes.push(entry);
       intake.attempts++;
       if (entry.completed === true) intake.closed++;
       addAccounting(intake, entry, ['lead']);
       continue;
     }
-    if (entry?.kind !== 'attempt_summary' || entry?.schema !== TELEMETRY_SCHEMA) continue;
     if (task !== null && String(entry.task_id ?? '') !== String(task)) continue;
     if (open !== null && Boolean(entry.open) !== open) continue;
     if (sinceTs !== null) {
@@ -1077,6 +1086,9 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     }
   }
   for (const slot of Object.values(aggregate.phases_ms)) slot.mean = slot.n > 0 ? slot.sum / slot.n : 0;
+  aggregate.outcomes = { ...aggregate.outcomes };
+  aggregate.phases_ms = { ...aggregate.phases_ms };
+  aggregate.coverage = usageCoverage(entries, intakes, { corrupt: aggregate.corrupt, unsupported, unreadable });
   const factory = emptyFactoryScorecardBucket();
   const repos = new Map();
   for (const entry of entries) {
@@ -1105,7 +1117,7 @@ export function formatFactoryScorecard(aggregate) {
   const scorecard = aggregate?.scorecard;
   if (scorecard === null || typeof scorecard !== 'object') return 'Factory scorecard: unavailable';
   const lines = [
-    `Factory scorecard: attempts=${scorecard.attempts} merged=${scorecard.merged} ` +
+    `Factory scorecard: attempts=${scorecard.attempts} done=${scorecard.merged} ` +
       `first-pass=${fmtPct(scorecard.first_pass_pct)}`,
     `Timing: median rounds=${fmtMedian(scorecard.median_rounds)} ` +
       `total=${Number.isFinite(scorecard.median_total_ms) ? fmtSec(scorecard.median_total_ms) : '-'} ` +
@@ -1115,17 +1127,24 @@ export function formatFactoryScorecard(aggregate) {
     `Cost: cache-hit=${fmtPct(scorecard.cache_hit_pct)} ` +
       `api-equivalent=${fmtMoney(scorecard.cost?.api_equivalent_usd)} pocket=${fmtMoney(scorecard.cost?.pocket_usd)}`,
   ];
+  if (aggregate.coverage) lines.push(coverageSummary(aggregate.coverage));
   if (aggregate.intake) lines.push(intakeSummary(aggregate.intake));
   const repos = Object.entries(scorecard.repos ?? {});
   if (repos.length) {
     lines.push('Repos:');
     for (const [repo, slot] of repos) {
-      lines.push(`  ${repo}: attempts=${slot.attempts} merged=${slot.merged} ` +
+      lines.push(`  ${repo}: attempts=${slot.attempts} done=${slot.merged} ` +
         `first-pass=${fmtPct(slot.first_pass_pct)} rounds=${fmtMedian(slot.median_rounds)} ` +
         `api-equivalent=${fmtMoney(slot.cost?.api_equivalent_usd)} pocket=${fmtMoney(slot.cost?.pocket_usd)}`);
     }
   }
   return lines.join('\n');
+}
+
+function coverageSummary(c) {
+  const gaps = Object.entries(c.gaps).map(([k, n]) => `${k}=${n}`).join(' ');
+  return `Observed window: metered=${c.covered}/${c.rows} distinct-done=${c.done_cards} ` +
+    `tokens/done=${fmtMedian(c.tokens_per_done_card)}` + (gaps ? ` gaps: ${gaps}` : '');
 }
 
 function intakeSummary(intake) {
@@ -1163,6 +1182,7 @@ export function formatTelemetryReport(aggregate) {
   } else {
     lines.push('Tokens: unavailable (null — провайдер не отдал usage)');
   }
+  if (aggregate.coverage) lines.push(coverageSummary(aggregate.coverage));
   if (aggregate.intake) lines.push(intakeSummary(aggregate.intake));
   const groups = [...aggregate.intake?.usage_by_source ?? [], ...aggregate.scorecard?.usage_by_source ?? []];
   if (groups.length) {
@@ -1185,8 +1205,12 @@ export function formatTelemetryReport(aggregate) {
   return lines.join('\n');
 }
 
-// Чтение журнала для CLI: отсутствующий файл — пустой список, не ошибка.
+// Read a regular journal through the checked descriptor. The CLI reports
+// errors as coverage gaps so a missing slot cannot improve tokens/card.
 export async function readTelemetryLines(path) {
-  const text = await readFile(path, 'utf8');
-  return text.split('\n').filter(line => line.trim() !== '');
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('regular_journal_required');
+    return (await file.readFile('utf8')).split('\n').filter(line => line.trim() !== '');
+  } finally { await file.close(); }
 }

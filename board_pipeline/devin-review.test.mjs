@@ -718,7 +718,9 @@ test('devin-review covers round 2+ round.patch, severity gating diff-read enforc
   });
   const obs = mod.parseDevinTranscript(failedReadAtif, snapDir, { expectedModel: 'claude-opus-5-5-high' });
   assert.deepEqual(obs.verifiedReads, []);
-  assert.deepEqual(obs.usage, { input: 120, output: 30, cached: 5 });
+  // The second step omits cache counters. Preserve the observed five but
+  // keep this session out of any fully measured window.
+  assert.deepEqual(obs.usage, { input: 120, output: 30, cached: 5, incomplete: true });
 
   // Null usage when neither final_metrics nor step metrics are present.
   const noUsage = mod.parseDevinTranscript(JSON.stringify({
