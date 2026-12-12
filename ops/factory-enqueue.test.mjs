@@ -856,3 +856,37 @@ test('V22-02: --audit-spec enforces static spec contract and --spec-audit-verdic
   );
   assert.equal(escapedCalls, 0);
 });
+
+test('keyed enqueue confirms the requested root, including replay after claim or completion', async () => {
+  const args = [...fieldArgs.slice(0, -1), '--idempotency-key', 'logical-A'];
+  const { plan } = await runEnqueue([...args, '--dry-run']);
+  const root = state => ({ id: '3', re: null, replyTo: null, channel: 'ops', text: 'T', deleted: false, editedAt: null,
+    labels: { ...plan.labels, 'board.task': state }, task: { state } });
+  const receipt = (task, extra = {}) => JSON.stringify({ outcome: 'created', task, ...extra });
+  let calls = 0;
+  const attempt = stdout => runEnqueue(args, { exec: async (_, argv) => {
+    calls++;
+    assert.deepEqual(argv, plan.argv);
+    return stdout;
+  } });
+  for (const state of ['ready', 'claimed', 'completed', 'blocked', 'waiting', 'failed', 'canceled']) {
+    const raw = receipt(root(state));
+    assert.equal((await attempt(raw)).stdout, raw);
+  }
+
+  const good = root('ready');
+  for (const raw of ['not-json', 'null', '{}', receipt(null), receipt(root('unknown')),
+    receipt(good, { status: 'error' }), receipt(good, { error: 'conflict' }), receipt(good, { outcome: 'unknown' }),
+    ...[{ id: '0' }, { id: 3 }, { channel: 'other' }, { text: 'edited' }, { re: '2' }, { replyTo: '2' },
+      { deleted: true }, { editedAt: '2026-10-01T00:00:00Z' }, { task: null }, { labels: null },
+      { labels: { 'board.task': 'ready' } }, { labels: { ...good.labels, 'board.task': 'failed' } },
+      { labels: { ...good.labels, allowed_paths: 'different/' } }, { labels: { ...good.labels, policy_digest: 'changed' } }].map(patch => receipt({ ...good, ...patch }))]) {
+    const before = calls;
+    await assert.rejects(attempt(raw), { message: 'enqueue_receipt_unconfirmed' });
+    assert.equal(calls, before + 1, 'ambiguous acknowledgement must not cause a second write');
+  }
+  await assert.rejects(runEnqueue([...args, '--ticket', 'V12-1'], { exec: async (_, args) => {
+    assert.equal(args[3], 'ops'); // list only
+    return JSON.stringify({ tasks: [{ ...good, labels: { ...good.labels, ticket: 'V12-1' } }] });
+  } }), /duplicate_open_ticket/);
+});

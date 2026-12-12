@@ -8,6 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadSdk, loadBoardCli } from '../board_pipeline/sdk.mjs';
 import { embeddedRunner, createRolePass, schemas } from '../board_pipeline/board-stigmergy.mjs';
+import { runEnqueue } from './factory-enqueue.mjs';
+import { parseBoardSchemas } from './tool-capability-radar.mjs';
 import { createBoardObserver } from './control-room/board-observer.mjs';
 import { nativeBoardPort } from '../board_pipeline/native-board.mjs';
 
@@ -35,11 +37,27 @@ export async function verifyBoard(root) {
       return JSON.parse(result.stdout);
     };
     const create = id => ['tasks', 'create', channel, 'Synthetic task', '--no-sync', '--idempotency-key', id];
-    const { task } = await ok(create('df-qualification'));
-    assert.equal((await ok(create('df-qualification'))).task.id, task.id);
+    const enqueue = async () => {
+      const { stdout } = await runEnqueue(['--board-url', 'https://board.invalid', '--channel', channel,
+        '--repo-id', 'demo', '--title', 'Synthetic task', '--profile', 'verified', '--finish', 'verified',
+        '--spec-digest', '1'.repeat(64), '--policy-digest', '2'.repeat(64), '--idempotency-key', 'df-qualification'],
+      { exec: async (_, [flag, url, ...args]) => {
+        assert.equal(flag, '--url');
+        assert.equal(url, 'https://board.invalid');
+        const result = await vb(handle, args);
+        assert.equal(result.code, 0, 'local enqueue failed');
+        return result.stdout;
+      } });
+      return JSON.parse(stdout).task;
+    };
+    const task = await enqueue();
+    assert.equal((await enqueue()).id, task.id);
     const picked = await ok(['tasks', 'claim', '--ready', channel, '--wait', '1s']);
     assert.equal(picked.task.id, task.id);
     assert.equal(picked.claim.token, undefined);
+    const replay = await enqueue();
+    assert.equal(replay.id, task.id);
+    assert.equal(replay.task.state, 'claimed');
     await ok(['tasks', 'release', task.id]);
     await ok(['label', task.id, 'verified=yes', '--if-unset', 'verified']);
     assert.equal((await call(['label', task.id, 'verified=no', '--if-unset', 'verified'])).code, 1);
@@ -49,7 +67,9 @@ export async function verifyBoard(root) {
       await handle.createSchema({ name, version: Number(version), schema });
     }
     const registered = await ok(['schemas', 'list']);
-    for (const id of Object.keys(schemas)) assert.ok(JSON.stringify(registered).includes(id));
+    const actual = parseBoardSchemas(JSON.stringify(registered)).schemas;
+    const expected = parseBoardSchemas(JSON.stringify(Object.entries(schemas).map(([id, schema]) => ({ id, schema })))).schemas;
+    for (const [id, digest] of Object.entries(expected)) assert.equal(actual[id], digest, id);
     const run = embeddedRunner({ handle, vb });
     const epoch = (await handle.thread(task.id)).message.task.epoch;
     const pass = createRolePass({ role: 'critic', channel, taskId: task.id, epoch, run });

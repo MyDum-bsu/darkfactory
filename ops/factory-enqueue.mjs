@@ -2,7 +2,7 @@
 // `vb tasks create`. Только безопасная постановка: без обхода очереди,
 // без claim/spawn — исполнение идёт строго через принятый контроллер
 // (board_pipeline/run-isolated.mjs / daemon.mjs, см. ops/factory-run.mjs).
-// Все проверки — до любого эффекта; --dry-run печатает план без вызова vb.
+// Проверки входа идут до записи. --dry-run печатает план без вызова vb.
 //
 //   node ops/factory-enqueue.mjs \
 //     --board-url URL --channel CH (--title T | --text BODY) \
@@ -634,6 +634,27 @@ export async function buildEnqueuePlan(values, deps = {}) {
 
 const openStates = new Set(['ready', 'claimed', 'waiting', 'blocked']);
 const closedStates = new Set(['completed', 'canceled', 'failed', 'done']);
+
+// Both qualified Board versions reply "created" even on replay and return
+// the current state. An exit code or the outcome alone cannot confirm intent.
+function confirmKeyedCreate(plan, stdout) {
+  let receipt;
+  try { receipt = JSON.parse(stdout); } catch { fail('enqueue_receipt_unconfirmed'); }
+  const [, , resource, action, channel, text] = plan.argv;
+  const root = receipt?.task;
+  const state = root?.task?.state;
+  const labels = root?.labels;
+  if (receipt?.outcome !== 'created' || receipt.error != null || receipt.status != null ||
+      typeof root?.id !== 'string' || !/^[1-9]\d*$/.test(root.id) ||
+      resource !== 'tasks' || action !== 'create' || root.channel !== channel || root.text !== text ||
+      root.re !== null || root.replyTo !== null || root.deleted !== false || root.editedAt !== null ||
+      (!openStates.has(state) && !closedStates.has(state)) || labels?.['board.task'] !== state ||
+      Object.keys(labels).some(key => key !== 'board.task' && !Object.hasOwn(plan.labels, key)) ||
+      Object.entries(plan.labels).some(([key, value]) => !Object.hasOwn(labels, key) || labels[key] !== String(value))) {
+    fail('enqueue_receipt_unconfirmed');
+  }
+}
+
 async function guardDuplicateTicket(plan, exec) {
   const cursors = new Set();
   let argv = plan.preflight.list;
@@ -703,6 +724,7 @@ export async function runEnqueue(argv, deps = {}) {
   if (plan.preflight?.list) await guardDuplicateTicket(plan, exec);
   if (plan.preflight?.cancel) await exec(plan.tool, plan.preflight.cancel);
   const stdout = await exec(plan.tool, plan.argv);
+  if (values['idempotency-key'] !== undefined) confirmKeyedCreate(plan, stdout);
   return { dryRun: false, plan, stdout };
 }
 
