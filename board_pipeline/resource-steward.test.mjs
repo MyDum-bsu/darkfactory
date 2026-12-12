@@ -1700,3 +1700,40 @@ test('orphan test worker reaper targets only PPID=1/systemd-user *.test.mjs over
   assert.equal(res.reaped, 2);
   assert.deepEqual(killed, [[2001, 'SIGKILL'], [2002, 'SIGKILL']]);
 });
+
+test('steward alerts once about unconfirmed owners, without signalling them or leaking argv', async t => {
+  const root = await sandbox('orphan-alarm');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const journalPath = join(root, 'state', 'journal.jsonl');
+  const escalations = [];
+  const options = {
+    mounts: ['/'], statfsImpl: mountStat(bytesGiB(32n)), memInfoImpl: async () => bytesGiB(8n),
+    tmpRoot: join(root, 'tmp'), cacheRoots: [], dockerEnabled: false, journalPath,
+    execPs: async () => ({ code: 0, stdout: ['171991', '171992'].map(id =>
+      id + ' 1 200 700000 node --test private.test.mjs').join('\n') }),
+    escalate: async payload => { escalations.push(payload); return { code: 0 }; },
+  };
+  const dry = await runSteward({ ...options, dryRun: true });
+  assert.equal(dry.alarm.plannedEscalation, true);
+  assert.equal(dry.alarm.payload.orphanCount, 2);
+  assert.equal(escalations.length, 0);
+  const tick = await runSteward(options);
+  assert.equal(tick.orphanReap.reaped, 0);
+  assert.equal(tick.alarm.raised, true);
+  assert.equal(tick.alarm.reason, 'orphan_test_unconfirmed');
+  assert.equal(escalations.length, 1);
+  assert.equal(escalations[0].orphanCount, 2);
+  assert.equal(escalations[0].reason, 'orphan_test_unconfirmed');
+  assert.doesNotMatch(JSON.stringify(escalations), /17199|private\.test/);
+  const disk = await runSteward({ ...options, statfsImpl: mountStat(bytesGiB(1n)) });
+  assert.equal(disk.alarm.raised, true);
+  assert.equal(escalations.length, 2);
+  assert.equal(escalations[1].reason, 'disk_alarm');
+  assert.equal(escalations[1].orphanCount, 2);
+  const failed = await runSteward({ ...options, statfsImpl: mountStat(bytesGiB(1n)),
+    execPs: async () => { throw Error('private.test.mjs'); } });
+  assert.equal(failed.alarm.raised, true);
+  assert.equal(escalations.length, 3);
+  assert.equal(escalations[2].reason, 'disk_alarm');
+  assert.doesNotMatch(await readFile(journalPath, 'utf8'), /private\.test/);
+});

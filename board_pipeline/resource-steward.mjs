@@ -478,8 +478,11 @@ const ALARM_QUESTION = mount =>
 // Тревога: одна эскалация за тик, по худшему монту. Payload уходит JSON'ом на
 // stdin хука; сам сторож не содержит ни токенов, ни вызовов моделей. Dry-run
 // и штатный ход хук не вызывают — это единственная точка пробуждения LLM.
-export async function raiseAlarm({ mount, availableBytes, journalPath, escalate, journal, dryRun }) {
-  const payload = {
+export async function raiseAlarm({ mount, availableBytes, orphanCount = 0, journalPath, escalate, journal, dryRun }) {
+  const orphanQuestion = 'Проверить владельца и cgroup оставшихся тестовых процессов без отправки сигналов?';
+  const payload = mount === undefined && orphanCount ? {
+    reason: 'orphan_test_unconfirmed', journalPath: journalPath ?? null, question: orphanQuestion,
+  } : {
     reason: 'disk_alarm',
     mount,
     thresholdGiB: Number(DISK_ALARM_GIB),
@@ -488,6 +491,10 @@ export async function raiseAlarm({ mount, availableBytes, journalPath, escalate,
     journalPath: journalPath ?? null,
     question: ALARM_QUESTION(mount),
   };
+  if (orphanCount) {
+    payload.orphanCount = orphanCount;
+    if (mount !== undefined) payload.question += ' ' + orphanQuestion;
+  }
   if (dryRun) return { raised: true, escalated: false, plannedEscalation: true, payload };
   await journal({ event: 'alarm', ...payload });
   if (typeof escalate !== 'function') {
@@ -778,6 +785,7 @@ export async function runSteward(options) {
     // 2. Тир 1 — только если где-то ниже 8 GiB. На пустом месте — ни одного
     //    действия и ни одного вызова LLM.
     const needsTier1 = measured.some(m => m.level === 'tier1' || m.level === 'alarm');
+    let worst = null;
     if (needsTier1) {
       await journal({ event: 'tier1_start' });
       const tier1 = {
@@ -808,7 +816,6 @@ export async function runSteward(options) {
 
       // 3. Повторное измерение. Тревога — < 2 GiB после Тира 1, ровно одна
       //    эскалация за тик по худшему монту.
-      let worst = null;
       for (const { mount } of measured) {
         try {
           const bytes = await statfsImpl(mount);
@@ -821,14 +828,27 @@ export async function runSteward(options) {
           await journal({ event: 'measurement_error', mount, phase: 'post_tier1', error: error.message });
         }
       }
-      if (worst) {
-        summary.alarm = await raiseAlarm({ mount: worst.mount, availableBytes: worst.bytes, journalPath, escalate, journal, dryRun });
-      }
     }
 
     // 3b. Identify possible orphan test processes. CLI reports are observational.
     if (typeof execPs === 'function') {
-      summary.orphanReap = await reapOrphanTestWorkers({ execPs, killFn, dryRun, journal });
+      try {
+        summary.orphanReap = await reapOrphanTestWorkers({ execPs, killFn, dryRun, journal });
+      } catch {
+        errors.push('orphan_process_scan_failed');
+        await journal({ event: 'orphan_reap_error', error: 'orphan_process_scan_failed' });
+      }
+    }
+    // Coalesce all unconfirmed owners and the worst mount into one alert.
+    // No PID, arguments or signal authority go to the external hook.
+    const orphanCount = summary.orphanReap?.planned.length ?? 0;
+    if (worst || orphanCount) {
+      summary.alarm = await raiseAlarm({ mount: worst?.mount, availableBytes: worst?.bytes, orphanCount,
+        journalPath, escalate, journal, dryRun });
+      if (orphanCount) {
+        summary.alarm.orphanCount = orphanCount;
+        summary.alarm.reason = worst ? 'disk_alarm' : 'orphan_test_unconfirmed';
+      }
     }
 
     // 4. Below the RAM floor, a dry run may list idle threads but cannot stop them.
