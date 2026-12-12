@@ -198,3 +198,104 @@ test('Herdr resolves the same card and a legacy row is useful but read-only', as
   assert.doesNotMatch(readonly.text, /private-command/);
   assert.deepEqual(readonly.reply_markup.inline_keyboard, []);
 });
+
+test('TTL at or below 20 minutes stays manual through repeated snapshots without countdown churn', async t => {
+  const f = await fixture(t);
+  const row = question(f, { expires_at: f.now() + DEFAULT_MS });
+  const m = await show(f, row);
+  assert.match(m.text, /Только ваш выбор/);
+  assert.doesNotMatch(m.text, /автовыбор|D-108|через 20 мин/);
+  for (let i = 0; i < 8; i++) await f.step(16_000);
+  assert.equal(f.all('editMessageText').filter(c => c.body.message_id === m.message_id).length, 0);
+  await f.step(DEFAULT_MS);
+  assert.match(f.message('decisions').text, /Срок истёк/);
+  assert.equal(writes(f).length, 0);
+});
+
+test('a digest drift without a version bump locks the card, a new version starts a fresh offer', async t => {
+  const f = await fixture(t);
+  const row = question(f);
+  const old = await show(f, row);
+  await f.step();
+  row.question.epoch++;
+  row.digest = digest(row.question);
+  await f.step(17_000);
+  assert.match(f.message('decisions').text, /Нарушена версия/);
+  row.version++;
+  await f.step(17_000);
+  const changed = f.message('decisions');
+  assert.notEqual(button(changed, 'Ждать').callback_data, button(old, 'Ждать').callback_data);
+  f.tap(old, button(old, 'Ждать'));
+  await f.step();
+  await f.step(18 * 60_000);
+  assert.equal(writes(f).length, 0);
+  f.tap(changed, button(changed, 'Отложить'));
+  await f.step();
+  assert.equal(writes(f).length, 1);
+  assert.equal(writes(f)[0].body.payload.expectedVersion, 2);
+  assert.equal(writes(f)[0].body.payload.epoch, 4);
+});
+
+test('a remote answer that wins just before validation closes the card permanently', async t => {
+  const f = await fixture(t);
+  const row = question(f);
+  const m = await show(f, row);
+  f.tap(m, button(m, 'Отложить'));
+  row.status = 'answered';
+  row.resolution = { ref: 'winner', actor: 'owner', choice: 'wait' };
+  await f.step();
+  assert.match(f.message('decisions').text, /Уже решено · owner · winner · Ждать квоту/);
+  f.restart();
+  row.status = 'open';
+  delete row.resolution;
+  await f.step(17_000);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+  assert.deepEqual(f.message('decisions').reply_markup.inline_keyboard, []);
+});
+
+test('simulated Herdr wins after revalidation, persistent server receipt survives a lost response and restart', async t => {
+  const f = await fixture(t);
+  const m = await show(f);
+  const { DatabaseSync } = await import('node:sqlite');
+  const file = f.dir + '/contract.db';
+  let server = new DatabaseSync(file);
+  t.after(() => server.close());
+  server.exec(`CREATE TABLE resolutions(question TEXT PRIMARY KEY, choice TEXT);
+    CREATE TABLE receipts(key TEXT PRIMARY KEY, receipt TEXT)`);
+  const answer = (id, choice) => server.prepare('INSERT OR IGNORE INTO resolutions VALUES (?,?)').run(id, choice).changes;
+  let online = false;
+  f.intercept = ({ method, path, body }, reply, res) => {
+    if (method === 'owner-answer-port') {
+      const { payload, actor, idempotencyKey, payloadDigest } = body;
+      assert.equal(payloadDigest, digest({ operation: 'answers', actor, payload }));
+      server.exec('BEGIN IMMEDIATE');
+      assert.equal(answer(payload.questionId, 'wait'), 1); // The other authorized client.
+      const won = answer(payload.questionId, payload.choice);
+      const receipt = { schema: 'darkfactory.ops.receipt.v1', actor, idempotencyKey, payloadDigest,
+        status: won ? 'applied' : 'conflict', ref: 'port-1' };
+      server.prepare('INSERT INTO receipts VALUES (?,?)').run(idempotencyKey, JSON.stringify(receipt));
+      server.exec('COMMIT');
+      res.destroy();
+      return true;
+    }
+    if (path.startsWith('/api/telegram/receipts/')) {
+      if (!online) reply({}, 503);
+      else reply(JSON.parse(server.prepare('SELECT receipt FROM receipts WHERE key=?').get(method).receipt));
+      return true;
+    }
+  };
+  f.tap(m, button(m, 'Отложить'));
+  await f.step();
+  assert.match(f.message('decisions').text, /Сверяю квитанцию/);
+  server.close();
+  server = new DatabaseSync(file);
+  f.restart();
+  online = true;
+  f.tap(m, button(m, 'Ждать'));
+  await f.step(31_000);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 1);
+  assert.match(f.message('decisions').text, /Другой ответ принят/);
+  assert.deepEqual(server.prepare('SELECT choice FROM resolutions').all().map(r => r.choice), ['wait']);
+});

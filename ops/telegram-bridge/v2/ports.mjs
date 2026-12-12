@@ -113,9 +113,11 @@ export async function reconcile(ctx, card, allowed) {
         || !['applied', 'rejected', 'conflict', 'pending', 'awaiting_signature'].includes(r.status)) {
       throw new Error('unbound readback');
     }
-    i.status = r.status;
-    i.ref = r.ref;
-    i.confirmedAt = ctx.now();
+    if (i.status !== r.status || i.ref !== r.ref) {
+      i.status = r.status;
+      i.ref = r.ref;
+      i.confirmedAt = ctx.now();
+    }
   } catch { ctx.log('receipt_unavailable'); }
   i.nextCheck = ctx.now() + 30_000;
   ctx.state.save(card);
@@ -126,7 +128,7 @@ export function intentStatus({ intent: i }) {
   const status = {
     applied: '✅ Подтверждено', pending: '⏳ На проверке', awaiting_signature: '🔐 Нужна отдельная подпись',
     queued: '⏳ Жду проверки', unknown: '🟠 Сверяю квитанцию', rejected: '🛑 Отклонено',
-    conflict: '🛑 Уже решено в другом окне', stale: '🛑 Условия изменились',
+    conflict: '🛑 Другой ответ принят · ваш выбор отклонён', stale: '🛑 Условия изменились',
   }[i.status];
   return `${status} · ${i.label}\n${actor} · ${utc(i.request.requestedAt)}${i.ref ? ' · ' + i.ref : ''}`;
 }

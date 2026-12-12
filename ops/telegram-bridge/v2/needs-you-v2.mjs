@@ -57,7 +57,9 @@ function normalize(row, projects, now) {
     checkpoint: { sha: q.checkpoint.sha, turn_seq: q.checkpoint.turn_seq } };
   const confirmed = row.status === 'answered' && token(row.resolution?.ref)
     && ['owner', 'owner_twin'].includes(row.resolution.actor);
-  const reason = confirmed ? `✅ Уже решено · ${row.resolution.actor} · ${row.resolution.ref}`
+  const winner = confirmed && array(q.options).find(o => token(o?.id) && o.id === row.resolution.choice);
+  const resolution = winner ? ` · ${short(winner.label, 38)}` : '';
+  const reason = confirmed ? `✅ Уже решено · ${row.resolution.actor} · ${row.resolution.ref}${resolution}`
     : q.expires_at <= now || row.status === 'expired' ? '🛑 Срок истёк · решение удержано'
     : q.schema === 'darkfactory.question.v1' || row.status === 'awaiting_signature' ? '🔐 Нужна подпись вне Telegram'
     : row.status !== 'open' || !eligible(row) ? '🛑 Red Stop · только через владельца' : null;
@@ -66,7 +68,8 @@ function normalize(row, projects, now) {
   })).filter(o => o.label).sort((a, b) => Number(b.id === q.recommend) - Number(a.id === q.recommend));
   return { bound, reason, choices, prompt: short(q.prompt, 175), evidence: short(q.evidence, 160),
     basis: short(q.policy?.basis, 130), createdAt: q.created_at,
-    delegated: !reason && q.policy.delegation === 'D-108', finished: confirmed || q.expires_at <= now };
+    delegated: !reason && q.policy.delegation === 'D-108',
+    finished: confirmed || row.status === 'expired' || q.expires_at <= now };
 }
 
 function decisions(ctx, s) {
@@ -112,7 +115,7 @@ function present(ctx, card, s, d, override) {
   const { bound, choices } = d;
   const { unlocked, automatic, guard, since, deadline } = offer(ctx, card, s, d);
   const canAnswer = unlocked && !override && !card.intent;
-  const timed = canAnswer && automatic && (!deadline || deadline < bound.expiresAt);
+  const timed = canAnswer && automatic && (deadline || ctx.now() + DEFAULT_MS) < bound.expiresAt;
   const rows = canAnswer ? choices.map((o, n) => [{
     label: n === 0 ? `${o.label} (Recommended)` : o.label,
     style: n === 0 ? 'primary' : undefined, action: o.id,
@@ -130,13 +133,14 @@ function present(ctx, card, s, d, override) {
   if (!card.clockFor && !action) delete card.offered;
   card.done = action ? !waiting(card) : !!d.finished;
   state.present(card, {
-    title: `${action ? 'Решение' : 'Нужен выбор'} · ${bound.project} #${bound.taskId}`,
+    title: `${action || d.finished ? 'Решение' : 'Нужен выбор'} · ${bound.project} #${bound.taskId}`,
     lead: d.prompt || 'Нужна сверка с владельцем',
     lines: choices.map((o, n) => `${n + 1}. ${o.label}${o.tradeoff ? ' · ' + o.tradeoff : ''}`),
     proof: [d.evidence, d.basis && `Основание · ${d.basis}`,
       d.createdAt && `Данные от ${utc(d.createdAt)} · срок ${utc(bound.expiresAt)}`,
       bound.checkpoint && `${bound.checkpoint.sha.slice(0, 10)} · ход ${bound.checkpoint.turn_seq} · эпоха ${bound.epoch}`,
-      (audit || since) && `Доставка ${utc(audit?.deliveredAt ?? since)} · автовыбор ${utc(audit?.dueAt ?? deadline)}`,
+      (audit || (timed && since)) && `Доставка ${utc(audit?.deliveredAt ?? since)} · автовыбор ${utc(audit?.dueAt ?? deadline)}`,
+      card.previous && `Предыдущий выбор · ${card.previous}`,
       action?.ref && `Квитанция ${action.ref} · ${utc(action.confirmedAt)}`],
     clock: at && !action && !d.finished && !override ? { label, at } : null,
     status,
@@ -165,7 +169,12 @@ async function settle(ctx, card, s, d) {
       && current.deadline === req.payload.defaultAudit.dueAt && d.choices[0].id === req.payload.choice));
   const retryable = !s && card.decision.bound.expiresAt > ctx.now();
   await reconcile(ctx, card, retryable ? undefined : !!ok);
-  present(ctx, card, s, card.decision);
+  // A closed canonical question may win before our request leaves this process.
+  if (d?.finished && card.intent.status === 'stale') {
+    card.previous = intentStatus(card);
+    delete card.intent;
+    present(ctx, card, s, d);
+  } else present(ctx, card, s, card.decision);
 }
 
 export async function projectDecisions(ctx, snapshot, allowDefaults = false) {
@@ -183,8 +192,20 @@ export async function projectDecisions(ctx, snapshot, allowDefaults = false) {
   for (const [key, d] of map) {
     if (!d) continue;
     const previous = ctx.state.card(key);
-    if (previous?.intent || (!previous && d.finished)) continue;
+    if (previous?.decision?.finished || (!previous && d.finished)) continue;
     const card = previous ?? { key, kind: 'decision', thread: ctx.config.topics.decisions };
+    const prior = card.decision?.bound;
+    if (card.intent) {
+      // Only a new, higher version can replace a definitively unsent choice.
+      if (card.intent.status !== 'stale' || !(d.bound.expectedVersion > prior.expectedVersion)) continue;
+      card.previous = intentStatus(card);
+      delete card.intent;
+    }
+    if (prior?.expectedVersion && (!d.bound.expectedVersion || d.bound.expectedVersion < prior.expectedVersion
+        || (d.bound.expectedVersion === prior.expectedVersion && digest(prior) !== digest(d.bound)))) {
+      present(ctx, card, snapshot, card.decision, '🛑 Нарушена версия вопроса · выбор закрыт');
+      continue;
+    }
     present(ctx, card, snapshot, d);
     const { since, deadline } = offer(ctx, card, snapshot, d);
     if (!allowDefaults || !deadline || deadline > ctx.now() || deadline >= d.bound.expiresAt
