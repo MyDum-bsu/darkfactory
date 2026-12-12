@@ -16,6 +16,15 @@
 
 **Engineering summary.** [Board and Herdr qualification](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) covers the two real SDKs, the local server tests, a synthetic storage restore, role-bound OSC 7501 and opt-in 7577. The [radar](../ops/tool-capability-radar.mjs) records a sanitized delta and a triage proposal, including Codex. [Astra](../board_pipeline/astra-responses.mjs) defaults to 6.3 medium with a Responses guard, a retirement gate and a [locked nine-slot migration](../ops/local/migrate-fleet-policies-v2.mjs). The [Control Room port](CONTROL_ROOM_TELEGRAM_PORT.md) binds owner answers, intake, cutover requests and receipt reads on the server. Live activation and independent approval remain separate.
 
+## Сводка переключения v1.2 → v2
+
+**Код `1af52a45` проверен частично. Парк не переключён.** Бенчмарк прошёл 9/9, повторный JSON совпал побайтно. В `npm test` прошла 3 401 из 3 402 проверок, пропусков нет. На загруженном хосте проверка пустого разреженного массива в `deploy-runner.test.mjs` заняла 81 мс при лимите 50 мс. Ожидание свободного CPU остановлено до запуска TLC и полного набора из 194 файлов на этом SHA.
+
+1. На свободном хосте закрыть [проверки](#offline-qualification), независимый L2 и обязательные проверки ветки для точного SHA. До допуска оставить запись закрытой.
+2. Сохранить резервные копии и контрольную точку входной очереди, остановить новые захваты, сверить незавершённые записи. Для [девяти политик](#nine-slot-policy-cutover) проверить план, применить с подтверждённым хешем, повторить предварительный просмотр до `changed=0`. Сверить метки Board.
+3. Переключать [Board и Herdr](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) на одном проекте с единственным писателем. Проверить роли, квитанции и отсутствие дублей. Проверить доставку предложений радара в дайджест. Включать [Control Room](CONTROL_ROOM_TELEGRAM_PORT.md) отдельно после проверки токена и выключателя.
+4. Расширять парк после сравнения затрат на завершённую карточку и проверки P0. При расхождении закрыть приём, сверить все новые записи и выполнить [откат](#backout-and-remaining-design-work).
+
 ## 1. Evidence and denominators
 
 The accounting unit matters. A Board card may have several attempts. An attempt may emit several summaries, perform many rounds, and hire several seats. A seat can make dozens of inference calls. A byte on disk, an input token seen once, a token repeated in model history, a cache hit, and a billed token are five different quantities.
@@ -495,4 +504,4 @@ Implementation and verification commits grouped by review surface. The baseline 
 | [Control Room](CONTROL_ROOM_TELEGRAM_PORT.md) | `4ac90f5a` credential isolation, `2052e054` transactional operations and delivery, `9d0f902e` exact terminal and input checks |
 | [Prompt and receipt safety](../ops/bench-token-efficiency.mjs) | `ff6a112d` bounded rework, `08619ca8` part coverage, `92b71c3b` partial reads, `a873be09` stress gates and cache decisions |
 | [Process reliability](../board_pipeline/resource-steward.mjs) | `cc4a8bec` orphan evidence, `2f487a6f` and `13b63483` watchdog ordering, `a7aa5080` shell-free intake, `58243a49` signal timing, `f50342d0` descriptor locks |
-| [Operating notes](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) | `413539a9` monitor cost, `9f143602` runtime and review safeguards in English |
+| [Operating notes](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) | `413539a9` monitor cost, `9f143602` runtime and review safeguards in English, `78505571` CLI census and scope preflight, `1af52a45` executable Lead launcher |
