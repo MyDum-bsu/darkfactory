@@ -70,6 +70,7 @@ test('normalizeScopePaths parses comma-separated strings and arrays verbatim', (
   assert.deepEqual(normalizeScopePaths('  ops/x.mjs  ,  docs/ '), ['ops/x.mjs', 'docs/']);
   // Завершающий слэш значим и не срезается: это маркер префикса директории.
   assert.deepEqual(normalizeScopePaths('ops/'), ['ops/']);
+  assert.deepEqual(normalizeScopePaths(['a,b']), ['a,b']);
   assert.deepEqual(normalizeScopePaths(['ops/control-room/']), ['ops/control-room/']);
 });
 
@@ -110,7 +111,6 @@ test('normalizeScopePaths rejects dot-slash prefixes and doubled slashes', () =>
     assert.throws(() => normalizeScopePaths(path), /^Error: invalid_scope_path$/);
     assert.throws(() => normalizeScopePaths([path]), /^Error: invalid_scope_path$/);
   }
-  assert.throws(() => normalizeScopePaths(['a,b']), /^Error: invalid_scope_path$/);
 });
 
 test('normalizeScopePaths rejects wildcards in any position', () => {

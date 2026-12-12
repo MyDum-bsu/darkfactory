@@ -23,10 +23,10 @@ function validateRelativePrefix(entry) {
 }
 
 // Planner and submission gate must interpret each Board entry identically.
-// The wire format has no escapes, separators inside entries or glob syntax.
+// Split only the CSV wire string. Array entries are always literal paths.
 export function scopeEntry(entry) {
   const path = validateRelativePrefix(entry);
-  if (path.includes('*') || path.includes(',')) throw invalid();
+  if (path.includes('*')) throw invalid();
   return path;
 }
 

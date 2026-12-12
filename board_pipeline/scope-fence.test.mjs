@@ -44,6 +44,12 @@ test('requests accept bounded exact files only; worker prose never substitutes f
   }
 });
 
+test('literal array entries cannot grant multiple paths via a comma', () => {
+  const changedPaths = ['reports,docs/file', 'reports', 'docs/file'];
+  assert.deepEqual(checkScopeFence({ allowedPaths: ['reports,docs/'], changedPaths }).violations, changedPaths.slice(1));
+  assert.deepEqual(checkScopeFence({ allowedPaths: 'reports,docs/', changedPaths }).violations, changedPaths.slice(0, 1));
+});
+
 test('parseAllowedPaths accepts comma-separated exact files and directory prefixes', () => {
   assert.deepEqual(parseAllowedPaths('board_pipeline/intake-prompt.mjs, ops/control-room/'),
     ['board_pipeline/intake-prompt.mjs', 'ops/control-room/']);
