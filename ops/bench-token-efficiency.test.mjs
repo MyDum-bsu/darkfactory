@@ -26,13 +26,16 @@ test('the baseline keeps the incremental patch, paginates, caps reads and ignore
 });
 
 test('uncovered probes, missing lines and oversized packets fail the replay', () => {
-  const text = 'Batch targeted reads. Read every range (1-based lines, inclusive): 1-1, 2-3. Verify the end.';
-  const input = { text, active: 'diff\n', packet: 'diff\nvalidator\ncaller' };
+  const text = 'Batch targeted reads. Read review-1.pack, review-2.pack.';
+  const input = { text, active: 'diff\n', packet: 'diff\nvalidator\ncaller',
+    parts: [{ path: 'review-1.pack', content: 'diff\n' }, { path: 'review-2.pack', content: 'validator\ncaller' }] };
   const ctx = { probe: ['validator', 'caller'] };
   assert.deepEqual(packedReads(input, ctx), [['diff\n'], ['validator\ncaller']]);
-  assert.throws(() => packedReads({ ...input, text: text.replace('2-3', '3-3') }, ctx));
+  assert.throws(() => packedReads({ ...input, text: text.replace('review-2.pack', 'review-1.pack') }, ctx));
   assert.throws(() => packedReads({ ...input, packet: 'diff\nvalidator' }, ctx));
-  assert.throws(() => packedReads({ ...input, packet: input.packet + 'a'.repeat(16384) }, ctx));
+  assert.throws(() => packedReads({ ...input, parts: input.parts.toReversed() }, ctx));
+  const packet = input.packet + 'a'.repeat(16384);
+  assert.throws(() => packedReads({ ...input, packet, parts: [{ path: 'review-1.pack', content: packet }] }, ctx));
 });
 
 test('paired, pinned controller replay clears 5x on logical input and keeps both mutation outcomes', () => {

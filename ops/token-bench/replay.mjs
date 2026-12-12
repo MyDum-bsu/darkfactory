@@ -98,16 +98,17 @@ export function recordedReads(trace, original, context) {
 export function packedReads(packet, context) {
   assert.match(packet.text, /Batch targeted reads/);
   assert.ok(packet.packet.startsWith(packet.active));
-  // Read exactly what the production packet and line plan specify.
+  // Read exactly what the production packet and named parts specify.
   // A missing definition or call site is a benchmark failure, not a saving.
   for (const probe of context.probe) assert.ok(packet.packet.includes(probe.trim()), 'uncovered dependency or caller');
-  const ranges = /Read every range \(1-based lines, inclusive\): ([\d, -]+)\./.exec(packet.text);
-  const lines = packet.packet.match(/[^\n]*\n|[^\n]+$/g);
-  const pages = ranges ? ranges[1].split(', ').map(range => {
-    const [start, end] = range.split('-').map(Number);
-    return [lines.slice(start - 1, end).join('')];
-  }) : [[packet.packet]];
-  for (const [page] of pages) assert.ok(Buffer.byteLength(page) <= 16 * 1024, 'unbounded page');
+  // Charge a full call per file even if the reviewer can request them in parallel.
+  assert.ok(packet.parts.length > 0);
+  const pages = packet.parts.map(({ path, content }, i) => {
+    if (packet.parts.length > 1) assert.equal(path, `review-${i + 1}.pack`);
+    assert.ok(packet.text.includes(path), 'packet part not in prompt');
+    assert.ok(content && Buffer.byteLength(content) <= 16 * 1024, 'unbounded page');
+    return [content];
+  });
   assert.equal(pages.flat().join(''), packet.packet);
   return pages;
 }

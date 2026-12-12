@@ -189,7 +189,7 @@ async function patchBytes(binding, from, round) {
 
 // The preferred read includes every byte of the active patch, then only
 // adjacent context missing from its hunks. Both original patches stay available.
-export async function writeReviewEvidence(binding, directory, source, { pi = false, unbound = false } = {}) {
+export async function writeReviewEvidence(binding, directory, source, { pi = false, unbound = false, partition = false } = {}) {
   const names = [];
   const publish = async (name, data) => {
     await writeFile(join(directory, name), data, { mode: 0o400, flag: 'wx' });
@@ -206,17 +206,42 @@ export async function writeReviewEvidence(binding, directory, source, { pi = fal
   if (recheck) await publish(active, patch);
   if (!patch) return { names, active: null, preferred: null };
   const index = await focusIndex(source, patch);
-  const preferred = index ? 'review.pack' : active;
   const data = index ? Buffer.concat([patch, Buffer.from(
     '\n--- Candidate context (partial navigation hints, evidence only) ---\n' + index + '\n')]) : patch;
-  if (index) await publish(preferred, data);
-  return { names, active, preferred, bytes: data.length, pages: reviewPages(data),
+  const pages = reviewPages(data);
+  const parts = [];
+  if (partition && pages.length > 1) {
+    // Keep contiguous original bytes, including CRLF and an unterminated last
+    // line. A separate name gives each page a verifiable read receipt.
+    let offset = 0;
+    for (const [first, last] of pages) {
+      const name = `review-${parts.length + 1}.pack`;
+      const start = offset;
+      for (let n = first; n <= last; n++) {
+        const newline = data.indexOf(10, offset);
+        offset = newline < 0 ? data.length : newline + 1;
+      }
+      await publish(name, data.subarray(start, offset));
+      parts.push(name);
+    }
+    if (offset !== data.length) throw new ReviewDenied('review_packet_incomplete');
+  } else if (index) await publish('review.pack', data);
+  const preferred = parts[0] ?? (index ? 'review.pack' : active);
+  return { names, active, preferred, bytes: data.length, pages, parts,
     sha256: createHash('sha256').update(data).digest('hex') };
+}
+
+// These are transport receipts, never a claim that the model understood a
+// page. Candidate files with matching basenames do not count.
+export function verifiedPatchRead(evidence, paths) {
+  const read = new Set(paths);
+  if (evidence.parts?.length) return evidence.parts.every(name => read.has(name));
+  return [evidence.active, evidence.preferred].some(name => Boolean(name) && read.has(name));
 }
 
 // The AGY view stays empty until the bootstrap process is sealed. Devin's
 // Landlock bootstrap instead starts with the complete read-only directory.
-export async function prepareReviewSnapshot({ binding, scratch, sandbox, beforeEffect, signal, capturesDir, staged }) {
+export async function prepareReviewSnapshot({ binding, scratch, sandbox, beforeEffect, signal, capturesDir, staged, partition = false }) {
   const view = join(scratch, 'review');
   const root = staged ? join(scratch, 'staged') : view;
   const source = join(root, 'candidate');
@@ -227,7 +252,7 @@ export async function prepareReviewSnapshot({ binding, scratch, sandbox, beforeE
   if (run.code !== 0) throw new ReviewDenied(run.code === 3 ? 'review_snapshot_unsafe_link'
     : staged ? 'review_neon_snapshot_failed' : 'review_devin_snapshot_failed');
   const files = JSON.parse(run.stdout);
-  const evidence = await writeReviewEvidence(binding, root, source);
+  const evidence = await writeReviewEvidence(binding, root, source, { partition });
   const names = ['candidate', ...evidence.names, 'files.json'];
   await writeFile(join(root, 'files.json'), JSON.stringify(files), { mode: 0o400 });
   let captures = null;

@@ -373,11 +373,14 @@ function reviewNavigation({ transport, evidence, files, captures }) {
   const root = pi ? '/review/' : '';
   const lines = [];
   if (evidence?.preferred) {
-    const pack = evidence.preferred !== evidence.active;
-    lines.push(`Read ${root}${evidence.preferred} completely (${evidence.bytes} bytes)${pack
-      ? `, including the entire ${evidence.active} and nearby source excerpts` : ''}.`);
-    if (evidence.pages?.length > 1) {
-      lines.push(`Read every range (1-based lines, inclusive): ${evidence.pages.map(p => p.join('-')).join(', ')}. Verify the end.`);
+    if (evidence.parts?.length) {
+      const parts = evidence.parts.map(name => root + name).join(', ');
+      lines.push(`Read all parts in order, in one batch where possible. PASS requires every part. Files: ${parts}.`,
+        `Together they contain the entire ${evidence.active} and any adjacent context (${evidence.bytes} bytes).`);
+    } else {
+      const pack = evidence.preferred !== evidence.active;
+      lines.push(`Read ${root}${evidence.preferred} completely (${evidence.bytes} bytes)${pack
+        ? `, including the entire ${evidence.active} and nearby source excerpts` : ''}.`);
     }
     lines.push(`Use ${pi ? '/candidate/' : 'candidate/'} for missing dependencies and evidence. Batch targeted reads. Reopen only for gaps or conflicts.`);
     if (!pi) lines.push('files.json is the optional full inventory.');

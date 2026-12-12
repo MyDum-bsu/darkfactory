@@ -137,10 +137,10 @@ async function inventory(source) {
     'candidate/' + join(e.parentPath, e.name).slice(source.length + 1)).sort();
 }
 
-function atif(model, response, path, content) {
-  const read = path ? [{ source: 'agent', model_name: model,
-    tool_calls: [{ tool_call_id: 'read-1', function_name: 'read', arguments: { file_path: path } }],
-    observation: { results: [{ source_call_id: 'read-1', content }] } }] : [];
+function atif(model, response, parts = []) {
+  const read = parts.map(({ path, content }, i) => ({ source: 'agent', model_name: model,
+    tool_calls: [{ tool_call_id: 'read-' + i, function_name: 'read', arguments: { file_path: path } }],
+    observation: { results: [{ source_call_id: 'read-' + i, content }] } }));
   return { code: 0, exportJson: JSON.stringify({ schema_version: 'ATIF-v1.7', session_id: 'fixture',
     agent: { name: 'devin' }, steps: [...read, { source: 'agent', model_name: model, message: JSON.stringify(response) }] }) };
 }
@@ -162,13 +162,16 @@ export async function review(api, root, p, input, state, index, prior) {
     const round = transport === 'pi' ? 'round.diff' : 'round.patch';
     const full = await file('diff.patch');
     const active = index ? await file(round) : full;
-    const path = reviewContext && text.includes('review.pack') ? 'review.pack' : index ? round : 'diff.patch';
-    const packet = await file(path);
+    const named = reviewContext ? text.match(/review-\d+\.pack/g) : null;
+    const paths = named ?? [reviewContext && text.includes('review.pack') ? 'review.pack' : index ? round : 'diff.patch'];
+    const parts = await Promise.all(paths.map(async path => ({ path, content: await file(path) })));
+    const path = paths[0];
+    const packet = parts.map(part => part.content).join('');
     assert.ok(packet.startsWith(active) && active.includes(state.comparison), 'lossless patch and equality witness');
     for (const part of [subject_digest, input.owner.verbatim_owner_quote, skills, p.goal]) assert.ok(text.includes(part));
     if (index) assert.ok(text.includes(prior.finding.expected), 'unresolved blocker is required');
     if (reviewContext) assert.ok(text.includes(path), 'active packet named by production adapter');
-    packets[transport] = { text, active, full, packet, path };
+    packets[transport] = { text, active, full, packet, path, parts };
     return packets[transport];
   };
   const piRoot = join(root, 'pi');
@@ -178,14 +181,18 @@ export async function review(api, root, p, input, state, index, prior) {
     sandbox: async ({ snapshot, argv, mounts }) => {
       if (argv[0] === 'node') return { code: 0, stdout: JSON.stringify(await inventory(snapshot)) };
       const arg = key => argv[argv.indexOf(key) + 1];
-      const { path, packet } = await capture('pi', argv.at(-1), name => {
+      const { parts } = await capture('pi', argv.at(-1), name => {
         const mount = mounts.find(m => m.dst === '/review/' + name);
         return readFile(mount.src, 'utf8');
       });
-      const common = { toolCallId: 'read-1', toolName: 'read' };
       return { code: 0, stdout: [
-        { type: 'tool_execution_start', ...common, args: { path: '/review/' + path } },
-        { type: 'tool_execution_end', ...common, isError: false, result: { content: [{ type: 'text', text: packet }] } },
+        ...parts.flatMap(({ path, content }, i) => {
+          const common = { toolCallId: 'read-' + i, toolName: 'read' };
+          return [
+            { type: 'tool_execution_start', ...common, args: { path: '/review/' + path } },
+            { type: 'tool_execution_end', ...common, isError: false, result: { content: [{ type: 'text', text: content }] } },
+          ];
+        }),
         { type: 'message_end', message: { role: 'assistant', model: arg('--model'), provider: arg('--provider'),
           thinkingLevel: arg('--thinking'), stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(pass) }] } },
         { type: 'agent_settled', aborted: false },
@@ -193,8 +200,8 @@ export async function review(api, root, p, input, state, index, prior) {
     },
     transport: async ({ snapshot, publishSnapshot, prompt: text, model }) => {
       await publishSnapshot();
-      const { path } = await capture('agy', text, name => readFile(join(snapshot, name), 'utf8'));
-      return { code: 0, cwd: snapshot, stdout: api.agyStreamFixture(pass, { model, cwd: snapshot, reads: [path] }) };
+      const { parts } = await capture('agy', text, name => readFile(join(snapshot, name), 'utf8'));
+      return { code: 0, cwd: snapshot, stdout: api.agyStreamFixture(pass, { model, cwd: snapshot, reads: parts.map(part => part.path) }) };
     },
     devinTransport: async ({ prompt: text, snapshot, mode, model }) => {
       if (mode === 'arbiter') {
@@ -207,8 +214,8 @@ export async function review(api, root, p, input, state, index, prior) {
         return atif(model, { decision: 'directed_rework', subject_digest, directive: finding.expected,
           acceptor_score: 3, rationale: 'The independent equality case contradicts the contract.' });
       }
-      const { path, packet } = await capture('dev', text, name => readFile(join(snapshot, name), 'utf8'));
-      return atif(model, vote, path, packet);
+      const { parts } = await capture('dev', text, name => readFile(join(snapshot, name), 'utf8'));
+      return atif(model, vote, parts);
     } };
   const { review } = api.l2CriticRunners({ makeRunner: api.isolatedDevinReviewRunner, options });
   const second = Object.hasOwn(p.panels[index], 'pi') ? api.DEEPSEEK_PI_CRITIC : api.NEON_CRITIC;

@@ -175,3 +175,36 @@ test('navigation ignores links and never resolves synthetic paths outside a snap
   assert.match(text, /sum.js/);
   assert.doesNotMatch(text, /outsideMarker|Import x\.js/);
 });
+
+test('a partial packet, a repeated page and a whole-file alias cannot satisfy a multipart review', async t => {
+  const { repo, journal, binding, profile } = await neonFixture(t);
+  const candidate_sha = await commitFile(repo, '// µ bytes and a marker\r\n'.repeat(755) + 'export const done = true;');
+  const active = { ...binding, candidate_sha, subject_digest };
+  const evidence = await writeReviewEvidence(active, journal, repo, { partition: true });
+  assert.ok(evidence.parts.length >= 3);
+  const blocks = await Promise.all(evidence.parts.map(name => readFile(join(journal, name))));
+  assert.ok(blocks.every(bytes => bytes.length > 0 && bytes.length <= 16 * 1024));
+  const original = await readFile(join(journal, 'diff.patch'));
+  assert.deepEqual(Buffer.concat(blocks).subarray(0, original.length), original);
+  const events = paths => paths.flatMap((path, i) => [
+    { ...start, toolCallId: String(i), args: { path: '/review/' + path } },
+    { ...end, toolCallId: String(i) }]);
+  const partial = [...evidence.parts.slice(0, -1), evidence.parts[0], 'diff.patch'];
+  assert.equal(piReadActivePatch(events(partial), evidence), false);
+  assert.equal(piReadActivePatch(events(evidence.parts), evidence), true);
+  let reads = partial;
+  const review = isolatedNeonReviewRunner({ journal, reviewContext, prompt: 'Check all files.',
+    sandbox: async () => ({ code: 0, stdout: '["candidate/sum.js"]' }),
+    transport: async ({ prompt, snapshot, publishSnapshot }) => {
+      await publishSnapshot();
+      assert.ok(prompt.includes(evidence.parts.join(', ')));
+      for (const [i, name] of evidence.parts.entries()) {
+        assert.deepEqual(await readFile(join(snapshot, name)), blocks[i]);
+      }
+      return { code: 0, cwd: snapshot, stdout: agyStreamFixture(verdict, { cwd: snapshot, reads }) };
+    } });
+  await assert.rejects(review(active, profile), { reason: 'agy_diff_unread' });
+  reads = evidence.parts;
+  assert.equal((await review(active, profile)).status, 'PASS');
+  assert.deepEqual(reviewPages(Buffer.from([0xff, 0x0a, 0x61])), []);
+});

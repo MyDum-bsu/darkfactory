@@ -15,7 +15,7 @@ import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { unpackExact } from './runtime.mjs';
 import { assertSnapshotLinksBounded, git, gitRaw, ReviewDenied, snapshotDigest,
-  verifySnapshotUnchanged, writeReviewEvidence } from './review-evidence.mjs';
+  verifiedPatchRead, verifySnapshotUnchanged, writeReviewEvidence } from './review-evidence.mjs';
 export { assertSnapshotLinksBounded, ReviewDenied, reviewDiffStats, snapshotDigest } from './review-evidence.mjs';
 import { withModelProxy } from './model-proxy.mjs';
 import { applySeverityGating, APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS, buildReviewInstruction,
@@ -484,7 +484,8 @@ export function hasValidFinding(findings) {
 // ВСЕХ toolsAdded по потоку, суммарный usage ассистентских message_end
 // (null, если провайдер токены не отдал) и текст строго последнего хода.
 export function piReadActivePatch(events, evidence) {
-  const targets = new Set([evidence.active, evidence.preferred].filter(Boolean).map(path => '/review/' + path));
+  const targets = new Map([evidence.active, evidence.preferred, ...evidence.parts ?? []]
+    .filter(Boolean).map(path => ['/review/' + path, path]));
   const calls = new Map();
   for (const event of events) {
     if (event?.type !== 'tool_execution_start' && event?.type !== 'tool_execution_end') continue;
@@ -492,16 +493,17 @@ export function piReadActivePatch(events, evidence) {
     if (typeof id !== 'string' || !id.trim()) continue;
     const start = event.type === 'tool_execution_start';
     if (start && !calls.has(id)) {
-      calls.set(id, event.toolName === 'read' && targets.has(event.args?.path) ? 'open' : 'invalid');
-    } else if (!start && calls.get(id) === 'open' && event.toolName === 'read' && event.isError === false &&
+      const path = event.toolName === 'read' && targets.get(event.args?.path);
+      calls.set(id, path ? { path, done: false } : null);
+    } else if (!start && calls.get(id)?.done === false && event.toolName === 'read' && event.isError === false &&
         Array.isArray(event.result?.content) &&
         event.result.content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.trim())) {
-      calls.set(id, 'done');
+      calls.get(id).done = true;
     } else {
-      calls.set(id, 'invalid'); // orphan, failed read or ambiguous reuse
+      calls.set(id, null); // orphan, failed read or ambiguous reuse
     }
   }
-  return [...calls.values()].includes('done');
+  return verifiedPatchRead(evidence, [...calls.values()].filter(call => call?.done).map(call => call.path));
 }
 
 export function parseReviewTranscript(ndjson) {
@@ -1291,7 +1293,7 @@ export function isolatedPiReviewRunner({ journal, reviewContext, piRoot = join(h
 
       const evidenceDir = join(scratch, 'evidence');
       await mkdir(evidenceDir);
-      const evidence = await writeReviewEvidence(binding, evidenceDir, source, { pi: true, unbound: !reviewContext });
+      const evidence = await writeReviewEvidence(binding, evidenceDir, source, { pi: true, unbound: !reviewContext, partition: Boolean(reviewContext) });
       const evidenceBefore = await snapshotDigest(evidenceDir);
 
       // Контрольные значения ДО запуска: дерево, байты снимка и worktree.

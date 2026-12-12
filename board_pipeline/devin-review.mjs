@@ -7,7 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { prepareReviewSnapshot } from './review-evidence.mjs';
+import { prepareReviewSnapshot, verifiedPatchRead } from './review-evidence.mjs';
 import { withModelProxy } from './model-proxy.mjs';
 import { killProcessGroupByMarker } from './signals.mjs';
 import providerFailure from './provider-failure.cjs';
@@ -279,6 +279,9 @@ function validateStepTools(step, roots, mode, verifiedReads, callIdCounts) {
       if (!Object.hasOwn(args, key) || args[key] === undefined) continue;
       const checked = checkedSnapshotPath(roots, args[key]);
       if (checked === null) throw forbiddenError('review_tool_use_forbidden', toolName, args);
+      if (toolName === 'read' && readPath !== null && readPath !== checked) {
+        throw forbiddenError('review_tool_use_forbidden', toolName, args);
+      }
       if (readPath === null) readPath = checked;
     }
     if (toolName === 'read') {
@@ -654,7 +657,7 @@ export function isolatedDevinReviewRunner({ journal, reviewContext, prompt = '',
       if (before.head !== binding.candidate_sha) throw new ReviewDenied('review_worktree_head_mismatch');
       const captureSource = capturesDir ?? profile.capturesDir ?? profile.capture_dir ?? profile.visualCaptures?.dir;
       const snapshot = await prepareReviewSnapshot({ binding, scratch, sandbox, beforeEffect, signal,
-        capturesDir: captureSource, staged: false });
+        capturesDir: captureSource, partition: Boolean(reviewContext), staged: false });
       const body = devinBody(binding, prompt, snapshot.files, snapshot.captures,
         { reviewContext, seat: pin, evidence: snapshot.evidence });
       if (Buffer.byteLength(body) > PROMPT_LIMIT) throw new ReviewDenied('review_devin_prompt_too_large');
@@ -686,8 +689,7 @@ export function isolatedDevinReviewRunner({ journal, reviewContext, prompt = '',
         parseStrictReviewVerdict(observed.text, binding.subject_digest),
         { journal, taskId: binding.task_id, candidateSha: binding.candidate_sha, round: binding.review_round ?? 1 },
       );
-      if (verdict.status === 'PASS' && !observed.verifiedReads.some(path =>
-        path === snapshot.evidence.active || path === snapshot.evidence.preferred)) {
+      if (verdict.status === 'PASS' && !verifiedPatchRead(snapshot.evidence, observed.verifiedReads)) {
         throw new ReviewDenied('devin_diff_unread');
       }
       return {

@@ -9,7 +9,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
-import { prepareReviewSnapshot } from './review-evidence.mjs';
+import { prepareReviewSnapshot, verifiedPatchRead } from './review-evidence.mjs';
 import { assertCrossFamily, hasValidFinding, parseReviewVerdict, ReviewDenied, runInReadOnlySandbox,
   worktreeFingerprint } from './review-runner.mjs';
 import { applySeverityGating, isAgyReview, NEON_ISOLATION,
@@ -268,7 +268,7 @@ export function isolatedNeonReviewRunner({ journal, reviewContext, prompt = '', 
       if (before.head !== binding.candidate_sha) throw new ReviewDenied('review_worktree_head_mismatch');
       const captureSource = capturesDir ?? profile.capturesDir ?? profile.capture_dir ?? profile.visualCaptures?.dir;
       const snapshot = await prepareReviewSnapshot({ binding, scratch, sandbox, beforeEffect, signal,
-        capturesDir: captureSource, staged: true });
+        capturesDir: captureSource, partition: Boolean(reviewContext), staged: true });
       const body = neonBody(binding, prompt, snapshot.files, snapshot.captures,
         { reviewContext, seat: pin, evidence: snapshot.evidence });
       if (Buffer.byteLength(body) > PROMPT_LIMIT) throw new ReviewDenied('review_neon_prompt_too_large');
@@ -324,9 +324,8 @@ export function isolatedNeonReviewRunner({ journal, reviewContext, prompt = '', 
         { journal, taskId: binding.task_id, candidateSha: binding.candidate_sha,
           round: binding.review_round ?? 1 });
       // Check the effective verdict: severity gating can promote a non-blocking review to PASS.
-      if (verdict.status === 'PASS' && !observed.verifiedReads.some(({ name, path }) =>
-        (name === 'read_file' || name === 'view_file') &&
-        (path === snapshot.evidence.active || path === snapshot.evidence.preferred))) {
+      if (verdict.status === 'PASS' && !verifiedPatchRead(snapshot.evidence,
+        observed.verifiedReads.filter(r => r.name === 'read_file' || r.name === 'view_file').map(r => r.path))) {
         throw new ReviewDenied('agy_diff_unread');
       }
       return { ...verdict, sidecar_findings: verdict.sidecar_findings ?? [],

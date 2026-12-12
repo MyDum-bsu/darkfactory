@@ -1,5 +1,6 @@
 // Optional, read-only navigation for authenticated Git patch packets.
 // Neither risk classification nor proof selection consumes these hints.
+import { isUtf8 } from 'node:buffer';
 import { lstat, opendir, readFile, realpath } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { resolveLocalImports } from './blast-radius.mjs';
@@ -145,7 +146,7 @@ async function adjacentEvidence(root, { path, name, content }, changed) {
 // Conservative line windows fit ordinary read output limits including line
 // numbers. Unsupported or oversized inputs use the original manual protocol.
 export function reviewPages(packet) {
-  if (packet.length > PATCH_LIMIT + FOCUS_LIMIT + 128 || packet.includes(0)) return [];
+  if (packet.length > PATCH_LIMIT + FOCUS_LIMIT + 128 || packet.includes(0) || !isUtf8(packet)) return [];
   const pages = [];
   let start = 1, bytes = 0, n = 0;
   for (const line of packet.toString('utf8').match(/[^\n]*\n|[^\n]+$/g) ?? []) {
