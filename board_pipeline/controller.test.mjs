@@ -1716,6 +1716,47 @@ test('an interrupted queue claiming attempt without a task is cleared and retrie
   assert.equal(x.effects.spawn, 1);
 });
 
+test('queue claim WAL binds the card before the write and never repeats a lost acknowledgement', async t => {
+  const x = await queueLab(t);
+  const claimReady = x.cfg.board.claimReady;
+  let intent;
+  x.cfg.board.claimReady = async (...args) => {
+    await claimReady(...args);
+    intent = await x.cfg.state.load();
+    throw new Error('lost SDK reply');
+  };
+  const stopped = await x.tick();
+  assert.equal(stopped.phase, 'uncertain');
+  assert.equal(stopped.reason, 'claim_outcome_unconfirmed');
+  assert.equal(intent.taskId, x.headId());
+  assert.equal(intent.phase, 'claiming');
+  assert.equal(intent.intent.kind, 'claim');
+  assert.equal((await x.card(0)).state, 'claimed');
+  await x.cfg.state.save(intent); // crash at the same cut point
+  assert.deepEqual(await x.tick(), stopped);
+  assert.deepEqual(await x.tick(), stopped);
+  assert.equal(x.seen.claim, 1);
+  assert.equal(x.effects.spawn, 0);
+  await x.cfg.state.save({ ...intent, taskId: undefined, intent: undefined });
+  assert.equal((await x.tick()).reason, 'claim_target_unknown', 'old ambiguous WAL is quarantined');
+  assert.equal(x.seen.claim, 1);
+});
+
+test('queue claim WAL must be durable before SDK writes, ready observation allows a later tick', async t => {
+  const x = await queueLab(t);
+  const save = x.cfg.state.save;
+  x.cfg.state.save = async value => {
+    if (value?.intent?.kind === 'claim') throw Object.assign(new Error('WAL unavailable'), { status: 409 });
+    await save(value);
+  };
+  assert.equal((await x.tick()).phase, 'idle');
+  assert.equal(x.seen.claim, 0);
+  assert.equal((await x.card(0)).state, 'ready');
+  x.cfg.state.save = save;
+  assert.equal((await x.tick()).phase, 'working');
+  assert.equal(x.seen.claim, 1);
+});
+
 test('route change before spawn blocks the claimed card instead of orphaning the lease', async t => {
   const x = await lab(t);
   x.cfg.authorize = async state => state !== 'claimed';

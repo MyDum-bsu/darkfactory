@@ -1173,6 +1173,7 @@ test('VS-2 pilot has no native claims on foreign tuple, idle switch or switch cl
   });
   const stopped = await x.tick();
   assert.equal(stopped.phase, 'uncertain');
+  assert.equal(stopped.reason, 'pilot_stopped');
   assert.equal((await x.card()).state, 'ready');
   assert.equal(x.effects.nativeClaims, 0);
   assert.equal(x.effects.spawnCalls + x.effects.reviewCalls, 0);

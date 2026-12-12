@@ -660,16 +660,19 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         receipt: { kind: 'feedback', feedbackId: intent.feedbackId, confirmed: 'reconciled' } });
       return visible();
     }
-    if (record.phase === 'claiming' && record.taskId === undefined) {
-      if (route.taskId === undefined) {
+    if (record.phase === 'claiming' && (record.taskId === undefined || intent?.kind === 'claim')) {
+      if (quarantineReason === 'pilot_stopped' || quarantineReason === 'pilot_route_revoked') {
+        return uncertain(quarantineReason);
+      }
+      // Only a v2 scan is known to be read-only. A legacy unbound claiming
+      // record may have lost its reply between the SDK write and the WAL.
+      if (!taskId && intent?.kind !== 'scan') return uncertain('claim_target_unknown');
+      const looked = taskId ? await board.lookup(taskId).catch(() => null) : null;
+      if (!taskId || looked?.state === 'ready') {
         await save(null);
         return { phase: 'idle' };
       }
-      const looked = await board.lookup(route.taskId).catch(() => null);
-      if (looked?.state === 'ready') {
-        await save(null);
-        return { phase: 'idle' };
-      }
+      if (intent?.kind === 'claim') return uncertain('claim_outcome_unconfirmed');
     }
     // claiming/checking или отсутствующий intent: внешний эффект не доказан.
     return uncertain(`interrupted_${record.phase}`);
@@ -723,6 +726,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       return { phase: 'hold', reason: 'route_not_authorized' };
     }
     await save({ binding, phase: 'claiming', attemptId: randomUUID(),
+      ...(route.taskId ? {} : { intent: { kind: 'scan' } }),
       token: randomBytes(32).toString('base64url'), seenShas: [] });
     try {
       let claim;
@@ -732,7 +736,10 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         const original = (await board.labels?.(route.taskId))?.allowed_paths;
         if (original !== undefined) await save({ cardAllowedPaths: original });
       } else {
-        const picked = await board.claimReady(queueFilter(route), { token: record.token });
+        const picked = await board.claimReady(queueFilter(route), {
+          token: record.token,
+          onClaimIntent: taskId => save({ taskId, intent: { kind: taskId === undefined ? 'scan' : 'claim' } }),
+        });
         if (!picked) {
           await save(null);
           return { phase: 'idle' };
@@ -891,7 +898,7 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
       // Обрыв в любой точке claim/launch не повторяет эффект: та же сверка,
       // что и при рестарте процесса с записью IN_FLIGHT.
       process.stderr.write(board.project ? 'pilot claim/launch stopped; see private state\n' : `claim/launch error: ${e?.stack ?? e}\n`);
-      return reconcileInFlight();
+      return reconcileInFlight(record.phase === 'claiming' ? e?.code : undefined);
     }
     return visible();
   }

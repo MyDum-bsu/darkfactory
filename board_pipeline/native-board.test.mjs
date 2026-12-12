@@ -328,11 +328,29 @@ test('claimReady continues past an individual 409 claim conflict and claims the 
     return realClaim(id, opts);
   };
   const port = nativeBoardPort(ported, { channel: 'pilot', lease: 60 });
-  const picked = await port.claimReady(FILTER);
+  const intents = [];
+  const picked = await port.claimReady(FILTER, { onClaimIntent: id => intents.push(id) });
+  assert.deepEqual(intents, [first.task.id, undefined, second.task.id]);
   assert.equal(picked.taskId, second.task.id);
   assert.deepEqual(calls, [first.task.id, second.task.id]);
   assert.equal((await port.lookup(first.task.id)).state, 'ready');
   assert.equal((await port.lookup(second.task.id)).state, 'claimed');
+});
+
+test('a message resembling a conflict after claim cannot authorize a second SDK write', async t => {
+  const { handle, ported } = await claimedBoard(t);
+  const first = await contractTask(handle, { ...CONTRACT, queue: 'vs1' });
+  const second = await contractTask(handle, { ...CONTRACT, queue: 'vs1' });
+  ported.tasks.claim = async (...args) => {
+    await handle.tasks.claim(...args);
+    throw new Error('claim_conflict');
+  };
+  const intents = [];
+  const port = nativeBoardPort(ported, { channel: 'pilot', lease: 60 });
+  await assert.rejects(port.claimReady(FILTER, { onClaimIntent: id => intents.push(id) }), /claim_conflict/);
+  assert.deepEqual(intents, [first.task.id]);
+  assert.equal((await port.lookup(first.task.id)).state, 'claimed');
+  assert.equal((await port.lookup(second.task.id)).state, 'ready');
 });
 
 test('verifyHeld preserves the held capability through transient renew failures but drops definitive loss', async t => {

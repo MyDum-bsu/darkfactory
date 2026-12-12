@@ -14,10 +14,13 @@ function boardErrorStatus(error) {
   return Number.isSafeInteger(numeric) ? numeric : null;
 }
 
-function isClaimConflict(error) {
-  const code = boardErrorCode(error);
+function structuredClaimConflict(error) {
   return boardErrorStatus(error) === 409 ||
-    ['claim_conflict', 'claim_lost', 'already_claimed'].includes(code) ||
+    ['claim_conflict', 'claim_lost', 'already_claimed'].includes(boardErrorCode(error));
+}
+
+function isClaimConflict(error) {
+  return structuredClaimConflict(error) ||
     /(?:^|_)already_claimed(?:_|$)|claim_lost|claim_conflict/.test(String(error?.message ?? ''));
 }
 
@@ -444,14 +447,14 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
     },
     // Захват старейшей готовой карточки этого канала по allowlist. waiting-карточки с
     // незакрытыми needs и неавторизованные карточки не трогаются: эффектов нет, возврат null.
-    async claimReady(filter, { token } = {}) {
+    async claimReady(filter, { token, onClaimIntent } = {}) {
       const trusted = checkFilter(filter);
       requireRole(role, 'complete');
       const key = JSON.stringify(trusted);
       if (key !== filterKey) {
         idleView?.reset(); filterKey = key; idleView = eventSnapshots(handle, channel);
       }
-      return idleView.read(() => scanReady(trusted, token), result => result === null);
+      return idleView.read(() => scanReady(trusted, token, onClaimIntent), result => result === null);
     },
     async adopt(taskId, { epoch, token }) {
       requireRole(role, 'complete');
@@ -519,7 +522,7 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
     },
   };
 
-  async function scanReady(trusted, token) {
+  async function scanReady(trusted, token, onClaimIntent) {
     const query = { channel, state: 'ready', limit: 200, owner: trusted.owner,
       label: [`${trusted.label.key}=${trusted.label.value}`, `finish=${trusted.finish}`, ...trusted.required] };
     let after;
@@ -531,12 +534,19 @@ export function nativeBoardPort(handle, { channel, lease = 1800, isolatedQuestio
         // Never claim from a cached hint: check the exact root passed to acquire.
         const fresh = await rootOf(listed.id);
         if (!admits(trusted, fresh)) continue;
+        // Persist the exact target before the SDK write. Keep the final pilot
+        // switch check inside acquire and never treat a WAL failure as a 409.
+        await onClaimIntent?.(listed.id);
         try {
           const claim = await acquire(listed.id, token, fresh);
           return { taskId: listed.id, ...claim, labels: fresh.labels,
             ...(typeof fresh.text === 'string' ? { text: fresh.text } : {}) };
         } catch (error) {
-          if (isClaimConflict(error)) continue;
+          // Only a structured rejection proves this request did not claim.
+          if (structuredClaimConflict(error)) {
+            await onClaimIntent?.(undefined);
+            continue;
+          }
           throw error;
         }
       }
