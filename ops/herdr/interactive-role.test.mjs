@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { COMPACTION_GUARD } from '../../board_pipeline/model-prompt-profiles.mjs';
 import { interactiveLead, watchLead } from './interactive-role.mjs';
@@ -12,6 +14,26 @@ import { ROLE_GUARD, roleArgs, validateRoles } from './app/mods/spaces/roles.js'
 const role = { id: 'demo', interactive: 'lead-codex', folder: '/srv/demo', machine: 'cloud-worker',
   spaces: ['Demo'], tabName: 'Lead', label: 'Demo Lead', prompt: 'Read the brief.', hibernateAfterMin: null };
 const registry = role => ({ schemaVersion: 1, roles: [role] });
+
+test('the release tracks an executable Lead launcher and its installed link refuses non-PTY input', async t => {
+  const target = fileURLToPath(new URL('./interactive-role.mjs', import.meta.url));
+  // core.fileMode=false can hide a missing execute bit in the Git index.
+  const staged = execFileSync('git', ['ls-files', '--stage', '--', 'interactive-role.mjs'],
+    { cwd: dirname(target), encoding: 'utf8' });
+  assert.match(staged, /^100755 [a-f0-9]+ 0\tinteractive-role\.mjs\n$/);
+  const home = await mkdtemp(join(tmpdir(), 'lead-install-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const launcher = join(home, 'df-herdr-interactive');
+  await symlink(target, launcher);
+  const result = spawnSync(launcher, [role.id, 's4'], {
+    env: { HOME: home, PATH: dirname(process.execPath) }, cwd: home,
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 78);
+  assert.match(result.stdout, /7501;state=error:app=dflead/);
+  assert.doesNotMatch(result.stdout, /7577/);
+});
 
 test('Lead launch is an enrolled worker operation with no prompt or session in the desktop argv', () => {
   const space = { machine: role.machine, id: 'cloud-worker/s4', folder: role.folder, name: 'Demo' };
