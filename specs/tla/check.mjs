@@ -92,15 +92,14 @@ export async function trustedModelCases(model) {
     ({ cfg: `${cfg}${safety}CONSTANT ProductionFault = "${fault}"\n`, invariant, fault }))];
 }
 
+// Each independent TLC process uses two cores and up to 512 MiB of heap.
+export function tlcSlots() {
+  return Math.max(1, Math.floor(Math.min(availableParallelism() / 2,
+    Math.min(freemem(), process.availableMemory()) / (768 * 2 ** 20))));
+}
+
 async function main() {
   const start = performance.now();
-  const [base, ...mutants] = await trustedModelCases('ControllerProtocol');
-  requireGreen(await runTlc(spec, base.cfg));
-  console.log('ControllerProtocol base: OK');
-  const twin = join(here, 'OwnerTwin.tla');
-  const [twinBase, ...twinMutants] = await trustedModelCases('OwnerTwin');
-  requireGreen(await runTlc(twin, twinBase.cfg));
-  console.log('OwnerTwin base: OK');
   async function mutant(module, cfg, invariant, fault = invariant) {
     const { code, out } = await runTlc(module, cfg);
     const violations = [...out.matchAll(/Invariant (\w+) is violated\./g)].map(m => m[1]);
@@ -109,35 +108,36 @@ async function main() {
     }
     return `mutant: OK (exit 12, ${invariant})${fault === invariant ? '' : ` [${fault}]`}`;
   }
-  const preview = join(here, 'OwnerPreview.tla');
-  const [normal, ...faults] = await trustedModelCases('OwnerPreview');
-  requireGreen(await runTlc(preview, normal.cfg));
-  console.log('OwnerPreview base: OK');
-  const audit = join(here, 'RecoveryAudit.tla');
-  const [auditBase, ...auditMutants] = await trustedModelCases('RecoveryAudit');
-  requireGreen(await runTlc(audit, auditBase.cfg));
-  console.log('RecoveryAudit base: OK');
-  const activation = join(here, 'V14Activation.tla');
-  const [activationBase, ...activationMutants] = await trustedModelCases('V14Activation');
-  requireGreen(await runTlc(activation, activationBase.cfg));
-  console.log('V14Activation base: OK');
-  const canon = join(here, 'CanonDelivery.tla');
-  const [canonBase, ...canonMutants] = await trustedModelCases('CanonDelivery');
-  requireGreen(await runTlc(canon, canonBase.cfg));
-  console.log('CanonDelivery base: OK');
-  const cases = [...mutants.map(m => [spec, m]), ...twinMutants.map(m => [twin, m]), ...faults.map(m => [preview, m]),
-    ...auditMutants.map(m => [audit, m]), ...activationMutants.map(m => [activation, m]),
-    ...canonMutants.map(m => [canon, m])];
-  // Each independent TLC process uses two cores and up to 512 MiB of heap.
-  const slots = Math.max(1, Math.floor(Math.min(availableParallelism() / 2,
-    Math.min(freemem(), process.availableMemory()) / (768 * 2 ** 20))));
-  for (let i = 0; i < cases.length; i += slots) {
-    const results = await Promise.all(cases.slice(i, i + slots).map(([module, m]) => mutant(module, m.cfg, m.invariant, m.fault)));
-    results.forEach(result => console.log(result));
+  const bases = [], mutations = [];
+  for (const name of ['ControllerProtocol', 'OwnerTwin', 'OwnerPreview', 'RecoveryAudit', 'V14Activation', 'CanonDelivery']) {
+    const module = join(here, `${name}.tla`);
+    const [base, ...cases] = await trustedModelCases(name);
+    if (cases.length !== expectedMutants(`specs/tla/${name}.tla`).length) throw new Error(`incomplete mutant set: ${name}`);
+    bases.push(async () => {
+      requireGreen(await runTlc(module, base.cfg));
+      return `${name} base: OK`;
+    });
+    for (const m of cases) mutations.push(() => mutant(module, m.cfg, m.invariant, m.fault));
   }
+  // Start the slowest base first. Each job owns its scratch directory and JVM.
+  // Refill free slots without batch barriers, but report in stable model order.
+  const jobs = [...bases, ...mutations];
+  const slots = tlcSlots();
+  const results = [];
+  let next = 0, failure;
+  await Promise.all(Array.from({ length: Math.min(slots, jobs.length) }, async () => {
+    while (!failure && next < jobs.length) {
+      const index = next++;
+      try { results[index] = await jobs[index](); }
+      catch (error) { failure ??= error; } // Drain running JVMs and their cleanup before exiting.
+    }
+  }));
+  if (failure) throw failure;
+  for (const result of results) console.log(result);
+  const twinCount = expectedMutants('specs/tla/OwnerTwin.tla').length;
   const seconds = (performance.now() - start) / 1000;
   if (seconds > 30) throw new Error(`TLC budget exceeded: ${seconds.toFixed(1)}s > 30s`);
-  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, ${twinMutants.length}/${twinMutants.length} OwnerTwin mutants caught, 3/3 OwnerPreview mutants caught, 2/2 RecoveryAudit mutants caught, 1/1 V14Activation mutant caught, 2/2 CanonDelivery mutants caught, ${seconds.toFixed(1)}s`);
+  console.log(`tla-check: 5/5 mutants caught (WAL), ${Object.keys(productionMutants).length}/${Object.keys(productionMutants).length} production mutants caught, ${twinCount}/${twinCount} OwnerTwin mutants caught, 3/3 OwnerPreview mutants caught, 2/2 RecoveryAudit mutants caught, 1/1 V14Activation mutant caught, 2/2 CanonDelivery mutants caught, ${seconds.toFixed(1)}s`);
   // This is the existing integration entry point; do not leave trace tests orphaned.
   // conformance.test.mjs invokes this gate inside node:test. Inheriting its
   // child marker makes `node --test` silently skip the entire nested suite.

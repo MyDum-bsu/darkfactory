@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { advance } from '../../board_pipeline/controller.mjs';
 import { createEventBus } from '../../board_pipeline/event-bus.mjs';
 import { memoryBoard } from '../../board_pipeline/board-test-fixture.mjs';
@@ -13,7 +13,7 @@ import { nativeBoardPort } from '../../board_pipeline/native-board.mjs';
 import { mandatoryProof, verifyMandatoryProof } from '../../board_pipeline/mandatory-proof.mjs';
 import { resolveL1Profile } from '../../board_pipeline/l1-profiles.mjs';
 import { validateTrace } from './trace-validate.mjs';
-import { runTlc } from './check.mjs';
+import { runTlc, tlcSlots } from './check.mjs';
 
 test('tla-node is an attested offline L1 profile', () => {
   const profile = resolveL1Profile({ l1Profile: 'tla-node' });
@@ -26,54 +26,61 @@ test('tla-node is an attested offline L1 profile', () => {
 // Additional image integration gate: pass the LOCAL image ID after building
 // ops/l1-profiles/tla-node. No registry pull, operator data or writable checkout.
 const image = process.env.TLA_NODE_TEST_IMAGE;
-test('image discovers product models before the original recipe, even from a subdirectory',
-  { skip: !image && 'set TLA_NODE_TEST_IMAGE to a built image ID' }, async t => {
-    assert.match(image, /^sha256:[a-f0-9]{64}$/);
-    const root = await mkdtemp(join(tmpdir(), 'tlc-product-'));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    await chmod(root, 0o755);
-    const dir = join(root, 'specs/tla');
-    await mkdir(dir, { recursive: true, mode: 0o755 });
-    const run = () => promisify(execFile)('docker', ['run', '--rm', '--pull=never', '--network=none',
-      '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=65534:65534',
-      '--tmpfs=/tmp:rw,nosuid,nodev,size=64m,mode=1777', '--mount', `type=bind,src=${root},dst=/candidate,readonly`,
-      '-w', '/candidate/specs', image, 'node', '-e', 'console.log("recipe_ok")'], { timeout: 30_000 });
-    assert.match((await run()).stdout, /^recipe_ok\s*$/);
-    await writeFile(join(dir, 'Counter.tla'), '---- MODULE Counter ----\nVARIABLE n\nInit == n = 0\n' +
-      "Next == n' = 1\nBad == n = 0\nGood == n \\in {0, 1}\n====\n");
-    await assert.rejects(run(), /no same-name TLC configuration/);
-    for (const invariant of ['Bad', 'Good']) {
-      await writeFile(join(dir, 'Counter.cfg'), `INIT Init\nNEXT Next\nINVARIANT ${invariant}\n`);
-      if (invariant === 'Good') assert.match((await run()).stdout, /No error has been found[\s\S]*recipe_ok/);
-      else await assert.rejects(run(), e => e.code === 12 && e.stdout.includes('Invariant Bad is violated.') &&
-        !e.stdout.includes('recipe_ok'));
-    }
+// The offline image and Board replay use independent trees and journals.
+// Keep the mutations inside each case in order and obey the same CPU/RAM cap.
+describe('independent TLC profiles', { concurrency: Math.min(2, tlcSlots()) }, () => {
+  test('image discovers product models before the original recipe, even from a subdirectory',
+    { skip: !image && 'set TLA_NODE_TEST_IMAGE to a built image ID' }, imageGate);
+  test('replay controller + Board + event-bus journal, including a rejected round', replayJournal);
+});
 
-    // The real proof port must also check the exact changed module, not just
-    // accept a successful image entrypoint or a candidate-supplied script.
-    const git = async (...args) => (await promisify(execFile)('git', ['-C', root, '-c', 'user.name=fixture',
-      '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
-    await git('init', '-q'); await git('add', '.'); await git('commit', '-qm', 'base');
-    const base_sha = await git('rev-parse', 'HEAD');
-    const journal = await mkdtemp(join(tmpdir(), 'tlc-proof-journal-'));
-    t.after(() => rm(journal, { recursive: true, force: true }));
-    const source = await readFile(join(dir, 'Counter.tla'), 'utf8');
-    const profile = { checks: [{ image, l1Profile: 'tla-node', timeoutMs: 20000 }] };
-    for (const value of [1, 2]) {
-      await writeFile(join(dir, 'Counter.tla'), source.replace("n' = 1", `n' = ${value} \\* submitted change`));
-      await git('add', '.'); await git('commit', '-qm', `candidate ${value}`);
-      const binding = { worktree: root, task_id: '10', base_sha, candidate_sha: await git('rev-parse', 'HEAD') };
-      const run = () => mandatoryProof(binding, profile, { git, journal });
-      if (value === 2) await assert.rejects(run(), /tlc_runner_failed/);
-      else {
-        const receipt = await run();
-        assert.deepEqual(receipt.required, ['tlc']);
-        assert.equal(verifyMandatoryProof(receipt, binding), true);
-      }
-    }
-  });
+async function imageGate(t) {
+  assert.match(image, /^sha256:[a-f0-9]{64}$/);
+  const root = await mkdtemp(join(tmpdir(), 'tlc-product-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await chmod(root, 0o755);
+  const dir = join(root, 'specs/tla');
+  await mkdir(dir, { recursive: true, mode: 0o755 });
+  const run = () => promisify(execFile)('docker', ['run', '--rm', '--pull=never', '--network=none',
+    '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=65534:65534',
+    '--tmpfs=/tmp:rw,nosuid,nodev,size=64m,mode=1777', '--mount', `type=bind,src=${root},dst=/candidate,readonly`,
+    '-w', '/candidate/specs', image, 'node', '-e', 'console.log("recipe_ok")'], { timeout: 30_000 });
+  assert.match((await run()).stdout, /^recipe_ok\s*$/);
+  await writeFile(join(dir, 'Counter.tla'), '---- MODULE Counter ----\nVARIABLE n\nInit == n = 0\n' +
+    "Next == n' = 1\nBad == n = 0\nGood == n \\in {0, 1}\n====\n");
+  await assert.rejects(run(), /no same-name TLC configuration/);
+  for (const invariant of ['Bad', 'Good']) {
+    await writeFile(join(dir, 'Counter.cfg'), `INIT Init\nNEXT Next\nINVARIANT ${invariant}\n`);
+    if (invariant === 'Good') assert.match((await run()).stdout, /No error has been found[\s\S]*recipe_ok/);
+    else await assert.rejects(run(), e => e.code === 12 && e.stdout.includes('Invariant Bad is violated.') &&
+      !e.stdout.includes('recipe_ok'));
+  }
 
-test('replay controller + Board + event-bus journal, including a rejected round', async t => {
+  // The real proof port must also check the exact changed module, not just
+  // accept a successful image entrypoint or a candidate-supplied script.
+  const git = async (...args) => (await promisify(execFile)('git', ['-C', root, '-c', 'user.name=fixture',
+    '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args])).stdout.trim();
+  await git('init', '-q'); await git('add', '.'); await git('commit', '-qm', 'base');
+  const base_sha = await git('rev-parse', 'HEAD');
+  const journal = await mkdtemp(join(tmpdir(), 'tlc-proof-journal-'));
+  t.after(() => rm(journal, { recursive: true, force: true }));
+  const source = await readFile(join(dir, 'Counter.tla'), 'utf8');
+  const profile = { checks: [{ image, l1Profile: 'tla-node', timeoutMs: 20000 }] };
+  for (const value of [1, 2]) {
+    await writeFile(join(dir, 'Counter.tla'), source.replace("n' = 1", `n' = ${value} \\* submitted change`));
+    await git('add', '.'); await git('commit', '-qm', `candidate ${value}`);
+    const binding = { worktree: root, task_id: '10', base_sha, candidate_sha: await git('rev-parse', 'HEAD') };
+    const run = () => mandatoryProof(binding, profile, { git, journal });
+    if (value === 2) await assert.rejects(run(), /tlc_runner_failed/);
+    else {
+      const receipt = await run();
+      assert.deepEqual(receipt.required, ['tlc']);
+      assert.equal(verifyMandatoryProof(receipt, binding), true);
+    }
+  }
+}
+
+async function replayJournal(t) {
   const dir = await mkdtemp(join(tmpdir(), 'controller-trace-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const bus = createEventBus({ stateDir: dir, socketPath: null });
@@ -128,7 +135,7 @@ test('replay controller + Board + event-bus journal, including a rejected round'
     });
   }
   if (!configured) await assert.rejects(validateTrace(journal, { engine: 'tlc' }), /TLA_TOOLS_JAR/);
-});
+}
 
 test('empty, malformed and unrelated journals are not conformance evidence', async () => {
   for (const input of ['', '\n', '{', 'null', '{}', '{"role":"daemon","kind":"tick"}']) {

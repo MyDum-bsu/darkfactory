@@ -948,6 +948,9 @@ test('specs/tla/check.mjs: green base and 5/5 mutants by exact invariant name', 
     [join(new URL('..', import.meta.url).pathname, 'specs', 'tla', 'check.mjs')],
     { timeout: 60_000 });
   assert.match(stdout, /5\/5 mutants caught/);
+  assert.deepEqual([...stdout.matchAll(/^(\w+) base: OK$/gm)].map(m => m[1]),
+    ['ControllerProtocol', 'OwnerTwin', 'OwnerPreview', 'RecoveryAudit', 'V14Activation', 'CanonDelivery']);
+  assert.equal([...stdout.matchAll(/^mutant: OK \(exit 12, \w+\)/gm)].length, 29);
 });
 
 function ownerAnswers(x) {
