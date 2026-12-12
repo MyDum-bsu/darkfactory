@@ -27,7 +27,52 @@ test('mutation: only changed code tokens count; four of five killed is sufficien
     });
     assert.equal(report.total, 5); assert.equal(report.killed, kills);
     assert.equal(report.ok, kills >= 4);
+    assert.equal(report.executed, Math.min(5, kills + 2));
+    assert.equal(report.results.length, runs.length);
+    assert.equal(report.skipped, 5 - runs.length);
+    assert.equal(report.killRate, report.skipped ? null : kills / 5);
   }
+});
+
+test('mutation: threshold stop drains every started check, including faults, and preserves exact 80%', async () => {
+  const { evaluateMutationGate } = await import(gate);
+  const { summarizeMandatoryProofFailure, verifyMandatoryProof } = await import('./mandatory-proof.mjs');
+  const subject = { files, riskLevel: 'high', concurrency: 2 };
+  for (const fault of [false, true]) {
+    const delayed = Promise.withResolvers();
+    let started = 0, ended = 0;
+    const gateResult = evaluateMutationGate(subject, async ({ mutant }) => {
+      if (!mutant) return { exit: 0, passed: 1 };
+      const i = ++started;
+      if (i === 1) await delayed.promise;
+      if (i === 3) setImmediate(() => delayed.resolve());
+      ended++;
+      return i === 1 && fault ? { exit: 137 } : { exit: 0, passed: 1 };
+    });
+    if (fault) await assert.rejects(gateResult, /mutation_run_invalid/);
+    else {
+      const report = await gateResult;
+      assert.equal(report.ok, false);
+      assert.equal(report.reason, 'mutation_threshold_unreachable');
+      assert.equal(report.skipped, 2);
+      const { mutation } = summarizeMandatoryProofFailure({ mutation: report });
+      assert.equal(mutation.rate, null);
+      assert.equal(mutation.executed, 3);
+      assert.equal(mutation.survivingByFile[0].surviving, 3);
+      const receipt = { ok: true, sha: 'a'.repeat(40), base_sha: 'b'.repeat(40) };
+      const proof = { ...receipt, plan: { high: true, changedPaths: ['a.mjs'] }, required: ['crap', 'mutation'],
+        crap: { ...receipt, functions: [] }, mutation: { ...report, ...receipt, killed: 4 } };
+      assert.equal(verifyMandatoryProof(proof, { ...receipt, candidate_sha: receipt.sha }), false);
+    }
+    assert.equal(started, 3);
+    assert.equal(ended, started);
+  }
+  let count = 0;
+  const full = await evaluateMutationGate(subject, async ({ mutant }) => !mutant || ++count === 1
+    ? { exit: 0, passed: 1 } : { exit: 1, assertionFailure: true });
+  assert.equal(full.ok, true);
+  assert.equal(full.executed, 5);
+  assert.equal(full.killRate, 0.8);
 });
 
 test('mutation: no baseline, no mutants or a runner failure cannot yield a passing kill rate', async () => {
@@ -62,11 +107,17 @@ test('L1 gate jobs measure a pinned tree and run changed mutants against the act
   const job = { worktree, journal, base_sha, candidate_sha: await git('rev-parse', 'HEAD'), task_id: '62581',
     image: `sha256:${'a'.repeat(64)}`, tests: ['gate.test.mjs'], timeoutMs: 10000 };
   await writeFile(join(worktree, path), 'not the submitted bytes');
+  const checkouts = [], containers = new Set();
   const execDocker = async (bin, args) => {
     assert.equal(bin, 'docker');
     if (args[0] === 'info') return { stdout: '["name=rootless"]' };
     if (args[0] === 'rm') return { stdout: '' };
     assert.equal(args[0], 'run'); assert.ok(args.includes('--network=none'));
+    assert.ok(args.includes('--read-only'));
+    const name = args[args.indexOf('--name') + 1];
+    assert.ok(name && !containers.has(name));
+    containers.add(name);
+    checkouts.push(args.find(arg => arg.endsWith(',dst=/candidate,readonly')));
     const mount = args.find(arg => arg.endsWith(',dst=/candidate,readonly'));
     const cwd = mount.slice('type=bind,src='.length, mount.indexOf(',dst='));
     const argv = args.slice(args.indexOf(job.image) + 1);
@@ -89,8 +140,17 @@ test('L1 gate jobs measure a pinned tree and run changed mutants against the act
   assert.equal(red.crap.functions.find(f => f.name === 'costly').crap, 42);
   await git('rm', 'uncovered.mjs'); await git('commit', '-qm', 'remove uncovered branch');
   const fixed = { ...job, candidate_sha: await git('rev-parse', 'HEAD') };
+  checkouts.length = 0;
+  await mkdir(join(root, 'node_modules'));
+  profile.checks[0].mounts = [{ from: join(root, 'node_modules'), to: '/candidate/pkg/node_modules' }];
   const green = await prove(fixed);
+  assert.equal(checkouts.length, 3, 'coverage, independent baseline, and the mutant');
+  assert.equal(new Set(checkouts).size, 1, 'one exact checkout per proof job');
+  assert.ok(!existsSync(checkouts[0].split('src=')[1].split(',dst=')[0]), 'checkout is private to the job');
   assert.equal(verifyMandatoryProof(green, fixed), true);
+  for (const change of [{ executed: 0 }, { skipped: 1 }, { results: [] }, { results: [{ killed: false }] }]) {
+    assert.equal(verifyMandatoryProof({ ...green, mutation: { ...green.mutation, ...change } }, fixed), false);
+  }
   assert.equal(verifyMandatoryProof(green, job), false);
   assert.deepEqual(green.required, ['crap', 'mutation']);
   assert.ok(green.mutation.evidence.every(e => e.file.includes(fixed.candidate_sha)));

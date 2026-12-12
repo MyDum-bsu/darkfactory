@@ -2,12 +2,11 @@
 // Job: {worktree, base_sha, candidate_sha, task_id, journal, image, timeoutMs,
 // tests: ["relative.test.mjs"], mounts?: <approved offlineDockerRunner mounts>}.
 import { execFile, execFileSync } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { analyzeBlastRadius } from './blast-radius.mjs';
-import { offlineDockerRunner, unpackExact } from './runtime.mjs';
+import { withOfflineCandidate } from './runtime.mjs';
 
 const exec = promisify(execFile);
 const sha = /^[0-9a-f]{40}$/;
@@ -144,10 +143,10 @@ function baseLegacyComplexityByName(file) {
   return out;
 }
 
-export async function evaluateCrapGate({ files }, run) {
+export async function evaluateCrapGate({ files }, run, inspect = inspectEditedJs) {
   const changed = files.flatMap(file => {
     const legacy = baseLegacyComplexityByName(file);
-    return inspectEditedJs(file).functions.map(f => {
+    return inspect(file).functions.map(f => {
       const legacyBaseComplexity = legacy.get(f.name);
       return { path: file.path, ...f, ...(legacyBaseComplexity !== undefined ? { legacyBaseComplexity } : {}) };
     });
@@ -283,7 +282,11 @@ async function diffSubject(job, root) {
 
 // Only the trusted operator supplies the job, image and test list. Actual test
 // execution always goes through the same rootless, read-only L1 Docker runner.
-export async function runGateJob(job, evaluate, options) {
+export function runGateJob(job, evaluate, options) {
+  return withGateJob(job, options, measure => measure(evaluate));
+}
+
+export async function withGateJob(job, options, use) {
   if (!job || !sha.test(job.base_sha) || !sha.test(job.candidate_sha) ||
       !/^[1-9]\d*$/.test(job.task_id) || !isAbsolute(job.worktree ?? '') || !isAbsolute(job.journal ?? '') ||
       !/^sha256:[a-f0-9]{64}$/.test(job.image) || !Number.isSafeInteger(job.timeoutMs) ||
@@ -293,51 +296,53 @@ export async function runGateJob(job, evaluate, options) {
   nodeTestArgv(job.tests);
   const rel = relative(await realpath(job.worktree), await realpath(job.journal));
   if (!rel.startsWith(`..${sep}`) && rel !== '..') fail('gate_journal_inside_candidate');
-  const scratch = await mkdtemp(join(tmpdir(), 'shima-'));
-  try {
-    const root = join(scratch, 'candidate');
-    await mkdir(root);
-    await unpackExact(job.worktree, job.candidate_sha, join(scratch, 'tree.tar'), root);
+  return withOfflineCandidate(job, options, async (root, check) => {
     const subject = await diffSubject(job, root);
-    const check = offlineDockerRunner(job.journal, options);
-    const evidence = [];
-    let baselineMs = null;
-    const gate = await evaluate(subject, async request => {
-      const isMutant = request?.mutant !== undefined;
-      const timeoutMs = isMutant && baselineMs !== null
-        ? Math.min(job.timeoutMs, Math.max(20_000, Math.ceil(baselineMs * 5)))
-        : job.timeoutMs;
-      const startedAt = Date.now();
-      const result = await check(job, { l1Profile: job.l1Profile ?? 'node', check: {
-        cwd: '.', image: job.image, timeoutMs, mounts: job.mounts,
-        argv: nodeTestArgv(job.tests, request),
-      } });
-      const elapsedMs = Date.now() - startedAt;
-      if (result.sha !== job.candidate_sha) fail('gate_subject_mismatch');
-      evidence.push(result.evidence);
-      if (!isMutant && (result.timedOut === true || result.oomKilled === true)) {
-        fail('gate_sandbox_failed');
-      }
-      const mutantHungOrOom = isMutant && (
-        result.timedOut === true ||
-        result.oomKilled === true
-      );
-      if (mutantHungOrOom) return { exit: 1, assertionFailure: true, killedByTimeout: true };
-      if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
-      const reportSource = typeof result.stdout === 'string'
-        ? result.stdout
-        : await readFile(join(job.journal, result.evidence.file), 'utf8');
-      const lastLine = reportSource.trimEnd().split('\n').at(-1) ?? '';
-      if (!lastLine) fail('gate_report_missing');
-      let report;
-      try { report = JSON.parse(lastLine); } catch { fail('gate_report_invalid'); }
-      if (!isMutant && result.evidence.exit === 0 && baselineMs === null) baselineMs = Math.max(1000, elapsedMs);
-      return { ...report, exit: result.evidence.exit };
-    });
-    return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+    const parsed = new Map();
+    const inspect = file => {
+      if (!parsed.has(file)) parsed.set(file, inspectEditedJs(file));
+      return parsed.get(file);
+    };
+    return use(evaluate => measureGate(job, subject, evaluate, check, inspect));
+  });
+}
+
+async function measureGate(job, subject, evaluate, check, inspect) {
+  const evidence = [];
+  let baselineMs = null;
+  const gate = await evaluate(subject, async request => {
+    const isMutant = request?.mutant !== undefined;
+    const timeoutMs = isMutant && baselineMs !== null
+      ? Math.min(job.timeoutMs, Math.max(20_000, Math.ceil(baselineMs * 5)))
+      : job.timeoutMs;
+    const startedAt = Date.now();
+    const result = await check({ l1Profile: job.l1Profile ?? 'node', check: {
+      cwd: '.', image: job.image, timeoutMs, mounts: job.mounts,
+      argv: nodeTestArgv(job.tests, request),
+    } });
+    const elapsedMs = Date.now() - startedAt;
+    if (result.sha !== job.candidate_sha) fail('gate_subject_mismatch');
+    evidence.push(result.evidence);
+    if (!isMutant && (result.timedOut === true || result.oomKilled === true)) {
+      fail('gate_sandbox_failed');
+    }
+    const mutantHungOrOom = isMutant && (
+      result.timedOut === true ||
+      result.oomKilled === true
+    );
+    if (mutantHungOrOom) return { exit: 1, assertionFailure: true, killedByTimeout: true };
+    if (![0, 1].includes(result.evidence.exit)) fail('gate_sandbox_failed');
+    const reportSource = typeof result.stdout === 'string'
+      ? result.stdout
+      : await readFile(join(job.journal, result.evidence.file), 'utf8');
+    const lastLine = reportSource.trimEnd().split('\n').at(-1) ?? '';
+    if (!lastLine) fail('gate_report_missing');
+    let report;
+    try { report = JSON.parse(lastLine); } catch { fail('gate_report_invalid'); }
+    if (!isMutant && result.evidence.exit === 0 && baselineMs === null) baselineMs = Math.max(1000, elapsedMs);
+    return { ...report, exit: result.evidence.exit };
+  }, inspect);
+  return { ...gate, base_sha: job.base_sha, sha: job.candidate_sha, evidence };
 }
 
 export async function gateCli(evaluate) {

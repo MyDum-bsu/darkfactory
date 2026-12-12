@@ -21,20 +21,24 @@ registerHooks({ load(url, context, next) {
 } });`;
 }
 
-export async function evaluateMutationGate({ files, riskLevel, concurrency = 1 }, run) {
+export async function evaluateMutationGate({ files, riskLevel, concurrency = 1 }, run, inspect = inspectEditedJs) {
   if (!['high', 'medium', 'low'].includes(riskLevel)) throw new Error('mutation_risk_invalid');
   const empty = { total: 0, killed: 0, killRate: null };
   if (riskLevel !== 'high') return { ok: true, ...empty, reason: 'not_high_risk' };
-  const mutants = files.flatMap(file => inspectEditedJs(file).mutants);
+  const mutants = files.flatMap(file => inspect(file).mutants);
   if (!mutants.length) return { ok: false, ...empty, reason: 'no_applicable_mutants' };
   const baseline = await run({});
   if (baseline.exit !== 0 || !(baseline.passed > 0)) throw new Error('mutation_baseline_failed');
   const workers = Math.max(1, Math.min(Number.isSafeInteger(concurrency) ? concurrency : 1, mutants.length));
   const results = new Array(mutants.length);
   let next = 0;
-  let failed = null;
+  let failed = false, failure;
+  let survivors = 0;
+  const total = mutants.length;
   const worker = async () => {
-    while (failed === null) {
+    // At >20% confirmed survivors, even killing every remaining mutant
+    // cannot pass. Drain started runs. No success can be short-circuited.
+    while (!failed && survivors * 5 <= total) {
       const index = next++;
       if (index >= mutants.length) return;
       const mutant = mutants[index];
@@ -43,16 +47,24 @@ export async function evaluateMutationGate({ files, riskLevel, concurrency = 1 }
         const killed = outcome.exit === 1 && (outcome.assertionFailure === true || outcome.killedByTimeout === true);
         if (!killed && !(outcome.exit === 0 && outcome.passed > 0)) throw new Error('mutation_run_invalid');
         results[index] = { ...mutant, killed };
+        if (!killed) survivors++;
       } catch (error) {
-        if (failed === null) failed = error;
+        if (!failed) failure = error;
+        failed = true;
         return;
       }
     }
   };
   await Promise.all(Array.from({ length: workers }, worker));
-  if (failed !== null) throw failed;
-  const total = results.length, killed = results.filter(m => m.killed).length;
-  return { ok: killed * 5 >= total * 4, total, killed, killRate: killed / total, results };
+  if (failed) throw failure;
+  const executed = Math.min(next, total);
+  const killed = executed - survivors;
+  results.length = executed; // assigned contiguously, all in-flight calls settled
+  const counts = { total, executed, skipped: total - executed, killed, results };
+  if (executed < total) {
+    return { ...counts, ok: false, killRate: null, reason: 'mutation_threshold_unreachable' };
+  }
+  return { ...counts, ok: killed * 5 >= total * 4, killRate: killed / total };
 }
 
 if (import.meta.main) await gateCli(evaluateMutationGate);

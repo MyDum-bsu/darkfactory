@@ -261,7 +261,7 @@ export function isAllowedCandidateNodeModulesTarget(to) {
   return segments.at(-1) === 'node_modules';
 }
 
-async function sandboxExtras(recipe, source) {
+async function sandboxExtras(recipe, source, created) {
   const args = [];
   for (const { from, to } of recipe.mounts ?? []) {
     if (!isAbsolute(from ?? '') || await realpath(from) !== from || !(await lstat(from)).isDirectory()) {
@@ -285,7 +285,17 @@ async function sandboxExtras(recipe, source) {
         }
       }
       if (await realpath(inside) !== inside) throw new Error('Dependency mount target crosses a symlink');
-      await mkdir(join(inside, 'node_modules'));
+      const target = join(inside, 'node_modules');
+      if (created?.has(target)) {
+        if (await realpath(target) !== target || !(await lstat(target)).isDirectory()) {
+          throw new Error('Dependency mount target changed');
+        }
+      } else {
+        // Never reuse a directory from the candidate. Only the trusted
+        // preparation of this particular checkout can mint a mount point.
+        await mkdir(target);
+        created?.add(target);
+      }
       args.push('--mount', `type=bind,src=${from},dst=${to},readonly`);
     } else {
       throw new Error('An operator dependency mount is outside the allowlist');
@@ -414,7 +424,36 @@ async function resolveRunnerL1(recipe, l1Explicit, l1Default, execDocker) {
   return undefined;
 }
 
-export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) {
+async function withExactTree(handoff, use) {
+  const scratch = await mkdtemp(join(tmpdir(), 'board-check-'));
+  try {
+    const source = join(scratch, 'candidate');
+    await mkdir(source);
+    // Only the read-only mount is traversable to the mapped container UID.
+    await chmod(source, 0o755);
+    await unpackExact(handoff.worktree, handoff.candidate_sha, join(scratch, 'candidate.tar'), source);
+    return await use(source);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+// A proof job owns exactly one verified checkout. No path received from
+// a worker, card, recipe or CLI option can substitute for the Git archive.
+export async function withOfflineCandidate(job, options, use) {
+  const pinned = Object.freeze({ ...job });
+  if (!SHA.test(pinned.candidate_sha)) throw new Error('Local runner requires a full SHA');
+  return withExactTree(pinned, source => {
+    const run = dockerRunner(pinned.journal, options, { source, created: new Set() });
+    return use(source, profile => run(pinned, profile));
+  });
+}
+
+export function offlineDockerRunner(journal, options) {
+  return dockerRunner(journal, options);
+}
+
+function dockerRunner(journal, { beforeEffect, execDocker } = {}, prepared) {
   return async (handoff, profile) => {
     const dockerExec = execDocker ?? exec;
     const recipe = checkCommand(profile.check ?? {});
@@ -447,16 +486,9 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
     const effective = l1 === undefined ? recipe
       : { ...recipe, env: { ...l1.defaultEnv, ...recipe.env } };
 
-    const scratch = await mkdtemp(join(tmpdir(), 'board-check-'));
-    const name = `board-check-${randomUUID()}`;
-    try {
-      const archive = join(scratch, 'candidate.tar');
-      const source = join(scratch, 'candidate');
-      await mkdir(source);
-      // The scratch parent stays private; only the mounted checkout is traversable to the mapped UID.
-      await chmod(source, 0o755);
-      await unpackExact(handoff.worktree, handoff.candidate_sha, archive, source);
-      const extras = await sandboxExtras(effective, source);
+    const launch = async source => {
+      const name = `board-check-${randomUUID()}`;
+      const extras = await sandboxExtras(effective, source, prepared?.created);
       const args = ['run', '--name', name, '--pull=never', '--network=none', '--read-only',
         '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=65534:65534',
         '--pids-limit=256', '--memory=2g', '--memory-swap=2g', '--cpus=2',
@@ -514,9 +546,8 @@ export function offlineDockerRunner(journal, { beforeEffect, execDocker } = {}) 
         ...(oomKilled ? { oomKilled: true } : {}),
         evidence: { file, sha256: createHash('sha256').update(output).digest('hex'), exit },
       };
-    } finally {
-      await rm(scratch, { recursive: true, force: true });
-    }
+    };
+    return prepared ? launch(prepared.source) : withExactTree(handoff, launch);
   };
 }
 

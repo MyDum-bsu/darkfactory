@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
-import { evaluateCrapGate, isAnalyzableJsPath, nodeTestArgv, runGateJob } from './crap-gate.mjs';
+import { evaluateCrapGate, isAnalyzableJsPath, nodeTestArgv, withGateJob } from './crap-gate.mjs';
 import { evaluateL3VisualGate } from './l3-visual-gate.mjs';
 import { evaluateMutationGate } from './mutation-gate.mjs';
 import { needsPanel } from './review-panel.mjs';
@@ -143,17 +143,16 @@ export async function mandatoryProof(binding, profile, io) {
     const job = { ...binding, image: recipe?.image, mounts: recipe?.mounts, timeoutMs: recipe?.timeoutMs,
       l1Profile: recipe?.l1Profile ?? profile.l1Profile, journal: io.journal, tests: await approvedTests(profile, binding, io.git, plan, recipe) };
     proof.required.push('crap');
-    proof.crap = await runGateJob(job, evaluateCrapGate, io);
-    if (plan.high) {
-      proof.required.push('mutation');
-      if (proof.crap.ok) {
-        const concurrency = Number.isSafeInteger(io?.mutationConcurrency) && io.mutationConcurrency >= 1 && io.mutationConcurrency <= 4
-          ? io.mutationConcurrency
-          : resolveMutationConcurrency();
-        proof.mutation = await runGateJob(job, (subject, run) =>
-          evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency }, run), io);
-      }
-    }
+    if (plan.high) proof.required.push('mutation');
+    await withGateJob(job, io, async measure => {
+      proof.crap = await measure(evaluateCrapGate);
+      if (!plan.high || !proof.crap.ok) return;
+      const concurrency = Number.isSafeInteger(io?.mutationConcurrency) && io.mutationConcurrency >= 1 && io.mutationConcurrency <= 4
+        ? io.mutationConcurrency
+        : resolveMutationConcurrency();
+      proof.mutation = await measure((subject, run, inspect) =>
+        evaluateMutationGate({ ...subject, riskLevel: 'high', concurrency }, run, inspect));
+    });
   }
   const models = plan.changedPaths.filter(p => p.endsWith('.tla'));
   if (models.length) {
@@ -244,7 +243,11 @@ export function summarizeMandatoryProofFailure(proof) {
     const killed = Number.isSafeInteger(proof.mutation.killed) ? proof.mutation.killed : 0;
     const total = Number.isSafeInteger(proof.mutation.total) ? proof.mutation.total : 0;
     const details = summarizeSurvivingMutants(proof.mutation.results);
-    out.mutation = { ok: false, killed, total, rate: total > 0 ? Number((killed / total).toFixed(3)) : 0, ...details };
+    const { executed, skipped, reason } = proof.mutation;
+    const progress = skipped > 0
+      ? { rate: null, executed, skipped, reason }
+      : { rate: total > 0 ? Number((killed / total).toFixed(3)) : 0 };
+    out.mutation = { ok: false, killed, total, ...progress, ...details };
   }
   if (proof?.tlc && proof.tlc.ok !== true) {
     out.tlc = { ok: false };
@@ -278,7 +281,12 @@ export function verifyMandatoryProof(proof, binding, profile) {
         (f.crap <= 30 || (Number.isSafeInteger(f.legacyBaseComplexity) && f.legacyBaseComplexity > 30 &&
           Number.isSafeInteger(f.complexity) && f.complexity <= f.legacyBaseComplexity + 2)));
       case 'mutation': return Number.isSafeInteger(r.total) && r.total > 0 && Number.isSafeInteger(r.killed) &&
-        r.killed <= r.total && 5 * r.killed >= 4 * r.total;
+        r.killed <= r.total && 5 * r.killed >= 4 * r.total &&
+        (r.executed === undefined || r.executed === r.total) && (r.skipped === undefined || r.skipped === 0) &&
+        r.reason !== 'mutation_threshold_unreachable' &&
+        (r.results === undefined || (Array.isArray(r.results) && r.results.length === r.total &&
+          r.results.filter(m => m?.killed === true).length === r.killed &&
+          r.results.filter(m => m?.killed === false).length === r.total - r.killed));
       case 'tlc': return Array.isArray(r.models) && models.every(model => r.models.some(m => m.model === model && m.ok === true && m.code === 0)) &&
         Array.isArray(r.mutants) && r.mutants.every(m => m.ok === true && m.code === 12 && m.invariant) &&
         models.every(model => JSON.stringify(r.mutants.filter(m => m.model === model).map(m => m.invariant)) ===
