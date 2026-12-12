@@ -8,6 +8,7 @@ import { loadOpsConfig } from './v2/config.mjs';
 import { createDelivery } from './v2/delivery.mjs';
 import { createPorts } from './v2/ports.mjs';
 import { openState } from './v2/state.mjs';
+import { bridge } from './v2/bridge.mjs';
 
 export function validHtml(html) {
   assert.ok(html.isWellFormed() && html.length <= 4096 && html.length > 0);
@@ -44,7 +45,7 @@ export async function fixture(t, env = {}) {
       from, id: 'cb' + update, data: button?.callback_data ?? button, message: structuredClone(message),
     } }),
     inbound: (thread, text) => ({ chat, message_id: ++counter, message_thread_id: thread,
-      date: time / 1000, is_topic_message: true, text }),
+      date: Math.floor(time / 1000), is_topic_message: true, text }),
     record(request, status = 'applied') {
       const { idempotencyKey, payloadDigest, actor } = request;
       receipts.set(idempotencyKey, { schema: 'darkfactory.ops.receipt.v1', idempotencyKey, payloadDigest, actor, status, ref: 'ref-1' });
@@ -135,8 +136,20 @@ export async function fixture(t, env = {}) {
     ctx.ports = createPorts(ctx);
     ctx.tg = createDelivery(ctx);
     f.ctx = ctx;
+    const app = bridge(ctx);
+    f.step = async (ms = 1200) => {
+      f.advance(ms);
+      return app.step();
+    };
+    f.message = name => [...messages.values()].find(m => m.message_thread_id === config.topics[name]);
     return ctx;
   }
   restart();
   return Object.assign(f, { config, source, routes, restart, path });
+}
+
+export function button(message, part) {
+  const row = message.reply_markup.inline_keyboard.flat().find(b => b.text.includes(part));
+  assert.ok(row, 'missing button ' + part);
+  return row;
 }

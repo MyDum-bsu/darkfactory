@@ -1,0 +1,178 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, button } from './v2-fixture.mjs';
+import { digest } from './v2/state.mjs';
+import { DEFAULT_MS } from './v2/needs-you-v2.mjs';
+
+function question(f, patch = {}, metadata = {}) {
+  const q = {
+    schema: 'darkfactory.operational.v1', kind: 'routing', question_id: 'q1', task_id: '8', attempt_id: 'a1',
+    epoch: 3, respondent: 'owner', created_at: f.now(), expires_at: f.now() + 3600_000,
+    checkpoint: { sha: 'a'.repeat(40), turn_seq: 2 },
+    prompt: 'Квота исчерпана. Что делать с задачей?', evidence: 'Очередь из трёх задач',
+    options: [{ id: 'hold', label: 'Отложить', tradeoff: 'Очередь подождёт до утра' },
+      { id: 'wait', label: 'Ждать квоту', tradeoff: 'Продолжим через час' }],
+    recommend: 'wait', policy: { reversible: true, max_cost_cents: 0, side_effects: [],
+      phase: 'pre_admission', delegation: 'D-108', policy_digest: 'f'.repeat(64), basis: 'Профиль без доплат' },
+    ...patch,
+  };
+  return { project: 'alpha', itemId: 'board:q1', version: 1, status: 'open', question: q, digest: digest(q), ...metadata };
+}
+
+async function show(f, row = question(f)) {
+  f.snapshot.telegramOps.questions = [row];
+  await f.step(0);
+  const m = f.message('decisions');
+  assert.ok(m);
+  return m;
+}
+
+const writes = f => f.all('owner-answer-port');
+
+test('owner-only, exact thread, original bot message, nonce and ID required before any effect', async t => {
+  const f = await fixture(t);
+  const m = await show(f);
+  await f.step();
+  const current = f.message('decisions');
+  const b = button(current, 'Отложить');
+  for (const from of [{ ...f.owner, id: 1 }, { ...f.owner, is_bot: true }, { id: String(f.owner.id) }, {}]) {
+    f.tap(m, b, from);
+  }
+  for (const fake of [{ chat: { ...m.chat, type: 'private' } }, { chat: { ...m.chat, id: 1 } },
+    { chat: { ...m.chat, is_forum: false } }, { from: f.owner }, { via_bot: f.bot },
+    { message_id: m.message_id + 1 }, { message_thread_id: 4 }, { is_topic_message: false }]) {
+    f.tap({ ...m, ...fake }, b);
+  }
+  for (const fake of ['allow', 'v2.forged.0', b.callback_data + '0', b.callback_data.replace(/1$/, '9')]) f.tap(m, fake);
+  await f.step();
+  assert.equal(writes(f).length, 0);
+  assert.ok(f.all('answerCallbackQuery').every(c => c.body.text.startsWith('🛑')));
+  f.tap(current, b);
+  f.tap(current, button(current, 'Ждать'));
+  await f.step();
+  assert.equal(writes(f).length, 1);
+  const { payload, actor } = writes(f)[0].body;
+  assert.equal(actor, 'owner');
+  assert.deepEqual(payload, { itemId: 'board:q1', questionId: 'q1', project: 'alpha', taskId: '8',
+    expectedVersion: 1, expectedDigest: f.snapshot.telegramOps.questions[0].digest, choice: 'hold',
+    attemptId: 'a1', epoch: 3, respondent: 'owner', expiresAt: f.snapshot.telegramOps.questions[0].question.expires_at,
+    checkpoint: { sha: 'a'.repeat(40), turn_seq: 2 } });
+  assert.match(f.message('decisions').text, /✅ Подтверждено · Отложить/);
+  f.restart();
+  f.tap(m, b);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 1);
+  assert.equal(f.all('sendMessage').filter(c => c.body.message_thread_id === m.message_thread_id).length, 1);
+});
+
+test('D-108 starts at confirmed delivery, countdown is native, restart keeps the deadline', async t => {
+  const f = await fixture(t);
+  const row = question(f);
+  f.snapshot.telegramOps.questions = [row];
+  f.intercept = ({ method }, reply) => {
+    if (method !== 'sendMessage') return;
+    reply({ ok: false, error_code: 429, parameters: { retry_after: 180 } }, 429);
+    return true;
+  };
+  await f.step(0);
+  assert.equal(f.messages.size, 0);
+  f.intercept = null;
+  await f.step(180_000);
+  const delivered = f.now();
+  const m = f.message('decisions');
+  assert.equal(m.reply_markup.inline_keyboard[0][0].text, 'Ждать квоту (Recommended)');
+  assert.match(m.text, /Очередь подождёт до утра/);
+  await f.step();
+  assert.match(f.message('decisions').text, new RegExp(`<tg-time unix="${(delivered + DEFAULT_MS) / 1000}" format="r">`));
+  await f.step(DEFAULT_MS - 1201);
+  assert.equal(writes(f).length, 0);
+  f.restart();
+  await f.step(1);
+  assert.equal(writes(f).length, 1);
+  const request = writes(f)[0].body;
+  assert.equal(request.actor, 'owner_twin');
+  assert.equal(request.payload.choice, 'wait');
+  assert.deepEqual(request.payload.defaultAudit, { deliveredAt: delivered, dueAt: f.now(),
+    basis: 'Профиль без доплат', policy: 'D-108' });
+  await f.step(1200);
+  assert.match(f.message('decisions').text, /owner_twin · D-108/);
+  assert.match(f.message('decisions').text, /Доставка 10:03 UTC · автовыбор 10:23 UTC/);
+  f.restart();
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 1);
+});
+
+test('Red Stops, unproven authority, signed questions, stale TTL and manual-only policy never default', async t => {
+  const f = await fixture(t);
+  const policy = question(f).question.policy;
+  const patches = [
+    { prompt: 'git push origin main' }, { prompt: 'Merge to production' }, { prompt: 'Запушить ветку' },
+    { evidence: 'Удалить данные' }, { prompt: 'Запросить доступ' }, { prompt: 'Budget $6' },
+    { policy: { ...policy, max_cost_cents: 501 } }, { policy: { ...policy, reversible: false } },
+    { policy: { ...policy, side_effects: ['delete'] } }, { redStop: true }, { schema: 'darkfactory.question.v1' },
+    { kind: 'release' }, { kind: 'scope_expansion' }, { kind: 'product' }, { kind: 'unknown' },
+  ];
+  f.snapshot.telegramOps.questions = patches.map((p, i) => question(f, { question_id: 'q' + i, ...p }, { itemId: 'board:' + i }));
+  await f.step(0);
+  for (let i = 1; i < patches.length; i++) await f.step();
+  assert.equal(f.messages.size, patches.length);
+  for (const m of f.messages.values()) {
+    assert.match(m.text, /Red Stop|подпись/);
+    assert.deepEqual(m.reply_markup.inline_keyboard, []);
+  }
+  f.snapshot.telegramOps.questions.push(question(f, { question_id: 'manual',
+    policy: { ...policy, delegation: 'manual' } }, { itemId: 'manual' }));
+  f.snapshot.telegramOps.questions.push(question(f, { question_id: 'expired',
+    expires_at: f.now() + 500 }, { itemId: 'expired' }));
+  await f.step(60_000);
+  await f.step(DEFAULT_MS + 1);
+  assert.equal(writes(f).length, 0);
+  assert.ok([...f.messages.values()].some(m => m.text.includes('Только ваш выбор')));
+});
+
+test('fresh snapshot rejects changed checkpoint and missing capability, never sends to legacy batch', async t => {
+  for (const change of ['checkpoint', 'write', 'expiry', 'malformed', 'closed', 'duplicate', 'kill', 'board']) {
+    const f = await fixture(t);
+    await show(f);
+    await f.step();
+    const m = f.message('decisions');
+    const row = f.snapshot.telegramOps.questions[0];
+    if (change === 'checkpoint') {
+      row.question.checkpoint.turn_seq++;
+      row.digest = digest(row.question);
+    }
+    if (change === 'write') f.snapshot.ownerWriteEnabled = false;
+    if (change === 'expiry') f.advance(3600_001);
+    if (change === 'malformed') row.question.options[0].label = 'Скрытая подмена';
+    if (change === 'closed') row.status = 'answered';
+    if (change === 'duplicate') f.snapshot.telegramOps.questions.push(row);
+    if (change === 'kill') f.snapshot.killSwitch = true;
+    if (change === 'board') f.snapshot.boardStatus.ok = false;
+    f.tap(m, button(m, 'Ждать'));
+    await f.step();
+    assert.equal(writes(f).length, 0, change);
+    assert.equal(f.all('answer-batch').length, 0);
+  }
+});
+
+test('Herdr resolves the same card and a legacy row is useful but read-only', async t => {
+  const f = await fixture(t);
+  const row = question(f);
+  const m = await show(f, row);
+  row.status = 'answered';
+  row.resolution = { ref: 'herdr-4', actor: 'owner' };
+  await f.step(16_000);
+  assert.match(f.message('decisions').text, /Уже решено · owner · herdr-4/);
+  f.tap(m, button(m, 'Ждать'));
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+  const ro = await fixture(t);
+  ro.snapshot.needsYou = [{ id: 'row', project: 'alpha', taskId: '1', kind: 'question', prompt: 'Выбрать окно?',
+    options: ['Ночью', 'Утром'], action: { type: 'answer', questionId: 'q', cli: 'private-command' } }];
+  delete ro.snapshot.telegramOps;
+  await ro.step(0);
+  const readonly = ro.message('decisions');
+  assert.match(readonly.text, /Только чтение/);
+  assert.doesNotMatch(readonly.text, /private-command/);
+  assert.deepEqual(readonly.reply_markup.inline_keyboard, []);
+});

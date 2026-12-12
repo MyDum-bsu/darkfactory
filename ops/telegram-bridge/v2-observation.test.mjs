@@ -1,0 +1,142 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture } from './v2-fixture.mjs';
+import { COOLDOWN } from './v2/alerts-dedup.mjs';
+import { projectAlerts } from './v2/alerts-dedup.mjs';
+
+function cockpit(f) {
+  f.snapshot.boardExplorer = { projects: [
+    { id: 'alpha', lanes: {
+      running: [{ id: 'r1', title: 'Сборка <i>*версии*</i>' }, { id: 'r2', title: 'Тесты' }],
+      ready: [{ id: 'queued' }],
+      completed: [{ id: 'historic', receiptSha: 'b'.repeat(40), updatedAt: new Date(f.now() - 3600_000).toISOString() }],
+    } },
+    { id: 'hilbert', lanes: { running: [{ id: 'p1', title: 'Personal' }], ready: [], completed: [] } },
+  ] };
+  const pass = { kind: 'l1_local', status: 'pass' };
+  f.snapshot.activeTrees = [
+    { repoId: 'alpha', taskId: 'r1', stages: [pass, { kind: 'l2_critic', status: 'fail' }] },
+    { repoId: 'alpha', taskId: 'r2', stages: [pass, { kind: 'l2_critic', status: 'pass' }] },
+  ];
+  f.snapshot.fleetTelemetry = { hosts: [{ host: 'first', memPct: 18, diskPct: 74, stale: false, alerts: [] }], anomalies: [] };
+  f.snapshot.models = { ok: true, models: [{ id: 'tier-a', quotaPct: 22, effectiveStatus: 'active' }] };
+  f.snapshot.hilbert_telemetry = { token: 'NEVER_RENDER' };
+}
+
+test('one cockpit and pin, authenticated updates, no churn, scoped metrics and no fake zeroes', async t => {
+  const f = await fixture(t);
+  cockpit(f);
+  await f.step(0);
+  const m = f.message('cockpit');
+  assert.match(m.text, /В работе 2.*Очередь 1.*Потоки 1/);
+  assert.match(m.text, /L1 ▰{8} 2\/2/);
+  assert.match(m.text, /L2 ▰{4}▱{4} 1\/2 · 🔴 1/);
+  assert.match(m.text, /диск 74%/);
+  assert.match(m.text, /22%.*bbbbbbbbb/);
+  assert.doesNotMatch(m.text, /NEVER_RENDER|hilbert|Personal|<i>|\*/);
+  assert.ok(m.disable_notification);
+  await f.step();
+  f.restart();
+  for (let i = 0; i < 8; i++) await f.step(16_000);
+  assert.equal(f.all('sendMessage').length, 1);
+  assert.equal(f.all('pinChatMessage').length, 1);
+  assert.equal(f.all('pinChatMessage')[0].body.message_id, m.message_id);
+  assert.equal(f.all('editMessageText').length, 0);
+  f.snapshot.boardExplorer.projects[0].lanes.ready.push({ id: 'second' });
+  delete f.snapshot.activeTrees;
+  await f.step(16_000);
+  assert.match(f.message('cockpit').text, /Очередь 2/);
+  assert.match(f.message('cockpit').text, /L1 нет данных/);
+  f.snapshot.ts = new Date(f.now() - 60_000).toISOString();
+  await f.step(16_000);
+  assert.match(f.message('cockpit').text, /Нет свежего снимка/);
+  delete f.snapshot.ts;
+  await f.step(16_000);
+  assert.equal(f.all('sendMessage').length, 1);
+  assert.ok(f.all('editMessageText').every(c => c.body.message_id === m.message_id));
+  assert.equal(f.all('getMe').length, 2);
+  assert.equal(f.all('getChat').length, 2);
+  assert.equal(f.all('setMyCommands').length, 0);
+});
+
+test('one incident across cooldown, flapping and restart, degraded/partial snapshots never resolve', async t => {
+  const f = await fixture(t);
+  const incident = { project: 'alpha', id: 'disk', severity: 'bad', status: 'open',
+    title: 'Заканчивается место', next: 'Проверьте кэш', proof: '92% & растёт' };
+  const room = f.snapshot.telegramOps;
+  room.incidents = [incident, incident];
+  await f.step(0);
+  const m = f.message('alerts');
+  assert.match(m.text, /🔴 Инцидент/);
+  assert.equal(m.disable_notification, false);
+  await f.step();
+  await f.step();
+  f.restart();
+  incident.proof = '94%';
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /92% &amp;/);
+  await f.step(COOLDOWN);
+  assert.match(f.message('alerts').text, /94%/);
+  room.incidents = [];
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🔴/);
+  room.incidentsComplete = true;
+  f.snapshot.boardStatus.ok = false;
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🔴/);
+  f.snapshot.boardStatus.ok = true;
+  room.incidents = [null];
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🔴/);
+  room.incidents = [];
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🟢 RESOLVED/);
+  room.incidents = [incident];
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🔴/);
+  incident.status = 'resolved';
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🟢 RESOLVED/);
+  assert.equal(f.all('sendMessage').filter(c => c.body.message_thread_id === m.message_thread_id).length, 1);
+  assert.equal(f.all('editMessageText').filter(c => c.body.message_id === m.message_id).length, 4);
+});
+
+test('real fleet anomaly recovers only from a fresh measurement of the same host', async t => {
+  const f = await fixture(t);
+  const fleet = f.snapshot.fleetTelemetry;
+  fleet.anomalies = [{ kind: 'disk_pressure', host: 'first', severity: 'warn', metric: 91, threshold: 85 }];
+  await f.step(0);
+  assert.match(f.message('alerts').text, /Диск заполнен/);
+  fleet.anomalies = [];
+  fleet.hosts = [{ host: 'other', stale: false, diskPct: 12 }];
+  await f.step(20_000);
+  fleet.hosts.push({ host: 'first', stale: true, diskPct: 10 });
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /Диск заполнен/);
+  fleet.hosts[1].stale = false;
+  await f.step(20_000);
+  assert.match(f.message('alerts').text, /🟢 RESOLVED/);
+});
+
+test('coalescing suppresses resolved backlogs, delivery budgets survive a restart', async t => {
+  const f = await fixture(t);
+  const room = f.snapshot.telegramOps;
+  room.incidents = Array.from({ length: 22 }, (_, i) => ({ id: 'i' + i, project: 'alpha', title: 'Сбой',
+    status: 'open', severity: 'warn', next: 'Проверить' }));
+  projectAlerts(f.ctx, f.snapshot);
+  room.incidents.at(-1).status = 'resolved';
+  projectAlerts(f.ctx, f.snapshot);
+  for (let i = 0; i < 22; i++) {
+    if (i === 10) f.restart();
+    f.advance(1200);
+    await f.ctx.tg.flush();
+  }
+  assert.equal(f.all('sendMessage').length, 16);
+  f.advance(60_000);
+  for (let i = 0; i < 10; i++) {
+    f.advance(1200);
+    await f.ctx.tg.flush();
+  }
+  assert.equal(f.all('sendMessage').length, 21);
+  assert.equal(f.ctx.state.dirty().length, 0);
+});

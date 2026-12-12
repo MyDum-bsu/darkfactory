@@ -110,6 +110,9 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
         log('delivery_unknown');
       }
     }
+    if (card.clockFor && card.posted === card.desired && card.offered?.binding !== card.clockFor) {
+      card.offered = { binding: card.clockFor, at: now() };
+    }
     state.save(card);
     return card;
   }

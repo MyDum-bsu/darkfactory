@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, chmodSync } from 'node:fs';
+import { join } from 'node:path';
+import { button, fixture } from './v2-fixture.mjs';
+import { digest } from './v2/state.mjs';
+
+function release(f, extra = {}) {
+  const plan = { target: 'factory', change: 'Добавлена проверка очереди',
+    smoke: 'Проверить /health', rollback: 'Вернуть предыдущий SHA' };
+  const commit = 'a'.repeat(40);
+  return { status: 'completed', source: 'board', project: 'alpha', taskId: '42', title: 'Проверка очереди',
+    completedAt: f.now(), sha: commit, verified: true, tests: ['node --test · 12 из 12'],
+    metrics: [{ name: 'Задержка', before: '80 мс', after: '35 мс' }], plan,
+    planDigest: digest({ project: 'alpha', taskId: '42', sha: commit, plan }), ...extra };
+}
+
+function run(f, extra = {}) {
+  return release(f, { source: 'astra', invocationId: 'inv-a', registeredInvocationId: 'inv-a',
+    runId: 'run-a', artifactDigest: 'c'.repeat(64), exitCode: 0, turnCompleted: true,
+    artifactsVerified: true, terminalFailure: false, ...extra });
+}
+
+async function boot(f) {
+  await f.step(0);
+  await f.step();
+  await f.step();
+}
+
+const releases = f => f.all('sendMessage').filter(c => c.body.message_thread_id === f.config.topics.shipped);
+
+test('Board receipt and verified Astra unify by subject, details and defer edit in place, D-109 requests the gate once', async t => {
+  const f = await fixture(t);
+  const r = release(f);
+  f.snapshot.telegramOps.releases = [r];
+  f.snapshot.boardExplorer = { channels: [{ name: 'alpha', tasks: [{ repoId: r.project, state: 'completed',
+    title: r.title, id: r.taskId, receiptSha: r.sha, updatedAt: new Date(f.now()).toISOString() }] }] };
+  f.config.astraFile = join(f.dir, 'astra');
+  writeFileSync(f.config.astraFile, JSON.stringify({ version: 2, runs: [run(f)] }), { mode: 0o600 });
+  await boot(f);
+  const first = f.message('shipped');
+  assert.match(first.text, /80 мс → 35 мс/);
+  assert.match(first.text, /<blockquote expandable>.*Изменение[\s\S]+Откат[\s\S]+12 из 12/);
+  assert.ok(first.disable_notification);
+  f.tap(first, button(first, 'Подробнее'));
+  await f.step();
+  assert.match(f.message('shipped').text.split('<blockquote')[0], /Проверить \/health/);
+  const showing = f.message('shipped');
+  f.tap(showing, button(showing, 'Отложить'));
+  await f.step();
+  assert.match(f.message('shipped').text, /Отложено/);
+  f.restart();
+  f.tap(first, button(first, 'Выкатить'));
+  await f.step(30 * 60_000);
+  assert.equal(f.all('cutover').length, 0);
+  const deferred = f.message('shipped');
+  f.tap(deferred, button(deferred, 'Вернуть'));
+  await f.step();
+  const current = f.message('shipped');
+  f.tap(current, button(current, 'Выкатить'));
+  f.tap(current, button(current, 'Выкатить'));
+  await f.step();
+  assert.equal(f.all('cutover').length, 1);
+  assert.deepEqual(f.all('cutover')[0].body.payload, { project: 'alpha', taskId: '42', action: 'request_cutover',
+    sha: r.sha, planDigest: r.planDigest, target: 'factory' });
+  assert.match(f.message('shipped').text, /Запрос выкатки/);
+  assert.match(f.message('shipped').text, /прод не подтверждён/);
+  assert.equal(releases(f).length, 1);
+  assert.equal(f.message('shipped').message_id, first.message_id);
+});
+
+test('Astra requires final invocation, successful exit, turn and artifact validation, no status-only sends', async t => {
+  const f = await fixture(t);
+  f.config.astraFile = join(f.dir, 'astra');
+  const record = run(f, { taskId: undefined, plan: null });
+  function write(data) {
+    writeFileSync(f.config.astraFile, JSON.stringify({ version: 2, runs: [data] }), { mode: 0o600 });
+  }
+  write(record);
+  chmodSync(f.config.astraFile, 0o644);
+  await boot(f);
+  chmodSync(f.config.astraFile, 0o600);
+  for (const invalid of [{ turnCompleted: false }, { terminalFailure: true }, { exitCode: 1 }, { status: 'running' },
+    { artifactsVerified: false }, { artifactDigest: 'missing' }, { invocationId: 'stale' }]) {
+    write({ ...record, ...invalid });
+    await f.step(16_000);
+  }
+  assert.equal(releases(f).length, 0);
+  write(record);
+  await f.step(16_000);
+  await f.step();
+  f.restart();
+  await f.step(16_000);
+  assert.equal(releases(f).length, 1);
+  assert.match(f.message('shipped').text, /Astra/);
+  assert.match(f.message('shipped').text, /Артефакт/);
+  assert.ok(!JSON.stringify(f.message('shipped')).includes('Выкатить'));
+});
+
+test('no historic flood, no fake metrics, Board without a signed cutover plan remains inspectable', async t => {
+  const f = await fixture(t);
+  const tasks = [{ id: 'one', repoId: 'alpha', updatedAt: new Date(f.now() - 10000).toISOString(),
+    receiptSha: 'b'.repeat(40), state: 'completed' }, { id: 'two', repoId: 'alpha', state: 'done' }];
+  f.snapshot.boardExplorer = { channels: [{ tasks }] };
+  await boot(f);
+  assert.equal(releases(f).length, 0);
+  tasks.push({ id: 'three', repoId: 'alpha', receiptSha: 'e'.repeat(40), title: 'Архив', state: 'completed' });
+  await f.step(16_000);
+  assert.equal(releases(f).length, 1);
+  const m = f.message('shipped');
+  assert.match(m.text, /нет замеров/);
+  assert.match(m.text, /eeeeeeeeee/);
+  assert.match(m.text, /Квитанции тестов не переданы/);
+  assert.ok(!JSON.stringify(m).includes('Выкатить'));
+});
+
+test('fresh gate rejects a different build or mutated rollback, including after restart', async t => {
+  const f = await fixture(t);
+  const r = release(f);
+  f.snapshot.telegramOps.releases = [r];
+  await boot(f);
+  const first = f.message('shipped');
+  f.restart();
+  r.plan.rollback = 'Другой план';
+  f.tap(first, button(first, 'Выкатить'));
+  await f.step();
+  assert.equal(f.all('cutover').length, 0);
+  assert.match(f.message('shipped').text, /Условия изменились/);
+});
+
+test('quiet window persists pending releases overnight and never delays owner questions or critical alerts', async t => {
+  const f = await fixture(t, { TELEGRAM_OPS_QUIET_HOURS: '23-11' });
+  f.snapshot.telegramOps.releases = [release(f)];
+  f.snapshot.telegramOps.incidents = [{ project: 'alpha', id: 'gate', severity: 'bad', status: 'open',
+    title: 'Отказ', next: 'Проверить' }];
+  await boot(f);
+  assert.ok(f.message('alerts'));
+  f.restart();
+  await f.step(10_000);
+  assert.equal(releases(f).length, 0);
+  await f.step(3600_000);
+  await f.step();
+  assert.equal(releases(f).length, 1);
+});
