@@ -267,6 +267,7 @@ const CONTROLLER_SENSITIVE_ENV = new Set([
   'VB_TOKEN',
   'DF_PROJECT_MEMORY_HMAC_KEY',
   'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN',
+  'TELEGRAM_OPS_PORT_TOKEN', 'HERDR_OPS_PORT_TOKEN', 'DF_TELEGRAM_BOARD_TOKEN', 'DF_RADAR_BOARD_TOKEN',
 ]);
 
 // Best-effort atomic helper: ensures `worktreePath` is trusted in Agy CLI

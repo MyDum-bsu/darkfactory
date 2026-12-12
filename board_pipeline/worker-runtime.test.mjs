@@ -13,7 +13,8 @@ import * as workerRuntimeModule from './worker-runtime.mjs';
 
 const piGuard = ['--extension', new URL('./l0-pi-guard.mjs', import.meta.url).pathname];
 const hcEnv = ['/usr/bin/env', ...['DF_QUOTA_STATE_PATH', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
-  'SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN', 'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN'].flatMap(k => ['-u', k]),
+  'SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN', 'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN',
+    'TELEGRAM_OPS_PORT_TOKEN', 'HERDR_OPS_PORT_TOKEN', 'DF_TELEGRAM_BOARD_TOKEN', 'DF_RADAR_BOARD_TOKEN'].flatMap(k => ['-u', k]),
   'SHELL=/bin/bash', 'SHLVL=1', `BASH_ENV=${new URL('./worker-pre-exec.bash', import.meta.url).pathname}`, 'DF_GUARD_WORKTREE=/tmp/worktree',
   `DF_GUARD_NODE=${process.execPath}`, 'DF_GUARD_MAX_COMPACTIONS=5'];
 const SPAWN = {
@@ -912,6 +913,7 @@ test('subproc child env scrubs sensitive controller variables as defense-in-dept
     PATH: '/usr/bin', HOME: '/home/op', EDITOR: 'vi',
     SSH_AUTH_SOCK: '/run/agent.sock', BOARD_TOKEN: 'secret-board', VB_TOKEN: 'secret-vb',
     DF_PROJECT_MEMORY_HMAC_KEY: 'secret-hmac', DF_CONTROL_ROOM_WRITE_TOKEN: 'secret-cr', OSC7577_TOKEN: 'ephemeral',
+    TELEGRAM_OPS_PORT_TOKEN: 't', HERDR_OPS_PORT_TOKEN: 'h', DF_TELEGRAM_BOARD_TOKEN: 'b', DF_RADAR_BOARD_TOKEN: 'r',
   };
   const runtime = createWorkerRuntime({ kind: 'subproc', exec: async () => ({ stdout: '' }),
     env, spawn, readFile: async () => 'prompt' });
@@ -921,7 +923,8 @@ test('subproc child env scrubs sensitive controller variables as defense-in-dept
   assert.equal(childEnv.HOME, '/home/op');
   assert.equal(childEnv.EDITOR, 'vi');
   for (const key of ['SSH_AUTH_SOCK', 'BOARD_TOKEN', 'VB_TOKEN',
-    'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN']) {
+    'DF_PROJECT_MEMORY_HMAC_KEY', 'DF_CONTROL_ROOM_WRITE_TOKEN', 'OSC7577_TOKEN',
+    'TELEGRAM_OPS_PORT_TOKEN', 'HERDR_OPS_PORT_TOKEN', 'DF_TELEGRAM_BOARD_TOKEN', 'DF_RADAR_BOARD_TOKEN']) {
     assert.equal(Object.hasOwn(childEnv, key), false, key);
   }
 });
