@@ -103,6 +103,12 @@ For follow-ups a live interactive status triggers `hc send --if idle` to the bou
 
 `hc wait --children` only tracks actual children. Independent controller PTYs are intentionally parentless. Use exact-address observation. This build exposes `doc.get` and `doc.set` through OpenRPC, with no top-level `hc doc` in help. Use read-only registry lookup for Space resolution. `hc file` is a distinct remote filesystem capability. It grants no exception to scoped local evidence and snapshot verification.
 
+### Read-only task monitor
+
+The [monitor](../ops/herdr/df-watch-task.sh) is a standalone fallback. Bind the trusted executable to `$HOME/.local/bin/df-watch-task` on each intended host. The task card passes a decimal Board ID. This filters sessions before any `hc read` and omits the controller log, which may contain other tasks. With no task filter, `--once --no-stream` shows numbered slots in numeric order and separate rows for `daemon-state-fleet-<project>`. Only the newest attempt and log in each group are selected. Use `--state-root` for a specific controller root and `--watch` to refresh. A missing snapshot or unreadable file confers no execution or recovery authority.
+
+Each refresh scans the root once in one Node process. The monitor validates the original thread ID before reading, strips terminal commands from display text, ignores symlink entries and limits snapshots to 4 MiB and each child output to 1 MiB. In a nine-slot, no-stream replay the former monitor invoked 90 `basename`, 45 `sed`, nine `node` and one `sort`. The new one invoked a single `node` and produced identical output. Instrumented wall time was 5.15 s versus 0.12 s on the shared host, including the overhead of the per-command counters. The [regression test](../ops/herdr/herdr-ops.test.mjs) counts Node launches independently of host speed.
+
 ### Enrolling a human Lead and 7577 recovery
 
 1. Deploy the same reviewed app mods, worker registry validator and [launcher](../ops/herdr/interactive-role.mjs). Render the worker home marker at installation. Bind `$HOME/.local/bin/df-herdr-interactive` to the executable module in the trusted release and `$HOME/.local/bin/codex` to the qualified CLI. Keep the registry private, with operator-owned files outside worktrees. Verify the loaded registry on both sides. A missed installation must fail visibly.
