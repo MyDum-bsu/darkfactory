@@ -15,18 +15,37 @@ test('kill-switch: сработавший assertOpen абортит signal и п
   signals.dispose();
 });
 
-test('kill-switch опрашивается периодически и dispose снимает опрос', async () => {
+// Separate each timer firing from completion of its asynchronous check.
+// A busy host can coalesce wall-clock timers into the same loop iteration.
+function pollClock(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  return async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+}
+
+test('kill-switch опрашивается периодически и dispose снимает опрос', async t => {
+  const tick = pollClock(t);
   let calls = 0;
   const signals = createAttemptSignals({
     assertOpen: async () => { calls++; if (calls > 2) throw new Error('kill_switch'); },
     pollMs: 5,
   });
-  await delay(40);
+  await tick(4);
+  assert.equal(calls, 0);
+  await tick(1);
+  assert.equal(calls, 1);
+  await tick(5);
+  assert.equal(calls, 2);
+  assert.equal(signals.signal.aborted, false);
+  await tick(5);
+  assert.equal(calls, 3);
   assert.equal(signals.signal.aborted, true);
   assert.equal(signals.signal.reason.message, 'kill_switch');
   signals.dispose();
   const settled = calls;
-  await delay(30);
+  await tick(30);
   assert.equal(calls, settled, 'опрос обязан остановиться после dispose');
 });
 
@@ -110,22 +129,27 @@ test('deadline и dispose: таймеры снимаются, сигнал жи�
   assert.equal(quiet.signal.aborted, false, 'dispose снимает все armed таймеры');
 });
 
-test('leavePhase: неиспользованный бюджет покинутой фазы не абортит следующую', async () => {
+test('leavePhase: неиспользованный бюджет покинутой фазы не абортит следующую', async t => {
+  const tick = pollClock(t);
   const signals = createAttemptSignals({ phaseBudgets: { stages: 30, l2_critic: 60_000 } });
   signals.phase('stages');
-  await delay(10);
+  await tick(10);
   signals.leavePhase();
-  await delay(60);
+  await tick(60);
   assert.equal(signals.signal.aborted, false, 'старый таймер stages обязан быть снят');
   signals.phase('l2_critic');
-  await delay(60);
+  await tick(60);
   assert.equal(signals.signal.aborted, false, 'должен жить только таймер l2_critic');
   signals.dispose();
   // Повторный вход в ту же фазу перевооружает таймер по остатку бюджета.
   const reenter = createAttemptSignals({ phaseBudgets: { stages: 60 } });
   reenter.phase('stages');
-  await delay(20);
-  reenter.phase('l1_l3' in reenter.phaseBudget.budgets ? 'l1_l3' : 'stages');
+  await tick(20);
+  assert.equal(reenter.phase('stages'), 40);
+  await tick(39);
+  assert.equal(reenter.signal.aborted, false);
+  await tick(1);
+  assert.equal(reenter.signal.reason.message, 'phase_deadline_exceeded:stages');
   reenter.dispose();
 });
 
@@ -215,18 +239,21 @@ test('recursive scheduling: dispose during an in-flight poll stops the loop for 
   assert.equal(signals.signal.aborted, false);
 });
 
-test('recursive scheduling: fast RPCs keep polling alive across many ticks', async () => {
+test('recursive scheduling: fast RPCs keep polling alive across many ticks', async t => {
+  const tick = pollClock(t);
   let calls = 0;
   const signals = createAttemptSignals({
     lease: { verifyHeld: async () => { calls++; return { epoch: 7 }; }, taskId: '3', epoch: 7 },
     pollMs: 5, random: () => 0.5,
   });
-  await delay(80);
-  assert.ok(calls >= 3, `несколько последовательных опросов прошло, got ${calls}`);
+  for (let expected = 1; expected <= 16; expected++) {
+    await tick(5);
+    assert.equal(calls, expected);
+  }
   assert.equal(signals.signal.aborted, false);
   signals.dispose();
   const settled = calls;
-  await delay(40);
+  await tick(40);
   assert.equal(calls, settled, 'dispose останавливает рекурсивное планирование');
 });
 
