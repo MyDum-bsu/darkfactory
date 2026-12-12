@@ -614,7 +614,8 @@ const validDays = days => Number.isFinite(days) && days > 0 && days <= 365;
 
 export const ORPHAN_TEST_MIN_AGE_SEC = 60;
 export const ORPHAN_TEST_MIN_RSS_BYTES = 512 * 1024 * 1024;
-const ORPHAN_TEST_CMD_RE = /(?:^|\/|\s)node\b.*(?:--test|\.test\.mjs\b)/;
+// ps arguments are flattened, so even a match here is only a hint.
+const ORPHAN_TEST_CMD_RE = /^(?:\/(?:[^\s/]+\/)*)?node\s+(?:--test(?:\s|$)|(?:--[\w-]+(?:=\S+)?\s+)*[^\s-]\S*\.test\.mjs(?:\s|$))/;
 
 // Pure selector: finds orphaned node *.test.mjs workers reparented to init (PPID 1)
 // or systemd --user that exceed the age or RSS threshold. Never selects selfPid or
@@ -637,10 +638,10 @@ export function selectOrphanTestWorkers(psText, {
     const elapsedSec = Number(m[3]);
     const rssBytes = Number(m[4]) * 1024;
     const cmd = m[5];
-    if (pid === selfPid || !orphanParents.has(ppid)) continue;
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === selfPid || !orphanParents.has(ppid)) continue;
     if (!ORPHAN_TEST_CMD_RE.test(cmd)) continue;
     if (elapsedSec < minElapsedSec && rssBytes < minRssBytes) continue;
-    targets.push({ pid, ppid, elapsedSec, rssBytes, cmd: cmd.slice(0, 180) });
+    targets.push({ pid, ppid, elapsedSec, rssBytes });
   }
   return targets;
 }
@@ -651,14 +652,17 @@ export function detectSystemdUserPids(psText) {
     const line = raw.trim();
     const m = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
     if (!m) continue;
-    if (/\bsystemd\s+--user\b/.test(m[5])) pids.push(Number(m[1]));
+    if (/^(?:\/(?:[^\s/]+\/)*)?systemd\s+--user(?:\s|$)/.test(m[5])) pids.push(Number(m[1]));
   }
   return pids;
 }
 
 export async function reapOrphanTestWorkers({
   execPs,
-  killFn = (pid, sig) => process.kill(pid, sig),
+  // Signal authority can only come from an explicitly supplied supervisor.
+  // A PID can be reused and a systemd user service may be a live controller.
+  // The CLI only reports candidates. It holds no ownership proof.
+  killFn,
   selfPid = process.pid,
   minElapsedSec = ORPHAN_TEST_MIN_AGE_SEC,
   minRssBytes = ORPHAN_TEST_MIN_RSS_BYTES,
@@ -677,14 +681,15 @@ export async function reapOrphanTestWorkers({
   const targets = selectOrphanTestWorkers(res.stdout, { selfPid, systemdUserPids, minElapsedSec, minRssBytes });
   out.scanned = targets.length;
   for (const t of targets) {
-    if (dryRun) {
+    if (dryRun || typeof killFn !== 'function') {
       out.planned.push(t.pid);
+      if (!dryRun) await journal({ event: 'orphan_test_unconfirmed', pid: t.pid, ppid: t.ppid });
       continue;
     }
     try {
-      killFn(t.pid, "SIGKILL");
+      await killFn(t.pid, "SIGKILL");
       out.reaped++;
-      await journal({ event: "orphan_test_reaped", pid: t.pid, ppid: t.ppid, elapsedSec: t.elapsedSec, rssMiB: Math.round(t.rssBytes / 1048576), cmd: t.cmd });
+      await journal({ event: "orphan_test_reaped", pid: t.pid, ppid: t.ppid, elapsedSec: t.elapsedSec, rssMiB: Math.round(t.rssBytes / 1048576) });
     } catch (error) {
       if (error?.code === "ESRCH") continue;
       out.errors++;
@@ -821,7 +826,7 @@ export async function runSteward(options) {
       }
     }
 
-    // 3b. Reap orphaned node *.test.mjs workers reparented to init/systemd --user.
+    // 3b. Identify possible orphan test processes. CLI reports are observational.
     if (typeof execPs === 'function') {
       summary.orphanReap = await reapOrphanTestWorkers({ execPs, killFn, dryRun, journal });
     }

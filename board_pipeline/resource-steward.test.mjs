@@ -1309,7 +1309,7 @@ test('CLI without --journal writes the journal under XDG_STATE_HOME (real spawn)
     const child = spawn(process.execPath, [
       join(import.meta.dirname, 'resource-steward.mjs'),
       '--no-docker', '--mount', measuredRoot, '--bb', '/bin/false',
-    ], { env: { ...process.env, XDG_STATE_HOME: stateDir }, stdio: 'ignore' });
+    ], { env: { ...process.env, PATH: work, XDG_STATE_HOME: stateDir }, stdio: 'ignore' });
     const [code] = await once(child, 'close');
     assert.equal(code, 0);
     const journalFile = join(stateDir, 'resource-steward', 'journal.jsonl');
@@ -1672,11 +1672,24 @@ test('orphan test worker reaper targets only PPID=1/systemd-user *.test.mjs over
     ' 2003   884    15   50000 /usr/bin/node src/web/web-ui.test.mjs',
     ' 2004  1500   400  900000 /usr/bin/node board_pipeline/active.test.mjs',
     ' 2005   884   900  800000 /usr/bin/node ops/factory-dispatch.mjs',
+    ' 2006     1    60    4096 bash -e /private/inside docker bash -c node --test suite.test.mjs',
+    ' 2007     1   120  900000 /usr/bin/node ops/wrapper.mjs --test example.test.mjs',
+    ' 2008     1   120  900000 /usr/bin/node -e "systemd --user node --test"',
+    ' 2009  2008   120  900000 node --test live.test.mjs',
+    '    1     1   100  999999 node --test',
   ].join('\n');
   const sdPids = detectSystemdUserPids(psSample);
   assert.deepEqual(sdPids, [884]);
   const targets = selectOrphanTestWorkers(psSample, { selfPid: 9999, systemdUserPids: sdPids });
   assert.deepEqual(targets.map(t => t.pid), [2001, 2002]);
+  const events = [];
+  const report = await reapOrphanTestWorkers({
+    execPs: async () => ({ code: 0, stdout: psSample }),
+    journal: async event => events.push(event), selfPid: 9999,
+  });
+  assert.deepEqual(report, { scanned: 2, reaped: 0, planned: [2001, 2002], errors: 0 });
+  assert.deepEqual(events.map(e => e.event), ['orphan_test_unconfirmed', 'orphan_test_unconfirmed']);
+  assert.doesNotMatch(JSON.stringify(events), /test\.mjs/);
   const killed = [];
   const res = await reapOrphanTestWorkers({
     execPs: async () => ({ code: 0, stdout: psSample, stderr: '' }),
