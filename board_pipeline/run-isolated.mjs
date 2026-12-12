@@ -54,7 +54,7 @@ import { loadRoleRegistry } from './role-registry.mjs';
 import { effectiveL1ProfileId, resolveL1Profile } from './l1-profiles.mjs';
 import { createWorkerRuntime, deterministicRuntimeId, isQuotaReason, normalizeExecutor, recordQuotaCooldown } from './worker-runtime.mjs';
 import { resolveGitIdentity } from './cmd-guard.mjs';
-import { allowedPathsFromLabels, assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader,
+import { allowedPathsFromLabels, assertSubprocLiveAllowed, buildWorkerTransport, createBbTransport, createScopeFenceReader, cardContractDrift, hcCardAdmission,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
 import { canonicalJson } from './subject.mjs';
@@ -423,12 +423,7 @@ export async function recoveryCheckoutAllowed({ git, port, route, policy, taskId
       (stage !== 'claimed' || typeof sessionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)))) return false;
   if (!await port.matches(taskId, { owner: policy.owner, label: policy.label, state: stage })) return false;
   const labels = await port.labels(taskId);
-  if (contract && (labels.repo_id !== contract.repo_id || labels.spec_digest !== contract.spec_digest ||
-      labels.policy_digest !== contract.policy_digest || labels.profile_id !== route.checkProfile ||
-      (labels.fixtures_digest ?? null) !== (contract.fixtures_digest ?? null) || labels.finish !== route.finish ||
-      (labels.l1_profile ?? null) !== (contract.l1_profile ?? null) ||
-      (labels.has_ui === 'true') !== (contract.has_ui === true) ||
-      (labels.allowed_paths ?? null) !== (contract.allowed_paths ?? null))) return false;
+  if (contract && cardContractDrift(route, contract, labels)) return false;
   for (const key of route.allowlist?.required ?? []) {
     if (typeof labels[key] !== 'string' || !labels[key]) return false;
   }
@@ -1084,8 +1079,8 @@ async function execute() {
   const scoped = route.taskId === undefined || route.repoId ? scopeLockedBoard(handle, {
     registry: join(stateHome, 'darkfactory-lab', 'slots'), slot: root, repoId: route.repoId, derivedPaths,
     // A warning-only greenfield fence cannot prove disjoint writes.
-    exclusive: async () => route.taskId !== undefined || (await baseFieldPolicy({ worktree: tree,
-      base_sha: route.base })).fieldPolicy.scopeFenceMode !== 'strict',
+    exclusive: async () => route.taskId !== undefined || (workerRuntimeKind !== 'hc' &&
+      (await baseFieldPolicy({ worktree: tree, base_sha: route.base })).fieldPolicy.scopeFenceMode !== 'strict'),
     baseCurrent: async () => !integration || await integration.head() === route.base,
     // Expiry is a read-only Board lookup plus an exact owner-bound hc stopped
     // proof. It never uses the current controller's liveThreadId and never kills
@@ -1125,7 +1120,8 @@ async function execute() {
   // и сырых логов; не влезает в лимит 1000 — квитанция уходит без неё.
   const completeCard = port.complete.bind(port);
   port.complete = (taskId, epoch, evidence) => completeCard(taskId, epoch, telemetry.embed(evidence));
-  const scopeFenceForAttempt = createScopeFenceReader(port);
+  const hc = workerRuntimeKind === 'hc';
+  const scopeFenceForAttempt = createScopeFenceReader(port, { requirePinned: hc });
   const record = join(root, 'attempt.json');
   // Каждый git-вызов доверенного контроллера на worker-writable дереве
   // ужесточён: явный maxBuffer на большие diff scope-fence/адаптивных гейтов,
@@ -1172,20 +1168,34 @@ async function execute() {
     inbox, root, port, ab, onPrepared, canResume: req => questionGate.canResume(req),
   });
   const prepareWorkerFeedback = pinnedPreparation(assertPinned, prepareMessage);
-  const cardFieldInputs = async attempt => {
+  const checkCard = async (attempt, supplied) => {
+    if (!hc) return { ok: true };
+    const labels = supplied ?? await port.labels(attempt.task_id).catch(() => null);
+    return hcCardAdmission({ route, attempt, labels });
+  };
+  const cardFieldInputs = async (attempt, supplied) => {
     // Keep intake, resume and verification on the same card inputs, even after a restart.
     const pin = join(root, `field-inputs-${attempt.task_id}-${attempt.attempt_id}-${attempt.epoch}.json`);
     try { return await readJson(pin); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const labels = await port.labels(attempt.task_id);
+    const labels = supplied ?? await port.labels(attempt.task_id);
     const fields = { field_mode: attempt.field_mode ?? attempt.labels?.field_mode ?? labels.field_mode,
       task_plan: attempt.task_plan ?? attempt.labels?.task_plan ?? labels.task_plan };
     await saveState(pin, fields);
     return fields;
   };
+  const preflight = hc ? async ({ attempt }) => {
+    const labels = await port.labels(attempt.task_id).catch(() => null);
+    if (!labels) return { ok: false, errorCode: 'card_inputs_unavailable' };
+    const checked = await checkCard(attempt, labels);
+    if (checked.ok) await cardFieldInputs(attempt, labels);
+    return checked;
+  } : undefined;
   const guardRework = async attempt => {
     await assertPinned();
     if ((await port.verifyHeld(attempt.task_id, attempt.epoch))?.epoch !== attempt.epoch) throw new Error('lease_lost_before_rework');
     await port.guardTask?.(attempt.task_id, attempt.epoch);
+    const checked = await checkCard(attempt);
+    if (!checked.ok) throw new Error(checked.errorCode);
     await ab?.assertOpen();
   };
   const writerPlanPath = attempt => join(root, `writer-proof-${attempt.attempt_id}-${attempt.epoch}.json`);
@@ -1346,11 +1356,7 @@ async function execute() {
     async canResume({ stage, question, threadId, contract }) {
       if (!await port.matches(question.task_id, { owner: p.owner, label: p.label, state: stage })) return false;
       const labels = await port.labels(question.task_id);
-      if (contract && (labels.repo_id !== contract.repo_id || labels.spec_digest !== contract.spec_digest ||
-          labels.policy_digest !== contract.policy_digest || labels.profile_id !== route.checkProfile ||
-          (labels.fixtures_digest ?? null) !== (contract.fixtures_digest ?? null) || labels.finish !== route.finish ||
-          (labels.l1_profile ?? null) !== (contract.l1_profile ?? null) ||
-          (labels.has_ui === 'true') !== (contract.has_ui === true))) return false;
+      if (contract && cardContractDrift(route, contract, labels)) return false;
       return await stableCheckpoint(threadId, question.checkpoint.turn_seq) === question.checkpoint.sha;
     },
   };
@@ -1363,6 +1369,8 @@ async function execute() {
   // на uncertain прерванного запуска. Сдача воркера счётчик подменить не может.
   const verify = async (attempt, submission, controllerOptions, reportStage) => {
     await assertPinned();
+    const checked = await checkCard(attempt);
+    if (!checked.ok) return { outcome: 'hold', reason: checked.errorCode };
     const profile = p.profiles?.[attempt.check_profile];
     if (!profile) throw new Error('Missing approved checks');
     const beforeEffect = beforeAttemptEffect(attempt.task_id, attempt.epoch);
@@ -1591,7 +1599,7 @@ async function execute() {
         let fieldPolicy;
         try { ({ fieldPolicy } = await baseFieldPolicy(acceptanceAttempt)); }
         catch (error) { return { outcome: 'hold', reason: error.message }; }
-        const fenced = fieldScopeFence({ fieldPolicy: attempt.scopeAdditions?.length ? { scopeFenceMode: 'strict' } : fieldPolicy,
+        const fenced = fieldScopeFence({ fieldPolicy: hc || attempt.scopeAdditions?.length ? { scopeFenceMode: 'strict' } : fieldPolicy,
           allowedPaths, changedPaths, derivedPaths,
           receipt: scope => {
             if (scope.derivedMatches?.length || attempt.scopeAdditions?.length) scopeReceipt = { ...scope,
@@ -1884,7 +1892,7 @@ async function execute() {
       checkRecoveredScope = false;
     }
     const allowSameFamily = p.profiles?.[route.checkProfile]?.reviewPanel?.allowSameFamily === true;
-    return tick({ route, state: bound.state, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
+    return tick({ route, state: bound.state, preflight, board: port, bb, submissions, verify, authorize, authorizeRecovery, questionGate,
       checkpointInbox: inbox,
     release: releasePort, pilotPorts: installedPilotPorts(route), recheckRejectedHandoff: recheck, eventBus, recoverInterruptedChecking: true,
     workerIdleTimeoutMs: p.workerIdleTimeoutMs, workerMaxRoundWallMs: p.workerMaxRoundWallMs,

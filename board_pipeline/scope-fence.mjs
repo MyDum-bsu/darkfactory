@@ -7,10 +7,10 @@ function invalid(message = INVALID_PATH) {
 }
 
 function validateRelativePrefix(entry) {
-  if (typeof entry !== 'string') throw invalid();
+  if (typeof entry !== 'string' || /[\p{C}\p{Zl}\p{Zp}]/u.test(entry)) throw invalid();
   const value = entry.trim();
   if (!value) throw invalid();
-  if (value.includes('\0') || value.includes('\\') || value.includes('\r') || value.includes('\n')) {
+  if (value.includes('\\')) {
     throw invalid();
   }
   if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) throw invalid();
@@ -22,10 +22,18 @@ function validateRelativePrefix(entry) {
   return value;
 }
 
+// Planner and submission gate must interpret each Board entry identically.
+// The wire format has no escapes, separators inside entries or glob syntax.
+export function scopeEntry(entry) {
+  const path = validateRelativePrefix(entry);
+  if (path.includes('*') || path.includes(',')) throw invalid();
+  return path;
+}
+
 function normalizeAllowed(allowedPaths) {
   if (typeof allowedPaths === 'string') return parseAllowedPaths(allowedPaths);
   if (!Array.isArray(allowedPaths) || allowedPaths.length === 0) throw invalid(INVALID_INPUT);
-  return allowedPaths.map(validateRelativePrefix);
+  return Array.from(allowedPaths, scopeEntry);
 }
 
 function validChangedPath(path) {
@@ -101,9 +109,7 @@ export function assertedArtifactPaths(tail, fence) {
 // intentionally syntactic: it does not inspect the filesystem.
 export function parseAllowedPaths(raw) {
   if (typeof raw !== 'string') throw invalid(INVALID_INPUT);
-  const entries = raw.split(',').map(entry => entry.trim());
-  if (entries.length === 0 || entries.some(entry => entry === '')) throw invalid();
-  return entries.map(validateRelativePrefix);
+  return raw.split(',').map(scopeEntry);
 }
 
 // Check candidate paths against an exact-file/directory-prefix allowlist.

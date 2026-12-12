@@ -1056,7 +1056,8 @@ export async function advance({ route, state, board, worker, bb, submissions, ve
         ? await board.labels(record.taskId ?? route.taskId).catch(() => null)
         : null;
       if (labels?.spec_digest !== record.contract?.spec_digest ||
-          labels?.policy_digest !== record.contract?.policy_digest) {
+          labels?.policy_digest !== record.contract?.policy_digest ||
+          labels?.allowed_paths !== record.contract?.allowed_paths) {
         return stopL2WakeWith('l2_checkpoint_drift');
       }
     }

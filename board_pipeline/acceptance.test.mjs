@@ -471,6 +471,31 @@ test('base greenfield uses mandatory secrets-only tamper, preserves L3 and recor
   assert.equal((await verify({ attempt: { task_plan: 'refactor' } })).result.receipt.review.task_plan, 'refactor');
 });
 
+test('high risk and disputes veto greenfield shortcuts for both tamper and L2', async () => {
+  const verify = await fieldFixture({ base: { [FIELD_PROFILE]: 'field_mode: greenfield' } });
+  for (const disputed of [true, false]) {
+    let full = 0;
+    const { result, calls } = await verify({ profile: { disputed, mandatoryProof: true, tamper: false },
+      overrides: {
+        proof: async binding => ({ sha: binding.candidate_sha, base_sha: binding.base_sha,
+          required: [], plan: { changedPaths: ['data.txt'], high: !disputed } }),
+        tamper: async (_, profile) => { if (profile.secretsOnly === false) full++; return { ok: true }; },
+      } });
+    assert.equal(full, 1);
+    assert.equal(result.outcome, 'verified');
+    assert.equal(calls.review, 1);
+  }
+});
+
+test('a missing profile-mandated visual proof cannot remove its own obligation', async () => {
+  const verify = await fieldFixture();
+  const { result, calls } = await verify({ profile: { mandatoryProof: true, l3Visual: { enabled: true } },
+    overrides: { proof: async binding => ({ sha: binding.candidate_sha, base_sha: binding.base_sha,
+      required: [], plan: { changedPaths: ['image.txt'], high: false } }) } });
+  assert.equal(result.reason, 'mandatory_proof_failed');
+  assert.equal(calls.review, 0);
+});
+
 test('high blast radius vetoes otherwise eligible auto-approval', async () => {
   const approval = { enabled: true, allowedCategories: ['docs'], maxChangedFiles: 2, maxChangedLines: 5,
     requireGreenL1: true, requireCleanTamper: true, allowPathPatterns: ['**'], denyPathPatterns: [] };

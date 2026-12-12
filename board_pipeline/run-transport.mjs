@@ -414,22 +414,63 @@ export function scopeFenceReworkResult(violations, allowedPaths) {
   };
 }
 
-export function createScopeFenceReader(port) {
+export function cardContractDrift(route, contract, labels) {
+  for (const key of ['repo_id', 'spec_digest', 'policy_digest', 'allowed_paths']) {
+    if (labels?.[key] !== contract[key]) return key + '_drift';
+  }
+  if (labels?.profile_id !== route.checkProfile || labels?.finish !== route.finish ||
+      (labels?.fixtures_digest ?? null) !== (contract.fixtures_digest ?? null) ||
+      (labels?.l1_profile ?? null) !== (contract.l1_profile ?? null) ||
+      (labels?.has_ui === 'true') !== (contract.has_ui === true)) return 'card_contract_drift';
+  return null;
+}
+
+// Native HC claims need an exact card and a pinned scope. Keep static
+// single-card specifications and legacy BB pilot prompts separate. Reading
+// the current labels proves freshness, never authority to widen the pin.
+export function hcCardAdmission({ route, attempt, labels }) {
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) {
+    return { ok: false, errorCode: 'card_inputs_unavailable' };
+  }
+  if (attempt.allowed_paths === undefined) return { ok: false, errorCode: 'allowed_paths_required' };
+  try { parseAllowedPaths(attempt.allowed_paths); }
+  catch { return { ok: false, errorCode: 'allowed_paths_invalid' }; }
+  if (labels.allowed_paths !== attempt.allowed_paths) return { ok: false, errorCode: 'allowed_paths_drift' };
+  if (route.taskId === undefined) {
+    if (typeof attempt.specText !== 'string' || !attempt.specText.trim() ||
+        sha256Utf8(attempt.specText) !== attempt.spec_digest) {
+      return { ok: false, errorCode: 'card_spec_digest_mismatch' };
+    }
+    if (!attempt.repo_id || !/^[a-f0-9]{64}$/.test(attempt.policy_digest ?? '')) {
+      return { ok: false, errorCode: 'subject_contract_incomplete' };
+    }
+    const errorCode = cardContractDrift(route, attempt, labels);
+    if (errorCode) return { ok: false, errorCode };
+  }
+  return { ok: true };
+}
+
+export function createScopeFenceReader(port, { requirePinned = false } = {}) {
   // Card scope fence: the same label-derived allowlist is reused for the
   // worker prompt and verification of one in-process attempt. A label read
   // failure is fail-closed; absence of the label remains legacy unrestricted.
-  const scopeFenceCache = new Map();
+  let cachedKey, cachedPaths;
   const scopeFenceForAttempt = async attempt => {
     const key = `${attempt.task_id}:${attempt.attempt_id}:${attempt.epoch}`;
     const effective = base => base && attempt.scopeAdditions?.length ? [...new Set([...base, ...attempt.scopeAdditions])] : base;
-    if (scopeFenceCache.has(key)) return effective(scopeFenceCache.get(key));
+    if (requirePinned) {
+      if (attempt.allowed_paths === undefined) throw new Error('allowed_paths_required');
+      return effective(parseAllowedPaths(attempt.allowed_paths));
+    }
+    if (cachedKey === key) return effective(cachedPaths);
     let labels;
     if (attempt?.allowed_paths === undefined && attempt?.labels?.allowed_paths === undefined &&
         typeof port.labels === 'function') {
       labels = await port.labels(attempt.task_id);
     }
     const allowedPaths = allowedPathsFromAttempt(attempt, labels);
-    scopeFenceCache.set(key, allowedPaths);
+    cachedKey = key;
+    cachedPaths = allowedPaths;
     return effective(allowedPaths);
   };
   return scopeFenceForAttempt;

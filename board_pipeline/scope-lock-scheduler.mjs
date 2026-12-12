@@ -16,37 +16,14 @@
 // The module is pure and deterministic: no I/O, no randomness, no clock.
 // Ordering never depends on locale — all tie-breaks use codepoint comparison.
 
+import { scopeEntry } from './scope-fence.mjs';
+
 const INVALID_SCOPE = 'invalid_scope_path';
 const INVALID_INPUT = 'invalid_scheduler_input';
 const INVALID_TASK = 'invalid_scheduler_task';
 
 function invalidScope() {
   return new Error(INVALID_SCOPE);
-}
-
-// Validate one scope entry with exactly the rules of scope-fence.mjs
-// (validateRelativePrefix) plus rejection of '*': the fence has no glob
-// support, so any wildcard intent can never be honored — deferring the task
-// as invalid is the fail-closed direction. The entry is preserved verbatim
-// after trim: a trailing slash stays significant because it is the only
-// difference between a directory prefix and an exact file.
-function validateScopeEntry(rawEntry) {
-  if (typeof rawEntry !== 'string') throw invalidScope();
-  const value = rawEntry.trim();
-  if (value === '') throw invalidScope();
-  if (value.includes('\0') || value.includes('\\') || value.includes('\r') ||
-      value.includes('\n') || value.includes('*')) {
-    throw invalidScope();
-  }
-  if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) throw invalidScope();
-  if (value === '.' || value === './' || value.startsWith('./')) throw invalidScope();
-  if (value.includes('//')) throw invalidScope();
-  const segments = value.split('/');
-  if (segments.some(segment => segment === '..')) throw invalidScope();
-  if (segments.some((segment, index) => segment === '' && index !== segments.length - 1)) {
-    throw invalidScope();
-  }
-  return value;
 }
 
 // Accepts a comma-separated string or a string array of relative file paths
@@ -62,15 +39,16 @@ export function normalizeScopePaths(raw) {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (trimmed === '') return null;
-    entries = trimmed.split(',').map(entry => entry.trim());
+    entries = raw.split(',');
   } else if (Array.isArray(raw)) {
     if (raw.length === 0) return null;
-    entries = raw.map(entry => (typeof entry === 'string' ? entry.trim() : entry));
+    entries = raw;
   } else {
     throw invalidScope();
   }
   if (entries.some(entry => typeof entry !== 'string' || entry === '')) throw invalidScope();
-  return [...new Set(entries.map(validateScopeEntry))];
+  try { return [...new Set(Array.from(entries, scopeEntry))]; }
+  catch { throw invalidScope(); }
 }
 
 // One path pair overlaps under scope-fence semantics: exact files overlap

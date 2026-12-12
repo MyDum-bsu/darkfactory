@@ -6,7 +6,11 @@ export const CORE_SENSITIVE_PATHS = Object.freeze(new Set([
   'board_pipeline/tamper-gate.mjs', 'board_pipeline/scope-fence.mjs',
   'board_pipeline/pi-guard.cjs', 'board_pipeline/cmd-guard.mjs',
   'board_pipeline/agy-landlock.py', 'board_pipeline/review-runner.mjs', 'board_pipeline/review-evidence.mjs',
-  'board_pipeline/review-focus.mjs',
+  'board_pipeline/review-focus.mjs', 'board_pipeline/scope-lock.mjs', 'board_pipeline/scope-lock-scheduler.mjs',
+  'board_pipeline/run-isolated.mjs', 'board_pipeline/run-transport.mjs', 'board_pipeline/native-board.mjs',
+  'board_pipeline/mandatory-proof.mjs', 'board_pipeline/mutation-gate.mjs', 'board_pipeline/crap-gate.mjs',
+  'board_pipeline/worker-runtime.mjs', 'board_pipeline/worker-session-usage.mjs', 'board_pipeline/runtime.mjs',
+  'board_pipeline/review-policy.mjs', 'board_pipeline/review-panel.mjs', 'board_pipeline/devin-review.mjs',
 ]));
 
 const SKIP = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'dist', 'build', 'out',

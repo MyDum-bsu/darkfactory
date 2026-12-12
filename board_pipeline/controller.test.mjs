@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { advance, classifyFailureAction, MAX_TRANSIENT_LEASE_FAILURES } from './controller.mjs';
 import { answerBytes, signedAnswerVerifier } from './question-gate.mjs';
 import { scopeLockedBoard } from './daemon.mjs';
+import { hcCardAdmission, createScopeFenceReader } from './run-transport.mjs';
 import { l1ScopeCandidates } from './run-isolated.mjs';
 import { nativeBoardPort } from './native-board.mjs';
 import { loadSdk } from './sdk.mjs';
@@ -1664,6 +1665,40 @@ test('prior_findings are projected onto the acceptance whitelist before verify',
   assert.equal((await x.tick()).phase, 'done');
   assert.deepEqual(seen[1], [{ file: 'a.js', line: 12, expected: 'e1',
     actual: 'x'.repeat(2000), freq: 3, severity: 'P1', dod_violation: true }]);
+});
+
+test('HC preflight blocks unpinned scope, stale input and scope drift before any writer effect', async t => {
+  const labels = { ...CONTRACT, allowed_paths: 'src/', spec_digest: createHash('sha256').update('Head card').digest('hex') };
+  for (const [original, patch, reason] of [
+    [{}, {}, null],
+    [{ allowed_paths: undefined }, {}, 'allowed_paths_required'],
+    [{ allowed_paths: '' }, {}, 'allowed_paths_required'],
+    [{ allowed_paths: 'src/../other' }, {}, 'allowed_paths_invalid'],
+    [{ spec_digest: CONTRACT.spec_digest }, {}, 'card_spec_digest_mismatch'],
+    [{}, { allowed_paths: 'src/,other/' }, 'allowed_paths_drift'],
+    [{}, { policy_digest: 'c'.repeat(64) }, 'policy_digest_drift'],
+    [{}, { has_ui: 'true' }, 'card_contract_drift'],
+  ]) {
+    const pinned = { ...labels, ...original };
+    if (pinned.allowed_paths === undefined) delete pinned.allowed_paths;
+    const x = await queueLab(t, { labels: pinned });
+    x.cfg.preflight = async ({ route, attempt }) => hcCardAdmission({ route, attempt,
+      labels: { ...await x.cfg.board.labels(attempt.task_id), ...patch } });
+    const result = await x.tick();
+    assert.equal(x.effects.spawn, Number(!reason));
+    if (reason) {
+      assert.equal(result.phase, 'hold');
+      assert.equal(result.reason, reason);
+      assert.equal((await x.card(0)).state, 'blocked');
+    }
+  }
+});
+
+test('HC recovery cannot replace a missing scope pin with a live label', async () => {
+  const reader = createScopeFenceReader({ labels: assert.fail }, { requirePinned: true });
+  await assert.rejects(reader({}), /allowed_paths_required/);
+  assert.deepEqual(await reader({ allowed_paths: 'src/', scopeAdditions: ['docs/x.md'] }), ['src/', 'docs/x.md']);
+  assert.deepEqual(await reader({ allowed_paths: 'src/' }), ['src/']);
 });
 
 test('queue mode pins allowed_paths into the contract and verification attempt', async t => {

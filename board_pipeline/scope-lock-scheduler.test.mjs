@@ -106,9 +106,11 @@ test('normalizeScopePaths rejects dot-slash prefixes and doubled slashes', () =>
     assert.throws(() => normalizeScopePaths(raw), /^Error: invalid_scope_path$/, JSON.stringify(raw));
   }
   assert.throws(() => normalizeScopePaths(['./ops/x.mjs']), /^Error: invalid_scope_path$/);
-  // fence-exact alignment: an inner '.' segment is legal in scope-fence.mjs
-  // (only leading './' is rejected), so the scheduler accepts it verbatim too
-  assert.deepEqual(normalizeScopePaths('a/./b'), ['a/./b']);
+  for (const path of ['a/./b', 'src/\tconfig', 'src/\u200bfile', 'src/\n', 'src/\u202ef']) {
+    assert.throws(() => normalizeScopePaths(path), /^Error: invalid_scope_path$/);
+    assert.throws(() => normalizeScopePaths([path]), /^Error: invalid_scope_path$/);
+  }
+  assert.throws(() => normalizeScopePaths(['a,b']), /^Error: invalid_scope_path$/);
 });
 
 test('normalizeScopePaths rejects wildcards in any position', () => {

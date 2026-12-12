@@ -765,7 +765,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
     await intent('proof');
     try {
       const proof = await ports.proof(binding, profile);
-      const ok = verifyMandatoryProof(proof, binding);
+      const ok = verifyMandatoryProof(proof, binding, profile);
       await step('proof', ok, proof);
       if (!ok) return { status: 'rework', reason: 'mandatory_proof_failed', feedback: { reason: 'mandatory_proof_failed', required: proof?.required, ...summarizeMandatoryProofFailure(proof) } };
       loc = { ...loc, proof };
@@ -793,16 +793,21 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   // Гейт обязателен, пока доверенный профиль явно его не отключил; отсутствие
   // подключённого порта — операционный стоп, а не молчаливый пропуск.
   // Красный гейт — исправимый дефект воркера, аренда остаётся живой.
+  const reReviewRequired = (binding.review_round ?? 1) > 1 ||
+    (Array.isArray(binding.prior_findings) && binding.prior_findings.length > 0);
+  const requiresReview = Boolean(profile.disputed || scopeReceipt || loc.proof?.plan?.high || reReviewRequired);
+  const fastTrack = fieldPolicy.fastTrack && !requiresReview;
   let tamper = null;
   if (hydratingL2) {
     tamper = { ok: true, sha: binding.candidate_sha, checkpoint: true };
-  } else if (fieldPolicy.fastTrack || profile.tamper !== false) {
+  } else if (requiresReview || fieldPolicy.fastTrack || profile.tamper !== false) {
     if (typeof ports.tamper !== 'function') {
       return { status: 'hold', reason: 'tamper_port_missing' };
     }
     await intent('tamper');
     try {
-      tamper = await ports.tamper(binding, fieldPolicy.fastTrack ? { ...profile, secretsOnly: true } : profile);
+      tamper = await ports.tamper(binding, requiresReview ? { ...profile, secretsOnly: false }
+        : fastTrack ? { ...profile, secretsOnly: true } : profile);
       await step('tamper', true, { ok: tamper?.ok === true, digest: tamper?.digest ?? null });
     } catch (e) {
       await step('tamper', false, messageOf(e));
@@ -908,7 +913,7 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
       }
     }
   }
-  if (!hydratingL2 && !profile.disputed && fieldPolicy.fastTrack && !scopeReceipt && !loc.proof?.plan?.high && !binding.prior_findings?.length) {
+  if (!hydratingL2 && fastTrack) {
     const actual = { provider: 'policy', model: 'greenfield-fast-track', reasoningLevel: null };
     const review = { verdict: REVIEW_OK, status: 'PASS', summary: 'greenfield-fast-track', findings: [],
       checked_invariants: ['greenfield_fast_track', 'secrets_only_tamper'], checkpoint: baseProfileDigest ?? '00000000',
@@ -923,10 +928,8 @@ async function runVerification({ binding, profile, ports, intent, step, beforeRe
   // ослабляет гейты выше; любой отказ политики возвращает обычный путь L2.
   // Повторный раунд с неперепроверенными блокирующими находками обязан пройти
   // L2 re-review: auto-approve по allowlist-категории не снимает эту обязанность.
-  const reReviewRequired = (binding.review_round ?? 1) > 1 ||
-    (Array.isArray(binding.prior_findings) && binding.prior_findings.length > 0);
   let autoApprove = null;
-  if (!hydratingL2 && !profile.disputed && !loc.proof?.plan?.high && !scopeReceipt && typeof binding.category === 'string' && binding.category && !reReviewRequired) {
+  if (!hydratingL2 && !requiresReview && typeof binding.category === 'string' && binding.category) {
     // Правила auto-approve — операторские, не кандидатские: политика читается
     // из байтов закреплённого base_sha. Кандидат может менять
     // .darkfactory/approval-policy.yaml в своём дереве — это не влияет на
