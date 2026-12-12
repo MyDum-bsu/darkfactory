@@ -27,15 +27,22 @@ test('snapshot tool schema admits only known read/search operations with contain
   const { root, snapshot, outside } = await fixture(t);
   const path = join(snapshot, 'candidate', 'ok.txt');
   await symlink(outside, join(snapshot, 'candidate', 'escape'));
-  for (const [name, args, expected] of [
+  for (const [name, args, expected, ranged] of [
     ['read_file', { Path: path }, 'candidate/ok.txt'],
-    ['read_file', { Path: path, StartLine: 1, EndLine: 100, ByteOffset: 46080 }, 'candidate/ok.txt'],
+    ['read_file', { Path: path, StartLine: 1, EndLine: 100, ByteOffset: 46080 }, 'candidate/ok.txt', true],
+    ['read_file', { Path: path, Offset: 0, ByteOffset: 0 }, 'candidate/ok.txt'],
+    ['read_file', { Path: path, Limit: 1 }, 'candidate/ok.txt', true],
+    ['read_file', { Path: path, ByteOffset: 1 }, 'candidate/ok.txt', true],
+    ['read_file', { Path: path, Offset: 1 }, 'candidate/ok.txt', true],
+    ['view_file', { AbsolutePath: path, EndLine: 100 }, 'candidate/ok.txt', true],
+    ['view_file', { AbsolutePath: path, StartLine: 2 }, 'candidate/ok.txt', true],
     ['view_file', { AbsolutePath: path, StartLine: 1 }, 'candidate/ok.txt'],
     ['grep_search', { SearchPath: 'candidate', Query: 'fixture', Includes: ['*.txt'] }, 'candidate'],
     ['find_by_name', { SearchDirectory: snapshot, Pattern: 'ok.*' }, '.'],
     ['list_dir', { DirectoryPath: 'candidate' }, 'candidate'],
     ['glob', { path: '.', pattern: '**/*.txt' }, '.'],
-  ]) assert.deepEqual(tools.checkSnapshotTool(snapshot, name, args), { name, path: expected });
+  ]) assert.deepEqual(tools.checkSnapshotTool(snapshot, name, args),
+    { name, path: expected, ...(ranged ? { ranged: true } : {}) });
   for (const [name, args] of [
     ['read_file', { Path: outside }], ['read_file', { Path: '../outside.txt' }],
     ['read_file', { Path: 'candidate/escape' }], ['view_file', { AbsolutePath: path, IsSkillFile: true }],
