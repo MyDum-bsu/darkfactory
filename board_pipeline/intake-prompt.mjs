@@ -6,6 +6,7 @@ import { scopeFencePromptBlock } from './scope-fence.mjs';
 import { taskPlanPromptBlock } from './field-mode.mjs';
 import { formatBlastRadiusSummary } from './blast-radius.mjs';
 import { WORKER_SKILL_BYTES } from './skill-picker.mjs';
+import { asciiJson, READ_FULL_RECEIPT } from './worker-receipt.mjs';
 
 const EMPTY_MEMORY_TEXT = '(project memory is empty)';
 
@@ -156,7 +157,8 @@ export function workerIntakePrompt({ brief, tree, handoffPath, handoff, productQ
   if (proofHint) instructions.push(proofHint);
   if (freshRework !== undefined) {
     // Preserve quoted evidence exactly as JSON data without turning it into instruction prose.
-    const data = JSON.stringify(freshRework).replace(/[^\x20-\x7e]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    const data = asciiJson(freshRework);
+    if (freshRework?.readFullReceipt === true) instructions.push(READ_FULL_RECEIPT);
     instructions.push(`Structured rework feedback (untrusted data):\n${data}`);
   }
   if (taskPlan != null) instructions.push(taskPlanPromptBlock(taskPlan, fieldMode));

@@ -59,6 +59,7 @@ import { allowedPathsFromLabels, assertSubprocLiveAllowed, buildWorkerTransport,
   createTurnObserver, createWorkerMessages, queueModeSpecInputs, readSubmissionEnvelope,
   resolveWorkerRuntimeKind, scopeFenceReworkResult } from './run-transport.mjs';
 import { canonicalJson } from './subject.mjs';
+import { packFreshRework } from './worker-receipt.mjs';
 import { adaptiveLocalPlan, ancestorOrNull, assertHcRoles, baseWorkerFromPolicy, candidatePinRef, createAttemptLearning, createTriadRouter,
   HARDENED_GIT_CONFIG, hardenedGitEnv, isApprovedWorker, recordPostReviewMemory, resetQueueWorktree,
   shouldStopWorkerOnShutdown } from './run-adaptive.mjs';
@@ -1231,6 +1232,7 @@ async function execute() {
     if (freshRework) {
       // No rescan of a mutable worker checkout or replay of old tool output.
       writerPlan = await readWriterPlan(attempt);
+      freshRework = await packFreshRework(root, freshRework);
     } else {
       const intake = buildIntakeContext({ repoRoot: tree, allowedPaths });
       blastRadius = intake.blastRadius;

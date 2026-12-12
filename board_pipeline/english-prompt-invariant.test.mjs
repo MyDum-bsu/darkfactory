@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { arbiterIntakePrompt, teamleadIntakePrompt, workerIntakePrompt } from './intake-prompt.mjs';
-import { createWorkerMessages } from './run-transport.mjs';
+import { createHash } from 'node:crypto';
+import { asciiJson, packFreshRework, RECEIPT_BYTES, READ_FULL_RECEIPT } from './worker-receipt.mjs';
+import { createWorkerMessages, reworkEvidence } from './run-transport.mjs';
 import { createBbStageObserver } from './bb-stage-adapter.mjs';
 import { createStageSandboxTransport } from './stage-sandbox-transport.mjs';
 
@@ -144,4 +146,61 @@ test('grouped tamper reports keep all locations and late, distinct violations', 
   assert.equal(data.totalViolations, 30);
   assert.deepEqual(data.violations.flatMap(({ lines, ...rest }) =>
     lines.map(line => ({ ...rest, line }))), violations);
+});
+
+test('large HC receipts lead with late blockers and point to the complete worker projection', async t => {
+  const root = await temporaryRoot(t);
+  const findings = Array.from({ length: 110 }, (_, i) => ({
+    severity: i < 108 ? 'P2' : i === 108 ? 'P1' : 'P0', file: 'module.js', line: i + 1,
+    actual: '🧪'.repeat(300) + String(i), expected: 'red test',
+  }));
+  const evidence = { verdict: 'REVIEW_BLOCKED', findings, threadId: 'private-session', directive: 'Repair.' };
+  const text = await feedback(root, 'review_verdict:REVIEW_BLOCKED', evidence);
+  const receipt = text.split('Receipt: ')[1].split('\n')[0];
+  const inline = JSON.parse(receipt);
+  assert.ok(Buffer.byteLength(receipt) <= RECEIPT_BYTES);
+  assert.ok(text.includes(READ_FULL_RECEIPT));
+  assert.equal(inline.truncated, true);
+  assert.equal(inline.counts.findings, findings.length);
+  assert.equal(inline.findings[0].severity, 'P0');
+  assert.equal(inline.findings[1].severity, 'P1');
+  assert.equal(inline.directive, evidence.directive);
+  assert.ok(inline.fullReceipt.startsWith(join(root, 'worker-receipt-')));
+  assert.equal((await stat(inline.fullReceipt)).mode & 0o777, 0o600);
+  const full = await readFile(inline.fullReceipt);
+  assert.equal(inline.receiptBytes, full.length);
+  assert.equal(createHash('sha256').update(full).digest('hex'), inline.sha256);
+  assert.deepEqual(JSON.parse(full), { verdict: evidence.verdict, findings, directive: 'Repair.' });
+  assert.doesNotMatch(text, /private-session/);
+});
+
+test('fresh rework budgets escaped UTF-8, retains ungroupable evidence and will not reconstruct missing files', async t => {
+  const root = await temporaryRoot(t);
+  const evidence = { violations: Array.from({ length: 20 }, (_, i) => ({ kind: '調'.repeat(100), item: i })) };
+  assert.ok(Buffer.byteLength(JSON.stringify(evidence)) < RECEIPT_BYTES);
+  assert.ok(asciiJson(evidence).length > RECEIPT_BYTES);
+  const reason = 'tamper_gate_failed';
+  const freshRework = await packFreshRework(root, { reason, sha, evidence: reworkEvidence(reason, evidence) });
+  assert.ok(asciiJson(freshRework.evidence).length <= RECEIPT_BYTES);
+  assert.deepEqual(JSON.parse(await readFile(freshRework.evidence.fullReceipt, 'utf8')), evidence);
+  const text = workerIntakePrompt({ brief: 'Fix the failing check.', tree: '/tree',
+    runtime: 'hc', handoffPath: '/inbox/submission.json', handoff: { candidate_sha: '<sha>' }, freshRework });
+  assert.ok(text.includes(READ_FULL_RECEIPT));
+  assert.ok(text.includes(asciiJson(freshRework)));
+  assert.doesNotMatch(text, nonLatinLetter);
+  await assert.rejects(packFreshRework(join(root, 'absent'), { reason, sha, evidence }), { code: 'ENOENT' });
+});
+
+test('large unstructured feedback is never expanded twice and rework projection preserves pass counts', async t => {
+  const root = await temporaryRoot(t);
+  const evidence = { excerpt: 'x'.repeat(19000), directive: 'y'.repeat(9000),
+    evidence: [{ exit: 0 }, { exit: 1 }, { exit: 2 }] };
+  const filtered = reworkEvidence('local_checks_failed', evidence);
+  assert.equal(filtered.passedChecks, 1);
+  assert.deepEqual(reworkEvidence('local_checks_failed', filtered), filtered);
+  const text = await feedback(root, 'local_checks_failed', evidence);
+  assert.ok(Buffer.byteLength(text) < RECEIPT_BYTES + 1024);
+  assert.doesNotMatch(text, /Review note:|Arbiter directive:/);
+  const inline = JSON.parse(text.split('Receipt: ')[1].split('\n')[0]);
+  assert.deepEqual(JSON.parse(await readFile(inline.fullReceipt)), filtered);
 });
