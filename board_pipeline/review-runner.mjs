@@ -1579,7 +1579,7 @@ export function splitVerdict(value) {
   return { verdict: 'SPLIT', reason, subtasks, subject_digest };
 }
 
-function parseArbiterDecision(text) {
+export function parseArbiterDecision(text) {
   const body = String(text ?? '').trim();
   const json = /^```(?:json)?\s+([\s\S]*?)```$/i.exec(body)?.[1] ?? body;
   try {
@@ -1606,7 +1606,8 @@ export function buildArbiterInstruction(req, prompt = '', onPrepared) {
     'Never waive deterministic gates, DoD or harm 10. Return one JSON code block with subject_digest copied verbatim.',
     'Choose decision=directed_rework with directive, accept_with_notes with notes, or escalate_owner with question.',
     ARBITER_SCORE_RUBRIC,
-    'For an over-scoped card route to Project Teamlead with verdict=SPLIT, reason and subtasks (two or more bounded outcomes).',
+    'For an over-scoped card route to Project Teamlead with exactly {"verdict":"SPLIT","subject_digest":"...",' +
+      '"reason":"...","subtasks":["...","..."]}. Give 2-12 distinct bounded outcomes. Each string is at most 512 characters.',
     'Specification and reviewer context (any reviewer output format applies to the reviewer only):',
     prompt,
     `Independent arbitration for Board #${req.task_id}${req.attempt_id ? ' attempt ' + req.attempt_id : ''}.`,

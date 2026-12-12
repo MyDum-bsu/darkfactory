@@ -23,7 +23,7 @@ import {
   validateArbiterScore,
 } from './review-policy.mjs';
 import {
-  ReviewDenied, buildArbiterInstruction,
+  ReviewDenied, buildArbiterInstruction, parseArbiterDecision,
   assertCrossFamily,
   hasValidFinding,
   parseReviewVerdict,
@@ -715,18 +715,6 @@ export function isolatedDevinReviewRunner({ journal, reviewContext, prompt = '',
   };
 }
 
-function parseArbiterJson(text) {
-  const body = String(text ?? '').trim();
-  const json = /^```(?:json)?\s+([\s\S]*?)```$/i.exec(body)?.[1] ?? body;
-  try {
-    const decision = JSON.parse(json);
-    if (isPlainObject(decision)) return decision;
-  } catch (cause) {
-    throw new ReviewDenied('arbiter_response_invalid', { cause });
-  }
-  throw new ReviewDenied('arbiter_response_invalid');
-}
-
 export function isolatedDevinArbiterRunner({ journal, prompt = '', timeoutMs, idleTimeoutMs, maxWallMs,
   transport, devinTransport, beforeEffect, signal, onPrepared, acceptorScore = true } = {}) {
   if (acceptorScore !== true || (journal !== undefined && !isAbsolute(journal))) {
@@ -756,7 +744,7 @@ export function isolatedDevinArbiterRunner({ journal, prompt = '', timeoutMs, id
           ...observed.evidence, actual: pin, export: exportRaw,
         }), { mode: 0o600, flag: 'wx' });
       }
-      const decision = parseArbiterJson(observed.text);
+      const decision = parseArbiterDecision(observed.text);
       if (!SHA256.test(req.subject_digest ?? '') || decision.subject_digest !== req.subject_digest) {
         throw new ReviewDenied('arbiter_subject_mismatch');
       }
