@@ -1,15 +1,13 @@
-// Control Room Aggregator (V2-3, Hybrid Variant B) — единый read-only
+// Control Room Aggregator (V2-3, Hybrid Variant B) — единый
 // владелец Unix socket (push-события контроллеров через event-bus.mjs) и
 // HTTP/SSE сервера на 127.0.0.1:<port> (дефолт 44110, --port /
 // DF_CONTROL_ROOM_PORT, 0 для ephemeral).
 //
-// READ-ONLY ПО УМОЛЧАНИЮ: только GET/HEAD (POST/PUT/PATCH/DELETE → 405), ноль
-// mutating-запросов в Board, ноль записи в worktree/state. Host/Origin
-// guard против DNS-rebinding/CSRF, строгий CSP, все недоверенные строки
-// санитизируются. Единственное исключение — Authenticated Owner Write-API
-// (POST /api/owner/answer|unblock|cancel): fail-closed, активно только при
-// заданном ownerWriteToken И ownerActions port; constant-time Bearer check,
-// строгий Origin/Host guard, тело ≤ 16 KiB, idempotency dedup.
+// По умолчанию только чтение. Для /api/owner/* нужны ownerWriteToken и
+// ownerActions. Для /api/telegram/* действуют отдельные bearer, локальная
+// политика и kill-switch. Порт хранит квитанции в приватном SQLite.
+// Только отдельный локальный шлюз может передать intake в Board и Herdr.
+// У обоих API есть проверки Origin/Host и предел тела 16 KiB.
 //
 // Агрегация по ключу (project, task_id, attempt_id, epoch):
 //   - push-события Unix socket + хвост events.ndjson (ring-buffer ≤ 2000);
@@ -23,7 +21,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { homedir } from 'node:os';
@@ -36,6 +34,8 @@ import { normalizeEvent } from '../../board_pipeline/event-bus.mjs';
 import { areScopesDisjoint, normalizeScopePattern } from '../../board_pipeline/scope-disjoint.mjs';
 import { isAllowedHost, isAllowedOrigin, isAllowedFetchSite, sanitizeTerminalText,
   SECURITY_HEADERS } from './origin-guard.mjs';
+import { killSwitchState } from './telegram-store.mjs';
+import { telegramSurface } from './telegram-http.mjs';
 import { createNetHealthMonitor } from './net-health.mjs';
 import { createFinopsProvider } from './finops.mjs';
 import { buildAdaptiveGatesSummary } from '../../board_pipeline/adaptive-gates.mjs';
@@ -469,33 +469,11 @@ export async function loadBbThreadsFromCli({ execImpl, maxShow = BB_SHOW_MAX_THR
 // означает false (стоп не включён); отсутствие, другое содержимое или ошибка
 // чтения — true. Без настроенного пути состояние честно неизвестно (null).
 export async function readKillSwitchState(path) {
-  if (typeof path !== 'string' || !path) return null;
-  try {
-    // Observer повторяет fail-closed инварианты createPilotSwitch: при любом
-    // ослаблении каталога/файла демон считает switch закрытым, поэтому пульт
-    // не имеет права показывать безопасное off по одному содержимому run\n.
-    const directory = dirname(path);
-    const canonicalDirectory = await realpath(directory).catch(() => null);
-    if (canonicalDirectory !== directory) return true;
-    const dirStat = await lstat(directory);
-    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-    if (!dirStat.isDirectory() || (dirStat.mode & 0o077) !== 0 ||
-        (uid !== null && dirStat.uid !== uid)) return true;
-    const st = await lstat(path);
-    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.size !== 4 ||
-        (st.mode & 0o077) !== 0 || (uid !== null && st.uid !== uid)) return true;
-    const handle = await open(path, 'r');
-    try {
-      const buffer = Buffer.alloc(5);
-      const { bytesRead } = await handle.read(buffer, 0, 5, 0);
-      return bytesRead === 4 && buffer.subarray(0, 4).toString('utf8') === 'run\n' ? false : true;
-    } finally {
-      await handle.close().catch(() => {});
-    }
-  } catch {
-    return true;
-  }
+  return killSwitchState(path);
 }
+
+const defaultStateDir = () => join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'darkfactory');
+const noBoardProvider = async () => [];
 
 const WEEKLY_AUDIT_MAX_BYTES = 1024 * 1024;
 
@@ -600,7 +578,8 @@ export function createControlRoomAggregator({
   slotRegistryDir = join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'darkfactory-lab', 'slots'),
   fleetDir,
   ringLimit = RING_LIMIT,
-  boardTasksProvider = async () => [],
+  boardTasksProvider = noBoardProvider,
+  boardAdmissionProvider = boardTasksProvider,
   bbThreadsProvider = async () => [],
   branchDriftProvider = null,
   netHealth = null,
@@ -616,7 +595,10 @@ export function createControlRoomAggregator({
   now = () => Date.now(),
   ownerWriteToken = null,
   ownerActions = null,
-  killSwitchPath = null,
+  telegramPortToken = null,
+  herdrPortToken = null,
+  telegramDirectory = join(stateDir ?? defaultStateDir(), 'telegram-ops'),
+  killSwitchPath = join(telegramDirectory, 'kill-switch'),
   weeklyAuditPath = null,
   skillCatalogStatusPath = null,
   snapshotCacheTtlMs = 0,
@@ -643,7 +625,11 @@ export function createControlRoomAggregator({
   // { at, response }. TTL + FIFO-eviction; кэшируются только успешные ответы.
   const ownerIdempotencyCache = new Map();
   const ownerIdempotencyInFlight = new Map();
-  const ownerWriteEnabled = Boolean(typeof ownerWriteToken === 'string' && ownerWriteToken &&
+  const telegram = telegramSurface({ directory: telegramDirectory, killSwitchPath, token: telegramPortToken,
+    herdrToken: herdrPortToken, legacyToken: ownerWriteToken, now, readBody: readRequestBody,
+    equal: bearerTokenEqual, headers: jsonHeaders, projects,
+    checkBoard: project => boardAdmissionProvider === noBoardProvider ? null : boardAdmissionProvider(project) });
+  const legacyOwnerWriteEnabled = Boolean(telegram.distinct && typeof ownerWriteToken === 'string' && ownerWriteToken &&
     typeof ownerActions?.answer === 'function');
 
   const attemptKey = e => [e.project ?? '', e.task_id ?? '', e.attempt_id ?? '',
@@ -828,10 +814,14 @@ export function createControlRoomAggregator({
         'A saved weekly evolution report has pending evidence for owner review.', weekly.evidence));
     }
     const needsYou = [...columns.needsYou, ...systemRows];
+    const telegramOps = telegram.snapshot(killSwitch === false && boardTasksProvider !== noBoardProvider &&
+      board.boardStatus.ok === true);
     return {
       ts: new Date(now()).toISOString(),
       reconcile: reconciled,
-      ownerWriteEnabled,
+      ownerWriteEnabled: telegram.configured ? telegramOps.capabilities.answers : legacyOwnerWriteEnabled,
+      legacyOwnerWriteEnabled,
+      telegramOps,
       killSwitch,
       ...columns,
       needsYou,
@@ -868,7 +858,7 @@ export function createControlRoomAggregator({
   let snapshotCached = null;
   let snapshotCachedAt = -Infinity;
   function snapshot() {
-    const ttl = Number.isFinite(snapshotCacheTtlMs) && snapshotCacheTtlMs > 0
+    const ttl = !telegram.configured && Number.isFinite(snapshotCacheTtlMs) && snapshotCacheTtlMs > 0
       ? snapshotCacheTtlMs : 0;
     const at = now();
     if (ttl && snapshotCached !== null && at - snapshotCachedAt <= ttl) {
@@ -993,7 +983,7 @@ export function createControlRoomAggregator({
     };
     const portMethod = ownerActions !== null && typeof ownerActions === 'object'
       ? ownerActions[action] : null;
-    if (!ownerWriteToken || typeof ownerWriteToken !== 'string' ||
+    if (!telegram.distinct || !ownerWriteToken || typeof ownerWriteToken !== 'string' ||
         typeof portMethod !== 'function') {
       reply(403, { ok: false, error: 'write_api_disabled' });
       return;
@@ -1094,6 +1084,7 @@ export function createControlRoomAggregator({
       res.end(JSON.stringify({ error: 'forbidden_fetch_site' }));
       return;
     }
+    if (url.pathname.startsWith('/api/telegram/')) return telegram.handle(req, res, url);
     if (req.url.startsWith('/api/attempt-artifacts/') || req.url === '/api/attempt-artifacts') {
       const reply = (status, body) => {
         res.writeHead(status, jsonHeaders({ 'Cache-Control': 'no-store', ...(status === 405 ? { Allow: 'GET' } : {}) }));
@@ -1220,6 +1211,7 @@ export function createControlRoomAggregator({
       sseClients.clear();
       if (httpServer) await new Promise(resolve => httpServer.close(resolve));
       if (sockServer) await new Promise(resolve => sockServer.close(resolve));
+      telegram.close();
     },
     snapshot,
     ingest,
@@ -1333,6 +1325,7 @@ async function cli(argv) {
     slotRegistryDir: values['slot-registry-dir'],
     netHealth,
     boardTasksProvider: observeBoard.fetchTasks,
+    boardAdmissionProvider: project => observeBoard.fetchAdmission(project, projects),
     bbThreadsProvider: () => loadBbThreadsFromCli(),
     branchDriftProvider: driftProvider,
     modelsProvider: createModelsProvider({
@@ -1351,8 +1344,10 @@ async function cli(argv) {
     // write API остаётся fail-closed write_api_disabled даже с токеном.
     ownerWriteToken: values['owner-write-token'] ??
       process.env.DF_CONTROL_ROOM_WRITE_TOKEN ?? null,
-    killSwitchPath: values['kill-switch'] ??
-      process.env.DF_CONTROL_ROOM_KILL_SWITCH ?? null,
+    telegramPortToken: process.env.TELEGRAM_OPS_PORT_TOKEN,
+    herdrPortToken: process.env.HERDR_OPS_PORT_TOKEN,
+    telegramDirectory: process.env.DF_TELEGRAM_OPS_DIR,
+    killSwitchPath: values['kill-switch'] ?? process.env.DF_CONTROL_ROOM_KILL_SWITCH,
     weeklyAuditPath: values['weekly-audit'] ?? null,
     skillCatalogStatusPath: values['skill-catalog-status'] ?? process.env.DF_SKILL_CATALOG_STATUS ?? null });
   const { port: actual } = await aggregator.start();

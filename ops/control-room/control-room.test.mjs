@@ -3109,11 +3109,11 @@ test('owner write-api: concurrent duplicate idempotency keys await one in-flight
   });
 });
 
-test('aggregator killSwitch: null when unconfigured, false for run file, true for stop/missing', async () => {
+test('aggregator killSwitch: default path fails closed, false for run file, true for stop/missing', async () => {
   assert.equal(await readKillSwitchState(null), null);
   const unconfigured = createControlRoomAggregator({ port: 0,
     modelsProvider: null, finopsProvider: null, telemetryProvider: async () => null });
-  assert.equal((await unconfigured.snapshot()).killSwitch, null);
+  assert.equal((await unconfigured.snapshot()).killSwitch, true);
 
   const dir = await mkdtemp(join(tmpdir(), 'cr-kill-switch-'));
   try {

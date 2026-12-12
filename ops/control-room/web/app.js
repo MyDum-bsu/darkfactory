@@ -776,7 +776,7 @@ function renderBoard(snap) {
   list('running', snap.running ?? [], 'running', 'Нет активных попыток');
   list('queued', snap.queued ?? [], 'queued', 'Очередь пуста');
   list('needs-owner', snap.needsOwner ?? [], 'owner', 'Нет вопросов владельцу', undefined,
-    snap.ownerWriteEnabled === true);
+    (snap.legacyOwnerWriteEnabled ?? snap.ownerWriteEnabled) === true);
   restoreActiveTextControl($('needs-owner'), activeOwnerText);
   const done = snap.recentlyCompleted ?? [];
   $('count-done').textContent = done.length;

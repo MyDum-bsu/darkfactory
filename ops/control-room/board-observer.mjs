@@ -120,7 +120,7 @@ export function createBoardObserver({ boardUrl, token = null,
 
   // Board отдаёт cursor следующей страницы; повтор/пустая страница — конец,
   // а жёсткий bound защищает наблюдателя от бесконечного потока.
-  const readChannel = async channel => {
+  const readChannel = async (channel, strict = false) => {
     const maxPages = 100;
     const seen = new Set();
     const tasks = [];
@@ -137,6 +137,16 @@ export function createBoardObserver({ boardUrl, token = null,
         : Array.isArray(body) ? body : [];
       tasks.push(...entries);
       const next = body?.cursor ?? body?.next_cursor ?? body?.nextCursor ?? null;
+      // Both SDKs repeat the last cursor on the empty terminal page. A
+      // repeated cursor on a nonempty page cannot prove complete coverage.
+      if (strict && (!Array.isArray(body?.tasks) ||
+          entries.some(entry => {
+            const task = toTask(entry);
+            return task?.task_id == null || task.channel !== channel;
+          }) || (next != null && next !== '' && (typeof next !== 'string' && !Number.isSafeInteger(next) ||
+            (entries.length > 0 && seen.has(String(next))))))) {
+        return { ok: false, code: 'incomplete_board_observation' };
+      }
       if ((next !== null && typeof next !== 'string' && typeof next !== 'number') ||
           next === null || next === '' || !entries.length || seen.has(String(next))) {
         return { ok: true, status, body: { ...(firstBody && typeof firstBody === 'object' ? firstBody : {}), tasks } };
@@ -214,6 +224,19 @@ export function createBoardObserver({ boardUrl, token = null,
   // История вызовов: наблюдённые задачи (совместимость с провайдером).
   const observer = async () => (await fetchTasks()).tasks;
   observer.fetchTasks = fetchTasks;
+  // Admission cannot use a cached dashboard or infer an empty queue from an
+  // unrecognised response. Only read channels enrolled at startup.
+  observer.fetchAdmission = async (project, projects = []) => {
+    const enrolled = channelList.filter(channel => canonicalProjectForTask({ channel }, projects) === project);
+    if (!enrolled.length || project === 'unassigned') return { ok: false };
+    const tasks = [];
+    for (const channel of enrolled) {
+      const page = await readChannel(channel, true);
+      if (!page.ok) return { ok: false };
+      tasks.push(...page.body.tasks.map(toTask));
+    }
+    return { ok: true, tasks };
+  };
   observer.close = () => { for (const view of views.values()) view.reset(); };
   observer.boardUrl = base;
   observer.channels = [...channelList];
@@ -383,6 +406,17 @@ export function canonicalProjectForTask(task, enrolledProjects = []) {
   const ids = new Set(matches.filter(p => p.channel === matches[0].channel)
     .map(p => projectAlias(textValue(p.repo_id))));
   return ids.size === 1 ? [...ids][0] : 'unassigned';
+}
+
+export function writerAvailable(tasks, project, projects = []) {
+  const inactive = new Set(['ready', 'queued', 'waiting', 'blocked', 'completed', 'done', 'failed', 'canceled', 'cancelled']);
+  return Array.isArray(tasks) && tasks.every(task => {
+    if (inactive.has(task?.state)) return true;
+    const id = canonicalProjectForTask(task, projects);
+    if (!id || id === 'unassigned' || id === project) return false;
+    // A mutable label must never hide a writer in the enrolled channel.
+    return !task?.channel || canonicalProjectForTask({ channel: task.channel }, projects) !== project;
+  });
 }
 
 const PROJECT_LANES = ['running', 'needsOwner', 'ready', 'blocked', 'completed'];
