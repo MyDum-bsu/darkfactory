@@ -591,6 +591,69 @@ test('df-watch-task.sh discovers slots beyond S4 in numeric order with no slot c
   }
 });
 
+test('df-watch-task.sh scans all fleet and numeric slots with one Node process and no integer wrap', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'df-watch-fleet-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const script = join(HERE, 'df-watch-task.sh');
+  const count = join(root, 'starts');
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'node'), '#!/bin/sh\necho start >> "$WATCH_COUNT"\nexec "$WATCH_NODE" "$@"\n', { mode: 0o700 });
+  const env = { ...process.env, PATH: bin + ':' + process.env.PATH, WATCH_COUNT: count, WATCH_NODE: process.execPath };
+  const run = (...args) => runFile(script, ['--state-root', root, '--once', '--no-stream', ...args], { env, timeout: 5000 });
+  const slots = ['slot02', 'slot18446744073709551618', ...Array.from({ length: 9 }, (_, n) => 'fleet-p' + n)];
+  for (const id of slots) {
+    const path = join(root, 'daemon-state-' + id);
+    await mkdir(path);
+    await writeFile(join(path, 'attempt.json'), JSON.stringify({ taskId: 'visible-' + id, phase: 'working' }));
+  }
+  await mkdir(join(root, 'daemon-state-fleet-broken'));
+  await writeFile(join(root, 'daemon-state-fleet-broken/attempt.json'), '{');
+  await writeFile(join(root, 'daemon-fleet-p0.log'), 'first\nlast\n');
+  const all = await run('--lines', '1');
+  assert.equal(all.code, 0, all.stderr);
+  assert.equal(await readFile(count, 'utf8'), 'start\n');
+  assert.match(all.stdout, /attempt unreadable/);
+  for (const id of slots) assert.ok(all.stdout.includes('visible-' + id), id);
+  assert.match(all.stdout, /S18446744073709551618  /);
+  assert.match(all.stdout, /Fleet p0  [\s\S]+last/);
+  assert.doesNotMatch(all.stdout, /first/);
+  const two = await run('--slot', '0002');
+  assert.equal(two.code, 0, two.stderr);
+  assert.match(two.stdout, /S2  [\s\S]+visible-slot02/);
+  assert.doesNotMatch(two.stdout, /18446744073709551618|Fleet/);
+});
+
+test('df-watch-task.sh scopes the task-card argument before hc reads and refuses unsafe raw IDs', async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'df-watch-card-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const root = join(tmp, 'state-\x1b]0;bad-title\x07');
+  const script = join(HERE, 'df-watch-task.sh');
+  const capture = join(tmp, 'capture');
+  const env = { ...process.env, PATH: join(HERE, 'test-fixtures') + ':' + process.env.PATH, HC_CAPTURE: capture };
+  const run = (...args) => runFile(script, ['--state-root', root, ...args], { env, timeout: 5000 });
+  for (const [taskId, threadId] of [[41, 'next'], [42, 'df-42'], [43, 'df-\x0043'], [44, 'evil\x1b[2J']]) {
+    const dir = join(root, 'daemon-state-fleet-p' + taskId);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'attempt.json'), JSON.stringify({ taskId, threadId, phase: 'work\x9d0;bad-title\x9cing' }));
+  }
+  await writeFile(join(root, 'daemon-fleet-p42.log'), 'another task\n');
+  await symlink(join(root, 'daemon-state-fleet-p42'), join(root, 'daemon-state-fleet-shadow'));
+  const result = await run('42');
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Fleet p42/);
+  assert.match(result.stdout, /working/);
+  assert.doesNotMatch(result.stdout, /bad-title|another task|shadow|next|evil|[\x00\x07\x1b\x7f-\x9f]/);
+  assert.equal(await readFile(capture, 'utf8'), 'read\n--\ndf-42\n');
+  await rm(capture);
+  for (const task of ['43', '44']) assert.match((await run(task)).stdout, /invalid thread id/);
+  const missing = await run('99');
+  assert.equal(missing.stdout, '');
+  assert.match(missing.stderr, /no active attempt/);
+  for (const args of [['0'], ['42;extra'], ['42', '43']]) assert.equal((await run(...args)).code, 2);
+  await assert.rejects(stat(capture), { code: 'ENOENT' });
+});
+
 test('df-watch-task.sh strips ANSI/OSC control characters from attempt metadata and controller log lines', async () => {
   const root = await mkdtemp(join(tmpdir(), 'df-watch-ansi-'));
   const stateRoot = join(root, 'state');

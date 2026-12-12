@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # df-watch-task.sh — multi-slot live monitor for the Darkfactory hc runtime.
 #
-# Scans the daemon state root for `daemon-state*/attempt.json` snapshots and
-# `daemon*.log` controller logs, dynamically discovering every active slot
-# (S1..SN — two-digit slots like S8/S9/S10+ included), then streams the live
-# worker session for each active attempt via `hc read <threadId>`.
+# Scans `daemon-state*/attempt.json` and `daemon*.log` once per refresh.
+# Lists numbered slots and named fleet projects separately. Streams the
+# worker session for each selected attempt via `hc read -- <threadId>`.
 #
 # Read-only: the script never writes into state directories, never signals
 # workers, and never mutates the board. JSON extraction uses the host Node
@@ -12,10 +11,11 @@
 # needed beyond bash, coreutils and the hc CLI.
 #
 # Usage:
-#   df-watch-task.sh [--state-root DIR] [--slot N] [--lines N]
+#   df-watch-task.sh [TASK_ID] [--state-root DIR] [--slot N] [--lines N]
 #                    [--interval SEC] [--once|--watch] [--no-stream]
 #
 # Options:
+#   TASK_ID            show this Board task only, without shared logs
 #   --state-root DIR   daemon state root (default: $DF_STATE_ROOT or
 #                      ${XDG_STATE_HOME:-~/.local/state}/darkfactory)
 #   --slot N           show only slot N (any positive integer); default
@@ -32,13 +32,14 @@ export LC_ALL
 
 state_root=''
 slot_filter=''
+task_filter=''
 lines=20
 interval=5
 watch_mode=false
 stream=true
 
 usage() {
-  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '1d; /^#/!q; s/^# \{0,1\}//p' -- "$0" >&2
 }
 
 while (($#)); do
@@ -60,6 +61,9 @@ while (($#)); do
     --no-stream) stream=false; shift ;;
     # Bare `exit` propagates the status of the usage printout itself.
     -h|--help) usage; exit ;;
+    [0-9]*)
+      if [[ -n "$task_filter" || ! "$1" =~ ^[1-9][0-9]{0,14}$ ]]; then usage; exit 2; fi
+      task_filter="$1"; shift ;;
     *) usage; exit 2 ;;
   esac
 done
@@ -77,231 +81,154 @@ fi
 # are canonicalized so `04` and `4` address the same slot.
 if [[ -n "$slot_filter" ]]; then
   if [[ ! "$slot_filter" =~ ^0*[1-9][0-9]*$ ]]; then
-    printf 'df-watch-task: --slot must be a positive integer >= 1, got %s\n' "$slot_filter" >&2
+    printf 'df-watch-task: --slot must be a positive integer >= 1\n' >&2
     exit 2
   fi
-  slot_filter=$((10#$slot_filter))
 fi
 
 # --lines and --interval are interpolated into tail/sleep invocations, so
 # they must be plain positive integers: anything else is a usage error
 # (exit 2) instead of a half-broken render loop.
 if [[ ! "$lines" =~ ^0*[1-9][0-9]*$ ]]; then
-  printf 'df-watch-task: --lines must be a positive integer >= 1, got %s\n' "$lines" >&2
+  printf 'df-watch-task: --lines must be a positive integer >= 1\n' >&2
   exit 2
 fi
 if [[ ! "$interval" =~ ^0*[1-9][0-9]*$ ]]; then
-  printf 'df-watch-task: --interval must be a positive integer >= 1, got %s\n' "$interval" >&2
+  printf 'df-watch-task: --interval must be a positive integer >= 1\n' >&2
   exit 2
 fi
 
-# Extract selected fields from an attempt.json snapshot. Prints exactly six
-# lines in fixed order: task_id, attempt_id, epoch, phase, thread_id,
-# worktree. Missing keys yield empty lines. Values are machine-generated ids
-# and paths (single-line by construction); embedded newlines are flattened
-# defensively so the line protocol cannot shift.
-read_attempt_fields() {
-  node --input-type=module -e '
-    import { readFile } from "node:fs/promises";
-    const file = process.argv[1];
-    let parsed = null;
-    try { parsed = JSON.parse(await readFile(file, "utf8")); } catch {}
-    const object = parsed !== null && typeof parsed === "object" ? parsed : {};
-    const pick = (...keys) => {
-      for (const key of keys) {
-        const value = object[key];
-        if (typeof value === "string" && value) return value;
-        if (typeof value === "number" && Number.isFinite(value)) return String(value);
-      }
-      return "";
-    };
-    const flat = value => value.replace(/[\r\n]+/g, " ");
-    const fields = [
-      pick("task_id", "taskId"),
-      pick("attempt_id", "attemptId"),
-      pick("epoch"),
-      pick("phase", "status", "state"),
-      pick("thread_id", "threadId", "worker_thread_id", "hc_thread_id", "runtime_id", "runtimeId"),
-      pick("worktree", "cwd"),
-    ];
-    process.stdout.write(fields.map(flat).join("\n") + "\n");
-  ' "$1" 2>/dev/null
-}
-
-# Slot digit carried by a file or directory name; empty when absent.
-# Only the dedicated slot suffix counts: `-s<N>$` or `slot-?<N>$` on the
-# extensionless stem (so daemon-slot2.log and daemon-state-slot3 both
-# resolve). Digits anywhere else — dates, pids, serial numbers embedded in
-# the middle of a rotated log name — must NOT steer slot assignment.
-slot_digit() {
-  local name stem digit=''
-  name="$(basename -- "$1")"
-  stem="${name%.log}"
-  if [[ "$stem" =~ -s([0-9]+)$ ]]; then
-    digit="${BASH_REMATCH[1]}"
-  elif [[ "$stem" =~ slot-?([0-9]+)$ ]]; then
-    digit="${BASH_REMATCH[1]}"
-  fi
-  printf '%s' "$digit"
-}
-
-# Strip terminal control sequences from untrusted stream output before it
-# is printed: CSI sequences (ESC [ ... final), OSC sequences (ESC ] ...
-# terminated by BEL or ST), remaining one-shot ESC sequences, and C0
-# control bytes except tab. Without this a worker session could redraw or
-# inject into the operator's terminal.
-strip_control() {
-  sed -e 's/\x1b\[[0-?]*[ -/]*[@-~]//g' \
-      -e 's/\x1b\][^\x07\x1b]*\(\x07\|\x1b\\\)\?//g' \
-      -e 's/\x1b[@-Z\\-_]//g' \
-      -e 's/[\x00-\x08\x0b-\x1f\x7f]//g'
-}
-
-# Sanitize one small metadata value before it is printed. attempt.json
-# fields are machine-generated but not trusted terminal input: a hostile or
-# corrupted snapshot must never redraw or inject into the operator's
-# terminal, so every printed field passes the same CSI/OSC/C0 filter as the
-# live session stream.
-sanitize_field() {
-  printf '%s' "$1" | strip_control
-}
-
-# Numeric slot comparison tolerant of leading zeroes (`04` == `4`). An empty
-# digit is the legacy digit-less layout and belongs to S1.
-slot_matches() {
-  local digit="$1"
-  if [[ -z "$digit" ]]; then digit=1; fi
-  (( 10#$digit == 10#$2 ))
-}
-
-# Discover every active slot from daemon-state* directories and daemon*.log
-# files under the state root — there is no slot cap, so S1..SN (including
-# two-digit slots like S8/S9/S10+) all surface. Prints the canonical decimal
-# slot numbers one per line, numerically sorted.
-discover_slots() {
-  local digit dir candidate
-  local -A seen=()
-  for dir in "$state_root"/daemon-state*/; do
-    [[ -d "$dir" ]] || continue
-    digit="$(slot_digit "$dir")"
-    if [[ -z "$digit" ]]; then digit=1; fi
-    seen[$((10#$digit))]=1
-  done
-  for candidate in "$state_root"/daemon*.log; do
-    [[ -f "$candidate" ]] || continue
-    digit="$(slot_digit "$candidate")"
-    if [[ -z "$digit" ]]; then digit=1; fi
-    seen[$((10#$digit))]=1
-  done
-  if ((${#seen[@]})); then
-    printf '%s\n' "${!seen[@]}" | sort -n
-  fi
-}
-
-print_rule() {
-  printf '%s\n' '------------------------------------------------------------'
-}
-
-# Renders one slot section. Sets the global slot_has_attempt flag so the
-# caller can tell whether any live snapshot was rendered without invoking
-# this renderer in a condition context (which would disable errexit inside).
-render_slot() {
-  local slot="$1" digit dir attempt log
-  slot_has_attempt=false
-  print_rule
-  printf 'S%s  (state root: %s)\n' "$slot" "$state_root"
-  print_rule
-
-  # Locate the newest attempt.json across daemon-state* directories whose
-  # name carries this slot digit. A digit-less daemon-state directory is
-  # the legacy single-writer layout and belongs to S1.
-  attempt=''
-  for dir in "$state_root"/daemon-state*/; do
-    [[ -d "$dir" ]] || continue
-    digit="$(slot_digit "$dir")"
-    if ! slot_matches "$digit" "$slot"; then continue; fi
-    if [[ -f "${dir}attempt.json" ]]; then
-      if [[ -z "$attempt" || "${dir}attempt.json" -nt "$attempt" ]]; then
-        attempt="${dir}attempt.json"
-      fi
-    fi
-  done
-
-  if [[ -z "$attempt" ]]; then
-    printf '  no daemon-state*/attempt.json for this slot\n'
-  else
-    slot_has_attempt=true
-    # mapfile yields an empty array (status zero) when the extractor
-    # produced nothing, so missing fields degrade to empty strings via
-    # the `:-` default instead of masking a failure.
-    local -a fields=()
-    mapfile -t fields < <(read_attempt_fields "$attempt")
-    local task_id="${fields[0]:-}" attempt_id="${fields[1]:-}" \
-      epoch="${fields[2]:-}" phase="${fields[3]:-}" \
-      thread_id="${fields[4]:-}" worktree="${fields[5]:-}"
-    printf '  attempt:  %s\n' "$(sanitize_field "$attempt")"
-    printf '  task:     %s\n' "$(sanitize_field "${task_id:-—}")"
-    printf '  phase:    %s\n' "$(sanitize_field "${phase:-—}")"
-    printf '  thread:   %s\n' "$(sanitize_field "${thread_id:-—}")"
-    printf '  worktree: %s\n' "$(sanitize_field "${worktree:-—}")"
-
-    if [[ "$stream" == true && -n "$thread_id" ]]; then
-      printf '%s\n' '  --- live session (hc read) ---'
-      # The thread id is machine-generated but still untrusted input to a
-      # shell pipeline: whitelist the id alphabet and pass it after `--`
-      # so a leading dash can never become an hc option.
-      if [[ ! "$thread_id" =~ ^[A-Za-z0-9._:-]+$ ]]; then
-        printf '  (invalid thread id — stream skipped)\n'
-      elif command -v hc >/dev/null 2>&1; then
-        timeout 10 hc read -- "$thread_id" 2>&1 | strip_control | tail -n "$lines" | sed 's/^/  /' || \
-          printf '  (hc read unavailable or timed out)\n'
-      else
-        printf '  (hc CLI not found in PATH)\n'
-      fi
-    fi
-  fi
-
-  # Newest controller log whose name carries this slot digit (digit-less
-  # daemon.log belongs to S1, same legacy rule as above).
-  log=''
-  local candidate
-  for candidate in "$state_root"/daemon*.log; do
-    [[ -f "$candidate" ]] || continue
-    digit="$(slot_digit "$candidate")"
-    if ! slot_matches "$digit" "$slot"; then continue; fi
-    if [[ -z "$log" || "$candidate" -nt "$log" ]]; then log="$candidate"; fi
-  done
-  if [[ -n "$log" ]]; then
-    printf '  --- controller log: %s (tail %s) ---\n' "$(sanitize_field "${log##*/}")" "$lines"
-    # Controller log lines are untrusted terminal input exactly like the
-    # worker stream: worker output is relayed into them, so they pass the
-    # same CSI/OSC/C0 strip before printing.
-    if ! tail -n "$lines" -- "$log" 2>/dev/null | strip_control | sed 's/^/  /'; then
-      printf '  (log unreadable)\n'
-    fi
-  fi
-  printf '\n'
-}
-
+# One process and a single state-root scan per refresh. Keep the installed
+# monitor self-contained. Only log tails and explicitly enabled hc reads
+# need child processes, both with fixed argv and a bounded output buffer.
 render_once() {
-  local found=false slot
-  local -a slots=()
-  if [[ -n "$slot_filter" ]]; then
-    slots=("$slot_filter")
-  else
-    mapfile -t slots < <(discover_slots)
-  fi
-  if ((${#slots[@]} == 0)); then
-    printf 'no daemon-state*/ directories or daemon*.log files under state root\n'
-    return
-  fi
-  for slot in "${slots[@]}"; do
-    render_slot "$slot"
-    if [[ "$slot_has_attempt" == true ]]; then found=true; fi
-  done
-  if [[ "$found" == false && -n "$slot_filter" ]]; then
-    printf 'df-watch-task: slot S%s has no active attempt snapshot\n' "$slot_filter" >&2
-  fi
+  node --input-type=module - "$state_root" "$slot_filter" "$lines" "$stream" "$task_filter" <<'NODE'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { basename, join } from 'node:path';
+
+const [root, filter, lines, stream, task] = process.argv.slice(2);
+const canonical = digits => digits.replace(/^0+(?=\d)/, '');
+const slots = new Map();
+const rule = '-'.repeat(60);
+const label = text => text
+  .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '')
+  .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?/g, '')
+  .replace(/\x1b[@-Z\\-_]/g, '')
+  .replace(/[\r\n]+/g, ' ')
+  .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+
+function rowFor(stem) {
+  // Unnumbered fleet projects are independent of the legacy S1 layout.
+  // Never let the newest project overwrite another project's active task.
+  const fleet = /^daemon-(?:state-)?fleet-(.+)$/s.exec(stem)?.[1];
+  const digit = /(?:-s|slot-?)([0-9]+)$/.exec(stem)?.[1];
+  const slot = canonical(digit ?? (fleet ? '' : '1'));
+  if (slot === '0' || (filter && slot !== canonical(filter))) return null;
+  const id = fleet ? 'Fleet ' + fleet : 'S' + slot;
+  if (!slots.has(id)) slots.set(id, { id, slot, fleet });
+  return slots.get(id);
+}
+
+function newest(row, key, path) {
+  try {
+    const stat = lstatSync(path, { bigint: true });
+    if (stat.isFile() && (!row[key] || stat.mtimeNs > row[key].mtimeNs)) {
+      row[key] = { path, mtimeNs: stat.mtimeNs };
+    }
+  } catch { /* A concurrent rotation may remove a snapshot. */ }
+}
+
+let entries = [];
+try { entries = readdirSync(root, { withFileTypes: true }); }
+catch (error) {
+  if (error.code !== 'ENOENT') {
+    console.error('df-watch-task: cannot read state root');
+    process.exit(1);
+  }
+}
+for (const dirent of entries) {
+  const { name } = dirent;
+  const state = dirent.isDirectory() && name.startsWith('daemon-state');
+  const log = dirent.isFile() && name.startsWith('daemon') && name.endsWith('.log');
+  if (!state && !log) continue;
+  const row = rowFor(log ? name.slice(0, -4) : name);
+  if (row) newest(row, state ? 'attempt' : 'log', state ? join(root, name, 'attempt.json') : join(root, name));
+}
+if (filter && !task && !slots.size) rowFor('daemon-state-s' + filter);
+
+function regular(file, read) {
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (stat.isFile()) return read(fd, stat);
+  } catch { /* Keep the other slots visible if this file vanished or is invalid. */ }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+function field(data, ...keys) {
+  for (const key of keys) {
+    const value = data?.[key];
+    if (typeof value === 'string' && value) return value;
+    if (Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function tail(command, args, fd = 'ignore') {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 10_000,
+    killSignal: 'SIGKILL', maxBuffer: 2 ** 20, stdio: [fd, 'pipe', 'ignore'] });
+  if (result.status !== 0 || result.error) return false;
+  const rows = result.stdout.split('\n');
+  if (rows.at(-1) === '') rows.pop();
+  for (const line of rows.slice(-Number(lines))) console.log('  ' + label(line));
+  return true;
+}
+
+const numeric = (a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+const rows = [...slots.values()].sort((a, b) => Number(Boolean(a.fleet)) - Number(Boolean(b.fleet)) ||
+  (a.fleet ? a.id.localeCompare(b.id) : numeric(a.slot, b.slot)));
+let found = false;
+for (const { id, attempt, log } of rows) {
+  const data = attempt && regular(attempt.path, (fd, stat) =>
+    stat.size <= 4 * 1024 * 1024 ? JSON.parse(readFileSync(fd, 'utf8')) : null);
+  const taskId = field(data, 'task_id', 'taskId');
+  if (task && taskId !== task) continue;
+  console.log(rule);
+  console.log('%s  (state root: %s)', label(id), label(root));
+  console.log(rule);
+  if (!attempt) console.log('  no daemon-state*/attempt.json for this slot');
+  else if (!data || typeof data !== 'object' || Array.isArray(data)) console.log('  (attempt unreadable)');
+  else {
+    found = true;
+    const thread = field(data, 'thread_id', 'threadId', 'worker_thread_id', 'hc_thread_id', 'runtime_id', 'runtimeId');
+    const phase = field(data, 'phase', 'status', 'state');
+    const worktree = field(data, 'worktree', 'cwd');
+    console.log('  attempt:  ' + label(attempt.path));
+    console.log('  task:     ' + label(taskId || '—'));
+    console.log('  phase:    ' + label(phase || '—'));
+    console.log('  thread:   ' + label(thread || '—'));
+    console.log('  worktree: ' + label(worktree || '—'));
+    if (stream === 'true' && thread) {
+      console.log('  --- live session (hc read) ---');
+      // Validate the original value. Terminal sanitization must never
+      // transform an invalid id into another session's valid address.
+      if (!/^[A-Za-z0-9._:-]+$/.test(thread)) console.log('  (invalid thread id — stream skipped)');
+      else if (!tail('hc', ['read', '--', thread])) console.log('  (hc read unavailable or timed out)');
+    }
+  }
+  // A controller log may span several tasks. Keep task views scoped.
+  if (log && !task) {
+    console.log('  --- controller log: %s (tail %s) ---', label(basename(log.path)), lines);
+    if (!regular(log.path, fd => tail('tail', ['-n', lines], fd))) console.log('  (log unreadable)');
+  }
+  console.log();
+}
+if (task && !found) console.error('df-watch-task: no active attempt for task ' + task);
+else if (filter && !found) console.error('df-watch-task: slot S' + canonical(filter) + ' has no active attempt snapshot');
+else if (!rows.length) console.log('no daemon-state*/ directories or daemon*.log files under state root');
+NODE
 }
 
 if [[ "$watch_mode" == true ]]; then
