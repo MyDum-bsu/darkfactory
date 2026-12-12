@@ -48,7 +48,7 @@ async function fixture(t) {
 
 test('nine slots dry run, digest-bound apply, idempotent replay and exact private rollback', async t => {
   const { root, registry, slots, originals, all, opts } = await fixture(t);
-  const dry = await runMigration(['--root', root, '--dry-run']);
+  const dry = await runMigration(['--root', root, '--registry', registry, '--dry-run']);
   assert.equal(dry.changed, 9);
   assert.equal(dry.slots[2].beforeDigest, 'f'.repeat(64));
   assert.equal(dry.slots[2].removedOverride, true);
@@ -137,4 +137,56 @@ test('an explicit inventory maps other layouts and cannot alias the same control
   slots[2].state = slots[1].state;
   await writeFile(manifest, JSON.stringify(slots));
   await assert.rejects(migrateFleet({ ...opts, manifest }), /duplicate_slot/);
+});
+
+test('dispatcher YAML binds nonmatching policy and state names to the approved private registry', async t => {
+  const { root, registry, slots, originals } = await fixture(t);
+  const config = join(root, 'fleet.yaml');
+  const switches = join(root, 'switches');
+  await mkdir(switches, { mode: 0o700 });
+  const projects = [];
+  const policies = [];
+  for (const [i, slot] of slots.entries()) {
+    const dir = join(root, 'operator-' + i + '-op');
+    const state = join(root, 'daemon-state-fleet-' + slot.id);
+    const policy = join(dir, 'policy.json');
+    const repo_dir = join(root, 'repos', slot.id);
+    await mkdir(dir, { mode: 0o700 });
+    await mkdir(repo_dir, { recursive: true, mode: 0o700 });
+    await rename(slot.state, state);
+    await rename(slot.policy, policy);
+    const channel = 'project-' + i;
+    const data = { ...JSON.parse(originals[i]), channel, scope: 'pilot',
+      pilot: { enabled: true, killSwitch: join(switches, 'switch-' + i) } };
+    policies.push(JSON.stringify(data));
+    await writeFile(policy, policies[i]);
+    projects.push({ repo_id: slot.id, repo_dir, herdr_space_name: 'Fixture ' + i, channel,
+      worktree: data.route.worktree, state, policy });
+  }
+  const all = () => Promise.all(projects.map(p => readFile(p.policy, 'utf8')));
+  const args = ['--root', root, '--fleet-config', config, '--registry', registry];
+  const write = rows => writeFile(config, 'projects:\n' + rows.map(p => '  - ' + JSON.stringify(p)).join('\n') + '\n',
+    { mode: 0o600 });
+  await write(projects);
+  const dry = await runMigration(args);
+  assert.equal(dry.changed, 9);
+  assert.deepEqual(dry.slots.map(s => s.id), projects.map(p => p.repo_id));
+  const apply = [...args, '--apply', '--expect', dry.planSha256];
+  const other = join(root, 'unused-registry');
+  await mkdir(other, { mode: 0o700 });
+  await assert.rejects(runMigration(apply.map(x => x === registry ? other : x)), /plan_changed/);
+  await assert.rejects(runMigration([...args, '--state-root', root]), /conflicting_layout/);
+  await write([{ ...projects[0], channel: 'wrong' }, ...projects.slice(1)]);
+  await assert.rejects(runMigration(args), /registration_mismatch/);
+  await write([{ ...projects[0], state: projects[1].worktree }, ...projects.slice(1)]);
+  await assert.rejects(runMigration(args), /paths_overlap/);
+  await write([...projects].reverse());
+  await assert.rejects(runMigration(apply), /plan_changed/);
+  assert.deepEqual(await all(), policies);
+  await write(projects);
+  assert.equal((await runMigration(apply)).changed, 9);
+  assert.equal((await runMigration(args)).changed, 0);
+  assert.equal((await runMigration([...args, '--rollback', '--apply'])).restored, 9);
+  assert.deepEqual(await all(), policies);
+  assert.deepEqual(await readdir(switches), [], 'admission remains stopped throughout');
 });

@@ -13,6 +13,7 @@ import { retiredModelViolation } from '../../board_pipeline/model-retirement.mjs
 import { operatorReviewSetup } from '../../board_pipeline/review-setup.mjs';
 import { kernelLock, syncDir } from '../../board_pipeline/slot.mjs';
 import { attemptStatus } from '../policy-migrate.mjs';
+import { fleetReservedPaths, matchesRegistration, parseFleetRegistration } from '../fleet-registration.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 const fail = code => { throw new Error(code); };
@@ -54,10 +55,14 @@ async function discover(root, stateRoot) {
   return slots;
 }
 
-async function inventory({ root, manifest, stateRoot }) {
+async function inventory({ root, manifest, stateRoot, fleetConfig }) {
   await checked(root, 'dir');
-  if (manifest && stateRoot) fail('migration_conflicting_layout');
-  const list = manifest ? parseJson(await read(manifest)) : await discover(root, stateRoot);
+  const layouts = [manifest, stateRoot, fleetConfig].filter(x => x !== undefined);
+  if (layouts.length > 1 || layouts.some(x => typeof x !== 'string' || !isAbsolute(x))) fail('migration_conflicting_layout');
+  const registration = fleetConfig && await read(fleetConfig);
+  const projects = fleetConfig && parseFleetRegistration(registration).projects;
+  const list = projects ? projects.map(p => ({ id: p.repo_id, policy: p.policy, state: p.state }))
+    : manifest ? parseJson(await read(manifest)) : await discover(root, stateRoot);
   if (!Array.isArray(list) || list.length !== count) fail('migration_requires_nine_slots');
   for (const s of list) {
     if (typeof s?.id !== 'string' || !idPattern.test(s.id) || !isAbsolute(s.policy ?? '') ||
@@ -69,8 +74,22 @@ async function inventory({ root, manifest, stateRoot }) {
   for (const key of ['id', 'policy', 'state']) {
     if (new Set(list.map(s => s[key])).size !== count) fail('migration_duplicate_slot');
   }
-  return list.map(({ id, policy, state }) => ({ id, policy, state }))
+  const slots = list.map(({ id, policy, state }) => ({ id, policy, state }))
     .sort((a, b) => a.id < b.id ? -1 : 1);
+  if (projects) {
+    const enrolled = [];
+    for (const p of projects) {
+      const policyData = parseJson(await read(p.policy));
+      if (!matchesRegistration(p, policyData)) fail('migration_registration_mismatch');
+      for (const d of [p.repo_dir, p.worktree, policyData.handoffDir]) await canonicalPolicyPath(d, 'dir');
+      if (policyData.roleRoutingPath !== undefined) await canonicalPolicyPath(policyData.roleRoutingPath, 'file');
+      enrolled.push({ ...p, policyData });
+    }
+    fleetReservedPaths(fleetConfig, enrolled);
+  }
+  // Re-read under the slot locks and after installation. A changed registration
+  // could otherwise move a controller onto a different state lock.
+  return { slots, enrollment: fleetConfig ? hash(registration) : null };
 }
 
 // Change identity fields only. Never rewrite commands, free text, paths,
@@ -100,7 +119,9 @@ async function plan(slot, env) {
   const previous = parseJson(original);
   const { policy, replacements } = upgrade(previous);
   const { effectivePolicy = policy } = await validatePolicyContract(policy, {
-    policyFile: slot.policy, cli: { state: slot.state }, env,
+    // Match daemon preflight for a registered switch. Validate the
+    // private binding without requiring open admission during cutover.
+    policyFile: slot.policy, cli: { state: slot.state, daemon: policy.pilot?.killSwitch !== undefined }, env,
   });
   const setup = await operatorReviewSetup(effectivePolicy, { env });
   const after = await policyFileDigests(effectivePolicy, setup);
@@ -139,9 +160,9 @@ async function idle(slots) {
   }
 }
 
-async function restore(slots, backup) {
+async function restore(slots, backup, binding) {
   const saved = parseJson(await read(backup));
-  if (saved.version !== 1 || saved.slots?.length !== count) fail('migration_backup_invalid');
+  if (saved.version !== 1 || saved.slots?.length !== count || saved.binding !== binding) fail('migration_backup_invalid');
   const pending = [];
   for (const [i, slot] of slots.entries()) {
     const item = saved.slots[i];
@@ -165,42 +186,53 @@ export async function migrateFleet(options, { env = process.env, install = atomi
   const { root, apply, rollback, expect } = options;
   if (!isAbsolute(root ?? '')) fail('migration_absolute_root_required');
   if (rollback && !apply) fail('migration_rollback_requires_apply');
-  const slots = await inventory(options);
+  const { slots, enrollment } = await inventory(options);
+  const registry = options.registry ?? join(env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'darkfactory-lab', 'slots');
+  if (typeof registry !== 'string' || !isAbsolute(registry)) fail('migration_registry_not_absolute');
+  const binding = hash(JSON.stringify({ registry, enrollment }));
+  const verifyInventory = async () => {
+    const current = await inventory(options);
+    if (current.enrollment !== enrollment || JSON.stringify(current.slots) !== JSON.stringify(slots)) {
+      fail('migration_inventory_changed');
+    }
+  };
   const backup = join(root, migrationFile);
   const releases = [];
   try {
     if (apply) {
-      const registry = options.registry ?? join(env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'darkfactory-lab', 'slots');
       await checked(registry, 'dir');
       if ((await lstat(registry)).mode & 0o077) fail('migration_registry_not_private');
       releases.push(await kernelLock(root));
       for (const { state } of slots) releases.push(await kernelLock(join(registry, 'state-' + hash(state) + '.lock')));
     }
+    if (apply) await verifyInventory();
     await idle(slots);
-    if (rollback) return await restore(slots, backup);
+    if (rollback) return await restore(slots, backup, binding);
     const plans = [];
     for (const slot of slots) plans.push(await plan(slot, env));
     const results = plans.map(p => p.result);
-    const digest = hash(JSON.stringify({ slots, results }));
+    const digest = hash(JSON.stringify({ slots, results, binding }));
     if (expect !== undefined && digest !== expect) fail('migration_plan_changed');
     const changes = plans.filter(p => p.result.changed);
     const report = { mode: apply ? 'apply' : 'dry-run', planSha256: digest, changed: changes.length, slots: results };
     if (!apply || !changes.length) return report;
+    await verifyInventory();
     if (await optional(backup)) fail('migration_rollback_pending');
-    await atomic(backup, JSON.stringify({ version: 1, slots: plans.map(({ slot, original, result }) =>
+    await atomic(backup, JSON.stringify({ version: 1, binding, slots: plans.map(({ slot, original, result }) =>
       ({ slot, original, beforeSha256: result.beforeSha256, afterSha256: result.afterSha256 })) }));
     try {
       for (const { slot, original, candidate } of changes) {
         if (await read(slot.policy) !== original) fail('migration_source_drift');
         await install(slot.policy, candidate);
       }
+      await verifyInventory();
       for (const { slot, result } of plans) {
         const verified = await plan(slot, env);
         if (verified.result.beforeSha256 !== result.afterSha256 || verified.result.changed ||
             verified.result.afterDigest !== result.afterDigest) fail('migration_verification_failed');
       }
     } catch (error) {
-      await restore(slots, backup);
+      await restore(slots, backup, binding);
       throw error;
     }
     return report;
@@ -212,11 +244,11 @@ export async function migrateFleet(options, { env = process.env, install = atomi
 export function runMigration(argv) {
   const { values } = parseArgs({ args: argv, options: {
     root: { type: 'string' }, manifest: { type: 'string' }, 'state-root': { type: 'string' },
-    registry: { type: 'string' }, 'dry-run': { type: 'boolean' }, apply: { type: 'boolean' },
+    registry: { type: 'string' }, 'fleet-config': { type: 'string' }, 'dry-run': { type: 'boolean' }, apply: { type: 'boolean' },
     expect: { type: 'string' }, rollback: { type: 'boolean' },
   } });
   if (values['dry-run'] && values.apply) fail('migration_conflicting_modes');
-  return migrateFleet({ ...values, stateRoot: values['state-root'] });
+  return migrateFleet({ ...values, stateRoot: values['state-root'], fleetConfig: values['fleet-config'] });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

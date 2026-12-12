@@ -7,11 +7,11 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseDocument } from 'yaml';
+import { parseFleetRegistration, matchesRegistration, fleetReservedPaths } from './fleet-registration.mjs';
 import { checkChannel } from '../board_pipeline/board-stigmergy.mjs';
 import { applyRoleRoutingOverride, canonicalPolicyPath,
   validatePolicyContract } from '../board_pipeline/config-compiler.mjs';
-import { calculateSlotCapacity, createDispatcher, watchManaged } from '../board_pipeline/dispatcher.mjs';
+import { createDispatcher, watchManaged } from '../board_pipeline/dispatcher.mjs';
 import { reconciliationCode } from '../board_pipeline/failure-taxonomy.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { resolveHerdrSpace, worktreeRepoDir } from '../board_pipeline/herdr-spaces.mjs';
@@ -20,38 +20,17 @@ import { operatorReviewSetup } from '../board_pipeline/review-setup.mjs';
 import { runFactory } from './factory-run.mjs';
 
 const fail = code => { throw new Error(code); };
-const id = v => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(v);
 const overlaps = (a, b) => inside(a, b) || inside(b, a);
-function fields(object, allowed) {
-  if (!object || typeof object !== 'object' || Array.isArray(object) ||
-      Object.keys(object).some(k => !allowed.includes(k))) fail('fleet_config_invalid');
-}
 
 export async function loadFleet(path, { allowLive = false } = {}) {
   await canonicalPolicyPath(path, 'file');
-  const doc = parseDocument(await readFile(path, 'utf8'), { uniqueKeys: true });
-  if (doc.errors.length || doc.warnings.length) fail('fleet_yaml_invalid');
-  const cfg = doc.toJS({ maxAliasCount: 0 });
-  fields(cfg, ['projects', 'pool', 'intervalMs']);
-  const { projects, pool = {}, intervalMs = 5000 } = cfg;
-  fields(pool, ['minSlots', 'maxSlots', 'memoryPerSlotMiB', 'cpuOversubscription']);
-  calculateSlotCapacity({ availableMemoryBytes: 0, cpuCount: 0 }, pool);
-  if (!Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 2 ** 31 - 1 ||
-      !Array.isArray(projects) || !projects.length) fail('fleet_config_invalid');
+  const { projects, pool, intervalMs } = parseFleetRegistration(await readFile(path, 'utf8'));
   const enrolled = [];
   for (const p of projects) {
-    fields(p, ['repo_id', 'repo_dir', 'herdr_space_name', 'channel', 'policy', 'state', 'worktree']);
-    checkChannel(p.channel);
-    if (!id(p.repo_id) || typeof p.herdr_space_name !== 'string' || !p.herdr_space_name.trim()) {
-      fail('fleet_project_invalid');
-    }
     for (const k of ['repo_dir', 'worktree', 'state', 'policy']) await canonicalPolicyPath(p[k], k === 'policy' ? 'file' : 'dir');
     const bytes = await readFile(p.policy, 'utf8');
     const policy = JSON.parse(bytes);
-    if (policy.channel !== p.channel || policy.route?.repoId !== p.repo_id || policy.route.taskId !== undefined ||
-        policy.route.worktree !== p.worktree || !policy.bb?.provider || !policy.bb.model || !policy.pilot?.killSwitch) {
-      fail('fleet_policy_mismatch');
-    }
+    if (!matchesRegistration(p, policy)) fail('fleet_policy_mismatch');
     boardActivation(policy, { allowLive, pilotChannel: p.channel });
     await canonicalPolicyPath(policy.handoffDir, 'dir');
     if (p.worktree === p.repo_dir || await worktreeRepoDir(p.worktree) !== p.repo_dir) fail('fleet_worktree_mismatch');
@@ -66,21 +45,7 @@ export async function loadFleet(path, { allowLive = false } = {}) {
     }
     enrolled.push({ ...p, bytes, policyData: policy, effectivePolicy, roleRoutingBytes });
   }
-  // No aliasing across registrations, including controller state or submission
-  // inboxes placed under another project's writable checkout.
-  const reserved = enrolled.flatMap(p => [p.worktree, p.state, p.policyData.handoffDir]);
-  const allWritable = [...reserved, ...enrolled.map(p => p.repo_dir)];
-  const operatorFiles = [path, ...enrolled.flatMap(p => [
-    p.policy, ...(p.policyData.roleRoutingPath ? [p.policyData.roleRoutingPath] : []),
-  ])];
-  if (new Set(enrolled.map(p => p.repo_id)).size !== enrolled.length ||
-      new Set(enrolled.map(p => p.repo_dir)).size !== enrolled.length ||
-      reserved.some((dir, i) => reserved.slice(i + 1).some(other => overlaps(dir, other)) ||
-        enrolled.some(p => overlaps(dir, p.repo_dir))) ||
-      allWritable.some(dir => operatorFiles.some(file => inside(dir, file)))) {
-    fail('fleet_paths_overlap');
-  }
-  const fleetReservedDirs = Object.freeze([...new Set(allWritable)]);
+  const fleetReservedDirs = fleetReservedPaths(path, enrolled);
   for (const p of enrolled) p.fleetReservedDirs = fleetReservedDirs;
   return { projects: enrolled, intervalMs, pool };
 }
@@ -350,12 +315,7 @@ async function validateReloadedPolicy(p, freshBytes, { allowLive, reservedDirs }
   try {
     await canonicalPolicyPath(p.policy, 'file');
     const policy = JSON.parse(freshBytes);
-    if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
-        policy.channel !== p.channel || policy.route?.repoId !== p.repo_id ||
-        policy.route.taskId !== undefined || policy.route.worktree !== p.worktree ||
-        !policy.bb?.provider || !policy.bb.model || !policy.pilot?.killSwitch) {
-      fail('fleet_policy_invalid');
-    }
+    if (!matchesRegistration(p, policy)) fail('fleet_policy_invalid');
     boardActivation(policy, { allowLive, pilotChannel: p.channel });
     await canonicalPolicyPath(policy.handoffDir, 'dir');
     if (p.policyData?.handoffDir !== undefined && policy.handoffDir !== p.policyData.handoffDir) {
