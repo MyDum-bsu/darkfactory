@@ -29,10 +29,11 @@ if (!positionals.length) {
   const files = [];
   for (const target of positionals) {
     const stats = await lstat(target).catch(() => null);
-    files.push(stats?.isDirectory() ? join(target, 'telemetry.jsonl') : target);
+    if (stats?.isDirectory()) files.push(join(target, 'telemetry.jsonl'), join(target, 'intake.jsonl'));
+    else files.push(target);
   }
   const lines = [];
-  for (const file of files) {
+  for (const file of new Set(files)) {
     lines.push(...await readTelemetryLines(file).catch(() => []));
   }
   const since = typeof values.since === 'string' && values.since ? Date.parse(values.since) : null;

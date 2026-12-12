@@ -4,7 +4,8 @@
 // превращаются в null/заметку в приватном журнале и никогда не ломают приёмку
 // и эффекты контроллера. Никаких секретов и сырых логов в сводке.
 
-import { appendFile, lstat, readFile, rename, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, lstat, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { addAccounting, addSample, hasUsageCounts, PREPARED_KINDS, sumTokens, summarizeAccounting, token } from './usage-accounting.mjs';
 
@@ -33,6 +34,30 @@ async function rotateTelemetryFile(path, lineBytes, maxBytes, maxRotations) {
     });
   }
   await rename(path, `${path}.1`);
+}
+
+async function appendRecord(path, row, maxBytes = TELEMETRY_MAX_BYTES, rotations = TELEMETRY_MAX_ROTATIONS) {
+  const text = JSON.stringify(row) + '\n';
+  await rotateTelemetryFile(path, Buffer.byteLength(text), maxBytes, rotations);
+  const file = await open(path, constants.O_APPEND | constants.O_WRONLY | constants.O_CREAT |
+    constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600);
+  try {
+    const st = await file.stat();
+    if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid()) throw new Error('private_journal_required');
+    if (st.mode & 0o077) await file.chmod(0o600);
+    await file.appendFile(text);
+  } finally { await file.close(); }
+}
+
+// Managed intake occurs before a Board task ID exists. Charge one sample to
+// the batch, including a failed launch, never once per child or as a worker.
+export async function recordManagedIntake({ journal, spec, startedAt, bytes, usage, completed }) {
+  const groups = new Map();
+  const ended = Date.now();
+  addSample(groups, 'lead', spec, 'pi_stream', usage, Math.max(0, ended - startedAt));
+  await appendRecord(join(journal, 'intake.jsonl'), { kind: 'intake_summary', schema: TELEMETRY_SCHEMA,
+    started_at: new Date(startedAt).toISOString(), ended_at: new Date(ended).toISOString(),
+    completed, prepared: { lead: { count: 1, bytes } }, usage_by_source: [...groups.values()] });
 }
 
 // Канонические фазы попытки: spawn воркера, окно работы воркера (между
@@ -911,11 +936,7 @@ export function createTelemetryRecorder({ journal, file = 'telemetry.jsonl', clo
         try {
           const line = { kind: 'attempt_summary', schema: TELEMETRY_SCHEMA, ...record };
           if (notes.length) line.notes = [...notes];
-          const text = `${JSON.stringify(line)}\n`;
-          // Ротация строго до дописи: переполненный активный файл сдвигается
-          // в цепочку .1…N, и строка пишется в свежее начало журнала.
-          await rotateTelemetryFile(path, Buffer.byteLength(text), rotationMaxBytes, rotationMaxRotations);
-          await appendFile(path, text, { mode: 0o600 });
+          await appendRecord(path, line, rotationMaxBytes, rotationMaxRotations);
         } catch (error) {
           note(`telemetry_write_failed:${error?.code ?? error?.message ?? 'unknown'}`);
         }
@@ -990,10 +1011,18 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     cost: { api_equivalent_usd: null, pocket_usd: null },
   };
   const sinceTs = Number.isFinite(since) ? since : null;
+  const intake = emptyFactoryScorecardBucket();
   const entries = [];
   for (const line of lines) {
     let entry;
     try { entry = JSON.parse(line); } catch { aggregate.corrupt += 1; continue; }
+    if (entry?.kind === 'intake_summary' && entry.schema === TELEMETRY_SCHEMA) {
+      if (task !== null || open !== null || sinceTs !== null && !(Date.parse(entry.started_at) >= sinceTs)) continue;
+      intake.attempts++;
+      if (entry.completed === true) intake.closed++;
+      addAccounting(intake, entry, ['lead']);
+      continue;
+    }
     if (entry?.kind !== 'attempt_summary' || entry?.schema !== TELEMETRY_SCHEMA) continue;
     if (task !== null && String(entry.task_id ?? '') !== String(task)) continue;
     if (open !== null && Boolean(entry.open) !== open) continue;
@@ -1057,6 +1086,7 @@ export function aggregateTelemetry(lines, { task = null, since = null, open = nu
     if (!repos.has(repoId)) repos.set(repoId, emptyFactoryScorecardBucket());
     addFactoryScorecardEntry(repos.get(repoId), entry);
   }
+  if (intake.attempts) aggregate.intake = { calls: intake.attempts, completed: intake.closed, ...summarizeAccounting(intake) };
   aggregate.scorecard = finalizeFactoryScorecardBucket(factory);
   aggregate.scorecard.repos = Object.fromEntries([...repos.entries()]
     .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
@@ -1085,6 +1115,7 @@ export function formatFactoryScorecard(aggregate) {
     `Cost: cache-hit=${fmtPct(scorecard.cache_hit_pct)} ` +
       `api-equivalent=${fmtMoney(scorecard.cost?.api_equivalent_usd)} pocket=${fmtMoney(scorecard.cost?.pocket_usd)}`,
   ];
+  if (aggregate.intake) lines.push(intakeSummary(aggregate.intake));
   const repos = Object.entries(scorecard.repos ?? {});
   if (repos.length) {
     lines.push('Repos:');
@@ -1095,6 +1126,10 @@ export function formatFactoryScorecard(aggregate) {
     }
   }
   return lines.join('\n');
+}
+
+function intakeSummary(intake) {
+  return `Managed intake calls=${intake.calls} plan-responses=${intake.completed} bytes=${intake.prepared?.lead?.bytes ?? '-'}`;
 }
 
 export function formatTelemetryReport(aggregate) {
@@ -1128,7 +1163,8 @@ export function formatTelemetryReport(aggregate) {
   } else {
     lines.push('Tokens: unavailable (null — провайдер не отдал usage)');
   }
-  const groups = aggregate.scorecard?.usage_by_source ?? [];
+  if (aggregate.intake) lines.push(intakeSummary(aggregate.intake));
+  const groups = [...aggregate.intake?.usage_by_source ?? [], ...aggregate.scorecard?.usage_by_source ?? []];
   if (groups.length) {
     lines.push('Provider samples (logical input counts cache reads once, - means unknown):');
     for (const g of groups) lines.push(`  ${g.role} ${g.provider ?? '-'}/${g.model ?? '-'} ${g.source ?? '-'}` +

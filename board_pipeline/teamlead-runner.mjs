@@ -17,6 +17,8 @@ import { resolveIntakeMode } from './field-mode.mjs';
 import { inside } from './fs-safe.mjs';
 import { resolveHerdrSpace } from './herdr-spaces.mjs';
 import { teamleadIntakePrompt } from './intake-prompt.mjs';
+import { parseReviewTranscript } from './pi-transcript.mjs';
+import { recordManagedIntake } from './telemetry.mjs';
 import { createPilotSwitch } from './pilot-gate.mjs';
 import { resolveMemoryStoreDir, resolveProjectMemory } from './project-memory.mjs';
 import { verbatimOwnerRequestBlock } from './review-policy.mjs';
@@ -51,7 +53,8 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
   const temp = await realpath(tmpdir());
   if (inside(cwd, temp) || inside(project.worktree, temp)) fail('teamlead_scratch_inside_project');
   const scratch = await mkdtemp(join(temp, 'df-teamlead-'));
-  const output = join(scratch, 'plan.json');
+  const output = join(scratch, 'transcript.jsonl');
+  let sample;
   try {
     // The terminal metadata and process list need only the private file name.
     const input = join(scratch, 'request.txt');
@@ -59,14 +62,42 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
     const argv = ['run', '--no-parent', '--no-notify', '--rm', '--timeout', '240', '--cwd', cwd,
       '--label', `herdr.space=${space}`, '--label', 'darkfactory.role=teamlead', '--',
       '/bin/sh', '-c', 'umask 077; exec "$@" > "$0"', output, 'timeout', '-k', '5s', '180s',
-      'pi', '--print', '--provider', leadProvider, '--model', leadModel, '--no-session', '--no-tools',
+      'pi', '--print', '--mode', 'json', '--provider', leadProvider, '--model', leadModel, '--no-session', '--no-tools',
       '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-approve', '--', `@${input}`];
     // Keep private terminal diagnostics out of dispatcher logs.
+    sample = { journal: project.state, spec: { provider: leadProvider, model: leadModel },
+      startedAt: Date.now(), bytes: Buffer.byteLength(prompt), completed: false };
     await execFile('hc', argv, { signal, timeout: 250_000, env: scrubbedWorkerChildEnv(process.env) })
       .catch(() => fail('teamlead_hc_failed'));
-    const json = await readFile(output, 'utf8');
-    try { return JSON.parse(json); } catch { fail('teamlead_plan_invalid'); }
-  } finally { await rm(scratch, { recursive: true, force: true }); }
+    const st = await lstat(output);
+    if (!st.isFile() || st.nlink !== 1 || st.size > 16 * 1024 * 1024) fail('teamlead_output_invalid');
+    let parsed;
+    try { parsed = parseReviewTranscript(await readFile(output, 'utf8')); }
+    catch { fail('teamlead_output_invalid'); }
+    if (parsed.actual.provider !== leadProvider || parsed.actual.model !== leadModel) fail('teamlead_model_mismatch');
+    const usedTool = parsed.events.some(e => {
+      const message = e?.message ?? e?.data?.message;
+      return (typeof e?.type === 'string' && e.type.startsWith('tool_execution_')) ||
+        message?.role === 'toolResult' || (Array.isArray(message?.content) && message.content.some(p => p?.type === 'toolCall'));
+    });
+    if (parsed.seen.length !== 1 || parsed.toolsAdded?.length || usedTool) fail('teamlead_tools_forbidden');
+    sample.usage = parsed.usage;
+    let result;
+    try { result = JSON.parse(parsed.finalText); } catch { fail('teamlead_plan_invalid'); }
+    sample.completed = true;
+    return result;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+    if (sample?.journal) {
+      try {
+        const dir = await realpath(sample.journal);
+        if (dir !== sample.journal || [cwd, project.worktree, project.policyData?.handoffDir].some(p => inside(p, dir))) {
+          fail('teamlead_journal_invalid');
+        }
+        await recordManagedIntake(sample);
+      } catch { console.error('teamlead_meter_unavailable'); }
+    }
+  }
 }
 
 // Require topological order: a dependency can only name an earlier key in

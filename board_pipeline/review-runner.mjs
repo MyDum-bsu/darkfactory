@@ -21,7 +21,8 @@ import { withModelProxy } from './model-proxy.mjs';
 import { applySeverityGating, APPROVED_AGY_CRITICS, APPROVED_DEVIN_CRITICS, buildReviewInstruction,
   DEVIN_EGRESS, devinModelFamily, isAgyReview, isDevinArbiter, isLegacyPiReview, isSubscriptionPiReview,
   ARBITER_SCORE_RUBRIC, validateArbiterScore } from './review-policy.mjs';
-import { sumUsages } from './telemetry.mjs';
+import { parseReviewTranscript } from './pi-transcript.mjs';
+export { parseReviewTranscript } from './pi-transcript.mjs';
 import { createStreamLoopGuard } from './loop-detector.mjs';
 
 const exec = promisify(execFile);
@@ -203,7 +204,6 @@ const TRUNCATED_TRANSCRIPT = new Set([
   'review_transcript_empty', 'review_transcript_corrupt', 'review_incomplete_turn',
 ]);
 
-const VALID_RAW_STOP_REASONS = new Set(['completed', 'stop', 'STOP', 'end_turn']);
 
 // Незавершённый поток может быть уже дисквалифицирующим, а не оборванным:
 // явный error/auto_retry_end со сбросом либо assistant-сообщение с
@@ -477,12 +477,7 @@ export function hasValidFinding(findings) {
   return Array.isArray(findings) && findings.some(validFinding);
 }
 
-// Парсинг NDJSON-потока `pi --print --mode json`.
-// Возвращает actual { provider, model, reasoningLevel } ассистентских
-// message_end (все обязаны совпадать, включая responseModel/actualModel и
-// providerThinkingLevel/reasoningEffort, когда те присутствуют), объединение
-// ВСЕХ toolsAdded по потоку, суммарный usage ассистентских message_end
-// (null, если провайдер токены не отдал) и текст строго последнего хода.
+// Require a matched tool completion for each named patch part.
 export function piReadActivePatch(events, evidence) {
   const targets = new Map([evidence.active, evidence.preferred, ...evidence.parts ?? []]
     .filter(Boolean).map(path => ['/review/' + path, path]));
@@ -504,98 +499,6 @@ export function piReadActivePatch(events, evidence) {
     }
   }
   return verifiedPatchRead(evidence, [...calls.values()].filter(call => call?.done).map(call => call.path));
-}
-
-export function parseReviewTranscript(ndjson) {
-  const events = [];
-  for (const line of String(ndjson).split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      events.push(JSON.parse(line));
-    } catch {
-      throw new ReviewDenied('review_transcript_corrupt');
-    }
-  }
-  const tools = new Set();
-  const noteTools = (list) => {
-    if (Array.isArray(list)) {
-      for (const t of list) tools.add(typeof t === 'string' ? t : t?.name);
-    }
-  };
-  const seen = [];
-  const usages = [];
-  let hasError = false;
-  let seenSettled = false;
-  let aborted = null;
-  for (const event of events) {
-    noteTools(event?.toolsAdded);
-    noteTools(event?.message?.toolsAdded);
-    if (event?.type === 'session_info') noteTools(event.data?.toolsAdded);
-    if (Array.isArray(event?.messages)) {
-      for (const msg of event.messages) noteTools(msg?.toolsAdded);
-    }
-    if (event?.type === 'error' || event?.type === 'auto_retry_end' && event.success === false) {
-      hasError = true;
-    }
-    if (event?.type === 'agent_settled') {
-      seenSettled = true;
-      // Строгое сравнение с false ниже: отсутствующее/null aborted не проходит.
-      aborted = event.aborted;
-    }
-    if (event?.type !== 'message_end') continue;
-    const message = event.message ?? event.data?.message;
-    if (message?.role !== 'assistant') continue;
-    // VS-3: usage хода — числовые поля суммируются позже (sumUsages);
-    // отсутствующий/нечисловой usage хода не ломает разбор.
-    if (message.usage !== null && typeof message.usage === 'object' &&
-        !Array.isArray(message.usage)) {
-      usages.push(message.usage);
-    }
-    const parts = Array.isArray(message.content) ? message.content : [];
-    const text = parts.filter(p => p?.type === 'text').map(p => p.text).join('\n');
-    seen.push({
-      provider: message.provider,
-      model: message.model,
-      reasoningLevel: message.thinkingLevel,
-      responseModel: message.responseModel ?? message.actualModel ??
-        message.usage?.responseModel ?? message.metadata?.responseModel,
-      effort: message.providerThinkingLevel ?? message.reasoningEffort ??
-        message.usage?.providerThinkingLevel ?? message.metadata?.reasoningEffort,
-      stopReason: message.stopReason,
-      rawStopReason: message.rawStopReason,
-      responseId: message.responseId,
-      text,
-    });
-  }
-  if (seen.length === 0) throw new ReviewDenied('review_transcript_empty');
-  const actual = seen[0];
-  for (const msg of seen) {
-    if (msg.provider !== actual.provider || msg.model !== actual.model ||
-        (msg.responseModel !== undefined && msg.responseModel !== actual.model) ||
-        (actual.responseModel !== undefined && msg.responseModel !== undefined &&
-          msg.responseModel !== actual.responseModel)) {
-      throw new ReviewDenied('review_model_mismatch');
-    }
-    if (msg.reasoningLevel !== actual.reasoningLevel ||
-        (msg.effort !== undefined && msg.effort !== actual.reasoningLevel)) {
-      throw new ReviewDenied('review_effort_mismatch');
-    }
-  }
-  // Только последний ход определяет вердикт: оборванный/пустой финал — отказ,
-  // текст из более ранних ходов не засчитывается.
-  const last = seen.at(-1);
-  const toolsAdded = tools.size ? [...tools] : null;
-  if (hasError || !seenSettled || aborted !== false || last.stopReason !== 'stop' ||
-      (last.rawStopReason !== undefined && !VALID_RAW_STOP_REASONS.has(last.rawStopReason)) ||
-      !last.text.trim()) {
-    throw new ReviewDenied('review_incomplete_turn');
-  }
-  return {
-    actual: { provider: actual.provider, model: actual.model,
-      reasoningLevel: actual.reasoningLevel },
-    seen, toolsAdded, finalText: last.text, responseId: last.responseId, events,
-    usage: sumUsages(usages),
-  };
 }
 
 // Сканер сбалансированных JSON-объектов: извлекает верхнеуровневые {...}

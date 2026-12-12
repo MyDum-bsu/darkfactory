@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, symlink, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -262,6 +262,7 @@ test('rotation: активный файл в пределах лимита до�
 
   const lines = (await readFile(file, 'utf8')).trim().split('\n');
   assert.equal(lines[0], 'seed');
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[1]).kind, 'attempt_summary');
   await assert.rejects(lstat(`${file}.1`), { code: 'ENOENT' });
@@ -1101,4 +1102,20 @@ test('later input never hides impossible provider counters or missing output', (
   assert.equal(report.usage_by_source[0].logical_input, null);
   assert.equal(report.usage_by_source[0].incomplete_output, true);
   assert.equal(report.cost, undefined);
+});
+
+test('journal writes cannot follow a symlink or append to an existing hard link', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'telemetry-link-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = join(root, 'other');
+  await writeFile(target, 'unrelated\n');
+  for (const makeLink of [symlink, link]) {
+    const file = join(root, 'telemetry.jsonl');
+    await makeLink(target, file);
+    const rec = createTelemetryRecorder({ journal: root, clock: () => 0 });
+    await rec.phase('spawn', async () => {});
+    assert.equal((await rec.finish({ outcome: 'done' })).record.outcome, 'done');
+    assert.equal(await readFile(target, 'utf8'), 'unrelated\n');
+    await rm(file);
+  }
 });

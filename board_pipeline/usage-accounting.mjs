@@ -3,7 +3,7 @@
 export const token = value => Number.isFinite(value) && value >= 0 ? value : null;
 export const sumTokens = (a, b) => a == null && b == null ? null : (a ?? 0) + (b ?? 0);
 export const hasUsageCounts = usage => [usage?.input, usage?.output, usage?.cached].some(v => token(v) !== null);
-export const PREPARED_KINDS = ['worker', 'fresh_rework', 'feedback', 'critic', 'arbiter'];
+export const PREPARED_KINDS = ['lead', 'worker', 'fresh_rework', 'feedback', 'critic', 'arbiter'];
 
 function basisOf(source) {
   if (['devin_export', 'devin_session_export'].includes(source)) return 'inclusive';

@@ -11,6 +11,7 @@ import { teamleadIntakePrompt } from './intake-prompt.mjs';
 import { queueModeSpecInputs } from './run-transport.mjs';
 import { writerProofPlan } from './blast-radius.mjs';
 import { watchProjectRequests } from './teamlead-runner.mjs';
+import { aggregateTelemetry, formatTelemetryReport } from './telemetry.mjs';
 import { openUnifiedLedger } from './unified-ledger.mjs';
 import { buildReviewInstruction } from './review-policy.mjs';
 
@@ -61,17 +62,21 @@ async function fixture(t, channel = 'writers') {
     pilot: { killSwitch }, teamlead: { owner_actor: 'owner', arbiter_actor: 'arbiter' }, route: { repoId: 'demo',
       checkProfile: 'checks', finish: 'verified' }, policyDigest: 'b'.repeat(64), label: { key: 'queue', value: 'dev' },
     decisionLedger: { sqlitePath }, projectMemory: { storeDir } };
-  const project = { repo_id: 'demo', repo_dir, channel, herdr_space_name: 'Demo', policy: join(root, 'policy'),
+  const project = { repo_id: 'demo', repo_dir, channel, state: vault, herdr_space_name: 'Demo', policy: join(root, 'policy'),
     policyData, bytes: JSON.stringify(policyData) };
   await writeFile(project.policy, project.bytes);
   const batches = new Map(), launches = [], prompts = [];
-  async function run(events, { result = plan, original = owner } = {}) {
+  async function run(events, { result = plan, original = owner, adjust = x => x } = {}) {
     const stop = new AbortController();
     let sent = false;
     await watchProjectRequests(project, { docsPath, signal: stop.signal, execFile: async (command, argv) => {
       launches.push([command, argv]);
       prompts.push(await readFile(argv.at(-1).slice(1), 'utf8'));
-      await writeFile(argv[argv.indexOf('-c') + 2], JSON.stringify(result));
+      const transcript = adjust([{ type: 'message_end', message: { role: 'assistant',
+        provider: argv[argv.indexOf('--provider') + 1], model: argv[argv.indexOf('--model') + 1],
+        content: [{ type: 'text', text: JSON.stringify(result) }], stopReason: 'stop',
+        usage: { input: 101, output: 17, cacheRead: 34, cacheWrite: 2 } } }, { type: 'agent_settled', aborted: false }]);
+      await writeFile(argv[argv.indexOf('-c') + 2], transcript.map(v => JSON.stringify(v)).join('\n'));
       return { stdout: '' };
     }, fetchImpl: async (url, init) => {
       const { pathname, searchParams } = new URL(url);
@@ -108,7 +113,7 @@ test('managed Board event → project-bound tool-less hc → atomic DAG → dige
   assert.equal(command, 'hc'); assert.equal(args[0], 'run');
   assert.equal(args[args.indexOf('--cwd') + 1], project.repo_dir);
   assert.ok(args.includes('herdr.space=sp-demo'));
-  assert.deepEqual(args.slice(args.indexOf('pi'), -1), ['pi', '--print', '--provider', 'google', '--model', 'gemini-4-neon',
+  assert.deepEqual(args.slice(args.indexOf('pi'), -1), ['pi', '--print', '--mode', 'json', '--provider', 'google', '--model', 'gemini-4-neon',
     '--no-session', '--no-tools', '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-approve', '--']);
   assert.ok(!args.join(' ').includes(quote));
   assert.ok(prompts[0].includes(quote)); assert.match(prompts[0], /Project memory \(read-only, slice digest/);
@@ -191,7 +196,7 @@ test('repositories without code files add no code-context block to the teamlead 
   assert.ok(!prompts[0].includes('Repository code-context map'));
 });
 
-const piTail = (provider, model) => ['pi', '--print', '--provider', provider, '--model', model,
+const piTail = (provider, model) => ['pi', '--print', '--mode', 'json', '--provider', provider, '--model', model,
   '--no-session', '--no-tools', '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files',
   '--no-prompt-templates', '--no-approve', '--'];
 
@@ -450,5 +455,46 @@ test('an invalid pinned brief is rejected even with an enrolled digest and never
     await assert.rejects(run([posted(owner)]), /teamlead_(?:policy|invariant)_invalid/);
     assert.equal(launches.length, 0);
     assert.equal(batches.size, 0);
+  }
+});
+
+test('managed intake charges a replayed two-card batch once and exposes no request or plan in telemetry', async t => {
+  const { project, run, prompts } = await fixture(t);
+  await run([posted(owner)]);
+  await run([posted(owner)]);
+  const record = await readFile(join(project.state, 'intake.jsonl'), 'utf8');
+  assert.doesNotMatch(record, /Implement API|Do not deploy|Preserve API|worker_thread_id/);
+  const lines = record.trim().split('\n');
+  const aggregate = aggregateTelemetry(lines);
+  assert.equal(lines.length, 1);
+  assert.equal(aggregate.attempts, 0);
+  assert.equal(aggregate.intake.calls, 1);
+  assert.equal(aggregate.intake.completed, 1);
+  assert.deepEqual(aggregate.intake.prepared.lead, { count: 1, bytes: Buffer.byteLength(prompts[0]) });
+  const [row] = aggregate.intake.usage_by_source;
+  assert.equal(row.role, 'lead');
+  assert.equal(row.output, 17);
+  assert.equal(row.logical_input, 137);
+  assert.match(formatTelemetryReport(aggregate), /lead google\/gemini-4-neon pi_stream logical-in=137/);
+  assert.equal(aggregateTelemetry(lines, { task: '51' }).intake, undefined);
+  assert.equal(aggregateTelemetry(lines, { open: false }).intake, undefined);
+});
+
+test('unattested or tool-enabled Pi lead responses never publish or supply trusted usage', async t => {
+  for (const [change, reason] of [
+    [events => { events[0].message.model = 'other'; }, /teamlead_model_mismatch/],
+    [events => { events[0].message.provider = 'other'; }, /teamlead_model_mismatch/],
+    [events => { events[1].aborted = true; }, /teamlead_output_invalid/],
+    [events => { events.pop(); }, /teamlead_output_invalid/],
+    [events => { events[0].toolsAdded = ['read']; }, /teamlead_tools_forbidden/],
+    [events => { events.unshift({ type: 'tool_execution_start' }); }, /teamlead_tools_forbidden/],
+    [events => { events[0].message.content.push({ type: 'toolCall' }); }, /teamlead_tools_forbidden/],
+  ]) {
+    const { project, run, batches } = await fixture(t);
+    await assert.rejects(run([posted(owner)], { adjust(events) { change(events); return events; } }), reason);
+    assert.equal(batches.size, 0);
+    const entry = JSON.parse(await readFile(join(project.state, 'intake.jsonl'), 'utf8'));
+    assert.equal(entry.completed, false);
+    assert.equal(entry.usage_by_source[0].missing, 1);
   }
 });
