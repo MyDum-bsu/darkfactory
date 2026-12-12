@@ -133,8 +133,16 @@ function summaries(rows) {
     elapsed: stats(selected.map(r => r.phases_ms?.total)), criticInput: stats(selected.map(r => r.tokens?.critic?.input)) });
   const phases = ['spawn', 'worker', 'l1_local', 'l1_proof', 'tamper', 'l3_visual', 'l2_critic', 'arbiter', 'total'];
   const outcomes = ['done', 'hold', 'uncertain', 'lease_lost', 'working'];
-  return { ...subset(rows), attempts: new Set(rows.map(r => r.attempt_id).filter(Boolean)).size,
-    cards: new Set(rows.map(r => r.task_id).filter(Boolean)).size, partial: rows.filter(r => r.partial).length,
+  const sources = ['agy_stream', 'devin_export', 'pi_stream'];
+  const critics = rows.map(r => r.tokens?.critic).filter(v => numeric(v?.input));
+  const rawCriticBySource = by([...sources, 'other'], source => {
+    const calls = critics.filter(v => source === 'other' ? !sources.includes(v.source) : v.source === source);
+    return { ...columns(calls, ['input', 'output', 'cached']),
+      cachedAboveInput: calls.filter(v => numeric(v.cached) && v.cached > v.input).length };
+  });
+  return { ...subset(rows), rawCriticBySource, attempts: new Set(rows.map(r => r.attempt_id).filter(Boolean)).size,
+    cards: new Set(rows.filter(r => r.repo_id && r.task_id).map(r => JSON.stringify([r.repo_id, r.task_id]))).size,
+    partial: rows.filter(r => r.partial).length,
     outcomes: by(outcomes, k => rows.filter(r => r.outcome === k).length),
     phases: by(phases, k => stats(rows.map(r => r.phases_ms?.[k]))),
     reworks: sum(rows.map(r => r.rounds?.rework)),
@@ -149,13 +157,43 @@ function summaries(rows) {
     }) };
 }
 
+// The first evidence item is the passing baseline. The rest are appended
+// as executions finish, unlike results[] which is in planned mutant order.
+// Only exit 0 proves survival here. Do not infer a kill from a nonzero exit.
+// Reconcile against the gate's totals and exclude incomplete or censored runs.
+function redSchedule(proofs) {
+  const out = { runs: 0, excluded: 0, planned: 0, serial: 0, plusOne: 0, plusThree: 0 };
+  for (const { mutation: m } of proofs) {
+    if (m?.ok !== false || !m.total) continue;
+    const { total, evidence } = m;
+    if (!Number.isSafeInteger(total) || total < 1 || !Number.isSafeInteger(m.killed) ||
+        !Array.isArray(evidence) || evidence.length !== total + 1 || evidence[0]?.exit !== 0 ||
+        (m.executed != null && m.executed !== total)) { out.excluded++; continue; }
+    let survivors = 0, stop = 0;
+    for (let i = 1; i <= total; i++) {
+      if (evidence[i]?.exit === 0) survivors++;
+      if (!stop && 5 * survivors > total) stop = i;
+    }
+    if (!stop || survivors !== total - m.killed || evidence.some(e => !e || typeof e !== 'object')) {
+      out.excluded++;
+      continue;
+    }
+    out.runs++;
+    out.planned += total;
+    out.serial += total - stop;
+    out.plusOne += Math.max(0, total - stop - 1);
+    out.plusThree += Math.max(0, total - stop - 3);
+  }
+  return out;
+}
+
 function proofStats(proofs) {
   const gates = by(['crap', 'mutation'], gate => {
     const runs = proofs.filter(p => typeof p[gate]?.ok === 'boolean');
     return { pass: runs.filter(p => p[gate].ok).length, fail: runs.filter(p => !p[gate].ok).length,
       logRefs: sum(runs.map(p => p[gate].evidence?.length)) };
   });
-  return { plans: proofs.length, high: proofs.filter(p => p.plan.high).length,
+  return { plans: proofs.length, redSchedule: redSchedule(proofs), high: proofs.filter(p => p.plan.high).length,
     affected: proofs.filter(p => p.plan.suite === 'affected').length,
     full: proofs.filter(p => p.plan.suite === 'full').length, ...gates,
     mutants: stats(proofs.map(p => p.mutation?.total)), killed: stats(proofs.map(p => p.mutation?.killed)),

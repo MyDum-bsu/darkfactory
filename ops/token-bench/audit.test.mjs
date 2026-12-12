@@ -89,3 +89,32 @@ test('packet adoption separates surplus reads from serial turns without guessing
   assert.equal(pi.turnsAbovePlan.sum, 2);
   assert.deepEqual(agy.turnsAbovePlan, { n: 0 });
 });
+
+test('the private cut replays completion order, excludes partial runs and never exports source labels', t => {
+  const root = mkdtempSync(join(tmpdir(), 'audit-red-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'daemon-state-fleet-slot');
+  mkdirSync(dir);
+  const write = (name, rows) => writeFileSync(join(dir, name), rows.map(r => JSON.stringify(r)).join('\n'));
+  const row = (repo_id, source) => ({ kind: 'attempt_summary', ended_at: '2026-01-01T00:00:00Z',
+    repo_id, task_id: '1', tokens: { critic: { source, input: 10, output: 1, cached: 25 } } });
+  write('telemetry.jsonl', [row('one', 'pi_stream'), row('two', 'private-provider'), row('two', 'pi_stream')]);
+  // The threshold can still pass at 2/10 survivors. The third survivor
+  // finishes fourth. The first item is always the unmutated baseline.
+  const mutation = { ok: false, total: 10, killed: 7,
+    evidence: [0, 0, 0, 1, 0, 1, 1, 137, 1, 1, 1].map(exit => ({ exit })) };
+  const cases = [mutation, { ...mutation, executed: 7 }, { ...mutation, killed: 6 },
+    { ...mutation, evidence: mutation.evidence.slice(1) }, { ...mutation, ok: true }, { ok: false, total: 0 }];
+  for (const [i, value] of cases.entries()) {
+    write('run-' + i + '.jsonl', [{ kind: 'run' },
+      { kind: 'result', phase: 'proof', detail: { plan: { high: true }, mutation: value } }]);
+  }
+  const result = audit({ root, until: '2099-01-01T00:00:00Z' });
+  assert.deepEqual(result.proof.redSchedule,
+    { runs: 1, excluded: 3, planned: 10, serial: 6, plusOne: 5, plusThree: 3 });
+  assert.equal(result.summaries.cards, 2);
+  assert.equal(result.summaries.rawCriticBySource.pi_stream.cachedAboveInput, 2);
+  assert.equal(result.summaries.rawCriticBySource.pi_stream.input.sum, 20);
+  assert.equal(result.summaries.rawCriticBySource.other.cached.sum, 25);
+  assert.doesNotMatch(JSON.stringify(result), /private-provider/);
+});
