@@ -129,7 +129,7 @@ Run `node ops/df-map.mjs` for the census or pass `--write-doc` to regenerate the
 | v1.2, original analyzer | 243 | 34 | 141 | 101 | 534 | 37 |
 | v1.2, same new analyzer | 243 | 48 | 200 | 42 | 558 | 37 |
 | v2 after Phase 2 | 247 | 48 | 205 | 41 | 575 | 38 |
-| v2 after Phase 3 | 266 | 53 | 225 | 40 | 651 | 38 |
+| v2 after Phase 3 | 266 | 53 | 225 | 40 | 652 | 38 |
 
 The scan also counts `specs/tla/trace-validate.mjs`. The unreached column covers only `board_pipeline/` and `ops/`, which explains the one-file difference. All four reported zero reverse leaks. The 59-file change on identical input is a measurement bug in the old dead-code argument. Literal late imports, URL references, CLI roots, deployment templates and guards matter. Of 113 pipeline files in v1.2, 13 looked orphaned. After correcting the walk only `submit.mjs` and `teamlead-triage.mjs` were unconnected. The former offered an alternate write/acceptance surface. The latter is currently a tested parser without a production caller.
 
@@ -487,11 +487,11 @@ Implementation and verification commits grouped by review surface. The baseline 
 | [Accounting](../board_pipeline/usage-accounting.mjs) | `1ef1281e` worker counters, `28f92c84` seats, retries and arbiter, `db0303d4` comparable input and cache semantics, `dc961437` qualified journal windows |
 | [Wiring](../ops/df-map.mjs), [replay](../ops/bench-token-efficiency.mjs) and [retention](../ops/token-bench/audit.mjs) | `db4c6758` map roots, `9a83a830` paired replay, `c89f79ee` private census, `53806855` enrolled panels and prefix controls, `c02865dd` output and combined stress, `603e5453` observed packet use and extra turns |
 | [Conformance](../board_pipeline/conformance.test.mjs) | `70466343` align stale fixtures, `4704a42b` live profile smoke definitions, `dd8fdc79` deterministic lease-loss ordering, `cb516d0f` bounded TLC execution and outcome assertions |
-| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation, `85067366` separate observed tool streams from sessions, `2f014caf` operator entrypoints, `83b8e682` Phase 3 runbooks |
+| [Autopsy](#1-evidence-and-denominators) and validation | `9c35887d` initial report and generated map, `2ff80f6a` exhaustive mutation oracle, `497ad8d9` source and red schedule reconciliation, `85067366` separate observed tool streams from sessions, `2f014caf` operator entrypoints, `83b8e682` Phase 3 runbooks, `f003fe44` cutover evidence |
 | [Astra defaults](../board_pipeline/model-retirement.test.mjs) | `ced5764e` runtime retirement checks and nine-slot migration, `0fcea4a3` Responses and positional updates, `5c7f1a61` alias checks, `b614b7d1` dispatcher-bound enrollment |
 | [Board upgrade](DARKFACTORY_V2_BOARD078_HERDR_PLAN.md) | `e8be16d9` bounded settlement recovery and SDK qualification, `a80d0119` observer isolation and storage restore, `fe127616` keyed replay and schema checks |
-| [Herdr](../board_pipeline/herdr-status-view.mjs) | `a9f3110e` role status and signed recovery, `d8e1910c` ambiguous input and stop evidence, `a36b1315` interactive Lead, `7a40ef9a` attested turn accounting |
-| [Tool radar](../ops/tool-capability-radar.mjs) | `8f183768` normalized captures, upgrade alerts and durable proposal deltas, `657dfeb0` credentials and interrupted replay |
+| [Herdr](../board_pipeline/herdr-status-view.mjs) | `a9f3110e` role status and signed recovery, `d8e1910c` ambiguous input and stop evidence, `a36b1315` interactive Lead, `7a40ef9a` attested turn accounting, `f6bcd483` per-role recovery and final status |
+| [Tool radar](../ops/tool-capability-radar.mjs) | `8f183768` normalized captures, upgrade alerts and durable proposal deltas, `657dfeb0` credentials and interrupted replay, `d41a23ef` native manifests and reconciliation |
 | [Control Room](CONTROL_ROOM_TELEGRAM_PORT.md) | `4ac90f5a` credential isolation, `2052e054` transactional operations and delivery, `9d0f902e` exact terminal and input checks |
 | [Prompt and receipt safety](../ops/bench-token-efficiency.mjs) | `ff6a112d` bounded rework, `08619ca8` part coverage, `92b71c3b` partial reads, `a873be09` stress gates and cache decisions |
 | [Process reliability](../board_pipeline/resource-steward.mjs) | `cc4a8bec` orphan evidence, `2f487a6f` and `13b63483` watchdog ordering, `a7aa5080` shell-free intake, `58243a49` signal timing, `f50342d0` descriptor locks |

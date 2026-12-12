@@ -54,7 +54,7 @@ The graph includes relative ESM, CommonJS, literal lazy imports and module-relat
 | Unwired production modules under `board_pipeline/` and `ops/` | 40 |
 | `board_pipeline/` → `ops/` reverse leaks | 0 |
 | Production files over 700 LOC | 38 |
-| Static production graph edges | 651 |
+| Static production graph edges | 652 |
 
 ### Entrypoints (53)
 
@@ -423,7 +423,7 @@ _None._
 | `ops/herdr/app/mods/spaces/main.js` | 904 |
 | `ops/herdr/deploy-herdr.mjs` | 755 |
 | `ops/herdr/lead-liveness.mjs` | 977 |
-| `ops/local/df-auto-update.mjs` | 856 |
+| `ops/local/df-auto-update.mjs` | 870 |
 | `ops/local/df-hibernator.mjs` | 1008 |
 | `ops/security-watch/scout.mjs` | 704 |
 | `ops/telegram-bridge/herdr-quiz-relay.mjs` | 939 |
