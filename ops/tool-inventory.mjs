@@ -16,7 +16,21 @@ export const fleetTools = Object.freeze([
   { name: 'bb-app', bin: 'bb', packages: ['bb-app'] },
   { name: 'agy', bin: 'agy' }, { name: 'devin', bin: 'devin' },
 ]);
-export const coreManifest = 'https://releases.herdr.dev/core/latest.json';
+let hostMusl;
+// Public release metadata used by the upstream installers. The radar
+// reads the version field only and never follows a bundle URL.
+export function releaseManifest(bin, { platform = process.platform, arch = process.arch, musl } = {}) {
+  if (bin === 'hc') return 'https://releases.herdr.dev/core/latest.json';
+  if (bin === 'devin') return 'https://static.devin.ai/cli/current/manifest.json';
+  if (bin !== 'agy' || !['linux', 'darwin'].includes(platform) || !['arm64', 'x64'].includes(arch)) return null;
+  if (platform === 'linux' && musl === undefined) {
+    hostMusl ??= !process.report.getReport().header.glibcVersionRuntime;
+    musl = hostMusl;
+  }
+  const abi = platform === 'linux' && musl ? '_musl' : '';
+  const target = platform + '_' + (arch === 'x64' ? 'amd64' : arch) + abi;
+  return 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/' + target + '.json';
+}
 
 export async function defaultPathExists(path) {
   try {

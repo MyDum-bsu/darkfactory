@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { probeHex } from './local/df-auto-update.mjs';
-import { compareVersions, coreManifest, defaultRunner, managedNpmInstall, parseSemver, fleetTools as stack } from './tool-inventory.mjs';
+import { latestVersion, publicProbe } from './tool-capability-radar.mjs';
+import { compareVersions, defaultRunner, managedNpmInstall, parseSemver, fleetTools as stack } from './tool-inventory.mjs';
 
 async function optionalJson(file) {
   try { return JSON.parse(await readFile(file, 'utf8')); }
@@ -14,7 +15,8 @@ async function optionalJson(file) {
 }
 
 async function output(runner, command, args) {
-  const result = await runner(command, args, { timeoutMs: 30_000, maxBuffer: 1024 * 1024 });
+  const run = opts => runner(command, args, { timeoutMs: 30_000, maxBuffer: 1024 * 1024, ...opts });
+  const result = command === 'npm' ? await publicProbe(process.env.PATH, run) : await run();
   if (result.code !== 0) throw new Error(`${command} ${args[0]} unavailable`);
   return result.stdout.trim();
 }
@@ -95,9 +97,9 @@ async function inspect(spec, ctx) {
     } else if (current.pkg) {
       latest = await output(ctx.runner, 'npm', ['view', current.pkg, 'version']);
       row.source = 'npm';
-    } else if (spec.bin === 'hc') {
-      latest = JSON.parse(await output(ctx.runner, 'curl', ['-fsSL', '--max-time', '15', coreManifest])).version;
-      row.source = 'herdr_manifest';
+    } else if (['hc', 'agy', 'devin'].includes(spec.bin)) {
+      latest = await latestVersion(spec, { runner: ctx.runner, env: { PATH: process.env.PATH } });
+      row.source = spec.bin === 'hc' ? 'herdr_manifest' : spec.bin + '_manifest';
     } else throw new Error(`supply a local release snapshot: --candidate-dir DIR (${spec.bin}.json)`);
     const to = parseSemver(latest);
     if (!to) throw new Error('invalid candidate version');

@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 
 import { compareVersions, defaultCommandExists, defaultPathExists, defaultRunner, managedNpmInstall,
   minorAlert, NPM_PREFIX, parseSemver, withQueueLock } from '../tool-inventory.mjs';
-import { captureSnapshot, radarAlerts } from '../tool-capability-radar.mjs';
+import { captureSnapshot, latestVersion, radarAlerts } from '../tool-capability-radar.mjs';
 import { recordSnapshots } from '../tool-radar-store.mjs';
 export { compareVersions, defaultRunner, managedNpmInstall, parseSemver };
 
@@ -232,6 +232,22 @@ async function coreComponent(ctx) {
   return { ...applied, latest };
 }
 
+// Preserve the updater's longer fallback timeout without reading a local
+// npm login, project config or leaking its diagnostics to the fleet report.
+async function registryVersion(ctx, component, name = component) {
+  const row = ctx.inventory?.[component];
+  if (row?.latest) return row.latest;
+  const version = await latestVersion({ packages: [name] }, { env: ctx.env, runner: ctx.runner, timeoutMs: 60_000 });
+  if (!version) throw new Error('registry_version_unavailable');
+  // Record the successful retry in the same pre-install observation. The
+  // digest must see an advisory even when the first metadata lookup failed.
+  if (row) {
+    row.latest = version;
+    row.unavailable = row.unavailable.filter(part => part !== 'latest');
+  }
+  return version;
+}
+
 async function managedPackageComponent(ctx, name, command) {
   const result = baseComponent(name);
   const layout = await managedNpmInstall(ctx.home, name, command, ctx.pathExists);
@@ -245,8 +261,7 @@ async function managedPackageComponent(ctx, name, command) {
   const { file, prefix, global, bin } = layout;
   const before = await readPackageVersion(ctx, file);
   if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
-  const latest = ctx.inventory?.[name]?.latest ??
-    (await mustRun(ctx, 'npm', ['view', name, 'version'], { timeoutMs: 60_000 })).stdout.trim();
+  const latest = await registryVersion(ctx, name);
   const from = parseSemver(before), to = parseSemver(latest);
   if (!from || !to) throw new Error(`invalid installed or registry ${name} version`);
   if (!compareVersions(latest, before)) return finished(result, 'already_current', before, before, { latest });
@@ -354,8 +369,7 @@ async function npmPackageComponent(ctx, spec) {
   }
 
   const viewArgs = ['view', packageName, 'version'];
-  const latest = ctx.inventory?.[spec.name]?.latest ??
-    (await mustRun(ctx, 'npm', viewArgs, { timeoutMs: 60_000 })).stdout.trim();
+  const latest = await registryVersion(ctx, spec.name, packageName);
   if (!compareVersions(latest, before)) {
     if (ctx.dryRun) {
       const planned = [commandLine('npm', viewArgs)];

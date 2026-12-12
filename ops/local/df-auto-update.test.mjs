@@ -1626,3 +1626,50 @@ test('HC without a verifiable manifest never runs the blind updater', async t =>
   assert.equal(componentsByName(result)['herdr-core'].reason, 'core_version_unverified');
   assert.ok(!deps.calls.some(([cmd, args]) => cmd === 'hc' && args.includes('update')));
 });
+
+test('fallback metadata lookup remains public and an invalid version cannot become a report or install target', async t => {
+  const f = await boardFixture(t);
+  f.deps.radarRunner = async () => ({ code: 127 });
+  f.deps.env = { PATH: '/usr/bin', HOME: f.deps.homedir, BOARD_TOKEN: 'private', NPM_TOKEN: 'private' };
+  const run = f.deps.runner;
+  let probe;
+  f.deps.runner = async (bin, args, options) => {
+    if (bin === 'npm' && args.join(' ') === 'view @vercel/board version') {
+      probe = options;
+      return { code: 0, stdout: 'private diagnostic' };
+    }
+    return run(bin, args, options);
+  };
+  const result = await f.run({ dryRun: true });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error, 'registry_version_unavailable');
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  assert.equal(probe.timeoutMs, 60_000);
+  assert.equal(probe.env.HOME, probe.cwd);
+  assert.notEqual(probe.cwd, f.deps.homedir);
+  assert.doesNotMatch(JSON.stringify(probe.env), /private/);
+  await assert.rejects(stat(probe.cwd), { code: 'ENOENT' });
+  assert.ok(!f.calls.some(([bin, arg]) => bin === 'npm' && arg === 'install'));
+});
+
+test('a recovered Board lookup creates one durable minor-version proposal even when the first probe missed', async t => {
+  const f = await boardFixture(t);
+  const dir = join(f.deps.homedir, 'radars');
+  f.latest('0.78.0');
+  f.deps.env = { PATH: '/usr/bin', DF_TOOL_RADAR_DIR: dir };
+  f.deps.radarRunner = async () => ({ code: 127 });
+  for (let i = 0; i < 2; i++) {
+    const result = await f.run();
+    assert.equal(result.status, 'review_required');
+    assert.equal(result.alert.type, 'minor_upgrade_available');
+    assert.equal(result.alert.minorLag, 24);
+  }
+  const at = file => readFile(join(dir, file), 'utf8');
+  const proposals = JSON.parse(await at('action-proposals.json')).filter(e => e.tool === '@vercel/board');
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].latest, '0.78.0');
+  const row = JSON.parse(await at('tool-snapshots.json')).tools['@vercel/board'];
+  assert.equal(row.latest, proposals[0].latest);
+  assert.ok(!row.unavailable.includes('latest'));
+  assert.ok(!f.calls.some(([bin, arg]) => bin === 'npm' && arg === 'install'));
+});

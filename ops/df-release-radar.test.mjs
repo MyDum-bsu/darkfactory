@@ -97,6 +97,32 @@ test('hc reads the official manifest and hex reports an exact catalog id only', 
   assert.equal(components.find(x => x.name === 'hex').available, false);
 });
 
+test('weekly and updater radars read the same isolated native release metadata', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'release-manifest-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const metadata = [];
+  const runner = async (cmd, args, opts) => {
+    if (cmd === 'curl') {
+      assert.equal(opts.env.HOME, opts.cwd);
+      assert.notEqual(opts.cwd, home);
+      assert.ok(args.includes('=https'));
+      const url = args.at(-1);
+      metadata.push(url);
+      return { code: 0, stdout: JSON.stringify({ version: '2.3.0', url: 'https://private.invalid/installer' }) };
+    }
+    assert.deepEqual(args, ['--version']);
+    return ['agy', 'devin'].includes(cmd) ? { code: 0, stdout: cmd + ' 2.2.0' } : { code: 127 };
+  };
+  const { components } = await runReleaseRadar({}, { home, runner });
+  assert.equal(metadata.length, 2);
+  assert.ok(metadata.every(url => /^https:\/\/(?:antigravity-cli-auto-updater-[\w.-]+|static\.devin\.ai)\//.test(url)));
+  for (const name of ['agy', 'devin']) {
+    const row = components.find(item => item.name === name);
+    assert.deepEqual([row.source, row.jump, row.latest], [name + '_manifest', 'minor', '2.3.0']);
+  }
+  assert.doesNotMatch(JSON.stringify(components), /installer/);
+});
+
 test('CLI JSON is directly consumable with an empty offline inventory', async t => {
   const home = await mkdtemp(join(tmpdir(), 'radar-cli-'));
   t.after(() => rm(home, { recursive: true, force: true }));

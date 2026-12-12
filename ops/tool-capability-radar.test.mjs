@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { captureSnapshot, parseToolHelp, parseOpenRpc, parseFeatures, parseBoardSchemas, runRadar,
+import { captureSnapshot, latestVersion, parseToolHelp, parseOpenRpc, parseFeatures, parseBoardSchemas, runRadar,
   radarAlerts } from './tool-capability-radar.mjs';
 import { isoTime, recordSnapshots, mergeProposals } from './tool-radar-store.mjs';
-import { minorAlert } from './tool-inventory.mjs';
+import { minorAlert, releaseManifest } from './tool-inventory.mjs';
 
 const t0 = '2026-12-12T03:04:05.000Z';
 const t1 = '2026-12-12T04:04:05.000Z';
@@ -34,7 +34,12 @@ async function fixture(t) {
       assert.equal(args[0], 'view');
       return ok(({ '@vercel/board': '0.78.0', '@openai/codex': '0.177.3', 'bb-app': '0.52.0' })[args[1]]);
     }
-    if (bin === 'curl') return ok({ version: '0.2.0' });
+    if (bin === 'curl') {
+      const url = args.at(-1);
+      if (url.startsWith('https://static.devin.ai/')) return ok({ version: names.devin, platforms: { private: true } });
+      if (url.includes('antigravity-cli-auto-updater')) return ok({ version: names.agy, url: 'private' });
+      return ok({ version: '0.2.0' });
+    }
     if (query === '--version') return ok(bin + ' ' + (bin === 'vb' && after ? '0.78.0' : names[bin]));
     if (query === 'schema') return ok(rpc(after));
     if (query === 'schemas list --json') {
@@ -68,6 +73,9 @@ test('machine snapshots use ISO 8601 UTC, ISO 639-1 en, all seven binaries and s
   assert.deepEqual(Object.keys(snap.tools).sort(), ['@openai/codex', '@vercel/board', 'agy', 'bb-app', 'devin', 'herdr-core', 'pi']);
   assert.equal(snap.tools['@vercel/board'].installed, '0.54.0');
   assert.equal(snap.tools['herdr-core'].latest, '0.2.0');
+  assert.equal(snap.tools.devin.latest, names.devin);
+  assert.equal(snap.tools.agy.latest, names.agy);
+  assert.equal(snap.tools.pi.latest, null);
   assert.deepEqual(radarAlerts(snap).map(a => [a.tool, a.minorLag]), [['@vercel/board', 24], ['herdr-core', 1]]);
   assert.equal(minorAlert('x', '0.4.1', '0.4.2'), null);
   assert.equal(minorAlert('x', '0.4.1', '1.5.0'), null);
@@ -168,6 +176,31 @@ test('nonempty deltas are exact and actionable, merge safely and survive a concu
   }
 });
 
+test('one updater pass keeps the observed change without proposing an already installed release', async t => {
+  const f = await fixture(t);
+  const options = { ...f.options, tools: ['@vercel/board'] };
+  const before = await captureSnapshot(options);
+  f.upgrade();
+  const after = await captureSnapshot({ ...options, now: t1 });
+  const { deltas, proposals } = await recordSnapshots(f.dir, [before, after]);
+  assert.equal(deltas.length, 1);
+  const [delta] = deltas;
+  assert.deepEqual([delta.previous, delta.current, delta.alert], ['0.54.0', '0.78.0', null]);
+  assert.equal(delta.breaking, true);
+  assert.ok(delta.added.flags.some(x => x.includes('--attach')));
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].priority, 'high');
+  assert.doesNotMatch(proposals[0].summary, /available/);
+
+  // A missing post-install version or an unchanged install must still alert.
+  for (const installed of [null, '0.54.0']) {
+    const next = structuredClone(before);
+    next.tools['@vercel/board'].installed = installed;
+    const preview = await recordSnapshots(f.dir, [before, next]);
+    assert.deepEqual(preview.deltas.map(x => x.alert), ['minor_upgrade_available']);
+  }
+});
+
 test('unavailable probes do not invent removed methods, schemas or features and a later success compares to last known state', async t => {
   const f = await fixture(t);
   const opts = { ...f.options, dryRun: false };
@@ -246,7 +279,7 @@ test('remote metadata and schema probes cannot inherit a local login, project or
   const before = await captureSnapshot({ ...f.options, env });
   assert.equal(before.tools['@vercel/board'].probes.schemas.schemas['df.result@1'].length, 64);
   const network = f.calls.filter(([bin, query]) => bin === 'npm' || bin === 'curl' || query === 'schemas list --json');
-  assert.equal(network.length, 5);
+  assert.equal(network.length, 7);
   assert.equal(new Set(network.map(([, , opts]) => opts.cwd)).size, network.length);
   for (const [bin, query, opts] of network) {
     assert.notEqual(opts.cwd, f.home);
@@ -308,4 +341,58 @@ test('closed snapshot schema refuses extra data before it reaches any on-disk st
     await assert.rejects(recordSnapshots(f.dir, [injected], { dryRun: false }), /invalid_state/);
   }
   assert.deepEqual(await readdir(f.home), []);
+});
+
+test('native release manifests follow the host ABI, report lag and never fetch bundles', async t => {
+  assert.equal(releaseManifest('devin'), 'https://static.devin.ai/cli/current/manifest.json');
+  for (const [platform, arch, musl, target] of [
+    ['linux', 'x64', false, 'linux_amd64'], ['linux', 'arm64', true, 'linux_arm64_musl'],
+    ['darwin', 'arm64', false, 'darwin_arm64'], ['darwin', 'x64', true, 'darwin_amd64'],
+  ]) assert.equal(new URL(releaseManifest('agy', { platform, arch, musl })).pathname, '/manifests/' + target + '.json');
+  assert.equal(releaseManifest('agy', { platform: 'linux', arch: 'ia32' }), null);
+  assert.equal(releaseManifest('agy', { platform: 'other', arch: 'x64' }), null);
+  const f = await fixture(t), urls = [];
+  const result = await runRadar({ ...f.options, tools: ['devin', 'agy'], dryRun: false, runner(bin, args, options) {
+    if (bin !== 'curl') return f.options.runner(bin, args, options);
+    urls.push(args.at(-1));
+    return ok({ version: args.at(-1) === releaseManifest('devin') ? '3000.17.16' : '1.5.30',
+      url: 'https://private.invalid/ignored', notes: 'private' });
+  } });
+  assert.deepEqual(urls, [releaseManifest('agy'), releaseManifest('devin')]);
+  assert.deepEqual(result.deltas.map(r => [r.tool, r.current, r.latest, r.minorLag, r.alert]),
+    [['agy', names.agy, '1.5.30', 0, 'upgrade_available'],
+      ['devin', names.devin, '3000.17.16', 3, 'upgrade_available']]);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  for (const stdout of ['bad response', '{"version":"2.0.0"}' + ' '.repeat(262144),
+    '{"version":"https://private.invalid"}', '{"version":"2.0.0+private"}']) {
+    assert.equal(await latestVersion({ bin: 'devin' }, { runner: async () => ok(stdout) }), null);
+  }
+});
+
+test('advisory private candidates cover a custom install, reject path aliases and cannot select managed updates', async t => {
+  const f = await fixture(t);
+  const env = { ...f.options.env, DF_RADAR_CANDIDATE_DIR: f.home };
+  const probe = () => captureSnapshot({ ...f.options, env });
+  for (const bin of ['pi', 'agy', 'devin', 'hc', 'vb', 'codex']) {
+    await writeFile(join(f.home, bin + '.json'), JSON.stringify({ version: '3.1.4', extra: 'private' }));
+  }
+  const { tools } = await probe();
+  assert.deepEqual(['pi', 'agy', 'devin'].map(k => tools[k].latest), Array(3).fill('3.1.4'));
+  assert.equal(tools['herdr-core'].latest, '0.2.0');
+  assert.equal(tools['@vercel/board'].latest, '0.78.0');
+  assert.equal(tools['@openai/codex'].latest, '0.177.3');
+  assert.equal(f.calls.filter(([bin]) => bin === 'curl').length, 1);
+  let source;
+  const managed = await latestVersion({ bin: 'pi' }, { env, pkg: '@earendil-works/pi-coding-agent',
+    runner: async (cmd, args) => { source = [cmd, ...args]; return ok('1.11.1'); } });
+  assert.deepEqual(source, ['npm', 'view', '@earendil-works/pi-coding-agent', 'version']);
+  assert.equal(managed, '1.11.1');
+  const path = join(f.home, 'pi.json');
+  await writeFile(path, JSON.stringify({ version: '3.1.4', extra: 'x'.repeat(5000) }));
+  assert.equal(await latestVersion({ bin: 'pi' }, { env }), null);
+  await rm(path);
+  await symlink(join(f.home, 'hc.json'), path);
+  assert.equal(await latestVersion({ bin: 'pi' }, { env }), null);
+  assert.equal(await latestVersion({ bin: 'pi' }, { candidateDir: 'relative' }), null);
+  assert.equal(await latestVersion({ bin: 'hc' }, { candidateDir: f.home }), '3.1.4');
 });

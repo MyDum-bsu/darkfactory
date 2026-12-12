@@ -67,7 +67,7 @@ function observed(previous, row) {
     latest: row.latest ?? previous?.latest ?? null, probes };
 }
 
-export function diffTool(previous, current) {
+export function diffTool(previous, current, { reachedLatest = false } = {}) {
   const { tool, installed, latest } = current;
   const added = {}, removed = {}, changed = {};
   if (previous) for (const kind of kinds) {
@@ -82,11 +82,11 @@ export function diffTool(previous, current) {
     if (edits.length) changed[kind] = edits;
   }
   const updated = previous?.installed != null && installed !== previous.installed;
-  const available = compareVersions(latest, installed) &&
+  const available = !reachedLatest && compareVersions(latest, installed) &&
     (previous?.latest !== latest || previous?.installed !== installed);
   if (!updated && !available && ![added, removed, changed].some(x => Object.keys(x).length)) return null;
   return { tool, previous: previous?.installed ?? null, current: installed, latest, minorLag: minorLag(installed, latest),
-    alert: minorAlert(tool, installed, latest)?.type ?? (available ? 'upgrade_available' : null),
+    alert: reachedLatest ? null : minorAlert(tool, installed, latest)?.type ?? (available ? 'upgrade_available' : null),
     breaking: [removed, changed].some(x => Object.keys(x).some(key => key !== 'docs')),
     added, removed, changed };
 }
@@ -154,10 +154,14 @@ function compareBatch(previous, snapshots) {
   const tools = { ...previous?.tools };
   let cursor = previous?.cursor ?? null;
   const deltas = [];
-  for (const snapshot of snapshots) {
+  for (const [index, snapshot] of snapshots.entries()) {
     for (const tool of Object.keys(snapshot.tools).sort()) {
       const current = observed(tools[tool], snapshot.tools[tool]);
-      const delta = diffTool(tools[tool], current);
+      // Do not propose installing a release that the follow-up observation
+      // in this updater pass already confirms. Keep both capability diffs
+      // and any version transition. A failed version probe proves nothing.
+      const reachedLatest = current.latest !== null && snapshots[index + 1]?.tools[tool]?.installed === current.latest;
+      const delta = diffTool(tools[tool], current, { reachedLatest });
       tools[tool] = current;
       if (!delta) continue;
       const id = digest([cursor, delta]);

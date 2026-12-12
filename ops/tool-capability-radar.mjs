@@ -2,12 +2,13 @@
 // Installed tools only. Candidate versions are data. Never download and run a
 // candidate, open a model session, or put raw help, URLs or diagnostics in state.
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdtemp, open, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { coreManifest, defaultCommandExists, defaultRunner, fleetTools, managedNpmInstall,
+import { releaseManifest, defaultCommandExists, defaultRunner, fleetTools, managedNpmInstall,
   minorAlert, parseSemver } from './tool-inventory.mjs';
 import { recordSnapshots, isoTime } from './tool-radar-store.mjs';
 
@@ -176,7 +177,7 @@ async function docHashes(dir) {
 // An env allowlist alone does not isolate these network probes. Board can
 // silently mint a development token from a Vercel login on disk. npm reads
 // user and project configs. Give both a disposable, unconfigured home.
-async function publicProbe(path, run) {
+export async function publicProbe(path, run) {
   const cwd = await mkdtemp(join(tmpdir(), 'df-radar-'));
   try {
     return await run({ cwd, env: { PATH: path, HOME: cwd, XDG_CONFIG_HOME: cwd, XDG_STATE_HOME: cwd,
@@ -184,22 +185,34 @@ async function publicProbe(path, run) {
   } finally { await rm(cwd, { recursive: true, force: true }); }
 }
 
-export async function latestVersion({ bin, packages }, { runner = defaultRunner, pkg, candidateDir, env = process.env } = {}) {
-  if (candidateDir) {
+export async function latestVersion({ bin, packages }, { runner = defaultRunner, pkg, candidateDir,
+  env = process.env, timeoutMs = 20_000 } = {}) {
+  // Private distribution overrides are advisory. Never use environment
+  // metadata to choose what the managed npm or Core updater installs.
+  const channel = candidateDir ?? (!pkg && ['agy', 'devin', 'pi'].includes(bin) ? env.DF_RADAR_CANDIDATE_DIR : undefined);
+  if (channel !== undefined) {
+    let file;
     try {
-      const row = JSON.parse(await readFile(join(candidateDir, bin + '.json'), 'utf8'));
-      return version(row.version);
+      if (!isAbsolute(channel) || !name(bin) || await realpath(channel) !== channel) return null;
+      file = await open(join(channel, bin + '.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const st = await file.stat();
+      if (!st.isFile() || st.nlink !== 1 || st.size > 4096) return null;
+      const buf = Buffer.alloc(4097);
+      const { bytesRead } = await file.read(buf);
+      if (bytesRead !== st.size) return null;
+      return version(JSON.parse(buf.toString('utf8', 0, bytesRead)).version);
     } catch (error) { if (error.code !== 'ENOENT') return null; }
+    finally { await file?.close(); }
   }
-  const core = bin === 'hc';
+  const manifest = releaseManifest(bin);
   const dependency = pkg ?? (packages?.length === 1 ? packages[0] : undefined);
-  if (!core && !dependency) return null;
+  if (!manifest && !dependency) return null;
   try {
-    const result = await publicProbe(env.PATH, sandbox => runner(core ? 'curl' : 'npm',
-      core ? ['-qfsS', '--proto', '=https', '--max-time', '15', coreManifest] : ['view', dependency, 'version'],
-      { ...sandbox, timeoutMs: 20_000, maxBuffer: 262144 }));
-    if (result.code !== 0) return null;
-    return version(core ? JSON.parse(result.stdout).version : result.stdout.trim());
+    const result = await publicProbe(env.PATH, sandbox => runner(manifest ? 'curl' : 'npm',
+      manifest ? ['-qfsS', '--proto', '=https', '--max-time', '15', '--max-filesize', '262144', manifest] : ['view', dependency, 'version'],
+      { ...sandbox, timeoutMs, maxBuffer: 262144 }));
+    if (result.code !== 0 || Buffer.byteLength(result.stdout) > 262144) return null;
+    return version(manifest ? JSON.parse(result.stdout).version : result.stdout.trim());
   } catch { return null; }
 }
 
