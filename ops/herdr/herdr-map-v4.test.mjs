@@ -13,6 +13,7 @@ import { scanFactory, rollup, appendSample, createMonitor } from './df-herdr-tel
 import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map-v4.mjs';
 import * as map from './factory-map-v4.mjs';
 import * as deploy from './deploy-herdr.mjs';
+import { COMPACTION_GUARD } from '../../board_pipeline/model-prompt-profiles.mjs';
 
 const workspaceHostUrl = new URL('./test-fixtures/workspace-host.mjs', import.meta.url).href;
 const workspaceHostWithCommandsUrl = `data:text/javascript;base64,${Buffer.from(
@@ -1830,7 +1831,7 @@ const expectedRoleLaunch = ['tab.new', {
   space: 'opt',
   name: 'tracker',
   folder: '/srv/opt',
-  argv: ['agy', '--dangerously-skip-permissions', '-i', 'unit text'],
+  argv: ['agy', '--dangerously-skip-permissions', '-i', COMPACTION_GUARD + '\nunit text'],
 }];
 
 test('declarative roles: menu, sidebar selection and popup clean session launch through the UI', async () => {

@@ -4,7 +4,7 @@
 const ROOT_KEYS = new Set(['schemaVersion', 'roles']);
 const ROLE_KEYS = new Set([
   'id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'prompt',
-  'allowContinue', 'hibernateAfterMin',
+  'allowContinue', 'hibernateAfterMin', 'interactive',
 ]);
 
 function invalid(field) {
@@ -32,6 +32,16 @@ function validFolder(value) {
       value.includes('__DF_') || hasControls(value) || value.length > 4096 ||
       value.includes('//') || (value.length > 1 && value.endsWith('/'))) return false;
   return !value.split('/').some(part => part === '.' || part === '..');
+}
+
+// This module also runs in the desktop JS host with no Node imports.
+export const ROLE_GUARD = 'After any context compaction, NEVER guess missing history, file contents, metrics or git SHAs. Re-read from disk or rerun verification. Report gaps if blocked.';
+const guarded = prompt => prompt.includes(ROLE_GUARD) ? prompt : ROLE_GUARD + '\n' + prompt;
+
+function validInteractive(role) {
+  return role.interactive === 'lead-codex' && validId(role.id) && role.tabName === 'Lead' &&
+    role.machine === 'cloud-worker' && role.allowContinue !== true && role.hibernateAfterMin === null &&
+    validFolder(role.folder) && role.spaces?.length === 1;
 }
 
 function validTimeout(value) {
@@ -71,6 +81,7 @@ export function validateRoles(registry) {
     if (typeof role.prompt !== 'string' || !role.prompt.trim() || role.prompt.length > 4000 ||
         role.prompt.includes('\0') || role.prompt.includes('__DF_')) invalid(`${at}.prompt`);
     if (role.allowContinue !== undefined && typeof role.allowContinue !== 'boolean') invalid(`${at}.allowContinue`);
+    if (role.interactive !== undefined && !validInteractive(role)) invalid(`${at}.interactive`);
     if (!validTimeout(role.hibernateAfterMin)) invalid(`${at}.hibernateAfterMin`);
     if (role.id === 'cto' && role.hibernateAfterMin !== null) invalid(`${at}.hibernateAfterMin.cto`);
   }
@@ -130,12 +141,20 @@ export function roleArgs(space, role, resume = false) {
   if (!validFolder(folder)) return null;
   if (!resume && (typeof role.prompt !== 'string' || !role.prompt.trim() || role.prompt.length > 4000 ||
       role.prompt.includes('\0') || role.prompt.includes('__DF_'))) return null;
+  if (role.interactive !== undefined) {
+    const id = space.id.replace(/^cloud-worker\//, '');
+    if (resume || !validInteractive(role) || space.machine !== role.machine || space.folder !== folder ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(id) || normalized(space.name) !== normalized(role.spaces[0])) return null;
+    // The local worker re-reads the approved prompt and binds the actual PTY.
+    return { space: space.id, name: role.tabName, folder,
+      argv: ['__DF_WORKER_HOME__/.local/bin/df-herdr-interactive', role.id, id] };
+  }
   return {
     space: space.id,
     name: role.tabName,
     folder,
     argv: resume
       ? ['agy', '-c', '--dangerously-skip-permissions']
-      : ['agy', '--dangerously-skip-permissions', '-i', role.prompt],
+      : ['agy', '--dangerously-skip-permissions', '-i', guarded(role.prompt)],
   };
 }

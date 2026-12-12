@@ -268,7 +268,7 @@ export default class Spaces extends View {
   }
 
   sleepingRole(space, role, ps = panes()) {
-    if (space?.machine !== HIBERNATED_MACHINE || !role?.id) return null;
+    if (space?.machine !== HIBERNATED_MACHINE || !role?.id || role.interactive !== undefined) return null;
     const entry = this.hibernated?.get(hibernatedKey(space.id, role.id));
     if (!entry || entry.roleId !== role.id) return null;
     const matchingTabs = (space?.tabs ?? []).filter(candidate => normName(candidate.name) === normName(role.tabName));

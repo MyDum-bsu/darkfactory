@@ -25,7 +25,7 @@ const PROMPT_CHARS = 4000;
 const ROOT_KEYS = new Set(['schemaVersion', 'roles']);
 const ROLE_KEYS = new Set([
   'id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'prompt', 'promptFile',
-  'allowContinue', 'hibernateAfterMin', 'liveness',
+  'allowContinue', 'hibernateAfterMin', 'liveness', 'interactive',
 ]);
 const LIVENESS_KEYS = new Set(['staleIdleMs', 'autoRevive', 'maxRestartsPerWindow']);
 
@@ -223,7 +223,7 @@ export async function loadRoles(path, vars = {}) {
   for (const [index, rawRole] of raw.roles.entries()) {
     const field = `roles.${index}`;
     const role = {};
-    for (const key of ['id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'allowContinue']) {
+    for (const key of ['id', 'label', 'tabName', 'spaces', 'machine', 'folder', 'allowContinue', 'interactive']) {
       if (rawRole[key] !== undefined) role[key] = substitute(rawRole[key], vars, `${field}.${key}`);
     }
     if (Object.hasOwn(rawRole, 'hibernateAfterMin')) {
