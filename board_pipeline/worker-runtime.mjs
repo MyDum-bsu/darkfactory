@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { MAX_COOLDOWN_MS } from './transient-recovery.mjs';
 import { retiredModelViolation } from './model-retirement.mjs';
+import { astraEffort, isAstra } from './astra-responses.mjs';
 import { workerSpace } from './herdr-spaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { gitIdentityEnv, resolveGitIdentity, workerGuardEnv } from './cmd-guard.mjs';
@@ -77,7 +78,8 @@ export function normalizeExecutor(executor) {
   const command = EXECUTOR_COMMANDS[provider];
   if (command === undefined) fail('executor_unsupported');
   const model = token(source.model, 'executor_model_invalid');
-  const effort = source.effort ?? source.reasoningLevel;
+  const requested = source.effort ?? source.reasoningLevel;
+  const effort = isAstra(source) ? astraEffort(requested) : requested;
   return Object.freeze({ provider, command, model,
     ...(effort === undefined ? {} : { effort: token(effort, 'executor_effort_invalid') }) });
 }

@@ -72,6 +72,9 @@ test('explicit Astra requires Astra at BB startup and at the native checkpoint',
   const expected = { ...preset, model: 'openai/gpt-6.3-astra' };
   const astra = { ...job(), ...prepareReview(request, expected) };
   const observed = evidence(astra);
+  const argv = observed.reviewer.argv;
+  assert.match(argv[argv.indexOf('--extension') + 1], /\/board_pipeline\/astra-responses\.mjs$/);
+  assert.equal(argv[argv.indexOf('--thinking') + 1], 'medium');
   assert.equal(parseReviewOutcome(astra, observed).actual.model, 'gpt-6.3-astra');
   assert.throws(() => parseReviewOutcome(astra, evidence(astra, 'REVIEW_OK', { model: 'gpt-6.2-sol' })), /runtime route/);
   observed.reviewer.argv = evidence(job()).reviewer.argv;

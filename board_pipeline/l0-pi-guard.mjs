@@ -1,8 +1,10 @@
 import { checkCommand, guardedWorkerPath } from './cmd-guard.mjs';
+import { registerAstraResponses } from './astra-responses.mjs';
 import detector from './loop-detector.cjs';
 
 // Explicitly loaded alongside --no-extensions: no worktree extension participates.
 export default function l0Guard(pi) {
+  registerAstraResponses(pi);
   const root = process.env.DF_GUARD_WORKTREE;
   const breaker = detector.createWorkerBreaker(Number(process.env.DF_GUARD_MAX_COMPACTIONS));
   const pending = new Map();

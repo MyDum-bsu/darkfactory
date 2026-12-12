@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { setTimeout as timersSleep } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { retiredModelViolation } from './model-retirement.mjs';
+import { astraEffort, isAstra } from './astra-responses.mjs';
 import { unpackExact } from './runtime.mjs';
 import { assertSnapshotLinksBounded, git, gitRaw, ReviewDenied, snapshotDigest,
   verifiedPatchRead, verifySnapshotUnchanged, writeReviewEvidence } from './review-evidence.mjs';
@@ -310,6 +311,8 @@ async function sandboxedPiConfig(file, src) {
   delete cfg.httpProxy;
   return JSON.stringify(cfg);
 }
+const ASTRA_EXTENSION = new URL('./astra-responses.mjs', import.meta.url).pathname;
+const ASTRA_DEST = '/pi-guard/astra-responses.mjs';
 const GUARD_FILE = new URL('./pi-guard.cjs', import.meta.url).pathname;
 
 // Доказанный transient-сбой read-only раннера L2: хостовый таймаут exec или
@@ -1238,6 +1241,7 @@ export function isolatedPiReviewRunner({ journal, reviewContext, piRoot = join(h
         { src: cfgDir, dst: '/pi-cfg' },
         { src: GUARD_FILE, dst: '/pi-guard/pi-guard.cjs' },
       ];
+      if (isAstra(critic)) mounts.push({ src: ASTRA_EXTENSION, dst: ASTRA_DEST });
       for (const file of evidence.names) mounts.push({ src: join(evidenceDir, file), dst: '/review/' + file });
       for (const component of PI_MOUNT_DIRS) {
         const src = join(piRoot, component);
@@ -1269,6 +1273,7 @@ export function isolatedPiReviewRunner({ journal, reviewContext, piRoot = join(h
         '--print', '--mode', 'json',
         '--provider', critic.provider, '--model', critic.model,
         '--thinking', critic.reasoningLevel,
+        ...(isAstra(critic) ? ['--extension', ASTRA_DEST] : []),
         '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files',
         '--no-approve', '--tools', READ_ONLY_TOOLS.join(','),
         '--session-dir', '/tmp/session', instruction];
@@ -1442,6 +1447,10 @@ export function runnerReviewSpec(spec) {
   // Zcode runs only its exact subscription model; a nested acp-zcode-start
   // never becomes a subscription or paid glm alias through this normalization.
   if (provider === 'zcode' && model !== 'glm-5.3-flash') return null;
+  if (isAstra({ provider, model })) {
+    try { return { ...spec, provider, model, reasoningLevel: astraEffort(spec.reasoningLevel) }; }
+    catch { return null; }
+  }
   return { ...spec, provider, model };
 }
 
@@ -1581,6 +1590,7 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
           mounts.push({ src, dst: `/pi-ro/${component}` });
         }
       }
+      if (isAstra(arbiter)) mounts.push({ src: ASTRA_EXTENSION, dst: ASTRA_DEST });
       const allow = PROVIDER_EGRESS.get(arbiter.provider) ?? [];
       const env = { NODE_OPTIONS: '--require /tmp/pi-guard.cjs', PI_OFFLINE: '1',
         PI_ALLOW_CONNECT: allow.join(',') };
@@ -1599,6 +1609,7 @@ export function isolatedArbiterRunner({ journal, piRoot = join(homedir(), '.pi',
         '--print', '--mode', 'json',
         '--provider', arbiter.provider, '--model', arbiter.model,
         '--thinking', effort,
+        ...(isAstra(arbiter) ? ['--extension', ASTRA_DEST] : []),
         '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files',
         '--no-approve', '--tools', READ_ONLY_TOOLS.join(','),
         '--session-dir', '/tmp/session', instruction];

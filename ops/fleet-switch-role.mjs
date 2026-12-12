@@ -14,6 +14,7 @@ import {
   validatePolicyContract,
 } from '../board_pipeline/config-compiler.mjs';
 import { retiredModelViolation } from '../board_pipeline/model-retirement.mjs';
+import { astraEffort, isAstra } from '../board_pipeline/astra-responses.mjs';
 import { inside } from '../board_pipeline/fs-safe.mjs';
 import { isDevinArbiter, isDevinReview } from '../board_pipeline/review-policy.mjs';
 import { l2CriticSpec, runnerReviewSpec } from '../board_pipeline/review-runner.mjs';
@@ -27,6 +28,7 @@ const nonempty = v => typeof v === 'string' && v.trim() !== '';
 const overlaps = (a, b) => inside(a, b) || inside(b, a);
 
 function defaultReasoningFor(role, spec) {
+  if (isAstra(spec)) return { ...spec, reasoningLevel: astraEffort(spec.reasoningLevel) };
   if (role === 'worker' || spec.reasoningLevel !== undefined) return spec;
   const criticNorm = l2CriticSpec(spec);
   if (criticNorm?.provider === 'devin' && criticNorm.reasoningLevel) {
@@ -36,7 +38,7 @@ function defaultReasoningFor(role, spec) {
     if (criticNorm?.reasoningLevel) {
       return { provider: criticNorm.provider, model: criticNorm.model, reasoningLevel: criticNorm.reasoningLevel };
     }
-    if (spec.provider === 'openai' && (spec.model === 'gpt-6.2-sol' || spec.model === 'gpt-6.3-astra')) {
+    if (spec.provider === 'openai' && spec.model === 'gpt-6.2-sol') {
       return { ...spec, reasoningLevel: 'medium' };
     }
     if (spec.provider === 'zcode' && spec.model === 'glm-5.3-flash') return { ...spec, reasoningLevel: 'medium' };

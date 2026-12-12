@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { retiredModelViolation } from './model-retirement.mjs';
+import { ASTRA_EFFORT, isAstra } from './astra-responses.mjs';
+import { fileURLToPath } from 'node:url';
 import { checkChannel } from './board-stigmergy.mjs';
 import { buildCodeContextMap } from './code-context.mjs';
 import { applyRoleRoutingOverride, assertQueueCard, canonicalPolicyPath, policyFileDigests } from './config-compiler.mjs';
@@ -65,7 +67,9 @@ export async function runProjectTeamlead(project, prompt, { docsPath, execFile =
     const argv = ['run', '--no-parent', '--no-notify', '--rm', '--timeout', '240', '--cwd', cwd,
       '--label', `herdr.space=${space}`, '--label', 'darkfactory.role=teamlead', '--',
       '/bin/sh', '-c', 'umask 077; exec "$@" > "$0"', output, 'timeout', '-k', '5s', '180s',
-      'pi', '--print', '--mode', 'json', '--provider', leadProvider, '--model', leadModel, '--no-session', '--no-tools',
+      'pi', '--print', '--mode', 'json', '--provider', leadProvider, '--model', leadModel,
+      ...(isAstra({ provider: leadProvider, model: leadModel }) ? ['--thinking', ASTRA_EFFORT, '--extension',
+        fileURLToPath(new URL('./astra-responses.mjs', import.meta.url))] : []), '--no-session', '--no-tools',
       '--no-mcp', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-approve', '--', `@${input}`];
     // Keep private terminal diagnostics out of dispatcher logs.
     sample = { journal: project.state, spec: { provider: leadProvider, model: leadModel },

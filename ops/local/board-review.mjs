@@ -49,6 +49,8 @@ function reviewerCommand(job) {
   requireThat(SESSION_ID.test(job.sessionId) && isAbsolute(job.sessionDir) && isAbsolute(job.promptFile),
     'review requires an enrolled session and prompt');
   return [process.execPath, fileURLToPath(import.meta.url), 'run-pi', '--print',
+    ...(preset.model === 'openai/gpt-6.3-astra' ? ['--extension',
+      fileURLToPath(new URL('../../board_pipeline/astra-responses.mjs', import.meta.url))] : []),
     '--no-approve', '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files',
     '--tools', 'read,grep,find,ls', '--model', preset.model, '--thinking', preset.reasoningLevel,
     '--session-id', job.sessionId, '--session-dir', job.sessionDir, '--', `@${job.promptFile}`];
@@ -172,7 +174,9 @@ async function start(values) {
   catch (error) { if (error.code==='EEXIST') throw new Error('launch already exists for this task and revision; do not retry blindly'); throw error; }
   try {
     await mkdir(intent.sessionDir, {mode:0o700});
-    await writeFile(intent.promptFile, `Independent, read-only review for Board #${plan.task} at ${plan.sha}. No writes, subagents, other providers, CI or release actions. Finish with exactly one verdict line: REVIEW_OK or REVIEW_REWORK.\n\n${body}\n`, { flag:'wx',mode:0o600 });
+    const guard = plan.preset.model === 'openai/gpt-6.3-astra'
+      ? (await import('../../board_pipeline/model-prompt-profiles.mjs')).COMPACTION_GUARD + '\n' : '';
+    await writeFile(intent.promptFile, `${guard}Independent, read-only review for Board #${plan.task} at ${plan.sha}. No writes, subagents, other providers, CI or release actions. Finish with exactly one verdict line: REVIEW_OK or REVIEW_REWORK.\n\n${body}\n`, { flag:'wx',mode:0o600 });
   } catch (error) {
     try { await unlink(receipt); } catch { /* Preserve the setup error. */ }
     throw error;
