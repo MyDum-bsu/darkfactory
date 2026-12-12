@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { buildCodeContextMap } from './code-context.mjs';
+import { analyzeBlastRadius, diffTestPlan } from './blast-radius.mjs';
+import { buildIntakeContext, buildCodeContextMap } from './code-context.mjs';
 import { attemptWorkerPrompt } from './run-isolated.mjs';
 
 function makeRepo(t, entries) {
@@ -368,4 +369,39 @@ test('attemptWorkerPrompt forwards codeContextMap into the HC worker intake prom
 
   const withoutCtx = await attemptWorkerPrompt(baseArgs);
   assert.doesNotMatch(withoutCtx, /Code context map \(allowed_paths \+ 1-hop dependencies\):/);
+});
+
+test('intake uses one graph for literal lazy calls, CLI guards, impact and the dependency hint', t => {
+  const repoRoot = makeRepo(t, {
+    'src/guard.cjs': 'exports.check = () => false;',
+    'src/lazy.mjs': "export const guard = new URL('./guard.cjs', import.meta.url);",
+    'src/a.test.mjs': "await import( /* loader */ './lazy.mjs');",
+    'src/b.test.mjs': "const text = \"import('./guard.cjs')\"; loader.import('./guard.cjs');",
+    'src/c.test.mjs': "new URL('./guard.cjs', another); import('./guard.cjs' + varName);",
+    '.board/job.test.mjs': "import '../src/guard.cjs';",
+    '.audit-inputs/sample.test.mjs': "import '../src/guard.cjs';",
+  });
+  const allowedPaths = ['src/guard.cjs'];
+  const { map, blastRadius } = buildIntakeContext({ repoRoot, allowedPaths });
+  assert.deepEqual(map, buildCodeContextMap({ repoRoot, allowedPaths, compact: true }));
+  assert.deepEqual(map.filesIncluded, allowedPaths);
+  assert.match(map.summary, /importedBy=\[src\/lazy\.mjs\]/);
+  assert.deepEqual(blastRadius, analyzeBlastRadius({ repoRoot, changedPaths: allowedPaths }));
+  assert.deepEqual(blastRadius.affectedTests, ['src/a.test.mjs']);
+  assert.equal(blastRadius.truncated, false);
+});
+
+test('partial byte and file scans force full proof even when a matching test was found', t => {
+  const repoRoot = makeRepo(t, {
+    'a.mts': 'export const a = 1;', 'a.test.mjs': "import './a.mts';",
+    'payload.js': Buffer.from([0xff, 0xfe]), 'too-large.js': 'x'.repeat(512 * 1024 + 1),
+  });
+  const { map, blastRadius } = buildIntakeContext({ repoRoot, allowedPaths: ['a.mts'] });
+  assert.equal(map.truncated, true);
+  for (const report of [blastRadius, analyzeBlastRadius({ repoRoot, changedPaths: ['a.mts'], maxFiles: 2 })]) {
+    assert.deepEqual(report.affectedTests, ['a.test.mjs']);
+    assert.equal(report.truncated, true);
+    assert.equal(report.riskLevel, 'high');
+    assert.equal(diffTestPlan(report).suite, 'full');
+  }
 });

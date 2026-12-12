@@ -73,9 +73,11 @@ export async function intake(api, p, before, ordinal) {
   const project = await api.workerProjectInputs({ tree: p.tree, base: p.base, registry: api.registry,
     allowedPaths: p.allowedPaths, ownerSkills: {} });
   const specs = api.queueModeSpecInputs({ attempt, operatorBrief, reviewSpec, route });
-  const blastRadius = api.analyzeBlastRadius({ repoRoot: p.tree, changedPaths: p.allowedPaths });
+  const { blastRadius, map } = before ? {
+    blastRadius: api.analyzeBlastRadius({ repoRoot: p.tree, changedPaths: p.allowedPaths }),
+    map: api.buildCodeContextMap({ repoRoot: p.tree, allowedPaths: p.allowedPaths }),
+  } : api.buildIntakeContext({ repoRoot: p.tree, allowedPaths: p.allowedPaths });
   const writerPlan = api.writerProofPlan(specs.workerBrief, blastRadius);
-  const map = api.buildCodeContextMap({ repoRoot: p.tree, allowedPaths: p.allowedPaths, compact: !before });
   const lead = api.teamleadIntakePrompt({ requestBlock: quote, fence: JSON.stringify(p.allowedPaths), memory,
     decisions: { ids: ['format'], text: 'Keep the predicate pure and the existing caller interface.', digest: sha('format') },
     codeContext: api.buildCodeContextMap({ repoRoot: p.tree, allowedPaths: p.allowedPaths,

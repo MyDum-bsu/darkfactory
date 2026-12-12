@@ -2,21 +2,13 @@
 // Pure-ESM, zero external dependencies, never executes candidate code, never
 // follows symlinks, and rejects path traversal outside repoRoot.
 
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, posix } from 'node:path';
-import { resolveLocalImports } from './blast-radius.mjs';
+import { realpathSync } from 'node:fs';
+import { isAbsolute, posix } from 'node:path';
+import { blastRadiusFromIndex } from './blast-radius.mjs';
+import { buildSourceIndex } from './source-index.mjs';
 
-const SKIP_DIRS = new Set([
-  '.git', 'node_modules', '__pycache__', '.venv', 'dist', 'build', 'out',
-  '.pytest_cache', '.mypy_cache', '.ruff_cache',
-]);
-const JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx']);
-const PY_EXT = '.py';
 const DEFAULT_MAX_FILES = 20;
 const DEFAULT_MAX_CHARS = 4000;
-const MAX_SCAN_FILES = 2000;
-const MAX_READ_BYTES = 512 * 1024;
-const BINARY_PROBE_BYTES = 8192;
 const MAX_ITEMS_PER_LIST = 30;
 
 const JS_MASK_RE = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|((?:^|[=(:,\[!&|?{};\r\n]|\b(?:return|case|throw))[ \t]*)\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\\r\n])+\/[dgimsuvy]*|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`/g;
@@ -41,11 +33,6 @@ function emptyResult(truncated = false) {
   return Object.freeze({ summary: '', filesIncluded: Object.freeze([]), truncated });
 }
 
-function isCodeFile(relPath) {
-  const ext = posix.extname(relPath);
-  return ext === PY_EXT || JS_EXTS.has(ext);
-}
-
 function normalizeAllowedEntry(raw) {
   if (typeof raw !== 'string') throw fail('code_context_allowed_paths_invalid');
   const trimmed = raw.trim();
@@ -67,63 +54,6 @@ function matchesAllowed(relPath, entries) {
     if (entry.endsWith('/')) return relPath.startsWith(entry);
     return relPath === entry || relPath.startsWith(`${entry}/`);
   });
-}
-
-function indexCodeFiles(canonicalRoot) {
-  const files = new Set();
-  function walk(rel) {
-    if (files.size >= MAX_SCAN_FILES) return;
-    const full = rel ? join(canonicalRoot, rel) : canonicalRoot;
-    let stat;
-    try {
-      stat = lstatSync(full);
-    } catch {
-      return;
-    }
-    if (stat.isSymbolicLink()) return;
-    if (stat.isFile()) {
-      if (isCodeFile(rel)) files.add(rel);
-      return;
-    }
-    if (!stat.isDirectory()) return;
-    if (rel && SKIP_DIRS.has(posix.basename(rel))) return;
-    let entries;
-    try {
-      entries = readdirSync(full).sort();
-    } catch {
-      return;
-    }
-    for (const name of entries) {
-      walk(rel ? posix.join(rel, name) : name);
-      if (files.size >= MAX_SCAN_FILES) break;
-    }
-  }
-  walk('');
-  return files;
-}
-
-function readTextSafe(canonicalRoot, relPath) {
-  const full = join(canonicalRoot, relPath);
-  let stat;
-  try {
-    stat = lstatSync(full);
-  } catch {
-    return null;
-  }
-  if (!stat.isFile() || stat.size > MAX_READ_BYTES) return null;
-  let buf;
-  try {
-    buf = readFileSync(full);
-  } catch {
-    return null;
-  }
-  const probeLen = Math.min(buf.length, BINARY_PROBE_BYTES);
-  if (buf.subarray(0, probeLen).includes(0)) return null;
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
-  } catch {
-    return null;
-  }
 }
 
 function maskJsLiterals(source) {
@@ -167,26 +97,6 @@ function extractPyExports(source) {
   return [...names].sort();
 }
 
-function buildDependencyGraph(canonicalRoot, candidateFiles) {
-  const sources = new Map();
-  for (const relPath of candidateFiles) {
-    const source = readTextSafe(canonicalRoot, relPath);
-    if (source !== null) sources.set(relPath, source);
-  }
-  const readableFiles = new Set(sources.keys());
-  const importsByFile = new Map();
-  const importersByFile = new Map();
-  for (const [relPath, source] of sources) {
-    const imports = resolveLocalImports(source, relPath, readableFiles);
-    importsByFile.set(relPath, imports);
-    for (const dep of imports) {
-      if (!importersByFile.has(dep)) importersByFile.set(dep, new Set());
-      importersByFile.get(dep).add(relPath);
-    }
-  }
-  return { sources, readableFiles, importsByFile, importersByFile };
-}
-
 function sanitizeLabel(text) {
   return text.replace(/[^\x20-\x7e]/g, '?');
 }
@@ -197,11 +107,12 @@ function formatList(items) {
   return `${shown}, +${items.length - MAX_ITEMS_PER_LIST}`;
 }
 
-function formatEntry(relPath, source, imports, importedBy) {
-  const exports = posix.extname(relPath) === PY_EXT
-    ? extractPyExports(source)
-    : extractJsExports(source);
-  return `- ${sanitizeLabel(relPath)}: exports=[${formatList(exports)}] imports=[${formatList(imports)}] importedBy=[${formatList(importedBy)}]`;
+function describe(relPath, source) {
+  return formatList(posix.extname(relPath) === '.py' ? extractPyExports(source) : extractJsExports(source));
+}
+
+function formatEntry(relPath, exports, imports, importedBy) {
+  return `- ${sanitizeLabel(relPath)}: exports=[${exports}] imports=[${formatList(imports)}] importedBy=[${formatList(importedBy)}]`;
 }
 
 function orderedTargetAndNeighbors(seedFiles, importsByFile, importersByFile) {
@@ -246,10 +157,27 @@ export function buildCodeContextMap({
     return emptyResult();
   }
 
-  const candidateFiles = indexCodeFiles(canonicalRoot);
-  const { sources, readableFiles, importsByFile, importersByFile } = buildDependencyGraph(canonicalRoot, candidateFiles);
-  const seedFiles = [...readableFiles].filter(file => matchesAllowed(file, allowedEntries)).sort();
-  if (seedFiles.length === 0) return emptyResult();
+  const index = buildSourceIndex(canonicalRoot, { describe: (path, source) =>
+    !compact || matchesAllowed(path, allowedEntries) ? describe(path, source) : undefined });
+  return renderContext(index, allowedEntries, compact, maxFiles, maxChars);
+}
+
+// Intake alone can share a single immutable read between the writer plan and
+// the navigation hint. L1 and L2 independently bind the committed candidate.
+export function buildIntakeContext({ repoRoot, allowedPaths }) {
+  const seeds = (allowedPaths ?? []).map(normalizeAllowedEntry).filter(entry => entry !== null);
+  const index = buildSourceIndex(realpathSync(repoRoot), { describe: (path, source) =>
+    matchesAllowed(path, seeds) ? describe(path, source) : undefined });
+  return {
+    blastRadius: blastRadiusFromIndex(index, allowedPaths ?? []),
+    map: renderContext(index, seeds, true, DEFAULT_MAX_FILES, DEFAULT_MAX_CHARS),
+  };
+}
+
+function renderContext(index, allowedEntries, compact, maxFiles, maxChars) {
+  const { descriptions, importsByFile, importersByFile } = index;
+  const seedFiles = [...importsByFile.keys()].filter(file => matchesAllowed(file, allowedEntries)).sort();
+  if (seedFiles.length === 0) return emptyResult(index.truncated);
 
   // Seed rows already name every direct importer and dependency. Listing
   // every neighbor's own exports and edges expands the view to two hops.
@@ -257,7 +185,7 @@ export function buildCodeContextMap({
   const lines = [];
   const filesIncluded = [];
   let usedChars = 0;
-  let truncated = false;
+  let truncated = index.truncated;
 
   for (const relPath of ordered) {
     if (filesIncluded.length >= maxFiles) {
@@ -266,7 +194,7 @@ export function buildCodeContextMap({
     }
     const line = formatEntry(
       relPath,
-      sources.get(relPath),
+      descriptions.get(relPath),
       importsByFile.get(relPath) ?? [],
       [...(importersByFile.get(relPath) ?? [])].sort(),
     );

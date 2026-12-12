@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { applyRoleRoutingOverride, canonicalPolicyPath, policyDigestFor, policySkillPaths } from './config-compiler.mjs';
 import { analyzeBlastRadius, writerProofHint, writerProofPlan } from './blast-radius.mjs';
-import { buildCodeContextMap } from './code-context.mjs';
+import { buildIntakeContext } from './code-context.mjs';
 import { mandatoryProof, proofPlanFor } from './mandatory-proof.mjs';
 import { acceptHeld, baseFieldPolicy } from './acceptance.mjs';
 import { reserveWorktree, saveState } from './slot.mjs';
@@ -1218,8 +1218,9 @@ async function execute() {
       // No rescan of a mutable worker checkout or replay of old tool output.
       writerPlan = await readWriterPlan(attempt);
     } else {
-      blastRadius = analyzeBlastRadius({ repoRoot: tree, changedPaths: allowedPaths ?? [] });
-      const map = buildCodeContextMap({ repoRoot: tree, allowedPaths, compact: true });
+      const intake = buildIntakeContext({ repoRoot: tree, allowedPaths });
+      blastRadius = intake.blastRadius;
+      const { map } = intake;
       codeContextMap = map.summary + (map.truncated ? '\n(partial index)' : '');
       const spec = queueModeSpecInputs({ route, attempt, operatorBrief, reviewSpec });
       writerPlan = writerProofPlan(spec.workerBrief, blastRadius);
