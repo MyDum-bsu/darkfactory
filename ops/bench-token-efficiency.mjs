@@ -46,6 +46,24 @@ function common(target, setup, original, checks, repair) {
   }
 }
 
+// A separate sensitivity test charges observable work products as output
+// once and as input at every subsequent step in the same session. Charge
+// *both complete files* on every edit, even a one-character correction.
+// No assumption about hidden reasoning, tool syntax or provider framing.
+function writerOutputs(book, setup, states, repair) {
+  book.session([['lead', setup.card]]);
+  const turns = states.map(state => [
+    ['worker', state.body, state.examples],
+    ['handoff', setup.submission(state)],
+  ]);
+  assert.equal(turns.length, repair ? 2 : 1);
+  if (repair?.context) {
+    for (const session of turns) book.session(session);
+  } else {
+    book.session(turns.flat());
+  }
+}
+
 function addRows(to, from) {
   for (const [role, row] of Object.entries(from)) {
     const record = to[role] ??= {};
@@ -61,6 +79,7 @@ const collect = fn => Object.fromEntries(modes.map(k => [k, fn(k)]));
 async function run() {
   const apis = await factories();
   const aggregate = collect(() => ({}));
+  const outputs = apis.map(() => ledger());
   const cases = [], mutations = [];
   const prefixes = apis.map(() => ({ workerDevin: [], workerAgy: [], mixedWorker: [], critic: [] }));
   let seats = 0, arbiters = 0, rounds = 0, oldTurns = 0, newTurns = 0;
@@ -69,7 +88,7 @@ async function run() {
     const inputs = await Promise.all(apis.map((api, i) => intake(api, p, i === 0, ordinal)));
     const records = collect(() => ledger());
     const last = [], repairs = [];
-    const patches = [], checks = [];
+    const patches = [], checks = [], states = [];
     async function measureMutations(state, expectGreen) {
       const row = {};
       for (const [j, api] of apis.entries()) {
@@ -87,11 +106,13 @@ async function run() {
     }
     if (name === 'factory-short') {
       const weak = await candidate(p, 0, true);
+      states.push(weak);
       checks.push(weak.check);
       await measureMutations(weak, false);
     }
     for (const [i, panel] of p.panels.entries()) {
       const state = await candidate(p, i);
+      states.push(state);
       checks.push(state.check);
       if (name === 'factory-short') await measureMutations(state, true);
       const ctx = await corpus(p);
@@ -104,6 +125,8 @@ async function run() {
           prefixes[j].mixedWorker.push(inputs[j].worker);
           prefixes[j].critic.push(result.packets.dev.text);
         }
+        for (const { reply } of Object.values(result.packets)) outputs[j].session([['critic', reply]]);
+        if (result.arbitration) outputs[j].session([['arbiter', JSON.stringify(result.arbitrationReply)]]);
         last[j] = result;
       }
       if (last[0].arbitration) {
@@ -132,16 +155,30 @@ async function run() {
       common(records[mode], inputs[j], p.original, checks, repairs[j]);
       addRows(aggregate[mode], records[mode].rows);
     }
+    outputs.forEach((book, j) => writerOutputs(book, inputs[j], states, repairs[j]));
     cases.push({ name, patches, before: totals(records.before.rows), after: totals(records.after.rows) });
   }
   const results = collect(mode => totals(aggregate[mode]));
+  const workProducts = {};
+  for (const [j, mode] of ['before', 'after'].entries()) {
+    const combined = {};
+    addRows(combined, aggregate[mode]);
+    addRows(combined, outputs[j].rows);
+    workProducts[mode] = { ...totals(combined), emitted: totals(outputs[j].rows), components: outputs[j].rows };
+  }
+  // Deliberately stack the stresses as well. The simulated extra reads
+  // occur before a seat's final vote, so no emitted reply gets repeated.
+  const stressed = {};
+  addRows(stressed, aggregate.twoExtraReads);
+  addRows(stressed, outputs[1].rows);
+  workProducts.twoExtraReads = totals(stressed);
   const [before, after] = prefixes.map(group => {
     for (const texts of Object.values(group)) assert.equal(texts.length, 3);
     const measured = Object.fromEntries(Object.entries(group).map(([role, texts]) => [role, sharedPrefix(texts)]));
     return { ...measured, worker: Math.min(measured.workerDevin, measured.workerAgy) };
   });
   return { base, tokenizer: 'o200k_base', scenarios: cases.length, rounds, seats, arbiters, oldTurns, newTurns,
-    ...results, cases, mutations, sharedPrefix: { before, after }, components: { before: aggregate.before, after: aggregate.after } };
+    ...results, cases, mutations, workProducts, sharedPrefix: { before, after }, components: { before: aggregate.before, after: aggregate.after } };
 }
 
 const ratio = (a, b) => (a / b).toFixed(2) + 'x';
@@ -158,7 +195,9 @@ function format(r) {
   }
   lines.push(row('One copy', r.before, r.after, 'tokens', 'bytes'));
   lines.push(row('With history', r.before, r.after, 'withHistory', 'bytesWithHistory'));
+  lines.push(row('Plus work products', r.workProducts.before, r.workProducts.after, 'withHistory', 'bytesWithHistory'));
   for (const mode of modes.slice(2)) lines.push(row(mode, r.before, r[mode], 'withHistory', 'bytesWithHistory'));
+  lines.push(row('Both stresses', r.workProducts.before, r.workProducts.twoExtraReads, 'withHistory', 'bytesWithHistory'));
   for (const c of r.cases) lines.push(row(c.name, c.before, c.after, 'withHistory', 'bytesWithHistory'));
   const { before, after } = r.sharedPrefix;
   lines.push(`Same-model factory prefix tokens, minimum worker ${before.worker} -> ${after.worker}, critic ${before.critic} -> ${after.critic}.`);
@@ -171,8 +210,8 @@ function format(r) {
 try {
   const results = await run();
   console.log(process.argv.includes('--json') ? JSON.stringify(results, null, 2) : format(results));
-  if (results.before.withHistory < 5 * results.after.withHistory ||
-      results.before.bytesWithHistory < 5 * results.after.bytesWithHistory) {
+  if ([results, results.workProducts].some(({ before, after }) =>
+    before.withHistory < 5 * after.withHistory || before.bytesWithHistory < 5 * after.bytesWithHistory)) {
     console.error('Below 5x on paired input replay');
     process.exitCode = 1;
   }

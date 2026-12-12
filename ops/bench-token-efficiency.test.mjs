@@ -51,12 +51,24 @@ test('paired, pinned controller replay clears 5x on logical input and keeps both
   assert.equal(r.cases.flatMap(c => c.patches).filter(bytes => bytes > 4000).length, r.rounds);
   for (const side of ['before', 'after']) {
     assert.deepEqual(totals(r.components[side]), r[side]);
+    const extended = r.workProducts[side];
+    assert.deepEqual(totals(extended.components), extended.emitted);
+    for (const role of ['lead', 'worker', 'handoff', 'critic', 'arbiter']) {
+      const emitted = extended.components[role];
+      assert.ok(emitted.tokens > 0 && emitted.bytes > 0);
+      // The final vote, card and arbitration do not start another turn.
+      assert.equal(emitted.historyTokens > 0, role === 'worker' || role === 'handoff');
+    }
     for (const key of Object.keys(r[side])) {
       assert.equal(r[side][key], r.cases.reduce((total, c) => total + c[side][key], 0));
+      assert.equal(extended[key], r[side][key] + extended.emitted[key]);
     }
     for (const role of ['worker', 'workerContext', 'checks', 'lead', 'critic', 'reviewContext', 'arbiter', 'freshRework', 'feedback']) {
       assert.ok(r.components[side][role].tokens > 0);
     }
+  }
+  for (const role of ['worker', 'handoff', 'critic', 'arbiter']) {
+    assert.deepEqual(r.workProducts.before.components[role], r.workProducts.after.components[role]);
   }
   for (const role of ['critic', 'worker', 'workerDevin', 'workerAgy']) {
     assert.ok(r.sharedPrefix.after[role] >= 1024);
@@ -64,6 +76,8 @@ test('paired, pinned controller replay clears 5x on logical input and keeps both
   }
   for (const k of ['withHistory', 'bytesWithHistory']) {
     assert.ok(r.before[k] >= 5 * r.after[k]);
+    assert.ok(r.workProducts.before[k] >= 5 * r.workProducts.after[k]);
+    assert.equal(r.workProducts.twoExtraReads[k], r.twoExtraReads[k] + r.workProducts.after.emitted[k]);
     assert.ok(r.before[k] >= 5 * r.twoExtraReads[k]);
     assert.ok(r.before[k] < 2 * r.sameReads[k], 'shorter instructions alone cannot explain the result');
     assert.ok(r.before[k] >= 5 * r.sameEvidenceBatch[k]);

@@ -35,8 +35,7 @@ export async function intake(api, p, before, ordinal) {
   const quote = api.verbatimOwnerRequestBlock(owner);
   const invariant = { property: p.goal, domain: 'Finite nonnegative ticks, nonmatching keys and duplicate records',
     oracle: `At equality and on mismatched ${p.key} reject the record, independently of order.`, tests: [p.test] };
-  const specText = [
-    quote,
+  const cardText = [
     'Outcome', p.goal, p.threat,
     `The predicate ${p.code} is called by all adapters, including the replay path. Preserve its two-argument signature.`,
     `Match ${p.key} exactly. Compare ${p.bound} against ${p.clock} using integer ticks. Refer to ${p.dependency} for validation.`,
@@ -59,8 +58,13 @@ export async function intake(api, p, before, ordinal) {
     'Verify equal, adjacent, missing and invalid ticks, duplicate rows, differing keys and normal processing. Check a representative caller. A retried call must agree with the original decision.',
     'Run the focused test file in the existing offline profile. Show the exact failing boundary and the expected and actual result. Keep previously green cases and all independent gates.',
     `Only these paths are approved: ${p.allowedPaths.join(', ')}. No release or live data operations.`,
-    '```invariant-spec', JSON.stringify(invariant), '```',
   ].join('\n');
+  const inline = [cardText, '```invariant-spec', JSON.stringify(invariant), '```'].join('\n');
+  const specText = [quote, inline].join('\n');
+  // One rendered card in each revision's wire format. The controller attaches
+  // the verbatim quote separately. Only v2 has a structured invariant field.
+  const card = JSON.stringify({ cards: [{ key: 'step1', text: before ? inline : cardText,
+    allowed_paths: p.allowedPaths.join(','), needs: [], ...(before ? {} : { invariant }) }] });
   const attempt = { repo_id: p.repo, task_id: String(100 + ordinal), attempt_id: 'replay-' + ordinal, epoch: 3,
     bb_thread_id: 'df-replay-abcdef0123', base_sha: p.base, specText, spec_digest: sha(specText), executor };
   const taste = api.reviewTasteBlock({ hard, soft });
@@ -121,7 +125,9 @@ export async function intake(api, p, before, ordinal) {
     spec: [specs.reviewSpec, skills].join('\n\n'),
     diffContext: 'The review runner supplies the exact base-to-candidate diff and, for re-review rounds, the incremental previous-candidate-to-current diff as read-only evidence.',
     rules: [rules, taste].join('\n\n') }) : specs.reviewSpec;
-  return { lead, worker, prefixControl, fresh, attempt, owner, prompt, primary, reviewContext: before ? undefined : { skills, taste, rules } };
+  const submission = state => JSON.stringify({ ...handoff, candidate_sha: state.sha });
+  return { card, submission, lead, worker, prefixControl, fresh, attempt, owner, prompt, primary,
+    reviewContext: before ? undefined : { skills, taste, rules } };
 }
 
 export async function feedback(api, root, setup, state, finding) {
@@ -166,7 +172,7 @@ export async function review(api, root, p, input, state, index, prior) {
     frequency: 4, harm: 8, red_sha: state.sha, green_sha: p.base };
   const vote = state.objection ? { ...pass, verdict: 'REWORK', summary: p.threat, findings: [finding] } : pass;
   const packets = {};
-  let arbitration;
+  let arbitration, arbitrationReply;
   const capture = async (transport, text, file) => {
     const round = transport === 'pi' ? 'round.diff' : 'round.patch';
     const full = await file('diff.patch');
@@ -180,7 +186,8 @@ export async function review(api, root, p, input, state, index, prior) {
     for (const part of [subject_digest, input.owner.verbatim_owner_quote, skills, p.goal]) assert.ok(text.includes(part));
     if (index) assert.ok(text.includes(prior.finding.expected), 'unresolved blocker is required');
     if (reviewContext) assert.ok(text.includes(path), 'active packet named by production adapter');
-    packets[transport] = { text, active, full, packet, path, parts };
+    const reply = transport === 'dev' ? vote : pass;
+    packets[transport] = { text, active, full, packet, path, parts, reply: JSON.stringify(reply) };
     return packets[transport];
   };
   const piRoot = join(root, 'pi');
@@ -220,8 +227,9 @@ export async function review(api, root, p, input, state, index, prior) {
         let seat = 0;
         arbitration = text.replace(/"transcript_sha256":"[a-f0-9]{64}"/g,
           () => '"transcript_sha256":"' + sha('fixture-' + seat++) + '"');
-        return atif(model, { decision: 'directed_rework', subject_digest, directive: finding.expected,
-          acceptor_score: 3, rationale: 'The independent equality case contradicts the contract.' });
+        arbitrationReply = { decision: 'directed_rework', subject_digest, directive: finding.expected,
+          acceptor_score: 3, rationale: 'The independent equality case contradicts the contract.' };
+        return atif(model, arbitrationReply);
       }
       const { parts } = await capture('dev', text, name => readFile(join(snapshot, name), 'utf8'));
       return atif(model, vote, parts);
@@ -234,5 +242,5 @@ export async function review(api, root, p, input, state, index, prior) {
   assert.equal(receipt.status, state.objection ? 'REWORK' : 'PASS');
   assert.equal(Boolean(arbitration), state.objection);
   assert.deepEqual(Object.keys(packets).sort(), Object.keys(p.panels[index]).sort());
-  return { packets, arbitration, finding, sha: state.sha };
+  return { packets, arbitration, arbitrationReply, finding, sha: state.sha };
 }

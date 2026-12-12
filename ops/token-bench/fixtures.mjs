@@ -241,7 +241,7 @@ export async function candidate(p, index, weak = false) {
   assert.equal(git(p.tree, 'status', '--porcelain'), '');
   assert.match(count, /^[1-9][0-9]*$/);
   return { sha, comparison, objection, check: `${p.test} passed ${count} cases.`,
-    current: body + examples + p.dependencyText, body, line: body.split('\n').findIndex(s => s.includes(comparison)) + 1 };
+    current: body + examples + p.dependencyText, body, examples, line: body.split('\n').findIndex(s => s.includes(comparison)) + 1 };
 }
 
 // Only the generated JS fixture above runs here. The baseline and v2 gates
