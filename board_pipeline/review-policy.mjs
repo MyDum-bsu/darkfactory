@@ -376,6 +376,9 @@ function reviewNavigation({ transport, evidence, files, captures }) {
     const pack = evidence.preferred !== evidence.active;
     lines.push(`Read ${root}${evidence.preferred} completely (${evidence.bytes} bytes)${pack
       ? `, including the entire ${evidence.active} and nearby source excerpts` : ''}.`);
+    if (evidence.pages?.length > 1) {
+      lines.push(`Read every range (1-based lines, inclusive): ${evidence.pages.map(p => p.join('-')).join(', ')}. Verify the end.`);
+    }
     lines.push(`Use ${pi ? '/candidate/' : 'candidate/'} for missing dependencies and evidence. Batch targeted reads. Reopen only for gaps or conflicts.`);
     if (!pi) lines.push('files.json is the optional full inventory.');
     if (evidence.active !== 'diff.patch') lines.push(`Full ${root}diff.patch is available for unresolved interactions.`);

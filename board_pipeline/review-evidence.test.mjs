@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { isolatedNeonReviewRunner } from './neon-review.mjs';
 import { isolatedPiReviewRunner, piReadActivePatch } from './review-runner.mjs';
+import { focusIndex, reviewPages } from './review-focus.mjs';
 import { writeReviewEvidence } from './review-evidence.mjs';
 import { buildReviewInstruction, NEON_CRITIC, SEVERITY_RUBRIC } from './review-policy.mjs';
 import { agyStreamFixture, commitFile, neonFixture } from './review-test-fixture.mjs';
@@ -127,4 +128,50 @@ test('unparseable and large changes lose only the index, never a byte of patch e
     assert.equal(result.preferred, 'diff.patch');
     assert.ok((await readFile(join(journal, result.preferred), 'utf8')).includes(text));
   }
+});
+
+test('read plan partitions exact UTF-8 lines within the page bounds, including a final unterminated line', () => {
+  const text = 'a'.repeat(16384 - 1) + '\n' + ('µ'.repeat(53) + '\r\n').repeat(320) + 'end';
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g);
+  const pages = reviewPages(Buffer.from(text));
+  assert.ok(pages.length > 2);
+  assert.equal(pages.map(([a, b]) => {
+    const part = lines.slice(a - 1, b).join('');
+    assert.ok(b - a < 300);
+    assert.ok(Buffer.byteLength(part) <= 16384);
+    return part;
+  }).join(''), text);
+  assert.deepEqual(reviewPages(Buffer.from('x\n'.repeat(301))), [[1, 300], [301, 301]]);
+  for (const other of ['x'.repeat(16385), '\0', 'x\n'.repeat(2600), '']) {
+    assert.deepEqual(reviewPages(Buffer.from(other)), []);
+  }
+});
+
+test('a real recheck pack includes a supported import, a single direct caller, and no unrelated source', async t => {
+  const imports = "import { normalize } from './contract.js';\n";
+  const call = source => `import { sum } from './sum.js';\nexport function ${source}(pair) {\n  return sum(...pair);\n}`;
+  const { repo, binding, journal } = await neonFixture(t, { 'sum.js': imports + body(2),
+    'contract.js': 'export function normalize(n) { return Math.trunc(n); }',
+    'a.js': call('first'), 'b.js': call('second'), 'unrelated.js': 'export const OMIT = 1;' });
+  const prior_sha = await commitFile(repo, imports + body(1));
+  const candidate_sha = await commitFile(repo, imports + body(0));
+  const ev = await writeReviewEvidence({ ...binding, candidate_sha, prior_sha, review_round: 2 }, journal, repo);
+  const pack = await readFile(join(journal, ev.preferred), 'utf8');
+  assert.match(pack, /Import contract\.js\nexport function normalize/);
+  assert.match(pack, /Caller a\.js:2-4\nexport function first/);
+  assert.doesNotMatch(pack, /second|OMIT/);
+  assert.ok(pack.startsWith(await readFile(join(journal, ev.active), 'utf8')));
+});
+
+test('navigation ignores links and never resolves synthetic paths outside a snapshot', async t => {
+  const { repo, journal } = await neonFixture(t, {
+    'sum.js': "import { x } from './x.js';\n" + body(1),
+  });
+  const outside = join(journal, 'outside.js');
+  await writeFile(outside, 'export const outsideMarker = 9;');
+  await symlink(outside, join(repo, 'x.js'));
+  const diff = file => `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -2,1 +2,1 @@\n`;
+  const text = await focusIndex(repo, Buffer.from(diff('sum.js') + diff('x.js') + diff('../outside.js')));
+  assert.match(text, /sum.js/);
+  assert.doesNotMatch(text, /outsideMarker|Import x\.js/);
 });

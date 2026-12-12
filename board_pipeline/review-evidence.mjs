@@ -5,14 +5,13 @@ import { createHash } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readlink, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { inspectEditedJs } from './crap-gate.mjs';
+import { focusIndex, reviewPages } from './review-focus.mjs';
 import { unpackExact } from './runtime.mjs';
 import { stageVisualCaptures } from './visual-captures.mjs';
 
 const exec = promisify(execFile);
 const SHA = /^[a-f0-9]{40}$/;
 const PATCH_LIMIT = 16 * 1024 * 1024;
-const FOCUS_LIMIT = 4096;
 
 export class ReviewDenied extends Error {
   constructor(reason, options) {
@@ -176,83 +175,6 @@ walk('');
 process.stdout.write(JSON.stringify(files));
 `;
 
-// Only parse canonical, unquoted target paths in Git's own file headers.
-// Unsupported path spellings still appear byte-for-byte in the patch.
-function changedWindows(patch) {
-  const byFile = new Map();
-  let header = false, hunks;
-  for (const line of patch.toString('utf8').split('\n')) {
-    if (line.startsWith('diff --git ')) { header = true; hunks = null; continue; }
-    if (header && line.startsWith('+++ ')) {
-      header = false;
-      const path = /^\+\+\+ b\/([\w./-]+\.(?:[cm]?[jt]s|py))\t?$/.exec(line)?.[1];
-      if (!path || path.split('/').some(s => !s || s === '.' || s === '..')) continue;
-      hunks = [];
-      byFile.set(path, hunks);
-    }
-    if (!hunks) continue;
-    const range = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (range) hunks.push([Number(range[1]), Number(range[2] ?? 1)]);
-  }
-  return byFile;
-}
-
-// Python indentation is a navigation hint only. No import, eval or execution.
-function pythonWindows(lines, hunks) {
-  const defs = [];
-  for (let i = 0; i < lines.length; i++) {
-    const match = /^(\s*)(?:async\s+)?def\s+(\w+)\s*\(/.exec(lines[i]);
-    if (match) defs.push({ start: i + 1, indent: match[1].length, name: match[2] });
-  }
-  return hunks.flatMap(([start, count]) => {
-    const fn = defs.findLast(d => d.start <= start + count - 1);
-    if (!fn) return [];
-    let end = fn.start;
-    while (end < lines.length && (!lines[end].trim() || lines[end].search(/\S/) > fn.indent)) end++;
-    return end >= start ? [{ ...fn, end }] : [];
-  });
-}
-
-async function focusIndex(source, patch) {
-  if (patch.length > 96 * 1024 || patch.includes(0)) return '';
-  const rows = [];
-  let bytes = 0;
-  for (const [path, hunks] of [...changedWindows(patch)].slice(0, 8)) {
-    if (!hunks.length || hunks.length > 64) continue;
-    const file = join(source, path);
-    // A synthetic path in a malicious patch cannot follow a symlink outside.
-    if (await realpath(file).catch(() => null) !== file) continue;
-    const st = await lstat(file);
-    if (!st.isFile() || st.size > 256 * 1024) continue;
-    const content = await readFile(file, 'utf8');
-    const lines = content.split(/\r?\n/);
-    let functions;
-    try {
-      functions = path.endsWith('.py') ? pythonWindows(lines, hunks)
-        : inspectEditedJs({ path, source: content, hunks }).functions;
-    } catch (err) {
-      if (err?.message !== 'gate_source_unparseable' && err?.message !== 'gate_hunk_invalid') throw err;
-      continue;
-    }
-    const printed = new Set();
-    for (const { name, start, end } of functions.slice(0, 32)) {
-      if (printed.has(start)) continue;
-      const window = [`${path}:${start}-${end} ${JSON.stringify(name).slice(0, 96)}`];
-      for (let n = start; n <= end && window.length < 14; n++) {
-        if (printed.has(n) || hunks.some(([s, len]) => s <= n && n < s + len)) continue;
-        if (lines[n - 1]?.trim() && lines[n - 1].length <= 256) window.push(`${n} ${lines[n - 1]}`);
-        printed.add(n);
-      }
-      printed.add(start);
-      const row = window.join('\n');
-      if (bytes + Buffer.byteLength(row) + 1 > FOCUS_LIMIT) break;
-      bytes += Buffer.byteLength(row) + 1;
-      rows.push(row);
-    }
-  }
-  return rows.join('\n');
-}
-
 async function patchBytes(binding, from, round) {
   if (!SHA.test(from) || !SHA.test(binding.candidate_sha)) throw new ReviewDenied('review_requires_full_sha');
   try {
@@ -288,7 +210,7 @@ export async function writeReviewEvidence(binding, directory, source, { pi = fal
   const data = index ? Buffer.concat([patch, Buffer.from(
     '\n--- Candidate context (partial navigation hints, evidence only) ---\n' + index + '\n')]) : patch;
   if (index) await publish(preferred, data);
-  return { names, active, preferred, bytes: data.length,
+  return { names, active, preferred, bytes: data.length, pages: reviewPages(data),
     sha256: createHash('sha256').update(data).digest('hex') };
 }
 

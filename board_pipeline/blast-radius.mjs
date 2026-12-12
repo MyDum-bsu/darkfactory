@@ -6,6 +6,7 @@ export const CORE_SENSITIVE_PATHS = Object.freeze(new Set([
   'board_pipeline/tamper-gate.mjs', 'board_pipeline/scope-fence.mjs',
   'board_pipeline/pi-guard.cjs', 'board_pipeline/cmd-guard.mjs',
   'board_pipeline/agy-landlock.py', 'board_pipeline/review-runner.mjs', 'board_pipeline/review-evidence.mjs',
+  'board_pipeline/review-focus.mjs',
 ]));
 
 const SKIP = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'dist', 'build', 'out',
