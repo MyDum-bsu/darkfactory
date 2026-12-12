@@ -4,7 +4,7 @@
 
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
-import { extractImports } from './blast-radius.mjs';
+import { resolveLocalImports } from './blast-radius.mjs';
 
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', '__pycache__', '.venv', 'dist', 'build', 'out',
@@ -21,7 +21,6 @@ const MAX_ITEMS_PER_LIST = 30;
 
 const JS_MASK_RE = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|((?:^|[=(:,\[!&|?{};\r\n]|\b(?:return|case|throw))[ \t]*)\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\\r\n])+\/[dgimsuvy]*|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`/g;
 const PY_MASK_RE = /#[^\r\n]*|('''|""")[\s\S]*?\1|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"/g;
-const PY_FROM_IMPORT_RE = /(?:^|[;:])[ \t]*from[ \t]+([\w.]+)[ \t]+import\b[ \t]*(\([^)]*\)|[\w.]+(?:[ \t]+as[ \t]+\w+)?(?:[ \t]*,[ \t]*[\w.]+(?:[ \t]+as[ \t]+\w+)?)*)/gm;
 
 const JS_EXPORT_DECL_RE = /\bexport\s+(?:default\s+)?(?:(?:async\s+)?function\s*\*?|(?:abstract\s+)?class|const|let|var|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
 const JS_EXPORT_LIST_RE = /\bexport\s+(?:type\s+)?\{([^}]+)\}/g;
@@ -166,48 +165,6 @@ function extractPyExports(source) {
     names.add(match[1] ?? match[2] ?? match[3]);
   }
   return [...names].sort();
-}
-
-function resolveJsImport(importer, spec, files) {
-  const base = posix.join(posix.dirname(importer), spec);
-  const direct = spec.endsWith('/') || spec === '.' || spec === '..'
-    ? []
-    : ['', '.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx'].map(ext => base + ext);
-  const indexed = ['index.mjs', 'index.js', 'index.cjs', 'index.ts'].map(idx => posix.join(base, idx));
-  return [...direct, ...indexed].find(path => files.has(path)) ?? null;
-}
-
-function resolvePyImport(importer, spec, files) {
-  const dots = spec.match(/^\.+/)?.[0].length ?? 0;
-  const dir = dots > 0 ? posix.join(posix.dirname(importer), '../'.repeat(dots - 1)) : '.';
-  const base = posix.join(dir, spec.slice(dots).replaceAll('.', '/'));
-  return [posix.join(base, '__init__.py'), `${base}.py`].find(path => files.has(path)) ?? null;
-}
-
-function extractPyFromSubmodules(source) {
-  const code = maskPyLiterals(source).replace(/\\\r?\n/g, ' ');
-  const specs = [];
-  for (const [, base, clause] of code.matchAll(PY_FROM_IMPORT_RE)) {
-    const prefix = base.endsWith('.') ? base : `${base}.`;
-    for (const item of clause.replace(/[()]/g, '').split(',')) {
-      const name = item.trim().split(/\s+/)[0];
-      if (name) specs.push(`${prefix}${name}`);
-    }
-  }
-  return specs;
-}
-
-function resolveLocalImports(source, relPath, files) {
-  const isPy = posix.extname(relPath) === PY_EXT;
-  const specs = isPy
-    ? [...extractImports(source, relPath), ...extractPyFromSubmodules(source)]
-    : extractImports(source, relPath);
-  const targets = new Set();
-  for (const spec of specs) {
-    const resolved = isPy ? resolvePyImport(relPath, spec, files) : resolveJsImport(relPath, spec, files);
-    if (resolved && resolved !== relPath) targets.add(resolved);
-  }
-  return [...targets].sort();
 }
 
 function buildDependencyGraph(canonicalRoot, candidateFiles) {

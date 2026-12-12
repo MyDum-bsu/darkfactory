@@ -98,8 +98,9 @@ function indexFiles(root, cap) {
 function jsTarget(importer, spec, files) {
   const base = posix.join(posix.dirname(importer), spec);
   const candidates = spec.endsWith('/') || spec === '.' || spec === '..' ? []
-    : ['', '.mjs', '.js', '.cjs', '.ts'].map(suffix => base + suffix);
-  return [...candidates, posix.join(base, 'index.mjs'), posix.join(base, 'index.js')]
+    : ['', '.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx'].map(suffix => base + suffix);
+  return [...candidates, posix.join(base, 'index.mjs'), posix.join(base, 'index.js'),
+    posix.join(base, 'index.cjs'), posix.join(base, 'index.ts')]
     .find(path => files.has(path));
 }
 
@@ -110,22 +111,33 @@ function pyTarget(importer, spec, files) {
   return [posix.join(base, '__init__.py'), base + '.py'].find(path => files.has(path));
 }
 
+// One resolver for blast analysis, intake maps and review navigation.
+// A script may be invoked from its package directory. Include both Python
+// roots when they resolve, so ambiguity never removes an affected test.
+export function resolveLocalImports(source, importer, files) {
+  const targets = new Set();
+  const link = target => { if (target && target !== importer) targets.add(target); };
+  visitImports(source, importer, (spec, member) => {
+    if (!importer.endsWith('.py')) return link(jsTarget(importer, spec, files));
+    const names = member ? [spec, spec + (spec.endsWith('.') ? '' : '.') + member] : [spec];
+    for (const name of names) {
+      link(pyTarget(importer, name, files));
+      if (!name.startsWith('.')) link(pyTarget(importer, '.' + name, files));
+    }
+  });
+  return [...targets].sort();
+}
+
 function reverseGraph(repoRoot, files) {
   const graph = new Map();
   for (const importer of files) {
     const ext = posix.extname(importer);
     if (ext !== '.py' && !JS.has(ext)) continue;
-    function link(target) {
-      if (!target) return;
+    const source = readFileSync(join(repoRoot, importer), 'utf8');
+    for (const target of resolveLocalImports(source, importer, files)) {
       if (!graph.has(target)) graph.set(target, new Set());
       graph.get(target).add(importer);
     }
-    visitImports(readFileSync(join(repoRoot, importer), 'utf8'), importer, (spec, member) => {
-      if (ext !== '.py') return link(jsTarget(importer, spec, files));
-      link(pyTarget(importer, spec, files));
-      // A from-import may name a submodule rather than an attribute of the base.
-      if (member) link(pyTarget(importer, spec + (spec.endsWith('.') ? '' : '.') + member, files));
-    });
   }
   return graph;
 }

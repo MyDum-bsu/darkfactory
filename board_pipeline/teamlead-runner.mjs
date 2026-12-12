@@ -150,7 +150,7 @@ async function resolveTeamleadPolicyDigest(policy) {
 function teamleadCodeContext(repoRoot, fence) {
   try {
     return buildCodeContextMap({ repoRoot, allowedPaths: fence ? parseAllowedPaths(fence) : ['.'],
-      maxFiles: 30, maxChars: 6000 }).summary;
+      compact: true, maxFiles: 30, maxChars: 6000 }).summary;
   } catch {
     return '';
   }

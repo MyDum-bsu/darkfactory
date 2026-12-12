@@ -156,3 +156,18 @@ test('summary includes separate bounded samples and counts even for long paths',
   assert.match(bounded, /scan truncated/);
   assert.match(bounded, /Affected tests: p/);
 });
+
+test('navigation and risk resolve TS indexes and ambiguous Python script roots conservatively', t => {
+  const { analyze } = fixture(t, {
+    'contract.py': 'def valid(): pass',
+    'app/contract.py': 'def valid(): pass',
+    'app/reader.py': 'from contract import valid',
+    'app/test_reader.py': 'import reader',
+    'src/widget/index.ts': 'export function render() {}',
+    'src/window.tsx': "import { render } from './widget';",
+  });
+  for (const name of ['contract.py', 'app/contract.py']) {
+    assert.deepEqual(analyze([name]).affectedTests, ['app/test_reader.py']);
+  }
+  assert.deepEqual(analyze(['src/widget/index.ts']).directImporters, ['src/window.tsx']);
+});
