@@ -7,7 +7,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test:tokens": "node --test ops/bench-token-efficiency.test.mjs",
+    "test:tokens": "node --test ops/bench-token-efficiency.test.mjs ops/token-bench/audit.test.mjs",
+    "audit:tokens": "node ops/token-bench/audit.mjs",
     "bench:tokens": "node ops/bench-token-efficiency.mjs",
     "doctor": "node ops/check-host.mjs",
     "fleet:smoke": "node ops/check-fleet.mjs",
