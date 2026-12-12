@@ -26,7 +26,7 @@ function replayAstra(api) {
 }
 const reviewSpec = 'Verify the card, the changed behavior and the independent regression cases against the exact revision.';
 const operatorBrief = 'Make the smallest complete change within the approved file scope. Keep the existing interface.';
-const skills = [
+export const skills = [
   'Operator-selected review skill (logika):',
   'Trace each requirement to one concrete branch and one example. Examine a hostile input, equality at each boundary, missing data and retries after a partial result.',
   'For a state transition, name the previous state, the event and its owner. Check ordering when two events have the same timestamp. Test whether a duplicate can turn rejection into success.',

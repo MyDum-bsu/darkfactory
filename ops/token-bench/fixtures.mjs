@@ -249,7 +249,7 @@ export async function candidate(p, index, weak = false) {
 export async function mutation(api, p, state) {
   const files = [{ path: p.code, source: state.body, hunks: [[1, state.body.split('\n').length]] }];
   let runs = 0;
-  const result = await api.evaluateMutationGate({ files, riskLevel: 'high' }, async ({ preload }) => {
+  const result = await api.evaluateMutationGate({ files, riskLevel: 'high', concurrency: api.DEFAULT_MUTATION_CONCURRENCY }, async ({ preload }) => {
     const argv = preload ? ['--import', 'data:text/javascript;base64,' + Buffer.from(preload).toString('base64')] : [];
     const run = spawnSync(process.execPath, [...argv, p.test], { cwd: p.tree, encoding: 'utf8', timeout: 10_000 });
     if (preload) runs++;

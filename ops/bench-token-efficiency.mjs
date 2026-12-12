@@ -7,8 +7,9 @@ import { mkdir, mkdtemp, rm, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scenarios, fixture, candidate, git, mutation } from './token-bench/fixtures.mjs';
-import { loadFactory, intake, review, feedback } from './token-bench/runners.mjs';
-import { corpus, ledger, packedReads, recordedReads, reviewTurns, sharedPrefix, totals } from './token-bench/replay.mjs';
+import { compareBudgets, prefixBudget, switchBudget } from './token-bench/budget.mjs';
+import { loadFactory, intake, review, feedback, skills } from './token-bench/runners.mjs';
+import { corpus, ledger, measure, packedReads, recordedReads, reviewTurns, sharedPrefix, totals } from './token-bench/replay.mjs';
 
 const base = 'ad6235f3a28871c2df2d403569221393da01f9e4';
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -94,7 +95,7 @@ async function run() {
       for (const [j, api] of apis.entries()) {
         const { result, runs } = await mutation(api, p, state);
         assert.equal(result.ok, expectGreen);
-        row[j ? 'after' : 'before'] = { planned: result.total, runs, killed: result.killed, ok: result.ok };
+        row[j ? 'after' : 'before'] = { concurrency: api.DEFAULT_MUTATION_CONCURRENCY, planned: result.total, runs, killed: result.killed, ok: result.ok };
         if (!result.ok) {
           const reason = 'mandatory_proof_failed';
           repairs[j] = await inputs[j].fresh(reason, state, { reason, required: ['mutation'],
@@ -177,7 +178,15 @@ async function run() {
     const measured = Object.fromEntries(Object.entries(group).map(([role, texts]) => [role, sharedPrefix(texts)]));
     return { ...measured, worker: Math.min(measured.workerDevin, measured.workerAgy) };
   });
-  return { base, tokenizer: 'o200k_base', scenarios: cases.length, rounds, seats, arbiters, oldTurns, newTurns,
+  // Demonstrate sensitivity in uncached-token equivalents. Nothing in
+  // the replay ledger receives a cache discount or a routing credit.
+  const skill = measure(skills).tokens;
+  const prefix = { tokens: skill, turns: 10, cachedFraction: 0.1, lazyCost: skill + 100, useRate: 0.1 };
+  const routing = { rebuildCost: after.worker * 0.9, savingsPerTurn: 100, remainingTurns: 5,
+    eligible: true, toolsDrained: true };
+  const sensitivity = { illustrative: true, prefix: { ...prefix, ...prefixBudget(prefix) },
+    routing: { ...routing, ...switchBudget(routing) } };
+  return { base, tokenizer: 'o200k_base', sensitivity, scenarios: cases.length, rounds, seats, arbiters, oldTurns, newTurns,
     ...results, cases, mutations, workProducts, sharedPrefix: { before, after }, components: { before: aggregate.before, after: aggregate.after } };
 }
 
@@ -185,6 +194,7 @@ const ratio = (a, b) => (a / b).toFixed(2) + 'x';
 function format(r) {
   const lines = [`Baseline ${r.base} vs checkout, ${r.tokenizer}. Offline input replay, no billing or cache credit.`,
     `${r.scenarios} cards, ${r.rounds} panels, ${r.seats} seats, ${r.arbiters} arbitrations. Reader turns ${r.oldTurns} -> ${r.newTurns}.`,
+    'Packet results assume complete planned reads. sameReads preserves the original tool turns.',
     '                          v1 tokens    v2 tokens    ratio     v1 bytes     v2 bytes'];
   function row(label, a, b, k, bytes) {
     return [label.padEnd(22), String(a[k]).padStart(12), String(b[k]).padStart(12), ratio(a[k], b[k]).padStart(8),
@@ -210,9 +220,9 @@ function format(r) {
 try {
   const results = await run();
   console.log(process.argv.includes('--json') ? JSON.stringify(results, null, 2) : format(results));
-  if ([results, results.workProducts].some(({ before, after }) =>
-    before.withHistory < 5 * after.withHistory || before.bytesWithHistory < 5 * after.bytesWithHistory)) {
-    console.error('Below 5x on paired input replay');
+  const failures = compareBudgets(results);
+  if (failures.length) {
+    console.error('Replay budget failed for ' + failures.join(', '));
     process.exitCode = 1;
   }
 } finally {

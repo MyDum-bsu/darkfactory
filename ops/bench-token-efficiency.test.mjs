@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { compareBudgets, prefixBudget, switchBudget } from './token-bench/budget.mjs';
 import { ledger, measure, packedReads, recordedReads, sharedPrefix, totals } from './token-bench/replay.mjs';
 
 test('BPE history is per inference, separates sessions and accounts parallel reads only once', () => {
@@ -79,6 +80,7 @@ test('paired, pinned controller replay clears 5x on logical input and keeps both
     assert.ok(r.workProducts.before[k] >= 5 * r.workProducts.after[k]);
     assert.equal(r.workProducts.twoExtraReads[k], r.twoExtraReads[k] + r.workProducts.after.emitted[k]);
     assert.ok(r.before[k] >= 5 * r.twoExtraReads[k]);
+    assert.ok(r.before[k] >= r.sameReads[k]);
     assert.ok(r.before[k] < 2 * r.sameReads[k], 'shorter instructions alone cannot explain the result');
     assert.ok(r.before[k] >= 5 * r.sameEvidenceBatch[k]);
     const biggest = [...r.cases].sort((a, b) => b.before[k] - a.before[k])[0];
@@ -87,11 +89,41 @@ test('paired, pinned controller replay clears 5x on logical input and keeps both
   assert.equal(r.sameReads.tokens, r.sameEvidenceBatch.tokens);
   assert.equal(r.sameReads.bytes, r.sameEvidenceBatch.bytes);
   assert.ok(r.before.tokens > r.after.tokens);
+  assert.deepEqual(compareBudgets(r), []);
+  for (const [mode, label] of [['sameReads', 'sameReads'], ['twoExtraReads', 'extra'], ['sameEvidenceBatch', 'batch']]) {
+    const withHistory = r.before.withHistory + 1;
+    assert.deepEqual(compareBudgets({ ...r, [mode]: { ...r[mode], withHistory } }), [label + '.withHistory']);
+  }
+  assert.equal(r.sensitivity.illustrative, true);
   const [bad, good] = r.mutations;
+  for (const row of [bad, good]) {
+    assert.equal(row.before.concurrency, 2);
+    assert.equal(row.after.concurrency, 2);
+  }
+  assert.deepEqual([bad.before.runs, bad.after.runs], [9, 3]);
   assert.equal(bad.before.ok, false);
   assert.equal(bad.after.ok, false);
   assert.ok(bad.before.runs > bad.after.runs);
   assert.equal(good.before.ok, true);
   assert.deepEqual(good.after, good.before);
   assert.equal(good.after.runs, good.after.planned);
+});
+
+test('Five-Minute Rule charges prefix replays and never defers mandatory skills', () => {
+  const base = { tokens: 1000, turns: 10, cachedFraction: 0.1, lazyCost: 500, useRate: 0.38 };
+  assert.deepEqual(prefixBudget(base), { perTurn: 190, threshold: 0.38, placement: 'catalog' });
+  assert.equal(prefixBudget({ ...base, useRate: 0.39 }).placement, 'prefix');
+  assert.equal(prefixBudget({ ...base, turns: 1 }).threshold, 2);
+  assert.equal(prefixBudget({ ...base, useRate: 0, required: true }).placement, 'prefix');
+  assert.throws(() => prefixBudget({ ...base, lazyCost: 0 }), /invalid_budget/);
+});
+
+test('Ski Rental never justifies switching at the tie or overriding safety and pending tools', () => {
+  const config = { rebuildCost: 500, savingsPerTurn: 100, remainingTurns: 5, eligible: true, toolsDrained: true };
+  assert.deepEqual(switchBudget(config), { threshold: 5, switch: false });
+  assert.ok(switchBudget({ ...config, remainingTurns: 6 }).switch);
+  for (const change of [{ savingsPerTurn: 0 }, { savingsPerTurn: -1 }, { eligible: false }, { toolsDrained: false }]) {
+    assert.equal(switchBudget({ ...config, remainingTurns: 6, ...change }).switch, false);
+  }
+  assert.throws(() => switchBudget({ ...config, remainingTurns: NaN }), /invalid_budget/);
 });
