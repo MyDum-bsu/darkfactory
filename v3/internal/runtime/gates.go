@@ -5,7 +5,6 @@ import (
 	"context"
 	"df3/internal/book"
 	"df3/internal/fault"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -40,11 +39,26 @@ func Inspect(tree, base, sha string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "log", "--format=%x01%B", "-p", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0", base+".."+sha, "--")
-	cmd.Dir = tree
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_NO_REPLACE_OBJECTS=1"}
+	// Parse commit messages and patches as separate streams. Neither a
+	// header-looking line in a message nor Git's colors can hide later text.
+	if err := scanHistory(ctx, tree, base+".."+sha, false); err != nil {
+		return err
+	}
+	return scanHistory(ctx, tree, base+".."+sha, true)
+}
+
+func scanHistory(ctx context.Context, tree, span string, patch bool) error {
+	args := []string{"log", "--no-color", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--no-renames"}
+	if patch {
+		args = append(args, "--format=", "-p", "--diff-merges=first-parent", "-U0")
+	} else {
+		args = append(args, "--format=%B", "--no-patch")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := gitCommand(ctx, tree, append(args, span, "--")...)
 	out, err := cmd.StdoutPipe()
-	if err != nil || cmd.Start() != nil {
+	if err != nil || startGit(cmd) != nil {
 		return fault.New("HYGIENE_GIT", "Cannot inspect the candidate history")
 	}
 	defer func() {
@@ -55,19 +69,12 @@ func Inspect(tree, base, sha string) error {
 	}()
 	scan := bufio.NewScanner(out)
 	scan.Buffer(make([]byte, 64<<10), 64<<20)
-	commit := false
 	for scan.Scan() {
 		s := scan.Text()
-		if strings.HasPrefix(s, "\x01") {
-			commit = true
-		}
-		if strings.HasPrefix(s, "diff --git ") {
-			commit = false
-		}
-		if strings.HasPrefix(s, "Binary files ") {
+		if patch && strings.HasPrefix(s, "Binary files ") {
 			return fault.New("HYGIENE_BINARY", "Move binary artifacts outside Git or enroll an audited artifact hook")
 		}
-		if !commit && !strings.HasPrefix(s, "+") {
+		if patch && !strings.HasPrefix(s, "+") {
 			continue
 		}
 		if book.Sensitive(s) {

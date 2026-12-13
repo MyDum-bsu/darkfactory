@@ -22,11 +22,12 @@ import (
 func Git(dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false", "-c", "commit.gpgsign=false"}, args...)...)
-	c.Dir = dir
-	c.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_ASKPASS=", "GIT_AUTHOR_NAME=Factory", "GIT_COMMITTER_NAME=Factory", "GIT_AUTHOR_EMAIL=factory@localhost", "GIT_COMMITTER_EMAIL=factory@localhost"}
-	b, e := c.Output()
+	c := gitCommand(ctx, dir, args...)
+	b, e := gitOutput(c)
 	if e != nil {
+		if _, ok := e.(*fault.Fault); ok {
+			return "", e
+		}
 		code, detail := "GIT_FAILED", "Verify repository and working tree state"
 		if len(args) > 0 {
 			switch args[0] {

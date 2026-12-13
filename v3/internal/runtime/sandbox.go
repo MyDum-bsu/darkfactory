@@ -70,11 +70,10 @@ func apply(j Job, scope []string, patch string) (string, error) {
 	index := func(input string, args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
-		cmd.Dir = j.Tree
+		cmd := gitCommand(ctx, j.Tree, args...)
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+filepath.Join(dir, "index"))
 		cmd.Stdin = strings.NewReader(input)
-		return cmd.Output()
+		return gitOutput(cmd)
 	}
 	if _, e = index("", "read-tree", j.SHA); e != nil {
 		return "", e
