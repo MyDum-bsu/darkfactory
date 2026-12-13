@@ -56,6 +56,42 @@ export function status7501(identity, { state, phase, completed, total }) {
   return Buffer.from('\x1b]0;' + title + '\x1b\\\x1b]7501;' + fields.join(':') + '\x1b\\');
 }
 
+const stateGlyph = Object.freeze({
+  working: '\x1b[33m●\x1b[0m',
+  idle: '\x1b[2m○\x1b[0m',
+  blocked: '\x1b[33m▲\x1b[0m',
+  done: '\x1b[32m✓\x1b[0m',
+  error: '\x1b[31m✗\x1b[0m',
+});
+
+export function statusPanelLine(identity, { state, phase, completed, total }, { header = false, now = Date.now() } = {}) {
+  const title = statusTitle(identity);
+  if (!Object.hasOwn(phases, state) || !Object.hasOwn(phases[state], phase)) reject();
+  let message = phases[state][phase];
+  if (completed !== undefined || total !== undefined) {
+    if (!['working', 'blocked'].includes(state) || !ordinal(total) ||
+        !Number.isSafeInteger(completed) || completed < 0 || completed > total) reject();
+    const pct = Math.floor(100 * completed / total);
+    const filled = Math.round(pct / 10);
+    message += ` ${completed}/${total} [${'█'.repeat(filled)}${'░'.repeat(10 - filled)}] ${pct}%`;
+  }
+  const ts = new Date(Number.isFinite(now) ? now : Date.now()).toISOString().slice(11, 19);
+  let out = '';
+  if (header) {
+    const parts = [identity.role];
+    if (identity.taskId !== undefined) parts.push('task #' + identity.taskId);
+    if (identity.seat !== undefined) parts.push('seat ' + identity.seat);
+    if (identity.round !== undefined) parts.push('round ' + identity.round);
+    if (identity.retry !== undefined && identity.retry !== 0) parts.push('retry +' + identity.retry);
+    out += '\x1b[2J\x1b[H\x1b[1mDarkfactory · Read-Only Status View\x1b[0m\r\n' +
+      '\x1b[2m─────────────────────────────────────────────\x1b[0m\r\n' +
+      `Target : \x1b[1m${title}\x1b[0m \x1b[2m(${parts.join(' · ')})\x1b[0m\r\n` +
+      'Mode   : \x1b[2misolated read-only status indicator\x1b[0m\r\n\r\n';
+  }
+  out += `\x1b[2m[${ts} UTC]\x1b[0m ${stateGlyph[state]} ${state.padEnd(7)}  ${message}\r\n`;
+  return Buffer.from(out, 'utf8');
+}
+
 // The compatibility desktop uses the adoption pair. Virtual tabs must be
 // enabled in concert with the desktop so ephemeral work cannot adopt keep.
 export function displayLabels(space, identity, { virtual = process.env.DF_HERDR_VIRTUAL_TABS === '1' } = {}) {

@@ -6,7 +6,7 @@ import { mkdtemp, stat, readFile, rm } from 'node:fs/promises';
 import { writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { status7501, displayLabels, statusTitle, workerDisplayState } from './status-7501.mjs';
+import { status7501, statusPanelLine, displayLabels, statusTitle, workerDisplayState } from './status-7501.mjs';
 import { startStatusView } from './herdr-status-view.mjs';
 import { runIntake } from './herdr-intake.mjs';
 import { measuredReviewCall } from './review-runner.mjs';
@@ -32,15 +32,21 @@ test('OSC 0 and root 7501 match the Herdr examples byte for byte', () => {
 
 test('frames reject raw prose, escape sequences and impossible counters', () => {
   for (const field of [{ role: 'other' }, { taskId: '1\x1b\\' }, { taskId: '2\u202e' }, { taskId: '4\n' },
-    { taskId: null }, { taskId: '0' }, { round: -1 }, { seat: 2 }, { retry: 10000 }]) {
+    { taskId: '5\x07' }, { taskId: null }, { taskId: '0' }, { round: -1 }, { seat: 2 }, { retry: 10000 }]) {
     assert.throws(() => status7501({ ...identity, ...field }, initial), /invalid_herdr_status/);
+    assert.throws(() => statusPanelLine({ ...identity, ...field }, initial, { header: true, now: 0 }), /invalid_herdr_status/);
   }
   for (const example of [{ ...initial, total: 0 }, { ...initial, completed: 6 }, { ...done, total: 1, completed: 1 },
     { state: 'working', phase: 'bad\x07' }, { state: 'failed' }, { state: 'done', phase: 'auth' }]) {
     assert.throws(() => status7501(identity, example), /invalid_herdr_status/);
+    assert.throws(() => statusPanelLine(identity, example, { header: true, now: 0 }), /invalid_herdr_status/);
   }
   assert.throws(() => displayLabels('s\u200f1', identity), /invalid_herdr_status/);
   assert.equal(status7501(identity, { ...initial, msg: 'secret' }).includes('secret'), false);
+  const panel = statusPanelLine({ ...identity, private: 'TOP_SECRET_VALUE', path: '/etc/shadow' }, { ...initial, msg: 'TOP_SECRET_VALUE' }, { header: true, now: 0 }).toString();
+  assert.equal(panel.includes('TOP_SECRET_VALUE'), false);
+  assert.equal(panel.includes('/etc/shadow'), false);
+  assert.match(panel, /\[00:00:00 UTC\]/);
 });
 
 test('status-only PTY uses a one-way stream, emits only frames and exits on close', async t => {
@@ -67,7 +73,15 @@ test('status-only PTY uses a one-way stream, emits only frames and exits on clos
       return { stdout: '{"address":"t1","keep":false}' };
     } });
   assert.equal(await finished.promise, 0);
-  assert.equal(screen, Buffer.concat([status7501(identity, initial), status7501(identity, done)]).toString());
+  const normalized = screen.replace(/\[\d{2}:\d{2}:\d{2} UTC\]/g, '[00:00:00 UTC]');
+  const expected = Buffer.concat([
+    status7501(identity, initial),
+    statusPanelLine(identity, initial, { header: true, now: 0 }),
+    status7501(identity, done),
+    statusPanelLine(identity, done, { header: false, now: 0 }),
+  ]).toString();
+  assert.equal(normalized, expected);
+  assert.equal(screen.includes('private'), false);
 });
 
 test('arbiter and critic visibility is independent of telemetry, exceptions and provider choice', async () => {

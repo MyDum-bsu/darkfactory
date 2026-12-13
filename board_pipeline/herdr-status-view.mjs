@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { workerSpace } from './herdr-spaces.mjs';
-import { displayLabels, status7501 } from './status-7501.mjs';
+import { displayLabels, status7501, statusPanelLine } from './status-7501.mjs';
 
 const exec = promisify(execFile);
 const self = fileURLToPath(import.meta.url);
@@ -21,10 +21,13 @@ async function render(ref) {
   const socket = connect(socketPath(ref));
   try {
     const lines = createInterface({ input: socket });
+    let first = true;
     for await (const line of lines) {
       if (line.length > 512) throw Error('invalid_frame');
       const { identity, status } = JSON.parse(line);
-      if (!process.stdout.write(status7501(identity, status))) await once(process.stdout, 'drain');
+      const chunk = Buffer.concat([status7501(identity, status), statusPanelLine(identity, status, { header: first })]);
+      first = false;
+      if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');
     }
   } finally { socket.destroy(); }
 }
