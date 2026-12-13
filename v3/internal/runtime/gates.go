@@ -47,7 +47,12 @@ func Inspect(tree, base, sha string) error {
 	if err != nil || cmd.Start() != nil {
 		return fault.New("HYGIENE_GIT", "Cannot inspect the candidate history")
 	}
-	defer func() { cancel(); _ = cmd.Wait() }()
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
 	scan := bufio.NewScanner(out)
 	scan.Buffer(make([]byte, 64<<10), 64<<20)
 	commit := false
