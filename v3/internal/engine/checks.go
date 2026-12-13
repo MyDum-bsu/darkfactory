@@ -1,0 +1,141 @@
+package engine
+
+import (
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/runtime"
+	"df3/internal/verify"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func (e *Engine) checks() []verify.File {
+	fs := append([]verify.File(nil), e.Files...)
+	if e.L1Cmd != "" {
+		fs = append(fs, verify.File{Kind: "l1_cmd", Path: "L1"})
+	}
+	if e.L3Cmd != "" {
+		fs = append(fs, verify.File{Kind: "l3_cmd", Path: "L3"})
+	}
+	return fs
+}
+
+func (e *Engine) checkJob(j *runtime.Job, f verify.File) error {
+	j.CheckTimeout = e.CheckSeconds
+	switch f.Kind {
+	case "l1_cmd":
+		j.Args = []string{"command", e.L1Cmd}
+	case "l3_cmd":
+		j.Args = []string{"command", e.L3Cmd}
+		if e.Artifacts != "" {
+			j.Artifacts = filepath.Join(e.Artifacts, j.ID)
+		}
+	default:
+		var err error
+		j.Args, err = f.Args(j.Tree)
+		if err != nil {
+			return fault.New("L1_FILE", "Check test kind, file path and test discovery for "+f.Path)
+		}
+	}
+	return nil
+}
+
+func allowedPreview(base, raw string) bool {
+	if base == "" || raw == "" || !book.Clean(raw) || len(raw) > 700 {
+		return false
+	}
+	a, err := url.Parse(base)
+	b, other := url.Parse(raw)
+	if err != nil || other != nil || a.Host == "" || a.Host != b.Host || a.Scheme != "https" || b.Scheme != a.Scheme {
+		return false
+	}
+	for _, u := range []*url.URL{a, b} {
+		if u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery || u.RawPath != "" || strings.Contains(u.Path, "..") || strings.ContainsAny(u.Path, "\\ \t\n") {
+			return false
+		}
+	}
+	return a.Path == b.Path || strings.HasPrefix(b.Path, strings.TrimRight(a.Path, "/")+"/")
+}
+
+func previews(dir, base, id, output string) (string, error) {
+	var links []string
+	for _, line := range strings.Split(output, "\n") {
+		if raw, ok := strings.CutPrefix(line, "DF3_PREVIEW="); ok {
+			if !allowedPreview(base, raw) || len(links) >= 2 {
+				return "", fault.New("L3_URL", "Use a preview URL under the configured HTTPS preview_base without credentials or query parameters")
+			}
+			links = append(links, raw)
+		}
+	}
+	if dir != "" {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return "", fault.New("L3_OUTPUT", "Write screenshots to DF3_ARTIFACTS")
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name != "desktop.png" && name != "mobile.png" && name != "desktop.jpg" && name != "mobile.jpg" {
+				return "", fault.New("L3_FILE", "Use desktop.png or mobile.png (JPEG is also supported)")
+			}
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Size() > 16<<20 {
+				return "", fault.New("L3_FILE", "Use regular images smaller than 16 MiB")
+			}
+			f, err := os.Open(filepath.Join(dir, name))
+			if err != nil {
+				return "", fault.New("L3_FILE", "Check screenshot readability")
+			}
+			cfg, _, err := image.DecodeConfig(io.LimitReader(f, 1<<20))
+			f.Close()
+			if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 16384 || cfg.Height > 16384 {
+				return "", fault.New("L3_IMAGE", "Invalid screenshot dimensions or format")
+			}
+			link := id + "/" + name
+			if base != "" {
+				link = strings.TrimRight(base, "/") + "/" + link
+			}
+			links = append(links, link)
+		}
+	}
+	return strings.Join(links, " · "), nil
+}
+func (e *Engine) checkResult(j runtime.Job, file verify.File, result runtime.Result) (book.Check, string) {
+	if file.Kind != "l1_cmd" && file.Kind != "l3_cmd" {
+		f := verify.Parse(file.Kind, []byte(result.Output))
+		f.Failure = fault.Summary(f.Failure, 320)
+		if f.Passed == 0 && f.Failure == "" {
+			f.Failure = "L1_REPORT · No passing test or incomplete test report"
+		}
+		return f, ""
+	}
+	stage := file.Path
+	if result.Exit != 0 {
+		last := ""
+		if !book.Sensitive(result.Output) {
+			for _, line := range strings.Split(result.Output, "\n") {
+				if strings.TrimSpace(line) != "" {
+					last = fault.Summary(line, 220)
+				}
+			}
+		}
+		failure := strings.TrimSpace(fmt.Sprintf("%s_EXIT · exit %d %s", stage, result.Exit, last))
+		return book.Check{Failed: 1, Failure: failure}, failure
+	}
+	if file.Kind == "l3_cmd" {
+		msg, err := previews(j.Artifacts, e.PreviewBase, j.ID, result.Output)
+		if err != nil {
+			return book.Check{Failed: 1, Failure: err.Error()}, err.Error()
+		}
+		if msg != "" {
+			return book.Check{Passed: 1}, "L3 · " + msg
+		}
+	}
+	return book.Check{Passed: 1}, ""
+}

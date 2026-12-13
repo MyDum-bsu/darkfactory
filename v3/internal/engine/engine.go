@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
@@ -22,6 +23,13 @@ import (
 )
 
 type Policy struct {
+	ScopeMode    string `yaml:"scope_mode"`
+	L1Cmd        string `yaml:"l1_cmd"`
+	L3Cmd        string `yaml:"l3_cmd"`
+	CheckSeconds int    `yaml:"check_timeout_seconds"`
+	Artifacts    string `yaml:"artifacts"`
+	PreviewBase  string `yaml:"preview_base"`
+
 	Scope                                                                 []string `yaml:"-"`
 	Branch                                                                string
 	CallCosts                                                             map[string]int
@@ -48,10 +56,28 @@ func (e *Engine) baseBranch() string {
 	return e.Branch
 }
 func (e *Engine) Validate() error {
+	if (len(e.Files) == 0) == (e.L1Cmd == "") {
+		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
+	}
+	if e.CheckSeconds < 0 || e.CheckSeconds > 86400 || e.ScopeMode != "" && e.ScopeMode != "warn" && e.ScopeMode != "strict" {
+		return fault.New("CHECK_CONFIG", "Use a 1 to 86400 second check timeout and scope_mode strict or warn")
+	}
+	if e.PreviewBase != "" && !allowedPreview(e.PreviewBase, e.PreviewBase) {
+		return fault.New("L3_BASE", "Set a credential-free HTTPS preview_base")
+	}
+	if e.Artifacts != "" {
+		if real, err := filepath.EvalSymlinks(e.Artifacts); err != nil || real != e.Artifacts || !filepath.IsAbs(real) || strings.HasPrefix(real, e.Repo+"/") || real == e.Repo {
+			return fault.New("L3_ROOT", "Use an existing absolute artifacts directory outside the repository")
+		}
+	}
+	if e.L1Cmd != "" && !book.Clean(e.L1Cmd) || e.L3Cmd != "" && !book.Clean(e.L3Cmd) {
+		return fault.New("CHECK_PRIVATE", "Use nonempty trusted commands without credentials")
+	}
+
 	if e.baseBranch() != "main" && e.baseBranch() != "master" {
 		return book.ErrDenied
 	}
-	if len(e.Seats) == 0 || len(e.Files) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" || e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
+	if len(e.Seats) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" || e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
 		return book.ErrDenied
 	}
 	for _, s := range e.Seats {
@@ -221,9 +247,9 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 	}()
 	if err = a.execute(s); err != nil {
 		if err == errQuota {
-			return a.stop("auth", "Нет независимого исполнителя с квотой. Повторить позже?")
+			return a.stop("auth", "QUOTA_EMPTY · Нет свежей квоты независимой семьи. Проверить подписки и повторить?")
 		}
-		return a.stop("red_stop", "Не подтверждены входы или результат. Остановить задачу?")
+		return a.stop("red_stop", fault.Text(err, "TASK_"+strings.ToUpper(t.Role)+" · Проверьте SHA, область правок и последнюю попытку. Оставить на паузе?"))
 	}
 	return nil
 }
@@ -271,10 +297,14 @@ func (a *attempt) prepare(s book.State) error {
 			return err
 		}
 	}
-	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || !runtime.WithinScope(tree, main, a.t.SHA, a.Scope) {
-		return book.ErrDenied
+	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || a.ScopeMode != "warn" && !runtime.WithinScope(tree, main, a.t.SHA, a.Scope) {
+		return fault.New("PREPARE_TREE", "Check current SHA, cleanliness, task directory and inherited changes against scope")
 	}
 	return a.change("prepared", false, func(x *book.Tx) error { x.Put(a.t); return nil })
+}
+func interactive(adapter runtime.Adapter, j runtime.Job) bool {
+	tabs, ok := adapter.(interface{ TerminalName(runtime.Job) string })
+	return ok && tabs.TerminalName(j) != ""
 }
 func (a *attempt) call(role string, file *verify.File, except ...string) (book.Run, runtime.Result, book.Check, error) {
 	var r book.Run
@@ -297,7 +327,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			return r, result, f, err
 		}
 		id := "df3-" + strings.ToLower(rand.Text())
-		job := runtime.Job{ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
+		job := runtime.Job{Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: a.ScopeMode, Project: a.Project, ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
 		job.Pool = slices.DeleteFunc(slices.Clone(a.Seats), func(s runtime.Seat) bool { return !s.Eligible("worker") })
@@ -305,20 +335,20 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
 		}
-		if role == "critic" || role == "arbiter" {
+		if (role == "critic" || role == "arbiter") && !interactive(a.Adapter, job) {
 			job.Diff, err = runtime.Git(job.Tree, "diff", "--no-ext-diff", "--no-textconv", a.main, job.SHA)
-			if err != nil || len(job.Diff) > 524288 || book.Sensitive(job.Diff) {
+			if err != nil || book.Sensitive(job.Diff) {
 				return r, result, f, book.ErrDenied
 			}
 		}
 		if file != nil {
-			job.Args, err = file.Args(job.Tree)
+			err = a.checkJob(&job, *file)
 			if err != nil {
 				return r, result, f, err
 			}
 		} else if seat.Provider == "codex" {
 			if !a.TrustCodex || runtime.Trust(a.Home, job.Tree) != nil {
-				return r, result, f, book.ErrDenied
+				return r, result, f, fault.New("CODEX_TRUST", "Enable trustcodex for the isolated CLI home and verify config.toml permissions")
 			}
 		}
 		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
@@ -367,10 +397,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
 		if role == "worker" && ok {
 			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
-			ok = err == nil && runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope)
+			ok = err == nil && (a.ScopeMode == "warn" || runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope))
 		}
 		if !ok {
-			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR"}
+			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: fault.Text(err, "RUN_BINDING · Candidate SHA, clean checkout, scope or authorized cost did not match")}
 		}
 		r.Status = "ok"
 		r.Verdict = result.Verdict
@@ -389,14 +419,24 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			r.Status = "fail"
 			r.Verdict = "ERROR"
 		}
+		if e := fault.Summary(result.Evidence, 600); e != "" {
+			r.Error = e
+		}
+		if w := fault.Summary(result.Warning, 180); w != "" {
+			r.Error = strings.TrimSpace(w + " " + r.Error)
+		}
 		if result.Finding != "" && book.Clean(result.Finding) {
 			r.Error = result.Finding
 		}
 		if r.Status != "ok" {
+			r.Error = fault.Summary(result.Reason, 420)
+			if r.Error == "" {
+				r.Error = map[string]string{"fail": "RUN_FAILED · Check CLI or runner installation", "rate_limited": "QUOTA_LIMIT · Provider reported a subscription limit", "timeout": "RUN_TIMEOUT · Check configured wall and idle limits"}[r.Status]
+			}
 			r.Exit = 1
 		}
 		if file != nil && r.Status == "ok" {
-			f = verify.Parse(file.Kind, []byte(result.Output))
+			f, r.Error = a.checkResult(job, *file, result)
 			f.Path = file.Path
 			f.Run = id
 			f.ID = id
@@ -406,7 +446,11 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			f.MiB = result.MiB
 			if !verify.Passed(f) {
 				r.Status = "fail"
-				r.Exit = 1
+				r.Exit = result.Exit
+				if r.Exit == 0 {
+					r.Exit = 1
+				}
+				r.Error = fault.Summary(file.Path+" · "+f.Failure, 440)
 			}
 		}
 		err = a.change(r.Status, false, func(x *book.Tx) error {
@@ -445,20 +489,20 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			continue
 		}
 		if r.Status != "ok" && f.ID == "" {
-			return r, result, f, book.ErrDenied
+			return r, result, f, fault.New(strings.ToUpper(role), r.Error)
 		}
 		return r, result, f, nil
 	}
 	return r, result, f, errQuota
 }
 func (a *attempt) plan(steps []runtime.Step) error {
-	if len(steps) == 0 || len(steps) > 64 {
-		return book.ErrDenied
+	if err := (runtime.Job{Pool: a.Seats}).ValidatePlan(steps); err != nil {
+		return err
 	}
 	return a.change("planned", true, func(x *book.Tx) error {
 		ids := []string{}
 		for i, step := range steps {
-			eff, err := runtime.Effort(step.Stack, step.Exception, step.Field)
+			eff, err := runtime.PlanEffort(step)
 			if err != nil || !book.Clean(step.Title) || !runtime.ModelsAllowed(step.Title+" "+step.Exception) || !step.Model.Eligible("worker") || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
 				return book.ErrDenied
 			}
@@ -476,8 +520,14 @@ func (a *attempt) plan(steps []runtime.Step) error {
 			ids = append(ids, id)
 			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "not_required"})
 		}
-		id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-		x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: "high", Priority: a.t.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "unverified"})
+		if a.Publish || len(ids) > 1 {
+			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: "high", Priority: a.t.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "unverified"})
+		} else {
+			only := x.Tasks[ids[0]]
+			only.Release = "unverified"
+			x.Put(only)
+		}
 		a.t.Status = "done"
 		x.Put(a.t)
 		r := a.request
@@ -504,12 +554,15 @@ func (a *attempt) execute(s book.State) error {
 	if err != nil {
 		return err
 	}
-	if w.Verdict != "DONE" || !runtime.Hygiene(a.t.Worktree, a.main, w.SHA) {
-		return book.ErrDenied
+	if w.Verdict != "DONE" {
+		return fault.New("WORKER_VERDICT", "No accepted submission")
 	}
-	p := book.Proof{Task: a.t.ID, Branch: a.baseBranch(), Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.Files)}
+	if err = runtime.Inspect(a.t.Worktree, a.main, w.SHA); err != nil {
+		return err
+	}
+	p := book.Proof{Task: a.t.ID, Branch: a.baseBranch(), Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.checks())}
 	var checks []string
-	for _, file := range a.Files {
+	for _, file := range a.checks() {
 		r, _, f, err := a.call("check", &file)
 		if err != nil {
 			return err
@@ -549,7 +602,13 @@ func (a *attempt) execute(s book.State) error {
 		return a.change("accepted", true, func(x *book.Tx) error {
 			a.t.Status = "done"
 			x.Put(a.t)
-			if a.t.Role == "release" {
+			if !a.Publish && (a.t.Role == "release" || a.t.Release == "unverified") {
+				p.At = x.At
+				p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
+				if !release.Green(x.State, p) {
+					return fault.New("L2_PROOF", "Acceptance proof changed before recording")
+				}
+				x.Put(p)
 				r := a.request
 				r.Closed = x.At
 				r.Status = "done"
