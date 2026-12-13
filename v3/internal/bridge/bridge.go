@@ -1,0 +1,1551 @@
+// Package bridge exposes a loopback-only HTTP adapter connecting Hilbert v3
+// directly to the Darkfactory v3 SQLite WAL Book with strict auth and hygiene.
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/release"
+	"df3/internal/strict"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// DefaultAddr is the default loopback listener address for df3 bridge.
+	DefaultAddr = "127.0.0.1:18741"
+	// MaxBodyBytes bounds all POST request bodies (64 KiB).
+	MaxBodyBytes = 64 * 1024
+	// MaxStatusBytes enforces Hilbert v3's 4096-byte status response contract.
+	MaxStatusBytes = 4096
+	// MaxTokenFileBytes bounds the 0600 bearer token file.
+	MaxTokenFileBytes = 4096
+)
+
+var (
+	tokenRe        = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+	handoffKeyRe   = regexp.MustCompile(`^hf_[0-9a-f]{32}$`)
+	operatorKeyRe  = regexp.MustCompile(`^fa_[0-9a-f]{32}$`)
+	sha256HexRe    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	projectIDRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	taskIDRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
+	channelRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_/-]{0,63}$`)
+	prevSlotsRe    = regexp.MustCompile(`^paused:prev_slots=([1-9][0-9]*)(?::|$)`)
+	forbiddenOpRes = []*regexp.Regexp{
+		regexp.MustCompile(`\bgit\s+push\b`),
+		regexp.MustCompile(`\bforce-push\b`),
+		regexp.MustCompile(`\bpush\s+--force\b`),
+		regexp.MustCompile(`\bpush\s+-f\b`),
+		regexp.MustCompile(`\brm\s+-rf\b`),
+		regexp.MustCompile(`\brm\s+-fr\b`),
+		regexp.MustCompile(`\bgit\s+reset\s+--hard\b`),
+		regexp.MustCompile(`\bgit\s+clean\s+-fd\b`),
+		regexp.MustCompile(`\bgit\s+branch\s+-d\b`),
+		regexp.MustCompile(`\bdrop\s+table\b`),
+		regexp.MustCompile(`\bdelete\s+from\b`),
+		regexp.MustCompile(`\btruncate\s+table\b`),
+		regexp.MustCompile(`\bshred\s+`),
+		regexp.MustCompile(`allowtestdeletion`),
+		regexp.MustCompile(`skip_review`),
+		regexp.MustCompile(`disable_l1`),
+		regexp.MustCompile(`disable_l2`),
+		regexp.MustCompile(`disable_review`),
+		regexp.MustCompile(`override_gate`),
+		regexp.MustCompile(`relax_scope_fence`),
+		regexp.MustCompile(`policy\.json`),
+		regexp.MustCompile(`darkfactory-dispatcher`),
+		regexp.MustCompile(`\bsystemctl\s+restart\b`),
+		regexp.MustCompile(`\bsystemctl\s+stop\b`),
+		regexp.MustCompile(`\.env`),
+		regexp.MustCompile(`token_file`),
+		regexp.MustCompile(`credentials\.toml`),
+		regexp.MustCompile(`authorized_keys`),
+	}
+)
+
+var (
+	errConflict       = errors.New("idempotency_conflict")
+	errUnknownProject = errors.New("unknown_project")
+	errUnknownTask    = errors.New("unknown_task")
+	errRedStop        = errors.New("red_stop_requires_decision")
+	errTextTooLarge   = errors.New("text_too_large")
+	errUnsafeInput    = errors.New("unsafe_input")
+)
+
+// ValidateAddr ensures the listen address is strictly loopback IPv4 or IPv6
+// with an explicit valid port (1..65535).
+func ValidateAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fault.New("BRIDGE_ADDR", "Use --addr 127.0.0.1:PORT or [::1]:PORT")
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		return fault.New("BRIDGE_ADDR", "Bridge binds strictly to loopback 127.0.0.1 or [::1]")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
+		return fault.New("BRIDGE_ADDR", "Use an explicit numeric port between 1 and 65535")
+	}
+	if net.JoinHostPort(host, portStr) != addr {
+		return fault.New("BRIDGE_ADDR", "Use canonical loopback host:port notation")
+	}
+	return nil
+}
+
+// LoadToken reads and validates the bearer token from a regular 0600 file.
+// Symlinks, non-regular files, wrong permissions, oversized files, and invalid
+// bearer characters fail closed.
+func LoadToken(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", fault.New("BRIDGE_TOKEN", "Supply --token-file pointing to a regular 0600 bearer token file")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", fault.New("BRIDGE_TOKEN", "Token file missing, symlinked, or unreadable")
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 || fi.Size() < 1 || fi.Size() > MaxTokenFileBytes {
+		return "", fault.New("BRIDGE_TOKEN", "Token file must be a regular 0600 file between 1 and 4096 bytes")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, MaxTokenFileBytes+1))
+	if err != nil || int64(len(raw)) != fi.Size() || !utf8.Valid(raw) {
+		return "", fault.New("BRIDGE_TOKEN", "Token file changed during read or is not valid UTF-8")
+	}
+	tok := strings.TrimSuffix(string(raw), "\n")
+	tok = strings.TrimSuffix(tok, "\r")
+	if tok == "" || !tokenRe.MatchString(tok) {
+		return "", fault.New("BRIDGE_TOKEN", "Token file must contain a single valid bearer token")
+	}
+	return tok, nil
+}
+
+// ReadOnlyState opens an existing 0600 SQLite WAL Book in query_only read-only
+// mode and folds its entire SHA-256 event chain without mutating or creating
+// any database file.
+func ReadOnlyState(ctx context.Context, file string) (book.State, string, error) {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return book.State{}, "", fault.New("BRIDGE_BOOK", "Supply an existing 0600 --book path")
+	}
+	fi, err := os.Lstat(abs)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
+		return book.State{}, "", fault.New("BRIDGE_BOOK", "Select an existing regular 0600 Book")
+	}
+	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return book.State{}, "", fault.New("BRIDGE_BOOK", "Cannot open Book read-only")
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, "SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events ORDER BY seq")
+	if err != nil {
+		return book.State{}, "", fault.New("BRIDGE_BOOK", "Check ledger schema and WAL access")
+	}
+	defer rows.Close()
+	var s book.State
+	var head string
+	var latestQueue book.Queue
+	bad := fault.New("BRIDGE_CHAIN", "The Book event chain is incomplete or corrupt")
+	for rows.Next() {
+		var seq int
+		var at int64
+		var typ, id, kind, prev, hash string
+		var payload []byte
+		if rows.Scan(&seq, &at, &typ, &id, &kind, &payload, &prev, &hash) != nil || prev != head || seq != s.Seq+1 || at <= s.Last {
+			return book.State{}, "", bad
+		}
+		h := sha256.New()
+		fmt.Fprintf(h, "%d:%d:%q:%q:%q:%s:", seq, at, typ, id, kind, prev)
+		h.Write(payload)
+		if hash != fmt.Sprintf("%x", h.Sum(nil)) {
+			return book.State{}, "", bad
+		}
+		s.Seq = seq
+		s.Last = at
+		head = hash
+		delta := struct {
+			*book.State
+			Samples struct{}
+		}{State: &s}
+		if json.Unmarshal(payload, &delta) != nil {
+			return book.State{}, "", bad
+		}
+		for _, q := range s.Queues {
+			if q.At > latestQueue.At {
+				latestQueue = q
+			}
+		}
+		s.Queues = nil
+	}
+	if rows.Err() != nil {
+		return book.State{}, "", bad
+	}
+	if latestQueue.At > 0 {
+		s.Queues = map[string]book.Queue{latestQueue.ID: latestQueue}
+	}
+	return s, head, nil
+}
+
+// Server serves Hilbert v3's loopback HTTP bridge contract against a df3 Book.
+type Server struct {
+	Book         *book.Book
+	ReadOnlyPath string
+	Token        string
+	Host         string
+	Write        bool
+	Now          func() time.Time
+}
+
+func (s Server) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, errCode string) {
+	writeJSON(w, code, map[string]any{"ok": false, "error": errCode})
+}
+
+func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Type", "application/json")
+
+	if r.URL.IsAbs() || strings.Contains(r.URL.Path, "..") || r.URL.RawPath != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if s.Host != "" && r.Host != s.Host {
+		writeError(w, http.StatusForbidden, "invalid_host")
+		return
+	}
+	// Reject browser cross-origin calls outright: this bridge is strictly
+	// loopback process-to-process transport.
+	if len(r.Header.Values("Origin")) > 0 || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		writeError(w, http.StatusForbidden, "origin_forbidden")
+		return
+	}
+	if s.Token == "" || !tokenRe.MatchString(s.Token) {
+		writeError(w, http.StatusServiceUnavailable, "bridge_unconfigured")
+		return
+	}
+	authVals := r.Header.Values("Authorization")
+	if len(authVals) != 1 || !strings.HasPrefix(authVals[0], "Bearer ") {
+		h.Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	provided := authVals[0][len("Bearer "):]
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(s.Token)) != 1 {
+		h.Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	switch r.URL.Path {
+	case "/api/factory-status":
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		s.handleStatus(w, r)
+	case "/api/hilbert-handoff":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		s.handleHandoff(w, r)
+	case "/api/factory-operator-action":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		s.handleOperatorAction(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "not_found")
+	}
+}
+
+func (s Server) readState(ctx context.Context) (book.State, error) {
+	if s.Book != nil {
+		return s.Book.View(0)
+	}
+	if s.ReadOnlyPath != "" {
+		st, _, err := ReadOnlyState(ctx, s.ReadOnlyPath)
+		return st, err
+	}
+	return book.State{}, fault.New("BRIDGE_BOOK", "No Book configured")
+}
+
+// ── GET /api/factory-status ─────────────────────────────────────────────────
+
+type statusCounts struct {
+	Projects         int `json:"projects"`
+	Requests         int `json:"requests"`
+	Queued           int `json:"queued"`
+	Running          int `json:"running"`
+	WaitingOwner     int `json:"waiting_owner"`
+	Done             int `json:"done"`
+	OpenQuestions    int `json:"open_questions"`
+	VerifiedReleases int `json:"verified_releases"`
+}
+
+type statusProject struct {
+	ID      string `json:"id"`
+	Rank    int    `json:"rank"`
+	Slots   int    `json:"slots"`
+	Paused  bool   `json:"paused,omitempty"`
+	Queued  int    `json:"queued,omitempty"`
+	Running int    `json:"running,omitempty"`
+	OpenQ   int    `json:"open_q,omitempty"`
+}
+
+type statusRun struct {
+	ID       string `json:"id"`
+	Project  string `json:"project"`
+	Task     string `json:"task"`
+	Role     string `json:"role"`
+	Provider string `json:"provider"`
+	Status   string `json:"status"`
+}
+
+type statusTask struct {
+	ID       string `json:"id"`
+	Project  string `json:"project"`
+	Title    string `json:"title"`
+	Role     string `json:"role"`
+	Status   string `json:"status"`
+	Priority int    `json:"priority"`
+}
+
+type statusQuestion struct {
+	ID      string `json:"id"`
+	Project string `json:"project"`
+	Task    string `json:"task"`
+	Kind    string `json:"kind"`
+	Text    string `json:"text"`
+}
+
+type statusRelease struct {
+	ID      string `json:"id"`
+	Project string `json:"project"`
+	Task    string `json:"task"`
+	SHA     string `json:"sha"`
+	AtMs    int64  `json:"at_ms"`
+}
+
+type statusPayload struct {
+	OK             bool             `json:"ok"`
+	Seq            int              `json:"seq"`
+	AtMs           int64            `json:"at_ms"`
+	Writable       bool             `json:"writable"`
+	ProjectFilter  string           `json:"project_filter,omitempty"`
+	Counts         statusCounts     `json:"counts"`
+	Projects       []statusProject  `json:"projects"`
+	ActiveRuns     []statusRun      `json:"active_runs"`
+	QueuedTasks    []statusTask     `json:"queued_tasks"`
+	OpenQuestions  []statusQuestion `json:"open_questions"`
+	RecentReleases []statusRelease  `json:"recent_releases"`
+	Quota          map[string]int   `json:"quota,omitempty"`
+	Truncated      bool             `json:"truncated,omitempty"`
+}
+
+func (s Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_query")
+		return
+	}
+	var projectFilter string
+	for k, vals := range q {
+		if k != "project" || len(vals) != 1 || !projectIDRe.MatchString(vals[0]) {
+			writeError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+		projectFilter = vals[0]
+	}
+	st, err := s.readState(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "book_unavailable")
+		return
+	}
+	out, err := buildStatusJSON(st, s.Write, projectFilter, s.Token)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "status_encode_failed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func isProjectPaused(st book.State, p book.Project) bool {
+	if p.Slots <= 0 {
+		return true
+	}
+	sig := st.Signals["pause:"+p.ID]
+	return strings.HasPrefix(sig.Ref, "paused:")
+}
+
+func scrubToken(v, token string) string {
+	if token != "" && strings.Contains(v, token) {
+		return ""
+	}
+	return v
+}
+
+func safeField(raw string, maxRunes int, token string) string {
+	clean := fault.Summary(raw, maxRunes)
+	return scrubToken(clean, token)
+}
+
+func buildStatusJSON(st book.State, writable bool, projectFilter, token string) ([]byte, error) {
+	matchProject := func(id string) bool {
+		return projectFilter == "" || id == projectFilter
+	}
+
+	projQueued := map[string]int{}
+	projRunning := map[string]int{}
+	projOpenQ := map[string]int{}
+
+	var counts statusCounts
+	var queuedTasks []statusTask
+	for _, id := range slices.Sorted(maps.Keys(st.Tasks)) {
+		t := st.Tasks[id]
+		if !matchProject(t.Project) {
+			continue
+		}
+		switch t.Status {
+		case "queued", "waiting_deps", "rework":
+			counts.Queued++
+			projQueued[t.Project]++
+			queuedTasks = append(queuedTasks, statusTask{
+				ID:       safeField(id, 32, token),
+				Project:  safeField(t.Project, 64, token),
+				Title:    safeField(t.Title, 64, token),
+				Role:     safeField(t.Role, 24, token),
+				Status:   safeField(t.Status, 24, token),
+				Priority: t.Priority,
+			})
+		case "running", "checking", "reviewing", "arbitrating", "releasing":
+			counts.Running++
+			projRunning[t.Project]++
+		case "waiting_owner":
+			counts.WaitingOwner++
+		case "done":
+			counts.Done++
+		}
+	}
+	slices.SortFunc(queuedTasks, func(a, b statusTask) int {
+		if a.Priority != b.Priority {
+			return a.Priority - b.Priority
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	for _, id := range slices.Sorted(maps.Keys(st.Requests)) {
+		if matchProject(st.Requests[id].Project) {
+			counts.Requests++
+		}
+	}
+
+	var openQuestions []statusQuestion
+	for _, id := range slices.Sorted(maps.Keys(st.Questions)) {
+		q := st.Questions[id]
+		if q.Status != "open" || !matchProject(q.Project) {
+			continue
+		}
+		counts.OpenQuestions++
+		projOpenQ[q.Project]++
+		openQuestions = append(openQuestions, statusQuestion{
+			ID:      safeField(q.ID, 32, token),
+			Project: safeField(q.Project, 64, token),
+			Task:    safeField(q.Task, 32, token),
+			Kind:    safeField(q.Kind, 24, token),
+			Text:    safeField(q.Text, 80, token),
+		})
+	}
+
+	var activeRuns []statusRun
+	for _, id := range slices.Sorted(maps.Keys(st.Runs)) {
+		r := st.Runs[id]
+		proj := st.Tasks[r.Task].Project
+		if r.End != 0 || !matchProject(proj) {
+			continue
+		}
+		activeRuns = append(activeRuns, statusRun{
+			ID:       safeField(r.ID, 32, token),
+			Project:  safeField(proj, 64, token),
+			Task:     safeField(r.Task, 32, token),
+			Role:     safeField(r.Role, 24, token),
+			Provider: safeField(r.Provider, 24, token),
+			Status:   safeField(r.Status, 24, token),
+		})
+	}
+
+	var recentReleases []statusRelease
+	for _, id := range slices.Sorted(maps.Keys(st.Proofs)) {
+		p := st.Proofs[id]
+		t := st.Tasks[p.Task]
+		if !matchProject(t.Project) || !release.Verified(st, p) {
+			continue
+		}
+		counts.VerifiedReleases++
+		sha := p.SHA
+		if len(sha) > 7 {
+			sha = sha[:7]
+		}
+		recentReleases = append(recentReleases, statusRelease{
+			ID:      safeField(id, 32, token),
+			Project: safeField(t.Project, 64, token),
+			Task:    safeField(p.Task, 32, token),
+			SHA:     safeField(sha, 12, token),
+			AtMs:    p.At,
+		})
+	}
+	slices.SortFunc(recentReleases, func(a, b statusRelease) int {
+		if a.AtMs != b.AtMs {
+			if a.AtMs > b.AtMs {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	var projects []statusProject
+	for _, id := range slices.Sorted(maps.Keys(st.Projects)) {
+		if !matchProject(id) {
+			continue
+		}
+		p := st.Projects[id]
+		counts.Projects++
+		projects = append(projects, statusProject{
+			ID:      safeField(p.ID, 64, token),
+			Rank:    p.Rank,
+			Slots:   p.Slots,
+			Paused:  isProjectPaused(st, p),
+			Queued:  projQueued[p.ID],
+			Running: projRunning[p.ID],
+			OpenQ:   projOpenQ[p.ID],
+		})
+	}
+	slices.SortFunc(projects, func(a, b statusProject) int {
+		if a.Rank != b.Rank {
+			return a.Rank - b.Rank
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	quota := map[string]int{}
+	var latestQueue book.Queue
+	for _, q := range st.Queues {
+		if q.At > latestQueue.At {
+			latestQueue = q
+		}
+	}
+	for k, v := range latestQueue.Quota {
+		cleanKey := safeField(k, 48, token)
+		if cleanKey != "" {
+			quota[cleanKey] = v
+		}
+	}
+	for id, sig := range st.Signals {
+		if !strings.HasPrefix(id, "quota:") {
+			continue
+		}
+		name := safeField(strings.TrimPrefix(id, "quota:"), 48, token)
+		if name == "" {
+			continue
+		}
+		if pct, err := strconv.Atoi(strings.TrimSpace(sig.Ref)); err == nil {
+			quota[name] = pct
+		}
+	}
+
+	truncated := false
+	capSlice := func(n, limit int) int {
+		if n > limit {
+			truncated = true
+			return limit
+		}
+		return n
+	}
+	projects = projects[:capSlice(len(projects), 16)]
+	activeRuns = activeRuns[:capSlice(len(activeRuns), 8)]
+	queuedTasks = queuedTasks[:capSlice(len(queuedTasks), 10)]
+	openQuestions = openQuestions[:capSlice(len(openQuestions), 6)]
+	recentReleases = recentReleases[:capSlice(len(recentReleases), 6)]
+	if len(quota) > 12 {
+		trimmed := map[string]int{}
+		for _, k := range slices.Sorted(maps.Keys(quota))[:12] {
+			trimmed[k] = quota[k]
+		}
+		quota = trimmed
+		truncated = true
+	}
+
+	ensureNonNil := func(p *statusPayload) {
+		if p.Projects == nil {
+			p.Projects = []statusProject{}
+		}
+		if p.ActiveRuns == nil {
+			p.ActiveRuns = []statusRun{}
+		}
+		if p.QueuedTasks == nil {
+			p.QueuedTasks = []statusTask{}
+		}
+		if p.OpenQuestions == nil {
+			p.OpenQuestions = []statusQuestion{}
+		}
+		if p.RecentReleases == nil {
+			p.RecentReleases = []statusRelease{}
+		}
+	}
+
+	payload := statusPayload{
+		OK:             true,
+		Seq:            st.Seq,
+		AtMs:           st.Last,
+		Writable:       writable,
+		ProjectFilter:  projectFilter,
+		Counts:         counts,
+		Projects:       projects,
+		ActiveRuns:     activeRuns,
+		QueuedTasks:    queuedTasks,
+		OpenQuestions:  openQuestions,
+		RecentReleases: recentReleases,
+		Quota:          quota,
+		Truncated:      truncated,
+	}
+	ensureNonNil(&payload)
+
+	encode := func(p statusPayload) ([]byte, error) {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(p); err != nil {
+			return nil, err
+		}
+		raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		if token != "" && bytes.Contains(raw, []byte(token)) {
+			return nil, errors.New("unsafe status contains token")
+		}
+		return raw, nil
+	}
+
+	raw, err := encode(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= MaxStatusBytes {
+		return raw, nil
+	}
+
+	// Progressive deterministic shrinking so response is guaranteed <= 4096 bytes.
+	payload.Truncated = true
+	shrink := func() bool {
+		switch {
+		case len(payload.QueuedTasks) > 0:
+			payload.QueuedTasks = payload.QueuedTasks[:len(payload.QueuedTasks)-1]
+			return true
+		case len(payload.RecentReleases) > 0:
+			payload.RecentReleases = payload.RecentReleases[:len(payload.RecentReleases)-1]
+			return true
+		case len(payload.ActiveRuns) > 0:
+			payload.ActiveRuns = payload.ActiveRuns[:len(payload.ActiveRuns)-1]
+			return true
+		case len(payload.OpenQuestions) > 0:
+			payload.OpenQuestions = payload.OpenQuestions[:len(payload.OpenQuestions)-1]
+			return true
+		case len(payload.Projects) > 0:
+			payload.Projects = payload.Projects[:len(payload.Projects)-1]
+			return true
+		case len(payload.Quota) > 0:
+			keys := slices.Sorted(maps.Keys(payload.Quota))
+			delete(payload.Quota, keys[len(keys)-1])
+			return true
+		default:
+			return false
+		}
+	}
+	for len(raw) > MaxStatusBytes && shrink() {
+		raw, err = encode(payload)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(raw) > MaxStatusBytes {
+		minimal := statusPayload{
+			OK:             true,
+			Seq:            st.Seq,
+			AtMs:           st.Last,
+			Writable:       writable,
+			Counts:         counts,
+			Projects:       []statusProject{},
+			ActiveRuns:     []statusRun{},
+			QueuedTasks:    []statusTask{},
+			OpenQuestions:  []statusQuestion{},
+			RecentReleases: []statusRelease{},
+			Truncated:      true,
+		}
+		return encode(minimal)
+	}
+	return raw, nil
+}
+
+// ── Shared POST helpers ─────────────────────────────────────────────────────
+
+func readStrictJSON(w http.ResponseWriter, r *http.Request) ([]byte, map[string]json.RawMessage, int, string) {
+	if r.URL.RawQuery != "" {
+		return nil, nil, http.StatusBadRequest, "unexpected_query"
+	}
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) != 1 {
+		return nil, nil, http.StatusUnsupportedMediaType, "invalid_content_type"
+	}
+	mediaType, _, err := mime.ParseMediaType(ctVals[0])
+	if err != nil || mediaType != "application/json" {
+		return nil, nil, http.StatusUnsupportedMediaType, "invalid_content_type"
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, nil, http.StatusRequestEntityTooLarge, "body_too_large"
+		}
+		return nil, nil, http.StatusBadRequest, "read_failed"
+	}
+	fields, ok := strict.Object(raw)
+	if !ok {
+		return nil, nil, http.StatusBadRequest, "invalid_json"
+	}
+	return raw, fields, 0, ""
+}
+
+func decodeStrictStruct(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func hasOnlyKeys(fields map[string]json.RawMessage, allowed ...string) bool {
+	for k := range fields {
+		if !slices.Contains(allowed, k) {
+			return false
+		}
+	}
+	return true
+}
+
+func validTopicLabel(v string) bool {
+	if strings.TrimSpace(v) == "" || utf8.RuneCountInString(v) > 128 || book.Sensitive(v) {
+		return false
+	}
+	for _, r := range v {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validBoundedText(v string, maxRunes int) bool {
+	return strings.TrimSpace(v) != "" && utf8.RuneCountInString(v) <= maxRunes && !strings.ContainsRune(v, 0) && !book.Sensitive(v)
+}
+
+func containsForbiddenOperatorText(values ...string) bool {
+	for _, raw := range values {
+		var b strings.Builder
+		space := false
+		for _, r := range strings.ToLower(raw) {
+			if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
+				if !space {
+					b.WriteByte(' ')
+					space = true
+				}
+				continue
+			}
+			b.WriteRune(r)
+			space = false
+		}
+		norm := b.String()
+		for _, re := range forbiddenOpRes {
+			if re.MatchString(norm) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveProject(projects map[string]book.Project, rawTarget string) (string, bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" {
+		return "", false
+	}
+	if p, ok := projects[trimmed]; ok && p.ID != "" {
+		return p.ID, true
+	}
+	norm := strings.ToLower(strings.TrimPrefix(trimmed, "#"))
+	if norm == "" {
+		return "", false
+	}
+	var matches []string
+	for _, id := range slices.Sorted(maps.Keys(projects)) {
+		if strings.ToLower(id) == norm {
+			matches = append(matches, id)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	if len(matches) > 1 {
+		return "", false
+	}
+	for _, id := range slices.Sorted(maps.Keys(projects)) {
+		p := projects[id]
+		nameNorm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Name), "#"))
+		chanNorm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Channel), "#"))
+		if (nameNorm != "" && nameNorm == norm) || (chanNorm != "" && chanNorm == norm) {
+			matches = append(matches, id)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	return "", false
+}
+
+func marshalNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// ── POST /api/hilbert-handoff ───────────────────────────────────────────────
+
+type handoffRequest struct {
+	TargetTopic    string    `json:"target_topic"`
+	Kind           string    `json:"kind"`
+	Title          string    `json:"title"`
+	Summary        string    `json:"summary"`
+	Body           string    `json:"body"`
+	SourceRefs     *[]string `json:"source_refs,omitempty"`
+	OwnerConfirmed bool      `json:"owner_confirmed"`
+	IdempotencyKey string    `json:"idempotency_key"`
+}
+
+func canonicalHandoffSHA256(req handoffRequest) (string, error) {
+	raw, err := marshalNoEscape(req)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum), nil
+}
+
+func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
+	if !s.Write || s.Book == nil {
+		writeError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	raw, fields, errStatus, errCode := readStrictJSON(w, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errCode)
+		return
+	}
+	if !hasOnlyKeys(fields, "target_topic", "kind", "title", "summary", "body", "source_refs", "owner_confirmed", "idempotency_key") {
+		writeError(w, http.StatusBadRequest, "unknown_fields")
+		return
+	}
+	var req handoffRequest
+	if err := decodeStrictStruct(raw, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload")
+		return
+	}
+	if !req.OwnerConfirmed {
+		writeError(w, http.StatusBadRequest, "owner_confirmation_required")
+		return
+	}
+	if !handoffKeyRe.MatchString(req.IdempotencyKey) {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key")
+		return
+	}
+	if !slices.Contains([]string{"idea", "spec_draft", "context_note", "cto_brief"}, req.Kind) {
+		writeError(w, http.StatusBadRequest, "invalid_kind")
+		return
+	}
+	if !validTopicLabel(req.TargetTopic) ||
+		!validBoundedText(req.Title, 256) ||
+		!validBoundedText(req.Summary, 2048) ||
+		!validBoundedText(req.Body, 16384) {
+		writeError(w, http.StatusBadRequest, "invalid_or_sensitive_draft")
+		return
+	}
+	var refs []string
+	if req.SourceRefs != nil {
+		refs = *req.SourceRefs
+	}
+	if len(refs) > 32 {
+		writeError(w, http.StatusBadRequest, "too_many_source_refs")
+		return
+	}
+	for _, ref := range refs {
+		if !validBoundedText(ref, 512) {
+			writeError(w, http.StatusBadRequest, "invalid_or_sensitive_ref")
+			return
+		}
+	}
+
+	payloadHash, err := canonicalHandoffSHA256(req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "hash_failed")
+		return
+	}
+
+	// Preserve verbatim owner intent in R (Title/Raw/Outcome) + W (Text).
+	firstLine := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(req.Title), "\r", " "), "\n", " ")
+	var textBuilder strings.Builder
+	textBuilder.WriteString(firstLine)
+	textBuilder.WriteString("\n\n")
+	textBuilder.WriteString(req.Body)
+	if len(refs) > 0 {
+		textBuilder.WriteString("\n\nRefs:\n- ")
+		textBuilder.WriteString(strings.Join(refs, "\n- "))
+	}
+	verbatimText := textBuilder.String()
+	outcomeText := fmt.Sprintf("[%s] %s", req.Kind, req.Summary)
+	if len(verbatimText) > 16384 || len(outcomeText) > 16384 {
+		writeError(w, http.StatusBadRequest, "text_too_large")
+		return
+	}
+	if !book.Clean(verbatimText) || !book.Clean(outcomeText) {
+		writeError(w, http.StatusBadRequest, "sensitive_content_rejected")
+		return
+	}
+
+	sourcePrefix := "hilbert:" + req.IdempotencyKey + ":"
+	sourceExact := sourcePrefix + payloadHash
+
+	var requestID, projectID string
+	var idempotent bool
+	err = s.Book.Change(0, "bridge_handoff", func(x *book.Tx) error {
+		// Check existing requests and signals for idempotency / hash mismatch.
+		for _, existing := range x.Requests {
+			if existing.Source == sourceExact {
+				requestID = existing.ID
+				projectID = existing.Project
+				idempotent = true
+				return nil
+			}
+			if strings.HasPrefix(existing.Source, sourcePrefix) {
+				return errConflict
+			}
+		}
+		if sig := x.Signals["bridge:handoff:"+req.IdempotencyKey]; sig.ID != "" {
+			if strings.HasSuffix(sig.Ref, ":"+payloadHash) {
+				parts := strings.SplitN(sig.Ref, ":", 2)
+				requestID = parts[0]
+				projectID = x.Requests[requestID].Project
+				idempotent = true
+				return nil
+			}
+			return errConflict
+		}
+		pid, ok := resolveProject(x.Projects, req.TargetTopic)
+		if !ok {
+			return errUnknownProject
+		}
+		created, err := x.Intake(pid, verbatimText, outcomeText, sourceExact, 3)
+		if err != nil {
+			return err
+		}
+		x.Put(book.Signal{
+			ID:   "bridge:handoff:" + req.IdempotencyKey,
+			Kind: "bridge_handoff",
+			Ref:  created.ID + ":" + payloadHash,
+			At:   x.At,
+		})
+		requestID = created.ID
+		projectID = pid
+		return nil
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errConflict):
+			writeError(w, http.StatusConflict, "idempotency_conflict")
+		case errors.Is(err, errUnknownProject):
+			writeError(w, http.StatusUnprocessableEntity, "unknown_project")
+		case errors.Is(err, book.ErrDenied):
+			writeError(w, http.StatusBadRequest, "book_denied")
+		default:
+			writeError(w, http.StatusInternalServerError, "book_write_failed")
+		}
+		return
+	}
+	code := http.StatusCreated
+	if idempotent {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, map[string]any{
+		"ok":             true,
+		"idempotent":     idempotent,
+		"request_id":     requestID,
+		"project_id":     projectID,
+		"payload_sha256": payloadHash,
+	})
+}
+
+// ── POST /api/factory-operator-action ───────────────────────────────────────
+
+type operatorEnvelope struct {
+	Action         string          `json:"action"`
+	Params         json.RawMessage `json:"params"`
+	OwnerConfirmed bool            `json:"owner_confirmed"`
+	IdempotencyKey string          `json:"idempotency_key"`
+	PayloadSHA256  string          `json:"payload_sha256"`
+}
+
+type enqueueDraftParams struct {
+	RepoID   string   `json:"repo_id"`
+	Channel  string   `json:"channel"`
+	Title    string   `json:"title"`
+	Summary  string   `json:"summary"`
+	Brief    string   `json:"brief"`
+	Priority string   `json:"priority,omitempty"`
+	Needs    []string `json:"needs,omitempty"`
+}
+
+type prioritizeParams struct {
+	RepoID   string `json:"repo_id"`
+	TaskID   string `json:"task_id"`
+	Priority string `json:"priority"`
+	Reason   string `json:"reason"`
+}
+
+type pauseSlotParams struct {
+	RepoID string `json:"repo_id"`
+	Reason string `json:"reason"`
+}
+
+type unblockSlotParams struct {
+	RepoID string `json:"repo_id"`
+	TaskID string `json:"task_id,omitempty"`
+	Reason string `json:"reason"`
+}
+
+func verifyOperatorPayloadHash(action string, rawParams json.RawMessage, token, claimed string) bool {
+	if !sha256HexRe.MatchString(claimed) {
+		return false
+	}
+	var compactParams bytes.Buffer
+	if err := json.Compact(&compactParams, rawParams); err != nil {
+		return false
+	}
+	canonical, err := marshalNoEscape(struct {
+		Action         string          `json:"action"`
+		Params         json.RawMessage `json:"params"`
+		OwnerConfirmed bool            `json:"owner_confirmed"`
+		IdempotencyKey string          `json:"idempotency_key"`
+	}{
+		Action:         action,
+		Params:         compactParams.Bytes(),
+		OwnerConfirmed: true,
+		IdempotencyKey: token,
+	})
+	if err != nil {
+		return false
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256(canonical))
+	return subtle.ConstantTimeCompare([]byte(sum), []byte(claimed)) == 1
+}
+
+func (s Server) handleOperatorAction(w http.ResponseWriter, r *http.Request) {
+	if !s.Write || s.Book == nil {
+		writeError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	raw, fields, errStatus, errCode := readStrictJSON(w, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errCode)
+		return
+	}
+	if !hasOnlyKeys(fields, "action", "params", "owner_confirmed", "idempotency_key", "payload_sha256") || len(fields) != 5 {
+		writeError(w, http.StatusBadRequest, "invalid_envelope")
+		return
+	}
+	var env operatorEnvelope
+	if err := decodeStrictStruct(raw, &env); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_envelope")
+		return
+	}
+	if !env.OwnerConfirmed {
+		writeError(w, http.StatusBadRequest, "owner_confirmation_required")
+		return
+	}
+	if !operatorKeyRe.MatchString(env.IdempotencyKey) {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key")
+		return
+	}
+	if !verifyOperatorPayloadHash(env.Action, fields["params"], env.IdempotencyKey, env.PayloadSHA256) {
+		writeError(w, http.StatusBadRequest, "payload_hash_mismatch")
+		return
+	}
+	if _, ok := strict.Object(env.Params); !ok {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+
+	switch env.Action {
+	case "enqueue_draft":
+		s.handleEnqueueDraft(w, env)
+	case "prioritize":
+		s.handlePrioritize(w, env)
+	case "pause_slot":
+		s.handlePauseSlot(w, env)
+	case "unblock_slot":
+		s.handleUnblockSlot(w, env)
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported_action")
+	}
+}
+
+func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) {
+	var p enqueueDraftParams
+	if err := decodeStrictStruct(env.Params, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if !projectIDRe.MatchString(p.RepoID) ||
+		!channelRe.MatchString(p.Channel) || strings.Contains(p.Channel, "..") || strings.HasSuffix(p.Channel, "/") ||
+		!validBoundedText(p.Title, 200) ||
+		!validBoundedText(p.Summary, 800) ||
+		!validBoundedText(p.Brief, 8000) ||
+		(p.Priority != "" && p.Priority != "normal" && p.Priority != "high") ||
+		len(p.Needs) > 8 {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	allText := []string{p.RepoID, p.Channel, p.Title, p.Summary, p.Brief}
+	for _, need := range p.Needs {
+		if !taskIDRe.MatchString(need) {
+			writeError(w, http.StatusBadRequest, "invalid_params")
+			return
+		}
+		allText = append(allText, need)
+	}
+	if containsForbiddenOperatorText(allText...) {
+		writeError(w, http.StatusForbidden, "operator_action_forbidden")
+		return
+	}
+	prio := 3
+	if p.Priority == "high" {
+		prio = 2
+	}
+	firstLine := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(p.Title), "\r", " "), "\n", " ")
+	var textBuilder strings.Builder
+	textBuilder.WriteString(firstLine)
+	textBuilder.WriteString("\n\n")
+	textBuilder.WriteString(p.Brief)
+	if len(p.Needs) > 0 {
+		textBuilder.WriteString("\n\nNeeds: ")
+		textBuilder.WriteString(strings.Join(p.Needs, ", "))
+	}
+	verbatimText := textBuilder.String()
+	outcomeText := fmt.Sprintf("[%s] %s", p.Channel, p.Summary)
+	if len(verbatimText) > 16384 || len(outcomeText) > 16384 {
+		writeError(w, http.StatusBadRequest, "text_too_large")
+		return
+	}
+	if !book.Clean(verbatimText) || !book.Clean(outcomeText) {
+		writeError(w, http.StatusBadRequest, "sensitive_content_rejected")
+		return
+	}
+
+	opSignalID := "bridge:op:" + env.IdempotencyKey
+	opRefPrefix := "enqueue_draft:" + env.PayloadSHA256
+	sourceKey := "hilbert_op:" + env.IdempotencyKey + ":" + env.PayloadSHA256
+
+	var requestID, projectID string
+	var idempotent bool
+	err := s.Book.Change(0, "bridge_enqueue", func(x *book.Tx) error {
+		if sig := x.Signals[opSignalID]; sig.ID != "" {
+			if strings.HasPrefix(sig.Ref, opRefPrefix) {
+				idempotent = true
+				for _, existing := range x.Requests {
+					if existing.Source == sourceKey {
+						requestID = existing.ID
+						projectID = existing.Project
+						break
+					}
+				}
+				return nil
+			}
+			return errConflict
+		}
+		pid, ok := resolveProject(x.Projects, p.RepoID)
+		if !ok {
+			return errUnknownProject
+		}
+		created, err := x.Intake(pid, verbatimText, outcomeText, sourceKey, prio)
+		if err != nil {
+			return err
+		}
+		x.Put(book.Signal{
+			ID:   opSignalID,
+			Kind: "bridge_op",
+			Ref:  opRefPrefix + ":" + created.ID,
+			At:   x.At,
+		})
+		requestID = created.ID
+		projectID = pid
+		return nil
+	})
+	s.finishOperatorWrite(w, "enqueue_draft", projectID, requestID, "", idempotent, err)
+}
+
+func (s Server) handlePrioritize(w http.ResponseWriter, env operatorEnvelope) {
+	var p prioritizeParams
+	if err := decodeStrictStruct(env.Params, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if !projectIDRe.MatchString(p.RepoID) ||
+		!taskIDRe.MatchString(p.TaskID) ||
+		!slices.Contains([]string{"high", "normal", "low"}, p.Priority) ||
+		!validBoundedText(p.Reason, 400) {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if containsForbiddenOperatorText(p.RepoID, p.TaskID, p.Reason) {
+		writeError(w, http.StatusForbidden, "operator_action_forbidden")
+		return
+	}
+	if !book.Clean(p.Reason) {
+		writeError(w, http.StatusBadRequest, "sensitive_content_rejected")
+		return
+	}
+	prio := map[string]int{"high": 2, "normal": 3, "low": 4}[p.Priority]
+	opSignalID := "bridge:op:" + env.IdempotencyKey
+	opRef := "prioritize:" + env.PayloadSHA256
+
+	var projectID string
+	var idempotent bool
+	err := s.Book.Change(0, "bridge_prioritize", func(x *book.Tx) error {
+		if sig := x.Signals[opSignalID]; sig.ID != "" {
+			if sig.Ref == opRef {
+				idempotent = true
+				projectID = p.RepoID
+				return nil
+			}
+			return errConflict
+		}
+		pid, ok := resolveProject(x.Projects, p.RepoID)
+		if !ok {
+			return errUnknownProject
+		}
+		projectID = pid
+		if t, ok := x.Tasks[p.TaskID]; ok && t.Project == pid {
+			t.Priority = prio
+			x.Put(t)
+			x.Put(book.Word{
+				ID:      fmt.Sprintf("W%d", len(x.Words)+1),
+				Request: t.Request,
+				Task:    t.ID,
+				Text:    fmt.Sprintf("priority=%s (%s): %s", p.Priority, fmt.Sprintf("P%d", prio), p.Reason),
+				At:      x.At,
+			})
+		} else if req, ok := x.Requests[p.TaskID]; ok && req.Project == pid {
+			req.Priority = prio
+			x.Put(req)
+			x.Put(book.Word{
+				ID:      fmt.Sprintf("W%d", len(x.Words)+1),
+				Request: req.ID,
+				Text:    fmt.Sprintf("priority=%s (%s): %s", p.Priority, fmt.Sprintf("P%d", prio), p.Reason),
+				At:      x.At,
+			})
+		} else {
+			return errUnknownTask
+		}
+		x.Put(book.Signal{
+			ID:   "priority:" + p.TaskID,
+			Kind: "priority_override",
+			Ref:  fmt.Sprintf("P%d:%s", prio, fault.Summary(p.Reason, 120)),
+			At:   x.At,
+		})
+		x.Put(book.Signal{
+			ID:   opSignalID,
+			Kind: "bridge_op",
+			Ref:  opRef,
+			At:   x.At,
+		})
+		return nil
+	})
+	s.finishOperatorWrite(w, "prioritize", projectID, "", p.TaskID, idempotent, err)
+}
+
+func parsePrevSlots(ref string) int {
+	m := prevSlotsRe.FindStringSubmatch(ref)
+	if len(m) != 2 {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n < 1 {
+		return 0
+	}
+	return n
+}
+
+func (s Server) handlePauseSlot(w http.ResponseWriter, env operatorEnvelope) {
+	var p pauseSlotParams
+	if err := decodeStrictStruct(env.Params, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if !projectIDRe.MatchString(p.RepoID) || !validBoundedText(p.Reason, 400) {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if containsForbiddenOperatorText(p.RepoID, p.Reason) {
+		writeError(w, http.StatusForbidden, "operator_action_forbidden")
+		return
+	}
+	if !book.Clean(p.Reason) {
+		writeError(w, http.StatusBadRequest, "sensitive_content_rejected")
+		return
+	}
+	opSignalID := "bridge:op:" + env.IdempotencyKey
+	opRef := "pause_slot:" + env.PayloadSHA256
+
+	var projectID string
+	var idempotent bool
+	err := s.Book.Change(0, "bridge_pause", func(x *book.Tx) error {
+		if sig := x.Signals[opSignalID]; sig.ID != "" {
+			if sig.Ref == opRef {
+				idempotent = true
+				projectID = p.RepoID
+				return nil
+			}
+			return errConflict
+		}
+		pid, ok := resolveProject(x.Projects, p.RepoID)
+		if !ok {
+			return errUnknownProject
+		}
+		projectID = pid
+		proj := x.Projects[pid]
+		prevSlots := proj.Slots
+		if prevSlots < 1 {
+			prevSlots = parsePrevSlots(x.Signals["pause:"+pid].Ref)
+			if prevSlots < 1 {
+				prevSlots = 1
+			}
+		}
+		proj.Slots = 0
+		x.Put(proj)
+		x.Put(book.Signal{
+			ID:   "pause:" + pid,
+			Kind: "project_pause",
+			Ref:  fmt.Sprintf("paused:prev_slots=%d:%s", prevSlots, fault.Summary(p.Reason, 160)),
+			At:   x.At,
+		})
+		x.Put(book.Signal{
+			ID:   opSignalID,
+			Kind: "bridge_op",
+			Ref:  opRef,
+			At:   x.At,
+		})
+		return nil
+	})
+	s.finishOperatorWrite(w, "pause_slot", projectID, "", "", idempotent, err)
+}
+
+func (s Server) handleUnblockSlot(w http.ResponseWriter, env operatorEnvelope) {
+	var p unblockSlotParams
+	if err := decodeStrictStruct(env.Params, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if !projectIDRe.MatchString(p.RepoID) ||
+		(p.TaskID != "" && !taskIDRe.MatchString(p.TaskID)) ||
+		!validBoundedText(p.Reason, 400) {
+		writeError(w, http.StatusBadRequest, "invalid_params")
+		return
+	}
+	if containsForbiddenOperatorText(p.RepoID, p.TaskID, p.Reason) {
+		writeError(w, http.StatusForbidden, "operator_action_forbidden")
+		return
+	}
+	if !book.Clean(p.Reason) {
+		writeError(w, http.StatusBadRequest, "sensitive_content_rejected")
+		return
+	}
+	opSignalID := "bridge:op:" + env.IdempotencyKey
+	opRef := "unblock_slot:" + env.PayloadSHA256
+
+	var projectID string
+	var idempotent bool
+	err := s.Book.Change(0, "bridge_unblock", func(x *book.Tx) error {
+		if sig := x.Signals[opSignalID]; sig.ID != "" {
+			if sig.Ref == opRef {
+				idempotent = true
+				projectID = p.RepoID
+				return nil
+			}
+			return errConflict
+		}
+		pid, ok := resolveProject(x.Projects, p.RepoID)
+		if !ok {
+			return errUnknownProject
+		}
+		projectID = pid
+		if p.TaskID != "" {
+			t, ok := x.Tasks[p.TaskID]
+			if !ok || t.Project != pid {
+				return errUnknownTask
+			}
+			// Never bypass an open red_stop question via generic unblock.
+			var openQ book.Question
+			for _, id := range slices.Sorted(maps.Keys(x.Questions)) {
+				q := x.Questions[id]
+				if q.Task == t.ID && q.Status == "open" {
+					openQ = q
+					break
+				}
+			}
+			if openQ.ID != "" {
+				if openQ.Kind == "red_stop" {
+					return errRedStop
+				}
+				if openQ.Kind == "auth" || openQ.Reversible {
+					if err := x.Answer(openQ.ID, openQ.SHA, 0, p.Reason, false); err != nil {
+						return err
+					}
+				} else {
+					return errRedStop
+				}
+			} else {
+				x.Put(book.Word{
+					ID:      fmt.Sprintf("W%d", len(x.Words)+1),
+					Request: t.Request,
+					Task:    t.ID,
+					Text:    "unblock: " + p.Reason,
+					At:      x.At,
+				})
+			}
+			x.Put(book.Signal{
+				ID:   "unblock:" + t.ID,
+				Kind: "task_unblock",
+				Ref:  fault.Summary(p.Reason, 160),
+				At:   x.At,
+			})
+		}
+		proj := x.Projects[pid]
+		if proj.Slots <= 0 {
+			restored := parsePrevSlots(x.Signals["pause:"+pid].Ref)
+			if restored < 1 {
+				restored = 1
+			}
+			proj.Slots = restored
+			x.Put(proj)
+		}
+		x.Put(book.Signal{
+			ID:   "pause:" + pid,
+			Kind: "project_unblock",
+			Ref:  "active:" + fault.Summary(p.Reason, 160),
+			At:   x.At,
+		})
+		x.Put(book.Signal{
+			ID:   opSignalID,
+			Kind: "bridge_op",
+			Ref:  opRef,
+			At:   x.At,
+		})
+		return nil
+	})
+	s.finishOperatorWrite(w, "unblock_slot", projectID, "", p.TaskID, idempotent, err)
+}
+
+func (s Server) finishOperatorWrite(w http.ResponseWriter, action, projectID, requestID, taskID string, idempotent bool, err error) {
+	if err != nil {
+		switch {
+		case errors.Is(err, errConflict):
+			writeError(w, http.StatusConflict, "idempotency_conflict")
+		case errors.Is(err, errRedStop):
+			writeError(w, http.StatusConflict, "red_stop_requires_decision")
+		case errors.Is(err, errUnknownProject):
+			writeError(w, http.StatusUnprocessableEntity, "unknown_project")
+		case errors.Is(err, errUnknownTask):
+			writeError(w, http.StatusUnprocessableEntity, "unknown_task")
+		case errors.Is(err, errTextTooLarge):
+			writeError(w, http.StatusBadRequest, "text_too_large")
+		case errors.Is(err, errUnsafeInput), errors.Is(err, book.ErrDenied):
+			writeError(w, http.StatusBadRequest, "book_denied")
+		default:
+			writeError(w, http.StatusInternalServerError, "book_write_failed")
+		}
+		return
+	}
+	resp := map[string]any{
+		"ok":         true,
+		"action":     action,
+		"project_id": projectID,
+		"idempotent": idempotent,
+	}
+	if requestID != "" {
+		resp["request_id"] = requestID
+	}
+	if taskID != "" {
+		resp["task_id"] = taskID
+	}
+	code := http.StatusCreated
+	if idempotent {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, resp)
+}

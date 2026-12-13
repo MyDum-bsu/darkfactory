@@ -5,6 +5,7 @@ import (
 	_ "df3/cmd/df3/internal/agent"
 	"df3/internal/api"
 	"df3/internal/book"
+	"df3/internal/bridge"
 	"df3/internal/demo"
 	"df3/internal/fault"
 	"df3/internal/fleet"
@@ -60,6 +61,7 @@ func run(ctx context.Context, args []string) error {
   df3 status --book DB --json
   df3 request --write --book DB --project ID --text TEXT --outcome TEXT
   df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only] [--mini-origin HTTPS_ORIGIN]
+  df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
   df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   df3 snapshot (--demo | --book DB)
   df3 (run | tick | telegram | preference) --write --config CONFIG --book DB
@@ -73,7 +75,7 @@ From the assigned Herdr worktree
 		return nil
 	case "context", "plan", "submit", "verdict":
 		return submission(ctx, args)
-	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "tick", "telegram", "preference":
+	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
 		return fault.New("CLI_COMMAND", "Unknown command. Use df3 --help")
 	}
@@ -93,7 +95,8 @@ From the assigned Herdr worktree
 	manifest := f.String("fleet", "", "fleet YAML")
 	asJSON := f.Bool("json", false, "read-only status as JSON")
 	db := f.String("book", "", "private database")
-	addr := f.String("addr", "127.0.0.1:7313", "loopback")
+	addr := f.String("addr", "", "loopback")
+	tokenFile := f.String("token-file", "", "0600 bearer token file")
 	seed := f.Bool("demo", false, "temporary demo")
 	write := f.Bool("write", false, "explicit authority")
 	mini := f.Bool("mini-only", false, "dedicated public router")
@@ -110,6 +113,62 @@ From the assigned Herdr worktree
 	}
 	if (*dry || *board) && args[0] != "import-fleet" || *dry && *write {
 		return fault.New("CLI_MODE", "Use --dry-run or --board only with import-fleet. Never combine --dry-run and --write")
+	}
+	if *tokenFile != "" && args[0] != "bridge" {
+		return fault.New("CLI_MODE", "Use --token-file only with df3 bridge")
+	}
+	if args[0] == "bridge" {
+		if *db == "" || *tokenFile == "" || *seed || *fleetMode || *asJSON || *mini || *dry || *board || *config != "" || *project != "" || *text != "" || *outcome != "" {
+			return fault.New("BRIDGE_FLAGS", "Use df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]")
+		}
+		listenAddr := *addr
+		if listenAddr == "" {
+			listenAddr = bridge.DefaultAddr
+		}
+		if err := bridge.ValidateAddr(listenAddr); err != nil {
+			return err
+		}
+		tok, err := bridge.LoadToken(*tokenFile)
+		if err != nil {
+			return err
+		}
+		app := bridge.Server{Token: tok, Host: listenAddr, Write: *write}
+		if *write {
+			liveBook, err := book.Open(*db)
+			if err != nil {
+				return fault.Wrap("BOOK_OPEN", "Use a local 0700 directory and a regular 0600 database file", err)
+			}
+			defer liveBook.Close()
+			app.Book = liveBook
+		} else {
+			if _, _, err := bridge.ReadOnlyState(ctx, *db); err != nil {
+				return err
+			}
+			app.ReadOnlyPath = *db
+		}
+		ln, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			return fault.Wrap("BRIDGE_LISTEN", "Check loopback address and port availability", err)
+		}
+		srv := http.Server{
+			Handler:           app,
+			ReadHeaderTimeout: 4 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       45 * time.Second,
+			MaxHeaderBytes:    16384,
+		}
+		go func() {
+			<-ctx.Done()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
+		err = srv.Serve(ln)
+		if err == http.ErrServerClosed {
+			return nil
+		}
+		return fault.Wrap("BRIDGE_LISTEN", "Check loopback address and port availability", err)
 	}
 	if args[0] == "status" {
 		if !*asJSON || *write || *seed || *fleetMode || *db == "" {
@@ -208,6 +267,9 @@ From the assigned Herdr worktree
 		}
 		return htmlsnap.Render(os.Stdout, s, at)
 	case "serve":
+		if *addr == "" {
+			*addr = "127.0.0.1:7313"
+		}
 		ip, _, e := net.SplitHostPort(*addr)
 		if e != nil || ip != "127.0.0.1" {
 			return fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
