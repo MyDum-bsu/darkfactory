@@ -126,7 +126,7 @@ func Record(x *book.Tx, p book.Proof) error {
 	t.Release = "unverified"
 	x.Put(t)
 	if t.Role == "recovery" || p.Base == "" || p.Rollback != p.Base || (p.Failed != "deploy" && p.Failed != "smoke") {
-		return x.Ask(t, "red_stop", "Выпуск остановлен. Проверить среду вручную?", false)
+		return x.Ask(t, "red_stop", "RELEASE_"+strings.ToUpper(p.Failed)+" · Выпуск остановлен. Проверьте результат этапа и SHA перед продолжением.", false)
 	}
 	id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 	x.Put(book.Task{ID: id, Request: t.Request, Project: t.Project, Parent: t.ID, Role: "recovery", Title: "Восстановление · " + t.Title, Feedback: p.Failed, Branch: "df3/" + id, Effort: t.Effort, Max: t.Max, Created: x.At, Status: "queued", Priority: 1, Release: "unverified", SHA: p.SHA})

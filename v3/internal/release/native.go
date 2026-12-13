@@ -17,7 +17,10 @@ import (
 
 // Native is never selected by discovery. Pin the exact repository and the
 // local, version-reporting probe; deploy and rollback remain site hooks.
-type Native struct{ Remote, AskPass, CloudProject, Trigger, Probe string }
+type Native struct {
+	Remote, AskPass, CloudProject, Trigger, Probe string
+	HealthURL                                     string `yaml:"health_url"`
+}
 type Pipeline struct {
 	Branch string
 	Native
@@ -25,23 +28,37 @@ type Pipeline struct {
 	Fallback      Transport
 }
 
+func validSlug(name string) bool {
+	slug := strings.TrimSuffix(name, ".git")
+	return regexp.MustCompile("^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$").MatchString(slug) && !strings.Contains(slug, "..") && !strings.HasSuffix(slug, ".") && !strings.EqualFold(slug, "personal-intel") && !strings.EqualFold(slug, "moml-course")
+}
 func (p Pipeline) Valid() bool {
 	if p.Branch != "" && p.Branch != "main" && p.Branch != "master" {
 		return false
 	}
 	u, e := url.Parse(p.Remote)
-	if e != nil || !Allowed(p.Project) || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Host != "github.com" && u.Host != "gitlab.com" {
+	if e != nil || !Allowed(p.Project) || u.Scheme != "https" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Host != "github.com" && u.Host != "gitlab.com" {
 		return false
 	}
 	parts := strings.Split(u.Path, "/")
-	if len(parts) != 3 || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[1]) || strings.TrimSuffix(parts[2], ".git") != p.Project {
+	if len(parts) != 3 || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[1]) || !validSlug(parts[2]) {
 		return false
 	}
 	if p.CloudProject != "" && (!Allowed(p.CloudProject) || !Allowed(p.Trigger)) {
 		return false
 	}
-	v, e := url.Parse(p.Probe)
-	if e != nil || v.Scheme != "http" || v.Hostname() != "127.0.0.1" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || v.RawPath != "" || v.Path != "/version" {
+	if p.HealthURL != "" && p.Probe != "" {
+		return false
+	}
+	target := p.Probe
+	if p.HealthURL != "" {
+		target = p.HealthURL
+	}
+	if target == "" {
+		return p.Fallback != nil
+	}
+	v, e := url.Parse(target)
+	if e != nil || v.Scheme != "http" || v.Hostname() != "127.0.0.1" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || v.RawPath != "" || v.ForceQuery || strings.Contains(v.Path, "..") || strings.ContainsAny(v.Path, "\\\t\r\n") || p.HealthURL == "" && v.Path != "/version" {
 		return false
 	}
 	port, e := strconv.Atoi(v.Port())
@@ -113,8 +130,15 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 			}
 		}
 	case "smoke":
+		if p.Probe == "" && p.HealthURL == "" {
+			return p.Fallback.Step(ctx, stage, sha)
+		}
+		target := p.Probe
+		if p.HealthURL != "" {
+			target = p.HealthURL
+		}
 		cl := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }}
-		req, e := http.NewRequestWithContext(ctx, "GET", p.Probe, nil)
+		req, e := http.NewRequestWithContext(ctx, "GET", target, nil)
 		if e != nil {
 			return "", e
 		}
@@ -123,6 +147,12 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 			return "", e
 		}
 		defer res.Body.Close()
+		if p.HealthURL != "" {
+			if res.StatusCode != http.StatusOK {
+				return "", book.ErrDenied
+			}
+			return sha, nil
+		}
 		data, e := io.ReadAll(io.LimitReader(res.Body, 4097))
 		var probe struct {
 			SHA     string
