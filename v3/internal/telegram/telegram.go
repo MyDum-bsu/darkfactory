@@ -54,6 +54,7 @@ type Update struct {
 	Text, Voice, Callback  string
 }
 type Config struct {
+	Projects                                                []string
 	Owner, Chat, Intake, Cockpit, NeedsYou, Shipped, Alerts int64
 	Project                                                 string
 }
@@ -62,11 +63,13 @@ type Button struct {
 	Data string `json:"callback_data"`
 }
 type Post struct {
+	Fact    string
 	Topic   int64
 	Text    string
 	Buttons []Button
 }
 type Bridge struct {
+	botID string
 	Config
 	B          *book.Book
 	Transcribe func(context.Context, string) (string, error)
@@ -80,7 +83,33 @@ func (c Config) Valid() bool {
 		}
 		seen[n] = true
 	}
-	return c.Owner > 0 && c.Chat != 0 && c.Project != ""
+	valid := regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	ids := map[string]bool{}
+	for _, p := range c.Projects {
+		if !valid.MatchString(p) || ids[p] {
+			return false
+		}
+		ids[p] = true
+	}
+	return c.Owner > 0 && c.Chat != 0 && valid.MatchString(c.Project)
+}
+func (c Config) allows(p string) bool { return p == c.Project || slices.Contains(c.Projects, p) }
+func (c Config) route(raw string) (string, error) {
+	text := strings.TrimSpace(raw)
+	if !strings.HasPrefix(text, "[") {
+		return c.Project, nil
+	}
+	p, body, ok := strings.Cut(text[1:], "]")
+	if !ok || !c.allows(p) || body == "" || !strings.ContainsAny(body[:1], " \t\r\n") || strings.TrimSpace(body) == "" || strings.HasPrefix(strings.TrimSpace(body), "[") {
+		return "", book.ErrDenied
+	}
+	return p, nil
+}
+func (c Bridge) source() string {
+	return fmt.Sprintf("tg:%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", c.botID, c.Owner, c.Chat))))
+}
+func (c Bridge) cursor() string {
+	return fmt.Sprintf("forum:%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d:%d:%d:%d", c.source(), c.Intake, c.Cockpit, c.NeedsYou, c.Shipped, c.Alerts))))
 }
 func (c Bridge) Receive(ctx context.Context, u Update) error {
 	if !c.Valid() || u.Chat != c.Chat || u.Owner != c.Owner || u.ID < 1 {
@@ -98,8 +127,15 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 				return e
 			}
 		}
+		project, err := c.route(text)
+		if err != nil {
+			return err
+		}
 		return c.B.Change(0, "intake", func(x *book.Tx) error {
-			_, e := x.Intake(c.Project, text, text, fmt.Sprintf("tg:%d", u.ID), 3)
+			r, e := x.Intake(project, text, text, fmt.Sprintf("%s:%d", c.source(), u.ID), 3)
+			if e == nil && (r.Project != project || r.Raw != text) {
+				return book.ErrDenied
+			}
 			return e
 		})
 	}
@@ -116,7 +152,7 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 	}
 	return c.B.Change(0, "answer", func(x *book.Tx) error {
 		q := x.Questions[parts[0]]
-		if n < 0 || n >= len(q.Options) || q.Project != c.Project {
+		if n < 0 || n >= len(q.Options) || strconv.Itoa(n) != parts[2] || !c.allows(q.Project) || x.Tasks[q.Task].Project != q.Project {
 			return book.ErrDenied
 		}
 		return x.Answer(q.ID, parts[1], n, q.Options[n].Text, false)
@@ -137,49 +173,53 @@ func (c Bridge) Posts(after int64) ([]Post, int64, error) {
 	if after < 0 || latest == after {
 		return nil, latest, nil
 	}
-	active := 0
+	active := map[string]int{}
+	changed := map[string]int64{}
 	for _, t := range s.Tasks {
-		if t.Project == c.Project && t.Status != "done" {
-			active++
+		if c.allows(t.Project) && t.Status != "done" && t.Status != "stopped" && t.Status != "failed" {
+			active[t.Project]++
 		}
 	}
-	changed := false
 	for _, v := range s.Changes {
-		if v.At > after && s.Tasks[v.ID].Project == c.Project {
-			changed = true
+		p := s.Tasks[v.ID].Project
+		if v.At > after && c.allows(p) {
+			changed[p] = max(changed[p], v.At)
 		}
 	}
 	for _, v := range s.Requests {
-		if v.Created > after && v.Project == c.Project {
-			changed = true
+		if v.Created > after && c.allows(v.Project) {
+			changed[v.Project] = max(changed[v.Project], v.Created)
 		}
 	}
-	if changed {
-		out = append(out, Post{Topic: c.Cockpit, Text: fmt.Sprintf("В работе и ожидании · %d", active)})
+	prefix := func(p string) string { return "[" + p + "] " }
+	for p, at := range changed {
+		out = append(out, Post{Fact: fmt.Sprintf("cockpit:%s:%d", p, at), Topic: c.Cockpit, Text: prefix(p) + fmt.Sprintf("В работе и ожидании · %d", active[p])})
 	}
 	for _, q := range s.Questions {
-		if q.At <= after || q.Status != "open" || q.Project != c.Project {
+		if q.At <= after || q.Status != "open" || !c.allows(q.Project) || s.Tasks[q.Task].Project != q.Project {
 			continue
 		}
-		p := Post{Topic: c.NeedsYou, Text: q.ID + " · " + q.Text}
+		p := Post{Fact: "question:" + q.ID + ":" + q.SHA, Topic: c.NeedsYou, Text: prefix(q.Project) + q.ID + " · " + q.Text}
 		for n, o := range q.Options {
 			p.Buttons = append(p.Buttons, Button{o.Text, fmt.Sprintf("%s:%s:%d", q.ID, q.SHA, n)})
 		}
 		out = append(out, p)
 	}
 	for _, p := range s.Proofs {
-		if p.At <= after || s.Tasks[p.Task].Project != c.Project {
+		project := s.Tasks[p.Task].Project
+		if p.At <= after || !c.allows(project) {
 			continue
 		}
 		if release.Verified(s, p) {
-			out = append(out, Post{Topic: c.Shipped, Text: "Выпуск подтверждён в книге · " + p.SHA[:7] + " · проверки, приёмка и дымовой тест пройдены"})
+			out = append(out, Post{Fact: "proof:" + p.ID, Topic: c.Shipped, Text: prefix(project) + "Выпуск подтверждён в книге · " + p.SHA[:7] + " · проверки, приёмка и дымовой тест пройдены"})
 		} else {
-			out = append(out, Post{Topic: c.Alerts, Text: "Сбой выпуска · " + p.Task})
+			out = append(out, Post{Fact: "proof:" + p.ID, Topic: c.Alerts, Text: prefix(project) + "Сбой выпуска · " + p.Task})
 		}
 	}
 	for _, r := range s.Runs {
-		if r.End > after && s.Tasks[r.Task].Project == c.Project && (r.Limit || r.Status == "timeout" || r.Status == "fail") {
-			out = append(out, Post{Topic: c.Alerts, Text: "Проверьте запуск · " + r.Task})
+		project := s.Tasks[r.Task].Project
+		if r.End > after && c.allows(project) && (r.Limit || r.Status == "timeout" || r.Status == "fail") {
+			out = append(out, Post{Fact: "run:" + r.ID, Topic: c.Alerts, Text: prefix(project) + fmt.Sprintf("Проверьте запуск · %s · попытка %d", r.Task, r.Attempt)})
 		}
 	}
 	return out, latest, nil

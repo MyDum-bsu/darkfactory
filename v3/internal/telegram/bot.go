@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"df3/internal/book"
+	"df3/internal/strict"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -69,7 +69,7 @@ func (t bot) call(ctx context.Context, method string, payload any) ([]event, err
 		Ok     bool
 		Result json.RawMessage
 	}
-	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&response) != nil || !response.Ok {
+	if res.StatusCode != http.StatusOK || strict.Read(res.Body, 4<<20, &response) != nil || !response.Ok {
 		return nil, book.ErrDenied
 	}
 	var updates []event
@@ -96,7 +96,8 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 			return strings.TrimSuffix(string(b), "\n"), e
 		}
 	}
-	cursor := "forum:" + c.Project
+	c.botID, _, _ = strings.Cut(string(token), ":")
+	cursor := c.cursor()
 	offset := int64(0)
 	s, e := c.B.View(0)
 	if e != nil {
@@ -104,7 +105,16 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 	}
 	after := s.Signals[cursor].At
 	if after == 0 {
-		after = time.Now().UnixMilli()
+		if e = c.B.Change(0, "cursor", func(x *book.Tx) error {
+			if x.Signals[cursor].ID != "" {
+				return book.ErrDenied
+			}
+			after = x.At
+			x.Put(book.Signal{ID: cursor, At: after, Kind: "cursor", Ref: "0"})
+			return nil
+		}); e != nil {
+			return e
+		}
 	}
 	fmt.Sscan(s.Signals[cursor].Ref, &offset)
 	for ctx.Err() == nil {
@@ -113,6 +123,9 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 			return e
 		}
 		for _, v := range updates {
+			if v.ID < offset || v.ID <= 0 {
+				continue
+			}
 			u := v.update()
 			if u.Owner == c.Owner && u.Chat == c.Chat && (u.Topic == c.Intake || u.Topic == c.NeedsYou && u.Callback != "") {
 				if e = c.Receive(ctx, u); e != nil && e != book.ErrDenied {
@@ -127,8 +140,8 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 		}
 		sort.Slice(posts, func(i, j int) bool { return posts[i].Text < posts[j].Text })
 		for _, p := range posts {
-			key := fmt.Sprintf("post:%x", mac(cursor, fmt.Sprint(p.Topic, p.Text, p.Buttons)))
-			if p.Topic != c.Cockpit && s.Signals[key].ID != "" {
+			key := fmt.Sprintf("post:%x", mac(cursor, fmt.Sprintf("%d:%s", p.Topic, p.Fact)))
+			if s.Signals[key].ID != "" {
 				continue
 			}
 			data := map[string]any{"chat_id": c.Chat, "message_thread_id": p.Topic, "text": p.Text}
