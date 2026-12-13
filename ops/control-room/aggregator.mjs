@@ -29,6 +29,7 @@ import { areScopesDisjoint, normalizeScopePattern } from '../../board_pipeline/s
 import { isAllowedHost, isAllowedOrigin, isAllowedFetchSite, sanitizeTerminalText,
   SECURITY_HEADERS } from './origin-guard.mjs';
 import { killSwitchState } from './telegram-store.mjs';
+import { miniappHandler, miniappConfig } from './miniapp.mjs';
 import { telegramSurface } from './telegram-http.mjs';
 import { createNetHealthMonitor } from './net-health.mjs';
 import { createFinopsProvider } from './finops.mjs';
@@ -589,6 +590,8 @@ export function createControlRoomAggregator({
   now = () => Date.now(),
   ownerWriteToken = null,
   ownerActions = null,
+  miniapp = miniappConfig({}),
+  miniappPort = null,
   telegramPortToken = null,
   herdrPortToken = null,
   telegramDirectory = join(stateDir ?? defaultStateDir(), 'telegram-ops'),
@@ -612,6 +615,8 @@ export function createControlRoomAggregator({
   const attempts = new Map(); // key → последнее состояние попытки
   const sseClients = new Set();
   let httpServer = null;
+  let mobileServer = null;
+  const mobile = miniappHandler({ snapshot: opsSnapshot, now, config: miniapp });
   let sockServer = null;
   let lastSeq = 0;
   let reconcileNeeded = false;
@@ -701,30 +706,34 @@ export function createControlRoomAggregator({
     return { sessions: entries, dirty: entries.filter(e => !e.clean).length };
   }
 
-  async function buildSnapshot() {
+  // Telegram reads must not start legacy session clients, run financial
+  // collectors, or consume the desktop reconciliation flag.
+  let opsInFlight;
+  function opsSnapshot() {
+    return opsInFlight ??= buildSnapshot(true).finally(() => { opsInFlight = null; });
+  }
+
+  async function buildSnapshot(opsOnly = false) {
     const [board, threads, telemetry, fleetHosts, killSwitch, hilbertTelemetry] = await Promise.all([
       readBoardTasks(boardTasksProvider),
-      bbThreadsProvider().catch(() => []),
+      opsOnly ? [] : bbThreadsProvider().catch(() => []),
       readTelemetry().catch(() => null),
       readFleetHosts().catch(() => []),
       readKillSwitchState(killSwitchPath),
-      readHilbertTelemetry().catch(() => null)]);
+      opsOnly ? null : readHilbertTelemetry().catch(() => null)]);
     const tasks = board.tasks;
-    const net = netHealth ? await netHealth.snapshot().catch(() => null) : null;
-    const drift = branchDriftProvider
+    const net = !opsOnly && netHealth ? await netHealth.snapshot().catch(() => null) : null;
+    const drift = !opsOnly && branchDriftProvider
       ? await branchDriftProvider().catch(() => ({ driftDetected: null, error: true }))
       : null;
     const models = modelsProvider
       ? await Promise.resolve().then(() => modelsProvider())
         .catch(error => ({ ok: false, error: sanitizeTerminalText(error.message) }))
       : null;
-    const finops = effectiveFinopsProvider
+    const finops = !opsOnly && effectiveFinopsProvider
       ? await Promise.resolve().then(() => effectiveFinopsProvider({ telemetry, hilbertTelemetry }))
         .catch(error => ({ ok: false, error: sanitizeTerminalText(error.message) }))
       : null;
-    const scorecard = buildUnifiedScorecard({ telemetry, hilbertTelemetry, now });
-    const sessions = sessionHygiene(threads, tasks, attempts);
-    const shiva = shivaCounter(threads, tasks);
     const inputs = { events: ring, tasks, telemetryAttempts: telemetry?.attempts ?? [], threads, now };
     const { slots, trees } = await readControllerSlots({ ...inputs, registry: slotRegistryDir, stateDirs, projects, herdrDocsPath });
     // Prefer the current WAL to stale historical attempts or a lagging Board poll.
@@ -732,13 +741,25 @@ export function createControlRoomAggregator({
       slot.taskId === tree.taskId && (!tree.repoId || !slot.repo_id || tree.repoId === slot.repo_id)))];
     const fleetTelemetry = buildFleetTelemetry({ hosts: fleetHosts, telemetry, activeTrees });
     const boardExplorer = buildBoardExplorer(tasks, { projects });
+    const columns = buildBoardColumns(tasks, attempts, { projects });
+    columns.running = projectRunningCheckpoints(columns.running, activeTrees);
+    const telegramOps = telegram.snapshot(killSwitch === false && boardTasksProvider !== noBoardProvider &&
+      board.boardStatus.ok === true);
+    const base = {
+      ts: new Date(now()).toISOString(),
+      ownerWriteEnabled: telegram.configured ? telegramOps.capabilities.answers : legacyOwnerWriteEnabled,
+      telegramOps, killSwitch: killSwitch !== false, ...columns, boardStatus: board.boardStatus,
+      activeTrees, boardExplorer, telemetry, fleetTelemetry, models,
+    };
+    if (opsOnly) return base;
+    const scorecard = buildUnifiedScorecard({ telemetry, hilbertTelemetry, now });
+    const sessions = sessionHygiene(threads, tasks, attempts);
+    const shiva = shivaCounter(threads, tasks);
     const repoSlots = classifyRepoSlots(slots.length ? trees : activeTrees, { tasks, events: ring, threads });
     const adaptiveGates = buildAdaptiveGatesSummary({ attempts: telemetry?.attempts ?? [] });
     const reconciled = reconcileNeeded;
     reconcileNeeded = false;
 
-    const columns = buildBoardColumns(tasks, attempts, { projects });
-    columns.running = projectRunningCheckpoints(columns.running, activeTrees);
     const advisory = (id, kind, title, prompt, evidence, severity = 'info') => ({
       id, kind, severity, project: null, taskId: null, title, prompt,
       options: [], evidence, action: { type: 'review' },
@@ -808,34 +829,22 @@ export function createControlRoomAggregator({
         'A saved weekly evolution report has pending evidence for owner review.', weekly.evidence));
     }
     const needsYou = [...columns.needsYou, ...systemRows];
-    const telegramOps = telegram.snapshot(killSwitch === false && boardTasksProvider !== noBoardProvider &&
-      board.boardStatus.ok === true);
     return {
-      ts: new Date(now()).toISOString(),
+      ...base,
       reconcile: reconciled,
-      ownerWriteEnabled: telegram.configured ? telegramOps.capabilities.answers : legacyOwnerWriteEnabled,
       legacyOwnerWriteEnabled,
-      telegramOps,
-      killSwitch: killSwitch !== false,
-      ...columns,
       needsYou,
       needsYouCount: needsYou.length,
-      boardStatus: board.boardStatus,
       health: { board: board.boardStatus },
       sessions: { active: sessions.active, archivedCount: sessions.archived.length },
       shiva,
-      activeTrees,
       slots,
-      boardExplorer,
       repoSlots,
       adaptiveGates,
       branchDrift: drift,
       netHealth: net,
-      telemetry,
       hilbert_telemetry: hilbertTelemetry,
       scorecard,
-      fleetTelemetry,
-      models,
       finops,
       ...(skillCatalog ? { skillCatalog } : {}),
       eventsTail: ring.slice(-50),
@@ -1078,6 +1087,7 @@ export function createControlRoomAggregator({
       res.end(JSON.stringify({ error: 'forbidden_fetch_site' }));
       return;
     }
+    if (req.url.startsWith('/miniapp/') || req.url.startsWith('/api/miniapp/')) return mobile(req, res);
     if (url.pathname.startsWith('/api/telegram/')) return telegram.handle(req, res, url);
     if (req.url.startsWith('/api/attempt-artifacts/') || req.url === '/api/attempt-artifacts') {
       const reply = (status, body) => {
@@ -1117,7 +1127,8 @@ export function createControlRoomAggregator({
         res.end(JSON.stringify({ ok: true }));
       } else if (url.pathname === '/api/snapshot') {
         res.writeHead(200, jsonHeaders());
-        res.end(JSON.stringify(await snapshot()));
+        const read = req.headers['x-control-room-view'] === 'telegram-ops' ? opsSnapshot : snapshot;
+        res.end(JSON.stringify(await read()));
       } else if (url.pathname === '/api/events') {
         if (sseClients.size >= MAX_SSE_CLIENTS) {
           res.writeHead(503, jsonHeaders());
@@ -1198,11 +1209,16 @@ export function createControlRoomAggregator({
         });
       });
       await new Promise(resolve => httpServer.listen(port, host, resolve));
+      if (miniappPort !== null) {
+        mobileServer = createHttpServer({ requestTimeout: 15000, headersTimeout: 10000 }, mobile);
+        await new Promise((resolve, reject) => mobileServer.once('error', reject).listen(miniappPort, '127.0.0.1', resolve));
+      }
       return { port: httpServer.address().port, host };
     },
     async stop() {
       for (const res of sseClients) { try { res.end(); } catch { /* noop */ } }
       sseClients.clear();
+      if (mobileServer) await new Promise(resolve => mobileServer.close(resolve));
       if (httpServer) await new Promise(resolve => httpServer.close(resolve));
       if (sockServer) await new Promise(resolve => sockServer.close(resolve));
       telegram.close();
@@ -1210,6 +1226,7 @@ export function createControlRoomAggregator({
     snapshot,
     ingest,
     get port() { return httpServer?.address()?.port ?? port; },
+    get miniappPort() { return mobileServer?.address()?.port; },
     get clients() { return sseClients.size; },
     get ringSize() { return ring.length; },
   };
@@ -1287,6 +1304,9 @@ export function parseControlRoomArgs(argv, env = process.env) {
 }
 
 async function cli(argv) {
+  const miniapp = miniappConfig(process.env);
+  // Never pass the bot credential on to child processes.
+  delete process.env.TELEGRAM_BOT_TOKEN;
   const { values, workerStatePath, hilbertUsagePath, bigqueryBillingPath } = parseControlRoomArgs(argv);
   const port = values.port !== undefined ? Number(values.port)
     : Number(process.env.DF_CONTROL_ROOM_PORT ?? DEFAULT_PORT);
@@ -1308,7 +1328,7 @@ async function cli(argv) {
     ...projects.map(p => p.channel)].filter(c => typeof c === 'string').map(c => c.trim()).filter(Boolean))];
   const boardToken = await loadBoardToken(values['board-token']);
   const observeBoard = createBoardObserver({ boardUrl, token: boardToken, channels,
-    recentCompletions: Boolean(process.env.TELEGRAM_OPS_PORT_TOKEN) });
+    recentCompletions: Boolean(process.env.TELEGRAM_OPS_PORT_TOKEN || miniapp.token) });
   const driftRepos = await resolveDriftRepos(values['drift-repo']);
   const driftProvider = driftRepos.length
     ? createBranchDriftProvider(driftRepos,
@@ -1339,6 +1359,8 @@ async function cli(argv) {
     // write API остаётся fail-closed write_api_disabled даже с токеном.
     ownerWriteToken: values['owner-write-token'] ??
       process.env.DF_CONTROL_ROOM_WRITE_TOKEN ?? null,
+    miniapp,
+    miniappPort: process.env.DF_CONTROL_ROOM_MINIAPP_PORT ? Number(process.env.DF_CONTROL_ROOM_MINIAPP_PORT) : null,
     telegramPortToken: process.env.TELEGRAM_OPS_PORT_TOKEN,
     herdrPortToken: process.env.HERDR_OPS_PORT_TOKEN,
     telegramDirectory: process.env.DF_TELEGRAM_OPS_DIR,

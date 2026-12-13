@@ -1,4 +1,5 @@
 import { readSecureFile } from '../config.mjs';
+import { githubLink, publications, workerSource } from '../../control-room/telegram-policy.mjs';
 import { positive } from './config.mjs';
 import { escapeText, short } from './html-cards.mjs';
 import { boardRows } from './live-cockpit.mjs';
@@ -8,20 +9,20 @@ import { digest } from './state.mjs';
 const DAY = 86_400_000;
 const action = 'request_cutover';
 
-function astra(ctx) {
-  if (!ctx.config.astraFile) return [];
+function workerRuns(ctx) {
+  if (!ctx.config.runsFile) return [];
   try {
-    const doc = JSON.parse(readSecureFile(ctx.config.astraFile, 1024 * 1024));
-    if (doc.version === 2 && Array.isArray(doc.runs)) return doc.runs.filter(r => r?.source === 'astra');
+    const doc = JSON.parse(readSecureFile(ctx.config.runsFile, 1024 * 1024));
+    if (doc.version === 2 && Array.isArray(doc.runs)) return doc.runs.filter(r => workerSource(r?.source));
   } catch { /* Do not forward a path, private transcript or exception. */ }
-  ctx.log('astra_feed_unavailable');
+  ctx.log('runs_feed_unavailable');
   return [];
 }
 
 function release(ctx, raw, canonical) {
   if (!ctx.config.projects.includes(raw?.project) || raw.status !== 'completed'
-      || !['board', 'astra'].includes(raw.source)) return;
-  const isRun = raw.source === 'astra';
+      || (raw.source !== 'board' && !workerSource(raw.source))) return;
+  const isRun = workerSource(raw.source);
   if (isRun && (!token(raw.runId) || !token(raw.invocationId) || raw.invocationId !== raw.registeredInvocationId
       || raw.exitCode !== 0 || raw.turnCompleted !== true || raw.artifactsVerified !== true
       || raw.terminalFailure !== false || !hash(raw.artifactDigest))) return;
@@ -43,12 +44,17 @@ function release(ctx, raw, canonical) {
     && fields.every(k => typeof plan[k] === 'string' && !!plan[k] && short(plan[k], 128) === plan[k]
       && escapeText(plan[k]).length <= 240 && !plan[k].includes('[скрыто]'))
     && raw.planDigest === digest({ ...subject, sha: commit, plan });
+  const verified = !!commit && !!completedAt && raw.verified === true && (canonical || isRun);
+  const publication = verified && typeof raw.publication === 'string' && Object.hasOwn(publications, raw.publication)
+    ? raw.publication : null;
   return { key, subject, isRun, completedAt, sha: commit, title: short(raw.title, 136), metrics, tests,
+    summary: short(raw.summary, 160), takeaway: short(raw.takeaway, 120), publication,
+    githubUrl: verified ? githubLink(raw.githubUrl, commit) : null,
     artifact: isRun ? raw.artifactDigest : null, plan: validPlan ? plan : null,
     binding: canonical && validPlan ? { ...subject, sha: commit, target: plan.target, planDigest: raw.planDigest } : null };
 }
 
-function releases(ctx, s) {
+export function releases(ctx, s) {
   const entries = new Map();
   for (const task of s ? (boardRows(s, ctx.config.projects, 'completed') ?? []) : []) {
     const r = release(ctx, { project: task.project, taskId: task.id, title: task.title, status: 'completed',
@@ -56,7 +62,7 @@ function releases(ctx, s) {
     if (r) entries.set(r.key, r);
   }
   const canonical = new Set();
-  for (const [list, bound] of [[astra(ctx), false], [array(ops(s).releases), true]]) {
+  for (const [list, bound] of [[workerRuns(ctx), false], [array(ops(s).releases), true]]) {
     for (const raw of list) {
       const r = release(ctx, raw, bound);
       if (!r) continue;
@@ -79,29 +85,34 @@ function present(ctx, card, s) {
   const p = r.plan;
   const postponed = card.until > ctx.now();
   const writable = !postponed && r.binding && enabled(ctx, s, 'cutover');
-  const ref = r.subject.taskId ? '#' + r.subject.taskId : r.subject.runId;
   const rows = [];
   if (writable && !card.intent) rows.push([{ label: 'Запросить выкатку', action: 'cutover', style: 'primary' }]);
   rows.push([{ label: card.details ? '↩️ Кратко' : '🔍 Подробнее', action: 'details' }]);
   if (!card.intent) rows.at(-1).push(postponed
     ? { label: 'Вернуть', action: 'resume' } : { label: '⏸ Отложить', action: 'defer' });
   const status = card.intent ? intentStatus(card) : postponed ? '⏸ Отложено на сутки'
-    : r.conflict ? '🛑 Расхождение квитанций' : writable ? 'D-109 · запрос на выкатку через шлюз'
-    : p ? '🔐 Порт выкатки закрыт' : 'Нет подтверждённого плана выкатки';
-  const receipt = [p && `Изменение · ${p.change}`, p && `Проверка · ${p.smoke}`, p && `Откат · ${p.rollback}`,
-    r.sha ? `SHA · ${r.sha}` : 'SHA не передан', r.artifact && `Артефакт · ${r.artifact}`,
-    ...(r.tests.length ? r.tests : ['Квитанции тестов не переданы'])].filter(Boolean);
+    : r.conflict ? '🛑 Расхождение квитанций' : null;
+  const summary = r.summary || (/[а-яё]/i.test(p?.change) ? p.change : r.title) || 'Задача завершена';
+  const takeaway = r.metrics[0] || r.takeaway || (r.artifact ? 'Артефакты проверены'
+    : p ? 'Проверки пройдены · ' + r.tests.length : null);
+  const location = publications[r.publication] ?? (r.githubUrl?.includes('/tree/') ? 'Ветка на GitHub'
+    : r.githubUrl ? 'Коммит на GitHub' : p ? 'Сборка проверена' : r.isRun ? 'Запуск завершён' : 'Готово в Board');
+  const details = [p && p.change !== summary && 'Изменение · ' + p.change,
+    p && 'Проверка · ' + p.smoke, p && 'Откат · ' + p.rollback, ...r.metrics.slice(1)].filter(Boolean);
+  const proof = [r.sha && 'SHA · ' + r.sha.slice(0, 7),
+    r.artifact && takeaway !== 'Артефакты проверены' && 'Артефакты проверены', ...r.tests, card.previous];
+  // Only the separately bound cutover request may reach the approval port.
+  if (writable) proof.push('D-109 · для выпуска нужна отдельная подпись');
   // A historical read-only card can still be opened by nonce. It needs no
   // periodic rendering unless the feed changes, a gate is open or a timer runs.
   card.dormant = !postponed && !waiting(card) && (!r.binding || !!card.intent);
   ctx.state.present(card, {
-    title: `📦 ${r.subject.project} ${ref} · ${r.isRun ? 'Astra' : 'Board'}`, lead: r.title || 'Работа завершена',
-    lines: [r.metrics[0] ?? 'До / после · нет замеров',
-      `${r.sha?.slice(0, 10) ?? 'Без SHA'} · ${p?.target ?? 'цель не указана'} · прод не подтверждён`,
-      ...(card.details ? receipt.slice(0, 4) : [])],
+    title: '📦 ' + r.subject.project + (r.subject.taskId ? ' · #' + r.subject.taskId : ''),
+    lead: summary,
+    lines: [takeaway, r.conflict ? null : location, ...(card.details ? details : [])],
     clock: postponed ? { label: 'Вернётся', at: card.until } : null,
-    status, proof: [...receipt, ...r.metrics.slice(1), card.previous,
-      'D-109 · подтверждение запускается отдельно от выпуска'],
+    status, proof: [...(card.details ? [] : details), ...proof],
+    githubUrl: !r.conflict && githubLink(r.githubUrl, r.sha),
   }, rows, { guard: { binding: r.binding, revision: card.revision } });
 }
 

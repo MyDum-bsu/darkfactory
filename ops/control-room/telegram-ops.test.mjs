@@ -17,7 +17,7 @@ const H = value => createHash('sha256').update(JSON.stringify(value, (_, x) =>
   x && typeof x === 'object' && !Array.isArray(x)
     ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x)).digest('hex');
 const start = Date.UTC(2026, 10, 1, 12);
-const delay = 1_200_000;
+const delay = 300_000;
 const auth = 'synthetic-telegram', herdr = 'synthetic-herdr', legacy = 'synthetic-v1';
 const paths = { answers: '/api/telegram/owner-answer-port', cutover: '/api/telegram/cutover', intake: '/api/telegram/intake' };
 const receiptPath = '/api/telegram/receipts';
@@ -665,4 +665,32 @@ test('the v2 display gets recent completed work separately from open writer admi
   assert.deepEqual(admission.tasks.map(t => t.state), ['claimed']);
   const open = { channel: 'alpha', limit: '500' };
   assert.deepEqual(calls, [open, { channel: 'alpha', state: 'completed', latest: 'true', limit: '50' }, open]);
+});
+
+test('D-115 skips delivery only for the enrolled zero-cost technical recommendation', async t => {
+  const audit = { basis: question.policy.basis, policy: 'D-115' };
+  for (const [kind, cost, expected] of [['routing', 0, 'rejected'], ['technical', 1, 'rejected'], ['technical', 0, 'applied']]) {
+    const q = { ...question, kind, policy: { ...question.policy, max_cost_cents: cost } };
+    const f = await setup(t, { ...doc, questions: [{ ...row, question: q, digest: H(q) }] });
+    const c = await f.serve();
+    const payload = { expectedDigest: H(q), defaultAudit: audit };
+    const wrong = answer({ ...payload, choice: 'hold' }, 'owner_twin');
+    bound(await c.post(wrong), wrong, 'rejected');
+    const request = answer(payload, 'owner_twin');
+    bound(await c.post(request), request, expected);
+  }
+});
+
+test('verified worker releases admit only safe publication metadata bound to the release commit', async t => {
+  const worker = { ...release, source: 'worker', runId: 'r1', invocationId: 'i1', registeredInvocationId: 'i1',
+    exitCode: 0, turnCompleted: true, artifactsVerified: true, terminalFailure: false, artifactDigest: H('artifact'),
+    publication: 'github_branch', githubUrl: 'https://github.com/example/demo/commit/' + sha,
+    summary: 'Добавлена проверка очереди', takeaway: 'Сбой виден сразу' };
+  const f = await setup(t, { ...doc, releases: [worker] });
+  for (const patch of [{ publication: 'prod' }, { githubUrl: worker.githubUrl + '?key=1' },
+    { githubUrl: worker.githubUrl.replace(sha, 'f'.repeat(40)) }, { exitCode: 1 }, { summary: 'token=test' }]) {
+    assert.throws(() => f.store.publish({ ...doc, revision: 2, releases: [{ ...worker, ...patch }] }), /invalid_authority/);
+  }
+  const c = await f.serve();
+  assert.deepEqual((await c.snapshot()).telegramOps.releases, [worker]);
 });

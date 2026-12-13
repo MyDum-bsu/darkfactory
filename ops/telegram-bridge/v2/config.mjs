@@ -95,15 +95,18 @@ export function loadOpsConfig(source) {
     const u = new URL(base.TELEGRAM_ASR_URL);
     requireConfig(!u.search && !u.hash && typeof asrModel === 'string' && /^[\w./:-]{1,120}$/.test(asrModel));
   }
-  const astraFile = source.TELEGRAM_OPS_ASTRA_FILE;
-  requireConfig(astraFile === undefined || isAbsolute(astraFile));
-  const quiet = source.TELEGRAM_OPS_QUIET_HOURS;
-  requireConfig(!quiet || /^(?:[01]\d|2[0-3])-(?:[01]\d|2[0-3])$/.test(quiet) && quiet.slice(0, 2) !== quiet.slice(3));
+  const runsFile = source.TELEGRAM_OPS_RUNS_FILE ?? source.TELEGRAM_OPS_ASTRA_FILE; // Deprecated alias.
+  requireConfig(runsFile === undefined || isAbsolute(runsFile));
+  const miniappUrl = source.TELEGRAM_OPS_MINIAPP_URL;
+  if (miniappUrl !== undefined) {
+    requireConfig(typeof miniappUrl === 'string' && /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?\/[a-zA-Z0-9_/-]*$/.test(miniappUrl)
+      && URL.canParse(miniappUrl) && new URL(miniappUrl).href === miniappUrl);
+  }
   const emoji = { applied: source.TELEGRAM_REACTION_APPLIED_ID, blocked: source.TELEGRAM_REACTION_BLOCKED_ID };
   requireConfig(Object.values(emoji).every(id => id === undefined || /^[1-9]\d{0,19}$/.test(id)));
   const cockpitUrl = source.TELEGRAM_OPS_COCKPIT_URL;
   // Only a pre-authorized Serve root. No auth parameters or action paths.
   requireConfig(cockpitUrl === undefined || /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\/$/.test(cockpitUrl));
-  return { ...base, username, projects, topics, writes, portToken, astraFile, emoji, asrModel, cockpitUrl,
-    asrToken: secret(source.TELEGRAM_ASR_TOKEN), quiet: quiet ? quiet.split('-').map(Number) : null };
+  return { ...base, username, projects, topics, writes, portToken, runsFile, miniappUrl, emoji, asrModel, cockpitUrl,
+    asrToken: secret(source.TELEGRAM_ASR_TOKEN), quiet: null };
 }

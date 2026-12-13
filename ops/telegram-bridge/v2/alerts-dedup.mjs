@@ -12,7 +12,7 @@ const kinds = {
   high_rework_rate: ['Много доработок', 'Сверьте причины непройденных проверок'],
 };
 
-function fleetAlerts(fleet) {
+export function fleetAlerts(fleet) {
   return array(fleet?.anomalies).filter(a => Object.hasOwn(kinds, a?.kind)
     && (!a.host || token(a.host)) && ['bad', 'warn'].includes(a.severity)).map(a => {
     const [title, next] = kinds[a.kind];

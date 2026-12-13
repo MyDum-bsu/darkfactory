@@ -33,6 +33,7 @@
     "security:watch": "node ops/security-watch/security-watch.mjs"
   },
   "dependencies": {
+    "@twa-dev/sdk": "8.0.2",
     "yaml": "2.9.1"
   },
   "devDependencies": {

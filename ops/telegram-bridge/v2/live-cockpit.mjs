@@ -60,13 +60,13 @@ function view(ctx, s) {
     lines: [short(flows.join('  /  '), 72),
       `L1   ${stages(s, active, 'l1_local')}`, `L2   ${stages(s, active, 'l2_critic')}`,
       `Узлы ${health} · диск ${percent(disks.reduce((max, p) => Math.max(max, p), -1))}`,
-      `Квоты · пик ${quota} · SHA ${sha(last?.sha) ? last.sha.slice(0, 9) : '—'}`],
+      `Квоты · пик ${quota}`],
     status: ['answers', 'intake', 'cutover'].some(k => enabled(ctx, s, k)) ? null : '🔎 Только чтение',
     proof: [
       ...hosts.slice(0, 12).map(h => `${h.stale ? '⚪' : h.alerts?.length ? '🟠' : '·'} ${h.host} · ${h.stale ? 'устарело' : 'диск ' + percent(h.diskPct) + ' · ОЗУ ' + percent(h.memPct)}`),
       ...quotas.slice(0, 8).map(m => `Квота · ${short(m.id, 42)} · ${percent(m.quotaPct)}`),
       ...array(active).slice(0, 16).map(t => `${t.project} #${short(t.id, 16)} · ${short(t.title, 94)}`),
-      last && `${last.project} · ${last.sha}`,
+      sha(last?.sha) && `${last.project} · SHA ${last.sha.slice(0, 7)}`,
     ],
   };
 }
@@ -85,5 +85,5 @@ export function projectCockpit(ctx, snapshot) {
     if (snapshot) card.asOf = Date.parse(snapshot.ts);
   }
   if (card.asOf) content.clock = { label: snapshot ? 'Снимок' : 'Последний снимок', at: card.asOf };
-  ctx.state.present(card, content, [], { pin: true });
+  ctx.state.present(card, content, [[{ label: '📄 HTML-срез', action: 'html' }]], { pin: true });
 }

@@ -44,7 +44,7 @@ export function createPorts({ config, signal, log, now }) {
   return {
     async snapshot() {
       try {
-        const s = await json(url('snapshot'), {}, signal, 16 * 1024 * 1024);
+        const s = await json(url('snapshot'), { headers: { 'x-control-room-view': 'telegram-ops' } }, signal, 16 * 1024 * 1024);
         const age = now() - Date.parse(s.ts);
         if (s.boardStatus?.ok === true && age >= -5000 && age <= 45_000) return s;
       } catch { /* One degraded view covers malformed, stale and offline snapshots. */ }

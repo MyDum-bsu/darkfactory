@@ -80,8 +80,13 @@ export function openState(path, config) {
       }
       const text = render(view);
       const markup = keyboard(rows, card.nonce);
-      if (card.kind === 'cockpit' && config.cockpitUrl) {
-        markup.inline_keyboard.push([{ text: 'Открыть Control Room ↗', url: config.cockpitUrl }]);
+      if (card.kind === 'shipped' && view.githubUrl) {
+        markup.inline_keyboard.push([{ text: 'Открыть на GitHub ↗', url: view.githubUrl }]);
+      }
+      if (card.kind === 'cockpit' && config.miniappUrl) {
+        markup.inline_keyboard.unshift([{ text: '📱 Control Room', web_app: { url: config.miniappUrl } }]);
+      } else if (card.kind === 'cockpit' && config.cockpitUrl) {
+        markup.inline_keyboard.unshift([{ text: 'Открыть Control Room ↗', url: config.cockpitUrl }]);
       }
       card.message = { text, parse_mode: 'HTML', reply_markup: markup, link_preview_options: { is_disabled: true } };
       card.desired = digest(card.message);

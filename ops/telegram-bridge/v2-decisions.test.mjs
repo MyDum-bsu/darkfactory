@@ -52,7 +52,7 @@ test('a full poll batch cannot overtake an owner answer queued at the deadline',
   assert.equal(writes(f)[0].body.actor, 'owner');
 });
 
-test('a projection at 19:59 schedules the exact deadline even without a restart', async t => {
+test('a projection at 04:59 schedules the exact deadline even without a restart', async t => {
   const f = await fixture(t);
   await show(f);
   await f.step(1200);
@@ -79,7 +79,7 @@ test('degraded snapshots revoke buttons and a fresh offer requires a new confirm
   assert.equal(card.offered.at, f.now());
 });
 
-test('a silent read-only card needs a fresh notifying send before D-108 gets its full 20 minutes', async t => {
+test('a silent read-only card needs a fresh notifying send before D-108 gets its full 5 minutes', async t => {
   const f = await fixture(t);
   const caps = f.snapshot.telegramOps.capabilities;
   caps.answers = false;
@@ -89,7 +89,7 @@ test('a silent read-only card needs a fresh notifying send before D-108 gets its
   caps.answers = true;
   f.intercept = ({ method }, reply) => {
     if (method !== 'sendMessage') return;
-    reply({ ok: false, error_code: 429, parameters: { retry_after: 1201 } }, 429);
+    reply({ ok: false, error_code: 429, parameters: { retry_after: 301 } }, 429);
     return true;
   };
   await f.step(15_000);
@@ -108,7 +108,7 @@ test('a silent read-only card needs a fresh notifying send before D-108 gets its
   const deliveredAt = f.now();
   assert.notEqual(live.message_id, locked.message_id);
   assert.equal(live.disable_notification, false);
-  assert.match(live.text, /через 20 мин после доставки/);
+  assert.match(live.text, /через 5 мин после доставки/);
   assert.equal(f.ctx.state.card(pending.key).offered.mid, live.message_id);
   f.tap(locked, button(live, 'Ждать'));
   await f.step(DEFAULT_MS - 1);
@@ -252,7 +252,7 @@ test('D-108 starts at confirmed delivery, countdown is native, restart keeps the
     basis: 'Профиль без доплат', policy: 'D-108' });
   await f.step(1200);
   assert.match(f.message('decisions').text, /owner_twin · D-108/);
-  assert.match(f.message('decisions').text, /Доставка 10:03 UTC · автовыбор 10:23 UTC/);
+  assert.match(f.message('decisions').text, /Доставка 10:03 UTC · автовыбор 10:08 UTC/);
   f.restart();
   await f.step(DEFAULT_MS);
   assert.equal(writes(f).length, 1);
@@ -356,12 +356,12 @@ test('Herdr resolves the same card and a legacy row is useful but read-only', as
   assert.deepEqual(readonly.reply_markup.inline_keyboard, []);
 });
 
-test('TTL at or below 20 minutes stays manual through repeated snapshots without countdown churn', async t => {
+test('TTL at or below 5 minutes stays manual through repeated snapshots without countdown churn', async t => {
   const f = await fixture(t);
   const row = question(f, { expires_at: f.now() + DEFAULT_MS });
   const m = await show(f, row);
   assert.match(m.text, /Только ваш выбор/);
-  assert.doesNotMatch(m.text, /автовыбор|D-108|через 20 мин/);
+  assert.doesNotMatch(m.text, /автовыбор|D-108|через 5 мин/);
   for (let i = 0; i < 8; i++) await f.step(16_000);
   assert.equal(f.all('editMessageText').filter(c => c.body.message_id === m.message_id).length, 0);
   await f.step(DEFAULT_MS);
@@ -384,7 +384,7 @@ test('a digest drift without a version bump locks the card, a new version starts
   assert.notEqual(button(changed, 'Ждать').callback_data, button(old, 'Ждать').callback_data);
   f.tap(old, button(old, 'Ждать'));
   await f.step();
-  await f.step(18 * 60_000);
+  await f.step(4 * 60_000);
   assert.equal(writes(f).length, 0);
   f.tap(changed, button(changed, 'Отложить'));
   await f.step();
@@ -525,4 +525,53 @@ test('simulated Herdr wins after revalidation, persistent server receipt survive
   assert.equal(writes(f).length, 1);
   assert.match(f.message('decisions').text, /Другой ответ принят/);
   assert.deepEqual(server.prepare('SELECT choice FROM resolutions').all().map(r => r.choice), ['wait']);
+});
+
+test('D-115 technical defaults are audited immediately without a post, including after restart', async t => {
+  assert.equal(DEFAULT_MS, 300_000);
+  const f = await fixture(t);
+  f.snapshot.telegramOps.questions = [question(f, { kind: 'technical' })];
+  await f.step(0);
+  assert.equal(f.message('decisions'), undefined);
+  assert.equal(writes(f).length, 1);
+  const { actor, payload } = writes(f)[0].body;
+  assert.equal(actor, 'owner_twin');
+  assert.equal(payload.choice, 'wait');
+  assert.deepEqual(payload.defaultAudit, { policy: 'D-115', basis: 'Профиль без доплат' });
+  assert.ok(f.events.includes('technical_default_applied'));
+  f.restart();
+  await f.step(DEFAULT_MS);
+  assert.equal(f.message('decisions'), undefined);
+  assert.equal(writes(f).length, 1);
+});
+
+test('technical labels cannot override revocation or a Red Stop', async t => {
+  const f = await fixture(t);
+  f.snapshot.telegramOps.capabilities.defaults = false;
+  f.snapshot.telegramOps.questions = [question(f, { kind: 'technical' })];
+  await f.step(0);
+  assert.equal(f.message('decisions'), undefined);
+  assert.equal(writes(f).length, 0);
+  f.snapshot.telegramOps.capabilities.defaults = true;
+  f.snapshot.telegramOps.questions = [question(f, { kind: 'technical', prompt: 'git push main' }, { version: 2 })];
+  await f.step(16_000);
+  assert.match(f.message('decisions').text, /Red Stop/);
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 0);
+});
+
+test('a timer offered under the previous policy must be reissued before the shorter deadline', async t => {
+  const f = await fixture(t);
+  await show(f);
+  const [old] = f.ctx.state.active('decision');
+  old.offered.binding = digest({ bound: old.decision.bound, automatic: true });
+  f.ctx.state.save(old);
+  f.restart();
+  await f.step(DEFAULT_MS + 1);
+  const fresh = f.ctx.state.card(old.key);
+  assert.equal(writes(f).length, 0);
+  assert.notEqual(fresh.mid, old.mid);
+  assert.equal(fresh.offered.at, f.now());
+  await f.step(DEFAULT_MS);
+  assert.equal(writes(f).length, 1);
 });

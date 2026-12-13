@@ -1,0 +1,48 @@
+:root {
+  color-scheme: dark;
+  --accent: #86dbb5;
+  background: #16181b;
+  color: #eff1f3;
+  font: 16px/1.4 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body { max-width: 720px; margin: auto; padding: max(20px, env(safe-area-inset-top)) 16px 48px; overflow-wrap: anywhere }
+header, summary, li { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+h1, dd { font-size: 1.55rem; letter-spacing: -.035em; font-weight: 650; margin: 0 }
+small, dt, p { color: #b4bbc4; font-size: .84rem }
+p { margin: 0 0 14px }
+.stamp { margin: 4px 0 16px }
+.ok { color: #86dbb5 }
+.warn { color: #f6bf74 }
+.bad { color: #ff9990 }
+button, summary { cursor: pointer; touch-action: manipulation; min-height: 46px }
+button {
+  background: #33373d; color: inherit; border: 0; border-radius: 12px; padding: 0 15px;
+  font: inherit; box-shadow: inset 0 1px #ffffff24, inset 0 -1px #101214, 0 2px 5px #10111470;
+  transition: transform 120ms ease-out;
+}
+button:active { transform: translateY(1px) scale(.98) }
+button:disabled { opacity: .65; cursor: wait }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+dl {
+  display: grid; grid-template-columns: repeat(3, 1fr); background: #26292d; padding: 16px 0;
+  box-shadow: inset 0 1px #ffffff12; border-radius: 16px; margin: 12px 0 20px;
+}
+dl div { display: grid; align-content: space-between; text-align: center; gap: 3px }
+dl div + div { border-left: 1px solid #414449 }
+details { border-top: 1px solid #373b40 }
+summary { list-style: none; padding: 14px 2px; font-weight: 620 }
+summary::-webkit-details-marker { display: none }
+summary small { margin-left: auto; font-weight: 500 }
+summary::after {
+  content: ''; width: 7px; height: 7px; margin: 0 5px 4px 2px;
+  border: solid #b4bbc4; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+details[open] summary::after { transform: rotate(225deg); margin-bottom: -4px }
+ul { list-style: none; padding: 0; margin: -6px 0 12px }
+li { padding: 9px 2px; align-items: baseline }
+li small { max-width: 56%; text-align: right; flex-shrink: 0 }
+progress { width: 25%; height: 8px; align-self: center; margin-left: auto; accent-color: var(--accent) }
+progress + small { width: 4ch }
+@media (prefers-reduced-motion: reduce) { button { transition: none } }

@@ -5,6 +5,7 @@ import { ASTRA_MODEL } from '../../board_pipeline/astra-responses.mjs';
 import { isApprovedWorker } from '../../board_pipeline/run-adaptive.mjs';
 import { scopeEntry, checkScopeFence } from '../../board_pipeline/scope-fence.mjs';
 import { retiredModelViolation } from '../../board_pipeline/model-retirement.mjs';
+import { DEFAULT_MS, decisionKinds, technicalDefault, workerSource, githubLink, publications } from './telegram-policy.mjs';
 
 export { digest };
 export const operations = new Map([
@@ -18,7 +19,6 @@ export const token = x => typeof x === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9.:_-]{
 const projectId = x => typeof x === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(x);
 const positive = x => Number.isSafeInteger(x) && x > 0;
 const DAY = 86_400_000;
-const DELAY = 1_200_000;
 const records = x => x && typeof x === 'object' && !Array.isArray(x);
 const exact = (x, fields) => records(x) && fields.length === Object.keys(x).length &&
   fields.every(k => Object.hasOwn(x, k));
@@ -80,7 +80,7 @@ function operational(row, policy, now) {
   if (!exact(q, ['schema', 'kind', 'question_id', 'task_id', 'attempt_id', 'epoch', 'respondent', 'created_at',
     'expires_at', 'checkpoint', 'prompt', 'evidence', 'options', 'recommend', 'policy']) ||
       q.schema !== 'darkfactory.operational.v1' || row.digest !== digest(q) ||
-      !['routing', 'split', 'requeue', 'sequencing', 'triage'].includes(q.kind) ||
+      !decisionKinds.includes(q.kind) ||
       ![q.question_id, q.task_id, q.attempt_id].every(token) || !positive(q.epoch) || q.respondent !== 'owner' ||
       !positive(q.created_at) || q.created_at > now + 5000 || !positive(q.expires_at) ||
       q.expires_at <= q.created_at || q.expires_at - q.created_at > DAY || !checkpoint(q.checkpoint) ||
@@ -100,9 +100,16 @@ export const subject = r => r.taskId !== undefined ? { project: r.project, taskI
   : { project: r.project, runId: r.runId, invocationId: r.invocationId };
 
 function release(r, now) {
-  if (!records(r) || !['board', 'astra'].includes(r.source)) return false;
+  if (!records(r) || (r.source !== 'board' && !workerSource(r.source))) return false;
   const fields = ['source', 'project', 'status', 'completedAt', 'title', 'sha', 'verified', 'metrics', 'tests', 'plan', 'planDigest'];
-  if (r.source === 'astra') {
+  for (const field of ['summary', 'takeaway', 'publication', 'githubUrl']) {
+    if (Object.hasOwn(r, field)) fields.push(field);
+  }
+  if ((r.summary !== undefined && !plain(r.summary, 160)) ||
+      (r.takeaway !== undefined && !plain(r.takeaway, 120)) ||
+      (r.publication !== undefined && (typeof r.publication !== 'string' || !Object.hasOwn(publications, r.publication))) ||
+      (r.githubUrl !== undefined && !githubLink(r.githubUrl, r.sha))) return false;
+  if (workerSource(r.source)) {
     fields.push('runId', 'invocationId', 'registeredInvocationId', 'exitCode', 'turnCompleted',
       'artifactsVerified', 'terminalFailure', 'artifactDigest');
     if (!token(r.runId) || !token(r.invocationId) || r.invocationId !== r.registeredInvocationId ||
@@ -186,9 +193,12 @@ function answer(doc, request, now, client) {
   if (twin) {
     const a = p.defaultAudit;
     if (client !== 'telegram' || !doc.capabilities.defaults || q.policy.delegation !== 'D-108' ||
-        p.choice !== q.recommend || !exact(a, ['deliveredAt', 'dueAt', 'basis', 'policy']) ||
-        a.policy !== 'D-108' || a.basis !== q.policy.basis || !positive(a.deliveredAt) ||
-        a.deliveredAt < q.created_at || a.dueAt !== a.deliveredAt + DELAY || a.dueAt >= q.expires_at ||
+        p.choice !== q.recommend || a?.basis !== q.policy.basis) return rejected;
+    if (technicalDefault(q)) {
+      if (!exact(a, ['policy', 'basis']) || a.policy !== 'D-115') return rejected;
+    } else if (!exact(a, ['deliveredAt', 'dueAt', 'basis', 'policy']) ||
+        a.policy !== 'D-108' || !positive(a.deliveredAt) ||
+        a.deliveredAt < q.created_at || a.dueAt !== a.deliveredAt + DEFAULT_MS || a.dueAt >= q.expires_at ||
         a.dueAt > request.requestedAt || a.dueAt > now) return rejected;
   }
   return { status: 'applied', domain: key };

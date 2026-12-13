@@ -15,7 +15,7 @@ test('the optional cockpit URL accepts a private Serve root only and never becom
   const b = f.message('cockpit').reply_markup.inline_keyboard.flat()[0];
   assert.equal(b.url, url);
   assert.equal(b.callback_data, undefined);
-  assert.equal(f.ctx.state.card('cockpit').nonce, null);
+  assert.deepEqual(f.ctx.state.card('cockpit').actions, ['html']);
 });
 
 function cockpit(f) {
@@ -46,7 +46,7 @@ test('one cockpit and pin, authenticated updates, no churn, scoped metrics and n
   assert.match(m.text, /L1 ▰{8} 2\/2/);
   assert.match(m.text, /L2 ▰{4}▱{4} 1\/2 · 🔴 1/);
   assert.match(m.text, /диск 74%/);
-  assert.match(m.text, /22%.*bbbbbbbbb/);
+  assert.match(m.text, /22%[\s\S]*SHA bbbbbbb/);
   assert.doesNotMatch(m.text, /NEVER_RENDER|hilbert|Personal|<i>|\*/);
   assert.ok(m.disable_notification);
   await f.step();

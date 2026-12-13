@@ -47,15 +47,6 @@ export function recoverReply(ctx, message) {
 export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
   const api = new TelegramApi(config.token, { fetchImpl, retry: false });
   const chat_id = config.groupChatId;
-  const clock = new Intl.DateTimeFormat('en-GB', {
-    timeZone: config.TELEGRAM_DIGEST_TZ ?? 'UTC', hourCycle: 'h23', hour: '2-digit',
-  });
-  function quiet() {
-    if (!config.quiet) return false;
-    const [a, b] = config.quiet;
-    const h = Number(clock.format(now()));
-    return a < b ? h >= a && h < b : h >= a || h < b;
-  }
   function paused() { return Math.max(0, (state.get('retryAt') ?? 0) - now()); }
   async function call(method, payload) {
     if (paused()) throw Object.assign(new Error('rate limited'), { retryAfter: paused() });
@@ -98,15 +89,57 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
     catch { log('callback_ack_unavailable'); }
   }
 
+  function forumMessage(card) {
+    if (card.kind !== 'cockpit') return card.message;
+    // Telegram only accepts inline web_app in DMs. In a supergroup launch
+    // the same Main Mini App registered in BotFather via its native link.
+    const message = structuredClone(card.message);
+    for (const button of message.reply_markup.inline_keyboard.flat()) {
+      if (!button.web_app) continue;
+      delete button.web_app;
+      button.url = 'https://t.me/' + config.username + '?startapp';
+    }
+    return message;
+  }
+
+  function writeBudget(t) {
+    const recent = (state.get('writes') ?? []).filter(at => at > t - 60_000);
+    if (signal?.aborted || paused() || recent.length >= 16 || t - recent.at(-1) < 1100) return null;
+    return recent;
+  }
+
+  async function document(makeContent) {
+    const t = now();
+    const recent = writeBudget(t);
+    if (!recent || state.get('documentUntil') > t) return 'limit';
+    // Reserve before any I/O. An ambiguous send must not be retried.
+    state.set('documentUntil', t + 60_000);
+    try {
+      const content = await makeContent();
+      if (!content || signal?.aborted) return 'unavailable';
+      state.set('documentUntil', now() + 60_000);
+      state.set('writes', [...recent, now()]);
+      const thread = config.topics.cockpit;
+      const sent = await call('sendDocument', { chat_id, message_thread_id: thread,
+        document: { content, contentType: 'text/html', filename: 'control-room-snapshot.html' } });
+      if (!ownMessage(sent, config, { thread }) || !sent.document?.file_id) throw Error('unbound document');
+      return 'sent';
+    } catch (e) {
+      if (e.code === 'telegram_unauthorized') throw e;
+      log('document_unconfirmed');
+      return 'unavailable';
+    }
+  }
+
   // Do not queue a series of intermediate edits. Pick the latest projection
   // at send time and leave headroom below the group rate limit across restarts.
   async function flush() {
     if (signal?.aborted) return;
     const t = now();
-    const recent = (state.get('writes') ?? []).filter(at => at > t - 60_000);
-    if (paused() || recent.length >= 16 || t - recent.at(-1) < 1100) return;
+    const recent = writeBudget(t);
+    if (!recent) return;
     const card = state.dirty()
-      .filter(c => !(c.retryAt > t) && (c.mid || c.kind !== 'shipped' || !quiet()))
+      .filter(c => !(c.retryAt > t))
       .sort((a, b) => priority[a.kind] - priority[b.kind])[0];
     if (!card) return;
     state.set('writes', [...recent, t]);
@@ -127,8 +160,8 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
       } else {
         const sent = create
           ? await call('sendMessage', { chat_id, message_thread_id: card.thread,
-            disable_notification: card.silent, ...card.message })
-          : await call('editMessageText', { chat_id, message_id: card.mid, ...card.message });
+            disable_notification: card.silent, ...forumMessage(card) })
+          : await call('editMessageText', { chat_id, message_id: card.mid, ...forumMessage(card) });
         const bound = create ? ownMessage(sent, config, card) && sent.message_id !== card.previousMid
           : editReceipt(sent, config, card);
         if (!bound) throw new Error('unbound Telegram receipt');
@@ -158,6 +191,6 @@ export function createDelivery({ config, state, now, signal, fetchImpl, log }) {
     state.save(card);
     return card;
   }
-  return { call, flush, verify, react, toast, paused,
+  return { call, document, flush, verify, react, toast, paused,
     download: path => api.download(path, signal, 20 * 1024 * 1024) };
 }

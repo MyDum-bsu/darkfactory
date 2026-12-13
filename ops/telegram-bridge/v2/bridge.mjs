@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createDelivery, inForum, ownMessage, recoverReply } from './delivery.mjs';
 import { createPorts } from './ports.mjs';
 import { projectAlerts } from './alerts-dedup.mjs';
+import { renderSnapshotHtml } from './html-report.mjs';
 import { projectCockpit } from './live-cockpit.mjs';
 import { answer, DEFAULT_MS, projectDecisions } from './needs-you-v2.mjs';
 import { intake, intakeChoice, intakeTopic, projectIntake } from './intake-router.mjs';
@@ -10,18 +11,34 @@ import { projectShipped, shippedChoice } from './shipped-notifier.mjs';
 const handlers = { decision: answer, intake: intakeChoice, shipped: shippedChoice };
 const owner = (ctx, user) => user?.id === ctx.config.ownerId && user.is_bot === false;
 
+function sendHtml(ctx) {
+  return ctx.tg.document(async () => {
+    const snapshot = await ctx.ports.snapshot();
+    return snapshot && renderSnapshotHtml(ctx, snapshot);
+  });
+}
+
 async function callback(ctx, q) {
   const m = q.message;
   if (!owner(ctx, q.from) || !inForum(m, ctx.config) || typeof q.id !== 'string' || q.inline_message_id) return false;
   const match = typeof q.data === 'string' && /^v2\.([\w-]{22})\.(0|[1-9]\d?)$/.exec(q.data);
   const card = match && ctx.state.byNonce(match[1]);
+  const action = card?.actions?.[match[2]];
+  const html = card?.kind === 'cockpit' && action === 'html';
   if (!card || !ownMessage(m, ctx.config, card) || card.mid !== m.message_id || card.done
-      || !card.binding || card.shownBinding !== card.binding || !card.actions[match[2]]
-      || !handlers[card.kind]?.(ctx, card, card.actions[match[2]])) {
+      || !card.binding || card.shownBinding !== card.binding || !action
+      || (!html && !handlers[card.kind]?.(ctx, card, action))) {
     await ctx.tg.toast(q.id, '🛑 Недоступно или уже принято');
     return false;
   }
-  await ctx.tg.toast(q.id, card.intent ? '👀 Принято на сверку' : '✅ Принято');
+  if (html) {
+    const result = await sendHtml(ctx);
+    await ctx.tg.toast(q.id, result === 'sent' ? '' : result === 'limit'
+      ? 'Лимит отправки. Повторите через минуту' : 'Не удалось подтвердить отправку');
+    return false;
+  }
+  const decision = card.kind === 'decision' || (card.kind === 'shipped' && action === 'cutover');
+  await ctx.tg.toast(q.id, decision ? '👀 Принято на сверку' : '');
   return true;
 }
 
@@ -31,6 +48,11 @@ async function handle(ctx, update) {
   if (!owner(ctx, m?.from) || !inForum(m, ctx.config)
       || m.date < Math.floor(ctx.state.get('since') / 1000) || m.edit_date
       || (m.voice ? m.text !== undefined : typeof m.text !== 'string')) return false;
+  if (m.text === '/html' || m.text?.toLowerCase() === '/html@' + ctx.config.username) {
+    const result = await sendHtml(ctx);
+    await ctx.tg.react(m.message_id, result === 'sent' ? 'applied' : 'blocked');
+    return false;
+  }
   if (m.text === '/recover') {
     const matched = recoverReply(ctx, m);
     await ctx.tg.react(m.message_id, matched ? 'applied' : 'blocked');

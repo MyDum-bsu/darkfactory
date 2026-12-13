@@ -17,6 +17,7 @@ export function clean(value) {
     .replace(/<\/?(?:b|i|em|u|s|a|ins|del|span|strong|strike|code|pre|blockquote|tg-[\w-]+)(?:\s[^<>]*)?>/gi, '')
     .replace(/(^|[\s(&])(\*{1,2})([^\s*][^*\n]*?)\2(?=$|[\s.,!?&)])/gu, '$1$3')
     .replaceAll('`', '')
+    .replace(/[a-f0-9]{40,}/gi, '[скрыто]')
     .replace(/(?:\bBearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '[скрыто]')
     .replace(/\b\d{5,}:[a-zA-Z0-9_-]{12,}\b|\b(?:gh[pousr]_|sk-|github_pat_)[\w-]{12,}/g, '[скрыто]')
     .replace(/https?:\/\/[^\s]+|[\w.+-]{1,128}@[\w.-]+\.\w+|\/(?:home|Users)\/[^\s/]+/gi, '[скрыто]')
