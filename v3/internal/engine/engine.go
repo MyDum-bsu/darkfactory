@@ -48,6 +48,7 @@ type Engine struct {
 	Adapter     runtime.Adapter
 	Transport   release.Transport
 	integration sync.Mutex
+	register    sync.Mutex
 	active      sync.Map
 }
 
@@ -294,6 +295,18 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 
 var errQuota = errors.New("quota unavailable")
 
+// Concurrent additions enumerate and modify the same Git worktree registry.
+// Serialize that operation per repository. Each checkout runs independently.
+func (a *attempt) registerTree(tree, main string) error {
+	a.register.Lock()
+	defer a.register.Unlock()
+	if err := a.fence(); err != nil {
+		return err
+	}
+	_, err := runtime.Git(a.Repo, "worktree", "add", "-b", a.t.Branch, tree, main)
+	return err
+}
+
 func (a *attempt) prepare(s book.State) error {
 	main, err := runtime.Git(a.Repo, "rev-parse", "refs/heads/"+a.baseBranch())
 	if err != nil {
@@ -315,7 +328,7 @@ func (a *attempt) prepare(s book.State) error {
 	}
 	tree := filepath.Join(a.Root, a.t.ID)
 	if a.t.Worktree == "" {
-		if _, err = runtime.Git(a.Repo, "worktree", "add", "-b", a.t.Branch, tree, main); err != nil {
+		if err = a.registerTree(tree, main); err != nil {
 			return err
 		}
 		for _, dep := range a.t.Deps {
@@ -324,7 +337,9 @@ func (a *attempt) prepare(s book.State) error {
 				if !release.SHA.MatchString(d.SHA) {
 					return fault.New("DEPENDENCY_SHA", "An upstream step has no valid commit. Reconcile its proof")
 				}
-				if _, err = runtime.Git(tree, "merge", "--no-edit", d.SHA); err != nil {
+				// Git's default subject contains the full digest. Numeric tails
+				// can resemble phone numbers to the commit-message scanner.
+				if _, err = runtime.Git(tree, "merge", "--no-edit", "-m", "Integrate dependency "+d.ID, d.SHA); err != nil {
 					return err
 				}
 			}

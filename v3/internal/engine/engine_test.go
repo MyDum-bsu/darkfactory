@@ -109,6 +109,42 @@ func (l *lab) Call(ctx context.Context, j runtime.Job) (runtime.Result, error) {
 	}
 	return r, nil
 }
+func TestWorktreeRegistrationRequiresCurrentLease(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+		if _, err := runtime.Git(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := book.Open(filepath.Join(root, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	task := book.Task{ID: "T01", Branch: "df3/T01", Project: "lab"}
+	current := book.Lease{ID: task.ID, Branch: task.Branch, Project: task.Project, Token: "current", Until: time.Now().Add(time.Minute).UnixMilli()}
+	if err = b.Change(0, "dispatch", func(x *book.Tx) error { x.Put(task); x.Put(current); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	a := attempt{Engine: &Engine{B: b, Policy: Policy{Repo: repo}}, ctx: t.Context(), t: task, l: current}
+	a.l.Token = "expired"
+	tree := filepath.Join(root, task.ID)
+	if err = a.registerTree(tree, "main"); err != book.ErrDenied {
+		t.Fatal("stale registration", err)
+	}
+	if _, err = os.Stat(tree); !os.IsNotExist(err) {
+		t.Fatal("stale checkout")
+	}
+	a.l = current
+	if err = a.registerTree(tree, "main"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPipeline(t *testing.T) {
 	for _, always := range []bool{false, true} {
 		t.Run(fmt.Sprint(always), func(t *testing.T) {
@@ -157,7 +193,11 @@ func TestPipeline(t *testing.T) {
 				t.Fatal(err)
 			}
 			if lab.peak != 2 || s.Tasks["T02"].Rework != 2 || len(s.Proofs) != 2 || !scheduler.Proven(s, s.Tasks["T05"]) {
-				t.Fatalf("trace %v peak %v tasks %v runs %v", lab.trace, lab.peak, s.Tasks, s.Runs)
+				t.Fatalf("trace %v peak %v questions %v tasks %v runs %v", lab.trace, lab.peak, s.Questions, s.Tasks, s.Runs)
+			}
+			merge := git("log", "--merges", "-1", "--format=%s", s.Tasks["T04"].SHA)
+			if merge != "Integrate dependency T03" {
+				t.Fatalf("unstable integration subject %q", merge)
 			}
 			if s.Proofs["P2"].Branch != branch || git("branch", "--show-current") != branch {
 				t.Fatal("branch drift")
