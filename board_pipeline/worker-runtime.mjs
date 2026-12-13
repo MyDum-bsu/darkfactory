@@ -593,7 +593,7 @@ export function resolveProbeTimeoutMs(env = process.env, explicitTimeoutMs) {
 export function createWorkerRuntime({ kind, exec = execFileAsync, env = process.env, maxCompactions = 5, quotaStatePath = env.DF_QUOTA_STATE_PATH,
   spawn: spawnProcess = nodeSpawn, readFile = readFileDefault, project, docsPath, gitAuthor, probeTimeoutMs,
   extractSessionUsage, homeDir, usageRoot,
-  statusView = kind === 'hc' && exec === execFileAsync && env.DF_HERDR_STATUS !== '0' ? startStatusView : null } = {}) {
+  statusView = kind === 'hc' && exec === execFileAsync && env.DF_HERDR_STATUS === '1' ? startStatusView : null } = {}) {
   if (!['hc', 'subproc'].includes(kind)) fail('worker_runtime_kind_invalid');
   if (typeof exec !== 'function') fail('worker_runtime_exec_invalid');
   if (typeof spawnProcess !== 'function') fail('worker_runtime_spawn_invalid');
