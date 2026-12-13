@@ -73,7 +73,7 @@ func PlanEffort(step Step) (string, error) {
 	return e, nil
 }
 
-var ErrSpaceAbsent = errors.New("Herdr space is absent")
+var ErrSpaceAbsent = errors.New("missing Herdr space")
 
 type registeredSpace struct {
 	ID, Name, Folder string
