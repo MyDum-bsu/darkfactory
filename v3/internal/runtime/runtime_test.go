@@ -117,3 +117,57 @@ func TestMeasured(t *testing.T) {
 		t.Fatal("resource receipt")
 	}
 }
+
+func TestStdoutKeepsBatchAlive(t *testing.T) {
+	dir := t.TempDir()
+	j := Job{ID: "active", Seat: pool[0], Role: "check", Tree: dir, SHA: strings.Repeat("a", 40)}
+	runner := filepath.Join(dir, "runner")
+	reply, _ := json.Marshal(Result{ID: j.ID, SHA: j.SHA, Verdict: "DONE"})
+	script := "#!/bin/sh\nfor i in 1 2 3 4 5 6 7; do printf ' '; sleep .2; done\necho '" + string(reply) + "'\n"
+	if err := os.WriteFile(runner, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	g := Gateway{Runner: runner, Dir: dir, Idle: 800 * time.Millisecond, Wall: 5 * time.Second, ExternalIsolation: true}
+	if r, err := g.Call(t.Context(), j); err != nil || r.Verdict != "DONE" {
+		t.Fatal(r.Verdict, err)
+	}
+}
+
+func TestModelProse(t *testing.T) {
+	if SensitiveDiff("+"+"1700000000000\n") || !SensitiveDiff("++"+strings.Repeat("1", 11)+"\n") {
+		t.Fatal("diff marker changed phone detection")
+	}
+	for _, model := range []string{"gpt-4", "gpt-4o", "gemini-2.5-pro", "claude-code"} {
+		if err := scanLines(strings.NewReader("+Compare "+model), true); err != nil || ModelsAllowed(model) {
+			t.Error(model, err)
+		}
+	}
+	for _, parts := range [][]string{{"gemini", "4", "argon"}, {"gpt", "6.2", "astra"}, {"gpt", "6.2", "sol"}, {"claude", "sonnet", "4"}} {
+		line := "+Example " + strings.ToUpper(strings.Join(parts, "-")) + "-latest"
+		if err := scanLines(strings.NewReader(line), true); err == nil || !strings.HasPrefix(err.Error(), "HYGIENE_MODEL") {
+			t.Error("missed retired family", err)
+		}
+	}
+}
+
+func TestDirtyWorkerLimit(t *testing.T) {
+	_, j := cliJob(t, pool[0], "worker")
+	if err := os.WriteFile(filepath.Join(j.Tree, "unit.cjs"), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v := Submission{Command: "verdict", Verdict: "LIMIT", Run: j.ID, Dir: j.Tree}
+	r, err := j.validate(v)
+	if err != nil || r.SHA != j.SHA || r.Verdict != "LIMIT" {
+		t.Fatal("limit rejected", err)
+	}
+	if _, err = j.checkReceipt(r); err != nil {
+		t.Fatal("terminal recheck", err)
+	}
+	if _, err = j.CheckHead(j.SHA); err == nil {
+		t.Fatal("dirty submission")
+	}
+	j.Role, j.ReadOnly = "critic", true
+	if _, err = j.validate(v); err == nil {
+		t.Fatal("dirty read-only verdict")
+	}
+}

@@ -223,3 +223,47 @@ func TestPipeline(t *testing.T) {
 		})
 	}
 }
+
+type dirtyRunner struct{ verdict, reason string }
+
+func (d dirtyRunner) Call(_ context.Context, j runtime.Job) (runtime.Result, error) {
+	err := os.WriteFile(filepath.Join(j.Tree, "partial"), []byte("unfinished"), 0600)
+	return runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: d.verdict, Reason: d.reason}, err
+}
+
+func TestDirtyWorkerDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	var sha string
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}, {"rev-parse", "HEAD"}} {
+		var err error
+		sha, err = runtime.Git(dir, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := book.Open(filepath.Join(t.TempDir(), "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	task := book.Task{ID: "T01", Project: "lab", SHA: sha, Worktree: dir, Role: "worker"}
+	l := book.Lease{ID: task.ID, Project: task.Project, Token: task.ID, Until: time.Now().Add(time.Minute).UnixMilli()}
+	if err := b.Change(0, "dispatch", func(x *book.Tx) error { x.Put(task); x.Put(l); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{B: b, Policy: Policy{Seats: []runtime.Seat{agentB, agentA}, Limits: scheduler.Limits{Quota: map[string]int{key(agentA): 50, key(agentB): 50}}}}
+	for _, tc := range []struct{ verdict, status, reason string }{
+		{"TIMEOUT", "timeout", "CLI_TIMEOUT"}, {"ERROR", "fail", "CLI_EXIT"}, {"DONE", "fail", "RUN_BINDING"}, {"LIMIT", "rate_limited", "QUOTA_LIMIT"},
+	} {
+		reason := tc.reason
+		if tc.verdict == "DONE" || tc.verdict == "LIMIT" {
+			reason = ""
+		}
+		e.Adapter = dirtyRunner{tc.verdict, reason}
+		a := attempt{Engine: e, t: task, l: l, ctx: t.Context()}
+		r, _, _, err := a.call("worker", nil)
+		if err == nil || r.Status != tc.status || !strings.HasPrefix(r.Error, tc.reason) {
+			t.Errorf("%s returned %s %q, err %v", tc.verdict, r.Status, r.Error, err)
+		}
+	}
+}

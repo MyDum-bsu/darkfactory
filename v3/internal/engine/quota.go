@@ -12,6 +12,22 @@ import (
 )
 
 func key(s runtime.Seat) string { return s.Provider + "/" + s.Model }
+
+// Use the same pair selection at admission and execution. A preferred
+// worker can be the only available independent critic for another worker.
+func (e *Engine) routeWorker(id string, q map[string]int, excluded []string) (runtime.Seat, error) {
+	critics := e.pool("critic")
+	for _, worker := range preferred(e.pool("worker"), id) {
+		if _, err := runtime.Route([]runtime.Seat{worker}, q, excluded...); err != nil {
+			continue
+		}
+		if _, err := runtime.Route(critics, q, append(excluded, worker.Family)...); err == nil {
+			return worker, nil
+		}
+	}
+	return runtime.Seat{}, errQuota
+}
+
 func (e *Engine) quota() map[string]int {
 	now := time.Now().UnixMilli()
 	q := maps.Clone(e.Limits.Quota)

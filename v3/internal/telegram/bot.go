@@ -7,6 +7,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/strict"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -33,6 +34,7 @@ type event struct {
 	ID       int64 `json:"update_id"`
 	Message  message
 	Callback struct {
+		ID      string `json:"id"`
 		From    identity
 		Data    string
 		Message message
@@ -66,6 +68,9 @@ func (t bot) call(ctx context.Context, method string, payload any) (json.RawMess
 		return nil, fault.New("TELEGRAM_NETWORK", "Check Telegram connectivity and polling timeout")
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusRequestTimeout {
+		return nil, fault.New("TELEGRAM_NETWORK", fmt.Sprintf("%s returned HTTP %d", method, res.StatusCode))
+	}
 	var response struct {
 		Ok          bool
 		Result      json.RawMessage
@@ -101,6 +106,10 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 		}
 	}
 	c.botID, _, _ = strings.Cut(string(token), ":")
+	return c.poll(ctx, token.call)
+}
+
+func (c Bridge) poll(ctx context.Context, call transport) error {
 	cursor := c.cursor()
 	offset := int64(0)
 	s, e := c.B.View(0)
@@ -122,15 +131,27 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 	}
 	fmt.Sscan(s.Signals[cursor].Ref, &offset)
 	if initial := c.cockpit(s); initial.Topic != 0 {
-		if e = c.deliver(ctx, token.call, s, initial); e != nil {
+		if e = c.deliver(ctx, call, s, initial); e != nil {
 			return e
 		}
 	}
+	backoff := time.Second
 	for ctx.Err() == nil {
-		raw, e := token.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 5})
+		raw, e := call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 5})
 		if e != nil {
-			return e
+			var f *fault.Fault
+			if !errors.As(e, &f) || f.Code != "TELEGRAM_NETWORK" {
+				return e
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+				backoff = min(2*backoff, 30*time.Second)
+				continue
+			}
 		}
+		backoff = time.Second
 		var updates []event
 		if strict.Decode(raw, &updates) != nil {
 			return fault.New("TELEGRAM_UPDATES", "Malformed Telegram update batch")
@@ -140,9 +161,18 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 				continue
 			}
 			u := v.update()
+			if v.Callback.ID != "" {
+				// A stale callback may already have expired. Acknowledging it
+				// grants no authority and must never replay a decision.
+				_, _ = call(ctx, "answerCallbackQuery", map[string]string{"callback_query_id": v.Callback.ID})
+			}
 			if u.Owner == c.Owner && u.Chat == c.Chat && (u.Topic == c.Intake || c.TopicProjects[u.Topic] != "" || u.Topic == c.NeedsYou && u.Callback != "") {
 				if e = c.Receive(ctx, u); e != nil && e != book.ErrDenied {
-					return e
+					var exit *exec.ExitError
+					if u.Voice == "" || !errors.As(e, &exit) || exit.ExitCode() <= 0 || exit.ExitCode() == 75 {
+						return e
+					}
+					fmt.Fprintln(os.Stderr, "TELEGRAM_ASR · Voice transcription failed permanently. Skipping this update")
 				}
 			}
 			offset = v.ID + 1
@@ -157,7 +187,7 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 		}
 		sort.Slice(posts, func(i, j int) bool { return posts[i].Text < posts[j].Text })
 		for _, p := range posts {
-			if e = c.deliver(ctx, token.call, s, p); e != nil {
+			if e = c.deliver(ctx, call, s, p); e != nil {
 				return e
 			}
 		}

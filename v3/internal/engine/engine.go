@@ -337,8 +337,6 @@ func (a *attempt) prepare(s book.State) error {
 				if !release.SHA.MatchString(d.SHA) {
 					return fault.New("DEPENDENCY_SHA", "An upstream step has no valid commit. Reconcile its proof")
 				}
-				// Git's default subject contains the full digest. Numeric tails
-				// can resemble phone numbers to the commit-message scanner.
 				if _, err = runtime.Git(tree, "merge", "--no-edit", "-m", "Integrate dependency "+d.ID, d.SHA); err != nil {
 					return err
 				}
@@ -364,14 +362,16 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 	var result runtime.Result
 	var f book.Check
 	seats := a.pool(role)
-	if role == "worker" {
-		seats = preferred(seats, a.t.Preferred)
-	}
 	for range len(seats) {
-		seat, err := runtime.Route(seats, a.quota(), append(except, a.excluded...)...)
-		if role == "check" {
+		var seat runtime.Seat
+		var err error
+		switch role {
+		case "worker":
+			seat, err = a.routeWorker(a.t.Preferred, a.quota(), a.excluded)
+		case "check":
 			seat = a.Seats[0]
-			err = nil
+		default:
+			seat, err = runtime.Route(seats, a.quota(), append(except, a.excluded...)...)
 		}
 		if err != nil {
 			return r, result, f, errQuota
@@ -390,7 +390,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		if (role == "critic" || role == "arbiter") && !interactive(a.Adapter, job) {
 			job.Diff, err = runtime.Git(job.Tree, "diff", "--no-ext-diff", "--no-textconv", a.main, job.SHA)
-			if err != nil || book.Sensitive(job.Diff) {
+			if err != nil || runtime.SensitiveDiff(job.Diff) {
 				return r, result, f, fault.New("REVIEW_DIFF", "Check the base and candidate commits and remove any sensitive data from the review packet")
 			}
 		}
@@ -450,8 +450,15 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			return r, result, f, err
 		}
 		result, err = a.Adapter.Call(a.ctx, job)
-		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
-		if role == "worker" && ok {
+		complete := slices.Contains([]string{"DONE", "APPROVE", "REQUEST_CHANGES", "DEADLOCK"}, result.Verdict)
+		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA)
+		if !complete || job.ReadOnly {
+			ok = ok && result.SHA == job.SHA
+		}
+		if complete {
+			ok = ok && runtime.Clean(job.Tree, result.SHA)
+		}
+		if ok && complete && role == "worker" {
 			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
 			ok = err == nil && (a.ScopeMode == "warn" || runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope))
 		}

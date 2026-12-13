@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -46,14 +47,17 @@ func Git(dir string, args ...string) (string, error) {
 	return strings.TrimSuffix(string(b), "\n"), nil
 }
 func Clean(tree, sha string) bool {
+	return atHead(tree, sha) && cleanStatus(tree)
+}
+func atHead(tree, sha string) bool {
 	top, e := Git(tree, "rev-parse", "--show-toplevel")
 	if e != nil || top != tree {
 		return false
 	}
 	head, e := Git(tree, "rev-parse", "HEAD")
-	if e != nil || head != sha {
-		return false
-	}
+	return e == nil && head == sha
+}
+func cleanStatus(tree string) bool {
 	status, e := Git(tree, "status", "--porcelain=v1", "--untracked-files=all")
 	return e == nil && status == ""
 }
@@ -71,6 +75,11 @@ func WithinScope(tree, base, sha string, scope []string) bool {
 	return safeNames([]byte(raw), scope)
 }
 func Hygiene(tree, base, sha string) bool { return Inspect(tree, base, sha) == nil }
+
+// Historical references are valid in repository content. Model selection
+// and plan fields still require the enrolled pool below.
+var retiredModel = regexp.MustCompile(`(?i)(?:gemini[-_]4[-_]argon|gpt[-_]6\.2[-_](?:astra|sol)|claude[-_]sonnet)(?:\b|_)`)
+
 func ModelsAllowed(text string) bool {
 	for _, line := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
 		line = strings.TrimRight(line, ".")
@@ -193,6 +202,19 @@ func Receipt(path string) (r Result, e error) {
 	}
 	return
 }
+
+type activity struct {
+	start time.Time
+	last  atomic.Int64
+}
+
+func (a *activity) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		a.last.Store(int64(time.Since(a.start)))
+	}
+	return len(p), nil
+}
+
 func Batch(parent context.Context, path string) error {
 	var t ticket
 	b, e := os.ReadFile(path)
@@ -242,16 +264,11 @@ func Batch(parent context.Context, path string) error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	var out capBuffer
-	cmd.Stdout = &out
-	progress, e := os.CreateTemp(filepath.Dir(path), ".progress")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(progress.Name())
-	defer progress.Close()
+	progress := &activity{start: time.Now()}
+	cmd.Stdout = io.MultiWriter(progress, &out)
 	cmd.Stderr = progress
 	if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && j.Args[0] == "command" {
-		cmd.Stderr = &out
+		cmd.Stderr = cmd.Stdout
 	}
 	if e = cmd.Start(); e != nil {
 		return fault.Wrap("RUNNER_START", "Check runner, sandbox installation and executable permissions", e)
@@ -279,7 +296,7 @@ func Batch(parent context.Context, path string) error {
 					attached = true
 				}
 			}
-			if st, e := progress.Stat(); e != nil || time.Since(st.ModTime()) > t.Idle {
+			if time.Since(progress.start)-time.Duration(progress.last.Load()) > t.Idle {
 				idle = true
 				cancel()
 			}

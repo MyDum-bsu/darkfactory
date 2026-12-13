@@ -59,7 +59,7 @@ func sandbox(ctx context.Context, t ticket) (*exec.Cmd, error) {
 // Drivers propose unified diffs, not shell actions or commit identities. Stage
 // in a temporary index, check every name/mode before touching the checkout.
 func apply(j Job, scope []string, patch string) (string, error) {
-	if !Clean(j.Tree, j.SHA) || patch == "" || len(scope) == 0 || book.Sensitive(patch) {
+	if !Clean(j.Tree, j.SHA) || patch == "" || len(scope) == 0 || SensitiveDiff(patch) {
 		return "", book.ErrDenied
 	}
 	dir, e := os.MkdirTemp("", "df3-index-")
@@ -85,7 +85,7 @@ func apply(j Job, scope []string, patch string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	if !safeNames(diff, scope) || !ModelsAllowed(patch) {
+	if !safeNames(diff, scope) || scanLines(strings.NewReader(patch), true) != nil {
 		return "", book.ErrDenied
 	}
 	tree, e := index("", "write-tree")

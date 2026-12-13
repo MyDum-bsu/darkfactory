@@ -18,6 +18,17 @@ import (
 
 var objectID = regexp.MustCompile("^[0-9a-f]{40}$")
 
+// The added-line marker is not a country code. Review packets must still
+// scan removed lines and context, since the reviewer receives both.
+func SensitiveDiff(diff string) bool {
+	for line := range strings.Lines(diff) {
+		if book.Sensitive(strings.TrimPrefix(line, "+")) {
+			return true
+		}
+	}
+	return false
+}
+
 func validPath(name string) bool {
 	if !filepath.IsLocal(name) || filepath.Clean(name) != name || !book.Clean(name) || strings.ContainsAny(name, "\r\n\t\\") {
 		return false
@@ -131,14 +142,17 @@ func scanLines(out io.Reader, patch bool) error {
 		if patch && strings.HasPrefix(s, "Binary files ") {
 			return fault.New("HYGIENE_BINARY", "Move binary artifacts outside Git or enroll an audited artifact hook")
 		}
-		if patch && !strings.HasPrefix(s, "+") {
-			continue
+		if patch {
+			var added bool
+			if s, added = strings.CutPrefix(s, "+"); !added {
+				continue
+			}
 		}
 		if book.Sensitive(s) {
 			return fault.New("HYGIENE_PRIVATE", "Remove credentials or personal data from committed changes before submitting")
 		}
-		if !ModelsAllowed(s) {
-			return fault.New("HYGIENE_MODEL", "Use only models in the enrolled active pool")
+		if retiredModel.MatchString(s) {
+			return fault.New("HYGIENE_MODEL", "Remove references to retired model families")
 		}
 		if !patch && (!utf8.ValidString(s) || strings.ContainsRune(s, 0)) {
 			unsupported = true
@@ -154,7 +168,18 @@ func scanLines(out io.Reader, patch bool) error {
 }
 
 func (j Job) CheckHead(sha string) (string, error) {
-	if !objectID.MatchString(sha) || !objectID.MatchString(j.SHA) || !Clean(j.Tree, sha) {
+	return j.checkHead(sha, false)
+}
+
+func (j Job) checkReceipt(r Result) (string, error) {
+	// A rate limit acknowledges no candidate. Keep the assigned HEAD,
+	// branch and base bound even if the worker left edits in progress.
+	partial := r.Verdict == "LIMIT" && j.Role == "worker" && !j.ReadOnly && r.SHA == j.SHA
+	return j.checkHead(r.SHA, partial)
+}
+
+func (j Job) checkHead(sha string, partial bool) (string, error) {
+	if !objectID.MatchString(sha) || !objectID.MatchString(j.SHA) || !atHead(j.Tree, sha) || !partial && !cleanStatus(j.Tree) {
 		return "", fault.New("DIRTY_TREE", "Use git status --short, commit intended changes, remove scratch files and submit the full current HEAD")
 	}
 	if j.ReadOnly && sha != j.SHA {
@@ -172,7 +197,7 @@ func (j Job) CheckHead(sha string) (string, error) {
 			return "", fault.New("BASE_MOVED", "Base branch advanced during this run. Refresh the task before retrying")
 		}
 	}
-	if j.ReadOnly {
+	if j.ReadOnly || partial {
 		return "", nil
 	}
 	if _, err := Git(j.Tree, "merge-base", "--is-ancestor", j.SHA, sha); err != nil {

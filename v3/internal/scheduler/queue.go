@@ -13,6 +13,7 @@ type Limits struct {
 	Slots, FreeMiB, SlotMiB int
 	Killed                  bool
 	Quota                   map[string]int
+	QuotaReady              func(book.Task) bool `json:"-" yaml:"-"`
 }
 
 func Proven(s book.State, t book.Task) bool {
@@ -94,6 +95,8 @@ func Rank(s book.State, l Limits) []book.Candidate {
 			r.Blocked = "slots"
 		case t.Branch == "" || locked[[2]string{t.Project, t.Branch}] || s.Leases[id].Token != "":
 			r.Blocked = "writer"
+		case l.QuotaReady != nil && !l.QuotaReady(t):
+			r.Blocked = "quota"
 		}
 		rows = append(rows, r)
 	}

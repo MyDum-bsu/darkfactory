@@ -16,7 +16,10 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +28,7 @@ type Server struct {
 	Demo, Live          *book.Book
 	Assets              fs.FS
 	Host, Secret, Token string
+	MiniOrigin          string
 	Owner               int64
 	Keys                map[string]string
 	Write, MiniOnly     bool
@@ -120,6 +124,32 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	v.State = s
 	return v
 }
+
+var dnsLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func ValidMiniOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || origin != "https://"+u.Host || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !dnsLabel.MatchString(label) {
+			return false
+		}
+	}
+	return len(host) <= 253
+}
+
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
@@ -129,7 +159,9 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deny := func() { http.Error(w, "Нет доступа", http.StatusForbidden) }
 	path := r.URL.Path
 	mini := strings.HasPrefix(path, "/miniapp/")
-	if r.Host != s.Host || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+s.Host || r.Header.Get("Sec-Fetch-Site") == "cross-site" && path != "/miniapp/" {
+	origin := r.Header.Get("Origin")
+	allowed := origin == "" || origin == "http://"+s.Host || mini && origin == s.MiniOrigin && ValidMiniOrigin(origin)
+	if r.Host != s.Host || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || !allowed || r.Header.Get("Sec-Fetch-Site") == "cross-site" && path != "/miniapp/" {
 		deny()
 		return
 	}

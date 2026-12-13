@@ -79,7 +79,7 @@ func TestHistorySeparatesMessagesAndPatches(t *testing.T) {
 			case "colors", "reverted":
 				data = bad
 			case "model":
-				message += "\n\ndiff --git a/sample b/sample\n" + strings.Join([]string{"gpt", "unregistered"}, "-")
+				message += "\n\ndiff --git a/sample b/sample\n" + strings.Join([]string{"claude", "sonnet", "unapproved"}, "-")
 				expected = "HYGIENE_MODEL"
 			case "output_encoding":
 				git("config", "i18n.logOutputEncoding", "UTF-16BE")

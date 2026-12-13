@@ -193,3 +193,64 @@ func TestUsageFormats(t *testing.T) {
 		t.Fatal("command")
 	}
 }
+
+func TestRoleQuotaAdmission(t *testing.T) {
+	root := t.TempDir()
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+		if _, err := runtime.Git(root, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := book.Open(filepath.Join(root, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	limits := scheduler.Limits{Slots: 3, SlotMiB: 1}
+	e := &Engine{B: b, Adapter: make(blocked, 1), Policy: Policy{
+		Project: "lab", Repo: root, Root: root, Home: root, Machine: "lab", L1Cmd: "go test ./...", Limits: limits,
+		Seats:         []runtime.Seat{agentA, agentB},
+		RoleProviders: map[string][]string{"teamlead": {"agy"}, "worker": {"codex"}, "critic": {"agy"}},
+	}}
+	p := Portfolio{B: b, Limits: limits, Members: []Member{{Engine: e}}}
+	if err := b.Change(0, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "lab", Slots: 3})
+		for i, role := range []string{"worker", "release", "teamlead"} {
+			x.Put(book.Task{ID: role, Project: "lab", Role: role, Status: "queued", Branch: "df3/" + role, Priority: i + 1})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dispatch := func(a, b int, want ...string) {
+		t.Helper()
+		e.Limits.Quota = map[string]int{key(agentA): a, key(agentB): b}
+		var got []string
+		err := p.dispatch(10, func(_ *Engine, l book.Lease) { got = append(got, l.ID) })
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("quota %d/%d got %v want %v, err %v", a, b, got, want, err)
+		}
+	}
+	dispatch(50, 0)
+	dispatch(0, 94, "teamlead")
+	e.RoleProviders["critic"] = []string{"codex"}
+	dispatch(50, 94)
+	e.RoleProviders["worker"] = []string{"codex", "agy"}
+	dispatch(50, 94, "worker", "release")
+	if seat, err := e.routeWorker(key(agentA), e.quota(), nil); err != nil || seat != agentB {
+		t.Fatal("preferred worker would have no independent critic", seat, err)
+	}
+}
+
+func TestNoImplicitUsageBridge(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	if err := os.WriteFile(filepath.Join(dir, "bb"), []byte("#!/bin/sh\necho 75\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := Collector{Seats: []runtime.Seat{{Provider: "devin", Family: "devin", Model: "swe-2.1"}}}
+	if len(c.collect(t.Context(), "devin")) != 0 {
+		t.Fatal("missing provider feed acquired unrelated quota")
+	}
+}

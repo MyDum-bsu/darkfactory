@@ -12,10 +12,32 @@ import (
 
 var ErrDenied = errors.New("invalid or stale binding")
 var private = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?i)([\w.+-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [^-]*PRIVATE KEY|(?:password|passwd|api[-_]?key|authorization|secret|token)["']?\s*[:=]\s*["']?[^\s]{6,}|bearer\s+\S{5,}|(?:sk-|gh[pousr]_|AKIA|AIza)[\w-]{10,}|\b\d{7,}:[\w-]{20,}|/(home|Users)/[^/ ]+|(?:\+\d[ ()-]*)?(?:\d[ ()-]*){10,15}\b)`)
+	// Bare numbers are common in telemetry. Require a country prefix or
+	// phone groups that cannot be an ISO date followed by a clock time.
+	const phone = `\+[1-9](?:[ ()-]*\d){9,14}\b|\b\d{3}[ -]\d{3}[ -](?:\d{4}|\d{2}[ -]\d{2})\b|\(\d{3}\) ?\d{3}[ -]?(?:\d{4}|\d{2}[ -]\d{2})\b`
+	const keys = `\b(?:sk-|gh[pousr]_|github_pat_|AKIA|AIza)[\w-]{10,}|\b\d{7,}:[\w-]{20,}|\bbearer[ \t]+[\w.~+/-]{5,}`
+	return regexp.MustCompile(`(?i)[\w.+-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [^-]*PRIVATE KEY|/(home|Users)/[^/\s)"']+|` + keys + "|" + phone)
 })
 
-func Sensitive(text string) bool { return private().MatchString(text) }
+const credentialField = `(?i)(?:password|passwd|api[-_]?key|authorization|secret|token)["']?[ \t]*(?::=?|=)[ \t]*`
+
+var quotedCredential = regexp.MustCompile(credentialField + `(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|\x60[^\x60\r\n]{6,}\x60)(?:$|[\s,;})\]+])`)
+var bareCredential = regexp.MustCompile(credentialField + `([^\s"',;{}()\x60]{6,})(?:$|[\s,;})])`)
+var sourceReference = regexp.MustCompile(`^(?:string|undefined|\$\w+|process\.env\.\w+|[a-zA-Z_]\w*\.[A-Z]\w*|(?:config|env|this)\.\w+)$`)
+
+func Sensitive(text string) bool {
+	if private().MatchString(text) || quotedCredential.MatchString(text) {
+		return true
+	}
+	// The bare form requires a value terminator, so a call such as
+	// os.Getenv(...) cannot match on the function name alone.
+	for _, match := range bareCredential.FindAllStringSubmatch(text, -1) {
+		if !sourceReference.MatchString(match[1]) {
+			return true
+		}
+	}
+	return false
+}
 func Clean(text string) bool {
 	return strings.TrimSpace(text) != "" && len(text) <= 16384 && !Sensitive(text) && !strings.ContainsRune(text, 0)
 }

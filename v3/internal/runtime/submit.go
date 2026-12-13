@@ -143,7 +143,7 @@ func (j Job) validate(v Submission) (Result, error) {
 	default:
 		return Result{}, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use df3 context")
 	}
-	warning, err := j.CheckHead(r.SHA)
+	warning, err := j.checkReceipt(r)
 	r.Warning = warning
 	return r, err
 }

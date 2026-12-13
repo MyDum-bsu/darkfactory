@@ -1,18 +1,74 @@
 package api
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/demo"
 	"df3/internal/htmlsnap"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 )
+
+func TestMiniOrigin(t *testing.T) {
+	const origin = "https://mini.example.test"
+	for _, bad := range []string{"", "http://mini.example.test", "https://", "https://*.test", "https://a..test", "https://u@" + "mini.example.test", origin + "/", origin + "?", origin + "#", origin + ":65536", origin + ":"} {
+		if ValidMiniOrigin(bad) {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if !ValidMiniOrigin(origin + ":8443") {
+		t.Fatal("explicit HTTPS port")
+	}
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	app := Server{Host: "127.0.0.1:7315", MiniOnly: true, MiniOrigin: origin, Live: b, Owner: 1, Token: "1:" + rand.Text(),
+		Assets: fstest.MapFS{"assets/app.js": {Data: []byte("export {}")}, "assets/app.css": {Data: []byte("body{}")}}}
+	mac := func(key []byte, text string) []byte {
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(text))
+		return h.Sum(nil)
+	}
+	now := time.Now().Unix()
+	user := `{"id":1}`
+	signature := mac(mac([]byte("WebAppData"), app.Token), fmt.Sprintf("auth_date=%d\nuser=%s", now, user))
+	auth := fmt.Sprintf("tma auth_date=%d&user=%s&hash=%x", now, url.QueryEscape(user), signature)
+	for _, tc := range []struct {
+		path, origin, auth string
+		code               int
+	}{
+		{"/miniapp/assets/app.js", origin, "", 200},
+		{"/miniapp/assets/app.css", origin, "", 200},
+		{"/miniapp/api/state", origin, auth, 200},
+		{"/miniapp/api/state", origin, "", 403},
+		{"/miniapp/api/state", origin + ".other", auth, 403},
+		{"/miniapp/assets/app.js", "https://other.test", "", 403},
+		{"/assets/app.js", origin, "", 403},
+	} {
+		r := httptest.NewRequest("GET", tc.path, nil)
+		r.Host = app.Host
+		r.Header.Set("Origin", tc.origin)
+		r.Header.Set("Authorization", tc.auth)
+		app.MiniOnly = strings.HasPrefix(tc.path, "/miniapp/")
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Errorf("%s %s got %d, want %d", tc.path, tc.origin, w.Code, tc.code)
+		}
+	}
+}
 
 func TestReplayEveryView(t *testing.T) {
 	b, e := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))

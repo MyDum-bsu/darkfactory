@@ -205,7 +205,6 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 				return out
 			}
 			// Prefer the native subscription feed at sites that export it.
-			// A settings bridge provides structured windows elsewhere.
 			if _, err := exec.LookPath(provider + "-usage"); err == nil {
 				p = Probe{Command: provider + "-usage", Args: []string{"--json"}}
 			} else {
@@ -213,9 +212,6 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 			}
 		}
 		raw, ok := readProbe(ctx, p)
-		if !ok && !explicit {
-			raw, ok = readProbe(ctx, Probe{Command: "bb", Args: []string{"settings", "usage", "--refresh", "--json"}})
-		}
 		if !ok {
 			return out
 		}

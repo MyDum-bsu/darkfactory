@@ -63,6 +63,7 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 	l.FreeMiB = free
 	l.Quota = map[string]int{}
 	ready := map[string]*Engine{}
+	quotas := map[string]map[string]int{}
 	for _, m := range p.Members {
 		e := m.Engine
 		if e.stopped() {
@@ -84,9 +85,23 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 		}
 		q := e.quota()
 		maps.Copy(l.Quota, q)
-		if _, err := runtime.Route(e.pool("worker"), q); err == nil {
-			ready[e.Project] = e
+		ready[e.Project], quotas[e.Project] = e, q
+	}
+	l.QuotaReady = func(t book.Task) bool {
+		e := ready[t.Project]
+		if e == nil {
+			return false
 		}
+		q := quotas[t.Project]
+		switch t.Role {
+		case "teamlead":
+			_, err := runtime.Route(e.pool("teamlead"), q)
+			return err == nil
+		case "worker", "release", "recovery":
+			_, err := e.routeWorker(t.Preferred, q, nil)
+			return err == nil
+		}
+		return false
 	}
 	for range l.Slots {
 		var lease book.Lease

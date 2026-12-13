@@ -59,7 +59,7 @@ func run(ctx context.Context, args []string) error {
   df3 run --portfolio --fleet FLEET --book DB [--registry DOCS]
   df3 status --book DB --json
   df3 request --write --book DB --project ID --text TEXT --outcome TEXT
-  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only]
+  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only] [--mini-origin HTTPS_ORIGIN]
   df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   df3 snapshot (--demo | --book DB)
   df3 (run | tick | telegram | preference) --write --config CONFIG --book DB
@@ -97,6 +97,7 @@ From the assigned Herdr worktree
 	seed := f.Bool("demo", false, "temporary demo")
 	write := f.Bool("write", false, "explicit authority")
 	mini := f.Bool("mini-only", false, "dedicated public router")
+	miniOrigin := f.String("mini-origin", os.Getenv("DF3_MINI_ORIGIN"), "public HTTPS origin for /miniapp/ only")
 	dry := f.Bool("dry-run", false, "no writes")
 	board := f.Bool("board", false, "read open Board tasks")
 	config := f.String("config", "", "enrollment file")
@@ -211,8 +212,11 @@ From the assigned Herdr worktree
 		if e != nil || ip != "127.0.0.1" {
 			return fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
 		}
+		if *miniOrigin != "" && !api.ValidMiniOrigin(*miniOrigin) {
+			return fault.New("MINI_ORIGIN", "Set --mini-origin or DF3_MINI_ORIGIN to https://host with an optional port and no path")
+		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
-		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini}
+		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin}
 		if *write && os.Getenv("DF3_MACHINE_KEYS") != "" {
 			if json.Unmarshal([]byte(os.Getenv("DF3_MACHINE_KEYS")), &app.Keys) != nil {
 				return fault.New("MACHINE_KEYS", "Supply the machine key map as a JSON object")

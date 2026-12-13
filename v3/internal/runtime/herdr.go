@@ -226,7 +226,7 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 	}
 	_ = os.Remove(t.pidPath(path))
 	if submitErr == nil {
-		r.Warning, submitErr = t.Job.CheckHead(r.SHA)
+		r.Warning, submitErr = t.Job.checkReceipt(r)
 	}
 	if submitErr != nil {
 		r = Result{ID: t.Job.ID, SHA: t.Job.SHA, Verdict: "ERROR", Reason: fault.Text(submitErr, "CLI_RECEIPT · Check terminal exit and worktree state")}
