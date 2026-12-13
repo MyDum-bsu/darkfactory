@@ -159,12 +159,12 @@ function App() {
       Math.max(0, Date.parse(url.searchParams.get("at") ?? "") || 0),
     ),
     [playing, play] = useState(false),
-    [from, setFrom] = useState(0);
+    [from, setFrom] = useState<number | "7d">(0);
   const pro = mode === "Pro",
     auth = mini ? "tma " + init : token ? "Bearer " + token : "",
     headers: Record<string, string> = auth ? { Authorization: auth } : {},
     api = (path: string, time = 0) =>
-      `${mini ? "/miniapp" : ""}/api/${path}?${[data ? "mode=" + encodeURIComponent(data) : "", time ? "at=" + new Date(time).toISOString() : "", from && from < (time || Date.now()) ? "from=" + new Date(from).toISOString() : ""].filter(Boolean).join("&")}`;
+      `${mini ? "/miniapp" : ""}/api/${path}?${[data ? "mode=" + encodeURIComponent(data) : "", time ? "at=" + new Date(time).toISOString() : "", path !== "state" ? "" : from === "7d" ? "window=7d" : from && from < (time || Date.now()) ? "from=" + new Date(from).toISOString() : ""].filter(Boolean).join("&")}`;
   const fetchState = async (t: number) => {
     const r = await fetch(api("state", t), { headers });
     if (!r.ok) throw Error();
@@ -263,7 +263,7 @@ function App() {
     };
   const write = async (path: string, body: object) => {
     if (!s?.Writable || at || mini) throw Error();
-    const res = await fetch(api(path).split("&from=")[0], {
+    const res = await fetch(api(path), {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify(body),

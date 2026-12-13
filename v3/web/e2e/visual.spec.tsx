@@ -92,6 +92,33 @@ for (const width of [390, 1440])
         ),
     ).toBe(true);
   });
+test("rolling diagnostic window follows scrubber", async ({ page }) => {
+  await page.goto("/?page=book");
+  await page.getByText("Pro", { exact: true }).click();
+  const show = () =>
+    page.getByLabel("Диагностика", { exact: true }).first().click();
+  await show();
+  const week = page.getByRole("button", { name: "7 дней" });
+  const response = page.waitForResponse(
+    (r) => r.url().includes("window=7d") && r.status() === 200,
+  );
+  await week.click();
+  await response;
+  await expect(week).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("Escape");
+  const past = page.waitForResponse(
+    (r) =>
+      r.url().includes("at=") &&
+      r.url().includes("window=7d") &&
+      r.status() === 200,
+  );
+  await page.getByLabel("К сбою").click();
+  await past;
+  await show();
+  await expect(week).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "24 часа" }).click();
+  await expect(week).toHaveAttribute("aria-pressed", "false");
+});
 test("authenticated owner", async ({ page }) => {
   await page.goto("/?page=book");
   await page.getByLabel("Настройки").click();

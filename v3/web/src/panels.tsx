@@ -593,27 +593,28 @@ function Diagnostics({
   from,
   setFrom,
 }: {
-  from: number;
-  setFrom: (n: number) => void;
+  from: number | "7d";
+  setFrom: (n: number | "7d") => void;
 }) {
   const { s, clock } = useUI(),
-    d = s.Diagnostics;
+    d = s.Diagnostics,
+    week = from === "7d",
+    custom = typeof from === "number" && from > 0 && from < s.At,
+    start = week ? s.At - 604800000 : custom ? from : s.At - 86400000;
   return (
     <div className="pad stack">
       <div className="flex gap-2">
         <Switch
           options={["24 часа", "7 дней"]}
-          value={!from ? "24 часа" : s.At - from === 604800000 ? "7 дней" : ""}
-          change={(v) => setFrom(v === "24 часа" ? 0 : s.At - 604800000)}
+          value={week ? "7 дней" : custom ? "" : "24 часа"}
+          change={(v) => setFrom(v === "24 часа" ? 0 : "7d")}
         />
       </div>
       <label>
         Начало периода · местное время
         <input
           type="datetime-local"
-          value={new Date(
-            (from || s.At - 86400000) - new Date().getTimezoneOffset() * 60000,
-          )
+          value={new Date(start - new Date(start).getTimezoneOffset() * 60000)
             .toISOString()
             .slice(0, 16)}
           onChange={(e) => {
@@ -650,7 +651,7 @@ function Diagnostics({
         Deviations: "Отклонения от очереди",
       }).map(([k, v]) => (
         <div key={k} className="flex justify-between">
-          {from ? v.split(" за ")[0] : v}
+          {week || custom ? v.split(" за ")[0] : v}
           <code>{d[k]}</code>
         </div>
       ))}
@@ -659,7 +660,9 @@ function Diagnostics({
         <code>{d.Heartbeat ? clock(d.Heartbeat) : "Нет сигнала"}</code>
       </div>
       <Tests
-        runs={list(s.Runs).filter((r) => r.Start >= (from || s.At - 86400000))}
+        runs={list(s.Runs).filter(
+          (r) => (r.End || s.At) > start && r.Start <= s.At,
+        )}
       />
     </div>
   );

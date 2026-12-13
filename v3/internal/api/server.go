@@ -160,7 +160,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, vals := range q {
-		if (k != "at" && k != "from" && k != "mode") || len(vals) != 1 {
+		if (k != "at" && k != "from" && k != "mode" && k != "window") || len(vals) != 1 || k == "window" && (vals[0] != "7d" || path != "/api/state" || r.Method != http.MethodGet || q.Has("from")) {
 			deny()
 			return
 		}
@@ -277,6 +277,9 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	from := at - 86400000
+	if q.Get("window") == "7d" {
+		from = at - 7*86400000
+	}
 	if q.Has("from") {
 		stamp, e := time.Parse(time.RFC3339Nano, q.Get("from"))
 		from = stamp.UnixMilli()
