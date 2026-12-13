@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { loadConfig } from './config.mjs';
 import { renderChunks } from './format.mjs';
 import { dispatchOnce, rolesLoader } from './index.mjs';
-import { createRouter, STANDARD_TOPICS } from './router.mjs';
+import { createRouter, STANDARD_TOPICS } from './v1/router.mjs';
 import { openStore } from './store.mjs';
 import { TelegramApi } from './telegram-api.mjs';
 

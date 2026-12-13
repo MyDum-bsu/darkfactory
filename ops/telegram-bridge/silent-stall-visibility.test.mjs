@@ -4,9 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createAlertsRouter } from './alerts-router.mjs';
+import { createAlertsRouter } from './v1/alerts-router.mjs';
 import { openStore } from './store.mjs';
-import { chronicleEvents, healthyDaemonProgress, silentStallAlerts } from './silent-stall-visibility.mjs';
+import { chronicleEvents, healthyDaemonProgress, silentStallAlerts } from './v1/silent-stall-visibility.mjs';
 
 const iso = ms => new Date(ms).toISOString();
 const tickError = (ms, code, project = 'darkfactory') => ({ ts: iso(ms), kind: 'daemon.tick_error', project,

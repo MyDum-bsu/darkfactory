@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { escapeHtml, styledButton } from './format.mjs';
+import { escapeHtml, styledButton } from '../format.mjs';
 import { parseAgyQuestionScreen } from './herdr-quiz-parser.mjs';
 
 const CALLBACK_TTL_MS = 24 * 60 * 60 * 1000;

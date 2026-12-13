@@ -1,4 +1,4 @@
-import { escapeHtml } from './format.mjs';
+import { escapeHtml } from '../format.mjs';
 
 export const MAX_HTML_REPORT_BYTES = 512 * 1024;
 

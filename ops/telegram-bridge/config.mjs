@@ -15,7 +15,7 @@ function strictInteger(text, predicate) {
   return Number.isSafeInteger(value) && predicate(value) ? value : null;
 }
 
-function readSecureEnvFile(path) {
+export function readSecureFile(path, limit = MAX_ENV_FILE) {
   if (typeof path !== 'string' || path.length === 0 || !isAbsolute(path)) failure();
   let fd;
   try {
@@ -25,7 +25,7 @@ function readSecureEnvFile(path) {
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || (st.mode & 0o400) === 0 || st.size > MAX_ENV_FILE) failure();
+    if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || (st.mode & 0o400) === 0 || st.nlink !== 1 || st.size > limit) failure();
     const buffer = Buffer.alloc(st.size);
     let offset = 0;
     while (offset < st.size) {
@@ -109,11 +109,11 @@ export function validWorkerSshHost(value) {
   return user === null || /^[A-Za-z0-9._-]{1,64}$/.test(user);
 }
 
-export function loadConfig(env = process.env) {
+export function configSource(env) {
   let source;
   if (Object.hasOwn(env, 'TELEGRAM_ENV_FILE')) {
     try {
-      source = parseEnv(readSecureEnvFile(env.TELEGRAM_ENV_FILE));
+      source = parseEnv(readSecureFile(env.TELEGRAM_ENV_FILE));
     } catch (error) {
       if (error?.code === CONFIG_ERROR) throw error;
       failure();
@@ -121,6 +121,11 @@ export function loadConfig(env = process.env) {
   } else {
     source = env;
   }
+  return source;
+}
+
+export function loadConfig(env = process.env) {
+  const source = configSource(env);
   const token = source.TELEGRAM_BOT_TOKEN;
   const match = typeof token === 'string' ? /^([1-9]\d*):[A-Za-z0-9_-]+$/.exec(token) : null;
   const ownerId = strictInteger(source.TELEGRAM_OWNER_USER_ID, value => value > 0);

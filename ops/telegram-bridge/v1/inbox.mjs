@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { appendPendingRoleContext, hilbertContextEntry } from './context.mjs';
-import { escapeHtml } from './format.mjs';
+import { escapeHtml } from '../format.mjs';
 
 export const INTAKE_TOPICS = Object.freeze(['ideas', 'toolbox']);
 export const INTAKE_TOPIC_TITLES = Object.freeze({ ideas: 'Ideas', toolbox: 'Toolbox' });

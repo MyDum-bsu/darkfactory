@@ -3,8 +3,8 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { createEcosystemTriageBridge } from '../ecosystem-watch/triage-bridge.mjs';
-import { appendPendingRoleContext } from './context.mjs';
-import { sanitizeIntakeText } from './inbox.mjs';
+import { appendPendingRoleContext } from './v1/context.mjs';
+import { sanitizeIntakeText } from './v1/inbox.mjs';
 
 const CALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
 
