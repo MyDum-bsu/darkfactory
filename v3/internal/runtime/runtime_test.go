@@ -71,8 +71,10 @@ func TestRouting(t *testing.T) {
 }
 func TestTrust(t *testing.T) {
 	home, tree := t.TempDir(), t.TempDir()
-	if Trust(home, tree) != nil || Trust(home, tree) != nil {
-		t.Fatal("trust")
+	for range 2 {
+		if Trust(home, tree) != nil {
+			t.Fatal("trust")
+		}
 	}
 	p := filepath.Join(home, ".codex", "config.toml")
 	f, e := os.Stat(p)

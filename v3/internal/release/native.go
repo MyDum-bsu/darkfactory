@@ -1,0 +1,128 @@
+package release
+
+import (
+	"context"
+	"df3/internal/book"
+	"df3/internal/runtime"
+	"df3/internal/strict"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Native is never selected by discovery. Pin the exact repository and the
+// local, version-reporting probe; deploy and rollback remain site hooks.
+type Native struct{ Remote, AskPass, CloudProject, Trigger, Probe string }
+type Pipeline struct {
+	Native
+	Project, Repo string
+	Fallback      Transport
+}
+
+func (p Pipeline) Valid() bool {
+	u, e := url.Parse(p.Remote)
+	if e != nil || !Allowed(p.Project) || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Host != "github.com" && u.Host != "gitlab.com" {
+		return false
+	}
+	parts := strings.Split(u.Path, "/")
+	if len(parts) != 3 || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[1]) || strings.TrimSuffix(parts[2], ".git") != p.Project {
+		return false
+	}
+	if p.CloudProject != "" && (!Allowed(p.CloudProject) || !Allowed(p.Trigger)) {
+		return false
+	}
+	v, e := url.Parse(p.Probe)
+	if e != nil || v.Scheme != "http" || v.Hostname() != "127.0.0.1" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || v.RawPath != "" || v.Path != "/version" {
+		return false
+	}
+	port, e := strconv.Atoi(v.Port())
+	return e == nil && port > 0 && port <= 65535
+}
+func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error) {
+	if !p.Valid() || !SHA.MatchString(sha) {
+		return "", book.ErrDenied
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
+	defer cancel()
+	switch stage {
+	case "push":
+		if !runtime.Clean(p.Repo, sha) {
+			return "", book.ErrDenied
+		}
+		git := func(args ...string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper="}, args...)...)
+			cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ASKPASS=" + p.AskPass, "PATH=/usr/bin:/bin"}
+			cmd.Dir = p.Repo
+			return cmd.Output()
+		}
+		if _, e := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Remote, sha+":refs/heads/main"); e != nil {
+			return "", book.ErrDenied
+		}
+		b, e := git("ls-remote", "--exit-code", p.Remote, "refs/heads/main")
+		if e != nil || strings.TrimSpace(string(b)) != sha+"\trefs/heads/main" {
+			return "", book.ErrDenied
+		}
+	case "ci":
+		if p.CloudProject == "" {
+			return p.Fallback.Step(ctx, stage, sha)
+		}
+		for {
+			cmd := exec.CommandContext(ctx, "gcloud", "builds", "list", "--project="+p.CloudProject, "--filter=substitutions.COMMIT_SHA="+sha, "--sort-by=~createTime", "--limit=30", "--format=json(status,buildTriggerId,substitutions)")
+			out, e := cmd.Output()
+			var rows []struct {
+				Status, BuildTriggerID string
+				Substitutions          map[string]string
+			}
+			if e != nil || strict.Decode(out, &rows) != nil {
+				return "", book.ErrDenied
+			}
+			for _, v := range rows {
+				if v.BuildTriggerID != p.Trigger || v.Substitutions["COMMIT_SHA"] != sha {
+					continue
+				}
+				switch v.Status {
+				case "SUCCESS":
+					return sha, nil
+				case "PENDING", "QUEUED", "WORKING":
+				default:
+					return "", book.ErrDenied
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(10 * time.Second):
+			}
+		}
+	case "smoke":
+		cl := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }}
+		req, e := http.NewRequestWithContext(ctx, "GET", p.Probe, nil)
+		if e != nil {
+			return "", e
+		}
+		res, e := cl.Do(req)
+		if e != nil {
+			return "", e
+		}
+		defer res.Body.Close()
+		data, e := io.ReadAll(io.LimitReader(res.Body, 4097))
+		var probe struct {
+			SHA     string
+			Healthy bool
+		}
+		if e != nil || len(data) > 4096 || res.StatusCode != 200 || strict.Decode(data, &probe) != nil || !probe.Healthy || probe.SHA != sha {
+			return "", book.ErrDenied
+		}
+	case "deploy", "rollback":
+		return p.Fallback.Step(ctx, stage, sha)
+	default:
+		return "", book.ErrDenied
+	}
+	return sha, nil
+}

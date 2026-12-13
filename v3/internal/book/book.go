@@ -2,6 +2,7 @@
 package book
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -28,6 +29,7 @@ type Request struct {
 	Created, Closed                                  int64
 }
 type Task struct {
+	Preferred                                                                                                             string
 	ID, Request, Project, Parent, Title, Role, Effort, Status, Release, Worktree, Branch, SHA, Verified, Source, Feedback string
 	Deps                                                                                                                  []string
 	Priority, Rework, Max                                                                                                 int
@@ -54,6 +56,7 @@ type Decision struct {
 	At                                              int64
 }
 type Run struct {
+	Reserved                                                                           int
 	ID, Task, Role, Provider, Model, Family, Machine, Tab, Status, Error, SHA, Verdict string
 	Attempt, Exit, TokensIn, TokensOut, CostMicro                                      int
 	Start, End                                                                         int64
@@ -111,6 +114,9 @@ type Transition struct {
 	At         int64
 }
 type State struct {
+	Seq       int   `json:"-"`
+	Last      int64 `json:"-"`
+	transient bool
 	Changes   []Transition        `json:"-"`
 	Projects  map[string]Project  `json:",omitempty"`
 	Requests  map[string]Request  `json:",omitempty"`
@@ -236,6 +242,7 @@ func Open(path string) (*Book, error) {
 	}
 	db.SetMaxOpenConns(1)
 	_, e = db.Exec(`CREATE TABLE IF NOT EXISTS book_events(seq INTEGER PRIMARY KEY,ts INTEGER NOT NULL UNIQUE,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,event_kind TEXT NOT NULL,payload_json BLOB NOT NULL,sha256_prev TEXT NOT NULL,sha256 TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS wake ON book_events(seq) WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery');
  CREATE TRIGGER IF NOT EXISTS sequential BEFORE INSERT ON book_events WHEN NEW.seq != COALESCE((SELECT max(seq)+1 FROM book_events),1) OR NEW.ts<=COALESCE((SELECT max(ts) FROM book_events),0) OR NEW.sha256_prev!=COALESCE((SELECT sha256 FROM book_events ORDER BY seq DESC LIMIT 1),'') BEGIN SELECT RAISE(ABORT,'non-sequential'); END;
  CREATE TRIGGER IF NOT EXISTS immutable BEFORE UPDATE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
  CREATE TRIGGER IF NOT EXISTS permanent BEFORE DELETE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;`)
@@ -288,11 +295,9 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		b.schema = schema
 		b.live = State{}
 		b.head = ""
-		if n := len(s.History); n > 0 {
-			last = s.History[n-1].At
-		}
+		last = s.Last
 	}
-	rows, e := db.Query(`SELECT * FROM book_events WHERE seq>? AND (?=0 OR ts<=?) ORDER BY seq`, len(s.History), at, at)
+	rows, e := db.Query(`SELECT * FROM book_events WHERE seq>? AND (?=0 OR ts<=?) ORDER BY seq`, s.Seq, at, at)
 	if e != nil {
 		return s, "", e
 	}
@@ -305,12 +310,14 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		if e = rows.Scan(&seq, &m.At, &typ, &m.ID, &m.Kind, &p, &prev, &hash); e != nil {
 			return s, "", e
 		}
-		if seq != len(s.History)+1 || m.At <= last || prev != head || digest(seq, m, typ, prev, p) != hash {
+		if seq != s.Seq+1 || m.At <= last || prev != head || digest(seq, m, typ, prev, p) != hash {
 			return s, "", errors.New("broken book chain")
 		}
 		var delta struct{ Tasks map[string]Task }
-		if e = json.Unmarshal(p, &delta); e != nil {
-			return s, "", e
+		if bytes.Contains(p, []byte(`"Tasks":`)) {
+			if e = json.Unmarshal(p, &delta); e != nil {
+				return s, "", e
+			}
 		}
 		for _, id := range slices.Sorted(maps.Keys(delta.Tasks)) {
 			t := delta.Tasks[id]
@@ -321,6 +328,25 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		if e = json.Unmarshal(p, &s); e != nil {
 			return s, "", e
 		}
+		// History is the scrubber index, not the event count. Keep the first and
+		// latest instant and semantic changes, not every idle poll or heartbeat.
+		if s.transient && len(s.History) > 1 {
+			s.History = s.History[:len(s.History)-1]
+		}
+		s.transient = false
+		if typ == "book.Sample" || typ == "book.Queue" && m.Kind == "dispatch" || m.Kind == "heartbeat" || m.Kind == "cursor" || m.Kind == "delivery" {
+			var groups map[string]json.RawMessage
+			if e = json.Unmarshal(p, &groups); e != nil {
+				return s, "", e
+			}
+			if len(groups) == 1 {
+				for k := range groups {
+					s.transient = k == "Samples" || k == "Queues" || k == "Signals" || k == "Leases"
+				}
+			}
+		}
+		s.Seq = seq
+		s.Last = m.At
 		s.History = append(s.History, m)
 		last = m.At
 		head = hash
@@ -397,6 +423,11 @@ func trim(s State, last int64) {
 		}
 	}
 }
+func (b *Book) Watermark() (int, error) {
+	var n int
+	err := b.db.QueryRow(`SELECT coalesce(max(seq),0) FROM book_events WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery')`).Scan(&n)
+	return n, err
+}
 func (b *Book) Count() (int, error) {
 	var n int
 	e := b.db.QueryRow("SELECT coalesce(max(seq),0) FROM book_events").Scan(&n)
@@ -420,12 +451,12 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 	if e != nil {
 		return e
 	}
-	n := len(s.History)
+	n := s.Seq
 	if at == 0 {
 		at = time.Now().UnixMilli()
 	}
 	if n > 0 {
-		at = max(at, s.History[n-1].At+1)
+		at = max(at, s.Last+1)
 	}
 	x := &Tx{State: s, At: at}
 	if e = fn(x); e != nil || x.typ == "" {

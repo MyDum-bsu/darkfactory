@@ -22,6 +22,7 @@ import (
 )
 
 type Policy struct {
+	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
 	Seats                                                                 []runtime.Seat
 	Files                                                                 []verify.File
@@ -35,6 +36,7 @@ type Engine struct {
 	Adapter     runtime.Adapter
 	Transport   release.Transport
 	integration sync.Mutex
+	active      sync.Map
 }
 
 func (e *Engine) Validate() error {
@@ -62,22 +64,7 @@ func (e *Engine) stopped() bool {
 	}
 	return e.Limits.Killed
 }
-func (e *Engine) quota() map[string]int {
-	if e.QuotaFile == "" {
-		return e.Limits.Quota
-	}
-	var q struct {
-		Remaining map[string]int
-		At        int64
-	}
-	b, err := os.ReadFile(e.QuotaFile)
-	now := time.Now().UnixMilli()
-	if err != nil || json.Unmarshal(b, &q) != nil || q.At > now || q.At < now-300000 {
-		return nil
-	}
-	return q.Remaining
-}
-func (e *Engine) Tick(ctx context.Context) error {
+func (e *Engine) dispatch(free int, launch func(book.Lease)) error {
 	if err := e.Validate(); err != nil {
 		return err
 	}
@@ -86,9 +73,9 @@ func (e *Engine) Tick(ctx context.Context) error {
 		return err
 	}
 	limits := e.Limits
+	limits.FreeMiB = free
 	limits.Killed = e.stopped()
 	limits.Quota = e.quota()
-	var leases []book.Lease
 	err = e.B.Change(0, "tick", func(x *book.Tx) error {
 		if e.Defaults {
 			if err := x.Defaults(e.Project); err != nil {
@@ -132,20 +119,26 @@ func (e *Engine) Tick(ctx context.Context) error {
 		if l.ID == "" {
 			break
 		}
-		leases = append(leases, l)
+		launch(l)
 	}
+	return nil
+}
+func (e *Engine) Tick(ctx context.Context) error {
 	var wg sync.WaitGroup
-	fail := make(chan error, len(leases))
-	for _, l := range leases {
+	fail := make(chan error, 1)
+	err := e.dispatch(e.Limits.FreeMiB, func(l book.Lease) {
 		wg.Go(func() {
 			if err := e.work(ctx, l); err != nil {
-				fail <- err
+				select {
+				case fail <- err:
+				default:
+				}
 			}
 		})
-	}
+	})
 	wg.Wait()
 	close(fail)
-	return <-fail
+	return errors.Join(err, <-fail)
 }
 
 type attempt struct {
@@ -276,8 +269,16 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 	var r book.Run
 	var result runtime.Result
 	var f book.Check
-	for range len(a.Seats) {
-		seat, err := runtime.Route(a.Seats, a.quota(), append(except, a.excluded...)...)
+	seats := a.Seats
+	if role == "worker" {
+		seats = preferred(seats, a.t.Preferred)
+	}
+	for range len(seats) {
+		seat, err := runtime.Route(seats, a.quota(), append(except, a.excluded...)...)
+		if role == "check" {
+			seat = a.Seats[0]
+			err = nil
+		}
 		if err != nil {
 			return r, result, f, errQuota
 		}
@@ -288,6 +289,16 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		job := runtime.Job{ID: id, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
+		job.Pool = a.Seats
+		if role != "check" {
+			job.MaxCostMicro = a.CallCosts[key(seat)]
+		}
+		if role == "critic" || role == "arbiter" {
+			job.Diff, err = runtime.Git(job.Tree, "diff", "--no-ext-diff", "--no-textconv", a.main, job.SHA)
+			if err != nil || len(job.Diff) > 524288 || book.Sensitive(job.Diff) {
+				return r, result, f, book.ErrDenied
+			}
+		}
 		if file != nil {
 			job.Args, err = file.Args(job.Tree)
 			if err != nil {
@@ -300,6 +311,18 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Tab: id, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
 		err = a.change("start", false, func(x *book.Tx) error {
+			if err := a.reserve(x, a.t, job); err != nil {
+				return err
+			}
+			r.Reserved = job.MaxCostMicro
+			if role == "critic" || role == "arbiter" {
+				for _, id := range slices.Sorted(maps.Keys(x.Checks)) {
+					c := x.Checks[id]
+					if c.SHA == job.SHA && x.Runs[c.Run].Task == a.t.ID {
+						job.Checks = append(job.Checks, c)
+					}
+				}
+			}
 			for _, past := range x.Runs {
 				if past.Task == r.Task && past.Role == role {
 					r.Attempt++
@@ -326,7 +349,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			return r, result, f, err
 		}
 		result, err = a.Adapter.Call(a.ctx, job)
-		ok := err == nil && result.ID == id && result.CostMicro >= 0 && result.CostMicro <= a.CapMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
+		ok := err == nil && result.ID == id && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
 		if role == "worker" && ok {
 			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
 			ok = err == nil
@@ -373,6 +396,21 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		err = a.change(r.Status, false, func(x *book.Tx) error {
 			r.End = x.At
+			if r.Limit || result.QuotaKnown {
+				pct := result.Remaining
+				if r.Limit {
+					pct = 0
+				}
+				x.Put(book.Signal{ID: "quota:" + key(seat), Kind: "quota", At: x.At, Ref: fmt.Sprint(pct)})
+			}
+			if r.Status != "ok" {
+				for _, other := range x.Runs {
+					if other.Task == r.Task && other.Role == role && other.Status == r.Status && other.End > 0 && other.End >= x.At-86400000 {
+						x.Put(book.Signal{ID: "repeat:" + r.ID, Kind: "repeat", Ref: r.Task, At: x.At})
+						break
+					}
+				}
+			}
 			if f.ID != "" {
 				f.Duration = r.End - r.Start
 				x.Put(f)
@@ -421,7 +459,7 @@ func (a *attempt) plan(steps []runtime.Step) error {
 			}
 			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 			ids = append(ids, id)
-			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: step.Title, Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "not_required"})
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "not_required"})
 		}
 		id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 		x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: "high", Priority: a.t.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "unverified"})

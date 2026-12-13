@@ -19,14 +19,35 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
 )
 
 func main() {
+	if os.Args[0] == "/driver" {
+		if runtime.Driver(context.Background(), os.Stdin, os.Stdout, "/provider.sock") != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		if os.Getenv("GOMAXPROCS") == "" {
+			goruntime.GOMAXPROCS(2)
+		}
+		if os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetMemoryLimit(9 << 20)
+		}
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "agent" || os.Args[1] == "df3-agent") {
 		goruntime.GOMAXPROCS(1)
+		// The sampler owns no persistent state or children. Default signal handling
+		// avoids a second goroutine and signal dispatcher on constrained hosts.
+		if run(context.Background(), os.Args[1:]) != nil {
+			os.Exit(1)
+		}
+		return
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

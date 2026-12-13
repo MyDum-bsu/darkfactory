@@ -147,7 +147,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, 65536)
 	if !mini && path == "/api/sample" && r.Method == "POST" && s.Live != nil {
 		var data strings.Builder
-		if _, e := io.Copy(&data, body); e != nil || telemetry.Accept(s.Live, s.Keys, []byte(data.String()), r.Header.Get("X-Signature"), time.Now().UnixMilli()) != nil {
+		if _, e := io.Copy(&data, body); e != nil || len(r.Header.Values("X-Signature")) != 1 || r.URL.RawQuery != "" || telemetry.Accept(s.Live, s.Keys, []byte(data.String()), r.Header.Get("X-Signature"), time.Now().UnixMilli()) != nil {
 			deny()
 			return
 		}
@@ -296,6 +296,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
+		h.Set("Content-Security-Policy", htmlsnap.CSP+"; frame-ancestors 'none'")
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		htmlsnap.Render(w, state, at)
 	default:

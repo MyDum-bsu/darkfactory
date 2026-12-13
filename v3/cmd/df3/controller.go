@@ -5,6 +5,7 @@ import (
 	"context"
 	"df3/internal/book"
 	"df3/internal/engine"
+	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/telegram"
 	"df3/internal/telemetry"
@@ -19,6 +20,7 @@ import (
 )
 
 type enrollment struct {
+	Native                                 *release.Native
 	Policy                                 engine.Policy
 	Tools, Socket, Image                   string
 	Scope                                  []string
@@ -69,6 +71,15 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if mode != "run" && mode != "tick" && mode != "preference" {
 		return book.ErrDenied
 	}
+	if c.Runner == "builtin" {
+		if c.ExternalIsolation || c.Socket == "" {
+			return book.ErrDenied
+		}
+		c.Runner, e = os.Executable()
+		if e != nil {
+			return e
+		}
+	}
 	space, e := runtime.Space(docs, p.Repo, p.Project, c.Name, c.Space)
 	if e != nil || !trusted(c.Runner) || p.KillFile == "" || p.QuotaFile == "" || c.Rank < 1 || c.Slots < 1 || c.IdleSeconds < 1 || c.WallSeconds < c.IdleSeconds || c.WallSeconds > 86400 {
 		return book.ErrDenied
@@ -90,8 +101,21 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 			return book.ErrDenied
 		}
 	}
+	var transport release.Transport = hooks{p.Repo, c.Hooks}
 	if p.Publish {
-		for _, step := range []string{"push", "ci", "deploy", "smoke", "rollback"} {
+		stages := []string{"push", "ci", "deploy", "smoke", "rollback"}
+		if c.Native != nil {
+			pipeline := release.Pipeline{Native: *c.Native, Project: p.Project, Repo: p.Repo, Fallback: transport}
+			if !pipeline.Valid() || !trusted(pipeline.AskPass) || strings.HasPrefix(pipeline.AskPass, p.Repo+"/") {
+				return book.ErrDenied
+			}
+			transport = pipeline
+			stages = []string{"deploy", "rollback"}
+			if pipeline.CloudProject == "" {
+				stages = append(stages, "ci")
+			}
+		}
+		for _, step := range stages {
 			if !trusted(c.Hooks[step]) || strings.HasPrefix(c.Hooks[step], p.Repo+"/") {
 				return book.ErrDenied
 			}
@@ -117,7 +141,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 		return e
 	}
 	g := runtime.Gateway{Scope: c.Scope, Socket: c.Socket, Image: c.Image, Tools: c.Tools, ExternalIsolation: c.ExternalIsolation, Binary: bin, Space: space, Dir: c.Spool, Runner: c.Runner, Idle: time.Duration(c.IdleSeconds) * time.Second, Wall: time.Duration(c.WallSeconds) * time.Second}
-	eng := engine.Engine{Policy: p, B: b, Adapter: g, Transport: hooks{p.Repo, c.Hooks}}
+	eng := engine.Engine{Policy: p, B: b, Adapter: g, Transport: transport}
 	if e = eng.Validate(); e != nil {
 		return e
 	}
@@ -146,35 +170,16 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	}); e != nil {
 		return e
 	}
-	for {
-		if e = eng.Reconcile(c.Spool); e != nil {
-			return e
-		}
-		_, free := telemetry.Memory()
-		eng.Limits.FreeMiB = int(free)
-		if e = runtime.Atomic(filepath.Join(c.Spool, "heartbeat"), []byte(fmt.Sprint(time.Now().UnixMilli()))); e != nil {
-			return e
-		}
-		if e = eng.Tick(ctx); e != nil || mode == "tick" {
-			return e
-		}
-		n, e := b.Count()
-		if e != nil {
-			return e
-		}
-		for range 15 {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(time.Second):
-			}
-			v, e := b.Count()
-			if e != nil {
-				return e
-			}
-			if v != n {
-				break
-			}
-		}
+	if mode == "run" {
+		return eng.Run(ctx, c.Spool)
 	}
+	if e = eng.Reconcile(c.Spool); e != nil {
+		return e
+	}
+	_, free := telemetry.Memory()
+	eng.Limits.FreeMiB = int(free)
+	if e = runtime.Atomic(filepath.Join(c.Spool, "heartbeat"), []byte(fmt.Sprint(time.Now().UnixMilli()))); e != nil {
+		return e
+	}
+	return eng.Tick(ctx)
 }

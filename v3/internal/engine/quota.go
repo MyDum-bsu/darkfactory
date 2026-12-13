@@ -1,0 +1,90 @@
+package engine
+
+import (
+	"df3/internal/book"
+	"df3/internal/runtime"
+	"encoding/json"
+	"maps"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func key(s runtime.Seat) string { return s.Provider + "/" + s.Model }
+func (e *Engine) quota() map[string]int {
+	now := time.Now().UnixMilli()
+	q := maps.Clone(e.Limits.Quota)
+	var stamp int64
+	if e.QuotaFile != "" {
+		var src struct {
+			At        int64
+			Remaining map[string]int
+			Headers   map[string]map[string]string
+		}
+		q = nil
+		if raw, err := os.ReadFile(e.QuotaFile); err == nil && json.Unmarshal(raw, &src) == nil && src.At > now-300000 && src.At <= now {
+			stamp = src.At
+			q = src.Remaining
+			if q == nil {
+				q = map[string]int{}
+			}
+			for id, h := range src.Headers {
+				if pct, ok := runtime.QuotaHeader(h); ok {
+					q[id] = pct
+				}
+			}
+		}
+	}
+	s, err := e.B.View(0)
+	if err != nil {
+		return nil
+	}
+	out := map[string]int{}
+	for _, seat := range e.Seats {
+		id := key(seat)
+		pct, known := q[id]
+		v := s.Signals["quota:"+id]
+		if v.At > stamp && v.At > now-300000 {
+			pct, err = strconv.Atoi(v.Ref)
+			known = err == nil
+		}
+		if known && pct >= 0 && pct <= 100 {
+			out[id] = pct
+		}
+	}
+	return out
+}
+func (e *Engine) reserve(x *book.Tx, t book.Task, j runtime.Job) error {
+	remaining := e.CapMicro
+	for _, r := range x.Runs {
+		if x.Tasks[r.Task].Request != t.Request {
+			continue
+		}
+		n := r.CostMicro
+		if r.Status != "ok" {
+			n = max(n, r.Reserved)
+		}
+		if n < 0 || n > remaining {
+			return book.ErrDenied
+		}
+		remaining -= n
+	}
+	if j.MaxCostMicro < 0 || j.MaxCostMicro > remaining {
+		return book.ErrDenied
+	}
+	return nil
+}
+func preferred(seats []runtime.Seat, id string) []runtime.Seat {
+	if id == "" {
+		return seats
+	}
+	for i, s := range seats {
+		if strings.EqualFold(key(s), id) {
+			out := []runtime.Seat{s}
+			out = append(out, seats[:i]...)
+			return append(out, seats[i+1:]...)
+		}
+	}
+	return nil
+}

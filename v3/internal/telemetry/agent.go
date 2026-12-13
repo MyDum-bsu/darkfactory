@@ -6,8 +6,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/strict"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -30,7 +30,7 @@ var validID = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`
 
 func Accept(b *book.Book, keys map[string]string, body []byte, sig string, now int64) error {
 	var v book.Sample
-	if json.Unmarshal(body, &v) != nil {
+	if strict.Decode(body, &v) != nil {
 		return book.ErrDenied
 	}
 	key := keys[v.Machine]
@@ -74,7 +74,9 @@ func Send(ctx context.Context, endpoint, key string, v book.Sample) error {
 	if !idOK(v.Machine) || !idOK(v.Role) {
 		return book.ErrDenied
 	}
-	b := fmt.Appendf(nil, `{"Machine":%q,"Role":%q,"At":%d,"Heartbeat":%d,"Online":%t,"Total":%d,"Free":%d,"CPU":%.5f,"Load":%.5f,"Disk":%.5f,"Other":%.5f,"Runs":{`, v.Machine, v.Role, v.At, v.Heartbeat, v.Online, v.Total, v.Free, v.CPU, v.Load, v.Disk, v.Other)
+	integer := func(n int64) string { return strconv.FormatInt(n, 10) }
+	decimal := func(n float64) string { return strconv.FormatFloat(n, 'f', 5, 64) }
+	b := []byte(`{"Machine":"` + v.Machine + `","Role":"` + v.Role + `","At":` + integer(v.At) + `,"Heartbeat":` + integer(v.Heartbeat) + `,"Online":` + strconv.FormatBool(v.Online) + `,"Total":` + integer(v.Total) + `,"Free":` + integer(v.Free) + `,"CPU":` + decimal(v.CPU) + `,"Load":` + decimal(v.Load) + `,"Disk":` + decimal(v.Disk) + `,"Other":` + decimal(v.Other) + `,"Runs":{`)
 	for id, u := range v.Runs {
 		if !idOK(id) {
 			return book.ErrDenied
@@ -82,7 +84,7 @@ func Send(ctx context.Context, endpoint, key string, v book.Sample) error {
 		if b[len(b)-1] != '{' {
 			b = append(b, ',')
 		}
-		b = fmt.Appendf(b, `%q:{"CPU":%.5f,"MiB":%d}`, id, u.CPU, u.MiB)
+		b = append(b, `"`+id+`":{"CPU":`+decimal(u.CPU)+`,"MiB":`+integer(u.MiB)+`}`...)
 	}
 	b = append(b, '}', '}')
 	// Single Linux loopback socket. No proxy inheritance, redirects, DNS or transport pool.
@@ -198,9 +200,11 @@ func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (book.Sample, bo
 	s.total = total
 	s.idle = idle
 	roots := map[string]string{}
-	files, _ := filepath.Glob(filepath.Join(dir, "*.pid"))
-	for _, path := range files {
-		roots[read(path)] = strings.TrimSuffix(filepath.Base(path), ".pid")
+	files, _ := os.ReadDir(dir)
+	for _, f := range files {
+		if f.Type().IsRegular() && strings.HasSuffix(f.Name(), ".pid") {
+			roots[read(filepath.Join(dir, f.Name()))] = strings.TrimSuffix(f.Name(), ".pid")
+		}
 	}
 	ticks := map[string]int64{}
 	seen := map[string]bool{}

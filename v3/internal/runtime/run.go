@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"df3/internal/book"
+	"df3/internal/strict"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -71,12 +72,18 @@ type Step struct {
 	Deps                           []int
 }
 type Job struct {
+	MaxCostMicro                                    int
+	Scope                                           []string
+	Pool                                            []Seat
+	Diff                                            string
+	Checks                                          []book.Check
 	ID, Role, Tree, SHA, Effort, DataOnly, Feedback string
 	Seat                                            Seat
 	ReadOnly                                        bool
 	Args                                            []string
 }
 type Result struct {
+	QuotaKnown                                bool
 	ID, SHA, Verdict, Finding, Patch, Nonce   string
 	Steps                                     []Step
 	TokensIn, TokensOut, CostMicro, Remaining int
@@ -108,6 +115,7 @@ func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
 		return Result{}, book.ErrDenied
 	}
 	path := filepath.Join(g.Dir, j.ID)
+	j.Scope = g.Scope
 	nonce := rand.Text()
 	b, e := json.Marshal(ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: nonce, Scope: g.Scope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation})
 	if e != nil {
@@ -132,7 +140,7 @@ func Receipt(path string) (r Result, e error) {
 	if e != nil {
 		return r, e
 	}
-	e = json.Unmarshal(b, &r)
+	e = strict.Decode(b, &r)
 	var t ticket
 	raw, err := os.ReadFile(path)
 	if e == nil && (err != nil || json.Unmarshal(raw, &t) != nil || t.Nonce == "" || r.Nonce != t.Nonce || t.Job.ID != r.ID || r.ID != filepath.Base(path)) {
@@ -148,7 +156,7 @@ func panel(j Job, state string) {
 func Tab(path string) error {
 	var t ticket
 	b, e := os.ReadFile(path)
-	if e != nil || json.Unmarshal(b, &t) != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|arbiter)$`).MatchString(t.Job.Role) {
+	if e != nil || strict.Decode(b, &t) != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|arbiter)$`).MatchString(t.Job.Role) {
 		return book.ErrDenied
 	}
 	claim, e := os.OpenFile(path+".claimed", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -253,7 +261,7 @@ func Tab(path string) error {
 				}
 			} else if err == nil && out.Len() <= 8<<20 {
 				if t.ExternalIsolation {
-					e = json.Unmarshal(out.Bytes(), &r)
+					e = strict.Decode(out.Bytes(), &r)
 				} else {
 					r, e = result(j, out.Bytes(), t.Scope)
 				}

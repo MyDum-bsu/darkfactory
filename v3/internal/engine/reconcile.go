@@ -12,7 +12,8 @@ import (
 func (e *Engine) Reconcile(spool string) error {
 	return e.B.Change(0, "reconcile", func(x *book.Tx) error {
 		for id, l := range x.Leases {
-			if l.Token == "" || l.Project != e.Project {
+			_, active := e.active.Load(l.Token)
+			if active || l.Token == "" || l.Project != e.Project {
 				continue
 			}
 			t := x.Tasks[id]
