@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,8 +75,13 @@ func TestProjectCheckHooks(t *testing.T) {
 	if !verify.Passed(f) || !strings.Contains(detail, e.PreviewBase+"/score") || !strings.Contains(detail, j.ID+"/desktop.png") || !strings.Contains(detail, j.ID+"/mobile.png") {
 		t.Fatal("preview links", detail)
 	}
-	for _, url := range []string{"http://preview.example.org/build", "https://other.invalid/build", e.PreviewBase + "-private", e.PreviewBase + "/../path", e.PreviewBase + "/%2e%2E", e.PreviewBase + "?view=abc", "https://user@preview.example.org/build"} {
-		if f, _ = e.checkResult(j, fs[1], runtime.Result{Output: "DF3_PREVIEW=" + url}); f.Failed == 0 {
+	withUser, err := url.Parse(e.PreviewBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withUser.User = url.User("fixture")
+	for _, address := range []string{"http://preview.example.org/build", "https://other.invalid/build", e.PreviewBase + "-private", e.PreviewBase + "/../path", e.PreviewBase + "/%2e%2E", e.PreviewBase + "?view=abc", withUser.String()} {
+		if f, _ = e.checkResult(j, fs[1], runtime.Result{Output: "DF3_PREVIEW=" + address}); f.Failed == 0 {
 			t.Fatal("untrusted URL")
 		}
 	}
