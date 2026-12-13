@@ -144,7 +144,7 @@ function App() {
     [zone, setZone] = pref("zone", "UTC"),
     [size, setSize] = pref("size", "100"),
     [start, setStart] = pref("start", "map"),
-    [data, setData] = useState(url.searchParams.get("mode") || "demo"),
+    [data, setData] = useState(url.searchParams.get("mode") || ""),
     [token, setToken] = useState(""),
     [id, open] = useState(""),
     [project, filter] = useState(""),
@@ -157,7 +157,7 @@ function App() {
     auth = mini ? "tma " + init : token ? "Bearer " + token : "",
     headers: Record<string, string> = auth ? { Authorization: auth } : {},
     api = (path: string, time = 0) =>
-      `${mini ? "/miniapp" : ""}/api/${path}?mode=${data}${time ? "&at=" + new Date(time).toISOString() : ""}${from && from < (time || Date.now()) ? "&from=" + new Date(from).toISOString() : ""}`;
+      `${mini ? "/miniapp" : ""}/api/${path}?${[data ? "mode=" + encodeURIComponent(data) : "", time ? "at=" + new Date(time).toISOString() : "", from && from < (time || Date.now()) ? "from=" + new Date(from).toISOString() : ""].filter(Boolean).join("&")}`;
   const fetchState = async (t: number) => {
     const r = await fetch(api("state", t), { headers });
     if (!r.ok) throw Error();
@@ -177,11 +177,15 @@ function App() {
     marks = live.data?.History ?? [],
     idx = at ? marks.findLastIndex((m) => m.At <= at) : marks.length - 1;
   useEffect(() => {
+    if (!data && live.data) {
+      setData(live.data.Demo ? "demo" : "live");
+      return;
+    }
     if (mini || data !== "demo") return;
     const events = new EventSource(api("events"));
     events.onmessage = () => void live.refetch();
     return () => events.close();
-  }, [data]);
+  }, [data, live.data?.Demo]);
   useEffect(() => {
     if (!playing) return;
     const next = marks[idx + 1];
@@ -196,7 +200,7 @@ function App() {
     const u = new URL(location.href);
     if (at) u.searchParams.set("at", new Date(at).toISOString());
     else u.searchParams.delete("at");
-    u.searchParams.set("mode", data);
+    if (data) u.searchParams.set("mode", data);
     history.replaceState(null, "", u);
   }, [at, data]);
   useLayoutEffect(() => {

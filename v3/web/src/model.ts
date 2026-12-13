@@ -94,6 +94,7 @@ export type State = {
   Free: number;
   Diagnostics: Record<string, number>;
   Writable: boolean;
+  Demo: boolean;
 };
 export const list = <T>(items?: Record<string, T> | null) =>
   Object.values(items ?? {});

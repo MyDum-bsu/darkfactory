@@ -832,9 +832,6 @@ td:first-child {
   .row > svg {
     display: none;
   }
-  .row > span.amber {
-    max-width: 30%;
-  }
   .track {
     grid-template-columns: 30% 1fr;
     gap: 10px;
@@ -1024,7 +1021,13 @@ meter.Wait::-webkit-meter-optimum-value {
     padding: 0;
   }
   .ledger .line select {
-    flex: 1;
+    flex: 1 1 145px;
+  }
+  .ledger .line .search {
+    flex: 1 1 145px;
+  }
+  .ledger .line .search input {
+    width: 100%;
   }
   .track small {
     font-size: 0.77rem;

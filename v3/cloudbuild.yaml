@@ -1,0 +1,11 @@
+# Supply a digest-pinned builder containing Go 1.27+, gcc, Node 22, pytest,
+# Playwright Chromium 1259, and populated Go and npm caches. No deploy step.
+steps:
+  - name: '${_TOOLCHAIN}'
+    dir: v3
+    entrypoint: make
+    args: ['deps', 'check']
+    env: ['GOPROXY=off', 'npm_config_offline=true', 'npm_config_audit=false']
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 900s
