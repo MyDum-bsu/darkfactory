@@ -48,7 +48,7 @@ func (p Pipeline) Valid() bool {
 	return e == nil && port > 0 && port <= 65535
 }
 func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error) {
-	if !p.Valid() || !SHA.MatchString(sha) {
+	if !p.Valid() || !SHA.MatchString(sha) || parent.Err() != nil {
 		return "", book.ErrDenied
 	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
@@ -59,7 +59,8 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 	ref := "refs/heads/" + p.Branch
 	switch stage {
 	case "push":
-		if !runtime.Clean(p.Repo, sha) {
+		branch, err := runtime.Git(p.Repo, "symbolic-ref", "HEAD")
+		if err != nil || branch != ref || !runtime.Clean(p.Repo, sha) {
 			return "", book.ErrDenied
 		}
 		git := func(args ...string) ([]byte, error) {
@@ -77,6 +78,9 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 		}
 	case "ci":
 		if p.CloudProject == "" {
+			if p.Fallback == nil {
+				return "", book.ErrDenied
+			}
 			return p.Fallback.Step(ctx, stage, sha)
 		}
 		for {
@@ -128,6 +132,9 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 			return "", book.ErrDenied
 		}
 	case "deploy", "rollback":
+		if p.Fallback == nil {
+			return "", book.ErrDenied
+		}
 		return p.Fallback.Step(ctx, stage, sha)
 	default:
 		return "", book.ErrDenied

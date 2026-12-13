@@ -11,6 +11,7 @@ frontend:
 
 build: frontend
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o bin/df3 ./cmd/df3
+	chmod 0755 bin/df3
 
 check: build
 	$(GO) vet ./...

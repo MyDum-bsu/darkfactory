@@ -183,7 +183,7 @@ func Driver(ctx context.Context, in io.Reader, out io.Writer, socket string) err
 	}
 	headers := map[string]string{}
 	for k := range resp.Header {
-		headers[k] = resp.Header.Get(k)
+		headers[k] = strings.Join(resp.Header.Values(k), ",")
 	}
 	r.Remaining, r.QuotaKnown = QuotaHeader(headers)
 	return json.NewEncoder(out).Encode(r)

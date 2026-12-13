@@ -11,6 +11,7 @@ import (
 	"df3/internal/telemetry"
 	"fmt"
 	"gopkg.in/yaml.v3"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,7 +48,8 @@ func (h hooks) Step(ctx context.Context, stage, sha string) (string, error) {
 }
 func trusted(path string) bool {
 	st, e := os.Lstat(path)
-	return e == nil && filepath.IsAbs(path) && st.Mode().IsRegular() && st.Mode().Perm()&0022 == 0 && st.Mode().Perm()&0100 != 0
+	real, resolveErr := filepath.EvalSymlinks(path)
+	return e == nil && resolveErr == nil && real == path && filepath.IsAbs(path) && st.Mode().IsRegular() && st.Mode().Perm()&0022 == 0 && st.Mode().Perm()&0100 != 0
 }
 func controller(ctx context.Context, mode string, b *book.Book, path, docs string) error {
 	var c enrollment
@@ -61,12 +63,15 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	}
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
-	if d.Decode(&c) != nil {
+	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return book.ErrDenied
 	}
 	p := c.Policy
 	p.Scope = c.Scope
 	if mode == "telegram" {
+		if c.ASR != "" && !trusted(c.ASR) {
+			return book.ErrDenied
+		}
 		return telegram.Serve(ctx, telegram.Bridge{Config: c.Forum, B: b}, c.ASR)
 	}
 	if mode != "run" && mode != "tick" && mode != "preference" {
@@ -85,7 +90,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if e != nil || !trusted(c.Runner) || p.KillFile == "" || p.QuotaFile == "" || c.Rank < 1 || c.Slots < 1 || c.IdleSeconds < 1 || c.WallSeconds < c.IdleSeconds || c.WallSeconds > 86400 {
 		return book.ErrDenied
 	}
-	if (p.Publish || c.Image != "") && c.ExternalIsolation || !c.ExternalIsolation && len(c.Scope) == 0 || strings.HasPrefix(c.Runner, p.Repo+"/") {
+	if (p.Publish || c.Image != "") && c.ExternalIsolation || len(c.Scope) == 0 || strings.HasPrefix(c.Runner, p.Repo+"/") {
 		return book.ErrDenied
 	}
 	for _, item := range c.Scope {
@@ -134,7 +139,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 		return e
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if mode != "preference" && syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		return book.ErrDenied
 	}
 	bin, e := os.Executable()
@@ -149,7 +154,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if mode == "preference" {
 		return b.Change(0, "preference", func(x *book.Tx) error {
 			t := x.Tasks[c.Preference]
-			if t.Project != p.Project || t.Status != "queued" || t.Priority >= 4 || t.Source != "" {
+			if x.Projects[p.Project].Space != space || t.Project != p.Project || t.Status != "queued" || t.Priority >= 4 || t.Source != "" {
 				return book.ErrDenied
 			}
 			return x.Ask(t, "timer", "Снизить приоритет до 4?", p.Defaults)

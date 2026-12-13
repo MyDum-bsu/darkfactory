@@ -81,7 +81,8 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		name string
 		dest *string
 	}{{"push", &p.Push}, {"ci", &p.CI}, {"deploy", &p.Deploy}, {"smoke", &p.Smoke}} {
-		if fence() != nil || !runtime.Clean(repo, p.SHA) {
+		current, err := runtime.Git(repo, "branch", "--show-current")
+		if err != nil || current != p.Branch || ctx.Err() != nil || fence() != nil || !runtime.Clean(repo, p.SHA) {
 			return p, book.ErrDenied
 		}
 		got, e := tr.Step(ctx, stage.name, p.SHA)
@@ -96,7 +97,8 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		}
 		*stage.dest = got
 	}
-	if !runtime.Clean(repo, p.SHA) {
+	current, err := runtime.Git(repo, "branch", "--show-current")
+	if err != nil || current != p.Branch || ctx.Err() != nil || fence() != nil || !runtime.Clean(repo, p.SHA) {
 		return p, book.ErrDenied
 	}
 	return p, nil
