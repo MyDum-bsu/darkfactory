@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,6 +28,28 @@ type Pipeline struct {
 	Native
 	Project, Repo string
 	Fallback      Transport
+}
+
+// Publication needs the selected immutable objects, never the checkout's
+// remotes, URL rewrites, credential helpers or repo-specific Git settings.
+// A disposable bare repository shares objects without copying a source tree.
+func (p Pipeline) publication(ctx context.Context, dir string) (func(...string) ([]byte, error), error) {
+	objects, err := runtime.Git(p.Repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil || !filepath.IsAbs(objects) {
+		return nil, book.ErrDenied
+	}
+	if real, err := filepath.EvalSymlinks(objects); err != nil || real != objects {
+		return nil, book.ErrDenied
+	}
+	if _, err := runtime.Git(dir, "init", "--bare", "--template="); err != nil {
+		return nil, err
+	}
+	return func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "/usr/bin/git", append([]string{"--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper="}, args...)...)
+		cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ASKPASS=" + p.AskPass, "PATH=/usr/bin:/bin", "GIT_OBJECT_DIRECTORY=" + objects}
+		cmd.Dir = dir
+		return cmd.Output()
+	}, nil
 }
 
 func validSlug(name string) bool {
@@ -80,11 +104,14 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 		if err != nil || branch != ref || !runtime.Clean(p.Repo, sha) {
 			return "", book.ErrDenied
 		}
-		git := func(args ...string) ([]byte, error) {
-			cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper="}, args...)...)
-			cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ASKPASS=" + p.AskPass, "PATH=/usr/bin:/bin"}
-			cmd.Dir = p.Repo
-			return cmd.Output()
+		dir, err := os.MkdirTemp("", "df3-publish-*")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(dir)
+		git, err := p.publication(ctx, dir)
+		if err != nil {
+			return "", err
 		}
 		if _, e := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Remote, sha+":"+ref); e != nil {
 			return "", book.ErrDenied
