@@ -54,8 +54,8 @@ export function renderSnapshotHtml(ctx, snapshot) {
   const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Control Room · Срез</title><style>${css}</style></head>
-<body><header><h1>Control Room</h1><small>Офлайн</small></header>
+<title>Darkfactory Control Room · Срез</title><style>${css}</style></head>
+<body><header class="masthead"><div class="brand"><span class="led"></span><h1>Control Room</h1></div><span class="mode-chip">Офлайн-срез</span></header>
 <main>${renderDashboard(mobileSnapshot(ctx, snapshot))}</main></body></html>`;
   if (Buffer.byteLength(html) > 512 * 1024) throw Error('report_too_large');
   return html;

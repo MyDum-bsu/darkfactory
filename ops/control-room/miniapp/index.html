@@ -2,14 +2,17 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Control Room</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Darkfactory Control Room</title>
   <link rel="stylesheet" href="/miniapp/dashboard.css">
   <script defer src="/miniapp/telegram-web-app.js"></script>
   <script type="module" src="/miniapp/client.mjs"></script>
 </head>
 <body>
-  <header><h1>Control Room</h1><button id="refresh">Обновить</button></header>
+  <header class="masthead">
+    <div class="brand"><span class="led"></span><h1>Control Room</h1></div>
+    <button id="refresh" type="button">Обновить</button>
+  </header>
   <p id="status" role="status">Загрузка…</p>
   <main></main>
 </body>

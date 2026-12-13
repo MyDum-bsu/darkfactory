@@ -8,6 +8,12 @@ const accent = app?.themeParams?.button_color;
 if (/^#[a-f0-9]{6}$/i.test(accent)) document.documentElement.style.setProperty('--accent', accent);
 app?.ready();
 app?.expand();
+try {
+  if (app?.isVersionAtLeast?.('6.9')) {
+    app.setHeaderColor?.('#121316');
+    app.setBackgroundColor?.('#121316');
+  }
+} catch {}
 
 async function refresh() {
   const denied = 'Откройте Control Room заново в Telegram с аккаунта владельца.';
