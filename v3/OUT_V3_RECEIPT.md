@@ -2,6 +2,25 @@
 
 **2026-12-13 UTC · `feat/darkfactory-v3-autonomous` · scope `v3/**` plus the verbatim owner addendum**
 
+## L2 corrections · 2026-12-13 UTC
+
+**[CODE ONLY — NOT ENABLED LIVE]** The audited base was `ec69d3be854cf800a6d3236ef198cf08ab462963`. Implementation `dc4ddcaef90654a43f0b33b5ddcaf4c6bbee34da` changes only `v3/**`. The receipt follows in a separate documentation commit. Independent L2 re-review remains pending. No production services, live v2 files or remote refs changed.
+
+- P1-1 through P1-3 cover credential and phone detection, explicit HTTPS Origin handling for Mini App assets and authenticated API requests, and quota checks by task role. Admission and execution use the same cross-family worker and critic selection.
+- P2-1, 2, 3, 4, 5 and 7 preserve worker failure diagnostics and rate-limit receipts, separate prose checks from the active model allowlist, remove the implicit quota bridge, monitor both output streams and recover Telegram polling. The ASR adapter reserves exit 75 for temporary failures. P2-6 was outside this correction batch.
+
+| Verification on the clean implementation SHA | Result |
+| --- | --- |
+| Go 1.27.5 | `go vet ./...` and `go test -race -count=1 ./...` passed. A JSON rerun counted 13 tested packages, 66 top-level passes, 16 subtest passes, zero failures and zero skips. |
+| Hygiene | `runtime.Inspect` passed from the audited base through the implementation commit. All 45 non-test Go files passed `book.Sensitive`. Synthetic credential and formatted phone fixtures were detected. |
+| Binary | `make -C v3 build` produced a stripped static Linux amd64 binary with `vcs.modified=false`. The implementation build was 16,814,240 bytes, SHA-256 `02d1eb69d65c60878bafaa1bcf784006b242209727bf6123c95aa2653e599b8b`. Rebuilding after the receipt changes embedded Git metadata. |
+| Web | Node 22.23.5, TypeScript `--noEmit`, Vite, 8 Vitest tests and 3 Node checks passed. The root-level npx commands used `vitest run --root v3/web src` and `tsc --noEmit -p v3/web` because `--prefix` alone leaves the working directory unchanged. |
+| Binary smoke | `node v3/web/tests/smoke.mjs` passed 37 replay positions, SSE 37 → 38, Mini App 403/200, snapshot and signed telemetry. |
+| Mini App | Chromium headless build 1255 at 390×844 rendered the demo behind a disposable loopback TLS proxy. Both bundled JS and CSS sent the configured HTTPS Origin and received 200. Signed state was read-only. The initialization fragment was cleared. An origin with a path was rejected at startup. |
+| Telegram | An isolated transport and temporary Book exercised poll retry, a failed voice transcription, stale callback acknowledgement and the next intake. The durable offset advanced to 14. No external forum traffic was sent. |
+
+## Earlier pilot status
+
 **[LIVE VERIFIED]** One isolated local Git task ran on the worker through real Herdr Core, Codex, an independent Go test and AGY. The same score contract was rechecked from its original base after adding terminal challenge authentication. Both the authenticated Observatory API and the browser read the resulting SQLite Book on loopback port 7313.
 
 **[CODE ONLY — NOT ENABLED LIVE]** Production portfolio scheduling, the production forum, release credentials, remote publication, external CI, deployment, rollback and the v2 selector remain off. No push, public endpoint, real forum send or v2 service control was performed. The local task has an acceptance proof and no publication proof.
