@@ -20,11 +20,11 @@ check: build
 	$(MAKE) smoke
 
 smoke:
-	node web/checks/smoke.mjs
-	node web/checks/meter.mjs
+	node web/tests/smoke.mjs
+	node web/tests/meter.mjs
 
 docker-smoke:
-	node web/checks/docker.mjs
+	node web/tests/docker.mjs
 
 demo: build
 	bin/df3 serve --demo
