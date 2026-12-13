@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"df3/internal/book"
 	"df3/internal/strict"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,15 +87,15 @@ type Step struct {
 	Deps                           []int
 }
 type Job struct {
-	MaxCostMicro                                    int
-	Scope                                           []string
-	Pool                                            []Seat
-	Diff                                            string
-	Checks                                          []book.Check
-	ID, Role, Tree, SHA, Effort, DataOnly, Feedback string
-	Seat                                            Seat
-	ReadOnly                                        bool
-	Args                                            []string
+	MaxCostMicro                                          int
+	Scope                                                 []string
+	Pool                                                  []Seat
+	Diff                                                  string
+	Checks                                                []book.Check
+	ID, Task, Role, Tree, SHA, Effort, DataOnly, Feedback string
+	Seat                                                  Seat
+	ReadOnly                                              bool
+	Args                                                  []string
 }
 type Result struct {
 	QuotaKnown                                bool
@@ -111,15 +110,18 @@ type Adapter interface {
 	Call(context.Context, Job) (Result, error)
 }
 
-// Gateway is an explicitly enrolled isolation boundary. Only this executable sees job data.
+// Gateway selects the enrolled transport. Only interactive CLIs own Herdr
+// terminals. Checks and batch calls run directly in their isolation boundary.
 type Gateway struct {
-	Binary, Dir, Space, Runner, Tools, Socket, Image string
-	Scope                                            []string
-	ExternalIsolation                                bool
-	Idle, Wall                                       time.Duration
+	Dir, Space, Runner, Tools, Socket, Image string
+	Interactive                              *Interactive
+	Scope                                    []string
+	ExternalIsolation                        bool
+	Idle, Wall                               time.Duration
 }
 type ticket struct {
 	Job                                        Job
+	Terminal                                   *launch
 	Runner, Space, Nonce, Tools, Socket, Image string
 	Scope                                      []string
 	ExternalIsolation                          bool
@@ -127,29 +129,38 @@ type ticket struct {
 }
 
 func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
-	if !j.Seat.Valid() || !filepath.IsAbs(g.Runner) || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(j.ID) {
+	if ctx.Err() != nil || !j.Seat.Eligible(j.Role) || !filepath.IsAbs(g.Runner) || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(j.ID) || g.Idle <= 0 || g.Wall < g.Idle || g.Wall > 24*time.Hour {
 		return Result{}, book.ErrDenied
 	}
 	path := filepath.Join(g.Dir, j.ID)
 	j.Scope = g.Scope
-	nonce := rand.Text()
-	b, e := json.Marshal(ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: nonce, Scope: g.Scope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation})
-	if e != nil {
-		return Result{}, e
+	t := ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: rand.Text(), Scope: g.Scope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation}
+	if g.Interactive != nil && j.Role != "check" {
+		return g.interact(ctx, t, path)
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		return Result{}, book.ErrDenied
+	if err := saveTicket(path, t); err != nil {
+		return Result{}, err
 	}
-	if e = Atomic(path, b); e != nil {
-		return Result{}, e
+	if err := Batch(ctx, path); err != nil {
+		return Result{}, err
 	}
-	cmd := exec.CommandContext(ctx, "hc", "run", "--timeout", fmt.Sprint(int(g.Wall.Seconds())+30), "--no-parent", "--no-notify", "--name", j.ID, "--label", "df3.run="+nonce, "--cwd", j.Tree, "--label", "herdr.space="+g.Space, "--label", "herdr.tab="+j.ID, "--", g.Binary, "tab", path)
-	err := cmd.Run()
-	r, e := Receipt(path)
-	if err != nil && e != nil {
-		return r, err
+	return Receipt(path)
+}
+
+func saveTicket(path string, t ticket) error {
+	b, err := json.Marshal(t)
+	if err != nil {
+		return err
 	}
-	return r, e
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.Write(b); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 func Receipt(path string) (r Result, e error) {
 	b, e := os.ReadFile(path + ".result")
@@ -164,15 +175,10 @@ func Receipt(path string) (r Result, e error) {
 	}
 	return
 }
-func panel(j Job, state string) {
-	b64 := base64.StdEncoding.EncodeToString
-	title := j.Role + " " + j.ID
-	fmt.Printf("\033]0;%s\033\\\033]7501;state=%s:app=df%s:title=%s:msg=%s\033\\\r\n%s UTC  ●  %-10s %s\r\n", title, state, j.Role, b64([]byte(title)), b64([]byte(state)), time.Now().UTC().Format("15:04:05"), state, title)
-}
-func Tab(path string) error {
+func Batch(parent context.Context, path string) error {
 	var t ticket
 	b, e := os.ReadFile(path)
-	if e != nil || strict.Decode(b, &t) != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|arbiter)$`).MatchString(t.Job.Role) {
+	if e != nil || strict.Decode(b, &t) != nil || t.Terminal != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|arbiter)$`).MatchString(t.Job.Role) {
 		return book.ErrDenied
 	}
 	claim, e := os.OpenFile(path+".claimed", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -181,8 +187,7 @@ func Tab(path string) error {
 	}
 	claim.Close()
 	j := t.Job
-	panel(j, "working")
-	ctx, cancel := context.WithTimeout(context.Background(), t.Wall)
+	ctx, cancel := context.WithTimeout(parent, t.Wall)
 	defer cancel()
 	var cmd *exec.Cmd
 	var report *os.File
@@ -209,7 +214,7 @@ func Tab(path string) error {
 			cmd.ExtraFiles = []*os.File{report}
 		}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error {
 		if t.Image != "" && containerPID(t) != "" {
 			stop, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -259,7 +264,6 @@ func Tab(path string) error {
 			}
 		case err := <-done:
 			var r Result
-			state := "error"
 			if ctx.Err() != nil || idle {
 				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "TIMEOUT"}
 			} else if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && out.Len() <= 8<<20 {
@@ -272,18 +276,13 @@ func Tab(path string) error {
 					}
 				}
 				r = Result{ID: j.ID, SHA: j.SHA, Output: string(data), Exit: cmd.ProcessState.ExitCode(), Verdict: "DONE"}
-				if err == nil {
-					state = "done"
-				}
 			} else if err == nil && out.Len() <= 8<<20 {
 				if t.ExternalIsolation {
 					e = strict.Decode(out.Bytes(), &r)
 				} else {
 					r, e = result(j, out.Bytes(), t.Scope)
 				}
-				if e == nil && r.ID == j.ID && r.SHA != "" {
-					state = "done"
-				} else {
+				if e != nil || r.ID != j.ID || r.SHA == "" {
 					r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR"}
 				}
 			} else {
@@ -296,7 +295,6 @@ func Tab(path string) error {
 			}
 			r.Nonce = t.Nonce
 			data, _ := json.Marshal(r)
-			panel(j, state)
 			return Atomic(path+".result", data)
 		}
 	}

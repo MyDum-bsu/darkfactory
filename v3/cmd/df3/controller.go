@@ -24,6 +24,7 @@ type enrollment struct {
 	Native                                 *release.Native
 	Policy                                 engine.Policy
 	Tools, Socket, Image                   string
+	TerminalRoot, TerminalMachine          string
 	Scope                                  []string
 	ExternalIsolation                      bool
 	Name, Space, Spool, Runner, Preference string
@@ -77,8 +78,12 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if mode != "run" && mode != "tick" && mode != "preference" {
 		return book.ErrDenied
 	}
-	if c.Runner == "builtin" {
-		if c.ExternalIsolation || c.Socket == "" {
+	interactive := c.Runner == "interactive"
+	if !interactive && (c.TerminalRoot != "" || c.TerminalMachine != "") {
+		return book.ErrDenied
+	}
+	if c.Runner == "builtin" || interactive {
+		if c.ExternalIsolation || !interactive && c.Socket == "" || interactive && c.Socket != "" {
 			return book.ErrDenied
 		}
 		c.Runner, e = os.Executable()
@@ -142,11 +147,18 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if mode != "preference" && syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		return book.ErrDenied
 	}
-	bin, e := os.Executable()
-	if e != nil {
-		return e
+	g := runtime.Gateway{Scope: c.Scope, Socket: c.Socket, Image: c.Image, Tools: c.Tools, ExternalIsolation: c.ExternalIsolation, Space: space, Dir: c.Spool, Runner: c.Runner, Idle: time.Duration(c.IdleSeconds) * time.Second, Wall: time.Duration(c.WallSeconds) * time.Second}
+	if interactive {
+		g.Interactive = &runtime.Interactive{Root: c.TerminalRoot, Machine: c.TerminalMachine, Home: p.Home}
+		if p.Publish && c.TerminalMachine == "" || !g.Interactive.Valid(p.Repo, p.Root, c.Spool) {
+			return book.ErrDenied
+		}
+		for _, seat := range p.Seats {
+			if !seat.Interactive() || p.CallCosts[seat.Provider+"/"+seat.Model] != 0 {
+				return book.ErrDenied
+			}
+		}
 	}
-	g := runtime.Gateway{Scope: c.Scope, Socket: c.Socket, Image: c.Image, Tools: c.Tools, ExternalIsolation: c.ExternalIsolation, Binary: bin, Space: space, Dir: c.Spool, Runner: c.Runner, Idle: time.Duration(c.IdleSeconds) * time.Second, Wall: time.Duration(c.WallSeconds) * time.Second}
 	eng := engine.Engine{Policy: p, B: b, Adapter: g, Transport: transport}
 	if e = eng.Validate(); e != nil {
 		return e

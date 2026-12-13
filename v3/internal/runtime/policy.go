@@ -13,9 +13,35 @@ import (
 
 type Seat struct{ Provider, Family, Model string }
 
-var pool = []Seat{{"codex", "openai", "gpt-6.3-astra"}, {"agy", "google", "gemini-4-neon"}, {"agy", "google", "gemini-4-hydrogen"}, {"devin", "anthropic", "claude-opus-5.5"}, {"devin", "devin", "swe-2.1"}, {"opencode", "openai", "gpt-6.3-astra"}, {"opencode", "google", "gemini-4-neon"}}
+var pool = []Seat{
+	{"codex", "openai", "gpt-6.3-astra"},
+	{"agy", "google", "gemini-4-neon"},
+	{"agy", "google", "gemini-4-hydrogen"},
+	{"devin", "anthropic", "claude-opus-5.5"},
+	{"devin", "devin", "swe-2.1"},
+	{"opencode", "openai", "gpt-6.3-astra"},
+	{"opencode", "google", "gemini-4-neon"},
+	{"pi", "openai", "gpt-6.3-astra"},
+	{"pi", "google", "gemini-4-neon"},
+	{"pi", "google", "gemini-4-hydrogen"},
+	{"pi", "anthropic", "claude-opus-5.5"},
+}
 
 func (s Seat) Valid() bool { return slices.Contains(pool, s) }
+func (s Seat) Eligible(role string) bool {
+	if !s.Valid() {
+		return false
+	}
+	switch role {
+	case "check":
+		return true
+	case "critic", "arbiter":
+		return s.Model != "gemini-4-hydrogen"
+	case "worker", "teamlead":
+		return s.Family != "anthropic" && s.Model != "gemini-4-hydrogen"
+	}
+	return false
+}
 func Route(seats []Seat, quota map[string]int, except ...string) (Seat, error) {
 	for _, s := range seats {
 		left, known := quota[s.Provider+"/"+s.Model]

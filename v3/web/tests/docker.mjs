@@ -76,7 +76,7 @@ const fs=require('node:fs'),j=JSON.parse(fs.readFileSync(0));try{fs.writeFileSyn
       }),
       { mode: 0o600 },
     );
-    execFileSync(bin, ["tab", path], {
+    execFileSync(bin, ["batch", path], {
       env: {
         PATH: process.env.PATH,
         HOME: dir,

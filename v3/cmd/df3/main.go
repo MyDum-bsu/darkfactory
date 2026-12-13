@@ -54,8 +54,8 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "file-check" {
 		return runtime.FileCheck(args[1:], os.Stdout)
 	}
-	if args[0] == "tab" && len(args) == 2 {
-		return runtime.Tab(args[1])
+	if args[0] == "batch" && len(args) == 2 {
+		return runtime.Batch(ctx, args[1])
 	}
 	home, _ := os.UserHomeDir()
 	f := flag.NewFlagSet("df3", flag.ContinueOnError)

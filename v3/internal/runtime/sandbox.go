@@ -146,25 +146,6 @@ func (b *capBuffer) ReadFrom(r io.Reader) (int64, error) {
 	return n, e
 }
 
-// Bound lookup by terminal name and exact nonce label. A PID is only for telemetry.
-func Live(spool, id string) bool {
-	var t ticket
-	b, e := os.ReadFile(filepath.Join(spool, id))
-	if e != nil || json.Unmarshal(b, &t) != nil || t.Job.ID != id || t.Nonce == "" {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, e := exec.CommandContext(ctx, "hc", "get", "--json", id).Output()
-	if e != nil {
-		return false
-	}
-	var term struct {
-		Name, State string
-		Labels      map[string]string
-	}
-	return json.Unmarshal(out, &term) == nil && term.Name == id && term.Labels["df3.run"] == t.Nonce && term.Labels["herdr.space"] == t.Space && term.State == "live"
-}
 func commandData(j Job) []byte {
 	j.Tree = "/work"
 	v := struct {

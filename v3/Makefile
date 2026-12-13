@@ -1,6 +1,6 @@
 GO ?= go
 NPM ?= npm
-.PHONY: build deps frontend check demo smoke docker-smoke
+.PHONY: build deps frontend check demo smoke docker-smoke herdr-smoke
 
 deps:
 	cd web && $(NPM) ci --ignore-scripts
@@ -25,6 +25,9 @@ smoke:
 
 docker-smoke:
 	node web/tests/docker.mjs
+
+herdr-smoke:
+	$(GO) test -race -count=1 -tags=herdr -run '^TestLiveInteractiveCore$$' -v ./internal/runtime
 
 demo: build
 	bin/df3 serve --demo

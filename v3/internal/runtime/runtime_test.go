@@ -90,11 +90,11 @@ func TestWatchdog(t *testing.T) {
 	os.WriteFile(runner, []byte("#!/bin/sh\nsleep 10\n"), 0700)
 	v := ticket{Job: j, Runner: runner, Nonce: rand.Text(), ExternalIsolation: true, Wall: 2 * time.Second, Idle: 100 * time.Millisecond}
 	b, _ := json.Marshal(v)
-	if Atomic(path, b) != nil || Tab(path) != nil {
+	if Atomic(path, b) != nil || Batch(t.Context(), path) != nil {
 		t.Fatal("ticket")
 	}
 	r, e := Receipt(path)
-	if e != nil || r.Verdict != "TIMEOUT" || Tab(path) == nil {
+	if e != nil || r.Verdict != "TIMEOUT" || Batch(t.Context(), path) == nil {
 		t.Fatal("watchdog")
 	}
 	v.Nonce = rand.Text()

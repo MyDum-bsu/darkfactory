@@ -280,7 +280,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 	var r book.Run
 	var result runtime.Result
 	var f book.Check
-	seats := a.Seats
+	seats := slices.DeleteFunc(slices.Clone(a.Seats), func(s runtime.Seat) bool { return !s.Eligible(role) })
 	if role == "worker" {
 		seats = preferred(seats, a.t.Preferred)
 	}
@@ -297,10 +297,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			return r, result, f, err
 		}
 		id := "df3-" + strings.ToLower(rand.Text())
-		job := runtime.Job{ID: id, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
+		job := runtime.Job{ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
-		job.Pool = slices.Clone(a.Seats)
+		job.Pool = slices.DeleteFunc(slices.Clone(a.Seats), func(s runtime.Seat) bool { return !s.Eligible("worker") })
 		job.Scope = slices.Clone(a.Scope)
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
@@ -321,7 +321,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 				return r, result, f, book.ErrDenied
 			}
 		}
-		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Tab: id, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
+		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
+		if tabs, ok := a.Adapter.(interface{ TerminalName(runtime.Job) string }); ok {
+			r.Tab = tabs.TerminalName(job)
+		}
 		err = a.change("start", false, func(x *book.Tx) error {
 			if err := a.reserve(x, a.t, job); err != nil {
 				return err
@@ -456,7 +459,7 @@ func (a *attempt) plan(steps []runtime.Step) error {
 		ids := []string{}
 		for i, step := range steps {
 			eff, err := runtime.Effort(step.Stack, step.Exception, step.Field)
-			if err != nil || !book.Clean(step.Title) || !runtime.ModelsAllowed(step.Title+" "+step.Exception) || !step.Model.Valid() || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
+			if err != nil || !book.Clean(step.Title) || !runtime.ModelsAllowed(step.Title+" "+step.Exception) || !step.Model.Eligible("worker") || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
 				return book.ErrDenied
 			}
 			deps := []string{a.t.ID}

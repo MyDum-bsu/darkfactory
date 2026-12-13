@@ -24,7 +24,7 @@ func Green(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
 	w, c := s.Runs[p.Worker], s.Runs[p.L2]
 	valid := func(r book.Run, role string) bool {
-		return r.ID != "" && r.Task == t.ID && r.Role == role && r.SHA == t.SHA && r.Status == "ok" && r.Exit == 0 && r.End >= r.Start && r.Start > 0 && (role == "check" || (runtime.Seat{Provider: r.Provider, Family: r.Family, Model: r.Model}).Valid())
+		return r.ID != "" && r.Task == t.ID && r.Role == role && r.SHA == t.SHA && r.Status == "ok" && r.Exit == 0 && r.End >= r.Start && r.Start > 0 && (role == "check" || (runtime.Seat{Provider: r.Provider, Family: r.Family, Model: r.Model}).Eligible(role))
 	}
 	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !valid(w, "worker") || w.Verdict != "DONE" || w.ID != p.Worker || c.ID != p.L2 || !valid(c, "critic") || w.Family == c.Family || p.At != 0 && p.At < c.End {
 		return false

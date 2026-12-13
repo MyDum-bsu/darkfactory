@@ -70,6 +70,15 @@ func instructions(j Job) string {
 	}
 }
 func source(j Job) (map[string]string, error) {
+	return sourceAt(".", j)
+}
+
+func sourceAt(dir string, j Job) (map[string]string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 	out := map[string]string{}
 	size := 0
 	for _, p := range j.Scope {
@@ -77,12 +86,12 @@ func source(j Job) (map[string]string, error) {
 			return nil, book.ErrDenied
 		}
 		for parent := filepath.Clean(p); parent != "."; parent = filepath.Dir(parent) {
-			info, e := os.Lstat(parent)
+			info, e := root.Lstat(parent)
 			if e != nil && !os.IsNotExist(e) || e == nil && info.Mode()&os.ModeSymlink != 0 {
 				return nil, book.ErrDenied
 			}
 		}
-		e := filepath.WalkDir(filepath.Clean(p), func(name string, d fs.DirEntry, err error) error {
+		e := fs.WalkDir(root.FS(), filepath.Clean(p), func(name string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -103,7 +112,7 @@ func source(j Job) (map[string]string, error) {
 			if size > 524288 {
 				return book.ErrDenied
 			}
-			b, e := os.ReadFile(name)
+			b, e := root.ReadFile(name)
 			if e != nil || !utf8.Valid(b) || book.Sensitive(string(b)) {
 				return book.ErrDenied
 			}
@@ -121,7 +130,7 @@ func source(j Job) (map[string]string, error) {
 // Unix gateway. The model never chooses the transport, model ID, cost or tools.
 func Driver(ctx context.Context, in io.Reader, out io.Writer, socket string) error {
 	var j Job
-	if strict.Read(in, 2<<20, &j) != nil || !j.Seat.Valid() || j.MaxCostMicro < 0 || len(j.Scope) == 0 {
+	if strict.Read(in, 2<<20, &j) != nil || !j.Seat.Eligible(j.Role) || j.MaxCostMicro < 0 || len(j.Scope) == 0 {
 		return book.ErrDenied
 	}
 	files, e := source(j)
