@@ -117,7 +117,7 @@ func Rank(s book.State, l Limits) []book.Candidate {
 	return rows
 }
 func Tick(x *book.Tx, l Limits, actual string) (book.Lease, error) {
-	q := book.Queue{ID: fmt.Sprint(x.At), Rows: Rank(x.State, l), At: x.At, Slots: l.Slots, Free: l.FreeMiB, Quota: l.Quota}
+	q := book.Queue{ID: fmt.Sprint(x.At), Rows: Rank(x.State, l), At: x.At, Slots: l.Slots, Free: l.FreeMiB, SlotMiB: l.SlotMiB, Killed: l.Killed, Quota: l.Quota}
 	valid := false
 	for _, r := range q.Rows {
 		if r.Blocked == "" {

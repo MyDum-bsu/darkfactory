@@ -14,9 +14,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
-var tap = regexp.MustCompile(`(?m)^ *(not ok|ok) [0-9]+ - ([^\r\n]+)`)
+var tap = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?m)^ *(not ok|ok) [0-9]+ - ([^\r\n]+)`) })
 
 func Parse(kind string, out []byte) (c book.Check) {
 	fail := func(name string) {
@@ -55,7 +56,7 @@ func Parse(kind string, out []byte) (c book.Check) {
 			fail("incomplete")
 		}
 	case "node":
-		loc := tap.FindAllSubmatchIndex(out, -1)
+		loc := tap().FindAllSubmatchIndex(out, -1)
 		for i, m := range loc {
 			end := len(out)
 			if i+1 < len(loc) {

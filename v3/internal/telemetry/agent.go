@@ -1,7 +1,7 @@
 package telemetry
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,13 +9,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http"
+	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -26,7 +28,7 @@ func Sign(key string, b []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var validID = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`) })
 
 func Accept(b *book.Book, keys map[string]string, body []byte, sig string, now int64) error {
 	var v book.Sample
@@ -35,7 +37,7 @@ func Accept(b *book.Book, keys map[string]string, body []byte, sig string, now i
 	}
 	key := keys[v.Machine]
 	pct := func(n float64) bool { return n >= 0 && n <= 100 }
-	if len(key) < 32 || !hmac.Equal([]byte(sig), []byte(Sign(key, body))) || !validID.MatchString(v.Machine) || !validID.MatchString(v.Role) || v.At < now-30000 || v.At > now || v.Heartbeat > now || !pct(v.CPU) || !pct(v.Disk) || !pct(v.Other) || v.Free < 0 || v.Free > v.Total || v.Load < 0 {
+	if len(key) < 32 || !hmac.Equal([]byte(sig), []byte(Sign(key, body))) || !validID().MatchString(v.Machine) || !validID().MatchString(v.Role) || v.At < now-30000 || v.At > now || v.Total <= 0 || v.Heartbeat < 0 || v.Other > v.CPU || v.Heartbeat > now || !pct(v.CPU) || !pct(v.Disk) || !pct(v.Other) || v.Free < 0 || v.Free > v.Total || v.Load < 0 {
 		return book.Denied
 	}
 	return b.Change(0, "sample", func(x *book.Tx) error {
@@ -57,7 +59,11 @@ func Accept(b *book.Book, keys map[string]string, body []byte, sig string, now i
 }
 func Endpoint(raw string) bool {
 	u, e := url.Parse(raw)
-	return e == nil && u.Scheme == "http" && u.Hostname() == "127.0.0.1" && u.Port() != "" && u.User == nil && u.RequestURI() == "/api/sample" && u.Fragment == ""
+	if e != nil {
+		return false
+	}
+	port, err := strconv.Atoi(u.Port())
+	return err == nil && port > 0 && port <= 65535 && u.Scheme == "http" && u.Hostname() == "127.0.0.1" && u.Port() != "" && u.User == nil && u.RequestURI() == "/api/sample" && u.Fragment == ""
 }
 func Send(ctx context.Context, endpoint, key string, v book.Sample) error {
 	if !Endpoint(endpoint) || len(key) < 32 {
@@ -67,18 +73,20 @@ func Send(ctx context.Context, endpoint, key string, v book.Sample) error {
 	if e != nil {
 		return e
 	}
-	req, e := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(b))
+	u, _ := url.Parse(endpoint)
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	conn, e := dialer.DialContext(ctx, "tcp4", u.Host)
 	if e != nil {
 		return e
 	}
-	req.Header.Set("X-Signature", Sign(key, b))
-	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return book.Denied }}
-	res, e := client.Do(req)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, e = fmt.Fprintf(conn, "POST /api/sample HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Type: application/json\r\nX-Signature: %s\r\nContent-Length: %d\r\n\r\n%s", u.Host, Sign(key, b), len(b), b)
 	if e != nil {
 		return e
 	}
-	res.Body.Close()
-	if res.StatusCode != 204 {
+	status, e := bufio.NewReader(io.LimitReader(conn, 1024)).ReadString('\n')
+	if e != nil || !strings.HasPrefix(status, "HTTP/1.1 204 ") {
 		return book.Denied
 	}
 	return nil

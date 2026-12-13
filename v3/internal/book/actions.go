@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var Denied = errors.New("invalid or stale binding")
-var private = regexp.MustCompile(`(?i)([\w.+-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [^-]*PRIVATE KEY|(?:password|passwd|api[-_]?key|authorization|secret|token|bearer)["'\s:=]+["']?[^\s]{4,}|(?:sk-|gh[pousr]_|AKIA|AIza)[\w-]{10,}|\b\d{7,}:[\w-]{20,}|/(home|Users)/[^/ ]+|(?:\+\d[ ()-]*)?(?:\d[ ()-]*){10,15}\b)`)
+var private = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)([\w.+-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [^-]*PRIVATE KEY|(?:password|passwd|api[-_]?key|authorization|secret|token)["']?\s*[:=]\s*["']?[^\s]{6,}|bearer\s+\S{5,}|(?:sk-|gh[pousr]_|AKIA|AIza)[\w-]{10,}|\b\d{7,}:[\w-]{20,}|/(home|Users)/[^/ ]+|(?:\+\d[ ()-]*)?(?:\d[ ()-]*){10,15}\b)`)
+})
 
-func Sensitive(text string) bool { return private.MatchString(text) }
+func Sensitive(text string) bool { return private().MatchString(text) }
 func Clean(text string) bool {
 	return strings.TrimSpace(text) != "" && len(text) <= 16384 && !Sensitive(text) && !strings.ContainsRune(text, 0)
 }

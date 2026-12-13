@@ -12,7 +12,13 @@ import (
 	"strings"
 )
 
-var SHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+type digestFormat struct{}
+
+var SHA digestFormat
+
+func (digestFormat) MatchString(v string) bool {
+	return len(v) == 40 && strings.Trim(v, "0123456789abcdef") == "" && strings.Trim(v, "0") != ""
+}
 
 func Green(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]

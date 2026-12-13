@@ -45,7 +45,8 @@ func Hygiene(tree, base, sha string) bool {
 	if e != nil || strings.Contains(diff, "Binary files") || book.Sensitive(diff) {
 		return false
 	}
-	for _, line := range strings.FieldsFunc(diff, func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
+	for _, line := range strings.FieldsFunc(strings.ToLower(diff), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
+		line = strings.TrimRight(line, ".")
 		if strings.HasPrefix(line, "gpt-") || strings.HasPrefix(line, "claude-") || strings.HasPrefix(line, "gemini-") {
 			valid := false
 			for _, s := range pool {

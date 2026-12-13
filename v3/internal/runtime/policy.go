@@ -90,7 +90,8 @@ func Trust(home, tree string) error {
 		return e
 	}
 	real, e := filepath.EvalSymlinks(tree)
-	if e != nil || real != tree || !filepath.IsAbs(real) {
+	info, statErr := os.Stat(tree)
+	if statErr != nil || !info.IsDir() || e != nil || real != tree || !filepath.IsAbs(real) {
 		return book.Denied
 	}
 	if d, _ := filepath.EvalSymlinks(dir); d != dir {

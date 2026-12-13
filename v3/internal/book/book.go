@@ -85,7 +85,8 @@ type Queue struct {
 	ID, Chosen, Expected string
 	At                   int64
 	Rows                 []Candidate
-	Slots, Free          int
+	Slots, Free, SlotMiB int
+	Killed               bool
 	Quota                map[string]int
 }
 type Lease struct {
@@ -376,8 +377,12 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 	return s, head, nil
 }
 func trim(s State, last int64) {
+	hosts := map[string]int64{}
+	for _, v := range s.Samples {
+		hosts[v.Machine] = max(hosts[v.Machine], v.At)
+	}
 	for id, v := range s.Samples {
-		if v.At < last-600000 {
+		if v.At < last-600000 && v.At < hosts[v.Machine] {
 			delete(s.Samples, id)
 		}
 	}
@@ -390,6 +395,11 @@ func trim(s State, last int64) {
 			delete(s.Queues, id)
 		}
 	}
+}
+func (b *Book) Count() (int, error) {
+	var n int
+	e := b.db.QueryRow("SELECT coalesce(max(seq),0) FROM book_events").Scan(&n)
+	return n, e
 }
 func (b *Book) View(at int64) (State, error) {
 	b.mu.Lock()
