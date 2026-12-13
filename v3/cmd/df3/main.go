@@ -51,21 +51,47 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return book.ErrDenied
+		return fault.New("CLI_COMMAND", "Choose a command with df3 --help")
 	}
 	switch args[0] {
+	case "help", "-h", "--help":
+		fmt.Fprintln(os.Stdout, `Darkfactory v3
+  df3 run --portfolio --fleet FLEET --book DB [--registry DOCS]
+  df3 status --book DB --json
+  df3 request --write --book DB --project ID --text TEXT --outcome TEXT
+  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only]
+  df3 import-fleet [--config FLEET] [--board] (--dry-run | --write --book DB)
+  df3 snapshot (--demo | --book DB)
+  df3 (run | tick | telegram | preference) --write --config CONFIG --book DB
+  df3 agent --help
+
+From the assigned Herdr worktree
+  df3 context --run ID
+  df3 plan --run ID --steps-file FILE   (use - for stdin)
+  df3 submit --run ID --sha SHA --evidence TEXT
+  df3 verdict --run ID --verdict APPROVE|REQUEST_CHANGES|DEADLOCK|LIMIT [--finding TEXT]`)
+		return nil
 	case "context", "plan", "submit", "verdict":
 		return submission(ctx, args)
+	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "tick", "telegram", "preference":
+	default:
+		return fault.New("CLI_COMMAND", "Unknown command. Use df3 --help")
+	}
+	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		return run(ctx, []string{"help"})
 	}
 	if args[0] == "file-check" {
 		return runtime.FileCheck(args[1:], os.Stdout)
 	}
 	if args[0] == "batch" && len(args) == 2 {
-		return runtime.Batch(ctx, args[1])
+		return fault.Wrap("BATCH", "Check the run ticket, installed sandbox, tools and resources", runtime.Batch(ctx, args[1]))
 	}
 	home, _ := os.UserHomeDir()
 	f := flag.NewFlagSet("df3", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
+	fleetMode := f.Bool("portfolio", false, "shared portfolio scheduler")
+	manifest := f.String("fleet", "", "fleet YAML")
+	asJSON := f.Bool("json", false, "read-only status as JSON")
 	db := f.String("book", "", "private database")
 	addr := f.String("addr", "127.0.0.1:7313", "loopback")
 	seed := f.Bool("demo", false, "temporary demo")
@@ -81,6 +107,18 @@ func run(ctx context.Context, args []string) error {
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
 		return fault.New("CLI_FLAGS", "Unknown option or unexpected positional argument")
 	}
+	if (*dry || *board) && args[0] != "import-fleet" || *dry && *write {
+		return fault.New("CLI_MODE", "Use --dry-run or --board only with import-fleet. Never combine --dry-run and --write")
+	}
+	if args[0] == "status" {
+		if !*asJSON || *write || *seed || *fleetMode || *db == "" {
+			return fault.New("STATUS_FLAGS", "Use df3 status --book PATH --json without --write")
+		}
+		return status(ctx, *db, os.Stdout)
+	}
+	if *asJSON || *fleetMode && (*manifest == "" || args[0] != "run" || *seed || *db == "" || *config != "") || !*fleetMode && *manifest != "" {
+		return fault.New("FLEET_FLAGS", "Use df3 run --portfolio --fleet PATH --book PATH")
+	}
 	if args[0] == "import-fleet" {
 		if *config == "" {
 			*config = filepath.Join(home, ".config/darkfactory/fleet-projects.yaml")
@@ -91,7 +129,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		i, e := fleet.Load(*config, *registry, source)
 		if e != nil {
-			return e
+			return fault.Wrap("FLEET_READ", "Check fleet YAML, Herdr spaces, policy bindings and the optional Board endpoint", e)
 		}
 		n := 0
 		for _, rows := range i.Rows {
@@ -102,7 +140,7 @@ func run(ctx context.Context, args []string) error {
 			return nil
 		}
 		if !*write || *db == "" {
-			return book.ErrDenied
+			return fault.New("IMPORT_FLAGS", "Choose --dry-run or use --write and an explicit --book")
 		}
 		b, e := book.Open(*db)
 		if e != nil {
@@ -140,14 +178,17 @@ func run(ctx context.Context, args []string) error {
 		b = story
 	}
 	if b == nil {
-		return book.ErrDenied
+		return fault.New("BOOK_REQUIRED", "Select a private database with --book or use serve --demo")
+	}
+	if *fleetMode {
+		return portfolio(ctx, b, *manifest, *registry)
 	}
 	switch args[0] {
 	case "request":
 		if !*write {
-			return book.ErrDenied
+			return fault.New("REQUEST_WRITE", "Pass --write to record a new request")
 		}
-		return b.Change(0, "intake", func(x *book.Tx) error { _, e := x.Intake(*project, *text, *outcome, "", 3); return e })
+		return fault.Wrap("REQUEST_INTAKE", "Use an enrolled --project and nonempty --text and --outcome without private data", b.Change(0, "intake", func(x *book.Tx) error { _, e := x.Intake(*project, *text, *outcome, "", 3); return e }))
 	case "snapshot":
 		s, e := b.View(0)
 		if e != nil {
@@ -161,13 +202,13 @@ func run(ctx context.Context, args []string) error {
 	case "serve":
 		ip, _, e := net.SplitHostPort(*addr)
 		if e != nil || ip != "127.0.0.1" {
-			return book.ErrDenied
+			return fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
 		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
 		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini}
 		if *write && os.Getenv("DF3_MACHINE_KEYS") != "" {
 			if json.Unmarshal([]byte(os.Getenv("DF3_MACHINE_KEYS")), &app.Keys) != nil {
-				return book.ErrDenied
+				return fault.New("MACHINE_KEYS", "Supply the machine key map as a JSON object")
 			}
 		}
 		srv := http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
@@ -176,10 +217,10 @@ func run(ctx context.Context, args []string) error {
 		if e == http.ErrServerClosed {
 			return nil
 		}
-		return e
+		return fault.Wrap("SERVE_LISTEN", "Check the loopback address and port availability", e)
 	default:
 		if !*write || *seed || *config == "" {
-			return book.ErrDenied
+			return fault.New("CONTROLLER_FLAGS", "Use --write --book DB --config CONFIG for a single controller")
 		}
 		return controller(ctx, args[0], b, *config, *registry)
 	}

@@ -86,6 +86,9 @@ func (c enrollment) policy() engine.Policy {
 	if p.Project == "" {
 		p = c.Flat
 	} else {
+		if c.Flat.RoleProviders != nil {
+			p.RoleProviders = c.Flat.RoleProviders
+		}
 		if c.Flat.L1Cmd != "" {
 			p.L1Cmd = c.Flat.L1Cmd
 		}
@@ -95,7 +98,7 @@ func (c enrollment) policy() engine.Policy {
 		if c.Flat.Files != nil {
 			p.Files = c.Flat.Files
 		}
-		if c.Flat.CheckSeconds > 0 {
+		if c.Flat.CheckSeconds != 0 {
 			p.CheckSeconds = c.Flat.CheckSeconds
 		}
 		if c.Flat.ScopeMode != "" {
@@ -292,6 +295,21 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 		return err
 	}
 	if mode == "telegram" {
+		p := c.policy()
+		if c.Native != nil && c.Native.Remote != "" && c.Forum.Project == p.Project && c.Forum.CommitBases[p.Project] == "" {
+			pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Fallback: hooks{p.Repo, c.Hooks}}
+			if !pipeline.Valid() {
+				return fault.New("TELEGRAM_REMOTE", "Use a pinned HTTPS repository or explicit commit_bases")
+			}
+			if c.Forum.CommitBases == nil {
+				c.Forum.CommitBases = map[string]string{}
+			}
+			base := strings.TrimSuffix(c.Native.Remote, ".git")
+			if strings.HasPrefix(base, "https://gitlab.com/") {
+				base += "/-"
+			}
+			c.Forum.CommitBases[p.Project] = base + "/commit"
+		}
 		if c.ASR != "" && !trusted(c.ASR) {
 			return fault.New("TELEGRAM_ASR", "Configure a trusted absolute speech recognizer")
 		}

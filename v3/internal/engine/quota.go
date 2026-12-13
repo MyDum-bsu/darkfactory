@@ -44,8 +44,17 @@ func (e *Engine) quota() map[string]int {
 	for _, seat := range e.Seats {
 		id := key(seat)
 		pct, known := q[id]
+		observed := stamp
+		m := s.Signals["subscription:"+id]
+		if m.At > now-quotaGrace.Milliseconds() && (!known || m.At > observed) {
+			pct, err = strconv.Atoi(m.Ref)
+			known = err == nil
+			observed = m.At
+		}
 		v := s.Signals["quota:"+id]
-		if v.At > stamp && v.At > now-300000 {
+		// A direct rate-limit receipt wins even if the authorizing client
+		// immediately echoes an older, nonzero cached subscription window.
+		if (v.At > observed || v.Ref == "0") && v.At > now-300000 {
 			pct, err = strconv.Atoi(v.Ref)
 			known = err == nil
 		}
