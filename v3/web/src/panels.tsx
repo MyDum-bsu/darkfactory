@@ -459,8 +459,13 @@ function Detail({ id }: { id: string }) {
         <>
           <h2>{title(r)}</h2>
           <p>
-            {r.Outcome || name(r.Project)} {r.Status && label(r.Status)}{" "}
-            {r.SHA?.slice(0, 7)}
+            {[
+              r.Outcome || name(r.Project),
+              r.Status && label(r.Status),
+              r.SHA?.slice(0, 7),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
         </>
       )}

@@ -180,7 +180,12 @@ function App() {
       queryFn: () => fetchState(at),
       enabled: !!at,
     }),
-    s = at ? past.data : live.data,
+    s =
+      (mini || data === "live") && (live.isError || (at && past.isError))
+        ? undefined
+        : at
+          ? past.data
+          : live.data,
     marks = live.data?.History ?? [],
     idx = at ? marks.findLastIndex((m) => m.At <= at) : marks.length - 1;
   useEffect(() => {
@@ -188,11 +193,37 @@ function App() {
       setData(live.data.Demo ? "demo" : "live");
       return;
     }
-    if (mini || data !== "demo") return;
-    const events = new EventSource(api("events"));
-    events.onmessage = () => void live.refetch();
-    return () => events.close();
-  }, [data, live.data?.Demo]);
+    if (mini) return;
+    if (data === "demo") {
+      const events = new EventSource(api("events"));
+      events.onmessage = () => void live.refetch();
+      return () => events.close();
+    }
+    if (data !== "live" || !auth) return;
+    // EventSource cannot send the owner header. Never attach it to the URL.
+    const stream = new AbortController();
+    void (async () => {
+      while (!stream.signal.aborted) {
+        try {
+          const res = await fetch(api("events"), {
+            headers,
+            signal: stream.signal,
+          });
+          if (!res.ok || !res.body) return;
+          const reader = res.body.getReader();
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            void live.refetch({ cancelRefetch: false });
+          }
+        } catch {
+          if (stream.signal.aborted) return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    })();
+    return () => stream.abort();
+  }, [data, live.data?.Demo, auth, from]);
   useEffect(() => {
     if (!playing) return;
     const next = marks[idx + 1];
