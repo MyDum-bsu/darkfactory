@@ -1,0 +1,200 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"df3/internal/book"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func Git(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", "-c", "commit.gpgsign=false"}, args...)...)
+	c.Dir = dir
+	c.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Factory", "GIT_COMMITTER_NAME=Factory", "GIT_AUTHOR_EMAIL=factory@localhost", "GIT_COMMITTER_EMAIL=factory@localhost"}
+	b, e := c.Output()
+	return strings.TrimSpace(string(b)), e
+}
+func Clean(tree, sha string) bool {
+	top, e := Git(tree, "rev-parse", "--show-toplevel")
+	if e != nil || top != tree {
+		return false
+	}
+	head, e := Git(tree, "rev-parse", "HEAD")
+	if e != nil || head != sha {
+		return false
+	}
+	status, e := Git(tree, "status", "--porcelain", "--ignored")
+	return e == nil && status == ""
+}
+func Hygiene(tree, base, sha string) bool {
+	if !Clean(tree, sha) {
+		return false
+	}
+	diff, e := Git(tree, "diff", "--no-ext-diff", "--no-textconv", base, sha)
+	if e != nil || strings.Contains(diff, "Binary files") || book.Sensitive(diff) {
+		return false
+	}
+	for _, line := range strings.FieldsFunc(diff, func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
+		if strings.HasPrefix(line, "gpt-") || strings.HasPrefix(line, "claude-") || strings.HasPrefix(line, "gemini-") {
+			valid := false
+			for _, s := range pool {
+				if s.Model == line {
+					valid = true
+				}
+			}
+			if !valid {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type Step struct {
+	Title, Field, Stack, Exception string
+	Model                          Seat
+	Priority                       int
+	Deps                           []int
+}
+type Job struct {
+	ID, Role, Tree, SHA, Effort, DataOnly, Feedback string
+	Seat                                            Seat
+	ReadOnly                                        bool
+	Args                                            []string
+}
+type Result struct {
+	ID, SHA, Verdict, Finding                 string
+	Steps                                     []Step
+	TokensIn, TokensOut, CostMicro, Remaining int
+	Output                                    string
+	Exit                                      int
+	CPU, MiB                                  int64
+}
+type Adapter interface {
+	Call(context.Context, Job) (Result, error)
+}
+
+// Gateway is an explicitly enrolled isolation boundary. Only this executable sees job data.
+type Gateway struct {
+	Binary, Dir, Space, Runner string
+	Idle, Wall                 time.Duration
+}
+type ticket struct {
+	Job        Job
+	Runner     string
+	Idle, Wall time.Duration
+}
+
+func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
+	if !j.Seat.Valid() || !filepath.IsAbs(g.Runner) || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(j.ID) {
+		return Result{}, book.Denied
+	}
+	path := filepath.Join(g.Dir, j.ID)
+	b, e := json.Marshal(ticket{j, g.Runner, g.Idle, g.Wall})
+	if e != nil {
+		return Result{}, e
+	}
+	if e = Atomic(path, b); e != nil {
+		return Result{}, e
+	}
+	cmd := exec.CommandContext(ctx, "hc", "run", "--timeout", fmt.Sprint(int(g.Wall.Seconds())+30), "--no-parent", "--no-notify", "--name", j.ID, "--cwd", j.Tree, "--label", "herdr.space="+g.Space, "--label", "herdr.tab="+j.ID, "--", g.Binary, "tab", path)
+	err := cmd.Run()
+	r, e := Receipt(path)
+	if err != nil && e != nil {
+		return r, err
+	}
+	return r, e
+}
+func Receipt(path string) (r Result, e error) {
+	b, e := os.ReadFile(path + ".result")
+	if e != nil {
+		return r, e
+	}
+	e = json.Unmarshal(b, &r)
+	if e == nil && r.ID != filepath.Base(path) {
+		e = book.Denied
+	}
+	return
+}
+func panel(j Job, state string) {
+	b64 := base64.StdEncoding.EncodeToString
+	title := j.Role + " " + j.ID
+	fmt.Printf("\033]0;%s\033\\\033]7501;state=%s:app=df%s:title=%s:msg=%s\033\\\r\n%s UTC  ●  %-10s %s\r\n", title, state, j.Role, b64([]byte(title)), b64([]byte(state)), time.Now().UTC().Format("15:04:05"), state, title)
+}
+func Tab(path string) error {
+	var t ticket
+	b, e := os.ReadFile(path)
+	if e != nil || json.Unmarshal(b, &t) != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID {
+		return book.Denied
+	}
+	j := t.Job
+	panel(j, "working")
+	ctx, cancel := context.WithTimeout(context.Background(), t.Wall)
+	defer cancel()
+	input, _ := json.Marshal(j)
+	cmd := exec.CommandContext(ctx, t.Runner)
+	cmd.Dir = j.Tree
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	progress, e := os.CreateTemp(filepath.Dir(path), ".progress")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(progress.Name())
+	defer progress.Close()
+	cmd.Stderr = progress
+	if e = cmd.Start(); e != nil {
+		return e
+	}
+	if e = Atomic(path+".pid", []byte(fmt.Sprint(cmd.Process.Pid))); e != nil {
+		cancel()
+	}
+	defer os.Remove(path + ".pid")
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	idle := false
+	for {
+		select {
+		case <-ticker.C:
+			if st, e := progress.Stat(); e != nil || time.Since(st.ModTime()) > t.Idle {
+				idle = true
+				cancel()
+			}
+		case err := <-done:
+			var r Result
+			state := "error"
+			if ctx.Err() != nil || idle {
+				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "TIMEOUT"}
+			} else if err == nil && out.Len() <= 8<<20 && json.Unmarshal(out.Bytes(), &r) == nil && r.ID == j.ID && r.SHA != "" {
+				state = "done"
+			} else {
+				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR"}
+			}
+			if j.Role == "check" {
+				u := cmd.ProcessState
+				r.CPU = (u.SystemTime() + u.UserTime()).Milliseconds()
+				r.MiB = u.SysUsage().(*syscall.Rusage).Maxrss / 1024
+			}
+			data, _ := json.Marshal(r)
+			panel(j, state)
+			return Atomic(path+".result", data)
+		}
+	}
+}

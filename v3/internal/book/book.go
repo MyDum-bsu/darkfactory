@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -92,8 +93,9 @@ type Lease struct {
 	Until                           int64
 }
 type Proof struct {
-	ID, Task, SHA, Base, L1, L2, Arbiter, Hygiene, Merge, Push, CI, Deploy, Smoke, Rollback, Failed string
-	At                                                                                              int64
+	ID, Task, SHA, Main, Base, Worker, L1, L2, Arbiter, Hygiene, Merge, Push, CI, Deploy, Smoke, Rollback, Failed string
+	Files                                                                                                         int
+	At                                                                                                            int64
 }
 type Signal struct {
 	ID, Kind, Ref string
@@ -344,6 +346,32 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		s.Leases = maps.Clone(s.Leases)
 		s.Proofs = maps.Clone(s.Proofs)
 		s.Signals = maps.Clone(s.Signals)
+		s.History = slices.Clone(s.History)
+		s.Changes = slices.Clone(s.Changes)
+		for k, t := range s.Tasks {
+			t.Deps = slices.Clone(t.Deps)
+			s.Tasks[k] = t
+		}
+		for k, q := range s.Questions {
+			q.Options = slices.Clone(q.Options)
+			if q.Auto != nil {
+				a := *q.Auto
+				q.Auto = &a
+			}
+			s.Questions[k] = q
+		}
+		for k, v := range s.Samples {
+			v.Runs = maps.Clone(v.Runs)
+			s.Samples[k] = v
+		}
+		for k, q := range s.Queues {
+			q.Quota = maps.Clone(q.Quota)
+			q.Rows = slices.Clone(q.Rows)
+			for i := range q.Rows {
+				q.Rows[i].Needs = slices.Clone(q.Rows[i].Needs)
+			}
+			s.Queues[k] = q
+		}
 	}
 	return s, head, nil
 }

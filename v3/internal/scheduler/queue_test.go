@@ -34,11 +34,14 @@ func TestRankAndFence(t *testing.T) {
 	}
 	x.Put(book.Proof{ID: "p", SHA: "s", Task: "a", Failed: "deploy", Base: "b", Rollback: "b"})
 	x.Put(book.Decision{ID: "D", Task: "e", SHA: "s", Actor: "recovery", Failure: "p"})
-	if Rank(x.State, l)[0].ID != "e" {
-		t.Fatal("preemption")
+	if Proven(x.State, x.Tasks["e"]) {
+		t.Fatal("unproven preemption")
 	}
+	candidate := x.Tasks["e"]
+	candidate.Role = "worker"
+	x.Put(candidate)
 	v, e := Tick(x, l, "a")
-	if e != nil || x.Queues["100"].Expected != "e" {
+	if e != nil || x.Queues["100"].Expected != "d" {
 		t.Fatal(e)
 	}
 	if _, e = Tick(x, l, "e"); e == nil {

@@ -1,0 +1,152 @@
+package runtime
+
+import (
+	"df3/internal/book"
+	"encoding/json"
+	"github.com/pelletier/go-toml/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+type Seat struct{ Provider, Family, Model string }
+
+var pool = []Seat{{"codex", "openai", "gpt-6.3-astra"}, {"agy", "google", "gemini-4-neon"}, {"agy", "google", "gemini-4-hydrogen"}, {"devin", "anthropic", "claude-opus-5.5"}, {"devin", "devin", "swe-2.1"}, {"opencode", "openai", "gpt-6.3-astra"}, {"opencode", "google", "gemini-4-neon"}}
+
+func (s Seat) Valid() bool { return slices.Contains(pool, s) }
+func Route(seats []Seat, quota map[string]int, except ...string) (Seat, error) {
+	for _, s := range seats {
+		left, known := quota[s.Provider+"/"+s.Model]
+		if s.Valid() && !slices.Contains(except, s.Family) && known && left >= 5 && left <= 100 {
+			return s, nil
+		}
+	}
+	return Seat{}, book.Denied
+}
+func Effort(stack, exception, field string) (string, error) {
+	if !slices.Contains([]string{"go", "rust", "react19"}, stack) {
+		if stack != "python" || !strings.HasPrefix(exception, "ML_DSP_EXCEPTION:") || !slices.Contains([]string{"NumPy", "SciPy", "PyTorch", "SymPy", "Telethon", "existing ML core"}, strings.TrimSpace(strings.TrimPrefix(exception, "ML_DSP_EXCEPTION:"))) {
+			return "", book.Denied
+		}
+	}
+	e := map[string]string{"brownfield": "medium", "bluefield": "high", "greenfield": "persistent"}[field]
+	if e == "" {
+		return "", book.Denied
+	}
+	return e, nil
+}
+func Space(path, repo, id, name, pin string) (string, error) {
+	var doc struct {
+		App struct {
+			Value struct {
+				Spaces []struct {
+					ID, Name, Folder string
+					Repo             string `json:"repo_id"`
+				}
+			}
+		} `json:"herdr-app"`
+	}
+	b, e := os.ReadFile(path)
+	if e != nil || json.Unmarshal(b, &doc) != nil {
+		return "", book.Denied
+	}
+	abs, e := filepath.EvalSymlinks(repo)
+	if e != nil || !filepath.IsAbs(abs) || name == "" {
+		return "", book.Denied
+	}
+	found := ""
+	for _, v := range doc.App.Value.Spaces {
+		dir, _ := filepath.EvalSymlinks(v.Folder)
+		if dir != abs && v.Name != name {
+			continue
+		}
+		if found != "" || dir != abs || v.Name != name || v.ID == "" || v.Repo != "" && v.Repo != id || pin != "" && pin != v.ID {
+			return "", book.Denied
+		}
+		found = v.ID
+	}
+	count := 0
+	for _, v := range doc.App.Value.Spaces {
+		if v.ID == found {
+			count++
+		}
+	}
+	if found == "" || count != 1 {
+		return "", book.Denied
+	}
+	return found, nil
+}
+
+var trustLock sync.Mutex
+
+func Trust(home, tree string) error {
+	trustLock.Lock()
+	defer trustLock.Unlock()
+	dir := filepath.Join(home, ".codex")
+	path := filepath.Join(dir, "config.toml")
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	real, e := filepath.EvalSymlinks(tree)
+	if e != nil || real != tree || !filepath.IsAbs(real) {
+		return book.Denied
+	}
+	if d, _ := filepath.EvalSymlinks(dir); d != dir {
+		return book.Denied
+	}
+	b, e := os.ReadFile(path)
+	if e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	if f, e := os.Lstat(path); e == nil && !f.Mode().IsRegular() {
+		return book.Denied
+	}
+	var root map[string]any
+	if toml.Unmarshal(b, &root) != nil {
+		return book.Denied
+	}
+	if root == nil {
+		root = map[string]any{}
+	}
+	sub := func(parent map[string]any, key string) map[string]any {
+		if _, ok := parent[key]; !ok {
+			parent[key] = map[string]any{}
+		}
+		m, _ := parent[key].(map[string]any)
+		return m
+	}
+	p := sub(root, "projects")
+	if p == nil {
+		return book.Denied
+	}
+	m := sub(p, tree)
+	if m == nil {
+		return book.Denied
+	}
+	m["trust_level"] = "trusted"
+	b, e = toml.Marshal(root)
+	if e != nil {
+		return e
+	}
+	return Atomic(path, b)
+}
+func Atomic(path string, b []byte) error {
+	f, e := os.CreateTemp(filepath.Dir(path), ".df3-*")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	_, e = f.Write(b)
+	if e == nil {
+		e = f.Sync()
+	}
+	if err := f.Close(); e == nil {
+		e = err
+	}
+	if e != nil {
+		return e
+	}
+	return os.Rename(f.Name(), path)
+}

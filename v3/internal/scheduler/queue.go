@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"df3/internal/book"
+	"df3/internal/release"
 	"fmt"
 	"slices"
 )
@@ -18,9 +19,13 @@ func Proven(s book.State, t book.Task) bool {
 	if t.Role != "recovery" || t.Parent == "" {
 		return false
 	}
+	parent := s.Tasks[t.Parent]
+	if parent.Status != "failed" || parent.Project != t.Project || parent.Request != t.Request || parent.Role != "release" || t.Request == "" {
+		return false
+	}
 	for _, d := range s.Decisions {
 		p := s.Proofs[d.Failure]
-		if d.Actor == "recovery" && d.Task == t.ID && p.Task == t.Parent && p.SHA == d.SHA && p.SHA != "" && (p.Failed == "deploy" || p.Failed == "smoke") && p.Rollback == p.Base && p.Base != "" {
+		if p.ID == d.Failure && p.At > 0 && p.At <= d.At && d.At <= t.Created && p.SHA == parent.SHA && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && release.Green(s, p) && release.SHA.MatchString(p.Base) && d.Actor == "recovery" && d.Task == t.ID && p.Task == t.Parent && p.SHA == d.SHA && p.SHA != "" && (p.Failed == "deploy" || p.Failed == "smoke") && p.Rollback == p.Base && p.Base != "" {
 			return true
 		}
 	}

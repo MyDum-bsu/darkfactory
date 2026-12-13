@@ -1,0 +1,513 @@
+// Package engine is shared by the opt-in controller and isolated integration tests.
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"df3/internal/book"
+	"df3/internal/release"
+	"df3/internal/runtime"
+	"df3/internal/scheduler"
+	"df3/internal/verify"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Policy struct {
+	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
+	Seats                                                                 []runtime.Seat
+	Files                                                                 []verify.File
+	Limits                                                                scheduler.Limits
+	Publish, TrustCodex, Defaults                                         bool
+	CapMicro                                                              int
+}
+type Engine struct {
+	B *book.Book
+	Policy
+	Adapter     runtime.Adapter
+	Transport   release.Transport
+	integration sync.Mutex
+}
+
+func (e *Engine) Validate() error {
+	if len(e.Seats) == 0 || len(e.Files) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" || e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
+		return book.Denied
+	}
+	for _, s := range e.Seats {
+		if !s.Valid() {
+			return book.Denied
+		}
+	}
+	for _, dir := range []string{e.Home, e.Repo, e.Root} {
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil || dir != real || !filepath.IsAbs(dir) {
+			return book.Denied
+		}
+	}
+	return nil
+}
+func (e *Engine) stopped() bool {
+	if e.KillFile != "" {
+		if _, err := os.Stat(e.KillFile); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return e.Limits.Killed
+}
+func (e *Engine) quota() map[string]int {
+	if e.QuotaFile == "" {
+		return e.Limits.Quota
+	}
+	var q struct {
+		Remaining map[string]int
+		At        int64
+	}
+	b, err := os.ReadFile(e.QuotaFile)
+	now := time.Now().UnixMilli()
+	if err != nil || json.Unmarshal(b, &q) != nil || q.At > now || q.At < now-300000 {
+		return nil
+	}
+	return q.Remaining
+}
+func (e *Engine) Tick(ctx context.Context) error {
+	if err := e.Validate(); err != nil {
+		return err
+	}
+	main, err := runtime.Git(e.Repo, "rev-parse", "main")
+	if err != nil {
+		return err
+	}
+	limits := e.Limits
+	limits.Killed = e.stopped()
+	limits.Quota = e.quota()
+	var leases []book.Lease
+	err = e.B.Change(0, "tick", func(x *book.Tx) error {
+		if e.Defaults {
+			if err := x.Defaults(); err != nil {
+				return err
+			}
+		}
+		for _, r := range x.Requests {
+			if r.Project == e.Project && r.Status == "intake" && r.Source != "board" {
+				id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+				x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: "high", SHA: main, Release: "not_required"})
+				r.Status = "planning"
+				x.Put(r)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for range limits.Slots {
+		var l book.Lease
+		err = e.B.Change(0, "dispatch", func(x *book.Tx) error {
+			// Each controller enrolls a single repository; other projects remain visible but fenced.
+			for k, t := range x.Tasks {
+				if t.Project != e.Project {
+					t.Source = "shadow"
+					x.Tasks[k] = t
+				}
+			}
+			var err error
+			l, err = scheduler.Tick(x, limits, "")
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if l.ID == "" {
+			break
+		}
+		leases = append(leases, l)
+	}
+	var wg sync.WaitGroup
+	fail := make(chan error, len(leases))
+	for _, l := range leases {
+		wg.Go(func() {
+			if err := e.work(ctx, l); err != nil {
+				fail <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(fail)
+	return <-fail
+}
+
+type attempt struct {
+	*Engine
+	l          book.Lease
+	ctx        context.Context
+	t          book.Task
+	request    book.Request
+	main, base string
+	excluded   []string
+}
+
+func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) error {
+	return a.B.Change(0, kind, func(x *book.Tx) error {
+		if err := scheduler.Renew(x, a.l, finish); err != nil {
+			return err
+		}
+		return fn(x)
+	})
+}
+func (a *attempt) fence() error {
+	if a.ctx.Err() != nil || a.stopped() {
+		return book.Denied
+	}
+	return a.change("heartbeat", false, func(*book.Tx) error { return nil })
+}
+func (a *attempt) stop(kind, text string) error {
+	return a.change("question", true, func(x *book.Tx) error { return x.Ask(x.Tasks[a.t.ID], kind, text, false) })
+}
+func (a *attempt) retry(text string) error {
+	if a.t.Rework >= a.t.Max {
+		return a.stop("decision", "Исчерпаны возвраты. Остановить задачу?")
+	}
+	return a.change("rework", true, func(x *book.Tx) error {
+		t := x.Tasks[a.t.ID]
+		t.Status = "rework"
+		t.Rework++
+		t.Feedback = text
+		if t.Returned == 0 {
+			t.Returned = x.At
+		}
+		x.Put(t)
+		return nil
+	})
+}
+func (e *Engine) work(ctx context.Context, l book.Lease) error {
+	s, err := e.B.View(0)
+	if err != nil {
+		return err
+	}
+	t := s.Tasks[l.ID]
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	a := attempt{Engine: e, ctx: ctx, l: l, t: t, request: s.Requests[t.Request], base: e.LastVerified}
+	go func() {
+		timer := time.NewTicker(8 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if a.fence() != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	if err = a.execute(s); err != nil {
+		if err == errQuota {
+			return a.stop("auth", "Нет независимого исполнителя с квотой. Повторить позже?")
+		}
+		return a.stop("red_stop", "Не подтверждены входы или результат. Остановить задачу?")
+	}
+	return nil
+}
+
+var errQuota = errors.New("quota unavailable")
+
+func (a *attempt) prepare(s book.State) error {
+	main, err := runtime.Git(a.Repo, "rev-parse", "main")
+	if err != nil {
+		return err
+	}
+	a.main = main
+	var latest int64
+	for _, p := range s.Proofs {
+		if s.Tasks[p.Task].Project == a.Project && p.At > latest && release.Verified(s, p) {
+			latest = p.At
+			a.base = p.SHA
+		}
+	}
+	if a.Publish && a.t.Role == "release" && a.base != main {
+		return book.Denied
+	}
+	if a.t.Role == "recovery" && a.t.Rework == 0 && main != a.t.SHA {
+		return book.Denied
+	}
+	tree := filepath.Join(a.Root, a.t.ID)
+	if a.t.Worktree == "" {
+		if _, err = runtime.Git(a.Repo, "worktree", "add", "-b", a.t.Branch, tree, main); err != nil {
+			return err
+		}
+		for _, dep := range a.t.Deps {
+			d := s.Tasks[dep]
+			if d.Role != "teamlead" {
+				if !release.SHA.MatchString(d.SHA) {
+					return book.Denied
+				}
+				if _, err = runtime.Git(tree, "merge", "--no-edit", d.SHA); err != nil {
+					return err
+				}
+			}
+		}
+		a.t.Worktree = tree
+		a.t.SHA, err = runtime.Git(tree, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+	}
+	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) {
+		return book.Denied
+	}
+	return a.change("prepared", false, func(x *book.Tx) error { x.Put(a.t); return nil })
+}
+func (a *attempt) call(role string, file *verify.File, except ...string) (book.Run, runtime.Result, book.Check, error) {
+	var r book.Run
+	var result runtime.Result
+	var f book.Check
+	for range len(a.Seats) {
+		seat, err := runtime.Route(a.Seats, a.quota(), append(except, a.excluded...)...)
+		if err != nil {
+			return r, result, f, errQuota
+		}
+		if err = a.fence(); err != nil {
+			return r, result, f, err
+		}
+		id := "df3-" + strings.ToLower(rand.Text())
+		job := runtime.Job{ID: id, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
+		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
+		job.DataOnly = string(data)
+		if file != nil {
+			job.Args, err = file.Args(job.Tree)
+			if err != nil {
+				return r, result, f, err
+			}
+		} else if seat.Provider == "codex" {
+			if !a.TrustCodex || runtime.Trust(a.Home, job.Tree) != nil {
+				return r, result, f, book.Denied
+			}
+		}
+		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Tab: id, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
+		err = a.change("start", false, func(x *book.Tx) error {
+			for _, past := range x.Runs {
+				if past.Task == r.Task && past.Role == role {
+					r.Attempt++
+				}
+			}
+			r.Start = x.At
+			x.Put(r)
+			v := x.Leases[a.l.ID]
+			v.Run = id
+			x.Put(v)
+			t := x.Tasks[a.t.ID]
+			switch role {
+			case "check":
+				t.Status = "checking"
+			case "critic":
+				t.Status = "reviewing"
+			case "arbiter":
+				t.Status = "arbitrating"
+			}
+			x.Put(t)
+			return nil
+		})
+		if err != nil {
+			return r, result, f, err
+		}
+		result, err = a.Adapter.Call(a.ctx, job)
+		ok := err == nil && result.ID == id && result.CostMicro >= 0 && result.CostMicro <= a.CapMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
+		if role == "worker" && ok {
+			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
+			ok = err == nil
+		}
+		if !ok {
+			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR"}
+		}
+		r.Status = "ok"
+		r.Verdict = result.Verdict
+		r.SHA = result.SHA
+		r.TokensIn = result.TokensIn
+		r.TokensOut = result.TokensOut
+		r.CostMicro = result.CostMicro
+		switch r.Verdict {
+		case "LIMIT":
+			r.Limit = true
+			r.Status = "rate_limited"
+		case "TIMEOUT":
+			r.Status = "timeout"
+		case "APPROVE", "DONE", "REQUEST_CHANGES", "DEADLOCK":
+		default:
+			r.Status = "fail"
+			r.Verdict = "ERROR"
+		}
+		if result.Finding != "" && book.Clean(result.Finding) {
+			r.Error = result.Finding
+		}
+		if r.Status != "ok" {
+			r.Exit = 1
+		}
+		if file != nil && r.Status == "ok" {
+			f = verify.Parse(file.Kind, []byte(result.Output))
+			f.Path = file.Path
+			f.Run = id
+			f.ID = id
+			f.SHA = r.SHA
+			f.Exit = result.Exit
+			f.CPU = result.CPU
+			f.MiB = result.MiB
+			if !verify.Passed(f) {
+				r.Status = "fail"
+				r.Exit = 1
+			}
+		}
+		err = a.change(r.Status, false, func(x *book.Tx) error {
+			r.End = x.At
+			if f.ID != "" {
+				f.Duration = r.End - r.Start
+				x.Put(f)
+			}
+			if role == "worker" && r.Status == "ok" {
+				a.t.SHA = r.SHA
+				x.Put(a.t)
+			}
+			x.Put(r)
+			return nil
+		})
+		if err != nil {
+			return r, result, f, err
+		}
+		if r.Limit {
+			a.excluded = append(a.excluded, r.Family)
+			continue
+		}
+		if r.Status != "ok" && f.ID == "" {
+			return r, result, f, book.Denied
+		}
+		return r, result, f, nil
+	}
+	return r, result, f, errQuota
+}
+func (a *attempt) plan(steps []runtime.Step) error {
+	if len(steps) == 0 || len(steps) > 64 {
+		return book.Denied
+	}
+	return a.change("planned", true, func(x *book.Tx) error {
+		ids := []string{}
+		for i, step := range steps {
+			eff, err := runtime.Effort(step.Stack, step.Exception, step.Field)
+			if err != nil || !book.Clean(step.Title) || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
+				return book.Denied
+			}
+			deps := []string{a.t.ID}
+			if len(step.Deps) > 0 {
+				deps = nil
+			}
+			for _, d := range step.Deps {
+				if d < 0 || d >= i {
+					return book.Denied
+				}
+				deps = append(deps, ids[d])
+			}
+			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+			ids = append(ids, id)
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: step.Title, Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "not_required"})
+		}
+		id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+		x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: "high", Priority: a.t.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "unverified"})
+		a.t.Status = "done"
+		x.Put(a.t)
+		r := a.request
+		r.Status = "active"
+		x.Put(r)
+		return nil
+	})
+}
+func (a *attempt) execute(s book.State) error {
+	if err := a.prepare(s); err != nil {
+		return err
+	}
+	if a.t.Role == "teamlead" {
+		r, out, _, err := a.call("teamlead", nil)
+		if err != nil {
+			return err
+		}
+		if r.Verdict != "DONE" {
+			return book.Denied
+		}
+		return a.plan(out.Steps)
+	}
+	w, _, _, err := a.call("worker", nil)
+	if err != nil {
+		return err
+	}
+	if w.Verdict != "DONE" || !runtime.Hygiene(a.t.Worktree, a.main, w.SHA) {
+		return book.Denied
+	}
+	p := book.Proof{Task: a.t.ID, Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.Files)}
+	var checks []string
+	for _, file := range a.Files {
+		r, _, f, err := a.call("check", &file)
+		if err != nil {
+			return err
+		}
+		if r.Verdict != "DONE" {
+			return book.Denied
+		}
+		if !verify.Passed(f) {
+			return a.retry("P1 " + file.Path + ": " + f.Failure)
+		}
+		checks = append(checks, f.ID)
+	}
+	p.L1 = strings.Join(checks, ",")
+	c, _, _, err := a.call("critic", nil, w.Family)
+	if err != nil {
+		return err
+	}
+	p.L2 = c.ID
+	if c.Verdict == "DEADLOCK" {
+		c, _, _, err = a.call("arbiter", nil, w.Family, c.Family)
+		if err != nil {
+			return err
+		}
+		p.Arbiter = c.ID
+	}
+	if c.Verdict == "REQUEST_CHANGES" && c.Error != "" {
+		return a.retry(c.Error)
+	}
+	if c.Verdict != "APPROVE" {
+		return book.Denied
+	}
+	s, err = a.B.View(0)
+	if err != nil || !release.Green(s, p) || !runtime.Hygiene(a.t.Worktree, a.main, p.SHA) {
+		return book.Denied
+	}
+	if a.t.Role == "worker" || !a.Publish {
+		return a.change("accepted", true, func(x *book.Tx) error {
+			a.t.Status = "done"
+			x.Put(a.t)
+			if a.t.Role == "release" {
+				r := a.request
+				r.Closed = x.At
+				r.Status = "done"
+				x.Put(r)
+			}
+			return nil
+		})
+	}
+	a.integration.Lock()
+	defer a.integration.Unlock()
+	if err = a.change("releasing", false, func(x *book.Tx) error { a.t.Status = "releasing"; x.Put(a.t); return nil }); err != nil {
+		return err
+	}
+	p, err = release.Execute(a.ctx, s, a.Repo, p, a.Transport, a.fence)
+	if err != nil {
+		return err
+	}
+	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
+}
