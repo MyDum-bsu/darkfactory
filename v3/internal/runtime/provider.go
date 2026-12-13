@@ -70,17 +70,13 @@ func instructions(j Job) string {
 	}
 }
 func source(j Job) (map[string]string, error) {
-	return sourceAt(".", j)
-}
-
-func sourceAt(dir string, j Job) (map[string]string, error) {
-	root, err := os.OpenRoot(dir)
+	root, err := os.OpenRoot(".")
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
 	out := map[string]string{}
-	size := 0
+
 	for _, p := range j.Scope {
 		if !filepath.IsLocal(p) || strings.Contains(p, "..") || strings.Contains(p, "\\") || filepath.Clean(p) == "." {
 			return nil, book.ErrDenied
@@ -102,14 +98,6 @@ func sourceAt(dir string, j Job) (map[string]string, error) {
 				return nil
 			}
 			if !d.Type().IsRegular() {
-				return book.ErrDenied
-			}
-			info, e := d.Info()
-			if e != nil || info.Size() > 524288 {
-				return book.ErrDenied
-			}
-			size += int(info.Size())
-			if size > 524288 {
 				return book.ErrDenied
 			}
 			b, e := root.ReadFile(name)

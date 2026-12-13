@@ -33,8 +33,18 @@ func sandbox(ctx context.Context, t ticket) (*exec.Cmd, error) {
 		if len(j.Args) == 0 {
 			return nil, book.ErrDenied
 		}
+		if j.Artifacts != "" {
+			if os.Mkdir(j.Artifacts, 0700) != nil {
+				return nil, book.ErrDenied
+			}
+			args = append(args, "--bind", j.Artifacts, "/artifacts", "--setenv", "DF3_ARTIFACTS", "/artifacts")
+		}
 		args = append(args, "--")
-		args = append(args, j.Args...)
+		if j.Args[0] == "command" && len(j.Args) == 2 {
+			args = append(args, "/bin/bash", "-e", "-o", "pipefail", "-c", j.Args[1])
+		} else {
+			args = append(args, j.Args...)
+		}
 	} else {
 		if t.Socket != "" {
 			args = append(args, "--ro-bind", t.Socket, "/provider.sock")
@@ -100,7 +110,7 @@ func safeNames(diff []byte, scope []string) bool {
 	for i := 0; i < len(parts)-1; i += 2 {
 		f := strings.Fields(string(parts[i]))
 		name := string(parts[i+1])
-		if len(f) != 5 || f[1] != "100644" && f[1] != "100755" || f[4] != "A" && f[4] != "M" || !filepath.IsLocal(name) || strings.Contains(name, ".git") || strings.Contains(name, ".env") || !book.Clean(name) {
+		if len(f) != 5 || !validPath(name) || !(f[4] == "D" && f[1] == "000000" || (f[4] == "A" || f[4] == "M") && (f[1] == "100644" || f[1] == "100755")) {
 			return false
 		}
 		allowed := scope == nil

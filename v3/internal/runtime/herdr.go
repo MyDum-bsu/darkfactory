@@ -1,15 +1,14 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/strict"
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -31,14 +30,7 @@ type binding struct {
 func hc(parent context.Context, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "hc", args...)
-	// Only pass the environment required to reach the enrolled Core. A Core
-	// auto-start must never inherit a bot token or a controller credential.
-	for _, key := range []string{"PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HC_SESSION", "HC_SCOPE", "HC_CONTEXT", "HERDR_CONTEXT", "TERM"} {
-		if v, ok := os.LookupEnv(key); ok {
-			cmd.Env = append(cmd.Env, key+"="+v)
-		}
-	}
+	cmd := coreCommand(ctx, args...)
 	var out capBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -120,17 +112,20 @@ func (t ticket) finish(b binding) error {
 	return nil
 }
 
-func (t ticket) start(ctx context.Context, path string) (binding, error) {
-	data, e := hc(ctx, 30*time.Second, t.command()...)
+func (t ticket) start(ctx context.Context, path string, env map[string]string) (binding, error) {
 	var b binding
-	if e != nil || strict.Decode(data, &b) != nil || b.Address == "" {
+	spawnErr := coreRPC(ctx, "terminal.run", t.command(env), &b)
+	if spawnErr != nil || b.Address == "" {
 		// An interrupted hc client is not evidence that spawn failed. Recover
 		// only the same named PTY with this ticket's nonce-derived labels.
 		b = binding{}
 	}
 	v, e := t.inspect(context.Background(), b)
 	if e != nil {
-		return binding{}, e
+		if spawnErr != nil {
+			return binding{}, spawnErr
+		}
+		return binding{}, fault.New("HERDR_BINDING", "Check terminal command, cwd, labels, PID and native CLI startup")
 	}
 	b = binding{v.Address, v.PID}
 	encoded, _ := json.Marshal(b)
@@ -144,109 +139,95 @@ func (t ticket) start(ctx context.Context, path string) (binding, error) {
 func (t ticket) pidPath(path string) string {
 	if l := t.Terminal; l != nil && l.Machine != "" {
 		// A remote PID only has meaning to the agent on that machine.
-		return filepath.Join(filepath.Dir(l.Dir), t.Job.ID+".pid")
+		return filepath.Join(l.Root, t.Job.ID+".pid")
 	}
 	return path + ".pid"
 }
 
-func (t ticket) wait(ctx context.Context, b binding) ([]byte, error) {
-	root, err := os.OpenRoot(t.Terminal.Dir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	tick := time.NewTicker(250 * time.Millisecond)
+func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error) {
+	tick := time.NewTicker(min(time.Second, t.Idle))
 	defer tick.Stop()
 	last := time.Now()
-	var seen time.Time
 	var fingerprint [32]byte
-	var previous []byte
 	for {
 		select {
+		case r := <-m.accepted:
+			return r, nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return Result{}, ctx.Err()
 		case <-tick.C:
 		}
-		raw, e := localFile(root, "reply.json", 8<<20)
-		if e != nil && !os.IsNotExist(e) {
-			return nil, e
-		}
-		if e == nil && len(raw) > 0 && bytes.Equal(previous, raw) {
-			return raw, nil
-		}
-		previous = raw
-		if time.Since(seen) < time.Second && time.Since(last) < t.Idle {
-			continue
-		}
-		v, e := t.inspect(ctx, b)
-		if e != nil {
-			return nil, e
+		v, err := t.inspect(ctx, b)
+		if err != nil {
+			return Result{}, fault.New("HERDR_LOST", "Lost ownership of the enrolled terminal")
 		}
 		if v.State == "finished" {
-			// One last bounded read closes the write-then-exit race.
-			return localFile(root, "reply.json", 8<<20)
+			select {
+			case r := <-m.accepted:
+				return r, nil
+			default:
+			}
+			return Result{}, fault.New("CLI_EXIT", "Agent exited without submitting. Check CLI authentication and installation")
 		}
-		// A changing screen is a liveness hint only. Terminal text, OSC,
-		// status and process exit are never accepted as a verdict.
-		screen, e := hc(ctx, 3*time.Second, "read", "--json", "--lines", "0", "--", b.Address)
-		if e == nil {
+		screen, err := hc(ctx, 3*time.Second, "read", "--json", "--lines", "0", "--", b.Address)
+		if err == nil {
 			current := sha256.Sum256(screen)
 			if current != fingerprint {
 				last = time.Now()
 				fingerprint = current
 			}
 		}
-		seen = time.Now()
 		if time.Since(last) >= t.Idle {
-			return nil, context.DeadlineExceeded
+			return Result{}, context.DeadlineExceeded
 		}
 	}
 }
-
 func (g Gateway) interact(parent context.Context, t ticket, path string) (Result, error) {
-	cfg := g.Interactive
+	cfg := g.Interactive.forSeat(t.Job.Seat)
 	if !cfg.Valid(t.Job.Tree, g.Dir) || t.Space == "" || strings.ContainsAny(t.Space, "\x00\n\r=") || g.ExternalIsolation || g.Socket != "" {
-		return Result{}, book.ErrDenied
+		return Result{}, fault.New("HERDR_SETUP", "Check terminalroot, project space and interactive runner settings")
+	}
+	if !Clean(t.Job.Tree, t.Job.SHA) {
+		return Result{}, fault.New("WORKTREE_DIRTY", "Expected a clean worktree at the assigned SHA")
 	}
 	var err error
-	t.Terminal, err = newLaunch(t.Job, *cfg)
+	t.Terminal, err = newLaunch(t.Job, cfg)
 	if err != nil {
-		return Result{}, err
-	}
-	x, err := prepareExchange(t, cfg.Home)
-	if err != nil {
-		return Result{}, err
+		return Result{}, fault.New("CLI_POLICY", "Check the active model, agent role, effort and subscription policy")
 	}
 	if err = saveTicket(path, t); err != nil {
-		return Result{}, err
+		return Result{}, fault.New("TICKET_CREATE", "Check spool permissions and unique run ID")
 	}
 	ctx, cancel := context.WithTimeout(parent, t.Wall)
 	defer cancel()
-	b, err := t.start(ctx, path)
+	m, err := openMailbox(ctx, cfg.Root, path, t)
 	if err != nil {
 		return Result{}, err
 	}
-	raw, readErr := t.wait(ctx, b)
-	if err = t.finish(b); err != nil {
+	defer m.stop()
+	env, err := launchEnv(ctx, cfg, t.Job, m.Addr().String())
+	if err != nil {
 		return Result{}, err
 	}
+	b, err := t.start(ctx, path, env)
+	if err != nil {
+		return Result{}, err
+	}
+	r, submitErr := t.wait(ctx, b, m)
+	cancel()
+	m.stop()
+	if err = t.finish(b); err != nil {
+		return Result{}, fault.New("HERDR_FENCE", "Terminal ownership changed. Inspect the run before retrying")
+	}
 	_ = os.Remove(t.pidPath(path))
-	r := Result{ID: t.Job.ID, SHA: t.Job.SHA, Verdict: "ERROR"}
-	if errors.Is(readErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		r.Verdict = "TIMEOUT"
-	} else if readErr == nil && ctx.Err() == nil {
-		// Re-read after the writer is fenced. If the evidence moved, reject.
-		root, e := os.OpenRoot(t.Terminal.Dir)
-		if e != nil {
-			return Result{}, e
-		}
-		final, e := localFile(root, "reply.json", 8<<20)
-		root.Close()
-		if e != nil || !bytes.Equal(final, raw) {
-			return Result{}, book.ErrDenied
-		}
-		if accepted, e := acceptReply(t, x, raw); e == nil {
-			r = accepted
+	if submitErr == nil {
+		r.Warning, submitErr = t.Job.CheckHead(r.SHA)
+	}
+	if submitErr != nil {
+		r = Result{ID: t.Job.ID, SHA: t.Job.SHA, Verdict: "ERROR", Reason: fault.Text(submitErr, "CLI_RECEIPT · Check terminal exit and worktree state")}
+		if errors.Is(submitErr, context.DeadlineExceeded) {
+			r.Verdict = "TIMEOUT"
+			r.Reason = "CLI_TIMEOUT · Check authentication, interactive prompts and wall or idle limits"
 		}
 	}
 	r.Nonce = t.Nonce
@@ -257,6 +238,7 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 	if err = Atomic(path+".result", blob); err != nil {
 		return Result{}, err
 	}
+	_ = os.Remove(path + ".pending")
 	return Receipt(path)
 }
 
@@ -295,7 +277,7 @@ func Live(spool, id string) bool {
 		return true
 	}
 	if v.State == "live" {
-		st, e := os.Lstat(filepath.Join(t.Terminal.Dir, "reply.json"))
+		st, e := os.Lstat(path + ".pending")
 		ready := e == nil && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second
 		if !ready && time.Since(time.UnixMilli(t.Terminal.Created)) < t.Wall {
 			return true

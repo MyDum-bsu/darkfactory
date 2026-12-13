@@ -54,8 +54,8 @@ func TestCommittedScope(t *testing.T) {
 	}
 	git("mv", "module", "renamed")
 	git("commit", "-m", "rename")
-	if Hygiene(d, sha, git("rev-parse", "HEAD")) {
-		t.Fatal("deletion")
+	if !Hygiene(d, sha, git("rev-parse", "HEAD")) || WithinScope(d, sha, git("rev-parse", "HEAD"), []string{"module"}) {
+		t.Fatal("a rename must cover both sides of the fence")
 	}
 	if ModelsAllowed(strings.Join([]string{"claude", "sonnet", "unapproved"}, "-")) {
 		t.Fatal("retired")

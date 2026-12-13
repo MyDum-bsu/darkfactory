@@ -62,10 +62,10 @@ func TestRouting(t *testing.T) {
 			t.Fatal(field)
 		}
 	}
-	if _, e := Effort("python", "", "brownfield"); e == nil {
+	if _, e := PlanEffort(Step{Stack: "python", Field: "greenfield", NewService: true}); e == nil {
 		t.Fatal("stack")
 	}
-	if _, e := Effort("python", "ML_DSP_EXCEPTION: NumPy", "brownfield"); e != nil {
+	if _, e := PlanEffort(Step{Stack: "python", Exception: "ML_DSP_EXCEPTION: NumPy", Field: "greenfield", NewService: true}); e != nil {
 		t.Fatal(e)
 	}
 }

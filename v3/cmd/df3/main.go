@@ -6,6 +6,7 @@ import (
 	"df3/internal/api"
 	"df3/internal/book"
 	"df3/internal/demo"
+	"df3/internal/fault"
 	"df3/internal/fleet"
 	"df3/internal/htmlsnap"
 	"df3/internal/runtime"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -43,13 +45,17 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "df3: operation refused or unavailable")
+		fmt.Fprintln(os.Stderr, "df3", fault.Text(err, "COMMAND_FAILED · Check the selected command, enrollment and private Book permissions"))
 		os.Exit(1)
 	}
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return book.ErrDenied
+	}
+	switch args[0] {
+	case "context", "plan", "submit", "verdict":
+		return submission(ctx, args)
 	}
 	if args[0] == "file-check" {
 		return runtime.FileCheck(args[1:], os.Stdout)
@@ -59,6 +65,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	home, _ := os.UserHomeDir()
 	f := flag.NewFlagSet("df3", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
 	db := f.String("book", "", "private database")
 	addr := f.String("addr", "127.0.0.1:7313", "loopback")
 	seed := f.Bool("demo", false, "temporary demo")
@@ -72,7 +79,7 @@ func run(ctx context.Context, args []string) error {
 	text := f.String("text", "", "request")
 	outcome := f.String("outcome", "", "acceptance")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
-		return book.ErrDenied
+		return fault.New("CLI_FLAGS", "Unknown option or unexpected positional argument")
 	}
 	if args[0] == "import-fleet" {
 		if *config == "" {
@@ -109,7 +116,7 @@ func run(ctx context.Context, args []string) error {
 	if *db != "" {
 		live, err = book.Open(*db)
 		if err != nil {
-			return err
+			return fault.Wrap("BOOK_OPEN", "Use a local 0700 directory and a regular 0600 database file", err)
 		}
 		defer live.Close()
 	}

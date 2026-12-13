@@ -18,7 +18,7 @@ import (
 
 // Go executes its compiled test binary; do not grant exec to ordinary tmpfs.
 func checkScratch(j Job) []string {
-	if j.Role == "check" && len(j.Args) > 0 && j.Args[0] == "go" {
+	if j.Role == "check" && len(j.Args) > 0 && (j.Args[0] == "go" || j.Args[0] == "command") {
 		return []string{"--tmpfs", "/run/df3-go:rw,nosuid,nodev,exec,size=384m", "-e", "GOTMPDIR=/run/df3-go"}
 	}
 	return nil
@@ -42,6 +42,12 @@ func docker(ctx context.Context, t ticket) (*exec.Cmd, error) {
 			return nil, book.ErrDenied
 		}
 		mounts["/df3"] = bin
+		if j.Artifacts != "" {
+			if strings.ContainsAny(j.Artifacts, ",\n") || os.Mkdir(j.Artifacts, 0700) != nil {
+				return nil, book.ErrDenied
+			}
+			args = append(args, "--mount", "type=bind,src="+j.Artifacts+",dst=/artifacts", "-e", "DF3_ARTIFACTS=/artifacts")
+		}
 		cmd = append([]string{"/df3", "file-check", j.ID, j.SHA}, j.Args...)
 	} else {
 		mounts["/driver"] = t.Runner
@@ -83,6 +89,10 @@ func FileCheck(args []string, w io.Writer) error {
 	}
 	switch args[2] {
 	case "node", "go", "pytest", "playwright":
+	case "command":
+		if len(args) != 4 {
+			return book.ErrDenied
+		}
 	default:
 		return book.ErrDenied
 	}
@@ -90,6 +100,11 @@ func FileCheck(args []string, w io.Writer) error {
 	var buf capBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = os.Stderr
+	if args[2] == "command" {
+		cmd = exec.Command("/bin/bash", "-e", "-o", "pipefail", "-c", args[3])
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+	}
 	var report *os.File
 	if args[2] == "pytest" {
 		var e error

@@ -52,7 +52,14 @@ func Route(seats []Seat, quota map[string]int, except ...string) (Seat, error) {
 	return Seat{}, book.ErrDenied
 }
 func Effort(stack, exception, field string) (string, error) {
-	if !slices.Contains([]string{"go", "rust", "react19"}, stack) {
+	return PlanEffort(Step{Stack: stack, Exception: exception, Field: field})
+}
+func PlanEffort(step Step) (string, error) {
+	stack, exception, field := strings.ToLower(strings.TrimSpace(step.Stack)), step.Exception, step.Field
+	if !book.Clean(stack) || len(stack) > 120 || !ModelsAllowed(stack) {
+		return "", book.ErrDenied
+	}
+	if step.NewService && !slices.Contains([]string{"go", "rust", "react19"}, stack) {
 		if stack != "python" || !strings.HasPrefix(exception, "ML_DSP_EXCEPTION:") || !slices.Contains([]string{"NumPy", "SciPy", "PyTorch", "SymPy", "Telethon", "existing ML core"}, strings.TrimSpace(strings.TrimPrefix(exception, "ML_DSP_EXCEPTION:"))) {
 			return "", book.ErrDenied
 		}

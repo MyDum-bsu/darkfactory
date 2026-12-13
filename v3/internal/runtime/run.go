@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/strict"
 	"encoding/json"
 	"fmt"
@@ -21,11 +22,27 @@ import (
 func Git(dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", "-c", "commit.gpgsign=false"}, args...)...)
+	c := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false", "-c", "commit.gpgsign=false"}, args...)...)
 	c.Dir = dir
-	c.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Factory", "GIT_COMMITTER_NAME=Factory", "GIT_AUTHOR_EMAIL=factory@localhost", "GIT_COMMITTER_EMAIL=factory@localhost"}
+	c.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_ASKPASS=", "GIT_AUTHOR_NAME=Factory", "GIT_COMMITTER_NAME=Factory", "GIT_AUTHOR_EMAIL=factory@localhost", "GIT_COMMITTER_EMAIL=factory@localhost"}
 	b, e := c.Output()
-	return strings.TrimSpace(string(b)), e
+	if e != nil {
+		code, detail := "GIT_FAILED", "Verify repository and working tree state"
+		if len(args) > 0 {
+			switch args[0] {
+			case "merge", "merge-tree":
+				code, detail = "GIT_CONFLICT", "Merge the current base and resolve conflicts before submitting"
+			case "worktree":
+				code, detail = "GIT_WORKTREE", "Check branch ownership, worktree registration and free disk space"
+			case "rev-parse":
+				code, detail = "GIT_REF", "Check the configured repository and base branch"
+			case "merge-base":
+				code, detail = "GIT_ANCESTRY", "The candidate must descend from the assigned commit"
+			}
+		}
+		return "", fault.New(code, detail)
+	}
+	return strings.TrimSuffix(string(b), "\n"), nil
 }
 func Clean(tree, sha string) bool {
 	top, e := Git(tree, "rev-parse", "--show-toplevel")
@@ -36,7 +53,7 @@ func Clean(tree, sha string) bool {
 	if e != nil || head != sha {
 		return false
 	}
-	status, e := Git(tree, "status", "--porcelain", "--ignored")
+	status, e := Git(tree, "status", "--porcelain=v1", "--untracked-files=all")
 	return e == nil && status == ""
 }
 
@@ -52,16 +69,7 @@ func WithinScope(tree, base, sha string, scope []string) bool {
 	}
 	return safeNames([]byte(raw), scope)
 }
-func Hygiene(tree, base, sha string) bool {
-	if !Clean(tree, sha) || !WithinScope(tree, base, sha, nil) {
-		return false
-	}
-	diff, e := Git(tree, "diff", "--no-ext-diff", "--no-textconv", base, sha)
-	if e != nil || strings.Contains(diff, "Binary files") || book.Sensitive(diff) {
-		return false
-	}
-	return ModelsAllowed(diff)
-}
+func Hygiene(tree, base, sha string) bool { return Inspect(tree, base, sha) == nil }
 func ModelsAllowed(text string) bool {
 	for _, line := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
 		line = strings.TrimRight(line, ".")
@@ -82,12 +90,16 @@ func ModelsAllowed(text string) bool {
 
 type Step struct {
 	Title, Field, Stack, Exception string
+	NewService                     bool `json:"new_service"`
 	Model                          Seat
 	Priority                       int
 	Deps                           []int
 }
 type Job struct {
+	CheckTimeout                                          int
+	Artifacts                                             string
 	MaxCostMicro                                          int
+	Main, BaseBranch, Branch, ScopeMode, Project          string
 	Scope                                                 []string
 	Pool                                                  []Seat
 	Diff                                                  string
@@ -99,6 +111,7 @@ type Job struct {
 }
 type Result struct {
 	QuotaKnown                                bool
+	Evidence, Warning, Reason                 string
 	ID, SHA, Verdict, Finding, Patch, Nonce   string
 	Steps                                     []Step
 	TokensIn, TokensOut, CostMicro, Remaining int
@@ -135,6 +148,10 @@ func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
 	path := filepath.Join(g.Dir, j.ID)
 	j.Scope = g.Scope
 	t := ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: rand.Text(), Scope: g.Scope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation}
+	if j.Role == "check" && j.CheckTimeout > 0 {
+		t.Wall = time.Duration(j.CheckTimeout) * time.Second
+		t.Idle = t.Wall
+	}
 	if g.Interactive != nil && j.Role != "check" {
 		return g.interact(ctx, t, path)
 	}
@@ -232,6 +249,9 @@ func Batch(parent context.Context, path string) error {
 	defer os.Remove(progress.Name())
 	defer progress.Close()
 	cmd.Stderr = progress
+	if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && j.Args[0] == "command" {
+		cmd.Stderr = &out
+	}
 	if e = cmd.Start(); e != nil {
 		return e
 	}
@@ -292,6 +312,9 @@ func Batch(parent context.Context, path string) error {
 				u := cmd.ProcessState
 				r.CPU = (u.SystemTime() + u.UserTime()).Milliseconds()
 				r.MiB = u.SysUsage().(*syscall.Rusage).Maxrss / 1024
+			}
+			if j.Role == "check" && len(j.Args) > 0 && j.Args[0] == "command" && book.Sensitive(r.Output) {
+				r.Output = "[private output withheld]"
 			}
 			r.Nonce = t.Nonce
 			data, _ := json.Marshal(r)

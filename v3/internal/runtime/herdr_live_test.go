@@ -23,21 +23,29 @@ import (
 // Each peer must be directly addressable and receive an actual keyboard turn.
 func TestMain(m *testing.M) {
 	if slices.Contains([]string{"codex", "pi", "agy", "devin"}, filepath.Base(os.Args[0])) {
-		var v struct{ Job Job }
-		data, e := os.ReadFile("assignment.json")
-		if e != nil || strict.Decode(data, &v) != nil || v.Job.Seat.Provider != filepath.Base(os.Args[0]) {
+		id := os.Getenv("DF3_RUN_ID")
+		if !strings.HasPrefix(id, "df3-") || os.Getenv("DF3_TEST_PRIVATE") != "" || os.Getenv("GIT_ASKPASS") != "" || os.Getenv("GIT_TERMINAL_PROMPT") != "0" {
 			os.Exit(31)
 		}
-		fmt.Println("READY", v.Job.ID)
+		fmt.Println("READY", id)
 		in := bufio.NewScanner(os.Stdin)
 		for in.Scan() {
 			if strings.TrimSpace(in.Text()) == "ping" {
-				fmt.Println("ACK", v.Job.Task)
+				fmt.Println("ACK", "T11")
 			}
 			if strings.TrimSpace(in.Text()) == "finish" {
-				reply, _ := json.Marshal(map[string]string{"ID": v.Job.ID, "SHA": v.Job.SHA, "Verdict": "DONE"})
-				if os.WriteFile("work/new.txt", []byte("native interaction\n"), 0600) != nil || Atomic("reply.json", reply) != nil {
+				if os.WriteFile("new.txt", []byte("native interaction\n"), 0600) != nil {
 					os.Exit(32)
+				}
+				dir, _ := os.Getwd()
+				for _, args := range [][]string{{"add", "new.txt"}, {"commit", "-m", "file handoff"}} {
+					if _, e := Git(dir, args...); e != nil {
+						os.Exit(33)
+					}
+				}
+				sha, _ := Git(dir, "rev-parse", "HEAD")
+				if Send(context.Background(), Submission{Command: "submit", Run: id, SHA: sha, Evidence: "native"}, os.Stdout) != nil {
+					os.Exit(34)
 				}
 			}
 		}
@@ -60,6 +68,7 @@ func privateCore(t *testing.T, home string) {
 		t.Setenv(key, "")
 	}
 	t.Setenv("HC_SESSION", "df3test")
+	t.Setenv("DF3_TEST_PRIVATE", "must-not-reach-the-agent")
 	for _, key := range []string{"XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"} {
 		path := filepath.Join(dir, key)
 		if e := os.Mkdir(path, 0700); e != nil {

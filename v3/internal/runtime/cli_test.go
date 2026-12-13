@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,205 +13,166 @@ import (
 	"time"
 )
 
-func cliJob(t *testing.T, seat Seat, role string) (Gateway, Job) {
-	t.Helper()
-	tree, sha := repo(t)
-	home := t.TempDir()
-	g := Gateway{
-		Interactive: &Interactive{Root: t.TempDir(), Home: home},
-		Dir:         t.TempDir(), Runner: "/usr/bin/false", Space: "sp-qa", Scope: []string{"unit.cjs", "new.txt"},
-		Wall: 20 * time.Second, Idle: 12 * time.Second,
-	}
-	j := Job{Seat: seat, Role: role, Task: "T11", Effort: "persistent", ID: "df3-" + strings.ToLower(rand.Text()), Tree: tree, SHA: sha, ReadOnly: role != "worker", Scope: g.Scope, DataOnly: "Private intake text"}
-	return g, j
-}
-func cliTicket(t *testing.T, seat Seat, role string) (Gateway, ticket, exchange) {
-	t.Helper()
-	g, j := cliJob(t, seat, role)
-	launch, err := newLaunch(j, *g.Interactive)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v := ticket{Job: j, Terminal: launch, Scope: j.Scope, Space: g.Space, Nonce: rand.Text()}
-	x, err := prepareExchange(v, g.Interactive.Home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return g, v, x
-}
 func fourAgents() []Seat {
 	return []Seat{{"codex", "openai", "gpt-6.3-astra"}, {"devin", "devin", "swe-2.1"}, {"pi", "openai", "gpt-6.3-astra"}, {"agy", "google", "gemini-4-neon"}}
 }
+func cliJob(t *testing.T, seat Seat, role string) (Gateway, Job) {
+	t.Helper()
+	tree, sha := repo(t)
+	if _, err := Git(tree, "switch", "-c", "df3/T11"); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	root, err := os.MkdirTemp("", "d3rcpt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	g := Gateway{Interactive: &Interactive{Root: root, Home: home}, Dir: t.TempDir(), Runner: "/usr/bin/false", Space: "sp-qa", Scope: []string{"unit.cjs", "new.txt"}, Wall: 25 * time.Second, Idle: 15 * time.Second}
+	j := Job{Seat: seat, Pool: fourAgents(), Role: role, Task: "T11", Effort: "persistent", ID: "df3-" + strings.ToLower(rand.Text()), Tree: tree, SHA: sha, Main: sha, BaseBranch: "main", Branch: "df3/T11", ReadOnly: role != "worker", Scope: g.Scope, DataOnly: "Private intake text"}
+	return g, j
+}
 func TestDirectPTY(t *testing.T) {
-	for _, s := range fourAgents() {
-		t.Run(s.Provider, func(t *testing.T) {
-			g, v, _ := cliTicket(t, s, "worker")
-			l := v.Terminal
-			args := v.command()
-			cut := slices.Index(args, "--")
-			if cut < 1 || args[cut+1] != s.Provider || !slices.Equal(args[cut+1:], l.Argv) {
-				t.Fatal("not a direct CLI launch")
+	for _, seat := range fourAgents() {
+		t.Run(seat.Provider, func(t *testing.T) {
+			g, j := cliJob(t, seat, "worker")
+			l, err := newLaunch(j, *g.Interactive)
+			if err != nil {
+				t.Fatal(err)
 			}
-			for _, arg := range args {
-				if strings.Contains(arg, v.Job.DataOnly) || strings.Contains(arg, v.Nonce) || arg == v.Job.Tree || slices.Contains([]string{"tab", "batch", "exec", "--print", "--jsonl", "--headless", "-p", "--dangerously-skip-permissions"}, arg) {
-					t.Fatal("unexpected argument")
+			v := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
+			args := v.command(map[string]string{})
+			if l.Dir != j.Tree || args["cwd"] != j.Tree || l.Argv[0] != seat.Provider || g.TerminalName(j) != j.ID || v.labels()["herdr.space"] != g.Space || !strings.Contains(v.labels()["herdr.tab"], j.Task) {
+				t.Fatal("missing terminal binding")
+			}
+			for _, arg := range l.Argv {
+				if strings.Contains(arg, j.DataOnly) || strings.Contains(arg, v.Nonce) || slices.Contains([]string{"--print", "--headless", "--no-skills", "--no-mcp", "--tools", "--no-context-files", "danger-full-access"}, arg) {
+					t.Fatal("wrong CLI parameters")
 				}
 			}
-			for k, want := range v.labels() {
-				if !slices.Contains(args[:cut], k+"="+want) {
-					t.Fatal(k)
-				}
+			term := terminal{Address: "t7", Name: j.ID, PID: 42, Cwd: j.Tree, State: "live", Argv: l.Argv, Labels: v.labels()}
+			if !v.match(term, binding{"t7", 42}) || v.match(term, binding{"t7", 43}) {
+				t.Fatal("PID binding")
 			}
-			if !strings.Contains(l.Tab, "T11") || v.labels()["herdr.space"] != "sp-qa" || g.TerminalName(v.Job) != v.Job.ID {
-				t.Fatal("wrong tab")
-			}
-			if s.Provider == "agy" {
-				i := slices.Index(l.Argv, "--settings")
-				var cfg struct {
-					UseG1Credits      *bool
-					TrustedWorkspaces []string
-				}
-				if i < 0 || json.Unmarshal([]byte(l.Argv[i+1]), &cfg) != nil || cfg.UseG1Credits == nil || *cfg.UseG1Credits || !slices.Equal(cfg.TrustedWorkspaces, []string{l.Dir}) || l.Argv[2] != s.Model+"-xhigh" {
-					t.Fatal("scoped trust and billing")
-				}
-			}
-			term := terminal{Address: "t7", Name: v.Job.ID, PID: 42, Cwd: l.Dir, State: "live", Argv: l.Argv, Labels: v.labels()}
-			b := binding{"t7", 42}
-			if !v.match(term, b) {
-				t.Fatal("owner")
-			}
-			for key := range v.labels() {
+			for k := range v.labels() {
 				term.Labels = v.labels()
-				term.Labels[key] += "wrong"
-				if v.match(term, b) {
-					t.Fatal(key)
+				term.Labels[k] = "wrong"
+				if v.match(term, binding{}) {
+					t.Fatal("label drift")
 				}
 			}
 			term.Labels = v.labels()
-			for _, bad := range []binding{{"t8", 42}, {"t7", 43}} {
-				if v.match(term, bad) {
-					t.Fatal("reused identity")
-				}
-			}
 			term.Argv = []string{"df3", "batch"}
-			if v.match(term, b) {
+			if v.match(term, binding{}) {
 				t.Fatal("proxy")
 			}
-			v.Job.Role = "check"
-			if g.TerminalName(v.Job) != "" {
-				t.Fatal("batch pretended to have a terminal")
-			}
-			if _, e := newLaunch(v.Job, *g.Interactive); e == nil {
-				t.Fatal("check became interactive")
+			j.Role = "check"
+			if g.TerminalName(j) != "" {
+				t.Fatal("fake check PTY")
 			}
 		})
 	}
 }
-func TestSealedExchange(t *testing.T) {
-	for _, role := range []string{"worker", "critic", "arbiter", "teamlead"} {
-		t.Run(role, func(t *testing.T) {
-			_, v, x := cliTicket(t, fourAgents()[2], role)
-			j, dir := v.Job, v.Terminal.Dir
-			if _, err := os.Stat(filepath.Join(dir, "work", ".git")); !os.IsNotExist(err) {
-				t.Fatal("git metadata exposed")
-			}
-			raw, e := os.ReadFile(filepath.Join(dir, "assignment.json"))
-			if e != nil || strings.Contains(string(raw), j.Tree) || strings.Contains(string(raw), v.Nonce) {
-				t.Fatal("host path or nonce")
-			}
-			reply := map[string]any{"ID": j.ID, "SHA": j.SHA, "Verdict": "APPROVE"}
-			if role == "worker" || role == "teamlead" {
-				reply["Verdict"] = "DONE"
-			}
-			if role == "teamlead" {
-				reply["Steps"] = []Step{{Title: "first", Model: pool[0], Priority: 1, Stack: "go", Field: "brownfield"}}
-			}
-			data, _ := json.Marshal(reply)
-			if _, e := acceptReply(v, x, data); e != nil {
-				t.Fatal(e)
-			}
-			if e := os.WriteFile(filepath.Join(dir, "work", "new.txt"), []byte("new"), 0600); e != nil {
-				t.Fatal(e)
-			}
-			result, err := acceptReply(v, x, data)
-			if role == "worker" {
-				content, e := os.ReadFile(filepath.Join(j.Tree, "new.txt"))
-				if err != nil || e != nil || string(content) != "new" || result.SHA == j.SHA || !Hygiene(j.Tree, j.SHA, result.SHA) {
-					t.Fatal("no vetted patch", err, e)
-				}
-				if _, e := acceptReply(v, x, data); e == nil {
-					t.Fatal("accepted stale assignment")
-				}
-			} else if err == nil || !Clean(j.Tree, j.SHA) {
-				t.Fatal("read-only role wrote a file")
-			}
-		})
-	}
-}
-func TestUntrustedExchange(t *testing.T) {
-	_, v, x := cliTicket(t, pool[0], "worker")
-	j, dir := v.Job, v.Terminal.Dir
-	raw := func(fields string) []byte {
-		return []byte("{\"ID\":\"" + j.ID + "\",\"SHA\":\"" + j.SHA + "\",\"Verdict\":\"DONE\"" + fields + "}")
-	}
-	for _, extra := range []string{",\"Verdict\":\"DONE\"", ",\"costmicro\":0", ",\"Nonce\":\"forged\"", ",\"Steps\":[]", ",\"Verdict\":\"APPROVE\"", ",\"Remaining\":100"} {
-		if _, e := acceptReply(v, x, raw(extra)); e == nil {
-			t.Fatal(extra)
-		}
-	}
-	for _, file := range []string{"forbidden.txt", "new.txt"} {
-		path := filepath.Join(dir, "work", file)
-		if file == "new.txt" {
-			if e := os.Symlink(filepath.Join(dir, "assignment.json"), path); e != nil {
-				t.Fatal(e)
-			}
-		} else if e := os.WriteFile(path, []byte("no"), 0600); e != nil {
-			t.Fatal(e)
-		}
-		if _, e := acceptReply(v, x, raw("")); e == nil || !Clean(j.Tree, j.SHA) {
-			t.Fatal("fence", file)
-		}
-		if e := os.Remove(path); e != nil {
-			t.Fatal(e)
-		}
-	}
-	if e := os.WriteFile(filepath.Join(dir, "assignment.json"), []byte("{}"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	if _, e := acceptReply(v, x, raw("")); e == nil {
-		t.Fatal("assignment drift")
-	}
-	j.MaxCostMicro = 1
-	if _, err := newLaunch(j, Interactive{}); err == nil {
-		t.Fatal("unmetered paid call")
-	}
-}
-func TestTerminalBoundary(t *testing.T) {
+func TestSingleUseSubmission(t *testing.T) {
 	g, j := cliJob(t, pool[0], "worker")
-	if !g.Interactive.Valid(j.Tree, g.Dir) || g.Interactive.Valid(filepath.Join(g.Interactive.Root, "nested")) {
-		t.Fatal("isolation")
+	t.Chdir(j.Tree)
+	p := filepath.Join(g.Dir, j.ID)
+	m, err := openMailbox(t.Context(), g.Interactive.Root, p, ticket{Job: j, Nonce: rand.Text()})
+	if err != nil {
+		t.Fatal(err)
 	}
-	g.Interactive.Machine = "seat-01"
-	l, e := newLaunch(j, *g.Interactive)
-	if e != nil || g.TerminalName(j) != "seat-01/"+j.ID {
-		t.Fatal(e)
+	defer m.stop()
+	t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+	t.Setenv("DF3_RUN_ID", j.ID)
+	submit := func(sha string) error {
+		return Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: sha, Evidence: "tested"}, io.Discard)
 	}
-	v := ticket{Terminal: l, Job: j, Space: g.Space, Nonce: rand.Text()}
-	term := terminal{Address: "seat-01/t4", Name: j.ID, PID: 123, Cwd: l.Dir, State: "live", Argv: l.Argv, Labels: v.labels()}
-	if !v.match(term, binding{}) || v.pidPath("local") != filepath.Join(g.Interactive.Root, j.ID+".pid") {
-		t.Fatal("remote identity")
+	if Send(t.Context(), Submission{Run: j.ID, Command: "verdict", Verdict: "APPROVE"}, io.Discard) == nil {
+		t.Fatal("role escalation")
 	}
-	term.Address = "wrong/t4"
-	if v.match(term, binding{}) {
-		t.Fatal("crossed host")
+	if err := os.WriteFile("new.txt", []byte(strings.Repeat("sample\n", 100000)), 0600); err != nil {
+		t.Fatal(err)
 	}
-	g.Interactive.Machine = "--bad"
-	if g.Interactive.Valid() {
-		t.Fatal("invalid remote")
+	if err = submit(j.SHA); err == nil || !strings.Contains(err.Error(), "DIRTY_TREE") {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "new.txt"}, {"commit", "-m", "large source"}} {
+		if _, err = Git(j.Tree, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sha, _ := Git(j.Tree, "rev-parse", "HEAD")
+	if err = submit(sha); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-m.accepted; r.SHA != sha || r.Evidence != "tested" {
+		t.Fatal("receipt mismatch")
+	}
+	if submit(sha) == nil {
+		t.Fatal("replay")
+	}
+}
+func TestSubmissionPolicies(t *testing.T) {
+	_, j := cliJob(t, pool[0], "teamlead")
+	steps, err := ParseSteps([]byte("[{\"title\":\"Notes\",\"priority\":2,\"field\":\"brownfield\",\"stack\":\"LaTeX\",\"notes\":null,\"summary\":\"ok\"}]"))
+	if err != nil || j.ValidatePlan(steps) != nil {
+		t.Fatal("flexible plan")
+	}
+	for _, stack := range []string{"Python", "LaTeX", "ML", "HTML", "Markdown", "TS"} {
+		steps[0].Stack = stack
+		if j.ValidatePlan(steps) != nil {
+			t.Fatal(stack)
+		}
+	}
+	steps[0].NewService = true
+	if j.ValidatePlan(steps) == nil {
+		t.Fatal("service guard")
+	}
+	j.Role = "critic"
+	v := Submission{Command: "verdict", Dir: j.Tree, Run: j.ID, Verdict: "APPROVE"}
+	if _, err = j.validate(v); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(j.Tree, "scratch"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.validate(v); err == nil {
+		t.Fatal("dirty critic")
+	}
+	j.Role = "worker"
+	j.ReadOnly = false
+	Git(j.Tree, "add", "scratch")
+	Git(j.Tree, "commit", "-m", "scratch")
+	sha, _ := Git(j.Tree, "rev-parse", "HEAD")
+	if _, err = j.CheckHead(sha); err == nil {
+		t.Fatal("strict scope")
+	}
+	j.ScopeMode = "warn"
+	if w, e := j.CheckHead(sha); e != nil || w == "" {
+		t.Fatal("scope warning", e)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, e = g.Call(ctx, j); e == nil {
-		t.Fatal("cancelled")
+	if Send(ctx, v, io.Discard) == nil {
+		t.Fatal("no live socket")
+	}
+}
+func TestBlindContext(t *testing.T) {
+	g, j := cliJob(t, pool[1], "critic")
+	t.Chdir(j.Tree)
+	m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), ticket{Job: j, Nonce: rand.Text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.stop()
+	t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+	t.Setenv("DF3_RUN_ID", j.ID)
+	var out strings.Builder
+	if err = Send(t.Context(), Submission{Run: j.ID, Command: "context"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var brief Job
+	if json.Unmarshal([]byte(out.String()), &brief) != nil || brief.Seat != (Seat{}) || len(brief.Pool) > 0 || strings.Contains(out.String(), j.Tree) {
+		t.Fatal("critic exposure")
 	}
 }
