@@ -88,10 +88,8 @@ func (e *Engine) Run(ctx context.Context, spool string) error {
 					deadline = time.After(time.Until(time.UnixMilli(next)))
 				}
 			}
-			previous, err = e.B.Watermark()
-			if err != nil {
-				return err
-			}
+			// Do not consume concurrent intake that arrived after this pass began.
+			previous = n
 		}
 		select {
 		case <-ctx.Done():

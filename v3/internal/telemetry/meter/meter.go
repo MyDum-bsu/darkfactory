@@ -118,7 +118,7 @@ func read(p string) string {
 		b, _ := os.ReadFile(p)
 		return strings.TrimSpace(string(b))
 	}
-	fd, e := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	fd, e := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if e != nil {
 		return ""
 	}
@@ -155,8 +155,42 @@ type Sampler struct {
 	ticks       map[string]int64
 }
 
+func ValidSpools(dirs []string) bool {
+	seen := map[string]bool{}
+	for _, dir := range dirs {
+		real, e := filepath.EvalSymlinks(dir)
+		if e != nil || real != dir || !filepath.IsAbs(dir) || seen[dir] {
+			return false
+		}
+		st, e := os.Lstat(dir)
+		if e != nil || !st.IsDir() {
+			return false
+		}
+		seen[dir] = true
+	}
+	return len(dirs) > 0
+}
 func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (Sample, bool) {
-	v := Sample{Machine: host, Role: role, Online: true, Heartbeat: heartbeat, At: time.Now().UnixMilli(), Runs: map[string]Usage{}}
+	v, ok := s.ScanSpools(host, role, []string{dir})
+	v.Heartbeat = max(heartbeat, v.Heartbeat)
+	return v, ok
+}
+func (s *Sampler) ScanSpools(host, role string, dirs []string) (Sample, bool) {
+	v := Sample{Machine: host, Role: role, Online: true, Runs: map[string]Usage{}}
+	if !ValidSpools(dirs) {
+		return v, false
+	}
+	roots := map[string]string{}
+	ids := map[string]bool{}
+	for _, path := range dirs {
+		if info, e := os.Lstat(filepath.Join(path, "heartbeat")); e == nil && info.Mode().IsRegular() {
+			v.Heartbeat = max(v.Heartbeat, info.ModTime().UnixMilli())
+		}
+		if !readRoots(path, roots, ids) {
+			return v, false
+		}
+	}
+	v.At = time.Now().UnixMilli()
 	v.Total, v.Free = Memory()
 	f, err := os.Open("/proc/stat")
 	if err != nil {
@@ -169,7 +203,7 @@ func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (Sample, bool) {
 	stat := strings.Fields(first)
 	load := strings.Fields(read("/proc/loadavg"))
 	var disk syscall.Statfs_t
-	if len(stat) < 9 || len(load) < 1 || syscall.Statfs(dir, &disk) != nil || disk.Blocks == 0 || v.Total == 0 {
+	if len(stat) < 9 || len(load) < 1 || syscall.Statfs(dirs[0], &disk) != nil || disk.Blocks == 0 || v.Total == 0 {
 		return v, false
 	}
 	v.Load, _ = strconv.ParseFloat(load[0], 64)
@@ -186,13 +220,6 @@ func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (Sample, bool) {
 	}
 	s.total = total
 	s.idle = idle
-	roots := map[string]string{}
-	files, _ := os.ReadDir(dir)
-	for _, f := range files {
-		if f.Type().IsRegular() && strings.HasSuffix(f.Name(), ".pid") {
-			roots[read(filepath.Join(dir, f.Name()))] = strings.TrimSuffix(f.Name(), ".pid")
-		}
-	}
 	ticks := map[string]int64{}
 	seen := map[string]bool{}
 	for root, id := range roots {
@@ -231,4 +258,38 @@ func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (Sample, bool) {
 		v.Other = max(0, v.Other-u.CPU)
 	}
 	return v, ready
+}
+
+// Never descend into a checkout or follow a PID-file link. Nested process
+// roots are partitioned by the shared roots map, not counted per spool.
+func readRoots(path string, roots map[string]string, ids map[string]bool) bool {
+	dir, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if e != nil {
+		return false
+	}
+	defer dir.Close()
+	for {
+		files, e := dir.ReadDir(64)
+		if e == io.EOF {
+			return true
+		}
+		if e != nil {
+			return false
+		}
+		for _, f := range files {
+			if !f.Type().IsRegular() || !strings.HasSuffix(f.Name(), ".pid") {
+				continue
+			}
+			id := strings.TrimSuffix(f.Name(), ".pid")
+			pid := read(filepath.Join(path, f.Name()))
+			if pid == "" {
+				continue
+			}
+			if id == "" || ids[id] || roots[pid] != "" || number(pid) <= 0 || strconv.FormatInt(number(pid), 10) != pid {
+				return false
+			}
+			roots[pid] = id
+			ids[id] = true
+		}
+	}
 }

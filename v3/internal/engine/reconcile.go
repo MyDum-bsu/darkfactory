@@ -3,7 +3,9 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
+	"maps"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -11,7 +13,8 @@ import (
 // An interrupted pipeline never infers release authority from a tab's exit code.
 func (e *Engine) Reconcile(spool string) error {
 	return e.B.Change(0, "reconcile", func(x *book.Tx) error {
-		for id, l := range x.Leases {
+		for _, id := range slices.Sorted(maps.Keys(x.Leases)) {
+			l := x.Leases[id]
 			_, active := e.active.Load(l.Token)
 			if active || l.Token == "" || l.Project != e.Project {
 				continue

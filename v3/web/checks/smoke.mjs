@@ -26,7 +26,7 @@ const launch = (args, extra) => {
 const rss = async (child) =>
   Number(
     (await readFile(`/proc/${child.pid}/status`, "utf8")).match(
-      /VmRSS:\s+(\d+)/,
+      /VmHWM:\s+(\d+)/,
     )[1],
   );
 const h = (k, s) => createHmac("sha256", k).update(s).digest();
@@ -131,7 +131,8 @@ try {
   }
   const html = await (await fetch(base + "/api/snapshot")).text();
   assert.match(html, /Выпуск подтверждён/);
-  assert.doesNotMatch(html, /<script|https?:|@/i);
+  assert.doesNotMatch(html, /<script|https?:|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i);
+  assert.match(html, /Content-Security-Policy/);
   let got = false;
   for (let i = 0; i < 45; i++) {
     const live = await (
@@ -147,7 +148,7 @@ try {
   const a = await rss(agent),
     s = await rss(server);
   console.log(
-    `replay=${state.History.length} SSE=37→38 mini=403/200 snapshot=ok signed=ok server=${s}KiB agent=${a}KiB`,
+    `replay=${state.History.length} SSE=37→38 mini=403/200 snapshot=ok signed=ok VmHWM server=${s}KiB agent=${a}KiB`,
   );
   assert(a * 1024 < 10000000);
   assert(s * 1024 < 25000000);

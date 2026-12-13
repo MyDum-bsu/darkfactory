@@ -145,7 +145,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, 65536)
-	if !mini && path == "/api/sample" && r.Method == "POST" && s.Live != nil {
+	if !mini && s.Write && path == "/api/sample" && r.Method == "POST" && s.Live != nil {
 		var data strings.Builder
 		if _, e := io.Copy(&data, body); e != nil || len(r.Header.Values("X-Signature")) != 1 || r.URL.RawQuery != "" || telemetry.Accept(s.Live, s.Keys, []byte(data.String()), r.Header.Get("X-Signature"), time.Now().UnixMilli()) != nil {
 			deny()

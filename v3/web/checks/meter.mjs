@@ -46,17 +46,17 @@ const a = spawn(
   },
 );
 try {
-  for (let i = 0; i < (process.env.DF3_SOAK === "1" ? 20 : 3); i++) {
+  for (let i = 0; i < (process.env.DF3_SOAK === "1" ? 40 : 3); i++) {
     await once(server, "sample", { signal: AbortSignal.timeout(20000) });
     samples.push(
       Number(
         (await readFile(`/proc/${a.pid}/status`, "utf8")).match(
-          /VmRSS:\s+(\d+)/,
+          /VmHWM:\s+(\d+)/,
         )[1],
       ),
     );
   }
-  console.log("active agent KiB", samples);
+  console.log("active agent VmHWM KiB", samples);
   assert(Math.max(...samples) * 1024 < 10000000);
 } finally {
   a.kill();

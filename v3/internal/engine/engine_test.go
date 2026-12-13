@@ -14,10 +14,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type lab struct {
 	sync.Mutex
+	entered                       chan struct{}
+	arrivals                      int
 	trace                         []string
 	deploy, attempt, active, peak int
 	always                        bool
@@ -48,8 +51,24 @@ func (l *lab) Call(ctx context.Context, j runtime.Job) (runtime.Result, error) {
 			l.attempt++
 		}
 		n := l.attempt
+		firstPair := id == "T03" || id == "T02" && n == 1
+		if firstPair {
+			l.arrivals++
+			if l.arrivals == 2 {
+				close(l.entered)
+			}
+		}
 		l.Unlock()
 		defer func() { l.Lock(); l.active--; l.Unlock() }()
+		if firstPair {
+			select {
+			case <-l.entered:
+			case <-ctx.Done():
+				return r, ctx.Err()
+			case <-time.After(8 * time.Second):
+				return r, fmt.Errorf("worker rendezvous timed out")
+			}
+		}
 		text := fmt.Sprint(n)
 		if id == "T02" && n == 1 {
 			text = "bad"
@@ -126,7 +145,7 @@ func TestPipeline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lab := &lab{always: always}
+			lab := &lab{always: always, entered: make(chan struct{})}
 			e := Engine{B: b, Policy: Policy{Branch: branch, Project: "lab", Repo: repo, Home: root, Root: root, Machine: "lab", LastVerified: base, TrustCodex: true, Publish: true, Seats: []runtime.Seat{{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, {Provider: "agy", Family: "google", Model: "gemini-4-neon"}, {Provider: "devin", Family: "devin", Model: "swe-2.1"}}, Files: []verify.File{{Kind: "node", Path: "test.cjs"}}, Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 4, Quota: map[string]int{"codex/gpt-6.3-astra": 50, "agy/gemini-4-neon": 60, "devin/swe-2.1": 70}}}, Adapter: lab, Transport: lab}
 			for range 8 {
 				if err = e.Tick(t.Context()); err != nil {
