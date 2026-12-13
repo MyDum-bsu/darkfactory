@@ -61,6 +61,13 @@ func (e *Engine) Validate() error {
 	if (len(e.Files) == 0) == (e.L1Cmd == "") {
 		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
 	}
+	seen := map[string]bool{}
+	for _, f := range e.Files {
+		if !slices.Contains([]string{"go", "node", "pytest", "playwright"}, f.Kind) || !filepath.IsLocal(f.Path) || strings.HasPrefix(f.Path, "-") || !book.Clean(f.Path) || seen[filepath.Clean(f.Path)] {
+			return fault.New("L1_FILES", "Use distinct relative test files with go, node, pytest or playwright")
+		}
+		seen[filepath.Clean(f.Path)] = true
+	}
 	if e.CheckSeconds < 0 || e.CheckSeconds > 86400 || e.ScopeMode != "" && e.ScopeMode != "warn" && e.ScopeMode != "strict" {
 		return fault.New("CHECK_CONFIG", "Use a 1 to 86400 second check timeout and scope_mode strict or warn")
 	}
@@ -384,7 +391,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
 		if role == "check" {
-			r.Provider, r.Family, r.Model = "local", "", ""
+			r.Provider, r.Family, r.Model = "local", "", file.Kind
 		}
 		if tabs, ok := a.Adapter.(interface{ TerminalName(runtime.Job) string }); ok {
 			r.Tab = tabs.TerminalName(job)
@@ -467,7 +474,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			if r.Error == "" {
 				r.Error = map[string]string{"fail": "RUN_FAILED · Check CLI or runner installation", "rate_limited": "QUOTA_LIMIT · Provider reported a subscription limit", "timeout": "RUN_TIMEOUT · Check configured wall and idle limits"}[r.Status]
 			}
-			r.Exit = 1
+			r.Exit = result.Exit
+			if r.Exit == 0 {
+				r.Exit = 1
+			}
 		}
 		if file != nil && r.Status == "ok" {
 			f, r.Error = a.checkResult(job, *file, result)

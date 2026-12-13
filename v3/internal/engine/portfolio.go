@@ -203,6 +203,7 @@ func (p *Portfolio) Run(parent context.Context) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	var last time.Time
+	var deadline <-chan time.Time
 	previous := -1
 	for {
 		pulse := time.Since(last) >= 15*time.Second
@@ -221,6 +222,28 @@ func (p *Portfolio) Run(parent context.Context) error {
 			if err = p.dispatch(int(free), launch); err != nil {
 				return err
 			}
+			deadline = nil
+			enabled := map[string]bool{}
+			for _, m := range p.Members {
+				if e := m.Engine; e.Defaults && !e.stopped() {
+					enabled[e.Project] = true
+				}
+			}
+			if len(enabled) > 0 {
+				s, readErr := p.B.View(0)
+				if readErr != nil {
+					return readErr
+				}
+				var next int64
+				for _, q := range s.Questions {
+					if q.Status == "open" && enabled[q.Project] && q.Auto != nil && *q.Auto > s.Last && (next == 0 || *q.Auto < next) {
+						next = *q.Auto
+					}
+				}
+				if next != 0 {
+					deadline = time.After(time.Until(time.UnixMilli(next)))
+				}
+			}
 			previous = n
 		}
 		select {
@@ -229,6 +252,8 @@ func (p *Portfolio) Run(parent context.Context) error {
 		case err := <-fail:
 			return err
 		case <-tick.C:
+		case <-deadline:
+			previous = -1
 		case <-wake:
 			previous = -1
 		}

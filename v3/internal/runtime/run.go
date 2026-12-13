@@ -217,7 +217,7 @@ func Batch(parent context.Context, path string) error {
 	} else {
 		cmd, e = sandbox(ctx, t)
 		if e != nil {
-			return e
+			return fault.Wrap("SANDBOX_SETUP", "Check the selected sandbox, tools and clean input SHA", e)
 		}
 		if j.Role != "check" {
 			cmd.Stdin = bytes.NewReader(commandData(j))
@@ -253,7 +253,7 @@ func Batch(parent context.Context, path string) error {
 		cmd.Stderr = &out
 	}
 	if e = cmd.Start(); e != nil {
-		return e
+		return fault.Wrap("RUNNER_START", "Check runner, sandbox installation and executable permissions", e)
 	}
 	attached := t.Image == ""
 	if attached {
@@ -285,7 +285,7 @@ func Batch(parent context.Context, path string) error {
 		case err := <-done:
 			var r Result
 			if ctx.Err() != nil || idle {
-				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "TIMEOUT"}
+				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "TIMEOUT", Reason: "RUN_TIMEOUT · Check the project timeout and last tool output"}
 			} else if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && out.Len() <= 8<<20 {
 				data := out.Bytes()
 				if report != nil {
@@ -303,10 +303,21 @@ func Batch(parent context.Context, path string) error {
 					r, e = result(j, out.Bytes(), t.Scope)
 				}
 				if e != nil || r.ID != j.ID || r.SHA == "" {
-					r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR"}
+					r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR", Reason: "RUNNER_REPLY · Expected one result with matching ID, SHA and verdict"}
 				}
 			} else {
-				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR"}
+				exit := cmd.ProcessState.ExitCode()
+				reason := fmt.Sprintf("RUNNER_EXIT · exit %d. Check runner, sandbox image and installed tools", exit)
+				if t.Image != "" && exit == 125 {
+					reason = "DOCKER_RUN · Check the local image ID, mount permissions and rootless daemon"
+				}
+				if t.Image != "" && exit == 124 {
+					reason = "RUN_TIMEOUT · Sandbox command exceeded its configured timeout"
+				}
+				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR", Exit: exit, Reason: reason}
+				if t.Image != "" && exit == 124 {
+					r.Verdict = "TIMEOUT"
+				}
 			}
 			if j.Role == "check" && t.Image == "" {
 				u := cmd.ProcessState

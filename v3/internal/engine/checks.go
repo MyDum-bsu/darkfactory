@@ -92,9 +92,9 @@ func previews(dir, base, id, output string) (string, error) {
 			if err != nil {
 				return "", fault.New("L3_FILE", "Check screenshot readability")
 			}
-			cfg, _, err := image.DecodeConfig(io.LimitReader(f, 1<<20))
+			cfg, format, err := image.DecodeConfig(io.LimitReader(f, 1<<20))
 			f.Close()
-			if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 16384 || cfg.Height > 16384 {
+			if err != nil || (format == "png") != strings.HasSuffix(name, ".png") || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 16384 || cfg.Height > 16384 {
 				return "", fault.New("L3_IMAGE", "Invalid screenshot dimensions or format")
 			}
 			link := id + "/" + name
@@ -103,6 +103,9 @@ func previews(dir, base, id, output string) (string, error) {
 			}
 			links = append(links, link)
 		}
+	}
+	if (dir != "" || base != "") && len(links) == 0 {
+		return "", fault.New("L3_MISSING", "Configured preview produced no screenshots or DF3_PREVIEW URL")
 	}
 	return strings.Join(links, " · "), nil
 }

@@ -68,15 +68,22 @@ func TestPanelRestart(t *testing.T) {
 		}
 		return c.deliver(t.Context(), send, s, c.cockpit(s))
 	}
-	if run() == nil || run() != nil || run() != nil {
-		t.Fatal("restart could not recover pin")
+	if run() == nil {
+		t.Fatal("first pin must fail")
+	}
+	for range 2 {
+		if err := run(); err != nil {
+			t.Fatal("restart could not recover pin", err)
+		}
 	}
 	u := Update{ID: 1, Chat: c.Chat, Owner: c.Owner, Topic: 11, Text: "Work on beta"}
 	if err := c.Receive(t.Context(), u); err != nil {
 		t.Fatal(err)
 	}
-	if run() != nil || run() != nil {
-		t.Fatal("edit")
+	for range 2 {
+		if err := run(); err != nil {
+			t.Fatal("edit", err)
+		}
 	}
 	s, err := c.B.View(0)
 	if err != nil || s.Requests["R1"].Project != "beta" || s.Words["W1"].Text != u.Text {

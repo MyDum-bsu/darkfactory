@@ -4,6 +4,7 @@ package release
 import (
 	"context"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/verify"
 	"fmt"
@@ -64,17 +65,17 @@ type Transport interface {
 func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Transport, fence func() error) (book.Proof, error) {
 	t := s.Tasks[p.Task]
 	if (t.Role != "release" && t.Role != "recovery") || !Allowed(t.Project) || !s.Projects[t.Project].Push || !Green(s, p) || !SHA.MatchString(p.Base) || tr == nil || !runtime.Clean(repo, p.Main) || !runtime.Hygiene(t.Worktree, p.Main, p.SHA) {
-		return p, book.ErrDenied
+		return p, fault.New("RELEASE_GATE", "Verify project publication authority, SHA-bound L1 and L2, hygiene, clean base and transport")
 	}
 	branch, e := runtime.Git(repo, "branch", "--show-current")
 	if p.Branch == "" {
 		p.Branch = "main"
 	}
 	if e != nil || (p.Branch != "main" && p.Branch != "master") || branch != p.Branch || fence() != nil || ctx.Err() != nil {
-		return p, book.ErrDenied
+		return p, fault.New("RELEASE_BRANCH", "Check main or master, lease, stop file and active controller")
 	}
 	if _, e = runtime.Git(repo, "merge", "--ff-only", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {
-		return p, book.ErrDenied
+		return p, fault.New("RELEASE_MERGE", "Fast-forward failed or checkout differs from the accepted SHA")
 	}
 	p.Merge = p.SHA
 	for _, stage := range []struct {
@@ -83,7 +84,7 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 	}{{"push", &p.Push}, {"ci", &p.CI}, {"deploy", &p.Deploy}, {"smoke", &p.Smoke}} {
 		current, err := runtime.Git(repo, "branch", "--show-current")
 		if err != nil || current != p.Branch || ctx.Err() != nil || fence() != nil || !runtime.Clean(repo, p.SHA) {
-			return p, book.ErrDenied
+			return p, fault.New("RELEASE_"+strings.ToUpper(stage.name), "Check branch, lease, stop file and exact accepted SHA before continuing")
 		}
 		got, e := tr.Step(ctx, stage.name, p.SHA)
 		if e != nil || got != p.SHA {
@@ -99,7 +100,7 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 	}
 	current, err := runtime.Git(repo, "branch", "--show-current")
 	if err != nil || current != p.Branch || ctx.Err() != nil || fence() != nil || !runtime.Clean(repo, p.SHA) {
-		return p, book.ErrDenied
+		return p, fault.New("RELEASE_FINAL", "The final checkout or lease does not match the proof")
 	}
 	return p, nil
 }
@@ -108,7 +109,7 @@ func Record(x *book.Tx, p book.Proof) error {
 	p.At = x.At
 	p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
 	if !Green(x.State, p) {
-		return book.ErrDenied
+		return fault.New("RELEASE_PROOF", "Verify the exact candidate and the order of worker, tests, critic and arbiter receipts")
 	}
 	x.Put(p)
 	if Verified(x.State, p) {

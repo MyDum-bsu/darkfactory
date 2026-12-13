@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,11 +26,11 @@ func checkScratch(j Job) []string {
 }
 func docker(ctx context.Context, t ticket) (*exec.Cmd, error) {
 	if !regexp.MustCompile(`^sha256:[a-f0-9]{64}$`).MatchString(t.Image) || t.ExternalIsolation {
-		return nil, book.ErrDenied
+		return nil, fault.New("SANDBOX_IMAGE", "Use a pinned local image ID and native isolation")
 	}
 	info, e := exec.CommandContext(ctx, "docker", "info", "--format", "{{json .SecurityOptions}}").Output()
 	if e != nil || !bytes.Contains(info, []byte(`"name=rootless"`)) {
-		return nil, book.ErrDenied
+		return nil, fault.New("SANDBOX_DOCKER", "Verify rootless Docker access and the user socket")
 	}
 	j := t.Job
 	args := []string{"run", "--rm", "--name", "df3-" + t.Nonce, "--label", "df3.run=" + t.Nonce, "--init", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=512m", "-i", "--workdir=/work", "-e", "HOME=/tmp", "--entrypoint=/usr/bin/timeout"}
@@ -44,7 +45,7 @@ func docker(ctx context.Context, t ticket) (*exec.Cmd, error) {
 		mounts["/df3"] = bin
 		if j.Artifacts != "" {
 			if strings.ContainsAny(j.Artifacts, ",\n") || os.Mkdir(j.Artifacts, 0700) != nil {
-				return nil, book.ErrDenied
+				return nil, fault.New("L3_DIRECTORY", "Check writable artifact root and unique check ID")
 			}
 			args = append(args, "--mount", "type=bind,src="+j.Artifacts+",dst=/artifacts", "-e", "DF3_ARTIFACTS=/artifacts")
 		}
@@ -82,7 +83,7 @@ func containerPID(t ticket) string {
 	return parts[1]
 }
 
-// FileCheck is the image-side measurement process; never dispatch shell strings.
+// FileCheck measures the per-file runner or the enrolled site command inside the image.
 func FileCheck(args []string, w io.Writer) error {
 	if len(args) < 4 {
 		return book.ErrDenied
