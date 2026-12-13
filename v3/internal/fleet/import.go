@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/runtime"
+	"df3/internal/strict"
 	"encoding/json"
 	"fmt"
 	"gopkg.in/yaml.v3"
@@ -88,33 +90,43 @@ func Load(path, docs string, source Source) (Import, error) {
 	i.Rows = map[string][]Message{}
 	b, e := os.ReadFile(path)
 	if e != nil || yaml.Unmarshal(b, &doc) != nil || len(doc.Projects) == 0 {
-		return i, book.ErrDenied
+		return i, fault.New("FLEET_YAML", "Check --config and the nonempty projects list")
+	}
+	registry, e := runtime.ReadRegistry(docs)
+	if e != nil {
+		return i, e
 	}
 	for n, v := range doc.Projects {
+		invalid := func(code, cause string) error {
+			return fault.New(code, fmt.Sprintf("Fleet entry %d. %s", n+1, cause))
+		}
 		var p struct {
 			Channel, BoardURL string
 			Route             struct{ RepoID, HerdrSpaceID, Base string }
 		}
-		if !filepath.IsAbs(v.Policy) || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(v.Repo) {
-			return i, book.ErrDenied
+		if !filepath.IsAbs(v.Policy) || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(v.Repo) || !book.Clean(v.Channel) {
+			return i, invalid("FLEET_PROJECT", "Check policy path, repo_id and channel")
 		}
 		b, e = os.ReadFile(v.Policy)
-		if e != nil || json.Unmarshal(b, &p) != nil || v.Repo != p.Route.RepoID || p.Channel != v.Channel {
-			return i, book.ErrDenied
+		if e != nil || strict.Decode(b, &p) != nil || v.Repo != p.Route.RepoID || p.Channel != v.Channel {
+			return i, invalid("FLEET_POLICY", "Check policy readability, route and channel binding")
 		}
-		space, e := runtime.Space(docs, v.Dir, v.Repo, v.Space, p.Route.HerdrSpaceID)
-		if e != nil {
-			return i, e
+		slots := 1
+		space, e := registry.Resolve(v.Dir, v.Repo, v.Space, p.Route.HerdrSpaceID)
+		if e == runtime.ErrSpaceAbsent {
+			slots = 0
+		} else if e != nil {
+			return i, invalid("FLEET_SPACE", "Check repository directory, Herdr space name and pinned ID for conflicts")
 		}
 		if _, ok := i.Rows[v.Repo]; ok {
-			return i, book.ErrDenied
+			return i, invalid("FLEET_DUPLICATE", "Each repo_id must be unique")
 		}
-		i.Projects = append(i.Projects, book.Project{ID: v.Repo, Name: v.Repo, Rank: n + 1, Channel: v.Channel, Space: space, Base: p.Route.Base, Slots: 1})
+		i.Projects = append(i.Projects, book.Project{ID: v.Repo, Name: v.Repo, Rank: n + 1, Channel: v.Channel, Space: space, Base: p.Route.Base, Slots: slots})
 		i.Rows[v.Repo] = nil
 		if source != nil {
 			i.Rows[v.Repo], e = source(p.BoardURL, v.Channel)
 			if e != nil {
-				return i, e
+				return i, invalid("FLEET_BOARD", "Check the loopback Board URL, channel, vb client and task pagination")
 			}
 		}
 	}
@@ -122,7 +134,11 @@ func Load(path, docs string, source Source) (Import, error) {
 }
 func (i Import) Apply(x *book.Tx) error {
 	for _, p := range i.Projects {
-		if x.Projects[p.ID].ID == "" {
+		old := x.Projects[p.ID]
+		if old.Space != "" && p.Space != "" && old.Space != p.Space {
+			return fault.New("SPACE_DRIFT", "Book space differs from the registered import source")
+		}
+		if old.ID == "" || old.Space == "" && p.Space != "" && old.Slots == 0 && !old.Push {
 			x.Put(p)
 		}
 		key := func(id string) string { return fmt.Sprintf("board:%x", sha256.Sum256([]byte(p.ID+"/"+id))) }

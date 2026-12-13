@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"df3/internal/book"
-	"encoding/json"
+	"df3/internal/fault"
+	"df3/internal/strict"
+	"errors"
 	"github.com/pelletier/go-toml/v2"
 	"os"
 	"path/filepath"
@@ -70,29 +72,47 @@ func PlanEffort(step Step) (string, error) {
 	}
 	return e, nil
 }
-func Space(path, repo, id, name, pin string) (string, error) {
+
+var ErrSpaceAbsent = errors.New("Herdr space is absent")
+
+type registeredSpace struct {
+	ID, Name, Folder string
+	Repo             string `json:"repo_id"`
+}
+type Registry struct{ spaces []registeredSpace }
+
+// Use one registry snapshot for a whole inventory. A missing enrollment is
+// distinct from a conflicting identity. Neither authorizes a terminal.
+func ReadRegistry(path string) (Registry, error) {
 	var doc struct {
 		App struct {
-			Value struct {
-				Spaces []struct {
-					ID, Name, Folder string
-					Repo             string `json:"repo_id"`
-				}
-			}
+			Value struct{ Spaces []registeredSpace }
 		} `json:"herdr-app"`
 	}
-	b, e := os.ReadFile(path)
-	if e != nil || json.Unmarshal(b, &doc) != nil {
-		return "", book.ErrDenied
+	b, err := os.ReadFile(path)
+	if err != nil || strict.Decode(b, &doc) != nil || doc.App.Value.Spaces == nil {
+		return Registry{}, fault.New("HERDR_REGISTRY", "Check --registry and the Herdr space list")
 	}
+	return Registry{doc.App.Value.Spaces}, nil
+}
+
+func Space(path, repo, id, name, pin string) (string, error) {
+	r, err := ReadRegistry(path)
+	if err != nil {
+		return "", err
+	}
+	return r.Resolve(repo, id, name, pin)
+}
+
+func (r Registry) Resolve(repo, id, name, pin string) (string, error) {
 	abs, e := filepath.EvalSymlinks(repo)
-	if e != nil || !filepath.IsAbs(abs) || name == "" {
+	if e != nil || !filepath.IsAbs(abs) || !filepath.IsAbs(repo) || name == "" || id == "" {
 		return "", book.ErrDenied
 	}
 	found := ""
-	for _, v := range doc.App.Value.Spaces {
+	for _, v := range r.spaces {
 		dir, _ := filepath.EvalSymlinks(v.Folder)
-		if dir != abs && v.Name != name {
+		if dir != abs && v.Name != name && v.Repo != id && (pin == "" || pin != v.ID) {
 			continue
 		}
 		if found != "" || dir != abs || v.Name != name || v.ID == "" || v.Repo != "" && v.Repo != id || pin != "" && pin != v.ID {
@@ -100,13 +120,16 @@ func Space(path, repo, id, name, pin string) (string, error) {
 		}
 		found = v.ID
 	}
+	if found == "" {
+		return "", ErrSpaceAbsent
+	}
 	count := 0
-	for _, v := range doc.App.Value.Spaces {
+	for _, v := range r.spaces {
 		if v.ID == found {
 			count++
 		}
 	}
-	if found == "" || count != 1 {
+	if count != 1 {
 		return "", book.ErrDenied
 	}
 	return found, nil

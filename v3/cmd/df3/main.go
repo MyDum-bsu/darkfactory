@@ -60,7 +60,7 @@ func run(ctx context.Context, args []string) error {
   df3 status --book DB --json
   df3 request --write --book DB --project ID --text TEXT --outcome TEXT
   df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only]
-  df3 import-fleet [--config FLEET] [--board] (--dry-run | --write --book DB)
+  df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   df3 snapshot (--demo | --book DB)
   df3 (run | tick | telegram | preference) --write --config CONFIG --book DB
   df3 agent --help
@@ -135,7 +135,14 @@ From the assigned Herdr worktree
 		for _, rows := range i.Rows {
 			n += len(rows)
 		}
-		fmt.Printf("projects=%d spaces=%d board=%t open=%d dry_run=%t\n", len(i.Projects), len(i.Projects), *board, n, *dry)
+		pending := 0
+		for _, p := range i.Projects {
+			if p.Space == "" {
+				pending++
+				fmt.Fprintf(os.Stderr, "df3 HERDR_SPACE_PENDING · Fleet entry %d has no active space. Check the registry before enrollment\n", p.Rank)
+			}
+		}
+		fmt.Printf("projects=%d spaces=%d board=%t open=%d dry_run=%t pending=%d\n", len(i.Projects), len(i.Projects)-pending, *board, n, *dry, pending)
 		if *dry {
 			return nil
 		}
