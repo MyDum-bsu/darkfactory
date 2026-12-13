@@ -1,0 +1,340 @@
+package api
+
+import (
+	"crypto/hmac"
+	"df3/internal/book"
+	"df3/internal/demo"
+	"df3/internal/diagnostics"
+	"df3/internal/htmlsnap"
+	"df3/internal/release"
+	"df3/internal/scheduler"
+	"df3/internal/strict"
+	"df3/internal/telegram"
+	"df3/internal/telemetry"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Server struct {
+	Demo, Live          *book.Book
+	Assets              fs.FS
+	Host, Secret, Token string
+	MiniOrigin          string
+	Owner               int64
+	Keys                map[string]string
+	Write, MiniOnly     bool
+}
+type Snapshot struct {
+	book.State
+	At          int64
+	Queue       []book.Candidate
+	Quota       map[string]int
+	Slots, Free int
+	Hosts       map[string]*book.Sample
+	Diagnostics diagnostics.Report
+	Writable    bool
+	Demo        bool
+}
+
+func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
+	var l scheduler.Limits
+	var last int64
+	for _, q := range s.Queues {
+		if q.At > last {
+			last = q.At
+			l = scheduler.Limits{FreeMiB: q.Free, Slots: q.Slots, Quota: q.Quota, SlotMiB: q.SlotMiB, Killed: q.Killed}
+		}
+	}
+	if demoMode {
+		l = demo.Limits
+	}
+	v := Snapshot{At: at, Queue: scheduler.Rank(s, l), Quota: l.Quota, Slots: l.Slots, Free: l.FreeMiB, Hosts: telemetry.Latest(s, at), Diagnostics: diagnostics.Window(s, from, at)}
+	for k, t := range s.Tasks {
+		t.Worktree = ""
+		t.Source = ""
+		t.Branch = ""
+		if t.Release == "verified_in_book" {
+			valid := false
+			for _, p := range s.Proofs {
+				if p.Task == k && release.Verified(s, p) {
+					valid = true
+				}
+			}
+			if !valid {
+				t.Release = "unverified"
+				t.Verified = ""
+			}
+		}
+		if mini {
+			t.Feedback = ""
+			t.Title = htmlsnap.Safe(t.Title)
+		}
+		s.Tasks[k] = t
+	}
+	for k, r := range s.Requests {
+		r.Source = ""
+		r.Raw = ""
+		if mini {
+			r.Title = htmlsnap.Safe(r.Title)
+			r.Outcome = htmlsnap.Safe(r.Outcome)
+		}
+		s.Requests[k] = r
+	}
+	for k, p := range s.Projects {
+		p.Space = ""
+		p.Channel = ""
+		s.Projects[k] = p
+	}
+	for k, r := range s.Runs {
+		r.Tab = ""
+		if mini {
+			r.Error = ""
+		}
+		s.Runs[k] = r
+	}
+	s.Leases = nil
+	s.Samples = nil
+	s.Signals = nil
+	if mini {
+		for k, v := range s.Decisions {
+			v.Reason = htmlsnap.Safe(v.Reason)
+			s.Decisions[k] = v
+		}
+		for k, v := range s.Checks {
+			v.Failure = htmlsnap.Safe(v.Failure)
+			v.Path = htmlsnap.Safe(v.Path)
+			s.Checks[k] = v
+		}
+		for k, v := range s.Questions {
+			v.Text = htmlsnap.Safe(v.Text)
+			s.Questions[k] = v
+		}
+		s.Words = nil
+		s.Proofs = nil
+	}
+	v.State = s
+	return v
+}
+
+var dnsLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func ValidMiniOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || origin != "https://"+u.Host || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !dnsLabel.MatchString(label) {
+			return false
+		}
+	}
+	return len(host) <= 253
+}
+
+func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	deny := func() { http.Error(w, "Нет доступа", http.StatusForbidden) }
+	path := r.URL.Path
+	mini := strings.HasPrefix(path, "/miniapp/")
+	origin := r.Header.Get("Origin")
+	allowed := origin == "" || origin == "http://"+s.Host || mini && origin == s.MiniOrigin && ValidMiniOrigin(origin)
+	if r.Host != s.Host || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || !allowed || r.Header.Get("Sec-Fetch-Site") == "cross-site" && path != "/miniapp/" {
+		deny()
+		return
+	}
+	if mini {
+		path = strings.TrimPrefix(path, "/miniapp")
+	}
+	if !strings.HasPrefix(path, "/api/") {
+		if r.Method != "GET" || path != "/" && !strings.HasPrefix(path, "/assets/") {
+			http.NotFound(w, r)
+			return
+		}
+		http.StripPrefix(strings.TrimSuffix(r.URL.Path, path), http.FileServerFS(s.Assets)).ServeHTTP(w, r)
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, 65536)
+	if !mini && s.Write && path == "/api/sample" && r.Method == "POST" && s.Live != nil {
+		var data strings.Builder
+		if _, e := io.Copy(&data, body); e != nil || len(r.Header.Values("X-Signature")) != 1 || r.URL.RawQuery != "" || telemetry.Accept(s.Live, s.Keys, []byte(data.String()), r.Header.Get("X-Signature"), time.Now().UnixMilli()) != nil {
+			deny()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	q, parseErr := url.ParseQuery(r.URL.RawQuery)
+	if parseErr != nil || q.Has("mode") && q.Get("mode") != "live" && q.Get("mode") != "demo" {
+		deny()
+		return
+	}
+	for k, vals := range q {
+		if (k != "at" && k != "from" && k != "mode" && k != "window") || len(vals) != 1 || k == "window" && (vals[0] != "7d" || path != "/api/state" || r.Method != http.MethodGet || q.Has("from")) {
+			deny()
+			return
+		}
+	}
+	auth := r.Header.Get("Authorization")
+	if len(r.Header.Values("Authorization")) > 1 {
+		deny()
+		return
+	}
+	owner := len(s.Secret) >= 32 && hmac.Equal([]byte(auth), []byte("Bearer "+s.Secret))
+	if mini && (!strings.HasPrefix(auth, "tma ") || !telegram.Init(strings.TrimPrefix(auth, "tma "), s.Token, s.Owner, time.Now().Unix())) {
+		deny()
+		return
+	}
+	demoMode := q.Get("mode") == "demo" || q.Get("mode") == "" && s.Demo != nil
+	db := s.Live
+	if demoMode {
+		db = s.Demo
+	}
+	if db == nil || !demoMode && !owner && !mini {
+		deny()
+		return
+	}
+	writable := !mini && s.Write && owner && q.Get("at") == ""
+	h.Set("Content-Type", "application/json")
+	if r.Method == "POST" {
+		if !writable || q.Has("at") || q.Has("from") || len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" {
+			deny()
+			return
+		}
+		var input struct {
+			Project, Text, Outcome, ID, SHA, Reason string
+			Choice                                  *int
+		}
+		raw, err := io.ReadAll(body)
+		fields, ok := strict.Object(raw)
+		exact := len(fields) == 3 && fields["Project"] != nil && fields["Text"] != nil && fields["Outcome"] != nil && path == "/api/request" || len(fields) == 4 && fields["ID"] != nil && fields["SHA"] != nil && fields["Reason"] != nil && fields["Choice"] != nil && path == "/api/answer"
+		if err != nil || !ok || !exact || json.Unmarshal(raw, &input) != nil {
+			deny()
+			return
+		}
+		var tick int64
+		if demoMode {
+			tick = 1
+		}
+		err = db.Change(tick, "owner", func(x *book.Tx) error {
+			switch path {
+			case "/api/request":
+				_, e := x.Intake(input.Project, input.Text, input.Outcome, "", 3)
+				return e
+			case "/api/answer":
+				if input.Choice != nil {
+					return x.Answer(input.ID, input.SHA, *input.Choice, input.Reason, false)
+				}
+			}
+			return book.ErrDenied
+		})
+		if err != nil {
+			deny()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != "GET" {
+		deny()
+		return
+	}
+	if path == "/api/events" && !mini {
+		h.Set("Content-Type", "text/event-stream")
+		timer := time.NewTicker(time.Second)
+		defer timer.Stop()
+		last := -1
+		for {
+			n, e := db.Count()
+			if e != nil {
+				return
+			}
+			if n != last {
+				fmt.Fprintf(w, "data: %d\n\n", n)
+				if http.NewResponseController(w).Flush() != nil {
+					return
+				}
+				last = n
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-timer.C:
+			}
+		}
+	}
+	var at int64
+	if q.Has("at") {
+		stamp, e := time.Parse(time.RFC3339Nano, q.Get("at"))
+		at = stamp.UnixMilli()
+		if e != nil || at <= 0 || at > time.Now().UnixMilli() && !demoMode {
+			deny()
+			return
+		}
+	}
+	state, e := db.View(at)
+	if e != nil {
+		http.Error(w, "Книга недоступна", http.StatusServiceUnavailable)
+		return
+	}
+	if at == 0 {
+		at = time.Now().UnixMilli()
+		if n := len(state.History); n > 0 {
+			end := state.History[n-1].At
+			if demoMode || end > at {
+				at = end
+			}
+		}
+	}
+	from := at - 86400000
+	if q.Get("window") == "7d" {
+		from = at - 7*86400000
+	}
+	if q.Has("from") {
+		stamp, e := time.Parse(time.RFC3339Nano, q.Get("from"))
+		from = stamp.UnixMilli()
+		if e != nil || from >= at {
+			deny()
+			return
+		}
+	}
+	switch path {
+	case "/api/state":
+		v := Project(state, at, from, demoMode, mini)
+		v.Writable = writable
+		v.Demo = demoMode
+		json.NewEncoder(w).Encode(v)
+	case "/api/snapshot":
+		if mini {
+			deny()
+			return
+		}
+		h.Set("Content-Security-Policy", htmlsnap.CSP+"; frame-ancestors 'none'")
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		htmlsnap.Render(w, state, at)
+	default:
+		http.NotFound(w, r)
+	}
+}

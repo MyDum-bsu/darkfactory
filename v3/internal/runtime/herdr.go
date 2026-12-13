@@ -1,0 +1,296 @@
+package runtime
+
+import (
+	"context"
+	"crypto/sha256"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/strict"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type terminal struct {
+	Address, Name, Cwd, State string
+	PID                       int
+	Argv                      []string
+	Labels                    map[string]string
+}
+type binding struct {
+	Address string
+	PID     int
+}
+
+func hc(parent context.Context, timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	cmd := coreCommand(ctx, args...)
+	var out capBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		var reply struct{ Error struct{ Kind string } }
+		if ctx.Err() == nil && json.Unmarshal(out.Bytes(), &reply) == nil && reply.Error.Kind == "not_found" {
+			return nil, os.ErrNotExist
+		}
+		return nil, book.ErrDenied
+	}
+	return out.Bytes(), nil
+}
+
+func (t ticket) match(v terminal, b binding) bool {
+	l := t.Terminal
+	if l == nil || v.Name != t.Job.ID || v.Cwd != l.Dir || !slices.Equal(v.Argv, l.Argv) || v.PID <= 1 || v.State != "live" && v.State != "finished" {
+		return false
+	}
+	if !terminalID.MatchString(strings.TrimPrefix(v.Address, l.target(""))) || l.target(filepath.Base(v.Address)) != v.Address {
+		return false
+	}
+	if b.Address != "" && v.Address != b.Address || b.PID != 0 && v.PID != b.PID {
+		return false
+	}
+	for k, want := range t.labels() {
+		if want == "" || v.Labels[k] != want {
+			return false
+		}
+	}
+	return true
+}
+
+func (t ticket) inspect(ctx context.Context, b binding) (terminal, error) {
+	var v terminal
+	key := b.Address
+	if key == "" {
+		key = t.Terminal.target(t.Job.ID)
+	}
+	raw, err := hc(ctx, 4*time.Second, "get", "--json", "--", key)
+	if err != nil {
+		return v, err
+	}
+	if strict.Decode(raw, &v) != nil || !t.match(v, b) {
+		return terminal{}, book.ErrDenied
+	}
+	return v, nil
+}
+
+// Never send a signal to a process ID or a reused human-readable terminal
+// name. A fresh read must attest the immutable address and every owner label.
+func (t ticket) finish(b binding) error {
+	if b.PID <= 1 || b.Address == "" {
+		return book.ErrDenied
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	v, err := t.inspect(ctx, b)
+	if err != nil {
+		return err
+	}
+	if v.State == "finished" {
+		return nil
+	}
+	if t.Job.Seat.Provider == "codex" {
+		_, keepErr := hc(ctx, 3*time.Second, "keep", "--off", "--json", "--", b.Address)
+		if v, err = t.inspect(ctx, b); err != nil {
+			return book.ErrDenied
+		}
+		if v.State == "finished" {
+			return nil
+		}
+		if keepErr != nil {
+			return keepErr
+		}
+	}
+	out, err := hc(ctx, 5*time.Second, "kill", "--json", "--", b.Address)
+	if err != nil || strict.Decode(out, &v) != nil || !t.match(v, b) || v.State != "finished" {
+		v, err = t.inspect(ctx, b)
+		if err != nil || v.State != "finished" {
+			return book.ErrDenied
+		}
+	}
+	return nil
+}
+
+func (t ticket) start(ctx context.Context, path string, env map[string]string) (binding, error) {
+	var b binding
+	spawnErr := coreRPC(ctx, "terminal.run", t.command(env), &b)
+	if spawnErr != nil || b.Address == "" {
+		// An interrupted hc client is not evidence that spawn failed. Recover
+		// only the same named PTY with this ticket's nonce-derived labels.
+		b = binding{}
+	}
+	v, e := t.inspect(context.Background(), b)
+	if e != nil {
+		if spawnErr != nil {
+			return binding{}, spawnErr
+		}
+		return binding{}, fault.New("HERDR_BINDING", "Check terminal command, cwd, labels, PID and native CLI startup")
+	}
+	b = binding{v.Address, v.PID}
+	encoded, _ := json.Marshal(b)
+	if Atomic(path+".terminal", encoded) != nil || Atomic(t.pidPath(path), []byte(strconv.Itoa(b.PID))) != nil {
+		_ = t.finish(b)
+		return binding{}, book.ErrDenied
+	}
+	return b, nil
+}
+
+func (t ticket) pidPath(path string) string {
+	if l := t.Terminal; l != nil && l.Machine != "" {
+		// A remote PID only has meaning to the agent on that machine.
+		return filepath.Join(l.Root, t.Job.ID+".pid")
+	}
+	return path + ".pid"
+}
+
+func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error) {
+	tick := time.NewTicker(min(time.Second, t.Idle))
+	defer tick.Stop()
+	last := time.Now()
+	var fingerprint [32]byte
+	for {
+		select {
+		case r := <-m.accepted:
+			return r, nil
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		case <-tick.C:
+		}
+		v, err := t.inspect(ctx, b)
+		if err != nil {
+			return Result{}, fault.New("HERDR_LOST", "Lost ownership of the enrolled terminal")
+		}
+		if v.State == "finished" {
+			select {
+			case r := <-m.accepted:
+				return r, nil
+			default:
+			}
+			return Result{}, fault.New("CLI_EXIT", "Agent exited without submitting. Check CLI authentication and installation")
+		}
+		screen, err := hc(ctx, 3*time.Second, "read", "--json", "--lines", "0", "--", b.Address)
+		if err == nil {
+			current := sha256.Sum256(screen)
+			if current != fingerprint {
+				last = time.Now()
+				fingerprint = current
+			}
+		}
+		if time.Since(last) >= t.Idle {
+			return Result{}, context.DeadlineExceeded
+		}
+	}
+}
+func (g Gateway) interact(parent context.Context, t ticket, path string) (Result, error) {
+	cfg := g.Interactive.forSeat(t.Job.Seat)
+	if !cfg.Valid(t.Job.Tree, g.Dir) || t.Space == "" || strings.ContainsAny(t.Space, "\x00\n\r=") || g.ExternalIsolation || g.Socket != "" {
+		return Result{}, fault.New("HERDR_SETUP", "Check terminalroot, project space and interactive runner settings")
+	}
+	if !Clean(t.Job.Tree, t.Job.SHA) {
+		return Result{}, fault.New("WORKTREE_DIRTY", "Expected a clean worktree at the assigned SHA")
+	}
+	var err error
+	t.Terminal, err = newLaunch(t.Job, cfg)
+	if err != nil {
+		return Result{}, fault.New("CLI_POLICY", "Check the active model, agent role, effort and subscription policy")
+	}
+	if err = saveTicket(path, t); err != nil {
+		return Result{}, fault.New("TICKET_CREATE", "Check spool permissions and unique run ID")
+	}
+	ctx, cancel := context.WithTimeout(parent, t.Wall)
+	defer cancel()
+	m, err := openMailbox(ctx, cfg.Root, path, t)
+	if err != nil {
+		return Result{}, err
+	}
+	defer m.stop()
+	env, err := launchEnv(ctx, cfg, t.Job, m.Addr().String())
+	if err != nil {
+		return Result{}, err
+	}
+	env["DF3_RUN_PROOF"] = m.key
+	b, err := t.start(ctx, path, env)
+	if err != nil {
+		return Result{}, err
+	}
+	r, submitErr := t.wait(ctx, b, m)
+	cancel()
+	m.stop()
+	if err = t.finish(b); err != nil {
+		return Result{}, fault.New("HERDR_FENCE", "Terminal ownership changed. Inspect the run before retrying")
+	}
+	_ = os.Remove(t.pidPath(path))
+	if submitErr == nil {
+		r.Warning, submitErr = t.Job.checkReceipt(r)
+	}
+	if submitErr != nil {
+		r = Result{ID: t.Job.ID, SHA: t.Job.SHA, Verdict: "ERROR", Reason: fault.Text(submitErr, "CLI_RECEIPT · Check terminal exit and worktree state")}
+		if errors.Is(submitErr, context.DeadlineExceeded) {
+			r.Verdict = "TIMEOUT"
+			r.Reason = "CLI_TIMEOUT · Check authentication, interactive prompts and wall or idle limits"
+		}
+	}
+	r.Nonce = t.Nonce
+	blob, err := json.Marshal(r)
+	if err != nil {
+		return Result{}, err
+	}
+	if err = Atomic(path+".result", blob); err != nil {
+		return Result{}, err
+	}
+	_ = os.Remove(path + ".pending")
+	return Receipt(path)
+}
+
+// Live reconciles a stopped controller without trusting a reused name or PID.
+// Uncertain observations retain the lease. A recovered reply remains private
+// evidence and cannot promote a patch or approve a release by itself.
+func Live(spool, id string) bool {
+	if !filepath.IsLocal(id) || filepath.Base(id) != id {
+		return false
+	}
+	path := filepath.Join(spool, id)
+	var t ticket
+	data, err := os.ReadFile(path)
+	if err != nil || strict.Decode(data, &t) != nil || t.Job.ID != id || t.Nonce == "" {
+		return false
+	}
+	if t.Terminal == nil {
+		if t.Image != "" {
+			return containerPID(t) != ""
+		}
+		return false
+	}
+	var b binding
+	if data, err = os.ReadFile(path + ".terminal"); err == nil {
+		if strict.Decode(data, &b) != nil || b.PID <= 1 || b.Address == "" {
+			return true
+		}
+	} else if !os.IsNotExist(err) {
+		return true
+	}
+	v, err := t.inspect(context.Background(), b)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	if v.State == "live" {
+		st, e := os.Lstat(path + ".pending")
+		ready := e == nil && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second
+		if !ready && time.Since(time.UnixMilli(t.Terminal.Created)) < t.Wall {
+			return true
+		}
+		if t.finish(binding{v.Address, v.PID}) != nil {
+			return true
+		}
+	}
+	_ = os.Remove(t.pidPath(path))
+	return false
+}

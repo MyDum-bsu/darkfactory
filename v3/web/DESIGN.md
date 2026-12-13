@@ -1,0 +1,3 @@
+# Contact sheet · 5 / 3 / 6
+
+A darkroom editing bench. A graphite or porcelain chassis under one overhead light. Recessed transport and ruled time tracks, silver-edged keys with short travel. Amber marks the playhead and active work; sage signals a completed exposure, hatching marks a spoiled one. The three parallel cuts in the aperture mark repeat in the transport. Plex Sans for actions and short labels, Plex Mono for measured facts. Desktop reads left to right; phones retain a compact wiring diagram and a full-width ledger under the thumb. One control surface for all views, no decorative instrumentation.

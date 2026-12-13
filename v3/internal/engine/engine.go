@@ -1,0 +1,699 @@
+// Package engine is shared by the opt-in controller and isolated integration tests.
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/release"
+	"df3/internal/runtime"
+	"df3/internal/scheduler"
+	"df3/internal/verify"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Policy struct {
+	RoleProviders map[string][]string `yaml:"role_providers"`
+	ScopeMode     string              `yaml:"scope_mode"`
+	L1Cmd         string              `yaml:"l1_cmd"`
+	L3Cmd         string              `yaml:"l3_cmd"`
+	CheckSeconds  int                 `yaml:"check_timeout_seconds"`
+	Artifacts     string              `yaml:"artifacts"`
+	PreviewBase   string              `yaml:"preview_base"`
+
+	Scope                                                                 []string `yaml:"-"`
+	Branch                                                                string
+	CallCosts                                                             map[string]int
+	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
+	Seats                                                                 []runtime.Seat
+	Files                                                                 []verify.File
+	Limits                                                                scheduler.Limits
+	Publish, TrustCodex, Defaults                                         bool
+	CapMicro                                                              int
+}
+type Engine struct {
+	globalStop string
+	B          *book.Book
+	Policy
+	Adapter     runtime.Adapter
+	Transport   release.Transport
+	integration sync.Mutex
+	register    sync.Mutex
+	active      sync.Map
+}
+
+func (e *Engine) baseBranch() string {
+	if e.Branch == "" {
+		return "main"
+	}
+	return e.Branch
+}
+func (e *Engine) Validate() error {
+	if (len(e.Files) == 0) == (e.L1Cmd == "") {
+		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
+	}
+	seen := map[string]bool{}
+	for _, f := range e.Files {
+		if !slices.Contains([]string{"go", "node", "pytest", "playwright"}, f.Kind) || !filepath.IsLocal(f.Path) || strings.HasPrefix(f.Path, "-") || !book.Clean(f.Path) || seen[filepath.Clean(f.Path)] {
+			return fault.New("L1_FILES", "Use distinct relative test files with go, node, pytest or playwright")
+		}
+		seen[filepath.Clean(f.Path)] = true
+	}
+	if e.CheckSeconds < 0 || e.CheckSeconds > 86400 || e.ScopeMode != "" && e.ScopeMode != "warn" && e.ScopeMode != "strict" {
+		return fault.New("CHECK_CONFIG", "Use a 1 to 86400 second check timeout and scope_mode strict or warn")
+	}
+	if e.PreviewBase != "" && !allowedPreview(e.PreviewBase, e.PreviewBase) {
+		return fault.New("L3_BASE", "Set a credential-free HTTPS preview_base")
+	}
+	if e.Artifacts != "" {
+		if real, err := filepath.EvalSymlinks(e.Artifacts); err != nil || real != e.Artifacts || !filepath.IsAbs(real) || strings.HasPrefix(real, e.Repo+"/") || real == e.Repo {
+			return fault.New("L3_ROOT", "Use an existing absolute artifacts directory outside the repository")
+		}
+	}
+	if e.L1Cmd != "" && !book.Clean(e.L1Cmd) || e.L3Cmd != "" && !book.Clean(e.L3Cmd) {
+		return fault.New("CHECK_PRIVATE", "Use nonempty trusted commands without credentials")
+	}
+
+	if e.baseBranch() != "main" && e.baseBranch() != "master" {
+		return fault.New("PROJECT_BRANCH", "Set branch to main or master")
+	}
+	if len(e.Seats) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" {
+		return fault.New("PROJECT_POLICY", "Check project, machine, seats, runner, cost cap, slots and memory per slot")
+	}
+	if e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
+		return fault.New("PROJECT_PUBLISH", "Publication requires an authorized project, transport and lastverified full SHA")
+	}
+	for role, providers := range e.RoleProviders {
+		if len(providers) == 0 {
+			return fault.New("ROLE_POOL", "Each restricted role needs at least one provider")
+		}
+		for _, p := range providers {
+			if role == "check" || !slices.ContainsFunc(e.Seats, func(s runtime.Seat) bool { return s.Provider == p && s.Eligible(role) }) {
+				return fault.New("ROLE_POOL", "Role provider must match an enrolled eligible seat")
+			}
+		}
+	}
+	for _, s := range e.Seats {
+		if !s.Valid() {
+			return fault.New("PROJECT_MODEL", "Use an eligible provider, family and active model from the enrolled pool")
+		}
+	}
+	for i, dir := range []string{e.Home, e.Repo, e.Root} {
+		real, err := filepath.EvalSymlinks(dir)
+		st, statErr := os.Stat(dir)
+		if err != nil || statErr != nil || !st.IsDir() || dir != real || !filepath.IsAbs(dir) {
+			return fault.New("PROJECT_DIRECTORY", "Use an existing absolute directory without symlinks for "+[]string{"home", "repo", "root"}[i])
+		}
+	}
+	return nil
+}
+func (e *Engine) pool(role string) []runtime.Seat {
+	providers := e.RoleProviders[role]
+	return slices.DeleteFunc(slices.Clone(e.Seats), func(s runtime.Seat) bool {
+		return !s.Eligible(role) || len(providers) > 0 && !slices.Contains(providers, s.Provider)
+	})
+}
+func (e *Engine) stopped() bool {
+	if stopped(e.globalStop) {
+		return true
+	}
+	if e.KillFile != "" {
+		if _, err := os.Stat(e.KillFile); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return e.Limits.Killed
+}
+func (e *Engine) intake() error {
+	if err := e.Validate(); err != nil {
+		return err
+	}
+	main, err := runtime.Git(e.Repo, "rev-parse", "refs/heads/"+e.baseBranch())
+	if err != nil {
+		return err
+	}
+	return e.B.Change(0, "tick", func(x *book.Tx) error {
+		if e.Defaults {
+			if err := x.Defaults(e.Project); err != nil {
+				return err
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(x.Requests)) {
+			r := x.Requests[k]
+			if r.Project == e.Project && r.Status == "intake" && r.Source != "board" {
+				id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+				x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: "high", SHA: main, Release: "not_required"})
+				r.Status = "planning"
+				x.Put(r)
+			}
+		}
+		return nil
+	})
+}
+func (e *Engine) dispatch(free int, launch func(book.Lease)) error {
+	err := e.intake()
+	if err != nil {
+		return err
+	}
+	limits := e.Limits
+	limits.FreeMiB = free
+	limits.Killed = e.stopped()
+	limits.Quota = e.quota()
+	for range limits.Slots {
+		var l book.Lease
+		err = e.B.Change(0, "dispatch", func(x *book.Tx) error {
+			// A controller may claim only the global winner. Yield to the enrolled peer otherwise.
+			for _, row := range scheduler.Rank(x.State, limits) {
+				if row.Blocked == "" {
+					if x.Tasks[row.ID].Project != e.Project {
+						x.Put(book.Queue{ID: fmt.Sprint(x.At), At: x.At, Rows: scheduler.Rank(x.State, limits), Free: limits.FreeMiB, Slots: limits.Slots, Quota: limits.Quota, SlotMiB: limits.SlotMiB, Killed: limits.Killed})
+						return nil
+					}
+					break
+				}
+			}
+			var err error
+			l, err = scheduler.Tick(x, limits, "")
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if l.ID == "" {
+			break
+		}
+		launch(l)
+	}
+	return nil
+}
+func (e *Engine) Tick(ctx context.Context) error {
+	var wg sync.WaitGroup
+	fail := make(chan error, 1)
+	err := e.dispatch(e.Limits.FreeMiB, func(l book.Lease) {
+		wg.Go(func() {
+			if err := e.work(ctx, l); err != nil {
+				select {
+				case fail <- err:
+				default:
+				}
+			}
+		})
+	})
+	wg.Wait()
+	close(fail)
+	return errors.Join(err, <-fail)
+}
+
+type attempt struct {
+	*Engine
+	l          book.Lease
+	ctx        context.Context
+	t          book.Task
+	request    book.Request
+	main, base string
+	excluded   []string
+}
+
+func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) error {
+	return a.B.Change(0, kind, func(x *book.Tx) error {
+		if err := scheduler.Renew(x, a.l, finish); err != nil {
+			return err
+		}
+		return fn(x)
+	})
+}
+func (a *attempt) fence() error {
+	if a.ctx.Err() != nil {
+		return a.ctx.Err()
+	}
+	if a.stopped() {
+		return fault.New("KILL_SWITCH", "Project or portfolio is paused. Check the stop file before retrying")
+	}
+	return a.change("heartbeat", false, func(*book.Tx) error { return nil })
+}
+func (a *attempt) stop(kind, text string) error {
+	return a.change("question", true, func(x *book.Tx) error { return x.Ask(x.Tasks[a.t.ID], kind, text, false) })
+}
+func (a *attempt) retry(text string) error {
+	if a.t.Rework >= a.t.Max {
+		return a.stop("decision", "REWORK_LIMIT · Исчерпаны возвраты. "+fault.Summary(text, 320)+" Остановить задачу?")
+	}
+	return a.change("rework", true, func(x *book.Tx) error {
+		t := x.Tasks[a.t.ID]
+		t.Status = "rework"
+		t.Rework++
+		t.Feedback = text
+		if t.Returned == 0 {
+			t.Returned = x.At
+		}
+		x.Put(t)
+		return nil
+	})
+}
+func (e *Engine) work(ctx context.Context, l book.Lease) error {
+	s, err := e.B.View(0)
+	if err != nil {
+		return err
+	}
+	t := s.Tasks[l.ID]
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	a := attempt{Engine: e, ctx: ctx, l: l, t: t, request: s.Requests[t.Request], base: e.LastVerified}
+	go func() {
+		timer := time.NewTicker(8 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if a.fence() != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	if err = a.execute(s); err != nil {
+		if err == errQuota {
+			return a.stop("auth", "QUOTA_EMPTY · Нет свежей квоты независимой семьи. Проверить подписки и повторить?")
+		}
+		return a.stop("red_stop", fault.Text(err, "TASK_"+strings.ToUpper(t.Role)+" · Проверьте SHA, область правок и последнюю попытку. Оставить на паузе?"))
+	}
+	return nil
+}
+
+var errQuota = errors.New("quota unavailable")
+
+// Concurrent additions enumerate and modify the same Git worktree registry.
+// Serialize that operation per repository. Each checkout runs independently.
+func (a *attempt) registerTree(tree, main string) error {
+	a.register.Lock()
+	defer a.register.Unlock()
+	if err := a.fence(); err != nil {
+		return err
+	}
+	_, err := runtime.Git(a.Repo, "worktree", "add", "-b", a.t.Branch, tree, main)
+	return err
+}
+
+func (a *attempt) prepare(s book.State) error {
+	main, err := runtime.Git(a.Repo, "rev-parse", "refs/heads/"+a.baseBranch())
+	if err != nil {
+		return err
+	}
+	a.main = main
+	var latest int64
+	for _, p := range s.Proofs {
+		if s.Tasks[p.Task].Project == a.Project && p.At > latest && release.Verified(s, p) {
+			latest = p.At
+			a.base = p.SHA
+		}
+	}
+	if a.Publish && a.t.Role == "release" && a.base != main {
+		return fault.New("RELEASE_BASE", "Base branch differs from the last verified release. Reconcile before publishing")
+	}
+	if a.t.Role == "recovery" && a.t.Rework == 0 && main != a.t.SHA {
+		return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
+	}
+	tree := filepath.Join(a.Root, a.t.ID)
+	if a.t.Worktree == "" {
+		if err = a.registerTree(tree, main); err != nil {
+			return err
+		}
+		for _, dep := range a.t.Deps {
+			d := s.Tasks[dep]
+			if d.Role != "teamlead" {
+				if !release.SHA.MatchString(d.SHA) {
+					return fault.New("DEPENDENCY_SHA", "An upstream step has no valid commit. Reconcile its proof")
+				}
+				if _, err = runtime.Git(tree, "merge", "--no-edit", "-m", "Integrate dependency "+d.ID, d.SHA); err != nil {
+					return err
+				}
+			}
+		}
+		a.t.Worktree = tree
+		a.t.SHA, err = runtime.Git(tree, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+	}
+	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || a.ScopeMode != "warn" && !runtime.WithinScope(tree, main, a.t.SHA, a.Scope) {
+		return fault.New("PREPARE_TREE", "Check current SHA, cleanliness, task directory and inherited changes against scope")
+	}
+	return a.change("prepared", false, func(x *book.Tx) error { x.Put(a.t); return nil })
+}
+func interactive(adapter runtime.Adapter, j runtime.Job) bool {
+	tabs, ok := adapter.(interface{ TerminalName(runtime.Job) string })
+	return ok && tabs.TerminalName(j) != ""
+}
+func (a *attempt) call(role string, file *verify.File, except ...string) (book.Run, runtime.Result, book.Check, error) {
+	var r book.Run
+	var result runtime.Result
+	var f book.Check
+	seats := a.pool(role)
+	for range len(seats) {
+		var seat runtime.Seat
+		var err error
+		switch role {
+		case "worker":
+			seat, err = a.routeWorker(a.t.Preferred, a.quota(), a.excluded)
+		case "check":
+			seat = a.Seats[0]
+		default:
+			seat, err = runtime.Route(seats, a.quota(), append(except, a.excluded...)...)
+		}
+		if err != nil {
+			return r, result, f, errQuota
+		}
+		if err = a.fence(); err != nil {
+			return r, result, f, err
+		}
+		id := "df3-" + strings.ToLower(rand.Text())
+		job := runtime.Job{Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: a.ScopeMode, Project: a.Project, ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
+		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
+		job.DataOnly = string(data)
+		job.Pool = a.pool("worker")
+		job.Scope = slices.Clone(a.Scope)
+		if role != "check" {
+			job.MaxCostMicro = a.CallCosts[key(seat)]
+		}
+		if (role == "critic" || role == "arbiter") && !interactive(a.Adapter, job) {
+			job.Diff, err = runtime.Git(job.Tree, "diff", "--no-ext-diff", "--no-textconv", a.main, job.SHA)
+			if err != nil || runtime.SensitiveDiff(job.Diff) {
+				return r, result, f, fault.New("REVIEW_DIFF", "Check the base and candidate commits and remove any sensitive data from the review packet")
+			}
+		}
+		if file != nil {
+			err = a.checkJob(&job, *file)
+			if err != nil {
+				return r, result, f, err
+			}
+		} else if seat.Provider == "codex" {
+			if !a.TrustCodex || runtime.Trust(a.Home, job.Tree) != nil {
+				return r, result, f, fault.New("CODEX_TRUST", "Enable trustcodex for the isolated CLI home and verify config.toml permissions")
+			}
+		}
+		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
+		if role == "check" {
+			r.Provider, r.Family, r.Model = "local", "", file.Kind
+		}
+		if tabs, ok := a.Adapter.(interface{ TerminalName(runtime.Job) string }); ok {
+			r.Tab = tabs.TerminalName(job)
+		}
+		err = a.change("start", false, func(x *book.Tx) error {
+			if err := a.reserve(x, a.t, job); err != nil {
+				return fault.New("COST_CAP", "No remaining request budget for this seat. Check the cap and reservations")
+			}
+			r.Reserved = job.MaxCostMicro
+			if role == "critic" || role == "arbiter" {
+				for _, id := range slices.Sorted(maps.Keys(x.Checks)) {
+					c := x.Checks[id]
+					if c.SHA == job.SHA && x.Runs[c.Run].Task == a.t.ID {
+						job.Checks = append(job.Checks, c)
+					}
+				}
+			}
+			for _, past := range x.Runs {
+				if past.Task == r.Task && past.Role == role {
+					r.Attempt++
+				}
+			}
+			r.Start = x.At
+			x.Put(r)
+			v := x.Leases[a.l.ID]
+			v.Run = id
+			x.Put(v)
+			t := x.Tasks[a.t.ID]
+			switch role {
+			case "check":
+				t.Status = "checking"
+			case "critic":
+				t.Status = "reviewing"
+			case "arbiter":
+				t.Status = "arbitrating"
+			}
+			x.Put(t)
+			return nil
+		})
+		if err != nil {
+			return r, result, f, err
+		}
+		result, err = a.Adapter.Call(a.ctx, job)
+		complete := slices.Contains([]string{"DONE", "APPROVE", "REQUEST_CHANGES", "DEADLOCK"}, result.Verdict)
+		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA)
+		if !complete || job.ReadOnly {
+			ok = ok && result.SHA == job.SHA
+		}
+		if complete {
+			ok = ok && runtime.Clean(job.Tree, result.SHA)
+		}
+		if ok && complete && role == "worker" {
+			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
+			ok = err == nil && (a.ScopeMode == "warn" || runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope))
+		}
+		if !ok {
+			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: fault.Text(err, "RUN_BINDING · Candidate SHA, clean checkout, scope or authorized cost did not match")}
+		}
+		r.Status = "ok"
+		r.Verdict = result.Verdict
+		r.SHA = result.SHA
+		r.TokensIn = result.TokensIn
+		r.TokensOut = result.TokensOut
+		r.CostMicro = result.CostMicro
+		switch r.Verdict {
+		case "LIMIT":
+			r.Limit = true
+			r.Status = "rate_limited"
+		case "TIMEOUT":
+			r.Status = "timeout"
+		case "APPROVE", "DONE", "REQUEST_CHANGES", "DEADLOCK":
+		default:
+			r.Status = "fail"
+			r.Verdict = "ERROR"
+		}
+		if e := fault.Summary(result.Evidence, 600); e != "" {
+			r.Error = e
+		}
+		if w := fault.Summary(result.Warning, 180); w != "" {
+			r.Error = strings.TrimSpace(w + " " + r.Error)
+		}
+		if result.Finding != "" && book.Clean(result.Finding) {
+			r.Error = result.Finding
+		}
+		if r.Status != "ok" {
+			r.Error = fault.Summary(result.Reason, 420)
+			if r.Error == "" {
+				r.Error = map[string]string{"fail": "RUN_FAILED · Check CLI or runner installation", "rate_limited": "QUOTA_LIMIT · Provider reported a subscription limit", "timeout": "RUN_TIMEOUT · Check configured wall and idle limits"}[r.Status]
+			}
+			r.Exit = result.Exit
+			if r.Exit == 0 {
+				r.Exit = 1
+			}
+		}
+		if file != nil && r.Status == "ok" {
+			f, r.Error = a.checkResult(job, *file, result)
+			f.Path = file.Path
+			f.Run = id
+			f.ID = id
+			f.SHA = r.SHA
+			f.Exit = result.Exit
+			f.CPU = result.CPU
+			f.MiB = result.MiB
+			if !verify.Passed(f) {
+				r.Status = "fail"
+				r.Exit = result.Exit
+				if r.Exit == 0 {
+					r.Exit = 1
+				}
+				r.Error = fault.Summary(file.Path+" · "+f.Failure, 440)
+			}
+		}
+		err = a.change(r.Status, false, func(x *book.Tx) error {
+			r.End = x.At
+			if r.Limit || result.QuotaKnown {
+				pct := result.Remaining
+				if r.Limit {
+					pct = 0
+				}
+				x.Put(book.Signal{ID: "quota:" + key(seat), Kind: "quota", At: x.At, Ref: fmt.Sprint(pct)})
+			}
+			if r.Status != "ok" {
+				for _, other := range x.Runs {
+					if other.Task == r.Task && other.Role == role && other.Status == r.Status && other.End > 0 && other.End >= x.At-86400000 {
+						x.Put(book.Signal{ID: "repeat:" + r.ID, Kind: "repeat", Ref: r.Task, At: x.At})
+						break
+					}
+				}
+			}
+			if f.ID != "" {
+				f.Duration = r.End - r.Start
+				x.Put(f)
+			}
+			if role == "worker" && r.Status == "ok" {
+				a.t.SHA = r.SHA
+				x.Put(a.t)
+			}
+			x.Put(r)
+			return nil
+		})
+		if err != nil {
+			return r, result, f, err
+		}
+		if r.Limit {
+			a.excluded = append(a.excluded, r.Family)
+			continue
+		}
+		if r.Status != "ok" && f.ID == "" {
+			return r, result, f, fault.New(strings.ToUpper(role), r.Error)
+		}
+		return r, result, f, nil
+	}
+	return r, result, f, errQuota
+}
+func (a *attempt) plan(steps []runtime.Step) error {
+	if err := (runtime.Job{Pool: a.pool("worker")}).ValidatePlan(steps); err != nil {
+		return err
+	}
+	return a.change("planned", true, func(x *book.Tx) error {
+		ids := []string{}
+		for i, step := range steps {
+			eff, err := runtime.PlanEffort(step)
+			if err != nil || !book.Clean(step.Title) || !runtime.ModelsAllowed(step.Title+" "+step.Exception) || !step.Model.Eligible("worker") || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
+				return book.ErrDenied
+			}
+			deps := []string{a.t.ID}
+			if len(step.Deps) > 0 {
+				deps = nil
+			}
+			for _, d := range step.Deps {
+				if d < 0 || d >= i {
+					return book.ErrDenied
+				}
+				deps = append(deps, ids[d])
+			}
+			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+			ids = append(ids, id)
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "not_required"})
+		}
+		if a.Publish || len(ids) > 1 {
+			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: "high", Priority: a.t.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "unverified"})
+		} else {
+			only := x.Tasks[ids[0]]
+			only.Release = "unverified"
+			x.Put(only)
+		}
+		a.t.Status = "done"
+		x.Put(a.t)
+		r := a.request
+		r.Status = "active"
+		x.Put(r)
+		return nil
+	})
+}
+func (a *attempt) execute(s book.State) error {
+	if err := a.prepare(s); err != nil {
+		return err
+	}
+	if a.t.Role == "teamlead" {
+		r, out, _, err := a.call("teamlead", nil)
+		if err != nil {
+			return err
+		}
+		if r.Verdict != "DONE" {
+			return fault.New("PLAN_VERDICT", "Expected a completed plan with eligible worker steps")
+		}
+		return a.plan(out.Steps)
+	}
+	w, _, _, err := a.call("worker", nil)
+	if err != nil {
+		return err
+	}
+	if w.Verdict != "DONE" {
+		return fault.New("WORKER_VERDICT", "No accepted submission")
+	}
+	if err = runtime.Inspect(a.t.Worktree, a.main, w.SHA); err != nil {
+		return err
+	}
+	p := book.Proof{Task: a.t.ID, Branch: a.baseBranch(), Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.checks())}
+	var checks []string
+	for _, file := range a.checks() {
+		r, _, f, err := a.call("check", &file)
+		if err != nil {
+			return err
+		}
+		if r.Verdict != "DONE" {
+			return fault.New("CHECK_VERDICT", "Expected the independent check result and exit code")
+		}
+		if !verify.Passed(f) {
+			return a.retry("P1 " + file.Path + ": " + f.Failure)
+		}
+		checks = append(checks, f.ID)
+	}
+	p.L1 = strings.Join(checks, ",")
+	c, _, _, err := a.call("critic", nil, w.Family)
+	if err != nil {
+		return err
+	}
+	p.L2 = c.ID
+	if c.Verdict == "DEADLOCK" {
+		c, _, _, err = a.call("arbiter", nil, w.Family, c.Family)
+		if err != nil {
+			return err
+		}
+		p.Arbiter = c.ID
+	}
+	if c.Verdict == "REQUEST_CHANGES" && (strings.HasPrefix(c.Error, "P0") || strings.HasPrefix(c.Error, "P1")) {
+		return a.retry(c.Error)
+	}
+	if c.Verdict != "APPROVE" {
+		return fault.New("REVIEW_UNRESOLVED", "No independent approval. Check critic and arbiter findings")
+	}
+	s, err = a.B.View(0)
+	if err != nil || !release.Green(s, p) {
+		return fault.New("PROOF_INVALID", "Check ordered L1 results, review family and exact candidate SHA")
+	}
+	if err = runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
+		return err
+	}
+	if a.t.Role == "worker" || !a.Publish {
+		return a.change("accepted", true, func(x *book.Tx) error {
+			a.t.Status = "done"
+			x.Put(a.t)
+			if !a.Publish && (a.t.Role == "release" || a.t.Release == "unverified") {
+				p.At = x.At
+				p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
+				if !release.Green(x.State, p) {
+					return fault.New("L2_PROOF", "Acceptance proof changed before recording")
+				}
+				x.Put(p)
+				r := a.request
+				r.Closed = x.At
+				r.Status = "done"
+				x.Put(r)
+			}
+			return nil
+		})
+	}
+	a.integration.Lock()
+	defer a.integration.Unlock()
+	if err = a.change("releasing", false, func(x *book.Tx) error { a.t.Status = "releasing"; x.Put(a.t); return nil }); err != nil {
+		return err
+	}
+	p, err = release.Execute(a.ctx, s, a.Repo, p, a.Transport, a.fence)
+	if err != nil {
+		return err
+	}
+	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
+}

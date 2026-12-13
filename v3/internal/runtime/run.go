@@ -1,0 +1,353 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/strict"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func Git(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := gitCommand(ctx, dir, args...)
+	b, e := gitOutput(c)
+	if e != nil {
+		if _, ok := e.(*fault.Fault); ok {
+			return "", e
+		}
+		code, detail := "GIT_FAILED", "Verify repository and working tree state"
+		if len(args) > 0 {
+			switch args[0] {
+			case "merge", "merge-tree":
+				code, detail = "GIT_CONFLICT", "Merge the current base and resolve conflicts before submitting"
+			case "worktree":
+				code, detail = "GIT_WORKTREE", "Check branch ownership, worktree registration and free disk space"
+			case "rev-parse":
+				code, detail = "GIT_REF", "Check the configured repository and base branch"
+			case "merge-base":
+				code, detail = "GIT_ANCESTRY", "The candidate must descend from the assigned commit"
+			}
+		}
+		return "", fault.New(code, detail)
+	}
+	return strings.TrimSuffix(string(b), "\n"), nil
+}
+func Clean(tree, sha string) bool {
+	return atHead(tree, sha) && cleanStatus(tree)
+}
+func atHead(tree, sha string) bool {
+	top, e := Git(tree, "rev-parse", "--show-toplevel")
+	if e != nil || top != tree {
+		return false
+	}
+	head, e := Git(tree, "rev-parse", "HEAD")
+	return e == nil && head == sha
+}
+func cleanStatus(tree string) bool {
+	status, e := Git(tree, "status", "--porcelain=v1", "--untracked-files=all")
+	return e == nil && status == ""
+}
+
+// WithinScope checks committed changes as well as proposed patches, so an
+// enrolled site driver cannot bypass the controller's path and mode rules.
+func WithinScope(tree, base, sha string, scope []string) bool {
+	raw, e := Git(tree, "diff", "--raw", "-z", "--no-renames", base, sha)
+	if e != nil {
+		return false
+	}
+	if raw == "" {
+		return true
+	}
+	return safeNames([]byte(raw), scope)
+}
+func Hygiene(tree, base, sha string) bool { return Inspect(tree, base, sha) == nil }
+
+// Historical references are valid in repository content. Model selection
+// and plan fields still require the enrolled pool below.
+var retiredModel = regexp.MustCompile(`(?i)(?:gemini[-_]4[-_]argon|gpt[-_]6\.2[-_](?:astra|sol)|claude[-_]sonnet)(?:\b|_)`)
+
+func ModelsAllowed(text string) bool {
+	for _, line := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
+		line = strings.TrimRight(line, ".")
+		if strings.HasPrefix(line, "gpt-") || strings.HasPrefix(line, "claude-") || strings.HasPrefix(line, "gemini-") {
+			valid := false
+			for _, s := range pool {
+				if s.Model == line {
+					valid = true
+				}
+			}
+			if !valid {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type Step struct {
+	Title, Field, Stack, Exception string
+	NewService                     bool `json:"new_service"`
+	Model                          Seat
+	Priority                       int
+	Deps                           []int
+}
+type Job struct {
+	CheckTimeout                                          int
+	Artifacts                                             string
+	MaxCostMicro                                          int
+	Main, BaseBranch, Branch, ScopeMode, Project          string
+	Scope                                                 []string
+	Pool                                                  []Seat
+	Diff                                                  string
+	Checks                                                []book.Check
+	ID, Task, Role, Tree, SHA, Effort, DataOnly, Feedback string
+	Seat                                                  Seat
+	ReadOnly                                              bool
+	Args                                                  []string
+}
+type Result struct {
+	QuotaKnown                                bool
+	Evidence, Warning, Reason                 string
+	ID, SHA, Verdict, Finding, Patch, Nonce   string
+	Steps                                     []Step
+	TokensIn, TokensOut, CostMicro, Remaining int
+	Output                                    string
+	Exit                                      int
+	CPU, MiB                                  int64
+}
+type Adapter interface {
+	Call(context.Context, Job) (Result, error)
+}
+
+// Gateway selects the enrolled transport. Only interactive CLIs own Herdr
+// terminals. Checks and batch calls run directly in their isolation boundary.
+type Gateway struct {
+	Dir, Space, Runner, Tools, Socket, Image string
+	Interactive                              *Interactive
+	Scope                                    []string
+	ExternalIsolation                        bool
+	Idle, Wall                               time.Duration
+}
+type ticket struct {
+	Job                                        Job
+	Terminal                                   *launch
+	Runner, Space, Nonce, Tools, Socket, Image string
+	Scope                                      []string
+	ExternalIsolation                          bool
+	Idle, Wall                                 time.Duration
+}
+
+func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
+	if ctx.Err() != nil || !j.Seat.Eligible(j.Role) || !filepath.IsAbs(g.Runner) || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(j.ID) || g.Idle <= 0 || g.Wall < g.Idle || g.Wall > 24*time.Hour {
+		return Result{}, book.ErrDenied
+	}
+	path := filepath.Join(g.Dir, j.ID)
+	j.Scope = g.Scope
+	t := ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: rand.Text(), Scope: g.Scope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation}
+	if j.Role == "check" && j.CheckTimeout > 0 {
+		t.Wall = time.Duration(j.CheckTimeout) * time.Second
+		t.Idle = t.Wall
+	}
+	if g.Interactive != nil && j.Role != "check" {
+		return g.interact(ctx, t, path)
+	}
+	if err := saveTicket(path, t); err != nil {
+		return Result{}, err
+	}
+	if err := Batch(ctx, path); err != nil {
+		return Result{}, err
+	}
+	return Receipt(path)
+}
+
+func saveTicket(path string, t ticket) error {
+	b, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.Write(b); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+func Receipt(path string) (r Result, e error) {
+	b, e := os.ReadFile(path + ".result")
+	if e != nil {
+		return r, e
+	}
+	e = strict.Decode(b, &r)
+	var t ticket
+	raw, err := os.ReadFile(path)
+	if e == nil && (err != nil || strict.Decode(raw, &t) != nil || t.Nonce == "" || r.Nonce != t.Nonce || t.Job.ID != r.ID || r.ID != filepath.Base(path)) {
+		e = book.ErrDenied
+	}
+	return
+}
+
+type activity struct {
+	start time.Time
+	last  atomic.Int64
+}
+
+func (a *activity) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		a.last.Store(int64(time.Since(a.start)))
+	}
+	return len(p), nil
+}
+
+func Batch(parent context.Context, path string) error {
+	var t ticket
+	b, e := os.ReadFile(path)
+	if e != nil || strict.Decode(b, &t) != nil || t.Terminal != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|arbiter)$`).MatchString(t.Job.Role) {
+		return book.ErrDenied
+	}
+	claim, e := os.OpenFile(path+".claimed", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	claim.Close()
+	j := t.Job
+	ctx, cancel := context.WithTimeout(parent, t.Wall)
+	defer cancel()
+	var cmd *exec.Cmd
+	var report *os.File
+	if t.ExternalIsolation {
+		input, _ := json.Marshal(j)
+		cmd = exec.CommandContext(ctx, t.Runner)
+		cmd.Dir = j.Tree
+		cmd.Stdin = bytes.NewReader(input)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}
+	} else {
+		cmd, e = sandbox(ctx, t)
+		if e != nil {
+			return fault.Wrap("SANDBOX_SETUP", "Check the selected sandbox, tools and clean input SHA", e)
+		}
+		if j.Role != "check" {
+			cmd.Stdin = bytes.NewReader(commandData(j))
+		} else if t.Image == "" && j.Args[0] == "pytest" {
+			report, e = os.CreateTemp(filepath.Dir(path), ".report")
+			if e != nil {
+				return e
+			}
+			defer os.Remove(report.Name())
+			defer report.Close()
+			cmd.ExtraFiles = []*os.File{report}
+		}
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error {
+		if t.Image != "" && containerPID(t) != "" {
+			stop, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			_ = exec.CommandContext(stop, "docker", "stop", "--time=1", "df3-"+t.Nonce).Run()
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	var out capBuffer
+	progress := &activity{start: time.Now()}
+	cmd.Stdout = io.MultiWriter(progress, &out)
+	cmd.Stderr = progress
+	if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && j.Args[0] == "command" {
+		cmd.Stderr = cmd.Stdout
+	}
+	if e = cmd.Start(); e != nil {
+		return fault.Wrap("RUNNER_START", "Check runner, sandbox installation and executable permissions", e)
+	}
+	attached := t.Image == ""
+	if attached {
+		if e = Atomic(path+".pid", []byte(fmt.Sprint(cmd.Process.Pid))); e != nil {
+			cancel()
+		}
+	}
+	defer os.Remove(path + ".pid")
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	idle := false
+	for {
+		select {
+		case <-ticker.C:
+			if !attached {
+				if pid := containerPID(t); pid != "" {
+					if e = Atomic(path+".pid", []byte(pid)); e != nil {
+						cancel()
+					}
+					attached = true
+				}
+			}
+			if time.Since(progress.start)-time.Duration(progress.last.Load()) > t.Idle {
+				idle = true
+				cancel()
+			}
+		case err := <-done:
+			var r Result
+			if ctx.Err() != nil || idle {
+				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "TIMEOUT", Reason: "RUN_TIMEOUT · Check the project timeout and last tool output"}
+			} else if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && out.Len() <= 8<<20 {
+				data := out.Bytes()
+				if report != nil {
+					report.Seek(0, 0)
+					data, e = io.ReadAll(io.LimitReader(report, 8<<20+1))
+					if e != nil || len(data) > 8<<20 {
+						return book.ErrDenied
+					}
+				}
+				r = Result{ID: j.ID, SHA: j.SHA, Output: string(data), Exit: cmd.ProcessState.ExitCode(), Verdict: "DONE"}
+			} else if err == nil && out.Len() <= 8<<20 {
+				if t.ExternalIsolation {
+					e = strict.Decode(out.Bytes(), &r)
+				} else {
+					r, e = result(j, out.Bytes(), t.Scope)
+				}
+				if e != nil || r.ID != j.ID || r.SHA == "" {
+					r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR", Reason: "RUNNER_REPLY · Expected one result with matching ID, SHA and verdict"}
+				}
+			} else {
+				exit := cmd.ProcessState.ExitCode()
+				reason := fmt.Sprintf("RUNNER_EXIT · exit %d. Check runner, sandbox image and installed tools", exit)
+				if t.Image != "" && exit == 125 {
+					reason = "DOCKER_RUN · Check the local image ID, mount permissions and rootless daemon"
+				}
+				if t.Image != "" && exit == 124 {
+					reason = "RUN_TIMEOUT · Sandbox command exceeded its configured timeout"
+				}
+				r = Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR", Exit: exit, Reason: reason}
+				if t.Image != "" && exit == 124 {
+					r.Verdict = "TIMEOUT"
+				}
+			}
+			if j.Role == "check" && t.Image == "" {
+				u := cmd.ProcessState
+				r.CPU = (u.SystemTime() + u.UserTime()).Milliseconds()
+				r.MiB = u.SysUsage().(*syscall.Rusage).Maxrss / 1024
+			}
+			if j.Role == "check" && len(j.Args) > 0 && j.Args[0] == "command" && book.Sensitive(r.Output) {
+				r.Output = "[private output withheld]"
+			}
+			r.Nonce = t.Nonce
+			data, _ := json.Marshal(r)
+			return Atomic(path+".result", data)
+		}
+	}
+}

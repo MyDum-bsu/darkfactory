@@ -1,0 +1,141 @@
+package main
+
+import (
+	"bytes"
+	"database/sql"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStatusReadOnly(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "private", "book?data.db")
+	var out bytes.Buffer
+	if status(t.Context(), file, &out) == nil {
+		t.Fatal("missing Book")
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatal("status created a Book")
+	}
+	b, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b.Change(1, "initial", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "sample", Slots: 1, Rank: 1})
+		x.Put(book.Queue{ID: "Q", At: x.At, Slots: 2, Free: 200, Quota: map[string]int{"p": 38}})
+		x.Put(book.Word{ID: "W1", Text: "private words never return"})
+		x.Put(book.Lease{ID: "T1", Token: "private lease"})
+		x.Put(book.Task{ID: "T1", Project: "sample", Status: "queued", Worktree: "private path", Title: "visible title"})
+		x.Put(book.Run{ID: "run", Task: "T1", Role: "worker", Status: "running", Error: "private" + "@" + "example.invalid"})
+		x.Put(book.Signal{ID: "probe:agy", Kind: "probe", At: x.At, Ref: "observed"})
+		x.Put(book.Sample{ID: "S1", At: x.At, Machine: "private machine"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = run(t.Context(), []string{"request", "--write", "--project", "sample", "--text", "Request", "--outcome", "Tests pass", "--book", file}); err != nil {
+		t.Fatal(err)
+	}
+	if err = status(t.Context(), file, &out); err != nil {
+		t.Fatal(err)
+	}
+	var summary struct {
+		Head                            string
+		Seq, Slots                      int
+		Quota                           map[string]int
+		Projects, Requests, Tasks, Runs []json.RawMessage
+	}
+	if err = json.Unmarshal(out.Bytes(), &summary); err != nil || len(summary.Head) != 64 || summary.Seq != 2 || summary.Slots != 2 || summary.Quota["p"] != 38 || len(summary.Projects) != 1 || len(summary.Tasks) != 1 || len(summary.Runs) != 1 || len(summary.Requests) != 1 || strings.Contains(out.String(), "private") || !strings.Contains(out.String(), "visible title") {
+		t.Fatalf("status projection %v", err)
+	}
+	if n, err := b.Count(); err != nil || n != summary.Seq {
+		t.Fatal("write during status")
+	}
+	b.Close()
+	original, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err = status(t.Context(), file, &out); err != nil {
+		t.Fatal(err)
+	}
+	later, err := os.ReadFile(file)
+	if err != nil || !bytes.Equal(original, later) {
+		t.Fatal("read changed ledger")
+	}
+	// A corrupted copy must fail validation before emitting any output.
+	copyPath := filepath.Join(filepath.Dir(file), "damaged.db")
+	if err = os.WriteFile(copyPath, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", copyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("DROP TRIGGER immutable; UPDATE book_events SET sha256='bad' WHERE seq=1"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	out.Reset()
+	if err = status(t.Context(), copyPath, &out); err == nil || !strings.Contains(err.Error(), "STATUS_CHAIN") || out.Len() != 0 {
+		t.Fatal("accepted tampering", err)
+	}
+}
+
+func TestManifestForms(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "fleet")
+	yaml := "slots: 3\nmemory_per_slot_mib: 1024\nprojects:\n  - project: one\n    repo: /repo\n    l1_cmd: npm test\n    scope_mode: warn\n  - policy:\n      project: two\n      repo: /repo2\n    l1_cmd: go test ./...\n    l3_cmd: make preview\n    check_timeout_seconds: 90\n    role_providers:\n      worker: [codex]\n    scope: [feature/]\n"
+	write := func(data string) {
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(yaml)
+	var m manifest
+	if err := readPolicy(file, &m); err != nil {
+		t.Fatal(err)
+	}
+	a, b := m.Projects[0].policy(), m.Projects[1].policy()
+	if m.Slots != 3 || m.SlotMiB != 1024 || a.Project != "one" || a.ScopeMode != "warn" || a.L1Cmd != "npm test" || b.Project != "two" || b.L1Cmd != "go test ./..." || b.L3Cmd != "make preview" || b.CheckSeconds != 90 || len(b.RoleProviders["worker"]) != 1 || b.Scope[0] != "feature/" {
+		t.Fatal("lost enrollment settings")
+	}
+	for _, bad := range []string{yaml + "---\nslots: 9\n", yaml + "bogus: true\n", yaml + "slots: 2\n"} {
+		write(bad)
+		if readPolicy(file, new(manifest)) == nil {
+			t.Fatal("invalid policy accepted")
+		}
+	}
+	write(yaml)
+	if err := os.Chmod(file, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if readPolicy(file, new(manifest)) == nil {
+		t.Fatal("shared policy")
+	}
+}
+
+func TestOperatorDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ cmd, code string }{
+		{"run --portfolio", "FLEET_FLAGS"},
+		{"run --portfolio --fleet data --book DB --dry-run", "CLI_MODE"},
+		{"status --book missing --json --write", "STATUS_FLAGS"},
+		{"status --book missing --json", "STATUS_BOOK"},
+		{"request", "BOOK_REQUIRED"},
+		{"run --nonexistent=private" + "@" + "example.invalid", "CLI_FLAGS"},
+		{"submit --run unrelated --sha wrong", "RUN_ENV"},
+		{"unknown", "CLI_COMMAND"},
+	} {
+		err := run(t.Context(), strings.Fields(tc.cmd))
+		detail := fault.Text(err, "DENIED")
+		if err == nil || !strings.HasPrefix(detail, tc.code+" · ") || book.Sensitive(detail) {
+			t.Error(tc.code, detail)
+		}
+	}
+}

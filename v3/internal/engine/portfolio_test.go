@@ -1,0 +1,256 @@
+package engine
+
+import (
+	"df3/internal/book"
+	"df3/internal/runtime"
+	"df3/internal/scheduler"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+var agentA = runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+var agentB = runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+
+func TestNineSharedProjects(t *testing.T) {
+	root := t.TempDir()
+	b, err := book.Open(filepath.Join(root, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	p := Portfolio{B: b, Limits: scheduler.Limits{Slots: 3, SlotMiB: 100}, Stop: filepath.Join(root, "pause")}
+	for i := range 9 {
+		id := fmt.Sprintf("site-%d", i)
+		dir := filepath.Join(root, id)
+		if err = os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = runtime.Git(dir, "init", "-b", "main"); err != nil {
+			t.Fatal(err)
+		}
+		// Site zero has no branch yet. Site one has only stale quota.
+		if i != 0 {
+			if _, err = runtime.Git(dir, "commit", "--allow-empty", "-m", "base"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		policy := Policy{Repo: dir, Root: root, Home: root, Project: id, Machine: "lab", Seats: []runtime.Seat{agentB}, L1Cmd: "go test ./...", Limits: p.Limits}
+		policy.Limits.Quota = map[string]int{key(agentB): 48}
+		if i == 1 {
+			policy.Seats = []runtime.Seat{agentA}
+			policy.QuotaFile = filepath.Join(dir, "missing")
+		}
+		p.Members = append(p.Members, Member{Engine: &Engine{Policy: policy, B: b, Adapter: make(blocked, 1)}, Spool: filepath.Join(dir, "spool")})
+		if err = b.Change(0, "intake", func(x *book.Tx) error {
+			x.Put(book.Project{ID: id, Slots: 1, Rank: i + 1})
+			priority := 3
+			if i == 8 {
+				priority = 1
+			}
+			_, err := x.Intake(id, "Implement contract", "Check boundaries", "", priority)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	launch := func(e *Engine, l book.Lease) {
+		if e.Project != l.Project || l.Token == "" {
+			t.Error("cross-project lease")
+		}
+		order = append(order, e.Project)
+	}
+	if err = p.dispatch(200, launch); err != nil || !slices.Equal(order, []string{"site-8", "site-2"}) {
+		t.Fatal("RAM", order, err)
+	}
+	if err = p.dispatch(500, launch); err != nil || !slices.Equal(order, []string{"site-8", "site-2", "site-3"}) {
+		t.Fatal("global slots", order, err)
+	}
+	if err = p.dispatch(500, launch); err != nil || len(order) != 3 {
+		t.Fatal("overcommit", order, err)
+	}
+	s, _ := b.View(0)
+	if len(s.Projects) != 9 || s.Signals["intake_error:site-0"].ID == "" || s.Projects["site-1"].Slots != 1 {
+		t.Fatal("enrollment drift")
+	}
+	if err = os.WriteFile(p.Stop, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.Limits.Slots = 5
+	if err = p.dispatch(500, launch); err != nil || len(order) != 3 {
+		t.Fatal("fleet stop")
+	}
+	p.Members = append(p.Members, p.Members[0])
+	if p.validate() == nil {
+		t.Fatal("duplicate enrollment")
+	}
+}
+
+func TestProviderRefresh(t *testing.T) {
+	root := t.TempDir()
+	b, err := book.Open(filepath.Join(root, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	dev := runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
+	oc := runtime.Seat{Provider: "opencode", Family: "openai", Model: "gpt-6.3-astra"}
+	sources := map[string]Probe{}
+	fixture := func(name, data string) string {
+		file := filepath.Join(root, name)
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sources[name] = Probe{File: file}
+		return file
+	}
+	codex := fixture("codex", `{"Headers":{"codex/gpt-6.3-astra":{"X-Codex-Primary-Used-Percent":"12","X-Codex-Secondary-Used-Percent":"73"}}}`)
+	fixture("agy", `{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":0.86},{"remaining_fraction":0.79}]}]}}}`)
+	fixture("devin", `{"devin":{"status":"ok","windows":[{"usedPercent":7},{"usedPercent":11.5}]}}`)
+	fixture("opencode", `{"usage":{"weekly":{"percent":17},"monthly":{"percent":31}}}`)
+	c := Collector{Book: b, Probes: sources, Seats: []runtime.Seat{agentA, agentB, dev, oc, dev}}
+	e := Engine{B: b, Policy: Policy{Seats: c.Seats, QuotaFile: filepath.Join(root, "expired")}}
+	if QuotaInterval != 120*time.Second || c.Refresh(t.Context()) != nil {
+		t.Fatal("refresh")
+	}
+	q := e.quota()
+	if q[key(agentA)] != 27 || q[key(agentB)] != 79 || q[key(dev)] != 88 || q[key(oc)] != 69 {
+		t.Fatal(q)
+	}
+	stale := time.Now().Add(-8 * time.Minute)
+	if err = os.Chtimes(codex, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	fixture("agy", "42")
+	if err = c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q = e.quota()
+	s, _ := b.View(0)
+	change := s.Signals["probe_change:codex"].At
+	if q[key(agentA)] != 27 || q[key(agentB)] != 42 || s.Signals["probe:codex"].Ref != "QUOTA_UNAVAILABLE" || change == 0 {
+		t.Fatal("per-source fallback", q)
+	}
+	if err = c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = b.View(0)
+	if s.Signals["probe_change:codex"].At != change {
+		t.Fatal("duplicate warning")
+	}
+	if err = b.Change(0, "expired", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "subscription:" + key(agentA), Ref: "55", At: x.At - quotaGrace.Milliseconds() - 100})
+		x.Put(book.Signal{ID: "quota:" + key(agentB), Kind: "quota", Ref: "0", At: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q = e.quota()
+	if _, ok := q[key(agentA)]; ok || q[key(agentB)] != 0 {
+		t.Fatal("stale quota or lost limit", q)
+	}
+}
+
+func TestUsageFormats(t *testing.T) {
+	now := time.Now()
+	for _, f := range []struct {
+		provider, raw string
+		want          int
+	}{
+		{"opencode", `{"rollingUsage":{"usagePercent":85},"weeklyUsage":{"usagePercent":64}}`, 15},
+		{"devin", `{"status":"ok","windows":[{"usedPercent":100}]}`, 0},
+		{"devin", `{"quotaPct":90}`, 10},
+		{"devin", `{"status":"unauthenticated","windows":[{"usedPercent":0}]}`, -1},
+		{"devin", `{"windows":[{"usedPercent":7,"resetsAt":"2020-01-01T01:00:00Z"}]}`, -1},
+		{"devin", `{"windows":[{"usedPercent":-1}]}`, -1},
+		{"opencode", `{"usage":{"weekly":{"percent":104}}}`, -1},
+		{"opencode", `{"usage":{"daily":{"percent":0}}}`, -1},
+		{"devin", `{"tokens":300,"minutes":230}`, -1},
+	} {
+		v, ok := usagePercent([]byte(f.raw), f.provider, now)
+		if ok != (f.want >= 0) || ok && v != f.want {
+			t.Error(f.provider, f.raw, v, ok)
+		}
+	}
+	ctx := t.Context()
+	for _, cmd := range []string{"exit 2", "head -c 1048580 /dev/zero"} {
+		if _, ok := readProbe(ctx, Probe{Command: "/bin/sh", Args: []string{"-c", cmd}}); ok {
+			t.Fatal("invalid probe")
+		}
+	}
+	if data, ok := readProbe(ctx, Probe{Command: "/usr/bin/printf", Args: []string{"42"}}); !ok || strings.TrimSpace(string(data)) != "42" {
+		t.Fatal("command")
+	}
+}
+
+func TestRoleQuotaAdmission(t *testing.T) {
+	root := t.TempDir()
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+		if _, err := runtime.Git(root, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := book.Open(filepath.Join(root, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	limits := scheduler.Limits{Slots: 3, SlotMiB: 1}
+	e := &Engine{B: b, Adapter: make(blocked, 1), Policy: Policy{
+		Project: "lab", Repo: root, Root: root, Home: root, Machine: "lab", L1Cmd: "go test ./...", Limits: limits,
+		Seats:         []runtime.Seat{agentA, agentB},
+		RoleProviders: map[string][]string{"teamlead": {"agy"}, "worker": {"codex"}, "critic": {"agy"}},
+	}}
+	p := Portfolio{B: b, Limits: limits, Members: []Member{{Engine: e}}}
+	if err := b.Change(0, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "lab", Slots: 3})
+		for i, role := range []string{"worker", "release", "teamlead"} {
+			x.Put(book.Task{ID: role, Project: "lab", Role: role, Status: "queued", Branch: "df3/" + role, Priority: i + 1})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dispatch := func(a, b int, want ...string) {
+		t.Helper()
+		e.Limits.Quota = map[string]int{key(agentA): a, key(agentB): b}
+		var got []string
+		err := p.dispatch(10, func(_ *Engine, l book.Lease) { got = append(got, l.ID) })
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("quota %d/%d got %v want %v, err %v", a, b, got, want, err)
+		}
+	}
+	dispatch(50, 0)
+	dispatch(0, 94, "teamlead")
+	e.RoleProviders["critic"] = []string{"codex"}
+	dispatch(50, 94)
+	e.RoleProviders["worker"] = []string{"codex", "agy"}
+	dispatch(50, 94, "worker", "release")
+	if seat, err := e.routeWorker(key(agentA), e.quota(), nil); err != nil || seat != agentB {
+		t.Fatal("preferred worker would have no independent critic", seat, err)
+	}
+}
+
+func TestNoImplicitUsageBridge(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	if err := os.WriteFile(filepath.Join(dir, "bb"), []byte("#!/bin/sh\necho 75\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := Collector{Seats: []runtime.Seat{{Provider: "devin", Family: "devin", Model: "swe-2.1"}}}
+	if len(c.collect(t.Context(), "devin")) != 0 {
+		t.Fatal("missing provider feed acquired unrelated quota")
+	}
+}

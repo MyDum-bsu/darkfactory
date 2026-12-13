@@ -1,0 +1,187 @@
+package api
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"df3/internal/book"
+	"df3/internal/demo"
+	"df3/internal/htmlsnap"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+func TestMiniOrigin(t *testing.T) {
+	const origin = "https://mini.example.test"
+	for _, bad := range []string{"", "http://mini.example.test", "https://", "https://*.test", "https://a..test", "https://u@" + "mini.example.test", origin + "/", origin + "?", origin + "#", origin + ":65536", origin + ":"} {
+		if ValidMiniOrigin(bad) {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if !ValidMiniOrigin(origin + ":8443") {
+		t.Fatal("explicit HTTPS port")
+	}
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	app := Server{Host: "127.0.0.1:7315", MiniOnly: true, MiniOrigin: origin, Live: b, Owner: 1, Token: "1:" + rand.Text(),
+		Assets: fstest.MapFS{"assets/app.js": {Data: []byte("export {}")}, "assets/app.css": {Data: []byte("body{}")}}}
+	mac := func(key []byte, text string) []byte {
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(text))
+		return h.Sum(nil)
+	}
+	now := time.Now().Unix()
+	user := `{"id":1}`
+	signature := mac(mac([]byte("WebAppData"), app.Token), fmt.Sprintf("auth_date=%d\nuser=%s", now, user))
+	auth := fmt.Sprintf("tma auth_date=%d&user=%s&hash=%x", now, url.QueryEscape(user), signature)
+	for _, tc := range []struct {
+		path, origin, auth string
+		code               int
+	}{
+		{"/miniapp/assets/app.js", origin, "", 200},
+		{"/miniapp/assets/app.css", origin, "", 200},
+		{"/miniapp/api/state", origin, auth, 200},
+		{"/miniapp/api/state", origin, "", 403},
+		{"/miniapp/api/state", origin + ".other", auth, 403},
+		{"/miniapp/assets/app.js", "https://other.test", "", 403},
+		{"/assets/app.js", origin, "", 403},
+	} {
+		r := httptest.NewRequest("GET", tc.path, nil)
+		r.Host = app.Host
+		r.Header.Set("Origin", tc.origin)
+		r.Header.Set("Authorization", tc.auth)
+		app.MiniOnly = strings.HasPrefix(tc.path, "/miniapp/")
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Errorf("%s %s got %d, want %d", tc.path, tc.origin, w.Code, tc.code)
+		}
+	}
+}
+
+func TestReplayEveryView(t *testing.T) {
+	b, e := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer b.Close()
+	if e = demo.Seed(b); e != nil {
+		t.Fatal(e)
+	}
+	live, e := b.View(0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(live.Tasks) != 14 || len(live.History) != 37 {
+		t.Fatal("seed")
+	}
+	for n, m := range live.History {
+		view := func() Snapshot {
+			s, e := b.View(m.At)
+			if e != nil {
+				t.Fatal(e)
+			}
+			return Project(s, m.At, m.At-86400000, true, false)
+		}
+		a := view()
+		if len(a.History) != n+1 || !reflect.DeepEqual(a.History, live.History[:n+1]) || !reflect.DeepEqual(a, view()) {
+			t.Fatalf("prefix %d", n)
+		}
+		for _, r := range a.Runs {
+			if r.Start > m.At || r.End > m.At {
+				t.Fatal("future run")
+			}
+		}
+		for _, p := range a.Proofs {
+			if p.At > m.At {
+				t.Fatal("future proof")
+			}
+		}
+		for _, h := range a.Hosts {
+			if h != nil && h.At > m.At {
+				t.Fatal("future sample")
+			}
+		}
+		if a.Diagnostics.Work+a.Diagnostics.Check+a.Diagnostics.Both+a.Diagnostics.Rework+a.Diagnostics.Wait > m.At-live.History[0].At {
+			t.Fatal("overlap")
+		}
+		if n < 30 && a.Tasks["T11"].Verified != "" {
+			t.Fatal("future release")
+		}
+	}
+}
+func TestIngress(t *testing.T) {
+	b, e := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer b.Close()
+	if e = demo.Seed(b); e != nil {
+		t.Fatal(e)
+	}
+	app := Server{Host: "127.0.0.1:7313", Demo: b, Live: b, Write: true, Secret: rand.Text() + rand.Text()}
+	body := `{"Project":"sound","Text":"demo","Outcome":"ready"}`
+	for _, v := range []struct {
+		path, body, origin string
+		auth               bool
+		code               int
+	}{{"/api/state?mode=live", "", "", false, 403}, {"/api/request", body, "", false, 403}, {"/api/request", body, "https://invalid", true, 403}, {"/api/request?mode=mistake", body, "", true, 403}, {"/api/request?at=", body, "", true, 403}, {"/api/request", body + "{}", "", true, 403}, {"/api/request", body + strings.Repeat(" ", 65536), "", true, 403}, {"/api/request", `{"Text":"1","text":"2","Project":"sound","Outcome":"ok"}`, "", true, 403}, {"/miniapp/api/request", body, "", true, 403}, {"/api/request", body, "", true, 204}, {"/api/state?at=bad", "", "", true, 403}, {"/api/state", "", "", false, 200}} {
+		method := http.MethodGet
+		if v.body != "" {
+			method = "POST"
+		}
+		r := httptest.NewRequest(method, v.path, strings.NewReader(v.body))
+		r.Host = app.Host
+		r.Header.Set("Content-Type", "application/json")
+		if v.auth {
+			r.Header.Set("Authorization", "Bearer "+app.Secret)
+		}
+		r.Header.Set("Origin", v.origin)
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		if w.Code != v.code || !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self'; style-src 'self'") {
+			t.Fatal(v.path, w.Code)
+		}
+		if strings.Contains(w.Body.String(), app.Secret) || strings.Contains(w.Body.String(), "Leases") {
+			t.Fatal("leak")
+		}
+	}
+	s, _ := b.View(0)
+	if s.History[len(s.History)-1].At-s.History[0].At != 2160001 {
+		t.Fatal("virtual clock")
+	}
+	app.MiniOnly = true
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/api/state", nil)
+	r.Host = app.Host
+	app.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal("router escape")
+	}
+}
+func TestOffline(t *testing.T) {
+	s := book.State{Tasks: map[string]book.Task{"a": {Title: "<script>alert(1)</script>"}, "b": {Title: "https://example.invalid"}, "c": {Title: "token=" + rand.Text()}, "d": {Title: "javascript:alert(1)"}}}
+	var b strings.Builder
+	if e := htmlsnap.Render(&b, s, time.Now().UnixMilli()); e != nil {
+		t.Fatal(e)
+	}
+	for _, x := range []string{"<script", "token=", "https:", "javascript:"} {
+		if strings.Contains(b.String(), x) {
+			t.Fatal("unsafe snapshot")
+		}
+	}
+	if !strings.Contains(b.String(), "&lt;script&gt;") {
+		t.Fatal("escaping")
+	}
+}
