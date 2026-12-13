@@ -57,6 +57,41 @@ test("map transport and drawer", async ({ page }) => {
   await page.getByLabel("Проект").selectOption("atlas");
   await expect(page.locator(".row").first()).toContainText("Восстановление");
 });
+for (const width of [390, 1440])
+  test(`keyboard, board and run targets ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    const dialog = async (opener: import("@playwright/test").Locator) => {
+      await opener.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(opener).toBeFocused();
+    };
+    await dialog(page.locator("#T03"));
+    await dialog(page.getByLabel("Настройки"));
+    await page.getByText("Pro", { exact: true }).click();
+    await dialog(page.getByLabel("Диагностика", { exact: true }));
+    await page.getByRole("button", { name: "Книга", exact: true }).click();
+    await page.getByText("Доска", { exact: true }).click();
+    await expect(page.locator(".entry").first()).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+    await page.getByRole("button", { name: "Гант", exact: true }).click();
+    await expect(page.locator(".hostKey")).toContainText("W");
+    await expect(page.locator(".runTarget").first()).toBeVisible();
+    expect(
+      await page
+        .locator(".runTarget,.transport button,.transport input")
+        .evaluateAll((nodes) =>
+          nodes.every((el) => {
+            const box = el.getBoundingClientRect();
+            return box.width >= 44 && box.height >= 44;
+          }),
+        ),
+    ).toBe(true);
+  });
 test("authenticated owner", async ({ page }) => {
   await page.goto("/?page=book");
   await page.getByLabel("Настройки").click();

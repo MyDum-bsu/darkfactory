@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useLayoutEffect, useRef } from "react";
 import { Search, Plus, ArrowUpRight, ChevronRight } from "lucide-react";
 import {
   list,
@@ -31,47 +31,72 @@ function Timeline({ machines }: { machines: boolean }) {
     : tasks
         .map((t) => ({ id: t.ID, rows: runs.filter((r) => r.Task === t.ID) }))
         .filter((v) => v.rows.length);
+  const axis = useRef<HTMLDivElement>(null),
+    [width, size] = useState(240);
+  useLayoutEffect(() => {
+    const ro = new ResizeObserver(([entry]) =>
+      size(Math.max(44, entry.contentRect.width)),
+    );
+    ro.observe(axis.current!);
+    return () => ro.disconnect();
+  }, []);
+  const hit = (r: Run) => {
+    const x = ((r.Start - start) * width) / span,
+      length = Math.max(2, (((r.End || s.At) - r.Start) * width) / span),
+      target = Math.max(44, length),
+      left = Math.max(0, Math.min(width - target, x - (target - length) / 2));
+    return {
+      left,
+      right: left + target,
+      target,
+      offset: Math.min(x - left, target - length),
+      length,
+    };
+  };
   const run = (r: Run) => {
+    const rect = hit(r);
     const host = s.Hosts[r.Machine]?.Runs?.[r.ID],
       name = `${r.Task} · ${machines ? s.Tasks?.[r.Task]?.Title : r.Machine} · ${label(r.Role)} · ${label(r.Status)}`;
     return (
       <button
         title={name}
         aria-label={name}
-        className={
-          "bar " +
-          tone(r.Status) +
-          (r.Rework ? " retry" : "") +
-          (r.Limit ? " limit" : "")
-        }
+        className="runTarget"
         key={r.ID}
         onClick={() => open(r.Task)}
-        style={{
-          left: (100 * (r.Start - start)) / span + "%",
-          width: (100 * ((r.End || s.At) - r.Start)) / span + "%",
-        }}
+        style={{ left: rect.left, width: rect.target }}
       >
-        <span className="short">
-          {machines
-            ? r.Task
-            : r.Limit
-              ? "Ⅱ"
-              : ((
-                  {
-                    "cloud-worker": "W",
-                    "cloud-hub": "H",
-                    "cloud-brain": "B",
-                    laptop: "L",
-                  } as Record<string, string>
-                )[r.Machine] ?? r.Machine.slice(0, 1))}
-        </span>
-        <span className="medium">
-          {machines ? r.Task : r.Limit ? "Лимит" : r.Machine}
-        </span>
-        <span className="long">
-          {r.Limit ? "Лимит" : r.Rework ? "↻ " : ""}{" "}
-          {machines ? r.Task : r.Machine} · {label(r.Role)}{" "}
-          {host && `${Math.round(host.CPU)}% · ${host.MiB} МиБ`}
+        <span
+          className={
+            "bar " +
+            tone(r.Status) +
+            (r.Rework ? " retry" : "") +
+            (r.Limit ? " limit" : "")
+          }
+          style={{ left: rect.offset, width: rect.length }}
+        >
+          <span className="short">
+            {machines
+              ? r.Task
+              : r.Limit
+                ? "Ⅱ"
+                : ((
+                    {
+                      "cloud-worker": "W",
+                      "cloud-hub": "H",
+                      "cloud-brain": "B",
+                      laptop: "L",
+                    } as Record<string, string>
+                  )[r.Machine] ?? r.Machine.slice(0, 1))}
+          </span>
+          <span className="medium">
+            {machines ? r.Task : r.Limit ? "Лимит" : r.Machine}
+          </span>
+          <span className="long">
+            {r.Limit ? "Лимит" : r.Rework ? "↻ " : ""}{" "}
+            {machines ? r.Task : r.Machine} · {label(r.Role)}{" "}
+            {host && `${Math.round(host.CPU)}% · ${host.MiB} МиБ`}
+          </span>
         </span>
       </button>
     );
@@ -93,12 +118,31 @@ function Timeline({ machines }: { machines: boolean }) {
       </div>
       <div className="track">
         <small>{machines ? "Узел" : "Задача"}</small>
-        <div className="axis">
+        <div className="axis" ref={axis}>
           {[0, 1, 2, 3, 4].map((i) => (
             <code key={i}>{clock(start + (span * i) / 4)}</code>
           ))}
         </div>
       </div>
+      {!machines && (
+        <div className="hostKey">
+          {hosts
+            .filter((id) => runs.some((r) => r.Machine === id))
+            .map((id) => (
+              <small key={id}>
+                <b>
+                  {{
+                    "cloud-worker": "W",
+                    "cloud-hub": "H",
+                    "cloud-brain": "B",
+                    laptop: "L",
+                  }[id] ?? id[0]}
+                </b>{" "}
+                {id}
+              </small>
+            ))}
+        </div>
+      )}
       {groups.length ? (
         groups.map(({ id, rows }) => {
           const h = s.Hosts[id],
@@ -126,7 +170,7 @@ function Timeline({ machines }: { machines: boolean }) {
                 </button>
               )}
               <div className="tracks">
-                {lanes(rows, s.At).map((l) => (
+                {lanes(rows, s.At, hit).map((l) => (
                   <div key={l[0].ID} className="lane">
                     {l.map(run)}
                   </div>
@@ -302,8 +346,23 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
             {Object.entries(Object.groupBy(rows, (r) => r.Status)).map(
               ([st, rs]) => (
                 <div key={st}>
-                  <h3>{label(st)}</h3>
-                  {rs?.map(row)}
+                  <h3 className={tone(st)}>
+                    {label(st)} · {rs?.length}
+                  </h3>
+                  {rs?.map((r) => (
+                    <button
+                      key={r.ID}
+                      className="entry"
+                      onClick={() => open(r.ID)}
+                    >
+                      <code>
+                        {r.ID}
+                        {s.Tasks?.[r.ID] && ` · P${s.Tasks[r.ID].Priority}`}
+                      </code>
+                      <b>{title(r)}</b>
+                      <small>{name(r.Project)}</small>
+                    </button>
+                  ))}
                 </div>
               ),
             )}
@@ -423,6 +482,12 @@ function Detail({ id }: { id: string }) {
                   {a.Model} · {dur((a.End || s.At) - a.Start)} ·{" "}
                   {label(a.Status)}
                 </p>
+                {s.Hosts[a.Machine]?.Runs?.[a.ID] && (
+                  <p>
+                    ЦП {s.Hosts[a.Machine]!.Runs[a.ID].CPU.toFixed(1)}% ·{" "}
+                    {s.Hosts[a.Machine]!.Runs[a.ID].MiB} МиБ
+                  </p>
+                )}
                 <span className={tone(a.Status)}>
                   {a.Verdict !== "DONE" && label(a.Verdict)} {a.Error}
                 </span>

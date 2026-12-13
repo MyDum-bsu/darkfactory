@@ -64,7 +64,7 @@ try {
       "--endpoint",
       base + "/api/sample",
     ],
-    { DF3_MACHINE_KEY: machine },
+    { DF3_MACHINE_KEY: machine, GOMAXPROCS: "1" },
   );
   const auth = { Authorization: `Bearer ${owner}` },
     state = await (await fetch(base + "/api/state")).json();

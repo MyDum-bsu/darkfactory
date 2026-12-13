@@ -190,10 +190,18 @@ export function layers(tasks: Task[]) {
   }
   return cols;
 }
-export function lanes(runs: Run[], end: number) {
+export function lanes(
+  runs: Run[],
+  end: number,
+  hit?: (r: Run) => { left: number; right: number },
+) {
   const lines: Run[][] = [];
   for (const run of runs.toSorted((a, b) => a.Start - b.Start)) {
-    const l = lines.find((a) => (a.at(-1)!.End || end) <= run.Start);
+    const l = lines.find((a) =>
+      hit
+        ? hit(a.at(-1)!).right <= hit(run).left
+        : (a.at(-1)!.End || end) <= run.Start,
+    );
     if (l) l.push(run);
     else lines.push([run]);
   }

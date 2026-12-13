@@ -36,10 +36,17 @@ const a = spawn(
     "--endpoint",
     `http://127.0.0.1:${server.address().port}/api/sample`,
   ],
-  { env: { HOME: home, DF3_MACHINE_KEY: secret, PATH: "/usr/bin:/bin" } },
+  {
+    env: {
+      HOME: home,
+      DF3_MACHINE_KEY: secret,
+      PATH: "/usr/bin:/bin",
+      GOMAXPROCS: "1",
+    },
+  },
 );
 try {
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < (process.env.DF3_SOAK === "1" ? 20 : 3); i++) {
     await once(server, "sample", { signal: AbortSignal.timeout(20000) });
     samples.push(
       Number(
