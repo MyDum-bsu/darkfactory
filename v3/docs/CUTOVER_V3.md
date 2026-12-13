@@ -93,7 +93,7 @@ df3 verdict --run "$DF3_RUN_ID" --verdict REQUEST_CHANGES --finding "$BLOCKING_F
 
 A plan accepts a JSON array or a `Steps` object. Use `--steps-file -` for stdin. Supply `Title`, `Priority` (1–5), `Field` (brownfield, bluefield or greenfield), `Stack`, an exact worker seat from `Pool` as `Model`, and distinct earlier zero-based `Deps`. Existing Python, ML, LaTeX, Markdown, HTML and other repositories retain their languages. Set `new_service: true` only for a new service. Its stack must be Go, Rust, React 19 (`react19`) or Python with an approved `ML_DSP_EXCEPTION`. Medium, high and persistent are the three policy levels.
 
-Submit a clean full HEAD after local checks. The controller checks ancestry, merge tree, scope and hygiene. Independent L1 precedes a blind critic from another family. A P0 or P1 finding triggers bounded rework. `DEADLOCK` requests a third family. `LIMIT` records a rate limit. An unavailable independent reviewer leaves a question. Local acceptance carries a proof with `accepted=true` and `published=false`.
+Submit a clean full HEAD after local checks. Write new Git commit messages in UTF-8. The controller checks original commit bytes using `git cat-file --batch` and scans added lines separately. An ambiguous message encoding stops submission with `HYGIENE_ENCODING`. The controller checks ancestry, merge tree, scope and hygiene. Independent L1 precedes a blind critic from another family. A P0 or P1 finding triggers bounded rework. `DEADLOCK` requests a third family. `LIMIT` records a rate limit. An unavailable independent reviewer leaves a question. Local acceptance carries a proof with `accepted=true` and `published=false`.
 
 ### Independent checks and visual artifacts
 

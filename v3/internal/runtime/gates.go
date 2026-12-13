@@ -2,13 +2,18 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"io"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var objectID = regexp.MustCompile("^[0-9a-f]{40}$")
@@ -39,38 +44,90 @@ func Inspect(tree, base, sha string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	// Parse commit messages and patches as separate streams. Neither a
-	// header-looking line in a message nor Git's colors can hide later text.
-	if err := scanHistory(ctx, tree, base+".."+sha, false); err != nil {
+	span := base + ".." + sha
+	if err := scanMessages(ctx, tree, span); err != nil {
 		return err
 	}
-	return scanHistory(ctx, tree, base+".."+sha, true)
+	// Diff output is a distinct stream. Never infer message boundaries
+	// from arbitrary text such as a header-looking line in a commit.
+	cmd := gitCommand(ctx, tree, "log", "--format=", "--no-color", "--no-show-signature",
+		"--no-ext-diff", "--no-textconv", "--no-renames", "--diff-merges=first-parent",
+		"--output-indicator-new=+", "-p", "-U0", span, "--")
+	return scanGit(cmd, cancel, func(out *bufio.Reader) error {
+		return scanLines(out, true)
+	})
 }
 
-func scanHistory(ctx context.Context, tree, span string, patch bool) error {
-	args := []string{"log", "--no-color", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--no-renames"}
-	if patch {
-		args = append(args, "--format=", "-p", "--diff-merges=first-parent", "-U0")
-	} else {
-		args = append(args, "--format=%B", "--no-patch")
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	cmd := gitCommand(ctx, tree, append(args, span, "--")...)
+func scanGit(cmd *exec.Cmd, cancel context.CancelFunc, read func(*bufio.Reader) error) error {
 	out, err := cmd.StdoutPipe()
 	if err != nil || startGit(cmd) != nil {
 		return fault.New("HYGIENE_GIT", "Cannot inspect the candidate history")
 	}
-	defer func() {
-		if cmd.ProcessState == nil {
-			cancel()
-			_ = cmd.Wait()
+	err = read(bufio.NewReader(out))
+	if err != nil {
+		cancel()
+	}
+	wait := cmd.Wait()
+	if err != nil {
+		return err
+	}
+	if wait != nil {
+		return fault.New("HYGIENE_INCOMPLETE", "Git history scan failed or timed out")
+	}
+	return nil
+}
+
+// cat-file --batch returns the original object bytes. A pretty-printed
+// log can silently transcode a message using local or per-commit encodings.
+// Only object IDs are buffered. Check the type, length and record separator
+// of every object before advancing to the next one.
+func scanMessages(parent context.Context, tree, span string) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	invalid := fault.New("HYGIENE_COMMIT", "Cannot read complete Git commit objects for the candidate range")
+	ids, err := gitOutput(gitCommand(ctx, tree, "rev-list", span, "--"))
+	if err != nil || len(ids) == 0 {
+		return invalid
+	}
+	cmd := gitCommand(ctx, tree, "cat-file", "--batch")
+	cmd.Stdin = bytes.NewReader(ids)
+	return scanGit(cmd, cancel, func(out *bufio.Reader) error {
+		for raw := range bytes.Lines(ids) {
+			id := strings.TrimSuffix(string(raw), "\n")
+			line, err := out.ReadString('\n')
+			size, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), id+" commit ")
+			n, parse := strconv.ParseInt(size, 10, 64)
+			if !objectID.MatchString(id) || err != nil || !ok || parse != nil || n <= 0 {
+				return invalid
+			}
+			obj := &io.LimitedReader{R: out, N: n}
+			if err := scanLines(obj, false); err != nil {
+				return err
+			}
+			if sep, e := out.ReadByte(); obj.N != 0 || e != nil || sep != '\n' {
+				return invalid
+			}
 		}
-	}()
+		if _, err := out.ReadByte(); err != io.EOF {
+			return invalid
+		}
+		return nil
+	})
+}
+
+func scanLines(out io.Reader, patch bool) error {
 	scan := bufio.NewScanner(out)
 	scan.Buffer(make([]byte, 64<<10), 64<<20)
+	header, unsupported := !patch, false
 	for scan.Scan() {
 		s := scan.Text()
+		if header {
+			if encoding, ok := strings.CutPrefix(s, "encoding "); ok && !strings.EqualFold(encoding, "UTF-8") && !strings.EqualFold(encoding, "UTF8") {
+				unsupported = true
+			}
+			header = s != ""
+			continue
+		}
 		if patch && strings.HasPrefix(s, "Binary files ") {
 			return fault.New("HYGIENE_BINARY", "Move binary artifacts outside Git or enroll an audited artifact hook")
 		}
@@ -83,9 +140,15 @@ func scanHistory(ctx context.Context, tree, span string, patch bool) error {
 		if !ModelsAllowed(s) {
 			return fault.New("HYGIENE_MODEL", "Use only models in the enrolled active pool")
 		}
+		if !patch && (!utf8.ValidString(s) || strings.ContainsRune(s, 0)) {
+			unsupported = true
+		}
 	}
-	if scan.Err() != nil || cmd.Wait() != nil {
+	if header || scan.Err() != nil {
 		return fault.New("HYGIENE_INCOMPLETE", "Git history scan failed or timed out")
+	}
+	if unsupported {
+		return fault.New("HYGIENE_ENCODING", "Use plain UTF-8 for new Git commit messages")
 	}
 	return nil
 }

@@ -40,8 +40,24 @@ func TestControllerGitCannotRunHelpers(t *testing.T) {
 	}
 }
 
+func TestCommitMessageBytes(t *testing.T) {
+	for _, raw := range []string{
+		"encoding UTF-16BE\n\nmessage",
+		"tree object\n\nmsg\x00tail",
+		"tree object\n\n\xff",
+		"tree object\nmissing separator",
+	} {
+		if scanLines(strings.NewReader(raw), false) == nil {
+			t.Fatal("ambiguous commit message was accepted")
+		}
+	}
+	if err := scanLines(strings.NewReader("encoding UTF-8\n\nBoundary ≤ 100"), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHistorySeparatesMessagesAndPatches(t *testing.T) {
-	for _, mode := range []string{"header", "colors", "reverted", "model"} {
+	for _, mode := range []string{"header", "colors", "reverted", "model", "output_encoding", "declared_encoding"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, base := repo(t)
 			git := func(args ...string) string {
@@ -65,6 +81,13 @@ func TestHistorySeparatesMessagesAndPatches(t *testing.T) {
 			case "model":
 				message += "\n\ndiff --git a/sample b/sample\n" + strings.Join([]string{"gpt", "unregistered"}, "-")
 				expected = "HYGIENE_MODEL"
+			case "output_encoding":
+				git("config", "i18n.logOutputEncoding", "UTF-16BE")
+				message = bad
+			case "declared_encoding":
+				git("config", "i18n.commitEncoding", "IBM037")
+				git("config", "i18n.logOutputEncoding", "UTF-8")
+				message = bad
 			}
 			name := filepath.Join(dir, "draft")
 			if err := os.WriteFile(name, []byte(data), 0600); err != nil {
