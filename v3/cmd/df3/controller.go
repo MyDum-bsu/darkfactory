@@ -20,6 +20,9 @@ import (
 
 type enrollment struct {
 	Policy                                 engine.Policy
+	Tools, Socket, Image                   string
+	Scope                                  []string
+	ExternalIsolation                      bool
 	Name, Space, Spool, Runner, Preference string
 	Rank, Slots, WallSeconds, IdleSeconds  int
 	Hooks                                  map[string]string
@@ -48,7 +51,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	var c enrollment
 	info, e := os.Lstat(path)
 	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	data, e := os.ReadFile(path)
 	if e != nil {
@@ -57,32 +60,49 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
 	if d.Decode(&c) != nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	p := c.Policy
 	if mode == "telegram" {
 		return telegram.Serve(ctx, telegram.Bridge{Config: c.Forum, B: b}, c.ASR)
 	}
 	if mode != "run" && mode != "tick" && mode != "preference" {
-		return book.Denied
+		return book.ErrDenied
 	}
 	space, e := runtime.Space(docs, p.Repo, p.Project, c.Name, c.Space)
 	if e != nil || !trusted(c.Runner) || p.KillFile == "" || p.QuotaFile == "" || c.Rank < 1 || c.Slots < 1 || c.IdleSeconds < 1 || c.WallSeconds < c.IdleSeconds || c.WallSeconds > 86400 {
-		return book.Denied
+		return book.ErrDenied
+	}
+	if c.Image != "" && c.ExternalIsolation || !c.ExternalIsolation && len(c.Scope) == 0 || strings.HasPrefix(c.Runner, p.Repo+"/") {
+		return book.ErrDenied
+	}
+	for _, item := range c.Scope {
+		if !filepath.IsLocal(item) || filepath.Clean(item) == "." {
+			return book.ErrDenied
+		}
+	}
+	if c.Tools != "" && !filepath.IsAbs(c.Tools) {
+		return book.ErrDenied
+	}
+	if c.Socket != "" {
+		st, e := os.Lstat(c.Socket)
+		if e != nil || !filepath.IsAbs(c.Socket) || st.Mode()&os.ModeSocket == 0 {
+			return book.ErrDenied
+		}
 	}
 	if p.Publish {
 		for _, step := range []string{"push", "ci", "deploy", "smoke", "rollback"} {
 			if !trusted(c.Hooks[step]) || strings.HasPrefix(c.Hooks[step], p.Repo+"/") {
-				return book.Denied
+				return book.ErrDenied
 			}
 		}
 	}
 	if !filepath.IsAbs(c.Spool) || os.MkdirAll(c.Spool, 0700) != nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	st, e := os.Lstat(c.Spool)
 	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	lock, e := os.Open(c.Spool)
 	if e != nil {
@@ -90,13 +110,13 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	}
 	defer lock.Close()
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	bin, e := os.Executable()
 	if e != nil {
 		return e
 	}
-	g := runtime.Gateway{Binary: bin, Space: space, Dir: c.Spool, Runner: c.Runner, Idle: time.Duration(c.IdleSeconds) * time.Second, Wall: time.Duration(c.WallSeconds) * time.Second}
+	g := runtime.Gateway{Scope: c.Scope, Socket: c.Socket, Image: c.Image, Tools: c.Tools, ExternalIsolation: c.ExternalIsolation, Binary: bin, Space: space, Dir: c.Spool, Runner: c.Runner, Idle: time.Duration(c.IdleSeconds) * time.Second, Wall: time.Duration(c.WallSeconds) * time.Second}
 	eng := engine.Engine{Policy: p, B: b, Adapter: g, Transport: hooks{p.Repo, c.Hooks}}
 	if e = eng.Validate(); e != nil {
 		return e
@@ -105,7 +125,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 		return b.Change(0, "preference", func(x *book.Tx) error {
 			t := x.Tasks[c.Preference]
 			if t.Project != p.Project || t.Status != "queued" || t.Priority >= 4 || t.Source != "" {
-				return book.Denied
+				return book.ErrDenied
 			}
 			return x.Ask(t, "timer", "Снизить приоритет до 4?", p.Defaults)
 		})
@@ -113,7 +133,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if e = b.Change(0, "enroll", func(x *book.Tx) error {
 		v := x.Projects[p.Project]
 		if v.Space != "" && v.Space != space {
-			return book.Denied
+			return book.ErrDenied
 		}
 		v.ID = p.Project
 		v.Name = p.Project

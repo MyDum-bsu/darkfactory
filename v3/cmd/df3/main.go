@@ -37,7 +37,10 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return book.Denied
+		return book.ErrDenied
+	}
+	if args[0] == "file-check" {
+		return runtime.FileCheck(args[1:], os.Stdout)
 	}
 	if args[0] == "tab" && len(args) == 2 {
 		return runtime.Tab(args[1])
@@ -61,7 +64,7 @@ func run(ctx context.Context, args []string) error {
 	role := f.String("role", "worker", "host role")
 	dir := f.String("runs", "", "private run spool")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if args[0] == "import-fleet" {
 		if *config == "" {
@@ -79,12 +82,12 @@ func run(ctx context.Context, args []string) error {
 		for _, rows := range i.Rows {
 			n += len(rows)
 		}
-		fmt.Printf("projects=%d spaces=%d open=%d dry_run=%t\n", len(i.Projects), len(i.Projects), n, *dry)
+		fmt.Printf("projects=%d spaces=%d board=%t open=%d dry_run=%t\n", len(i.Projects), len(i.Projects), *board, n, *dry)
 		if *dry {
 			return nil
 		}
 		if !*write || *db == "" {
-			return book.Denied
+			return book.ErrDenied
 		}
 		b, e := book.Open(*db)
 		if e != nil {
@@ -96,7 +99,7 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "agent" || args[0] == "df3-agent" {
 		key := os.Getenv("DF3_MACHINE_KEY")
 		if !*write || !telemetry.Endpoint(*endpoint) || *dir == "" || *host == "" || len(key) < 32 {
-			return book.Denied
+			return book.ErrDenied
 		}
 		var sampler telemetry.Sampler
 		timer := time.NewTicker(15 * time.Second)
@@ -147,12 +150,12 @@ func run(ctx context.Context, args []string) error {
 		b = story
 	}
 	if b == nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	switch args[0] {
 	case "request":
 		if !*write {
-			return book.Denied
+			return book.ErrDenied
 		}
 		return b.Change(0, "intake", func(x *book.Tx) error { _, e := x.Intake(*project, *text, *outcome, "", 3); return e })
 	case "snapshot":
@@ -164,13 +167,13 @@ func run(ctx context.Context, args []string) error {
 	case "serve":
 		ip, _, e := net.SplitHostPort(*addr)
 		if e != nil || ip != "127.0.0.1" {
-			return book.Denied
+			return book.ErrDenied
 		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
 		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini}
 		if *write && os.Getenv("DF3_MACHINE_KEYS") != "" {
 			if json.Unmarshal([]byte(os.Getenv("DF3_MACHINE_KEYS")), &app.Keys) != nil {
-				return book.Denied
+				return book.ErrDenied
 			}
 		}
 		srv := http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
@@ -182,7 +185,7 @@ func run(ctx context.Context, args []string) error {
 		return e
 	default:
 		if !*write || *seed || *config == "" {
-			return book.Denied
+			return book.ErrDenied
 		}
 		return controller(ctx, args[0], b, *config, *registry)
 	}

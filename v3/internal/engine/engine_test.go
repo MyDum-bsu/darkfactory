@@ -28,7 +28,7 @@ func (l *lab) Step(_ context.Context, stage, sha string) (string, error) {
 	if stage == "deploy" {
 		l.deploy++
 		if l.deploy == 1 || l.always {
-			return "", book.Denied
+			return "", book.ErrDenied
 		}
 	}
 	return sha, nil
@@ -75,7 +75,7 @@ func (l *lab) Call(ctx context.Context, j runtime.Job) (runtime.Result, error) {
 		}
 	case "critic":
 		if !j.ReadOnly {
-			return r, book.Denied
+			return r, book.ErrDenied
 		}
 		r.Verdict = "APPROVE"
 		if id == "T02" && l.attempt == 2 {

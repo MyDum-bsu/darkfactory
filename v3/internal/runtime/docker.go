@@ -1,0 +1,113 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"df3/internal/book"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func docker(ctx context.Context, t ticket) (*exec.Cmd, error) {
+	if !regexp.MustCompile(`^sha256:[a-f0-9]{64}$`).MatchString(t.Image) || t.ExternalIsolation {
+		return nil, book.ErrDenied
+	}
+	info, e := exec.CommandContext(ctx, "docker", "info", "--format", "{{json .SecurityOptions}}").Output()
+	if e != nil || !bytes.Contains(info, []byte(`"name=rootless"`)) {
+		return nil, book.ErrDenied
+	}
+	j := t.Job
+	args := []string{"run", "--rm", "--name", "df3-" + t.Nonce, "--label", "df3.run=" + t.Nonce, "--init", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m", "-i", "--workdir=/work", "-e", "HOME=/tmp", "--entrypoint=/usr/bin/timeout"}
+	cmd := []string{"/driver", j.Seat.Provider, j.Seat.Model, j.Role, j.Effort}
+	mounts := map[string]string{"/work": j.Tree}
+	if j.Role == "check" {
+		bin, e := os.Executable()
+		if e != nil || len(j.Args) == 0 {
+			return nil, book.ErrDenied
+		}
+		mounts["/df3"] = bin
+		cmd = append([]string{"/df3", "file-check", j.ID, j.SHA}, j.Args...)
+	} else {
+		mounts["/driver"] = t.Runner
+		if t.Socket != "" {
+			mounts["/provider.sock"] = t.Socket
+		}
+	}
+	for target, src := range mounts {
+		if strings.ContainsAny(src, "\n,\r") {
+			return nil, book.ErrDenied
+		}
+		args = append(args, "--mount", "type=bind,src="+src+",dst="+target+",readonly")
+	}
+	args = append(args, t.Image, fmt.Sprint(max(1, int(t.Wall.Seconds()))))
+	args = append(args, cmd...)
+	return exec.CommandContext(ctx, "docker", args...), nil
+}
+
+// Resolve the sandbox init PID rather than attributing the Docker CLI to a run.
+func containerPID(t ticket) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--type=container", "--format", `{{index .Config.Labels "df3.run"}} {{.State.Pid}}`, "df3-"+t.Nonce).Output()
+	parts := strings.Fields(string(out))
+	if err != nil || len(parts) != 2 || parts[0] != t.Nonce {
+		return ""
+	}
+	pid, e := strconv.Atoi(parts[1])
+	if e != nil || pid <= 1 {
+		return ""
+	}
+	return parts[1]
+}
+
+// FileCheck is the image-side measurement process; never dispatch shell strings.
+func FileCheck(args []string, w io.Writer) error {
+	if len(args) < 4 {
+		return book.ErrDenied
+	}
+	switch args[2] {
+	case "node", "go", "pytest", "node_modules/.bin/playwright":
+	default:
+		return book.ErrDenied
+	}
+	cmd := exec.Command(args[2], args[3:]...)
+	var buf capBuffer
+	cmd.Stdout = &buf
+	cmd.Stderr = os.Stderr
+	var report *os.File
+	if args[2] == "pytest" {
+		var e error
+		report, e = os.CreateTemp("", "df3-junit-")
+		if e != nil {
+			return e
+		}
+		defer os.Remove(report.Name())
+		defer report.Close()
+		cmd.ExtraFiles = []*os.File{report}
+	}
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		return err
+	}
+	out := buf.Bytes()
+	if report != nil {
+		report.Seek(0, 0)
+		var e error
+		out, e = io.ReadAll(io.LimitReader(report, 8<<20+1))
+		if e != nil {
+			return e
+		}
+	}
+	if len(out) > 8<<20 {
+		return book.ErrDenied
+	}
+	u := cmd.ProcessState
+	return json.NewEncoder(w).Encode(Result{ID: args[0], SHA: args[1], Verdict: "DONE", Output: string(out), Exit: u.ExitCode(), CPU: (u.UserTime() + u.SystemTime()).Milliseconds(), MiB: (u.SysUsage().(*syscall.Rusage).Maxrss + 1023) / 1024})
+}

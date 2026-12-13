@@ -140,11 +140,11 @@ type File struct{ Kind, Path string }
 
 func (f File) Args(tree string) ([]string, error) {
 	if !filepath.IsLocal(f.Path) || strings.HasPrefix(f.Path, "-") || !book.Clean(f.Path) {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	p := filepath.Join(tree, f.Path)
 	if real, e := filepath.EvalSymlinks(p); e != nil || real != p {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	switch f.Kind {
 	case "node":
@@ -170,6 +170,6 @@ func (f File) Args(tree string) ([]string, error) {
 			}
 		}
 	}
-	return nil, book.Denied
+	return nil, book.ErrDenied
 }
 func Passed(c book.Check) bool { return c.Passed > 0 && c.Failed == 0 && c.Exit == 0 }

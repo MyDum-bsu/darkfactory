@@ -278,7 +278,7 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		var schema int
 		if !r.Next() || r.Scan(&schema) != nil {
 			r.Close()
-			return s, "", Denied
+			return s, "", ErrDenied
 		}
 		r.Close()
 		if b.schema == schema {
@@ -312,7 +312,8 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		if e = json.Unmarshal(p, &delta); e != nil {
 			return s, "", e
 		}
-		for id, t := range delta.Tasks {
+		for _, id := range slices.Sorted(maps.Keys(delta.Tasks)) {
+			t := delta.Tasks[id]
 			if s.Tasks[id].Status != t.Status {
 				s.Changes = append(s.Changes, Transition{id, t.Status, m.At})
 			}
@@ -431,7 +432,7 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 		return e
 	}
 	if x.invalid {
-		return Denied
+		return ErrDenied
 	}
 	p, e := json.Marshal(x.patch)
 	if e != nil {

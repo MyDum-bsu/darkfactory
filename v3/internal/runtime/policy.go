@@ -23,17 +23,17 @@ func Route(seats []Seat, quota map[string]int, except ...string) (Seat, error) {
 			return s, nil
 		}
 	}
-	return Seat{}, book.Denied
+	return Seat{}, book.ErrDenied
 }
 func Effort(stack, exception, field string) (string, error) {
 	if !slices.Contains([]string{"go", "rust", "react19"}, stack) {
 		if stack != "python" || !strings.HasPrefix(exception, "ML_DSP_EXCEPTION:") || !slices.Contains([]string{"NumPy", "SciPy", "PyTorch", "SymPy", "Telethon", "existing ML core"}, strings.TrimSpace(strings.TrimPrefix(exception, "ML_DSP_EXCEPTION:"))) {
-			return "", book.Denied
+			return "", book.ErrDenied
 		}
 	}
 	e := map[string]string{"brownfield": "medium", "bluefield": "high", "greenfield": "persistent"}[field]
 	if e == "" {
-		return "", book.Denied
+		return "", book.ErrDenied
 	}
 	return e, nil
 }
@@ -50,11 +50,11 @@ func Space(path, repo, id, name, pin string) (string, error) {
 	}
 	b, e := os.ReadFile(path)
 	if e != nil || json.Unmarshal(b, &doc) != nil {
-		return "", book.Denied
+		return "", book.ErrDenied
 	}
 	abs, e := filepath.EvalSymlinks(repo)
 	if e != nil || !filepath.IsAbs(abs) || name == "" {
-		return "", book.Denied
+		return "", book.ErrDenied
 	}
 	found := ""
 	for _, v := range doc.App.Value.Spaces {
@@ -63,7 +63,7 @@ func Space(path, repo, id, name, pin string) (string, error) {
 			continue
 		}
 		if found != "" || dir != abs || v.Name != name || v.ID == "" || v.Repo != "" && v.Repo != id || pin != "" && pin != v.ID {
-			return "", book.Denied
+			return "", book.ErrDenied
 		}
 		found = v.ID
 	}
@@ -74,7 +74,7 @@ func Space(path, repo, id, name, pin string) (string, error) {
 		}
 	}
 	if found == "" || count != 1 {
-		return "", book.Denied
+		return "", book.ErrDenied
 	}
 	return found, nil
 }
@@ -92,21 +92,21 @@ func Trust(home, tree string) error {
 	real, e := filepath.EvalSymlinks(tree)
 	info, statErr := os.Stat(tree)
 	if statErr != nil || !info.IsDir() || e != nil || real != tree || !filepath.IsAbs(real) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if d, _ := filepath.EvalSymlinks(dir); d != dir {
-		return book.Denied
+		return book.ErrDenied
 	}
 	b, e := os.ReadFile(path)
 	if e != nil && !os.IsNotExist(e) {
 		return e
 	}
 	if f, e := os.Lstat(path); e == nil && !f.Mode().IsRegular() {
-		return book.Denied
+		return book.ErrDenied
 	}
 	var root map[string]any
 	if toml.Unmarshal(b, &root) != nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if root == nil {
 		root = map[string]any{}
@@ -120,11 +120,11 @@ func Trust(home, tree string) error {
 	}
 	p := sub(root, "projects")
 	if p == nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	m := sub(p, tree)
 	if m == nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	m["trust_level"] = "trusted"
 	b, e = toml.Marshal(root)

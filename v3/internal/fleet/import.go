@@ -35,7 +35,7 @@ type Source func(string, string) ([]Message, error)
 func Board(endpoint, channel string) ([]Message, error) {
 	u, e := url.Parse(endpoint)
 	if e != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !regexp.MustCompile(`^[a-z0-9][a-z0-9/-]*$`).MatchString(channel) {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	var out []Message
 	after := ""
@@ -53,7 +53,7 @@ func Board(endpoint, channel string) ([]Message, error) {
 			Cursor string
 		}
 		if e != nil || json.Unmarshal(b, &page) != nil || page.Tasks == nil {
-			return nil, book.Denied
+			return nil, book.ErrDenied
 		}
 		if len(page.Tasks) == 0 {
 			return out, nil
@@ -61,7 +61,7 @@ func Board(endpoint, channel string) ([]Message, error) {
 		for _, row := range page.Tasks {
 			m := row.Message
 			if m.Channel != channel || m.ID == "" || seen[m.ID] {
-				return nil, book.Denied
+				return nil, book.ErrDenied
 			}
 			seen[m.ID] = true
 			out = append(out, m)
@@ -70,11 +70,11 @@ func Board(endpoint, channel string) ([]Message, error) {
 			return out, nil
 		}
 		if after == page.Cursor {
-			return nil, book.Denied
+			return nil, book.ErrDenied
 		}
 		after = page.Cursor
 	}
-	return nil, book.Denied
+	return nil, book.ErrDenied
 }
 
 type Import struct {
@@ -88,7 +88,7 @@ func Load(path, docs string, source Source) (Import, error) {
 	i.Rows = map[string][]Message{}
 	b, e := os.ReadFile(path)
 	if e != nil || yaml.Unmarshal(b, &doc) != nil || len(doc.Projects) == 0 {
-		return i, book.Denied
+		return i, book.ErrDenied
 	}
 	for n, v := range doc.Projects {
 		var p struct {
@@ -96,18 +96,18 @@ func Load(path, docs string, source Source) (Import, error) {
 			Route             struct{ RepoID, HerdrSpaceID, Base string }
 		}
 		if !filepath.IsAbs(v.Policy) || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(v.Repo) {
-			return i, book.Denied
+			return i, book.ErrDenied
 		}
 		b, e = os.ReadFile(v.Policy)
 		if e != nil || json.Unmarshal(b, &p) != nil || v.Repo != p.Route.RepoID || p.Channel != v.Channel {
-			return i, book.Denied
+			return i, book.ErrDenied
 		}
 		space, e := runtime.Space(docs, v.Dir, v.Repo, v.Space, p.Route.HerdrSpaceID)
 		if e != nil {
 			return i, e
 		}
 		if _, ok := i.Rows[v.Repo]; ok {
-			return i, book.Denied
+			return i, book.ErrDenied
 		}
 		i.Projects = append(i.Projects, book.Project{ID: v.Repo, Name: v.Repo, Rank: n + 1, Channel: v.Channel, Space: space, Base: p.Route.Base, Slots: 1})
 		i.Rows[v.Repo] = nil

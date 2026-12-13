@@ -130,7 +130,7 @@ func Tick(x *book.Tx, l Limits, actual string) (book.Lease, error) {
 		}
 	}
 	if actual != "" && !valid {
-		return book.Lease{}, book.Denied
+		return book.Lease{}, book.ErrDenied
 	}
 	q.Chosen = cmp.Or(actual, q.Expected)
 	x.Put(q)
@@ -147,7 +147,7 @@ func Tick(x *book.Tx, l Limits, actual string) (book.Lease, error) {
 func Renew(x *book.Tx, l book.Lease, finish bool) error {
 	v := x.Leases[l.ID]
 	if v.Token == "" || v.Token != l.Token || v.Until <= x.At {
-		return book.Denied
+		return book.ErrDenied
 	}
 	v.Until = x.At + 30000
 	if finish {

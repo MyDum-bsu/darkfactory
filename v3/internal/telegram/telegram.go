@@ -84,13 +84,13 @@ func (c Config) Valid() bool {
 }
 func (c Bridge) Receive(ctx context.Context, u Update) error {
 	if !c.Valid() || u.Chat != c.Chat || u.Owner != c.Owner || u.ID < 1 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if u.Topic == c.Intake && u.Callback == "" {
 		text := u.Text
 		if u.Voice != "" {
 			if c.Transcribe == nil {
-				return book.Denied
+				return book.ErrDenied
 			}
 			var e error
 			text, e = c.Transcribe(ctx, u.Voice)
@@ -104,20 +104,20 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 		})
 	}
 	if u.Topic != c.NeedsYou {
-		return book.Denied
+		return book.ErrDenied
 	}
 	parts := strings.Split(u.Callback, ":")
 	if len(parts) != 3 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	n, e := strconv.Atoi(parts[2])
 	if e != nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	return c.B.Change(0, "answer", func(x *book.Tx) error {
 		q := x.Questions[parts[0]]
 		if n < 0 || n >= len(q.Options) || q.Project != c.Project {
-			return book.Denied
+			return book.ErrDenied
 		}
 		return x.Answer(q.ID, parts[1], n, q.Options[n].Text, false)
 	})
@@ -127,7 +127,7 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 func (c Bridge) Posts(after int64) ([]Post, int64, error) {
 	s, e := c.B.View(0)
 	if e != nil || !c.Valid() {
-		return nil, after, book.Denied
+		return nil, after, book.ErrDenied
 	}
 	var out []Post
 	latest := after

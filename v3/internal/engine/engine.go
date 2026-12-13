@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,17 +39,17 @@ type Engine struct {
 
 func (e *Engine) Validate() error {
 	if len(e.Seats) == 0 || len(e.Files) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" || e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	for _, s := range e.Seats {
 		if !s.Valid() {
-			return book.Denied
+			return book.ErrDenied
 		}
 	}
 	for _, dir := range []string{e.Home, e.Repo, e.Root} {
 		real, err := filepath.EvalSymlinks(dir)
 		if err != nil || dir != real || !filepath.IsAbs(dir) {
-			return book.Denied
+			return book.ErrDenied
 		}
 	}
 	return nil
@@ -90,11 +91,12 @@ func (e *Engine) Tick(ctx context.Context) error {
 	var leases []book.Lease
 	err = e.B.Change(0, "tick", func(x *book.Tx) error {
 		if e.Defaults {
-			if err := x.Defaults(); err != nil {
+			if err := x.Defaults(e.Project); err != nil {
 				return err
 			}
 		}
-		for _, r := range x.Requests {
+		for _, k := range slices.Sorted(maps.Keys(x.Requests)) {
+			r := x.Requests[k]
 			if r.Project == e.Project && r.Status == "intake" && r.Source != "board" {
 				id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 				x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: "high", SHA: main, Release: "not_required"})
@@ -110,11 +112,14 @@ func (e *Engine) Tick(ctx context.Context) error {
 	for range limits.Slots {
 		var l book.Lease
 		err = e.B.Change(0, "dispatch", func(x *book.Tx) error {
-			// Each controller enrolls a single repository; other projects remain visible but fenced.
-			for k, t := range x.Tasks {
-				if t.Project != e.Project {
-					t.Source = "shadow"
-					x.Tasks[k] = t
+			// A controller may claim only the global winner. Yield to the enrolled peer otherwise.
+			for _, row := range scheduler.Rank(x.State, limits) {
+				if row.Blocked == "" {
+					if x.Tasks[row.ID].Project != e.Project {
+						x.Put(book.Queue{ID: fmt.Sprint(x.At), At: x.At, Rows: scheduler.Rank(x.State, limits), Free: limits.FreeMiB, Slots: limits.Slots, Quota: limits.Quota, SlotMiB: limits.SlotMiB, Killed: limits.Killed})
+						return nil
+					}
+					break
 				}
 			}
 			var err error
@@ -163,7 +168,7 @@ func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) erro
 }
 func (a *attempt) fence() error {
 	if a.ctx.Err() != nil || a.stopped() {
-		return book.Denied
+		return book.ErrDenied
 	}
 	return a.change("heartbeat", false, func(*book.Tx) error { return nil })
 }
@@ -235,10 +240,10 @@ func (a *attempt) prepare(s book.State) error {
 		}
 	}
 	if a.Publish && a.t.Role == "release" && a.base != main {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if a.t.Role == "recovery" && a.t.Rework == 0 && main != a.t.SHA {
-		return book.Denied
+		return book.ErrDenied
 	}
 	tree := filepath.Join(a.Root, a.t.ID)
 	if a.t.Worktree == "" {
@@ -249,7 +254,7 @@ func (a *attempt) prepare(s book.State) error {
 			d := s.Tasks[dep]
 			if d.Role != "teamlead" {
 				if !release.SHA.MatchString(d.SHA) {
-					return book.Denied
+					return book.ErrDenied
 				}
 				if _, err = runtime.Git(tree, "merge", "--no-edit", d.SHA); err != nil {
 					return err
@@ -263,7 +268,7 @@ func (a *attempt) prepare(s book.State) error {
 		}
 	}
 	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	return a.change("prepared", false, func(x *book.Tx) error { x.Put(a.t); return nil })
 }
@@ -290,7 +295,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			}
 		} else if seat.Provider == "codex" {
 			if !a.TrustCodex || runtime.Trust(a.Home, job.Tree) != nil {
-				return r, result, f, book.Denied
+				return r, result, f, book.ErrDenied
 			}
 		}
 		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Tab: id, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
@@ -387,7 +392,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			continue
 		}
 		if r.Status != "ok" && f.ID == "" {
-			return r, result, f, book.Denied
+			return r, result, f, book.ErrDenied
 		}
 		return r, result, f, nil
 	}
@@ -395,14 +400,14 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 }
 func (a *attempt) plan(steps []runtime.Step) error {
 	if len(steps) == 0 || len(steps) > 64 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	return a.change("planned", true, func(x *book.Tx) error {
 		ids := []string{}
 		for i, step := range steps {
 			eff, err := runtime.Effort(step.Stack, step.Exception, step.Field)
 			if err != nil || !book.Clean(step.Title) || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
-				return book.Denied
+				return book.ErrDenied
 			}
 			deps := []string{a.t.ID}
 			if len(step.Deps) > 0 {
@@ -410,7 +415,7 @@ func (a *attempt) plan(steps []runtime.Step) error {
 			}
 			for _, d := range step.Deps {
 				if d < 0 || d >= i {
-					return book.Denied
+					return book.ErrDenied
 				}
 				deps = append(deps, ids[d])
 			}
@@ -438,7 +443,7 @@ func (a *attempt) execute(s book.State) error {
 			return err
 		}
 		if r.Verdict != "DONE" {
-			return book.Denied
+			return book.ErrDenied
 		}
 		return a.plan(out.Steps)
 	}
@@ -447,7 +452,7 @@ func (a *attempt) execute(s book.State) error {
 		return err
 	}
 	if w.Verdict != "DONE" || !runtime.Hygiene(a.t.Worktree, a.main, w.SHA) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	p := book.Proof{Task: a.t.ID, Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.Files)}
 	var checks []string
@@ -457,7 +462,7 @@ func (a *attempt) execute(s book.State) error {
 			return err
 		}
 		if r.Verdict != "DONE" {
-			return book.Denied
+			return book.ErrDenied
 		}
 		if !verify.Passed(f) {
 			return a.retry("P1 " + file.Path + ": " + f.Failure)
@@ -481,11 +486,11 @@ func (a *attempt) execute(s book.State) error {
 		return a.retry(c.Error)
 	}
 	if c.Verdict != "APPROVE" {
-		return book.Denied
+		return book.ErrDenied
 	}
 	s, err = a.B.View(0)
 	if err != nil || !release.Green(s, p) || !runtime.Hygiene(a.t.Worktree, a.main, p.SHA) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if a.t.Role == "worker" || !a.Publish {
 		return a.change("accepted", true, func(x *book.Tx) error {

@@ -8,7 +8,7 @@ import (
 	"sync"
 )
 
-var Denied = errors.New("invalid or stale binding")
+var ErrDenied = errors.New("invalid or stale binding")
 var private = sync.OnceValue(func() *regexp.Regexp {
 	return regexp.MustCompile(`(?i)([\w.+-]+@[\w.-]+\.[a-z]{2,}|-----BEGIN [^-]*PRIVATE KEY|(?:password|passwd|api[-_]?key|authorization|secret|token)["']?\s*[:=]\s*["']?[^\s]{6,}|bearer\s+\S{5,}|(?:sk-|gh[pousr]_|AKIA|AIza)[\w-]{10,}|\b\d{7,}:[\w-]{20,}|/(home|Users)/[^/ ]+|(?:\+\d[ ()-]*)?(?:\d[ ()-]*){10,15}\b)`)
 })
@@ -19,7 +19,7 @@ func Clean(text string) bool {
 }
 func (x *Tx) Intake(project, text, outcome, source string, priority int) (Request, error) {
 	if x.Projects[project].ID == "" || !Clean(text) || !Clean(outcome) || priority < 1 || priority > 5 {
-		return Request{}, Denied
+		return Request{}, ErrDenied
 	}
 	if source != "" {
 		for _, r := range x.Requests {
@@ -38,11 +38,11 @@ func (x *Tx) Intake(project, text, outcome, source string, priority int) (Reques
 // Only the typed local scheduling preference is eligible. No free text is authority.
 func (x *Tx) Ask(t Task, kind, text string, enrolled bool) error {
 	if t.ID == "" || t.SHA == "" || x.Tasks[t.ID].SHA != t.SHA || x.Tasks[t.ID].Project != t.Project || !Clean(text) {
-		return Denied
+		return ErrDenied
 	}
 	for _, q := range x.Questions {
 		if q.Task == t.ID && q.Status == "open" {
-			return Denied
+			return ErrDenied
 		}
 	}
 	q := Question{ID: fmt.Sprintf("Q%d", len(x.Questions)+1), Task: t.ID, Project: t.Project, Kind: kind, Text: text, SHA: t.SHA, Status: "open", At: x.At, Options: []Option{{"Оставить на паузе", true}, {"Остановить задачу", false}}}
@@ -66,13 +66,13 @@ func (x *Tx) Answer(id, sha string, choice int, reason string, auto bool) error 
 	q := x.Questions[id]
 	t := x.Tasks[q.Task]
 	if q.Status != "open" || t.Status != "waiting_owner" || q.SHA != sha || sha == "" || t.SHA != sha || choice < 0 || choice >= len(q.Options) || !Clean(reason) {
-		return Denied
+		return ErrDenied
 	}
 	d := Decision{ID: fmt.Sprintf("D%d", len(x.Decisions)+1), Task: t.ID, SHA: sha, Question: id, Choice: choice, Reason: reason, At: x.At, Actor: "owner"}
 	q.Status = "answered"
 	if auto {
 		if q.Kind != "timer" || !q.Reversible || q.Auto == nil || *q.Auto > x.At || choice != 0 {
-			return Denied
+			return ErrDenied
 		}
 		d.Actor = "default"
 		q.Status = "auto_accepted"
@@ -96,9 +96,9 @@ func (x *Tx) Answer(id, sha string, choice int, reason string, auto bool) error 
 	x.Put(d)
 	return nil
 }
-func (x *Tx) Defaults() error {
+func (x *Tx) Defaults(project string) error {
 	for _, q := range x.Questions {
-		if q.Status == "open" && q.Auto != nil && *q.Auto <= x.At {
+		if q.Project == project && q.Status == "open" && q.Auto != nil && *q.Auto <= x.At {
 			if e := x.Answer(q.ID, q.SHA, 0, q.Options[0].Text, true); e != nil {
 				return e
 			}

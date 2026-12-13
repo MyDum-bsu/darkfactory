@@ -3,10 +3,7 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
-	"os"
 	"path/filepath"
-	"strconv"
-	"syscall"
 	"time"
 )
 
@@ -23,16 +20,10 @@ func (e *Engine) Reconcile(spool string) error {
 			path := filepath.Join(spool, l.Run)
 			out, err := runtime.Receipt(path)
 			if err != nil {
-				if raw, readErr := os.ReadFile(path + ".pid"); readErr == nil {
-					pid, parseErr := strconv.Atoi(string(raw))
-					if parseErr != nil || pid < 1 {
-						return book.Denied
-					}
-					if syscall.Kill(pid, 0) == nil {
-						l.Until = x.At + 30000
-						x.Put(l)
-						continue
-					}
+				if r.ID != "" && runtime.Live(spool, r.ID) {
+					l.Until = x.At + 30000
+					x.Put(l)
+					continue
 				}
 				if l.Until > time.Now().UnixMilli() {
 					continue

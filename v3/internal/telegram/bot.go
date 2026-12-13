@@ -56,13 +56,13 @@ func (t bot) call(ctx context.Context, method string, payload any) ([]event, err
 	}
 	req, e := http.NewRequestWithContext(ctx, "POST", "https://api.telegram.org/bot"+string(t)+"/"+method, bytes.NewReader(b))
 	if e != nil {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return book.Denied }}
+	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }}
 	res, e := client.Do(req)
 	if e != nil {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	defer res.Body.Close()
 	var response struct {
@@ -70,23 +70,23 @@ func (t bot) call(ctx context.Context, method string, payload any) ([]event, err
 		Result json.RawMessage
 	}
 	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&response) != nil || !response.Ok {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	var updates []event
 	if method == "getUpdates" && json.Unmarshal(response.Result, &updates) != nil {
-		return nil, book.Denied
+		return nil, book.ErrDenied
 	}
 	return updates, nil
 }
 func Serve(ctx context.Context, c Bridge, asr string) error {
 	token := bot(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	if !c.Valid() || !regexp.MustCompile(`^[1-9][0-9]*:[\w-]+$`).MatchString(string(token)) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	if filepath.IsAbs(asr) {
 		c.Transcribe = func(ctx context.Context, id string) (string, error) {
 			if !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(id) {
-				return "", book.Denied
+				return "", book.ErrDenied
 			}
 			ctx, cancel := context.WithTimeout(ctx, time.Minute)
 			defer cancel()
@@ -115,7 +115,7 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 		for _, v := range updates {
 			u := v.update()
 			if u.Owner == c.Owner && u.Chat == c.Chat && (u.Topic == c.Intake || u.Topic == c.NeedsYou && u.Callback != "") {
-				if e = c.Receive(ctx, u); e != nil && e != book.Denied {
+				if e = c.Receive(ctx, u); e != nil && e != book.ErrDenied {
 					return e
 				}
 			}

@@ -1,7 +1,7 @@
 package telemetry
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,8 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,23 +31,23 @@ var validID = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`
 func Accept(b *book.Book, keys map[string]string, body []byte, sig string, now int64) error {
 	var v book.Sample
 	if json.Unmarshal(body, &v) != nil {
-		return book.Denied
+		return book.ErrDenied
 	}
 	key := keys[v.Machine]
 	pct := func(n float64) bool { return n >= 0 && n <= 100 }
 	if len(key) < 32 || !hmac.Equal([]byte(sig), []byte(Sign(key, body))) || !validID().MatchString(v.Machine) || !validID().MatchString(v.Role) || v.At < now-30000 || v.At > now || v.Total <= 0 || v.Heartbeat < 0 || v.Other > v.CPU || v.Heartbeat > now || !pct(v.CPU) || !pct(v.Disk) || !pct(v.Other) || v.Free < 0 || v.Free > v.Total || v.Load < 0 {
-		return book.Denied
+		return book.ErrDenied
 	}
 	return b.Change(0, "sample", func(x *book.Tx) error {
 		for _, p := range x.Samples {
 			if p.Machine == v.Machine && p.At >= v.At {
-				return book.Denied
+				return book.ErrDenied
 			}
 		}
 		for id, u := range v.Runs {
 			r := x.Runs[id]
 			if r.Machine != v.Machine || r.Start > v.At || r.End != 0 && r.End <= v.At || !pct(u.CPU) || u.MiB < 0 {
-				return book.Denied
+				return book.ErrDenied
 			}
 		}
 		v.ID = fmt.Sprintf("%s:%d", v.Machine, v.At)
@@ -58,36 +56,73 @@ func Accept(b *book.Book, keys map[string]string, body []byte, sig string, now i
 	})
 }
 func Endpoint(raw string) bool {
-	u, e := url.Parse(raw)
-	if e != nil {
-		return false
-	}
-	port, err := strconv.Atoi(u.Port())
-	return err == nil && port > 0 && port <= 65535 && u.Scheme == "http" && u.Hostname() == "127.0.0.1" && u.Port() != "" && u.User == nil && u.RequestURI() == "/api/sample" && u.Fragment == ""
+	p := strings.TrimSuffix(strings.TrimPrefix(raw, "http://127.0.0.1:"), "/api/sample")
+	port, err := strconv.Atoi(p)
+	return err == nil && port > 0 && port <= 65535 && raw == "http://127.0.0.1:"+strconv.Itoa(port)+"/api/sample"
 }
 func Send(ctx context.Context, endpoint, key string, v book.Sample) error {
 	if !Endpoint(endpoint) || len(key) < 32 {
-		return book.Denied
+		return book.ErrDenied
 	}
-	b, e := json.Marshal(v)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Avoid reflection and DNS on the memory-constrained agent. Only ASCII identifiers cross this wire.
+	idOK := func(v string) bool {
+		return len(v) > 0 && len(v) <= 64 && strings.Trim(v, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == ""
+	}
+	if !idOK(v.Machine) || !idOK(v.Role) {
+		return book.ErrDenied
+	}
+	b := fmt.Appendf(nil, `{"Machine":%q,"Role":%q,"At":%d,"Heartbeat":%d,"Online":%t,"Total":%d,"Free":%d,"CPU":%.5f,"Load":%.5f,"Disk":%.5f,"Other":%.5f,"Runs":{`, v.Machine, v.Role, v.At, v.Heartbeat, v.Online, v.Total, v.Free, v.CPU, v.Load, v.Disk, v.Other)
+	for id, u := range v.Runs {
+		if !idOK(id) {
+			return book.ErrDenied
+		}
+		if b[len(b)-1] != '{' {
+			b = append(b, ',')
+		}
+		b = fmt.Appendf(b, `%q:{"CPU":%.5f,"MiB":%d}`, id, u.CPU, u.MiB)
+	}
+	b = append(b, '}', '}')
+	// Single Linux loopback socket. No proxy inheritance, redirects, DNS or transport pool.
+	host := strings.TrimSuffix(strings.TrimPrefix(endpoint, "http://"), "/api/sample")
+	port, _ := strconv.Atoi(strings.TrimPrefix(host, "127.0.0.1:"))
+	fd, e := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if e != nil {
 		return e
 	}
-	u, _ := url.Parse(endpoint)
-	dialer := net.Dialer{Timeout: 3 * time.Second}
-	conn, e := dialer.DialContext(ctx, "tcp4", u.Host)
-	if e != nil {
+	defer syscall.Close(fd)
+	for _, opt := range []int{syscall.SO_SNDTIMEO, syscall.SO_RCVTIMEO} {
+		if e = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, opt, &syscall.Timeval{Sec: 3}); e != nil {
+			return e
+		}
+	}
+	if e = syscall.Connect(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); e != nil {
 		return e
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	_, e = fmt.Fprintf(conn, "POST /api/sample HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Type: application/json\r\nX-Signature: %s\r\nContent-Length: %d\r\n\r\n%s", u.Host, Sign(key, b), len(b), b)
-	if e != nil {
-		return e
+	header := "POST /api/sample HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\nContent-Type: application/json\r\nX-Signature: " + Sign(key, b) + "\r\nContent-Length: " + strconv.Itoa(len(b)) + "\r\n\r\n"
+	payload := append([]byte(header), b...)
+	for len(payload) > 0 {
+		n, e := syscall.Write(fd, payload)
+		if e != nil {
+			return e
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		payload = payload[n:]
 	}
-	status, e := bufio.NewReader(io.LimitReader(conn, 1024)).ReadString('\n')
-	if e != nil || !strings.HasPrefix(status, "HTTP/1.1 204 ") {
-		return book.Denied
+	var status [13]byte
+	for n := 0; n < len(status); {
+		k, e := syscall.Read(fd, status[n:])
+		if e != nil || k == 0 {
+			return book.ErrDenied
+		}
+		n += k
+	}
+	if !bytes.Equal(status[:], []byte("HTTP/1.1 204 ")) {
+		return book.ErrDenied
 	}
 	return nil
 }
@@ -134,7 +169,15 @@ type Sampler struct {
 func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (book.Sample, bool) {
 	v := book.Sample{Machine: host, Role: role, Online: true, Heartbeat: heartbeat, At: time.Now().UnixMilli(), Runs: map[string]book.Usage{}}
 	v.Total, v.Free = Memory()
-	stat := strings.Fields(read("/proc/stat"))
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return v, false
+	}
+	var buf [512]byte
+	n, _ := f.Read(buf[:])
+	f.Close()
+	first, _, _ := strings.Cut(string(buf[:n]), "\n")
+	stat := strings.Fields(first)
 	load := strings.Fields(read("/proc/loadavg"))
 	var disk syscall.Statfs_t
 	if len(stat) < 9 || len(load) < 1 || syscall.Statfs(dir, &disk) != nil || disk.Blocks == 0 || v.Total == 0 {
@@ -160,34 +203,34 @@ func (s *Sampler) Scan(host, role, dir string, heartbeat int64) (book.Sample, bo
 		roots[read(path)] = strings.TrimSuffix(filepath.Base(path), ".pid")
 	}
 	ticks := map[string]int64{}
-	if len(roots) > 0 {
-		procs, _ := filepath.Glob("/proc/[0-9]*/stat")
-		proc := map[string][]string{}
-		for _, path := range procs {
-			raw := read(path)
-			f := strings.Fields(raw[strings.LastIndex(raw, ")")+1:])
-			if len(f) >= 22 {
-				proc[filepath.Base(filepath.Dir(path))] = f
+	seen := map[string]bool{}
+	for root, id := range roots {
+		queue := []string{root}
+		for len(queue) > 0 {
+			pid := queue[0]
+			queue = queue[1:]
+			if seen[pid] || number(pid) <= 0 || pid != root && roots[pid] != "" {
+				continue
 			}
-		}
-		for pid, f := range proc {
-			key := pid + ":" + f[19]
-			ticks[key] = number(f[11]) + number(f[12])
-			for range 128 {
-				if id := roots[pid]; id != "" {
-					u := v.Runs[id]
-					if prev, ok := s.ticks[key]; ready && ok {
-						u.CPU += 100 * float64(ticks[key]-prev) / float64(dt)
-					}
-					u.MiB += number(f[21]) * int64(os.Getpagesize()) >> 20
-					v.Runs[id] = u
-					break
-				}
-				p := proc[pid]
-				if p == nil {
-					break
-				}
-				pid = p[1]
+			seen[pid] = true
+			dir := "/proc/" + pid
+			raw := read(dir + "/stat")
+			fields := strings.Fields(raw[strings.LastIndex(raw, ")")+1:])
+			if len(fields) < 22 {
+				continue
+			}
+			key := pid + ":" + fields[19]
+			ticks[key] = number(fields[11]) + number(fields[12])
+			u := v.Runs[id]
+			if prev, ok := s.ticks[key]; ready && ok {
+				u.CPU += 100 * float64(ticks[key]-prev) / float64(dt)
+			}
+			u.MiB += number(fields[21]) * int64(os.Getpagesize()) >> 20
+			v.Runs[id] = u
+			threads, _ := os.ReadDir(dir + "/task")
+			for _, thread := range threads {
+				children := read(dir + "/task/" + thread.Name() + "/children")
+				queue = append(queue, strings.Fields(children)...)
 			}
 		}
 	}

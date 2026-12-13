@@ -64,14 +64,14 @@ type Transport interface {
 func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Transport, fence func() error) (book.Proof, error) {
 	t := s.Tasks[p.Task]
 	if (t.Role != "release" && t.Role != "recovery") || !Allowed(t.Project) || !s.Projects[t.Project].Push || !Green(s, p) || !SHA.MatchString(p.Base) || tr == nil || !runtime.Clean(repo, p.Main) || !runtime.Hygiene(t.Worktree, p.Main, p.SHA) {
-		return p, book.Denied
+		return p, book.ErrDenied
 	}
 	branch, e := runtime.Git(repo, "branch", "--show-current")
 	if e != nil || branch != "main" || fence() != nil {
-		return p, book.Denied
+		return p, book.ErrDenied
 	}
 	if _, e = runtime.Git(repo, "merge", "--ff-only", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {
-		return p, book.Denied
+		return p, book.ErrDenied
 	}
 	p.Merge = p.SHA
 	for _, stage := range []struct {
@@ -79,7 +79,7 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		dest *string
 	}{{"push", &p.Push}, {"ci", &p.CI}, {"deploy", &p.Deploy}, {"smoke", &p.Smoke}} {
 		if fence() != nil || !runtime.Clean(repo, p.SHA) {
-			return p, book.Denied
+			return p, book.ErrDenied
 		}
 		got, e := tr.Step(ctx, stage.name, p.SHA)
 		if e != nil || got != p.SHA {
@@ -94,7 +94,7 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		*stage.dest = got
 	}
 	if !runtime.Clean(repo, p.SHA) {
-		return p, book.Denied
+		return p, book.ErrDenied
 	}
 	return p, nil
 }
@@ -103,7 +103,7 @@ func Record(x *book.Tx, p book.Proof) error {
 	p.At = x.At
 	p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
 	if !Green(x.State, p) {
-		return book.Denied
+		return book.ErrDenied
 	}
 	x.Put(p)
 	if Verified(x.State, p) {

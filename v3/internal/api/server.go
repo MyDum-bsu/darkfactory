@@ -38,6 +38,7 @@ type Snapshot struct {
 	Hosts       map[string]*book.Sample
 	Diagnostics diagnostics.Report
 	Writable    bool
+	Demo        bool
 }
 
 func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
@@ -215,7 +216,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return x.Answer(input.ID, input.SHA, *input.Choice, input.Reason, false)
 				}
 			}
-			return book.Denied
+			return book.ErrDenied
 		})
 		if err != nil {
 			deny()
@@ -288,6 +289,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/state":
 		v := Project(state, at, from, demoMode, mini)
 		v.Writable = writable
+		v.Demo = demoMode
 		json.NewEncoder(w).Encode(v)
 	case "/api/snapshot":
 		if mini {
