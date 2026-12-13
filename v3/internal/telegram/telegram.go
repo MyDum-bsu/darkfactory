@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/release"
 	"df3/internal/strict"
 	"encoding/hex"
@@ -54,6 +55,9 @@ type Update struct {
 	Text, Voice, Callback  string
 }
 type Config struct {
+	TopicProjects                                           map[int64]string  `yaml:"topic_projects"`
+	CommitBases                                             map[string]string `yaml:"commit_bases"`
+	CockpitMessage                                          int64             `yaml:"cockpit_message_id"`
 	Projects                                                []string
 	Owner, Chat, Intake, Cockpit, NeedsYou, Shipped, Alerts int64
 	Project                                                 string
@@ -91,9 +95,35 @@ func (c Config) Valid() bool {
 		}
 		ids[p] = true
 	}
-	return c.Owner > 0 && c.Chat != 0 && valid.MatchString(c.Project)
+	for topic, p := range c.TopicProjects {
+		if topic <= 0 || seen[topic] || !valid.MatchString(p) {
+			return false
+		}
+	}
+	for p, base := range c.CommitBases {
+		if !c.allows(p) || !release.Allowed(p) || !commitURL.MatchString(base) || strings.Contains(base, "..") || !book.Clean(base) {
+			return false
+		}
+	}
+	return c.CockpitMessage >= 0 && c.Owner > 0 && c.Chat != 0 && valid.MatchString(c.Project)
 }
-func (c Config) allows(p string) bool { return p == c.Project || slices.Contains(c.Projects, p) }
+
+var commitURL = regexp.MustCompile(`^https://[a-zA-Z0-9.-]+(?:/[a-zA-Z0-9._-]+)+/?$`)
+
+func (c Config) allows(p string) bool {
+	if p == "" {
+		return false
+	}
+	if p == c.Project || slices.Contains(c.Projects, p) {
+		return true
+	}
+	for _, id := range c.TopicProjects {
+		if p == id {
+			return true
+		}
+	}
+	return false
+}
 func (c Config) route(raw string) (string, error) {
 	text := strings.TrimSpace(raw)
 	if !strings.HasPrefix(text, "[") {
@@ -115,7 +145,8 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 	if !c.Valid() || u.Chat != c.Chat || u.Owner != c.Owner || u.ID < 1 {
 		return book.ErrDenied
 	}
-	if u.Topic == c.Intake && u.Callback == "" {
+	dedicated := c.TopicProjects[u.Topic]
+	if (u.Topic == c.Intake || dedicated != "") && u.Callback == "" {
 		text := u.Text
 		if u.Voice != "" {
 			if c.Transcribe == nil {
@@ -130,6 +161,12 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 		project, err := c.route(text)
 		if err != nil {
 			return err
+		}
+		if dedicated != "" {
+			if strings.HasPrefix(strings.TrimSpace(text), "[") && project != dedicated {
+				return book.ErrDenied
+			}
+			project = dedicated
 		}
 		return c.B.Change(0, "intake", func(x *book.Tx) error {
 			r, e := x.Intake(project, text, text, fmt.Sprintf("%s:%d", c.source(), u.ID), 3)
@@ -159,12 +196,15 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 	})
 }
 
-// A nil cursor starts at the tail. Acknowledge only after delivery.
+// A negative cursor starts at the tail. Acknowledge only after delivery.
 func (c Bridge) Posts(after int64) ([]Post, int64, error) {
 	s, e := c.B.View(0)
 	if e != nil || !c.Valid() {
 		return nil, after, book.ErrDenied
 	}
+	return c.posts(s, after)
+}
+func (c Bridge) posts(s book.State, after int64) ([]Post, int64, error) {
 	var out []Post
 	latest := after
 	for _, m := range s.History {
@@ -173,33 +213,24 @@ func (c Bridge) Posts(after int64) ([]Post, int64, error) {
 	if after < 0 || latest == after {
 		return nil, latest, nil
 	}
-	active := map[string]int{}
-	changed := map[string]int64{}
-	for _, t := range s.Tasks {
-		if c.allows(t.Project) && t.Status != "done" && t.Status != "stopped" && t.Status != "failed" {
-			active[t.Project]++
-		}
-	}
-	for _, v := range s.Changes {
-		p := s.Tasks[v.ID].Project
-		if v.At > after && c.allows(p) {
-			changed[p] = max(changed[p], v.At)
-		}
-	}
-	for _, v := range s.Requests {
-		if v.Created > after && c.allows(v.Project) {
-			changed[v.Project] = max(changed[v.Project], v.Created)
-		}
-	}
 	prefix := func(p string) string { return "[" + p + "] " }
-	for p, at := range changed {
-		out = append(out, Post{Fact: fmt.Sprintf("cockpit:%s:%d", p, at), Topic: c.Cockpit, Text: prefix(p) + fmt.Sprintf("В работе и ожидании · %d", active[p])})
+	changed := slices.ContainsFunc(s.Changes, func(v book.Transition) bool { return v.At > after && c.allows(s.Tasks[v.ID].Project) })
+	for _, r := range s.Requests {
+		changed = changed || r.Created > after && c.allows(r.Project)
+	}
+	for _, m := range s.History {
+		changed = changed || m.At > after && (m.Kind == "enroll" || m.Kind == "dispatch")
+	}
+	if changed {
+		if cockpit := c.cockpit(s); cockpit.Topic != 0 && s.Signals[c.panelKey("body")].Ref != cockpit.Fact {
+			out = append(out, cockpit)
+		}
 	}
 	for _, q := range s.Questions {
 		if q.At <= after || q.Status != "open" || !c.allows(q.Project) || s.Tasks[q.Task].Project != q.Project {
 			continue
 		}
-		p := Post{Fact: "question:" + q.ID + ":" + q.SHA, Topic: c.NeedsYou, Text: prefix(q.Project) + q.ID + " · " + q.Text}
+		p := Post{Fact: "question:" + q.ID + ":" + q.SHA, Topic: c.NeedsYou, Text: prefix(q.Project) + q.ID + " · " + fault.Summary(q.Text, 950) + preview(s, q.Task, q.SHA)}
 		for n, o := range q.Options {
 			p.Buttons = append(p.Buttons, Button{o.Text, fmt.Sprintf("%s:%s:%d", q.ID, q.SHA, n)})
 		}
@@ -211,15 +242,31 @@ func (c Bridge) Posts(after int64) ([]Post, int64, error) {
 			continue
 		}
 		if release.Verified(s, p) {
-			out = append(out, Post{Fact: "proof:" + p.ID, Topic: c.Shipped, Text: prefix(project) + "Выпуск подтверждён в книге · " + p.SHA[:7] + " · проверки, приёмка и дымовой тест пройдены"})
-		} else {
-			out = append(out, Post{Fact: "proof:" + p.ID, Topic: c.Alerts, Text: prefix(project) + "Сбой выпуска · " + p.Task})
+			out = append(out, c.shipped(s, p))
+		} else if p.Failed != "" || p.Merge != "" {
+			out = append(out, Post{Fact: "proof:" + p.ID, Topic: c.Alerts, Text: prefix(project) + "Сбой выпуска · " + p.Task + " · RELEASE_" + strings.ToUpper(fault.Summary(p.Failed, 40))})
 		}
 	}
 	for _, r := range s.Runs {
 		project := s.Tasks[r.Task].Project
 		if r.End > after && c.allows(project) && (r.Limit || r.Status == "timeout" || r.Status == "fail") {
-			out = append(out, Post{Fact: "run:" + r.ID, Topic: c.Alerts, Text: prefix(project) + fmt.Sprintf("Проверьте запуск · %s · попытка %d", r.Task, r.Attempt)})
+			out = append(out, Post{Fact: "run:" + r.ID, Topic: c.Alerts, Text: prefix(project) + strings.TrimSpace(fmt.Sprintf("%s · %s · попытка %d · %s\n%s", r.Task, r.Role, r.Attempt, r.Status, fault.Summary(r.Error, 480)))})
+		}
+	}
+	for id, signal := range s.Signals {
+		if signal.At <= after {
+			continue
+		}
+		switch signal.Kind {
+		case "intake_error":
+			project := strings.TrimPrefix(id, "intake_error:")
+			if c.allows(project) {
+				out = append(out, Post{Fact: fmt.Sprintf("intake:%s:%d", project, signal.At), Topic: c.Alerts, Text: prefix(project) + fault.Summary(signal.Ref, 300)})
+			}
+		case "probe_change":
+			if signal.Ref == "QUOTA_UNAVAILABLE" {
+				out = append(out, Post{Fact: fmt.Sprintf("%s:%d", id, signal.At), Topic: c.Alerts, Text: "QUOTA_UNAVAILABLE · " + strings.TrimPrefix(id, "probe_change:") + " · Проверьте источник квоты и авторизацию подписки"})
+			}
 		}
 	}
 	return out, latest, nil

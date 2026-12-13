@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/strict"
 	"encoding/json"
 	"fmt"
@@ -49,7 +50,7 @@ func (v event) update() Update {
 
 type bot string
 
-func (t bot) call(ctx context.Context, method string, payload any) ([]event, error) {
+func (t bot) call(ctx context.Context, method string, payload any) (json.RawMessage, error) {
 	b, e := json.Marshal(payload)
 	if e != nil {
 		return nil, e
@@ -62,26 +63,29 @@ func (t bot) call(ctx context.Context, method string, payload any) ([]event, err
 	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }}
 	res, e := client.Do(req)
 	if e != nil {
-		return nil, book.ErrDenied
+		return nil, fault.New("TELEGRAM_NETWORK", "Check Telegram connectivity and polling timeout")
 	}
 	defer res.Body.Close()
 	var response struct {
-		Ok     bool
-		Result json.RawMessage
+		Ok          bool
+		Result      json.RawMessage
+		Description string
 	}
-	if res.StatusCode != http.StatusOK || strict.Read(res.Body, 4<<20, &response) != nil || !response.Ok {
-		return nil, book.ErrDenied
+	if strict.Read(res.Body, 4<<20, &response) != nil {
+		return nil, fault.New("TELEGRAM_REPLY", "Expected a valid Telegram response")
 	}
-	var updates []event
-	if method == "getUpdates" && json.Unmarshal(response.Result, &updates) != nil {
-		return nil, book.ErrDenied
+	if res.StatusCode != http.StatusOK || !response.Ok {
+		if res.StatusCode == http.StatusBadRequest && method == "editMessageText" && strings.HasPrefix(response.Description, "Bad Request: message is not modified") {
+			return nil, nil
+		}
+		return nil, fault.New("TELEGRAM_API", fmt.Sprintf("%s returned HTTP %d. Check chat, topic, bot rights and message ID", method, res.StatusCode))
 	}
-	return updates, nil
+	return response.Result, nil
 }
 func Serve(ctx context.Context, c Bridge, asr string) error {
 	token := bot(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	if !c.Valid() || !regexp.MustCompile(`^[1-9][0-9]*:[\w-]+$`).MatchString(string(token)) {
-		return book.ErrDenied
+		return fault.New("TELEGRAM_CONFIG", "Check bot credential, owner, chat, distinct topics and project routes")
 	}
 	if filepath.IsAbs(asr) {
 		c.Transcribe = func(ctx context.Context, id string) (string, error) {
@@ -117,41 +121,43 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 		}
 	}
 	fmt.Sscan(s.Signals[cursor].Ref, &offset)
+	if initial := c.cockpit(s); initial.Topic != 0 {
+		if e = c.deliver(ctx, token.call, s, initial); e != nil {
+			return e
+		}
+	}
 	for ctx.Err() == nil {
-		updates, e := token.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 5})
+		raw, e := token.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 5})
 		if e != nil {
 			return e
+		}
+		var updates []event
+		if strict.Decode(raw, &updates) != nil {
+			return fault.New("TELEGRAM_UPDATES", "Malformed Telegram update batch")
 		}
 		for _, v := range updates {
 			if v.ID < offset || v.ID <= 0 {
 				continue
 			}
 			u := v.update()
-			if u.Owner == c.Owner && u.Chat == c.Chat && (u.Topic == c.Intake || u.Topic == c.NeedsYou && u.Callback != "") {
+			if u.Owner == c.Owner && u.Chat == c.Chat && (u.Topic == c.Intake || c.TopicProjects[u.Topic] != "" || u.Topic == c.NeedsYou && u.Callback != "") {
 				if e = c.Receive(ctx, u); e != nil && e != book.ErrDenied {
 					return e
 				}
 			}
 			offset = v.ID + 1
 		}
-		posts, end, e := c.Posts(after)
+		s, e = c.B.View(0)
+		if e != nil {
+			return e
+		}
+		posts, end, e := c.posts(s, after)
 		if e != nil {
 			return e
 		}
 		sort.Slice(posts, func(i, j int) bool { return posts[i].Text < posts[j].Text })
 		for _, p := range posts {
-			key := fmt.Sprintf("post:%x", mac(cursor, fmt.Sprintf("%d:%s", p.Topic, p.Fact)))
-			if s.Signals[key].ID != "" {
-				continue
-			}
-			data := map[string]any{"chat_id": c.Chat, "message_thread_id": p.Topic, "text": p.Text}
-			if len(p.Buttons) > 0 {
-				data["reply_markup"] = map[string]any{"inline_keyboard": [][]Button{p.Buttons}}
-			}
-			if _, e = token.call(ctx, "sendMessage", data); e != nil {
-				return e
-			}
-			if e = c.B.Change(0, "delivery", func(x *book.Tx) error { x.Put(book.Signal{ID: key, At: x.At, Kind: "sent"}); return nil }); e != nil {
+			if e = c.deliver(ctx, token.call, s, p); e != nil {
 				return e
 			}
 		}
@@ -161,10 +167,6 @@ func Serve(ctx context.Context, c Bridge, asr string) error {
 				x.Put(book.Signal{ID: cursor, At: end, Ref: fmt.Sprint(offset), Kind: "cursor"})
 				return nil
 			}); e != nil {
-				return e
-			}
-			s, e = c.B.View(0)
-			if e != nil {
 				return e
 			}
 		}
