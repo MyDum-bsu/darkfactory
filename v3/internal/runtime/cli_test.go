@@ -1,10 +1,13 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -83,6 +86,7 @@ func TestSingleUseSubmission(t *testing.T) {
 	}
 	defer m.stop()
 	t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+	t.Setenv("DF3_RUN_PROOF", m.key)
 	t.Setenv("DF3_RUN_ID", j.ID)
 	submit := func(sha string) error {
 		return Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: sha, Evidence: "tested"}, io.Discard)
@@ -166,6 +170,7 @@ func TestBlindContext(t *testing.T) {
 	}
 	defer m.stop()
 	t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+	t.Setenv("DF3_RUN_PROOF", m.key)
 	t.Setenv("DF3_RUN_ID", j.ID)
 	var out strings.Builder
 	if err = Send(t.Context(), Submission{Run: j.ID, Command: "context"}, &out); err != nil {
@@ -174,5 +179,74 @@ func TestBlindContext(t *testing.T) {
 	var brief Job
 	if json.Unmarshal([]byte(out.String()), &brief) != nil || brief.Seat != (Seat{}) || len(brief.Pool) > 0 || strings.Contains(out.String(), j.Tree) {
 		t.Fatal("critic exposure")
+	}
+}
+
+func TestPrivateWorkerReceipts(t *testing.T) {
+	g, j := cliJob(t, pool[1], "critic")
+	t.Chdir(j.Tree)
+	path := filepath.Join(g.Dir, j.ID)
+	m, err := openMailbox(t.Context(), g.Interactive.Root, path, ticket{Job: j, Nonce: rand.Text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.stop()
+	socket := m.Addr().String()
+	t.Setenv("DF3_RUN_RECEIPT", socket)
+	t.Setenv("DF3_RUN_ID", j.ID)
+	other := rand.Text() + rand.Text()
+	t.Setenv("DF3_RUN_PROOF", other)
+	v := Submission{Run: j.ID, Command: "verdict", Verdict: "APPROVE", Dir: j.Tree}
+	for _, cmd := range []string{"context", "verdict"} {
+		var out bytes.Buffer
+		request := v
+		request.Command = cmd
+		if err := Send(t.Context(), request, &out); err == nil || out.Len() > 0 {
+			t.Fatal("a sibling seat received access")
+		}
+	}
+	// Even a client that ignores controller authentication cannot submit a
+	// receipt for a known ID and path, or replay an earlier signed exchange.
+	for _, mode := range []string{"sibling", "replay", "reflected"} {
+		c, err := net.DialTimeout("unix", socket, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(time.Second))
+		hello := make([]byte, 2*sha256.Size)
+		if _, err := io.ReadFull(c, hello); err != nil {
+			t.Fatal(err)
+		}
+		key, side, nonce := m.key, "request", hello[:sha256.Size]
+		switch mode {
+		case "sibling":
+			key = other
+		case "replay":
+			nonce = make([]byte, sha256.Size)
+		case "reflected":
+			side = "reply"
+		}
+		if sign(c, key, side, nonce, v) != nil {
+			t.Fatal("could not exercise authentication")
+		}
+		b, err := io.ReadAll(c)
+		c.Close()
+		if err != nil || len(b) != 0 || len(m.accepted) != 0 {
+			t.Fatal(mode, "incorrect receipt isolation")
+		}
+	}
+	if _, err := os.Stat(path + ".pending"); !os.IsNotExist(err) {
+		t.Fatal("unauthorized submission reached the spool")
+	}
+	t.Setenv("DF3_RUN_PROOF", m.key)
+	if err := Send(t.Context(), v, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-m.accepted; got.Verdict != "APPROVE" || got.SHA != j.SHA {
+		t.Fatal("real approval lost")
+	}
+	blob, err := os.ReadFile(path + ".pending")
+	if err != nil || bytes.Contains(blob, []byte(m.key)) || strings.Contains(socket, m.key) {
+		t.Fatal("capability stored")
 	}
 }

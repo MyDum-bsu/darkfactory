@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/strict"
@@ -28,6 +30,40 @@ type response struct {
 	OK      bool
 	Message string
 	Context *Job
+}
+
+// Socket paths and run IDs can be observed by other seats. Bind both halves
+// of each exchange to a fresh challenge and a terminal-only capability.
+type envelope struct {
+	Body []byte
+	MAC  []byte
+}
+
+func authenticate(key, side string, challenge, payload []byte) []byte {
+	h := hmac.New(sha256.New, []byte(key))
+	h.Write([]byte("df3/" + side + "/"))
+	h.Write(challenge)
+	h.Write(payload)
+	return h.Sum(nil)
+}
+
+func sign(w io.Writer, key, side string, challenge []byte, data any) error {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(envelope{Body: b, MAC: authenticate(key, side, challenge, b)})
+}
+
+func verifyMessage(r io.Reader, key, side string, challenge []byte, dest any) error {
+	var v envelope
+	if key == "" || json.NewDecoder(r).Decode(&v) != nil || !hmac.Equal(v.MAC, authenticate(key, side, challenge, v.Body)) {
+		return fault.New("RUN_AUTH", "Use the original terminal environment for this run")
+	}
+	if strict.Decode(v.Body, dest) != nil {
+		return fault.New("RUN_FORMAT", "Malformed submission or reply")
+	}
+	return nil
 }
 
 func ParseSteps(raw []byte) ([]Step, error) {
@@ -114,8 +150,9 @@ func (j Job) validate(v Submission) (Result, error) {
 
 func Send(ctx context.Context, v Submission, w io.Writer) error {
 	socket := os.Getenv("DF3_RUN_RECEIPT")
-	if !filepath.IsAbs(socket) || v.Run == "" || v.Run != os.Getenv("DF3_RUN_ID") {
-		return fault.New("RUN_ENV", "Use --run with the assigned ID from a live df3 terminal. Keep DF3_RUN_ID and DF3_RUN_RECEIPT in the shell environment")
+	key := os.Getenv("DF3_RUN_PROOF")
+	if !filepath.IsAbs(socket) || v.Run == "" || v.Run != os.Getenv("DF3_RUN_ID") || key == "" {
+		return fault.New("RUN_ENV", "Use the assigned --run ID and keep DF3_RUN_ID, DF3_RUN_RECEIPT and DF3_RUN_PROOF in the original terminal environment")
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -131,11 +168,16 @@ func Send(ctx context.Context, v Submission, w io.Writer) error {
 	defer conn.Close()
 	end, _ := ctx.Deadline()
 	_ = conn.SetDeadline(end)
-	if json.NewEncoder(conn).Encode(v) != nil {
+	hello := make([]byte, 2*sha256.Size)
+	challenge := hello[:sha256.Size]
+	if _, err := io.ReadFull(conn, hello); err != nil || !hmac.Equal(hello[sha256.Size:], authenticate(key, "hello", challenge, nil)) {
+		return fault.New("RUN_AUTH", "Controller identity does not match this terminal")
+	}
+	if sign(conn, key, "request", challenge, v) != nil {
 		return fault.New("RUN_SEND", "Controller connection failed")
 	}
 	var reply response
-	if json.NewDecoder(io.LimitReader(conn, 8<<20)).Decode(&reply) != nil {
+	if verifyMessage(io.LimitReader(conn, 12<<20), key, "reply", challenge, &reply) != nil {
 		return fault.New("RUN_ACK", "Controller did not acknowledge the submission. Check df3 status")
 	}
 	if !reply.OK {
@@ -152,6 +194,7 @@ func Send(ctx context.Context, v Submission, w io.Writer) error {
 
 type mailbox struct {
 	*net.UnixListener
+	key      string
 	accepted chan Result
 	done     chan struct{}
 	once     sync.Once
@@ -170,7 +213,7 @@ func openMailbox(ctx context.Context, root, path string, t ticket) (*mailbox, er
 		l.Close()
 		return nil, err
 	}
-	m := &mailbox{UnixListener: l, accepted: make(chan Result, 1), done: make(chan struct{})}
+	m := &mailbox{UnixListener: l, key: rand.Text() + rand.Text(), accepted: make(chan Result, 1), done: make(chan struct{})}
 	go m.listen(ctx, t, path)
 	return m, nil
 }
@@ -186,11 +229,18 @@ func (m *mailbox) listen(ctx context.Context, t ticket, path string) {
 			return
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		challenge := make([]byte, sha256.Size)
+		rand.Read(challenge)
+		if _, err = conn.Write(append(challenge, authenticate(m.key, "hello", challenge, nil)...)); err != nil {
+			conn.Close()
+			continue
+		}
 		var v Submission
 		var result Result
 		var reply response
-		if err = json.NewDecoder(io.LimitReader(conn, 2<<20)).Decode(&v); err != nil {
-			err = fault.New("RUN_FORMAT", "Malformed or oversized submission")
+		if err = verifyMessage(io.LimitReader(conn, 3<<20), m.key, "request", challenge, &v); err != nil {
+			conn.Close()
+			continue
 		} else if v.Command == "context" && v.Run == t.Job.ID && v.Dir == t.Job.Tree {
 			brief := t.Job
 			brief.Tree = "."
@@ -218,7 +268,7 @@ func (m *mailbox) listen(ctx context.Context, t ticket, path string) {
 			reply.Message = fault.Text(err, "RECEIPT_STORAGE · Check the private controller spool")
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		_ = json.NewEncoder(conn).Encode(reply)
+		_ = sign(conn, m.key, "reply", challenge, reply)
 		conn.Close()
 		if err == nil && reply.Context == nil {
 			m.accepted <- result

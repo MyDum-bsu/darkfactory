@@ -95,11 +95,15 @@ func (t ticket) finish(b binding) error {
 		return nil
 	}
 	if t.Job.Seat.Provider == "codex" {
-		if _, err = hc(ctx, 3*time.Second, "keep", "--off", "--json", "--", b.Address); err != nil {
-			return err
-		}
-		if v, err = t.inspect(ctx, b); err != nil || v.State != "live" {
+		_, keepErr := hc(ctx, 3*time.Second, "keep", "--off", "--json", "--", b.Address)
+		if v, err = t.inspect(ctx, b); err != nil {
 			return book.ErrDenied
+		}
+		if v.State == "finished" {
+			return nil
+		}
+		if keepErr != nil {
+			return keepErr
 		}
 	}
 	out, err := hc(ctx, 5*time.Second, "kill", "--json", "--", b.Address)
@@ -209,6 +213,7 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 	if err != nil {
 		return Result{}, err
 	}
+	env["DF3_RUN_PROOF"] = m.key
 	b, err := t.start(ctx, path, env)
 	if err != nil {
 		return Result{}, err

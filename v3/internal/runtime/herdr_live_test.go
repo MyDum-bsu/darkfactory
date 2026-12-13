@@ -24,7 +24,7 @@ import (
 func TestMain(m *testing.M) {
 	if slices.Contains([]string{"codex", "pi", "agy", "devin"}, filepath.Base(os.Args[0])) {
 		id := os.Getenv("DF3_RUN_ID")
-		if !strings.HasPrefix(id, "df3-") || os.Getenv("DF3_TEST_PRIVATE") != "" || os.Getenv("GIT_ASKPASS") != "" || os.Getenv("GIT_TERMINAL_PROMPT") != "0" {
+		if !strings.HasPrefix(id, "df3-") || os.Getenv("DF3_TEST_PRIVATE") != "" || os.Getenv("GIT_ASKPASS") != "" || os.Getenv("GIT_TERMINAL_PROMPT") != "0" || os.Getenv("DF3_RUN_PROOF") == "" || strings.Contains(strings.Join(os.Args, "\n"), os.Getenv("DF3_RUN_PROOF")) {
 			os.Exit(31)
 		}
 		fmt.Println("READY", id)
