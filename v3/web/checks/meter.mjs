@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes, createHmac } from "node:crypto";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
@@ -16,7 +16,11 @@ const server = createServer(async (req, res) => {
     createHmac("sha256", secret).update(body).digest("hex"),
     req.headers["x-signature"],
   );
-  assert(JSON.parse(body).Runs.active.MiB > 0);
+  const sample = JSON.parse(body);
+  assert.deepEqual(Object.keys(sample.Runs).sort(), ["active", "second"]);
+  assert(sample.Runs.active.MiB > 0 && sample.Runs.second.MiB > 0);
+  assert.equal(sample.Heartbeat, pulse);
+  assert(sample.Other <= sample.CPU);
   res.writeHead(204);
   res.end();
   server.emit("sample");
@@ -24,6 +28,13 @@ const server = createServer(async (req, res) => {
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 await writeFile(join(home, "active.pid"), String(process.pid));
+const second = await mkdtemp(join(home, "peer-"));
+await writeFile(join(second, "heartbeat"), "pulse");
+const pulse = Math.trunc((await stat(join(second, "heartbeat"))).mtimeMs);
+const child = spawn(process.execPath, ["-e", "setInterval(()=>{},5000)"], {
+  env: { HOME: home, PATH: "/usr/bin:/bin" },
+});
+await writeFile(join(second, "second.pid"), String(child.pid));
 const a = spawn(
   new URL("../../bin/df3", import.meta.url).pathname,
   [
@@ -31,6 +42,8 @@ const a = spawn(
     "--write",
     "--runs",
     home,
+    "--runs",
+    second,
     "--host",
     "lab",
     "--endpoint",
@@ -59,6 +72,7 @@ try {
   console.log("active agent VmHWM KiB", samples);
   assert(Math.max(...samples) * 1024 < 10000000);
 } finally {
+  child.kill();
   a.kill();
   server.close();
   await rm(home, { recursive: true, force: true });

@@ -92,6 +92,32 @@ for (const width of [390, 1440])
         ),
     ).toBe(true);
   });
+test("mobile focus stays above the navigation", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const view of ["map", "queue", "machines", "gantt", "book"]) {
+    await page.goto("/?page=" + view);
+    await expect(page.locator("main")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const count = await page
+      .locator(
+        "button:visible:enabled,input:visible:enabled,select:visible:enabled",
+      )
+      .count();
+    for (let n = 0; n < count; n++) {
+      await page.keyboard.press("Tab");
+      const covered = await page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el?.closest("main")) return false;
+        const rect = el.getBoundingClientRect();
+        return (
+          rect.top + rect.height / 2 >=
+          document.querySelector("nav")!.getBoundingClientRect().top
+        );
+      });
+      expect(covered, `${view} tab ${n}`).toBe(false);
+    }
+  }
+});
 test("rolling diagnostic window follows scrubber", async ({ page }) => {
   await page.goto("/?page=book");
   await page.getByText("Pro", { exact: true }).click();

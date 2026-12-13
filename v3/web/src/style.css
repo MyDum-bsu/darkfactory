@@ -716,6 +716,7 @@ td:first-child {
 }
 @media (max-width: 900px) {
   :root {
+    scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
     --pitch: 64px;
     --span: 74px;
   }
@@ -779,7 +780,7 @@ td:first-child {
   }
   main {
     width: calc(100% - 24px);
-    margin-bottom: 100px;
+    margin-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
   }
   .heading {
     min-height: 72px;
