@@ -19,12 +19,16 @@ import (
 // local, version-reporting probe; deploy and rollback remain site hooks.
 type Native struct{ Remote, AskPass, CloudProject, Trigger, Probe string }
 type Pipeline struct {
+	Branch string
 	Native
 	Project, Repo string
 	Fallback      Transport
 }
 
 func (p Pipeline) Valid() bool {
+	if p.Branch != "" && p.Branch != "main" && p.Branch != "master" {
+		return false
+	}
 	u, e := url.Parse(p.Remote)
 	if e != nil || !Allowed(p.Project) || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Host != "github.com" && u.Host != "gitlab.com" {
 		return false
@@ -49,6 +53,10 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
+	if p.Branch == "" {
+		p.Branch = "main"
+	}
+	ref := "refs/heads/" + p.Branch
 	switch stage {
 	case "push":
 		if !runtime.Clean(p.Repo, sha) {
@@ -60,11 +68,11 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 			cmd.Dir = p.Repo
 			return cmd.Output()
 		}
-		if _, e := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Remote, sha+":refs/heads/main"); e != nil {
+		if _, e := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Remote, sha+":"+ref); e != nil {
 			return "", book.ErrDenied
 		}
-		b, e := git("ls-remote", "--exit-code", p.Remote, "refs/heads/main")
-		if e != nil || strings.TrimSpace(string(b)) != sha+"\trefs/heads/main" {
+		b, e := git("ls-remote", "--exit-code", p.Remote, ref)
+		if e != nil || strings.TrimSpace(string(b)) != sha+"\t"+ref {
 			return "", book.ErrDenied
 		}
 	case "ci":
@@ -82,7 +90,7 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 				return "", book.ErrDenied
 			}
 			for _, v := range rows {
-				if v.BuildTriggerID != p.Trigger || v.Substitutions["COMMIT_SHA"] != sha {
+				if v.BuildTriggerID != p.Trigger || v.Substitutions["COMMIT_SHA"] != sha || v.Substitutions["BRANCH_NAME"] != p.Branch {
 					continue
 				}
 				switch v.Status {

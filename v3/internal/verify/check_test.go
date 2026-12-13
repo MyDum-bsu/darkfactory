@@ -26,12 +26,17 @@ func TestPass(t *testing.T){core()};func TestFailure(t *testing.T){t.Fail()};fun
 			write("core.go", "package sample; func core(){}")
 			write("neighbor_test.go", `package sample;import "testing";func TestOther(t *testing.T){t.Fail()}`)
 			modules, _ := filepath.Abs("../../web/node_modules")
-			if e := os.Symlink(modules, filepath.Join(dir, "node_modules")); e != nil {
-				t.Fatal(e)
-			}
+			t.Setenv("PATH", filepath.Join(modules, ".bin")+":"+os.Getenv("PATH"))
+			t.Setenv("NODE_PATH", modules)
 			args, e := tc.Args(dir)
 			if e != nil {
 				t.Fatal(e)
+			}
+			if tc.Kind == "playwright" {
+				if args[0] != "playwright" || args[3] != "--output=/tmp/playwright" {
+					t.Fatal(args)
+				}
+				args[3] = "--output=" + filepath.Join(dir, "playwright")
 			}
 			cmd := exec.Command(args[0], args[1:]...)
 			cmd.Dir = dir

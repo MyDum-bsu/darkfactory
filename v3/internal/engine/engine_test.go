@@ -104,7 +104,11 @@ func TestPipeline(t *testing.T) {
 				}
 				return v
 			}
-			git("init", "-b", "main")
+			branch := "main"
+			if always {
+				branch = "master"
+			}
+			git("init", "-b", branch)
 			os.WriteFile(filepath.Join(repo, "test.cjs"), []byte(`require('node:test')('boundary',()=>{const f=require('node:fs');if(f.existsSync('T02')&&f.readFileSync('T02','utf8')==='bad')throw Error('bad')})`), 0600)
 			git("add", ".")
 			git("commit", "-m", "base")
@@ -123,7 +127,7 @@ func TestPipeline(t *testing.T) {
 				t.Fatal(err)
 			}
 			lab := &lab{always: always}
-			e := Engine{B: b, Policy: Policy{Project: "lab", Repo: repo, Home: root, Root: root, Machine: "lab", LastVerified: base, TrustCodex: true, Publish: true, Seats: []runtime.Seat{{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, {Provider: "agy", Family: "google", Model: "gemini-4-neon"}, {Provider: "devin", Family: "devin", Model: "swe-2.1"}}, Files: []verify.File{{Kind: "node", Path: "test.cjs"}}, Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 4, Quota: map[string]int{"codex/gpt-6.3-astra": 50, "agy/gemini-4-neon": 60, "devin/swe-2.1": 70}}}, Adapter: lab, Transport: lab}
+			e := Engine{B: b, Policy: Policy{Branch: branch, Project: "lab", Repo: repo, Home: root, Root: root, Machine: "lab", LastVerified: base, TrustCodex: true, Publish: true, Seats: []runtime.Seat{{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, {Provider: "agy", Family: "google", Model: "gemini-4-neon"}, {Provider: "devin", Family: "devin", Model: "swe-2.1"}}, Files: []verify.File{{Kind: "node", Path: "test.cjs"}}, Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 4, Quota: map[string]int{"codex/gpt-6.3-astra": 50, "agy/gemini-4-neon": 60, "devin/swe-2.1": 70}}}, Adapter: lab, Transport: lab}
 			for range 8 {
 				if err = e.Tick(t.Context()); err != nil {
 					t.Fatal(err)
@@ -135,6 +139,9 @@ func TestPipeline(t *testing.T) {
 			}
 			if lab.peak != 2 || s.Tasks["T02"].Rework != 2 || len(s.Proofs) != 2 || !scheduler.Proven(s, s.Tasks["T05"]) {
 				t.Fatalf("trace %v peak %v tasks %v runs %v", lab.trace, lab.peak, s.Tasks, s.Runs)
+			}
+			if s.Proofs["P2"].Branch != branch || git("branch", "--show-current") != branch {
+				t.Fatal("branch drift")
 			}
 			if always {
 				if len(s.Questions) != 1 || len(s.Tasks) != 5 || s.Questions["Q1"].Auto != nil {

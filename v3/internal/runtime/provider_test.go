@@ -29,7 +29,7 @@ func TestNativeDriver(t *testing.T) {
 	j := Job{ID: "r", SHA: strings.Repeat("a", 40), Role: "critic", Seat: pool[1], Scope: []string{"module"}, ReadOnly: true}
 	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-DF3-Max-Cost-Micro") != "0" || r.Header.Get("X-DF3-Provider") != "agy" {
-			http.Error(w, "", 403)
+			http.Error(w, "", http.StatusForbidden)
 			return
 		}
 		w.Header().Set("X-Codex-Secondary-Used-Percent", "98")

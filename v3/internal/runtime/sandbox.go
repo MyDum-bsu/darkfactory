@@ -76,25 +76,8 @@ func apply(j Job, scope []string, patch string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	parts := bytes.Split(diff, []byte{0})
-	if len(parts) < 3 || len(parts)%2 == 0 {
+	if !safeNames(diff, scope) || !ModelsAllowed(patch) {
 		return "", book.ErrDenied
-	}
-	for i := 0; i < len(parts)-1; i += 2 {
-		f := strings.Fields(string(parts[i]))
-		name := string(parts[i+1])
-		if len(f) != 5 || f[1] != "100644" && f[1] != "100755" || f[4] != "A" && f[4] != "M" || !filepath.IsLocal(name) || strings.Contains(name, ".git") || !book.Clean(name) {
-			return "", book.ErrDenied
-		}
-		allowed := false
-		for _, p := range scope {
-			if p == name || strings.HasSuffix(p, "/") && strings.HasPrefix(name, p) {
-				allowed = true
-			}
-		}
-		if !allowed {
-			return "", book.ErrDenied
-		}
 	}
 	tree, e := index("", "write-tree")
 	if e != nil {
@@ -108,6 +91,29 @@ func apply(j Job, scope []string, patch string) (string, error) {
 		return "", e
 	}
 	return sha, nil
+}
+func safeNames(diff []byte, scope []string) bool {
+	parts := bytes.Split(diff, []byte{0})
+	if len(parts) < 3 || len(parts)%2 == 0 || len(parts[len(parts)-1]) != 0 {
+		return false
+	}
+	for i := 0; i < len(parts)-1; i += 2 {
+		f := strings.Fields(string(parts[i]))
+		name := string(parts[i+1])
+		if len(f) != 5 || f[1] != "100644" && f[1] != "100755" || f[4] != "A" && f[4] != "M" || !filepath.IsLocal(name) || strings.Contains(name, ".git") || strings.Contains(name, ".env") || !book.Clean(name) {
+			return false
+		}
+		allowed := scope == nil
+		for _, p := range scope {
+			if p == name || strings.HasSuffix(p, "/") && strings.HasPrefix(name, p) {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	return true
 }
 func result(j Job, b []byte, scope []string) (r Result, e error) {
 	fields, ok := strict.Object(b)

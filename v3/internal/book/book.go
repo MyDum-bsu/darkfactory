@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"database/sql"
+	"df3/internal/telemetry/meter"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,17 +68,8 @@ type Check struct {
 	Passed, Failed, Skipped, Exit int
 	Duration, CPU, MiB            int64
 }
-type Usage struct {
-	CPU float64
-	MiB int64
-}
-type Sample struct {
-	ID, Machine, Role          string
-	At, Heartbeat, Total, Free int64
-	Online                     bool
-	CPU, Load, Disk, Other     float64
-	Runs                       map[string]Usage
-}
+type Usage = meter.Usage
+type Sample = meter.Sample
 type Candidate struct {
 	ID, Boost, Blocked string
 	Priority, Rank     int
@@ -97,6 +89,7 @@ type Lease struct {
 	Until                           int64
 }
 type Proof struct {
+	Branch                                                                                                        string
 	ID, Task, SHA, Main, Base, Worker, L1, L2, Arbiter, Hygiene, Merge, Push, CI, Deploy, Smoke, Rollback, Failed string
 	Files                                                                                                         int
 	At                                                                                                            int64
@@ -213,6 +206,9 @@ func (x *Tx) Put(value any) {
 		}
 	}
 	x.typ = fmt.Sprintf("%T", value)
+	if _, ok := value.(Sample); ok {
+		x.typ = "book.Sample"
+	}
 }
 func Open(path string) (*Book, error) {
 	abs, e := filepath.Abs(path)

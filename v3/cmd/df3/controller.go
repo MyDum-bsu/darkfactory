@@ -65,6 +65,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 		return book.ErrDenied
 	}
 	p := c.Policy
+	p.Scope = c.Scope
 	if mode == "telegram" {
 		return telegram.Serve(ctx, telegram.Bridge{Config: c.Forum, B: b}, c.ASR)
 	}
@@ -84,11 +85,11 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if e != nil || !trusted(c.Runner) || p.KillFile == "" || p.QuotaFile == "" || c.Rank < 1 || c.Slots < 1 || c.IdleSeconds < 1 || c.WallSeconds < c.IdleSeconds || c.WallSeconds > 86400 {
 		return book.ErrDenied
 	}
-	if c.Image != "" && c.ExternalIsolation || !c.ExternalIsolation && len(c.Scope) == 0 || strings.HasPrefix(c.Runner, p.Repo+"/") {
+	if (p.Publish || c.Image != "") && c.ExternalIsolation || !c.ExternalIsolation && len(c.Scope) == 0 || strings.HasPrefix(c.Runner, p.Repo+"/") {
 		return book.ErrDenied
 	}
 	for _, item := range c.Scope {
-		if !filepath.IsLocal(item) || filepath.Clean(item) == "." {
+		if !filepath.IsLocal(item) || filepath.Clean(item) == "." || filepath.Clean(item) != strings.TrimSuffix(item, "/") || strings.Contains(item, ".git") || strings.Contains(item, ".env") {
 			return book.ErrDenied
 		}
 	}
@@ -105,7 +106,7 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if p.Publish {
 		stages := []string{"push", "ci", "deploy", "smoke", "rollback"}
 		if c.Native != nil {
-			pipeline := release.Pipeline{Native: *c.Native, Project: p.Project, Repo: p.Repo, Fallback: transport}
+			pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Repo: p.Repo, Fallback: transport}
 			if !pipeline.Valid() || !trusted(pipeline.AskPass) || strings.HasPrefix(pipeline.AskPass, p.Repo+"/") {
 				return book.ErrDenied
 			}

@@ -53,7 +53,7 @@ func Allowed(project string) bool {
 }
 func Verified(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
-	return p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) && (t.Role == "release" || t.Role == "recovery") && Allowed(t.Project) && s.Projects[t.Project].Push && Green(s, p) && p.Failed == "" && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && p.Deploy == p.SHA && p.Smoke == p.SHA
+	return (p.Branch == "" || p.Branch == "main" || p.Branch == "master") && p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) && (t.Role == "release" || t.Role == "recovery") && Allowed(t.Project) && s.Projects[t.Project].Push && Green(s, p) && p.Failed == "" && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && p.Deploy == p.SHA && p.Smoke == p.SHA
 }
 
 type Transport interface {
@@ -67,7 +67,10 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		return p, book.ErrDenied
 	}
 	branch, e := runtime.Git(repo, "branch", "--show-current")
-	if e != nil || branch != "main" || fence() != nil {
+	if p.Branch == "" {
+		p.Branch = "main"
+	}
+	if e != nil || (p.Branch != "main" && p.Branch != "master") || branch != p.Branch || fence() != nil || ctx.Err() != nil {
 		return p, book.ErrDenied
 	}
 	if _, e = runtime.Git(repo, "merge", "--ff-only", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {

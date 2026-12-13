@@ -22,6 +22,8 @@ import (
 )
 
 type Policy struct {
+	Scope                                                                 []string `yaml:"-"`
+	Branch                                                                string
 	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
 	Seats                                                                 []runtime.Seat
@@ -39,7 +41,16 @@ type Engine struct {
 	active      sync.Map
 }
 
+func (e *Engine) baseBranch() string {
+	if e.Branch == "" {
+		return "main"
+	}
+	return e.Branch
+}
 func (e *Engine) Validate() error {
+	if e.baseBranch() != "main" && e.baseBranch() != "master" {
+		return book.ErrDenied
+	}
 	if len(e.Seats) == 0 || len(e.Files) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" || e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
 		return book.ErrDenied
 	}
@@ -68,7 +79,7 @@ func (e *Engine) dispatch(free int, launch func(book.Lease)) error {
 	if err := e.Validate(); err != nil {
 		return err
 	}
-	main, err := runtime.Git(e.Repo, "rev-parse", "main")
+	main, err := runtime.Git(e.Repo, "rev-parse", "refs/heads/"+e.baseBranch())
 	if err != nil {
 		return err
 	}
@@ -220,7 +231,7 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 var errQuota = errors.New("quota unavailable")
 
 func (a *attempt) prepare(s book.State) error {
-	main, err := runtime.Git(a.Repo, "rev-parse", "main")
+	main, err := runtime.Git(a.Repo, "rev-parse", "refs/heads/"+a.baseBranch())
 	if err != nil {
 		return err
 	}
@@ -260,7 +271,7 @@ func (a *attempt) prepare(s book.State) error {
 			return err
 		}
 	}
-	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) {
+	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || !runtime.WithinScope(tree, main, a.t.SHA, a.Scope) {
 		return book.ErrDenied
 	}
 	return a.change("prepared", false, func(x *book.Tx) error { x.Put(a.t); return nil })
@@ -289,7 +300,8 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		job := runtime.Job{ID: id, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
-		job.Pool = a.Seats
+		job.Pool = slices.Clone(a.Seats)
+		job.Scope = slices.Clone(a.Scope)
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
 		}
@@ -349,10 +361,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			return r, result, f, err
 		}
 		result, err = a.Adapter.Call(a.ctx, job)
-		ok := err == nil && result.ID == id && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
+		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA) && runtime.Clean(job.Tree, result.SHA) && (!job.ReadOnly || result.SHA == job.SHA)
 		if role == "worker" && ok {
 			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
-			ok = err == nil
+			ok = err == nil && runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope)
 		}
 		if !ok {
 			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR"}
@@ -444,7 +456,7 @@ func (a *attempt) plan(steps []runtime.Step) error {
 		ids := []string{}
 		for i, step := range steps {
 			eff, err := runtime.Effort(step.Stack, step.Exception, step.Field)
-			if err != nil || !book.Clean(step.Title) || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
+			if err != nil || !book.Clean(step.Title) || !runtime.ModelsAllowed(step.Title+" "+step.Exception) || !step.Model.Valid() || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
 				return book.ErrDenied
 			}
 			deps := []string{a.t.ID}
@@ -492,7 +504,7 @@ func (a *attempt) execute(s book.State) error {
 	if w.Verdict != "DONE" || !runtime.Hygiene(a.t.Worktree, a.main, w.SHA) {
 		return book.ErrDenied
 	}
-	p := book.Proof{Task: a.t.ID, Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.Files)}
+	p := book.Proof{Task: a.t.ID, Branch: a.baseBranch(), Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.Files)}
 	var checks []string
 	for _, file := range a.Files {
 		r, _, f, err := a.call("check", &file)
@@ -520,7 +532,7 @@ func (a *attempt) execute(s book.State) error {
 		}
 		p.Arbiter = c.ID
 	}
-	if c.Verdict == "REQUEST_CHANGES" && c.Error != "" {
+	if c.Verdict == "REQUEST_CHANGES" && (strings.HasPrefix(c.Error, "P0") || strings.HasPrefix(c.Error, "P1")) {
 		return a.retry(c.Error)
 	}
 	if c.Verdict != "APPROVE" {

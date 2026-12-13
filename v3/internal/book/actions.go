@@ -3,7 +3,9 @@ package book
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -97,7 +99,8 @@ func (x *Tx) Answer(id, sha string, choice int, reason string, auto bool) error 
 	return nil
 }
 func (x *Tx) Defaults(project string) error {
-	for _, q := range x.Questions {
+	for _, id := range slices.Sorted(maps.Keys(x.Questions)) {
+		q := x.Questions[id]
 		if q.Project == project && q.Status == "open" && q.Auto != nil && *q.Auto <= x.At {
 			if e := x.Answer(q.ID, q.SHA, 0, q.Options[0].Text, true); e != nil {
 				return e

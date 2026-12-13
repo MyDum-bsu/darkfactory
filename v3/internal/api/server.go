@@ -126,7 +126,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
-	deny := func() { http.Error(w, "Нет доступа", 403) }
+	deny := func() { http.Error(w, "Нет доступа", http.StatusForbidden) }
 	path := r.URL.Path
 	mini := strings.HasPrefix(path, "/miniapp/")
 	if r.Host != s.Host || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+s.Host || r.Header.Get("Sec-Fetch-Site") == "cross-site" && path != "/miniapp/" {
@@ -151,7 +151,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	q, parseErr := url.ParseQuery(r.URL.RawQuery)
@@ -222,7 +222,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.Method != "GET" {
@@ -264,7 +264,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	state, e := db.View(at)
 	if e != nil {
-		http.Error(w, "Книга недоступна", 503)
+		http.Error(w, "Книга недоступна", http.StatusServiceUnavailable)
 		return
 	}
 	if at == 0 {

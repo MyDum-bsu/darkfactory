@@ -152,7 +152,7 @@ func (f File) Args(tree string) ([]string, error) {
 	case "pytest":
 		return []string{"pytest", "-q", "--junitxml=/dev/fd/3", f.Path}, nil
 	case "playwright":
-		return []string{"node_modules/.bin/playwright", "test", "--reporter=junit", "/" + regexp.QuoteMeta(f.Path) + "$"}, nil
+		return []string{"playwright", "test", "--reporter=junit", "--output=/tmp/playwright", "/" + regexp.QuoteMeta(f.Path) + "$"}, nil
 	case "go":
 		if strings.HasSuffix(f.Path, "_test.go") {
 			file, e := parser.ParseFile(token.NewFileSet(), p, nil, parser.SkipObjectResolution)

@@ -2,13 +2,13 @@ package main
 
 import (
 	"context"
+	_ "df3/cmd/df3/internal/agent"
 	"df3/internal/api"
 	"df3/internal/book"
 	"df3/internal/demo"
 	"df3/internal/fleet"
 	"df3/internal/htmlsnap"
 	"df3/internal/runtime"
-	"df3/internal/telemetry"
 	"df3/web"
 	"encoding/json"
 	"flag"
@@ -39,15 +39,6 @@ func main() {
 		if os.Getenv("GOMEMLIMIT") == "" {
 			debug.SetMemoryLimit(9 << 20)
 		}
-	}
-	if len(os.Args) > 1 && (os.Args[1] == "agent" || os.Args[1] == "df3-agent") {
-		goruntime.GOMAXPROCS(1)
-		// The sampler owns no persistent state or children. Default signal handling
-		// avoids a second goroutine and signal dispatcher on constrained hosts.
-		if run(context.Background(), os.Args[1:]) != nil {
-			os.Exit(1)
-		}
-		return
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -80,10 +71,6 @@ func run(ctx context.Context, args []string) error {
 	project := f.String("project", "", "project")
 	text := f.String("text", "", "request")
 	outcome := f.String("outcome", "", "acceptance")
-	endpoint := f.String("endpoint", "", "loopback collector")
-	host := f.String("host", "", "machine")
-	role := f.String("role", "worker", "host role")
-	dir := f.String("runs", "", "private run spool")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
 		return book.ErrDenied
 	}
@@ -116,31 +103,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer b.Close()
 		return b.Change(0, "import", i.Apply)
-	}
-	if args[0] == "agent" || args[0] == "df3-agent" {
-		key := os.Getenv("DF3_MACHINE_KEY")
-		if !*write || !telemetry.Endpoint(*endpoint) || *dir == "" || *host == "" || len(key) < 32 {
-			return book.ErrDenied
-		}
-		var sampler telemetry.Sampler
-		timer := time.NewTicker(15 * time.Second)
-		defer timer.Stop()
-		for {
-			var hb int64
-			if info, e := os.Stat(filepath.Join(*dir, "heartbeat")); e == nil {
-				hb = info.ModTime().UnixMilli()
-			}
-			if v, ok := sampler.Scan(*host, *role, *dir, hb); ok {
-				if telemetry.Send(ctx, *endpoint, key, v) != nil {
-					fmt.Fprintln(os.Stderr, "sample unavailable")
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-timer.C:
-			}
-		}
 	}
 	var live, story *book.Book
 	var err error
@@ -184,7 +146,11 @@ func run(ctx context.Context, args []string) error {
 		if e != nil {
 			return e
 		}
-		return htmlsnap.Render(os.Stdout, s, time.Now().UnixMilli())
+		at := time.Now().UnixMilli()
+		if *seed {
+			at = s.Last
+		}
+		return htmlsnap.Render(os.Stdout, s, at)
 	case "serve":
 		ip, _, e := net.SplitHostPort(*addr)
 		if e != nil || ip != "127.0.0.1" {

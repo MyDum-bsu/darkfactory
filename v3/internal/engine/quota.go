@@ -3,7 +3,7 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
-	"encoding/json"
+	"df3/internal/strict"
 	"maps"
 	"os"
 	"strconv"
@@ -23,7 +23,7 @@ func (e *Engine) quota() map[string]int {
 			Headers   map[string]map[string]string
 		}
 		q = nil
-		if raw, err := os.ReadFile(e.QuotaFile); err == nil && json.Unmarshal(raw, &src) == nil && src.At > now-300000 && src.At <= now {
+		if raw, err := os.ReadFile(e.QuotaFile); err == nil && len(raw) <= 1<<20 && strict.Decode(raw, &src) == nil && src.At > now-300000 && src.At <= now {
 			stamp = src.At
 			q = src.Remaining
 			if q == nil {

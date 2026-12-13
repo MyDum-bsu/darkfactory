@@ -39,6 +39,7 @@ func (e *Engine) Run(ctx context.Context, spool string) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	previous := -1
+	var deadline <-chan time.Time
 	var last time.Time
 	for {
 		pulse := time.Since(last) >= 15*time.Second
@@ -71,6 +72,22 @@ func (e *Engine) Run(ctx context.Context, spool string) error {
 			if err = e.dispatch(int(free), launch); err != nil {
 				return err
 			}
+			if e.Defaults {
+				state, err := e.B.View(0)
+				if err != nil {
+					return err
+				}
+				var next int64
+				for _, q := range state.Questions {
+					if q.Status == "open" && q.Project == e.Project && q.Auto != nil && (next == 0 || *q.Auto < next) {
+						next = *q.Auto
+					}
+				}
+				deadline = nil
+				if next > 0 {
+					deadline = time.After(time.Until(time.UnixMilli(next)))
+				}
+			}
 			previous, err = e.B.Watermark()
 			if err != nil {
 				return err
@@ -81,6 +98,8 @@ func (e *Engine) Run(ctx context.Context, spool string) error {
 			return nil
 		case err := <-fail:
 			return err
+		case <-deadline:
+			previous = -1
 		case <-wake:
 			previous = -1
 		case <-tick.C:

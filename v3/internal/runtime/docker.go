@@ -74,7 +74,7 @@ func FileCheck(args []string, w io.Writer) error {
 		return book.ErrDenied
 	}
 	switch args[2] {
-	case "node", "go", "pytest", "node_modules/.bin/playwright":
+	case "node", "go", "pytest", "playwright":
 	default:
 		return book.ErrDenied
 	}

@@ -40,15 +40,31 @@ func Clean(tree, sha string) bool {
 	status, e := Git(tree, "status", "--porcelain", "--ignored")
 	return e == nil && status == ""
 }
+
+// WithinScope checks committed changes as well as proposed patches, so an
+// enrolled site driver cannot bypass the controller's path and mode rules.
+func WithinScope(tree, base, sha string, scope []string) bool {
+	raw, e := Git(tree, "diff", "--raw", "-z", "--no-renames", base, sha)
+	if e != nil {
+		return false
+	}
+	if raw == "" {
+		return true
+	}
+	return safeNames([]byte(raw), scope)
+}
 func Hygiene(tree, base, sha string) bool {
-	if !Clean(tree, sha) {
+	if !Clean(tree, sha) || !WithinScope(tree, base, sha, nil) {
 		return false
 	}
 	diff, e := Git(tree, "diff", "--no-ext-diff", "--no-textconv", base, sha)
 	if e != nil || strings.Contains(diff, "Binary files") || book.Sensitive(diff) {
 		return false
 	}
-	for _, line := range strings.FieldsFunc(strings.ToLower(diff), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
+	return ModelsAllowed(diff)
+}
+func ModelsAllowed(text string) bool {
+	for _, line := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
 		line = strings.TrimRight(line, ".")
 		if strings.HasPrefix(line, "gpt-") || strings.HasPrefix(line, "claude-") || strings.HasPrefix(line, "gemini-") {
 			valid := false
@@ -143,7 +159,7 @@ func Receipt(path string) (r Result, e error) {
 	e = strict.Decode(b, &r)
 	var t ticket
 	raw, err := os.ReadFile(path)
-	if e == nil && (err != nil || json.Unmarshal(raw, &t) != nil || t.Nonce == "" || r.Nonce != t.Nonce || t.Job.ID != r.ID || r.ID != filepath.Base(path)) {
+	if e == nil && (err != nil || strict.Decode(raw, &t) != nil || t.Nonce == "" || r.Nonce != t.Nonce || t.Job.ID != r.ID || r.ID != filepath.Base(path)) {
 		e = book.ErrDenied
 	}
 	return
