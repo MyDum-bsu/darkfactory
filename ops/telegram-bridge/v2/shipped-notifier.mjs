@@ -158,7 +158,8 @@ export async function projectShipped(ctx, s) {
       }
       active.push({ key: r.key, kind: 'shipped', thread: ctx.config.topics.shipped, release: r });
     }
-    if (s && !seeded) state.set('boardSeeded', true);
+    const boardCompleted = s ? (boardRows(s, ctx.config.projects, 'completed') ?? []) : [];
+    if (s && !seeded && boardCompleted.length > 0) state.set('boardSeeded', true);
   });
   for (const card of active) {
     const r = current.get(card.key);
