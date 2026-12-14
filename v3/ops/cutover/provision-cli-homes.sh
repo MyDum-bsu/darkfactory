@@ -210,6 +210,7 @@ try:
             cx_fd = open_sub_dir(h_fd, ".codex")
             try:
                 safe_symlink(cx_fd, "auth.json", home_dir / ".codex" / "auth.json")
+                write_if_missing(cx_fd, "config.toml", b"[tui]\nscreen_reader_detection_done = true\n")
             finally:
                 os.close(cx_fd)
 

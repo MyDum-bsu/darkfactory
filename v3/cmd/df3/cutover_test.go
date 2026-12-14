@@ -232,9 +232,36 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 
 	// Verify cutover-to-df3.sh --dry-run and rollback-to-v2.sh --dry-run pass offline without mutating docs.json.
+	// Stub absent host CLIs (agy, hc, curl, and agy-persist if absent or outside cutover-to-df3.sh's reset PATH)
+	// in DF3_PREPEND_PATH so this test passes inside the offline Rootless Docker L1 container.
+	stubBin := filepath.Join(fakeHome, "stub-bin")
+	if err := os.MkdirAll(stubBin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{"agy", "hc", "curl"} {
+		if p, err := exec.LookPath(bin); err == nil {
+			if err := os.Symlink(p, filepath.Join(stubBin, bin)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.WriteFile(filepath.Join(stubBin, bin), []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if p, err := exec.LookPath("agy-persist"); err == nil {
+		if err := os.Symlink(p, filepath.Join(stubBin, "agy-persist")); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.WriteFile(filepath.Join(stubBin, "agy-persist"), []byte("#!/usr/bin/env bash\necho 'agy-persist 0.2.2'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	beforeReg, _ := os.ReadFile(regPath)
 	dryCut := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "cutover-to-df3.sh"),
 		"--dry-run", "--skip-build", "--home", fakeHome, "--registry", regPath)
+	dryCut.Env = append(os.Environ(), "DF3_PREPEND_PATH="+stubBin)
 	if out, err := dryCut.CombinedOutput(); err != nil {
 		t.Fatalf("cutover --dry-run failed: %v\n%s", err, out)
 	} else if !strings.Contains(string(out), "DRY-RUN PASSED") {
@@ -1451,4 +1478,188 @@ func TestRealDockerL1SandboxGoPytestNode(t *testing.T) {
 	if res.Verdict != "DONE" || res.Exit != 0 || res.SHA != sha {
 		t.Fatalf("real Docker L1 check did not pass: %+v", res)
 	}
+}
+
+func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
+	t.Parallel()
+	cutoverDir, err := filepath.Abs(filepath.Join("..", "..", "ops", "cutover"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(cutoverDir, "provision-cli-homes.sh")
+
+	runProvision := func(t *testing.T, fakeHome, fleetJSON, cliRoot string) (string, error) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "bash", scriptPath, fleetJSON, cliRoot)
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "HOME=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env, "HOME="+fakeHome)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	setupHome := func(t *testing.T) (fakeHome, fleetJSON, cliRoot string) {
+		t.Helper()
+		fakeHome = t.TempDir()
+		if err := os.Chmod(fakeHome, 0700); err != nil {
+			t.Fatal(err)
+		}
+		fleetJSON = filepath.Join(fakeHome, "fleet.json")
+		if err := os.WriteFile(fleetJSON, []byte(`{"projects":[{"project":"darkfactory"}]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cliRoot = filepath.Join(fakeHome, ".local", "state", "df3-live", "cli")
+		return fakeHome, fleetJSON, cliRoot
+	}
+
+	t.Run("CodexConfigToml", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fleetJSON, cliRoot := setupHome(t)
+
+		// Seed host ~/.codex/auth.json so auth.json symlink behavior is also verified.
+		hostCodexDir := filepath.Join(fakeHome, ".codex")
+		if err := os.MkdirAll(hostCodexDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		hostAuth := filepath.Join(hostCodexDir, "auth.json")
+		if err := os.WriteFile(hostAuth, []byte(`{"fixture":"host"}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Missing .codex/config.toml -> creates regular 0600 file with default TUI setting.
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("initial provision failed: %v\n%s", err, out)
+		}
+		codexDir := filepath.Join(cliRoot, "darkfactory", ".codex")
+		cfgPath := filepath.Join(codexDir, "config.toml")
+		st, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatalf("stat .codex/config.toml: %v", err)
+		}
+		if !st.Mode().IsRegular() {
+			t.Fatalf("expected regular .codex/config.toml, got mode %v", st.Mode())
+		}
+		if perm := st.Mode().Perm(); perm != 0600 {
+			t.Fatalf("expected .codex/config.toml perm 0600, got %04o", perm)
+		}
+		gotBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDefault := "[tui]\nscreen_reader_detection_done = true\n"
+		if string(gotBytes) != wantDefault {
+			t.Fatalf("unexpected default config.toml: got %q want %q", string(gotBytes), wantDefault)
+		}
+		authLink, err := os.Readlink(filepath.Join(codexDir, "auth.json"))
+		if err != nil || authLink != hostAuth {
+			t.Fatalf("expected auth.json symlink -> %q, got target=%q err=%v", hostAuth, authLink, err)
+		}
+
+		// 2. Existing regular user-owned config.toml (e.g. with runtime.Trust entries) is preserved untouched.
+		customCfg := "[tui]\nscreen_reader_detection_done = true\n\n[projects.\"/tmp/repo\"]\ntrust_level = \"trusted\"\n"
+		if err := os.WriteFile(cfgPath, []byte(customCfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("provision with existing regular config.toml failed: %v\n%s", err, out)
+		}
+		preservedBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(preservedBytes) != customCfg {
+			t.Fatalf("existing config.toml was modified: got %q want %q", string(preservedBytes), customCfg)
+		}
+
+		// 3. Group-writable regular config.toml fails closed.
+		if err := os.Chmod(cfgPath, 0620); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected group-writable config.toml to fail closed, got success:\n%s", out)
+		}
+
+		// 4. Symlink config.toml fails closed.
+		if err := os.Remove(cfgPath); err != nil {
+			t.Fatal(err)
+		}
+		targetCfg := filepath.Join(fakeHome, "external-config.toml")
+		if err := os.WriteFile(targetCfg, []byte(wantDefault), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetCfg, cfgPath); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected symlink .codex/config.toml to fail closed, got success:\n%s", out)
+		}
+	})
+
+	t.Run("AntigravityOAuthTokenRefresh", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fleetJSON, cliRoot := setupHome(t)
+
+		hostTokenDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(hostTokenDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		hostToken := filepath.Join(hostTokenDir, "antigravity-oauth-token")
+		if err := os.WriteFile(hostToken, []byte(`{"fixture":"host"}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Initial provision links host token.
+		out, err := runProvision(t, fakeHome, fleetJSON, cliRoot)
+		if err != nil {
+			t.Fatalf("initial provision failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "provision_cli_homes_ok") {
+			t.Fatalf("expected provision_cli_homes_ok, got: %s", out)
+		}
+
+		// Simulate atomic OAuth refresh replacing symlink with a uid-owned 0600 regular file.
+		projToken := filepath.Join(cliRoot, "darkfactory", ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		if err := os.Remove(projToken); err != nil {
+			t.Fatal(err)
+		}
+		refreshed := `{"fixture":"refreshed"}` + "\n"
+		if err := os.WriteFile(projToken, []byte(refreshed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err = runProvision(t, fakeHome, fleetJSON, cliRoot)
+		if err != nil {
+			t.Fatalf("provision must accept uid-owned 0600 regular oauth token: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "provision_cli_homes_ok") {
+			t.Fatalf("expected provision_cli_homes_ok after atomic OAuth refresh, got: %s", out)
+		}
+		gotToken, err := os.ReadFile(projToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotToken) != refreshed {
+			t.Fatalf("refreshed oauth token was overwritten: got %q want %q", string(gotToken), refreshed)
+		}
+
+		// Group-readable (0640) regular token file MUST fail closed.
+		if err := os.Chmod(projToken, 0640); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected group-readable oauth token to fail closed, got success:\n%s", out)
+		}
+
+		// World-readable (0604) regular token file MUST fail closed.
+		if err := os.Chmod(projToken, 0604); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected world-readable oauth token to fail closed, got success:\n%s", out)
+		}
+	})
 }
