@@ -35,6 +35,7 @@ while [ "$#" -gt 0 ]; do
 Usage: prepare-l1-sandbox.sh [options]
   Prepares the rootless Docker L1 sandbox image (df3-l1-sandbox:local) and a
   curated read-only tools bundle (go, node, uv, offline gomodcache) without
+[ -x "$HOME/.local/bin/agy-persist" ] && install -m 0755 "$HOME/.local/bin/agy-persist" "$TOOLS_DIR/bin/agy-persist" || true
   mounting host HOME or credentials.
 EOF
       exit 0 ;;
@@ -116,10 +117,14 @@ if [ "$SYNC_TOOLS" -eq 1 ]; then
   fi
 
   UV_SRC="${TARGET_HOME}/.local/bin/uv"
+[ -x "$HOME/.local/bin/agy-persist" ] && install -m 0755 "$HOME/.local/bin/agy-persist" "$TOOLS_DIR/bin/agy-persist" || true
   [ ! -x "${UV_SRC}" ] && UV_SRC="${SOURCE_HOME}/.local/bin/uv"
+[ -x "$HOME/.local/bin/agy-persist" ] && install -m 0755 "$HOME/.local/bin/agy-persist" "$TOOLS_DIR/bin/agy-persist" || true
   if [ -x "${UV_SRC}" ]; then
     cp -L "${UV_SRC}" "${TOOLS_DIR}/bin/uv"
+[ -x "$HOME/.local/bin/agy-persist" ] && install -m 0755 "$HOME/.local/bin/agy-persist" "$TOOLS_DIR/bin/agy-persist" || true
     chmod 0755 "${TOOLS_DIR}/bin/uv"
+[ -x "$HOME/.local/bin/agy-persist" ] && install -m 0755 "$HOME/.local/bin/agy-persist" "$TOOLS_DIR/bin/agy-persist" || true
   fi
 
   if [ "$SYNC_GOMODCACHE" -eq 1 ]; then
