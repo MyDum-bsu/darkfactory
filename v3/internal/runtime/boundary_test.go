@@ -14,7 +14,7 @@ func TestGoScratch(t *testing.T) {
 			t.Fatal("executable tmpfs granted")
 		}
 	}
-	if got := strings.Join(checkScratch(Job{Role: "check", Args: []string{"go", "test"}}), " "); got != "--tmpfs /run/df3-go:rw,nosuid,nodev,exec,size=384m -e GOTMPDIR=/run/df3-go" {
+	if got := strings.Join(checkScratch(Job{Role: "check", Args: []string{"go", "test"}}), " "); got != "--tmpfs /run/df3-go:rw,nosuid,nodev,exec,size=2048m -e GOTMPDIR=/run/df3-go" {
 		t.Fatal(got)
 	}
 }

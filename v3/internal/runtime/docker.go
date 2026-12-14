@@ -23,7 +23,7 @@ import (
 // Go executes its compiled test binary; do not grant exec to ordinary tmpfs.
 func checkScratch(j Job) []string {
 	if j.Role == "check" && len(j.Args) > 0 && (j.Args[0] == "go" || j.Args[0] == "command") {
-		return []string{"--tmpfs", "/run/df3-go:rw,nosuid,nodev,exec,size=384m", "-e", "GOTMPDIR=/run/df3-go"}
+		return []string{"--tmpfs", "/run/df3-go:rw,nosuid,nodev,exec,size=2048m", "-e", "GOTMPDIR=/run/df3-go"}
 	}
 	return nil
 }
@@ -51,7 +51,7 @@ func docker(ctx context.Context, t ticket) (*exec.Cmd, error) {
 		return nil, fault.New("SANDBOX_DOCKER", "Verify rootless Docker access and the user socket")
 	}
 	j := t.Job
-	args := []string{"run", "--rm", "--name", "df3-" + t.Nonce, "--label", "df3.run=" + t.Nonce, "--init", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=512m", "-i", "--workdir=/work", "-e", "HOME=/tmp", "--entrypoint=/usr/bin/timeout"}
+	args := []string{"run", "--rm", "--name", "df3-" + t.Nonce, "--label", "df3.run=" + t.Nonce, "--init", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=2048m", "-i", "--workdir=/work", "-e", "HOME=/tmp", "--entrypoint=/usr/bin/timeout"}
 	args = append(args, checkScratch(j)...)
 	cmd := []string{"/driver", j.Seat.Provider, j.Seat.Model, j.Role, j.Effort}
 	mounts := map[string]string{"/work": j.Tree}

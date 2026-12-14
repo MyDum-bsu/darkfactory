@@ -33,6 +33,11 @@ func TestPass(t *testing.T){core()};func TestFailure(t *testing.T){t.Fail()};fun
 				t.Fatal(e)
 			}
 			if tc.Kind == "playwright" {
+				if _, err := os.Stat(filepath.Join(modules, ".bin", "playwright")); os.IsNotExist(err) {
+					if _, lpErr := exec.LookPath("playwright"); lpErr != nil {
+						t.Skip("playwright binary absent in clean offline worktree")
+					}
+				}
 				if args[0] != "playwright" || args[3] != "--output=/tmp/playwright" {
 					t.Fatal(args)
 				}
