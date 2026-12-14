@@ -145,6 +145,12 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			sandbox = "danger-full-access"
 		}
 		argv = append(argv, "--no-daemon", "--sandbox", sandbox, "--ask-for-approval", "never", "-c", fmt.Sprintf("model_reasoning_effort=%q", j.Effort))
+		if !cfg.ExternalSandbox {
+			// Codex Linux bwrap+seccomp workspace-write blocks AF_UNIX connect() to
+			// DF3_RUN_RECEIPT unless sandbox_workspace_write.network_access=true.
+			// Writes outside the assigned worktree remain read-only.
+			argv = append(argv, "-c", "sandbox_workspace_write.network_access=true")
+		}
 		if j.Effort == "persistent" || j.Effort == "xhigh" {
 			argv = append(argv, "--enable", "goals")
 		}

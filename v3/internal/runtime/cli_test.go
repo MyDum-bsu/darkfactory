@@ -53,6 +53,9 @@ func TestDirectPTY(t *testing.T) {
 					t.Fatal("wrong CLI parameters")
 				}
 			}
+			if seat.Provider == "codex" && !slices.Contains(l.Argv, "sandbox_workspace_write.network_access=true") {
+				t.Fatal("codex workspace-write missing AF_UNIX receipt socket access")
+			}
 			term := terminal{Address: "t7", Name: j.ID, PID: 42, Cwd: j.Tree, State: "live", Argv: l.Argv, Labels: v.labels()}
 			if !v.match(term, binding{"t7", 42}) || v.match(term, binding{"t7", 43}) {
 				t.Fatal("PID binding")
