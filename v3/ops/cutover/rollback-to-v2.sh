@@ -48,44 +48,81 @@ log() {
 
 is_stopped_state() {
   case "$1" in
-    inactive|failed|dead|not-found|"")
+    inactive|failed|dead|not-found)
       return 0 ;;
     *)
       return 1 ;;
   esac
 }
 
+# Query systemd unit active state without treating empty stdout or query errors (e.g. exit 1)
+# as proof of shutdown. Prints the non-empty state token and returns 0 only for recognized
+# systemd is-active responses (exit 0 for active states, exit 3/4 for non-active/not-found).
+query_unit_state() {
+  local unit="$1"
+  local out=""
+  local rc=0
+  out="$(systemctl --user is-active "${unit}" 2>/dev/null)" || rc=$?
+  out="${out%$'\r'}"
+  if [ -z "${out}" ]; then
+    return 1
+  fi
+  case "${rc}" in
+    0)
+      case "${out}" in
+        active|reloading|refreshing) ;;
+        *) return 1 ;;
+      esac
+      ;;
+    3|4)
+      case "${out}" in
+        inactive|failed|dead|not-found|activating|deactivating|maintenance) ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      return 1 ;;
+  esac
+  printf '%s' "${out}"
+  return 0
+}
+
 stop_and_verify_df3_unit() {
   local unit="$1"
-  local state
-  state="$(systemctl --user is-active "${unit}" 2>/dev/null || true)"
-  if ! is_stopped_state "${state}" || systemctl --user is-active --quiet "${unit}" 2>/dev/null; then
+  local state=""
+  if ! state="$(query_unit_state "${unit}")" || ! is_stopped_state "${state}"; then
     if ! systemctl --user stop "${unit}"; then
-      state="$(systemctl --user is-active "${unit}" 2>/dev/null || true)"
-      if ! is_stopped_state "${state}" || systemctl --user is-active --quiet "${unit}" 2>/dev/null; then
-        echo "FATAL: systemctl --user stop ${unit} failed and unit remains state=${state}; refusing to restore v2" >&2
+      state=""
+      if ! state="$(query_unit_state "${unit}")" || ! is_stopped_state "${state}"; then
+        echo "FATAL: systemctl --user stop ${unit} failed and unit is not confirmed stopped (state=${state:-<query-error>}); refusing to restore ${V2_UNIT_NAME}" >&2
         return 1
       fi
     fi
   fi
 
   local confirmed=0
+  local last_state="<query-error>"
   for _ in $(seq 1 "${STOP_WAIT_ITERS}"); do
-    state="$(systemctl --user is-active "${unit}" 2>/dev/null || true)"
-    if is_stopped_state "${state}" && ! systemctl --user is-active --quiet "${unit}" 2>/dev/null; then
-      confirmed=1
-      break
+    state=""
+    if state="$(query_unit_state "${unit}")"; then
+      last_state="${state}"
+      if is_stopped_state "${state}"; then
+        confirmed=1
+        break
+      fi
+    else
+      last_state="<query-error>"
     fi
     sleep "${STOP_WAIT_SLEEP}"
   done
 
   if [ "${confirmed}" -ne 1 ]; then
-    echo "FATAL: ${unit} did not reach stopped state (state=${state}); refusing to restore/start ${V2_UNIT_NAME}" >&2
+    echo "FATAL: ${unit} did not reach confirmed stopped state (state=${last_state}); refusing to restore/start ${V2_UNIT_NAME}" >&2
     return 1
   fi
 
   systemctl --user disable "${unit}" 2>/dev/null || true
-  log "confirmed ${unit} stopped (state=${state:-inactive})"
+  log "confirmed ${unit} stopped (state=${last_state})"
   return 0
 }
 
@@ -113,9 +150,9 @@ stop_and_verify_df3_unit df3-daemon.service
 
 # Double-check neither df3 unit is active before unmasking/restoring v2
 for unit in df3-hilbert-bridge.service df3-daemon.service; do
-  st="$(systemctl --user is-active "${unit}" 2>/dev/null || true)"
-  if ! is_stopped_state "${st}" || systemctl --user is-active --quiet "${unit}" 2>/dev/null; then
-    echo "FATAL: ${unit} is still active (state=${st}); refusing to restore ${V2_UNIT_NAME}" >&2
+  st=""
+  if ! st="$(query_unit_state "${unit}")" || ! is_stopped_state "${st}"; then
+    echo "FATAL: ${unit} is not in a confirmed stopped state (state=${st:-<query-error>}); refusing to restore ${V2_UNIT_NAME}" >&2
     exit 1
   fi
 done
@@ -154,13 +191,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now "${V2_UNIT_NAME}"
 
 # 4. Final verification
-if ! systemctl --user is-active --quiet "${V2_UNIT_NAME}"; then
-  echo "FATAL: ${V2_UNIT_NAME} failed to become active during rollback" >&2
+v2_final_state=""
+if ! v2_final_state="$(query_unit_state "${V2_UNIT_NAME}")" || [ "${v2_final_state}" != "active" ]; then
+  echo "FATAL: ${V2_UNIT_NAME} failed to become active during rollback (state=${v2_final_state:-<query-error>})" >&2
   exit 1
 fi
-if systemctl --user is-active --quiet df3-daemon.service || systemctl --user is-active --quiet df3-hilbert-bridge.service; then
-  echo "FATAL: df3 services still active after rollback" >&2
-  exit 1
-fi
+for unit in df3-daemon.service df3-hilbert-bridge.service; do
+  df3_final_state=""
+  if ! df3_final_state="$(query_unit_state "${unit}")" || ! is_stopped_state "${df3_final_state}"; then
+    echo "FATAL: ${unit} is not confirmed stopped after rollback (state=${df3_final_state:-<query-error>})" >&2
+    exit 1
+  fi
+done
 
 log "ROLLBACK COMPLETE: ${V2_UNIT_NAME} ACTIVE, df3 services STOPPED (Book and spools preserved)"

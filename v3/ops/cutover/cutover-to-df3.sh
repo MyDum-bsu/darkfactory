@@ -109,19 +109,100 @@ PY
 
 is_stopped_state() {
   case "$1" in
-    inactive|failed|dead|not-found|"")
+    inactive|failed|dead|not-found)
       return 0 ;;
     *)
       return 1 ;;
   esac
 }
 
+# Query systemd unit active state without mapping empty stdout or query errors (e.g. exit 1)
+# to inactive. Prints the non-empty state token and returns 0 only for recognized systemd
+# is-active responses (exit 0 for active states, exit 3/4 for non-active/not-found).
+query_unit_state() {
+  local unit="$1"
+  local out=""
+  local rc=0
+  out="$(systemctl --user is-active "${unit}" 2>/dev/null)" || rc=$?
+  out="${out%$'\r'}"
+  if [ -z "${out}" ]; then
+    return 1
+  fi
+  case "${rc}" in
+    0)
+      case "${out}" in
+        active|reloading|refreshing) ;;
+        *) return 1 ;;
+      esac
+      ;;
+    3|4)
+      case "${out}" in
+        inactive|failed|dead|not-found|activating|deactivating|maintenance) ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      return 1 ;;
+  esac
+  printf '%s' "${out}"
+  return 0
+}
+
+query_unit_enabled() {
+  local unit="$1"
+  local out=""
+  local rc=0
+  out="$(systemctl --user is-enabled "${unit}" 2>/dev/null)" || rc=$?
+  out="${out%$'\r'}"
+  if [ -z "${out}" ]; then
+    return 1
+  fi
+  case "${out}" in
+    enabled|enabled-runtime|linked|linked-runtime|alias|masked|masked-runtime|static|disabled|indirect|generated|transient|bad|not-found)
+      printf '%s' "${out}"
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+inspect_v2_state() {
+  V2_UNIT_LAYOUT="absent_or_system"
+  if [ -L "${V2_UNIT_PATH}" ]; then
+    local link_target
+    link_target="$(readlink "${V2_UNIT_PATH}" || true)"
+    if [ "${link_target}" = "/dev/null" ]; then
+      V2_UNIT_LAYOUT="masked"
+    else
+      V2_UNIT_LAYOUT="user_symlink"
+    fi
+  elif [ -f "${V2_UNIT_PATH}" ]; then
+    V2_UNIT_LAYOUT="user_regular_file"
+  elif [ -e "${V2_UNIT_PATH}" ]; then
+    echo "FATAL: unexpected non-regular systemd unit entry at ${V2_UNIT_PATH}" >&2
+    return 1
+  fi
+
+  V2_ACTIVE="unknown"
+  V2_ENABLED="unknown"
+  if command -v systemctl >/dev/null 2>&1; then
+    local st=""
+    if st="$(query_unit_state "${V2_UNIT_NAME}")"; then
+      V2_ACTIVE="${st}"
+    fi
+    local en=""
+    if en="$(query_unit_enabled "${V2_UNIT_NAME}")"; then
+      V2_ENABLED="${en}"
+    fi
+  fi
+  return 0
+}
+
 wait_unit_stopped() {
   local unit="$1"
   local state=""
   for _ in $(seq 1 "${STOP_WAIT_ITERS}"); do
-    state="$(systemctl --user is-active "${unit}" 2>/dev/null || true)"
-    if is_stopped_state "${state}" && ! systemctl --user is-active --quiet "${unit}" 2>/dev/null; then
+    if state="$(query_unit_state "${unit}")" && is_stopped_state "${state}"; then
       return 0
     fi
     sleep "${STOP_WAIT_SLEEP}"
@@ -314,7 +395,7 @@ fetch_bridge_status_no_argv() {
     return 1
   fi
   printf 'header = "Authorization: Bearer %s"\n' "${token}" \
-    | curl -sf --max-time 5 --config - "http://${addr}/api/factory-status" 2>/dev/null
+    | curl -q --noproxy '*' -sf --max-time 5 --config - "http://${addr}/api/factory-status" 2>/dev/null
 }
 
 log "mode=$( [ "$DRY_RUN" -eq 1 ] && echo DRY-RUN || echo APPLY ) v3_dir=${V3_DIR}"
@@ -370,30 +451,8 @@ if grep -qE "44100|/api/board|v2-board" "${SYSTEMD_SRC}/df3-daemon.service" "${S
   exit 1
 fi
 
-# 4. Preflight v2 user systemd unit layout & state (read-only)
-V2_UNIT_LAYOUT="absent_or_system"
-if [ -L "${V2_UNIT_PATH}" ]; then
-  LINK_TARGET="$(readlink "${V2_UNIT_PATH}" || true)"
-  if [ "${LINK_TARGET}" = "/dev/null" ]; then
-    V2_UNIT_LAYOUT="masked"
-  else
-    V2_UNIT_LAYOUT="user_symlink"
-  fi
-elif [ -f "${V2_UNIT_PATH}" ]; then
-  V2_UNIT_LAYOUT="user_regular_file"
-elif [ -e "${V2_UNIT_PATH}" ]; then
-  echo "FATAL: unexpected non-regular systemd unit entry at ${V2_UNIT_PATH}" >&2
-  exit 1
-fi
-
-V2_ACTIVE="unknown"
-V2_ENABLED="unknown"
-if command -v systemctl >/dev/null 2>&1; then
-  V2_ACTIVE="$(systemctl --user is-active "${V2_UNIT_NAME}" 2>/dev/null || true)"
-  [ -z "$V2_ACTIVE" ] && V2_ACTIVE="inactive"
-  V2_ENABLED="$(systemctl --user is-enabled "${V2_UNIT_NAME}" 2>/dev/null || true)"
-  [ -z "$V2_ENABLED" ] && V2_ENABLED="disabled"
-fi
+# 4. Preflight v2 user systemd unit layout & state (read-only; never maps empty output to inactive/disabled)
+inspect_v2_state
 log "legacy v2 ${V2_UNIT_NAME} layout=${V2_UNIT_LAYOUT} active=${V2_ACTIVE} enabled=${V2_ENABLED} (v2 Board stays retired)"
 
 # Resolve sandbox image if available in read-only mode
@@ -445,7 +504,16 @@ fi
 
 # ── APPLY MODE ───────────────────────────────────────────────────────────────
 
-if [ "$FORCE" -eq 0 ] && [ "$V2_ACTIVE" = "active" ]; then
+if ! command -v systemctl >/dev/null 2>&1; then
+  echo "FATAL: systemctl binary not found in PATH" >&2
+  exit 1
+fi
+if [ "${V2_ACTIVE}" = "unknown" ]; then
+  echo "FATAL: cannot determine live state of ${V2_UNIT_NAME} (state=unknown); aborting cutover before making changes" >&2
+  exit 1
+fi
+
+if [ "$FORCE" -eq 0 ] && ! is_stopped_state "${V2_ACTIVE}"; then
   if pgrep -f "armwrestling.*v4|mo-v4-" >/dev/null 2>&1; then
     echo "FATAL: active Armwrestling/MO-v4 run detected; wait for completion or pass --force" >&2
     exit 1
@@ -514,6 +582,21 @@ else
   chmod 0600 "${TOKEN_FILE}"
 fi
 
+# Recheck live v2 state & layout immediately before recording snapshot and switching
+# (never rely on the stale pre-build snapshot from preflight).
+inspect_v2_state
+if [ "${V2_ACTIVE}" = "unknown" ]; then
+  echo "FATAL: cannot determine live state of ${V2_UNIT_NAME} immediately before cutover switch; aborting before touching v2" >&2
+  exit 1
+fi
+if [ "$FORCE" -eq 0 ] && ! is_stopped_state "${V2_ACTIVE}"; then
+  if pgrep -f "armwrestling.*v4|mo-v4-" >/dev/null 2>&1; then
+    echo "FATAL: active Armwrestling/MO-v4 run detected immediately before switch; wait for completion or pass --force" >&2
+    exit 1
+  fi
+fi
+log "pre-switch recheck: legacy v2 ${V2_UNIT_NAME} layout=${V2_UNIT_LAYOUT} active=${V2_ACTIVE} enabled=${V2_ENABLED}"
+
 # Record rollback snapshot before changing services
 python3 - "${STATE_DIR}/pre-cutover-state.json" "${V2_ACTIVE}" "${V2_ENABLED}" "${V2_UNIT_LAYOUT}" "${V2_UNIT_BACKUP}" "${BIN_DEST}" "${FLEET_YAML}" "${BOOK_DB}" "${SANDBOX_IMAGE}" "${TOOLS_DIR}" <<'PY'
 import json, os, sys, time
@@ -543,7 +626,9 @@ rm -f "${STATE_DIR}/STOP"
 # restarts darkfactory-dispatcher.service so cutover NEVER leaves both controllers down!
 ROLLBACK_ON_FAIL=0
 V2_WAS_ACTIVE=0
-[ "${V2_ACTIVE}" = "active" ] && V2_WAS_ACTIVE=1
+case "${V2_ACTIVE}" in
+  active|activating|reloading|refreshing) V2_WAS_ACTIVE=1 ;;
+esac
 V2_WAS_ENABLED=0
 [ "${V2_ENABLED}" = "enabled" ] && V2_WAS_ENABLED=1
 V2_UNIT_ARCHIVED=0
@@ -587,10 +672,11 @@ restore_v2_on_failure() {
   fi
   if [ "${V2_WAS_ACTIVE}" -eq 1 ]; then
     systemctl --user start "${V2_UNIT_NAME}" 2>/dev/null
-    if systemctl --user is-active --quiet "${V2_UNIT_NAME}" 2>/dev/null; then
+    local v2_restored_st=""
+    if v2_restored_st="$(query_unit_state "${V2_UNIT_NAME}")" && [ "${v2_restored_st}" = "active" ]; then
       log "auto-restore succeeded: ${V2_UNIT_NAME} is ACTIVE again"
     else
-      echo "FATAL: auto-restore failed to restart ${V2_UNIT_NAME}" >&2
+      echo "FATAL: auto-restore failed to restart ${V2_UNIT_NAME} (state=${v2_restored_st:-<query-error>})" >&2
     fi
   fi
   exit "${rc}"
@@ -599,15 +685,23 @@ trap restore_v2_on_failure EXIT
 
 # Step C: Safely stop, disable, archive regular user unit (if present), and mask v2 dispatcher
 log "stopping, archiving (if user unit), and masking legacy v2 ${V2_UNIT_NAME}"
-ROLLBACK_ON_FAIL=1
-
-if [ "${V2_WAS_ACTIVE}" -eq 1 ] || ! is_stopped_state "${V2_ACTIVE}"; then
-  systemctl --user stop "${V2_UNIT_NAME}"
-  if ! wait_unit_stopped "${V2_UNIT_NAME}"; then
-    echo "FATAL: ${V2_UNIT_NAME} failed to stop; refusing to start df3 alongside v2" >&2
-    exit 1
-  fi
+V2_LIVE_STATE=""
+if ! V2_LIVE_STATE="$(query_unit_state "${V2_UNIT_NAME}")"; then
+  echo "FATAL: failed to query live state of ${V2_UNIT_NAME} before stopping; aborting cutover before touching v2" >&2
+  exit 1
 fi
+if ! is_stopped_state "${V2_LIVE_STATE}"; then
+  case "${V2_LIVE_STATE}" in
+    active|activating|reloading|refreshing) V2_WAS_ACTIVE=1 ;;
+  esac
+  ROLLBACK_ON_FAIL=1
+  systemctl --user stop "${V2_UNIT_NAME}"
+fi
+if ! wait_unit_stopped "${V2_UNIT_NAME}"; then
+  echo "FATAL: ${V2_UNIT_NAME} did not reach confirmed stopped state; refusing to start df3 alongside v2" >&2
+  exit 1
+fi
+ROLLBACK_ON_FAIL=1
 systemctl --user disable "${V2_UNIT_NAME}" 2>/dev/null || true
 
 if [ "${V2_UNIT_LAYOUT}" = "user_regular_file" ] || [ "${V2_UNIT_LAYOUT}" = "user_symlink" ]; then
@@ -659,8 +753,8 @@ systemctl --user enable --now df3-hilbert-bridge.service
 log "running live df3 health checks (verifying listener UID+MainPID before sending credentials)"
 HEALTH_OK=0
 for _ in $(seq 1 "${HEALTH_WAIT_ITERS}"); do
-  if systemctl --user is-active --quiet df3-daemon.service && \
-     systemctl --user is-active --quiet df3-hilbert-bridge.service && \
+  if [ "$(query_unit_state df3-daemon.service || true)" = "active" ] && \
+     [ "$(query_unit_state df3-hilbert-bridge.service || true)" = "active" ] && \
      [ -f "${BOOK_DB}" ] && \
      "${BIN_DEST}" status --book "${BOOK_DB}" --json >/dev/null 2>&1; then
     BRIDGE_PID="$(systemctl --user show -p MainPID --value df3-hilbert-bridge.service 2>/dev/null || true)"

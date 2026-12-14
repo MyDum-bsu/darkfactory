@@ -363,6 +363,137 @@ for raw in sys.stdin:
 	if string(beforeBytes) != string(afterBytes) {
 		t.Fatal("docs.json was modified while core.lock was flocked!")
 	}
+
+	// Subtest C: Offline --ensure-spaces MUST hold Herdr's shared core.lock exclusive flock
+	// across the ENTIRE read -> modify -> write -> atomic rename sequence so a concurrent
+	// herdr-core startup cannot acquire core.lock before os.replace completes.
+	_, _, fakeHome3, regPath3 := cutoverFixture(t, false)
+	coreLock3 := filepath.Join(filepath.Dir(regPath3), "core.lock")
+	siteDir := filepath.Join(fakeHome3, "pyhook")
+	if err := os.MkdirAll(siteDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	probeJSON := filepath.Join(fakeHome3, "lock-probe.json")
+	waiterDone := filepath.Join(fakeHome3, "waiter-done.json")
+	siteCustomize := `import fcntl, json, os, pathlib, subprocess, sys, time
+
+_real_replace = os.replace
+_core_lock = ` + fmt.Sprintf("%q", coreLock3) + `
+_reg_path = ` + fmt.Sprintf("%q", regPath3) + `
+_probe_out = ` + fmt.Sprintf("%q", probeJSON) + `
+_waiter_out = ` + fmt.Sprintf("%q", waiterDone) + `
+
+def _checked_replace(src, dst):
+    if os.path.abspath(str(dst)) == os.path.abspath(_reg_path):
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        # 1. Non-blocking concurrent herdr-core startup probe MUST get BlockingIOError (EWOULDBLOCK).
+        nb_code = (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "try:\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "except BlockingIOError:\n"
+            "    sys.exit(42)\n"
+            "sys.exit(0)\n"
+        )
+        nb = subprocess.run([sys.executable, "-c", nb_code, _core_lock], env=clean_env, close_fds=True)
+        # 2. Spawn a blocking concurrent herdr-core startup waiter; it MUST stay blocked until after os.replace + unlock!
+        waiter_code = (
+            "import fcntl, json, os, pathlib, sys\n"
+            "lock_p, reg_p, out_p = sys.argv[1:4]\n"
+            "fd = os.open(lock_p, os.O_RDWR)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "raw = pathlib.Path(reg_p).read_text(encoding='utf-8')\n"
+            "saw_hilbert = 'sp12eaba5b0ab7bd4373adf448a39b68b0' in raw\n"
+            "tmp = out_p + '.tmp'\n"
+            "pathlib.Path(tmp).write_text(json.dumps({'saw_hilbert': saw_hilbert}), encoding='utf-8')\n"
+            "os.replace(tmp, out_p)\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        )
+        waiter = subprocess.Popen(
+            [sys.executable, "-c", waiter_code, _core_lock, _reg_path, _waiter_out],
+            env=clean_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        time.sleep(0.08)
+        waiter_still_blocked = waiter.poll() is None and not os.path.exists(_waiter_out)
+        pathlib.Path(_probe_out).write_text(
+            json.dumps({
+                "nonblock_rc": nb.returncode,
+                "waiter_blocked_before_replace": waiter_still_blocked,
+            }),
+            encoding="utf-8",
+        )
+    return _real_replace(src, dst)
+
+os.replace = _checked_replace
+`
+	if err := os.WriteFile(filepath.Join(siteDir, "sitecustomize.py"), []byte(siteCustomize), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd3 := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+		"--input", fleetJSONPath, "--home", fakeHome3, "--registry", regPath3, "--ensure-spaces")
+	cmd3.Env = append(os.Environ(), "PYTHONPATH="+siteDir)
+	out3, err3 := cmd3.CombinedOutput()
+	if err3 != nil {
+		t.Fatalf("offline --ensure-spaces with lock probe failed: %v\n%s", err3, out3)
+	}
+	if !strings.Contains(string(out3), "spaces_created=1 (Hilbert)") || !strings.Contains(string(out3), "method=locked_offline") {
+		t.Fatalf("unexpected offline output: %s", out3)
+	}
+	probeBytes, err := os.ReadFile(probeJSON)
+	if err != nil {
+		t.Fatalf("os.replace lock probe did not execute: %v", err)
+	}
+	var probe struct {
+		NonblockRC                 int  `json:"nonblock_rc"`
+		WaiterBlockedBeforeReplace bool `json:"waiter_blocked_before_replace"`
+	}
+	if err := json.Unmarshal(probeBytes, &probe); err != nil {
+		t.Fatal(err)
+	}
+	if probe.NonblockRC != 42 {
+		t.Fatalf("core.lock was NOT held exclusively across os.replace! nonblock_rc=%d (want 42=BlockingIOError)", probe.NonblockRC)
+	}
+	if !probe.WaiterBlockedBeforeReplace {
+		t.Fatal("concurrent herdr-core startup acquired core.lock BEFORE os.replace completed!")
+	}
+	// Wait for concurrent herdr-core waiter to acquire core.lock after release and inspect docs.json.
+	deadline := time.Now().Add(5 * time.Second)
+	var waiterBytes []byte
+	for time.Now().Before(deadline) {
+		if b, readErr := os.ReadFile(waiterDone); readErr == nil {
+			waiterBytes = b
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(waiterBytes) == 0 {
+		t.Fatal("concurrent herdr-core waiter never acquired core.lock after generate-fleet exited (lock leaked!)")
+	}
+	var waiterRes struct {
+		SawHilbert bool `json:"saw_hilbert"`
+	}
+	if err := json.Unmarshal(waiterBytes, &waiterRes); err != nil {
+		t.Fatal(err)
+	}
+	if !waiterRes.SawHilbert {
+		t.Fatal("concurrent herdr-core waiter did not observe Hilbert Space after acquiring released core.lock")
+	}
+	// Confirm core.lock is cleanly unlocked once both processes finish.
+	postLock, err := os.OpenFile(coreLock3, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer postLock.Close()
+	if err := syscall.Flock(int(postLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("core.lock still locked after offline write finished: %v", err)
+	}
+	_ = syscall.Flock(int(postLock.Fd()), syscall.LOCK_UN)
 }
 
 func writeFakeSystemctl(t *testing.T, binDir, stateDir, unitDir, logFile string) {
@@ -393,6 +524,22 @@ case "${cmd}" in
     quiet=0
     if [ "${1:-}" = "--quiet" ]; then quiet=1; shift; fi
     u="$1"
+    if [ -f "${STATE_DIR}/${u}.query_fail_empty" ]; then
+      exit 1
+    fi
+    if [ -f "${STATE_DIR}/${u}.activate_after_preflight" ]; then
+      rm -f "${STATE_DIR}/${u}.activate_after_preflight"
+      echo "active" > "${STATE_DIR}/${u}.active"
+      [ "$quiet" -eq 0 ] && echo "inactive"
+      exit 3
+    fi
+    if [ -f "${STATE_DIR}/${u}.query_fail_after_preflight" ]; then
+      rm -f "${STATE_DIR}/${u}.query_fail_after_preflight"
+      : > "${STATE_DIR}/${u}.query_fail_empty"
+      st="$(get_state "${u}")"
+      [ "$quiet" -eq 0 ] && echo "${st}"
+      [ "${st}" = "active" ] && exit 0 || exit 3
+    fi
     st="$(get_state "${u}")"
     [ "$quiet" -eq 0 ] && echo "${st}"
     [ "${st}" = "active" ] && exit 0 || exit 3 ;;
@@ -660,14 +807,31 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Plant a poisoned ~/.curlrc and proxy env vars to prove curl -q --noproxy '*' ignores both!
+		if err := os.WriteFile(filepath.Join(fakeHome, ".curlrc"), []byte("proxy = \"http://127.0.0.1:1\"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var env []string
+		for _, kv := range os.Environ() {
+			k := strings.ToUpper(strings.SplitN(kv, "=", 2)[0])
+			if k == "HTTP_PROXY" || k == "ALL_PROXY" || k == "NO_PROXY" || k == "CURL_HOME" {
+				continue
+			}
+			env = append(env, kv)
+		}
 		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "cutover-to-df3.sh"),
 			"--apply", "--skip-build", "--force",
 			"--home", fakeHome, "--registry", regPath, "--tools", toolsDir, "--image", imageID,
 			"--bridge-addr", ln.Addr().String())
-		cmd.Env = append(os.Environ(),
+		cmd.Env = append(env,
 			"DF3_PREPEND_PATH="+fakeBin,
 			"DF3_STOP_WAIT_ITERS=3", "DF3_STOP_WAIT_SLEEP=0.05",
 			"DF3_HEALTH_WAIT_ITERS=5", "DF3_HEALTH_WAIT_SLEEP=0.05",
+			"CURL_HOME="+fakeHome,
+			"HTTP_PROXY=http://127.0.0.1:1",
+			"http_proxy=http://127.0.0.1:1",
+			"ALL_PROXY=http://127.0.0.1:1",
+			"NO_PROXY=",
 		)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -685,7 +849,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 		if err != nil || string(bakBytes) != origUnit {
 			t.Fatalf("archived v2 backup mismatch: err=%v got=%q", err, bakBytes)
 		}
-		// 2. Verify curl argv NEVER contained bearer token or -H Authorization!
+		// 2. Verify curl argv NEVER contained bearer token or -H Authorization, AND pinned -q + --noproxy '*'!
 		argvLogBytes, err := os.ReadFile(curlArgvLog)
 		if err != nil {
 			t.Fatal(err)
@@ -694,8 +858,200 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 		if strings.Contains(argvLog, secretToken) || strings.Contains(argvLog, "Bearer") || strings.Contains(argvLog, "Authorization") {
 			t.Fatalf("bearer token leaked in curl argv: %s", argvLog)
 		}
+		if !strings.HasPrefix(strings.TrimSpace(argvLog), "-q ") {
+			t.Fatalf("expected curl to pass -q as its first flag to ignore ~/.curlrc, got argv: %s", argvLog)
+		}
+		if !strings.Contains(argvLog, "--noproxy *") {
+			t.Fatalf("expected curl to pass --noproxy '*' for direct loopback, got argv: %s", argvLog)
+		}
 		if !strings.Contains(argvLog, "--config -") {
 			t.Fatalf("expected curl --config - stdin auth, got argv: %s", argvLog)
+		}
+	})
+
+	// ── Subtest D: Stale pre-build v2 snapshot MUST be rechecked immediately before stopping/switching! ──
+	t.Run("StalePreflightSnapshotRecheckedBeforeSwitch", func(t *testing.T) {
+		t.Parallel()
+		cutoverDir, _, fakeHome, regPath := cutoverFixture(t, true)
+		unitDir := filepath.Join(fakeHome, ".config", "systemd", "user")
+		if err := os.MkdirAll(unitDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		origUnit := "[Unit]\nDescription=v2 stale preflight test\n[Service]\nExecStart=/bin/true\n"
+		v2UnitPath := filepath.Join(unitDir, "darkfactory-dispatcher.service")
+		if err := os.WriteFile(v2UnitPath, []byte(origUnit), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(fakeHome, ".local", "state", "df3-live")
+		cfgDir := filepath.Join(fakeHome, ".config", "df3")
+		_ = os.MkdirAll(stateDir, 0700)
+		_ = os.MkdirAll(cfgDir, 0700)
+		b, err := book.Open(filepath.Join(stateDir, "book.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = b.Change(1, "seed", func(x *book.Tx) error {
+			x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+			return nil
+		})
+		b.Close()
+		secretToken := "tok_stale_recheck_canary_12345"
+		_ = os.WriteFile(filepath.Join(cfgDir, "bridge.token"), []byte(secretToken+"\n"), 0600)
+
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+secretToken {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"counts":{"projects":9},"profiles":["quick","feature","hardened","research"]}`))
+		})}
+		go srv.Serve(ln)
+		defer srv.Close()
+
+		fakeBin := filepath.Join(fakeHome, "fakebin")
+		fakeState := filepath.Join(fakeHome, "fakectl-state")
+		logFile := filepath.Join(fakeHome, "systemctl.log")
+		_ = os.MkdirAll(fakeBin, 0700)
+		_ = os.MkdirAll(fakeState, 0700)
+		writeFakeSystemctl(t, fakeBin, fakeState, unitDir, logFile)
+		// Preflight observes inactive, then v2 starts (active) BEFORE Step C switch!
+		_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"), []byte("inactive\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.activate_after_preflight"), []byte("1\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "df3-hilbert-bridge.service.mainpid"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600)
+
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "cutover-to-df3.sh"),
+			"--apply", "--skip-build", "--force",
+			"--home", fakeHome, "--registry", regPath, "--tools", toolsDir, "--image", imageID,
+			"--bridge-addr", ln.Addr().String())
+		cmd.Env = append(os.Environ(),
+			"DF3_PREPEND_PATH="+fakeBin,
+			"DF3_STOP_WAIT_ITERS=3", "DF3_STOP_WAIT_SLEEP=0.05",
+			"DF3_HEALTH_WAIT_ITERS=5", "DF3_HEALTH_WAIT_SLEEP=0.05",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cutover with post-preflight v2 activation failed: %v\n%s", err, out)
+		}
+		ctlLogBytes, _ := os.ReadFile(logFile)
+		ctlLog := string(ctlLogBytes)
+		stopIdx := strings.Index(ctlLog, "--user stop darkfactory-dispatcher.service")
+		startDF3Idx := strings.Index(ctlLog, "--user enable --now df3-daemon.service")
+		if stopIdx < 0 || startDF3Idx < 0 || stopIdx > startDF3Idx {
+			t.Fatalf("cutover skipped stopping newly-active v2 before starting df3!\nlog:\n%s", ctlLog)
+		}
+		v2State, _ := os.ReadFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"))
+		if strings.TrimSpace(string(v2State)) != "inactive" {
+			t.Fatalf("v2 dispatcher left active alongside df3: state=%q", v2State)
+		}
+	})
+
+	// ── Subtest E: Unknown/empty status query during cutover (preflight OR pre-switch) MUST abort fail-closed! ──
+	t.Run("AbortsOnEmptyOrFailedV2StatusQuery", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			flag string
+		}{
+			{name: "PreflightEmptyQuery", flag: "darkfactory-dispatcher.service.query_fail_empty"},
+			{name: "PreSwitchEmptyQuery", flag: "darkfactory-dispatcher.service.query_fail_after_preflight"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cutoverDir, _, fakeHome, regPath := cutoverFixture(t, true)
+				unitDir := filepath.Join(fakeHome, ".config", "systemd", "user")
+				_ = os.MkdirAll(unitDir, 0700)
+				v2UnitPath := filepath.Join(unitDir, "darkfactory-dispatcher.service")
+				origUnit := "[Unit]\nDescription=v2 intact\n"
+				_ = os.WriteFile(v2UnitPath, []byte(origUnit), 0644)
+
+				fakeBin := filepath.Join(fakeHome, "fakebin")
+				fakeState := filepath.Join(fakeHome, "fakectl-state")
+				logFile := filepath.Join(fakeHome, "systemctl.log")
+				_ = os.MkdirAll(fakeBin, 0700)
+				_ = os.MkdirAll(fakeState, 0700)
+				writeFakeSystemctl(t, fakeBin, fakeState, unitDir, logFile)
+				_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"), []byte("inactive\n"), 0600)
+				_ = os.WriteFile(filepath.Join(fakeState, tc.flag), []byte("1\n"), 0600)
+
+				cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "cutover-to-df3.sh"),
+					"--apply", "--skip-build", "--force",
+					"--home", fakeHome, "--registry", regPath, "--tools", toolsDir, "--image", imageID)
+				cmd.Env = append(os.Environ(),
+					"DF3_PREPEND_PATH="+fakeBin,
+					"DF3_STOP_WAIT_ITERS=2", "DF3_STOP_WAIT_SLEEP=0.05",
+				)
+				out, err := cmd.CombinedOutput()
+				if err == nil {
+					t.Fatalf("%s: expected cutover to abort on empty/failed v2 status query:\n%s", tc.name, out)
+				}
+				ctlLog, _ := os.ReadFile(logFile)
+				for _, forbidden := range []string{"mask darkfactory-dispatcher", "enable --now df3-daemon", "enable --now df3-hilbert-bridge"} {
+					if strings.Contains(string(ctlLog), forbidden) {
+						t.Fatalf("%s: cutover executed %q despite unknown/empty v2 status!\nlog:\n%s", tc.name, forbidden, ctlLog)
+					}
+				}
+				st, lerr := os.Lstat(v2UnitPath)
+				if lerr != nil || !st.Mode().IsRegular() {
+					t.Fatalf("%s: v2 unit file was mutated despite abort: err=%v st=%v", tc.name, lerr, st)
+				}
+			})
+		}
+	})
+
+	// ── Subtest F: Auto-restore direction MUST refuse to unmask/start v2 when df3 status query returns exit 1 + empty stdout! ──
+	t.Run("AutoRestoreRefusesV2StartOnEmptyDF3StatusQuery", func(t *testing.T) {
+		t.Parallel()
+		cutoverDir, _, fakeHome, regPath := cutoverFixture(t, true)
+		unitDir := filepath.Join(fakeHome, ".config", "systemd", "user")
+		_ = os.MkdirAll(unitDir, 0700)
+		v2UnitPath := filepath.Join(unitDir, "darkfactory-dispatcher.service")
+		_ = os.WriteFile(v2UnitPath, []byte("[Unit]\nDescription=v2 auto-restore guard\n"), 0644)
+
+		fakeBin := filepath.Join(fakeHome, "fakebin")
+		fakeState := filepath.Join(fakeHome, "fakectl-state")
+		logFile := filepath.Join(fakeHome, "systemctl.log")
+		_ = os.MkdirAll(fakeBin, 0700)
+		_ = os.MkdirAll(fakeState, 0700)
+		writeFakeSystemctl(t, fakeBin, fakeState, unitDir, logFile)
+		_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"), []byte("active\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.enabled"), []byte("enabled\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "df3-daemon.service.fail_start"), []byte("1\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "df3-daemon.service.query_fail_empty"), []byte("1\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "df3-hilbert-bridge.service.query_fail_empty"), []byte("1\n"), 0600)
+
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "cutover-to-df3.sh"),
+			"--apply", "--skip-build", "--force",
+			"--home", fakeHome, "--registry", regPath, "--tools", toolsDir, "--image", imageID)
+		cmd.Env = append(os.Environ(),
+			"DF3_PREPEND_PATH="+fakeBin,
+			"DF3_STOP_WAIT_ITERS=2", "DF3_STOP_WAIT_SLEEP=0.05",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected cutover failure:\n%s", out)
+		}
+		if !strings.Contains(string(out), "auto-restore could not confirm df3 shutdown") {
+			t.Fatalf("expected auto-restore fail-closed diagnostic, got:\n%s", out)
+		}
+		ctlLog, _ := os.ReadFile(logFile)
+		for _, forbidden := range []string{"unmask darkfactory-dispatcher", "start darkfactory-dispatcher", "enable darkfactory-dispatcher"} {
+			if strings.Contains(string(ctlLog), forbidden) {
+				t.Fatalf("auto-restore ran %q despite empty/errored df3 status queries!\nlog:\n%s", forbidden, ctlLog)
+			}
+		}
+		linkTarget, rerr := os.Readlink(v2UnitPath)
+		if rerr != nil || linkTarget != "/dev/null" {
+			t.Fatalf("expected v2 unit to remain masked when df3 shutdown unconfirmed, got target=%q err=%v", linkTarget, rerr)
+		}
+		v2State, _ := os.ReadFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"))
+		if strings.TrimSpace(string(v2State)) == "active" {
+			t.Fatal("auto-restore restarted v2 while df3 status query returned empty/error!")
 		}
 	})
 
@@ -917,6 +1273,47 @@ func TestRollbackRefusesToStartV2WhenDF3FailsToStop(t *testing.T) {
 		ctlLog, _ := os.ReadFile(logFile)
 		if strings.Contains(string(ctlLog), "darkfactory-dispatcher") {
 			t.Fatalf("rollback touched v2 while df3-daemon stayed active:\n%s", ctlLog)
+		}
+	})
+
+	// Subtest A3: Fake systemctl returns exit 1 + empty stdout for all df3 status queries ->
+	// MUST fail closed WITHOUT unmasking or starting v2!
+	t.Run("QueryFailureEmptyStdoutRefusesV2Restore", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fakeBin, fakeState, unitDir, logFile, bookPath, spoolFile := setupRollbackFixture(t)
+		_ = os.WriteFile(filepath.Join(fakeState, "df3-daemon.service.query_fail_empty"), []byte("1\n"), 0600)
+		_ = os.WriteFile(filepath.Join(fakeState, "df3-hilbert-bridge.service.query_fail_empty"), []byte("1\n"), 0600)
+
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "rollback-to-v2.sh"), "--apply", "--home", fakeHome)
+		cmd.Env = append(os.Environ(), "DF3_PREPEND_PATH="+fakeBin, "DF3_STOP_WAIT_ITERS=2", "DF3_STOP_WAIT_SLEEP=0.05")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("rollback must fail closed when df3 status query exits 1 with empty stdout:\n%s", out)
+		}
+		ctlLog, _ := os.ReadFile(logFile)
+		for _, forbidden := range []string{
+			"unmask darkfactory-dispatcher",
+			"enable --now darkfactory-dispatcher",
+			"enable darkfactory-dispatcher",
+			"start darkfactory-dispatcher",
+		} {
+			if strings.Contains(string(ctlLog), forbidden) {
+				t.Fatalf("rollback ran %q despite exit-1 empty df3 status queries!\nlog:\n%s", forbidden, ctlLog)
+			}
+		}
+		linkTarget, rerr := os.Readlink(filepath.Join(unitDir, "darkfactory-dispatcher.service"))
+		if rerr != nil || linkTarget != "/dev/null" {
+			t.Fatalf("v2 unit should remain masked after failed df3 status query, got target=%q err=%v", linkTarget, rerr)
+		}
+		v2State, _ := os.ReadFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"))
+		if strings.TrimSpace(string(v2State)) == "active" {
+			t.Fatal("rollback started v2 despite exit-1 empty df3 status queries!")
+		}
+		if b, _ := os.ReadFile(bookPath); string(b) != "book-evidence-bytes" {
+			t.Fatal("rollback damaged Book")
+		}
+		if s, _ := os.ReadFile(spoolFile); string(s) != `{"id":"audit"}` {
+			t.Fatal("rollback damaged spool")
 		}
 	})
 

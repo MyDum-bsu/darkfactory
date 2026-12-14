@@ -279,22 +279,32 @@ func isTrivialDocOrConfigPath(name string) bool {
 	segments := strings.Split(strings.ToLower(name), "/")
 	for i, seg := range segments {
 		// Reject all dotfiles and dot-directories (.github, .gitlab-ci.yml,
-		// .circleci, .husky, .agents, .vscode, .pre-commit-config.yaml, etc.).
+		// .circleci, .husky, .agents, .claude, .gemini, .vscode, .pre-commit-config.yaml, etc.).
 		if seg == "" || strings.HasPrefix(seg, ".") {
 			return false
 		}
 		if i < len(segments)-1 {
 			switch seg {
-			case "ops", "deploy", "systemd", "scripts", "ci", "bin", "hooks", "workflows":
+			case "ops", "deploy", "systemd", "scripts", "ci", "bin", "hooks", "workflows",
+				"requirements", "constraints":
 				return false
 			}
 		}
 	}
 	base := segments[len(segments)-1]
+	ext := strings.ToLower(filepath.Ext(base))
+	stem := strings.TrimSuffix(base, ext)
+	// Reject agent instruction / prompt / skill files anywhere in the tree.
+	switch stem {
+	case "agents", "agents.override", "agents.local",
+		"claude", "claude.override", "claude.local",
+		"gemini", "gemini.override", "gemini.local",
+		"codex", "skill", "copilot-instructions":
+		return false
+	}
 	// Reject dependency/build/container/CI files even if they end in .txt or have no extension.
 	if base == "cmakelists.txt" ||
-		strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") ||
-		strings.HasPrefix(base, "constraints") && strings.HasSuffix(base, ".txt") ||
+		ext == ".txt" && (strings.Contains(base, "requirements") || strings.Contains(base, "constraints")) ||
 		strings.HasPrefix(base, "dockerfile") ||
 		strings.HasPrefix(base, "makefile") ||
 		strings.HasPrefix(base, "jenkinsfile") ||
@@ -310,7 +320,7 @@ func isTrivialDocOrConfigPath(name string) bool {
 	}
 	// Strict allowlist of genuinely inert prose/documentation extensions ONLY.
 	// Arbitrary .yaml/.yml/.json/.toml/.ini/.cfg/.conf/code/script files never skip L2.
-	switch strings.ToLower(filepath.Ext(base)) {
+	switch ext {
 	case ".md", ".markdown", ".txt", ".rst", ".adoc":
 		return true
 	default:

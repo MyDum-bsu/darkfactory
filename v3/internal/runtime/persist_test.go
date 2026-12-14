@@ -239,11 +239,21 @@ func TestTrivialDocsOrConfigOnly(t *testing.T) {
 		t.Fatal("symlink docs/link.md (120000) MUST NOT be treated as trivial")
 	}
 
-	// CI, automation, config, scripts, and code files MUST NOT skip L2!
+	// CI, agent instruction, dependency, automation, config, scripts, and code files MUST NOT skip L2!
 	for _, nonTrivial := range []string{
 		".gitlab-ci.yml",
 		".circleci/config.yml",
 		".github/workflows/ci.yml",
+		".agents/rules/global.md",
+		".claude/instructions.md",
+		".gemini/guide.md",
+		"AGENTS.md",
+		"sub/AGENTS.md",
+		"AGENTS.override.md",
+		"CLAUDE.md",
+		"GEMINI.md",
+		"SKILL.md",
+		"skills/demo/SKILL.md",
 		"Makefile",
 		"Dockerfile",
 		"Dockerfile.l1",
@@ -254,7 +264,15 @@ func TestTrivialDocsOrConfigOnly(t *testing.T) {
 		"pyproject.toml",
 		"go.mod",
 		"requirements.txt",
+		"requirements-dev.txt",
+		"dev-requirements.txt",
+		"requirements/dev.txt",
+		"backend/requirements/prod.txt",
+		"constraints.txt",
+		"dev-constraints.txt",
+		"constraints/py312.txt",
 		"CMakeLists.txt",
+		"cpp/CMakeLists.txt",
 		"ops/README.md",
 		"scripts/notes.md",
 		"ops/cutover.sh",

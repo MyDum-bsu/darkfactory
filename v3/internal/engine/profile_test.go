@@ -268,6 +268,27 @@ func TestProfileQuickSkipsPlanAndOptionalL2ForDocs(t *testing.T) {
 	if s4.Requests["R1"].Status != "done" || s4.Proofs["P1"].L2Skipped || s4.Proofs["P1"].L2 == "" {
 		t.Fatalf("quick .gitlab-ci.yml must require blind L2: %+v", s4.Proofs["P1"])
 	}
+
+	// Agent instruction files (100644 AGENTS.md) and dependency inputs (100644 requirements/dev.txt) MUST NOT skip blind L2!
+	for _, path := range []string{"AGENTS.md", "requirements/dev.txt"} {
+		rDir, rBase, rBook := setupProfileEnv(t, false)
+		if err := rBook.Change(0, "intake", func(x *book.Tx) error {
+			_, err := x.IntakeWithProfile("demo", "Edit "+path, "Reviewed", "", book.ProfileQuick, 3)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rh := &profileHarness{editFile: path, editMode: 0644}
+		re := makeProfileEngine(rDir, rBase, rBook, rh, false)
+		re.Scope = append(re.Scope, path)
+		if err := re.Tick(t.Context()); err != nil {
+			t.Fatal(path, err)
+		}
+		rs, _ := rBook.View(0)
+		if rs.Requests["R1"].Status != "done" || rs.Proofs["P1"].L2Skipped || rs.Proofs["P1"].L2 == "" {
+			t.Fatalf("quick 100644 %s must require blind L2 (never skipped): %+v", path, rs.Proofs["P1"])
+		}
+	}
 }
 
 func TestProfileFeatureAndHeadlessFallback(t *testing.T) {

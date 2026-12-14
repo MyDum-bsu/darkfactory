@@ -302,33 +302,61 @@ def evaluate_spaces(spaces_list):
     return bound, missing
 
 
-def herdr_core_is_live(reg_path: pathlib.Path) -> bool:
+def try_acquire_offline_core_lock(reg_path: pathlib.Path):
+    """Acquire exclusive flock on Herdr's shared core.lock for offline docs.json edits.
+
+    Returns an open, exclusively flocked file descriptor if herdr-core is provably offline,
+    or None if herdr-core is live (flock contended, live Unix socket in core.lock, or open error).
+    The caller MUST keep the returned fd open and flocked across the entire
+    read -> modify -> write -> atomic rename sequence before releasing.
+    """
     core_lock = reg_path.parent / "core.lock"
-    if not core_lock.exists():
-        return False
-    # Check non-blocking flock: live herdr-core holds an exclusive flock on core.lock.
-    try:
-        fd = os.open(str(core_lock), os.O_RDWR)
-    except OSError:
-        # Cannot open core.lock to prove it is unlocked -> fail closed as live.
-        return True
-    try:
+    open_flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    for _ in range(3):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-    # Secondary check: if core.lock points to an existing Unix socket, treat as live.
-    try:
-        sock_path = core_lock.read_text(encoding="utf-8").strip()
-        if sock_path and stat.S_ISSOCK(os.stat(sock_path).st_mode):
-            return True
-    except OSError:
-        pass
-    return False
+            fd = os.open(str(core_lock), open_flags, 0o600)
+        except OSError:
+            # Cannot safely open core.lock to prove it is unlocked -> fail closed as live.
+            return None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return None
+            # Verify the locked fd still corresponds to the path on disk (guard against unlink/replace race).
+            try:
+                st_fd = os.fstat(fd)
+                st_path = os.stat(core_lock)
+            except OSError:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                continue
+            if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                continue
+            # Secondary check while holding core.lock: if core.lock points to an existing Unix socket,
+            # fail closed as live so we never write offline beside a running daemon.
+            try:
+                sock_path = os.pread(fd, 4096, 0).decode("utf-8", errors="ignore").strip()
+                if sock_path and stat.S_ISSOCK(os.stat(sock_path).st_mode):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    return None
+            except OSError:
+                pass
+            return fd
+        except BaseException:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+            raise
+    return None
 
 
 def hc_rpc_session(hc_exe: str, requests: list):
@@ -454,8 +482,8 @@ if check_registry or ensure_spaces:
         sys.exit(f"FATAL: Herdr registry not found at {reg_file}")
 
     if ensure_spaces:
-        live = herdr_core_is_live(reg_file)
-        if use_hc_rpc or live:
+        core_lock_fd = None if use_hc_rpc else try_acquire_offline_core_lock(reg_file)
+        if use_hc_rpc or core_lock_fd is None:
             hc_exe = hc_bin_arg or shutil.which("hc")
             if not hc_exe:
                 sys.exit(
@@ -464,17 +492,10 @@ if check_registry or ensure_spaces:
                 )
             ensure_spaces_via_hc_rpc(hc_exe, reg_file)
         else:
-            # Offline / quiesced file path ONLY: serialize via exclusive sidecar flock
-            # and verify (inode, mtime_ns, size) + quiesced core.lock before atomic replace.
-            lock_path = reg_file.parent / ".docs.json.df3.lock"
-            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            # Offline / quiesced file path ONLY: hold Herdr's shared core.lock exclusive flock
+            # across the ENTIRE read -> modify -> write -> atomic rename -> dir fsync sequence
+            # so herdr-core cannot start concurrently between check and rename.
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                if herdr_core_is_live(reg_file):
-                    sys.exit(
-                        f"FATAL: herdr-core became active for {reg_file.parent}; "
-                        "aborting offline docs.json write"
-                    )
                 st_before = os.stat(reg_file)
                 doc = json.loads(reg_file.read_text(encoding="utf-8"))
                 spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
@@ -507,13 +528,18 @@ if check_registry or ensure_spaces:
                             os.fsync(fh.fileno())
                         os.chmod(tmp_name, 0o600)
                         st_now = os.stat(reg_file)
-                        if (
-                            (st_now.st_ino, st_now.st_mtime_ns, st_now.st_size)
-                            != (st_before.st_ino, st_before.st_mtime_ns, st_before.st_size)
-                            or herdr_core_is_live(reg_file)
+                        if (st_now.st_ino, st_now.st_mtime_ns, st_now.st_size) != (
+                            st_before.st_ino,
+                            st_before.st_mtime_ns,
+                            st_before.st_size,
                         ):
                             sys.exit("FATAL: concurrent modification detected on docs.json before atomic replace")
                         os.replace(tmp_name, reg_file)
+                        dir_fd = os.open(str(reg_file.parent), os.O_RDONLY)
+                        try:
+                            os.fsync(dir_fd)
+                        finally:
+                            os.close(dir_fd)
                     finally:
                         if os.path.exists(tmp_name):
                             os.unlink(tmp_name)
@@ -524,8 +550,10 @@ if check_registry or ensure_spaces:
                 else:
                     print(f"spaces_created=0 method=locked_offline bound={bound_count}")
             finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                os.close(lock_fd)
+                try:
+                    fcntl.flock(core_lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(core_lock_fd)
     elif check_registry:
         doc = json.loads(reg_file.read_text(encoding="utf-8"))
         spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
