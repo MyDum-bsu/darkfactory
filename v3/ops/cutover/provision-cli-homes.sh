@@ -73,13 +73,15 @@ def open_cli_root_from_home(base: pathlib.Path, target: pathlib.Path) -> int:
     return cur_fd
 
 
-def safe_symlink(parent_fd: int, name: str, target: pathlib.Path) -> bool:
+def safe_symlink(parent_fd: int, name: str, target: pathlib.Path, allow_regular_refresh: bool = False) -> bool:
     assert_single_component(name)
     if not target.exists():
         try:
             st = os.lstat(name, dir_fd=parent_fd)
         except FileNotFoundError:
             return False
+        if allow_regular_refresh and stat.S_ISREG(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o077) == 0:
+            return True
         if not stat.S_ISLNK(st.st_mode) or os.readlink(name, dir_fd=parent_fd) != str(target):
             raise SystemExit(f"FATAL: unexpected entry {name!r} while host credential is absent")
         return False
@@ -88,6 +90,8 @@ def safe_symlink(parent_fd: int, name: str, target: pathlib.Path) -> bool:
     except FileExistsError:
         st = os.lstat(name, dir_fd=parent_fd)
         if not stat.S_ISLNK(st.st_mode):
+            if allow_regular_refresh and stat.S_ISREG(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o077) == 0:
+                return True
             raise SystemExit(f"FATAL: refusing to replace non-symlink entry {name!r}")
         if os.readlink(name, dir_fd=parent_fd) != str(target):
             raise SystemExit(f"FATAL: symlink {name!r} points to unexpected target")
@@ -171,7 +175,7 @@ try:
             try:
                 ac_fd = open_sub_dir(g_fd, "antigravity-cli")
                 try:
-                    if not safe_symlink(ac_fd, "antigravity-oauth-token", home_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"):
+                    if not safe_symlink(ac_fd, "antigravity-oauth-token", home_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token", allow_regular_refresh=True):
                         missing_agy_auth = True
                     write_if_missing(ac_fd, "settings.json", b'{"altScreenMode":"never","toolPermission":"always-proceed","useG1Credits":false}\n')
                     cache_fd = open_sub_dir(ac_fd, "cache")
