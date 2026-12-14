@@ -1,9 +1,11 @@
 package main
 
 import (
+	"crypto/rand"
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -993,12 +995,14 @@ func TestRealDockerL1SandboxGoPytestNode(t *testing.T) {
 	if err := os.MkdirAll(spoolDir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	nonceBytes := make([]byte, 16)
+	_, _ = rand.Read(nonceBytes)
 	ticketPath := filepath.Join(spoolDir, "l1real")
 	tk := map[string]any{
 		"Runner": v3Bin,
 		"Image":  imageID,
 		"Tools":  toolsDir,
-		"Nonce":  "0123456789abcdef0123456789abcdef",
+		"Nonce":  hex.EncodeToString(nonceBytes),
 		"Wall":   int64(60 * time.Second),
 		"Idle":   int64(60 * time.Second),
 		"Job": map[string]any{
