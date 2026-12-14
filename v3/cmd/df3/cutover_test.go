@@ -545,6 +545,13 @@ case "${cmd}" in
     [ "${st}" = "active" ] && exit 0 || exit 3 ;;
   is-enabled)
     u="$1"
+    if [ -f "${STATE_DIR}/${u}.enabled_fail_empty" ]; then
+      exit 1
+    fi
+    if [ -f "${STATE_DIR}/${u}.enabled_fail_after_preflight" ]; then
+      rm -f "${STATE_DIR}/${u}.enabled_fail_after_preflight"
+      : > "${STATE_DIR}/${u}.enabled_fail_empty"
+    fi
     if [ -L "${UNIT_DIR}/${u}" ] && [ "$(readlink "${UNIT_DIR}/${u}")" = "/dev/null" ]; then
       echo "masked"; exit 1
     fi
@@ -960,6 +967,8 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 		}{
 			{name: "PreflightEmptyQuery", flag: "darkfactory-dispatcher.service.query_fail_empty"},
 			{name: "PreSwitchEmptyQuery", flag: "darkfactory-dispatcher.service.query_fail_after_preflight"},
+			{name: "PreflightEmptyIsEnabled", flag: "darkfactory-dispatcher.service.enabled_fail_empty"},
+			{name: "PreSwitchEmptyIsEnabled", flag: "darkfactory-dispatcher.service.enabled_fail_after_preflight"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -976,7 +985,8 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 				_ = os.MkdirAll(fakeBin, 0700)
 				_ = os.MkdirAll(fakeState, 0700)
 				writeFakeSystemctl(t, fakeBin, fakeState, unitDir, logFile)
-				_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"), []byte("inactive\n"), 0600)
+				_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.active"), []byte("active\n"), 0600)
+				_ = os.WriteFile(filepath.Join(fakeState, "darkfactory-dispatcher.service.enabled"), []byte("enabled\n"), 0600)
 				_ = os.WriteFile(filepath.Join(fakeState, tc.flag), []byte("1\n"), 0600)
 
 				cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "cutover-to-df3.sh"),
@@ -1362,10 +1372,10 @@ func TestRealDockerL1SandboxGoPytestNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"go.mod":         "module l1check\n\ngo 1.24\n",
-		"ok_test.go":     "package l1check\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n",
-		"test_ok.py":     "def test_ok():\n    assert 2 + 2 == 4\n",
-		"ok.test.mjs":    "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(2+2, 4));\n",
+		"go.mod":      "module l1check\n\ngo 1.24\n",
+		"ok_test.go":  "package l1check\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n",
+		"test_ok.py":  "def test_ok():\n    assert 2 + 2 == 4\n",
+		"ok.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(2+2, 4));\n",
 	}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0644); err != nil {

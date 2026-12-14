@@ -508,8 +508,8 @@ if ! command -v systemctl >/dev/null 2>&1; then
   echo "FATAL: systemctl binary not found in PATH" >&2
   exit 1
 fi
-if [ "${V2_ACTIVE}" = "unknown" ]; then
-  echo "FATAL: cannot determine live state of ${V2_UNIT_NAME} (state=unknown); aborting cutover before making changes" >&2
+if [ "${V2_ACTIVE}" = "unknown" ] || [ "${V2_ENABLED}" = "unknown" ]; then
+  echo "FATAL: cannot determine live state/enablement of ${V2_UNIT_NAME} (active=${V2_ACTIVE} enabled=${V2_ENABLED}); aborting cutover before making changes" >&2
   exit 1
 fi
 
@@ -585,8 +585,8 @@ fi
 # Recheck live v2 state & layout immediately before recording snapshot and switching
 # (never rely on the stale pre-build snapshot from preflight).
 inspect_v2_state
-if [ "${V2_ACTIVE}" = "unknown" ]; then
-  echo "FATAL: cannot determine live state of ${V2_UNIT_NAME} immediately before cutover switch; aborting before touching v2" >&2
+if [ "${V2_ACTIVE}" = "unknown" ] || [ "${V2_ENABLED}" = "unknown" ]; then
+  echo "FATAL: cannot determine live state/enablement of ${V2_UNIT_NAME} immediately before cutover switch (active=${V2_ACTIVE} enabled=${V2_ENABLED}); aborting before touching v2" >&2
   exit 1
 fi
 if [ "$FORCE" -eq 0 ] && ! is_stopped_state "${V2_ACTIVE}"; then
