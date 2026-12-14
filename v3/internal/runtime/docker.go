@@ -128,6 +128,23 @@ func containerPID(t ticket) string {
 	return parts[1]
 }
 
+// seedGoCache copies an optional read-only pre-warmed stdlib Go build cache from
+// /tools/gocache into the container's ephemeral /tmp/gocache so offline L1 checks
+// do not recompile the entire Go standard library from scratch on every run.
+func seedGoCache() {
+	dst := os.Getenv("GOCACHE")
+	if dst == "" || !strings.HasPrefix(dst, "/tmp/") {
+		return
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	if st, err := os.Stat("/tools/gocache"); err != nil || !st.IsDir() {
+		return
+	}
+	_ = os.CopyFS(dst, os.DirFS("/tools/gocache"))
+}
+
 // FileCheck measures the per-file runner or the enrolled site command inside the image.
 func FileCheck(args []string, w io.Writer) error {
 	if len(args) < 4 {
@@ -141,6 +158,9 @@ func FileCheck(args []string, w io.Writer) error {
 		}
 	default:
 		return book.ErrDenied
+	}
+	if args[2] == "go" || args[2] == "command" {
+		seedGoCache()
 	}
 	cmd := exec.Command(args[2], args[3:]...)
 	var buf capBuffer

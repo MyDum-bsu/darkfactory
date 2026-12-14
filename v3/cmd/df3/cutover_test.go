@@ -86,6 +86,7 @@ func cutoverFixture(t *testing.T, includeHilbert bool) (cutoverDir, fleetJSONPat
 }
 
 func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
+	t.Parallel()
 	cutoverDir, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, false)
 	rawJSON, err := os.ReadFile(fleetJSONPath)
 	if err != nil {
@@ -266,6 +267,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 }
 
 func TestEnsureSpacesHerdrCASConflictRetryAndLiveGuard(t *testing.T) {
+	t.Parallel()
 	cutoverDir, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, false)
 
 	// Subtest A: Fake hc binary implementing doc.get / doc.set JSON-RPC 2.0 that
@@ -509,6 +511,7 @@ func resolveLiveSandbox(t *testing.T) (imageID, toolsDir string) {
 }
 
 func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
+	t.Parallel()
 	imageID, toolsDir := resolveLiveSandbox(t)
 	v3Bin, err := filepath.Abs(filepath.Join("..", "..", "bin", "df3"))
 	if err != nil {
@@ -520,6 +523,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 
 	// ── Subtest A: Regular-file user unit + df3 start failure => auto-restore v2! ──
 	t.Run("AutoRestoreOnDF3StartFailure", func(t *testing.T) {
+		t.Parallel()
 		cutoverDir, _, fakeHome, regPath := cutoverFixture(t, true)
 		unitDir := filepath.Join(fakeHome, ".config", "systemd", "user")
 		if err := os.MkdirAll(unitDir, 0700); err != nil {
@@ -572,6 +576,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 
 	// ── Subtest B: Happy-path cutover with regular user unit + listener UID/MainPID check + ZERO token in curl argv! ──
 	t.Run("HappyPathMaskArchiveAndZeroTokenArgv", func(t *testing.T) {
+		t.Parallel()
 		cutoverDir, _, fakeHome, regPath := cutoverFixture(t, true)
 		unitDir := filepath.Join(fakeHome, ".config", "systemd", "user")
 		if err := os.MkdirAll(unitDir, 0700); err != nil {
@@ -694,6 +699,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 
 	// ── Subtest C: Rogue listener / MainPID mismatch MUST NOT receive bearer credentials! ──
 	t.Run("RefusesSendingTokenToUnownedListener", func(t *testing.T) {
+		t.Parallel()
 		cutoverDir, _, fakeHome, regPath := cutoverFixture(t, true)
 		unitDir := filepath.Join(fakeHome, ".config", "systemd", "user")
 		if err := os.MkdirAll(unitDir, 0700); err != nil {
@@ -771,6 +777,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 }
 
 func TestCutoverL1SandboxPreflightFailsClosedBeforeTouchingV2(t *testing.T) {
+	t.Parallel()
 	v3Bin, err := filepath.Abs(filepath.Join("..", "..", "bin", "df3"))
 	if err != nil {
 		t.Fatal(err)
@@ -822,6 +829,7 @@ func TestCutoverL1SandboxPreflightFailsClosedBeforeTouchingV2(t *testing.T) {
 }
 
 func TestRollbackRefusesToStartV2WhenDF3FailsToStop(t *testing.T) {
+	t.Parallel()
 	cutoverDir, err := filepath.Abs(filepath.Join("..", "..", "ops", "cutover"))
 	if err != nil {
 		t.Fatal(err)
@@ -864,6 +872,7 @@ func TestRollbackRefusesToStartV2WhenDF3FailsToStop(t *testing.T) {
 
 	// Subtest A1: df3-daemon stop command exits 1 and stays active -> MUST refuse to start v2!
 	t.Run("StopCommandFails", func(t *testing.T) {
+		t.Parallel()
 		fakeHome, fakeBin, fakeState, _, logFile, bookPath, spoolFile := setupRollbackFixture(t)
 		_ = os.WriteFile(filepath.Join(fakeState, "df3-daemon.service.refuse_stop"), []byte("1\n"), 0600)
 
@@ -893,6 +902,7 @@ func TestRollbackRefusesToStartV2WhenDF3FailsToStop(t *testing.T) {
 
 	// Subtest A2: stop returns 0 but df3-daemon remains active -> poll catches it & refuses to start v2!
 	t.Run("UnitStaysActiveAfterStop", func(t *testing.T) {
+		t.Parallel()
 		fakeHome, fakeBin, fakeState, _, logFile, _, _ := setupRollbackFixture(t)
 		_ = os.WriteFile(filepath.Join(fakeState, "df3-daemon.service.stay_active"), []byte("1\n"), 0600)
 
@@ -910,6 +920,7 @@ func TestRollbackRefusesToStartV2WhenDF3FailsToStop(t *testing.T) {
 
 	// Subtest B: Both df3 services stop cleanly -> rollback restores archived v2 unit, starts v2, retains Book & spools!
 	t.Run("CleanStopRestoresArchivedV2AndRetainsEvidence", func(t *testing.T) {
+		t.Parallel()
 		fakeHome, fakeBin, fakeState, unitDir, _, bookPath, spoolFile := setupRollbackFixture(t)
 
 		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "rollback-to-v2.sh"), "--apply", "--home", fakeHome)
@@ -944,9 +955,9 @@ func TestRollbackRefusesToStartV2WhenDF3FailsToStop(t *testing.T) {
 }
 
 func TestRealDockerL1SandboxGoPytestNode(t *testing.T) {
+	t.Parallel()
 	imageID, toolsDir := resolveLiveSandbox(t)
 	d := t.TempDir()
-	t.Setenv("HOME", d)
 	repoDir := filepath.Join(d, "repo")
 	if err := os.MkdirAll(repoDir, 0700); err != nil {
 		t.Fatal(err)
@@ -1005,6 +1016,15 @@ func TestRealDockerL1SandboxGoPytestNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), v3Bin, "batch", ticketPath)
+	// Strip DOCKER_HOST and isolate HOME to prove rootless Docker socket auto-discovery.
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "DOCKER_HOST=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "HOME="+d)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("df3 batch real Docker L1 check failed: %v\n%s", err, out)

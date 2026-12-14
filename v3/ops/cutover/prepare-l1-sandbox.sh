@@ -129,6 +129,47 @@ if [ "$SYNC_TOOLS" -eq 1 ]; then
       sync_tree "${MOD_SRC}" "${TOOLS_DIR}/gomodcache"
     fi
   fi
+
+  # Pre-warm a read-only Go stdlib build cache inside the exact rootless Docker
+  # image so offline L1 checks reuse compiled stdlib objects instead of rebuilding
+  # runtime/testing/os from scratch on every run.
+  GOCACHE_STAMP="${TOOLS_DIR}/gocache.source_stamp"
+  GOCACHE_SIG="${IMAGE_ID}:$(cat "${TOOLS_DIR}/go.source_stamp" 2>/dev/null || echo 0)"
+  if [ ! -d "${TOOLS_DIR}/gocache" ] || [ ! -f "${GOCACHE_STAMP}" ] || [ "$(cat "${GOCACHE_STAMP}" 2>/dev/null || true)" != "${GOCACHE_SIG}" ]; then
+    WARM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/df3-gocache-warm.XXXXXX")"
+    chmod 0700 "${WARM_DIR}"
+    mkdir -p "${WARM_DIR}/work" "${WARM_DIR}/cache"
+    cat > "${WARM_DIR}/work/go.mod" <<'EOF'
+module df3warm
+
+go 1.24
+EOF
+    cat > "${WARM_DIR}/work/warm_test.go" <<'EOF'
+package df3warm
+
+import "testing"
+
+func TestWarm(t *testing.T) {}
+EOF
+    if docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+      --tmpfs /tmp:rw,nosuid,nodev,noexec,size=512m \
+      --tmpfs /run/df3-go:rw,nosuid,nodev,exec,size=384m \
+      -e HOME=/tmp -e GOTMPDIR=/run/df3-go -e GOCACHE=/warm -e GOPATH=/tmp/gopath -e GOPROXY=off \
+      -e PATH=/tools/bin:/tools/go/bin:/tools/node/bin:/usr/local/bin:/usr/bin:/bin \
+      -e GOROOT=/tools/go \
+      --mount "type=bind,src=${WARM_DIR}/work,dst=/work,readonly" \
+      --mount "type=bind,src=${TOOLS_DIR},dst=/tools,readonly" \
+      --mount "type=bind,src=${WARM_DIR}/cache,dst=/warm" \
+      -w /work "${IMAGE_ID}" /bin/bash -ec 'go vet ./... && go test -count=1 ./...' >/dev/null; then
+      TMP_GC="${TOOLS_DIR}/gocache.new.$$"
+      rm -rf "${TMP_GC}"
+      mv "${WARM_DIR}/cache" "${TMP_GC}"
+      rm -rf "${TOOLS_DIR}/gocache"
+      mv "${TMP_GC}" "${TOOLS_DIR}/gocache"
+      printf '%s\n' "${GOCACHE_SIG}" > "${GOCACHE_STAMP}"
+    fi
+    rm -rf "${WARM_DIR}"
+  fi
 fi
 
 if [ "$PRINT_JSON" -eq 1 ]; then
