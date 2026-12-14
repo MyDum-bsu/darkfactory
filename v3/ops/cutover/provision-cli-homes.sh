@@ -173,6 +173,12 @@ try:
                 try:
                     if not safe_symlink(ac_fd, "antigravity-oauth-token", home_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"):
                         missing_agy_auth = True
+                    write_if_missing(ac_fd, "settings.json", b'{"altScreenMode":"never","toolPermission":"always-proceed","useG1Credits":false}\n')
+                    cache_fd = open_sub_dir(ac_fd, "cache")
+                    try:
+                        write_if_missing(cache_fd, "onboarding.json", b'{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"onboardingComplete":true}\n')
+                    finally:
+                        os.close(cache_fd)
                     pl_fd = open_sub_dir(ac_fd, "plugins")
                     try:
                         safe_symlink(pl_fd, "agy-persist", home_dir / ".gemini" / "antigravity-cli" / "plugins" / "agy-persist")
