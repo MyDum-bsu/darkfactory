@@ -31,8 +31,11 @@ type Policy struct {
 	Artifacts     string              `yaml:"artifacts"`
 	PreviewBase   string              `yaml:"preview_base"`
 
-	Scope                                                                 []string `yaml:"-"`
-	Branch                                                                string
+	Scope         []string `yaml:"-"`
+	Space         string   `yaml:"-"`
+	AgyMode       string   `yaml:"agy_mode"`
+	AgyFallback   bool     `yaml:"agy_fallback"`
+	Branch        string
 	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
 	Seats                                                                 []runtime.Seat
@@ -71,6 +74,9 @@ func (e *Engine) Validate() error {
 	}
 	if e.CheckSeconds < 0 || e.CheckSeconds > 86400 || e.ScopeMode != "" && e.ScopeMode != "warn" && e.ScopeMode != "strict" {
 		return fault.New("CHECK_CONFIG", "Use a 1 to 86400 second check timeout and scope_mode strict or warn")
+	}
+	if !runtime.ValidAgyMode(e.AgyMode) {
+		return fault.New("AGY_MODE", "Use interactive_persist or headless_persist for agy_mode")
 	}
 	if e.PreviewBase != "" && !allowedPreview(e.PreviewBase, e.PreviewBase) {
 		return fault.New("L3_BASE", "Set a credential-free HTTPS preview_base")
@@ -151,9 +157,26 @@ func (e *Engine) intake() error {
 		for _, k := range slices.Sorted(maps.Keys(x.Requests)) {
 			r := x.Requests[k]
 			if r.Project == e.Project && r.Status == "intake" && r.Source != "board" {
+				spec, ok := book.LookupProfile(r.Profile)
+				if !ok {
+					return fault.New("TASK_PROFILE", "Request carries an unknown execution profile")
+				}
 				id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-				x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: "high", SHA: main, Release: "not_required"})
-				r.Status = "planning"
+				if spec.SkipPlan {
+					role := "worker"
+					if e.Publish {
+						role = "release"
+					}
+					pref := ""
+					if e.hasWorkerSeat(spec.PreferredWorker) {
+						pref = spec.PreferredWorker
+					}
+					x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Profile: spec.Name, Preferred: pref, Title: r.Title, Priority: r.Priority, Role: role, Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: spec.WorkerEffort, Max: spec.MaxRework, SHA: main, Release: "unverified"})
+					r.Status = "active"
+				} else {
+					x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Profile: spec.Name, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: "high", Max: spec.MaxRework, SHA: main, Release: "not_required"})
+					r.Status = "planning"
+				}
 				x.Put(r)
 			}
 		}
@@ -216,12 +239,13 @@ func (e *Engine) Tick(ctx context.Context) error {
 
 type attempt struct {
 	*Engine
-	l          book.Lease
-	ctx        context.Context
-	t          book.Task
-	request    book.Request
-	main, base string
-	excluded   []string
+	l               book.Lease
+	ctx             context.Context
+	t               book.Task
+	request         book.Request
+	main, base      string
+	excluded        []string
+	headlessRotated bool
 }
 
 func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) error {
@@ -357,17 +381,38 @@ func interactive(adapter runtime.Adapter, j runtime.Job) bool {
 	tabs, ok := adapter.(interface{ TerminalName(runtime.Job) string })
 	return ok && tabs.TerminalName(j) != ""
 }
+func (a *attempt) headlessFallbackEnabled(j runtime.Job) bool {
+	if j.VerifyCmd == "" && len(j.Deliverables) == 0 {
+		return false
+	}
+	if a.AgyFallback {
+		return true
+	}
+	fb, ok := a.Adapter.(interface{ SupportsHeadlessPersist() bool })
+	return ok && fb.SupportsHeadlessPersist()
+}
 func (a *attempt) call(role string, file *verify.File, except ...string) (book.Run, runtime.Result, book.Check, error) {
 	var r book.Run
 	var result runtime.Result
 	var f book.Check
+	spec, ok := book.LookupProfile(a.t.Profile)
+	if !ok {
+		return r, result, f, fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
+	}
 	seats := a.pool(role)
-	for range len(seats) {
+	if role == "critic" && spec.PreferredCritic != "" && slices.ContainsFunc(seats, func(s runtime.Seat) bool { return strings.EqualFold(key(s), spec.PreferredCritic) }) {
+		seats = preferred(seats, spec.PreferredCritic)
+	}
+	maxTries := len(seats) + 1
+	if role == "check" {
+		maxTries = 1
+	}
+	for range maxTries {
 		var seat runtime.Seat
 		var err error
 		switch role {
 		case "worker":
-			seat, err = a.routeWorker(a.t.Preferred, a.quota(), a.excluded)
+			seat, err = a.routeWorkerForTask(a.t, a.quota(), a.excluded)
 		case "check":
 			seat = a.Seats[0]
 		default:
@@ -380,7 +425,35 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			return r, result, f, err
 		}
 		id := "df3-" + strings.ToLower(rand.Text())
-		job := runtime.Job{Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: a.ScopeMode, Project: a.Project, ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA, Effort: a.t.Effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback}
+		effort := a.t.Effort
+		if role == "critic" || role == "arbiter" {
+			effort = spec.CriticEffort
+		} else if effort == "" {
+			effort = spec.WorkerEffort
+		}
+		scopeMode := a.ScopeMode
+		if spec.StrictScope {
+			scopeMode = "strict"
+		}
+		job := runtime.Job{
+			Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: scopeMode,
+			Project: a.Project, Space: a.Space, Profile: spec.Name,
+			VerifyCmd: a.verifyCommand(), WaveTimeoutSeconds: spec.WaveTimeoutSeconds,
+			MaxWaves: spec.MaxWaves, WallBudgetSeconds: spec.WallBudgetSeconds,
+			MaxContinuations: spec.MaxContinuations,
+			ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA,
+			Effort: effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback,
+		}
+		if seat.Provider == "agy" && role == "worker" {
+			switch {
+			case a.headlessRotated:
+				job.AgyMode = runtime.AgyModeHeadlessPersist
+			case a.AgyMode != "":
+				job.AgyMode = a.AgyMode
+			default:
+				job.AgyMode = spec.AgyMode
+			}
+		}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
 		job.Pool = a.pool("worker")
@@ -460,7 +533,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		if ok && complete && role == "worker" {
 			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
-			ok = err == nil && (a.ScopeMode == "warn" || runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope))
+			ok = err == nil && (job.ScopeMode == "warn" || runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope))
 		}
 		if !ok {
 			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: fault.Text(err, "RUN_BINDING · Candidate SHA, clean checkout, scope or authorized cost did not match")}
@@ -519,9 +592,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 				r.Error = fault.Summary(file.Path+" · "+f.Failure, 440)
 			}
 		}
+		canRotateHeadless := role == "worker" && seat.Provider == "agy" && job.AgyMode == runtime.AgyModeInteractivePersist && !a.headlessRotated && a.headlessFallbackEnabled(job) && (r.Status == "timeout" || r.Limit) && a.ctx.Err() == nil && runtime.Clean(job.Tree, job.SHA)
 		err = a.change(r.Status, false, func(x *book.Tx) error {
 			r.End = x.At
-			if r.Limit || result.QuotaKnown {
+			if (r.Limit && !canRotateHeadless) || result.QuotaKnown {
 				pct := result.Remaining
 				if r.Limit {
 					pct = 0
@@ -550,6 +624,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if err != nil {
 			return r, result, f, err
 		}
+		if canRotateHeadless {
+			a.headlessRotated = true
+			continue
+		}
 		if r.Limit {
 			a.excluded = append(a.excluded, r.Family)
 			continue
@@ -562,6 +640,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 	return r, result, f, errQuota
 }
 func (a *attempt) plan(steps []runtime.Step) error {
+	spec, ok := book.LookupProfile(a.t.Profile)
+	if !ok {
+		return fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
+	}
 	if err := (runtime.Job{Pool: a.pool("worker")}).ValidatePlan(steps); err != nil {
 		return err
 	}
@@ -571,6 +653,11 @@ func (a *attempt) plan(steps []runtime.Step) error {
 			eff, err := runtime.PlanEffort(step)
 			if err != nil || !book.Clean(step.Title) || !runtime.ModelsAllowed(step.Title+" "+step.Exception) || !step.Model.Eligible("worker") || !slices.Contains(a.Seats, step.Model) || step.Priority < 1 || step.Priority > 5 {
 				return book.ErrDenied
+			}
+			if spec.WorkerEffort == "persistent" {
+				eff = "persistent"
+			} else if spec.WorkerEffort == "high" && eff == "medium" {
+				eff = "high"
 			}
 			deps := []string{a.t.ID}
 			if len(step.Deps) > 0 {
@@ -584,11 +671,11 @@ func (a *attempt) plan(steps []runtime.Step) error {
 			}
 			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 			ids = append(ids, id)
-			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "not_required"})
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Profile: spec.Name, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: spec.MaxRework, Created: x.At, SHA: a.main, Release: "not_required"})
 		}
 		if a.Publish || len(ids) > 1 {
 			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: "high", Priority: a.t.Priority, Max: 3, Created: x.At, SHA: a.main, Release: "unverified"})
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Profile: spec.Name, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: spec.WorkerEffort, Priority: a.t.Priority, Max: spec.MaxRework, Created: x.At, SHA: a.main, Release: "unverified"})
 		} else {
 			only := x.Tasks[ids[0]]
 			only.Release = "unverified"
@@ -602,7 +689,115 @@ func (a *attempt) plan(steps []runtime.Step) error {
 		return nil
 	})
 }
+
+func hasReleaseConfirm(s book.State, taskID, sha string) bool {
+	if taskID == "" || !release.SHA.MatchString(sha) {
+		return false
+	}
+	for _, d := range s.Decisions {
+		if d.Task != taskID || d.SHA != sha || d.Actor != "owner" || d.Choice != 0 {
+			continue
+		}
+		q := s.Questions[d.Question]
+		if q.ID == d.Question && q.Task == taskID && q.Kind == "release_confirm" && q.SHA == sha && q.Status == "answered" {
+			return true
+		}
+	}
+	return false
+}
+
+func reconstructGreenProof(s book.State, t book.Task, main, base, branch string, files []verify.File) (book.Proof, bool) {
+	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
+		return book.Proof{}, false
+	}
+	var worker book.Run
+	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
+		r := s.Runs[id]
+		if r.Task == t.ID && r.Role == "worker" && r.SHA == t.SHA && r.Status == "ok" && r.Verdict == "DONE" && r.End >= worker.End {
+			worker = r
+		}
+	}
+	if worker.ID == "" {
+		return book.Proof{}, false
+	}
+	var checkRuns []book.Run
+	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
+		r := s.Runs[id]
+		if r.Task == t.ID && r.Role == "check" && r.SHA == t.SHA && r.Status == "ok" && r.Verdict == "DONE" && r.Start >= worker.End {
+			if c := s.Checks[id]; c.ID == id && c.SHA == t.SHA && verify.Passed(c) {
+				checkRuns = append(checkRuns, r)
+			}
+		}
+	}
+	slices.SortFunc(checkRuns, func(a, b book.Run) int {
+		if a.Start != b.Start {
+			if a.Start < b.Start {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	var checks []string
+	var lastCheckEnd int64 = worker.End
+	seenPath := map[string]bool{}
+	for _, cr := range checkRuns {
+		p := filepath.Clean(s.Checks[cr.ID].Path)
+		if cr.Start < lastCheckEnd || seenPath[p] {
+			continue
+		}
+		seenPath[p] = true
+		checks = append(checks, cr.ID)
+		lastCheckEnd = cr.End
+	}
+	if len(checks) != len(files) {
+		return book.Proof{}, false
+	}
+	var critic book.Run
+	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
+		r := s.Runs[id]
+		if r.Task == t.ID && r.Role == "critic" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Start >= lastCheckEnd && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") && r.End >= critic.End {
+			critic = r
+		}
+	}
+	if critic.ID == "" {
+		return book.Proof{}, false
+	}
+	p := book.Proof{Task: t.ID, Branch: branch, Main: main, Base: base, SHA: t.SHA, Worker: worker.ID, L1: strings.Join(checks, ","), L2: critic.ID, Hygiene: t.SHA, Files: len(files)}
+	if critic.Verdict == "DEADLOCK" {
+		var arb book.Run
+		for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
+			r := s.Runs[id]
+			if r.Task == t.ID && r.Role == "arbiter" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Family != critic.Family && r.Start >= critic.End && r.Verdict == "APPROVE" && r.End >= arb.End {
+				arb = r
+			}
+		}
+		if arb.ID == "" {
+			return book.Proof{}, false
+		}
+		p.Arbiter = arb.ID
+	}
+	return p, release.Green(s, p)
+}
+
+func (a *attempt) releaseApproved(s book.State, p book.Proof) error {
+	a.integration.Lock()
+	defer a.integration.Unlock()
+	if err := a.change("releasing", false, func(x *book.Tx) error { a.t.Status = "releasing"; x.Put(a.t); return nil }); err != nil {
+		return err
+	}
+	p, err := release.Execute(a.ctx, s, a.Repo, p, a.Transport, a.fence)
+	if err != nil {
+		return err
+	}
+	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
+}
+
 func (a *attempt) execute(s book.State) error {
+	spec, ok := book.LookupProfile(a.t.Profile)
+	if !ok {
+		return fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
+	}
 	if err := a.prepare(s); err != nil {
 		return err
 	}
@@ -616,6 +811,14 @@ func (a *attempt) execute(s book.State) error {
 		}
 		return a.plan(out.Steps)
 	}
+	if spec.RequireOwnerConfirmBeforeRelease && a.Publish && (a.t.Role == "release" || a.t.Role == "recovery") && hasReleaseConfirm(s, a.t.ID, a.t.SHA) {
+		if p, ok := reconstructGreenProof(s, a.t, a.main, a.base, a.baseBranch(), a.checks()); ok {
+			if err := runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
+				return err
+			}
+			return a.releaseApproved(s, p)
+		}
+	}
 	w, _, _, err := a.call("worker", nil)
 	if err != nil {
 		return err
@@ -625,6 +828,12 @@ func (a *attempt) execute(s book.State) error {
 	}
 	if err = runtime.Inspect(a.t.Worktree, a.main, w.SHA); err != nil {
 		return err
+	}
+	if spec.StrictSecurityGate && spec.Name == book.ProfileHardened {
+		diff, diffErr := runtime.Git(a.t.Worktree, "diff", "--no-ext-diff", "--no-textconv", a.main, w.SHA)
+		if diffErr != nil || runtime.SensitiveDiff(diff) {
+			return fault.New("SECURITY_GATE", "Hardened security and PII gate rejected candidate diff")
+		}
 	}
 	p := book.Proof{Task: a.t.ID, Branch: a.baseBranch(), Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.checks())}
 	var checks []string
@@ -642,23 +851,27 @@ func (a *attempt) execute(s book.State) error {
 		checks = append(checks, f.ID)
 	}
 	p.L1 = strings.Join(checks, ",")
-	c, _, _, err := a.call("critic", nil, w.Family)
-	if err != nil {
-		return err
-	}
-	p.L2 = c.ID
-	if c.Verdict == "DEADLOCK" {
-		c, _, _, err = a.call("arbiter", nil, w.Family, c.Family)
+	if spec.L2OptionalForTrivial && !a.Publish && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
+		p.L2Skipped = true
+	} else {
+		c, _, _, err := a.call("critic", nil, w.Family)
 		if err != nil {
 			return err
 		}
-		p.Arbiter = c.ID
-	}
-	if c.Verdict == "REQUEST_CHANGES" && (strings.HasPrefix(c.Error, "P0") || strings.HasPrefix(c.Error, "P1")) {
-		return a.retry(c.Error)
-	}
-	if c.Verdict != "APPROVE" {
-		return fault.New("REVIEW_UNRESOLVED", "No independent approval. Check critic and arbiter findings")
+		p.L2 = c.ID
+		if c.Verdict == "DEADLOCK" {
+			c, _, _, err = a.call("arbiter", nil, w.Family, c.Family)
+			if err != nil {
+				return err
+			}
+			p.Arbiter = c.ID
+		}
+		if c.Verdict == "REQUEST_CHANGES" && (strings.HasPrefix(c.Error, "P0") || strings.HasPrefix(c.Error, "P1")) {
+			return a.retry(c.Error)
+		}
+		if c.Verdict != "APPROVE" {
+			return fault.New("REVIEW_UNRESOLVED", "No independent approval. Check critic and arbiter findings")
+		}
 	}
 	s, err = a.B.View(0)
 	if err != nil || !release.Green(s, p) {
@@ -686,14 +899,8 @@ func (a *attempt) execute(s book.State) error {
 			return nil
 		})
 	}
-	a.integration.Lock()
-	defer a.integration.Unlock()
-	if err = a.change("releasing", false, func(x *book.Tx) error { a.t.Status = "releasing"; x.Put(a.t); return nil }); err != nil {
-		return err
+	if spec.RequireOwnerConfirmBeforeRelease && !hasReleaseConfirm(s, a.t.ID, p.SHA) {
+		return a.stop("release_confirm", fmt.Sprintf("HARDENED_RELEASE · L1+L2 и аудит безопасности пройдены для %s. Подтвердить push и deploy?", p.SHA[:7]))
 	}
-	p, err = release.Execute(a.ctx, s, a.Repo, p, a.Transport, a.fence)
-	if err != nil {
-		return err
-	}
-	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
+	return a.releaseApproved(s, p)
 }

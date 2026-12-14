@@ -27,6 +27,39 @@ func (e *Engine) checks() []verify.File {
 	return fs
 }
 
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// verifyCommand returns a concrete mechanical L1 verification command suitable
+// for agy-persist (--verify / persist_arm) derived from l1_cmd or configured files.
+func (e *Engine) verifyCommand() string {
+	if cmd := strings.TrimSpace(e.L1Cmd); cmd != "" {
+		return cmd
+	}
+	if len(e.Files) == 0 {
+		return ""
+	}
+	var parts []string
+	goAdded := false
+	for _, f := range e.Files {
+		switch f.Kind {
+		case "go":
+			if !goAdded {
+				parts = append(parts, "go test ./...")
+				goAdded = true
+			}
+		case "node":
+			parts = append(parts, "node --test "+shellSingleQuote(f.Path))
+		case "pytest":
+			parts = append(parts, "pytest -q "+shellSingleQuote(f.Path))
+		case "playwright":
+			parts = append(parts, "npx playwright test "+shellSingleQuote(f.Path))
+		}
+	}
+	return strings.Join(parts, " && ")
+}
+
 func (e *Engine) checkJob(j *runtime.Job, f verify.File) error {
 	j.CheckTimeout = e.CheckSeconds
 	switch f.Kind {

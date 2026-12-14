@@ -115,6 +115,15 @@ type Job struct {
 	Diff                                                  string
 	Checks                                                []book.Check
 	ID, Task, Role, Tree, SHA, Effort, DataOnly, Feedback string
+	Space                                                 string   `json:",omitempty"`
+	Profile                                               string   `json:",omitempty"`
+	AgyMode                                               string   `json:",omitempty"`
+	VerifyCmd                                             string   `json:",omitempty"`
+	Deliverables                                          []string `json:",omitempty"`
+	WaveTimeoutSeconds                                    int      `json:",omitempty"`
+	MaxWaves                                              int      `json:",omitempty"`
+	WallBudgetSeconds                                     int      `json:",omitempty"`
+	MaxContinuations                                      int      `json:",omitempty"`
 	Seat                                                  Seat
 	ReadOnly                                              bool
 	Args                                                  []string
@@ -154,6 +163,9 @@ type ticket struct {
 func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
 	if ctx.Err() != nil || !j.Seat.Eligible(j.Role) || !filepath.IsAbs(g.Runner) || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(j.ID) || g.Idle <= 0 || g.Wall < g.Idle || g.Wall > 24*time.Hour {
 		return Result{}, book.ErrDenied
+	}
+	if j.Space != "" && g.Space != "" && j.Space != g.Space {
+		return Result{}, fault.New("HERDR_SPACE_MISMATCH", "Job Herdr Space ID does not match enrolled project Space")
 	}
 	path := filepath.Join(g.Dir, j.ID)
 	j.Scope = g.Scope

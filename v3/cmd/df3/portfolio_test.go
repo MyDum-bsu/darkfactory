@@ -130,12 +130,60 @@ func TestOperatorDiagnostics(t *testing.T) {
 		{"request", "BOOK_REQUIRED"},
 		{"run --nonexistent=private" + "@" + "example.invalid", "CLI_FLAGS"},
 		{"submit --run unrelated --sha wrong", "RUN_ENV"},
+		{"status --book missing --json --profile quick", "CLI_MODE"},
 		{"unknown", "CLI_COMMAND"},
 	} {
 		err := run(t.Context(), strings.Fields(tc.cmd))
 		detail := fault.Text(err, "DENIED")
 		if err == nil || !strings.HasPrefix(detail, tc.code+" · ") || book.Sensitive(detail) {
 			t.Error(tc.code, detail)
+		}
+	}
+}
+
+func TestRequestProfilesCLI(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "private", "book.db")
+	b, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(1, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "sample", Name: "Sample", Rank: 1, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+
+	// Invalid profile fails closed.
+	err = run(t.Context(), []string{"request", "--write", "--book", file, "--project", "sample", "--text", "Bad", "--outcome", "Ok", "--profile", "turbo"})
+	if err == nil || !strings.HasPrefix(fault.Text(err, "DENIED"), "REQUEST_PROFILE · ") {
+		t.Fatalf("invalid profile err=%v", err)
+	}
+
+	// All 4 declarative profiles succeed and appear in status --json.
+	for _, prof := range []string{"quick", "feature", "hardened", "research"} {
+		if err := run(t.Context(), []string{"request", "--write", "--book", file, "--project", "sample", "--text", "Task " + prof, "--outcome", "Green", "--profile", prof}); err != nil {
+			t.Fatalf("profile %s failed: %v", prof, err)
+		}
+	}
+	var out bytes.Buffer
+	if err := status(t.Context(), file, &out); err != nil {
+		t.Fatal(err)
+	}
+	var summary struct {
+		Requests []struct {
+			ID      string `json:"id"`
+			Profile string `json:"profile"`
+		} `json:"requests"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &summary); err != nil || len(summary.Requests) != 4 {
+		t.Fatalf("unexpected requests: err=%v body=%s", err, out.String())
+	}
+	want := []string{"quick", "feature", "hardened", "research"}
+	for i, r := range summary.Requests {
+		if r.Profile != want[i] {
+			t.Errorf("request %s profile=%q want %q", r.ID, r.Profile, want[i])
 		}
 	}
 }

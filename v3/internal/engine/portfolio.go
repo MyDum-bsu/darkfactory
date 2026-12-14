@@ -98,7 +98,7 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 			_, err := runtime.Route(e.pool("teamlead"), q)
 			return err == nil
 		case "worker", "release", "recovery":
-			_, err := e.routeWorker(t.Preferred, q, nil)
+			_, err := e.routeWorkerForTask(t, q, nil)
 			return err == nil
 		}
 		return false

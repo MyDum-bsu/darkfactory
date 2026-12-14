@@ -42,7 +42,13 @@ func Clean(text string) bool {
 	return strings.TrimSpace(text) != "" && len(text) <= 16384 && !Sensitive(text) && !strings.ContainsRune(text, 0)
 }
 func (x *Tx) Intake(project, text, outcome, source string, priority int) (Request, error) {
+	return x.IntakeWithProfile(project, text, outcome, source, "", priority)
+}
+func (x *Tx) IntakeWithProfile(project, text, outcome, source, profile string, priority int) (Request, error) {
 	if x.Projects[project].ID == "" || !Clean(text) || !Clean(outcome) || priority < 1 || priority > 5 {
+		return Request{}, ErrDenied
+	}
+	if profile != "" && !ValidProfile(profile) {
 		return Request{}, ErrDenied
 	}
 	if source != "" {
@@ -53,7 +59,7 @@ func (x *Tx) Intake(project, text, outcome, source string, priority int) (Reques
 		}
 	}
 	title := []rune(strings.Split(text, "\n")[0])
-	r := Request{ID: fmt.Sprintf("R%d", len(x.Requests)+1), Project: project, Raw: text, Title: string(title[:min(90, len(title))]), Outcome: outcome, Source: source, Priority: priority, Status: "intake", Created: x.At}
+	r := Request{ID: fmt.Sprintf("R%d", len(x.Requests)+1), Project: project, Raw: text, Title: string(title[:min(90, len(title))]), Outcome: outcome, Source: source, Profile: profile, Priority: priority, Status: "intake", Created: x.At}
 	x.Put(r)
 	x.Put(Word{ID: fmt.Sprintf("W%d", len(x.Words)+1), Request: r.ID, Text: text, At: x.At})
 	return r, nil
@@ -72,6 +78,9 @@ func (x *Tx) Ask(t Task, kind, text string, enrolled bool) error {
 	q := Question{ID: fmt.Sprintf("Q%d", len(x.Questions)+1), Task: t.ID, Project: t.Project, Kind: kind, Text: text, SHA: t.SHA, Status: "open", At: x.At, Options: []Option{{"Оставить на паузе", true}, {"Остановить задачу", false}}}
 	if kind == "auth" {
 		q.Options[0].Text = "Повторить после восстановления доступа"
+	}
+	if kind == "release_confirm" {
+		q.Options = []Option{{"Подтвердить push и deploy", true}, {"Остановить выпуск", false}}
 	}
 	if kind == "timer" && text == "Снизить приоритет до 4?" {
 		q.Options = []Option{{"Снизить до 4", true}, {"Сохранить", false}}
@@ -110,7 +119,7 @@ func (x *Tx) Answer(id, sha string, choice int, reason string, auto bool) error 
 		t.Status = "queued"
 	} else if choice == 1 {
 		t.Status = "stopped"
-	} else if q.Kind == "auth" {
+	} else if q.Kind == "auth" || q.Kind == "release_confirm" {
 		t.Status = "queued"
 	} else {
 		t.Status = "failed"

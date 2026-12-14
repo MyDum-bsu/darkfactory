@@ -46,7 +46,7 @@ func hc(parent context.Context, timeout time.Duration, args ...string) ([]byte, 
 
 func (t ticket) match(v terminal, b binding) bool {
 	l := t.Terminal
-	if l == nil || v.Name != t.Job.ID || v.Cwd != l.Dir || !slices.Equal(v.Argv, l.Argv) || v.PID <= 1 || v.State != "live" && v.State != "finished" {
+	if l == nil || !ValidSpaceID(t.Space) || v.Name != t.Job.ID || v.Cwd != l.Dir || !slices.Equal(v.Argv, l.Argv) || v.PID <= 1 || v.State != "live" && v.State != "finished" {
 		return false
 	}
 	if !terminalID.MatchString(strings.TrimPrefix(v.Address, l.target(""))) || l.target(filepath.Base(v.Address)) != v.Address {
@@ -186,9 +186,21 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 		}
 	}
 }
+// SupportsHeadlessPersist reports whether this Gateway permits automatic
+// rotation from interactive_persist to headless_persist on timeout or quota limit.
+func (g Gateway) SupportsHeadlessPersist() bool {
+	return g.Interactive != nil && g.Interactive.AgyFallback
+}
+
 func (g Gateway) interact(parent context.Context, t ticket, path string) (Result, error) {
+	if !ValidSpaceID(t.Space) {
+		return Result{}, fault.New("HERDR_SPACE_MISSING", "Project lacks a valid Herdr Space ID; refusing to spawn terminal without strict project Space binding")
+	}
+	if t.Job.Space != "" && t.Job.Space != t.Space {
+		return Result{}, fault.New("HERDR_SPACE_MISMATCH", "Job Herdr Space ID does not match enrolled project Space; refusing cross-space spawn")
+	}
 	cfg := g.Interactive.forSeat(t.Job.Seat)
-	if !cfg.Valid(t.Job.Tree, g.Dir) || t.Space == "" || strings.ContainsAny(t.Space, "\x00\n\r=") || g.ExternalIsolation || g.Socket != "" {
+	if !cfg.Valid(t.Job.Tree, g.Dir) || g.ExternalIsolation || g.Socket != "" {
 		return Result{}, fault.New("HERDR_SETUP", "Check terminalroot, project space and interactive runner settings")
 	}
 	if !Clean(t.Job.Tree, t.Job.SHA) {

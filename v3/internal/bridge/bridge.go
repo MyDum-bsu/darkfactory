@@ -347,6 +347,7 @@ type statusTask struct {
 	Title    string `json:"title"`
 	Role     string `json:"role"`
 	Status   string `json:"status"`
+	Profile  string `json:"profile,omitempty"`
 	Priority int    `json:"priority"`
 }
 
@@ -372,6 +373,7 @@ type statusPayload struct {
 	AtMs           int64            `json:"at_ms"`
 	Writable       bool             `json:"writable"`
 	ProjectFilter  string           `json:"project_filter,omitempty"`
+	Profiles       []string         `json:"profiles,omitempty"`
 	Counts         statusCounts     `json:"counts"`
 	Projects       []statusProject  `json:"projects"`
 	ActiveRuns     []statusRun      `json:"active_runs"`
@@ -457,6 +459,7 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string) 
 				Title:    safeField(t.Title, 64, token),
 				Role:     safeField(t.Role, 24, token),
 				Status:   safeField(t.Status, 24, token),
+				Profile:  safeField(book.EffectiveProfile(t.Profile), 16, token),
 				Priority: t.Priority,
 			})
 		case "running", "checking", "reviewing", "arbitrating", "releasing":
@@ -641,6 +644,7 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string) 
 		AtMs:           st.Last,
 		Writable:       writable,
 		ProjectFilter:  projectFilter,
+		Profiles:       book.AllProfiles(),
 		Counts:         counts,
 		Projects:       projects,
 		ActiveRuns:     activeRuns,
@@ -875,6 +879,7 @@ type handoffRequest struct {
 	Title          string    `json:"title"`
 	Summary        string    `json:"summary"`
 	Body           string    `json:"body"`
+	Profile        string    `json:"profile,omitempty"`
 	SourceRefs     *[]string `json:"source_refs,omitempty"`
 	OwnerConfirmed bool      `json:"owner_confirmed"`
 	IdempotencyKey string    `json:"idempotency_key"`
@@ -899,7 +904,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errStatus, errCode)
 		return
 	}
-	if !hasOnlyKeys(fields, "target_topic", "kind", "title", "summary", "body", "source_refs", "owner_confirmed", "idempotency_key") {
+	if !hasOnlyKeys(fields, "target_topic", "kind", "title", "summary", "body", "profile", "source_refs", "owner_confirmed", "idempotency_key") {
 		writeError(w, http.StatusBadRequest, "unknown_fields")
 		return
 	}
@@ -918,6 +923,11 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	if !slices.Contains([]string{"idea", "spec_draft", "context_note", "cto_brief"}, req.Kind) {
 		writeError(w, http.StatusBadRequest, "invalid_kind")
+		return
+	}
+	effectiveProfile, profErr := book.NormalizeProfile(req.Profile)
+	if profErr != nil {
+		writeError(w, http.StatusBadRequest, "invalid_profile")
 		return
 	}
 	if !validTopicLabel(req.TargetTopic) ||
@@ -1001,7 +1011,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return errUnknownProject
 		}
-		created, err := x.Intake(pid, verbatimText, outcomeText, sourceExact, 3)
+		created, err := x.IntakeWithProfile(pid, verbatimText, outcomeText, sourceExact, effectiveProfile, 3)
 		if err != nil {
 			return err
 		}
@@ -1037,6 +1047,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		"idempotent":     idempotent,
 		"request_id":     requestID,
 		"project_id":     projectID,
+		"profile":        effectiveProfile,
 		"payload_sha256": payloadHash,
 	})
 }
@@ -1057,6 +1068,7 @@ type enqueueDraftParams struct {
 	Title    string   `json:"title"`
 	Summary  string   `json:"summary"`
 	Brief    string   `json:"brief"`
+	Profile  string   `json:"profile,omitempty"`
 	Priority string   `json:"priority,omitempty"`
 	Needs    []string `json:"needs,omitempty"`
 }
@@ -1171,6 +1183,11 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 		writeError(w, http.StatusBadRequest, "invalid_params")
 		return
 	}
+	effectiveProfile, profErr := book.NormalizeProfile(p.Profile)
+	if profErr != nil {
+		writeError(w, http.StatusBadRequest, "invalid_profile")
+		return
+	}
 	allText := []string{p.RepoID, p.Channel, p.Title, p.Summary, p.Brief}
 	for _, need := range p.Needs {
 		if !taskIDRe.MatchString(need) {
@@ -1232,7 +1249,7 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 		if !ok {
 			return errUnknownProject
 		}
-		created, err := x.Intake(pid, verbatimText, outcomeText, sourceKey, prio)
+		created, err := x.IntakeWithProfile(pid, verbatimText, outcomeText, sourceKey, effectiveProfile, prio)
 		if err != nil {
 			return err
 		}
@@ -1246,7 +1263,7 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 		projectID = pid
 		return nil
 	})
-	s.finishOperatorWrite(w, "enqueue_draft", projectID, requestID, "", idempotent, err)
+	s.finishOperatorWrite(w, "enqueue_draft", projectID, requestID, "", effectiveProfile, idempotent, err)
 }
 
 func (s Server) handlePrioritize(w http.ResponseWriter, env operatorEnvelope) {
@@ -1326,7 +1343,7 @@ func (s Server) handlePrioritize(w http.ResponseWriter, env operatorEnvelope) {
 		})
 		return nil
 	})
-	s.finishOperatorWrite(w, "prioritize", projectID, "", p.TaskID, idempotent, err)
+	s.finishOperatorWrite(w, "prioritize", projectID, "", p.TaskID, "", idempotent, err)
 }
 
 func parsePrevSlots(ref string) int {
@@ -1402,7 +1419,7 @@ func (s Server) handlePauseSlot(w http.ResponseWriter, env operatorEnvelope) {
 		})
 		return nil
 	})
-	s.finishOperatorWrite(w, "pause_slot", projectID, "", "", idempotent, err)
+	s.finishOperatorWrite(w, "pause_slot", projectID, "", "", "", idempotent, err)
 }
 
 func (s Server) handleUnblockSlot(w http.ResponseWriter, env operatorEnvelope) {
@@ -1508,10 +1525,10 @@ func (s Server) handleUnblockSlot(w http.ResponseWriter, env operatorEnvelope) {
 		})
 		return nil
 	})
-	s.finishOperatorWrite(w, "unblock_slot", projectID, "", p.TaskID, idempotent, err)
+	s.finishOperatorWrite(w, "unblock_slot", projectID, "", p.TaskID, "", idempotent, err)
 }
 
-func (s Server) finishOperatorWrite(w http.ResponseWriter, action, projectID, requestID, taskID string, idempotent bool, err error) {
+func (s Server) finishOperatorWrite(w http.ResponseWriter, action, projectID, requestID, taskID, profile string, idempotent bool, err error) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errConflict):
@@ -1542,6 +1559,9 @@ func (s Server) finishOperatorWrite(w http.ResponseWriter, action, projectID, re
 	}
 	if taskID != "" {
 		resp["task_id"] = taskID
+	}
+	if profile != "" {
+		resp["profile"] = profile
 	}
 	code := http.StatusCreated
 	if idempotent {

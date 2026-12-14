@@ -224,12 +224,14 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var input struct {
-			Project, Text, Outcome, ID, SHA, Reason string
-			Choice                                  *int
+			Project, Text, Outcome, Profile, ID, SHA, Reason string
+			Choice                                           *int
 		}
 		raw, err := io.ReadAll(body)
 		fields, ok := strict.Object(raw)
-		exact := len(fields) == 3 && fields["Project"] != nil && fields["Text"] != nil && fields["Outcome"] != nil && path == "/api/request" || len(fields) == 4 && fields["ID"] != nil && fields["SHA"] != nil && fields["Reason"] != nil && fields["Choice"] != nil && path == "/api/answer"
+		reqOK := (len(fields) == 3 || len(fields) == 4 && fields["Profile"] != nil) && fields["Project"] != nil && fields["Text"] != nil && fields["Outcome"] != nil && path == "/api/request"
+		ansOK := len(fields) == 4 && fields["ID"] != nil && fields["SHA"] != nil && fields["Reason"] != nil && fields["Choice"] != nil && path == "/api/answer"
+		exact := reqOK || ansOK
 		if err != nil || !ok || !exact || json.Unmarshal(raw, &input) != nil {
 			deny()
 			return
@@ -241,7 +243,15 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = db.Change(tick, "owner", func(x *book.Tx) error {
 			switch path {
 			case "/api/request":
-				_, e := x.Intake(input.Project, input.Text, input.Outcome, "", 3)
+				prof := ""
+				if input.Profile != "" {
+					var pErr error
+					prof, pErr = book.NormalizeProfile(input.Profile)
+					if pErr != nil {
+						return pErr
+					}
+				}
+				_, e := x.IntakeWithProfile(input.Project, input.Text, input.Outcome, "", prof, 3)
 				return e
 			case "/api/answer":
 				if input.Choice != nil {

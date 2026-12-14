@@ -59,7 +59,7 @@ func run(ctx context.Context, args []string) error {
 		fmt.Fprintln(os.Stdout, `Darkfactory v3
   df3 run --portfolio --fleet FLEET --book DB [--registry DOCS]
   df3 status --book DB --json
-  df3 request --write --book DB --project ID --text TEXT --outcome TEXT
+  df3 request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
   df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only] [--mini-origin HTTPS_ORIGIN]
   df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
   df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
@@ -108,6 +108,7 @@ From the assigned Herdr worktree
 	project := f.String("project", "", "project")
 	text := f.String("text", "", "request")
 	outcome := f.String("outcome", "", "acceptance")
+	profile := f.String("profile", "", "execution profile (quick|feature|hardened|research)")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
 		return fault.New("CLI_FLAGS", "Unknown option or unexpected positional argument")
 	}
@@ -116,6 +117,9 @@ From the assigned Herdr worktree
 	}
 	if *tokenFile != "" && args[0] != "bridge" {
 		return fault.New("CLI_MODE", "Use --token-file only with df3 bridge")
+	}
+	if *profile != "" && args[0] != "request" {
+		return fault.New("CLI_MODE", "Use --profile only with df3 request")
 	}
 	if args[0] == "bridge" {
 		if *db == "" || *tokenFile == "" || *seed || *fleetMode || *asJSON || *mini || *dry || *board || *config != "" || *project != "" || *text != "" || *outcome != "" {
@@ -255,7 +259,11 @@ From the assigned Herdr worktree
 		if !*write {
 			return fault.New("REQUEST_WRITE", "Pass --write to record a new request")
 		}
-		return fault.Wrap("REQUEST_INTAKE", "Use an enrolled --project and nonempty --text and --outcome without private data", b.Change(0, "intake", func(x *book.Tx) error { _, e := x.Intake(*project, *text, *outcome, "", 3); return e }))
+		prof, err := book.NormalizeProfile(*profile)
+		if err != nil {
+			return fault.New("REQUEST_PROFILE", "Use --profile quick, feature, hardened or research")
+		}
+		return fault.Wrap("REQUEST_INTAKE", "Use an enrolled --project and nonempty --text and --outcome without private data", b.Change(0, "intake", func(x *book.Tx) error { _, e := x.IntakeWithProfile(*project, *text, *outcome, "", prof, 3); return e }))
 	case "snapshot":
 		s, e := b.View(0)
 		if e != nil {

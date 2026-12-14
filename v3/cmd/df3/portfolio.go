@@ -39,6 +39,7 @@ func portfolio(ctx context.Context, b *book.Book, fleet, docs string) error {
 	var sites []*site
 	ids := map[string]bool{}
 	dirs := map[string]bool{}
+	spaces := map[string]bool{}
 	defer func() {
 		for _, s := range sites {
 			s.lock.Close()
@@ -63,6 +64,11 @@ func portfolio(ctx context.Context, b *book.Book, fleet, docs string) error {
 		if err != nil {
 			return fault.Wrap("PROJECT_"+strconv.Itoa(i+1), "Invalid fleet enrollment", err)
 		}
+		if spaces[s.project.Space] {
+			s.lock.Close()
+			return fault.New("HERDR_SPACE_DUPLICATE", "Each project in the fleet must bind to its own unique Herdr Space ID")
+		}
+		spaces[s.project.Space] = true
 		sites = append(sites, s)
 		p.Members = append(p.Members, engine.Member{Engine: s.engine, Spool: s.spool})
 	}

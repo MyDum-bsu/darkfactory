@@ -23,18 +23,29 @@ func (digestFormat) MatchString(v string) bool {
 
 func Green(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
-	w, c := s.Runs[p.Worker], s.Runs[p.L2]
+	w := s.Runs[p.Worker]
 	valid := func(r book.Run, role string) bool {
 		return r.ID != "" && r.Task == t.ID && r.Role == role && r.SHA == t.SHA && r.Status == "ok" && r.Exit == 0 && r.End >= r.Start && r.Start > 0 && (role == "check" || (runtime.Seat{Provider: r.Provider, Family: r.Family, Model: r.Model}).Eligible(role))
 	}
-	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !valid(w, "worker") || w.Verdict != "DONE" || w.ID != p.Worker || c.ID != p.L2 || !valid(c, "critic") || w.Family == c.Family || p.At != 0 && p.At < c.End {
+	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !valid(w, "worker") || w.Verdict != "DONE" || w.ID != p.Worker {
 		return false
+	}
+	skipL2 := p.L2Skipped && p.L2 == "" && p.Arbiter == "" && book.EffectiveProfile(t.Profile) == book.ProfileQuick && !s.Projects[t.Project].Push
+	var c book.Run
+	if !skipL2 {
+		if p.L2Skipped {
+			return false
+		}
+		c = s.Runs[p.L2]
+		if c.ID != p.L2 || !valid(c, "critic") || w.Family == c.Family || p.At != 0 && p.At < c.End {
+			return false
+		}
 	}
 	paths := map[string]bool{}
 	end := w.End
 	for _, id := range strings.Split(p.L1, ",") {
 		l, f := s.Runs[id], s.Checks[id]
-		if !valid(l, "check") || l.ID != id || l.Verdict != "DONE" || l.Start < end || l.End > c.Start || f.ID != id || f.Run != id || f.SHA != p.SHA || !verify.Passed(f) || f.Skipped < 0 || f.Failure != "" || !filepath.IsLocal(f.Path) || paths[filepath.Clean(f.Path)] {
+		if !valid(l, "check") || l.ID != id || l.Verdict != "DONE" || l.Start < end || (!skipL2 && l.End > c.Start) || f.ID != id || f.Run != id || f.SHA != p.SHA || !verify.Passed(f) || f.Skipped < 0 || f.Failure != "" || !filepath.IsLocal(f.Path) || paths[filepath.Clean(f.Path)] {
 			return false
 		}
 		paths[filepath.Clean(f.Path)] = true
@@ -42,6 +53,9 @@ func Green(s book.State, p book.Proof) bool {
 	}
 	if len(paths) != p.Files {
 		return false
+	}
+	if skipL2 {
+		return p.At == 0 || p.At >= end
 	}
 	if p.Arbiter != "" {
 		a := s.Runs[p.Arbiter]
@@ -54,7 +68,7 @@ func Allowed(project string) bool {
 }
 func Verified(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
-	return (p.Branch == "" || p.Branch == "main" || p.Branch == "master") && p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) && (t.Role == "release" || t.Role == "recovery") && Allowed(t.Project) && s.Projects[t.Project].Push && Green(s, p) && p.Failed == "" && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && p.Deploy == p.SHA && p.Smoke == p.SHA
+	return !p.L2Skipped && p.L2 != "" && (p.Branch == "" || p.Branch == "main" || p.Branch == "master") && p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) && (t.Role == "release" || t.Role == "recovery") && Allowed(t.Project) && s.Projects[t.Project].Push && Green(s, p) && p.Failed == "" && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && p.Deploy == p.SHA && p.Smoke == p.SHA
 }
 
 type Transport interface {
@@ -130,7 +144,7 @@ func Record(x *book.Tx, p book.Proof) error {
 		return x.Ask(t, "red_stop", "RELEASE_"+strings.ToUpper(p.Failed)+" · Выпуск остановлен. Проверьте результат этапа и SHA перед продолжением.", false)
 	}
 	id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-	x.Put(book.Task{ID: id, Request: t.Request, Project: t.Project, Parent: t.ID, Role: "recovery", Title: "Восстановление · " + t.Title, Feedback: p.Failed, Branch: "df3/" + id, Effort: t.Effort, Max: t.Max, Created: x.At, Status: "queued", Priority: 1, Release: "unverified", SHA: p.SHA})
+	x.Put(book.Task{ID: id, Request: t.Request, Project: t.Project, Parent: t.ID, Profile: t.Profile, Role: "recovery", Title: "Восстановление · " + t.Title, Feedback: p.Failed, Branch: "df3/" + id, Effort: t.Effort, Max: t.Max, Created: x.At, Status: "queued", Priority: 1, Release: "unverified", SHA: p.SHA})
 	x.Put(book.Decision{ID: fmt.Sprintf("D%d", len(x.Decisions)+1), Task: id, Actor: "recovery", Failure: p.ID, Reason: p.Failed, SHA: p.SHA, At: x.At})
 	return nil
 }

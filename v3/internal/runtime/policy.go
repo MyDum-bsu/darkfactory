@@ -8,6 +8,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -75,6 +76,13 @@ func PlanEffort(step Step) (string, error) {
 
 var ErrSpaceAbsent = errors.New("missing Herdr space")
 
+var spaceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+// ValidSpaceID reports whether space is a non-empty, safe Herdr Space ID.
+func ValidSpaceID(space string) bool {
+	return spaceIDPattern.MatchString(space)
+}
+
 type registeredSpace struct {
 	ID, Name, Folder string
 	Repo             string `json:"repo_id"`
@@ -115,7 +123,7 @@ func (r Registry) Resolve(repo, id, name, pin string) (string, error) {
 		if dir != abs && v.Name != name && v.Repo != id && (pin == "" || pin != v.ID) {
 			continue
 		}
-		if found != "" || dir != abs || v.Name != name || v.ID == "" || v.Repo != "" && v.Repo != id || pin != "" && pin != v.ID {
+		if found != "" || dir != abs || v.Name != name || !ValidSpaceID(v.ID) || v.Repo != "" && v.Repo != id || pin != "" && pin != v.ID {
 			return "", book.ErrDenied
 		}
 		found = v.ID

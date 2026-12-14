@@ -26,11 +26,13 @@ type Project struct {
 }
 type Request struct {
 	ID, Project, Title, Outcome, Raw, Status, Source string
+	Profile                                          string `json:",omitempty"`
 	Priority                                         int
 	Created, Closed                                  int64
 }
 type Task struct {
 	Preferred                                                                                                             string
+	Profile                                                                                                               string `json:",omitempty"`
 	ID, Request, Project, Parent, Title, Role, Effort, Status, Release, Worktree, Branch, SHA, Verified, Source, Feedback string
 	Deps                                                                                                                  []string
 	Priority, Rework, Max                                                                                                 int
@@ -91,6 +93,7 @@ type Lease struct {
 type Proof struct {
 	Branch                                                                                                        string
 	ID, Task, SHA, Main, Base, Worker, L1, L2, Arbiter, Hygiene, Merge, Push, CI, Deploy, Smoke, Rollback, Failed string
+	L2Skipped                                                                                                     bool `json:",omitempty"`
 	Files                                                                                                         int
 	At                                                                                                            int64
 }

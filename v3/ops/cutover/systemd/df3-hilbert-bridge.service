@@ -1,0 +1,20 @@
+[Unit]
+Description=Darkfactory v3 Hilbert Loopback Bridge (127.0.0.1:18741)
+After=df3-daemon.service network-online.target
+Wants=df3-daemon.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/df3 bridge --write --book %h/.local/state/df3-live/book.db --addr 127.0.0.1:18741 --token-file %h/.config/df3/bridge.token
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=true
+StandardOutput=append:%h/.local/state/df3-live/bridge.log
+StandardError=append:%h/.local/state/df3-live/bridge.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INPUT="${SCRIPT_DIR}/fleet-prod.json"
+OUTPUT=""
+TARGET_HOME="${HOME}"
+REGISTRY=""
+VALIDATE_ONLY=0
+CHECK_REGISTRY=0
+ENSURE_SPACES=0
+MKDIRS=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --input)
+      INPUT="$2"; shift 2 ;;
+    --output)
+      OUTPUT="$2"; shift 2 ;;
+    --home)
+      TARGET_HOME="$2"; shift 2 ;;
+    --registry)
+      REGISTRY="$2"; shift 2 ;;
+    --validate-only)
+      VALIDATE_ONLY=1; shift ;;
+    --check-registry)
+      CHECK_REGISTRY=1; shift ;;
+    --ensure-spaces)
+      ENSURE_SPACES=1; shift ;;
+    --mkdirs)
+      MKDIRS=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: generate-fleet.sh [options]
+  --input FILE         Path to fleet-prod.json (default: alongside script)
+  --output FILE        Destination 0600 df3 portfolio YAML
+  --home DIR           Target user home directory (default: $HOME)
+  --registry FILE      Path to Herdr docs.json
+  --validate-only      Validate fleet-prod.json without writing YAML
+  --check-registry     Inspect Herdr docs.json space bindings (read-only)
+  --ensure-spaces      Atomically bind missing create_space_if_missing spaces (e.g. Hilbert)
+  --mkdirs             Create 0700 df3 state/spool/tree/port/cli directories under --home
+EOF
+      exit 0 ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2 ;;
+  esac
+done
+
+if [ "$VALIDATE_ONLY" -eq 0 ] && [ -z "$OUTPUT" ] && [ "$CHECK_REGISTRY" -eq 0 ] && [ "$ENSURE_SPACES" -eq 0 ]; then
+  echo "Supply --output FILE, --validate-only, --check-registry, or --ensure-spaces" >&2
+  exit 2
+fi
+
+python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$MKDIRS" <<'PY'
+import json
+import os
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+(
+    input_path,
+    output_path,
+    target_home,
+    registry_path,
+    validate_only,
+    check_registry,
+    ensure_spaces,
+    mkdirs,
+) = sys.argv[1:]
+
+validate_only = validate_only == "1"
+check_registry = check_registry == "1"
+ensure_spaces = ensure_spaces == "1"
+mkdirs = mkdirs == "1"
+
+REQUIRED_PROJECTS = {
+    "darkfactory",
+    "optimization",
+    "armwrestling-world-model",
+    "hilbert-agent",
+    "autoresearcher",
+    "lh-interview-coach",
+    "music-restoration",
+    "personal-intel",
+    "bsu-cabinet-skill",
+}
+PRIVATE_LOCKED = {"personal-intel", "moml-course"}
+VALID_PROFILES = {"quick", "feature", "hardened", "research"}
+VALID_AGY_MODES = {"interactive_persist", "headless_persist"}
+VALID_BRANCHES = {"main", "master"}
+VALID_SCOPE_MODES = {"warn", "strict"}
+RETIRED_RE = re.compile(
+    r"(?i)(?:"
+    + "gemini" + r"[-_]4[-_]" + "argon|"
+    + "gpt" + r"[-_]6\.2[-_](?:" + "astra|" + "sol)|"
+    + "claude" + r"[-_]" + "sonnet"
+    + r")(?:\b|_)"
+)
+SPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+raw = pathlib.Path(input_path).read_text(encoding="utf-8")
+if RETIRED_RE.search(raw):
+    sys.exit("FATAL: fleet-prod.json contains a retired model ID")
+
+cfg = json.loads(raw)
+
+slots = int(cfg.get("slots", 0))
+slot_mib = int(cfg.get("memory_per_slot_mib", 0))
+machine = str(cfg.get("machine", "")).strip()
+if slots < 1 or slot_mib < 256 or not machine:
+    sys.exit("FATAL: invalid global slots, memory_per_slot_mib, or machine")
+
+seats = cfg.get("seats") or []
+if not seats:
+    sys.exit("FATAL: seats must be non-empty")
+seat_providers = set()
+seat_families = set()
+for s in seats:
+    prov = s.get("provider", "")
+    fam = s.get("family", "")
+    model = s.get("model", "")
+    if not prov or not fam or not model or RETIRED_RE.search(model):
+        sys.exit(f"FATAL: invalid or retired seat: {s}")
+    seat_providers.add(prov)
+    seat_families.add(fam)
+if len(seat_families) < 2:
+    sys.exit("FATAL: fleet seats must provide at least 2 independent model families for blind cross-family L2")
+
+role_providers = cfg.get("role_providers") or {}
+for role, provs in role_providers.items():
+    if not provs:
+        sys.exit(f"FATAL: role_providers[{role}] is empty")
+    for p in provs:
+        if p not in seat_providers:
+            sys.exit(f"FATAL: role_providers[{role}] references unenrolled provider {p}")
+
+projects = cfg.get("projects") or []
+seen_ids = set()
+seen_spaces = set()
+seen_names = set()
+seen_repos = set()
+
+for idx, p in enumerate(projects, start=1):
+    pid = str(p.get("project", "")).strip()
+    name = str(p.get("name", "")).strip()
+    space = str(p.get("space", "")).strip()
+    repo_rel = str(p.get("repo_rel", "")).strip()
+    branch = str(p.get("branch", "")).strip()
+    l1_cmd = str(p.get("l1_cmd", "")).strip()
+    scope_mode = str(p.get("scope_mode", "warn")).strip()
+    profile = str(p.get("default_profile", "feature")).strip()
+    agy_mode = str(p.get("agy_mode", cfg.get("default_agy_mode", "interactive_persist"))).strip()
+    pslots = int(p.get("slots", 1))
+    publish = bool(p.get("publish", False))
+
+    if not PROJECT_ID_RE.match(pid):
+        sys.exit(f"FATAL: project #{idx} invalid id: {pid!r}")
+    if pid in seen_ids:
+        sys.exit(f"FATAL: duplicate project id: {pid}")
+    if not name or name in seen_names:
+        sys.exit(f"FATAL: project {pid} missing or duplicate Herdr Space name: {name!r}")
+    if not SPACE_ID_RE.match(space) or space in seen_spaces:
+        sys.exit(f"FATAL: project {pid} missing, invalid, or duplicate Herdr Space ID: {space!r}")
+    if not repo_rel or repo_rel.startswith("/") or ".." in pathlib.PurePosixPath(repo_rel).parts:
+        sys.exit(f"FATAL: project {pid} must use clean relative repo_rel, got {repo_rel!r}")
+    if repo_rel in seen_repos:
+        sys.exit(f"FATAL: duplicate repo_rel: {repo_rel}")
+    if branch not in VALID_BRANCHES:
+        sys.exit(f"FATAL: project {pid} invalid branch {branch!r}")
+    if not l1_cmd:
+        sys.exit(f"FATAL: project {pid} missing l1_cmd")
+    if scope_mode not in VALID_SCOPE_MODES:
+        sys.exit(f"FATAL: project {pid} invalid scope_mode {scope_mode!r}")
+    if profile not in VALID_PROFILES:
+        sys.exit(f"FATAL: project {pid} invalid default_profile {profile!r}")
+    if agy_mode not in VALID_AGY_MODES:
+        sys.exit(f"FATAL: project {pid} invalid agy_mode {agy_mode!r}")
+    if pslots < 1:
+        sys.exit(f"FATAL: project {pid} slots must be >= 1")
+    if pid in PRIVATE_LOCKED and publish:
+        sys.exit(f"FATAL: strictly private project {pid} must have publish=false")
+
+    seen_ids.add(pid)
+    seen_names.add(name)
+    seen_spaces.add(space)
+    seen_repos.add(repo_rel)
+
+missing_req = sorted(REQUIRED_PROJECTS - seen_ids)
+if missing_req:
+    sys.exit(f"FATAL: missing required portfolio projects: {', '.join(missing_req)}")
+
+home = pathlib.Path(target_home).resolve()
+state_root = home / cfg["state_rel"]
+bin_path = home / cfg["bin_rel"]
+agy_persist_bin = home / cfg["agy_persist_bin_rel"]
+reg_file = pathlib.Path(registry_path) if registry_path else (home / cfg["registry_rel"])
+
+if check_registry or ensure_spaces:
+    if not reg_file.exists():
+        sys.exit(f"FATAL: Herdr registry not found at {reg_file}")
+    doc = json.loads(reg_file.read_text(encoding="utf-8"))
+    spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
+    if not isinstance(spaces_list, list):
+        sys.exit(f"FATAL: unexpected Herdr registry format in {reg_file}")
+    by_id = {s.get("id"): s for s in spaces_list if isinstance(s, dict)}
+    by_name = {s.get("name"): s for s in spaces_list if isinstance(s, dict)}
+    by_folder = {}
+    for s in spaces_list:
+        if isinstance(s, dict) and s.get("folder"):
+            try:
+                by_folder[str(pathlib.Path(s["folder"]).resolve())] = s
+            except OSError:
+                by_folder[s["folder"]] = s
+
+    missing_spaces = []
+    bound_count = 0
+    for p in projects:
+        pid = p["project"]
+        sid = p["space"]
+        sname = p["name"]
+        expected_folder = str((home / p["repo_rel"]).resolve())
+        existing = by_id.get(sid)
+        if existing is not None:
+            ex_folder = str(pathlib.Path(existing.get("folder", "")).resolve()) if existing.get("folder") else ""
+            if existing.get("name") != sname or ex_folder != expected_folder:
+                sys.exit(
+                    f"FATAL: Herdr Space conflict for {pid} ({sid}): "
+                    f"registry has name={existing.get('name')!r} folder={ex_folder!r}, "
+                    f"expected name={sname!r} folder={expected_folder!r}"
+                )
+            bound_count += 1
+        else:
+            if sname in by_name or expected_folder in by_folder:
+                sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
+            missing_spaces.append((p, expected_folder))
+
+    if ensure_spaces and missing_spaces:
+        to_add = []
+        unresolved = []
+        for p, folder in missing_spaces:
+            if p.get("create_space_if_missing"):
+                to_add.append({
+                    "id": p["space"],
+                    "name": p["name"],
+                    "folder": folder,
+                    "tabs": [],
+                })
+            else:
+                unresolved.append(p["project"])
+        if unresolved:
+            sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
+        backup = reg_file.with_name(f"{reg_file.name}.pre-df3-{int(time.time())}.bak")
+        shutil.copy2(reg_file, backup)
+        os.chmod(backup, 0o600)
+        spaces_list.extend(to_add)
+        fd, tmp_name = tempfile.mkstemp(prefix=".docs-", dir=str(reg_file.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, reg_file)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        bound_count += len(to_add)
+        print(f"spaces_created={len(to_add)} ({','.join(x['name'] for x in to_add)}) backup={backup.name}")
+    else:
+        missing_names = [f"{p['project']}:{p['name']}({p['space']})" for p, _ in missing_spaces]
+        print(
+            f"registry_check projects={len(projects)} bound={bound_count} "
+            f"pending={len(missing_spaces)}"
+            + (f" to_create={','.join(missing_names)}" if missing_names else "")
+        )
+
+if mkdirs:
+    ports_base = home / ".df3p"
+    for d in [
+        state_root,
+        state_root / "spools",
+        state_root / "trees",
+        state_root / "cli",
+        ports_base,
+        home / cfg["config_rel"],
+    ]:
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    for p in projects:
+        pid = p["project"]
+        rank = int(p["rank"])
+        for sub in ["spools", "trees", "cli"]:
+            d = state_root / sub / pid
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        pdir = ports_base / str(rank)
+        pdir.mkdir(parents=True, exist_ok=True)
+        os.chmod(pdir, 0o700)
+
+def yq(val: str) -> str:
+    return json.dumps(val, ensure_ascii=False)
+
+if output_path and not validate_only:
+    out = pathlib.Path(output_path)
+    if not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(out.parent, 0o700)
+    lines = [
+        f"slots: {slots}",
+        f"memory_per_slot_mib: {slot_mib}",
+        f"killfile: {yq(str(state_root / 'STOP'))}",
+        "projects:",
+    ]
+    wall_default = int(cfg.get("default_wall_seconds", 3600))
+    idle_default = int(cfg.get("default_idle_seconds", 600))
+    chk_default = int(cfg.get("default_check_timeout_seconds", 480))
+    for p in projects:
+        pid = p["project"]
+        repo_abs = str(home / p["repo_rel"])
+        lines.extend([
+            f"  - project: {yq(pid)}",
+            f"    name: {yq(p['name'])}",
+            f"    space: {yq(p['space'])}",
+            f"    rank: {int(p['rank'])}",
+            f"    slots: {int(p['slots'])}",
+            f"    repo: {yq(repo_abs)}",
+            f"    root: {yq(str(state_root / 'trees' / pid))}",
+            f"    home: {yq(str(state_root / 'cli' / pid))}",
+            f"    machine: {yq(machine)}",
+            f"    branch: {yq(p['branch'])}",
+            f"    spool: {yq(str(state_root / 'spools' / pid))}",
+            '    runner: "interactive"',
+            f"    terminalroot: {yq(str(home / '.df3p' / str(int(p['rank']))))}",
+            f"    terminal_bin: {yq(str(bin_path))}",
+            f"    agy_persist_bin: {yq(str(agy_persist_bin))}",
+            f"    agy_mode: {yq(p.get('agy_mode', cfg.get('default_agy_mode', 'interactive_persist')))}",
+            f"    agy_fallback: {'true' if p.get('agy_fallback', cfg.get('default_agy_fallback', True)) else 'false'}",
+            "    trustcodex: true",
+            "    external_sandbox: false",
+            f"    wallseconds: {int(p.get('wall_seconds', wall_default))}",
+            f"    idleseconds: {int(p.get('idle_seconds', idle_default))}",
+            f"    scope_mode: {yq(p.get('scope_mode', 'warn'))}",
+            f"    l1_cmd: {yq(p['l1_cmd'])}",
+            f"    check_timeout_seconds: {int(p.get('check_timeout_seconds', chk_default))}",
+            "    seats:",
+        ])
+        for s in seats:
+            lines.append(
+                f"      - {{provider: {yq(s['provider'])}, family: {yq(s['family'])}, model: {yq(s['model'])}}}"
+            )
+        lines.append("    role_providers:")
+        for role in ["teamlead", "worker", "critic", "arbiter"]:
+            if role in role_providers:
+                items = ", ".join(yq(x) for x in role_providers[role])
+                lines.append(f"      {role}: [{items}]")
+        lines.extend([
+            "    defaults: false",
+            f"    publish: {'true' if p.get('publish', False) else 'false'}",
+            "    capmicro: 0",
+        ])
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".fleet-", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, out)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    print(f"generated_fleet={out} projects={len(projects)} slots={slots}")
+elif validate_only:
+    print(f"fleet_valid projects={len(projects)} slots={slots} families={len(seat_families)}")
+PY

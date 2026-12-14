@@ -94,11 +94,11 @@ func status(ctx context.Context, file string, out io.Writer) error {
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Requests)) {
 		r := s.Requests[id]
-		requests = append(requests, map[string]any{"id": r.ID, "project": r.Project, "status": r.Status, "title": fault.Summary(r.Title, 100)})
+		requests = append(requests, map[string]any{"id": r.ID, "project": r.Project, "profile": book.EffectiveProfile(r.Profile), "status": r.Status, "title": fault.Summary(r.Title, 100)})
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Tasks)) {
 		t := s.Tasks[id]
-		tasks = append(tasks, map[string]any{"id": id, "project": t.Project, "request": t.Request, "title": fault.Summary(t.Title, 140), "role": t.Role, "status": t.Status, "sha": t.SHA, "release": t.Release, "priority": t.Priority, "rework": t.Rework, "deps": t.Deps})
+		tasks = append(tasks, map[string]any{"id": id, "project": t.Project, "request": t.Request, "profile": book.EffectiveProfile(t.Profile), "title": fault.Summary(t.Title, 140), "role": t.Role, "status": t.Status, "sha": t.SHA, "release": t.Release, "priority": t.Priority, "rework": t.Rework, "deps": t.Deps})
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Questions)) {
 		q := s.Questions[id]

@@ -229,3 +229,65 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 	}
 	return "", nil
 }
+
+// TrivialDocsOrConfigOnly reports whether every changed file in base..sha is a
+// non-executable documentation or trivial non-security config file eligible for
+// optional L2 skip under the quick profile (never for published releases).
+func TrivialDocsOrConfigOnly(tree, base, sha string) bool {
+	if !objectID.MatchString(base) || !objectID.MatchString(sha) {
+		return false
+	}
+	if base == sha {
+		return true
+	}
+	raw, err := Git(tree, "diff", "--raw", "-z", "--no-renames", base, sha)
+	if err != nil || raw == "" {
+		return false
+	}
+	parts := bytes.Split([]byte(raw), []byte{0})
+	if len(parts) < 3 || len(parts)%2 == 0 || len(parts[len(parts)-1]) != 0 {
+		return false
+	}
+	for i := 0; i < len(parts)-1; i += 2 {
+		name := string(parts[i+1])
+		if !isTrivialDocOrConfigPath(name) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTrivialDocOrConfigPath(name string) bool {
+	if !validPath(name) {
+		return false
+	}
+	lower := strings.ToLower(name)
+	base := strings.ToLower(filepath.Base(name))
+	// Reject build, CI, dependency, security, systemd, and ops files outright.
+	for _, blockedPrefix := range []string{".github/", "ops/", "deploy/", "systemd/"} {
+		if strings.HasPrefix(lower, blockedPrefix) {
+			return false
+		}
+	}
+	for _, blockedBase := range []string{
+		"policy.json", "makefile", "dockerfile", "cloudbuild.yaml", "cloudbuild.yml",
+		"package.json", "package-lock.json", "go.mod", "go.sum", "cargo.toml", "cargo.lock",
+		"pyproject.toml", "uv.lock", "requirements.txt", "tsconfig.json",
+	} {
+		if base == blockedBase {
+			return false
+		}
+	}
+	for _, docBase := range []string{"readme", "readme.md", "changelog", "changelog.md", "license", "license.md", ".editorconfig", ".gitignore"} {
+		if base == docBase {
+			return true
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	switch ext {
+	case ".md", ".txt", ".rst", ".ini", ".cfg", ".conf", ".json", ".yaml", ".yml", ".toml":
+		return true
+	default:
+		return false
+	}
+}

@@ -249,6 +249,7 @@ func (m *mailbox) listen(ctx context.Context, t ticket, path string) {
 				brief.Pool = nil
 				brief.Feedback = ""
 				brief.Seat = Seat{}
+				brief.AgyMode = ""
 			}
 			reply.Context = &brief
 		} else {

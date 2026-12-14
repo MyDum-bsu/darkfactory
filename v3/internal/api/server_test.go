@@ -185,3 +185,37 @@ func TestOffline(t *testing.T) {
 		t.Fatal("escaping")
 	}
 }
+
+func TestIngressProfiles(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Change(1, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "sound", Name: "Sound", Rank: 1, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app := Server{Host: "127.0.0.1:7313", Live: b, Write: true, Secret: rand.Text() + rand.Text()}
+	send := func(body string) int {
+		r := httptest.NewRequest(http.MethodPost, "/api/request?mode=live", strings.NewReader(body))
+		r.Host = app.Host
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+app.Secret)
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := send(`{"Project":"sound","Text":"Hardened","Outcome":"Green","Profile":"hardened"}`); code != 204 {
+		t.Fatalf("valid profile got %d, want 204", code)
+	}
+	if code := send(`{"Project":"sound","Text":"Bad","Outcome":"Green","Profile":"turbo"}`); code != 403 {
+		t.Fatalf("invalid profile got %d, want 403", code)
+	}
+	s, _ := b.View(0)
+	if s.Requests["R1"].Profile != book.ProfileHardened || len(s.Requests) != 1 {
+		t.Fatalf("unexpected persisted request: %+v", s.Requests)
+	}
+}

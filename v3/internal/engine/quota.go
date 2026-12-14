@@ -28,6 +28,36 @@ func (e *Engine) routeWorker(id string, q map[string]int, excluded []string) (ru
 	return runtime.Seat{}, errQuota
 }
 
+func (e *Engine) hasWorkerSeat(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, s := range e.pool("worker") {
+		if strings.EqualFold(key(s), id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) routeWorkerForTask(t book.Task, q map[string]int, excluded []string) (runtime.Seat, error) {
+	spec, ok := book.LookupProfile(t.Profile)
+	if !ok {
+		return runtime.Seat{}, errQuota
+	}
+	pref := t.Preferred
+	if pref == "" && spec.PreferredWorker != "" && e.hasWorkerSeat(spec.PreferredWorker) {
+		pref = spec.PreferredWorker
+	}
+	if seat, err := e.routeWorker(pref, q, excluded); err == nil {
+		return seat, nil
+	}
+	if spec.L2OptionalForTrivial && !e.Publish {
+		return runtime.Route(preferred(e.pool("worker"), pref), q, excluded...)
+	}
+	return runtime.Seat{}, errQuota
+}
+
 func (e *Engine) quota() map[string]int {
 	now := time.Now().UnixMilli()
 	q := maps.Clone(e.Limits.Quota)

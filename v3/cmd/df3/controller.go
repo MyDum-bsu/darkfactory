@@ -10,6 +10,7 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/telegram"
 	"df3/internal/telemetry"
+	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"io"
@@ -25,6 +26,7 @@ type enrollment struct {
 	Flat                                   engine.Policy     `yaml:",inline"`
 	TerminalBin                            string            `yaml:"terminal_bin"`
 	TerminalMachines                       map[string]string `yaml:"terminal_machines"`
+	AgyPersistBin                          string            `yaml:"agy_persist_bin"`
 	ExternalSandbox                        bool              `yaml:"external_sandbox"`
 	Native                                 *release.Native
 	Policy                                 engine.Policy
@@ -110,6 +112,12 @@ func (c enrollment) policy() engine.Policy {
 		if c.Flat.PreviewBase != "" {
 			p.PreviewBase = c.Flat.PreviewBase
 		}
+		if c.Flat.AgyMode != "" {
+			p.AgyMode = c.Flat.AgyMode
+		}
+		if c.Flat.AgyFallback {
+			p.AgyFallback = true
+		}
 	}
 	p.Scope = c.Scope
 	return p
@@ -165,8 +173,12 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 	}
 	space, e := runtime.Space(docs, p.Repo, p.Project, c.Name, c.Space)
 	if e != nil {
+		if errors.Is(e, runtime.ErrSpaceAbsent) {
+			return nil, fault.New("HERDR_SPACE_MISSING", fmt.Sprintf("Project %s has no registered Herdr Space in %s; refusing to fall back to another Space", p.Project, filepath.Base(docs)))
+		}
 		return nil, fault.New("HERDR_SPACE", "Match exactly one project name, absolute repository and registered space")
 	}
+	p.Space = space
 	if !trusted(c.Runner) {
 		return nil, fault.New("RUNNER_PATH", "Use interactive, builtin or a trusted absolute executable")
 	}
@@ -250,7 +262,7 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 		if !filepath.IsAbs(bin) || strings.ContainsAny(bin, "\n:") {
 			return nil, fault.New("CLI_BINARY", "Use the absolute path of df3 on the CLI host")
 		}
-		g.Interactive = &runtime.Interactive{Root: c.TerminalRoot, Machine: c.TerminalMachine, Machines: c.TerminalMachines, Bin: bin, Home: p.Home, ExternalSandbox: c.ExternalSandbox}
+		g.Interactive = &runtime.Interactive{Root: c.TerminalRoot, Machine: c.TerminalMachine, Machines: c.TerminalMachines, Bin: bin, Home: p.Home, AgyMode: p.AgyMode, AgyPersistBin: c.AgyPersistBin, AgyFallback: p.AgyFallback, ExternalSandbox: c.ExternalSandbox}
 		for _, s := range p.Seats {
 			cfg := *g.Interactive
 			if m, ok := c.TerminalMachines[s.Provider]; ok {

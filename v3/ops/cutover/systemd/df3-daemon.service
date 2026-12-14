@@ -1,0 +1,20 @@
+[Unit]
+Description=Darkfactory v3 Portfolio Controller (interactive agy -i + agy-persist + strict Project Spaces)
+After=herdr-core.service network-online.target
+Wants=herdr-core.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=%h/.local/bin:%h/.local/go/bin:%h/.local/opt/node24/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/df3 run --portfolio --fleet %h/.config/df3/fleet-prod.yaml --book %h/.local/state/df3-live/book.db --registry %h/.local/state/herdr-core/default/docs.json
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=60
+NoNewPrivileges=true
+StandardOutput=append:%h/.local/state/df3-live/daemon.log
+StandardError=append:%h/.local/state/df3-live/daemon.log
+
+[Install]
+WantedBy=default.target

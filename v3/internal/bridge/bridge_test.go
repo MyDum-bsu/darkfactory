@@ -654,3 +654,85 @@ func TestOperatorActionsFullLifecycle(t *testing.T) {
 		t.Fatalf("unknown repo got %d, want 422", got)
 	}
 }
+
+func TestBridgeProfileSelectionAndFailClosed(t *testing.T) {
+	b, _ := openTestBook(t)
+	seedProjects(t, b)
+	s := Server{Book: b, Token: testBearer, Write: true}
+
+	// Status exposes all 4 profiles.
+	rec := doReq(s, http.MethodGet, "/api/factory-status", testBearer, nil, nil)
+	if rec.Code != http.StatusOK || rec.Body.Len() > MaxStatusBytes {
+		t.Fatalf("status got %d len=%d", rec.Code, rec.Body.Len())
+	}
+	var stPayload statusPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &stPayload); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(stPayload.Profiles, ",") != "quick,feature,hardened,research" {
+		t.Fatalf("unexpected bridge profiles: %v", stPayload.Profiles)
+	}
+
+	// Handoff with explicit profile succeeds and stores profile in Book.
+	for i, prof := range []string{"quick", "feature", "hardened", "research"} {
+		key := fmt.Sprintf("hf_%032d", i+1)
+		body := []byte(fmt.Sprintf(`{
+			"target_topic": "darkfactory",
+			"kind": "spec_draft",
+			"title": "Profile %s",
+			"summary": "Verify profile %s",
+			"body": "Run under %s profile.",
+			"profile": %q,
+			"owner_confirmed": true,
+			"idempotency_key": %q
+		}`, prof, prof, prof, prof, key))
+		r := doReq(s, http.MethodPost, "/api/hilbert-handoff", testBearer, body, nil)
+		if r.Code != http.StatusCreated {
+			t.Fatalf("profile %s handoff got %d: %s", prof, r.Code, r.Body.String())
+		}
+		var resp struct {
+			OK        bool   `json:"ok"`
+			RequestID string `json:"request_id"`
+			Profile   string `json:"profile"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil || !resp.OK || resp.Profile != prof {
+			t.Fatalf("unexpected response for %s: %s", prof, r.Body.String())
+		}
+		st, _ := b.View(0)
+		if st.Requests[resp.RequestID].Profile != prof {
+			t.Fatalf("persisted profile=%q want %q", st.Requests[resp.RequestID].Profile, prof)
+		}
+	}
+
+	// Invalid profile fails closed (400 invalid_profile) on both handoff and enqueue_draft.
+	badHandoff := []byte(`{"target_topic":"darkfactory","kind":"idea","title":"Bad","summary":"Bad","body":"Bad","profile":"turbo","owner_confirmed":true,"idempotency_key":"hf_99999999999999999999999999999999"}`)
+	if got := doReq(s, http.MethodPost, "/api/hilbert-handoff", testBearer, badHandoff, nil); got.Code != http.StatusBadRequest || !strings.Contains(got.Body.String(), "invalid_profile") {
+		t.Fatalf("invalid handoff profile: code=%d body=%s", got.Code, got.Body.String())
+	}
+
+	enqKey := "fa_88888888888888888888888888888888"
+	enqBody := makeOperatorBody(t, "enqueue_draft", enqueueDraftParams{
+		RepoID:  "autoresearcher",
+		Channel: "ops/autoresearcher",
+		Title:   "Research sweep",
+		Summary: "Long-horizon exploration",
+		Brief:   "Run reproducible study.",
+		Profile: "research",
+	}, enqKey)
+	rec = doReq(s, http.MethodPost, "/api/factory-operator-action", testBearer, enqBody, nil)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"profile":"research"`) {
+		t.Fatalf("enqueue_draft research got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	badEnq := makeOperatorBody(t, "enqueue_draft", enqueueDraftParams{
+		RepoID:  "autoresearcher",
+		Channel: "ops/autoresearcher",
+		Title:   "Bad",
+		Summary: "Bad",
+		Brief:   "Bad",
+		Profile: "invalid",
+	}, "fa_99999999999999999999999999999999")
+	if got := doReq(s, http.MethodPost, "/api/factory-operator-action", testBearer, badEnq, nil); got.Code != http.StatusBadRequest || !strings.Contains(got.Body.String(), "invalid_profile") {
+		t.Fatalf("invalid enqueue_draft profile: code=%d body=%s", got.Code, got.Body.String())
+	}
+}
