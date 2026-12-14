@@ -187,3 +187,56 @@ func TestRequestProfilesCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestOmittedProfileResolvesProjectDefaultCLI(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "private", "book.db")
+	b, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(1, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "hilbert-agent", Name: "Hilbert", DefaultProfile: book.ProfileHardened, Rank: 1, Slots: 2})
+		x.Put(book.Project{ID: "personal-intel", Name: "Personal Intel", DefaultProfile: book.ProfileHardened, Rank: 2, Slots: 1})
+		x.Put(book.Project{ID: "legacy-proj", Name: "Legacy", Rank: 3, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+
+	// Omitting --profile MUST resolve to project DefaultProfile (hardened for hilbert-agent & personal-intel; feature for legacy).
+	for _, tc := range []struct{ project, want string }{
+		{"hilbert-agent", book.ProfileHardened},
+		{"personal-intel", book.ProfileHardened},
+		{"legacy-proj", book.ProfileFeature},
+	} {
+		if err := run(t.Context(), []string{"request", "--write", "--book", file, "--project", tc.project, "--text", "Default profile for " + tc.project, "--outcome", "Green"}); err != nil {
+			t.Fatalf("omitted profile request for %s failed: %v", tc.project, err)
+		}
+	}
+	// Explicit --profile still overrides project default.
+	if err := run(t.Context(), []string{"request", "--write", "--book", file, "--project", "hilbert-agent", "--text", "Explicit override", "--outcome", "Green", "--profile", "quick"}); err != nil {
+		t.Fatalf("explicit profile override failed: %v", err)
+	}
+
+	b2, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b2.Close()
+	st, err := b2.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantByID := map[string]string{
+		"R1": book.ProfileHardened,
+		"R2": book.ProfileHardened,
+		"R3": book.ProfileFeature,
+		"R4": book.ProfileQuick,
+	}
+	for id, want := range wantByID {
+		if got := st.Requests[id].Profile; got != want {
+			t.Errorf("request %s (%s) profile=%q, want %q", id, st.Requests[id].Project, got, want)
+		}
+	}
+}

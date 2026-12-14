@@ -108,3 +108,42 @@ func TestProfileMigrationAndReleaseConfirm(t *testing.T) {
 		t.Fatalf("unexpected state after confirm: task=%+v q=%+v", s.Tasks["T01"], s.Questions["Q1"])
 	}
 }
+
+func TestResolveProfileAndProjectDefaults(t *testing.T) {
+	if got, err := ResolveProfile("", ""); err != nil || got != ProfileFeature {
+		t.Fatalf("ResolveProfile('', '') = (%q, %v), want feature", got, err)
+	}
+	if got, err := ResolveProfile("", ProfileHardened); err != nil || got != ProfileHardened {
+		t.Fatalf("ResolveProfile('', hardened) = (%q, %v), want hardened", got, err)
+	}
+	if got, err := ResolveProfile(ProfileQuick, ProfileHardened); err != nil || got != ProfileQuick {
+		t.Fatalf("ResolveProfile(quick, hardened) = (%q, %v), want quick", got, err)
+	}
+	if _, err := ResolveProfile("bogus", ProfileHardened); err != ErrDenied {
+		t.Fatalf("ResolveProfile(bogus, hardened) err=%v, want ErrDenied", err)
+	}
+	if _, err := ResolveProfile("", "bogus"); err != ErrDenied {
+		t.Fatalf("ResolveProfile('', bogus) err=%v, want ErrDenied", err)
+	}
+
+	b, err := Open(filepath.Join(t.TempDir(), "priv", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Change(1000, "seed", func(x *Tx) error {
+		x.Put(Project{ID: "hilbert-agent", Name: "Hilbert", DefaultProfile: ProfileHardened, Rank: 1, Slots: 2})
+		x.Put(Project{ID: "legacy", Name: "Legacy", Rank: 2, Slots: 1})
+		r1, err := x.Intake("hilbert-agent", "Harden auth", "Tests pass", "", 2)
+		if err != nil || r1.Profile != ProfileHardened {
+			t.Fatalf("project default intake got %+v err=%v", r1, err)
+		}
+		r2, err := x.Intake("legacy", "Legacy task", "Tests pass", "", 3)
+		if err != nil || r2.Profile != "" || EffectiveProfile(r2.Profile) != ProfileFeature {
+			t.Fatalf("legacy project intake got %+v err=%v", r2, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

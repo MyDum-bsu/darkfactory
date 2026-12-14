@@ -736,3 +736,91 @@ func TestBridgeProfileSelectionAndFailClosed(t *testing.T) {
 		t.Fatalf("invalid enqueue_draft profile: code=%d body=%s", got.Code, got.Body.String())
 	}
 }
+
+func TestBridgeOmittedProfileResolvesProjectDefault(t *testing.T) {
+	b, _ := openTestBook(t)
+	if err := b.Change(1, "seed_defaults", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "hilbert-agent", Name: "Hilbert", Channel: "ops/hilbert", DefaultProfile: book.ProfileHardened, Rank: 1, Slots: 2})
+		x.Put(book.Project{ID: "personal-intel", Name: "Personal Intel", Channel: "ops/personal-intel", DefaultProfile: book.ProfileHardened, Rank: 2, Slots: 1})
+		x.Put(book.Project{ID: "legacy-project", Name: "Legacy", Channel: "ops/legacy", Rank: 3, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := Server{Book: b, Token: testBearer, Write: true}
+
+	// 1. POST /api/hilbert-handoff with omitted profile resolves to hardened for hilbert-agent & personal-intel, feature for legacy.
+	for i, tc := range []struct{ topic, want string }{
+		{"hilbert-agent", book.ProfileHardened},
+		{"personal-intel", book.ProfileHardened},
+		{"legacy-project", book.ProfileFeature},
+	} {
+		key := fmt.Sprintf("hf_%032x", 0xdef000+i+1)
+		body := []byte(fmt.Sprintf(`{
+			"target_topic": %q,
+			"kind": "spec_draft",
+			"title": "Default profile handoff %s",
+			"summary": "Verify default profile",
+			"body": "Omitted profile must inherit project DefaultProfile.",
+			"owner_confirmed": true,
+			"idempotency_key": %q
+		}`, tc.topic, tc.topic, key))
+		rec := doReq(s, http.MethodPost, "/api/hilbert-handoff", testBearer, body, nil)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("handoff %s got %d: %s", tc.topic, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			OK        bool   `json:"ok"`
+			RequestID string `json:"request_id"`
+			Profile   string `json:"profile"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.OK || resp.Profile != tc.want {
+			t.Fatalf("handoff %s resp=%s want profile=%q", tc.topic, rec.Body.String(), tc.want)
+		}
+		st, _ := b.View(0)
+		if st.Requests[resp.RequestID].Profile != tc.want {
+			t.Fatalf("handoff %s persisted profile=%q want %q", tc.topic, st.Requests[resp.RequestID].Profile, tc.want)
+		}
+		// Idempotent replay must also return resolved profile.
+		replay := doReq(s, http.MethodPost, "/api/hilbert-handoff", testBearer, body, nil)
+		if replay.Code != http.StatusOK || !strings.Contains(replay.Body.String(), fmt.Sprintf(`"profile":%q`, tc.want)) {
+			t.Fatalf("handoff %s replay code=%d body=%s", tc.topic, replay.Code, replay.Body.String())
+		}
+	}
+
+	// 2. POST /api/factory-operator-action enqueue_draft with omitted profile resolves to hardened for hilbert-agent & personal-intel.
+	for i, tc := range []struct{ repo, ch, want string }{
+		{"hilbert-agent", "ops/hilbert", book.ProfileHardened},
+		{"personal-intel", "ops/personal-intel", book.ProfileHardened},
+		{"legacy-project", "ops/legacy", book.ProfileFeature},
+	} {
+		key := fmt.Sprintf("fa_%032x", 0xdef000+i+1)
+		body := makeOperatorBody(t, "enqueue_draft", enqueueDraftParams{
+			RepoID:  tc.repo,
+			Channel: tc.ch,
+			Title:   "Default enqueue " + tc.repo,
+			Summary: "Check default profile",
+			Brief:   "Omitted profile inherits project default.",
+		}, key)
+		rec := doReq(s, http.MethodPost, "/api/factory-operator-action", testBearer, body, nil)
+		if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), fmt.Sprintf(`"profile":%q`, tc.want)) {
+			t.Fatalf("enqueue_draft %s code=%d body=%s want profile=%q", tc.repo, rec.Code, rec.Body.String(), tc.want)
+		}
+		var resp struct {
+			RequestID string `json:"request_id"`
+			Profile   string `json:"profile"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := b.View(0)
+		if st.Requests[resp.RequestID].Profile != tc.want {
+			t.Fatalf("enqueue_draft %s persisted profile=%q want %q", tc.repo, st.Requests[resp.RequestID].Profile, tc.want)
+		}
+		// Idempotent replay preserves resolved profile.
+		replay := doReq(s, http.MethodPost, "/api/factory-operator-action", testBearer, body, nil)
+		if replay.Code != http.StatusOK || !strings.Contains(replay.Body.String(), fmt.Sprintf(`"profile":%q`, tc.want)) {
+			t.Fatalf("enqueue_draft %s replay code=%d body=%s", tc.repo, replay.Code, replay.Body.String())
+		}
+	}
+}

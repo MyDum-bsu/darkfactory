@@ -925,8 +925,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_kind")
 		return
 	}
-	effectiveProfile, profErr := book.NormalizeProfile(req.Profile)
-	if profErr != nil {
+	if req.Profile != "" && !book.ValidProfile(req.Profile) {
 		writeError(w, http.StatusBadRequest, "invalid_profile")
 		return
 	}
@@ -982,7 +981,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	sourcePrefix := "hilbert:" + req.IdempotencyKey + ":"
 	sourceExact := sourcePrefix + payloadHash
 
-	var requestID, projectID string
+	var requestID, projectID, effectiveProfile string
 	var idempotent bool
 	err = s.Book.Change(0, "bridge_handoff", func(x *book.Tx) error {
 		// Check existing requests and signals for idempotency / hash mismatch.
@@ -990,6 +989,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 			if existing.Source == sourceExact {
 				requestID = existing.ID
 				projectID = existing.Project
+				effectiveProfile = book.EffectiveProfile(existing.Profile)
 				idempotent = true
 				return nil
 			}
@@ -1001,7 +1001,9 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(sig.Ref, ":"+payloadHash) {
 				parts := strings.SplitN(sig.Ref, ":", 2)
 				requestID = parts[0]
-				projectID = x.Requests[requestID].Project
+				existing := x.Requests[requestID]
+				projectID = existing.Project
+				effectiveProfile = book.EffectiveProfile(existing.Profile)
 				idempotent = true
 				return nil
 			}
@@ -1011,7 +1013,11 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return errUnknownProject
 		}
-		created, err := x.IntakeWithProfile(pid, verbatimText, outcomeText, sourceExact, effectiveProfile, 3)
+		resolvedProfile, profErr := book.ResolveProfile(req.Profile, x.Projects[pid].DefaultProfile)
+		if profErr != nil {
+			return profErr
+		}
+		created, err := x.IntakeWithProfile(pid, verbatimText, outcomeText, sourceExact, resolvedProfile, 3)
 		if err != nil {
 			return err
 		}
@@ -1023,6 +1029,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		})
 		requestID = created.ID
 		projectID = pid
+		effectiveProfile = resolvedProfile
 		return nil
 	})
 	if err != nil {
@@ -1183,8 +1190,7 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 		writeError(w, http.StatusBadRequest, "invalid_params")
 		return
 	}
-	effectiveProfile, profErr := book.NormalizeProfile(p.Profile)
-	if profErr != nil {
+	if p.Profile != "" && !book.ValidProfile(p.Profile) {
 		writeError(w, http.StatusBadRequest, "invalid_profile")
 		return
 	}
@@ -1228,7 +1234,7 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 	opRefPrefix := "enqueue_draft:" + env.PayloadSHA256
 	sourceKey := "hilbert_op:" + env.IdempotencyKey + ":" + env.PayloadSHA256
 
-	var requestID, projectID string
+	var requestID, projectID, effectiveProfile string
 	var idempotent bool
 	err := s.Book.Change(0, "bridge_enqueue", func(x *book.Tx) error {
 		if sig := x.Signals[opSignalID]; sig.ID != "" {
@@ -1238,6 +1244,7 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 					if existing.Source == sourceKey {
 						requestID = existing.ID
 						projectID = existing.Project
+						effectiveProfile = book.EffectiveProfile(existing.Profile)
 						break
 					}
 				}
@@ -1249,7 +1256,11 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 		if !ok {
 			return errUnknownProject
 		}
-		created, err := x.IntakeWithProfile(pid, verbatimText, outcomeText, sourceKey, effectiveProfile, prio)
+		resolvedProfile, profErr := book.ResolveProfile(p.Profile, x.Projects[pid].DefaultProfile)
+		if profErr != nil {
+			return profErr
+		}
+		created, err := x.IntakeWithProfile(pid, verbatimText, outcomeText, sourceKey, resolvedProfile, prio)
 		if err != nil {
 			return err
 		}
@@ -1261,6 +1272,7 @@ func (s Server) handleEnqueueDraft(w http.ResponseWriter, env operatorEnvelope) 
 		})
 		requestID = created.ID
 		projectID = pid
+		effectiveProfile = resolvedProfile
 		return nil
 	})
 	s.finishOperatorWrite(w, "enqueue_draft", projectID, requestID, "", effectiveProfile, idempotent, err)

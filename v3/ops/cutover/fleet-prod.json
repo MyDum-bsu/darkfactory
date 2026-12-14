@@ -6,6 +6,8 @@
   "state_rel": ".local/state/df3-live",
   "config_rel": ".config/df3",
   "registry_rel": ".local/state/herdr-core/default/docs.json",
+  "tools_rel": ".local/state/df3-live/tools",
+  "sandbox_image_tag": "df3-l1-sandbox:local",
   "bin_rel": ".local/bin/df3",
   "agy_persist_bin_rel": ".local/bin/agy-persist",
   "min_agy_persist_version": "0.2.2",

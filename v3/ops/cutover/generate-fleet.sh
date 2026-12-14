@@ -7,6 +7,11 @@ INPUT="${SCRIPT_DIR}/fleet-prod.json"
 OUTPUT=""
 TARGET_HOME="${HOME}"
 REGISTRY=""
+TOOLS_DIR=""
+SANDBOX_IMAGE=""
+RESOLVE_IMAGE=0
+USE_HC_RPC=0
+HC_BIN=""
 VALIDATE_ONLY=0
 CHECK_REGISTRY=0
 ENSURE_SPACES=0
@@ -22,6 +27,16 @@ while [ "$#" -gt 0 ]; do
       TARGET_HOME="$2"; shift 2 ;;
     --registry)
       REGISTRY="$2"; shift 2 ;;
+    --tools)
+      TOOLS_DIR="$2"; shift 2 ;;
+    --image)
+      SANDBOX_IMAGE="$2"; shift 2 ;;
+    --resolve-image)
+      RESOLVE_IMAGE=1; shift ;;
+    --use-hc-rpc)
+      USE_HC_RPC=1; shift ;;
+    --hc-bin)
+      HC_BIN="$2"; shift 2 ;;
     --validate-only)
       VALIDATE_ONLY=1; shift ;;
     --check-registry)
@@ -37,10 +52,15 @@ Usage: generate-fleet.sh [options]
   --output FILE        Destination 0600 df3 portfolio YAML
   --home DIR           Target user home directory (default: $HOME)
   --registry FILE      Path to Herdr docs.json
+  --tools DIR          Override read-only L1 tools mount directory
+  --image SHA256       Pinned rootless Docker image ID (sha256:...) for L1 checks
+  --resolve-image      Resolve sandbox_image_tag via rootless docker image inspect
+  --use-hc-rpc         Force Herdr Core doc.get/doc.set optimistic-concurrency RPC
+  --hc-bin PATH        Override hc executable path for Herdr RPC
   --validate-only      Validate fleet-prod.json without writing YAML
   --check-registry     Inspect Herdr docs.json space bindings (read-only)
-  --ensure-spaces      Atomically bind missing create_space_if_missing spaces (e.g. Hilbert)
-  --mkdirs             Create 0700 df3 state/spool/tree/port/cli directories under --home
+  --ensure-spaces      Safely bind missing create_space_if_missing spaces (e.g. Hilbert)
+  --mkdirs             Create 0700 df3 state/spool/tree/port/cli/tools directories under --home
 EOF
       exit 0 ;;
     *)
@@ -54,12 +74,15 @@ if [ "$VALIDATE_ONLY" -eq 0 ] && [ -z "$OUTPUT" ] && [ "$CHECK_REGISTRY" -eq 0 ]
   exit 2
 fi
 
-python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$MKDIRS" <<'PY'
+python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$TOOLS_DIR" "$SANDBOX_IMAGE" "$RESOLVE_IMAGE" "$USE_HC_RPC" "$HC_BIN" "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$MKDIRS" <<'PY'
+import fcntl
 import json
 import os
 import pathlib
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -69,12 +92,19 @@ import time
     output_path,
     target_home,
     registry_path,
+    tools_override,
+    sandbox_image,
+    resolve_image,
+    use_hc_rpc,
+    hc_bin_arg,
     validate_only,
     check_registry,
     ensure_spaces,
     mkdirs,
 ) = sys.argv[1:]
 
+resolve_image = resolve_image == "1"
+use_hc_rpc = use_hc_rpc == "1"
 validate_only = validate_only == "1"
 check_registry = check_registry == "1"
 ensure_spaces = ensure_spaces == "1"
@@ -105,6 +135,7 @@ RETIRED_RE = re.compile(
 )
 SPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+IMAGE_ID_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 
 raw = pathlib.Path(input_path).read_text(encoding="utf-8")
 if RETIRED_RE.search(raw):
@@ -202,14 +233,41 @@ state_root = home / cfg["state_rel"]
 bin_path = home / cfg["bin_rel"]
 agy_persist_bin = home / cfg["agy_persist_bin_rel"]
 reg_file = pathlib.Path(registry_path) if registry_path else (home / cfg["registry_rel"])
+tools_rel = str(cfg.get("tools_rel", "")).strip()
+tools_dir = pathlib.Path(tools_override).resolve() if tools_override else ((home / tools_rel) if tools_rel else None)
 
-if check_registry or ensure_spaces:
-    if not reg_file.exists():
-        sys.exit(f"FATAL: Herdr registry not found at {reg_file}")
-    doc = json.loads(reg_file.read_text(encoding="utf-8"))
-    spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
+if resolve_image and not sandbox_image:
+    tag = str(cfg.get("sandbox_image_tag", "")).strip()
+    if not tag:
+        sys.exit("FATAL: --resolve-image requested but sandbox_image_tag is empty in fleet-prod.json")
+    env = os.environ.copy()
+    if "DOCKER_HOST" not in env:
+        rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        sock = pathlib.Path(rt) / "docker.sock"
+        if sock.exists():
+            env["DOCKER_HOST"] = f"unix://{sock}"
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    except OSError as exc:
+        sys.exit(f"FATAL: failed to run docker image inspect for {tag}: {exc}")
+    if res.returncode != 0:
+        sys.exit(f"FATAL: rootless Docker image {tag} not found; run prepare-l1-sandbox.sh first")
+    sandbox_image = res.stdout.strip()
+
+if sandbox_image and not IMAGE_ID_RE.match(sandbox_image):
+    sys.exit(f"FATAL: invalid sandbox image ID {sandbox_image!r} (expected sha256:<64 hex>)")
+
+
+def evaluate_spaces(spaces_list):
     if not isinstance(spaces_list, list):
-        sys.exit(f"FATAL: unexpected Herdr registry format in {reg_file}")
+        sys.exit(f"FATAL: unexpected Herdr registry format (spaces is not a list)")
     by_id = {s.get("id"): s for s in spaces_list if isinstance(s, dict)}
     by_name = {s.get("name"): s for s in spaces_list if isinstance(s, dict)}
     by_folder = {}
@@ -220,8 +278,8 @@ if check_registry or ensure_spaces:
             except OSError:
                 by_folder[s["folder"]] = s
 
-    missing_spaces = []
-    bound_count = 0
+    missing = []
+    bound = 0
     for p in projects:
         pid = p["project"]
         sid = p["space"]
@@ -236,13 +294,112 @@ if check_registry or ensure_spaces:
                     f"registry has name={existing.get('name')!r} folder={ex_folder!r}, "
                     f"expected name={sname!r} folder={expected_folder!r}"
                 )
-            bound_count += 1
+            bound += 1
         else:
             if sname in by_name or expected_folder in by_folder:
                 sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
-            missing_spaces.append((p, expected_folder))
+            missing.append((p, expected_folder))
+    return bound, missing
 
-    if ensure_spaces and missing_spaces:
+
+def herdr_core_is_live(reg_path: pathlib.Path) -> bool:
+    core_lock = reg_path.parent / "core.lock"
+    if not core_lock.exists():
+        return False
+    # Check non-blocking flock: live herdr-core holds an exclusive flock on core.lock.
+    try:
+        fd = os.open(str(core_lock), os.O_RDWR)
+    except OSError:
+        # Cannot open core.lock to prove it is unlocked -> fail closed as live.
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    # Secondary check: if core.lock points to an existing Unix socket, treat as live.
+    try:
+        sock_path = core_lock.read_text(encoding="utf-8").strip()
+        if sock_path and stat.S_ISSOCK(os.stat(sock_path).st_mode):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def hc_rpc_session(hc_exe: str, requests: list):
+    proc = subprocess.Popen(
+        [hc_exe, "connect"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    responses = {}
+    try:
+        for req in requests:
+            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        target_ids = {r["id"] for r in requests}
+        while len(responses) < len(target_ids):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if isinstance(obj, dict) and obj.get("id") in target_ids:
+                responses[obj["id"]] = obj
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+    stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
+    return responses, stderr_txt
+
+
+def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
+    backup_name = ""
+    if reg_path.exists():
+        backup = reg_path.with_name(f"{reg_path.name}.pre-df3-{int(time.time())}.bak")
+        shutil.copy2(reg_path, backup)
+        os.chmod(backup, 0o600)
+        backup_name = backup.name
+
+    max_attempts = 8
+    for attempt in range(1, max_attempts + 1):
+        resps, stderr_txt = hc_rpc_session(
+            hc_exe,
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"generation": 1}},
+                {"jsonrpc": "2.0", "id": 2, "method": "doc.get", "params": {"name": "herdr-app"}},
+            ],
+        )
+        get_resp = resps.get(2)
+        if not get_resp or "error" in get_resp or "result" not in get_resp:
+            sys.exit(f"FATAL: Herdr doc.get(herdr-app) failed via {hc_exe}: {get_resp or stderr_txt}")
+        result = get_resp["result"]
+        version = int(result.get("version", 0))
+        value = result.get("value")
+        if not isinstance(value, dict) or not isinstance(value.get("spaces"), list):
+            sys.exit("FATAL: unexpected Herdr doc.get(herdr-app) payload")
+
+        spaces_list = value["spaces"]
+        bound_count, missing_spaces = evaluate_spaces(spaces_list)
+        if not missing_spaces:
+            print(f"spaces_created=0 method=hc_doc_set version={version} bound={bound_count}")
+            return
+
         to_add = []
         unresolved = []
         for p, folder in missing_spaces:
@@ -257,25 +414,122 @@ if check_registry or ensure_spaces:
                 unresolved.append(p["project"])
         if unresolved:
             sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
-        backup = reg_file.with_name(f"{reg_file.name}.pre-df3-{int(time.time())}.bak")
-        shutil.copy2(reg_file, backup)
-        os.chmod(backup, 0o600)
+
         spaces_list.extend(to_add)
-        fd, tmp_name = tempfile.mkstemp(prefix=".docs-", dir=str(reg_file.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(doc, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_name, 0o600)
-            os.replace(tmp_name, reg_file)
-        finally:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-        bound_count += len(to_add)
-        print(f"spaces_created={len(to_add)} ({','.join(x['name'] for x in to_add)}) backup={backup.name}")
-    else:
+        set_resps, set_stderr = hc_rpc_session(
+            hc_exe,
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"generation": 1}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "doc.set",
+                    "params": {"name": "herdr-app", "value": value, "version": version},
+                },
+            ],
+        )
+        set_resp = set_resps.get(2)
+        if not set_resp:
+            sys.exit(f"FATAL: Herdr doc.set(herdr-app) returned no reply via {hc_exe}: {set_stderr}")
+        if "error" in set_resp:
+            kind = (set_resp["error"].get("data") or {}).get("kind", "")
+            if kind == "conflict" and attempt < max_attempts:
+                time.sleep(0.05 * attempt)
+                continue
+            sys.exit(f"FATAL: Herdr doc.set(herdr-app) failed (attempt {attempt}): {set_resp['error']}")
+        new_version = int((set_resp.get("result") or {}).get("version", 0))
+        if new_version <= version:
+            sys.exit(f"FATAL: Herdr doc.set did not advance version ({version} -> {new_version})")
+        print(
+            f"spaces_created={len(to_add)} ({','.join(x['name'] for x in to_add)}) "
+            f"method=hc_doc_set version={new_version}"
+            + (f" backup={backup_name}" if backup_name else "")
+        )
+        return
+    sys.exit(f"FATAL: Herdr doc.set(herdr-app) exhausted {max_attempts} CAS conflict retries")
+
+
+if check_registry or ensure_spaces:
+    if not reg_file.exists() and not (ensure_spaces and use_hc_rpc):
+        sys.exit(f"FATAL: Herdr registry not found at {reg_file}")
+
+    if ensure_spaces:
+        live = herdr_core_is_live(reg_file)
+        if use_hc_rpc or live:
+            hc_exe = hc_bin_arg or shutil.which("hc")
+            if not hc_exe:
+                sys.exit(
+                    f"FATAL: herdr-core is live for {reg_file.parent} (or --use-hc-rpc requested) "
+                    "and 'hc' binary is unavailable; refusing unsafe direct docs.json overwrite"
+                )
+            ensure_spaces_via_hc_rpc(hc_exe, reg_file)
+        else:
+            # Offline / quiesced file path ONLY: serialize via exclusive sidecar flock
+            # and verify (inode, mtime_ns, size) + quiesced core.lock before atomic replace.
+            lock_path = reg_file.parent / ".docs.json.df3.lock"
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                if herdr_core_is_live(reg_file):
+                    sys.exit(
+                        f"FATAL: herdr-core became active for {reg_file.parent}; "
+                        "aborting offline docs.json write"
+                    )
+                st_before = os.stat(reg_file)
+                doc = json.loads(reg_file.read_text(encoding="utf-8"))
+                spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
+                bound_count, missing_spaces = evaluate_spaces(spaces_list)
+                if missing_spaces:
+                    to_add = []
+                    unresolved = []
+                    for p, folder in missing_spaces:
+                        if p.get("create_space_if_missing"):
+                            to_add.append({
+                                "id": p["space"],
+                                "name": p["name"],
+                                "folder": folder,
+                                "tabs": [],
+                            })
+                        else:
+                            unresolved.append(p["project"])
+                    if unresolved:
+                        sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
+                    backup = reg_file.with_name(f"{reg_file.name}.pre-df3-{int(time.time())}.bak")
+                    shutil.copy2(reg_file, backup)
+                    os.chmod(backup, 0o600)
+                    spaces_list.extend(to_add)
+                    fd, tmp_name = tempfile.mkstemp(prefix=".docs-", dir=str(reg_file.parent))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            json.dump(doc, fh, ensure_ascii=False, indent=2)
+                            fh.write("\n")
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.chmod(tmp_name, 0o600)
+                        st_now = os.stat(reg_file)
+                        if (
+                            (st_now.st_ino, st_now.st_mtime_ns, st_now.st_size)
+                            != (st_before.st_ino, st_before.st_mtime_ns, st_before.st_size)
+                            or herdr_core_is_live(reg_file)
+                        ):
+                            sys.exit("FATAL: concurrent modification detected on docs.json before atomic replace")
+                        os.replace(tmp_name, reg_file)
+                    finally:
+                        if os.path.exists(tmp_name):
+                            os.unlink(tmp_name)
+                    print(
+                        f"spaces_created={len(to_add)} ({','.join(x['name'] for x in to_add)}) "
+                        f"method=locked_offline backup={backup.name}"
+                    )
+                else:
+                    print(f"spaces_created=0 method=locked_offline bound={bound_count}")
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+    elif check_registry:
+        doc = json.loads(reg_file.read_text(encoding="utf-8"))
+        spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
+        bound_count, missing_spaces = evaluate_spaces(spaces_list)
         missing_names = [f"{p['project']}:{p['name']}({p['space']})" for p, _ in missing_spaces]
         print(
             f"registry_check projects={len(projects)} bound={bound_count} "
@@ -285,14 +539,17 @@ if check_registry or ensure_spaces:
 
 if mkdirs:
     ports_base = home / ".df3p"
-    for d in [
+    dirs_to_create = [
         state_root,
         state_root / "spools",
         state_root / "trees",
         state_root / "cli",
         ports_base,
         home / cfg["config_rel"],
-    ]:
+    ]
+    if tools_dir is not None:
+        dirs_to_create.append(tools_dir)
+    for d in dirs_to_create:
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
     for p in projects:
@@ -326,10 +583,11 @@ if output_path and not validate_only:
     for p in projects:
         pid = p["project"]
         repo_abs = str(home / p["repo_rel"])
-        lines.extend([
+        proj_lines = [
             f"  - project: {yq(pid)}",
             f"    name: {yq(p['name'])}",
             f"    space: {yq(p['space'])}",
+            f"    default_profile: {yq(p.get('default_profile', 'feature'))}",
             f"    rank: {int(p['rank'])}",
             f"    slots: {int(p['slots'])}",
             f"    repo: {yq(repo_abs)}",
@@ -351,8 +609,13 @@ if output_path and not validate_only:
             f"    scope_mode: {yq(p.get('scope_mode', 'warn'))}",
             f"    l1_cmd: {yq(p['l1_cmd'])}",
             f"    check_timeout_seconds: {int(p.get('check_timeout_seconds', chk_default))}",
-            "    seats:",
-        ])
+        ]
+        if tools_dir is not None:
+            proj_lines.append(f"    tools: {yq(str(tools_dir))}")
+        if sandbox_image:
+            proj_lines.append(f"    image: {yq(sandbox_image)}")
+        proj_lines.append("    seats:")
+        lines.extend(proj_lines)
         for s in seats:
             lines.append(
                 f"      - {{provider: {yq(s['provider'])}, family: {yq(s['family'])}, model: {yq(s['model'])}}}"
@@ -379,7 +642,11 @@ if output_path and not validate_only:
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
-    print(f"generated_fleet={out} projects={len(projects)} slots={slots}")
+    print(
+        f"generated_fleet={out} projects={len(projects)} slots={slots}"
+        + (f" image={sandbox_image[:19]}..." if sandbox_image else "")
+        + (f" tools={tools_dir}" if tools_dir is not None else "")
+    )
 elif validate_only:
     print(f"fleet_valid projects={len(projects)} slots={slots} families={len(seat_families)}")
 PY

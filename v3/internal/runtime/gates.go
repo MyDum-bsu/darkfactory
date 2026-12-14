@@ -231,8 +231,10 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 }
 
 // TrivialDocsOrConfigOnly reports whether every changed file in base..sha is a
-// non-executable documentation or trivial non-security config file eligible for
-// optional L2 skip under the quick profile (never for published releases).
+// strictly regular non-executable (Git mode 100644) inert documentation/prose
+// file eligible for optional L2 skip under the quick profile (never for
+// published releases, executables, symlinks, submodules, CI, scripts, or
+// executable/build configs).
 func TrivialDocsOrConfigOnly(tree, base, sha string) bool {
 	if !objectID.MatchString(base) || !objectID.MatchString(sha) {
 		return false
@@ -249,8 +251,21 @@ func TrivialDocsOrConfigOnly(tree, base, sha string) bool {
 		return false
 	}
 	for i := 0; i < len(parts)-1; i += 2 {
+		f := strings.Fields(string(parts[i]))
 		name := string(parts[i+1])
-		if !isTrivialDocOrConfigPath(name) {
+		if len(f) != 5 || !strings.HasPrefix(f[0], ":") {
+			return false
+		}
+		oldMode := strings.TrimPrefix(f[0], ":")
+		newMode := f[1]
+		status := f[4]
+		// Strictly require plain regular non-executable files (100644).
+		// Reject executables (100755), symlinks (120000), submodules (160000),
+		// typechanges (T), and any mode transitions involving non-100644 modes.
+		modeOK := (status == "A" && oldMode == "000000" && newMode == "100644") ||
+			(status == "M" && oldMode == "100644" && newMode == "100644") ||
+			(status == "D" && oldMode == "100644" && newMode == "000000")
+		if !modeOK || !isTrivialDocOrConfigPath(name) {
 			return false
 		}
 	}
@@ -261,31 +276,42 @@ func isTrivialDocOrConfigPath(name string) bool {
 	if !validPath(name) {
 		return false
 	}
-	lower := strings.ToLower(name)
-	base := strings.ToLower(filepath.Base(name))
-	// Reject build, CI, dependency, security, systemd, and ops files outright.
-	for _, blockedPrefix := range []string{".github/", "ops/", "deploy/", "systemd/"} {
-		if strings.HasPrefix(lower, blockedPrefix) {
+	segments := strings.Split(strings.ToLower(name), "/")
+	for i, seg := range segments {
+		// Reject all dotfiles and dot-directories (.github, .gitlab-ci.yml,
+		// .circleci, .husky, .agents, .vscode, .pre-commit-config.yaml, etc.).
+		if seg == "" || strings.HasPrefix(seg, ".") {
 			return false
 		}
-	}
-	for _, blockedBase := range []string{
-		"policy.json", "makefile", "dockerfile", "cloudbuild.yaml", "cloudbuild.yml",
-		"package.json", "package-lock.json", "go.mod", "go.sum", "cargo.toml", "cargo.lock",
-		"pyproject.toml", "uv.lock", "requirements.txt", "tsconfig.json",
-	} {
-		if base == blockedBase {
-			return false
+		if i < len(segments)-1 {
+			switch seg {
+			case "ops", "deploy", "systemd", "scripts", "ci", "bin", "hooks", "workflows":
+				return false
+			}
 		}
 	}
-	for _, docBase := range []string{"readme", "readme.md", "changelog", "changelog.md", "license", "license.md", ".editorconfig", ".gitignore"} {
-		if base == docBase {
-			return true
-		}
+	base := segments[len(segments)-1]
+	// Reject dependency/build/container/CI files even if they end in .txt or have no extension.
+	if base == "cmakelists.txt" ||
+		strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") ||
+		strings.HasPrefix(base, "constraints") && strings.HasSuffix(base, ".txt") ||
+		strings.HasPrefix(base, "dockerfile") ||
+		strings.HasPrefix(base, "makefile") ||
+		strings.HasPrefix(base, "jenkinsfile") ||
+		strings.HasPrefix(base, "vagrantfile") ||
+		strings.HasPrefix(base, "procfile") ||
+		strings.HasPrefix(base, "justfile") {
+		return false
 	}
-	ext := strings.ToLower(filepath.Ext(base))
-	switch ext {
-	case ".md", ".txt", ".rst", ".ini", ".cfg", ".conf", ".json", ".yaml", ".yml", ".toml":
+	// Strict allowlist of genuinely inert extensionless prose/documentation files.
+	switch base {
+	case "readme", "changelog", "changes", "license", "copying", "notice", "authors", "contributing", "security", "code_of_conduct", "citation":
+		return true
+	}
+	// Strict allowlist of genuinely inert prose/documentation extensions ONLY.
+	// Arbitrary .yaml/.yml/.json/.toml/.ini/.cfg/.conf/code/script files never skip L2.
+	switch strings.ToLower(filepath.Ext(base)) {
+	case ".md", ".markdown", ".txt", ".rst", ".adoc":
 		return true
 	default:
 		return false

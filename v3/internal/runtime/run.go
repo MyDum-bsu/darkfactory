@@ -244,7 +244,7 @@ func Batch(parent context.Context, path string) error {
 	var cmd *exec.Cmd
 	var report *os.File
 	if t.ExternalIsolation {
-		input, _ := json.Marshal(j)
+		input, _ := json.Marshal(SanitizeReviewJob(j))
 		cmd = exec.CommandContext(ctx, t.Runner)
 		cmd.Dir = j.Tree
 		cmd.Stdin = bytes.NewReader(input)
@@ -271,7 +271,7 @@ func Batch(parent context.Context, path string) error {
 		if t.Image != "" && containerPID(t) != "" {
 			stop, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			_ = exec.CommandContext(stop, "docker", "stop", "--time=1", "df3-"+t.Nonce).Run()
+			_ = dockerCommand(stop, "stop", "--time=1", "df3-"+t.Nonce).Run()
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}

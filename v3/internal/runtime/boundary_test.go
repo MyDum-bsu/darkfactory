@@ -61,3 +61,48 @@ func TestCommittedScope(t *testing.T) {
 		t.Fatal("retired")
 	}
 }
+
+func TestSandboxToolsMountArgs(t *testing.T) {
+	d, sha := repo(t)
+	toolsDir := t.TempDir()
+	for _, sub := range []string{"bin", "go/bin", "node/bin", "gomodcache", "python"} {
+		if err := os.MkdirAll(filepath.Join(toolsDir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tk := ticket{
+		Tools: toolsDir,
+		Job: Job{
+			ID:       "chk1",
+			Role:     "check",
+			Tree:     d,
+			SHA:      sha,
+			ReadOnly: true,
+			Seat:     pool[0],
+			Args:     []string{"command", "go version && node --version && pytest --version"},
+		},
+	}
+	cmd, err := sandbox(t.Context(), tk)
+	if err != nil {
+		t.Fatalf("sandbox with tools failed: %v", err)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	for _, want := range []string{
+		"--ro-bind " + toolsDir + " /tools",
+		"/tools/bin:/tools/go/bin:/tools/node/bin:/usr/local/bin:/usr/bin:/bin",
+		"--setenv GOROOT /tools/go",
+		"--setenv GOMODCACHE /tools/gomodcache",
+		"--setenv PYTHONPATH /tools/python",
+		"--setenv GOTMPDIR /tmp/go-tmp",
+		"--setenv GOCACHE /tmp/go-cache",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("bwrap args missing %q:\n%s", want, joined)
+		}
+	}
+	// Missing tools dir must fail closed.
+	tk.Tools = filepath.Join(toolsDir, "missing")
+	if _, err := sandbox(t.Context(), tk); err == nil {
+		t.Fatal("sandbox accepted nonexistent tools dir")
+	}
+}

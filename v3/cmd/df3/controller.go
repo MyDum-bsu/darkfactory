@@ -118,6 +118,9 @@ func (c enrollment) policy() engine.Policy {
 		if c.Flat.AgyFallback {
 			p.AgyFallback = true
 		}
+		if c.Flat.DefaultProfile != "" {
+			p.DefaultProfile = c.Flat.DefaultProfile
+		}
 	}
 	p.Scope = c.Scope
 	return p
@@ -284,7 +287,7 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 	}
 
 	retained = true
-	return &site{eng, book.Project{ID: p.Project, Name: c.Name, Space: space, Slots: c.Slots, Rank: c.Rank, Push: p.Publish}, c.Spool, lock}, nil
+	return &site{eng, book.Project{ID: p.Project, Name: c.Name, Space: space, DefaultProfile: p.DefaultProfile, Slots: c.Slots, Rank: c.Rank, Push: p.Publish}, c.Spool, lock}, nil
 }
 func enroll(b *book.Book, sites []*site) error {
 	return b.Change(0, "enroll", func(x *book.Tx) error {

@@ -242,15 +242,9 @@ func (m *mailbox) listen(ctx context.Context, t ticket, path string) {
 			conn.Close()
 			continue
 		} else if v.Command == "context" && v.Run == t.Job.ID && v.Dir == t.Job.Tree {
-			brief := t.Job
+			brief := SanitizeReviewJob(t.Job)
 			brief.Tree = "."
 			brief.Diff = ""
-			if brief.Role == "critic" || brief.Role == "arbiter" {
-				brief.Pool = nil
-				brief.Feedback = ""
-				brief.Seat = Seat{}
-				brief.AgyMode = ""
-			}
 			reply.Context = &brief
 		} else {
 			result, err = t.Job.validate(v)

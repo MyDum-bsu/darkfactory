@@ -114,34 +114,59 @@ func source(j Job) (map[string]string, error) {
 	return out, nil
 }
 
+// SeatFor resolves an enrolled Seat from exact provider and model identifiers.
+func SeatFor(provider, model string) (Seat, bool) {
+	for _, s := range pool {
+		if s.Provider == provider && s.Model == model {
+			return s, true
+		}
+	}
+	return Seat{}, false
+}
+
 // Driver speaks the chat-completions protocol over an explicitly bound local
 // Unix gateway. The model never chooses the transport, model ID, cost or tools.
 func Driver(ctx context.Context, in io.Reader, out io.Writer, socket string) error {
+	return DriverWithSeat(ctx, Seat{}, in, out, socket)
+}
+
+// DriverWithSeat executes the provider driver with an explicit seat supplied
+// out-of-band (for example via /driver argv when review Job JSON strips Seat).
+func DriverWithSeat(ctx context.Context, seat Seat, in io.Reader, out io.Writer, socket string) error {
 	var j Job
-	if strict.Read(in, 2<<20, &j) != nil || !j.Seat.Eligible(j.Role) || j.MaxCostMicro < 0 || len(j.Scope) == 0 {
+	if strict.Read(in, 2<<20, &j) != nil || j.MaxCostMicro < 0 || len(j.Scope) == 0 {
+		return book.ErrDenied
+	}
+	if seat == (Seat{}) {
+		seat = j.Seat
+	}
+	if !seat.Eligible(j.Role) {
 		return book.ErrDenied
 	}
 	files, e := source(j)
 	if e != nil {
 		return e
 	}
+	sanitized := SanitizeReviewJob(j)
 	body, _ := json.Marshal(struct {
 		Job   Job
 		Files map[string]string
-	}{j, files})
-	prompt := instructions(j)
+	}{sanitized, files})
+	promptJob := sanitized
+	promptJob.Seat = seat
+	prompt := instructions(promptJob)
 	messages := []map[string]string{{"role": "system", "content": prompt}, {"role": "user", "content": string(body)}}
-	if j.Seat.Family == "google" {
+	if seat.Family == "google" {
 		messages = []map[string]string{{"role": "user", "content": string(body) + "\n" + prompt}}
 	}
-	payload, _ := json.Marshal(map[string]any{"model": j.Seat.Model, "messages": messages, "response_format": map[string]string{"type": "json_object"}})
+	payload, _ := json.Marshal(map[string]any{"model": seat.Model, "messages": messages, "response_format": map[string]string{"type": "json_object"}})
 	req, e := http.NewRequestWithContext(ctx, "POST", "http://provider/v1/chat/completions", bytes.NewReader(payload))
 	if e != nil {
 		return e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-DF3-Max-Cost-Micro", strconv.Itoa(j.MaxCostMicro))
-	req.Header.Set("X-DF3-Provider", j.Seat.Provider)
+	req.Header.Set("X-DF3-Provider", seat.Provider)
 	req.Header.Set("X-DF3-Effort", j.Effort)
 	client := http.Client{Timeout: 15 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }, Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -162,7 +187,7 @@ func Driver(ctx context.Context, in io.Reader, out io.Writer, socket string) err
 			Out int `json:"completion_tokens"`
 		}
 	}
-	if resp.StatusCode != 200 || strict.Read(resp.Body, 8<<20, &v) != nil || v.Usage.In < 0 || v.Usage.Out < 0 || len(resp.Header.Values("X-DF3-Cost-Micro")) > 1 || len(v.Choices) != 1 || v.Model != j.Seat.Model {
+	if resp.StatusCode != 200 || strict.Read(resp.Body, 8<<20, &v) != nil || v.Usage.In < 0 || v.Usage.Out < 0 || len(resp.Header.Values("X-DF3-Cost-Micro")) > 1 || len(v.Choices) != 1 || v.Model != seat.Model {
 		return book.ErrDenied
 	}
 	var r Result

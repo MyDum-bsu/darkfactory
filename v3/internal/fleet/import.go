@@ -23,6 +23,7 @@ type Entry struct {
 	Repo            string `yaml:"repo_id"`
 	Dir             string `yaml:"repo_dir"`
 	Space           string `yaml:"herdr_space_name"`
+	DefaultProfile  string `yaml:"default_profile"`
 	Channel, Policy string
 }
 type Message struct {
@@ -121,7 +122,10 @@ func Load(path, docs string, source Source) (Import, error) {
 		if _, ok := i.Rows[v.Repo]; ok {
 			return i, invalid("FLEET_DUPLICATE", "Each repo_id must be unique")
 		}
-		i.Projects = append(i.Projects, book.Project{ID: v.Repo, Name: v.Repo, Rank: n + 1, Channel: v.Channel, Space: space, Base: p.Route.Base, Slots: slots})
+		if v.DefaultProfile != "" && !book.ValidProfile(v.DefaultProfile) {
+			return i, invalid("FLEET_PROFILE", "Use quick, feature, hardened or research for default_profile")
+		}
+		i.Projects = append(i.Projects, book.Project{ID: v.Repo, Name: v.Repo, DefaultProfile: v.DefaultProfile, Rank: n + 1, Channel: v.Channel, Space: space, Base: p.Route.Base, Slots: slots})
 		i.Rows[v.Repo] = nil
 		if source != nil {
 			i.Rows[v.Repo], e = source(p.BoardURL, v.Channel)

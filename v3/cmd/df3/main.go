@@ -30,7 +30,11 @@ import (
 
 func main() {
 	if os.Args[0] == "/driver" {
-		if runtime.Driver(context.Background(), os.Stdin, os.Stdout, "/provider.sock") != nil {
+		var seat runtime.Seat
+		if len(os.Args) >= 3 {
+			seat, _ = runtime.SeatFor(os.Args[1], os.Args[2])
+		}
+		if runtime.DriverWithSeat(context.Background(), seat, os.Stdin, os.Stdout, "/provider.sock") != nil {
 			os.Exit(1)
 		}
 		return
@@ -259,11 +263,21 @@ From the assigned Herdr worktree
 		if !*write {
 			return fault.New("REQUEST_WRITE", "Pass --write to record a new request")
 		}
-		prof, err := book.NormalizeProfile(*profile)
-		if err != nil {
+		if *profile != "" && !book.ValidProfile(*profile) {
 			return fault.New("REQUEST_PROFILE", "Use --profile quick, feature, hardened or research")
 		}
-		return fault.Wrap("REQUEST_INTAKE", "Use an enrolled --project and nonempty --text and --outcome without private data", b.Change(0, "intake", func(x *book.Tx) error { _, e := x.IntakeWithProfile(*project, *text, *outcome, "", prof, 3); return e }))
+		return fault.Wrap("REQUEST_INTAKE", "Use an enrolled --project and nonempty --text and --outcome without private data", b.Change(0, "intake", func(x *book.Tx) error {
+			proj := x.Projects[*project]
+			if proj.ID == "" {
+				return book.ErrDenied
+			}
+			prof, pErr := book.ResolveProfile(*profile, proj.DefaultProfile)
+			if pErr != nil {
+				return pErr
+			}
+			_, e := x.IntakeWithProfile(*project, *text, *outcome, "", prof, 3)
+			return e
+		}))
 	case "snapshot":
 		s, e := b.View(0)
 		if e != nil {

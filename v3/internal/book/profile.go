@@ -139,6 +139,25 @@ func NormalizeProfile(name string) (string, error) {
 	return name, nil
 }
 
+// ResolveProfile resolves an intake profile against an optional per-project
+// DefaultProfile, falling back to ProfileFeature only when both are empty.
+// Any unknown requested or project-default profile fails closed with ErrDenied.
+func ResolveProfile(requested, projectDefault string) (string, error) {
+	if requested != "" {
+		if !ValidProfile(requested) {
+			return "", ErrDenied
+		}
+		return requested, nil
+	}
+	if projectDefault != "" {
+		if !ValidProfile(projectDefault) {
+			return "", ErrDenied
+		}
+		return projectDefault, nil
+	}
+	return ProfileFeature, nil
+}
+
 // LookupProfile returns the declarative specification for name (with empty
 // mapping to ProfileFeature for backward compatibility with existing Books).
 func LookupProfile(name string) (ProfileSpec, bool) {

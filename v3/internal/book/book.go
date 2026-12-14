@@ -21,6 +21,7 @@ import (
 
 type Project struct {
 	ID, Name, Space, Channel, Base string
+	DefaultProfile                 string `json:",omitempty"`
 	Rank, Slots                    int
 	Push                           bool
 }

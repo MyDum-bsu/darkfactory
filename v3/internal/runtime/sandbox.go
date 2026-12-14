@@ -25,14 +25,39 @@ func sandbox(ctx context.Context, t ticket) (*exec.Cmd, error) {
 	if t.Image != "" {
 		return docker(ctx, t)
 	}
-	args := []string{"--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/home", "--setenv", "HOME", "/tmp/home", "--setenv", "PATH", "/tools/bin:/usr/local/bin:/usr/bin:/bin", "--ro-bind", j.Tree, "/work", "--chdir", "/work"}
+	args := []string{"--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/home", "--setenv", "HOME", "/tmp/home", "--setenv", "PATH", "/tools/bin:/tools/go/bin:/tools/node/bin:/usr/local/bin:/usr/bin:/bin", "--ro-bind", j.Tree, "/work", "--chdir", "/work"}
 	if t.Tools != "" {
+		st, err := os.Stat(t.Tools)
+		if err != nil || !st.IsDir() || !filepath.IsAbs(t.Tools) {
+			return nil, book.ErrDenied
+		}
 		args = append(args, "--ro-bind", t.Tools, "/tools")
+		if info, err := os.Stat(filepath.Join(t.Tools, "go")); err == nil && info.IsDir() {
+			args = append(args, "--setenv", "GOROOT", "/tools/go")
+		}
+		if info, err := os.Stat(filepath.Join(t.Tools, "gomodcache")); err == nil && info.IsDir() {
+			args = append(args, "--setenv", "GOMODCACHE", "/tools/gomodcache")
+		}
+		if info, err := os.Stat(filepath.Join(t.Tools, "python")); err == nil && info.IsDir() {
+			args = append(args, "--setenv", "PYTHONPATH", "/tools/python")
+		}
 	}
 	if j.Role == "check" {
 		if len(j.Args) == 0 {
 			return nil, book.ErrDenied
 		}
+		args = append(args,
+			"--dir", "/tmp/go-tmp",
+			"--dir", "/tmp/go-cache",
+			"--setenv", "GOTMPDIR", "/tmp/go-tmp",
+			"--setenv", "GOCACHE", "/tmp/go-cache",
+			"--setenv", "GOPATH", "/tmp/gopath",
+			"--setenv", "GOPROXY", "off",
+			"--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+			"--setenv", "npm_config_cache", "/tmp/npm-cache",
+			"--setenv", "npm_config_offline", "true",
+			"--setenv", "UV_CACHE_DIR", "/tmp/uv-cache",
+		)
 		if j.Artifacts != "" {
 			if os.Mkdir(j.Artifacts, 0700) != nil {
 				return nil, book.ErrDenied
@@ -155,7 +180,29 @@ func (b *capBuffer) ReadFrom(r io.Reader) (int64, error) {
 	return n, e
 }
 
+// SanitizeReviewJob strips worker-only and blind-review-sensitive fields
+// (prior rework feedback, worker pool, seat, and worker execution/persist
+// controls) from critic/arbiter jobs before serialization to any adapter,
+// driver, or interactive context response.
+func SanitizeReviewJob(j Job) Job {
+	if j.Role != "critic" && j.Role != "arbiter" {
+		return j
+	}
+	j.Feedback = ""
+	j.Pool = nil
+	j.Seat = Seat{}
+	j.AgyMode = ""
+	j.VerifyCmd = ""
+	j.Deliverables = nil
+	j.WaveTimeoutSeconds = 0
+	j.MaxWaves = 0
+	j.WallBudgetSeconds = 0
+	j.MaxContinuations = 0
+	return j
+}
+
 func commandData(j Job) []byte {
+	j = SanitizeReviewJob(j)
 	j.Tree = "/work"
 	v := struct {
 		Job

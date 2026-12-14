@@ -171,3 +171,63 @@ func TestDirtyWorkerLimit(t *testing.T) {
 		t.Fatal("dirty read-only verdict")
 	}
 }
+
+func TestBatchReviewJobSanitized(t *testing.T) {
+	dir := t.TempDir()
+	capturedPath := filepath.Join(dir, "captured.json")
+	runner := filepath.Join(dir, "runner.sh")
+	script := "#!/bin/sh\ncat > '" + capturedPath + "'\n" +
+		`printf '{"ID":"rev1","SHA":"` + strings.Repeat("a", 40) + `","Verdict":"APPROVE"}\n'` + "\n"
+	if err := os.WriteFile(runner, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"critic", "arbiter"} {
+		_ = os.Remove(capturedPath)
+		j := Job{
+			ID:                 "rev1",
+			Role:               role,
+			Tree:               dir,
+			SHA:                strings.Repeat("a", 40),
+			ReadOnly:           true,
+			Seat:               pool[0],
+			Pool:               pool,
+			Feedback:           "SENSITIVE_PRIOR_FEEDBACK_LEAK",
+			AgyMode:            AgyModeInteractivePersist,
+			VerifyCmd:          "go test ./...",
+			Deliverables:       []string{"reports/out.md"},
+			WaveTimeoutSeconds: 1800,
+			MaxWaves:           6,
+			WallBudgetSeconds:  7200,
+			MaxContinuations:   4,
+		}
+		// 1. Verify commandData (sandbox batch driver stdin) strips all worker/blind-sensitive fields.
+		cmdPayload := commandData(j)
+		for _, forbidden := range []string{"SENSITIVE_PRIOR_FEEDBACK_LEAK", pool[0].Model, pool[1].Model, AgyModeInteractivePersist, "reports/out.md"} {
+			if strings.Contains(string(cmdPayload), forbidden) {
+				t.Fatalf("role=%s commandData leaked %q: %s", role, forbidden, cmdPayload)
+			}
+		}
+		// 2. Verify ExternalIsolation batch adapter stdin strips all worker/blind-sensitive fields.
+		g := Gateway{Runner: runner, Dir: t.TempDir(), Idle: 2 * time.Second, Wall: 5 * time.Second, ExternalIsolation: true}
+		res, err := g.Call(t.Context(), j)
+		if err != nil || res.Verdict != "APPROVE" {
+			t.Fatalf("role=%s batch call failed: res=%+v err=%v", role, res, err)
+		}
+		raw, err := os.ReadFile(capturedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Job
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Feedback != "" || len(got.Pool) != 0 || got.Seat != (Seat{}) || got.AgyMode != "" || got.VerifyCmd != "" || len(got.Deliverables) != 0 || got.MaxWaves != 0 || got.WallBudgetSeconds != 0 {
+			t.Fatalf("role=%s ExternalIsolation batch leaked fields: %+v", role, got)
+		}
+		for _, forbidden := range []string{"SENSITIVE_PRIOR_FEEDBACK_LEAK", pool[0].Model, pool[1].Model, AgyModeInteractivePersist, "reports/out.md"} {
+			if strings.Contains(string(raw), forbidden) {
+				t.Fatalf("role=%s ExternalIsolation stdin leaked %q: %s", role, forbidden, raw)
+			}
+		}
+	}
+}

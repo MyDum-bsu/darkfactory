@@ -31,10 +31,11 @@ type Policy struct {
 	Artifacts     string              `yaml:"artifacts"`
 	PreviewBase   string              `yaml:"preview_base"`
 
-	Scope         []string `yaml:"-"`
-	Space         string   `yaml:"-"`
-	AgyMode       string   `yaml:"agy_mode"`
-	AgyFallback   bool     `yaml:"agy_fallback"`
+	Scope          []string `yaml:"-"`
+	Space          string   `yaml:"-"`
+	DefaultProfile string   `yaml:"default_profile"`
+	AgyMode        string   `yaml:"agy_mode"`
+	AgyFallback    bool     `yaml:"agy_fallback"`
 	Branch        string
 	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
@@ -77,6 +78,9 @@ func (e *Engine) Validate() error {
 	}
 	if !runtime.ValidAgyMode(e.AgyMode) {
 		return fault.New("AGY_MODE", "Use interactive_persist or headless_persist for agy_mode")
+	}
+	if e.DefaultProfile != "" && !book.ValidProfile(e.DefaultProfile) {
+		return fault.New("PROJECT_PROFILE", "Use quick, feature, hardened or research for default_profile")
 	}
 	if e.PreviewBase != "" && !allowedPreview(e.PreviewBase, e.PreviewBase) {
 		return fault.New("L3_BASE", "Set a credential-free HTTPS preview_base")
@@ -435,14 +439,21 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if spec.StrictScope {
 			scopeMode = "strict"
 		}
+		isReview := role == "critic" || role == "arbiter"
 		job := runtime.Job{
 			Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: scopeMode,
 			Project: a.Project, Space: a.Space, Profile: spec.Name,
-			VerifyCmd: a.verifyCommand(), WaveTimeoutSeconds: spec.WaveTimeoutSeconds,
-			MaxWaves: spec.MaxWaves, WallBudgetSeconds: spec.WallBudgetSeconds,
-			MaxContinuations: spec.MaxContinuations,
 			ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA,
-			Effort: effort, Seat: seat, ReadOnly: role != "worker", Feedback: a.t.Feedback,
+			Effort: effort, Seat: seat, ReadOnly: role != "worker",
+		}
+		if !isReview {
+			job.Feedback = a.t.Feedback
+			job.Pool = a.pool("worker")
+			job.VerifyCmd = a.verifyCommand()
+			job.WaveTimeoutSeconds = spec.WaveTimeoutSeconds
+			job.MaxWaves = spec.MaxWaves
+			job.WallBudgetSeconds = spec.WallBudgetSeconds
+			job.MaxContinuations = spec.MaxContinuations
 		}
 		if seat.Provider == "agy" && role == "worker" {
 			switch {
@@ -456,7 +467,6 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
-		job.Pool = a.pool("worker")
 		job.Scope = slices.Clone(a.Scope)
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]

@@ -45,11 +45,19 @@ func (x *Tx) Intake(project, text, outcome, source string, priority int) (Reques
 	return x.IntakeWithProfile(project, text, outcome, source, "", priority)
 }
 func (x *Tx) IntakeWithProfile(project, text, outcome, source, profile string, priority int) (Request, error) {
-	if x.Projects[project].ID == "" || !Clean(text) || !Clean(outcome) || priority < 1 || priority > 5 {
+	proj := x.Projects[project]
+	if proj.ID == "" || !Clean(text) || !Clean(outcome) || priority < 1 || priority > 5 {
 		return Request{}, ErrDenied
 	}
-	if profile != "" && !ValidProfile(profile) {
-		return Request{}, ErrDenied
+	if profile != "" {
+		if !ValidProfile(profile) {
+			return Request{}, ErrDenied
+		}
+	} else if proj.DefaultProfile != "" {
+		if !ValidProfile(proj.DefaultProfile) {
+			return Request{}, ErrDenied
+		}
+		profile = proj.DefaultProfile
 	}
 	if source != "" {
 		for _, r := range x.Requests {

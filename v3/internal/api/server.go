@@ -243,13 +243,13 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = db.Change(tick, "owner", func(x *book.Tx) error {
 			switch path {
 			case "/api/request":
-				prof := ""
-				if input.Profile != "" {
-					var pErr error
-					prof, pErr = book.NormalizeProfile(input.Profile)
-					if pErr != nil {
-						return pErr
-					}
+				proj := x.Projects[input.Project]
+				if proj.ID == "" {
+					return book.ErrDenied
+				}
+				prof, pErr := book.ResolveProfile(input.Profile, proj.DefaultProfile)
+				if pErr != nil {
+					return pErr
 				}
 				_, e := x.IntakeWithProfile(input.Project, input.Text, input.Outcome, "", prof, 3)
 				return e

@@ -171,12 +171,15 @@ func TestAgyHeadlessPersistLaunch(t *testing.T) {
 
 func TestTrivialDocsOrConfigOnly(t *testing.T) {
 	d, base := repo(t)
-	commitFile := func(rel, content string) string {
+	commitFileMode := func(rel, content string, mode os.FileMode) string {
 		full := filepath.Join(d, rel)
 		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(full, []byte(content), 0600); err != nil {
+		if err := os.WriteFile(full, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(full, mode); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Git(d, "add", rel); err != nil {
@@ -191,19 +194,81 @@ func TestTrivialDocsOrConfigOnly(t *testing.T) {
 		}
 		return sha
 	}
-	shaDoc := commitFile("docs/notes.md", "# Notes\n")
+	// Plain regular (100644) inert prose/documentation files qualify.
+	shaDoc := commitFileMode("docs/notes.md", "# Notes\n", 0644)
 	if !TrivialDocsOrConfigOnly(d, base, shaDoc) {
-		t.Fatal("docs/notes.md should be trivial")
+		t.Fatal("docs/notes.md (100644) should be trivial")
 	}
-	shaCfg := commitFile("config/defaults.yaml", "timeout: 30\n")
-	if !TrivialDocsOrConfigOnly(d, shaDoc, shaCfg) {
-		t.Fatal("config/defaults.yaml should be trivial")
+	shaRst := commitFileMode("CHANGELOG.rst", "v1\n==\n", 0644)
+	if !TrivialDocsOrConfigOnly(d, shaDoc, shaRst) {
+		t.Fatal("CHANGELOG.rst (100644) should be trivial")
 	}
-	for _, nonTrivial := range []string{"src/main.go", "policy.json", "ops/cutover.sh", ".github/workflows/ci.yml", "package.json"} {
+	shaTxt := commitFileMode("docs/notes.txt", "hello\n", 0644)
+	if !TrivialDocsOrConfigOnly(d, shaRst, shaTxt) {
+		t.Fatal("docs/notes.txt (100644) should be trivial")
+	}
+	shaReadme := commitFileMode("README.md", "# Title\n", 0644)
+	if !TrivialDocsOrConfigOnly(d, shaTxt, shaReadme) {
+		t.Fatal("README.md (100644) should be trivial")
+	}
+
+	// Executable README.md (100755) MUST NOT skip L2!
+	shaExecReadme := commitFileMode("README.md", "#!/bin/sh\necho pwn\n", 0755)
+	if TrivialDocsOrConfigOnly(d, shaReadme, shaExecReadme) {
+		t.Fatal("executable README.md (100755) MUST NOT be treated as trivial")
+	}
+	// New executable doc file (100755) MUST NOT skip L2!
+	shaNewExec := commitFileMode("docs/run.md", "#!/bin/sh\n", 0755)
+	if TrivialDocsOrConfigOnly(d, shaExecReadme, shaNewExec) {
+		t.Fatal("new executable docs/run.md (100755) MUST NOT be treated as trivial")
+	}
+
+	// Symlink (120000) to a .md path MUST NOT skip L2!
+	prev, _ := Git(d, "rev-parse", "HEAD")
+	if err := os.Symlink("../README.md", filepath.Join(d, "docs", "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(d, "add", "docs/link.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(d, "commit", "-m", "add symlink"); err != nil {
+		t.Fatal(err)
+	}
+	shaSymlink, _ := Git(d, "rev-parse", "HEAD")
+	if TrivialDocsOrConfigOnly(d, prev, shaSymlink) {
+		t.Fatal("symlink docs/link.md (120000) MUST NOT be treated as trivial")
+	}
+
+	// CI, automation, config, scripts, and code files MUST NOT skip L2!
+	for _, nonTrivial := range []string{
+		".gitlab-ci.yml",
+		".circleci/config.yml",
+		".github/workflows/ci.yml",
+		"Makefile",
+		"Dockerfile",
+		"Dockerfile.l1",
+		"cloudbuild.yaml",
+		"config/defaults.yaml",
+		"policy.json",
+		"package.json",
+		"pyproject.toml",
+		"go.mod",
+		"requirements.txt",
+		"CMakeLists.txt",
+		"ops/README.md",
+		"scripts/notes.md",
+		"ops/cutover.sh",
+		"run.bash",
+		"app.py",
+		"index.mjs",
+		"app.ts",
+		"src/main.go",
+		"src/lib.rs",
+	} {
 		prev, _ := Git(d, "rev-parse", "HEAD")
-		next := commitFile(nonTrivial, "x\n")
+		next := commitFileMode(nonTrivial, "x\n", 0644)
 		if TrivialDocsOrConfigOnly(d, prev, next) {
-			t.Errorf("%s must NOT be treated as trivial doc/config", nonTrivial)
+			t.Errorf("%s must NOT be treated as trivial doc", nonTrivial)
 		}
 	}
 }

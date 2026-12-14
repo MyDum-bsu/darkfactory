@@ -18,6 +18,7 @@ type profileHarness struct {
 	sync.Mutex
 	jobs             []runtime.Job
 	editFile         string
+	editMode         os.FileMode
 	timeoutFirstAgy  bool
 	timedOutOnce     bool
 	criticRejects    int
@@ -40,6 +41,10 @@ func (h *profileHarness) Call(ctx context.Context, j runtime.Job) (runtime.Resul
 		h.timedOutOnce = true
 	}
 	editFile := h.editFile
+	editMode := h.editMode
+	if editMode == 0 {
+		editMode = 0644
+	}
 	reject := false
 	if j.Role == "critic" && h.rejectRemaining > 0 {
 		h.rejectRemaining--
@@ -63,7 +68,10 @@ func (h *profileHarness) Call(ctx context.Context, j runtime.Job) (runtime.Resul
 		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			return r, err
 		}
-		if err := os.WriteFile(target, []byte("updated "+j.ID+"\n"), 0600); err != nil {
+		if err := os.WriteFile(target, []byte("updated "+j.ID+"\n"), editMode); err != nil {
+			return r, err
+		}
+		if err := os.Chmod(target, editMode); err != nil {
 			return r, err
 		}
 		if _, err := runtime.Git(j.Tree, "add", editFile); err != nil {
@@ -223,6 +231,43 @@ func TestProfileQuickSkipsPlanAndOptionalL2ForDocs(t *testing.T) {
 	if s2.Requests["R1"].Status != "done" || s2.Proofs["P1"].L2Skipped || s2.Proofs["P1"].L2 == "" {
 		t.Fatalf("quick code change must require blind L2: %+v", s2.Proofs["P1"])
 	}
+
+	// Executable README.md (100755) MUST NOT skip blind L2!
+	root3, base3, b3 := setupProfileEnv(t, false)
+	if err := b3.Change(0, "intake", func(x *book.Tx) error {
+		_, err := x.IntakeWithProfile("demo", "Make README executable", "Reviewed", "", book.ProfileQuick, 3)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h3 := &profileHarness{editFile: "README.md", editMode: 0755}
+	e3 := makeProfileEngine(root3, base3, b3, h3, false)
+	if err := e3.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s3, _ := b3.View(0)
+	if s3.Requests["R1"].Status != "done" || s3.Proofs["P1"].L2Skipped || s3.Proofs["P1"].L2 == "" {
+		t.Fatalf("quick executable README.md (100755) must require blind L2: %+v", s3.Proofs["P1"])
+	}
+
+	// CI config .gitlab-ci.yml MUST NOT skip blind L2!
+	root4, base4, b4 := setupProfileEnv(t, false)
+	if err := b4.Change(0, "intake", func(x *book.Tx) error {
+		_, err := x.IntakeWithProfile("demo", "Edit GitLab CI", "Reviewed", "", book.ProfileQuick, 3)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h4 := &profileHarness{editFile: ".gitlab-ci.yml"}
+	e4 := makeProfileEngine(root4, base4, b4, h4, false)
+	e4.Scope = append(e4.Scope, ".gitlab-ci.yml")
+	if err := e4.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s4, _ := b4.View(0)
+	if s4.Requests["R1"].Status != "done" || s4.Proofs["P1"].L2Skipped || s4.Proofs["P1"].L2 == "" {
+		t.Fatalf("quick .gitlab-ci.yml must require blind L2: %+v", s4.Proofs["P1"])
+	}
 }
 
 func TestProfileFeatureAndHeadlessFallback(t *testing.T) {
@@ -262,6 +307,42 @@ func TestProfileFeatureAndHeadlessFallback(t *testing.T) {
 	}
 	if criticJob.Seat.Provider != "codex" || criticJob.Seat.Model != "gpt-6.3-astra" || criticJob.Effort != "medium" {
 		t.Fatalf("expected blind cross-family codex/gpt-6.3-astra medium critic, got %+v", criticJob)
+	}
+	if criticJob.Feedback != "" || len(criticJob.Pool) != 0 || criticJob.AgyMode != "" || criticJob.VerifyCmd != "" {
+		t.Fatalf("engine leaked worker fields to critic job: %+v", criticJob)
+	}
+}
+
+func TestCriticJobRedactedAfterReworkFeedback(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	if err := b.Change(0, "intake", func(x *book.Tx) error {
+		_, err := x.IntakeWithProfile("demo", "Build with rework", "Passes review", "", book.ProfileFeature, 2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := &profileHarness{editFile: "src/rework.go", rejectRemaining: 1}
+	e := makeProfileEngine(root, base, b, h, false)
+	for range 4 {
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var workerWithFeedback bool
+	var criticCount int
+	for _, j := range h.jobs {
+		if j.Role == "worker" && j.Feedback != "" {
+			workerWithFeedback = true
+		}
+		if j.Role == "critic" {
+			criticCount++
+			if j.Feedback != "" || len(j.Pool) != 0 || j.AgyMode != "" || j.VerifyCmd != "" {
+				t.Fatalf("critic attempt %d received leaked worker fields: %+v", criticCount, j)
+			}
+		}
+	}
+	if !workerWithFeedback || criticCount < 2 {
+		t.Fatalf("expected rework feedback on worker (%v) and >=2 critic runs (%d)", workerWithFeedback, criticCount)
 	}
 }
 
