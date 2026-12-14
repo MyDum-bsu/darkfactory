@@ -6,6 +6,7 @@ import (
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
+	goruntime "runtime"
 	"df3/internal/strict"
 	"encoding/json"
 	"io"
@@ -50,6 +51,8 @@ type codexWindow struct {
 }
 
 func codexQuota(ctx context.Context) (int, bool) {
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
 	cmd := probeCmd(ctx, "codex", "app-server", "--stdio")
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -159,6 +162,8 @@ func readProbe(ctx context.Context, p Probe) ([]byte, bool) {
 		defer f.Close()
 		src = f
 	} else {
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
 		cmd = probeCmd(ctx, p.Command, p.Args...)
 		out, err := cmd.StdoutPipe()
 		if err != nil || cmd.Start() != nil {
@@ -194,10 +199,28 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 	}
 	switch {
 	case !explicit && provider == "codex":
-		pct, known = codexQuota(ctx)
+		for attempt := 0; attempt < 2 && !known && ctx.Err() == nil; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return out
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			pct, known = codexQuota(ctx)
+		}
 	case !explicit && provider == "agy":
-		if raw, ok := readProbe(ctx, Probe{Command: "agy", Args: []string{"usage", "--json"}}); ok {
-			pct, known = agyQuota(raw)
+		for attempt := 0; attempt < 2 && !known && ctx.Err() == nil; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return out
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			if raw, ok := readProbe(ctx, Probe{Command: "agy", Args: []string{"usage", "--json"}}); ok {
+				pct, known = agyQuota(raw)
+			}
 		}
 	default:
 		if !explicit {

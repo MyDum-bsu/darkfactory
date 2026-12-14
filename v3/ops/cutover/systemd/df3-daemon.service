@@ -8,6 +8,8 @@ Type=simple
 UMask=0077
 Environment=PATH=%h/.local/bin:%h/.local/go/bin:%h/.local/opt/node24/bin:/usr/local/bin:/usr/bin:/bin
 Environment=DOCKER_HOST=unix://%t/docker.sock
+ExecStartPre=%h/projects/darkfactory/v3/ops/cutover/generate-fleet.sh --input %h/projects/darkfactory/v3/ops/cutover/fleet-prod.json --home %h --registry %h/.local/state/herdr-core/default/docs.json --ensure-spaces
+ExecStartPre=%h/projects/darkfactory/v3/ops/cutover/provision-cli-homes.sh %h/projects/darkfactory/v3/ops/cutover/fleet-prod.json %h/.local/state/df3-live/cli
 ExecStart=%h/.local/bin/df3 run --portfolio --fleet %h/.config/df3/fleet-prod.yaml --book %h/.local/state/df3-live/book.db --registry %h/.local/state/herdr-core/default/docs.json
 Restart=on-failure
 RestartSec=5

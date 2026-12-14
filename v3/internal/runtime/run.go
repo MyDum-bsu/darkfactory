@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -282,6 +283,8 @@ func Batch(parent context.Context, path string) error {
 	if t.Image == "" && !t.ExternalIsolation && j.Role == "check" && j.Args[0] == "command" {
 		cmd.Stderr = cmd.Stdout
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if e = cmd.Start(); e != nil {
 		return fault.Wrap("RUNNER_START", "Check runner, sandbox installation and executable permissions", e)
 	}

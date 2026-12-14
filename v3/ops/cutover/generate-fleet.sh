@@ -15,6 +15,7 @@ HC_BIN=""
 VALIDATE_ONLY=0
 CHECK_REGISTRY=0
 ENSURE_SPACES=0
+HEAL_ALL=0
 MKDIRS=0
 
 while [ "$#" -gt 0 ]; do
@@ -43,6 +44,8 @@ while [ "$#" -gt 0 ]; do
       CHECK_REGISTRY=1; shift ;;
     --ensure-spaces)
       ENSURE_SPACES=1; shift ;;
+    --heal-all)
+      HEAL_ALL=1; shift ;;
     --mkdirs)
       MKDIRS=1; shift ;;
     -h|--help)
@@ -74,7 +77,7 @@ if [ "$VALIDATE_ONLY" -eq 0 ] && [ -z "$OUTPUT" ] && [ "$CHECK_REGISTRY" -eq 0 ]
   exit 2
 fi
 
-python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$TOOLS_DIR" "$SANDBOX_IMAGE" "$RESOLVE_IMAGE" "$USE_HC_RPC" "$HC_BIN" "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$MKDIRS" <<'PY'
+python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$TOOLS_DIR" "$SANDBOX_IMAGE" "$RESOLVE_IMAGE" "$USE_HC_RPC" "$HC_BIN" "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$HEAL_ALL" "$MKDIRS" <<'PY'
 import fcntl
 import json
 import os
@@ -100,6 +103,7 @@ import time
     validate_only,
     check_registry,
     ensure_spaces,
+    heal_all,
     mkdirs,
 ) = sys.argv[1:]
 
@@ -108,6 +112,7 @@ use_hc_rpc = use_hc_rpc == "1"
 validate_only = validate_only == "1"
 check_registry = check_registry == "1"
 ensure_spaces = ensure_spaces == "1"
+heal_all = heal_all == "1"
 mkdirs = mkdirs == "1"
 
 REQUIRED_PROJECTS = {
@@ -278,7 +283,9 @@ def evaluate_spaces(spaces_list):
             except OSError:
                 by_folder[s["folder"]] = s
 
+    trees_root = str((home / ".local" / "state" / "df3-live" / "trees").resolve())
     missing = []
+    repairable = []
     bound = 0
     for p in projects:
         pid = p["project"]
@@ -287,8 +294,26 @@ def evaluate_spaces(spaces_list):
         expected_folder = str((home / p["repo_rel"]).resolve())
         existing = by_id.get(sid)
         if existing is not None:
+            ex_name = existing.get("name", "")
             ex_folder = str(pathlib.Path(existing.get("folder", "")).resolve()) if existing.get("folder") else ""
-            if existing.get("name") != sname or ex_folder != expected_folder:
+            if ex_name != sname or ex_folder != expected_folder:
+                proj_tree_prefix = f"{trees_root}/{pid}/"
+                name_free = (sname not in by_name) or (by_name[sname] is existing)
+                folder_free = (expected_folder not in by_folder) or (by_folder[expected_folder] is existing)
+                adopted_drift = (
+                    ensure_spaces
+                    and name_free
+                    and folder_free
+                    and (ex_name == "" or ex_name == sname)
+                    and (
+                        ex_folder == expected_folder
+                        or ex_folder == f"{trees_root}/{pid}"
+                        or ex_folder.startswith(proj_tree_prefix)
+                    )
+                )
+                if adopted_drift:
+                    repairable.append((existing, p, expected_folder))
+                    continue
                 sys.exit(
                     f"FATAL: Herdr Space conflict for {pid} ({sid}): "
                     f"registry has name={existing.get('name')!r} folder={ex_folder!r}, "
@@ -299,7 +324,7 @@ def evaluate_spaces(spaces_list):
             if sname in by_name or expected_folder in by_folder:
                 sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
             missing.append((p, expected_folder))
-    return bound, missing
+    return bound, missing, repairable
 
 
 def try_acquire_offline_core_lock(reg_path: pathlib.Path):
@@ -423,15 +448,19 @@ def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
             sys.exit("FATAL: unexpected Herdr doc.get(herdr-app) payload")
 
         spaces_list = value["spaces"]
-        bound_count, missing_spaces = evaluate_spaces(spaces_list)
-        if not missing_spaces:
-            print(f"spaces_created=0 method=hc_doc_set version={version} bound={bound_count}")
+        bound_count, missing_spaces, repairable_spaces = evaluate_spaces(spaces_list)
+        if not missing_spaces and not repairable_spaces:
+            print(f"spaces_created=0 spaces_repaired=0 method=hc_doc_set version={version} bound={bound_count}")
             return
+
+        for existing, p, folder in repairable_spaces:
+            existing["name"] = p["name"]
+            existing["folder"] = folder
 
         to_add = []
         unresolved = []
         for p, folder in missing_spaces:
-            if p.get("create_space_if_missing"):
+            if heal_all or p.get("create_space_if_missing"):
                 to_add.append({
                     "id": p["space"],
                     "name": p["name"],
@@ -499,12 +528,15 @@ if check_registry or ensure_spaces:
                 st_before = os.stat(reg_file)
                 doc = json.loads(reg_file.read_text(encoding="utf-8"))
                 spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
-                bound_count, missing_spaces = evaluate_spaces(spaces_list)
-                if missing_spaces:
+                bound_count, missing_spaces, repairable_spaces = evaluate_spaces(spaces_list)
+                if missing_spaces or repairable_spaces:
+                    for existing, p, folder in repairable_spaces:
+                        existing["name"] = p["name"]
+                        existing["folder"] = folder
                     to_add = []
                     unresolved = []
                     for p, folder in missing_spaces:
-                        if p.get("create_space_if_missing"):
+                        if heal_all or p.get("create_space_if_missing"):
                             to_add.append({
                                 "id": p["space"],
                                 "name": p["name"],
@@ -557,7 +589,7 @@ if check_registry or ensure_spaces:
     elif check_registry:
         doc = json.loads(reg_file.read_text(encoding="utf-8"))
         spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
-        bound_count, missing_spaces = evaluate_spaces(spaces_list)
+        bound_count, missing_spaces, _ = evaluate_spaces(spaces_list)
         missing_names = [f"{p['project']}:{p['name']}({p['space']})" for p, _ in missing_spaces]
         print(
             f"registry_check projects={len(projects)} bound={bound_count} "
