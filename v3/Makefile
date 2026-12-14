@@ -8,6 +8,7 @@ deps:
 
 frontend:
 	cd web && $(NPM) run build
+	touch web/dist/.gitkeep
 
 build: frontend
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o bin/df3 ./cmd/df3

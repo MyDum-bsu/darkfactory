@@ -219,3 +219,40 @@ func TestIngressProfiles(t *testing.T) {
 		t.Fatalf("unexpected persisted request: %+v", s.Requests)
 	}
 }
+
+func TestHeadRootAndHealthz(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	app := Server{
+		Host:   "127.0.0.1:7313",
+		Live:   b,
+		Assets: fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>df3</title>")}},
+	}
+	for _, tc := range []struct {
+		method, path string
+		miniOnly     bool
+		code         int
+	}{
+		{http.MethodHead, "/", false, http.StatusOK},
+		{http.MethodGet, "/", false, http.StatusOK},
+		{http.MethodGet, "/healthz", false, http.StatusOK},
+		{http.MethodHead, "/healthz", false, http.StatusOK},
+		{http.MethodPost, "/healthz", false, http.StatusNotFound},
+		{http.MethodGet, "/healthz", true, http.StatusForbidden},
+	} {
+		app.MiniOnly = tc.miniOnly
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Host = app.Host
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Errorf("%s %s (miniOnly=%v) got %d, want %d", tc.method, tc.path, tc.miniOnly, w.Code, tc.code)
+		}
+		if tc.code == http.StatusOK && !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self'") {
+			t.Errorf("%s %s missing strict CSP header", tc.method, tc.path)
+		}
+	}
+}

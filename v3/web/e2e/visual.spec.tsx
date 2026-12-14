@@ -145,6 +145,38 @@ test("rolling diagnostic window follows scrubber", async ({ page }) => {
   await page.getByRole("button", { name: "24 часа" }).click();
   await expect(week).toHaveAttribute("aria-pressed", "false");
 });
+test("observatory schema intake, machines fleet cards, and task decision controls", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/?page=machines");
+  await expect(page.locator(".fleetHosts")).toContainText("cloud-worker");
+  await expect(page.locator(".quotaPanel")).toContainText("Codex");
+
+  await page.goto("/?page=map");
+  await page.getByLabel("Настройки").click();
+  await page.getByLabel("Ключ владельца").fill(process.env.DF3_TEST_KEY!);
+  await page.getByText("Применить").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Switch to R3 (which has open question Q1 on T12) and verify 1-click decision controls inside Task Inspector
+  await page.getByLabel("Просьба").selectOption("R3");
+  await expect(page.locator(".alertStrip")).toContainText("Q1");
+  await page.locator("#T12").click();
+  await expect(page.getByRole("dialog")).toContainText("Нужен владелец · Q1");
+  await expect(page.locator(".decisionBtns button")).toHaveCount(2);
+  await expect(page.locator(".decisionBtns button").first()).toBeEnabled();
+  await page.keyboard.press("Escape");
+
+  // Create a new task from + Новая задача on Схема with hardened profile and jump straight to it
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  await page.getByLabel("Профиль").selectOption("hardened");
+  await page.locator("textarea[name='Text']").fill("Проверить квоты");
+  await page.getByLabel("Результат").fill("Зелёные тесты");
+  await page.getByText("Записать в книгу").click();
+  await expect(page.locator(".reqHead")).toContainText("Проверить квоты");
+  await expect(page.locator(".reqHead")).toContainText("hardened");
+});
 test("authenticated owner", async ({ page }) => {
   await page.goto("/?page=book");
   await page.getByLabel("Настройки").click();

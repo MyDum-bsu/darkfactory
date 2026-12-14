@@ -38,6 +38,7 @@ type Snapshot struct {
 	At          int64
 	Queue       []book.Candidate
 	Quota       map[string]int
+	Probes      map[string]string `json:",omitempty"`
 	Slots, Free int
 	Hosts       map[string]*book.Sample
 	Diagnostics diagnostics.Report
@@ -58,10 +59,22 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		l = demo.Limits
 	}
 	v := Snapshot{At: at, Queue: scheduler.Rank(s, l), Quota: l.Quota, Slots: l.Slots, Free: l.FreeMiB, Hosts: telemetry.Latest(s, at), Diagnostics: diagnostics.Window(s, from, at)}
+	if !mini {
+		for k, sig := range s.Signals {
+			if strings.HasPrefix(k, "probe:") && sig.Ref != "" {
+				if v.Probes == nil {
+					v.Probes = map[string]string{}
+				}
+				v.Probes[strings.TrimPrefix(k, "probe:")] = sig.Ref
+			}
+		}
+	}
 	for k, t := range s.Tasks {
 		t.Worktree = ""
 		t.Source = ""
-		t.Branch = ""
+		if mini {
+			t.Branch = ""
+		}
 		if t.Release == "verified_in_book" {
 			valid := false
 			for _, p := range s.Proofs {
@@ -169,7 +182,15 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = strings.TrimPrefix(path, "/miniapp")
 	}
 	if !strings.HasPrefix(path, "/api/") {
-		if r.Method != "GET" || path != "/" && !strings.HasPrefix(path, "/assets/") {
+		if path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			h.Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+			return
+		}
+		if (r.Method != http.MethodGet && (r.Method != http.MethodHead || path != "/")) || path != "/" && !strings.HasPrefix(path, "/assets/") {
 			http.NotFound(w, r)
 			return
 		}

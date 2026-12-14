@@ -10,7 +10,11 @@ export type Row = {
   SHA: string;
   At?: number;
   Created?: number;
+  Closed?: number;
   Outcome?: string;
+  Profile?: string;
+  Kind?: string;
+  Priority?: number;
   Options?: { Text: string; Recommended: boolean }[];
   Auto?: number;
   Question?: string;
@@ -21,6 +25,11 @@ export type Task = Row & {
   Role: string;
   Priority: number;
   Rework: number;
+  Max?: number;
+  Effort?: string;
+  Branch?: string;
+  Parent?: string;
+  Preferred?: string;
   Release: string;
   Verified: string;
   Feedback: string;
@@ -30,6 +39,7 @@ export type Run = {
   ID: string;
   Task: string;
   Role: string;
+  Provider?: string;
   Machine: string;
   Model: string;
   Family: string;
@@ -37,6 +47,7 @@ export type Run = {
   Start: number;
   End: number;
   Attempt: number;
+  Exit?: number;
   Rework: boolean;
   Limit: boolean;
   Verdict: string;
@@ -56,6 +67,29 @@ export type Check = {
   Failure: string;
   Exit: number;
 };
+export type Proof = {
+  ID: string;
+  Task: string;
+  SHA: string;
+  Main?: string;
+  Base?: string;
+  Branch?: string;
+  Worker?: string;
+  L1?: string;
+  L2?: string;
+  Arbiter?: string;
+  Hygiene?: string;
+  Merge?: string;
+  Push?: string;
+  CI?: string;
+  Deploy?: string;
+  Smoke?: string;
+  Rollback?: string;
+  Failed?: string;
+  L2Skipped?: boolean;
+  Files?: number;
+  At?: number;
+};
 export type Candidate = {
   ID: string;
   Rank: number;
@@ -66,14 +100,28 @@ export type Candidate = {
   Blocked: string;
 };
 export type Host = {
+  Machine?: string;
+  At?: number;
+  Heartbeat?: number;
+  Online?: boolean;
+  Total?: number;
   CPU: number;
   Free: number;
+  Load?: number;
   Disk: number;
   Other: number;
   Role: string;
   Runs: Record<string, { CPU: number; MiB: number }>;
 };
-export type Project = { Name: string; ID: string; Rank: number };
+export type Project = {
+  Name: string;
+  ID: string;
+  Rank: number;
+  DefaultProfile?: string;
+  Slots?: number;
+  Push?: boolean;
+  Base?: string;
+};
 export type Mark = { At: number; Kind: string; ID: string };
 export type State = {
   At: number;
@@ -87,9 +135,11 @@ export type State = {
   Decisions?: Record<string, Row>;
   Runs?: Record<string, Run>;
   Checks?: Record<string, Check>;
+  Proofs?: Record<string, Proof>;
   Queues?: Record<string, { At: number; Expected: string; Chosen: string }>;
   Hosts: Record<string, Host | null>;
   Quota: Record<string, number> | null;
+  Probes?: Record<string, string>;
   Slots: number;
   Free: number;
   Diagnostics: Record<string, number>;
@@ -106,7 +156,7 @@ export const labels: Record<string, string> = {
   checking: "Проверка",
   reviewing: "Приёмка",
   arbitrating: "Арбитраж",
-  waiting_owner: "Ждёт ответа",
+  waiting_owner: "Нужен владелец",
   waiting_deps: "Ожидание",
   failed: "Ошибка",
   fail: "Ошибка",
@@ -122,6 +172,7 @@ export const labels: Record<string, string> = {
   planning: "Планируется",
   blocked: "Заблокировано",
   cancelled: "Отменено",
+  skipped: "Пропущено",
   teamlead: "Тимлид",
   check: "Проверка",
   worker: "Исполнитель",
@@ -133,6 +184,7 @@ export const labels: Record<string, string> = {
   decision: "Решение",
   auth: "Доступ",
   red_stop: "Стоп",
+  release_confirm: "Подтверждение выпуска",
   APPROVE: "Одобрено",
   REQUEST_CHANGES: "На доработку",
   DEADLOCK: "Разногласие",
@@ -147,7 +199,31 @@ export const labels: Record<string, string> = {
   not_required: "Без выпуска",
   recorded: "Выпуск записан",
   merge_only: "Только слияние",
+  quick: "Быстрый",
+  feature: "Фича",
+  hardened: "Усиленный",
+  research: "Исследование",
+  observed: "Наблюдается",
+  QUOTA_UNAVAILABLE: "Квота недоступна",
 };
+export const profiles = [
+  { id: "quick", label: "Быстрый (quick)", hint: "Без плана, до 1 возврата" },
+  {
+    id: "feature",
+    label: "Фича (feature)",
+    hint: "План → Исполнитель → L1 → слепой L2",
+  },
+  {
+    id: "hardened",
+    label: "Усиленный (hardened)",
+    hint: "Строгий scope, подтверждение выпуска",
+  },
+  {
+    id: "research",
+    label: "Исследование (research)",
+    hint: "Длинный горизонт и артефакты",
+  },
+] as const;
 export const label = (s: string) => labels[s] ?? s;
 export const dur = (ms: number) =>
   ms < 1000
@@ -159,9 +235,17 @@ export const dur = (ms: number) =>
         : `${Math.floor(ms / 3600000)} ч ${Math.floor(ms / 60000) % 60} мин`;
 export const title = (r: Row) => r.Title || r.Text || r.Reason || r.ID;
 export const tone = (s: string) =>
-  ["done", "ok", "answered", "auto_accepted"].includes(s)
+  ["done", "ok", "answered", "auto_accepted", "APPROVE"].includes(s)
     ? "green"
-    : ["failed", "fail", "timeout", "rework", "rate_limited"].includes(s)
+    : [
+          "failed",
+          "fail",
+          "timeout",
+          "rework",
+          "rate_limited",
+          "REQUEST_CHANGES",
+          "DEADLOCK",
+        ].includes(s)
       ? "red"
       : [
             "running",
@@ -174,6 +258,240 @@ export const tone = (s: string) =>
           ].includes(s)
         ? "amber"
         : "muted";
+export const numericID = (id: string) => {
+  const m = /(\d+)$/.exec(id);
+  return m ? Number(m[1]) : 0;
+};
+
+const ACTIVE_TASK_STATUSES = new Set([
+  "running",
+  "checking",
+  "reviewing",
+  "arbitrating",
+  "releasing",
+]);
+const OPEN_TASK_STATUSES = new Set([
+  "waiting_owner",
+  "rework",
+  "queued",
+  "waiting_deps",
+]);
+
+export function requestTier(r: Row, tasks: Task[], runs: Run[]): number {
+  const rt = tasks.filter((t) => t.Request === r.ID);
+  const taskIDs = new Set(rt.map((t) => t.ID));
+  const hasLiveRun = runs.some((run) => taskIDs.has(run.Task) && !run.End);
+  if (hasLiveRun || rt.some((t) => ACTIVE_TASK_STATUSES.has(t.Status))) {
+    return 3;
+  }
+  if (
+    r.Status === "intake" ||
+    r.Status === "planning" ||
+    rt.some((t) => OPEN_TASK_STATUSES.has(t.Status))
+  ) {
+    return 2;
+  }
+  if (r.Status === "done" || rt.some((t) => t.Status === "done")) {
+    return 1;
+  }
+  return 0;
+}
+
+export function sortRequests(
+  requests: Row[],
+  tasks: Task[],
+  runs: Run[],
+): Row[] {
+  return [...requests].sort((a, b) => {
+    const td = requestTier(b, tasks, runs) - requestTier(a, tasks, runs);
+    if (td !== 0) return td;
+    const cd = (b.Created ?? 0) - (a.Created ?? 0);
+    if (cd !== 0) return cd;
+    return numericID(b.ID) - numericID(a.ID);
+  });
+}
+
+export function pickDefaultRequest(
+  requests: Row[],
+  tasks: Task[],
+  runs: Run[],
+): Row | undefined {
+  return sortRequests(requests, tasks, runs)[0];
+}
+
+export type StageInfo = {
+  key: "worker" | "l1" | "l2" | "proof";
+  name: string;
+  short: string;
+  status: string;
+  meta: string;
+  duration: number;
+  sha?: string;
+};
+
+export function taskStages(
+  t: Task,
+  runs: Run[],
+  checks: Check[],
+  proofs: Proof[],
+  at: number,
+): StageInfo[] {
+  const tr = runs
+    .filter((r) => r.Task === t.ID)
+    .sort((a, b) => a.Start - b.Start);
+  const workerRuns = tr.filter(
+    (r) => r.Role === "worker" || r.Role === "teamlead",
+  );
+  const checkRuns = tr.filter((r) => r.Role === "check");
+  const reviewRuns = tr.filter(
+    (r) => r.Role === "critic" || r.Role === "arbiter",
+  );
+  const proof = proofs
+    .filter((p) => p.Task === t.ID)
+    .sort((a, b) => (b.At ?? 0) - (a.At ?? 0))[0];
+
+  const lastW = workerRuns.at(-1);
+  const wDur = workerRuns.reduce((acc, r) => acc + (r.End || at) - r.Start, 0);
+  const wStatus = lastW
+    ? !lastW.End
+      ? "running"
+      : lastW.Status === "ok"
+        ? "done"
+        : lastW.Status
+    : t.Status === "running"
+      ? "running"
+      : t.Status === "done"
+        ? "done"
+        : t.Status === "waiting_owner"
+          ? "waiting_owner"
+          : t.Status === "stopped"
+            ? "stopped"
+            : "waiting_deps";
+  const wModel = lastW
+    ? [lastW.Provider, lastW.Model].filter(Boolean).join(" · ") || lastW.Family
+    : t.Preferred || "agy";
+
+  const lastC = checkRuns.at(-1);
+  const cDur = checkRuns.reduce((acc, r) => acc + (r.End || at) - r.Start, 0);
+  const taskChecks = checks.filter((c) =>
+    checkRuns.some((r) => r.ID === c.Run),
+  );
+  const passedCount = taskChecks.reduce((a, c) => a + c.Passed, 0);
+  const failedCount = taskChecks.reduce((a, c) => a + c.Failed, 0);
+  const cStatus = lastC
+    ? !lastC.End
+      ? "checking"
+      : lastC.Status === "ok"
+        ? "done"
+        : t.Status === "rework"
+          ? "rework"
+          : lastC.Status
+    : proof?.L1
+      ? "done"
+      : t.Status === "checking"
+        ? "checking"
+        : "waiting_deps";
+  const cMeta = taskChecks.length
+    ? `${passedCount} ✓${failedCount ? ` · ${failedCount} ×` : ""}`
+    : lastC
+      ? lastC.Model || "Docker L1"
+      : proof?.Files
+        ? `${proof.Files} провер.`
+        : "Docker L1";
+
+  const lastR = reviewRuns.at(-1);
+  const rDur = reviewRuns.reduce((acc, r) => acc + (r.End || at) - r.Start, 0);
+  const rStatus = proof?.L2Skipped
+    ? "skipped"
+    : lastR
+      ? !lastR.End
+        ? lastR.Role === "arbiter"
+          ? "arbitrating"
+          : "reviewing"
+        : lastR.Verdict === "APPROVE"
+          ? "done"
+          : lastR.Verdict === "REQUEST_CHANGES"
+            ? "rework"
+            : lastR.Verdict === "DEADLOCK"
+              ? "fail"
+              : lastR.Status
+      : t.Status === "reviewing"
+        ? "reviewing"
+        : t.Status === "arbitrating"
+          ? "arbitrating"
+          : "waiting_deps";
+  const rMeta = proof?.L2Skipped
+    ? "Пропущена (quick)"
+    : lastR
+      ? [
+          [lastR.Provider, lastR.Model].filter(Boolean).join(" · "),
+          lastR.Verdict && lastR.Verdict !== "DONE" ? label(lastR.Verdict) : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "Codex L2";
+
+  const pStatus =
+    t.Release === "verified_in_book" || (proof && !proof.Failed)
+      ? "done"
+      : proof?.Failed
+        ? "fail"
+        : t.Status === "releasing"
+          ? "releasing"
+          : t.Status === "done"
+            ? "done"
+            : "waiting_deps";
+  const pMeta =
+    t.Release === "verified_in_book"
+      ? `${proof?.ID ? proof.ID + " · " : ""}Выпуск подтверждён`
+      : proof && !proof.Failed
+        ? `${proof.ID} · Принято в книге`
+        : proof?.Failed
+          ? `${proof.ID} · Сбой: ${proof.Failed}`
+          : t.Status === "done"
+            ? label(t.Release || "done")
+            : "Book Proof";
+
+  return [
+    {
+      key: "worker",
+      name: "Исполнитель",
+      short: "Исп",
+      status: wStatus,
+      meta: wModel,
+      duration: wDur,
+      sha: lastW?.SHA || t.SHA,
+    },
+    {
+      key: "l1",
+      name: "Проверка L1",
+      short: "L1",
+      status: cStatus,
+      meta: cMeta,
+      duration: cDur,
+      sha: lastC?.SHA,
+    },
+    {
+      key: "l2",
+      name: "Приёмка L2",
+      short: "L2",
+      status: rStatus,
+      meta: rMeta,
+      duration: rDur,
+      sha: lastR?.SHA,
+    },
+    {
+      key: "proof",
+      name: "Доказательство",
+      short: "Proof",
+      status: pStatus,
+      meta: pMeta,
+      duration: 0,
+      sha: proof?.SHA || t.Verified || t.SHA,
+    },
+  ];
+}
+
 export function layers(tasks: Task[]) {
   const pending = new Set(tasks.map((t) => t.ID)),
     cols: Task[][] = [];

@@ -1,5 +1,18 @@
 import { useState, useLayoutEffect, useRef } from "react";
-import { Search, Plus, ArrowUpRight, ChevronRight } from "lucide-react";
+import {
+  Search,
+  Plus,
+  ArrowUpRight,
+  ChevronRight,
+  ShieldCheck,
+  GitBranch,
+  GitCommitHorizontal,
+  AlertTriangle,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Gauge,
+} from "lucide-react";
 import {
   list,
   label,
@@ -7,11 +20,240 @@ import {
   title,
   dur,
   lanes,
+  profiles,
+  taskStages,
   type Run,
   type Row,
+  type Host,
 } from "./model";
 import { useUI, Switch, Empty, Status, mini } from "./main";
 export { Timeline, Ledger, Detail, Diagnostics };
+
+const HOST_ORDER: Record<string, number> = {
+  "cloud-worker": 1,
+  "cloud-hub": 2,
+  "cloud-brain": 3,
+  laptop: 4,
+};
+
+function sortHostNames(names: string[]) {
+  return [...names].sort((a, b) => {
+    const oa = HOST_ORDER[a] ?? 99;
+    const ob = HOST_ORDER[b] ?? 99;
+    if (oa !== ob) return oa - ob;
+    return a.localeCompare(b);
+  });
+}
+
+function meterTone(pct: number, invert = false) {
+  const v = invert ? 100 - pct : pct;
+  if (v >= 85) return "red";
+  if (v >= 65) return "amber";
+  return "green";
+}
+
+function quotaTone(pct: number) {
+  if (pct < 15) return "red";
+  if (pct < 40) return "amber";
+  return "green";
+}
+
+function FleetSummary({
+  hosts,
+  hostMap,
+  activeRunsByHost,
+  quota,
+  probes,
+  slots,
+  freeMiB,
+  clock,
+}: {
+  hosts: string[];
+  hostMap: Record<string, Host | null>;
+  activeRunsByHost: Record<string, Run[]>;
+  quota: Record<string, number> | null;
+  probes?: Record<string, string>;
+  slots: number;
+  freeMiB: number;
+  clock: (t: number) => string;
+}) {
+  const quotaEntries = Object.entries(quota ?? {}).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  const probeOnly = Object.entries(probes ?? {})
+    .filter(
+      ([prov]) =>
+        !quotaEntries.some(([k]) =>
+          k.toLowerCase().startsWith(prov.toLowerCase()),
+        ),
+    )
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  return (
+    <div className="fleetSummary">
+      <section className="fleetHosts">
+        <div className="line wrap">
+          <h2>Узлы парка · {hosts.length}</h2>
+          <span className="muted">
+            Мест · <code>{slots || "—"}</code> · Свободно ·{" "}
+            <code>{freeMiB ? `${freeMiB} МиБ` : "—"}</code>
+          </span>
+        </div>
+        {hosts.length ? (
+          <div className="hostCards">
+            {hosts.map((id) => {
+              const h = hostMap[id];
+              const active = activeRunsByHost[id] ?? [];
+              const total = h?.Total ?? 0;
+              const usedMiB = total > 0 ? Math.max(0, total - (h?.Free ?? 0)) : 0;
+              const ramPct = total > 0 ? Math.round((usedMiB * 100) / total) : 0;
+              const cpuPct = Math.round(h?.CPU ?? 0);
+              const diskPct = Math.round(h?.Disk ?? 0);
+              const online = Boolean(h && h.Online !== false);
+              return (
+                <div className="hostCard" key={id}>
+                  <div className="hostCardHead">
+                    <span className="flex items-center gap-2">
+                      <i className={"led " + (online ? "green" : "muted")} />
+                      <b>{id}</b>
+                    </span>
+                    <span className="hostRole">
+                      {h?.Role ? label(h.Role) : "Нет замера"}
+                    </span>
+                  </div>
+                  {h ? (
+                    <>
+                      <div className="metricRows">
+                        <div className="metricRow">
+                          <span className="metricLabel">
+                            <Cpu /> ЦП
+                          </span>
+                          <div className="barTrack">
+                            <div
+                              className={"barFill " + meterTone(cpuPct)}
+                              style={{ width: `${Math.min(100, Math.max(0, cpuPct))}%` }}
+                            />
+                          </div>
+                          <code>{cpuPct}%</code>
+                        </div>
+                        <div className="metricRow">
+                          <span className="metricLabel">
+                            <MemoryStick /> ОЗУ
+                          </span>
+                          <div className="barTrack">
+                            <div
+                              className={"barFill " + meterTone(ramPct)}
+                              style={{ width: `${Math.min(100, Math.max(0, ramPct))}%` }}
+                            />
+                          </div>
+                          <code>
+                            {total > 0
+                              ? `${h.Free}/${total} МиБ`
+                              : `${h.Free} МиБ`}
+                          </code>
+                        </div>
+                        <div className="metricRow">
+                          <span className="metricLabel">
+                            <HardDrive /> Диск
+                          </span>
+                          <div className="barTrack">
+                            <div
+                              className={"barFill " + meterTone(diskPct)}
+                              style={{ width: `${Math.min(100, Math.max(0, diskPct))}%` }}
+                            />
+                          </div>
+                          <code>{diskPct}%</code>
+                        </div>
+                        <div className="metricRow compact">
+                          <span className="metricLabel">
+                            <Gauge /> LA
+                          </span>
+                          <code>
+                            {typeof h.Load === "number"
+                              ? h.Load.toFixed(2)
+                              : "—"}
+                          </code>
+                          <span className="muted">
+                            {h.At ? clock(h.At) : ""} · Активных:{" "}
+                            <code>{active.length}</code>
+                          </span>
+                        </div>
+                      </div>
+                      {active.length > 0 && (
+                        <div className="runChips">
+                          {active.map((r) => {
+                            const usage = h.Runs?.[r.ID];
+                            return (
+                              <code className="runChip" key={r.ID}>
+                                {r.Task} · {label(r.Role)}
+                                {usage
+                                  ? ` · ${Math.round(usage.CPU)}% · ${usage.MiB} МиБ`
+                                  : ""}
+                              </code>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="hostOffline">
+                      Замер ещё не поступал. Запустите{" "}
+                      <code>df3 meter</code> на узле.
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <Empty>Узлы ещё не зарегистрированы</Empty>
+        )}
+      </section>
+
+      <section className="quotaPanel">
+        <div className="line">
+          <h2>Квоты провайдеров</h2>
+        </div>
+        <div className="pad stack">
+          {quotaEntries.length > 0 || probeOnly.length > 0 ? (
+            <>
+              {quotaEntries.map(([provider, pct]) => (
+                <div className="quotaRow" key={provider}>
+                  <div className="flex justify-between">
+                    <code>{provider}</code>
+                    <b className={quotaTone(pct)}>{pct}%</b>
+                  </div>
+                  <div className="barTrack">
+                    <div
+                      className={"barFill " + quotaTone(pct)}
+                      style={{
+                        width: `${Math.min(100, Math.max(0, pct))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+              {probeOnly.map(([prov, state]) => (
+                <div className="quotaRow" key={prov}>
+                  <div className="flex justify-between">
+                    <code>{prov}</code>
+                    <span className="muted">{label(state)}</span>
+                  </div>
+                  <div className="barTrack">
+                    <div className="barFill muted" style={{ width: "0%" }} />
+                  </div>
+                </div>
+              ))}
+            </>
+          ) : (
+            <Empty>Данные о квотах провайдеров ещё не получены</Empty>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function Timeline({ machines }: { machines: boolean }) {
   const { s, project, open, clock } = useUI(),
     [machine, choose] = useState(""),
@@ -21,9 +263,17 @@ function Timeline({ machines }: { machines: boolean }) {
         tasks.some((t) => t.ID === r.Task) &&
         (!machine || r.Machine === machine),
     ),
-    hosts = Object.keys(s.Hosts).sort(),
+    hosts = sortHostNames(Object.keys(s.Hosts ?? {})),
     start = Math.min(...runs.map((r) => r.Start), s.At - 60000),
-    span = s.At - start;
+    span = Math.max(1, s.At - start);
+
+  const activeRunsByHost: Record<string, Run[]> = {};
+  for (const r of list(s.Runs)) {
+    if (!r.End) {
+      (activeRunsByHost[r.Machine] ??= []).push(r);
+    }
+  }
+
   const groups = machines
     ? hosts
         .filter((h) => !machine || machine === h)
@@ -31,15 +281,18 @@ function Timeline({ machines }: { machines: boolean }) {
     : tasks
         .map((t) => ({ id: t.ID, rows: runs.filter((r) => r.Task === t.ID) }))
         .filter((v) => v.rows.length);
+
   const axis = useRef<HTMLDivElement>(null),
     [width, size] = useState(240);
   useLayoutEffect(() => {
+    if (!axis.current) return;
     const ro = new ResizeObserver(([entry]) =>
       size(Math.max(44, entry.contentRect.width)),
     );
-    ro.observe(axis.current!);
+    ro.observe(axis.current);
     return () => ro.disconnect();
   }, []);
+
   const hit = (r: Run) => {
     const x = ((r.Start - start) * width) / span,
       length = Math.max(2, (((r.End || s.At) - r.Start) * width) / span),
@@ -53,12 +306,14 @@ function Timeline({ machines }: { machines: boolean }) {
       length,
     };
   };
+
   const run = (r: Run) => {
     const rect = hit(r);
-    const host = s.Hosts[r.Machine]?.Runs?.[r.ID],
+    const host = s.Hosts?.[r.Machine]?.Runs?.[r.ID],
       name = `${r.Task} · ${machines ? s.Tasks?.[r.Task]?.Title : r.Machine} · ${label(r.Role)} · ${label(r.Status)}`;
     return (
       <button
+        type="button"
         title={name}
         aria-label={name}
         className="runTarget"
@@ -101,102 +356,132 @@ function Timeline({ machines }: { machines: boolean }) {
       </button>
     );
   };
+
   return (
-    <section>
-      <div className="line">
-        <h2>{machines ? "По узлам" : "По задачам"}</h2>
-        <select
-          aria-label="Машина"
-          value={machine}
-          onChange={(e) => choose(e.target.value)}
-        >
-          <option value="">Все машины</option>
-          {hosts.map((h) => (
-            <option key={h}>{h}</option>
-          ))}
-        </select>
-      </div>
-      <div className="track">
-        <small>{machines ? "Узел" : "Задача"}</small>
-        <div className="axis" ref={axis}>
-          {[0, 1, 2, 3, 4].map((i) => (
-            <code key={i}>{clock(start + (span * i) / 4)}</code>
-          ))}
-        </div>
-      </div>
-      {!machines && (
-        <div className="hostKey">
-          {hosts
-            .filter((id) => runs.some((r) => r.Machine === id))
-            .map((id) => (
-              <small key={id}>
-                <b>
-                  {{
-                    "cloud-worker": "W",
-                    "cloud-hub": "H",
-                    "cloud-brain": "B",
-                    laptop: "L",
-                  }[id] ?? id[0]}
-                </b>{" "}
-                {id}
-              </small>
-            ))}
-        </div>
+    <>
+      {machines && (
+        <FleetSummary
+          hosts={hosts}
+          hostMap={s.Hosts ?? {}}
+          activeRunsByHost={activeRunsByHost}
+          quota={s.Quota}
+          probes={s.Probes}
+          slots={s.Slots}
+          freeMiB={s.Free}
+          clock={clock}
+        />
       )}
-      {groups.length ? (
-        groups.map(({ id, rows }) => {
-          const h = s.Hosts[id],
-            t = s.Tasks?.[id];
-          return (
-            <div className="track" key={id}>
-              {machines ? (
-                <div>
-                  <b>{id}</b>
-                  {h ? (
-                    <>
-                      <small>{h.Role}</small>
-                      <small>ЦП · {Math.round(h.CPU)}%</small>
-                      <small>Своб. {h.Free} МиБ</small>
-                      <small>Диск · {Math.round(h.Disk)}%</small>
-                    </>
-                  ) : (
-                    <small>Нет замера</small>
+      <section>
+        <div className="line">
+          <h2>{machines ? "По узлам" : "По задачам"}</h2>
+          <select
+            aria-label="Машина"
+            value={machine}
+            onChange={(e) => choose(e.target.value)}
+          >
+            <option value="">Все машины</option>
+            {hosts.map((h) => (
+              <option key={h}>{h}</option>
+            ))}
+          </select>
+        </div>
+        <div className="track">
+          <small>{machines ? "Узел" : "Задача"}</small>
+          <div className="axis" ref={axis}>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <code key={i}>{clock(start + (span * i) / 4)}</code>
+            ))}
+          </div>
+        </div>
+        {!machines && (
+          <div className="hostKey">
+            {hosts
+              .filter((id) => runs.some((r) => r.Machine === id))
+              .map((id) => (
+                <small key={id}>
+                  <b>
+                    {{
+                      "cloud-worker": "W",
+                      "cloud-hub": "H",
+                      "cloud-brain": "B",
+                      laptop: "L",
+                    }[id] ?? id[0]}
+                  </b>{" "}
+                  {id}
+                </small>
+              ))}
+          </div>
+        )}
+        {groups.length ? (
+          groups.map(({ id, rows }) => {
+            const h = s.Hosts?.[id],
+              t = s.Tasks?.[id];
+            return (
+              <div className="track" key={id}>
+                {machines ? (
+                  <div>
+                    <b className="flex items-center gap-2">
+                      <i
+                        className={
+                          "led " + (h && h.Online !== false ? "green" : "muted")
+                        }
+                      />
+                      {id}
+                    </b>
+                    {h ? (
+                      <>
+                        <small>{label(h.Role)}</small>
+                        <small>ЦП · {Math.round(h.CPU)}%</small>
+                        <small>
+                          Своб. {h.Free}
+                          {h.Total ? `/${h.Total}` : ""} МиБ
+                        </small>
+                        <small>Диск · {Math.round(h.Disk)}%</small>
+                      </>
+                    ) : (
+                      <small>Нет замера</small>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="taskName"
+                    onClick={() => open(id)}
+                  >
+                    <code>{id}</code>
+                    {t?.Title}
+                  </button>
+                )}
+                <div className="tracks">
+                  {lanes(rows, s.At, hit).map((l) => (
+                    <div key={l[0].ID} className="lane">
+                      {l.map(run)}
+                    </div>
+                  ))}
+                  {machines && (
+                    <small>
+                      {h
+                        ? `Прочие процессы · ${Math.round(h.Other)}%${typeof h.Load === "number" ? ` · LA ${h.Load.toFixed(2)}` : ""}`
+                        : "Нет замера"}
+                    </small>
                   )}
                 </div>
-              ) : (
-                <button className="taskName" onClick={() => open(id)}>
-                  <code>{id}</code>
-                  {t?.Title}
-                </button>
-              )}
-              <div className="tracks">
-                {lanes(rows, s.At, hit).map((l) => (
-                  <div key={l[0].ID} className="lane">
-                    {l.map(run)}
-                  </div>
-                ))}
-                {machines && (
-                  <small>
-                    {h
-                      ? `Прочие процессы · ${Math.round(h.Other)}%`
-                      : "Нет замера"}
-                  </small>
-                )}
               </div>
-            </div>
-          );
-        })
-      ) : (
-        <Empty />
-      )}
-      <div className="line wrap">
-        {["running", "done", "fail", "rework", "rate_limited"].map((v) => (
-          <Status key={v} status={v} />
-        ))}
-      </div>
-    </section>
+            );
+          })
+        ) : (
+          <Empty />
+        )}
+        <div className="line wrap">
+          {["running", "done", "fail", "rework", "rate_limited"].map((v) => (
+            <Status key={v} status={v} />
+          ))}
+        </div>
+      </section>
+    </>
   );
 }
+
 const lenses = {
   Tasks: "Задачи",
   Requests: "Просьбы",
@@ -204,6 +489,7 @@ const lenses = {
   Questions: "Вопросы",
   Decisions: "Решения",
 } as const;
+
 function Ledger({ filter }: { filter: (p: string) => void }) {
   const { s, project, open, name } = useUI(),
     [lens, setLens] = useState<keyof typeof lenses>("Tasks"),
@@ -231,11 +517,19 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
       `${r.ID} ${title(r)}`.toLowerCase().includes(query.toLowerCase()),
   );
   const row = (r: Row) => (
-    <button className="row" key={r.ID} onClick={() => open(r.ID)}>
+    <button
+      type="button"
+      className="row"
+      key={r.ID}
+      onClick={() => open(r.ID)}
+    >
       <code>{r.ID}</code>
       <span>
         <b>{title(r)}</b>
-        <small>{name(r.Project)}</small>
+        <small>
+          {name(r.Project)}
+          {r.Profile ? ` · ${r.Profile}` : ""}
+        </small>
       </span>
       <Status status={r.Status} />
       <ChevronRight />
@@ -262,6 +556,7 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
         <div className="lenses">
           {(Object.keys(lenses) as (keyof typeof lenses)[]).map((k) => (
             <button
+              type="button"
               aria-pressed={lens === k}
               key={k}
               onClick={() => {
@@ -282,6 +577,7 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
               .map((p) => p.ID),
           ].map((p) => (
             <button
+              type="button"
               aria-pressed={p === project}
               key={p}
               onClick={() => filter(p)}
@@ -303,9 +599,10 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
           />
           {!mini && (
             <button
+              type="button"
               aria-label="Новая просьба"
               className="key"
-              onClick={() => open("new")}
+              onClick={() => open("new", { jumpToNew: false })}
             >
               <Plus />
               <span className="wide">Новая просьба</span>
@@ -351,6 +648,7 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
                   </h3>
                   {rs?.map((r) => (
                     <button
+                      type="button"
                       key={r.ID}
                       className="entry"
                       onClick={() => open(r.ID)}
@@ -395,6 +693,7 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
     </div>
   );
 }
+
 function Tests({ runs }: { runs: Run[] }) {
   const { s } = useUI(),
     files = list(s.Checks)
@@ -436,8 +735,9 @@ function Tests({ runs }: { runs: Run[] }) {
     </>
   );
 }
+
 function Detail({ id }: { id: string }) {
-  const { s, clock, name, write, open } = useUI(),
+  const { s, clock, name, write, open, newJump, project } = useUI(),
     r = [
       ...list<Row>(s.Tasks),
       ...list(s.Requests),
@@ -446,56 +746,265 @@ function Detail({ id }: { id: string }) {
       ...list(s.Decisions),
     ].find((v) => v.ID === id),
     t = s.Tasks?.[id],
+    parentReq = t?.Request ? s.Requests?.[t.Request] : undefined,
+    reqWord = parentReq
+      ? list(s.Words).find((w) => w.Request === parentReq.ID && !w.Task)
+      : undefined,
     runs = list(s.Runs)
       .filter((a) => a.Task === id)
       .sort((a, b) => b.Start - a.Start),
+    proof = t
+      ? list(s.Proofs)
+          .filter((p) => p.Task === t.ID)
+          .sort((a, b) => (b.At ?? 0) - (a.At ?? 0))[0]
+      : undefined,
+    taskOpenQ = t
+      ? list(s.Questions).find((q) => q.Task === t.ID && q.Status === "open")
+      : undefined,
+    stages = t
+      ? taskStages(t, list(s.Runs), list(s.Checks), list(s.Proofs), s.At)
+      : [],
     [error, setError] = useState(false),
+    [quickReason, setQuickReason] = useState(""),
+    [submittingQ, setSubmittingQ] = useState(false),
+    orderedProjects = list(s.Projects).sort((a, b) => a.Rank - b.Rank),
+    defaultProj =
+      orderedProjects.find((p) => p.ID === project) ?? orderedProjects[0],
+    [formProj, setFormProj] = useState(defaultProj?.ID ?? ""),
+    [formProfile, setFormProfile] = useState(
+      defaultProj?.DefaultProfile || "feature",
+    ),
     fresh = id === "new",
     q = s.Questions?.[id];
+
   if (!r && !fresh) return <Empty />;
+
+  const handleQuickAnswer = async (
+    question: Row,
+    choice: number,
+    optText: string,
+  ) => {
+    setSubmittingQ(true);
+    setError(false);
+    try {
+      await write(
+        "answer",
+        {
+          ID: question.ID,
+          SHA: question.SHA,
+          Choice: choice,
+          Reason: quickReason.trim() || optText,
+        },
+        { stayOpen: true },
+      );
+      setQuickReason("");
+    } catch {
+      setError(true);
+    } finally {
+      setSubmittingQ(false);
+    }
+  };
+
   return (
     <div className="pad stack">
       {r && (
-        <>
+        <div className="inspectorHead">
           <h2>{title(r)}</h2>
-          <p>
-            {[
-              r.Outcome || name(r.Project),
-              r.Status && label(r.Status),
-              r.SHA?.slice(0, 7),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-        </>
+          <div className="badgeRow">
+            {r.Status && <Status status={r.Status} />}
+            {(t?.Profile || r.Profile || parentReq?.Profile) && (
+              <span className="profileTag">
+                {t?.Profile || r.Profile || parentReq?.Profile}
+              </span>
+            )}
+            {t && <code className="shaChip">P{t.Priority}</code>}
+            {r.SHA && (
+              <code className="shaChip">
+                <GitCommitHorizontal /> {r.SHA.slice(0, 7)}
+              </code>
+            )}
+            {t?.Branch && (
+              <code className="shaChip">
+                <GitBranch /> {t.Branch}
+              </code>
+            )}
+          </div>
+          {!t && (
+            <p>
+              {[r.Outcome || name(r.Project), r.Kind && label(r.Kind)]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          )}
+        </div>
       )}
+
+      {t && taskOpenQ && (
+        <div className="decisionCard">
+          <div className="flex items-center gap-2 amber">
+            <AlertTriangle />
+            <b>
+              Нужен владелец · {taskOpenQ.ID}
+              {taskOpenQ.Kind ? ` · ${label(taskOpenQ.Kind)}` : ""}
+            </b>
+          </div>
+          <p>{taskOpenQ.Text}</p>
+          {s.Writable ? (
+            <div className="stack">
+              <input
+                type="text"
+                aria-label="Комментарий к решению"
+                placeholder="Комментарий (необязательно)"
+                value={quickReason}
+                onChange={(e) => setQuickReason(e.target.value)}
+              />
+              <div className="decisionBtns">
+                {taskOpenQ.Options?.map((opt, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={submittingQ}
+                    className={opt.Recommended ? "key accentKey" : "key"}
+                    onClick={() => void handleQuickAnswer(taskOpenQ, idx, opt.Text)}
+                  >
+                    {opt.Text}
+                    {opt.Recommended ? " ★" : ""}
+                  </button>
+                ))}
+              </div>
+              {error && (
+                <p role="alert" className="red">
+                  Решение отклонено. Проверьте SHA или состояние задачи.
+                </p>
+              )}
+            </div>
+          ) : (
+            <small>Войдите ключом владельца для принятия решения в 1 клик.</small>
+          )}
+        </div>
+      )}
+
       {t && (
         <>
-          <div className="line">
-            <span>Возвраты · {t.Rework}</span>
-            <b className={t.Verified ? "green" : ""}>{label(t.Release)}</b>
+          <div className="contextCard">
+            <div className="flex justify-between">
+              <small>{name(t.Project)}</small>
+              <small>
+                Возвраты · <code>{t.Rework}</code>
+                {t.Max ? `/${t.Max}` : ""}
+              </small>
+            </div>
+            {parentReq && (
+              <>
+                <p className="reqText">
+                  <b>{parentReq.ID}:</b> {reqWord?.Text || parentReq.Title}
+                </p>
+                {parentReq.Outcome && (
+                  <small className="reqOutcome">Критерий: {parentReq.Outcome}</small>
+                )}
+              </>
+            )}
+            {t.Feedback && <p className="red">Замечание: {t.Feedback}</p>}
           </div>
-          <p>{t.Feedback}</p>
-          <h3>Запуски</h3>
+
+          <div className="stageSummary">
+            {stages.map((st) => (
+              <div className={"stageBox " + tone(st.status)} key={st.key}>
+                <span className="flex items-center gap-1">
+                  <i className={"led " + tone(st.status)} />
+                  <b>{st.name}</b>
+                </span>
+                <small>{st.meta}</small>
+              </div>
+            ))}
+          </div>
+
+          <div className="proofCard">
+            <div className="flex justify-between">
+              <span className="flex items-center gap-2">
+                <ShieldCheck
+                  className={
+                    t.Verified || (proof && !proof.Failed) ? "green" : "muted"
+                  }
+                />
+                <b>
+                  {proof
+                    ? `Book Proof ${proof.ID}`
+                    : "Доказательство в книге"}
+                </b>
+              </span>
+              <b
+                className={
+                  t.Verified || (proof && !proof.Failed)
+                    ? "green"
+                    : proof?.Failed
+                      ? "red"
+                      : ""
+                }
+              >
+                {t.Verified
+                  ? label(t.Release)
+                  : proof && !proof.Failed
+                    ? "Принято в книге"
+                    : label(t.Release)}
+              </b>
+            </div>
+            {proof && (
+              <div className="proofPills">
+                {proof.SHA && <code>SHA {proof.SHA.slice(0, 7)}</code>}
+                {proof.Files ? <code>L1 · {proof.Files}</code> : null}
+                {proof.L2Skipped ? (
+                  <code>L2 · quick</code>
+                ) : proof.L2 ? (
+                  <code>L2 ✓</code>
+                ) : null}
+                {proof.Arbiter && <code>Arbiter ✓</code>}
+                {proof.Merge && <code>Merge ✓</code>}
+                {proof.Push && <code>Push ✓</code>}
+                {proof.CI && <code>CI ✓</code>}
+                {proof.Deploy && <code>Deploy ✓</code>}
+                {proof.Smoke && <code>Smoke ✓</code>}
+                {proof.Rollback && (
+                  <code className="amber">Rollback {proof.Rollback.slice(0, 7)}</code>
+                )}
+                {proof.Failed && <code className="red">Сбой: {proof.Failed}</code>}
+              </div>
+            )}
+          </div>
+
+          <h3>Запуски ({runs.length})</h3>
           {runs.length ? (
             runs.map((a) => (
               <div className="fact" key={a.ID}>
-                <b>
-                  {clock(a.Start)} · {label(a.Role)} · {a.Machine}
-                </b>
+                <div className="flex justify-between">
+                  <b>
+                    {clock(a.Start)} · {label(a.Role)} · #{a.Attempt}
+                  </b>
+                  <Status status={a.Status} />
+                </div>
                 <p>
-                  {a.Model} · {dur((a.End || s.At) - a.Start)} ·{" "}
-                  {label(a.Status)}
+                  {[a.Provider, a.Model, a.Family && `(${a.Family})`]
+                    .filter(Boolean)
+                    .join(" ")}
+                  {" · "}
+                  {a.Machine} · {dur((a.End || s.At) - a.Start)}
                 </p>
-                {s.Hosts[a.Machine]?.Runs?.[a.ID] && (
+                {s.Hosts?.[a.Machine]?.Runs?.[a.ID] && (
                   <p>
                     ЦП {s.Hosts[a.Machine]!.Runs[a.ID].CPU.toFixed(1)}% ·{" "}
                     {s.Hosts[a.Machine]!.Runs[a.ID].MiB} МиБ
                   </p>
                 )}
-                <span className={tone(a.Status)}>
-                  {a.Verdict !== "DONE" && label(a.Verdict)} {a.Error}
-                </span>
+                {(a.Verdict && a.Verdict !== "DONE") || a.Error ? (
+                  <span className={tone(a.Verdict || a.Status)}>
+                    {[
+                      a.Verdict && a.Verdict !== "DONE" ? label(a.Verdict) : "",
+                      a.Error,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                ) : null}
               </div>
             ))
           ) : (
@@ -508,30 +1017,42 @@ function Detail({ id }: { id: string }) {
               (v) => v.Task === id || (!v.Task && v.Request === t.Request),
             )
             .map((v) => (
-              <button key={v.ID} onClick={() => open(v.ID)}>
+              <button
+                type="button"
+                key={v.ID}
+                onClick={() => open(v.ID)}
+              >
                 {v.ID} · {title(v)} <ArrowUpRight />
               </button>
             ))}
         </>
       )}
+
       {(fresh || q?.Status === "open") &&
         (s.Writable ? (
           <form
             className="stack"
             onSubmit={async (e) => {
               e.preventDefault();
+              setError(false);
               const values = Object.fromEntries(new FormData(e.currentTarget));
               try {
                 await write(
                   fresh ? "request" : "answer",
                   fresh
-                    ? values
+                    ? {
+                        Project: String(values.Project ?? ""),
+                        Profile: String(values.Profile ?? "feature"),
+                        Text: String(values.Text ?? ""),
+                        Outcome: String(values.Outcome ?? ""),
+                      }
                     : {
                         ID: id,
                         SHA: q?.SHA,
                         Choice: Number(values.Choice),
                         Reason: values.Reason,
                       },
+                  { jumpToNew: fresh && newJump },
                 );
               } catch {
                 setError(true);
@@ -542,21 +1063,54 @@ function Detail({ id }: { id: string }) {
               <>
                 <label>
                   Проект
-                  <select name="Project">
-                    {list(s.Projects).map((p) => (
+                  <select
+                    name="Project"
+                    value={formProj}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setFormProj(next);
+                      const p = s.Projects?.[next];
+                      if (p?.DefaultProfile) setFormProfile(p.DefaultProfile);
+                    }}
+                  >
+                    {orderedProjects.map((p) => (
                       <option key={p.ID} value={p.ID}>
-                        {p.Name}
+                        №{p.Rank} {p.Name}
+                        {p.DefaultProfile ? ` (${p.DefaultProfile})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Профиль
+                  <select
+                    name="Profile"
+                    value={formProfile}
+                    onChange={(e) => setFormProfile(e.target.value)}
+                  >
+                    {profiles.map((pr) => (
+                      <option key={pr.id} value={pr.id}>
+                        {pr.label} — {pr.hint}
                       </option>
                     ))}
                   </select>
                 </label>
                 <label>
                   Просьба
-                  <textarea required name="Text" />
+                  <textarea
+                    required
+                    rows={4}
+                    name="Text"
+                    placeholder="Опишите задачу, контекст и ограничения"
+                  />
                 </label>
                 <label>
                   Результат
-                  <input required name="Outcome" />
+                  <input
+                    required
+                    name="Outcome"
+                    placeholder="Как проверяем готовность (критерий приёмки)"
+                  />
                 </label>
               </>
             ) : (
@@ -589,6 +1143,7 @@ function Detail({ id }: { id: string }) {
     </div>
   );
 }
+
 function Diagnostics({
   from,
   setFrom,

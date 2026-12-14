@@ -1,0 +1,22 @@
+[Unit]
+Description=Darkfactory v3 Machine Telemetry Meter (signed loopback /api/sample)
+After=network-online.target df3-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GOMAXPROCS=1
+ExecStart=%h/.local/bin/df3 meter --url http://127.0.0.1:7313/api/sample --machine %H --role worker --key-file %h/.config/df3/meter-keys.json --spools-dir %h/.local/state/df3-live/spools --interval 15s --herdr
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=15
+NoNewPrivileges=true
+MemoryMax=48M
+StandardOutput=append:%h/.local/state/df3-live/meter.log
+StandardError=append:%h/.local/state/df3-live/meter.log
+
+[Install]
+WantedBy=default.target

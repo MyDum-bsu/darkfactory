@@ -207,7 +207,7 @@ func (s *Sampler) ScanSpools(host, role string, dirs []string) (Sample, bool) {
 		return v, false
 	}
 	v.Load, _ = strconv.ParseFloat(load[0], 64)
-	v.Disk = 100 - 100*float64(disk.Bavail)/float64(disk.Blocks)
+	v.Disk = max(0, min(100, 100-100*float64(disk.Bavail)/float64(disk.Blocks)))
 	total := int64(0)
 	for _, str := range stat[1:9] {
 		total += number(str)
@@ -216,7 +216,7 @@ func (s *Sampler) ScanSpools(host, role string, dirs []string) (Sample, bool) {
 	dt := total - s.total
 	ready := s.total > 0 && dt > 0
 	if ready {
-		v.CPU = 100 - 100*float64(idle-s.idle)/float64(dt)
+		v.CPU = max(0, min(100, 100-100*float64(idle-s.idle)/float64(dt)))
 	}
 	s.total = total
 	s.idle = idle

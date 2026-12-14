@@ -11,6 +11,7 @@ import (
 	"df3/internal/fleet"
 	"df3/internal/htmlsnap"
 	"df3/internal/runtime"
+	"df3/internal/telemetry"
 	"df3/web"
 	"encoding/json"
 	"flag"
@@ -39,9 +40,13 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) > 1 && os.Args[1] == "serve" {
+	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "meter") {
 		if os.Getenv("GOMAXPROCS") == "" {
-			goruntime.GOMAXPROCS(2)
+			if os.Args[1] == "meter" {
+				goruntime.GOMAXPROCS(1)
+			} else {
+				goruntime.GOMAXPROCS(2)
+			}
 		}
 		if os.Getenv("GOMEMLIMIT") == "" {
 			debug.SetMemoryLimit(9 << 20)
@@ -64,7 +69,8 @@ func run(ctx context.Context, args []string) error {
   df3 run --portfolio --fleet FLEET --book DB [--registry DOCS]
   df3 status --book DB --json
   df3 request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
-  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--mini-only] [--mini-origin HTTPS_ORIGIN]
+  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN]
+  df3 meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
   df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   df3 snapshot (--demo | --book DB)
@@ -79,6 +85,8 @@ From the assigned Herdr worktree
 		return nil
 	case "context", "plan", "submit", "verdict":
 		return submission(ctx, args)
+	case "meter":
+		return runMeter(ctx, args[1:])
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
 		return fault.New("CLI_COMMAND", "Unknown command. Use df3 --help")
@@ -101,6 +109,7 @@ From the assigned Herdr worktree
 	db := f.String("book", "", "private database")
 	addr := f.String("addr", "", "loopback")
 	tokenFile := f.String("token-file", "", "0600 bearer token file")
+	meterKeysFile := f.String("meter-keys-file", "", "0600 JSON/env machine HMAC keys file")
 	seed := f.Bool("demo", false, "temporary demo")
 	write := f.Bool("write", false, "explicit authority")
 	mini := f.Bool("mini-only", false, "dedicated public router")
@@ -121,6 +130,9 @@ From the assigned Herdr worktree
 	}
 	if *tokenFile != "" && args[0] != "bridge" {
 		return fault.New("CLI_MODE", "Use --token-file only with df3 bridge")
+	}
+	if *meterKeysFile != "" && args[0] != "serve" {
+		return fault.New("CLI_MODE", "Use --meter-keys-file only with df3 serve")
 	}
 	if *profile != "" && args[0] != "request" {
 		return fault.New("CLI_MODE", "Use --profile only with df3 request")
@@ -301,9 +313,30 @@ From the assigned Herdr worktree
 		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
 		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin}
-		if *write && os.Getenv("DF3_MACHINE_KEYS") != "" {
-			if json.Unmarshal([]byte(os.Getenv("DF3_MACHINE_KEYS")), &app.Keys) != nil {
-				return fault.New("MACHINE_KEYS", "Supply the machine key map as a JSON object")
+		if *write {
+			keysPath := *meterKeysFile
+			if keysPath == "" {
+				keysPath = os.Getenv("DF3_METER_KEYS_FILE")
+			}
+			if keysPath != "" {
+				loaded, kErr := telemetry.LoadKeysFile(keysPath)
+				if kErr != nil {
+					return kErr
+				}
+				app.Keys = loaded
+			}
+			if rawKeys := os.Getenv("DF3_MACHINE_KEYS"); rawKeys != "" {
+				var envKeys map[string]string
+				if json.Unmarshal([]byte(rawKeys), &envKeys) != nil {
+					return fault.New("MACHINE_KEYS", "Supply the machine key map as a JSON object")
+				}
+				if app.Keys == nil {
+					app.Keys = envKeys
+				} else {
+					for k, v := range envKeys {
+						app.Keys[k] = v
+					}
+				}
 			}
 		}
 		srv := http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
