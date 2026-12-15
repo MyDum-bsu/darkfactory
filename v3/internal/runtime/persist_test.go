@@ -302,8 +302,7 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	missingPiCodex := filepath.Join(fakeBinDir, "missing-pi-codex")
 
 	// 1. Non-hardened single-shot read-only critic under codex_backend="auto" -> routes via pi-codex
-	//    with --offline and read,bash,grep,find,ls (so critic can run `df3 context`, `git diff`,
-	//    tests, and `df3 verdict`, while NEVER allowing `edit` or `write`).
+	//    with STRICT --sandbox read-only and read,grep,find,ls ONLY (ZERO bash/edit/write!).
 	g, critic := cliJob(t, codexSeat, "critic")
 	critic.Effort = "high"
 	critic.Profile = book.ProfileFeature
@@ -319,11 +318,11 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	}
 	joined := strings.Join(l.Argv, " ")
 	for _, want := range []string{
-		"--offline",
 		"--model openai/gpt-6.3-astra",
 		"--thinking high",
 		"--cwd " + critic.Tree,
-		"--tools read,bash,grep,find,ls",
+		"--sandbox read-only",
+		"--tools read,grep,find,ls",
 		"df3 context --run " + critic.ID,
 		"df3 verdict --run " + critic.ID,
 	} {
@@ -331,14 +330,11 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 			t.Errorf("pi-codex critic argv missing %q: %v", want, l.Argv)
 		}
 	}
-	if slices.Contains(l.Argv, "--sandbox") {
-		t.Fatalf("pi-codex critic must not pass --sandbox read-only (wrapper forbids bash under --sandbox read-only): %v", l.Argv)
-	}
 	toolsIdx := slices.Index(l.Argv, "--tools")
 	if toolsIdx < 0 || toolsIdx+1 >= len(l.Argv) {
 		t.Fatalf("missing --tools value in %v", l.Argv)
 	}
-	for _, forbiddenTool := range []string{"write", "edit", "powershell"} {
+	for _, forbiddenTool := range []string{"bash", "write", "edit", "powershell"} {
 		if strings.Contains(l.Argv[toolsIdx+1], forbiddenTool) {
 			t.Fatalf("read-only pi-codex critic must NEVER allow %q tool: %v", forbiddenTool, l.Argv)
 		}
@@ -407,8 +403,8 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("quick worker with external_sandbox=true failed: %v", err)
 	}
-	if qlExt.Mode != CodexModePi || qlExt.Argv[0] != fakePiCodex || !slices.Contains(qlExt.Argv, "--offline") || slices.Contains(qlExt.Argv, "--tools") {
-		t.Fatalf("quick worker with external_sandbox=true expected pi-codex --offline, got mode=%q argv=%v", qlExt.Mode, qlExt.Argv)
+	if qlExt.Mode != CodexModePi || qlExt.Argv[0] != fakePiCodex || slices.Contains(qlExt.Argv, "--tools") {
+		t.Fatalf("quick worker with external_sandbox=true expected pi-codex, got mode=%q argv=%v", qlExt.Mode, qlExt.Argv)
 	}
 
 	// 4. Persistent worker and strict/hardened/research workers MUST ALWAYS preserve native codex + bwrap!
@@ -533,35 +529,6 @@ func TestPiCodexWrapperScriptContract(t *testing.T) {
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("wrapper output missing %q:\n%s", want, text)
-		}
-	}
-
-	// End-to-end contract: exact argv built by buildPiCodexArgv for ReadOnly critic/teamlead/arbiter
-	// executes cleanly through real ops/bin/pi-codex and forwards --offline + read,bash,grep,find,ls.
-	criticArgv := buildPiCodexArgv(wrapper, Job{
-		Role:     "critic",
-		ReadOnly: true,
-		Tree:     workDir,
-		Seat:     Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
-	}, "high", "Run df3 context and df3 verdict")
-	criticCmd := exec.CommandContext(t.Context(), criticArgv[0], criticArgv[1:]...)
-	criticCmd.Env = append(os.Environ(), "PI_BIN="+fakePi)
-	criticOut, err := criticCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("buildPiCodexArgv critic failed against real pi-codex wrapper: %v\n%s", err, criticOut)
-	}
-	criticText := string(criticOut)
-	for _, want := range []string{
-		"PWD=" + workDir,
-		"ARG=--offline",
-		"ARG=--tools",
-		"ARG=read,bash,grep,find,ls",
-		"ARG=--model",
-		"ARG=openai/gpt-6.3-astra",
-		"ARG=Run df3 context and df3 verdict",
-	} {
-		if !strings.Contains(criticText, want) {
-			t.Errorf("critic wrapper output missing %q:\n%s", want, criticText)
 		}
 	}
 

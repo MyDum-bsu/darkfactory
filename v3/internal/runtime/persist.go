@@ -157,17 +157,13 @@ func ResolveCodexBackend(j Job, cfg Interactive) (usePi bool, piBin string, err 
 func buildPiCodexArgv(bin string, j Job, effort, prompt string) []string {
 	argv := []string{
 		bin,
-		"--offline",
 		"--model", j.Seat.Family + "/" + j.Seat.Model,
 		"--thinking", effort,
 		"--cwd", j.Tree,
 	}
 	if j.ReadOnly {
-		// Read-only roles (critic/teamlead/arbiter) require `bash` to run
-		// `df3 context`, `git diff`, verification tests, and `df3 verdict`/`df3 plan`,
-		// while omitting file-mutating `edit` and `write` tools; df3 enforces
-		// unchanged HEAD and a clean worktree after execution.
-		argv = append(argv, "--tools", "read,bash,grep,find,ls")
+		// Strictly read-only inspection tools ONLY (ZERO bash, edit, write!).
+		argv = append(argv, "--sandbox", "read-only", "--tools", "read,grep,find,ls")
 	}
 	argv = append(argv, "--", prompt)
 	return argv
