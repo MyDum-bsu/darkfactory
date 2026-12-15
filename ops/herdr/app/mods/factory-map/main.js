@@ -371,7 +371,7 @@ export default class FactoryMap extends View {
         h_flex()
           .items_center()
           .gap_2()
-          .child(svg().path(`${ASSET}/mark.svg`).size(16).text_color(c.accent))
+          .child(svg(`${ASSET}/mark.svg`).size(16).text_color(c.accent))
           .child(div().text_sm().font_semibold().text_color(c.text).child("df3"))
           .child(
             div()
