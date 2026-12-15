@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const testBearer = "bridge_test_token_0123456789abcdef_ABCDEF"
@@ -822,5 +824,69 @@ func TestBridgeOmittedProfileResolvesProjectDefault(t *testing.T) {
 		if replay.Code != http.StatusOK || !strings.Contains(replay.Body.String(), fmt.Sprintf(`"profile":%q`, tc.want)) {
 			t.Fatalf("enqueue_draft %s replay code=%d body=%s", tc.repo, replay.Code, replay.Body.String())
 		}
+	}
+}
+
+func TestBridgeForwardsAuthWarningsAndMemGuardsWithinBudget(t *testing.T) {
+	b, _ := openTestBook(t)
+	seedProjects(t, b)
+	fixedNow := time.Date(2026, 12, 15, 6, 0, 0, 0, time.UTC)
+	if err := b.Change(fixedNow.UnixMilli()-1000, "sample", func(x *book.Tx) error {
+		x.Put(book.Sample{
+			ID: "cloud-worker:1", Machine: "cloud-worker", Role: "worker",
+			At: fixedNow.UnixMilli() - 1000, Heartbeat: fixedNow.UnixMilli() - 1000,
+			Online: true, Free: 1100, Total: 32000, CPU: 60, Disk: 35, Runs: map[string]book.Usage{},
+		})
+		x.Put(book.Queue{ID: "q1", At: fixedNow.UnixMilli() - 1000, Slots: 4, Free: 1100, SlotMiB: 1536})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := Server{
+		Book:  b,
+		Token: testBearer,
+		Host:  "127.0.0.1:18741",
+		Write: true,
+		Now:   func() time.Time { return fixedNow },
+		AuthProbe: func(now time.Time) []telemetry.AuthWarning {
+			return []telemetry.AuthWarning{
+				{
+					Provider:   "codex",
+					Severity:   "crit",
+					Code:       "AUTH_EXPIRING_SOON",
+					ExpiresAt:  now.Add(3 * time.Hour).UnixMilli(),
+					RemainingS: 3 * 3600,
+					HasRefresh: true,
+					CheckedAt:  now.UnixMilli(),
+					Message:    "Доступ Codex истекает через 3 ч",
+				},
+			}
+		},
+	}
+
+	rec := doReq(s, http.MethodGet, "/api/factory-status", testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/factory-status got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(rec.Body.Bytes()) > MaxStatusBytes {
+		t.Fatalf("factory-status exceeded %d bytes: %d", MaxStatusBytes, len(rec.Body.Bytes()))
+	}
+	if strings.Contains(rec.Body.String(), testBearer) {
+		t.Fatal("factory-status leaked bearer token")
+	}
+	var payload struct {
+		OK           bool                    `json:"ok"`
+		AuthWarnings []telemetry.AuthWarning `json:"auth_warnings"`
+		MemGuards    []telemetry.MemGuard    `json:"mem_guards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode bridge status: %v", err)
+	}
+	if !payload.OK || len(payload.AuthWarnings) != 1 || payload.AuthWarnings[0].Provider != "codex" || payload.AuthWarnings[0].Severity != "crit" {
+		t.Fatalf("bridge missing auth_warnings: %+v", payload)
+	}
+	if len(payload.MemGuards) != 1 || payload.MemGuards[0].Machine != "cloud-worker" || payload.MemGuards[0].Severity != "crit" {
+		t.Fatalf("bridge missing mem_guards: %+v", payload)
 	}
 }

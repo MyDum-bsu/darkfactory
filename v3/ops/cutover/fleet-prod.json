@@ -10,10 +10,12 @@
   "sandbox_image_tag": "df3-l1-sandbox:local",
   "bin_rel": ".local/bin/df3",
   "agy_persist_bin_rel": ".local/bin/agy-persist",
+  "pi_codex_bin_rel": ".agents/bin/pi-codex",
   "min_agy_persist_version": "0.2.2",
   "bridge_addr": "127.0.0.1:18741",
   "default_agy_mode": "interactive_persist",
   "default_agy_fallback": true,
+  "default_codex_backend": "auto",
   "default_wall_seconds": 3600,
   "default_idle_seconds": 600,
   "default_check_timeout_seconds": 480,
@@ -98,6 +100,7 @@
       "scope_mode": "warn",
       "publish": false,
       "default_profile": "hardened",
+      "codex_backend": "codex",
       "agy_mode": "interactive_persist",
       "agy_fallback": true,
       "create_space_if_missing": true
@@ -160,6 +163,7 @@
       "publish": false,
       "publish_locked": true,
       "default_profile": "hardened",
+      "codex_backend": "codex",
       "agy_mode": "interactive_persist",
       "agy_fallback": true
     },

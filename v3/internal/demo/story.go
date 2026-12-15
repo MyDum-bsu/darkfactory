@@ -150,7 +150,7 @@ func Seed(b *book.Book) error {
 			}
 			if minute >= 30 {
 				for i, m := range machines {
-					v := book.Sample{ID: fmt.Sprint(m, minute), Machine: m, Role: []string{"Исполнение", "Диспетчер", "Проверки", "Приёмка", "Резерв"}[i], At: x.At, Heartbeat: x.At, Online: i < 4, CPU: 9 + float64((i*29+minute*7)%84), Other: 7, Total: 32000, Free: int64(12740 - i*2050), Disk: float64(26 + i*13), Runs: map[string]book.Usage{}}
+					v := book.Sample{ID: fmt.Sprint(m, minute), Machine: m, Role: []string{"Исполнение", "Диспетчер", "Проверки", "Приёмка", "Резерв"}[i], At: x.At, Heartbeat: x.At, Online: i < 4, CPU: 9 + float64((i*29+minute*7)%84), Other: 7, Total: 32000, Free: int64(12740 - i*2400), Disk: float64(26 + i*13), Runs: map[string]book.Usage{}}
 					for _, r := range x.Runs {
 						if r.Machine == m && r.End == 0 {
 							v.Runs[r.ID] = book.Usage{CPU: max(0, v.CPU-7), MiB: 748}

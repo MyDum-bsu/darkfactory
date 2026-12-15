@@ -12,6 +12,8 @@ import {
   HardDrive,
   MemoryStick,
   Gauge,
+  ShieldAlert,
+  PauseCircle,
 } from "lucide-react";
 import {
   list,
@@ -25,6 +27,8 @@ import {
   type Run,
   type Row,
   type Host,
+  type AuthWarning,
+  type MemGuard,
 } from "./model";
 import { useUI, Switch, Empty, Status, mini } from "./main";
 export { Timeline, Ledger, Detail, Diagnostics };
@@ -64,6 +68,8 @@ function FleetSummary({
   activeRunsByHost,
   quota,
   probes,
+  authWarnings,
+  memGuards,
   slots,
   freeMiB,
   clock,
@@ -73,6 +79,8 @@ function FleetSummary({
   activeRunsByHost: Record<string, Run[]>;
   quota: Record<string, number> | null;
   probes?: Record<string, string>;
+  authWarnings?: AuthWarning[];
+  memGuards?: MemGuard[];
   slots: number;
   freeMiB: number;
   clock: (t: number) => string;
@@ -248,6 +256,34 @@ function FleetSummary({
           ) : (
             <Empty>Данные о квотах провайдеров ещё не получены</Empty>
           )}
+          {((authWarnings?.length ?? 0) > 0 || (memGuards?.length ?? 0) > 0) && (
+            <div className="fleetGuards">
+              {(authWarnings ?? []).map((w) => (
+                <div
+                  key={`${w.provider}-${w.code}`}
+                  className={
+                    "guardBadge " + (w.severity === "crit" ? "crit" : "warn")
+                  }
+                >
+                  <ShieldAlert aria-hidden="true" />
+                  <span>
+                    <code>{w.provider}</code> · {w.message}
+                  </span>
+                </div>
+              ))}
+              {(memGuards ?? []).map((g) => (
+                <div
+                  key={`${g.machine}-${g.code}`}
+                  className={
+                    "guardBadge " + (g.severity === "crit" ? "crit" : "warn")
+                  }
+                >
+                  <PauseCircle aria-hidden="true" />
+                  <span>{g.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
     </div>
@@ -366,6 +402,8 @@ function Timeline({ machines }: { machines: boolean }) {
           activeRunsByHost={activeRunsByHost}
           quota={s.Quota}
           probes={s.Probes}
+          authWarnings={s.auth_warnings}
+          memGuards={s.mem_guards}
           slots={s.Slots}
           freeMiB={s.Free}
           clock={clock}

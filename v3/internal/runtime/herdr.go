@@ -94,7 +94,7 @@ func (t ticket) finish(b binding) error {
 	if v.State == "finished" {
 		return nil
 	}
-	if t.Job.Seat.Provider == "codex" {
+	if t.Job.Seat.Provider == "codex" && (t.Terminal == nil || t.Terminal.Mode != CodexModePi) {
 		_, keepErr := hc(ctx, 3*time.Second, "keep", "--off", "--json", "--", b.Address)
 		if v, err = t.inspect(ctx, b); err != nil {
 			return book.ErrDenied

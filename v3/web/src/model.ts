@@ -122,6 +122,27 @@ export type Project = {
   Push?: boolean;
   Base?: string;
 };
+export type AuthWarning = {
+  provider: string;
+  severity: "warn" | "crit" | string;
+  code: string;
+  expires_at?: number;
+  remaining_s?: number;
+  has_refresh?: boolean;
+  checked_at: number;
+  message: string;
+};
+export type MemGuard = {
+  machine: string;
+  severity: "warn" | "crit" | string;
+  code: string;
+  free_mib: number;
+  total_mib?: number;
+  slot_mib?: number;
+  need_mib?: number;
+  at: number;
+  message: string;
+};
 export type Mark = { At: number; Kind: string; ID: string };
 export type State = {
   At: number;
@@ -140,6 +161,9 @@ export type State = {
   Hosts: Record<string, Host | null>;
   Quota: Record<string, number> | null;
   Probes?: Record<string, string>;
+  auth_warnings?: AuthWarning[];
+  mem_guards?: MemGuard[];
+  status_since?: Record<string, number>;
   Slots: number;
   Free: number;
   Diagnostics: Record<string, number>;
@@ -190,6 +214,8 @@ export const labels: Record<string, string> = {
   DEADLOCK: "Разногласие",
   slots: "Нет мест",
   ram: "Мало памяти",
+  quota: "Квота исчерпана",
+  deps: "Ожидает зависимости",
   stop: "Пауза",
   writer: "Ветка занята",
   proof: "Нет доказательств",
@@ -490,6 +516,76 @@ export function taskStages(
       sha: proof?.SHA || t.Verified || t.SHA,
     },
   ];
+}
+
+export function taskStatusSince(
+  t: Task,
+  statusSince?: Record<string, number>,
+): number {
+  const fromMap = statusSince?.[t.ID];
+  if (fromMap && fromMap > 0) return fromMap;
+  if (t.Status === "rework" && (t as { Returned?: number }).Returned) {
+    return (t as { Returned?: number }).Returned!;
+  }
+  return t.Created || 0;
+}
+
+export type CandidateGuard = {
+  severity: "crit" | "warn" | "info";
+  kind: "mem" | "quota" | "blocked" | "recovery" | "boost";
+  text: string;
+};
+
+export function candidateGuard(
+  c: Candidate,
+  s: State,
+  pro: boolean,
+): CandidateGuard | null {
+  const topMem = s.mem_guards?.[0];
+  const lowQuota = Object.entries(s.Quota ?? {})
+    .filter(([, pct]) => pct < 10)
+    .sort(([, a], [, b]) => a - b)[0];
+
+  if (c.Blocked === "ram") {
+    return {
+      severity: "crit",
+      kind: "mem",
+      text: topMem
+        ? topMem.message
+        : `mem-guard crit: свободно ${s.Free} МиБ`,
+    };
+  }
+  if (c.Blocked === "quota") {
+    return {
+      severity: "crit",
+      kind: "quota",
+      text: lowQuota
+        ? `quota-guard crit: ${lowQuota[0]} ${lowQuota[1]}%`
+        : "quota-guard crit: нет доступной квоты",
+    };
+  }
+  if (c.Blocked && c.Blocked !== "deps") {
+    return {
+      severity: c.Blocked === "stop" ? "crit" : "warn",
+      kind: "blocked",
+      text: label(c.Blocked),
+    };
+  }
+  if (!c.Needs?.length && topMem && (topMem.severity === "crit" || pro)) {
+    return {
+      severity: topMem.severity === "crit" ? "crit" : "warn",
+      kind: "mem",
+      text: topMem.message,
+    };
+  }
+  if (!c.Needs?.length && lowQuota && pro) {
+    return {
+      severity: lowQuota[1] < 5 ? "crit" : "warn",
+      kind: "quota",
+      text: `quota-guard ${lowQuota[1] < 5 ? "crit" : "warn"}: ${lowQuota[0]} ${lowQuota[1]}%`,
+    };
+  }
+  return null;
 }
 
 export function layers(tasks: Task[]) {

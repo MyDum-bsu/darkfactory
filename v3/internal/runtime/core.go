@@ -112,6 +112,9 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 		}
 	}
 	path := lines[len(lines)-1]
+	if cfg.PiCodexBin != "" && filepath.IsAbs(cfg.PiCodexBin) {
+		path = filepath.Dir(cfg.PiCodexBin) + ":" + path
+	}
 	if cfg.Bin != "" {
 		path = filepath.Dir(cfg.Bin) + ":" + path
 	}
@@ -138,7 +141,8 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 
 func (t ticket) command(env map[string]string) map[string]any {
 	l := t.Terminal
-	params := map[string]any{"cwd": l.Dir, "argv": l.Argv, "env": env, "name": t.Job.ID, "no_parent": true, "no_notify": true, "labels": t.labels(), "keep": t.Job.Seat.Provider == "codex"}
+	keep := t.Job.Seat.Provider == "codex" && (l == nil || l.Mode != CodexModePi)
+	params := map[string]any{"cwd": l.Dir, "argv": l.Argv, "env": env, "name": t.Job.ID, "no_parent": true, "no_notify": true, "labels": t.labels(), "keep": keep}
 	if l.Machine != "" {
 		params["on"] = l.Machine
 	}

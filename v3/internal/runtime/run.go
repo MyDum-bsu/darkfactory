@@ -119,6 +119,7 @@ type Job struct {
 	Space                                                 string   `json:",omitempty"`
 	Profile                                               string   `json:",omitempty"`
 	AgyMode                                               string   `json:",omitempty"`
+	CodexBackend                                          string   `json:",omitempty"`
 	VerifyCmd                                             string   `json:",omitempty"`
 	Deliverables                                          []string `json:",omitempty"`
 	WaveTimeoutSeconds                                    int      `json:",omitempty"`

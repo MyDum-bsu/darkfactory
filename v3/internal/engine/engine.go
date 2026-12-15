@@ -36,6 +36,7 @@ type Policy struct {
 	DefaultProfile string   `yaml:"default_profile"`
 	AgyMode        string   `yaml:"agy_mode"`
 	AgyFallback    bool     `yaml:"agy_fallback"`
+	CodexBackend   string   `yaml:"codex_backend"`
 	Branch        string
 	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
@@ -78,6 +79,9 @@ func (e *Engine) Validate() error {
 	}
 	if !runtime.ValidAgyMode(e.AgyMode) {
 		return fault.New("AGY_MODE", "Use interactive_persist or headless_persist for agy_mode")
+	}
+	if !runtime.ValidCodexBackend(e.CodexBackend) {
+		return fault.New("CODEX_BACKEND", "Use codex, pi or auto for codex_backend")
 	}
 	if e.DefaultProfile != "" && !book.ValidProfile(e.DefaultProfile) {
 		return fault.New("PROJECT_PROFILE", "Use quick, feature, hardened or research for default_profile")

@@ -192,6 +192,7 @@ func SanitizeReviewJob(j Job) Job {
 	j.Pool = nil
 	j.Seat = Seat{}
 	j.AgyMode = ""
+	j.CodexBackend = ""
 	j.VerifyCmd = ""
 	j.Deliverables = nil
 	j.WaveTimeoutSeconds = 0

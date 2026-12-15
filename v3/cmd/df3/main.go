@@ -152,7 +152,7 @@ From the assigned Herdr worktree
 		if err != nil {
 			return err
 		}
-		app := bridge.Server{Token: tok, Host: listenAddr, Write: *write}
+		app := bridge.Server{Token: tok, Host: listenAddr, Write: *write, AuthProbe: telemetry.ProbeLocalAuth, MemProbe: telemetry.Memory}
 		if *write {
 			liveBook, err := book.Open(*db)
 			if err != nil {

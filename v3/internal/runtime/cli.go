@@ -17,12 +17,13 @@ type Interactive struct {
 	Machines                 map[string]string
 	Root, Machine, Home, Bin string
 	AgyMode, AgyPersistBin   string
+	CodexBackend, PiCodexBin string
 	AgyFallback              bool
 	ExternalSandbox          bool
 }
 
 func (c Interactive) Valid(private ...string) bool {
-	if !ValidAgyMode(c.AgyMode) || c.Machine != "" && !machineName.MatchString(c.Machine) || c.ExternalSandbox && c.Machine == "" {
+	if !ValidAgyMode(c.AgyMode) || !ValidCodexBackend(c.CodexBackend) || !validExecName(c.PiCodexBin) || c.Machine != "" && !machineName.MatchString(c.Machine) || c.ExternalSandbox && c.Machine == "" {
 		return false
 	}
 	for _, path := range []string{c.Root, c.Home} {
@@ -136,8 +137,18 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		effort = "xhigh"
 	}
 	argv := []string{j.Seat.Provider, "--model", j.Seat.Model}
+	launchMode := agyMode
 	switch j.Seat.Provider {
 	case "codex":
+		usePi, piBin, err := ResolveCodexBackend(j, cfg)
+		if err != nil {
+			return nil, book.ErrDenied
+		}
+		if usePi {
+			argv = buildPiCodexArgv(piBin, j, effort, prompt)
+			launchMode = CodexModePi
+			break
+		}
 		// External confinement is opt-in for an enrolled isolated Core (e.g.
 		// rootless OCI). Local terminals always use Codex's own workspace sandbox.
 		sandbox := "workspace-write"
@@ -173,7 +184,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			argv = buildAgyInteractiveArgv(j, effort, prompt)
 		}
 	}
-	return &launch{Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree, Tab: j.Task + " · " + agent + " · " + role, Mode: agyMode, Argv: argv, Created: time.Now().UnixMilli()}, nil
+	return &launch{Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree, Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv, Created: time.Now().UnixMilli()}, nil
 }
 
 // Labels belong to the native PTY in the initial run request. There is no

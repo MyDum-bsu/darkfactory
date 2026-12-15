@@ -32,18 +32,22 @@ type Server struct {
 	Owner               int64
 	Keys                map[string]string
 	Write, MiniOnly     bool
+	AuthProbe           func(time.Time) []telemetry.AuthWarning
 }
 type Snapshot struct {
 	book.State
-	At          int64
-	Queue       []book.Candidate
-	Quota       map[string]int
-	Probes      map[string]string `json:",omitempty"`
-	Slots, Free int
-	Hosts       map[string]*book.Sample
-	Diagnostics diagnostics.Report
-	Writable    bool
-	Demo        bool
+	At           int64
+	Queue        []book.Candidate
+	Quota        map[string]int
+	Probes       map[string]string       `json:",omitempty"`
+	AuthWarnings []telemetry.AuthWarning `json:"auth_warnings"`
+	MemGuards    []telemetry.MemGuard    `json:"mem_guards"`
+	StatusSince  map[string]int64        `json:"status_since,omitempty"`
+	Slots, Free  int
+	Hosts        map[string]*book.Sample
+	Diagnostics  diagnostics.Report
+	Writable     bool
+	Demo         bool
 }
 
 func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
@@ -58,7 +62,66 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	if demoMode {
 		l = demo.Limits
 	}
-	v := Snapshot{At: at, Queue: scheduler.Rank(s, l), Quota: l.Quota, Slots: l.Slots, Free: l.FreeMiB, Hosts: telemetry.Latest(s, at), Diagnostics: diagnostics.Window(s, from, at)}
+	hosts := telemetry.Latest(s, at)
+	activeSlots := 0
+	for _, ls := range s.Leases {
+		if ls.Token != "" {
+			activeSlots++
+		}
+	}
+	if activeSlots == 0 {
+		for _, r := range s.Runs {
+			if r.End == 0 {
+				activeSlots++
+			}
+		}
+	}
+	memGuards := telemetry.EvaluateMemGuards(hosts, activeSlots, l.SlotMiB, int64(l.FreeMiB), at)
+	if memGuards == nil {
+		memGuards = []telemetry.MemGuard{}
+	}
+	authWarnings := []telemetry.AuthWarning{}
+	if demoMode && !mini && len(s.History) >= 35 {
+		authWarnings = []telemetry.AuthWarning{
+			{
+				Provider:   "codex",
+				Severity:   "warn",
+				Code:       "AUTH_EXPIRING_SOON",
+				ExpiresAt:  at + 18*3600*1000,
+				RemainingS: 18 * 3600,
+				HasRefresh: true,
+				CheckedAt:  at,
+				Message:    "Доступ Codex истекает через 18 ч",
+			},
+		}
+	}
+	statusSince := map[string]int64{}
+	for _, tr := range s.Changes {
+		if tr.At <= at {
+			statusSince[tr.ID] = tr.At
+		}
+	}
+	for id, t := range s.Tasks {
+		if statusSince[id] == 0 {
+			if t.Returned > 0 && t.Returned <= at {
+				statusSince[id] = t.Returned
+			} else if t.Created > 0 {
+				statusSince[id] = t.Created
+			}
+		}
+	}
+	v := Snapshot{
+		At:           at,
+		Queue:        scheduler.Rank(s, l),
+		Quota:        l.Quota,
+		AuthWarnings: authWarnings,
+		MemGuards:    memGuards,
+		StatusSince:  statusSince,
+		Slots:        l.Slots,
+		Free:         l.FreeMiB,
+		Hosts:        hosts,
+		Diagnostics:  diagnostics.Window(s, from, at),
+	}
 	if !mini {
 		for k, sig := range s.Signals {
 			if strings.HasPrefix(k, "probe:") && sig.Ref != "" {
@@ -354,6 +417,23 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch path {
 	case "/api/state":
 		v := Project(state, at, from, demoMode, mini)
+		if !demoMode && !mini && !q.Has("at") {
+			probe := s.AuthProbe
+			if probe == nil {
+				probe = telemetry.ProbeLocalAuth
+			}
+			if warns := probe(time.UnixMilli(at)); len(warns) > 0 {
+				v.AuthWarnings = warns
+			}
+			if len(v.Hosts) == 0 && len(v.MemGuards) == 0 {
+				if total, free := telemetry.Memory(); total > 0 {
+					local := map[string]*book.Sample{"local": {Machine: "local", Total: total, Free: free, At: at, Online: true}}
+					if mg := telemetry.EvaluateMemGuards(local, 0, 1536, free, at); len(mg) > 0 {
+						v.MemGuards = mg
+					}
+				}
+			}
+		}
 		v.Writable = writable
 		v.Demo = demoMode
 		json.NewEncoder(w).Encode(v)

@@ -1662,4 +1662,267 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			t.Fatalf("expected world-readable oauth token to fail closed, got success:\n%s", out)
 		}
 	})
+
+	t.Run("CodexPostCompactionHookAndPiAuthProvisioning", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fleetJSON, cliRoot := setupHome(t)
+
+		// Seed host ~/.pi/agent/auth.json so .pi/agent linking is verified alongside Codex hooks.
+		hostPiDir := filepath.Join(fakeHome, ".pi", "agent")
+		if err := os.MkdirAll(hostPiDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		hostPiAuth := filepath.Join(hostPiDir, "auth.json")
+		if err := os.WriteFile(hostPiAuth, []byte(`{"openai":{"type":"oauth"}}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("provision failed: %v\n%s", err, out)
+		}
+
+		codexDir := filepath.Join(cliRoot, "darkfactory", ".codex")
+		hooksJSONPath := filepath.Join(codexDir, "hooks.json")
+		hookScriptPath := filepath.Join(codexDir, "hooks", "post_compact_skill_restore.py")
+
+		stJSON, err := os.Lstat(hooksJSONPath)
+		if err != nil || !stJSON.Mode().IsRegular() || stJSON.Mode().Perm() != 0600 {
+			t.Fatalf("expected regular 0600 hooks.json, got st=%v err=%v", stJSON, err)
+		}
+		stScript, err := os.Lstat(hookScriptPath)
+		if err != nil || !stScript.Mode().IsRegular() || stScript.Mode().Perm() != 0700 {
+			t.Fatalf("expected regular 0700 post_compact_skill_restore.py, got st=%v err=%v", stScript, err)
+		}
+
+		// Verify every hook entry sets additionalContextLimit == 0 and points to the isolated hook script.
+		rawHooks, err := os.ReadFile(hooksJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hooksDoc struct {
+			Hooks map[string][]struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Type                   string `json:"type"`
+					Command                string `json:"command"`
+					AdditionalContextLimit *int   `json:"additionalContextLimit"`
+				} `json:"hooks"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal(rawHooks, &hooksDoc); err != nil {
+			t.Fatalf("parse hooks.json: %v", err)
+		}
+		for _, ev := range []string{"SessionStart", "PostCompact", "PostToolUse"} {
+			entries := hooksDoc.Hooks[ev]
+			if len(entries) == 0 || len(entries[0].Hooks) == 0 {
+				t.Fatalf("missing %s hook in provisioned hooks.json", ev)
+			}
+			h := entries[0].Hooks[0]
+			if h.AdditionalContextLimit == nil || *h.AdditionalContextLimit != 0 {
+				t.Fatalf("%s hook must explicitly set additionalContextLimit=0, got %+v", ev, h.AdditionalContextLimit)
+			}
+			if !strings.Contains(h.Command, hookScriptPath) {
+				t.Fatalf("%s command %q does not reference isolated script %q", ev, h.Command, hookScriptPath)
+			}
+		}
+
+		// Verify pi auth symlink in isolated CLI home.
+		piLink, err := os.Readlink(filepath.Join(cliRoot, "darkfactory", ".pi", "agent", "auth.json"))
+		if err != nil || piLink != hostPiAuth {
+			t.Fatalf("expected .pi/agent/auth.json -> %q, got %q err=%v", hostPiAuth, piLink, err)
+		}
+
+		// Execute the provisioned hook end-to-end against a >4500-char skill inside a trusted root
+		// and verify zero truncation + SHA drift warning + paired provenance verification.
+		trustedSkillDir := filepath.Join(fakeHome, ".agents", "skills", "go-verify")
+		if err := os.MkdirAll(trustedSkillDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		skillFile := filepath.Join(trustedSkillDir, "SKILL.md")
+		sentinel := "GO_PROVISION_TAIL_SENTINEL_4500"
+		skillBody := "---\nname: go-verify\n---\n" + strings.Repeat("Preserve invariants across compaction.\n", 130) + sentinel + "\n"
+		if len(skillBody) <= 4500 {
+			t.Fatalf("expected >4500-char fixture, got %d", len(skillBody))
+		}
+		if err := os.WriteFile(skillFile, []byte(skillBody), 0600); err != nil {
+			t.Fatal(err)
+		}
+		useCmd := exec.CommandContext(t.Context(), "python3", "-I", hookScriptPath, "use", "go-verify", skillFile)
+		useCmd.Env = append(os.Environ(), "HOME="+fakeHome)
+		useOut, err := useCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("provisioned hook use failed: %v\n%s", err, useOut)
+		}
+		receipt := strings.TrimSpace(string(useOut))
+		transcript := filepath.Join(fakeHome, "session.jsonl")
+		callArgs, _ := json.Marshal(map[string]string{
+			"command": fmt.Sprintf("python3 -I %s use go-verify %s", hookScriptPath, skillFile),
+		})
+		lines := fmt.Sprintf(
+			"{\"type\":\"session_meta\",\"payload\":{\"id\":\"s1\"}}\n"+
+				"{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"Bash\",\"call_id\":\"c1\",\"arguments\":%q}}\n"+
+				"{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":%q}}\n",
+			string(callArgs), receipt,
+		)
+		if err := os.WriteFile(transcript, []byte(lines), 0600); err != nil {
+			t.Fatal(err)
+		}
+		hookPayload, _ := json.Marshal(map[string]any{
+			"hook_event_name": "SessionStart",
+			"source":          "compact",
+			"session_id":      "s1",
+			"cwd":             fakeHome,
+			"transcript_path": transcript,
+		})
+		runRestore := func() string {
+			t.Helper()
+			cmd := exec.CommandContext(t.Context(), "python3", "-I", hookScriptPath)
+			cmd.Env = append(os.Environ(), "HOME="+fakeHome)
+			cmd.Stdin = strings.NewReader(string(hookPayload))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("provisioned hook compact restore failed: %v\n%s", err, out)
+			}
+			var resp struct {
+				HookSpecificOutput struct {
+					AdditionalContext string `json:"additionalContext"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal(out, &resp); err != nil {
+				t.Fatalf("parse hook output: %v\n%s", err, out)
+			}
+			return resp.HookSpecificOutput.AdditionalContext
+		}
+		restored := runRestore()
+		if len(restored) <= 4500 || !strings.Contains(restored, sentinel) {
+			t.Fatalf("restored context truncated or missing sentinel (len=%d)", len(restored))
+		}
+		// Modify skill on disk -> SHA drift warning must trigger and tampered content must NOT appear.
+		if err := os.WriteFile(skillFile, []byte("TAMPERED_AFTER_USE\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		drifted := runRestore()
+		if !strings.Contains(drifted, "SKILL_SHA_CHANGED") || strings.Contains(drifted, "TAMPERED_AFTER_USE") {
+			t.Fatalf("expected SKILL_SHA_CHANGED warning without tampered body, got:\n%s", drifted)
+		}
+
+		// P1-6: Stale hook script & outdated hooks.json (wrong additionalContextLimit + missing PostCompact)
+		// MUST be atomically refreshed while preserving unrelated custom hooks!
+		canonicalBytes, err := os.ReadFile(filepath.Join(cutoverDir, "..", "..", "..", "ops", "codex", "hooks", "post_compact_skill_restore.py"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(hookScriptPath, []byte("#!/usr/bin/env python3\n# stale v0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		staleHooks := `{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo custom-keep"}]},{"matcher":"compact","hooks":[{"type":"command","command":"python3 -I /stale/post_compact_skill_restore.py","additionalContextLimit":2500}]}]}}`
+		if err := os.WriteFile(hooksJSONPath, []byte(staleHooks), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("refreshing stale hook failed: %v\n%s", err, out)
+		}
+		refreshedScript, err := os.ReadFile(hookScriptPath)
+		if err != nil || string(refreshedScript) != string(canonicalBytes) {
+			t.Fatalf("stale hook script was NOT refreshed to canonical source")
+		}
+		refreshedHooksRaw, err := os.ReadFile(hooksJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(refreshedHooksRaw), "echo custom-keep") ||
+			strings.Contains(string(refreshedHooksRaw), "2500") ||
+			!strings.Contains(string(refreshedHooksRaw), `"additionalContextLimit": 0`) ||
+			!strings.Contains(string(refreshedHooksRaw), `"PostCompact"`) {
+			t.Fatalf("stale hooks.json was NOT properly refreshed: %s", refreshedHooksRaw)
+		}
+
+		// P1-6 (R2): JSON boolean `false` MUST NOT be accepted as integer 0 (Python bool subclass of int trap!).
+		// 1) Existing hooks.json with `"additionalContextLimit": false` MUST be refreshed to integer `0`.
+		boolFalseHooks := `{"hooks":{"SessionStart":[{"matcher":"^(startup|resume|compact|clear|fork)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}],"PostCompact":[{"matcher":"^(manual|auto)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}],"PostToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}]}}`
+		if err := os.WriteFile(hooksJSONPath, []byte(boolFalseHooks), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("refreshing bool-false additionalContextLimit failed: %v\n%s", err, out)
+		}
+		refreshedBoolRaw, err := os.ReadFile(hooksJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(refreshedBoolRaw), `"additionalContextLimit": false`) ||
+			!strings.Contains(string(refreshedBoolRaw), `"additionalContextLimit": 0`) {
+			t.Fatalf("hooks.json with additionalContextLimit=false was NOT refreshed to integer 0:\n%s", refreshedBoolRaw)
+		}
+
+		// 2) Template hooks.json with `"additionalContextLimit": false` MUST fail closed!
+		badTplPath := filepath.Join(fakeHome, "bad-hooks-template.json")
+		if err := os.WriteFile(badTplPath, []byte(boolFalseHooks), 0600); err != nil {
+			t.Fatal(err)
+		}
+		badTplCmd := exec.CommandContext(t.Context(), "bash", scriptPath, fleetJSON, cliRoot)
+		badTplCmd.Env = append(os.Environ(), "HOME="+fakeHome, "DF3_CODEX_HOOKS_TEMPLATE="+badTplPath)
+		if out, err := badTplCmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected fail-closed on template additionalContextLimit=false, got success:\n%s", out)
+		}
+
+		// P0-1 (R2): generate-fleet.sh MUST reject string "false" for external_sandbox (strict JSON boolean check!).
+		prodFleetBytes, err := os.ReadFile(filepath.Join(cutoverDir, "fleet-prod.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prodFleet map[string]any
+		if err := json.Unmarshal(prodFleetBytes, &prodFleet); err != nil {
+			t.Fatal(err)
+		}
+		projs := prodFleet["projects"].([]any)
+		projs[0].(map[string]any)["external_sandbox"] = "false"
+		badFleetBytes, _ := json.Marshal(prodFleet)
+		badFleetPath := filepath.Join(fakeHome, "bad-fleet-string-bool.json")
+		if err := os.WriteFile(badFleetPath, badFleetBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		badFleetCmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"), "--validate-only", "--input", badFleetPath)
+		if out, err := badFleetCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "must be JSON boolean") {
+			t.Fatalf("expected generate-fleet.sh to reject string external_sandbox='false', got err=%v out:\n%s", err, out)
+		}
+
+		// P1-6: Missing source hook script MUST fail closed (no silent skip).
+		missingSrcCmd := exec.CommandContext(t.Context(), "bash", scriptPath, fleetJSON, cliRoot)
+		missingSrcCmd.Env = append(os.Environ(), "HOME="+fakeHome, "DF3_CODEX_HOOK_SRC="+filepath.Join(fakeHome, "does-not-exist.py"))
+		if out, err := missingSrcCmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected fail-closed when canonical hook source is missing, got success:\n%s", out)
+		}
+
+		// Group-writable or symlinked hooks.json must fail closed on re-provision.
+		if err := os.Chmod(hooksJSONPath, 0620); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected group-writable hooks.json to fail closed:\n%s", out)
+		}
+		if err := os.Remove(hooksJSONPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(fakeHome, "other.json"), hooksJSONPath); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected symlink hooks.json to fail closed:\n%s", out)
+		}
+
+		// P1-4: Symlinked parent directory under cliRoot must fail closed!
+		symHome, symFleet, _ := setupHome(t)
+		realTarget := filepath.Join(symHome, "real-cli-dir")
+		if err := os.MkdirAll(realTarget, 0700); err != nil {
+			t.Fatal(err)
+		}
+		symParent := filepath.Join(symHome, ".local")
+		if err := os.Symlink(realTarget, symParent); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, symHome, symFleet, filepath.Join(symParent, "cli")); err == nil {
+			t.Fatalf("expected symlinked parent dir under HOME to fail closed:\n%s", out)
+		}
+	})
 }

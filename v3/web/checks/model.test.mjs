@@ -11,6 +11,8 @@ import {
   lanes,
   pickDefaultRequest,
   taskStages,
+  taskStatusSince,
+  candidateGuard,
 } from "../src/model.ts";
 test("localized readouts and fallbacks", () => {
   for (const [k, v] of Object.entries(labels)) assert.equal(label(k), v);
@@ -92,4 +94,23 @@ test("taskStages builds 4 pipeline stages with proof & runs", () => {
   assert.equal(st.length, 4);
   assert.deepEqual(st.map((s) => s.status), ["done", "done", "done", "done"]);
   assert.match(st[3].meta, /P1/);
+});
+test("taskStatusSince and candidateGuard surface mem-guard and quota-guard cleanly", () => {
+  assert.equal(taskStatusSince({ ID: "T01", Created: 100 }, { T01: 400 }), 400);
+  assert.equal(taskStatusSince({ ID: "T01", Created: 100 }, {}), 100);
+  const st = {
+    At: 1000,
+    Queue: [],
+    Hosts: {},
+    Quota: { Codex: 3 },
+    mem_guards: [{ machine: "w1", severity: "crit", code: "MEM_GUARD_CRIT", free_mib: 500, at: 1000, message: "mem-guard crit: w1 free 500 MiB" }],
+    Slots: 2,
+    Free: 500,
+    Diagnostics: {},
+    Writable: false,
+    Demo: true,
+  };
+  const g = candidateGuard({ ID: "T01", Rank: 1, Priority: 1, Boost: "", Recovery: false, Needs: null, Blocked: "" }, st, false);
+  assert.equal(g?.severity, "crit");
+  assert.match(g?.text ?? "", /mem-guard crit/);
 });

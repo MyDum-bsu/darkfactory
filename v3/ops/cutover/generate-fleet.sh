@@ -129,6 +129,7 @@ REQUIRED_PROJECTS = {
 PRIVATE_LOCKED = {"personal-intel", "moml-course"}
 VALID_PROFILES = {"quick", "feature", "hardened", "research"}
 VALID_AGY_MODES = {"interactive_persist", "headless_persist"}
+VALID_CODEX_BACKENDS = {"codex", "pi", "auto"}
 VALID_BRANCHES = {"main", "master"}
 VALID_SCOPE_MODES = {"warn", "strict"}
 RETIRED_RE = re.compile(
@@ -184,6 +185,16 @@ seen_spaces = set()
 seen_names = set()
 seen_repos = set()
 
+def require_bool(mapping: dict, key: str, default: bool, label: str) -> bool:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if not isinstance(val, bool):
+        sys.exit(f"FATAL: {label} field {key!r} must be JSON boolean, got {type(val).__name__} ({val!r})")
+    return val
+
+default_agy_fallback = require_bool(cfg, "default_agy_fallback", True, "fleet config")
+
 for idx, p in enumerate(projects, start=1):
     pid = str(p.get("project", "")).strip()
     name = str(p.get("name", "")).strip()
@@ -194,8 +205,14 @@ for idx, p in enumerate(projects, start=1):
     scope_mode = str(p.get("scope_mode", "warn")).strip()
     profile = str(p.get("default_profile", "feature")).strip()
     agy_mode = str(p.get("agy_mode", cfg.get("default_agy_mode", "interactive_persist"))).strip()
+    external_sandbox = require_bool(p, "external_sandbox", False, f"project {pid or idx}")
+    default_cb = "codex" if (profile == "hardened" and not external_sandbox) else str(cfg.get("default_codex_backend", "auto")).strip()
+    codex_backend = str(p.get("codex_backend", default_cb)).strip()
     pslots = int(p.get("slots", 1))
-    publish = bool(p.get("publish", False))
+    publish = require_bool(p, "publish", False, f"project {pid or idx}")
+    require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid or idx}")
+    require_bool(p, "create_space_if_missing", False, f"project {pid or idx}")
+    require_bool(p, "publish_locked", False, f"project {pid or idx}")
 
     if not PROJECT_ID_RE.match(pid):
         sys.exit(f"FATAL: project #{idx} invalid id: {pid!r}")
@@ -219,6 +236,10 @@ for idx, p in enumerate(projects, start=1):
         sys.exit(f"FATAL: project {pid} invalid default_profile {profile!r}")
     if agy_mode not in VALID_AGY_MODES:
         sys.exit(f"FATAL: project {pid} invalid agy_mode {agy_mode!r}")
+    if codex_backend not in VALID_CODEX_BACKENDS:
+        sys.exit(f"FATAL: project {pid} invalid codex_backend {codex_backend!r}")
+    if profile == "hardened" and not external_sandbox and codex_backend != "codex":
+        sys.exit(f"FATAL: hardened project {pid} without external_sandbox must use codex_backend='codex', got {codex_backend!r}")
     if pslots < 1:
         sys.exit(f"FATAL: project {pid} slots must be >= 1")
     if pid in PRIVATE_LOCKED and publish:
@@ -237,6 +258,7 @@ home = pathlib.Path(target_home).resolve()
 state_root = home / cfg["state_rel"]
 bin_path = home / cfg["bin_rel"]
 agy_persist_bin = home / cfg["agy_persist_bin_rel"]
+pi_codex_bin = home / cfg.get("pi_codex_bin_rel", ".agents/bin/pi-codex")
 reg_file = pathlib.Path(registry_path) if registry_path else (home / cfg["registry_rel"])
 tools_rel = str(cfg.get("tools_rel", "")).strip()
 tools_dir = pathlib.Path(tools_override).resolve() if tools_override else ((home / tools_rel) if tools_rel else None)
@@ -643,11 +665,19 @@ if output_path and not validate_only:
     for p in projects:
         pid = p["project"]
         repo_abs = str(home / p["repo_rel"])
+        p_ext_sandbox = require_bool(p, "external_sandbox", False, f"project {pid}")
+        p_agy_fallback = require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid}")
+        p_publish = require_bool(p, "publish", False, f"project {pid}")
+        p_profile = p.get("default_profile", "feature")
+        p_codex_backend = p.get(
+            "codex_backend",
+            "codex" if (p_profile == "hardened" and not p_ext_sandbox) else cfg.get("default_codex_backend", "auto"),
+        )
         proj_lines = [
             f"  - project: {yq(pid)}",
             f"    name: {yq(p['name'])}",
             f"    space: {yq(p['space'])}",
-            f"    default_profile: {yq(p.get('default_profile', 'feature'))}",
+            f"    default_profile: {yq(p_profile)}",
             f"    rank: {int(p['rank'])}",
             f"    slots: {int(p['slots'])}",
             f"    repo: {yq(repo_abs)}",
@@ -660,10 +690,12 @@ if output_path and not validate_only:
             f"    terminalroot: {yq(str(home / '.df3p' / str(int(p['rank']))))}",
             f"    terminal_bin: {yq(str(bin_path))}",
             f"    agy_persist_bin: {yq(str(agy_persist_bin))}",
+            f"    pi_codex_bin: {yq(str(pi_codex_bin))}",
             f"    agy_mode: {yq(p.get('agy_mode', cfg.get('default_agy_mode', 'interactive_persist')))}",
-            f"    agy_fallback: {'true' if p.get('agy_fallback', cfg.get('default_agy_fallback', True)) else 'false'}",
+            f"    agy_fallback: {'true' if p_agy_fallback else 'false'}",
+            f"    codex_backend: {yq(p_codex_backend)}",
             "    trustcodex: true",
-            "    external_sandbox: false",
+            f"    external_sandbox: {'true' if p_ext_sandbox else 'false'}",
             f"    wallseconds: {int(p.get('wall_seconds', wall_default))}",
             f"    idleseconds: {int(p.get('idle_seconds', idle_default))}",
             f"    scope_mode: {yq(p.get('scope_mode', 'warn'))}",
@@ -687,7 +719,7 @@ if output_path and not validate_only:
                 lines.append(f"      {role}: [{items}]")
         lines.extend([
             "    defaults: false",
-            f"    publish: {'true' if p.get('publish', False) else 'false'}",
+            f"    publish: {'true' if p_publish else 'false'}",
             "    capmicro: 0",
         ])
 

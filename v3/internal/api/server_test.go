@@ -7,6 +7,8 @@ import (
 	"df3/internal/book"
 	"df3/internal/demo"
 	"df3/internal/htmlsnap"
+	"df3/internal/telemetry"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -254,5 +256,66 @@ func TestHeadRootAndHealthz(t *testing.T) {
 		if tc.code == http.StatusOK && !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self'") {
 			t.Errorf("%s %s missing strict CSP header", tc.method, tc.path)
 		}
+	}
+}
+
+func TestStateAuthWarningsMemGuardsAndStatusSince(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	nowMs := time.Now().UnixMilli()
+	if err := b.Change(nowMs-5000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		x.Put(book.Task{ID: "T01", Project: "darkfactory", Title: "Queue check", Role: "worker", Priority: 1, Status: "queued", Created: nowMs - 5000, Branch: "df3/T01"})
+		x.Put(book.Sample{ID: "cloud-worker:1", Machine: "cloud-worker", Role: "worker", At: nowMs - 2000, Heartbeat: nowMs - 2000, Online: true, Free: 900, Total: 32000, CPU: 45, Disk: 30, Runs: map[string]book.Usage{}})
+		x.Put(book.Queue{ID: "q1", At: nowMs - 2000, Slots: 2, Free: 900, SlotMiB: 1536, Quota: map[string]int{"codex/gpt-6.3-astra": 100}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	secret := rand.Text() + rand.Text()
+	app := Server{
+		Host:   "127.0.0.1:7313",
+		Live:   b,
+		Secret: secret,
+		AuthProbe: func(now time.Time) []telemetry.AuthWarning {
+			return []telemetry.AuthWarning{
+				{
+					Provider:   "codex",
+					Severity:   "warn",
+					Code:       "AUTH_EXPIRING_SOON",
+					ExpiresAt:  now.Add(12 * time.Hour).UnixMilli(),
+					RemainingS: 12 * 3600,
+					HasRefresh: true,
+					CheckedAt:  now.UnixMilli(),
+					Message:    "Доступ Codex истекает через 12 ч",
+				},
+			}
+		},
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	r.Host = app.Host
+	r.Header.Set("Authorization", "Bearer "+secret)
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/state got %d: %s", w.Code, w.Body.String())
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if len(snap.AuthWarnings) != 1 || snap.AuthWarnings[0].Provider != "codex" || snap.AuthWarnings[0].Code != "AUTH_EXPIRING_SOON" {
+		t.Fatalf("unexpected auth_warnings: %+v", snap.AuthWarnings)
+	}
+	if len(snap.MemGuards) != 1 || snap.MemGuards[0].Machine != "cloud-worker" || snap.MemGuards[0].Severity != "crit" {
+		t.Fatalf("unexpected mem_guards: %+v", snap.MemGuards)
+	}
+	if snap.StatusSince["T01"] != nowMs-5000 {
+		t.Fatalf("unexpected status_since for T01: got %d want %d", snap.StatusSince["T01"], nowMs-5000)
 	}
 }

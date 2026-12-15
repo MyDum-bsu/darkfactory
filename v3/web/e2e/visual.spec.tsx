@@ -194,3 +194,65 @@ test("authenticated owner", async ({ page }) => {
   await page.getByText("Записать в книгу").click();
   await expect(page.locator(".row").first()).toContainText("Отвечено");
 });
+
+test("queue Pro/Simple toggle, explainer popover, live elapsed age, refresh, and guard badges", async ({
+  page,
+}) => {
+  for (const [width, height] of [
+    [390, 844],
+    [1440, 960],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.goto("/?page=queue");
+    await expect(page.locator("main")).toBeVisible();
+    await expect(page.locator(".queueSubtitle")).toContainText("Время в статусе");
+    await expect(page.locator(".statusAge").first()).toBeVisible();
+
+    // Simple mode (default): simplified cards, resourceStrip & Pro scoring metadata hidden
+    await expect(page.locator(".resourceStrip")).toHaveCount(0);
+    await expect(page.locator(".queueProMeta")).toHaveCount(0);
+
+    // Interactive ? Как выбирают popover opens, explains df3 priority/guards, closes on Escape
+    await page.getByRole("button", { name: "Как выбирают" }).click();
+    const popover = page.locator("#queue-explain-popover");
+    await expect(popover).toBeVisible();
+    await expect(popover).toContainText("Порядок планировщика df3");
+    await expect(popover).toContainText("mem-guard");
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+
+    // Switch to Pro mode -> reveals resourceStrip, auth_warnings & mem-guard banner, inline guard badges, HH:MM:SS timestamp, and scoring metadata
+    await page.getByRole("button", { name: "Pro", exact: true }).click();
+    await expect(page.locator(".resourceStrip")).toBeVisible();
+    await expect(page.locator(".guardBanner")).toBeVisible();
+    await expect(page.locator(".guardBanner")).toContainText("mem-guard");
+    await expect(page.locator(".guardBanner")).toContainText("Доступ Codex");
+    await expect(page.locator(".guardBadge").first()).toContainText("mem-guard");
+    await expect(page.locator(".queueProMeta").first()).toBeVisible();
+    await expect(page.locator(".transport code")).toHaveText(/^\d{2}:\d{2}:\d{2}$/);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+
+    // Instant manual refresh button ("Сейчас") triggers a fresh /api/state request
+    const refreshResp = page.waitForResponse(
+      (r) => r.url().includes("/api/state") && r.status() === 200,
+    );
+    await page.getByLabel("Сейчас").click();
+    await refreshResp;
+
+    // Capture Pro queue visual screenshot for audit
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(150);
+    await page.screenshot({
+      path: `/tmp/df3-visual-audit/queue-pro-${width}-graphite.png`,
+    });
+
+    // Switch back to Простой cleanly
+    await page.getByRole("button", { name: "Простой", exact: true }).click();
+    await expect(page.locator(".resourceStrip")).toHaveCount(0);
+  }
+});

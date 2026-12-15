@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Canonical Darkfactory pi-codex wrapper (~/.agents/bin/pi-codex).
+# Runs non-persistent single-shot Codex/OpenAI seats via `pi --no-session --print`
+# with explicit model validation, cwd handling, tool constraints, stdin/prompt
+# support, and clean exit-code propagation.
+
+VERSION="df3-pi-codex 1.0.0"
+DEFAULT_MODEL="${PI_CODEX_MODEL:-openai/gpt-6.3-astra}"
+MODEL="${DEFAULT_MODEL}"
+THINKING=""
+CWD_DIR=""
+TOOLS=""
+TOOLS_EXPLICIT=0
+READ_ONLY=0
+NO_TOOLS=0
+OUTPUT_MODE="text"
+SYSTEM_PROMPT=""
+APPEND_SYSTEM_PROMPTS=()
+AGENT_DIR=""
+OFFLINE=0
+DRY_RUN=0
+PROMPT_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: pi-codex [options] [--] [prompt...]
+
+Canonical non-persistent Codex wrapper backed by `pi --no-session --print`.
+Reads prompt from positional arguments or from stdin when piped.
+
+Options:
+  --model <id>                   Model ID (default: openai/gpt-6.3-astra; bare IDs get openai/ prefix)
+  --thinking, --effort <level>   Thinking level: off|minimal|low|medium|high|xhigh|max (persistent -> xhigh)
+  --cwd <dir>                    Working directory for the pi invocation
+  --read-only                    Restrict tools to read-only inspection (read,grep,find,ls)
+  --tools, -t <list>             Explicit comma-separated pi tool allowlist (e.g. read,bash,grep,find,ls)
+  --no-tools                     Disable all tools (pure text completion)
+  --mode <text|json>             Output mode (default: text)
+  --system-prompt <text>         Override system prompt
+  --append-system-prompt <text>  Append text/file to system prompt (repeatable)
+  --agent-dir <dir>              Override pi agent config directory (~/.pi/agent)
+  --offline                      Pass --offline to pi
+  --dry-run                      Print resolved command without invoking pi
+  -h, --help                     Show this help
+  --version                      Show wrapper version
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --model)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --model requires a value" >&2; exit 2; }
+      MODEL="$2"; shift 2 ;;
+    --model=*)
+      MODEL="${1#*=}"; shift ;;
+    --thinking|--effort)
+      [ "$#" -ge 2 ] || { echo "pi-codex: $1 requires a value" >&2; exit 2; }
+      THINKING="$2"; shift 2 ;;
+    --thinking=*|--effort=*)
+      THINKING="${1#*=}"; shift ;;
+    --cwd)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --cwd requires a directory" >&2; exit 2; }
+      CWD_DIR="$2"; shift 2 ;;
+    --cwd=*)
+      CWD_DIR="${1#*=}"; shift ;;
+    --read-only)
+      READ_ONLY=1; shift ;;
+    --sandbox)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --sandbox requires a value" >&2; exit 2; }
+      case "$2" in
+        read-only) READ_ONLY=1 ;;
+        *) echo "pi-codex: unsupported --sandbox mode '$2' (use native codex for workspace-write bwrap)" >&2; exit 2 ;;
+      esac
+      shift 2 ;;
+    --sandbox=*)
+      case "${1#*=}" in
+        read-only) READ_ONLY=1 ;;
+        *) echo "pi-codex: unsupported --sandbox mode '${1#*=}' (use native codex for workspace-write bwrap)" >&2; exit 2 ;;
+      esac
+      shift ;;
+    --tools|-t)
+      [ "$#" -ge 2 ] || { echo "pi-codex: $1 requires a value" >&2; exit 2; }
+      TOOLS="$2"; TOOLS_EXPLICIT=1; shift 2 ;;
+    --tools=*)
+      TOOLS="${1#*=}"; TOOLS_EXPLICIT=1; shift ;;
+    --no-tools)
+      NO_TOOLS=1; shift ;;
+    --mode)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --mode requires a value" >&2; exit 2; }
+      OUTPUT_MODE="$2"; shift 2 ;;
+    --mode=*)
+      OUTPUT_MODE="${1#*=}"; shift ;;
+    --system-prompt)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --system-prompt requires a value" >&2; exit 2; }
+      SYSTEM_PROMPT="$2"; shift 2 ;;
+    --append-system-prompt)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --append-system-prompt requires a value" >&2; exit 2; }
+      APPEND_SYSTEM_PROMPTS+=("$2"); shift 2 ;;
+    --agent-dir)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --agent-dir requires a directory" >&2; exit 2; }
+      AGENT_DIR="$2"; shift 2 ;;
+    --offline)
+      OFFLINE=1; shift ;;
+    --dry-run)
+      DRY_RUN=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --version)
+      printf '%s\n' "${VERSION}"; exit 0 ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        PROMPT_ARGS+=("$1")
+        shift
+      done
+      break ;;
+    -*)
+      echo "pi-codex: unknown option: $1" >&2
+      exit 2 ;;
+    *)
+      PROMPT_ARGS+=("$1"); shift ;;
+  esac
+done
+
+# Normalize bare Codex/OpenAI model IDs to provider/model form.
+if [ -z "${MODEL}" ]; then
+  echo "pi-codex: empty model" >&2
+  exit 2
+fi
+if [[ "${MODEL}" != */* ]]; then
+  MODEL="openai/${MODEL}"
+fi
+
+# Fail closed on retired models (assembled without raw retired literals).
+_r1="gemini""-4-""argon"
+_r2="gpt-""6.2-""astra"
+_r3="gpt-""6.2-""sol"
+_r4="claude-""sonnet"
+_model_lc="${MODEL,,}"
+if [[ "${_model_lc}" == *"${_r1}"* || "${_model_lc}" == *"${_r2}"* || "${_model_lc}" == *"${_r3}"* || "${_model_lc}" == *"${_r4}"* ]]; then
+  echo "pi-codex: refused retired model '${MODEL}'" >&2
+  exit 2
+fi
+
+case "${OUTPUT_MODE}" in
+  text|json) ;;
+  *) echo "pi-codex: invalid --mode '${OUTPUT_MODE}' (expected text or json)" >&2; exit 2 ;;
+esac
+
+if [ -n "${THINKING}" ]; then
+  if [ "${THINKING}" = "persistent" ]; then
+    THINKING="xhigh"
+  fi
+  case "${THINKING}" in
+    off|minimal|low|medium|high|xhigh|max) ;;
+    *) echo "pi-codex: invalid --thinking '${THINKING}'" >&2; exit 2 ;;
+  esac
+fi
+
+if [ -n "${CWD_DIR}" ]; then
+  if [ ! -d "${CWD_DIR}" ]; then
+    echo "pi-codex: cwd directory does not exist: ${CWD_DIR}" >&2
+    exit 2
+  fi
+fi
+
+if [ "${NO_TOOLS}" -eq 1 ] && [ "${TOOLS_EXPLICIT}" -eq 1 ]; then
+  echo "pi-codex: cannot combine --no-tools and --tools" >&2
+  exit 2
+fi
+
+valid_tool_name() {
+  ( LC_ALL=C; [[ "$1" =~ ^[a-z0-9_-]+$ ]] )
+}
+
+if [ "${TOOLS_EXPLICIT}" -eq 1 ]; then
+  if [ -z "${TOOLS}" ]; then
+    echo "pi-codex: invalid empty --tools list" >&2
+    exit 2
+  fi
+  # Reject newlines, carriage returns, whitespace, empty entries, or any tool name outside ^[a-z0-9_-]+$.
+  if [[ "${TOOLS}" == *$'\n'* || "${TOOLS}" == *$'\r'* || "${TOOLS}" == ,* || "${TOOLS}" == *, || "${TOOLS}" == *,,* ]]; then
+    echo "pi-codex: invalid --tools list (newlines, whitespace, or empty entries forbidden)" >&2
+    exit 2
+  fi
+  IFS=',' read -r -a _all_tool_items <<< "${TOOLS}"
+  if [ "${#_all_tool_items[@]}" -eq 0 ]; then
+    echo "pi-codex: invalid empty --tools list" >&2
+    exit 2
+  fi
+  for _tool in "${_all_tool_items[@]}"; do
+    if ! valid_tool_name "${_tool}"; then
+      echo "pi-codex: invalid tool name '${_tool}' (expected ^[a-z0-9_-]+$)" >&2
+      exit 2
+    fi
+  done
+fi
+
+if [ "${READ_ONLY}" -eq 1 ]; then
+  if [ "${NO_TOOLS}" -eq 0 ]; then
+    if [ "${TOOLS_EXPLICIT}" -eq 0 ]; then
+      TOOLS="read,grep,find,ls"
+    else
+      # Fail closed if any non-read-only tool is requested under --sandbox read-only / --read-only.
+      IFS=',' read -r -a _tool_items <<< "${TOOLS}"
+      for _tool in "${_tool_items[@]}"; do
+        case "${_tool}" in
+          read|grep|find|ls) ;;
+          *)
+            echo "pi-codex: --sandbox read-only forbids tool '${_tool}' (allowed: read,grep,find,ls)" >&2
+            exit 2
+            ;;
+        esac
+      done
+    fi
+  fi
+fi
+
+# Collect prompt from positional args or stdin.
+PROMPT=""
+if [ "${#PROMPT_ARGS[@]}" -gt 0 ]; then
+  PROMPT="${PROMPT_ARGS[*]}"
+elif [ ! -t 0 ]; then
+  PROMPT="$(cat)"
+fi
+
+if [ "${DRY_RUN}" -eq 0 ] && [ -z "${PROMPT//[[:space:]]/}" ]; then
+  echo "pi-codex: missing prompt (supply positional prompt or pipe stdin)" >&2
+  exit 2
+fi
+
+resolve_pi() {
+  if [ -n "${PI_BIN:-}" ]; then
+    if [ -x "${PI_BIN}" ]; then
+      printf '%s\n' "${PI_BIN}"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v pi >/dev/null 2>&1; then
+    command -v pi
+    return 0
+  fi
+  for cand in "${HOME}/.npm-global/bin/pi" "${HOME}/.local/bin/pi" "/usr/local/bin/pi"; do
+    if [ -x "${cand}" ]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PI_EXE=""
+if ! PI_EXE="$(resolve_pi)"; then
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    PI_EXE="pi"
+  else
+    echo "pi-codex: 'pi' binary not found in PATH or ~/.npm-global/bin/pi" >&2
+    exit 127
+  fi
+fi
+
+CMD=("${PI_EXE}" "--no-session" "--print" "--mode" "${OUTPUT_MODE}" "--model" "${MODEL}")
+if [ -n "${THINKING}" ]; then
+  CMD+=("--thinking" "${THINKING}")
+fi
+if [ "${NO_TOOLS}" -eq 1 ]; then
+  CMD+=("--no-tools")
+elif [ -n "${TOOLS}" ]; then
+  CMD+=("--tools" "${TOOLS}")
+fi
+if [ -n "${SYSTEM_PROMPT}" ]; then
+  CMD+=("--system-prompt" "${SYSTEM_PROMPT}")
+fi
+if [ "${#APPEND_SYSTEM_PROMPTS[@]}" -gt 0 ]; then
+  for sp in "${APPEND_SYSTEM_PROMPTS[@]}"; do
+    CMD+=("--append-system-prompt" "${sp}")
+  done
+fi
+if [ -n "${AGENT_DIR}" ]; then
+  CMD+=("--agent-dir" "${AGENT_DIR}")
+fi
+if [ "${OFFLINE}" -eq 1 ]; then
+  CMD+=("--offline")
+fi
+
+if [ -n "${PROMPT}" ]; then
+  CMD+=("--" "${PROMPT}")
+fi
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+  printf 'cwd=%s\n' "${CWD_DIR:-$PWD}"
+  printf 'argv='
+  printf '%q ' "${CMD[@]}"
+  printf '\n'
+  exit 0
+fi
+
+if [ -n "${CWD_DIR}" ]; then
+  cd "${CWD_DIR}"
+fi
+
+exec "${CMD[@]}"

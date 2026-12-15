@@ -12,6 +12,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/release"
 	"df3/internal/strict"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -217,6 +218,8 @@ type Server struct {
 	Host         string
 	Write        bool
 	Now          func() time.Time
+	AuthProbe    func(time.Time) []telemetry.AuthWarning
+	MemProbe     func() (totalMiB, freeMiB int64)
 }
 
 func (s Server) now() time.Time {
@@ -368,20 +371,22 @@ type statusRelease struct {
 }
 
 type statusPayload struct {
-	OK             bool             `json:"ok"`
-	Seq            int              `json:"seq"`
-	AtMs           int64            `json:"at_ms"`
-	Writable       bool             `json:"writable"`
-	ProjectFilter  string           `json:"project_filter,omitempty"`
-	Profiles       []string         `json:"profiles,omitempty"`
-	Counts         statusCounts     `json:"counts"`
-	Projects       []statusProject  `json:"projects"`
-	ActiveRuns     []statusRun      `json:"active_runs"`
-	QueuedTasks    []statusTask     `json:"queued_tasks"`
-	OpenQuestions  []statusQuestion `json:"open_questions"`
-	RecentReleases []statusRelease  `json:"recent_releases"`
-	Quota          map[string]int   `json:"quota,omitempty"`
-	Truncated      bool             `json:"truncated,omitempty"`
+	OK             bool                    `json:"ok"`
+	Seq            int                     `json:"seq"`
+	AtMs           int64                   `json:"at_ms"`
+	Writable       bool                    `json:"writable"`
+	ProjectFilter  string                  `json:"project_filter,omitempty"`
+	Profiles       []string                `json:"profiles,omitempty"`
+	Counts         statusCounts            `json:"counts"`
+	Projects       []statusProject         `json:"projects"`
+	ActiveRuns     []statusRun             `json:"active_runs"`
+	QueuedTasks    []statusTask            `json:"queued_tasks"`
+	OpenQuestions  []statusQuestion        `json:"open_questions"`
+	RecentReleases []statusRelease         `json:"recent_releases"`
+	Quota          map[string]int          `json:"quota,omitempty"`
+	AuthWarnings   []telemetry.AuthWarning `json:"auth_warnings,omitempty"`
+	MemGuards      []telemetry.MemGuard    `json:"mem_guards,omitempty"`
+	Truncated      bool                    `json:"truncated,omitempty"`
 }
 
 func (s Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -403,7 +408,32 @@ func (s Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "book_unavailable")
 		return
 	}
-	out, err := buildStatusJSON(st, s.Write, projectFilter, s.Token)
+	now := s.now()
+	var authWarnings []telemetry.AuthWarning
+	if s.AuthProbe != nil {
+		authWarnings = s.AuthProbe(now)
+	}
+	atMs := now.UnixMilli()
+	hosts := telemetry.Latest(st, atMs)
+	if len(hosts) == 0 && s.MemProbe != nil {
+		if total, free := s.MemProbe(); total > 0 {
+			hosts = map[string]*book.Sample{"local": {Machine: "local", Total: total, Free: free, At: atMs, Online: true}}
+		}
+	}
+	var latestQueue book.Queue
+	for _, q := range st.Queues {
+		if q.At > latestQueue.At {
+			latestQueue = q
+		}
+	}
+	activeSlots := 0
+	for _, run := range st.Runs {
+		if run.End == 0 {
+			activeSlots++
+		}
+	}
+	memGuards := telemetry.EvaluateMemGuards(hosts, activeSlots, latestQueue.SlotMiB, int64(latestQueue.Free), atMs)
+	out, err := buildStatusJSON(st, s.Write, projectFilter, s.Token, authWarnings, memGuards)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "status_encode_failed")
 		return
@@ -433,7 +463,7 @@ func safeField(raw string, maxRunes int, token string) string {
 	return scrubToken(clean, token)
 }
 
-func buildStatusJSON(st book.State, writable bool, projectFilter, token string) ([]byte, error) {
+func buildStatusJSON(st book.State, writable bool, projectFilter, token string, rawAuth []telemetry.AuthWarning, rawMem []telemetry.MemGuard) ([]byte, error) {
 	matchProject := func(id string) bool {
 		return projectFilter == "" || id == projectFilter
 	}
@@ -620,6 +650,29 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string) 
 		truncated = true
 	}
 
+	var authWarnings []telemetry.AuthWarning
+	for _, w := range rawAuth {
+		w.Provider = safeField(w.Provider, 32, token)
+		w.Severity = safeField(w.Severity, 12, token)
+		w.Code = safeField(w.Code, 32, token)
+		w.Message = safeField(w.Message, 96, token)
+		if w.Provider != "" && w.Severity != "" {
+			authWarnings = append(authWarnings, w)
+		}
+	}
+	var memGuards []telemetry.MemGuard
+	for _, g := range rawMem {
+		g.Machine = safeField(g.Machine, 48, token)
+		g.Severity = safeField(g.Severity, 12, token)
+		g.Code = safeField(g.Code, 32, token)
+		g.Message = safeField(g.Message, 96, token)
+		if g.Machine != "" && g.Severity != "" {
+			memGuards = append(memGuards, g)
+		}
+	}
+	authWarnings = authWarnings[:capSlice(len(authWarnings), 4)]
+	memGuards = memGuards[:capSlice(len(memGuards), 4)]
+
 	ensureNonNil := func(p *statusPayload) {
 		if p.Projects == nil {
 			p.Projects = []statusProject{}
@@ -652,6 +705,8 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string) 
 		OpenQuestions:  openQuestions,
 		RecentReleases: recentReleases,
 		Quota:          quota,
+		AuthWarnings:   authWarnings,
+		MemGuards:      memGuards,
 		Truncated:      truncated,
 	}
 	ensureNonNil(&payload)
@@ -700,6 +755,12 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string) 
 		case len(payload.Quota) > 0:
 			keys := slices.Sorted(maps.Keys(payload.Quota))
 			delete(payload.Quota, keys[len(keys)-1])
+			return true
+		case len(payload.MemGuards) > 0:
+			payload.MemGuards = payload.MemGuards[:len(payload.MemGuards)-1]
+			return true
+		case len(payload.AuthWarnings) > 0:
+			payload.AuthWarnings = payload.AuthWarnings[:len(payload.AuthWarnings)-1]
 			return true
 		default:
 			return false

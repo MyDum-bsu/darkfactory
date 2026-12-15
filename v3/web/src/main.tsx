@@ -39,6 +39,10 @@ import {
   LogOut,
   ShieldCheck,
   AlertTriangle,
+  Clock3,
+  RefreshCw,
+  PauseCircle,
+  ShieldAlert,
 } from "lucide-react";
 import {
   list,
@@ -50,6 +54,8 @@ import {
   pickDefaultRequest,
   sortRequests,
   taskStages,
+  taskStatusSince,
+  candidateGuard,
   type State,
   type Task,
   type Mark,
@@ -159,11 +165,15 @@ type UI = {
   pro: boolean;
   project: string;
   at: number;
+  liveNow: number;
   selectedReq: string;
   setSelectedReq: (id: string) => void;
   setPage: (p: Page) => void;
   open: (id: string, opts?: { jumpToNew?: boolean }) => void;
   clock: (t: number) => string;
+  clockSec: (t: number) => string;
+  refreshNow: () => void;
+  refreshing: boolean;
   name: (id: string) => string;
   write: (path: string, body: object, opts?: WriteOpts) => Promise<void>;
   newJump: boolean;
@@ -197,7 +207,8 @@ function App() {
       Math.max(0, Date.parse(url.searchParams.get("at") ?? "") || 0),
     ),
     [playing, play] = useState(false),
-    [from, setFrom] = useState<number | "7d">(0);
+    [from, setFrom] = useState<number | "7d">(0),
+    [tickNow, setTickNow] = useState(() => Date.now());
 
   const open = (nextId: string, opts?: { jumpToNew?: boolean }) => {
     setAuthError("");
@@ -333,12 +344,33 @@ function App() {
     scrollTo(0, 0);
   }, [page]);
 
+  useEffect(() => {
+    if (at || s?.Demo) return;
+    setTickNow(Date.now());
+    const id = setInterval(() => setTickNow(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, [at, s?.Demo]);
+
+  const liveNow = at || s?.Demo ? (s?.At ?? tickNow) : Math.max(s?.At ?? 0, tickNow);
+
   const clock = (t: number) =>
       new Date(t).toLocaleTimeString("ru", {
         hour: "2-digit",
         minute: "2-digit",
         timeZone: zone,
       }),
+    clockSec = (t: number) =>
+      new Date(t).toLocaleTimeString("ru", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        timeZone: zone,
+      }),
+    refreshNow = () => {
+      go(-1);
+      setTickNow(Date.now());
+      void live.refetch();
+    },
     name = (pid: string) => {
       const p = s?.Projects?.[pid];
       return p ? `№${p.Rank}  ${p.Name}` : pid;
@@ -436,6 +468,9 @@ function App() {
 
   const showInlineAuth = !s && !mini && (at ? past : live).isError;
   const canCreate = Boolean(s?.Writable && !at && !mini);
+  const readyQueueCount = (s?.Queue ?? []).filter(
+    (q) => !q.Needs?.length && (!project || s?.Tasks?.[q.ID]?.Project === project),
+  ).length;
 
   return (
     <>
@@ -455,8 +490,20 @@ function App() {
                 aria-current={p === page ? "page" : undefined}
                 onClick={() => setPage(p)}
               >
-                <Icon />
+                <span className="navIconWrap">
+                  <Icon />
+                  {p === "queue" && readyQueueCount > 0 && (
+                    <span className="navBadge mobileOnly" aria-hidden="true">
+                      {readyQueueCount > 99 ? "99+" : readyQueueCount}
+                    </span>
+                  )}
+                </span>
                 {tabName}
+                {p === "queue" && readyQueueCount > 0 && (
+                  <span className="navBadge desktopOnly" aria-hidden="true">
+                    {readyQueueCount > 99 ? "99+" : readyQueueCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -666,11 +713,15 @@ function App() {
             pro,
             project,
             at,
+            liveNow,
             selectedReq,
             setSelectedReq,
             setPage,
             open,
             clock,
+            clockSec,
+            refreshNow,
+            refreshing: live.isFetching,
             name,
             write,
             newJump,
@@ -678,7 +729,15 @@ function App() {
         >
           <main>
             <div className="heading">
-              <h1>{tabs[page][0]}</h1>
+              <div className="headingTitle">
+                <h1>{tabs[page][0]}</h1>
+                {page === "queue" && (
+                  <span className="queueSubtitle">
+                    <Clock3 aria-hidden="true" />
+                    Время в статусе
+                  </span>
+                )}
+              </div>
               <div className="tools">
                 {canCreate && (page === "map" || page === "queue") && (
                   <button
@@ -765,7 +824,7 @@ function Transport({
   toggle: () => void;
   at: number;
 }) {
-  const { s, clock } = useUI(),
+  const { s, pro, clock, clockSec, refreshNow, refreshing } = useUI(),
     fail = marks.findLastIndex((m) =>
       ["rework", "fail", "timeout", "failure"].includes(m.Kind),
     );
@@ -788,7 +847,7 @@ function Transport({
       >
         <ChevronLeft />
       </button>
-      <code>{clock(s.At)}</code>
+      <code title={clockSec(s.At)}>{pro ? clockSec(s.At) : clock(s.At)}</code>
       <button
         type="button"
         aria-label="Вперёд"
@@ -817,11 +876,15 @@ function Transport({
       <button
         type="button"
         aria-label="Сейчас"
-        className={!at ? "green" : ""}
-        onClick={() => go(-1)}
+        className={"nowBtn" + (!at ? " green" : "")}
+        onClick={refreshNow}
       >
-        <Radio />
-        <span className="wide">Сейчас</span>
+        {!at ? (
+          <RefreshCw className={refreshing ? "spin" : ""} />
+        ) : (
+          <Radio />
+        )}
+        <span className="nowLabel">Сейчас</span>
       </button>
     </section>
   );
@@ -1099,9 +1162,20 @@ function MapView() {
 }
 
 function Queue() {
-  const { s, name, project, open, pro, clock, setSelectedReq, setPage } =
-      useUI(),
+  const {
+      s,
+      name,
+      project,
+      open,
+      pro,
+      clock,
+      clockSec,
+      liveNow,
+      setSelectedReq,
+      setPage,
+    } = useUI(),
     [help, show] = useState(false),
+    explainRef = useRef<HTMLDivElement>(null),
     rows = (s.Queue ?? []).filter(
       (r) => !project || s.Tasks?.[r.ID]?.Project === project,
     ),
@@ -1110,56 +1184,169 @@ function Queue() {
       list(s.Requests).filter((r) => !project || r.Project === project),
       list(s.Tasks),
       list(s.Runs),
-    ).slice(0, 6);
+    ).slice(0, 6),
+    authWarnings = s.auth_warnings ?? [],
+    memGuards = s.mem_guards ?? [],
+    visibleAuth = pro
+      ? authWarnings
+      : authWarnings.filter((w) => w.severity === "crit"),
+    visibleMem = pro
+      ? memGuards
+      : memGuards.filter((g) => g.severity === "crit");
+
+  useEffect(() => {
+    if (!help) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") show(false);
+    };
+    const onPointer = (e: MouseEvent) => {
+      if (
+        explainRef.current &&
+        e.target instanceof Node &&
+        !explainRef.current.contains(e.target)
+      ) {
+        show(false);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onPointer);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onPointer);
+    };
+  }, [help]);
 
   return (
     <>
-      <section className="line wrap resourceStrip">
-        <span>
-          <b>Мест · {s.Slots || "—"}</b>
-        </span>
-        <span>Свободно · {s.Free ? `${s.Free} МиБ` : "—"}</span>
-        {s.Quota && Object.keys(s.Quota).length > 0 ? (
-          Object.entries(s.Quota).map(([k, v]) => (
-            <span key={k} className="quotaChip">
-              <code>{k}</code> · <b>{v}%</b>
-            </span>
-          ))
-        ) : (
-          <span className="muted">Квота обновляется</span>
-        )}
-      </section>
+      {(visibleAuth.length > 0 || visibleMem.length > 0) && (
+        <section
+          className="guardBanner"
+          aria-label="Охранники доступа и памяти"
+        >
+          {visibleAuth.map((w) => (
+            <div
+              key={`${w.provider}-${w.code}`}
+              className={"guardBannerRow " + (w.severity === "crit" ? "red" : "amber")}
+            >
+              <ShieldAlert aria-hidden="true" />
+              <code>{w.provider}</code>
+              <span className="guardMsg">{w.message}</span>
+              {pro && w.checked_at > 0 && (
+                <code className="muted">{clockSec(w.checked_at)}</code>
+              )}
+            </div>
+          ))}
+          {visibleMem.map((g) => (
+            <div
+              key={`${g.machine}-${g.code}`}
+              className={"guardBannerRow " + (g.severity === "crit" ? "red" : "amber")}
+            >
+              <PauseCircle aria-hidden="true" />
+              <code>{g.machine}</code>
+              <span className="guardMsg">{g.message}</span>
+              {pro && g.at > 0 && (
+                <code className="muted">{clockSec(g.at)}</code>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+      {pro && (
+        <section className="line wrap resourceStrip">
+          <span>
+            <b>Мест · {s.Slots || "—"}</b>
+          </span>
+          <span>Свободно · {s.Free ? `${s.Free} МиБ` : "—"}</span>
+          {s.Quota && Object.keys(s.Quota).length > 0 ? (
+            Object.entries(s.Quota).map(([k, v]) => (
+              <span
+                key={k}
+                className={"quotaChip" + (v < 10 ? " warnChip" : "")}
+              >
+                <code>{k}</code> · <b className={v < 10 ? "red" : ""}>{v}%</b>
+              </span>
+            ))
+          ) : (
+            <span className="muted">Квота обновляется</span>
+          )}
+        </section>
+      )}
       {[false, true].map((dep) => {
         const group = rows.filter((v) => !!v.Needs?.length === dep);
         return (
-          <section key={String(dep)}>
-            <div className="line">
+          <section key={String(dep)} className="queueSection">
+            <div className="line queueHead">
               <h2>
-                {dep ? "Зависимости" : "Кандидаты на запуск"} · {group.length}
+                {dep ? "Зависимости" : "Кандидаты на запуск"}{" "}
+                <code className="queueCount">{group.length}</code>
               </h2>
               {!dep && (
-                <button
-                  type="button"
-                  aria-label="Как выбирают"
-                  onClick={() => show(!help)}
-                  aria-expanded={help}
-                >
-                  <HelpCircle />
-                  <span className="wide">Как выбирают</span>
-                </button>
+                <div className="explainWrap" ref={explainRef}>
+                  <button
+                    type="button"
+                    className="explainBtn"
+                    aria-label="Как выбирают"
+                    aria-expanded={help}
+                    aria-controls="queue-explain-popover"
+                    onClick={() => show((v) => !v)}
+                  >
+                    <HelpCircle />
+                    <span>Как выбирают</span>
+                  </button>
+                  {help && (
+                    <div
+                      id="queue-explain-popover"
+                      role="region"
+                      aria-label="Правила выбора кандидатов"
+                      className="explainPopover"
+                    >
+                      <div className="explainPopoverHead">
+                        <b>Порядок планировщика df3</b>
+                        <button
+                          type="button"
+                          aria-label="Закрыть подсказку"
+                          onClick={() => show(false)}
+                        >
+                          <X />
+                        </button>
+                      </div>
+                      <ol className="explainList">
+                        <li>
+                          <b>Восстановление</b> — задачи <code>recovery</code> с
+                          подтверждённым Book Proof отката идут первыми.
+                        </li>
+                        <li>
+                          <b>Эффективный приоритет</b> — <code>P1..P5</code> с
+                          наследованием приоритета от зависимых задач (boost).
+                        </li>
+                        <li>
+                          <b>Ранг проекта</b> — порядок <code>№1..№9</code> в
+                          портфеле.
+                        </li>
+                        <li>
+                          <b>FIFO и номер</b> — более раннее время создания и
+                          номер задачи.
+                        </li>
+                        <li>
+                          <b>Охранники запуска</b> — <code>mem-guard</code>{" "}
+                          (ОЗУ ≥ (активные + 1) × слот), лимит слотов,
+                          эксклюзивная ветка, квота провайдера ≥ 5% и
+                          независимая пара L2.
+                        </li>
+                      </ol>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-            {!dep && help && (
-              <p className="pad">
-                Сначала подтверждённое восстановление, затем приоритет с учётом
-                зависимостей, ранг проекта, время и номер. Запуск требует
-                свободной памяти, места и ветки.
-              </p>
-            )}
             {group.length ? (
               group.map((v) => {
                 const t = s.Tasks?.[v.ID];
                 if (!t) return null;
+                const since = taskStatusSince(t, s.status_since);
+                const ageMs = since > 0 ? Math.max(0, liveNow - since) : 0;
+                const guard = candidateGuard(v, s, pro);
+                const proj = s.Projects?.[t.Project];
                 return (
                   <button
                     type="button"
@@ -1167,24 +1354,66 @@ function Queue() {
                     key={t.ID}
                     onClick={() => open(t.ID)}
                   >
-                    <code>{dep ? <CornerDownRight /> : `${v.Rank}.`}</code>
-                    <span>
-                      <b>
-                        {t.ID} · {t.Title}
-                      </b>
-                      <small>{name(t.Project)}</small>
+                    <code className="queueRank">
+                      {dep ? <CornerDownRight /> : v.Rank}
+                    </code>
+                    <span className="queueBody">
+                      <span className="queueTopLine">
+                        <code className="queueId">{t.ID}</code>
+                        {v.Priority <= 2 ? (
+                          <span
+                            className={
+                              "queuePrio " + (v.Priority === 1 ? "red" : "amber")
+                            }
+                          >
+                            <Flag aria-hidden="true" />
+                            {v.Priority}
+                          </span>
+                        ) : (
+                          <span className="queuePrio muted">
+                            {pro ? `P${v.Priority}` : "—"}
+                          </span>
+                        )}
+                        {v.Recovery && (
+                          <span className="queueTag amber">Восстановление</span>
+                        )}
+                        {v.Boost && (
+                          <span className="queueTag amber">
+                            Поднята для {v.Boost}
+                          </span>
+                        )}
+                        <span className="queueProj">
+                          {name(t.Project)}
+                          <ChevronRight aria-hidden="true" />
+                        </span>
+                      </span>
+                      <strong className="queueTitle">{t.Title}</strong>
+                      {dep && v.Needs?.length ? (
+                        <span className="guardBadge warn">
+                          <CornerDownRight aria-hidden="true" />
+                          <span>← {v.Needs.join(", ")}</span>
+                        </span>
+                      ) : guard ? (
+                        <span className={"guardBadge " + guard.severity}>
+                          <PauseCircle aria-hidden="true" />
+                          <span>{guard.text}</span>
+                        </span>
+                      ) : null}
+                      <span className="queueFoot">
+                        <span className="statusAge">
+                          <Clock3 aria-hidden="true" />
+                          {dur(ageMs)}
+                        </span>
+                        {pro && (
+                          <span className="queueProMeta">
+                            <code>P{v.Priority}</code>
+                            {proj ? ` · ранг №${proj.Rank}` : ""}
+                            {t.Profile ? ` · ${t.Profile}` : ""}
+                            {since > 0 ? ` · с ${clockSec(since)}` : ""}
+                          </span>
+                        )}
+                      </span>
                     </span>
-                    <span className="amber">
-                      {dep
-                        ? "← " + v.Needs?.join(", ")
-                        : v.Recovery
-                          ? "Восстановление"
-                          : v.Boost
-                            ? "Поднята для " + v.Boost
-                            : label(v.Blocked)}
-                    </span>
-                    <code>P{v.Priority}</code>
-                    <ChevronRight />
                   </button>
                 );
               })

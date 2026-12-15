@@ -1,0 +1,21 @@
+[Unit]
+Description=Darkfactory v3 Live Observatory (authenticated loopback Book API + live meter on 127.0.0.1:7313)
+After=df3-daemon.service network-online.target
+Conflicts=df3-shadow-serve.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.local/state/df3-live/serve.env
+ExecStart=%h/.local/bin/df3 serve --book %h/.local/state/df3-live/book.db --addr 127.0.0.1:7313 --write --meter-keys-file %h/.config/df3/meter-keys.json
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=15
+NoNewPrivileges=true
+StandardOutput=append:%h/.local/state/df3-live/serve.log
+StandardError=append:%h/.local/state/df3-live/serve.log
+
+[Install]
+WantedBy=default.target

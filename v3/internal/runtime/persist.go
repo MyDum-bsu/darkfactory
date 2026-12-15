@@ -3,6 +3,9 @@ package runtime
 import (
 	"df3/internal/book"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +18,156 @@ const (
 	// AgyModeHeadlessPersist spawns `agy-persist run` for unattended batch/overnight
 	// profiles or automatic wave-rotation fallback on context rot/quota.
 	AgyModeHeadlessPersist = "headless_persist"
+
+	// CodexBackendCodex always uses native `codex` CLI + Linux bwrap sandbox.
+	CodexBackendCodex = "codex"
+	// CodexBackendPi routes eligible non-persistent Codex seats through `pi-codex`
+	// while preserving native `codex` + bwrap whenever persistent Codex or strict
+	// workspace-write sandboxing is required.
+	CodexBackendPi = "pi"
+	// CodexBackendAuto automatically routes non-persistent Codex seats through
+	// `pi-codex` when available and falls back to native `codex` + bwrap otherwise.
+	CodexBackendAuto = "auto"
+
+	// CodexModePi marks Herdr terminal launches routed through `pi-codex`.
+	CodexModePi = "pi-codex"
 )
+
+// ValidCodexBackend reports whether mode is empty or a supported Codex backend policy.
+func ValidCodexBackend(mode string) bool {
+	return mode == "" || mode == CodexBackendCodex || mode == CodexBackendPi || mode == CodexBackendAuto
+}
+
+// RequiresNativeCodex reports whether j requires full native `codex` CLI + Linux
+// bwrap workspace-write sandboxing instead of single-shot `pi-codex`.
+// Without confirmed external isolation (cfg.ExternalSandbox == true), NEVER route
+// hardened profile seats OR any workspace-write seat onto `pi-codex`.
+func RequiresNativeCodex(j Job, cfg Interactive) bool {
+	if j.Effort == "persistent" {
+		return true
+	}
+	if !cfg.ExternalSandbox {
+		if j.Profile == book.ProfileHardened {
+			return true
+		}
+		if !j.ReadOnly || j.Role == "worker" {
+			return true
+		}
+	}
+	if j.Role == "worker" && (j.ScopeMode == "strict" || j.Profile == book.ProfileHardened || j.Profile == book.ProfileResearch) {
+		return true
+	}
+	return false
+}
+
+// IsAutoPiCodexEligible reports whether j is a non-persistent Codex seat eligible
+// for automatic routing through `pi-codex` under `codex_backend: "auto"`.
+func IsAutoPiCodexEligible(j Job, cfg Interactive) bool {
+	if RequiresNativeCodex(j, cfg) {
+		return false
+	}
+	if j.ReadOnly {
+		return true
+	}
+	return cfg.ExternalSandbox && j.Profile == book.ProfileQuick && j.ScopeMode != "strict"
+}
+
+func validExecName(bin string) bool {
+	return bin == "" || !strings.ContainsAny(bin, "\x00\n\r\t ")
+}
+
+// ResolvePiCodexBin locates an executable `pi-codex` wrapper binary.
+func ResolvePiCodexBin(configured string) (string, bool) {
+	bin := strings.TrimSpace(configured)
+	if !validExecName(bin) {
+		return "", false
+	}
+	checkFile := func(p string) bool {
+		st, err := os.Stat(p)
+		return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
+	}
+	if bin != "" {
+		if filepath.IsAbs(bin) {
+			if checkFile(bin) {
+				return bin, true
+			}
+			return "", false
+		}
+		if found, err := exec.LookPath(bin); err == nil {
+			return found, true
+		}
+		return "", false
+	}
+	if found, err := exec.LookPath("pi-codex"); err == nil {
+		return found, true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cand := filepath.Join(home, ".agents", "bin", "pi-codex")
+		if checkFile(cand) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// ResolveCodexBackend decides whether a Codex-provider job routes through `pi-codex`
+// or preserves native `codex` CLI + Linux bwrap sandbox, enforcing fail-closed validation.
+func ResolveCodexBackend(j Job, cfg Interactive) (usePi bool, piBin string, err error) {
+	if !ValidCodexBackend(j.CodexBackend) || !ValidCodexBackend(cfg.CodexBackend) || !validExecName(cfg.PiCodexBin) {
+		return false, "", book.ErrDenied
+	}
+	policy := cfg.CodexBackend
+	explicitJob := false
+	if j.CodexBackend != "" {
+		policy = j.CodexBackend
+		explicitJob = true
+	}
+	if policy == "" {
+		policy = CodexBackendCodex
+	}
+	switch policy {
+	case CodexBackendCodex:
+		return false, "", nil
+	case CodexBackendPi:
+		if RequiresNativeCodex(j, cfg) {
+			if explicitJob {
+				return false, "", book.ErrDenied
+			}
+			return false, "", nil
+		}
+		resolved, ok := ResolvePiCodexBin(cfg.PiCodexBin)
+		if !ok {
+			return false, "", book.ErrDenied
+		}
+		return true, resolved, nil
+	case CodexBackendAuto:
+		if !IsAutoPiCodexEligible(j, cfg) {
+			return false, "", nil
+		}
+		resolved, ok := ResolvePiCodexBin(cfg.PiCodexBin)
+		if !ok {
+			return false, "", nil
+		}
+		return true, resolved, nil
+	default:
+		return false, "", book.ErrDenied
+	}
+}
+
+func buildPiCodexArgv(bin string, j Job, effort, prompt string) []string {
+	argv := []string{
+		bin,
+		"--model", j.Seat.Family + "/" + j.Seat.Model,
+		"--thinking", effort,
+		"--cwd", j.Tree,
+	}
+	if j.ReadOnly {
+		// Strictly read-only inspection tools ONLY (ZERO bash, edit, write!).
+		argv = append(argv, "--sandbox", "read-only", "--tools", "read,grep,find,ls")
+	}
+	argv = append(argv, "--", prompt)
+	return argv
+}
 
 const (
 	defaultWaveTimeoutSeconds = 3600  // 60m
