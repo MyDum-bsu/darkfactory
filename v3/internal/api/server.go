@@ -30,6 +30,7 @@ type Server struct {
 	Host, Secret, Token string
 	MiniOrigin          string
 	PublicOrigin        string
+	TailscaleOwner      string
 	Owner               int64
 	Keys                map[string]string
 	Write, MiniOnly     bool
@@ -344,6 +345,12 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := len(s.Secret) >= 32 && hmac.Equal([]byte(auth), []byte("Bearer "+s.Secret))
+	if !owner && !mini && hasPublic && reqPublicHostOK && reqPublicHost == publicHost && strings.TrimSpace(s.TailscaleOwner) != "" {
+		tsVals := r.Header.Values("Tailscale-User-Login")
+		if len(tsVals) == 1 && strings.EqualFold(strings.TrimSpace(tsVals[0]), strings.TrimSpace(s.TailscaleOwner)) {
+			owner = true
+		}
+	}
 	if mini && (!strings.HasPrefix(auth, "tma ") || !telegram.Init(strings.TrimPrefix(auth, "tma "), s.Token, s.Owner, time.Now().Unix())) {
 		deny()
 		return

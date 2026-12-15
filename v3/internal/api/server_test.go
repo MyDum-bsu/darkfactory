@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -648,5 +649,71 @@ func TestSecFetchSiteMultiValueAndMultiHeader(t *testing.T) {
 				t.Fatalf("got %d, want %d (body=%q)", w.Code, tc.wantCode, w.Body.String())
 			}
 		})
+	}
+}
+
+
+func TestTailscaleOwnerAuthOverPublicOrigin(t *testing.T) {
+	dir := t.TempDir(); _ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	srv := Server{
+		Host:           "127.0.0.1:7313",
+		PublicOrigin:   "https://worker.example.ts.net:7313",
+		TailscaleOwner: "owner@example.test",
+		Live:           live,
+		Write:          true,
+		Secret:         "0123456789abcdef0123456789abcdef",
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	req.Host = "worker.example.ts.net:7313"
+	req.Header.Set("Tailscale-User-Login", "Owner@Example.Test")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 with matching Tailscale-User-Login, got %d", w.Code)
+	}
+
+	reqWrong := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	reqWrong.Host = "worker.example.ts.net:7313"
+	reqWrong.Header.Set("Tailscale-User-Login", "stranger@example.test")
+	wWrong := httptest.NewRecorder()
+	srv.ServeHTTP(wWrong, reqWrong)
+	if wWrong.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong Tailscale user, got %d", wWrong.Code)
+	}
+
+	reqMulti := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	reqMulti.Host = "worker.example.ts.net:7313"
+	reqMulti.Header.Add("Tailscale-User-Login", "owner@example.test")
+	reqMulti.Header.Add("Tailscale-User-Login", "owner@example.test")
+	wMulti := httptest.NewRecorder()
+	srv.ServeHTTP(wMulti, reqMulti)
+	if wMulti.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for multi-header Tailscale-User-Login, got %d", wMulti.Code)
+	}
+
+	reqLoop := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	reqLoop.Host = "127.0.0.1:7313"
+	reqLoop.Header.Set("Tailscale-User-Login", "owner@example.test")
+	wLoop := httptest.NewRecorder()
+	srv.ServeHTTP(wLoop, reqLoop)
+	if wLoop.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on loopback Host without Bearer, got %d", wLoop.Code)
+	}
+
+	reqCS := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	reqCS.Host = "worker.example.ts.net:7313"
+	reqCS.Header.Set("Tailscale-User-Login", "owner@example.test")
+	reqCS.Header.Set("Sec-Fetch-Site", "cross-site")
+	wCS := httptest.NewRecorder()
+	srv.ServeHTTP(wCS, reqCS)
+	if wCS.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site /api/state, got %d", wCS.Code)
 	}
 }

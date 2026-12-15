@@ -115,6 +115,7 @@ From the assigned Herdr worktree
 	mini := f.Bool("mini-only", false, "dedicated public router")
 	miniOrigin := f.String("mini-origin", os.Getenv("DF3_MINI_ORIGIN"), "public HTTPS origin for /miniapp/ only")
 	publicOrigin := f.String("public-origin", os.Getenv("DF3_PUBLIC_ORIGIN"), "public HTTPS origin for Tailscale Serve proxy")
+	tailscaleOwner := f.String("tailscale-owner", os.Getenv("DF3_TAILSCALE_OWNER"), "trusted Tailscale-User-Login identity behind loopback Tailscale Serve")
 	dry := f.Bool("dry-run", false, "no writes")
 	board := f.Bool("board", false, "read open Board tasks")
 	config := f.String("config", "", "enrollment file")
@@ -316,7 +317,7 @@ From the assigned Herdr worktree
 			return fault.New("PUBLIC_ORIGIN", "Set --public-origin or DF3_PUBLIC_ORIGIN to https://host with an optional port and no path")
 		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
-		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin, PublicOrigin: *publicOrigin}
+		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin, PublicOrigin: *publicOrigin, TailscaleOwner: *tailscaleOwner}
 		if *write {
 			keysPath := *meterKeysFile
 			if keysPath == "" {
