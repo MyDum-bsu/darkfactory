@@ -377,3 +377,124 @@ test("HTTPS direct mode, UI click handlers for composer & 1-click answer, and ex
   assert.ok(host.actions.some(([a, p]) => a === "layout.hide" && p.id === "panel"));
   assert.ok(host.actions.some(([a, p]) => a === "tab.new" && p.mod === "factory-map" && p.props?.expanded === true));
 });
+
+test("strict GPUI render contract: all 4 tabs, composer, offline, light/dark, and NeedsYou use valid hex colors and svg(path)", async () => {
+  const mainUrl = new URL("./app/mods/factory-map/main.js", import.meta.url);
+  const wsUrl = new URL("./app/mods/factory-map/workspace.js", import.meta.url);
+  const src = await readFile(mainUrl, "utf8");
+  assert.doesNotMatch(src, /svg\(\)\.path\(/, "gpui-kit svg() takes path as argument, not .path()");
+  assert.doesNotMatch(src, /\.(?:bg|text_color|border_color)\([^)]*["'`]transparent["'`]/, "gpui-kit rejects CSS color name transparent; use #00000000");
+
+  const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+  const LEN_RE = /^-?\d+(?:\.\d+)?(?:px|rem|%)$/;
+  const ALLOWED_EL_METHODS = new Set([
+    "id", "bg", "text_color", "border_color", "border_1", "border_b_1", "border_t_1",
+    "rounded_md", "rounded_lg", "rounded_full", "rounded",
+    "p_1", "p_2", "p_3", "p_4", "px_1", "px_2", "px_3", "px_4", "py_1", "py_2", "py_3", "py", "px", "p", "pt", "pb", "pl", "pr",
+    "m", "mx", "my", "mt", "mb", "ml", "mr",
+    "gap_1", "gap_2", "gap_3", "gap_4", "gap",
+    "w", "h", "w_full", "h_full", "size", "size_full", "min_w", "min_h", "min_w_0", "min_h_0", "max_w", "max_h",
+    "flex", "flex_1", "flex_col", "flex_row", "flex_wrap", "shrink_0", "items_center", "items_start", "items_end", "justify_between", "justify_center",
+    "text_xs", "text_sm", "text_base", "text_lg", "text_center", "text_left", "text_right", "font_semibold", "font_bold", "font_medium", "truncate",
+    "cursor_pointer", "overflow_y_scroll", "overflow_x_hidden", "overflow_hidden",
+    "on_click", "child", "children", "when", "hover", "relative", "absolute",
+  ]);
+  const makeEl = (tag) => new Proxy({}, {
+    get(_target, prop) {
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      if (!ALLOWED_EL_METHODS.has(String(prop))) {
+        throw new Error(`unknown GPUI element method .${String(prop)}() on <${tag}>`);
+      }
+      return (...args) => {
+        if (prop === "bg" || prop === "text_color" || prop === "border_color") {
+          const c = args[0];
+          if (typeof c !== "string" || !HEX_RE.test(c)) {
+            throw new Error(`invalid GPUI color in .${String(prop)}(${JSON.stringify(c)})`);
+          }
+        }
+        if (prop === "w" || prop === "h" || prop === "size") {
+          const v = args[0];
+          if (typeof v !== "number" && (typeof v !== "string" || (v !== "auto" && !LEN_RE.test(v)))) {
+            throw new Error(`invalid GPUI length in .${String(prop)}(${JSON.stringify(v)})`);
+          }
+        }
+        if (prop === "py" || prop === "px" || prop === "p") {
+          const v = args[0];
+          if (typeof v !== "number" && (typeof v !== "string" || !LEN_RE.test(v))) {
+            throw new Error(`invalid GPUI DefiniteLength in .${String(prop)}(${JSON.stringify(v)})`);
+          }
+        }
+        if (prop === "when") {
+          if (args[0] && typeof args[1] === "function") return args[1](makeEl(tag));
+          return makeEl(tag);
+        }
+        return makeEl(tag);
+      };
+    },
+  });
+
+  let darkMode = true;
+  const strictKit = {
+    View: class {},
+    div: () => makeEl("div"),
+    svg: (p) => {
+      if (typeof p !== "string" || !p.trim()) throw new Error("svg(path) requires non-empty path string");
+      return makeEl("svg");
+    },
+  };
+  const strictBase = {
+    h_flex: () => makeEl("h_flex"),
+    v_flex: () => makeEl("v_flex"),
+    Textarea: { new: () => makeEl("Textarea") },
+    TextareaState: { new: () => ({ text: () => "", set_text: () => {} }) },
+  };
+  const strictHerdr = {
+    checking: () => false,
+    exec: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    focused: () => null,
+    machines: () => [],
+    notify: () => {},
+    panes: () => [],
+    props: () => ({}),
+    run: () => null,
+    settings: () => ({ dark: darkMode }),
+    shared: () => null,
+    spaces: () => [],
+    terminals: () => [],
+  };
+  const stripped = src
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-kit";/m, "const { View, div, svg } = __kit;")
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-base";/m, "const { h_flex, v_flex, Textarea, TextareaState } = __base;")
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"herdr";/m, "const { checking, exec, focused, machines, notify, panes, props, run, settings, shared, spaces, terminals } = __herdr;")
+    .replace(/^import\s+(\{[\s\S]*?\})\s+from\s+"\.\/workspace\.js";/m, "const $1 = __ws;")
+    .replace(/export async function fetchLiveDf3State/g, "async function fetchLiveDf3State")
+    .replace(/export default class FactoryMap/, "class FactoryMap");
+  const ws = await import(wsUrl.href);
+  const FactoryMap = new Function("__kit", "__base", "__herdr", "__ws", `${stripped}\nreturn FactoryMap;`)(strictKit, strictBase, strictHerdr, ws);
+  const view = new FactoryMap();
+  view.init({}, { notify() {}, spawn() {} });
+
+  for (const dark of [true, false]) {
+    darkMode = dark;
+    view.state = null;
+    for (const tab of ["schema", "queue", "machines", "book"]) {
+      view.tab = tab;
+      view.render({ notify() {} });
+    }
+    view.state = ws.normalizeDf3State({
+      requests: [{ id: "R5", project: "lh-interview-coach", status: "active", profile: "feature", title: "Coach v2" }],
+      tasks: [{ id: "T10", request: "R5", project: "lh-interview-coach", role: "worker", status: "running", title: "Eval", priority: 1, deps: [] }],
+      runs: [{ id: "df3-abc", task: "T10", role: "worker", provider: "agy", status: "running" }],
+      hosts: [{ machine: "cloud-worker", role: "worker", online: true, free_mib: 28000, total_mib: 32000, cpu: 12, disk: 40 }],
+      quota: { "agy/gemini-4-neon": 70, "codex/gpt-6.3-astra": 99 },
+      probes: { agy: { state: "observed" }, codex: { state: "observed" } },
+      open_questions: [{ id: "Q1", task: "T10", project: "lh-interview-coach", kind: "red_stop", sha: "deadbeef", text: "Test", options: [{ text: "Pause", recommended: true }] }],
+      proofs: [{ id: "P1", task: "T03", sha: "3f2313cb", accepted: true, checks: 1 }],
+    }, "api_local");
+    view.composerOpen = true;
+    for (const tab of ["schema", "queue", "machines", "book"]) {
+      view.tab = tab;
+      view.render({ notify() {} });
+    }
+  }
+});
