@@ -4,7 +4,7 @@
 //   - Sessions: Live Fleet Agent Sessions
 //
 // Keeps all 0-PII placeholders (__DF_SNAPSHOT_URL__, __DF_CONTROL_ROOM_URL__,
-// __DF_WORKER_HOME__, and __DF3_WEB_URL__ in df3-model.js) intact.
+// __DF_WORKER_HOME__, and __DF_DF3_WEB_URL__ in df3-model.js) intact.
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";

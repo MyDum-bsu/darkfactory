@@ -433,3 +433,220 @@ func TestPublicOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicOriginCanonicalization(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	secret := rand.Text() + rand.Text()
+	baseApp := Server{
+		Host:   "127.0.0.1:7313",
+		Live:   b,
+		Write:  true,
+		Secret: secret,
+		Assets: fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>df3</title>")}},
+	}
+
+	for _, tc := range []struct {
+		name         string
+		publicOrigin string
+		reqHost      string
+		reqOrigin    string
+		wantCode     int
+	}{
+		{
+			name:         "uppercase DNS + explicit :443 matches normalized browser Host/Origin",
+			publicOrigin: "https://Worker.Example.TEST:443",
+			reqHost:      "worker.example.test",
+			reqOrigin:    "https://worker.example.test",
+			wantCode:     http.StatusOK,
+		},
+		{
+			name:         "lowercase DNS without port matches incoming uppercase Host/Origin with :443",
+			publicOrigin: "https://worker.example.test",
+			reqHost:      "WORKER.EXAMPLE.TEST:443",
+			reqOrigin:    "https://WORKER.EXAMPLE.TEST:443",
+			wantCode:     http.StatusOK,
+		},
+		{
+			name:         "uppercase DNS with custom port matches lowercase browser Host/Origin",
+			publicOrigin: "https://Worker.Example.TEST:7313",
+			reqHost:      "worker.example.test:7313",
+			reqOrigin:    "https://worker.example.test:7313",
+			wantCode:     http.StatusOK,
+		},
+		{
+			name:         "uncompressed uppercase IPv6 + :443 matches compressed browser Host/Origin",
+			publicOrigin: "https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:443",
+			reqHost:      "[2001:db8::1]",
+			reqOrigin:    "https://[2001:db8::1]",
+			wantCode:     http.StatusOK,
+		},
+		{
+			name:         "uncompressed IPv6 with custom port matches compressed browser Host/Origin",
+			publicOrigin: "https://[FD7A:115C:A1E0:0000:0000:0000:0000:0001]:7313",
+			reqHost:      "[fd7a:115c:a1e0::1]:7313",
+			reqOrigin:    "https://[fd7a:115c:a1e0::1]:7313",
+			wantCode:     http.StatusOK,
+		},
+		{
+			name:         "mismatched port still denied",
+			publicOrigin: "https://Worker.Example.TEST:443",
+			reqHost:      "worker.example.test:7313",
+			reqOrigin:    "https://worker.example.test:7313",
+			wantCode:     http.StatusForbidden,
+		},
+		{
+			name:         "cleartext http Origin still denied",
+			publicOrigin: "https://Worker.Example.TEST:443",
+			reqHost:      "worker.example.test",
+			reqOrigin:    "http://worker.example.test",
+			wantCode:     http.StatusForbidden,
+		},
+		{
+			name:         "different IPv6 address denied",
+			publicOrigin: "https://[2001:0db8::1]:443",
+			reqHost:      "[2001:db8::2]",
+			reqOrigin:    "https://[2001:db8::2]",
+			wantCode:     http.StatusForbidden,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := baseApp
+			app.PublicOrigin = tc.publicOrigin
+			r := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+			r.Host = tc.reqHost
+			r.Header.Set("Origin", tc.reqOrigin)
+			r.Header.Set("Authorization", "Bearer "+secret)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, r)
+			if w.Code != tc.wantCode {
+				t.Fatalf("got %d, want %d (body=%q)", w.Code, tc.wantCode, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestSecFetchSiteMultiValueAndMultiHeader(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	const publicHost = "worker.example.test:7313"
+	const publicOrigin = "https://" + publicHost
+	secret := rand.Text() + rand.Text()
+	app := Server{
+		Host:         "127.0.0.1:7313",
+		PublicOrigin: publicOrigin,
+		Live:         b,
+		Write:        true,
+		Secret:       secret,
+		Assets:       fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>df3</title>")}},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		method   string
+		path     string
+		sites    []string
+		mode     string
+		dest     string
+		wantCode int
+	}{
+		{
+			name:     "comma-joined same-origin, cross-site denied on /api/state",
+			method:   http.MethodGet,
+			path:     "/api/state?mode=live",
+			sites:    []string{"same-origin, cross-site"},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "comma-joined uppercase CROSS-SITE denied on /api/state",
+			method:   http.MethodGet,
+			path:     "/api/state?mode=live",
+			sites:    []string{"same-site, CROSS-SITE"},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "multi-header Sec-Fetch-Site denied on /api/state",
+			method:   http.MethodGet,
+			path:     "/api/state?mode=live",
+			sites:    []string{"same-origin", "cross-site"},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "duplicate same-origin Sec-Fetch-Site headers denied on /api/state",
+			method:   http.MethodGet,
+			path:     "/api/state?mode=live",
+			sites:    []string{"same-origin", "same-origin"},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "multi-header Sec-Fetch-Site denied even on GET / navigate",
+			method:   http.MethodGet,
+			path:     "/",
+			sites:    []string{"same-origin", "cross-site"},
+			mode:     "navigate",
+			dest:     "document",
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "comma-joined cross-site denied on GET / non-navigate",
+			method:   http.MethodGet,
+			path:     "/",
+			sites:    []string{"same-origin, cross-site"},
+			mode:     "cors",
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "comma-joined cross-site denied on GET / iframe dest",
+			method:   http.MethodGet,
+			path:     "/",
+			sites:    []string{"same-origin, cross-site"},
+			mode:     "navigate",
+			dest:     "document, iframe",
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "comma-joined cross-site allowed ONLY on safe top-level GET / navigate document",
+			method:   http.MethodGet,
+			path:     "/",
+			sites:    []string{"same-origin, cross-site"},
+			mode:     "navigate",
+			dest:     "document",
+			wantCode: http.StatusOK,
+		},
+		{
+			name:     "single same-origin allowed on /api/state with bearer",
+			method:   http.MethodGet,
+			path:     "/api/state?mode=live",
+			sites:    []string{"same-origin"},
+			wantCode: http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			r.Host = publicHost
+			r.Header.Set("Origin", publicOrigin)
+			r.Header.Set("Authorization", "Bearer "+secret)
+			for _, site := range tc.sites {
+				r.Header.Add("Sec-Fetch-Site", site)
+			}
+			if tc.mode != "" {
+				r.Header.Set("Sec-Fetch-Mode", tc.mode)
+			}
+			if tc.dest != "" {
+				r.Header.Set("Sec-Fetch-Dest", tc.dest)
+			}
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, r)
+			if w.Code != tc.wantCode {
+				t.Fatalf("got %d, want %d (body=%q)", w.Code, tc.wantCode, w.Body.String())
+			}
+		})
+	}
+}

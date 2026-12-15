@@ -1,7 +1,7 @@
 // Pure df3 domain model, state normalization, DAG layout, and POSIX sh helpers
 // for the unified Herdr Factory Map panel. Zero PII / zero hardcoded hostnames.
 
-export const DF3_WEB_URL = "__DF3_WEB_URL__";
+export const DF3_WEB_URL = "__DF_DF3_WEB_URL__";
 export const DF3_LOCAL_API_URL = "http://127.0.0.1:7313/api/state?mode=live";
 export const DF3_LOCAL_ANSWER_URL = "http://127.0.0.1:7313/api/answer?mode=live";
 export const DF3_BOOK_REL = ".local/state/df3-live/book.db";
@@ -10,7 +10,13 @@ export const DF3_BIN_REL = ".local/bin/df3";
 
 export function isExpandedUrl(value) {
   const s = String(value ?? "").trim();
-  return /^https?:\/\/[^/\s]+/i.test(s) && !s.includes("__DF");
+  if (!/^https:\/\/[^/\s]+/i.test(s) || s.includes("__DF")) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol === "https:" && Boolean(u.hostname) && !u.username && !u.password;
+  } catch {
+    return false;
+  }
 }
 
 export function joinDf3Url(baseUrl, suffix = "/") {
@@ -597,7 +603,7 @@ export function findHerdrTargetForTask(task, state, liveSpaces = [], liveTermina
   return null;
 }
 
-export function buildRequestCommandArgs({ project, profile, text, outcome, bookPath }) {
+export function normalizeRequestParams({ project, profile, text, outcome, bookPath }) {
   const proj = String(project ?? "").trim();
   const prof = String(profile ?? "feature").trim() || "feature";
   const cleanText = sanitizeText(text, 2000);
@@ -606,19 +612,30 @@ export function buildRequestCommandArgs({ project, profile, text, outcome, bookP
   if (!PROFILES.includes(prof)) throw new Error("invalid profile");
   if (!cleanText) throw new Error("text required");
   if (!cleanOutcome) throw new Error("outcome required");
+  return {
+    project: proj,
+    profile: prof,
+    text: cleanText,
+    outcome: cleanOutcome,
+    bookPath: bookPath || DF3_BOOK_REL,
+  };
+}
+
+export function buildRequestCommandArgs(params) {
+  const req = normalizeRequestParams(params);
   return [
     "request",
     "--write",
     "--book",
-    bookPath || DF3_BOOK_REL,
+    req.bookPath,
     "--project",
-    proj,
+    req.project,
     "--profile",
-    prof,
+    req.profile,
     "--text",
-    cleanText,
+    req.text,
     "--outcome",
-    cleanOutcome,
+    req.outcome,
   ];
 }
 

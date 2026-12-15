@@ -29,7 +29,9 @@ import {
   dagLayers,
   findHerdrTargetForTask,
   groupByProject,
+  isExpandedUrl,
   normalizeDf3State,
+  normalizeRequestParams,
   pickActiveRequest,
 } from "./app/mods/factory-map/workspace.js";
 
@@ -397,10 +399,11 @@ test("0-PII, 0-tailnet-hostname, 0-secret, and GPUI static hygiene across factor
     "__DF_SNAPSHOT_URL__",
     "__DF_CONTROL_ROOM_URL__",
     "__DF_WORKER_HOME__",
-    "__DF3_WEB_URL__",
+    "__DF_DF3_WEB_URL__",
   ]) {
     assert.equal(allFm.includes(requiredPlaceholder), true, `missing required 0-PII placeholder ${requiredPlaceholder}`);
   }
+  assert.equal(allFm.includes("__DF3_WEB_URL__"), false, "legacy unexpandable __DF3_WEB_URL__ placeholder must not remain");
 
   // Also scan tracked files under v3/ for personal emails or real tailnet hostnames.
   const trackedV3 = execFileSync("git", ["-C", repoRoot, "ls-files", "v3/"], { encoding: "utf8" })
@@ -471,6 +474,72 @@ test("fetchLiveDf3State tries loopback /api/state first, falls back to df3 statu
   assert.equal(httpsState.source, "api_https");
   assert.equal(gotUrl, "https://worker.example.test:7313/api/state?mode=live");
   assert.equal(gotAuth, "Bearer secret-owner-key-32-chars-minimum-value");
+});
+
+test("isExpandedUrl, fetchLiveDf3State, answerQuestion, and resolveDf3WebUrl strictly reject cleartext http:// URLs", async (t) => {
+  resetHost();
+  for (const good of [
+    "https://worker.example.test:7313",
+    "https://worker.example.test/",
+    "HTTPS://WORKER.EXAMPLE.TEST:8443",
+  ]) {
+    assert.equal(isExpandedUrl(good), true, `expected HTTPS URL accepted: ${good}`);
+  }
+  for (const bad of [
+    "",
+    "__DF_DF3_WEB_URL__",
+    "http://worker.example.test:7313",
+    "HTTP://worker.example.test:7313",
+    "http://127.0.0.1:7313",
+    "javascript:alert(1)",
+    "https://user:pass@worker.example.test:7313",
+    "https://",
+  ]) {
+    assert.equal(isExpandedUrl(bad), false, `expected non-HTTPS/unsafe URL rejected: ${bad}`);
+  }
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+  let fetchCalled = false;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    throw new Error("must never send Bearer over cleartext HTTP");
+  };
+
+  const execLog = [];
+  host.execImpl = async (_cmd, args) => {
+    execLog.push(args);
+    if (args[1]?.includes("DF3_PUBLIC_ORIGIN")) {
+      return { code: 0, stdout: "http://insecure.example.test:7313\n", stderr: "" };
+    }
+    if (args[1]?.includes("/api/answer")) {
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    return { code: 0, stdout: JSON.stringify(LIVE_API_STATE_JSON), stderr: "" };
+  };
+
+  // fetchLiveDf3State must refuse http:// and never leak Bearer to globalThis.fetch
+  const fallbackState = await fetchLiveDf3State({
+    ownerKey: "secret-owner-key-32-chars-minimum-value",
+    webUrl: "http://worker.example.test:7313",
+  });
+  assert.equal(fetchCalled, false, "fetch must never be called with cleartext http:// URL");
+  assert.equal(fallbackState.source, "api_local");
+
+  // answerQuestion must also refuse http:// and route over cloud-worker loopback instead
+  const view = new FactoryMap();
+  view.init();
+  view.df3.ownerKey = "secret-owner-key-32-chars-minimum-value";
+  view.df3.webUrl = "http://worker.example.test:7313";
+  view.df3.state = normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
+  const okAns = await view.df3.answerQuestion(view.df3.state.openQuestions[0], 0, "Подтвердить push и deploy");
+  assert.equal(okAns, true);
+  assert.equal(fetchCalled, false, "answerQuestion must never POST Bearer over cleartext http://");
+  assert.ok(execLog.some((args) => args[1]?.includes("127.0.0.1:7313/api/answer")));
+
+  // resolveDf3WebUrl must reject both explicit http:// and http:// from serve.env
+  const resolved = await resolveDf3WebUrl({ webUrl: "http://worker.example.test:7313" });
+  assert.equal(resolved, null);
 });
 
 test("unified panel defaults to Usage, shows [Usage | df3 | Sessions] + Web ↗, and renders all views cleanly", async () => {
@@ -550,8 +619,8 @@ test("unified panel defaults to Usage, shows [Usage | df3 | Sessions] + Web ↗,
   assert.ok(byId(bookTree, "answer-Q1-0"));
   assert.ok(byId(bookTree, "answer-Q1-1"));
 
-  // Web ↗ button: resolves DF3_PUBLIC_ORIGIN from serve.env when __DF3_WEB_URL__ is unexpanded
-  assert.equal(DF3_WEB_URL, "__DF3_WEB_URL__");
+  // Web ↗ button: resolves DF3_PUBLIC_ORIGIN from serve.env when __DF_DF3_WEB_URL__ is unexpanded
+  assert.equal(DF3_WEB_URL, "__DF_DF3_WEB_URL__");
   host.execImpl = async (_cmd, args) => {
     if (args[1]?.includes("DF3_PUBLIC_ORIGIN")) {
       return { code: 0, stdout: "https://worker.example.test:7313\n", stderr: "" };
@@ -626,6 +695,44 @@ test("+ Новая задача composer, 1-click NeedsYou answer, df.mapTab rou
     "go test -race проходит",
   ]);
   assert.match(view.df3.actionMessage, /hilbert-agent.*hardened/);
+
+  // Regression: task text literally "--outcome" (or "--text") must NOT corrupt the real outcome string.
+  const norm = normalizeRequestParams({
+    project: "darkfactory",
+    profile: "feature",
+    text: "--outcome",
+    outcome: "Реальный критерий приёмки",
+  });
+  assert.equal(norm.text, "--outcome");
+  assert.equal(norm.outcome, "Реальный критерий приёмки");
+
+  view.df3.composerProject = "darkfactory";
+  view.df3.composerProfile = "feature";
+  view.df3.taskInput.set_value("--outcome");
+  view.df3.outcomeInput.set_value("Реальный критерий приёмки");
+  const okFlagText = await view.df3.submitNewTask();
+  assert.equal(okFlagText, true);
+  const flagCall = execLog.find((c) => c.args[1]?.includes("request --write") && c.args[5] === "--outcome");
+  assert.ok(flagCall, "expected df3 request exec call for --outcome task text");
+  assert.deepEqual(flagCall.args.slice(3), [
+    "darkfactory",
+    "feature",
+    "--outcome",
+    "Реальный критерий приёмки",
+  ]);
+
+  view.df3.taskInput.set_value("--text");
+  view.df3.outcomeInput.set_value("--outcome");
+  const okSwapped = await view.df3.submitNewTask();
+  assert.equal(okSwapped, true);
+  const swappedCall = execLog.find((c) => c.args[1]?.includes("request --write") && c.args[5] === "--text");
+  assert.ok(swappedCall);
+  assert.deepEqual(swappedCall.args.slice(3), [
+    "darkfactory",
+    "feature",
+    "--text",
+    "--outcome",
+  ]);
 
   // 1-click NeedsYou decision action
   const q1 = view.df3.state.openQuestions[0];

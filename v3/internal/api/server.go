@@ -204,27 +204,58 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 
 var dnsLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
-func ValidMiniOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || origin != "https://"+u.Host || strings.HasSuffix(u.Host, ":") {
-		return false
+func canonicalHTTPSOrigin(raw string) (origin, host string, ok bool) {
+	u, err := url.Parse(raw)
+	if err != nil || raw != "https://"+u.Host || strings.HasSuffix(u.Host, ":") {
+		return "", "", false
 	}
+	canonPort := ""
 	if port := u.Port(); port != "" {
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return false
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+			return "", "", false
+		}
+		if n != 443 {
+			canonPort = strconv.FormatUint(n, 10)
 		}
 	}
-	host := u.Hostname()
+	hostname := u.Hostname()
+	var canonHost string
 	if strings.HasPrefix(u.Host, "[") {
-		ip, err := netip.ParseAddr(host)
-		return err == nil && ip.Is6() && ip.Zone() == ""
-	}
-	for label := range strings.SplitSeq(host, ".") {
-		if !dnsLabel.MatchString(label) {
-			return false
+		if port := u.Port(); port != "" {
+			if !strings.HasSuffix(u.Host, "]:"+port) {
+				return "", "", false
+			}
+		} else if !strings.HasSuffix(u.Host, "]") {
+			return "", "", false
 		}
+		ip, err := netip.ParseAddr(hostname)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return "", "", false
+		}
+		canonHost = "[" + ip.String() + "]"
+	} else {
+		for label := range strings.SplitSeq(hostname, ".") {
+			if !dnsLabel.MatchString(label) {
+				return "", "", false
+			}
+		}
+		if len(hostname) > 253 {
+			return "", "", false
+		}
+		canonHost = strings.ToLower(hostname)
 	}
-	return len(host) <= 253
+	if canonPort != "" {
+		host = canonHost + ":" + canonPort
+	} else {
+		host = canonHost
+	}
+	return "https://" + host, host, true
+}
+
+func ValidMiniOrigin(origin string) bool {
+	_, _, ok := canonicalHTTPSOrigin(origin)
+	return ok
 }
 
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -236,24 +267,33 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deny := func() { http.Error(w, "Нет доступа", http.StatusForbidden) }
 	path := r.URL.Path
 	mini := strings.HasPrefix(path, "/miniapp/")
-	var publicHost string
-	if s.PublicOrigin != "" && ValidMiniOrigin(s.PublicOrigin) {
-		if u, err := url.Parse(s.PublicOrigin); err == nil {
-			publicHost = u.Host
-		}
+	publicOrigin, publicHost, hasPublic := canonicalHTTPSOrigin(s.PublicOrigin)
+	reqPublicHost, reqPublicHostOK := "", false
+	if hasPublic && !mini {
+		_, reqPublicHost, reqPublicHostOK = canonicalHTTPSOrigin("https://" + r.Host)
 	}
-	hostOK := r.Host == s.Host || (!mini && publicHost != "" && r.Host == publicHost)
+	hostOK := r.Host == s.Host || (hasPublic && !mini && reqPublicHostOK && reqPublicHost == publicHost)
 	origin := r.Header.Get("Origin")
-	allowed := origin == "" || origin == "http://"+s.Host || (!mini && publicHost != "" && origin == s.PublicOrigin) || (mini && origin == s.MiniOrigin && ValidMiniOrigin(origin))
+	reqOrigin, _, reqOriginOK := canonicalHTTPSOrigin(origin)
+	miniOrigin, _, hasMiniOrigin := canonicalHTTPSOrigin(s.MiniOrigin)
+	allowed := origin == "" || origin == "http://"+s.Host || (hasPublic && !mini && reqOriginOK && reqOrigin == publicOrigin) || (mini && hasMiniOrigin && reqOriginOK && reqOrigin == miniOrigin)
 	secFetchSites := r.Header.Values("Sec-Fetch-Site")
 	crossSite := false
 	for _, v := range secFetchSites {
-		if v == "cross-site" {
-			crossSite = true
+		for tok := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "cross-site") {
+				crossSite = true
+				break
+			}
+		}
+		if crossSite {
 			break
 		}
 	}
-	crossSiteOK := path == "/miniapp/" || (r.Method == http.MethodGet && path == "/" && len(r.Header.Values("Sec-Fetch-Mode")) == 1 && r.Header.Get("Sec-Fetch-Mode") == "navigate" && len(r.Header.Values("Sec-Fetch-Dest")) <= 1 && r.Header.Get("Sec-Fetch-Dest") != "iframe")
+	secFetchMode := strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode"))
+	secFetchDest := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))
+	safeDest := secFetchDest == "" || strings.EqualFold(secFetchDest, "document")
+	crossSiteOK := path == "/miniapp/" || (r.Method == http.MethodGet && path == "/" && len(r.Header.Values("Sec-Fetch-Mode")) == 1 && strings.EqualFold(secFetchMode, "navigate") && len(r.Header.Values("Sec-Fetch-Dest")) <= 1 && safeDest)
 	if !hostOK || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || len(secFetchSites) > 1 || !allowed || crossSite && !crossSiteOK {
 		deny()
 		return

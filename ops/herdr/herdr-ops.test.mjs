@@ -719,6 +719,133 @@ test('Herdr app deploy plan carries df-menu instant-quote files and exact key/la
   }
 });
 
+test('deploy-herdr.mjs expands __DF_DF3_WEB_URL__ from vars, env, CLI flag, or empty default and rejects http://', async t => {
+  const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+  const sandbox = await mkdtemp(join(tmpdir(), 'herdr-df3-web-url-'));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const baseVars = Object.fromEntries([
+    'ATLAS_URL', 'BRAIN_TS_IP', 'CONTROL_ROOM_URL', 'HUB_HOME', 'HUB_HTTPS_URL', 'HUB_TS_IP',
+    'SNAPSHOT_URL', 'WORKER_HOME', 'WORKER_TS_IP',
+  ].map(key => [key, `unit-${key.toLowerCase()}`]));
+  const df3ModelFrom = plan => plan.files.find(file => file.name === 'mods/factory-map/df3-model.js').content.toString('utf8');
+
+  // 1. Default (no var, no env): expands cleanly to empty string so runtime DF3_PUBLIC_ORIGIN fallback activates.
+  const defaultPlan = await planAppDeploy({
+    repoRoot,
+    targetDir: join(sandbox, 't-default'),
+    sha: '0'.repeat(40),
+    vars: baseVars,
+    env: {},
+    skipGitVerify: true,
+  });
+  const defaultModel = df3ModelFrom(defaultPlan);
+  assert.match(defaultModel, /export const DF3_WEB_URL = "";/);
+  assert.equal(defaultModel.includes('__DF_DF3_WEB_URL__'), false);
+
+  // 2. Explicit vars DF3_WEB_URL & __DF_DF3_WEB_URL__: expands cleanly to HTTPS URL (trailing slash stripped).
+  for (const key of ['DF3_WEB_URL', '__DF_DF3_WEB_URL__']) {
+    const plan = await planAppDeploy({
+      repoRoot,
+      targetDir: join(sandbox, `t-${key}`),
+      sha: '0'.repeat(40),
+      vars: { ...baseVars, [key]: 'https://worker.example.test:7313/' },
+      env: {},
+      skipGitVerify: true,
+    });
+    const model = df3ModelFrom(plan);
+    assert.match(model, /export const DF3_WEB_URL = "https:\/\/worker\.example\.test:7313";/);
+    assert.equal(model.includes('__DF_'), false);
+  }
+
+  // 3. Env fallback: DF3_WEB_URL takes precedence over DF3_PUBLIC_ORIGIN.
+  const envWebPlan = await planAppDeploy({
+    repoRoot,
+    targetDir: join(sandbox, 't-env-web'),
+    sha: '0'.repeat(40),
+    vars: baseVars,
+    env: { DF3_WEB_URL: 'https://env-web.example.test:7313', DF3_PUBLIC_ORIGIN: 'https://env-pub.example.test:7313' },
+    skipGitVerify: true,
+  });
+  assert.match(df3ModelFrom(envWebPlan), /export const DF3_WEB_URL = "https:\/\/env-web\.example\.test:7313";/);
+
+  const envPubPlan = await planAppDeploy({
+    repoRoot,
+    targetDir: join(sandbox, 't-env-pub'),
+    sha: '0'.repeat(40),
+    vars: baseVars,
+    env: { DF3_PUBLIC_ORIGIN: 'https://env-pub.example.test:7313' },
+    skipGitVerify: true,
+  });
+  assert.match(df3ModelFrom(envPubPlan), /export const DF3_WEB_URL = "https:\/\/env-pub\.example\.test:7313";/);
+
+  // 4. Cleartext http:// is rejected in vars and env.
+  await assert.rejects(
+    planAppDeploy({
+      repoRoot,
+      targetDir: join(sandbox, 't-bad-var'),
+      sha: '0'.repeat(40),
+      vars: { ...baseVars, DF3_WEB_URL: 'http://insecure.example.test:7313' },
+      env: {},
+      skipGitVerify: true,
+    }),
+    /df3_web_url_invalid/,
+  );
+  await assert.rejects(
+    planAppDeploy({
+      repoRoot,
+      targetDir: join(sandbox, 't-bad-env'),
+      sha: '0'.repeat(40),
+      vars: baseVars,
+      env: { DF3_WEB_URL: 'http://insecure.example.test:7313' },
+      skipGitVerify: true,
+    }),
+    /df3_web_url_invalid/,
+  );
+
+  // 5. CLI --df3-web-url expands __DF_DF3_WEB_URL__ on --apply and rejects http://.
+  const varsFile = join(sandbox, 'vars.json');
+  await writeFile(varsFile, JSON.stringify(baseVars));
+  const cliTarget = join(sandbox, 't-cli');
+  let cliOut = '';
+  let cliErr = '';
+  const code = await deployMain([
+    '--repo-root', repoRoot,
+    '--target-dir', cliTarget,
+    '--sha', '0'.repeat(40),
+    '--app-dir', 'ops/herdr/app',
+    '--vars-file', varsFile,
+    '--df3-web-url', 'https://cli.example.test:7313',
+    '--skip-git-verify',
+    '--apply',
+  ], {
+    out: { write(chunk) { cliOut += chunk; } },
+    err: { write(chunk) { cliErr += chunk; } },
+    env: {},
+  });
+  assert.equal(code, 0, cliErr);
+  assert.match(cliOut, /wrote \.herdr-app-deploy\.json/);
+  const deployedModel = await readFile(join(cliTarget, 'mods/factory-map/df3-model.js'), 'utf8');
+  assert.match(deployedModel, /export const DF3_WEB_URL = "https:\/\/cli\.example\.test:7313";/);
+  assert.equal(deployedModel.includes('__DF_DF3_WEB_URL__'), false);
+
+  let badErr = '';
+  const badCode = await deployMain([
+    '--repo-root', repoRoot,
+    '--target-dir', join(sandbox, 't-cli-bad'),
+    '--sha', '0'.repeat(40),
+    '--app-dir', 'ops/herdr/app',
+    '--vars-file', varsFile,
+    '--df3-web-url', 'http://insecure.example.test:7313',
+    '--skip-git-verify',
+  ], {
+    out: { write() {} },
+    err: { write(chunk) { badErr += chunk; } },
+    env: {},
+  });
+  assert.equal(badCode, 1);
+  assert.match(badErr, /df3_web_url_invalid/);
+});
+
 // --- planDeploy / applyDeploy ------------------------------------------------
 
 async function makeSandbox() {

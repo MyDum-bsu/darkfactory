@@ -17,7 +17,6 @@ import {
   PROFILES,
   PROJECTS,
   buildAnswerPayload,
-  buildRequestCommandArgs,
   buildTaskPipeline,
   dagLayers,
   findHerdrTargetForTask,
@@ -25,6 +24,7 @@ import {
   isExpandedUrl,
   joinDf3Url,
   normalizeDf3State,
+  normalizeRequestParams,
   pickActiveRequest,
   sortRequests,
   statusLabel,
@@ -65,7 +65,7 @@ export async function openDf3WebObservatory({ webUrl = "", workerHost = "cloud-w
   if (!target) {
     notify({
       title: "df3 Observatory URL не задан",
-      body: "Укажите DF3_PUBLIC_ORIGIN в serve.env на cloud-worker или __DF3_WEB_URL__ при деплое",
+      body: "Укажите DF3_PUBLIC_ORIGIN в serve.env на cloud-worker или DF3_WEB_URL при деплое",
       level: "warning",
       timeout: 3500,
     });
@@ -90,7 +90,7 @@ export async function fetchLiveDf3State({ ownerKey = "", workerHost = "cloud-wor
       : isExpandedUrl(shared("df3.webUrl"))
         ? shared("df3.webUrl")
         : "";
-  if (ownerKey && baseHttps && typeof globalThis.fetch === "function") {
+  if (ownerKey && isExpandedUrl(baseHttps) && typeof globalThis.fetch === "function") {
     try {
       const res = await globalThis.fetch(joinDf3Url(baseHttps, "/api/state?mode=live"), {
         method: "GET",
@@ -211,9 +211,9 @@ export class Df3Controller {
     const prof = profile ?? this.composerProfile;
     const rawText = text ?? this.taskInput.value();
     const rawOutcome = outcome ?? this.outcomeInput.value();
-    let argv;
+    let req;
     try {
-      argv = buildRequestCommandArgs({ project: proj, profile: prof, text: rawText, outcome: rawOutcome });
+      req = normalizeRequestParams({ project: proj, profile: prof, text: rawText, outcome: rawOutcome });
     } catch (err) {
       this.actionMessage = `Ошибка формы: ${err.message}`;
       return false;
@@ -227,10 +227,10 @@ export class Df3Controller {
           "-c",
           LOCAL_REQUEST_SH,
           "_",
-          proj,
-          prof,
-          argv[argv.indexOf("--text") + 1],
-          argv[argv.indexOf("--outcome") + 1],
+          req.project,
+          req.profile,
+          req.text,
+          req.outcome,
         ],
         { on: "cloud-worker", timeout: 12000 },
       );
@@ -241,7 +241,7 @@ export class Df3Controller {
       this.taskInput.set_value("");
       this.outcomeInput.set_value("");
       this.composerOpen = false;
-      this.actionMessage = `Задача записана в ${proj} (${prof})`;
+      this.actionMessage = `Задача записана в ${req.project} (${req.profile})`;
       await this.refresh();
       return true;
     } catch (err) {
@@ -266,7 +266,7 @@ export class Df3Controller {
     try {
       const token = this.effectiveOwnerKey();
       const baseHttps = this.effectiveWebUrl();
-      if (token && baseHttps && typeof globalThis.fetch === "function") {
+      if (token && isExpandedUrl(baseHttps) && typeof globalThis.fetch === "function") {
         const res = await globalThis.fetch(joinDf3Url(baseHttps, "/api/answer?mode=live"), {
           method: "POST",
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },

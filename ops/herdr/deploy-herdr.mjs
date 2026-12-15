@@ -192,7 +192,36 @@ export async function planDeploy({ repoRoot, targetDir, sha, files, skipGitVerif
   };
 }
 
-function normalizeAppVars(vars) {
+function validateDf3WebUrl(raw) {
+  if (typeof raw !== 'string') throw new TypeError('df3_web_url_invalid');
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (!/^https:\/\/[^/\s]+/i.test(trimmed) || /["'\\\s\u0000-\u001f\u007f]/.test(trimmed) || trimmed.includes('__DF')) {
+    throw new Error('df3_web_url_invalid');
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('df3_web_url_invalid');
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+    throw new Error('df3_web_url_invalid');
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+function resolveDefaultDf3WebUrl(env) {
+  if (!env || typeof env !== 'object') return '';
+  const candidate = typeof env.DF3_WEB_URL === 'string' && env.DF3_WEB_URL.trim()
+    ? env.DF3_WEB_URL
+    : typeof env.DF3_PUBLIC_ORIGIN === 'string' && env.DF3_PUBLIC_ORIGIN.trim()
+      ? env.DF3_PUBLIC_ORIGIN
+      : '';
+  return validateDf3WebUrl(candidate);
+}
+
+function normalizeAppVars(vars, env = process.env) {
   if (!isPlainObject(vars)) throw new TypeError('vars_invalid');
   const replacements = new Map();
   for (const [inputKey, value] of Object.entries(vars)) {
@@ -201,7 +230,10 @@ function normalizeAppVars(vars) {
     const key = full !== null ? full[1] : /^[A-Z0-9_]+$/.test(inputKey) ? inputKey : null;
     if (key === null) throw new TypeError('vars_invalid');
     if (replacements.has(key)) throw new Error(`ambiguous_placeholder:${key}`);
-    replacements.set(key, value);
+    replacements.set(key, key === 'DF3_WEB_URL' ? validateDf3WebUrl(value) : value);
+  }
+  if (!replacements.has('DF3_WEB_URL')) {
+    replacements.set('DF3_WEB_URL', resolveDefaultDf3WebUrl(env));
   }
   return replacements;
 }
@@ -335,12 +367,13 @@ export async function planAppDeploy({
   targetDir,
   sha,
   vars = {},
+  env = process.env,
   skipGitVerify = false,
 }) {
   validateDeployArgs(repoRoot, targetDir, sha);
   if (typeof skipGitVerify !== 'boolean') throw new TypeError('skip_git_verify_invalid');
   const { rootReal, gitVerify } = await deployContext({ repoRoot, sha, skipGitVerify });
-  const replacements = normalizeAppVars(vars);
+  const replacements = normalizeAppVars(vars, env);
   if (typeof appSubdir !== 'string' || !appSubdir.trim()) throw new TypeError('app_subdir_invalid');
 
   const source = resolve(rootReal, appSubdir);
@@ -625,6 +658,7 @@ function parseCli(argv) {
       files: { type: 'string' },
       'app-dir': { type: 'string' },
       'vars-file': { type: 'string' },
+      'df3-web-url': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       apply: { type: 'boolean', default: false },
       'skip-git-verify': { type: 'boolean', default: false },
@@ -636,27 +670,29 @@ function parseCli(argv) {
 }
 
 const USAGE = `usage: node deploy-herdr.mjs --repo-root DIR --target-dir DIR \\
-  --sha COMMIT (--files a.mjs,b.sh|--app-dir ops/herdr/app [--vars-file vars.json]) \\
+  --sha COMMIT (--files a.mjs,b.sh|--app-dir ops/herdr/app [--vars-file vars.json] [--df3-web-url URL]) \\
   [--dry-run|--apply]
 
 Options:
-  --repo-root DIR   Git worktree root the sources are copied from
-  --target-dir DIR  Herdr host target directory
-  --sha COMMIT      Git SHA stamped into the deploy manifest
-  --files LIST      Comma-separated helper source files, relative to repo root
-  --app-dir DIR     Herdr app source directory, normally relative to repo root
-  --vars-file JSON  Trusted JSON object for app placeholders; bare NAME and
-                    full __DF_NAME__ keys are accepted
-  --dry-run         Print planned actions without writing (default)
-  --apply           Actually copy files, backups and manifest
-  --skip-git-verify Skip the git HEAD provenance check on --sha
+  --repo-root DIR    Git worktree root the sources are copied from
+  --target-dir DIR   Herdr host target directory
+  --sha COMMIT       Git SHA stamped into the deploy manifest
+  --files LIST       Comma-separated helper source files, relative to repo root
+  --app-dir DIR      Herdr app source directory, normally relative to repo root
+  --vars-file JSON   Trusted JSON object for app placeholders; bare NAME and
+                     full __DF_NAME__ keys are accepted
+  --df3-web-url URL  Optional HTTPS URL for __DF_DF3_WEB_URL__ (falls back to
+                     DF3_WEB_URL / DF3_PUBLIC_ORIGIN env or empty string)
+  --dry-run          Print planned actions without writing (default)
+  --apply            Actually copy files, backups and manifest
+  --skip-git-verify  Skip the git HEAD provenance check on --sha
 
 Example:
   node ops/herdr/deploy-herdr.mjs --repo-root . --target-dir DIR \\
     --sha COMMIT --app-dir ops/herdr/app --vars-file deploy-vars.json --dry-run
 `;
 
-export async function main(argv, { out = process.stdout, err = process.stderr } = {}) {
+export async function main(argv, { out = process.stdout, err = process.stderr, env = process.env } = {}) {
   let values;
   try {
     values = parseCli(argv);
@@ -674,7 +710,7 @@ export async function main(argv, { out = process.stdout, err = process.stderr } 
     err.write(USAGE);
     return 2;
   }
-  for (const name of ['repo-root', 'target-dir', 'sha', 'files', 'app-dir', 'vars-file']) {
+  for (const name of ['repo-root', 'target-dir', 'sha', 'files', 'app-dir', 'vars-file', 'df3-web-url']) {
     if (values[name] === '') {
       err.write(`--${name} must not be empty\n`);
       return 2;
@@ -682,6 +718,10 @@ export async function main(argv, { out = process.stdout, err = process.stderr } 
   }
   if (!hasAppDir && values['vars-file'] !== undefined) {
     err.write('--vars-file requires --app-dir\n');
+    return 2;
+  }
+  if (!hasAppDir && values['df3-web-url'] !== undefined) {
+    err.write('--df3-web-url requires --app-dir\n');
     return 2;
   }
   if (values.apply && values['dry-run']) {
@@ -714,10 +754,17 @@ export async function main(argv, { out = process.stdout, err = process.stderr } 
         }
         vars = parsed;
       }
+      if (values['df3-web-url'] !== undefined) {
+        const cleaned = { ...vars };
+        delete cleaned.__DF_DF3_WEB_URL__;
+        cleaned.DF3_WEB_URL = validateDf3WebUrl(values['df3-web-url']);
+        vars = cleaned;
+      }
       plan = await planAppDeploy({
         ...base,
         appSubdir: values['app-dir'],
         vars,
+        env,
       });
       result = await applyAppDeploy(plan, { apply: values.apply });
       manifestName = APP_MANIFEST_NAME;
