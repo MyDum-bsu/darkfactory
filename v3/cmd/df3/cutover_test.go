@@ -49,7 +49,7 @@ func cutoverFixture(t *testing.T, includeHilbert bool) (cutoverDir, fleetJSONPat
 		t.Fatal(err)
 	}
 	fakeHome = t.TempDir()
-	var spaces []map[string]any
+	spaces := []map[string]any{}
 	for _, p := range doc.Projects {
 		repoDir := filepath.Join(fakeHome, p.RepoRel)
 		if err := os.MkdirAll(repoDir, 0700); err != nil {
@@ -61,7 +61,7 @@ func cutoverFixture(t *testing.T, includeHilbert bool) (cutoverDir, fleetJSONPat
 		if _, err := runtime.Git(repoDir, "commit", "--allow-empty", "-m", "base"); err != nil {
 			t.Fatal(p.Project, err)
 		}
-		if includeHilbert || !p.CreateSpaceIfMissing {
+		if includeHilbert || p.Project != "hilbert-agent" {
 			spaces = append(spaces, map[string]any{
 				"id":     p.Space,
 				"name":   p.Name,

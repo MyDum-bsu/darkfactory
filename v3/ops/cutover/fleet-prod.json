@@ -37,10 +37,22 @@
     }
   ],
   "role_providers": {
-    "teamlead": ["agy"],
-    "worker": ["agy", "codex", "devin"],
-    "critic": ["codex", "devin", "agy"],
-    "arbiter": ["devin", "codex", "agy"]
+    "teamlead": [
+      "agy"
+    ],
+    "worker": [
+      "agy"
+    ],
+    "critic": [
+      "codex",
+      "devin",
+      "agy"
+    ],
+    "arbiter": [
+      "devin",
+      "codex",
+      "agy"
+    ]
   },
   "projects": [
     {
@@ -56,7 +68,8 @@
       "publish": false,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "optimization",
@@ -71,7 +84,8 @@
       "publish": false,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "armwrestling-world-model",
@@ -86,7 +100,8 @@
       "publish": false,
       "default_profile": "research",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "hilbert-agent",
@@ -118,7 +133,8 @@
       "publish": false,
       "default_profile": "research",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "lh-interview-coach",
@@ -133,7 +149,8 @@
       "publish": false,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "music-restoration",
@@ -148,7 +165,8 @@
       "publish": false,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "personal-intel",
@@ -165,7 +183,8 @@
       "default_profile": "hardened",
       "codex_backend": "codex",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     },
     {
       "project": "bsu-cabinet-skill",
@@ -180,7 +199,8 @@
       "publish": false,
       "default_profile": "quick",
       "agy_mode": "interactive_persist",
-      "agy_fallback": true
+      "agy_fallback": true,
+      "create_space_if_missing": true
     }
   ]
 }
