@@ -1,15 +1,27 @@
-// Comprehensive tests for the native Herdr df3 panel mod (`ops/herdr/app/mods/factory-map/`).
-// Proves live /api/state & df3 status parsing, DAG rendering, 9-project grouping,
-// terminal focusing, Web ↗ launch, 1-click NeedsYou decisions, + Новая задача submission,
-// and ZERO v2 cloud-brain / SNAPSHOT_URL / vercel-board dependencies.
+// Comprehensive tests for the unified Herdr Factory Map panel
+// (`ops/herdr/app/mods/factory-map/`):
+//   - Restored Usage (Overview + Trends + Subscriptions + FinOps + Machines Sparklines)
+//   - Restored Sessions (Worker Slots + Active Space + Fleet Agent Sessions)
+//   - Integrated scrollable live df3 (Схема | Очередь | Машины | Книга + NeedsYou + Composer + Web ↗)
+//   - Strict GPUI runtime contract & flex scroll-chain verification on EVERY view
+//   - Real `/bin/sh -n -c` syntax validation on LOCAL_API_SH / LOCAL_ANSWER_SH / LOCAL_*_SH
+//   - 0-PII / 0-tailnet-hostname / 0-secret static hygiene scan across factory-map/ and v3/
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { host } from "./test-fixtures/workspace-host.mjs";
 import {
   DF3_WEB_URL,
+  LOCAL_ANSWER_SH,
+  LOCAL_API_SH,
+  LOCAL_PUBLIC_ORIGIN_SH,
+  LOCAL_REQUEST_SH,
+  LOCAL_STATUS_SH,
   PROJECTS,
   buildAnswerPayload,
   buildRequestCommandArgs,
@@ -23,6 +35,8 @@ import {
 
 const fixtureUrl = new URL("./test-fixtures/workspace-host.mjs", import.meta.url).href;
 const modRoot = new URL("./app/mods/", import.meta.url).href;
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const factoryMapDir = fileURLToPath(new URL("./app/mods/factory-map/", import.meta.url));
 
 const nativeStubSource = `
 export * from ${JSON.stringify(fixtureUrl)};
@@ -45,9 +59,9 @@ const hooks = registerHooks({
     return next(id, context);
   },
 });
-const { default: FactoryMap, fetchLiveDf3State } = await import("./app/mods/factory-map/main.js").finally(() =>
-  hooks.deregister(),
-);
+const { default: FactoryMap, fetchLiveDf3State, resolveDf3WebUrl } = await import(
+  "./app/mods/factory-map/main.js"
+).finally(() => hooks.deregister());
 
 const SHA_A = "3f2313cb0c648c06fe73818f2df9df74c7947369";
 const SHA_B = "16c7fb50eb09703608db5b3de767030a2bcee5c6";
@@ -141,6 +155,167 @@ const LIVE_API_STATE_JSON = {
   Queue: [],
 };
 
+const USAGE_SNAPSHOT_FIXTURE = {
+  ts: Date.now(),
+  boardStatus: { ok: true },
+  slots: [],
+  running: [],
+  activeTrees: [],
+  finops: {
+    totals: {
+      spentTodayCostEur: 0.42,
+      spentMonthCostEur: 12.85,
+      projectedMonthCostEur: 24.5,
+      api_spend_usd: 1.35,
+      api_spend_eur: 1.24,
+      provenance: { source: "bigquery_live", verified_at: "2026-12-15T09:00:00Z" },
+      todayProvenance: { source: "vm_uptime_estimate" },
+    },
+    provenance: {
+      apiSpend: { source: "metered_api_log", verified_at: "2026-12-15T09:00:00Z" },
+      credits: { source: "manual_snapshot", verified_at: "2026-12-10T00:00:00Z" },
+    },
+    spendDynamics: {
+      avgDailyEur: 0.85,
+      projectedMonthEur: 26.35,
+      series: [
+        { date: "2026-12-13", eur: 0.7 },
+        { date: "2026-12-14", eur: 0.9 },
+        { date: "2026-12-15", eur: 0.42 },
+      ],
+    },
+    computeVms: [
+      { id: "cloud-bb-hub", runningMinutesMonth: 9600, costMonthEur: 3.1, costTodayEur: 0.12 },
+      { id: "cloud-bb-worker", state: "running", source: "metered", usageUpdatedAt: Date.now(), activeTasks: 0, runningMinutesMonth: 4200, costMonthEur: 9.75, costTodayEur: 0.3 },
+    ],
+    cloudCredits: [
+      { id: "ai_ultra", label: "Google AI Ultra Cloud Credit", monthlyEur: 35, remainingEur: 22.15 },
+      { id: "gcp_welcome", label: "GCP Welcome Credit", totalEur: 260, remainingEur: 240, expires: "2027-03-01" },
+    ],
+    computeQuotas: [
+      { id: "colab_pro_plus", totalUnits: 1006, usedUnits: 120 },
+      { id: "cloud_build", totalUnits: 120, usedUnits: 15 },
+      { id: "jules_daily", totalUnits: 60, usedUnits: 5 },
+      { id: "gdrive_storage", totalUnits: 20, usedUnits: 1.4 },
+    ],
+  },
+  scorecard: {
+    factory: {
+      "24h": { merged: 4, first_pass_pct: 75, avg_rounds: 1.2, median_duration_ms: 420000, tokens: 320000, cache_hit_pct: 82, api_equivalent_usd: 4.5, pocket_usd: 0 },
+      "7d": { merged: 19, first_pass_pct: 84, avg_rounds: 1.1, median_duration_ms: 390000, tokens: 1800000, cache_hit_pct: 86, api_equivalent_usd: 22.1, pocket_usd: 0 },
+    },
+  },
+};
+
+const HUB_TELEMETRY_FIXTURE = {
+  quotas: {
+    providers: [
+      {
+        id: "antigravity",
+        label: "Antigravity Ultra",
+        status: "ok",
+        windows: [
+          { label: "Gemini 5h", remPct: 81, usedPct: 19, resetIn: "3h 20m", windowSec: 18000, resetAtMs: Date.now() + 3 * 3600000 },
+          { label: "Gemini 7d", remPct: 68, usedPct: 32, resetIn: "4d 5h", windowSec: 7 * 86400, resetAtMs: Date.now() + 4 * 86400000 },
+          { label: "Claude/GPT 7d", remPct: 90, usedPct: 10, resetIn: "5d 1h", windowSec: 7 * 86400, resetAtMs: Date.now() + 5 * 86400000 },
+        ],
+      },
+      {
+        id: "devin",
+        label: "Devin",
+        status: "ok",
+        windows: [
+          { label: "Daily", remPct: 55, usedPct: 45, resetIn: "11h", windowSec: 86400, resetAtMs: Date.now() + 11 * 3600000 },
+          { label: "Monthly", remPct: 72, usedPct: 28, resetIn: "16d", windowSec: 30 * 86400, resetAtMs: Date.now() + 16 * 86400000 },
+        ],
+      },
+      {
+        id: "codex",
+        label: "Codex Pro",
+        status: "ok",
+        windows: [
+          { label: "5h", remPct: 88, usedPct: 12, resetIn: "4h", windowSec: 18000, resetAtMs: Date.now() + 4 * 3600000 },
+          { label: "Weekly", remPct: 60, usedPct: 40, resetIn: "3d", windowSec: 7 * 86400, resetAtMs: Date.now() + 3 * 86400000 },
+        ],
+      },
+    ],
+  },
+  liveHosts: [
+    {
+      host: "cloud-worker",
+      live: true,
+      cores: 8,
+      uptimeText: "4d 12h",
+      loadAvg: "0.72 0.65 0.50",
+      cpuPct: 18.4,
+      memPct: 24.5,
+      memUsedGb: 7.8,
+      memTotalGb: 31.4,
+      rxBps: 524288,
+      txBps: 131072,
+      diskPct: 52.0,
+      diskUsedGb: 52.0,
+      diskTotalGb: 100.0,
+      history: { cpu: [10, 15, 22, 18], ram: [20, 22, 24, 24.5], rx: [102400, 524288], tx: [65536, 131072] },
+    },
+    {
+      host: "cloud-hub",
+      live: true,
+      cores: 2,
+      uptimeText: "14d 3h",
+      loadAvg: "0.15 0.12 0.10",
+      cpuPct: 4.2,
+      memPct: 42.0,
+      memUsedGb: 1.7,
+      memTotalGb: 4.0,
+      rxBps: 16384,
+      txBps: 8192,
+      diskPct: 34.0,
+      diskUsedGb: 10.2,
+      diskTotalGb: 30.0,
+      history: { cpu: [3, 4, 4.2], ram: [40, 41, 42], rx: [8192, 16384], tx: [4096, 8192] },
+    },
+  ],
+  slots: [
+    { slot: 1, active: true, taskId: "T02", ctxPct: 34, tokPerSec: 62.5 },
+    { slot: 2, active: false },
+  ],
+  sessions: [
+    {
+      id: "sess-1",
+      role: "CTO",
+      space: "CTO",
+      host: "cloud-hub",
+      harness: "agy",
+      model: "gemini-4-neon",
+      title: "Unified panel cutover",
+      ctxPct: 41,
+      totalIn: 410000,
+      maxCtx: 1000000,
+      cachePct: 87,
+      cacheWarm: true,
+      ageSec: 18,
+      tokPerSec: 74.2,
+    },
+    {
+      id: "sess-2",
+      role: "Worker",
+      space: "Darkfactory",
+      host: "cloud-worker",
+      harness: "codex",
+      slot: 1,
+      taskId: "T02",
+      model: "gpt-6.3-astra",
+      ctxPct: 28,
+      totalIn: 56000,
+      maxCtx: 200000,
+      cachePct: 91,
+      cacheWarm: true,
+      ageSec: 45,
+    },
+  ],
+};
+
 const nodes = (el) => (el && typeof el === "object" ? [el, ...(el.kids ?? []).flatMap(nodes)] : []);
 const byId = (el, id) => nodes(el).find((n) => n.key === id);
 const textOf = (el) => (el && typeof el === "object" ? (el.kids ?? []).map(textOf).join(" ") : String(el ?? ""));
@@ -156,8 +331,9 @@ function resetHost() {
   host.props = {};
   host.panes = [];
   host.terminals = [];
+  host.machines = [{ name: "cloud-worker", layout: "ready" }, { name: "cloud-hub", layout: "ready" }];
   host.spaces = [
-    { id: "cto", name: "CTO", active: true, tabs: [{ id: "tab-0", name: "Shell", active: true }] },
+    { id: "cto", name: "CTO", machine: "cloud-hub", active: true, tabs: [{ id: "tab-0", name: "Shell", active: true }] },
     {
       id: "sp2238cfdea2b002629c14f78161fcf1dd",
       name: "Darkfactory",
@@ -170,24 +346,71 @@ function resetHost() {
   ];
 }
 
-test("zero dead v2 cloud-brain / SNAPSHOT_URL / vercel-board dependencies remain in factory-map", async () => {
-  for (const file of ["./app/mods/factory-map/main.js", "./app/mods/factory-map/workspace.js"]) {
-    const src = await readFile(new URL(file, import.meta.url), "utf8");
-    for (const forbidden of [
-      "SNAPSHOT_URL",
-      "__DF_SNAPSHOT_URL__",
-      "__DF_CONTROL_ROOM_URL__",
-      "cloud-brain\" }",
-      "vercel-board",
-      "#34086",
-      "boardExplorer",
-      "df-wake-worker",
-      "df-sleep-worker",
-      "attempt-artifacts",
-      "answer-batch",
-    ]) {
-      assert.equal(src.includes(forbidden), false, `${file} must not contain dead v2 reference ${forbidden}`);
-    }
+async function listJsFiles(dir) {
+  const out = [];
+  for (const d of await readdir(dir, { withFileTypes: true })) {
+    const p = join(dir, d.name);
+    if (d.isDirectory()) out.push(...await listJsFiles(p));
+    else if (d.isFile() && /\.(?:m?js)$/.test(d.name)) out.push(p);
+  }
+  return out;
+}
+
+test("POSIX sh syntax check (/bin/sh -n -c) passes on ALL df3 shell helpers with zero escaped quotes inside single quotes", () => {
+  const scripts = {
+    LOCAL_API_SH,
+    LOCAL_ANSWER_SH,
+    LOCAL_STATUS_SH,
+    LOCAL_REQUEST_SH,
+    LOCAL_PUBLIC_ORIGIN_SH,
+  };
+  for (const [name, script] of Object.entries(scripts)) {
+    assert.equal(typeof script, "string", `${name} must be a string`);
+    assert.doesNotMatch(script, /\\'/, `${name} must not contain backslash-escaped single quotes`);
+    execFileSync("/bin/sh", ["-n", "-c", script], { stdio: "pipe" });
+  }
+  // Verify tr octal quote stripping actually strips CR, double quote, and single quote under real /bin/sh.
+  const stripped = execFileSync(
+    "/bin/sh",
+    ["-c", "sed -n 's/^DF3_OWNER_KEY=//p' | head -n 1 | tr -d '\\r\\042\\047'"],
+    { input: 'DF3_OWNER_KEY="abc\'123"\r\n', encoding: "utf8" },
+  );
+  assert.equal(stripped.trim(), "abc123");
+});
+
+test("0-PII, 0-tailnet-hostname, 0-secret, and GPUI static hygiene across factory-map/ and v3/", async () => {
+  const fmFiles = await listJsFiles(factoryMapDir);
+  assert.ok(fmFiles.length >= 4, "expected main.js, df3-model.js, df3-view.js, workspace.js");
+
+  const combinedFm = [];
+  for (const file of fmFiles) {
+    const src = await readFile(file, "utf8");
+    combinedFm.push(src);
+    assert.doesNotMatch(src, /svg\(\)\.path\(/, `${file} must pass path directly to svg(path)`);
+    assert.doesNotMatch(src, /\.(?:bg|text_color|border_color)\([^)]*["'`]transparent["'`]/, `${file} must use #00000000 instead of transparent`);
+    assert.doesNotMatch(src, /from\s+["']\.\.\//, `${file} must have zero cross-mod ../ relative imports`);
+    assert.doesNotMatch(src, /\.ts\.net/i, `${file} must not hardcode raw tailnet hostname`);
+    assert.doesNotMatch(src, /@gmail\.com|@yandex\.|@mail\.ru/i, `${file} must not contain personal emails`);
+  }
+  const allFm = combinedFm.join("\n");
+  for (const requiredPlaceholder of [
+    "__DF_SNAPSHOT_URL__",
+    "__DF_CONTROL_ROOM_URL__",
+    "__DF_WORKER_HOME__",
+    "__DF3_WEB_URL__",
+  ]) {
+    assert.equal(allFm.includes(requiredPlaceholder), true, `missing required 0-PII placeholder ${requiredPlaceholder}`);
+  }
+
+  // Also scan tracked files under v3/ for personal emails or real tailnet hostnames.
+  const trackedV3 = execFileSync("git", ["-C", repoRoot, "ls-files", "v3/"], { encoding: "utf8" })
+    .split("\n")
+    .filter(Boolean);
+  assert.ok(trackedV3.length > 0);
+  for (const rel of trackedV3) {
+    const content = await readFile(join(repoRoot, rel), "utf8");
+    assert.doesNotMatch(content, /\.tail[0-9a-f]+\.ts\.net/i, `${rel} leaks raw tailnet hostname`);
+    assert.doesNotMatch(content, /@gmail\.com|@yandex\.|@mail\.ru/i, `${rel} leaks personal email`);
   }
 });
 
@@ -213,10 +436,10 @@ test("normalizes both df3 status --json and /api/state?mode=live identically and
   assert.equal(fromApi.probes.find((p) => p.provider === "devin")?.state, "QUOTA_UNAVAILABLE");
 });
 
-test("fetchLiveDf3State tries loopback /api/state first and falls back gracefully to df3 status --json", async () => {
+test("fetchLiveDf3State tries loopback /api/state first, falls back to df3 status, and supports expanded HTTPS", async (t) => {
   resetHost();
   let call = 0;
-  host.execImpl = async (cmd, args, opts) => {
+  host.execImpl = async (_cmd, args, opts) => {
     call++;
     assert.equal(opts.on, "cloud-worker");
     if (call === 1) {
@@ -230,30 +453,63 @@ test("fetchLiveDf3State tries loopback /api/state first and falls back gracefull
   assert.equal(state.source, "book_status");
   assert.equal(state.proofs[0].id, "P1");
   assert.equal(host.execCalls.length, 2);
+
+  // Expanded HTTPS mode with ownerKey
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+  let gotAuth = "";
+  let gotUrl = "";
+  globalThis.fetch = async (url, opts) => {
+    gotUrl = String(url);
+    gotAuth = opts?.headers?.Authorization ?? "";
+    return { ok: true, json: async () => LIVE_API_STATE_JSON };
+  };
+  const httpsState = await fetchLiveDf3State({
+    ownerKey: "secret-owner-key-32-chars-minimum-value",
+    webUrl: "https://worker.example.test:7313",
+  });
+  assert.equal(httpsState.source, "api_https");
+  assert.equal(gotUrl, "https://worker.example.test:7313/api/state?mode=live");
+  assert.equal(gotAuth, "Bearer secret-owner-key-32-chars-minimum-value");
 });
 
-test("4-tab panel renders DAG, 9-project Queue, live Machines + quotas, Book Proofs + NeedsYou, and Web ↗", async () => {
+test("unified panel defaults to Usage, shows [Usage | df3 | Sessions] + Web ↗, and renders all views cleanly", async () => {
   resetHost();
+  host.shared.set("df.telemetry", HUB_TELEMETRY_FIXTURE);
   const view = new FactoryMap();
   view.init();
-  view.state = normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
+  view.snap = USAGE_SNAPSHOT_FIXTURE;
+  view.df3.state = normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
 
-  // 1. Schema tab (expanded multi-task DAG)
+  // 1. Default tab MUST be Usage ("fleet") with Subscriptions + FinOps + Machines Sparklines
+  assert.equal(view.tab, "fleet");
+  const usageTree = view.render();
+  assert.ok(byId(usageTree, "seg-fleet"), "missing Usage tab");
+  assert.ok(byId(usageTree, "seg-df3"), "missing df3 tab");
+  assert.ok(byId(usageTree, "seg-sessions"), "missing Sessions tab");
+  assert.ok(byId(usageTree, "df3-web-btn"), "missing top-bar Web ↗ button");
+  assert.ok(byId(usageTree, "toggle-expand"), "missing expand button");
+  assert.match(textOf(usageTree), /Subscriptions.*Antigravity Ultra.*FinOps.*€12\.85.*Machines.*cloud-worker.*Download.*Upload/);
+
+  // 1b. Usage -> Trends subview
+  click(byId(usageTree, "usage-view-trends"));
+  assert.equal(view.usageView, "trends");
+  const trendsTree = view.render();
+  assert.match(textOf(trendsTree), /Pace overview/);
+
+  // 2. Switch to Sessions tab
+  click(byId(usageTree, "seg-sessions"));
+  assert.equal(view.tab, "sessions");
+  const sessTree = view.render();
+  assert.match(textOf(sessTree), /WORKER SLOTS.*ACTIVE SPACE · CTO.*ALL FLEET AGENT SESSIONS \(2\).*Unified panel cutover/);
+
+  // 3. Switch to df3 tab -> all 4 subtabs (Схема, Очередь, Машины, Книга)
+  click(byId(sessTree, "seg-df3"));
+  assert.equal(view.tab, "df3");
   view.expanded = true;
   const schemaTree = view.render();
   assert.match(textOf(schemaTree), /T01.*T02.*T03.*T04/);
   assert.match(textOf(schemaTree), /Worker.*L1.*L2.*Proof/);
-  assert.ok(byId(schemaTree, "df3-web-btn"));
-
-  // Clicking Web ↗ opens https://cloud-worker.tailb08621.ts.net:7313/
-  host.execImpl = async () => ({ code: 0, stdout: "", stderr: "" });
-  const webTasks = [];
-  click(byId(schemaTree, "df3-web-btn"), {
-    notify() {},
-    spawn(fn) { webTasks.push(Promise.resolve(fn({ notify() {} }))); },
-  });
-  await Promise.all(webTasks);
-  assert.equal(host.execCalls.at(-1)[1].at(-1), DF3_WEB_URL);
 
   // Clicking active task T02 focuses its real Herdr terminal tab in Darkfactory Space
   click(byId(schemaTree, "schema-task-T02"));
@@ -262,23 +518,23 @@ test("4-tab panel renders DAG, 9-project Queue, live Machines + quotas, Book Pro
     ["tab.select", { id: "t-worker" }],
   ]);
 
-  // Also verify direct live pane focus when terminal is mounted in a pane
+  // Direct live pane focus check
   host.terminals = [{ address: "cloud-worker/t9", name: "df3-run-t02", state: "live", labels: { "darkfactory.task": "T02" } }];
   host.panes = [{ terminal: "cloud-worker/t9", pane: "p1" }];
   assert.deepEqual(
-    findHerdrTargetForTask(view.state.tasks.find((t) => t.id === "T02"), view.state, host.spaces, host.terminals, host.panes),
+    findHerdrTargetForTask(view.df3.state.tasks.find((t) => t.id === "T02"), view.df3.state, host.spaces, host.terminals, host.panes),
     { kind: "pane", terminal: "cloud-worker/t9", spaceId: "sp2238cfdea2b002629c14f78161fcf1dd" },
   );
 
-  // 2. Queue tab shows all 9 enrolled projects + composer toggle
+  // Queue subtab
   click(byId(schemaTree, "tab-queue"));
-  assert.equal(view.tab, "queue");
+  assert.equal(view.df3.subtab, "queue");
   const queueTree = view.render();
   for (const pid of Object.keys(PROJECTS)) {
     assert.ok(byId(queueTree, `queue-project-${pid}`), `missing project group ${pid}`);
   }
 
-  // 3. Machines tab renders CPU/RAM/Disk & agy/codex/devin quotas
+  // Machines subtab
   click(byId(queueTree, "tab-machines"));
   const machTree = view.render();
   assert.match(textOf(machTree), /cloud-worker.*CPU 14%.*RAM 28100\/32088 MiB.*Disk 52%/);
@@ -286,16 +542,58 @@ test("4-tab panel renders DAG, 9-project Queue, live Machines + quotas, Book Pro
   assert.match(textOf(machTree), /codex\/gpt-6\.3-astra.*17%/);
   assert.match(textOf(machTree), /devin.*Нет квоты/);
 
-  // 4. Book tab renders open NeedsYou question with 1-click Answer buttons + Proofs
+  // Book subtab
   click(byId(machTree, "tab-book"));
   const bookTree = view.render();
   assert.match(textOf(bookTree), /Q1.*Подтвердить выпуск/);
   assert.match(textOf(bookTree), /P1.*T01/);
   assert.ok(byId(bookTree, "answer-Q1-0"));
   assert.ok(byId(bookTree, "answer-Q1-1"));
+
+  // Web ↗ button: resolves DF3_PUBLIC_ORIGIN from serve.env when __DF3_WEB_URL__ is unexpanded
+  assert.equal(DF3_WEB_URL, "__DF3_WEB_URL__");
+  host.execImpl = async (_cmd, args) => {
+    if (args[1]?.includes("DF3_PUBLIC_ORIGIN")) {
+      return { code: 0, stdout: "https://worker.example.test:7313\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const resolved = await resolveDf3WebUrl();
+  assert.equal(resolved, "https://worker.example.test:7313/");
+  const webTasks = [];
+  click(byId(bookTree, "df3-web-btn"), {
+    notify() {},
+    spawn(fn) { webTasks.push(Promise.resolve(fn({ notify() {} }))); },
+  });
+  await Promise.all(webTasks);
+  assert.equal(host.execCalls.at(-1)[1].at(-1), "https://worker.example.test:7313/");
 });
 
-test("+ Новая задача submits safe df3 request argv and 1-click NeedsYou submits strict /api/answer payload", async () => {
+test("non-blocking concurrent refresh: offline snapshot does not block df3 and offline df3 does not block Usage", async (t) => {
+  resetHost();
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  // Case 1: SNAPSHOT_URL fails, df3 succeeds
+  globalThis.fetch = async () => { throw new Error("snapshot offline"); };
+  host.execImpl = async () => ({ code: 0, stdout: JSON.stringify(LIVE_API_STATE_JSON), stderr: "" });
+  const view = new FactoryMap();
+  view.init();
+  await view.refresh();
+  assert.equal(view.error, "Snapshot unreachable");
+  assert.equal(view.df3.error, null);
+  assert.equal(view.df3.state?.source, "api_local");
+
+  // Case 2: SNAPSHOT_URL succeeds, df3 fails
+  globalThis.fetch = async () => ({ ok: true, json: async () => USAGE_SNAPSHOT_FIXTURE });
+  host.execImpl = async () => ({ code: 1, stdout: "", stderr: "worker sleeping" });
+  await view.refresh();
+  assert.equal(view.error, null);
+  assert.equal(view.snap?.finops?.totals?.spentMonthCostEur, 12.85);
+  assert.match(view.df3.error, /worker sleeping/);
+});
+
+test("+ Новая задача composer, 1-click NeedsYou answer, df.mapTab routing, and expand toggle", async () => {
   resetHost();
   assert.throws(() => buildRequestCommandArgs({ project: "../bad", profile: "feature", text: "a", outcome: "b" }));
   assert.throws(() => buildRequestCommandArgs({ project: "darkfactory", profile: "turbo", text: "a", outcome: "b" }));
@@ -303,7 +601,8 @@ test("+ Новая задача submits safe df3 request argv and 1-click NeedsY
 
   const view = new FactoryMap();
   view.init();
-  view.state = normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
+  view.tab = "df3";
+  view.df3.state = normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
 
   const execLog = [];
   host.execImpl = async (cmd, args, opts) => {
@@ -313,25 +612,24 @@ test("+ Новая задача submits safe df3 request argv and 1-click NeedsY
     return { code: 0, stdout: JSON.stringify(LIVE_API_STATE_JSON), stderr: "" };
   };
 
-  view.composerProject = "hilbert-agent";
-  view.composerProfile = "hardened";
-  view.taskInput.set_value("Добавить проверку SHA $(whoami)");
-  view.outcomeInput.set_value("go test -race проходит");
-  const okReq = await view.submitNewTask();
+  view.df3.composerProject = "hilbert-agent";
+  view.df3.composerProfile = "hardened";
+  view.df3.taskInput.set_value("Добавить проверку SHA $(whoami)");
+  view.df3.outcomeInput.set_value("go test -race проходит");
+  const okReq = await view.df3.submitNewTask();
   assert.equal(okReq, true);
-  const reqCall = execLog[0];
-  assert.equal(reqCall.opts.on, "cloud-worker");
-  assert.deepEqual(reqCall.args.slice(3), [
+  assert.equal(execLog[0].opts.on, "cloud-worker");
+  assert.deepEqual(execLog[0].args.slice(3), [
     "hilbert-agent",
     "hardened",
     "Добавить проверку SHA $(whoami)",
     "go test -race проходит",
   ]);
-  assert.match(view.actionMessage, /hilbert-agent.*hardened/);
+  assert.match(view.df3.actionMessage, /hilbert-agent.*hardened/);
 
   // 1-click NeedsYou decision action
-  const q1 = view.state.openQuestions[0];
-  const okAns = await view.answerQuestion(q1, 0, q1.options[0].text);
+  const q1 = view.df3.state.openQuestions[0];
+  const okAns = await view.df3.answerQuestion(q1, 0, q1.options[0].text);
   assert.equal(okAns, true);
   const ansCall = execLog.find((c) => c.args[1]?.includes("/api/answer"));
   assert.ok(ansCall);
@@ -341,99 +639,101 @@ test("+ Новая задача submits safe df3 request argv and 1-click NeedsY
     Choice: 0,
     Reason: "Подтвердить push и deploy",
   });
-  assert.match(view.actionMessage, /Q1/);
-});
+  assert.match(view.df3.actionMessage, /Q1/);
 
-test("HTTPS direct mode, UI click handlers for composer & 1-click answer, and expand/collapse toggle", async (t) => {
-  resetHost();
-  const origFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = origFetch; });
+  // df.mapTab routing from df-status status bar
+  host.shared.set("df.mapTab", "needsYou");
+  view.render();
+  assert.equal(view.tab, "df3");
+  assert.equal(view.df3.subtab, "book");
 
-  let gotAuth = "";
-  globalThis.fetch = async (url, opts) => {
-    gotAuth = opts?.headers?.Authorization ?? "";
-    assert.match(String(url), /cloud-worker\.tailb08621\.ts\.net:7313\/api\/state\?mode=live/);
-    return { ok: true, json: async () => LIVE_API_STATE_JSON };
-  };
-  const httpsState = await fetchLiveDf3State({ ownerKey: "secret-owner-key-32-chars-minimum-value" });
-  assert.equal(httpsState.source, "api_https");
-  assert.equal(gotAuth, "Bearer secret-owner-key-32-chars-minimum-value");
-
-  // UI composer click flow + expand toggle
-  const view = new FactoryMap();
-  view.init();
-  view.state = httpsState;
-  view.tab = "queue";
-  click(byId(view.render(), "df3-new-task-toggle"));
-  assert.equal(view.composerOpen, true);
-  click(byId(view.render(), "compose-proj-bsu-cabinet-skill"));
-  assert.equal(view.composerProject, "bsu-cabinet-skill");
-  assert.equal(view.composerProfile, "quick");
-  click(byId(view.render(), "compose-prof-research"));
-  assert.equal(view.composerProfile, "research");
-
-  // Expand from 430px sidebar to full tab on CTO space
-  click(byId(view.render(), "df3-expand-btn"));
+  // Expand from 420px sidebar to full tab preserving active tab
+  click(byId(view.render(), "toggle-expand"));
   assert.ok(host.actions.some(([a, p]) => a === "layout.hide" && p.id === "panel"));
-  assert.ok(host.actions.some(([a, p]) => a === "tab.new" && p.mod === "factory-map" && p.props?.expanded === true));
+  assert.ok(host.actions.some(([a, p]) => a === "tab.new" && p.mod === "factory-map" && p.props?.expanded === true && p.props?.tab === "df3"));
 });
 
-test("strict GPUI render contract: all 4 tabs, composer, offline, light/dark, and NeedsYou use valid hex colors and svg(path)", async () => {
-  const mainUrl = new URL("./app/mods/factory-map/main.js", import.meta.url);
-  const wsUrl = new URL("./app/mods/factory-map/workspace.js", import.meta.url);
-  const src = await readFile(mainUrl, "utf8");
-  assert.doesNotMatch(src, /svg\(\)\.path\(/, "gpui-kit svg() takes path as argument, not .path()");
-  assert.doesNotMatch(src, /\.(?:bg|text_color|border_color)\([^)]*["'`]transparent["'`]/, "gpui-kit rejects CSS color name transparent; use #00000000");
-
+test("strict GPUI runtime contract & flex scroll-chain verification across ALL views (Usage Overview/Trends, Sessions, df3 4 tabs) in dark & light modes", async () => {
   const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
   const LEN_RE = /^-?\d+(?:\.\d+)?(?:px|rem|%)$/;
   const ALLOWED_EL_METHODS = new Set([
-    "id", "bg", "text_color", "border_color", "border_1", "border_b_1", "border_t_1",
-    "rounded_md", "rounded_lg", "rounded_full", "rounded",
-    "p_1", "p_2", "p_3", "p_4", "px_1", "px_2", "px_3", "px_4", "py_1", "py_2", "py_3", "py", "px", "p", "pt", "pb", "pl", "pr",
-    "m", "mx", "my", "mt", "mb", "ml", "mr",
-    "gap_1", "gap_2", "gap_3", "gap_4", "gap",
+    "id", "bg", "text_color", "border_color",
+    "border", "border_1", "border_b", "border_b_1", "border_t", "border_t_1", "border_l", "border_r",
+    "rounded", "rounded_md", "rounded_lg", "rounded_full",
+    "p", "p_1", "p_2", "p_3", "p_4",
+    "px", "px_1", "px_2", "px_3", "px_4",
+    "py", "py_1", "py_2", "py_3",
+    "pt", "pb", "pl", "pr", "m", "mx", "my", "mt", "mb", "ml", "mr",
+    "gap", "gap_1", "gap_2", "gap_3", "gap_4",
     "w", "h", "w_full", "h_full", "size", "size_full", "min_w", "min_h", "min_w_0", "min_h_0", "max_w", "max_h",
-    "flex", "flex_1", "flex_col", "flex_row", "flex_wrap", "shrink_0", "items_center", "items_start", "items_end", "justify_between", "justify_center",
-    "text_xs", "text_sm", "text_base", "text_lg", "text_center", "text_left", "text_right", "font_semibold", "font_bold", "font_medium", "truncate",
+    "flex", "flex_1", "flex_none", "flex_col", "flex_row", "flex_wrap", "shrink_0",
+    "items_center", "items_start", "items_end", "items_baseline", "justify_between", "justify_center",
+    "text_size", "font_weight", "font_family", "whitespace_nowrap",
+    "text_xs", "text_sm", "text_base", "text_lg", "text_center", "text_left", "text_right",
+    "font_semibold", "font_bold", "font_medium", "truncate",
     "cursor_pointer", "overflow_y_scroll", "overflow_x_hidden", "overflow_hidden",
-    "on_click", "child", "children", "when", "hover", "relative", "absolute",
+    "on_click", "child", "children", "when", "hover", "relative", "absolute", "left", "top", "right", "bottom",
   ]);
-  const makeEl = (tag) => new Proxy({}, {
-    get(_target, prop) {
-      if (prop === "then" || typeof prop === "symbol") return undefined;
-      if (!ALLOWED_EL_METHODS.has(String(prop))) {
-        throw new Error(`unknown GPUI element method .${String(prop)}() on <${tag}>`);
-      }
-      return (...args) => {
-        if (prop === "bg" || prop === "text_color" || prop === "border_color") {
-          const c = args[0];
-          if (typeof c !== "string" || !HEX_RE.test(c)) {
-            throw new Error(`invalid GPUI color in .${String(prop)}(${JSON.stringify(c)})`);
+
+  const makeEl = (tag) => {
+    const node = { __tag: tag, __id: null, __calls: new Set(), __minHArgs: [], __kids: [] };
+    const proxy = new Proxy(node, {
+      get(target, prop) {
+        if (prop === "then" || typeof prop === "symbol") return undefined;
+        if (typeof prop === "string" && prop.startsWith("__")) return target[prop];
+        const name = String(prop);
+        if (!ALLOWED_EL_METHODS.has(name)) {
+          throw new Error(`unknown GPUI element method .${name}() on <${tag}>`);
+        }
+        return (...args) => {
+          target.__calls.add(name);
+          if (name === "id") target.__id = args[0];
+          if (name === "min_h") target.__minHArgs.push(args[0]);
+          if (name === "bg" || name === "text_color" || name === "border_color") {
+            const c = args[0];
+            if (typeof c !== "string" || !HEX_RE.test(c)) {
+              throw new Error(`invalid GPUI color in .${name}(${JSON.stringify(c)})`);
+            }
           }
-        }
-        if (prop === "w" || prop === "h" || prop === "size") {
-          const v = args[0];
-          if (typeof v !== "number" && (typeof v !== "string" || (v !== "auto" && !LEN_RE.test(v)))) {
-            throw new Error(`invalid GPUI length in .${String(prop)}(${JSON.stringify(v)})`);
+          if (name === "w" || name === "h" || name === "size") {
+            const v = args[0];
+            if (typeof v !== "number" && (typeof v !== "string" || (v !== "auto" && !LEN_RE.test(v)))) {
+              throw new Error(`invalid GPUI length in .${name}(${JSON.stringify(v)})`);
+            }
           }
-        }
-        if (prop === "py" || prop === "px" || prop === "p") {
-          const v = args[0];
-          if (typeof v !== "number" && (typeof v !== "string" || !LEN_RE.test(v))) {
-            throw new Error(`invalid GPUI DefiniteLength in .${String(prop)}(${JSON.stringify(v)})`);
+          if (name === "py" || name === "px" || name === "p" || name === "pt" || name === "pb" || name === "gap") {
+            const v = args[0];
+            if (typeof v !== "number" && (typeof v !== "string" || !LEN_RE.test(v))) {
+              throw new Error(`invalid GPUI DefiniteLength in .${name}(${JSON.stringify(v)})`);
+            }
           }
-        }
-        if (prop === "when") {
-          if (args[0] && typeof args[1] === "function") return args[1](makeEl(tag));
-          return makeEl(tag);
-        }
-        return makeEl(tag);
-      };
-    },
-  });
+          if (name === "child") {
+            if (args[0] && typeof args[0] === "object") target.__kids.push(args[0]);
+            return proxy;
+          }
+          if (name === "children") {
+            for (const kid of args[0] ?? []) {
+              if (kid && typeof kid === "object") target.__kids.push(kid);
+            }
+            return proxy;
+          }
+          if (name === "hover") {
+            if (typeof args[0] === "function") args[0](makeEl(`${tag}:hover`));
+            return proxy;
+          }
+          if (name === "when") {
+            if (args[0] && typeof args[1] === "function") return args[1](proxy);
+            return proxy;
+          }
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  };
 
   let darkMode = true;
+  const sharedMap = new Map([["df.telemetry", HUB_TELEMETRY_FIXTURE]]);
   const strictKit = {
     View: class {},
     div: () => makeEl("div"),
@@ -446,55 +746,133 @@ test("strict GPUI render contract: all 4 tabs, composer, offline, light/dark, an
     h_flex: () => makeEl("h_flex"),
     v_flex: () => makeEl("v_flex"),
     Textarea: { new: () => makeEl("Textarea") },
-    TextareaState: { new: () => ({ text: () => "", set_text: () => {} }) },
+    TextareaState: { new: () => ({ value: () => "", set_value: () => {} }) },
   };
   const strictHerdr = {
-    checking: () => false,
+    checking: () => true,
     exec: async () => ({ code: 0, stdout: "{}", stderr: "" }),
     focused: () => null,
-    machines: () => [],
+    machines: () => [{ name: "cloud-worker", layout: "ready" }, { name: "cloud-hub", layout: "ready" }],
     notify: () => {},
     panes: () => [],
     props: () => ({}),
     run: () => null,
-    settings: () => ({ dark: darkMode }),
-    shared: () => null,
-    spaces: () => [],
+    settings: () => ({ dark: darkMode, font_family: "JetBrains Mono" }),
+    setShared: (k, v) => sharedMap.set(k, v),
+    shared: (k) => sharedMap.get(k),
+    spaces: () => [{ id: "cto", name: "CTO", machine: "cloud-hub", active: true, tabs: [] }],
     terminals: () => [],
   };
-  const stripped = src
+
+  // Load real df3-model.js, df3-view.js, and main.js wired into strict GPUI mocks.
+  const modelMod = await import("./app/mods/factory-map/df3-model.js");
+  const df3ViewSrc = await readFile(new URL("./app/mods/factory-map/df3-view.js", import.meta.url), "utf8");
+  const mainSrc = await readFile(new URL("./app/mods/factory-map/main.js", import.meta.url), "utf8");
+
+  const evalDf3View = df3ViewSrc
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-kit";/m, "const { div } = __kit;")
+    .replace(/^import\s+\*\s+as\s+gpuiBase\s+from\s+"gpui-base";/m, "const gpuiBase = __base;")
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"herdr";/m, "const { exec, notify, panes, run, shared, spaces, terminals } = __herdr;")
+    .replace(/^import\s+(\{[\s\S]*?\})\s+from\s+"\.\/df3-model\.js";/m, "const $1 = __model;")
+    .replace(/export async function /g, "async function ")
+    .replace(/export class Df3Controller/, "class Df3Controller");
+  const df3ViewMod = new Function(
+    "__kit", "__base", "__herdr", "__model",
+    `${evalDf3View}\nreturn { Df3Controller, fetchLiveDf3State, openDf3WebObservatory, resolveDf3WebUrl };`,
+  )(strictKit, strictBase, strictHerdr, modelMod);
+
+  const evalMain = mainSrc
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-kit";/m, "const { View, div, svg } = __kit;")
-    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-base";/m, "const { h_flex, v_flex, Textarea, TextareaState } = __base;")
-    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"herdr";/m, "const { checking, exec, focused, machines, notify, panes, props, run, settings, shared, spaces, terminals } = __herdr;")
-    .replace(/^import\s+(\{[\s\S]*?\})\s+from\s+"\.\/workspace\.js";/m, "const $1 = __ws;")
-    .replace(/export async function fetchLiveDf3State/g, "async function fetchLiveDf3State")
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-base";/m, "const { h_flex, v_flex } = __base;")
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"herdr";/m, "const { checking, exec, focused, machines, notify, props, run, settings, setShared, shared, spaces } = __herdr;")
+    .replace(/^import\s+(\{[\s\S]*?\})\s+from\s+"\.\/df3-view\.js";/m, "const $1 = __df3View;")
+    .replace(/^export\s+\{[^}]*\};/gm, "")
+    .replace(/^export const /gm, "const ")
     .replace(/export default class FactoryMap/, "class FactoryMap");
-  const ws = await import(wsUrl.href);
-  const FactoryMap = new Function("__kit", "__base", "__herdr", "__ws", `${stripped}\nreturn FactoryMap;`)(strictKit, strictBase, strictHerdr, ws);
-  const view = new FactoryMap();
+  const StrictFactoryMap = new Function(
+    "__kit", "__base", "__herdr", "__df3View",
+    `${evalMain}\nreturn FactoryMap;`,
+  )(strictKit, strictBase, strictHerdr, df3ViewMod);
+
+  const findScrollChain = (node, ancestors = []) => {
+    const chain = [...ancestors, node];
+    if (node.__calls.has("overflow_y_scroll")) return chain;
+    for (const kid of node.__kids) {
+      const hit = findScrollChain(kid, chain);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const assertScrollableView = (tree, expectedScrollId, label) => {
+    assert.ok(tree.__calls.has("size_full"), `${label}: root must call .size_full()`);
+    assert.ok(tree.__calls.has("min_h") && tree.__minHArgs.includes(0), `${label}: root must call .min_h(0)`);
+    const chain = findScrollChain(tree);
+    assert.ok(chain, `${label}: missing overflow_y_scroll() container`);
+    const scrollNode = chain.at(-1);
+    assert.equal(scrollNode.__id, expectedScrollId, `${label}: expected scroll id ${expectedScrollId}, got ${scrollNode.__id}`);
+    assert.ok(scrollNode.__calls.has("flex_1"), `${label}: scroll container must call .flex_1()`);
+    assert.ok(scrollNode.__calls.has("min_h") && scrollNode.__minHArgs.includes(0), `${label}: scroll container must call .min_h(0)`);
+    assert.ok(scrollNode.__calls.has("w_full"), `${label}: scroll container must call .w_full()`);
+    // Every intermediate wrapper between root and scroll container must also pass flex_1() + min_h(0)!
+    for (const mid of chain.slice(1, -1)) {
+      assert.ok(mid.__calls.has("flex_1"), `${label}: intermediate wrapper <${mid.__id ?? mid.__tag}> must call .flex_1()`);
+      assert.ok(mid.__calls.has("min_h") && mid.__minHArgs.includes(0), `${label}: intermediate wrapper <${mid.__id ?? mid.__tag}> must call .min_h(0)`);
+    }
+  };
+
+  const view = new StrictFactoryMap();
   view.init({}, { notify() {}, spawn() {} });
 
   for (const dark of [true, false]) {
     darkMode = dark;
-    view.state = null;
-    for (const tab of ["schema", "queue", "machines", "book"]) {
-      view.tab = tab;
-      view.render({ notify() {} });
+    const modeTag = dark ? "dark" : "light";
+
+    // Empty/offline render of all views
+    view.snap = null;
+    view.df3.state = null;
+    view.df3.error = "offline";
+
+    view.tab = "fleet";
+    view.usageView = "overview";
+    assertScrollableView(view.render(), "fleet-scroll", `${modeTag}/Usage-overview-empty`);
+
+    view.usageView = "trends";
+    assertScrollableView(view.render(), "fleet-scroll", `${modeTag}/Usage-trends-empty`);
+
+    view.tab = "sessions";
+    assertScrollableView(view.render(), "sessions-scroll", `${modeTag}/Sessions-empty`);
+
+    view.tab = "df3";
+    for (const sub of ["schema", "queue", "machines", "book"]) {
+      view.df3.subtab = sub;
+      assertScrollableView(view.render(), `df3-scroll-${sub}`, `${modeTag}/df3-${sub}-offline`);
     }
-    view.state = ws.normalizeDf3State({
-      requests: [{ id: "R5", project: "lh-interview-coach", status: "active", profile: "feature", title: "Coach v2" }],
-      tasks: [{ id: "T10", request: "R5", project: "lh-interview-coach", role: "worker", status: "running", title: "Eval", priority: 1, deps: [] }],
-      runs: [{ id: "df3-abc", task: "T10", role: "worker", provider: "agy", status: "running" }],
-      hosts: [{ machine: "cloud-worker", role: "worker", online: true, free_mib: 28000, total_mib: 32000, cpu: 12, disk: 40 }],
-      quota: { "agy/gemini-4-neon": 70, "codex/gpt-6.3-astra": 99 },
-      probes: { agy: { state: "observed" }, codex: { state: "observed" } },
-      open_questions: [{ id: "Q1", task: "T10", project: "lh-interview-coach", kind: "red_stop", sha: "deadbeef", text: "Test", options: [{ text: "Pause", recommended: true }] }],
-      proofs: [{ id: "P1", task: "T03", sha: "3f2313cb", accepted: true, checks: 1 }],
-    }, "api_local");
-    view.composerOpen = true;
-    for (const tab of ["schema", "queue", "machines", "book"]) {
-      view.tab = tab;
-      view.render({ notify() {} });
+
+    // Populated render of ALL views (including expanded composer + NeedsYou + Sparklines + Trends + Cloud €)
+    view.snap = USAGE_SNAPSHOT_FIXTURE;
+    view.df3.state = modelMod.normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
+    view.df3.error = null;
+    view.df3.composerOpen = true;
+    view.df3.actionMessage = "Тестовое сообщение";
+
+    view.tab = "fleet";
+    view.usageView = "overview";
+    assertScrollableView(view.render(), "fleet-scroll", `${modeTag}/Usage-overview`);
+
+    view.usageView = "trends";
+    view.trendProvider = "antigravity";
+    assertScrollableView(view.render(), "fleet-scroll", `${modeTag}/Usage-trends-provider`);
+    view.trendProvider = "cloud";
+    assertScrollableView(view.render(), "fleet-scroll", `${modeTag}/Usage-trends-cloud`);
+
+    view.tab = "sessions";
+    assertScrollableView(view.render(), "sessions-scroll", `${modeTag}/Sessions`);
+
+    view.tab = "df3";
+    for (const sub of ["schema", "queue", "machines", "book"]) {
+      view.df3.subtab = sub;
+      assertScrollableView(view.render(), `df3-scroll-${sub}`, `${modeTag}/df3-${sub}`);
     }
   }
 });

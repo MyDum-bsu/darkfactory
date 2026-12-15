@@ -29,6 +29,7 @@ type Server struct {
 	Assets              fs.FS
 	Host, Secret, Token string
 	MiniOrigin          string
+	PublicOrigin        string
 	Owner               int64
 	Keys                map[string]string
 	Write, MiniOnly     bool
@@ -235,9 +236,25 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deny := func() { http.Error(w, "Нет доступа", http.StatusForbidden) }
 	path := r.URL.Path
 	mini := strings.HasPrefix(path, "/miniapp/")
+	var publicHost string
+	if s.PublicOrigin != "" && ValidMiniOrigin(s.PublicOrigin) {
+		if u, err := url.Parse(s.PublicOrigin); err == nil {
+			publicHost = u.Host
+		}
+	}
+	hostOK := r.Host == s.Host || (!mini && publicHost != "" && r.Host == publicHost)
 	origin := r.Header.Get("Origin")
-	allowed := origin == "" || origin == "http://"+s.Host || mini && origin == s.MiniOrigin && ValidMiniOrigin(origin)
-	if r.Host != s.Host || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || !allowed || r.Header.Get("Sec-Fetch-Site") == "cross-site" && path != "/miniapp/" {
+	allowed := origin == "" || origin == "http://"+s.Host || (!mini && publicHost != "" && origin == s.PublicOrigin) || (mini && origin == s.MiniOrigin && ValidMiniOrigin(origin))
+	secFetchSites := r.Header.Values("Sec-Fetch-Site")
+	crossSite := false
+	for _, v := range secFetchSites {
+		if v == "cross-site" {
+			crossSite = true
+			break
+		}
+	}
+	crossSiteOK := path == "/miniapp/" || (r.Method == http.MethodGet && path == "/" && len(r.Header.Values("Sec-Fetch-Mode")) == 1 && r.Header.Get("Sec-Fetch-Mode") == "navigate" && len(r.Header.Values("Sec-Fetch-Dest")) <= 1 && r.Header.Get("Sec-Fetch-Dest") != "iframe")
+	if !hostOK || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || len(secFetchSites) > 1 || !allowed || crossSite && !crossSiteOK {
 		deny()
 		return
 	}

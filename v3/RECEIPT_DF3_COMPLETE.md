@@ -51,13 +51,13 @@ All 6 screenshots captured via headless Chromium against a temporary read-only c
 ## Pillar 3 — Native Herdr `df3` Panel Mod (`ops/herdr/app/mods/factory-map/`)
 
 - Completely migrated `ops/herdr/app/mods/factory-map/main.js` and `ops/herdr/app/mods/factory-map/workspace.js` off dead v2 `cloud-brain` `SNAPSHOT_URL` / `vercel-board` (`#34086`) onto live `df3`:
-  - Tiered live data loading: optional direct authenticated HTTPS (`https://cloud-worker.tailb08621.ts.net:7313/api/state?mode=live`) → zero-setup loopback `http://127.0.0.1:7313/api/state?mode=live` via `exec` on `cloud-worker` (key stays on `cloud-worker`, passed over `curl -K -` stdin) → graceful fallback to `df3 status --book ~/.local/state/df3-live/book.db --json` on `cloud-worker`.
+  - Tiered live data loading: optional direct authenticated HTTPS (`https://<tailnet-host>:7313/api/state?mode=live`) → zero-setup loopback `http://127.0.0.1:7313/api/state?mode=live` via `exec` on `cloud-worker` (key stays on `cloud-worker`, passed over `curl -K -` stdin) → graceful fallback to `df3 status --book ~/.local/state/df3-live/book.db --json` on `cloud-worker`.
   - Compact 4-tab GPUI instrument (`430px` sidebar + expanded full tab):
     - **`Схема`**: smart-ranked request selector + visual task pipeline nodes (`Worker → L1 → L2 → Proof`) + multi-task DAG layers in expanded view; clicking any task focuses its real Herdr terminal tab/pane in its Space.
     - **`Очередь`**: all 9 enrolled projects with requests/tasks + inline `+ Новая задача` composer invoking `df3 request --write` with safe positional argv (zero shell injection).
     - **`Машины`**: live CPU / RAM / Disk / Online status for `cloud-worker`, `cloud-hub`, `cloud-brain` + `agy` / `codex` / `devin` quota bars.
     - **`Книга`**: open `NeedsYou` questions with 1-click Answer buttons (`POST /api/answer` with strict SHA binding) + Book Proofs (`P#`).
-  - Prominent compact `Web ↗` button opening `https://cloud-worker.tailb08621.ts.net:7313/`.
+  - Prominent compact `Web ↗` button opening `https://<tailnet-host>:7313/` (`__DF3_WEB_URL__`).
 - Added comprehensive Node test suite `ops/herdr/herdr-df3-panel.test.mjs` (6/6 passing).
 
 ---

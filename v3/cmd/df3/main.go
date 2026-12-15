@@ -69,7 +69,7 @@ func run(ctx context.Context, args []string) error {
   df3 run --portfolio --fleet FLEET --book DB [--registry DOCS]
   df3 status --book DB --json
   df3 request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
-  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN]
+  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
   df3 meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
   df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
@@ -114,6 +114,7 @@ From the assigned Herdr worktree
 	write := f.Bool("write", false, "explicit authority")
 	mini := f.Bool("mini-only", false, "dedicated public router")
 	miniOrigin := f.String("mini-origin", os.Getenv("DF3_MINI_ORIGIN"), "public HTTPS origin for /miniapp/ only")
+	publicOrigin := f.String("public-origin", os.Getenv("DF3_PUBLIC_ORIGIN"), "public HTTPS origin for Tailscale Serve proxy")
 	dry := f.Bool("dry-run", false, "no writes")
 	board := f.Bool("board", false, "read open Board tasks")
 	config := f.String("config", "", "enrollment file")
@@ -311,8 +312,11 @@ From the assigned Herdr worktree
 		if *miniOrigin != "" && !api.ValidMiniOrigin(*miniOrigin) {
 			return fault.New("MINI_ORIGIN", "Set --mini-origin or DF3_MINI_ORIGIN to https://host with an optional port and no path")
 		}
+		if *publicOrigin != "" && !api.ValidMiniOrigin(*publicOrigin) {
+			return fault.New("PUBLIC_ORIGIN", "Set --public-origin or DF3_PUBLIC_ORIGIN to https://host with an optional port and no path")
+		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
-		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin}
+		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin, PublicOrigin: *publicOrigin}
 		if *write {
 			keysPath := *meterKeysFile
 			if keysPath == "" {

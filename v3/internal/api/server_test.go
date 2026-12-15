@@ -319,3 +319,117 @@ func TestStateAuthWarningsMemGuardsAndStatusSince(t *testing.T) {
 		t.Fatalf("unexpected status_since for T01: got %d want %d", snap.StatusSince["T01"], nowMs-5000)
 	}
 }
+
+func TestPublicOrigin(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Change(1, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "sound", Name: "Sound", Rank: 1, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const publicHost = "worker.example.test:7313"
+	const publicOrigin = "https://" + publicHost
+	secret := rand.Text() + rand.Text()
+	app := Server{
+		Host:         "127.0.0.1:7313",
+		PublicOrigin: publicOrigin,
+		Live:         b,
+		Write:        true,
+		Secret:       secret,
+		Assets: fstest.MapFS{
+			"index.html":    {Data: []byte("<!doctype html><title>df3</title>")},
+			"assets/app.js": {Data: []byte("export const ok = true;")},
+		},
+	}
+
+	reqBody := `{"Project":"sound","Text":"Tailscale request","Outcome":"Green"}`
+	for _, tc := range []struct {
+		name     string
+		method   string
+		path     string
+		host     string
+		origin   string
+		auth     bool
+		site     string
+		mode     string
+		dest     string
+		body     string
+		wantCode int
+	}{
+		{name: "public GET /", method: http.MethodGet, path: "/", host: publicHost, wantCode: http.StatusOK},
+		{name: "public GET /assets/app.js", method: http.MethodGet, path: "/assets/app.js", host: publicHost, site: "same-origin", wantCode: http.StatusOK},
+		{name: "public GET / cross-site navigate (empty dest)", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "navigate", wantCode: http.StatusOK},
+		{name: "public GET / cross-site navigate document", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "navigate", dest: "document", wantCode: http.StatusOK},
+		{name: "public GET / cross-site iframe denied", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "navigate", dest: "iframe", wantCode: http.StatusForbidden},
+		{name: "public GET / cross-site non-navigate denied", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "cors", wantCode: http.StatusForbidden},
+		{name: "public GET /assets cross-site denied", method: http.MethodGet, path: "/assets/app.js", host: publicHost, site: "cross-site", mode: "navigate", wantCode: http.StatusForbidden},
+		{name: "public GET /api/state?mode=live with bearer + origin", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "same-origin", wantCode: http.StatusOK},
+		{name: "public GET /api/state?mode=live without bearer denied", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: false, wantCode: http.StatusForbidden},
+		{name: "public GET /api/state?mode=live cross-site denied", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "cross-site", mode: "navigate", wantCode: http.StatusForbidden},
+		{name: "public POST /api/request with bearer + matching origin", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "same-origin", body: reqBody, wantCode: http.StatusNoContent},
+		{name: "public POST /api/request with wrong origin denied", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: "https://evil.example.test", auth: true, body: reqBody, wantCode: http.StatusForbidden},
+		{name: "public POST /api/request cross-site denied", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "cross-site", mode: "navigate", body: reqBody, wantCode: http.StatusForbidden},
+		{name: "wrong Host header denied", method: http.MethodGet, path: "/", host: "evil.example.test:7313", wantCode: http.StatusForbidden},
+		{name: "public Host cannot hit /miniapp/", method: http.MethodGet, path: "/miniapp/", host: publicHost, wantCode: http.StatusForbidden},
+		{name: "loopback Host still works", method: http.MethodGet, path: "/api/state?mode=live", host: app.Host, origin: "http://" + app.Host, auth: true, wantCode: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			} else {
+				bodyReader = strings.NewReader("")
+			}
+			r := httptest.NewRequest(tc.method, tc.path, bodyReader)
+			r.Host = tc.host
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.auth {
+				r.Header.Set("Authorization", "Bearer "+secret)
+			}
+			if tc.site != "" {
+				r.Header.Set("Sec-Fetch-Site", tc.site)
+			}
+			if tc.mode != "" {
+				r.Header.Set("Sec-Fetch-Mode", tc.mode)
+			}
+			if tc.dest != "" {
+				r.Header.Set("Sec-Fetch-Dest", tc.dest)
+			}
+			if tc.method == http.MethodPost {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, r)
+			if w.Code != tc.wantCode {
+				t.Fatalf("got %d, want %d (body=%q)", w.Code, tc.wantCode, w.Body.String())
+			}
+			if !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self'") {
+				t.Fatalf("missing strict CSP header")
+			}
+			if w.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("missing Referrer-Policy header")
+			}
+		})
+	}
+
+	// Invalid PublicOrigin fails closed even if configured directly on Server struct.
+	for _, badOrigin := range []string{"http://worker.example.test:7313", "https://worker.example.test:7313/", "https://user@worker.example.test:7313"} {
+		badApp := app
+		badApp.PublicOrigin = badOrigin
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = publicHost
+		w := httptest.NewRecorder()
+		badApp.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("invalid PublicOrigin %q accepted with status %d", badOrigin, w.Code)
+		}
+	}
+}
