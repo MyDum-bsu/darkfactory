@@ -417,7 +417,7 @@ func (s Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	hosts := telemetry.Latest(st, atMs)
 	if len(hosts) == 0 && s.MemProbe != nil {
 		if total, free := s.MemProbe(); total > 0 {
-			hosts = map[string]*book.Sample{"local": {Machine: "local", Total: total, Free: free, At: atMs, Online: true}}
+			hosts = map[string]*book.Sample{"local": {Machine: "local", Role: telemetry.LocalHostRole(total), Total: total, Free: free, At: atMs, Online: true}}
 		}
 	}
 	var latestQueue book.Queue

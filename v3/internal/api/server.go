@@ -427,7 +427,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(v.Hosts) == 0 && len(v.MemGuards) == 0 {
 				if total, free := telemetry.Memory(); total > 0 {
-					local := map[string]*book.Sample{"local": {Machine: "local", Total: total, Free: free, At: at, Online: true}}
+					local := map[string]*book.Sample{"local": {Machine: "local", Role: telemetry.LocalHostRole(total), Total: total, Free: free, At: at, Online: true}}
 					if mg := telemetry.EvaluateMemGuards(local, 0, 1536, free, at); len(mg) > 0 {
 						v.MemGuards = mg
 					}

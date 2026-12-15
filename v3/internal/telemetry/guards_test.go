@@ -4,6 +4,7 @@ import (
 	"df3/internal/book"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,8 +127,8 @@ func TestEvaluateMemGuards(t *testing.T) {
 	at := int64(1797312000000)
 	hosts := map[string]*book.Sample{
 		"cloud-worker": {Machine: "cloud-worker", Free: 24000, Total: 32000, At: at, Online: true},
-		"cloud-hub":    {Machine: "cloud-hub", Free: 780, Total: 4096, At: at, Online: true},
-		"cloud-brain":  {Machine: "cloud-brain", Free: 2800, Total: 16000, At: at, Online: true},
+		"cloud-hub":    {Machine: "cloud-hub", Role: "hub", Free: 350, Total: 4096, At: at, Online: true},
+		"cloud-brain":  {Machine: "cloud-brain", Role: "worker", Free: 2800, Total: 16000, At: at, Online: true},
 		"offline-box":  nil,
 	}
 	guards := EvaluateMemGuards(hosts, 0, 1536, 0, at)
@@ -148,5 +149,61 @@ func TestEvaluateMemGuards(t *testing.T) {
 	fb := EvaluateMemGuards(nil, 1, 1536, 1200, at)
 	if len(fb) != 1 || fb[0].Machine != "scheduler" || fb[0].Severity != "crit" {
 		t.Fatalf("expected scheduler crit fallback, got %+v", fb)
+	}
+}
+
+func TestEvaluateMemGuardsRoleAwareNonWorkerHosts(t *testing.T) {
+	at := int64(1797323085000)
+	// Healthy production topology: 32 GiB worker with 1 active slot (need 3072 MiB),
+	// 4 GiB control-plane hub at 46% free, and 1 GiB brain VM at 55% free -> ZERO alerts.
+	healthy := map[string]*book.Sample{
+		"cloud-worker": {Machine: "cloud-worker", Role: "worker", Free: 28272, Total: 32088, At: at, Online: true},
+		"cloud-hub":    {Machine: "cloud-hub", Role: "hub", Free: 1817, Total: 3908, At: at, Online: true},
+		"cloud-brain":  {Machine: "cloud-brain", Role: "brain", Free: 528, Total: 953, At: at, Online: true},
+	}
+	if got := EvaluateMemGuards(healthy, 1, 1536, 28272, at); len(got) != 0 {
+		t.Fatalf("expected 0 alerts for healthy worker + hub + brain, got %+v", got)
+	}
+
+	// Genuine pressure on hub (warn at 650/3908 MiB) and brain (crit at 90/953 MiB) MUST still fire.
+	pressured := map[string]*book.Sample{
+		"cloud-worker": {Machine: "cloud-worker", Role: "worker", Free: 28000, Total: 32088, At: at, Online: true},
+		"cloud-hub":    {Machine: "cloud-hub", Role: "hub", Free: 650, Total: 3908, At: at, Online: true},
+		"cloud-brain":  {Machine: "cloud-brain", Role: "brain", Free: 90, Total: 953, At: at, Online: true},
+	}
+	got := EvaluateMemGuards(pressured, 2, 1536, 28000, at)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 alerts (brain crit, hub warn), got %+v", got)
+	}
+	if got[0].Machine != "cloud-brain" || got[0].Severity != "crit" || got[0].SlotMiB != 0 {
+		t.Fatalf("expected cloud-brain crit with SlotMiB=0, got %+v", got[0])
+	}
+	if got[1].Machine != "cloud-hub" || got[1].Severity != "warn" || got[1].SlotMiB != 0 {
+		t.Fatalf("expected cloud-hub warn with SlotMiB=0, got %+v", got[1])
+	}
+}
+
+func TestEvaluateMemGuardsFallbackAndOverflowSafety(t *testing.T) {
+	at := int64(1797323085000)
+	// Unlabeled local fallback samples on small control-plane hosts MUST NOT false-positive.
+	fallbackSmall := map[string]*book.Sample{
+		"local-brain": {Machine: "local-brain", Free: 528, Total: 953, At: at, Online: true},
+		"local-hub":   {Machine: "local-hub", Free: 1817, Total: 3908, At: at, Online: true},
+	}
+	if got := EvaluateMemGuards(fallbackSmall, 2, 1536, 0, at); len(got) != 0 {
+		t.Fatalf("expected 0 alerts for healthy unlabeled small hosts, got %+v", got)
+	}
+	if LocalHostRole(953) != "control" || LocalHostRole(3908) != "control" || LocalHostRole(32088) != "worker" {
+		t.Fatalf("unexpected LocalHostRole classification")
+	}
+
+	// Extreme values MUST NOT overflow or panic.
+	extreme := map[string]*book.Sample{
+		"huge-worker":  {Machine: "huge-worker", Role: "worker", Free: math.MaxInt64 / 2, Total: math.MaxInt64, At: at, Online: true},
+		"tight-worker": {Machine: "tight-worker", Role: "worker", Free: 500, Total: math.MaxInt64, At: at, Online: true},
+	}
+	got := EvaluateMemGuards(extreme, math.MaxInt, math.MaxInt, 0, at)
+	if len(got) != 1 || got[0].Machine != "tight-worker" || got[0].Severity != "crit" || got[0].NeedMiB <= 0 {
+		t.Fatalf("unexpected extreme-value mem guards: %+v", got)
 	}
 }
