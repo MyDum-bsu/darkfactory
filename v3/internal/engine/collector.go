@@ -6,7 +6,6 @@ import (
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
-	goruntime "runtime"
 	"df3/internal/strict"
 	"encoding/json"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +24,50 @@ import (
 
 const QuotaInterval = 2 * time.Minute
 const quotaGrace = 15 * time.Minute
+const devinFreeSeatID = "devin/swe-2.1"
+
+func devinCredentialsReady() bool {
+	home := os.Getenv("HOME")
+	if home == "" {
+		return false
+	}
+	path := filepath.Join(home, ".local", "share", "devin", "credentials.toml")
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Mode().Perm() != 0600 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [1]byte
+	n, err := f.Read(buf[:])
+	return err == nil && n > 0
+}
+
+func devinAuthStatus(ctx context.Context, bin string) bool {
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+	cmd := probeCmd(ctx, bin, "auth", "status")
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	return cmd.Wait() == nil
+}
+
+func devinAuthReady(ctx context.Context) bool {
+	bin, err := exec.LookPath("devin")
+	if err != nil {
+		return false
+	}
+	if devinCredentialsReady() {
+		return true
+	}
+	return devinAuthStatus(ctx, bin)
+}
 
 // A site adapter emits a percentage or fresh per-model counters/headers.
 // Authorization stays in each native client. Never persist its raw transcript.
@@ -235,7 +279,15 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 			}
 		}
 		raw, ok := readProbe(ctx, p)
+		if !ok && !explicit && provider == "devin" && p.Command != "" {
+			raw, ok = readProbe(ctx, Probe{File: filepath.Join(os.Getenv("HOME"), ".local/state/darkfactory", "devin-usage.json")})
+		}
 		if !ok {
+			if !explicit && provider == "devin" && devinAuthReady(ctx) {
+				pct = 100
+				known = true
+				break
+			}
 			return out
 		}
 		if n, e := strconv.Atoi(strings.TrimSpace(string(raw))); e == nil {
@@ -267,7 +319,7 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 		n, ok := source.Remaining[id]
 		if h, has := source.Headers[id]; has {
 			n, ok = runtime.QuotaHeader(h)
-		} else if !ok {
+		} else if !ok && (provider != "devin" || id == devinFreeSeatID) {
 			n, ok = pct, known
 		}
 		if ok && n >= 0 && n <= 100 {
