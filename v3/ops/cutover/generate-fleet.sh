@@ -125,6 +125,7 @@ REQUIRED_PROJECTS = {
     "music-restoration",
     "personal-intel",
     "bsu-cabinet-skill",
+    "agent-catalog",
 }
 PRIVATE_LOCKED = {"personal-intel", "moml-course"}
 VALID_PROFILES = {"quick", "feature", "hardened", "research"}
@@ -713,7 +714,7 @@ if output_path and not validate_only:
                 f"      - {{provider: {yq(s['provider'])}, family: {yq(s['family'])}, model: {yq(s['model'])}}}"
             )
         lines.append("    role_providers:")
-        for role in ["teamlead", "worker", "critic", "arbiter"]:
+        for role in ["teamlead", "worker", "critic", "spec_critic", "spec_review", "arbiter"]:
             if role in role_providers:
                 items = ", ".join(yq(x) for x in role_providers[role])
                 lines.append(f"      {role}: [{items}]")

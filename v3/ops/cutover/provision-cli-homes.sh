@@ -449,6 +449,22 @@ try:
             finally:
                 os.close(c_fd)
 
+            host_devin_creds = home_raw / ".local" / "share" / "devin" / "credentials.toml"
+            if host_devin_creds.exists():
+                loc_fd = open_sub_dir(h_fd, ".local")
+                try:
+                    sh_fd = open_sub_dir(loc_fd, "share")
+                    try:
+                        dv_fd = open_sub_dir(sh_fd, "devin")
+                        try:
+                            safe_symlink(dv_fd, "credentials.toml", host_devin_creds, allow_regular_refresh=True)
+                        finally:
+                            os.close(dv_fd)
+                    finally:
+                        os.close(sh_fd)
+                finally:
+                    os.close(loc_fd)
+
             cx_fd = open_sub_dir(h_fd, ".codex")
             try:
                 safe_symlink(cx_fd, "auth.json", home_raw / ".codex" / "auth.json")

@@ -102,11 +102,18 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 
 	var doc struct {
-		Slots    int `json:"slots"`
-		SlotMiB  int `json:"memory_per_slot_mib"`
+		Slots   int `json:"slots"`
+		SlotMiB int `json:"memory_per_slot_mib"`
+		Seats   []struct {
+			Provider string `json:"provider"`
+			Family   string `json:"family"`
+			Model    string `json:"model"`
+		} `json:"seats"`
 		Projects []struct {
 			Project        string `json:"project"`
+			Name           string `json:"name"`
 			Space          string `json:"space"`
+			ScopeMode      string `json:"scope_mode"`
 			Publish        bool   `json:"publish"`
 			DefaultProfile string `json:"default_profile"`
 			AgyMode        string `json:"agy_mode"`
@@ -115,13 +122,33 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Projects) != 9 || doc.Slots < 1 || doc.SlotMiB < 256 {
+	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 {
 		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d", len(doc.Projects), doc.Slots, doc.SlotMiB)
 	}
+	hasOpusSeat := false
+	for _, s := range doc.Seats {
+		if s.Provider == "devin" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
+			hasOpusSeat = true
+			break
+		}
+	}
+	if !hasOpusSeat {
+		t.Fatalf("fleet-prod.json missing devin/anthropic/claude-opus-5.5 seat: %+v", doc.Seats)
+	}
 	wantDefaults := map[string]string{}
+	wantSpaces := map[string]string{
+		"darkfactory":    "sp7ad4b895c2e083864ce25accf8f4184b",
+		"hilbert-agent":  "sp22c6ca82eb664595d1e7828b405da2c4",
+		"personal-intel": "sp9b4d2e8a7f1c4b65a3e0d9c8b7a6f5e4",
+		"agent-catalog":  "sp7c4e8a9b1d2f4036a5c8e1d9b2f4a6c0",
+	}
+	hasAgentCatalog := false
 	for _, p := range doc.Projects {
 		if !runtime.ValidSpaceID(p.Space) {
 			t.Fatalf("project %s has invalid space id %q", p.Project, p.Space)
+		}
+		if wantSpace, ok := wantSpaces[p.Project]; ok && p.Space != wantSpace {
+			t.Fatalf("project %s space=%q want %q", p.Project, p.Space, wantSpace)
 		}
 		if !book.ValidProfile(p.DefaultProfile) {
 			t.Fatalf("project %s has invalid default_profile %q", p.Project, p.DefaultProfile)
@@ -132,7 +159,16 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		if p.Project == "personal-intel" && p.Publish {
 			t.Fatal("personal-intel must never have publish=true")
 		}
+		if p.Project == "agent-catalog" {
+			hasAgentCatalog = true
+			if p.Name != "Agent Catalog" || p.ScopeMode != "strict" || p.Publish {
+				t.Fatalf("unexpected agent-catalog config: %+v", p)
+			}
+		}
 		wantDefaults[p.Project] = p.DefaultProfile
+	}
+	if !hasAgentCatalog {
+		t.Fatal("fleet-prod.json missing project #10 agent-catalog")
 	}
 
 	// Render fleet YAML including tools, pinned dummy image digest, and default_profile.
@@ -151,7 +187,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if err := readPolicy(outYAML, &m); err != nil {
 		t.Fatalf("generated fleet YAML failed df3 strict readPolicy: %v", err)
 	}
-	if len(m.Projects) != 9 || m.Slots != 6 || m.SlotMiB != 1536 {
+	if len(m.Projects) != 10 || m.Slots != 6 || m.SlotMiB != 1536 {
 		t.Fatalf("unexpected decoded manifest: projects=%d slots=%d mib=%d", len(m.Projects), m.Slots, m.SlotMiB)
 	}
 	for _, c := range m.Projects {
@@ -194,7 +230,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		t.Fatalf("expected Hilbert locked_offline creation, got: %s", out)
 	}
 
-	// Now EVERY SINGLE ONE of the 9 projects must pass openSite + Engine.Validate + unique Space IDs + preserved DefaultProfile!
+	// Now EVERY SINGLE ONE of the 10 projects must pass openSite + Engine.Validate + unique Space IDs + preserved DefaultProfile!
 	seenSpaces := map[string]bool{}
 	var sites []*site
 	defer func() {
@@ -286,7 +322,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dupYAML := strings.Replace(string(rawYAML), "sp0a66ce0a3fa0909c588cf6c228251d2e", "sp2238cfdea2b002629c14f78161fcf1dd", 1)
+	dupYAML := strings.Replace(string(rawYAML), "sp0a66ce0a3fa0909c588cf6c228251d2e", "sp7ad4b895c2e083864ce25accf8f4184b", 1)
 	if err := os.WriteFile(dupPath, []byte(dupYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +397,7 @@ for raw in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(finalBytes), "sp12eaba5b0ab7bd4373adf448a39b68b0") || !strings.Contains(string(finalBytes), "t299") {
+	if !strings.Contains(string(finalBytes), "sp22c6ca82eb664595d1e7828b405da2c4") || !strings.Contains(string(finalBytes), "t299") {
 		t.Fatalf("CAS retry lost concurrent edit or Hilbert space: %s", finalBytes)
 	}
 
@@ -431,7 +467,7 @@ def _checked_replace(src, dst):
             "fd = os.open(lock_p, os.O_RDWR)\n"
             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
             "raw = pathlib.Path(reg_p).read_text(encoding='utf-8')\n"
-            "saw_hilbert = 'sp12eaba5b0ab7bd4373adf448a39b68b0' in raw\n"
+            "saw_hilbert = 'sp22c6ca82eb664595d1e7828b405da2c4' in raw\n"
             "tmp = out_p + '.tmp'\n"
             "pathlib.Path(tmp).write_text(json.dumps({'saw_hilbert': saw_hilbert}), encoding='utf-8')\n"
             "os.replace(tmp, out_p)\n"
@@ -810,7 +846,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 			}
 			gotAuth.Store(true)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true,"counts":{"projects":9},"profiles":["quick","feature","hardened","research"]}`))
+			_, _ = w.Write([]byte(`{"ok":true,"counts":{"projects":10},"profiles":["quick","feature","hardened","research"]}`))
 		})}
 		go srv.Serve(ln)
 		defer srv.Close()
@@ -943,7 +979,7 @@ func TestCutoverRegularUserUnitMaskAutoRestoreAndZeroTokenArgv(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true,"counts":{"projects":9},"profiles":["quick","feature","hardened","research"]}`))
+			_, _ = w.Write([]byte(`{"ok":true,"counts":{"projects":10},"profiles":["quick","feature","hardened","research"]}`))
 		})}
 		go srv.Serve(ln)
 		defer srv.Close()
@@ -1923,6 +1959,106 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		}
 		if out, err := runProvision(t, symHome, symFleet, filepath.Join(symParent, "cli")); err == nil {
 			t.Fatalf("expected symlinked parent dir under HOME to fail closed:\n%s", out)
+		}
+	})
+
+	t.Run("DevinCredentialsSafeLinking", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fleetJSON, cliRoot := setupHome(t)
+
+		// 1. Missing host ~/.local/share/devin/credentials.toml -> clean no-op without error.
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("provision with absent devin credentials failed: %v\n%s", err, out)
+		}
+		projCreds := filepath.Join(cliRoot, "darkfactory", ".local", "share", "devin", "credentials.toml")
+		if _, err := os.Lstat(projCreds); !os.IsNotExist(err) {
+			t.Fatalf("expected absent isolated devin credentials.toml when host file missing, got err=%v", err)
+		}
+
+		// 2. Present host ~/.local/share/devin/credentials.toml -> safely symlinked and idempotent.
+		hostDevinDir := filepath.Join(fakeHome, ".local", "share", "devin")
+		if err := os.MkdirAll(hostDevinDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		hostDevinCreds := filepath.Join(hostDevinDir, "credentials.toml")
+		if err := os.WriteFile(hostDevinCreds, []byte("[devin]\nfixture = \"ok\"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("provision with host devin credentials failed: %v\n%s", err, out)
+		}
+		gotLink, err := os.Readlink(projCreds)
+		if err != nil || gotLink != hostDevinCreds {
+			t.Fatalf("expected .local/share/devin/credentials.toml -> %q, got target=%q err=%v", hostDevinCreds, gotLink, err)
+		}
+		// Idempotent second run.
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("idempotent re-provision with host devin credentials failed: %v\n%s", err, out)
+		}
+
+		// 3. Symlink-escape: unexpected symlink target for credentials.toml fails closed.
+		if err := os.Remove(projCreds); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(fakeHome, "escape.toml"), projCreds); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected unexpected devin credentials.toml symlink to fail closed:\n%s", out)
+		}
+
+		// 4. Symlink-escape: symlinked .local/share/devin directory fails closed via O_NOFOLLOW.
+		projDevinDir := filepath.Join(cliRoot, "darkfactory", ".local", "share", "devin")
+		if err := os.RemoveAll(projDevinDir); err != nil {
+			t.Fatal(err)
+		}
+		escapeDir := filepath.Join(fakeHome, "escape-devin-dir")
+		if err := os.MkdirAll(escapeDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(escapeDir, projDevinDir); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected symlinked .local/share/devin dir to fail closed:\n%s", out)
+		}
+	})
+
+	t.Run("GenerateFleetOptionalSpecRoleProviders", func(t *testing.T) {
+		t.Parallel()
+		fakeHome := t.TempDir()
+		prodFleetBytes, err := os.ReadFile(filepath.Join(cutoverDir, "fleet-prod.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prodFleet map[string]any
+		if err := json.Unmarshal(prodFleetBytes, &prodFleet); err != nil {
+			t.Fatal(err)
+		}
+		rp := prodFleet["role_providers"].(map[string]any)
+		rp["spec_critic"] = []string{"devin", "codex"}
+		rp["spec_review"] = []string{"devin"}
+		modBytes, err := json.Marshal(prodFleet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		modPath := filepath.Join(fakeHome, "fleet-spec-roles.json")
+		if err := os.WriteFile(modPath, modBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		outYAML := filepath.Join(fakeHome, "fleet-spec-roles.yaml")
+		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+			"--input", modPath, "--home", fakeHome, "--output", outYAML)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate-fleet with optional spec roles failed: %v\n%s", err, out)
+		}
+		rendered, err := os.ReadFile(outYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rendered), `spec_critic: ["devin", "codex"]`) ||
+			!strings.Contains(string(rendered), `spec_review: ["devin"]`) {
+			t.Fatalf("generated YAML missing optional spec_critic/spec_review role_providers:\n%s", rendered)
 		}
 	})
 }
