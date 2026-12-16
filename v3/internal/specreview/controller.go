@@ -1,0 +1,704 @@
+package specreview
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/runtime"
+	"df3/internal/strict"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ReviewOutput is the structured verdict returned by the blind Stage 3 reviewer.
+type ReviewOutput struct {
+	Status   string             `json:"status"`
+	Summary  string             `json:"summary"`
+	Findings []book.SpecFinding `json:"findings"`
+}
+
+// ParseReviewOutput strictly decodes a Stage 3 reviewer JSON verdict.
+func ParseReviewOutput(raw []byte) (ReviewOutput, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Empty Stage 3 reviewer output")
+	}
+	if _, ok := strict.Object(trimmed); !ok {
+		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 reviewer output must be an unambiguous JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var out ReviewOutput
+	if err := dec.Decode(&out); err != nil {
+		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Invalid Stage 3 reviewer JSON schema")
+	}
+	if out.Status != "pass" && out.Status != "revise" && out.Status != "block" {
+		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict status must be pass, revise, or block")
+	}
+	if !book.Clean(out.Summary) {
+		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict summary must be non-empty and clean")
+	}
+	return out, nil
+}
+
+// Config holds enrolled project settings and controller dependencies for Stage 3.
+type Config struct {
+	Book                *book.Book
+	Project             string
+	Repo                string
+	Home                string
+	Space               string
+	Machine             string
+	TerminalMachines    map[string]string
+	Seats               []runtime.Seat
+	RoleProviders       map[string][]string
+	PiCodexBin          string
+	BwrapBin            string
+	StoreDir            string
+	AllowTempStoreTest  bool
+	TrustedSessionRoots []string
+	Quota               map[string]int
+	Executor            Executor
+	Now                 func() int64
+}
+
+// Request carries the per-invocation CLI/caller parameters for `dfc spec-review`.
+type Request struct {
+	SpecPath       string
+	PlanPath       string
+	TicketsPath    string
+	CaseID         string
+	PreviousID     string
+	SessionID      string
+	SessionLogPath string
+	MinStep        int
+	AuthorFamily   string
+	Write          bool
+}
+
+// Result is returned by Run and emitted by `dfc spec-review --json`.
+type Result struct {
+	DryRun         bool            `json:"dry_run,omitempty"`
+	SecurityAudit  bool            `json:"security_audit"`
+	CaseID         string          `json:"case_id"`
+	Round          int             `json:"round"`
+	PreviousID     string          `json:"previous_id,omitempty"`
+	ManifestSHA256 string          `json:"manifest_sha256"`
+	AuthorFamilies []string        `json:"author_families"`
+	SelectedSeat   runtime.Seat    `json:"selected_seat"`
+	Run            *book.Run       `json:"run,omitempty"`
+	SpecReview     book.SpecReview `json:"spec_review"`
+}
+
+// CasePlan captures the validated case/round continuity resolved from Book state.
+type CasePlan struct {
+	CaseID     string
+	Round      int
+	PreviousID string
+	Prev       *book.SpecReview
+}
+
+// ResolveCaseRound enforces canonical deterministic CaseID, open-case anti-reset
+// (SPEC_REVIEW_OPEN_CASE_EXISTS), and linear round monotonicity (SPEC_REVIEW_CHAIN_BROKEN).
+func ResolveCaseRound(s book.State, project, cleanSpec, reqCaseID, reqPrevID string) (CasePlan, error) {
+	caseID := strings.TrimSpace(reqCaseID)
+	if caseID == "" {
+		caseID = book.SpecReviewCaseID(project, cleanSpec)
+	}
+	if !book.Clean(caseID) {
+		return CasePlan{}, fault.New("SPEC_REVIEW_CASE_ID", "Invalid --case-id")
+	}
+
+	latestByCase := map[string]book.SpecReview{}
+	for _, sr := range s.SpecReviews {
+		if cur, ok := latestByCase[sr.CaseID]; !ok || sr.Round > cur.Round {
+			latestByCase[sr.CaseID] = sr
+		}
+	}
+
+	// Open-case anti-reset: forbid opening a fresh case or using a different CaseID
+	// when any unclosed (revise/block) case exists for (project, cleanSpec).
+	for cid, latest := range latestByCase {
+		if cid == caseID {
+			continue
+		}
+		if latest.Project == project && latest.SpecPath == cleanSpec && latest.Status != "pass" {
+			return CasePlan{}, fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "An unclosed spec review case already exists for this spec; continue case "+cid)
+		}
+	}
+
+	latestSame, hasSame := latestByCase[caseID]
+	prevArg := strings.TrimSpace(reqPrevID)
+	if !hasSame {
+		if prevArg != "" {
+			return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "Round 1 cannot reference --previous-id")
+		}
+		return CasePlan{
+			CaseID:     caseID,
+			Round:      1,
+			PreviousID: "",
+		}, nil
+	}
+
+	if latestSame.Project != project || latestSame.SpecPath != cleanSpec {
+		return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "CaseID belongs to a different project or spec_path")
+	}
+	if prevArg != "" && prevArg != latestSame.ID {
+		return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "Supplied --previous-id does not match the latest round "+latestSame.ID)
+	}
+	prevCopy := latestSame
+	return CasePlan{
+		CaseID:     caseID,
+		Round:      latestSame.Round + 1,
+		PreviousID: latestSame.ID,
+		Prev:       &prevCopy,
+	}, nil
+}
+
+// SelectSeat selects an eligible Stage 3 reviewer seat respecting RoleProviders,
+// AuthorFamilies exclusion, D-88 OpenAI exclusion, engineering preference order
+// (openai/gpt-6.3-astra -> devin/swe-2.1 -> other non-anthropic -> anthropic), and quota.
+func SelectSeat(seats []runtime.Seat, roleProviders map[string][]string, quota map[string]int, authorFamilies []string, securityAudit bool) (runtime.Seat, error) {
+	allowedProviders := roleProviders["spec_review"]
+	var candidates []runtime.Seat
+	for _, s := range seats {
+		if !s.Eligible("spec_review") {
+			continue
+		}
+		if len(allowedProviders) > 0 && !slices.Contains(allowedProviders, s.Provider) {
+			continue
+		}
+		candidates = append(candidates, s)
+	}
+
+	// Default engineering preference: openai/gpt-6.3-astra -> devin/swe-2.1 -> others -> anthropic/claude-opus-5.5
+	rank := func(s runtime.Seat) int {
+		switch {
+		case s.Family == "openai" && s.Model == "gpt-6.3-astra":
+			return 0
+		case s.Family == "devin" && s.Model == "swe-2.1":
+			return 1
+		case s.Family != "anthropic":
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortStableFunc(candidates, func(a, b runtime.Seat) int {
+		ra, rb := rank(a), rank(b)
+		if ra < rb {
+			return -1
+		}
+		if ra > rb {
+			return 1
+		}
+		return 0
+	})
+
+	excluded := slices.Clone(authorFamilies)
+	if securityAudit && !slices.Contains(excluded, "openai") {
+		excluded = append(excluded, "openai")
+	}
+
+	seat, err := runtime.Route(candidates, quota, excluded...)
+	if err != nil {
+		return runtime.Seat{}, fault.New("QUOTA_EMPTY", "No independent eligible Stage 3 reviewer seat has available quota")
+	}
+	return seat, nil
+}
+
+// ResolveBookQuota merges explicit quota overrides with live subscription/quota signals from book.State.
+func ResolveBookQuota(s book.State, seats []runtime.Seat, override map[string]int, now int64) map[string]int {
+	out := map[string]int{}
+	for _, seat := range seats {
+		id := seat.Provider + "/" + seat.Model
+		if override != nil {
+			if pct, ok := override[id]; ok && pct >= 0 && pct <= 100 {
+				out[id] = pct
+				continue
+			}
+		}
+		var pct int
+		known := false
+		var observed int64
+		if m, ok := s.Signals["subscription:"+id]; ok && m.At > now-3600_000 {
+			if v, err := strconv.Atoi(m.Ref); err == nil {
+				pct = v
+				known = true
+				observed = m.At
+			}
+		}
+		if v, ok := s.Signals["quota:"+id]; ok && (v.At > observed || v.Ref == "0") && v.At > now-300_000 {
+			if n, err := strconv.Atoi(v.Ref); err == nil {
+				pct = n
+				known = true
+			}
+		}
+		if known && pct >= 0 && pct <= 100 {
+			out[id] = pct
+		}
+	}
+	return out
+}
+
+// ActiveOwnerDecisionsForCase collects active (non-revoked, non-expired) owner
+// spec_finding decisions for (project, caseID), sorted deterministically by ID.
+func ActiveOwnerDecisionsForCase(s book.State, project, caseID string, now int64) []book.Decision {
+	var out []book.Decision
+	for _, d := range s.Decisions {
+		if d.Actor != "owner" || d.Kind != "spec_finding" || d.Project != project || d.CaseID != caseID {
+			continue
+		}
+		revoked, expired, _ := s.DecisionStatus(d.ID, now)
+		if revoked || expired {
+			continue
+		}
+		out = append(out, d)
+	}
+	slices.SortFunc(out, func(a, b book.Decision) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+// BuildReviewPrompt constructs the blind Stage 3 prompt, including Round N>1 prior
+// open findings and verbatim owner decisions (Outcome, ChoiceText, Reason) so the
+// independent reviewer verifies the revised spec implements the chosen option.
+func BuildReviewPrompt(pkt Packet, plan CasePlan, ownerDecisions []book.Decision) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are an independent blind Stage 3 specification reviewer for project %q.\n", pkt.Project)
+	fmt.Fprintf(&b, "CaseID: %s | Round: %d | Profile: %s\n", plan.CaseID, plan.Round, pkt.Profile)
+	fmt.Fprintf(&b, "Reviewed documents (read-only): spec=%s, plan=%s", pkt.SpecPath, pkt.PlanPath)
+	if pkt.TicketsPath != "" {
+		fmt.Fprintf(&b, ", tickets=%s", pkt.TicketsPath)
+	}
+	b.WriteString("\n\n")
+	b.WriteString("Inspect the full untruncated session transcript and all reviewed documents.\n")
+	b.WriteString("Return ONLY a JSON object with keys: {\"status\": \"pass\"|\"revise\"|\"block\", \"summary\": \"...\", \"findings\": [{\"ID\": \"...\", \"Category\": \"...\", \"ResolutionMarker\": \"...\", \"Status\": \"open\"|\"fixed\"|\"dismissed\"|\"still_open\", \"EvidenceRef\": \"...\"}]}.\n")
+
+	if plan.Prev != nil {
+		fmt.Fprintf(&b, "\nPrior Round %d (%s) open findings that MUST each be accounted for in this round with status fixed, dismissed, or still_open and a non-empty EvidenceRef:\n", plan.Prev.Round, plan.Prev.ID)
+		for _, pf := range plan.Prev.Findings {
+			if pf.Status == "open" || pf.Status == "still_open" {
+				fmt.Fprintf(&b, "- ID=%s Category=%q ResolutionMarker=%q PriorStatus=%s\n", pf.ID, pf.Category, pf.ResolutionMarker, pf.Status)
+			}
+		}
+	}
+
+	if len(ownerDecisions) > 0 {
+		b.WriteString("\nVerified Owner Decisions (verbatim from Book — you MUST verify the revised spec actually implements the chosen option and REJECT with still_open/revise if the spec implemented a rejected option):\n")
+		for _, d := range ownerDecisions {
+			fmt.Fprintf(&b, "- DecisionID=%s Ref=%s Outcome=%q ChoiceText=%q Reason=%q\n", d.ID, d.Ref, d.Outcome, d.ChoiceText, d.Reason)
+		}
+	}
+	return b.String()
+}
+
+func extractDecisionRef(evidenceRef string) string {
+	s := strings.TrimSpace(evidenceRef)
+	if s == "" {
+		return ""
+	}
+	// Accept exact "D1" or "D1: ..." or "D1 ..."
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == ':' || s[i] == ',' || s[i] == ';' || s[i] == '\t' {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+// ValidateFindings enforces closed-loop finding tracking, still_open non-pass rule,
+// EvidenceRef requirement, and verified owner Decision alignment via s.DecisionStatus.
+func ValidateFindings(s book.State, project, caseID string, prev *book.SpecReview, out ReviewOutput, now int64) (int, error) {
+	byID := map[string]book.SpecFinding{}
+	openCount := 0
+	for _, f := range out.Findings {
+		if !book.Clean(f.ID) {
+			return 0, fault.New("FINDING_INVALID", "Every finding must have a clean non-empty ID")
+		}
+		if f.Status != "open" && f.Status != "fixed" && f.Status != "dismissed" && f.Status != "still_open" {
+			return 0, fault.New("FINDING_INVALID", "Finding status must be open, fixed, dismissed, or still_open")
+		}
+		if f.Category != "" && !book.Clean(f.Category) {
+			return 0, fault.New("FINDING_INVALID", "Finding category contains unsafe characters")
+		}
+		if f.ResolutionMarker != "" && !book.Clean(f.ResolutionMarker) {
+			return 0, fault.New("FINDING_INVALID", "Finding resolution marker contains unsafe characters")
+		}
+		if f.EvidenceRef != "" && !book.Clean(f.EvidenceRef) {
+			return 0, fault.New("FINDING_INVALID", "Finding evidence_ref contains unsafe characters")
+		}
+		if _, dup := byID[f.ID]; dup {
+			return 0, fault.New("FINDING_DUPLICATE", "Duplicate finding ID in Stage 3 output: "+f.ID)
+		}
+		byID[f.ID] = f
+		if f.Status == "open" || f.Status == "still_open" {
+			openCount++
+		}
+	}
+
+	if prev != nil {
+		for _, pf := range prev.Findings {
+			if pf.Status != "open" && pf.Status != "still_open" {
+				continue
+			}
+			cur, ok := byID[pf.ID]
+			if !ok {
+				return 0, fault.New("FINDING_UNTRACKED", "Prior open finding "+pf.ID+" is missing from round output")
+			}
+			if cur.Status != "fixed" && cur.Status != "dismissed" && cur.Status != "still_open" {
+				return 0, fault.New("FINDING_INVALID_TRANSITION", "Prior open finding "+pf.ID+" must be fixed, dismissed, or still_open")
+			}
+			if strings.TrimSpace(cur.EvidenceRef) == "" {
+				return 0, fault.New("FINDING_EVIDENCE_MISSING", "Prior open finding "+pf.ID+" requires a non-empty EvidenceRef")
+			}
+			if pf.ResolutionMarker == "User decision needed" && (cur.Status == "fixed" || cur.Status == "dismissed") {
+				ref := extractDecisionRef(cur.EvidenceRef)
+				d, exists := s.Decisions[ref]
+				if !exists || d.ID == "" {
+					return 0, fault.New("OWNER_DECISION_REQUIRED", "Finding "+pf.ID+" requires an owner Decision ID in EvidenceRef")
+				}
+				revoked, expired, _ := s.DecisionStatus(d.ID, now)
+				if d.Actor != "owner" || d.Kind != "spec_finding" || d.Project != project || d.CaseID != caseID || d.Ref != pf.ID {
+					return 0, fault.New("OWNER_DECISION_MISMATCH", "Owner decision "+d.ID+" does not match project, case, or finding "+pf.ID)
+				}
+				if revoked {
+					return 0, fault.New("OWNER_DECISION_REVOKED", "Owner decision "+d.ID+" has been revoked")
+				}
+				if expired {
+					return 0, fault.New("OWNER_DECISION_EXPIRED", "Owner decision "+d.ID+" has expired")
+				}
+			}
+		}
+	}
+
+	if openCount > 0 && out.Status == "pass" {
+		return 0, fault.New("SPEC_REVIEW_OPEN_FINDINGS", "Cannot pass spec review while open or still_open findings remain")
+	}
+	return openCount, nil
+}
+
+// Run executes the full Stage 3 blind spec-review workflow.
+func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
+	if cfg.Book == nil {
+		return Result{}, fault.New("BOOK_REQUIRED", "Book handle is required")
+	}
+	if strings.TrimSpace(cfg.Project) == "" {
+		return Result{}, fault.New("PROJECT_REQUIRED", "Project ID is required")
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() int64 { return time.Now().UnixMilli() }
+	}
+	now := nowFn()
+
+	state, err := cfg.Book.View(0)
+	if err != nil {
+		return Result{}, fault.Wrap("BOOK_VIEW", "Failed to read Book state", err)
+	}
+	proj := state.Projects[cfg.Project]
+	if proj.ID == "" {
+		return Result{}, fault.New("PROJECT_UNKNOWN", "Project is not enrolled in Book")
+	}
+	spaceID := strings.TrimSpace(cfg.Space)
+	if spaceID == "" {
+		spaceID = proj.Space
+	} else if proj.Space != "" && proj.Space != spaceID {
+		return Result{}, fault.New("SPACE_DRIFT", "Enrolled fleet Space differs from Book project Space")
+	}
+	if !runtime.ValidSpaceID(spaceID) {
+		return Result{}, fault.New("HERDR_SPACE_MISSING", "Project lacks a valid Herdr Space ID")
+	}
+
+	// 1. Read review packet once into verified memory bytes + canonical ManifestSHA256.
+	pkt, err := ReadPacket(cfg.Repo, cfg.Project, req.SpecPath, req.PlanPath, req.TicketsPath)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// 2. Resolve canonical CaseID, open-case anti-reset, and linear round chain.
+	plan, err := ResolveCaseRound(state, cfg.Project, pkt.SpecPath, req.CaseID, req.PreviousID)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// 3. Load and validate untruncated session transcript against trusted roots & live max_step.
+	roots := cfg.TrustedSessionRoots
+	if len(roots) == 0 {
+		roots = DefaultTrustedSessionRoots(cfg.Home)
+	}
+	sess, err := LoadSessionLog(req.SessionID, req.SessionLogPath, roots, req.MinStep)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// 4. Extract per-document author provenance from tool_calls + Git and check --author-family.
+	authorFamilies, err := ResolveAuthorProvenance(cfg.Repo, pkt, sess, req.AuthorFamily)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// 5. Whole-packet D-88 classification & Stage 3 reviewer seat selection.
+	securityAudit := IsSecurityAudit(pkt)
+	quota := ResolveBookQuota(state, cfg.Seats, cfg.Quota, now)
+	seat, err := SelectSeat(cfg.Seats, cfg.RoleProviders, quota, authorFamilies, securityAudit)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// Dry-run mode returns validated plan/manifest/seat without spawning or mutating Book.
+	if !req.Write {
+		return Result{
+			DryRun:         true,
+			SecurityAudit:  securityAudit,
+			CaseID:         plan.CaseID,
+			Round:          plan.Round,
+			PreviousID:     plan.PreviousID,
+			ManifestSHA256: pkt.ManifestSHA256,
+			AuthorFamilies: authorFamilies,
+			SelectedSeat:   seat,
+			SpecReview: book.SpecReview{
+				CaseID:          plan.CaseID,
+				PreviousID:      plan.PreviousID,
+				Project:         cfg.Project,
+				Round:           plan.Round,
+				SpecPath:        pkt.SpecPath,
+				TicketsPath:     pkt.TicketsPath,
+				PlanPath:        pkt.PlanPath,
+				Profile:         pkt.Profile,
+				SpecSHA256:      pkt.SpecSHA256,
+				TicketsSHA256:   pkt.TicketsSHA256,
+				PlanSHA256:      pkt.PlanSHA256,
+				ManifestSHA256:  pkt.ManifestSHA256,
+				SessionID:       sess.SessionID,
+				LogSource:       sess.Source,
+				LogSHA256:       sess.SHA256,
+				LogMessageCount: sess.MessageCount,
+				LogMaxStep:      sess.MaxStep,
+				AuthorFamilies:  authorFamilies,
+				Provider:        seat.Provider,
+				Family:          seat.Family,
+				Model:           seat.Model,
+			},
+		}, nil
+	}
+
+	storeDir := cfg.StoreDir
+	if storeDir == "" {
+		storeDir, err = DefaultStoreDir()
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	if _, err := ValidateStoreDir(storeDir, cfg.AllowTempStoreTest); err != nil {
+		return Result{}, err
+	}
+
+	ownerDecisions := ActiveOwnerDecisionsForCase(state, cfg.Project, plan.CaseID, now)
+	prompt := BuildReviewPrompt(pkt, plan, ownerDecisions)
+
+	execImpl := cfg.Executor
+	if execImpl == nil {
+		execImpl = HerdrExecutor{}
+	}
+
+	machine := cfg.Machine
+	if m, ok := cfg.TerminalMachines[seat.Provider]; ok && strings.TrimSpace(m) != "" {
+		machine = m
+	}
+
+	runID := newSpecReviewRunID(plan.CaseID, plan.Round)
+	startAt := nowFn()
+	reviewOut, tabTitle, err := execImpl.Execute(ctx, ExecuteRequest{
+		Project:    cfg.Project,
+		CaseID:     plan.CaseID,
+		Round:      plan.Round,
+		RunID:      runID,
+		SpaceID:    spaceID,
+		Repo:       cfg.Repo,
+		Machine:    machine,
+		PiCodexBin: cfg.PiCodexBin,
+		BwrapBin:   cfg.BwrapBin,
+		Seat:       seat,
+		Prompt:     prompt,
+		SessionRaw: sess.RawBytes,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	endAt := nowFn()
+	if endAt < startAt {
+		endAt = startAt
+	}
+
+	// Defense-in-depth: confirm read-only Stage 3 execution did not mutate reviewed docs.
+	postPkt, postErr := ReadPacket(cfg.Repo, cfg.Project, req.SpecPath, req.PlanPath, req.TicketsPath)
+	if postErr != nil || postPkt.ManifestSHA256 != pkt.ManifestSHA256 {
+		return Result{}, fault.New("REPO_MUTATED", "Reviewed documents changed during read-only Stage 3 execution")
+	}
+
+	// Verify findings against live Book state before writing artifacts.
+	liveState, err := cfg.Book.View(0)
+	if err != nil {
+		return Result{}, fault.Wrap("BOOK_VIEW", "Failed to re-read Book state", err)
+	}
+	openCount, err := ValidateFindings(liveState, cfg.Project, plan.CaseID, plan.Prev, reviewOut, endAt)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// Write permanent 0600 report + immutable reviewed snapshots from single-read bytes.
+	reportDoc := map[string]any{
+		"case_id":         plan.CaseID,
+		"round":           plan.Round,
+		"previous_id":     plan.PreviousID,
+		"project":         cfg.Project,
+		"run_id":          runID,
+		"spec_path":       pkt.SpecPath,
+		"plan_path":       pkt.PlanPath,
+		"tickets_path":    pkt.TicketsPath,
+		"profile":         pkt.Profile,
+		"manifest_sha256": pkt.ManifestSHA256,
+		"session_id":      sess.SessionID,
+		"log_sha256":      sess.SHA256,
+		"author_families": authorFamilies,
+		"security_audit":  securityAudit,
+		"provider":        seat.Provider,
+		"family":          seat.Family,
+		"model":           seat.Model,
+		"status":          reviewOut.Status,
+		"open_findings":   openCount,
+		"summary":         reviewOut.Summary,
+		"findings":        reviewOut.Findings,
+		"at":              endAt,
+	}
+	reportPayload, err := json.MarshalIndent(reportDoc, "", "  ")
+	if err != nil {
+		return Result{}, err
+	}
+	stored, err := WriteArtifacts(storeDir, cfg.AllowTempStoreTest, pkt, plan.CaseID, plan.Round, reportPayload)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// Atomically commit book.Run (Role: "spec_review", ManifestSHA256) + book.SpecReview.
+	var committedRun book.Run
+	var committedSR book.SpecReview
+	err = cfg.Book.Change(0, "spec_review", func(x *book.Tx) error {
+		// Re-check open-case anti-reset and concurrent round monotonicity inside atomic Tx.
+		latestByCase := map[string]book.SpecReview{}
+		for _, sr := range x.SpecReviews {
+			if cur, ok := latestByCase[sr.CaseID]; !ok || sr.Round > cur.Round {
+				latestByCase[sr.CaseID] = sr
+			}
+		}
+		for cid, latest := range latestByCase {
+			if cid == plan.CaseID {
+				continue
+			}
+			if latest.Project == cfg.Project && latest.SpecPath == pkt.SpecPath && latest.Status != "pass" {
+				return fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "Concurrent unclosed spec review case exists: "+cid)
+			}
+		}
+		latestSame, hasSame := latestByCase[plan.CaseID]
+		if plan.Round == 1 {
+			if hasSame {
+				return fault.New("SPEC_REVIEW_CONCURRENT_ROUND", "Concurrent Round 1 spec review already committed for case "+plan.CaseID)
+			}
+		} else {
+			if !hasSame || latestSame.ID != plan.PreviousID || latestSame.Round+1 != plan.Round {
+				return fault.New("SPEC_REVIEW_CONCURRENT_ROUND", "Concurrent spec review round advanced case "+plan.CaseID)
+			}
+		}
+
+		// Re-validate owner decisions against the atomic transaction snapshot.
+		txOpen, vErr := ValidateFindings(x.State, cfg.Project, plan.CaseID, plan.Prev, reviewOut, x.At)
+		if vErr != nil {
+			return vErr
+		}
+
+		run := book.Run{
+			ID:             runID,
+			Role:           "spec_review",
+			Provider:       seat.Provider,
+			Model:          seat.Model,
+			Family:         seat.Family,
+			Machine:        machine,
+			Tab:            tabTitle,
+			Status:         "ok",
+			Verdict:        strings.ToUpper(reviewOut.Status),
+			Start:          startAt,
+			End:            endAt,
+			ManifestSHA256: pkt.ManifestSHA256,
+		}
+		x.Put(run)
+
+		sr := book.SpecReview{
+			CaseID:          plan.CaseID,
+			PreviousID:      plan.PreviousID,
+			Project:         cfg.Project,
+			RunID:           runID,
+			Round:           plan.Round,
+			SpecPath:        pkt.SpecPath,
+			TicketsPath:     pkt.TicketsPath,
+			PlanPath:        pkt.PlanPath,
+			Profile:         pkt.Profile,
+			SpecSHA256:      pkt.SpecSHA256,
+			TicketsSHA256:   pkt.TicketsSHA256,
+			PlanSHA256:      pkt.PlanSHA256,
+			ManifestSHA256:  pkt.ManifestSHA256,
+			SessionID:       sess.SessionID,
+			LogSource:       sess.Source,
+			LogSHA256:       sess.SHA256,
+			LogMessageCount: sess.MessageCount,
+			LogMaxStep:      sess.MaxStep,
+			AuthorFamilies:  authorFamilies,
+			Provider:        seat.Provider,
+			Family:          seat.Family,
+			Model:           seat.Model,
+			ReportRelPath:   stored.ReportRelPath,
+			ReportSHA256:    stored.ReportSHA256,
+			Status:          reviewOut.Status,
+			OpenFindings:    txOpen,
+			Findings:        reviewOut.Findings,
+			Summary:         reviewOut.Summary,
+			At:              x.At,
+		}
+		rec, rErr := x.RecordSpecReview(sr)
+		if rErr != nil {
+			return fault.Wrap("SPEC_REVIEW_COMMIT", "Failed to record SpecReview in Book", rErr)
+		}
+		committedRun = run
+		committedSR = rec
+		return nil
+	})
+	if err != nil {
+		return Result{}, err
+	}
+
+	return Result{
+		SecurityAudit:  securityAudit,
+		CaseID:         committedSR.CaseID,
+		Round:          committedSR.Round,
+		PreviousID:     committedSR.PreviousID,
+		ManifestSHA256: committedSR.ManifestSHA256,
+		AuthorFamilies: committedSR.AuthorFamilies,
+		SelectedSeat:   seat,
+		Run:            &committedRun,
+		SpecReview:     committedSR,
+	}, nil
+}
+
+func newSpecReviewRunID(caseID string, round int) string {
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("sr-%s-r%d-%s", caseID, round, hex.EncodeToString(buf[:]))
+}

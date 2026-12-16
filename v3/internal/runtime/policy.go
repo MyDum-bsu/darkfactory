@@ -38,7 +38,7 @@ func (s Seat) Eligible(role string) bool {
 	switch role {
 	case "check":
 		return true
-	case "critic", "arbiter":
+	case "critic", "arbiter", "spec_review":
 		return s.Model != "gemini-4-hydrogen"
 	case "worker", "teamlead":
 		return s.Family != "anthropic" && s.Model != "gemini-4-hydrogen"

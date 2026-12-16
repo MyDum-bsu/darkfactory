@@ -1,0 +1,877 @@
+package specreview
+
+import (
+	"context"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/runtime"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const testSessionUUID = "11111111-2222-3333-4444-555555555555"
+
+func assertFaultCode(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected fault %s, got nil", want)
+	}
+	var f *fault.Fault
+	if !errors.As(err, &f) {
+		t.Fatalf("expected *fault.Fault %s, got %T: %v", want, err, err)
+	}
+	if f.Code != want {
+		t.Fatalf("expected fault code %s, got %s (%s)", want, f.Code, f.Detail)
+	}
+}
+
+func testSeats() []runtime.Seat {
+	return []runtime.Seat{
+		{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+		{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
+	}
+}
+
+func fullQuota() map[string]int {
+	return map[string]int{
+		"codex/gpt-6.3-astra":   80,
+		"devin/swe-2.1":         80,
+		"agy/gemini-4-neon":     80,
+		"devin/claude-opus-5.5": 80,
+	}
+}
+
+type testFixture struct {
+	book     *book.Book
+	repo     string
+	brain    string
+	store    string
+	specRel  string
+	planRel  string
+	tickRel  string
+	logPath  string
+	spaceID  string
+	project  string
+	nowMs    int64
+}
+
+func setupFixture(t *testing.T, planJSON, specContent, ticketsContent string) *testFixture {
+	t.Helper()
+	base := t.TempDir()
+
+	bookDir := filepath.Join(base, "book")
+	if err := os.MkdirAll(bookDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := book.Open(filepath.Join(bookDir, "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	project := "darkfactory"
+	spaceID := "sp-test-space-01"
+	if err := b.Change(0, "enroll", func(x *book.Tx) error {
+		x.Put(book.Project{ID: project, Name: "Darkfactory", Space: spaceID, Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	specRel := "docs/spec.md"
+	planRel := "docs/plan.json"
+	tickRel := "docs/tickets.md"
+	if specContent == "" {
+		specContent = "# Feature Spec\nImplements normal workflow.\n"
+	}
+	if planJSON == "" {
+		planJSON = `{"plan_id":"p1","project":"darkfactory","profile":"feature","spec_path":"docs/spec.md","tickets":[{"id_ref":"T1","title":"Add feature","dod":"Tests pass","allowed_paths":["v3/internal/foo.go"]}]}`
+	}
+	if ticketsContent == "" {
+		ticketsContent = "# Tickets\n- T1: Add feature\n"
+	}
+	if err := os.WriteFile(filepath.Join(repo, specRel), []byte(specContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, planRel), []byte(planJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, tickRel), []byte(ticketsContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	brain := filepath.Join(base, "brain")
+	logDir := filepath.Join(brain, testSessionUUID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(logDir, "transcript_full.jsonl")
+	lines := []string{
+		`{"step_index":214,"type":"USER_INPUT","source":"owner","created_at":1000,"content":"Draft the spec and plan."}`,
+		fmt.Sprintf(`{"step_index":215,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","created_at":1001,"content":"Writing spec and plan.","tool_calls":[{"name":"write_file","arguments":{"Path":%q}},{"name":"write_file","arguments":{"Path":%q}},{"name":"write_file","arguments":{"Path":%q}}]}`,
+			filepath.Join(repo, specRel), filepath.Join(repo, planRel), filepath.Join(repo, tickRel)),
+		`{"step_index":216,"type":"USER_INPUT","source":"owner","created_at":1002,"content":"Approved direction, proceed to Stage 3."}`,
+	}
+	if err := os.WriteFile(logPath, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := filepath.Join(base, "spec-reviews")
+	return &testFixture{
+		book:    b,
+		repo:    repo,
+		brain:   brain,
+		store:   store,
+		specRel: specRel,
+		planRel: planRel,
+		tickRel: tickRel,
+		logPath: logPath,
+		spaceID: spaceID,
+		project: project,
+		nowMs:   1_700_000_000_000,
+	}
+}
+
+type stubExecutor struct {
+	fn         func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error)
+	lastReq    ExecuteRequest
+	callCount  int
+}
+
+func (s *stubExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+	s.lastReq = req
+	s.callCount++
+	return s.fn(ctx, req)
+}
+
+func (f *testFixture) baseConfig(exec Executor) Config {
+	return Config{
+		Book:                f.book,
+		Project:             f.project,
+		Repo:                f.repo,
+		Home:                filepath.Dir(f.brain),
+		Space:               f.spaceID,
+		Seats:               testSeats(),
+		StoreDir:            f.store,
+		AllowTempStoreTest:  true,
+		TrustedSessionRoots: []string{f.brain},
+		Quota:               fullQuota(),
+		Executor:            exec,
+		Now:                 func() int64 { return f.nowMs },
+	}
+}
+
+func TestSeatEligibleSpecReview(t *testing.T) {
+	for _, s := range testSeats() {
+		if !s.Eligible("spec_review") {
+			t.Fatalf("expected %+v to be eligible for spec_review", s)
+		}
+	}
+	hydrogen := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-hydrogen"}
+	if hydrogen.Eligible("spec_review") {
+		t.Fatalf("gemini-4-hydrogen must not be eligible for spec_review")
+	}
+	bogus := runtime.Seat{Provider: "codex", Family: "openai", Model: "retired-model"}
+	if bogus.Eligible("spec_review") {
+		t.Fatalf("invalid seat must not be eligible for spec_review")
+	}
+}
+
+func TestSessionLogStep215Vs216AndUntrustedPaths(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+
+	// 1. Invalid UUID fails closed.
+	_, err := LoadSessionLog("../etc/passwd", "", []string{f.brain}, 0)
+	assertFaultCode(t, err, "SESSION_ID_INVALID")
+
+	// 2. Untrusted /tmp scratch log fails closed.
+	tmpLog := filepath.Join(t.TempDir(), "scratch.jsonl")
+	_ = os.WriteFile(tmpLog, []byte(`{"step_index":216,"type":"USER_INPUT"}`+"\n"), 0600)
+	_, err = LoadSessionLog(testSessionUUID, tmpLog, []string{f.brain}, 0)
+	assertFaultCode(t, err, "SESSION_LOG_UNTRUSTED")
+
+	// 3. Clipped /opt/recallsvc path fails closed.
+	_, err = LoadSessionLog(testSessionUUID, "/opt/recallsvc/server.mjs", []string{f.brain}, 0)
+	assertFaultCode(t, err, "SESSION_LOG_UNTRUSTED")
+
+	// 4. Mandatory step 215 vs live canonical step 216 negative regression fixture.
+	prefixLog := filepath.Join(f.brain, testSessionUUID, ".system_generated", "logs", "prefix_215.jsonl")
+	prefixLines := []string{
+		`{"step_index":214,"type":"USER_INPUT","source":"owner","content":"Draft the spec."}`,
+		`{"step_index":215,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","content":"Done."}`,
+	}
+	if err := os.WriteFile(prefixLog, []byte(strings.Join(prefixLines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadSessionLog(testSessionUUID, prefixLog, []string{f.brain}, 0)
+	assertFaultCode(t, err, "SESSION_LOG_INCOMPLETE")
+
+	// 5. --min-step above live max_step fails closed.
+	_, err = LoadSessionLog(testSessionUUID, "", []string{f.brain}, 217)
+	assertFaultCode(t, err, "SESSION_LOG_INCOMPLETE")
+
+	// 6. Unresolved truncated_fields fails closed.
+	truncLog := filepath.Join(f.brain, testSessionUUID, ".system_generated", "logs", "trunc.jsonl")
+	truncLines := []string{
+		`{"step_index":214,"type":"USER_INPUT","content":"Draft."}`,
+		`{"step_index":215,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","truncated_fields":["content"]}`,
+		`{"step_index":216,"type":"USER_INPUT","content":"Proceed."}`,
+	}
+	if err := os.WriteFile(truncLog, []byte(strings.Join(truncLines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadSessionLog(testSessionUUID, truncLog, []string{f.brain}, 0)
+	assertFaultCode(t, err, "SESSION_LOG_INCOMPLETE")
+
+	// 7. Full untruncated canonical transcript_full.jsonl succeeds.
+	sess, err := LoadSessionLog(testSessionUUID, "", []string{f.brain}, 216)
+	if err != nil {
+		t.Fatalf("expected canonical transcript_full.jsonl to load, got %v", err)
+	}
+	if sess.MaxStep != 216 || sess.MessageCount != 3 || sess.Source != "transcript_full" {
+		t.Fatalf("unexpected session metadata: %+v", sess)
+	}
+}
+
+func TestAuthorProvenanceAndExclusion(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+	pkt, err := ReadPacket(f.repo, f.project, f.specRel, f.planRel, f.tickRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := LoadSessionLog(testSessionUUID, "", []string{f.brain}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Extracted provenance from transcript tool_calls is google.
+	fams, err := ResolveAuthorProvenance(f.repo, pkt, sess, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fams, []string{"google"}) {
+		t.Fatalf("expected [google], got %v", fams)
+	}
+
+	// Disagreement with --author-family -> AUTHOR_FAMILY_MISMATCH.
+	_, err = ResolveAuthorProvenance(f.repo, pkt, sess, "openai")
+	assertFaultCode(t, err, "AUTHOR_FAMILY_MISMATCH")
+
+	// Missing provenance for a reviewed doc (neither transcript nor Git nor declared) -> AUTHOR_PROVENANCE_MISSING.
+	untrackedSpec := "docs/untracked.md"
+	if err := os.WriteFile(filepath.Join(f.repo, untrackedSpec), []byte("# Untracked\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pktUntracked, err := ReadPacket(f.repo, f.project, untrackedSpec, f.planRel, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ResolveAuthorProvenance(f.repo, pktUntracked, sess, "")
+	assertFaultCode(t, err, "AUTHOR_PROVENANCE_MISSING")
+
+	// Git commit metadata provides provenance for already-committed files.
+	gitRun := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", append([]string{"-C", f.repo}, args...)...)
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@localhost",
+			"GIT_COMMITTER_NAME=Dev", "GIT_COMMITTER_EMAIL=dev@localhost",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	gitRun("init", "-b", "main")
+	gitRun("add", untrackedSpec)
+	gitRun("commit", "-m", "Add untracked spec\n\nAuthor-Family: devin")
+
+	famsGit, err := ResolveAuthorProvenance(f.repo, pktUntracked, sess, "")
+	if err != nil {
+		t.Fatalf("expected git provenance to resolve, got %v", err)
+	}
+	if !slices.Equal(famsGit, []string{"devin", "google"}) {
+		t.Fatalf("expected [devin google], got %v", famsGit)
+	}
+
+	// Author families excluded -> QUOTA_EMPTY if only author family has quota.
+	onlyGoogleQuota := map[string]int{"agy/gemini-4-neon": 90}
+	_, err = SelectSeat(testSeats(), nil, onlyGoogleQuota, []string{"google"}, false)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+}
+
+func TestD88WholePacketOpenAIExclusion(t *testing.T) {
+	// Normal non-security packet prefers openai/gpt-6.3-astra when author is google.
+	fNormal := setupFixture(t, "", "", "")
+	pktNormal, err := ReadPacket(fNormal.repo, fNormal.project, fNormal.specRel, fNormal.planRel, fNormal.tickRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsSecurityAudit(pktNormal) {
+		t.Fatalf("expected normal packet not to trigger D-88")
+	}
+	seat, err := SelectSeat(testSeats(), nil, fullQuota(), []string{"google"}, false)
+	if err != nil || seat.Family != "openai" {
+		t.Fatalf("expected openai seat for normal packet, got %+v err=%v", seat, err)
+	}
+
+	// Trigger 1: security_audit: true in plan ticket -> excludes openai, picks devin/swe-2.1.
+	secPlan := `{"plan_id":"p2","project":"darkfactory","profile":"feature","spec_path":"docs/spec.md","tickets":[{"id_ref":"T1","title":"Audit","dod":"Done","allowed_paths":["v3/internal/foo.go"],"security_audit":true}]}`
+	fSec := setupFixture(t, secPlan, "", "")
+	pktSec, err := ReadPacket(fSec.repo, fSec.project, fSec.specRel, fSec.planRel, fSec.tickRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsSecurityAudit(pktSec) {
+		t.Fatalf("expected security_audit ticket to trigger D-88")
+	}
+	seatSec, err := SelectSeat(testSeats(), nil, fullQuota(), []string{"google"}, true)
+	if err != nil || seatSec.Family == "openai" || seatSec.Model != "swe-2.1" {
+		t.Fatalf("expected devin/swe-2.1 when D-88 active, got %+v err=%v", seatSec, err)
+	}
+
+	// Trigger 2: security surface in allowed_paths (ops/bin/pi-codex).
+	pathPlan := `{"plan_id":"p3","project":"darkfactory","profile":"feature","spec_path":"docs/spec.md","tickets":[{"id_ref":"T1","title":"Update wrapper","dod":"Done","allowed_paths":["ops/bin/pi-codex"]}]}`
+	fPath := setupFixture(t, pathPlan, "", "")
+	pktPath, _ := ReadPacket(fPath.repo, fPath.project, fPath.specRel, fPath.planRel, "")
+	if !IsSecurityAudit(pktPath) {
+		t.Fatalf("expected ops/bin/pi-codex allowed_path to trigger D-88")
+	}
+
+	// Trigger 3: D-88 keyword in tickets body ("ssrf").
+	fKw := setupFixture(t, "", "", "# Tickets\nMitigate SSRF in webhook bridge.\n")
+	pktKw, _ := ReadPacket(fKw.repo, fKw.project, fKw.specRel, fKw.planRel, fKw.tickRel)
+	if !IsSecurityAudit(pktKw) {
+		t.Fatalf("expected SSRF keyword in tickets to trigger D-88")
+	}
+
+	// Fail closed QUOTA_EMPTY when D-88 is active and only openai has quota.
+	onlyOpenAI := map[string]int{"codex/gpt-6.3-astra": 95}
+	_, err = SelectSeat(testSeats(), nil, onlyOpenAI, []string{"google"}, true)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+}
+
+type mockHerdrRPC struct {
+	runParams  map[string]any
+	calls      []string
+	verdictOut ReviewOutput
+	writeFile  bool
+}
+
+func (m *mockHerdrRPC) RunTerminal(_ context.Context, params map[string]any) (string, int, error) {
+	m.runParams = params
+	m.calls = append(m.calls, "terminal.run")
+	if m.writeFile {
+		if env, ok := params["env"].(map[string]string); ok {
+			if outFile := env["DF3_SPEC_REVIEW_OUT"]; outFile != "" {
+				b, _ := json.Marshal(m.verdictOut)
+				_ = os.WriteFile(outFile, b, 0600)
+			}
+		}
+	}
+	return "t999", 4242, nil
+}
+
+func (m *mockHerdrRPC) Inspect(_ context.Context, _ string) (TerminalInfo, error) {
+	m.calls = append(m.calls, "inspect")
+	return TerminalInfo{Address: "t999", State: "finished", PID: 4242}, nil
+}
+
+func (m *mockHerdrRPC) ReadScreen(_ context.Context, _ string) ([]byte, error) {
+	m.calls = append(m.calls, "read")
+	b, _ := json.Marshal(m.verdictOut)
+	return b, nil
+}
+
+func (m *mockHerdrRPC) KeepOff(_ context.Context, _ string) error {
+	m.calls = append(m.calls, "keep_off")
+	return nil
+}
+
+func (m *mockHerdrRPC) Kill(_ context.Context, _ string) error {
+	m.calls = append(m.calls, "kill")
+	return nil
+}
+
+func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
+	repo := t.TempDir()
+	stage := t.TempDir()
+	transcript := filepath.Join(stage, "transcript_full.jsonl")
+	promptFile := filepath.Join(stage, "prompt.txt")
+	tmpHome := filepath.Join(stage, "home")
+	tmpOut := filepath.Join(stage, "out")
+
+	// 1. OpenAI uses pi-codex --sandbox bwrap-ro.
+	argvOpenAI, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		PromptText:       "review",
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(argvOpenAI, "bwrap-ro") || !slices.Contains(argvOpenAI, "--ro-bind-extra") {
+		t.Fatalf("expected pi-codex --sandbox bwrap-ro --ro-bind-extra, got %v", argvOpenAI)
+	}
+
+	// 2. Devin/Anthropic and Google (agy) use controller bwrap --ro-bind wrapper.
+	for _, seat := range []runtime.Seat{
+		{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+		{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
+		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+	} {
+		argv, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             seat,
+			Repo:             repo,
+			StagedTranscript: transcript,
+			StagedPrompt:     promptFile,
+			TmpHome:          tmpHome,
+			TmpOutDir:        tmpOut,
+			PromptText:       "review",
+			SkipBinLookup:    true,
+		})
+		if err != nil {
+			t.Fatalf("BuildSandboxArgv(%+v) failed: %v", seat, err)
+		}
+		joined := strings.Join(argv, " ")
+		if argv[0] != "bwrap" || !strings.Contains(joined, "--ro-bind "+repo+" "+repo) || !strings.Contains(joined, "--ro-bind "+transcript+" "+transcript) || !strings.Contains(joined, "--tmpfs /tmp") {
+			t.Fatalf("expected bwrap --ro-bind sandbox for %+v, got %v", seat, argv)
+		}
+	}
+
+	// 3. Missing bwrap binary fails closed SANDBOX_UNAVAILABLE.
+	_, err = BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		TmpHome:          tmpHome,
+		BwrapBin:         filepath.Join(stage, "nonexistent-bwrap"),
+		PromptText:       "review",
+	})
+	assertFaultCode(t, err, "SANDBOX_UNAVAILABLE")
+
+	// 4. Positive native hc RPC visibility test: herdr.space, space, keep: true, keep_off BEFORE kill, never hc-space.
+	rpc := &mockHerdrRPC{
+		writeFile: true,
+		verdictOut: ReviewOutput{
+			Status:  "pass",
+			Summary: "Spec looks solid",
+		},
+	}
+	execImpl := HerdrExecutor{RPC: rpc, SkipBinLookup: true}
+	out, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+		Project:    "darkfactory",
+		CaseID:     "abcdef0123456789",
+		Round:      1,
+		RunID:      "sr-test-r1",
+		SpaceID:    "sp-enrolled-123",
+		Repo:       repo,
+		Seat:       runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+		Prompt:     "blind review prompt",
+		SessionRaw: []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+	})
+	if err != nil {
+		t.Fatalf("HerdrExecutor.Execute failed: %v", err)
+	}
+	if out.Status != "pass" {
+		t.Fatalf("expected pass, got %+v", out)
+	}
+	labels, _ := rpc.runParams["labels"].(map[string]string)
+	if labels["herdr.space"] != "sp-enrolled-123" || labels["space"] != "sp-enrolled-123" {
+		t.Fatalf("expected herdr.space and space labels, got %+v", labels)
+	}
+	if keep, _ := rpc.runParams["keep"].(bool); !keep {
+		t.Fatalf("expected keep=true on terminal.run params")
+	}
+	if argv, _ := rpc.runParams["argv"].([]string); len(argv) == 0 || strings.Contains(argv[0], "hc-space") {
+		t.Fatalf("must never invoke hc-space, got argv=%v", argv)
+	}
+	keepOffIdx := slices.Index(rpc.calls, "keep_off")
+	killIdx := slices.Index(rpc.calls, "kill")
+	if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+		t.Fatalf("expected keep_off strictly before kill, got calls=%v", rpc.calls)
+	}
+
+	// 5. Negative visibility test: missing/invalid SpaceID fails closed.
+	_, err = BuildHerdrRunParams("", "darkfactory", "case1", "run1", repo, "", "tab", []string{"bwrap"}, nil)
+	assertFaultCode(t, err, "HERDR_SPACE_MISSING")
+}
+
+func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+
+	// D-63: store dir inside /tmp fails closed when allowTempForTest=false.
+	_, err := ValidateStoreDir("/tmp/df3-spec-reviews", false)
+	assertFaultCode(t, err, "STORE_DIR_TMP")
+
+	// Round 1: revise with F1 (User decision needed) and F2 (Author fix).
+	execR1 := &stubExecutor{
+		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
+			return ReviewOutput{
+				Status:  "revise",
+				Summary: "Two findings must be resolved before implementation",
+				Findings: []book.SpecFinding{
+					{ID: "F1", Category: "architecture", ResolutionMarker: "User decision needed", Status: "open"},
+					{ID: "F2", Category: "clarity", ResolutionMarker: "Author fix", Status: "open"},
+				},
+			}, "SpecReview R1", nil
+		},
+	}
+	res1, err := Run(context.Background(), f.baseConfig(execR1), Request{
+		SpecPath:    f.specRel,
+		PlanPath:    f.planRel,
+		TicketsPath: f.tickRel,
+		SessionID:   testSessionUUID,
+		Write:       true,
+	})
+	if err != nil {
+		t.Fatalf("Round 1 failed: %v", err)
+	}
+	if res1.SpecReview.ID != "SR1" || res1.Round != 1 || res1.SpecReview.Status != "revise" || res1.SpecReview.OpenFindings != 2 {
+		t.Fatalf("unexpected Round 1 result: %+v", res1.SpecReview)
+	}
+	if res1.Run == nil || res1.Run.Role != "spec_review" || res1.Run.ManifestSHA256 != res1.ManifestSHA256 {
+		t.Fatalf("expected atomic book.Run with Role=spec_review and ManifestSHA256, got %+v", res1.Run)
+	}
+
+	// Verify 0600 permanent report and immutable snapshots exist.
+	round1Dir := filepath.Join(f.store, f.project, res1.CaseID, "round-1")
+	for _, name := range []string{"report.json", "spec.snapshot", "plan.snapshot", "tickets.snapshot"} {
+		st, statErr := os.Stat(filepath.Join(round1Dir, name))
+		if statErr != nil || st.Mode().Perm() != 0600 {
+			t.Fatalf("expected 0600 artifact %s, err=%v mode=%v", name, statErr, st.Mode().Perm())
+		}
+	}
+
+	// Open-case anti-reset: attempting fresh --case-id for same spec fails closed.
+	_, err = Run(context.Background(), f.baseConfig(execR1), Request{
+		SpecPath:  f.specRel,
+		PlanPath:  f.planRel,
+		CaseID:    "freshcase9999999",
+		SessionID: testSessionUUID,
+		Write:     false,
+	})
+	assertFaultCode(t, err, "SPEC_REVIEW_OPEN_CASE_EXISTS")
+
+	// Chain broken: wrong --previous-id fails closed.
+	_, err = Run(context.Background(), f.baseConfig(execR1), Request{
+		SpecPath:   f.specRel,
+		PlanPath:   f.planRel,
+		PreviousID: "SR999",
+		SessionID:  testSessionUUID,
+		Write:      false,
+	})
+	assertFaultCode(t, err, "SPEC_REVIEW_CHAIN_BROKEN")
+
+	// Round 2 negative: F1 fixed without owner decision -> OWNER_DECISION_REQUIRED.
+	execNoDecision := &stubExecutor{
+		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
+			return ReviewOutput{
+				Status:  "pass",
+				Summary: "Claimed fixed without owner decision",
+				Findings: []book.SpecFinding{
+					{ID: "F1", Status: "fixed", EvidenceRef: "spec §2"},
+					{ID: "F2", Status: "fixed", EvidenceRef: "spec §3"},
+				},
+			}, "SpecReview R2", nil
+		},
+	}
+	_, err = Run(context.Background(), f.baseConfig(execNoDecision), Request{
+		SpecPath:    f.specRel,
+		PlanPath:    f.planRel,
+		TicketsPath: f.tickRel,
+		SessionID:   testSessionUUID,
+		Write:       true,
+	})
+	assertFaultCode(t, err, "OWNER_DECISION_REQUIRED")
+
+	// Record owner decision D1 for F1, then revoke it and verify OWNER_DECISION_REVOKED.
+	var d1 book.Decision
+	if err := f.book.Change(0, "owner", func(x *book.Tx) error {
+		var rErr error
+		d1, rErr = x.RecordOwnerDecision(book.Decision{
+			Kind:       "spec_finding",
+			Project:    f.project,
+			CaseID:     res1.CaseID,
+			Ref:        "F1",
+			Outcome:    "selected_option",
+			ChoiceText: "Use native hc RPC directly",
+			Reason:     "CTO step 212 mandate",
+			AuthSource: "cli_owner_key",
+		})
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.book.Change(0, "owner", func(x *book.Tx) error {
+		return x.RevokeOwnerDecision(d1.ID, "superseded")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	execRevoked := &stubExecutor{
+		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
+			return ReviewOutput{
+				Status:  "pass",
+				Summary: "Using revoked decision",
+				Findings: []book.SpecFinding{
+					{ID: "F1", Status: "fixed", EvidenceRef: d1.ID},
+					{ID: "F2", Status: "fixed", EvidenceRef: "spec §3"},
+				},
+			}, "SpecReview R2", nil
+		},
+	}
+	_, err = Run(context.Background(), f.baseConfig(execRevoked), Request{
+		SpecPath:    f.specRel,
+		PlanPath:    f.planRel,
+		TicketsPath: f.tickRel,
+		SessionID:   testSessionUUID,
+		Write:       true,
+	})
+	assertFaultCode(t, err, "OWNER_DECISION_REVOKED")
+
+	// Record fresh active owner decision D2 for F1.
+	var d2 book.Decision
+	if err := f.book.Change(0, "owner", func(x *book.Tx) error {
+		var rErr error
+		d2, rErr = x.RecordOwnerDecision(book.Decision{
+			Kind:       "spec_finding",
+			Project:    f.project,
+			CaseID:     res1.CaseID,
+			Ref:        "F1",
+			Outcome:    "selected_option",
+			ChoiceText: "Use native hc RPC with keep --off before kill",
+			Reason:     "Avoid hc-space exit 2",
+			AuthSource: "cli_owner_key",
+		})
+		return rErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 negative: still_open finding with status "pass" -> SPEC_REVIEW_OPEN_FINDINGS.
+	execStillOpenPass := &stubExecutor{
+		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
+			return ReviewOutput{
+				Status:  "pass",
+				Summary: "Invalid pass with still_open",
+				Findings: []book.SpecFinding{
+					{ID: "F1", Status: "fixed", EvidenceRef: d2.ID},
+					{ID: "F2", Status: "still_open", EvidenceRef: "missing detail"},
+				},
+			}, "SpecReview R2", nil
+		},
+	}
+	_, err = Run(context.Background(), f.baseConfig(execStillOpenPass), Request{
+		SpecPath:    f.specRel,
+		PlanPath:    f.planRel,
+		TicketsPath: f.tickRel,
+		SessionID:   testSessionUUID,
+		Write:       true,
+	})
+	assertFaultCode(t, err, "SPEC_REVIEW_OPEN_FINDINGS")
+
+	// Round 2 positive: verbatim owner decision D2 fed into reviewer prompt -> pass!
+	execR2 := &stubExecutor{
+		fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+			if !strings.Contains(req.Prompt, d2.Outcome) || !strings.Contains(req.Prompt, d2.ChoiceText) || !strings.Contains(req.Prompt, d2.Reason) {
+				t.Fatalf("expected verbatim owner decision in Stage 3 prompt, got:\n%s", req.Prompt)
+			}
+			return ReviewOutput{
+				Status:  "pass",
+				Summary: "All findings resolved and verified against owner decision",
+				Findings: []book.SpecFinding{
+					{ID: "F1", Category: "architecture", ResolutionMarker: "User decision needed", Status: "fixed", EvidenceRef: d2.ID},
+					{ID: "F2", Category: "clarity", ResolutionMarker: "Author fix", Status: "fixed", EvidenceRef: "spec §2.3"},
+				},
+			}, "SpecReview R2", nil
+		},
+	}
+	res2, err := Run(context.Background(), f.baseConfig(execR2), Request{
+		SpecPath:    f.specRel,
+		PlanPath:    f.planRel,
+		TicketsPath: f.tickRel,
+		PreviousID:  res1.SpecReview.ID,
+		SessionID:   testSessionUUID,
+		Write:       true,
+	})
+	if err != nil {
+		t.Fatalf("Round 2 failed: %v", err)
+	}
+	if res2.SpecReview.ID != "SR2" || res2.Round != 2 || res2.PreviousID != "SR1" || res2.SpecReview.Status != "pass" || res2.SpecReview.OpenFindings != 0 {
+		t.Fatalf("unexpected Round 2 result: %+v", res2.SpecReview)
+	}
+}
+
+func TestConcurrentSameRoundFailsClosed(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+
+	// Simulate another controller committing Round 1 while our Round 1 executor is running.
+	execRace := &stubExecutor{
+		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
+			if err := f.book.Change(0, "spec_review", func(x *book.Tx) error {
+				_, rErr := x.RecordSpecReview(book.SpecReview{
+					CaseID:       book.SpecReviewCaseID(f.project, f.specRel),
+					Project:      f.project,
+					Round:        1,
+					SpecPath:     f.specRel,
+					PlanPath:     f.planRel,
+					Status:       "pass",
+					OpenFindings: 0,
+					Summary:      "concurrent winner",
+				})
+				return rErr
+			}); err != nil {
+				return ReviewOutput{}, "", err
+			}
+			return ReviewOutput{
+				Status:  "pass",
+				Summary: "late writer",
+			}, "SpecReview R1", nil
+		},
+	}
+
+	_, err := Run(context.Background(), f.baseConfig(execRace), Request{
+		SpecPath:  f.specRel,
+		PlanPath:  f.planRel,
+		SessionID: testSessionUUID,
+		Write:     true,
+	})
+	assertFaultCode(t, err, "SPEC_REVIEW_CONCURRENT_ROUND")
+}
+
+func TestCLISpecReviewFleetAndRepoMismatch(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+
+	// Build df3 binary into temp dir so cmd/df3/spec_review.go is exercised end-to-end.
+	bin := filepath.Join(t.TempDir(), "dfc")
+	v3Root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := exec.Command("go", "build", "-o", bin, "./cmd/df3")
+	build.Dir = v3Root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build ./cmd/df3 failed: %v\n%s", err, string(out))
+	}
+
+	bookPath := filepath.Join(filepath.Dir(f.repo), "book", "book.db")
+	// Add live quota signal to book so CLI dry-run routes a seat.
+	if err := f.book.Change(0, "quota", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "subscription:codex/gpt-6.3-astra", Kind: "subscription", Ref: "85", At: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fleetPath := filepath.Join(t.TempDir(), "fleet.yaml")
+	fleetYAML := fmt.Sprintf(`slots: 2
+memory_per_slot_mib: 512
+projects:
+  - project: %s
+    repo: %s
+    home: %s
+    space: %s
+    seats:
+      - provider: codex
+        family: openai
+        model: gpt-6.3-astra
+      - provider: devin
+        family: devin
+        model: swe-2.1
+      - provider: agy
+        family: google
+        model: gemini-4-neon
+`, f.project, f.repo, filepath.Dir(f.brain), f.spaceID)
+
+	// 1. Non-0600 fleet YAML fails closed with POLICY_MODE.
+	if err := os.WriteFile(fleetPath, []byte(fleetYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmdBadPerm := exec.Command(bin, "spec-review",
+		"--book", bookPath,
+		"--fleet", fleetPath,
+		"--project", f.project,
+		"--spec", f.specRel,
+		"--plan", f.planRel,
+		"--session-id", testSessionUUID,
+		"--session-log", f.logPath,
+	)
+	outBadPerm, err := cmdBadPerm.CombinedOutput()
+	if err == nil || !strings.Contains(string(outBadPerm), "POLICY_MODE") {
+		t.Fatalf("expected POLICY_MODE for 0644 fleet YAML, err=%v out=%s", err, string(outBadPerm))
+	}
+
+	// Fix permissions to 0600.
+	if err := os.Chmod(fleetPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Untrusted --repo override fails closed with REPO_MISMATCH.
+	otherRepo := t.TempDir()
+	cmdRepoMismatch := exec.Command(bin, "spec-review",
+		"--book", bookPath,
+		"--fleet", fleetPath,
+		"--project", f.project,
+		"--repo", otherRepo,
+		"--spec", f.specRel,
+		"--plan", f.planRel,
+		"--session-id", testSessionUUID,
+		"--session-log", f.logPath,
+	)
+	outRepo, err := cmdRepoMismatch.CombinedOutput()
+	if err == nil || !strings.Contains(string(outRepo), "REPO_MISMATCH") {
+		t.Fatalf("expected REPO_MISMATCH for mismatched --repo, err=%v out=%s", err, string(outRepo))
+	}
+
+	// 3. Valid dry-run with enrolled 0600 fleet YAML and matching --repo succeeds and emits JSON.
+	// Stage canonical brain under enrolled home/.gemini/antigravity-cli/brain so default trusted roots match.
+	homeBrain := filepath.Join(filepath.Dir(f.brain), ".gemini", "antigravity-cli", "brain", testSessionUUID, ".system_generated", "logs")
+	if err := os.MkdirAll(homeBrain, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rawLog, err := os.ReadFile(f.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeBrain, "transcript_full.jsonl"), rawLog, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmdDry := exec.Command(bin, "spec-review",
+		"--book", bookPath,
+		"--fleet", fleetPath,
+		"--project", f.project,
+		"--repo", f.repo,
+		"--spec", f.specRel,
+		"--plan", f.planRel,
+		"--tickets", f.tickRel,
+		"--session-id", testSessionUUID,
+		"--json",
+	)
+	outDry, err := cmdDry.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected CLI dry-run to succeed, err=%v out=%s", err, string(outDry))
+	}
+	var parsed Result
+	if err := json.Unmarshal(outDry, &parsed); err != nil {
+		t.Fatalf("failed to decode CLI JSON output: %v\n%s", err, string(outDry))
+	}
+	if !parsed.DryRun || parsed.Round != 1 || parsed.SelectedSeat.Family != "openai" || parsed.ManifestSHA256 == "" {
+		t.Fatalf("unexpected CLI dry-run result: %+v", parsed)
+	}
+}
