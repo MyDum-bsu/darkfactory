@@ -87,6 +87,21 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 		maps.Copy(l.Quota, q)
 		ready[e.Project], quotas[e.Project] = e, q
 	}
+	l.Stage3Ready = func(s book.State, t book.Task) bool {
+		e := ready[t.Project]
+		if e == nil {
+			for _, m := range p.Members {
+				if m.Engine.Project == t.Project {
+					e = m.Engine
+					break
+				}
+			}
+		}
+		if e == nil {
+			return CanExecuteCodeTask(s, t, 0)
+		}
+		return CanExecuteCodeTask(s, t, e.Stage3CutoverAt)
+	}
 	l.QuotaReady = func(t book.Task) bool {
 		e := ready[t.Project]
 		if e == nil {

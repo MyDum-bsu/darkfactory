@@ -13,7 +13,8 @@ type Limits struct {
 	Slots, FreeMiB, SlotMiB int
 	Killed                  bool
 	Quota                   map[string]int
-	QuotaReady              func(book.Task) bool `json:"-" yaml:"-"`
+	QuotaReady              func(book.Task) bool             `json:"-" yaml:"-"`
+	Stage3Ready             func(book.State, book.Task) bool `json:"-" yaml:"-"`
 }
 
 func Proven(s book.State, t book.Task) bool {
@@ -87,6 +88,8 @@ func Rank(s book.State, l Limits) []book.Candidate {
 			r.Blocked = "shadow"
 		case t.Role == "recovery" && !r.Recovery:
 			r.Blocked = "proof"
+		case l.Stage3Ready != nil && !l.Stage3Ready(s, t):
+			r.Blocked = "spec_review"
 		case l.Killed:
 			r.Blocked = "stop"
 		case l.SlotMiB <= 0 || l.FreeMiB < (n+1)*l.SlotMiB:

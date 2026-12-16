@@ -118,6 +118,10 @@ func CanExecuteCodeTask(s book.State, t book.Task, cutoverAt int64) bool {
 	}
 	return true
 }
+
+func (e *Engine) isPostCutover(t book.Task) bool {
+	return t.Stage3Required || (e.Stage3CutoverAt > 0 && t.Created >= e.Stage3CutoverAt)
+}
 func (e *Engine) Validate() error {
 	if (len(e.Files) == 0) == (e.L1Cmd == "") {
 		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
@@ -224,6 +228,12 @@ func (e *Engine) intake() error {
 				if !ok {
 					return fault.New("TASK_PROFILE", "Request carries an unknown execution profile")
 				}
+				probe := book.Task{Project: r.Project, Request: r.ID, Profile: spec.Name, Created: max(r.Created, x.At)}
+				if !CanExecuteCodeTask(x.State, probe, e.Stage3CutoverAt) {
+					r.Status = "waiting_spec_review"
+					x.Put(r)
+					continue
+				}
 				id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 				if spec.SkipPlan {
 					role := "worker"
@@ -255,6 +265,12 @@ func (e *Engine) dispatch(free int, launch func(book.Lease)) error {
 	limits.FreeMiB = free
 	limits.Killed = e.stopped()
 	limits.Quota = e.quota()
+	limits.Stage3Ready = func(s book.State, t book.Task) bool {
+		if t.Project != e.Project {
+			return CanExecuteCodeTask(s, t, 0)
+		}
+		return CanExecuteCodeTask(s, t, e.Stage3CutoverAt)
+	}
 	for range limits.Slots {
 		var l book.Lease
 		err = e.B.Change(0, "dispatch", func(x *book.Tx) error {
@@ -717,6 +733,25 @@ func (a *attempt) plan(steps []runtime.Step) error {
 		return err
 	}
 	return a.change("planned", true, func(x *book.Tx) error {
+		probe := book.Task{
+			Project:        a.Project,
+			Request:        a.t.Request,
+			Profile:        spec.Name,
+			SpecPath:       a.t.SpecPath,
+			SpecReviewID:   a.t.SpecReviewID,
+			FastTrack:      a.t.FastTrack,
+			Stage3Required: a.t.Stage3Required,
+			Created:        x.At,
+		}
+		if !CanExecuteCodeTask(x.State, probe, a.Stage3CutoverAt) {
+			a.t.Status = "stopped"
+			x.Put(a.t)
+			if r, ok := x.Requests[a.t.Request]; ok && r.ID != "" {
+				r.Status = "waiting_spec_review"
+				x.Put(r)
+			}
+			return nil
+		}
 		ids := []string{}
 		for i, step := range steps {
 			eff, err := runtime.PlanEffort(step)
@@ -867,6 +902,9 @@ func (a *attempt) execute(s book.State) error {
 	if !ok {
 		return fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
 	}
+	if !CanExecuteCodeTask(s, a.t, a.Stage3CutoverAt) {
+		return fault.New("STAGE3_REQUIRED", "Task requires a passing Stage 3 spec review or valid fast-track before execution")
+	}
 	if err := a.prepare(s); err != nil {
 		return err
 	}
@@ -920,7 +958,7 @@ func (a *attempt) execute(s book.State) error {
 		checks = append(checks, f.ID)
 	}
 	p.L1 = strings.Join(checks, ",")
-	if spec.L2OptionalForTrivial && !a.Publish && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
+	if spec.L2OptionalForTrivial && !a.Publish && !a.isPostCutover(a.t) && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
 		p.L2Skipped = true
 	} else {
 		c, _, _, err := a.call("critic", nil, w.Family)

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
@@ -10,8 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type profileHarness struct {
@@ -457,5 +460,218 @@ func TestProfileResearchBudgetsAndAudit(t *testing.T) {
 	}
 	if !sawWorker || !sawCritic {
 		t.Fatalf("missing worker (%v) or critic (%v)", sawWorker, sawCritic)
+	}
+}
+
+func latestQueueRow(s book.State, taskID string) (book.Candidate, bool) {
+	var recent book.Queue
+	for _, q := range s.Queues {
+		if q.At >= recent.At {
+			recent = q
+		}
+	}
+	for _, row := range recent.Rows {
+		if row.ID == taskID {
+			return row, true
+		}
+	}
+	return book.Candidate{}, false
+}
+
+func TestStage3CutoverGatePortfolioDispatchSchedulerAndExecute(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	h := &profileHarness{editFile: "src/feature.go"}
+	e := makeProfileEngine(root, base, b, h, false)
+	e.Stage3CutoverAt = 1000 // Active cutover well before current wall clock.
+	p := Portfolio{
+		B:       b,
+		Members: []Member{{Engine: &e, Spool: root}},
+		Limits:  e.Limits,
+	}
+
+	// 1. Raw post-cutover quick and feature requests MUST transition to waiting_spec_review
+	//    via Portfolio.dispatch() -> Engine.intake() with zero tasks and zero adapter calls.
+	if err := b.Change(0, "intake_raw", func(x *book.Tx) error {
+		if _, err := x.IntakeWithProfile("demo", "Raw quick bypass", "Outcome", "", book.ProfileQuick, 2); err != nil {
+			return err
+		}
+		_, err := x.IntakeWithProfile("demo", "Raw feature bypass", "Outcome", "", book.ProfileFeature, 2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	launched := 0
+	if err := p.dispatch(4, func(*Engine, book.Lease) { launched++ }); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := b.View(0)
+	if launched != 0 || len(h.jobs) != 0 || len(s.Tasks) != 0 {
+		t.Fatalf("raw post-cutover requests must not launch or create tasks: launched=%d jobs=%d tasks=%+v", launched, len(h.jobs), s.Tasks)
+	}
+	if s.Requests["R1"].Status != "waiting_spec_review" || s.Requests["R2"].Status != "waiting_spec_review" {
+		t.Fatalf("expected waiting_spec_review for R1/R2, got R1=%q R2=%q", s.Requests["R1"].Status, s.Requests["R2"].Status)
+	}
+
+	// 2. Directly injected post-cutover code task without SpecReview or FastTrack MUST be blocked
+	//    with Blocked=="spec_review" in scheduler.Rank/Tick via BOTH Portfolio.dispatch and Engine.dispatch.
+	now := time.Now().UnixMilli()
+	if err := b.Change(0, "inject_task", func(x *book.Tx) error {
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileQuick,
+			Title: "Bypassed worker", Role: "worker", Status: "queued",
+			Branch: "df3/T01", Effort: "medium", Priority: 2, Max: 1,
+			Created: now, SHA: base, Release: "unverified",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.dispatch(4, func(*Engine, book.Lease) { launched++ }); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = b.View(0)
+	if launched != 0 || s.Tasks["T01"].Status != "queued" {
+		t.Fatalf("Portfolio.dispatch must block unauthorized post-cutover task: launched=%d status=%q", launched, s.Tasks["T01"].Status)
+	}
+	if row, ok := latestQueueRow(s, "T01"); !ok || row.Blocked != "spec_review" {
+		t.Fatalf("expected T01 blocked=spec_review in queue, got ok=%v row=%+v", ok, row)
+	}
+	if err := e.dispatch(4, func(book.Lease) { launched++ }); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = b.View(0)
+	if launched != 0 || s.Tasks["T01"].Status != "queued" {
+		t.Fatalf("Engine.dispatch must block unauthorized post-cutover task: launched=%d status=%q", launched, s.Tasks["T01"].Status)
+	}
+
+	// 3. Defense-in-depth: direct attempt.execute() MUST reject unauthorized post-cutover task
+	//    with STAGE3_REQUIRED before preparing worktree or calling adapter.
+	directAttempt := attempt{Engine: &e, ctx: t.Context(), t: s.Tasks["T01"], request: s.Requests["R1"], base: base}
+	if err := directAttempt.execute(s); err == nil || !strings.HasPrefix(fault.Text(err, ""), "STAGE3_REQUIRED · ") {
+		t.Fatalf("expected STAGE3_REQUIRED from direct execute(), got %v", err)
+	}
+	if len(h.jobs) != 0 {
+		t.Fatalf("direct execute() called adapter despite STAGE3_REQUIRED: %+v", h.jobs)
+	}
+
+	// 4. Direct attempt.plan() post-cutover MUST NOT create worker/release tasks and MUST
+	//    transition the request cleanly to waiting_spec_review.
+	var planLease book.Lease
+	if err := b.Change(0, "seed_teamlead", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R3", Project: "demo", Title: "Old planning req", Outcome: "Done", Raw: "Old", Profile: book.ProfileFeature, Status: "planning", Priority: 2, Created: 500})
+		x.Put(book.Task{ID: "T02", Request: "R3", Project: "demo", Profile: book.ProfileFeature, Title: "Old teamlead", Role: "teamlead", Status: "running", Branch: "df3/T02", Effort: "high", Priority: 2, Max: 2, Created: 500, SHA: base, Release: "not_required"})
+		tok := "plan"
+		planLease = book.Lease{ID: "T02", Token: tok, Branch: "df3/T02", Project: "demo", Until: x.At + 30000}
+		x.Put(planLease)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = b.View(0)
+	planAttempt := attempt{Engine: &e, ctx: t.Context(), l: planLease, t: s.Tasks["T02"], request: s.Requests["R3"], main: base, base: base}
+	workerSeat := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	if err := planAttempt.plan([]runtime.Step{{Title: "Should not spawn", Priority: 2, Model: workerSeat, Field: "brownfield", Stack: "go"}}); err != nil {
+		t.Fatalf("attempt.plan post-cutover returned error: %v", err)
+	}
+	s, _ = b.View(0)
+	if s.Requests["R3"].Status != "waiting_spec_review" {
+		t.Fatalf("expected R3 waiting_spec_review after post-cutover plan(), got %q", s.Requests["R3"].Status)
+	}
+	if s.Tasks["T02"].Status != "stopped" {
+		t.Fatalf("expected T02 stopped after post-cutover plan(), got %q", s.Tasks["T02"].Status)
+	}
+	if len(s.Tasks) != 2 {
+		t.Fatalf("post-cutover plan() must not create child code tasks, got tasks=%+v", s.Tasks)
+	}
+
+	// 5. Post-cutover task WITH a valid passing Stage 3 SpecReview executes cleanly end-to-end
+	//    through Portfolio.dispatch -> scheduler.Rank/Tick -> engine.work/execute.
+	if err := b.Change(0, "seed_passed_stage3", func(x *book.Tx) error {
+		x.Put(book.SpecReview{
+			ID: "SR1", Project: "demo", CaseID: "case-demo-1", Round: 1,
+			SpecPath: "docs/spec.md", Profile: book.ProfileFeature,
+			Status: "pass", OpenFindings: 0, ManifestSHA256: strings.Repeat("a", 64),
+			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+			AuthorFamilies: []string{"google"}, At: x.At,
+		})
+		x.Put(book.Request{ID: "R4", Project: "demo", Title: "Approved feature", Outcome: "Done", Raw: "Approved", Profile: book.ProfileFeature, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T03", Request: "R4", Project: "demo", Profile: book.ProfileFeature,
+			Title: "Approved worker", Role: "worker", Status: "queued",
+			Branch: "df3/T03", Effort: "high", Priority: 2, Max: 2,
+			Created: x.At, SHA: base, Release: "unverified",
+			Stage3Required: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ranTasks []string
+	if err := p.dispatch(4, func(eng *Engine, l book.Lease) {
+		ranTasks = append(ranTasks, l.ID)
+		if err := eng.work(t.Context(), l); err != nil {
+			t.Errorf("work(%s) failed: %v", l.ID, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ranTasks, []string{"T03"}) {
+		t.Fatalf("expected only Stage 3 approved T03 to dispatch, got %v", ranTasks)
+	}
+	s, _ = b.View(0)
+	if s.Tasks["T03"].Status != "done" || s.Requests["R4"].Status != "done" || s.Tasks["T01"].Status != "queued" {
+		t.Fatalf("unexpected post-dispatch state: T03=%q R4=%q T01=%q", s.Tasks["T03"].Status, s.Requests["R4"].Status, s.Tasks["T01"].Status)
+	}
+}
+
+func TestPostCutoverDisablesL2OptionalForTrivial(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	h := &profileHarness{editFile: "README.md"}
+	e := makeProfileEngine(root, base, b, h, false)
+	e.Stage3CutoverAt = 1000
+
+	// Seed a post-cutover FastTrack quick task editing trivial README.md on a !Publish project.
+	if err := b.Change(0, "seed_fast_track", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Fix README", Outcome: "Fixed", Raw: "Fix README", Profile: book.ProfileQuick, Status: "active", Priority: 3, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileQuick,
+			Title: "Fix README", Role: "worker", Status: "queued",
+			Branch: "df3/T01", Effort: "medium", Priority: 3, Max: 1,
+			Created: x.At, SHA: base, Release: "unverified",
+			Stage3Required: true, FastTrack: true,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s, _ := b.View(0)
+	// With only google/agy quota available (no independent critic family), routeWorkerForTask
+	// MUST fail closed with errQuota (L2OptionalForTrivial disabled post-cutover in quota.go).
+	qOnlyAgy := map[string]int{"agy/gemini-4-neon": 90}
+	if _, err := e.routeWorkerForTask(s.Tasks["T01"], qOnlyAgy, nil); err != errQuota {
+		t.Fatalf("expected errQuota when only worker family has quota post-cutover, got %v", err)
+	}
+
+	// With independent critic quota present, executing trivial README.md edit MUST still run
+	// blind cross-family L2 (L2OptionalForTrivial disabled post-cutover in engine.go).
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = b.View(0)
+	if s.Requests["R1"].Status != "done" {
+		t.Fatalf("expected post-cutover fast-track task to complete, got %+v", s.Requests["R1"])
+	}
+	if s.Proofs["P1"].L2Skipped || s.Proofs["P1"].L2 == "" || !release.Green(s, s.Proofs["P1"]) {
+		t.Fatalf("post-cutover quick fast-track README edit must NOT skip blind L2: %+v", s.Proofs["P1"])
+	}
+	sawCritic := false
+	for _, j := range h.jobs {
+		if j.Role == "critic" {
+			sawCritic = true
+		}
+	}
+	if !sawCritic {
+		t.Fatalf("expected mandatory blind critic run for post-cutover quick README edit, jobs=%+v", h.jobs)
 	}
 }

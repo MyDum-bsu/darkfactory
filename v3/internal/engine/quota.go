@@ -52,7 +52,7 @@ func (e *Engine) routeWorkerForTask(t book.Task, q map[string]int, excluded []st
 	if seat, err := e.routeWorker(pref, q, excluded); err == nil {
 		return seat, nil
 	}
-	if spec.L2OptionalForTrivial && !e.Publish {
+	if spec.L2OptionalForTrivial && !e.Publish && !e.isPostCutover(t) {
 		return runtime.Route(preferred(e.pool("worker"), pref), q, excluded...)
 	}
 	return runtime.Seat{}, errQuota

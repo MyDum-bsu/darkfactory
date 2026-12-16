@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"df3/internal/book"
 	"df3/internal/engine"
 	"df3/internal/fault"
 	"df3/internal/runtime"
+	"df3/internal/scheduler"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -2612,5 +2614,184 @@ func TestCanExecuteCodeTaskBoundaries(t *testing.T) {
 				t.Fatalf("CanExecuteCodeTask(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+type failOnCallAdapter struct {
+	calls atomic.Int64
+}
+
+func (a *failOnCallAdapter) Call(_ context.Context, j runtime.Job) (runtime.Result, error) {
+	a.calls.Add(1)
+	return runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR", Reason: "unexpected adapter call for " + j.Role}, fmt.Errorf("unexpected adapter call for task=%s role=%s", j.Task, j.Role)
+}
+
+// TestCutoverFullChainStage3BypassBlocked exercises the full production config chain:
+// fleet-prod.json -> generate-fleet.sh -> readPolicy -> openSite -> Portfolio.Run & Engine.Tick
+// proving raw post-cutover --profile quick and --profile feature requests transition cleanly
+// to waiting_spec_review and injected unauthorized code tasks are blocked with spec_review (R7-01).
+func TestCutoverFullChainStage3BypassBlocked(t *testing.T) {
+	t.Parallel()
+	cutoverDir, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, true)
+
+	outYAML := filepath.Join(fakeHome, ".config", "df3", "fleet-prod.yaml")
+	fakeImg := "sha256:" + strings.Repeat("b", 64)
+	genCmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+		"--input", fleetJSONPath, "--home", fakeHome, "--registry", regPath, "--image", fakeImg, "--check-registry", "--mkdirs", "--output", outYAML)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate-fleet.sh failed: %v\n%s", err, out)
+	}
+
+	var m manifest
+	if err := readPolicy(outYAML, &m); err != nil {
+		t.Fatalf("readPolicy failed: %v", err)
+	}
+
+	b, err := book.Open(filepath.Join(fakeHome, "bookdir", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	spy := &failOnCallAdapter{}
+	var sites []*site
+	var members []engine.Member
+	var dfSite *site
+	defer func() {
+		for _, s := range sites {
+			s.lock.Close()
+		}
+	}()
+	for _, c := range m.Projects {
+		pol := c.policy()
+		if pol.Project != "darkfactory" && pol.Project != "agent-catalog" {
+			continue
+		}
+		pol.Limits.Slots = m.Slots
+		pol.Limits.SlotMiB = m.SlotMiB
+		pol.Limits.FreeMiB = m.Slots * m.SlotMiB * 2
+		pol.Limits.Quota = map[string]int{}
+		for _, seat := range pol.Seats {
+			pol.Limits.Quota[seat.Provider+"/"+seat.Model] = 95
+		}
+		c.Policy = pol
+		s, err := openSite("portfolio", b, c, regPath)
+		if err != nil {
+			t.Fatalf("openSite(%s) failed: %v", pol.Project, err)
+		}
+		if s.engine.Stage3CutoverAt <= 0 {
+			t.Fatalf("project %s lost positive Stage3CutoverAt after openSite: %d", pol.Project, s.engine.Stage3CutoverAt)
+		}
+		s.engine.Adapter = spy
+		sites = append(sites, s)
+		if pol.Project == "darkfactory" {
+			dfSite = s
+		}
+		members = append(members, engine.Member{Engine: s.engine, Spool: s.spool})
+	}
+	if dfSite == nil || len(members) != 2 {
+		t.Fatalf("expected darkfactory and agent-catalog sites, got %d members", len(members))
+	}
+	if err := enroll(b, sites); err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+
+	// Seed raw post-cutover --profile quick and --profile feature requests for both projects.
+	if err := b.Change(0, "seed_bypass_requests", func(x *book.Tx) error {
+		if _, err := x.IntakeWithProfile("darkfactory", "Bypass quick via Engine.Tick", "Done", "", book.ProfileQuick, 2); err != nil {
+			return err
+		}
+		if _, err := x.IntakeWithProfile("darkfactory", "Bypass feature via Engine.Tick", "Done", "", book.ProfileFeature, 2); err != nil {
+			return err
+		}
+		if _, err := x.IntakeWithProfile("agent-catalog", "Bypass quick via Portfolio.Run", "Done", "", book.ProfileQuick, 2); err != nil {
+			return err
+		}
+		_, err := x.IntakeWithProfile("agent-catalog", "Bypass feature via Portfolio.Run", "Done", "", book.ProfileFeature, 2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path 1: Engine.Tick on darkfactory must move R1 (quick) & R2 (feature) to waiting_spec_review.
+	if err := dfSite.engine.Tick(t.Context()); err != nil {
+		t.Fatalf("Engine.Tick failed: %v", err)
+	}
+	st, _ := b.View(0)
+	if st.Requests["R1"].Status != "waiting_spec_review" || st.Requests["R2"].Status != "waiting_spec_review" {
+		t.Fatalf("Engine.Tick failed to gate raw post-cutover requests: R1=%q R2=%q", st.Requests["R1"].Status, st.Requests["R2"].Status)
+	}
+	if len(st.Tasks) != 0 {
+		t.Fatalf("Engine.Tick created tasks for raw post-cutover requests: %+v", st.Tasks)
+	}
+
+	// Path 2: Portfolio.Run must move R3 (quick) & R4 (feature) on agent-catalog to waiting_spec_review,
+	// and block any directly injected post-cutover code task with Blocked=="spec_review".
+	dfMain, err := runtime.Git(dfSite.engine.Repo, "rev-parse", "refs/heads/"+dfSite.engine.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "inject_raw_code_task", func(x *book.Tx) error {
+		x.Put(book.Task{
+			ID: "T99", Request: "R1", Project: "darkfactory", Profile: book.ProfileQuick,
+			Title: "Injected post-cutover code task", Role: "worker", Status: "queued",
+			Branch: "df3/T99", Effort: "medium", Priority: 2, Max: 1,
+			Created: x.At, SHA: dfMain, Release: "unverified",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := engine.Portfolio{
+		B:       b,
+		Members: members,
+		Limits:  scheduler.Limits{Slots: m.Slots, SlotMiB: m.SlotMiB},
+	}
+	runErr := make(chan error, 1)
+	go func() { runErr <- p.Run(ctx) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ = b.View(0)
+		if st.Requests["R3"].Status == "waiting_spec_review" && st.Requests["R4"].Status == "waiting_spec_review" && len(st.Queues) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+	if err := <-runErr; err != nil {
+		t.Fatalf("Portfolio.Run returned error: %v", err)
+	}
+
+	st, _ = b.View(0)
+	if st.Requests["R3"].Status != "waiting_spec_review" || st.Requests["R4"].Status != "waiting_spec_review" {
+		t.Fatalf("Portfolio.Run failed to gate raw post-cutover requests: R3=%q R4=%q", st.Requests["R3"].Status, st.Requests["R4"].Status)
+	}
+	if st.Tasks["T99"].Status != "queued" {
+		t.Fatalf("injected post-cutover code task T99 must stay queued, got %q", st.Tasks["T99"].Status)
+	}
+	var recent book.Queue
+	for _, q := range st.Queues {
+		if q.At >= recent.At {
+			recent = q
+		}
+	}
+	foundT99 := false
+	for _, row := range recent.Rows {
+		if row.ID == "T99" {
+			foundT99 = true
+			if row.Blocked != "spec_review" {
+				t.Fatalf("expected T99 blocked=spec_review in Portfolio.Run queue, got %+v", row)
+			}
+		}
+	}
+	if !foundT99 {
+		t.Fatalf("T99 not found in latest Portfolio.Run queue snapshot: %+v", recent)
+	}
+	if spy.calls.Load() != 0 {
+		t.Fatalf("adapter was invoked %d times despite active Stage 3 cutover gate", spy.calls.Load())
 	}
 }
