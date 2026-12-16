@@ -67,9 +67,16 @@ func (e *Engine) baseBranch() string {
 
 // CanExecuteCodeTask reports whether a code task satisfies the Stage 3 cutover gate.
 // Legacy tasks (cutoverAt <= 0 or t.Created < cutoverAt) are allowed unless t.Stage3Required is set.
+// Proof-validated recovery tasks inherit their failed parent release task's Stage 3 binding.
 // Post-cutover tasks require either a valid latest-round passing SpecReview matching t.SpecReviewID,
 // or an eligible FastTrack task (empty SpecPath, non-hardened profile, non-dual review mode).
 func CanExecuteCodeTask(s book.State, t book.Task, cutoverAt int64) bool {
+	if t.Role == "recovery" && scheduler.Proven(s, t) {
+		if parent, ok := s.Tasks[t.Parent]; ok && parent.ID != "" {
+			return CanExecuteCodeTask(s, parent, cutoverAt)
+		}
+		return false
+	}
 	if !t.Stage3Required && (cutoverAt <= 0 || t.Created < cutoverAt) {
 		return true
 	}

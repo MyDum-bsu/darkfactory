@@ -26,6 +26,8 @@ type profileHarness struct {
 	timedOutOnce     bool
 	criticRejects    int
 	rejectRemaining  int
+	failFirstSmoke   bool
+	failedSmokeOnce  bool
 	trace            []string
 }
 
@@ -33,6 +35,10 @@ func (h *profileHarness) Step(_ context.Context, stage, sha string) (string, err
 	h.Lock()
 	defer h.Unlock()
 	h.trace = append(h.trace, stage)
+	if stage == "smoke" && h.failFirstSmoke && !h.failedSmokeOnce {
+		h.failedSmokeOnce = true
+		return "", fault.New("SMOKE_FAILED", "simulated post-deploy smoke failure")
+	}
 	return sha, nil
 }
 
@@ -673,5 +679,129 @@ func TestPostCutoverDisablesL2OptionalForTrivial(t *testing.T) {
 	}
 	if !sawCritic {
 		t.Fatalf("expected mandatory blind critic run for post-cutover quick README edit, jobs=%+v", h.jobs)
+	}
+}
+
+func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
+	root, base, b := setupProfileEnv(t, true)
+	h := &profileHarness{editFile: "src/release.go", failFirstSmoke: true}
+	e := makeProfileEngine(root, base, b, h, true)
+	e.Stage3CutoverAt = 1000
+	p := Portfolio{
+		B:       b,
+		Members: []Member{{Engine: &e, Spool: root}},
+		Limits:  e.Limits,
+	}
+
+	// Seed a post-cutover release task with a valid passing Stage 3 SpecReview.
+	if err := b.Change(0, "seed_post_cutover_release", func(x *book.Tx) error {
+		x.Put(book.SpecReview{
+			ID: "SR1", Project: "demo", CaseID: "case-demo-rec", Round: 1,
+			SpecPath: "docs/spec.md", Profile: book.ProfileFeature,
+			Status: "pass", OpenFindings: 0, ManifestSHA256: strings.Repeat("b", 64),
+			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+			AuthorFamilies: []string{"google"}, At: x.At,
+		})
+		x.Put(book.Request{
+			ID: "R1", Project: "demo", Title: "Post-cutover release", Outcome: "Verified",
+			Raw: "Release", Profile: book.ProfileFeature, Status: "active", Priority: 1, Created: x.At,
+		})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			Title: "Approved release", Role: "release", Status: "queued",
+			Branch: "df3/T01", Effort: "high", Priority: 1, Max: 2,
+			Created: x.At, SHA: base, Release: "unverified",
+			Stage3Required: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tick 1 via Portfolio.dispatch -> eng.work: T01 fails smoke, rolls back, and release.Record
+	// creates recovery task T02 with Created=x.At and without Stage3Required/SpecReviewID/FastTrack.
+	type launched struct {
+		eng   *Engine
+		lease book.Lease
+	}
+	var firstBatch []launched
+	if err := p.dispatch(4, func(eng *Engine, l book.Lease) {
+		firstBatch = append(firstBatch, launched{eng: eng, lease: l})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(firstBatch) != 1 || firstBatch[0].lease.ID != "T01" {
+		t.Fatalf("expected only T01 to dispatch first, got %+v", firstBatch)
+	}
+	if err := firstBatch[0].eng.work(t.Context(), firstBatch[0].lease); err != nil {
+		t.Fatalf("work(T01) failed: %v", err)
+	}
+	s, _ := b.View(0)
+	t02 := s.Tasks["T02"]
+	if t02.ID != "T02" || t02.Role != "recovery" || t02.Parent != "T01" || t02.Status != "queued" {
+		t.Fatalf("expected queued recovery task T02 for failed T01, got %+v", t02)
+	}
+	if t02.SpecReviewID != "" || t02.FastTrack || t02.Stage3Required {
+		t.Fatalf("expected raw release.Record recovery task without Stage 3 fields, got %+v", t02)
+	}
+	if !scheduler.Proven(s, t02) {
+		t.Fatalf("expected scheduler.Proven(s, T02) == true")
+	}
+	if !CanExecuteCodeTask(s, t02, e.Stage3CutoverAt) {
+		t.Fatalf("expected CanExecuteCodeTask to allow proof-validated recovery T02 inheriting parent T01 Stage 3 binding")
+	}
+
+	// Unproven recovery task MUST still be rejected by CanExecuteCodeTask and execute().
+	forged := book.Task{
+		ID: "T99", Request: "R1", Project: "demo", Parent: "T01",
+		Profile: book.ProfileFeature, Role: "recovery", Status: "queued",
+		Branch: "df3/T99", Effort: "high", Priority: 1, Max: 1,
+		Created: t02.Created, SHA: base, Release: "unverified",
+	}
+	if CanExecuteCodeTask(s, forged, e.Stage3CutoverAt) {
+		t.Fatalf("unproven recovery task must not pass CanExecuteCodeTask")
+	}
+	forgedAttempt := attempt{Engine: &e, ctx: t.Context(), t: forged, request: s.Requests["R1"], base: base}
+	if err := forgedAttempt.execute(s); err == nil || !strings.HasPrefix(fault.Text(err, ""), "STAGE3_REQUIRED · ") {
+		t.Fatalf("expected STAGE3_REQUIRED for unproven recovery task, got %v", err)
+	}
+
+	// Proof-validated recovery whose post-cutover parent lacks Stage 3 binding MUST also be rejected.
+	sNoParentStage3 := s
+	sNoParentStage3.Tasks = make(map[string]book.Task, len(s.Tasks))
+	for k, v := range s.Tasks {
+		sNoParentStage3.Tasks[k] = v
+	}
+	pNoStage3 := sNoParentStage3.Tasks["T01"]
+	pNoStage3.SpecReviewID = ""
+	pNoStage3.Stage3Required = false
+	sNoParentStage3.Tasks["T01"] = pNoStage3
+	if CanExecuteCodeTask(sNoParentStage3, t02, e.Stage3CutoverAt) {
+		t.Fatalf("recovery task with unapproved post-cutover parent must not pass CanExecuteCodeTask")
+	}
+
+	// Tick 2 via Portfolio.dispatch -> eng.work: T02 must NOT deadlock on spec_review/STAGE3_REQUIRED
+	// and must complete recovery release to verified_in_book.
+	var secondRun []string
+	if err := p.dispatch(4, func(eng *Engine, l book.Lease) {
+		secondRun = append(secondRun, l.ID)
+		if err := eng.work(t.Context(), l); err != nil {
+			t.Errorf("work(%s) failed: %v", l.ID, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(secondRun, []string{"T02"}) {
+		t.Fatalf("expected recovery task T02 to dispatch, got %v", secondRun)
+	}
+	s, _ = b.View(0)
+	if s.Tasks["T02"].Status != "done" || s.Tasks["T02"].Release != "verified_in_book" || s.Requests["R1"].Status != "done" {
+		t.Fatalf("expected recovery task T02 and R1 to complete verified_in_book, got T02=%+v R1=%+v", s.Tasks["T02"], s.Requests["R1"])
+	}
+	if !release.Verified(s, s.Proofs["P2"]) {
+		t.Fatalf("expected verified recovery proof P2, got %+v", s.Proofs["P2"])
+	}
+	if !slices.Equal(h.trace, []string{"push", "ci", "deploy", "smoke", "rollback", "push", "ci", "deploy", "smoke"}) {
+		t.Fatalf("unexpected release+recovery trace: %v", h.trace)
 	}
 }
