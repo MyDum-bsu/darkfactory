@@ -1,11 +1,15 @@
 package runtime
 
 import (
+	"bytes"
 	"crypto/rand"
+	"df3/internal/fault"
 	"df3/internal/verify"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -394,6 +398,404 @@ esac
 		}
 		if !strings.Contains(string(rawLog), "keep --off --json -- "+b.Address) || strings.Contains(string(rawLog), "kill --json") {
 			t.Fatalf("expected keep --off without kill when already finished, log:\n%s", rawLog)
+		}
+	})
+}
+
+func TestIntersectScopeAndEmptyFailClosed(t *testing.T) {
+	// Both empty -> unrestricted nil.
+	if got, err := IntersectScope(nil, nil); err != nil || got != nil {
+		t.Fatalf("expected nil, nil for empty inputs, got %v, %v", got, err)
+	}
+	// Single non-empty side returns a clone of that side.
+	if got, err := IntersectScope([]string{"src/a.go"}, nil); err != nil || !slices.Equal(got, []string{"src/a.go"}) {
+		t.Fatalf("expected task scope passthrough, got %v, %v", got, err)
+	}
+	if got, err := IntersectScope(nil, []string{"src/"}); err != nil || !slices.Equal(got, []string{"src/"}) {
+		t.Fatalf("expected project scope passthrough, got %v, %v", got, err)
+	}
+	// Overlapping file/dir combinations keep the tighter intersection.
+	cases := []struct {
+		name string
+		a, b []string
+		want []string
+	}{
+		{"file_in_dir", []string{"src/a.go", "docs/b.md"}, []string{"src/"}, []string{"src/a.go"}},
+		{"dir_contains_file", []string{"src/"}, []string{"src/a.go", "docs/b.md"}, []string{"src/a.go"}},
+		{"sub_dir_in_dir", []string{"v3/internal/runtime/"}, []string{"v3/"}, []string{"v3/internal/runtime/"}},
+		{"dir_contains_sub_dir", []string{"v3/"}, []string{"v3/internal/runtime/"}, []string{"v3/internal/runtime/"}},
+		{"exact_match", []string{"a.go", "b.go"}, []string{"b.go", "c.go"}, []string{"b.go"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := IntersectScope(tc.a, tc.b)
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("IntersectScope(%v, %v) = %v, %v; want %v, nil", tc.a, tc.b, got, err, tc.want)
+			}
+		})
+	}
+	// Disjoint non-empty scopes MUST fail closed with SCOPE_EMPTY (never unrestricted nil).
+	disjoint := [][2][]string{
+		{{"docs/a.md"}, {"src/"}},
+		{{"src/"}, {"src2/"}},
+		{{"src"}, {"src/"}},
+		{{"a.go"}, {"b.go"}},
+	}
+	for _, pair := range disjoint {
+		got, err := IntersectScope(pair[0], pair[1])
+		if err == nil || !strings.HasPrefix(fault.Text(err, ""), "SCOPE_EMPTY · ") || got != nil {
+			t.Fatalf("IntersectScope(%v, %v) must fail closed with SCOPE_EMPTY, got %v, %v", pair[0], pair[1], got, err)
+		}
+	}
+}
+
+func TestGatewayScopeParityInteractiveAndBatch(t *testing.T) {
+	// 1. Batch ExternalIsolation: effectiveScope assigned to BOTH Job.Scope and ticket.Scope.
+	t.Run("batch_external_isolation_parity", func(t *testing.T) {
+		dir := t.TempDir()
+		capturedPath := filepath.Join(dir, "captured.json")
+		runner := filepath.Join(dir, "runner.sh")
+		sha := strings.Repeat("b", 40)
+		script := "#!/bin/sh\ncat > '" + capturedPath + "'\n" +
+			`printf '{"ID":"batch1","SHA":"` + sha + `","Verdict":"DONE"}\n'` + "\n"
+		if err := os.WriteFile(runner, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		spool := t.TempDir()
+		g := Gateway{
+			Runner:            runner,
+			Dir:               spool,
+			Scope:             []string{"src/", "docs/"},
+			Idle:              2 * time.Second,
+			Wall:              5 * time.Second,
+			ExternalIsolation: true,
+		}
+		j := Job{
+			ID:        "batch1",
+			Role:      "worker",
+			Tree:      dir,
+			SHA:       sha,
+			Seat:      pool[0],
+			Scope:     []string{"src/allowed.go", "other/nope.go"},
+			ScopeMode: "strict",
+		}
+		res, err := g.Call(t.Context(), j)
+		if err != nil || res.Verdict != "DONE" {
+			t.Fatalf("batch Call failed: res=%+v err=%v", res, err)
+		}
+		// Verify ticket saved to spool has BOTH tk.Job.Scope and tk.Scope == ["src/allowed.go"].
+		rawTicket, err := os.ReadFile(filepath.Join(spool, j.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tk ticket
+		if err := json.Unmarshal(rawTicket, &tk); err != nil {
+			t.Fatal(err)
+		}
+		wantScope := []string{"src/allowed.go"}
+		if !slices.Equal(tk.Scope, wantScope) || !slices.Equal(tk.Job.Scope, wantScope) {
+			t.Fatalf("ticket scope mismatch: tk.Scope=%v tk.Job.Scope=%v want=%v", tk.Scope, tk.Job.Scope, wantScope)
+		}
+		// Verify stdin Job passed to runner received the same effectiveScope.
+		rawJob, err := os.ReadFile(capturedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotJob Job
+		if err := json.Unmarshal(rawJob, &gotJob); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(gotJob.Scope, wantScope) {
+			t.Fatalf("runner stdin Job.Scope=%v want=%v", gotJob.Scope, wantScope)
+		}
+	})
+
+	// 2. Empty intersection fails closed in BOTH batch and interactive gateways without creating a ticket.
+	t.Run("empty_intersection_fail_closed_batch_and_interactive", func(t *testing.T) {
+		sha := strings.Repeat("c", 40)
+		// Batch gateway
+		spoolBatch := t.TempDir()
+		gb := Gateway{
+			Runner: "/usr/bin/false",
+			Dir:    spoolBatch,
+			Scope:  []string{"src/"},
+			Idle:   2 * time.Second,
+			Wall:   5 * time.Second,
+		}
+		jb := Job{ID: "empty1", Role: "worker", Tree: spoolBatch, SHA: sha, Seat: pool[0], Scope: []string{"docs/only.md"}}
+		if _, err := gb.Call(t.Context(), jb); err == nil || !strings.HasPrefix(fault.Text(err, ""), "SCOPE_EMPTY · ") {
+			t.Fatalf("expected SCOPE_EMPTY for batch empty intersection, got %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(spoolBatch, jb.ID)); !os.IsNotExist(err) {
+			t.Fatalf("ticket must not be created on SCOPE_EMPTY")
+		}
+		// Interactive gateway
+		gInt, jInt := cliJob(t, pool[0], "worker")
+		gInt.Scope = []string{"src/"}
+		jInt.Scope = []string{"docs/only.md"}
+		if _, err := gInt.Call(t.Context(), jInt); err == nil || !strings.HasPrefix(fault.Text(err, ""), "SCOPE_EMPTY · ") {
+			t.Fatalf("expected SCOPE_EMPTY for interactive empty intersection, got %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(gInt.Dir, jInt.ID)); !os.IsNotExist(err) {
+			t.Fatalf("interactive ticket must not be created on SCOPE_EMPTY")
+		}
+	})
+
+	// 3. Interactive mailbox parity: context exposes effectiveScope; submit enforces strict effectiveScope,
+	//    and sandbox batch patch apply enforces the exact same effectiveScope.
+	t.Run("interactive_mailbox_and_batch_patch_parity", func(t *testing.T) {
+		g, j := cliJob(t, pool[0], "worker")
+		g.Scope = []string{"src/", "docs/"}
+		j.Scope = []string{"src/allowed.go"}
+		j.ScopeMode = "strict"
+		j.BaseAfterDeps = j.SHA
+
+		eff, err := IntersectScope(j.Scope, g.Scope)
+		if err != nil || !slices.Equal(eff, []string{"src/allowed.go"}) {
+			t.Fatalf("unexpected effectiveScope: %v %v", eff, err)
+		}
+		j.Scope = eff
+		tk := ticket{Job: j, Scope: eff, Nonce: rand.Text()}
+		m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), tk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+
+		origDir, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(j.Tree); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chdir(origDir)
+		t.Setenv("DF3_RUN_ID", j.ID)
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+
+		// df3 context returns effectiveScope
+		var ctxBuf bytes.Buffer
+		if err := Send(t.Context(), Submission{Command: "context", Run: j.ID}, &ctxBuf); err != nil {
+			t.Fatalf("context failed: %v", err)
+		}
+		var ctxJob Job
+		if err := json.Unmarshal(ctxBuf.Bytes(), &ctxJob); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ctxJob.Scope, eff) {
+			t.Fatalf("interactive context Scope=%v want=%v", ctxJob.Scope, eff)
+		}
+
+		// Batch patch apply rejects docs/outside.md (in g.Scope, outside effectiveScope)
+		outsidePatch := "diff --git a/docs/outside.md b/docs/outside.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/outside.md\n@@ -0,0 +1 @@\n+nope\n"
+		if _, err := apply(j, tk.Scope, outsidePatch); err == nil {
+			t.Fatal("batch apply must reject path outside effectiveScope even when inside g.Scope")
+		}
+
+		// Interactive submit also rejects docs/outside.md with SCOPE_STRICT
+		if err := os.MkdirAll(filepath.Join(j.Tree, "docs"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(j.Tree, "docs", "outside.md"), []byte("nope\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(j.Tree, "add", "docs/outside.md"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(j.Tree, "commit", "-m", "outside"); err != nil {
+			t.Fatal(err)
+		}
+		badSHA, err := Git(j.Tree, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var subBuf bytes.Buffer
+		err = Send(t.Context(), Submission{Command: "submit", Run: j.ID, SHA: badSHA, Evidence: "tried outside"}, &subBuf)
+		if err == nil || !strings.Contains(err.Error(), "SCOPE_STRICT") {
+			t.Fatalf("interactive submit must reject outside effectiveScope with SCOPE_STRICT, got %v", err)
+		}
+
+		// Reset to base and commit inside effectiveScope -> accepted by interactive submit
+		if _, err := Git(j.Tree, "reset", "--hard", j.SHA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(j.Tree, "src"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(j.Tree, "src", "allowed.go"), []byte("package src\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(j.Tree, "add", "src/allowed.go"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(j.Tree, "commit", "-m", "inside"); err != nil {
+			t.Fatal(err)
+		}
+		goodSHA, err := Git(j.Tree, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		subBuf.Reset()
+		if err := Send(t.Context(), Submission{Command: "submit", Run: j.ID, SHA: goodSHA, Evidence: "inside scope"}, &subBuf); err != nil {
+			t.Fatalf("interactive submit inside effectiveScope failed: %v", err)
+		}
+	})
+}
+
+func TestFastTrackSubmitBoundaries(t *testing.T) {
+	makeLines := func(prefix string, n int) []byte {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "%s line %d\n", prefix, i+1)
+		}
+		return []byte(b.String())
+	}
+	initFT := func(t *testing.T, urgent bool) (Job, string) {
+		t.Helper()
+		_, j := cliJob(t, pool[0], "worker")
+		j.Scope = nil
+		j.ScopeMode = "strict"
+		j.BaseAfterDeps = j.SHA
+		j.FastTrack = true
+		j.UrgentIncident = urgent
+		return j, j.SHA
+	}
+	commitAll := func(t *testing.T, dir, msg string) string {
+		t.Helper()
+		if _, err := Git(dir, "add", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(dir, "commit", "-m", msg); err != nil {
+			t.Fatal(err)
+		}
+		sha, err := Git(dir, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha
+	}
+	submit := func(j Job, sha string) error {
+		_, err := j.validate(Submission{
+			Command:  "submit",
+			Run:      j.ID,
+			Dir:      j.Tree,
+			SHA:      sha,
+			Evidence: "fast-track test",
+		})
+		return err
+	}
+
+	// 1. Exactly 1 file and 20 added+deleted lines -> PASS.
+	t.Run("pass_1_file_20_lines", func(t *testing.T) {
+		j, _ := initFT(t, false)
+		if err := os.WriteFile(filepath.Join(j.Tree, "ft.txt"), makeLines("ok", 20), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sha := commitAll(t, j.Tree, "add 20 lines")
+		if err := submit(j, sha); err != nil {
+			t.Fatalf("expected 1 file / 20 lines fast-track to pass, got %v", err)
+		}
+	})
+
+	// 2. 1 file and 21 lines (non-urgent) -> FAST_TRACK_EXCEEDED; urgent -> PASS.
+	t.Run("21_lines_normal_vs_urgent", func(t *testing.T) {
+		j, _ := initFT(t, false)
+		if err := os.WriteFile(filepath.Join(j.Tree, "ft.txt"), makeLines("big", 21), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sha := commitAll(t, j.Tree, "add 21 lines")
+		if err := submit(j, sha); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
+			t.Fatalf("expected FAST_TRACK_EXCEEDED for 21 lines, got %v", err)
+		}
+		j.UrgentIncident = true
+		if err := submit(j, sha); err != nil {
+			t.Fatalf("expected urgent fast-track to lift 20-line cap, got %v", err)
+		}
+	})
+
+	// 3. 2 files (1 line each) -> FAST_TRACK_EXCEEDED even when UrgentIncident is true.
+	t.Run("2_files_rejected_even_when_urgent", func(t *testing.T) {
+		for _, urgent := range []bool{false, true} {
+			j, _ := initFT(t, urgent)
+			if err := os.WriteFile(filepath.Join(j.Tree, "a.txt"), []byte("a\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(j.Tree, "b.txt"), []byte("b\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			sha := commitAll(t, j.Tree, "two files")
+			if err := submit(j, sha); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
+				t.Fatalf("urgent=%v: expected FAST_TRACK_EXCEEDED for 2 files, got %v", urgent, err)
+			}
+		}
+	})
+
+	// 4. Binary file -> FAST_TRACK_EXCEEDED even when UrgentIncident is true.
+	t.Run("binary_rejected_even_when_urgent", func(t *testing.T) {
+		for _, urgent := range []bool{false, true} {
+			j, _ := initFT(t, urgent)
+			if err := os.WriteFile(filepath.Join(j.Tree, "blob.bin"), []byte{0x00, 0x01, 0x02, 0xff, 0x00}, 0644); err != nil {
+				t.Fatal(err)
+			}
+			sha := commitAll(t, j.Tree, "binary")
+			if err := submit(j, sha); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
+				t.Fatalf("urgent=%v: expected FAST_TRACK_EXCEEDED for binary file, got %v", urgent, err)
+			}
+		}
+	})
+
+	// 5. Rename -> FAST_TRACK_EXCEEDED even when UrgentIncident is true.
+	t.Run("rename_rejected_even_when_urgent", func(t *testing.T) {
+		for _, urgent := range []bool{false, true} {
+			j, _ := initFT(t, urgent)
+			if _, err := Git(j.Tree, "mv", "unit.cjs", "renamed.cjs"); err != nil {
+				t.Fatal(err)
+			}
+			sha := commitAll(t, j.Tree, "rename")
+			if err := submit(j, sha); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
+				t.Fatalf("urgent=%v: expected FAST_TRACK_EXCEEDED for rename, got %v", urgent, err)
+			}
+		}
+	})
+
+	// 6. Mode-only change -> FAST_TRACK_EXCEEDED even when UrgentIncident is true.
+	t.Run("mode_only_rejected_even_when_urgent", func(t *testing.T) {
+		for _, urgent := range []bool{false, true} {
+			j, _ := initFT(t, urgent)
+			if err := os.Chmod(filepath.Join(j.Tree, "unit.cjs"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			sha := commitAll(t, j.Tree, "chmod")
+			if err := submit(j, sha); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
+				t.Fatalf("urgent=%v: expected FAST_TRACK_EXCEEDED for mode-only change, got %v", urgent, err)
+			}
+		}
+	})
+
+	// 7. Cumulative rework check against BaseAfterDeps (12 lines + 10 lines = 22 > 20).
+	t.Run("cumulative_rework_exceeds_lines_from_base_after_deps", func(t *testing.T) {
+		j, base0 := initFT(t, false)
+		if err := os.WriteFile(filepath.Join(j.Tree, "ft.txt"), makeLines("r1", 12), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sha1 := commitAll(t, j.Tree, "attempt 1")
+		if err := submit(j, sha1); err != nil {
+			t.Fatalf("attempt 1 (12 lines) should pass, got %v", err)
+		}
+		// Rework attempt: j.SHA advances to sha1, but j.BaseAfterDeps stays base0.
+		j.SHA = sha1
+		j.BaseAfterDeps = base0
+		existing, err := os.ReadFile(filepath.Join(j.Tree, "ft.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(j.Tree, "ft.txt"), append(existing, makeLines("r2", 10)...), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sha2 := commitAll(t, j.Tree, "attempt 2")
+		if err := submit(j, sha2); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
+			t.Fatalf("cumulative rework (22 lines from BaseAfterDeps) must fail with FAST_TRACK_EXCEEDED, got %v", err)
 		}
 	})
 }

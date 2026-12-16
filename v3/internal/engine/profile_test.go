@@ -21,6 +21,7 @@ type profileHarness struct {
 	sync.Mutex
 	jobs             []runtime.Job
 	editFile         string
+	editContent      string
 	editMode         os.FileMode
 	timeoutFirstAgy  bool
 	timedOutOnce     bool
@@ -50,6 +51,7 @@ func (h *profileHarness) Call(ctx context.Context, j runtime.Job) (runtime.Resul
 		h.timedOutOnce = true
 	}
 	editFile := h.editFile
+	editContent := h.editContent
 	editMode := h.editMode
 	if editMode == 0 {
 		editMode = 0644
@@ -77,7 +79,11 @@ func (h *profileHarness) Call(ctx context.Context, j runtime.Job) (runtime.Resul
 		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			return r, err
 		}
-		if err := os.WriteFile(target, []byte("updated "+j.ID+"\n"), editMode); err != nil {
+		body := []byte("updated " + j.ID + "\n")
+		if editContent != "" {
+			body = []byte(editContent)
+		}
+		if err := os.WriteFile(target, body, editMode); err != nil {
 			return r, err
 		}
 		if err := os.Chmod(target, editMode); err != nil {
@@ -803,5 +809,231 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	}
 	if !slices.Equal(h.trace, []string{"push", "ci", "deploy", "smoke", "rollback", "push", "ci", "deploy", "smoke"}) {
 		t.Fatalf("unexpected release+recovery trace: %v", h.trace)
+	}
+}
+
+func TestBaseAfterDepsPersistedAcrossReworkAndStrictTicketScope(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	repo := filepath.Join(root, "repo")
+
+	// Create an upstream dependency commit on branch df3/T01 touching docs/dep.md
+	// (inside project Scope ["README.md", "docs/", "src/"], outside T02's AllowedPaths ["src/t2.go"]).
+	depTree := filepath.Join(root, "T01")
+	if _, err := runtime.Git(repo, "worktree", "add", "-b", "df3/T01", depTree, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(depTree, "docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depTree, "docs", "dep.md"), []byte("# Upstream dep\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Git(depTree, "add", "docs/dep.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Git(depTree, "commit", "-m", "upstream dep"); err != nil {
+		t.Fatal(err)
+	}
+	depSHA, err := runtime.Git(depTree, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.Change(0, "seed_dep_and_scoped_task", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Scoped task", Outcome: "Done", Raw: "Scoped", Profile: book.ProfileFeature, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			Title: "Upstream dep", Role: "worker", Status: "done",
+			Worktree: depTree, Branch: "df3/T01", Effort: "medium", Priority: 2, Max: 1,
+			Created: x.At, SHA: depSHA, Release: "not_required",
+		})
+		x.Put(book.Task{
+			ID: "T02", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			Title: "Scoped child", Role: "worker", Status: "queued",
+			Deps: []string{"T01"}, Branch: "df3/T02", Effort: "medium", Priority: 2, Max: 2,
+			Created: x.At, SHA: base, Release: "unverified",
+			AllowedPaths: []string{"src/t2.go"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project ScopeMode is "warn", but T02 has AllowedPaths -> MUST enforce strict scope on BaseAfterDeps..sha.
+	h := &profileHarness{editFile: "src/t2.go", rejectRemaining: 1}
+	e := makeProfileEngine(root, base, b, h, false)
+	e.ScopeMode = "warn"
+
+	// Tick 1: prepare merges T01, persists BaseAfterDeps, worker commits sha1, critic rejects -> rework.
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := b.View(0)
+	t02After1 := s.Tasks["T02"]
+	if t02After1.Status != "rework" || t02After1.Rework != 1 {
+		t.Fatalf("expected T02 in rework after attempt 1, got %+v", t02After1)
+	}
+	if t02After1.BaseAfterDeps == "" || t02After1.BaseAfterDeps == base || t02After1.BaseAfterDeps == t02After1.SHA {
+		t.Fatalf("expected immutable BaseAfterDeps distinct from main (%s) and worker SHA (%s), got %q", base, t02After1.SHA, t02After1.BaseAfterDeps)
+	}
+	firstBaseAfterDeps := t02After1.BaseAfterDeps
+	firstWorkerSHA := t02After1.SHA
+
+	// Tick 2: rework runs on existing worktree; BaseAfterDeps MUST remain immutable!
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = b.View(0)
+	t02After2 := s.Tasks["T02"]
+	if t02After2.Status != "done" || s.Requests["R1"].Status != "done" {
+		t.Fatalf("expected T02 and R1 done after rework, got T02=%+v R1=%+v", t02After2, s.Requests["R1"])
+	}
+	if t02After2.BaseAfterDeps != firstBaseAfterDeps {
+		t.Fatalf("BaseAfterDeps mutated across rework: want %s, got %s", firstBaseAfterDeps, t02After2.BaseAfterDeps)
+	}
+	if t02After2.SHA == firstWorkerSHA {
+		t.Fatalf("expected rework to produce a new commit SHA")
+	}
+
+	var workerJobs []runtime.Job
+	for _, j := range h.jobs {
+		if j.Role == "worker" {
+			workerJobs = append(workerJobs, j)
+		}
+	}
+	if len(workerJobs) != 2 {
+		t.Fatalf("expected 2 worker jobs across rework, got %d", len(workerJobs))
+	}
+	for i, wj := range workerJobs {
+		if wj.ScopeMode != "strict" {
+			t.Fatalf("worker attempt %d: AllowedPaths must override project scope_mode=warn to strict, got %q", i+1, wj.ScopeMode)
+		}
+		if !slices.Equal(wj.Scope, []string{"src/t2.go"}) {
+			t.Fatalf("worker attempt %d: unexpected effective scope %v", i+1, wj.Scope)
+		}
+		if wj.BaseAfterDeps != firstBaseAfterDeps {
+			t.Fatalf("worker attempt %d: BaseAfterDeps=%q want=%q", i+1, wj.BaseAfterDeps, firstBaseAfterDeps)
+		}
+	}
+	if workerJobs[1].SHA != firstWorkerSHA {
+		t.Fatalf("worker attempt 2 should start from attempt 1 SHA %s, got %s", firstWorkerSHA, workerJobs[1].SHA)
+	}
+
+	// Out-of-scope edit on a project with scope_mode=warn MUST be rejected when Task.AllowedPaths is non-empty.
+	root2, base2, b2 := setupProfileEnv(t, false)
+	if err := b2.Change(0, "seed_oob", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "OOB", Outcome: "Done", Raw: "OOB", Profile: book.ProfileFeature, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			Title: "Strict ticket scope", Role: "worker", Status: "queued",
+			Branch: "df3/T01", Effort: "medium", Priority: 2, Max: 1,
+			Created: x.At, SHA: base2, Release: "unverified",
+			AllowedPaths: []string{"src/only.go"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h2 := &profileHarness{editFile: "docs/outside.md"}
+	e2 := makeProfileEngine(root2, base2, b2, h2, false)
+	e2.ScopeMode = "warn" // docs/outside.md is in project Scope, but NOT in T01.AllowedPaths!
+	if err := e2.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := b2.View(0)
+	if s2.Tasks["T01"].Status != "waiting_owner" {
+		t.Fatalf("out-of-scope edit with AllowedPaths must stop task in waiting_owner even when project scope_mode=warn, got %+v", s2.Tasks["T01"])
+	}
+	if q := s2.Questions["Q1"]; !strings.Contains(q.Text, "SCOPE_STRICT") {
+		t.Fatalf("expected SCOPE_STRICT red_stop question, got %+v", q)
+	}
+
+	// Empty intersection between Task.AllowedPaths and project Scope MUST fail closed before calling adapter.
+	root3, base3, b3 := setupProfileEnv(t, false)
+	if err := b3.Change(0, "seed_empty_intersect", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Disjoint", Outcome: "Done", Raw: "Disjoint", Profile: book.ProfileFeature, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			Title: "Disjoint scope", Role: "worker", Status: "queued",
+			Branch: "df3/T01", Effort: "medium", Priority: 2, Max: 1,
+			Created: x.At, SHA: base3, Release: "unverified",
+			AllowedPaths: []string{"outside/file.go"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h3 := &profileHarness{editFile: "outside/file.go"}
+	e3 := makeProfileEngine(root3, base3, b3, h3, false)
+	if err := e3.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s3, _ := b3.View(0)
+	if len(h3.jobs) != 0 {
+		t.Fatalf("empty scope intersection must fail closed before adapter call, got jobs=%+v", h3.jobs)
+	}
+	if q := s3.Questions["Q1"]; !strings.Contains(q.Text, "SCOPE_EMPTY") {
+		t.Fatalf("expected SCOPE_EMPTY red_stop question, got %+v", q)
+	}
+}
+
+func TestEngineFastTrackBoundaryEnforcement(t *testing.T) {
+	var big strings.Builder
+	for range 25 {
+		big.WriteString("line\n")
+	}
+
+	// 1. Normal FastTrack task exceeding 20 lines -> rejected with FAST_TRACK_EXCEEDED.
+	root1, base1, b1 := setupProfileEnv(t, false)
+	if err := b1.Change(0, "seed_ft_normal", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "FT 25 lines", Outcome: "Done", Raw: "FT", Profile: book.ProfileQuick, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileQuick,
+			Title: "FT normal", Role: "worker", Status: "queued",
+			Branch: "df3/T01", Effort: "medium", Priority: 2, Max: 1,
+			Created: x.At, SHA: base1, Release: "unverified",
+			Stage3Required: true, FastTrack: true, UrgentIncident: false,
+			AllowedPaths: []string{"src/ft.go"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h1 := &profileHarness{editFile: "src/ft.go", editContent: big.String()}
+	e1 := makeProfileEngine(root1, base1, b1, h1, false)
+	e1.Stage3CutoverAt = 1000
+	if err := e1.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s1, _ := b1.View(0)
+	if s1.Tasks["T01"].Status != "waiting_owner" || !strings.Contains(s1.Questions["Q1"].Text, "FAST_TRACK_EXCEEDED") {
+		t.Fatalf("expected FAST_TRACK_EXCEEDED waiting_owner stop for 25-line normal fast-track, got task=%+v q=%+v", s1.Tasks["T01"], s1.Questions["Q1"])
+	}
+
+	// 2. UrgentIncident FastTrack task exceeding 20 lines (1 file) -> accepted with mandatory blind critic.
+	root2, base2, b2 := setupProfileEnv(t, false)
+	if err := b2.Change(0, "seed_ft_urgent", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "FT urgent 25 lines", Outcome: "Done", Raw: "FT urgent", Profile: book.ProfileQuick, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileQuick,
+			Title: "FT urgent", Role: "worker", Status: "queued",
+			Branch: "df3/T01", Effort: "medium", Priority: 2, Max: 1,
+			Created: x.At, SHA: base2, Release: "unverified",
+			Stage3Required: true, FastTrack: true, UrgentIncident: true,
+			AllowedPaths: []string{"src/ft.go"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h2 := &profileHarness{editFile: "src/ft.go", editContent: big.String()}
+	e2 := makeProfileEngine(root2, base2, b2, h2, false)
+	e2.Stage3CutoverAt = 1000
+	if err := e2.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := b2.View(0)
+	if s2.Tasks["T01"].Status != "done" || s2.Requests["R1"].Status != "done" || s2.Proofs["P1"].L2 == "" || s2.Proofs["P1"].L2Skipped {
+		t.Fatalf("expected urgent 25-line fast-track to complete with mandatory blind L2, got task=%+v proof=%+v", s2.Tasks["T01"], s2.Proofs["P1"])
 	}
 }

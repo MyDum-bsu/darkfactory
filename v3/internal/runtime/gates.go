@@ -218,16 +218,134 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 	if err != nil || tree != merged {
 		return "", fault.New("BASE_NOT_MERGED", "Merge the assigned base, run the checks and submit again")
 	}
+	scopeBase := j.BaseAfterDeps
+	if scopeBase == "" {
+		scopeBase = j.SHA
+	}
+	if !objectID.MatchString(scopeBase) {
+		return "", fault.New("INVALID_BASE", "Pin a valid base commit")
+	}
+	if scopeBase != j.SHA {
+		if _, err := Git(j.Tree, "merge-base", "--is-ancestor", scopeBase, sha); err != nil {
+			return "", err
+		}
+	}
+	if j.FastTrack {
+		if err := CheckFastTrack(j.Tree, scopeBase, sha, j.UrgentIncident); err != nil {
+			return "", err
+		}
+	}
 	if err := Inspect(j.Tree, base, sha); err != nil {
 		return "", err
 	}
-	if !WithinScope(j.Tree, j.SHA, sha, j.Scope) {
+	if !WithinScope(j.Tree, scopeBase, sha, j.Scope) {
 		if j.ScopeMode == "warn" {
 			return "SCOPE_WARNING · Edits outside the preferred paths", nil
 		}
 		return "", fault.New("SCOPE_STRICT", "Move out-of-scope changes out of the candidate. Run df3 context for the allowed paths")
 	}
 	return "", nil
+}
+
+// CheckFastTrack enforces fast-track diff boundaries on base..sha:
+// at most 1 changed file, at most 20 added+deleted lines (unless urgentIncident
+// is true), and zero binary, rename, copy, typechange, or mode-only changes.
+func CheckFastTrack(tree, base, sha string, urgentIncident bool) error {
+	if !objectID.MatchString(base) || !objectID.MatchString(sha) {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track requires valid base and candidate commit SHAs")
+	}
+	if base == sha {
+		return nil
+	}
+	rawRename, err := Git(tree, "diff", "--raw", "-z", "-M", "--no-ext-diff", "--no-textconv", base, sha)
+	if err != nil {
+		return fault.New("FAST_TRACK_EXCEEDED", "Cannot inspect fast-track diff")
+	}
+	if rawRename == "" {
+		return nil
+	}
+	if hasRenameOrTypeChange([]byte(rawRename)) {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track forbids file renames, copies, and type changes")
+	}
+	raw, err := Git(tree, "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha)
+	if err != nil {
+		return fault.New("FAST_TRACK_EXCEEDED", "Cannot inspect fast-track diff")
+	}
+	if raw == "" {
+		return nil
+	}
+	parts := bytes.Split([]byte(raw), []byte{0})
+	if len(parts) < 3 || len(parts)%2 == 0 || len(parts[len(parts)-1]) != 0 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Malformed fast-track diff metadata")
+	}
+	if (len(parts)-1)/2 > 1 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track allows at most 1 changed file")
+	}
+	f := strings.Fields(string(parts[0]))
+	if len(f) != 5 || !strings.HasPrefix(f[0], ":") {
+		return fault.New("FAST_TRACK_EXCEEDED", "Malformed fast-track diff entry")
+	}
+	oldMode := strings.TrimPrefix(f[0], ":")
+	newMode := f[1]
+	oldBlob := f[2]
+	newBlob := f[3]
+	status := f[4]
+	if status != "A" && status != "M" && status != "D" {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track forbids file renames, copies, and type changes")
+	}
+	if status == "M" && oldBlob == newBlob {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track forbids mode-only changes")
+	}
+	if (status == "A" || status == "M") && newMode != "100644" && newMode != "100755" {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track requires a regular file")
+	}
+	if status == "D" && oldMode != "100644" && oldMode != "100755" {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track requires a regular file")
+	}
+
+	numstat, err := Git(tree, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha)
+	if err != nil {
+		return fault.New("FAST_TRACK_EXCEEDED", "Cannot inspect fast-track line count")
+	}
+	nparts := bytes.Split([]byte(numstat), []byte{0})
+	if len(nparts) != 2 || len(nparts[1]) != 0 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track allows at most 1 changed file")
+	}
+	cols := strings.SplitN(string(nparts[0]), "\t", 3)
+	if len(cols) != 3 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Malformed fast-track line count")
+	}
+	if cols[0] == "-" || cols[1] == "-" {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track forbids binary file changes")
+	}
+	added, errA := strconv.Atoi(cols[0])
+	deleted, errD := strconv.Atoi(cols[1])
+	if errA != nil || errD != nil || added < 0 || deleted < 0 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Malformed fast-track line count")
+	}
+	if status == "M" && added == 0 && deleted == 0 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track forbids mode-only or empty modifications")
+	}
+	if !urgentIncident && added+deleted > 20 {
+		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track allows at most 20 added+deleted lines without urgent approval")
+	}
+	return nil
+}
+
+func hasRenameOrTypeChange(raw []byte) bool {
+	parts := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(parts)-1; {
+		f := strings.Fields(string(parts[i]))
+		if len(f) != 5 || !strings.HasPrefix(f[0], ":") {
+			return true
+		}
+		status := f[4]
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") || strings.HasPrefix(status, "T") {
+			return true
+		}
+		i += 2
+	}
+	return false
 }
 
 // TrivialDocsOrConfigOnly reports whether every changed file in base..sha is a

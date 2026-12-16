@@ -458,6 +458,9 @@ func (a *attempt) prepare(s book.State) error {
 			return err
 		}
 	}
+	if a.t.BaseAfterDeps == "" {
+		a.t.BaseAfterDeps = a.t.SHA
+	}
 	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || a.ScopeMode != "warn" && !runtime.WithinScope(tree, main, a.t.SHA, a.Scope) {
 		return fault.New("PREPARE_TREE", "Check current SHA, cleanliness, task directory and inherited changes against scope")
 	}
@@ -484,6 +487,10 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 	spec, ok := book.LookupProfile(a.t.Profile)
 	if !ok {
 		return r, result, f, fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
+	}
+	effectiveScope, err := runtime.IntersectScope(a.t.AllowedPaths, a.Scope)
+	if err != nil {
+		return r, result, f, err
 	}
 	seats := a.pool(role)
 	if role == "critic" && spec.PreferredCritic != "" && slices.ContainsFunc(seats, func(s runtime.Seat) bool { return strings.EqualFold(key(s), spec.PreferredCritic) }) {
@@ -518,7 +525,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			effort = spec.WorkerEffort
 		}
 		scopeMode := a.ScopeMode
-		if spec.StrictScope {
+		if spec.StrictScope || len(a.t.AllowedPaths) > 0 {
 			scopeMode = "strict"
 		}
 		isReview := role == "critic" || role == "arbiter"
@@ -527,6 +534,11 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			Project: a.Project, Space: a.Space, Profile: spec.Name,
 			ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA,
 			Effort: effort, Seat: seat, ReadOnly: role != "worker",
+		}
+		if role == "worker" {
+			job.BaseAfterDeps = a.t.BaseAfterDeps
+			job.FastTrack = a.t.FastTrack
+			job.UrgentIncident = a.t.UrgentIncident
 		}
 		if !isReview {
 			job.Feedback = a.t.Feedback
@@ -549,7 +561,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		}
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
-		job.Scope = slices.Clone(a.Scope)
+		job.Scope = slices.Clone(effectiveScope)
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
 		}
@@ -624,8 +636,21 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			ok = ok && runtime.Clean(job.Tree, result.SHA)
 		}
 		if ok && complete && role == "worker" {
+			scopeBase := job.BaseAfterDeps
+			if scopeBase == "" {
+				scopeBase = job.SHA
+			}
 			_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", job.SHA, result.SHA)
-			ok = err == nil && (job.ScopeMode == "warn" || runtime.WithinScope(job.Tree, job.SHA, result.SHA, a.Scope))
+			if err == nil && scopeBase != job.SHA {
+				_, err = runtime.Git(job.Tree, "merge-base", "--is-ancestor", scopeBase, result.SHA)
+			}
+			if err == nil && job.FastTrack {
+				err = runtime.CheckFastTrack(job.Tree, scopeBase, result.SHA, job.UrgentIncident)
+			}
+			if err == nil && job.ScopeMode != "warn" && !runtime.WithinScope(job.Tree, scopeBase, result.SHA, job.Scope) {
+				err = fault.New("SCOPE_STRICT", "Move out-of-scope changes out of the candidate. Run df3 context for the allowed paths")
+			}
+			ok = err == nil
 		}
 		if !ok {
 			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: fault.Text(err, "RUN_BINDING · Candidate SHA, clean checkout, scope or authorized cost did not match")}

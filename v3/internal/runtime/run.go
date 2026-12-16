@@ -13,8 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -75,6 +76,71 @@ func WithinScope(tree, base, sha string, scope []string) bool {
 	}
 	return safeNames([]byte(raw), scope)
 }
+
+// IntersectScope computes the effective scope from taskScope and projectScope.
+// If both inputs are empty, it returns nil (unrestricted). If only one input is
+// non-empty, it returns a clone of that input. If both inputs are non-empty and
+// their intersection is empty, it fails closed with SCOPE_EMPTY and never
+// returns unrestricted nil.
+func IntersectScope(taskScope, projectScope []string) ([]string, error) {
+	return intersectScope(taskScope, projectScope)
+}
+
+func intersectScope(a, b []string) ([]string, error) {
+	if len(a) == 0 && len(b) == 0 {
+		return nil, nil
+	}
+	if len(a) == 0 {
+		return slices.Clone(b), nil
+	}
+	if len(b) == 0 {
+		return slices.Clone(a), nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range a {
+		if p == "" {
+			continue
+		}
+		pDir := strings.HasSuffix(p, "/")
+		for _, q := range b {
+			if q == "" {
+				continue
+			}
+			qDir := strings.HasSuffix(q, "/")
+			switch {
+			case !pDir && !qDir:
+				if p == q {
+					add(p)
+				}
+			case !pDir && qDir:
+				if strings.HasPrefix(p, q) {
+					add(p)
+				}
+			case pDir && !qDir:
+				if strings.HasPrefix(q, p) {
+					add(q)
+				}
+			default:
+				if strings.HasPrefix(p, q) {
+					add(p)
+				} else if strings.HasPrefix(q, p) {
+					add(q)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, fault.New("SCOPE_EMPTY", "Task allowed_paths and project scope have an empty intersection")
+	}
+	return out, nil
+}
 func Hygiene(tree, base, sha string) bool { return Inspect(tree, base, sha) == nil }
 
 // Historical references are valid in repository content. Model selection
@@ -133,6 +199,9 @@ type Job struct {
 	MaxWaves                                              int      `json:",omitempty"`
 	WallBudgetSeconds                                     int      `json:",omitempty"`
 	MaxContinuations                                      int      `json:",omitempty"`
+	BaseAfterDeps                                         string   `json:",omitempty"`
+	FastTrack                                             bool     `json:",omitempty"`
+	UrgentIncident                                        bool     `json:",omitempty"`
 	Seat                                                  Seat
 	ReadOnly                                              bool
 	Args                                                  []string
@@ -176,9 +245,13 @@ func (g Gateway) Call(ctx context.Context, j Job) (Result, error) {
 	if j.Space != "" && g.Space != "" && j.Space != g.Space {
 		return Result{}, fault.New("HERDR_SPACE_MISMATCH", "Job Herdr Space ID does not match enrolled project Space")
 	}
+	effectiveScope, err := intersectScope(j.Scope, g.Scope)
+	if err != nil {
+		return Result{}, err
+	}
 	path := filepath.Join(g.Dir, j.ID)
-	j.Scope = g.Scope
-	t := ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: rand.Text(), Scope: g.Scope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation}
+	j.Scope = effectiveScope
+	t := ticket{Job: j, Runner: g.Runner, Idle: g.Idle, Wall: g.Wall, Space: g.Space, Nonce: rand.Text(), Scope: effectiveScope, Tools: g.Tools, Socket: g.Socket, Image: g.Image, ExternalIsolation: g.ExternalIsolation}
 	if j.Role == "check" && j.CheckTimeout > 0 {
 		t.Wall = time.Duration(j.CheckTimeout) * time.Second
 		t.Idle = t.Wall
