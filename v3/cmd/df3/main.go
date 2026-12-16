@@ -73,6 +73,7 @@ func run(ctx context.Context, args []string) error {
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
+  dfc hygiene-check --repo DIR [--range BASE..HEAD] [--worktree-delta] [--full-tree --allow-baseline-file PATH] [--json]
   dfc snapshot (--demo | --book DB)
   dfc (run | tick | telegram | preference) --write --config CONFIG --book DB
   dfc agent --help
@@ -87,6 +88,8 @@ From the assigned Herdr worktree
 		return submission(ctx, args)
 	case "meter":
 		return runMeter(ctx, args[1:])
+	case "hygiene-check":
+		return runHygieneCheck(ctx, args[1:], os.Stdout)
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
 		return fault.New("CLI_COMMAND", "Unknown command. Use dfc --help")

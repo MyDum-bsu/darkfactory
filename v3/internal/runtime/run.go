@@ -81,6 +81,13 @@ func Hygiene(tree, base, sha string) bool { return Inspect(tree, base, sha) == n
 // and plan fields still require the enrolled pool below.
 var retiredModel = regexp.MustCompile(`(?i)(?:gemini[-_]4[-_]argon|gpt[-_]6\.2[-_](?:astra|sol)|claude[-_]sonnet)(?:\b|_)`)
 
+// RetiredModel reports whether text mentions a retired model family.
+// Historical prose references to other non-pool models remain allowed here;
+// use ModelsAllowed strictly for model-selection and fleet-config files.
+func RetiredModel(text string) bool {
+	return retiredModel.MatchString(text)
+}
+
 func ModelsAllowed(text string) bool {
 	for _, line := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789.-", r) }) {
 		line = strings.TrimRight(line, ".")
