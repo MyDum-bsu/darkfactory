@@ -69,6 +69,8 @@ func run(ctx context.Context, args []string) error {
   dfc run --portfolio --fleet FLEET --book DB [--registry DOCS]
   dfc status --book DB --json
   dfc request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
+  dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --project ID --kind spec_finding|urgent_fast_track [--case-id CASE] --ref REF --outcome approved|rejected|selected_option [--choice TEXT] --reason TEXT [--ttl 24h] [--json]
+  dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --revoke D_ID --reason TEXT [--json]
   dfc serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
@@ -90,6 +92,8 @@ From the assigned Herdr worktree
 		return runMeter(ctx, args[1:])
 	case "hygiene-check":
 		return runHygieneCheck(ctx, args[1:], os.Stdout)
+	case "decide":
+		return runDecide(ctx, args[1:], os.Stdout)
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
 		return fault.New("CLI_COMMAND", "Unknown command. Use dfc --help")

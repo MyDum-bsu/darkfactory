@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"df3/internal/book"
 	"df3/internal/demo"
@@ -344,11 +345,16 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	owner := len(s.Secret) >= 32 && hmac.Equal([]byte(auth), []byte("Bearer "+s.Secret))
-	if !owner && !mini && hasPublic && reqPublicHostOK && reqPublicHost == publicHost && strings.TrimSpace(s.TailscaleOwner) != "" {
+	owner := false
+	authSource := ""
+	if len(s.Secret) >= 32 && hmac.Equal([]byte(auth), []byte("Bearer "+s.Secret)) {
+		owner = true
+		authSource = "api_owner_key"
+	} else if !mini && hasPublic && reqPublicHostOK && reqPublicHost == publicHost && strings.TrimSpace(s.TailscaleOwner) != "" {
 		tsVals := r.Header.Values("Tailscale-User-Login")
 		if len(tsVals) == 1 && strings.EqualFold(strings.TrimSpace(tsVals[0]), strings.TrimSpace(s.TailscaleOwner)) {
 			owner = true
+			authSource = "api_tailscale"
 		}
 	}
 	if mini && (!strings.HasPrefix(auth, "tma ") || !telegram.Init(strings.TrimPrefix(auth, "tma "), s.Token, s.Owner, time.Now().Unix())) {
@@ -371,22 +377,104 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
-		var input struct {
-			Project, Text, Outcome, Profile, ID, SHA, Reason string
-			Choice                                           *int
-		}
 		raw, err := io.ReadAll(body)
 		fields, ok := strict.Object(raw)
-		reqOK := (len(fields) == 3 || len(fields) == 4 && fields["Profile"] != nil) && fields["Project"] != nil && fields["Text"] != nil && fields["Outcome"] != nil && path == "/api/request"
-		ansOK := len(fields) == 4 && fields["ID"] != nil && fields["SHA"] != nil && fields["Reason"] != nil && fields["Choice"] != nil && path == "/api/answer"
-		exact := reqOK || ansOK
-		if err != nil || !ok || !exact || json.Unmarshal(raw, &input) != nil {
+		if err != nil || !ok {
 			deny()
 			return
 		}
 		var tick int64
 		if demoMode {
 			tick = 1
+		}
+		switch path {
+		case "/api/decide":
+			if authSource == "" || !strictObjectFields(fields, []string{"Project", "Kind", "Ref", "Outcome", "Reason"}, []string{"CaseID", "ChoiceText", "TTL"}) {
+				deny()
+				return
+			}
+			var in struct {
+				Project, Kind, CaseID, Ref, Outcome, ChoiceText, Reason, TTL string
+			}
+			if json.Unmarshal(raw, &in) != nil {
+				deny()
+				return
+			}
+			ttlMs, ttlOK := parseAPIDecisionTTL(in.Kind, in.TTL)
+			if !ttlOK {
+				deny()
+				return
+			}
+			var recorded book.Decision
+			err = db.Change(tick, "owner", func(x *book.Tx) error {
+				d := book.Decision{
+					Kind:       in.Kind,
+					Project:    in.Project,
+					CaseID:     in.CaseID,
+					Ref:        in.Ref,
+					Outcome:    in.Outcome,
+					ChoiceText: in.ChoiceText,
+					Reason:     in.Reason,
+					AuthSource: authSource,
+				}
+				if ttlMs > 0 {
+					d.ExpiresAt = x.At + ttlMs
+				}
+				rec, rErr := x.RecordOwnerDecision(d)
+				if rErr != nil {
+					return rErr
+				}
+				recorded = rec
+				return nil
+			})
+			if err != nil {
+				deny()
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(recorded)
+			return
+		case "/api/decide/revoke":
+			if authSource == "" || !strictObjectFields(fields, []string{"ID", "Reason"}, nil) {
+				deny()
+				return
+			}
+			var in struct {
+				ID, Reason string
+			}
+			if json.Unmarshal(raw, &in) != nil {
+				deny()
+				return
+			}
+			err = db.Change(tick, "owner", func(x *book.Tx) error {
+				return x.RevokeOwnerDecision(in.ID, in.Reason)
+			})
+			if err != nil {
+				deny()
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(struct {
+				ID         string `json:"ID"`
+				Revoked    bool   `json:"Revoked"`
+				AuthSource string `json:"AuthSource"`
+			}{
+				ID:         in.ID,
+				Revoked:    true,
+				AuthSource: authSource,
+			})
+			return
+		}
+		var input struct {
+			Project, Text, Outcome, Profile, ID, SHA, Reason string
+			Choice                                           *int
+		}
+		reqOK := (len(fields) == 3 || len(fields) == 4 && fields["Profile"] != nil) && fields["Project"] != nil && fields["Text"] != nil && fields["Outcome"] != nil && path == "/api/request"
+		ansOK := len(fields) == 4 && fields["ID"] != nil && fields["SHA"] != nil && fields["Reason"] != nil && fields["Choice"] != nil && path == "/api/answer"
+		exact := reqOK || ansOK
+		if !exact || json.Unmarshal(raw, &input) != nil {
+			deny()
+			return
 		}
 		err = db.Change(tick, "owner", func(x *book.Tx) error {
 			switch path {
@@ -512,4 +600,43 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func strictObjectFields(fields map[string]json.RawMessage, required []string, optional []string) bool {
+	allowed := make(map[string]bool, len(required)+len(optional))
+	for _, k := range required {
+		raw, ok := fields[k]
+		if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return false
+		}
+		allowed[k] = true
+	}
+	for _, k := range optional {
+		allowed[k] = true
+	}
+	for k, raw := range fields {
+		if !allowed[k] || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseAPIDecisionTTL(kind, rawTTL string) (int64, bool) {
+	rawTTL = strings.TrimSpace(rawTTL)
+	if rawTTL == "" {
+		if kind == "urgent_fast_track" {
+			return book.DefaultUrgentDecisionTTL, true
+		}
+		return 0, true
+	}
+	dur, err := time.ParseDuration(rawTTL)
+	if err != nil || dur <= 0 || dur.Milliseconds() <= 0 {
+		return 0, false
+	}
+	ttlMs := dur.Milliseconds()
+	if kind == "urgent_fast_track" && ttlMs > book.MaxUrgentDecisionTTL {
+		return 0, false
+	}
+	return ttlMs, true
 }

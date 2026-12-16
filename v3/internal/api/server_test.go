@@ -717,3 +717,244 @@ func TestTailscaleOwnerAuthOverPublicOrigin(t *testing.T) {
 		t.Fatalf("expected 403 on cross-site /api/state, got %d", wCS.Code)
 	}
 }
+
+func TestAPIDecideAndRevokeAuthSources(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if err := live.Change(0, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	k := rand.Text() + rand.Text()
+	srv := Server{
+		Host:           "127.0.0.1:7313",
+		PublicOrigin:   "https://worker.example.test:7313",
+		TailscaleOwner: "owner-login",
+		Live:           live,
+		Write:          true,
+		Secret:         k,
+	}
+
+	// 1. api_owner_key on loopback records spec_finding with AuthSource="api_owner_key".
+	r1 := httptest.NewRequest(http.MethodPost, "/api/decide?mode=live", strings.NewReader(`{"Project":"darkfactory","Kind":"spec_finding","CaseID":"case01","Ref":"F-01","Outcome":"selected_option","ChoiceText":"Use strict fence","Reason":"Owner decision via API key"}`))
+	r1.Host = srv.Host
+	r1.Header.Set("Content-Type", "application/json")
+	r1.Header.Set("Authorization", "Bearer "+srv.Secret)
+	w1 := httptest.NewRecorder()
+	srv.ServeHTTP(w1, r1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("api_owner_key decide got %d, want 200 (body=%q)", w1.Code, w1.Body.String())
+	}
+	var d1 book.Decision
+	if err := json.Unmarshal(w1.Body.Bytes(), &d1); err != nil {
+		t.Fatal(err)
+	}
+	if d1.ID != "D1" || d1.AuthSource != "api_owner_key" || d1.Actor != "owner" || d1.Outcome != "selected_option" || d1.ChoiceText != "Use strict fence" || d1.ExpiresAt != 0 {
+		t.Fatalf("unexpected d1: %+v", d1)
+	}
+
+	// 2. api_tailscale on PublicOrigin records urgent_fast_track with default 24h TTL and AuthSource="api_tailscale".
+	r2 := httptest.NewRequest(http.MethodPost, "/api/decide?mode=live", strings.NewReader(`{"Project":"darkfactory","Kind":"urgent_fast_track","Ref":"plan-urgent-1","Outcome":"approved","Reason":"Emergency fix via Tailscale"}`))
+	r2.Host = "worker.example.test:7313"
+	r2.Header.Set("Origin", srv.PublicOrigin)
+	r2.Header.Set("Content-Type", "application/json")
+	r2.Header.Set("Tailscale-User-Login", "Owner-Login")
+	r2.Header.Set("Sec-Fetch-Site", "same-origin")
+	w2 := httptest.NewRecorder()
+	srv.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("api_tailscale decide got %d, want 200 (body=%q)", w2.Code, w2.Body.String())
+	}
+	var d2 book.Decision
+	if err := json.Unmarshal(w2.Body.Bytes(), &d2); err != nil {
+		t.Fatal(err)
+	}
+	if d2.ID != "D2" || d2.AuthSource != "api_tailscale" || d2.Kind != "urgent_fast_track" || d2.ExpiresAt != d2.At+book.DefaultUrgentDecisionTTL {
+		t.Fatalf("unexpected d2: %+v", d2)
+	}
+
+	// 3. Explicit 72h max TTL succeeds; >72h fails closed.
+	r3 := httptest.NewRequest(http.MethodPost, "/api/decide?mode=live", strings.NewReader(`{"Project":"darkfactory","Kind":"urgent_fast_track","Ref":"plan-urgent-72h","Outcome":"approved","Reason":"Max TTL","TTL":"72h"}`))
+	r3.Host = srv.Host
+	r3.Header.Set("Content-Type", "application/json")
+	r3.Header.Set("Authorization", "Bearer "+srv.Secret)
+	w3 := httptest.NewRecorder()
+	srv.ServeHTTP(w3, r3)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("72h TTL decide got %d, want 200", w3.Code)
+	}
+	var d3 book.Decision
+	if err := json.Unmarshal(w3.Body.Bytes(), &d3); err != nil {
+		t.Fatal(err)
+	}
+	if d3.ExpiresAt != d3.At+book.MaxUrgentDecisionTTL {
+		t.Fatalf("expected 72h expiry %d, got %d", d3.At+book.MaxUrgentDecisionTTL, d3.ExpiresAt)
+	}
+
+	for _, badTTL := range []string{"73h", "72h1s", "0s", "-10m", "bogus"} {
+		rb := httptest.NewRequest(http.MethodPost, "/api/decide?mode=live", strings.NewReader(`{"Project":"darkfactory","Kind":"urgent_fast_track","Ref":"plan-bad","Outcome":"approved","Reason":"Bad TTL","TTL":"`+badTTL+`"}`))
+		rb.Host = srv.Host
+		rb.Header.Set("Content-Type", "application/json")
+		rb.Header.Set("Authorization", "Bearer "+srv.Secret)
+		wb := httptest.NewRecorder()
+		srv.ServeHTTP(wb, rb)
+		if wb.Code != http.StatusForbidden {
+			t.Fatalf("bad TTL %q got %d, want 403", badTTL, wb.Code)
+		}
+	}
+
+	// 4. Signal-based revocation via api_owner_key and api_tailscale.
+	rev1 := httptest.NewRequest(http.MethodPost, "/api/decide/revoke?mode=live", strings.NewReader(`{"ID":"D1","Reason":"Revoked by owner key"}`))
+	rev1.Host = srv.Host
+	rev1.Header.Set("Content-Type", "application/json")
+	rev1.Header.Set("Authorization", "Bearer "+srv.Secret)
+	wRev1 := httptest.NewRecorder()
+	srv.ServeHTTP(wRev1, rev1)
+	if wRev1.Code != http.StatusOK {
+		t.Fatalf("revoke D1 got %d, want 200", wRev1.Code)
+	}
+	var rev1Resp struct {
+		ID         string `json:"ID"`
+		Revoked    bool   `json:"Revoked"`
+		AuthSource string `json:"AuthSource"`
+	}
+	if err := json.Unmarshal(wRev1.Body.Bytes(), &rev1Resp); err != nil {
+		t.Fatal(err)
+	}
+	if rev1Resp.ID != "D1" || !rev1Resp.Revoked || rev1Resp.AuthSource != "api_owner_key" {
+		t.Fatalf("unexpected revoke response: %+v", rev1Resp)
+	}
+
+	rev2 := httptest.NewRequest(http.MethodPost, "/api/decide/revoke?mode=live", strings.NewReader(`{"ID":"D2","Reason":"Revoked by Tailscale"}`))
+	rev2.Host = "worker.example.test:7313"
+	rev2.Header.Set("Origin", srv.PublicOrigin)
+	rev2.Header.Set("Content-Type", "application/json")
+	rev2.Header.Set("Tailscale-User-Login", "owner-login")
+	wRev2 := httptest.NewRecorder()
+	srv.ServeHTTP(wRev2, rev2)
+	if wRev2.Code != http.StatusOK {
+		t.Fatalf("revoke D2 via Tailscale got %d, want 200", wRev2.Code)
+	}
+
+	// Duplicate revoke and unknown ID revoke must fail closed.
+	revDup := httptest.NewRequest(http.MethodPost, "/api/decide/revoke?mode=live", strings.NewReader(`{"ID":"D1","Reason":"Duplicate"}`))
+	revDup.Host = srv.Host
+	revDup.Header.Set("Content-Type", "application/json")
+	revDup.Header.Set("Authorization", "Bearer "+srv.Secret)
+	wDup := httptest.NewRecorder()
+	srv.ServeHTTP(wDup, revDup)
+	if wDup.Code != http.StatusForbidden {
+		t.Fatalf("duplicate revoke got %d, want 403", wDup.Code)
+	}
+
+	// Verify Book state: Signals recorded, original Decisions immutable, expiry boundary accurate.
+	st, err := live.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Decisions["D1"] != d1 || st.Decisions["D2"] != d2 {
+		t.Fatal("revocation mutated original immutable Decision")
+	}
+	if revoked, _, _ := st.DecisionStatus("D1", d1.At+1000); !revoked {
+		t.Fatal("D1 should be revoked")
+	}
+	if revoked, _, _ := st.DecisionStatus("D2", d2.At+1000); !revoked {
+		t.Fatal("D2 should be revoked")
+	}
+	if _, expired, _ := st.DecisionStatus("D3", d3.ExpiresAt-1); expired {
+		t.Fatal("D3 should not be expired before ExpiresAt")
+	}
+	if _, expired, _ := st.DecisionStatus("D3", d3.ExpiresAt); !expired {
+		t.Fatal("D3 should be expired at ExpiresAt")
+	}
+}
+
+func TestAPIDecideRejections(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if err := live.Change(0, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	k := rand.Text() + rand.Text()
+	wrongKey := rand.Text() + rand.Text()
+	validDecide := `{"Project":"darkfactory","Kind":"spec_finding","CaseID":"c1","Ref":"F1","Outcome":"approved","Reason":"ok"}`
+	validRevoke := `{"ID":"D1","Reason":"undo"}`
+
+	cases := []struct {
+		name        string
+		write       bool
+		path        string
+		host        string
+		origin      string
+		auth        string
+		tsUser      string
+		contentType string
+		body        string
+	}{
+		{"unauthenticated_decide", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "", "", "application/json", validDecide},
+		{"unauthenticated_revoke", true, "/api/decide/revoke?mode=live", "127.0.0.1:7313", "", "", "", "application/json", validRevoke},
+		{"wrong_bearer", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + wrongKey, "", "application/json", validDecide},
+		{"wrong_tailscale_user", true, "/api/decide?mode=live", "worker.example.test:7313", "https://worker.example.test:7313", "", "stranger-login", "application/json", validDecide},
+		{"tailscale_on_loopback", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "", "owner-login", "application/json", validDecide},
+		{"miniapp_decide", true, "/miniapp/api/decide", "127.0.0.1:7313", "https://mini.example.test", "Bearer " + k, "", "application/json", validDecide},
+		{"miniapp_revoke", true, "/miniapp/api/decide/revoke", "127.0.0.1:7313", "https://mini.example.test", "Bearer " + k, "", "application/json", validRevoke},
+		{"readonly_server", false, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", validDecide},
+		{"malformed_json", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", `{"Project":`},
+		{"trailing_json", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", validDecide + `{}`},
+		{"duplicate_case_insensitive_key", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", `{"Project":"darkfactory","project":"other","Kind":"spec_finding","CaseID":"c1","Ref":"F1","Outcome":"approved","Reason":"ok"}`},
+		{"unknown_field_decide", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", `{"Project":"darkfactory","Kind":"spec_finding","CaseID":"c1","Ref":"F1","Outcome":"approved","Reason":"ok","Extra":"nope"}`},
+		{"unknown_field_revoke", true, "/api/decide/revoke?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", `{"ID":"D1","Reason":"undo","Extra":"nope"}`},
+		{"null_required_field", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "application/json", `{"Project":null,"Kind":"spec_finding","CaseID":"c1","Ref":"F1","Outcome":"approved","Reason":"ok"}`},
+		{"wrong_content_type", true, "/api/decide?mode=live", "127.0.0.1:7313", "", "Bearer " + k, "", "text/plain", validDecide},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := Server{
+				Host:           "127.0.0.1:7313",
+				PublicOrigin:   "https://worker.example.test:7313",
+				MiniOrigin:     "https://mini.example.test",
+				TailscaleOwner: "owner-login",
+				Live:           live,
+				Write:          tc.write,
+				Secret:         k,
+			}
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			if tc.tsUser != "" {
+				req.Header.Set("Tailscale-User-Login", tc.tsUser)
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("%s got %d, want 403 (body=%q)", tc.name, w.Code, w.Body.String())
+			}
+		})
+	}
+}
