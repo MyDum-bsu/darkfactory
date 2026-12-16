@@ -231,3 +231,169 @@ func TestBatchReviewJobSanitized(t *testing.T) {
 		}
 	}
 }
+
+func TestHerdrFinishKeepOffBeforeKill(t *testing.T) {
+	setupFakeHC := func(t *testing.T, term terminal, failKeep bool, finishOnKeep bool) (string, string) {
+		t.Helper()
+		binDir := t.TempDir()
+		logPath := filepath.Join(binDir, "hc.log")
+		statePath := filepath.Join(binDir, "state")
+		liveJSON, err := json.Marshal(term)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finTerm := term
+		finTerm.State = "finished"
+		finJSON, err := json.Marshal(finTerm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		livePath := filepath.Join(binDir, "live.json")
+		finPath := filepath.Join(binDir, "fin.json")
+		if err := os.WriteFile(livePath, liveJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(finPath, finJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statePath, []byte("live"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		keepAction := `printf '{"ok":true}\n'`
+		if finishOnKeep {
+			keepAction = `printf 'finished' > "` + statePath + `"; printf '{"ok":true}\n'`
+		}
+		if failKeep {
+			keepAction = `printf '{"error":{"kind":"keep_failed"}}\n'; exit 1`
+		}
+		script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logPath + `"
+case "$1" in
+get)
+	if [ "$(cat "` + statePath + `")" = "finished" ]; then
+		cat "` + finPath + `"
+	else
+		cat "` + livePath + `"
+	fi
+	;;
+keep)
+	` + keepAction + `
+	;;
+kill)
+	printf 'finished' > "` + statePath + `"
+	cat "` + finPath + `"
+	;;
+*)
+	exit 2
+	;;
+esac
+`
+		hcPath := filepath.Join(binDir, "hc")
+		if err := os.WriteFile(hcPath, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		return logPath, hcPath
+	}
+
+	cases := []struct {
+		name string
+		seat Seat
+		role string
+		mode string
+	}{
+		{"agy_worker", Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}, "worker", AgyModeInteractivePersist},
+		{"devin_critic", Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, "critic", ""},
+		{"pi_codex_critic", Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, "critic", CodexModePi},
+		{"native_codex_worker", Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, "worker", ""},
+		{"pi_worker", Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}, "worker", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, j := cliJob(t, tc.seat, tc.role)
+			l, err := newLaunch(j, *g.Interactive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.Mode = tc.mode
+			tk := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
+			labels := tk.labels()
+			if labels["herdr.space"] != g.Space || labels["space"] != g.Space {
+				t.Fatalf("expected both herdr.space and space=%q, got %+v", g.Space, labels)
+			}
+			if keep, _ := tk.command(map[string]string{})["keep"].(bool); !keep {
+				t.Fatalf("expected keep=true for %s", tc.name)
+			}
+			b := binding{Address: "t9", PID: 4242}
+			term := terminal{Address: b.Address, Name: j.ID, Cwd: l.Dir, State: "live", PID: b.PID, Argv: l.Argv, Labels: labels}
+			logPath, _ := setupFakeHC(t, term, false, false)
+
+			if err := tk.finish(b); err != nil {
+				t.Fatalf("finish failed for %s: %v", tc.name, err)
+			}
+			rawLog, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+			keepIdx, killIdx := -1, -1
+			for i, line := range lines {
+				if strings.HasPrefix(line, "keep --off --json -- "+b.Address) && keepIdx == -1 {
+					keepIdx = i
+				}
+				if strings.HasPrefix(line, "kill --json -- "+b.Address) && killIdx == -1 {
+					killIdx = i
+				}
+			}
+			if keepIdx < 0 || killIdx < 0 || keepIdx >= killIdx {
+				t.Fatalf("expected keep --off before kill, got log:\n%s", rawLog)
+			}
+		})
+	}
+
+	t.Run("keep_off_failure_aborts_before_kill", func(t *testing.T) {
+		g, j := cliJob(t, Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}, "worker")
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
+		b := binding{Address: "t10", PID: 5252}
+		term := terminal{Address: b.Address, Name: j.ID, Cwd: l.Dir, State: "live", PID: b.PID, Argv: l.Argv, Labels: tk.labels()}
+		logPath, _ := setupFakeHC(t, term, true, false)
+
+		if err := tk.finish(b); err == nil {
+			t.Fatal("expected finish to fail when keep --off fails on live terminal")
+		}
+		rawLog, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawLog), "kill --json") {
+			t.Fatalf("kill must not be called when keep --off fails on live terminal, log:\n%s", rawLog)
+		}
+	})
+
+	t.Run("terminal_finishes_during_keep_off", func(t *testing.T) {
+		g, j := cliJob(t, Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, "critic")
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
+		b := binding{Address: "t11", PID: 6262}
+		term := terminal{Address: b.Address, Name: j.ID, Cwd: l.Dir, State: "live", PID: b.PID, Argv: l.Argv, Labels: tk.labels()}
+		logPath, _ := setupFakeHC(t, term, false, true)
+
+		if err := tk.finish(b); err != nil {
+			t.Fatalf("expected nil when terminal finishes during keep --off, got %v", err)
+		}
+		rawLog, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawLog), "keep --off --json -- "+b.Address) || strings.Contains(string(rawLog), "kill --json") {
+			t.Fatalf("expected keep --off without kill when already finished, log:\n%s", rawLog)
+		}
+	})
+}

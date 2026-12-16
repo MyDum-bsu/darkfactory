@@ -82,8 +82,11 @@ func TestAgyInteractivePersistLaunch(t *testing.T) {
 	}
 	v := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
 	labels := v.labels()
-	if labels["herdr.space"] != g.Space || labels["df3.mode"] != AgyModeInteractivePersist || labels["df3.profile"] != book.ProfileFeature {
+	if labels["herdr.space"] != g.Space || labels["space"] != g.Space || labels["df3.mode"] != AgyModeInteractivePersist || labels["df3.profile"] != book.ProfileFeature {
 		t.Fatalf("unexpected labels: %+v", labels)
+	}
+	if keep, _ := v.command(map[string]string{})["keep"].(bool); !keep {
+		t.Fatal("agy interactive terminal must set keep=true")
 	}
 
 	// Read-only critic on agy always runs interactive TUI without persist_arm and stays blind.
@@ -343,11 +346,12 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 		t.Fatalf("unexpected data leak or workspace-write flag in pi-codex argv: %v", l.Argv)
 	}
 	tk := ticket{Job: critic, Terminal: l, Space: g.Space, Nonce: rand.Text()}
-	if tk.labels()["df3.mode"] != CodexModePi {
-		t.Fatalf("expected df3.mode=%q, got %+v", CodexModePi, tk.labels())
+	tkLabels := tk.labels()
+	if tkLabels["df3.mode"] != CodexModePi || tkLabels["herdr.space"] != g.Space || tkLabels["space"] != g.Space {
+		t.Fatalf("expected df3.mode=%q, herdr.space=%q, space=%q; got %+v", CodexModePi, g.Space, g.Space, tkLabels)
 	}
-	if keep, _ := tk.command(map[string]string{})["keep"].(bool); keep {
-		t.Fatal("pi-codex single-shot terminal must not set keep=true")
+	if keep, _ := tk.command(map[string]string{})["keep"].(bool); !keep {
+		t.Fatal("every Herdr terminal must set keep=true")
 	}
 
 	// 2. Hardened critic WITHOUT external_sandbox MUST preserve native codex + bwrap (NEVER pi-codex!).

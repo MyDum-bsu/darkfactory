@@ -141,8 +141,7 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 
 func (t ticket) command(env map[string]string) map[string]any {
 	l := t.Terminal
-	keep := t.Job.Seat.Provider == "codex" && (l == nil || l.Mode != CodexModePi)
-	params := map[string]any{"cwd": l.Dir, "argv": l.Argv, "env": env, "name": t.Job.ID, "no_parent": true, "no_notify": true, "labels": t.labels(), "keep": keep}
+	params := map[string]any{"cwd": l.Dir, "argv": l.Argv, "env": env, "name": t.Job.ID, "no_parent": true, "no_notify": true, "labels": t.labels(), "keep": true}
 	if l.Machine != "" {
 		params["on"] = l.Machine
 	}

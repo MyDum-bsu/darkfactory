@@ -94,17 +94,15 @@ func (t ticket) finish(b binding) error {
 	if v.State == "finished" {
 		return nil
 	}
-	if t.Job.Seat.Provider == "codex" && (t.Terminal == nil || t.Terminal.Mode != CodexModePi) {
-		_, keepErr := hc(ctx, 3*time.Second, "keep", "--off", "--json", "--", b.Address)
-		if v, err = t.inspect(ctx, b); err != nil {
-			return book.ErrDenied
-		}
-		if v.State == "finished" {
-			return nil
-		}
-		if keepErr != nil {
-			return keepErr
-		}
+	_, keepErr := hc(ctx, 3*time.Second, "keep", "--off", "--json", "--", b.Address)
+	if v, err = t.inspect(ctx, b); err != nil {
+		return book.ErrDenied
+	}
+	if v.State == "finished" {
+		return nil
+	}
+	if keepErr != nil {
+		return keepErr
 	}
 	out, err := hc(ctx, 5*time.Second, "kill", "--json", "--", b.Address)
 	if err != nil || strict.Decode(out, &v) != nil || !t.match(v, b) || v.State != "finished" {

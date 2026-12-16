@@ -191,7 +191,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 // secondary terminal, shell, status renderer or terminal output parser.
 func (t ticket) labels() map[string]string {
 	m := map[string]string{
-		"herdr.space": t.Space, "herdr.tab": t.Terminal.Tab, "df3.task": t.Job.Task,
+		"herdr.space": t.Space, "space": t.Space, "herdr.tab": t.Terminal.Tab, "df3.task": t.Job.Task,
 		"df3.run":   fmt.Sprintf("%x", sha256.Sum256([]byte(t.Nonce))),
 		"df3.agent": t.Job.Seat.Provider, "df3.role": t.Job.Role,
 	}
