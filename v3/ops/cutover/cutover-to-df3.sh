@@ -47,8 +47,8 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 Usage: cutover-to-df3.sh [--dry-run | --apply] [options]
   --dry-run             Default safe mode: run preflight checks and print exact cutover plan without mutating live services
-  --apply               Execute atomic cutover: build/install df3, verify L1 sandbox, bind Hilbert Space, safely stop+archive+mask v2 dispatcher, start df3-daemon + df3-hilbert-bridge, verify listener ownership & authenticated health check (auto-restoring v2 on failure)
-  --skip-build          Skip `make build` (use existing v3/bin/df3)
+  --apply               Execute atomic cutover: build/install dfc (and df3 -> dfc symlink), verify L1 sandbox, bind Hilbert Space, safely stop+archive+mask v2 dispatcher, start df3-daemon + df3-hilbert-bridge, verify listener ownership & authenticated health check (auto-restoring v2 on failure)
+  --skip-build          Skip `make build` (use existing v3/bin/dfc or v3/bin/df3)
   --force               Proceed even if legacy v2 dispatcher currently reports active jobs
   --home DIR            Target home directory (default: $HOME)
   --registry FILE       Override Herdr docs.json path
@@ -76,7 +76,9 @@ CFG_DIR="${TARGET_HOME}/.config/df3"
 FLEET_YAML="${CFG_DIR}/fleet-prod.yaml"
 TOKEN_FILE="${CFG_DIR}/bridge.token"
 BOOK_DB="${STATE_DIR}/book.db"
-BIN_DEST="${TARGET_HOME}/.local/bin/df3"
+BIN_DIR="${TARGET_HOME}/.local/bin"
+BIN_DEST="${BIN_DIR}/dfc"
+BIN_COMPAT_LINK="${BIN_DIR}/df3"
 UNIT_DIR="${TARGET_HOME}/.config/systemd/user"
 V2_UNIT_NAME="darkfactory-dispatcher.service"
 V2_UNIT_PATH="${UNIT_DIR}/${V2_UNIT_NAME}"
@@ -473,10 +475,14 @@ if [ "$DRY_RUN" -eq 1 ]; then
   log "dry-run rendered fleet YAML ($(wc -l < "${TMP_YAML}") lines, mode 0600)"
 
   PROBE_BIN=""
-  if [ -x "${V3_DIR}/bin/df3" ]; then
+  if [ -x "${V3_DIR}/bin/dfc" ]; then
+    PROBE_BIN="${V3_DIR}/bin/dfc"
+  elif [ -x "${V3_DIR}/bin/df3" ]; then
     PROBE_BIN="${V3_DIR}/bin/df3"
   elif [ -x "${BIN_DEST}" ]; then
     PROBE_BIN="${BIN_DEST}"
+  elif [ -x "${BIN_COMPAT_LINK}" ]; then
+    PROBE_BIN="${BIN_COMPAT_LINK}"
   fi
   PROBE_TOOLS="${TOOLS_DIR}"
   if [ ! -x "${PROBE_TOOLS}/go/bin/go" ] && [ -x "${HOME}/.local/state/df3-live/tools/go/bin/go" ]; then
@@ -491,7 +497,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   fi
 
   log "planned --apply actions (NOT executed in --dry-run):"
-  log "  1. Build v3/bin/df3 and atomically install ${BIN_DEST}"
+  log "  1. Build v3/bin/dfc (+ v3/bin/df3 -> dfc) and atomically install ${BIN_DEST} (+ ${BIN_COMPAT_LINK} -> dfc)"
   log "  2. Provision rootless Docker L1 image + read-only tools bundle and verify real go/pytest/node L1 probe (fails closed BEFORE touching v2)"
   log "  3. Create 0700 state dirs under ${STATE_DIR}, write 0600 ${FLEET_YAML} (with default_profile + tools + image), ensure 0600 ${TOKEN_FILE}"
   log "  4. Safely bind dedicated Hilbert Herdr Space via Herdr Core doc.get/doc.set CAS RPC (zero unlocked docs.json clobber)"
@@ -520,9 +526,9 @@ if [ "$FORCE" -eq 0 ] && ! is_stopped_state "${V2_ACTIVE}"; then
   fi
 fi
 
-# Step A: Build & atomically install ~/.local/bin/df3
+# Step A: Build & atomically install ~/.local/bin/dfc + ~/.local/bin/df3 -> dfc (never df)
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  log "building df3 binary in ${V3_DIR}"
+  log "building dfc binary in ${V3_DIR}"
   (
     cd "${V3_DIR}"
     if [ ! -d web/node_modules ]; then
@@ -531,16 +537,23 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     make build
   )
 fi
-if [ ! -x "${V3_DIR}/bin/df3" ]; then
-  echo "FATAL: built binary ${V3_DIR}/bin/df3 not found" >&2
+BUILT_BIN="${V3_DIR}/bin/dfc"
+if [ ! -x "${BUILT_BIN}" ] && [ -x "${V3_DIR}/bin/df3" ]; then
+  BUILT_BIN="${V3_DIR}/bin/df3"
+fi
+if [ ! -x "${BUILT_BIN}" ]; then
+  echo "FATAL: built binary ${V3_DIR}/bin/dfc not found" >&2
   exit 1
 fi
-mkdir -p "$(dirname "${BIN_DEST}")"
+mkdir -p "${BIN_DIR}"
 TMP_BIN="$(mktemp "${BIN_DEST}.new.XXXXXX")"
-cp "${V3_DIR}/bin/df3" "${TMP_BIN}"
+cp "${BUILT_BIN}" "${TMP_BIN}"
 chmod 0755 "${TMP_BIN}"
 mv -f "${TMP_BIN}" "${BIN_DEST}"
-log "installed ${BIN_DEST}"
+TMP_LINK="$(mktemp "${BIN_COMPAT_LINK}.new.XXXXXX")"
+ln -sf dfc "${TMP_LINK}"
+mv -Tf "${TMP_LINK}" "${BIN_COMPAT_LINK}"
+log "installed ${BIN_DEST} and symlink ${BIN_COMPAT_LINK} -> dfc"
 
 # Step B0: Prepare L1 sandbox (rootless Docker image + read-only tools) and run
 # REAL L1 sandbox preflight probe BEFORE stopping or mutating v2!

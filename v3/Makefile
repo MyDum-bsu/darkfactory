@@ -1,6 +1,8 @@
 GO ?= go
 NPM ?= npm
-.PHONY: build deps frontend check demo smoke docker-smoke herdr-smoke
+PREFIX ?= $(HOME)/.local
+BINDIR ?= $(PREFIX)/bin
+.PHONY: build install deps frontend check demo smoke docker-smoke herdr-smoke
 
 deps:
 	cd web && $(NPM) ci --ignore-scripts
@@ -11,8 +13,24 @@ frontend:
 	touch web/dist/.gitkeep
 
 build: frontend
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o bin/df3 ./cmd/df3
-	chmod 0755 bin/df3
+	mkdir -p bin
+	tmp="$$(mktemp bin/dfc.tmp.XXXXXX)"; trap 'rm -f "$$tmp"' EXIT; \
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o "$$tmp" ./cmd/df3 && \
+	chmod 0755 "$$tmp" && \
+	mv -f "$$tmp" bin/dfc
+	tmplink="$$(mktemp bin/df3.tmp.XXXXXX)"; trap 'rm -f "$$tmplink"' EXIT; \
+	ln -sf dfc "$$tmplink" && \
+	mv -Tf "$$tmplink" bin/df3
+
+install: build
+	mkdir -p "$(BINDIR)"
+	tmp="$$(mktemp "$(BINDIR)/dfc.new.XXXXXX")"; trap 'rm -f "$$tmp"' EXIT; \
+	cp bin/dfc "$$tmp" && \
+	chmod 0755 "$$tmp" && \
+	mv -f "$$tmp" "$(BINDIR)/dfc"
+	tmplink="$$(mktemp "$(BINDIR)/df3.new.XXXXXX")"; trap 'rm -f "$$tmplink"' EXIT; \
+	ln -sf dfc "$$tmplink" && \
+	mv -Tf "$$tmplink" "$(BINDIR)/df3"
 
 check: build
 	$(GO) vet ./...
@@ -31,4 +49,4 @@ herdr-smoke:
 	$(GO) test -race -count=1 -tags=herdr -run '^TestLiveInteractiveCore$$' -v ./internal/runtime
 
 demo: build
-	bin/df3 serve --demo
+	bin/dfc serve --demo

@@ -55,33 +55,33 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "df3", fault.Text(err, "COMMAND_FAILED · Check the selected command, enrollment and private Book permissions"))
+		fmt.Fprintln(os.Stderr, "dfc", fault.Text(err, "COMMAND_FAILED · Check the selected command, enrollment and private Book permissions"))
 		os.Exit(1)
 	}
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fault.New("CLI_COMMAND", "Choose a command with df3 --help")
+		return fault.New("CLI_COMMAND", "Choose a command with dfc --help")
 	}
 	switch args[0] {
 	case "help", "-h", "--help":
-		fmt.Fprintln(os.Stdout, `Darkfactory v3
-  df3 run --portfolio --fleet FLEET --book DB [--registry DOCS]
-  df3 status --book DB --json
-  df3 request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
-  df3 serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
-  df3 meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
-  df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
-  df3 import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
-  df3 snapshot (--demo | --book DB)
-  df3 (run | tick | telegram | preference) --write --config CONFIG --book DB
-  df3 agent --help
+		fmt.Fprintln(os.Stdout, `Darkfactory
+  dfc run --portfolio --fleet FLEET --book DB [--registry DOCS]
+  dfc status --book DB --json
+  dfc request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
+  dfc serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
+  dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
+  dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
+  dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
+  dfc snapshot (--demo | --book DB)
+  dfc (run | tick | telegram | preference) --write --config CONFIG --book DB
+  dfc agent --help
 
 From the assigned Herdr worktree
-  df3 context --run ID
-  df3 plan --run ID --steps-file FILE   (use - for stdin)
-  df3 submit --run ID --sha SHA --evidence TEXT
-  df3 verdict --run ID --verdict APPROVE|REQUEST_CHANGES|DEADLOCK|LIMIT [--finding TEXT]`)
+  dfc context --run ID
+  dfc plan --run ID --steps-file FILE   (use - for stdin)
+  dfc submit --run ID --sha SHA --evidence TEXT
+  dfc verdict --run ID --verdict APPROVE|REQUEST_CHANGES|DEADLOCK|LIMIT [--finding TEXT]`)
 		return nil
 	case "context", "plan", "submit", "verdict":
 		return submission(ctx, args)
@@ -89,7 +89,7 @@ From the assigned Herdr worktree
 		return runMeter(ctx, args[1:])
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
-		return fault.New("CLI_COMMAND", "Unknown command. Use df3 --help")
+		return fault.New("CLI_COMMAND", "Unknown command. Use dfc --help")
 	}
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		return run(ctx, []string{"help"})
@@ -101,7 +101,7 @@ From the assigned Herdr worktree
 		return fault.Wrap("BATCH", "Check the run ticket, installed sandbox, tools and resources", runtime.Batch(ctx, args[1]))
 	}
 	home, _ := os.UserHomeDir()
-	f := flag.NewFlagSet("df3", flag.ContinueOnError)
+	f := flag.NewFlagSet("dfc", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	fleetMode := f.Bool("portfolio", false, "shared portfolio scheduler")
 	manifest := f.String("fleet", "", "fleet YAML")
@@ -131,17 +131,17 @@ From the assigned Herdr worktree
 		return fault.New("CLI_MODE", "Use --dry-run or --board only with import-fleet. Never combine --dry-run and --write")
 	}
 	if *tokenFile != "" && args[0] != "bridge" {
-		return fault.New("CLI_MODE", "Use --token-file only with df3 bridge")
+		return fault.New("CLI_MODE", "Use --token-file only with dfc bridge")
 	}
 	if *meterKeysFile != "" && args[0] != "serve" {
-		return fault.New("CLI_MODE", "Use --meter-keys-file only with df3 serve")
+		return fault.New("CLI_MODE", "Use --meter-keys-file only with dfc serve")
 	}
 	if *profile != "" && args[0] != "request" {
-		return fault.New("CLI_MODE", "Use --profile only with df3 request")
+		return fault.New("CLI_MODE", "Use --profile only with dfc request")
 	}
 	if args[0] == "bridge" {
 		if *db == "" || *tokenFile == "" || *seed || *fleetMode || *asJSON || *mini || *dry || *board || *config != "" || *project != "" || *text != "" || *outcome != "" {
-			return fault.New("BRIDGE_FLAGS", "Use df3 bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]")
+			return fault.New("BRIDGE_FLAGS", "Use dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]")
 		}
 		listenAddr := *addr
 		if listenAddr == "" {
@@ -194,12 +194,12 @@ From the assigned Herdr worktree
 	}
 	if args[0] == "status" {
 		if !*asJSON || *write || *seed || *fleetMode || *db == "" {
-			return fault.New("STATUS_FLAGS", "Use df3 status --book PATH --json without --write")
+			return fault.New("STATUS_FLAGS", "Use dfc status --book PATH --json without --write")
 		}
 		return status(ctx, *db, os.Stdout)
 	}
 	if *asJSON || *fleetMode && (*manifest == "" || args[0] != "run" || *seed || *db == "" || *config != "") || !*fleetMode && *manifest != "" {
-		return fault.New("FLEET_FLAGS", "Use df3 run --portfolio --fleet PATH --book PATH")
+		return fault.New("FLEET_FLAGS", "Use dfc run --portfolio --fleet PATH --book PATH")
 	}
 	if args[0] == "import-fleet" {
 		if *config == "" {
@@ -221,7 +221,7 @@ From the assigned Herdr worktree
 		for _, p := range i.Projects {
 			if p.Space == "" {
 				pending++
-				fmt.Fprintf(os.Stderr, "df3 HERDR_SPACE_PENDING · Fleet entry %d has no active space. Check the registry before enrollment\n", p.Rank)
+				fmt.Fprintf(os.Stderr, "dfc HERDR_SPACE_PENDING · Fleet entry %d has no active space. Check the registry before enrollment\n", p.Rank)
 			}
 		}
 		fmt.Printf("projects=%d spaces=%d board=%t open=%d dry_run=%t pending=%d\n", len(i.Projects), len(i.Projects)-pending, *board, n, *dry, pending)
