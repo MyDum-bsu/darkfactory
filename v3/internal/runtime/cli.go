@@ -87,7 +87,7 @@ func (l launch) target(name string) string {
 }
 
 func newLaunch(j Job, cfg Interactive) (*launch, error) {
-	role := map[string]string{"teamlead": "Тимлид", "worker": "Исполнитель", "critic": "Приёмка", "arbiter": "Арбитраж"}[j.Role]
+	role := map[string]string{"teamlead": "Тимлид", "worker": "Исполнитель", "critic": "Приёмка", "spec_critic": "Спек-ревью", "arbiter": "Арбитраж"}[j.Role]
 	agent := map[string]string{"codex": "Codex", "devin": "Devin", "pi": "Pi", "agy": "AGY"}[j.Seat.Provider]
 	if role == "" || !j.Seat.Interactive() || !j.Seat.Eligible(j.Role) || !regexp.MustCompile("^T[0-9]{1,12}$").MatchString(j.Task) || j.ReadOnly != (j.Role != "worker") || j.MaxCostMicro != 0 || !slices.Contains([]string{"medium", "high", "xhigh", "persistent"}, j.Effort) || cfg.ExternalSandbox && cfg.Machine == "" {
 		return nil, book.ErrDenied
@@ -102,7 +102,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		if err != nil {
 			return nil, book.ErrDenied
 		}
-		// Read-only roles (teamlead/critic/arbiter) always run directly in visible interactive TUI.
+		// Read-only roles (teamlead/critic/spec_critic/arbiter) always run directly in visible interactive TUI.
 		if j.Role != "worker" {
 			agyMode = AgyModeInteractivePersist
 		}
@@ -124,6 +124,13 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		prompt += "Complete the task, address feedback, test and commit changes on the current branch with git. Keep the tree clean. Finally run df3 submit --run " + j.ID + " --sha \"$(git rev-parse HEAD)\" --evidence 'summary of edits and checks'. Fix any rejection in this turn and retry."
 	case "teamlead":
 		prompt += "Plan only. Leave HEAD and checkout unchanged. Use df3 plan --run " + j.ID + " --steps-file - with a JSON array on stdin. Each step has Title, Priority (1..5), Stack (existing project language), Field (brownfield, bluefield or greenfield), Model (exact seat object from Pool), Deps (earlier zero-based indexes). Set new_service to true only for a new service. Do not add an integration step."
+	case "spec_critic":
+		if j.Profile == book.ProfileResearch {
+			prompt += "Perform an independent blind methodology and reproducibility audit against the approved specification and plan snapshots. "
+		} else if j.Profile == book.ProfileHardened {
+			prompt += "Perform a strict blind security, PII, boundary, and specification-compliance review. "
+		}
+		prompt += "Perform an independent blind Stage 5A pre-release spec-compliance review. Read SpecSnapshotPath, PlanSnapshotPath, TaskDoD, WorkerEvidence, and supplied L1 check facts from df3 context, and verify every pre-release specification and plan requirement against git diff between Main and SHA. You can run checks. Leave HEAD and checkout unchanged. Submit exactly once using df3 verdict --run " + j.ID + " --verdict APPROVE if proven, REQUEST_CHANGES --finding 'P1 concrete issue' for P0/P1 spec/DoD gaps, or DEADLOCK if irreconcilable."
 	default:
 		if j.Profile == book.ProfileResearch {
 			prompt += "Perform an independent blind methodology and reproducibility audit in addition to code/artifact review. "
@@ -145,7 +152,11 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			return nil, book.ErrDenied
 		}
 		if usePi {
-			argv = buildPiCodexArgv(piBin, j, effort, prompt)
+			var err error
+			argv, err = buildPiCodexArgv(piBin, j, effort, prompt)
+			if err != nil {
+				return nil, err
+			}
 			launchMode = CodexModePi
 			break
 		}

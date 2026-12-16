@@ -154,7 +154,71 @@ func ResolveCodexBackend(j Job, cfg Interactive) (usePi bool, piBin string, err 
 	}
 }
 
-func buildPiCodexArgv(bin string, j Job, effort, prompt string) []string {
+func hasSpecReviewsAncestor(cleanAbs string) bool {
+	parts := strings.Split(filepath.ToSlash(cleanAbs), "/")
+	for i := 1; i < len(parts)-1; i++ {
+		if parts[i] == "spec-reviews" {
+			rel := strings.Join(parts[i+1:], "/")
+			return rel != "" && filepath.IsLocal(filepath.FromSlash(rel))
+		}
+	}
+	return false
+}
+
+func validateSpecSnapshotMountPath(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "\x00\n\r") {
+		return "", book.ErrDenied
+	}
+	if !filepath.IsAbs(raw) || filepath.Clean(raw) != raw {
+		return "", book.ErrDenied
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(raw), "/") {
+		if seg == ".." {
+			return "", book.ErrDenied
+		}
+	}
+	if !hasSpecReviewsAncestor(raw) {
+		return "", book.ErrDenied
+	}
+	linfo, err := os.Lstat(raw)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return "", book.ErrDenied
+	}
+	realPath, err := filepath.EvalSymlinks(raw)
+	if err != nil || realPath != raw || !hasSpecReviewsAncestor(realPath) {
+		return "", book.ErrDenied
+	}
+	lcPath := strings.ToLower(filepath.ToSlash(realPath))
+	lcBase := strings.ToLower(filepath.Base(realPath))
+	if lcPath == "/etc/shadow" || lcPath == "/etc/gshadow" || lcPath == "/etc/hilbert" || strings.HasPrefix(lcPath, "/etc/hilbert/") ||
+		strings.Contains(lcPath, "/.ssh/") || strings.HasSuffix(lcPath, "/.ssh") ||
+		lcBase == ".env" || strings.HasPrefix(lcBase, ".env.") || strings.HasSuffix(lcBase, ".env") ||
+		lcBase == "book.db" || strings.HasPrefix(lcBase, "book.db-") {
+		return "", book.ErrDenied
+	}
+	return realPath, nil
+}
+
+func specCriticRoBindExtras(j Job) ([]string, error) {
+	var extras []string
+	seen := make(map[string]bool, 2)
+	for _, raw := range []string{j.SpecSnapshotPath, j.PlanSnapshotPath} {
+		if raw == "" {
+			continue
+		}
+		validPath, err := validateSpecSnapshotMountPath(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[validPath] {
+			seen[validPath] = true
+			extras = append(extras, validPath)
+		}
+	}
+	return extras, nil
+}
+
+func buildPiCodexArgv(bin string, j Job, effort, prompt string) ([]string, error) {
 	argv := []string{
 		bin,
 		"--model", j.Seat.Family + "/" + j.Seat.Model,
@@ -172,10 +236,19 @@ func buildPiCodexArgv(bin string, j Job, effort, prompt string) []string {
 			// read-only inspection tools + bash (for git diff and DF3_RUN_RECEIPT exchange;
 			// write/edit remain forbidden fail-closed).
 			argv = append(argv, "--sandbox", "bwrap-ro", "--interactive", "--tools", "read,grep,find,ls,bash")
+			if j.Role == "spec_critic" {
+				extras, err := specCriticRoBindExtras(j)
+				if err != nil {
+					return nil, err
+				}
+				for _, p := range extras {
+					argv = append(argv, "--ro-bind-extra", p)
+				}
+			}
 		}
 	}
 	argv = append(argv, "--", prompt)
-	return argv
+	return argv, nil
 }
 
 const (

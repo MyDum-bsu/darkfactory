@@ -182,10 +182,12 @@ func (b *capBuffer) ReadFrom(r io.Reader) (int64, error) {
 
 // SanitizeReviewJob strips worker-only and blind-review-sensitive fields
 // (prior rework feedback, worker pool, seat, and worker execution/persist
-// controls) from critic/arbiter jobs before serialization to any adapter,
-// driver, or interactive context response.
+// controls) from critic/spec_critic/arbiter jobs before serialization to any
+// adapter, driver, or interactive context response. Stage 5A-only fields
+// (SpecSnapshotPath, PlanSnapshotPath, TaskDoD, WorkerEvidence) are stripped
+// from 5B critic while preserved for 5A spec_critic.
 func SanitizeReviewJob(j Job) Job {
-	if j.Role != "critic" && j.Role != "arbiter" {
+	if j.Role != "critic" && j.Role != "spec_critic" && j.Role != "arbiter" {
 		return j
 	}
 	j.Feedback = ""
@@ -199,6 +201,12 @@ func SanitizeReviewJob(j Job) Job {
 	j.MaxWaves = 0
 	j.WallBudgetSeconds = 0
 	j.MaxContinuations = 0
+	if j.Role == "critic" {
+		j.SpecSnapshotPath = ""
+		j.PlanSnapshotPath = ""
+		j.TaskDoD = ""
+		j.WorkerEvidence = ""
+	}
 	return j
 }
 

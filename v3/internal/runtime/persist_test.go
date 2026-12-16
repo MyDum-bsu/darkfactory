@@ -627,3 +627,228 @@ func TestPiCodexWrapperScriptContract(t *testing.T) {
 		t.Fatalf("expected retired model rejection, got err=%v out=%s", err, out)
 	}
 }
+
+func TestSpecCriticSanitizeAndPiCodexRoBindExtras(t *testing.T) {
+	codexSeat := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	agySeat := Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+
+	// 1. SanitizeReviewJob 5A vs 5B separation.
+	fullReviewJob := Job{
+		Role:               "spec_critic",
+		Feedback:           "prior-feedback",
+		Pool:               []Seat{codexSeat, agySeat},
+		Seat:               codexSeat,
+		AgyMode:            AgyModeHeadlessPersist,
+		CodexBackend:       CodexBackendPi,
+		VerifyCmd:          "go test ./...",
+		Deliverables:       []string{"out.md"},
+		WaveTimeoutSeconds: 600,
+		MaxWaves:           3,
+		WallBudgetSeconds:  1800,
+		MaxContinuations:   4,
+		SpecSnapshotPath:   "/state/spec-reviews/darkfactory/SR1/round-1/spec.snapshot",
+		PlanSnapshotPath:   "/state/spec-reviews/darkfactory/SR1/round-1/plan.snapshot",
+		TaskDoD:            "Implement 5A sandbox sanitization",
+		WorkerEvidence:     "go vet && go test -race passed",
+	}
+
+	san5A := SanitizeReviewJob(fullReviewJob)
+	if san5A.Feedback != "" || san5A.Pool != nil || san5A.Seat != (Seat{}) ||
+		san5A.AgyMode != "" || san5A.CodexBackend != "" || san5A.VerifyCmd != "" ||
+		san5A.Deliverables != nil || san5A.WaveTimeoutSeconds != 0 ||
+		san5A.MaxWaves != 0 || san5A.WallBudgetSeconds != 0 || san5A.MaxContinuations != 0 {
+		t.Fatalf("SanitizeReviewJob(spec_critic) leaked worker/review-sensitive fields: %+v", san5A)
+	}
+	if san5A.SpecSnapshotPath != fullReviewJob.SpecSnapshotPath ||
+		san5A.PlanSnapshotPath != fullReviewJob.PlanSnapshotPath ||
+		san5A.TaskDoD != fullReviewJob.TaskDoD ||
+		san5A.WorkerEvidence != fullReviewJob.WorkerEvidence {
+		t.Fatalf("SanitizeReviewJob(spec_critic) stripped 5A fields: %+v", san5A)
+	}
+
+	job5B := fullReviewJob
+	job5B.Role = "critic"
+	san5B := SanitizeReviewJob(job5B)
+	if san5B.Feedback != "" || san5B.Pool != nil || san5B.Seat != (Seat{}) ||
+		san5B.AgyMode != "" || san5B.CodexBackend != "" || san5B.VerifyCmd != "" ||
+		san5B.Deliverables != nil || san5B.WaveTimeoutSeconds != 0 ||
+		san5B.MaxWaves != 0 || san5B.WallBudgetSeconds != 0 || san5B.MaxContinuations != 0 {
+		t.Fatalf("SanitizeReviewJob(critic) leaked worker/review-sensitive fields: %+v", san5B)
+	}
+	if san5B.SpecSnapshotPath != "" || san5B.PlanSnapshotPath != "" ||
+		san5B.TaskDoD != "" || san5B.WorkerEvidence != "" {
+		t.Fatalf("SanitizeReviewJob(critic) leaked 5A-only fields to 5B: %+v", san5B)
+	}
+
+	// 2. Prepare valid spec-reviews store snapshots and invalid/escaping fixtures.
+	baseDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakePiCodex := filepath.Join(baseDir, "pi-codex")
+	if err := os.WriteFile(fakePiCodex, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	roundDir := filepath.Join(baseDir, "spec-reviews", "darkfactory", "SR-42", "round-1")
+	if err := os.MkdirAll(roundDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	specSnap := filepath.Join(roundDir, "spec.snapshot")
+	planSnap := filepath.Join(roundDir, "plan.snapshot")
+	if err := os.WriteFile(specSnap, []byte("# Spec\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planSnap, []byte(`{"plan_id":"p1"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 5A spec_critic under pi-codex --sandbox bwrap-ro mounts both snapshots via --ro-bind-extra.
+	g, specJob := cliJob(t, codexSeat, "spec_critic")
+	specJob.Effort = "high"
+	specJob.Profile = book.ProfileFeature
+	specJob.SpecSnapshotPath = specSnap
+	specJob.PlanSnapshotPath = planSnap
+	g.Interactive.CodexBackend = CodexBackendPi
+	g.Interactive.PiCodexBin = fakePiCodex
+
+	l5A, err := newLaunch(specJob, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(spec_critic) failed: %v", err)
+	}
+	if l5A.Mode != CodexModePi || l5A.Argv[0] != fakePiCodex {
+		t.Fatalf("expected pi-codex launch for spec_critic, got mode=%q argv=%v", l5A.Mode, l5A.Argv)
+	}
+	joined5A := strings.Join(l5A.Argv, " ")
+	for _, want := range []string{
+		"--sandbox bwrap-ro",
+		"--interactive",
+		"--tools read,grep,find,ls,bash",
+		"--ro-bind-extra " + specSnap,
+		"--ro-bind-extra " + planSnap,
+		"Stage 5A pre-release spec-compliance review",
+		"SpecSnapshotPath",
+		"PlanSnapshotPath",
+		"TaskDoD",
+		"WorkerEvidence",
+		"df3 context --run " + specJob.ID,
+		"df3 verdict --run " + specJob.ID,
+	} {
+		if !strings.Contains(joined5A, want) {
+			t.Errorf("spec_critic argv missing %q: %v", want, l5A.Argv)
+		}
+	}
+	// Verify --ro-bind-extra flags appear before "--".
+	dashIdx := slices.Index(l5A.Argv, "--")
+	extraIdx := slices.Index(l5A.Argv, "--ro-bind-extra")
+	if dashIdx < 0 || extraIdx < 0 || extraIdx > dashIdx {
+		t.Fatalf("expected --ro-bind-extra before -- in %v", l5A.Argv)
+	}
+	// Duplicate identical SpecSnapshotPath/PlanSnapshotPath emits only one --ro-bind-extra.
+	dupJob := specJob
+	dupJob.PlanSnapshotPath = specSnap
+	lDup, err := newLaunch(dupJob, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(spec_critic duplicate snapshot) failed: %v", err)
+	}
+	extraCount := 0
+	for _, a := range lDup.Argv {
+		if a == "--ro-bind-extra" {
+			extraCount++
+		}
+	}
+	if extraCount != 1 {
+		t.Fatalf("expected 1 deduplicated --ro-bind-extra, got %d in %v", extraCount, lDup.Argv)
+	}
+
+	// 4. 5A spec_critic on AGY runs interactive TUI without persist_arm and carries 5A instructions.
+	_, agySpecJob := cliJob(t, agySeat, "spec_critic")
+	agySpecJob.AgyMode = AgyModeHeadlessPersist
+	agySpecJob.Profile = book.ProfileFeature
+	lAgy5A, err := newLaunch(agySpecJob, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(agy spec_critic) failed: %v", err)
+	}
+	if lAgy5A.Argv[0] != "agy" || lAgy5A.Mode != AgyModeInteractivePersist ||
+		strings.Contains(strings.Join(lAgy5A.Argv, " "), "persist_arm") ||
+		!strings.Contains(strings.Join(lAgy5A.Argv, " "), "Stage 5A pre-release spec-compliance review") {
+		t.Fatalf("unexpected agy spec_critic launch: mode=%q argv=%v", lAgy5A.Mode, lAgy5A.Argv)
+	}
+
+	// 5. 5B critic NEVER gets --ro-bind-extra even if snapshot paths are populated on the Job.
+	_, criticJob := cliJob(t, codexSeat, "critic")
+	criticJob.Effort = "high"
+	criticJob.Profile = book.ProfileFeature
+	criticJob.SpecSnapshotPath = specSnap
+	criticJob.PlanSnapshotPath = planSnap
+	l5B, err := newLaunch(criticJob, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(critic) failed: %v", err)
+	}
+	if slices.Contains(l5B.Argv, "--ro-bind-extra") || strings.Contains(strings.Join(l5B.Argv, " "), specSnap) {
+		t.Fatalf("5B critic must NEVER mount 5A snapshots: %v", l5B.Argv)
+	}
+
+	// 6. Invalid / escaping snapshot paths MUST fail closed (ErrDenied) for spec_critic under bwrap-ro.
+	outsideFile := filepath.Join(baseDir, "outside.md")
+	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	siblingDir := filepath.Join(baseDir, "spec-reviews-evil")
+	if err := os.MkdirAll(siblingDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(siblingDir, "spec.snapshot")
+	if err := os.WriteFile(siblingFile, []byte("evil\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(roundDir, "sym.snapshot")
+	if err := os.Symlink(outsideFile, symFile); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(baseDir, "spec-reviews", "darkfactory", "sym-parent")
+	if err := os.Symlink(siblingDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	symParentFile := filepath.Join(symDir, "spec.snapshot")
+	envInsideStore := filepath.Join(roundDir, ".env")
+	if err := os.WriteFile(envInsideStore, []byte("K=V\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bookInsideStore := filepath.Join(roundDir, "book.db")
+	if err := os.WriteFile(bookInsideStore, []byte("db\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"relative_path", "spec-reviews/darkfactory/SR-42/round-1/spec.snapshot"},
+		{"traversal_escape", filepath.Join(baseDir, "spec-reviews", "..", "outside.md")},
+		{"unclean_dotdot", roundDir + "/../round-1/spec.snapshot"},
+		{"outside_store", outsideFile},
+		{"sibling_prefix_bypass", siblingFile},
+		{"directory_not_file", roundDir},
+		{"missing_file", filepath.Join(roundDir, "missing.snapshot")},
+		{"symlink_file", symFile},
+		{"symlink_parent_dir", symParentFile},
+		{"env_file_inside_store", envInsideStore},
+		{"book_db_inside_store", bookInsideStore},
+		{"newline_in_path", specSnap + "\n--evil"},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			badJob := specJob
+			badJob.SpecSnapshotPath = tc.path
+			badJob.PlanSnapshotPath = ""
+			if _, err := newLaunch(badJob, *g.Interactive); err != book.ErrDenied {
+				t.Fatalf("%s (%q): expected ErrDenied, got %v", tc.name, tc.path, err)
+			}
+			badPlan := specJob
+			badPlan.SpecSnapshotPath = ""
+			badPlan.PlanSnapshotPath = tc.path
+			if _, err := newLaunch(badPlan, *g.Interactive); err != book.ErrDenied {
+				t.Fatalf("%s plan (%q): expected ErrDenied, got %v", tc.name, tc.path, err)
+			}
+		})
+	}
+}

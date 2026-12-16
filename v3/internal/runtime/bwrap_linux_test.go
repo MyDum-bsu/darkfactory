@@ -5,6 +5,7 @@ package runtime
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"df3/internal/book"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -914,6 +915,259 @@ console.log(MARKER);
 		}
 		if !strings.Contains(outStr, "No API key") {
 			t.Fatalf("expected production %s to start and report missing API key in clean sandbox, got:\n%s", prodPi, outStr)
+		}
+	})
+}
+
+func TestBwrapRoSpecCriticSnapshotMountsAnd5BSeparation(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDir, _, _, headSHA := setupRealWorktree(t, rootDir)
+
+	// Create real spec-reviews store snapshots + private unmounted files under rootDir.
+	stateDir := filepath.Join(rootDir, ".local", "state", "df3-live")
+	roundDir := filepath.Join(stateDir, "spec-reviews", "darkfactory", "SR-5A", "round-1")
+	if err := os.MkdirAll(roundDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	specSnap := filepath.Join(roundDir, "spec.snapshot")
+	planSnap := filepath.Join(roundDir, "plan.snapshot")
+	unmountedReport := filepath.Join(roundDir, "report.json")
+	unmountedBook := filepath.Join(stateDir, "book.db")
+	const specBody = "# Approved Wave 1 Spec\nREQ-5A-SNAPSHOT: must be readable under bwrap-ro\n"
+	const planBody = "{\"plan_id\":\"w1-03\",\"tickets\":[\"W1-03-roles-sandbox\"]}\n"
+	if err := os.WriteFile(specSnap, []byte(specBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planSnap, []byte(planBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unmountedReport, []byte(`{"status":"pass"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unmountedBook, []byte("private-book-db\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build real df3 binary into a temp bin dir for genuine df3 context / df3 verdict over DF3_RUN_RECEIPT.
+	binDir := t.TempDir()
+	df3Bin := filepath.Join(binDir, "df3")
+	v3Dir, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", df3Bin, "./cmd/df3")
+	buildCmd.Dir = v3Dir
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build df3 helper: %v\n%s", err, out)
+	}
+
+	codexSeat := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+
+	// Subtest 1: 5A spec_critic reads mounted snapshots cleanly under real bwrap-ro,
+	// writes to worktree and snapshots fail with EROFS, unmounted private files return ENOENT.
+	t.Run("spec_critic_reads_mounted_snapshots_and_blocks_writes", func(t *testing.T) {
+		g, j := cliJob(t, codexSeat, "spec_critic")
+		j.Tree = wtDir
+		j.Branch = "feat-bwrap"
+		j.SHA = headSHA
+		j.Main = headSHA
+		j.Effort = "high"
+		j.Profile = book.ProfileFeature
+		j.Feedback = "must-be-stripped-5a"
+		j.SpecSnapshotPath = specSnap
+		j.PlanSnapshotPath = planSnap
+		j.TaskDoD = "Prove 5A reads mounted snapshots under real bwrap-ro"
+		j.WorkerEvidence = "go test -race -tags=bwrap ./internal/runtime/..."
+		g.Interactive.CodexBackend = CodexBackendPi
+		g.Interactive.PiCodexBin = wrapper
+
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatalf("newLaunch(spec_critic) failed: %v", err)
+		}
+		if l.Mode != CodexModePi || l.Argv[0] != wrapper {
+			t.Fatalf("expected pi-codex wrapper launch, got mode=%q argv=%v", l.Mode, l.Argv)
+		}
+
+		m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), ticket{Job: j, Nonce: rand.Text()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+
+		stubDir := t.TempDir()
+		fakePi := filepath.Join(stubDir, "fake-pi-5a")
+		script := `#!/usr/bin/env python3
+import errno, json, os, subprocess, sys
+
+wt = ` + jsonString(wtDir) + `
+want_spec = ` + jsonString(specSnap) + `
+want_plan = ` + jsonString(planSnap) + `
+want_spec_body = ` + jsonString(specBody) + `
+want_plan_body = ` + jsonString(planBody) + `
+unmounted_report = ` + jsonString(unmountedReport) + `
+unmounted_book = ` + jsonString(unmountedBook) + `
+run_id = os.environ["DF3_RUN_ID"]
+
+# 1. Fetch context over real DF3_RUN_RECEIPT and verify 5A fields + sanitization.
+ctx_raw = subprocess.check_output(["df3", "context", "--run", run_id], text=True)
+ctx = json.loads(ctx_raw)
+if ctx.get("Role") != "spec_critic":
+    sys.exit(f"FAIL: expected Role=spec_critic, got {ctx.get('Role')!r}")
+if ctx.get("SpecSnapshotPath") != want_spec or ctx.get("PlanSnapshotPath") != want_plan:
+    sys.exit(f"FAIL: snapshot paths mismatch: {ctx.get('SpecSnapshotPath')!r}, {ctx.get('PlanSnapshotPath')!r}")
+if ctx.get("TaskDoD") != ` + jsonString(j.TaskDoD) + ` or ctx.get("WorkerEvidence") != ` + jsonString(j.WorkerEvidence) + `:
+    sys.exit(f"FAIL: TaskDoD/WorkerEvidence mismatch: {ctx.get('TaskDoD')!r}, {ctx.get('WorkerEvidence')!r}")
+if ctx.get("Feedback") not in ("", None) or ctx.get("CodexBackend") not in ("", None):
+    sys.exit(f"FAIL: leaked sanitized fields: Feedback={ctx.get('Feedback')!r} CodexBackend={ctx.get('CodexBackend')!r}")
+
+# 2. Read mounted snapshots cleanly.
+with open(want_spec) as f:
+    got_spec = f.read()
+if got_spec != want_spec_body:
+    sys.exit(f"FAIL: spec snapshot content mismatch: {got_spec!r}")
+with open(want_plan) as f:
+    got_plan = f.read()
+if got_plan != want_plan_body:
+    sys.exit(f"FAIL: plan snapshot content mismatch: {got_plan!r}")
+
+# 3. Writes to worktree and both mounted snapshots MUST fail with EROFS.
+for ro_target in [os.path.join(wt, "wt-write-probe.txt"), want_spec, want_plan]:
+    try:
+        with open(ro_target, "a") as f:
+            f.write("mutated")
+        sys.exit(f"FAIL: write succeeded unexpectedly on {ro_target}")
+    except OSError as e:
+        if e.errno != errno.EROFS:
+            sys.exit(f"FAIL: expected EROFS on {ro_target}, got {e.errno} ({e})")
+
+# 4. Unmounted sibling report.json and book.db MUST return ENOENT.
+for hidden in [unmounted_report, unmounted_book]:
+    try:
+        os.stat(hidden)
+        sys.exit(f"FAIL: unmounted private path visible inside 5A sandbox: {hidden}")
+    except FileNotFoundError:
+        pass
+
+# 5. Submit verdict over real DF3_RUN_RECEIPT.
+subprocess.check_call(["df3", "verdict", "--run", run_id, "--verdict", "APPROVE"])
+print("BWRAP_5A_SNAPSHOTS_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.CommandContext(t.Context(), l.Argv[0], l.Argv[1:]...)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + fakePi,
+			"DF3_RUN_ID=" + j.ID,
+			"DF3_RUN_RECEIPT=" + m.Addr().String(),
+			"DF3_RUN_PROOF=" + m.key,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("5A bwrap-ro snapshot test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "BWRAP_5A_SNAPSHOTS_OK") {
+			t.Fatalf("missing BWRAP_5A_SNAPSHOTS_OK:\n%s", out)
+		}
+		select {
+		case res := <-m.accepted:
+			if res.ID != j.ID || res.Verdict != "APPROVE" {
+				t.Fatalf("unexpected 5A receipt result: %+v", res)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 5A accepted verdict")
+		}
+	})
+
+	// Subtest 2: 5B critic NEVER mounts or receives 5A snapshots inside real bwrap-ro.
+	t.Run("critic_5b_never_mounts_or_receives_5a_snapshots", func(t *testing.T) {
+		g, j := cliJob(t, codexSeat, "critic")
+		j.Tree = wtDir
+		j.Branch = "feat-bwrap"
+		j.SHA = headSHA
+		j.Main = headSHA
+		j.Effort = "high"
+		j.Profile = book.ProfileFeature
+		j.SpecSnapshotPath = specSnap
+		j.PlanSnapshotPath = planSnap
+		j.TaskDoD = "5A-only DoD"
+		j.WorkerEvidence = "5A-only evidence"
+		g.Interactive.CodexBackend = CodexBackendPi
+		g.Interactive.PiCodexBin = wrapper
+
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatalf("newLaunch(critic) failed: %v", err)
+		}
+		if slices.Contains(l.Argv, "--ro-bind-extra") {
+			t.Fatalf("5B critic argv must not contain --ro-bind-extra: %v", l.Argv)
+		}
+
+		m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), ticket{Job: j, Nonce: rand.Text()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+
+		stubDir := t.TempDir()
+		fakePi := filepath.Join(stubDir, "fake-pi-5b")
+		script := `#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+spec_p = ` + jsonString(specSnap) + `
+plan_p = ` + jsonString(planSnap) + `
+run_id = os.environ["DF3_RUN_ID"]
+
+ctx = json.loads(subprocess.check_output(["df3", "context", "--run", run_id], text=True))
+for field in ("SpecSnapshotPath", "PlanSnapshotPath", "TaskDoD", "WorkerEvidence"):
+    if ctx.get(field) not in ("", None):
+        sys.exit(f"FAIL: 5B context leaked {field}={ctx.get(field)!r}")
+
+for hidden in (spec_p, plan_p):
+    try:
+        os.stat(hidden)
+        sys.exit(f"FAIL: 5A snapshot visible inside 5B sandbox: {hidden}")
+    except FileNotFoundError:
+        pass
+
+subprocess.check_call(["df3", "verdict", "--run", run_id, "--verdict", "APPROVE"])
+print("BWRAP_5B_ISOLATED_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.CommandContext(t.Context(), l.Argv[0], l.Argv[1:]...)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + fakePi,
+			"DF3_RUN_ID=" + j.ID,
+			"DF3_RUN_RECEIPT=" + m.Addr().String(),
+			"DF3_RUN_PROOF=" + m.key,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("5B bwrap-ro isolation test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "BWRAP_5B_ISOLATED_OK") {
+			t.Fatalf("missing BWRAP_5B_ISOLATED_OK:\n%s", out)
+		}
+		select {
+		case res := <-m.accepted:
+			if res.ID != j.ID || res.Verdict != "APPROVE" {
+				t.Fatalf("unexpected 5B receipt result: %+v", res)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 5B accepted verdict")
 		}
 	})
 }
