@@ -100,11 +100,11 @@ async function readDf3({ path, script }, decode, options) {
         headers: auth ? { Authorization: auth } : {},
       });
       if (res?.ok) return decode(await res.json(), "api_https");
-      if (res?.status === 404 && path !== STATE_PATH) return null;
     } catch {
       // The public origin can be absent or unreachable from the desktop.
     }
   }
+  // Even a 403 or 404 at the public origin can mask a healthy worker endpoint.
   try {
     const res = await exec("sh", ["-c", script], { on: options.workerHost ?? "cloud-worker", timeout: 8000 });
     if (res?.code === 0 && res.stdout) return decode(JSON.parse(res.stdout), "api_local");

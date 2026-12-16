@@ -64,6 +64,13 @@ function newStatus() {
   return status;
 }
 
+function restartStatus() {
+  const persisted = JSON.stringify(Object.fromEntries(host.shared));
+  host.shared.clear();
+  for (const [key, value] of Object.entries(JSON.parse(persisted))) host.shared.set(key, value);
+  return newStatus();
+}
+
 test.beforeEach(() => {
   host.actions = [];
   host.notifications = [];
@@ -289,11 +296,8 @@ test("bootstrap is silent, composite cursors suppress duplicates in a page and a
     ["T01", "info"], ["T02", "warning"], ["factory · T03 · Checks failed", "warning"],
   ]);
   assert.equal(host.shared.get(cursorKey), "10:0");
-  const persisted = JSON.stringify(Object.fromEntries(host.shared));
-  assert.deepEqual(JSON.parse(persisted), { [cursorKey]: "10:0" });
-  host.shared.clear();
-  for (const [key, value] of Object.entries(JSON.parse(persisted))) host.shared.set(key, value);
-  const restarted = newStatus();
+  const restarted = restartStatus();
+  assert.deepEqual(Object.fromEntries(host.shared), { [cursorKey]: "10:0" });
   await restarted.refreshEvents();
   assert.equal(host.notifications.length, 3);
   page = { next_cursor: "11:0", events: [] };
@@ -304,6 +308,55 @@ test("bootstrap is silent, composite cursors suppress duplicates in a page and a
   assert.equal(host.notifications.length, 4);
   assert.equal(host.notifications.at(-1).level, "warning");
   assert.deepEqual(calls, ["0:0", "9:8", "10:0", "10:0", "11:0"].map((after) => factoryEventsRequest(after).script));
+});
+
+for (const feed of ["events", "recent_events"]) {
+  test(`empty Book 0:0 twice then the first ${feed} batch notifies once across restarts`, async () => {
+    let page = { next_cursor: "0:0", events: [], recent_events: [] };
+    host.execImpl = () => output(page);
+    const status = newStatus();
+    await status.refreshEvents();
+    await status.refreshEvents();
+    assert.equal(host.shared.get(cursorKey), "0:0");
+    assert.deepEqual(host.notifications, []);
+
+    const first = { cursor: "1:0", kind: "task_done", task: "T01" };
+    page = { next_cursor: "1:0", events: [], [feed]: [first] };
+    await restartStatus().refreshEvents();
+    assert.deepEqual(host.notifications.map(({ title, body }) => [title, body]), [["Task completed", "T01"]]);
+    assert.equal(host.shared.get(cursorKey), "1:0");
+    await restartStatus().refreshEvents();
+    assert.equal(host.notifications.length, 1);
+    assert.deepEqual(host.execCalls.map(([, args]) => args[1]),
+      ["0:0", "0:0", "0:0", "1:0"].map((cursor) => factoryEventsRequest(cursor).script));
+  });
+}
+
+test("failed reads leave the Book uninitialized, then loopback resumes from the first successful cursor", async (t) => {
+  host.shared.set("df3.webUrl", origin);
+  const status = newStatus();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(url);
+    return { ok: false, status: 404 };
+  });
+  await status.refreshEvents();
+  assert.equal(host.shared.has(cursorKey), false);
+  host.execImpl = () => output({ next_cursor: "8:1", recent_events: [
+    { cursor: "8:1", kind: "task_done", task: "old" },
+  ] });
+  await status.refreshEvents();
+  assert.equal(host.shared.get(cursorKey), "8:1");
+  assert.deepEqual(host.notifications, []);
+  host.execImpl = () => output({ next_cursor: "8:2", events: [
+    { cursor: "8:2", kind: "task_done", task: "new" },
+  ] });
+  await status.refreshEvents();
+  assert.equal(host.shared.get(cursorKey), "8:2");
+  assert.deepEqual(host.notifications.map((n) => n.body), ["new"]);
+  const reads = ["0:0", "0:0", "8:1"].map(factoryEventsRequest);
+  assert.deepEqual(requests, reads.map((r) => origin + r.path));
+  assert.deepEqual(host.execCalls.map(([, args]) => args[1]), reads.map((r) => r.script));
 });
 
 test("a late second bootstrap cannot silently consume events for an already initialized status bar", async () => {

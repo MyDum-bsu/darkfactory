@@ -1072,10 +1072,19 @@ test("live scorecard and inline activity use HTTPS independently from snapshot F
   assert.equal(host.shared.get("df3.factoryEventsCursor"), "9:2", "map must never acknowledge the status bar feed");
 });
 
-test("worker fallback sends only fixed loopback reads, never the desktop key or a webhook ACK", async (t) => {
+for (const status of [403, 404, 503]) {
+  test(`HTTPS ${status} falls back to worker loopback for state, scorecard and factory events`,
+    (t) => checkWorkerFallback(t, status));
+}
+
+async function checkWorkerFallback(t, status) {
   resetHost();
   host.props = { webUrl: "https://worker.example.test", ownerKey: "desktop-only" };
-  t.mock.method(globalThis, "fetch", async () => ({ ok: false, status: 503 }));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(url);
+    return { ok: false, status };
+  });
   const commands = new Map([
     [LOCAL_API_SH, LIVE_API_STATE_JSON],
     [LOCAL_SCORECARD_SH, LIVE_SCORECARD],
@@ -1085,6 +1094,11 @@ test("worker fallback sends only fixed loopback reads, never the desktop key or 
   const view = new FactoryMap();
   view.init();
   await view.refreshDf3();
+  assert.deepEqual(requests.sort(), [
+    host.props.webUrl + "/api/factory-events?after=0:0&limit=50",
+    host.props.webUrl + "/api/scorecard?window=24h",
+    host.props.webUrl + "/api/state?mode=live",
+  ]);
   assert.equal(host.execCalls.length, commands.size);
   assert.deepEqual(new Set(host.execCalls.map(([, args]) => args[1])), new Set(commands.keys()));
   for (const [cmd, args, opts] of host.execCalls) {
@@ -1105,7 +1119,7 @@ test("worker fallback sends only fixed loopback reads, never the desktop key or 
   }
   assert.deepEqual(host.notifications, []);
   assert.equal(host.shared.has("df3.factoryEventsCursor"), false);
-});
+}
 
 test("missing, forbidden, empty and malformed optional feeds retain live state, Usage and Hilbert without stale factory data", async (t) => {
   resetHost();
@@ -1126,9 +1140,14 @@ test("missing, forbidden, empty and malformed optional feeds retain live state, 
     { ok: true, status: 204, json: () => JSON.parse("") },
     ok({ summary_24h: [], summary_7d: {}, recent_events: [{ kind: "unknown" }], events: null }),
   ]) {
+    host.execCalls.length = 0;
     view.df3.latestEvent = normalizeFactoryEvents(LIVE_EVENTS).recent.at(-1);
     view.df3.scorecard = normalizeFactoryScorecard(LIVE_SCORECARD);
     await view.refresh();
+    if (!optional.ok) {
+      assert.deepEqual(host.execCalls.map(([, args]) => args[1]).sort(),
+        [LOCAL_SCORECARD_SH, factoryEventsRequest().script].sort());
+    }
     assert.equal(view.error, null);
     assert.equal(view.df3.error, null);
     assert.equal(view.df3.state.tasks.length, 4);

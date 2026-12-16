@@ -125,9 +125,9 @@ function activeRun(state, space, active, tasks) {
 }
 
 function eventCursor() {
-  // Herdr persists shared keys in shared.json across app restarts.
+  // A persisted "0:0" in shared.json means we already saw an empty Book.
   const value = shared(EVENT_CURSOR);
-  return validCursor(value) ? value : "0:0";
+  return validCursor(value) ? value : null;
 }
 
 export default class DarkfactoryStatus extends View {
@@ -186,20 +186,22 @@ export default class DarkfactoryStatus extends View {
 
   async refreshEvents() {
     const after = eventCursor();
-    const page = await fetchFactoryEvents(after, DFC);
+    const page = await fetchFactoryEvents(after ?? "0:0", DFC);
+    if (!page?.nextCursor) return;
     // A second view or a slower overlapping poll may have advanced the cursor.
     let current = eventCursor();
-    if (!page?.nextCursor) return;
-    if (after === "0:0") {
-      // Only the first bootstrap can initialize the shared cursor. Its recent
-      // events are for display, never for replaying notifications.
-      if (current === after) setShared(EVENT_CURSOR, page.nextCursor);
+    if (after === null) {
+      // Only the first successful read establishes a silent baseline.
+      if (current === null) setShared(EVENT_CURSOR, page.nextCursor);
       return;
     }
-    if (compareCursors(page.nextCursor, current) <= 0) return;
+    if (current === null || compareCursors(page.nextCursor, current) <= 0) return;
+    // The server may return only recent_events for after=0:0. Once the Book
+    // was observed empty, those events are new.
+    const events = after === "0:0" && !page.events.length ? page.recent : page.events;
     // Retry a malformed page instead of acknowledging an undeliverable event.
-    if (page.events.some((event) => !event.cursor)) return;
-    for (const { cursor, title, body, level } of page.events) {
+    if (events.some((event) => !event.cursor)) return;
+    for (const { cursor, title, body, level } of events) {
       if (compareCursors(cursor, current) <= 0 || compareCursors(cursor, page.nextCursor) > 0) continue;
       setShared(EVENT_CURSOR, cursor);
       current = cursor;
