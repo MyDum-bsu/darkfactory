@@ -3,10 +3,13 @@ package runtime
 import (
 	"bytes"
 	"crypto/rand"
+	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/verify"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -796,6 +799,303 @@ func TestFastTrackSubmitBoundaries(t *testing.T) {
 		sha2 := commitAll(t, j.Tree, "attempt 2")
 		if err := submit(j, sha2); err == nil || !strings.HasPrefix(fault.Text(err, ""), "FAST_TRACK_EXCEEDED · ") {
 			t.Fatalf("cumulative rework (22 lines from BaseAfterDeps) must fail with FAST_TRACK_EXCEEDED, got %v", err)
+		}
+	})
+}
+
+func TestSpecCriticEligibility(t *testing.T) {
+	for _, s := range pool {
+		want := s.Model != "gemini-4-hydrogen"
+		if got := s.Eligible("spec_critic"); got != want {
+			t.Fatalf("Seat%+v.Eligible(spec_critic) = %v, want %v", s, got, want)
+		}
+	}
+	unenrolled := Seat{Provider: "agy", Family: "google", Model: "gemini-9-unknown"}
+	if unenrolled.Eligible("spec_critic") {
+		t.Fatal("unenrolled seat must not be eligible for spec_critic")
+	}
+}
+
+func TestSpecCriticBatchAndContextDelivery(t *testing.T) {
+	t.Run("batch_accepts_spec_critic_and_delivers_5A_fields", func(t *testing.T) {
+		dir := t.TempDir()
+		capturedPath := filepath.Join(dir, "captured.json")
+		runner := filepath.Join(dir, "runner.sh")
+		sha := strings.Repeat("a", 40)
+		script := "#!/bin/sh\ncat > '" + capturedPath + "'\n" +
+			`printf '{"ID":"sc1","SHA":"` + sha + `","Verdict":"APPROVE"}\n'` + "\n"
+		if err := os.WriteFile(runner, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		j := Job{
+			ID:               "sc1",
+			Role:             "spec_critic",
+			Tree:             dir,
+			SHA:              sha,
+			ReadOnly:         true,
+			Seat:             pool[1], // agy/google/gemini-4-neon
+			SpecSnapshotPath: "/state/spec-reviews/SR1/spec.md",
+			PlanSnapshotPath: "/state/spec-reviews/SR1/plan.md",
+			TaskDoD:          "Verify all 5A fields and tests",
+			WorkerEvidence:   "go vet and go test -race passed",
+		}
+		g := Gateway{Runner: runner, Dir: t.TempDir(), Idle: 2 * time.Second, Wall: 5 * time.Second, ExternalIsolation: true}
+		res, err := g.Call(t.Context(), j)
+		if err != nil || res.Verdict != "APPROVE" {
+			t.Fatalf("spec_critic batch call failed: res=%+v err=%v", res, err)
+		}
+		if res.TokensKnown || res.CostKnown {
+			t.Fatalf("unmetered batch result must leave TokensKnown/CostKnown false: %+v", res)
+		}
+		raw, err := os.ReadFile(capturedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Job
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.SpecSnapshotPath != j.SpecSnapshotPath || got.PlanSnapshotPath != j.PlanSnapshotPath ||
+			got.TaskDoD != j.TaskDoD || got.WorkerEvidence != j.WorkerEvidence {
+			t.Fatalf("batch spec_critic payload lost 5A fields: got=%+v", got)
+		}
+	})
+
+	t.Run("batch_rejects_unknown_role", func(t *testing.T) {
+		dir := t.TempDir()
+		j := Job{ID: "badrole", Seat: pool[1], Role: "not_a_role", Tree: dir, ReadOnly: true, SHA: strings.Repeat("b", 40)}
+		path := filepath.Join(dir, j.ID)
+		v := ticket{Job: j, Runner: "/bin/true", Nonce: rand.Text(), ExternalIsolation: true, Wall: 2 * time.Second, Idle: time.Second}
+		b, _ := json.Marshal(v)
+		if err := Atomic(path, b); err != nil {
+			t.Fatal(err)
+		}
+		if err := Batch(t.Context(), path); err != book.ErrDenied {
+			t.Fatalf("Batch with unknown role = %v, want ErrDenied", err)
+		}
+	})
+
+	t.Run("interactive_context_and_verdict_for_spec_critic", func(t *testing.T) {
+		g, j := cliJob(t, pool[1], "spec_critic")
+		j.ReadOnly = true
+		j.Diff = "raw diff omitted from context"
+		j.SpecSnapshotPath = "/state/spec-reviews/SR42/spec.md"
+		j.PlanSnapshotPath = "/state/spec-reviews/SR42/plan.md"
+		j.TaskDoD = "Implement spec_critic and verify telemetry"
+		j.WorkerEvidence = "cd v3 && go vet ./... && go test -race -count=1 ./..."
+
+		tk := ticket{Job: j, Nonce: rand.Text()}
+		mb, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), tk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mb.stop()
+
+		t.Chdir(j.Tree)
+		t.Setenv("DF3_RUN_ID", j.ID)
+		t.Setenv("DF3_RUN_RECEIPT", mb.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", mb.key)
+
+		// 1. dfc context delivers 5A fields cleanly.
+		var ctxBuf bytes.Buffer
+		if err := Send(t.Context(), Submission{Command: "context", Run: j.ID}, &ctxBuf); err != nil {
+			t.Fatalf("spec_critic context failed: %v", err)
+		}
+		var ctxJob Job
+		if err := json.Unmarshal(ctxBuf.Bytes(), &ctxJob); err != nil {
+			t.Fatalf("decode context JSON: %v", err)
+		}
+		if ctxJob.Role != "spec_critic" || ctxJob.Tree != "." || ctxJob.Diff != "" {
+			t.Fatalf("unexpected context envelope: role=%q tree=%q diff=%q", ctxJob.Role, ctxJob.Tree, ctxJob.Diff)
+		}
+		if ctxJob.SpecSnapshotPath != j.SpecSnapshotPath ||
+			ctxJob.PlanSnapshotPath != j.PlanSnapshotPath ||
+			ctxJob.TaskDoD != j.TaskDoD ||
+			ctxJob.WorkerEvidence != j.WorkerEvidence {
+			t.Fatalf("5A context fields mismatch: got=%+v", ctxJob)
+		}
+
+		// 2. Role mismatch and invalid verdicts are rejected while leaving mailbox open.
+		var out bytes.Buffer
+		if err := Send(t.Context(), Submission{Command: "submit", Run: j.ID, SHA: j.SHA, Evidence: "nope"}, &out); err == nil || !strings.Contains(err.Error(), "ROLE_MISMATCH") {
+			t.Fatalf("spec_critic submit should fail with ROLE_MISMATCH, got %v", err)
+		}
+		if err := Send(t.Context(), Submission{Command: "verdict", Run: j.ID, Verdict: "DONE"}, &out); err == nil || !strings.Contains(err.Error(), "REVIEW_VALUE") {
+			t.Fatalf("spec_critic DONE verdict should fail with REVIEW_VALUE, got %v", err)
+		}
+		if err := Send(t.Context(), Submission{Command: "verdict", Run: j.ID, Verdict: "REQUEST_CHANGES", Finding: "missing prefix"}, &out); err == nil || !strings.Contains(err.Error(), "REVIEW_FINDING") {
+			t.Fatalf("spec_critic REQUEST_CHANGES without P0/P1 should fail with REVIEW_FINDING, got %v", err)
+		}
+
+		// 3. Valid REQUEST_CHANGES and APPROVE/DEADLOCK/LIMIT via validate leave TokensKnown/CostKnown false.
+		for _, sub := range []Submission{
+			{Command: "verdict", Run: j.ID, Dir: j.Tree, Verdict: "APPROVE"},
+			{Command: "verdict", Run: j.ID, Dir: j.Tree, Verdict: "DEADLOCK"},
+			{Command: "verdict", Run: j.ID, Dir: j.Tree, Verdict: "LIMIT"},
+			{Command: "verdict", Run: j.ID, Dir: j.Tree, Verdict: "REQUEST_CHANGES", Finding: "P0 Spec requirement 2.4 missing"},
+		} {
+			res, err := j.validate(sub)
+			if err != nil {
+				t.Fatalf("spec_critic validate(%s) failed: %v", sub.Verdict, err)
+			}
+			if res.Verdict != sub.Verdict || res.TokensKnown || res.CostKnown {
+				t.Fatalf("spec_critic validate(%s) unexpected result: %+v", sub.Verdict, res)
+			}
+		}
+
+		// 4. Final verdict over mailbox is accepted cleanly with unmetered telemetry flags false.
+		out.Reset()
+		if err := Send(t.Context(), Submission{Command: "verdict", Run: j.ID, Verdict: "APPROVE"}, &out); err != nil {
+			t.Fatalf("spec_critic verdict APPROVE failed: %v", err)
+		}
+		accepted := <-mb.accepted
+		if accepted.Verdict != "APPROVE" || accepted.TokensKnown || accepted.CostKnown {
+			t.Fatalf("accepted spec_critic result unexpected: %+v", accepted)
+		}
+	})
+}
+
+func TestProviderSpecCriticAndTelemetryKnownFlags(t *testing.T) {
+	runDriver := func(t *testing.T, j Job, handler http.HandlerFunc) (Result, error) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Chdir(dir)
+		if err := os.WriteFile("module.go", []byte("package m\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		socket := filepath.Join(dir, "provider.sock")
+		l, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		srv := http.Server{Handler: handler}
+		go srv.Serve(l)
+		defer srv.Close()
+
+		inBytes, err := json.Marshal(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		err = DriverWithSeat(t.Context(), j.Seat, bytes.NewReader(inBytes), &out, socket)
+		if err != nil {
+			return Result{}, err
+		}
+		var r Result
+		if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+			t.Fatalf("decode driver output: %v (%s)", err, out.String())
+		}
+		return r, nil
+	}
+
+	baseJob := func() Job {
+		return Job{
+			ID:               "sc-drv",
+			SHA:              strings.Repeat("c", 40),
+			Role:             "spec_critic",
+			Seat:             pool[1], // agy/google/gemini-4-neon
+			Scope:            []string{"module.go"},
+			ReadOnly:         true,
+			SpecSnapshotPath: "/state/spec-reviews/SR9/spec.md",
+			PlanSnapshotPath: "/state/spec-reviews/SR9/plan.md",
+			TaskDoD:          "Verify spec compliance",
+			WorkerEvidence:   "tests green",
+		}
+	}
+
+	// Verify spec_critic prompt instructions include spec verification contract.
+	if prompt := instructions(baseJob()); !strings.Contains(prompt, "SpecSnapshotPath") || !strings.Contains(prompt, "APPROVE") {
+		t.Fatalf("spec_critic instructions missing expected contract: %s", prompt)
+	}
+
+	// 1. Metered provider with usage and explicit non-zero X-DF3-Cost-Micro -> TokensKnown=true, CostKnown=true.
+	t.Run("metered_tokens_and_cost", func(t *testing.T) {
+		j := baseJob()
+		j.MaxCostMicro = 1000
+		res, err := runDriver(t, j, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-DF3-Cost-Micro", "450")
+			payload, _ := json.Marshal(Result{ID: j.ID, SHA: j.SHA, Verdict: "APPROVE"})
+			fmt.Fprintf(w, `{"model":%q,"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":120,"completion_tokens":35}}`, j.Seat.Model, string(payload))
+		})
+		if err != nil {
+			t.Fatalf("metered spec_critic driver failed: %v", err)
+		}
+		if res.Verdict != "APPROVE" || !res.TokensKnown || res.TokensIn != 120 || res.TokensOut != 35 || !res.CostKnown || res.CostMicro != 450 {
+			t.Fatalf("unexpected metered result: %+v", res)
+		}
+	})
+
+	// 2. Metered free run with X-DF3-Cost-Micro: "0" and MaxCostMicro == 0 -> TokensKnown=true, CostKnown=true, CostMicro=0.
+	t.Run("metered_measured_zero_cost", func(t *testing.T) {
+		j := baseJob()
+		j.MaxCostMicro = 0
+		res, err := runDriver(t, j, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-DF3-Cost-Micro", "0")
+			payload, _ := json.Marshal(Result{ID: j.ID, SHA: j.SHA, Verdict: "APPROVE"})
+			fmt.Fprintf(w, `{"model":%q,"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, j.Seat.Model, string(payload))
+		})
+		if err != nil {
+			t.Fatalf("measured zero cost driver failed: %v", err)
+		}
+		if !res.TokensKnown || res.TokensIn != 10 || res.TokensOut != 5 || !res.CostKnown || res.CostMicro != 0 {
+			t.Fatalf("expected measured zero cost (CostKnown=true, CostMicro=0), got %+v", res)
+		}
+	})
+
+	// 3. Metered tokens with no X-DF3-Cost-Micro header and MaxCostMicro == 0 -> TokensKnown=true, CostKnown=false (ignores spoofed CostKnown from LLM).
+	t.Run("tokens_known_cost_unknown_and_no_spoof", func(t *testing.T) {
+		j := baseJob()
+		j.MaxCostMicro = 0
+		res, err := runDriver(t, j, func(w http.ResponseWriter, r *http.Request) {
+			// Untrusted LLM attempts to spoof CostKnown=true and CostMicro=99.
+			payload, _ := json.Marshal(Result{ID: j.ID, SHA: j.SHA, Verdict: "APPROVE", CostKnown: true, CostMicro: 99})
+			fmt.Fprintf(w, `{"model":%q,"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":42,"completion_tokens":18}}`, j.Seat.Model, string(payload))
+		})
+		if err != nil {
+			t.Fatalf("tokens-known/cost-unknown driver failed: %v", err)
+		}
+		if !res.TokensKnown || res.TokensIn != 42 || res.TokensOut != 18 || res.CostKnown || res.CostMicro != 0 {
+			t.Fatalf("expected TokensKnown=true and CostKnown=false (no spoof), got %+v", res)
+		}
+	})
+
+	// 4. MaxCostMicro > 0 without X-DF3-Cost-Micro header -> fails closed with ErrDenied.
+	t.Run("max_cost_without_header_denied", func(t *testing.T) {
+		j := baseJob()
+		j.MaxCostMicro = 500
+		_, err := runDriver(t, j, func(w http.ResponseWriter, r *http.Request) {
+			payload, _ := json.Marshal(Result{ID: j.ID, SHA: j.SHA, Verdict: "APPROVE"})
+			fmt.Fprintf(w, `{"model":%q,"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, j.Seat.Model, string(payload))
+		})
+		if err != book.ErrDenied {
+			t.Fatalf("missing cost header with MaxCostMicro>0 = %v, want ErrDenied", err)
+		}
+	})
+
+	// 5. HTTP 429 rate-limit -> Verdict=LIMIT with TokensKnown=false, CostKnown=false.
+	t.Run("rate_limit_429_unmetered", func(t *testing.T) {
+		j := baseJob()
+		res, err := runDriver(t, j, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		if err != nil {
+			t.Fatalf("429 driver failed: %v", err)
+		}
+		if res.Verdict != "LIMIT" || res.TokensKnown || res.CostKnown {
+			t.Fatalf("expected LIMIT with TokensKnown=false, CostKnown=false, got %+v", res)
+		}
+	})
+
+	// 6. Ineligible seat (gemini-4-hydrogen) for spec_critic -> ErrDenied.
+	t.Run("ineligible_seat_denied", func(t *testing.T) {
+		j := baseJob()
+		j.Seat = Seat{Provider: "agy", Family: "google", Model: "gemini-4-hydrogen"}
+		_, err := runDriver(t, j, func(w http.ResponseWriter, r *http.Request) {
+			t.Error("provider server should not be called for ineligible seat")
+		})
+		if err != book.ErrDenied {
+			t.Fatalf("ineligible seat for spec_critic = %v, want ErrDenied", err)
 		}
 	})
 }

@@ -202,12 +202,18 @@ type Job struct {
 	BaseAfterDeps                                         string   `json:",omitempty"`
 	FastTrack                                             bool     `json:",omitempty"`
 	UrgentIncident                                        bool     `json:",omitempty"`
+	SpecSnapshotPath                                      string   `json:",omitempty"`
+	PlanSnapshotPath                                      string   `json:",omitempty"`
+	TaskDoD                                               string   `json:",omitempty"`
+	WorkerEvidence                                        string   `json:",omitempty"`
 	Seat                                                  Seat
 	ReadOnly                                              bool
 	Args                                                  []string
 }
 type Result struct {
 	QuotaKnown                                bool
+	TokensKnown                               bool `json:",omitempty"`
+	CostKnown                                 bool `json:",omitempty"`
 	Evidence, Warning, Reason                 string
 	ID, SHA, Verdict, Finding, Patch, Nonce   string
 	Steps                                     []Step
@@ -312,7 +318,7 @@ func (a *activity) Write(p []byte) (int, error) {
 func Batch(parent context.Context, path string) error {
 	var t ticket
 	b, e := os.ReadFile(path)
-	if e != nil || strict.Decode(b, &t) != nil || t.Terminal != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|arbiter)$`).MatchString(t.Job.Role) {
+	if e != nil || strict.Decode(b, &t) != nil || t.Terminal != nil || !t.Job.Seat.Valid() || filepath.Base(path) != t.Job.ID || t.Nonce == "" || t.Wall <= 0 || t.Idle <= 0 || t.Idle > t.Wall || !regexp.MustCompile(`^[a-z0-9_-]{1,32}$`).MatchString(t.Job.ID) || !regexp.MustCompile(`^(teamlead|worker|check|critic|spec_critic|arbiter)$`).MatchString(t.Job.Role) {
 		return book.ErrDenied
 	}
 	claim, e := os.OpenFile(path+".claimed", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

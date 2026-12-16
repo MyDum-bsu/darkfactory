@@ -55,6 +55,8 @@ func instructions(j Job) string {
 		contract += `Verdict DONE. Steps is a nonempty ordered array of {Title,Priority (1..5),Field (brownfield, bluefield, greenfield),Stack (existing project language),new_service (true only for new services),Model (one supplied worker seat object),Deps (earlier zero-based indexes)}. Only new services require go, rust, react19 or a documented ML_DSP_EXCEPTION.`
 	case "worker":
 		contract += `Verdict DONE. Patch is a unified Git diff against the given files with a/ and b/ prefixes. Correct prior findings. Only omit Patch for a clean integration requiring no edits.`
+	case "spec_critic":
+		contract += `Independently verify SHA, diff, checks, SpecSnapshotPath, PlanSnapshotPath, TaskDoD and WorkerEvidence against pre-release specification requirements. Verdict APPROVE only with adequate proof; otherwise REQUEST_CHANGES and Finding with precise P0/P1, or DEADLOCK for unresolved disagreement. Never produce a patch.`
 	case "critic", "arbiter":
 		contract += `Independently review SHA, diff and checks. Verdict APPROVE only with adequate proof; otherwise REQUEST_CHANGES and Finding with precise P0/P1, or DEADLOCK for unresolved disagreement. Never produce a patch.`
 	}
@@ -196,12 +198,15 @@ func DriverWithSeat(ctx context.Context, seat Seat, in io.Reader, out io.Writer,
 	}
 	r.TokensIn = v.Usage.In
 	r.TokensOut = v.Usage.Out
+	r.TokensKnown = true
 	r.CostMicro = 0
+	r.CostKnown = false
 	if cost := resp.Header.Get("X-DF3-Cost-Micro"); cost != "" || j.MaxCostMicro > 0 {
 		r.CostMicro, e = strconv.Atoi(cost)
 		if e != nil || r.CostMicro < 0 || r.CostMicro > j.MaxCostMicro {
 			return book.ErrDenied
 		}
+		r.CostKnown = true
 	}
 	headers := map[string]string{}
 	for k := range resp.Header {

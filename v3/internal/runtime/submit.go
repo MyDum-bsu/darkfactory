@@ -128,7 +128,7 @@ func (j Job) validate(v Submission) (Result, error) {
 		}
 		r.Verdict = "DONE"
 		r.SHA = v.SHA
-	case v.Command == "verdict" && (j.Role == "critic" || j.Role == "arbiter"):
+	case v.Command == "verdict" && (j.Role == "critic" || j.Role == "spec_critic" || j.Role == "arbiter"):
 		switch v.Verdict {
 		case "APPROVE", "DEADLOCK":
 		case "REQUEST_CHANGES":
