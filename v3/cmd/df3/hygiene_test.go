@@ -422,6 +422,16 @@ func TestHygieneCheckWrapperScript(t *testing.T) {
 	if st.Mode()&0o111 == 0 {
 		t.Fatalf("wrapper script must be executable, mode=%o", st.Mode())
 	}
+	repoRoot := filepath.Join("..", "..", "..")
+	if inside, err := runtime.Git(repoRoot, "rev-parse", "--is-inside-work-tree"); err == nil && strings.TrimSpace(inside) == "true" {
+		out, err := runtime.Git(repoRoot, "ls-files", "-s", "--", "v3/ops/cutover/hygiene-check.sh")
+		if err != nil {
+			t.Fatalf("git ls-files wrapper script: %v", err)
+		}
+		if fields := strings.Fields(out); len(fields) == 0 || fields[0] != "100755" {
+			t.Fatalf("wrapper script git mode must be 100755, got %q", out)
+		}
+	}
 	if out, err := exec.Command("bash", "-n", script).CombinedOutput(); err != nil {
 		t.Fatalf("bash -n failed: %v\n%s", err, string(out))
 	}

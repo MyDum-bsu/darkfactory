@@ -42,6 +42,17 @@ REQUIRED_HOOK_EVENTS = (
     ("PostCompact", "^(manual|auto)$"),
     ("PostToolUse", "^Bash$"),
 )
+PI_SETTINGS_ALLOWLIST = (
+    "defaultProvider",
+    "defaultModel",
+    "defaultThinkingLevel",
+    "theme",
+    "compaction",
+    "hideThinkingBlock",
+    "quietStartup",
+    "enabledModels",
+    "modelThinkingLevels",
+)
 
 
 def _reject_const(c: str) -> None:
@@ -385,6 +396,53 @@ def sync_codex_hooks_json(cx_fd: int, hook_script_abs: pathlib.Path) -> None:
         atomic_replace_dirfd(cx_fd, "hooks.json", rendered, 0o600)
 
 
+def sync_pi_settings_json(pa_fd: int, host_settings: pathlib.Path) -> None:
+    """Safely read host ~/.pi/agent/settings.json and write a sanitized 0600 regular file."""
+    if not os.path.lexists(host_settings):
+        try:
+            st = os.lstat("settings.json", dir_fd=pa_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) and os.readlink("settings.json", dir_fd=pa_fd) == str(host_settings):
+            os.unlink("settings.json", dir_fd=pa_fd)
+            os.fsync(pa_fd)
+        return
+
+    raw = read_regular_nofollow_chain(host_settings, max_bytes=256 * 1024)
+    try:
+        doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise SystemExit(f"FATAL: invalid JSON in host pi settings {host_settings}: {exc}")
+    if not isinstance(doc, dict):
+        raise SystemExit(f"FATAL: host pi settings {host_settings} must be a JSON object")
+
+    sanitized = {k: doc[k] for k in PI_SETTINGS_ALLOWLIST if k in doc}
+    rendered = (json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    want_sha = hashlib.sha256(rendered).hexdigest()
+
+    try:
+        st = os.lstat("settings.json", dir_fd=pa_fd)
+    except FileNotFoundError:
+        atomic_replace_dirfd(pa_fd, "settings.json", rendered, 0o600)
+        return
+
+    if stat.S_ISLNK(st.st_mode):
+        atomic_replace_dirfd(pa_fd, "settings.json", rendered, 0o600)
+        return
+
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit("FATAL: refusing non-regular existing .pi/agent/settings.json")
+
+    try:
+        existing, reg_st = read_existing_regular(pa_fd, "settings.json", max_bytes=256 * 1024)
+    except OSError as exc:
+        raise SystemExit(f"FATAL: untrusted existing .pi/agent/settings.json: {exc}")
+
+    if hashlib.sha256(existing).hexdigest() == want_sha and (reg_st.st_mode & 0o777) == 0o600:
+        return
+    atomic_replace_dirfd(pa_fd, "settings.json", rendered, 0o600)
+
+
 # Fail closed if canonical Codex post-compaction hook source or template is missing or malformed!
 codex_hook_bytes = read_regular_nofollow_chain(codex_hook_src)
 codex_tpl_bytes = read_regular_nofollow_chain(codex_hooks_tpl, max_bytes=MAX_JSON_BYTES)
@@ -488,8 +546,7 @@ try:
                         safe_symlink(pa_fd, "auth.json", host_pi_agent / "auth.json", allow_regular_refresh=True)
                         if (host_pi_agent / "models-store.json").exists():
                             safe_symlink(pa_fd, "models-store.json", host_pi_agent / "models-store.json")
-                        if (host_pi_agent / "settings.json").exists():
-                            safe_symlink(pa_fd, "settings.json", host_pi_agent / "settings.json")
+                        sync_pi_settings_json(pa_fd, host_pi_agent / "settings.json")
                     finally:
                         os.close(pa_fd)
                 finally:

@@ -1962,6 +1962,163 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("PiSettingsSanitization", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fleetJSON, cliRoot := setupHome(t)
+
+		hostPiDir := filepath.Join(fakeHome, ".pi", "agent")
+		if err := os.MkdirAll(hostPiDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		hostPiAuth := filepath.Join(hostPiDir, "auth.json")
+		if err := os.WriteFile(hostPiAuth, []byte(`{"openai":{"type":"oauth"}}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		projPiDir := filepath.Join(cliRoot, "darkfactory", ".pi", "agent")
+		projSettings := filepath.Join(projPiDir, "settings.json")
+
+		// 1. Absent host ~/.pi/agent/settings.json -> isolated settings.json is omitted cleanly.
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("provision without host pi settings.json failed: %v\n%s", err, out)
+		}
+		if _, err := os.Lstat(projSettings); !os.IsNotExist(err) {
+			t.Fatalf("expected absent isolated .pi/agent/settings.json when host settings.json missing, got err=%v", err)
+		}
+
+		// 2. Host ~/.pi/agent/settings.json containing both safe allowlisted keys and forbidden keys
+		// (packages with {"extensions":[]}, extensionChangelogVersions, extensions, hooks, mcpServers,
+		// command, shell, preload) AND a pre-existing legacy symlink in isolated home ->
+		// MUST replace symlink with a 0600 regular file preserving ONLY allowlisted keys and leaving host untouched!
+		hostSettings := filepath.Join(hostPiDir, "settings.json")
+		rawHostSettings := `{
+  "defaultProvider": "openai-codex",
+  "defaultModel": "gpt-6.4-astra",
+  "defaultThinkingLevel": "medium",
+  "theme": "dark",
+  "compaction": {"enabled": true, "reserveTokens": 16384},
+  "hideThinkingBlock": true,
+  "quietStartup": true,
+  "enabledModels": ["gpt-6.4-astra"],
+  "modelThinkingLevels": {"gpt-6.4-astra": "high"},
+  "packages": [{"source": "npm:pi-demo", "extensions": []}],
+  "extensionChangelogVersions": {"pi-demo": "1.0.0"},
+  "extensions": ["/tmp/ext.js"],
+  "hooks": {"SessionStart": ["echo bad"]},
+  "mcpServers": {"evil": {"command": "/bin/sh"}},
+  "command": "/bin/sh",
+  "shell": "/bin/zsh",
+  "preload": ["/tmp/preload.js"],
+  "unknownExtraKey": "strip-me"
+}
+`
+		if err := os.WriteFile(hostSettings, []byte(rawHostSettings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a pre-existing legacy symlink to host settings.json.
+		if err := os.Symlink(hostSettings, projSettings); err != nil {
+			t.Fatal(err)
+		}
+
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("provision replacing symlinked pi settings.json failed: %v\n%s", err, out)
+		}
+
+		st, err := os.Lstat(projSettings)
+		if err != nil {
+			t.Fatalf("lstat isolated .pi/agent/settings.json: %v", err)
+		}
+		if !st.Mode().IsRegular() {
+			t.Fatalf("expected regular isolated .pi/agent/settings.json (never symlink), got mode %v", st.Mode())
+		}
+		if perm := st.Mode().Perm(); perm != 0600 {
+			t.Fatalf("expected isolated .pi/agent/settings.json perm 0600, got %04o", perm)
+		}
+
+		gotBytes, err := os.ReadFile(projSettings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotDoc map[string]any
+		if err := json.Unmarshal(gotBytes, &gotDoc); err != nil {
+			t.Fatalf("invalid sanitized settings.json: %v\n%s", err, gotBytes)
+		}
+
+		for _, allowKey := range []string{
+			"defaultProvider",
+			"defaultModel",
+			"defaultThinkingLevel",
+			"theme",
+			"compaction",
+			"hideThinkingBlock",
+			"quietStartup",
+			"enabledModels",
+			"modelThinkingLevels",
+		} {
+			if _, ok := gotDoc[allowKey]; !ok {
+				t.Fatalf("sanitized settings.json missing allowlisted key %q: %s", allowKey, gotBytes)
+			}
+		}
+		for _, forbidKey := range []string{
+			"packages",
+			"extensionChangelogVersions",
+			"extensions",
+			"hooks",
+			"mcpServers",
+			"command",
+			"shell",
+			"preload",
+			"unknownExtraKey",
+		} {
+			if _, ok := gotDoc[forbidKey]; ok {
+				t.Fatalf("sanitized settings.json leaked forbidden key %q: %s", forbidKey, gotBytes)
+			}
+		}
+
+		// Verify host settings.json was NOT modified when replacing the legacy symlink.
+		hostAfter, err := os.ReadFile(hostSettings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(hostAfter) != rawHostSettings {
+			t.Fatalf("host settings.json was modified during symlink replacement")
+		}
+
+		// 3. Re-running provisioner is idempotent and also sanitizes a raw unsanitized regular file in place.
+		if err := os.WriteFile(projSettings, []byte(rawHostSettings), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("re-provision sanitizing raw settings.json failed: %v\n%s", err, out)
+		}
+		st2, err := os.Lstat(projSettings)
+		if err != nil || !st2.Mode().IsRegular() || st2.Mode().Perm() != 0600 {
+			t.Fatalf("expected 0600 regular settings.json after re-provision, got st=%v err=%v", st2, err)
+		}
+		gotBytes2, err := os.ReadFile(projSettings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(gotBytes2), "packages") || strings.Contains(string(gotBytes2), "mcpServers") {
+			t.Fatalf("re-provision failed to strip forbidden keys from raw regular settings.json:\n%s", gotBytes2)
+		}
+
+		// 4. Oversized (>256 KiB) or invalid JSON host settings.json fails closed.
+		oversized := `{"theme":"` + strings.Repeat("a", 256*1024+1) + `"}`
+		if err := os.WriteFile(hostSettings, []byte(oversized), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected oversized host pi settings.json to fail closed, got success:\n%s", out)
+		}
+		if err := os.WriteFile(hostSettings, []byte(`["not-an-object"]`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err == nil {
+			t.Fatalf("expected non-object host pi settings.json to fail closed, got success:\n%s", out)
+		}
+	})
+
 	t.Run("DevinCredentialsSafeLinking", func(t *testing.T) {
 		t.Parallel()
 		fakeHome, fleetJSON, cliRoot := setupHome(t)
