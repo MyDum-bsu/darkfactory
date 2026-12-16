@@ -430,7 +430,7 @@ func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 		t.Fatalf("expected pi-codex --sandbox bwrap-ro --ro-bind-extra, got %v", argvOpenAI)
 	}
 
-	// 2. Devin/Anthropic and Google (agy) use controller bwrap --ro-bind wrapper.
+	// 2. Devin/Anthropic and Google (agy) use minimal-mount controller bwrap wrapper (NEVER --ro-bind / /).
 	for _, seat := range []runtime.Seat{
 		{Provider: "devin", Family: "devin", Model: "swe-2.1"},
 		{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
@@ -450,9 +450,54 @@ func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 			t.Fatalf("BuildSandboxArgv(%+v) failed: %v", seat, err)
 		}
 		joined := strings.Join(argv, " ")
-		if argv[0] != "bwrap" || !strings.Contains(joined, "--ro-bind "+repo+" "+repo) || !strings.Contains(joined, "--ro-bind "+transcript+" "+transcript) || !strings.Contains(joined, "--tmpfs /tmp") {
-			t.Fatalf("expected bwrap --ro-bind sandbox for %+v, got %v", seat, argv)
+		if argv[0] != "bwrap" ||
+			!strings.Contains(joined, "--clearenv") ||
+			!strings.Contains(joined, "--unshare-ipc") ||
+			!strings.Contains(joined, "--unshare-pid") ||
+			!strings.Contains(joined, "--unshare-uts") ||
+			!strings.Contains(joined, "--ro-bind /usr /usr") ||
+			!strings.Contains(joined, "--symlink usr/bin /bin") ||
+			!strings.Contains(joined, "--tmpfs /tmp") ||
+			!strings.Contains(joined, "--dir /tmp/sandbox-home") ||
+			!strings.Contains(joined, "--setenv HOME /tmp/sandbox-home") ||
+			!strings.Contains(joined, "--ro-bind "+repo+" "+repo) ||
+			!strings.Contains(joined, "--ro-bind "+transcript+" "+transcript) ||
+			!strings.Contains(joined, "--ro-bind "+promptFile+" "+promptFile) ||
+			!strings.Contains(joined, "--bind "+tmpOut+" "+tmpOut) {
+			t.Fatalf("expected minimal-mount bwrap sandbox for %+v, got %v", seat, argv)
 		}
+		if strings.Contains(joined, "--ro-bind / /") || strings.Contains(joined, "--ro-bind /etc /etc") {
+			t.Fatalf("FORBIDDEN full host root or full /etc mount in bwrap argv for %+v: %v", seat, argv)
+		}
+		// Ensure ONLY tmpOut is mounted writable (--bind); tmpHome must live in ephemeral /tmp tmpfs.
+		bindCount := 0
+		for i := 0; i < len(argv)-2; i++ {
+			if argv[i] == "--bind" {
+				bindCount++
+				if argv[i+1] != tmpOut || argv[i+2] != tmpOut {
+					t.Fatalf("unexpected writable --bind %s %s (only tmpOut=%s allowed)", argv[i+1], argv[i+2], tmpOut)
+				}
+			}
+		}
+		if bindCount != 1 {
+			t.Fatalf("expected exactly 1 writable --bind (tmpOut), got %d in %v", bindCount, argv)
+		}
+	}
+
+	// 2b. Fail-closed path guards reject host root, sensitive secret paths, overlapping out dir, and symlinks.
+	badTranscriptLink := filepath.Join(stage, "link-transcript.jsonl")
+	_ = os.WriteFile(transcript, []byte("{}\n"), 0600)
+	_ = os.Symlink(transcript, badTranscriptLink)
+	for _, bad := range []SandboxSpec{
+		{Seat: runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, Repo: "/", StagedTranscript: transcript, TmpHome: tmpHome, SkipBinLookup: true},
+		{Seat: runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, Repo: repo, StagedTranscript: filepath.Join(stage, ".ssh", "id_rsa"), TmpHome: tmpHome, SkipBinLookup: true},
+		{Seat: runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, Repo: repo, StagedTranscript: "/var/lib/df3/book.db", TmpHome: tmpHome, SkipBinLookup: true},
+		{Seat: runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, Repo: repo, StagedTranscript: filepath.Join(stage, ".config", "df3", "fleet-prod.yaml"), TmpHome: tmpHome, SkipBinLookup: true},
+		{Seat: runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, Repo: repo, StagedTranscript: badTranscriptLink, TmpHome: tmpHome, SkipBinLookup: true},
+		{Seat: runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, Repo: repo, StagedTranscript: transcript, TmpHome: tmpHome, TmpOutDir: filepath.Join(repo, "sub"), SkipBinLookup: true},
+	} {
+		_, badErr := BuildSandboxArgv(bad)
+		assertFaultCode(t, badErr, "SANDBOX_PATHS")
 	}
 
 	// 3. Missing bwrap binary fails closed SANDBOX_UNAVAILABLE.
@@ -511,6 +556,101 @@ func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 	// 5. Negative visibility test: missing/invalid SpaceID fails closed.
 	_, err = BuildHerdrRunParams("", "darkfactory", "case1", "run1", repo, "", "tab", []string{"bwrap"}, nil)
 	assertFaultCode(t, err, "HERDR_SPACE_MISSING")
+}
+
+func TestBwrapMinimalMountIsolationRealOS(t *testing.T) {
+	bwrapPath, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("bwrap not installed on host")
+	}
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	stage := filepath.Join(root, "stage")
+	outsideDir := filepath.Join(root, "host-outside")
+	tmpHome := filepath.Join(stage, "home")
+	tmpOut := filepath.Join(stage, "out")
+	for _, d := range []string{repo, stage, outsideDir, tmpHome, tmpOut} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	specFile := filepath.Join(repo, "spec.md")
+	if err := os.WriteFile(specFile, []byte("# Spec Content\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(stage, "transcript_full.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"step_index":1}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	promptFile := filepath.Join(stage, "prompt.txt")
+	if err := os.WriteFile(promptFile, []byte("blind prompt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canaryHostFile := filepath.Join(outsideDir, "canary-host.txt")
+	if err := os.WriteFile(canaryHostFile, []byte("OUTSIDE_SANDBOX_CANARY\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(tmpOut, "verdict.json")
+
+	argv, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		TmpOutDir:        tmpOut,
+		OutFile:          outFile,
+		PromptText:       "review",
+		BwrapBin:         bwrapPath,
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSandboxArgv failed: %v", err)
+	}
+
+	// Replace inner adapter command after "--" with a shell probe verifying OS isolation.
+	sep := slices.Index(argv, "--")
+	if sep < 0 {
+		t.Fatalf("missing -- separator in bwrap argv: %v", argv)
+	}
+	probeScript := fmt.Sprintf(`set -eu
+# 1. Host files outside mounts and full /etc must NOT be visible.
+test ! -e %q
+test ! -e /etc/shadow
+# 2. Host canary env must be stripped by --clearenv.
+test -z "${DF3_TEST_CANARY_ENV:-}"
+# 3. HOME is isolated inside ephemeral /tmp/sandbox-home.
+test "$HOME" = "/tmp/sandbox-home"
+echo ephemeral > "$HOME/scratch.txt"
+# 4. Repo is readable but strictly read-only.
+grep -q "Spec Content" %q
+if touch %q 2>/dev/null; then exit 11; fi
+# 5. Staged transcript and prompt are readable but strictly read-only.
+grep -q "step_index" %q
+if sh -c 'echo x >> "$1"' _ %q 2>/dev/null; then exit 12; fi
+grep -q "blind prompt" %q
+if sh -c 'echo x >> "$1"' _ %q 2>/dev/null; then exit 13; fi
+# 6. Staged out dir IS writable.
+echo '{"status":"pass","summary":"ok"}' > %q
+`, canaryHostFile, specFile, filepath.Join(repo, "evil.txt"), transcript, transcript, promptFile, promptFile, outFile)
+
+	cmdArgs := append(slices.Clone(argv[1:sep+1]), "/bin/sh", "-c", probeScript)
+	cmd := exec.Command(bwrapPath, cmdArgs...)
+	cmd.Env = append(os.Environ(), "DF3_TEST_CANARY_ENV=must_be_cleared")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real bwrap isolation probe failed: %v\noutput:\n%s", err, string(out))
+	}
+
+	// Verify verdict was written to staged out dir and tmpHome on host received zero writeback.
+	gotOut, err := os.ReadFile(outFile)
+	if err != nil || !strings.Contains(string(gotOut), `"status":"pass"`) {
+		t.Fatalf("expected verdict.json in tmpOut, err=%v got=%q", err, string(gotOut))
+	}
+	if _, err := os.Stat(filepath.Join(tmpHome, "scratch.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero host writeback to tmpHome, but scratch.txt appeared")
+	}
 }
 
 func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {

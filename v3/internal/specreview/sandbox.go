@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -177,16 +178,229 @@ type SandboxSpec struct {
 	SkipBinLookup    bool // for pure unit tests asserting argv structure
 }
 
+var nodeModulesPkgRe = regexp.MustCompile(`^(.*/node_modules/(?:@[^/]+/[^/]+|[^/]+))/`)
+
+func validateSandboxPathBasic(p string) error {
+	if strings.TrimSpace(p) == "" || !filepath.IsAbs(p) {
+		return fault.New("SANDBOX_PATHS", "Sandbox paths must be non-empty absolute paths")
+	}
+	if strings.ContainsAny(p, "\n\r\x00") {
+		return fault.New("SANDBOX_PATHS", "Sandbox path contains forbidden control characters")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fault.New("SANDBOX_PATHS", "Sandbox path must not contain parent traversal segments")
+		}
+	}
+	return nil
+}
+
+func isSensitiveHostPath(p string) bool {
+	c := filepath.Clean(p)
+	lc := strings.ToLower(c)
+	base := strings.ToLower(filepath.Base(c))
+	if lc == "/etc/shadow" || lc == "/etc/gshadow" || lc == "/etc/hilbert" || strings.HasPrefix(lc, "/etc/hilbert/") {
+		return true
+	}
+	if lc == "/.ssh" || strings.Contains(lc, "/.ssh/") || strings.HasSuffix(lc, "/.ssh") {
+		return true
+	}
+	if base == ".env" || strings.HasSuffix(base, ".env") || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	if strings.Contains(lc, "token") {
+		return true
+	}
+	if base == "book.db" || strings.HasPrefix(base, "book.db-") {
+		return true
+	}
+	if strings.Contains(lc, "/.config/df3/") || strings.HasSuffix(lc, "/.config/df3") {
+		return true
+	}
+	return false
+}
+
+func validateExtraROFile(p string) error {
+	if err := validateSandboxPathBasic(p); err != nil {
+		return err
+	}
+	if isSensitiveHostPath(p) {
+		return fault.New("SANDBOX_PATHS", "Refused sensitive host path in read-only sandbox mount")
+	}
+	if fi, err := os.Lstat(p); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fault.New("SANDBOX_PATHS", "Refused symlink in staged read-only sandbox mount")
+		}
+		if fi.IsDir() {
+			return fault.New("SANDBOX_PATHS", "Staged read-only sandbox mount must be a regular file")
+		}
+		if realP, err := filepath.EvalSymlinks(p); err == nil && isSensitiveHostPath(realP) {
+			return fault.New("SANDBOX_PATHS", "Refused sensitive resolved host path in read-only sandbox mount")
+		}
+	}
+	return nil
+}
+
+func hostHomePaths() (string, string) {
+	h, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(h) == "" {
+		return "", ""
+	}
+	cleanH := filepath.Clean(h)
+	realH := cleanH
+	if r, err := filepath.EvalSymlinks(cleanH); err == nil {
+		realH = r
+	}
+	return cleanH, realH
+}
+
+func isHostRootOrHome(p, hostHome, hostHomeReal string) bool {
+	c := filepath.Clean(p)
+	if c == "/" {
+		return true
+	}
+	if hostHome != "" && c == hostHome {
+		return true
+	}
+	if hostHomeReal != "" && c == hostHomeReal {
+		return true
+	}
+	return false
+}
+
+func mountGitWorktreeRO(repoReal, hostHome, hostHomeReal string, addRO func(string, string)) {
+	dotGit := filepath.Join(repoReal, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return
+	}
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return
+	}
+	line := strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0])
+	if !strings.HasPrefix(line, "gitdir: ") {
+		return
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir: "))
+	if gitDir == "" {
+		return
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoReal, gitDir)
+	}
+	gitDirReal, err := filepath.EvalSymlinks(gitDir)
+	if err != nil {
+		return
+	}
+	if st, err := os.Stat(gitDirReal); err != nil || !st.IsDir() || isHostRootOrHome(gitDirReal, hostHome, hostHomeReal) || isSensitiveHostPath(gitDirReal) {
+		return
+	}
+	addRO(gitDirReal, gitDirReal)
+
+	commonRaw, err := os.ReadFile(filepath.Join(gitDirReal, "commondir"))
+	if err != nil {
+		return
+	}
+	commonDir := strings.TrimSpace(strings.SplitN(string(commonRaw), "\n", 2)[0])
+	if commonDir == "" {
+		return
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(gitDirReal, commonDir)
+	}
+	commonReal, err := filepath.EvalSymlinks(commonDir)
+	if err != nil {
+		return
+	}
+	if st, err := os.Stat(commonReal); err != nil || !st.IsDir() || isHostRootOrHome(commonReal, hostHome, hostHomeReal) || isSensitiveHostPath(commonReal) {
+		return
+	}
+	addRO(commonReal, commonReal)
+}
+
+func mountBinaryRO(binPath, hostHome, hostHomeReal string, addRO func(string, string), addSymlink func(string, string)) string {
+	binClean := filepath.Clean(binPath)
+	binReal := binClean
+	if r, err := filepath.EvalSymlinks(binClean); err == nil {
+		binReal = r
+	}
+	pkgDir := ""
+	if !strings.HasPrefix(binReal, "/usr/") {
+		if m := nodeModulesPkgRe.FindStringSubmatch(binReal); len(m) == 2 {
+			cand := filepath.Clean(m[1])
+			if st, err := os.Stat(cand); err == nil && st.IsDir() && !isHostRootOrHome(cand, hostHome, hostHomeReal) && !isSensitiveHostPath(cand) {
+				pkgDir = cand
+				addRO(pkgDir, pkgDir)
+			}
+		}
+		if pkgDir == "" && !isHostRootOrHome(binReal, hostHome, hostHomeReal) && !isSensitiveHostPath(binReal) {
+			addRO(binReal, binReal)
+		}
+	}
+	if filepath.IsAbs(binClean) && !strings.HasPrefix(binClean, "/usr/") && binClean != binReal {
+		if pkgDir == "" || !strings.HasPrefix(binClean, pkgDir+"/") {
+			addSymlink(binReal, binClean)
+		}
+	}
+	return binReal
+}
+
 // BuildSandboxArgv constructs the OS-level read-only sandboxed argv for any Stage 3 seat:
-// - openai: `pi-codex --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
-// - devin/anthropic and google (agy): controller `bwrap --ro-bind` wrapper with
-//   RO repo, RO staged 0600 transcript, isolated /tmp home, and zero host writeback.
+//   - openai: `pi-codex --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
+//   - devin/anthropic and google (agy): controller minimal-mount `bwrap` wrapper
+//     (--clearenv, selective /usr + symlinks + minimal TLS/DNS /etc files, tmpfs /tmp
+//     with isolated /tmp/sandbox-home, RO repo, RO staged 0600 transcript/prompt, and
+//     writable ONLY the staged out dir — never mounting host root / or host $HOME).
 func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 	if !spec.Seat.Valid() || !spec.Seat.Eligible("spec_review") {
 		return nil, fault.New("SANDBOX_SEAT", "Seat is not eligible for spec_review")
 	}
-	if !filepath.IsAbs(spec.Repo) || !filepath.IsAbs(spec.StagedTranscript) || !filepath.IsAbs(spec.TmpHome) {
-		return nil, fault.New("SANDBOX_PATHS", "Sandbox repo, staged transcript, and isolated home must be absolute paths")
+	if err := validateSandboxPathBasic(spec.Repo); err != nil {
+		return nil, err
+	}
+	if err := validateExtraROFile(spec.StagedTranscript); err != nil {
+		return nil, err
+	}
+	if spec.StagedPrompt != "" {
+		if err := validateExtraROFile(spec.StagedPrompt); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateSandboxPathBasic(spec.TmpHome); err != nil {
+		return nil, err
+	}
+
+	hostHome, hostHomeReal := hostHomePaths()
+	repoClean := filepath.Clean(spec.Repo)
+	repoReal := repoClean
+	if r, err := filepath.EvalSymlinks(repoClean); err == nil {
+		repoReal = r
+	}
+	if isHostRootOrHome(repoClean, hostHome, hostHomeReal) || isHostRootOrHome(repoReal, hostHome, hostHomeReal) || isSensitiveHostPath(repoClean) || isSensitiveHostPath(repoReal) {
+		return nil, fault.New("SANDBOX_PATHS", "Refused unsafe sandbox repo path")
+	}
+
+	outDirClean := ""
+	if spec.TmpOutDir != "" {
+		if err := validateSandboxPathBasic(spec.TmpOutDir); err != nil {
+			return nil, err
+		}
+		outDirClean = filepath.Clean(spec.TmpOutDir)
+		outDirReal := outDirClean
+		if r, err := filepath.EvalSymlinks(outDirClean); err == nil {
+			outDirReal = r
+		}
+		for _, cand := range []string{outDirClean, outDirReal} {
+			if isHostRootOrHome(cand, hostHome, hostHomeReal) || cand == "/etc" || cand == "/usr" || isSensitiveHostPath(cand) {
+				return nil, fault.New("SANDBOX_PATHS", "Refused unsafe writable sandbox output directory")
+			}
+			if cand == repoClean || cand == repoReal ||
+				strings.HasPrefix(cand, repoClean+"/") || strings.HasPrefix(cand, repoReal+"/") ||
+				strings.HasPrefix(repoClean, cand+"/") || strings.HasPrefix(repoReal, cand+"/") {
+				return nil, fault.New("SANDBOX_PATHS", "Writable sandbox output directory must not overlap read-only repo")
+			}
+		}
 	}
 
 	if spec.Seat.Family == "openai" {
@@ -215,7 +429,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		return argv, nil
 	}
 
-	// Non-OpenAI adapters (devin, anthropic, google/agy) MUST run under controller bwrap --ro-bind.
+	// Non-OpenAI adapters (devin, anthropic, google/agy, pi) MUST run under controller minimal-mount bwrap.
 	bwrap := strings.TrimSpace(spec.BwrapBin)
 	if !spec.SkipBinLookup {
 		if bwrap == "" {
@@ -274,30 +488,111 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 
 	argv := []string{
 		bwrap,
-		"--unshare-pid",
 		"--die-with-parent",
 		"--new-session",
-		"--ro-bind", "/", "/",
-		"--dev", "/dev",
+		"--unshare-ipc",
+		"--unshare-pid",
+		"--unshare-uts",
+		"--clearenv",
+		"--ro-bind", "/usr", "/usr",
+		"--symlink", "usr/bin", "/bin",
+		"--symlink", "usr/lib", "/lib",
+		"--symlink", "usr/lib64", "/lib64",
+	}
+
+	mountedRO := map[string]bool{
+		"/usr=>/usr": true,
+	}
+	addRO := func(src, dst string) {
+		key := src + "=>" + dst
+		if mountedRO[key] {
+			return
+		}
+		mountedRO[key] = true
+		argv = append(argv, "--ro-bind", src, dst)
+	}
+	mountedSym := map[string]bool{}
+	addSymlink := func(target, linkPath string) {
+		if !filepath.IsAbs(linkPath) || linkPath == "/usr" || strings.HasPrefix(linkPath, "/usr/") {
+			return
+		}
+		if linkPath == repoReal || strings.HasPrefix(linkPath, repoReal+"/") {
+			return
+		}
+		if mountedSym[linkPath] {
+			return
+		}
+		mountedSym[linkPath] = true
+		argv = append(argv, "--symlink", target, linkPath)
+	}
+
+	// Minimal TLS/DNS files ONLY — never full /etc, /etc/shadow, /etc/gshadow, or /etc/hilbert.
+	for _, etcPath := range []string{"/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"} {
+		if _, err := os.Stat(etcPath); err == nil {
+			addRO(etcPath, etcPath)
+		}
+	}
+
+	// Ephemeral /proc, /dev, /tmp tmpfs and isolated /tmp/sandbox-home MUST precede any /tmp/* bind mounts.
+	argv = append(argv,
 		"--proc", "/proc",
+		"--dev", "/dev",
 		"--tmpfs", "/tmp",
-		"--bind", spec.TmpHome, spec.TmpHome,
-	}
-	if spec.TmpOutDir != "" {
-		argv = append(argv, "--bind", spec.TmpOutDir, spec.TmpOutDir)
-	}
-	argv = append(argv,
-		"--ro-bind", spec.Repo, spec.Repo,
-		"--ro-bind", spec.StagedTranscript, spec.StagedTranscript,
+		"--dir", "/tmp/sandbox-home",
+		"--dir", "/tmp/sandbox-home/.cache",
+		"--dir", "/tmp/sandbox-home/.config",
+		"--dir", "/tmp/sandbox-home/.local",
+		"--dir", "/tmp/sandbox-home/.local/state",
 	)
+
+	// Mount RO repository (+ RO git worktree metadata if applicable).
+	addRO(repoReal, repoReal)
+	if repoClean != repoReal {
+		addRO(repoClean, repoClean)
+	}
+	mountGitWorktreeRO(repoReal, hostHome, hostHomeReal, addRO)
+
+	// Mount RO staged 0600 transcript and prompt.
+	addRO(spec.StagedTranscript, spec.StagedTranscript)
 	if spec.StagedPrompt != "" {
-		argv = append(argv, "--ro-bind", spec.StagedPrompt, spec.StagedPrompt)
+		addRO(spec.StagedPrompt, spec.StagedPrompt)
 	}
+
+	// When executing for real, resolve the adapter binary and mount ONLY that binary (or its
+	// node_modules package dir) RO if it resides outside /usr, never exposing host $HOME.
+	if !spec.SkipBinLookup {
+		foundBin, err := exec.LookPath(inner[0])
+		if err != nil {
+			return nil, fault.New("SANDBOX_UNAVAILABLE", "Stage 3 adapter binary is unavailable: "+inner[0])
+		}
+		inner[0] = mountBinaryRO(foundBin, hostHome, hostHomeReal, addRO, addSymlink)
+	}
+
+	// Writable ONLY the staged output directory.
+	if outDirClean != "" {
+		argv = append(argv, "--bind", outDirClean, outDirClean)
+	}
+
 	argv = append(argv,
-		"--chdir", spec.Repo,
-		"--setenv", "HOME", spec.TmpHome,
-		"--",
+		"--chdir", repoClean,
+		"--setenv", "HOME", "/tmp/sandbox-home",
+		"--setenv", "XDG_CACHE_HOME", "/tmp/sandbox-home/.cache",
+		"--setenv", "XDG_CONFIG_HOME", "/tmp/sandbox-home/.config",
+		"--setenv", "XDG_STATE_HOME", "/tmp/sandbox-home/.local/state",
+		"--setenv", "TMPDIR", "/tmp",
+		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+		"--setenv", "TERM", "xterm-256color",
+		"--setenv", "LANG", "C.UTF-8",
+		"--setenv", "GIT_TERMINAL_PROMPT", "0",
+		"--setenv", "GIT_ASKPASS", "",
+		"--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+		"--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",
+		"--setenv", "GIT_NO_REPLACE_OBJECTS", "1",
 	)
+	if spec.OutFile != "" {
+		argv = append(argv, "--setenv", "DF3_SPEC_REVIEW_OUT", spec.OutFile)
+	}
+	argv = append(argv, "--")
 	argv = append(argv, inner...)
 	return argv, nil
 }
