@@ -1,0 +1,458 @@
+package book
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	SignalDecisionRevoked        = "decision_revoked"
+	SignalDecisionConsumed       = "decision_consumed"
+	DecisionRevokedSignalPrefix  = "decision_revoked:"
+	DecisionConsumedSignalPrefix = "decision_consumed:"
+
+	DefaultUrgentDecisionTTL = int64(24 * time.Hour / time.Millisecond)
+	MaxUrgentDecisionTTL     = int64(72 * time.Hour / time.Millisecond)
+)
+
+type SpecFinding struct {
+	ID               string `json:",omitempty"`
+	Category         string `json:",omitempty"`
+	ResolutionMarker string `json:",omitempty"`
+	Status           string `json:",omitempty"`
+	EvidenceRef      string `json:",omitempty"`
+}
+
+type SpecReview struct {
+	ID, CaseID, PreviousID, Project, RunID                string
+	Round                                                 int
+	SpecPath, TicketsPath, PlanPath, Profile              string   `json:",omitempty"`
+	SpecSHA256, TicketsSHA256, PlanSHA256, ManifestSHA256 string   `json:",omitempty"`
+	SessionID, LogSource, LogSHA256                       string   `json:",omitempty"`
+	LogMessageCount, LogMaxStep                           int      `json:",omitempty"`
+	AuthorFamilies                                        []string `json:",omitempty"`
+	Provider, Family, Model                               string   `json:",omitempty"`
+	ReportRelPath, ReportSHA256                           string   `json:",omitempty"`
+	Status                                                string
+	OpenFindings                                          int
+	Findings                                              []SpecFinding `json:",omitempty"`
+	Summary                                               string        `json:",omitempty"`
+	At                                                    int64
+}
+
+func DecisionRevokedSignalID(id string) string {
+	return DecisionRevokedSignalPrefix + id
+}
+
+func DecisionConsumedSignalID(id string) string {
+	return DecisionConsumedSignalPrefix + id
+}
+
+func parseSeqID(prefix, id string) (int, bool) {
+	if !strings.HasPrefix(id, prefix) {
+		return 0, false
+	}
+	suffix := strings.TrimPrefix(id, prefix)
+	if len(suffix) == 0 || suffix[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (x *Tx) nextDecisionID() string {
+	maxN := 0
+	for id := range x.Decisions {
+		if n, ok := parseSeqID("D", id); ok && n > maxN {
+			maxN = n
+		}
+	}
+	return fmt.Sprintf("D%d", maxN+1)
+}
+
+func (x *Tx) nextSpecReviewID() string {
+	maxN := 0
+	for id := range x.SpecReviews {
+		if n, ok := parseSeqID("SR", id); ok && n > maxN {
+			maxN = n
+		}
+	}
+	return fmt.Sprintf("SR%d", maxN+1)
+}
+
+func sortedSpecReviewIDs(m map[string]SpecReview) ([]string, bool) {
+	type item struct {
+		id string
+		n  int
+	}
+	items := make([]item, 0, len(m))
+	for id := range m {
+		n, ok := parseSeqID("SR", id)
+		if !ok {
+			return nil, false
+		}
+		items = append(items, item{id: id, n: n})
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		if a.n < b.n {
+			return -1
+		}
+		if a.n > b.n {
+			return 1
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.id
+	}
+	return out, true
+}
+
+func isReservedDecisionSignal(id string, sig Signal) bool {
+	return strings.HasPrefix(id, DecisionRevokedSignalPrefix) ||
+		strings.HasPrefix(id, DecisionConsumedSignalPrefix) ||
+		strings.HasPrefix(sig.ID, DecisionRevokedSignalPrefix) ||
+		strings.HasPrefix(sig.ID, DecisionConsumedSignalPrefix) ||
+		sig.Kind == SignalDecisionRevoked ||
+		sig.Kind == SignalDecisionConsumed
+}
+
+func validateReservedDecisionSignal(s State, sig Signal) bool {
+	if sig.ID == "" || s.Signals[sig.ID].ID != "" {
+		return false
+	}
+	var decID string
+	switch sig.Kind {
+	case SignalDecisionRevoked:
+		if !strings.HasPrefix(sig.ID, DecisionRevokedSignalPrefix) {
+			return false
+		}
+		decID = strings.TrimPrefix(sig.ID, DecisionRevokedSignalPrefix)
+	case SignalDecisionConsumed:
+		if !strings.HasPrefix(sig.ID, DecisionConsumedSignalPrefix) {
+			return false
+		}
+		decID = strings.TrimPrefix(sig.ID, DecisionConsumedSignalPrefix)
+	default:
+		return false
+	}
+	if decID == "" {
+		return false
+	}
+	d, ok := s.Decisions[decID]
+	if !ok || d.ID == "" || d.Actor != "owner" {
+		return false
+	}
+	return Clean(sig.Ref)
+}
+
+func validOwnerDecisionKind(kind string) bool {
+	return kind == "spec_finding" || kind == "urgent_fast_track"
+}
+
+func validOwnerDecisionOutcome(outcome string) bool {
+	return outcome == "approved" || outcome == "rejected" || outcome == "selected_option"
+}
+
+func validOwnerAuthSource(src string) bool {
+	return src == "api_tailscale" || src == "api_owner_key" || src == "cli_owner_key"
+}
+
+// DecisionStatus reports revocation, expiration, and single-use consumption
+// status for a Decision ID at timestamp now (Unix milliseconds).
+func (s State) DecisionStatus(id string, now int64) (revoked bool, expired bool, consumedBy string) {
+	if sig, ok := s.Signals[DecisionRevokedSignalID(id)]; ok && sig.ID != "" {
+		revoked = true
+	}
+	if d, ok := s.Decisions[id]; ok && d.ExpiresAt > 0 && now >= d.ExpiresAt {
+		expired = true
+	}
+	if sig, ok := s.Signals[DecisionConsumedSignalID(id)]; ok && sig.ID != "" {
+		consumedBy = sig.Ref
+	}
+	return revoked, expired, consumedBy
+}
+
+// RecordOwnerDecision validates and appends an immutable pre-task owner Decision.
+// Callers must leave d.ID empty; the transaction allocates the next D<n>.
+func (x *Tx) RecordOwnerDecision(d Decision) (Decision, error) {
+	if d.ID != "" {
+		return Decision{}, ErrDenied
+	}
+	if d.Actor != "" && d.Actor != "owner" {
+		return Decision{}, ErrDenied
+	}
+	if d.Project == "" || x.Projects[d.Project].ID == "" {
+		return Decision{}, ErrDenied
+	}
+	if !validOwnerDecisionKind(d.Kind) || !validOwnerDecisionOutcome(d.Outcome) || !validOwnerAuthSource(d.AuthSource) {
+		return Decision{}, ErrDenied
+	}
+	if !Clean(d.Ref) || !Clean(d.Reason) {
+		return Decision{}, ErrDenied
+	}
+	if d.Kind == "spec_finding" {
+		if !Clean(d.CaseID) {
+			return Decision{}, ErrDenied
+		}
+		if d.ExpiresAt != 0 && d.ExpiresAt <= x.At {
+			return Decision{}, ErrDenied
+		}
+	} else {
+		// urgent_fast_track
+		if d.CaseID != "" && !Clean(d.CaseID) {
+			return Decision{}, ErrDenied
+		}
+		if d.ExpiresAt <= x.At || d.ExpiresAt > x.At+MaxUrgentDecisionTTL {
+			return Decision{}, ErrDenied
+		}
+	}
+	if d.Outcome == "selected_option" {
+		if !Clean(d.ChoiceText) {
+			return Decision{}, ErrDenied
+		}
+	} else if d.ChoiceText != "" && !Clean(d.ChoiceText) {
+		return Decision{}, ErrDenied
+	}
+	for _, existing := range x.Decisions {
+		if existing.Project != d.Project || existing.Kind != d.Kind || existing.CaseID != d.CaseID || existing.Ref != d.Ref {
+			continue
+		}
+		revoked, expired, consumedBy := x.DecisionStatus(existing.ID, x.At)
+		if !revoked && !expired && consumedBy == "" {
+			return Decision{}, ErrDenied
+		}
+	}
+	d.ID = x.nextDecisionID()
+	d.Actor = "owner"
+	d.At = x.At
+	x.Put(d)
+	return d, nil
+}
+
+// RevokeOwnerDecision appends an immutable decision_revoked:<id> Signal for an
+// existing owner Decision without mutating the Decision record itself.
+func (x *Tx) RevokeOwnerDecision(id, reason string) error {
+	d, ok := x.Decisions[id]
+	if !ok || d.ID == "" || d.Actor != "owner" || !Clean(reason) {
+		return ErrDenied
+	}
+	sigID := DecisionRevokedSignalID(id)
+	if x.Signals[sigID].ID != "" {
+		return ErrDenied
+	}
+	x.Put(Signal{
+		ID:   sigID,
+		Kind: SignalDecisionRevoked,
+		Ref:  reason,
+		At:   x.At,
+	})
+	return nil
+}
+
+// CleanRepoRelPath validates and normalizes a repo-relative path.
+func CleanRepoRelPath(p string) (string, bool) {
+	if p == "" || strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') || strings.HasPrefix(p, "/") {
+		return "", false
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	if !Clean(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// SpecReviewCaseID computes the canonical deterministic CaseID for (project, clean(specPath)).
+func SpecReviewCaseID(project, specPath string) string {
+	cleanSpec, ok := CleanRepoRelPath(specPath)
+	if !ok {
+		cleanSpec = path.Clean(specPath)
+	}
+	sum := sha256.Sum256([]byte(project + "\x00" + cleanSpec))
+	return fmt.Sprintf("%x", sum)[:16]
+}
+
+func validSpecReviewStatus(status string) bool {
+	return status == "pass" || status == "revise" || status == "block"
+}
+
+func validSpecFindingStatus(status string) bool {
+	return status == "open" || status == "fixed" || status == "dismissed" || status == "still_open"
+}
+
+func validateSpecReview(s State, sr SpecReview) bool {
+	if _, ok := parseSeqID("SR", sr.ID); !ok {
+		return false
+	}
+	if s.SpecReviews[sr.ID].ID != "" {
+		return false
+	}
+	if sr.Project == "" || s.Projects[sr.Project].ID == "" {
+		return false
+	}
+	cleanSpec, ok := CleanRepoRelPath(sr.SpecPath)
+	if !ok || sr.SpecPath != cleanSpec {
+		return false
+	}
+	if sr.TicketsPath != "" {
+		if c, ok := CleanRepoRelPath(sr.TicketsPath); !ok || sr.TicketsPath != c {
+			return false
+		}
+	}
+	if sr.PlanPath != "" {
+		if c, ok := CleanRepoRelPath(sr.PlanPath); !ok || sr.PlanPath != c {
+			return false
+		}
+	}
+	if sr.ReportRelPath != "" {
+		if c, ok := CleanRepoRelPath(sr.ReportRelPath); !ok || sr.ReportRelPath != c {
+			return false
+		}
+	}
+	if sr.Profile != "" && !ValidProfile(sr.Profile) {
+		return false
+	}
+	if sr.Summary != "" && !Clean(sr.Summary) {
+		return false
+	}
+	if !Clean(sr.CaseID) || !validSpecReviewStatus(sr.Status) || sr.Round < 1 || sr.OpenFindings < 0 {
+		return false
+	}
+	openCount := 0
+	for _, f := range sr.Findings {
+		if !Clean(f.ID) || !validSpecFindingStatus(f.Status) {
+			return false
+		}
+		if f.Category != "" && !Clean(f.Category) {
+			return false
+		}
+		if f.ResolutionMarker != "" && !Clean(f.ResolutionMarker) {
+			return false
+		}
+		if f.EvidenceRef != "" && !Clean(f.EvidenceRef) {
+			return false
+		}
+		if f.Status == "open" || f.Status == "still_open" {
+			openCount++
+		}
+	}
+	if len(sr.Findings) > 0 && sr.OpenFindings != openCount {
+		return false
+	}
+	if sr.Status == "pass" && (openCount > 0 || sr.OpenFindings > 0) {
+		return false
+	}
+
+	// Find latest review per CaseID and detect any open case for (Project, SpecPath).
+	latestByCase := map[string]SpecReview{}
+	for _, existing := range s.SpecReviews {
+		if cur, ok := latestByCase[existing.CaseID]; !ok || existing.Round > cur.Round {
+			latestByCase[existing.CaseID] = existing
+		}
+	}
+
+	// Open-case anti-reset: forbid opening a fresh case OR continuing a different
+	// case when any other unclosed case exists for (Project, SpecPath).
+	for caseID, latest := range latestByCase {
+		if caseID == sr.CaseID {
+			continue
+		}
+		if latest.Project == sr.Project && latest.SpecPath == sr.SpecPath && latest.Status != "pass" {
+			return false
+		}
+	}
+
+	latestSameCase, hasSameCase := latestByCase[sr.CaseID]
+	if sr.Round == 1 {
+		if sr.PreviousID != "" || hasSameCase {
+			return false
+		}
+	} else {
+		if sr.PreviousID == "" || !hasSameCase {
+			return false
+		}
+		prev, ok := s.SpecReviews[sr.PreviousID]
+		if !ok || prev.ID == "" {
+			return false
+		}
+		if prev.CaseID != sr.CaseID || prev.ID != latestSameCase.ID || sr.Round != prev.Round+1 {
+			return false
+		}
+		if sr.Project != prev.Project || sr.SpecPath != prev.SpecPath {
+			return false
+		}
+	}
+	return true
+}
+
+// RecordSpecReview validates and appends an immutable SpecReview.
+// Callers must leave sr.ID empty; the transaction allocates the next SR<n>.
+func (x *Tx) RecordSpecReview(sr SpecReview) (SpecReview, error) {
+	if sr.ID != "" {
+		return SpecReview{}, ErrDenied
+	}
+	cleanSpec, ok := CleanRepoRelPath(sr.SpecPath)
+	if !ok {
+		return SpecReview{}, ErrDenied
+	}
+	sr.SpecPath = cleanSpec
+	if sr.TicketsPath != "" {
+		c, ok := CleanRepoRelPath(sr.TicketsPath)
+		if !ok {
+			return SpecReview{}, ErrDenied
+		}
+		sr.TicketsPath = c
+	}
+	if sr.PlanPath != "" {
+		c, ok := CleanRepoRelPath(sr.PlanPath)
+		if !ok {
+			return SpecReview{}, ErrDenied
+		}
+		sr.PlanPath = c
+	}
+	if sr.ReportRelPath != "" {
+		c, ok := CleanRepoRelPath(sr.ReportRelPath)
+		if !ok {
+			return SpecReview{}, ErrDenied
+		}
+		sr.ReportRelPath = c
+	}
+	if sr.CaseID == "" {
+		sr.CaseID = SpecReviewCaseID(sr.Project, sr.SpecPath)
+	}
+	if len(sr.Findings) > 0 && sr.OpenFindings == 0 {
+		openCount := 0
+		for _, f := range sr.Findings {
+			if f.Status == "open" || f.Status == "still_open" {
+				openCount++
+			}
+		}
+		sr.OpenFindings = openCount
+	}
+	sr.ID = x.nextSpecReviewID()
+	if sr.At == 0 {
+		sr.At = x.At
+	}
+	if !validateSpecReview(x.State, sr) {
+		return SpecReview{}, ErrDenied
+	}
+	x.Put(sr)
+	return cloneSpecReview(sr), nil
+}

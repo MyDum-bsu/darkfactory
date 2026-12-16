@@ -38,6 +38,9 @@ type Task struct {
 	Deps                                                                                                                  []string
 	Priority, Rework, Max                                                                                                 int
 	Created, Returned                                                                                                     int64
+	SpecPath, PlanPath, SpecReviewID, ReviewMode, DoD, UrgentDecisionID, BaseAfterDeps                                    string   `json:",omitempty"`
+	RequireSpecReview, SecurityAudit, FastTrack, UrgentIncident, Stage3Required                                           bool     `json:",omitempty"`
+	AllowedPaths                                                                                                          []string `json:",omitempty"`
 }
 type Word struct {
 	ID, Request, Task, Decision, Text string
@@ -58,6 +61,9 @@ type Decision struct {
 	ID, Task, Question, SHA, Reason, Actor, Failure string
 	Choice                                          int
 	At                                              int64
+	Kind, Project, CaseID, Ref                      string `json:",omitempty"`
+	Outcome, ChoiceText, AuthSource                 string `json:",omitempty"`
+	ExpiresAt                                       int64  `json:",omitempty"`
 }
 type Run struct {
 	Reserved                                                                           int
@@ -65,6 +71,8 @@ type Run struct {
 	Attempt, Exit, TokensIn, TokensOut, CostMicro                                      int
 	Start, End                                                                         int64
 	Rework, Limit                                                                      bool
+	AttemptID, ArbiterTargetRunID, ManifestSHA256                                      string `json:",omitempty"`
+	TokensKnown, CostKnown                                                             bool   `json:",omitempty"`
 }
 type Check struct {
 	ID, Run, Path, Failure, SHA   string
@@ -90,6 +98,7 @@ type Queue struct {
 type Lease struct {
 	ID, Token, Branch, Project, Run string
 	Until                           int64
+	Runs                            []string `json:",omitempty"`
 }
 type Proof struct {
 	Branch                                                                                                        string
@@ -97,6 +106,8 @@ type Proof struct {
 	L2Skipped                                                                                                     bool `json:",omitempty"`
 	Files                                                                                                         int
 	At                                                                                                            int64
+	AttemptID, L2Spec, SpecArbiter, ManifestSHA256                                                                string `json:",omitempty"`
+	FastTrack, SharedCriticFamily                                                                                 bool   `json:",omitempty"`
 }
 type Signal struct {
 	ID, Kind, Ref string
@@ -111,24 +122,25 @@ type Transition struct {
 	At         int64
 }
 type State struct {
-	Seq       int   `json:"-"`
-	Last      int64 `json:"-"`
-	transient bool
-	Changes   []Transition        `json:"-"`
-	Projects  map[string]Project  `json:",omitempty"`
-	Requests  map[string]Request  `json:",omitempty"`
-	Tasks     map[string]Task     `json:",omitempty"`
-	Words     map[string]Word     `json:",omitempty"`
-	Questions map[string]Question `json:",omitempty"`
-	Decisions map[string]Decision `json:",omitempty"`
-	Runs      map[string]Run      `json:",omitempty"`
-	Checks    map[string]Check    `json:",omitempty"`
-	Samples   map[string]Sample   `json:",omitempty"`
-	Queues    map[string]Queue    `json:",omitempty"`
-	Leases    map[string]Lease    `json:",omitempty"`
-	Proofs    map[string]Proof    `json:",omitempty"`
-	Signals   map[string]Signal   `json:",omitempty"`
-	History   []Mark              `json:",omitempty"`
+	Seq         int   `json:"-"`
+	Last        int64 `json:"-"`
+	transient   bool
+	Changes     []Transition          `json:"-"`
+	Projects    map[string]Project    `json:",omitempty"`
+	Requests    map[string]Request    `json:",omitempty"`
+	Tasks       map[string]Task       `json:",omitempty"`
+	Words       map[string]Word       `json:",omitempty"`
+	Questions   map[string]Question   `json:",omitempty"`
+	Decisions   map[string]Decision   `json:",omitempty"`
+	Runs        map[string]Run        `json:",omitempty"`
+	Checks      map[string]Check      `json:",omitempty"`
+	Samples     map[string]Sample     `json:",omitempty"`
+	Queues      map[string]Queue      `json:",omitempty"`
+	Leases      map[string]Lease      `json:",omitempty"`
+	Proofs      map[string]Proof      `json:",omitempty"`
+	Signals     map[string]Signal     `json:",omitempty"`
+	SpecReviews map[string]SpecReview `json:",omitempty"`
+	History     []Mark                `json:",omitempty"`
 }
 type Book struct {
 	db     *sql.DB
@@ -151,10 +163,81 @@ func put[T any](m *map[string]T, id string, v T) {
 	}
 	(*m)[id] = v
 }
+func cloneTask(t Task) Task {
+	t.Deps = slices.Clone(t.Deps)
+	t.AllowedPaths = slices.Clone(t.AllowedPaths)
+	return t
+}
+func cloneQuestion(q Question) Question {
+	q.Options = slices.Clone(q.Options)
+	if q.Auto != nil {
+		a := *q.Auto
+		q.Auto = &a
+	}
+	return q
+}
+func cloneSample(v Sample) Sample {
+	v.Runs = maps.Clone(v.Runs)
+	return v
+}
+func cloneQueue(q Queue) Queue {
+	q.Quota = maps.Clone(q.Quota)
+	q.Rows = slices.Clone(q.Rows)
+	for i := range q.Rows {
+		q.Rows[i].Needs = slices.Clone(q.Rows[i].Needs)
+	}
+	return q
+}
+func cloneLease(l Lease) Lease {
+	l.Runs = slices.Clone(l.Runs)
+	return l
+}
+func cloneSpecReview(sr SpecReview) SpecReview {
+	sr.AuthorFamilies = slices.Clone(sr.AuthorFamilies)
+	sr.Findings = slices.Clone(sr.Findings)
+	return sr
+}
+func cloneState(s State) State {
+	s.Projects = maps.Clone(s.Projects)
+	s.Tasks = maps.Clone(s.Tasks)
+	s.Requests = maps.Clone(s.Requests)
+	s.Words = maps.Clone(s.Words)
+	s.Questions = maps.Clone(s.Questions)
+	s.Decisions = maps.Clone(s.Decisions)
+	s.Runs = maps.Clone(s.Runs)
+	s.Checks = maps.Clone(s.Checks)
+	s.Samples = maps.Clone(s.Samples)
+	s.Queues = maps.Clone(s.Queues)
+	s.Leases = maps.Clone(s.Leases)
+	s.Proofs = maps.Clone(s.Proofs)
+	s.Signals = maps.Clone(s.Signals)
+	s.SpecReviews = maps.Clone(s.SpecReviews)
+	s.History = slices.Clone(s.History)
+	s.Changes = slices.Clone(s.Changes)
+	for k, t := range s.Tasks {
+		s.Tasks[k] = cloneTask(t)
+	}
+	for k, q := range s.Questions {
+		s.Questions[k] = cloneQuestion(q)
+	}
+	for k, v := range s.Samples {
+		s.Samples[k] = cloneSample(v)
+	}
+	for k, q := range s.Queues {
+		s.Queues[k] = cloneQueue(q)
+	}
+	for k, l := range s.Leases {
+		s.Leases[k] = cloneLease(l)
+	}
+	for k, sr := range s.SpecReviews {
+		s.SpecReviews[k] = cloneSpecReview(sr)
+	}
+	return s
+}
 func (x *Tx) Put(value any) {
 	switch v := value.(type) {
 	case Decision:
-		x.invalid = x.invalid || x.Decisions[v.ID].ID != ""
+		x.invalid = x.invalid || x.Decisions[v.ID].ID != "" || v.ID == ""
 	case Word:
 		x.invalid = x.invalid || x.Words[v.ID].ID != ""
 	case Proof:
@@ -163,6 +246,12 @@ func (x *Tx) Put(value any) {
 		x.invalid = x.invalid || x.Checks[v.ID].ID != ""
 	case Run:
 		x.invalid = x.invalid || x.Runs[v.ID].End != 0
+	case Signal:
+		if isReservedDecisionSignal(v.ID, v) {
+			x.invalid = x.invalid || !validateReservedDecisionSignal(x.State, v)
+		}
+	case SpecReview:
+		x.invalid = x.invalid || !validateSpecReview(x.State, v)
 	}
 	for _, s := range []*State{&x.State, &x.patch} {
 		switch v := value.(type) {
@@ -173,13 +262,13 @@ func (x *Tx) Put(value any) {
 			put(&s.Requests, v.ID, v)
 			x.id = v.ID
 		case Task:
-			put(&s.Tasks, v.ID, v)
+			put(&s.Tasks, v.ID, cloneTask(v))
 			x.id = v.ID
 		case Word:
 			put(&s.Words, v.ID, v)
 			x.id = v.ID
 		case Question:
-			put(&s.Questions, v.ID, v)
+			put(&s.Questions, v.ID, cloneQuestion(v))
 			x.id = v.ID
 		case Decision:
 			put(&s.Decisions, v.ID, v)
@@ -191,19 +280,22 @@ func (x *Tx) Put(value any) {
 			put(&s.Checks, v.ID, v)
 			x.id = v.ID
 		case Sample:
-			put(&s.Samples, v.ID, v)
+			put(&s.Samples, v.ID, cloneSample(v))
 			x.id = v.ID
 		case Queue:
-			put(&s.Queues, v.ID, v)
+			put(&s.Queues, v.ID, cloneQueue(v))
 			x.id = v.ID
 		case Lease:
-			put(&s.Leases, v.ID, v)
+			put(&s.Leases, v.ID, cloneLease(v))
 			x.id = v.ID
 		case Proof:
 			put(&s.Proofs, v.ID, v)
 			x.id = v.ID
 		case Signal:
 			put(&s.Signals, v.ID, v)
+			x.id = v.ID
+		case SpecReview:
+			put(&s.SpecReviews, v.ID, cloneSpecReview(v))
 			x.id = v.ID
 		default:
 			panic("unknown fact")
@@ -311,22 +403,32 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 			return s, "", e
 		}
 		if seq != s.Seq+1 || m.At <= last || prev != head || digest(seq, m, typ, prev, p) != hash {
-			return s, "", errors.New("broken book chain")
+			return State{}, "", errors.New("broken book chain")
 		}
-		var delta struct{ Tasks map[string]Task }
-		if bytes.Contains(p, []byte(`"Tasks":`)) {
-			if e = json.Unmarshal(p, &delta); e != nil {
-				return s, "", e
+		var raw map[string]json.RawMessage
+		if e = json.Unmarshal(p, &raw); e != nil {
+			return State{}, "", e
+		}
+		if raw == nil {
+			return State{}, "", errors.New("invalid book event payload")
+		}
+		for _, v := range raw {
+			if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+				return State{}, "", ErrDenied
 			}
 		}
-		for _, id := range slices.Sorted(maps.Keys(delta.Tasks)) {
-			t := delta.Tasks[id]
+		var patch State
+		if e = json.Unmarshal(p, &patch); e != nil {
+			return State{}, "", e
+		}
+		for _, id := range slices.Sorted(maps.Keys(patch.Tasks)) {
+			t := patch.Tasks[id]
 			if s.Tasks[id].Status != t.Status {
 				s.Changes = append(s.Changes, Transition{id, t.Status, m.At})
 			}
 		}
-		if e = json.Unmarshal(p, &s); e != nil {
-			return s, "", e
+		if e = applyPatch(&s, patch); e != nil {
+			return State{}, "", e
 		}
 		// History is the scrubber index, not the event count. Keep the first and
 		// latest instant and semantic changes, not every idle poll or heartbeat.
@@ -335,12 +437,8 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		}
 		s.transient = false
 		if typ == "book.Sample" || typ == "book.Queue" && m.Kind == "dispatch" || m.Kind == "heartbeat" || m.Kind == "cursor" || m.Kind == "delivery" {
-			var groups map[string]json.RawMessage
-			if e = json.Unmarshal(p, &groups); e != nil {
-				return s, "", e
-			}
-			if len(groups) == 1 {
-				for k := range groups {
+			if len(raw) == 1 {
+				for k := range raw {
 					s.transient = k == "Samples" || k == "Queues" || k == "Signals" || k == "Leases"
 				}
 			}
@@ -361,47 +459,74 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 	if at == 0 {
 		b.live = s
 		b.head = head
-		s.Projects = maps.Clone(s.Projects)
-		s.Tasks = maps.Clone(s.Tasks)
-		s.Requests = maps.Clone(s.Requests)
-		s.Words = maps.Clone(s.Words)
-		s.Questions = maps.Clone(s.Questions)
-		s.Decisions = maps.Clone(s.Decisions)
-		s.Runs = maps.Clone(s.Runs)
-		s.Checks = maps.Clone(s.Checks)
-		s.Samples = maps.Clone(s.Samples)
-		s.Queues = maps.Clone(s.Queues)
-		s.Leases = maps.Clone(s.Leases)
-		s.Proofs = maps.Clone(s.Proofs)
-		s.Signals = maps.Clone(s.Signals)
-		s.History = slices.Clone(s.History)
-		s.Changes = slices.Clone(s.Changes)
-		for k, t := range s.Tasks {
-			t.Deps = slices.Clone(t.Deps)
-			s.Tasks[k] = t
-		}
-		for k, q := range s.Questions {
-			q.Options = slices.Clone(q.Options)
-			if q.Auto != nil {
-				a := *q.Auto
-				q.Auto = &a
-			}
-			s.Questions[k] = q
-		}
-		for k, v := range s.Samples {
-			v.Runs = maps.Clone(v.Runs)
-			s.Samples[k] = v
-		}
-		for k, q := range s.Queues {
-			q.Quota = maps.Clone(q.Quota)
-			q.Rows = slices.Clone(q.Rows)
-			for i := range q.Rows {
-				q.Rows[i].Needs = slices.Clone(q.Rows[i].Needs)
-			}
-			s.Queues[k] = q
-		}
+		s = cloneState(s)
 	}
 	return s, head, nil
+}
+func applyPatch(s *State, patch State) error {
+	for id, v := range patch.Projects {
+		put(&s.Projects, id, v)
+	}
+	for id, v := range patch.Requests {
+		put(&s.Requests, id, v)
+	}
+	for id, v := range patch.Tasks {
+		put(&s.Tasks, id, cloneTask(v))
+	}
+	for id, v := range patch.Words {
+		put(&s.Words, id, v)
+	}
+	for id, v := range patch.Questions {
+		put(&s.Questions, id, cloneQuestion(v))
+	}
+	for id, v := range patch.Runs {
+		put(&s.Runs, id, v)
+	}
+	for id, v := range patch.Checks {
+		put(&s.Checks, id, v)
+	}
+	for id, v := range patch.Samples {
+		put(&s.Samples, id, cloneSample(v))
+	}
+	for id, v := range patch.Queues {
+		put(&s.Queues, id, cloneQueue(v))
+	}
+	for id, v := range patch.Leases {
+		put(&s.Leases, id, cloneLease(v))
+	}
+	for id, v := range patch.Proofs {
+		put(&s.Proofs, id, v)
+	}
+	for _, id := range slices.Sorted(maps.Keys(patch.Decisions)) {
+		d := patch.Decisions[id]
+		if id == "" || d.ID != id || s.Decisions[id].ID != "" {
+			return ErrDenied
+		}
+		put(&s.Decisions, id, d)
+	}
+	for _, id := range slices.Sorted(maps.Keys(patch.Signals)) {
+		sig := patch.Signals[id]
+		if isReservedDecisionSignal(id, sig) {
+			if sig.ID != id || !validateReservedDecisionSignal(*s, sig) {
+				return ErrDenied
+			}
+		}
+		put(&s.Signals, id, sig)
+	}
+	if len(patch.SpecReviews) > 0 {
+		ids, ok := sortedSpecReviewIDs(patch.SpecReviews)
+		if !ok {
+			return ErrDenied
+		}
+		for _, id := range ids {
+			sr := patch.SpecReviews[id]
+			if sr.ID != id || !validateSpecReview(*s, sr) {
+				return ErrDenied
+			}
+			put(&s.SpecReviews, id, cloneSpecReview(sr))
+		}
+	}
+	return nil
 }
 func trim(s State, last int64) {
 	hosts := map[string]int64{}

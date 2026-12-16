@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 var ErrDenied = errors.New("invalid or stale binding")
@@ -38,8 +39,17 @@ func Sensitive(text string) bool {
 	}
 	return false
 }
+
+const DefaultMaxDocumentBytes = 512 * 1024
+
 func Clean(text string) bool {
 	return strings.TrimSpace(text) != "" && len(text) <= 16384 && !Sensitive(text) && !strings.ContainsRune(text, 0)
+}
+func CleanDocument(text string, maxBytes int) bool {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDocumentBytes
+	}
+	return len(text) > 0 && len(text) <= maxBytes && utf8.ValidString(text) && strings.TrimSpace(text) != "" && !strings.ContainsRune(text, 0) && !Sensitive(text)
 }
 func (x *Tx) Intake(project, text, outcome, source string, priority int) (Request, error) {
 	return x.IntakeWithProfile(project, text, outcome, source, "", priority)
@@ -109,7 +119,7 @@ func (x *Tx) Answer(id, sha string, choice int, reason string, auto bool) error 
 	if q.Status != "open" || t.Status != "waiting_owner" || q.SHA != sha || sha == "" || t.SHA != sha || choice < 0 || choice >= len(q.Options) || !Clean(reason) {
 		return ErrDenied
 	}
-	d := Decision{ID: fmt.Sprintf("D%d", len(x.Decisions)+1), Task: t.ID, SHA: sha, Question: id, Choice: choice, Reason: reason, At: x.At, Actor: "owner"}
+	d := Decision{ID: x.nextDecisionID(), Task: t.ID, SHA: sha, Question: id, Choice: choice, Reason: reason, At: x.At, Actor: "owner"}
 	q.Status = "answered"
 	if auto {
 		if q.Kind != "timer" || !q.Reversible || q.Auto == nil || *q.Auto > x.At || choice != 0 {

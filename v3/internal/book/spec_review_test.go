@@ -1,0 +1,861 @@
+package book
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func openTestBook(t *testing.T) (*Book, string) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "private", "book.db")
+	b, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	return b, p
+}
+
+func appendRawEvent(t *testing.T, b *Book, typ, id, kind string, payload []byte) {
+	t.Helper()
+	var seq int
+	var last int64
+	var prev string
+	err := b.db.QueryRow(`SELECT coalesce(max(seq),0), coalesce(max(ts),0) FROM book_events`).Scan(&seq, &last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq > 0 {
+		if err := b.db.QueryRow(`SELECT sha256 FROM book_events WHERE seq=?`, seq).Scan(&prev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nextSeq := seq + 1
+	nextAt := last + 1
+	m := Mark{At: nextAt, Kind: kind, ID: id}
+	h := digest(nextSeq, m, typ, prev, payload)
+	if _, err := b.db.Exec(`INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, nextSeq, nextAt, typ, id, kind, payload, prev, h); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanDocument(t *testing.T) {
+	// Real repo-local Wave 1 spec documents must pass CleanDocument with default 512 KiB limit.
+	for _, rel := range []string{
+		filepath.Join("..", "..", "..", "docs", "specs", "wave1-df-sdlc-catalog.md"),
+		filepath.Join("..", "..", "..", "docs", "specs", "wave1-tickets.md"),
+	} {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !CleanDocument(string(data), 0) {
+			t.Fatalf("expected repo-local spec %s (%d bytes) to pass CleanDocument", rel, len(data))
+		}
+	}
+
+	// Negative fixtures.
+	secret := "sk-" + rand.Text()
+	cases := []struct {
+		name string
+		text string
+		max  int
+	}{
+		{"empty", "", 0},
+		{"whitespace", "   \n\t  ", 0},
+		{"invalid_utf8", string([]byte{0xff, 0xfe, 'a'}), 0},
+		{"nul_byte", "hello\x00world", 0},
+		{"exceeds_explicit_max", "0123456789a", 10},
+		{"exceeds_default_512k", strings.Repeat("a", DefaultMaxDocumentBytes+1), 0},
+		{"sensitive_api_key", "key = " + secret, 0},
+		{"sensitive_email", "contact user" + "@example.invalid for info", 0},
+		{"sensitive_home_path", "path /home/" + "alice/secret", 0},
+	}
+	for _, tc := range cases {
+		if CleanDocument(tc.text, tc.max) {
+			t.Errorf("case %s: expected CleanDocument to return false", tc.name)
+		}
+	}
+	if !CleanDocument(strings.Repeat("a", DefaultMaxDocumentBytes), 0) {
+		t.Fatal("exact 512 KiB clean document should pass")
+	}
+}
+
+func TestOwnerDecisionAndSignals(t *testing.T) {
+	b, _ := openTestBook(t)
+	if err := b.Change(1000, "project", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-empty d.ID must be rejected with ErrDenied.
+	if err := b.Change(1001, "decide", func(x *Tx) error {
+		_, err := x.RecordOwnerDecision(Decision{
+			ID:         "D99",
+			Project:    "df",
+			Kind:       "spec_finding",
+			CaseID:     "case1",
+			Ref:        "F1",
+			Outcome:    "approved",
+			Reason:     "looks good",
+			AuthSource: "cli_owner_key",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied for non-empty ID, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record a valid spec_finding decision (auto-allocates D1).
+	var d1 Decision
+	if err := b.Change(1002, "decide", func(x *Tx) error {
+		var err error
+		d1, err = x.RecordOwnerDecision(Decision{
+			Project:    "df",
+			Kind:       "spec_finding",
+			CaseID:     "case1",
+			Ref:        "F1",
+			Outcome:    "selected_option",
+			ChoiceText: "Use option B",
+			Reason:     "owner selected option B",
+			AuthSource: "api_tailscale",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d1.ID != "D1" || d1.Actor != "owner" || d1.At != 1002 {
+		t.Fatalf("unexpected D1: %+v", d1)
+	}
+
+	// Duplicate active decision for (project, kind, caseID, ref) must be rejected.
+	if err := b.Change(1003, "decide", func(x *Tx) error {
+		_, err := x.RecordOwnerDecision(Decision{
+			Project:    "df",
+			Kind:       "spec_finding",
+			CaseID:     "case1",
+			Ref:        "F1",
+			Outcome:    "rejected",
+			Reason:     "conflicting",
+			AuthSource: "api_owner_key",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied for duplicate active decision, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Decision immutability (book.go:157): overwriting D1 via Tx.Put must fail.
+	if err := b.Change(1004, "mutate", func(x *Tx) error {
+		x.Put(Decision{ID: "D1", Reason: "tampered", Actor: "owner"})
+		return nil
+	}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied on Decision overwrite, got %v", err)
+	}
+
+	// Revoke D1 via append-only Signal; double revocation must fail.
+	if err := b.Change(1005, "revoke", func(x *Tx) error {
+		if err := x.RevokeOwnerDecision("D1", "superseded by new requirement"); err != nil {
+			return err
+		}
+		if err := x.RevokeOwnerDecision("D1", "second revoke"); !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied on double revoke, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked, expired, consumedBy := s.DecisionStatus("D1", 1005)
+	if !revoked || expired || consumedBy != "" {
+		t.Fatalf("unexpected status for D1: revoked=%v expired=%v consumedBy=%q", revoked, expired, consumedBy)
+	}
+	// D1 itself must remain intact and unmutated.
+	if s.Decisions["D1"].Outcome != "selected_option" || s.Decisions["D1"].ChoiceText != "Use option B" {
+		t.Fatalf("D1 was mutated: %+v", s.Decisions["D1"])
+	}
+
+	// After revocation, recording a new decision for the same (project, kind, caseID, ref) succeeds as D2.
+	var d2 Decision
+	if err := b.Change(1006, "decide", func(x *Tx) error {
+		var err error
+		d2, err = x.RecordOwnerDecision(Decision{
+			Project:    "df",
+			Kind:       "spec_finding",
+			CaseID:     "case1",
+			Ref:        "F1",
+			Outcome:    "approved",
+			Reason:     "approved after revocation",
+			AuthSource: "cli_owner_key",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d2.ID != "D2" {
+		t.Fatalf("expected D2, got %s", d2.ID)
+	}
+
+	// urgent_fast_track requires finite ExpiresAt within (x.At, x.At + 72h].
+	if err := b.Change(2000, "decide", func(x *Tx) error {
+		for _, exp := range []int64{0, 1999, 2000, 2000 + MaxUrgentDecisionTTL + 1} {
+			_, err := x.RecordOwnerDecision(Decision{
+				Project:    "df",
+				Kind:       "urgent_fast_track",
+				Ref:        "plan-1",
+				Outcome:    "approved",
+				Reason:     "urgent fix",
+				AuthSource: "cli_owner_key",
+				ExpiresAt:  exp,
+			})
+			if !errors.Is(err, ErrDenied) {
+				t.Fatalf("expected ErrDenied for expiresAt=%d, got %v", exp, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var d3 Decision
+	if err := b.Change(2001, "decide", func(x *Tx) error {
+		var err error
+		d3, err = x.RecordOwnerDecision(Decision{
+			Project:    "df",
+			Kind:       "urgent_fast_track",
+			Ref:        "plan-1",
+			Outcome:    "approved",
+			Reason:     "urgent prod hotfix",
+			AuthSource: "api_owner_key",
+			ExpiresAt:  2001 + DefaultUrgentDecisionTTL,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d3.ID != "D3" {
+		t.Fatalf("expected D3, got %s", d3.ID)
+	}
+
+	// Consume D3 via immutable decision_consumed Signal.
+	if err := b.Change(2002, "enqueue", func(x *Tx) error {
+		x.Put(Signal{
+			ID:   DecisionConsumedSignalID(d3.ID),
+			Kind: SignalDecisionConsumed,
+			Ref:  "plan-1",
+			At:   x.At,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overwriting decision_consumed:D3 or decision_revoked:D1 via Tx.Put must fail.
+	if err := b.Change(2003, "mutate", func(x *Tx) error {
+		x.Put(Signal{ID: DecisionConsumedSignalID(d3.ID), Kind: SignalDecisionConsumed, Ref: "plan-2", At: x.At})
+		return nil
+	}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied overwriting decision_consumed, got %v", err)
+	}
+	if err := b.Change(2004, "mutate", func(x *Tx) error {
+		x.Put(Signal{ID: DecisionRevokedSignalID(d1.ID), Kind: SignalDecisionRevoked, Ref: "other", At: x.At})
+		return nil
+	}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied overwriting decision_revoked, got %v", err)
+	}
+	// Forging reserved signal for non-existent decision must fail.
+	if err := b.Change(2005, "mutate", func(x *Tx) error {
+		x.Put(Signal{ID: DecisionConsumedSignalID("D999"), Kind: SignalDecisionConsumed, Ref: "plan-x", At: x.At})
+		return nil
+	}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied for missing decision signal, got %v", err)
+	}
+
+	s, err = b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked, expired, consumedBy = s.DecisionStatus(d3.ID, 2001+DefaultUrgentDecisionTTL-1)
+	if revoked || expired || consumedBy != "plan-1" {
+		t.Fatalf("unexpected pre-expiry status: revoked=%v expired=%v consumedBy=%q", revoked, expired, consumedBy)
+	}
+	revoked, expired, consumedBy = s.DecisionStatus(d3.ID, 2001+DefaultUrgentDecisionTTL)
+	if revoked || !expired || consumedBy != "plan-1" {
+		t.Fatalf("unexpected post-expiry status: revoked=%v expired=%v consumedBy=%q", revoked, expired, consumedBy)
+	}
+
+	// nextDecisionID must skip gaps (e.g. D10 -> D11).
+	if err := b.Change(2006, "gap", func(x *Tx) error {
+		x.Put(Decision{ID: "D10", Actor: "default", Reason: "auto"})
+		// Revoking non-owner decision must fail.
+		if err := x.RevokeOwnerDecision("D10", "nope"); !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied revoking non-owner decision, got %v", err)
+		}
+		dNext, err := x.RecordOwnerDecision(Decision{
+			Project:    "df",
+			Kind:       "spec_finding",
+			CaseID:     "case2",
+			Ref:        "F2",
+			Outcome:    "approved",
+			Reason:     "ok",
+			AuthSource: "cli_owner_key",
+		})
+		if err != nil {
+			return err
+		}
+		if dNext.ID != "D11" {
+			t.Fatalf("expected D11 after D10, got %s", dNext.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSpecReviewLifecycleAndAntiReset(t *testing.T) {
+	b, _ := openTestBook(t)
+	if err := b.Change(100, "init", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		x.Put(Project{ID: "other", Name: "Other"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Canonical CaseID matches sha256(project + "\x00" + clean(spec_path))[:16].
+	wantSum := sha256.Sum256([]byte("df\x00docs/specs/feature.md"))
+	wantCase := fmt.Sprintf("%x", wantSum)[:16]
+	if got := SpecReviewCaseID("df", "./docs//specs/feature.md"); got != wantCase {
+		t.Fatalf("canonical CaseID mismatch: got %q want %q", got, wantCase)
+	}
+
+	// Non-empty sr.ID must be rejected with ErrDenied.
+	if err := b.Change(101, "sr", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{
+			ID:       "SR1",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "docs/specs/feature.md",
+			Status:   "pass",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied for non-empty sr.ID, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// still_open finding must force non-pass.
+	if err := b.Change(102, "sr", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{
+			Project:  "df",
+			Round:    1,
+			SpecPath: "docs/specs/feature.md",
+			Status:   "pass",
+			Findings: []SpecFinding{{ID: "F1", Status: "still_open"}},
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied for pass with still_open finding, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record Round 1 revise on canonical case.
+	var sr1 SpecReview
+	if err := b.Change(103, "sr", func(x *Tx) error {
+		var err error
+		sr1, err = x.RecordSpecReview(SpecReview{
+			Project:        "df",
+			Round:          1,
+			SpecPath:       "./docs//specs/feature.md",
+			Status:         "revise",
+			AuthorFamilies: []string{"anthropic"},
+			Findings:       []SpecFinding{{ID: "F1", Category: "ambiguity", ResolutionMarker: "User decision needed", Status: "open"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sr1.ID != "SR1" || sr1.CaseID != wantCase || sr1.SpecPath != "docs/specs/feature.md" || sr1.OpenFindings != 1 {
+		t.Fatalf("unexpected SR1: %+v", sr1)
+	}
+
+	// Open-case anti-reset: opening a fresh CaseID for the same (project, spec_path) must fail.
+	if err := b.Change(104, "sr", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{
+			CaseID:   "fresh-reset-attempt",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "docs/specs/feature.md",
+			Status:   "pass",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied on fresh-case anti-reset, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Continuation binding: changing Project or SpecPath on Round 2 must fail.
+	if err := b.Change(105, "sr", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{
+			CaseID:     sr1.CaseID,
+			PreviousID: sr1.ID,
+			Project:    "other",
+			Round:      2,
+			SpecPath:   "docs/specs/feature.md",
+			Status:     "pass",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied on project change in continuation, got %v", err)
+		}
+		_, err = x.RecordSpecReview(SpecReview{
+			CaseID:     sr1.CaseID,
+			PreviousID: sr1.ID,
+			Project:    "df",
+			Round:      2,
+			SpecPath:   "docs/specs/other.md",
+			Status:     "pass",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied on SpecPath change in continuation, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Close canonical case at Round 2 pass.
+	var sr2 SpecReview
+	if err := b.Change(106, "sr", func(x *Tx) error {
+		var err error
+		sr2, err = x.RecordSpecReview(SpecReview{
+			CaseID:     sr1.CaseID,
+			PreviousID: sr1.ID,
+			Project:    "df",
+			Round:      2,
+			SpecPath:   "docs/specs/feature.md",
+			Status:     "pass",
+			Findings:   []SpecFinding{{ID: "F1", Status: "fixed", EvidenceRef: "D1"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sr2.ID != "SR2" || sr2.OpenFindings != 0 {
+		t.Fatalf("unexpected SR2: %+v", sr2)
+	}
+
+	// Now open Case B for the same (project, spec_path) with status revise (OPEN).
+	if err := b.Change(107, "sr", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{
+			CaseID:   "case-b",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "docs/specs/feature.md",
+			Status:   "revise",
+			Findings: []SpecFinding{{ID: "F2", Status: "open"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open-case anti-reset on CONTINUATION: continuing closed Case A (sr2) while Case B is open must fail!
+	if err := b.Change(108, "sr", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{
+			CaseID:     sr1.CaseID,
+			PreviousID: sr2.ID,
+			Project:    "df",
+			Round:      3,
+			SpecPath:   "docs/specs/feature.md",
+			Status:     "pass",
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied on continuation while another case is open, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSpecReviewNumericOrderAndMultiCaseSingleTx(t *testing.T) {
+	b, path := openTestBook(t)
+	if err := b.Change(1, "init", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single Tx commits SR1..SR10 on Case A (crossing SR9 -> SR10 numeric boundary),
+	// closes Case A at SR10 with pass, then opens Case B at SR11 for the same spec!
+	if err := b.Change(2, "multi_sr", func(x *Tx) error {
+		var prev SpecReview
+		for round := 1; round <= 10; round++ {
+			status := "revise"
+			var findings []SpecFinding
+			if round < 10 {
+				findings = []SpecFinding{{ID: fmt.Sprintf("F%d", round), Status: "still_open"}}
+			} else {
+				status = "pass"
+				findings = []SpecFinding{{ID: "F9", Status: "fixed"}}
+			}
+			var err error
+			prev, err = x.RecordSpecReview(SpecReview{
+				CaseID:     "case-a",
+				PreviousID: prev.ID,
+				Project:    "df",
+				Round:      round,
+				SpecPath:   "docs/specs/multi.md",
+				Status:     status,
+				Findings:   findings,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if prev.ID != "SR10" {
+			t.Fatalf("expected SR10, got %s", prev.ID)
+		}
+		sr11, err := x.RecordSpecReview(SpecReview{
+			CaseID:   "case-b",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "docs/specs/multi.md",
+			Status:   "revise",
+			Findings: []SpecFinding{{ID: "B1", Status: "open"}},
+		})
+		if err != nil {
+			return err
+		}
+		if sr11.ID != "SR11" {
+			t.Fatalf("expected SR11, got %s", sr11.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// View(0) and cold reopen + View(0) must replay cleanly in numeric SR1..SR11 order.
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatalf("View(0) after multi-case single-Tx failed: %v", err)
+	}
+	if len(s.SpecReviews) != 11 || s.SpecReviews["SR10"].Status != "pass" || s.SpecReviews["SR11"].CaseID != "case-b" {
+		t.Fatalf("unexpected replayed spec reviews: len=%d", len(s.SpecReviews))
+	}
+	b2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b2.Close()
+	s2, err := b2.View(0)
+	if err != nil {
+		t.Fatalf("cold replay View(0) failed: %v", err)
+	}
+	if len(s2.SpecReviews) != 11 {
+		t.Fatalf("cold replay count mismatch: %d", len(s2.SpecReviews))
+	}
+}
+
+func TestDeepCloneAndZeroAliasing(t *testing.T) {
+	b, _ := openTestBook(t)
+	if err := b.Change(1, "init", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test Tx.Put slice aliasing: caller mutates input slices AND mutates x.State slices after Put.
+	allowed := []string{"v3/internal/book/book.go"}
+	deps := []string{"T0"}
+	runs := []string{"run-1"}
+	families := []string{"anthropic"}
+	findings := []SpecFinding{{ID: "F1", Status: "fixed"}}
+
+	var returnedSR SpecReview
+	if err := b.Change(2, "put_alias", func(x *Tx) error {
+		task := Task{
+			ID:           "T1",
+			Project:      "df",
+			Status:       "queued",
+			Deps:         deps,
+			AllowedPaths: allowed,
+		}
+		lease := Lease{ID: "L1", Project: "df", Runs: runs}
+		x.Put(task)
+		x.Put(lease)
+
+		var err error
+		returnedSR, err = x.RecordSpecReview(SpecReview{
+			Project:        "df",
+			Round:          1,
+			SpecPath:       "docs/specs/a.md",
+			Status:         "pass",
+			AuthorFamilies: families,
+			Findings:       findings,
+		})
+		if err != nil {
+			return err
+		}
+
+		// Mutate caller slices.
+		allowed[0] = "MUTATED_CALLER"
+		deps[0] = "MUTATED_CALLER"
+		runs[0] = "MUTATED_CALLER"
+		families[0] = "MUTATED_CALLER"
+		findings[0].Status = "open"
+
+		// Mutate x.State slices directly (must not affect x.patch!).
+		x.State.Tasks["T1"].AllowedPaths[0] = "MUTATED_STATE"
+		x.State.Tasks["T1"].Deps[0] = "MUTATED_STATE"
+		x.State.Leases["L1"].Runs[0] = "MUTATED_STATE"
+		x.State.SpecReviews["SR1"].AuthorFamilies[0] = "MUTATED_STATE"
+		x.State.SpecReviews["SR1"].Findings[0].Status = "open"
+
+		// Mutate RecordSpecReview return value slices.
+		returnedSR.AuthorFamilies[0] = "MUTATED_RETURN"
+		returnedSR.Findings[0].Status = "still_open"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Tasks["T1"].AllowedPaths[0] != "v3/internal/book/book.go" || s.Tasks["T1"].Deps[0] != "T0" {
+		t.Fatalf("Task slices aliased: %+v", s.Tasks["T1"])
+	}
+	if s.Leases["L1"].Runs[0] != "run-1" {
+		t.Fatalf("Lease.Runs aliased: %+v", s.Leases["L1"])
+	}
+	if s.SpecReviews["SR1"].AuthorFamilies[0] != "anthropic" || s.SpecReviews["SR1"].Findings[0].Status != "fixed" {
+		t.Fatalf("SpecReview slices aliased: %+v", s.SpecReviews["SR1"])
+	}
+
+	// Mutating View(0) result must not affect subsequent View(0).
+	s.Tasks["T1"].AllowedPaths[0] = "MUTATED_VIEW"
+	s.Leases["L1"].Runs[0] = "MUTATED_VIEW"
+	s.SpecReviews["SR1"].AuthorFamilies[0] = "MUTATED_VIEW"
+	s.SpecReviews["SR1"].Findings[0].Status = "open"
+
+	s2, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Tasks["T1"].AllowedPaths[0] != "v3/internal/book/book.go" ||
+		s2.Leases["L1"].Runs[0] != "run-1" ||
+		s2.SpecReviews["SR1"].AuthorFamilies[0] != "anthropic" ||
+		s2.SpecReviews["SR1"].Findings[0].Status != "fixed" {
+		t.Fatalf("View(0) aliased b.live")
+	}
+}
+
+func TestExtendedFieldsOmitemptyAndRoundTrip(t *testing.T) {
+	// Zero new fields must be omitted in JSON for backward compatibility.
+	rawTask, err := json.Marshal(Task{ID: "T1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"SpecPath", "PlanPath", "SpecReviewID", "AllowedPaths", "Stage3Required"} {
+		if strings.Contains(string(rawTask), key) {
+			t.Errorf("zero Task should omit %s: %s", key, rawTask)
+		}
+	}
+	rawRun, err := json.Marshal(Run{ID: "R1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"AttemptID", "ArbiterTargetRunID", "ManifestSHA256", "TokensKnown", "CostKnown"} {
+		if strings.Contains(string(rawRun), key) {
+			t.Errorf("zero Run should omit %s: %s", key, rawRun)
+		}
+	}
+
+	b, path := openTestBook(t)
+	if err := b.Change(1, "ext", func(x *Tx) error {
+		x.Put(Task{
+			ID:                "T1",
+			SpecPath:          "docs/specs/a.md",
+			PlanPath:          "docs/plans/a.json",
+			SpecReviewID:      "SR1",
+			ReviewMode:        "dual",
+			DoD:               "tests pass",
+			UrgentDecisionID:  "D1",
+			BaseAfterDeps:     "abc123",
+			RequireSpecReview: true,
+			SecurityAudit:     true,
+			FastTrack:         true,
+			UrgentIncident:    true,
+			Stage3Required:    true,
+			AllowedPaths:      []string{"v3/internal/book/book.go"},
+		})
+		x.Put(Run{
+			ID:                 "RUN1",
+			AttemptID:          "att-1",
+			ArbiterTargetRunID: "RUN0",
+			ManifestSHA256:     "deadbeef",
+			TokensKnown:        true,
+			CostKnown:          true,
+		})
+		x.Put(Lease{ID: "L1", Runs: []string{"RUN1", "RUN2"}})
+		x.Put(Proof{
+			ID:                 "P1",
+			AttemptID:          "att-1",
+			L2Spec:             "RUN2",
+			SpecArbiter:        "RUN3",
+			ManifestSHA256:     "deadbeef",
+			FastTrack:          true,
+			SharedCriticFamily: true,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b2.Close()
+	s, err := b2.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Tasks["T1"].Stage3Required || !s.Runs["RUN1"].TokensKnown || !s.Runs["RUN1"].CostKnown ||
+		len(s.Leases["L1"].Runs) != 2 || !s.Proofs["P1"].SharedCriticFamily || s.Proofs["P1"].L2Spec != "RUN2" {
+		t.Fatalf("extended fields did not round-trip cleanly: task=%+v run=%+v lease=%+v proof=%+v",
+			s.Tasks["T1"], s.Runs["RUN1"], s.Leases["L1"], s.Proofs["P1"])
+	}
+}
+
+func TestReplaySafetyAlternateCaseAndNullMaps(t *testing.T) {
+	setupBase := func(t *testing.T) *Book {
+		t.Helper()
+		b, _ := openTestBook(t)
+		if err := b.Change(10, "setup", func(x *Tx) error {
+			x.Put(Project{ID: "df", Name: "Darkfactory"})
+			d, err := x.RecordOwnerDecision(Decision{
+				Project:    "df",
+				Kind:       "spec_finding",
+				CaseID:     "c1",
+				Ref:        "F1",
+				Outcome:    "approved",
+				Reason:     "ok",
+				AuthSource: "cli_owner_key",
+			})
+			if err != nil {
+				return err
+			}
+			if err := x.RevokeOwnerDecision(d.ID, "revoked once"); err != nil {
+				return err
+			}
+			if _, err := x.RecordSpecReview(SpecReview{
+				Project:  "df",
+				Round:    1,
+				SpecPath: "docs/specs/s.md",
+				Status:   "revise",
+				Findings: []SpecFinding{{ID: "F1", Status: "open"}},
+			}); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	badPayloads := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "alt_case_decisions_overwrite",
+			payload: `{"decisions":{"D1":{"ID":"D1","Reason":"overwritten","Actor":"owner"}}}`,
+		},
+		{
+			name:    "alt_case_signals_overwrite_revoked",
+			payload: `{"signals":{"decision_revoked:D1":{"ID":"decision_revoked:D1","Kind":"decision_revoked","Ref":"overwritten"}}}`,
+		},
+		{
+			name:    "alt_case_signals_forged_consumed",
+			payload: `{"signals":{"decision_consumed:D999":{"ID":"decision_consumed:D999","Kind":"decision_consumed","Ref":"plan-x"}}}`,
+		},
+		{
+			name:    "alt_case_specReviews_overwrite",
+			payload: `{"specReviews":{"SR1":{"ID":"SR1","CaseID":"c2","Project":"df","Round":1,"SpecPath":"docs/specs/s.md","Status":"pass"}}}`,
+		},
+		{
+			name:    "alt_case_specReviews_anti_reset_bypass",
+			payload: `{"specReviews":{"SR2":{"ID":"SR2","CaseID":"bypass-case","Project":"df","Round":1,"SpecPath":"docs/specs/s.md","Status":"pass"}}}`,
+		},
+		{
+			name:    "explicit_null_Signals",
+			payload: `{"Signals":null}`,
+		},
+		{
+			name:    "explicit_null_lowercase_signals",
+			payload: `{"signals":null}`,
+		},
+		{
+			name:    "explicit_null_Decisions",
+			payload: `{"Decisions":null}`,
+		},
+		{
+			name:    "explicit_null_SpecReviews",
+			payload: `{"SpecReviews":null}`,
+		},
+		{
+			name:    "explicit_null_Tasks",
+			payload: `{"Tasks":null}`,
+		},
+	}
+
+	for _, tc := range badPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			b := setupBase(t)
+			appendRawEvent(t, b, "book.State", "tamper", "tamper", []byte(tc.payload))
+			if _, err := b.View(0); err == nil {
+				t.Fatalf("expected replay to reject %s (%s)", tc.name, tc.payload)
+			}
+		})
+	}
+
+	// Verify alternate-case "tasks" still records transition in s.Changes (no bytes.Contains gating).
+	b := setupBase(t)
+	appendRawEvent(t, b, "book.Task", "T1", "task", []byte(`{"tasks":{"T1":{"ID":"T1","Status":"queued"}}}`))
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatalf("valid alt-case tasks payload should replay: %v", err)
+	}
+	if len(s.Changes) != 1 || s.Changes[0].ID != "T1" || s.Changes[0].Status != "queued" {
+		t.Fatalf("expected transition for alt-case tasks, got %+v", s.Changes)
+	}
+}
