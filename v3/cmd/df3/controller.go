@@ -125,6 +125,9 @@ func (c enrollment) policy() engine.Policy {
 		if c.Flat.DefaultProfile != "" {
 			p.DefaultProfile = c.Flat.DefaultProfile
 		}
+		if c.Flat.Stage3CutoverAt != 0 {
+			p.Stage3CutoverAt = c.Flat.Stage3CutoverAt
+		}
 	}
 	p.Scope = c.Scope
 	return p

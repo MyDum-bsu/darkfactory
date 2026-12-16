@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"df3/internal/book"
+	"df3/internal/engine"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"encoding/hex"
@@ -102,9 +103,10 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 
 	var doc struct {
-		Slots   int `json:"slots"`
-		SlotMiB int `json:"memory_per_slot_mib"`
-		Seats   []struct {
+		Slots           int   `json:"slots"`
+		SlotMiB         int   `json:"memory_per_slot_mib"`
+		Stage3CutoverAt int64 `json:"stage3_cutover_at"`
+		Seats           []struct {
 			Provider string `json:"provider"`
 			Family   string `json:"family"`
 			Model    string `json:"model"`
@@ -122,8 +124,8 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 {
-		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d", len(doc.Projects), doc.Slots, doc.SlotMiB)
+	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 || doc.Stage3CutoverAt <= 0 {
+		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d stage3_cutover_at=%d", len(doc.Projects), doc.Slots, doc.SlotMiB, doc.Stage3CutoverAt)
 	}
 	hasOpusSeat := false
 	for _, s := range doc.Seats {
@@ -195,6 +197,9 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		if pol.DefaultProfile != wantDefaults[pol.Project] {
 			t.Fatalf("project %s lost default_profile: got %q want %q", pol.Project, pol.DefaultProfile, wantDefaults[pol.Project])
 		}
+		if pol.Stage3CutoverAt != doc.Stage3CutoverAt || pol.Stage3CutoverAt <= 0 {
+			t.Fatalf("project %s lost stage3_cutover_at: got %d want %d", pol.Project, pol.Stage3CutoverAt, doc.Stage3CutoverAt)
+		}
 		if c.Tools == "" || c.Image != fakeImg {
 			t.Fatalf("project %s missing tools (%q) or image (%q)", pol.Project, c.Tools, c.Image)
 		}
@@ -256,6 +261,9 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		}
 		if s.engine.Space != s.project.Space || s.engine.AgyMode != runtime.AgyModeInteractivePersist || !s.engine.AgyFallback {
 			t.Fatalf("project %s missing strict space or interactive_persist config: space=%q mode=%q fb=%v", pol.Project, s.engine.Space, s.engine.AgyMode, s.engine.AgyFallback)
+		}
+		if s.engine.Stage3CutoverAt != doc.Stage3CutoverAt {
+			t.Fatalf("project %s engine Stage3CutoverAt=%d want %d", pol.Project, s.engine.Stage3CutoverAt, doc.Stage3CutoverAt)
 		}
 		sites = append(sites, s)
 	}
@@ -2218,4 +2226,391 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			t.Fatalf("generated YAML missing optional spec_critic/spec_review role_providers:\n%s", rendered)
 		}
 	})
+}
+
+func TestStage3CutoverPolicyRoundTrip(t *testing.T) {
+	t.Parallel()
+	cutoverDir, err := filepath.Abs(filepath.Join("..", "..", "ops", "cutover"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleetJSONPath := filepath.Join(cutoverDir, "fleet-prod.json")
+	rawJSON, err := os.ReadFile(fleetJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Stage3CutoverAt int64 `json:"stage3_cutover_at"`
+	}
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Stage3CutoverAt <= 0 {
+		t.Fatalf("fleet-prod.json must set positive Unix-ms stage3_cutover_at, got %d", doc.Stage3CutoverAt)
+	}
+
+	fakeHome := t.TempDir()
+	outYAML := filepath.Join(fakeHome, "fleet-prod.yaml")
+	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+		"--input", fleetJSONPath, "--home", fakeHome, "--output", outYAML)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate-fleet.sh failed: %v\n%s", err, out)
+	}
+
+	var m manifest
+	if err := readPolicy(outYAML, &m); err != nil {
+		t.Fatalf("readPolicy failed on generated fleet YAML: %v", err)
+	}
+	if len(m.Projects) == 0 {
+		t.Fatal("generated manifest has zero projects")
+	}
+	for _, c := range m.Projects {
+		pol := c.policy()
+		if pol.Stage3CutoverAt != doc.Stage3CutoverAt || pol.Stage3CutoverAt <= 0 {
+			t.Fatalf("project %s round-trip Stage3CutoverAt=%d want %d", pol.Project, pol.Stage3CutoverAt, doc.Stage3CutoverAt)
+		}
+	}
+
+	// Verify nested policy + flat stage3_cutover_at merge in enrollment.policy().
+	nested := enrollment{
+		Policy: engine.Policy{Project: "darkfactory", Stage3CutoverAt: 1000},
+		Flat:   engine.Policy{Stage3CutoverAt: doc.Stage3CutoverAt},
+	}
+	if got := nested.policy().Stage3CutoverAt; got != doc.Stage3CutoverAt {
+		t.Fatalf("enrollment.policy() nested override Stage3CutoverAt=%d want %d", got, doc.Stage3CutoverAt)
+	}
+	nestedOnly := enrollment{
+		Policy: engine.Policy{Project: "darkfactory", Stage3CutoverAt: doc.Stage3CutoverAt},
+	}
+	if got := nestedOnly.policy().Stage3CutoverAt; got != doc.Stage3CutoverAt {
+		t.Fatalf("enrollment.policy() nested-only Stage3CutoverAt=%d want %d", got, doc.Stage3CutoverAt)
+	}
+
+	// Verify generate-fleet.sh rejects zero, missing, boolean, and string stage3_cutover_at.
+	for _, tc := range []struct {
+		name string
+		val  any
+		del  bool
+	}{
+		{name: "missing", del: true},
+		{name: "zero", val: 0},
+		{name: "negative", val: -1},
+		{name: "bool", val: true},
+		{name: "string", val: "1797445000000"},
+	} {
+		var mod map[string]any
+		if err := json.Unmarshal(rawJSON, &mod); err != nil {
+			t.Fatal(err)
+		}
+		if tc.del {
+			delete(mod, "stage3_cutover_at")
+		} else {
+			mod["stage3_cutover_at"] = tc.val
+		}
+		modBytes, err := json.Marshal(mod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badPath := filepath.Join(fakeHome, "bad-"+tc.name+".json")
+		if err := os.WriteFile(badPath, modBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		valCmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+			"--validate-only", "--input", badPath)
+		if out, err := valCmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected generate-fleet.sh to reject %s stage3_cutover_at, got success:\n%s", tc.name, out)
+		}
+	}
+}
+
+func TestCanExecuteCodeTaskBoundaries(t *testing.T) {
+	t.Parallel()
+	const cutover int64 = 1797445000000
+
+	baseState := func() book.State {
+		return book.State{
+			Projects: map[string]book.Project{
+				"darkfactory":    {ID: "darkfactory", DefaultProfile: book.ProfileFeature},
+				"personal-intel": {ID: "personal-intel", DefaultProfile: book.ProfileHardened},
+			},
+			SpecReviews: map[string]book.SpecReview{
+				"SR1": {
+					ID:           "SR1",
+					CaseID:       "case-alpha",
+					Round:        1,
+					Project:      "darkfactory",
+					SpecPath:     "docs/spec.md",
+					Profile:      book.ProfileFeature,
+					Status:       "pass",
+					OpenFindings: 0,
+				},
+				"SR2": {
+					ID:           "SR2",
+					CaseID:       "case-superseded",
+					Round:        1,
+					Project:      "darkfactory",
+					SpecPath:     "docs/old.md",
+					Profile:      book.ProfileFeature,
+					Status:       "pass",
+					OpenFindings: 0,
+				},
+				"SR3": {
+					ID:           "SR3",
+					CaseID:       "case-superseded",
+					PreviousID:   "SR2",
+					Round:        2,
+					Project:      "darkfactory",
+					SpecPath:     "docs/old.md",
+					Profile:      book.ProfileFeature,
+					Status:       "revise",
+					OpenFindings: 1,
+					Findings:     []book.SpecFinding{{ID: "F1", Status: "open"}},
+				},
+				"SR4": {
+					ID:           "SR4",
+					CaseID:       "case-open-finding",
+					Round:        1,
+					Project:      "darkfactory",
+					SpecPath:     "docs/bug.md",
+					Profile:      book.ProfileFeature,
+					Status:       "pass",
+					OpenFindings: 0,
+					Findings:     []book.SpecFinding{{ID: "F2", Status: "still_open"}},
+				},
+				"SR5": {
+					ID:           "SR5",
+					CaseID:       "case-revise",
+					Round:        1,
+					Project:      "darkfactory",
+					SpecPath:     "docs/rev.md",
+					Profile:      book.ProfileFeature,
+					Status:       "revise",
+					OpenFindings: 0,
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		cutoverAt int64
+		task      book.Task
+		want      bool
+	}{
+		{
+			name:      "legacy_cutover_zero_allowed",
+			cutoverAt: 0,
+			task:      book.Task{Project: "darkfactory", Created: cutover + 10},
+			want:      true,
+		},
+		{
+			name:      "legacy_cutover_negative_allowed",
+			cutoverAt: -1,
+			task:      book.Task{Project: "darkfactory", Created: cutover + 10},
+			want:      true,
+		},
+		{
+			name:      "legacy_created_before_cutover_allowed",
+			cutoverAt: cutover,
+			task:      book.Task{Project: "darkfactory", Created: cutover - 1},
+			want:      true,
+		},
+		{
+			name:      "stage3_required_overrides_zero_cutover",
+			cutoverAt: 0,
+			task:      book.Task{Project: "darkfactory", Created: cutover - 10, Stage3Required: true},
+			want:      false,
+		},
+		{
+			name:      "stage3_required_overrides_pre_cutover_created",
+			cutoverAt: cutover,
+			task:      book.Task{Project: "darkfactory", Created: cutover - 1, Stage3Required: true},
+			want:      false,
+		},
+		{
+			name:      "post_cutover_exact_boundary_denied_without_review",
+			cutoverAt: cutover,
+			task:      book.Task{Project: "darkfactory", Created: cutover},
+			want:      false,
+		},
+		{
+			name:      "post_cutover_after_boundary_denied_without_review",
+			cutoverAt: cutover,
+			task:      book.Task{Project: "darkfactory", Created: cutover + 1},
+			want:      false,
+		},
+		{
+			name:      "post_cutover_valid_latest_passing_spec_review_allowed",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:        "darkfactory",
+				Created:        cutover,
+				Stage3Required: true,
+				SpecReviewID:   "SR1",
+				SpecPath:       "docs/spec.md",
+				Profile:        book.ProfileFeature,
+			},
+			want: true,
+		},
+		{
+			name:      "post_cutover_missing_spec_review_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				SpecReviewID: "SR999",
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_wrong_project_spec_review_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "personal-intel",
+				Created:      cutover,
+				SpecReviewID: "SR1",
+				SpecPath:     "docs/spec.md",
+				Profile:      book.ProfileFeature,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_superseded_spec_review_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				SpecReviewID: "SR2",
+				SpecPath:     "docs/old.md",
+				Profile:      book.ProfileFeature,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_revise_spec_review_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				SpecReviewID: "SR5",
+				SpecPath:     "docs/rev.md",
+				Profile:      book.ProfileFeature,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_still_open_finding_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				SpecReviewID: "SR4",
+				SpecPath:     "docs/bug.md",
+				Profile:      book.ProfileFeature,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_spec_path_mismatch_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				SpecReviewID: "SR1",
+				SpecPath:     "docs/other.md",
+				Profile:      book.ProfileFeature,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_profile_mismatch_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				SpecReviewID: "SR1",
+				SpecPath:     "docs/spec.md",
+				Profile:      book.ProfileHardened,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_fast_track_quick_empty_spec_allowed",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:        "darkfactory",
+				Created:        cutover,
+				Stage3Required: true,
+				FastTrack:      true,
+				Profile:        book.ProfileQuick,
+			},
+			want: true,
+		},
+		{
+			name:      "post_cutover_fast_track_with_spec_path_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:   "darkfactory",
+				Created:   cutover,
+				FastTrack: true,
+				SpecPath:  "docs/spec.md",
+				Profile:   book.ProfileQuick,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_fast_track_hardened_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:   "darkfactory",
+				Created:   cutover,
+				FastTrack: true,
+				Profile:   book.ProfileHardened,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_fast_track_project_default_hardened_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:   "personal-intel",
+				Created:   cutover,
+				FastTrack: true,
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_fast_track_dual_review_mode_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:    "darkfactory",
+				Created:    cutover,
+				FastTrack:  true,
+				Profile:    book.ProfileFeature,
+				ReviewMode: "dual",
+			},
+			want: false,
+		},
+		{
+			name:      "post_cutover_fast_track_with_spec_review_id_denied",
+			cutoverAt: cutover,
+			task: book.Task{
+				Project:      "darkfactory",
+				Created:      cutover,
+				FastTrack:    true,
+				Profile:      book.ProfileQuick,
+				SpecReviewID: "SR1",
+			},
+			want: false,
+		},
+	}
+
+	s := baseState()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := engine.CanExecuteCodeTask(s, tc.task, tc.cutoverAt); got != tc.want {
+				t.Fatalf("CanExecuteCodeTask(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
 }

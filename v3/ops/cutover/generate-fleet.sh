@@ -194,7 +194,18 @@ def require_bool(mapping: dict, key: str, default: bool, label: str) -> bool:
         sys.exit(f"FATAL: {label} field {key!r} must be JSON boolean, got {type(val).__name__} ({val!r})")
     return val
 
+def require_int(mapping: dict, key: str, default: int, label: str) -> int:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        sys.exit(f"FATAL: {label} field {key!r} must be JSON integer, got {type(val).__name__} ({val!r})")
+    return val
+
 default_agy_fallback = require_bool(cfg, "default_agy_fallback", True, "fleet config")
+stage3_cutover_at = require_int(cfg, "stage3_cutover_at", 0, "fleet config")
+if stage3_cutover_at <= 0:
+    sys.exit(f"FATAL: fleet config field 'stage3_cutover_at' must be a positive Unix-ms integer, got {stage3_cutover_at!r}")
 
 for idx, p in enumerate(projects, start=1):
     pid = str(p.get("project", "")).strip()
@@ -214,6 +225,9 @@ for idx, p in enumerate(projects, start=1):
     require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid or idx}")
     require_bool(p, "create_space_if_missing", False, f"project {pid or idx}")
     require_bool(p, "publish_locked", False, f"project {pid or idx}")
+    p_cutover = require_int(p, "stage3_cutover_at", stage3_cutover_at, f"project {pid or idx}")
+    if p_cutover <= 0:
+        sys.exit(f"FATAL: project {pid or idx} stage3_cutover_at must be a positive Unix-ms integer, got {p_cutover!r}")
 
     if not PROJECT_ID_RE.match(pid):
         sys.exit(f"FATAL: project #{idx} invalid id: {pid!r}")
@@ -670,6 +684,7 @@ if output_path and not validate_only:
         p_agy_fallback = require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid}")
         p_publish = require_bool(p, "publish", False, f"project {pid}")
         p_profile = p.get("default_profile", "feature")
+        p_stage3_cutover_at = require_int(p, "stage3_cutover_at", stage3_cutover_at, f"project {pid}")
         p_codex_backend = p.get(
             "codex_backend",
             "codex" if (p_profile == "hardened" and not p_ext_sandbox) else cfg.get("default_codex_backend", "auto"),
@@ -702,6 +717,7 @@ if output_path and not validate_only:
             f"    scope_mode: {yq(p.get('scope_mode', 'warn'))}",
             f"    l1_cmd: {yq(p['l1_cmd'])}",
             f"    check_timeout_seconds: {int(p.get('check_timeout_seconds', chk_default))}",
+            f"    stage3_cutover_at: {p_stage3_cutover_at}",
         ]
         if tools_dir is not None:
             proj_lines.append(f"    tools: {yq(str(tools_dir))}")

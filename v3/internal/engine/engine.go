@@ -23,13 +23,14 @@ import (
 )
 
 type Policy struct {
-	RoleProviders map[string][]string `yaml:"role_providers"`
-	ScopeMode     string              `yaml:"scope_mode"`
-	L1Cmd         string              `yaml:"l1_cmd"`
-	L3Cmd         string              `yaml:"l3_cmd"`
-	CheckSeconds  int                 `yaml:"check_timeout_seconds"`
-	Artifacts     string              `yaml:"artifacts"`
-	PreviewBase   string              `yaml:"preview_base"`
+	RoleProviders   map[string][]string `yaml:"role_providers"`
+	ScopeMode       string              `yaml:"scope_mode"`
+	L1Cmd           string              `yaml:"l1_cmd"`
+	L3Cmd           string              `yaml:"l3_cmd"`
+	CheckSeconds    int                 `yaml:"check_timeout_seconds"`
+	Artifacts       string              `yaml:"artifacts"`
+	PreviewBase     string              `yaml:"preview_base"`
+	Stage3CutoverAt int64               `yaml:"stage3_cutover_at"`
 
 	Scope          []string `yaml:"-"`
 	Space          string   `yaml:"-"`
@@ -62,6 +63,60 @@ func (e *Engine) baseBranch() string {
 		return "main"
 	}
 	return e.Branch
+}
+
+// CanExecuteCodeTask reports whether a code task satisfies the Stage 3 cutover gate.
+// Legacy tasks (cutoverAt <= 0 or t.Created < cutoverAt) are allowed unless t.Stage3Required is set.
+// Post-cutover tasks require either a valid latest-round passing SpecReview matching t.SpecReviewID,
+// or an eligible FastTrack task (empty SpecPath, non-hardened profile, non-dual review mode).
+func CanExecuteCodeTask(s book.State, t book.Task, cutoverAt int64) bool {
+	if !t.Stage3Required && (cutoverAt <= 0 || t.Created < cutoverAt) {
+		return true
+	}
+	if t.FastTrack {
+		if strings.TrimSpace(t.SpecPath) != "" || t.SpecReviewID != "" || t.ReviewMode == "dual" {
+			return false
+		}
+		effProfile := t.Profile
+		if effProfile == "" {
+			effProfile = s.Projects[t.Project].DefaultProfile
+		}
+		effProfile = book.EffectiveProfile(effProfile)
+		return effProfile != "" && effProfile != book.ProfileHardened
+	}
+	if t.SpecReviewID == "" {
+		return false
+	}
+	sr, ok := s.SpecReviews[t.SpecReviewID]
+	if !ok || sr.ID == "" || sr.ID != t.SpecReviewID {
+		return false
+	}
+	if sr.Project != t.Project {
+		return false
+	}
+	if sr.CaseID == "" || sr.Round < 1 {
+		return false
+	}
+	if sr.Status != "pass" || sr.OpenFindings != 0 {
+		return false
+	}
+	for _, f := range sr.Findings {
+		if f.Status == "open" || f.Status == "still_open" {
+			return false
+		}
+	}
+	for _, other := range s.SpecReviews {
+		if other.CaseID == sr.CaseID && other.Round > sr.Round {
+			return false
+		}
+	}
+	if t.SpecPath != "" && sr.SpecPath != t.SpecPath {
+		return false
+	}
+	if t.Profile != "" && sr.Profile != "" && t.Profile != sr.Profile {
+		return false
+	}
+	return true
 }
 func (e *Engine) Validate() error {
 	if (len(e.Files) == 0) == (e.L1Cmd == "") {

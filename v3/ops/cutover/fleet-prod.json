@@ -19,6 +19,7 @@
   "default_wall_seconds": 3600,
   "default_idle_seconds": 600,
   "default_check_timeout_seconds": 480,
+  "stage3_cutover_at": 1797445000000,
   "seats": [
     {
       "provider": "agy",
