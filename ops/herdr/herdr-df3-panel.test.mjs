@@ -21,16 +21,20 @@ import {
   LOCAL_API_SH,
   LOCAL_PUBLIC_ORIGIN_SH,
   LOCAL_REQUEST_SH,
+  LOCAL_SCORECARD_SH,
   LOCAL_STATUS_SH,
-  PROJECTS,
+  PROJECT_REGISTRY,
   buildAnswerPayload,
   buildRequestCommandArgs,
   buildTaskPipeline,
   dagLayers,
+  factoryEventsRequest,
   findHerdrTargetForTask,
   groupByProject,
   isExpandedUrl,
   normalizeDf3State,
+  normalizeFactoryEvents,
+  normalizeFactoryScorecard,
   normalizeRequestParams,
   pickActiveRequest,
 } from "./app/mods/factory-map/workspace.js";
@@ -80,7 +84,7 @@ const LIVE_STATUS_JSON = {
     codex: { at_ms: 1797280593699, state: "observed" },
     devin: { at_ms: 1797280592906, state: "QUOTA_UNAVAILABLE" },
   },
-  projects: Object.values(PROJECTS).map((p) => ({
+  projects: Object.values(PROJECT_REGISTRY).map((p) => ({
     id: p.id,
     rank: p.rank,
     slots: 2,
@@ -202,11 +206,33 @@ const USAGE_SNAPSHOT_FIXTURE = {
     ],
   },
   scorecard: {
+    hilbert: {
+      "24h": { turns: 31, tool_calls: 10, cache_hit_pct: 67, tokens: 222000, api_equivalent_usd: 2.25, pocket_usd: 0.44 },
+    },
+    // Deliberately stale. No value from this block may enter the native scorecard.
     factory: {
       "24h": { merged: 4, first_pass_pct: 75, avg_rounds: 1.2, median_duration_ms: 420000, tokens: 320000, cache_hit_pct: 82, api_equivalent_usd: 4.5, pocket_usd: 0 },
       "7d": { merged: 19, first_pass_pct: 84, avg_rounds: 1.1, median_duration_ms: 390000, tokens: 1800000, cache_hit_pct: 86, api_equivalent_usd: 22.1, pocket_usd: 0 },
     },
   },
+};
+
+const LIVE_SCORECARD = {
+  summary_24h: {
+    accepted_in_book: 5, intermediate_workers_done: 3, published: 0, first_pass_rate: 0.875,
+    tokens_in: 32000, tokens_out: 4000, cost_micro: null,
+  },
+  summary_7d: {
+    accepted_in_book: 15, intermediate_workers_done: 8, published: 2, first_pass_rate: 0,
+    tokens_in: 0, tokens_out: 0, cost_micro: 0,
+  },
+};
+const LIVE_EVENTS = {
+  next_cursor: "200:1",
+  recent_events: [
+    { seq: 200, idx: 1, kind: "task_waiting_owner", task: "T02", project: "darkfactory", message: "Approve <release>?" },
+    { seq: 200, idx: 0, kind: "task_done", task: "T01", message: "Old activity" },
+  ],
 };
 
 const HUB_TELEMETRY_FIXTURE = {
@@ -361,6 +387,8 @@ async function listJsFiles(dir) {
 test("POSIX sh syntax check (/bin/sh -n -c) passes on ALL df3 shell helpers with zero escaped quotes inside single quotes", () => {
   const scripts = {
     LOCAL_API_SH,
+    LOCAL_SCORECARD_SH,
+    LOCAL_EVENTS_SH: factoryEventsRequest("101:3").script,
     LOCAL_ANSWER_SH,
     LOCAL_STATUS_SH,
     LOCAL_REQUEST_SH,
@@ -391,6 +419,7 @@ test("0-PII, 0-tailnet-hostname, 0-secret, and GPUI static hygiene across factor
     assert.doesNotMatch(src, /svg\(\)\.path\(/, `${file} must pass path directly to svg(path)`);
     assert.doesNotMatch(src, /\.(?:bg|text_color|border_color)\([^)]*["'`]transparent["'`]/, `${file} must use #00000000 instead of transparent`);
     assert.doesNotMatch(src, /from\s+["']\.\.\//, `${file} must have zero cross-mod ../ relative imports`);
+    assert.doesNotMatch(src, /(?:^|[^.\w])notify\s*\(|\bherdr\.notify\s*\(/m, `${file} must not emit toasts`);
     assert.doesNotMatch(src, /\.ts\.net/i, `${file} must not hardcode raw tailnet hostname`);
     assert.doesNotMatch(src, /@gmail\.com|@yandex\.|@mail\.ru/i, `${file} must not contain personal emails`);
   }
@@ -599,7 +628,7 @@ test("unified panel defaults to Usage, shows [Usage | df3 | Sessions] + Web ↗,
   click(byId(schemaTree, "tab-queue"));
   assert.equal(view.df3.subtab, "queue");
   const queueTree = view.render();
-  for (const pid of Object.keys(PROJECTS)) {
+  for (const pid of Object.keys(PROJECT_REGISTRY)) {
     assert.ok(byId(queueTree, `queue-project-${pid}`), `missing project group ${pid}`);
   }
 
@@ -860,7 +889,7 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
     exec: async () => ({ code: 0, stdout: "{}", stderr: "" }),
     focused: () => null,
     machines: () => [{ name: "cloud-worker", layout: "ready" }, { name: "cloud-hub", layout: "ready" }],
-    notify: () => {},
+    notify: () => assert.fail("factory-map must not emit toasts"),
     panes: () => [],
     props: () => ({}),
     run: () => null,
@@ -879,7 +908,7 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
   const evalDf3View = df3ViewSrc
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-kit";/m, "const { div } = __kit;")
     .replace(/^import\s+\*\s+as\s+gpuiBase\s+from\s+"gpui-base";/m, "const gpuiBase = __base;")
-    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"herdr";/m, "const { exec, notify, panes, run, shared, spaces, terminals } = __herdr;")
+    .replace(/^import\s+(\{[^}]*\})\s+from\s+"herdr";/m, "const $1 = __herdr;")
     .replace(/^import\s+(\{[\s\S]*?\})\s+from\s+"\.\/df3-model\.js";/m, "const $1 = __model;")
     .replace(/export async function /g, "async function ")
     .replace(/export class Df3Controller/, "class Df3Controller");
@@ -891,15 +920,16 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
   const evalMain = mainSrc
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-kit";/m, "const { View, div, svg } = __kit;")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"gpui-base";/m, "const { h_flex, v_flex } = __base;")
-    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+"herdr";/m, "const { checking, exec, focused, machines, notify, props, run, settings, setShared, shared, spaces } = __herdr;")
+    .replace(/^import\s+(\{[^}]*\})\s+from\s+"herdr";/m, "const $1 = __herdr;")
+    .replace(/^import\s+(\{[^}]*\})\s+from\s+"\.\/df3-model\.js";/m, "const $1 = __model;")
     .replace(/^import\s+(\{[\s\S]*?\})\s+from\s+"\.\/df3-view\.js";/m, "const $1 = __df3View;")
     .replace(/^export\s+\{[^}]*\};/gm, "")
     .replace(/^export const /gm, "const ")
     .replace(/export default class FactoryMap/, "class FactoryMap");
   const StrictFactoryMap = new Function(
-    "__kit", "__base", "__herdr", "__df3View",
+    "__kit", "__base", "__herdr", "__df3View", "__model",
     `${evalMain}\nreturn FactoryMap;`,
-  )(strictKit, strictBase, strictHerdr, df3ViewMod);
+  )(strictKit, strictBase, strictHerdr, df3ViewMod, modelMod);
 
   const findScrollChain = (node, ancestors = []) => {
     const chain = [...ancestors, node];
@@ -938,6 +968,8 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
     // Empty/offline render of all views
     view.snap = null;
     view.df3.state = null;
+    view.df3.scorecard = null;
+    view.df3.latestEvent = null;
     view.df3.error = "offline";
 
     view.tab = "fleet";
@@ -959,6 +991,8 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
     // Populated render of ALL views (including expanded composer + NeedsYou + Sparklines + Trends + Cloud €)
     view.snap = USAGE_SNAPSHOT_FIXTURE;
     view.df3.state = modelMod.normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
+    view.df3.scorecard = normalizeFactoryScorecard(LIVE_SCORECARD);
+    view.df3.latestEvent = normalizeFactoryEvents(LIVE_EVENTS).recent.at(-1);
     view.df3.error = null;
     view.df3.composerOpen = true;
     view.df3.actionMessage = "Тестовое сообщение";
@@ -982,4 +1016,236 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
       assertScrollableView(view.render(), `df3-scroll-${sub}`, `${modeTag}/df3-${sub}`);
     }
   }
+});
+
+test("live scorecard and inline activity use HTTPS independently from snapshot FinOps and Hilbert", async (t) => {
+  resetHost();
+  const origin = "https://worker.example.test";
+  host.props = { webUrl: origin + "/", ownerKey: "fixture" };
+  host.shared.set("df3.factoryEventsCursor", "9:2");
+  host.shared.set("df.telemetry", HUB_TELEMETRY_FIXTURE);
+  const endpoints = new Map([
+    ["__DF_SNAPSHOT_URL__", USAGE_SNAPSHOT_FIXTURE],
+    [origin + "/api/state?mode=live", LIVE_API_STATE_JSON],
+    [origin + "/api/scorecard?window=24h", LIVE_SCORECARD],
+    [origin + "/api/factory-events?after=0:0&limit=50", LIVE_EVENTS],
+  ]);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push([url, options]);
+    return { ok: true, json: () => endpoints.get(url) };
+  });
+  const view = new FactoryMap();
+  view.init();
+  await view.refresh();
+  assert.deepEqual(calls.map(([url]) => url).sort(), [...endpoints.keys()].sort());
+  for (const [url, options] of calls) {
+    if (url === "__DF_SNAPSHOT_URL__") {
+      assert.equal(options?.headers?.Authorization, undefined);
+    } else {
+      assert.equal(options.method, "GET");
+      assert.deepEqual(options.headers.Authorization.split(" "), ["Bearer", host.props.ownerKey]);
+      assert.equal(options.redirect, "error");
+    }
+  }
+  assert.equal(view.df3.state.source, "api_https");
+  assert.equal(host.execCalls.length, 0);
+  assert.match(textOf(view.render()), /Antigravity Ultra.*FinOps.*€12\.85.*GCP Welcome.*€240\.00.*Machines/);
+  for (const mode of ["overview", "trends"]) {
+    view.usageView = mode;
+    const tree = view.render();
+    const card = textOf(byId(tree, "scorecard-card"));
+    assert.match(card, /Factory.*24h.*5 accepted · 3 intermediate · 0 published.*87\.5% first pass.*36k tok.*unmetered subscription/);
+    assert.match(card, /7d.*15 accepted · 8 intermediate · 2 published.*0% first pass.*0 tok.*\$0\.00/);
+    assert.match(card, /Hilbert.*31 turns.*10 tools.*\$0\.44/);
+    assert.doesNotMatch(card, /merged|320k tok|NaN|undefined/);
+    assert.doesNotMatch(textOf(tree), /Snapshot (?:undated|\d{4}-\d{2}-\d{2})/);
+  }
+  for (const tab of ["fleet", "sessions", "df3"]) {
+    view.tab = tab;
+    const banner = textOf(byId(view.render(), "factory-event-banner"));
+    assert.match(banner, /Needs you.*darkfactory · T02 · Approve <release>\?/);
+    assert.doesNotMatch(banner, /Old activity/);
+  }
+  await view.refreshDf3();
+  assert.deepEqual(host.notifications, []);
+  assert.equal(host.shared.get("df3.factoryEventsCursor"), "9:2", "map must never acknowledge the status bar feed");
+});
+
+test("worker fallback sends only fixed loopback reads, never the desktop key or a webhook ACK", async (t) => {
+  resetHost();
+  host.props = { webUrl: "https://worker.example.test", ownerKey: "desktop-only" };
+  t.mock.method(globalThis, "fetch", async () => ({ ok: false, status: 503 }));
+  const commands = new Map([
+    [LOCAL_API_SH, LIVE_API_STATE_JSON],
+    [LOCAL_SCORECARD_SH, LIVE_SCORECARD],
+    [factoryEventsRequest().script, { events: [{ cursor: "1:0", kind: "task_done", task_id: "T01" }] }],
+  ]);
+  host.execImpl = (_cmd, args) => ({ code: 0, stdout: JSON.stringify(commands.get(args[1])) });
+  const view = new FactoryMap();
+  view.init();
+  await view.refreshDf3();
+  assert.equal(host.execCalls.length, commands.size);
+  assert.deepEqual(new Set(host.execCalls.map(([, args]) => args[1])), new Set(commands.keys()));
+  for (const [cmd, args, opts] of host.execCalls) {
+    assert.equal(cmd, "sh");
+    assert.equal(opts.on, "cloud-worker");
+    assert.match(args[1], /serve\.env/);
+    assert.match(args[1], /127\.0\.0\.1:7313\/api\//);
+    assert.doesNotMatch(args[1], /desktop-only|\/ack\b|--write|POST/);
+  }
+  assert.equal(view.df3.state.source, "api_local");
+  assert.equal(view.df3.error, null);
+  for (const mode of ["overview", "trends"]) {
+    view.usageView = mode;
+    const tree = view.render();
+    assert.match(textOf(byId(tree, "scorecard-card")), /Factory.*5 accepted/);
+    assert.doesNotMatch(textOf(byId(tree, "scorecard-card")), /Hilbert/);
+    assert.match(textOf(byId(tree, "factory-event-banner")), /Task completed.*T01/);
+  }
+  assert.deepEqual(host.notifications, []);
+  assert.equal(host.shared.has("df3.factoryEventsCursor"), false);
+});
+
+test("missing, forbidden, empty and malformed optional feeds retain live state, Usage and Hilbert without stale factory data", async (t) => {
+  resetHost();
+  host.shared.set("df3.webUrl", "https://worker.example.test");
+  host.shared.set("df.telemetry", HUB_TELEMETRY_FIXTURE);
+  host.execImpl = () => ({ code: 22, stderr: "optional route unavailable" });
+  let optional;
+  const ok = (data) => ({ ok: true, json: () => data });
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === "__DF_SNAPSHOT_URL__") return ok(USAGE_SNAPSHOT_FIXTURE);
+    if (url.includes("/api/state")) return ok(LIVE_API_STATE_JSON);
+    return optional;
+  });
+  const view = new FactoryMap();
+  view.init();
+  for (optional of [
+    { ok: false, status: 404 }, { ok: false, status: 403 }, ok(null), ok({}), ok([]),
+    { ok: true, status: 204, json: () => JSON.parse("") },
+    ok({ summary_24h: [], summary_7d: {}, recent_events: [{ kind: "unknown" }], events: null }),
+  ]) {
+    view.df3.latestEvent = normalizeFactoryEvents(LIVE_EVENTS).recent.at(-1);
+    view.df3.scorecard = normalizeFactoryScorecard(LIVE_SCORECARD);
+    await view.refresh();
+    assert.equal(view.error, null);
+    assert.equal(view.df3.error, null);
+    assert.equal(view.df3.state.tasks.length, 4);
+    assert.equal(view.df3.scorecard, null);
+    assert.equal(view.df3.latestEvent, null);
+    view.tab = "fleet";
+    const usage = view.render();
+    assert.equal(byId(usage, "factory-event-banner"), undefined);
+    const card = textOf(byId(usage, "scorecard-card"));
+    assert.match(card, /Hilbert.*31 turns/);
+    assert.doesNotMatch(card, /Factory|merged|NaN|undefined/);
+    assert.match(textOf(usage), /Antigravity Ultra.*FinOps.*VM est\..*API log.*GCP Welcome/);
+    view.tab = "sessions";
+    assert.match(textOf(view.render()), /ALL FLEET AGENT SESSIONS \(2\)/);
+    view.tab = "df3";
+    assert.ok(byId(view.render(), "schema-task-T02"));
+  }
+  assert.deepEqual(host.notifications, []);
+});
+
+test("partial live scorecard preserves unmetered, missing and measured-zero values", () => {
+  resetHost();
+  const view = new FactoryMap();
+  view.init();
+  view.df3.scorecard = normalizeFactoryScorecard({
+    summary_24h: { accepted_in_book: 0, first_pass_rate: null, tokens_in: null, tokens_out: 0, cost_micro: null },
+    summary_7d: { accepted_in_book: 4, first_pass_rate: 0.5, tokens_in: 500, tokens_out: 100, cost_micro: 250000 },
+  });
+  const card = textOf(byId(view.render(), "scorecard-card"));
+  assert.match(card, /0 accepted · — intermediate · — published.*— first pass · — tok · unmetered subscription/);
+  assert.match(card, /4 accepted.*50% first pass · 600 tok · \$0\.25/);
+  assert.doesNotMatch(card, /\$0\.00|NaN|undefined/);
+  view.df3.scorecard = normalizeFactoryScorecard({ summary_7d: { published: 1 } });
+  const partial = textOf(byId(view.render(), "scorecard-card"));
+  assert.match(partial, /1 published.*— first pass · — tok · —/);
+  assert.doesNotMatch(partial, /unmetered|\$0\.00/);
+});
+
+test("a stalled scorecard cannot hide live tasks or activity, and lost state is marked offline", async (t) => {
+  resetHost();
+  host.shared.set("df3.webUrl", "https://worker.example.test");
+  const pending = Promise.withResolvers();
+  let offline = false;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.includes("/api/scorecard")) await pending.promise;
+    if (url.includes("/api/state") && offline) throw new Error("network unavailable");
+    const data = url.includes("/api/state") ? LIVE_API_STATE_JSON :
+      url.includes("/api/scorecard") ? LIVE_SCORECARD : LIVE_EVENTS;
+    return { ok: true, json: () => data };
+  });
+  const view = new FactoryMap();
+  view.init();
+  view.tab = "df3";
+  const paints = [];
+  const refresh = view.refreshDf3({ notify() {
+    const tree = view.render();
+    paints.push([Boolean(byId(tree, "schema-task-T02")), Boolean(byId(tree, "factory-event-banner"))]);
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(paints.at(-1), [true, true]);
+  assert.equal(view.df3.scorecard, null);
+  pending.resolve();
+  await refresh;
+  assert.equal(view.df3.scorecard["24h"].accepted, 5);
+  offline = true;
+  host.execImpl = () => ({ code: 1, stderr: "password=fixture" });
+  await view.refreshDf3();
+  assert.match(textOf(byId(view.render(), "df3-source-badge")), /Офлайн/);
+  assert.doesNotMatch(view.df3.error, /fixture/);
+  assert.equal(view.df3.latestEvent.title, "Needs you");
+  offline = false;
+  await view.refreshDf3();
+  assert.match(textOf(byId(view.render(), "df3-source-badge")), /Live API/);
+  assert.equal(view.df3.error, null);
+});
+
+test("independent feeds recover and late refreshes cannot overwrite a newer generation", async (t) => {
+  resetHost();
+  host.shared.set("df3.webUrl", "https://worker.example.test");
+  let old = true;
+  const blocked = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (old) await blocked.promise;
+    const data = url.includes("/api/state") ? LIVE_API_STATE_JSON :
+      url.includes("/api/scorecard") ? LIVE_SCORECARD : LIVE_EVENTS;
+    return { ok: true, json: () => data };
+  });
+  const view = new FactoryMap();
+  view.init();
+  const pending = view.refreshDf3();
+  old = false;
+  await view.refreshDf3();
+  assert.equal(view.df3.loading, false);
+  const newer = [view.df3.state, view.df3.scorecard, view.df3.latestEvent];
+  blocked.resolve();
+  await pending;
+  assert.equal(view.df3.state, newer[0]);
+  assert.equal(view.df3.scorecard, newer[1]);
+  assert.equal(view.df3.latestEvent, newer[2]);
+  assert.equal(view.df3.latestEvent.title, "Needs you");
+  assert.deepEqual(host.notifications, []);
+});
+
+test("web and missing-terminal feedback stay inline without panel notifications", async () => {
+  resetHost();
+  const view = new FactoryMap();
+  view.init();
+  view.df3.state = normalizeDf3State(LIVE_API_STATE_JSON);
+  assert.equal(await view.openWebObservatory(), false);
+  assert.match(textOf(byId(view.render(), "df3-web-error")), /DF3_PUBLIC_ORIGIN/);
+  host.shared.set("df3.webUrl", "https://worker.example.test");
+  host.execImpl = () => ({ code: 0 });
+  assert.equal(await view.openWebObservatory(), true);
+  assert.equal(byId(view.render(), "df3-web-error"), undefined);
+  view.tab = "df3";
+  host.spaces = [];
+  click(byId(view.render(), "schema-task-T02"));
+  assert.match(textOf(byId(view.render(), "df3-action-banner")), /T02.*darkfactory/);
+  assert.deepEqual(host.notifications, []);
 });

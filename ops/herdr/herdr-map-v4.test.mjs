@@ -8,7 +8,11 @@ import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { registerHooks } from 'node:module';
-import { div, host, PathBuilder } from './test-fixtures/workspace-host.mjs';
+import { host } from './test-fixtures/workspace-host.mjs';
+import {
+  PROJECTS, buildTaskPipeline, findHerdrTargetForTask, groupByProject, normalizeDf3State,
+  normalizeFactoryEvents, normalizeFactoryScorecard, safeLogText,
+} from './app/mods/factory-map/df3-model.js';
 import { scanFactory, rollup, appendSample, createMonitor } from './df-herdr-telemetry.mjs';
 import { projectsOverview, taskPipeline, sparkline, runMap } from './factory-map-v4.mjs';
 import * as map from './factory-map-v4.mjs';
@@ -107,20 +111,35 @@ const activateRow = async node => {
   }
   await Promise.all(tasks);
 };
-const stubRaster = t => {
-  const originalStroke = PathBuilder.stroke;
-  const originalFill = PathBuilder.fill;
-  const originalWindow = globalThis.window;
-  PathBuilder.stroke = () => div();
-  PathBuilder.fill = () => div();
-  globalThis.window = { paint_path: () => div() };
-  t.after(() => {
-    PathBuilder.stroke = originalStroke;
-    PathBuilder.fill = originalFill;
-    if (originalWindow === undefined) delete globalThis.window;
-    else globalThis.window = originalWindow;
+// Native UI tests use the live request and task schema. Control-room links
+// and the terminal map still carry numeric IDs in a different namespace.
+function liveState(overrides = {}) {
+  return normalizeDf3State({
+    At: 12000, Writable: true, Slots: 3,
+    Projects: { darkfactory: { ID: 'darkfactory', Name: 'Darkfactory', Space: 'project' } },
+    Requests: [
+      { ID: 'R1', Project: 'darkfactory', Title: 'Current request', Status: 'active' },
+      { ID: 'R2', Project: 'darkfactory', Title: 'Completed request', Status: 'done' },
+    ],
+    Tasks: [
+      { ID: 'T42', Project: 'darkfactory', Request: 'R1', Status: 'running', Title: 'Current task' },
+      { ID: 'T43', Project: 'darkfactory', Request: 'R2', Status: 'done', Title: 'Completed task' },
+    ],
+    Runs: [
+      { ID: 'run-42', Task: 'T42', Tab: 'worker-42', Model: 'native-worker', Role: 'worker', Status: 'running', ContextPct: 12 },
+    ],
+    ...overrides,
   });
-};
+}
+
+function liveMap(state = liveState()) {
+  const view = new FactoryMap();
+  view.init();
+  view.tab = 'df3';
+  view.df3.state = state;
+  return view;
+}
+
 const darkfactoryRun = () => ({ ...liveTree, worker: { model: 'worker-model', branch: 'worker-branch' }, slot: { ...liveTree.slot, attemptId: 'a' } });
 const darkfactorySnap = () => ({
   boardStatus: { ok: true },
@@ -137,13 +156,6 @@ const liveTree = {
 
 const urlLink = raw => ({ kind: 'url', url: raw, raw });
 const fileLink = raw => ({ kind: 'file', raw, path: raw });
-const inspectSnap = () => {
-  const snap = darkfactorySnap();
-  snap.boardExplorer.projects[0].lanes.completed.push({
-    id: '43', channel: 'darkfactory', state: 'done', title: 'Completed darkfactory card',
-  });
-  return snap;
-};
 const assertInspectRequest = id => {
   const request = host.shared.get('df.inspectTask');
   assert.deepEqual(Object.keys(request ?? {}).sort(), ['taskId', 'ts']);
@@ -154,10 +166,6 @@ const assertPanelShown = () => assert.deepEqual(host.actions, [
   ['layout.select', { stack: 'panel-body', child: 'factory-map' }],
   ['layout.show', { id: 'panel' }],
 ]);
-const renderInspectMap = (view, snap) => {
-  view.snap = snap;
-  view.render();
-};
 const runtimeLink = hex => fileLink(`/worker/df-42-${hex}`);
 const runtimeTerminal = (patch = {}) => ({
   state: 'live',
@@ -283,67 +291,54 @@ test('task link malformed clicks never fall through to shell openers', async () 
   assert.equal(host.execCalls[0][1].at(-1), unrelatedUrl);
 });
 
-test('task link handoff selects exact active and completed tasks in factory map', async t => {
+test('task link handoff targets the exact active or completed card without selecting an unrelated dfc ID', async () => {
   for (const id of ['42', '43']) {
     workspace();
-    const raw = `df://task/${id}`;
+    const raw = 'df://task/' + id;
     const link = id === '43' ? { kind: 'file', raw, path: null } : urlLink(raw);
     assert.equal(await links.handleLink({ link, source: {} }), 'handled');
     assertInspectRequest(id);
     assertPanelShown();
-    assert.equal(host.execCalls.length, 0);
-
-    const view = new FactoryMap();
-    view.init();
-    t.mock.method(view, 'renderMapView', () => div());
-    renderInspectMap(view, inspectSnap());
-    assert.equal(view.selectedRunId, id);
-    assert.equal(view.channelFilter, 'darkfactory');
-    assert.equal(view.tab, 'map');
-    assert.equal(view.forceFullMap, true);
-    assert.equal(view.selectedRun()?.taskId, id);
-
-    const manual = id === '42' ? '43' : '42';
-    view.selectedRunId = manual;
+    host.props = { id, state: id === '43' ? 'done' : 'running' };
+    const card = new TaskCard(); card.init();
+    card.showRaw = true;
+    card.render();
+    assert.equal(card.taskId, id);
+    assert.equal(card.showRaw, false);
+    card.showRaw = true;
+    card.render();
+    assert.equal(card.showRaw, true, 'a consumed event must not erase a manual selection');
+    const view = liveMap();
+    view.df3.selectedReqId = 'R2';
     view.render();
-    assert.equal(view.selectedRunId, manual, 're-render must not replay a consumed inspect event');
+    assert.equal(view.df3.selectedReqId, 'R2', 'numeric links cannot select a different T-prefixed task');
+    assert.equal(host.execCalls.length, 0);
   }
 });
 
-test('task link handoff can wait for a not-yet-loaded factory map snapshot', async () => {
+test('status task handoff survives a pending dfc state load and is consumed only once', () => {
   workspace();
-  assert.equal(await links.handleLink({ link: urlLink('df://task/42'), source: {} }), 'handled');
-  const view = new FactoryMap();
-  view.init();
-  view.renderMapView = () => div();
-  renderInspectMap(view, null);
-  renderInspectMap(view, darkfactorySnap());
-  assert.equal(view.selectedRunId, '42');
-  assert.equal(view.selectedRun()?.taskId, '42');
+  const view = liveMap(null);
+  host.shared.set('df.mapTab', { request: 'R2' });
+  assert.match(textOf(view.render()), /Загружаем/);
+  assert.equal(host.shared.get('df.mapTab'), null);
+  view.df3.state = liveState();
+  assert.match(textOf(view.render()), /Completed request.*Completed task/);
+  click(byId(view.render(), 'req-pill-R1'));
+  assert.ok(byId(view.render(), 'schema-task-T42'));
+  assert.equal(byId(view.render(), 'schema-task-T43'), undefined);
+  assert.equal(host.execCalls.length, 0);
 });
 
-test('task link handoff warns and never selects missing ambiguous or unreachable tasks', async () => {
-  const ambiguousSnap = inspectSnap();
-  ambiguousSnap.boardExplorer.projects.push({ id: 'optimization', lanes: {
-    running: [{ id: '42', channel: 'optimization', state: 'claimed', title: 'Foreign duplicate' }],
-    ready: [], needsOwner: [], blocked: [], completed: [],
-  } });
-  for (const [label, id, snap, error] of [
-    ['missing', '99', inspectSnap(), null],
-    ['ambiguous duplicate across another project', '42', ambiguousSnap, null],
-    ['snapshot unreachable', '42', null, 'Snapshot unreachable'],
-  ]) {
-    workspace();
-    assert.equal(await links.handleLink({ link: urlLink(`df://task/${id}`), source: {} }), 'handled', label);
-    const view = new FactoryMap();
-    view.init();
-    view.renderMapView = () => div();
-    view.error = error;
-    renderInspectMap(view, snap);
-    assert.ok((host.notifications ?? []).some(notice => notice?.level === 'warning'), label);
-    assert.equal(view.selectedRunId, null, label);
-    assert.equal(host.execCalls.length, 0, label);
-  }
+test('missing project terminal reports an inline warning and never opens the wrong tab', () => {
+  workspace();
+  const view = liveMap();
+  host.spaces = [{ id: 'elsewhere', name: 'Optimization', tabs: [{ id: 'wrong', name: 'worker-42' }] }];
+  click(byId(view.render(), 'schema-task-T42'));
+  assert.match(textOf(byId(view.render(), 'df3-action-banner')), /T42.*darkfactory/);
+  assert.deepEqual(host.actions, []);
+  assert.deepEqual(host.execCalls, []);
+  assert.deepEqual(host.notifications ?? [], []);
 });
 
 test('task link explicit runtime focuses the exact live hc terminal without external ops', async t => {
@@ -468,11 +463,13 @@ test('task link explicit runtime falls back to the task map unless terminal iden
     noTerminalOrExternalAction();
     assert.equal(host.shared.get('df.inspectTask')?.taskId, '42', label);
     assertPanelShown();
-    const view = new FactoryMap();
-    view.init();
-    view.renderMapView = () => div();
-    renderInspectMap(view, snap);
-    assert.equal(view.selectedRun()?.taskId, '42', `${label} falls back to the same task map row`);
+    host.props = { id: '42' };
+    const card = new TaskCard(); card.init();
+    card.showRaw = true;
+    card.render();
+    assert.equal(card.showRaw, false, label + ' falls back to the same pinned card');
+    assert.equal(card.taskId, '42');
+    noTerminalOrExternalAction();
   }
 });
 
@@ -504,32 +501,20 @@ test('task link inspect event resets a pinned native card once without executing
   assert.equal(host.execCalls.length, 0);
 });
 
-test('checkpoint appears with age in docked and fullscreen active cards and only the exact native tab tooltip', async t => {
+test('native checkpoint tooltips require a fresh, unique match for the exact space, tab and name', () => {
   workspace();
-  stubRaster(t);
-  host.spaces[0].active = false; host.spaces[1].active = true;
-  const view = new FactoryMap(); view.init();
-  const snap = darkfactorySnap(), now = Date.now();
-  t.mock.method(Date, 'now', () => now);
-  const checkpoint = { text: 'Inspecting a test', source: 'worker', phase: 'working', updatedAt: new Date(now - 17000).toISOString() };
-  snap.activeTrees[0].slot.phase = 'working';
-  snap.activeTrees[0].checkpoint = checkpoint;
-  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => snap }));
-  t.mock.method(view, 'dotGrid', () => div());
-  view.size = { width: 430, height: 550 };
-  await view.refresh();
-  for (const expanded of [false, true]) {
-    view.expanded = expanded;
-    view.showProject('darkfactory');
-    const card = textOf(view.renderMapView({}));
-    assert.match(card, /Inspecting a test/);
-    assert.match(card, /\b17s\b/);
-    assert.match(textOf(byId(view.renderBoardView({}), 'board-task-darkfactory-42')), /Inspecting a test/);
-  }
   const tabs = new Tabs(); tabs.init();
-  assert.match(tabs.checkpointTooltip(host.spaces[1], host.spaces[1].tabs[1]), /Inspecting a test/);
-  assert.ok(!tabs.checkpointTooltip(host.spaces[0], host.spaces[1].tabs[1]));
-  assert.ok(!tabs.checkpointTooltip(host.spaces[1], host.spaces[1].tabs[3]));
+  const [control, project] = host.spaces;
+  const row = { spaceId: project.id, tabId: 'worker', tabName: 'DF #42', line: 'Inspecting a test · 17s' };
+  host.shared.set('df.checkpointTabs', { at: Date.now(), rows: [row] });
+  assert.match(tabs.checkpointTooltip(project, project.tabs[1]), /Inspecting a test.*17s/);
+  assert.equal(tabs.checkpointTooltip(control, project.tabs[1]), null);
+  assert.equal(tabs.checkpointTooltip(project, project.tabs[3]), null);
+  assert.equal(tabs.checkpointTooltip(project, { ...project.tabs[1], name: 'DF #43' }), null);
+  host.shared.set('df.checkpointTabs', { at: Date.now(), rows: [row, row] });
+  assert.equal(tabs.checkpointTooltip(project, project.tabs[1]), null);
+  host.shared.set('df.checkpointTabs', { at: Date.now() - 21_000, rows: [row] });
+  assert.equal(tabs.checkpointTooltip(project, project.tabs[1]), null);
 });
 
 test('workspace v2: history is bounded, per Space, and branches only on new navigation', () => {
@@ -552,9 +537,9 @@ test('workspace v2: history is bounded, per Space, and branches only on new navi
 test('workspace v2: native worker/critic are click-only; arrows return to Map and replay the exact tab', () => {
   workspace();
   const tabs = new Tabs(); tabs.init();
-  const map = new FactoryMap(); map.init();
+  const map = liveMap();
   map.expanded = true;
-  map.snap = { activeTrees: [liveTree] };
+
   const [control, project] = host.spaces;
   control.active = false; project.active = true;
   project.tabs[0].active = false; project.tabs[1].active = true;
@@ -566,12 +551,11 @@ test('workspace v2: native worker/critic are click-only; arrows return to Map an
   control.active = true; project.active = false;
   tabs.render();
 
-  for (const [nodeId, tabId] of [['worker', 'worker'], ['l2', 'critic']]) {
-    const graph = map.buildPipelineData();
-    const drawer = map.renderDrawer({}, graph.nodes.find(n => n.id === nodeId), null);
-    const link = nodes(drawer).find(n => n.events.on_click && textOf(n).includes(`Open ${tabId} tab`));
-    assert.ok(link, `missing ${tabId} tab action on fullscreen Map`);
-    click(link);
+  for (const tabId of ['worker', 'critic']) {
+    map.df3.state.runs[0].tab = project.tabs.find(t => t.id === tabId).name;
+    map.df3.state.runs[0].role = tabId;
+    click(byId(map.render(), 'schema-task-T42'));
+
     assert.ok(project.active && project.tabs.find(t => t.id === tabId).active);
     const atProject = tabs.render();
     assert.ok(byId(atProject, `tab-${tabId}`));
@@ -592,12 +576,14 @@ test('workspace v2: native worker/critic are click-only; arrows return to Map an
 test('workspace v2: ordinary task tab hops do not insert the previous target tab into history', () => {
   workspace();
   const tabs = new Tabs(); tabs.init();
-  const map = new FactoryMap(); map.init();
+  const map = liveMap();
   const [control, project] = host.spaces;
-  project.tabs.push({ id: 'task-43', name: '#43' });
+  project.tabs.push({ id: 'task-43', name: 'T43' });
+  map.df3.selectedReqId = 'R2';
   tabs.render();
   host.afterRun = () => tabs.render();
-  map.openTaskTab({ id: '43', channel: 'darkfactory' });
+  click(byId(map.render(), 'schema-task-T43'));
+
   host.afterRun = null;
   assert.ok(project.active && project.tabs.find(t => t.id === 'task-43').active);
 
@@ -609,7 +595,7 @@ test('workspace v2: ordinary task tab hops do not insert the previous target tab
   assert.ok(project.active && project.tabs.find(t => t.id === 'task-43').active);
 });
 
-test('workspace v2: status renders exactly host, live model/context, queue and quota/budget', () => {
+test('status keeps host, quota and exact session context when switching between live worker and critic', () => {
   workspace();
   host.spaces[0].active = false; host.spaces[1].active = true;
   const status = new Status(); status.init();
@@ -617,427 +603,294 @@ test('workspace v2: status renders exactly host, live model/context, queue and q
     { space: 'Darkfactory', host: 'another', ageSec: 0, model: 'foreign-model', ctxPct: 90 },
     { space: 'Darkfactory', host: 'cloud-worker', ageSec: 1, model: 'test-model', ctxPct: 0 },
   ], agyQuota: { windows: [{ label: 'Gemini 5h', remPct: 15 }] } };
-  status.snap = { boardStatus: { ok: true }, running: [{}], queued: [{}, {}], needsOwner: [{}],
-    finops: { estimatedMonthCostEur: 2.5 } };
+  status.state = liveState({ Queue: ['T08', 'T09'] });
   const segments = status.render().kids;
-  assert.deepEqual(segments.map(n => n.key), ['df-host-pill', 'df-ctx-pill', 'df-board-pill', 'df-quota-pill']);
+  assert.deepEqual(segments.map(n => n.key), ['df-host-pill', 'df-ctx-pill', 'df-active-task-pill', 'df-board-pill', 'df-quota-pill']);
   assert.match(textOf(segments[0]), /cloud-worker/);
   assert.match(textOf(segments[1]), /test-model.*ctx 0%/);
-  assert.match(textOf(segments[2]), /1 running.*2 queued.*1 owner/);
-  assert.match(textOf(segments[3]), /15%.*2\.50/);
-  status.hub.sessions.pop(); status.snap.boardStatus.ok = false;
+  assert.match(textOf(segments[2]), /T42.*Current task/);
+  assert.match(textOf(segments[3]), /1 running.*2 queued/);
+  assert.equal(textOf(segments[4]), 'Gemini 5h 15%');
+  status.hub.sessions.pop(); status.state = null;
   const missing = status.render().kids;
   assert.doesNotMatch(textOf(missing[1]), /foreign-model/);
-  assert.match(textOf(missing[2]), /unavailable/i);
+  assert.match(textOf(missing[2]), /offline/i);
 
   const project = host.spaces[1];
+  project.tabs[1].name = 'DF #T42';
+  project.tabs[2].name = 'L2 #T42';
   for (const tab of project.tabs) tab.active = tab.id === 'worker';
-  const nativeTree = JSON.parse(JSON.stringify(liveTree));
-  nativeTree.worker = { model: 'native-worker', contextPct: 12 };
-  nativeTree.stages = [{ kind: 'l2_critic', status: 'running', model: 'native-critic' }];
+  status.state = liveState();
+  status.state.runs.push({ ...status.state.runs[0], id: 'l2', tab: 'l2', role: 'critic', model: 'native-critic', ctxPct: null });
   status.hub.sessions = [{ space: 'Darkfactory', host: 'cloud-worker', ageSec: 0, model: 'unrelated' },
-    { tabId: 'other', taskId: '42', role: 'worker', space: 'Darkfactory', host: 'cloud-worker', ageSec: 0, model: 'wrong-tab' }];
-  status.snap = { ...status.snap, activeTrees: [nativeTree] };
+    { tabId: 'other', taskId: 'T42', role: 'worker', space: 'Darkfactory', host: 'cloud-worker', ageSec: 0, model: 'wrong-tab' }];
   const nativeCtx = textOf(status.render().kids[1]);
   assert.match(nativeCtx, /native-worker.*ctx 12%/);
-  assert.doesNotMatch(nativeCtx, /unrelated/);
-
-  nativeTree.slot = { ...nativeTree.slot, herdrSpaceId: 'foreign' };
+  assert.doesNotMatch(nativeCtx, /unrelated|wrong-tab/);
+  project.repoId = 'foreign';
   const foreignCtx = textOf(status.render().kids[1]);
   assert.doesNotMatch(foreignCtx, /native-worker|unrelated/);
-
-  nativeTree.slot = { ...nativeTree.slot, herdrSpaceId: 'project' };
+  project.repoId = 'darkfactory';
   for (const tab of project.tabs) tab.active = tab.id === 'critic';
   const criticCtx = textOf(status.render().kids[1]);
   assert.match(criticCtx, /native-critic · ctx —/);
   assert.doesNotMatch(criticCtx, /native-worker|ctx 12%|unrelated/);
 });
 
-test('workspace v2: 450px Pulse uses project run, queue and subscription data; 640px or fullscreen paints canvas', t => {
+test('docked and expanded map keep the live project pipeline and zero-quota subscription separate', () => {
   workspace();
-  host.spaces[0].active = false; host.spaces[1].active = true;
   host.shared.set('df.telemetry', { quotas: { providers: [
-    { id: 'devin', label: 'Devin', status: 'ok', windows: [{ label: 'Weekly', remPct: 0 }] },
+    { id: 'devin', label: 'Devin', status: 'ok', windows: [{ label: 'Weekly', remPct: 0, usedPct: 100 }] },
   ] } });
-  const map = new FactoryMap(); map.init();
-  const lanes = { ready: [{ id: '1' }, { id: '2' }], running: [{ id: '42' }], blocked: [{}], needsOwner: [] };
-  map.snap = { activeTrees: [liveTree, { ...liveTree, repoId: 'optimization', taskId: 'foreign', slot: null }],
-    boardStatus: { ok: true }, boardExplorer: { projects: [{ id: 'darkfactory', lanes }] } };
-  const paint = t.mock.method(map, 'renderCanvasDag', () => div().id('test-canvas'));
-  map.size = { width: 450, height: 500 };
-  const panel = map.renderMapView({});
-  assert.match(textOf(panel), /Project Pulse/);
-  assert.match(textOf(panel), /#42.*L2 critic/i);
-  const originalTree = map.snap.activeTrees[0];
-  map.snap.activeTrees[0] = { ...liveTree, stages: [{ kind: 'arbiter', status: 'running' }] };
-  assert.match(textOf(map.renderMapView({})), /#42.*arbiter/);
-  map.snap.activeTrees[0] = originalTree;
-  assert.doesNotMatch(textOf(panel), /foreign/);
-  assert.match(textOf(panel), /2 ready.*1 blocked/);
-  assert.match(textOf(panel), /Devin.*Weekly.*0%/i);
-  const board = byId(panel, 'pulse-board');
-  click(board); assert.equal(map.tab, 'board');
-  assert.equal(paint.mock.callCount(), 0);
-  let notifications = 0;
-  panel.events.on_size_change({ width: 640, height: 448 }, { notify() { notifications++; } });
-  assert.ok(notifications > 0);
-  assert.ok(byId(map.renderMapView({}), 'test-canvas'));
-  map.size.width = 450;
-  map.expanded = true;
-  assert.ok(byId(map.renderMapView({}), 'test-canvas'));
-  map.expanded = false;
-  map.snap.activeTrees.shift(); map.snap.boardStatus.ok = false;
-  const stale = textOf(map.renderMapView({}));
-  assert.doesNotMatch(stale, /foreign|2 ready/);
-  assert.match(stale, /unavailable/i);
-  map.snap.boardStatus.ok = true;
-  delete lanes.blocked;
-  const incomplete = textOf(map.renderMapView({}));
-  assert.match(incomplete, /Queue unavailable/);
-  assert.doesNotMatch(incomplete, /0 blocked/);
-});
-
-test('live evidence uses the slot attempt, not an older telemetry epoch or an unlabelled Board summary', async t => {
-  workspace();
-  const view = new FactoryMap(); view.init();
-  view.channelFilter = 'darkfactory'; view.selectedRunId = '42';
-  view.snap = {...darkfactorySnap(), running: [{task_id:'42', state:'claimed', labels:{}}]};
-  host.shared.set('df.telemetry', {taskTelemetry:{tasks:[{repoId:'darkfactory',taskId:'42',epoch:1,attemptId:'prior',outcome:'hold'}]}});
-  const artifact = {taskId:'42', attemptId:'a', epoch:2, checks:[{status:'pass',tail:'current tail'}]};
-  t.mock.method(globalThis, 'fetch', async () => ({ok:true,json:async()=>artifact}));
-  assert.equal(await view.loadEvidence(view.selectedRun()), artifact);
-  view.snap.running[0].labels.repo_id = 'optimization';
-  assert.equal(view.evidenceIdentity(view.selectedRun()), null);
-});
-
-test('semantic map: wrong artifact task or attempt is suppressed', async t => {
-  workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.channelFilter = 'darkfactory';
-  mapInstance.snap = darkfactorySnap();
-  mapInstance.selectedRunId = '42';
-  const artifacts = [
-    { taskId: '43', attemptId: 'a' },
-    { taskId: '42', attemptId: 'wrong-attempt' },
-  ];
-  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => artifacts.shift() }));
-  for (const expected of ['wrong task', 'wrong attempt']) {
-    const result = await mapInstance.loadEvidence(darkfactoryRun());
-    assert.equal(result, null, expected);
-    assert.equal(mapInstance.evidence, null, expected);
-    assert.equal(mapInstance.evidenceStatus, 'mismatch', expected);
+  const view = liveMap();
+  view.snap = { activeTrees: [{ ...liveTree, repoId: 'optimization', taskId: 'foreign' }] };
+  for (const expanded of [false, true]) {
+    view.expanded = expanded;
+    view.tab = 'df3';
+    const schema = view.render();
+    assert.match(textOf(schema), /T42.*Current task.*native-worker/);
+    assert.doesNotMatch(textOf(schema), /foreign|Completed task/);
+    click(byId(schema, 'tab-queue'));
+    const queue = view.render();
+    assert.match(textOf(byId(queue, 'queue-project-darkfactory')), /Darkfactory.*2 зад\./);
+    click(byId(queue, 'queue-req-R1'));
+    assert.equal(view.df3.subtab, 'schema');
+    click(byId(view.render(), 'seg-fleet'));
+    assert.match(textOf(view.render()), /Devin 7d 0%/);
   }
 });
 
-test('semantic map: out-of-order artifact response is discarded after portfolio navigation', async t => {
-  workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.channelFilter = 'darkfactory';
-  mapInstance.snap = darkfactorySnap();
-  let release;
-  t.mock.method(globalThis, 'fetch', async () => new Promise(resolve => { release = resolve; }));
-  const tasks = [];
-  mapInstance.selectStage('l1', spawnCx(tasks), darkfactoryRun());
-  assert.equal(mapInstance.evidenceStatus, 'loading');
-  mapInstance.showPortfolio(spawnCx());
-  release({ ok: true, json: async () => ({ taskId: '42', attemptId: 'a', checks: [{ tail: 'stale tail' }] }) });
-  await Promise.all(tasks);
-  assert.equal(mapInstance.evidence, null);
-  assert.equal(mapInstance.evidenceKey, null);
-  assert.equal(mapInstance.evidenceStatus, 'none');
+test('terminal map evidence uses the slot attempt, excluding an older telemetry epoch', () => {
+  const usage = { projects: [{ id: 'darkfactory', tasks: [{ id: '42', latest: {
+    attemptId: 'prior', phases: { l1_local: 'fail', l2_critic: 'fail' },
+  } }] }] };
+  const overview = projectsOverview({ snapshot: darkfactorySnap(), usage, slots: [
+    { repoId: 'darkfactory', taskId: '42', attemptId: 'a', phase: 'checking' },
+  ] });
+  const row = overview.cards.find(c => c.id === 'darkfactory').tasks[0];
+  assert.equal(row.slot.attemptId, 'a');
+  assert.equal(row.progress[1], 'running');
+  assert.equal(row.progress[2], 'running');
+  const artifact = { taskId: '42', attemptId: 'a', epoch: 2, checks: [{ status: 'pass', tail: 'current tail' }] };
+  assert.deepEqual(taskPipeline(row, artifact)[2].details.checks, artifact.checks);
 });
 
-test('semantic map: crossing zoom into level2 selects worker and renders artifact inline', async t => {
-  workspace();
-  stubRaster(t);
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  t.mock.method(mapInstance, 'dotGrid', () => div());
-  mapInstance.expanded = true;
-  mapInstance.size = { width: 1250, height: 800 };
-  mapInstance.snap = darkfactorySnap();
-  mapInstance.showProject('darkfactory');
-  const sha = 'a'.repeat(40);
-  const calls = [];
-  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
-    calls.push({ url: String(url), method: options.method });
-    return { ok: true, json: async () => ({ taskId: '42', attemptId: 'a', sha }) };
-  });
-  const tasks = [];
-  mapInstance.setZoomSemantic(1.2, spawnCx(tasks));
-  await Promise.all(tasks);
-  assert.equal(mapInstance.selectedStage, 'worker');
-  assert.equal(mapInstance.evidenceStatus, 'ready');
-  assert.deepEqual(calls, [{ url: '__DF_CONTROL_ROOM_URL__/api/attempt-artifacts/42', method: 'GET' }]);
-  const rendered = textOf(mapInstance.renderMapView({}));
-  assert.match(rendered, new RegExp(sha));
-  assert.match(rendered, /worker-branch/);
-  assert.match(rendered, /worker-model/);
-
-  mapInstance.setZoomSemantic(0.6, spawnCx());
-  const portfolio = mapInstance.renderMapView({});
-  assert.equal(nodes(portfolio).filter(node => /^project-/.test(String(node.key ?? ''))).length, 6);
-  assert.equal(byId(portfolio, 'card-l1'), undefined);
-  mapInstance.setZoomSemantic(0.7, spawnCx());
-  assert.equal(mapInstance.channelFilter, 'darkfactory');
-  assert.ok(byId(mapInstance.renderMapView({}), 'card-l1'));
-});
-
-test('worker diff: late responses and candidate SHA changes never expose stale content', async t => {
-  workspace();
-  stubRaster(t);
-  const projectSpace = host.spaces.find(space => space.id === 'project');
-  projectSpace.folder = '/repo/darkfactory';
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  t.mock.method(mapInstance, 'dotGrid', () => div());
-  mapInstance.expanded = true;
-  mapInstance.size = { width: 1250, height: 800 };
-  mapInstance.channelFilter = 'darkfactory';
-  const run42 = darkfactoryRun();
-  const run43 = { ...darkfactoryRun(), taskId: '43', slot: { ...darkfactoryRun().slot, attemptId: 'b' } };
-  mapInstance.snap = {
-    ...darkfactorySnap(),
-    activeTrees: [run42, run43],
-  };
-  mapInstance.selectedRunId = '42';
-  mapInstance.selectedStage = 'worker';
-  mapInstance.zoom = 1.2;
-  const sha1 = 'c'.repeat(40);
-  const sha2 = 'd'.repeat(40);
-  mapInstance.evidence = { taskId: '42', attemptId: 'a', sha: sha1 };
-  mapInstance.evidenceKey = mapInstance.evidenceIdentity(run42).key;
-  mapInstance.evidenceStatus = 'ready';
-
-  let releaseExec;
-  host.execImpl = () => new Promise(resolve => { releaseExec = resolve; });
-  const button = byId(mapInstance.renderMapView({}), 'show-worker-diff');
-  assert.ok(button);
-  const tasks = [];
-  clickWithSpawn(button, spawnCx(tasks));
-  assert.equal(host.execCalls.length, 1);
-  mapInstance.zoom = 0.8;
-  mapInstance.selectTask('43', spawnCx());
-  releaseExec({ code: 0, stdout: 'stale diff content' });
-  await Promise.all(tasks);
-  assert.equal(mapInstance.workerDiff, null);
-  assert.equal(mapInstance.workerDiffStatus, 'none');
-  assert.equal(mapInstance.workerDiffKey, null);
-
-  mapInstance.selectedRunId = '42';
-  mapInstance.evidence = { taskId: '42', attemptId: 'a', sha: sha1 };
-  mapInstance.evidenceKey = mapInstance.evidenceIdentity(run42).key;
-  mapInstance.evidenceStatus = 'ready';
-  mapInstance.workerDiffKey = mapInstance.workerDiffKeyFor(mapInstance.evidenceIdentity(run42), mapInstance.evidence);
-  mapInstance.workerDiff = 'old candidate diff';
-  mapInstance.workerDiffStatus = 'ready';
-  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ taskId: '42', attemptId: 'a', sha: sha2 }) }));
-  await mapInstance.loadEvidence(run42);
-  assert.equal(mapInstance.evidenceStatus, 'ready');
-  assert.equal(mapInstance.workerDiff, null);
-  assert.equal(mapInstance.workerDiffStatus, 'none');
-  assert.doesNotMatch(textOf(mapInstance.renderMapView({})), /old candidate diff/);
-});
-
-test('ownership: unknown or conflicting explicit owners produce no evidence or exact route', async t => {
-  for (const tree of [
-    { ...liveTree, repoId: 'unknown', channel: 'darkfactory' },
-    { ...liveTree, repoId: 'optimization', channel: 'darkfactory', slot: { ...liveTree.slot, repo_id: 'darkfactory' } },
+test('terminal map suppresses checks, reviews and session jumps for the wrong task or attempt', () => {
+  const row = { id: '42', tree: darkfactoryRun() };
+  for (const identity of [
+    { taskId: '43', attemptId: 'a' }, { taskId: '42', attemptId: 'wrong' }, { taskId: '42' },
   ]) {
-    workspace();
-    const mapInstance = new FactoryMap();
-    mapInstance.init();
-    mapInstance.channelFilter = 'darkfactory';
-    mapInstance.snap = {
-      ...darkfactorySnap(),
-      activeTrees: [tree],
-    };
-    const boardOnly = mapInstance.availableRuns().find(run => String(run.taskId) === '42');
-    assert.ok(boardOnly, 'canonical Board row remains visible');
-    assert.equal(mapInstance.evidenceIdentity(boardOnly), null);
-    const calls = [];
-    t.mock.method(globalThis, 'fetch', async (...args) => { calls.push(args); return { ok: true, json: async () => ({ taskId: '42' }) }; });
-    assert.equal(await mapInstance.loadEvidence(boardOnly), null);
-    assert.equal(mapInstance.evidenceStatus, 'unavailable');
-    assert.equal(calls.length, 0);
-    assert.equal(mapInstance.inspectStage('42', 'all', 'darkfactory'), false);
-    assert.equal(mapInstance.taskCardTarget({ id: '42', repoId: tree.repoId, channel: 'darkfactory' }), null);
+    const pipeline = taskPipeline(row, {
+      ...identity, sha: 'a'.repeat(40), checks: [{ tail: 'wrong' }], reviews: [{ role: 'critic', sessionId: 'wrong' }],
+    });
+    assert.equal(pipeline[2].details.candidate, null);
+    assert.deepEqual(pipeline[2].details.checks, []);
+    assert.deepEqual(pipeline[3].details.reviews, []);
+    assert.deepEqual(pipeline[3].jumps, []);
   }
 });
 
-test('card routing: sleeping exact worker uses unique CTO preview; ambiguous spaces do not route', () => {
-  workspace();
-  host.machines = [{ name: 'cloud-worker', layout: 'idle' }];
-  const projectSpace = host.spaces.find(space => space.id === 'project');
-  projectSpace.folder = '/repo/darkfactory';
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.openTaskTab({ id: '42', channel: 'darkfactory', title: 'Route me' });
-  const created = host.actions.find(([action]) => action === 'tab.new');
-  assert.ok(created);
-  assert.equal(created[1].space, 'control');
-  assert.equal(created[1].props.repoId, 'darkfactory');
-  assert.equal(created[1].props.machine, 'cloud-worker');
-  assert.equal(created[1].props.folder, '/repo/darkfactory');
-
-  workspace();
-  host.spaces.push({ id: 'cto-duplicate', name: 'CTO', tabs: [] });
-  host.machines = [{ name: 'cloud-worker', layout: 'idle' }];
-  const ambiguous = new FactoryMap();
-  ambiguous.init();
-  ambiguous.openTaskTab({ id: '42', channel: 'darkfactory' });
-  assert.equal(host.actions.some(([action]) => action === 'tab.new'), false);
-
-  workspace();
-  host.spaces.push({ id: 'project-duplicate', name: 'Darkfactory duplicate', machine: 'cloud-worker', repoId: 'darkfactory', tabs: [] });
-  const duplicate = new FactoryMap();
-  duplicate.init();
-  duplicate.openTaskTab({ id: '42', channel: 'darkfactory' });
-  assert.equal(host.actions.some(([action]) => action === 'tab.new'), false);
-});
-
-test('raw log routing uses only the exact ready project worker space', () => {
-  workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.snap = darkfactorySnap();
-  assert.equal(mapInstance.inspectStage('42', 'worker', 'darkfactory'), true);
-  const created = host.actions.find(([action]) => action === 'tab.new');
-  assert.ok(created);
-  assert.equal(created[1].space, 'project');
-  assert.deepEqual(created[1].argv, ['__DF_WORKER_HOME__/.local/bin/df-inspect-stage', '42', 'worker']);
-
-  workspace();
-  host.machines = [{ name: 'cloud-worker', layout: 'idle' }];
-  const sleeping = new FactoryMap();
-  sleeping.init();
-  sleeping.snap = darkfactorySnap();
-  assert.equal(sleeping.inspectStage('42', 'worker', 'darkfactory'), false);
-  assert.equal(host.actions.some(([action]) => action === 'tab.new'), false);
-});
-
-test('artifact evidence: both gates list genuine files and activity uses only the exact attempt', () => {
-  workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.channelFilter = 'darkfactory';
-  const run = darkfactoryRun();
-  mapInstance.snap = {
-    ...darkfactorySnap(),
-    eventsTail: [
-      { task_id: '42', attempt_id: 'wrong', kind: 'wrong-attempt', phase: 'worker', ts: 1 },
-      { task_id: '42', attempt_id: 'a', kind: 'exact-attempt', phase: 'worker', ts: 2 },
-      { task_id: '43', attempt_id: 'a', kind: 'wrong-task', phase: 'worker', ts: 3 },
-    ],
+async function terminalMap(t, readArtifact) {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const out = Object.assign(new PassThrough(), { isTTY: true, columns: 110, rows: 50 });
+  let frame = '';
+  out.on('data', chunk => { frame = String(chunk); });
+  const calls = [];
+  t.after(() => { input.write('q'); input.destroy(); out.destroy(); });
+  await runMap({
+    input, out, hyperlinks: false, sample: async () => ({ slots: [
+      { taskId: '42', repoId: 'darkfactory', attemptId: 'a', phase: 'working' },
+      { taskId: '43', repoId: 'darkfactory', attemptId: 'b', phase: 'checking' },
+    ] }),
+    readApi: async (_port, path) => {
+      if (path === '/api/snapshot') return {};
+      calls.push(path);
+      return readArtifact(path);
+    },
+  });
+  return {
+    frame: () => frame, calls,
+    key: key => input.write(key),
+    click(label) {
+      const y = frame.split('\r\n').findIndex(line => line.includes(label)) + 1;
+      assert.ok(y > 0, label);
+      input.write('\x1b[<0;4;' + y + 'M\x1b[<0;4;' + y + 'm');
+    },
   };
+}
+
+test('out-of-order artifact response is discarded after returning to the portfolio', async t => {
+  const pending = Promise.withResolvers();
+  const ui = await terminalMap(t, path => path.endsWith('/42') ? pending.promise :
+    { taskId: '43', attemptId: 'b', checks: [{ tail: 'current evidence' }] });
+  ui.click('#42');
+  assert.match(ui.frame(), /Loading attempt evidence/);
+  ui.click('Projects Overview');
+  ui.click('#43');
+  await new Promise(resolve => setImmediate(resolve));
+  ui.click('L1 & Tamper');
+  assert.match(ui.frame(), /current evidence/);
+  pending.resolve({ taskId: '42', attemptId: 'a', checks: [{ tail: 'stale tail' }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.frame(), /current evidence/);
+  assert.doesNotMatch(ui.frame(), /stale tail/);
+  assert.deepEqual(ui.calls, ['/api/attempt-artifacts/42', '/api/attempt-artifacts/43']);
+});
+
+test('terminal zoom exposes the exact worker candidate inline and returns to the portfolio', async t => {
+  const sha = 'a'.repeat(40);
+  const ui = await terminalMap(t, () => ({ taskId: '42', attemptId: 'a', sha, workerSession: 'worker-sample' }));
+  ui.click('#42');
+  await new Promise(resolve => setImmediate(resolve));
+  ui.key('+');
+  assert.match(ui.frame(), /level2_artifacts/);
+  ui.click('Worker');
+  assert.match(ui.frame(), new RegExp(sha));
+  assert.match(ui.frame(), /worker-sample/);
+  ui.key('-');
+  assert.match(ui.frame(), /level1_pipeline/);
+  ui.click('Projects Overview');
+  assert.match(ui.frame(), /Darkfactory.*LIVE 2/);
+  assert.doesNotMatch(ui.frame(), new RegExp(sha));
+  assert.deepEqual(ui.calls, ['/api/attempt-artifacts/42']);
+});
+
+test('a candidate SHA change never exposes stale worker checks or a stale verified receipt', () => {
+  const previous = 'c'.repeat(40);
+  const current = 'd'.repeat(40);
+  const row = { id: '42', slot: { sha: previous, attemptId: 'a' } };
+  const evidence = { taskId: '42', attemptId: 'a', sha: previous, receipt: { outcome: 'verified' },
+    checks: [{ file: 'gate.log', tail: 'old candidate' }] };
+  assert.equal(taskPipeline(row, evidence)[2].details.candidate, previous);
+  row.slot.sha = current;
+  const pipeline = taskPipeline(row, evidence);
+  assert.equal(pipeline[1].details.sha, current);
+  assert.equal(pipeline[4].details.verifiedReceipt, null);
+  assert.doesNotMatch(JSON.stringify(pipeline), /old candidate|cccccccc/);
+});
+
+test('unknown or conflicting project identities cannot capture a live task tab', () => {
+  workspace();
+  const state = liveState();
+  const task = state.tasks[0];
+  host.spaces[1].repoId = 'optimization';
+  host.spaces[1].tabs.push({ name: 'worker-42', id: 'wrong' });
+  assert.equal(findHerdrTargetForTask(task, state, host.spaces), null);
+  assert.equal(findHerdrTargetForTask({ ...task, project: 'unknown' }, state, host.spaces), null);
+  assert.equal(host.execCalls.length, 0);
+  assert.deepEqual(host.actions, []);
+});
+
+test('expanded map runs on the control plane and ambiguous worker spaces never receive a task action', () => {
+  workspace();
+  host.machines = [{ name: 'cloud-worker', layout: 'idle' }];
+  const view = liveMap();
+  host.spaces[0].tabs[0].name = 'Control';
+  host.spaces[0].active = false;
+  host.spaces[1].active = true;
+  click(byId(view.render(), 'toggle-expand'));
+  const created = host.actions.find(([action]) => action === 'tab.new');
+  assert.equal(created[1].space, 'control');
+  assert.equal(created[1].props.tab, 'df3');
+  assert.equal(created[1].mod, 'factory-map');
+  assert.equal(created[1].props.expanded, true);
+  workspace();
+  host.spaces.push({ ...host.spaces[1], id: 'another/project' });
+  click(byId(view.render(), 'schema-task-T42'));
+  assert.deepEqual(host.actions, []);
+  assert.deepEqual(host.notifications ?? [], []);
+  assert.match(textOf(view.render()), /Терминал T42 не найден/);
+});
+
+test('active task routing ignores exited, contradictory and ambiguous terminals and partial task IDs', () => {
+  workspace();
+  const state = liveState();
+  const task = state.tasks[0];
+  const terminal = { name: 'run-42', state: 'live', address: 'cloud-worker/t1' };
+  host.spaces[1].tabs.push({ name: 'dfc-T420-worker', id: 'other-task' });
+  const target = terms => findHerdrTargetForTask(task, state, host.spaces, terms);
+  assert.equal(target([{ ...terminal, state: 'exited' }]).kind, 'space');
+  assert.equal(target([{ ...terminal, labels: { 'darkfactory.task': 'T420' } }]).kind, 'space');
+  assert.equal(target([{ ...terminal, labels: { 'darkfactory.run': 'ended' } }]).kind, 'space');
+  assert.equal(target([terminal, { ...terminal, address: 'cloud-worker/t2' }]), null);
+  assert.deepEqual(target([terminal]), { kind: 'keep', terminal: 'cloud-worker/t1', spaceId: 'project' });
+  host.spaces[1].tabs.push({ name: 'dfc-T42-worker', id: 'correct' });
+  assert.equal(target([]).tabId, 'correct');
+});
+
+test('artifact evidence lists genuine files from both gates and only the matching attempt', () => {
   const artifact = {
-    taskId: '42',
-    attemptId: 'a',
+    taskId: '42', attemptId: 'a',
     tamper: { ok: false, reason: 'tree changed', violations: [null, { file: 'tampered.js', line: 4, summary: 'unexpected write' }] },
     scope_fence: { ok: false, reason: 'scope failed', violations: ['out/of/scope.js', null] },
     checks: [null, { file: 'gate.log', status: 'fail', tail: 'gate tail' }],
   };
-  const tamperText = mapInstance.evidenceLines('tamper', artifact, run).join('\n');
-  assert.match(tamperText, /tampered\.js:4 unexpected write/);
-  assert.match(tamperText, /out\/of\/scope\.js/);
-  assert.match(tamperText, /tree changed/);
-  assert.match(tamperText, /scope failed/);
-  const workerText = mapInstance.evidenceLines('worker', artifact, run).join('\n');
-  assert.match(workerText, /exact-attempt/);
-  assert.match(workerText, /worker-model/);
-  assert.match(workerText, /worker-branch/);
-  assert.doesNotMatch(workerText, /wrong-attempt|wrong-task/);
-  assert.doesNotThrow(() => mapInstance.evidenceLines('l1', artifact, run));
+  const task = { id: '42', tree: darkfactoryRun() };
+  const evidence = taskPipeline(task, artifact)[2].details;
+  const blocks = map.buildStageDetailBlocks(evidence);
+  for (const kind of ['tamper', 'scope_fence']) {
+    const block = blocks.find(b => b.kind === kind);
+    assert.equal(block.summary, 'fail');
+    assert.deepEqual(block.details.evidence, artifact[kind]);
+  }
+  assert.deepEqual(blocks.find(b => b.kind === 'l1_local').details.checks, artifact.checks);
+  const stale = taskPipeline(task, { ...artifact, attemptId: 'prior' })[2].details;
+  assert.equal(stale.tamper, null);
+  assert.equal(stale.scope_fence, null);
+  assert.deepEqual(stale.checks, []);
 });
 
-test('artifact evidence redacts credentials and identities without hiding commit SHAs', () => {
+test('inline factory evidence redacts credentials and identities without hiding commit SHAs', () => {
   workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.channelFilter = 'darkfactory';
+  const view = liveMap();
   const sha = 'e'.repeat(40);
-  const artifact = {
-    taskId: '42',
-    attemptId: 'a',
-    sha,
-    checks: [{ file: 'gate.log', status: 'fail', tail: [
-      'Authorization: Bearer super-secret-token',
-      'password = spaced secret value',
-      'contact owner@example.com or encoded%40example.com',
-      'checkout /home/alice/repo',
-      '-----BEGIN ' + 'PRIVATE KEY-----',
-      'incomplete-key-material',
-      sha,
-    ].join('\n') }],
-  };
-  const text = mapInstance.evidenceLines('l1', artifact, darkfactoryRun()).join('\n');
-  assert.doesNotMatch(text, /super-secret-token|spaced secret value|owner@example\.com|encoded%40example\.com|\/home\/alice|incomplete-key-material/);
-  assert.match(text, /\[REDACTED\]|\[redacted-email\]|\[redacted-home\]/);
-  assert.match(mapInstance.evidenceLines('worker', artifact, darkfactoryRun()).join('\n'), new RegExp(sha));
+  const unsafe = [
+    'Authorization' + ': Bearer ' + 'private-value',
+    'password' + ' = spaced secret value',
+    'contact owner' + '@example.invalid or encoded%40example.invalid',
+    'checkout /home/' + 'fixture/repo',
+    ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' '),
+    'incomplete-key-material',
+  ].join('\n');
+  const page = normalizeFactoryEvents({ recent_events: [
+    { kind: 'task_failed', task: 'T42', message: unsafe },
+  ] });
+  view.df3.latestEvent = page.recent[0];
+  const text = textOf(byId(view.render(), 'factory-event-banner'));
+  assert.doesNotMatch(text, /private-value|spaced secret value|owner@|encoded%40|fixture\/repo|incomplete-key-material/);
+  assert.match(text, /\[REDACTED\]/);
+  assert.equal(safeLogText(sha), sha);
+  assert.deepEqual(host.execCalls, []);
 });
 
 test('portfolio metrics distinguish measured zero from missing data', () => {
-  workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.channelFilter = 'all';
-  mapInstance.snap = {
-    boardStatus: { ok: true },
-  };
-  host.shared.set('df.telemetry', { taskTelemetry: { projects: [
-    { repoId: 'darkfactory', totalMs: 0, tokensIn: 0, tokensOut: 0 },
-    { repoId: 'optimization' },
-  ] } });
-  const rendered = mapInstance.renderPortfolioView({});
-  const dark = textOf(byId(rendered, 'project-darkfactory'));
-  assert.match(dark, /0ms/);
-  assert.match(dark, /0 tokens/);
-  assert.match(dark, /live unavailable/);
-  const optimization = textOf(byId(rendered, 'project-optimization'));
-  assert.match(optimization, /time unavailable/);
-  assert.match(optimization, /tokens unavailable/);
-  assert.doesNotMatch(optimization, /0ms|0 tokens/);
-  mapInstance.snap.activeTrees = [];
-  assert.match(textOf(byId(mapInstance.renderPortfolioView({}), 'project-darkfactory')), /no live run/);
+  const usage = { projects: [
+    { id: 'darkfactory', tasks: [], total: { tokens: 0, usd: 0 } },
+    { id: 'optimization', tasks: [], total: { tokens: null, usd: null } },
+  ] };
+  const cards = projectsOverview({ usage }).cards;
+  assert.deepEqual(cards.find(p => p.id === 'darkfactory').total, { tokens: 0, usd: 0 });
+  assert.deepEqual(cards.find(p => p.id === 'optimization').total, { tokens: null, usd: null });
+  const measured = taskPipeline({ usage: { elapsedMs: 0, total: usage.projects[0].total } }).at(-1);
+  const unknown = taskPipeline({}).at(-1);
+  assert.equal(measured.details.durationMs, 0);
+  assert.equal(unknown.details.durationMs, null);
+  assert.equal(unknown.details.total.tokens, null);
 });
 
-test('worker diff: explicit action uses validated SHA, exact project checkout and positional git preview', async t => {
+test('native candidate display is scoped to the chosen request and never runs a shell preview', () => {
   workspace();
-  stubRaster(t);
-  const projectSpace = host.spaces.find(space => space.id === 'project');
-  projectSpace.folder = '/repo/darkfactory';
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  t.mock.method(mapInstance, 'dotGrid', () => div());
-  mapInstance.expanded = true;
-  mapInstance.size = { width: 1250, height: 800 };
-  mapInstance.snap = darkfactorySnap();
-  mapInstance.channelFilter = 'darkfactory';
-  mapInstance.selectedRunId = '42';
-  mapInstance.selectedStage = 'worker';
-  mapInstance.zoom = 1.2;
-  const run = darkfactoryRun();
-  const sha = 'b'.repeat(40);
-  mapInstance.evidence = { taskId: '42', attemptId: 'a', sha };
-  mapInstance.evidenceKey = mapInstance.evidenceIdentity(run).key;
-  mapInstance.evidenceStatus = 'ready';
-  host.execImpl = async () => ({ code: 0, stdout: 'diff --git a/src/a.js b/src/a.js' });
-  const button = byId(mapInstance.renderMapView({}), 'show-worker-diff');
-  assert.ok(button);
-  const tasks = [];
-  clickWithSpawn(button, spawnCx(tasks));
-  await Promise.all(tasks);
-  assert.equal(host.execCalls.length, 1);
-  assert.equal(host.execCalls[0][0], 'bash');
-  assert.equal(host.execCalls[0][1][0], '-c');
-  assert.equal(host.execCalls[0][1][2], 'git-preview');
-  assert.equal(host.execCalls[0][1][3], sha);
-  assert.equal(host.execCalls[0][2].on, 'cloud-worker');
-  assert.equal(host.execCalls[0][2].cwd, '/repo/darkfactory');
-  assert.equal(host.execCalls[0][2].timeout, 4000);
-  assert.match(textOf(mapInstance.renderMapView({})), /diff --git a\/src\/a\.js/);
+  const state = liveState();
+  state.tasks[0].sha = 'b'.repeat(40);
+  state.tasks[1].sha = 'c'.repeat(40);
+  const view = liveMap(state);
+  assert.match(textOf(view.render()), /T42.*bbbbbbb/);
+  assert.doesNotMatch(textOf(view.render()), /ccccccc/);
+  click(byId(view.render(), 'req-pill-R2'));
+  assert.match(textOf(view.render()), /T43.*ccccccc/);
+  assert.doesNotMatch(textOf(view.render()), /bbbbbbb/);
+  assert.deepEqual(host.execCalls, []);
+  assert.deepEqual(host.actions, []);
 });
 
 test('machines: stale or unknown worker VM state exposes no wake or sleep action', t => {
@@ -1208,225 +1061,100 @@ test('machines: duplicate registrations or conflicting power states expose no ac
   }
 });
 
-test('semantic map: native host portfolio, project DAG and inline artifacts', async t => {
+test('native queue covers the portfolio and opens a request with its DAG and inline stages', () => {
   workspace();
-  stubRaster(t);
-
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  t.mock.method(mapInstance, 'dotGrid', () => div());
-  mapInstance.expanded = true;
-  mapInstance.size = { width: 1250, height: 800 };
-  mapInstance.snap = {
-    boardStatus: { ok: true },
-    boardExplorer: { projects: [
-      { id: 'darkfactory', lanes: {
-        running: [{ id: '42', channel: 'darkfactory', state: 'claimed', title: 'Live darkfactory card' }],
-        ready: [{ id: '40', channel: 'darkfactory', state: 'ready', title: 'Ready darkfactory card' }],
-        needsOwner: [], blocked: [], completed: [],
-      } },
-      { id: 'ideas', lanes: { ready: [{ id: '61', channel: 'ideas', state: 'ready', title: 'Idea lane noise' }] } },
-      { id: 'tasks', lanes: { ready: [{ id: '62', channel: 'tasks', state: 'ready', title: 'Task lane noise' }] } },
-    ] },
-    activeTrees: [
-      { ...liveTree, slot: { ...liveTree.slot, attemptId: 'a' } },
-      { ...liveTree, taskId: '51', repoId: 'optimization', channel: 'optimization',
-        slot: { herdrSpaceId: 'project', phase: 'stages', attemptId: 'b' } },
+  const state = liveState({
+    Projects: [{ ID: 'agent-catalog', Name: 'Agent Catalog', Rank: 10 }],
+    Tasks: [
+      { ID: 'T42', Request: 'R1', Project: 'darkfactory', Status: 'running', Title: 'Build' },
+      { ID: 'T43', Request: 'R1', Project: 'darkfactory', Status: 'waiting_deps', Title: 'Ship', Deps: ['T42'] },
+      { ID: 'T51', Request: 'R3', Project: 'optimization', Status: 'queued', Title: 'Outside request' },
     ],
-  };
-  host.shared.set('df.telemetry', { taskTelemetry: { projects: [
-    { repoId: 'darkfactory', totalMs: 7000, tokensIn: 20, tokensOut: 3 },
-  ] } });
-
-  const render = () => mapInstance.renderMapView({});
-  const projectNodes = root => nodes(root).filter(node => /^project-/.test(String(node.key ?? '')));
-  const clickNative = node => clickWithSpawn(node, spawnCx());
-  const expectedProjects = {
-    darkfactory: 'Darkfactory',
-    optimization: 'Optimization',
-    autoresearcher: 'Autoresearcher',
-    'music-restoration': 'Music Restoration',
-    'bsu-cabinet-skill': 'BSU Cabinet',
-    'moml-course': 'MOML Course',
-  };
-  const escapeRe = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-  const portfolio = render();
-  const cards = projectNodes(portfolio);
-  assert.deepEqual(cards.map(card => card.key).sort(),
-    Object.keys(expectedProjects).map(id => `project-${id}`).sort());
-  for (const [id, label] of Object.entries(expectedProjects)) {
-    assert.match(textOf(byId(portfolio, `project-${id}`)), new RegExp(escapeRe(label)));
+  });
+  const view = liveMap(state);
+  view.expanded = true;
+  view.snap = { ...darkfactorySnap(), eventsTail: [{ kind: 'obsolete-event' }] };
+  click(byId(view.render(), 'tab-queue'));
+  const queue = view.render();
+  const labels = { ...PROJECTS, 'agent-catalog': 'Agent Catalog' };
+  assert.equal(Object.keys(labels).length, 10);
+  for (const [id, label] of Object.entries(labels)) {
+    const group = byId(queue, 'queue-project-' + id);
+    assert.ok(group, id);
+    assert.ok(textOf(group).includes(label));
   }
-  const darkfactory = byId(portfolio, 'project-darkfactory');
-  const darkfactoryText = textOf(darkfactory);
-  assert.match(darkfactoryText, /#42/);
-  assert.match(darkfactoryText, /7s/);
-  assert.match(darkfactoryText, /\b23\b/);
-  assert.match(darkfactoryText, /1 ready/);
-
-  clickNative(darkfactory);
-  const project = render();
-  assert.ok(byId(project, 'card-l1'));
-  assert.doesNotMatch(textOf(project), /#51/);
-
-  const calls = [];
-  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
-    calls.push({ url: String(url), method: options?.method ?? 'GET' });
-    return { ok: true, json: async () => ({
-      taskId: '42',
-      attemptId: 'a',
-      checks: [{ file: 'gate.log', status: 'fail', tail: 'expected red tail' }],
-      scope_fence: { ok: false, violations: ['out/of/scope.js'] },
-      reviews: [{ role: 'critic', verdict: 'REWORK', findings: [{ file: 'src/a.js', line: 9, summary: 'bad edge' }] }],
-    }) };
-  });
-  clickNative(byId(project, 'stage-l1'));
-  await new Promise(resolve => setImmediate(resolve));
-  const l1View = render();
-  assert.match(textOf(l1View), /expected red tail/);
+  assert.match(textOf(byId(queue, 'queue-project-darkfactory')), /2 зад\./);
+  click(byId(queue, 'queue-req-R1'));
+  const schema = view.render();
+  assert.match(textOf(schema), /Этап 1.*T42.*Build.*Этап 2.*T43.*Ship/);
+  assert.doesNotMatch(textOf(schema), /T51|Outside request|obsolete-event|Live darkfactory card/);
+  for (const task of ['T42', 'T43']) {
+    for (const stage of ['worker', 'l1', 'l2', 'proof']) assert.ok(byId(schema, 'stage-' + task + '-' + stage));
+  }
+  assert.deepEqual(host.execCalls, []);
   assert.deepEqual(host.actions, []);
-  assert.deepEqual(calls, [{ url: '__DF_CONTROL_ROOM_URL__/api/attempt-artifacts/42', method: 'GET' }]);
-
-  clickNative(byId(l1View, 'stage-tamper'));
-  await new Promise(resolve => setImmediate(resolve));
-  const tamperView = render();
-  assert.match(textOf(tamperView), /out\/of\/scope\.js/);
-
-  clickNative(byId(tamperView, 'stage-l2'));
-  await new Promise(resolve => setImmediate(resolve));
-  const l2View = render();
-  assert.match(textOf(l2View), /src\/a\.js:9/);
-  assert.match(textOf(l2View), /bad edge/);
-
-  clickNative(byId(l2View, 'crumb-project'));
-  await new Promise(resolve => setImmediate(resolve));
-  const projectAgain = render();
-  assert.ok(byId(projectAgain, 'card-l1'));
-  assert.doesNotMatch(textOf(projectAgain), /expected red tail/);
-
-  clickNative(byId(projectAgain, 'crumb-portfolio'));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(projectNodes(render()).length, 6);
 });
 
-test('board history: telemetry-only rows jump exactly and canonical project filters apply', async t => {
+test('history groups requests by project and only the selected task supplies its proof', () => {
   workspace();
-  stubRaster(t);
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  t.mock.method(mapInstance, 'dotGrid', () => div());
-  mapInstance.channelFilter = 'darkfactory';
-  mapInstance.snap = {
-    boardStatus: { ok: true },
-    activeTrees: [],
-    boardExplorer: { projects: [
-      { id: 'darkfactory', lanes: { running: [], ready: [], needsOwner: [], blocked: [], completed: [] } },
-      { id: 'optimization', lanes: { running: [], ready: [], needsOwner: [], blocked: [], completed: [] } },
-    ] },
-  };
-  host.shared.set('df.telemetry', { taskTelemetry: { tasks: [
-    { taskId: '43', repoId: 'darkfactory', epoch: 2, attemptId: 'a2', outcome: 'done', totalMs: 0, tokensIn: 0, tokensOut: 0 },
-    { taskId: '44', repoId: 'optimization', epoch: 1, attemptId: 'o1', outcome: 'hold', totalMs: 1000 },
-  ] } });
-  click(byId(mapInstance.renderBoardView({}), 'board-history'));
-  let board = mapInstance.renderBoardView({});
-  assert.match(textOf(board), /#43/);
-  assert.doesNotMatch(textOf(board), /#44/);
-  assert.ok(byId(board, 'ch-optimization'));
-  click(byId(board, 'ch-optimization'));
-  board = mapInstance.renderBoardView({});
-  assert.match(textOf(board), /#44/);
-  assert.doesNotMatch(textOf(board), /#43/);
-  click(byId(board, 'ch-darkfactory'));
-  board = mapInstance.renderBoardView({});
-  click(byId(board, 'tel-task-hdr-43'));
-  board = mapInstance.renderBoardView({});
-  assert.match(textOf(board), /total 0s/);
-  assert.match(textOf(board), /tok 0/);
-  const jump = byId(board, 'tel-stage-worker-darkfactory-43');
-  assert.ok(jump);
-  const calls = [];
-  t.mock.method(globalThis, 'fetch', async url => {
-    calls.push(String(url));
-    return { ok: true, json: async () => ({ taskId: '43', attemptId: 'a2', epoch: 2 }) };
+  const sha = 'd'.repeat(40);
+  const state = liveState({
+    Proofs: [
+      { ID: 'P1', Task: 'T43', SHA: sha, L2: 'critic', Files: 4, L1: 'l1' },
+      { ID: 'P2', Task: 'T99', SHA: 'e'.repeat(40), Failed: 'another task' },
+    ],
   });
-  const tasks = [];
-  clickWithSpawn(jump, spawnCx(tasks));
-  await Promise.all(tasks);
-  assert.equal(mapInstance.channelFilter, 'darkfactory');
-  assert.equal(mapInstance.selectedRunId, '43');
-  assert.equal(mapInstance.selectedStage, 'worker');
-  assert.equal(mapInstance.forceFullMap, true);
-  assert.deepEqual(calls, ['__DF_CONTROL_ROOM_URL__/api/attempt-artifacts/43']);
-  mapInstance.size = { width: 450, height: 500 };
-  mapInstance.expanded = false;
-  assert.ok(byId(mapInstance.renderMapView({}), 'card-l1'));
+  state.requests.push({ id: 'R3', project: 'optimization', title: 'Other project', status: 'active' });
+  const groups = groupByProject(state);
+  assert.deepEqual(groups.find(g => g.project.id === 'darkfactory').requests.map(r => r.id), ['R1', 'R2']);
+  assert.deepEqual(groups.find(g => g.project.id === 'optimization').requests.map(r => r.id), ['R3']);
+  const view = liveMap(state);
+  view.df3.subtab = 'queue';
+  const queue = view.render();
+  assert.doesNotMatch(textOf(byId(queue, 'queue-project-darkfactory')), /Other project/);
+  click(byId(queue, 'queue-req-R2'));
+  const pipeline = byId(view.render(), 'schema-task-T43');
+  assert.match(textOf(pipeline), /Completed task.*4 ✓.*P1.*Книга/);
+  assert.doesNotMatch(textOf(pipeline), /another task|P2/);
+  click(byId(view.render(), 'tab-book'));
+  const proof = byId(view.render(), 'proof-row-P1');
+  assert.match(textOf(proof), /P1.*T43.*ddddddd.*L1: 4.*L2 ✓.*Книга ✓/);
+  assert.doesNotMatch(textOf(proof), /Выпуск ✓/);
 });
 
-test('board history: partially missing attempt metrics stay unknown instead of becoming zero', () => {
+test('history preserves unknown measurements when only one side of the token count is metered', () => {
   workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.snap = {
-    boardStatus: { ok: true },
-    activeTrees: [],
-    boardExplorer: { projects: [{ id: 'darkfactory', lanes: { running: [], ready: [], needsOwner: [], blocked: [], completed: [] } }] },
-  };
-  host.shared.set('df.telemetry', { taskTelemetry: { tasks: [
-    { taskId: '45', repoId: 'darkfactory', epoch: 1, outcome: 'done', totalMs: 0, tokensIn: 0, tokensOut: 0 },
-    { taskId: '45', repoId: 'darkfactory', epoch: 2, outcome: 'done' },
-  ] } });
-  click(byId(mapInstance.renderBoardView({}), 'board-history'));
-  const board = mapInstance.renderBoardView({});
-  const text = textOf(board);
-  assert.match(text, /total —/);
-  assert.match(text, /tok —/);
-  assert.doesNotMatch(text, /total 0s/);
+  const view = liveMap();
+  view.tab = 'fleet';
+  view.df3.scorecard = normalizeFactoryScorecard({
+    summary_24h: { published: 0, tokens_in: 0, tokens_out: null, cost_micro: null },
+    summary_7d: { published: 0, tokens_in: null, tokens_out: 0 },
+  });
+  const scorecard = textOf(byId(view.render(), 'scorecard-card'));
+  assert.equal(scorecard.match(/— tok/g).length, 2);
+  assert.equal(scorecard.match(/0 published/g).length, 2);
+  assert.doesNotMatch(scorecard, /0 tok|\$0\.00/);
 });
 
-test('board history: completed board titles merge telemetry attempts and active view hides them', async () => {
+test('completed requests retain their run history while the active pipeline shows only current work', () => {
   workspace();
-  const mapInstance = new FactoryMap();
-  mapInstance.init();
-  mapInstance.snap = {
-    boardStatus: { ok: true },
-    activeTrees: [],
-    boardExplorer: { projects: [
-      { id: 'darkfactory', lanes: {
-        running: [{ id: '42', channel: 'darkfactory', state: 'claimed', title: 'Live board title' }],
-        ready: [], needsOwner: [], blocked: [],
-        completed: [{ id: '43', channel: 'darkfactory', state: 'completed', title: 'Shipped board title' }],
-      } },
-    ] },
-  };
-  host.shared.set('df.telemetry', { taskTelemetry: { tasks: [
-    { taskId: '43', repoId: 'darkfactory', epoch: 2, outcome: 'done', totalMs: 2000 },
-    { taskId: '43', repoId: 'darkfactory', epoch: 1, outcome: 'hold', totalMs: 1000 },
-  ] } });
-
-  let board = mapInstance.renderBoardView({});
-  const historyToggle = byId(board, 'board-history');
-  assert.ok(historyToggle, 'missing board-history toggle');
-  click(historyToggle);
-  board = mapInstance.renderBoardView({});
-  assert.match(textOf(board), /Live board title/);
-  assert.match(textOf(board), /Shipped board title/);
-  assert.match(textOf(board), /2×/);
-
-  const taskHeader = byId(board, 'tel-task-hdr-43');
-  assert.ok(taskHeader, 'missing telemetry task #43 header');
-  click(taskHeader);
-  board = mapInstance.renderBoardView({});
-  assert.match(textOf(board), /Attempt 2/);
-  assert.match(textOf(board), /Attempt 1/);
-
-  const activeToggle = byId(board, 'board-active');
-  assert.ok(activeToggle, 'missing board-active toggle');
-  click(activeToggle);
-  board = mapInstance.renderBoardView({});
-  assert.match(textOf(board), /Live board title/);
-  assert.doesNotMatch(textOf(board), /Shipped board title/);
+  const state = liveState();
+  state.runs.push(
+    { id: 'previous', task: 'T43', role: 'worker', model: 'previous-model', status: 'fail', end: 5 },
+    { id: 'final', task: 'T43', role: 'worker', model: 'final-model', status: 'ok', end: 10 },
+  );
+  const view = liveMap(state);
+  assert.match(textOf(view.render()), /Current task.*native-worker/);
+  assert.doesNotMatch(textOf(view.render()), /Completed task|final-model/);
+  click(byId(view.render(), 'req-pill-R2'));
+  assert.match(textOf(view.render()), /Completed request.*Completed task.*final-model/);
+  assert.doesNotMatch(textOf(view.render()), /previous-model|native-worker/);
+  assert.equal(state.runs.filter(r => r.task === 'T43').length, 2);
+  const pipeline = buildTaskPipeline(state.tasks.find(t => t.id === 'T43'), state);
+  assert.equal(pipeline[0].status, 'done');
+  click(byId(view.render(), 'req-pill-R1'));
+  assert.match(textOf(view.render()), /Current task/);
+  assert.doesNotMatch(textOf(view.render()), /Completed task/);
 });
 
 test('semantic map: zoom thresholds, portfolio whitelist and breadcrumbs', () => {
@@ -1442,9 +1170,14 @@ test('workspace v2: app entry points parse and keep network endpoints templated'
     execFileSync(process.execPath, ['--check', path]);
     const source = await readFile(path, 'utf8');
     assert.doesNotMatch(source, /https?:\/\/[\w.-]+/);
-    if (name !== 'df-tabs') assert.match(source, /__DF_SNAPSHOT_URL__/);
+    if (name === 'df-status') {
+      assert.match(source, /__DF_DF3_WEB_URL__/);
+      assert.doesNotMatch(source, /__DF_SNAPSHOT_URL__|estimatedMonthCostEur|€/);
+    }
     if (name === 'factory-map') {
-      assert.match(source, /__DF_CONTROL_ROOM_URL__\/api\/attempt-artifacts\//);
+      assert.match(source, /__DF_SNAPSHOT_URL__/);
+      assert.match(source, /__DF_CONTROL_ROOM_URL__/);
+      assert.doesNotMatch(source, /\/api\/attempt-artifacts\//);
       assert.doesNotMatch(source, /viewPill\("tasks"/);
       assert.doesNotMatch(source, /\(click to inspect\)/);
       assert.ok((source.match(/Inspect ↗/g) ?? []).length <= 1, 'repeated visible Inspect ↗ affordances');
@@ -1487,7 +1220,9 @@ test('unified registry pins slot inode; per-role USD preserves zero and does not
 test('overview exposes every project and one-hop task targets, pipeline has five always available stages',()=>{
   const snapshot={boardExplorer:{channels:[{name:'ops',tasks:[{id:'42',repoId:'darkfactory',state:'claimed',title:'Ship',labels:{owner_request:'Exact\nrequest',allowed_paths:'ops/a'}}]}]}};
   const model=projectsOverview({snapshot,slots:[{taskId:'42',repoId:'darkfactory',phase:'working',attemptId:'r1'}]});
-  assert.equal(model.cards.length,6);const card=model.cards.find(p=>p.id==='darkfactory');
+  assert.deepEqual(model.cards.map(p=>p.id), Object.keys(PROJECTS));
+  assert.equal(model.cards.find(p=>p.id==='music-restoration').label, 'Music Restoration');
+  const card=model.cards.find(p=>p.id==='darkfactory');
   assert.equal(card.live,1);assert.equal(card.tasks[0].id,'42');assert.equal(card.tasks[0].progress.length,4);
   const pipeline=taskPipeline(card.tasks[0],{attemptId:'r1',checks:[{tail:'failed'}]});
   assert.deepEqual(pipeline.map(p=>p.id),['intake','worker','l1','l2','merge']);
@@ -1796,7 +1531,8 @@ test('declarative roles: Status publishes exact telemetry roles and clears stale
   };
   const expected = structuredClone(registry);
   const payloads = [{ roles: registry }, {}, 'failure'];
-  host.execImpl = async () => {
+  host.execImpl = async (cmd) => {
+    if (!cmd.endsWith('/df-herdr-telemetry')) return { code: 1 };
     const payload = payloads.shift();
     if (payload === 'failure') throw Error('telemetry unavailable');
     return { code: 0, stdout: JSON.stringify(payload) };
@@ -1804,7 +1540,7 @@ test('declarative roles: Status publishes exact telemetry roles and clears stale
   const fetches = [];
   t.mock.method(globalThis, 'fetch', async (...args) => {
     fetches.push(args);
-    throw Error('snapshot offline in unit test');
+    throw Error('unexpected direct fetch with no expanded origin');
   });
   const status = new Status();
 
@@ -1814,7 +1550,8 @@ test('declarative roles: Status publishes exact telemetry roles and clears stale
   assert.equal(host.shared.get('df.roles'), null, 'a telemetry payload without roles must clear stale roles');
   await status.refresh();
   assert.equal(host.shared.get('df.roles'), null, 'failed telemetry must not resurrect stale roles');
-  assert.equal(fetches.length, 3);
+  assert.deepEqual(fetches, []);
+  assert.equal(host.execCalls.filter(([cmd]) => cmd.endsWith('/df-herdr-telemetry')).length, 3);
 });
 
 const roleSpaceFixture = () => ({
@@ -2040,7 +1777,7 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
   const root = join(repoRoot, 'ops/herdr/app');
   const { files, nonregular } = await listTree(root);
   assert.deepEqual(nonregular, [], `non-regular snapshot entries: ${nonregular.join(', ')}`);
-  assert.equal(files.length, 54, `snapshot file count; files: ${files.join(', ')}`);
+  assert.equal(files.length, 56, `snapshot file count; files: ${files.join(', ')}`);
   assert.ok(files.includes('mods/factory-map/workspace.js'), 'factory-map workspace.js missing');
   assert.ok(files.includes('programs.json'), 'programs.json missing');
   for (const name of [
@@ -2055,6 +1792,8 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     'mods/df-menu/main.js',
     'mods/df-menu/mod.json',
     'mods/df-menu/quote.js',
+    'mods/factory-map/df3-model.js',
+    'mods/factory-map/df3-view.js',
     'mods/new-menu/main.js',
     'mods/new-menu/mod.json',
     'mods/spaces/main.js',
@@ -2384,332 +2123,190 @@ test('Herdr app: git provenance accepts clean requested files and rejects dirty 
   await assert.rejects(deploy.planAppDeploy(options), error => /git|missing|keys\.json/i.test(error.message));
 });
 
-const needsYouRow = () => ({
-  id: 'q1',
-  kind: 'question',
-  severity: 'warning',
-  project: 'darkfactory',
-  taskId: '42',
-  title: 'Decision <b>',
-  prompt: 'Choose <x>',
-  evidence: 'trace',
-  options: ['approve', 'decline'],
-  action: { type: 'answer', questionId: 'Q-1', cli: 'question-gate answer Q-1' },
-});
-const needsYouSnap = (overrides = {}) => ({
-  ...darkfactorySnap(),
-  ts: Date.now(),
-  running: [],
-  queued: [],
-  needsOwner: [],
-  needsYou: [needsYouRow()],
-  needsYouCount: 1,
-  ownerWriteEnabled: false,
+const bookQuestion = (overrides = {}) => ({
+  ID: 'Q1', Task: 'T42', Project: 'darkfactory', Kind: 'decision', Status: 'open',
+  Text: 'Decision <b> Choose <x> trace', SHA: 'a'.repeat(40),
+  Options: [{ Text: 'Approve $(sample)', Recommended: true }, { Text: 'Defer' }],
   ...overrides,
 });
-const renderNeedsYou = mapInstance => {
-  if (mapInstance.boardView !== 'needsYou') host.shared.set('df.mapTab', 'needsYou');
-  return mapInstance.render();
-};
-const clickNeedsYou = (mapInstance, id, tasks = []) => {
-  const node = byId(renderNeedsYou(mapInstance), id);
-  assert.ok(node, `missing ${id}`);
-  assert.equal(typeof node.events?.on_click, 'function');
-  clickWithSpawn(node, spawnCx(tasks));
-  return node;
-};
 
-test('Needs You: status pill opens the inbox and renders untrusted text literally', () => {
+function inbox(overrides = {}) {
+  const view = liveMap(liveState({ Questions: [bookQuestion()], ...overrides }));
+  host.shared.set('df.mapTab', 'needsYou');
+  view.render();
+  return view;
+}
+
+const answerCalls = () => host.execCalls.filter(([, args]) => args[1].includes('/api/answer'));
+const readAfterAnswer = () => ({ code: 0, stdout: JSON.stringify({ At: 20, Tasks: {}, Questions: null, Writable: true }) });
+
+test('Needs You: status opens the live Book inbox and renders untrusted text literally', () => {
   workspace();
   const status = new Status(); status.init();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  const snap = needsYouSnap();
-  status.snap = snap;
-  mapInstance.snap = snap;
-
+  const view = liveMap(liveState({ Questions: [bookQuestion(), bookQuestion({ ID: 'Q2', Status: 'answered' })] }));
+  view.snap = { ...darkfactorySnap(), needsYouCount: 20 };
+  status.state = view.df3.state;
   const pill = byId(status.render(), 'df-needs-you-pill');
-  assert.ok(pill, 'missing df-needs-you-pill');
   assert.equal(textOf(pill), 'Needs you · 1');
-  assert.equal(typeof pill.events?.on_click, 'function');
-  assert.equal(host.execCalls.length, 0, 'rendering must not execute local commands');
-  clickWithSpawn(pill, spawnCx());
-
-  const rendered = mapInstance.render();
-  assert.equal(host.shared.get('df.mapTab'), null, 'map render consumes df.mapTab');
-  assert.equal(mapInstance.tab, 'board');
-  assert.equal(mapInstance.boardView, 'needsYou');
-  assert.ok(byId(rendered, 'board-scroll'));
-  const text = textOf(rendered);
-  assert.ok(text.includes('Decision <b>'), 'title markup is literal text');
-  assert.ok(text.includes('Choose <x>'), 'prompt markup is literal text');
-  assert.ok(text.includes('trace'));
-  assert.equal(text.includes('Live darkfactory card'), false, 'non-inbox board cards are absent');
-  assert.equal(byId(rendered, 'board-task-darkfactory-42'), undefined);
-  assert.equal(host.execCalls.length, 0, 'inbox rendering must not execute local commands');
-
-  for (const unknown of [
-    needsYouSnap({ needsYou: [], needsYouCount: 0 }),
-    needsYouSnap({ needsYou: undefined, needsYouCount: undefined }),
-  ]) {
-    status.snap = unknown;
+  assert.equal(host.execCalls.length, 0);
+  click(pill);
+  const rendered = view.render();
+  assert.equal(host.shared.get('df.mapTab'), null);
+  assert.equal(view.tab, 'df3');
+  assert.equal(view.df3.subtab, 'book');
+  assert.ok(byId(rendered, 'df3-scroll-book'));
+  assert.match(textOf(byId(rendered, 'question-card-Q1')), /Decision <b> Choose <x> trace/);
+  assert.equal(byId(rendered, 'question-card-Q2'), undefined);
+  assert.doesNotMatch(textOf(rendered), /Live darkfactory card/);
+  assert.equal(host.execCalls.length, 0);
+  for (const state of [liveState({ Questions: [] }), liveState({ Questions: null }), null]) {
+    status.state = state;
     assert.equal(byId(status.render(), 'df-needs-you-pill'), undefined);
   }
-  status.snap = null;
-  const offline = status.render();
-  assert.equal(byId(offline, 'df-needs-you-pill'), undefined);
-  assert.match(textOf(offline), /board offline/i);
+  assert.match(textOf(status.render()), /dfc offline/);
 });
 
-test('Needs You: read-only inbox copies CLI as a separate safe exec argument and never posts', async t => {
+test('Needs You: read-only Book exposes the options but cannot submit through a snapshot permission', async t => {
   workspace();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  const row = needsYouRow();
-  mapInstance.snap = needsYouSnap({ needsYou: [row], ownerWriteEnabled: false });
-  const fetches = [];
-  t.mock.method(globalThis, 'fetch', async (...args) => {
-    fetches.push(args);
-    return { ok: true, json: async () => ({}) };
-  });
-  host.execImpl = async () => ({ code: 0, stdout: '' });
-
-  const first = renderNeedsYou(mapInstance);
-  assert.equal(host.execCalls.length, 0, 'rendering must not cause side effects');
-  assert.equal(byId(first, 'needs-submit'), undefined, 'read-only mode must not render batch submit');
-
-  const tasks = [];
-  clickNeedsYou(mapInstance, 'needs-copy-0', tasks);
-  await Promise.all(tasks);
-  assert.equal(host.execCalls.length, 1);
-  const [, args, options] = host.execCalls[0];
-  assert.ok(Array.isArray(args), 'copy command arguments must be an argv array');
-  const cliIndex = args.indexOf(row.action.cli);
-  assert.ok(cliIndex > 0, 'CLI text is passed as its own argv element');
-  assert.equal(args.filter((arg, index) => index !== cliIndex && String(arg).includes(row.action.cli)).length, 0,
-    'CLI text is not interpolated into another command argument');
-  assert.equal(options?.on ?? 'local', 'local');
-  assert.equal(fetches.some(([, options]) => String(options?.method ?? 'GET').toUpperCase() !== 'GET'), false,
-    'read-only Copy CLI never posts');
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('read-only must not post'));
+  const view = inbox({ Writable: false });
+  view.snap = { ownerWriteEnabled: true };
+  const rendered = view.render();
+  assert.match(textOf(rendered), /Approve \$\(sample\).*Defer/);
+  assert.equal(byId(rendered, 'answer-Q1-0').events.on_click, undefined);
+  assert.equal(await view.df3.answerQuestion(view.df3.state.openQuestions[0], 0), false);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(host.execCalls, []);
+  assert.match(textOf(view.render()), /Ответ не отправлен/);
 });
 
-test('Needs You: enabled inbox submits one safe curl batch and renders the applied receipt', async () => {
+test('Needs You: one answer passes the SHA-bound payload as a separate argument and refreshes the inbox', async () => {
   workspace();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  mapInstance.snap = needsYouSnap({ ownerWriteEnabled: true });
-  host.execImpl = async () => ({
-    code: 0,
-    stdout: JSON.stringify({ ok: true, results: [{ id: 'q1', status: 'applied' }] }),
+  const view = inbox();
+  host.execImpl = (_cmd, args) => args[1].includes('/api/answer') ? { code: 0 } : readAfterAnswer();
+  const button = byId(view.render(), 'answer-Q1-0');
+  assert.deepEqual(host.execCalls, [], 'rendering has no side effects');
+  await activateRow(button);
+  assert.equal(answerCalls().length, 1);
+  const [command, args, options] = answerCalls()[0];
+  assert.equal(command, 'sh');
+  assert.equal(options.on, 'cloud-worker');
+  assert.deepEqual(args.slice(0, 1), ['-c']);
+  assert.match(args[1], /serve\.env/);
+  assert.match(args[1], /127\.0\.0\.1:7313\/api\/answer\?mode=live/);
+  assert.doesNotMatch(args[1], /sample|answer-batch/);
+  assert.deepEqual(JSON.parse(args[3]), {
+    ID: 'Q1', SHA: bookQuestion().SHA, Choice: 0, Reason: 'Approve $(sample)',
   });
-
-  renderNeedsYou(mapInstance);
-  assert.equal(host.execCalls.length, 0, 'rendering must not cause side effects');
-  const selectTasks = [];
-  clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
-  await Promise.all(selectTasks);
-  const submitTasks = [];
-  clickNeedsYou(mapInstance, 'needs-submit', submitTasks);
-  await Promise.all(submitTasks);
-
-  assert.equal(host.execCalls.length, 1);
-  const [command, args, options] = host.execCalls[0];
-  assert.equal(command, 'curl');
-  assert.ok(Array.isArray(args));
-  assert.equal(args[args.indexOf('--variable') + 1], '%DF_CONTROL_ROOM_WRITE_TOKEN');
-  const expandHeader = args[args.indexOf('--expand-header') + 1];
-  assert.match(String(expandHeader), /Authorization:\s*Bearer/);
-  assert.ok(String(expandHeader).includes('DF_CONTROL_ROOM_WRITE_TOKEN'));
-  assert.equal(JSON.stringify(args).includes('owner-secret-token'), false);
-  assert.equal(args.includes('__DF_CONTROL_ROOM_URL__/api/owner/answer-batch'), true);
-  const { items: payload } = JSON.parse(args[args.indexOf('--json') + 1]);
-  assert.ok(Array.isArray(payload));
-  assert.equal(payload.length, 1);
-  assert.equal(payload[0].id, 'q1');
-  assert.equal(payload[0].taskId, '42');
-  assert.equal(payload[0].choice, 'approve');
-  assert.equal(payload[0].answer, 'approve');
-  assert.equal(typeof payload[0].idempotencyKey, 'string');
-  assert.notEqual(payload[0].idempotencyKey.trim(), '');
-  assert.equal(options?.on ?? 'local', 'local');
-
-  const receipt = textOf(mapInstance.render());
-  assert.match(receipt, /q1/);
-  assert.match(receipt, /applied/i);
+  assert.match(textOf(view.render()), /Ответ на Q1 записан в книгу.*Открытых вопросов нет/);
+  assert.equal(byId(view.render(), 'question-card-Q1'), undefined);
+  assert.deepEqual(host.notifications ?? [], []);
 });
 
-test('Needs You: stale submit handlers cannot send after read-only or refresh failure', async () => {
-  for (const failure of ['read-only', 'refresh-failure']) {
+test('Needs You: stale handlers cannot submit after a read-only, failed or superseding refresh', async () => {
+  for (const reason of ['read-only', 'offline', 'replaced', 'answered']) {
     workspace();
-    const mapInstance = new FactoryMap(); mapInstance.init();
-    const healthy = needsYouSnap({ ownerWriteEnabled: true });
-    mapInstance.snap = healthy;
-    host.execImpl = async () => ({ code: 0, stdout: JSON.stringify({ ok: true, results: [] }) });
-
-    const selectTasks = [];
-    clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
-    await Promise.all(selectTasks);
-    const captured = byId(mapInstance.render(), 'needs-submit');
-    assert.ok(captured, `missing enabled submit before ${failure}`);
-    assert.equal(typeof captured.events?.on_click, 'function');
-
-    if (failure === 'read-only') mapInstance.snap = { ...healthy, ownerWriteEnabled: false };
-    else mapInstance.error = 'Snapshot unreachable';
-    mapInstance.render();
-    const before = host.execCalls.length;
-    const staleTasks = [];
-    clickWithSpawn(captured, spawnCx(staleTasks));
-    await Promise.all(staleTasks);
-    assert.equal(host.execCalls.length, before, `captured submit must not send after ${failure}`);
+    const view = inbox();
+    const captured = byId(view.render(), 'answer-Q1-0');
+    assert.equal(typeof captured.events.on_click, 'function');
+    if (reason === 'read-only') view.df3.state.writable = false;
+    if (reason === 'offline') view.df3.error = 'unreachable';
+    if (reason === 'replaced') view.df3.state = liveState({ Questions: [bookQuestion({ SHA: 'b'.repeat(40) })] });
+    if (reason === 'answered') view.df3.state = liveState({ Questions: [] });
+    await activateRow(captured);
+    assert.deepEqual(host.execCalls, [], reason);
+    assert.match(textOf(view.render()), /Ответ не отправлен/, reason);
   }
 });
 
-test('Needs You: failed network submit retries with the same idempotency key', async () => {
+test('Needs You: duplicate clicks do not overlap and retry uses the same question, SHA and choice', async () => {
   workspace();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  mapInstance.snap = needsYouSnap({ ownerWriteEnabled: true });
-  let attempts = 0;
-  host.execImpl = async () => {
-    attempts += 1;
-    return attempts === 1
-      ? { code: 28, stdout: '', stderr: 'network timeout' }
-      : { code: 0, stdout: JSON.stringify({ ok: true, results: [{ id: 'q1', status: 'applied' }] }) };
-  };
-
-  const selectTasks = [];
-  clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
-  await Promise.all(selectTasks);
-  const keys = [];
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const tasks = [];
-    clickNeedsYou(mapInstance, 'needs-submit', tasks);
-    await Promise.all(tasks);
-    assert.equal(host.execCalls.length, attempt + 1, `submit attempt ${attempt + 1} did not execute curl`);
-    const args = host.execCalls.at(-1)?.[1];
-    assert.ok(Array.isArray(args));
-    const { items } = JSON.parse(args[args.indexOf('--json') + 1]);
-    keys.push(items[0].idempotencyKey);
-  }
-  assert.equal(host.execCalls.length, 2);
-  assert.ok(keys[0]);
-  assert.equal(keys[1], keys[0], 'network retry reuses the idempotency key');
+  const view = inbox();
+  const pending = Promise.withResolvers();
+  host.execImpl = () => pending.promise;
+  const button = byId(view.render(), 'answer-Q1-1');
+  const first = activateRow(button);
+  await activateRow(button);
+  assert.equal(answerCalls().length, 1);
+  assert.equal(byId(view.render(), 'answer-Q1-1').events.on_click, undefined);
+  pending.resolve({ code: 28, stderr: 'timeout' });
+  await first;
+  assert.match(textOf(view.render()), /Ответ отклонён.*timeout/);
+  host.execImpl = (_cmd, args) => args[1].includes('/api/answer') ? { code: 0 } : readAfterAnswer();
+  await activateRow(byId(view.render(), 'answer-Q1-1'));
+  const calls = answerCalls();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][1][3], calls[1][1][3]);
+  assert.deepEqual(JSON.parse(calls[1][1][3]), { ID: 'Q1', SHA: bookQuestion().SHA, Choice: 1, Reason: 'Defer' });
+  assert.match(textOf(view.render()), /Ответ на Q1 записан/);
 });
 
-test('Needs You: inbox reaches all rows, toggles selection, caps twenty and posts a multi-row batch', async () => {
+test('Needs You: the 105th open question remains reachable and only its choice is submitted', async () => {
   workspace();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  const rows = Array.from({ length: 105 }, (_, index) => ({
-    ...needsYouRow(),
-    id: `q${index}`,
-    taskId: `T${index}`,
-    title: `Decision ${index}`,
-    action: { type: 'answer', questionId: `Q-${index}`, cli: `question-gate answer Q-${index}` },
+  const rows = Array.from({ length: 105 }, (_, index) => bookQuestion({
+    ID: 'Q' + (index + 1), Task: 'T' + (index + 1), Text: 'Decision ' + (index + 1),
   }));
-  mapInstance.snap = needsYouSnap({
-    needsYou: rows,
-    needsYouCount: rows.length,
-    ownerWriteEnabled: true,
+  const view = inbox({ Questions: rows });
+  const rendered = view.render();
+  assert.match(textOf(rendered), /Нужен владелец \(105\)/);
+  assert.equal(nodes(rendered).filter(n => String(n.key).startsWith('question-card-')).length, 105);
+  assert.match(textOf(byId(rendered, 'question-card-Q105')), /Decision 105/);
+  host.execImpl = (_cmd, args) => args[1].includes('/api/answer') ? { code: 0 } : readAfterAnswer();
+  await activateRow(byId(rendered, 'answer-Q105-1'));
+  assert.equal(answerCalls().length, 1);
+  assert.deepEqual(JSON.parse(answerCalls()[0][1][3]), {
+    ID: 'Q105', SHA: rows[104].SHA, Choice: 1, Reason: 'Defer',
   });
-  host.execImpl = async (command, args) => {
-    const { items } = JSON.parse(args[args.indexOf('--json') + 1]);
-    return { code: 0, stdout: JSON.stringify({
-      ok: true,
-      results: items.map(item => ({ id: item.id, status: 'applied' })),
-    }) };
-  };
-
-  assert.ok(byId(renderNeedsYou(mapInstance), 'needs-row-104'), 'row 105 remains reachable');
-  const toggleTasks = [];
-  clickNeedsYou(mapInstance, 'needs-option-0-0', toggleTasks);
-  await Promise.all(toggleTasks.splice(0));
-  clickNeedsYou(mapInstance, 'needs-option-0-0', toggleTasks);
-  await Promise.all(toggleTasks);
-  assert.equal(mapInstance.needsYouSelections.size, 0, 'clicking the same option toggles it off');
-
-  for (let index = 0; index < 20; index++) {
-    const tasks = [];
-    clickNeedsYou(mapInstance, `needs-option-${index}-0`, tasks);
-    await Promise.all(tasks);
-  }
-  assert.equal(mapInstance.needsYouSelections.size, 20);
-  assert.match(textOf(renderNeedsYou(mapInstance)), /20 of 20 selected/);
-  const extra = byId(renderNeedsYou(mapInstance), 'needs-option-20-0');
-  assert.ok(extra);
-  assert.notEqual(typeof extra.events?.on_click, 'function', '21st new selection is disabled at the cap');
-  assert.equal(textOf(byId(renderNeedsYou(mapInstance), 'needs-submit')), 'Submit 20 answer(s)');
-
-  const submitTasks = [];
-  clickNeedsYou(mapInstance, 'needs-submit', submitTasks);
-  await Promise.all(submitTasks);
-  assert.equal(host.execCalls.length, 1);
-  const args = host.execCalls[0][1];
-  const { items } = JSON.parse(args[args.indexOf('--json') + 1]);
-  assert.equal(items.length, 20);
-  assert.deepEqual(items.slice(0, 2).map(item => [item.id, item.taskId, item.answer]), [
-    ['q0', 'T0', 'approve'],
-    ['q1', 'T1', 'approve'],
-  ]);
-  assert.equal(items[19].id, 'q19');
-  assert.equal(items[0].idempotencyKey, 'herdr:q0:0');
-  assert.equal(mapInstance.needsYouSelections.size, 0, 'applied selections are cleared');
-  const receipt = textOf(mapInstance.render());
-  assert.match(receipt, /q19/);
-  assert.match(receipt, /applied/);
 });
 
-test('Needs You: typed HTTP rejection and malformed receipt do not masquerade as confirmation', async () => {
-  for (const fixture of [
-    { exec: { code: 22, stdout: JSON.stringify({ ok: false, error: 'forbidden' }) }, status: 'rejected', text: /forbidden/ },
-    { exec: { code: 0, stdout: JSON.stringify({ results: [{ id: 'q1', status: 'applied' }] }) }, status: 'unknown', text: /malformed receipt/i },
-  ]) {
-    workspace();
-    const mapInstance = new FactoryMap(); mapInstance.init();
-    mapInstance.snap = needsYouSnap({ ownerWriteEnabled: true });
-    host.execImpl = async () => fixture.exec;
-    const selectTasks = [];
-    clickNeedsYou(mapInstance, 'needs-option-0-0', selectTasks);
-    await Promise.all(selectTasks);
-    const submitTasks = [];
-    clickNeedsYou(mapInstance, 'needs-submit', submitTasks);
-    await Promise.all(submitTasks);
-    const receipt = textOf(mapInstance.render());
-    assert.match(receipt, new RegExp(fixture.status, 'i'));
-    assert.match(receipt, fixture.text);
-    assert.equal(mapInstance.needsYouSelections.size, 1, 'unconfirmed or rejected selection remains retryable');
-  }
-});
-
-test('Needs You: clipboard failure is surfaced without hiding the safe command', async () => {
+test('Needs You: HTTP rejection and malformed question identities never masquerade as confirmation', async t => {
   workspace();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  mapInstance.snap = needsYouSnap({ ownerWriteEnabled: false });
-  host.execImpl = async () => ({ code: 1, stdout: '', stderr: 'missing clipboard' });
-  const tasks = [];
-  clickNeedsYou(mapInstance, 'needs-copy-0', tasks);
-  await Promise.all(tasks);
-  const rendered = textOf(mapInstance.render());
-  assert.match(rendered, /Clipboard unavailable; copy the command shown\./);
-  assert.match(rendered, /question-gate answer Q-1/);
-  assert.equal(rendered.includes('missing clipboard'), false, 'raw clipboard stderr is not exposed');
+  const view = inbox();
+  view.df3.webUrl = 'https://worker.example.test';
+  view.df3.ownerKey = 'fixture';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 403 }));
+  await activateRow(byId(view.render(), 'answer-Q1-1'));
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, 'https://worker.example.test/api/answer?mode=live');
+  assert.equal(options.method, 'POST');
+  assert.equal(JSON.parse(options.body).SHA, bookQuestion().SHA);
+  assert.match(textOf(view.render()), /Ответ отклонён.*HTTP 403/);
+  for (const malformed of [{ ID: 'invalid' }, { SHA: 'short' }]) {
+    view.df3.state = liveState({ Questions: [bookQuestion(malformed)] });
+    assert.equal(await view.df3.answerQuestion(view.df3.state.openQuestions[0], 0), false);
+    assert.doesNotMatch(textOf(view.render()), /записан в книгу/);
+  }
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(host.execCalls, []);
 });
 
-test('Needs You: active board has a real top inbox section and plain board navigation returns to Active', () => {
+test('Needs You: failed worker submission preserves the question and redacts raw diagnostics', async () => {
   workspace();
-  const mapInstance = new FactoryMap(); mapInstance.init();
-  mapInstance.snap = needsYouSnap();
-  mapInstance.tab = 'board';
-  mapInstance.boardView = 'active';
-  const rendered = mapInstance.render();
-  assert.ok(byId(rendered, 'needs-you-heading'), 'active board includes the inbox section');
-  assert.equal(byId(rendered, 'board-needs-you-banner'), undefined, 'duplicate banner link is removed');
-  const flat = nodes(rendered);
-  const headingIndex = flat.findIndex(node => node.key === 'needs-you-heading');
-  const filterIndex = flat.findIndex(node => node.key === 'st-all');
-  assert.ok(headingIndex >= 0 && filterIndex >= 0 && headingIndex < filterIndex,
-    'inbox section precedes board state filters');
+  const view = inbox();
+  host.execImpl = () => ({ code: 1, stderr: 'password' + ' = synthetic value' });
+  await activateRow(byId(view.render(), 'answer-Q1-0'));
+  const rendered = textOf(view.render());
+  assert.match(rendered, /Ответ отклонён.*\[REDACTED\]/);
+  assert.doesNotMatch(rendered, /synthetic value/);
+  assert.match(rendered, /Decision <b>/);
+  assert.equal(view.df3.answeringId, null);
+  assert.deepEqual(host.notifications ?? [], []);
+});
 
-  mapInstance.boardView = 'needsYou';
-  host.shared.set('df.mapTab', 'board');
-  mapInstance.render();
-  assert.equal(mapInstance.boardView, 'active');
+test('Needs You: the Book shows questions before proofs, and queue navigation leaves the inbox', () => {
+  workspace();
+  const view = inbox({ Proofs: [{ ID: 'P1', Task: 'T43', SHA: 'c'.repeat(40) }] });
+  const tree = view.render();
+  assert.match(textOf(tree), /Нужен владелец.*Q1.*Доказательства в книге.*P1/);
+  assert.equal(nodes(tree).filter(n => n.key === 'question-card-Q1').length, 1);
+  host.shared.set('df.mapTab', 'queue');
+  const queue = view.render();
+  assert.equal(view.df3.subtab, 'queue');
   assert.equal(host.shared.get('df.mapTab'), null);
+  assert.ok(byId(queue, 'df3-scroll-queue'));
+  click(byId(queue, 'df3-open-q-pill'));
+  assert.ok(byId(view.render(), 'question-card-Q1'));
 });
 
 test('hibernated Spaces role: zzz wakes the exact saved harness once, expired opens clean with notice', async () => {
@@ -2919,10 +2516,15 @@ test('V16-TEL-02: Herdr Overview and Trends render FinOps provenance badges and 
     },
   };
 
-  const overviewText = textOf(view.renderFleetView(paletteForTest()));
+  const overview = view.renderFleetView(paletteForTest());
+  const overviewText = textOf(overview);
   assert.match(overviewText, /VM est\./);
-  assert.match(overviewText, /Snapshot 2026-11-24/);
-  assert.match(overviewText, /Snapshot undated/);
+  assert.doesNotMatch(overviewText, /Snapshot (?:undated|\d{4}-\d{2}-\d{2})/);
+  assert.equal(byId(overview, 'finops-credits-provenance'), undefined);
+  assert.match(overviewText, /cloud-worker.*2\.0h.*€3\.40.*today €0\.40/);
+  assert.match(overviewText, /AI Ultra.*€31\.60 \/ €35\.00/);
+  assert.match(overviewText, /GCP Welcome.*€260\.00/);
+  assert.match(overviewText, /API log/);
   assert.match(overviewText, /\$1\.50/);
   assert.match(overviewText, /€1\.38/);
 
@@ -2930,6 +2532,7 @@ test('V16-TEL-02: Herdr Overview and Trends render FinOps provenance badges and 
   view.trendProvider = 'cloud';
   const trendsText = textOf(view.renderFleetView(paletteForTest()));
   assert.match(trendsText, /VM est\./);
+  assert.doesNotMatch(trendsText, /Snapshot (?:undated|\d{4}-\d{2}-\d{2})/);
   assert.match(trendsText, /\$1\.50/);
 
   // BigQuery Live with month_spend_eur only (no daily BQ spend): Month tile shows BQ Live while Today tile keeps VM est.
@@ -2949,6 +2552,8 @@ test('V16-TEL-02: Herdr Overview and Trends render FinOps provenance badges and 
   const bqOverviewTree = view.renderFleetView(paletteForTest());
   const bqOverview = textOf(bqOverviewTree);
   assert.match(bqOverview, /BQ Live/);
+  assert.match(textOf(byId(bqOverviewTree, 'finops-credits-provenance')), /BQ Live/);
+  assert.match(bqOverview, /GCP Welcome.*BQ Live.*€260\.00/);
   assert.doesNotMatch(bqOverview, /Metered API/);
   const todayTile = byId(bqOverviewTree, 'finops-spend-today');
   const monthTile = byId(bqOverviewTree, 'finops-spend-month');
@@ -2993,6 +2598,12 @@ test('V16-TEL-02: Herdr Overview and Trends render compact null-safe Factory & H
   }
 
   // Populated Factory + Hilbert Scorecard renders in both Overview and Trends.
+  view.df3.scorecard = normalizeFactoryScorecard({
+    summary_24h: { accepted_in_book: 3, intermediate_workers_done: 2, published: 1,
+      first_pass_rate: 0.75, tokens_in: 400_000, tokens_out: 20_000, cost_micro: 1_850_000 },
+    summary_7d: { accepted_in_book: 10, intermediate_workers_done: 5, published: 4,
+      first_pass_rate: 0.8, tokens_in: 1_400_000, tokens_out: 100_000, cost_micro: 250_000 },
+  });
   view.snap = {
     finops: { computeVms: [], cloudCredits: [], computeQuotas: [] },
     scorecard: {
@@ -3030,7 +2641,10 @@ test('V16-TEL-02: Herdr Overview and Trends render compact null-safe Factory & H
     assert.ok(card, `scorecard-card missing in ${mode}`);
     const txt = textOf(card);
     assert.match(txt, /Factory/);
-    assert.match(txt, /3 merged/);
+    assert.match(txt, /3 accepted.*2 intermediate.*1 published/);
+    assert.match(txt, /10 accepted.*5 intermediate.*4 published/);
+    assert.match(txt, /420k tok/);
+    assert.doesNotMatch(txt, /merged|6\.40/);
     assert.match(txt, /75%/);
     assert.match(txt, /\$1\.85/);
     assert.match(txt, /\$0\.25/);

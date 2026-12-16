@@ -4,7 +4,7 @@
 
 import { div } from "gpui-kit";
 import * as gpuiBase from "gpui-base";
-import { exec, notify, panes, run, shared, spaces, terminals } from "herdr";
+import { exec, panes, run, shared, spaces, terminals } from "herdr";
 
 const { h_flex, v_flex, Textarea, TextareaState } = gpuiBase;
 import {
@@ -13,19 +13,26 @@ import {
   LOCAL_API_SH,
   LOCAL_PUBLIC_ORIGIN_SH,
   LOCAL_REQUEST_SH,
+  LOCAL_SCORECARD_SH,
   LOCAL_STATUS_SH,
   PROFILES,
-  PROJECTS,
+  PROJECT_REGISTRY,
+  SCORECARD_PATH,
+  STATE_PATH,
   buildAnswerPayload,
   buildTaskPipeline,
   dagLayers,
+  factoryEventsRequest,
   findHerdrTargetForTask,
   groupByProject,
   isExpandedUrl,
   joinDf3Url,
   normalizeDf3State,
+  normalizeFactoryEvents,
+  normalizeFactoryScorecard,
   normalizeRequestParams,
   pickActiveRequest,
+  safeLogText,
   sortRequests,
   statusLabel,
   statusTone,
@@ -44,10 +51,8 @@ function toneColors(c, u, tone) {
 }
 
 export async function resolveDf3WebUrl({ webUrl = "", workerHost = "cloud-worker" } = {}) {
-  const candidates = [webUrl, DF3_WEB_URL, shared("df3.webUrl")];
-  for (const cand of candidates) {
-    if (isExpandedUrl(cand)) return joinDf3Url(cand, "/");
-  }
+  const base = effectiveWebUrl(webUrl);
+  if (base) return joinDf3Url(base, "/");
   try {
     const res = await exec("sh", ["-c", LOCAL_PUBLIC_ORIGIN_SH], { on: workerHost, timeout: 5000 });
     const raw = String(res?.stdout ?? "").trim();
@@ -62,60 +67,61 @@ export async function resolveDf3WebUrl({ webUrl = "", workerHost = "cloud-worker
 
 export async function openDf3WebObservatory({ webUrl = "", workerHost = "cloud-worker" } = {}) {
   const target = await resolveDf3WebUrl({ webUrl, workerHost });
-  if (!target) {
-    notify({
-      title: "df3 Observatory URL не задан",
-      body: "Укажите DF3_PUBLIC_ORIGIN в serve.env на cloud-worker или DF3_WEB_URL при деплое",
-      level: "warning",
-      timeout: 3500,
-    });
-    return false;
-  }
+  if (!target) return false;
   try {
-    await exec("sh", ["-c", 'nohup xdg-open "$1" >/dev/null 2>&1 </dev/null &', "_", target], { timeout: 5000 });
-    notify({ title: "df3 Observatory", body: target, level: "info", timeout: 2500 });
-    return true;
+    const result = await exec("sh", ["-c", 'nohup xdg-open "$1" >/dev/null 2>&1 </dev/null &', "_", target], { timeout: 5000 });
+    return result?.code === 0;
   } catch {
-    notify({ title: "Не удалось открыть браузер", body: target, level: "warning", timeout: 3500 });
     return false;
   }
 }
 
-export async function fetchLiveDf3State({ ownerKey = "", workerHost = "cloud-worker", webUrl = "" } = {}) {
-  // 1. Optional direct authenticated HTTPS endpoint when ownerKey AND an expanded URL are available.
-  const baseHttps = isExpandedUrl(webUrl)
-    ? webUrl
-    : isExpandedUrl(DF3_WEB_URL)
-      ? DF3_WEB_URL
-      : isExpandedUrl(shared("df3.webUrl"))
-        ? shared("df3.webUrl")
-        : "";
-  if (ownerKey && isExpandedUrl(baseHttps) && typeof globalThis.fetch === "function") {
+function effectiveWebUrl(webUrl) {
+  return [webUrl, DF3_WEB_URL, shared("df3.webUrl")].find(isExpandedUrl) ?? "";
+}
+
+function effectiveOwnerKey(key) {
+  const value = key || shared("df3.ownerKey");
+  return typeof value === "string" ? value : "";
+}
+
+// Both mods use the same read path. The zero-configuration path keeps
+// serve.env and its credentials on cloud-worker, including on errors.
+async function readDf3({ path, script }, decode, options) {
+  const baseHttps = effectiveWebUrl(options.webUrl);
+  const ownerKey = effectiveOwnerKey(options.ownerKey);
+  if (baseHttps && typeof globalThis.fetch === "function") {
     try {
-      const res = await globalThis.fetch(joinDf3Url(baseHttps, "/api/state?mode=live"), {
+      const auth = ownerKey && `Bearer ${ownerKey}`;
+      const res = await globalThis.fetch(joinDf3Url(baseHttps, path), {
         method: "GET",
-        headers: { Authorization: `Bearer ${ownerKey}` },
+        redirect: "error",
+        signal: globalThis.AbortSignal?.timeout?.(5000),
+        headers: auth ? { Authorization: auth } : {},
       });
-      if (res?.ok) {
-        return normalizeDf3State(await res.json(), "api_https");
-      }
+      if (res?.ok) return decode(await res.json(), "api_https");
+      if (res?.status === 404 && path !== STATE_PATH) return null;
     } catch {
-      // Fall through to cloud-worker loopback API / df3 status.
+      // The public origin can be absent or unreachable from the desktop.
     }
   }
-
-  // 2. Primary zero-setup path: loopback live API on cloud-worker (key stays on cloud-worker).
   try {
-    const res = await exec("sh", ["-c", LOCAL_API_SH], { on: workerHost, timeout: 8000 });
-    if (res?.code === 0 && res.stdout) {
-      return normalizeDf3State(JSON.parse(res.stdout), "api_local");
-    }
+    const res = await exec("sh", ["-c", script], { on: options.workerHost ?? "cloud-worker", timeout: 8000 });
+    if (res?.code === 0 && res.stdout) return decode(JSON.parse(res.stdout), "api_local");
   } catch {
-    // Fall through to read-only df3 status against Book.
+    // An unavailable optional feed must not invalidate the other panels.
   }
+  return null;
+}
 
-  // 3. Guaranteed fallback: read-only `df3 status --book ... --json` on cloud-worker.
-  const statusRes = await exec("sh", ["-c", LOCAL_STATUS_SH], { on: workerHost, timeout: 10000 });
+export async function fetchFactoryEvents(after = "0:0", options = {}) {
+  return readDf3(factoryEventsRequest(after), normalizeFactoryEvents, options);
+}
+
+export async function fetchLiveDf3State(options = {}) {
+  const state = await readDf3({ path: STATE_PATH, script: LOCAL_API_SH }, normalizeDf3State, options);
+  if (state) return state;
+  const statusRes = await exec("sh", ["-c", LOCAL_STATUS_SH], { on: options.workerHost ?? "cloud-worker", timeout: 10000 });
   if (statusRes?.code === 0 && statusRes.stdout) {
     return normalizeDf3State(JSON.parse(statusRes.stdout), "book_status");
   }
@@ -123,18 +129,22 @@ export async function fetchLiveDf3State({ ownerKey = "", workerHost = "cloud-wor
 }
 
 export class Df3Controller {
-  constructor({ ownerKey = "", webUrl = "" } = {}) {
+  constructor({ ownerKey = "", webUrl = "", selectTab } = {}) {
+    this.selectTab = selectTab;
     this.ownerKey = typeof ownerKey === "string" ? ownerKey : "";
     this.webUrl = typeof webUrl === "string" ? webUrl : "";
     this.subtab = "schema"; // "schema" | "queue" | "machines" | "book"
     this.selectedReqId = "";
     this.state = null;
+    this.scorecard = null;
+    this.latestEvent = null;
+    this.generation = 0;
     this.error = null;
     this.loading = false;
     this.actionMessage = null;
     this.composerOpen = false;
     this.composerProject = "darkfactory";
-    this.composerProfile = PROJECTS.darkfactory.defaultProfile;
+    this.composerProfile = PROJECT_REGISTRY.darkfactory.defaultProfile;
     this.composerBusy = false;
     this.answeringId = null;
 
@@ -148,46 +158,56 @@ export class Df3Controller {
   }
 
   effectiveOwnerKey() {
-    const sharedKey = shared("df3.ownerKey");
-    return this.ownerKey || (typeof sharedKey === "string" ? sharedKey : "");
+    return effectiveOwnerKey(this.ownerKey);
   }
 
   effectiveWebUrl() {
-    if (isExpandedUrl(this.webUrl)) return this.webUrl;
-    if (isExpandedUrl(DF3_WEB_URL)) return DF3_WEB_URL;
-    const sharedUrl = shared("df3.webUrl");
-    return isExpandedUrl(sharedUrl) ? sharedUrl : "";
+    return effectiveWebUrl(this.webUrl);
   }
 
-  async refresh() {
+  async refresh(cx) {
+    const generation = ++this.generation;
+    const options = { ownerKey: this.ownerKey, webUrl: this.webUrl };
+    const scorecard = { path: SCORECARD_PATH, script: LOCAL_SCORECARD_SH };
     this.loading = true;
+    const reads = [
+      this.refreshState(options, generation),
+      readDf3(scorecard, normalizeFactoryScorecard, options).then((result) => {
+        if (generation === this.generation) this.scorecard = result;
+      }),
+      fetchFactoryEvents("0:0", options).then((page) => {
+        if (generation === this.generation) this.latestEvent = page?.recent.at(-1) ?? page?.events.at(-1) ?? null;
+      }),
+    ];
+    await Promise.all(reads.map((read) => read.finally(() => {
+      if (generation === this.generation) cx?.notify();
+    })));
+    if (generation === this.generation) this.loading = false;
+  }
+
+  async refreshState(options, generation) {
     try {
-      this.state = await fetchLiveDf3State({
-        ownerKey: this.effectiveOwnerKey(),
-        webUrl: this.effectiveWebUrl(),
-      });
+      const state = await fetchLiveDf3State(options);
+      if (generation !== this.generation) return;
+      this.state = state;
       this.error = null;
     } catch (err) {
-      this.error = String(err?.message ?? err ?? "df3 unavailable");
-    } finally {
-      this.loading = false;
+      if (generation !== this.generation) return;
+      this.error = safeLogText(err?.message ?? err ?? "dfc unavailable", 160);
     }
   }
 
   async openWebObservatory() {
-    return openDf3WebObservatory({ webUrl: this.webUrl });
+    const opened = await openDf3WebObservatory({ webUrl: this.webUrl });
+    this.webError = opened ? null : "Не удалось открыть Observatory. Проверьте DF3_PUBLIC_ORIGIN на cloud-worker.";
+    return opened;
   }
 
   focusTaskTerminal(task) {
     if (!this.state || !task) return false;
     const target = findHerdrTargetForTask(task, this.state, spaces(), terminals(), panes());
     if (!target) {
-      notify({
-        title: `Терминал ${task.id} не найден`,
-        body: `Проект ${task.project} не открыт в Herdr Spaces`,
-        level: "warning",
-        timeout: 2500,
-      });
+      this.actionMessage = `Терминал ${task.id} не найден. Откройте проект ${task.project} в Herdr Spaces.`;
       return false;
     }
     if (target.kind === "pane") {
@@ -198,6 +218,13 @@ export class Df3Controller {
     if (target.kind === "keep") {
       if (target.spaceId) run("space.select", { id: target.spaceId });
       run("terminal.keep", { terminal: target.terminal });
+      return true;
+    }
+    if (target.kind === "tab" && this.selectTab) {
+      const space = spaces().find((s) => s.id === target.spaceId);
+      const tab = space?.tabs?.find((t) => t.id === target.tabId);
+      if (!tab) return false;
+      this.selectTab(space, tab);
       return true;
     }
     run("space.select", { id: target.spaceId });
@@ -254,6 +281,11 @@ export class Df3Controller {
 
   async answerQuestion(question, choice, reason = "") {
     if (this.answeringId) return false;
+    // A click can arrive from a tree rendered before the most recent poll.
+    if (this.error || !this.state?.writable || !this.state.openQuestions.includes(question)) {
+      this.actionMessage = "Ответ не отправлен. Обновите список вопросов и проверьте доступ к записи.";
+      return false;
+    }
     let payload;
     try {
       payload = buildAnswerPayload({ question, choice, reason });
@@ -286,7 +318,7 @@ export class Df3Controller {
       await this.refresh();
       return true;
     } catch (err) {
-      this.actionMessage = `Ответ отклонён: ${err?.message ?? err}`;
+      this.actionMessage = `Ответ отклонён: ${safeLogText(err?.message ?? err, 160)}`;
       return false;
     } finally {
       this.answeringId = null;
@@ -294,12 +326,12 @@ export class Df3Controller {
   }
 
   renderSubHeader(c, u, mono) {
-    const srcLabel = !this.state
+    const srcLabel = !this.state || this.error
       ? "Офлайн"
       : this.state.source === "book_status"
         ? "Book"
         : "Live API";
-    const srcColor = !this.state ? c.danger : (c.doneText ?? c.done);
+    const srcColor = !this.state || this.error ? c.danger : (c.doneText ?? c.done);
     const openQCount = this.state?.openQuestions?.length ?? 0;
 
     return h_flex()
@@ -389,7 +421,10 @@ export class Df3Controller {
               .cursor_pointer()
               .hover((s) => s.bg(c.hover).border_color(c.accent))
               .on_click((_e, cx) => {
-                cx.spawn(async () => this.openWebObservatory());
+                cx.spawn(async (cx2) => {
+                  await this.openWebObservatory();
+                  cx2.notify();
+                });
               })
               .child("Web ↗"),
           )
@@ -600,7 +635,7 @@ export class Df3Controller {
                   .font_family(mono)
                   .text_color(c.dim)
                   .truncate()
-                  .child(`${PROJECTS[active.project]?.name ?? active.project} · ${active.id} · ${active.profile}`),
+                  .child(`${PROJECT_REGISTRY[active.project]?.name ?? active.project} · ${active.id} · ${active.profile}`),
               )
               .child(
                 div()
@@ -714,10 +749,10 @@ export class Df3Controller {
                       .cursor_pointer()
                       .on_click((_e, cx) => {
                         this.composerProject = pid;
-                        this.composerProfile = PROJECTS[pid]?.defaultProfile ?? "feature";
+                        this.composerProfile = PROJECT_REGISTRY[pid]?.defaultProfile ?? "feature";
                         cx.notify();
                       })
-                      .child(PROJECTS[pid]?.name ?? pid);
+                      .child(PROJECT_REGISTRY[pid]?.name ?? pid);
                   }),
                 ),
             )
@@ -935,6 +970,7 @@ export class Df3Controller {
   }
 
   renderBookTab(c, u, mono) {
+    const canAnswer = this.state.writable && !this.error && !this.answeringId;
     return v_flex()
       .gap(12)
       .child(
@@ -985,15 +1021,15 @@ export class Df3Controller {
                           .border_color(opt.recommended ? c.accent : u.border)
                           .text_size(10.8)
                           .font_weight(600)
-                          .text_color(c.text)
-                          .cursor_pointer()
-                          .hover((s) => s.bg(c.hover))
-                          .on_click((_e, cx) => {
-                            cx.spawn(async (cx2) => {
-                              await this.answerQuestion(q, idx, opt.text);
-                              cx2.notify();
-                            });
-                          })
+                          .text_color(canAnswer ? c.text : c.dim)
+                          .when(canAnswer, (el) => el.cursor_pointer()
+                            .hover((s) => s.bg(c.hover))
+                            .on_click((_e, cx) => {
+                              cx.spawn(async (cx2) => {
+                                await this.answerQuestion(q, idx, opt.text);
+                                cx2.notify();
+                              });
+                            }))
                           .child(opt.recommended ? `${opt.text} ★` : opt.text),
                       ),
                     ),

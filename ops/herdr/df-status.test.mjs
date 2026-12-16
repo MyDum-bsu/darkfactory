@@ -1,0 +1,388 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import test from "node:test";
+import { host } from "./test-fixtures/workspace-host.mjs";
+import {
+  LOCAL_API_SH, LOCAL_STATUS_SH, compareCursors, factoryEventsRequest, normalizeDf3State, validCursor,
+} from "./app/mods/factory-map/df3-model.js";
+
+const fixtureUrl = new URL("./test-fixtures/workspace-host.mjs", import.meta.url).href;
+const modRoot = new URL("./app/mods/", import.meta.url).href;
+const commands = 'export * from ' + JSON.stringify(fixtureUrl) + ';export const nextCommand = () => new Promise(() => {});';
+const hooks = registerHooks({
+  resolve(id, context, next) {
+    if (context.parentURL?.startsWith(modRoot) && ["gpui-base", "gpui-kit", "herdr"].includes(id)) {
+      const url = id === "herdr" ? "data:text/javascript;base64," + Buffer.from(commands).toString("base64") : fixtureUrl;
+      return { url, shortCircuit: true };
+    }
+    return next(id, context);
+  },
+});
+const [{ default: Status }, { default: FactoryMap }] = await Promise.all([
+  import("./app/mods/df-status/main.js"), import("./app/mods/factory-map/main.js"),
+]).finally(() => hooks.deregister());
+
+const cursorKey = "df3.factoryEventsCursor";
+const origin = "https://worker.example.test";
+const json = (body) => ({ ok: true, status: 200, json: async () => body });
+const output = (value) => ({ code: 0, stdout: JSON.stringify(value) });
+const offline = { code: 22, stdout: "", stderr: "unavailable" };
+const text = (node) => typeof node === "object" ? node.kids.map(text).join(" ") : String(node);
+const pill = (status, id) => status.render().kids.find((k) => k.key === "df-" + id + "-pill");
+const click = (node) => node.events.on_click({}, { notify() {} });
+const telemetry = {
+  roles: { schemaVersion: 1, roles: [{ id: "lead" }] },
+  sessions: [{ tabId: "active", space: "Darkfactory", host: "cloud-worker", ageSec: 2,
+    taskId: "T04", role: "worker", model: "old-sample", ctxPct: 0 }],
+  quotas: { providers: [{ id: "antigravity", windows: [{ label: "Gemini 5h", remPct: 0 }, { label: "Gemini 7d", remPct: 72.7 }] }] },
+};
+function state() {
+  return {
+    At: 12345, Writable: true, Projects: { darkfactory: { ID: "darkfactory", Name: "Darkfactory" } },
+    Requests: [{ ID: "R4", Project: "darkfactory", Status: "active", Title: "Refresh pipeline" }],
+    Tasks: {
+      T01: { ID: "T01", Status: "done" },
+      T02: { ID: "T02", Status: "queued" },
+      T03: { ID: "T03", Status: "waiting_owner" },
+      T04: { ID: "T04", Status: "running", Project: "darkfactory", Request: "R4", Title: "Collect receipts" },
+      T05: { ID: "T05", Status: "reviewing", Project: "optimization" },
+      T06: { ID: "T06", Status: "waiting_deps" },
+    },
+    Runs: [
+      { ID: "ended", Task: "T04", Model: "stale", Status: "running", End: 12121, Tab: "current" },
+      { ID: "current", Task: "T04", Role: "worker", Model: "openai/test-model", Machine: "cloud-worker", Status: "running" },
+    ],
+    Questions: [{ ID: "Q1", Task: "T03", Status: "open" }, { ID: "Q2", Status: "answered" }],
+    Queue: ["T02"],
+  };
+}
+function newStatus() {
+  const status = new Status();
+  status.init();
+  return status;
+}
+
+test.beforeEach(() => {
+  host.actions = [];
+  host.notifications = [];
+  host.execCalls = [];
+  host.execImpl = () => offline;
+  host.shared.clear();
+  host.spaces = [{ id: "s1", name: "Darkfactory", machine: "cloud-worker", active: true,
+    tabs: [{ id: "active", name: "current", active: true }] }];
+});
+
+test("status uses live HTTPS for state and events, independently retaining cloud-hub telemetry and roles", async (t) => {
+  const status = newStatus();
+  const requests = [];
+  host.shared.set("df3.webUrl", origin + "/");
+  host.shared.set("df3.ownerKey", "fixture");
+  host.execImpl = () => output(telemetry);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    requests.push({ url, options });
+    return json(url.includes("/api/state") ? state() : { next_cursor: "17:2", recent_events: [{ kind: "task_done" }] });
+  });
+  await status.refresh();
+  assert.deepEqual(requests.map((r) => r.url).sort(), [
+    origin + "/api/factory-events?after=0:0&limit=50", origin + "/api/state?mode=live",
+  ]);
+  for (const { options } of requests) {
+    assert.equal(options.method, "GET");
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.deepEqual(options.headers.Authorization.split(" "), ["Bearer", host.shared.get("df3.ownerKey")]);
+  }
+  assert.deepEqual(host.execCalls, [
+    ["__DF_HUB_HOME__/.local/bin/df-herdr-telemetry", [], { on: "cloud-hub", timeout: 15000 }],
+  ]);
+  assert.deepEqual(host.shared.get("df.telemetry"), telemetry);
+  assert.deepEqual(host.shared.get("df.roles"), telemetry.roles);
+  assert.equal(host.shared.has("df.snapshot"), false);
+  assert.equal(host.shared.get(cursorKey), "17:2");
+  assert.deepEqual(host.notifications, []);
+  assert.equal(text(pill(status, "host")), "cloud-worker");
+  assert.equal(text(pill(status, "ctx")), "test-model · ctx 0%");
+  assert.equal(text(pill(status, "active-task")), "T04 · Collect receipts");
+  assert.equal(text(pill(status, "board")), "2 running · 1 queued");
+  assert.equal(text(pill(status, "needs-you")), "Needs you · 1");
+  assert.equal(text(pill(status, "quota")), "Gemini 5h 0% · Gemini 7d 73%");
+  assert.doesNotMatch(text(status.render()), /€|old-sample|stale/);
+});
+
+test("each status action opens the corresponding view in the docked map", () => {
+  const status = newStatus();
+  const map = new FactoryMap();
+  map.init();
+  status.state = map.df3.state = normalizeDf3State(state());
+  for (const [id, tab, sub] of [
+    ["ctx", "sessions"], ["board", "df3", "queue"], ["needs-you", "df3", "book"],
+    ["active-task", "df3", "schema"], ["quota", "fleet"],
+  ]) {
+    click(pill(status, id));
+    assert.deepEqual(host.actions.splice(0), [
+      ["layout.select", { stack: "panel-body", child: "factory-map" }],
+      ["layout.show", { id: "panel" }],
+    ]);
+    map.render();
+    assert.equal(map.tab, tab);
+    if (sub) assert.equal(map.df3.subtab, sub);
+    if (id === "active-task") assert.equal(map.df3.selectedReqId, "R4");
+    assert.equal(host.shared.get("df.mapTab"), null);
+  }
+  assert.deepEqual(host.execCalls, []);
+  assert.deepEqual(host.notifications, []);
+});
+
+test("unset, unsafe and unreachable web origins use authenticated loopback on cloud-worker", async (t) => {
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    seen.push(url);
+    throw new Error("no route");
+  });
+  const userInfo = new URL(origin);
+  userInfo.username = "fixture";
+  for (const url of ["", "__DF_DF3_WEB_URL__", "http://worker.example.test", origin + "?q=1", origin + "#frag", userInfo.href, origin]) {
+    host.shared.set("df3.webUrl", url);
+    host.shared.set("df3.ownerKey", "local-only-fixture");
+    host.execCalls = [];
+    host.execImpl = (cmd, args) => {
+      if (cmd !== "sh") return offline;
+      return output(args[1] === LOCAL_API_SH ? state() : { next_cursor: "8:1", events: [] });
+    };
+    const status = newStatus();
+    await status.refresh();
+    assert.equal(status.state.source, "api_local");
+    assert.equal(host.shared.get(cursorKey), "8:1");
+    const reads = host.execCalls.filter(([cmd]) => cmd === "sh");
+    assert.equal(reads.length, 2);
+    for (const [, args, opts] of reads) {
+      assert.equal(opts.on, "cloud-worker");
+      assert.equal(args[0], "-c");
+      assert.match(args[1], /df3-live\/serve\.env/);
+      assert.match(args[1], /DF3_OWNER_KEY/);
+      assert.match(args[1], /127\.0\.0\.1:7313\/api\/(?:state|factory-events)/);
+      assert.doesNotMatch(JSON.stringify(args), /local-only-fixture/);
+      execFileSync("/bin/sh", ["-n", ...args]);
+    }
+    assert.match(text(pill(status, "board")), /2 running/);
+    assert.equal(host.shared.get("df.telemetry"), null);
+    assert.equal(host.shared.get("df.roles"), null);
+  }
+  assert.equal(seen.length, 2);
+  assert.ok(seen.every((url) => url.startsWith(origin + "/api/")));
+});
+
+test("Book fallback handles lowercase records, offline reads clear live counts and keep hub quotas", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => null);
+  const status = newStatus();
+  const hub = { agyQuota: { windows: [{ label: "Gemini 5h", remPct: 23 }] } };
+  const book = {
+    at_ms: 12, projects: [], queue: null,
+    tasks: [{ id: "T09", status: "checking" }, { id: "T11", status: "queued" }, { id: "T12", status: "rework" }],
+    open_questions: [{ id: "Q1" }, { id: "Q2" }],
+  };
+  host.execImpl = (cmd, args) => cmd !== "sh" ? output(hub) : args[1] === LOCAL_STATUS_SH ? output(book) : offline;
+  await status.refresh();
+  assert.equal(status.state.source, "book_status");
+  assert.equal(text(pill(status, "board")), "1 running · 2 queued");
+  assert.equal(text(pill(status, "needs-you")), "Needs you · 2");
+  for (const payload of [null, {}, [], { Demo: true, Tasks: {} }, { demo: true, tasks: [] }, { Tasks: "offline" }, { tasks: false }, "not-json"]) {
+    host.execImpl = (cmd) => cmd === "sh" ? output(payload) : output(hub);
+    await status.refresh();
+    assert.equal(status.state, null);
+    assert.equal(text(pill(status, "board")), "dfc offline");
+    assert.equal(pill(status, "needs-you"), undefined);
+    assert.equal(text(pill(status, "quota")), "Gemini 5h 23%");
+  }
+  host.execImpl = (cmd) => cmd === "sh" ? output({ Tasks: null, Questions: null }) : offline;
+  await status.refresh();
+  assert.equal(text(pill(status, "board")), "0 running · 0 queued");
+  assert.equal(pill(status, "needs-you"), undefined);
+  assert.equal(text(pill(status, "quota")), "Quota unavailable");
+  assert.equal(fetch.mock.callCount(), 0, "an unexpanded placeholder is never a fetch target");
+});
+
+test("an explicit empty scheduler queue is distinct from a missing queue", () => {
+  const status = newStatus();
+  const raw = state();
+  raw.Queue = [];
+  status.state = normalizeDf3State(raw);
+  assert.equal(text(pill(status, "board")), "2 running · 0 queued");
+  delete raw.Queue;
+  status.state = normalizeDf3State(raw);
+  assert.equal(text(pill(status, "board")), "2 running · 1 queued");
+});
+
+test("active-task context cannot cross projects, machines, attempts or parallel review roles", () => {
+  const status = newStatus();
+  const raw = state();
+  raw.Tasks.T07 = { ID: "T07", Project: "darkfactory", Status: "reviewing", Title: "Review" };
+  raw.Runs.push({ ID: "spec", Task: "T07", Role: "spec_critic", Model: "spec-model", Status: "running" });
+  status.state = normalizeDf3State(raw);
+  status.hub = { sessions: [
+    { ...telemetry.sessions[0], host: "another" }, { ...telemetry.sessions[0], ageSec: 3601 },
+    { ...telemetry.sessions[0], taskId: "T07", role: "critic", ctxPct: 72 },
+  ] };
+  assert.equal(text(pill(status, "ctx")), "test-model · ctx —");
+  host.spaces[0].tabs[0].name = "spec";
+  assert.equal(text(pill(status, "ctx")), "spec-model · ctx —");
+  assert.match(text(pill(status, "active-task")), /T07/);
+  host.spaces[0].tabs[0].name = "unbound";
+  status.hub = null;
+  assert.equal(pill(status, "active-task"), undefined);
+  host.spaces[0].repoId = "optimization";
+  assert.match(text(pill(status, "active-task")), /T05/);
+  host.spaces[0].repoId = "foreign";
+  assert.equal(pill(status, "active-task"), undefined);
+  host.spaces = [];
+  assert.equal(text(pill(status, "host")), "Host unavailable");
+  assert.equal(pill(status, "active-task"), undefined);
+});
+
+test("the status handoff and task click follow the same live project Space even after a rename", () => {
+  const status = newStatus();
+  const map = new FactoryMap();
+  map.init();
+  const raw = state();
+  raw.Projects = [{ ID: "agent-catalog", Name: "Agent Catalog", Space: "catalog" }];
+  raw.Requests[0].Project = raw.Tasks.T04.Project = "agent-catalog";
+  status.state = map.df3.state = normalizeDf3State(raw);
+  host.spaces[0].id = "cloud-worker/catalog";
+  host.spaces[0].name = "Renamed";
+  host.spaces.push({ id: "unrelated", name: "Agent Catalog", tabs: [] });
+  click(pill(status, "active-task"));
+  map.render();
+  assert.equal(map.df3.selectedReqId, "R4");
+  assert.equal(map.df3.focusTaskTerminal(map.df3.state.tasks.find((task) => task.id === "T04")), true);
+  assert.deepEqual(host.actions.slice(-2), [
+    ["space.select", { id: "cloud-worker/catalog" }], ["tab.select", { id: "active" }],
+  ]);
+});
+
+test("bootstrap is silent, composite cursors suppress duplicates in a page and after restart", async () => {
+  const status = newStatus();
+  let page = { next_cursor: "9:8", events: [{ cursor: "9:8", kind: "task_done", task: "old" }] };
+  const calls = [];
+  host.execImpl = (_cmd, args) => {
+    calls.push(args[1]);
+    return output(page);
+  };
+  await status.refreshEvents();
+  assert.equal(host.shared.get(cursorKey), "9:8");
+  assert.deepEqual(host.notifications, []);
+  page = {
+    next_cursor: "10:0",
+    recent_events: [{ cursor: "9:9", kind: "task_done", task: "display only" }],
+    events: [
+      { cursor: "10:0", kind: "task_failed", project: "factory", task: "T03", message: "Checks failed" },
+      { seq: 9, idx: 10, kind: "task_waiting_owner", task_id: "T02" },
+      { cursor: "9:8", kind: "task_done", task: "old" },
+      { seq: 9, idx: 9, kind: "task_done", task: "T01" },
+      { seq: 9, idx: 9, kind: "task_done", task: "duplicate" },
+      { cursor: "11:0", kind: "red_stop", task: "beyond page" },
+    ],
+  };
+  await status.refreshEvents();
+  assert.deepEqual(host.notifications.map(({ body, level }) => [body, level]), [
+    ["T01", "info"], ["T02", "warning"], ["factory · T03 · Checks failed", "warning"],
+  ]);
+  assert.equal(host.shared.get(cursorKey), "10:0");
+  const persisted = JSON.stringify(Object.fromEntries(host.shared));
+  assert.deepEqual(JSON.parse(persisted), { [cursorKey]: "10:0" });
+  host.shared.clear();
+  for (const [key, value] of Object.entries(JSON.parse(persisted))) host.shared.set(key, value);
+  const restarted = newStatus();
+  await restarted.refreshEvents();
+  assert.equal(host.notifications.length, 3);
+  page = { next_cursor: "11:0", events: [] };
+  await restarted.refreshEvents();
+  assert.equal(host.shared.get(cursorKey), "11:0");
+  page = { next_cursor: "11:1", events: [{ cursor: "11:1", kind: "red_stop", message: "Owner required" }] };
+  await restarted.refreshEvents();
+  assert.equal(host.notifications.length, 4);
+  assert.equal(host.notifications.at(-1).level, "warning");
+  assert.deepEqual(calls, ["0:0", "9:8", "10:0", "10:0", "11:0"].map((after) => factoryEventsRequest(after).script));
+});
+
+test("a late second bootstrap cannot silently consume events for an already initialized status bar", async () => {
+  const delayed = Promise.withResolvers();
+  host.execImpl = () => delayed.promise;
+  const second = newStatus().refreshEvents();
+  const status = newStatus();
+  host.execImpl = () => output({ next_cursor: "50:0", recent_events: [] });
+  await status.refreshEvents();
+  const fresh = { cursor: "51:0", kind: "rework_limit", task: "T09", message: "Owner needed" };
+  delayed.resolve(output({ next_cursor: "51:0", recent_events: [fresh] }));
+  await second;
+  assert.equal(host.shared.get(cursorKey), "50:0");
+  assert.deepEqual(host.notifications, []);
+  host.execImpl = (_cmd, args) => output(args[1] === LOCAL_API_SH ? state() :
+    { next_cursor: "51:0", events: [fresh], recent_events: [fresh] });
+  const map = new FactoryMap();
+  map.init();
+  await Promise.all([map.refreshDf3(), status.refreshEvents()]);
+  assert.equal(map.df3.error, null);
+  assert.equal(map.df3.latestEvent.body, "T09 · Owner needed");
+  assert.deepEqual(host.notifications.map((n) => n.title), ["Rework limit"]);
+  assert.equal(host.shared.get(cursorKey), "51:0");
+});
+
+test("late and concurrent polls cannot replay an already delivered event or rewind shared.json", async () => {
+  host.shared.set(cursorKey, "20:0");
+  let resolveSlow;
+  const slow = new Promise((resolve) => { resolveSlow = resolve; });
+  host.execImpl = () => slow;
+  const prior = newStatus().refreshEvents();
+  const first = { seq: 20, idx: 1, kind: "spec_review_completed", message: "Reviewed" };
+  const second = { seq: 21, idx: 0, kind: "fast_track_submitted", message: "Submitted" };
+  host.execImpl = () => output({ next_cursor: "21:0", events: [first, second] });
+  await Promise.all([newStatus().refreshEvents(), newStatus().refreshEvents()]);
+  resolveSlow(output({ next_cursor: "20:1", events: [first] }));
+  await prior;
+  assert.equal(host.shared.get(cursorKey), "21:0");
+  assert.deepEqual(host.notifications.map((n) => n.body), ["Reviewed", "Submitted"]);
+});
+
+test("malformed cursors, failed requests and empty responses never become commands or alerts", async (t) => {
+  const status = newStatus();
+  assert.ok(compareCursors("99:12", "100:1") < 0);
+  assert.ok(compareCursors("99:12", "99:2") > 0);
+  for (const cursor of ["0:1", "-1:0", "9:2;echo bad", "3", "2:1:0", "1:-1", "1:1\n", "01:3", "1:9007199254740992", [], null]) {
+    assert.equal(validCursor(cursor), false);
+    assert.throws(() => factoryEventsRequest(cursor), /cursor/i);
+  }
+  host.shared.set(cursorKey, "9:2;echo bad");
+  host.execImpl = () => output({ next_cursor: "13:0", recent_events: [{ kind: "task_done" }] });
+  await status.refreshEvents();
+  assert.equal(host.execCalls[0][1][1], factoryEventsRequest().script);
+  host.shared.set("df3.webUrl", origin);
+  let response;
+  t.mock.method(globalThis, "fetch", () => response);
+  host.execImpl = () => offline;
+  for (response of [
+    { ok: false, status: 404 }, { ok: false, status: 403 }, { ok: true, json: () => JSON.parse("") },
+    json(null), json({}), json({ next_cursor: "14:bad", events: [{ kind: "task_done" }] }),
+    json({ next_cursor: "14:1", events: "not a page" }),
+    json({ next_cursor: "14:1", events: [{ cursor: "14:0", kind: "task_done" }, { kind: "task_failed" }] }),
+    json({ next_cursor: "12:9", events: [{ cursor: "12:9", kind: "task_done" }] }),
+  ]) {
+    await status.refreshEvents();
+    assert.equal(host.shared.get(cursorKey), "13:0");
+  }
+  assert.deepEqual(host.notifications, []);
+  response = json({ next_cursor: "14:1", events: [
+    { cursor: "14:0", kind: "task_done" }, { cursor: "14:1", kind: "task_failed" },
+  ] });
+  await status.refreshEvents();
+  assert.equal(host.shared.get(cursorKey), "14:1");
+  assert.deepEqual(host.notifications.map((n) => n.title), ["Task completed", "Task failed"]);
+});
+
+test("the status mod has no dependency on the snapshot or monthly cloud spend", async () => {
+  const source = await readFile(new URL("./app/mods/df-status/main.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /__DF_SNAPSHOT_URL__|monthEur|MONTH_LIMIT|€|boardStatus|activeTrees/);
+  assert.match(source, /__DF_DF3_WEB_URL__/);
+  assert.match(source, /df-herdr-telemetry/);
+});

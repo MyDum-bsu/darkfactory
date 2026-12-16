@@ -2,15 +2,19 @@
 // for the unified Herdr Factory Map panel. Zero PII / zero hardcoded hostnames.
 
 export const DF3_WEB_URL = "__DF_DF3_WEB_URL__";
-export const DF3_LOCAL_API_URL = "http://127.0.0.1:7313/api/state?mode=live";
+const LOOPBACK = "http://127.0.0.1:7313";
+export const STATE_PATH = "/api/state?mode=live";
+export const SCORECARD_PATH = "/api/scorecard?window=24h";
+export const DF3_LOCAL_API_URL = LOOPBACK + STATE_PATH;
 export const DF3_LOCAL_ANSWER_URL = "http://127.0.0.1:7313/api/answer?mode=live";
 export const DF3_BOOK_REL = ".local/state/df3-live/book.db";
 export const DF3_SERVE_ENV_REL = ".local/state/df3-live/serve.env";
 export const DF3_BIN_REL = ".local/bin/df3";
 
 export function isExpandedUrl(value) {
-  const s = String(value ?? "").trim();
-  if (!/^https:\/\/[^/\s]+/i.test(s) || s.includes("__DF")) return false;
+  if (typeof value !== "string") return false;
+  const s = value.trim();
+  if (!/^https:\/\/[^/\s]+/i.test(s) || /[?#\\\s]/.test(s) || s.includes("__DF")) return false;
   try {
     const u = new URL(s);
     return u.protocol === "https:" && Boolean(u.hostname) && !u.username && !u.password;
@@ -26,20 +30,43 @@ export function joinDf3Url(baseUrl, suffix = "/") {
   return `${cleanBase}${cleanSuffix}`;
 }
 
-export const DF3_REMOTE_API_URL = joinDf3Url(DF3_WEB_URL, "/api/state?mode=live");
+export const DF3_REMOTE_API_URL = joinDf3Url(DF3_WEB_URL, STATE_PATH);
 export const DF3_REMOTE_ANSWER_URL = joinDf3Url(DF3_WEB_URL, "/api/answer?mode=live");
 
 // POSIX sh scripts executed on cloud-worker.
 // Strict quoting invariant: zero backslash-escaped single quotes inside single quotes;
 // tr uses POSIX octal escapes (\042 = double quote, \047 = single quote).
-export const LOCAL_API_SH = [
+const localRead = (path) => [
   "set -eu",
   `ENV_FILE="$HOME/${DF3_SERVE_ENV_REL}"`,
   '[ -r "$ENV_FILE" ] || exit 2',
   `KEY=$(sed -n 's/^DF3_OWNER_KEY=//p' "$ENV_FILE" | head -n 1 | tr -d '\\r\\042\\047')`,
   '[ -n "$KEY" ] || exit 3',
-  `printf 'header = "Authorization: Bearer %s"\\n' "$KEY" | curl -fsS --max-time 4 -K - '${DF3_LOCAL_API_URL}'`,
+  `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 4 -H @- '${LOOPBACK}${path}'`,
 ].join("; ");
+
+export const LOCAL_API_SH = localRead(STATE_PATH);
+export const LOCAL_SCORECARD_SH = localRead(SCORECARD_PATH);
+
+// Only canonical, non-negative integer pairs may enter a request. Compare
+// components numerically so 9:11 precedes 10:0 and 10:2 precedes 10:10.
+export function validCursor(value) {
+  if (value === "0:0") return true;
+  return typeof value === "string" && /^[1-9]\d{0,15}:(?:0|[1-9]\d{0,15})$/.test(value) &&
+    value.split(":").every((part) => Number.isSafeInteger(Number(part)));
+}
+
+export function compareCursors(a, b) {
+  const [seqA, idxA] = a.split(":").map(Number);
+  const [seqB, idxB] = b.split(":").map(Number);
+  return seqA - seqB || idxA - idxB;
+}
+
+export function factoryEventsRequest(after = "0:0") {
+  if (!validCursor(after)) throw new Error("Invalid event cursor");
+  const path = `/api/factory-events?after=${after}&limit=50`;
+  return { path, script: localRead(path) };
+}
 
 export const LOCAL_STATUS_SH = `exec "$HOME/${DF3_BIN_REL}" status --book "$HOME/${DF3_BOOK_REL}" --json`;
 
@@ -71,7 +98,7 @@ export const PROFILE_LABELS = Object.freeze({
   research: "research",
 });
 
-export const PROJECTS = Object.freeze({
+export const PROJECT_REGISTRY = Object.freeze({
   darkfactory: { id: "darkfactory", name: "Darkfactory", rank: 1, defaultProfile: "feature", spaceId: "sp2238cfdea2b002629c14f78161fcf1dd" },
   optimization: { id: "optimization", name: "Optimization", rank: 2, defaultProfile: "feature", spaceId: "sp0a66ce0a3fa0909c588cf6c228251d2e" },
   "armwrestling-world-model": { id: "armwrestling-world-model", name: "Armwrestling", rank: 3, defaultProfile: "research", spaceId: "sp8939ba0f5d4f9b93dc1cf590771febc9" },
@@ -82,6 +109,11 @@ export const PROJECTS = Object.freeze({
   "personal-intel": { id: "personal-intel", name: "Personal Intel", rank: 8, defaultProfile: "hardened", spaceId: "sp55708f5b47c3f803c41f542ddee2a21f" },
   "bsu-cabinet-skill": { id: "bsu-cabinet-skill", name: "BSU Cabinet", rank: 9, defaultProfile: "quick", spaceId: "sp862d1d3c8fe42ebfa14daeadb1921d40" },
 });
+
+// The terminal map consumes labels, while the native panel needs full records.
+export const PROJECTS = Object.freeze(Object.fromEntries(
+  Object.values(PROJECT_REGISTRY).map(({ id, name }) => [id, name]),
+));
 
 export const CORE_HOSTS = Object.freeze(["cloud-worker", "cloud-hub", "cloud-brain"]);
 
@@ -147,6 +179,88 @@ export function sanitizeText(value, limit = 500) {
     .slice(0, limit);
 }
 
+export function safeLogText(value, limit = 8192) {
+  return String(value ?? "")
+    .replace(/\u001b(?:\][^\u0007]*(?:\u0007|\u001b\\)|\[[0-?]*[ -/]*[@-~])/g, "")
+    .replace(/[\u0000-\u0008\u000b-\u000d\u000e-\u001f\u007f\u0080-\u009f]/g, "")
+    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
+    .split("\n")
+    .map((line) => /(?:authorization|cookie|token|secret|password|passwd|credential|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key)["']?\s*[:=]|--(?:token|password|api-key)\s/i.test(line) ? "[REDACTED]" : line)
+    .join("\n")
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+|(?:sk-|gh[pousr]_|github_pat_|AIza|ya29\.|xox[baprs]-|AKIA|ASIA)[A-Za-z\d._-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|:\/\/[^\s/@]+:[^\s/@]+@/gi, "[REDACTED]")
+    .replace(/^[A-Za-z0-9+/=]{32,}\s*$/gm, (line) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})\s*$/i.test(line) ? line : "[REDACTED]")
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
+    .replace(/[a-z0-9._%+-]+%40[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
+    .replace(/\/(?:home|users)\/[\w.-]+/gi, "[redacted-home]")
+    .slice(0, limit);
+}
+
+const EVENT_LABELS = Object.freeze({
+  task_done: "Task completed",
+  task_waiting_owner: "Needs you",
+  red_stop: "Red Stop",
+  rework_limit: "Rework limit",
+  task_failed: "Task failed",
+  spec_review_completed: "Spec review completed",
+  fast_track_submitted: "Fast track submitted",
+});
+
+function factoryEvent(item) {
+  const kind = item?.kind ?? item?.type ?? item?.Kind ?? item?.Type;
+  if (typeof kind !== "string" || !Object.hasOwn(EVENT_LABELS, kind)) return null;
+  const clean = (value) => typeof value === "string"
+    ? safeLogText(value, 180).replace(/\s+/g, " ").trim() : "";
+  const task = clean(item.task ?? item.task_id ?? item.Task);
+  const project = clean(item.project ?? item.project_id ?? item.Project);
+  const message = clean(item.message ?? item.summary ?? item.body ?? item.title ?? item.Message);
+  const cursor = item.cursor ?? item.Cursor ?? `${item.seq ?? item.Seq}:${item.idx ?? item.Idx}`;
+  const warning = ["red_stop", "rework_limit", "task_failed", "task_waiting_owner"].includes(kind);
+  return {
+    cursor: validCursor(cursor) ? cursor : null,
+    title: EVENT_LABELS[kind],
+    body: [project, task, message].filter(Boolean).join(" · "),
+    level: warning ? "warning" : "info",
+  };
+}
+
+export function normalizeFactoryEvents(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const events = raw.events ?? raw.Events;
+  if (events != null && !Array.isArray(events)) return null;
+  const rows = (items) => (Array.isArray(items) ? items : [])
+    .map(factoryEvent).filter(Boolean)
+    .sort((a, b) => compareCursors(a.cursor ?? "0:0", b.cursor ?? "0:0"));
+  const next = raw.next_cursor ?? raw.NextCursor;
+  return {
+    nextCursor: validCursor(next) ? next : null,
+    events: rows(events),
+    recent: rows(raw.recent_events ?? raw.RecentEvents),
+  };
+}
+
+// The live API supplies both rollups in one response. A null meter differs
+// from a measured zero, including on a free metered run.
+export function normalizeFactoryScorecard(raw) {
+  const windows = {};
+  for (const key of ["24h", "7d"]) {
+    const row = raw?.[`summary_${key}`];
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const counts = [row.accepted_in_book, row.intermediate_workers_done, row.published];
+    if (![...counts, row.first_pass_rate, row.tokens_in, row.tokens_out, row.cost_micro].some(Number.isFinite)) continue;
+    const tokensKnown = Number.isFinite(row.tokens_in) && Number.isFinite(row.tokens_out);
+    windows[key] = {
+      accepted: row.accepted_in_book,
+      intermediate: row.intermediate_workers_done,
+      published: row.published,
+      firstPassPct: Number.isFinite(row.first_pass_rate) ? row.first_pass_rate * 100 : null,
+      tokens: tokensKnown ? row.tokens_in + row.tokens_out : null,
+      costUsd: Number.isFinite(row.cost_micro) ? row.cost_micro / 1_000_000 : null,
+      unmetered: row.cost_micro === null,
+    };
+  }
+  return Object.keys(windows).length ? windows : null;
+}
+
 function defaultOptionsForKind(kind) {
   if (kind === "auth") {
     return [
@@ -183,23 +297,26 @@ function valuesOf(objOrArr) {
  * OR `df3 status --book ... --json` (lowercase) into a single canonical shape.
  */
 export function normalizeDf3State(raw, source = "api_local") {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.Demo === true || raw.demo === true) {
     throw new Error("invalid df3 payload");
   }
-  const isApiShape = "At" in raw || "Tasks" in raw || "Projects" in raw || "Hosts" in raw;
+  const isApiShape = Object.hasOwn(raw, "Tasks");
+  const rawTasks = isApiShape ? raw.Tasks : raw.tasks;
+  // An empty Go slice may be null. Missing or malformed tasks aren't a live zero.
+  if (typeof rawTasks !== "object") throw new Error("invalid df3 tasks");
   const atMs = Number(isApiShape ? raw.At : raw.at_ms) || Date.now();
-  const writable = isApiShape ? Boolean(raw.Writable) : true;
+  const writable = isApiShape ? raw.Writable === true : raw.writable === true;
   const slots = Number(isApiShape ? raw.Slots : raw.slots) || 0;
   const freeMiB = Number(isApiShape ? raw.Free : raw.free_mib) || 0;
 
   const projectMap = new Map();
-  for (const base of Object.values(PROJECTS)) {
+  for (const base of Object.values(PROJECT_REGISTRY)) {
     projectMap.set(base.id, { ...base, slots: 0, publish: false, enrolled: false });
   }
   for (const p of valuesOf(isApiShape ? raw.Projects : raw.projects)) {
     const id = String(p?.ID ?? p?.id ?? "").trim();
     if (!id) continue;
-    const known = PROJECTS[id];
+    const known = PROJECT_REGISTRY[id];
     projectMap.set(id, {
       id,
       name: String(p?.Name ?? p?.name ?? known?.name ?? id),
@@ -207,7 +324,7 @@ export function normalizeDf3State(raw, source = "api_local") {
       slots: Number(p?.Slots ?? p?.slots ?? 0),
       publish: Boolean(p?.Push ?? p?.publish),
       defaultProfile: String(p?.DefaultProfile ?? p?.default_profile ?? known?.defaultProfile ?? "feature"),
-      spaceId: known?.spaceId ?? null,
+      spaceId: p?.Space || p?.space || known?.spaceId || null,
       enrolled: true,
     });
   }
@@ -225,7 +342,7 @@ export function normalizeDf3State(raw, source = "api_local") {
     }))
     .filter((r) => Boolean(r.id));
 
-  const tasks = valuesOf(isApiShape ? raw.Tasks : raw.tasks)
+  const tasks = valuesOf(rawTasks)
     .map((t) => ({
       id: String(t?.ID ?? t?.id ?? ""),
       request: String(t?.Request ?? t?.request ?? ""),
@@ -255,6 +372,7 @@ export function normalizeDf3State(raw, source = "api_local") {
       family: String(r?.Family ?? r?.family ?? ""),
       machine: String(r?.Machine ?? r?.machine ?? "cloud-worker"),
       tab: String(r?.Tab ?? r?.tab ?? ""),
+      ctxPct: r?.ContextPct ?? r?.ctx_pct ?? null,
       status: String(r?.Status ?? r?.status ?? ""),
       verdict: String(r?.Verdict ?? r?.verdict ?? ""),
       sha: String(r?.SHA ?? r?.sha ?? ""),
@@ -390,7 +508,9 @@ export function normalizeDf3State(raw, source = "api_local") {
     .filter((p) => p.state && !quota.some((q) => q.key.toLowerCase().startsWith(p.provider.toLowerCase())))
     .sort((a, b) => a.provider.localeCompare(b.provider));
 
-  const queue = Array.isArray(isApiShape ? raw.Queue : raw.queue) ? (isApiShape ? raw.Queue : raw.queue) : [];
+  const rawQueue = isApiShape ? raw.Queue : raw.queue;
+  const queue = Array.isArray(rawQueue) ? rawQueue
+    : tasks.filter((task) => ["queued", "rework"].includes(task.status)).map((task) => task.id);
 
   return {
     source,
@@ -412,7 +532,7 @@ export function normalizeDf3State(raw, source = "api_local") {
   };
 }
 
-const ACTIVE_STATUSES = new Set(["running", "checking", "reviewing", "arbitrating", "releasing"]);
+export const ACTIVE_STATUSES = new Set(["running", "checking", "reviewing", "arbitrating", "releasing"]);
 const OPEN_STATUSES = new Set(["waiting_owner", "rework", "queued", "waiting_deps"]);
 
 export function requestTier(req, state) {
@@ -551,28 +671,31 @@ export function groupByProject(state) {
   });
 }
 
-export function matchSpaceForProject(projectId, liveSpaces = []) {
-  const known = PROJECTS[projectId];
-  const byExactId = known?.spaceId
-    ? liveSpaces.find((s) => s?.id === known.spaceId || String(s?.id ?? "").endsWith(`/${known.spaceId}`))
-    : null;
-  if (byExactId) return byExactId;
-  const byRepo = liveSpaces.find((s) => (s?.repo_id ?? s?.repoId) === projectId);
-  if (byRepo) return byRepo;
+export function matchSpaceForProject(projectId, liveSpaces = [], known = PROJECT_REGISTRY[projectId]) {
+  const candidates = liveSpaces.filter((s) => (s?.repo_id ?? s?.repoId ?? projectId) === projectId);
+  const exact = candidates.filter((s) => known?.spaceId &&
+    (s?.id === known.spaceId || String(s?.id ?? "").endsWith(`/${known.spaceId}`)));
+  if (exact.length) return exact.length === 1 ? exact[0] : null;
+  const byRepo = candidates.filter((s) => (s?.repo_id ?? s?.repoId) === projectId);
+  if (byRepo.length) return byRepo.length === 1 ? byRepo[0] : null;
   const targetName = String(known?.name ?? projectId).trim().toLowerCase();
-  return liveSpaces.find((s) => String(s?.name ?? "").trim().toLowerCase() === targetName) ?? null;
+  const byName = candidates.filter((s) => String(s?.name ?? "").trim().toLowerCase() === targetName);
+  return byName.length === 1 ? byName[0] : null;
 }
 
 export function findHerdrTargetForTask(task, state, liveSpaces = [], liveTerminals = [], livePanes = []) {
   if (!task?.id) return null;
-  const taskRuns = [...state.runs].filter((r) => r.task === task.id).reverse();
+  const taskRuns = state.runs.filter((r) => r.task === task.id && !r.end && r.status === "running");
   const runIds = new Set(taskRuns.map((r) => r.id));
   const runTabs = new Set(taskRuns.map((r) => r.tab).filter(Boolean));
-  const space = matchSpaceForProject(task.project, liveSpaces);
+  const project = state.projects?.find((p) => p.id === task.project);
+  const space = matchSpaceForProject(task.project, liveSpaces, project);
 
-  const matchingTerm = liveTerminals.find((term) => {
-    if (!term?.address) return false;
+  const matchingTerms = liveTerminals.filter((term) => {
+    if (!term?.address || (term.state && term.state !== "live")) return false;
     const labels = term.labels ?? {};
+    if (labels["darkfactory.task"] && labels["darkfactory.task"] !== task.id) return false;
+    if (labels["darkfactory.run"] && !runIds.has(labels["darkfactory.run"])) return false;
     return (
       runIds.has(term.name) ||
       runTabs.has(term.name) ||
@@ -580,6 +703,8 @@ export function findHerdrTargetForTask(task, state, liveSpaces = [], liveTermina
       runIds.has(labels["darkfactory.run"])
     );
   });
+  if (matchingTerms.length > 1) return null;
+  const matchingTerm = matchingTerms[0];
   if (matchingTerm) {
     const inPane = livePanes.some((p) => p?.terminal === matchingTerm.address);
     return {
@@ -591,10 +716,12 @@ export function findHerdrTargetForTask(task, state, liveSpaces = [], liveTermina
 
   if (space) {
     const tabs = Array.isArray(space.tabs) ? space.tabs : [];
-    const matchingTab = tabs.find((tab) => {
+    const matchingTabs = tabs.filter((tab) => {
       const n = String(tab?.name ?? "");
-      return runIds.has(n) || runTabs.has(n) || n.includes(task.id);
+      return runIds.has(n) || runTabs.has(n) || n.split(/[^a-z0-9]+/i).includes(task.id);
     });
+    if (matchingTabs.length > 1) return null;
+    const matchingTab = matchingTabs[0];
     if (matchingTab) {
       return { kind: "tab", spaceId: space.id, tabId: matchingTab.id };
     }

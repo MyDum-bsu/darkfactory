@@ -8,7 +8,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, exec, focused, machines, notify, props, run, settings, setShared, shared, spaces } from "herdr";
+import { checking, exec, focused, machines, props, run, settings, setShared, shared, spaces } from "herdr";
+import { safeLogText } from "./df3-model.js";
 import { Df3Controller, fetchLiveDf3State, openDf3WebObservatory, resolveDf3WebUrl } from "./df3-view.js";
 
 export { fetchLiveDf3State, openDf3WebObservatory, resolveDf3WebUrl };
@@ -44,16 +45,6 @@ const LIGHT = {
 const isLight = () => settings()?.dark === false;
 const palette = () => (isLight() ? LIGHT : DARK);
 
-function fmtMs(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return "—";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return rem ? `${m}m ${rem}s` : `${m}m`;
-}
-
 function fmtK(n) {
   if (!Number.isFinite(n)) return "0";
   return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
@@ -73,38 +64,11 @@ function dfSlotBadge(s) {
 
 function finopsProvenanceBadge(prov) {
   if (!prov || typeof prov !== "object") return null;
-  const source = typeof prov.source === "string"
-    ? prov.source
-    : (typeof prov.provenanceSource === "string" ? prov.provenanceSource : null);
-  const verifiedAt = typeof prov.verified_at === "string"
-    ? prov.verified_at
-    : (typeof prov.verifiedAt === "string" ? prov.verifiedAt : null);
+  const source = prov.provenanceSource ?? prov.source;
   if (source === "bigquery_live") return { label: "BQ Live", tone: "done" };
   if (source === "vm_uptime_estimate") return { label: "VM est.", tone: "dim" };
   if (source === "metered_api_log") return { label: "API log", tone: "dim" };
-  if (source === "manual_snapshot") {
-    const day = verifiedAt ? String(verifiedAt).match(/^(\d{4}-\d{2}-\d{2})/) : null;
-    return day
-      ? { label: `Snapshot ${day[1]}`, tone: "dim" }
-      : { label: "Snapshot undated", tone: "accent" };
-  }
   return null;
-}
-
-function safeLogText(value, limit = 8192) {
-  return String(value ?? "")
-    .replace(/\u001b(?:\][^\u0007]*(?:\u0007|\u001b\\)|\[[0-?]*[ -/]*[@-~])/g, "")
-    .replace(/[\u0000-\u0008\u000b-\u000d\u000e-\u001f\u007f\u0080-\u009f]/g, "")
-    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
-    .split("\n")
-    .map((line) => /(?:authorization|cookie|token|secret|password|passwd|credential|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key)["']?\s*[:=]|--(?:token|password|api-key)\s/i.test(line) ? "[REDACTED]" : line)
-    .join("\n")
-    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+|(?:sk-|gh[pousr]_|github_pat_|AIza|ya29\.|xox[baprs]-|AKIA|ASIA)[A-Za-z\d._-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|:\/\/[^\s/@]+:[^\s/@]+@/gi, "[REDACTED]")
-    .replace(/^[A-Za-z0-9+/=]{32,}\s*$/gm, (line) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})\s*$/i.test(line) ? line : "[REDACTED]")
-    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
-    .replace(/[a-z0-9._%+-]+%40[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted-email]")
-    .replace(/\/(?:home|users)\/[\w.-]+/gi, "[redacted-home]")
-    .slice(0, limit);
 }
 
 function execResultCode(result) {
@@ -135,6 +99,7 @@ export default class FactoryMap extends View {
     this.df3 = new Df3Controller({
       ownerKey: typeof p.ownerKey === "string" ? p.ownerKey : "",
       webUrl: typeof p.webUrl === "string" ? p.webUrl : "",
+      selectTab: (space, tab) => this.navigateTab(space, tab),
     });
 
     if (checking()) return;
@@ -148,8 +113,7 @@ export default class FactoryMap extends View {
     });
     cx.spawn(async (cx2) => {
       for (;;) {
-        await this.refreshDf3();
-        cx2.notify();
+        await this.refreshDf3(cx2);
         await cx2.sleep(POLL_MS);
       }
     });
@@ -174,8 +138,8 @@ export default class FactoryMap extends View {
     }
   }
 
-  async refreshDf3() {
-    await this.ensureDf3().refresh();
+  async refreshDf3(cx) {
+    await this.ensureDf3().refresh(cx);
   }
 
   async refresh() {
@@ -190,9 +154,16 @@ export default class FactoryMap extends View {
     if (this.expanded) return;
     const req = shared("df.mapTab");
     if (!req) return;
-    if (req === "needsYou") {
+    if (typeof req.request === "string" && req.request) {
+      this.tab = "df3";
+      this.ensureDf3().selectedReqId = req.request;
+      this.df3.subtab = "schema";
+    } else if (req === "needsYou") {
       this.tab = "df3";
       this.ensureDf3().subtab = "book";
+    } else if (req === "queue") {
+      this.tab = "df3";
+      this.ensureDf3().subtab = "queue";
     } else if (req === "df3" || req === "map" || req === "board") {
       this.tab = "df3";
     } else if (req === "fleet" || req === "usage") {
@@ -234,6 +205,14 @@ export default class FactoryMap extends View {
       ? { spaceId: space.id, tabId: existingTab.id }
       : newTabArgs?.name ? { spaceId: space.id, tabName: newTabArgs.name } : null;
     if (!target) return;
+    if (/^(?:DF|L2) #\d+$/.test(existingTab?.name)) {
+      const open = shared("df.openFactoryTabs");
+      const visible = Array.isArray(open) ? open.filter((pair) =>
+        liveSpaces.some((s) => s.id === pair?.spaceId && s.tabs?.some((t) => t.id === pair.tabId))) : [];
+      if (!visible.some((p) => p.spaceId === target.spaceId && p.tabId === target.tabId)) {
+        setShared("df.openFactoryTabs", [...visible, target]);
+      }
+    }
     setShared("df.pendingNavigation", { kind: "open", source, previous, target, until: Date.now() + 1000 });
     run("space.select", { id: space.id });
     if (existingTab) run("tab.select", { id: existingTab.id });
@@ -352,21 +331,18 @@ export default class FactoryMap extends View {
   }
 
   renderScorecardCard(c, u, mono) {
-    const sc = this.snap?.scorecard;
-    if (!sc || typeof sc !== "object" || (!sc.factory && !sc.hilbert)) return null;
+    const factory = this.df3?.scorecard;
+    const hilbert = this.snap?.scorecard?.hilbert;
+    if (!factory && !hilbert) return null;
     const fmtNum = (v) => (typeof v === "number" && Number.isFinite(v) ? String(Math.round(v)) : "—");
     const fmtPct = (v) => (typeof v === "number" && Number.isFinite(v)
       ? (Math.abs(v - Math.round(v)) < 0.05 ? `${Math.round(v)}%` : `${v.toFixed(1)}%`)
       : "—");
-    const fmtRounds = (v) => (typeof v === "number" && Number.isFinite(v) ? `${Number(v.toFixed(1))}r` : "—");
     const fmtTok = (v) => (typeof v === "number" && Number.isFinite(v)
       ? (v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)}M` : v >= 1000 ? `${Math.round(v / 1000)}k` : String(Math.round(v)))
       : "—");
     const fmtUsd = (v) => (typeof v === "number" && Number.isFinite(v)
       ? (v > 0 && v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`)
-      : "—");
-    const fmtDur = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0
-      ? (v === 0 ? "0s" : fmtMs(v))
       : "—");
 
     const blocks = [];
@@ -379,13 +355,14 @@ export default class FactoryMap extends View {
         )
         .child(div().text_size(9.8).font_family(mono).text_color(c.faint).truncate().child(secondary));
 
-    if (sc.factory && typeof sc.factory === "object") {
+    if (factory) {
       const fRows = ["24h", "7d"]
-        .filter((k) => sc.factory[k] && typeof sc.factory[k] === "object")
+        .filter((k) => factory[k])
         .map((k) => {
-          const w = sc.factory[k];
-          const primary = `${fmtNum(w.merged)} merged · ${fmtPct(w.first_pass_pct)} 1st · ${fmtRounds(w.avg_rounds)} · ${fmtDur(w.median_duration_ms)}`;
-          const secondary = `${fmtTok(w.tokens)} tok · ${fmtPct(w.cache_hit_pct)} cache · API ${fmtUsd(w.api_equivalent_usd)} · pocket ${fmtUsd(w.pocket_usd)}`;
+          const w = factory[k];
+          const primary = `${fmtNum(w.accepted)} accepted · ${fmtNum(w.intermediate)} intermediate · ${fmtNum(w.published)} published`;
+          const cost = w.unmetered ? "unmetered subscription" : fmtUsd(w.costUsd);
+          const secondary = `${fmtPct(w.firstPassPct)} first pass · ${fmtTok(w.tokens)} tok · ${cost}`;
           return renderWinRow(k, primary, secondary);
         });
       if (fRows.length) {
@@ -397,11 +374,11 @@ export default class FactoryMap extends View {
       }
     }
 
-    if (sc.hilbert && typeof sc.hilbert === "object") {
+    if (hilbert && typeof hilbert === "object") {
       const hRows = ["24h", "7d"]
-        .filter((k) => sc.hilbert[k] && typeof sc.hilbert[k] === "object")
+        .filter((k) => hilbert[k] && typeof hilbert[k] === "object")
         .map((k) => {
-          const w = sc.hilbert[k];
+          const w = hilbert[k];
           const primary = `${fmtNum(w.turns)} turns · ${fmtNum(w.tool_calls)} tools · ${fmtPct(w.cache_hit_pct)} cache`;
           const secondary = `${fmtTok(w.tokens)} tok · API ${fmtUsd(w.api_equivalent_usd)} · pocket ${fmtUsd(w.pocket_usd)}`;
           return renderWinRow(k, primary, secondary);
@@ -1643,9 +1620,7 @@ export default class FactoryMap extends View {
             const shortLabel = isMonthly
               ? rawLabel.replace(/Google AI Ultra Cloud Credit/i, "AI Ultra")
               : rawLabel.replace(/GCP Welcome Credit/i, "GCP Welcome");
-            const rowBadge = finopsProvenanceBadge(
-              cr.provenanceSource ? { source: cr.provenanceSource, verified_at: cr.verifiedAt ?? null } : null
-            );
+            const rowBadge = finopsProvenanceBadge(cr);
             const unit = isMonthly
               ? `€${rem.toFixed(2)} / €${monthly.toFixed(2)} · mo`
               : Number.isFinite(total) && total > 0
@@ -1893,6 +1868,7 @@ export default class FactoryMap extends View {
     const sp = this.activeSpace();
     const df3 = this.ensureDf3();
     const openQCount = df3.state?.openQuestions?.length ?? 0;
+    const event = df3.latestEvent;
 
     const seg = (id, label, alertDot = false) => {
       const on = this.tab === id;
@@ -1994,7 +1970,10 @@ export default class FactoryMap extends View {
                   .cursor_pointer()
                   .hover((s) => s.bg(c.hover).border_color(c.accent))
                   .on_click((_e, cx) => {
-                    cx.spawn(async () => this.openWebObservatory());
+                    cx.spawn(async (cx2) => {
+                      await this.openWebObservatory();
+                      cx2.notify();
+                    });
                   })
                   .child("Web ↗"),
               )
@@ -2017,6 +1996,16 @@ export default class FactoryMap extends View {
               ),
           ),
       )
+      .when(Boolean(df3.webError), (el) => el.child(
+        div().id("df3-web-error").flex_none().px(12).py(6).text_size(11).text_color(c.danger).child(df3.webError),
+      ))
+      .when(Boolean(event), (el) => el.child(
+        h_flex().id("factory-event-banner").flex_none().min_w(0).gap(7).items_center()
+          .px(12).py(6).bg(u.tileBg).border_b(1).border_color(u.border)
+          .child(div().text_size(11).font_weight(600).text_color(event.level === "warning" ? c.accent : c.soft)
+            .whitespace_nowrap().child(event.title))
+          .child(div().flex_1().min_w(0).text_size(11).text_color(c.dim).truncate().child(event.body)),
+      ))
       .child(
         this.tab === "df3"
           ? df3.render(c, u, mono, this.expanded)

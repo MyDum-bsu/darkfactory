@@ -1,48 +1,49 @@
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, theme, run, exec, setShared, focused, nextCommand, notify } from "herdr";
+import { checking, spaces, theme, run, exec, shared, setShared, focused, nextCommand, notify } from "herdr";
 import { quoteSelectionIntoTerminal } from "../df-menu/quote.js";
+import { ACTIVE_STATUSES, compareCursors, validCursor, validTask } from "../factory-map/df3-model.js";
+import { fetchFactoryEvents, fetchLiveDf3State } from "../factory-map/df3-view.js";
 
-const SNAPSHOT_URL = "__DF_SNAPSHOT_URL__";
+const DFC = { webUrl: "__DF_DF3_WEB_URL__", workerHost: "cloud-worker" };
 const POLL_MS = 15000;
-const MONTH_LIMIT_EUR = 35.0;
+const EVENT_CURSOR = "df3.factoryEventsCursor";
 
 function shortModel(model = "") {
   const s = String(model || "").trim();
-  if (/fusion-gpt-6-2/i.test(s)) return "devin-fusion";
   return s
     .replace(/^opencode-go\//i, "")
     .replace(/^openai\//i, "")
     .replace(/^acp-devin\//i, "")
     .replace(/^gemini-4-neon-?/i, "neon-")
     .replace(/^claude-opus-/i, "opus-")
-    .replace(/^claude-sonnet-/i, "sonnet-")
     .replace(/-medium$/i, "-med")
     .replace(/-$/, "")
     .slice(0, 18);
 }
 
-function numericTask(value) {
+function taskIdOf(value) {
+  if (validTask(value)) return value;
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
   if (typeof value === "string" && /^\d+$/.test(value)) return value;
   return null;
 }
 
 function nativeIdentity(name) {
-  const match = String(name ?? "").match(/^(DF|L2) #(\d+)$/);
+  const match = String(name ?? "").match(/^(DF|L2) #(T?\d+)$/);
   return match ? { taskId: match[2], role: match[1] === "DF" ? "worker" : "critic" } : null;
 }
 
 function knownRole(value) {
   const role = String(value ?? "").toLowerCase();
-  if (role === "worker") return "worker";
+  if (["worker", "spec_critic", "arbiter"].includes(role)) return role;
   if (["critic", "l2", "l2_critic"].includes(role)) return "critic";
   return null;
 }
 
 function sessionIdentity(session) {
   const tab = nativeIdentity(session?.tabName);
-  const taskId = numericTask(session?.taskId ?? session?.task_id);
+  const taskId = taskIdOf(session?.taskId ?? session?.task_id);
   const role = knownRole(session?.role);
   const conflict = Boolean(
     (taskId && tab && taskId !== tab.taskId) ||
@@ -72,7 +73,7 @@ function consistentWithNative(session, active) {
   return true;
 }
 
-function matchSpaceSession(sessions, space) {
+function matchSpaceSession(sessions, space, active) {
   if (!Array.isArray(sessions) || !sessions.length || !space) return null;
   const spaceName = String(space.name ?? "").toLowerCase();
   const machine = machineName(space.machine);
@@ -83,7 +84,6 @@ function matchSpaceSession(sessions, space) {
   );
   if (!candidates.length) return null;
 
-  const active = activeNativeIdentity(space);
   if (active.tab?.id != null) {
     const tabBound = candidates.filter((session) => session.tabId != null && String(session.tabId) === String(active.tab.id));
     if (tabBound.length) {
@@ -92,7 +92,7 @@ function matchSpaceSession(sessions, space) {
     }
   }
   if (!active.taskId) {
-    const unbound = candidates.filter((session) => session.tabId == null);
+    const unbound = candidates.filter((session) => session.tabId == null && consistentWithNative(session, active));
     return unbound.length ? newest(unbound) : null;
   }
 
@@ -102,30 +102,42 @@ function matchSpaceSession(sessions, space) {
   return matchingRole.length === 1 ? matchingRole[0] : null;
 }
 
-function snapshotNativeSession(snapshot, space, active) {
-  if (!active.taskId || !Array.isArray(snapshot?.activeTrees)) return null;
-  const live = new Set(["running", "working", "rework"]);
-  const matches = snapshot.activeTrees.filter((tree) =>
-    String(tree?.taskId ?? "") === active.taskId &&
-    tree?.slot?.herdrSpaceId === space?.id &&
-    live.has(String(tree?.status ?? "").toLowerCase())
-  );
-  if (matches.length !== 1) return null;
-  const tree = matches[0];
-  if (active.role === "worker") return { model: tree.worker?.model, ctxPct: tree.worker?.contextPct };
-  const stage = (tree.stages ?? []).find((item) => item?.kind === "l2_critic" && String(item?.status ?? "").toLowerCase() === "running");
-  return stage ? { model: stage.model, ctxPct: stage.contextPct } : null;
+function spaceTasks(state, space, running) {
+  if (!state || !space) return [];
+  const repo = space.repoId ?? space.repo_id;
+  const id = String(space.id ?? "");
+  const exact = state.projects.filter((p) => p.spaceId && (p.spaceId === id || id.endsWith(`/${p.spaceId}`)));
+  const matches = exact.length ? exact : state.projects.filter((p) =>
+    repo ? p.id === repo : p.name.toLowerCase() === String(space.name).toLowerCase());
+  if (matches.length !== 1 || (repo && repo !== matches[0].id)) return [];
+  return running.filter((task) => task.project === matches[0].id);
+}
+
+function activeRun(state, space, active, tasks) {
+  if (!tasks.length) return null;
+  const ids = new Set(tasks.map((t) => t.id));
+  const matches = state.runs.filter((r) => {
+    if (r.end || r.status !== "running" || r.machine !== machineName(space.machine) || !ids.has(r.task)) return false;
+    if (active.taskId) return r.task === active.taskId && r.role === active.role;
+    return r.id === active.tab?.name || (r.tab && (r.tab === active.tab?.name || r.tab === active.tab?.id));
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function eventCursor() {
+  // Herdr persists shared keys in shared.json across app restarts.
+  const value = shared(EVENT_CURSOR);
+  return validCursor(value) ? value : "0:0";
 }
 
 export default class DarkfactoryStatus extends View {
   init(_props, cx) {
     this.hub = null;
-    this.snap = null;
+    this.state = null;
     if (checking()) return;
     cx.spawn(async (cx) => {
       for (;;) {
-        await this.refresh();
-        cx.notify();
+        await this.refresh(cx);
         await cx.sleep(POLL_MS);
       }
     });
@@ -148,44 +160,53 @@ export default class DarkfactoryStatus extends View {
     });
   }
 
-  async refresh() {
+  async refresh(cx) {
+    await Promise.allSettled([this.refreshTelemetry(), this.refreshState(), this.refreshEvents()]
+      .map((request) => request.finally(() => cx?.notify())));
+  }
+
+  async refreshTelemetry() {
     try {
       const res = await exec("__DF_HUB_HOME__/.local/bin/df-herdr-telemetry", [], { on: "cloud-hub", timeout: 15000 });
-      if (res.code === 0 && res.stdout) {
-        const parsed = JSON.parse(res.stdout.trim());
-        this.hub = parsed;
-        setShared("df.telemetry", parsed);
-      } else {
-        this.hub = null;
-        setShared("df.telemetry", null);
-      }
+      this.hub = res.code === 0 && res.stdout ? JSON.parse(res.stdout) : null;
     } catch {
       this.hub = null;
-      setShared("df.telemetry", null);
     }
+    setShared("df.telemetry", this.hub);
     setShared("df.roles", this.hub?.roles ?? null);
+  }
+
+  async refreshState() {
     try {
-      const r = await fetch(SNAPSHOT_URL);
-      if (r.ok) {
-        const data = await r.json();
-        this.snap = data;
-        setShared("df.snapshot", {
-          ts: data.ts ?? null,
-          boardOk: typeof data.boardStatus?.ok === "boolean" ? data.boardStatus.ok : null,
-          running: Array.isArray(data.running) ? data.running.length : null,
-          queued: Array.isArray(data.queued) ? data.queued.length : null,
-          needsOwner: Array.isArray(data.needsOwner) ? data.needsOwner.length : null,
-          needsYouCount: Number.isSafeInteger(data.needsYouCount) ? data.needsYouCount : null,
-          monthEur: Number.isFinite(data.finops?.estimatedMonthCostEur) ? data.finops.estimatedMonthCostEur : null,
-        });
-      } else {
-        this.snap = null;
-        setShared("df.snapshot", null);
-      }
+      this.state = await fetchLiveDf3State(DFC);
     } catch {
-      this.snap = null;
-      setShared("df.snapshot", null);
+      this.state = null;
     }
+  }
+
+  async refreshEvents() {
+    const after = eventCursor();
+    const page = await fetchFactoryEvents(after, DFC);
+    // A second view or a slower overlapping poll may have advanced the cursor.
+    let current = eventCursor();
+    if (!page?.nextCursor) return;
+    if (after === "0:0") {
+      // Only the first bootstrap can initialize the shared cursor. Its recent
+      // events are for display, never for replaying notifications.
+      if (current === after) setShared(EVENT_CURSOR, page.nextCursor);
+      return;
+    }
+    if (compareCursors(page.nextCursor, current) <= 0) return;
+    // Retry a malformed page instead of acknowledging an undeliverable event.
+    if (page.events.some((event) => !event.cursor)) return;
+    for (const { cursor, title, body, level } of page.events) {
+      if (compareCursors(cursor, current) <= 0 || compareCursors(cursor, page.nextCursor) > 0) continue;
+      setShared(EVENT_CURSOR, cursor);
+      current = cursor;
+      notify({ title, body, level, timeout: 4500 });
+    }
+    // Transactions with no projected events also advance.
+    if (current !== page.nextCursor) setShared(EVENT_CURSOR, page.nextCursor);
   }
 
   toggleFactoryMap(tab) {
@@ -197,34 +218,30 @@ export default class DarkfactoryStatus extends View {
   render() {
     const t = theme();
     const space = spaces().find((s) => s.active);
-    const activeNative = activeNativeIdentity(space);
-    const activeSess = matchSpaceSession(this.hub?.sessions, space) ?? snapshotNativeSession(this.snap, space, activeNative);
-
-    const board = this.snap?.boardStatus;
-    const running = this.snap?.running;
-    const queued = this.snap?.queued;
-    const needsOwner = this.snap?.needsOwner;
-    const canonicalNeeds = Number.isSafeInteger(this.snap?.needsYouCount) ? this.snap.needsYouCount : null;
-    const queueText = !this.snap
-      ? "Board offline"
-      : board?.ok === true && Array.isArray(running) && Array.isArray(queued) && Array.isArray(needsOwner)
-        ? canonicalNeeds === null
-          ? `${running.length} running · ${queued.length} queued · ${needsOwner.length} owner`
-          : `${running.length} running · ${queued.length} queued`
-        : "Queue unavailable";
-
-    const windows = this.hub?.agyQuota?.windows;
+    const tasks = this.state?.tasks ?? [];
+    const running = tasks.filter((task) => ACTIVE_STATUSES.has(task.status));
+    const queued = this.state?.queue.length ?? 0;
+    const needsYou = this.state?.openQuestions.length ?? 0;
+    const queueText = this.state ? `${running.length} running · ${queued} queued` : "dfc offline";
+    const active = activeNativeIdentity(space);
+    const localTasks = spaceTasks(this.state, space, running);
+    const live = activeRun(this.state, space, active, localTasks);
+    const identity = live ? { tab: active.tab, taskId: live.task, role: live.role } : active;
+    const session = matchSpaceSession(this.hub?.sessions, space, identity);
+    const selected = live?.task ?? active.taskId ?? sessionIdentity(session).taskId;
+    const activeTask = selected ? localTasks.find((task) => task.id === selected)
+      : localTasks.length === 1 ? localTasks[0] : null;
+    const windows = this.hub?.agyQuota?.windows ??
+      this.hub?.quotas?.providers?.find((p) => p.id === "antigravity")?.windows;
     const quotaPart = (label) => {
       const win = Array.isArray(windows) ? windows.find((w) => w?.label === label && Number.isFinite(w.remPct)) : null;
       return win ? `${label} ${Math.round(win.remPct)}%` : null;
     };
-    const monthEur = this.snap?.finops?.estimatedMonthCostEur;
-    const budgetParts = [quotaPart("Gemini 5h"), quotaPart("Gemini 7d")].filter(Boolean);
-    if (this.snap?.finops?.ok !== false && Number.isFinite(monthEur)) budgetParts.push(`€${monthEur.toFixed(2)}/€${MONTH_LIMIT_EUR}`);
-    const budgetText = budgetParts.length ? budgetParts.join(" · ") : "Quota / budget unavailable";
+    const quotaText = [quotaPart("Gemini 5h"), quotaPart("Gemini 7d")].filter(Boolean).join(" · ") || "Quota unavailable";
 
-    const ctx = Number.isFinite(activeSess?.ctxPct) ? `${Math.round(activeSess.ctxPct)}%` : "—";
-    const modelText = `${shortModel(activeSess?.model) || "Model unavailable"} · ctx ${ctx}`;
+    const pct = session?.ctxPct ?? live?.ctxPct;
+    const ctx = Number.isFinite(pct) ? `${Math.round(pct)}%` : "—";
+    const modelText = `${shortModel(live?.model || session?.model) || "Model unavailable"} · ctx ${ctx}`;
     const machine = space ? machineName(space.machine) : null;
     const hostText = !space ? "Host unavailable" : machine === "local" ? "This computer" : machine;
 
@@ -244,9 +261,11 @@ export default class DarkfactoryStatus extends View {
       .text_color(t.muted)
       .child(pill("df-host-pill", hostText, null))
       .child(pill("df-ctx-pill", modelText, () => this.toggleFactoryMap("sessions")))
-      .child(pill("df-board-pill", queueText, () => this.toggleFactoryMap("board")))
-      .when(Number.isSafeInteger(canonicalNeeds) && canonicalNeeds > 0, el =>
-        el.child(pill("df-needs-you-pill", `Needs you · ${canonicalNeeds}`, () => this.toggleFactoryMap("needsYou"))))
-      .child(pill("df-quota-pill", budgetText, () => this.toggleFactoryMap("fleet")));
+      .when(Boolean(activeTask), el => el.child(pill("df-active-task-pill", `${activeTask.id} · ${activeTask.title.slice(0, 48)}`,
+        () => this.toggleFactoryMap(activeTask.request ? { request: activeTask.request } : "df3"))))
+      .child(pill("df-board-pill", queueText, () => this.toggleFactoryMap("queue")))
+      .when(needsYou > 0, el =>
+        el.child(pill("df-needs-you-pill", `Needs you · ${needsYou}`, () => this.toggleFactoryMap("needsYou"))))
+      .child(pill("df-quota-pill", quotaText, () => this.toggleFactoryMap("fleet")));
   }
 }
