@@ -405,20 +405,8 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		if seq != s.Seq+1 || m.At <= last || prev != head || digest(seq, m, typ, prev, p) != hash {
 			return State{}, "", errors.New("broken book chain")
 		}
-		var raw map[string]json.RawMessage
-		if e = json.Unmarshal(p, &raw); e != nil {
-			return State{}, "", e
-		}
-		if raw == nil {
-			return State{}, "", errors.New("invalid book event payload")
-		}
-		for _, v := range raw {
-			if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return State{}, "", ErrDenied
-			}
-		}
-		var patch State
-		if e = json.Unmarshal(p, &patch); e != nil {
+		raw, patch, e := decodePatch(p)
+		if e != nil {
 			return State{}, "", e
 		}
 		for _, id := range slices.Sorted(maps.Keys(patch.Tasks)) {
@@ -462,6 +450,25 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		s = cloneState(s)
 	}
 	return s, head, nil
+}
+func decodePatch(p []byte) (map[string]json.RawMessage, State, error) {
+	var raw map[string]json.RawMessage
+	if e := json.Unmarshal(p, &raw); e != nil {
+		return nil, State{}, e
+	}
+	if raw == nil {
+		return nil, State{}, errors.New("invalid book event payload")
+	}
+	for _, v := range raw {
+		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return nil, State{}, ErrDenied
+		}
+	}
+	var patch State
+	if e := json.Unmarshal(p, &patch); e != nil {
+		return nil, State{}, e
+	}
+	return raw, patch, nil
 }
 func applyPatch(s *State, patch State) error {
 	for id, v := range patch.Projects {
@@ -592,6 +599,14 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 	}
 	p, e := json.Marshal(x.patch)
 	if e != nil {
+		return e
+	}
+	_, patch, e := decodePatch(p)
+	if e != nil {
+		return e
+	}
+	pre := cloneState(b.live)
+	if e = applyPatch(&pre, patch); e != nil {
 		return e
 	}
 	m := Mark{at, kind, x.id}

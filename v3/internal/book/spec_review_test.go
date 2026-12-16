@@ -859,3 +859,116 @@ func TestReplaySafetyAlternateCaseAndNullMaps(t *testing.T) {
 		t.Fatalf("expected transition for alt-case tasks, got %+v", s.Changes)
 	}
 }
+
+func TestChangeValidatesReplayOrderBeforeCommit(t *testing.T) {
+	b, _ := openTestBook(t)
+
+	// Regression: in one Change, put project df, then SR2 (case a, round 1, pass),
+	// then SR1 (case b, round 1, revise) for df/spec.md. Insertion order passes Tx.Put,
+	// but numeric replay order opens case b (SR1) before case a (SR2) and must fail
+	// BEFORE committing so View(0) and subsequent writes remain healthy.
+	err := b.Change(100, "out_of_order_sr", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		x.Put(SpecReview{
+			ID:       "SR2",
+			CaseID:   "case-a",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "spec.md",
+			Status:   "pass",
+		})
+		x.Put(SpecReview{
+			ID:       "SR1",
+			CaseID:   "case-b",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "spec.md",
+			Status:   "revise",
+			Findings: []SpecFinding{{ID: "F1", Status: "open"}},
+			OpenFindings: 1,
+		})
+		return nil
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied for out-of-order SR2/SR1 in single Change, got %v", err)
+	}
+
+	// View(0) must still succeed and book must remain empty.
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatalf("View(0) after rejected Change must succeed, got %v", err)
+	}
+	if len(s.Projects) != 0 || len(s.SpecReviews) != 0 {
+		t.Fatalf("rejected Change leaked state: projects=%d specReviews=%d", len(s.Projects), len(s.SpecReviews))
+	}
+
+	// Out-of-order continuation (SR2 round 1, then SR1 round 2 referencing SR2) must also be rejected.
+	err = b.Change(101, "out_of_order_chain", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		x.Put(SpecReview{
+			ID:           "SR2",
+			CaseID:       "case-a",
+			Project:      "df",
+			Round:        1,
+			SpecPath:     "spec.md",
+			Status:       "revise",
+			Findings:     []SpecFinding{{ID: "F1", Status: "open"}},
+			OpenFindings: 1,
+		})
+		x.Put(SpecReview{
+			ID:         "SR1",
+			CaseID:     "case-a",
+			PreviousID: "SR2",
+			Project:    "df",
+			Round:      2,
+			SpecPath:   "spec.md",
+			Status:     "pass",
+		})
+		return nil
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied for out-of-order SR2->SR1 continuation, got %v", err)
+	}
+
+	// Direct mutation of x.State without x.Put must not allow committing an unreplayable patch.
+	err = b.Change(102, "unpersisted_state", func(x *Tx) error {
+		if x.State.Projects == nil {
+			x.State.Projects = map[string]Project{}
+		}
+		x.State.Projects["ghost"] = Project{ID: "ghost", Name: "Ghost"}
+		x.Put(SpecReview{
+			ID:       "SR1",
+			CaseID:   "case-g",
+			Project:  "ghost",
+			Round:    1,
+			SpecPath: "spec.md",
+			Status:   "pass",
+		})
+		return nil
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied for SpecReview referencing unpersisted x.State project, got %v", err)
+	}
+
+	// Subsequent valid Change and View(0) must succeed cleanly.
+	if err := b.Change(103, "valid_after_reject", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "Darkfactory"})
+		_, err := x.RecordSpecReview(SpecReview{
+			CaseID:   "case-ok",
+			Project:  "df",
+			Round:    1,
+			SpecPath: "spec.md",
+			Status:   "pass",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("valid Change after rejected Changes failed: %v", err)
+	}
+	s, err = b.View(0)
+	if err != nil {
+		t.Fatalf("View(0) after valid Change failed: %v", err)
+	}
+	if s.SpecReviews["SR1"].CaseID != "case-ok" || s.SpecReviews["SR1"].Status != "pass" {
+		t.Fatalf("unexpected SR1 after valid Change: %+v", s.SpecReviews["SR1"])
+	}
+}
