@@ -1,0 +1,915 @@
+package engine
+
+import (
+	"crypto/sha256"
+	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/runtime"
+	"df3/internal/specreview"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+type enqueueTestEnv struct {
+	t        *testing.T
+	dir      string
+	repo     string
+	storeDir string
+	book     *book.Book
+	project  string
+	seats    []runtime.Seat
+	now      int64
+}
+
+func newEnqueueTestEnv(t *testing.T) *enqueueTestEnv {
+	t.Helper()
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(repo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@localhost"},
+	} {
+		if _, err := runtime.Git(repo, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# repo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Git(repo, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Git(repo, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	bookDir := filepath.Join(dir, "book")
+	if err := os.MkdirAll(bookDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := book.Open(filepath.Join(bookDir, "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	storeDir := filepath.Join(dir, "spec-reviews")
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	env := &enqueueTestEnv{
+		t:        t,
+		dir:      dir,
+		repo:     repo,
+		storeDir: storeDir,
+		book:     b,
+		project:  "demo",
+		seats: []runtime.Seat{
+			{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+			{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+			{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
+			{Provider: "agy", Family: "google", Model: "gemini-4-hydrogen"},
+		},
+		now: time.Now().UnixMilli(),
+	}
+	if err := b.Change(env.now, "enroll", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo", Name: "Demo", Space: "sp1", Slots: 2, Rank: 1})
+		x.Put(book.Project{ID: "other", Name: "Other", Space: "sp2", Slots: 1, Rank: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func (e *enqueueTestEnv) cfg() EnqueueConfig {
+	return EnqueueConfig{
+		Book:               e.book,
+		Project:            e.project,
+		Repo:               e.repo,
+		Branch:             "main",
+		Seats:              e.seats,
+		StoreDir:           e.storeDir,
+		AllowTempStoreTest: true,
+		Now:                func() int64 { return e.now },
+	}
+}
+
+func (e *enqueueTestEnv) writeRepoFile(rel string, content []byte) string {
+	e.t.Helper()
+	full := filepath.Join(e.repo, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(full, content, 0644); err != nil {
+		e.t.Fatal(err)
+	}
+	return full
+}
+
+func (e *enqueueTestEnv) recordSpecReview(project, specPath, planPath, ticketsPath, profile, status string, openFindings int, caseID, prevID string, round int) (book.SpecReview, string) {
+	e.t.Helper()
+	pkt, err := specreview.ReadPacket(e.repo, project, specPath, planPath, ticketsPath)
+	if err != nil {
+		e.t.Fatalf("ReadPacket: %v", err)
+	}
+	if caseID == "" {
+		caseID = book.SpecReviewCaseID(project, pkt.SpecPath)
+	}
+	reportPayload := []byte(fmt.Sprintf(`{"case_id":%q,"round":%d,"status":%q}`, caseID, round, status))
+	stored, err := specreview.WriteArtifacts(e.storeDir, true, pkt, caseID, round, reportPayload)
+	if err != nil {
+		e.t.Fatalf("WriteArtifacts: %v", err)
+	}
+	var committed book.SpecReview
+	err = e.book.Change(0, "spec_review", func(x *book.Tx) error {
+		sr := book.SpecReview{
+			CaseID:         caseID,
+			PreviousID:     prevID,
+			Project:        project,
+			Round:          round,
+			SpecPath:       pkt.SpecPath,
+			PlanPath:       pkt.PlanPath,
+			TicketsPath:    pkt.TicketsPath,
+			Profile:        profile,
+			SpecSHA256:     pkt.SpecSHA256,
+			PlanSHA256:     pkt.PlanSHA256,
+			TicketsSHA256:  pkt.TicketsSHA256,
+			ManifestSHA256: pkt.ManifestSHA256,
+			ReportRelPath:  stored.ReportRelPath,
+			ReportSHA256:   stored.ReportSHA256,
+			Status:         status,
+			OpenFindings:   openFindings,
+			Summary:        "blind review",
+		}
+		var rErr error
+		committed, rErr = x.RecordSpecReview(sr)
+		return rErr
+	})
+	if err != nil {
+		e.t.Fatalf("RecordSpecReview: %v", err)
+	}
+	return committed, stored.ReportAbsPath
+}
+
+func (e *enqueueTestEnv) recordUrgentDecision(project, ref, outcome string, expiresAt int64) book.Decision {
+	e.t.Helper()
+	var committed book.Decision
+	err := e.book.Change(e.now, "decide", func(x *book.Tx) error {
+		var dErr error
+		committed, dErr = x.RecordOwnerDecision(book.Decision{
+			Kind:       "urgent_fast_track",
+			Project:    project,
+			Ref:        ref,
+			Outcome:    outcome,
+			Reason:     "urgent production hotfix",
+			AuthSource: "cli_owner_key",
+			ExpiresAt:  expiresAt,
+		})
+		return dErr
+	})
+	if err != nil {
+		e.t.Fatalf("RecordOwnerDecision: %v", err)
+	}
+	return committed
+}
+
+func assertFaultCode(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected fault %q, got nil", want)
+	}
+	var flt *fault.Fault
+	if !errors.As(err, &flt) {
+		t.Fatalf("expected *fault.Fault %q, got %T (%v)", want, err, err)
+	}
+	if flt.Code != want {
+		t.Fatalf("expected fault code %q, got %q (%s)", want, flt.Code, flt.Detail)
+	}
+}
+
+func validNormalPlan() EnqueuePlan {
+	return EnqueuePlan{
+		PlanID:      "wave1-plan-01",
+		Project:     "demo",
+		Profile:     book.ProfileFeature,
+		Outcome:     "Implement feature cleanly with tests",
+		SpecPath:    "docs/spec.md",
+		TicketsPath: "docs/tickets.md",
+		Tickets: []EnqueueTicket{
+			{
+				IDRef:          "t1",
+				Title:          "Core schema",
+				DoD:            "Schema tests pass",
+				AllowedPaths:   []string{"v3/internal/engine/enqueue.go"},
+				Priority:       2,
+				Stack:          "go",
+				Field:          "brownfield",
+				PreferredModel: "agy/gemini-4-neon",
+				ReviewMode:     "code_only",
+			},
+			{
+				IDRef:          "t2",
+				Title:          "Python ML service",
+				DoD:            "ML unit tests pass",
+				Deps:           []string{"t1"},
+				AllowedPaths:   []string{"v3/internal/specreview/"},
+				Priority:       3,
+				Stack:          "python",
+				Field:          "bluefield",
+				NewService:     true,
+				Exception:      "ML_DSP_EXCEPTION: NumPy",
+				PreferredModel: "devin/swe-2.1",
+				ReviewMode:     "dual",
+			},
+			{
+				IDRef:         "t3",
+				Title:         "Security hardening",
+				DoD:           "Security tests pass",
+				Deps:          []string{"t1", "t2"},
+				AllowedPaths:  []string{"v3/cmd/df3/enqueue.go", "v3/cmd/df3/main.go"},
+				Priority:      1,
+				Stack:         "go",
+				Field:         "greenfield",
+				SecurityAudit: true,
+			},
+		},
+	}
+}
+
+func marshalPlan(t *testing.T, p EnqueuePlan) []byte {
+	t.Helper()
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestEnqueueNormalDAGIdempotentAndRequestTransition(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	plan := validNormalPlan()
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+	env.writeRepoFile("docs/tickets.md", []byte("# Tickets\n"))
+	env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+
+	sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "docs/tickets.md", book.ProfileFeature, "pass", 0, "", "", 1)
+
+	// Seed a waiting_spec_review request.
+	if err := env.book.Change(0, "intake", func(x *book.Tx) error {
+		x.Put(book.Request{
+			ID:       "R1",
+			Project:  "demo",
+			Title:    "Wave 1",
+			Outcome:  "Ship wave 1",
+			Raw:      "Ship wave 1",
+			Profile:  book.ProfileFeature,
+			Priority: 2,
+			Status:   "waiting_spec_review",
+			Created:  x.At,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := EnqueueRequest{
+		PlanFile:     "docs/plan.json",
+		SpecReviewID: sr.ID,
+		RequestID:    "R1",
+	}
+	res, err := Enqueue(env.cfg(), req)
+	if err != nil {
+		t.Fatalf("Enqueue failed: %v", err)
+	}
+	if res.Idempotent {
+		t.Fatalf("expected Idempotent=false on first enqueue")
+	}
+	if res.RequestID != "R1" {
+		t.Fatalf("expected RequestID R1, got %q", res.RequestID)
+	}
+	if len(res.Tasks) != 3 {
+		t.Fatalf("expected 3 tasks, got %d", len(res.Tasks))
+	}
+
+	// Inspect Book state.
+	st, err := env.book.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Requests["R1"].Status != "active" {
+		t.Fatalf("expected R1 status active, got %q", st.Requests["R1"].Status)
+	}
+	t1 := st.Tasks[res.Tasks[0].TaskID]
+	t2 := st.Tasks[res.Tasks[1].TaskID]
+	t3 := st.Tasks[res.Tasks[2].TaskID]
+
+	for _, tk := range []book.Task{t1, t2, t3} {
+		if !tk.Stage3Required {
+			t.Fatalf("task %s must have Stage3Required=true", tk.ID)
+		}
+		if tk.SpecReviewID != sr.ID || tk.SpecPath != "docs/spec.md" || tk.PlanPath != "docs/plan.json" {
+			t.Fatalf("task %s missing spec/plan binding: %+v", tk.ID, tk)
+		}
+		if tk.Source != "" {
+			t.Fatalf("task %s must have empty Source so scheduler does not block as shadow", tk.ID)
+		}
+	}
+	if t1.Status != "queued" || t2.Status != "waiting_deps" || t3.Status != "waiting_deps" {
+		t.Fatalf("unexpected statuses: t1=%s t2=%s t3=%s", t1.Status, t2.Status, t3.Status)
+	}
+	if len(t2.Deps) != 1 || t2.Deps[0] != t1.ID {
+		t.Fatalf("unexpected t2 deps: %v", t2.Deps)
+	}
+	if len(t3.Deps) != 2 || t3.Deps[0] != t1.ID || t3.Deps[1] != t2.ID {
+		t.Fatalf("unexpected t3 deps: %v", t3.Deps)
+	}
+	if t1.RequireSpecReview {
+		t.Fatalf("intermediate code_only worker t1 should have RequireSpecReview=false")
+	}
+	if !t2.RequireSpecReview {
+		t.Fatalf("explicit dual worker t2 should have RequireSpecReview=true")
+	}
+	if t3.RequireSpecReview {
+		t.Fatalf("intermediate default worker t3 on feature profile should have RequireSpecReview=false")
+	}
+	if !t3.SecurityAudit {
+		t.Fatalf("t3 should preserve SecurityAudit=true")
+	}
+	if t1.Preferred != "agy/gemini-4-neon" || t2.Preferred != "devin/swe-2.1" {
+		t.Fatalf("unexpected preferred models: t1=%q t2=%q", t1.Preferred, t2.Preferred)
+	}
+	if t1.Effort != "high" || t2.Effort != "high" || t3.Effort != "persistent" {
+		t.Fatalf("unexpected efforts: t1=%s t2=%s t3=%s", t1.Effort, t2.Effort, t3.Effort)
+	}
+
+	// Idempotent retry must return identical DAG and NOT append new book events.
+	beforeCount, _ := env.book.Count()
+	res2, err := Enqueue(env.cfg(), req)
+	if err != nil {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+	afterCount, _ := env.book.Count()
+	if !res2.Idempotent {
+		t.Fatalf("expected Idempotent=true on retry")
+	}
+	if afterCount != beforeCount {
+		t.Fatalf("expected zero new book events on idempotent retry, got %d -> %d", beforeCount, afterCount)
+	}
+	if res2.Digest != res.Digest || res2.RequestID != res.RequestID || len(res2.Tasks) != len(res.Tasks) {
+		t.Fatalf("idempotent result mismatch: %+v vs %+v", res2, res)
+	}
+
+	// Retrying same (project, plan_id) with a DIFFERENT --request-id must fail ENQUEUE_CONFLICT.
+	if err := env.book.Change(0, "intake", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R2", Project: "demo", Title: "Other", Outcome: "Other", Raw: "Other", Status: "waiting_spec_review", Priority: 3, Created: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	conflictReq := req
+	conflictReq.RequestID = "R2"
+	_, err = Enqueue(env.cfg(), conflictReq)
+	assertFaultCode(t, err, "ENQUEUE_CONFLICT")
+	stAfter, _ := env.book.View(0)
+	if stAfter.Requests["R2"].Status != "waiting_spec_review" {
+		t.Fatalf("ENQUEUE_CONFLICT must leave zero partial writes; R2 status=%s", stAfter.Requests["R2"].Status)
+	}
+}
+
+func TestEnqueueDigestCanonicalRFC8785(t *testing.T) {
+	got := EnqueueDigest("R1", "SR2", "abc123", "hotfix", "D5")
+	wantRaw := `{"fast_track_reason":"hotfix","manifest_sha256":"abc123","request_id":"R1","spec_review_id":"SR2","urgent_decision_id":"D5"}`
+	sum := sha256.Sum256([]byte(wantRaw))
+	want := fmt.Sprintf("%x", sum)
+	if got != want {
+		t.Fatalf("EnqueueDigest mismatch:\n got=%s\nwant=%s", got, want)
+	}
+}
+
+func TestEnqueueStrictJSONDecoding(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unknown_top_level_field",
+			raw:  `{"plan_id":"p-1","project":"demo","profile":"feature","outcome":"ok","spec_path":"docs/spec.md","extra":1,"tickets":[{"id_ref":"t1","title":"T","dod":"D","allowed_paths":["a.go"],"priority":1,"stack":"go","field":"brownfield"}]}`,
+		},
+		{
+			name: "unknown_ticket_field",
+			raw:  `{"plan_id":"p-1","project":"demo","profile":"feature","outcome":"ok","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"T","dod":"D","allowed_paths":["a.go"],"priority":1,"stack":"go","field":"brownfield","rogue":true}]}`,
+		},
+		{
+			name: "duplicate_key",
+			raw:  `{"plan_id":"p-1","plan_id":"p-2","project":"demo","profile":"feature","outcome":"ok","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"T","dod":"D","allowed_paths":["a.go"],"priority":1,"stack":"go","field":"brownfield"}]}`,
+		},
+		{
+			name: "case_insensitive_duplicate_key",
+			raw:  `{"plan_id":"p-1","PLAN_ID":"p-2","project":"demo","profile":"feature","outcome":"ok","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"T","dod":"D","allowed_paths":["a.go"],"priority":1,"stack":"go","field":"brownfield"}]}`,
+		},
+		{
+			name: "trailing_tokens",
+			raw:  `{"plan_id":"p-1","project":"demo","profile":"feature","outcome":"ok","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"T","dod":"D","allowed_paths":["a.go"],"priority":1,"stack":"go","field":"brownfield"}]} {}`,
+		},
+		{
+			name: "not_object",
+			raw:  `[1,2,3]`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := "docs/bad-" + tc.name + ".json"
+			env.writeRepoFile(rel, []byte(tc.raw))
+			_, err := Enqueue(env.cfg(), EnqueueRequest{
+				PlanFile:     rel,
+				SpecReviewID: "SR1",
+			})
+			assertFaultCode(t, err, "PLAN_JSON")
+		})
+	}
+}
+
+func TestEnqueuePlanValidationBoundaries(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+
+	runCase := func(name string, mutate func(*EnqueuePlan), fastTrack bool, wantCode string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			p := EnqueuePlan{
+				PlanID:   "valid-plan-1",
+				Project:  "demo",
+				Profile:  book.ProfileFeature,
+				Outcome:  "clean outcome",
+				SpecPath: "docs/spec.md",
+				Tickets: []EnqueueTicket{
+					{
+						IDRef:        "t1",
+						Title:        "First ticket",
+						DoD:          "Tests pass",
+						AllowedPaths: []string{"v3/internal/engine/enqueue.go"},
+						Priority:     2,
+						Stack:        "go",
+						Field:        "brownfield",
+					},
+				},
+			}
+			mutate(&p)
+			rel := "docs/case-" + name + ".json"
+			env.writeRepoFile(rel, marshalPlan(t, p))
+			req := EnqueueRequest{PlanFile: rel}
+			if fastTrack {
+				req.FastTrack = true
+				req.FastTrackReason = "small fix"
+			} else {
+				req.SpecReviewID = "SR1"
+			}
+			_, err := Enqueue(env.cfg(), req)
+			assertFaultCode(t, err, wantCode)
+		})
+	}
+
+	runCase("bad_plan_id_upper", func(p *EnqueuePlan) { p.PlanID = "BadPlan" }, false, "PLAN_ID")
+	runCase("bad_plan_id_short", func(p *EnqueuePlan) { p.PlanID = "a" }, false, "PLAN_ID")
+	runCase("project_mismatch", func(p *EnqueuePlan) { p.Project = "other" }, false, "PLAN_PROJECT_MISMATCH")
+	runCase("bad_profile", func(p *EnqueuePlan) { p.Profile = "turbo" }, false, "PLAN_PROFILE")
+	runCase("empty_profile", func(p *EnqueuePlan) { p.Profile = "" }, false, "PLAN_PROFILE")
+	runCase("empty_outcome", func(p *EnqueuePlan) { p.Outcome = "   " }, false, "PLAN_OUTCOME")
+	runCase("missing_spec_normal", func(p *EnqueuePlan) { p.SpecPath = "" }, false, "PLAN_SPEC_PATH")
+	runCase("spec_forbidden_fast_track", func(p *EnqueuePlan) { p.SpecPath = "docs/spec.md" }, true, "FAST_TRACK_SPEC_FORBIDDEN")
+	runCase("bad_tickets_path", func(p *EnqueuePlan) { p.TicketsPath = "../escape.md" }, false, "PLAN_TICKETS_PATH")
+	runCase("zero_tickets", func(p *EnqueuePlan) { p.Tickets = nil }, false, "PLAN_TICKETS")
+	runCase("too_many_tickets", func(p *EnqueuePlan) {
+		p.Tickets = make([]EnqueueTicket, 26)
+		for i := range p.Tickets {
+			p.Tickets[i] = EnqueueTicket{
+				IDRef:        fmt.Sprintf("t%d", i+1),
+				Title:        "Ticket",
+				DoD:          "Done",
+				AllowedPaths: []string{"a.go"},
+				Priority:     3,
+				Stack:        "go",
+				Field:        "brownfield",
+			}
+		}
+	}, false, "PLAN_TICKETS")
+	runCase("dup_id_ref", func(p *EnqueuePlan) {
+		p.Tickets = append(p.Tickets, p.Tickets[0])
+	}, false, "PLAN_ID_REF")
+	runCase("disallowed_model_in_title", func(p *EnqueuePlan) {
+		p.Tickets[0].Title = "Use gpt-9.9-unknown here"
+	}, false, "PLAN_TITLE")
+	runCase("empty_dod", func(p *EnqueuePlan) {
+		p.Tickets[0].DoD = ""
+	}, false, "PLAN_DOD")
+	runCase("empty_allowed_paths", func(p *EnqueuePlan) {
+		p.Tickets[0].AllowedPaths = nil
+	}, false, "PLAN_ALLOWED_PATHS")
+	runCase("leading_slash_allowed_path", func(p *EnqueuePlan) {
+		p.Tickets[0].AllowedPaths = []string{"/etc/passwd"}
+	}, false, "PLAN_ALLOWED_PATHS")
+	runCase("dotdot_allowed_path", func(p *EnqueuePlan) {
+		p.Tickets[0].AllowedPaths = []string{"v3/../secret.go"}
+	}, false, "PLAN_ALLOWED_PATHS")
+	runCase("git_allowed_path", func(p *EnqueuePlan) {
+		p.Tickets[0].AllowedPaths = []string{".git/config"}
+	}, false, "PLAN_ALLOWED_PATHS")
+	runCase("priority_low", func(p *EnqueuePlan) { p.Tickets[0].Priority = 0 }, false, "PLAN_PRIORITY")
+	runCase("priority_high", func(p *EnqueuePlan) { p.Tickets[0].Priority = 6 }, false, "PLAN_PRIORITY")
+	runCase("bad_field", func(p *EnqueuePlan) { p.Tickets[0].Field = "redfield" }, false, "PLAN_EFFORT")
+	runCase("new_service_python_no_exception", func(p *EnqueuePlan) {
+		p.Tickets[0].Stack = "python"
+		p.Tickets[0].NewService = true
+	}, false, "PLAN_EFFORT")
+	runCase("new_service_python_bad_exception", func(p *EnqueuePlan) {
+		p.Tickets[0].Stack = "python"
+		p.Tickets[0].NewService = true
+		p.Tickets[0].Exception = "ML_DSP_EXCEPTION: Flask"
+	}, false, "PLAN_EFFORT")
+	runCase("preferred_model_unknown", func(p *EnqueuePlan) {
+		p.Tickets[0].PreferredModel = "agy/nonexistent"
+	}, false, "PLAN_MODEL")
+	runCase("preferred_model_not_worker_eligible_anthropic", func(p *EnqueuePlan) {
+		p.Tickets[0].PreferredModel = "devin/claude-opus-5.5"
+	}, false, "PLAN_MODEL")
+	runCase("preferred_model_not_worker_eligible_hydrogen", func(p *EnqueuePlan) {
+		p.Tickets[0].PreferredModel = "agy/gemini-4-hydrogen"
+	}, false, "PLAN_MODEL")
+	runCase("bad_review_mode", func(p *EnqueuePlan) {
+		p.Tickets[0].ReviewMode = "triple"
+	}, false, "PLAN_REVIEW_MODE")
+	runCase("dup_deps", func(p *EnqueuePlan) {
+		t2 := p.Tickets[0]
+		t2.IDRef = "t2"
+		t2.Deps = []string{"t1", "t1"}
+		p.Tickets = append(p.Tickets, t2)
+	}, false, "PLAN_DEPS")
+	runCase("unknown_dep", func(p *EnqueuePlan) {
+		p.Tickets[0].Deps = []string{"missing"}
+	}, false, "PLAN_DEPS")
+	runCase("self_cycle", func(p *EnqueuePlan) {
+		p.Tickets[0].Deps = []string{"t1"}
+	}, false, "PLAN_CYCLE")
+	runCase("three_node_cycle", func(p *EnqueuePlan) {
+		t1 := p.Tickets[0]
+		t2 := p.Tickets[0]
+		t3 := p.Tickets[0]
+		t1.IDRef, t1.Deps = "t1", []string{"t3"}
+		t2.IDRef, t2.Deps = "t2", []string{"t1"}
+		t3.IDRef, t3.Deps = "t3", []string{"t2"}
+		p.Tickets = []EnqueueTicket{t1, t2, t3}
+	}, false, "PLAN_CYCLE")
+	runCase("fast_track_hardened", func(p *EnqueuePlan) {
+		p.SpecPath = ""
+		p.Profile = book.ProfileHardened
+	}, true, "FAST_TRACK_HARDENED")
+	runCase("fast_track_dual", func(p *EnqueuePlan) {
+		p.SpecPath = ""
+		p.Tickets[0].ReviewMode = "dual"
+	}, true, "FAST_TRACK_DUAL")
+	runCase("fast_track_multi_ticket", func(p *EnqueuePlan) {
+		p.SpecPath = ""
+		t2 := p.Tickets[0]
+		t2.IDRef = "t2"
+		p.Tickets = append(p.Tickets, t2)
+	}, true, "FAST_TRACK_TICKETS")
+}
+
+func TestEnqueuePreferredModelRespectsRoleProviders(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+	p := EnqueuePlan{
+		PlanID:  "role-provider-test",
+		Project: "demo",
+		Profile: book.ProfileQuick,
+		Outcome: "clean outcome",
+		Tickets: []EnqueueTicket{
+			{
+				IDRef:          "t1",
+				Title:          "Quick fix",
+				DoD:            "Done",
+				AllowedPaths:   []string{"a.go"},
+				Priority:       2,
+				Stack:          "go",
+				Field:          "brownfield",
+				PreferredModel: "codex/gpt-6.3-astra",
+			},
+		},
+	}
+	env.writeRepoFile("docs/plan.json", marshalPlan(t, p))
+
+	cfg := env.cfg()
+	cfg.RoleProviders = map[string][]string{"worker": {"agy"}}
+	_, err := Enqueue(cfg, EnqueueRequest{
+		PlanFile:        "docs/plan.json",
+		FastTrack:       true,
+		FastTrackReason: "small fix",
+	})
+	assertFaultCode(t, err, "PLAN_MODEL")
+}
+
+func TestEnqueueSpecReviewVerificationFailures(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	plan := validNormalPlan()
+	plan.Tickets = plan.Tickets[:1]
+	plan.TicketsPath = ""
+	env.writeRepoFile("docs/spec.md", []byte("# Spec v1\n"))
+	env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+
+	// 1. Unknown spec-review-id
+	_, err := Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: "SR999"})
+	assertFaultCode(t, err, "SPEC_REVIEW_NOT_FOUND")
+
+	// 2. Round 1 revise -> SPEC_REVIEW_NOT_PASSED
+	sr1, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "revise", 1, "", "", 1)
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr1.ID})
+	assertFaultCode(t, err, "SPEC_REVIEW_NOT_PASSED")
+
+	// 3. Round 2 pass -> then Round 3 revise supersedes Round 2 -> SPEC_REVIEW_SUPERSEDED
+	sr2, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "pass", 0, sr1.CaseID, sr1.ID, 2)
+	sr3, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "revise", 1, sr1.CaseID, sr2.ID, 3)
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr2.ID})
+	assertFaultCode(t, err, "SPEC_REVIEW_SUPERSEDED")
+
+	// 4. Round 4 pass -> tamper spec.md -> SPEC_REVIEW_STALE
+	sr4, reportAbs := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "pass", 0, sr1.CaseID, sr3.ID, 4)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec v1 MUTATED\n"))
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr4.ID})
+	assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+
+	// Restore spec.md, tamper permanent report -> SPEC_REVIEW_STALE
+	env.writeRepoFile("docs/spec.md", []byte("# Spec v1\n"))
+	if err := os.WriteFile(reportAbs, []byte(`{"tampered":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr4.ID})
+	assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+
+	// Delete permanent report -> SPEC_REVIEW_STALE
+	if err := os.Remove(reportAbs); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr4.ID})
+	assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+
+	// 5. SpecReview from another project -> SPEC_REVIEW_MISMATCH
+	otherPlan := plan
+	otherPlan.Project = "other"
+	env.writeRepoFile("docs/other-plan.json", marshalPlan(t, otherPlan))
+	srOther, _ := env.recordSpecReview("other", "docs/spec.md", "docs/other-plan.json", "", book.ProfileFeature, "pass", 0, "", "", 1)
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: srOther.ID})
+	assertFaultCode(t, err, "SPEC_REVIEW_MISMATCH")
+}
+
+func TestEnqueueFastTrackAndSingleUseUrgentDecision(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	ftPlan := EnqueuePlan{
+		PlanID:  "hotfix-01",
+		Project: "demo",
+		Profile: book.ProfileQuick,
+		Outcome: "Fix production panic",
+		Tickets: []EnqueueTicket{
+			{
+				IDRef:        "fix1",
+				Title:        "Guard nil pointer",
+				DoD:          "Regression test passes",
+				AllowedPaths: []string{"v3/internal/engine/enqueue.go"},
+				Priority:     1,
+				Stack:        "go",
+				Field:        "brownfield",
+			},
+		},
+	}
+	env.writeRepoFile("docs/hotfix1.json", marshalPlan(t, ftPlan))
+
+	// Normal fast-track without urgent decision.
+	normalFTPlan := ftPlan
+	normalFTPlan.PlanID = "hotfix-normal"
+	env.writeRepoFile("docs/hotfix-normal.json", marshalPlan(t, normalFTPlan))
+	resNorm, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:        "docs/hotfix-normal.json",
+		FastTrack:       true,
+		FastTrackReason: "Small 5-line bugfix",
+	})
+	if err != nil {
+		t.Fatalf("normal fast-track failed: %v", err)
+	}
+	if !resNorm.FastTrack || resNorm.Tasks[0].UrgentIncident || resNorm.Tasks[0].RequireSpecReview || !resNorm.Tasks[0].Stage3Required {
+		t.Fatalf("unexpected normal fast-track task flags: %+v", resNorm.Tasks[0])
+	}
+
+	// Urgent decision: wrong ref -> URGENT_DECISION_MISMATCH
+	dWrongRef := env.recordUrgentDecision("demo", "other-plan", "approved", env.now+3600_000)
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Urgent hotfix",
+		UrgentDecisionID: dWrongRef.ID,
+	})
+	assertFaultCode(t, err, "URGENT_DECISION_MISMATCH")
+
+	// Urgent decision: rejected -> URGENT_DECISION_MISMATCH
+	dRejected := env.recordUrgentDecision("demo", "hotfix-01", "rejected", env.now+3600_000)
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Urgent hotfix",
+		UrgentDecisionID: dRejected.ID,
+	})
+	assertFaultCode(t, err, "URGENT_DECISION_MISMATCH")
+
+	// Revoke rejected so we can record a fresh active decision for hotfix-01, then test revocation.
+	env.now += 100
+	if err := env.book.Change(env.now, "revoke", func(x *book.Tx) error {
+		return x.RevokeOwnerDecision(dRejected.ID, "superseded")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.now += 100
+	dRevoked := env.recordUrgentDecision("demo", "hotfix-01", "approved", env.now+3600_000)
+	env.now += 100
+	if err := env.book.Change(env.now, "revoke", func(x *book.Tx) error {
+		return x.RevokeOwnerDecision(dRevoked.ID, "changed mind")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Urgent hotfix",
+		UrgentDecisionID: dRevoked.ID,
+	})
+	assertFaultCode(t, err, "URGENT_DECISION_REVOKED")
+
+	// Expired urgent decision -> URGENT_DECISION_EXPIRED
+	env.now += 100
+	dExpired := env.recordUrgentDecision("demo", "hotfix-01", "approved", env.now+10_000)
+	env.now += 20_000
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Urgent hotfix",
+		UrgentDecisionID: dExpired.ID,
+	})
+	assertFaultCode(t, err, "URGENT_DECISION_EXPIRED")
+
+	// Valid approved urgent decision -> succeeds and records decision_consumed:<ID>.
+	env.now += 100
+	dValid := env.recordUrgentDecision("demo", "hotfix-01", "approved", env.now+3600_000)
+	resUrgent, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Urgent hotfix",
+		UrgentDecisionID: dValid.ID,
+	})
+	if err != nil {
+		t.Fatalf("valid urgent enqueue failed: %v", err)
+	}
+	if !resUrgent.Tasks[0].UrgentIncident || !resUrgent.Tasks[0].FastTrack || !resUrgent.Tasks[0].Stage3Required {
+		t.Fatalf("unexpected urgent task flags: %+v", resUrgent.Tasks[0])
+	}
+	st, _ := env.book.View(0)
+	sig := st.Signals[book.DecisionConsumedSignalID(dValid.ID)]
+	if sig.Kind != book.SignalDecisionConsumed || sig.Ref != "hotfix-01" {
+		t.Fatalf("expected decision_consumed signal for %s -> hotfix-01, got %+v", dValid.ID, sig)
+	}
+
+	// Idempotent retry of same plan with same urgent decision succeeds.
+	resRetry, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Urgent hotfix",
+		UrgentDecisionID: dValid.ID,
+	})
+	if err != nil || !resRetry.Idempotent {
+		t.Fatalf("expected idempotent retry to succeed, got res=%+v err=%v", resRetry, err)
+	}
+
+	// Retry same plan with different fast-track-reason -> ENQUEUE_CONFLICT.
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix1.json",
+		FastTrack:        true,
+		FastTrackReason:  "Different reason",
+		UrgentDecisionID: dValid.ID,
+	})
+	assertFaultCode(t, err, "ENQUEUE_CONFLICT")
+
+	// Reusing the consumed urgent decision on another plan_id -> URGENT_DECISION_REUSED.
+	ftPlan2 := ftPlan
+	ftPlan2.PlanID = "hotfix-02"
+	env.writeRepoFile("docs/hotfix2.json", marshalPlan(t, ftPlan2))
+	beforeCount, _ := env.book.Count()
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:         "docs/hotfix2.json",
+		FastTrack:        true,
+		FastTrackReason:  "Try to replay urgent decision",
+		UrgentDecisionID: dValid.ID,
+	})
+	assertFaultCode(t, err, "URGENT_DECISION_REUSED")
+	afterCount, _ := env.book.Count()
+	if afterCount != beforeCount {
+		t.Fatalf("expected zero partial writes on URGENT_DECISION_REUSED")
+	}
+}
+
+func TestEnqueueRequestIDValidation(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	ftPlan := EnqueuePlan{
+		PlanID:  "req-check-01",
+		Project: "demo",
+		Profile: book.ProfileQuick,
+		Outcome: "Fix",
+		Tickets: []EnqueueTicket{
+			{
+				IDRef:        "t1",
+				Title:        "Fix bug",
+				DoD:          "Tests pass",
+				AllowedPaths: []string{"a.go"},
+				Priority:     2,
+				Stack:        "go",
+				Field:        "brownfield",
+			},
+		},
+	}
+	env.writeRepoFile("docs/req.json", marshalPlan(t, ftPlan))
+
+	// Missing request-id
+	_, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:        "docs/req.json",
+		FastTrack:       true,
+		FastTrackReason: "fix",
+		RequestID:       "R404",
+	})
+	assertFaultCode(t, err, "REQUEST_NOT_FOUND")
+
+	// Wrong project request-id & already-active request-id
+	if err := env.book.Change(0, "intake", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R_OTHER", Project: "other", Title: "T", Outcome: "O", Raw: "R", Status: "waiting_spec_review", Priority: 2, Created: x.At})
+		x.Put(book.Request{ID: "R_ACTIVE", Project: "demo", Title: "T", Outcome: "O", Raw: "R", Status: "active", Priority: 2, Created: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:        "docs/req.json",
+		FastTrack:       true,
+		FastTrackReason: "fix",
+		RequestID:       "R_OTHER",
+	})
+	assertFaultCode(t, err, "REQUEST_MISMATCH")
+
+	_, err = Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:        "docs/req.json",
+		FastTrack:       true,
+		FastTrackReason: "fix",
+		RequestID:       "R_ACTIVE",
+	})
+	assertFaultCode(t, err, "REQUEST_STATE")
+}
+
+func TestEnqueueUnenrolledProjectInBook(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	ftPlan := EnqueuePlan{
+		PlanID:  "ghost-plan",
+		Project: "ghost",
+		Profile: book.ProfileQuick,
+		Outcome: "Fix",
+		Tickets: []EnqueueTicket{
+			{
+				IDRef:        "t1",
+				Title:        "Fix",
+				DoD:          "Done",
+				AllowedPaths: []string{"a.go"},
+				Priority:     2,
+				Stack:        "go",
+				Field:        "brownfield",
+			},
+		},
+	}
+	env.writeRepoFile("docs/ghost.json", marshalPlan(t, ftPlan))
+	cfg := env.cfg()
+	cfg.Project = "ghost"
+	_, err := Enqueue(cfg, EnqueueRequest{
+		PlanFile:        "docs/ghost.json",
+		FastTrack:       true,
+		FastTrackReason: "fix",
+	})
+	assertFaultCode(t, err, "PROJECT_NOT_ENROLLED")
+}
