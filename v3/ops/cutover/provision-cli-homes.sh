@@ -39,7 +39,6 @@ SAFE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 MAX_JSON_BYTES = 65536
 REQUIRED_HOOK_EVENTS = (
     ("SessionStart", "^(startup|resume|compact|clear|fork)$"),
-    ("PostCompact", "^(manual|auto)$"),
     ("PostToolUse", "^Bash$"),
 )
 PI_SETTINGS_ALLOWLIST = (
@@ -344,6 +343,37 @@ def sync_codex_hooks_json(cx_fd: int, hook_script_abs: pathlib.Path) -> None:
         raise SystemExit("FATAL: existing hooks.json missing required hooks object")
 
     changed = not existed or (st is not None and (st.st_mode & 0o777) != 0o600)
+
+    # Strip stale legacy post_compact_skill_restore.py entries from obsolete PostCompact
+    # while preserving any unrelated custom hooks.
+    if "PostCompact" in hooks and isinstance(hooks["PostCompact"], list):
+        kept_entries = []
+        pc_changed = False
+        for entry in hooks["PostCompact"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                kept_entries.append(entry)
+                continue
+            orig_sub = entry["hooks"]
+            kept_sub = [
+                h
+                for h in orig_sub
+                if not (isinstance(h, dict) and "post_compact_skill_restore.py" in str(h.get("command", "")))
+            ]
+            if len(kept_sub) != len(orig_sub):
+                pc_changed = True
+                if kept_sub:
+                    updated_entry = dict(entry)
+                    updated_entry["hooks"] = kept_sub
+                    kept_entries.append(updated_entry)
+            else:
+                kept_entries.append(entry)
+        if pc_changed:
+            changed = True
+            if kept_entries:
+                hooks["PostCompact"] = kept_entries
+            else:
+                del hooks["PostCompact"]
+
     for event_name, matcher in REQUIRED_HOOK_EVENTS:
         entries = hooks.get(event_name)
         if entries is None:

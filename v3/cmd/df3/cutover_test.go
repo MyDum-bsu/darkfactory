@@ -1758,7 +1758,7 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		if err := json.Unmarshal(rawHooks, &hooksDoc); err != nil {
 			t.Fatalf("parse hooks.json: %v", err)
 		}
-		for _, ev := range []string{"SessionStart", "PostCompact", "PostToolUse"} {
+		for _, ev := range []string{"SessionStart", "PostToolUse"} {
 			entries := hooksDoc.Hooks[ev]
 			if len(entries) == 0 || len(entries[0].Hooks) == 0 {
 				t.Fatalf("missing %s hook in provisioned hooks.json", ev)
@@ -1770,6 +1770,12 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			if !strings.Contains(h.Command, hookScriptPath) {
 				t.Fatalf("%s command %q does not reference isolated script %q", ev, h.Command, hookScriptPath)
 			}
+		}
+		if _, hasPostCompact := hooksDoc.Hooks["PostCompact"]; hasPostCompact {
+			t.Fatalf("obsolete PostCompact hook must not be provisioned in hooks.json: %s", rawHooks)
+		}
+		if got := hooksDoc.Hooks["SessionStart"][0].Matcher; got != "^(startup|resume|compact|clear|fork)$" {
+			t.Fatalf("SessionStart matcher=%q want ^(startup|resume|compact|clear|fork)$", got)
 		}
 
 		// Verify pi auth symlink in isolated CLI home.
@@ -1852,8 +1858,8 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			t.Fatalf("expected SKILL_SHA_CHANGED warning without tampered body, got:\n%s", drifted)
 		}
 
-		// P1-6: Stale hook script & outdated hooks.json (wrong additionalContextLimit + missing PostCompact)
-		// MUST be atomically refreshed while preserving unrelated custom hooks!
+		// P1-6: Stale hook script & outdated hooks.json (wrong additionalContextLimit, missing PostToolUse,
+		// and stale legacy PostCompact entry) MUST be atomically refreshed while preserving unrelated custom hooks!
 		canonicalBytes, err := os.ReadFile(filepath.Join(cutoverDir, "..", "..", "..", "ops", "codex", "hooks", "post_compact_skill_restore.py"))
 		if err != nil {
 			t.Fatal(err)
@@ -1861,7 +1867,7 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		if err := os.WriteFile(hookScriptPath, []byte("#!/usr/bin/env python3\n# stale v0\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		staleHooks := `{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo custom-keep"}]},{"matcher":"compact","hooks":[{"type":"command","command":"python3 -I /stale/post_compact_skill_restore.py","additionalContextLimit":2500}]}]}}`
+		staleHooks := `{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo custom-keep"}]},{"matcher":"compact","hooks":[{"type":"command","command":"python3 -I /stale/post_compact_skill_restore.py","additionalContextLimit":2500}]}],"PostCompact":[{"matcher":"^(manual|auto)$","hooks":[{"type":"command","command":"python3 -I /stale/post_compact_skill_restore.py","timeout":15,"additionalContextLimit":0}]}]}}`
 		if err := os.WriteFile(hooksJSONPath, []byte(staleHooks), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -1879,13 +1885,42 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		if !strings.Contains(string(refreshedHooksRaw), "echo custom-keep") ||
 			strings.Contains(string(refreshedHooksRaw), "2500") ||
 			!strings.Contains(string(refreshedHooksRaw), `"additionalContextLimit": 0`) ||
-			!strings.Contains(string(refreshedHooksRaw), `"PostCompact"`) {
+			!strings.Contains(string(refreshedHooksRaw), `"PostToolUse"`) ||
+			strings.Contains(string(refreshedHooksRaw), `"PostCompact"`) {
 			t.Fatalf("stale hooks.json was NOT properly refreshed: %s", refreshedHooksRaw)
+		}
+
+		// Stale PostCompact entry alongside an unrelated custom PostCompact hook MUST strip only the legacy entry.
+		mixedPostCompact := `{"hooks":{"SessionStart":[{"matcher":"^(startup|resume|compact|clear|fork)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":0}]}],"PostCompact":[{"matcher":"^(manual|auto)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":0}]},{"matcher":"manual","hooks":[{"type":"command","command":"echo custom-postcompact-keep"}]}],"PostToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":0}]}]}}`
+		if err := os.WriteFile(hooksJSONPath, []byte(mixedPostCompact), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runProvision(t, fakeHome, fleetJSON, cliRoot); err != nil {
+			t.Fatalf("refreshing mixed PostCompact hook failed: %v\n%s", err, out)
+		}
+		mixedRefreshedRaw, err := os.ReadFile(hooksJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mixedDoc struct {
+			Hooks map[string][]struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Command string `json:"command"`
+				} `json:"hooks"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal(mixedRefreshedRaw, &mixedDoc); err != nil {
+			t.Fatalf("parse mixed refreshed hooks.json: %v", err)
+		}
+		pcEntries := mixedDoc.Hooks["PostCompact"]
+		if len(pcEntries) != 1 || len(pcEntries[0].Hooks) != 1 || pcEntries[0].Hooks[0].Command != "echo custom-postcompact-keep" {
+			t.Fatalf("expected only unrelated custom PostCompact hook to survive, got: %s", mixedRefreshedRaw)
 		}
 
 		// P1-6 (R2): JSON boolean `false` MUST NOT be accepted as integer 0 (Python bool subclass of int trap!).
 		// 1) Existing hooks.json with `"additionalContextLimit": false` MUST be refreshed to integer `0`.
-		boolFalseHooks := `{"hooks":{"SessionStart":[{"matcher":"^(startup|resume|compact|clear|fork)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}],"PostCompact":[{"matcher":"^(manual|auto)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}],"PostToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}]}}`
+		boolFalseHooks := `{"hooks":{"SessionStart":[{"matcher":"^(startup|resume|compact|clear|fork)$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}],"PostToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","command":"python3 -I ` + hookScriptPath + `","timeout":15,"additionalContextLimit":false}]}]}}`
 		if err := os.WriteFile(hooksJSONPath, []byte(boolFalseHooks), 0600); err != nil {
 			t.Fatal(err)
 		}
