@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Canonical Darkfactory pi-codex wrapper (~/.agents/bin/pi-codex).
 # Runs non-persistent single-shot Codex/OpenAI seats via `pi --no-session --print`
-# with explicit model validation, cwd handling, tool constraints, stdin/prompt
-# support, and clean exit-code propagation.
+# (or native interactive Pi TUI with `--interactive`) with explicit model validation,
+# cwd handling, tool constraints, optional OS-level `--sandbox bwrap-ro` isolation,
+# stdin/prompt support, and clean exit-code propagation.
 
-VERSION="df3-pi-codex 1.0.0"
+VERSION="df3-pi-codex 1.1.0"
 DEFAULT_MODEL="${PI_CODEX_MODEL:-openai/gpt-6.3-astra}"
 MODEL="${DEFAULT_MODEL}"
 THINKING=""
@@ -14,11 +15,14 @@ CWD_DIR=""
 TOOLS=""
 TOOLS_EXPLICIT=0
 READ_ONLY=0
+SANDBOX_MODE=""
+INTERACTIVE=0
 NO_TOOLS=0
 OUTPUT_MODE="text"
 SYSTEM_PROMPT=""
 APPEND_SYSTEM_PROMPTS=()
 AGENT_DIR=""
+RO_BIND_EXTRAS=()
 OFFLINE=0
 DRY_RUN=0
 PROMPT_ARGS=()
@@ -27,17 +31,21 @@ usage() {
   cat <<'EOF'
 Usage: pi-codex [options] [--] [prompt...]
 
-Canonical non-persistent Codex wrapper backed by `pi --no-session --print`.
+Canonical non-persistent Codex wrapper backed by `pi --no-session` (`--print` by default,
+or native interactive Pi TUI when `--interactive` is set).
 Reads prompt from positional arguments or from stdin when piped.
 
 Options:
   --model <id>                   Model ID (default: openai/gpt-6.3-astra; bare IDs get openai/ prefix)
   --thinking, --effort <level>   Thinking level: off|minimal|low|medium|high|xhigh|max (persistent -> xhigh)
-  --cwd <dir>                    Working directory for the pi invocation
+  --cwd <dir>                    Working directory for the pi invocation (required absolute dir for bwrap-ro)
   --read-only                    Restrict tools to read-only inspection (read,grep,find,ls)
+  --sandbox <read-only|bwrap-ro> Sandbox mode: read-only (tool-only) or bwrap-ro (Linux bwrap --ro-bind)
+  --ro-bind-extra <file>         Additional absolute regular file to mount RO in bwrap-ro (repeatable)
+  --interactive                  Run native interactive Pi TUI (omit --print and --mode)
   --tools, -t <list>             Explicit comma-separated pi tool allowlist (e.g. read,bash,grep,find,ls)
   --no-tools                     Disable all tools (pure text completion)
-  --mode <text|json>             Output mode (default: text)
+  --mode <text|json>             Output mode for --print runs (default: text)
   --system-prompt <text>         Override system prompt
   --append-system-prompt <text>  Append text/file to system prompt (repeatable)
   --agent-dir <dir>              Override pi agent config directory (~/.pi/agent)
@@ -70,16 +78,25 @@ while [ "$#" -gt 0 ]; do
     --sandbox)
       [ "$#" -ge 2 ] || { echo "pi-codex: --sandbox requires a value" >&2; exit 2; }
       case "$2" in
-        read-only) READ_ONLY=1 ;;
+        read-only) READ_ONLY=1; SANDBOX_MODE="read-only" ;;
+        bwrap-ro) SANDBOX_MODE="bwrap-ro" ;;
         *) echo "pi-codex: unsupported --sandbox mode '$2' (use native codex for workspace-write bwrap)" >&2; exit 2 ;;
       esac
       shift 2 ;;
     --sandbox=*)
       case "${1#*=}" in
-        read-only) READ_ONLY=1 ;;
+        read-only) READ_ONLY=1; SANDBOX_MODE="read-only" ;;
+        bwrap-ro) SANDBOX_MODE="bwrap-ro" ;;
         *) echo "pi-codex: unsupported --sandbox mode '${1#*=}' (use native codex for workspace-write bwrap)" >&2; exit 2 ;;
       esac
       shift ;;
+    --ro-bind-extra)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --ro-bind-extra requires a file path" >&2; exit 2; }
+      RO_BIND_EXTRAS+=("$2"); shift 2 ;;
+    --ro-bind-extra=*)
+      RO_BIND_EXTRAS+=("${1#*=}"); shift ;;
+    --interactive)
+      INTERACTIVE=1; shift ;;
     --tools|-t)
       [ "$#" -ge 2 ] || { echo "pi-codex: $1 requires a value" >&2; exit 2; }
       TOOLS="$2"; TOOLS_EXPLICIT=1; shift 2 ;;
@@ -101,6 +118,8 @@ while [ "$#" -gt 0 ]; do
     --agent-dir)
       [ "$#" -ge 2 ] || { echo "pi-codex: --agent-dir requires a directory" >&2; exit 2; }
       AGENT_DIR="$2"; shift 2 ;;
+    --agent-dir=*)
+      AGENT_DIR="${1#*=}"; shift ;;
     --offline)
       OFFLINE=1; shift ;;
     --dry-run)
@@ -198,7 +217,25 @@ if [ "${TOOLS_EXPLICIT}" -eq 1 ]; then
   done
 fi
 
-if [ "${READ_ONLY}" -eq 1 ]; then
+if [ "${SANDBOX_MODE}" = "bwrap-ro" ]; then
+  if [ "${NO_TOOLS}" -eq 0 ]; then
+    if [ "${TOOLS_EXPLICIT}" -eq 0 ]; then
+      TOOLS="read,grep,find,ls,bash"
+    else
+      # Fail closed if any write/edit or unknown tool is requested under --sandbox bwrap-ro.
+      IFS=',' read -r -a _tool_items <<< "${TOOLS}"
+      for _tool in "${_tool_items[@]}"; do
+        case "${_tool}" in
+          read|grep|find|ls|bash) ;;
+          *)
+            echo "pi-codex: --sandbox bwrap-ro forbids tool '${_tool}' (allowed: read,grep,find,ls,bash)" >&2
+            exit 2
+            ;;
+        esac
+      done
+    fi
+  fi
+elif [ "${READ_ONLY}" -eq 1 ]; then
   if [ "${NO_TOOLS}" -eq 0 ]; then
     if [ "${TOOLS_EXPLICIT}" -eq 0 ]; then
       TOOLS="read,grep,find,ls"
@@ -222,11 +259,11 @@ fi
 PROMPT=""
 if [ "${#PROMPT_ARGS[@]}" -gt 0 ]; then
   PROMPT="${PROMPT_ARGS[*]}"
-elif [ ! -t 0 ]; then
+elif [ "${INTERACTIVE}" -eq 0 ] && [ ! -t 0 ]; then
   PROMPT="$(cat)"
 fi
 
-if [ "${DRY_RUN}" -eq 0 ] && [ -z "${PROMPT//[[:space:]]/}" ]; then
+if [ "${DRY_RUN}" -eq 0 ] && [ "${INTERACTIVE}" -eq 0 ] && [ -z "${PROMPT//[[:space:]]/}" ]; then
   echo "pi-codex: missing prompt (supply positional prompt or pipe stdin)" >&2
   exit 2
 fi
@@ -243,12 +280,15 @@ resolve_pi() {
     command -v pi
     return 0
   fi
-  for cand in "${HOME}/.npm-global/bin/pi" "${HOME}/.local/bin/pi" "/usr/local/bin/pi"; do
-    if [ -x "${cand}" ]; then
-      printf '%s\n' "${cand}"
-      return 0
-    fi
-  done
+  # Under bwrap-ro, NEVER fall back to $HOME-relative paths.
+  if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
+    for cand in "${HOME}/.npm-global/bin/pi" "${HOME}/.local/bin/pi" "/usr/local/bin/pi"; do
+      if [ -x "${cand}" ]; then
+        printf '%s\n' "${cand}"
+        return 0
+      fi
+    done
+  fi
   return 1
 }
 
@@ -257,49 +297,565 @@ if ! PI_EXE="$(resolve_pi)"; then
   if [ "${DRY_RUN}" -eq 1 ]; then
     PI_EXE="pi"
   else
-    echo "pi-codex: 'pi' binary not found in PATH or ~/.npm-global/bin/pi" >&2
+    echo "pi-codex: 'pi' binary not found in PI_BIN or PATH" >&2
     exit 127
   fi
 fi
 
-CMD=("${PI_EXE}" "--no-session" "--print" "--mode" "${OUTPUT_MODE}" "--model" "${MODEL}")
-if [ -n "${THINKING}" ]; then
-  CMD+=("--thinking" "${THINKING}")
+build_pi_cmd() {
+  local pi_bin="$1"
+  local agent_dir_override="$2"
+  CMD=("${pi_bin}" "--no-session")
+  if [ "${INTERACTIVE}" -eq 0 ]; then
+    CMD+=("--print" "--mode" "${OUTPUT_MODE}")
+  fi
+  CMD+=("--model" "${MODEL}")
+  if [ -n "${THINKING}" ]; then
+    CMD+=("--thinking" "${THINKING}")
+  fi
+  if [ "${NO_TOOLS}" -eq 1 ]; then
+    CMD+=("--no-tools")
+  elif [ -n "${TOOLS}" ]; then
+    CMD+=("--tools" "${TOOLS}")
+  fi
+  if [ -n "${SYSTEM_PROMPT}" ]; then
+    CMD+=("--system-prompt" "${SYSTEM_PROMPT}")
+  fi
+  if [ "${#APPEND_SYSTEM_PROMPTS[@]}" -gt 0 ]; then
+    for sp in "${APPEND_SYSTEM_PROMPTS[@]}"; do
+      CMD+=("--append-system-prompt" "${sp}")
+    done
+  fi
+  if [ -n "${agent_dir_override}" ]; then
+    CMD+=("--agent-dir" "${agent_dir_override}")
+  fi
+  if [ "${OFFLINE}" -eq 1 ]; then
+    CMD+=("--offline")
+  fi
+  if [ -n "${PROMPT}" ]; then
+    CMD+=("--" "${PROMPT}")
+  fi
+}
+
+if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
+  build_pi_cmd "${PI_EXE}" "${AGENT_DIR}"
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    printf 'cwd=%s\n' "${CWD_DIR:-$PWD}"
+    printf 'argv='
+    printf '%q ' "${CMD[@]}"
+    printf '\n'
+    exit 0
+  fi
+  if [ -n "${CWD_DIR}" ]; then
+    cd "${CWD_DIR}"
+  fi
+  exec "${CMD[@]}"
 fi
-if [ "${NO_TOOLS}" -eq 1 ]; then
-  CMD+=("--no-tools")
-elif [ -n "${TOOLS}" ]; then
-  CMD+=("--tools" "${TOOLS}")
+
+# ==============================================================================
+# --sandbox bwrap-ro: Linux OS-level read-only bubblewrap sandbox
+# ==============================================================================
+
+# 1. Require explicit absolute --cwd <dir>, rejecting /, $HOME, and non-directories.
+if [ -z "${CWD_DIR}" ]; then
+  echo "pi-codex: --sandbox bwrap-ro requires explicit --cwd <abs-dir>" >&2
+  exit 2
 fi
-if [ -n "${SYSTEM_PROMPT}" ]; then
-  CMD+=("--system-prompt" "${SYSTEM_PROMPT}")
+if [[ "${CWD_DIR}" != /* ]]; then
+  echo "pi-codex: --sandbox bwrap-ro requires absolute --cwd path: ${CWD_DIR}" >&2
+  exit 2
 fi
-if [ "${#APPEND_SYSTEM_PROMPTS[@]}" -gt 0 ]; then
-  for sp in "${APPEND_SYSTEM_PROMPTS[@]}"; do
-    CMD+=("--append-system-prompt" "${sp}")
+if [ ! -d "${CWD_DIR}" ]; then
+  echo "pi-codex: --sandbox bwrap-ro --cwd is not a directory: ${CWD_DIR}" >&2
+  exit 2
+fi
+CWD_REAL="$(realpath -e -- "${CWD_DIR}")"
+HOME_REAL=""
+if [ -n "${HOME:-}" ]; then
+  HOME_REAL="$(realpath -m -- "${HOME}")"
+fi
+if [ "${CWD_REAL}" = "/" ] || [ -n "${HOME_REAL}" -a "${CWD_REAL}" = "${HOME_REAL}" ] || [ -n "${HOME:-}" -a "${CWD_REAL}" = "${HOME}" ] || [ ! -d "${CWD_REAL}" ]; then
+  echo "pi-codex: --sandbox bwrap-ro refuses unsafe --cwd '${CWD_REAL}'" >&2
+  exit 2
+fi
+
+# 2. Fail closed if bwrap is absent.
+resolve_bwrap() {
+  if [ -n "${BWRAP_BIN:-}" ]; then
+    if [ -x "${BWRAP_BIN}" ] && [ ! -d "${BWRAP_BIN}" ]; then
+      printf '%s\n' "${BWRAP_BIN}"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v bwrap >/dev/null 2>&1; then
+    command -v bwrap
+    return 0
+  fi
+  return 1
+}
+
+BWRAP_EXE=""
+if ! BWRAP_EXE="$(resolve_bwrap)"; then
+  echo "pi-codex: --sandbox bwrap-ro requires 'bwrap' (bubblewrap) in PATH" >&2
+  exit 127
+fi
+
+# 3. Validate --ro-bind-extra paths strictly before mounting.
+validate_ro_bind_extra() {
+  local raw="$1"
+  if [ -z "${raw}" ] || [[ "${raw}" != /* ]]; then
+    echo "pi-codex: --ro-bind-extra requires an absolute regular file path: '${raw}'" >&2
+    exit 2
+  fi
+  if [[ "${raw}" == *$'\n'* || "${raw}" == *$'\r'* || "${raw}" == */../* || "${raw}" == */.. ]]; then
+    echo "pi-codex: --ro-bind-extra rejects unsafe path: '${raw}'" >&2
+    exit 2
+  fi
+  if [ -L "${raw}" ]; then
+    echo "pi-codex: --ro-bind-extra rejects symlink: '${raw}'" >&2
+    exit 2
+  fi
+  if [ -d "${raw}" ] || [ ! -f "${raw}" ]; then
+    echo "pi-codex: --ro-bind-extra requires an existing regular file: '${raw}'" >&2
+    exit 2
+  fi
+  local real_p
+  real_p="$(realpath -e -- "${raw}")"
+  local candidate base lc_p lc_b
+  for candidate in "${raw}" "${real_p}"; do
+    base="$(basename -- "${candidate}")"
+    lc_p="${candidate,,}"
+    lc_b="${base,,}"
+    if [[ "${lc_p}" == "/etc/shadow" || "${lc_p}" == "/etc/gshadow" || "${lc_p}" == "/etc/hilbert" || "${lc_p}" == /etc/hilbert/* ]]; then
+      echo "pi-codex: --ro-bind-extra forbids sensitive system path: '${raw}'" >&2
+      exit 2
+    fi
+    if [[ "${lc_p}" == */.ssh/* || "${lc_p}" == */.ssh ]]; then
+      echo "pi-codex: --ro-bind-extra forbids .ssh path: '${raw}'" >&2
+      exit 2
+    fi
+    if [[ "${lc_b}" == *.env || "${lc_b}" == ".env" || "${lc_b}" == .env.* ]]; then
+      echo "pi-codex: --ro-bind-extra forbids .env file: '${raw}'" >&2
+      exit 2
+    fi
+    if [[ "${lc_p}" == *token* ]]; then
+      echo "pi-codex: --ro-bind-extra forbids token file: '${raw}'" >&2
+      exit 2
+    fi
+    if [[ "${lc_b}" == "book.db" || "${lc_b}" == book.db-* ]]; then
+      echo "pi-codex: --ro-bind-extra forbids book.db: '${raw}'" >&2
+      exit 2
+    fi
+  done
+}
+
+VALIDATED_EXTRAS=()
+if [ "${#RO_BIND_EXTRAS[@]}" -gt 0 ]; then
+  for _extra in "${RO_BIND_EXTRAS[@]}"; do
+    validate_ro_bind_extra "${_extra}"
+    VALIDATED_EXTRAS+=("${_extra}")
   done
 fi
-if [ -n "${AGENT_DIR}" ]; then
-  CMD+=("--agent-dir" "${AGENT_DIR}")
-fi
-if [ "${OFFLINE}" -eq 1 ]; then
-  CMD+=("--offline")
+
+# 4. Validate DF3_RUN_RECEIPT when set (must be an absolute Unix socket path).
+RECEIPT_SOCKET=""
+if [ -n "${DF3_RUN_RECEIPT:-}" ]; then
+  if [[ "${DF3_RUN_RECEIPT}" != /* ]]; then
+    echo "pi-codex: DF3_RUN_RECEIPT must be an absolute Unix socket path" >&2
+    exit 2
+  fi
+  if [ "${DRY_RUN}" -eq 0 ] && [ ! -S "${DF3_RUN_RECEIPT}" ]; then
+    echo "pi-codex: DF3_RUN_RECEIPT is not a Unix socket: ${DF3_RUN_RECEIPT}" >&2
+    exit 2
+  fi
+  if [ -S "${DF3_RUN_RECEIPT}" ] || [ "${DRY_RUN}" -eq 1 ]; then
+    RECEIPT_SOCKET="${DF3_RUN_RECEIPT}"
+  fi
 fi
 
-if [ -n "${PROMPT}" ]; then
-  CMD+=("--" "${PROMPT}")
+# 5. Stage agent-dir into ephemeral 0700 host temp dir cleaned via trap EXIT INT TERM.
+SRC_AGENT_DIR=""
+if [ -n "${AGENT_DIR}" ]; then
+  if [ ! -d "${AGENT_DIR}" ]; then
+    echo "pi-codex: --agent-dir does not exist: ${AGENT_DIR}" >&2
+    exit 2
+  fi
+  SRC_AGENT_DIR="${AGENT_DIR}"
+elif [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  if [ -d "${PI_CODING_AGENT_DIR}" ]; then
+    SRC_AGENT_DIR="${PI_CODING_AGENT_DIR}"
+  fi
+elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.pi/agent" ]; then
+  SRC_AGENT_DIR="${HOME}/.pi/agent"
 fi
+
+TARGET_PROVIDER="${MODEL%%/*}"
+STAGE_DIR=""
+CHILD_PID=""
+
+cleanup_stage() {
+  local rc=$?
+  if [ -n "${STAGE_DIR}" ] && [ -d "${STAGE_DIR}" ]; then
+    rm -rf -- "${STAGE_DIR}"
+  fi
+  exit "${rc}"
+}
+
+handle_signal() {
+  local sig="$1"
+  if [ -n "${CHILD_PID}" ]; then
+    kill -"${sig}" "${CHILD_PID}" 2>/dev/null || true
+    wait "${CHILD_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${STAGE_DIR}" ] && [ -d "${STAGE_DIR}" ]; then
+    rm -rf -- "${STAGE_DIR}"
+  fi
+  if [ "${sig}" = "INT" ]; then
+    exit 130
+  fi
+  exit 143
+}
+
+trap cleanup_stage EXIT
+trap 'handle_signal INT' INT
+trap 'handle_signal TERM' TERM
+
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-codex-stage.XXXXXX")"
+chmod 0700 "${STAGE_DIR}"
+
+if [ -n "${SRC_AGENT_DIR}" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "pi-codex: python3 is required to validate staged agent-dir configs under --sandbox bwrap-ro" >&2
+    exit 127
+  fi
+  python3 - "${SRC_AGENT_DIR}" "${STAGE_DIR}" "${TARGET_PROVIDER}" <<'PYEOF'
+import json
+import os
+import stat
+import sys
+
+src_dir, dst_dir, target_provider = sys.argv[1], sys.argv[2], sys.argv[3]
+MAX_BYTES = 256 * 1024
+FORBIDDEN_KEYS = {"hooks", "mcpservers", "command", "shell", "extensions", "preload"}
+
+def check_forbidden(obj, filename):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in FORBIDDEN_KEYS:
+                sys.stderr.write(
+                    f"pi-codex: refused forbidden key {k!r} in staged {filename}\n"
+                )
+                sys.exit(2)
+            check_forbidden(v, filename)
+    elif isinstance(obj, list):
+        for item in obj:
+            check_forbidden(item, filename)
+
+def read_regular_json(path, filename):
+    try:
+        st = os.stat(path)  # follows symlinks (dereference)
+    except OSError as e:
+        sys.stderr.write(f"pi-codex: cannot read staged {filename}: {e}\n")
+        sys.exit(2)
+    if not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"pi-codex: staged {filename} is not a regular file\n")
+        sys.exit(2)
+    if st.st_size > MAX_BYTES:
+        sys.stderr.write(
+            f"pi-codex: staged {filename} exceeds 256 KiB limit ({st.st_size} bytes)\n"
+        )
+        sys.exit(2)
+    with open(path, "rb") as f:
+        raw = f.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        sys.stderr.write(f"pi-codex: staged {filename} exceeds 256 KiB limit\n")
+        sys.exit(2)
+    try:
+        text = raw.decode("utf-8")
+        data = json.loads(text)
+    except Exception as e:
+        sys.stderr.write(f"pi-codex: invalid JSON in staged {filename}: {e}\n")
+        sys.exit(2)
+    return data
+
+def write_json_0600(dst_path, data):
+    encoded = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, encoded)
+    finally:
+        os.close(fd)
+
+for cfg_name in ("settings.json", "models-store.json", "models.json"):
+    p = os.path.join(src_dir, cfg_name)
+    if os.path.lexists(p):
+        data = read_regular_json(p, cfg_name)
+        check_forbidden(data, cfg_name)
+        write_json_0600(os.path.join(dst_dir, cfg_name), data)
+
+auth_p = os.path.join(src_dir, "auth.json")
+if os.path.lexists(auth_p):
+    auth_data = read_regular_json(auth_p, "auth.json")
+    if not isinstance(auth_data, dict):
+        sys.stderr.write("pi-codex: staged auth.json must be a JSON object\n")
+        sys.exit(2)
+    filtered = {}
+    if target_provider in auth_data:
+        filtered[target_provider] = auth_data[target_provider]
+    write_json_0600(os.path.join(dst_dir, "auth.json"), filtered)
+PYEOF
+fi
+
+# 6. Build bwrap mount arguments (deduplicated RO mounts).
+BWRAP_CMD=(
+  "${BWRAP_EXE}"
+  --die-with-parent
+  --new-session
+  --unshare-ipc
+  --unshare-pid
+  --unshare-uts
+  --clearenv
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin
+  --symlink usr/lib /lib
+  --symlink usr/lib64 /lib64
+)
+
+# Minimal TLS/DNS files ONLY — never full /etc, /etc/shadow, or /etc/hilbert.
+for _etc_path in /etc/ssl /etc/ca-certificates /etc/resolv.conf /etc/hosts /etc/nsswitch.conf; do
+  if [ -e "${_etc_path}" ]; then
+    BWRAP_CMD+=(--ro-bind "${_etc_path}" "${_etc_path}")
+  fi
+done
+
+# Ephemeral scratch tmpfs MUST be mounted before any /tmp/* bind mounts.
+BWRAP_CMD+=(
+  --proc /proc
+  --dev /dev
+  --tmpfs /tmp
+  --dir /tmp/sandbox-home
+  --dir /tmp/sandbox-home/.cache
+  --dir /tmp/go-cache
+  --dir /tmp/go-tmp
+  --dir /tmp/pi-agent
+)
+
+declare -A _MOUNTED_RO=()
+add_ro_bind() {
+  local src="$1"
+  local dst="${2:-$1}"
+  local key="${src}=>${dst}"
+  if [ -z "${_MOUNTED_RO[$key]+x}" ]; then
+    _MOUNTED_RO[$key]=1
+    BWRAP_CMD+=(--ro-bind "${src}" "${dst}")
+  fi
+}
+
+# Worktree RO + chdir.
+add_ro_bind "${CWD_REAL}" "${CWD_REAL}"
+BWRAP_CMD+=(--chdir "${CWD_REAL}")
+
+# If <cwd-real>/.git is a regular gitdir: file, resolve BOTH worktree gitdir and its commondir.
+if [ -f "${CWD_REAL}/.git" ] && [ ! -L "${CWD_REAL}/.git" ]; then
+  _gitdir_line=""
+  IFS= read -r _gitdir_line < "${CWD_REAL}/.git" || true
+  if [[ "${_gitdir_line}" == gitdir:\ * ]]; then
+    _gitdir_raw="${_gitdir_line#gitdir: }"
+    _gitdir_raw="${_gitdir_raw%$'\r'}"
+    if [[ "${_gitdir_raw}" != /* ]]; then
+      _gitdir_raw="${CWD_REAL}/${_gitdir_raw}"
+    fi
+    if [ -d "${_gitdir_raw}" ]; then
+      _gitdir_real="$(realpath -e -- "${_gitdir_raw}")"
+      add_ro_bind "${_gitdir_real}" "${_gitdir_real}"
+      if [ -f "${_gitdir_real}/commondir" ]; then
+        _commondir_raw=""
+        IFS= read -r _commondir_raw < "${_gitdir_real}/commondir" || true
+        _commondir_raw="${_commondir_raw%$'\r'}"
+        if [ -n "${_commondir_raw}" ]; then
+          if [[ "${_commondir_raw}" != /* ]]; then
+            _commondir_raw="${_gitdir_real}/${_commondir_raw}"
+          fi
+          if [ -d "${_commondir_raw}" ]; then
+            _commondir_real="$(realpath -e -- "${_commondir_raw}")"
+            add_ro_bind "${_commondir_real}" "${_commondir_real}"
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+declare -A _MOUNTED_SYMLINK=()
+add_symlink() {
+  local target="$1"
+  local link_path="$2"
+  if [[ "${link_path}" != /* ]] || [[ "${link_path}" == /usr ]] || [[ "${link_path}" == /usr/* ]]; then
+    return 0
+  fi
+  if [ "${link_path}" = "${CWD_REAL}" ] || [[ "${link_path}" == "${CWD_REAL}"/* ]]; then
+    return 0
+  fi
+  local key="${link_path}"
+  if [ -z "${_MOUNTED_SYMLINK[$key]+x}" ]; then
+    _MOUNTED_SYMLINK[$key]=1
+    BWRAP_CMD+=(--symlink "${target}" "${link_path}")
+  fi
+}
+
+# Mount realpath binaries outside /usr RO (resolved from PI_BIN / PATH / $0, never $HOME-relative).
+mount_binary_ro() {
+  local bin_path="$1"
+  [ -n "${bin_path}" ] && [ -e "${bin_path}" ] || return 0
+  local bin_real pkg_dir=""
+  bin_real="$(realpath -e -- "${bin_path}")"
+  if [[ "${bin_real}" != /usr/* ]]; then
+    # If this is a Node package entry under .../node_modules/<pkg>/..., mount its package dir RO.
+    if [[ "${bin_real}" =~ ^(.*/node_modules/(@[^/]+/[^/]+|[^/]+))/ ]]; then
+      pkg_dir="${BASH_REMATCH[1]}"
+      if [ -d "${pkg_dir}" ] && [ "${pkg_dir}" != "/" ] && [ "${pkg_dir}" != "${HOME_REAL}" ]; then
+        add_ro_bind "${pkg_dir}" "${pkg_dir}"
+      else
+        pkg_dir=""
+        add_ro_bind "${bin_real}" "${bin_real}"
+      fi
+    else
+      add_ro_bind "${bin_real}" "${bin_real}"
+    fi
+  fi
+  # Preserve symlink-compatible layout for PATH/PI_BIN entries outside /usr (and intermediate
+  # symlink hops from /usr/* to non-/usr/* paths, e.g. /usr/local/bin/pi -> $HOME/.npm-global/bin/pi -> cli.js).
+  # Using --symlink (never --ro-bind of bin_real over bin_path) ensures Node resolves relative
+  # module imports from the real package directory rather than bin/.
+  if [[ "${bin_path}" == /* ]] && [[ "${bin_path}" != /usr/* ]] && [ "${bin_path}" != "${bin_real}" ]; then
+    if [ -z "${pkg_dir}" ] || [[ "${bin_path}" != "${pkg_dir}"/* ]]; then
+      add_symlink "${bin_real}" "${bin_path}"
+    fi
+  elif [ -L "${bin_path}" ] && [[ "${bin_path}" == /usr/* ]]; then
+    local _cur="${bin_path}" _hop="" _depth=0
+    while [ -L "${_cur}" ] && [[ "${_cur}" == /usr/* ]] && [ "${_depth}" -lt 16 ]; do
+      _hop="$(readlink "${_cur}")"
+      if [[ "${_hop}" != /* ]]; then
+        _hop="$(dirname -- "${_cur}")/${_hop}"
+      fi
+      _cur="$(realpath -m -s -- "${_hop}")"
+      _depth=$((_depth + 1))
+    done
+    if [[ "${_cur}" == /* ]] && [[ "${_cur}" != /usr/* ]] && [ "${_cur}" != "${bin_real}" ]; then
+      if [ -z "${pkg_dir}" ] || [[ "${_cur}" != "${pkg_dir}"/* ]]; then
+        add_symlink "${bin_real}" "${_cur}"
+      fi
+    fi
+  fi
+}
+
+mount_binary_ro "${PI_EXE}"
+for _tool_bin in node dfc df3 git go python3; do
+  if _found="$(command -v "${_tool_bin}" 2>/dev/null)"; then
+    mount_binary_ro "${_found}"
+    # For Go toolchains installed outside /usr, mount GOROOT RO so `go` can find stdlib/tools.
+    if [ "${_tool_bin}" = "go" ]; then
+      _go_real="$(realpath -e -- "${_found}")"
+      if [[ "${_go_real}" != /usr/* ]]; then
+        _go_root="$(dirname "$(dirname "${_go_real}")")"
+        if [ -d "${_go_root}/pkg" ] && [ "${_go_root}" != "/" ] && [ "${_go_root}" != "${HOME_REAL}" ]; then
+          add_ro_bind "${_go_root}" "${_go_root}"
+        fi
+      fi
+    fi
+  fi
+done
+
+# Mount staged agent-dir RO at /tmp/pi-agent-ro (copied into writable /tmp/pi-agent inside tmpfs).
+BWRAP_CMD+=(--ro-bind "${STAGE_DIR}" /tmp/pi-agent-ro)
+
+# Mount validated --ro-bind-extra files RO.
+if [ "${#VALIDATED_EXTRAS[@]}" -gt 0 ]; then
+  for _extra in "${VALIDATED_EXTRAS[@]}"; do
+    add_ro_bind "${_extra}" "${_extra}"
+  done
+fi
+
+# Bind ONLY the exact DF3_RUN_RECEIPT Unix socket when set.
+if [ -n "${RECEIPT_SOCKET}" ]; then
+  BWRAP_CMD+=(--bind "${RECEIPT_SOCKET}" "${RECEIPT_SOCKET}")
+fi
+
+# 7. Strict --clearenv allowlist (Protocol + Git Safety + Sandbox Runtime).
+BWRAP_CMD+=(
+  --setenv HOME /tmp/sandbox-home
+  --setenv XDG_CACHE_HOME /tmp/sandbox-home/.cache
+  --setenv PI_CODING_AGENT_DIR /tmp/pi-agent
+  --setenv GOCACHE /tmp/go-cache
+  --setenv GOTMPDIR /tmp/go-tmp
+  --setenv PYTHONDONTWRITEBYTECODE 1
+  --setenv GIT_TERMINAL_PROMPT 0
+  --setenv GIT_ASKPASS ""
+  --setenv GIT_CONFIG_NOSYSTEM 1
+  --setenv GIT_CONFIG_GLOBAL /dev/null
+  --setenv GIT_NO_REPLACE_OBJECTS 1
+  --setenv PATH "${PATH:-/usr/local/bin:/usr/bin:/bin}"
+  --setenv TERM "${TERM:-xterm-256color}"
+)
+
+for _pass_var in DF3_RUN_ID DF3_RUN_RECEIPT DF3_RUN_PROOF LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
+  if [ -n "${!_pass_var+x}" ]; then
+    BWRAP_CMD+=(--setenv "${_pass_var}" "${!_pass_var}")
+  fi
+done
+
+if [ -n "${GIT_CONFIG_COUNT:-}" ] && [[ "${GIT_CONFIG_COUNT}" =~ ^[0-9]+$ ]] && [ "${GIT_CONFIG_COUNT}" -le 100 ]; then
+  BWRAP_CMD+=(--setenv GIT_CONFIG_COUNT "${GIT_CONFIG_COUNT}")
+  for (( _gi = 0; _gi < GIT_CONFIG_COUNT; _gi++ )); do
+    _gk="GIT_CONFIG_KEY_${_gi}"
+    _gv="GIT_CONFIG_VALUE_${_gi}"
+    if [ -n "${!_gk+x}" ]; then
+      BWRAP_CMD+=(--setenv "${_gk}" "${!_gk}")
+    fi
+    if [ -n "${!_gv+x}" ]; then
+      BWRAP_CMD+=(--setenv "${_gv}" "${!_gv}")
+    fi
+  done
+fi
+
+# Inside the sandbox, agent-dir is always /tmp/pi-agent (never expose host --agent-dir path).
+# Invoke the canonical resolved realpath of PI_EXE so symlinked Node/npm installations
+# (e.g. /usr/local/bin/pi -> $HOME/.npm-global/bin/pi -> .../node_modules/.../cli.js)
+# always execute from their mounted package directory with intact relative imports.
+SANDBOX_AGENT_ARG=""
+if [ -n "${AGENT_DIR}" ]; then
+  SANDBOX_AGENT_ARG="/tmp/pi-agent"
+fi
+PI_EXE_RUN="${PI_EXE}"
+if [ -n "${PI_EXE}" ] && [ -e "${PI_EXE}" ]; then
+  PI_EXE_RUN="$(realpath -e -- "${PI_EXE}")"
+fi
+build_pi_cmd "${PI_EXE_RUN}" "${SANDBOX_AGENT_ARG}"
+
+# Copy RO staged files into writable /tmp/pi-agent inside tmpfs, then exec pi.
+BWRAP_CMD+=(
+  --
+  /bin/sh -c 'mkdir -p -m 0700 /tmp/pi-agent && for f in /tmp/pi-agent-ro/*; do [ -e "$f" ] && cp "$f" /tmp/pi-agent/ && chmod 0600 "/tmp/pi-agent/$(basename "$f")"; done; exec "$@"'
+  _
+  "${CMD[@]}"
+)
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-  printf 'cwd=%s\n' "${CWD_DIR:-$PWD}"
+  printf 'cwd=%s\n' "${CWD_REAL}"
   printf 'argv='
-  printf '%q ' "${CMD[@]}"
+  printf '%q ' "${BWRAP_CMD[@]}"
   printf '\n'
   exit 0
 fi
 
-if [ -n "${CWD_DIR}" ]; then
-  cd "${CWD_DIR}"
-fi
-
-exec "${CMD[@]}"
+# Run bwrap as a child (preserving stdin/TTY via fd 3) so EXIT/INT/TERM traps
+# always clean up STAGE_DIR on both normal exit and SIGTERM/SIGINT.
+exec 3<&0
+"${BWRAP_CMD[@]}" <&3 &
+CHILD_PID=$!
+exec 3<&-
+_rc=0
+wait "${CHILD_PID}" || _rc=$?
+CHILD_PID=""
+exit "${_rc}"

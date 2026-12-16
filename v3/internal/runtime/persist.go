@@ -162,8 +162,17 @@ func buildPiCodexArgv(bin string, j Job, effort, prompt string) []string {
 		"--cwd", j.Tree,
 	}
 	if j.ReadOnly {
-		// Strictly read-only inspection tools ONLY (ZERO bash, edit, write!).
-		argv = append(argv, "--sandbox", "read-only", "--tools", "read,grep,find,ls")
+		if j.Profile == book.ProfileHardened {
+			// Spec §2.2: bwrap-ro is authorized strictly for non-hardened read-only
+			// review roles. Hardened read-only jobs (only reachable under ExternalSandbox)
+			// remain confined to legacy strict read-only tools with no bash and no interactive TUI.
+			argv = append(argv, "--sandbox", "read-only", "--tools", "read,grep,find,ls")
+		} else {
+			// OS-level Linux bwrap --ro-bind sandbox with native interactive Pi TUI and
+			// read-only inspection tools + bash (for git diff and DF3_RUN_RECEIPT exchange;
+			// write/edit remain forbidden fail-closed).
+			argv = append(argv, "--sandbox", "bwrap-ro", "--interactive", "--tools", "read,grep,find,ls,bash")
+		}
 	}
 	argv = append(argv, "--", prompt)
 	return argv

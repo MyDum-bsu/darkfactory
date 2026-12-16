@@ -1,0 +1,924 @@
+//go:build bwrap
+
+package runtime
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func piCodexWrapperPath(t *testing.T) string {
+	t.Helper()
+	wrapper, err := filepath.Abs(filepath.Join("..", "..", "..", "ops", "bin", "pi-codex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(wrapper); err != nil {
+		t.Fatalf("ops/bin/pi-codex missing: %v", err)
+	}
+	return wrapper
+}
+
+// setupRealWorktree creates a real git repo and `git worktree add` checkout under rootDir.
+func setupRealWorktree(t *testing.T, rootDir string) (wtDir, wtGitDir, commonDir, headSHA string) {
+	t.Helper()
+	mainRepo := filepath.Join(rootDir, "repos", "main")
+	if err := os.MkdirAll(mainRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "config", "user.email", "df3-test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "config", "user.name", "Test User"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "hello.txt"), []byte("hello world\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "add", "hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	wtDir = filepath.Join(rootDir, "projects", "wt")
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "worktree", "add", wtDir, "-b", "feat-bwrap"); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := Git(wtDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA = strings.TrimSpace(headSHA)
+
+	// Parse .git file to get exact worktree gitdir and commondir.
+	gitFileRaw, err := os.ReadFile(filepath.Join(wtDir, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(gitFileRaw))
+	if !strings.HasPrefix(line, "gitdir: ") {
+		t.Fatalf("expected gitdir: file in worktree, got %q", line)
+	}
+	wtGitDir = strings.TrimPrefix(line, "gitdir: ")
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(wtDir, wtGitDir)
+	}
+	wtGitDir, err = filepath.EvalSymlinks(wtGitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commonRaw, err := os.ReadFile(filepath.Join(wtGitDir, "commondir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commonRel := strings.TrimSpace(string(commonRaw))
+	commonDir = commonRel
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(wtGitDir, commonRel)
+	}
+	commonDir, err = filepath.EvalSymlinks(commonDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDir, err = filepath.EvalSymlinks(wtDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wtDir, wtGitDir, commonDir, headSHA
+}
+
+func sha256File(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestBwrapRoWorktreeAndGitEROFSAndHomeIsolation(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	fakeHome := t.TempDir()
+	fakeHome, err := filepath.EvalSymlinks(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDir, wtGitDir, commonDir, _ := setupRealWorktree(t, fakeHome)
+
+	// Populate private host files inside fakeHome that MUST NOT be visible in sandbox.
+	for rel, content := range map[string]string{
+		".ssh/id_ed25519":               "ssh-fixture-data\n",
+		".bashrc":                       "export BASHRC_FIXTURE=1\n",
+		".config/df3/fleet-prod.yaml":   "projects: []\n",
+		".local/state/df3-live/book.db": "sqlite-fixture\n",
+	} {
+		full := filepath.Join(fakeHome, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stub PI_BIN outside fakeHome that verifies EROFS, ENOENT, structural listing, git, and clearenv.
+	stubDir := t.TempDir()
+	fakePi := filepath.Join(stubDir, "fake-pi")
+	script := `#!/usr/bin/env python3
+import errno, json, os, subprocess, sys
+
+wt = ` + jsonString(wtDir) + `
+wt_git = ` + jsonString(wtGitDir) + `
+common_git = ` + jsonString(commonDir) + `
+real_home = ` + jsonString(fakeHome) + `
+
+def assert_erofs(path):
+    try:
+        with open(path, "w") as f:
+            f.write("mutated")
+        sys.exit(f"FAIL: write succeeded unexpectedly on {path}")
+    except OSError as e:
+        if e.errno != errno.EROFS:
+            sys.exit(f"FAIL: expected EROFS on {path}, got {e.errno} ({e})")
+
+# 1. Worktree, worktree gitdir, and commondir MUST return EROFS on write.
+assert_erofs(os.path.join(wt, "write-probe.txt"))
+assert_erofs(os.path.join(wt_git, "gitdir-probe.txt"))
+assert_erofs(os.path.join(common_git, "commondir-probe.txt"))
+
+# Git read-only commands MUST succeed inside worktree.
+out = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+if len(out) != 40:
+    sys.exit(f"FAIL: unexpected git HEAD {out!r}")
+subprocess.check_call(["git", "status", "--short"], cwd=wt)
+
+# 2. Private host objects MUST return ENOENT.
+for priv in [
+    os.path.join(real_home, ".ssh"),
+    os.path.join(real_home, ".bashrc"),
+    os.path.join(real_home, ".config", "df3"),
+    os.path.join(real_home, ".local", "state", "df3-live", "book.db"),
+    "/etc/shadow",
+    "/etc/hilbert",
+]:
+    try:
+        os.stat(priv)
+        sys.exit(f"FAIL: private path visible in sandbox: {priv}")
+    except FileNotFoundError:
+        pass
+
+# Listing $REAL_HOME inside sandbox MUST show ONLY structural mount path prefixes.
+entries = sorted(os.listdir(real_home))
+if entries != ["projects", "repos"]:
+    sys.exit(f"FAIL: unexpected entries in REAL_HOME: {entries!r}")
+
+# 3. Verify --clearenv stripped non-allowlisted host vars and set required sandbox/git env.
+for forbidden_env in ["UNLISTED_ENV_A", "UNLISTED_ENV_B", "HOST_ONLY_VAR"]:
+    if forbidden_env in os.environ:
+        sys.exit(f"FAIL: leaked host env var {forbidden_env}")
+
+expected_env = {
+    "HOME": "/tmp/sandbox-home",
+    "XDG_CACHE_HOME": "/tmp/sandbox-home/.cache",
+    "PI_CODING_AGENT_DIR": "/tmp/pi-agent",
+    "GOCACHE": "/tmp/go-cache",
+    "GOTMPDIR": "/tmp/go-tmp",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+}
+for k, want in expected_env.items():
+    got = os.environ.get(k)
+    if got != want:
+        sys.exit(f"FAIL: env {k}={got!r}, want {want!r}")
+
+print("BWRAP_RO_ISOLATION_OK")
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--tools", "read,grep,find,ls,bash",
+		"--", "inspect worktree",
+	)
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + fakeHome,
+		"PI_BIN=" + fakePi,
+		"UNLISTED_ENV_A=stripped-a",
+		"UNLISTED_ENV_B=stripped-b",
+		"HOST_ONLY_VAR=stripped-value",
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bwrap-ro isolation test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "BWRAP_RO_ISOLATION_OK") {
+		t.Fatalf("missing success marker:\n%s", out)
+	}
+}
+
+func TestBwrapRoAgentDirStagingValidationAndExtras(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir := t.TempDir()
+	wtDir, _, _, _ := setupRealWorktree(t, rootDir)
+
+	// Prepare host agent-dir with settings.json, models-store.json, symlinked models.json, and multi-provider auth.json.
+	hostAgentDir := filepath.Join(rootDir, "host-agent")
+	if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkTarget := filepath.Join(rootDir, "models-real.json")
+	if err := os.WriteFile(symlinkTarget, []byte(`{"custom":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlinkTarget, filepath.Join(hostAgentDir, "models.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostAgentDir, "settings.json"), []byte(`{"theme":"dark"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostAgentDir, "models-store.json"), []byte(`{"default":"openai/gpt-6.3-astra"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	authPayload := `{"openai":{"mode":"fixture-openai"},"anthropic":{"mode":"fixture-anthropic"},"google":{"mode":"fixture-google"}}`
+	if err := os.WriteFile(filepath.Join(hostAgentDir, "auth.json"), []byte(authPayload), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid --ro-bind-extra regular file.
+	extraFile := filepath.Join(rootDir, "spec-snapshot.md")
+	if err := os.WriteFile(extraFile, []byte("# Spec Snapshot\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record host agent-dir digests & mtimes before execution.
+	tracked := []string{"settings.json", "models-store.json", "models.json", "auth.json"}
+	beforeHash := map[string]string{}
+	beforeMtime := map[string]time.Time{}
+	for _, name := range tracked {
+		p := filepath.Join(hostAgentDir, name)
+		beforeHash[name] = sha256File(t, p)
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeMtime[name] = st.ModTime()
+	}
+
+	stubDir := t.TempDir()
+	fakePi := filepath.Join(stubDir, "fake-pi")
+	script := `#!/usr/bin/env python3
+import errno, json, os, sys
+
+agent = os.environ["PI_CODING_AGENT_DIR"]
+assert agent == "/tmp/pi-agent", f"unexpected PI_CODING_AGENT_DIR={agent}"
+
+# Verify auth.json strictly filtered to target provider (openai) ONLY.
+with open(os.path.join(agent, "auth.json")) as f:
+    auth = json.load(f)
+if list(auth.keys()) != ["openai"]:
+    sys.exit(f"FAIL: auth.json leaked providers: {list(auth.keys())}")
+
+# Verify symlinked models.json was dereferenced to a regular file.
+models_p = os.path.join(agent, "models.json")
+if os.path.islink(models_p):
+    sys.exit("FAIL: staged models.json is still a symlink")
+with open(models_p) as f:
+    assert json.load(f) == {"custom": True}
+
+# Writable /tmp/pi-agent inside tmpfs succeeds, while /tmp/pi-agent-ro is EROFS.
+with open(os.path.join(agent, "settings.json"), "w") as f:
+    f.write('{"mutated":true}\n')
+with open(os.path.join(agent, "new-state.json"), "w") as f:
+    f.write('{"ephemeral":true}\n')
+try:
+    with open("/tmp/pi-agent-ro/settings.json", "w") as f:
+        f.write("bad")
+    sys.exit("FAIL: /tmp/pi-agent-ro was writable")
+except OSError as e:
+    if e.errno != errno.EROFS:
+        sys.exit(f"FAIL: expected EROFS on /tmp/pi-agent-ro, got {e}")
+
+# Verify --ro-bind-extra file is readable and EROFS on write.
+extra = ` + jsonString(extraFile) + `
+with open(extra) as f:
+    assert "Spec Snapshot" in f.read()
+try:
+    with open(extra, "a") as f:
+        f.write("mut")
+    sys.exit("FAIL: --ro-bind-extra was writable")
+except OSError as e:
+    if e.errno != errno.EROFS:
+        sys.exit(f"FAIL: expected EROFS on --ro-bind-extra, got {e}")
+
+print("STAGING_OK")
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--agent-dir", hostAgentDir,
+		"--ro-bind-extra", extraFile,
+		"--model", "openai/gpt-6.3-astra",
+		"--", "review",
+	)
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + rootDir,
+		"PI_BIN=" + fakePi,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("agent-dir staging test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "STAGING_OK") {
+		t.Fatalf("missing STAGING_OK:\n%s", out)
+	}
+
+	// Verify ZERO host writeback: identical SHA-256 and mtime, and no new-state.json.
+	for _, name := range tracked {
+		p := filepath.Join(hostAgentDir, name)
+		if got := sha256File(t, p); got != beforeHash[name] {
+			t.Fatalf("host %s modified: hash %s != %s", name, got, beforeHash[name])
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.ModTime().Equal(beforeMtime[name]) {
+			t.Fatalf("host %s mtime changed: %v != %v", name, st.ModTime(), beforeMtime[name])
+		}
+	}
+	if _, err := os.Stat(filepath.Join(hostAgentDir, "new-state.json")); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral file leaked to host agent dir: err=%v", err)
+	}
+
+	// Negative staging tests: forbidden keys, oversized config, malformed auth.json.
+	for _, tc := range []struct {
+		name     string
+		fileName string
+		content  string
+	}{
+		{"hooks_key", "settings.json", `{"hooks":{"pre":"id"}}`},
+		{"mcpServers_nested", "settings.json", `{"nested":{"mcpServers":{"x":{}}}}`},
+		{"command_key", "settings.json", `{"command":"sh"}`},
+		{"shell_key", "models-store.json", `{"shell":"/bin/sh"}`},
+		{"extensions_key", "models.json", `{"extensions":["evil.js"]}`},
+		{"preload_key", "settings.json", `{"preload":"evil.js"}`},
+		{"oversized_settings", "settings.json", `{"pad":"` + strings.Repeat("a", 262200) + `"}`},
+		{"malformed_auth", "auth.json", `{not-valid-json`},
+		{"oversized_auth", "auth.json", `{"openai":"` + strings.Repeat("b", 262200) + `"}`},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			badDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(badDir, tc.fileName), []byte(tc.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			c := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", "bwrap-ro",
+				"--cwd", wtDir,
+				"--agent-dir", badDir,
+				"--model", "openai/gpt-6.3-astra",
+				"--", "review",
+			)
+			c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + rootDir, "PI_BIN=" + fakePi}
+			if bOut, err := c.CombinedOutput(); err == nil {
+				t.Fatalf("%s: expected fail-closed rejection, got exit 0:\n%s", tc.name, bOut)
+			}
+		})
+	}
+
+	// Negative tool, cwd, and --ro-bind-extra rejections.
+	badSym := filepath.Join(rootDir, "extra-link.md")
+	if err := os.Symlink(extraFile, badSym); err != nil {
+		t.Fatal(err)
+	}
+	badEnv := filepath.Join(rootDir, "prod.env")
+	if err := os.WriteFile(badEnv, []byte("K=V\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badTokFile := filepath.Join(rootDir, "my_token_file.txt")
+	if err := os.WriteFile(badTokFile, []byte("tok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badBook := filepath.Join(rootDir, "book.db")
+	if err := os.WriteFile(badBook, []byte("db\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badSSHDir := filepath.Join(rootDir, ".ssh")
+	if err := os.MkdirAll(badSSHDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	badSSHFile := filepath.Join(badSSHDir, "id_rsa")
+	if err := os.WriteFile(badSSHFile, []byte("key\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"forbid_write_tool", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--tools", "read,write", "--", "hi"}},
+		{"forbid_edit_tool", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--tools", "edit", "--", "hi"}},
+		{"missing_cwd", []string{"--sandbox", "bwrap-ro", "--", "hi"}},
+		{"root_cwd", []string{"--sandbox", "bwrap-ro", "--cwd", "/", "--", "hi"}},
+		{"home_cwd", []string{"--sandbox", "bwrap-ro", "--cwd", rootDir, "--", "hi"}},
+		{"extra_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", rootDir, "--", "hi"}},
+		{"extra_symlink", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", badSym, "--", "hi"}},
+		{"extra_shadow", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", "/etc/shadow", "--", "hi"}},
+		{"extra_ssh", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", badSSHFile, "--", "hi"}},
+		{"extra_env", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", badEnv, "--", "hi"}},
+		{"extra_token", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", badTokFile, "--", "hi"}},
+		{"extra_bookdb", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", badBook, "--", "hi"}},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			c := exec.CommandContext(t.Context(), wrapper, tc.args...)
+			c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + rootDir, "PI_BIN=" + fakePi}
+			if bOut, err := c.CombinedOutput(); err == nil {
+				t.Fatalf("%s: expected fail-closed rejection, got exit 0:\n%s", tc.name, bOut)
+			}
+		})
+	}
+}
+
+func TestBwrapRoReceiptSocketContextAndVerdict(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir := t.TempDir()
+	wtDir, _, _, headSHA := setupRealWorktree(t, rootDir)
+
+	// Build real df3 binary into a temp bin dir so `df3 context` and `df3 verdict`
+	// execute genuine runtime.Send over DF3_RUN_RECEIPT inside the bwrap sandbox.
+	binDir := t.TempDir()
+	df3Bin := filepath.Join(binDir, "df3")
+	v3Dir, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", df3Bin, "./cmd/df3")
+	buildCmd.Dir = v3Dir
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build df3 helper: %v\n%s", err, out)
+	}
+
+	// Open real runtime mailbox for a critic job pinned to wtDir.
+	g, j := cliJob(t, Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, "critic")
+	j.Tree = wtDir
+	j.Branch = "feat-bwrap"
+	j.SHA = headSHA
+	j.Main = headSHA
+	m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), ticket{Job: j, Nonce: rand.Text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.stop()
+
+	stubDir := t.TempDir()
+	fakePi := filepath.Join(stubDir, "fake-pi")
+	piScript := `#!/usr/bin/env bash
+set -euo pipefail
+ctx="$(df3 context --run "${DF3_RUN_ID}")"
+printf '%s\n' "${ctx}" | grep -q "\"ID\": \"${DF3_RUN_ID}\""
+df3 verdict --run "${DF3_RUN_ID}" --verdict APPROVE
+echo "RECEIPT_OK"
+`
+	if err := os.WriteFile(fakePi, []byte(piScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--", "review",
+	)
+	cmd.Env = []string{
+		"PATH=" + binDir + ":/usr/bin:/bin",
+		"HOME=" + rootDir,
+		"PI_BIN=" + fakePi,
+		"DF3_RUN_ID=" + j.ID,
+		"DF3_RUN_RECEIPT=" + m.Addr().String(),
+		"DF3_RUN_PROOF=" + m.key,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bwrap-ro receipt exchange failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "RECEIPT_OK") {
+		t.Fatalf("missing RECEIPT_OK:\n%s", out)
+	}
+	select {
+	case res := <-m.accepted:
+		if res.ID != j.ID || res.Verdict != "APPROVE" {
+			t.Fatalf("unexpected receipt result: %+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for accepted verdict receipt")
+	}
+
+	// Negative: wrong DF3_RUN_PROOF and wrong DF3_RUN_ID MUST fail closed!
+	m2, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID+"-neg"), ticket{Job: j, Nonce: rand.Text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.stop()
+
+	for _, tc := range []struct {
+		name  string
+		runID string
+		proof string
+	}{
+		{"wrong_proof", j.ID, "tampered-proof-key"},
+		{"wrong_run_id", "df3-wrong-id", m2.key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", "bwrap-ro",
+				"--cwd", wtDir,
+				"--model", "openai/gpt-6.3-astra",
+				"--", "review",
+			)
+			c.Env = []string{
+				"PATH=" + binDir + ":/usr/bin:/bin",
+				"HOME=" + rootDir,
+				"PI_BIN=" + fakePi,
+				"DF3_RUN_ID=" + tc.runID,
+				"DF3_RUN_RECEIPT=" + m2.Addr().String(),
+				"DF3_RUN_PROOF=" + tc.proof,
+			}
+			if bOut, err := c.CombinedOutput(); err == nil {
+				t.Fatalf("%s: expected receipt auth rejection, got exit 0:\n%s", tc.name, bOut)
+			}
+			select {
+			case res := <-m2.accepted:
+				t.Fatalf("%s: mailbox accepted unauthorized verdict: %+v", tc.name, res)
+			default:
+			}
+		})
+	}
+}
+
+func TestBwrapRoTempCleanupOnExitAndSIGTERM(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir := t.TempDir()
+	wtDir, _, _, _ := setupRealWorktree(t, rootDir)
+
+	stageParent := t.TempDir()
+	stubDir := t.TempDir()
+
+	// 1. Normal exit cleanup.
+	fastPi := filepath.Join(stubDir, "fast-pi")
+	if err := os.WriteFile(fastPi, []byte("#!/usr/bin/env bash\necho DONE\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--", "hi",
+	)
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + rootDir,
+		"TMPDIR=" + stageParent,
+		"PI_BIN=" + fastPi,
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("normal exit test failed: %v\n%s", err, out)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(stageParent, "pi-codex-stage.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("staging dirs left behind after normal exit: %v", leftovers)
+	}
+
+	// 2. SIGTERM cleanup.
+	slowPi := filepath.Join(stubDir, "slow-pi")
+	if err := os.WriteFile(slowPi, []byte("#!/usr/bin/env bash\nsleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	sigCmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--", "hi",
+	)
+	sigCmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + rootDir,
+		"TMPDIR=" + stageParent,
+		"PI_BIN=" + slowPi,
+	}
+	if err := sigCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	foundStage := false
+	for time.Now().Before(deadline) {
+		matches, _ := filepath.Glob(filepath.Join(stageParent, "pi-codex-stage.*"))
+		if len(matches) > 0 {
+			foundStage = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !foundStage {
+		_ = sigCmd.Process.Kill()
+		_ = sigCmd.Wait()
+		t.Fatal("never observed ephemeral staging dir before SIGTERM")
+	}
+
+	if err := sigCmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("failed to send SIGTERM: %v", err)
+	}
+	_ = sigCmd.Wait()
+
+	leftovers, err = filepath.Glob(filepath.Join(stageParent, "pi-codex-stage.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("staging dirs left behind after SIGTERM: %v", leftovers)
+	}
+}
+
+func TestBwrapRoMissingBwrapFailClosedAndInteractiveFlag(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir := t.TempDir()
+	wtDir, _, _, _ := setupRealWorktree(t, rootDir)
+
+	stubDir := t.TempDir()
+	echoPi := filepath.Join(stubDir, "echo-pi")
+	if err := os.WriteFile(echoPi, []byte("#!/usr/bin/env bash\nprintf 'ARG=%s\\n' \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing bwrap MUST fail closed (both via BWRAP_BIN and via bwrap-less PATH).
+	emptyBin := t.TempDir()
+	// Provide basic coreutils symlinks except bwrap so bash reaches resolve_bwrap cleanly.
+	for _, tool := range []string{"bash", "realpath", "basename", "dirname", "mktemp", "chmod", "rm"} {
+		if p, err := exec.LookPath(tool); err == nil {
+			_ = os.Symlink(p, filepath.Join(emptyBin, tool))
+		}
+	}
+	noBwrapCmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--", "hi",
+	)
+	noBwrapCmd.Env = []string{
+		"PATH=" + emptyBin,
+		"HOME=" + rootDir,
+		"PI_BIN=" + echoPi,
+	}
+	if out, err := noBwrapCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "bwrap") {
+		t.Fatalf("expected missing bwrap fail-closed error, got err=%v out=%s", err, out)
+	}
+
+	// 2. --interactive omits --print and --mode in launched pi argv inside bwrap-ro.
+	interCmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--interactive",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--tools", "read,grep,find,ls,bash",
+		"--", "review interactively",
+	)
+	interCmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + rootDir,
+		"PI_BIN=" + echoPi,
+	}
+	interOut, err := interCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bwrap-ro --interactive failed: %v\n%s", err, interOut)
+	}
+	interLines := strings.Split(strings.TrimSpace(string(interOut)), "\n")
+	for _, want := range []string{
+		"ARG=--no-session",
+		"ARG=--model",
+		"ARG=openai/gpt-6.3-astra",
+		"ARG=--tools",
+		"ARG=read,grep,find,ls,bash",
+		"ARG=review interactively",
+	} {
+		if !slices.Contains(interLines, want) {
+			t.Errorf("--interactive pi argv missing %q:\n%s", want, interOut)
+		}
+	}
+	for _, forbidden := range []string{"ARG=--print", "ARG=--mode"} {
+		if slices.Contains(interLines, forbidden) {
+			t.Errorf("--interactive pi argv must omit %q:\n%s", forbidden, interOut)
+		}
+	}
+
+	// 3. Without --interactive, --print and --mode remain present.
+	printCmd := exec.CommandContext(t.Context(), wrapper,
+		"--sandbox", "bwrap-ro",
+		"--cwd", wtDir,
+		"--model", "openai/gpt-6.3-astra",
+		"--", "review batch",
+	)
+	printCmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + rootDir,
+		"PI_BIN=" + echoPi,
+	}
+	printOut, err := printCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bwrap-ro non-interactive failed: %v\n%s", err, printOut)
+	}
+	printLines := strings.Split(strings.TrimSpace(string(printOut)), "\n")
+	if !slices.Contains(printLines, "ARG=--print") || !slices.Contains(printLines, "ARG=--mode") {
+		t.Fatalf("non-interactive pi argv must keep --print and --mode:\n%s", printOut)
+	}
+}
+
+func TestBwrapRoSymlinkedNodePiAndProductionChain(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir := t.TempDir()
+	wtDir, _, _, _ := setupRealWorktree(t, rootDir)
+
+	// 1. Fake Node ESM package with relative imports behind a multi-hop symlink chain:
+	//    <stub>/local-bin/pi -> <stub>/npm-global/bin/pi -> ../lib/node_modules/@fake-scope/pi-agent/dist/cli.mjs
+	stubRoot := t.TempDir()
+	stubRoot, err := filepath.EvalSymlinks(stubRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgDist := filepath.Join(stubRoot, "npm-global", "lib", "node_modules", "@fake-scope", "pi-agent", "dist")
+	if err := os.MkdirAll(pkgDist, 0755); err != nil {
+		t.Fatal(err)
+	}
+	helperJS := filepath.Join(pkgDist, "helper.mjs")
+	if err := os.WriteFile(helperJS, []byte("export const MARKER = 'FAKE_PI_MODULE_OK';\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	npmBinDir := filepath.Join(stubRoot, "npm-global", "bin")
+	if err := os.MkdirAll(npmBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	npmBinPi := filepath.Join(npmBinDir, "pi")
+	if err := os.Symlink("../lib/node_modules/@fake-scope/pi-agent/dist/cli.mjs", npmBinPi); err != nil {
+		t.Fatal(err)
+	}
+	localBinDir := filepath.Join(stubRoot, "local-bin")
+	if err := os.MkdirAll(localBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	localBinPi := filepath.Join(localBinDir, "pi")
+	if err := os.Symlink(npmBinPi, localBinPi); err != nil {
+		t.Fatal(err)
+	}
+	cliJS := filepath.Join(pkgDist, "cli.mjs")
+	cliSrc := `#!/usr/bin/env node
+import fs from 'node:fs';
+import { MARKER } from './helper.mjs';
+const linkPath = ` + jsonString(localBinPi) + `;
+const expectedReal = ` + jsonString(cliJS) + `;
+if (!fs.lstatSync(linkPath).isSymbolicLink()) {
+  console.error('FAIL: link path was flattened to non-symlink:', linkPath);
+  process.exit(1);
+}
+if (fs.realpathSync(linkPath) !== expectedReal) {
+  console.error('FAIL: link realpath mismatch:', fs.realpathSync(linkPath));
+  process.exit(1);
+}
+console.log(MARKER);
+`
+	if err := os.WriteFile(cliJS, []byte(cliSrc), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest 1a: PI_BIN points to the outer symlink.
+	t.Run("fake_node_pi_bin_symlink", func(t *testing.T) {
+		c := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		c.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + localBinPi,
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("symlinked Node PI_BIN failed inside bwrap-ro: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "FAKE_PI_MODULE_OK") {
+			t.Fatalf("missing FAKE_PI_MODULE_OK:\n%s", out)
+		}
+	})
+
+	// Subtest 1b: PI_BIN unset, resolved via PATH pointing to outer symlink.
+	t.Run("fake_node_path_symlink", func(t *testing.T) {
+		c := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		c.Env = []string{
+			"PATH=" + localBinDir + ":/usr/bin:/bin",
+			"HOME=" + rootDir,
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("symlinked Node PATH pi failed inside bwrap-ro: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "FAKE_PI_MODULE_OK") {
+			t.Fatalf("missing FAKE_PI_MODULE_OK:\n%s", out)
+		}
+	})
+
+	// 2. Regression coverage for the actual host /usr/local/bin/pi symlink chain.
+	t.Run("production_usr_local_bin_pi_chain", func(t *testing.T) {
+		const prodPi = "/usr/local/bin/pi"
+		realPi, err := filepath.EvalSymlinks(prodPi)
+		if err != nil {
+			t.Fatalf("expected production %s to exist and resolve: %v", prodPi, err)
+		}
+		// Dry-run must invoke the resolved canonical realpath, not the dangling symlink.
+		dry := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--dry-run",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		dry.Env = []string{
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"HOME=" + rootDir,
+		}
+		dryOut, err := dry.CombinedOutput()
+		if err != nil {
+			t.Fatalf("dry-run with %s failed: %v\n%s", prodPi, err, dryOut)
+		}
+		if !strings.Contains(string(dryOut), realPi) {
+			t.Fatalf("dry-run argv missing canonical realpath %s:\n%s", realPi, dryOut)
+		}
+
+		// Live execution with --offline and empty agent-dir must launch Node & pi cleanly
+		// inside bwrap-ro (reaching pi's own "No API key" error, never ENOENT / ERR_MODULE_NOT_FOUND).
+		live := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--offline",
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		live.Env = []string{
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"HOME=" + rootDir,
+		}
+		liveOut, _ := live.CombinedOutput()
+		outStr := string(liveOut)
+		for _, broken := range []string{"ENOENT", "No such file or directory", "ERR_MODULE_NOT_FOUND", "not found"} {
+			if strings.Contains(outStr, broken) {
+				t.Fatalf("production %s failed to start inside bwrap-ro (%s):\n%s", prodPi, broken, outStr)
+			}
+		}
+		if !strings.Contains(outStr, "No API key") {
+			t.Fatalf("expected production %s to start and report missing API key in clean sandbox, got:\n%s", prodPi, outStr)
+		}
+	})
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

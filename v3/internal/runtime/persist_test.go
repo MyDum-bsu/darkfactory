@@ -305,7 +305,7 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	missingPiCodex := filepath.Join(fakeBinDir, "missing-pi-codex")
 
 	// 1. Non-hardened single-shot read-only critic under codex_backend="auto" -> routes via pi-codex
-	//    with STRICT --sandbox read-only and read,grep,find,ls ONLY (ZERO bash/edit/write!).
+	//    with OS-level --sandbox bwrap-ro, --interactive Pi TUI, and read,grep,find,ls,bash (ZERO write/edit!).
 	g, critic := cliJob(t, codexSeat, "critic")
 	critic.Effort = "high"
 	critic.Profile = book.ProfileFeature
@@ -324,8 +324,9 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 		"--model openai/gpt-6.3-astra",
 		"--thinking high",
 		"--cwd " + critic.Tree,
-		"--sandbox read-only",
-		"--tools read,grep,find,ls",
+		"--sandbox bwrap-ro",
+		"--interactive",
+		"--tools read,grep,find,ls,bash",
 		"df3 context --run " + critic.ID,
 		"df3 verdict --run " + critic.ID,
 	} {
@@ -337,7 +338,7 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	if toolsIdx < 0 || toolsIdx+1 >= len(l.Argv) {
 		t.Fatalf("missing --tools value in %v", l.Argv)
 	}
-	for _, forbiddenTool := range []string{"bash", "write", "edit", "powershell"} {
+	for _, forbiddenTool := range []string{"write", "edit", "powershell"} {
 		if strings.Contains(l.Argv[toolsIdx+1], forbiddenTool) {
 			t.Fatalf("read-only pi-codex critic must NEVER allow %q tool: %v", forbiddenTool, l.Argv)
 		}
@@ -374,6 +375,42 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	forcedHardenedCritic.CodexBackend = CodexBackendPi
 	if _, err := newLaunch(forcedHardenedCritic, *g.Interactive); err == nil {
 		t.Fatal("explicit job CodexBackend=pi on hardened critic without external sandbox must fail closed")
+	}
+
+	// 2b. Hardened read-only critic WITH external_sandbox=true may use pi-codex,
+	//     but MUST NEVER receive --sandbox bwrap-ro, --interactive, or bash (spec §2.2):
+	//     it stays strictly on legacy --sandbox read-only --tools read,grep,find,ls.
+	for _, cfgBackend := range []string{CodexBackendAuto, CodexBackendPi} {
+		cfgHardExt := *g.Interactive
+		cfgHardExt.ExternalSandbox = true
+		cfgHardExt.Machine = "oci-worker"
+		cfgHardExt.CodexBackend = cfgBackend
+		hlExt, err := newLaunch(hardenedCritic, cfgHardExt)
+		if err != nil {
+			t.Fatalf("hardened critic with external_sandbox=true (%s) failed: %v", cfgBackend, err)
+		}
+		if hlExt.Mode != CodexModePi || hlExt.Argv[0] != fakePiCodex {
+			t.Fatalf("hardened critic with external_sandbox=true (%s) expected pi-codex, got mode=%q argv=%v", cfgBackend, hlExt.Mode, hlExt.Argv)
+		}
+		hlJoined := strings.Join(hlExt.Argv, " ")
+		for _, want := range []string{
+			"--sandbox read-only",
+			"--tools read,grep,find,ls",
+		} {
+			if !strings.Contains(hlJoined, want) {
+				t.Errorf("hardened critic with external_sandbox=true (%s) missing %q: %v", cfgBackend, want, hlExt.Argv)
+			}
+		}
+		if slices.Contains(hlExt.Argv, "bwrap-ro") || slices.Contains(hlExt.Argv, "--interactive") {
+			t.Fatalf("hardened critic with external_sandbox=true (%s) must NEVER use bwrap-ro or --interactive: %v", cfgBackend, hlExt.Argv)
+		}
+		hToolsIdx := slices.Index(hlExt.Argv, "--tools")
+		if hToolsIdx < 0 || hToolsIdx+1 >= len(hlExt.Argv) || hlExt.Argv[hToolsIdx+1] != "read,grep,find,ls" {
+			t.Fatalf("hardened critic with external_sandbox=true (%s) must restrict --tools to read,grep,find,ls ONLY: %v", cfgBackend, hlExt.Argv)
+		}
+		if strings.Contains(hlExt.Argv[hToolsIdx+1], "bash") {
+			t.Fatalf("hardened critic with external_sandbox=true (%s) must NEVER allow bash: %v", cfgBackend, hlExt.Argv)
+		}
 	}
 
 	// 3. Quick worker needing writes WITHOUT external_sandbox MUST stay on native codex + bwrap!
