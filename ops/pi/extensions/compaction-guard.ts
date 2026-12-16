@@ -254,6 +254,7 @@ function safePath(path: string): boolean {
 }
 
 function activeSkills(pi: ExtensionAPI, ctx: ExtensionContext, candidates: string[]): string[] {
+  if (!candidates.length) return [];
   const project = projectRoot(ctx);
   const roots = skillRoots(project);
   const registered = new Set(pi.getCommands()
@@ -289,10 +290,10 @@ function pointers(skills: string[], documents: string[]): string {
   return lines.join("\n");
 }
 
-function boundary(data: Checkpoint, timestamp: string) {
-  // Session files may have been hand-edited. Never replay a saved text body.
-  const skills = data.skills.slice(0, MAX_SKILLS).filter(path =>
-    typeof path === "string" && isAbsolute(path) && path.endsWith(".md") && safePath(path));
+function boundary(pi: ExtensionAPI, ctx: ExtensionContext, data: Checkpoint, timestamp: string) {
+  // Session files can be edited and links retargeted between projections.
+  const saved = data.skills.slice(0, MAX_SKILLS).filter(path => typeof path === "string" && isAbsolute(path));
+  const skills = activeSkills(pi, ctx, saved);
   const documents = data.documents.slice(0, MAX_POINTERS_PER_DIR * DOCUMENT_DIRS.length).filter(path =>
     typeof path === "string" && safePath(path) && DOCUMENT_DIRS.includes(dirname(path)) && path.endsWith(".md"));
   return {
@@ -310,7 +311,7 @@ function boundary(data: Checkpoint, timestamp: string) {
   };
 }
 
-function markContext({ messages }: ContextEvent, ctx: ExtensionContext) {
+function markContext(pi: ExtensionAPI, { messages }: ContextEvent, ctx: ExtensionContext) {
   if (!messages.some(m => m.role === "compactionSummary")) return;
   // Pi projects the latest summary first, then the kept tail, then new entries.
   // Count the actual visible messages (including context edits). Earlier guard
@@ -325,7 +326,7 @@ function markContext({ messages }: ContextEvent, ctx: ExtensionContext) {
       const result = messages.filter(m => m.role !== "custom" || m.customType !== GUARD);
       // Preserve tool-call/result adjacency if another extension edited context.
       while (result[position]?.role === "toolResult") position++;
-      result.splice(position, 0, boundary(entry.data, entry.timestamp));
+      result.splice(position, 0, boundary(pi, ctx, entry.data, entry.timestamp));
       return { messages: result };
     }
     for (const message of contribution) {
@@ -392,7 +393,7 @@ export default function compactionGuard(pi: ExtensionAPI) {
       documents: activeDocuments(projectRoot(ctx)),
     });
   });
-  pi.on("context", markContext);
+  pi.on("context", (event, ctx) => markContext(pi, event, ctx));
   pi.registerCommand("handoff", {
     description: "Save active paths and an optional next step in .tmp/handoff",
     handler: async (args, ctx) => writeHandoff(pi, ctx, args),

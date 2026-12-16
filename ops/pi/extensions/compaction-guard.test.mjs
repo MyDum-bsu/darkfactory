@@ -192,6 +192,30 @@ test("skill links require a trusted destination, paths and marker size are bound
   assert.ok(Buffer.byteLength(msg.content) < 8192);
 });
 
+test("reprojecting a checkpoint drops a retargeted skill link without another compaction", t => {
+  const f = fixture(t);
+  const stable = file(join(f.agent, "skills/stable/SKILL.md"));
+  const allowed = file(join(f.home, "catalog/review/SKILL.md"));
+  const outside = file(join(f.home, "catalog-old/review/SKILL.md"));
+  const alias = join(f.agent, "skills/review");
+  const path = join(alias, "SKILL.md");
+  symlinkSync(dirname(allowed), alias);
+  f.registered.push({ source: "skill", sourceInfo: { path } });
+  file(join(f.root, "docs/plans/current.md"));
+  f.before([stable, path]);
+  const marker = f.compact();
+  assert.deepEqual(marker.details.skills, [path, stable]);
+  assert.ok(marker.content.includes(path));
+
+  rmSync(alias);
+  symlinkSync(dirname(outside), alias);
+  const replay = f.context([{ role: "compactionSummary", summary: "earlier" }, marker]).at(-1);
+  assert.deepEqual(replay.details.skills, [stable]);
+  assert.ok(!replay.content.includes(path) && !replay.content.includes(outside));
+  assert.ok(replay.content.includes(stable) && replay.content.includes("docs/plans/current.md"));
+  assert.deepEqual(f.saved[0].data.skills, [path, stable]);
+});
+
 test("ordinary reads and old summaries cannot crowd out current skills or reintroduce erased inputs", t => {
   const f = fixture(t);
   const erased = file(join(f.agent, "skills/erased/SKILL.md"));

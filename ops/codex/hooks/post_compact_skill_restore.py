@@ -7,10 +7,9 @@ custom Darkfactory Codex configuration:
   does not accept additionalContext in the CLI. Direct invocations with that
   event name remain supported for compatibility with older callers.
 - Set additionalContextLimit to 0 and enforce a 128 KiB output cap here.
-- Enforces strict trusted skill roots (HOME/.agents/skills, HOME/.codex/skills,
-  CODEX_HOME/skills, <repo>/.agents/skills, <repo>/.codex/skills). Links below
-  those roots may resolve into the trusted catalog only. All actual reads
-  still walk every component with O_NOFOLLOW.
+- Skill aliases may resolve into verified user-global skill roots and trusted
+  catalogs. Project roots allow activation only. Reference links are limited
+  to catalogs. All actual reads still walk every component with O_NOFOLLOW.
 - Lists bounded, active project document paths without injecting their bodies.
 - Requires verified 64-hex SHA-256 digests on every activation receipt and
   manifest entry, and confirms receipt provenance against a standalone
@@ -480,7 +479,7 @@ def active_project_pointers(cwd: Path | None) -> list[str]:
 
 
 def trusted_skill_roots(cwd: Path | None = None) -> list[Path]:
-    """Catalog roots are link destinations only, never additional activation roots."""
+    """Return verified user-global roots, plus project activation roots only with a cwd."""
     home = Path.home()
     candidates: list[Path] = [
         home / ".agents" / "skills",
@@ -552,7 +551,7 @@ def _validate_skill_file(path: Path) -> None:
         raise SkillDenied("unsupported skill file extension")
 
 
-def trusted_skill_file(path: Path, roots: list[Path]) -> Path:
+def trusted_skill_file(path: Path, roots: list[Path], *, allowed_link_roots: list[Path]) -> Path:
     """Check the logical path first. Only the checked real path may be opened."""
     _validate_skill_file(path)
     if not any(root in path.parents for root in roots):
@@ -563,9 +562,14 @@ def trusted_skill_file(path: Path, roots: list[Path]) -> Path:
         raise SkillDenied("symlink or unavailable skill file") from exc
     if real != path:
         _validate_skill_file(real)
-        if not any(root in real.parents for root in trusted_catalog_roots()):
-            raise SkillDenied("symlink or invalid parent component outside trusted catalog")
+        if not any(root in real.parents for root in allowed_link_roots):
+            raise SkillDenied("symlink or invalid parent component outside allowed link roots")
     return real
+
+
+def trusted_activation_file(path: Path, roots: list[Path]) -> Path:
+    # Exclude project roots from link destinations even when they allow activation.
+    return trusted_skill_file(path, roots, allowed_link_roots=trusted_skill_roots() + trusted_catalog_roots())
 
 
 def extract_reference_names(text: str) -> list[str]:
@@ -583,13 +587,15 @@ def load_direct_references(skill_path: Path, body_bytes: bytes) -> str:
     if not names:
         return ""
     parent_dir = skill_path.parent
+    catalogs = trusted_catalog_roots()
     parts: list[str] = []
     total = len(body_bytes)
     for rel in names:
         ref = parent_dir / rel
         if not ref.is_relative_to(parent_dir / "references"):
             raise SkillDenied(f"reference escapes skill dir: {rel}")
-        ref_bytes = read_regular_bounded(trusted_skill_file(ref, [parent_dir / "references"]))
+        real = trusted_skill_file(ref, [parent_dir / "references"], allowed_link_roots=catalogs)
+        ref_bytes = read_regular_bounded(real)
         total += len(ref_bytes)
         if total > MAX_BUDGET_BYTES:
             raise SkillTooLarge("skill + references exceed 128 KiB budget")
@@ -615,7 +621,7 @@ def make_receipt(args: list[str]) -> str:
         if not path.is_absolute():
             raise ValueError("expected an absolute file path")
         roots = trusted_skill_roots(Path.cwd())
-        real = trusted_skill_file(path, roots)
+        real = trusted_activation_file(path, roots)
         data = read_regular_bounded(real)
         text = data.decode("utf-8")
         if contains_secret(text):
@@ -732,6 +738,31 @@ def extract_command_from_args(raw_args: Any) -> str:
             except json.JSONDecodeError:
                 return ""
     return ""
+
+
+def completed_marker_command(item: dict[str, Any], verified_call: list[str] | None) -> list[str] | None:
+    """Accept only a successful Codex command and validate its exact inner invocation."""
+    if item.get("type") not in ("CommandExecution", "command_execution") or item.get("status") != "completed":
+        return None
+    code = item.get("exit_code")
+    if type(code) not in (int, str) or code not in (0, "0"):
+        return None
+    if "command" in item or "cmd" in item:
+        command = item.get("command", item.get("cmd"))
+    elif "input" in item:
+        command = extract_command_from_args(item["input"])
+    else:
+        # A paired call can supply a missing command, never override an invalid one.
+        return verified_call
+    if isinstance(command, list):
+        if (
+            len(command) != 3
+            or command[0] not in ("bash", "sh", "/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/sh")
+            or command[1] not in ("-lc", "-c")
+        ):
+            return None
+        command = command[2]
+    return parse_standalone_marker_command(command)
 
 
 def iter_jsonl_lines(path: Path) -> Iterator[tuple[int, str]]:
@@ -852,21 +883,17 @@ def parse_transcript(
                     itype = str(item.get("type") or "item")
                     if iid:
                         tools.append(f"{itype} {iid} {status or 'completed'} L{lineno}")
-                    if status == "completed" and item.get("exit_code") == 0:
-                        cmd_str = item.get("command") or item.get("cmd")
-                        if not isinstance(cmd_str, str):
-                            cmd_str = extract_command_from_args(item.get("input"))
-                        expected_cmd = parse_standalone_marker_command(cmd_str) or verified_calls.get(iid)
+                    expected_cmd = completed_marker_command(item, verified_calls.get(iid))
+                    if expected_cmd is not None:
                         out_text = str(item.get("aggregated_output") or "").strip()
-                        if expected_cmd is not None:
-                            m = RECEIPT_RE.fullmatch(out_text)
-                            if m:
-                                rec = decode_receipt(m.group(1))
-                                if rec is not None and receipt_matches_command(rec, expected_cmd):
-                                    if not rec.path:
-                                        active.pop(rec.name, None)
-                                    else:
-                                        active[rec.name] = rec
+                        m = RECEIPT_RE.fullmatch(out_text)
+                        if m:
+                            rec = decode_receipt(m.group(1))
+                            if rec is not None and receipt_matches_command(rec, expected_cmd):
+                                if not rec.path:
+                                    active.pop(rec.name, None)
+                                else:
+                                    active[rec.name] = rec
 
     return active, tools[-MAX_TOOL_RECORDS:], saw_compaction
 
@@ -935,7 +962,7 @@ def verify_and_render_skill(skill: SkillRecord, roots: list[Path]) -> tuple[str,
     """Revalidate the original skill alias on every replay, including before SHA checks."""
     if not SHA256_RE.fullmatch(skill.digest):
         raise SkillDenied("missing required sha256 digest")
-    path = trusted_skill_file(Path(skill.path), roots)
+    path = trusted_activation_file(Path(skill.path), roots)
     data = read_regular_bounded(path)
     current_sha = sha256_bytes(data)
     if current_sha != skill.digest:

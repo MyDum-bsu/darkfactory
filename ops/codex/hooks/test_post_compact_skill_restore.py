@@ -51,6 +51,14 @@ def make_done_cmd(name: str) -> str:
     return f"python3 -I {shlex.quote(str(SCRIPT))} done {shlex.quote(name)}"
 
 
+def command_completion(receipt: str, **fields) -> dict:
+    item = {
+        "type": "CommandExecution", "id": "call-1", "status": "completed",
+        "exit_code": 0, "aggregated_output": receipt, **fields,
+    }
+    return {"type": "event_msg", "payload": {"type": "item_completed", "item": item}}
+
+
 def setup_trusted_repo(root: Path) -> Path:
     """Create a real git-marked repo with `.agents/skills` trusted root."""
     (root / ".git").mkdir(exist_ok=True)
@@ -867,17 +875,142 @@ class IsolatedHome(unittest.TestCase):
         payload = {"hook_event_name": "PostCompact", "cwd": str(self.repo), **event}
         return run_hook(payload, env=self.env)["hookSpecificOutput"]["additionalContext"]
 
-    def use(self, path: Path) -> subprocess.CompletedProcess[str]:
-        return run_cli("use", "linked", str(path), cwd=self.repo, env=self.env)
+    def compact(self, *rows: dict) -> str:
+        transcript = self.repo / "rollout.jsonl"
+        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return self.context(hook_event_name="SessionStart", source="compact", transcript_path=str(transcript))
 
-    def activate(self, path: Path, receipt: str) -> str:
+    def use(self, path: Path, name: str = "linked") -> subprocess.CompletedProcess[str]:
+        return run_cli("use", name, str(path), cwd=self.repo, env=self.env)
+
+    def activate(self, path: Path, receipt: str, name: str = "linked") -> str:
         return self.context(
             hook_event_name="PostToolUse", tool_name="Bash",
-            tool_input={"command": make_use_cmd("linked", path)}, tool_response=receipt,
+            tool_input={"command": make_use_cmd(name, path)}, tool_response=receipt,
         )
 
 
+class TestRolloutCommands(IsolatedHome):
+    def setUp(self) -> None:
+        super().setUp()
+        path = self.skills / "with spaces" / "SKILL.md"
+        path.parent.mkdir()
+        self.body = "Verified rollout skill.\n"
+        path.write_text(self.body)
+        self.command = make_use_cmd("linked", path)
+        proc = self.use(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.receipt = proc.stdout
+
+    def test_command_execution_accepts_shell_argv_and_string_zero_then_done(self) -> None:
+        done = run_cli("done", "linked", cwd=self.repo, env=self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        end = command_completion(
+            done.stdout, id="call-2", command=["sh", "-c", make_done_cmd("linked")], exit_code="0",
+        )
+        for command, code in (
+            (["/usr/bin/bash", "-lc", self.command], "0"),
+            (self.command, "0"),
+            (["/bin/sh", "-c", self.command], 0),
+            (["bash", "-lc", self.command], 0),
+        ):
+            with self.subTest(command=command, code=code):
+                start = command_completion(self.receipt, command=command, exit_code=code)
+                self.assertIn(self.body, self.compact(start))
+                self.assertNotIn(self.body, self.compact(start, end))
+
+    def test_command_execution_rejects_nonzero_boolean_float_and_failed_status(self) -> None:
+        for code in (1, "1", -1, "00", False, True, 0.0, None):
+            with self.subTest(code=code):
+                row = command_completion(self.receipt, command=self.command, exit_code=code)
+                self.assertNotIn(self.body, self.compact(row))
+        for fields in ({"exit_code": 1}, {"exit_code": "1"}, {"status": "failed"}, {"type": "OtherTool"}):
+            with self.subTest(fields=fields):
+                row = command_completion(self.receipt, command=["/usr/bin/bash", "-lc", self.command], **fields)
+                self.assertNotIn(self.body, self.compact(row))
+
+    def test_explicit_invalid_command_cannot_borrow_a_verified_call_id(self) -> None:
+        impostor = self.repo / SCRIPT.name
+        impostor.write_bytes(SCRIPT.read_bytes())  # Same name and contents, different inode.
+        prior = {"type": "response_item", "payload": {
+            "type": "function_call", "name": "exec_command", "call_id": "call-1",
+            "arguments": json.dumps({"cmd": self.command}),
+        }}
+        self.assertIn(self.body, self.compact(prior, command_completion(self.receipt)))
+        for command in (
+            self.command + " && true", ["bash", "-lc", "echo fake; " + self.command],
+            ["sh", "-c", self.command + " | cat"], ["bash", "-lc", self.command, "extra"],
+            ["/tmp/bash", "-lc", self.command], ["bash", "-ic", self.command],
+            ["bash", "-c", {}], ["sh", "-c"], shlex.split(self.command),
+            ["bash", "-lc", self.command.replace(" -I ", " ")],
+            ["bash", "-lc", self.command.replace(str(SCRIPT), str(impostor))],
+            ["bash", "-lc", make_done_cmd("linked")],
+        ):
+            with self.subTest(command=command):
+                row = command_completion(self.receipt, command=command)
+                self.assertNotIn(self.body, self.compact(prior, row))
+
+
 class TestCatalogLinks(IsolatedHome):
+    def test_global_review_alias_restores_pinned_rules_and_rejects_retarget(self) -> None:
+        target = self.home / ".agents/skills/review"
+        (target / "references").mkdir(parents=True)
+        body = "Review skill. Read [rules](references/rules.md).\n"
+        (target / "SKILL.md").write_text(body)
+        ref = target / "references/rules.md"
+        rules = "Pinned review rules.\n"
+        ref.write_text(rules)
+        alias = self.codex / "skills/review"
+        alias.parent.mkdir()
+        alias.symlink_to(target)
+        path = alias / "SKILL.md"
+        proc = self.use(path, "review")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        row = command_completion(proc.stdout, command=make_use_cmd("review", path))
+        for ctx in (self.activate(path, proc.stdout, "review"), self.compact(row)):
+            self.assertIn(f"<path>{path}</path>", ctx)
+            self.assertIn(body, ctx)
+            self.assertIn(rules, ctx)
+
+        ref.write_text("Changed rules.\n")
+        self.assertIn("SKILL_SHA_CHANGED", self.compact(row))
+        ref.write_text(rules)
+        outside = self.home / ".agents/skills-old/review"
+        outside.parent.mkdir()
+        target.rename(outside)  # Identical body and reference hashes, now outside all trusted roots.
+        alias.unlink()
+        alias.symlink_to(outside)
+        self.assertNotEqual(self.use(path, "review").returncode, 0)
+        for ctx in (self.activate(path, proc.stdout, "review"), self.compact(row)):
+            self.assertNotIn(body, ctx)
+            self.assertNotIn(rules, ctx)
+            self.assertIn("symlink or invalid parent component", ctx)
+
+    def test_global_link_destinations_do_not_extend_reference_trust(self) -> None:
+        self.env["CODEX_HOME"] = str(self.home / "profile")
+        self.env["DF3_CODEX_TRUSTED_SKILL_ROOTS"] = str(self.home / "extra")
+        aliases = self.home / ".agents/skills"
+        aliases.mkdir(parents=True)
+        roots = (self.codex / "skills", self.home / "profile/skills", self.home / "extra")
+        for index, root in enumerate(roots):
+            with self.subTest(root=root):
+                alias = aliases / f"linked-{index}"
+                path = alias / "SKILL.md"
+                target = root / "linked"
+                (target / "references").mkdir(parents=True)
+                (target / "SKILL.md").write_text("See [rules](references/rules.md).\n")
+                ref = target / "references/rules.md"
+                ref.write_text("Local rules.\n")
+                alias.symlink_to(target)
+                proc = self.use(path)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Local rules.", self.activate(path, proc.stdout))
+                other = root / "other.md"
+                ref.rename(other)
+                ref.symlink_to(other)
+                self.assertNotIn("Local rules.", self.activate(path, proc.stdout))
+                self.assertIn("could not be snapshotted", self.activate(path, self.use(path).stdout))
+
     def test_reference_link_and_root_retarget_are_rechecked_even_with_identical_bytes(self) -> None:
         catalog = self.home / "catalog"
         catalog.mkdir()
