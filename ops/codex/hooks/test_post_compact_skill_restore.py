@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -36,6 +37,7 @@ def run_cli(*args: str, cwd: Path | None = None, env: dict[str, str] | None = No
         [sys.executable, "-I", str(SCRIPT), *args],
         cwd=str(cwd) if cwd else None,
         env=env,
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -61,11 +63,13 @@ class TestPostCompactSkillRestore(unittest.TestCase):
     def test_hooks_json_explicitly_disables_truncation(self) -> None:
         doc = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
         hooks = doc["hooks"]
-        self.assertIn("SessionStart", hooks)
-        self.assertIn("PostCompact", hooks)
-        self.assertIn("PostToolUse", hooks)
+        # PostCompact rejects additionalContext. The compact SessionStart event
+        # runs before the next model request, including for a mid-turn compaction.
+        self.assertEqual(set(hooks), {"SessionStart", "PostToolUse"})
+        self.assertRegex("compact", hooks["SessionStart"][0]["matcher"])
+        self.assertRegex("Bash", hooks["PostToolUse"][0]["matcher"])
         count = 0
-        for event_name in ("SessionStart", "PostCompact", "PostToolUse"):
+        for event_name in ("SessionStart", "PostToolUse"):
             for entry in hooks[event_name]:
                 for h in entry["hooks"]:
                     self.assertEqual(
@@ -75,7 +79,7 @@ class TestPostCompactSkillRestore(unittest.TestCase):
                     )
                     self.assertIn("post_compact_skill_restore.py", h["command"])
                     count += 1
-        self.assertGreaterEqual(count, 3)
+        self.assertEqual(count, 2)
 
     def test_restores_over_4000_char_skill_without_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,7 +630,8 @@ class TestPostCompactSkillRestore(unittest.TestCase):
             ss_cmds = [h["command"] for e in merged["hooks"]["SessionStart"] for h in e["hooks"]]
             self.assertIn("echo keep-me", ss_cmds)
             self.assertTrue(any("post_compact_skill_restore.py" in c for c in ss_cmds))
-            for ev in ("SessionStart", "PostCompact", "PostToolUse"):
+            self.assertNotIn("PostCompact", merged["hooks"])
+            for ev in ("SessionStart", "PostToolUse"):
                 rest_hooks = [
                     h
                     for e in merged["hooks"][ev]
@@ -641,6 +646,7 @@ class TestPostCompactSkillRestore(unittest.TestCase):
             os.symlink(codex_home, sym_parent)
             bad_sym = subprocess.run(
                 ["bash", str(INSTALLER), str(sym_parent / "sub")],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -649,6 +655,7 @@ class TestPostCompactSkillRestore(unittest.TestCase):
             os.chmod(hooks_file, 0o620)
             bad_perm = subprocess.run(
                 ["bash", str(INSTALLER), str(codex_home)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -660,6 +667,7 @@ class TestPostCompactSkillRestore(unittest.TestCase):
             os.symlink(other, hooks_file)
             bad_file_sym = subprocess.run(
                 ["bash", str(INSTALLER), str(codex_home)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -794,17 +802,21 @@ class TestPostCompactSkillRestore(unittest.TestCase):
             benign_cases = [
                 (
                     "benign-dotted",
-                    "---\nname: benign-dotted\n---\n"
-                    "Dotted identifiers foo.bar.baz, v1.2.3, api.example.com, "
-                    "e30.notjson.sig, and eyJhbGciOiJub25lIn0.bm90LWpzb24.sig are NOT JWTs.\n",
+                    (
+                        "---\nname: benign-dotted\n---\n"
+                        "Dotted identifiers foo.bar.baz, v1.2.3, api.example.com, "
+                        "e30.notjson.sig, and eyJhbGciOiJub25lIn0.bm90LWpzb24.sig are NOT JWTs.\n"
+                    ),
                     ("foo.bar.baz", "v1.2.3"),
                 ),
                 (
                     "benign-bearer-prose",
-                    "---\nname: benign-bearer-prose\n---\n"
-                    "Scheme: Bearer (optional)\n"
-                    "Bearer\n# Overview\n"
-                    "Markdown marker: Bearer **\n",
+                    (
+                        "---\nname: benign-bearer-prose\n---\n"
+                        "Scheme: Bearer (optional)\n"
+                        "Bearer\n# Overview\n"
+                        "Markdown marker: Bearer **\n"
+                    ),
                     ("Scheme: Bearer (optional)", "# Overview", "Bearer **"),
                 ),
             ]
@@ -837,6 +849,308 @@ class TestPostCompactSkillRestore(unittest.TestCase):
                 self.assertNotIn("SKILL_SECRET_BLOCKED", ctx_ok)
                 for snip in expected_snips:
                     self.assertIn(snip, ctx_ok)
+
+
+class IsolatedHome(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.repo = self.home / "project"
+        self.repo.mkdir()
+        self.skills = setup_trusted_repo(self.repo)
+        self.codex = self.home / ".codex"
+        self.codex.mkdir(mode=0o700)
+        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+
+    def context(self, **event) -> str:
+        payload = {"hook_event_name": "PostCompact", "cwd": str(self.repo), **event}
+        return run_hook(payload, env=self.env)["hookSpecificOutput"]["additionalContext"]
+
+    def use(self, path: Path) -> subprocess.CompletedProcess[str]:
+        return run_cli("use", "linked", str(path), cwd=self.repo, env=self.env)
+
+    def activate(self, path: Path, receipt: str) -> str:
+        return self.context(
+            hook_event_name="PostToolUse", tool_name="Bash",
+            tool_input={"command": make_use_cmd("linked", path)}, tool_response=receipt,
+        )
+
+
+class TestCatalogLinks(IsolatedHome):
+    def test_reference_link_and_root_retarget_are_rechecked_even_with_identical_bytes(self) -> None:
+        catalog = self.home / "catalog"
+        catalog.mkdir()
+        self.env["AGENT_CATALOG_ROOT"] = str(catalog)
+        directory = self.skills / "linked"
+        (directory / "references").mkdir(parents=True)
+        path = directory / "SKILL.md"
+        path.write_text("Read [the rule](references/rule.md).\n")
+        rule = catalog / "rule.md"
+        rule.write_text("TRUSTED_RULE\n")
+        ref = directory / "references" / "rule.md"
+        ref.symlink_to(rule)
+        receipt = self.use(path)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertIn("TRUSTED_RULE", self.activate(path, receipt.stdout))
+        other = self.home / "other"
+        catalog.rename(other)
+        catalog.symlink_to(other)
+        self.assertNotIn("TRUSTED_RULE", self.activate(path, receipt.stdout))
+        self.assertNotEqual(self.use(ref).returncode, 0)
+        self.env["AGENT_CATALOG_ROOT"] = str(other)
+        self.assertIn("TRUSTED_RULE", self.activate(path, receipt.stdout))
+        root = self.home / ".codex" / "skills"
+        root.symlink_to(other)
+        self.assertNotEqual(self.use(root / "rule.md").returncode, 0)
+
+    def test_catalog_directory_links_keep_logical_receipt_and_pin_references(self) -> None:
+        for base in ("projects", ".local/share"):
+            for area in ("active", "library"):
+                with self.subTest(base=base, area=area):
+                    target = self.home / base / "agent-catalog" / area / "linked"
+                    (target / "references").mkdir(parents=True)
+                    ref = target / "references" / "rules.md"
+                    ref.write_text("Catalog reference.\n")
+                    body = "Safe catalog skill. See [rules](references/rules.md).\n"
+                    (target / "SKILL.md").write_text(body)
+                    link = self.skills / f"linked-{target.parents[2].name}-{area}"
+                    link.symlink_to(target)
+                    path = link / "SKILL.md"
+                    proc = self.use(path)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    ctx = self.activate(path, proc.stdout)
+                    self.assertIn(str(path), ctx)
+                    self.assertIn("Catalog reference.", ctx)
+                    ref.write_text("Changed catalog rules.")
+                    self.assertIn("SKILL_SHA_CHANGED", self.activate(path, proc.stdout))
+                    self.env["DF3_CODEX_RESTORE_FILES"] = json.dumps([{
+                        "name": "linked", "path": str(path), "sha256": hashlib.sha256(body.encode()).hexdigest(),
+                    }])
+                    self.assertIn(body, self.context())
+                    link.unlink()
+
+    def test_explicit_catalog_leaf_link_revalidated_on_replay(self) -> None:
+        catalog = self.home / "custom-catalog"
+        catalog.mkdir()
+        self.env["AGENT_CATALOG_ROOT"] = str(catalog)
+        file = catalog / "guide.md"
+        file.write_text("Custom guide.\n")
+        alias = self.skills / "SKILL.md"
+        alias.symlink_to(file)
+        proc = self.use(alias)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Custom guide.", self.activate(alias, proc.stdout))
+        self.assertNotEqual(self.use(file).returncode, 0)  # Catalog is not an activation root.
+        file.write_text("Unreviewed changes.")
+        self.assertIn("SKILL_SHA_CHANGED", self.activate(alias, proc.stdout))
+        sibling = self.home / "custom-catalog-backup"
+        sibling.mkdir()
+        escaped = sibling / "guide.md"
+        escaped.write_text("Custom guide.\n")  # Same SHA, outside the allowed root.
+        file.unlink()
+        file.symlink_to(escaped)
+        self.assertNotIn("Custom guide.", self.activate(alias, proc.stdout))
+        self.assertNotEqual(self.use(alias).returncode, 0)
+
+    def test_deny_traversal_forged_roots_credential_targets_and_secrets(self) -> None:
+        catalog = self.home / "projects/agent-catalog/active"
+        catalog.mkdir(parents=True)
+        safe = catalog / "SKILL.md"
+        safe.write_text("Allowed only via a clean skill path.")
+        link = self.skills / "linked"
+        link.symlink_to(catalog)
+        self.assertNotEqual(self.use(self.skills / ".." / "skills" / "linked" / "SKILL.md").returncode, 0)
+        self.assertNotEqual(self.use(link / ".." / "active" / "SKILL.md").returncode, 0)
+        (catalog.parent / "library").symlink_to(self.repo)
+        for path in (self.repo / "outside.md", catalog / ".env.md", catalog / "bad.key",
+                     catalog / ".git" / "note.md", catalog / "leaky.md", self.skills / "sibling.md"):
+            with self.subTest(path=path):
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("Bearer x" if path.name == "leaky.md" else "Forbidden.")
+                alias = self.skills / "alias.md"
+                alias.symlink_to(path)
+                self.assertNotEqual(self.use(alias).returncode, 0)
+                alias.unlink()
+        (self.skills / "loop.md").symlink_to("loop.md")
+        self.assertNotEqual(self.use(self.skills / "loop.md").returncode, 0)
+
+
+class TestProjectPointers(IsolatedHome):
+    def test_only_active_paths_after_compaction_including_nested_cwd_and_resume(self) -> None:
+        for folder in ("docs/specs", "docs/plans", ".tmp/handoff"):
+            path = self.repo / folder
+            path.mkdir(parents=True)
+            (path / "feature.md").write_text("# Title\n\nStatus: active\nBODY_NOT_CONTEXT\n")
+            (path / "old.md").write_text("Status: inactive\nStatus: active\n")
+        nested = self.repo / "src"
+        nested.mkdir()
+        transcript = self.repo / "session.jsonl"
+        transcript.write_text('{"type":"compacted"}\n')
+        for event in ({}, {"hook_event_name": "SessionStart", "source": "compact"},
+                      {"hook_event_name": "SessionStart", "source": "resume", "transcript_path": str(transcript)}):
+            ctx = self.context(cwd=str(nested), **event)
+            for folder in ("docs/specs", "docs/plans", ".tmp/handoff"):
+                self.assertEqual(ctx.count(f"{folder}/feature.md"), 1)
+            self.assertNotIn("BODY_NOT_CONTEXT", ctx)
+            self.assertNotIn("old.md", ctx)
+        for source in ("startup", "resume", "clear"):
+            self.assertNotIn("feature.md", self.context(hook_event_name="SessionStart", source=source))
+
+    def test_rejects_unsafe_or_misleading_pointers_and_bounds_output(self) -> None:
+        specs = self.repo / "docs/specs"
+        specs.mkdir(parents=True)
+        active = "Status: active\n"
+        for name, content in {
+            "example.md": "Example\n" + active,
+            "fenced.md": "\x60\x60\x60md\n" + active + "\x60\x60\x60",
+            "comment.md": "<!--\n" + active + "-->",
+            "late.md": "\n" * 100 + active,
+            "suffix.md": "Status: active-ish\n",
+            "secret.md": active + "x" * 5000 + "\nBearer x",
+            "credential.md": active + "EXAMPLE_API_KEY=sample",
+            "hidden.md": active + "IHsiYWxnIjoibm9uZSJ9.IHsgfQ.",
+            "oversize.md": active + "a" * (256 * 1024),
+            ".env.md": active, "malformed\nname.md": active, "ignore.txt": active,
+            "gh" + "p_" + "X" * 32 + ".md": active,
+        }.items():
+            (specs / name).write_text(content)
+        (specs / "broken.md").write_bytes(active.encode() + b"\xff")
+        os.mkfifo(specs / "fifo.md")
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "redirect.md").write_text(active)
+        (specs / "escape.md").symlink_to(outside / "redirect.md")
+        (self.repo / "docs/plans").symlink_to(outside)
+        (self.repo / ".tmp").symlink_to(outside)
+        (outside / "handoff").mkdir()
+        (outside / "handoff/hidden.md").write_text(active)
+        ctx = self.context()
+        for folder in ("docs/specs/", "docs/plans/", ".tmp/handoff/"):
+            self.assertNotIn(folder, ctx)
+        for i in range(40):
+            (specs / f"useful-{i}.md").write_text("---\r\nstatus: Active\r\n---\r\n")
+        ctx = self.context()
+        self.assertGreater(ctx.count("docs/specs/useful-"), 0)
+        self.assertLessEqual(ctx.count("docs/specs/useful-"), 4)
+        self.assertLessEqual(len(ctx.encode()), 128 * 1024)
+
+
+class TestCompactLimit(IsolatedHome):
+    key = "model_auto_compact_token_limit"
+
+    def install(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(INSTALLER), *args], env=self.env, cwd=self.repo, capture_output=True, text=True, check=False,
+        )
+
+    def test_upgrade_migrates_only_owned_hooks_and_installed_compact_handler_runs(self) -> None:
+        hooks = self.codex / "hooks.json"
+        dest = self.codex / "hooks" / SCRIPT.name
+        old = {"type": "command", "command": shlex.join(["python3", "-I", str(dest)]), "additionalContextLimit": 0}
+        other = {"type": "command", "command": f"echo 'check {SCRIPT.name}'"}
+        hooks.write_text(json.dumps({"hooks": {
+            "PostCompact": [{"matcher": "manual", "hooks": [old, other]}],
+            "SessionStart": [{"matcher": "resume", "hooks": [old, other]}],
+            "Stop": [{"hooks": [other]}],
+        }}))
+        hooks.chmod(0o600)
+        self.assertEqual(self.install().returncode, 0)
+        initial = hooks.read_bytes()
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(hooks.read_bytes(), initial)
+        merged = json.loads(initial)["hooks"]
+        self.assertEqual(merged["PostCompact"], [{"matcher": "manual", "hooks": [other]}])
+        self.assertEqual(merged["Stop"], [{"hooks": [other]}])
+        self.assertEqual(merged["SessionStart"][0], {"matcher": "resume", "hooks": [other]})
+        self.assertEqual(len(merged["SessionStart"]), 2)
+        entry = merged["SessionStart"][1]
+        self.assertRegex("compact", entry["matcher"])
+        self.assertEqual(entry["hooks"][0]["additionalContextLimit"], 0)
+        plan = self.repo / "docs/plans/upgrade.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("Status: active\nDo not inject the body.")
+        payload = {"hook_event_name": "SessionStart", "source": "compact", "cwd": str(self.repo)}
+        result = subprocess.run(
+            shlex.split(entry["hooks"][0]["command"]), input=json.dumps(payload), env=self.env,
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        )
+        context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("docs/plans/upgrade.md", context)
+        self.assertNotIn("Do not inject the body", context)
+
+    def test_default_custom_and_repeated_install_preserve_toml(self) -> None:
+        config = self.codex / "config.toml"
+        original = f'# keep me\r\nmodel = "local"\r\n[profiles.dev]\r\n{self.key} = 7\r\n'
+        config.write_bytes(original.encode())
+        config.chmod(0o600)
+        proc = self.install()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(tomllib.loads(config.read_text())[self.key], 400000)
+        self.assertTrue(config.read_bytes().endswith(original.encode()))
+        proc = self.install(str(self.codex), "--set-compact-limit", "321000")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        expected = config.read_bytes()
+        self.assertEqual(tomllib.loads(expected.decode()), {self.key: 321000, **tomllib.loads(original)})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.install("--set-compact-limit", "321000", str(self.codex)).returncode, 0)
+        self.assertEqual(config.read_bytes(), expected)
+
+    def test_ignore_fake_assignments_in_multiline_values_and_arrays_of_tables(self) -> None:
+        config = self.codex / "config.toml"
+        text = (f'notes = """\n{self.key} = 123\n[t]\n"""\n'
+                f'  "{self.key}"  = +300_000  # keep comment\n'
+                f'[[profile]]\n{self.key} = 123')
+        config.write_text(text)
+        config.chmod(0o600)
+        proc = self.install("--set-compact-limit", "444000")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(config.read_text(), text.replace("+300_000", "444000"))
+
+    def test_invalid_arguments_or_untrusted_config_fail_before_install(self) -> None:
+        for args in (("--set-compact-limit",), ("--set-compact-limit", "0"), ("--set-compact-limit", "-1"),
+                     ("--set-compact-limit", "2.4"), ("--set-compact-limit", "3\nx=5"),
+                     ("--set-compact-limit", str(2 ** 63)), ("--unknown",)):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.install(*args).returncode, 0)
+        config = self.codex / "config.toml"
+        for text in ("[bad", f"{self.key} = 1\n{self.key} = 2", f'{self.key} = "invalid"'):
+            config.write_text(text)
+            config.chmod(0o600)
+            self.assertNotEqual(self.install().returncode, 0)
+            self.assertEqual(config.read_text(), text)
+        config.write_text("safe = true\n")
+        config.chmod(0o660)
+        self.assertNotEqual(self.install().returncode, 0)
+        config.unlink()
+        other = self.home / "other.toml"
+        other.write_text("safe = true\n")
+        config.symlink_to(other)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(other.read_text(), "safe = true\n")
+        self.assertTrue(config.is_symlink())
+        self.assertFalse((self.codex / "hooks.json").exists())
+        self.assertFalse((self.codex / "hooks/post_compact_skill_restore.py").exists())
+
+    def test_refuses_fifo_oversized_config_and_linked_script_without_partial_config_writes(self) -> None:
+        config = self.codex / "config.toml"
+        os.mkfifo(config, 0o600)
+        self.assertNotEqual(self.install().returncode, 0)
+        config.unlink()
+        config.write_bytes(b"#" * (1024 * 1024 + 1))
+        config.chmod(0o600)
+        self.assertNotEqual(self.install().returncode, 0)
+        config.write_text("other = true\n")
+        target = self.home / "other.py"
+        target.write_text("pass\n")
+        script = self.codex / "hooks" / SCRIPT.name
+        script.parent.mkdir(mode=0o700)
+        script.symlink_to(target)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertTrue(script.is_symlink())
+        self.assertEqual(target.read_text(), "pass\n")
+        self.assertEqual(config.read_text(), "other = true\n")
+        self.assertFalse((self.codex / "hooks.json").exists())
 
 
 if __name__ == "__main__":

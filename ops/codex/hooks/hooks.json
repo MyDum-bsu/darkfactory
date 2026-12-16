@@ -1,22 +1,9 @@
 {
-  "description": "Darkfactory Codex post-compaction skill and instruction restore hooks (additionalContextLimit=0 prevents 2500-char truncation).",
+  "description": "SessionStart (compact) restores verified skills and active spec, plan and handoff paths before the next request. Output is capped at 128 KiB.",
   "hooks": {
     "SessionStart": [
       {
         "matcher": "^(startup|resume|compact|clear|fork)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"${CODEX_HOME:-$HOME/.codex}/hooks/post_compact_skill_restore.py\"",
-            "timeout": 15,
-            "additionalContextLimit": 0
-          }
-        ]
-      }
-    ],
-    "PostCompact": [
-      {
-        "matcher": "^(manual|auto)$",
         "hooks": [
           {
             "type": "command",

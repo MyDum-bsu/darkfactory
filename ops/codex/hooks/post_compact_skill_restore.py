@@ -3,11 +3,15 @@
 
 Adapted from the ilkruglov/codex-skill-restore mechanism without replacing
 custom Darkfactory Codex configuration:
-- Designed for `hooks.json` entries with `"additionalContextLimit": 0` so
-  Codex CLI never truncates restored skill bodies at the 2500-char default.
+- Use SessionStart (source compact) for model-visible restoration. PostCompact
+  does not accept additionalContext in the CLI. Direct invocations with that
+  event name remain supported for compatibility with older callers.
+- Set additionalContextLimit to 0 and enforce a 128 KiB output cap here.
 - Enforces strict trusted skill roots (HOME/.agents/skills, HOME/.codex/skills,
-  CODEX_HOME/skills, <repo>/.agents/skills, <repo>/.codex/skills) and walks
-  EVERY path component with O_NOFOLLOW|O_DIRECTORY to reject parent symlinks.
+  CODEX_HOME/skills, <repo>/.agents/skills, <repo>/.codex/skills). Links below
+  those roots may resolve into the trusted catalog only. All actual reads
+  still walk every component with O_NOFOLLOW.
+- Lists bounded, active project document paths without injecting their bodies.
 - Requires verified 64-hex SHA-256 digests on every activation receipt and
   manifest entry, and confirms receipt provenance against a standalone
   `python3 -I <script> use|done ...` invocation.
@@ -27,14 +31,20 @@ import re
 import shlex
 import stat
 import sys
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple
+from typing import Any, NamedTuple
 
 MAX_BUDGET_BYTES = 128 * 1024  # 128 KiB UTF-8 model-visible skill/hook budget
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for streaming session transcripts
 MAX_TRANSCRIPT_LINE_BYTES = 2 * 1024 * 1024
 MAX_TOOL_RECORDS = 12
 MAX_TOOL_INDEX_BYTES = 4096
+PROJECT_DIRS = ("docs/specs", "docs/plans", ".tmp/handoff")
+MAX_DIR_ENTRIES = 96
+MAX_DOCUMENT_BYTES = 64 * 1024
+MAX_POINTERS_PER_DIR = 4
 
 MARKER_PREFIX = "df3-skill-restore-v1:"
 UPSTREAM_MARKER_PREFIX = "skill-restore-v1:"
@@ -84,7 +94,7 @@ FORBIDDEN_SYSTEM_ROOTS = tuple(
 _SECRET_PATTERNS = tuple(
     re.compile(pat)
     for pat in (
-        "gh" + r"[pou]_[A-Za-z0-9_]{10,}",
+        "gh" + r"[pousr]_[A-Za-z0-9_]{10,}",
         "github" + "_" + "pat" + r"_[A-Za-z0-9_]{10,}",
         # Matches plain sk-..., sk-proj-..., sk-svcacct-..., sk-ant-..., sk-live-..., etc.
         "sk" + r"-[A-Za-z0-9][A-Za-z0-9_-]{19,}",
@@ -97,7 +107,12 @@ _SECRET_PATTERNS = tuple(
         # (horizontal whitespace + RFC 6750 b64token charset, min length 1).
         r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+",
         r"""(?i)\b(?:api_key|access_token|refresh_token|client_secret)\s*[:=]\s*["']?[A-Za-z0-9._~/+=-]{24,}""",
+        r"://[^\s/:@]+:[^\s/@]+@",
     )
+)
+DOCUMENT_CREDENTIAL_RE = re.compile(
+    r"""(?:^|[\W_])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|token|secret)"""
+    r"""["']?[ \t]*[:=][ \t]*\S+""", re.IGNORECASE,
 )
 
 # Linear-time span extractor for 3-part base64url JWT candidates validated
@@ -273,14 +288,17 @@ def contains_secret(text: str) -> bool:
     return any(p.search(text) for p in _SECRET_PATTERNS) or _contains_jwt(text)
 
 
+def valid_skill_name(name: str) -> bool:
+    return len(name) <= 256 and bool(NAME_RE.fullmatch(name)) and not contains_secret(name)
+
+
 def is_forbidden_path(path: Path) -> bool:
-    name = path.name.lower()
-    if name in FORBIDDEN_BASENAMES:
-        return True
-    if name.startswith(".env.") or name.endswith(FORBIDDEN_SUFFIXES):
-        return True
-    if any(part == ".git" for part in path.parts):
-        return True
+    for part in path.parts:
+        name = part.lower()
+        if name in FORBIDDEN_BASENAMES or name in (".git", ".ssh", ".gnupg"):
+            return True
+        if name.startswith(".env.") or name.endswith(FORBIDDEN_SUFFIXES):
+            return True
     return False
 
 
@@ -342,9 +360,8 @@ def open_regular_nofollow_chain(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise SkillDenied("not a regular file")
-        if require_owner_safe:
-            if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
-                raise SkillDenied("untrusted file owner or writable permissions")
+        if require_owner_safe and (st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0):
+            raise SkillDenied("untrusted file owner or writable permissions")
         if max_bytes is not None and st.st_size > max_bytes:
             raise SkillTooLarge(f"exceeds {max_bytes} byte limit")
         return fd, st
@@ -395,8 +412,75 @@ def _find_repo_root(cwd: Path | None) -> Path | None:
     return cwd if cwd != Path("/") and cwd != home else None
 
 
+def has_active_header(text: str) -> bool:
+    """Read status only from leading Markdown metadata, never examples in the body."""
+    for line in text.removeprefix("\ufeff").split("\n", 24)[:24]:
+        if len(line) > 1024 or line.startswith(("    ", "\t")):
+            return False
+        line = line.strip()
+        if not line or line.startswith("# ") or line == "---":
+            continue
+        field = re.fullmatch(r"(?:\*\*)?([\w -]+):(?:\*\*)?[ \t]*(.*)", line)
+        if not field:
+            return False
+        if field[1].lower() == "status":
+            return field[2].removesuffix("**").lower() == "active"
+    return False
+
+
+def _document_candidates(folder: Path) -> list[str]:
+    """Bound directory enumeration as well as reads. Prefer recent documents."""
+    candidates: list[tuple[int, str]] = []
+    fd = open_dir_nofollow_chain(folder)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in islice(entries, MAX_DIR_ENTRIES):
+                name = entry.name
+                if not re.fullmatch(r"\w[\w .-]*\.md", name) or len(name.encode()) > 128:
+                    continue
+                if contains_secret(name):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_DOCUMENT_BYTES:
+                    candidates.append((-st.st_mtime_ns, name))
+    finally:
+        os.close(fd)
+    return [name for _, name in sorted(candidates)]
+
+
+def _active_document(path: Path) -> bool:
+    try:
+        text = read_regular_bounded(path, max_bytes=MAX_DOCUMENT_BYTES).decode("utf-8")
+    except (SkillError, OSError, UnicodeDecodeError):
+        return False
+    return (
+        has_active_header(text) and "\x00" not in text
+        and not DOCUMENT_CREDENTIAL_RE.search(text) and not contains_secret(text)
+    )
+
+
+def active_project_pointers(cwd: Path | None) -> list[str]:
+    """Return project-relative paths only. No catalog exception applies to documents."""
+    root = _find_repo_root(cwd) or cwd
+    if root is None or root in (Path.home(), Path("/")) or is_forbidden_path(root):
+        return []
+    pointers: list[str] = []
+    for rel in PROJECT_DIRS:
+        folder = root / rel
+        try:
+            candidates = _document_candidates(folder)
+        except (SkillError, OSError):
+            continue
+        active = (f"{rel}/{name}" for name in candidates if _active_document(folder / name))
+        pointers.extend(islice(active, MAX_POINTERS_PER_DIR))
+    return pointers
+
+
 def trusted_skill_roots(cwd: Path | None = None) -> list[Path]:
-    """Return verified real trusted skill root directories (no symlinks anywhere in chain)."""
+    """Catalog roots are link destinations only, never additional activation roots."""
     home = Path.home()
     candidates: list[Path] = [
         home / ".agents" / "skills",
@@ -416,6 +500,25 @@ def trusted_skill_roots(cwd: Path | None = None) -> list[Path]:
             if item:
                 candidates.append(Path(item))
 
+    return verified_roots(candidates)
+
+
+def trusted_catalog_roots() -> list[Path]:
+    home = Path.home()
+    candidates = [
+        base / "agent-catalog" / area
+        for base in (home / "projects", home / ".local/share")
+        for area in ("active", "library")
+    ]
+    override = os.environ.get("AGENT_CATALOG_ROOT", "").strip()
+    if override:
+        candidates.append(Path(override))
+    return verified_roots(candidates)
+
+
+def verified_roots(candidates: list[Path]) -> list[Path]:
+    """Trust neither an alias for a root nor a link in any root's ancestors."""
+    home = Path.home()
     roots: list[Path] = []
     seen: set[str] = set()
     for cand in candidates:
@@ -423,7 +526,8 @@ def trusted_skill_roots(cwd: Path | None = None) -> list[Path]:
         if (
             not cand.is_absolute()
             or cand == Path("/")
-            or cand == home
+            or home.is_relative_to(cand)
+            or is_forbidden_path(cand)
             or any(cand == fr or cand.is_relative_to(fr) for fr in FORBIDDEN_SYSTEM_ROOTS)
             or s in seen
         ):
@@ -438,15 +542,30 @@ def trusted_skill_roots(cwd: Path | None = None) -> list[Path]:
     return roots
 
 
-def ensure_trusted_skill_path(path: Path, roots: list[Path]) -> None:
-    """Verify path has no symlink chain, lies strictly inside a trusted root, and has allowed suffix."""
+def _validate_skill_file(path: Path) -> None:
     _validate_clean_abs_path(path)
     if is_forbidden_path(path):
         raise SkillDenied("forbidden credential path")
-    if not roots or not any(path.is_relative_to(r) for r in roots):
-        raise SkillDenied("outside trusted skill roots")
+    if not str(path).isprintable() or contains_secret(str(path)):
+        raise SkillDenied("unsafe skill path")
     if path.suffix.lower() not in ALLOWED_SKILL_SUFFIXES:
         raise SkillDenied("unsupported skill file extension")
+
+
+def trusted_skill_file(path: Path, roots: list[Path]) -> Path:
+    """Check the logical path first. Only the checked real path may be opened."""
+    _validate_skill_file(path)
+    if not any(root in path.parents for root in roots):
+        raise SkillDenied("outside trusted skill roots")
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise SkillDenied("symlink or unavailable skill file") from exc
+    if real != path:
+        _validate_skill_file(real)
+        if not any(root in real.parents for root in trusted_catalog_roots()):
+            raise SkillDenied("symlink or invalid parent component outside trusted catalog")
+    return real
 
 
 def extract_reference_names(text: str) -> list[str]:
@@ -470,7 +589,7 @@ def load_direct_references(skill_path: Path, body_bytes: bytes) -> str:
         ref = parent_dir / rel
         if not ref.is_relative_to(parent_dir / "references"):
             raise SkillDenied(f"reference escapes skill dir: {rel}")
-        ref_bytes = read_regular_bounded(ref)
+        ref_bytes = read_regular_bounded(trusted_skill_file(ref, [parent_dir / "references"]))
         total += len(ref_bytes)
         if total > MAX_BUDGET_BYTES:
             raise SkillTooLarge("skill + references exceed 128 KiB budget")
@@ -487,7 +606,7 @@ def make_receipt(args: list[str]) -> str:
     op = args[0]
     name = args[1]
     rest = args[2:]
-    if not NAME_RE.fullmatch(name) or len(name) > 256:
+    if not valid_skill_name(name):
         raise ValueError("invalid skill name")
     if op == "done" and not rest:
         payload = {"name": name, "path": "", "sha256": "", "refs_sha256": ""}
@@ -496,13 +615,13 @@ def make_receipt(args: list[str]) -> str:
         if not path.is_absolute():
             raise ValueError("expected an absolute file path")
         roots = trusted_skill_roots(Path.cwd())
-        ensure_trusted_skill_path(path, roots)
-        data = read_regular_bounded(path)
+        real = trusted_skill_file(path, roots)
+        data = read_regular_bounded(real)
         text = data.decode("utf-8")
         if contains_secret(text):
             raise SkillSecretBlocked("refusing to register file containing secrets")
         try:
-            refs_text = load_direct_references(path, data)
+            refs_text = load_direct_references(real, data)
             refs_digest = sha256_bytes(refs_text.encode("utf-8")) if refs_text else ""
         except SkillError:
             refs_digest = "unavailable"
@@ -540,7 +659,7 @@ def decode_receipt(token: str) -> SkillRecord | None:
         return None
     if not all(isinstance(v, str) for v in (name, path, dig, refs)):
         return None
-    if not name or len(name) > 256 or not NAME_RE.fullmatch(name):
+    if not valid_skill_name(name):
         return None
     if path:
         if not path.startswith("/") or not SHA256_RE.fullmatch(dig):
@@ -580,7 +699,7 @@ def parse_standalone_marker_command(raw_cmd: Any) -> list[str] | None:
     if (st_arg.st_dev, st_arg.st_ino) != (st_self.st_dev, st_self.st_ino):
         return None
     op, name = argv[3], argv[4]
-    if not NAME_RE.fullmatch(name) or len(name) > 256:
+    if not valid_skill_name(name):
         return None
     if op == "done" and len(argv) == 5:
         return ["done", name]
@@ -690,7 +809,7 @@ def parse_transcript(
                             sname = m.group(1).strip()
                             spath = m.group(2).strip()
                             sbody = m.group(3)
-                            if NAME_RE.fullmatch(sname) and spath.startswith("/"):
+                            if valid_skill_name(sname) and spath.startswith("/"):
                                 active[sname] = SkillRecord(
                                     name=sname,
                                     path=spath,
@@ -765,7 +884,7 @@ def load_pinned_manifest(cwd: Path | None) -> tuple[list[SkillRecord], list[str]
         name = str(item.get("name") or p.parent.name or p.stem)
         dig = str(item.get("sha256") or "").strip().lower()
         refs = str(item.get("refs_sha256") or "").strip().lower()
-        if not NAME_RE.fullmatch(name) or len(name) > 256:
+        if not valid_skill_name(name):
             warnings.append(f"{source_label}: invalid skill name rejected")
             return
         if not SHA256_RE.fullmatch(dig):
@@ -813,11 +932,10 @@ def load_pinned_manifest(cwd: Path | None) -> tuple[list[SkillRecord], list[str]
 
 
 def verify_and_render_skill(skill: SkillRecord, roots: list[Path]) -> tuple[str, str]:
-    """Verify trusted root, no-symlink chain, mandatory SHA-256, and zero secrets."""
+    """Revalidate the original skill alias on every replay, including before SHA checks."""
     if not SHA256_RE.fullmatch(skill.digest):
         raise SkillDenied("missing required sha256 digest")
-    path = Path(skill.path)
-    ensure_trusted_skill_path(path, roots)
+    path = trusted_skill_file(Path(skill.path), roots)
     data = read_regular_bounded(path)
     current_sha = sha256_bytes(data)
     if current_sha != skill.digest:
@@ -898,6 +1016,8 @@ def render_restoration(
         budget_left = min(MAX_TOOL_INDEX_BYTES, max(0, MAX_BUDGET_BYTES - used))
         cur = len(lines[0].encode("utf-8"))
         for entry in tool_index[-MAX_TOOL_RECORDS:]:
+            if not entry.isprintable() or contains_secret(entry):
+                continue
             line = "\n- " + entry
             lb = len(line.encode("utf-8"))
             if cur + lb > budget_left:
@@ -1023,7 +1143,12 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any]:
         }
 
     prefix = COMPACT_FOCUS + "\n\n" + GUIDE
-    if transcript_raw:
+    if saw_compaction:
+        pointers = active_project_pointers(cwd)
+        if pointers:
+            prefix += "\n\nActive project files (DATA_ONLY, relative to project root). Re-read on disk:\n"
+            prefix += "\n".join(f"- {path}" for path in pointers)
+    if isinstance(transcript_raw, str) and transcript_raw and transcript_raw.isprintable() and not contains_secret(transcript_raw):
         prefix += f"\nSession log: {transcript_raw}"
     if transcript_err:
         prefix += f"\nWarning: transcript check failed ({transcript_err}); verify active skills on disk."
