@@ -23,10 +23,12 @@ CLI_ROOT="${2:-$HOME_DIR/.local/state/df3-live/cli}"
 
 umask 077
 python3 -I - "$HOME_DIR" "$FLEET_JSON" "$CLI_ROOT" "$CODEX_HOOK_SRC" "$CODEX_HOOKS_TPL" "$PI_COMPACTION_GUARD_SRC" "$PI_BUILTIN_MODELS_JSON" <<'PY'
+import grp
 import hashlib
 import json
 import os
 import pathlib
+import pwd
 import re
 import secrets
 import shlex
@@ -117,6 +119,21 @@ def assert_single_component(name: str) -> None:
         raise SystemExit(f"FATAL: unsafe path component {name!r}")
 
 
+def is_untrusted_source_mode(st: os.stat_result) -> bool:
+    if st.st_uid != uid or (st.st_mode & 0o002) != 0:
+        return True
+    if (st.st_mode & 0o020) == 0:
+        return False
+    if st.st_gid != os.getegid():
+        return True
+    try:
+        pw = pwd.getpwuid(uid)
+        gr = grp.getgrgid(st.st_gid)
+    except KeyError:
+        return True
+    return not (pw.pw_gid == st.st_gid and gr.gr_name == pw.pw_name and set(gr.gr_mem).issubset({pw.pw_name}))
+
+
 def read_regular_nofollow_chain(path: pathlib.Path, max_bytes: int = 256 * 1024) -> bytes:
     # Reject parent detours before traversal: collapsing them could hide a missing or symlinked component.
     if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
@@ -136,7 +153,7 @@ def read_regular_nofollow_chain(path: pathlib.Path, max_bytes: int = 256 * 1024)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             raise SystemExit(f"FATAL: source file {path} is not a bounded regular file")
-        if st.st_uid != uid or (st.st_mode & 0o022) != 0:
+        if is_untrusted_source_mode(st):
             raise SystemExit(f"FATAL: untrusted source file {path}")
         chunks = []
         total = 0
