@@ -71,7 +71,13 @@ func (e *Engine) baseBranch() string {
 // Post-cutover tasks require either a valid latest-round passing SpecReview matching t.SpecReviewID,
 // or an eligible FastTrack task (empty SpecPath, non-hardened profile, non-dual review mode).
 func CanExecuteCodeTask(s book.State, t book.Task, cutoverAt int64) bool {
-	if t.Role == "recovery" && scheduler.Proven(s, t) {
+	if t.Role == "recovery" {
+		if !t.Stage3Required && (cutoverAt <= 0 || t.Created < cutoverAt) {
+			return true
+		}
+		if !scheduler.Proven(s, t) {
+			return false
+		}
 		if parent, ok := s.Tasks[t.Parent]; ok && parent.ID != "" {
 			return CanExecuteCodeTask(s, parent, cutoverAt)
 		}
@@ -199,9 +205,16 @@ func (e *Engine) Validate() error {
 }
 func (e *Engine) pool(role string) []runtime.Seat {
 	providers := e.RoleProviders[role]
-	return slices.DeleteFunc(slices.Clone(e.Seats), func(s runtime.Seat) bool {
+	if role == "spec_critic" && len(providers) == 0 {
+		providers = e.RoleProviders["critic"]
+	}
+	seats := slices.DeleteFunc(slices.Clone(e.Seats), func(s runtime.Seat) bool {
 		return !s.Eligible(role) || len(providers) > 0 && !slices.Contains(providers, s.Provider)
 	})
+	if role == "spec_critic" && len(seats) == 0 {
+		return e.pool("critic")
+	}
+	return seats
 }
 func (e *Engine) stopped() bool {
 	if stopped(e.globalStop) {
@@ -325,13 +338,19 @@ func (e *Engine) Tick(ctx context.Context) error {
 
 type attempt struct {
 	*Engine
-	l               book.Lease
-	ctx             context.Context
-	t               book.Task
-	request         book.Request
-	main, base      string
-	excluded        []string
-	headlessRotated bool
+	l                book.Lease
+	ctx              context.Context
+	t                book.Task
+	request          book.Request
+	main, base       string
+	attemptID        string
+	manifestSHA256   string
+	specSnapshotPath string
+	planSnapshotPath string
+	workerEvidence   string
+	reviewDiff       string
+	excluded         []string
+	headlessRotated  bool
 }
 
 func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) error {
@@ -480,10 +499,70 @@ func (a *attempt) headlessFallbackEnabled(j runtime.Job) bool {
 	fb, ok := a.Adapter.(interface{ SupportsHeadlessPersist() bool })
 	return ok && fb.SupportsHeadlessPersist()
 }
+type callOpts struct {
+	role               string
+	file               *verify.File
+	diff               string
+	hardExcept         []string
+	preferExcept       []string
+	arbiterTargetRunID string
+	forSpecCritic      bool
+}
+
+func (a *attempt) loadSpecReviewContext(s book.State) {
+	srID := a.t.SpecReviewID
+	if srID == "" && a.t.Role == "recovery" && a.t.Parent != "" {
+		srID = s.Tasks[a.t.Parent].SpecReviewID
+	}
+	if srID == "" {
+		return
+	}
+	sr, ok := s.SpecReviews[srID]
+	if !ok || sr.ID == "" {
+		return
+	}
+	a.manifestSHA256 = sr.ManifestSHA256
+	relDir := ""
+	if sr.ReportRelPath != "" {
+		relDir = filepath.Dir(filepath.FromSlash(sr.ReportRelPath))
+	} else if sr.Project != "" && sr.CaseID != "" && sr.Round >= 1 {
+		relDir = filepath.Join(sr.Project, sr.CaseID, fmt.Sprintf("round-%d", sr.Round))
+	}
+	if relDir == "" || relDir == "." {
+		return
+	}
+	var roots []string
+	if a.Home != "" {
+		roots = append(roots, filepath.Join(a.Home, ".local", "state", "df3-live", "spec-reviews"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && home != a.Home {
+		roots = append(roots, filepath.Join(home, ".local", "state", "df3-live", "spec-reviews"))
+	}
+	for _, root := range roots {
+		specPath := filepath.Join(root, relDir, "spec.snapshot")
+		if info, err := os.Stat(specPath); err == nil && info.Mode().IsRegular() {
+			a.specSnapshotPath = specPath
+		}
+		planPath := filepath.Join(root, relDir, "plan.snapshot")
+		if info, err := os.Stat(planPath); err == nil && info.Mode().IsRegular() {
+			a.planSnapshotPath = planPath
+		}
+		if a.specSnapshotPath != "" || a.planSnapshotPath != "" {
+			break
+		}
+	}
+}
+
 func (a *attempt) call(role string, file *verify.File, except ...string) (book.Run, runtime.Result, book.Check, error) {
+	return a.callWithOpts(a.ctx, callOpts{role: role, file: file, hardExcept: except})
+}
+
+func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, runtime.Result, book.Check, error) {
 	var r book.Run
 	var result runtime.Result
 	var f book.Check
+	role := opts.role
+	file := opts.file
 	spec, ok := book.LookupProfile(a.t.Profile)
 	if !ok {
 		return r, result, f, fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
@@ -493,23 +572,46 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		return r, result, f, err
 	}
 	seats := a.pool(role)
-	if role == "critic" && spec.PreferredCritic != "" && slices.ContainsFunc(seats, func(s runtime.Seat) bool { return strings.EqualFold(key(s), spec.PreferredCritic) }) {
-		seats = preferred(seats, spec.PreferredCritic)
-	}
 	maxTries := len(seats) + 1
 	if role == "check" {
 		maxTries = 1
 	}
+	isReview := role == "critic" || role == "spec_critic" || role == "arbiter"
+	reviewDiff := opts.diff
+	if isReview && reviewDiff == "" {
+		if a.reviewDiff != "" {
+			reviewDiff = a.reviewDiff
+		} else if a.main != "" && a.t.Worktree != "" && a.t.SHA != "" {
+			if d, derr := runtime.Git(a.t.Worktree, "diff", "--no-ext-diff", "--no-textconv", a.main, a.t.SHA); derr == nil {
+				reviewDiff = d
+			}
+		}
+	}
+	localExcluded := slices.Clone(a.excluded)
 	for range maxTries {
+		if ctx.Err() != nil {
+			return r, result, f, ctx.Err()
+		}
 		var seat runtime.Seat
 		var err error
 		switch role {
 		case "worker":
-			seat, err = a.routeWorkerForTask(a.t, a.quota(), a.excluded)
+			seat, err = a.routeWorkerForTask(a.t, a.quota(), localExcluded)
 		case "check":
 			seat = a.Seats[0]
+		case "critic", "spec_critic", "arbiter":
+			hard := append(slices.Clone(opts.hardExcept), localExcluded...)
+			if len(opts.preferExcept) > 0 {
+				seat, err = a.routeReviewForTask(role, a.t, reviewDiff, a.quota(), append(slices.Clone(hard), opts.preferExcept...)...)
+				if err != nil {
+					seat, err = a.routeReviewForTask(role, a.t, reviewDiff, a.quota(), hard...)
+				}
+			} else {
+				seat, err = a.routeReviewForTask(role, a.t, reviewDiff, a.quota(), hard...)
+			}
 		default:
-			seat, err = runtime.Route(seats, a.quota(), append(except, a.excluded...)...)
+			hard := append(slices.Clone(opts.hardExcept), localExcluded...)
+			seat, err = a.routeReviewForTask(role, a.t, "", a.quota(), hard...)
 		}
 		if err != nil {
 			return r, result, f, errQuota
@@ -517,9 +619,12 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if err = a.fence(); err != nil {
 			return r, result, f, err
 		}
+		if ctx.Err() != nil {
+			return r, result, f, ctx.Err()
+		}
 		id := "df3-" + strings.ToLower(rand.Text())
 		effort := a.t.Effort
-		if role == "critic" || role == "arbiter" {
+		if isReview {
 			effort = spec.CriticEffort
 		} else if effort == "" {
 			effort = spec.WorkerEffort
@@ -528,7 +633,6 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if spec.StrictScope || len(a.t.AllowedPaths) > 0 {
 			scopeMode = "strict"
 		}
-		isReview := role == "critic" || role == "arbiter"
 		job := runtime.Job{
 			Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: scopeMode,
 			Project: a.Project, Space: a.Space, Profile: spec.Name,
@@ -539,6 +643,12 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			job.BaseAfterDeps = a.t.BaseAfterDeps
 			job.FastTrack = a.t.FastTrack
 			job.UrgentIncident = a.t.UrgentIncident
+		}
+		if role == "spec_critic" || (role == "arbiter" && opts.forSpecCritic) {
+			job.SpecSnapshotPath = a.specSnapshotPath
+			job.PlanSnapshotPath = a.planSnapshotPath
+			job.TaskDoD = a.t.DoD
+			job.WorkerEvidence = a.workerEvidence
 		}
 		if !isReview {
 			job.Feedback = a.t.Feedback
@@ -565,8 +675,12 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
 		}
-		if (role == "critic" || role == "arbiter") && !interactive(a.Adapter, job) {
-			job.Diff, err = runtime.Git(job.Tree, "diff", "--no-ext-diff", "--no-textconv", a.main, job.SHA)
+		if isReview && !interactive(a.Adapter, job) {
+			if reviewDiff != "" {
+				job.Diff = reviewDiff
+			} else {
+				job.Diff, err = runtime.Git(job.Tree, "diff", "--no-ext-diff", "--no-textconv", a.main, job.SHA)
+			}
 			if err != nil || runtime.SensitiveDiff(job.Diff) {
 				return r, result, f, fault.New("REVIEW_DIFF", "Check the base and candidate commits and remove any sensitive data from the review packet")
 			}
@@ -581,7 +695,22 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 				return r, result, f, fault.New("CODEX_TRUST", "Enable trustcodex for the isolated CLI home and verify config.toml permissions")
 			}
 		}
-		r = book.Run{ID: id, Task: a.t.ID, Role: role, Machine: a.Machine, Provider: seat.Provider, Family: seat.Family, Model: seat.Model, SHA: a.t.SHA, Rework: a.t.Rework > 0, Status: "running", Attempt: 1}
+		r = book.Run{
+			ID:                 id,
+			Task:               a.t.ID,
+			Role:               role,
+			Machine:            a.Machine,
+			Provider:           seat.Provider,
+			Family:             seat.Family,
+			Model:              seat.Model,
+			SHA:                a.t.SHA,
+			Rework:             a.t.Rework > 0,
+			Status:             "running",
+			Attempt:            1,
+			AttemptID:          a.attemptID,
+			ArbiterTargetRunID: opts.arbiterTargetRunID,
+			ManifestSHA256:     a.manifestSHA256,
+		}
 		if role == "check" {
 			r.Provider, r.Family, r.Model = "local", "", file.Kind
 		}
@@ -593,10 +722,12 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 				return fault.New("COST_CAP", "No remaining request budget for this seat. Check the cap and reservations")
 			}
 			r.Reserved = job.MaxCostMicro
-			if role == "critic" || role == "arbiter" {
-				for _, id := range slices.Sorted(maps.Keys(x.Checks)) {
-					c := x.Checks[id]
-					if c.SHA == job.SHA && x.Runs[c.Run].Task == a.t.ID {
+			if isReview {
+				job.Checks = nil
+				for _, cid := range slices.Sorted(maps.Keys(x.Checks)) {
+					c := x.Checks[cid]
+					cr := x.Runs[c.Run]
+					if c.SHA == job.SHA && cr.Task == a.t.ID && (a.attemptID == "" || cr.AttemptID == a.attemptID) {
 						job.Checks = append(job.Checks, c)
 					}
 				}
@@ -610,12 +741,15 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			x.Put(r)
 			v := x.Leases[a.l.ID]
 			v.Run = id
+			if !slices.Contains(v.Runs, id) {
+				v.Runs = append(v.Runs, id)
+			}
 			x.Put(v)
 			t := x.Tasks[a.t.ID]
 			switch role {
 			case "check":
 				t.Status = "checking"
-			case "critic":
+			case "critic", "spec_critic":
 				t.Status = "reviewing"
 			case "arbiter":
 				t.Status = "arbitrating"
@@ -626,7 +760,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		if err != nil {
 			return r, result, f, err
 		}
-		result, err = a.Adapter.Call(a.ctx, job)
+		result, err = a.Adapter.Call(ctx, job)
 		complete := slices.Contains([]string{"DONE", "APPROVE", "REQUEST_CHANGES", "DEADLOCK"}, result.Verdict)
 		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA)
 		if !complete || job.ReadOnly {
@@ -661,6 +795,8 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 		r.TokensIn = result.TokensIn
 		r.TokensOut = result.TokensOut
 		r.CostMicro = result.CostMicro
+		r.TokensKnown = result.TokensKnown
+		r.CostKnown = result.CostKnown
 		switch r.Verdict {
 		case "LIMIT":
 			r.Limit = true
@@ -709,7 +845,7 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 				r.Error = fault.Summary(file.Path+" · "+f.Failure, 440)
 			}
 		}
-		canRotateHeadless := role == "worker" && seat.Provider == "agy" && job.AgyMode == runtime.AgyModeInteractivePersist && !a.headlessRotated && a.headlessFallbackEnabled(job) && (r.Status == "timeout" || r.Limit) && a.ctx.Err() == nil && runtime.Clean(job.Tree, job.SHA)
+		canRotateHeadless := role == "worker" && seat.Provider == "agy" && job.AgyMode == runtime.AgyModeInteractivePersist && !a.headlessRotated && a.headlessFallbackEnabled(job) && (r.Status == "timeout" || r.Limit) && ctx.Err() == nil && runtime.Clean(job.Tree, job.SHA)
 		err = a.change(r.Status, false, func(x *book.Tx) error {
 			r.End = x.At
 			if (r.Limit && !canRotateHeadless) || result.QuotaKnown {
@@ -746,10 +882,16 @@ func (a *attempt) call(role string, file *verify.File, except ...string) (book.R
 			continue
 		}
 		if r.Limit {
-			a.excluded = append(a.excluded, r.Family)
+			localExcluded = append(localExcluded, r.Family)
+			if !isReview {
+				a.excluded = append(a.excluded, r.Family)
+			}
 			continue
 		}
 		if r.Status != "ok" && f.ID == "" {
+			if ctx.Err() != nil {
+				return r, result, f, ctx.Err()
+			}
 			return r, result, f, fault.New(strings.ToUpper(role), r.Error)
 		}
 		return r, result, f, nil
@@ -856,10 +998,24 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 	if worker.ID == "" {
 		return book.Proof{}, false
 	}
+	attemptID := worker.AttemptID
+	manifestSHA := worker.ManifestSHA256
+	if manifestSHA == "" && t.SpecReviewID != "" {
+		manifestSHA = s.SpecReviews[t.SpecReviewID].ManifestSHA256
+	}
+	matchAttempt := func(r book.Run) bool {
+		if r.AttemptID != attemptID {
+			return false
+		}
+		if manifestSHA != "" && r.ManifestSHA256 != manifestSHA {
+			return false
+		}
+		return true
+	}
 	var checkRuns []book.Run
 	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
 		r := s.Runs[id]
-		if r.Task == t.ID && r.Role == "check" && r.SHA == t.SHA && r.Status == "ok" && r.Verdict == "DONE" && r.Start >= worker.End {
+		if r.Task == t.ID && r.Role == "check" && r.SHA == t.SHA && r.Status == "ok" && r.Verdict == "DONE" && r.Start >= worker.End && matchAttempt(r) {
 			if c := s.Checks[id]; c.ID == id && c.SHA == t.SHA && verify.Passed(c) {
 				checkRuns = append(checkRuns, r)
 			}
@@ -892,19 +1048,34 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 	var critic book.Run
 	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
 		r := s.Runs[id]
-		if r.Task == t.ID && r.Role == "critic" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Start >= lastCheckEnd && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") && r.End >= critic.End {
+		if r.Task == t.ID && r.Role == "critic" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Start >= lastCheckEnd && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") && matchAttempt(r) && r.End >= critic.End {
 			critic = r
 		}
 	}
 	if critic.ID == "" {
 		return book.Proof{}, false
 	}
-	p := book.Proof{Task: t.ID, Branch: branch, Main: main, Base: base, SHA: t.SHA, Worker: worker.ID, L1: strings.Join(checks, ","), L2: critic.ID, Hygiene: t.SHA, Files: len(files)}
+	p := book.Proof{
+		Task:           t.ID,
+		Branch:         branch,
+		Main:           main,
+		Base:           base,
+		SHA:            t.SHA,
+		Worker:         worker.ID,
+		L1:             strings.Join(checks, ","),
+		L2:             critic.ID,
+		Hygiene:        t.SHA,
+		Files:          len(files),
+		AttemptID:      attemptID,
+		ManifestSHA256: manifestSHA,
+		FastTrack:      t.FastTrack,
+	}
 	if critic.Verdict == "DEADLOCK" {
 		var arb book.Run
 		for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
 			r := s.Runs[id]
-			if r.Task == t.ID && r.Role == "arbiter" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Family != critic.Family && r.Start >= critic.End && r.Verdict == "APPROVE" && r.End >= arb.End {
+			targetOK := r.ArbiterTargetRunID == critic.ID || (r.ArbiterTargetRunID == "" && !t.Stage3Required && attemptID == "")
+			if r.Task == t.ID && r.Role == "arbiter" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Family != critic.Family && r.Start >= critic.End && r.Verdict == "APPROVE" && matchAttempt(r) && targetOK && r.End >= arb.End {
 				arb = r
 			}
 		}
@@ -912,6 +1083,33 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 			return book.Proof{}, false
 		}
 		p.Arbiter = arb.ID
+	}
+	if book.ResolveReviewPolicy(t).RequireSpecCritic {
+		var specCritic book.Run
+		for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
+			r := s.Runs[id]
+			if r.Task == t.ID && r.Role == "spec_critic" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Start >= lastCheckEnd && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") && matchAttempt(r) && r.End >= specCritic.End {
+				specCritic = r
+			}
+		}
+		if specCritic.ID == "" {
+			return book.Proof{}, false
+		}
+		p.L2Spec = specCritic.ID
+		p.SharedCriticFamily = specCritic.Family == critic.Family
+		if specCritic.Verdict == "DEADLOCK" {
+			var specArb book.Run
+			for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
+				r := s.Runs[id]
+				if r.Task == t.ID && r.Role == "arbiter" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Family != specCritic.Family && r.Start >= specCritic.End && r.Verdict == "APPROVE" && matchAttempt(r) && r.ArbiterTargetRunID == specCritic.ID && r.End >= specArb.End {
+					specArb = r
+				}
+			}
+			if specArb.ID == "" {
+				return book.Proof{}, false
+			}
+			p.SpecArbiter = specArb.ID
+		}
 	}
 	return p, release.Green(s, p)
 }
@@ -940,6 +1138,7 @@ func (a *attempt) execute(s book.State) error {
 	if err := a.prepare(s); err != nil {
 		return err
 	}
+	a.loadSpecReviewContext(s)
 	if a.t.Role == "teamlead" {
 		r, out, _, err := a.call("teamlead", nil)
 		if err != nil {
@@ -958,23 +1157,42 @@ func (a *attempt) execute(s book.State) error {
 			return a.releaseApproved(s, p)
 		}
 	}
-	w, _, _, err := a.call("worker", nil)
+	a.attemptID = "att-" + strings.ToLower(rand.Text())
+	w, wRes, _, err := a.call("worker", nil)
 	if err != nil {
 		return err
 	}
 	if w.Verdict != "DONE" {
 		return fault.New("WORKER_VERDICT", "No accepted submission")
 	}
+	a.workerEvidence = fault.Summary(wRes.Evidence, 600)
+	if a.workerEvidence == "" {
+		a.workerEvidence = w.Error
+	}
 	if err = runtime.Inspect(a.t.Worktree, a.main, w.SHA); err != nil {
 		return err
 	}
-	if spec.StrictSecurityGate && spec.Name == book.ProfileHardened {
-		diff, diffErr := runtime.Git(a.t.Worktree, "diff", "--no-ext-diff", "--no-textconv", a.main, w.SHA)
-		if diffErr != nil || runtime.SensitiveDiff(diff) {
-			return fault.New("SECURITY_GATE", "Hardened security and PII gate rejected candidate diff")
-		}
+	diff, diffErr := runtime.Git(a.t.Worktree, "diff", "--no-ext-diff", "--no-textconv", a.main, w.SHA)
+	if diffErr != nil {
+		return fault.New("REVIEW_DIFF", "Check the base and candidate commits and remove any sensitive data from the review packet")
 	}
-	p := book.Proof{Task: a.t.ID, Branch: a.baseBranch(), Main: a.main, Base: a.base, SHA: w.SHA, Worker: w.ID, Hygiene: w.SHA, Files: len(a.checks())}
+	a.reviewDiff = diff
+	if spec.StrictSecurityGate && spec.Name == book.ProfileHardened && runtime.SensitiveDiff(diff) {
+		return fault.New("SECURITY_GATE", "Hardened security and PII gate rejected candidate diff")
+	}
+	p := book.Proof{
+		Task:           a.t.ID,
+		Branch:         a.baseBranch(),
+		Main:           a.main,
+		Base:           a.base,
+		SHA:            w.SHA,
+		Worker:         w.ID,
+		Hygiene:        w.SHA,
+		Files:          len(a.checks()),
+		AttemptID:      a.attemptID,
+		ManifestSHA256: a.manifestSHA256,
+		FastTrack:      a.t.FastTrack,
+	}
 	var checks []string
 	for _, file := range a.checks() {
 		r, _, f, err := a.call("check", &file)
@@ -990,20 +1208,31 @@ func (a *attempt) execute(s book.State) error {
 		checks = append(checks, f.ID)
 	}
 	p.L1 = strings.Join(checks, ",")
-	if spec.L2OptionalForTrivial && !a.Publish && !a.isPostCutover(a.t) && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
+	reviewPolicy := book.ResolveReviewPolicy(a.t)
+	if reviewPolicy.AllowL2Skipped && !a.Publish && !a.isPostCutover(a.t) && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
 		p.L2Skipped = true
-	} else {
-		c, _, _, err := a.call("critic", nil, w.Family)
+	} else if !reviewPolicy.RequireSpecCritic {
+		c, _, _, err := a.callWithOpts(a.ctx, callOpts{
+			role:       "critic",
+			diff:       a.reviewDiff,
+			hardExcept: []string{w.Family},
+		})
 		if err != nil {
 			return err
 		}
 		p.L2 = c.ID
 		if c.Verdict == "DEADLOCK" {
-			c, _, _, err = a.call("arbiter", nil, w.Family, c.Family)
+			arb, _, _, err := a.callWithOpts(a.ctx, callOpts{
+				role:               "arbiter",
+				diff:               a.reviewDiff,
+				hardExcept:         []string{w.Family, c.Family},
+				arbiterTargetRunID: c.ID,
+			})
 			if err != nil {
 				return err
 			}
-			p.Arbiter = c.ID
+			p.Arbiter = arb.ID
+			c = arb
 		}
 		if c.Verdict == "REQUEST_CHANGES" && (strings.HasPrefix(c.Error, "P0") || strings.HasPrefix(c.Error, "P1")) {
 			return a.retry(c.Error)
@@ -1011,6 +1240,111 @@ func (a *attempt) execute(s book.State) error {
 		if c.Verdict != "APPROVE" {
 			return fault.New("REVIEW_UNRESOLVED", "No independent approval. Check critic and arbiter findings")
 		}
+	} else {
+		q := a.quota()
+		seat5B, err5B := a.routeReviewForTask("critic", a.t, a.reviewDiff, q, w.Family)
+		if err5B != nil {
+			return errQuota
+		}
+		var preferExcept5A, preferExcept5B []string
+		if _, err := a.routeReviewForTask("spec_critic", a.t, a.reviewDiff, q, w.Family, seat5B.Family); err == nil {
+			preferExcept5A = []string{seat5B.Family}
+		} else if seat5A, err := a.routeReviewForTask("spec_critic", a.t, a.reviewDiff, q, w.Family); err != nil {
+			return errQuota
+		} else if _, err := a.routeReviewForTask("critic", a.t, a.reviewDiff, q, w.Family, seat5A.Family); err == nil {
+			preferExcept5B = []string{seat5A.Family}
+		}
+
+		type branchResult struct {
+			critic   book.Run
+			arbiter  book.Run
+			final    book.Run
+			err      error
+			canceled bool
+		}
+		reviewCtx, cancelReview := context.WithCancel(a.ctx)
+		defer cancelReview()
+
+		runBranch := func(role string, preferExcept []string) branchResult {
+			var res branchResult
+			c, _, _, err := a.callWithOpts(reviewCtx, callOpts{
+				role:         role,
+				diff:         a.reviewDiff,
+				hardExcept:   []string{w.Family},
+				preferExcept: preferExcept,
+			})
+			if err != nil {
+				res.err = err
+				res.canceled = errors.Is(err, context.Canceled) && a.ctx.Err() == nil
+				cancelReview()
+				return res
+			}
+			res.critic = c
+			res.final = c
+			if c.Verdict == "DEADLOCK" {
+				arb, _, _, err := a.callWithOpts(reviewCtx, callOpts{
+					role:               "arbiter",
+					diff:               a.reviewDiff,
+					hardExcept:         []string{w.Family, c.Family},
+					arbiterTargetRunID: c.ID,
+					forSpecCritic:      role == "spec_critic",
+				})
+				if err != nil {
+					res.err = err
+					res.canceled = errors.Is(err, context.Canceled) && a.ctx.Err() == nil
+					cancelReview()
+					return res
+				}
+				res.arbiter = arb
+				res.final = arb
+			}
+			if res.final.Verdict != "APPROVE" {
+				cancelReview()
+			}
+			return res
+		}
+
+		var res5A, res5B branchResult
+		var wg sync.WaitGroup
+		wg.Go(func() { res5A = runBranch("spec_critic", preferExcept5A) })
+		wg.Go(func() { res5B = runBranch("critic", preferExcept5B) })
+		wg.Wait()
+
+		if a.ctx.Err() != nil {
+			return a.ctx.Err()
+		}
+		if res5A.err == errQuota || res5B.err == errQuota {
+			return errQuota
+		}
+		var findings []string
+		for _, res := range []branchResult{res5B, res5A} {
+			if res.err == nil && res.final.Verdict == "REQUEST_CHANGES" && (strings.HasPrefix(res.final.Error, "P0") || strings.HasPrefix(res.final.Error, "P1")) {
+				findings = append(findings, res.final.Error)
+			}
+		}
+		if len(findings) > 0 {
+			return a.retry(strings.Join(findings, "\n"))
+		}
+		if res5B.err != nil && !res5B.canceled {
+			return res5B.err
+		}
+		if res5A.err != nil && !res5A.canceled {
+			return res5A.err
+		}
+		if res5B.err != nil {
+			return res5B.err
+		}
+		if res5A.err != nil {
+			return res5A.err
+		}
+		if res5A.final.Verdict != "APPROVE" || res5B.final.Verdict != "APPROVE" {
+			return fault.New("REVIEW_UNRESOLVED", "No independent approval. Check critic, spec_critic and arbiter findings")
+		}
+		p.L2 = res5B.critic.ID
+		p.Arbiter = res5B.arbiter.ID
+		p.L2Spec = res5A.critic.ID
+		p.SpecArbiter = res5A.arbiter.ID
+		p.SharedCriticFamily = res5A.critic.Family == res5B.critic.Family
 	}
 	s, err = a.B.View(0)
 	if err != nil || !release.Green(s, p) {
@@ -1023,13 +1357,17 @@ func (a *attempt) execute(s book.State) error {
 		return a.change("accepted", true, func(x *book.Tx) error {
 			a.t.Status = "done"
 			x.Put(a.t)
-			if !a.Publish && (a.t.Role == "release" || a.t.Release == "unverified") {
+			closeRequest := !a.Publish && (a.t.Role == "release" || a.t.Release == "unverified")
+			recordProof := closeRequest || (a.t.Role == "worker" && reviewPolicy.Row == book.ReviewRowIntermediateDual)
+			if recordProof {
 				p.At = x.At
 				p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
 				if !release.Green(x.State, p) {
 					return fault.New("L2_PROOF", "Acceptance proof changed before recording")
 				}
 				x.Put(p)
+			}
+			if closeRequest {
 				r := a.request
 				r.Closed = x.At
 				r.Status = "done"

@@ -20,28 +20,50 @@ func (e *Engine) Reconcile(spool string) error {
 				continue
 			}
 			t := x.Tasks[id]
-			r := x.Runs[l.Run]
-			path := filepath.Join(spool, l.Run)
-			out, err := runtime.Receipt(path)
-			if err != nil {
-				if r.ID != "" && runtime.Live(spool, r.ID) {
-					l.Until = x.At + 30000
-					x.Put(l)
-					continue
-				}
-				if l.Until > time.Now().UnixMilli() {
-					continue
-				}
+			runIDs := slices.Clone(l.Runs)
+			if l.Run != "" && !slices.Contains(runIDs, l.Run) {
+				runIDs = append(runIDs, l.Run)
 			}
-			if r.ID != "" && r.End == 0 {
+			type openRun struct {
+				run book.Run
+				out runtime.Result
+				err error
+			}
+			var open []openRun
+			anyLive := false
+			anyMissingReceipt := false
+			for _, rid := range runIDs {
+				r := x.Runs[rid]
+				if r.ID == "" || r.End != 0 {
+					continue
+				}
+				out, err := runtime.Receipt(filepath.Join(spool, r.ID))
+				if err != nil {
+					if runtime.Live(spool, r.ID) {
+						anyLive = true
+					}
+					anyMissingReceipt = true
+				}
+				open = append(open, openRun{run: r, out: out, err: err})
+			}
+			if anyLive {
+				l.Until = x.At + 30000
+				x.Put(l)
+				continue
+			}
+			if (len(open) == 0 || anyMissingReceipt) && l.Until > time.Now().UnixMilli() {
+				continue
+			}
+			for _, item := range open {
+				r := item.run
 				r.End = x.At
 				r.Status = "stopped"
 				r.Exit = 1
-				if err == nil && out.ID == r.ID && runtime.Clean(t.Worktree, out.SHA) {
-					r.SHA = out.SHA
+				if item.err == nil && item.out.ID == r.ID && runtime.Clean(t.Worktree, item.out.SHA) {
+					r.SHA = item.out.SHA
 					r.Error = "receipt retained"
 					if r.Role == "worker" {
-						t.SHA = out.SHA
+						t.SHA = item.out.SHA
 						x.Put(t)
 					}
 				}
@@ -49,7 +71,7 @@ func (e *Engine) Reconcile(spool string) error {
 			}
 			l.Token = ""
 			x.Put(l)
-			if err = x.Ask(t, "red_stop", "Сеанс прерван. Сверить квитанцию перед продолжением?", false); err != nil {
+			if err := x.Ask(t, "red_stop", "Сеанс прерван. Сверить квитанцию перед продолжением?", false); err != nil {
 				return err
 			}
 		}

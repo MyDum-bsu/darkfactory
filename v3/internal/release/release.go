@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -30,14 +31,51 @@ func Green(s book.State, p book.Proof) bool {
 	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !valid(w, "worker") || w.Verdict != "DONE" || w.ID != p.Worker {
 		return false
 	}
-	skipL2 := p.L2Skipped && p.L2 == "" && p.Arbiter == "" && book.EffectiveProfile(t.Profile) == book.ProfileQuick && !s.Projects[t.Project].Push
-	var c book.Run
+	attemptID := p.AttemptID
+	if t.Stage3Required && attemptID == "" {
+		return false
+	}
+	if w.AttemptID != attemptID {
+		return false
+	}
+	if t.SpecReviewID != "" {
+		sr, ok := s.SpecReviews[t.SpecReviewID]
+		if ok && sr.ManifestSHA256 != "" {
+			if p.ManifestSHA256 != sr.ManifestSHA256 {
+				return false
+			}
+		} else if t.Stage3Required && !t.FastTrack {
+			return false
+		}
+	} else if t.Stage3Required && !t.FastTrack {
+		return false
+	}
+	if p.ManifestSHA256 != "" && w.ManifestSHA256 != p.ManifestSHA256 {
+		return false
+	}
+	rp := book.ResolveReviewPolicy(t)
+	skipL2 := p.L2Skipped && p.L2 == "" && p.Arbiter == "" && p.L2Spec == "" && p.SpecArbiter == "" && !p.SharedCriticFamily && rp.AllowL2Skipped && !s.Projects[t.Project].Push
+	var c, sc book.Run
 	if !skipL2 {
 		if p.L2Skipped {
 			return false
 		}
 		c = s.Runs[p.L2]
-		if c.ID != p.L2 || !valid(c, "critic") || w.Family == c.Family || p.At != 0 && p.At < c.End {
+		if c.ID != p.L2 || !valid(c, "critic") || c.AttemptID != attemptID || w.Family == c.Family || (p.ManifestSHA256 != "" && c.ManifestSHA256 != p.ManifestSHA256) || (p.At != 0 && p.At < c.End) {
+			return false
+		}
+		if rp.RequireSpecCritic {
+			if p.L2Spec == "" || p.L2Spec == p.L2 {
+				return false
+			}
+			sc = s.Runs[p.L2Spec]
+			if sc.ID != p.L2Spec || !valid(sc, "spec_critic") || sc.AttemptID != attemptID || w.Family == sc.Family || (p.ManifestSHA256 != "" && sc.ManifestSHA256 != p.ManifestSHA256) || (p.At != 0 && p.At < sc.End) {
+				return false
+			}
+			if p.SharedCriticFamily != (sc.Family == c.Family) {
+				return false
+			}
+		} else if p.L2Spec != "" || p.SpecArbiter != "" || p.SharedCriticFamily {
 			return false
 		}
 	}
@@ -45,7 +83,7 @@ func Green(s book.State, p book.Proof) bool {
 	end := w.End
 	for _, id := range strings.Split(p.L1, ",") {
 		l, f := s.Runs[id], s.Checks[id]
-		if !valid(l, "check") || l.ID != id || l.Verdict != "DONE" || l.Start < end || (!skipL2 && l.End > c.Start) || f.ID != id || f.Run != id || f.SHA != p.SHA || !verify.Passed(f) || f.Skipped < 0 || f.Failure != "" || !filepath.IsLocal(f.Path) || paths[filepath.Clean(f.Path)] {
+		if !valid(l, "check") || l.ID != id || l.Verdict != "DONE" || l.AttemptID != attemptID || (p.ManifestSHA256 != "" && l.ManifestSHA256 != p.ManifestSHA256) || l.Start < end || (!skipL2 && l.End > c.Start) || (sc.ID != "" && l.End > sc.Start) || f.ID != id || f.Run != id || f.SHA != p.SHA || !verify.Passed(f) || f.Skipped < 0 || f.Failure != "" || !filepath.IsLocal(f.Path) || paths[filepath.Clean(f.Path)] {
 			return false
 		}
 		paths[filepath.Clean(f.Path)] = true
@@ -59,9 +97,27 @@ func Green(s book.State, p book.Proof) bool {
 	}
 	if p.Arbiter != "" {
 		a := s.Runs[p.Arbiter]
-		return a.ID == p.Arbiter && (p.At == 0 || p.At >= a.End) && valid(a, "arbiter") && a.Family != w.Family && a.Family != c.Family && a.Verdict == "APPROVE" && a.Start >= c.End && c.Verdict == "DEADLOCK"
+		targetOK := a.ArbiterTargetRunID == c.ID || (a.ArbiterTargetRunID == "" && !t.Stage3Required && attemptID == "")
+		if a.ID != p.Arbiter || (p.At != 0 && p.At < a.End) || !valid(a, "arbiter") || a.AttemptID != attemptID || (p.ManifestSHA256 != "" && a.ManifestSHA256 != p.ManifestSHA256) || a.Family == w.Family || a.Family == c.Family || a.Verdict != "APPROVE" || a.Start < c.End || c.Verdict != "DEADLOCK" || !targetOK {
+			return false
+		}
+	} else if c.Verdict != "APPROVE" {
+		return false
 	}
-	return c.Verdict == "APPROVE"
+	if sc.ID != "" {
+		if p.SpecArbiter != "" {
+			if p.SpecArbiter == p.Arbiter {
+				return false
+			}
+			sa := s.Runs[p.SpecArbiter]
+			if sa.ID != p.SpecArbiter || (p.At != 0 && p.At < sa.End) || !valid(sa, "arbiter") || sa.AttemptID != attemptID || (p.ManifestSHA256 != "" && sa.ManifestSHA256 != p.ManifestSHA256) || sa.Family == w.Family || sa.Family == sc.Family || sa.Verdict != "APPROVE" || sa.Start < sc.End || sc.Verdict != "DEADLOCK" || sa.ArbiterTargetRunID != sc.ID {
+				return false
+			}
+		} else if sc.Verdict != "APPROVE" {
+			return false
+		}
+	}
+	return true
 }
 func Allowed(project string) bool {
 	return regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(project) && project != "personal-intel" && project != "moml-course"
@@ -144,7 +200,33 @@ func Record(x *book.Tx, p book.Proof) error {
 		return x.Ask(t, "red_stop", "RELEASE_"+strings.ToUpper(p.Failed)+" · Выпуск остановлен. Проверьте результат этапа и SHA перед продолжением.", false)
 	}
 	id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-	x.Put(book.Task{ID: id, Request: t.Request, Project: t.Project, Parent: t.ID, Profile: t.Profile, Role: "recovery", Title: "Восстановление · " + t.Title, Feedback: p.Failed, Branch: "df3/" + id, Effort: t.Effort, Max: t.Max, Created: x.At, Status: "queued", Priority: 1, Release: "unverified", SHA: p.SHA})
+	x.Put(book.Task{
+		ID:                id,
+		Request:           t.Request,
+		Project:           t.Project,
+		Parent:            t.ID,
+		Profile:           t.Profile,
+		Role:              "recovery",
+		Title:             "Восстановление · " + t.Title,
+		Feedback:          p.Failed,
+		Branch:            "df3/" + id,
+		Effort:            t.Effort,
+		Max:               t.Max,
+		Created:           x.At,
+		Status:            "queued",
+		Priority:          1,
+		Release:           "unverified",
+		SHA:               p.SHA,
+		Stage3Required:    t.Stage3Required,
+		RequireSpecReview: t.RequireSpecReview,
+		SecurityAudit:     t.SecurityAudit,
+		FastTrack:         t.FastTrack,
+		UrgentIncident:    t.UrgentIncident,
+		SpecPath:          t.SpecPath,
+		SpecReviewID:      t.SpecReviewID,
+		PlanPath:          t.PlanPath,
+		AllowedPaths:      slices.Clone(t.AllowedPaths),
+	})
 	x.Put(book.Decision{ID: fmt.Sprintf("D%d", len(x.Decisions)+1), Task: id, Actor: "recovery", Failure: p.ID, Reason: p.Failed, SHA: p.SHA, At: x.At})
 	return nil
 }

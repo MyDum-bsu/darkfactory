@@ -182,14 +182,16 @@ func (d *dagLifecycleAdapter) Call(ctx context.Context, j runtime.Job) (runtime.
 			return r, err
 		}
 
-	case "critic":
+	case "critic", "spec_critic":
 		if !j.ReadOnly || strings.TrimSpace(j.Diff) == "" {
 			return r, book.ErrDenied
 		}
 		d.mu.Lock()
 		wFam := d.workerFamily[id]
-		d.criticFamily[id] = j.Seat.Family
-		if id == "T02" {
+		if j.Role == "critic" {
+			d.criticFamily[id] = j.Seat.Family
+		}
+		if id == "T02" && j.Role == "critic" {
 			d.t02CriticSeen++
 		}
 		seen := d.t02CriticSeen
@@ -199,7 +201,7 @@ func (d *dagLifecycleAdapter) Call(ctx context.Context, j runtime.Job) (runtime.
 		if wFam == "" || j.Seat.Family == wFam {
 			return r, fmt.Errorf("L2 family %q collided with worker family %q on %s", j.Seat.Family, wFam, id)
 		}
-		if id == "T02" && seen == 1 {
+		if id == "T02" && j.Role == "critic" && seen == 1 {
 			r.Verdict = "REQUEST_CHANGES"
 			r.Finding = "P1 · Missing boundary guard in T02.txt"
 			return r, nil
@@ -470,5 +472,127 @@ test('l1_gate', () => {
 		if adapter.workerFamily[taskID] != "google" || adapter.criticFamily[taskID] != "openai" {
 			t.Fatalf("cross-family mismatch on %s: worker=%q critic=%q", taskID, adapter.workerFamily[taskID], adapter.criticFamily[taskID])
 		}
+	}
+}
+
+func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+
+	repo := filepath.Join(root, "repo")
+	bareRemote := filepath.Join(root, "remote.git")
+	treesRoot := filepath.Join(root, "trees")
+	for _, dir := range []string{repo, bareRemote, treesRoot} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runtime.Git(dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+		return out
+	}
+	git(bareRemote, "init", "--bare", "--initial-branch=main")
+	git(repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Dual Lifecycle\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(repo, "add", ".")
+	git(repo, "commit", "-m", "initial base")
+	baseSHA := git(repo, "rev-parse", "HEAD")
+	if _, err := localBareGit(repo, "push", bareRemote, baseSHA+":refs/heads/main"); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := book.Open(filepath.Join(root, "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	manifest := strings.Repeat("d", 64)
+	if err := b.Change(0, "seed_dual_lifecycle", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "lab", Name: "Lab", Rank: 1, Slots: 2, Push: true, Base: "main", DefaultProfile: book.ProfileFeature})
+		x.Put(book.SpecReview{
+			ID: "SR1", Project: "lab", CaseID: "case-lab-1", Round: 1,
+			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", Profile: book.ProfileFeature,
+			ManifestSHA256: manifest, Status: "pass", OpenFindings: 0,
+			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+			AuthorFamilies: []string{"google"}, At: x.At,
+		})
+		x.Put(book.Request{
+			ID: "R1", Project: "lab", Title: "Post-cutover dual release", Outcome: "Verified",
+			Raw: "Dual release", Profile: book.ProfileFeature, Status: "active", Priority: 1, Created: x.At,
+		})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "lab", Profile: book.ProfileFeature,
+			Title: "Dual release", Role: "release", Status: "queued",
+			Branch: "df3/T01", Effort: "high", Priority: 1, Max: 2,
+			Created: x.At, SHA: baseSHA, Release: "unverified",
+			Stage3Required: true, RequireSpecReview: true,
+			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", SpecReviewID: "SR1",
+			AllowedPaths: []string{"src/"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &dualHarness{editFile: "src/release.go", barrier: newTwoWayBarrier(5 * time.Second)}
+	tr := &bareRemoteTransport{repo: repo, bareRemote: bareRemote, branch: "main"}
+	eng := Engine{
+		B: b,
+		Policy: Policy{
+			Branch: "main", Project: "lab", Repo: repo, Home: root, Root: treesRoot,
+			Machine: "cloud-worker", LastVerified: baseSHA, TrustCodex: true, Publish: true,
+			Stage3CutoverAt: 1000, L1Cmd: "true", Scope: []string{"src/"},
+			Seats: []runtime.Seat{
+				{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+				{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+				{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+			},
+			Limits: scheduler.Limits{
+				Slots: 2, SlotMiB: 1, FreeMiB: 8,
+				Quota: map[string]int{
+					"agy/gemini-4-neon":   90,
+					"codex/gpt-6.3-astra": 85,
+					"devin/swe-2.1":       80,
+				},
+			},
+		},
+		Adapter:   h,
+		Transport: tr,
+	}
+
+	// Tick 1: T01 passes parallel 5A+5B -> fails first smoke -> rolls back -> schedules recovery T02 inheriting all 10 fields.
+	if err := eng.Tick(t.Context()); err != nil {
+		t.Fatalf("tick 1 failed: %v", err)
+	}
+	s1, _ := b.View(0)
+	if p1 := s1.Proofs["P1"]; p1.L2 == "" || p1.L2Spec == "" || p1.ManifestSHA256 != manifest || p1.AttemptID == "" {
+		t.Fatalf("expected dual proof P1 on T01, got %+v", p1)
+	}
+	t02 := s1.Tasks["T02"]
+	if t02.Role != "recovery" || !t02.Stage3Required || !t02.RequireSpecReview || t02.SpecReviewID != "SR1" || t02.PlanPath != "docs/plan.md" || len(t02.AllowedPaths) != 1 || t02.AllowedPaths[0] != "src/" {
+		t.Fatalf("recovery T02 missing inherited fields: %+v", t02)
+	}
+
+	// Tick 2: Recovery T02 passes fresh parallel 5A+5B barrier -> smoke passes -> verified_in_book Proof P2!
+	h.mu.Lock()
+	h.barrier = newTwoWayBarrier(5 * time.Second)
+	h.mu.Unlock()
+	if err := eng.Tick(t.Context()); err != nil {
+		t.Fatalf("tick 2 (recovery T02) failed: %v", err)
+	}
+	s2, _ := b.View(0)
+	p2 := s2.Proofs["P2"]
+	if !release.Verified(s2, p2) || p2.L2Spec == "" || p2.ManifestSHA256 != manifest || p2.AttemptID == "" {
+		t.Fatalf("expected verified dual recovery proof P2, got %+v", p2)
+	}
+	if s2.Requests["R1"].Status != "done" || s2.Tasks["T02"].Release != "verified_in_book" {
+		t.Fatalf("expected R1 done and T02 verified_in_book, got R1=%+v T02=%+v", s2.Requests["R1"], s2.Tasks["T02"])
 	}
 }

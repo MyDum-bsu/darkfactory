@@ -109,7 +109,7 @@ func (h *profileHarness) Call(ctx context.Context, j runtime.Job) (runtime.Resul
 		if err != nil && r.Exit < 1 {
 			return r, err
 		}
-	case "critic":
+	case "critic", "spec_critic":
 		if !j.ReadOnly {
 			return r, book.ErrDenied
 		}
@@ -747,8 +747,8 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	if t02.ID != "T02" || t02.Role != "recovery" || t02.Parent != "T01" || t02.Status != "queued" {
 		t.Fatalf("expected queued recovery task T02 for failed T01, got %+v", t02)
 	}
-	if t02.SpecReviewID != "" || t02.FastTrack || t02.Stage3Required {
-		t.Fatalf("expected raw release.Record recovery task without Stage 3 fields, got %+v", t02)
+	if t02.SpecReviewID != "SR1" || t02.SpecPath != "docs/spec.md" || t02.FastTrack || !t02.Stage3Required || t02.Profile != book.ProfileFeature {
+		t.Fatalf("expected release.Record recovery task to inherit Stage 3 fields from T01, got %+v", t02)
 	}
 	if !scheduler.Proven(s, t02) {
 		t.Fatalf("expected scheduler.Proven(s, T02) == true")
