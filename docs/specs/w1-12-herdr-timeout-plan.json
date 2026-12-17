@@ -1,0 +1,23 @@
+{
+  "plan_id": "w1-12-herdr-timeout",
+  "project": "darkfactory",
+  "profile": "quick",
+  "outcome": "Align Herdr readDf3 HTTPS/exec timeouts (15000ms) and localRead curl --max-time (14s) with live 44k-row /api/factory-events latency (5.77s) and add regression test coverage.",
+  "spec_path": "docs/specs/w1-12-herdr-timeout-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W1-12c",
+      "title": "W1-12c: Align Herdr readDf3 (15000ms) and localRead curl (--max-time 14) timeouts with tests",
+      "dod": "Per docs/specs/w1-12-herdr-timeout-spec.md: (1) In ops/herdr/app/mods/factory-map/df3-model.js raise localRead curl --max-time 4 to --max-time 14 preserving POSIX quoting; (2) In ops/herdr/app/mods/factory-map/df3-view.js raise readDf3 AbortSignal.timeout(5000) and exec timeout 8000 to 15000; (3) In ops/herdr/herdr-df3-panel.test.mjs assert --max-time 14 on LOCAL_API_SH/LOCAL_SCORECARD_SH/factoryEventsRequest, assert 15000 timeout passed to AbortSignal.timeout and exec, and test delayed worker fallback response without slow wall sleeps. Verify all 4 Herdr JS test suites pass cleanly.",
+      "allowed_paths": [
+        "ops/herdr/app/mods/factory-map/df3-model.js",
+        "ops/herdr/app/mods/factory-map/df3-view.js",
+        "ops/herdr/herdr-df3-panel.test.mjs"
+      ],
+      "priority": 1,
+      "stack": "node",
+      "field": "bluefield",
+      "review_mode": "code_only"
+    }
+  ]
+}
