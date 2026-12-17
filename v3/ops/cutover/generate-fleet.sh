@@ -162,6 +162,7 @@ RETIRED_RE = re.compile(
 )
 SPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 SPACE_MACHINE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")
+SPACE_HOME_METACHARS = frozenset(";|&$`'\"\\<>(){}[]*?!#~")
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 
@@ -171,13 +172,18 @@ if bool(space_machine) != bool(space_home_arg):
     sys.exit("FATAL: supply --space-machine and --space-home together")
 if space_machine:
     # Match Herdr's machine aliases and reject unresolved deployment placeholders.
-    if not SPACE_MACHINE_RE.fullmatch(space_machine) or "__DF_" in space_machine:
+    if (
+        not SPACE_MACHINE_RE.fullmatch(space_machine)
+        or space_machine.lower() == "local"
+        or "__DF_" in space_machine
+    ):
         sys.exit("FATAL: invalid --space-machine host")
     space_home_arg = space_home_arg.removesuffix("/")
     if (
         not space_home_arg.startswith("/")
-        or any(part in ("", ".", "..") for part in space_home_arg.split("/")[1:])
+        or any(part.strip() in ("", ".", "..") for part in space_home_arg.split("/")[1:])
         or not space_home_arg.isprintable() or space_home_arg != space_home_arg.strip()
+        or not SPACE_HOME_METACHARS.isdisjoint(space_home_arg)
         or "__DF_" in space_home_arg
     ):
         sys.exit("FATAL: --space-home must be a clean, absolute, non-root directory")
@@ -347,24 +353,33 @@ if sandbox_image and not IMAGE_ID_RE.match(sandbox_image):
     sys.exit(f"FATAL: invalid sandbox image ID {sandbox_image!r} (expected sha256:<64 hex>)")
 
 
-def space_path(path):
-    # Only a local binding can be resolved against this host's filesystem.
-    if space_machine:
+def normalized_machine(value):
+    return "" if value in (None, "", "local") else str(value)
+
+
+def space_path(path, existing_machine=""):
+    # Only local-to-local comparisons may resolve a registry path on this host.
+    if space_machine or existing_machine:
         return pathlib.PurePosixPath(path)
     return pathlib.Path(path).resolve()
 
 
-def known_project_folder(p, folder):
+def known_project_folder(p, folder, existing_machine):
     if not folder or ".." in folder.parts:
         return False
-    # A hub may already have this project's local Space or an adopted worktree.
-    for root in {home, space_home}:
-        if folder == space_path(root / p["repo_rel"]):
+    tree_rel = pathlib.PurePosixPath(cfg["state_rel"]) / "trees" / p["project"]
+
+    # A partial rebind can leave the hub path on the requested machine.
+    for root in {space_home, home, pathlib.PurePosixPath(target_home)}:
+        if folder == root / p["repo_rel"] or folder.is_relative_to(root / tree_rel):
             return True
-        trees = space_path(root / ".local/state/df3-live/trees")
-        if folder.is_relative_to(trees / p["project"]):
-            return True
-    return False
+    if normalized_machine(existing_machine):
+        return False
+    # Only a local source can have a checkout or tree resolved by the hub.
+    return (
+        folder == (home / p["repo_rel"]).resolve()
+        or folder.is_relative_to((home / tree_rel).resolve())
+    )
 
 
 def index_spaces(spaces_list):
@@ -379,13 +394,16 @@ def index_spaces(spaces_list):
         sid = s.get("id")
         if sid in seen_spaces and sid in by_id:
             sys.exit(f"FATAL: duplicate Herdr Space ID {sid}")
-        try:
-            folder = space_path(s["folder"]) if s.get("folder") else None
-        except OSError:
-            folder = pathlib.PurePosixPath(s["folder"])
+        machine_key = normalized_machine(s.get("machine"))
+        folder = None
+        if isinstance(s.get("folder"), str) and s["folder"]:
+            try:
+                folder = space_path(s["folder"], machine_key)
+            except OSError:
+                folder = pathlib.PurePosixPath(s["folder"])
         by_id[sid] = (s, folder)
         name_ids[s.get("name")].add(sid)
-        folder_ids[folder].add(sid)
+        folder_ids[machine_key, folder].add(sid)
     return by_id, name_ids, folder_ids
 
 
@@ -402,7 +420,7 @@ def evaluate_spaces(spaces_list):
         binding = {"name": sname, "folder": str(expected_folder)}
         if space_machine:
             binding["machine"] = space_machine
-        if (name_ids[sname] | folder_ids[expected_folder]) - {sid}:
+        if (name_ids[sname] | folder_ids[space_machine, expected_folder]) - {sid}:
             sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
         existing, ex_folder = by_id.get(sid, (None, None))
         if existing is None:
@@ -413,13 +431,16 @@ def evaluate_spaces(spaces_list):
         if space_machine:
             matches = all(existing.get(key) == value for key, value in binding.items())
         else:
-            matches = ex_name == sname and ex_folder == expected_folder
+            matches = (
+                ex_machine is None and "machine" not in existing
+                and ex_name == sname and ex_folder == expected_folder
+            )
         if matches:
             bound += 1
         elif (
             ensure_spaces and ex_name in ("", sname)
-            and (not space_machine or ex_machine in (None, "", "local", space_machine))
-            and known_project_folder(p, ex_folder)
+            and ex_machine in (None, "", "local", space_machine)
+            and known_project_folder(p, ex_folder, ex_machine)
         ):
             repairable.append((existing, binding))
         else:
@@ -436,6 +457,8 @@ def apply_space_changes(spaces_list, missing, repairable):
     if unresolved:
         sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
     for existing, binding in repairable:
+        if not space_machine:
+            existing.pop("machine", None)
         existing.update(binding)
     to_add = [{"id": p["space"], **binding, "tabs": []} for p, binding in missing]
     spaces_list.extend(to_add)
@@ -541,6 +564,13 @@ def hc_rpc_session(hc_exe: str, requests: list):
     return responses, stderr_txt
 
 
+def backup_registry(path: pathlib.Path):
+    backup = path.with_name(f"{path.name}.pre-df3-{int(time.time())}.bak")
+    shutil.copy2(path, backup)
+    os.chmod(backup, 0o600)
+    return backup.name
+
+
 def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
     backup_name = ""
     max_attempts = 8
@@ -569,10 +599,7 @@ def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
 
         summary = apply_space_changes(spaces_list, missing_spaces, repairable_spaces)
         if not backup_name and reg_path.exists():
-            backup = reg_path.with_name(f"{reg_path.name}.pre-df3-{int(time.time())}.bak")
-            shutil.copy2(reg_path, backup)
-            os.chmod(backup, 0o600)
-            backup_name = backup.name
+            backup_name = backup_registry(reg_path)
         set_resps, set_stderr = hc_rpc_session(
             hc_exe,
             [
@@ -630,9 +657,7 @@ if check_registry or ensure_spaces:
                 bound_count, missing_spaces, repairable_spaces = evaluate_spaces(spaces_list)
                 if missing_spaces or repairable_spaces:
                     summary = apply_space_changes(spaces_list, missing_spaces, repairable_spaces)
-                    backup = reg_file.with_name(f"{reg_file.name}.pre-df3-{int(time.time())}.bak")
-                    shutil.copy2(reg_file, backup)
-                    os.chmod(backup, 0o600)
+                    backup_name = backup_registry(reg_file)
                     fd, tmp_name = tempfile.mkstemp(prefix=".docs-", dir=str(reg_file.parent))
                     try:
                         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -657,7 +682,7 @@ if check_registry or ensure_spaces:
                     finally:
                         if os.path.exists(tmp_name):
                             os.unlink(tmp_name)
-                    print(f"{summary} method=locked_offline backup={backup.name}")
+                    print(f"{summary} method=locked_offline backup={backup_name}")
                 else:
                     print(f"spaces_created=0 method=locked_offline bound={bound_count}")
             finally:

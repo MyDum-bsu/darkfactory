@@ -16,6 +16,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -23,17 +25,43 @@ import (
 	"time"
 )
 
+func cutoverPath(t *testing.T, file string) string {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "ops", "cutover", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeCutoverJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeSpaceRegistry(t *testing.T, path string, spaces []map[string]any) {
+	t.Helper()
+	writeCutoverJSON(t, path, map[string]any{
+		"herdr-app": map[string]any{
+			"version": 10,
+			"value":   map[string]any{"spaces": spaces},
+		},
+	})
+}
+
 func cutoverFixture(t *testing.T, includeHilbert bool) (cutoverDir, fleetJSONPath, fakeHome, regPath string) {
 	t.Helper()
 	if exe, err := os.Executable(); err == nil {
 		_ = os.Chmod(exe, 0755)
 	}
-	var err error
-	cutoverDir, err = filepath.Abs(filepath.Join("..", "..", "ops", "cutover"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fleetJSONPath = filepath.Join(cutoverDir, "fleet-prod.json")
+	fleetJSONPath = cutoverPath(t, "fleet-prod.json")
+	cutoverDir = filepath.Dir(fleetJSONPath)
 	rawJSON, err := os.ReadFile(fleetJSONPath)
 	if err != nil {
 		t.Fatal(err)
@@ -78,15 +106,7 @@ func cutoverFixture(t *testing.T, includeHilbert bool) (cutoverDir, fleetJSONPat
 		t.Fatal(err)
 	}
 	regPath = filepath.Join(regDir, "docs.json")
-	regBytes, _ := json.Marshal(map[string]any{
-		"herdr-app": map[string]any{
-			"version": 10,
-			"value":   map[string]any{"spaces": spaces},
-		},
-	})
-	if err := os.WriteFile(regPath, regBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeSpaceRegistry(t, regPath, spaces)
 	return cutoverDir, fleetJSONPath, fakeHome, regPath
 }
 
@@ -350,16 +370,62 @@ func readCutoverFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-func checkSpaceBindings(t *testing.T, registry, fleetPath, home, machine string) {
+func readCutoverFleet(t *testing.T, path string) map[string]any {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(readCutoverFile(t, path)), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func runFleetGenerator(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "bash", slices.Concat([]string{cutoverPath(t, "generate-fleet.sh")}, args)...)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func mustGenerateFleet(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := runFleetGenerator(t, args...)
+	if err != nil {
+		t.Fatalf("generate-fleet %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+func rejectedSpaceChange(t *testing.T, registry string, args ...string) string {
+	t.Helper()
+	before := readCutoverFile(t, registry)
+	out, err := runFleetGenerator(t, slices.Concat([]string{"--registry", registry}, args)...)
+	if err == nil || !strings.HasPrefix(out, "FATAL: ") {
+		t.Fatalf("expected a registry error, got %v: %s", err, out)
+	}
+	if readCutoverFile(t, registry) != before {
+		t.Fatal("rejected change modified the registry")
+	}
+	if backups, err := filepath.Glob(registry + ".pre-df3-*.bak"); err != nil || len(backups) != 0 {
+		t.Fatalf("rejected change must create no backups, got %v, %v", backups, err)
+	}
+	return out
+}
+
+func registrySpaces(t *testing.T, registryJSON string) []map[string]any {
 	t.Helper()
 	var doc struct {
 		App struct {
 			Value struct{ Spaces []map[string]any }
 		} `json:"herdr-app"`
 	}
-	if err := json.Unmarshal([]byte(registry), &doc); err != nil {
+	if err := json.Unmarshal([]byte(registryJSON), &doc); err != nil {
 		t.Fatal(err)
 	}
+	return doc.App.Value.Spaces
+}
+
+func checkSpaceBindings(t *testing.T, registryJSON, fleetPath, home, machine string) map[string]map[string]any {
+	t.Helper()
 	var fleet struct {
 		Projects []struct {
 			Space, Name string
@@ -369,7 +435,7 @@ func checkSpaceBindings(t *testing.T, registry, fleetPath, home, machine string)
 	if err := json.Unmarshal([]byte(readCutoverFile(t, fleetPath)), &fleet); err != nil {
 		t.Fatal(err)
 	}
-	spaces := doc.App.Value.Spaces
+	spaces := registrySpaces(t, registryJSON)
 	if len(spaces) != len(fleet.Projects) || len(spaces) != 10 {
 		t.Fatalf("got %d spaces for %d projects", len(spaces), len(fleet.Projects))
 	}
@@ -388,7 +454,10 @@ func checkSpaceBindings(t *testing.T, registry, fleetPath, home, machine string)
 			t.Fatalf("%s machine=%v present=%t, want %q", project.Name, got, present, machine)
 		}
 	}
+	return byID
 }
+
+const darkfactorySpaceID = "sp7ad4b895c2e083864ce25accf8f4184b"
 
 func TestCutoverSpaceBindings(t *testing.T) {
 	t.Parallel()
@@ -402,16 +471,24 @@ func TestCutoverSpaceBindings(t *testing.T) {
 		{name: "remote-rpc", machine: "build-02.example", rpc: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, fleet, home, registry := cutoverFixture(t, false)
+			_, fleet, home, registry := cutoverFixture(t, false)
+			spaces := registrySpaces(t, readCutoverFile(t, registry))
+			wantTabs := []any{map[string]any{"id": "t1", "title": "existing tab"}}
+			for _, s := range spaces {
+				if s["id"] == darkfactorySpaceID {
+					s["tabs"], s["color"] = wantTabs, "blue"
+				}
+				if tc.machine != "" && !tc.sameHome && s["name"] == "Optimization" {
+					// A partial migration can leave the hub folder on the requested machine.
+					s["machine"] = tc.machine
+				}
+			}
+			writeSpaceRegistry(t, registry, spaces)
 			yaml := filepath.Join(home, "fleet.yaml")
-			args := []string{filepath.Join(dir, "generate-fleet.sh"), "--home", home}
+			args := []string{"--home", home}
 			run := func(extra ...string) string {
 				t.Helper()
-				out, err := exec.CommandContext(t.Context(), "bash", append(args, extra...)...).CombinedOutput()
-				if err != nil {
-					t.Fatalf("generate-fleet %v: %v\n%s", extra, err, out)
-				}
-				return string(out)
+				return mustGenerateFleet(t, slices.Concat(args, extra)...)
 			}
 			run("--output", yaml)
 			localYAML := readCutoverFile(t, yaml)
@@ -426,26 +503,39 @@ func TestCutoverSpaceBindings(t *testing.T) {
 			}
 			if tc.machine != "" {
 				args = append(args, "--space-machine", tc.machine, "--space-home", spaceHome+"/")
-				out, err := exec.CommandContext(t.Context(), "bash", append(args, "--check-registry")...).CombinedOutput()
-				if err == nil || !strings.Contains(string(out), "Herdr Space conflict") || readCutoverFile(t, registry) != original {
-					t.Fatalf("read-only remote check accepted or changed local bindings: %v, %s", err, out)
+				out := rejectedSpaceChange(t, registry, slices.Concat(args, []string{"--check-registry"})...)
+				if !strings.HasPrefix(out, "FATAL: Herdr Space conflict") {
+					t.Fatalf("expected local binding conflict: %s", out)
 				}
 			}
 			ensure := []string{"--ensure-spaces"}
 			if tc.rpc {
 				ensure = append(ensure, "--use-hc-rpc", "--hc-bin", writeConflictingHC(t, home, registry))
 			}
-			out := run(append(ensure, "--output", yaml)...)
-			if !strings.Contains(out, "spaces_created=1 (Hilbert)") || tc.machine != "" && !strings.Contains(out, "spaces_repaired=9") {
+			remoteYAML := filepath.Join(home, "remote-fleet.yaml")
+			out := run(slices.Concat(ensure, []string{"--output", remoteYAML})...)
+			if !strings.Contains(out, "spaces_created=1 (Hilbert)") {
 				t.Fatalf("unexpected Space changes: %s", out)
 			}
-			if readCutoverFile(t, yaml) != localYAML {
+			if tc.machine == "" && strings.Contains(out, "spaces_repaired=") {
+				t.Fatalf("local creation unexpectedly repaired Spaces: %s", out)
+			}
+			if tc.machine != "" && !strings.Contains(out, "spaces_repaired=9") {
+				t.Fatalf("expected all nine existing Spaces rebound: %s", out)
+			}
+			if readCutoverFile(t, remoteYAML) != localYAML {
 				t.Fatal("Space options changed the local fleet YAML")
 			}
 			bound := readCutoverFile(t, registry)
-			checkSpaceBindings(t, bound, fleet, spaceHome, tc.machine)
-			if tc.rpc && !strings.Contains(bound, "t299") {
-				t.Fatal("remote rebind lost the concurrent tab on CAS retry")
+			byID := checkSpaceBindings(t, bound, fleet, spaceHome, tc.machine)
+			if tc.rpc {
+				wantTabs = append(wantTabs, map[string]any{"id": "t299", "title": "concurrent-worker"})
+			}
+			if got := byID[darkfactorySpaceID]; got["color"] != "blue" || !reflect.DeepEqual(got["tabs"], wantTabs) {
+				t.Fatalf("lost existing tabs or metadata: %v", got)
+			}
+			if got := byID["sp22c6ca82eb664595d1e7828b405da2c4"]; !reflect.DeepEqual(got["tabs"], []any{}) {
+				t.Fatalf("new Hilbert Space must have an empty tabs array: %v", got)
 			}
 			if out := run("--check-registry"); !strings.Contains(out, "bound=10 pending=0") {
 				t.Fatalf("expected every Space bound, got %s", out)
@@ -461,92 +551,345 @@ func TestCutoverSpaceBindings(t *testing.T) {
 	}
 }
 
-func TestCutoverRemoteSpaceConflicts(t *testing.T) {
+func TestCutoverLocalSpaceConflicts(t *testing.T) {
 	t.Parallel()
-	home := t.TempDir()
-	registry := filepath.Join(home, "docs.json")
-	worker := filepath.Join(home, "worker")
-	tree := filepath.Join(worker, ".local/state/df3-live/trees/darkfactory")
 	for _, tc := range []struct {
-		name, field, value string
+		name, machine string
+		worktree      bool
 	}{
-		{"foreign-machine", "machine", "other-worker"},
-		{"foreign-name", "name", "Other project"},
-		{"foreign-folder", "folder", filepath.Join(worker, "unrelated")},
-		{"tree-escape", "folder", tree + "/../other"},
-		{"tree-prefix", "folder", tree + "-other/task"},
-		{"different-id", "id", "other-space"},
+		{"same-path", "cloud-worker", false},
+		{"adopted-worktree", "other-worker", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			space := map[string]string{
-				"id": "sp7ad4b895c2e083864ce25accf8f4184b", "name": "Darkfactory",
-				"folder": filepath.Join(worker, "projects/darkfactory"), "machine": "cloud-worker",
+			_, _, home, registry := cutoverFixture(t, true)
+			spaces := registrySpaces(t, readCutoverFile(t, registry))
+			for _, s := range spaces {
+				if !tc.worktree {
+					s["machine"] = tc.machine
+				} else if s["id"] == darkfactorySpaceID {
+					s["machine"] = tc.machine
+					s["folder"] = filepath.Join(home, ".local/state/df3-live/trees/darkfactory/T1")
+				}
 			}
-			space[tc.field] = tc.value
-			entry, err := json.Marshal(space)
-			if err != nil {
-				t.Fatal(err)
-			}
-			original := fmt.Sprintf(`{"herdr-app":{"value":{"spaces":[%s]}}}`, entry)
-			if err := os.WriteFile(registry, []byte(original), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.CommandContext(t.Context(), "bash", "../../ops/cutover/generate-fleet.sh",
-				"--home", home, "--registry", registry, "--space-home", worker, "--space-machine", "cloud-worker",
-				"--ensure-spaces", "--heal-all")
-			out, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "Herdr Space") || readCutoverFile(t, registry) != original {
-				t.Fatalf("expected conflict with untouched registry, got %v: %s", err, out)
+			writeSpaceRegistry(t, registry, spaces)
+			for _, action := range []string{"--check-registry", "--ensure-spaces"} {
+				out := rejectedSpaceChange(t, registry, "--home", home, action)
+				if !strings.HasPrefix(out, "FATAL: Herdr Space conflict for darkfactory (") {
+					t.Fatalf("%s did not reject the foreign binding: %s", action, out)
+				}
 			}
 		})
 	}
 }
 
-func TestCutoverRejectsInvalidSpaceOptions(t *testing.T) {
+func TestCutoverLocalSpaceRepair(t *testing.T) {
+	t.Parallel()
+	_, fleet, home, registry := cutoverFixture(t, true)
+	spaces := registrySpaces(t, readCutoverFile(t, registry))
+	// Even a JSON null must be removed for a canonical local binding.
+	localMarkers := []any{nil, "", "local"}
+	for i, s := range spaces {
+		s["machine"] = localMarkers[i%len(localMarkers)]
+		if s["name"] == "Optimization" {
+			s["folder"] = filepath.Join(home, ".local/state/df3-live/trees/optimization/T1")
+		}
+	}
+	writeSpaceRegistry(t, registry, spaces)
+	out := rejectedSpaceChange(t, registry, "--home", home, "--check-registry")
+	if !strings.HasPrefix(out, "FATAL: Herdr Space conflict for darkfactory (") {
+		t.Fatalf("expected a noncanonical local binding: %s", out)
+	}
+	out = mustGenerateFleet(t, "--home", home, "--ensure-spaces")
+	if !strings.HasPrefix(out, "spaces_created=0 spaces_repaired=10 method=locked_offline ") || strings.Contains(out, "()") {
+		t.Fatalf("unexpected repair-only summary: %s", out)
+	}
+	checkSpaceBindings(t, readCutoverFile(t, registry), fleet, home, "")
+	if out := mustGenerateFleet(t, "--home", home, "--check-registry"); !strings.Contains(out, "bound=10 pending=0") {
+		t.Fatalf("expected canonical local bindings after repair: %s", out)
+	}
+}
+
+func TestCutoverAdoptedSpaceRepair(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, machine string
+	}{
+		{"hub-worktree", "local"},
+		{"worker-worktree", "cloud-worker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, fleet, home, registry := cutoverFixture(t, true)
+			worker := filepath.Join(home, "worker")
+			root := home
+			if tc.machine == "cloud-worker" {
+				root = worker
+			}
+			const stateRel = "custom/state"
+			cfg := readCutoverFleet(t, fleet)
+			cfg["state_rel"] = stateRel
+			input := filepath.Join(home, "custom-fleet.json")
+			writeCutoverJSON(t, input, cfg)
+			spaces := registrySpaces(t, readCutoverFile(t, registry))
+			for _, s := range spaces {
+				if s["id"] == darkfactorySpaceID {
+					s["name"] = ""
+					s["machine"] = tc.machine
+					s["folder"] = filepath.Join(root, stateRel, "trees/darkfactory/t1")
+				}
+			}
+			writeSpaceRegistry(t, registry, spaces)
+			out := mustGenerateFleet(t, "--input", input, "--home", home, "--space-machine", "cloud-worker",
+				"--space-home", worker, "--ensure-spaces")
+			if !strings.HasPrefix(out, "spaces_created=0 spaces_repaired=10 method=locked_offline ") {
+				t.Fatalf("expected only repairs, got %s", out)
+			}
+			checkSpaceBindings(t, readCutoverFile(t, registry), input, worker, "cloud-worker")
+		})
+	}
+}
+
+func TestCutoverSpaceHubSymlinks(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"literal-home", "resolved-checkout"} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			alias := filepath.Join(t.TempDir(), "hub-link")
+			if err := os.Symlink(home, alias); err != nil {
+				t.Fatal(err)
+			}
+			folder := filepath.Join(alias, "projects/darkfactory")
+			if name == "resolved-checkout" {
+				if err := os.MkdirAll(filepath.Dir(folder), 0700); err != nil {
+					t.Fatal(err)
+				}
+				checkout := t.TempDir()
+				if err := os.Symlink(checkout, folder); err != nil {
+					t.Fatal(err)
+				}
+				folder = checkout
+			}
+			registry := filepath.Join(home, "docs.json")
+			writeSpaceRegistry(t, registry, []map[string]any{
+				{"id": darkfactorySpaceID, "name": "Darkfactory", "folder": folder, "tabs": []any{}},
+			})
+			worker := filepath.Join(home, "worker")
+			mustGenerateFleet(t, "--home", alias, "--registry", registry, "--space-home", worker,
+				"--space-machine", "cloud-worker", "--ensure-spaces")
+			checkSpaceBindings(t, readCutoverFile(t, registry), cutoverPath(t, "fleet-prod.json"), worker, "cloud-worker")
+		})
+	}
+}
+
+func TestCutoverMissingNonCreatableSpaceRPC(t *testing.T) {
+	t.Parallel()
+	_, fleet, home, registry := cutoverFixture(t, false)
+	cfg := readCutoverFleet(t, fleet)
+	for _, raw := range cfg["projects"].([]any) {
+		project := raw.(map[string]any)
+		if project["project"] == "hilbert-agent" {
+			project["create_space_if_missing"] = false
+		}
+	}
+	input := filepath.Join(home, "restricted-fleet.json")
+	writeCutoverJSON(t, input, cfg)
+	out := rejectedSpaceChange(t, registry, "--input", input, "--home", home, "--ensure-spaces",
+		"--space-machine", "cloud-worker", "--space-home", filepath.Join(home, "worker"),
+		"--use-hc-rpc", "--hc-bin", writeConflictingHC(t, home, registry))
+	if out != "FATAL: missing non-creatable Herdr Spaces for: hilbert-agent" {
+		t.Fatalf("unexpected RPC error: %s", out)
+	}
+}
+
+func TestCutoverRemoteSpaceConflicts(t *testing.T) {
+	t.Parallel()
+	const worker = "/srv/worker"
+	const folder = worker + "/projects/darkfactory"
+	const tree = worker + "/.local/state/df3-live/trees/darkfactory"
+	for _, tc := range []struct {
+		name, field string
+		value       any
+	}{
+		{"foreign-machine", "machine", "other-worker"},
+		{"foreign-name", "name", "Other project"},
+		{"foreign-folder", "folder", worker + "/unrelated"},
+		{"malformed-folder", "folder", 123},
+		{"tree-escape", "folder", tree + "/../other"},
+		{"tree-prefix", "folder", tree + "-other/task"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			registry := filepath.Join(home, "docs.json")
+			space := map[string]any{
+				"id": darkfactorySpaceID, "name": "Darkfactory", "folder": folder, "machine": "cloud-worker",
+			}
+			space[tc.field] = tc.value
+			writeSpaceRegistry(t, registry, []map[string]any{space})
+			out := rejectedSpaceChange(t, registry, "--home", home, "--space-home", worker,
+				"--space-machine", "cloud-worker", "--ensure-spaces", "--heal-all")
+			if !strings.HasPrefix(out, "FATAL: Herdr Space conflict for darkfactory (") {
+				t.Fatalf("expected binding conflict, got %s", out)
+			}
+		})
+	}
+
+	const collision = "FATAL: Herdr Space name/folder collision for darkfactory (Darkfactory)"
+	for _, tc := range []struct {
+		name   string
+		spaces []map[string]any
+		want   string
+	}{
+		{"name-collision", []map[string]any{
+			{"id": "other", "name": "Darkfactory", "folder": "/srv/unrelated", "machine": "other-worker"},
+		}, collision},
+		{"folder-collision", []map[string]any{
+			{"id": "other", "name": "Other", "folder": folder, "machine": "cloud-worker"},
+		}, collision},
+		{"duplicate-managed-id", []map[string]any{
+			{"id": darkfactorySpaceID, "name": "Stale", "folder": "/srv/stale"},
+			{"id": darkfactorySpaceID, "name": "Darkfactory", "folder": folder, "machine": "cloud-worker"},
+		}, "FATAL: duplicate Herdr Space ID " + darkfactorySpaceID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			registry := filepath.Join(home, "docs.json")
+			writeSpaceRegistry(t, registry, tc.spaces)
+			out := rejectedSpaceChange(t, registry, "--home", home, "--space-home", worker,
+				"--space-machine", "cloud-worker", "--ensure-spaces", "--heal-all")
+			if out != tc.want {
+				t.Fatalf("got %q, want %q", out, tc.want)
+			}
+		})
+	}
+}
+
+func TestCutoverSpaceFolderScope(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, target string
+		other        any
+		collision    bool
+	}{
+		{"local-vs-worker", "", "cloud-worker", false},
+		{"worker-vs-local", "cloud-worker", nil, false},
+		{"worker-vs-worker", "cloud-worker", "other-worker", false},
+		{"local-vs-local", "", nil, true},
+		{"local-vs-empty", "", "", true},
+		{"local-vs-sentinel", "", "local", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			registry := filepath.Join(home, "docs.json")
+			other := map[string]any{"id": "other", "name": "Other", "folder": filepath.Join(home, "projects/darkfactory")}
+			if tc.other != nil {
+				other["machine"] = tc.other
+			}
+			writeSpaceRegistry(t, registry, []map[string]any{other})
+			args := []string{"--home", home}
+			if tc.target != "" {
+				args = append(args, "--space-machine", tc.target, "--space-home", home)
+			}
+			if tc.collision {
+				out := rejectedSpaceChange(t, registry, slices.Concat(args, []string{"--ensure-spaces"})...)
+				if out != "FATAL: Herdr Space name/folder collision for darkfactory (Darkfactory)" {
+					t.Fatalf("unexpected local collision error: %s", out)
+				}
+				return
+			}
+			args = append(args, "--registry", registry)
+			mustGenerateFleet(t, slices.Concat(args, []string{"--ensure-spaces"})...)
+			out := mustGenerateFleet(t, slices.Concat(args, []string{"--check-registry"})...)
+			if !strings.Contains(out, "bound=10 pending=0") {
+				t.Fatalf("same path on different machines should be independent: %s", out)
+			}
+			got := registrySpaces(t, readCutoverFile(t, registry))
+			if len(got) != 11 || !reflect.DeepEqual(got[0], other) {
+				t.Fatalf("unrelated Spaces changed: %v", got)
+			}
+		})
+	}
+}
+
+func TestCutoverUnrelatedSpaceWithNonStringFolder(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
 	registry := filepath.Join(home, "docs.json")
-	const original = `{"herdr-app":{"value":{"spaces":[]}}}`
-	if err := os.WriteFile(registry, []byte(original), 0600); err != nil {
-		t.Fatal(err)
+	other := map[string]any{"id": "unrelated", "name": "Scratch", "folder": float64(123)}
+	writeSpaceRegistry(t, registry, []map[string]any{other})
+	mustGenerateFleet(t, "--home", home, "--registry", registry, "--ensure-spaces",
+		"--space-home", "/srv/worker", "--space-machine", "cloud-worker")
+	got := registrySpaces(t, readCutoverFile(t, registry))
+	if len(got) != 11 || !reflect.DeepEqual(got[0], other) {
+		t.Fatalf("unrelated Space changed: %v", got)
 	}
-	for _, tc := range []struct {
-		name string
-		args []string
-	}{
-		{"missing-machine-value", []string{"--space-machine"}},
-		{"missing-home-value", []string{"--space-home"}},
-		{"machine-only", []string{"--space-machine", "cloud-worker"}},
-		{"home-only", []string{"--space-home", home}},
-		{"empty-machine", []string{"--space-machine", "", "--space-home", home}},
-		{"empty-home", []string{"--space-machine", "cloud-worker", "--space-home", ""}},
-		{"machine-option", []string{"--space-machine", "--heal-all", "--space-home", home}},
-		{"machine-path", []string{"--space-machine", "worker/other", "--space-home", home}},
-		{"machine-placeholder", []string{"--space-machine", "host__DF_WORKER", "--space-home", home}},
-		{"machine-too-long", []string{"--space-machine", strings.Repeat("a", 129), "--space-home", home}},
-		{"machine-whitespace", []string{"--space-machine", "bad host", "--space-home", home}},
-		{"machine-control", []string{"--space-machine", "worker\n", "--space-home", home}},
-		{"relative", []string{"--space-machine", "worker", "--space-home", "relative"}},
-		{"root", []string{"--space-machine", "worker", "--space-home", "/"}},
-		{"empty-component", []string{"--space-machine", "worker", "--space-home", home + "//repo"}},
-		{"dot-component", []string{"--space-machine", "worker", "--space-home", home + "/./repo"}},
-		{"traversal", []string{"--space-machine", "worker", "--space-home", home + "/../other"}},
-		{"home-placeholder", []string{"--space-machine", "worker", "--space-home", home + "/__DF_HOME__"}},
-		{"folder-too-long", []string{"--space-machine", "worker", "--space-home", strings.Repeat("/dir", 1024)}},
-		{"home-control", []string{"--space-machine", "worker", "--space-home", home + "\n"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			args := []string{"../../ops/cutover/generate-fleet.sh", "--home", home, "--registry", registry,
-				"--ensure-spaces", "--output", filepath.Join(home, "fleet.yaml"), "--mkdirs"}
-			out, err := exec.CommandContext(t.Context(), "bash", append(args, tc.args...)...).CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "--space-") || strings.Contains(string(out), "Unknown option") {
-				t.Fatalf("expected a Space option error, got %v: %s", err, out)
+}
+
+func TestCutoverRejectsInvalidSpaceOptions(t *testing.T) {
+	t.Parallel()
+	const worker = "/srv/worker"
+	const badHost = "FATAL: invalid --space-machine host"
+	const badHome = "FATAL: --space-home must be a clean, absolute, non-root directory"
+	const incomplete = "FATAL: supply --space-machine and --space-home together"
+	reject := func(name, want string, options ...string) {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			registry := filepath.Join(home, "docs.json")
+			writeSpaceRegistry(t, registry, []map[string]any{})
+			original := readCutoverFile(t, registry)
+			args := []string{"--home", home, "--registry", registry, "--ensure-spaces",
+				"--output", filepath.Join(home, "fleet.yaml"), "--mkdirs"}
+			out, err := runFleetGenerator(t, slices.Concat(args, options)...)
+			if err == nil || out != want {
+				t.Fatalf("expected %q, got %v: %s", want, err, out)
 			}
 			entries, err := os.ReadDir(home)
 			if err != nil || len(entries) != 1 || readCutoverFile(t, registry) != original {
 				t.Fatalf("bad options caused side effects: %v, %v", entries, err)
 			}
 		})
+	}
+	reject("missing-machine-value", "Supply a value for --space-machine", "--space-machine")
+	reject("missing-home-value", "Supply a value for --space-home", "--space-home")
+	reject("machine-only", incomplete, "--space-machine", "cloud-worker")
+	reject("home-only", incomplete, "--space-home", worker)
+	reject("empty-machine", "Supply a value for --space-machine", "--space-machine", "", "--space-home", worker)
+	reject("empty-home", "Supply a value for --space-home", "--space-machine", "worker", "--space-home", "")
+	reject("machine-option", "Supply a value for --space-machine", "--space-machine", "--heal-all", "--space-home", worker)
+	reject("folder-too-long", "FATAL: --space-home makes the Herdr folder for darkfactory too long",
+		"--space-machine", "worker", "--space-home", strings.Repeat("/dir", 1024))
+
+	for _, tc := range []struct{ name, value string }{
+		{"machine-path", "worker/other"},
+		{"machine-placeholder", "host__DF_WORKER"},
+		{"machine-too-long", strings.Repeat("a", 129)},
+		{"machine-whitespace", "bad host"},
+		{"machine-control", "worker\n"},
+		{"machine-leading-dot", ".worker"},
+		{"machine-trailing-dash", "worker-"},
+		{"machine-local", "local"},
+		{"machine-LOCAL", "LOCAL"},
+		{"machine-expression", "$(id)"},
+	} {
+		reject(tc.name, badHost, "--space-machine", tc.value, "--space-home", worker)
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"relative", "relative"},
+		{"root", "/"},
+		{"leading-space", " " + worker},
+		{"trailing-space", worker + " "},
+		{"blank-component", "/srv/ /worker"},
+		{"empty-component", worker + "//repo"},
+		{"double-trailing-slash", worker + "//"},
+		{"dot-component", worker + "/./repo"},
+		{"traversal", worker + "/../other"},
+		{"home-placeholder", worker + "/__DF_HOME__"},
+		{"home-control", worker + "\n"},
+		{"home-expression", worker + "/$(id)"},
+	} {
+		reject(tc.name, badHome, "--space-machine", "worker", "--space-home", tc.value)
+	}
+	for _, char := range ";|&$`'\"\\<>(){}[]*?!#~" {
+		reject(fmt.Sprintf("machine-metachar-%U", char), badHost, "--space-machine", "worker"+string(char)+"id", "--space-home", worker)
+		reject(fmt.Sprintf("home-metachar-%U", char), badHome, "--space-machine", "worker", "--space-home", worker+string(char)+"id")
 	}
 }
 
