@@ -2,7 +2,7 @@
   "plan_id": "wave1-phase-a4b",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Deliver Wave 1 Phase A4b dependent 2-ticket DAG after reconciled R34 (Q13 stopped) and promoted W1-04a (d4a1d023): W1-04b Web Scorecard tab and Darkfactory branding with candidate-build Playwright E2E, followed by W1-05a Book.EventsSince/notify/factory-events API with full Go regression suite and untouched SSE smoke.",
+  "outcome": "Deliver Wave 1 Phase A4b dependent 2-ticket DAG after reconciling R34 chain (T35->T36->T37->T38 halted via Q13 Choice 1) and recording W1-04a off-Book 3-family recovery disposition (d4a1d023 on main, documented in wave1-tickets.md:274 and wave1-a4b-spec.md §0): native dfc execution with book.Proof for W1-04b Web Scorecard tab and Darkfactory branding with candidate-build Playwright E2E, followed by W1-05a Book.EventsSince/notify/factory-events API with full Go regression suite and untouched SSE smoke.",
   "spec_path": "docs/specs/wave1-a4b-spec.md",
   "tickets": [
     {
