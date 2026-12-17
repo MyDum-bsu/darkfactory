@@ -7,6 +7,8 @@ INPUT="${SCRIPT_DIR}/fleet-prod.json"
 OUTPUT=""
 TARGET_HOME="${HOME}"
 REGISTRY=""
+SPACE_MACHINE=""
+SPACE_HOME=""
 TOOLS_DIR=""
 SANDBOX_IMAGE=""
 RESOLVE_IMAGE=0
@@ -28,6 +30,17 @@ while [ "$#" -gt 0 ]; do
       TARGET_HOME="$2"; shift 2 ;;
     --registry)
       REGISTRY="$2"; shift 2 ;;
+    --space-machine|--space-home)
+      if [[ -z "${2:-}" || "$2" == -* ]]; then
+        echo "Supply a value for $1" >&2
+        exit 2
+      fi
+      if [[ "$1" == --space-machine ]]; then
+        SPACE_MACHINE="$2"
+      else
+        SPACE_HOME="$2"
+      fi
+      shift 2 ;;
     --tools)
       TOOLS_DIR="$2"; shift 2 ;;
     --image)
@@ -55,6 +68,8 @@ Usage: generate-fleet.sh [options]
   --output FILE        Destination 0600 df3 portfolio YAML
   --home DIR           Target user home directory (default: $HOME)
   --registry FILE      Path to Herdr docs.json
+  --space-machine HOST Remote Herdr machine for --check-registry and --ensure-spaces
+  --space-home DIR     Absolute home on that machine. Supply both Space options together.
   --tools DIR          Override read-only L1 tools mount directory
   --image SHA256       Pinned rootless Docker image ID (sha256:...) for L1 checks
   --resolve-image      Resolve sandbox_image_tag via rootless docker image inspect
@@ -62,7 +77,7 @@ Usage: generate-fleet.sh [options]
   --hc-bin PATH        Override hc executable path for Herdr RPC
   --validate-only      Validate fleet-prod.json without writing YAML
   --check-registry     Inspect Herdr docs.json space bindings (read-only)
-  --ensure-spaces      Safely bind missing create_space_if_missing spaces (e.g. Hilbert)
+  --ensure-spaces      Repair known project bindings and create permitted missing Spaces
   --mkdirs             Create 0700 df3 state/spool/tree/port/cli/tools directories under --home
 EOF
       exit 0 ;;
@@ -77,7 +92,9 @@ if [ "$VALIDATE_ONLY" -eq 0 ] && [ -z "$OUTPUT" ] && [ "$CHECK_REGISTRY" -eq 0 ]
   exit 2
 fi
 
-python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$TOOLS_DIR" "$SANDBOX_IMAGE" "$RESOLVE_IMAGE" "$USE_HC_RPC" "$HC_BIN" "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$HEAL_ALL" "$MKDIRS" <<'PY'
+python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$SPACE_MACHINE" "$SPACE_HOME" \
+  "$TOOLS_DIR" "$SANDBOX_IMAGE" "$RESOLVE_IMAGE" "$USE_HC_RPC" "$HC_BIN" \
+  "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$HEAL_ALL" "$MKDIRS" <<'PY'
 import fcntl
 import json
 import os
@@ -89,12 +106,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import defaultdict
 
 (
     input_path,
     output_path,
     target_home,
     registry_path,
+    space_machine,
+    space_home_arg,
     tools_override,
     sandbox_image,
     resolve_image,
@@ -141,8 +161,27 @@ RETIRED_RE = re.compile(
     + r")(?:\b|_)"
 )
 SPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+SPACE_MACHINE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
+
+home = pathlib.Path(target_home).resolve()
+space_home = home
+if bool(space_machine) != bool(space_home_arg):
+    sys.exit("FATAL: supply --space-machine and --space-home together")
+if space_machine:
+    # Match Herdr's machine aliases and reject unresolved deployment placeholders.
+    if not SPACE_MACHINE_RE.fullmatch(space_machine) or "__DF_" in space_machine:
+        sys.exit("FATAL: invalid --space-machine host")
+    space_home_arg = space_home_arg.removesuffix("/")
+    if (
+        not space_home_arg.startswith("/")
+        or any(part in ("", ".", "..") for part in space_home_arg.split("/")[1:])
+        or not space_home_arg.isprintable() or space_home_arg != space_home_arg.strip()
+        or "__DF_" in space_home_arg
+    ):
+        sys.exit("FATAL: --space-home must be a clean, absolute, non-root directory")
+    space_home = pathlib.PurePosixPath(space_home_arg)
 
 raw = pathlib.Path(input_path).read_text(encoding="utf-8")
 if RETIRED_RE.search(raw):
@@ -239,6 +278,8 @@ for idx, p in enumerate(projects, start=1):
         sys.exit(f"FATAL: project {pid} missing, invalid, or duplicate Herdr Space ID: {space!r}")
     if not repo_rel or repo_rel.startswith("/") or ".." in pathlib.PurePosixPath(repo_rel).parts:
         sys.exit(f"FATAL: project {pid} must use clean relative repo_rel, got {repo_rel!r}")
+    if space_machine and len(str(space_home / repo_rel)) > 4096:
+        sys.exit(f"FATAL: --space-home makes the Herdr folder for {pid} too long")
     if repo_rel in seen_repos:
         sys.exit(f"FATAL: duplicate repo_rel: {repo_rel}")
     if branch not in VALID_BRANCHES:
@@ -269,7 +310,6 @@ missing_req = sorted(REQUIRED_PROJECTS - seen_ids)
 if missing_req:
     sys.exit(f"FATAL: missing required portfolio projects: {', '.join(missing_req)}")
 
-home = pathlib.Path(target_home).resolve()
 state_root = home / cfg["state_rel"]
 bin_path = home / cfg["bin_rel"]
 agy_persist_bin = home / cfg["agy_persist_bin_rel"]
@@ -307,20 +347,50 @@ if sandbox_image and not IMAGE_ID_RE.match(sandbox_image):
     sys.exit(f"FATAL: invalid sandbox image ID {sandbox_image!r} (expected sha256:<64 hex>)")
 
 
-def evaluate_spaces(spaces_list):
-    if not isinstance(spaces_list, list):
-        sys.exit(f"FATAL: unexpected Herdr registry format (spaces is not a list)")
-    by_id = {s.get("id"): s for s in spaces_list if isinstance(s, dict)}
-    by_name = {s.get("name"): s for s in spaces_list if isinstance(s, dict)}
-    by_folder = {}
-    for s in spaces_list:
-        if isinstance(s, dict) and s.get("folder"):
-            try:
-                by_folder[str(pathlib.Path(s["folder"]).resolve())] = s
-            except OSError:
-                by_folder[s["folder"]] = s
+def space_path(path):
+    # Only a local binding can be resolved against this host's filesystem.
+    if space_machine:
+        return pathlib.PurePosixPath(path)
+    return pathlib.Path(path).resolve()
 
-    trees_root = str((home / ".local" / "state" / "df3-live" / "trees").resolve())
+
+def known_project_folder(p, folder):
+    if not folder or ".." in folder.parts:
+        return False
+    # A hub may already have this project's local Space or an adopted worktree.
+    for root in {home, space_home}:
+        if folder == space_path(root / p["repo_rel"]):
+            return True
+        trees = space_path(root / ".local/state/df3-live/trees")
+        if folder.is_relative_to(trees / p["project"]):
+            return True
+    return False
+
+
+def index_spaces(spaces_list):
+    if not isinstance(spaces_list, list):
+        sys.exit("FATAL: unexpected Herdr registry format (spaces is not a list)")
+    by_id = {}
+    name_ids = defaultdict(set)
+    folder_ids = defaultdict(set)
+    for s in spaces_list:
+        if not isinstance(s, dict):
+            continue
+        sid = s.get("id")
+        if sid in seen_spaces and sid in by_id:
+            sys.exit(f"FATAL: duplicate Herdr Space ID {sid}")
+        try:
+            folder = space_path(s["folder"]) if s.get("folder") else None
+        except OSError:
+            folder = pathlib.PurePosixPath(s["folder"])
+        by_id[sid] = (s, folder)
+        name_ids[s.get("name")].add(sid)
+        folder_ids[folder].add(sid)
+    return by_id, name_ids, folder_ids
+
+
+def evaluate_spaces(spaces_list):
+    by_id, name_ids, folder_ids = index_spaces(spaces_list)
     missing = []
     repairable = []
     bound = 0
@@ -328,40 +398,53 @@ def evaluate_spaces(spaces_list):
         pid = p["project"]
         sid = p["space"]
         sname = p["name"]
-        expected_folder = str((home / p["repo_rel"]).resolve())
-        existing = by_id.get(sid)
-        if existing is not None:
-            ex_name = existing.get("name", "")
-            ex_folder = str(pathlib.Path(existing.get("folder", "")).resolve()) if existing.get("folder") else ""
-            if ex_name != sname or ex_folder != expected_folder:
-                proj_tree_prefix = f"{trees_root}/{pid}/"
-                name_free = (sname not in by_name) or (by_name[sname] is existing)
-                folder_free = (expected_folder not in by_folder) or (by_folder[expected_folder] is existing)
-                adopted_drift = (
-                    ensure_spaces
-                    and name_free
-                    and folder_free
-                    and (ex_name == "" or ex_name == sname)
-                    and (
-                        ex_folder == expected_folder
-                        or ex_folder == f"{trees_root}/{pid}"
-                        or ex_folder.startswith(proj_tree_prefix)
-                    )
-                )
-                if adopted_drift:
-                    repairable.append((existing, p, expected_folder))
-                    continue
-                sys.exit(
-                    f"FATAL: Herdr Space conflict for {pid} ({sid}): "
-                    f"registry has name={existing.get('name')!r} folder={ex_folder!r}, "
-                    f"expected name={sname!r} folder={expected_folder!r}"
-                )
-            bound += 1
+        expected_folder = space_path(space_home / p["repo_rel"])
+        binding = {"name": sname, "folder": str(expected_folder)}
+        if space_machine:
+            binding["machine"] = space_machine
+        if (name_ids[sname] | folder_ids[expected_folder]) - {sid}:
+            sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
+        existing, ex_folder = by_id.get(sid, (None, None))
+        if existing is None:
+            missing.append((p, binding))
+            continue
+        ex_name = existing.get("name", "")
+        ex_machine = existing.get("machine")
+        if space_machine:
+            matches = all(existing.get(key) == value for key, value in binding.items())
         else:
-            if sname in by_name or expected_folder in by_folder:
-                sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
-            missing.append((p, expected_folder))
+            matches = ex_name == sname and ex_folder == expected_folder
+        if matches:
+            bound += 1
+        elif (
+            ensure_spaces and ex_name in ("", sname)
+            and (not space_machine or ex_machine in (None, "", "local", space_machine))
+            and known_project_folder(p, ex_folder)
+        ):
+            repairable.append((existing, binding))
+        else:
+            sys.exit(
+                f"FATAL: Herdr Space conflict for {pid} ({sid}): "
+                f"registry has name={ex_name!r} folder={str(ex_folder)!r} machine={ex_machine!r}, "
+                f"expected {binding!r}"
+            )
     return bound, missing, repairable
+
+
+def apply_space_changes(spaces_list, missing, repairable):
+    unresolved = [p["project"] for p, _ in missing if not (heal_all or p.get("create_space_if_missing"))]
+    if unresolved:
+        sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
+    for existing, binding in repairable:
+        existing.update(binding)
+    to_add = [{"id": p["space"], **binding, "tabs": []} for p, binding in missing]
+    spaces_list.extend(to_add)
+    summary = f"spaces_created={len(to_add)}"
+    if to_add:
+        summary += f" ({','.join(s['name'] for s in to_add)})"
+    if repairable:
+        summary += f" spaces_repaired={len(repairable)}"
+    return summary
 
 
 def try_acquire_offline_core_lock(reg_path: pathlib.Path):
@@ -460,12 +543,6 @@ def hc_rpc_session(hc_exe: str, requests: list):
 
 def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
     backup_name = ""
-    if reg_path.exists():
-        backup = reg_path.with_name(f"{reg_path.name}.pre-df3-{int(time.time())}.bak")
-        shutil.copy2(reg_path, backup)
-        os.chmod(backup, 0o600)
-        backup_name = backup.name
-
     max_attempts = 8
     for attempt in range(1, max_attempts + 1):
         resps, stderr_txt = hc_rpc_session(
@@ -490,26 +567,12 @@ def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
             print(f"spaces_created=0 spaces_repaired=0 method=hc_doc_set version={version} bound={bound_count}")
             return
 
-        for existing, p, folder in repairable_spaces:
-            existing["name"] = p["name"]
-            existing["folder"] = folder
-
-        to_add = []
-        unresolved = []
-        for p, folder in missing_spaces:
-            if heal_all or p.get("create_space_if_missing"):
-                to_add.append({
-                    "id": p["space"],
-                    "name": p["name"],
-                    "folder": folder,
-                    "tabs": [],
-                })
-            else:
-                unresolved.append(p["project"])
-        if unresolved:
-            sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
-
-        spaces_list.extend(to_add)
+        summary = apply_space_changes(spaces_list, missing_spaces, repairable_spaces)
+        if not backup_name and reg_path.exists():
+            backup = reg_path.with_name(f"{reg_path.name}.pre-df3-{int(time.time())}.bak")
+            shutil.copy2(reg_path, backup)
+            os.chmod(backup, 0o600)
+            backup_name = backup.name
         set_resps, set_stderr = hc_rpc_session(
             hc_exe,
             [
@@ -535,8 +598,7 @@ def ensure_spaces_via_hc_rpc(hc_exe: str, reg_path: pathlib.Path):
         if new_version <= version:
             sys.exit(f"FATAL: Herdr doc.set did not advance version ({version} -> {new_version})")
         print(
-            f"spaces_created={len(to_add)} ({','.join(x['name'] for x in to_add)}) "
-            f"method=hc_doc_set version={new_version}"
+            f"{summary} method=hc_doc_set version={new_version}"
             + (f" backup={backup_name}" if backup_name else "")
         )
         return
@@ -567,27 +629,10 @@ if check_registry or ensure_spaces:
                 spaces_list = doc.get("herdr-app", {}).get("value", {}).get("spaces")
                 bound_count, missing_spaces, repairable_spaces = evaluate_spaces(spaces_list)
                 if missing_spaces or repairable_spaces:
-                    for existing, p, folder in repairable_spaces:
-                        existing["name"] = p["name"]
-                        existing["folder"] = folder
-                    to_add = []
-                    unresolved = []
-                    for p, folder in missing_spaces:
-                        if heal_all or p.get("create_space_if_missing"):
-                            to_add.append({
-                                "id": p["space"],
-                                "name": p["name"],
-                                "folder": folder,
-                                "tabs": [],
-                            })
-                        else:
-                            unresolved.append(p["project"])
-                    if unresolved:
-                        sys.exit(f"FATAL: missing non-creatable Herdr Spaces for: {', '.join(unresolved)}")
+                    summary = apply_space_changes(spaces_list, missing_spaces, repairable_spaces)
                     backup = reg_file.with_name(f"{reg_file.name}.pre-df3-{int(time.time())}.bak")
                     shutil.copy2(reg_file, backup)
                     os.chmod(backup, 0o600)
-                    spaces_list.extend(to_add)
                     fd, tmp_name = tempfile.mkstemp(prefix=".docs-", dir=str(reg_file.parent))
                     try:
                         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -612,10 +657,7 @@ if check_registry or ensure_spaces:
                     finally:
                         if os.path.exists(tmp_name):
                             os.unlink(tmp_name)
-                    print(
-                        f"spaces_created={len(to_add)} ({','.join(x['name'] for x in to_add)}) "
-                        f"method=locked_offline backup={backup.name}"
-                    )
+                    print(f"{summary} method=locked_offline backup={backup.name}")
                 else:
                     print(f"spaces_created=0 method=locked_offline bound={bound_count}")
             finally:

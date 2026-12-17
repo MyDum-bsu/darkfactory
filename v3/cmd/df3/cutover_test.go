@@ -341,13 +341,218 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 }
 
-func TestEnsureSpacesHerdrCASConflictRetryAndLiveGuard(t *testing.T) {
-	t.Parallel()
-	cutoverDir, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, false)
+func readCutoverFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
 
-	// Subtest A: Fake hc binary implementing doc.get / doc.set JSON-RPC 2.0 that
-	// simulates a concurrent Herdr edit (adding live tab t299 to Darkfactory) and
-	// returns a CAS "conflict" on the first doc.set, verifying retry preserves t299!
+func checkSpaceBindings(t *testing.T, registry, fleetPath, home, machine string) {
+	t.Helper()
+	var doc struct {
+		App struct {
+			Value struct{ Spaces []map[string]any }
+		} `json:"herdr-app"`
+	}
+	if err := json.Unmarshal([]byte(registry), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var fleet struct {
+		Projects []struct {
+			Space, Name string
+			RepoRel     string `json:"repo_rel"`
+		}
+	}
+	if err := json.Unmarshal([]byte(readCutoverFile(t, fleetPath)), &fleet); err != nil {
+		t.Fatal(err)
+	}
+	spaces := doc.App.Value.Spaces
+	if len(spaces) != len(fleet.Projects) || len(spaces) != 10 {
+		t.Fatalf("got %d spaces for %d projects", len(spaces), len(fleet.Projects))
+	}
+	byID := make(map[string]map[string]any)
+	for _, space := range spaces {
+		id, _ := space["id"].(string)
+		byID[id] = space
+	}
+	for _, project := range fleet.Projects {
+		space := byID[project.Space]
+		folder := filepath.Join(home, project.RepoRel)
+		if space["name"] != project.Name || space["folder"] != folder {
+			t.Fatalf("expected %s at %q for %s, got %v", project.Name, folder, project.Space, space)
+		}
+		if got, present := space["machine"]; present != (machine != "") || (present && got != machine) {
+			t.Fatalf("%s machine=%v present=%t, want %q", project.Name, got, present, machine)
+		}
+	}
+}
+
+func TestCutoverSpaceBindings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, machine string
+		sameHome, rpc bool
+	}{
+		{name: "local"},
+		{name: "remote", machine: "cloud-worker"},
+		{name: "same-path", machine: "cloud-worker", sameHome: true},
+		{name: "remote-rpc", machine: "build-02.example", rpc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, fleet, home, registry := cutoverFixture(t, false)
+			yaml := filepath.Join(home, "fleet.yaml")
+			args := []string{filepath.Join(dir, "generate-fleet.sh"), "--home", home}
+			run := func(extra ...string) string {
+				t.Helper()
+				out, err := exec.CommandContext(t.Context(), "bash", append(args, extra...)...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("generate-fleet %v: %v\n%s", extra, err, out)
+				}
+				return string(out)
+			}
+			run("--output", yaml)
+			localYAML := readCutoverFile(t, yaml)
+			original := readCutoverFile(t, registry)
+			spaceHome := home
+			if tc.machine != "" && !tc.sameHome {
+				// A symlink on the hub must not change a worker's absolute path.
+				spaceHome = filepath.Join(home, "worker home")
+				if err := os.Symlink(t.TempDir(), spaceHome); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.machine != "" {
+				args = append(args, "--space-machine", tc.machine, "--space-home", spaceHome+"/")
+				out, err := exec.CommandContext(t.Context(), "bash", append(args, "--check-registry")...).CombinedOutput()
+				if err == nil || !strings.Contains(string(out), "Herdr Space conflict") || readCutoverFile(t, registry) != original {
+					t.Fatalf("read-only remote check accepted or changed local bindings: %v, %s", err, out)
+				}
+			}
+			ensure := []string{"--ensure-spaces"}
+			if tc.rpc {
+				ensure = append(ensure, "--use-hc-rpc", "--hc-bin", writeConflictingHC(t, home, registry))
+			}
+			out := run(append(ensure, "--output", yaml)...)
+			if !strings.Contains(out, "spaces_created=1 (Hilbert)") || tc.machine != "" && !strings.Contains(out, "spaces_repaired=9") {
+				t.Fatalf("unexpected Space changes: %s", out)
+			}
+			if readCutoverFile(t, yaml) != localYAML {
+				t.Fatal("Space options changed the local fleet YAML")
+			}
+			bound := readCutoverFile(t, registry)
+			checkSpaceBindings(t, bound, fleet, spaceHome, tc.machine)
+			if tc.rpc && !strings.Contains(bound, "t299") {
+				t.Fatal("remote rebind lost the concurrent tab on CAS retry")
+			}
+			if out := run("--check-registry"); !strings.Contains(out, "bound=10 pending=0") {
+				t.Fatalf("expected every Space bound, got %s", out)
+			}
+			if out := run(ensure...); !strings.Contains(out, "bound=10") || readCutoverFile(t, registry) != bound {
+				t.Fatalf("second ensure was not a no-op: %s", out)
+			}
+			backups, err := filepath.Glob(registry + ".pre-df3-*.bak")
+			if err != nil || len(backups) != 1 || readCutoverFile(t, backups[0]) != original {
+				t.Fatalf("expected one intact pre-bind backup, got %v, %v", backups, err)
+			}
+		})
+	}
+}
+
+func TestCutoverRemoteSpaceConflicts(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	registry := filepath.Join(home, "docs.json")
+	worker := filepath.Join(home, "worker")
+	tree := filepath.Join(worker, ".local/state/df3-live/trees/darkfactory")
+	for _, tc := range []struct {
+		name, field, value string
+	}{
+		{"foreign-machine", "machine", "other-worker"},
+		{"foreign-name", "name", "Other project"},
+		{"foreign-folder", "folder", filepath.Join(worker, "unrelated")},
+		{"tree-escape", "folder", tree + "/../other"},
+		{"tree-prefix", "folder", tree + "-other/task"},
+		{"different-id", "id", "other-space"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			space := map[string]string{
+				"id": "sp7ad4b895c2e083864ce25accf8f4184b", "name": "Darkfactory",
+				"folder": filepath.Join(worker, "projects/darkfactory"), "machine": "cloud-worker",
+			}
+			space[tc.field] = tc.value
+			entry, err := json.Marshal(space)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := fmt.Sprintf(`{"herdr-app":{"value":{"spaces":[%s]}}}`, entry)
+			if err := os.WriteFile(registry, []byte(original), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "../../ops/cutover/generate-fleet.sh",
+				"--home", home, "--registry", registry, "--space-home", worker, "--space-machine", "cloud-worker",
+				"--ensure-spaces", "--heal-all")
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "Herdr Space") || readCutoverFile(t, registry) != original {
+				t.Fatalf("expected conflict with untouched registry, got %v: %s", err, out)
+			}
+		})
+	}
+}
+
+func TestCutoverRejectsInvalidSpaceOptions(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	registry := filepath.Join(home, "docs.json")
+	const original = `{"herdr-app":{"value":{"spaces":[]}}}`
+	if err := os.WriteFile(registry, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"missing-machine-value", []string{"--space-machine"}},
+		{"missing-home-value", []string{"--space-home"}},
+		{"machine-only", []string{"--space-machine", "cloud-worker"}},
+		{"home-only", []string{"--space-home", home}},
+		{"empty-machine", []string{"--space-machine", "", "--space-home", home}},
+		{"empty-home", []string{"--space-machine", "cloud-worker", "--space-home", ""}},
+		{"machine-option", []string{"--space-machine", "--heal-all", "--space-home", home}},
+		{"machine-path", []string{"--space-machine", "worker/other", "--space-home", home}},
+		{"machine-placeholder", []string{"--space-machine", "host__DF_WORKER", "--space-home", home}},
+		{"machine-too-long", []string{"--space-machine", strings.Repeat("a", 129), "--space-home", home}},
+		{"machine-whitespace", []string{"--space-machine", "bad host", "--space-home", home}},
+		{"machine-control", []string{"--space-machine", "worker\n", "--space-home", home}},
+		{"relative", []string{"--space-machine", "worker", "--space-home", "relative"}},
+		{"root", []string{"--space-machine", "worker", "--space-home", "/"}},
+		{"empty-component", []string{"--space-machine", "worker", "--space-home", home + "//repo"}},
+		{"dot-component", []string{"--space-machine", "worker", "--space-home", home + "/./repo"}},
+		{"traversal", []string{"--space-machine", "worker", "--space-home", home + "/../other"}},
+		{"home-placeholder", []string{"--space-machine", "worker", "--space-home", home + "/__DF_HOME__"}},
+		{"folder-too-long", []string{"--space-machine", "worker", "--space-home", strings.Repeat("/dir", 1024)}},
+		{"home-control", []string{"--space-machine", "worker", "--space-home", home + "\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"../../ops/cutover/generate-fleet.sh", "--home", home, "--registry", registry,
+				"--ensure-spaces", "--output", filepath.Join(home, "fleet.yaml"), "--mkdirs"}
+			out, err := exec.CommandContext(t.Context(), "bash", append(args, tc.args...)...).CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "--space-") || strings.Contains(string(out), "Unknown option") {
+				t.Fatalf("expected a Space option error, got %v: %s", err, out)
+			}
+			entries, err := os.ReadDir(home)
+			if err != nil || len(entries) != 1 || readCutoverFile(t, registry) != original {
+				t.Fatalf("bad options caused side effects: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+// The first doc.set races with a new Darkfactory tab and returns a CAS conflict.
+func writeConflictingHC(t *testing.T, fakeHome, regPath string) string {
+	t.Helper()
 	fakeHC := filepath.Join(fakeHome, "fake-hc.py")
 	conflictFlag := filepath.Join(fakeHome, "conflict-once")
 	hcScript := `#!/usr/bin/env python3
@@ -393,6 +598,15 @@ for raw in sys.stdin:
 	if err := os.WriteFile(fakeHC, []byte(hcScript), 0700); err != nil {
 		t.Fatal(err)
 	}
+	return fakeHC
+}
+
+func TestEnsureSpacesHerdrCASConflictRetryAndLiveGuard(t *testing.T) {
+	t.Parallel()
+	cutoverDir, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, false)
+
+	// Subtest A: verify the CAS retry preserves the concurrent tab.
+	fakeHC := writeConflictingHC(t, fakeHome, regPath)
 	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
 		"--input", fleetJSONPath, "--home", fakeHome, "--registry", regPath, "--ensure-spaces", "--use-hc-rpc", "--hc-bin", fakeHC)
 	out, err := cmd.CombinedOutput()
