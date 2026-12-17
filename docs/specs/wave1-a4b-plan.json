@@ -1,8 +1,8 @@
 {
-  "plan_id": "wave1-phase-a4-rest",
+  "plan_id": "wave1-phase-a4b",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Deliver the remaining Wave 1 Phase A4 DAG after promoted W1-04a (d4a1d023): W1-04b Web Scorecard tab and Darkfactory branding with Playwright E2E, W1-05a Book.EventsSince/notify/factory-events API, and W1-05b Hilbert Bridge strict seq:idx ACK with durable delivery:<consumer> state and loopback webhook, with parallel 5A+5B blind review and green L1/Web/smoke verification.",
+  "outcome": "Deliver Wave 1 Phase A4b dependent 2-ticket DAG after promoted W1-04a (d4a1d023): W1-04b Web Scorecard tab and Darkfactory branding with Playwright E2E, followed by W1-05a Book.EventsSince/notify/factory-events API, with parallel 5A+5B blind review and green L1/Web/smoke verification.",
   "spec_path": "docs/specs/wave1-df-sdlc-catalog.md",
   "tickets_path": "docs/specs/wave1-tickets.md",
   "tickets": [
@@ -37,22 +37,6 @@
       "stack": "go",
       "field": "greenfield",
       "review_mode": "dual"
-    },
-    {
-      "id_ref": "W1-05b",
-      "title": "W1-05b: Hilbert Bridge strict seq:idx ACK with durable delivery:<consumer> and loopback webhook",
-      "dod": "Add GET /api/factory-events[?after=SEQ:IDX&limit=50&consumer=ID] (strict §2.6 validation returning 400 INVALID_CONSUMER/INVALID_LIMIT/INVALID_CURSOR with zero delivery:<consumer> mutation on error; durably advancing delivery:<consumer>.max_served_cursor in book.db when --write, read-only without mutation when not --write) and POST /api/factory-events/ack (strict JSON {consumer, cursor}) to v3/internal/bridge/bridge.go (+ bridge_test.go, cmd/df3/main.go) strictly validating non-reserved consumer regex ^[a-z0-9][a-z0-9._-]{0,63}$ (rejecting 'webhook'), SEQ:IDX format, seq <= head_seq, idx bounds against projected(seq) (0 <= idx < len or idx==0 iff len==0), and monotonic acked_cursor <= cursor <= max_served_cursor[consumer] persisted in book.Signal delivery:<consumer> across restarts (400 INVALID_CURSOR on regression/unserved/skipped future idx like 101:9, idempotent 200 on equal repeat, 403 READ_ONLY when read-only); add optional --notify-webhook URL + --notify-webhook-token-file PATH per §2.6 (requires --write at startup; starts background pump on server start with t=0 pass + 1s PollInterval; single-event POST in ascending seq:idx order, X-Darkfactory-Cursor and Idempotency-Key headers, canonical Event JSON payload, RFC 6750 HTTP auth header when token file set, isolated durable delivery:webhook signal, loopback 127.0.0.1/[::1] only, HTTP redirects denied via CheckRedirect, 5s timeout, retriable net/timeout/429/5xx 1 initial + up to 4 retries = 5 total attempts with sleeps 1s/2s/4s/8s cap 30s leaving acked_cursor unchanged on exhaustion, permanent non-retriable 3xx/4xx recording last_error_cursor/last_error and advancing acked_cursor without infinite retry). Cover all cases in bridge_test.go.",
-      "deps": ["W1-05a"],
-      "allowed_paths": [
-        "v3/internal/bridge/bridge.go",
-        "v3/internal/bridge/bridge_test.go",
-        "v3/cmd/df3/main.go"
-      ],
-      "priority": 2,
-      "stack": "go",
-      "field": "bluefield",
-      "review_mode": "dual",
-      "security_audit": true
     }
   ]
 }
