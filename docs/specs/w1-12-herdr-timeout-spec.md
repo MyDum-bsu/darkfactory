@@ -18,5 +18,5 @@
    - Verify `readDf3` / `fetchFactoryEvents` passes `15000` timeout to both HTTPS `AbortSignal.timeout` and worker `exec` fallback, and succeeds when a delayed worker response exceeds the old 4s/5s budget (simulated without slow wall-clock sleep).
 4. **Verification Gate:**
    - `node --test ops/herdr/herdr-df3-panel.test.mjs ops/herdr/df-status.test.mjs ops/herdr/herdr-map-v4.test.mjs ops/herdr/instant-quote.test.mjs` passes 100% (`>= 135` tests, `0` failures).
-   - `dfc hygiene-check` returns `0` hits.
-   - Live `D-118` proof after deploy to `laptop`: exact SHA-256 mod parity on `laptop` AND `df3.factoryEventsCursor` populated live in `laptop:~/.config/herdr-app/shared.json`.
+   - `dfc hygiene-check --repo . --range BASE..SHA` (with exact ticket base commit `BASE` and candidate commit `SHA`) exits `0` with `0` hits (in addition to clean worktree delta).
+   - Live `D-118` proof after deploy to `laptop`: record pre-deploy `df3.factoryEventsCursor` in `laptop:~/.config/herdr-app/shared.json` (do NOT reset a live cursor), verify exact SHA-256 mod parity on `laptop`, and confirm within a bounded polling window (`<= 45s`) either fresh post-reload bootstrap of a valid `SEQ:IDX` cursor (when previously absent) or cursor advancement to/past a known newer Book `head_seq` (when previously present).
