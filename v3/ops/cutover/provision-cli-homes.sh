@@ -2,21 +2,26 @@
 set -euo pipefail
 
 # Idempotently seed isolated df3 CLI project homes with host OAuth/auth links,
-# Antigravity first-run config, and verified Codex post-compaction restore hooks.
+# Antigravity first-run config, verified Codex post-compaction restore hooks,
+# Pi compaction-guard extension, verified agent-catalog router symlinks,
+# bounded models.json, trusted pi-persistent package specs, and window-safe
+# Pi compaction reserveTokens.
 # Walks EVERY component from `/` -> $HOME -> cli_root with O_NOFOLLOW|O_DIRECTORY,
 # runs inline Python strictly in isolated mode (`python3 -I`), fails closed if
-# canonical hook sources are missing, and verifies + atomically refreshes stale
-# hook scripts or hooks.json entries (`additionalContextLimit == 0`).
+# canonical hook/extension sources are missing, and verifies + atomically refreshes
+# stale hook scripts, extensions, router links, models.json, or settings.json.
 
 HOME_DIR="${HOME:?HOME must be set}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_HOOK_SRC="${DF3_CODEX_HOOK_SRC:-${SCRIPT_DIR}/../../../ops/codex/hooks/post_compact_skill_restore.py}"
 CODEX_HOOKS_TPL="${DF3_CODEX_HOOKS_TEMPLATE:-${SCRIPT_DIR}/../../../ops/codex/hooks/hooks.json}"
+PI_COMPACTION_GUARD_SRC="${DF3_PI_COMPACTION_GUARD_SRC:-${SCRIPT_DIR}/../../../ops/pi/extensions/compaction-guard.ts}"
+PI_BUILTIN_MODELS_JSON="${DF3_PI_BUILTIN_MODELS_JSON:-}"
 FLEET_JSON="${1:-$HOME_DIR/projects/darkfactory/v3/ops/cutover/fleet-prod.json}"
 CLI_ROOT="${2:-$HOME_DIR/.local/state/df3-live/cli}"
 
 umask 077
-python3 -I - "$HOME_DIR" "$FLEET_JSON" "$CLI_ROOT" "$CODEX_HOOK_SRC" "$CODEX_HOOKS_TPL" <<'PY'
+python3 -I - "$HOME_DIR" "$FLEET_JSON" "$CLI_ROOT" "$CODEX_HOOK_SRC" "$CODEX_HOOKS_TPL" "$PI_COMPACTION_GUARD_SRC" "$PI_BUILTIN_MODELS_JSON" <<'PY'
 import hashlib
 import json
 import os
@@ -32,11 +37,39 @@ fleet_json = pathlib.Path(sys.argv[2])
 cli_root = pathlib.Path(sys.argv[3])
 codex_hook_src = pathlib.Path(sys.argv[4])
 codex_hooks_tpl = pathlib.Path(sys.argv[5])
+pi_compaction_guard_src = pathlib.Path(sys.argv[6])
+pi_builtin_models_json = sys.argv[7]
 uid = os.geteuid()
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 SAFE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+RELEASE_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 MAX_JSON_BYTES = 65536
+MAX_BUILTIN_MODELS_BYTES = 1024 * 1024
+MIN_CONTEXT_WINDOW = 8192
+PI_DEFAULT_CUSTOM_WINDOW = 128000
+PI_DEFAULT_RESERVE_TOKENS = 16384
+AGENT_CATALOG_ROUTERS = (
+    "catalog-router",
+    "design-router",
+    "sdlc-router",
+)
+TRUSTED_PI_PERSISTENT_REMOTE_SPECS = frozenset(
+    {
+        "npm:pi-persistent",
+        "git:github.com/amidrent/pi-persistent",
+    }
+)
+FORBIDDEN_PACKAGE_OBJECT_KEYS = frozenset(
+    {
+        "extensions",
+        "hooks",
+        "mcpServers",
+        "command",
+        "shell",
+        "preload",
+    }
+)
 REQUIRED_HOOK_EVENTS = (
     ("SessionStart", "^(startup|resume|compact|clear|fork)$"),
     ("PostToolUse", "^Bash$"),
@@ -58,9 +91,23 @@ def _reject_const(c: str) -> None:
     raise ValueError(f"non-standard JSON constant {c!r}")
 
 
+def is_strict_int(val: object) -> bool:
+    """Strictly match integer value; reject JSON booleans (since bool is a subclass of int in Python)."""
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def is_exact_int(val: object, expected: int) -> bool:
     """Strictly match integer value; reject JSON booleans (since bool is a subclass of int in Python)."""
-    return isinstance(val, int) and not isinstance(val, bool) and val == expected
+    return is_strict_int(val) and val == expected
+
+
+def safe_fallback(win: int) -> int:
+    """Return a reserveTokens value guaranteed > 0 and strictly < win // 2 for all win >= 8192."""
+    return min(32768, max(1024, win // 4))
+
+
+def is_safe_reserve(rt: object, eff_win: int) -> bool:
+    return is_strict_int(rt) and 0 < rt < (eff_win // 2)
 
 
 def assert_single_component(name: str) -> None:
@@ -144,7 +191,7 @@ def open_sub_dir(parent_fd: int, name: str, create: bool = True, enforce_mode: i
         raise
 
 
-def open_cli_root_from_home(base: pathlib.Path, target: pathlib.Path) -> int:
+def open_cli_root_from_home(base: pathlib.Path, target: pathlib.Path) -> tuple[int, int]:
     if not base.is_absolute() or ".." in base.parts:
         raise SystemExit(f"FATAL: invalid HOME {base}")
     if not target.is_absolute() or ".." in target.parts:
@@ -156,17 +203,25 @@ def open_cli_root_from_home(base: pathlib.Path, target: pathlib.Path) -> int:
     if not rel.parts:
         raise SystemExit("FATAL: cli_root must be a subdirectory under HOME")
     # Walk EVERY parent component from `/` down to HOME with O_NOFOLLOW|O_DIRECTORY.
-    cur_fd = open_dir_nofollow_chain(base)
-    st = os.fstat(cur_fd)
-    if st.st_uid != uid or (st.st_mode & 0o022) != 0:
-        os.close(cur_fd)
-        raise SystemExit(f"FATAL: untrusted home directory {base}")
-    for idx, part in enumerate(rel.parts):
-        is_last = idx == len(rel.parts) - 1
-        nxt_fd = open_sub_dir(cur_fd, part, create=True, enforce_mode=0o700 if is_last else None)
-        os.close(cur_fd)
-        cur_fd = nxt_fd
-    return cur_fd
+    home_fd = open_dir_nofollow_chain(base)
+    try:
+        st = os.fstat(home_fd)
+        if st.st_uid != uid or (st.st_mode & 0o022) != 0:
+            raise SystemExit(f"FATAL: untrusted home directory {base}")
+        cur_fd = os.dup(home_fd)
+        try:
+            for idx, part in enumerate(rel.parts):
+                is_last = idx == len(rel.parts) - 1
+                nxt_fd = open_sub_dir(cur_fd, part, create=True, enforce_mode=0o700 if is_last else None)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+            return home_fd, cur_fd
+        except BaseException:
+            os.close(cur_fd)
+            raise
+    except BaseException:
+        os.close(home_fd)
+        raise
 
 
 def safe_symlink(parent_fd: int, name: str, target: pathlib.Path, allow_regular_refresh: bool = False) -> bool:
@@ -296,12 +351,12 @@ def write_if_missing(parent_fd: int, name: str, content: bytes, mode: int = 0o60
         os.fsync(parent_fd)
 
 
-def sync_regular_file(parent_fd: int, name: str, desired: bytes, mode: int) -> None:
+def sync_regular_file(parent_fd: int, name: str, desired: bytes, mode: int, max_bytes: int = 256 * 1024) -> None:
     """Verify existing regular file SHA-256 + mode and atomically refresh if stale or missing."""
     assert_single_component(name)
     want_sha = hashlib.sha256(desired).hexdigest()
     try:
-        existing, st = read_existing_regular(parent_fd, name)
+        existing, st = read_existing_regular(parent_fd, name, max_bytes=max_bytes)
     except FileNotFoundError:
         atomic_replace_dirfd(parent_fd, name, desired, mode)
         return
@@ -426,27 +481,431 @@ def sync_codex_hooks_json(cx_fd: int, hook_script_abs: pathlib.Path) -> None:
         atomic_replace_dirfd(cx_fd, "hooks.json", rendered, 0o600)
 
 
-def sync_pi_settings_json(pa_fd: int, host_settings: pathlib.Path) -> None:
-    """Safely read host ~/.pi/agent/settings.json and write a sanitized 0600 regular file."""
-    if not os.path.lexists(host_settings):
-        try:
-            st = os.lstat("settings.json", dir_fd=pa_fd)
-        except FileNotFoundError:
-            return
-        if stat.S_ISLNK(st.st_mode) and os.readlink("settings.json", dir_fd=pa_fd) == str(host_settings):
-            os.unlink("settings.json", dir_fd=pa_fd)
-            os.fsync(pa_fd)
-        return
+def try_open_rel_dir_nofollow(base_fd: int, parts: tuple[str, ...]) -> int | None:
+    """Open relative directory chain under base_fd with O_NOFOLLOW|O_DIRECTORY and uid/perm checks."""
+    cur_fd = os.dup(base_fd)
+    try:
+        for comp in parts:
+            if not comp or comp in (".", "..") or "/" in comp:
+                return None
+            try:
+                nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
+            except OSError:
+                return None
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022) != 0:
+                return None
+        res = cur_fd
+        cur_fd = -1
+        return res
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
 
-    raw = read_regular_nofollow_chain(host_settings, max_bytes=256 * 1024)
+
+def resolve_verified_host_router(home_fd: int, home_dir: pathlib.Path, router: str) -> str | None:
+    """Verify host ~/.agents/skills/<router> resolves cleanly into a 40-hex agent-catalog release active dir."""
+    host_skills_fd = try_open_rel_dir_nofollow(home_fd, (".agents", "skills"))
+    if host_skills_fd is None:
+        return None
+    try:
+        try:
+            st = os.lstat(router, dir_fd=host_skills_fd)
+        except OSError:
+            return None
+        if not stat.S_ISLNK(st.st_mode):
+            return None
+        try:
+            link_target = os.readlink(router, dir_fd=host_skills_fd)
+        except OSError:
+            return None
+    finally:
+        os.close(host_skills_fd)
+
+    if not link_target or "\x00" in link_target:
+        return None
+    host_skills_dir = home_dir / ".agents" / "skills"
+    if os.path.isabs(link_target):
+        candidate = pathlib.Path(os.path.normpath(link_target))
+    else:
+        candidate = pathlib.Path(os.path.normpath(str(host_skills_dir / link_target)))
+
+    releases_base = pathlib.Path(os.path.normpath(str(home_dir / ".local" / "share" / "agent-catalog" / "releases")))
+    try:
+        rel = candidate.relative_to(releases_base)
+    except ValueError:
+        return None
+    if len(rel.parts) != 3:
+        return None
+    sha, lane, name = rel.parts
+    if not RELEASE_SHA_RE.fullmatch(sha) or lane != "active" or name != router:
+        return None
+
+    target_dir_fd = try_open_rel_dir_nofollow(
+        home_fd,
+        (".local", "share", "agent-catalog", "releases", sha, "active", router),
+    )
+    if target_dir_fd is None:
+        return None
+    try:
+        try:
+            sfd = os.open("SKILL.md", FILE_FLAGS, dir_fd=target_dir_fd)
+        except OSError:
+            return None
+        try:
+            sst = os.fstat(sfd)
+            if not stat.S_ISREG(sst.st_mode) or sst.st_uid != uid or (sst.st_mode & 0o022) != 0:
+                return None
+        finally:
+            os.close(sfd)
+    finally:
+        os.close(target_dir_fd)
+
+    return str(candidate)
+
+
+def atomic_replace_symlink(parent_fd: int, name: str, target: str) -> None:
+    assert_single_component(name)
+    tmp_name = f".tmp-{secrets.token_hex(8)}"
+    os.symlink(target, tmp_name, dir_fd=parent_fd)
+    try:
+        os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def sync_agent_catalog_routers(skills_fd: int, home_fd: int, home_dir: pathlib.Path) -> None:
+    """Provision verified agent-catalog router symlinks and unlink any stale/unverified worker router symlinks."""
+    for router in AGENT_CATALOG_ROUTERS:
+        verified = resolve_verified_host_router(home_fd, home_dir, router)
+        if verified is None:
+            try:
+                st = os.lstat(router, dir_fd=skills_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                os.unlink(router, dir_fd=skills_fd)
+                os.fsync(skills_fd)
+            continue
+
+        try:
+            st = os.lstat(router, dir_fd=skills_fd)
+        except FileNotFoundError:
+            atomic_replace_symlink(skills_fd, router, verified)
+            continue
+        if not stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"FATAL: refusing to replace non-symlink router entry {router!r}")
+        if os.readlink(router, dir_fd=skills_fd) != verified:
+            atomic_replace_symlink(skills_fd, router, verified)
+
+
+def load_builtin_model_windows(path_str: str) -> dict[str, int]:
+    """Load optional bounded DF3_PI_BUILTIN_MODELS_JSON ({'<provider>/<id>': <int >= 8192>})."""
+    if not path_str:
+        return {}
+    raw = read_regular_nofollow_chain(pathlib.Path(path_str), max_bytes=MAX_BUILTIN_MODELS_BYTES)
     try:
         doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise SystemExit(f"FATAL: invalid JSON in host pi settings {host_settings}: {exc}")
+        raise SystemExit(f"FATAL: invalid JSON in DF3_PI_BUILTIN_MODELS_JSON {path_str}: {exc}")
     if not isinstance(doc, dict):
-        raise SystemExit(f"FATAL: host pi settings {host_settings} must be a JSON object")
+        raise SystemExit(f"FATAL: DF3_PI_BUILTIN_MODELS_JSON {path_str} must be a JSON object")
+    out: dict[str, int] = {}
+    for k, v in doc.items():
+        if not isinstance(k, str) or not k or "/" not in k:
+            raise SystemExit(f"FATAL: invalid model key {k!r} in DF3_PI_BUILTIN_MODELS_JSON {path_str}")
+        if not is_strict_int(v) or v < MIN_CONTEXT_WINDOW:
+            raise SystemExit(
+                f"FATAL: invalid contextWindow {v!r} for {k!r} in DF3_PI_BUILTIN_MODELS_JSON {path_str} (must be int >= {MIN_CONTEXT_WINDOW})"
+            )
+        out[k] = v
+    return out
 
-    sanitized = {k: doc[k] for k in PI_SETTINGS_ALLOWLIST if k in doc}
+
+def parse_pi_models_json(raw: bytes, builtin_windows: dict[str, int], label: str) -> dict[str, int]:
+    """Validate Pi models.json and compute effective per-model contextWindow matching Pi 1.10.0 rules."""
+    try:
+        doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise SystemExit(f"FATAL: invalid JSON in {label}: {exc}")
+    if not isinstance(doc, dict):
+        raise SystemExit(f"FATAL: {label} must be a JSON object")
+
+    providers = doc.get("providers")
+    if providers is None:
+        return {}
+    if not isinstance(providers, dict):
+        raise SystemExit(f"FATAL: {label} providers must be a JSON object")
+
+    windows: dict[str, int] = {}
+    for provider_name, provider_cfg in providers.items():
+        if not isinstance(provider_name, str) or not provider_name:
+            raise SystemExit(f"FATAL: {label} contains invalid provider name {provider_name!r}")
+        if not isinstance(provider_cfg, dict):
+            raise SystemExit(f"FATAL: {label} providers[{provider_name!r}] must be a JSON object")
+
+        models_list = provider_cfg.get("models")
+        if models_list is not None:
+            if not isinstance(models_list, list):
+                raise SystemExit(f"FATAL: {label} providers[{provider_name!r}].models must be a list")
+            for idx, entry in enumerate(models_list):
+                if not isinstance(entry, dict):
+                    raise SystemExit(f"FATAL: {label} providers[{provider_name!r}].models[{idx}] must be an object")
+                mid = entry.get("id")
+                if not isinstance(mid, str) or not mid:
+                    raise SystemExit(f"FATAL: {label} providers[{provider_name!r}].models[{idx}] missing string id")
+                full_key = f"{provider_name}/{mid}"
+                if "contextWindow" in entry:
+                    cw = entry["contextWindow"]
+                    if not is_strict_int(cw) or cw < MIN_CONTEXT_WINDOW:
+                        raise SystemExit(
+                            f"FATAL: {label} model {full_key!r} has invalid contextWindow {cw!r} (must be int >= {MIN_CONTEXT_WINDOW})"
+                        )
+                    windows[full_key] = cw
+                else:
+                    windows[full_key] = PI_DEFAULT_CUSTOM_WINDOW
+
+        overrides = provider_cfg.get("modelOverrides")
+        if overrides is not None:
+            if not isinstance(overrides, dict):
+                raise SystemExit(f"FATAL: {label} providers[{provider_name!r}].modelOverrides must be an object")
+            for mid, ov in overrides.items():
+                if not isinstance(mid, str) or not mid:
+                    raise SystemExit(f"FATAL: {label} providers[{provider_name!r}].modelOverrides has invalid model id {mid!r}")
+                if not isinstance(ov, dict):
+                    raise SystemExit(
+                        f"FATAL: {label} providers[{provider_name!r}].modelOverrides[{mid!r}] must be an object"
+                    )
+                full_key = f"{provider_name}/{mid}"
+                if "contextWindow" in ov:
+                    cw = ov["contextWindow"]
+                    if not is_strict_int(cw) or cw < MIN_CONTEXT_WINDOW:
+                        raise SystemExit(
+                            f"FATAL: {label} modelOverride {full_key!r} has invalid contextWindow {cw!r} (must be int >= {MIN_CONTEXT_WINDOW})"
+                        )
+                    windows[full_key] = cw
+                elif full_key in windows:
+                    # Inherit exact window from models[] in the same models.json.
+                    pass
+                elif full_key in builtin_windows:
+                    windows[full_key] = builtin_windows[full_key]
+                else:
+                    raise SystemExit(
+                        f"FATAL: {label} modelOverride {full_key!r} omits contextWindow and is absent from models[] and DF3_PI_BUILTIN_MODELS_JSON"
+                    )
+    return windows
+
+
+def sync_pi_models_json(
+    pa_fd: int,
+    host_models: pathlib.Path,
+    builtin_windows: dict[str, int],
+) -> dict[str, int]:
+    """Copy and validate bounded host models.json, or validate retained worker models.json when host is absent."""
+    if os.path.lexists(host_models):
+        raw = read_regular_nofollow_chain(host_models, max_bytes=MAX_JSON_BYTES)
+        windows = parse_pi_models_json(raw, builtin_windows, f"host pi models.json {host_models}")
+        sync_regular_file(pa_fd, "models.json", raw, mode=0o600, max_bytes=MAX_JSON_BYTES)
+        return windows
+
+    try:
+        existing, _ = read_existing_regular(pa_fd, "models.json", max_bytes=MAX_JSON_BYTES)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise SystemExit(f"FATAL: untrusted retained worker .pi/agent/models.json: {exc}")
+    return parse_pi_models_json(existing, builtin_windows, "retained worker .pi/agent/models.json")
+
+
+def canonicalize_trusted_pi_persistent_spec(
+    spec: str,
+    home_fd: int,
+    home_dir: pathlib.Path,
+    host_pi_agent_dir: pathlib.Path,
+) -> str | None:
+    """Allow only trusted pi-persistent package specs, rewriting local paths to canonical $HOME/projects/pi-persistent."""
+    if spec in TRUSTED_PI_PERSISTENT_REMOTE_SPECS:
+        return spec
+    if not spec or "\x00" in spec:
+        return None
+    if spec.startswith(("npm:", "git:", "http:", "https:", "ssh:")):
+        return None
+    if spec.startswith("~/"):
+        candidate = pathlib.Path(os.path.normpath(str(home_dir / spec[2:])))
+    elif os.path.isabs(spec):
+        candidate = pathlib.Path(os.path.normpath(spec))
+    else:
+        candidate = pathlib.Path(os.path.normpath(str(host_pi_agent_dir / spec)))
+    expected = pathlib.Path(os.path.normpath(str(home_dir / "projects" / "pi-persistent")))
+    if candidate != expected:
+        return None
+    pkg_fd = try_open_rel_dir_nofollow(home_fd, ("projects", "pi-persistent"))
+    if pkg_fd is None:
+        return None
+    os.close(pkg_fd)
+    return str(expected)
+
+
+def resolve_authoritative_window(
+    key: str,
+    model_windows: dict[str, int],
+    builtin_windows: dict[str, int],
+) -> int | None:
+    if key in model_windows:
+        return model_windows[key]
+    base = key[: -len("-persistent")] if key.endswith("-persistent") else None
+    if base and base in model_windows:
+        return model_windows[base]
+    if key in builtin_windows:
+        return builtin_windows[key]
+    if base and base in builtin_windows:
+        return builtin_windows[base]
+    return None
+
+
+def contains_forbidden_key(obj: object, forbidden: frozenset[str]) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in forbidden or contains_forbidden_key(v, forbidden):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if contains_forbidden_key(item, forbidden):
+                return True
+    return False
+
+
+def sanitize_pi_settings_doc(
+    doc: dict,
+    home_fd: int,
+    home_dir: pathlib.Path,
+    host_pi_agent_dir: pathlib.Path,
+    model_windows: dict[str, int],
+    builtin_windows: dict[str, int],
+) -> dict:
+    """Sanitize Pi settings.json, preserve trusted pi-persistent specs, and enforce window-safe reserveTokens."""
+    sanitized: dict = {k: doc[k] for k in PI_SETTINGS_ALLOWLIST if k in doc}
+
+    # Preserve ONLY trusted pi-persistent package entries, omitting any object containing forbidden keys.
+    trusted_packages: list = []
+    raw_packages = doc.get("packages")
+    if isinstance(raw_packages, list):
+        for item in raw_packages:
+            if isinstance(item, str):
+                norm = canonicalize_trusted_pi_persistent_spec(item, home_fd, home_dir, host_pi_agent_dir)
+                if norm is not None:
+                    trusted_packages.append(norm)
+            elif isinstance(item, dict):
+                if contains_forbidden_key(item, FORBIDDEN_PACKAGE_OBJECT_KEYS):
+                    continue
+                src = item.get("source")
+                if not isinstance(src, str):
+                    continue
+                norm = canonicalize_trusted_pi_persistent_spec(src, home_fd, home_dir, host_pi_agent_dir)
+                if norm is not None:
+                    updated = dict(item)
+                    updated["source"] = norm
+                    trusted_packages.append(updated)
+    if trusted_packages:
+        sanitized["packages"] = trusted_packages
+        em = sanitized.get("enabledModels")
+        if isinstance(em, list) and "openai/gpt-6.3-astra" in em and "openai/gpt-6.3-astra-persistent" not in em:
+            sanitized["enabledModels"] = list(em) + ["openai/gpt-6.3-astra-persistent"]
+
+    # Enforce window-safe reserveTokens on top-level compaction and compaction.modelOverrides.
+    raw_compaction = sanitized.get("compaction")
+    had_compaction = "compaction" in sanitized
+    if had_compaction and not isinstance(raw_compaction, dict):
+        raise SystemExit("FATAL: pi settings.json compaction must be a JSON object")
+    compaction: dict = dict(raw_compaction) if isinstance(raw_compaction, dict) else {}
+
+    if "reserveTokens" in compaction:
+        if not is_safe_reserve(compaction["reserveTokens"], PI_DEFAULT_CUSTOM_WINDOW):
+            compaction["reserveTokens"] = safe_fallback(PI_DEFAULT_CUSTOM_WINDOW)
+        effective_global_reserve = compaction["reserveTokens"]
+    else:
+        effective_global_reserve = PI_DEFAULT_RESERVE_TOKENS
+    trigger_reserve = max(effective_global_reserve, PI_DEFAULT_RESERVE_TOKENS)
+
+    had_model_overrides = "modelOverrides" in compaction
+    raw_overrides = compaction.get("modelOverrides")
+    if had_model_overrides and not isinstance(raw_overrides, dict):
+        raise SystemExit("FATAL: pi settings.json compaction.modelOverrides must be a JSON object")
+    overrides: dict[str, dict] = {}
+    if isinstance(raw_overrides, dict):
+        for key, entry in raw_overrides.items():
+            if not isinstance(key, str) or not key or not isinstance(entry, dict):
+                raise SystemExit(f"FATAL: invalid pi settings.json compaction.modelOverrides[{key!r}]")
+            auth_win = resolve_authoritative_window(key, model_windows, builtin_windows)
+            if auth_win is None:
+                raise SystemExit(
+                    f"FATAL: unresolved authoritative contextWindow for pi settings.json compaction.modelOverrides[{key!r}]"
+                )
+            eff_win = auth_win
+            if "contextWindow" in entry:
+                settings_win = entry["contextWindow"]
+                if not is_strict_int(settings_win) or settings_win < MIN_CONTEXT_WINDOW:
+                    raise SystemExit(
+                        f"FATAL: invalid contextWindow {settings_win!r} in pi settings.json compaction.modelOverrides[{key!r}]"
+                    )
+                eff_win = min(auth_win, settings_win)
+            new_entry = dict(entry)
+            if "reserveTokens" in new_entry:
+                if not is_safe_reserve(new_entry["reserveTokens"], eff_win):
+                    new_entry["reserveTokens"] = safe_fallback(eff_win)
+            elif trigger_reserve >= (eff_win // 2):
+                new_entry["reserveTokens"] = safe_fallback(eff_win)
+            overrides[key] = new_entry
+
+    # Collect union of referenced models: (1) models.json, (2) enabledModels, (3) defaultProvider/defaultModel.
+    referenced_models: list[str] = []
+    seen_models: set[str] = set()
+
+    def add_ref(mkey: str) -> None:
+        if mkey not in seen_models:
+            seen_models.add(mkey)
+            referenced_models.append(mkey)
+
+    for mkey in sorted(model_windows.keys()):
+        add_ref(mkey)
+    em = sanitized.get("enabledModels")
+    if isinstance(em, list):
+        for m in em:
+            if isinstance(m, str) and "/" in m:
+                add_ref(m)
+    dp = sanitized.get("defaultProvider")
+    dm = sanitized.get("defaultModel")
+    if isinstance(dp, str) and dp and isinstance(dm, str) and dm:
+        add_ref(f"{dp}/{dm}")
+
+    for mkey in referenced_models:
+        auth_win = resolve_authoritative_window(mkey, model_windows, builtin_windows)
+        if auth_win is None:
+            continue
+        eff_win = auth_win
+        if mkey in overrides and "contextWindow" in overrides[mkey]:
+            eff_win = min(auth_win, overrides[mkey]["contextWindow"])
+        if trigger_reserve >= (eff_win // 2):
+            entry = dict(overrides[mkey]) if mkey in overrides else {}
+            if "reserveTokens" not in entry or not is_safe_reserve(entry["reserveTokens"], eff_win):
+                entry["reserveTokens"] = safe_fallback(eff_win)
+            overrides[mkey] = entry
+
+    if overrides or had_model_overrides:
+        compaction["modelOverrides"] = overrides
+    if compaction or had_compaction:
+        sanitized["compaction"] = compaction
+    return sanitized
+
+
+def write_pi_settings_if_changed(pa_fd: int, sanitized: dict) -> None:
     rendered = (json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     want_sha = hashlib.sha256(rendered).hexdigest()
 
@@ -473,9 +932,68 @@ def sync_pi_settings_json(pa_fd: int, host_settings: pathlib.Path) -> None:
     atomic_replace_dirfd(pa_fd, "settings.json", rendered, 0o600)
 
 
-# Fail closed if canonical Codex post-compaction hook source or template is missing or malformed!
+def sync_pi_settings_json(
+    pa_fd: int,
+    host_settings: pathlib.Path,
+    home_fd: int,
+    home_dir: pathlib.Path,
+    model_windows: dict[str, int],
+    builtin_windows: dict[str, int],
+) -> None:
+    """Safely read host ~/.pi/agent/settings.json (or synthesize when needed) and write a sanitized 0600 regular file."""
+    host_pi_agent_dir = host_settings.parent
+    if os.path.lexists(host_settings):
+        raw = read_regular_nofollow_chain(host_settings, max_bytes=256 * 1024)
+        try:
+            doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise SystemExit(f"FATAL: invalid JSON in host pi settings {host_settings}: {exc}")
+        if not isinstance(doc, dict):
+            raise SystemExit(f"FATAL: host pi settings {host_settings} must be a JSON object")
+        sanitized = sanitize_pi_settings_doc(doc, home_fd, home_dir, host_pi_agent_dir, model_windows, builtin_windows)
+        write_pi_settings_if_changed(pa_fd, sanitized)
+        return
+
+    # Host settings.json is absent: clean up any dangling legacy symlink to host settings.json.
+    existing_doc: dict | None = None
+    try:
+        st = os.lstat("settings.json", dir_fd=pa_fd)
+    except FileNotFoundError:
+        st = None
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            if os.readlink("settings.json", dir_fd=pa_fd) == str(host_settings):
+                os.unlink("settings.json", dir_fd=pa_fd)
+                os.fsync(pa_fd)
+            else:
+                raise SystemExit("FATAL: refusing unexpected symlink at .pi/agent/settings.json")
+        elif stat.S_ISREG(st.st_mode):
+            try:
+                raw, _ = read_existing_regular(pa_fd, "settings.json", max_bytes=256 * 1024)
+            except OSError as exc:
+                raise SystemExit(f"FATAL: untrusted existing .pi/agent/settings.json: {exc}")
+            try:
+                parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                raise SystemExit(f"FATAL: invalid JSON in existing .pi/agent/settings.json: {exc}")
+            if not isinstance(parsed, dict):
+                raise SystemExit("FATAL: existing .pi/agent/settings.json must be a JSON object")
+            existing_doc = parsed
+        else:
+            raise SystemExit("FATAL: refusing non-regular existing .pi/agent/settings.json")
+
+    base_doc = existing_doc if existing_doc is not None else {}
+    sanitized = sanitize_pi_settings_doc(base_doc, home_fd, home_dir, host_pi_agent_dir, model_windows, builtin_windows)
+    if existing_doc is not None or sanitized:
+        write_pi_settings_if_changed(pa_fd, sanitized)
+
+
+# Fail closed if canonical Codex hook, template, Pi compaction-guard, or builtin models lookup is missing or malformed!
 codex_hook_bytes = read_regular_nofollow_chain(codex_hook_src)
 codex_tpl_bytes = read_regular_nofollow_chain(codex_hooks_tpl, max_bytes=MAX_JSON_BYTES)
+pi_compaction_guard_bytes = read_regular_nofollow_chain(pi_compaction_guard_src)
+builtin_model_windows = load_builtin_model_windows(pi_builtin_models_json)
 try:
     tpl_doc = json.loads(codex_tpl_bytes.decode("utf-8"), parse_constant=_reject_const)
     tpl_hooks = tpl_doc.get("hooks") if isinstance(tpl_doc, dict) else None
@@ -493,7 +1011,7 @@ except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
     raise SystemExit(f"FATAL: invalid canonical Codex hooks.json template {codex_hooks_tpl}: {exc}")
 
 data = json.loads(fleet_json.read_text(encoding="utf-8"))
-cli_root_fd = open_cli_root_from_home(home_raw, cli_root)
+home_fd, cli_root_fd = open_cli_root_from_home(home_raw, cli_root)
 try:
     default_cfg = b'{"hasSeenWelcome":true,"theme":"dark","plugins":{"agy-persist":{"enabled":true}}}\n'
     missing_agy_auth = False
@@ -567,25 +1085,49 @@ try:
             finally:
                 os.close(cx_fd)
 
-            host_pi_agent = home_raw / ".pi" / "agent"
-            if (host_pi_agent / "auth.json").exists():
-                pi_fd = open_sub_dir(h_fd, ".pi")
+            ag_fd = open_sub_dir(h_fd, ".agents")
+            try:
+                sk_fd = open_sub_dir(ag_fd, "skills")
                 try:
-                    pa_fd = open_sub_dir(pi_fd, "agent")
-                    try:
-                        safe_symlink(pa_fd, "auth.json", host_pi_agent / "auth.json", allow_regular_refresh=True)
-                        if (host_pi_agent / "models-store.json").exists():
-                            safe_symlink(pa_fd, "models-store.json", host_pi_agent / "models-store.json")
-                        sync_pi_settings_json(pa_fd, host_pi_agent / "settings.json")
-                    finally:
-                        os.close(pa_fd)
+                    sync_agent_catalog_routers(sk_fd, home_fd, home_raw)
                 finally:
-                    os.close(pi_fd)
+                    os.close(sk_fd)
+            finally:
+                os.close(ag_fd)
+
+            host_pi_agent = home_raw / ".pi" / "agent"
+            pi_fd = open_sub_dir(h_fd, ".pi")
+            try:
+                pa_fd = open_sub_dir(pi_fd, "agent")
+                try:
+                    if (host_pi_agent / "auth.json").exists():
+                        safe_symlink(pa_fd, "auth.json", host_pi_agent / "auth.json", allow_regular_refresh=True)
+                    if (host_pi_agent / "models-store.json").exists():
+                        safe_symlink(pa_fd, "models-store.json", host_pi_agent / "models-store.json")
+                    ext_fd = open_sub_dir(pa_fd, "extensions")
+                    try:
+                        sync_regular_file(ext_fd, "compaction-guard.ts", pi_compaction_guard_bytes, mode=0o600)
+                    finally:
+                        os.close(ext_fd)
+                    model_windows = sync_pi_models_json(pa_fd, host_pi_agent / "models.json", builtin_model_windows)
+                    sync_pi_settings_json(
+                        pa_fd,
+                        host_pi_agent / "settings.json",
+                        home_fd,
+                        home_raw,
+                        model_windows,
+                        builtin_model_windows,
+                    )
+                finally:
+                    os.close(pa_fd)
+            finally:
+                os.close(pi_fd)
 
             write_if_missing(h_fd, ".gitconfig", b"[user]\n\tname = Factory\n\temail = factory@localhost\n")
         finally:
             os.close(h_fd)
 finally:
+    os.close(home_fd)
     os.close(cli_root_fd)
 
 status = "provision_cli_homes_warn_missing_agy_auth" if missing_agy_auth else "provision_cli_homes_ok"
