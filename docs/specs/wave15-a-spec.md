@@ -175,15 +175,17 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
   - `v3/cmd/df3/spec_review.go`
 - **Requirements:**
   1. Add `herdrTerminalName(runID string) string` in `v3/internal/specreview/sandbox.go`:
-     - If `len(runID) <= 32`, return `runID` unchanged.
-     - Otherwise return a deterministic `<= 32`-character lowercase identifier `sr-<cleanPrefix>-<sha256(runID)[:8]>` (`[a-z0-9-]`, max 32 chars), preserving full `runID` in `labels["df3.run"]`.
+     - Define strict valid Herdr name predicate `validHerdrNameRe = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,31}$")` (matching Herdr's `<= 32` char identifier contract without whitespace/control/uppercase characters).
+     - If `validHerdrNameRe.MatchString(runID)` (valid AND `<= 32` chars), return `runID` unchanged.
+     - Otherwise (either `len(runID) > 32` OR invalid characters even when short, e.g. `"sr-a b-r1"`), return a deterministic `<= 32`-character lowercase identifier `sr-<cleanPrefix>-<sha256(runID)[:8]>` (`[a-z0-9-]`, max 32 chars, stripping/collapsing invalid chars from `<cleanPrefix>` and falling back to `"sr-" + sha256(runID)[:8]` if prefix is empty), while ALWAYS preserving the exact unmodified original `runID` in `labels["df3.run"]` (closes `W15A-R16-02`).
   2. Add `PiRunnerBin string` to `specreview.Config` (which already carries `Home string`) and `SandboxSpec`, and add `ProjectHome string` and `PiRunnerBin string` to `ExecuteRequest`, wiring `enrolled.PiRunnerBin` (alongside `enrolled.PiCodexBin`) in `v3/cmd/df3/spec_review.go` and forwarding `cfg.Home` + `cfg.PiRunnerBin` in `v3/internal/specreview/controller.go`.
   3. In `v3/internal/specreview/sandbox.go` (`Execute` / `BuildSandboxArgv`):
      - Resolve OpenAI `PI_CODING_AGENT_DIR` in order: (1) explicit `os.Getenv("PI_CODING_AGENT_DIR")` if existing dir, (2) `filepath.Join(req.ProjectHome, ".pi", "agent")` if `req.ProjectHome != ""` and existing dir, (3) host `$HOME/.pi/agent` fallback.
      - Resolve wrapper binary via `runtime.ResolvePiRunnerBin(spec.PiRunnerBin, spec.PiCodexBin)` (and when `SkipBinLookup` is true, prefer trimmed `spec.PiRunnerBin`, then `spec.PiCodexBin`, else `"pi-runner"`).
   4. Add unit tests in `v3/internal/specreview/specreview_test.go` verifying:
-     - Long `runID` (> 32 chars) yields `len(params["name"]) <= 32` with full `runID` preserved in `labels["df3.run"]`.
-     - Short `runID` (<= 32 chars) is unchanged.
+     - Long `runID` (> 32 chars) yields `len(params["name"]) <= 32` matching `^[a-z0-9][a-z0-9._-]{0,31}$` with full `runID` preserved in `labels["df3.run"]`.
+     - Valid short `runID` (<= 32 chars, matching `^[a-z0-9][a-z0-9._-]{0,31}$`) is unchanged.
+     - Invalid short `runID` (e.g. `"sr-a b-r1"` containing space or uppercase) is sanitized + deterministically hashed to a valid `<= 32`-char Herdr `params["name"]` while preserving exact `"sr-a b-r1"` in `labels["df3.run"]` (closes `W15A-R16-02`).
      - `ProjectHome/.pi/agent` is preferred over host `$HOME/.pi/agent` (and explicit `PI_CODING_AGENT_DIR` wins over both).
      - `PiRunnerBin` is preferred and falls back to `PiCodexBin`.
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... ./cmd/df3/...`.
@@ -197,4 +199,5 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
   3. Rebuild & reinstall `~/.local/bin/dfc`, restart all 4 `df3-*` daemons, confirm `/proc/<pid>/exe` parity, and verify live:
      - **Compaction E2E (Host + Isolated Worker HOME):** real `/compact` in BOTH Codex AND Pi Persistent preserves `sdlc-router` explicitly inside `darkfactory-compaction-guard.skills` (Pi) and restored skill block (Codex) with zero YAML skill warnings!
      - **`dfc` Pi Persistent Activation Proof (`W15A-R2-02`):** confirm `darkfactory` `fleet-prod.yaml` routes heavy/feature workers to confined `pi-runner --sandbox bwrap-rw --persistent` (`openai/gpt-6.3-astra-persistent`), routes `quick` workers to a writable non-persistent route (`codex --sandbox workspace-write` / non-persistent `pi`), and routes read-only `5A`/`5B` reviews to `pi-runner --sandbox bwrap-ro` (non-persistent).
+     - **Post-Install Live Stage 3 Proof (`W15A-R16-03`):** after installing the `W15-04` `dfc` binary, execute a real OpenAI `dfc spec-review` (with `PI_CODING_AGENT_DIR` explicitly UNSET in the environment!) using a long `--case-id` whose generated `runID` exceeds 32 chars (e.g., `w15a-live-long-case-check-04`), verifying: (a) Herdr accepts `terminal.run` cleanly with bounded `<= 32`-char `name` and intact full `labels["df3.run"]`, (b) `PI_CODING_AGENT_DIR` resolves automatically to `<project.Home>/.pi/agent`, (c) `ops/bin/pi-runner --sandbox bwrap-ro` executes, and (d) a valid Stage 3 JSON verdict is returned/recorded!
   4. Only AFTER live compaction E2E passes in both Codex & Pi, run the 3-way head-to-head persistent benchmark (`Codex Persistent` vs `Pi Persistent` vs `Neon Persistent`).

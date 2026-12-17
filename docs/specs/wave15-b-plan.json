@@ -1,14 +1,14 @@
 {
-  "plan_id": "w15-b-v1",
+  "plan_id": "w15-b-v2",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Align D-88 Go classifiers with D-137, upgrade ProfileFeature critic effort/rework budget, close two live operational bugs (interrupted check auto-resume + REWORK_LIMIT +2 option), deduplicate pi-codex into a compat shim over pi-runner, switch fleet default to pi-persistent with Devin demoted to arbiter, and recognize linked Git worktrees in generate-fleet.sh --ensure-spaces.",
+  "outcome": "Align D-88 Go classifiers with D-137 using non-self-triggering structured metadata + offensive harness paths, activate Devin strictly as D-137 audit/outage reserve via criticPoolForTask, upgrade ProfileFeature critic effort/rework budget (leaving Hardened unchanged), close interrupted check auto-resume + exact +2 REWORK_LIMIT resume, deduplicate pi-codex into a legacy-env-preserving compat shim over pi-runner, stage fleet-prod Pi-first config with rollout/rollback runbook (NO overnight live flip or push), and recognize raw non-symlink linked Git worktrees in generate-fleet.sh.",
   "spec_path": "docs/specs/wave15-b-spec.md",
   "tickets": [
     {
       "id_ref": "W15B-01",
-      "title": "W15B-01: Narrow D-88 per D-137, raise ProfileFeature critic effort/rework, auto-resume interrupted check, and add REWORK_LIMIT +2 option",
-      "dod": "Per docs/specs/wave15-b-spec.md (W15B-01): (1) Narrow engine.IsSecurityAudit (quota.go) and specreview.IsSecurityAudit (manifest.go) per D-137 to explicit SecurityAudit:true + live offensive regex (red-team, prompt-injection-fuzz*, cve-exploit-harness, exploit-harness, offensive-red-team, live-offensive), removing ProfileHardened and defensive path/prose triggers, and update quota_test.go and specreview_test.go; (2) Set ProfileFeature CriticEffort='high' and MaxRework=4 in profile.go and update profile_test.go; (3) Add Task.ResumeCheckSHA in book.go, auto-resume interrupted read-only check runs in reconcile.go (setting Status='queued' and ResumeCheckSHA=t.SHA without asking red_stop when a completed worker run exists for clean t.SHA; preserving red_stop for worker/reviewing/arbitrating), and skip redundant worker in engine.go execute() when ResumeCheckSHA matches; (4) In engine.go retry() save t.Feedback before asking REWORK_LIMIT decision, and in book/actions.go offer 'Дать ещё 2 попытки' (option 0: t.Max+=2, t.Rework++, t.Status='rework') vs 'Остановить задачу' (option 1: stopped), preserving 'decision' kind + 'REWORK_LIMIT · ' prefix for EventsSince; (5) Add tests in profile_test.go and dual_review_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... ./internal/engine/... ./internal/specreview/... ./internal/api/... pass.",
+      "title": "W15B-01: Deterministic D-137 classifier, Devin-reserve criticPoolForTask routing, ProfileFeature upgrade, interrupted check auto-resume, and exact +2 REWORK_LIMIT",
+      "dod": "Per docs/specs/wave15-b-spec.md (W15B-01): (1) Narrow engine.IsSecurityAudit (quota.go) and specreview.IsSecurityAudit (manifest.go) per D-137 to explicit SecurityAudit:true + offensive harness roots ONLY (redteam/, red-team/, exploits/, fuzz/prompt-injection/, security/offensive/), removing ProfileHardened, defensive surface paths, and self-triggering free-text keyword regexes, and update quota_test.go and specreview_test.go; (2) Add criticPoolForTask in quota.go (appending e.pool('arbiter') when IsSecurityAudit is true, used by BOTH routeWorkerForTask and routeReviewForTask, plus arbiter fallback when primary critic pool hits errQuota on non-audit tasks) so critic:['codex','agy'] + arbiter:['devin','codex','agy'] keeps routine 5A/5B on fast primary families while keeping D-137 offensive audits 100% routable (tested in quota_test.go); (3) Set ProfileFeature CriticEffort='high' and MaxRework=4 in profile.go (ProfileHardened unchanged) and update profile_test.go; (4) Add Task.ResumeCheckSHA in book.go, auto-resume interrupted read-only check runs in reconcile.go (Status='queued', ResumeCheckSHA=t.SHA, 0 red_stop when completed worker run exists for clean t.SHA; keep red_stop for worker/reviewing/arbitrating), and skip redundant worker in engine.go execute(); (5) In engine.go retry() save t.Feedback before asking REWORK_LIMIT decision, and in book/actions.go offer 'Дать ещё 2 попытки' (option 0: t.Max+=2, t.Rework++, t.ResumeCheckSHA='', t.Status='rework') vs 'Остановить задачу' (option 1: stopped), adding a multi-tick test in dual_review_test.go proving EXACTLY 2 additional worker attempts run before the next REWORK_LIMIT; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... ./internal/engine/... ./internal/specreview/... ./internal/api/... pass.",
       "allowed_paths": [
         "v3/internal/book/book.go",
         "v3/internal/book/actions.go",
@@ -22,7 +22,6 @@
         "v3/internal/specreview/manifest.go",
         "v3/internal/specreview/specreview_test.go"
       ],
-      "preferred_model": "codex/gpt-6.3-astra",
       "priority": 1,
       "stack": "go",
       "field": "bluefield",
@@ -30,8 +29,8 @@
     },
     {
       "id_ref": "W15B-02",
-      "title": "W15B-02: Deduplicate pi-codex into compat shim over pi-runner, switch fleet-prod default to pi-persistent with Devin arbiter-only, and recognize linked Git worktrees in generate-fleet.sh",
-      "dod": "Per docs/specs/wave15-b-spec.md (W15B-02): (1) Update ops/bin/pi-runner to honor ONLY exact literal PI_RUNNER_COMPAT_NAME=pi-codex (hardcoded PROG_NAME='pi-codex', STAGE_PREFIX='pi-codex-stage', VERSION='df3-pi-codex 1.1.0', rejecting --sandbox bwrap-rw and --persistent) and replace ops/bin/pi-codex (mode 100755) with a <=30-line compat shim exec'ing sibling pi-runner; (2) Update v3/ops/cutover/fleet-prod.json setting default_codex_backend='pi-persistent' (keeping hardened hilbert-agent/personal-intel on 'codex') and role_providers.critic=['codex','agy'] (retaining 'devin' in arbiter and seats); (3) Extend known_project_folder in v3/ops/cutover/generate-fleet.sh on local host to recognize legitimate linked Git worktrees of p['repo_rel'] (real dir, non-symlink regular .git file, git rev-parse --path-format=absolute --git-common-dir == repo/.git); (4) Add unit tests in cutover_test.go and portfolio_test.go covering linked-worktree repair vs unrelated repo rejection and new fleet-prod defaults; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/runtime/... && go test -race -tags=bwrap -count=1 ./internal/runtime/... pass.",
+      "title": "W15B-02: Deduplicate pi-codex into legacy-env-preserving shim over pi-runner, stage fleet-prod Pi-first config, and recognize raw non-symlink linked worktrees in generate-fleet.sh",
+      "dod": "Per docs/specs/wave15-b-spec.md (W15B-02): (1) Update ops/bin/pi-runner to honor ONLY exact literal PI_RUNNER_COMPAT_NAME=pi-codex (hardcoded PROG_NAME='pi-codex', STAGE_PREFIX='pi-codex-stage', VERSION='df3-pi-codex 1.1.0', strictly honoring PI_CODEX_MODEL/PI_CODEX_OAUTH_* while ignoring PI_RUNNER_* in legacy mode, and rejecting --sandbox bwrap-rw and --persistent) and replace ops/bin/pi-codex (mode 100755) with a <=30-line compat shim exec'ing sibling pi-runner; (2) Update v3/ops/cutover/fleet-prod.json setting default_codex_backend='pi-persistent' (keeping hardened hilbert-agent/personal-intel unchanged on 'codex') and role_providers critic=['codex','agy'], arbiter=['devin','codex','agy'], spec_review=['codex','agy','devin']; (3) Pass raw unresolved Space folder into known_project_folder in v3/ops/cutover/generate-fleet.sh and recognize legitimate non-symlink linked Git worktrees of p['repo_rel'] (raw_path.resolve()==raw_path, regular non-symlink .git file, git rev-parse --path-format=absolute --git-common-dir == repo/.git), failing closed on symlinked Space folders and unrelated repos; (4) Add unit tests in cutover_test.go and portfolio_test.go covering combined PI_RUNNER_*/PI_CODEX_* env precedence + dry-run parity, linked-worktree repair, symlinked Space folder rejection, unrelated repo rejection, and fleet-prod defaults; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/runtime/... && go test -race -tags=bwrap -count=1 ./internal/runtime/... pass.",
       "allowed_paths": [
         "ops/bin/pi-runner",
         "ops/bin/pi-codex",
@@ -40,7 +39,6 @@
         "v3/cmd/df3/cutover_test.go",
         "v3/cmd/df3/portfolio_test.go"
       ],
-      "preferred_model": "codex/gpt-6.3-astra",
       "priority": 1,
       "stack": "go",
       "field": "bluefield",
