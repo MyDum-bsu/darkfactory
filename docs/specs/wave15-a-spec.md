@@ -23,7 +23,7 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
 
 ## 2. Ticket Contracts & Acceptance Criteria
 
-### `W15-01` · Compaction Restore Trust for `agent-catalog v2` Releases (Host + Isolated Worker Homes) & Skill YAML Fix
+### `W15-01` · Compaction Restore Trust for `agent-catalog v2` Releases (Host + Isolated Worker Homes) & Skill YAML Fix *(LANDED via `book.Proof P25 @ 7e7d3dab`)*
 - **Allowed Paths:**
   - `ops/codex/hooks/post_compact_skill_restore.py`
   - `ops/codex/hooks/test_post_compact_skill_restore.py`
@@ -46,7 +46,7 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
 - **Verification:** `python3 -m unittest -v ops/codex/hooks/test_post_compact_skill_restore.py && node --test ops/pi/extensions/compaction-guard.test.mjs`.
 
 ### `W15-02` · Provision Pi `compaction-guard.ts`, Catalog Router Links, `models.json`, `pi-persistent` & Safe `reserveTokens`
-- **Depends on:** `W15-01`
+- **Depends on:** `W15-01` *(already landed on `main` via `book.Proof P25 @ 7e7d3dab`; root ticket of `w15-a-part2`)*
 - **Allowed Paths:**
   - `v3/ops/cutover/provision-cli-homes.sh`
   - `v3/cmd/df3/cutover_test.go`
@@ -59,13 +59,13 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
      - When syncing `<project_home>/.pi/agent/settings.json` from host `$HOME/.pi/agent/settings.json`:
        - Preserve ONLY trusted `pi-persistent` entries from host `packages` (`"npm:pi-persistent"`, `"git:github.com/amidrent/pi-persistent"`, or a local path resolving cleanly to real directory `$HOME/projects/pi-persistent` — rewriting relative paths like `"../../projects/pi-persistent"` into canonical absolute `"$HOME/projects/pi-persistent"`). Drop all other untrusted packages and omit any object containing forbidden key `"extensions"`.
        - If `pi-persistent` is provisioned and `enabledModels` contains `"openai/gpt-6.3-astra"` without `"openai/gpt-6.3-astra-persistent"`, append `"openai/gpt-6.3-astra-persistent"`.
-       - **Window-Safe `reserveTokens` Guard (`W15A-R2-04`):** For every entry in `compaction.modelOverrides` (and top-level `compaction.reserveTokens`), determine effective `contextWindow` from provisioned `models.json` (default `272000` if absent; fail closed if an explicit `contextWindow < 8192`). Define `safe_fallback(win) = min(32768, max(1024, win // 4))`, which is GUARANTEED `> 0` AND strictly `< win / 2` for every valid window `>= 8192` (e.g. `win=272000 -> 32768`, `win=32768 -> 8192`, `win=8192 -> 2048`). Whenever `reserveTokens` is non-int, `<= 0`, or `>= win // 2`, replace it with `safe_fallback(win)`.
+       - **Window-Safe `reserveTokens` Guard (`W15A-R2-04`):** For every entry in `compaction.modelOverrides` (and top-level `compaction.reserveTokens`), determine effective `contextWindow` from provisioned `models.json` (default `272000` if absent; fail closed if an explicit `contextWindow < 8192`). Define `safe_fallback(win) = min(32768, max(1024, win // 4))`, which is GUARANTEED `> 0` AND strictly `< win / 2` for every valid window `>= 8192` (e.g. `win=272000 -> 32768`, `win=32768 -> 8192`, `win=8192 -> 2048`). Whenever `reserveTokens` is non-int, `<= 0`, or `>= win // 2`, replace it with `safe_fallback(win)`. Also, for EVERY model defined in provisioned `models.json` whose `contextWindow` would make either the effective global `reserveTokens` OR Pi's built-in default reserve (`16384`) `>= win // 2` (for example `contextWindow = 8192` or `32768`), explicitly ensure `compaction.modelOverrides["<provider>/<model>"].reserveTokens = safe_fallback(win)` — **EVEN when BOTH host `$HOME/.pi/agent/settings.json` and worker `<project_home>/.pi/agent/settings.json` are missing (including after removing a dangling symlink)**, synthesizing a clean `0600` `<project_home>/.pi/agent/settings.json` rather than returning early!
   2. Add comprehensive Go unit tests in `v3/cmd/df3/cutover_test.go` covering:
      - Provisioning and SHA-256 drift refresh of `extensions/compaction-guard.ts` (fail-closed on missing source).
      - Provisioning `<project_home>/.agents/skills/{catalog-router,design-router,sdlc-router}` symlinks into verified 40-hex release dirs (and ignoring unverified/non-40-hex targets).
      - Copying valid host `models.json`, rejecting symlinked `models.json`, and rejecting unsupported small `contextWindow < 8192`.
      - Rewriting relative `../../projects/pi-persistent` to absolute `$HOME/projects/pi-persistent`, dropping arbitrary packages, and adding `"openai/gpt-6.3-astra-persistent"`.
-     - Clamping unsafe `reserveTokens: 400000` on `272k` default -> `32768`, AND clamping `reserveTokens: 32768` on a small `32768`-token window override -> `8192` (`< 16384` half-window!).
+     - Clamping unsafe `reserveTokens: 400000` on `272k` default -> `32768`, clamping `reserveTokens: 32768` on a small `32768`-token window override -> `8192` (`< 16384` half-window!), AND synthesizing safe `settings.json` (`example/small` `reserveTokens == 2048`) when BOTH host and worker `settings.json` are missing (or host link is dangling) with `models.json` defining `example/small` (`contextWindow: 8192`).
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/...`.
 
 ### `W15-03` · Confined `pi-persistent` in `dfc` Runtime, Unambiguous `pi-runner` Naming, Env Propagation & Flake Hardening
