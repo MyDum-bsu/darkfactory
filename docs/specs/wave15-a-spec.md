@@ -45,8 +45,8 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
      - Negative tests: symlinked `releases` directory, non-40-hex release name (`latest`, `../evil`), and `releases/<40-hex-sha>/bin/SKILL.md` are all rejected.
 - **Verification:** `python3 -m unittest -v ops/codex/hooks/test_post_compact_skill_restore.py && node --test ops/pi/extensions/compaction-guard.test.mjs`.
 
-### `W15-02` · Provision Pi `compaction-guard.ts`, Catalog Router Links, `models.json`, `pi-persistent` & Safe `reserveTokens`
-- **Depends on:** `W15-01` *(already landed on `main` via `book.Proof P25 @ 7e7d3dab`; root ticket of `w15-a-part2`)*
+### `W15-02` · Provision Pi `compaction-guard.ts`, Catalog Router Links, `models.json`, `pi-persistent` & Safe `reserveTokens` *(LANDED on `main @ d0a89be1` after cross-family blind R2 `pi-neon-ro` + `pi-astra-ro` `APPROVE` & live deploy)*
+- **Depends on:** `W15-01` *(already landed on `main` via `book.Proof P25 @ 7e7d3dab`)*
 - **Allowed Paths:**
   - `v3/ops/cutover/provision-cli-homes.sh`
   - `v3/cmd/df3/cutover_test.go`
@@ -72,8 +72,8 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
      - Clamping unsafe top-level `reserveTokens: 400000` -> `32000` (`safe_fallback(128000)`), clamping `reserveTokens: 100000` on a custom `providers.example.models=[{id:"custom"}]` entry without `contextWindow` (Pi 1.10.0 default `128000` -> clamped to `32000`, `< 64000`), clamping `reserveTokens: 32768` on a small `32768`-token model in `models.json` -> `8192` (`< 16384`), preserving an existing valid positive sub-half `reserveTokens` (e.g. `1024` on an `8192` window), inheriting `openai/gpt-6.3-astra`'s `1000000` window for virtual `openai/gpt-6.3-astra-persistent` in `settings.json` (`32768` preserved), inheriting the underlying `8192` window when `providers.example.modelOverrides.small={"name":"Small"}` omits `contextWindow` (`reserveTokens` clamped to `2048`), resolving built-in inherited windows via `DF3_PI_BUILTIN_MODELS_JSON` in ALL three cases: (i) missing `settings.json` (`openrouter/rekaai/reka-edge` -> `4096`, `mistral/voxtral-small-latest` -> `8192`), (ii) settings-only `compaction.modelOverrides["openrouter/rekaai/reka-edge"].reserveTokens = 400000` omitted from `models.json` (-> `4096`, closes `W15A-R13-01`), AND (iii) `enabledModels: ["openrouter/rekaai/reka-edge"]` (and `defaultProvider`/`defaultModel`) with global `reserveTokens = 400000` and NO `models.json` entry or pre-existing override (synthesizing `compaction.modelOverrides["openrouter/rekaai/reka-edge"].reserveTokens == 4096`, closes `W15A-R14-02`!), failing closed (non-zero exit) when a name-only built-in `models.json` override cannot be resolved OR when `settings.json` `compaction.modelOverrides["openrouter/rekaai/reka-edge"]={"contextWindow":128000,"reserveTokens":400000}` has NO authoritative `models.json` or `DF3_PI_BUILTIN_MODELS_JSON` lookup (closes `W15A-R14-01`!), honoring slash-containing model IDs (`providers.example.models=[{id:"foo/bar"}]`), AND synthesizing safe `settings.json` (`example/small` `reserveTokens == 2048`) when BOTH host and worker `settings.json` are missing (or host link is dangling) with `models.json` defining `example/small` (`contextWindow: 8192`).
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/...`.
 
-### `W15-03` · Confined `pi-persistent` in `dfc` Runtime, Unambiguous `pi-runner` Naming, Env Propagation & Flake Hardening
-- **Depends on:** None *(disjoint `allowed_paths` from `W15-02`; runs in parallel with `W15-02` after `W15-01` `P25`)*
+### `W15-03` · Confined `pi-persistent` in `dfc` Runtime, Unambiguous `pi-runner` Naming, Env Propagation & Flake Hardening *(LANDED on `main @ d0a89be1` after cross-family blind R2 `pi-neon-ro` `APPROVE`, 18/18 `-race`, `bwrap-rw` & `herdr-smoke 8/8` & live deploy)*
+- **Depends on:** None *(disjoint `allowed_paths` from `W15-02`; already landed on `main @ d0a89be1`)*
 - **Allowed Paths:**
   - `v3/internal/runtime/persist.go`
   - `v3/internal/runtime/cli.go`
@@ -167,7 +167,7 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... && go test -race -tags=bwrap -count=1 -run TestPiRunnerBwrapRW ./internal/runtime/...`.
 
 ### `W15-04` · Stage 3 `specreview` Hardening (`<= 32`-Char Herdr Name, `<project.Home>/.pi/agent` & `pi-runner`)
-- **Depends on:** `W15-03`
+- **Depends on:** `W15-03` *(already landed on `main @ d0a89be1`; sole remaining ticket in `w15-a-part5`, routed to `codex/gpt-6.3-astra` so `dfc` exercises newly deployed `pi-persistent` `bwrap-rw` live)*
 - **Allowed Paths:**
   - `v3/internal/specreview/sandbox.go`
   - `v3/internal/specreview/controller.go`
@@ -177,14 +177,14 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
   1. Add `herdrTerminalName(runID string) string` in `v3/internal/specreview/sandbox.go`:
      - If `len(runID) <= 32`, return `runID` unchanged.
      - Otherwise return a deterministic `<= 32`-character lowercase identifier `sr-<cleanPrefix>-<sha256(runID)[:8]>` (`[a-z0-9-]`, max 32 chars), preserving full `runID` in `labels["df3.run"]`.
-  2. Add `ProjectHome string` and `PiRunnerBin string` to `specreview.Config` and `ExecuteRequest`, wiring `enrolled.PiRunnerBin` (alongside `enrolled.PiCodexBin`) in `v3/cmd/df3/spec_review.go` and forwarding `cfg.Home` + `cfg.PiRunnerBin` in `v3/internal/specreview/controller.go`.
-  3. In `v3/internal/specreview/sandbox.go` (`Execute`):
+  2. Add `PiRunnerBin string` to `specreview.Config` (which already carries `Home string`) and `SandboxSpec`, and add `ProjectHome string` and `PiRunnerBin string` to `ExecuteRequest`, wiring `enrolled.PiRunnerBin` (alongside `enrolled.PiCodexBin`) in `v3/cmd/df3/spec_review.go` and forwarding `cfg.Home` + `cfg.PiRunnerBin` in `v3/internal/specreview/controller.go`.
+  3. In `v3/internal/specreview/sandbox.go` (`Execute` / `BuildSandboxArgv`):
      - Resolve OpenAI `PI_CODING_AGENT_DIR` in order: (1) explicit `os.Getenv("PI_CODING_AGENT_DIR")` if existing dir, (2) `filepath.Join(req.ProjectHome, ".pi", "agent")` if `req.ProjectHome != ""` and existing dir, (3) host `$HOME/.pi/agent` fallback.
-     - Resolve wrapper binary via `runtime.ResolvePiRunnerBin(spec.PiRunnerBin, spec.PiCodexBin)`.
+     - Resolve wrapper binary via `runtime.ResolvePiRunnerBin(spec.PiRunnerBin, spec.PiCodexBin)` (and when `SkipBinLookup` is true, prefer trimmed `spec.PiRunnerBin`, then `spec.PiCodexBin`, else `"pi-runner"`).
   4. Add unit tests in `v3/internal/specreview/specreview_test.go` verifying:
      - Long `runID` (> 32 chars) yields `len(params["name"]) <= 32` with full `runID` preserved in `labels["df3.run"]`.
      - Short `runID` (<= 32 chars) is unchanged.
-     - `ProjectHome/.pi/agent` is preferred over host `$HOME/.pi/agent`.
+     - `ProjectHome/.pi/agent` is preferred over host `$HOME/.pi/agent` (and explicit `PI_CODING_AGENT_DIR` wins over both).
      - `PiRunnerBin` is preferred and falls back to `PiCodexBin`.
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... ./cmd/df3/...`.
 
