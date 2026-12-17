@@ -23,6 +23,7 @@ CLI_ROOT="${2:-$HOME_DIR/.local/state/df3-live/cli}"
 
 umask 077
 python3 -I - "$HOME_DIR" "$FLEET_JSON" "$CLI_ROOT" "$CODEX_HOOK_SRC" "$CODEX_HOOKS_TPL" "$PI_COMPACTION_GUARD_SRC" "$PI_BUILTIN_MODELS_JSON" <<'PY'
+import errno
 import grp
 import hashlib
 import json
@@ -119,9 +120,15 @@ def assert_single_component(name: str) -> None:
         raise SystemExit(f"FATAL: unsafe path component {name!r}")
 
 
-def is_untrusted_source_mode(st: os.stat_result) -> bool:
+def is_untrusted_source_mode(fd: int, st: os.stat_result) -> bool:
     if st.st_uid != uid or (st.st_mode & 0o002) != 0:
         return True
+    try:
+        if "system.posix_acl_access" in os.listxattr(fd):
+            return True
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            return True
     if (st.st_mode & 0o020) == 0:
         return False
     if st.st_gid != os.getegid():
@@ -129,9 +136,10 @@ def is_untrusted_source_mode(st: os.stat_result) -> bool:
     try:
         pw = pwd.getpwuid(uid)
         gr = grp.getgrgid(st.st_gid)
-    except KeyError:
+        other_primary = any(p.pw_uid != uid and p.pw_gid == st.st_gid for p in pwd.getpwall())
+    except (KeyError, OSError):
         return True
-    return not (pw.pw_gid == st.st_gid and gr.gr_name == pw.pw_name and set(gr.gr_mem).issubset({pw.pw_name}))
+    return not (not other_primary and pw.pw_gid == st.st_gid and gr.gr_name == pw.pw_name and set(gr.gr_mem).issubset({pw.pw_name}))
 
 
 def read_regular_nofollow_chain(path: pathlib.Path, max_bytes: int = 256 * 1024) -> bytes:
@@ -153,7 +161,7 @@ def read_regular_nofollow_chain(path: pathlib.Path, max_bytes: int = 256 * 1024)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             raise SystemExit(f"FATAL: source file {path} is not a bounded regular file")
-        if is_untrusted_source_mode(st):
+        if is_untrusted_source_mode(fd, st):
             raise SystemExit(f"FATAL: untrusted source file {path}")
         chunks = []
         total = 0
