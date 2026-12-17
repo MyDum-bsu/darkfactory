@@ -10,6 +10,7 @@ for (const [width, height] of [
       "machines",
       "gantt",
       "book",
+      "scorecard",
       "diagnostics",
     ])
       test(`${pageName}-${width}-${theme}`, async ({ page }) => {
@@ -94,7 +95,7 @@ for (const width of [390, 1440])
   });
 test("mobile focus stays above the navigation", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const view of ["map", "queue", "machines", "gantt", "book"]) {
+  for (const view of ["map", "queue", "machines", "gantt", "book", "scorecard"]) {
     await page.goto("/?page=" + view);
     await expect(page.locator("main")).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
@@ -212,11 +213,11 @@ test("queue Pro/Simple toggle, explainer popover, live elapsed age, refresh, and
     await expect(page.locator(".resourceStrip")).toHaveCount(0);
     await expect(page.locator(".queueProMeta")).toHaveCount(0);
 
-    // Interactive ? Как выбирают popover opens, explains df3 priority/guards, closes on Escape
+    // Interactive ? Как выбирают popover opens, explains Darkfactory priority/guards, closes on Escape
     await page.getByRole("button", { name: "Как выбирают" }).click();
     const popover = page.locator("#queue-explain-popover");
     await expect(popover).toBeVisible();
-    await expect(popover).toContainText("Порядок планировщика df3");
+    await expect(popover).toContainText("Порядок планировщика Darkfactory");
     await expect(popover).toContainText("mem-guard");
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
@@ -255,4 +256,176 @@ test("queue Pro/Simple toggle, explainer popover, live elapsed age, refresh, and
     await page.getByRole("button", { name: "Простой", exact: true }).click();
     await expect(page.locator(".resourceStrip")).toHaveCount(0);
   }
+});
+
+test("scorecard tab consumes /api/scorecard, switches windows, and shows telemetry states accurately", async ({
+  page,
+}) => {
+  for (const [width, height] of [
+    [390, 844],
+    [1440, 960],
+  ]) {
+    await page.setViewportSize({ width, height });
+    const initialResp = page.waitForResponse(
+      (r) =>
+        r.url().includes("/api/scorecard") &&
+        r.url().includes("window=7d") &&
+        r.status() === 200,
+    );
+    await page.goto("/?page=scorecard");
+    await initialResp;
+
+    await expect(page.locator(".scorecardHeader")).toContainText(
+      "Model Scorecard",
+    );
+    const winGroup = page.getByRole("group", { name: "Окно скоринга" });
+    await expect(winGroup.getByRole("button", { name: "7d" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    // Demo runs are unmetered subscriptions: MUST show "unmetered subscription", NEVER fake "$0.00"
+    await expect(page.locator(".scorecardPage")).toContainText(
+      "unmetered subscription",
+    );
+    await expect(page.locator(".scorecardPage")).not.toContainText("$0.00");
+    await expect(page.locator(".scorecardModels")).toContainText(
+      "codex/gpt-6.3-astra",
+    );
+    await expect(page.locator(".scorecardModels")).toContainText(
+      "agy/gemini-4-neon",
+    );
+    await expect(page.locator('[data-compare="24h"]')).toBeVisible();
+    await expect(page.locator('[data-compare="7d"]')).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+
+    for (const win of ["24h", "30d", "all"] as const) {
+      const resp = page.waitForResponse(
+        (r) =>
+          r.url().includes("/api/scorecard") &&
+          r.url().includes(`window=${win}`) &&
+          r.status() === 200,
+      );
+      await winGroup.getByRole("button", { name: win, exact: true }).click();
+      await resp;
+      await expect(
+        winGroup.getByRole("button", { name: win, exact: true }),
+      ).toHaveAttribute("aria-pressed", "true");
+    }
+  }
+
+  // Verify measured $0.00 and partial telemetry rendering end-to-end against canonical JSON contract
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const emptyReview = {
+    total_runs: 0,
+    ok_runs: 0,
+    approve_count: 0,
+    request_changes_count: 0,
+    deadlock_count: 0,
+    error_runs: 0,
+    approve_rate: null,
+    request_changes_rate: null,
+    deadlock_rate: null,
+    error_rate: null,
+    known_token_runs: 0,
+    known_cost_runs: 0,
+    tokens_in: null,
+    tokens_out: null,
+    cost_micro: null,
+  };
+  const summary = {
+    accepted_in_book: 2,
+    intermediate_workers_done: 1,
+    published: 1,
+    attributed_terminal: 2,
+    unattributed: 0,
+    done_first_pass: 1,
+    reworked: 1,
+    failed_without_rework: 0,
+    stopped: 0,
+    first_pass_rate: 0.5,
+    rework_rate: 0.5,
+    failed_without_rework_rate: 0,
+    stopped_rate: 0,
+    total_runs: 4,
+    known_token_runs: 2,
+    known_cost_runs: 2,
+    tokens_in: 18_000,
+    tokens_out: 4_500,
+    cost_micro: 0,
+  };
+  await page.route("**/api/scorecard*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        window: "7d",
+        at_ms: Date.UTC(2026, 8, 17, 12, 0, 0),
+        from_ms: Date.UTC(2026, 8, 10, 12, 0, 0),
+        summary,
+        summary_24h: summary,
+        summary_7d: summary,
+        models: [
+          {
+            provider: "agy",
+            family: "google",
+            model: "gemini-4-neon",
+            worker: {
+              attributed_terminal: 1,
+              done_first_pass: 1,
+              reworked: 0,
+              failed_without_rework: 0,
+              stopped: 0,
+              first_pass_rate: 1,
+              rework_rate: 0,
+              failed_without_rework_rate: 0,
+              stopped_rate: 0,
+              total_runs: 2,
+              known_token_runs: 2,
+              known_cost_runs: 2,
+              tokens_in: 18_000,
+              tokens_out: 4_500,
+              cost_micro: 0,
+            },
+            critic: emptyReview,
+            spec_critic: {
+              ...emptyReview,
+              total_runs: 1,
+              ok_runs: 1,
+              approve_count: 1,
+              approve_rate: 1,
+              request_changes_rate: 0,
+              deadlock_rate: 0,
+              error_rate: 0,
+            },
+            arbiter: {
+              ...emptyReview,
+              total_runs: 1,
+              ok_runs: 1,
+              deadlock_count: 1,
+              approve_rate: 0,
+              request_changes_rate: 0,
+              deadlock_rate: 1,
+              error_rate: 0,
+            },
+          },
+        ],
+      }),
+    });
+  });
+  await page.goto("/?page=scorecard");
+  await expect(page.locator(".scorecardHeader")).toContainText(
+    "$0.00 (partial 2/4)",
+  );
+  await expect(page.locator(".scorecardHeader")).toContainText(
+    "18.0k in / 4.5k out (partial 2/4)",
+  );
+  await expect(page.locator('[data-role="worker"]')).toContainText("$0.00");
+  await expect(page.locator('[data-role="spec_critic"]')).toContainText(
+    "unmetered subscription",
+  );
+  await expect(page.locator('[data-role="arbiter"]')).toContainText(
+    "1 (100.0%)",
+  );
 });

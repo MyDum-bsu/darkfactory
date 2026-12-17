@@ -231,7 +231,7 @@ textarea,
   gap: 0;
 }
 nav.switch button {
-  padding: 0 16px;
+  padding: 0 13px;
   min-height: 38px;
 }
 .key,
@@ -775,9 +775,10 @@ td:first-child {
     flex: 1;
     gap: 3px;
     flex-direction: column;
-    font-size: 0.8rem;
+    font-size: 0.72rem;
     min-height: 54px;
-    padding: 0;
+    min-width: 0;
+    padding: 0 1px;
   }
   main {
     width: calc(100% - 24px);
@@ -1019,7 +1020,7 @@ meter.Rework::-webkit-meter-optimum-value {
 meter.Wait::-webkit-meter-optimum-value {
   background: var(--muted);
 }
-/* === Observatory v3 Craft Additions === */
+/* === Observatory Craft Additions === */
 .accentKey,
 .primaryKey {
   border-color: color-mix(in srgb, var(--amber) 48%, var(--seam));
@@ -1779,6 +1780,238 @@ meter.Wait::-webkit-meter-optimum-value {
   }
   .ledger .row .status {
     max-width: 32%;
+  }
+}
+/* === Model Scorecard === */
+.scorecardPage {
+  display: grid;
+  gap: 0;
+}
+.scorecardTitleWrap {
+  display: grid;
+  gap: 2px;
+}
+.scorecardRange code {
+  font-size: 0.8rem;
+}
+.scorecardWindowSwitch button {
+  min-width: 44px;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.84rem;
+}
+.scorecardKpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 24px 16px;
+  border-top: 1px solid var(--seam);
+}
+.kpiCard {
+  background: var(--well);
+  border: 1px solid var(--seam);
+  border-radius: 11px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  box-shadow: inset 0 1px 2px var(--shadow);
+}
+.kpiLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.kpiLabel svg {
+  width: 15px;
+  height: 15px;
+}
+.kpiValue {
+  font: 600 1.55rem/1.15 "IBM Plex Mono", monospace;
+  letter-spacing: -0.02em;
+}
+.scorecardCompare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 24px 16px;
+  border-top: 1px solid var(--seam);
+  background: color-mix(in srgb, var(--well) 55%, var(--panel));
+  border-radius: 0 0 14px 14px;
+}
+.compareChip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: var(--well);
+  border: 1px solid var(--seam);
+  font-size: 0.84rem;
+}
+.compareTag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--panel);
+  border: 1px solid var(--seam);
+  color: var(--amber);
+  font-weight: 600;
+}
+.scorecardModels {
+  display: grid;
+  gap: 14px;
+  padding: 14px 24px 20px;
+  border-top: 1px solid var(--seam);
+}
+.modelCard {
+  background: var(--well);
+  border: 1px solid var(--seam);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+  box-shadow: inset 0 1px 2px var(--shadow);
+}
+.modelCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.modelIdentity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.modelIdentity b {
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.96rem;
+}
+.modelTelemetry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.telemetryPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--seam);
+}
+.telemetryPill.partial {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--seam));
+}
+.telemetryPill.partial code,
+.telemetryVal.partial,
+.telemetryInline.partial code {
+  color: var(--amber);
+}
+.telemetryPill.measured code,
+.telemetryVal.measured,
+.telemetryInline.measured code {
+  color: var(--green);
+}
+.telemetryPill.unmetered code,
+.telemetryVal.unmetered,
+.telemetryInline.unmetered code {
+  color: var(--muted);
+}
+.roleBuckets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.roleBucket {
+  background: var(--panel);
+  border: 1px solid var(--seam);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+.roleBucketHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 0.82rem;
+}
+.roleBucketTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.roleBucketTitle code {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.statPairs {
+  display: grid;
+  gap: 4px;
+}
+.statPair {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+.statPair span {
+  color: var(--muted);
+}
+.statPair code {
+  font-size: 0.8rem;
+  text-align: right;
+}
+.bucketTelemetry {
+  display: grid;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--seam);
+  font-size: 0.77rem;
+  color: var(--muted);
+}
+.telemetryInline {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.telemetryInline code {
+  font-size: 0.76rem;
+  text-align: right;
+}
+@media (max-width: 1120px) {
+  .scorecardKpis,
+  .roleBuckets {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 900px) {
+  .scorecardKpis,
+  .scorecardCompare,
+  .roleBuckets {
+    grid-template-columns: 1fr;
+  }
+  .scorecardKpis,
+  .scorecardCompare,
+  .scorecardModels {
+    padding: 12px;
+  }
+  .modelCard {
+    padding: 12px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

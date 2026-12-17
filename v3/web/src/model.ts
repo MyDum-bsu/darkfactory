@@ -201,6 +201,7 @@ export const labels: Record<string, string> = {
   check: "Проверка",
   worker: "Исполнитель",
   critic: "Приёмка",
+  spec_critic: "Приёмка спеки",
   arbiter: "Арбитраж",
   release: "Выпуск",
   releasing: "Выпуск",
@@ -620,4 +621,227 @@ export function lanes(
     else lines.push([run]);
   }
   return lines;
+}
+
+export const SCORECARD_WINDOWS = ["24h", "7d", "30d", "all"] as const;
+export type ScorecardWindow = (typeof SCORECARD_WINDOWS)[number];
+
+export type ScorecardWindowSummary = {
+  accepted_in_book: number;
+  intermediate_workers_done: number;
+  published: number;
+  attributed_terminal: number;
+  unattributed: number;
+  done_first_pass: number;
+  reworked: number;
+  failed_without_rework: number;
+  stopped: number;
+  first_pass_rate: number | null;
+  rework_rate: number | null;
+  failed_without_rework_rate: number | null;
+  stopped_rate: number | null;
+  total_runs: number;
+  known_token_runs: number;
+  known_cost_runs: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  cost_micro: number | null;
+};
+
+export type ScorecardWorkerBucket = {
+  attributed_terminal: number;
+  done_first_pass: number;
+  reworked: number;
+  failed_without_rework: number;
+  stopped: number;
+  first_pass_rate: number | null;
+  rework_rate: number | null;
+  failed_without_rework_rate: number | null;
+  stopped_rate: number | null;
+  total_runs: number;
+  known_token_runs: number;
+  known_cost_runs: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  cost_micro: number | null;
+};
+
+export type ScorecardReviewBucket = {
+  total_runs: number;
+  ok_runs: number;
+  approve_count: number;
+  request_changes_count: number;
+  deadlock_count: number;
+  error_runs: number;
+  approve_rate: number | null;
+  request_changes_rate: number | null;
+  deadlock_rate: number | null;
+  error_rate: number | null;
+  known_token_runs: number;
+  known_cost_runs: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  cost_micro: number | null;
+};
+
+export type ScorecardModelRow = {
+  provider: string;
+  family: string;
+  model: string;
+  worker: ScorecardWorkerBucket;
+  critic: ScorecardReviewBucket;
+  spec_critic: ScorecardReviewBucket;
+  arbiter: ScorecardReviewBucket;
+};
+
+export type ScorecardReport = {
+  window: ScorecardWindow;
+  at_ms: number;
+  from_ms: number;
+  summary: ScorecardWindowSummary;
+  summary_24h: ScorecardWindowSummary;
+  summary_7d: ScorecardWindowSummary;
+  models: ScorecardModelRow[];
+};
+
+export type ScorecardTelemetryView = {
+  status: "unmetered" | "partial" | "measured";
+  text: string;
+  coverage: string | null;
+};
+
+export type ScorecardModelTelemetry = {
+  total_runs: number;
+  known_token_runs: number;
+  known_cost_runs: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  cost_micro: number | null;
+};
+
+const SCORECARD_WINDOW_LABELS: Record<ScorecardWindow, string> = {
+  "24h": "24 часа",
+  "7d": "7 дней",
+  "30d": "30 дней",
+  all: "Всё время",
+};
+
+export function scorecardWindowLabel(w: ScorecardWindow): string {
+  return SCORECARD_WINDOW_LABELS[w];
+}
+
+export function parseScorecardWindow(
+  raw: string | null | undefined,
+): ScorecardWindow {
+  if (raw && (SCORECARD_WINDOWS as readonly string[]).includes(raw)) {
+    return raw as ScorecardWindow;
+  }
+  return "7d";
+}
+
+export function formatScorecardRate(rate: number | null): string {
+  if (rate === null || !Number.isFinite(rate)) return "—";
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+export function formatCompactCount(n: number): string {
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+export function formatScorecardCost(
+  costMicro: number | null,
+  knownCostRuns: number,
+  totalRuns: number,
+): ScorecardTelemetryView {
+  if (knownCostRuns <= 0 || costMicro === null) {
+    return {
+      status: "unmetered",
+      text: "unmetered subscription",
+      coverage: null,
+    };
+  }
+  const usd = costMicro / 1_000_000;
+  const amount =
+    costMicro === 0
+      ? "$0.00"
+      : Math.abs(costMicro) < 10_000
+        ? `$${usd.toFixed(4)}`
+        : `$${usd.toFixed(2)}`;
+  if (knownCostRuns < totalRuns) {
+    const coverage = `${knownCostRuns}/${totalRuns}`;
+    return {
+      status: "partial",
+      text: `${amount} (partial ${coverage})`,
+      coverage,
+    };
+  }
+  return {
+    status: "measured",
+    text: amount,
+    coverage: null,
+  };
+}
+
+export function formatScorecardTokens(
+  tokensIn: number | null,
+  tokensOut: number | null,
+  knownTokenRuns: number,
+  totalRuns: number,
+): ScorecardTelemetryView {
+  if (knownTokenRuns <= 0 || tokensIn === null || tokensOut === null) {
+    return {
+      status: "unmetered",
+      text: "unmetered",
+      coverage: null,
+    };
+  }
+  const base = `${formatCompactCount(tokensIn)} in / ${formatCompactCount(tokensOut)} out`;
+  if (knownTokenRuns < totalRuns) {
+    const coverage = `${knownTokenRuns}/${totalRuns}`;
+    return {
+      status: "partial",
+      text: `${base} (partial ${coverage})`,
+      coverage,
+    };
+  }
+  return {
+    status: "measured",
+    text: base,
+    coverage: null,
+  };
+}
+
+export function aggregateModelTelemetry(
+  row: ScorecardModelRow,
+): ScorecardModelTelemetry {
+  const buckets = [row.worker, row.critic, row.spec_critic, row.arbiter];
+  let total_runs = 0;
+  let known_token_runs = 0;
+  let known_cost_runs = 0;
+  let sumIn = 0;
+  let sumOut = 0;
+  let sumCost = 0;
+  for (const b of buckets) {
+    total_runs += b.total_runs;
+    known_token_runs += b.known_token_runs;
+    known_cost_runs += b.known_cost_runs;
+    if (b.known_token_runs > 0 && b.tokens_in !== null && b.tokens_out !== null) {
+      sumIn += b.tokens_in;
+      sumOut += b.tokens_out;
+    }
+    if (b.known_cost_runs > 0 && b.cost_micro !== null) {
+      sumCost += b.cost_micro;
+    }
+  }
+  return {
+    total_runs,
+    known_token_runs,
+    known_cost_runs,
+    tokens_in: known_token_runs > 0 ? sumIn : null,
+    tokens_out: known_token_runs > 0 ? sumOut : null,
+    cost_micro: known_cost_runs > 0 ? sumCost : null,
+  };
 }

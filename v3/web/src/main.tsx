@@ -19,6 +19,7 @@ import {
   Server,
   ChartGantt,
   BookOpen,
+  BarChart3,
   Moon,
   Sun,
   SlidersHorizontal,
@@ -56,9 +57,12 @@ import {
   taskStages,
   taskStatusSince,
   candidateGuard,
+  parseScorecardWindow,
   type State,
   type Task,
   type Mark,
+  type ScorecardReport,
+  type ScorecardWindow,
 } from "./model";
 import "@fontsource/ibm-plex-sans/latin-400.css";
 import "@fontsource/ibm-plex-sans/cyrillic-400.css";
@@ -68,6 +72,7 @@ import "@fontsource/ibm-plex-mono/latin-400.css";
 import "@fontsource/ibm-plex-mono/cyrillic-400.css";
 import "./style.css";
 import { Timeline, Ledger, Detail, Diagnostics } from "./panels";
+import { ScorecardContent } from "./scorecard";
 import { Switch, Status } from "./controls";
 export { useUI, mini, Switch, Empty, Status };
 
@@ -78,6 +83,7 @@ const tabs = {
   machines: ["Машины", Server],
   gantt: ["Гант", ChartGantt],
   book: ["Книга", BookOpen],
+  scorecard: ["Модели", BarChart3],
 } as const;
 type Page = keyof typeof tabs;
 const pages = Object.keys(tabs) as Page[],
@@ -208,6 +214,9 @@ function App() {
     ),
     [playing, play] = useState(false),
     [from, setFrom] = useState<number | "7d">(0),
+    [scorecardWindow, setScorecardWindow] = useState<ScorecardWindow>(() =>
+      parseScorecardWindow(url.searchParams.get("window")),
+    ),
     [tickNow, setTickNow] = useState(() => Date.now());
 
   const open = (nextId: string, opts?: { jumpToNew?: boolean }) => {
@@ -257,6 +266,21 @@ function App() {
     return (await r.json()) as State;
   };
 
+  const fetchScorecard = async (win: ScorecardWindow, t: number) => {
+    const params = [
+      data ? "mode=" + encodeURIComponent(data) : "",
+      t ? "at=" + new Date(t).toISOString() : "",
+      "window=" + encodeURIComponent(win),
+    ]
+      .filter(Boolean)
+      .join("&");
+    const r = await fetch(`${mini ? "/miniapp" : ""}/api/scorecard?${params}`, {
+      headers,
+    });
+    if (!r.ok) throw Error(`HTTP ${r.status}`);
+    return (await r.json()) as ScorecardReport;
+  };
+
   const live = useQuery({
       queryKey: ["state", data, from, auth],
       queryFn: () => fetchState(0),
@@ -266,6 +290,15 @@ function App() {
       queryKey: ["past", at, data, from, auth],
       queryFn: () => fetchState(at),
       enabled: !!at,
+    }),
+    scorecard = useQuery({
+      queryKey: ["scorecard", scorecardWindow, data, at, auth],
+      queryFn: () => fetchScorecard(scorecardWindow, at),
+      enabled: page === "scorecard" && Boolean(live.data || past.data),
+      refetchInterval:
+        page === "scorecard" && !at && (mini || data === "live")
+          ? 15000
+          : false,
     }),
     s =
       (mini || data === "live") && (live.isError || (at && past.isError))
@@ -284,7 +317,10 @@ function App() {
     if (mini) return;
     if (data === "demo") {
       const events = new EventSource(api("events"));
-      events.onmessage = () => void live.refetch();
+      events.onmessage = () => {
+        void live.refetch();
+        void client.invalidateQueries({ queryKey: ["scorecard"] });
+      };
       return () => events.close();
     }
     if (data !== "live" || !auth) return;
@@ -303,6 +339,7 @@ function App() {
             const chunk = await reader.read();
             if (chunk.done) break;
             void live.refetch({ cancelRefetch: false });
+            void client.invalidateQueries({ queryKey: ["scorecard"] });
           }
         } catch {
           if (stream.signal.aborted) return;
@@ -366,10 +403,19 @@ function App() {
         second: "2-digit",
         timeZone: zone,
       }),
+    stamp = (t: number) =>
+      new Date(t).toLocaleString("ru", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZone: zone,
+      }),
     refreshNow = () => {
       go(-1);
       setTickNow(Date.now());
       void live.refetch();
+      void client.invalidateQueries({ queryKey: ["scorecard"] });
     },
     name = (pid: string) => {
       const p = s?.Projects?.[pid];
@@ -761,20 +807,22 @@ function App() {
                     <span className="wide">Диагностика</span>
                   </button>
                 )}
-                <select
-                  aria-label="Проект"
-                  value={project}
-                  onChange={(e) => filter(e.target.value)}
-                >
-                  <option value="">Все проекты</option>
-                  {list(s.Projects)
-                    .sort((a, b) => a.Rank - b.Rank)
-                    .map((p) => (
-                      <option key={p.ID} value={p.ID}>
-                        {name(p.ID)}
-                      </option>
-                    ))}
-                </select>
+                {page !== "scorecard" && (
+                  <select
+                    aria-label="Проект"
+                    value={project}
+                    onChange={(e) => filter(e.target.value)}
+                  >
+                    <option value="">Все проекты</option>
+                    {list(s.Projects)
+                      .sort((a, b) => a.Rank - b.Rank)
+                      .map((p) => (
+                        <option key={p.ID} value={p.ID}>
+                          {name(p.ID)}
+                        </option>
+                      ))}
+                  </select>
+                )}
               </div>
             </div>
             <Transport
@@ -790,6 +838,15 @@ function App() {
               <Queue />
             ) : page === "book" ? (
               <Ledger filter={filter} />
+            ) : page === "scorecard" ? (
+              <ScorecardContent
+                window={scorecardWindow}
+                onWindowChange={setScorecardWindow}
+                report={scorecard.data}
+                loading={scorecard.isLoading}
+                error={scorecard.isError}
+                formatStamp={stamp}
+              />
             ) : (
               <Timeline machines={page === "machines"} />
             )}
@@ -1301,7 +1358,7 @@ function Queue() {
                       className="explainPopover"
                     >
                       <div className="explainPopoverHead">
-                        <b>Порядок планировщика df3</b>
+                        <b>Порядок планировщика Darkfactory</b>
                         <button
                           type="button"
                           aria-label="Закрыть подсказку"
