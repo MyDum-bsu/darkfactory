@@ -75,42 +75,64 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
   - `v3/internal/runtime/cli.go`
   - `v3/internal/runtime/herdr.go`
   - `v3/internal/runtime/core.go`
+  - `v3/internal/runtime/submit.go`
   - `v3/internal/runtime/runtime_test.go`
+  - `v3/internal/runtime/pi_runner_bwrap_test.go`
   - `v3/cmd/df3/controller.go`
   - `v3/cmd/df3/portfolio_test.go`
   - `v3/ops/cutover/fleet-prod.json`
   - `v3/ops/cutover/generate-fleet.sh`
   - `ops/bin/pi-runner`
-- **Requirements (closes `W15A-R2-01`, `W15A-R2-02`, and `W15A-R2-03` env side):**
-  1. **Canonical Confined `ops/bin/pi-runner` (with `--sandbox bwrap-rw` + `--persistent`):**
-     - Create `ops/bin/pi-runner` (mode `0755`) as the canonical Pi sandbox wrapper (feature-parity successor to `ops/bin/pi-codex` with `pi-runner` usage/version/error prefix; `ops/bin/pi-codex` remains untouched in this batch).
-     - Support `--sandbox bwrap-ro` (read-only worktree mount for Stage 3 / 5A / 5B reviews), `--sandbox bwrap-rw` (OS-level `bwrap` workspace-write isolation: mounts ONLY `--cwd` worktree read-write via `--bind`, keeps OS `/usr`/`/lib`/`/etc` read-only, isolates `$HOME` to staged tmp home with stripped/safe `.pi/agent` + `.agents/skills` + read-only `AGENT_CATALOG_ROOT`, hides host `.ssh`/`book.db`/`/etc/hilbert`, allows AF_UNIX `DF3_RUN_RECEIPT` and `pi-persistent` package mount read-only!), and `--persistent` flag forwarding to `pi` (explicitly rejecting `--persistent` combined with `--sandbox read-only` or `--sandbox bwrap-ro`!).
-  2. **Confinement-Preserving `pi-persistent` Routing in `dfc` (`persist.go`, `cli.go`, `core.go`, `controller.go`, `fleet-prod.json`, `generate-fleet.sh`):**
+- **Requirements (closes `W15A-R2-01`, `W15A-R2-02`, `W15A-R2-03` env side, and `W15A-R3-01`):**
+  1. **Canonical Confined `ops/bin/pi-runner` (`--sandbox bwrap-ro`, `--sandbox bwrap-rw`, `--persistent`) & Confined Linked-Worktree Commit Handoff (`W15A-R3-01`):**
+     - Create `ops/bin/pi-runner` (mode `0755`) as the canonical Pi sandbox wrapper (feature-parity successor to `ops/bin/pi-codex` with `pi-runner` usage/version/error prefix; `ops/bin/pi-codex` stays untouched in this batch).
+     - Support `--sandbox bwrap-ro` (read-only worktree mount for Stage 3 / 5A / 5B reviews), `--sandbox bwrap-rw` (OS-level `bwrap` workspace-write isolation for workers), and `--persistent` flag forwarding to `pi` (explicitly rejecting `--persistent` combined with `--sandbox read-only` or `--sandbox bwrap-ro`).
+     - **Confined Linked-Worktree Git Isolation & Handoff (`W15A-R3-01`):**
+       - Inside `ops/bin/pi-runner --sandbox bwrap-rw`: NEVER mount the host shared `.git` directory (`$COMMON_GIT`), host `$COMMON_GIT/refs`, host `$COMMON_GIT/objects`, host `$COMMON_GIT/hooks`, host `$COMMON_GIT/config`, or sibling worktrees writable! Mount `$COMMON_GIT` strictly `--ro-bind`.
+       - For a linked worktree (`<cwd>/.git` file pointing to `gitdir: $WT_GITDIR` under `$COMMON_GIT/worktrees/<wt>`), create a per-run `0700` staging area under `$STAGE_DIR/git`:
+         - Seed `$STAGE_WT` with copies of `$WT_GITDIR/{HEAD,index,commondir,gitdir}` and mount `--bind "$STAGE_WT" "$WT_GITDIR"`.
+         - Seed `$STAGE_REFS` with ONLY the base ref and this worktree's checked-out branch ref (`refs/heads/<wt_branch>`) copied from host `$COMMON_GIT/refs` (or `packed-refs`) and mount `--bind "$STAGE_REFS" "$COMMON_GIT/refs"` — so inside `bwrap-rw` ONLY the private staged copy is writable, while host `refs/heads/main` and ALL host sibling `refs/heads/df3/*` remain 100% read-only/untouched on the host!
+         - Create empty `$STAGE_OBJS`, export `GIT_OBJECT_DIRECTORY="$STAGE_OBJS"`, `GIT_ALTERNATE_OBJECT_DIRECTORIES="$COMMON_GIT/objects"`, and `DF3_CONFINED_GIT=1` so `git add`, `git status`, and `git commit` succeed natively inside `bwrap-rw` without touching any host Git metadata!
+         - Also mount `$CWD_DIR` `--bind` (writable), host `pi-persistent` package dir `--ro-bind`, host `AGENT_CATALOG_ROOT` `--ro-bind`, isolated tmp `$HOME` with staged `.pi/agent` + `.agents/skills`, and AF_UNIX `DF3_RUN_RECEIPT` parent `--bind`.
+       - In `v3/internal/runtime/submit.go`:
+         - Add optional `Bundle []byte` field to `Submission`.
+         - In `Send(...)`, when `v.Command == "submit"` and `os.Getenv("DF3_CONFINED_GIT") == "1"` and `len(v.Bundle) == 0`: run `git -C <v.Dir> bundle create <tmp> HEAD` (or `<base>..HEAD` when `DF3_BASE_SHA` is set, bounded `<= 2 MiB` inside the existing `3 MiB` HMAC envelope; fail closed `BUNDLE_TOO_LARGE` if exceeded) and attach its bytes to `v.Bundle`.
+         - On the host inside `mailbox.listen`, BEFORE `t.Job.validate(v)`: when `v.Command == "submit"` and `len(v.Bundle) > 0` and `!t.Job.ReadOnly` and `t.Job.Role == "worker"`, write `v.Bundle` to a host `0600` temp file (`defer os.Remove`), verify via `git bundle verify` and `git bundle list-heads` that the bundle's `HEAD` matches `v.SHA`, fetch ONLY that commit into a temporary ref `refs/df3-handoff/<runID>`, verify `git merge-base --is-ancestor <t.Job.SHA> <v.SHA>` (strict descendant, rejecting rewrites), CAS-advance ONLY `refs/heads/<t.Job.Branch>` (`git update-ref refs/heads/<t.Job.Branch> <v.SHA> <t.Job.SHA>`), delete the temporary ref, and refresh the host worktree index (`git -C <t.Job.Tree> reset --mixed <v.SHA>`), THEN run unchanged `t.Job.validate(v)` (`checkHead`, `DIRTY_TREE`, `BRANCH_CHANGED`, `BASE_MOVED`, `ScopeFence`, `Hygiene`).
+         - Export `DF3_BASE_SHA = j.SHA` in `core.go` `launchEnv` so `Send` bundles only the delta `j.SHA..HEAD` cleanly.
+  2. **Unified Confinement-Preserving `pi-persistent` Routing in `dfc` (`persist.go`, `cli.go`, `core.go`, `controller.go`, `fleet-prod.json`, `generate-fleet.sh`) (closes `W15A-R2-01` & `W15A-R2-02`):**
      - Add `CodexBackendPiPersistent = "pi-persistent"` to `ValidCodexBackend` and `VALID_CODEX_BACKENDS` in `generate-fleet.sh`, and `CodexModePiPersistent = "pi-persistent"`, `CodexModePiRunner = "pi-runner"`.
      - Add `PiRunnerBin` (`yaml:"pi_runner_bin"`, `pi_runner_bin_rel: ".agents/bin/pi-runner"`) and `ResolvePiRunnerBin(primary, legacy string) (string, bool)` preferring `primary` -> `legacy` (`PiCodexBin`) -> `pi-runner` -> `pi-codex`.
-     - Add helper `shouldUsePiPersistent(j Job) bool`: returns `true` ONLY when `j.Role == "worker"` AND `!j.ReadOnly` AND (`j.Effort == "persistent"` OR `j.Profile == book.ProfileFeature || j.Profile == book.ProfileResearch || j.Profile == book.ProfileHardened`); returns `false` for `book.ProfileQuick` (unless `j.Effort == "persistent"`) and ALWAYS `false` for read-only roles (`critic`, `spec_critic`, `teamlead`, `arbiter`).
-     - **Strict Worker Confinement (`W15A-R2-01`):**
-       - For `ProfileHardened` when `!cfg.ExternalSandbox`: NEVER drop native confinement; deny explicit `codex_backend: "pi-persistent"` (fail closed `book.ErrDenied`, matching `generate-fleet.sh:303`) and retain native `codex --sandbox workspace-write`.
-       - For non-hardened workers routed to `pi-persistent` (`case "codex"` with `codex_backend == "pi-persistent"`, OR `case "pi"` when `shouldUsePiPersistent(j)`):
-         - When `cfg.ExternalSandbox == true`: launch interactive `pi --model openai/gpt-6.3-astra-persistent --persistent --thinking high -- <prompt>` (or physical model for non-OpenAI Pi seats) with `launchMode = CodexModePiPersistent`.
-         - When `cfg.ExternalSandbox == false`: MUST resolve `ops/bin/pi-runner` (`ResolvePiRunnerBin`) and launch `<piRunnerBin> --model openai/gpt-6.3-astra-persistent --persistent --thinking high --cwd <j.Tree> --sandbox bwrap-rw --interactive -- <prompt>` with `launchMode = CodexModePiPersistent`; if `pi-runner` binary is unavailable, FAIL CLOSED (`book.ErrDenied` — NEVER silently downgrade to unconfined plain `pi`!).
-       - Existing `codex`, `pi`, and `auto` policies remain 100% backward-compatible for all existing tests.
+     - **Single Unified Eligibility Rule (`shouldUsePiPersistent(j Job) bool` — used identically by BOTH `case "pi":` AND `case "codex":`):**
+       - Returns `true` **IFF** `j.Role == "worker"` AND `!j.ReadOnly` AND `j.Profile != book.ProfileQuick` AND (`j.Effort == "persistent"` OR `j.Profile == book.ProfileFeature` OR `j.Profile == book.ProfileResearch` OR `j.Profile == book.ProfileHardened`).
+       - `j.Profile == book.ProfileQuick` **ALWAYS** returns `false` (regardless of `j.Effort`, including `Effort == "persistent"`!).
+       - Read-only roles (`critic`, `spec_critic`, `teamlead`, `arbiter`) **ALWAYS** return `false`.
+     - **Exact 4-Case Route Matrix (no conflicts, strict confinement):**
+       1. **Hardened Worker (`ProfileHardened`) without `ExternalSandbox`:** ALWAYS retains native `codex --sandbox workspace-write`; explicit `codex_backend: "pi-persistent"` fails closed (`book.ErrDenied`, matching `generate-fleet.sh:303`).
+       2. **Heavy/Feature/Research Worker (`shouldUsePiPersistent(j) == true`, non-hardened, under `provider: "pi"` OR `provider: "codex"` with `codex_backend: "pi-persistent"`):**
+          - If `cfg.ExternalSandbox == true`: launches interactive `pi --model openai/gpt-6.3-astra-persistent --persistent --thinking high -- <prompt>` (or physical model for non-OpenAI Pi seats), `launchMode = CodexModePiPersistent`.
+          - If `cfg.ExternalSandbox == false`: MUST resolve `ops/bin/pi-runner` via `ResolvePiRunnerBin` and launch `<piRunnerBin> --model openai/gpt-6.3-astra-persistent --persistent --thinking high --cwd <j.Tree> --sandbox bwrap-rw --interactive -- <prompt>` (`launchMode = CodexModePiPersistent`); if `pi-runner` is unavailable, FAIL CLOSED (`book.ErrDenied` — NEVER silently downgrade to unconfined plain `pi`!).
+       3. **Quick Worker (`j.Role == "worker"`, `j.Profile == book.ProfileQuick`, so `shouldUsePiPersistent(j) == false`):** writable, non-persistent route:
+          - Under `case "codex"` (`codex_backend: "pi-persistent"` or `"auto"`): launches native writable `codex --sandbox workspace-write` (when `!cfg.ExternalSandbox`) or `pi-runner`/`pi` non-persistent (when `cfg.ExternalSandbox`), NEVER `--persistent`, NEVER `bwrap-ro`!
+          - Under `case "pi"`: launches non-persistent `pi --model <family>/<model> --thinking <effort>` without `--persistent`!
+       4. **Read-Only Reviewers (`critic`, `spec_critic`, `teamlead`, `arbiter`):** read-only, non-persistent route via `pi-runner --sandbox bwrap-ro --interactive --tools read,grep,find,ls,bash` (zero `--persistent`, zero write access).
+       - Existing `codex`, `pi`, and `auto` policies remain 100% backward-compatible with all existing tests.
      - **Opt-In Fleet Activation (`W15A-R2-02`):**
        - Update `v3/ops/cutover/fleet-prod.json` and `v3/ops/cutover/generate-fleet.sh` to:
          1. Use canonical `bin_rel: ".local/bin/dfc"` and `pi_runner_bin_rel: ".agents/bin/pi-runner"` (emitting both `pi_runner_bin` and compat `pi_codex_bin`),
-         2. Explicitly opt `darkfactory` (non-hardened `feature` project) into `"codex_backend": "pi-persistent"` so real `dfc` heavy/feature worker tasks on `darkfactory` activate confined `pi-persistent`, while `quick` and read-only `5A`/`5B` review runs stay non-persistent (`bwrap-ro` `pi-runner`) and `hardened` projects (`hilbert-agent`, `personal-intel`) remain strictly `"codex"`!
-     - **Worker `AGENT_CATALOG_ROOT` Propagation (`W15A-R2-03`):**
-       - In `v3/internal/runtime/core.go` (`launchEnv`), when host `$HOME/.local/share/agent-catalog` exists as a non-symlink directory, export `AGENT_CATALOG_ROOT=<host_home>/.local/share/agent-catalog` into the worker environment so isolated project-HOME compaction hooks resolve verified 40-hex catalog releases seamlessly!
-  3. **Devin `"Model returned no response"` Auto-Nudge & `-race` Test Stabilization (`herdr.go`, `runtime_test.go`):**
-     - In `v3/internal/runtime/herdr.go`: detect `"Model returned no response"` on `t.Job.Seat.Provider == "devin"` screens using the same bounded count-deduped mechanism (max `3` nudges, `2s` settle delay, resetting `last = time.Now()` after `hc send`).
+         2. Explicitly opt `darkfactory` (non-hardened `feature` project) into `"codex_backend": "pi-persistent"`, while keeping `hardened` projects (`hilbert-agent`, `personal-intel`) strictly `"codex"`.
+     - **Worker Env Propagation (`W15A-R2-03` & `W15A-R3-01`):**
+       - In `v3/internal/runtime/core.go` (`launchEnv`), export `DF3_BASE_SHA = j.SHA` and, when host `$HOME/.local/share/agent-catalog` exists as a non-symlink directory, export `AGENT_CATALOG_ROOT=<host_home>/.local/share/agent-catalog`.
+  3. **Devin `"Model returned no response"` Auto-Nudge, `-race` Stabilization & Real Linked-Worktree `bwrap-rw` Test (`herdr.go`, `runtime_test.go`, `pi_runner_bwrap_test.go`):**
+     - In `v3/internal/runtime/herdr.go`: detect `"Model returned no response"` on `t.Job.Seat.Provider == "devin"` screens using bounded count-deduped retries (max `3`, `2s` settle delay, resetting `last = time.Now()` after `hc send`).
      - In `v3/internal/runtime/runtime_test.go`: stabilize `TestHerdrWaitDevinRateLimitAutoRetry` idle timeout from `80ms` to `400ms` (with proportional mock sleep `650ms`, preserving exact `1` `hc send` and `APPROVE` assertions) and add unit tests covering:
-       - `pi-persistent` confined `bwrap-rw` launch vs `ExternalSandbox=true` vs fail-closed `ErrDenied` when `pi-runner` missing or `ProfileHardened` without `ExternalSandbox`,
-       - `quick` and read-only `5A`/`5B` staying non-persistent,
-       - `fleet-prod.json` `darkfactory` selecting `codex_backend: "pi-persistent"` while `hardened` stays `"codex"`,
-       - `launchEnv` setting `AGENT_CATALOG_ROOT`,
+       - Unified `shouldUsePiPersistent` across BOTH `pi` and `codex` providers, including BOTH `quick` + `effort="medium"` AND `quick` + `effort="persistent"` against the generated `darkfactory` fleet entry (proving writable non-persistent quick route vs confined `pi-persistent` feature worker vs read-only `bwrap-ro` critic!),
+       - `ProfileHardened` without `ExternalSandbox` retaining native `codex` / denying explicit `pi-persistent`,
+       - Fail-closed `ErrDenied` when `pi-runner` missing on `!ExternalSandbox`,
+       - `launchEnv` exporting `AGENT_CATALOG_ROOT` and `DF3_BASE_SHA`,
        - `ResolvePiRunnerBin` fallback,
        - Devin `"Model returned no response"` bounded auto-nudge.
-- **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/...`.
+     - In `v3/internal/runtime/pi_runner_bwrap_test.go` (`//go:build bwrap && linux`): execute a **real `ops/bin/pi-runner --sandbox bwrap-rw` linked-worktree edit, `git commit`, and `dfc submit` handoff** against a live `openMailbox` on a real linked Git worktree, proving: (a) worker commit lands on host `refs/heads/df3/T1` cleanly and passes `checkHead`, AND (b) host `refs/heads/main` and a sibling branch `refs/heads/df3/T999` remain 100% unmodified even if the sandboxed process attempts to overwrite them!
+- **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... && go test -race -tags=bwrap -count=1 -run TestPiRunnerBwrapRW ./internal/runtime/...`.
 
 ### `W15-04` · Stage 3 `specreview` Hardening (`<= 32`-Char Herdr Name, `<project.Home>/.pi/agent` & `pi-runner`)
 - **Depends on:** `W15-03`
@@ -142,5 +164,5 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
   2. Run `v3/ops/cutover/provision-cli-homes.sh` and `v3/ops/cutover/generate-fleet.sh` on `cloud-worker`; verify all project CLI homes contain `extensions/compaction-guard.ts`, `.agents/skills/{catalog-router,design-router,sdlc-router}`, `models.json`, absolute `pi-persistent`, `openai/gpt-6.3-astra-persistent`, and window-safe `reserveTokens`.
   3. Rebuild & reinstall `~/.local/bin/dfc`, restart all 4 `df3-*` daemons, confirm `/proc/<pid>/exe` parity, and verify live:
      - **Compaction E2E (Host + Isolated Worker HOME):** real `/compact` in BOTH Codex AND Pi Persistent preserves `sdlc-router` explicitly inside `darkfactory-compaction-guard.skills` (Pi) and restored skill block (Codex) with zero YAML skill warnings!
-     - **`dfc` Pi Persistent Activation Proof (`W15A-R2-02`):** confirm `darkfactory` `fleet-prod.yaml` routes heavy/feature worker to confined `pi-runner --sandbox bwrap-rw --persistent` (`openai/gpt-6.3-astra-persistent`) while `quick` and read-only `5A`/`5B` reviews stay non-persistent (`bwrap-ro`).
+     - **`dfc` Pi Persistent Activation Proof (`W15A-R2-02`):** confirm `darkfactory` `fleet-prod.yaml` routes heavy/feature workers to confined `pi-runner --sandbox bwrap-rw --persistent` (`openai/gpt-6.3-astra-persistent`), routes `quick` workers to a writable non-persistent route (`codex --sandbox workspace-write` / non-persistent `pi`), and routes read-only `5A`/`5B` reviews to `pi-runner --sandbox bwrap-ro` (non-persistent).
   4. Only AFTER live compaction E2E passes in both Codex & Pi, run the 3-way head-to-head persistent benchmark (`Codex Persistent` vs `Pi Persistent` vs `Neon Persistent`).
