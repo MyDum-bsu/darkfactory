@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"df3/internal/notify"
 	"df3/internal/release"
 	"df3/internal/strict"
 	"df3/internal/telemetry"
@@ -296,6 +297,18 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleOperatorAction(w, r)
+	case "/api/factory-events":
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		s.handleFactoryEvents(w, r)
+	case "/api/factory-events/ack":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		s.handleFactoryEventsAck(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not_found")
 	}
@@ -1641,4 +1654,780 @@ func (s Server) finishOperatorWrite(w http.ResponseWriter, action, projectID, re
 		code = http.StatusOK
 	}
 	writeJSON(w, code, resp)
+}
+
+// ── Factory Events, Durable Delivery State & Strict ACK (§2.6 / W1-05b) ─────
+
+const (
+	// DefaultWebhookPollInterval is the default poll cadence for the background webhook pump.
+	DefaultWebhookPollInterval = time.Second
+	// DefaultWebhookTimeout is the strict per-request HTTP timeout for webhook deliveries.
+	DefaultWebhookTimeout = 5 * time.Second
+	// WebhookMaxAttempts is 1 initial POST + up to 4 retries within a single poll cycle.
+	WebhookMaxAttempts = 5
+	// WebhookBaseBackoff is the initial inter-attempt retry delay (1s, 2s, 4s, 8s).
+	WebhookBaseBackoff = time.Second
+	// WebhookMaxBackoff caps exponential retry backoff at 30s.
+	WebhookMaxBackoff = 30 * time.Second
+)
+
+var (
+	errAckRetry              = errors.New("ack_retry")
+	errWebhookRedirectDenied = errors.New("webhook_redirect_denied")
+)
+
+// DeliveryState is the canonical JSON payload persisted in book.Signal.Ref
+// under ID "delivery:<consumer>" (Kind: "delivery").
+type DeliveryState struct {
+	AckedCursor     string `json:"acked_cursor"`
+	MaxServedCursor string `json:"max_served_cursor"`
+	UpdatedAt       int64  `json:"updated_at"`
+	LastErrorCursor string `json:"last_error_cursor,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+}
+
+func deliverySignalID(consumer string) string {
+	return "delivery:" + consumer
+}
+
+func encodeDeliveryState(ds DeliveryState) (string, error) {
+	raw, err := marshalNoEscape(ds)
+	if err != nil {
+		return "", err
+	}
+	ref := string(raw)
+	if !book.Clean(ref) {
+		return "", errUnsafeInput
+	}
+	return ref, nil
+}
+
+func decodeDeliveryState(ref string) (DeliveryState, error) {
+	var ds DeliveryState
+	if err := json.Unmarshal([]byte(ref), &ds); err != nil {
+		return DeliveryState{}, err
+	}
+	return ds, nil
+}
+
+func (s Server) handleFactoryEvents(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_query")
+		return
+	}
+	for k := range q {
+		switch k {
+		case "after", "limit", "consumer":
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_query")
+			return
+		}
+	}
+
+	consumer := notify.DefaultConsumer
+	if q.Has("consumer") {
+		vals := q["consumer"]
+		if len(vals) != 1 || !notify.ValidConsumer(vals[0]) {
+			writeError(w, http.StatusBadRequest, "INVALID_CONSUMER")
+			return
+		}
+		consumer = vals[0]
+	}
+
+	limit := notify.DefaultLimit
+	if q.Has("limit") {
+		vals := q["limit"]
+		if len(vals) != 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_LIMIT")
+			return
+		}
+		parsed, pErr := notify.ParseLimit(vals[0])
+		if pErr != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_LIMIT")
+			return
+		}
+		limit = parsed
+	}
+
+	var after notify.Cursor
+	if q.Has("after") {
+		vals := q["after"]
+		if len(vals) != 1 {
+			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+			return
+		}
+		parsed, pErr := notify.ParseCursor(vals[0])
+		if pErr != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+			return
+		}
+		after = parsed
+	}
+
+	var resp notify.Response
+	switch {
+	case s.Book != nil:
+		resp, err = s.Book.EventsSince(after.Seq, after.Idx, limit)
+	case s.ReadOnlyPath != "":
+		resp, err = book.EventsSinceFile(r.Context(), s.ReadOnlyPath, after.Seq, after.Idx, limit)
+	default:
+		writeError(w, http.StatusServiceUnavailable, "book_unavailable")
+		return
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, notify.ErrInvalidCursor):
+			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+		case errors.Is(err, notify.ErrInvalidLimit):
+			writeError(w, http.StatusBadRequest, "INVALID_LIMIT")
+		case errors.Is(err, notify.ErrBookCorrupt):
+			writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
+		default:
+			writeError(w, http.StatusServiceUnavailable, "book_unavailable")
+		}
+		return
+	}
+
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "events_encode_failed")
+		return
+	}
+	if s.Token != "" && bytes.Contains(raw, []byte(s.Token)) {
+		writeError(w, http.StatusInternalServerError, "events_encode_failed")
+		return
+	}
+
+	if s.Write && s.Book != nil {
+		nextCur, pErr := notify.ParseCursor(resp.NextCursor)
+		if pErr != nil {
+			writeError(w, http.StatusInternalServerError, "events_encode_failed")
+			return
+		}
+		if wErr := persistServedCursor(s.Book, consumer, nextCur); wErr != nil {
+			writeError(w, http.StatusInternalServerError, "book_write_failed")
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func persistServedCursor(b *book.Book, consumer string, nextCur notify.Cursor) error {
+	sigID := deliverySignalID(consumer)
+	return b.Change(0, "bridge_delivery", func(x *book.Tx) error {
+		sig := x.Signals[sigID]
+		if sig.ID == "" {
+			ds := DeliveryState{
+				AckedCursor:     "0:0",
+				MaxServedCursor: nextCur.String(),
+				UpdatedAt:       x.At,
+			}
+			ref, err := encodeDeliveryState(ds)
+			if err != nil {
+				return err
+			}
+			x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+			return nil
+		}
+		ds, err := decodeDeliveryState(sig.Ref)
+		if err != nil {
+			ds = DeliveryState{AckedCursor: "0:0", MaxServedCursor: nextCur.String(), UpdatedAt: x.At}
+		} else {
+			existingMax, mErr := notify.ParseCursor(ds.MaxServedCursor)
+			if mErr == nil && notify.CompareCursor(nextCur, existingMax) <= 0 {
+				return nil
+			}
+			ds.MaxServedCursor = nextCur.String()
+			ds.UpdatedAt = x.At
+		}
+		ref, err := encodeDeliveryState(ds)
+		if err != nil {
+			return err
+		}
+		x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+		return nil
+	})
+}
+
+type factoryEventAckRequest struct {
+	Consumer string `json:"consumer"`
+	Cursor   string `json:"cursor"`
+}
+
+func (s Server) handleFactoryEventsAck(w http.ResponseWriter, r *http.Request) {
+	if !s.Write || s.Book == nil {
+		writeError(w, http.StatusForbidden, "READ_ONLY")
+		return
+	}
+	raw, fields, errStatus, errCode := readStrictJSON(w, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errCode)
+		return
+	}
+	if !hasOnlyKeys(fields, "consumer", "cursor") {
+		writeError(w, http.StatusBadRequest, "unknown_fields")
+		return
+	}
+	var req factoryEventAckRequest
+	if err := decodeStrictStruct(raw, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload")
+		return
+	}
+	if !notify.ValidConsumer(req.Consumer) {
+		writeError(w, http.StatusBadRequest, "INVALID_CONSUMER")
+		return
+	}
+	cur, err := notify.ParseCursor(req.Cursor)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+		return
+	}
+
+	sigID := deliverySignalID(req.Consumer)
+	var writeErr error
+	for range 3 {
+		headSeq, bootstrapCur, inspectErr := s.Book.InspectCursor(cur.Seq, cur.Idx)
+		if inspectErr != nil {
+			switch {
+			case errors.Is(inspectErr, notify.ErrInvalidCursor):
+				writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+			case errors.Is(inspectErr, notify.ErrBookCorrupt):
+				writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
+			default:
+				writeError(w, http.StatusServiceUnavailable, "book_unavailable")
+			}
+			return
+		}
+		writeErr = s.Book.Change(0, "bridge_ack", func(x *book.Tx) error {
+			sig := x.Signals[sigID]
+			if sig.ID == "" {
+				if int64(x.Seq) != headSeq {
+					return errAckRetry
+				}
+				if notify.CompareCursor(cur, bootstrapCur) != 0 {
+					return notify.ErrInvalidCursor
+				}
+				ds := DeliveryState{
+					AckedCursor:     cur.String(),
+					MaxServedCursor: cur.String(),
+					UpdatedAt:       x.At,
+				}
+				ref, err := encodeDeliveryState(ds)
+				if err != nil {
+					return err
+				}
+				x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+				return nil
+			}
+			ds, err := decodeDeliveryState(sig.Ref)
+			if err != nil {
+				return notify.ErrInvalidCursor
+			}
+			maxServed, err := notify.ParseCursor(ds.MaxServedCursor)
+			if err != nil {
+				return notify.ErrInvalidCursor
+			}
+			acked, err := notify.ParseCursor(ds.AckedCursor)
+			if err != nil {
+				return notify.ErrInvalidCursor
+			}
+			if notify.CompareCursor(cur, maxServed) > 0 {
+				return notify.ErrInvalidCursor
+			}
+			cmp := notify.CompareCursor(cur, acked)
+			if cmp < 0 {
+				return notify.ErrInvalidCursor
+			}
+			if cmp == 0 {
+				return nil
+			}
+			ds.AckedCursor = cur.String()
+			ds.UpdatedAt = x.At
+			ref, err := encodeDeliveryState(ds)
+			if err != nil {
+				return err
+			}
+			x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+			return nil
+		})
+		if !errors.Is(writeErr, errAckRetry) {
+			break
+		}
+	}
+	if writeErr != nil {
+		switch {
+		case errors.Is(writeErr, notify.ErrInvalidCursor):
+			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+		case errors.Is(writeErr, notify.ErrBookCorrupt):
+			writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
+		default:
+			writeError(w, http.StatusInternalServerError, "book_write_failed")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"consumer":     req.Consumer,
+		"acked_cursor": cur.String(),
+	})
+}
+
+// ── Loopback Webhook Validation & Delivery Pump (§2.6 / W1-05b) ─────────────
+
+// ValidateWebhookURL ensures the notify webhook target uses http or https with
+// a literal loopback host (127.0.0.1 or [::1]), no userinfo, and a valid port
+// if specified.
+func ValidateWebhookURL(raw string) (*url.URL, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return nil, fault.New("BRIDGE_WEBHOOK", "Use --notify-webhook with an http(s)://127.0.0.1 or http(s)://[::1] loopback URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Host == "" {
+		return nil, fault.New("BRIDGE_WEBHOOK", "Use --notify-webhook with an http(s)://127.0.0.1 or http(s)://[::1] loopback URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fault.New("BRIDGE_WEBHOOK", "Webhook URL scheme must be http or https")
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "::1" {
+		return nil, fault.New("BRIDGE_WEBHOOK", "Webhook URL host must be literal loopback 127.0.0.1 or [::1]")
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, pErr := strconv.Atoi(portStr)
+		if pErr != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
+			return nil, fault.New("BRIDGE_WEBHOOK", "Webhook URL port must be between 1 and 65535")
+		}
+		if net.JoinHostPort(host, portStr) != u.Host {
+			return nil, fault.New("BRIDGE_WEBHOOK", "Use canonical loopback host:port notation in webhook URL")
+		}
+	} else {
+		wantHost := host
+		if host == "::1" {
+			wantHost = "[::1]"
+		}
+		if u.Host != wantHost {
+			return nil, fault.New("BRIDGE_WEBHOOK", "Use canonical loopback host notation in webhook URL")
+		}
+	}
+	return u, nil
+}
+
+// ValidateWebhookOptions enforces startup constraints for --notify-webhook and
+// --notify-webhook-token-file together with --write.
+func ValidateWebhookOptions(write bool, rawURL, tokenFile string) (string, error) {
+	if rawURL == "" {
+		if tokenFile != "" {
+			return "", fault.New("BRIDGE_WEBHOOK", "Use --notify-webhook-token-file only together with --notify-webhook")
+		}
+		return "", nil
+	}
+	if !write {
+		return "", fault.New("BRIDGE_WEBHOOK", "Use --notify-webhook only together with --write")
+	}
+	if _, err := ValidateWebhookURL(rawURL); err != nil {
+		return "", err
+	}
+	if tokenFile == "" {
+		return "", nil
+	}
+	return LoadToken(tokenFile)
+}
+
+// WebhookConfig configures the background loopback webhook delivery pump.
+type WebhookConfig struct {
+	Book         *book.Book
+	URL          string
+	AuthValue    string
+	PollInterval time.Duration
+	Timeout      time.Duration
+	BaseBackoff  time.Duration
+	MaxBackoff   time.Duration
+	Client       *http.Client
+	Sleep        func(ctx context.Context, d time.Duration) error
+	Log          func(format string, args ...any)
+}
+
+// WebhookPump delivers projected factory events one by one over loopback HTTP
+// in strict ascending seq:idx order, persisting cursor progress in the isolated
+// delivery:webhook Book signal.
+type WebhookPump struct {
+	book         *book.Book
+	url          string
+	authValue    string
+	pollInterval time.Duration
+	timeout      time.Duration
+	baseBackoff  time.Duration
+	maxBackoff   time.Duration
+	client       *http.Client
+	sleep        func(ctx context.Context, d time.Duration) error
+	log          func(format string, args ...any)
+}
+
+// NewWebhookPump validates cfg and returns a configured WebhookPump.
+func NewWebhookPump(cfg WebhookConfig) (*WebhookPump, error) {
+	if cfg.Book == nil {
+		return nil, fault.New("BRIDGE_WEBHOOK", "Webhook pump requires a writable Book")
+	}
+	u, err := ValidateWebhookURL(cfg.URL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.AuthValue != "" && !tokenRe.MatchString(cfg.AuthValue) {
+		return nil, fault.New("BRIDGE_TOKEN", "Webhook auth credential contains invalid characters")
+	}
+	pollInterval := cfg.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultWebhookPollInterval
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultWebhookTimeout
+	}
+	baseBackoff := cfg.BaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = WebhookBaseBackoff
+	}
+	maxBackoff := cfg.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = WebhookMaxBackoff
+	}
+	var client *http.Client
+	if cfg.Client != nil {
+		clone := *cfg.Client
+		if clone.Timeout <= 0 {
+			clone.Timeout = timeout
+		}
+		clone.CheckRedirect = denyWebhookRedirect
+		client = &clone
+	} else {
+		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+		transport := &http.Transport{
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil || (host != "127.0.0.1" && host != "::1") {
+					return nil, fault.New("BRIDGE_WEBHOOK", "Webhook dial restricted to loopback 127.0.0.1 or [::1]")
+				}
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+		client = &http.Client{
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: denyWebhookRedirect,
+		}
+	}
+	sleepFn := cfg.Sleep
+	if sleepFn == nil {
+		sleepFn = defaultContextSleep
+	}
+	logFn := cfg.Log
+	if logFn == nil {
+		logFn = func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, format+"\n", args...)
+		}
+	}
+	return &WebhookPump{
+		book:         cfg.Book,
+		url:          u.String(),
+		authValue:    cfg.AuthValue,
+		pollInterval: pollInterval,
+		timeout:      timeout,
+		baseBackoff:  baseBackoff,
+		maxBackoff:   maxBackoff,
+		client:       client,
+		sleep:        sleepFn,
+		log:          logFn,
+	}, nil
+}
+
+func denyWebhookRedirect(_ *http.Request, _ []*http.Request) error {
+	return errWebhookRedirectDenied
+}
+
+func defaultContextSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// Run executes an immediate bootstrap/flush pass at t=0 and then polls on
+// PollInterval until ctx is cancelled.
+func (p *WebhookPump) Run(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	_ = p.Step(ctx)
+	ticker := time.NewTicker(p.pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = p.Step(ctx)
+		}
+	}
+}
+
+// Step performs one bootstrap or delivery flush cycle.
+func (p *WebhookPump) Step(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	st, err := p.book.View(0)
+	if err != nil {
+		p.log("dfc bridge webhook: error=BOOK_UNAVAILABLE")
+		return err
+	}
+	sigID := deliverySignalID(notify.ReservedWebhookConsumer)
+	sig := st.Signals[sigID]
+	if sig.ID == "" {
+		for range 5 {
+			resp, bErr := p.book.EventsSince(0, 0, 1)
+			if bErr != nil {
+				p.log("dfc bridge webhook: error=BOOTSTRAP_FAILED")
+				return bErr
+			}
+			wErr := p.book.Change(0, "bridge_webhook_init", func(x *book.Tx) error {
+				if x.Signals[sigID].ID != "" {
+					return nil
+				}
+				if int64(x.Seq) != resp.HeadSeq {
+					return errAckRetry
+				}
+				ds := DeliveryState{
+					AckedCursor:     resp.NextCursor,
+					MaxServedCursor: resp.NextCursor,
+					UpdatedAt:       x.At,
+				}
+				ref, eErr := encodeDeliveryState(ds)
+				if eErr != nil {
+					return eErr
+				}
+				x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+				return nil
+			})
+			if errors.Is(wErr, errAckRetry) {
+				continue
+			}
+			if wErr != nil {
+				p.log("dfc bridge webhook: error=BOOK_WRITE_FAILED")
+				return wErr
+			}
+			return nil
+		}
+		p.log("dfc bridge webhook: error=BOOK_WRITE_FAILED")
+		return errAckRetry
+	}
+
+	ds, err := decodeDeliveryState(sig.Ref)
+	if err != nil {
+		p.log("dfc bridge webhook: error=INVALID_DELIVERY_STATE")
+		return err
+	}
+	ackedCur, err := notify.ParseCursor(ds.AckedCursor)
+	if err != nil {
+		p.log("dfc bridge webhook: error=INVALID_DELIVERY_CURSOR")
+		return err
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		after := ackedCur
+		if after.IsBootstrap() {
+			// When delivery:webhook was initialized on an empty Book (head_seq == 0),
+			// the init signal itself was committed at seq 1 with 0 projected events.
+			// Polling from 1:0 avoids bootstrap mode and delivers events from seq >= 2.
+			curState, vErr := p.book.View(0)
+			if vErr != nil {
+				return vErr
+			}
+			if curState.Seq == 0 {
+				return nil
+			}
+			after = notify.Cursor{Seq: 1, Idx: 0}
+		}
+		resp, eErr := p.book.EventsSince(after.Seq, after.Idx, notify.MaxLimit)
+		if eErr != nil {
+			if errors.Is(eErr, notify.ErrBookCorrupt) {
+				p.log("dfc bridge webhook: error=BOOK_CORRUPT")
+			} else {
+				p.log("dfc bridge webhook: error=EVENTS_READ_FAILED")
+			}
+			return eErr
+		}
+		if len(resp.Events) == 0 {
+			return nil
+		}
+		for _, ev := range resp.Events {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			evCur, pErr := notify.ParseCursor(ev.Cursor)
+			if pErr != nil {
+				return pErr
+			}
+			delivered, permErrCode, dErr := p.deliverEvent(ctx, ev)
+			if dErr != nil {
+				return dErr
+			}
+			if !delivered {
+				// Retriable exhaustion: stop current cycle without advancing acked_cursor.
+				return nil
+			}
+			if wErr := p.recordWebhookProgress(evCur, permErrCode); wErr != nil {
+				p.log("dfc bridge webhook: cursor=%s error=BOOK_WRITE_FAILED", ev.Cursor)
+				return wErr
+			}
+			ackedCur = evCur
+		}
+		if !resp.HasMore {
+			return nil
+		}
+	}
+}
+
+func (p *WebhookPump) backoffForAttempt(attempt int) time.Duration {
+	// attempt 2 -> base*1, attempt 3 -> base*2, attempt 4 -> base*4, attempt 5 -> base*8
+	shift := attempt - 2
+	if shift < 0 {
+		shift = 0
+	}
+	d := p.baseBackoff
+	for range shift {
+		if d >= p.maxBackoff/2 {
+			return p.maxBackoff
+		}
+		d *= 2
+	}
+	if d > p.maxBackoff {
+		return p.maxBackoff
+	}
+	return d
+}
+
+// deliverEvent executes up to WebhookMaxAttempts POST requests for a single
+// event. Returns (true, "", nil) on 2xx success, (true, code, nil) on permanent
+// non-retriable 3xx/4xx rejection, (false, "", nil) on retriable exhaustion, or
+// (false, "", ctxErr) when cancelled.
+func (p *WebhookPump) deliverEvent(ctx context.Context, ev notify.Event) (advance bool, permErrCode string, err error) {
+	payload, mErr := json.Marshal(ev)
+	if mErr != nil {
+		return false, "", mErr
+	}
+	var lastCode string
+	for attempt := 1; attempt <= WebhookMaxAttempts; attempt++ {
+		if attempt > 1 {
+			if sErr := p.sleep(ctx, p.backoffForAttempt(attempt)); sErr != nil {
+				return false, "", sErr
+			}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodPost, p.url, bytes.NewReader(payload))
+		if rErr != nil {
+			cancel()
+			return false, "", rErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Darkfactory-Cursor", ev.Cursor)
+		req.Header.Set("Idempotency-Key", ev.Cursor)
+		if p.authValue != "" {
+			req.Header.Set("Authorization", "Bearer"+" "+p.authValue)
+		}
+
+		resp, doErr := p.client.Do(req)
+		statusCode := 0
+		if resp != nil {
+			statusCode = resp.StatusCode
+			if resp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+		cancel()
+
+		if doErr != nil {
+			if errors.Is(doErr, errWebhookRedirectDenied) {
+				p.log("dfc bridge webhook: cursor=%s error=REDIRECT_DENIED", ev.Cursor)
+				return true, "REDIRECT_DENIED", nil
+			}
+			if ctx.Err() != nil {
+				return false, "", ctx.Err()
+			}
+			if errors.Is(doErr, context.DeadlineExceeded) {
+				lastCode = "TIMEOUT"
+			} else {
+				lastCode = "NET_ERROR"
+			}
+			continue
+		}
+
+		if statusCode >= 200 && statusCode <= 299 {
+			return true, "", nil
+		}
+		if statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599) {
+			lastCode = fmt.Sprintf("HTTP_%d", statusCode)
+			continue
+		}
+		if statusCode >= 300 && statusCode <= 399 {
+			p.log("dfc bridge webhook: cursor=%s error=REDIRECT_DENIED", ev.Cursor)
+			return true, "REDIRECT_DENIED", nil
+		}
+		if statusCode >= 400 && statusCode <= 499 {
+			code := fmt.Sprintf("HTTP_%d", statusCode)
+			p.log("dfc bridge webhook: cursor=%s error=%s", ev.Cursor, code)
+			return true, code, nil
+		}
+		lastCode = fmt.Sprintf("HTTP_%d", statusCode)
+	}
+	if lastCode == "" {
+		lastCode = "RETRY_EXHAUSTED"
+	}
+	p.log("dfc bridge webhook: cursor=%s error=%s attempts=%d", ev.Cursor, lastCode, WebhookMaxAttempts)
+	return false, "", nil
+}
+
+func (p *WebhookPump) recordWebhookProgress(evCur notify.Cursor, permErrCode string) error {
+	sigID := deliverySignalID(notify.ReservedWebhookConsumer)
+	return p.book.Change(0, "bridge_webhook_ack", func(x *book.Tx) error {
+		var ds DeliveryState
+		if sig := x.Signals[sigID]; sig.ID != "" {
+			if parsed, err := decodeDeliveryState(sig.Ref); err == nil {
+				ds = parsed
+			}
+		}
+		if existingAck, err := notify.ParseCursor(ds.AckedCursor); err != nil || notify.CompareCursor(evCur, existingAck) > 0 {
+			ds.AckedCursor = evCur.String()
+		}
+		if existingMax, err := notify.ParseCursor(ds.MaxServedCursor); err != nil || notify.CompareCursor(evCur, existingMax) > 0 {
+			ds.MaxServedCursor = evCur.String()
+		}
+		if permErrCode != "" {
+			ds.LastErrorCursor = evCur.String()
+			ds.LastError = permErrCode
+		}
+		ds.UpdatedAt = x.At
+		ref, err := encodeDeliveryState(ds)
+		if err != nil {
+			return err
+		}
+		x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+		return nil
+	})
 }

@@ -2,8 +2,11 @@ package bridge
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"df3/internal/book"
+	"df3/internal/notify"
 	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
@@ -12,8 +15,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -312,7 +317,7 @@ func TestStatusContractAnd4096ByteBound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := Server{Book: b, Token: testBearer, Write: true}
+	s := newTestBridgeServer(b, "", "", true)
 	rec := doReq(s, http.MethodGet, "/api/factory-status", testBearer, nil, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status got %d: %s", rec.Code, rec.Body.String())
@@ -408,7 +413,7 @@ func TestStatusContractAnd4096ByteBound(t *testing.T) {
 func TestHandoffVerbatimIdempotentAndRouting(t *testing.T) {
 	b, _ := openTestBook(t)
 	seedProjects(t, b)
-	s := Server{Book: b, Token: testBearer, Write: true}
+	s := newTestBridgeServer(b, "", "", true)
 
 	key1 := "hf_0123456789abcdef0123456789abcdef"
 	body := []byte(fmt.Sprintf(`{
@@ -537,7 +542,7 @@ func TestOperatorActionsFullLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := Server{Book: b, Token: testBearer, Write: true}
+	s := newTestBridgeServer(b, "", "", true)
 
 	// 1. enqueue_draft
 	enqKey := "fa_11111111111111111111111111111111"
@@ -660,7 +665,7 @@ func TestOperatorActionsFullLifecycle(t *testing.T) {
 func TestBridgeProfileSelectionAndFailClosed(t *testing.T) {
 	b, _ := openTestBook(t)
 	seedProjects(t, b)
-	s := Server{Book: b, Token: testBearer, Write: true}
+	s := newTestBridgeServer(b, "", "", true)
 
 	// Status exposes all 4 profiles.
 	rec := doReq(s, http.MethodGet, "/api/factory-status", testBearer, nil, nil)
@@ -749,7 +754,7 @@ func TestBridgeOmittedProfileResolvesProjectDefault(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s := Server{Book: b, Token: testBearer, Write: true}
+	s := newTestBridgeServer(b, "", "", true)
 
 	// 1. POST /api/hilbert-handoff with omitted profile resolves to hardened for hilbert-agent & personal-intel, feature for legacy.
 	for i, tc := range []struct{ topic, want string }{
@@ -888,5 +893,1188 @@ func TestBridgeForwardsAuthWarningsAndMemGuardsWithinBudget(t *testing.T) {
 	}
 	if len(payload.MemGuards) != 1 || payload.MemGuards[0].Machine != "cloud-worker" || payload.MemGuards[0].Severity != "crit" {
 		t.Fatalf("bridge missing mem_guards: %+v", payload)
+	}
+}
+
+// ── W1-05b Factory Events, Strict ACK & Loopback Webhook Tests ──────────────
+
+func readDeliverySignal(t *testing.T, b *book.Book, consumer string) (DeliveryState, bool) {
+	t.Helper()
+	st, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := st.Signals[deliverySignalID(consumer)]
+	if sig.ID == "" {
+		return DeliveryState{}, false
+	}
+	if sig.Kind != "delivery" {
+		t.Fatalf("signal %s kind=%q want delivery", sig.ID, sig.Kind)
+	}
+	if !book.Clean(sig.Ref) {
+		t.Fatalf("signal %s ref failed book.Clean: %q", sig.ID, sig.Ref)
+	}
+	ds, err := decodeDeliveryState(sig.Ref)
+	if err != nil {
+		t.Fatalf("decode signal %s ref=%q: %v", sig.ID, sig.Ref, err)
+	}
+	return ds, true
+}
+
+func seedThreeEventTx(t *testing.T, b *book.Book) (prevEmptySeq int64, threeEventSeq int64) {
+	t.Helper()
+	seedProjects(t, b)
+	st, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevEmptySeq = int64(st.Seq)
+
+	// One transaction producing 3 distinct projected events:
+	// idx 0: spec_review_completed (autoresearcher)
+	// idx 1: fast_track_submitted (darkfactory)
+	// idx 2: task_done (mo-grader)
+	err = b.Change(2000, "multi_event", func(x *book.Tx) error {
+		x.Put(book.SpecReview{
+			ID:             "SR1",
+			CaseID:         "case01",
+			Project:        "autoresearcher",
+			Round:          1,
+			SpecPath:       "docs/spec.md",
+			PlanPath:       "docs/plan.json",
+			Profile:        "feature",
+			SpecSHA256:     strings.Repeat("1", 64),
+			PlanSHA256:     strings.Repeat("2", 64),
+			ManifestSHA256: strings.Repeat("3", 64),
+			SessionID:      "sess-1",
+			LogSource:      "/private/transcript_full.jsonl",
+			LogSHA256:      strings.Repeat("4", 64),
+			AuthorFamilies: []string{"google"},
+			Provider:       "devin",
+			Family:         "devin",
+			Model:          "swe-2.1",
+			ReportRelPath:  "autoresearcher/SR1.md",
+			ReportSHA256:   strings.Repeat("5", 64),
+			Status:         "pass",
+			Summary:        "Spec approved",
+			At:             2000,
+		})
+		x.Put(book.Task{
+			ID:        "T10",
+			Project:   "darkfactory",
+			Title:     "Urgent fast track fix",
+			Role:      "worker",
+			Status:    "queued",
+			FastTrack: true,
+			Priority:  2,
+			Created:   2000,
+		})
+		x.Put(book.Task{
+			ID:       "T11",
+			Project:  "mo-grader",
+			Title:    "Completed grading task",
+			Role:     "worker",
+			Status:   "done",
+			SHA:      strings.Repeat("a", 40),
+			Priority: 3,
+			Created:  2000,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threeEventSeq = int64(st.Seq)
+	return prevEmptySeq, threeEventSeq
+}
+
+func newTestBridgeServer(b *book.Book, roPath, host string, write bool) Server {
+	tVal := testBearer
+	return Server{Book: b, ReadOnlyPath: roPath, Token: tVal, Host: host, Write: write}
+}
+
+func TestFactoryEventsGetValidationAndZeroMutation(t *testing.T) {
+	b, path := openTestBook(t)
+	emptySeq, multiSeq := seedThreeEventTx(t, b)
+	s := newTestBridgeServer(b, "", "127.0.0.1:18741", true)
+
+	stBefore, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqBefore := stBefore.Seq
+
+	// Wrong method -> 405, missing auth -> 401
+	if got := doReq(s, http.MethodPost, "/api/factory-events", testBearer, []byte(`{}`), nil).Code; got != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/factory-events got %d, want 405", got)
+	}
+	if got := doReq(s, http.MethodGet, "/api/factory-events", "", nil, nil).Code; got != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/factory-events got %d, want 401", got)
+	}
+
+	// All invalid query params must return exact 400 error codes with ZERO mutation.
+	badCases := []struct {
+		query    string
+		wantCode string
+	}{
+		{"?consumer=", "INVALID_CONSUMER"},
+		{"?consumer=webhook", "INVALID_CONSUMER"},
+		{"?consumer=UpperCase", "INVALID_CONSUMER"},
+		{"?consumer=../escape", "INVALID_CONSUMER"},
+		{"?consumer=a&consumer=b", "INVALID_CONSUMER"},
+		{"?limit=", "INVALID_LIMIT"},
+		{"?limit=0", "INVALID_LIMIT"},
+		{"?limit=-5", "INVALID_LIMIT"},
+		{"?limit=abc", "INVALID_LIMIT"},
+		{"?limit=1&limit=2", "INVALID_LIMIT"},
+		{"?after=", "INVALID_CURSOR"},
+		{"?after=0:1", "INVALID_CURSOR"},
+		{"?after=-1:0", "INVALID_CURSOR"},
+		{"?after=01:0", "INVALID_CURSOR"},
+		{"?after=abc", "INVALID_CURSOR"},
+		{"?after=9999:0", "INVALID_CURSOR"},
+		{fmt.Sprintf("?after=%d:1", emptySeq), "INVALID_CURSOR"},
+		{fmt.Sprintf("?after=%d:3", multiSeq), "INVALID_CURSOR"},
+		{fmt.Sprintf("?after=%d:9", multiSeq), "INVALID_CURSOR"},
+		{"?unknown=1", "invalid_query"},
+	}
+	for _, tc := range badCases {
+		rec := doReq(s, http.MethodGet, "/api/factory-events"+tc.query, testBearer, nil, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s: got %d body=%s, want 400", tc.query, rec.Code, rec.Body.String())
+			continue
+		}
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error != tc.wantCode {
+			t.Errorf("GET %s: got error=%q (raw=%s), want %q", tc.query, errResp.Error, rec.Body.String(), tc.wantCode)
+		}
+	}
+
+	stAfter, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Seq != seqBefore {
+		t.Fatalf("error GET requests mutated Book: seq %d -> %d", seqBefore, stAfter.Seq)
+	}
+	for id := range stAfter.Signals {
+		if strings.HasPrefix(id, "delivery:") {
+			t.Fatalf("unexpected delivery signal created on error: %s", id)
+		}
+	}
+
+	// Tampered SHA-256 chain -> 500 BOOK_CORRUPT with zero mutation.
+	b.Close()
+	rawDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`DROP TRIGGER immutable; UPDATE book_events SET sha256 = 'deadbeef' WHERE seq = 1`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	roCorrupt := newTestBridgeServer(nil, path, "127.0.0.1:18741", false)
+	rec := doReq(roCorrupt, http.MethodGet, "/api/factory-events", testBearer, nil, nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("corrupt book GET got %d body=%s, want 500", rec.Code, rec.Body.String())
+	}
+	var corruptErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &corruptErr); err != nil || corruptErr.Error != "BOOK_CORRUPT" {
+		t.Fatalf("corrupt book error=%q want BOOK_CORRUPT", corruptErr.Error)
+	}
+}
+
+func TestFactoryEventsGetDeliveryStateAndReadOnly(t *testing.T) {
+	b, path := openTestBook(t)
+	emptySeq, multiSeq := seedThreeEventTx(t, b)
+
+	// 1. Read-only via Book (Write: false) serves events without mutating Book.
+	stInit, _ := b.View(0)
+	roMem := newTestBridgeServer(b, "", "", false)
+	rec := doReq(roMem, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%d:0&limit=500&consumer=ro-reader", emptySeq), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ro GET got %d: %s", rec.Code, rec.Body.String())
+	}
+	var roResp notify.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &roResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(roResp.Events) != 3 || roResp.NextCursor != fmt.Sprintf("%d:2", multiSeq) || roResp.HasMore {
+		t.Fatalf("unexpected ro response: %+v", roResp)
+	}
+	stCheck, _ := b.View(0)
+	if stCheck.Seq != stInit.Seq {
+		t.Fatalf("read-only GET mutated Book: seq %d -> %d", stInit.Seq, stCheck.Seq)
+	}
+
+	// 2. First GET (bootstrap) on --write initializes acked_cursor="0:0" and max_served_cursor=next_cursor.
+	s := newTestBridgeServer(b, "", "", true)
+	rec = doReq(s, http.MethodGet, "/api/factory-events?consumer=hilbert", testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap GET got %d: %s", rec.Code, rec.Body.String())
+	}
+	var bootResp notify.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &bootResp); err != nil {
+		t.Fatal(err)
+	}
+	wantBootCur := fmt.Sprintf("%d:2", multiSeq)
+	if bootResp.Cursor != "0:0" || bootResp.NextCursor != wantBootCur || len(bootResp.Events) != 0 || len(bootResp.RecentEvents) != 3 || bootResp.HasMore {
+		t.Fatalf("unexpected bootstrap resp: %+v", bootResp)
+	}
+	ds, ok := readDeliverySignal(t, b, "hilbert")
+	if !ok || ds.AckedCursor != "0:0" || ds.MaxServedCursor != wantBootCur || ds.UpdatedAt <= 0 || ds.LastError != "" || ds.LastErrorCursor != "" {
+		t.Fatalf("bootstrap delivery:hilbert mismatch: ok=%v ds=%+v", ok, ds)
+	}
+
+	// 3. First GET (non-bootstrap) on --write ALSO initializes acked_cursor="0:0" and max_served_cursor=next_cursor.
+	rec = doReq(s, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%d:0&limit=1&consumer=watcher", emptySeq), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first non-bootstrap GET got %d: %s", rec.Code, rec.Body.String())
+	}
+	var page1 notify.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &page1); err != nil {
+		t.Fatal(err)
+	}
+	wantCur0 := fmt.Sprintf("%d:0", multiSeq)
+	if len(page1.Events) != 1 || page1.NextCursor != wantCur0 || !page1.HasMore {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+	dsW, ok := readDeliverySignal(t, b, "watcher")
+	if !ok || dsW.AckedCursor != "0:0" || dsW.MaxServedCursor != wantCur0 {
+		t.Fatalf("first non-bootstrap delivery:watcher mismatch: ok=%v ds=%+v", ok, dsW)
+	}
+
+	// 4. ACK watcher at multiSeq:0, then subsequent GET advances max_served_cursor while preserving acked_cursor.
+	ackBody := []byte(fmt.Sprintf(`{"consumer":"watcher","cursor":%q}`, wantCur0))
+	if got := doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, ackBody, nil); got.Code != http.StatusOK {
+		t.Fatalf("ack watcher got %d: %s", got.Code, got.Body.String())
+	}
+	rec = doReq(s, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%s&limit=2&consumer=watcher", wantCur0), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page2 GET got %d: %s", rec.Code, rec.Body.String())
+	}
+	dsW, _ = readDeliverySignal(t, b, "watcher")
+	if dsW.AckedCursor != wantCur0 || dsW.MaxServedCursor != wantBootCur {
+		t.Fatalf("subsequent GET altered acked_cursor or failed to advance max_served: %+v", dsW)
+	}
+
+	// 5. Re-fetching an older page never regresses max_served_cursor and writes zero extra Book rows.
+	stBeforeReplay, _ := b.View(0)
+	rec = doReq(s, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%d:0&limit=1&consumer=watcher", emptySeq), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("older page GET got %d", rec.Code)
+	}
+	stAfterReplay, _ := b.View(0)
+	if stAfterReplay.Seq != stBeforeReplay.Seq {
+		t.Fatalf("non-advancing GET wrote extra Book tx: %d -> %d", stBeforeReplay.Seq, stAfterReplay.Seq)
+	}
+	dsW, _ = readDeliverySignal(t, b, "watcher")
+	if dsW.MaxServedCursor != wantBootCur || dsW.AckedCursor != wantCur0 {
+		t.Fatalf("older page GET regressed delivery state: %+v", dsW)
+	}
+
+	// 6. Omitted consumer defaults to "default".
+	if got := doReq(s, http.MethodGet, "/api/factory-events", testBearer, nil, nil); got.Code != http.StatusOK {
+		t.Fatalf("default consumer GET got %d: %s", got.Code, got.Body.String())
+	}
+	if dsDef, ok := readDeliverySignal(t, b, "default"); !ok || dsDef.AckedCursor != "0:0" {
+		t.Fatalf("expected delivery:default signal, got ok=%v ds=%+v", ok, dsDef)
+	}
+
+	// 7. ReadOnlyPath server serves events without opening writable or mutating book.db.
+	b.Close()
+	roFile := newTestBridgeServer(nil, path, "", false)
+	rec = doReq(roFile, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%d:0&consumer=file-ro", emptySeq), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ReadOnlyPath GET got %d: %s", rec.Code, rec.Body.String())
+	}
+	var fileResp notify.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &fileResp); err != nil || len(fileResp.Events) != 3 {
+		t.Fatalf("ReadOnlyPath resp err=%v events=%d", err, len(fileResp.Events))
+	}
+	stRo, _, err := ReadOnlyState(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := stRo.Signals[deliverySignalID("file-ro")]; exists {
+		t.Fatal("ReadOnlyPath GET mutated book.db with delivery:file-ro")
+	}
+}
+
+func TestFactoryEventsAckStrictValidationAndRestartPersistence(t *testing.T) {
+	b, path := openTestBook(t)
+	emptySeq, multiSeq := seedThreeEventTx(t, b)
+	s := newTestBridgeServer(b, "", "127.0.0.1:18741", true)
+
+	// Wrong method -> 405
+	if got := doReq(s, http.MethodGet, "/api/factory-events/ack", testBearer, nil, nil).Code; got != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/factory-events/ack got %d, want 405", got)
+	}
+
+	// Read-only server -> 403 {"error":"READ_ONLY"}
+	roServer := newTestBridgeServer(b, "", "127.0.0.1:18741", false)
+	roRec := doReq(roServer, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(`{"consumer":"hilbert","cursor":"0:0"}`), nil)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("RO ack got %d body=%s, want 403", roRec.Code, roRec.Body.String())
+	}
+	var roErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(roRec.Body.Bytes(), &roErr); err != nil || roErr.Error != "READ_ONLY" {
+		t.Fatalf("RO ack error=%q want READ_ONLY", roErr.Error)
+	}
+
+	// Strict JSON validation: unknown fields, bad content-type, reserved/bad consumer, bad cursor syntax.
+	if got := doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(`{"consumer":"hilbert","cursor":"0:0","extra":1}`), nil).Code; got != http.StatusBadRequest {
+		t.Fatalf("unknown field ack got %d, want 400", got)
+	}
+	if got := doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(`{"consumer":"hilbert","cursor":"0:0"}`), map[string]string{"Content-Type": "text/plain"}).Code; got != http.StatusUnsupportedMediaType {
+		t.Fatalf("bad content-type ack got %d, want 415", got)
+	}
+	for _, body := range []string{
+		`{"consumer":"webhook","cursor":"0:0"}`,
+		`{"consumer":"","cursor":"0:0"}`,
+		`{"consumer":"Bad_Consumer","cursor":"0:0"}`,
+		`{"cursor":"0:0"}`,
+	} {
+		rec := doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(body), nil)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_CONSUMER"`) {
+			t.Fatalf("body=%s got code=%d resp=%s, want 400 INVALID_CONSUMER", body, rec.Code, rec.Body.String())
+		}
+	}
+	for _, body := range []string{
+		`{"consumer":"hilbert","cursor":"0:1"}`,
+		`{"consumer":"hilbert","cursor":"bad"}`,
+		`{"consumer":"hilbert","cursor":"-1:0"}`,
+		`{"consumer":"hilbert","cursor":""}`,
+		`{"consumer":"hilbert"}`,
+	} {
+		rec := doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(body), nil)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_CURSOR"`) {
+			t.Fatalf("body=%s got code=%d resp=%s, want 400 INVALID_CURSOR", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// No-prior-signal bootstrap-only ACK:
+	// Current head is multiSeq with 3 events (0..2), so bootstrap cursor is multiSeq:2.
+	bootCur := fmt.Sprintf("%d:2", multiSeq)
+	nonBootCur := fmt.Sprintf("%d:0", multiSeq)
+	rec := doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"fresh","cursor":%q}`, nonBootCur)), nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_CURSOR"`) {
+		t.Fatalf("no-prior-signal non-bootstrap ack got %d %s, want 400 INVALID_CURSOR", rec.Code, rec.Body.String())
+	}
+	if _, exists := readDeliverySignal(t, b, "fresh"); exists {
+		t.Fatal("failed bootstrap-only ack should not create delivery:fresh")
+	}
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"fresh","cursor":%q}`, bootCur)), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("no-prior-signal bootstrap ack got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var ackResp struct {
+		OK          bool   `json:"ok"`
+		Consumer    string `json:"consumer"`
+		AckedCursor string `json:"acked_cursor"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ackResp); err != nil || !ackResp.OK || ackResp.Consumer != "fresh" || ackResp.AckedCursor != bootCur {
+		t.Fatalf("unexpected ack response: %s", rec.Body.String())
+	}
+	dsFresh, ok := readDeliverySignal(t, b, "fresh")
+	if !ok || dsFresh.AckedCursor != bootCur || dsFresh.MaxServedCursor != bootCur {
+		t.Fatalf("delivery:fresh mismatch: ok=%v ds=%+v", ok, dsFresh)
+	}
+
+	// Serve ONLY multiSeq:0 to consumer "hilbert" (limit=1) so max_served_cursor == multiSeq:0.
+	rec = doReq(s, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%d:0&limit=1&consumer=hilbert", emptySeq), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hilbert GET limit=1 got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Separate negative test 1: out-of-range idx (multiSeq:9 when tx has multiSeq:0..2) -> 400 INVALID_CURSOR.
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:9"}`, multiSeq)), nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_CURSOR"`) {
+		t.Fatalf("out-of-range idx ack got %d %s, want 400 INVALID_CURSOR", rec.Code, rec.Body.String())
+	}
+
+	// Separate negative test 2 (A4C-R1-02): syntactically valid, in-range-but-unserved cursor
+	// (multiSeq:2 exists in tx multiSeq, while max_served_cursor == multiSeq:0) -> 400 INVALID_CURSOR.
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:2"}`, multiSeq)), nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_CURSOR"`) {
+		t.Fatalf("valid-in-range-but-unserved ack got %d %s, want 400 INVALID_CURSOR", rec.Code, rec.Body.String())
+	}
+
+	// Valid ACK at served cursor multiSeq:0 succeeds.
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:0"}`, multiSeq)), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ack multiSeq:0 got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Serve remaining events multiSeq:1 and multiSeq:2, then ACK multiSeq:2.
+	rec = doReq(s, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%d:0&limit=5&consumer=hilbert", multiSeq), testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hilbert GET remaining got %d", rec.Code)
+	}
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:2"}`, multiSeq)), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ack multiSeq:2 got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Regression (< acked_cursor) rejected with 400 INVALID_CURSOR.
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:1"}`, multiSeq)), nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"INVALID_CURSOR"`) {
+		t.Fatalf("regression ack got %d %s, want 400 INVALID_CURSOR", rec.Code, rec.Body.String())
+	}
+
+	// Idempotent repeat (== acked_cursor) returns 200 without creating a new Book transaction.
+	stPreRepeat, _ := b.View(0)
+	rec = doReq(s, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:2"}`, multiSeq)), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("idempotent repeat ack got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	stPostRepeat, _ := b.View(0)
+	if stPostRepeat.Seq != stPreRepeat.Seq {
+		t.Fatalf("idempotent ack mutated Book: seq %d -> %d", stPreRepeat.Seq, stPostRepeat.Seq)
+	}
+
+	// Close and reopen Book to verify durable restart persistence of delivery:hilbert.
+	b.Close()
+	b2, err := book.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b2.Close()
+
+	s2 := newTestBridgeServer(b2, "", "127.0.0.1:18741", true)
+	dsReopened, ok := readDeliverySignal(t, b2, "hilbert")
+	if !ok || dsReopened.AckedCursor != bootCur || dsReopened.MaxServedCursor != bootCur {
+		t.Fatalf("reopened delivery:hilbert mismatch: ok=%v ds=%+v", ok, dsReopened)
+	}
+	// Regression still rejected after restart; idempotent repeat still 200.
+	if got := doReq(s2, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:0"}`, multiSeq)), nil); got.Code != http.StatusBadRequest {
+		t.Fatalf("post-restart regression got %d, want 400", got.Code)
+	}
+	if got := doReq(s2, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":"%d:2"}`, multiSeq)), nil); got.Code != http.StatusOK {
+		t.Fatalf("post-restart repeat got %d, want 200", got.Code)
+	}
+
+	// New event added after restart cannot be ACKed until served by GET.
+	if err := b2.Change(0, "post_restart_event", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T99", Project: "darkfactory", Title: "Post restart done", Role: "worker", Status: "done", SHA: strings.Repeat("d", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stNew, _ := b2.View(0)
+	newCur := fmt.Sprintf("%d:0", stNew.Seq)
+	if got := doReq(s2, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":%q}`, newCur)), nil); got.Code != http.StatusBadRequest {
+		t.Fatalf("unserved post-restart ack got %d, want 400", got.Code)
+	}
+	if got := doReq(s2, http.MethodGet, fmt.Sprintf("/api/factory-events?after=%s&consumer=hilbert", bootCur), testBearer, nil, nil); got.Code != http.StatusOK {
+		t.Fatalf("post-restart GET got %d: %s", got.Code, got.Body.String())
+	}
+	if got := doReq(s2, http.MethodPost, "/api/factory-events/ack", testBearer, []byte(fmt.Sprintf(`{"consumer":"hilbert","cursor":%q}`, newCur)), nil); got.Code != http.StatusOK {
+		t.Fatalf("served post-restart ack got %d: %s", got.Code, got.Body.String())
+	}
+}
+
+func TestValidateWebhookURLAndOptions(t *testing.T) {
+	for _, good := range []string{
+		"http://127.0.0.1:18749/hook",
+		"https://127.0.0.1:8443/events",
+		"http://127.0.0.1/hook",
+		"http://[::1]:18749/hook",
+		"https://[::1]/events",
+	} {
+		if _, err := ValidateWebhookURL(good); err != nil {
+			t.Errorf("expected %q valid, got %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		" http://127.0.0.1:18749/hook",
+		"http://localhost:18749/hook",
+		"http://127.0.0.2:18749/hook",
+		"http://0.0.0.0:18749/hook",
+		"http://[::]:18749/hook",
+		"http://169.254.169.254/latest/meta-data/",
+		"https://example.com/hook",
+		"http://user:pass@127.0.0.1:18749/hook",
+		"http://@127.0.0.1:18749/hook",
+		"ftp://127.0.0.1:18749/hook",
+		"http:///hook",
+		"http://127.0.0.1:/hook",
+		"http://127.0.0.1:0/hook",
+		"http://127.0.0.1:65536/hook",
+		"http://127.0.0.1:018749/hook",
+		"http://[::1%25lo]:18749/hook",
+		"http://[0:0:0:0:0:0:0:1]:18749/hook",
+	} {
+		if _, err := ValidateWebhookURL(bad); err == nil {
+			t.Errorf("expected %q invalid", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	goodTok := filepath.Join(dir, "wh.token")
+	if err := os.WriteFile(goodTok, []byte("webhook_bearer_secret_012345\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badPermTok := filepath.Join(dir, "wh-world.token")
+	if err := os.WriteFile(badPermTok, []byte("webhook_bearer_secret_012345\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// --notify-webhook without --write MUST fail closed.
+	if _, err := ValidateWebhookOptions(false, "http://127.0.0.1:18749/hook", ""); err == nil {
+		t.Fatal("accepted --notify-webhook without --write")
+	}
+	// --notify-webhook-token-file without --notify-webhook MUST fail closed.
+	if _, err := ValidateWebhookOptions(true, "", goodTok); err == nil {
+		t.Fatal("accepted --notify-webhook-token-file without --notify-webhook")
+	}
+	// Bad URL with --write MUST fail closed.
+	if _, err := ValidateWebhookOptions(true, "http://localhost:18749/hook", ""); err == nil {
+		t.Fatal("accepted localhost webhook URL")
+	}
+	// Bad token file perms MUST fail closed.
+	if _, err := ValidateWebhookOptions(true, "http://127.0.0.1:18749/hook", badPermTok); err == nil {
+		t.Fatal("accepted 0644 webhook token file")
+	}
+	// Valid combo succeeds and returns trimmed token.
+	gotTok, err := ValidateWebhookOptions(true, "http://127.0.0.1:18749/hook", goodTok)
+	if err != nil || gotTok != "webhook_bearer_secret_012345" {
+		t.Fatalf("valid ValidateWebhookOptions = (%q, %v)", gotTok, err)
+	}
+}
+
+func TestWebhookPumpLifecycleOrderingAuthAndRestartDedup(t *testing.T) {
+	b, path := openTestBook(t)
+	_, histSeq := seedThreeEventTx(t, b)
+	wantBootstrap := fmt.Sprintf("%d:2", histSeq)
+
+	const whAuthVal = "wh_rfc6750_auth_val_987654321"
+	type receivedCall struct {
+		Auth        string
+		ContentType string
+		CursorHdr   string
+		IdempHdr    string
+		Event       notify.Event
+	}
+	var mu sync.Mutex
+	var received []receivedCall
+	deliveredCh := make(chan string, 16)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var ev notify.Event
+		if err := json.Unmarshal(body, &ev); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, receivedCall{
+			Auth:        r.Header.Get("Authorization"),
+			ContentType: r.Header.Get("Content-Type"),
+			CursorHdr:   r.Header.Get("X-Darkfactory-Cursor"),
+			IdempHdr:    r.Header.Get("Idempotency-Key"),
+			Event:       ev,
+		})
+		mu.Unlock()
+		deliveredCh <- ev.Cursor
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	pump, err := NewWebhookPump(WebhookConfig{
+		Book:         b,
+		URL:          ts.URL + "/hook",
+		AuthValue:    whAuthVal,
+		PollInterval: 15 * time.Millisecond,
+		Sleep:        func(context.Context, time.Duration) error { return nil },
+		Log:          func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pump.Run(ctx)
+	}()
+
+	// Wait for t=0 bootstrap to persist delivery:webhook without replaying history.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ds, ok := readDeliverySignal(t, b, notify.ReservedWebhookConsumer); ok && ds.AckedCursor == wantBootstrap {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	dsInit, ok := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if !ok || dsInit.AckedCursor != wantBootstrap || dsInit.MaxServedCursor != wantBootstrap {
+		cancel()
+		<-done
+		t.Fatalf("webhook bootstrap state mismatch: ok=%v ds=%+v want=%s", ok, dsInit, wantBootstrap)
+	}
+	mu.Lock()
+	initialCount := len(received)
+	mu.Unlock()
+	if initialCount != 0 {
+		cancel()
+		<-done
+		t.Fatalf("webhook replayed %d historical events on first startup", initialCount)
+	}
+
+	// External polling consumer remains completely isolated from delivery:webhook.
+	srv := newTestBridgeServer(b, "", "", true)
+	if rec := doReq(srv, http.MethodGet, "/api/factory-events?consumer=hilbert", testBearer, nil, nil); rec.Code != http.StatusOK {
+		cancel()
+		<-done
+		t.Fatalf("hilbert poll got %d", rec.Code)
+	}
+
+	// Write 3 new events in one tx + 1 event in another tx (4 total).
+	var batchSeq, singleSeq int
+	if err := b.Change(0, "batch_new", func(x *book.Tx) error {
+		batchSeq = x.Seq + 1
+		x.Put(book.Task{ID: "T20", Project: "autoresearcher", Title: "Done 1", Role: "worker", Status: "done", SHA: strings.Repeat("1", 40)})
+		x.Put(book.Task{ID: "T21", Project: "darkfactory", Title: "Failed 2", Role: "worker", Status: "failed", Feedback: "L1 failed"})
+		x.Put(book.Task{ID: "T22", Project: "mo-grader", Title: "FT 3", Role: "worker", Status: "queued", FastTrack: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "single_new", func(x *book.Tx) error {
+		singleSeq = x.Seq + 1
+		x.Put(book.Task{ID: "T23", Project: "darkfactory", Title: "Done 4", Role: "worker", Status: "done", SHA: strings.Repeat("2", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wantOrder := []string{
+		fmt.Sprintf("%d:0", batchSeq),
+		fmt.Sprintf("%d:1", batchSeq),
+		fmt.Sprintf("%d:2", batchSeq),
+		fmt.Sprintf("%d:0", singleSeq),
+	}
+	var gotOrder []string
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for len(gotOrder) < len(wantOrder) {
+		select {
+		case c := <-deliveredCh:
+			gotOrder = append(gotOrder, c)
+		case <-timer.C:
+			cancel()
+			<-done
+			t.Fatalf("timed out waiting for webhook deliveries: got %v want %v", gotOrder, wantOrder)
+		}
+	}
+
+	// Wait for durable delivery:webhook persistence of the final cursor before stopping pump.
+	ackDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(ackDeadline) {
+		if ds, ok := readDeliverySignal(t, b, notify.ReservedWebhookConsumer); ok && ds.AckedCursor == wantOrder[3] {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Stop pump cleanly and verify delivery headers, ordering, auth, and isolation.
+	cancel()
+	<-done
+
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("webhook delivery order=%v want=%v", gotOrder, wantOrder)
+	}
+	mu.Lock()
+	calls := slices.Clone(received)
+	mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 webhook POSTs, got %d", len(calls))
+	}
+	for i, c := range calls {
+		if c.Auth != "Bearer"+" "+whAuthVal {
+			t.Errorf("call %d auth=%q want RFC6750 Bearer", i, c.Auth)
+		}
+		if c.ContentType != "application/json" {
+			t.Errorf("call %d content-type=%q", i, c.ContentType)
+		}
+		if c.CursorHdr != wantOrder[i] || c.IdempHdr != wantOrder[i] || c.Event.Cursor != wantOrder[i] {
+			t.Errorf("call %d cursor mismatch: hdr=%q idemp=%q body=%q want=%q", i, c.CursorHdr, c.IdempHdr, c.Event.Cursor, wantOrder[i])
+		}
+	}
+	dsDone, ok := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if !ok || dsDone.AckedCursor != wantOrder[3] || dsDone.MaxServedCursor != wantOrder[3] {
+		t.Fatalf("delivery:webhook final mismatch: ok=%v ds=%+v", ok, dsDone)
+	}
+	dsHilbert, ok := readDeliverySignal(t, b, "hilbert")
+	if !ok || dsHilbert.AckedCursor != "0:0" {
+		t.Fatalf("webhook pump unexpectedly mutated delivery:hilbert: %+v", dsHilbert)
+	}
+
+	// Restart dedup: close and reopen Book, run a fresh pump, assert zero duplicate deliveries.
+	b.Close()
+	b2, err := book.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b2.Close()
+
+	pump2, err := NewWebhookPump(WebhookConfig{
+		Book:      b2,
+		URL:       ts.URL + "/hook",
+		AuthValue: whAuthVal,
+		Sleep:     func(context.Context, time.Duration) error { return nil },
+		Log:       func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pump2.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	afterRestartCount := len(received)
+	mu.Unlock()
+	if afterRestartCount != 4 {
+		t.Fatalf("restart replayed events: total=%d want 4", afterRestartCount)
+	}
+
+	// Adding 1 new event after restart delivers strictly that 1 event.
+	if err := b2.Change(0, "after_restart", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T24", Project: "darkfactory", Title: "Post restart 5", Role: "worker", Status: "done", SHA: strings.Repeat("3", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pump2.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	finalCount := len(received)
+	mu.Unlock()
+	if finalCount != 5 {
+		t.Fatalf("expected 5 total deliveries after post-restart event, got %d", finalCount)
+	}
+}
+
+func TestWebhookPumpRetriableBackoffAndExhaustion(t *testing.T) {
+	b, _ := openTestBook(t)
+	seedProjects(t, b)
+
+	var attempts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n <= 5 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	var sleeps []time.Duration
+	pump, err := NewWebhookPump(WebhookConfig{
+		Book: b,
+		URL:  ts.URL + "/hook",
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+		Log: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootstrap at t=0.
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	dsInit, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+
+	// Emit 1 event.
+	if err := b.Change(0, "ev_retry", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T30", Project: "darkfactory", Title: "Retry test", Role: "worker", Status: "done", SHA: strings.Repeat("e", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stEv, _ := b.View(0)
+	evCur := fmt.Sprintf("%d:0", stEv.Seq)
+
+	// Cycle 1: 503 for all 5 attempts -> sleeps 1s, 2s, 4s, 8s, acked_cursor UNCHANGED.
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := attempts.Load(); got != 5 {
+		t.Fatalf("cycle 1 attempts=%d want 5", got)
+	}
+	wantSleeps := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+	if !slices.Equal(sleeps, wantSleeps) {
+		t.Fatalf("cycle 1 backoff sleeps=%v want=%v", sleeps, wantSleeps)
+	}
+	dsAfterFail, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if dsAfterFail.AckedCursor != dsInit.AckedCursor {
+		t.Fatalf("exhaustion advanced acked_cursor: %q -> %q", dsInit.AckedCursor, dsAfterFail.AckedCursor)
+	}
+
+	// Cycle 2: resumes at same event, succeeds on attempt 6 (1st attempt of cycle 2), advances cursor.
+	sleeps = nil
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := attempts.Load(); got != 6 || len(sleeps) != 0 {
+		t.Fatalf("cycle 2 attempts=%d sleeps=%v, want 6 attempts and 0 sleeps", got, sleeps)
+	}
+	dsAfterOK, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if dsAfterOK.AckedCursor != evCur || dsAfterOK.MaxServedCursor != evCur {
+		t.Fatalf("cycle 2 failed to advance delivery:webhook: %+v want %s", dsAfterOK, evCur)
+	}
+
+	// Verify 429 Too Many Requests and per-request timeout are retriable.
+	var retry429 atomic.Int32
+	ts429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := retry429.Add(1)
+		switch n {
+		case 1:
+			w.WriteHeader(http.StatusTooManyRequests)
+		case 2:
+			time.Sleep(120 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer ts429.Close()
+
+	sleeps = nil
+	pump429, err := NewWebhookPump(WebhookConfig{
+		Book:    b,
+		URL:     ts429.URL + "/hook",
+		Timeout: 40 * time.Millisecond,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+		Log: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "ev_429", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T31", Project: "darkfactory", Title: "429 and timeout retry", Role: "worker", Status: "done", SHA: strings.Repeat("f", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st429, _ := b.View(0)
+	cur429 := fmt.Sprintf("%d:0", st429.Seq)
+	if err := pump429.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if retry429.Load() != 3 {
+		t.Fatalf("429+timeout attempts=%d want 3", retry429.Load())
+	}
+	if !slices.Equal(sleeps, []time.Duration{1 * time.Second, 2 * time.Second}) {
+		t.Fatalf("429+timeout sleeps=%v want [1s 2s]", sleeps)
+	}
+	ds429, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if ds429.AckedCursor != cur429 {
+		t.Fatalf("429+timeout acked_cursor=%q want %q", ds429.AckedCursor, cur429)
+	}
+
+	// Verify network error (connection refused on closed loopback port) is retriable:
+	// executes 5 total attempts with 1s/2s/4s/8s sleeps and leaves acked_cursor unchanged.
+	closedTS := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedTS.URL + "/hook"
+	closedTS.Close()
+
+	sleeps = nil
+	pumpNetErr, err := NewWebhookPump(WebhookConfig{
+		Book: b,
+		URL:  closedURL,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+		Log: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "ev_net_err", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T32", Project: "darkfactory", Title: "Network error retry", Role: "worker", Status: "done", SHA: strings.Repeat("9", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pumpNetErr.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sleeps, wantSleeps) {
+		t.Fatalf("network error sleeps=%v want=%v", sleeps, wantSleeps)
+	}
+	dsNetErr, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if dsNetErr.AckedCursor != cur429 {
+		t.Fatalf("network error exhaustion advanced acked_cursor: %q (want %q)", dsNetErr.AckedCursor, cur429)
+	}
+
+	// Verify backoff cap at 30s.
+	pumpCap, err := NewWebhookPump(WebhookConfig{
+		Book:        b,
+		URL:         ts.URL + "/hook",
+		BaseBackoff: 10 * time.Second,
+		MaxBackoff:  30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pumpCap.backoffForAttempt(4); got != 30*time.Second {
+		t.Fatalf("backoff cap=%v want 30s", got)
+	}
+}
+
+func TestWebhookPumpPermanentErrorsAndRedirectSSRFRefusal(t *testing.T) {
+	b, _ := openTestBook(t)
+	seedProjects(t, b)
+
+	const whNoLogVal = "wh_never_log_this_val_999"
+	var redirectTargetHit atomic.Int32
+	var receivedCursors []string
+	var mu sync.Mutex
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect-target" {
+			redirectTargetHit.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		cur := r.Header.Get("X-Darkfactory-Cursor")
+		mu.Lock()
+		receivedCursors = append(receivedCursors, cur)
+		idx := len(receivedCursors)
+		mu.Unlock()
+		switch idx {
+		case 1:
+			// 3xx redirect to external metadata IP (SSRF vector) -> MUST be denied by CheckRedirect with 0 retries.
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		case 2:
+			// Following event succeeds (proves no head-of-line blocking).
+			w.WriteHeader(http.StatusOK)
+		case 3:
+			// 3xx redirect even to loopback target -> MUST also be denied by CheckRedirect with 0 retries.
+			http.Redirect(w, r, "/redirect-target", http.StatusTemporaryRedirect)
+		case 4:
+			// Permanent 4xx -> MUST NOT retry, records HTTP_400 and advances cursor.
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer ts.Close()
+
+	var logs []string
+	var sleepCalls int
+	pump, err := NewWebhookPump(WebhookConfig{
+		Book:      b,
+		URL:       ts.URL + "/hook",
+		AuthValue: whNoLogVal,
+		Sleep: func(context.Context, time.Duration) error {
+			sleepCalls++
+			return nil
+		},
+		Log: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootstrap at t=0.
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Event 1 (redirect) + Event 2 (200 OK).
+	if err := b.Change(0, "ev_redirect", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T40", Project: "autoresearcher", Title: "Trigger 302", Role: "worker", Status: "done", SHA: strings.Repeat("1", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st1, _ := b.View(0)
+	cur1 := fmt.Sprintf("%d:0", st1.Seq)
+
+	if err := b.Change(0, "ev_ok_after_redirect", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T41", Project: "darkfactory", Title: "OK after 302", Role: "worker", Status: "done", SHA: strings.Repeat("2", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st2, _ := b.View(0)
+	cur2 := fmt.Sprintf("%d:0", st2.Seq)
+
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if redirectTargetHit.Load() != 0 {
+		t.Fatal("webhook followed 3xx redirect!")
+	}
+	if sleepCalls != 0 {
+		t.Fatalf("permanent 3xx triggered %d retry sleeps, want 0", sleepCalls)
+	}
+	dsAfterRedirect, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if dsAfterRedirect.AckedCursor != cur2 || dsAfterRedirect.MaxServedCursor != cur2 {
+		t.Fatalf("expected advance past 302 to %s, got %+v", cur2, dsAfterRedirect)
+	}
+	if dsAfterRedirect.LastErrorCursor != cur1 || dsAfterRedirect.LastError != "REDIRECT_DENIED" {
+		t.Fatalf("expected REDIRECT_DENIED at %s, got %+v", cur1, dsAfterRedirect)
+	}
+
+	// Re-running Step MUST NOT re-retry event 1.
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	afterStep2 := len(receivedCursors)
+	mu.Unlock()
+	if afterStep2 != 2 {
+		t.Fatalf("3xx event was re-retried on subsequent poll: count=%d", afterStep2)
+	}
+
+	// Event 3 (loopback 307 redirect) + Event 4 (400 Bad Request) + Event 5 (204 No Content).
+	if err := b.Change(0, "ev_307", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T42a", Project: "autoresearcher", Title: "Trigger 307", Role: "worker", Status: "done", SHA: strings.Repeat("6", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st307, _ := b.View(0)
+	cur307 := fmt.Sprintf("%d:0", st307.Seq)
+
+	if err := b.Change(0, "ev_400", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T42", Project: "darkfactory", Title: "Trigger 400", Role: "worker", Status: "done", SHA: strings.Repeat("3", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st3, _ := b.View(0)
+	cur3 := fmt.Sprintf("%d:0", st3.Seq)
+
+	if err := b.Change(0, "ev_ok_after_400", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T43", Project: "mo-grader", Title: "OK after 400", Role: "worker", Status: "done", SHA: strings.Repeat("4", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st4, _ := b.View(0)
+	cur4 := fmt.Sprintf("%d:0", st4.Seq)
+
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if redirectTargetHit.Load() != 0 {
+		t.Fatal("webhook followed loopback 307 redirect!")
+	}
+	if sleepCalls != 0 {
+		t.Fatalf("permanent 307/400 triggered %d retry sleeps, want 0", sleepCalls)
+	}
+	dsAfter400, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if dsAfter400.AckedCursor != cur4 || dsAfter400.MaxServedCursor != cur4 {
+		t.Fatalf("expected advance past 400 to %s, got %+v", cur4, dsAfter400)
+	}
+	if dsAfter400.LastErrorCursor != cur3 || dsAfter400.LastError != "HTTP_400" {
+		t.Fatalf("expected HTTP_400 at %s, got %+v", cur3, dsAfter400)
+	}
+
+	// Re-running Step MUST NOT re-retry event 3 or 4.
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	finalReceived := slices.Clone(receivedCursors)
+	mu.Unlock()
+	if !slices.Equal(finalReceived, []string{cur1, cur2, cur307, cur3, cur4}) {
+		t.Fatalf("unexpected received cursors=%v want=[%s %s %s %s %s]", finalReceived, cur1, cur2, cur307, cur3, cur4)
+	}
+
+	// Verify logs are sanitized and never leak the auth credential.
+	for _, line := range logs {
+		if strings.Contains(line, whNoLogVal) || book.Sensitive(line) {
+			t.Fatalf("webhook log leaked sensitive data: %q", line)
+		}
+	}
+}
+
+func TestWebhookPumpEmptyBookInitDeliversSubsequentEvents(t *testing.T) {
+	b, _ := openTestBook(t)
+
+	var delivered []string
+	var mu sync.Mutex
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		delivered = append(delivered, r.Header.Get("X-Darkfactory-Cursor"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	pump, err := NewWebhookPump(WebhookConfig{
+		Book:  b,
+		URL:   ts.URL + "/hook",
+		Sleep: func(context.Context, time.Duration) error { return nil },
+		Log:   func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First startup on completely empty Book (head_seq == 0) initializes acked_cursor="0:0".
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ds, ok := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if !ok || ds.AckedCursor != "0:0" || ds.MaxServedCursor != "0:0" {
+		t.Fatalf("empty book webhook init mismatch: ok=%v ds=%+v", ok, ds)
+	}
+
+	// Subsequent event at seq >= 2 MUST be delivered cleanly (not stuck in bootstrap mode).
+	if err := b.Change(0, "first_event", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 1})
+		x.Put(book.Task{ID: "T50", Project: "darkfactory", Title: "After empty init", Role: "worker", Status: "done", SHA: strings.Repeat("5", 40)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := b.View(0)
+	wantCur := fmt.Sprintf("%d:0", st.Seq)
+
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := slices.Clone(delivered)
+	mu.Unlock()
+	if !slices.Equal(got, []string{wantCur}) {
+		t.Fatalf("empty book subsequent delivery=%v want=[%s]", got, wantCur)
+	}
+	dsAfter, _ := readDeliverySignal(t, b, notify.ReservedWebhookConsumer)
+	if dsAfter.AckedCursor != wantCur || dsAfter.MaxServedCursor != wantCur {
+		t.Fatalf("delivery:webhook after empty init delivery=%+v want %s", dsAfter, wantCur)
 	}
 }

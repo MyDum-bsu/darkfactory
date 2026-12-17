@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string) error {
   dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]
   dfc serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
-  dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]
+  dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   dfc hygiene-check --repo DIR [--range BASE..HEAD] [--worktree-delta] [--full-tree --allow-baseline-file PATH] [--json]
   dfc snapshot (--demo | --book DB)
@@ -125,6 +125,8 @@ From the assigned Herdr worktree
 	db := f.String("book", "", "private database")
 	addr := f.String("addr", "", "loopback")
 	tokenFile := f.String("token-file", "", "0600 bearer token file")
+	notifyWebhook := f.String("notify-webhook", "", "loopback webhook URL for factory event delivery")
+	notifyWebhookTokenFile := f.String("notify-webhook-token-file", "", "0600 RFC 6750 auth file for webhook delivery")
 	meterKeysFile := f.String("meter-keys-file", "", "0600 JSON/env machine HMAC keys file")
 	seed := f.Bool("demo", false, "temporary demo")
 	write := f.Bool("write", false, "explicit authority")
@@ -149,6 +151,9 @@ From the assigned Herdr worktree
 	if *tokenFile != "" && args[0] != "bridge" {
 		return fault.New("CLI_MODE", "Use --token-file only with dfc bridge")
 	}
+	if (*notifyWebhook != "" || *notifyWebhookTokenFile != "") && args[0] != "bridge" {
+		return fault.New("CLI_MODE", "Use --notify-webhook and --notify-webhook-token-file only with dfc bridge")
+	}
 	if *meterKeysFile != "" && args[0] != "serve" {
 		return fault.New("CLI_MODE", "Use --meter-keys-file only with dfc serve")
 	}
@@ -157,7 +162,7 @@ From the assigned Herdr worktree
 	}
 	if args[0] == "bridge" {
 		if *db == "" || *tokenFile == "" || *seed || *fleetMode || *asJSON || *mini || *dry || *board || *config != "" || *project != "" || *text != "" || *outcome != "" {
-			return fault.New("BRIDGE_FLAGS", "Use dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write]")
+			return fault.New("BRIDGE_FLAGS", "Use dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]")
 		}
 		listenAddr := *addr
 		if listenAddr == "" {
@@ -170,7 +175,12 @@ From the assigned Herdr worktree
 		if err != nil {
 			return err
 		}
+		webhookTok, err := bridge.ValidateWebhookOptions(*write, *notifyWebhook, *notifyWebhookTokenFile)
+		if err != nil {
+			return err
+		}
 		app := bridge.Server{Token: tok, Host: listenAddr, Write: *write, AuthProbe: telemetry.ProbeLocalAuth, MemProbe: telemetry.Memory}
+		var pump *bridge.WebhookPump
 		if *write {
 			liveBook, err := book.Open(*db)
 			if err != nil {
@@ -178,6 +188,16 @@ From the assigned Herdr worktree
 			}
 			defer liveBook.Close()
 			app.Book = liveBook
+			if *notifyWebhook != "" {
+				pump, err = bridge.NewWebhookPump(bridge.WebhookConfig{
+					Book:      liveBook,
+					URL:       *notifyWebhook,
+					AuthValue: webhookTok,
+				})
+				if err != nil {
+					return err
+				}
+			}
 		} else {
 			if _, _, err := bridge.ReadOnlyState(ctx, *db); err != nil {
 				return err
@@ -188,6 +208,21 @@ From the assigned Herdr worktree
 		if err != nil {
 			return fault.Wrap("BRIDGE_LISTEN", "Check loopback address and port availability", err)
 		}
+		pumpCtx, pumpCancel := context.WithCancel(ctx)
+		var pumpDone chan struct{}
+		if pump != nil {
+			pumpDone = make(chan struct{})
+			go func() {
+				defer close(pumpDone)
+				pump.Run(pumpCtx)
+			}()
+		}
+		defer func() {
+			pumpCancel()
+			if pumpDone != nil {
+				<-pumpDone
+			}
+		}()
 		srv := http.Server{
 			Handler:           app,
 			ReadHeaderTimeout: 4 * time.Second,
