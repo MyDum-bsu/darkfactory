@@ -10,12 +10,12 @@ Replace the remaining active GitHub owner references `MyDum-bsu` -> `amidrent` a
 1. `ops/cloud-build/setup-triggers.mjs` (line 47: `github: { owner: 'MyDum-bsu', ... }` -> `owner: 'amidrent'`).
 2. `ops/cloud-build/setup-triggers.test.mjs` (line 16: `assert.deepEqual(trigger.github, { owner: 'MyDum-bsu', ... })` -> `owner: 'amidrent'`).
 3. `cloudbuild.yaml` (line 1 comment: `MyDum-bsu/darkfactory` -> `amidrent/darkfactory`).
-4. `docs/ARCHITECTURE.md` (line 82: `git@github.com:MyDum-bsu/<repo>` -> `git@github.com:amidrent/<repo>`).
+4. `docs/ARCHITECTURE.md` (line 82: GitHub SSH remote pattern for `MyDum-bsu/<repo>` -> `amidrent/<repo>`).
 5. `docs/DARKFACTORY_V3_LIVE_OPS_ADDENDUM.md` (line 27: `MyDum-bsu/armwrestling-world-model` -> `amidrent/armwrestling-world-model`).
 6. `docs/cloud-build-ci.md` (line 10: `MyDum-bsu/Optimization` -> `amidrent/Optimization`).
 
 ### Explicit Exclusions (MUST NOT BE MODIFIED)
-- `ops/df-auto-promote.test.mjs:146` (`'git@github.com:MyDum-bsu/darkfactory.git'` is an intentional negative regression test verifying the old owner remote is rejected).
+- `ops/df-auto-promote.test.mjs:146` (the intentional negative regression test fixture asserting the legacy `MyDum-bsu/darkfactory.git` SSH remote is rejected).
 - Any Tailscale login string (`MyDum-bsu@github`, `serve.env`, `--allowed-login`) or personal email address.
 - `ops/cloud-build/cloudbuild-template.yaml` and `TEMPLATE_SHA256` (untouched).
 
