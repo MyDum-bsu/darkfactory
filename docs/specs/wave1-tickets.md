@@ -269,15 +269,15 @@ Every row below is verified 1:1 against the exact `Depends on:` field of its tic
 - **Type:** Single-repo worktree ticket (`darkfactory`, via full `dfc` Stage 3–5 — 4 primary source files)
 - **Depends on:** `W1-03-ops`
 - **Allowed Paths:** `v3/internal/scorecard/`, `v3/internal/api/server.go`, `v3/internal/api/server_test.go`, `v3/cmd/df3/scorecard.go`, `v3/cmd/df3/main.go`
-- **Scope:** Implement `v3/internal/scorecard` using `TokensKnown`/`CostKnown`, exact `Verdict == "DONE"` Attempt-1 authorship, `unattributed` bucket, latest terminal transition, cross-window attribution, `accepted_in_book` vs `intermediate_workers_done` vs `published`, non-punitive critic/spec_critic/arbiter rates, `summary_24h`/`summary_7d`; add read-only `dfc scorecard` and `GET /api/scorecard?window=24h|7d|30d|all`.
-- **L1 & Pre-Merge Gate:** Project `l1_cmd` with golden fixtures for every edge case above.
+- **Scope:** Implement `v3/internal/scorecard` per §2.5 (`TokensKnown`/`CostKnown` null vs measured zero vs partial-known counts `known_token_runs`/`known_cost_runs`/`total_runs`, exact `Verdict == "DONE"` Attempt-1 authorship, `unattributed` bucket, terminal `stopped` + `stopped_rate`, latest terminal transition, cross-window attribution, `accepted_in_book` vs `intermediate_workers_done` vs `published`, non-punitive critic/spec_critic/arbiter rates, canonical response JSON `{window, at_ms, from_ms, summary, summary_24h, summary_7d, models}` with default `7d`, `all` `from_ms=0`, HTTP `400 INVALID_WINDOW`); add read-only `dfc scorecard [--book DB] [--window 24h|7d|30d|all] [--json]` and `GET /api/scorecard?window=24h|7d|30d|all`.
+- **L1 & Pre-Merge Gate:** Project `l1_cmd` with golden fixtures for every edge case above (including `stopped`, partial telemetry, `all`, omitted/invalid `window`).
 - **Pre-Release DoD:** L1 + parallel `5A + 5B` `book.Proof` + local `main` `ff-only` promote.
 
 ### `W1-04b` · Web Scorecard Tab, `"Darkfactory"` Branding & Playwright E2E
 - **Type:** Single-repo worktree ticket (`darkfactory`, via full `dfc` Stage 3–5)
 - **Depends on:** `W1-04a`
 - **Allowed Paths:** `v3/web/src/`, `v3/web/checks/`, `v3/web/tests/`, `v3/web/e2e/visual.spec.tsx`
-- **Scope:** Add Web Scorecard tab displaying measured vs `"unmetered subscription"` clearly; update user-facing Web titles (`v3/web/src/main.tsx:1304` -> `"Порядок планировщика Darkfactory"`) AND `v3/web/e2e/visual.spec.tsx:219` together.
+- **Scope:** Add Web Scorecard tab consuming the canonical §2.5 `GET /api/scorecard` JSON schema (`summary`, `summary_24h`, `summary_7d`, `models`, `known_token_runs`/`known_cost_runs`) displaying measured vs partial vs `"unmetered subscription"` clearly; update user-facing Web titles (`v3/web/src/main.tsx:1304` -> `"Порядок планировщика Darkfactory"`) AND `v3/web/e2e/visual.spec.tsx:219` together.
 - **L1 & Pre-Merge Gate:** Project `l1_cmd` AND mandatory candidate-SHA pre-merge gate `cd v3/web && npx --no-install tsc --noEmit && node --test checks/*.test.mjs && npm test && npm run e2e` on exact SHA `S`.
 - **Pre-Release DoD:** L1 + Web TS/Vitest/Playwright E2E receipt + parallel `5A + 5B` `book.Proof` + local `main` `ff-only` promote.
 
@@ -285,16 +285,16 @@ Every row below is verified 1:1 against the exact `Depends on:` field of its tic
 - **Type:** Single-repo worktree ticket (`darkfactory`, via full `dfc` Stage 3–5 — 3 primary source files)
 - **Depends on:** `W1-04b`
 - **Allowed Paths:** `v3/internal/book/events.go`, `v3/internal/book/events_test.go`, `v3/internal/notify/`, `v3/internal/api/server.go`, `v3/internal/api/server_test.go`
-- **Scope:** Implement `Book.EventsSince` with SHA-256 chain validation + composite `seq:idx` cursor + clean empty-transaction `<head_seq>:0` bootstrap; `v3/internal/notify` sanitized projection; scrub `ReportRelPath`/`LogSource` from `SpecReviews` in `/api/state`; add `GET /api/factory-events?after=SEQ:IDX&limit=50` + `recent_events` on `df3-live-serve` (keeping SSE `GET /api/events` untouched).
-- **L1 & Pre-Merge Gate:** Project `l1_cmd` AND mandatory candidate-SHA pre-merge gate `cd v3 && make build && make smoke` (proving untouched SSE `/api/events` and `limit=1` across 3-event single commit).
+- **Scope:** Implement `Book.EventsSince` verifying full SHA-256 chain from genesis `seq=1` to `head_seq` + composite `seq:idx` cursor + clean empty-transaction `<head_seq>:0` bootstrap; `v3/internal/notify` deterministic fact-to-event mapping, precedence (`task_failed` > `rework_limit` > `red_stop` > `task_waiting_owner`), deterministic `(project, kind_rank, entity_id)` intra-transaction ordering, and canonical `book.Sensitive`-scrubbed event schema; scrub `ReportRelPath`/`LogSource` from `SpecReviews` in `/api/state`; add `GET /api/factory-events?after=SEQ:IDX&limit=50[&consumer=ID]` returning canonical `{cursor, next_cursor, head_seq, has_more, events, recent_events}` (`<=64 KiB` event-boundary cap) on `df3-live-serve` (keeping SSE `GET /api/events` untouched).
+- **L1 & Pre-Merge Gate:** Project `l1_cmd` AND mandatory candidate-SHA pre-merge gate `cd v3 && make build && make smoke` (proving untouched SSE `/api/events`, genesis-to-head tamper rejection, multi-fact precedence/ordering, and `limit=1` across 3-event single commit).
 - **Pre-Release DoD:** L1 + `make smoke` receipt + parallel `5A + 5B` `book.Proof` + local `main` `ff-only` promote.
 
 ### `W1-05b` · Hilbert Bridge Strict `seq:idx` ACK & Loopback Webhook
 - **Type:** Single-repo worktree ticket (`darkfactory`, via full `dfc` Stage 3–5 — 2 primary source files) · **`SecurityAudit: true` (`D-88`: non-OpenAI across ALL stages/roles)**
 - **Depends on:** `W1-05a`
 - **Allowed Paths:** `v3/internal/bridge/bridge.go`, `v3/internal/bridge/bridge_test.go`, `v3/cmd/df3/main.go`
-- **Scope:** Add `GET /api/factory-events` + `POST /api/factory-events/ack` validating `seq <= head`, `idx` within `projected(seq)`, and `cursor <= delivered_range` (`400 INVALID_CURSOR` on invalid `idx`/`101:9`, `403` on RO bridge); add optional loopback-only `--notify-webhook URL` (`127.0.0.1`/`[::1]`, HTTP redirects denied, 5s timeout, bounded backoff, optional `0600` token-based auth header file).
-- **L1 & Pre-Merge Gate:** Project `l1_cmd` covering invalid `idx`, RO `403`, disconnect/restart dedup, and SSRF redirect denial.
+- **Scope:** Add `GET /api/factory-events[?after=SEQ:IDX&limit=50&consumer=ID]` (durably advancing `delivery:<consumer>.max_served_cursor` in `book.db` when `--write`) + `POST /api/factory-events/ack` accepting strict JSON `{"consumer":"<id>","cursor":"<SEQ:IDX>"}` and validating `consumer` (`^[a-z0-9][a-z0-9._-]{0,63}$`), `seq <= head`, `idx` within `projected(seq)`, monotonic `acked_cursor <= cursor <= max_served_cursor[consumer]` (persisted in `book.Signal` `delivery:<consumer>` across restarts; `400 INVALID_CURSOR` on regression/unserved/skipped `101:9`, idempotent `200` on equal repeat, `403 READ_ONLY` on RO bridge); add optional loopback-only `--notify-webhook URL` (`127.0.0.1`/`[::1]`, HTTP redirects denied, 5s timeout, bounded backoff, optional `0600` token auth file, durable `delivery:webhook` dedup).
+- **L1 & Pre-Merge Gate:** Project `l1_cmd` covering invalid `idx`, regression, unserved future cursor, RO `403`, durable `delivery:<consumer>` across bridge restart, webhook disconnect/restart dedup, and SSRF redirect denial.
 - **Pre-Release DoD:** L1 + non-OpenAI parallel `5A + 5B` `book.Proof` + local `main` `ff-only` promote.
 
 ### `W1-06-ops` · Full `dfc` Live Cutover, Real-Overlap DAG E2E & Isolated Webhook Smoke (`cloud-worker`)
