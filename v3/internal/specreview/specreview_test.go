@@ -1433,7 +1433,7 @@ func TestBwrapMinimalROAuthMountHelperAndRealOSIsolation(t *testing.T) {
 	//    - custom binary dir is added to sandbox PATH so CLI self-invocation succeeds.
 	bwrapPath, err := exec.LookPath("bwrap")
 	if err != nil {
-		t.Fatalf("expected bwrap to be installed on host: %v", err)
+		t.Skipf("bwrap not installed in container/host: %v", err)
 	}
 	t.Setenv("HOME", fakeHome)
 	fakeBinDir, err := filepath.EvalSymlinks(t.TempDir())
