@@ -3479,34 +3479,31 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 		t.Parallel()
 		fakeHome, fleetJSON, cliRoot := setupHome(t)
 
-		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err != nil {
-			t.Fatalf("initial provision failed: %v\n%s", err, out)
-		}
 		guardDst := filepath.Join(cliRoot, "darkfactory", ".pi", "agent", "extensions", "compaction-guard.ts")
-		st, err := os.Lstat(guardDst)
-		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
-			t.Fatalf("expected regular 0600 compaction-guard.ts, got st=%v err=%v", st, err)
+		provisionAndCheckGuard := func() {
+			t.Helper()
+			if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err != nil {
+				t.Fatalf("provision guard failed: %v\n%s", err, out)
+			}
+			st, err := os.Lstat(guardDst)
+			if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+				t.Fatalf("expected regular 0600 compaction-guard.ts, got st=%v err=%v", st, err)
+			}
+			gotBytes, err := os.ReadFile(guardDst)
+			if err != nil || string(gotBytes) != string(canonicalGuardBytes) {
+				t.Fatalf("provisioned compaction-guard.ts bytes mismatch (err=%v)", err)
+			}
 		}
-		gotBytes, err := os.ReadFile(guardDst)
-		if err != nil || string(gotBytes) != string(canonicalGuardBytes) {
-			t.Fatalf("provisioned compaction-guard.ts bytes mismatch (err=%v)", err)
-		}
-
-		// Drift content + mode -> SHA-256 refresh restores canonical bytes and 0600.
-		if err := os.WriteFile(guardDst, []byte("// stale guard\n"), 0644); err != nil {
+		provisionAndCheckGuard()
+		if err := os.WriteFile(guardDst, []byte("// stale guard\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err != nil {
-			t.Fatalf("drift refresh failed: %v\n%s", err, out)
+		provisionAndCheckGuard()
+		// Mode-only drift must be repaired even when the SHA-256 still matches.
+		if err := os.Chmod(guardDst, 0644); err != nil {
+			t.Fatal(err)
 		}
-		st2, err := os.Lstat(guardDst)
-		if err != nil || !st2.Mode().IsRegular() || st2.Mode().Perm() != 0600 {
-			t.Fatalf("expected 0600 regular compaction-guard.ts after refresh, got st=%v err=%v", st2, err)
-		}
-		refreshed, err := os.ReadFile(guardDst)
-		if err != nil || string(refreshed) != string(canonicalGuardBytes) {
-			t.Fatalf("stale compaction-guard.ts was not refreshed")
-		}
+		provisionAndCheckGuard()
 
 		// Fail closed on missing, symlinked, or oversized compaction-guard source.
 		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, "DF3_PI_COMPACTION_GUARD_SRC="+filepath.Join(fakeHome, "missing.ts")); err == nil {
@@ -3527,6 +3524,51 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 			t.Fatalf("expected fail-closed on oversized guard src, got:\n%s", out)
 		}
 	})
+
+	for _, tc := range []struct{ path, env, data string }{
+		{"guard.ts", "DF3_PI_COMPACTION_GUARD_SRC", "// guard\n"},
+		{"builtin.json", "DF3_PI_BUILTIN_MODELS_JSON", `{"example/small":8192}`},
+		{".pi/agent/models.json", "", `{"providers":{}}`},
+	} {
+		t.Run("PiSourceTrust/"+filepath.Base(tc.path), func(t *testing.T) {
+			t.Parallel()
+			fakeHome, fleetJSON, cliRoot := setupHome(t)
+			src := filepath.Join(fakeHome, tc.path)
+			if err := os.MkdirAll(filepath.Dir(src), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(src, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var env []string
+			if tc.env != "" {
+				env = []string{tc.env + "=" + src}
+			}
+			if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, env...); err != nil {
+				t.Fatalf("valid source failed: %v\n%s", err, out)
+			}
+			if tc.env != "" {
+				if err := os.Symlink(cliRoot, filepath.Join(fakeHome, "symlink")); err != nil {
+					t.Fatal(err)
+				}
+				for _, component := range []string{"missing", "symlink"} {
+					// Do not use filepath.Join: cleaning this path would hide the detour.
+					path := fakeHome + "/" + component + "/../" + tc.path
+					out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, tc.env+"="+path)
+					if err == nil || strings.TrimSpace(out) != "FATAL: invalid source path "+path {
+						t.Errorf("expected rejection of %s, got err=%v output=%s", path, err, out)
+					}
+				}
+			}
+			if err := os.Chmod(src, 0666); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, env...)
+			if err == nil || strings.TrimSpace(out) != "FATAL: untrusted source file "+src {
+				t.Fatalf("expected rejection of 0666 source, got err=%v output=%s", err, out)
+			}
+		})
+	}
 
 	t.Run("AgentCatalogRouterSymlinksAndUnverifiedCleanup", func(t *testing.T) {
 		t.Parallel()
@@ -3549,13 +3591,7 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 		sdlcDir1 := mkReleaseRouter(sha1, "sdlc-router")
 		sdlcDir2 := mkReleaseRouter(sha2, "sdlc-router")
 		// Non-40-hex release dir for design-router must be ignored.
-		badDesignDir := filepath.Join(fakeHome, ".local", "share", "agent-catalog", "releases", "latest", "active", "design-router")
-		if err := os.MkdirAll(badDesignDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(badDesignDir, "SKILL.md"), []byte("---\nname: design-router\n---\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
+		badDesignDir := mkReleaseRouter("latest", "design-router")
 
 		hostSkills := filepath.Join(fakeHome, ".agents", "skills")
 		if err := os.MkdirAll(hostSkills, 0700); err != nil {
@@ -3600,6 +3636,14 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 			t.Fatalf("expected unverified pre-existing design-router symlink to be unlinked, got err=%v", err)
 		}
 
+		// Replace the invalid host design-router with a verified release.
+		designDir := mkReleaseRouter(sha2, "design-router")
+		if err := os.Remove(filepath.Join(hostSkills, "design-router")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(designDir, filepath.Join(hostSkills, "design-router")); err != nil {
+			t.Fatal(err)
+		}
 		// Refresh sdlc-router to sha2 and remove host catalog-router (while seeding an arbitrary outside symlink in worker).
 		if err := os.Remove(filepath.Join(hostSkills, "sdlc-router")); err != nil {
 			t.Fatal(err)
@@ -3619,6 +3663,9 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 
 		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err != nil {
 			t.Fatalf("re-provision routers failed: %v\n%s", err, out)
+		}
+		if got, err := os.Readlink(filepath.Join(workerSkills, "design-router")); err != nil || got != designDir {
+			t.Fatalf("design-router link=%q err=%v, want %q", got, err, designDir)
 		}
 		if got, err := os.Readlink(filepath.Join(workerSkills, "sdlc-router")); err != nil || got != sdlcDir2 {
 			t.Fatalf("sdlc-router refresh link=%q err=%v, want %q", got, err, sdlcDir2)
@@ -3747,33 +3794,36 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err == nil {
 			t.Fatalf("expected symlinked host models.json to fail closed, got:\n%s", out)
 		}
-		if err := os.Remove(hostModels); err != nil {
-			t.Fatal(err)
-		}
-
-		// 4. Unsupported small contextWindow (< 8192) fails closed (both host and retained worker).
-		if err := os.WriteFile(hostModels, []byte(`{"providers":{"example":{"models":[{"id":"tiny","contextWindow":4096}]}}}`), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err == nil {
-			t.Fatalf("expected <8192 contextWindow in host models.json to fail closed, got:\n%s", out)
-		}
-		if err := os.WriteFile(hostModels, []byte(`{"providers":{"example":{"models":[{"id":"badbool","contextWindow":true}]}}}`), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err == nil {
-			t.Fatalf("expected boolean contextWindow in host models.json to fail closed, got:\n%s", out)
-		}
-		if err := os.Remove(hostModels); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(workerModels, []byte(`{"providers":{"example":{"models":[{"id":"tiny","contextWindow":4096}]}}}`), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err == nil {
-			t.Fatalf("expected <8192 contextWindow in retained worker models.json to fail closed, got:\n%s", out)
-		}
 	})
+
+	for _, tc := range []struct{ source, window, repr string }{
+		{"host", "4096", "4096"},
+		{"host", "true", "True"},
+		{"worker", "4096", "4096"},
+		{"worker", "true", "True"},
+	} {
+		t.Run("InvalidContextWindow/"+tc.source+"/"+tc.window, func(t *testing.T) {
+			t.Parallel()
+			fakeHome, fleetJSON, cliRoot := setupHome(t)
+			models := filepath.Join(fakeHome, ".pi", "agent", "models.json")
+			label := "host pi models.json " + models
+			if tc.source == "worker" {
+				models = filepath.Join(cliRoot, "darkfactory", ".pi", "agent", "models.json")
+				label = "retained worker .pi/agent/models.json"
+			}
+			if err := os.MkdirAll(filepath.Dir(models), 0700); err != nil {
+				t.Fatal(err)
+			}
+			raw := fmt.Sprintf(`{"providers":{"example":{"models":[{"id":"tiny","contextWindow":%s}]}}}`, tc.window)
+			if err := os.WriteFile(models, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("FATAL: %s model 'example/tiny' has invalid contextWindow %s (must be int >= 8192)", label, tc.repr)
+			if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err == nil || strings.TrimSpace(out) != want {
+				t.Fatalf("want %q, got err=%v output=%q", want, err, out)
+			}
+		})
+	}
 
 	t.Run("PiPersistentPackageRewriteAndAstraPersistent", func(t *testing.T) {
 		t.Parallel()
@@ -3800,6 +3850,8 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
     "../../missing/../projects/pi-persistent",
     "~/missing/../projects/pi-persistent",
     {"source": "npm:pi-persistent", "extensions": []},
+    {"source": "npm:pi-persistent", "Extensions": []},
+    {"source": "npm:pi-persistent", "metadata": [{"mCpSeRvErS": {}}]},
     {"source": "../../projects/pi-persistent", "skills": ["a"]}
   ]
 }`, fakeHome+"/missing/../projects/pi-persistent")), 0600); err != nil {
@@ -4054,6 +4106,72 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 		if out, err := runProvisionEnv(t, fakeHome3, fleet3, cli3, "DF3_PI_BUILTIN_MODELS_JSON="+symBuiltin); err == nil {
 			t.Fatalf("expected symlinked DF3_PI_BUILTIN_MODELS_JSON to fail closed, got:\n%s", out)
 		}
+	})
+
+	t.Run("BoundedSynthesizedSettings", func(t *testing.T) {
+		t.Parallel()
+		fakeHome, fleetJSON, cliRoot := setupHome(t)
+		hostSettings := filepath.Join(fakeHome, ".pi", "agent", "settings.json")
+		workerSettings := filepath.Join(cliRoot, "darkfactory", ".pi", "agent", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(hostSettings), 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Multibyte IDs exercise the byte limit, not a character count. Both inputs fit.
+		enabled := make([]string, 5000)
+		windows := make(map[string]int, len(enabled))
+		for i := range enabled {
+			enabled[i] = fmt.Sprintf("p/模型-%04d", i)
+			windows[enabled[i]] = 8192
+		}
+		lookup := filepath.Join(fakeHome, "builtin.json")
+		writeCutoverJSON(t, lookup, windows)
+		env := "DF3_PI_BUILTIN_MODELS_JSON=" + lookup
+
+		// 3200 overrides exceed 256 KiB when indented, but fit as compact JSON.
+		const count = 3200
+		writeCutoverJSON(t, hostSettings, map[string]any{"enabledModels": enabled[:count]})
+		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, env); err != nil {
+			t.Fatalf("provision compact settings: %v\n%s", err, out)
+		}
+		doc := readSettings(t, workerSettings)
+		compaction, _ := doc["compaction"].(map[string]any)
+		overrides, _ := compaction["modelOverrides"].(map[string]any)
+		if got := len(overrides); got != count {
+			t.Fatalf("got %d overrides, want %d", got, count)
+		}
+		if got := overrideReserve(t, doc, enabled[count-1]); got != 2048 {
+			t.Fatalf("last synthesized reserveTokens=%d, want 2048", got)
+		}
+		before, err := os.ReadFile(workerSettings)
+		if err != nil || len(before) > 256*1024 {
+			t.Fatalf("expected bounded settings, got %d bytes, err=%v", len(before), err)
+		}
+		original, err := os.Lstat(workerSettings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkUnchanged := func() {
+			t.Helper()
+			if current, err := os.Lstat(workerSettings); err != nil || !os.SameFile(original, current) {
+				t.Fatalf("worker settings unexpectedly replaced or missing: %v", err)
+			}
+			after, err := os.ReadFile(workerSettings)
+			if err != nil || string(after) != string(before) {
+				t.Fatalf("worker settings changed: %d -> %d bytes, err=%v", len(before), len(after), err)
+			}
+		}
+		if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, env); err != nil {
+			t.Fatalf("re-provision compact settings: %v\n%s", err, out)
+		}
+		checkUnchanged()
+
+		// Even compact JSON with 5000 overrides is too large. Preserve the last good file.
+		writeCutoverJSON(t, hostSettings, map[string]any{"enabledModels": enabled})
+		out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot, env)
+		if err == nil || strings.TrimSpace(out) != "FATAL: synthesized pi settings.json exceeds 256 KiB limit" {
+			t.Fatalf("expected rejection of oversized settings, got err=%v output=%q", err, out)
+		}
+		checkUnchanged()
 	})
 
 	t.Run("MissingHostAndWorkerSettingsSynthesisAndDanglingLink", func(t *testing.T) {

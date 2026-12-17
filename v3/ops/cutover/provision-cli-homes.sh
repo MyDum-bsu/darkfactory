@@ -12,10 +12,11 @@ set -euo pipefail
 # stale hook scripts, extensions, router links, models.json, or settings.json.
 
 HOME_DIR="${HOME:?HOME must be set}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CODEX_HOOK_SRC="${DF3_CODEX_HOOK_SRC:-${SCRIPT_DIR}/../../../ops/codex/hooks/post_compact_skill_restore.py}"
-CODEX_HOOKS_TPL="${DF3_CODEX_HOOKS_TEMPLATE:-${SCRIPT_DIR}/../../../ops/codex/hooks/hooks.json}"
-PI_COMPACTION_GUARD_SRC="${DF3_PI_COMPACTION_GUARD_SRC:-${SCRIPT_DIR}/../../../ops/pi/extensions/compaction-guard.ts}"
+# Resolve the repository root only for defaults; pass overrides through unchanged.
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+CODEX_HOOK_SRC="${DF3_CODEX_HOOK_SRC:-${REPO_ROOT}/ops/codex/hooks/post_compact_skill_restore.py}"
+CODEX_HOOKS_TPL="${DF3_CODEX_HOOKS_TEMPLATE:-${REPO_ROOT}/ops/codex/hooks/hooks.json}"
+PI_COMPACTION_GUARD_SRC="${DF3_PI_COMPACTION_GUARD_SRC:-${REPO_ROOT}/ops/pi/extensions/compaction-guard.ts}"
 PI_BUILTIN_MODELS_JSON="${DF3_PI_BUILTIN_MODELS_JSON:-}"
 FLEET_JSON="${1:-$HOME_DIR/projects/darkfactory/v3/ops/cutover/fleet-prod.json}"
 CLI_ROOT="${2:-$HOME_DIR/.local/state/df3-live/cli}"
@@ -45,6 +46,7 @@ FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOC
 SAFE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 RELEASE_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 MAX_JSON_BYTES = 65536
+MAX_PI_SETTINGS_BYTES = 256 * 1024  # Shared by provisioning reads/writes; matches ops/bin/pi-codex.
 MAX_BUILTIN_MODELS_BYTES = 1024 * 1024
 MIN_CONTEXT_WINDOW = 8192
 PI_DEFAULT_CUSTOM_WINDOW = 128000
@@ -64,7 +66,7 @@ FORBIDDEN_PACKAGE_OBJECT_KEYS = frozenset(
     {
         "extensions",
         "hooks",
-        "mcpServers",
+        "mcpservers",
         "command",
         "shell",
         "preload",
@@ -116,17 +118,16 @@ def assert_single_component(name: str) -> None:
 
 
 def read_regular_nofollow_chain(path: pathlib.Path, max_bytes: int = 256 * 1024) -> bytes:
-    # Normalize lexical `..` segments WITHOUT dereferencing symlinks so O_NOFOLLOW catches any symlink component.
-    normalized = pathlib.Path(os.path.normpath(str(path)))
-    if not normalized.is_absolute() or ".." in normalized.parts or len(normalized.parts) < 2:
+    # Reject parent detours before traversal: collapsing them could hide a missing or symlinked component.
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
         raise SystemExit(f"FATAL: invalid source path {path}")
     parent_fd = os.open("/", DIR_FLAGS)
     try:
-        for comp in normalized.parts[1:-1]:
+        for comp in path.parts[1:-1]:
             nxt = os.open(comp, DIR_FLAGS, dir_fd=parent_fd)
             os.close(parent_fd)
             parent_fd = nxt
-        fd = os.open(normalized.parts[-1], FILE_FLAGS, dir_fd=parent_fd)
+        fd = os.open(path.parts[-1], FILE_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
         raise SystemExit(f"FATAL: required source file unavailable {path}: {exc}")
     finally:
@@ -135,6 +136,8 @@ def read_regular_nofollow_chain(path: pathlib.Path, max_bytes: int = 256 * 1024)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             raise SystemExit(f"FATAL: source file {path} is not a bounded regular file")
+        if st.st_uid != uid or (st.st_mode & 0o022) != 0:
+            raise SystemExit(f"FATAL: untrusted source file {path}")
         chunks = []
         total = 0
         while True:
@@ -783,7 +786,7 @@ def resolve_authoritative_window(
 def contains_forbidden_key(obj: object, forbidden: frozenset[str]) -> bool:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in forbidden or contains_forbidden_key(v, forbidden):
+            if k.lower() in forbidden or contains_forbidden_key(v, forbidden):
                 return True
     elif isinstance(obj, list):
         for item in obj:
@@ -916,6 +919,11 @@ def sanitize_pi_settings_doc(
 
 def write_pi_settings_if_changed(pa_fd: int, sanitized: dict) -> None:
     rendered = (json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    # Synthesized model overrides can expand an otherwise bounded input past the next reader's limit.
+    if len(rendered) > MAX_PI_SETTINGS_BYTES:
+        rendered = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(rendered) > MAX_PI_SETTINGS_BYTES:
+            raise SystemExit("FATAL: synthesized pi settings.json exceeds 256 KiB limit")
     want_sha = hashlib.sha256(rendered).hexdigest()
 
     try:
@@ -932,7 +940,7 @@ def write_pi_settings_if_changed(pa_fd: int, sanitized: dict) -> None:
         raise SystemExit("FATAL: refusing non-regular existing .pi/agent/settings.json")
 
     try:
-        existing, reg_st = read_existing_regular(pa_fd, "settings.json", max_bytes=256 * 1024)
+        existing, reg_st = read_existing_regular(pa_fd, "settings.json", max_bytes=MAX_PI_SETTINGS_BYTES)
     except OSError as exc:
         raise SystemExit(f"FATAL: untrusted existing .pi/agent/settings.json: {exc}")
 
@@ -951,7 +959,7 @@ def sync_pi_settings_json(
 ) -> None:
     """Safely read host ~/.pi/agent/settings.json (or synthesize when needed) and write a sanitized 0600 regular file."""
     if os.path.lexists(host_settings):
-        raw = read_regular_nofollow_chain(host_settings, max_bytes=256 * 1024)
+        raw = read_regular_nofollow_chain(host_settings, max_bytes=MAX_PI_SETTINGS_BYTES)
         try:
             doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
@@ -978,7 +986,7 @@ def sync_pi_settings_json(
                 raise SystemExit("FATAL: refusing unexpected symlink at .pi/agent/settings.json")
         elif stat.S_ISREG(st.st_mode):
             try:
-                raw, _ = read_existing_regular(pa_fd, "settings.json", max_bytes=256 * 1024)
+                raw, _ = read_existing_regular(pa_fd, "settings.json", max_bytes=MAX_PI_SETTINGS_BYTES)
             except OSError as exc:
                 raise SystemExit(f"FATAL: untrusted existing .pi/agent/settings.json: {exc}")
             try:
