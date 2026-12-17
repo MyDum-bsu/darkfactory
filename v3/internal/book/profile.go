@@ -168,3 +168,154 @@ func LookupProfile(name string) (ProfileSpec, bool) {
 	spec, ok := profileRegistry[eff]
 	return spec, ok
 }
+
+// ReviewRow identifies one of the 6 mutually exclusive Stage 5 review matrix
+// rows defined in docs/specs/wave1-df-sdlc-catalog.md (§2.4, R3-10).
+type ReviewRow int
+
+const (
+	// ReviewRowPreCutover is row 1: legacy pre-cutover (!t.Stage3Required).
+	ReviewRowPreCutover ReviewRow = 1
+	// ReviewRowFastTrack is row 2: post-cutover FastTrack (SpecPath == "",
+	// profile != hardened, review_mode != dual).
+	ReviewRowFastTrack ReviewRow = 2
+	// ReviewRowIntermediateCodeOnly is row 3: post-cutover non-FastTrack
+	// intermediate worker (profile != hardened, review_mode in {"", "code_only"}).
+	ReviewRowIntermediateCodeOnly ReviewRow = 3
+	// ReviewRowIntermediateDual is row 4: post-cutover non-FastTrack
+	// intermediate worker (profile != hardened, review_mode == "dual").
+	ReviewRowIntermediateDual ReviewRow = 4
+	// ReviewRowSingleOrFinal is row 5: post-cutover non-FastTrack single-task
+	// OR final release/recovery (profile != hardened).
+	ReviewRowSingleOrFinal ReviewRow = 5
+	// ReviewRowHardened is row 6: post-cutover profile == "hardened"
+	// (any non-FastTrack role; hardened + FastTrack is rejected).
+	ReviewRowHardened ReviewRow = 6
+)
+
+// String returns a stable human-readable identifier for the review matrix row.
+func (r ReviewRow) String() string {
+	switch r {
+	case ReviewRowPreCutover:
+		return "pre_cutover"
+	case ReviewRowFastTrack:
+		return "fast_track"
+	case ReviewRowIntermediateCodeOnly:
+		return "intermediate_code_only"
+	case ReviewRowIntermediateDual:
+		return "intermediate_dual"
+	case ReviewRowSingleOrFinal:
+		return "single_or_final"
+	case ReviewRowHardened:
+		return "hardened"
+	default:
+		return "unknown"
+	}
+}
+
+// ReviewPolicy describes the resolved Stage 5 review obligations for a Task
+// under the 6-row mutually exclusive review matrix (spec §2.4, R3-10).
+type ReviewPolicy struct {
+	Row               ReviewRow
+	RequireCritic     bool // 5B (critic) required
+	RequireSpecCritic bool // 5A (spec_critic) required in parallel with 5B
+	AllowL2Skipped    bool // whether legacy L2Skipped is allowed (pre-cutover quick rule only)
+}
+
+// ResolveReviewPolicy classifies t into exactly one of the 6 mutually exclusive
+// Stage 5 review matrix rows and returns its 5B, 5A, and L2Skipped obligations.
+func ResolveReviewPolicy(t Task) ReviewPolicy {
+	// Row 1: Legacy pre-cutover (!t.Stage3Required).
+	if !t.Stage3Required {
+		spec, ok := LookupProfile(t.Profile)
+		return ReviewPolicy{
+			Row:               ReviewRowPreCutover,
+			RequireCritic:     true,
+			RequireSpecCritic: t.RequireSpecReview,
+			AllowL2Skipped:    ok && spec.L2OptionalForTrivial,
+		}
+	}
+
+	// Row 6: Post-cutover profile == "hardened" (any non-FastTrack role;
+	// hardened + FastTrack is rejected at enqueue and fails closed here).
+	if EffectiveProfile(t.Profile) == ProfileHardened {
+		return ReviewPolicy{
+			Row:               ReviewRowHardened,
+			RequireCritic:     true,
+			RequireSpecCritic: true,
+			AllowL2Skipped:    false,
+		}
+	}
+
+	// Row 2: Post-cutover FastTrack (SpecPath == "", profile != hardened,
+	// review_mode != dual).
+	if t.FastTrack {
+		return ReviewPolicy{
+			Row:               ReviewRowFastTrack,
+			RequireCritic:     true,
+			RequireSpecCritic: false,
+			AllowL2Skipped:    false,
+		}
+	}
+
+	// Row 5: Post-cutover non-FastTrack single-task OR final release/recovery
+	// (profile != hardened).
+	if t.Role == "release" || t.Role == "recovery" || t.Release == "unverified" {
+		return ReviewPolicy{
+			Row:               ReviewRowSingleOrFinal,
+			RequireCritic:     true,
+			RequireSpecCritic: true,
+			AllowL2Skipped:    false,
+		}
+	}
+
+	// Row 4: Post-cutover non-FastTrack intermediate worker with explicit
+	// review_mode == "dual" (profile != hardened).
+	if t.ReviewMode == "dual" {
+		return ReviewPolicy{
+			Row:               ReviewRowIntermediateDual,
+			RequireCritic:     true,
+			RequireSpecCritic: true,
+			AllowL2Skipped:    false,
+		}
+	}
+
+	// Row 5 fallback: an intermediate-shaped non-FastTrack task carrying
+	// immutable RequireSpecReview == true (e.g. single-task worker without
+	// Release == "unverified" set in synthetic/legacy state).
+	if t.RequireSpecReview {
+		return ReviewPolicy{
+			Row:               ReviewRowSingleOrFinal,
+			RequireCritic:     true,
+			RequireSpecCritic: true,
+			AllowL2Skipped:    false,
+		}
+	}
+
+	// Row 3: Post-cutover non-FastTrack intermediate worker (profile != hardened,
+	// review_mode in {"", "code_only"}).
+	return ReviewPolicy{
+		Row:               ReviewRowIntermediateCodeOnly,
+		RequireCritic:     true,
+		RequireSpecCritic: false,
+		AllowL2Skipped:    false,
+	}
+}
+
+// ComputeRequireSpecReview computes the immutable Task.RequireSpecReview flag
+// at enqueue time according to the 6-row Stage 5 review matrix.
+func ComputeRequireSpecReview(profile, role, reviewMode string, fastTrack, singleTask bool) bool {
+	if EffectiveProfile(profile) == ProfileHardened {
+		return !fastTrack
+	}
+	if fastTrack {
+		return false
+	}
+	return reviewMode == "dual" || singleTask || role == "release" || role == "recovery"
+}
+
+// CanSkipL2 reports whether t is eligible for the legacy pre-cutover quick
+// L2Skipped rule on a project with the given publish setting.
+func CanSkipL2(t Task, publish bool) bool {
+	return ResolveReviewPolicy(t).AllowL2Skipped && !publish
+}
