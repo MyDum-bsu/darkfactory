@@ -42,6 +42,7 @@ MAX_TOOL_RECORDS = 12
 MAX_TOOL_INDEX_BYTES = 4096
 PROJECT_DIRS = ("docs/specs", "docs/plans", ".tmp/handoff")
 MAX_DIR_ENTRIES = 96
+MAX_RELEASE_ENTRIES = 64
 MAX_DOCUMENT_BYTES = 64 * 1024
 MAX_POINTERS_PER_DIR = 4
 
@@ -52,6 +53,7 @@ RECEIPT_RE = re.compile(
 )
 NAME_RE = re.compile(r"(?:[\w.-]+:)?[\w.-]+(?: +[\w.-]+)*")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RELEASE_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 # Exact structural framing preserves leading/trailing whitespace & trailing `\n`
 # inside the captured body so SHA-256 matches original file bytes cleanly.
@@ -502,6 +504,51 @@ def trusted_skill_roots(cwd: Path | None = None) -> list[Path]:
     return verified_roots(candidates)
 
 
+def _has_child_entry(parent: Path, name: str) -> bool:
+    try:
+        fd = open_dir_nofollow_chain(parent)
+    except SkillError:
+        return False
+    try:
+        os.lstat(name, dir_fd=fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _discover_release_roots(releases_dir: Path) -> list[Path]:
+    """Discover verified immutable agent-catalog v2 release skill roots."""
+    try:
+        fd = open_dir_nofollow_chain(releases_dir)
+    except SkillError:
+        return []
+    names: list[str] = []
+    try:
+        with os.scandir(fd) as entries:
+            for entry in islice(entries, MAX_RELEASE_ENTRIES):
+                name = entry.name
+                if not RELEASE_SHA_RE.fullmatch(name):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    names.append(name)
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    roots: list[Path] = []
+    for name in sorted(names):
+        release = releases_dir / name
+        roots.append(release / "active")
+        roots.append(release / "library")
+    return roots
+
+
 def trusted_catalog_roots() -> list[Path]:
     home = Path.home()
     candidates = [
@@ -509,9 +556,17 @@ def trusted_catalog_roots() -> list[Path]:
         for base in (home / "projects", home / ".local/share")
         for area in ("active", "library")
     ]
+    candidates.extend(_discover_release_roots(home / ".local" / "share" / "agent-catalog" / "releases"))
     override = os.environ.get("AGENT_CATALOG_ROOT", "").strip()
     if override:
-        candidates.append(Path(override))
+        override_path = Path(override)
+        if verified_roots([override_path]):
+            if _has_child_entry(override_path, "releases"):
+                candidates.append(override_path / "active")
+                candidates.append(override_path / "library")
+                candidates.extend(_discover_release_roots(override_path / "releases"))
+            else:
+                candidates.append(override_path)
     return verified_roots(candidates)
 
 

@@ -1108,6 +1108,153 @@ class TestCatalogLinks(IsolatedHome):
         (self.skills / "loop.md").symlink_to("loop.md")
         self.assertNotEqual(self.use(self.skills / "loop.md").returncode, 0)
 
+    def test_agent_catalog_v2_releases_host_home_restores_across_compaction(self) -> None:
+        sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        release = self.home / ".local/share/agent-catalog/releases" / sha
+        active_dir = release / "active/sdlc-router"
+        (active_dir / "references").mkdir(parents=True)
+        active_body = "---\nname: sdlc-router\n---\nFollow [rules](references/rules.md).\n"
+        (active_dir / "SKILL.md").write_text(active_body, encoding="utf-8")
+        (active_dir / "references/rules.md").write_text("V2_ACTIVE_REF_RULE\n", encoding="utf-8")
+
+        library_dir = release / "library/craft-guide"
+        library_dir.mkdir(parents=True)
+        library_body = "---\nname: craft-guide\n---\nV2_LIBRARY_SKILL_BODY\n"
+        (library_dir / "SKILL.md").write_text(library_body, encoding="utf-8")
+
+        agents_skills = self.home / ".agents/skills"
+        agents_skills.mkdir(parents=True)
+        sdlc_link = agents_skills / "sdlc-router"
+        sdlc_link.symlink_to(active_dir)
+        lib_link = agents_skills / "craft-guide"
+        lib_link.symlink_to(library_dir)
+
+        sdlc_path = sdlc_link / "SKILL.md"
+        lib_path = lib_link / "SKILL.md"
+
+        proc_active = self.use(sdlc_path, "sdlc-router")
+        self.assertEqual(proc_active.returncode, 0, proc_active.stderr)
+        proc_lib = self.use(lib_path, "craft-guide")
+        self.assertEqual(proc_lib.returncode, 0, proc_lib.stderr)
+
+        rows = (
+            command_completion(proc_active.stdout, id="c-active", command=make_use_cmd("sdlc-router", sdlc_path)),
+            command_completion(proc_lib.stdout, id="c-lib", command=make_use_cmd("craft-guide", lib_path)),
+        )
+        ctx = self.compact(*rows)
+        self.assertIn(f"<path>{sdlc_path}</path>", ctx)
+        self.assertIn("V2_ACTIVE_REF_RULE", ctx)
+        self.assertIn(f"<path>{lib_path}</path>", ctx)
+        self.assertIn("V2_LIBRARY_SKILL_BODY", ctx)
+
+    def test_agent_catalog_v2_releases_isolated_worker_home_via_agent_catalog_root(self) -> None:
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as host_tmp:
+            host_root = Path(host_tmp).resolve()
+            host_catalog = host_root / ".local/share/agent-catalog"
+            release = host_catalog / "releases" / sha
+            active_dir = release / "active/sdlc-router"
+            active_dir.mkdir(parents=True)
+            body = "---\nname: sdlc-router\n---\nISOLATED_WORKER_SDLC_ROUTER_BODY\n"
+            (active_dir / "SKILL.md").write_text(body, encoding="utf-8")
+
+            bin_dir = release / "bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "SKILL.md").write_text("FORBIDDEN_BIN_SKILL\n", encoding="utf-8")
+
+            latest_dir = host_catalog / "releases/latest/active/sdlc-router"
+            latest_dir.mkdir(parents=True)
+            (latest_dir / "SKILL.md").write_text("FORBIDDEN_LATEST_SKILL\n", encoding="utf-8")
+
+            worker_skills = self.home / ".agents/skills"
+            worker_skills.mkdir(parents=True)
+            sdlc_link = worker_skills / "sdlc-router"
+            sdlc_link.symlink_to(active_dir)
+            sdlc_path = sdlc_link / "SKILL.md"
+
+            bin_link = worker_skills / "bad-bin"
+            bin_link.symlink_to(bin_dir)
+            latest_link = worker_skills / "bad-latest"
+            latest_link.symlink_to(latest_dir)
+
+            # Without AGENT_CATALOG_ROOT, isolated worker HOME must not trust external host catalog.
+            self.assertNotEqual(self.use(sdlc_path, "sdlc-router").returncode, 0)
+
+            # With AGENT_CATALOG_ROOT=<host_catalog>, valid 40-hex active release restores cleanly.
+            self.env["AGENT_CATALOG_ROOT"] = str(host_catalog)
+            proc = self.use(sdlc_path, "sdlc-router")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            row = command_completion(proc.stdout, command=make_use_cmd("sdlc-router", sdlc_path))
+            ctx = self.compact(row)
+            self.assertIn(f"<path>{sdlc_path}</path>", ctx)
+            self.assertIn("ISOLATED_WORKER_SDLC_ROUTER_BODY", ctx)
+
+            # Non-skill area (bin) and non-40-hex release name (latest) stay rejected under AGENT_CATALOG_ROOT.
+            self.assertNotEqual(self.use(bin_link / "SKILL.md", "bad-bin").returncode, 0)
+            self.assertNotEqual(self.use(latest_link / "SKILL.md", "bad-latest").returncode, 0)
+
+            # Symlinked releases dir under AGENT_CATALOG_ROOT must also be rejected.
+            alt_releases = host_root / "alt-releases"
+            (host_catalog / "releases").rename(alt_releases)
+            (host_catalog / "releases").symlink_to(alt_releases)
+            self.assertNotEqual(self.use(sdlc_path, "sdlc-router").returncode, 0)
+            self.assertNotIn("ISOLATED_WORKER_SDLC_ROUTER_BODY", self.compact(row))
+
+    def test_agent_catalog_v2_releases_rejects_symlinks_invalid_names_traversal_and_bin(self) -> None:
+        sha = "fedcba9876543210fedcba9876543210fedcba98"
+        catalog = self.home / ".local/share/agent-catalog"
+        releases = catalog / "releases"
+        releases.mkdir(parents=True)
+
+        valid_release = releases / sha
+        (valid_release / "active/ok").mkdir(parents=True)
+        (valid_release / "active/ok/SKILL.md").write_text("OK_V2_SKILL\n", encoding="utf-8")
+        (valid_release / "bin").mkdir(parents=True)
+        (valid_release / "bin/SKILL.md").write_text("BAD_BIN_SKILL\n", encoding="utf-8")
+
+        latest = releases / "latest/active/bad"
+        latest.mkdir(parents=True)
+        (latest / "SKILL.md").write_text("BAD_LATEST_SKILL\n", encoding="utf-8")
+
+        upper = releases / ("A" * 40) / "active/bad"
+        upper.mkdir(parents=True)
+        (upper / "SKILL.md").write_text("BAD_UPPER_SKILL\n", encoding="utf-8")
+
+        evil_outside = catalog / "evil"
+        evil_outside.mkdir(parents=True)
+        (evil_outside / "SKILL.md").write_text("BAD_TRAVERSAL_SKILL\n", encoding="utf-8")
+
+        symlinked_sha = "1111111111111111111111111111111111111111"
+        sym_target = self.home / "outside-release"
+        (sym_target / "active/bad").mkdir(parents=True)
+        (sym_target / "active/bad/SKILL.md").write_text("BAD_SYMLINK_RELEASE\n", encoding="utf-8")
+        (releases / symlinked_sha).symlink_to(sym_target)
+
+        agents_skills = self.home / ".agents/skills"
+        agents_skills.mkdir(parents=True)
+
+        for name, target in (
+            ("bad-bin", valid_release / "bin"),
+            ("bad-latest", latest),
+            ("bad-upper", upper),
+            ("bad-sym-release", releases / symlinked_sha / "active/bad"),
+            ("bad-traversal", releases / ".." / "evil"),
+        ):
+            with self.subTest(name=name):
+                link = agents_skills / name
+                link.symlink_to(target)
+                self.assertNotEqual(self.use(link / "SKILL.md", name).returncode, 0)
+
+        # Symlinked `releases` parent directory must reject even a valid 40-hex release inside it.
+        ok_link = agents_skills / "ok"
+        ok_link.symlink_to(valid_release / "active/ok")
+        self.assertEqual(self.use(ok_link / "SKILL.md", "ok").returncode, 0)
+
+        moved_releases = self.home / "moved-releases"
+        releases.rename(moved_releases)
+        releases.symlink_to(moved_releases)
+        self.assertNotEqual(self.use(ok_link / "SKILL.md", "ok").returncode, 0)
+
 
 class TestProjectPointers(IsolatedHome):
     def test_only_active_paths_after_compaction_including_nested_cwd_and_resume(self) -> None:

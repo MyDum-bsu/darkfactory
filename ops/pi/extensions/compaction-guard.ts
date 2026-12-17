@@ -19,8 +19,10 @@ const GUARD = "darkfactory-compaction-guard";
 const DOCUMENT_DIRS = ["docs/specs", "docs/plans", ".tmp/handoff"];
 const MAX_DOCUMENT_BYTES = 64 * 1024;
 const MAX_DIR_ENTRIES = 96;
+const MAX_RELEASE_ENTRIES = 64;
 const MAX_POINTERS_PER_DIR = 4;
 const MAX_SKILLS = 12;
+const RELEASE_SHA_RE = /^[0-9a-f]{40}$/;
 const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const FILE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
@@ -227,6 +229,43 @@ function skillCandidates(branch: SessionEntry[], summarizedReads?: Set<string>):
   return [...candidates].reverse().concat([...inherited].reverse());
 }
 
+function verifiedRealDir(dir: string, home: string): boolean {
+  if (!isAbsolute(dir) || dir === sep || home === dir || home.startsWith(dir + sep)) return false;
+  try {
+    return lstatSync(dir).isDirectory() && realpathSync(dir) === dir;
+  } catch {
+    return false;
+  }
+}
+
+function discoverReleaseRoots(releasesDir: string, home: string): string[] {
+  if (!verifiedRealDir(releasesDir, home)) return [];
+  const names: string[] = [];
+  let listing;
+  try {
+    listing = opendirSync(releasesDir);
+    for (let i = 0; i < MAX_RELEASE_ENTRIES; i++) {
+      const entry = listing.readSync();
+      if (!entry) break;
+      const { name } = entry;
+      if (!RELEASE_SHA_RE.test(name)) continue;
+      const stat = lstatSync(join(releasesDir, name), { throwIfNoEntry: false });
+      if (stat?.isDirectory()) names.push(name);
+    }
+  } catch {
+    return [];
+  } finally {
+    listing?.closeSync();
+  }
+  names.sort();
+  const roots: string[] = [];
+  for (const name of names) {
+    const release = join(releasesDir, name);
+    roots.push(join(release, "active"), join(release, "library"));
+  }
+  return roots;
+}
+
 function skillRoots(project?: string): string[] {
   const home = homedir();
   const agentDir = process.env.PI_CODING_AGENT_DIR || join(home, ".pi/agent");
@@ -235,15 +274,25 @@ function skillRoots(project?: string): string[] {
   for (const base of ["projects", ".local/share"]) {
     for (const area of ["active", "library"]) roots.push(join(home, base, "agent-catalog", area));
   }
-  const catalog = process.env.AGENT_CATALOG_ROOT;
-  if (catalog && isAbsolute(catalog) && !catalog.split(sep).includes("..")) roots.push(resolve(catalog));
-  return roots.filter(root => {
-    if (!isAbsolute(root) || root === sep || home === root || home.startsWith(root + sep)) return false;
-    try {
-      return realpathSync(root) === root;
-    } catch {
-      return false;
+  roots.push(...discoverReleaseRoots(join(home, ".local/share/agent-catalog/releases"), home));
+  const catalog = process.env.AGENT_CATALOG_ROOT?.trim();
+  if (catalog && !catalog.includes("\0") && isAbsolute(catalog)
+      && !catalog.split(sep).some(part => part === ".." || part === ".")) {
+    const base = resolve(catalog);
+    if (verifiedRealDir(base, home)) {
+      const releasesDir = join(base, "releases");
+      if (lstatSync(releasesDir, { throwIfNoEntry: false })) {
+        roots.push(join(base, "active"), join(base, "library"), ...discoverReleaseRoots(releasesDir, home));
+      } else {
+        roots.push(base);
+      }
     }
+  }
+  const seen = new Set<string>();
+  return roots.filter(root => {
+    if (seen.has(root) || !verifiedRealDir(root, home)) return false;
+    seen.add(root);
+    return true;
   });
 }
 

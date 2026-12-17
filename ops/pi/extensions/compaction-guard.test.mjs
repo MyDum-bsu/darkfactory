@@ -216,6 +216,130 @@ test("reprojecting a checkpoint drops a retargeted skill link without another co
   assert.deepEqual(f.saved[0].data.skills, [path, stable]);
 });
 
+test("agent-catalog v2 releases restore active and library skills across compaction in host HOME", t => {
+  const f = fixture(t);
+  delete process.env.AGENT_CATALOG_ROOT;
+  const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+  const activeSkill = file(join(f.home, ".local/share/agent-catalog/releases", sha, "active/sdlc-router/SKILL.md"));
+  const librarySkill = file(join(f.home, ".local/share/agent-catalog/releases", sha, "library/craft-guide/SKILL.md"));
+  const skillsDir = join(f.home, ".agents/skills");
+  mkdirSync(skillsDir, { recursive: true, mode: 0o700 });
+  const sdlcAlias = join(skillsDir, "sdlc-router");
+  const libAlias = join(skillsDir, "craft-guide");
+  symlinkSync(dirname(activeSkill), sdlcAlias);
+  symlinkSync(dirname(librarySkill), libAlias);
+
+  const sdlcPath = join(sdlcAlias, "SKILL.md");
+  const libPath = join(libAlias, "SKILL.md");
+  f.branch.push(nativeSkill(sdlcPath), ...readSkill(libPath, "read-lib"));
+  f.before();
+  const msg = f.compact();
+  assert.deepEqual(new Set(msg.details.skills), new Set([sdlcPath, libPath]));
+  assert.ok(msg.content.includes(sdlcPath));
+  assert.ok(msg.content.includes(libPath));
+});
+
+test("agent-catalog v2 releases restore sdlc-router in isolated worker HOME via AGENT_CATALOG_ROOT", t => {
+  const f = fixture(t);
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const hostRoot = realpathSync(mkdtempSync(join(tmpdir(), "pi-host-cat-")));
+  t.after(() => rmSync(hostRoot, { recursive: true, force: true }));
+  const hostCatalog = join(hostRoot, ".local/share/agent-catalog");
+  const activeSkill = file(join(hostCatalog, "releases", sha, "active/sdlc-router/SKILL.md"));
+  const binSkill = file(join(hostCatalog, "releases", sha, "bin/SKILL.md"));
+  const latestSkill = file(join(hostCatalog, "releases/latest/active/sdlc-router/SKILL.md"));
+
+  const workerSkills = join(f.home, ".agents/skills");
+  mkdirSync(workerSkills, { recursive: true, mode: 0o700 });
+  const sdlcAlias = join(workerSkills, "sdlc-router");
+  const binAlias = join(workerSkills, "bad-bin");
+  const latestAlias = join(workerSkills, "bad-latest");
+  symlinkSync(dirname(activeSkill), sdlcAlias);
+  symlinkSync(dirname(binSkill), binAlias);
+  symlinkSync(dirname(latestSkill), latestAlias);
+
+  const sdlcPath = join(sdlcAlias, "SKILL.md");
+  const binPath = join(binAlias, "SKILL.md");
+  const latestPath = join(latestAlias, "SKILL.md");
+
+  // Without AGENT_CATALOG_ROOT, isolated worker HOME drops external host catalog links.
+  delete process.env.AGENT_CATALOG_ROOT;
+  f.before([sdlcPath, binPath, latestPath]);
+  assert.deepEqual(f.compact("no-env").details.skills, []);
+
+  // With AGENT_CATALOG_ROOT pointing to host catalog store, valid 40-hex active skill restores
+  // while bin/ and non-40-hex latest/ remain rejected.
+  process.env.AGENT_CATALOG_ROOT = hostCatalog;
+  f.before([sdlcPath, binPath, latestPath]);
+  const msg = f.compact("with-env");
+  assert.deepEqual(msg.details.skills, [sdlcPath]);
+  assert.ok(msg.content.includes(sdlcPath));
+  assert.ok(!msg.content.includes(binPath) && !msg.content.includes(latestPath));
+
+  // Symlinked releases directory under AGENT_CATALOG_ROOT must also be rejected.
+  const movedReleases = join(hostRoot, "moved-releases");
+  const releasesDir = join(hostCatalog, "releases");
+  mkdirSync(movedReleases, { recursive: true, mode: 0o700 });
+  file(join(movedReleases, sha, "active/sdlc-router/SKILL.md"));
+  rmSync(releasesDir, { recursive: true, force: true });
+  symlinkSync(movedReleases, releasesDir);
+  assert.ok(existsSync(sdlcPath));
+  f.before([sdlcPath]);
+  assert.deepEqual(f.compact("sym-releases").details.skills, []);
+
+  // Traversal in AGENT_CATALOG_ROOT must also be rejected.
+  process.env.AGENT_CATALOG_ROOT = join(hostRoot, ".local/share/../share/agent-catalog");
+  f.before([sdlcPath]);
+  assert.deepEqual(f.compact("traversal-env").details.skills, []);
+});
+
+test("agent-catalog v2 releases reject symlinked releases dir, non-40-hex names, traversal, and bin subdir", t => {
+  const f = fixture(t);
+  delete process.env.AGENT_CATALOG_ROOT;
+  const sha = "fedcba9876543210fedcba9876543210fedcba98";
+  const catalog = join(f.home, ".local/share/agent-catalog");
+  const releases = join(catalog, "releases");
+  const okSkill = file(join(releases, sha, "active/ok/SKILL.md"));
+  const binSkill = file(join(releases, sha, "bin/SKILL.md"));
+  const latestSkill = file(join(releases, "latest/active/bad/SKILL.md"));
+  const upperSkill = file(join(releases, "A".repeat(40), "active/bad/SKILL.md"));
+  const evilSkill = file(join(catalog, "evil/SKILL.md"));
+  const symReleaseTarget = file(join(f.home, "outside-release/active/bad/SKILL.md"));
+  symlinkSync(join(f.home, "outside-release"), join(releases, "1".repeat(40)));
+
+  const skillsDir = join(f.home, ".agents/skills");
+  mkdirSync(skillsDir, { recursive: true, mode: 0o700 });
+  const aliases = [
+    ["ok", dirname(okSkill)],
+    ["bad-bin", dirname(binSkill)],
+    ["bad-latest", dirname(latestSkill)],
+    ["bad-upper", dirname(upperSkill)],
+    ["bad-traversal", join(releases, "../evil")],
+    ["bad-sym-release", join(releases, "1".repeat(40), "active/bad")],
+  ];
+  const paths = {};
+  for (const [name, target] of aliases) {
+    const link = join(skillsDir, name);
+    symlinkSync(target, link);
+    paths[name] = join(link, "SKILL.md");
+  }
+  // Ensure evilSkill exists as referenced by bad-traversal.
+  assert.ok(existsSync(evilSkill) && existsSync(symReleaseTarget));
+
+  f.before(Object.values(paths));
+  const msg = f.compact("filter-v2");
+  assert.deepEqual(msg.details.skills, [paths.ok]);
+
+  // Replace releases with a symlink to a real directory holding a valid 40-hex release -> rejected.
+  const moved = join(f.home, "moved-releases");
+  file(join(moved, sha, "active/ok/SKILL.md"));
+  rmSync(releases, { recursive: true, force: true });
+  symlinkSync(moved, releases);
+  assert.ok(existsSync(paths.ok));
+  f.before([paths.ok]);
+  assert.deepEqual(f.compact("symlinked-releases").details.skills, []);
+});
+
 test("ordinary reads and old summaries cannot crowd out current skills or reintroduce erased inputs", t => {
   const f = fixture(t);
   const erased = file(join(f.agent, "skills/erased/SKILL.md"));
