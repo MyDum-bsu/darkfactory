@@ -3626,6 +3626,62 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(workerSkills, "catalog-router")); !os.IsNotExist(err) {
 			t.Fatalf("expected stale arbitrary catalog-router symlink to be unlinked when host absent, got err=%v", err)
 		}
+
+		// Regression: noncanonical detours (including dangling $HOME/missing/../.local/share/agent-catalog/releases/<40hex>/active/catalog-router)
+		// MUST be rejected and MUST remove any pre-existing worker symlink rather than activating an unverified release.
+		hostCatLink := filepath.Join(hostSkills, "catalog-router")
+		workerCatLink := filepath.Join(workerSkills, "catalog-router")
+		detourCases := []struct {
+			name         string
+			target       string
+			wantDangling bool
+		}{
+			{
+				name:         "dangling_abs_missing_dotdot",
+				target:       fakeHome + "/missing/../.local/share/agent-catalog/releases/" + sha1 + "/active/catalog-router",
+				wantDangling: true,
+			},
+			{
+				name:         "dangling_rel_after_leading_dotdot",
+				target:       "../../missing/../.local/share/agent-catalog/releases/" + sha1 + "/active/catalog-router",
+				wantDangling: true,
+			},
+			{
+				name:         "dangling_rel_mid_dotdot",
+				target:       "../missing/../../.local/share/agent-catalog/releases/" + sha1 + "/active/catalog-router",
+				wantDangling: true,
+			},
+			{
+				name:         "rel_escape_above_home",
+				target:       "../../../" + filepath.Base(fakeHome) + "/.local/share/agent-catalog/releases/" + sha1 + "/active/catalog-router",
+				wantDangling: false,
+			},
+		}
+		for _, tc := range detourCases {
+			_ = os.Remove(hostCatLink)
+			_ = os.Remove(workerCatLink)
+			if err := os.Symlink(tc.target, hostCatLink); err != nil {
+				t.Fatalf("%s: symlink host: %v", tc.name, err)
+			}
+			if tc.wantDangling {
+				if _, err := os.Stat(hostCatLink); !os.IsNotExist(err) {
+					t.Fatalf("%s: expected dangling host symlink, got err=%v", tc.name, err)
+				}
+			}
+			if err := os.Symlink(catDir, workerCatLink); err != nil {
+				t.Fatalf("%s: seed worker link: %v", tc.name, err)
+			}
+			if out, err := runProvisionEnv(t, fakeHome, fleetJSON, cliRoot); err != nil {
+				t.Fatalf("%s: provision failed: %v\n%s", tc.name, err, out)
+			}
+			if _, err := os.Lstat(workerCatLink); !os.IsNotExist(err) {
+				t.Fatalf("%s: expected worker catalog-router symlink to be removed for noncanonical host target %q, got err=%v", tc.name, tc.target, err)
+			}
+		}
+		// Normal leading ../../ relative link must still work after detour rejections.
+		if got, err := os.Readlink(filepath.Join(workerSkills, "sdlc-router")); err != nil || got != sdlcDir2 {
+			t.Fatalf("sdlc-router link after detour checks=%q err=%v, want %q", got, err, sdlcDir2)
+		}
 	})
 
 	t.Run("ModelsJSONValidationAndRetainedWorkerModels", func(t *testing.T) {
@@ -3731,18 +3787,22 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 			t.Fatal(err)
 		}
 		hostSettings := filepath.Join(hostPiDir, "settings.json")
-		if err := os.WriteFile(hostSettings, []byte(`{
+		if err := os.WriteFile(hostSettings, []byte(fmt.Sprintf(`{
   "enabledModels": ["openai/gpt-6.3-astra"],
   "packages": [
     "../../projects/pi-persistent",
+    "~/projects/pi-persistent",
     "npm:pi-persistent",
     "git:github.com/amidrent/pi-persistent",
     "npm:evil-package",
     "../../projects/other-pkg",
+    %q,
+    "../../missing/../projects/pi-persistent",
+    "~/missing/../projects/pi-persistent",
     {"source": "npm:pi-persistent", "extensions": []},
     {"source": "../../projects/pi-persistent", "skills": ["a"]}
   ]
-}`), 0600); err != nil {
+}`, fakeHome+"/missing/../projects/pi-persistent")), 0600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -3756,6 +3816,7 @@ func TestProvisionCLIHomesPiCompactionRoutersAndReserveTokens(t *testing.T) {
 			t.Fatalf("expected trusted packages list, got %+v", doc["packages"])
 		}
 		wantPkgs := []any{
+			piPersistentDir,
 			piPersistentDir,
 			"npm:pi-persistent",
 			"git:github.com/amidrent/pi-persistent",

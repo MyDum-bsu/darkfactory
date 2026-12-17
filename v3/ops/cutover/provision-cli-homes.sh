@@ -505,6 +505,30 @@ def try_open_rel_dir_nofollow(base_fd: int, parts: tuple[str, ...]) -> int | Non
             os.close(cur_fd)
 
 
+def match_canonical_home_relpath(
+    target: str,
+    home_dir: pathlib.Path,
+    rel_depth: int,
+) -> tuple[str, ...] | None:
+    """Parse target without lexical `..` collapse; allow canonical absolute or leading-`..` home-relative paths."""
+    if not target or "\x00" in target or target.startswith("//"):
+        return None
+    parts = tuple(p for p in target.split("/") if p and p != ".")
+    if target.startswith("/"):
+        if ".." in parts:
+            return None
+        home_parts = home_dir.parts[1:]
+        if len(parts) <= len(home_parts) or parts[: len(home_parts)] != home_parts:
+            return None
+        return parts[len(home_parts) :]
+    if len(parts) <= rel_depth or any(p != ".." for p in parts[:rel_depth]):
+        return None
+    tail = parts[rel_depth:]
+    if ".." in tail:
+        return None
+    return tail
+
+
 def resolve_verified_host_router(home_fd: int, home_dir: pathlib.Path, router: str) -> str | None:
     """Verify host ~/.agents/skills/<router> resolves cleanly into a 40-hex agent-catalog release active dir."""
     host_skills_fd = try_open_rel_dir_nofollow(home_fd, (".agents", "skills"))
@@ -524,29 +548,16 @@ def resolve_verified_host_router(home_fd: int, home_dir: pathlib.Path, router: s
     finally:
         os.close(host_skills_fd)
 
-    if not link_target or "\x00" in link_target:
+    rel_parts = match_canonical_home_relpath(link_target, home_dir, rel_depth=2)
+    if rel_parts is None or len(rel_parts) != 7:
         return None
-    host_skills_dir = home_dir / ".agents" / "skills"
-    if os.path.isabs(link_target):
-        candidate = pathlib.Path(os.path.normpath(link_target))
-    else:
-        candidate = pathlib.Path(os.path.normpath(str(host_skills_dir / link_target)))
-
-    releases_base = pathlib.Path(os.path.normpath(str(home_dir / ".local" / "share" / "agent-catalog" / "releases")))
-    try:
-        rel = candidate.relative_to(releases_base)
-    except ValueError:
+    if rel_parts[:4] != (".local", "share", "agent-catalog", "releases"):
         return None
-    if len(rel.parts) != 3:
-        return None
-    sha, lane, name = rel.parts
+    sha, lane, name = rel_parts[4], rel_parts[5], rel_parts[6]
     if not RELEASE_SHA_RE.fullmatch(sha) or lane != "active" or name != router:
         return None
 
-    target_dir_fd = try_open_rel_dir_nofollow(
-        home_fd,
-        (".local", "share", "agent-catalog", "releases", sha, "active", router),
-    )
+    target_dir_fd = try_open_rel_dir_nofollow(home_fd, rel_parts)
     if target_dir_fd is None:
         return None
     try:
@@ -563,7 +574,7 @@ def resolve_verified_host_router(home_fd: int, home_dir: pathlib.Path, router: s
     finally:
         os.close(target_dir_fd)
 
-    return str(candidate)
+    return str(home_dir.joinpath(*rel_parts))
 
 
 def atomic_replace_symlink(parent_fd: int, name: str, target: str) -> None:
@@ -728,7 +739,6 @@ def canonicalize_trusted_pi_persistent_spec(
     spec: str,
     home_fd: int,
     home_dir: pathlib.Path,
-    host_pi_agent_dir: pathlib.Path,
 ) -> str | None:
     """Allow only trusted pi-persistent package specs, rewriting local paths to canonical $HOME/projects/pi-persistent."""
     if spec in TRUSTED_PI_PERSISTENT_REMOTE_SPECS:
@@ -738,19 +748,19 @@ def canonicalize_trusted_pi_persistent_spec(
     if spec.startswith(("npm:", "git:", "http:", "https:", "ssh:")):
         return None
     if spec.startswith("~/"):
-        candidate = pathlib.Path(os.path.normpath(str(home_dir / spec[2:])))
-    elif os.path.isabs(spec):
-        candidate = pathlib.Path(os.path.normpath(spec))
+        rest = spec[2:]
+        if not rest or rest.startswith("/"):
+            return None
+        rel_parts = match_canonical_home_relpath(rest, home_dir, rel_depth=0)
     else:
-        candidate = pathlib.Path(os.path.normpath(str(host_pi_agent_dir / spec)))
-    expected = pathlib.Path(os.path.normpath(str(home_dir / "projects" / "pi-persistent")))
-    if candidate != expected:
+        rel_parts = match_canonical_home_relpath(spec, home_dir, rel_depth=2)
+    if rel_parts != ("projects", "pi-persistent"):
         return None
-    pkg_fd = try_open_rel_dir_nofollow(home_fd, ("projects", "pi-persistent"))
+    pkg_fd = try_open_rel_dir_nofollow(home_fd, rel_parts)
     if pkg_fd is None:
         return None
     os.close(pkg_fd)
-    return str(expected)
+    return str(home_dir.joinpath(*rel_parts))
 
 
 def resolve_authoritative_window(
@@ -786,7 +796,6 @@ def sanitize_pi_settings_doc(
     doc: dict,
     home_fd: int,
     home_dir: pathlib.Path,
-    host_pi_agent_dir: pathlib.Path,
     model_windows: dict[str, int],
     builtin_windows: dict[str, int],
 ) -> dict:
@@ -799,7 +808,7 @@ def sanitize_pi_settings_doc(
     if isinstance(raw_packages, list):
         for item in raw_packages:
             if isinstance(item, str):
-                norm = canonicalize_trusted_pi_persistent_spec(item, home_fd, home_dir, host_pi_agent_dir)
+                norm = canonicalize_trusted_pi_persistent_spec(item, home_fd, home_dir)
                 if norm is not None:
                     trusted_packages.append(norm)
             elif isinstance(item, dict):
@@ -808,7 +817,7 @@ def sanitize_pi_settings_doc(
                 src = item.get("source")
                 if not isinstance(src, str):
                     continue
-                norm = canonicalize_trusted_pi_persistent_spec(src, home_fd, home_dir, host_pi_agent_dir)
+                norm = canonicalize_trusted_pi_persistent_spec(src, home_fd, home_dir)
                 if norm is not None:
                     updated = dict(item)
                     updated["source"] = norm
@@ -941,7 +950,6 @@ def sync_pi_settings_json(
     builtin_windows: dict[str, int],
 ) -> None:
     """Safely read host ~/.pi/agent/settings.json (or synthesize when needed) and write a sanitized 0600 regular file."""
-    host_pi_agent_dir = host_settings.parent
     if os.path.lexists(host_settings):
         raw = read_regular_nofollow_chain(host_settings, max_bytes=256 * 1024)
         try:
@@ -950,7 +958,7 @@ def sync_pi_settings_json(
             raise SystemExit(f"FATAL: invalid JSON in host pi settings {host_settings}: {exc}")
         if not isinstance(doc, dict):
             raise SystemExit(f"FATAL: host pi settings {host_settings} must be a JSON object")
-        sanitized = sanitize_pi_settings_doc(doc, home_fd, home_dir, host_pi_agent_dir, model_windows, builtin_windows)
+        sanitized = sanitize_pi_settings_doc(doc, home_fd, home_dir, model_windows, builtin_windows)
         write_pi_settings_if_changed(pa_fd, sanitized)
         return
 
@@ -984,7 +992,7 @@ def sync_pi_settings_json(
             raise SystemExit("FATAL: refusing non-regular existing .pi/agent/settings.json")
 
     base_doc = existing_doc if existing_doc is not None else {}
-    sanitized = sanitize_pi_settings_doc(base_doc, home_fd, home_dir, host_pi_agent_dir, model_windows, builtin_windows)
+    sanitized = sanitize_pi_settings_doc(base_doc, home_fd, home_dir, model_windows, builtin_windows)
     if existing_doc is not None or sanitized:
         write_pi_settings_if_changed(pa_fd, sanitized)
 
