@@ -161,6 +161,7 @@ var (
 const (
 	devinRateLimitMaxDelay   = 180 * time.Second
 	devinRateLimitMaxRetries = 3
+	devinRateLimitResumeMsg  = "Rate limit reset. Continue from your previous step without restarting and submit your exact result."
 )
 
 func parseDevinRateLimit(screen []byte) (int, time.Duration, bool) {
@@ -196,6 +197,9 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 		}
 		v, err := t.inspect(ctx, b)
 		if err != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
 			return Result{}, fault.New("HERDR_LOST", "Lost ownership of the enrolled terminal")
 		}
 		if v.State == "finished" {
@@ -233,12 +237,14 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 							return Result{}, ctx.Err()
 						case <-timer.C:
 						}
-						_, _ = hc(ctx, 3*time.Second, "send", "--", b.Address, "")
+						_, _ = hc(ctx, 3*time.Second, "send", "--", b.Address, devinRateLimitResumeMsg)
 						rateLimitRetries++
 						last = time.Now()
 					}
 				}
 			}
+		} else if ctx.Err() != nil {
+			return Result{}, ctx.Err()
 		}
 		if time.Since(last) >= t.Idle {
 			return Result{}, context.DeadlineExceeded

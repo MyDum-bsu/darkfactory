@@ -23,6 +23,8 @@ SYSTEM_PROMPT=""
 APPEND_SYSTEM_PROMPTS=()
 AGENT_DIR=""
 RO_BIND_EXTRAS=()
+RW_BIND_OUT=""
+RW_BIND_OUT_SET=0
 OFFLINE=0
 DRY_RUN=0
 PROMPT_ARGS=()
@@ -42,6 +44,7 @@ Options:
   --read-only                    Restrict tools to read-only inspection (read,grep,find,ls)
   --sandbox <read-only|bwrap-ro> Sandbox mode: read-only (tool-only) or bwrap-ro (Linux bwrap --ro-bind)
   --ro-bind-extra <file>         Additional absolute regular file to mount RO in bwrap-ro (repeatable)
+  --rw-bind-out <dir>            Optional 0700 writable output dir in bwrap-ro (at most one; Stage 3 verdict)
   --interactive                  Run native interactive Pi TUI (omit --print and --mode)
   --tools, -t <list>             Explicit comma-separated pi tool allowlist (e.g. read,bash,grep,find,ls)
   --no-tools                     Disable all tools (pure text completion)
@@ -95,6 +98,19 @@ while [ "$#" -gt 0 ]; do
       RO_BIND_EXTRAS+=("$2"); shift 2 ;;
     --ro-bind-extra=*)
       RO_BIND_EXTRAS+=("${1#*=}"); shift ;;
+    --rw-bind-out)
+      [ "$#" -ge 2 ] || { echo "pi-codex: --rw-bind-out requires a directory path" >&2; exit 2; }
+      if [ "${RW_BIND_OUT_SET}" -ne 0 ]; then
+        echo "pi-codex: --rw-bind-out may be specified at most once" >&2
+        exit 2
+      fi
+      RW_BIND_OUT="$2"; RW_BIND_OUT_SET=1; shift 2 ;;
+    --rw-bind-out=*)
+      if [ "${RW_BIND_OUT_SET}" -ne 0 ]; then
+        echo "pi-codex: --rw-bind-out may be specified at most once" >&2
+        exit 2
+      fi
+      RW_BIND_OUT="${1#*=}"; RW_BIND_OUT_SET=1; shift ;;
     --interactive)
       INTERACTIVE=1; shift ;;
     --tools|-t)
@@ -281,7 +297,12 @@ resolve_pi() {
     return 0
   fi
   # Under bwrap-ro, NEVER fall back to $HOME-relative paths.
-  if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
+  if [ "${RW_BIND_OUT_SET}" -eq 1 ] && [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
+  echo "pi-codex: --rw-bind-out requires --sandbox bwrap-ro" >&2
+  exit 2
+fi
+
+if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
     for cand in "${HOME}/.npm-global/bin/pi" "${HOME}/.local/bin/pi" "/usr/local/bin/pi"; do
       if [ -x "${cand}" ]; then
         printf '%s\n' "${cand}"
@@ -336,6 +357,11 @@ build_pi_cmd() {
     CMD+=("--" "${PROMPT}")
   fi
 }
+
+if [ "${RW_BIND_OUT_SET}" -eq 1 ] && [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
+  echo "pi-codex: --rw-bind-out requires --sandbox bwrap-ro" >&2
+  exit 2
+fi
 
 if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
   build_pi_cmd "${PI_EXE}" "${AGENT_DIR}"
@@ -458,6 +484,122 @@ if [ "${#RO_BIND_EXTRAS[@]}" -gt 0 ]; then
   done
 fi
 
+# 3b. Validate optional --rw-bind-out <dir> strictly (Stage 3 verdict output dir ONLY).
+paths_overlap() {
+  local a="$1"
+  local b="$2"
+  [ -n "${a}" ] && [ -n "${b}" ] || return 1
+  if [ "${a}" = "${b}" ] || [[ "${a}" == "${b}"/* ]] || [[ "${b}" == "${a}"/* ]]; then
+    return 0
+  fi
+  return 1
+}
+
+OUT_DIR_REAL=""
+validate_rw_bind_out() {
+  local raw="$1"
+  if [ -z "${raw}" ] || [[ "${raw}" != /* ]]; then
+    echo "pi-codex: --rw-bind-out requires an absolute real directory path: '${raw}'" >&2
+    exit 2
+  fi
+  if [[ "${raw}" == *$'\n'* || "${raw}" == *$'\r'* || "${raw}" == */../* || "${raw}" == */.. || "${raw}" == */./* || "${raw}" == */. ]]; then
+    echo "pi-codex: --rw-bind-out rejects unsafe path: '${raw}'" >&2
+    exit 2
+  fi
+  if [ -L "${raw}" ]; then
+    echo "pi-codex: --rw-bind-out rejects symlink: '${raw}'" >&2
+    exit 2
+  fi
+  if [ ! -d "${raw}" ]; then
+    echo "pi-codex: --rw-bind-out requires an existing directory: '${raw}'" >&2
+    exit 2
+  fi
+  local raw_norm="${raw}"
+  while [ "${#raw_norm}" -gt 1 ] && [[ "${raw_norm}" == */ ]]; do
+    raw_norm="${raw_norm%/}"
+  done
+  local out_real
+  out_real="$(realpath -e -- "${raw}")"
+  if [ "${out_real}" != "${raw_norm}" ] || [ -L "${out_real}" ] || [ ! -d "${out_real}" ]; then
+    echo "pi-codex: --rw-bind-out requires a canonical real directory (no symlinks): '${raw}'" >&2
+    exit 2
+  fi
+  if [ "${out_real}" = "/" ] || [ "${out_real}" = "/tmp" ]; then
+    echo "pi-codex: --rw-bind-out refuses unsafe root/tmp directory: '${out_real}'" >&2
+    exit 2
+  fi
+  if [ -n "${HOME_REAL}" ] && [ "${out_real}" = "${HOME_REAL}" ]; then
+    echo "pi-codex: --rw-bind-out refuses HOME directory: '${out_real}'" >&2
+    exit 2
+  fi
+  if [ -n "${HOME:-}" ] && [ "${out_real}" = "${HOME}" ]; then
+    echo "pi-codex: --rw-bind-out refuses HOME directory: '${out_real}'" >&2
+    exit 2
+  fi
+  if paths_overlap "${out_real}" "${CWD_REAL}"; then
+    echo "pi-codex: --rw-bind-out must not overlap or contain --cwd '${CWD_REAL}': '${out_real}'" >&2
+    exit 2
+  fi
+  local _sys_forbid
+  for _sys_forbid in /etc /usr /bin /lib /lib64 /sbin /proc /sys /dev /boot /root \
+    /tmp/sandbox-home /tmp/pi-agent /tmp/pi-agent-ro /tmp/go-cache /tmp/go-modcache /tmp/go-tmp; do
+    if paths_overlap "${out_real}" "${_sys_forbid}"; then
+      echo "pi-codex: --rw-bind-out refuses protected system/sandbox path '${_sys_forbid}': '${out_real}'" >&2
+      exit 2
+    fi
+  done
+  local _h _rel _hf
+  for _h in "${HOME:-}" "${HOME_REAL}"; do
+    [ -n "${_h}" ] || continue
+    _h="${_h%/}"
+    [ -n "${_h}" ] || continue
+    for _rel in .ssh .config .codex .pi .gemini .local/share; do
+      _hf="${_h}/${_rel}"
+      if paths_overlap "${out_real}" "${_hf}"; then
+        echo "pi-codex: --rw-bind-out refuses sensitive user directory '${_hf}': '${out_real}'" >&2
+        exit 2
+      fi
+    done
+  done
+  local lc_out="${out_real,,}"
+  if [[ "${lc_out}" == */.ssh || "${lc_out}" == */.ssh/* || \
+        "${lc_out}" == */.config/df3 || "${lc_out}" == */.config/df3/* || \
+        "${lc_out}" == */.codex || "${lc_out}" == */.codex/* || \
+        "${lc_out}" == */.pi || "${lc_out}" == */.pi/* || \
+        "${lc_out}" == */.gemini || "${lc_out}" == */.gemini/* ]]; then
+    echo "pi-codex: --rw-bind-out refuses sensitive directory path: '${out_real}'" >&2
+    exit 2
+  fi
+  if [ "${#VALIDATED_EXTRAS[@]}" -gt 0 ]; then
+    local _ex _ex_real
+    for _ex in "${VALIDATED_EXTRAS[@]}"; do
+      _ex_real="$(realpath -e -- "${_ex}")"
+      if paths_overlap "${out_real}" "${_ex}" || paths_overlap "${out_real}" "${_ex_real}"; then
+        echo "pi-codex: --rw-bind-out must not overlap --ro-bind-extra file: '${out_real}'" >&2
+        exit 2
+      fi
+    done
+  fi
+  local stat_info out_mode out_uid cur_uid
+  stat_info="$(stat -c '%a %u' -- "${out_real}")"
+  out_mode="${stat_info%% *}"
+  out_uid="${stat_info#* }"
+  cur_uid="$(id -u)"
+  if [ "${out_mode}" != "700" ]; then
+    echo "pi-codex: --rw-bind-out requires directory mode 0700 (got ${out_mode}): '${out_real}'" >&2
+    exit 2
+  fi
+  if [ "${out_uid}" != "${cur_uid}" ]; then
+    echo "pi-codex: --rw-bind-out must be owned by current uid ${cur_uid} (got ${out_uid}): '${out_real}'" >&2
+    exit 2
+  fi
+  OUT_DIR_REAL="${out_real}"
+}
+
+if [ "${RW_BIND_OUT_SET}" -eq 1 ]; then
+  validate_rw_bind_out "${RW_BIND_OUT}"
+fi
+
 # 4. Validate DF3_RUN_RECEIPT when set (must be an absolute Unix socket path).
 RECEIPT_SOCKET=""
 if [ -n "${DF3_RUN_RECEIPT:-}" ]; then
@@ -488,6 +630,13 @@ elif [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
   fi
 elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.pi/agent" ]; then
   SRC_AGENT_DIR="${HOME}/.pi/agent"
+fi
+if [ -n "${OUT_DIR_REAL}" ] && [ -n "${SRC_AGENT_DIR}" ]; then
+  _src_agent_real="$(realpath -e -- "${SRC_AGENT_DIR}")"
+  if paths_overlap "${OUT_DIR_REAL}" "${_src_agent_real}"; then
+    echo "pi-codex: --rw-bind-out must not overlap agent-dir '${_src_agent_real}': '${OUT_DIR_REAL}'" >&2
+    exit 2
+  fi
 fi
 
 TARGET_PROVIDER="${MODEL%%/*}"
@@ -703,6 +852,10 @@ if [ -f "${CWD_REAL}/.git" ] && [ ! -L "${CWD_REAL}/.git" ]; then
     fi
     if [ -d "${_gitdir_raw}" ]; then
       _gitdir_real="$(realpath -e -- "${_gitdir_raw}")"
+      if [ -n "${OUT_DIR_REAL}" ] && paths_overlap "${OUT_DIR_REAL}" "${_gitdir_real}"; then
+        echo "pi-codex: --rw-bind-out must not overlap worktree gitdir '${_gitdir_real}': '${OUT_DIR_REAL}'" >&2
+        exit 2
+      fi
       add_ro_bind "${_gitdir_real}" "${_gitdir_real}"
       if [ -f "${_gitdir_real}/commondir" ]; then
         _commondir_raw=""
@@ -714,6 +867,10 @@ if [ -f "${CWD_REAL}/.git" ] && [ ! -L "${CWD_REAL}/.git" ]; then
           fi
           if [ -d "${_commondir_raw}" ]; then
             _commondir_real="$(realpath -e -- "${_commondir_raw}")"
+            if [ -n "${OUT_DIR_REAL}" ] && paths_overlap "${OUT_DIR_REAL}" "${_commondir_real}"; then
+              echo "pi-codex: --rw-bind-out must not overlap git commondir '${_commondir_real}': '${OUT_DIR_REAL}'" >&2
+              exit 2
+            fi
             add_ro_bind "${_commondir_real}" "${_commondir_real}"
           fi
         fi
@@ -825,6 +982,11 @@ if [ "${#VALIDATED_EXTRAS[@]}" -gt 0 ]; then
   done
 fi
 
+# Bind ONLY the single validated 0700 Stage 3 output directory writable when requested.
+if [ -n "${OUT_DIR_REAL}" ]; then
+  BWRAP_CMD+=(--bind "${OUT_DIR_REAL}" "${OUT_DIR_REAL}")
+fi
+
 # Bind ONLY the exact DF3_RUN_RECEIPT Unix socket when set.
 if [ -n "${RECEIPT_SOCKET}" ]; then
   BWRAP_CMD+=(--bind "${RECEIPT_SOCKET}" "${RECEIPT_SOCKET}")
@@ -849,7 +1011,7 @@ BWRAP_CMD+=(
   --setenv TERM "${TERM:-xterm-256color}"
 )
 
-for _pass_var in DF3_RUN_ID DF3_RUN_RECEIPT DF3_RUN_PROOF LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
+for _pass_var in DF3_RUN_ID DF3_RUN_RECEIPT DF3_RUN_PROOF DF3_SPEC_REVIEW_OUT DF3_SPEC_REVIEW_CASE LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
   if [ -n "${!_pass_var+x}" ]; then
     BWRAP_CMD+=(--setenv "${_pass_var}" "${!_pass_var}")
   fi

@@ -346,6 +346,104 @@ func mountBinaryRO(binPath, hostHome, hostHomeReal string, addRO func(string, st
 	return binReal
 }
 
+func isForbiddenAuthTarget(p, hostHome, hostHomeReal string) bool {
+	c := filepath.Clean(p)
+	if isHostRootOrHome(c, hostHome, hostHomeReal) {
+		return true
+	}
+	lc := strings.ToLower(c)
+	base := strings.ToLower(filepath.Base(c))
+	if lc == "/etc/shadow" || lc == "/etc/gshadow" || lc == "/etc/hilbert" || strings.HasPrefix(lc, "/etc/hilbert/") {
+		return true
+	}
+	if lc == "/.ssh" || strings.Contains(lc, "/.ssh/") || strings.HasSuffix(lc, "/.ssh") {
+		return true
+	}
+	if base == "book.db" || strings.HasPrefix(base, "book.db-") {
+		return true
+	}
+	if strings.Contains(lc, "/.config/df3/") || strings.HasSuffix(lc, "/.config/df3") {
+		return true
+	}
+	return false
+}
+
+func resolveRegularAuthFile(src, hostHome, hostHomeReal string) (string, bool) {
+	if strings.TrimSpace(src) == "" || !filepath.IsAbs(src) {
+		return "", false
+	}
+	realP, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return "", false
+	}
+	st, err := os.Stat(realP)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", false
+	}
+	if isForbiddenAuthTarget(src, hostHome, hostHomeReal) || isForbiddenAuthTarget(realP, hostHome, hostHomeReal) {
+		return "", false
+	}
+	return realP, true
+}
+
+// mountCLIAuthRO stages ONLY the minimal read-only CLI auth/config files needed
+// for provider into ephemeral /tmp/sandbox-home inside bwrap. It NEVER mounts
+// hostHome or unrelated host directories; session/cache writes stay in tmpfs.
+func mountCLIAuthRO(provider, hostHome, hostHomeReal string, addDir func(string), addRO func(string, string)) {
+	type authEntry struct {
+		hostRel    string
+		sandboxDst string
+	}
+	var dirs []string
+	var files []authEntry
+	switch provider {
+	case "devin":
+		dirs = []string{
+			"/tmp/sandbox-home/.local/share",
+			"/tmp/sandbox-home/.local/share/devin",
+			"/tmp/sandbox-home/.local/share/devin/cli",
+			"/tmp/sandbox-home/.config/devin",
+		}
+		files = []authEntry{
+			{
+				hostRel:    filepath.Join(".local", "share", "devin", "credentials.toml"),
+				sandboxDst: "/tmp/sandbox-home/.local/share/devin/credentials.toml",
+			},
+			{
+				hostRel:    filepath.Join(".config", "devin", "config.json"),
+				sandboxDst: "/tmp/sandbox-home/.config/devin/config.json",
+			},
+		}
+	case "agy":
+		dirs = []string{
+			"/tmp/sandbox-home/.gemini",
+			"/tmp/sandbox-home/.gemini/antigravity-cli",
+		}
+		const agySandboxDir = "/tmp/sandbox-home/.gemini/antigravity-cli"
+		for _, name := range []string{"antigravity-oauth-token", "installation_id", "jetski_state.pbtxt"} {
+			files = append(files, authEntry{
+				hostRel:    filepath.Join(".gemini", "antigravity-cli", name),
+				sandboxDst: agySandboxDir + "/" + name,
+			})
+		}
+	default:
+		return
+	}
+
+	for _, d := range dirs {
+		addDir(d)
+	}
+	if strings.TrimSpace(hostHome) == "" {
+		return
+	}
+	for _, f := range files {
+		src := filepath.Join(hostHome, f.hostRel)
+		if realP, ok := resolveRegularAuthFile(src, hostHome, hostHomeReal); ok {
+			addRO(realP, f.sandboxDst)
+		}
+	}
+}
+
 // BuildSandboxArgv constructs the OS-level read-only sandboxed argv for any Stage 3 seat:
 //   - openai: `pi-codex --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
 //   - devin/anthropic and google (agy): controller minimal-mount `bwrap` wrapper
@@ -420,10 +518,14 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 			"--thinking", "high",
 			"--cwd", spec.Repo,
 			"--sandbox", "bwrap-ro",
+			"--interactive",
 			"--ro-bind-extra", spec.StagedTranscript,
 		}
 		if spec.StagedPrompt != "" {
 			argv = append(argv, "--ro-bind-extra", spec.StagedPrompt)
+		}
+		if outDirClean != "" {
+			argv = append(argv, "--rw-bind-out", outDirClean)
 		}
 		argv = append(argv, "--tools", "read,grep,find,ls,bash", "--", spec.PromptText)
 		return argv, nil
@@ -459,7 +561,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 			"devin",
 			"--model", base + "-high",
 			"--process-model", "in-process",
-			"--permission-mode", "smart",
+			"--permission-mode", "dangerous",
 			"--respect-workspace-trust", "false",
 			"--", spec.PromptText,
 		}
@@ -542,8 +644,24 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		"--dir", "/tmp/sandbox-home/.cache",
 		"--dir", "/tmp/sandbox-home/.config",
 		"--dir", "/tmp/sandbox-home/.local",
+		"--dir", "/tmp/sandbox-home/.local/share",
 		"--dir", "/tmp/sandbox-home/.local/state",
 	)
+	mountedDir := map[string]bool{
+		"/tmp/sandbox-home":              true,
+		"/tmp/sandbox-home/.cache":       true,
+		"/tmp/sandbox-home/.config":      true,
+		"/tmp/sandbox-home/.local":       true,
+		"/tmp/sandbox-home/.local/share": true,
+		"/tmp/sandbox-home/.local/state": true,
+	}
+	addDir := func(d string) {
+		if mountedDir[d] {
+			return
+		}
+		mountedDir[d] = true
+		argv = append(argv, "--dir", d)
+	}
 
 	// Mount RO repository (+ RO git worktree metadata if applicable).
 	addRO(repoReal, repoReal)
@@ -558,14 +676,16 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		addRO(spec.StagedPrompt, spec.StagedPrompt)
 	}
 
-	// When executing for real, resolve the adapter binary and mount ONLY that binary (or its
-	// node_modules package dir) RO if it resides outside /usr, never exposing host $HOME.
+	// When executing for real, resolve the adapter binary, mount ONLY that binary (or its
+	// node_modules package dir) RO if it resides outside /usr, and mount ONLY the exact
+	// minimal RO CLI auth file(s) for the provider into /tmp/sandbox-home — never exposing host $HOME.
 	if !spec.SkipBinLookup {
 		foundBin, err := exec.LookPath(inner[0])
 		if err != nil {
 			return nil, fault.New("SANDBOX_UNAVAILABLE", "Stage 3 adapter binary is unavailable: "+inner[0])
 		}
 		inner[0] = mountBinaryRO(foundBin, hostHome, hostHomeReal, addRO, addSymlink)
+		mountCLIAuthRO(spec.Seat.Provider, hostHome, hostHomeReal, addDir, addRO)
 	}
 
 	// Writable ONLY the staged output directory.
@@ -573,14 +693,23 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		argv = append(argv, "--bind", outDirClean, outDirClean)
 	}
 
+	sandboxPath := "/usr/local/bin:/usr/bin:/bin"
+	if filepath.IsAbs(inner[0]) {
+		binDir := filepath.Dir(inner[0])
+		if binDir != "" && binDir != "/" && binDir != "/usr/local/bin" && binDir != "/usr/bin" && binDir != "/bin" {
+			sandboxPath = binDir + ":" + sandboxPath
+		}
+	}
+
 	argv = append(argv,
 		"--chdir", repoClean,
 		"--setenv", "HOME", "/tmp/sandbox-home",
 		"--setenv", "XDG_CACHE_HOME", "/tmp/sandbox-home/.cache",
 		"--setenv", "XDG_CONFIG_HOME", "/tmp/sandbox-home/.config",
+		"--setenv", "XDG_DATA_HOME", "/tmp/sandbox-home/.local/share",
 		"--setenv", "XDG_STATE_HOME", "/tmp/sandbox-home/.local/state",
 		"--setenv", "TMPDIR", "/tmp",
-		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+		"--setenv", "PATH", sandboxPath,
 		"--setenv", "TERM", "xterm-256color",
 		"--setenv", "LANG", "C.UTF-8",
 		"--setenv", "GIT_TERMINAL_PROMPT", "0",
@@ -682,6 +811,9 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	}
 	defer os.RemoveAll(stageDir)
 	_ = os.Chmod(stageDir, 0700)
+	if realStage, rErr := filepath.EvalSymlinks(stageDir); rErr == nil {
+		stageDir = realStage
+	}
 
 	tmpHome := filepath.Join(stageDir, "home")
 	tmpOutDir := filepath.Join(stageDir, "out")
@@ -730,6 +862,22 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		"DF3_SPEC_REVIEW_OUT":  outFile,
 		"DF3_SPEC_REVIEW_CASE": req.CaseID,
 	}
+	if req.Seat.Family == "openai" && !e.SkipBinLookup {
+		agentDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
+		if agentDir == "" {
+			if hostHome, _ := hostHomePaths(); hostHome != "" {
+				cand := filepath.Join(hostHome, ".pi", "agent")
+				if st, sErr := os.Stat(cand); sErr == nil && st.IsDir() {
+					agentDir = cand
+				}
+			}
+		}
+		if agentDir != "" {
+			if st, sErr := os.Stat(agentDir); sErr == nil && st.IsDir() {
+				env["PI_CODING_AGENT_DIR"] = agentDir
+			}
+		}
+	}
 	params, err := BuildHerdrRunParams(req.SpaceID, req.Project, req.CaseID, req.RunID, req.Repo, req.Machine, tabTitle, argv, env)
 	if err != nil {
 		return ReviewOutput{}, "", err
@@ -753,6 +901,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 
 	tick := time.NewTicker(poll)
 	defer tick.Stop()
+	var stableOut []byte
 	for {
 		info, err := rpc.Inspect(runCtx, addr)
 		if err != nil {
@@ -760,6 +909,23 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		}
 		if info.State == "finished" {
 			break
+		}
+		if outFile != "" {
+			if b, rErr := os.ReadFile(outFile); rErr == nil && len(bytes.TrimSpace(b)) > 0 {
+				if _, pErr := ParseReviewOutput(b); pErr == nil {
+					timer := time.NewTimer(250 * time.Millisecond)
+					select {
+					case <-runCtx.Done():
+						timer.Stop()
+						return ReviewOutput{}, tabTitle, fault.New("SPEC_REVIEW_TIMEOUT", "Stage 3 blind review timed out")
+					case <-timer.C:
+					}
+					if b2, rErr2 := os.ReadFile(outFile); rErr2 == nil && bytes.Equal(b, b2) {
+						stableOut = b2
+						break
+					}
+				}
+			}
 		}
 		select {
 		case <-runCtx.Done():
@@ -770,7 +936,9 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 
 	// Prefer explicit isolated verdict.json written by the reviewer; fall back to Herdr screen JSON.
 	var rawOut []byte
-	if b, err := os.ReadFile(outFile); err == nil && len(bytes.TrimSpace(b)) > 0 {
+	if len(stableOut) > 0 {
+		rawOut = stableOut
+	} else if b, err := os.ReadFile(outFile); err == nil && len(bytes.TrimSpace(b)) > 0 {
 		rawOut = b
 	} else {
 		screen, err := rpc.ReadScreen(context.Background(), addr)

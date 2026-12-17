@@ -1197,6 +1197,9 @@ func TestHerdrWaitDevinRateLimitAutoRetry(t *testing.T) {
 	if devinRateLimitBuffer != 10*time.Second {
 		t.Fatalf("default devinRateLimitBuffer = %v, want 10s", devinRateLimitBuffer)
 	}
+	if strings.TrimSpace(devinRateLimitResumeMsg) == "" {
+		t.Fatal("devinRateLimitResumeMsg must be non-empty")
+	}
 
 	// Unit tests for screen rate-limit parser.
 	for _, tc := range []struct {
@@ -1290,10 +1293,14 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
+		wantSendLine := "send -- " + b.Address + " " + devinRateLimitResumeMsg
 		sends := 0
 		for _, line := range strings.Split(string(rawLog), "\n") {
 			if strings.HasPrefix(line, "send -- "+b.Address) {
 				sends++
+				if line != wantSendLine {
+					t.Fatalf("hc send line = %q, want non-empty resume message %q", line, wantSendLine)
+				}
 			}
 		}
 		if sends != 1 {
@@ -1329,10 +1336,14 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
+		wantSendLine := "send -- " + b.Address + " " + devinRateLimitResumeMsg
 		sends := 0
 		for _, line := range strings.Split(string(rawLog), "\n") {
 			if strings.HasPrefix(line, "send -- "+b.Address) {
 				sends++
+				if line != wantSendLine {
+					t.Fatalf("hc send line = %q, want non-empty resume message %q", line, wantSendLine)
+				}
 			}
 		}
 		if sends != 3 {
@@ -1392,7 +1403,14 @@ esac
 		defer cancel()
 
 		go func() {
-			time.Sleep(100 * time.Millisecond)
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if raw, err := os.ReadFile(logFile); err == nil && strings.Contains(string(raw), "read --json") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(30 * time.Millisecond)
 			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
 		}()
 
@@ -1401,7 +1419,7 @@ esac
 		if err != nil || res.Verdict != "APPROVE" {
 			t.Fatalf("expected interrupted APPROVE, got (%+v, %v)", res, err)
 		}
-		if time.Since(start) > time.Second {
+		if time.Since(start) > 2*time.Second {
 			t.Fatalf("wait() was not interrupted promptly by m.accepted: elapsed=%v", time.Since(start))
 		}
 		rawLog, _ := os.ReadFile(logFile)
@@ -1418,7 +1436,14 @@ esac
 		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 50*time.Millisecond, screenFile)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		go func() {
-			time.Sleep(100 * time.Millisecond)
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if raw, err := os.ReadFile(logFile); err == nil && strings.Contains(string(raw), "read --json") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(30 * time.Millisecond)
 			cancel()
 		}()
 
@@ -1427,7 +1452,7 @@ esac
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-		if time.Since(start) > time.Second {
+		if time.Since(start) > 2*time.Second {
 			t.Fatalf("wait() was not interrupted promptly by ctx cancel: elapsed=%v", time.Since(start))
 		}
 		rawLog, _ := os.ReadFile(logFile)

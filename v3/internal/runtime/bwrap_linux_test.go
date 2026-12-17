@@ -1476,6 +1476,291 @@ print("UNSAFE_GOMODCACHE_BLOCKED_OK")
 	})
 }
 
+func TestBwrapRoRwBindOutValidationAndIsolation(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	fakeHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fakeHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wtDir, wtGitDir, commonDir, _ := setupRealWorktree(t, fakeHome)
+
+	// Private host file under fakeHome that must stay invisible.
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".ssh"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".ssh", "id_ed25519"), []byte("ssh-fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid 0700 Stage 3 output directory outside repo and fakeHome.
+	stageParent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(stageParent, "stage-out")
+	if err := os.MkdirAll(outDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	verdictPath := filepath.Join(outDir, "verdict.json")
+
+	// 1. Positive test: --rw-bind-out allows writing verdict.json inside outDir, forwards
+	//    DF3_SPEC_REVIEW_OUT + DF3_SPEC_REVIEW_CASE through --clearenv, strips unlisted vars,
+	//    and keeps $CWD_REAL, worktree gitdir, and commondir strictly EROFS.
+	stubDir := t.TempDir()
+	fakePi := filepath.Join(stubDir, "fake-pi-rw-out")
+	script := `#!/usr/bin/env python3
+import errno, json, os, sys
+
+wt = ` + jsonString(wtDir) + `
+wt_git = ` + jsonString(wtGitDir) + `
+common_git = ` + jsonString(commonDir) + `
+fake_home = ` + jsonString(fakeHome) + `
+want_out = ` + jsonString(verdictPath) + `
+
+if os.environ.get("DF3_SPEC_REVIEW_OUT") != want_out:
+    sys.exit(f"FAIL: DF3_SPEC_REVIEW_OUT={os.environ.get('DF3_SPEC_REVIEW_OUT')!r}, want {want_out!r}")
+if os.environ.get("DF3_SPEC_REVIEW_CASE") != "case-stage3-test":
+    sys.exit(f"FAIL: DF3_SPEC_REVIEW_CASE={os.environ.get('DF3_SPEC_REVIEW_CASE')!r}")
+if "UNLISTED_STAGE3_VAR" in os.environ:
+    sys.exit("FAIL: UNLISTED_STAGE3_VAR leaked through --clearenv")
+
+# Writing inside validated 0700 outDir MUST succeed.
+payload = {"status": "pass", "summary": "bwrap rw-bind-out ok"}
+with open(want_out, "w") as f:
+    json.dump(payload, f)
+
+# Writing to $CWD_REAL, gitdir, and commondir MUST fail with EROFS.
+for ro_probe in (
+    os.path.join(wt, "write-probe.txt"),
+    os.path.join(wt_git, "git-probe.txt"),
+    os.path.join(common_git, "common-probe.txt"),
+):
+    try:
+        with open(ro_probe, "w") as f:
+            f.write("mutated")
+        sys.exit(f"FAIL: write succeeded unexpectedly on {ro_probe}")
+    except OSError as e:
+        if e.errno != errno.EROFS:
+            sys.exit(f"FAIL: expected EROFS on {ro_probe}, got {e.errno} ({e})")
+
+# Host private .ssh MUST stay ENOENT.
+try:
+    os.stat(os.path.join(fake_home, ".ssh"))
+    sys.exit("FAIL: host .ssh visible inside sandbox")
+except FileNotFoundError:
+    pass
+
+print("RW_BIND_OUT_OK")
+`
+	if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, flagForm := range [][]string{
+		{"--rw-bind-out", outDir},
+		{"--rw-bind-out=" + outDir},
+	} {
+		_ = os.Remove(verdictPath)
+		args := []string{
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+		}
+		args = append(args, flagForm...)
+		args = append(args, "--", "stage 3 blind review")
+		cmd := exec.CommandContext(t.Context(), wrapper, args...)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + fakeHome,
+			"PI_BIN=" + fakePi,
+			"DF3_SPEC_REVIEW_OUT=" + verdictPath,
+			"DF3_SPEC_REVIEW_CASE=case-stage3-test",
+			"UNLISTED_STAGE3_VAR=must-be-stripped",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("rw-bind-out (%v) failed: %v\n%s", flagForm, err, out)
+		}
+		if !strings.Contains(string(out), "RW_BIND_OUT_OK") {
+			t.Fatalf("rw-bind-out (%v) missing marker:\n%s", flagForm, out)
+		}
+		gotBytes, err := os.ReadFile(verdictPath)
+		if err != nil || !strings.Contains(string(gotBytes), "bwrap rw-bind-out ok") {
+			t.Fatalf("verdict.json not written cleanly to host outDir: err=%v body=%q", err, string(gotBytes))
+		}
+	}
+
+	// 2. Negative fail-closed tests: unsafe paths, overlaps, symlinks, non-0700, duplicates, wrong mode.
+	noopPi := filepath.Join(stubDir, "noop-pi")
+	if err := os.WriteFile(noopPi, []byte("#!/usr/bin/env bash\necho SHOULD_NOT_RUN\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare mode-0700 unsafe fixtures so every path rule is tested independently of mode checks.
+	subInWt := filepath.Join(wtDir, "sub-0700")
+	if err := os.MkdirAll(subInWt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(subInWt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wtAncestor := filepath.Dir(wtDir)
+	if err := os.Chmod(wtAncestor, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wtDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wtGitDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(commonDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sensitive user dirs under fakeHome (all mode 0700).
+	sensitiveHomeDirs := []string{
+		".ssh",
+		".config",
+		filepath.Join(".config", "devin"),
+		".codex",
+		".pi",
+		".gemini",
+		".local",
+		filepath.Join(".local", "share"),
+		filepath.Join(".local", "share", "devin"),
+	}
+	for _, rel := range sensitiveHomeDirs {
+		d := filepath.Join(fakeHome, rel)
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Symlink fixtures.
+	directSym := filepath.Join(stageParent, "out-sym")
+	if err := os.Symlink(outDir, directSym); err != nil {
+		t.Fatal(err)
+	}
+	parentSym := filepath.Join(stageParent, "parent-sym")
+	if err := os.Symlink(stageParent, parentSym); err != nil {
+		t.Fatal(err)
+	}
+	viaParentSym := filepath.Join(parentSym, "stage-out")
+
+	// Regular file fixture.
+	regularFile := filepath.Join(stageParent, "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("file\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-0700 directory fixtures.
+	badModeDirs := map[string]os.FileMode{
+		"mode_0755": 0755,
+		"mode_0750": 0750,
+		"mode_0711": 0711,
+		"mode_0777": 0777,
+		"mode_0500": 0500,
+	}
+	badModePaths := map[string]string{}
+	for name, perm := range badModeDirs {
+		d := filepath.Join(stageParent, name)
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, perm); err != nil {
+			t.Fatal(err)
+		}
+		badModePaths[name] = d
+	}
+
+	// Parent of --ro-bind-extra file (mode 0700).
+	extraParent := filepath.Join(stageParent, "extra-parent")
+	if err := os.MkdirAll(extraParent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extraParent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	extraFile := filepath.Join(extraParent, "transcript.jsonl")
+	if err := os.WriteFile(extraFile, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir2 := filepath.Join(stageParent, "stage-out-2")
+	if err := os.MkdirAll(outDir2, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	negCases := []struct {
+		name string
+		args []string
+	}{
+		{"duplicate_flag", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", outDir, "--rw-bind-out", outDir2, "--", "hi"}},
+		{"duplicate_eq_flag", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", outDir, "--rw-bind-out=" + outDir2, "--", "hi"}},
+		{"without_bwrap_ro", []string{"--sandbox", "read-only", "--cwd", wtDir, "--rw-bind-out", outDir, "--", "hi"}},
+		{"empty_path", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out=", "--", "hi"}},
+		{"relative_path", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", "relative/out", "--", "hi"}},
+		{"missing_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", filepath.Join(stageParent, "does-not-exist"), "--", "hi"}},
+		{"regular_file", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", regularFile, "--", "hi"}},
+		{"direct_symlink", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", directSym, "--", "hi"}},
+		{"symlink_parent", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", viaParentSym, "--", "hi"}},
+		{"root_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", "/", "--", "hi"}},
+		{"tmp_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", "/tmp", "--", "hi"}},
+		{"etc_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", "/etc", "--", "hi"}},
+		{"usr_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", "/usr", "--", "hi"}},
+		{"home_dir", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", fakeHome, "--", "hi"}},
+		{"cwd_exact", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", wtDir, "--", "hi"}},
+		{"cwd_child", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", subInWt, "--", "hi"}},
+		{"cwd_ancestor", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", wtAncestor, "--", "hi"}},
+		{"gitdir_overlap", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", wtGitDir, "--", "hi"}},
+		{"commondir_overlap", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", commonDir, "--", "hi"}},
+		{"ro_bind_extra_ancestor", []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--ro-bind-extra", extraFile, "--rw-bind-out", extraParent, "--", "hi"}},
+	}
+	for _, rel := range sensitiveHomeDirs {
+		negCases = append(negCases, struct {
+			name string
+			args []string
+		}{
+			name: "home_" + strings.NewReplacer("/", "_", ".", "dot_").Replace(rel),
+			args: []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", filepath.Join(fakeHome, rel), "--", "hi"},
+		})
+	}
+	for name, p := range badModePaths {
+		negCases = append(negCases, struct {
+			name string
+			args []string
+		}{
+			name: name,
+			args: []string{"--sandbox", "bwrap-ro", "--cwd", wtDir, "--rw-bind-out", p, "--", "hi"},
+		})
+	}
+
+	for _, tc := range negCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			c := exec.CommandContext(t.Context(), wrapper, tc.args...)
+			c.Env = []string{
+				"PATH=/usr/bin:/bin",
+				"HOME=" + fakeHome,
+				"PI_BIN=" + noopPi,
+			}
+			out, err := c.CombinedOutput()
+			if err == nil || strings.Contains(string(out), "SHOULD_NOT_RUN") {
+				t.Fatalf("%s: expected fail-closed rejection, got err=%v out=%s", tc.name, err, out)
+			}
+		})
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

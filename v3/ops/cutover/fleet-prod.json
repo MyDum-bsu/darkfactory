@@ -47,6 +47,7 @@
       "agy"
     ],
     "worker": [
+      "codex",
       "agy"
     ],
     "critic": [

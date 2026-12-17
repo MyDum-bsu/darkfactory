@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 const testSessionUUID = "11111111-2222-3333-4444-555555555555"
@@ -1014,4 +1016,566 @@ projects:
 	if !parsed.DryRun || parsed.Round != 1 || parsed.SelectedSeat.Family != "openai" || parsed.ManifestSHA256 == "" {
 		t.Fatalf("unexpected CLI dry-run result: %+v", parsed)
 	}
+}
+
+func TestStage3HardeningDevinDangerousAndOpenAIInteractiveRwBindOut(t *testing.T) {
+	repo := t.TempDir()
+	stage := t.TempDir()
+	transcript := filepath.Join(stage, "transcript_full.jsonl")
+	promptFile := filepath.Join(stage, "prompt.txt")
+	tmpHome := filepath.Join(stage, "home")
+	tmpOut := filepath.Join(stage, "out")
+
+	// 1. Devin Stage 3 seats must use --permission-mode dangerous (never smart).
+	for _, seat := range []runtime.Seat{
+		{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+		{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
+	} {
+		argv, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             seat,
+			Repo:             repo,
+			StagedTranscript: transcript,
+			StagedPrompt:     promptFile,
+			TmpHome:          tmpHome,
+			TmpOutDir:        tmpOut,
+			OutFile:          filepath.Join(tmpOut, "verdict.json"),
+			PromptText:       "review",
+			SkipBinLookup:    true,
+		})
+		if err != nil {
+			t.Fatalf("BuildSandboxArgv(%+v) failed: %v", seat, err)
+		}
+		sep := slices.Index(argv, "--")
+		if sep < 0 {
+			t.Fatalf("missing -- separator in argv: %v", argv)
+		}
+		inner := argv[sep+1:]
+		pmIdx := slices.Index(inner, "--permission-mode")
+		if pmIdx < 0 || pmIdx+1 >= len(inner) || inner[pmIdx+1] != "dangerous" {
+			t.Fatalf("Devin Stage 3 (%+v) must set --permission-mode dangerous, got inner=%v", seat, inner)
+		}
+		if slices.Contains(inner, "smart") {
+			t.Fatalf("Devin Stage 3 (%+v) must not use smart permission mode, got inner=%v", seat, inner)
+		}
+	}
+
+	// 2. OpenAI Stage 3 uses pi-codex --sandbox bwrap-ro --interactive + --rw-bind-out when TmpOutDir is set.
+	argvWithOut, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		TmpOutDir:        tmpOut,
+		OutFile:          filepath.Join(tmpOut, "verdict.json"),
+		PromptText:       "review",
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSandboxArgv(openai with out) failed: %v", err)
+	}
+	dashIdx := slices.Index(argvWithOut, "--")
+	if dashIdx < 0 {
+		t.Fatalf("missing -- separator in openai argv: %v", argvWithOut)
+	}
+	flags := argvWithOut[:dashIdx]
+	if !slices.Contains(flags, "--interactive") {
+		t.Fatalf("OpenAI Stage 3 argv missing --interactive: %v", argvWithOut)
+	}
+	rwIdx := slices.Index(flags, "--rw-bind-out")
+	if rwIdx < 0 || rwIdx+1 >= len(flags) || flags[rwIdx+1] != tmpOut {
+		t.Fatalf("OpenAI Stage 3 argv missing --rw-bind-out %s: %v", tmpOut, argvWithOut)
+	}
+
+	// Without TmpOutDir, --interactive is still set and --rw-bind-out is omitted.
+	argvNoOut, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		PromptText:       "review",
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSandboxArgv(openai without out) failed: %v", err)
+	}
+	if !slices.Contains(argvNoOut, "--interactive") {
+		t.Fatalf("OpenAI Stage 3 argv without outDir missing --interactive: %v", argvNoOut)
+	}
+	if slices.Contains(argvNoOut, "--rw-bind-out") {
+		t.Fatalf("OpenAI Stage 3 argv without outDir must omit --rw-bind-out: %v", argvNoOut)
+	}
+}
+
+type liveInteractiveRPC struct {
+	mu      sync.Mutex
+	calls   []string
+	onStart func(outFile string)
+}
+
+func (l *liveInteractiveRPC) RunTerminal(_ context.Context, params map[string]any) (string, int, error) {
+	l.mu.Lock()
+	l.calls = append(l.calls, "terminal.run")
+	l.mu.Unlock()
+	if l.onStart != nil {
+		if env, ok := params["env"].(map[string]string); ok {
+			l.onStart(env["DF3_SPEC_REVIEW_OUT"])
+		}
+	}
+	return "t888", 8888, nil
+}
+
+func (l *liveInteractiveRPC) Inspect(_ context.Context, _ string) (TerminalInfo, error) {
+	l.mu.Lock()
+	l.calls = append(l.calls, "inspect")
+	l.mu.Unlock()
+	return TerminalInfo{Address: "t888", State: "live", PID: 8888}, nil
+}
+
+func (l *liveInteractiveRPC) ReadScreen(_ context.Context, _ string) ([]byte, error) {
+	l.mu.Lock()
+	l.calls = append(l.calls, "read")
+	l.mu.Unlock()
+	return []byte("interactive TUI prompt>"), nil
+}
+
+func (l *liveInteractiveRPC) KeepOff(_ context.Context, _ string) error {
+	l.mu.Lock()
+	l.calls = append(l.calls, "keep_off")
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *liveInteractiveRPC) Kill(_ context.Context, _ string) error {
+	l.mu.Lock()
+	l.calls = append(l.calls, "kill")
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *liveInteractiveRPC) snapshotCalls() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
+func TestHerdrExecutorLiveInteractiveOutFilePollEarlyExit(t *testing.T) {
+	repo := t.TempDir()
+
+	t.Run("breaks_early_after_stable_verdict_and_calls_keep_off_before_kill", func(t *testing.T) {
+		var wg sync.WaitGroup
+		rpc := &liveInteractiveRPC{
+			onStart: func(outFile string) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					// 1. Write partial/invalid JSON first; poller must NOT break early.
+					time.Sleep(25 * time.Millisecond)
+					_ = os.WriteFile(outFile, []byte(`{"status":"pass"`), 0600)
+
+					// 2. Write valid draft v1, then overwrite within 250ms stability window with v2.
+					time.Sleep(45 * time.Millisecond)
+					draft, _ := json.Marshal(ReviewOutput{Status: "revise", Summary: "Draft verdict v1"})
+					_ = os.WriteFile(outFile, draft, 0600)
+
+					time.Sleep(80 * time.Millisecond)
+					finalVerdict, _ := json.Marshal(ReviewOutput{Status: "pass", Summary: "Final stable interactive verdict"})
+					_ = os.WriteFile(outFile, finalVerdict, 0600)
+				}()
+			},
+		}
+
+		execImpl := HerdrExecutor{
+			RPC:           rpc,
+			PollInterval:  20 * time.Millisecond,
+			SkipBinLookup: true,
+		}
+		start := time.Now()
+		out, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+			Project:     "darkfactory",
+			CaseID:      "case-live-poll-1",
+			Round:       1,
+			RunID:       "sr-live-poll-1",
+			SpaceID:     "sp-enrolled-123",
+			Repo:        repo,
+			Seat:        runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+			Prompt:      "blind review",
+			SessionRaw:  []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+			WallTimeout: 5 * time.Second,
+		})
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("Execute failed on live interactive verdict: %v", err)
+		}
+		if out.Status != "pass" || out.Summary != "Final stable interactive verdict" {
+			t.Fatalf("unexpected parsed verdict: %+v", out)
+		}
+		if elapsed := time.Since(start); elapsed >= 3*time.Second {
+			t.Fatalf("expected early exit well before wall timeout, took %v", elapsed)
+		}
+		calls := rpc.snapshotCalls()
+		keepOffIdx := slices.Index(calls, "keep_off")
+		killIdx := slices.Index(calls, "kill")
+		if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+			t.Fatalf("expected KeepOff strictly before Kill on live early exit, got calls=%v", calls)
+		}
+		if slices.Contains(calls, "read") {
+			t.Fatalf("expected stable outFile verdict without falling back to ReadScreen, calls=%v", calls)
+		}
+	})
+
+	t.Run("does_not_break_on_partial_json_and_cleans_up_on_timeout", func(t *testing.T) {
+		rpc := &liveInteractiveRPC{
+			onStart: func(outFile string) {
+				_ = os.WriteFile(outFile, []byte(`{"status":"pass","summary":`), 0600)
+			},
+		}
+		execImpl := HerdrExecutor{
+			RPC:           rpc,
+			PollInterval:  20 * time.Millisecond,
+			SkipBinLookup: true,
+		}
+		_, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+			Project:     "darkfactory",
+			CaseID:      "case-live-poll-2",
+			Round:       1,
+			RunID:       "sr-live-poll-2",
+			SpaceID:     "sp-enrolled-123",
+			Repo:        repo,
+			Seat:        runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+			Prompt:      "blind review",
+			SessionRaw:  []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+			WallTimeout: 180 * time.Millisecond,
+		})
+		assertFaultCode(t, err, "SPEC_REVIEW_TIMEOUT")
+		calls := rpc.snapshotCalls()
+		keepOffIdx := slices.Index(calls, "keep_off")
+		killIdx := slices.Index(calls, "kill")
+		if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+			t.Fatalf("expected KeepOff strictly before Kill on timeout, got calls=%v", calls)
+		}
+	})
+}
+
+func TestBwrapMinimalROAuthMountHelperAndRealOSIsolation(t *testing.T) {
+	fakeHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	externalAuthTargetDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate Devin auth files (credentials.toml via symlink to verify realpath dereferencing)
+	// plus unrelated private files that MUST NEVER be mounted.
+	realDevinCred := filepath.Join(externalAuthTargetDir, "devin-creds-real.toml")
+	if err := os.WriteFile(realDevinCred, []byte("mode = \"fixture-devin\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	devinShareDir := filepath.Join(fakeHome, ".local", "share", "devin")
+	devinConfigDir := filepath.Join(fakeHome, ".config", "devin")
+	for _, d := range []string{
+		devinShareDir,
+		filepath.Join(devinShareDir, "cli"),
+		filepath.Join(devinShareDir, "mcp"),
+		devinConfigDir,
+		filepath.Join(fakeHome, ".ssh"),
+		filepath.Join(fakeHome, ".config", "df3"),
+		filepath.Join(fakeHome, ".local", "state", "df3-live"),
+		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "sess-1"),
+		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "conversations"),
+	} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realDevinCred, filepath.Join(devinShareDir, "credentials.toml")); err != nil {
+		t.Fatal(err)
+	}
+	devinCfgPath := filepath.Join(devinConfigDir, "config.json")
+	if err := os.WriteFile(devinCfgPath, []byte(`{"theme":"dark"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated host files that must stay completely unmounted and invisible.
+	for rel, body := range map[string]string{
+		".ssh/id_ed25519":                               "ssh-fixture\n",
+		".bashrc":                                       "export FIXTURE=1\n",
+		".config/df3/fleet-prod.yaml":                   "projects: []\n",
+		".local/state/df3-live/book.db":                 "sqlite-fixture\n",
+		".local/share/devin/mcp/unrelated.json":         "{}\n",
+		".local/share/devin/cli/host-session.db":        "host-session\n",
+		".gemini/antigravity-cli/brain/sess-1/notes.md": "private-brain\n",
+		".gemini/antigravity-cli/conversations/c1.pb":   "private-conv\n",
+		".gemini/antigravity-cli/settings.json":         "{}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(fakeHome, rel), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Populate AGY minimal auth files (regular files).
+	agyDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	agyOauthPath := filepath.Join(agyDir, "antigravity-oauth-token")
+	agyInstallPath := filepath.Join(agyDir, "installation_id")
+	agyStatePath := filepath.Join(agyDir, "jetski_state.pbtxt")
+	if err := os.WriteFile(agyOauthPath, []byte("fixture-agy-oauth\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyInstallPath, []byte("install-0001\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyStatePath, []byte("state: ready\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct helper unit checks for devin, agy, and forbidden targets.
+	t.Run("helper_devin_minimal_ro_only", func(t *testing.T) {
+		var dirs []string
+		mounts := map[string]string{}
+		mountCLIAuthRO("devin", fakeHome, fakeHome,
+			func(d string) { dirs = append(dirs, d) },
+			func(src, dst string) { mounts[dst] = src },
+		)
+		for _, wantDir := range []string{
+			"/tmp/sandbox-home/.local/share/devin",
+			"/tmp/sandbox-home/.local/share/devin/cli",
+			"/tmp/sandbox-home/.config/devin",
+		} {
+			if !slices.Contains(dirs, wantDir) {
+				t.Fatalf("devin missing required tmpfs dir %s in %v", wantDir, dirs)
+			}
+		}
+		if len(mounts) != 2 {
+			t.Fatalf("expected exactly 2 devin auth RO mounts, got %d: %+v", len(mounts), mounts)
+		}
+		if mounts["/tmp/sandbox-home/.local/share/devin/credentials.toml"] != realDevinCred {
+			t.Fatalf("expected dereferenced realpath %s for devin credentials.toml, got %q",
+				realDevinCred, mounts["/tmp/sandbox-home/.local/share/devin/credentials.toml"])
+		}
+		if mounts["/tmp/sandbox-home/.config/devin/config.json"] != devinCfgPath {
+			t.Fatalf("expected %s for devin config.json, got %q",
+				devinCfgPath, mounts["/tmp/sandbox-home/.config/devin/config.json"])
+		}
+		for dst, src := range mounts {
+			if src == fakeHome || dst == fakeHome {
+				t.Fatalf("helper must NEVER mount full host home: %s -> %s", src, dst)
+			}
+		}
+	})
+
+	t.Run("helper_agy_minimal_ro_only", func(t *testing.T) {
+		var dirs []string
+		mounts := map[string]string{}
+		mountCLIAuthRO("agy", fakeHome, fakeHome,
+			func(d string) { dirs = append(dirs, d) },
+			func(src, dst string) { mounts[dst] = src },
+		)
+		for _, wantDir := range []string{
+			"/tmp/sandbox-home/.gemini",
+			"/tmp/sandbox-home/.gemini/antigravity-cli",
+		} {
+			if !slices.Contains(dirs, wantDir) {
+				t.Fatalf("agy missing required tmpfs dir %s in %v", wantDir, dirs)
+			}
+		}
+		if len(mounts) != 3 {
+			t.Fatalf("expected exactly 3 agy auth RO mounts, got %d: %+v", len(mounts), mounts)
+		}
+		if mounts["/tmp/sandbox-home/.gemini/antigravity-cli/antigravity-oauth-token"] != agyOauthPath ||
+			mounts["/tmp/sandbox-home/.gemini/antigravity-cli/installation_id"] != agyInstallPath ||
+			mounts["/tmp/sandbox-home/.gemini/antigravity-cli/jetski_state.pbtxt"] != agyStatePath {
+			t.Fatalf("unexpected agy RO mounts: %+v", mounts)
+		}
+		for dst, src := range mounts {
+			if src == fakeHome || dst == fakeHome {
+				t.Fatalf("helper must NEVER mount full host home: %s -> %s", src, dst)
+			}
+		}
+	})
+
+	t.Run("helper_rejects_non_regular_and_forbidden_symlink_targets", func(t *testing.T) {
+		badHome, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(badHome, ".local", "share", "devin"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(badHome, ".config", "devin", "config.json"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(badHome, ".ssh"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		sshKey := filepath.Join(badHome, ".ssh", "id_ed25519")
+		if err := os.WriteFile(sshKey, []byte("ssh-fixture\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Symlink pointing to ~/.ssh/id_ed25519 must be refused, and directory config.json must be skipped.
+		if err := os.Symlink(sshKey, filepath.Join(badHome, ".local", "share", "devin", "credentials.toml")); err != nil {
+			t.Fatal(err)
+		}
+		mounts := map[string]string{}
+		mountCLIAuthRO("devin", badHome, badHome, func(string) {}, func(src, dst string) { mounts[dst] = src })
+		if len(mounts) != 0 {
+			t.Fatalf("expected 0 mounts for directory and forbidden symlink target, got %+v", mounts)
+		}
+	})
+
+	// 2. Real BuildSandboxArgv (SkipBinLookup: false) + real OS bwrap execution proving:
+	//    - provider auth files are readable and EROFS on write,
+	//    - ephemeral writes stay in /tmp/sandbox-home with ZERO writeback to fakeHome,
+	//    - unrelated host files (.ssh, .bashrc, book.db, brain/, mcp/) stay ENOENT,
+	//    - custom binary dir is added to sandbox PATH so CLI self-invocation succeeds.
+	bwrapPath, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Fatalf("expected bwrap to be installed on host: %v", err)
+	}
+	t.Setenv("HOME", fakeHome)
+	fakeBinDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, binName := range []string{"devin", "agy"} {
+		binPath := filepath.Join(fakeBinDir, binName)
+		if err := os.WriteFile(binPath, []byte("#!/usr/bin/env sh\necho "+binName+"_SELF_OK\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", fakeBinDir+":/usr/bin:/bin")
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	stage := filepath.Join(root, "stage")
+	tmpHome := filepath.Join(stage, "home")
+	tmpOut := filepath.Join(stage, "out")
+	for _, d := range []string{repo, stage, tmpHome, tmpOut} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transcript := filepath.Join(stage, "transcript_full.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"step_index":1}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	promptFile := filepath.Join(stage, "prompt.txt")
+	if err := os.WriteFile(promptFile, []byte("prompt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoFullHomeMount := func(t *testing.T, argv []string) {
+		t.Helper()
+		for i := 0; i < len(argv)-2; i++ {
+			if argv[i] == "--ro-bind" || argv[i] == "--bind" {
+				if argv[i+1] == fakeHome || argv[i+2] == fakeHome {
+					t.Fatalf("FORBIDDEN full host HOME mount %s %s %s in argv: %v", argv[i], argv[i+1], argv[i+2], argv)
+				}
+			}
+		}
+	}
+
+	t.Run("real_bwrap_devin_auth_and_path", func(t *testing.T) {
+		argv, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+			Repo:             repo,
+			StagedTranscript: transcript,
+			StagedPrompt:     promptFile,
+			TmpHome:          tmpHome,
+			TmpOutDir:        tmpOut,
+			OutFile:          filepath.Join(tmpOut, "verdict.json"),
+			PromptText:       "review",
+			BwrapBin:         bwrapPath,
+			SkipBinLookup:    false,
+		})
+		if err != nil {
+			t.Fatalf("BuildSandboxArgv(devin) failed: %v", err)
+		}
+		assertNoFullHomeMount(t, argv)
+		joined := strings.Join(argv, " ")
+		if !strings.Contains(joined, "--setenv PATH "+fakeBinDir+":/usr/local/bin:/usr/bin:/bin") {
+			t.Fatalf("expected custom binDir in sandbox PATH, got argv=%v", argv)
+		}
+
+		sep := slices.Index(argv, "--")
+		probe := fmt.Sprintf(`set -eu
+grep -q 'fixture-devin' /tmp/sandbox-home/.local/share/devin/credentials.toml
+grep -q '"theme":"dark"' /tmp/sandbox-home/.config/devin/config.json
+if sh -c 'echo x >> "$1"' _ /tmp/sandbox-home/.local/share/devin/credentials.toml 2>/dev/null; then exit 21; fi
+if sh -c 'echo x >> "$1"' _ /tmp/sandbox-home/.config/devin/config.json 2>/dev/null; then exit 22; fi
+echo ephemeral > /tmp/sandbox-home/.local/share/devin/cli/ephemeral.json
+test ! -e /tmp/sandbox-home/.local/share/devin/cli/host-session.db
+test ! -e /tmp/sandbox-home/.local/share/devin/mcp
+test ! -e %q
+test ! -e %q
+test ! -e %q
+test ! -e %q
+test "$(devin)" = "devin_SELF_OK"
+`, filepath.Join(fakeHome, ".ssh"), filepath.Join(fakeHome, ".bashrc"),
+			filepath.Join(fakeHome, ".local", "state", "df3-live", "book.db"),
+			filepath.Join(fakeHome, ".gemini"))
+
+		cmdArgs := append(slices.Clone(argv[1:sep+1]), "/bin/sh", "-c", probe)
+		if out, err := exec.Command(bwrapPath, cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("real bwrap devin auth probe failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(filepath.Join(devinShareDir, "cli", "ephemeral.json")); !os.IsNotExist(err) {
+			t.Fatalf("ephemeral devin write leaked to host fakeHome")
+		}
+	})
+
+	t.Run("real_bwrap_agy_auth_and_path", func(t *testing.T) {
+		argv, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			Repo:             repo,
+			StagedTranscript: transcript,
+			StagedPrompt:     promptFile,
+			TmpHome:          tmpHome,
+			TmpOutDir:        tmpOut,
+			OutFile:          filepath.Join(tmpOut, "verdict.json"),
+			PromptText:       "review",
+			BwrapBin:         bwrapPath,
+			SkipBinLookup:    false,
+		})
+		if err != nil {
+			t.Fatalf("BuildSandboxArgv(agy) failed: %v", err)
+		}
+		assertNoFullHomeMount(t, argv)
+		joined := strings.Join(argv, " ")
+		if !strings.Contains(joined, "--setenv PATH "+fakeBinDir+":/usr/local/bin:/usr/bin:/bin") {
+			t.Fatalf("expected custom binDir in sandbox PATH, got argv=%v", argv)
+		}
+
+		sep := slices.Index(argv, "--")
+		probe := fmt.Sprintf(`set -eu
+grep -q 'fixture-agy-oauth' /tmp/sandbox-home/.gemini/antigravity-cli/antigravity-oauth-token
+grep -q 'install-0001' /tmp/sandbox-home/.gemini/antigravity-cli/installation_id
+grep -q 'state: ready' /tmp/sandbox-home/.gemini/antigravity-cli/jetski_state.pbtxt
+if sh -c 'echo x >> "$1"' _ /tmp/sandbox-home/.gemini/antigravity-cli/antigravity-oauth-token 2>/dev/null; then exit 31; fi
+if sh -c 'echo x >> "$1"' _ /tmp/sandbox-home/.gemini/antigravity-cli/installation_id 2>/dev/null; then exit 32; fi
+if sh -c 'echo x >> "$1"' _ /tmp/sandbox-home/.gemini/antigravity-cli/jetski_state.pbtxt 2>/dev/null; then exit 33; fi
+echo ephemeral > /tmp/sandbox-home/.gemini/antigravity-cli/cache.tmp
+test ! -e /tmp/sandbox-home/.gemini/antigravity-cli/brain
+test ! -e /tmp/sandbox-home/.gemini/antigravity-cli/conversations
+test ! -e /tmp/sandbox-home/.gemini/antigravity-cli/settings.json
+test ! -e %q
+test ! -e %q
+test ! -e %q
+test "$(agy)" = "agy_SELF_OK"
+`, filepath.Join(fakeHome, ".ssh"), filepath.Join(fakeHome, ".bashrc"),
+			filepath.Join(fakeHome, ".local", "share", "devin"))
+
+		cmdArgs := append(slices.Clone(argv[1:sep+1]), "/bin/sh", "-c", probe)
+		if out, err := exec.Command(bwrapPath, cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("real bwrap agy auth probe failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(filepath.Join(agyDir, "cache.tmp")); !os.IsNotExist(err) {
+			t.Fatalf("ephemeral agy write leaked to host fakeHome")
+		}
+	})
 }
