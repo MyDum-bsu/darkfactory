@@ -13,7 +13,7 @@ const template = readFileSync(new URL('./cloudbuild-template.yaml', import.meta.
 test('each portfolio trigger uses the reviewed inline build and only main-targeted PRs', () => {
   for (const repo of ['Optimization', 'darkfactory', 'music-restoration', 'autoresearcher']) {
     const { trigger, budget } = makePlan({ repo });
-    assert.deepEqual(trigger.github, { owner: 'MyDum-bsu', name: repo,
+    assert.deepEqual(trigger.github, { owner: 'amidrent', name: repo,
       pullRequest: { branch: '^main$', commentControl: 'COMMENTS_ENABLED' } });
     assert.equal(trigger.approvalConfig.approvalRequired, true);
     assert.equal(trigger.filename, undefined);

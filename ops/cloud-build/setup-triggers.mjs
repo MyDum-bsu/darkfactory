@@ -44,7 +44,7 @@ export function makePlan(options = {}, source = readTemplate()) {
     budget: { runsPerDay, minutesPerRun, worstCaseMinutes },
     trigger: {
       name: `portfolio-${repo.toLowerCase()}-pr`,
-      github: { owner: 'MyDum-bsu', name: repo, pullRequest: { branch: '^main$', commentControl: 'COMMENTS_ENABLED' } },
+      github: { owner: 'amidrent', name: repo, pullRequest: { branch: '^main$', commentControl: 'COMMENTS_ENABLED' } },
       approvalConfig: { approvalRequired: true },
       serviceAccount: `projects/${project}/serviceAccounts/portfolio-pr-ci@${project}.iam.gserviceaccount.com`,
       build,

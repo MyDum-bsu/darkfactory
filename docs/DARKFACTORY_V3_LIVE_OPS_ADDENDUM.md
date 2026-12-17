@@ -24,7 +24,7 @@ Stop tightening the 512 KB no-bash `exchange` file-copy cage. Keep all already-v
 - **Never hide real errors behind opaque strings:** Replace blanket `"df3: operation refused or unavailable"` in `cmd/df3/main.go` and generic `"Не подтверждены входы или результат"` in `engine.go` with concrete, sanitized error codes/messages (exact stage + cause: e.g., stale quota, git conflict, missing config field, L1 test failure) across stderr, Book events, and Telegram `#Alerts`/`#Needs-You` (still scrubbed by `book.Sensitive` so zero secrets/tokens leak).
 - **Flexible L1 & optional L3:** Allow each project in `fleet.yaml` to configure either structured per-file checks (`files:`) OR a project test command (`l1_cmd`, e.g. `go test ./...`, `pytest -q`, `npm test`) with timeout and exit/output capture. Support an optional `l3_cmd` / visual preview artifact hook for UI projects so desktop+mobile screenshots/preview URLs attach cleanly to `#Needs-You` / Observatory.
 - **Flexible `release/native.go`:**
-  - Do NOT require GitHub repository slug to equal `project_id` literally (`armwrestling` -> `MyDum-bsu/armwrestling-world-model` must be allowed via explicit `remote` URL in config).
+  - Do NOT require GitHub repository slug to equal `project_id` literally (`armwrestling` -> `amidrent/armwrestling-world-model` must be allowed via explicit `remote` URL in config).
   - Support smoke verification via HTTP 200 health URL OR executable smoke hook in addition to JSON `/version` (existing repos do not expose `/version` yet).
   - Keep `Publish: false` hard-locked for `personal-intel` and `moml-course`, exact SHA verification, and rollback + 1x bounded `d-fix`.
 

@@ -1,4 +1,4 @@
-# Google Cloud Build CI for MyDum-bsu/darkfactory (Always Free default pool: 120 min/day, $0)
+# Google Cloud Build CI for amidrent/darkfactory (Always Free default pool: 120 min/day, $0)
 timeout: "900s"
 options:
   logging: CLOUD_LOGGING_ONLY
