@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"df3/internal/book"
 	"df3/internal/demo"
 	"df3/internal/htmlsnap"
+	"df3/internal/notify"
 	"df3/internal/scorecard"
 	"df3/internal/telemetry"
 	"encoding/json"
@@ -21,6 +24,9 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestMiniOrigin(t *testing.T) {
@@ -653,9 +659,9 @@ func TestSecFetchSiteMultiValueAndMultiHeader(t *testing.T) {
 	}
 }
 
-
 func TestTailscaleOwnerAuthOverPublicOrigin(t *testing.T) {
-	dir := t.TempDir(); _ = os.Chmod(dir, 0700)
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
 	live, err := book.Open(filepath.Join(dir, "live.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -1227,5 +1233,690 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	}
 	if demoRep.Summary.TokensIn != nil || demoRep.Summary.CostMicro != nil {
 		t.Fatalf("demo unmetered runs must have nil tokens/cost, got %+v", demoRep.Summary)
+	}
+}
+
+func TestAPIFactoryEventsGoldenReplaySuppressionAndRedaction(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	dbPath := filepath.Join(dir, "live.db")
+	live, err := book.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	sha4 := strings.Repeat("4", 40)
+	sha5 := strings.Repeat("5", 40)
+	secretVal := rand.Text()
+
+	// seq 1: projects (0 events).
+	if err := live.Change(1000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 2: spec_review_completed.
+	if err := live.Change(2000, "spec-review", func(x *book.Tx) error {
+		_, err := x.RecordSpecReview(book.SpecReview{
+			Project:       "darkfactory",
+			CaseID:        "w1-a4b",
+			Round:         1,
+			SpecPath:      "docs/specs/wave1-a4b-spec.md",
+			Status:        "pass",
+			Summary:       "Stage 3 approved",
+			ReportRelPath: "darkfactory/SR1.md",
+			LogSource:     "/home/" + "owner/session.jsonl",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 3: fast_track_submitted.
+	if err := live.Change(3000, "fast-track", func(x *book.Tx) error {
+		x.Put(book.Task{
+			ID:           "T1",
+			Project:      "darkfactory",
+			Request:      "R1",
+			SpecReviewID: "SR1",
+			Title:        "Small hotfix",
+			Role:         "worker",
+			Status:       "queued",
+			SHA:          sha1,
+			FastTrack:    true,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 4: task_done.
+	if err := live.Change(4000, "done", func(x *book.Tx) error {
+		tk := x.Tasks["T1"]
+		tk.Status = "done"
+		tk.SHA = sha2
+		x.Put(tk)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 5: seed running tasks (0 events).
+	if err := live.Change(5000, "seed-tasks", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T2", Project: "darkfactory", Request: "R2", SpecReviewID: "SR1", Title: "Worker fail", Role: "worker", Status: "running", SHA: sha2})
+		x.Put(book.Task{ID: "T3", Project: "darkfactory", Request: "R3", SpecReviewID: "SR1", Title: "Rework task", Role: "worker", Status: "running", SHA: sha3})
+		x.Put(book.Task{ID: "T4", Project: "darkfactory", Request: "R4", SpecReviewID: "SR1", Title: "Release confirm task", Role: "release", Status: "releasing", SHA: sha4})
+		x.Put(book.Task{ID: "T5", Project: "darkfactory", Request: "R5", SpecReviewID: "SR1", Title: "Wait owner task", Role: "worker", Status: "running", SHA: sha5})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 6: task_failed (suppresses rework_limit & red_stop on T2).
+	if err := live.Change(6000, "failed", func(x *book.Tx) error {
+		tk := x.Tasks["T2"]
+		tk.Status = "failed"
+		tk.Feedback = "Unit tests failed"
+		x.Put(tk)
+		x.Put(book.Question{ID: "Q_SUP1", Task: "T2", Project: "darkfactory", Kind: "decision", Text: "REWORK_LIMIT · suppressed", SHA: sha2, Status: "open", At: 6000})
+		x.Put(book.Question{ID: "Q_SUP2", Task: "T2", Project: "darkfactory", Kind: "red_stop", Text: "Suppressed stop", SHA: sha2, Status: "open", At: 6000})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 7: rework_limit (suppresses waiting_owner on T3).
+	if err := live.Change(7000, "rework-limit", func(x *book.Tx) error {
+		return x.Ask(x.Tasks["T3"], "decision", "REWORK_LIMIT · Max retries reached", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 8: release_confirm + waiting_owner -> red_stop with status "open" & summary q.Text.
+	if err := live.Change(8000, "release-confirm", func(x *book.Tx) error {
+		return x.Ask(x.Tasks["T4"], "release_confirm", "HARDENED_RELEASE · Confirm deploy?", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 9: task_waiting_owner (sensitive feedback redacted without dropping event or shifting cursor; plus 200-rune title on T6 in same tx).
+	if err := live.Change(9000, "wait-and-redact", func(x *book.Tx) error {
+		tk := x.Tasks["T5"]
+		tk.Status = "waiting_owner"
+		tk.Feedback = "Auth failed with Bearer " + secretVal
+		x.Put(tk)
+		x.Put(book.Task{ID: "T6", Project: "darkfactory", Request: "R6", SpecReviewID: "SR1", Title: strings.Repeat("Я", 210), Role: "worker", Status: "done", SHA: sha5})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	key := rand.Text() + rand.Text()
+	srv := Server{Host: "127.0.0.1:7313", Live: live, Secret: key}
+	fetch := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Host = srv.Host
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	w1 := fetch("/api/factory-events?mode=live&after=1:0&limit=50")
+	if w1.Code != http.StatusOK {
+		t.Fatalf("GET /api/factory-events got %d: %s", w1.Code, w1.Body.String())
+	}
+	var resp1 notify.Response
+	if err := json.Unmarshal(w1.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+
+	want180 := strings.Repeat("Я", 179) + "…"
+	if utf8.RuneCountInString(want180) != 180 {
+		t.Fatal("sanity check")
+	}
+	wantGolden := []string{
+		`{"cursor":"2:0","seq":2,"idx":0,"at_ms":2000,"kind":"spec_review_completed","project":"darkfactory","task":"","request":"","spec_review":"SR1","sha":"","status":"pass","summary":"Stage 3 approved"}`,
+		`{"cursor":"3:0","seq":3,"idx":0,"at_ms":3000,"kind":"fast_track_submitted","project":"darkfactory","task":"T1","request":"R1","spec_review":"SR1","sha":"` + sha1 + `","status":"queued","summary":"Small hotfix"}`,
+		`{"cursor":"4:0","seq":4,"idx":0,"at_ms":4000,"kind":"task_done","project":"darkfactory","task":"T1","request":"R1","spec_review":"SR1","sha":"` + sha2 + `","status":"done","summary":"Small hotfix"}`,
+		`{"cursor":"6:0","seq":6,"idx":0,"at_ms":6000,"kind":"task_failed","project":"darkfactory","task":"T2","request":"R2","spec_review":"SR1","sha":"` + sha2 + `","status":"failed","summary":"Unit tests failed"}`,
+		`{"cursor":"7:0","seq":7,"idx":0,"at_ms":7000,"kind":"rework_limit","project":"darkfactory","task":"T3","request":"R3","spec_review":"SR1","sha":"` + sha3 + `","status":"open","summary":"REWORK_LIMIT · Max retries reached"}`,
+		`{"cursor":"8:0","seq":8,"idx":0,"at_ms":8000,"kind":"red_stop","project":"darkfactory","task":"T4","request":"R4","spec_review":"SR1","sha":"` + sha4 + `","status":"open","summary":"HARDENED_RELEASE · Confirm deploy?"}`,
+		`{"cursor":"9:0","seq":9,"idx":0,"at_ms":9000,"kind":"task_done","project":"darkfactory","task":"T6","request":"R6","spec_review":"SR1","sha":"` + sha5 + `","status":"done","summary":"` + want180 + `"}`,
+		`{"cursor":"9:1","seq":9,"idx":1,"at_ms":9000,"kind":"task_waiting_owner","project":"darkfactory","task":"T5","request":"R5","spec_review":"SR1","sha":"` + sha5 + `","status":"waiting_owner","summary":"[redacted]"}`,
+	}
+	if len(resp1.Events) != len(wantGolden) {
+		t.Fatalf("got %d events, want %d: %s", len(resp1.Events), len(wantGolden), w1.Body.String())
+	}
+	if strings.Contains(w1.Body.String(), secretVal) {
+		t.Fatal("secret leaked in /api/factory-events body")
+	}
+	for i, want := range wantGolden {
+		gotRaw, _ := json.Marshal(resp1.Events[i])
+		if string(gotRaw) != want {
+			t.Fatalf("golden[%d] mismatch:\ngot:  %s\nwant: %s", i, string(gotRaw), want)
+		}
+	}
+
+	// seq 10: mutate tasks & close questions later, then confirm earlier cursors replay identically.
+	if err := live.Change(10000, "later-mutation", func(x *book.Tx) error {
+		for _, id := range []string{"T1", "T2", "T3", "T4", "T5", "T6"} {
+			tk := x.Tasks[id]
+			tk.Title = "POST-SEQ-MUTATION " + id
+			tk.Feedback = "POST-SEQ-FEEDBACK"
+			tk.SHA = strings.Repeat("e", 40)
+			x.Put(tk)
+		}
+		for _, q := range x.Questions {
+			q.Status = "answered"
+			q.Text = "CLOSED"
+			x.Put(q)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w2 := fetch("/api/factory-events?mode=live&after=1:0&limit=50")
+	if w2.Code != http.StatusOK {
+		t.Fatalf("replay after mutation got %d: %s", w2.Code, w2.Body.String())
+	}
+	var resp2 notify.Response
+	if err := json.Unmarshal(w2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(resp2.Events, resp1.Events) {
+		t.Fatalf("replayed events changed after later mutation:\nbefore: %+v\nafter:  %+v", resp1.Events, resp2.Events)
+	}
+}
+
+func TestAPIFactoryEventsTamperReturns500BookCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	dbPath := filepath.Join(dir, "live.db")
+	live, err := book.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	for i := 1; i <= 4; i++ {
+		tid := fmt.Sprintf("T%d", i)
+		if err := live.Change(int64(i*1000), "step", func(x *book.Tx) error {
+			x.Put(book.Task{ID: tid, Project: "df", Title: "Task " + tid, Status: "done"})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Warm book cache before tampering seq 1 (< afterSeq=3).
+	if _, err := live.View(0); err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`DROP TRIGGER immutable; UPDATE book_events SET ts = ts + 1 WHERE seq = 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	key := rand.Text() + rand.Text()
+	srv := Server{Host: "127.0.0.1:7313", Live: live, Secret: key}
+	for _, target := range []string{
+		"/api/factory-events?mode=live&after=3:0&limit=10",
+		"/api/factory-events?mode=live",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Host = srv.Host
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("GET %s on tampered book got %d, want 500 (body=%q)", target, w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("GET %s Content-Type=%q, want application/json", target, ct)
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("GET %s invalid JSON: %v", target, err)
+		}
+		if len(errBody) != 1 || errBody["error"] != "BOOK_CORRUPT" {
+			t.Fatalf("GET %s body=%v, want {error: BOOK_CORRUPT}", target, errBody)
+		}
+	}
+}
+
+func TestAPIFactoryEventsValidationAuthAndPagination(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	key := rand.Text() + rand.Text()
+	srv := Server{
+		Host:           "127.0.0.1:7313",
+		PublicOrigin:   "https://worker.example.test:7313",
+		MiniOrigin:     "https://mini.example.test",
+		TailscaleOwner: "owner-login",
+		Live:           live,
+		Secret:         key,
+	}
+
+	doReq := func(method, target, host, origin, auth, tsUser string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if tsUser != "" {
+			req.Header.Set("Tailscale-User-Login", tsUser)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Empty-book bootstrap returns 0:0, head_seq=0, empty slices (never null).
+	wEmpty := doReq(http.MethodGet, "/api/factory-events?mode=live", srv.Host, "", "Bearer "+key, "")
+	if wEmpty.Code != http.StatusOK {
+		t.Fatalf("empty bootstrap got %d: %s", wEmpty.Code, wEmpty.Body.String())
+	}
+	if wEmpty.Body.String() != `{"cursor":"0:0","next_cursor":"0:0","head_seq":0,"has_more":false,"events":[],"recent_events":[]}` {
+		t.Fatalf("unexpected empty bootstrap JSON: %s", wEmpty.Body.String())
+	}
+
+	// Seed seq 1 (empty tx: project), seq 2 (3 events in one tx), seq 3 (empty tx: heartbeat).
+	if err := live.Change(1000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "df", Name: "DF", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Change(2000, "triple", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T1", Project: "df", Title: "One", Status: "done"})
+		x.Put(book.Task{ID: "T2", Project: "df", Title: "Two", Status: "done"})
+		x.Put(book.Task{ID: "T3", Project: "df", Title: "Three", Status: "done"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Change(3000, "heartbeat", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "hb", Kind: "heartbeat", Ref: "ok", At: 3000})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Auth, method, miniapp, and unknown/disallowed query checks -> 403.
+	for _, tc := range []struct {
+		name, method, target, host, origin, auth string
+	}{
+		{"unauth_live", http.MethodGet, "/api/factory-events?mode=live", srv.Host, "", ""},
+		{"unauth_bad_consumer", http.MethodGet, "/api/factory-events?mode=live&consumer=webhook", srv.Host, "", ""},
+		{"post_forbidden", http.MethodPost, "/api/factory-events?mode=live", srv.Host, "", "Bearer " + key},
+		{"miniapp_forbidden", http.MethodGet, "/miniapp/api/factory-events", srv.Host, srv.MiniOrigin, "Bearer " + key},
+		{"at_forbidden", http.MethodGet, "/api/factory-events?mode=live&at=2026-01-01T00:00:00Z", srv.Host, "", "Bearer " + key},
+		{"from_forbidden", http.MethodGet, "/api/factory-events?mode=live&from=2026-01-01T00:00:00Z", srv.Host, "", "Bearer " + key},
+		{"window_forbidden", http.MethodGet, "/api/factory-events?mode=live&window=7d", srv.Host, "", "Bearer " + key},
+		{"extra_param_forbidden", http.MethodGet, "/api/factory-events?mode=live&extra=1", srv.Host, "", "Bearer " + key},
+		{"state_after_forbidden", http.MethodGet, "/api/state?mode=live&after=0:0", srv.Host, "", "Bearer " + key},
+	} {
+		w := doReq(tc.method, tc.target, tc.host, tc.origin, tc.auth, "")
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s got %d, want 403 (body=%q)", tc.name, w.Code, w.Body.String())
+		}
+	}
+
+	// 3. Strict 400 validation errors: INVALID_CONSUMER, INVALID_LIMIT, INVALID_CURSOR.
+	badCases := []struct {
+		query    string
+		wantCode string
+	}{
+		// consumer
+		{"consumer=", "INVALID_CONSUMER"},
+		{"consumer=webhook", "INVALID_CONSUMER"},
+		{"consumer=Webhook", "INVALID_CONSUMER"},
+		{"consumer=-bad", "INVALID_CONSUMER"},
+		{"consumer=bad/id", "INVALID_CONSUMER"},
+		{"consumer=" + strings.Repeat("a", 65), "INVALID_CONSUMER"},
+		{"consumer=a&consumer=b", "INVALID_CONSUMER"},
+		// limit
+		{"limit=", "INVALID_LIMIT"},
+		{"limit=0", "INVALID_LIMIT"},
+		{"limit=-1", "INVALID_LIMIT"},
+		{"limit=%2B5", "INVALID_LIMIT"},
+		{"limit=abc", "INVALID_LIMIT"},
+		{"limit=1.5", "INVALID_LIMIT"},
+		{"limit=10&limit=20", "INVALID_LIMIT"},
+		// cursor
+		{"after=", "INVALID_CURSOR"},
+		{"after=0:1", "INVALID_CURSOR"},
+		{"after=0:9", "INVALID_CURSOR"},
+		{"after=1:1", "INVALID_CURSOR"},  // k=0 at seq 1 -> idx 1 invalid
+		{"after=2:3", "INVALID_CURSOR"},  // k=3 at seq 2 -> idx 3 (seq:k) invalid
+		{"after=3:1", "INVALID_CURSOR"},  // k=0 at seq 3 -> idx 1 invalid
+		{"after=4:0", "INVALID_CURSOR"},  // head_seq+1:0 invalid
+		{"after=01:0", "INVALID_CURSOR"}, // non-canonical leading zero
+		{"after=2:00", "INVALID_CURSOR"}, // non-canonical leading zero
+		{"after=-1:0", "INVALID_CURSOR"},
+		{"after=2:-1", "INVALID_CURSOR"},
+		{"after=malformed", "INVALID_CURSOR"},
+		{"after=0:0&after=1:0", "INVALID_CURSOR"},
+	}
+	for _, tc := range badCases {
+		target := "/api/factory-events?mode=live&" + tc.query
+		w := doReq(http.MethodGet, target, srv.Host, "", "Bearer "+key, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s got %d, want 400 (body=%q)", target, w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("GET %s Content-Type=%q, want application/json", target, ct)
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("GET %s bad JSON: %v", target, err)
+		}
+		if len(errBody) != 1 || errBody["error"] != tc.wantCode {
+			t.Fatalf("GET %s got %v, want {error: %s}", target, errBody, tc.wantCode)
+		}
+	}
+
+	// 4. Empty-tx head bootstrap (seq 3 has k=0 -> next_cursor="3:0", recent_events=[2:0,2:1,2:2]), also via Tailscale-User-Login.
+	wBoot := doReq(http.MethodGet, "/api/factory-events?mode=live&consumer=herdr-1.0_a&limit=500", "worker.example.test:7313", srv.PublicOrigin, "", "owner-login")
+	if wBoot.Code != http.StatusOK {
+		t.Fatalf("Tailscale bootstrap got %d: %s", wBoot.Code, wBoot.Body.String())
+	}
+	var boot notify.Response
+	if err := json.Unmarshal(wBoot.Body.Bytes(), &boot); err != nil {
+		t.Fatal(err)
+	}
+	if boot.Cursor != "0:0" || boot.NextCursor != "3:0" || boot.HeadSeq != 3 || boot.HasMore || len(boot.Events) != 0 || len(boot.RecentEvents) != 3 {
+		t.Fatalf("unexpected empty-tx head bootstrap: %+v", boot)
+	}
+
+	// 5. Caught-up non-bootstrap keeps next_cursor == after.
+	wCaught := doReq(http.MethodGet, "/api/factory-events?mode=live&after=2:2&limit=50", srv.Host, "", "Bearer "+key, "")
+	if wCaught.Code != http.StatusOK {
+		t.Fatalf("caught-up got %d: %s", wCaught.Code, wCaught.Body.String())
+	}
+	var caught notify.Response
+	if err := json.Unmarshal(wCaught.Body.Bytes(), &caught); err != nil {
+		t.Fatal(err)
+	}
+	if caught.Cursor != "2:2" || caught.NextCursor != "2:2" || caught.HeadSeq != 3 || caught.HasMore || len(caught.Events) != 0 || len(caught.RecentEvents) != 0 {
+		t.Fatalf("unexpected caught-up response: %+v", caught)
+	}
+
+	// 6. limit=1 pagination across 3 events in a single transaction (seq 2: 2:0, 2:1, 2:2).
+	expectedSteps := []struct {
+		after, wantCursor, wantNext string
+		wantMore                    bool
+	}{
+		{"1:0", "2:0", "2:0", true},
+		{"2:0", "2:1", "2:1", true},
+		{"2:1", "2:2", "2:2", false},
+	}
+	for _, st := range expectedSteps {
+		w := doReq(http.MethodGet, "/api/factory-events?mode=live&after="+st.after+"&limit=1", srv.Host, "", "Bearer "+key, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("after=%s got %d: %s", st.after, w.Code, w.Body.String())
+		}
+		var r notify.Response
+		if err := json.Unmarshal(w.Body.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Events) != 1 || r.Events[0].Cursor != st.wantCursor || r.NextCursor != st.wantNext || r.HasMore != st.wantMore || len(r.RecentEvents) != 0 {
+			t.Fatalf("after=%s got %+v, want cursor=%s next=%s more=%v", st.after, r, st.wantCursor, st.wantNext, st.wantMore)
+		}
+	}
+
+	// 7. Demo mode serves GET /api/factory-events without owner auth.
+	demoBook, err := book.Open(filepath.Join(t.TempDir(), "priv", "demo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer demoBook.Close()
+	if err := demo.Seed(demoBook); err != nil {
+		t.Fatal(err)
+	}
+	demoSrv := Server{Host: "127.0.0.1:7313", Demo: demoBook}
+	reqDemo := httptest.NewRequest(http.MethodGet, "/api/factory-events", nil)
+	reqDemo.Host = demoSrv.Host
+	wDemo := httptest.NewRecorder()
+	demoSrv.ServeHTTP(wDemo, reqDemo)
+	if wDemo.Code != http.StatusOK {
+		t.Fatalf("demo /api/factory-events got %d: %s", wDemo.Code, wDemo.Body.String())
+	}
+	var demoResp notify.Response
+	if err := json.Unmarshal(wDemo.Body.Bytes(), &demoResp); err != nil {
+		t.Fatal(err)
+	}
+	if demoResp.Cursor != "0:0" || demoResp.HeadSeq == 0 || demoResp.HasMore || len(demoResp.Events) != 0 {
+		t.Fatalf("unexpected demo /api/factory-events response: %+v", demoResp)
+	}
+}
+
+func TestAPIFactoryEvents64KiBTruncationAndLosslessResume(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	if err := live.Change(1000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const total = 100
+	prefix := strings.Repeat("🔥", 174)
+	for i := range total {
+		tid := fmt.Sprintf("T%03d", i+1)
+		title := fmt.Sprintf("%s#%04d", prefix, i+1)
+		if err := live.Change(int64(2000+i), "bulk", func(x *book.Tx) error {
+			x.Put(book.Task{
+				ID:           tid,
+				Project:      "darkfactory",
+				Request:      "R1",
+				SpecReviewID: "SR1",
+				SHA:          strings.Repeat("b", 40),
+				Title:        title,
+				Status:       "done",
+			})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	key := rand.Text() + rand.Text()
+	srv := Server{Host: "127.0.0.1:7313", Live: live, Secret: key}
+
+	after := "1:0"
+	var seen []notify.Event
+	pages := 0
+	for {
+		req := httptest.NewRequest(http.MethodGet, "/api/factory-events?mode=live&after="+after+"&limit=100", nil)
+		req.Host = srv.Host
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("page %d after=%s got %d: %s", pages, after, w.Code, w.Body.String())
+		}
+		if w.Body.Len() > notify.MaxPayloadBytes {
+			t.Fatalf("page %d HTTP body exceeded 64 KiB: %d bytes", pages, w.Body.Len())
+		}
+		var resp notify.Response
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("page %d invalid JSON: %v", pages, err)
+		}
+		if len(resp.Events) == 0 {
+			t.Fatalf("page %d returned 0 events before has_more=false", pages)
+		}
+		seen = append(seen, resp.Events...)
+		pages++
+		after = resp.NextCursor
+		if !resp.HasMore {
+			break
+		}
+		if pages > 10 {
+			t.Fatalf("unexpectedly high page count %d", pages)
+		}
+	}
+
+	if pages < 2 {
+		t.Fatalf("expected >=2 pages under 64 KiB cap, got %d", pages)
+	}
+	if len(seen) != total {
+		t.Fatalf("got %d events across %d pages, want %d", len(seen), pages, total)
+	}
+	for i, ev := range seen {
+		wantCur := fmt.Sprintf("%d:0", i+2)
+		if ev.Cursor != wantCur {
+			t.Fatalf("event[%d] cursor=%q, want %q", i, ev.Cursor, wantCur)
+		}
+	}
+}
+
+func TestAPIStateScrubsSpecReviewsReportRelPathAndLogSource(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	if err := live.Change(1000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		_, err := x.RecordSpecReview(book.SpecReview{
+			Project:       "darkfactory",
+			CaseID:        "w1-a4b",
+			Round:         1,
+			SpecPath:      "docs/specs/wave1-a4b-spec.md",
+			Status:        "pass",
+			Summary:       "Clean Stage 3 pass",
+			ReportRelPath: "darkfactory/private-report-SR1.md",
+			ReportSHA256:  strings.Repeat("c", 64),
+			LogSource:     "/home/" + "private-owner/.local/state/transcript_full.jsonl",
+			LogSHA256:     strings.Repeat("d", 64),
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct api.Project call scrubs ReportRelPath & LogSource without mutating caller's input map.
+	st, err := live.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := Project(st, 2000, 1000, false, false)
+	if snap.SpecReviews["SR1"].ReportRelPath != "" || snap.SpecReviews["SR1"].LogSource != "" {
+		t.Fatalf("Project did not scrub SpecReviews: %+v", snap.SpecReviews["SR1"])
+	}
+	if snap.SpecReviews["SR1"].ReportSHA256 != strings.Repeat("c", 64) || snap.SpecReviews["SR1"].LogSHA256 != strings.Repeat("d", 64) || snap.SpecReviews["SR1"].Summary != "Clean Stage 3 pass" {
+		t.Fatalf("Project unexpectedly cleared non-sensitive SpecReview fields: %+v", snap.SpecReviews["SR1"])
+	}
+	if st.SpecReviews["SR1"].ReportRelPath == "" || st.SpecReviews["SR1"].LogSource == "" {
+		t.Fatal("Project mutated caller's input SpecReviews map")
+	}
+
+	// 2. HTTP GET /api/state?mode=live omits ReportRelPath and LogSource completely from JSON.
+	key := rand.Text() + rand.Text()
+	srv := Server{Host: "127.0.0.1:7313", Live: live, Secret: key}
+	req := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+	req.Host = srv.Host
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/state got %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, forbidden := range []string{"ReportRelPath", "LogSource", "private-report-SR1.md", "transcript_full.jsonl"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/api/state leaked %q in body: %s", forbidden, body)
+		}
+	}
+	var got Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SpecReviews["SR1"].ID != "SR1" || got.SpecReviews["SR1"].Status != "pass" || got.SpecReviews["SR1"].ReportSHA256 != strings.Repeat("c", 64) {
+		t.Fatalf("unexpected SpecReviews in /api/state: %+v", got.SpecReviews)
+	}
+}
+
+type sseRecorder struct {
+	*httptest.ResponseRecorder
+	flushed chan struct{}
+}
+
+func (r *sseRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	select {
+	case r.flushed <- struct{}{}:
+	default:
+	}
+}
+
+func TestAPIEventsSSEUntouched(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	if err := live.Change(1000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "df", Name: "DF", Rank: 1, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	key := rand.Text() + rand.Text()
+	srv := Server{Host: "127.0.0.1:7313", Live: live, Secret: key}
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/events?mode=live", nil).WithContext(ctx)
+	req.Host = srv.Host
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := &sseRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		flushed:          make(chan struct{}, 1),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ServeHTTP(w, req)
+	}()
+	select {
+	case <-w.flushed:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for initial SSE frame")
+	}
+	cancel()
+	<-done
+	if ct := w.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("GET /api/events Content-Type=%q, want text/event-stream", ct)
+	}
+	if !strings.Contains(w.Body.String(), "data: 1\n\n") {
+		t.Fatalf("GET /api/events body=%q, want data: 1", w.Body.String())
 	}
 }

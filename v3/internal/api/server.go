@@ -7,6 +7,7 @@ import (
 	"df3/internal/demo"
 	"df3/internal/diagnostics"
 	"df3/internal/htmlsnap"
+	"df3/internal/notify"
 	"df3/internal/release"
 	"df3/internal/scheduler"
 	"df3/internal/scorecard"
@@ -14,9 +15,11 @@ import (
 	"df3/internal/telegram"
 	"df3/internal/telemetry"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -181,6 +184,18 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		}
 		s.Runs[k] = r
 	}
+	if len(s.SpecReviews) > 0 {
+		scrubbed := maps.Clone(s.SpecReviews)
+		for k, sr := range scrubbed {
+			sr.ReportRelPath = ""
+			sr.LogSource = ""
+			if mini {
+				sr.Summary = htmlsnap.Safe(sr.Summary)
+			}
+			scrubbed[k] = sr
+		}
+		s.SpecReviews = scrubbed
+	}
 	s.Leases = nil
 	s.Samples = nil
 	s.Signals = nil
@@ -336,21 +351,32 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, vals := range q {
-		if k != "at" && k != "from" && k != "mode" && k != "window" {
-			deny()
-			return
-		}
-		if k == "window" {
-			if path == "/api/scorecard" && r.Method == http.MethodGet && !q.Has("from") {
-				continue
-			}
-			if len(vals) != 1 || vals[0] != "7d" || path != "/api/state" || r.Method != http.MethodGet || q.Has("from") {
+		switch k {
+		case "at", "from", "mode", "window":
+			if path == "/api/factory-events" && k != "mode" {
 				deny()
 				return
 			}
-			continue
-		}
-		if len(vals) != 1 || k == "from" && path == "/api/scorecard" {
+			if k == "window" {
+				if path == "/api/scorecard" && r.Method == http.MethodGet && !q.Has("from") {
+					continue
+				}
+				if len(vals) != 1 || vals[0] != "7d" || path != "/api/state" || r.Method != http.MethodGet || q.Has("from") {
+					deny()
+					return
+				}
+				continue
+			}
+			if len(vals) != 1 || k == "from" && path == "/api/scorecard" {
+				deny()
+				return
+			}
+		case "after", "limit", "consumer":
+			if path != "/api/factory-events" || r.Method != http.MethodGet {
+				deny()
+				return
+			}
+		default:
 			deny()
 			return
 		}
@@ -546,6 +572,14 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if path == "/api/factory-events" {
+		if mini {
+			deny()
+			return
+		}
+		s.serveFactoryEvents(w, db, q)
+		return
+	}
 	var scorecardWindow scorecard.Window
 	if path == "/api/scorecard" {
 		if !q.Has("window") {
@@ -680,4 +714,68 @@ func parseAPIDecisionTTL(kind, rawTTL string) (int64, bool) {
 		return 0, false
 	}
 	return ttlMs, true
+}
+
+func writeJSONError(w http.ResponseWriter, code int, errCode string) {
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": errCode})
+}
+
+func (s Server) serveFactoryEvents(w http.ResponseWriter, db *book.Book, q url.Values) {
+	if q.Has("consumer") {
+		vals := q["consumer"]
+		if len(vals) != 1 || !notify.ValidConsumer(vals[0]) {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_CONSUMER")
+			return
+		}
+	}
+	limit := notify.DefaultLimit
+	if q.Has("limit") {
+		vals := q["limit"]
+		if len(vals) != 1 {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_LIMIT")
+			return
+		}
+		parsed, err := notify.ParseLimit(vals[0])
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_LIMIT")
+			return
+		}
+		limit = parsed
+	}
+	var after notify.Cursor
+	if q.Has("after") {
+		vals := q["after"]
+		if len(vals) != 1 {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_CURSOR")
+			return
+		}
+		parsed, err := notify.ParseCursor(vals[0])
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_CURSOR")
+			return
+		}
+		after = parsed
+	}
+	resp, err := db.EventsSince(after.Seq, after.Idx, limit)
+	if err != nil {
+		switch {
+		case errors.Is(err, notify.ErrInvalidCursor):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_CURSOR")
+		case errors.Is(err, notify.ErrInvalidLimit):
+			writeJSONError(w, http.StatusBadRequest, "INVALID_LIMIT")
+		case errors.Is(err, notify.ErrBookCorrupt):
+			writeJSONError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
+		default:
+			http.Error(w, "Книга недоступна", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, "Книга недоступна", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }

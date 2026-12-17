@@ -1,0 +1,622 @@
+package book
+
+import (
+	"context"
+	"crypto/rand"
+	"df3/internal/notify"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+func openTestEventsBook(t *testing.T) (*Book, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "store", "book.db")
+	b, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	return b, path
+}
+
+func TestEventsSinceGoldenAllSevenKindsAndReplayImmutability(t *testing.T) {
+	b, dbPath := openTestEventsBook(t)
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	sha4 := strings.Repeat("4", 40)
+	sha5 := strings.Repeat("5", 40)
+
+	// seq 1: seed projects (emits 0 events).
+	if err := b.Change(1000, "seed", func(x *Tx) error {
+		x.Put(Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		x.Put(Project{ID: "catalog", Name: "Catalog", Rank: 2, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 2: spec_review_completed (with explicit Summary and with empty Summary fallback).
+	if err := b.Change(2000, "spec_review", func(x *Tx) error {
+		if _, err := x.RecordSpecReview(SpecReview{
+			Project:       "darkfactory",
+			CaseID:        "case-a4b",
+			Round:         1,
+			SpecPath:      "docs/spec.md",
+			Status:        "revise",
+			OpenFindings:  1,
+			Findings:      []SpecFinding{{ID: "F1", Status: "open"}},
+			Summary:       "Round 1 found 1 finding",
+			ReportRelPath: "darkfactory/SR1.md",
+			LogSource:     "/home/" + "owner/transcript.jsonl",
+		}); err != nil {
+			return err
+		}
+		if _, err := x.RecordSpecReview(SpecReview{
+			Project:    "darkfactory",
+			CaseID:     "case-a4b",
+			PreviousID: "SR1",
+			Round:      2,
+			SpecPath:   "docs/spec.md",
+			Status:     "pass",
+			Summary:    "",
+		}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 3: fast_track_submitted (new task with FastTrack=true, queued).
+	if err := b.Change(3000, "enqueue", func(x *Tx) error {
+		x.Put(Task{
+			ID:           "T1",
+			Project:      "darkfactory",
+			Request:      "R1",
+			SpecReviewID: "SR2",
+			Title:        "Hotfix parser bug",
+			Role:         "worker",
+			Status:       "queued",
+			SHA:          sha1,
+			FastTrack:    true,
+			Created:      3000,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 4: task_done (T1 transitions queued -> done; must NOT re-emit fast_track_submitted).
+	if err := b.Change(4000, "done", func(x *Tx) error {
+		t1 := x.Tasks["T1"]
+		t1.Status = "done"
+		t1.SHA = sha2
+		x.Put(t1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 5: updating an already-done task MUST NOT re-emit task_done.
+	if err := b.Change(5000, "release", func(x *Tx) error {
+		t1 := x.Tasks["T1"]
+		t1.Release = "verified_in_book"
+		t1.Verified = sha2
+		x.Put(t1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 6: task_failed (T2 created running in seq 5? Create running first, then fail).
+	if err := b.Change(6000, "seed-t2", func(x *Tx) error {
+		x.Put(Task{ID: "T2", Project: "darkfactory", Request: "R2", SpecReviewID: "SR2", Title: "T2 original title", Role: "worker", Status: "running", SHA: sha2})
+		x.Put(Task{ID: "T3", Project: "darkfactory", Request: "R3", SpecReviewID: "SR2", Title: "T3 rework task", Role: "worker", Status: "running", SHA: sha3})
+		x.Put(Task{ID: "T4", Project: "catalog", Request: "R4", SpecReviewID: "SR2", Title: "T4 release task", Role: "release", Status: "releasing", SHA: sha4})
+		x.Put(Task{ID: "T5", Project: "catalog", Request: "R5", SpecReviewID: "", Title: "T5 waiting task", Role: "worker", Status: "running", SHA: sha5})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 7: task_failed (uses Feedback over Title).
+	if err := b.Change(7000, "fail", func(x *Tx) error {
+		t2 := x.Tasks["T2"]
+		t2.Status = "failed"
+		t2.Feedback = "L1 failed on race detector"
+		x.Put(t2)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 8: rework_limit (open decision question with REWORK_LIMIT prefix + task waiting_owner -> single-winner rework_limit).
+	if err := b.Change(8000, "rework-limit", func(x *Tx) error {
+		return x.Ask(x.Tasks["T3"], "decision", "REWORK_LIMIT · Exhausted rework attempts", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 9: red_stop via release_confirm + waiting_owner -> single-winner red_stop with status "open" & summary q.Text.
+	if err := b.Change(9000, "release-confirm", func(x *Tx) error {
+		return x.Ask(x.Tasks["T4"], "release_confirm", "HARDENED_RELEASE · Confirm push and deploy?", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 10: task_waiting_owner (auth question does NOT suppress task_waiting_owner; empty Feedback falls back to Title).
+	if err := b.Change(10000, "auth-wait", func(x *Tx) error {
+		return x.Ask(x.Tasks["T5"], "auth", "Refresh provider credentials", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotBefore, err := b.EventsSince(1, 0, 50)
+	if err != nil {
+		t.Fatalf("EventsSince(1,0,50): %v", err)
+	}
+
+	wantJSONs := []string{
+		`{"cursor":"2:0","seq":2,"idx":0,"at_ms":2000,"kind":"spec_review_completed","project":"darkfactory","task":"","request":"","spec_review":"SR1","sha":"","status":"revise","summary":"Round 1 found 1 finding"}`,
+		`{"cursor":"2:1","seq":2,"idx":1,"at_ms":2000,"kind":"spec_review_completed","project":"darkfactory","task":"","request":"","spec_review":"SR2","sha":"","status":"pass","summary":"case-a4b round 2 pass"}`,
+		`{"cursor":"3:0","seq":3,"idx":0,"at_ms":3000,"kind":"fast_track_submitted","project":"darkfactory","task":"T1","request":"R1","spec_review":"SR2","sha":"` + sha1 + `","status":"queued","summary":"Hotfix parser bug"}`,
+		`{"cursor":"4:0","seq":4,"idx":0,"at_ms":4000,"kind":"task_done","project":"darkfactory","task":"T1","request":"R1","spec_review":"SR2","sha":"` + sha2 + `","status":"done","summary":"Hotfix parser bug"}`,
+		`{"cursor":"7:0","seq":7,"idx":0,"at_ms":7000,"kind":"task_failed","project":"darkfactory","task":"T2","request":"R2","spec_review":"SR2","sha":"` + sha2 + `","status":"failed","summary":"L1 failed on race detector"}`,
+		`{"cursor":"8:0","seq":8,"idx":0,"at_ms":8000,"kind":"rework_limit","project":"darkfactory","task":"T3","request":"R3","spec_review":"SR2","sha":"` + sha3 + `","status":"open","summary":"REWORK_LIMIT · Exhausted rework attempts"}`,
+		`{"cursor":"9:0","seq":9,"idx":0,"at_ms":9000,"kind":"red_stop","project":"catalog","task":"T4","request":"R4","spec_review":"SR2","sha":"` + sha4 + `","status":"open","summary":"HARDENED_RELEASE · Confirm push and deploy?"}`,
+		`{"cursor":"10:0","seq":10,"idx":0,"at_ms":10000,"kind":"task_waiting_owner","project":"catalog","task":"T5","request":"R5","spec_review":"","sha":"` + sha5 + `","status":"waiting_owner","summary":"T5 waiting task"}`,
+	}
+	if len(gotBefore.Events) != len(wantJSONs) {
+		t.Fatalf("got %d events, want %d: %+v", len(gotBefore.Events), len(wantJSONs), gotBefore.Events)
+	}
+	for i, wantRaw := range wantJSONs {
+		gotRaw, err := json.Marshal(gotBefore.Events[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotRaw) != wantRaw {
+			t.Fatalf("event[%d] golden mismatch:\ngot:  %s\nwant: %s", i, string(gotRaw), wantRaw)
+		}
+	}
+
+	// seq 11: heavily mutate ALL tasks and answer ALL open questions AFTER seq 10.
+	if err := b.Change(11000, "mutate-later", func(x *Tx) error {
+		for _, id := range []string{"T1", "T2", "T3", "T4", "T5"} {
+			tk := x.Tasks[id]
+			tk.Title = "MUTATED LATER " + id
+			tk.Feedback = "MUTATED FEEDBACK " + id
+			tk.SHA = strings.Repeat("f", 40)
+			tk.Request = "R_MUTATED"
+			tk.SpecReviewID = "SR_MUTATED"
+			x.Put(tk)
+		}
+		for _, q := range x.Questions {
+			q.Status = "answered"
+			q.Text = "MUTATED QUESTION TEXT"
+			x.Put(q)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replaying from 1:0 MUST return byte-for-byte identical JSON for every earlier cursor (seqs 2..10).
+	gotAfter, err := b.EventsSince(1, 0, 50)
+	if err != nil {
+		t.Fatalf("EventsSince after mutation: %v", err)
+	}
+	if gotAfter.HeadSeq != 11 {
+		t.Fatalf("head_seq=%d, want 11", gotAfter.HeadSeq)
+	}
+	if len(gotAfter.Events) != len(wantJSONs) {
+		t.Fatalf("got %d events after mutation, want %d", len(gotAfter.Events), len(wantJSONs))
+	}
+	for i, wantRaw := range wantJSONs {
+		gotRaw, _ := json.Marshal(gotAfter.Events[i])
+		if string(gotRaw) != wantRaw {
+			t.Fatalf("post-mutation replay mismatch at event[%d]:\ngot:  %s\nwant: %s", i, string(gotRaw), wantRaw)
+		}
+	}
+
+	// Verify read-only EventsSinceFile returns identical results.
+	roResp, err := EventsSinceFile(context.Background(), dbPath, 1, 0, 50)
+	if err != nil {
+		t.Fatalf("EventsSinceFile: %v", err)
+	}
+	if !reflect.DeepEqual(roResp, gotAfter) {
+		t.Fatalf("EventsSinceFile mismatch:\ngot:  %+v\nwant: %+v", roResp, gotAfter)
+	}
+}
+
+func TestEventsSinceTamperRejectionBeforeAtAndAfterCursor(t *testing.T) {
+	seedBook := func(t *testing.T) *Book {
+		t.Helper()
+		b, _ := openTestEventsBook(t)
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("T%d", i)
+			if err := b.Change(int64(i*1000), "step", func(x *Tx) error {
+				x.Put(Task{ID: id, Project: "df", Request: "R1", Title: "Task " + id, Status: "done"})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Warm b.live cache via View(0) to prove EventsSince NEVER skips genesis verification.
+		if _, err := b.View(0); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("tampered_seq_before_afterSeq", func(t *testing.T) {
+		b := seedBook(t)
+		if _, err := b.db.Exec(`DROP TRIGGER immutable; UPDATE book_events SET payload_json = replace(CAST(payload_json AS TEXT), 'Task T1', 'Tampered') WHERE seq = 1`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.EventsSince(3, 0, 50); !errors.Is(err, notify.ErrBookCorrupt) {
+			t.Fatalf("expected ErrBookCorrupt for seq<afterSeq tamper, got %v", err)
+		}
+		if _, _, err := b.InspectCursor(3, 0); !errors.Is(err, notify.ErrBookCorrupt) {
+			t.Fatalf("InspectCursor expected ErrBookCorrupt, got %v", err)
+		}
+	})
+
+	t.Run("tampered_seq_after_afterSeq_even_with_limit_1", func(t *testing.T) {
+		b := seedBook(t)
+		if _, err := b.db.Exec(`DROP TRIGGER immutable; UPDATE book_events SET ts = ts + 1 WHERE seq = 5`); err != nil {
+			t.Fatal(err)
+		}
+		// Even though limit=1 would be satisfied at seq=2, full genesis-to-head verification MUST reject seq=5 tamper.
+		if _, err := b.EventsSince(1, 0, 1); !errors.Is(err, notify.ErrBookCorrupt) {
+			t.Fatalf("expected ErrBookCorrupt for seq>afterSeq tamper, got %v", err)
+		}
+	})
+
+	t.Run("deleted_row_gap", func(t *testing.T) {
+		b := seedBook(t)
+		if _, err := b.db.Exec(`DROP TRIGGER permanent; DELETE FROM book_events WHERE seq = 2`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.EventsSince(0, 0, 50); !errors.Is(err, notify.ErrBookCorrupt) {
+			t.Fatalf("expected ErrBookCorrupt for deleted seq=2, got %v", err)
+		}
+	})
+}
+
+func TestEventsSinceBootstrapPaginationCursorBoundsAndRedaction(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+
+	// 1. Empty book bootstrap.
+	emptyResp, err := b.EventsSince(0, 0, 50)
+	if err != nil {
+		t.Fatalf("empty bootstrap: %v", err)
+	}
+	if emptyResp.Cursor != "0:0" || emptyResp.NextCursor != "0:0" || emptyResp.HeadSeq != 0 || emptyResp.HasMore || len(emptyResp.Events) != 0 || len(emptyResp.RecentEvents) != 0 {
+		t.Fatalf("unexpected empty bootstrap: %+v", emptyResp)
+	}
+	if _, err := b.EventsSince(1, 0, 50); !errors.Is(err, notify.ErrInvalidCursor) {
+		t.Fatalf("empty book after=1:0 got %v, want ErrInvalidCursor", err)
+	}
+	if _, err := b.EventsSince(0, 1, 50); !errors.Is(err, notify.ErrInvalidCursor) {
+		t.Fatalf("after=0:1 got %v, want ErrInvalidCursor", err)
+	}
+	if _, err := b.EventsSince(0, 0, 0); !errors.Is(err, notify.ErrInvalidLimit) {
+		t.Fatalf("limit=0 got %v, want ErrInvalidLimit", err)
+	}
+
+	// 2. Seed seq 1 (3 events in one tx, incl. sensitive summary & >180 runes summary) and seq 2 (empty tx).
+	secretVal := rand.Text()
+	longTitle := strings.Repeat("Д", 200)
+	if err := b.Change(1000, "multi", func(x *Tx) error {
+		x.Put(Task{ID: "T1", Project: "alpha", Request: "R1", Title: "Clean task", Status: "done"})
+		x.Put(Task{ID: "T2", Project: "alpha", Request: "R1", Title: "Secret sk-" + secretVal, Status: "done"})
+		x.Put(Task{ID: "T3", Project: "beta", Request: "R1", Title: longTitle, Status: "done"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(2000, "heartbeat", func(x *Tx) error {
+		x.Put(Signal{ID: "hb", Kind: "heartbeat", Ref: "ok", At: 2000})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootstrap on empty-tx head (seq 2 has k=0 -> next_cursor="2:0").
+	bootEmptyHead, err := b.EventsSince(0, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootEmptyHead.NextCursor != "2:0" || bootEmptyHead.HeadSeq != 2 || bootEmptyHead.HasMore || len(bootEmptyHead.Events) != 0 {
+		t.Fatalf("unexpected empty-tx head bootstrap: %+v", bootEmptyHead)
+	}
+	if len(bootEmptyHead.RecentEvents) != 3 {
+		t.Fatalf("expected 3 recent_events, got %d", len(bootEmptyHead.RecentEvents))
+	}
+	// Verify sensitive redaction + 180-rune truncation kept exact cursors 1:0, 1:1, 1:2.
+	if bootEmptyHead.RecentEvents[0].Cursor != "1:0" || bootEmptyHead.RecentEvents[0].Summary != "Clean task" {
+		t.Fatalf("unexpected recent[0]: %+v", bootEmptyHead.RecentEvents[0])
+	}
+	if bootEmptyHead.RecentEvents[1].Cursor != "1:1" || bootEmptyHead.RecentEvents[1].Summary != "[redacted]" {
+		t.Fatalf("unexpected recent[1]: %+v", bootEmptyHead.RecentEvents[1])
+	}
+	if bootEmptyHead.RecentEvents[2].Cursor != "1:2" || utf8.RuneCountInString(bootEmptyHead.RecentEvents[2].Summary) != 180 || !strings.HasSuffix(bootEmptyHead.RecentEvents[2].Summary, "…") {
+		t.Fatalf("unexpected recent[2]: %+v", bootEmptyHead.RecentEvents[2])
+	}
+
+	// Cursor bounds checks against seq=1 (k=3) and seq=2 (k=0) and head_seq=2.
+	for _, bad := range []notify.Cursor{
+		{Seq: 0, Idx: 1},
+		{Seq: 1, Idx: 3}, // seq:k for k=3
+		{Seq: 2, Idx: 1}, // seq:1 for k=0
+		{Seq: 3, Idx: 0}, // head_seq+1:0
+	} {
+		if _, err := b.EventsSince(bad.Seq, bad.Idx, 50); !errors.Is(err, notify.ErrInvalidCursor) {
+			t.Fatalf("EventsSince(%s) got %v, want ErrInvalidCursor", bad, err)
+		}
+		if _, _, err := b.InspectCursor(bad.Seq, bad.Idx); !errors.Is(err, notify.ErrInvalidCursor) {
+			t.Fatalf("InspectCursor(%s) got %v, want ErrInvalidCursor", bad, err)
+		}
+	}
+
+	// InspectCursor on valid cursors.
+	headSeq, bootCur, err := b.InspectCursor(2, 0)
+	if err != nil || headSeq != 2 || bootCur != (notify.Cursor{Seq: 2, Idx: 0}) {
+		t.Fatalf("InspectCursor(2,0) = (%d, %s, %v)", headSeq, bootCur, err)
+	}
+
+	// Caught-up non-bootstrap at 1:2 (even though head_seq is 2!) keeps next_cursor == "1:2".
+	caughtUp, err := b.EventsSince(1, 2, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caughtUp.NextCursor != "1:2" || caughtUp.HeadSeq != 2 || caughtUp.HasMore || len(caughtUp.Events) != 0 || len(caughtUp.RecentEvents) != 0 {
+		t.Fatalf("unexpected caught-up response: %+v", caughtUp)
+	}
+
+	// Caught-up non-bootstrap at empty-tx head 2:0 keeps next_cursor == "2:0".
+	caughtUpEmpty, err := b.EventsSince(2, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caughtUpEmpty.NextCursor != "2:0" || caughtUpEmpty.HasMore || len(caughtUpEmpty.Events) != 0 {
+		t.Fatalf("unexpected caught-up empty-tx response: %+v", caughtUpEmpty)
+	}
+
+	// 3. Add seq 3 with 3 events in a single transaction, then paginate with limit=1 from 2:0.
+	if err := b.Change(3000, "triple", func(x *Tx) error {
+		x.Put(Task{ID: "T10", Project: "p1", Title: "First", Status: "done"})
+		x.Put(Task{ID: "T11", Project: "p1", Title: "Second", Status: "done"})
+		x.Put(Task{ID: "T12", Project: "p1", Title: "Third", Status: "done"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p1, err := b.EventsSince(2, 0, 1)
+	if err != nil || len(p1.Events) != 1 || p1.Events[0].Cursor != "3:0" || p1.NextCursor != "3:0" || !p1.HasMore {
+		t.Fatalf("limit=1 page 1: resp=%+v err=%v", p1, err)
+	}
+	p2, err := b.EventsSince(3, 0, 1)
+	if err != nil || len(p2.Events) != 1 || p2.Events[0].Cursor != "3:1" || p2.NextCursor != "3:1" || !p2.HasMore {
+		t.Fatalf("limit=1 page 2: resp=%+v err=%v", p2, err)
+	}
+	p3, err := b.EventsSince(3, 1, 1)
+	if err != nil || len(p3.Events) != 1 || p3.Events[0].Cursor != "3:2" || p3.NextCursor != "3:2" || p3.HasMore {
+		t.Fatalf("limit=1 page 3: resp=%+v err=%v", p3, err)
+	}
+	p4, err := b.EventsSince(3, 2, 1)
+	if err != nil || len(p4.Events) != 0 || p4.NextCursor != "3:2" || p4.HasMore {
+		t.Fatalf("limit=1 page 4 (caught up): resp=%+v err=%v", p4, err)
+	}
+
+	// Bootstrap on non-empty head (seq 3 has 3 events -> next_cursor="3:2").
+	bootNonEmpty, err := b.EventsSince(0, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootNonEmpty.NextCursor != "3:2" || len(bootNonEmpty.RecentEvents) != 2 || bootNonEmpty.RecentEvents[0].Cursor != "3:1" || bootNonEmpty.RecentEvents[1].Cursor != "3:2" {
+		t.Fatalf("unexpected non-empty head bootstrap with limit=2: %+v", bootNonEmpty)
+	}
+
+	// 4. Add 22 more single-event transactions (total 28 events) and verify bootstrap recent_events clamps at 20 latest ascending events even with limit=50.
+	for i := range 22 {
+		tid := fmt.Sprintf("TB%02d", i+1)
+		if err := b.Change(int64(4000+i), "extra", func(x *Tx) error {
+			x.Put(Task{ID: tid, Project: "p1", Title: "Extra " + tid, Status: "done"})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bootCap20, err := b.EventsSince(0, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootCap20.HeadSeq != 25 || bootCap20.NextCursor != "25:0" || len(bootCap20.RecentEvents) != 20 {
+		t.Fatalf("expected 20 latest recent_events at head 25, got head=%d next=%s len=%d", bootCap20.HeadSeq, bootCap20.NextCursor, len(bootCap20.RecentEvents))
+	}
+	if bootCap20.RecentEvents[0].Cursor != "6:0" || bootCap20.RecentEvents[19].Cursor != "25:0" {
+		t.Fatalf("expected ascending latest range 6:0..25:0, got %s..%s", bootCap20.RecentEvents[0].Cursor, bootCap20.RecentEvents[19].Cursor)
+	}
+}
+
+func TestEventsSinceQuestionOnlyFallbackAndBlockAndFeedbackFallbacks(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+	shaOrig := strings.Repeat("7", 40)
+
+	// seq 1: project + running tasks (0 events).
+	if err := b.Change(1000, "seed", func(x *Tx) error {
+		x.Put(Project{ID: "df", Name: "DF", Rank: 1, Slots: 2})
+		x.Put(Task{ID: "T_QONLY", Project: "df", Request: "R_ORIG", SpecReviewID: "SR1", Title: "Original QOnly", Role: "worker", Status: "running", SHA: shaOrig})
+		x.Put(Task{ID: "T_FAIL_NO_FB", Project: "df", Request: "R_F", Title: "Fallback fail title", Role: "worker", Status: "running", SHA: shaOrig})
+		x.Put(Task{ID: "T_WAIT_FB", Project: "df", Request: "R_W", Title: "Ignored wait title", Role: "worker", Status: "running", SHA: shaOrig})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 2: SpecReview status="block" + Question-only write (Task NOT rewritten in seq 2, empty q.Project & q.SHA fall back to stateAtSeq.Tasks["T_QONLY"]).
+	if err := b.Change(2000, "q-only-and-block", func(x *Tx) error {
+		if _, err := x.RecordSpecReview(SpecReview{
+			Project:      "df",
+			CaseID:       "case-block",
+			Round:        1,
+			SpecPath:     "docs/block.md",
+			Status:       "block",
+			OpenFindings: 1,
+			Findings:     []SpecFinding{{ID: "B1", Status: "open"}},
+			Summary:      "Security block",
+		}); err != nil {
+			return err
+		}
+		x.Put(Question{ID: "Q_ONLY", Task: "T_QONLY", Project: "", Kind: "red_stop", Text: "Stop from stateAtSeq", SHA: "", Status: "open", At: 2000})
+		tFail := x.Tasks["T_FAIL_NO_FB"]
+		tFail.Status = "failed"
+		tFail.Feedback = ""
+		x.Put(tFail)
+		tWait := x.Tasks["T_WAIT_FB"]
+		tWait.Status = "waiting_owner"
+		tWait.Feedback = "Explicit wait feedback"
+		x.Put(tWait)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := b.EventsSince(1, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.Events) != 4 {
+		t.Fatalf("got %d events, want 4: %+v", len(before.Events), before.Events)
+	}
+	// Ordered by (project="df", kind_rank, entity_id):
+	// 0: spec_review_completed (SR1, status=block)
+	// 1: task_failed (T_FAIL_NO_FB, summary="Fallback fail title")
+	// 2: red_stop (T_QONLY, project="df", request="R_ORIG", spec_review="SR1", sha=shaOrig)
+	// 3: task_waiting_owner (T_WAIT_FB, summary="Explicit wait feedback")
+	if before.Events[0].Kind != notify.KindSpecReviewCompleted || before.Events[0].Status != "block" {
+		t.Fatalf("event[0] mismatch: %+v", before.Events[0])
+	}
+	if before.Events[1].Kind != notify.KindTaskFailed || before.Events[1].Summary != "Fallback fail title" {
+		t.Fatalf("event[1] mismatch: %+v", before.Events[1])
+	}
+	if before.Events[2].Kind != notify.KindRedStop || before.Events[2].Project != "df" || before.Events[2].Request != "R_ORIG" || before.Events[2].SpecReview != "SR1" || before.Events[2].SHA != shaOrig {
+		t.Fatalf("event[2] question-only stateAtSeq fallback mismatch: %+v", before.Events[2])
+	}
+	if before.Events[3].Kind != notify.KindTaskWaitingOwner || before.Events[3].Summary != "Explicit wait feedback" {
+		t.Fatalf("event[3] mismatch: %+v", before.Events[3])
+	}
+
+	// seq 3: mutate T_QONLY post-seq and verify seq 2 event still reflects stateAtSeq (seq 2), never seq 3.
+	if err := b.Change(3000, "post-seq-mutate", func(x *Tx) error {
+		tk := x.Tasks["T_QONLY"]
+		tk.Project = "mutated-proj"
+		tk.Request = "R_FUTURE"
+		tk.SpecReviewID = "SR_FUTURE"
+		tk.SHA = strings.Repeat("9", 40)
+		x.Put(tk)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := b.EventsSince(1, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after.Events, before.Events) {
+		t.Fatalf("post-seq mutation altered Question-only projection:\nbefore: %+v\nafter:  %+v", before.Events, after.Events)
+	}
+}
+
+func TestEventsSince64KiBEventBoundaryPagination(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+
+	// seq 1: anchor tx (0 events).
+	if err := b.Change(1000, "seed", func(x *Tx) error {
+		x.Put(Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// seq 2..101: 100 events with 180-rune 4-byte emoji summaries (~95 KiB total > 64 KiB).
+	const totalEvents = 100
+	baseTitle := strings.Repeat("🔥", 174)
+	for i := range totalEvents {
+		tid := fmt.Sprintf("T%03d", i+1)
+		title := fmt.Sprintf("%s#%04d", baseTitle, i+1)
+		if err := b.Change(int64(2000+i), "bulk", func(x *Tx) error {
+			x.Put(Task{
+				ID:           tid,
+				Project:      "darkfactory",
+				Request:      "R1",
+				SpecReviewID: "SR1",
+				SHA:          strings.Repeat("a", 40),
+				Title:        title,
+				Status:       "done",
+			})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var all []notify.Event
+	cur := notify.Cursor{Seq: 1, Idx: 0}
+	pages := 0
+	for {
+		resp, err := b.EventsSince(cur.Seq, cur.Idx, 100)
+		if err != nil {
+			t.Fatalf("page %d after %s: %v", pages, cur, err)
+		}
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) > notify.MaxPayloadBytes {
+			t.Fatalf("page %d exceeded 64 KiB: %d bytes", pages, len(raw))
+		}
+		if len(resp.Events) == 0 {
+			t.Fatalf("page %d returned 0 events before finishing", pages)
+		}
+		all = append(all, resp.Events...)
+		pages++
+		nextCur, err := notify.ParseCursor(resp.NextCursor)
+		if err != nil {
+			t.Fatalf("invalid next_cursor %q: %v", resp.NextCursor, err)
+		}
+		if nextCur.String() != resp.Events[len(resp.Events)-1].Cursor {
+			t.Fatalf("next_cursor=%q != last event cursor=%q", nextCur, resp.Events[len(resp.Events)-1].Cursor)
+		}
+		cur = nextCur
+		if !resp.HasMore {
+			break
+		}
+		if pages > 10 {
+			t.Fatalf("too many pages (%d)", pages)
+		}
+	}
+
+	if pages < 2 {
+		t.Fatalf("expected 64 KiB cap to split 100 events into >=2 pages, got %d", pages)
+	}
+	if len(all) != totalEvents {
+		t.Fatalf("got %d total events across %d pages, want %d", len(all), pages, totalEvents)
+	}
+	for i, ev := range all {
+		wantCur := fmt.Sprintf("%d:0", i+2)
+		wantTask := fmt.Sprintf("T%03d", i+1)
+		if ev.Cursor != wantCur || ev.Task != wantTask {
+			t.Fatalf("event[%d] mismatch: got (%s, %s), want (%s, %s)", i, ev.Cursor, ev.Task, wantCur, wantTask)
+		}
+	}
+}
