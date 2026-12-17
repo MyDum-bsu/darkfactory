@@ -42,7 +42,7 @@ const localRead = (path) => [
   '[ -r "$ENV_FILE" ] || exit 2',
   `KEY=$(sed -n 's/^DF3_OWNER_KEY=//p' "$ENV_FILE" | head -n 1 | tr -d '\\r\\042\\047')`,
   '[ -n "$KEY" ] || exit 3',
-  `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 4 -H @- '${LOOPBACK}${path}'`,
+  `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 14 -H @- '${LOOPBACK}${path}'`,
 ].join("; ");
 
 export const LOCAL_API_SH = localRead(STATE_PATH);

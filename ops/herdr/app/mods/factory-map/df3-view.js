@@ -96,7 +96,7 @@ async function readDf3({ path, script }, decode, options) {
       const res = await globalThis.fetch(joinDf3Url(baseHttps, path), {
         method: "GET",
         redirect: "error",
-        signal: globalThis.AbortSignal?.timeout?.(5000),
+        signal: globalThis.AbortSignal?.timeout?.(15000),
         headers: auth ? { Authorization: auth } : {},
       });
       if (res?.ok) return decode(await res.json(), "api_https");
@@ -106,7 +106,7 @@ async function readDf3({ path, script }, decode, options) {
   }
   // Even a 403 or 404 at the public origin can mask a healthy worker endpoint.
   try {
-    const res = await exec("sh", ["-c", script], { on: options.workerHost ?? "cloud-worker", timeout: 8000 });
+    const res = await exec("sh", ["-c", script], { on: options.workerHost ?? "cloud-worker", timeout: 15000 });
     if (res?.code === 0 && res.stdout) return decode(JSON.parse(res.stdout), "api_local");
   } catch {
     // An unavailable optional feed must not invalidate the other panels.

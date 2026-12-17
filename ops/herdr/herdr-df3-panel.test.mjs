@@ -65,9 +65,10 @@ const hooks = registerHooks({
     return next(id, context);
   },
 });
-const { default: FactoryMap, fetchLiveDf3State, resolveDf3WebUrl } = await import(
-  "./app/mods/factory-map/main.js"
-).finally(() => hooks.deregister());
+const [{ default: FactoryMap, fetchLiveDf3State, resolveDf3WebUrl }, { fetchFactoryEvents }] = await Promise.all([
+  import("./app/mods/factory-map/main.js"),
+  import("./app/mods/factory-map/df3-view.js"),
+]).finally(() => hooks.deregister());
 
 const SHA_A = "3f2313cb0c648c06fe73818f2df9df74c7947369";
 const SHA_B = "16c7fb50eb09703608db5b3de767030a2bcee5c6";
@@ -1267,4 +1268,119 @@ test("web and missing-terminal feedback stay inline without panel notifications"
   click(byId(view.render(), "schema-task-T02"));
   assert.match(textOf(byId(view.render(), "df3-action-banner")), /T02.*darkfactory/);
   assert.deepEqual(host.notifications, []);
+});
+
+test("W1-12c: localRead scripts use --max-time 14 (< 15000ms exec) and readDf3/fetchFactoryEvents align 15000ms timeouts for slow 44k-row responses", async (t) => {
+  resetHost();
+
+  // 1. All localRead scripts must specify curl -fsS --max-time 14 (< 15000ms exec budget).
+  const readScripts = {
+    LOCAL_API_SH,
+    LOCAL_SCORECARD_SH,
+    LOCAL_EVENTS_SH: factoryEventsRequest("0:0").script,
+  };
+  for (const [name, script] of Object.entries(readScripts)) {
+    const m = /\bcurl\s+-fsS\s+--max-time\s+(\d+)\b/.exec(script);
+    assert.ok(m, `${name} must invoke curl -fsS --max-time <seconds>`);
+    const maxTimeSec = Number(m[1]);
+    assert.equal(maxTimeSec, 14, `${name} curl --max-time must be 14s`);
+    assert.ok(maxTimeSec * 1000 < 15000, `${name} curl --max-time must be strictly below 15000ms exec timeout`);
+    assert.doesNotMatch(script, /\\'/, `${name} must keep strict POSIX single-quote safety`);
+  }
+
+  // 2. HTTPS readDf3 / fetchFactoryEvents must pass AbortSignal.timeout(15000).
+  const timeoutArgs = [];
+  const signals = [];
+  t.mock.method(globalThis.AbortSignal, "timeout", (ms) => {
+    timeoutArgs.push(ms);
+    const sig = new AbortController().signal;
+    signals.push(sig);
+    return sig;
+  });
+
+  let httpsSignal = null;
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    assert.equal(url, "https://worker.example.test/api/factory-events?after=0:0&limit=50");
+    httpsSignal = opts?.signal ?? null;
+    return { ok: true, json: async () => LIVE_EVENTS };
+  });
+
+  const httpsPage = await fetchFactoryEvents("0:0", {
+    webUrl: "https://worker.example.test",
+    ownerKey: "fixture-owner-key",
+  });
+  assert.deepEqual(timeoutArgs, [15000]);
+  assert.equal(httpsSignal, signals[0], "fetch must receive the AbortSignal returned by AbortSignal.timeout(15000)");
+  assert.equal(httpsPage?.nextCursor, "200:1");
+  assert.equal(host.execCalls.length, 0);
+
+  // 3. Fallback to cloud-worker exec must pass timeout: 15000 and succeed for a 6000ms (> old 4s/5s budget)
+  //    delayed worker response without slow wall-clock sleep.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  timeoutArgs.length = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("https unreachable");
+  });
+
+  const simulatedLatencyMs = 6000;
+  let workerOpts = null;
+  const execStarted = Promise.withResolvers();
+  host.execImpl = (_cmd, args, opts) => new Promise((resolve) => {
+    workerOpts = opts;
+    const curlMatch = /--max-time\s+(\d+)\b/.exec(args[1] ?? "");
+    const curlMaxMs = curlMatch ? Number(curlMatch[1]) * 1000 : 0;
+    const execMaxMs = Number(opts?.timeout ?? 0);
+    setTimeout(() => {
+      if (simulatedLatencyMs >= curlMaxMs || simulatedLatencyMs >= execMaxMs) {
+        resolve({ code: 28, stdout: "", stderr: "Operation timed out" });
+        return;
+      }
+      resolve({ code: 0, stdout: JSON.stringify(LIVE_EVENTS), stderr: "" });
+    }, simulatedLatencyMs);
+    execStarted.resolve();
+  });
+
+  let settled = false;
+  const fallbackPromise = fetchFactoryEvents("0:0", {
+    webUrl: "https://worker.example.test",
+    ownerKey: "fixture-owner-key",
+  }).then((res) => {
+    settled = true;
+    return res;
+  });
+
+  await execStarted.promise;
+  assert.equal(settled, false, "delayed worker response must remain pending before simulated 6000ms elapses");
+  t.mock.timers.tick(simulatedLatencyMs);
+
+  const fallbackPage = await fallbackPromise;
+  t.mock.timers.reset();
+  assert.deepEqual(timeoutArgs, [15000]);
+  assert.equal(workerOpts?.on, "cloud-worker");
+  assert.equal(workerOpts?.timeout, 15000);
+  assert.equal(fallbackPage?.nextCursor, "200:1");
+  assert.equal(fallbackPage?.recent.at(-1)?.title, "Needs you");
+
+  // 4. All three readDf3 feeds in refreshDf3() (state, scorecard, factory-events) use 15000ms on HTTPS and exec.
+  timeoutArgs.length = 0;
+  host.execCalls.length = 0;
+  const payloads = new Map([
+    [LOCAL_API_SH, LIVE_API_STATE_JSON],
+    [LOCAL_SCORECARD_SH, LIVE_SCORECARD],
+    [factoryEventsRequest("0:0").script, LIVE_EVENTS],
+  ]);
+  host.execImpl = (_cmd, args) => ({ code: 0, stdout: JSON.stringify(payloads.get(args[1])) });
+  host.props = { webUrl: "https://worker.example.test", ownerKey: "fixture-owner-key" };
+  const view = new FactoryMap();
+  view.init();
+  await view.refreshDf3();
+  assert.deepEqual(timeoutArgs, [15000, 15000, 15000]);
+  assert.equal(host.execCalls.length, 3);
+  for (const [, , opts] of host.execCalls) {
+    assert.equal(opts.on, "cloud-worker");
+    assert.equal(opts.timeout, 15000);
+  }
+  assert.equal(view.df3.state?.source, "api_local");
+  assert.equal(view.df3.scorecard?.["24h"]?.accepted, 5);
+  assert.equal(view.df3.latestEvent?.title, "Needs you");
 });
