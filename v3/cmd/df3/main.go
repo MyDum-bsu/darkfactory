@@ -68,6 +68,7 @@ func run(ctx context.Context, args []string) error {
 		fmt.Fprintln(os.Stdout, `Darkfactory
   dfc run --portfolio --fleet FLEET --book DB [--registry DOCS]
   dfc status --book DB --json
+  dfc scorecard [--book DB] [--window 24h|7d|30d|all] [--json]
   dfc request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --project ID --kind spec_finding|urgent_fast_track [--case-id CASE] --ref REF --outcome approved|rejected|selected_option [--choice TEXT] --reason TEXT [--ttl 24h] [--json]
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --revoke D_ID --reason TEXT [--json]
@@ -100,6 +101,8 @@ From the assigned Herdr worktree
 		return runSpecReview(ctx, args[1:], os.Stdout)
 	case "enqueue":
 		return runEnqueue(ctx, args[1:], os.Stdout)
+	case "scorecard":
+		return runScorecard(ctx, args[1:], os.Stdout)
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
 		return fault.New("CLI_COMMAND", "Unknown command. Use dfc --help")

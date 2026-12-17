@@ -1,0 +1,1246 @@
+package scorecard
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"df3/internal/book"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func assertFloatPtr(t *testing.T, name string, got *float64, want float64) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s: got nil, want %v", name, want)
+	}
+	if math.Abs(*got-want) > 1e-9 {
+		t.Fatalf("%s: got %.12f, want %.12f", name, *got, want)
+	}
+}
+
+func assertFloatNil(t *testing.T, name string, got *float64) {
+	t.Helper()
+	if got != nil {
+		t.Fatalf("%s: got %v, want nil", name, *got)
+	}
+}
+
+func assertInt64Ptr(t *testing.T, name string, got *int64, want int64) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s: got nil, want %d", name, want)
+	}
+	if *got != want {
+		t.Fatalf("%s: got %d, want %d", name, *got, want)
+	}
+}
+
+func assertInt64Nil(t *testing.T, name string, got *int64) {
+	t.Helper()
+	if got != nil {
+		t.Fatalf("%s: got %d, want nil", name, *got)
+	}
+}
+
+func keysOf(t *testing.T, raw map[string]any) []string {
+	t.Helper()
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func TestParseWindowAndStart(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	cases := []struct {
+		raw      string
+		wantWin  Window
+		wantFrom int64
+	}{
+		{"24h", Window24h, atMs - 86_400_000},
+		{"7d", Window7d, atMs - 604_800_000},
+		{"30d", Window30d, atMs - 2_592_000_000},
+		{"all", WindowAll, 0},
+	}
+	for _, tc := range cases {
+		w, err := ParseWindow(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseWindow(%q) unexpected error: %v", tc.raw, err)
+		}
+		if w != tc.wantWin {
+			t.Fatalf("ParseWindow(%q) = %q, want %q", tc.raw, w, tc.wantWin)
+		}
+		from, err := WindowStart(w, atMs)
+		if err != nil {
+			t.Fatalf("WindowStart(%q) unexpected error: %v", w, err)
+		}
+		if from != tc.wantFrom {
+			t.Fatalf("WindowStart(%q) = %d, want %d", w, from, tc.wantFrom)
+		}
+	}
+
+	for _, bad := range []string{"", "1h", "14d", "7D", "ALL", "24H", "30d ", " 7d", "invalid"} {
+		if _, err := ParseWindow(bad); !errors.Is(err, ErrInvalidWindow) {
+			t.Fatalf("ParseWindow(%q) err = %v, want ErrInvalidWindow", bad, err)
+		}
+		if _, err := Compute(book.State{}, Window(bad), atMs); !errors.Is(err, ErrInvalidWindow) {
+			t.Fatalf("Compute(window=%q) err = %v, want ErrInvalidWindow", bad, err)
+		}
+	}
+}
+
+func TestExactJSONSchemaEmptyAndPopulated(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+
+	// 1. Empty window: models must be [] (never null), rates and telemetry strictly null.
+	emptyRep, err := Compute(book.State{}, Window7d, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEmpty, err := json.Marshal(emptyRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(rawEmpty, &top); err != nil {
+		t.Fatal(err)
+	}
+	wantTopKeys := []string{"at_ms", "from_ms", "models", "summary", "summary_24h", "summary_7d", "window"}
+	if got := keysOf(t, top); !reflect.DeepEqual(got, wantTopKeys) {
+		t.Fatalf("top keys = %v, want %v", got, wantTopKeys)
+	}
+	modelsAny, ok := top["models"].([]any)
+	if !ok || len(modelsAny) != 0 {
+		t.Fatalf("empty models must serialize as [], got %#v (%s)", top["models"], string(rawEmpty))
+	}
+
+	wantSummaryKeys := []string{
+		"accepted_in_book",
+		"attributed_terminal",
+		"cost_micro",
+		"done_first_pass",
+		"failed_without_rework",
+		"failed_without_rework_rate",
+		"first_pass_rate",
+		"intermediate_workers_done",
+		"known_cost_runs",
+		"known_token_runs",
+		"published",
+		"rework_rate",
+		"reworked",
+		"stopped",
+		"stopped_rate",
+		"tokens_in",
+		"tokens_out",
+		"total_runs",
+		"unattributed",
+	}
+	if len(wantSummaryKeys) != 19 {
+		t.Fatalf("expected 19 summary keys, got %d", len(wantSummaryKeys))
+	}
+	for _, field := range []string{"summary", "summary_24h", "summary_7d"} {
+		obj := top[field].(map[string]any)
+		if got := keysOf(t, obj); !reflect.DeepEqual(got, wantSummaryKeys) {
+			t.Fatalf("%s keys = %v, want %v", field, got, wantSummaryKeys)
+		}
+		for _, nullable := range []string{"first_pass_rate", "rework_rate", "failed_without_rework_rate", "stopped_rate", "tokens_in", "tokens_out", "cost_micro"} {
+			if obj[nullable] != nil {
+				t.Fatalf("%s.%s = %#v, want null", field, nullable, obj[nullable])
+			}
+		}
+	}
+
+	// 2. Populated model row: verify exact 7 ModelRow, 15 WorkerBucket, and 15 ReviewBucket keys.
+	st := book.State{
+		Runs: map[string]book.Run{
+			"r1": {
+				ID: "r1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 2000, End: atMs - 1000,
+			},
+		},
+	}
+	rep, err := Compute(st, Window7d, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPop, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var topPop map[string]any
+	if err := json.Unmarshal(rawPop, &topPop); err != nil {
+		t.Fatal(err)
+	}
+	row := topPop["models"].([]any)[0].(map[string]any)
+	wantRowKeys := []string{"arbiter", "critic", "family", "model", "provider", "spec_critic", "worker"}
+	if got := keysOf(t, row); !reflect.DeepEqual(got, wantRowKeys) {
+		t.Fatalf("ModelRow keys = %v, want %v", got, wantRowKeys)
+	}
+
+	wantWorkerKeys := []string{
+		"attributed_terminal",
+		"cost_micro",
+		"done_first_pass",
+		"failed_without_rework",
+		"failed_without_rework_rate",
+		"first_pass_rate",
+		"known_cost_runs",
+		"known_token_runs",
+		"rework_rate",
+		"reworked",
+		"stopped",
+		"stopped_rate",
+		"tokens_in",
+		"tokens_out",
+		"total_runs",
+	}
+	if len(wantWorkerKeys) != 15 {
+		t.Fatalf("expected 15 WorkerBucket keys, got %d", len(wantWorkerKeys))
+	}
+	if got := keysOf(t, row["worker"].(map[string]any)); !reflect.DeepEqual(got, wantWorkerKeys) {
+		t.Fatalf("WorkerBucket keys = %v, want %v", got, wantWorkerKeys)
+	}
+
+	wantReviewKeys := []string{
+		"approve_count",
+		"approve_rate",
+		"cost_micro",
+		"deadlock_count",
+		"deadlock_rate",
+		"error_rate",
+		"error_runs",
+		"known_cost_runs",
+		"known_token_runs",
+		"ok_runs",
+		"request_changes_count",
+		"request_changes_rate",
+		"tokens_in",
+		"tokens_out",
+		"total_runs",
+	}
+	if len(wantReviewKeys) != 15 {
+		t.Fatalf("expected 15 ReviewBucket keys, got %d", len(wantReviewKeys))
+	}
+	for _, bucket := range []string{"critic", "spec_critic", "arbiter"} {
+		if got := keysOf(t, row[bucket].(map[string]any)); !reflect.DeepEqual(got, wantReviewKeys) {
+			t.Fatalf("%s ReviewBucket keys = %v, want %v", bucket, got, wantReviewKeys)
+		}
+	}
+}
+
+func TestGoldenLimitRetryToModelBAndUnattributed(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	st := book.State{
+		Tasks: map[string]book.Task{
+			"T01": {ID: "T01", Project: "p1", Role: "worker", Status: "done", Rework: 0},
+			"T02": {ID: "T02", Project: "p1", Role: "worker", Status: "failed", Rework: 0},
+			"T03": {ID: "T03", Project: "p1", Role: "worker", Status: "stopped", Rework: 1},
+		},
+		Runs: map[string]book.Run{
+			// T01: codex hits LIMIT, then devin hits timeout, then agy succeeds with DONE.
+			"r1": {
+				ID: "r1", Task: "T01", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "rate_limited", Verdict: "LIMIT", Limit: true, Start: atMs - 9000, End: atMs - 8000,
+			},
+			"r2": {
+				ID: "r2", Task: "T01", Role: "worker", Provider: "devin", Family: "devin", Model: "swe-2.1",
+				Status: "timeout", Verdict: "TIMEOUT", Start: atMs - 7000, End: atMs - 6000,
+			},
+			"r3": {
+				ID: "r3", Task: "T01", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 5000, End: atMs - 4000,
+			},
+			// T02: worker only errored, never reached DONE -> unattributed.
+			"r4": {
+				ID: "r4", Task: "T02", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "fail", Verdict: "ERROR", Start: atMs - 3500, End: atMs - 3000,
+			},
+			// T03: stopped with zero worker runs -> unattributed.
+		},
+		Changes: []book.Transition{
+			{ID: "T01", Status: "done", At: atMs - 3900},
+			{ID: "T02", Status: "failed", At: atMs - 2900},
+			{ID: "T03", Status: "stopped", At: atMs - 2000},
+		},
+	}
+
+	rep, err := Compute(st, Window24h, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Summary.AttributedTerminal != 1 || rep.Summary.Unattributed != 2 {
+		t.Fatalf("summary attribution: got attributed=%d unattributed=%d, want 1, 2",
+			rep.Summary.AttributedTerminal, rep.Summary.Unattributed)
+	}
+	if rep.Summary.DoneFirstPass != 1 || rep.Summary.Reworked != 0 || rep.Summary.FailedWithoutRework != 0 || rep.Summary.Stopped != 0 {
+		t.Fatalf("unexpected summary outcomes: %+v", rep.Summary)
+	}
+	assertFloatPtr(t, "summary.first_pass_rate", rep.Summary.FirstPassRate, 1.0)
+	assertFloatPtr(t, "summary.rework_rate", rep.Summary.ReworkRate, 0.0)
+	assertFloatPtr(t, "summary.failed_without_rework_rate", rep.Summary.FailedWithoutReworkRate, 0.0)
+	assertFloatPtr(t, "summary.stopped_rate", rep.Summary.StoppedRate, 0.0)
+	if rep.Summary.TotalRuns != 4 {
+		t.Fatalf("summary.total_runs = %d, want 4", rep.Summary.TotalRuns)
+	}
+
+	// Deterministic sort by (provider, model): agy, codex, devin.
+	if len(rep.Models) != 3 {
+		t.Fatalf("got %d models, want 3", len(rep.Models))
+	}
+	if rep.Models[0].Provider != "agy" || rep.Models[1].Provider != "codex" || rep.Models[2].Provider != "devin" {
+		t.Fatalf("unexpected model order: %+v", rep.Models)
+	}
+
+	agy := rep.Models[0].Worker
+	if agy.AttributedTerminal != 1 || agy.DoneFirstPass != 1 || agy.TotalRuns != 1 {
+		t.Fatalf("agy worker bucket = %+v", agy)
+	}
+	assertFloatPtr(t, "agy.first_pass_rate", agy.FirstPassRate, 1.0)
+
+	codex := rep.Models[1].Worker
+	if codex.AttributedTerminal != 0 || codex.TotalRuns != 2 {
+		t.Fatalf("codex worker bucket = %+v, want attributed=0 total_runs=2", codex)
+	}
+	assertFloatNil(t, "codex.first_pass_rate", codex.FirstPassRate)
+
+	devin := rep.Models[2].Worker
+	if devin.AttributedTerminal != 0 || devin.TotalRuns != 1 {
+		t.Fatalf("devin worker bucket = %+v, want attributed=0 total_runs=1", devin)
+	}
+	assertFloatNil(t, "devin.first_pass_rate", devin.FirstPassRate)
+}
+
+func TestGoldenOutcomeMatrixAndAttempt1Authorship(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	st := book.State{
+		Tasks: map[string]book.Task{
+			"T1": {ID: "T1", Role: "worker", Status: "done", Rework: 0},    // done_first_pass
+			"T2": {ID: "T2", Role: "worker", Status: "done", Rework: 1},    // reworked (attributed to Attempt 1 model A, not Attempt 2 model B)
+			"T3": {ID: "T3", Role: "worker", Status: "failed", Rework: 0},  // failed_without_rework
+			"T4": {ID: "T4", Role: "worker", Status: "failed", Rework: 2},  // reworked ONLY (NOT failed_without_rework)
+			"T5": {ID: "T5", Role: "worker", Status: "stopped", Rework: 0}, // stopped ONLY
+			"T6": {ID: "T6", Role: "worker", Status: "stopped", Rework: 1}, // BOTH stopped AND reworked
+		},
+		Runs: map[string]book.Run{
+			"r1":  {ID: "r1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 60000, End: atMs - 59000},
+			"r2a": {ID: "r2a", Task: "T2", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 50000, End: atMs - 49000},
+			"r2b": {ID: "r2b", Task: "T2", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "DONE", Start: atMs - 45000, End: atMs - 44000, Rework: true},
+			"r3":  {ID: "r3", Task: "T3", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 40000, End: atMs - 39000},
+			"r4":  {ID: "r4", Task: "T4", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 30000, End: atMs - 29000},
+			"r5":  {ID: "r5", Task: "T5", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 20000, End: atMs - 19000},
+			"r6":  {ID: "r6", Task: "T6", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 10000, End: atMs - 9000},
+		},
+		Changes: []book.Transition{
+			{ID: "T1", Status: "done", At: atMs - 58000},
+			{ID: "T2", Status: "done", At: atMs - 43000},
+			{ID: "T3", Status: "failed", At: atMs - 38000},
+			{ID: "T4", Status: "failed", At: atMs - 28000},
+			{ID: "T5", Status: "stopped", At: atMs - 18000},
+			{ID: "T6", Status: "stopped", At: atMs - 8000},
+		},
+	}
+
+	rep, err := Compute(st, Window24h, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := rep.Summary
+	if s.AttributedTerminal != 6 || s.Unattributed != 0 {
+		t.Fatalf("summary attribution = (%d,%d), want (6,0)", s.AttributedTerminal, s.Unattributed)
+	}
+	// T1 -> done_first_pass (1)
+	// T2, T4, T6 -> reworked (3)
+	// T3 -> failed_without_rework (1)
+	// T5, T6 -> stopped (2) -- overlaps reworked on T6!
+	if s.DoneFirstPass != 1 || s.Reworked != 3 || s.FailedWithoutRework != 1 || s.Stopped != 2 {
+		t.Fatalf("summary outcomes = (1st=%d rwk=%d fail=%d stop=%d), want (1,3,1,2)",
+			s.DoneFirstPass, s.Reworked, s.FailedWithoutRework, s.Stopped)
+	}
+	assertFloatPtr(t, "summary.first_pass_rate", s.FirstPassRate, 1.0/6.0)
+	assertFloatPtr(t, "summary.rework_rate", s.ReworkRate, 3.0/6.0)
+	assertFloatPtr(t, "summary.failed_without_rework_rate", s.FailedWithoutReworkRate, 1.0/6.0)
+	assertFloatPtr(t, "summary.stopped_rate", s.StoppedRate, 2.0/6.0)
+
+	// agy has all 6 attributed tasks (including T2 reworked by codex) and 6 worker runs.
+	// codex has 0 attributed tasks (only Attempt-2 run on T2) and 1 worker run.
+	if len(rep.Models) != 2 {
+		t.Fatalf("got %d models, want 2", len(rep.Models))
+	}
+	agy := rep.Models[0].Worker
+	if agy.AttributedTerminal != 6 || agy.DoneFirstPass != 1 || agy.Reworked != 3 || agy.FailedWithoutRework != 1 || agy.Stopped != 2 || agy.TotalRuns != 6 {
+		t.Fatalf("agy worker = %+v", agy)
+	}
+	codex := rep.Models[1].Worker
+	if codex.AttributedTerminal != 0 || codex.TotalRuns != 1 {
+		t.Fatalf("codex worker = %+v", codex)
+	}
+	assertFloatNil(t, "codex.first_pass_rate", codex.FirstPassRate)
+}
+
+func TestGoldenReenteredTerminalCrossWindowAndBoundaries(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	from24h := atMs - duration24h
+
+	st := book.State{
+		Tasks: map[string]book.Task{
+			// T_REENTER: failed 48h ago, reopened, then done 1h ago -> in 24h as done.
+			"T_REENTER": {ID: "T_REENTER", Role: "worker", Status: "done", Rework: 1},
+			// T_REOPENED: failed 10h ago, then reopened and currently running -> NOT terminal.
+			"T_REOPENED": {ID: "T_REOPENED", Role: "worker", Status: "running", Rework: 1},
+			// T_CROSS: worker finished 48h ago (before 24h), task transitioned done at exact from24h boundary.
+			"T_CROSS": {ID: "T_CROSS", Role: "worker", Status: "done", Rework: 0},
+			// T_OUT_LOW: terminal at from24h - 1 -> excluded from 24h, included in 7d.
+			"T_OUT_LOW": {ID: "T_OUT_LOW", Role: "worker", Status: "done", Rework: 0},
+			// T_AT_HIGH: terminal at exact atMs -> included in 24h.
+			"T_AT_HIGH": {ID: "T_AT_HIGH", Role: "worker", Status: "done", Rework: 0},
+			// T_FUTURE: terminal at atMs + 1 -> excluded from all windows at atMs.
+			"T_FUTURE": {ID: "T_FUTURE", Role: "worker", Status: "done", Rework: 0},
+			// T_ANCIENT: terminal 90 days ago -> only in "all" window.
+			"T_ANCIENT": {ID: "T_ANCIENT", Role: "worker", Status: "done", Rework: 0},
+		},
+		Runs: map[string]book.Run{
+			"r_reenter": {ID: "r_reenter", Task: "T_REENTER", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 49*3600*1000, End: atMs - 48*3600*1000},
+			"r_reopen":  {ID: "r_reopen", Task: "T_REOPENED", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 11*3600*1000, End: atMs - 10*3600*1000},
+			"r_cross":   {ID: "r_cross", Task: "T_CROSS", Role: "worker", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "DONE", Start: atMs - 49*3600*1000, End: atMs - 48*3600*1000},
+			"r_low":     {ID: "r_low", Task: "T_OUT_LOW", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "DONE", Start: from24h - 100, End: from24h - 1},
+			"r_high":    {ID: "r_high", Task: "T_AT_HIGH", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "DONE", Start: atMs - 100, End: atMs},
+			"r_future":  {ID: "r_future", Task: "T_FUTURE", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "DONE", Start: atMs, End: atMs + 1},
+			"r_ancient": {ID: "r_ancient", Task: "T_ANCIENT", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 90*duration24h - 1000, End: atMs - 90*duration24h},
+		},
+		Changes: []book.Transition{
+			{ID: "T_REENTER", Status: "failed", At: atMs - 48*3600*1000},
+			{ID: "T_REENTER", Status: "queued", At: atMs - 10*3600*1000},
+			{ID: "T_REENTER", Status: "done", At: atMs - 3600*1000},
+
+			{ID: "T_REOPENED", Status: "failed", At: atMs - 10*3600*1000},
+			{ID: "T_REOPENED", Status: "queued", At: atMs - 5*3600*1000},
+			{ID: "T_REOPENED", Status: "running", At: atMs - 2*3600*1000},
+
+			{ID: "T_CROSS", Status: "done", At: from24h},
+			{ID: "T_OUT_LOW", Status: "done", At: from24h - 1},
+			{ID: "T_AT_HIGH", Status: "done", At: atMs},
+			{ID: "T_FUTURE", Status: "done", At: atMs + 1},
+			{ID: "T_ANCIENT", Status: "done", At: atMs - 90*duration24h},
+		},
+	}
+
+	// 24h window: T_REENTER (reworked, agy), T_CROSS (done_first_pass, devin, 0 runs in 24h!), T_AT_HIGH (done_first_pass, codex).
+	// Runs in 24h: r_reopen (agy) and r_high (codex) -> total 2 runs.
+	rep24, err := Compute(st, Window24h, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep24.FromMs != from24h || rep24.Summary.AttributedTerminal != 3 || rep24.Summary.DoneFirstPass != 2 || rep24.Summary.Reworked != 1 || rep24.Summary.TotalRuns != 2 {
+		t.Fatalf("24h summary = %+v", rep24.Summary)
+	}
+	// devin/swe-2.1 MUST appear in 24h models via cross-window attribution with 0 runs in 24h.
+	var devinRow *ModelRow
+	for i := range rep24.Models {
+		if rep24.Models[i].Provider == "devin" {
+			devinRow = &rep24.Models[i]
+		}
+	}
+	if devinRow == nil {
+		t.Fatalf("expected cross-window attributed devin/swe-2.1 in 24h models, got %+v", rep24.Models)
+	}
+	if devinRow.Worker.AttributedTerminal != 1 || devinRow.Worker.DoneFirstPass != 1 || devinRow.Worker.TotalRuns != 0 {
+		t.Fatalf("cross-window devin bucket = %+v", devinRow.Worker)
+	}
+	assertFloatPtr(t, "devin.first_pass_rate", devinRow.Worker.FirstPassRate, 1.0)
+	assertInt64Nil(t, "devin.tokens_in", devinRow.Worker.TokensIn)
+	assertInt64Nil(t, "devin.cost_micro", devinRow.Worker.CostMicro)
+
+	// "all" window: from_ms == 0, includes T_ANCIENT, excludes T_FUTURE and T_REOPENED;
+	// summary_24h and summary_7d still reflect strictly 24h and 7d!
+	repAll, err := Compute(st, WindowAll, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repAll.FromMs != 0 {
+		t.Fatalf("all FromMs = %d, want 0", repAll.FromMs)
+	}
+	// Terminal tasks <= atMs: T_REENTER, T_CROSS, T_OUT_LOW, T_AT_HIGH, T_ANCIENT (5).
+	// Runs <= atMs: r_reenter, r_reopen, r_cross, r_low, r_high, r_ancient (6).
+	if repAll.Summary.AttributedTerminal != 5 || repAll.Summary.TotalRuns != 6 {
+		t.Fatalf("all summary = %+v, want attributed=5 total_runs=6", repAll.Summary)
+	}
+	if !reflect.DeepEqual(repAll.Summary24h, rep24.Summary) {
+		t.Fatalf("summary_24h mismatch:\ngot:  %+v\nwant: %+v", repAll.Summary24h, rep24.Summary)
+	}
+	// 7d includes T_REENTER, T_CROSS, T_OUT_LOW, T_AT_HIGH (4), runs = 5 (excludes r_ancient & r_future).
+	if repAll.Summary7d.AttributedTerminal != 4 || repAll.Summary7d.TotalRuns != 5 {
+		t.Fatalf("summary_7d = %+v, want attributed=4 total_runs=5", repAll.Summary7d)
+	}
+}
+
+func TestGoldenProofAcceptanceIntermediateAndPublishedWindowing(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	sha4 := strings.Repeat("4", 40)
+	base := strings.Repeat("a", 40)
+	manifestSHA := strings.Repeat("c", 64)
+
+	st := book.State{
+		Projects: map[string]book.Project{
+			"localproj": {ID: "localproj", Name: "Local", Rank: 1, Slots: 2, Push: false},
+			"pubproj":   {ID: "pubproj", Name: "Pub", Rank: 2, Slots: 2, Push: true},
+		},
+		SpecReviews: map[string]book.SpecReview{
+			"SR1": {ID: "SR1", CaseID: "c1", Project: "localproj", Round: 1, Status: "pass", ManifestSHA256: manifestSHA},
+		},
+		Tasks: map[string]book.Task{
+			// 1. Accepted in book (publish: false -> release.Green == true, release.Verified == false).
+			"T_ACC": {ID: "T_ACC", Project: "localproj", Role: "release", Status: "done", SHA: sha1},
+			// 2. Intermediate worker done without Proof -> intermediate_workers_done++.
+			"T_INT": {ID: "T_INT", Project: "localproj", Role: "worker", Status: "done", SHA: sha2},
+			// 3. Post-cutover dual-reviewed intermediate worker WITH valid 5A+5B Proof -> accepted_in_book++, NOT intermediate_workers_done.
+			"T_DUAL_W": {
+				ID: "T_DUAL_W", Project: "localproj", Role: "worker", ReviewMode: "dual",
+				Status: "done", SHA: sha3, Stage3Required: true, RequireSpecReview: true, SpecReviewID: "SR1",
+			},
+			// 4. Non-worker task (teamlead) done without Proof -> neither accepted_in_book nor intermediate_workers_done.
+			"T_TL": {ID: "T_TL", Project: "localproj", Role: "teamlead", Status: "done"},
+			// 5. Published in pubproj (release.Verified == true), Proof.At in 24h, task done in 24h.
+			"T_PUB_IN": {ID: "T_PUB_IN", Project: "pubproj", Role: "release", Status: "done", SHA: sha4},
+			// 6. Published in pubproj, Proof.At 48h ago (outside 24h, inside 7d), task done 48h ago.
+			"T_PUB_OLD": {ID: "T_PUB_OLD", Project: "pubproj", Role: "release", Status: "done", SHA: sha4},
+		},
+		Runs: map[string]book.Run{
+			// T_ACC runs
+			"w_acc": {ID: "w_acc", Task: "T_ACC", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 9000, End: atMs - 8000},
+			"l_acc": {ID: "l_acc", Task: "T_ACC", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 7900, End: atMs - 7500},
+			"c_acc": {ID: "c_acc", Task: "T_ACC", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha1, Start: atMs - 7400, End: atMs - 7000},
+			// T_INT run
+			"w_int": {ID: "w_int", Task: "T_INT", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha2, Start: atMs - 6500, End: atMs - 6000},
+			// T_DUAL_W runs (5A + 5B)
+			"w_dw":  {ID: "w_dw", Task: "T_DUAL_W", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 5500, End: atMs - 5000},
+			"l_dw":  {ID: "l_dw", Task: "T_DUAL_W", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4900, End: atMs - 4500},
+			"c_dw":  {ID: "c_dw", Task: "T_DUAL_W", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4400, End: atMs - 4000},
+			"sc_dw": {ID: "sc_dw", Task: "T_DUAL_W", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "APPROVE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4400, End: atMs - 4100},
+			// T_PUB_IN runs
+			"w_pi": {ID: "w_pi", Task: "T_PUB_IN", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 3500, End: atMs - 3000},
+			"l_pi": {ID: "l_pi", Task: "T_PUB_IN", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 2900, End: atMs - 2500},
+			"c_pi": {ID: "c_pi", Task: "T_PUB_IN", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha4, Start: atMs - 2400, End: atMs - 2000},
+			// T_PUB_OLD runs (48h ago)
+			"w_po": {ID: "w_po", Task: "T_PUB_OLD", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 48*3600*1000 - 3500, End: atMs - 48*3600*1000 - 3000},
+			"l_po": {ID: "l_po", Task: "T_PUB_OLD", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 48*3600*1000 - 2900, End: atMs - 48*3600*1000 - 2500},
+			"c_po": {ID: "c_po", Task: "T_PUB_OLD", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha4, Start: atMs - 48*3600*1000 - 2400, End: atMs - 48*3600*1000 - 2000},
+			// Non-scorecard roles must not pollute total_runs.
+			"tl_run": {ID: "tl_run", Task: "T_TL", Role: "teamlead", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 1500, End: atMs - 1200},
+			"sr_run": {ID: "sr_run", Task: "", Role: "spec_review", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "PASS", Start: atMs - 1100, End: atMs - 1000},
+			// In-flight run (End == 0) must not enter window.
+			"w_live": {ID: "w_live", Task: "T_INT", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "running", Start: atMs - 500, End: 0},
+		},
+		Checks: map[string]book.Check{
+			"l_acc": {ID: "l_acc", Run: "l_acc", Path: "a_test.go", SHA: sha1, Passed: 3, Exit: 0},
+			"l_dw":  {ID: "l_dw", Run: "l_dw", Path: "b_test.go", SHA: sha3, Passed: 2, Exit: 0},
+			"l_pi":  {ID: "l_pi", Run: "l_pi", Path: "c_test.go", SHA: sha4, Passed: 4, Exit: 0},
+			"l_po":  {ID: "l_po", Run: "l_po", Path: "d_test.go", SHA: sha4, Passed: 4, Exit: 0},
+		},
+		Proofs: map[string]book.Proof{
+			"P1": {ID: "P1", Task: "T_ACC", SHA: sha1, Hygiene: sha1, Worker: "w_acc", L1: "l_acc", L2: "c_acc", Files: 1, At: atMs - 6900},
+			"P2": {
+				ID: "P2", Task: "T_DUAL_W", SHA: sha3, Hygiene: sha3, Worker: "w_dw", L1: "l_dw", L2: "c_dw", L2Spec: "sc_dw",
+				Files: 1, AttemptID: "att1", ManifestSHA256: manifestSHA, At: atMs - 3900,
+			},
+			"P3": {
+				ID: "P3", Task: "T_PUB_IN", SHA: sha4, Hygiene: sha4, Base: base, Main: base, Branch: "main",
+				Worker: "w_pi", L1: "l_pi", L2: "c_pi", Files: 1,
+				Merge: sha4, Push: sha4, CI: sha4, Deploy: sha4, Smoke: sha4, At: atMs - 1900,
+			},
+			"P4": {
+				ID: "P4", Task: "T_PUB_OLD", SHA: sha4, Hygiene: sha4, Base: base, Main: base, Branch: "main",
+				Worker: "w_po", L1: "l_po", L2: "c_po", Files: 1,
+				Merge: sha4, Push: sha4, CI: sha4, Deploy: sha4, Smoke: sha4, At: atMs - 48*3600*1000 - 1900,
+			},
+		},
+		Changes: []book.Transition{
+			{ID: "T_ACC", Status: "done", At: atMs - 6900},
+			{ID: "T_INT", Status: "done", At: atMs - 5900},
+			{ID: "T_DUAL_W", Status: "done", At: atMs - 3900},
+			{ID: "T_TL", Status: "done", At: atMs - 1150},
+			{ID: "T_PUB_IN", Status: "done", At: atMs - 1900},
+			// Note: T_PUB_OLD transitioned done inside 24h (e.g. re-entered) while Proof P4.At was 48h ago!
+			// This explicitly proves accepted_in_book windows by task transition while published windows by Proof.At.
+			{ID: "T_PUB_OLD", Status: "done", At: atMs - 1800},
+		},
+	}
+
+	rep, err := Compute(st, Window24h, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 24h accepted_in_book: T_ACC, T_DUAL_W, T_PUB_IN, T_PUB_OLD = 4.
+	// 24h intermediate_workers_done: T_INT = 1 (T_TL excluded because Role != worker; T_DUAL_W excluded because accepted_in_book).
+	// 24h published: P3 ONLY = 1 (P4.At is 48h ago -> outside 24h, inside 7d!).
+	if rep.Summary.AcceptedInBook != 4 {
+		t.Fatalf("24h accepted_in_book = %d, want 4", rep.Summary.AcceptedInBook)
+	}
+	if rep.Summary.IntermediateWorkersDone != 1 {
+		t.Fatalf("24h intermediate_workers_done = %d, want 1", rep.Summary.IntermediateWorkersDone)
+	}
+	if rep.Summary.Published != 1 {
+		t.Fatalf("24h published = %d, want 1", rep.Summary.Published)
+	}
+	if rep.Summary7d.Published != 2 {
+		t.Fatalf("7d published = %d, want 2 (P3 + P4)", rep.Summary7d.Published)
+	}
+	// 24h scorecard model runs: w_acc, c_acc, w_int, w_dw, c_dw, sc_dw, w_pi, c_pi = 8
+	// (check, teamlead, spec_review, w_live, and 48h-old runs excluded).
+	if rep.Summary.TotalRuns != 8 {
+		t.Fatalf("24h total_runs = %d, want 8", rep.Summary.TotalRuns)
+	}
+	// 24h unattributed: T_TL = 1; attributed: T_ACC, T_INT, T_DUAL_W, T_PUB_IN, T_PUB_OLD = 5.
+	if rep.Summary.Unattributed != 1 || rep.Summary.AttributedTerminal != 5 {
+		t.Fatalf("24h attributed/unattributed = (%d,%d), want (5,1)",
+			rep.Summary.AttributedTerminal, rep.Summary.Unattributed)
+	}
+}
+
+func TestGoldenTelemetryNullZeroPartialAndReviewerArbiterRates(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	st := book.State{
+		Runs: map[string]book.Run{
+			// Model 1: agy/gemini-4-neon -> pure subscription worker (TokensKnown=false, CostKnown=false, bogus raw ints ignored!)
+			"m1_w1": {
+				ID: "m1_w1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 9000, End: atMs - 8500,
+				TokensKnown: false, TokensIn: 9999, TokensOut: 8888, CostKnown: false, CostMicro: 7777,
+			},
+			// Model 2: codex/gpt-6.3-astra -> critic with mixed telemetry (1 tokens-known/cost-unknown + 1 free metered + 1 error)
+			"m2_c1": {
+				ID: "m2_c1", Task: "T1", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "APPROVE", Start: atMs - 8000, End: atMs - 7500,
+				TokensKnown: true, TokensIn: 1200, TokensOut: 300, CostKnown: false, CostMicro: 500,
+			},
+			"m2_c2": {
+				ID: "m2_c2", Task: "T2", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "REQUEST_CHANGES", Start: atMs - 7000, End: atMs - 6500,
+				TokensKnown: true, TokensIn: 0, TokensOut: 0, CostKnown: true, CostMicro: 0,
+			},
+			"m2_c3": {
+				ID: "m2_c3", Task: "T3", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "DEADLOCK", Start: atMs - 6000, End: atMs - 5500,
+				TokensKnown: false, CostKnown: false,
+			},
+			"m2_c4": {
+				ID: "m2_c4", Task: "T4", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "timeout", Verdict: "TIMEOUT", Start: atMs - 5000, End: atMs - 4500,
+				TokensKnown: false, CostKnown: false,
+			},
+			// Model 2: spec_critic with ONLY error runs -> ok_runs=0 (approve/rc/deadlock rates nil), error_rate=1.0
+			"m2_sc1": {
+				ID: "m2_sc1", Task: "T5", Role: "spec_critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "rate_limited", Verdict: "LIMIT", Limit: true, Start: atMs - 4000, End: atMs - 3500,
+			},
+			// Model 3: devin/claude-opus-5.5 -> arbiter runs (metered cost + tokens) + free metered spec_critic
+			"m3_a1": {
+				ID: "m3_a1", Task: "T3", Role: "arbiter", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
+				Status: "ok", Verdict: "APPROVE", Start: atMs - 3000, End: atMs - 2500,
+				TokensKnown: true, TokensIn: 4000, TokensOut: 1000, CostKnown: true, CostMicro: 36000,
+			},
+			"m3_a2": {
+				ID: "m3_a2", Task: "T4", Role: "arbiter", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
+				Status: "ok", Verdict: "REQUEST_CHANGES", Start: atMs - 2400, End: atMs - 2000,
+				TokensKnown: true, TokensIn: 2000, TokensOut: 500, CostKnown: true, CostMicro: 18000,
+			},
+			"m3_a3": {
+				ID: "m3_a3", Task: "T5", Role: "arbiter", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
+				Status: "fail", Verdict: "ERROR", Start: atMs - 1900, End: atMs - 1500,
+				TokensKnown: false, CostKnown: false,
+			},
+			// Model 4: devin/swe-2.1 -> free metered spec_critic (CostKnown=true, CostMicro=0 -> cost_micro=0, NOT null!)
+			"m4_sc1": {
+				ID: "m4_sc1", Task: "T1", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1",
+				Status: "ok", Verdict: "APPROVE", Start: atMs - 1400, End: atMs - 1000,
+				TokensKnown: true, TokensIn: 0, TokensOut: 0, CostKnown: true, CostMicro: 0,
+			},
+		},
+	}
+
+	rep, err := Compute(st, Window7d, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Summary rollups across all 10 runs:
+	// KnownTokenRuns: m2_c1, m2_c2, m3_a1, m3_a2, m4_sc1 = 5; sum in=7200, out=1800
+	// KnownCostRuns: m2_c2 (0), m3_a1 (36000), m3_a2 (18000), m4_sc1 (0) = 4; sum cost=54000
+	if rep.Summary.TotalRuns != 10 || rep.Summary.KnownTokenRuns != 5 || rep.Summary.KnownCostRuns != 4 {
+		t.Fatalf("summary runs/known = (%d, %d, %d), want (10, 5, 4)",
+			rep.Summary.TotalRuns, rep.Summary.KnownTokenRuns, rep.Summary.KnownCostRuns)
+	}
+	assertInt64Ptr(t, "summary.tokens_in", rep.Summary.TokensIn, 7200)
+	assertInt64Ptr(t, "summary.tokens_out", rep.Summary.TokensOut, 1800)
+	assertInt64Ptr(t, "summary.cost_micro", rep.Summary.CostMicro, 54000)
+
+	// Verify deterministic (provider, model) order:
+	// 0: agy/gemini-4-neon
+	// 1: codex/gpt-6.3-astra
+	// 2: devin/claude-opus-5.5
+	// 3: devin/swe-2.1
+	if len(rep.Models) != 4 {
+		t.Fatalf("got %d models, want 4", len(rep.Models))
+	}
+	gotNames := []string{
+		rep.Models[0].Provider + "/" + rep.Models[0].Model,
+		rep.Models[1].Provider + "/" + rep.Models[1].Model,
+		rep.Models[2].Provider + "/" + rep.Models[2].Model,
+		rep.Models[3].Provider + "/" + rep.Models[3].Model,
+	}
+	wantNames := []string{"agy/gemini-4-neon", "codex/gpt-6.3-astra", "devin/claude-opus-5.5", "devin/swe-2.1"}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("model order = %v, want %v", gotNames, wantNames)
+	}
+
+	// agy pure subscription: tokens & cost MUST be nil despite non-zero raw ints.
+	agyW := rep.Models[0].Worker
+	if agyW.TotalRuns != 1 || agyW.KnownTokenRuns != 0 || agyW.KnownCostRuns != 0 {
+		t.Fatalf("agy worker telemetry = %+v", agyW)
+	}
+	assertInt64Nil(t, "agy.tokens_in", agyW.TokensIn)
+	assertInt64Nil(t, "agy.tokens_out", agyW.TokensOut)
+	assertInt64Nil(t, "agy.cost_micro", agyW.CostMicro)
+
+	// codex critic: 4 runs (3 ok: 1 APPROVE, 1 REQUEST_CHANGES, 1 DEADLOCK; 1 timeout error)
+	// partial tokens (2/4, sum 1200/300), partial cost (1/4, sum 0 — measured zero!).
+	codexC := rep.Models[1].Critic
+	if codexC.TotalRuns != 4 || codexC.OkRuns != 3 || codexC.ApproveCount != 1 || codexC.RequestChangesCount != 1 || codexC.DeadlockCount != 1 || codexC.ErrorRuns != 1 {
+		t.Fatalf("codex critic counts = %+v", codexC)
+	}
+	assertFloatPtr(t, "codex.critic.approve_rate", codexC.ApproveRate, 1.0/3.0)
+	assertFloatPtr(t, "codex.critic.request_changes_rate", codexC.RequestChangesRate, 1.0/3.0)
+	assertFloatPtr(t, "codex.critic.deadlock_rate", codexC.DeadlockRate, 1.0/3.0)
+	assertFloatPtr(t, "codex.critic.error_rate", codexC.ErrorRate, 1.0/4.0)
+	if codexC.KnownTokenRuns != 2 || codexC.KnownCostRuns != 1 {
+		t.Fatalf("codex critic known = (%d, %d), want (2, 1)", codexC.KnownTokenRuns, codexC.KnownCostRuns)
+	}
+	assertInt64Ptr(t, "codex.critic.tokens_in", codexC.TokensIn, 1200)
+	assertInt64Ptr(t, "codex.critic.tokens_out", codexC.TokensOut, 300)
+	assertInt64Ptr(t, "codex.critic.cost_micro", codexC.CostMicro, 0)
+
+	// codex spec_critic: 1 error run, 0 ok runs -> approve/rc/deadlock rates nil, error_rate = 1.0.
+	codexSC := rep.Models[1].SpecCritic
+	if codexSC.TotalRuns != 1 || codexSC.OkRuns != 0 || codexSC.ErrorRuns != 1 {
+		t.Fatalf("codex spec_critic = %+v", codexSC)
+	}
+	assertFloatNil(t, "codex.sc.approve_rate", codexSC.ApproveRate)
+	assertFloatNil(t, "codex.sc.request_changes_rate", codexSC.RequestChangesRate)
+	assertFloatNil(t, "codex.sc.deadlock_rate", codexSC.DeadlockRate)
+	assertFloatPtr(t, "codex.sc.error_rate", codexSC.ErrorRate, 1.0)
+
+	// devin/claude-opus-5.5 arbiter: 3 runs (2 ok: 1 APPROVE, 1 REQUEST_CHANGES, 0 DEADLOCK; 1 fail error)
+	opusA := rep.Models[2].Arbiter
+	if opusA.TotalRuns != 3 || opusA.OkRuns != 2 || opusA.ApproveCount != 1 || opusA.RequestChangesCount != 1 || opusA.DeadlockCount != 0 || opusA.ErrorRuns != 1 {
+		t.Fatalf("opus arbiter = %+v", opusA)
+	}
+	assertFloatPtr(t, "opus.arbiter.approve_rate", opusA.ApproveRate, 0.5)
+	assertFloatPtr(t, "opus.arbiter.request_changes_rate", opusA.RequestChangesRate, 0.5)
+	assertFloatPtr(t, "opus.arbiter.deadlock_rate", opusA.DeadlockRate, 0.0)
+	assertFloatPtr(t, "opus.arbiter.error_rate", opusA.ErrorRate, 1.0/3.0)
+	if opusA.KnownTokenRuns != 2 || opusA.KnownCostRuns != 2 {
+		t.Fatalf("opus arbiter known = (%d, %d), want (2, 2)", opusA.KnownTokenRuns, opusA.KnownCostRuns)
+	}
+	assertInt64Ptr(t, "opus.arbiter.tokens_in", opusA.TokensIn, 6000)
+	assertInt64Ptr(t, "opus.arbiter.tokens_out", opusA.TokensOut, 1500)
+	assertInt64Ptr(t, "opus.arbiter.cost_micro", opusA.CostMicro, 54000)
+
+	// devin/swe-2.1 spec_critic: measured zero tokens and zero cost -> non-nil 0 (never null).
+	sweSC := rep.Models[3].SpecCritic
+	if sweSC.TotalRuns != 1 || sweSC.OkRuns != 1 || sweSC.ApproveCount != 1 || sweSC.KnownTokenRuns != 1 || sweSC.KnownCostRuns != 1 {
+		t.Fatalf("swe spec_critic = %+v", sweSC)
+	}
+	assertInt64Ptr(t, "swe.sc.tokens_in", sweSC.TokensIn, 0)
+	assertInt64Ptr(t, "swe.sc.tokens_out", sweSC.TokensOut, 0)
+	assertInt64Ptr(t, "swe.sc.cost_micro", sweSC.CostMicro, 0)
+	assertFloatPtr(t, "swe.sc.error_rate", sweSC.ErrorRate, 0.0)
+}
+
+func TestLoadReadOnlyParityAndSecurity(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "priv")
+	dbPath := filepath.Join(dir, "book.db")
+	b, err := book.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	atMs := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC).UnixMilli()
+	sha1 := strings.Repeat("d", 40)
+	base := strings.Repeat("e", 40)
+
+	if err := b.Change(atMs-50000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "df", Name: "Darkfactory", Rank: 1, Slots: 2, Push: false})
+		x.Put(book.Task{ID: "T1", Project: "df", Role: "release", Status: "queued", SHA: sha1, Created: x.At})
+		x.Put(book.Task{ID: "T2", Project: "df", Role: "worker", Status: "queued", Created: x.At})
+		x.Put(book.Sample{ID: "s1", Machine: "m1", Role: "worker", At: x.At, Online: true, Total: 32000, Free: 16000})
+		x.Put(book.Queue{ID: "q1", At: x.At, Slots: 2, Free: 16000})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// T1 transitions failed -> queued -> done (re-entered terminal) + Proof.
+	if err := b.Change(atMs-40000, "fail", func(x *book.Tx) error {
+		t1 := x.Tasks["T1"]
+		t1.Status = "failed"
+		x.Put(t1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(atMs-30000, "reopen", func(x *book.Tx) error {
+		t1 := x.Tasks["T1"]
+		t1.Status = "queued"
+		t1.Rework = 1
+		x.Put(t1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(atMs-10000, "done", func(x *book.Tx) error {
+		x.Put(book.Run{
+			ID: "w1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+			Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 25000, End: atMs - 20000,
+			TokensKnown: true, TokensIn: 1000, TokensOut: 400, CostKnown: false,
+		})
+		x.Put(book.Run{
+			ID: "l1", Task: "T1", Role: "check", Provider: "local", Model: "go",
+			Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 19000, End: atMs - 15000,
+		})
+		x.Put(book.Check{ID: "l1", Run: "l1", Path: "pkg_test.go", SHA: sha1, Passed: 5, Exit: 0})
+		x.Put(book.Run{
+			ID: "c1", Task: "T1", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+			Status: "ok", Verdict: "APPROVE", SHA: sha1, Start: atMs - 14000, End: atMs - 11000,
+			TokensKnown: true, TokensIn: 500, TokensOut: 100, CostKnown: true, CostMicro: 2500,
+		})
+		x.Put(book.Proof{
+			ID: "P1", Task: "T1", SHA: sha1, Hygiene: sha1, Base: base, Main: base,
+			Worker: "w1", L1: "l1", L2: "c1", Files: 1, At: x.At,
+		})
+		t1 := x.Tasks["T1"]
+		t1.Status = "done"
+		x.Put(t1)
+		t2 := x.Tasks["T2"]
+		t2.Status = "stopped"
+		x.Put(t2)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	viewState, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Live WAL snapshot read while book.Book is still open must match b.View(0).
+	liveROState, err := LoadReadOnly(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("LoadReadOnly on live open WAL book failed: %v", err)
+	}
+	b.Close()
+
+	roState, err := LoadReadOnly(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("LoadReadOnly after close failed: %v", err)
+	}
+
+	for _, win := range []Window{Window24h, Window7d, Window30d, WindowAll} {
+		fromView, err := Compute(viewState, win, atMs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromLiveRO, err := Compute(liveROState, win, atMs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromRO, err := Compute(roState, win, atMs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(fromView, fromLiveRO) {
+			t.Fatalf("window %s live-WAL parity mismatch:\nview=%+v\nlive=%+v", win, fromView, fromLiveRO)
+		}
+		if !reflect.DeepEqual(fromView, fromRO) {
+			t.Fatalf("window %s parity mismatch:\nview=%+v\nro=  %+v", win, fromView, fromRO)
+		}
+	}
+
+	// Empty 0-row Book reads cleanly with zero errors.
+	emptyDBPath := filepath.Join(dir, "empty.db")
+	emptyB, err := book.Open(emptyDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyB.Close()
+	emptyState, err := LoadReadOnly(context.Background(), emptyDBPath)
+	if err != nil {
+		t.Fatalf("LoadReadOnly on empty book failed: %v", err)
+	}
+	emptyRep, err := Compute(emptyState, Window7d, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyRep.Summary.TotalRuns != 0 || len(emptyRep.Models) != 0 {
+		t.Fatalf("expected empty scorecard from empty book, got %+v", emptyRep)
+	}
+
+	// Missing file must fail closed without creating the file.
+	missingPath := filepath.Join(dir, "does-not-exist.db")
+	if _, err := LoadReadOnly(context.Background(), missingPath); err == nil {
+		t.Fatal("expected error for missing book")
+	}
+	if _, statErr := os.Lstat(missingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("LoadReadOnly created missing file: %v", statErr)
+	}
+
+	// Symlink must fail closed.
+	symPath := filepath.Join(dir, "link.db")
+	if err := os.Symlink(dbPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReadOnly(context.Background(), symPath); err == nil {
+		t.Fatal("expected error for symlinked book")
+	}
+
+	// Wrong file permissions (0644) must fail closed.
+	if err := os.Chmod(dbPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReadOnly(context.Background(), dbPath); err == nil {
+		t.Fatal("expected error for 0644 book")
+	}
+	if err := os.Chmod(dbPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tampered hash chain must fail closed with SCORECARD_CHAIN.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`DROP TRIGGER immutable; UPDATE book_events SET sha256 = 'deadbeef' WHERE seq = 1;`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+	if _, err := LoadReadOnly(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "SCORECARD_CHAIN") {
+		t.Fatalf("expected SCORECARD_CHAIN error on tampered book, got %v", err)
+	}
+}
+
+func TestFormatTextStates(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+
+	// Empty report
+	emptyRep, err := Compute(book.State{}, WindowAll, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := FormatText(&buf, emptyRep); err != nil {
+		t.Fatal(err)
+	}
+	txt := buf.String()
+	for _, want := range []string{"window=all", "from=genesis", "unmetered subscription", "Models: none"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("empty text missing %q:\n%s", want, txt)
+		}
+	}
+
+	// Mixed partial + free metered report
+	st := book.State{
+		Runs: map[string]book.Run{
+			"r1": {
+				ID: "r1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 3000, End: atMs - 2000,
+				TokensKnown: true, TokensIn: 100, TokensOut: 50, CostKnown: true, CostMicro: 0,
+			},
+			"r2": {
+				ID: "r2", Task: "T2", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 1500, End: atMs - 1000,
+				TokensKnown: false, CostKnown: false,
+			},
+		},
+	}
+	rep, err := Compute(st, Window7d, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := FormatText(&buf, rep); err != nil {
+		t.Fatal(err)
+	}
+	txt = buf.String()
+	for _, want := range []string{"agy/gemini-4-neon", "100/50 (partial 1/2)", "$0.0000 (partial 1/2)"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("partial text missing %q:\n%s", want, txt)
+		}
+	}
+}
+
+func TestGoldenJSONOutput(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	st := book.State{
+		Tasks: map[string]book.Task{
+			"T1": {ID: "T1", Role: "worker", Status: "done", Rework: 0},
+			"T2": {ID: "T2", Role: "worker", Status: "stopped", Rework: 1},
+		},
+		Runs: map[string]book.Run{
+			"w1": {
+				ID: "w1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 5000, End: atMs - 4000,
+				TokensKnown: true, TokensIn: 0, TokensOut: 0, CostKnown: true, CostMicro: 0,
+			},
+			"w2": {
+				ID: "w2", Task: "T2", Role: "worker", Provider: "devin", Family: "devin", Model: "swe-2.1",
+				Status: "ok", Verdict: "DONE", Start: atMs - 3000, End: atMs - 2000,
+				TokensKnown: false, CostKnown: false,
+			},
+		},
+		Changes: []book.Transition{
+			{ID: "T1", Status: "done", At: atMs - 3500},
+			{ID: "T2", Status: "stopped", At: atMs - 1500},
+		},
+	}
+
+	rep, err := Compute(st, Window24h, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON := `{
+  "window": "24h",
+  "at_ms": 1790000000000,
+  "from_ms": 1789913600000,
+  "summary": {
+    "accepted_in_book": 0,
+    "intermediate_workers_done": 1,
+    "published": 0,
+    "attributed_terminal": 2,
+    "unattributed": 0,
+    "done_first_pass": 1,
+    "reworked": 1,
+    "failed_without_rework": 0,
+    "stopped": 1,
+    "first_pass_rate": 0.5,
+    "rework_rate": 0.5,
+    "failed_without_rework_rate": 0,
+    "stopped_rate": 0.5,
+    "total_runs": 2,
+    "known_token_runs": 1,
+    "known_cost_runs": 1,
+    "tokens_in": 0,
+    "tokens_out": 0,
+    "cost_micro": 0
+  },
+  "summary_24h": {
+    "accepted_in_book": 0,
+    "intermediate_workers_done": 1,
+    "published": 0,
+    "attributed_terminal": 2,
+    "unattributed": 0,
+    "done_first_pass": 1,
+    "reworked": 1,
+    "failed_without_rework": 0,
+    "stopped": 1,
+    "first_pass_rate": 0.5,
+    "rework_rate": 0.5,
+    "failed_without_rework_rate": 0,
+    "stopped_rate": 0.5,
+    "total_runs": 2,
+    "known_token_runs": 1,
+    "known_cost_runs": 1,
+    "tokens_in": 0,
+    "tokens_out": 0,
+    "cost_micro": 0
+  },
+  "summary_7d": {
+    "accepted_in_book": 0,
+    "intermediate_workers_done": 1,
+    "published": 0,
+    "attributed_terminal": 2,
+    "unattributed": 0,
+    "done_first_pass": 1,
+    "reworked": 1,
+    "failed_without_rework": 0,
+    "stopped": 1,
+    "first_pass_rate": 0.5,
+    "rework_rate": 0.5,
+    "failed_without_rework_rate": 0,
+    "stopped_rate": 0.5,
+    "total_runs": 2,
+    "known_token_runs": 1,
+    "known_cost_runs": 1,
+    "tokens_in": 0,
+    "tokens_out": 0,
+    "cost_micro": 0
+  },
+  "models": [
+    {
+      "provider": "agy",
+      "family": "google",
+      "model": "gemini-4-neon",
+      "worker": {
+        "attributed_terminal": 1,
+        "done_first_pass": 1,
+        "reworked": 0,
+        "failed_without_rework": 0,
+        "stopped": 0,
+        "first_pass_rate": 1,
+        "rework_rate": 0,
+        "failed_without_rework_rate": 0,
+        "stopped_rate": 0,
+        "total_runs": 1,
+        "known_token_runs": 1,
+        "known_cost_runs": 1,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_micro": 0
+      },
+      "critic": {
+        "total_runs": 0,
+        "ok_runs": 0,
+        "approve_count": 0,
+        "request_changes_count": 0,
+        "deadlock_count": 0,
+        "error_runs": 0,
+        "approve_rate": null,
+        "request_changes_rate": null,
+        "deadlock_rate": null,
+        "error_rate": null,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      },
+      "spec_critic": {
+        "total_runs": 0,
+        "ok_runs": 0,
+        "approve_count": 0,
+        "request_changes_count": 0,
+        "deadlock_count": 0,
+        "error_runs": 0,
+        "approve_rate": null,
+        "request_changes_rate": null,
+        "deadlock_rate": null,
+        "error_rate": null,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      },
+      "arbiter": {
+        "total_runs": 0,
+        "ok_runs": 0,
+        "approve_count": 0,
+        "request_changes_count": 0,
+        "deadlock_count": 0,
+        "error_runs": 0,
+        "approve_rate": null,
+        "request_changes_rate": null,
+        "deadlock_rate": null,
+        "error_rate": null,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      }
+    },
+    {
+      "provider": "devin",
+      "family": "devin",
+      "model": "swe-2.1",
+      "worker": {
+        "attributed_terminal": 1,
+        "done_first_pass": 0,
+        "reworked": 1,
+        "failed_without_rework": 0,
+        "stopped": 1,
+        "first_pass_rate": 0,
+        "rework_rate": 1,
+        "failed_without_rework_rate": 0,
+        "stopped_rate": 1,
+        "total_runs": 1,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      },
+      "critic": {
+        "total_runs": 0,
+        "ok_runs": 0,
+        "approve_count": 0,
+        "request_changes_count": 0,
+        "deadlock_count": 0,
+        "error_runs": 0,
+        "approve_rate": null,
+        "request_changes_rate": null,
+        "deadlock_rate": null,
+        "error_rate": null,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      },
+      "spec_critic": {
+        "total_runs": 0,
+        "ok_runs": 0,
+        "approve_count": 0,
+        "request_changes_count": 0,
+        "deadlock_count": 0,
+        "error_runs": 0,
+        "approve_rate": null,
+        "request_changes_rate": null,
+        "deadlock_rate": null,
+        "error_rate": null,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      },
+      "arbiter": {
+        "total_runs": 0,
+        "ok_runs": 0,
+        "approve_count": 0,
+        "request_changes_count": 0,
+        "deadlock_count": 0,
+        "error_runs": 0,
+        "approve_rate": null,
+        "request_changes_rate": null,
+        "deadlock_rate": null,
+        "error_rate": null,
+        "known_token_runs": 0,
+        "known_cost_runs": 0,
+        "tokens_in": null,
+        "tokens_out": null,
+        "cost_micro": null
+      }
+    }
+  ]
+}`
+	if string(gotBytes) != wantJSON {
+		t.Fatalf("golden JSON mismatch:\n--- GOT ---\n%s\n--- WANT ---\n%s", string(gotBytes), wantJSON)
+	}
+}

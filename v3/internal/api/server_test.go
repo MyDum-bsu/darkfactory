@@ -7,6 +7,7 @@ import (
 	"df3/internal/book"
 	"df3/internal/demo"
 	"df3/internal/htmlsnap"
+	"df3/internal/scorecard"
 	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
@@ -956,5 +957,244 @@ func TestAPIDecideRejections(t *testing.T) {
 				t.Fatalf("%s got %d, want 403 (body=%q)", tc.name, w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestAPIScorecardEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0700)
+	live, err := book.Open(filepath.Join(dir, "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+
+	nowMs := time.Now().UTC().Truncate(time.Second).UnixMilli()
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	base := strings.Repeat("a", 40)
+
+	// Ancient task (45 days ago -> only in "all").
+	ancientAt := nowMs - 45*86400000
+	if err := live.Change(ancientAt, "seed-old", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2, Push: false})
+		x.Put(book.Project{ID: "pub", Name: "Pub", Rank: 2, Slots: 2, Push: true})
+		x.Put(book.Task{ID: "T_OLD", Project: "darkfactory", Role: "worker", Status: "done", SHA: sha1, Created: ancientAt - 5000})
+		x.Put(book.Run{
+			ID: "r_old", Task: "T_OLD", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+			Status: "ok", Verdict: "DONE", SHA: sha1, Start: ancientAt - 4000, End: ancientAt - 1000,
+			TokensKnown: true, TokensIn: 500, TokensOut: 200, CostKnown: true, CostMicro: 0,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recent tasks inside 24h:
+	// - T_PUB: published (Push: true, release.Verified == true)
+	// - T_STOP: stopped with Rework=1 (overlapping stopped + reworked), metered worker + unmetered critic
+	// - T_UNATTR: failed with zero worker DONE runs (unattributed)
+	recentAt := nowMs - 2*3600*1000
+	if err := live.Change(recentAt, "recent", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T_PUB", Project: "pub", Role: "release", Status: "done", SHA: sha1, Created: recentAt - 10000})
+		x.Put(book.Run{
+			ID: "w_pub", Task: "T_PUB", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+			Status: "ok", Verdict: "DONE", SHA: sha1, Start: recentAt - 9000, End: recentAt - 7000,
+			TokensKnown: true, TokensIn: 1000, TokensOut: 300, CostKnown: true, CostMicro: 0,
+		})
+		x.Put(book.Run{
+			ID: "l_pub", Task: "T_PUB", Role: "check", Provider: "local", Model: "go",
+			Status: "ok", Verdict: "DONE", SHA: sha1, Start: recentAt - 6500, End: recentAt - 5000,
+		})
+		x.Put(book.Check{ID: "l_pub", Run: "l_pub", Path: "ok_test.go", SHA: sha1, Passed: 3, Exit: 0})
+		x.Put(book.Run{
+			ID: "c_pub", Task: "T_PUB", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+			Status: "ok", Verdict: "APPROVE", SHA: sha1, Start: recentAt - 4500, End: recentAt - 2000,
+			TokensKnown: false, CostKnown: false,
+		})
+		x.Put(book.Proof{
+			ID: "P1", Task: "T_PUB", SHA: sha1, Hygiene: sha1, Base: base, Main: base, Branch: "main",
+			Worker: "w_pub", L1: "l_pub", L2: "c_pub", Files: 1,
+			Merge: sha1, Push: sha1, CI: sha1, Deploy: sha1, Smoke: sha1, At: recentAt,
+		})
+
+		x.Put(book.Task{ID: "T_STOP", Project: "darkfactory", Role: "worker", Status: "stopped", Rework: 1, SHA: sha2, Created: recentAt - 8000})
+		x.Put(book.Run{
+			ID: "w_stop", Task: "T_STOP", Role: "worker", Provider: "devin", Family: "devin", Model: "swe-2.1",
+			Status: "ok", Verdict: "DONE", SHA: sha2, Start: recentAt - 7500, End: recentAt - 6000,
+			TokensKnown: false, CostKnown: false,
+		})
+
+		x.Put(book.Task{ID: "T_UNATTR", Project: "darkfactory", Role: "worker", Status: "failed", Created: recentAt - 5000})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	key := rand.Text() + rand.Text()
+	srv := Server{
+		Host:           "127.0.0.1:7313",
+		PublicOrigin:   "https://worker.example.test:7313",
+		TailscaleOwner: "owner-login",
+		Live:           live,
+		Secret:         key,
+	}
+
+	doReq := func(method, target, host, origin, auth, tsUser string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if tsUser != "" {
+			req.Header.Set("Tailscale-User-Login", tsUser)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Auth & method & query enforcement (403).
+	for _, tc := range []struct {
+		name, method, target, host, origin, auth, tsUser string
+	}{
+		{"unauth_live", http.MethodGet, "/api/scorecard?mode=live", srv.Host, "", "", ""},
+		{"unauth_invalid_window", http.MethodGet, "/api/scorecard?mode=live&window=bogus", srv.Host, "", "", ""},
+		{"post_forbidden", http.MethodPost, "/api/scorecard?mode=live", srv.Host, "", "Bearer " + key, ""},
+		{"from_forbidden", http.MethodGet, "/api/scorecard?mode=live&from=" + time.UnixMilli(recentAt).UTC().Format(time.RFC3339), srv.Host, "", "Bearer " + key, ""},
+		{"unknown_param_forbidden", http.MethodGet, "/api/scorecard?mode=live&extra=1", srv.Host, "", "Bearer " + key, ""},
+	} {
+		w := doReq(tc.method, tc.target, tc.host, tc.origin, tc.auth, tc.tsUser)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s got %d, want 403 (body=%q)", tc.name, w.Code, w.Body.String())
+		}
+	}
+
+	// 2. Invalid window values fail closed with HTTP 400 {"error":"INVALID_WINDOW"}.
+	for _, target := range []string{
+		"/api/scorecard?mode=live&window=",
+		"/api/scorecard?mode=live&window=14d",
+		"/api/scorecard?mode=live&window=7D",
+		"/api/scorecard?mode=live&window=ALL",
+		"/api/scorecard?mode=live&window=bogus",
+		"/api/scorecard?mode=live&window=24h&window=7d",
+	} {
+		w := doReq(http.MethodGet, target, srv.Host, "", "Bearer "+key, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s got %d, want 400 (body=%q)", target, w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("GET %s Content-Type = %q, want application/json", target, ct)
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("GET %s invalid JSON: %v", target, err)
+		}
+		if len(errBody) != 1 || errBody["error"] != "INVALID_WINDOW" {
+			t.Fatalf("GET %s body = %v, want {error: INVALID_WINDOW}", target, errBody)
+		}
+	}
+
+	// 3. Omitted window defaults to 7d and works via owner key and Tailscale-User-Login.
+	wDefault := doReq(http.MethodGet, "/api/scorecard?mode=live", srv.Host, "", "Bearer "+key, "")
+	if wDefault.Code != http.StatusOK {
+		t.Fatalf("default GET /api/scorecard got %d (body=%q)", wDefault.Code, wDefault.Body.String())
+	}
+	var rep7 scorecard.Report
+	if err := json.Unmarshal(wDefault.Body.Bytes(), &rep7); err != nil {
+		t.Fatalf("decode 7d scorecard: %v", err)
+	}
+	if rep7.Window != scorecard.Window7d || rep7.FromMs != rep7.AtMs-604800000 {
+		t.Fatalf("unexpected default window metadata: %+v", rep7)
+	}
+	if rep7.Summary.AcceptedInBook != 1 || rep7.Summary.Published != 1 || rep7.Summary.AttributedTerminal != 2 || rep7.Summary.Unattributed != 1 {
+		t.Fatalf("unexpected 7d summary: %+v", rep7.Summary)
+	}
+	if rep7.Summary.DoneFirstPass != 1 || rep7.Summary.Reworked != 1 || rep7.Summary.Stopped != 1 || rep7.Summary.FailedWithoutRework != 0 {
+		t.Fatalf("unexpected 7d outcome counters: %+v", rep7.Summary)
+	}
+	if rep7.Summary.TotalRuns != 3 || rep7.Summary.KnownTokenRuns != 1 || rep7.Summary.KnownCostRuns != 1 {
+		t.Fatalf("unexpected 7d telemetry counts: %+v", rep7.Summary)
+	}
+	if rep7.Summary.CostMicro == nil || *rep7.Summary.CostMicro != 0 {
+		t.Fatalf("expected measured zero cost_micro=0 in 7d summary, got %v", rep7.Summary.CostMicro)
+	}
+	if len(rep7.Models) != 3 || rep7.Models[0].Provider != "agy" || rep7.Models[1].Provider != "codex" || rep7.Models[2].Provider != "devin" {
+		t.Fatalf("unexpected 7d models order: %+v", rep7.Models)
+	}
+
+	// Tailscale-User-Login over PublicOrigin succeeds.
+	wTS := doReq(http.MethodGet, "/api/scorecard?mode=live&window=24h", "worker.example.test:7313", srv.PublicOrigin, "", "owner-login")
+	if wTS.Code != http.StatusOK {
+		t.Fatalf("Tailscale GET /api/scorecard?window=24h got %d (body=%q)", wTS.Code, wTS.Body.String())
+	}
+	var rep24 scorecard.Report
+	if err := json.Unmarshal(wTS.Body.Bytes(), &rep24); err != nil {
+		t.Fatal(err)
+	}
+	if rep24.Window != scorecard.Window24h || rep24.FromMs != rep24.AtMs-86400000 {
+		t.Fatalf("unexpected 24h metadata: %+v", rep24)
+	}
+
+	// 4. window=30d excludes 45d-old T_OLD; window=all sets from_ms=0 and includes T_OLD while summary_24h/summary_7d stay scoped.
+	w30 := doReq(http.MethodGet, "/api/scorecard?mode=live&window=30d", srv.Host, "", "Bearer "+key, "")
+	if w30.Code != http.StatusOK {
+		t.Fatalf("30d got %d", w30.Code)
+	}
+	var rep30 scorecard.Report
+	if err := json.Unmarshal(w30.Body.Bytes(), &rep30); err != nil {
+		t.Fatal(err)
+	}
+	if rep30.Window != scorecard.Window30d || rep30.FromMs != rep30.AtMs-2592000000 || rep30.Summary.AttributedTerminal != 2 {
+		t.Fatalf("unexpected 30d report: %+v", rep30)
+	}
+
+	wAll := doReq(http.MethodGet, "/api/scorecard?mode=live&window=all", srv.Host, "", "Bearer "+key, "")
+	if wAll.Code != http.StatusOK {
+		t.Fatalf("all got %d", wAll.Code)
+	}
+	var repAll scorecard.Report
+	if err := json.Unmarshal(wAll.Body.Bytes(), &repAll); err != nil {
+		t.Fatal(err)
+	}
+	if repAll.Window != scorecard.WindowAll || repAll.FromMs != 0 {
+		t.Fatalf("unexpected all metadata: window=%q from_ms=%d", repAll.Window, repAll.FromMs)
+	}
+	if repAll.Summary.AttributedTerminal != 3 || repAll.Summary.IntermediateWorkersDone != 1 || repAll.Summary.TotalRuns != 4 {
+		t.Fatalf("unexpected all summary: %+v", repAll.Summary)
+	}
+	if repAll.Summary24h.AttributedTerminal != 2 || repAll.Summary7d.AttributedTerminal != 2 {
+		t.Fatalf("all summary_24h/summary_7d should stay windowed: 24h=%+v 7d=%+v", repAll.Summary24h, repAll.Summary7d)
+	}
+
+	// 5. Demo mode serves GET /api/scorecard without owner credentials.
+	demoBook, err := book.Open(filepath.Join(t.TempDir(), "priv", "demo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer demoBook.Close()
+	if err := demo.Seed(demoBook); err != nil {
+		t.Fatal(err)
+	}
+	demoSrv := Server{Host: "127.0.0.1:7313", Demo: demoBook}
+	reqDemo := httptest.NewRequest(http.MethodGet, "/api/scorecard", nil)
+	reqDemo.Host = demoSrv.Host
+	wDemo := httptest.NewRecorder()
+	demoSrv.ServeHTTP(wDemo, reqDemo)
+	if wDemo.Code != http.StatusOK {
+		t.Fatalf("demo /api/scorecard got %d (body=%q)", wDemo.Code, wDemo.Body.String())
+	}
+	var demoRep scorecard.Report
+	if err := json.Unmarshal(wDemo.Body.Bytes(), &demoRep); err != nil {
+		t.Fatal(err)
+	}
+	if demoRep.Window != scorecard.Window7d || demoRep.Summary.AcceptedInBook != 1 || demoRep.Summary.Published != 1 || demoRep.Summary.IntermediateWorkersDone != 3 {
+		t.Fatalf("unexpected demo scorecard summary: %+v", demoRep.Summary)
+	}
+	if demoRep.Summary.TokensIn != nil || demoRep.Summary.CostMicro != nil {
+		t.Fatalf("demo unmetered runs must have nil tokens/cost, got %+v", demoRep.Summary)
 	}
 }

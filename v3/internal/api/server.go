@@ -9,6 +9,7 @@ import (
 	"df3/internal/htmlsnap"
 	"df3/internal/release"
 	"df3/internal/scheduler"
+	"df3/internal/scorecard"
 	"df3/internal/strict"
 	"df3/internal/telegram"
 	"df3/internal/telemetry"
@@ -335,7 +336,21 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, vals := range q {
-		if (k != "at" && k != "from" && k != "mode" && k != "window") || len(vals) != 1 || k == "window" && (vals[0] != "7d" || path != "/api/state" || r.Method != http.MethodGet || q.Has("from")) {
+		if k != "at" && k != "from" && k != "mode" && k != "window" {
+			deny()
+			return
+		}
+		if k == "window" {
+			if path == "/api/scorecard" && r.Method == http.MethodGet && !q.Has("from") {
+				continue
+			}
+			if len(vals) != 1 || vals[0] != "7d" || path != "/api/state" || r.Method != http.MethodGet || q.Has("from") {
+				deny()
+				return
+			}
+			continue
+		}
+		if len(vals) != 1 || k == "from" && path == "/api/scorecard" {
 			deny()
 			return
 		}
@@ -531,6 +546,24 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var scorecardWindow scorecard.Window
+	if path == "/api/scorecard" {
+		if !q.Has("window") {
+			scorecardWindow = scorecard.Window7d
+		} else if vals := q["window"]; len(vals) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "INVALID_WINDOW"})
+			return
+		} else {
+			parsed, err := scorecard.ParseWindow(vals[0])
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "INVALID_WINDOW"})
+				return
+			}
+			scorecardWindow = parsed
+		}
+	}
 	var at int64
 	if q.Has("at") {
 		stamp, e := time.Parse(time.RFC3339Nano, q.Get("at"))
@@ -589,6 +622,14 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		v.Writable = writable
 		v.Demo = demoMode
 		json.NewEncoder(w).Encode(v)
+	case "/api/scorecard":
+		rep, err := scorecard.Compute(state, scorecardWindow, at)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "INVALID_WINDOW"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rep)
 	case "/api/snapshot":
 		if mini {
 			deny()
