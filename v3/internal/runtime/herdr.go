@@ -159,6 +159,9 @@ var (
 )
 
 const (
+	// devinRateLimitMaxDelay caps the provider-reported reset delay eligible for auto-retry.
+	// devinRateLimitBuffer (10s) is added as reset-clock slack on top of delay (max 190s total),
+	// still bounded by the remaining ctx.Deadline() before sleeping.
 	devinRateLimitMaxDelay   = 180 * time.Second
 	devinRateLimitMaxRetries = 3
 	devinRateLimitResumeMsg  = "Rate limit reset. Continue from your previous step without restarting and submit your exact result."
@@ -251,6 +254,7 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 		}
 	}
 }
+
 // SupportsHeadlessPersist reports whether this Gateway permits automatic
 // rotation from interactive_persist to headless_persist on timeout or quota limit.
 func (g Gateway) SupportsHeadlessPersist() bool {

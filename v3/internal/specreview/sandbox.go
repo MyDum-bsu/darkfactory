@@ -8,12 +8,15 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/strict"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -782,6 +785,40 @@ type Executor interface {
 	Execute(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error)
 }
 
+const maxVerdictOutBytes = 1 << 20 // 1 MiB cap on reviewer-written verdict.json
+
+// readVerdictOutFile safely reads the untrusted reviewer-written verdict file
+// without following symlinks, blocking on FIFOs/devices, or buffering unbounded data.
+func readVerdictOutFile(path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Empty Stage 3 verdict output path")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output must be a regular file")
+	}
+	if st.Size() > maxVerdictOutBytes {
+		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output exceeds size limit")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxVerdictOutBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxVerdictOutBytes {
+		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output exceeds size limit")
+	}
+	return b, nil
+}
+
 // HerdrExecutor executes Stage 3 blind reviews inside a visible native Herdr tab
 // with OS-level bwrap read-only sandboxing and strict `keep --off` -> `kill` cleanup.
 type HerdrExecutor struct {
@@ -911,7 +948,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 			break
 		}
 		if outFile != "" {
-			if b, rErr := os.ReadFile(outFile); rErr == nil && len(bytes.TrimSpace(b)) > 0 {
+			if b, rErr := readVerdictOutFile(outFile); rErr == nil && len(bytes.TrimSpace(b)) > 0 {
 				if _, pErr := ParseReviewOutput(b); pErr == nil {
 					timer := time.NewTimer(250 * time.Millisecond)
 					select {
@@ -920,7 +957,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 						return ReviewOutput{}, tabTitle, fault.New("SPEC_REVIEW_TIMEOUT", "Stage 3 blind review timed out")
 					case <-timer.C:
 					}
-					if b2, rErr2 := os.ReadFile(outFile); rErr2 == nil && bytes.Equal(b, b2) {
+					if b2, rErr2 := readVerdictOutFile(outFile); rErr2 == nil && bytes.Equal(b, b2) {
 						stableOut = b2
 						break
 					}
@@ -934,12 +971,15 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		}
 	}
 
-	// Prefer explicit isolated verdict.json written by the reviewer; fall back to Herdr screen JSON.
+	// Prefer explicit isolated verdict.json written by the reviewer; fall back to Herdr screen JSON
+	// only when outFile is absent or empty (never masking a hostile FIFO/symlink/oversize outFile).
 	var rawOut []byte
 	if len(stableOut) > 0 {
 		rawOut = stableOut
-	} else if b, err := os.ReadFile(outFile); err == nil && len(bytes.TrimSpace(b)) > 0 {
+	} else if b, rErr := readVerdictOutFile(outFile); rErr == nil && len(bytes.TrimSpace(b)) > 0 {
 		rawOut = b
+	} else if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+		return ReviewOutput{}, tabTitle, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output file is invalid or unsafe")
 	} else {
 		screen, err := rpc.ReadScreen(context.Background(), addr)
 		if err != nil {

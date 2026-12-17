@@ -297,12 +297,7 @@ resolve_pi() {
     return 0
   fi
   # Under bwrap-ro, NEVER fall back to $HOME-relative paths.
-  if [ "${RW_BIND_OUT_SET}" -eq 1 ] && [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
-  echo "pi-codex: --rw-bind-out requires --sandbox bwrap-ro" >&2
-  exit 2
-fi
-
-if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
+  if [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
     for cand in "${HOME}/.npm-global/bin/pi" "${HOME}/.local/bin/pi" "/usr/local/bin/pi"; do
       if [ -x "${cand}" ]; then
         printf '%s\n' "${cand}"

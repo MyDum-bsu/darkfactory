@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1576,6 +1577,359 @@ test "$(agy)" = "agy_SELF_OK"
 		}
 		if _, err := os.Stat(filepath.Join(agyDir, "cache.tmp")); !os.IsNotExist(err) {
 			t.Fatalf("ephemeral agy write leaked to host fakeHome")
+		}
+	})
+}
+
+type finishedMockRPC struct {
+	mu      sync.Mutex
+	calls   []string
+	onStart func(outFile string)
+	screen  []byte
+}
+
+func (f *finishedMockRPC) RunTerminal(_ context.Context, params map[string]any) (string, int, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "terminal.run")
+	f.mu.Unlock()
+	if f.onStart != nil {
+		if env, ok := params["env"].(map[string]string); ok {
+			f.onStart(env["DF3_SPEC_REVIEW_OUT"])
+		}
+	}
+	return "t777", 7777, nil
+}
+
+func (f *finishedMockRPC) Inspect(_ context.Context, _ string) (TerminalInfo, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "inspect")
+	f.mu.Unlock()
+	return TerminalInfo{Address: "t777", State: "finished", PID: 7777}, nil
+}
+
+func (f *finishedMockRPC) ReadScreen(_ context.Context, _ string) ([]byte, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, "read")
+	f.mu.Unlock()
+	return f.screen, nil
+}
+
+func (f *finishedMockRPC) KeepOff(_ context.Context, _ string) error {
+	f.mu.Lock()
+	f.calls = append(f.calls, "keep_off")
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *finishedMockRPC) Kill(_ context.Context, _ string) error {
+	f.mu.Lock()
+	f.calls = append(f.calls, "kill")
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *finishedMockRPC) snapshotCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func TestReadVerdictOutFileAndHostileOutFileNoHang(t *testing.T) {
+	// 1. Direct unit tests for readVerdictOutFile.
+	t.Run("helper_accepts_regular_within_limit_and_rejects_hostile_files", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Valid regular JSON file.
+		validFile := filepath.Join(dir, "valid.json")
+		validBody := []byte(`{"status":"pass","summary":"ok"}`)
+		if err := os.WriteFile(validFile, validBody, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readVerdictOutFile(validFile)
+		if err != nil || string(got) != string(validBody) {
+			t.Fatalf("readVerdictOutFile(valid) = (%q, %v), want (%q, nil)", got, err, validBody)
+		}
+
+		// Exact maxVerdictOutBytes boundary regular file succeeds.
+		exactFile := filepath.Join(dir, "exact.json")
+		if err := os.WriteFile(exactFile, make([]byte, maxVerdictOutBytes), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := readVerdictOutFile(exactFile); err != nil || len(b) != maxVerdictOutBytes {
+			t.Fatalf("readVerdictOutFile(exact max) = (len=%d, %v), want (len=%d, nil)", len(b), err, maxVerdictOutBytes)
+		}
+
+		// Missing file returns os.ErrNotExist.
+		if _, err := readVerdictOutFile(filepath.Join(dir, "missing.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist for missing file, got %v", err)
+		}
+
+		// FIFO with no writer must NOT block and must return SPEC_REVIEW_OUTPUT.
+		fifoPath := filepath.Join(dir, "verdict.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = readVerdictOutFile(fifoPath)
+		assertFaultCode(t, err, "SPEC_REVIEW_OUTPUT")
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("readVerdictOutFile(fifo) took too long: %v", elapsed)
+		}
+
+		// Symlink to /dev/zero must fail immediately via O_NOFOLLOW (ELOOP), never reading /dev/zero.
+		symZero := filepath.Join(dir, "sym-zero.json")
+		if err := os.Symlink("/dev/zero", symZero); err != nil {
+			t.Fatal(err)
+		}
+		start = time.Now()
+		_, err = readVerdictOutFile(symZero)
+		if err == nil || !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("expected ELOOP on symlink to /dev/zero, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("readVerdictOutFile(symlink /dev/zero) took too long: %v", elapsed)
+		}
+
+		// Symlink to a valid regular JSON file must also fail immediately via O_NOFOLLOW (ELOOP).
+		symValid := filepath.Join(dir, "sym-valid.json")
+		if err := os.Symlink(validFile, symValid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readVerdictOutFile(symValid); err == nil || !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("expected ELOOP on symlink to valid JSON, got %v", err)
+		}
+
+		// Directory at outFile must fail with SPEC_REVIEW_OUTPUT.
+		dirPath := filepath.Join(dir, "dir.json")
+		if err := os.MkdirAll(dirPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		_, err = readVerdictOutFile(dirPath)
+		assertFaultCode(t, err, "SPEC_REVIEW_OUTPUT")
+
+		// Oversized regular file (maxVerdictOutBytes + 1024) must fail with SPEC_REVIEW_OUTPUT.
+		bigFile := filepath.Join(dir, "oversize.json")
+		if err := os.WriteFile(bigFile, make([]byte, maxVerdictOutBytes+1024), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = readVerdictOutFile(bigFile)
+		assertFaultCode(t, err, "SPEC_REVIEW_OUTPUT")
+	})
+
+	// Shared hostile outFile plant helpers for full HerdrExecutor.Execute tests.
+	validTargetDir := t.TempDir()
+	validTargetFile := filepath.Join(validTargetDir, "target-verdict.json")
+	validTargetJSON, _ := json.Marshal(ReviewOutput{Status: "pass", Summary: "Symlink target must be ignored"})
+	if err := os.WriteFile(validTargetFile, validTargetJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	oversizeBuf := make([]byte, maxVerdictOutBytes+1024)
+	for i := range oversizeBuf {
+		oversizeBuf[i] = ' '
+	}
+	copy(oversizeBuf, `{"status":"pass","summary":"oversize"}`)
+
+	hostileCases := []struct {
+		name  string
+		plant func(t *testing.T, outFile string)
+	}{
+		{
+			name: "fifo",
+			plant: func(t *testing.T, outFile string) {
+				if err := syscall.Mkfifo(outFile, 0600); err != nil {
+					t.Errorf("mkfifo(%s) failed: %v", outFile, err)
+				}
+			},
+		},
+		{
+			name: "symlink_dev_zero",
+			plant: func(t *testing.T, outFile string) {
+				if err := os.Symlink("/dev/zero", outFile); err != nil {
+					t.Errorf("symlink(/dev/zero, %s) failed: %v", outFile, err)
+				}
+			},
+		},
+		{
+			name: "symlink_valid_json",
+			plant: func(t *testing.T, outFile string) {
+				if err := os.Symlink(validTargetFile, outFile); err != nil {
+					t.Errorf("symlink(%s, %s) failed: %v", validTargetFile, outFile, err)
+				}
+			},
+		},
+		{
+			name: "oversize_regular_file",
+			plant: func(t *testing.T, outFile string) {
+				if err := os.WriteFile(outFile, oversizeBuf, 0600); err != nil {
+					t.Errorf("write oversize(%s) failed: %v", outFile, err)
+				}
+			},
+		},
+	}
+
+	repo := t.TempDir()
+
+	// 2. Full HerdrExecutor.Execute live polling mode (State == "live"):
+	//    None of the hostile outFile types may hang; Execute must hit WallTimeout promptly
+	//    and invoke KeepOff strictly before Kill.
+	for _, tc := range hostileCases {
+		t.Run("execute_live_poll_"+tc.name, func(t *testing.T) {
+			rpc := &liveInteractiveRPC{
+				onStart: func(outFile string) {
+					tc.plant(t, outFile)
+				},
+			}
+			execImpl := HerdrExecutor{
+				RPC:           rpc,
+				PollInterval:  20 * time.Millisecond,
+				SkipBinLookup: true,
+			}
+			start := time.Now()
+			_, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+				Project:     "darkfactory",
+				CaseID:      "case-hostile-live-" + tc.name,
+				Round:       1,
+				RunID:       "sr-hostile-live-" + tc.name,
+				SpaceID:     "sp-enrolled-123",
+				Repo:        repo,
+				Seat:        runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+				Prompt:      "blind review",
+				SessionRaw:  []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+				WallTimeout: 180 * time.Millisecond,
+			})
+			assertFaultCode(t, err, "SPEC_REVIEW_TIMEOUT")
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("live poll hung on hostile outFile %s: elapsed=%v", tc.name, elapsed)
+			}
+			calls := rpc.snapshotCalls()
+			keepOffIdx := slices.Index(calls, "keep_off")
+			killIdx := slices.Index(calls, "kill")
+			if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+				t.Fatalf("expected KeepOff strictly before Kill for live %s, got calls=%v", tc.name, calls)
+			}
+		})
+	}
+
+	// 3. Full HerdrExecutor.Execute post-exit fallback mode (State == "finished"):
+	//    Hostile outFile must fail closed promptly with SPEC_REVIEW_OUTPUT (never hanging)
+	//    and invoke KeepOff strictly before Kill.
+	screenFallbackJSON, _ := json.Marshal(ReviewOutput{Status: "pass", Summary: "Screen verdict"})
+	for _, tc := range hostileCases {
+		t.Run("execute_post_exit_"+tc.name, func(t *testing.T) {
+			rpc := &finishedMockRPC{
+				screen: screenFallbackJSON,
+				onStart: func(outFile string) {
+					tc.plant(t, outFile)
+				},
+			}
+			execImpl := HerdrExecutor{
+				RPC:           rpc,
+				PollInterval:  20 * time.Millisecond,
+				SkipBinLookup: true,
+			}
+			start := time.Now()
+			_, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+				Project:     "darkfactory",
+				CaseID:      "case-hostile-fin-" + tc.name,
+				Round:       1,
+				RunID:       "sr-hostile-fin-" + tc.name,
+				SpaceID:     "sp-enrolled-123",
+				Repo:        repo,
+				Seat:        runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+				Prompt:      "blind review",
+				SessionRaw:  []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+				WallTimeout: 2 * time.Second,
+			})
+			assertFaultCode(t, err, "SPEC_REVIEW_OUTPUT")
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("post-exit fallback hung on hostile outFile %s: elapsed=%v", tc.name, elapsed)
+			}
+			calls := rpc.snapshotCalls()
+			keepOffIdx := slices.Index(calls, "keep_off")
+			killIdx := slices.Index(calls, "kill")
+			if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+				t.Fatalf("expected KeepOff strictly before Kill for post-exit %s, got calls=%v", tc.name, calls)
+			}
+		})
+	}
+
+	// 4. Positive control: absent outFile on finished terminal still falls back cleanly to ReadScreen.
+	t.Run("execute_post_exit_missing_outfile_falls_back_to_screen", func(t *testing.T) {
+		rpc := &finishedMockRPC{
+			screen: screenFallbackJSON,
+		}
+		execImpl := HerdrExecutor{
+			RPC:           rpc,
+			PollInterval:  20 * time.Millisecond,
+			SkipBinLookup: true,
+		}
+		out, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+			Project:     "darkfactory",
+			CaseID:      "case-missing-outfile",
+			Round:       1,
+			RunID:       "sr-missing-outfile",
+			SpaceID:     "sp-enrolled-123",
+			Repo:        repo,
+			Seat:        runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			Prompt:      "blind review",
+			SessionRaw:  []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+			WallTimeout: 2 * time.Second,
+		})
+		if err != nil || out.Status != "pass" || out.Summary != "Screen verdict" {
+			t.Fatalf("expected clean ReadScreen fallback when outFile absent, got (%+v, %v)", out, err)
+		}
+		calls := rpc.snapshotCalls()
+		keepOffIdx := slices.Index(calls, "keep_off")
+		killIdx := slices.Index(calls, "kill")
+		if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+			t.Fatalf("expected KeepOff strictly before Kill, got calls=%v", calls)
+		}
+	})
+
+	// 5. Stability re-read swap attack: valid regular JSON on poll #1 swapped to FIFO before the 250ms re-read.
+	t.Run("execute_live_poll_stability_reread_swap_to_fifo_no_hang", func(t *testing.T) {
+		var wg sync.WaitGroup
+		rpc := &liveInteractiveRPC{
+			onStart: func(outFile string) {
+				valid, _ := json.Marshal(ReviewOutput{Status: "pass", Summary: "initial"})
+				_ = os.WriteFile(outFile, valid, 0600)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(80 * time.Millisecond)
+					_ = os.Remove(outFile)
+					_ = syscall.Mkfifo(outFile, 0600)
+				}()
+			},
+		}
+		execImpl := HerdrExecutor{
+			RPC:           rpc,
+			PollInterval:  20 * time.Millisecond,
+			SkipBinLookup: true,
+		}
+		start := time.Now()
+		_, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+			Project:     "darkfactory",
+			CaseID:      "case-hostile-swap-fifo",
+			Round:       1,
+			RunID:       "sr-hostile-swap-fifo",
+			SpaceID:     "sp-enrolled-123",
+			Repo:        repo,
+			Seat:        runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"},
+			Prompt:      "blind review",
+			SessionRaw:  []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+			WallTimeout: 450 * time.Millisecond,
+		})
+		wg.Wait()
+		assertFaultCode(t, err, "SPEC_REVIEW_TIMEOUT")
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("stability re-read hung after FIFO swap: elapsed=%v", elapsed)
+		}
+		calls := rpc.snapshotCalls()
+		keepOffIdx := slices.Index(calls, "keep_off")
+		killIdx := slices.Index(calls, "kill")
+		if keepOffIdx < 0 || killIdx < 0 || keepOffIdx >= killIdx {
+			t.Fatalf("expected KeepOff strictly before Kill after FIFO swap, got calls=%v", calls)
 		}
 	})
 }
