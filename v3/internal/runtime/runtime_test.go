@@ -2,11 +2,13 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/verify"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -1096,6 +1098,361 @@ func TestProviderSpecCriticAndTelemetryKnownFlags(t *testing.T) {
 		})
 		if err != book.ErrDenied {
 			t.Fatalf("ineligible seat for spec_critic = %v, want ErrDenied", err)
+		}
+	})
+}
+
+func TestHerdrLivePostRebootFinishedPIDZero(t *testing.T) {
+	setupLiveCase := func(t *testing.T, modify func(*terminal)) (string, string, string) {
+		t.Helper()
+		g, j := cliJob(t, Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, "critic")
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text(), Wall: time.Hour, Idle: time.Minute}
+		path := filepath.Join(g.Dir, j.ID)
+		if err := saveTicket(path, tk); err != nil {
+			t.Fatal(err)
+		}
+		b := binding{Address: "t9", PID: 4242}
+		bBytes, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Atomic(path+".terminal", bBytes); err != nil {
+			t.Fatal(err)
+		}
+		pidPath := tk.pidPath(path)
+		if err := Atomic(pidPath, []byte("4242")); err != nil {
+			t.Fatal(err)
+		}
+		term := terminal{
+			Address: b.Address,
+			Name:    j.ID,
+			Cwd:     l.Dir,
+			State:   "finished",
+			PID:     0,
+			Argv:    slices.Clone(l.Argv),
+			Labels:  tk.labels(),
+		}
+		if modify != nil {
+			modify(&term)
+		}
+		termJSON, err := json.Marshal(term)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		termFile := filepath.Join(binDir, "term.json")
+		if err := os.WriteFile(termFile, termJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\nif [ \"$1\" = \"get\" ]; then cat \"" + termFile + "\"; exit 0; fi\nexit 2\n"
+		if err := os.WriteFile(filepath.Join(binDir, "hc"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		return g.Dir, j.ID, pidPath
+	}
+
+	t.Run("finished_pid_zero_strict_match_releases_lease_and_removes_pid", func(t *testing.T) {
+		spool, id, pidPath := setupLiveCase(t, nil)
+		if Live(spool, id) {
+			t.Fatal("expected Live() to release lease for strictly matching finished terminal with PID=0")
+		}
+		if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+			t.Fatalf("expected pidPath %s to be removed, stat err=%v", pidPath, err)
+		}
+	})
+
+	mismatchCases := []struct {
+		name   string
+		modify func(*terminal)
+	}{
+		{"address_mismatch", func(v *terminal) { v.Address = "t99" }},
+		{"name_mismatch", func(v *terminal) { v.Name = "df3-other" }},
+		{"cwd_mismatch", func(v *terminal) { v.Cwd = "/tmp/other" }},
+		{"argv_mismatch", func(v *terminal) { v.Argv = append(v.Argv, "--extra") }},
+		{"nonce_label_mismatch", func(v *terminal) { v.Labels["df3.run"] = "wrong-nonce-hash" }},
+		{"space_label_missing", func(v *terminal) { delete(v.Labels, "herdr.space") }},
+		{"finished_nonzero_pid_mismatch", func(v *terminal) { v.PID = 9999 }},
+		{"live_pid_zero", func(v *terminal) { v.State = "live"; v.PID = 0 }},
+		{"live_matching_pid", func(v *terminal) { v.State = "live"; v.PID = 4242 }},
+	}
+	for _, tc := range mismatchCases {
+		t.Run("retain_"+tc.name, func(t *testing.T) {
+			spool, id, pidPath := setupLiveCase(t, tc.modify)
+			if !Live(spool, id) {
+				t.Fatalf("%s: expected Live() to retain lease (return true)", tc.name)
+			}
+			if _, err := os.Stat(pidPath); err != nil {
+				t.Fatalf("%s: expected pidPath %s to remain when lease retained, stat err=%v", tc.name, pidPath, err)
+			}
+		})
+	}
+}
+
+func TestHerdrWaitDevinRateLimitAutoRetry(t *testing.T) {
+	if devinRateLimitBuffer != 10*time.Second {
+		t.Fatalf("default devinRateLimitBuffer = %v, want 10s", devinRateLimitBuffer)
+	}
+
+	// Unit tests for screen rate-limit parser.
+	for _, tc := range []struct {
+		name      string
+		screen    string
+		wantCount int
+		wantDelay time.Duration
+		wantOK    bool
+	}{
+		{"seconds_plural", `{"text":"Reached free model rate limit, will reset in 45 seconds"}`, 1, 45 * time.Second, true},
+		{"second_singular", "Reached free model rate limit. reset in 1 second", 1, time.Second, true},
+		{"minutes_plural", "Reached free model rate limit\nPlease wait, reset in 2 minutes", 1, 2 * time.Minute, true},
+		{"minute_singular", "Reached free model rate limit - reset in 1 minute", 1, time.Minute, true},
+		{"three_minutes_cap", "Reached free model rate limit, reset in 3 minutes", 1, 180 * time.Second, true},
+		{"over_cap_parsed", "Reached free model rate limit, reset in 4 minutes", 1, 240 * time.Second, true},
+		{"multiple_occurrences", "Reached free model rate limit reset in 90 seconds\nok\nReached free model rate limit reset in 15 seconds", 2, 15 * time.Second, true},
+		{"no_match", "Working on tests...", 0, 0, false},
+	} {
+		t.Run("parse_"+tc.name, func(t *testing.T) {
+			count, delay, ok := parseDevinRateLimit([]byte(tc.screen))
+			if count != tc.wantCount || delay != tc.wantDelay || ok != tc.wantOK {
+				t.Fatalf("parseDevinRateLimit = (%d, %v, %v), want (%d, %v, %v)", count, delay, ok, tc.wantCount, tc.wantDelay, tc.wantOK)
+			}
+		})
+	}
+
+	// Speed up buffer for deterministic wait() tests; restore on exit.
+	origBuf := devinRateLimitBuffer
+	devinRateLimitBuffer = 20 * time.Millisecond
+	t.Cleanup(func() { devinRateLimitBuffer = origBuf })
+
+	setupWaitHarness := func(t *testing.T, seat Seat, idle time.Duration, screenPath string) (ticket, binding, *mailbox, string) {
+		t.Helper()
+		g, j := cliJob(t, seat, "critic")
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text(), Wall: 5 * time.Second, Idle: idle}
+		b := binding{Address: "t7", PID: 7777}
+		term := terminal{Address: b.Address, Name: j.ID, Cwd: l.Dir, State: "live", PID: b.PID, Argv: l.Argv, Labels: tk.labels()}
+		termJSON, err := json.Marshal(term)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		termFile := filepath.Join(binDir, "term.json")
+		logFile := filepath.Join(binDir, "hc.log")
+		if err := os.WriteFile(termFile, termJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+		script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logFile + `"
+case "$1" in
+get) cat "` + termFile + `" ;;
+read) cat "` + screenPath + `" ;;
+send) printf '{"ok":true}\n' ;;
+*) exit 2 ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(binDir, "hc"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		mb := &mailbox{accepted: make(chan Result, 1)}
+		return tk, b, mb, logFile
+	}
+
+	devinSeat := Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
+
+	t.Run("retries_sends_resume_resets_idle_and_does_not_refire_same_screen", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte(`{"text":"Reached free model rate limit, reset in 0 seconds"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 80*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+
+		go func() {
+			// Wait past tick #1 (80ms) + retry buffer (20ms) + tick #2 (160ms), then accept verdict.
+			time.Sleep(220 * time.Millisecond)
+			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+		}()
+
+		res, err := tk.wait(ctx, b, mb)
+		if err != nil || res.Verdict != "APPROVE" {
+			t.Fatalf("wait() = (%+v, %v), want APPROVE", res, err)
+		}
+		rawLog, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sends := 0
+		for _, line := range strings.Split(string(rawLog), "\n") {
+			if strings.HasPrefix(line, "send -- "+b.Address) {
+				sends++
+			}
+		}
+		if sends != 1 {
+			t.Fatalf("expected exactly 1 hc send for single rate-limit occurrence, got %d; log:\n%s", sends, rawLog)
+		}
+	})
+
+	t.Run("caps_at_3_retries", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Reached free model rate limit reset in 0 seconds\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 60*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+
+		go func() {
+			for i := range 3 {
+				time.Sleep(90 * time.Millisecond)
+				body := strings.Repeat("Reached free model rate limit reset in 0 seconds\n", i+2)
+				_ = os.WriteFile(screenFile, []byte(body), 0600)
+			}
+			time.Sleep(150 * time.Millisecond)
+			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+		}()
+
+		res, err := tk.wait(ctx, b, mb)
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected wait error: %v", err)
+		}
+		_ = res
+		rawLog, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sends := 0
+		for _, line := range strings.Split(string(rawLog), "\n") {
+			if strings.HasPrefix(line, "send -- "+b.Address) {
+				sends++
+			}
+		}
+		if sends != 3 {
+			t.Fatalf("expected exactly 3 hc send retries (cap), got %d; log:\n%s", sends, rawLog)
+		}
+	})
+
+	t.Run("skips_when_delay_over_180s", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Reached free model rate limit, reset in 181 seconds"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 120*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		_, err := tk.wait(ctx, b, mb)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected idle DeadlineExceeded when delay > 180s, got %v", err)
+		}
+		rawLog, _ := os.ReadFile(logFile)
+		if strings.Contains(string(rawLog), "send -- ") {
+			t.Fatalf("must not call hc send when delay > 180s; log:\n%s", rawLog)
+		}
+	})
+
+	t.Run("skips_when_ctx_lacks_time", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Reached free model rate limit, reset in 10 seconds"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 50*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := tk.wait(ctx, b, mb)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded when ctx lacks time, got %v", err)
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("wait() should not block when ctx lacks time for delay+buffer")
+		}
+		rawLog, _ := os.ReadFile(logFile)
+		if strings.Contains(string(rawLog), "send -- ") {
+			t.Fatalf("must not call hc send when ctx lacks time; log:\n%s", rawLog)
+		}
+	})
+
+	t.Run("interruptible_by_accepted_during_wait", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Reached free model rate limit, reset in 3 seconds"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 50*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+		}()
+
+		start := time.Now()
+		res, err := tk.wait(ctx, b, mb)
+		if err != nil || res.Verdict != "APPROVE" {
+			t.Fatalf("expected interrupted APPROVE, got (%+v, %v)", res, err)
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("wait() was not interrupted promptly by m.accepted: elapsed=%v", time.Since(start))
+		}
+		rawLog, _ := os.ReadFile(logFile)
+		if strings.Contains(string(rawLog), "send -- ") {
+			t.Fatalf("must not call hc send when interrupted by m.accepted; log:\n%s", rawLog)
+		}
+	})
+
+	t.Run("interruptible_by_ctx_cancel_during_wait", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Reached free model rate limit, reset in 3 seconds"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 50*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err := tk.wait(ctx, b, mb)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if time.Since(start) > time.Second {
+			t.Fatalf("wait() was not interrupted promptly by ctx cancel: elapsed=%v", time.Since(start))
+		}
+		rawLog, _ := os.ReadFile(logFile)
+		if strings.Contains(string(rawLog), "send -- ") {
+			t.Fatalf("must not call hc send when interrupted by ctx cancel; log:\n%s", rawLog)
+		}
+	})
+
+	t.Run("non_devin_seat_ignores_rate_limit", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Reached free model rate limit, reset in 0 seconds"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		agySeat := Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+		tk, b, mb, logFile := setupWaitHarness(t, agySeat, 120*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		_, err := tk.wait(ctx, b, mb)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected idle DeadlineExceeded for non-devin seat, got %v", err)
+		}
+		rawLog, _ := os.ReadFile(logFile)
+		if strings.Contains(string(rawLog), "send -- ") {
+			t.Fatalf("non-devin seat must never call hc send on rate-limit text; log:\n%s", rawLog)
 		}
 	})
 }

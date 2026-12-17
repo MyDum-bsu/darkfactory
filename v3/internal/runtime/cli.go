@@ -180,7 +180,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 	case "devin":
 		base := map[string]string{"swe-2.1": "swe-2-1", "claude-opus-5.5": "claude-opus-5-5"}[j.Seat.Model]
 		argv[2] = base + "-" + effort
-		argv = append(argv, "--process-model", "in-process", "--permission-mode", "smart", "--respect-workspace-trust", "false", "--", prompt)
+		argv = append(argv, "--process-model", "in-process", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--", prompt)
 	case "pi":
 		argv[2] = j.Seat.Family + "/" + j.Seat.Model
 		argv = append(argv, "--thinking", effort, "--", prompt)

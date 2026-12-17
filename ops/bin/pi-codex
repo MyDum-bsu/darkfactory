@@ -538,6 +538,18 @@ import sys
 src_dir, dst_dir, target_provider = sys.argv[1], sys.argv[2], sys.argv[3]
 MAX_BYTES = 256 * 1024
 FORBIDDEN_KEYS = {"hooks", "mcpservers", "command", "shell", "extensions", "preload"}
+STRIP_AUTH_KEYS = {"refresh", "refresh_token"}
+
+def strip_refresh_keys(obj):
+    if isinstance(obj, dict):
+        return {
+            k: strip_refresh_keys(v)
+            for k, v in obj.items()
+            if not (isinstance(k, str) and k.lower() in STRIP_AUTH_KEYS)
+        }
+    if isinstance(obj, list):
+        return [strip_refresh_keys(item) for item in obj]
+    return obj
 
 def check_forbidden(obj, filename):
     if isinstance(obj, dict):
@@ -602,9 +614,31 @@ if os.path.lexists(auth_p):
         sys.exit(2)
     filtered = {}
     if target_provider in auth_data:
-        filtered[target_provider] = auth_data[target_provider]
+        filtered[target_provider] = strip_refresh_keys(auth_data[target_provider])
     write_json_0600(os.path.join(dst_dir, "auth.json"), filtered)
 PYEOF
+fi
+
+# Seed ephemeral trust.json (0600) so interactive pi never stalls on workspace trust dialog.
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "${STAGE_DIR}/trust.json" "${CWD_REAL}" <<'PYEOF'
+import json
+import os
+import sys
+
+dst_path, cwd_real = sys.argv[1], sys.argv[2]
+encoded = (json.dumps({cwd_real: False}, indent=2) + "\n").encode("utf-8")
+fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.write(fd, encoded)
+finally:
+    os.close(fd)
+PYEOF
+else
+  _cwd_esc="${CWD_REAL//\\/\\\\}"
+  _cwd_esc="${_cwd_esc//\"/\\\"}"
+  ( umask 077 && printf '{\n  "%s": false\n}\n' "${_cwd_esc}" > "${STAGE_DIR}/trust.json" )
+  chmod 0600 "${STAGE_DIR}/trust.json"
 fi
 
 # 6. Build bwrap mount arguments (deduplicated RO mounts).
@@ -637,6 +671,7 @@ BWRAP_CMD+=(
   --dir /tmp/sandbox-home
   --dir /tmp/sandbox-home/.cache
   --dir /tmp/go-cache
+  --dir /tmp/go-modcache
   --dir /tmp/go-tmp
   --dir /tmp/pi-agent
 )
@@ -767,6 +802,19 @@ for _tool_bin in node dfc df3 git go python3; do
   fi
 done
 
+# Resolve host GOMODCACHE (GOMODCACHE env or `go env GOMODCACHE` if existing dir, never / or HOME_REAL)
+# and mount RO at /tmp/go-modcache so offline `go test`/`go vet` works inside bwrap-ro.
+_gomodcache_raw="${GOMODCACHE:-}"
+if [ -z "${_gomodcache_raw}" ] && _go_bin="$(command -v go 2>/dev/null)"; then
+  _gomodcache_raw="$("${_go_bin}" env GOMODCACHE 2>/dev/null || true)"
+fi
+if [ -n "${_gomodcache_raw}" ] && [ -d "${_gomodcache_raw}" ]; then
+  _gomodcache_real="$(realpath -e -- "${_gomodcache_raw}")"
+  if [ -d "${_gomodcache_real}" ] && [ "${_gomodcache_real}" != "/" ] && [ -z "${HOME_REAL}" -o "${_gomodcache_real}" != "${HOME_REAL}" ] && [ -z "${HOME:-}" -o "${_gomodcache_real}" != "${HOME}" ]; then
+    add_ro_bind "${_gomodcache_real}" /tmp/go-modcache
+  fi
+fi
+
 # Mount staged agent-dir RO at /tmp/pi-agent-ro (copied into writable /tmp/pi-agent inside tmpfs).
 BWRAP_CMD+=(--ro-bind "${STAGE_DIR}" /tmp/pi-agent-ro)
 
@@ -788,6 +836,8 @@ BWRAP_CMD+=(
   --setenv XDG_CACHE_HOME /tmp/sandbox-home/.cache
   --setenv PI_CODING_AGENT_DIR /tmp/pi-agent
   --setenv GOCACHE /tmp/go-cache
+  --setenv GOMODCACHE /tmp/go-modcache
+  --setenv GOPROXY off
   --setenv GOTMPDIR /tmp/go-tmp
   --setenv PYTHONDONTWRITEBYTECODE 1
   --setenv GIT_TERMINAL_PROMPT 0

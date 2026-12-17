@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,13 +47,19 @@ func hc(parent context.Context, timeout time.Duration, args ...string) ([]byte, 
 
 func (t ticket) match(v terminal, b binding) bool {
 	l := t.Terminal
-	if l == nil || !ValidSpaceID(t.Space) || v.Name != t.Job.ID || v.Cwd != l.Dir || !slices.Equal(v.Argv, l.Argv) || v.PID <= 1 || v.State != "live" && v.State != "finished" {
+	if l == nil || !ValidSpaceID(t.Space) || v.Name != t.Job.ID || v.Cwd != l.Dir || !slices.Equal(v.Argv, l.Argv) || v.State != "live" && v.State != "finished" {
+		return false
+	}
+	if v.State == "finished" && v.PID == 0 {
+		// After herdr-core restart/reboot, finished terminals may report PID 0.
+		// Immutable Address, Name, Cwd, Argv, and nonce-derived Labels still gate ownership below.
+	} else if v.PID <= 1 || b.PID != 0 && v.PID != b.PID {
 		return false
 	}
 	if !terminalID.MatchString(strings.TrimPrefix(v.Address, l.target(""))) || l.target(filepath.Base(v.Address)) != v.Address {
 		return false
 	}
-	if b.Address != "" && v.Address != b.Address || b.PID != 0 && v.PID != b.PID {
+	if b.Address != "" && v.Address != b.Address {
 		return false
 	}
 	for k, want := range t.labels() {
@@ -123,7 +130,7 @@ func (t ticket) start(ctx context.Context, path string, env map[string]string) (
 		b = binding{}
 	}
 	v, e := t.inspect(context.Background(), b)
-	if e != nil {
+	if e != nil || v.PID <= 1 {
 		if spawnErr != nil {
 			return binding{}, spawnErr
 		}
@@ -146,11 +153,39 @@ func (t ticket) pidPath(path string) string {
 	return path + ".pid"
 }
 
+var (
+	devinRateLimitRe     = regexp.MustCompile(`(?s)Reached free model rate limit.*?reset in (\d+)\s+(seconds?|minutes?)`)
+	devinRateLimitBuffer = 10 * time.Second
+)
+
+const (
+	devinRateLimitMaxDelay   = 180 * time.Second
+	devinRateLimitMaxRetries = 3
+)
+
+func parseDevinRateLimit(screen []byte) (int, time.Duration, bool) {
+	matches := devinRateLimitRe.FindAllSubmatch(screen, -1)
+	if len(matches) == 0 {
+		return 0, 0, false
+	}
+	last := matches[len(matches)-1]
+	n, err := strconv.Atoi(string(last[1]))
+	if err != nil || n < 0 || n > 10000 {
+		return len(matches), 0, false
+	}
+	unit := time.Second
+	if strings.HasPrefix(string(last[2]), "minute") {
+		unit = time.Minute
+	}
+	return len(matches), time.Duration(n) * unit, true
+}
+
 func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error) {
 	tick := time.NewTicker(min(time.Second, t.Idle))
 	defer tick.Stop()
 	last := time.Now()
 	var fingerprint [32]byte
+	var rateLimitRetries, handledRateLimits int
 	for {
 		select {
 		case r := <-m.accepted:
@@ -177,6 +212,32 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 			if current != fingerprint {
 				last = time.Now()
 				fingerprint = current
+			}
+			if t.Job.Seat.Provider == "devin" {
+				count, delay, ok := parseDevinRateLimit(screen)
+				if count < handledRateLimits {
+					handledRateLimits = count
+				}
+				if count > handledRateLimits {
+					handledRateLimits = count
+					waitDur := delay + devinRateLimitBuffer
+					deadline, hasDeadline := ctx.Deadline()
+					if ok && delay <= devinRateLimitMaxDelay && rateLimitRetries < devinRateLimitMaxRetries && (!hasDeadline || time.Until(deadline) > waitDur) {
+						timer := time.NewTimer(waitDur)
+						select {
+						case r := <-m.accepted:
+							timer.Stop()
+							return r, nil
+						case <-ctx.Done():
+							timer.Stop()
+							return Result{}, ctx.Err()
+						case <-timer.C:
+						}
+						_, _ = hc(ctx, 3*time.Second, "send", "--", b.Address, "")
+						rateLimitRetries++
+						last = time.Now()
+					}
+				}
 			}
 		}
 		if time.Since(last) >= t.Idle {

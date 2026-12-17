@@ -852,3 +852,40 @@ func TestSpecCriticSanitizeAndPiCodexRoBindExtras(t *testing.T) {
 		})
 	}
 }
+
+func TestDevinLaunchPermissionModeDangerous(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		seat  Seat
+		role  string
+		model string
+	}{
+		{"swe_worker", Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, "worker", "swe-2-1-xhigh"},
+		{"swe_critic", Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}, "critic", "swe-2-1-xhigh"},
+		{"opus_spec_critic", Seat{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"}, "spec_critic", "claude-opus-5-5-xhigh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, j := cliJob(t, tc.seat, tc.role)
+			l, err := newLaunch(j, *g.Interactive)
+			if err != nil {
+				t.Fatalf("newLaunch(%s) failed: %v", tc.name, err)
+			}
+			if len(l.Argv) < 10 || l.Argv[0] != "devin" || l.Argv[1] != "--model" || l.Argv[2] != tc.model {
+				t.Fatalf("unexpected devin argv prefix: %v", l.Argv)
+			}
+			pmIdx := slices.Index(l.Argv, "--permission-mode")
+			if pmIdx < 0 || pmIdx+1 >= len(l.Argv) || l.Argv[pmIdx+1] != "dangerous" {
+				t.Fatalf("expected --permission-mode dangerous, got argv=%v", l.Argv)
+			}
+			if slices.Contains(l.Argv, "smart") {
+				t.Fatalf("devin argv must not use smart permission mode: %v", l.Argv)
+			}
+			joined := strings.Join(l.Argv, " ")
+			for _, want := range []string{"--process-model in-process", "--respect-workspace-trust false"} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("devin argv missing %q: %v", want, l.Argv)
+				}
+			}
+		})
+	}
+}

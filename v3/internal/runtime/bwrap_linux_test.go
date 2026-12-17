@@ -1172,6 +1172,310 @@ print("BWRAP_5B_ISOLATED_OK")
 	})
 }
 
+func TestBwrapRoHardeningAuthRefreshStripTrustSeedAndGoModCache(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDir, _, _, _ := setupRealWorktree(t, rootDir)
+
+	// 1. OAuth refresh/refresh_token recursive stripping + trust.json (0600) seeding with --agent-dir.
+	t.Run("auth_refresh_strip_and_trust_seed_with_agent_dir", func(t *testing.T) {
+		hostAgentDir := filepath.Join(rootDir, "oauth-agent")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		accessTokKey := "access" + "_token"
+		refreshTokKey := "refresh" + "_token"
+		authObj := map[string]any{
+			"openai": map[string]any{
+				"type":        "oauth",
+				"access":      "acc-val",
+				accessTokKey:  "acc-tok-val",
+				"expires":     1999999999,
+				"accountId":   "acct-123",
+				"refresh":     "must-strip-top-refresh",
+				refreshTokKey: "must-strip-top-refresh-val",
+				"nested": map[string]any{
+					"keep":        "yes",
+					"refresh":     "must-strip-nested-refresh",
+					refreshTokKey: "must-strip-nested-refresh-val",
+					"items": []any{
+						map[string]any{"refresh": "must-strip-list-refresh", refreshTokKey: "must-strip-list-rt", "ok": 1},
+					},
+				},
+			},
+			"anthropic": map[string]any{
+				refreshTokKey: "other-provider-rt",
+			},
+		}
+		authPayload, err := json.MarshalIndent(authObj, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		authPath := filepath.Join(hostAgentDir, "auth.json")
+		if err := os.WriteFile(authPath, authPayload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		beforeHash := sha256File(t, authPath)
+
+		stubDir := t.TempDir()
+		fakePi := filepath.Join(stubDir, "fake-pi-oauth")
+		script := `#!/usr/bin/env python3
+import json, os, stat, sys
+
+wt = ` + jsonString(wtDir) + `
+agent = os.environ["PI_CODING_AGENT_DIR"]
+
+# Verify auth.json stripped refresh/refresh_token recursively while preserving access/expires/accountId/type.
+with open(os.path.join(agent, "auth.json")) as f:
+    auth = json.load(f)
+if list(auth.keys()) != ["openai"]:
+    sys.exit(f"FAIL: unexpected providers: {list(auth.keys())}")
+oa = auth["openai"]
+for k, want in [("type", "oauth"), ("access", "acc-val"), ("access_token", "acc-tok-val"), ("expires", 1999999999), ("accountId", "acct-123")]:
+    if oa.get(k) != want:
+        sys.exit(f"FAIL: preserved key {k}={oa.get(k)!r}, want {want!r}")
+def assert_no_refresh(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in ("refresh", "refresh_token"):
+                sys.exit(f"FAIL: leaked refresh key {k!r}")
+            assert_no_refresh(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            assert_no_refresh(item)
+assert_no_refresh(auth)
+if oa["nested"].get("keep") != "yes" or oa["nested"]["items"] != [{"ok": 1}]:
+    sys.exit(f"FAIL: nested non-refresh keys corrupted: {oa['nested']!r}")
+
+# Verify trust.json seeded in both /tmp/pi-agent-ro and /tmp/pi-agent with mode 0600 and {CWD_REAL: False}.
+for p in ("/tmp/pi-agent-ro/trust.json", os.path.join(agent, "trust.json")):
+    st = os.stat(p)
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        sys.exit(f"FAIL: {p} mode={oct(stat.S_IMODE(st.st_mode))}, want 0o600")
+    with open(p) as f:
+        trust = json.load(f)
+    if trust != {wt: False}:
+        sys.exit(f"FAIL: {p} content={trust!r}, want {{{wt!r}: False}}")
+
+print("AUTH_TRUST_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--agent-dir", hostAgentDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + fakePi,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("oauth/trust bwrap-ro test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "AUTH_TRUST_OK") {
+			t.Fatalf("missing AUTH_TRUST_OK:\n%s", out)
+		}
+		if got := sha256File(t, authPath); got != beforeHash {
+			t.Fatalf("host auth.json was modified: %s != %s", got, beforeHash)
+		}
+	})
+
+	// 2. trust.json (0600) is still seeded even when no host agent-dir exists.
+	t.Run("trust_seed_without_agent_dir", func(t *testing.T) {
+		stubDir := t.TempDir()
+		fakePi := filepath.Join(stubDir, "fake-pi-trust-only")
+		script := `#!/usr/bin/env python3
+import json, os, stat, sys
+wt = ` + jsonString(wtDir) + `
+p = os.path.join(os.environ["PI_CODING_AGENT_DIR"], "trust.json")
+st = os.stat(p)
+if stat.S_IMODE(st.st_mode) != 0o600:
+    sys.exit(f"FAIL: mode={oct(stat.S_IMODE(st.st_mode))}")
+with open(p) as f:
+    if json.load(f) != {wt: False}:
+        sys.exit("FAIL: unexpected trust.json content")
+print("TRUST_ONLY_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + fakePi,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("trust-only bwrap-ro test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "TRUST_ONLY_OK") {
+			t.Fatalf("missing TRUST_ONLY_OK:\n%s", out)
+		}
+	})
+
+	// 3. GOMODCACHE RO mount via GOMODCACHE env, via `go env GOMODCACHE` fallback, and refusal of / and HOME_REAL.
+	t.Run("gomodcache_env_ro_mount_and_goproxy_off", func(t *testing.T) {
+		modCache := filepath.Join(rootDir, "custom-modcache")
+		modFile := filepath.Join(modCache, "cache", "download", "example.mod")
+		if err := os.MkdirAll(filepath.Dir(modFile), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(modFile, []byte("module example.com/demo\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stubDir := t.TempDir()
+		fakePi := filepath.Join(stubDir, "fake-pi-modcache")
+		script := `#!/usr/bin/env python3
+import errno, os, sys
+
+if os.environ.get("GOMODCACHE") != "/tmp/go-modcache":
+    sys.exit(f"FAIL: GOMODCACHE={os.environ.get('GOMODCACHE')!r}")
+if os.environ.get("GOPROXY") != "off":
+    sys.exit(f"FAIL: GOPROXY={os.environ.get('GOPROXY')!r}")
+with open("/tmp/go-modcache/cache/download/example.mod") as f:
+    if "example.com/demo" not in f.read():
+        sys.exit("FAIL: modcache file content mismatch")
+try:
+    with open("/tmp/go-modcache/write-probe", "w") as f:
+        f.write("mut")
+    sys.exit("FAIL: /tmp/go-modcache was writable")
+except OSError as e:
+    if e.errno != errno.EROFS:
+        sys.exit(f"FAIL: expected EROFS on /tmp/go-modcache, got {e}")
+print("GOMODCACHE_ENV_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"GOMODCACHE=" + modCache,
+			"PI_BIN=" + fakePi,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("GOMODCACHE env test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "GOMODCACHE_ENV_OK") {
+			t.Fatalf("missing GOMODCACHE_ENV_OK:\n%s", out)
+		}
+	})
+
+	t.Run("gomodcache_from_go_env_fallback", func(t *testing.T) {
+		modCache := filepath.Join(rootDir, "go-env-modcache")
+		if err := os.MkdirAll(modCache, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modCache, "marker.txt"), []byte("FROM_GO_ENV\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		fakeBinDir := t.TempDir()
+		fakeGo := filepath.Join(fakeBinDir, "go")
+		if err := os.WriteFile(fakeGo, []byte("#!/usr/bin/env bash\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"GOMODCACHE\" ]; then printf '%s\\n' "+jsonString(modCache)+"; exit 0; fi\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		fakePi := filepath.Join(fakeBinDir, "fake-pi-goenv")
+		script := `#!/usr/bin/env python3
+import errno, os, sys
+if os.environ.get("GOMODCACHE") != "/tmp/go-modcache" or os.environ.get("GOPROXY") != "off":
+    sys.exit("FAIL: missing GOMODCACHE/GOPROXY env")
+with open("/tmp/go-modcache/marker.txt") as f:
+    if f.read().strip() != "FROM_GO_ENV":
+        sys.exit("FAIL: marker mismatch")
+try:
+    with open("/tmp/go-modcache/ro-probe", "w") as f:
+        f.write("x")
+    sys.exit("FAIL: writable /tmp/go-modcache")
+except OSError as e:
+    if e.errno != errno.EROFS:
+        sys.exit(f"FAIL: expected EROFS, got {e}")
+print("GOMODCACHE_GOENV_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=" + fakeBinDir + ":/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + fakePi,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go env GOMODCACHE fallback test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "GOMODCACHE_GOENV_OK") {
+			t.Fatalf("missing GOMODCACHE_GOENV_OK:\n%s", out)
+		}
+	})
+
+	t.Run("gomodcache_refuses_root_and_home", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(rootDir, "home-private-marker.txt"), []byte("private\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stubDir := t.TempDir()
+		fakePi := filepath.Join(stubDir, "fake-pi-unsafe-modcache")
+		script := `#!/usr/bin/env python3
+import os, sys
+for forbidden in ("/tmp/go-modcache/etc", "/tmp/go-modcache/home-private-marker.txt"):
+    if os.path.exists(forbidden):
+        sys.exit(f"FAIL: unsafe GOMODCACHE mounted: {forbidden}")
+print("UNSAFE_GOMODCACHE_BLOCKED_OK")
+`
+		if err := os.WriteFile(fakePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, unsafeVal := range []string{"/", rootDir} {
+			cmd := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", "bwrap-ro",
+				"--cwd", wtDir,
+				"--model", "openai/gpt-6.3-astra",
+				"--", "review",
+			)
+			cmd.Env = []string{
+				"PATH=/usr/bin:/bin",
+				"HOME=" + rootDir,
+				"GOMODCACHE=" + unsafeVal,
+				"PI_BIN=" + fakePi,
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("unsafe GOMODCACHE=%q test failed: %v\n%s", unsafeVal, err, out)
+			}
+			if !strings.Contains(string(out), "UNSAFE_GOMODCACHE_BLOCKED_OK") {
+				t.Fatalf("unsafe GOMODCACHE=%q missing marker:\n%s", unsafeVal, out)
+			}
+		}
+	})
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
