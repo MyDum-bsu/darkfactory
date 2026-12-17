@@ -3,8 +3,7 @@
   "project": "darkfactory",
   "profile": "feature",
   "outcome": "Deliver Wave 1 Phase A4b dependent 2-ticket DAG after promoted W1-04a (d4a1d023): W1-04b Web Scorecard tab and Darkfactory branding with Playwright E2E, followed by W1-05a Book.EventsSince/notify/factory-events API, with parallel 5A+5B blind review and green L1/Web/smoke verification.",
-  "spec_path": "docs/specs/wave1-df-sdlc-catalog.md",
-  "tickets_path": "docs/specs/wave1-tickets.md",
+  "spec_path": "docs/specs/wave1-a4b-spec.md",
   "tickets": [
     {
       "id_ref": "W1-04b",
