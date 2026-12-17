@@ -1026,6 +1026,19 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 		})
 
 		x.Put(book.Task{ID: "T_UNATTR", Project: "darkfactory", Role: "worker", Status: "failed", Created: recentAt - 5000})
+
+		// Metered non-ModelRow runs (teamlead + spec_review) must enter WindowSummary
+		// runs/telemetry while remaining excluded from per-model ModelRow buckets.
+		x.Put(book.Run{
+			ID: "tl_recent", Task: "", Role: "teamlead", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+			Status: "ok", Verdict: "DONE", Start: recentAt - 1800, End: recentAt - 1500,
+			TokensKnown: true, TokensIn: 250, TokensOut: 50, CostKnown: true, CostMicro: 1500,
+		})
+		x.Put(book.Run{
+			ID: "sr_recent", Task: "", Role: "spec_review", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
+			Status: "ok", Verdict: "PASS", Start: recentAt - 1400, End: recentAt - 1000,
+			TokensKnown: true, TokensIn: 350, TokensOut: 100, CostKnown: true, CostMicro: 2500,
+		})
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -1116,14 +1129,29 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	if rep7.Summary.DoneFirstPass != 1 || rep7.Summary.Reworked != 1 || rep7.Summary.Stopped != 1 || rep7.Summary.FailedWithoutRework != 0 {
 		t.Fatalf("unexpected 7d outcome counters: %+v", rep7.Summary)
 	}
-	if rep7.Summary.TotalRuns != 3 || rep7.Summary.KnownTokenRuns != 1 || rep7.Summary.KnownCostRuns != 1 {
+	// 7d WindowSummary counts ALL completed runs in [from_ms, at_ms]:
+	// w_pub, l_pub (check), c_pub, w_stop, tl_recent (teamlead), sr_recent (spec_review) = 6.
+	if rep7.Summary.TotalRuns != 6 || rep7.Summary.KnownTokenRuns != 3 || rep7.Summary.KnownCostRuns != 3 {
 		t.Fatalf("unexpected 7d telemetry counts: %+v", rep7.Summary)
 	}
-	if rep7.Summary.CostMicro == nil || *rep7.Summary.CostMicro != 0 {
-		t.Fatalf("expected measured zero cost_micro=0 in 7d summary, got %v", rep7.Summary.CostMicro)
+	if rep7.Summary.TokensIn == nil || *rep7.Summary.TokensIn != 1600 || rep7.Summary.TokensOut == nil || *rep7.Summary.TokensOut != 450 {
+		t.Fatalf("unexpected 7d summary tokens: in=%v out=%v, want 1600/450", rep7.Summary.TokensIn, rep7.Summary.TokensOut)
 	}
-	if len(rep7.Models) != 3 || rep7.Models[0].Provider != "agy" || rep7.Models[1].Provider != "codex" || rep7.Models[2].Provider != "devin" {
+	if rep7.Summary.CostMicro == nil || *rep7.Summary.CostMicro != 4000 {
+		t.Fatalf("expected 7d summary cost_micro=4000 (w_pub=0 + tl_recent=1500 + sr_recent=2500), got %v", rep7.Summary.CostMicro)
+	}
+	// Per-model ModelRow list stays strictly filtered to worker/critic/spec_critic/arbiter
+	// (no local/go from check, no devin/claude-opus-5.5 from spec_review, and agy worker
+	// bucket excludes tl_recent so its measured zero cost_micro=0 stays intact).
+	if len(rep7.Models) != 3 || rep7.Models[0].Provider != "agy" || rep7.Models[1].Provider != "codex" || rep7.Models[2].Provider != "devin" || rep7.Models[2].Model != "swe-2.1" {
 		t.Fatalf("unexpected 7d models order: %+v", rep7.Models)
+	}
+	agyW := rep7.Models[0].Worker
+	if agyW.TotalRuns != 1 || agyW.KnownTokenRuns != 1 || agyW.KnownCostRuns != 1 {
+		t.Fatalf("unexpected agy worker runs/known (must exclude tl_recent): %+v", agyW)
+	}
+	if agyW.TokensIn == nil || *agyW.TokensIn != 1000 || agyW.TokensOut == nil || *agyW.TokensOut != 300 || agyW.CostMicro == nil || *agyW.CostMicro != 0 {
+		t.Fatalf("expected agy worker tokens=1000/300 cost_micro=0, got %+v", agyW)
 	}
 
 	// Tailscale-User-Login over PublicOrigin succeeds.
@@ -1163,10 +1191,13 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	if repAll.Window != scorecard.WindowAll || repAll.FromMs != 0 {
 		t.Fatalf("unexpected all metadata: window=%q from_ms=%d", repAll.Window, repAll.FromMs)
 	}
-	if repAll.Summary.AttributedTerminal != 3 || repAll.Summary.IntermediateWorkersDone != 1 || repAll.Summary.TotalRuns != 4 {
+	if repAll.Summary.AttributedTerminal != 3 || repAll.Summary.IntermediateWorkersDone != 1 || repAll.Summary.TotalRuns != 7 {
 		t.Fatalf("unexpected all summary: %+v", repAll.Summary)
 	}
-	if repAll.Summary24h.AttributedTerminal != 2 || repAll.Summary7d.AttributedTerminal != 2 {
+	if repAll.Summary.KnownTokenRuns != 4 || repAll.Summary.KnownCostRuns != 4 || repAll.Summary.TokensIn == nil || *repAll.Summary.TokensIn != 2100 || repAll.Summary.TokensOut == nil || *repAll.Summary.TokensOut != 650 || repAll.Summary.CostMicro == nil || *repAll.Summary.CostMicro != 4000 {
+		t.Fatalf("unexpected all summary telemetry: %+v", repAll.Summary)
+	}
+	if repAll.Summary24h.AttributedTerminal != 2 || repAll.Summary7d.AttributedTerminal != 2 || repAll.Summary24h.TotalRuns != 6 || repAll.Summary7d.TotalRuns != 6 {
 		t.Fatalf("all summary_24h/summary_7d should stay windowed: 24h=%+v 7d=%+v", repAll.Summary24h, repAll.Summary7d)
 	}
 
@@ -1191,7 +1222,7 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	if err := json.Unmarshal(wDemo.Body.Bytes(), &demoRep); err != nil {
 		t.Fatal(err)
 	}
-	if demoRep.Window != scorecard.Window7d || demoRep.Summary.AcceptedInBook != 1 || demoRep.Summary.Published != 1 || demoRep.Summary.IntermediateWorkersDone != 3 {
+	if demoRep.Window != scorecard.Window7d || demoRep.Summary.AcceptedInBook != 1 || demoRep.Summary.Published != 1 || demoRep.Summary.IntermediateWorkersDone != 3 || demoRep.Summary.TotalRuns != 14 {
 		t.Fatalf("unexpected demo scorecard summary: %+v", demoRep.Summary)
 	}
 	if demoRep.Summary.TokensIn != nil || demoRep.Summary.CostMicro != nil {

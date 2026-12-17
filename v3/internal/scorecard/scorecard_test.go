@@ -7,6 +7,8 @@ import (
 	"df3/internal/book"
 	"encoding/json"
 	"errors"
+	"flag"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -519,17 +521,25 @@ func TestGoldenProofAcceptanceIntermediateAndPublishedWindowing(t *testing.T) {
 			"T_PUB_OLD": {ID: "T_PUB_OLD", Project: "pubproj", Role: "release", Status: "done", SHA: sha4},
 		},
 		Runs: map[string]book.Run{
-			// T_ACC runs
-			"w_acc": {ID: "w_acc", Task: "T_ACC", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 9000, End: atMs - 8000},
+			// T_ACC runs (worker metered to verify WindowSummary vs ModelRow totals explicitly)
+			"w_acc": {
+				ID: "w_acc", Task: "T_ACC", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 9000, End: atMs - 8000,
+				TokensKnown: true, TokensIn: 1000, TokensOut: 250, CostKnown: true, CostMicro: 4000,
+			},
 			"l_acc": {ID: "l_acc", Task: "T_ACC", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha1, Start: atMs - 7900, End: atMs - 7500},
 			"c_acc": {ID: "c_acc", Task: "T_ACC", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha1, Start: atMs - 7400, End: atMs - 7000},
 			// T_INT run
 			"w_int": {ID: "w_int", Task: "T_INT", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha2, Start: atMs - 6500, End: atMs - 6000},
 			// T_DUAL_W runs (5A + 5B)
-			"w_dw":  {ID: "w_dw", Task: "T_DUAL_W", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 5500, End: atMs - 5000},
-			"l_dw":  {ID: "l_dw", Task: "T_DUAL_W", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4900, End: atMs - 4500},
-			"c_dw":  {ID: "c_dw", Task: "T_DUAL_W", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4400, End: atMs - 4000},
-			"sc_dw": {ID: "sc_dw", Task: "T_DUAL_W", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "APPROVE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4400, End: atMs - 4100},
+			"w_dw": {ID: "w_dw", Task: "T_DUAL_W", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 5500, End: atMs - 5000},
+			"l_dw": {ID: "l_dw", Task: "T_DUAL_W", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4900, End: atMs - 4500},
+			"c_dw": {ID: "c_dw", Task: "T_DUAL_W", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4400, End: atMs - 4000},
+			"sc_dw": {
+				ID: "sc_dw", Task: "T_DUAL_W", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1",
+				Status: "ok", Verdict: "APPROVE", SHA: sha3, AttemptID: "att1", ManifestSHA256: manifestSHA, Start: atMs - 4400, End: atMs - 4100,
+				TokensKnown: true, TokensIn: 400, TokensOut: 100, CostKnown: true, CostMicro: 0,
+			},
 			// T_PUB_IN runs
 			"w_pi": {ID: "w_pi", Task: "T_PUB_IN", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 3500, End: atMs - 3000},
 			"l_pi": {ID: "l_pi", Task: "T_PUB_IN", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 2900, End: atMs - 2500},
@@ -538,9 +548,18 @@ func TestGoldenProofAcceptanceIntermediateAndPublishedWindowing(t *testing.T) {
 			"w_po": {ID: "w_po", Task: "T_PUB_OLD", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 48*3600*1000 - 3500, End: atMs - 48*3600*1000 - 3000},
 			"l_po": {ID: "l_po", Task: "T_PUB_OLD", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: sha4, Start: atMs - 48*3600*1000 - 2900, End: atMs - 48*3600*1000 - 2500},
 			"c_po": {ID: "c_po", Task: "T_PUB_OLD", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: sha4, Start: atMs - 48*3600*1000 - 2400, End: atMs - 48*3600*1000 - 2000},
-			// Non-scorecard roles must not pollute total_runs.
-			"tl_run": {ID: "tl_run", Task: "T_TL", Role: "teamlead", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", Start: atMs - 1500, End: atMs - 1200},
-			"sr_run": {ID: "sr_run", Task: "", Role: "spec_review", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "PASS", Start: atMs - 1100, End: atMs - 1000},
+			// Non-ModelRow completed runs (teamlead + spec_review) enter WindowSummary
+			// runs/telemetry per §2.5 while remaining excluded from per-model ModelRow buckets.
+			"tl_run": {
+				ID: "tl_run", Task: "T_TL", Role: "teamlead", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 1500, End: atMs - 1200,
+				TokensKnown: true, TokensIn: 700, TokensOut: 200, CostKnown: true, CostMicro: 3000,
+			},
+			"sr_run": {
+				ID: "sr_run", Task: "", Role: "spec_review", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
+				Status: "ok", Verdict: "PASS", Start: atMs - 1100, End: atMs - 1000,
+				TokensKnown: true, TokensIn: 900, TokensOut: 150, CostKnown: true, CostMicro: 6500,
+			},
 			// In-flight run (End == 0) must not enter window.
 			"w_live": {ID: "w_live", Task: "T_INT", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "running", Start: atMs - 500, End: 0},
 		},
@@ -598,10 +617,76 @@ func TestGoldenProofAcceptanceIntermediateAndPublishedWindowing(t *testing.T) {
 	if rep.Summary7d.Published != 2 {
 		t.Fatalf("7d published = %d, want 2 (P3 + P4)", rep.Summary7d.Published)
 	}
-	// 24h scorecard model runs: w_acc, c_acc, w_int, w_dw, c_dw, sc_dw, w_pi, c_pi = 8
-	// (check, teamlead, spec_review, w_live, and 48h-old runs excluded).
-	if rep.Summary.TotalRuns != 8 {
-		t.Fatalf("24h total_runs = %d, want 8", rep.Summary.TotalRuns)
+	// 24h WindowSummary aggregates ALL completed runs in [from_ms, at_ms]:
+	// 8 ModelRow runs (w_acc, c_acc, w_int, w_dw, c_dw, sc_dw, w_pi, c_pi)
+	// + 3 check runs (l_acc, l_dw, l_pi) + 1 teamlead (tl_run) + 1 spec_review (sr_run) = 13.
+	// In-flight w_live (End == 0) and 48h-old runs (w_po, l_po, c_po) are excluded from 24h.
+	if rep.Summary.TotalRuns != 13 || rep.Summary.KnownTokenRuns != 4 || rep.Summary.KnownCostRuns != 4 {
+		t.Fatalf("24h summary runs/known = (%d, %d, %d), want (13, 4, 4)",
+			rep.Summary.TotalRuns, rep.Summary.KnownTokenRuns, rep.Summary.KnownCostRuns)
+	}
+	assertInt64Ptr(t, "24h summary.tokens_in", rep.Summary.TokensIn, 3000)
+	assertInt64Ptr(t, "24h summary.tokens_out", rep.Summary.TokensOut, 700)
+	assertInt64Ptr(t, "24h summary.cost_micro", rep.Summary.CostMicro, 13500)
+	// 7d WindowSummary adds 48h-old w_po, l_po, c_po -> 16 total runs.
+	if rep.Summary7d.TotalRuns != 16 || rep.Summary7d.KnownTokenRuns != 4 || rep.Summary7d.KnownCostRuns != 4 {
+		t.Fatalf("7d summary runs/known = (%d, %d, %d), want (16, 4, 4)",
+			rep.Summary7d.TotalRuns, rep.Summary7d.KnownTokenRuns, rep.Summary7d.KnownCostRuns)
+	}
+	assertInt64Ptr(t, "7d summary.tokens_in", rep.Summary7d.TokensIn, 3000)
+	assertInt64Ptr(t, "7d summary.tokens_out", rep.Summary7d.TokensOut, 700)
+	assertInt64Ptr(t, "7d summary.cost_micro", rep.Summary7d.CostMicro, 13500)
+
+	// Per-model ModelRow buckets remain strictly filtered to the 4 roles
+	// (worker, critic, spec_critic, arbiter): local/go (check) and devin/claude-opus-5.5
+	// (spec_review-only) MUST NOT create ModelRows, and agy/gemini-4-neon MUST NOT
+	// absorb tl_run runs/tokens/cost into its worker bucket.
+	if len(rep.Models) != 3 {
+		t.Fatalf("24h models count = %d, want 3 (got %+v)", len(rep.Models), rep.Models)
+	}
+	gotModelIDs := []string{
+		rep.Models[0].Provider + "/" + rep.Models[0].Model,
+		rep.Models[1].Provider + "/" + rep.Models[1].Model,
+		rep.Models[2].Provider + "/" + rep.Models[2].Model,
+	}
+	wantModelIDs := []string{"agy/gemini-4-neon", "codex/gpt-6.3-astra", "devin/swe-2.1"}
+	if !reflect.DeepEqual(gotModelIDs, wantModelIDs) {
+		t.Fatalf("24h models = %v, want %v", gotModelIDs, wantModelIDs)
+	}
+	agy := rep.Models[0]
+	if agy.Worker.TotalRuns != 4 || agy.Worker.KnownTokenRuns != 1 || agy.Worker.KnownCostRuns != 1 {
+		t.Fatalf("agy worker runs/known = (%d, %d, %d), want (4, 1, 1) excluding tl_run",
+			agy.Worker.TotalRuns, agy.Worker.KnownTokenRuns, agy.Worker.KnownCostRuns)
+	}
+	assertInt64Ptr(t, "agy.worker.tokens_in", agy.Worker.TokensIn, 1000)
+	assertInt64Ptr(t, "agy.worker.tokens_out", agy.Worker.TokensOut, 250)
+	assertInt64Ptr(t, "agy.worker.cost_micro", agy.Worker.CostMicro, 4000)
+
+	var modelRuns, modelKnownTok, modelKnownCost int
+	var modelTokIn, modelTokOut, modelCost int64
+	for _, m := range rep.Models {
+		modelRuns += m.Worker.TotalRuns + m.Critic.TotalRuns + m.SpecCritic.TotalRuns + m.Arbiter.TotalRuns
+		modelKnownTok += m.Worker.KnownTokenRuns + m.Critic.KnownTokenRuns + m.SpecCritic.KnownTokenRuns + m.Arbiter.KnownTokenRuns
+		modelKnownCost += m.Worker.KnownCostRuns + m.Critic.KnownCostRuns + m.SpecCritic.KnownCostRuns + m.Arbiter.KnownCostRuns
+		for _, p := range []*int64{m.Worker.TokensIn, m.Critic.TokensIn, m.SpecCritic.TokensIn, m.Arbiter.TokensIn} {
+			if p != nil {
+				modelTokIn += *p
+			}
+		}
+		for _, p := range []*int64{m.Worker.TokensOut, m.Critic.TokensOut, m.SpecCritic.TokensOut, m.Arbiter.TokensOut} {
+			if p != nil {
+				modelTokOut += *p
+			}
+		}
+		for _, p := range []*int64{m.Worker.CostMicro, m.Critic.CostMicro, m.SpecCritic.CostMicro, m.Arbiter.CostMicro} {
+			if p != nil {
+				modelCost += *p
+			}
+		}
+	}
+	if modelRuns != 8 || modelKnownTok != 2 || modelKnownCost != 2 || modelTokIn != 1400 || modelTokOut != 350 || modelCost != 4000 {
+		t.Fatalf("summed ModelRow totals = (runs=%d knownTok=%d knownCost=%d in=%d out=%d cost=%d), want (8, 2, 2, 1400, 350, 4000)",
+			modelRuns, modelKnownTok, modelKnownCost, modelTokIn, modelTokOut, modelCost)
 	}
 	// 24h unattributed: T_TL = 1; attributed: T_ACC, T_INT, T_DUAL_W, T_PUB_IN, T_PUB_OLD = 5.
 	if rep.Summary.Unattributed != 1 || rep.Summary.AttributedTerminal != 5 {
@@ -1242,5 +1327,235 @@ func TestGoldenJSONOutput(t *testing.T) {
 }`
 	if string(gotBytes) != wantJSON {
 		t.Fatalf("golden JSON mismatch:\n--- GOT ---\n%s\n--- WANT ---\n%s", string(gotBytes), wantJSON)
+	}
+}
+
+func TestFirstPassAuthorshipRequiresVerdictDone(t *testing.T) {
+	atMs := int64(1_790_000_000_000)
+	st := book.State{
+		Tasks: map[string]book.Task{
+			// T_B_DONE: earlier Status="ok" runs with Verdict!="DONE" by model A must be ignored;
+			// later Status="ok" + Verdict="DONE" run by model B receives authorship.
+			"T_B_DONE": {ID: "T_B_DONE", Project: "p1", Role: "worker", Status: "done", Rework: 0},
+			// T_UNATTR_FAIL: only Status="ok" + Verdict="ERROR" worker run -> unattributed.
+			"T_UNATTR_FAIL": {ID: "T_UNATTR_FAIL", Project: "p1", Role: "worker", Status: "failed", Rework: 0},
+			// T_UNATTR_DONE: only Status="ok" + Verdict="" worker run -> unattributed.
+			"T_UNATTR_DONE": {ID: "T_UNATTR_DONE", Project: "p1", Role: "worker", Status: "done", Rework: 0},
+		},
+		Runs: map[string]book.Run{
+			"r_a_err": {
+				ID: "r_a_err", Task: "T_B_DONE", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "ERROR", Start: atMs - 9000, End: atMs - 8000,
+			},
+			"r_a_empty": {
+				ID: "r_a_empty", Task: "T_B_DONE", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "", Start: atMs - 7500, End: atMs - 7000,
+			},
+			"r_b_done": {
+				ID: "r_b_done", Task: "T_B_DONE", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+				Status: "ok", Verdict: "DONE", Start: atMs - 6000, End: atMs - 5000,
+			},
+			"r_only_ok_err": {
+				ID: "r_only_ok_err", Task: "T_UNATTR_FAIL", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "ERROR", Start: atMs - 4500, End: atMs - 4000,
+			},
+			"r_only_ok_empty": {
+				ID: "r_only_ok_empty", Task: "T_UNATTR_DONE", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Status: "ok", Verdict: "", Start: atMs - 3500, End: atMs - 3000,
+			},
+		},
+		Changes: []book.Transition{
+			{ID: "T_B_DONE", Status: "done", At: atMs - 4900},
+			{ID: "T_UNATTR_FAIL", Status: "failed", At: atMs - 3900},
+			{ID: "T_UNATTR_DONE", Status: "done", At: atMs - 2900},
+		},
+	}
+
+	rep, err := Compute(st, Window24h, atMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Summary.AttributedTerminal != 1 || rep.Summary.Unattributed != 2 {
+		t.Fatalf("summary attributed/unattributed = (%d, %d), want (1, 2)",
+			rep.Summary.AttributedTerminal, rep.Summary.Unattributed)
+	}
+	if rep.Summary.DoneFirstPass != 1 || rep.Summary.FailedWithoutRework != 0 || rep.Summary.Reworked != 0 || rep.Summary.Stopped != 0 {
+		t.Fatalf("summary outcomes = %+v, want only T_B_DONE done_first_pass=1", rep.Summary)
+	}
+	assertFloatPtr(t, "summary.first_pass_rate", rep.Summary.FirstPassRate, 1.0)
+	if rep.Summary.TotalRuns != 5 {
+		t.Fatalf("summary.total_runs = %d, want 5", rep.Summary.TotalRuns)
+	}
+
+	if len(rep.Models) != 2 {
+		t.Fatalf("got %d models, want 2 (%+v)", len(rep.Models), rep.Models)
+	}
+	// Model B (agy/gemini-4-neon) gets authorship of T_B_DONE.
+	modelB := rep.Models[0]
+	if modelB.Provider != "agy" || modelB.Model != "gemini-4-neon" {
+		t.Fatalf("unexpected model[0]: %+v", modelB)
+	}
+	if modelB.Worker.AttributedTerminal != 1 || modelB.Worker.DoneFirstPass != 1 || modelB.Worker.TotalRuns != 1 {
+		t.Fatalf("model B worker = %+v, want attributed=1 done_first_pass=1 total_runs=1", modelB.Worker)
+	}
+	assertFloatPtr(t, "modelB.first_pass_rate", modelB.Worker.FirstPassRate, 1.0)
+
+	// Model A (codex/gpt-6.3-astra) had only Status="ok" non-"DONE" runs -> 0 attributed terminal tasks.
+	modelA := rep.Models[1]
+	if modelA.Provider != "codex" || modelA.Model != "gpt-6.3-astra" {
+		t.Fatalf("unexpected model[1]: %+v", modelA)
+	}
+	if modelA.Worker.AttributedTerminal != 0 || modelA.Worker.DoneFirstPass != 0 || modelA.Worker.FailedWithoutRework != 0 || modelA.Worker.TotalRuns != 4 {
+		t.Fatalf("model A worker = %+v, want attributed=0 total_runs=4", modelA.Worker)
+	}
+	assertFloatNil(t, "modelA.first_pass_rate", modelA.Worker.FirstPassRate)
+	assertFloatNil(t, "modelA.failed_without_rework_rate", modelA.Worker.FailedWithoutReworkRate)
+}
+
+func TestWindowFlagAndCLI(t *testing.T) {
+	// 1. Direct flag.Value contract: defaults to 7d, accepts single valid value,
+	// rejects invalid values and any repeated --window flag fail-closed.
+	var defWF WindowFlag
+	if defWF.String() != "7d" || defWF.Window() != Window7d || defWF.Err() != nil {
+		t.Fatalf("default WindowFlag = (str=%q win=%q err=%v), want (7d, 7d, nil)", defWF.String(), defWF.Window(), defWF.Err())
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantWin Window
+		wantErr error
+	}{
+		{"omitted_defaults_7d", nil, Window7d, nil},
+		{"single_24h", []string{"--window", "24h"}, Window24h, nil},
+		{"single_7d", []string{"--window", "7d"}, Window7d, nil},
+		{"single_30d", []string{"--window", "30d"}, Window30d, nil},
+		{"single_all", []string{"--window", "all"}, WindowAll, nil},
+		{"invalid_bogus", []string{"--window", "bogus"}, "", ErrInvalidWindow},
+		{"invalid_empty", []string{"--window="}, "", ErrInvalidWindow},
+		{"duplicate_bogus_then_valid", []string{"--window", "bogus", "--window", "7d"}, "", ErrInvalidWindow},
+		{"duplicate_valid_then_bogus", []string{"--window", "7d", "--window", "bogus"}, "", ErrInvalidWindow},
+		{"duplicate_distinct_valid", []string{"--window", "24h", "--window", "7d"}, "", ErrInvalidWindow},
+		{"duplicate_identical_valid", []string{"--window", "7d", "--window", "7d"}, "", ErrInvalidWindow},
+		{"duplicate_equals_syntax", []string{"--window=24h", "--window=all"}, "", ErrInvalidWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("scorecard", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			var wf WindowFlag
+			fs.Var(&wf, "window", "lookback window")
+			parseErr := fs.Parse(tc.args)
+			if tc.wantErr != nil {
+				if parseErr == nil {
+					t.Fatalf("args=%v: expected parse error, got nil (win=%q)", tc.args, wf.Window())
+				}
+				if !errors.Is(wf.Err(), tc.wantErr) {
+					t.Fatalf("args=%v: wf.Err()=%v, want %v", tc.args, wf.Err(), tc.wantErr)
+				}
+				return
+			}
+			if parseErr != nil || wf.Err() != nil {
+				t.Fatalf("args=%v: unexpected err parse=%v wf=%v", tc.args, parseErr, wf.Err())
+			}
+			if wf.Window() != tc.wantWin || wf.String() != string(tc.wantWin) {
+				t.Fatalf("args=%v: got win=%q str=%q, want %q", tc.args, wf.Window(), wf.String(), tc.wantWin)
+			}
+		})
+	}
+
+	// Direct Set calls after a failed first Set must also fail closed and never take the second value.
+	var directWF WindowFlag
+	if err := directWF.Set("bogus"); !errors.Is(err, ErrInvalidWindow) {
+		t.Fatalf("directWF.Set(bogus) = %v, want ErrInvalidWindow", err)
+	}
+	if err := directWF.Set("7d"); !errors.Is(err, ErrInvalidWindow) {
+		t.Fatalf("directWF.Set(7d) after bogus = %v, want ErrInvalidWindow", err)
+	}
+	if !errors.Is(directWF.Err(), ErrInvalidWindow) {
+		t.Fatalf("directWF.Err() = %v, want ErrInvalidWindow", directWF.Err())
+	}
+
+	// 2. End-to-end RunCLI verification against a real 0600 Book.
+	dir := filepath.Join(t.TempDir(), "priv")
+	dbPath := filepath.Join(dir, "book.db")
+	b, err := book.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowMs := time.Now().UTC().Truncate(time.Second).UnixMilli()
+	if err := b.Change(nowMs-5000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "df", Name: "Darkfactory", Rank: 1, Slots: 2})
+		x.Put(book.Task{ID: "T1", Project: "df", Role: "worker", Status: "done", Created: nowMs - 6000})
+		x.Put(book.Run{
+			ID: "w1", Task: "T1", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
+			Status: "ok", Verdict: "DONE", Start: nowMs - 5500, End: nowMs - 5100,
+			TokensKnown: true, TokensIn: 200, TokensOut: 50, CostKnown: true, CostMicro: 0,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+
+	// Repeated --window flags must fail closed with ErrInvalidWindow.
+	for _, badArgs := range [][]string{
+		{"--book", dbPath, "--window", "bogus", "--window", "7d"},
+		{"--book", dbPath, "--window", "24h", "--window", "7d"},
+		{"--book", dbPath, "--window", "7d", "--window", "7d"},
+		{"--book", dbPath, "--window", "bogus"},
+		{"--book", dbPath, "--window="},
+	} {
+		var buf bytes.Buffer
+		err := RunCLI(context.Background(), badArgs, "", &buf)
+		if !errors.Is(err, ErrInvalidWindow) {
+			t.Fatalf("RunCLI(%v) err = %v, want ErrInvalidWindow", badArgs, err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("RunCLI(%v) wrote output on error: %q", badArgs, buf.String())
+		}
+	}
+
+	// Unsupported flags (--write) and positional arguments fail closed with SCORECARD_FLAGS.
+	for _, badFlags := range [][]string{
+		{"--book", dbPath, "--write"},
+		{"--book", dbPath, "--window", "7d", "extra"},
+		{"--book", dbPath, "--window"},
+	} {
+		var buf bytes.Buffer
+		err := RunCLI(context.Background(), badFlags, "", &buf)
+		if err == nil || !strings.Contains(err.Error(), "SCORECARD_FLAGS") {
+			t.Fatalf("RunCLI(%v) err = %v, want SCORECARD_FLAGS", badFlags, err)
+		}
+	}
+
+	// Help banner succeeds cleanly.
+	var helpBuf bytes.Buffer
+	if err := RunCLI(context.Background(), []string{"--help"}, "", &helpBuf); err != nil {
+		t.Fatalf("RunCLI(--help) err = %v", err)
+	}
+	if !strings.Contains(helpBuf.String(), CLIUsage) {
+		t.Fatalf("help output %q missing usage %q", helpBuf.String(), CLIUsage)
+	}
+
+	// Omitted --window defaults to 7d and emits valid canonical JSON.
+	var jsonBuf bytes.Buffer
+	if err := RunCLI(context.Background(), []string{"--book", dbPath, "--json"}, "", &jsonBuf); err != nil {
+		t.Fatalf("RunCLI(--json) err = %v", err)
+	}
+	var rep Report
+	if err := json.Unmarshal(jsonBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("decode CLI JSON: %v", err)
+	}
+	if rep.Window != Window7d || rep.Summary.TotalRuns != 1 || rep.Summary.AttributedTerminal != 1 {
+		t.Fatalf("unexpected CLI JSON report: %+v", rep)
+	}
+
+	// Text mode with explicit valid --window=24h succeeds cleanly.
+	var textBuf bytes.Buffer
+	if err := RunCLI(context.Background(), []string{"--book", dbPath, "--window", "24h"}, "", &textBuf); err != nil {
+		t.Fatalf("RunCLI(text 24h) err = %v", err)
+	}
+	if !strings.Contains(textBuf.String(), "window=24h") || !strings.Contains(textBuf.String(), "agy/gemini-4-neon") {
+		t.Fatalf("unexpected CLI text output:\n%s", textBuf.String())
 	}
 }

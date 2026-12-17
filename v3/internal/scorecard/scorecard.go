@@ -323,7 +323,9 @@ func isTerminalStatus(status string) bool {
 	return status == "done" || status == "failed" || status == "stopped"
 }
 
-func isScorecardRole(role string) bool {
+// isModelRowRole reports whether role belongs in per-model ModelRow buckets.
+// WindowSummary aggregates all completed runs in [from_ms, at_ms] regardless of role.
+func isModelRowRole(role string) bool {
 	switch role {
 	case "worker", "critic", "spec_critic", "arbiter":
 		return true
@@ -439,14 +441,11 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 	}
 
 	for _, r := range state.Runs {
-		if !isScorecardRole(r.Role) {
-			continue
-		}
 		if r.End <= 0 || r.End < fromMs || r.End > atMs {
 			continue
 		}
 		sumTel.add(r)
-		if !buildModels || (r.Provider == "" && r.Model == "") {
+		if !buildModels || !isModelRowRole(r.Role) || (r.Provider == "" && r.Model == "") {
 			continue
 		}
 		acc := getModel(modelKey{
