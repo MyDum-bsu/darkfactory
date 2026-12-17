@@ -3153,6 +3153,158 @@ print("STAGED_AUTH=" + json.dumps(auth, sort_keys=True))
 			}
 		})
 	})
+
+	// 11. Replacement of auth.json.lock (rmdir + mkdir) during the HTTP refresh callback is
+	//     detected via the open O_DIRECTORY fd (inode pinned while open, fstat.st_nlink drops to 0);
+	//     pi-codex fails closed (exit 2) without writing host auth.json and without removing or
+	//     touching the replacement auth.json.lock.
+	t.Run("proper_lockfile_replaced_during_refresh_fails_closed_without_clobber", func(t *testing.T) {
+		hostAgentDir := filepath.Join(rootDir, "oauth-proper-lock-replaced")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		authPath := filepath.Join(hostAgentDir, "auth.json")
+		lockDir := authPath + ".lock"
+		writeAuthJSON(t, authPath, map[string]any{
+			"openai": map[string]any{
+				"type":     "oauth",
+				"access":   oldAccessVal,
+				"refresh":  oldRefreshVal,
+				"clientId": clientIDVal,
+				"expires":  time.Now().Add(-10 * time.Minute).UnixMilli(),
+			},
+			"anthropic": map[string]any{
+				"type": "api_key",
+				"key":  "anth-keep-on-lock-loss",
+			},
+		})
+		beforeHash := sha256File(t, authPath)
+
+		var (
+			hits       atomic.Int32
+			mu         sync.Mutex
+			handlerErr string
+			origSys    *syscall.Stat_t
+			replSys    *syscall.Stat_t
+			replMtime  time.Time
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+
+			origInfo, err := os.Lstat(lockDir)
+			if err != nil {
+				handlerErr = "expected auth.json.lock during refresh callback: " + err.Error()
+			} else if !origInfo.IsDir() {
+				handlerErr = "expected auth.json.lock to be a directory during refresh callback"
+			} else {
+				origSys = origInfo.Sys().(*syscall.Stat_t)
+
+				// Simulate another proper-lockfile holder removing & recreating auth.json.lock.
+				if err := os.Remove(lockDir); err != nil {
+					handlerErr = "failed to remove auth.json.lock in callback: " + err.Error()
+				} else if err := os.Mkdir(lockDir, 0700); err != nil {
+					handlerErr = "failed to recreate auth.json.lock in callback: " + err.Error()
+				} else {
+					sentinelTime := time.Now().Add(-2 * time.Second).Truncate(time.Second)
+					if err := os.Chtimes(lockDir, sentinelTime, sentinelTime); err != nil {
+						handlerErr = "failed to set sentinel mtime on replacement lock: " + err.Error()
+					} else if replInfo, err := os.Lstat(lockDir); err != nil {
+						handlerErr = "failed to lstat replacement auth.json.lock: " + err.Error()
+					} else {
+						replSys = replInfo.Sys().(*syscall.Stat_t)
+						replMtime = replInfo.ModTime()
+					}
+				}
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				accessTokKey:  freshAccessVal,
+				refreshTokKey: freshRefreshVal,
+				"scope":       oauthScopeStr,
+				"expires_in":  3600,
+			})
+		}))
+		defer srv.Close()
+
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--agent-dir", hostAgentDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + noopPi,
+			"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/oauth/token",
+		}
+		out, err := cmd.CombinedOutput()
+		assertExitCode(t, err, 2, out)
+
+		mu.Lock()
+		hErr := handlerErr
+		oSys := origSys
+		rSys := replSys
+		rMtime := replMtime
+		mu.Unlock()
+
+		if hErr != "" {
+			t.Fatalf("callback lock replacement setup failed: %s", hErr)
+		}
+		if oSys == nil || rSys == nil {
+			t.Fatalf("callback did not capture original and replacement lock stat info")
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("expected 1 HTTP refresh callback hit, got %d", got)
+		}
+		if rSys.Dev == oSys.Dev && rSys.Ino == oSys.Ino {
+			t.Fatalf("replacement auth.json.lock reused pinned inode (%d,%d) while lock_dir_fd should stay open", rSys.Dev, rSys.Ino)
+		}
+
+		outStr := string(out)
+		if !strings.Contains(outStr, "lost auth.json.lock ownership before persist") {
+			t.Fatalf("expected lost-ownership error on stderr, got:\n%s", outStr)
+		}
+		if strings.Contains(outStr, "Traceback") || strings.Contains(outStr, "SHOULD_NOT_RUN") {
+			t.Fatalf("unexpected traceback or pi launch on lock replacement:\n%s", outStr)
+		}
+		for _, forbidden := range []string{oldRefreshVal, oldAccessVal, freshAccessVal, freshRefreshVal} {
+			if strings.Contains(outStr, forbidden) {
+				t.Fatalf("stderr leaked credential %q:\n%s", forbidden, outStr)
+			}
+		}
+
+		// Host auth.json MUST remain untouched (no clobber after losing lock).
+		if got := sha256File(t, authPath); got != beforeHash {
+			t.Fatalf("host auth.json was written despite lost lock ownership: %s != %s", got, beforeHash)
+		}
+
+		// Replacement auth.json.lock MUST still exist with identical (dev, ino) and untouched mtime.
+		afterLockInfo, err := os.Lstat(lockDir)
+		if err != nil {
+			t.Fatalf("replacement auth.json.lock was removed by finally cleanup: %v", err)
+		}
+		if !afterLockInfo.IsDir() {
+			t.Fatalf("replacement auth.json.lock is no longer a directory: mode=%v", afterLockInfo.Mode())
+		}
+		afterSys := afterLockInfo.Sys().(*syscall.Stat_t)
+		if afterSys.Dev != rSys.Dev || afterSys.Ino != rSys.Ino {
+			t.Fatalf("replacement auth.json.lock identity changed: got (%d,%d), want (%d,%d)",
+				afterSys.Dev, afterSys.Ino, rSys.Dev, rSys.Ino)
+		}
+		if !afterLockInfo.ModTime().Equal(rMtime) {
+			t.Fatalf("replacement auth.json.lock mtime was mutated: got %v, want %v",
+				afterLockInfo.ModTime(), rMtime)
+		}
+		leftoverTmps, _ := filepath.Glob(filepath.Join(hostAgentDir, ".auth.json.tmp.*"))
+		if len(leftoverTmps) != 0 {
+			t.Fatalf("leftover auth temp files found after lost-lock abort: %v", leftoverTmps)
+		}
+	})
 }
 
 func jsonString(s string) string {

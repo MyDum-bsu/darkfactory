@@ -674,6 +674,7 @@ if [ -n "${SRC_AGENT_DIR}" ]; then
     exit 127
   fi
   python3 - "${SRC_AGENT_DIR}" "${STAGE_DIR}" "${TARGET_PROVIDER}" "${DRY_RUN}" "${OFFLINE}" <<'PYEOF'
+import errno
 import fcntl
 import http.client
 import json
@@ -903,39 +904,33 @@ def write_json_atomic_0600(dst_path, data):
     except OSError:
         pass
 
-def proper_lock_still_owned(lock_dir, lock_id):
+def proper_lock_still_owned(lock_dir, lock_dir_fd):
     try:
-        st = os.lstat(lock_dir)
+        fst = os.fstat(lock_dir_fd)
+        lst = os.lstat(lock_dir)
     except OSError:
         return False
-    return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == lock_id
+    return (
+        stat.S_ISDIR(fst.st_mode)
+        and fst.st_nlink > 0
+        and stat.S_ISDIR(lst.st_mode)
+        and (lst.st_dev, lst.st_ino) == (fst.st_dev, fst.st_ino)
+    )
 
-def touch_proper_lock(lock_dir, lock_id):
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(lock_dir, flags)
-    except OSError:
+def touch_proper_lock(lock_dir, lock_dir_fd):
+    if not proper_lock_still_owned(lock_dir, lock_dir_fd):
         return False
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != lock_id:
-            return False
-        os.utime(fd, None)
-        return True
+        os.utime(lock_dir_fd, None)
     except OSError:
         return False
-    finally:
-        os.close(fd)
+    return proper_lock_still_owned(lock_dir, lock_dir_fd)
 
-def start_proper_lock_heartbeat(lock_dir, lock_id):
+def start_proper_lock_heartbeat(lock_dir, lock_dir_fd):
     stop_event = threading.Event()
     def _beat():
         while not stop_event.wait(LOCK_TOUCH_INTERVAL_SEC):
-            if not touch_proper_lock(lock_dir, lock_id):
+            if not touch_proper_lock(lock_dir, lock_dir_fd):
                 break
     thread = threading.Thread(target=_beat, daemon=True)
     thread.start()
@@ -944,23 +939,12 @@ def start_proper_lock_heartbeat(lock_dir, lock_id):
 def acquire_proper_lock(lock_dir, timeout_sec):
     deadline = time.monotonic() + timeout_sec
     stale_recovered = False
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     while True:
+        created = False
         try:
             os.mkdir(lock_dir, 0o700)
-            try:
-                st = os.lstat(lock_dir)
-                if not stat.S_ISDIR(st.st_mode):
-                    sys.stderr.write(
-                        "pi-codex: openai oauth proper-lockfile path is not a directory\n"
-                    )
-                    sys.exit(2)
-                return (st.st_dev, st.st_ino)
-            except BaseException:
-                try:
-                    os.rmdir(lock_dir)
-                except OSError:
-                    pass
-                raise
+            created = True
         except FileExistsError:
             pass
         except OSError as e:
@@ -969,9 +953,52 @@ def acquire_proper_lock(lock_dir, timeout_sec):
             )
             sys.exit(2)
 
+        if created:
+            lock_dir_fd = None
+            try:
+                lock_dir_fd = os.open(lock_dir, open_flags)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(
+                        "pi-codex: openai oauth proper-lockfile path is not a directory\n"
+                    )
+                    sys.exit(2)
+                sys.stderr.write(
+                    f"pi-codex: openai oauth refresh failed to open auth.json.lock ({type(e).__name__})\n"
+                )
+                sys.exit(2)
+
+            if lock_dir_fd is not None:
+                try:
+                    if proper_lock_still_owned(lock_dir, lock_dir_fd):
+                        return lock_dir_fd
+                except BaseException:
+                    try:
+                        if proper_lock_still_owned(lock_dir, lock_dir_fd):
+                            os.rmdir(lock_dir)
+                    except OSError:
+                        pass
+                    os.close(lock_dir_fd)
+                    raise
+                os.close(lock_dir_fd)
+
+            if time.monotonic() >= deadline:
+                sys.stderr.write(
+                    "pi-codex: openai oauth refresh timed out waiting for auth.json.lock\n"
+                )
+                sys.exit(2)
+            continue
+
         try:
             lst = os.lstat(lock_dir)
         except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                sys.stderr.write(
+                    "pi-codex: openai oauth refresh timed out waiting for auth.json.lock\n"
+                )
+                sys.exit(2)
             continue
         except OSError as e:
             sys.stderr.write(
@@ -997,6 +1024,11 @@ def acquire_proper_lock(lock_dir, timeout_sec):
             try:
                 lst2 = os.lstat(lock_dir)
             except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    sys.stderr.write(
+                        "pi-codex: openai oauth refresh timed out waiting for auth.json.lock\n"
+                    )
+                    sys.exit(2)
                 continue
             except OSError as e:
                 sys.stderr.write(
@@ -1059,7 +1091,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
         )
         sys.exit(2)
 
-    proper_lock_id = None
+    proper_lock_fd = None
     hb_stop = None
     hb_thread = None
     try:
@@ -1080,8 +1112,9 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
             sys.exit(2)
 
         # Interoperate with Pi's proper-lockfile atomic directory lock (<real_auth_p>.lock).
-        proper_lock_id = acquire_proper_lock(proper_lock_dir, lock_timeout_sec)
-        hb_stop, hb_thread = start_proper_lock_heartbeat(proper_lock_dir, proper_lock_id)
+        # Hold an open O_DIRECTORY fd for the lock lifetime to pin the inode and detect unlink/replacement.
+        proper_lock_fd = acquire_proper_lock(proper_lock_dir, lock_timeout_sec)
+        hb_stop, hb_thread = start_proper_lock_heartbeat(proper_lock_dir, proper_lock_fd)
 
         # Double-check under both locks in case host pi or another pi-codex already refreshed.
         fresh_data = read_regular_json(real_auth_p, "auth.json")
@@ -1217,7 +1250,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
         updated_cred["scopes"] = scopes
         fresh_data["openai"] = updated_cred
 
-        if not touch_proper_lock(proper_lock_dir, proper_lock_id):
+        if not touch_proper_lock(proper_lock_dir, proper_lock_fd):
             sys.stderr.write(
                 "pi-codex: openai oauth refresh lost auth.json.lock ownership before persist\n"
             )
@@ -1237,11 +1270,18 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
             hb_stop.set()
         if hb_thread is not None:
             hb_thread.join(timeout=1.0)
-        if proper_lock_id is not None and proper_lock_still_owned(proper_lock_dir, proper_lock_id):
+        if proper_lock_fd is not None:
             try:
-                os.rmdir(proper_lock_dir)
-            except OSError:
-                pass
+                if proper_lock_still_owned(proper_lock_dir, proper_lock_fd):
+                    try:
+                        os.rmdir(proper_lock_dir)
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    os.close(proper_lock_fd)
+                except OSError:
+                    pass
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         except OSError:
