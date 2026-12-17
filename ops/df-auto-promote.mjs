@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const ALLOWLIST_REMOTE_RE = /^git@github\.com:MyDum-bsu\/([A-Za-z0-9._-]+)$/;
+const ALLOWLIST_REMOTE_RE = /^git@github\.com:amidrent\/([A-Za-z0-9._-]+)$/;
 const BLOCKED_REPOS = new Set(['moml-course', 'optimization', 'personal-intel']);
 const SAFE_GIT_TOKEN_RE = /^(?!-)[^\s\x00-\x1f\x7f]+$/;
 const INVALID_GIT_REF_CHARS_RE = /[~^:?*\[\\]/;

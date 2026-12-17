@@ -23,7 +23,7 @@ function createMockEnv(overrides = {}) {
     isAncestor: true,
     diffOut: 'diff --git a/a.js b/a.js\n+export const ok = true;\n',
     headBranch: 'main',
-    remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git',
+    remoteUrl: 'git@github.com:amidrent/darkfactory.git',
     remoteOk: true,
     checkoutOk: true,
     ffOk: true,
@@ -120,36 +120,37 @@ function createCatchupEnv(overrides = {}) {
   return createMockEnv({ oldSha: NEW_SHA, newSha: NEW_SHA, remoteSha: OLD_SHA, ...overrides });
 }
 
-test('isAllowlistedPushRemote enforces strict MyDum-bsu SSH allowlist and denylist', () => {
+test('isAllowlistedPushRemote enforces strict amidrent SSH allowlist and denylist', () => {
   for (const okUrl of [
-    'git@github.com:MyDum-bsu/darkfactory.git',
-    'git@github.com:MyDum-bsu/darkfactory',
-    'git@github.com:MyDum-bsu/my_app-2.0.git',
-    'git@github.com:MyDum-bsu/service.v1',
+    'git@github.com:amidrent/darkfactory.git',
+    'git@github.com:amidrent/darkfactory',
+    'git@github.com:amidrent/my_app-2.0.git',
+    'git@github.com:amidrent/service.v1',
   ]) {
     assert.equal(isAllowlistedPushRemote(okUrl), true, `expected allowlisted: ${okUrl}`);
   }
 
   for (const badUrl of [
-    'git@github.com:MyDum-bsu/moml-course.git',
-    'git@github.com:MyDum-bsu/moml-course',
-    'git@github.com:MyDum-bsu/MOML-COURSE.git',
-    'git@github.com:MyDum-bsu/moml-course.git.git',
-    'git@github.com:MyDum-bsu/optimization.git',
-    'git@github.com:MyDum-bsu/optimization',
-    'git@github.com:MyDum-bsu/Optimization.git',
-    'git@github.com:MyDum-bsu/personal-intel.git',
-    'git@github.com:MyDum-bsu/personal-intel',
-    'git@github.com:MyDum-bsu/PERSONAL-INTEL.git',
+    'git@github.com:amidrent/moml-course.git',
+    'git@github.com:amidrent/moml-course',
+    'git@github.com:amidrent/MOML-COURSE.git',
+    'git@github.com:amidrent/moml-course.git.git',
+    'git@github.com:amidrent/optimization.git',
+    'git@github.com:amidrent/optimization',
+    'git@github.com:amidrent/Optimization.git',
+    'git@github.com:amidrent/personal-intel.git',
+    'git@github.com:amidrent/personal-intel',
+    'git@github.com:amidrent/PERSONAL-INTEL.git',
     'git@github.com:smixs/iva-agent.git',
-    'git@github.com:mydum-bsu/darkfactory.git',
-    'https://github.com/MyDum-bsu/darkfactory.git',
-    'ssh://git@github.com/MyDum-bsu/darkfactory.git',
-    'git@github.com:MyDum-bsu/darkfactory/sub.git',
-    'git@github.com:MyDum-bsu/.git',
-    'git@github.com:MyDum-bsu/..',
-    'git@github.com:MyDum-bsu/darkfactory.git\n',
-    ' git@github.com:MyDum-bsu/darkfactory.git',
+    'git@github.com:AMIDRENT/darkfactory.git',
+    'git@github.com:MyDum-bsu/darkfactory.git',
+    'https://github.com/amidrent/darkfactory.git',
+    'ssh://git@github.com/amidrent/darkfactory.git',
+    'git@github.com:amidrent/darkfactory/sub.git',
+    'git@github.com:amidrent/.git',
+    'git@github.com:amidrent/..',
+    'git@github.com:amidrent/darkfactory.git\n',
+    ' git@github.com:amidrent/darkfactory.git',
     '',
     null,
     undefined,
@@ -527,7 +528,7 @@ test('promoteProject fails closed on busy-check, git status, ref, tool, or git d
 });
 
 test('promoteProject dryRun previews cleanly and rejects disallowed remotes with zero mutations', async () => {
-  const cleanEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git' });
+  const cleanEnv = createMockEnv({ remoteUrl: 'git@github.com:amidrent/darkfactory.git' });
   const preview = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, { ...cleanEnv.deps, dryRun: true });
   assert.deepEqual(preview, { name: 'df', status: 'dry_run', oldSha: OLD_SHA, newSha: NEW_SHA, wouldPush: true, timestamp: FIXED_NOW() });
   assert.equal(cleanEnv.gitCalls.some(c => ['checkout', 'merge', 'reset', 'push'].includes(c.args[0])), false);
@@ -734,7 +735,7 @@ test('promoteProject catch-up fails closed on non-ff, secret scan, and non-allow
   assert.equal(JSON.stringify(secretRes).includes(secret), false);
   assert.equal(secretEnv.gitCalls.some(c => c.args[0] === 'push'), false);
 
-  const badRemoteEnv = createCatchupEnv({ remoteUrl: 'git@github.com:MyDum-bsu/personal-intel.git' });
+  const badRemoteEnv = createCatchupEnv({ remoteUrl: 'git@github.com:amidrent/personal-intel.git' });
   const badRemote = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, badRemoteEnv.deps);
   assert.deepEqual(badRemote, {
     name: 'df',
@@ -874,11 +875,11 @@ test('promoteProject rolls back exact oldSha and invokes rollbackCmd on smoke or
 
 test('promoteProject blocks push on non-allowlisted remote and multi-pushurl bypass', async () => {
   for (const remoteUrl of [
-    'git@github.com:MyDum-bsu/moml-course.git',
-    'git@github.com:MyDum-bsu/optimization.git',
-    'git@github.com:MyDum-bsu/personal-intel.git',
+    'git@github.com:amidrent/moml-course.git',
+    'git@github.com:amidrent/optimization.git',
+    'git@github.com:amidrent/personal-intel.git',
     'git@github.com:smixs/iva-agent.git',
-    'git@github.com:MyDum-bsu/darkfactory.git\ngit@github.com:smixs/iva-agent.git',
+    'git@github.com:amidrent/darkfactory.git\ngit@github.com:smixs/iva-agent.git',
   ]) {
     const { deps, gitCalls } = createMockEnv({ remoteUrl });
     const res = await promoteProject({ name: 'df', repoDir: '/repo', pushRemote: 'origin', pushAllowed: true }, deps);
@@ -893,8 +894,8 @@ test('promoteProject blocks push on non-allowlisted remote and multi-pushurl byp
   }
 });
 
-test('promoteProject pushes to allowlisted MyDum-bsu remote and reports push_failed on push error', async () => {
-  const okEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git' });
+test('promoteProject pushes to allowlisted amidrent remote and reports push_failed on push error', async () => {
+  const okEnv = createMockEnv({ remoteUrl: 'git@github.com:amidrent/darkfactory.git' });
   const res = await promoteProject({
     name: 'df',
     repoDir: '/repo',
@@ -912,7 +913,7 @@ test('promoteProject pushes to allowlisted MyDum-bsu remote and reports push_fai
   });
   assert.equal(okEnv.gitCalls.some(c => c.args[0] === 'push' && c.args[1] === 'origin' && c.args[2] === 'main'), true);
 
-  const failEnv = createMockEnv({ remoteUrl: 'git@github.com:MyDum-bsu/darkfactory.git', pushOk: false });
+  const failEnv = createMockEnv({ remoteUrl: 'git@github.com:amidrent/darkfactory.git', pushOk: false });
   const failRes = await promoteProject({ name: 'df', repoDir: '/repo', pushAllowed: true }, failEnv.deps);
   assert.equal(failRes.status, 'push_failed');
 });
