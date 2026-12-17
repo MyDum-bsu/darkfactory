@@ -77,61 +77,74 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
   - `v3/internal/runtime/core.go`
   - `v3/internal/runtime/submit.go`
   - `v3/internal/runtime/runtime_test.go`
+  - `v3/internal/runtime/cli_test.go`
+  - `v3/internal/runtime/persist_test.go`
   - `v3/internal/runtime/pi_runner_bwrap_test.go`
   - `v3/cmd/df3/controller.go`
   - `v3/cmd/df3/portfolio_test.go`
   - `v3/ops/cutover/fleet-prod.json`
   - `v3/ops/cutover/generate-fleet.sh`
   - `ops/bin/pi-runner`
-- **Requirements (closes `W15A-R2-01`, `W15A-R2-02`, `W15A-R2-03` env side, and `W15A-R3-01`):**
-  1. **Canonical Confined `ops/bin/pi-runner` (`--sandbox bwrap-ro`, `--sandbox bwrap-rw`, `--persistent`) & Confined Linked-Worktree Commit Handoff (`W15A-R3-01`):**
+- **Requirements (closes `W15A-R2-01`, `W15A-R2-02`, `W15A-R2-03` env side, `W15A-R3-01`, and `W15A-R4-01..05`):**
+  1. **Canonical Confined `ops/bin/pi-runner` (`--sandbox bwrap-ro`, `--sandbox bwrap-rw`, `--persistent`) & Confined Linked-Worktree Commit Handoff (`W15A-R3-01`, `W15A-R4-01..03`):**
      - Create `ops/bin/pi-runner` (mode `0755`) as the canonical Pi sandbox wrapper (feature-parity successor to `ops/bin/pi-codex` with `pi-runner` usage/version/error prefix; `ops/bin/pi-codex` stays untouched in this batch).
      - Support `--sandbox bwrap-ro` (read-only worktree mount for Stage 3 / 5A / 5B reviews), `--sandbox bwrap-rw` (OS-level `bwrap` workspace-write isolation for workers), and `--persistent` flag forwarding to `pi` (explicitly rejecting `--persistent` combined with `--sandbox read-only` or `--sandbox bwrap-ro`).
-     - **Confined Linked-Worktree Git Isolation & Handoff (`W15A-R3-01`):**
-       - Inside `ops/bin/pi-runner --sandbox bwrap-rw`: NEVER mount the host shared `.git` directory (`$COMMON_GIT`), host `$COMMON_GIT/refs`, host `$COMMON_GIT/objects`, host `$COMMON_GIT/hooks`, host `$COMMON_GIT/config`, or sibling worktrees writable! Mount `$COMMON_GIT` strictly `--ro-bind`.
+     - **Confined Linked-Worktree Git Isolation & Reflog Safety (`W15A-R3-01` & `W15A-R4-02`):**
+       - Inside `ops/bin/pi-runner --sandbox bwrap-rw`: NEVER mount the host shared `.git` directory (`$COMMON_GIT`), host `$COMMON_GIT/refs`, host `$COMMON_GIT/logs`, host `$COMMON_GIT/objects`, host `$COMMON_GIT/hooks`, host `$COMMON_GIT/config`, or sibling worktrees writable! Mount `$COMMON_GIT` strictly `--ro-bind`.
        - For a linked worktree (`<cwd>/.git` file pointing to `gitdir: $WT_GITDIR` under `$COMMON_GIT/worktrees/<wt>`), create a per-run `0700` staging area under `$STAGE_DIR/git`:
-         - Seed `$STAGE_WT` with copies of `$WT_GITDIR/{HEAD,index,commondir,gitdir}` and mount `--bind "$STAGE_WT" "$WT_GITDIR"`.
-         - Seed `$STAGE_REFS` with ONLY the base ref and this worktree's checked-out branch ref (`refs/heads/<wt_branch>`) copied from host `$COMMON_GIT/refs` (or `packed-refs`) and mount `--bind "$STAGE_REFS" "$COMMON_GIT/refs"` — so inside `bwrap-rw` ONLY the private staged copy is writable, while host `refs/heads/main` and ALL host sibling `refs/heads/df3/*` remain 100% read-only/untouched on the host!
-         - Create empty `$STAGE_OBJS`, export `GIT_OBJECT_DIRECTORY="$STAGE_OBJS"`, `GIT_ALTERNATE_OBJECT_DIRECTORIES="$COMMON_GIT/objects"`, and `DF3_CONFINED_GIT=1` so `git add`, `git status`, and `git commit` succeed natively inside `bwrap-rw` without touching any host Git metadata!
-         - Also mount `$CWD_DIR` `--bind` (writable), host `pi-persistent` package dir `--ro-bind`, host `AGENT_CATALOG_ROOT` `--ro-bind`, isolated tmp `$HOME` with staged `.pi/agent` + `.agents/skills`, and AF_UNIX `DF3_RUN_RECEIPT` parent `--bind`.
-       - In `v3/internal/runtime/submit.go`:
-         - Add optional `Bundle []byte` field to `Submission`.
-         - In `Send(...)`, when `v.Command == "submit"` and `os.Getenv("DF3_CONFINED_GIT") == "1"` and `len(v.Bundle) == 0`: run `git -C <v.Dir> bundle create <tmp> HEAD` (or `<base>..HEAD` when `DF3_BASE_SHA` is set, bounded `<= 2 MiB` inside the existing `3 MiB` HMAC envelope; fail closed `BUNDLE_TOO_LARGE` if exceeded) and attach its bytes to `v.Bundle`.
-         - On the host inside `mailbox.listen`, BEFORE `t.Job.validate(v)`: when `v.Command == "submit"` and `len(v.Bundle) > 0` and `!t.Job.ReadOnly` and `t.Job.Role == "worker"`, write `v.Bundle` to a host `0600` temp file (`defer os.Remove`), verify via `git bundle verify` and `git bundle list-heads` that the bundle's `HEAD` matches `v.SHA`, fetch ONLY that commit into a temporary ref `refs/df3-handoff/<runID>`, verify `git merge-base --is-ancestor <t.Job.SHA> <v.SHA>` (strict descendant, rejecting rewrites), CAS-advance ONLY `refs/heads/<t.Job.Branch>` (`git update-ref refs/heads/<t.Job.Branch> <v.SHA> <t.Job.SHA>`), delete the temporary ref, and refresh the host worktree index (`git -C <t.Job.Tree> reset --mixed <v.SHA>`), THEN run unchanged `t.Job.validate(v)` (`checkHead`, `DIRTY_TREE`, `BRANCH_CHANGED`, `BASE_MOVED`, `ScopeFence`, `Hygiene`).
-         - Export `DF3_BASE_SHA = j.SHA` in `core.go` `launchEnv` so `Send` bundles only the delta `j.SHA..HEAD` cleanly.
-  2. **Unified Confinement-Preserving `pi-persistent` Routing in `dfc` (`persist.go`, `cli.go`, `core.go`, `controller.go`, `fleet-prod.json`, `generate-fleet.sh`) (closes `W15A-R2-01` & `W15A-R2-02`):**
+         - Seed `$STAGE_WT` with copies of `$WT_GITDIR/{HEAD,index,commondir,gitdir}` (and `logs/HEAD` if present) and mount `--bind "$STAGE_WT" "$WT_GITDIR"`.
+         - Seed `$STAGE_REFS` with ONLY the base ref and this worktree's checked-out branch ref (`refs/heads/<wt_branch>`) copied from host `$COMMON_GIT/refs` (or `packed-refs`) and mount `--bind "$STAGE_REFS" "$COMMON_GIT/refs"`.
+         - Seed `$STAGE_LOGS` (copying ONLY `$COMMON_GIT/logs/refs/heads/<wt_branch>` if present, creating empty parent dirs) and mount `--bind "$STAGE_LOGS" "$COMMON_GIT/logs"` — so `git commit` with `core.logAllRefUpdates=true` succeeds natively inside `bwrap-rw` while host `$COMMON_GIT/logs`, host `refs/heads/main`, and ALL host sibling `refs/heads/df3/*` remain 100% read-only/untouched on the host!
+         - Create empty `$STAGE_OBJS`, export `GIT_OBJECT_DIRECTORY="$STAGE_OBJS"`, `GIT_ALTERNATE_OBJECT_DIRECTORIES="$COMMON_GIT/objects"`, and `DF3_CONFINED_GIT=1`.
+         - Mount `$CWD_DIR` `--bind` (writable), host `pi-persistent` package dir `--ro-bind`, host `AGENT_CATALOG_ROOT` `--ro-bind`, isolated tmp `$HOME` with staged `.pi/agent` + `.agents/skills`, and **STRICTLY bind ONLY the assigned receipt socket file (`--bind "$DF3_RUN_RECEIPT" "$DF3_RUN_RECEIPT"`, matching `ops/bin/pi-codex:1537-1539`) — NEVER bind the shared parent `terminalroot` directory (`W15A-R4-02`)!**
+       - **Retry-Safe HMAC Bundle Commit Handoff & Exact Wire Bounds (`W15A-R4-01` & `W15A-R4-03`):**
+         - Define `MaxConfinedBundleBytes = 1 << 20` (`1,048,576` bytes raw) and raise `mailbox.listen` request `io.LimitReader` from `3<<20` to `4<<20` (`4,194,304` bytes) so double-base64 JSON encoding of a full `1 MiB` raw bundle (`~1.78 MiB` wire) fits with `>2×` headroom while rejecting `1 MiB + 1` bytes fail-closed with `BUNDLE_TOO_LARGE` on BOTH `Send` and `mailbox.listen`!
+         - In `v3/internal/runtime/submit.go`:
+           - Add optional `Bundle []byte` field to `Submission`.
+           - In `Send(...)`, when `v.Command == "submit"` and `os.Getenv("DF3_CONFINED_GIT") == "1"` and `len(v.Bundle) == 0`: build `git -C <v.Dir> bundle create <tmp> <base>..HEAD` (using `DF3_BASE_SHA`, falling back to `HEAD` only if unset), verify `len(bundle) <= MaxConfinedBundleBytes` (else return fault `BUNDLE_TOO_LARGE`), attach `v.Bundle`, and remove `<tmp>`.
+           - On the host inside `mailbox.listen`, BEFORE mutating ANY host Git ref/index (`W15A-R4-01`):
+             1. First validate `v.Run == t.Job.ID`, `v.Dir == t.Job.Tree`, `v.Command == "submit"`, `t.Job.Role == "worker"`, `!t.Job.ReadOnly`, `len(v.Bundle) <= MaxConfinedBundleBytes`, `objectID.MatchString(v.SHA)`, and non-empty allowed `v.Evidence` (`ModelsAllowed`). If ANY check fails, reject immediately with ZERO host ref/index mutation so the worker can retry cleanly in the same lease!
+             2. Next unpack/verify `v.Bundle` on host into a temporary `0600` file (`defer os.Remove`): verify via `git -C <t.Job.Tree> bundle verify` and `git bundle list-heads` that the bundle's `HEAD` matches `v.SHA`, fetch ONLY that commit into private temp ref `refs/df3-handoff/<runID>` (`defer` deleting it on every exit path!), verify `git merge-base --is-ancestor <t.Job.SHA> <v.SHA>` (strict descendant, rejecting rewrites), and verify `t.Job.Branch != ""` matches `git -C <t.Job.Tree> symbolic-ref --quiet HEAD == "refs/heads/"+t.Job.Branch`.
+             3. Atomically CAS-advance ONLY `refs/heads/<t.Job.Branch>` (`git update-ref refs/heads/<t.Job.Branch> <v.SHA> <t.Job.SHA>`) and sync host worktree index (`git -C <t.Job.Tree> reset --mixed <v.SHA>`), then run `t.Job.validate(v)` and `Atomic(path+".pending", data)`. If `t.Job.validate(v)` or `Atomic(.pending)` fails for ANY reason, immediately restore `refs/heads/<t.Job.Branch>` back to `t.Job.SHA` and run `git -C <t.Job.Tree> reset --mixed <t.Job.SHA>` so the host repo remains completely clean and retryable in the same lease!
+         - Export `DF3_BASE_SHA = j.SHA` in `core.go` `launchEnv`.
+  2. **Unified Confinement-Preserving `pi-persistent` Routing in `dfc` (`persist.go`, `cli.go`, `core.go`, `controller.go`, `fleet-prod.json`, `generate-fleet.sh`) (closes `W15A-R2-01`, `W15A-R2-02`, `W15A-R4-04`, `W15A-R4-05`):**
      - Add `CodexBackendPiPersistent = "pi-persistent"` to `ValidCodexBackend` and `VALID_CODEX_BACKENDS` in `generate-fleet.sh`, and `CodexModePiPersistent = "pi-persistent"`, `CodexModePiRunner = "pi-runner"`.
      - Add `PiRunnerBin` (`yaml:"pi_runner_bin"`, `pi_runner_bin_rel: ".agents/bin/pi-runner"`) and `ResolvePiRunnerBin(primary, legacy string) (string, bool)` preferring `primary` -> `legacy` (`PiCodexBin`) -> `pi-runner` -> `pi-codex`.
      - **Single Unified Eligibility Rule (`shouldUsePiPersistent(j Job) bool` — used identically by BOTH `case "pi":` AND `case "codex":`):**
        - Returns `true` **IFF** `j.Role == "worker"` AND `!j.ReadOnly` AND `j.Profile != book.ProfileQuick` AND (`j.Effort == "persistent"` OR `j.Profile == book.ProfileFeature` OR `j.Profile == book.ProfileResearch` OR `j.Profile == book.ProfileHardened`).
        - `j.Profile == book.ProfileQuick` **ALWAYS** returns `false` (regardless of `j.Effort`, including `Effort == "persistent"`!).
        - Read-only roles (`critic`, `spec_critic`, `teamlead`, `arbiter`) **ALWAYS** return `false`.
-     - **Exact 4-Case Route Matrix (no conflicts, strict confinement):**
-       1. **Hardened Worker (`ProfileHardened`) without `ExternalSandbox`:** ALWAYS retains native `codex --sandbox workspace-write`; explicit `codex_backend: "pi-persistent"` fails closed (`book.ErrDenied`, matching `generate-fleet.sh:303`).
-       2. **Heavy/Feature/Research Worker (`shouldUsePiPersistent(j) == true`, non-hardened, under `provider: "pi"` OR `provider: "codex"` with `codex_backend: "pi-persistent"`):**
-          - If `cfg.ExternalSandbox == true`: launches interactive `pi --model openai/gpt-6.3-astra-persistent --persistent --thinking high -- <prompt>` (or physical model for non-OpenAI Pi seats), `launchMode = CodexModePiPersistent`.
-          - If `cfg.ExternalSandbox == false`: MUST resolve `ops/bin/pi-runner` via `ResolvePiRunnerBin` and launch `<piRunnerBin> --model openai/gpt-6.3-astra-persistent --persistent --thinking high --cwd <j.Tree> --sandbox bwrap-rw --interactive -- <prompt>` (`launchMode = CodexModePiPersistent`); if `pi-runner` is unavailable, FAIL CLOSED (`book.ErrDenied` — NEVER silently downgrade to unconfined plain `pi`!).
+     - **Exact 4-Case Route Matrix (no conflicts, strict confinement, `persist_test.go` & `cli_test.go` aligned):**
+       1. **Hardened Worker (`ProfileHardened`) WITHOUT `ExternalSandbox` (`!cfg.ExternalSandbox`):** ALWAYS retains native `codex --sandbox workspace-write`; explicit `codex_backend: "pi-persistent"` fails closed (`book.ErrDenied`, matching `generate-fleet.sh:303`).
+       2. **Persistent-Eligible Worker (`shouldUsePiPersistent(j) == true`, under `provider: "pi"` OR `provider: "codex"` with `codex_backend: "pi-persistent"`):**
+          - **With `cfg.ExternalSandbox == true` (INCLUDES `ProfileHardened`, `ProfileFeature`, and `ProfileResearch` — closes `W15A-R4-05`!):** launches interactive `pi --model openai/gpt-6.3-astra-persistent --persistent --thinking high -- <prompt>` (or physical model for non-OpenAI Pi seats), `launchMode = CodexModePiPersistent`.
+          - **With `cfg.ExternalSandbox == false` (non-hardened `ProfileFeature` / `ProfileResearch` only; `ProfileHardened` is governed by Case 1):** MUST resolve `ops/bin/pi-runner` via `ResolvePiRunnerBin` and launch `<piRunnerBin> --model openai/gpt-6.3-astra-persistent --persistent --thinking high --cwd <j.Tree> --sandbox bwrap-rw --interactive -- <prompt>` (`launchMode = CodexModePiPersistent`); if `pi-runner` is unavailable, FAIL CLOSED (`book.ErrDenied` — NEVER silently downgrade to unconfined plain `pi`!).
        3. **Quick Worker (`j.Role == "worker"`, `j.Profile == book.ProfileQuick`, so `shouldUsePiPersistent(j) == false`):** writable, non-persistent route:
-          - Under `case "codex"` (`codex_backend: "pi-persistent"` or `"auto"`): launches native writable `codex --sandbox workspace-write` (when `!cfg.ExternalSandbox`) or `pi-runner`/`pi` non-persistent (when `cfg.ExternalSandbox`), NEVER `--persistent`, NEVER `bwrap-ro`!
+          - Under `case "codex"` (`codex_backend: "pi-persistent"` or `"auto"`): launches native writable `codex --sandbox workspace-write` (when `!cfg.ExternalSandbox`) or non-persistent `pi` (when `cfg.ExternalSandbox`), clamping native Codex `model_reasoning_effort` away from `"persistent"` (to `"high"`) and omitting `--enable goals` on `ProfileQuick`! NEVER uses `--persistent`, NEVER uses `bwrap-ro`!
           - Under `case "pi"`: launches non-persistent `pi --model <family>/<model> --thinking <effort>` without `--persistent`!
-       4. **Read-Only Reviewers (`critic`, `spec_critic`, `teamlead`, `arbiter`):** read-only, non-persistent route via `pi-runner --sandbox bwrap-ro --interactive --tools read,grep,find,ls,bash` (zero `--persistent`, zero write access).
-       - Existing `codex`, `pi`, and `auto` policies remain 100% backward-compatible with all existing tests.
+       4. **Read-Only Reviewers (`critic`, `spec_critic`, `teamlead`, `arbiter`):** NEVER uses `--persistent`:
+          - Non-hardened read-only reviews under `pi-runner` use `--sandbox bwrap-ro --interactive --tools read,grep,find,ls,bash`.
+          - Legacy `ProfileHardened` read-only reviews (reachable only under `ExternalSandbox=true` per `persist_test.go:358-413`) retain `--sandbox read-only --tools read,grep,find,ls` without `--interactive`/`bash`, keeping 100% compatibility with `persist_test.go:358-413` (`W15A-R4-05`)!
+       - Existing `codex`, `pi`, and `auto` policies remain 100% backward-compatible with all existing tests (`cli_test.go` `TestDirectPTY` adapted to supply `PiRunnerBin` or `ExternalSandbox`/`ProfileQuick` while retaining all terminal binding assertions — closes `W15A-R4-04`!).
      - **Opt-In Fleet Activation (`W15A-R2-02`):**
        - Update `v3/ops/cutover/fleet-prod.json` and `v3/ops/cutover/generate-fleet.sh` to:
          1. Use canonical `bin_rel: ".local/bin/dfc"` and `pi_runner_bin_rel: ".agents/bin/pi-runner"` (emitting both `pi_runner_bin` and compat `pi_codex_bin`),
          2. Explicitly opt `darkfactory` (non-hardened `feature` project) into `"codex_backend": "pi-persistent"`, while keeping `hardened` projects (`hilbert-agent`, `personal-intel`) strictly `"codex"`.
      - **Worker Env Propagation (`W15A-R2-03` & `W15A-R3-01`):**
        - In `v3/internal/runtime/core.go` (`launchEnv`), export `DF3_BASE_SHA = j.SHA` and, when host `$HOME/.local/share/agent-catalog` exists as a non-symlink directory, export `AGENT_CATALOG_ROOT=<host_home>/.local/share/agent-catalog`.
-  3. **Devin `"Model returned no response"` Auto-Nudge, `-race` Stabilization & Real Linked-Worktree `bwrap-rw` Test (`herdr.go`, `runtime_test.go`, `pi_runner_bwrap_test.go`):**
+  3. **Devin `"Model returned no response"` Auto-Nudge, `-race` Stabilization & Full Real `bwrap-rw` + Bundle Test Suite (`herdr.go`, `runtime_test.go`, `cli_test.go`, `persist_test.go`, `pi_runner_bwrap_test.go`):**
      - In `v3/internal/runtime/herdr.go`: detect `"Model returned no response"` on `t.Job.Seat.Provider == "devin"` screens using bounded count-deduped retries (max `3`, `2s` settle delay, resetting `last = time.Now()` after `hc send`).
-     - In `v3/internal/runtime/runtime_test.go`: stabilize `TestHerdrWaitDevinRateLimitAutoRetry` idle timeout from `80ms` to `400ms` (with proportional mock sleep `650ms`, preserving exact `1` `hc send` and `APPROVE` assertions) and add unit tests covering:
-       - Unified `shouldUsePiPersistent` across BOTH `pi` and `codex` providers, including BOTH `quick` + `effort="medium"` AND `quick` + `effort="persistent"` against the generated `darkfactory` fleet entry (proving writable non-persistent quick route vs confined `pi-persistent` feature worker vs read-only `bwrap-ro` critic!),
-       - `ProfileHardened` without `ExternalSandbox` retaining native `codex` / denying explicit `pi-persistent`,
+     - In `v3/internal/runtime/runtime_test.go` / `cli_test.go` / `persist_test.go`: stabilize `TestHerdrWaitDevinRateLimitAutoRetry` idle timeout from `80ms` to `400ms` (with proportional mock sleep `650ms`, preserving exact `1` `hc send` and `APPROVE` assertions) and add unit tests covering:
+       - Unified `shouldUsePiPersistent` across BOTH `pi` and `codex` providers, including BOTH `quick` + `effort="medium"` AND `quick` + `effort="persistent"` against the generated `darkfactory` fleet entry (proving non-persistent writable quick route omitting `persistent` & `--enable goals`!),
+       - `ProfileHardened` WITH `ExternalSandbox=true` + `codex_backend: "pi-persistent"` launching Pi Persistent, AND `ProfileHardened` WITHOUT `ExternalSandbox` retaining native `codex` / denying explicit `pi-persistent`,
        - Fail-closed `ErrDenied` when `pi-runner` missing on `!ExternalSandbox`,
-       - `launchEnv` exporting `AGENT_CATALOG_ROOT` and `DF3_BASE_SHA`,
-       - `ResolvePiRunnerBin` fallback,
-       - Devin `"Model returned no response"` bounded auto-nudge.
-     - In `v3/internal/runtime/pi_runner_bwrap_test.go` (`//go:build bwrap && linux`): execute a **real `ops/bin/pi-runner --sandbox bwrap-rw` linked-worktree edit, `git commit`, and `dfc submit` handoff** against a live `openMailbox` on a real linked Git worktree, proving: (a) worker commit lands on host `refs/heads/df3/T1` cleanly and passes `checkHead`, AND (b) host `refs/heads/main` and a sibling branch `refs/heads/df3/T999` remain 100% unmodified even if the sandboxed process attempts to overwrite them!
+       - `MaxConfinedBundleBytes` boundary test: exact `1 MiB` (`1,048,576` bytes) accepted and `1 MiB + 1` (`1,048,577` bytes) rejected with `BUNDLE_TOO_LARGE` on BOTH client `Send` and server `mailbox.listen`,
+       - Rejected submission (e.g. missing evidence with valid bundle) leaves host ref and worktree index untouched, followed by successful same-lease retry advancing ONLY `refs/heads/<branch>` while sibling refs stay untouched,
+       - `launchEnv` exporting `AGENT_CATALOG_ROOT` and `DF3_BASE_SHA`, `ResolvePiRunnerBin` fallback, and Devin `"Model returned no response"` bounded auto-nudge.
+     - In `v3/internal/runtime/pi_runner_bwrap_test.go` (`//go:build bwrap && linux`): execute a **real `ops/bin/pi-runner --sandbox bwrap-rw` linked-worktree test** with:
+       1. An existing host branch reflog (`core.logAllRefUpdates=true`) — verifying edit + `git commit` succeeds inside `bwrap-rw` while host branch reflog stays untouched until valid `dfc submit`,
+       2. Real `dfc submit` handoff advancing ONLY host `refs/heads/df3/T1` and passing `checkHead`, while host `refs/heads/main` and sibling `refs/heads/df3/T999` remain 100% unmodified even if the sandboxed process attempts to overwrite them,
+       3. Two concurrent mailboxes in the same shared `terminalroot` — verifying sandboxed run A can submit to its own socket while being unable to see or unlink run B's socket!
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... && go test -race -tags=bwrap -count=1 -run TestPiRunnerBwrapRW ./internal/runtime/...`.
 
 ### `W15-04` · Stage 3 `specreview` Hardening (`<= 32`-Char Herdr Name, `<project.Home>/.pi/agent` & `pi-runner`)
