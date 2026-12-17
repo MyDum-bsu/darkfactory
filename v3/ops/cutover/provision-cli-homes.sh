@@ -523,7 +523,7 @@ def try_open_rel_dir_nofollow(base_fd: int, parts: tuple[str, ...]) -> int | Non
             os.close(cur_fd)
             cur_fd = nxt_fd
             st = os.fstat(cur_fd)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022) != 0:
+            if not stat.S_ISDIR(st.st_mode) or is_untrusted_source_mode(cur_fd, st):
                 return None
         res = cur_fd
         cur_fd = -1
@@ -595,7 +595,7 @@ def resolve_verified_host_router(home_fd: int, home_dir: pathlib.Path, router: s
             return None
         try:
             sst = os.fstat(sfd)
-            if not stat.S_ISREG(sst.st_mode) or sst.st_uid != uid or (sst.st_mode & 0o022) != 0:
+            if not stat.S_ISREG(sst.st_mode) or is_untrusted_source_mode(sfd, sst):
                 return None
         finally:
             os.close(sfd)
