@@ -76,6 +76,7 @@ var terminalID = regexp.MustCompile("^t[0-9a-z]+$")
 type launch struct {
 	Machine, Dir, Tab, Root, Mode string
 	Argv                          []string
+	ConfinedGit                   bool `json:",omitempty"`
 	Created                       int64
 }
 
@@ -223,6 +224,9 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 				launchMode = piWrapperMode(piBin)
 				break
 			}
+			if !cfg.ExternalSandbox {
+				return nil, book.ErrDenied
+			}
 		}
 		quickEffort := effort
 		if j.Profile == book.ProfileQuick && j.Effort == "persistent" {
@@ -241,7 +245,12 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			argv = buildAgyInteractiveArgv(j, effort, prompt)
 		}
 	}
-	return &launch{Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree, Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv, Created: time.Now().UnixMilli()}, nil
+	return &launch{
+		Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree,
+		Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv,
+		ConfinedGit: launchMode == CodexModePiPersistent && !cfg.ExternalSandbox,
+		Created:     time.Now().UnixMilli(),
+	}, nil
 }
 
 // Labels belong to the native PTY in the initial run request. There is no

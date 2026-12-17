@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -201,7 +202,7 @@ func buildConfinedBundle(ctx context.Context, dir string) ([]byte, error) {
 		return nil, fault.New("DIRTY_TREE", "Unable to resolve HEAD in confined worktree")
 	}
 	if headSHA == baseSHA {
-		return nil, nil
+		return nil, fault.New("BUNDLE_REQUIRED", "Commit changes on top of the assigned base before submitting")
 	}
 	tmp, err := os.CreateTemp("", "df3-bundle-*.bundle")
 	if err != nil {
@@ -328,7 +329,9 @@ func verifyWorktreeGitDir(workTree, pinnedGitDir string) error {
 			return fault.New("GITDIR_TAMPERED", "Worktree .git pointer file is empty")
 		}
 		if !filepath.IsAbs(ptr) {
-			ptr = filepath.Join(workTree, ptr)
+			// Join would collapse link/.. before resolving the link, unlike Git
+			// and the kernel. Let EvalSymlinks walk the original components.
+			ptr = workTree + string(filepath.Separator) + ptr
 		}
 		candidate = ptr
 	} else {
@@ -342,28 +345,16 @@ func verifyWorktreeGitDir(workTree, pinnedGitDir string) error {
 }
 
 func bundleHeadSHA(listHeadsOutput string) (string, bool) {
-	var headSHA string
-	found := false
-	for _, line := range strings.Split(listHeadsOutput, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == "HEAD" && objectID.MatchString(fields[0]) {
-			if found {
-				return "", false
-			}
-			headSHA = fields[0]
-			found = true
-		}
+	sha, ref, ok := strings.Cut(strings.TrimSuffix(listHeadsOutput, "\n"), " ")
+	if !ok || ref != "HEAD" || !objectID.MatchString(sha) {
+		return "", false
 	}
-	return headSHA, found
+	return sha, true
 }
 
 type mailboxHooks struct {
 	afterCAS     func()
-	beforeCommit func()
+	beforeCommit func([]byte)
 	afterCommit  func()
 }
 
@@ -371,6 +362,7 @@ type mailbox struct {
 	*net.UnixListener
 	key          string
 	pinnedGitDir string
+	confinedGit  bool
 	hooks        mailboxHooks
 	accepted     chan Result
 	done         chan struct{}
@@ -402,6 +394,7 @@ func openMailboxWithHooks(ctx context.Context, root, path string, t ticket, hook
 		UnixListener: l,
 		key:          rand.Text() + rand.Text(),
 		pinnedGitDir: pinnedGitDir,
+		confinedGit:  t.Terminal != nil && t.Terminal.ConfinedGit,
 		hooks:        hooks,
 		accepted:     make(chan Result, 1),
 		done:         make(chan struct{}),
@@ -410,6 +403,105 @@ func openMailboxWithHooks(ctx context.Context, root, path string, t ticket, hook
 	return m, nil
 }
 func (m *mailbox) stop() { m.once.Do(func() { _ = m.Close(); <-m.done }) }
+
+// fetchConfinedBundle treats even a single advertised HEAD as untrusted: its
+// pack can contain arbitrary additional objects. Unpack only in quarantine,
+// then rebuild the reachable range for a local, single-ref fetch by the host.
+func (m *mailbox) fetchConfinedBundle(j Job, v Submission, tempRef string) error {
+	stage, err := os.MkdirTemp("", "df3-handoff-*")
+	if err != nil {
+		return fault.New("BUNDLE_STORAGE", "Unable to create private Git quarantine")
+	}
+	defer os.RemoveAll(stage)
+	raw := filepath.Join(stage, "incoming.bundle")
+	if err := os.WriteFile(raw, v.Bundle, 0600); err != nil {
+		return err
+	}
+	if _, err := GitPinned(m.pinnedGitDir, j.Tree, "bundle", "verify", raw); err != nil {
+		return fault.New("BUNDLE_INVALID", "Confined Git bundle failed verification against host repository")
+	}
+	heads, err := GitPinned(m.pinnedGitDir, j.Tree, "bundle", "list-heads", raw)
+	if sha, ok := bundleHeadSHA(heads); err != nil || !ok || sha != v.SHA {
+		return fault.New("BUNDLE_SHA_MISMATCH", "Confined Git bundle must advertise only the submitted HEAD")
+	}
+	objects, err := GitPinned(m.pinnedGitDir, j.Tree, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil || !filepath.IsAbs(objects) || strings.ContainsAny(objects, "\r\n") {
+		return fault.New("BUNDLE_STORAGE", "Cannot pin host alternate object directory")
+	}
+	gitDir := filepath.Join(stage, ".git")
+	quarantine := func(args ...string) (string, error) { return GitPinned(gitDir, stage, args...) }
+	if _, err := quarantine("init", "--quiet", "--template=", "-b", "candidate"); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "objects", "info", "alternates"), []byte(objects+"\n"), 0600); err != nil {
+		return err
+	}
+	// Give bundle prerequisites a reachable base without copying host refs.
+	if _, err := quarantine("update-ref", "HEAD", j.SHA); err != nil {
+		return err
+	}
+	if _, err := quarantine("-c", "transfer.fsckObjects=true", "bundle", "unbundle", raw); err != nil {
+		return fault.New("BUNDLE_UNBUNDLE", "Unable to unpack confined Git bundle in quarantine")
+	}
+	if kind, err := quarantine("cat-file", "-t", v.SHA); err != nil || kind != "commit" {
+		return fault.New("BUNDLE_INVALID", "Submitted HEAD must be a commit")
+	}
+	if _, err := quarantine("merge-base", "--is-ancestor", j.SHA, v.SHA); err != nil {
+		return err
+	}
+	if _, err := quarantine("update-ref", "HEAD", v.SHA, j.SHA); err != nil {
+		return err
+	}
+	verified := filepath.Join(stage, "verified.bundle")
+	if _, err := quarantine("bundle", "create", verified, j.SHA+"..HEAD"); err != nil {
+		return fault.New("BUNDLE_INVALID", "Unable to repack the verified commit range")
+	}
+	// Only this controller-generated file may cross the quarantine boundary.
+	_, err = GitPinned(m.pinnedGitDir, j.Tree, "-c", "protocol.file.allow=always", "-c", "fetch.fsckObjects=true",
+		"fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", verified, "HEAD:"+tempRef)
+	return err
+}
+
+// syncPinnedIndex holds Git's own HEAD and referent locks from verification
+// through index sync and publication. A process-local mutex or an unlocked
+// rev-parse would not serialize us against an independent git commit.
+func syncPinnedIndex(gitDir, tree, branchRef, sha string) (release func(), err error) {
+	// The lease may be cancelled during rollback. Keep the verify transaction
+	// alive until the caller explicitly releases it, not just until ctx.Done.
+	cmd := gitPinnedCommand(context.Background(), gitDir, tree, "update-ref", "--stdin")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		return nil, err
+	}
+	if err := startGit(cmd); err != nil {
+		return nil, err
+	}
+	release = func() {
+		_, _ = io.WriteString(in, "abort\n") // verify only; never write a ref
+		_ = in.Close()
+		_ = cmd.Wait()
+	}
+	reply := bufio.NewScanner(out)
+	_, err = fmt.Fprintf(in, "start\nverify HEAD %s\nprepare\n", sha)
+	if err != nil || !reply.Scan() || reply.Text() != "start: ok" || !reply.Scan() || reply.Text() != "prepare: ok" {
+		release()
+		return nil, fault.New("BRANCH_CHANGED", "HEAD moved or could not be locked before index sync")
+	}
+	if head, err := GitPinned(gitDir, tree, "symbolic-ref", "--quiet", "HEAD"); err != nil || head != branchRef {
+		release()
+		return nil, fault.New("BRANCH_CHANGED", "Return to the assigned df3 task branch")
+	}
+	if _, err := GitPinned(gitDir, tree, "read-tree", "--reset", sha); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
 
 func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path string, v Submission) (result Result, committed bool, err error) {
 	// Step 1: Pre-validate binding, role, bundle size, SHA, evidence, and canonical .git pointer before touching any Git ref.
@@ -422,8 +514,14 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 	if len(v.Bundle) > MaxConfinedBundleBytes {
 		return Result{}, false, fault.New("BUNDLE_TOO_LARGE", "Confined Git bundle exceeds 1 MiB limit")
 	}
-	if !objectID.MatchString(v.SHA) {
+	if len(v.Bundle) == 0 {
+		return Result{}, false, fault.New("BUNDLE_REQUIRED", "Confined submissions require a Git bundle")
+	}
+	if !objectID.MatchString(v.SHA) || !objectID.MatchString(t.Job.SHA) {
 		return Result{}, false, fault.New("DIRTY_TREE", "Submit a valid 40-hex commit SHA")
+	}
+	if v.SHA == t.Job.SHA {
+		return Result{}, false, fault.New("GIT_ANCESTRY", "The candidate must strictly descend from the assigned commit")
 	}
 	ev := fault.Summary(v.Evidence, 1800)
 	if ev == "" || !ModelsAllowed(ev) {
@@ -433,51 +531,7 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 		return Result{}, false, err
 	}
 
-	// Step 2: Unpack and verify bundle strictly via GitPinned(pinnedGitDir, t.Job.Tree, ...).
-	tmpFile, err := os.CreateTemp("", "df3-handoff-*.bundle")
-	if err != nil {
-		return Result{}, false, fault.New("BUNDLE_STORAGE", "Unable to stage confined Git bundle on host")
-	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-	if err := tmpFile.Chmod(0600); err != nil {
-		_ = tmpFile.Close()
-		return Result{}, false, err
-	}
-	if _, err := tmpFile.Write(v.Bundle); err != nil {
-		_ = tmpFile.Close()
-		return Result{}, false, err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return Result{}, false, err
-	}
-
-	if _, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "bundle", "verify", tmpPath); err != nil {
-		return Result{}, false, fault.New("BUNDLE_INVALID", "Confined Git bundle failed verification against host repository")
-	}
-	headsOut, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "bundle", "list-heads", tmpPath)
-	if err != nil {
-		return Result{}, false, fault.New("BUNDLE_INVALID", "Unable to list confined Git bundle heads")
-	}
-	bundleHead, ok := bundleHeadSHA(headsOut)
-	if !ok || bundleHead != v.SHA {
-		return Result{}, false, fault.New("BUNDLE_SHA_MISMATCH", "Confined Git bundle HEAD does not match submitted SHA")
-	}
-
-	if _, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "bundle", "unbundle", tmpPath); err != nil {
-		return Result{}, false, fault.New("BUNDLE_UNBUNDLE", "Unable to unpack confined Git bundle objects")
-	}
-	tempRef := "refs/df3-handoff/" + t.Job.ID
-	if _, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "update-ref", tempRef, v.SHA); err != nil {
-		return Result{}, false, err
-	}
-	defer func() {
-		_, _ = GitPinned(m.pinnedGitDir, t.Job.Tree, "update-ref", "-d", tempRef)
-	}()
-
-	if _, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "merge-base", "--is-ancestor", t.Job.SHA, v.SHA); err != nil {
-		return Result{}, false, err
-	}
+	// Step 2: Check the assigned branch before importing any objects.
 	if t.Job.Branch == "" {
 		return Result{}, false, fault.New("BRANCH_CHANGED", "Assigned df3 task branch is required for confined bundle handoff")
 	}
@@ -487,6 +541,17 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 		return Result{}, false, fault.New("BRANCH_CHANGED", "Return to the assigned df3 task branch")
 	}
 
+	tempRef := "refs/df3-handoff/" + t.Job.ID
+	if err := m.fetchConfinedBundle(t.Job, v, tempRef); err != nil {
+		return Result{}, false, err
+	}
+	defer func() {
+		_, _ = GitPinned(m.pinnedGitDir, t.Job.Tree, "update-ref", "-d", tempRef, v.SHA)
+	}()
+	if got, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "rev-parse", "--verify", tempRef); err != nil || got != v.SHA {
+		return Result{}, false, fault.New("BUNDLE_SHA_MISMATCH", "Fetched commit differs from the verified HEAD")
+	}
+
 	// Step 3: Guarded publication with CAS-safe rollback and one single commit point (Atomic(.pending)).
 	if _, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "update-ref", branchRef, v.SHA, t.Job.SHA); err != nil {
 		return Result{}, false, err
@@ -494,7 +559,9 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 	defer func() {
 		if !committed {
 			if _, rbErr := GitPinned(m.pinnedGitDir, t.Job.Tree, "update-ref", branchRef, t.Job.SHA, v.SHA); rbErr == nil {
-				_, _ = GitPinned(m.pinnedGitDir, t.Job.Tree, "read-tree", "--reset", t.Job.SHA)
+				if release, err := syncPinnedIndex(m.pinnedGitDir, t.Job.Tree, branchRef, t.Job.SHA); err == nil {
+					release()
+				}
 			}
 		}
 	}()
@@ -503,40 +570,16 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 		m.hooks.afterCAS()
 	}
 
-	if _, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "read-tree", "--reset", v.SHA); err != nil {
-		return Result{}, false, err
-	}
-	result, err = t.Job.validatePinned(v, m.pinnedGitDir)
+	release, err := syncPinnedIndex(m.pinnedGitDir, t.Job.Tree, branchRef, v.SHA)
 	if err != nil {
 		return Result{}, false, err
 	}
-	if err := verifyWorktreeGitDir(t.Job.Tree, m.pinnedGitDir); err != nil {
-		return Result{}, false, err
-	}
-	if m.hooks.beforeCommit != nil {
-		m.hooks.beforeCommit()
-	}
-	if ctx.Err() != nil {
-		return Result{}, false, ctx.Err()
-	}
-
-	// Single Commit Point: Atomic(path+".pending", data).
-	result.Nonce = t.Nonce
-	data, err := json.Marshal(result)
-	if err != nil {
-		return Result{}, false, err
-	}
-	if err := Atomic(path+".pending", data); err != nil {
-		return Result{}, false, err
-	}
-	committed = true
-	if m.hooks.afterCommit != nil {
-		m.hooks.afterCommit()
-	}
-	return result, true, nil
+	defer release() // release before any rollback CAS
+	return m.validateAndCommit(ctx, t, path, v)
 }
 
-func (m *mailbox) handleDirectSubmission(ctx context.Context, t ticket, path string, v Submission) (Result, bool, error) {
+// Direct and confined receipts share exactly one commit point.
+func (m *mailbox) validateAndCommit(ctx context.Context, t ticket, path string, v Submission) (Result, bool, error) {
 	if v.Run == t.Job.ID && t.Job.Tree == v.Dir {
 		if err := verifyWorktreeGitDir(t.Job.Tree, m.pinnedGitDir); err != nil {
 			return Result{}, false, err
@@ -549,22 +592,19 @@ func (m *mailbox) handleDirectSubmission(ctx context.Context, t ticket, path str
 	if err := verifyWorktreeGitDir(t.Job.Tree, m.pinnedGitDir); err != nil {
 		return Result{}, false, err
 	}
-	if m.hooks.beforeCommit != nil {
-		m.hooks.beforeCommit()
-	}
-	if ctx.Err() != nil {
-		return Result{}, false, ctx.Err()
-	}
 	result.Nonce = t.Nonce
 	data, err := json.Marshal(result)
 	if err != nil {
 		return Result{}, false, err
 	}
-	if err := Atomic(path+".pending", data); err != nil {
+	if m.hooks.beforeCommit != nil {
+		m.hooks.beforeCommit(data)
+	}
+	if err := ctx.Err(); err != nil {
 		return Result{}, false, err
 	}
-	if m.hooks.afterCommit != nil {
-		m.hooks.afterCommit()
+	if err := Atomic(path+".pending", data); err != nil {
+		return Result{}, false, err
 	}
 	return result, true, nil
 }
@@ -598,10 +638,13 @@ func (m *mailbox) listen(ctx context.Context, t ticket, path string) {
 			brief.Tree = "."
 			brief.Diff = ""
 			reply.Context = &brief
-		} else if len(v.Bundle) > 0 {
+		} else if len(v.Bundle) > 0 || m.confinedGit && v.Command == "submit" {
 			result, committed, err = m.handleBundleSubmission(ctx, t, path, v)
 		} else {
-			result, committed, err = m.handleDirectSubmission(ctx, t, path, v)
+			result, committed, err = m.validateAndCommit(ctx, t, path, v)
+		}
+		if committed && m.hooks.afterCommit != nil {
+			m.hooks.afterCommit()
 		}
 		if !committed && ctx.Err() != nil {
 			err = ctx.Err()
@@ -620,4 +663,3 @@ func (m *mailbox) listen(ctx context.Context, t ticket, path string) {
 		}
 	}
 }
-

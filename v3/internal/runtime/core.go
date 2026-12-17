@@ -126,6 +126,7 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 	env["DF3_RUN_ID"] = j.ID
 	env["DF3_RUN_RECEIPT"] = socket
 	env["DF3_BASE_SHA"] = j.SHA
+	env["DF3_BASE_BRANCH"] = j.BaseBranch
 	if hostHome, err := os.UserHomeDir(); err == nil && hostHome != "" && filepath.IsAbs(hostHome) {
 		catalogRoot := filepath.Join(hostHome, ".local", "share", "agent-catalog")
 		if st, err := os.Lstat(catalogRoot); err == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir() {

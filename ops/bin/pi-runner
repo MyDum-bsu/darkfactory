@@ -399,6 +399,10 @@ fi
 # --sandbox bwrap-ro / bwrap-rw: Linux OS-level bubblewrap sandbox
 # ==============================================================================
 
+# Keep the receipt capability out of host helpers and bwrap's environment.
+# Only the inner launcher restores it, from a private fd (never argv).
+export -n DF3_RUN_PROOF
+
 # 1. Require explicit absolute --cwd <dir>, rejecting /, $HOME, and non-directories.
 if [ -z "${CWD_DIR}" ]; then
   echo "pi-runner: --sandbox ${SANDBOX_MODE} requires explicit --cwd <abs-dir>" >&2
@@ -721,7 +725,7 @@ if [ -n "${SRC_AGENT_DIR}" ]; then
     echo "pi-runner: python3 is required to validate staged agent-dir configs under --sandbox ${SANDBOX_MODE}" >&2
     exit 127
   fi
-  python3 - "${SRC_AGENT_DIR}" "${STAGE_AGENT}" "${TARGET_PROVIDER}" "${DRY_RUN}" "${OFFLINE}" "${SANDBOX_MODE}" "${PI_PKG_DIRS_FILE}" <<'PYEOF'
+  python3 -I - "${SRC_AGENT_DIR}" "${STAGE_AGENT}" "${TARGET_PROVIDER}" "${DRY_RUN}" "${OFFLINE}" "${SANDBOX_MODE}" "${PI_PKG_DIRS_FILE}" <<'PYEOF'
 import errno
 import fcntl
 import http.client
@@ -1401,7 +1405,7 @@ fi
 
 # Seed ephemeral trust.json (0600) so interactive pi never stalls on workspace trust dialog.
 if command -v python3 >/dev/null 2>&1; then
-  python3 - "${STAGE_AGENT}/trust.json" "${CWD_REAL}" <<'PYEOF'
+  python3 -I - "${STAGE_AGENT}/trust.json" "${CWD_REAL}" <<'PYEOF'
 import json
 import os
 import sys
@@ -1449,6 +1453,7 @@ BWRAP_CMD+=(
   --dev /dev
   --tmpfs /tmp
   --dir /tmp/sandbox-home
+  --perms 0600 --file 4 /tmp/sandbox-home/.receipt-env
   --dir /tmp/sandbox-home/.cache
   --dir /tmp/sandbox-home/.agents
   --dir /tmp/sandbox-home/.agents/skills
@@ -1474,7 +1479,10 @@ seed_ref_from_common() {
   local stage_refs="$2"
   local ref_name="$3"
   local rel="${ref_name#refs/}"
-  [ -n "${rel}" ] && [ "${rel}" != "${ref_name}" ] || return 0
+  if [[ "${ref_name}" != refs/heads/* ]] || ! git check-ref-format "${ref_name}"; then
+    echo 'pi-runner: invalid branch ref for confined Git staging' >&2
+    exit 2
+  fi
   local loose="${common_dir}/${ref_name}"
   local dst="${stage_refs}/${rel}"
   if [ -f "${loose}" ] && [ ! -L "${loose}" ]; then
@@ -1499,6 +1507,31 @@ seed_ref_from_common() {
     done < "${packed}"
   fi
   return 0
+}
+
+# The controller names the actual base, which need not be main, master, or
+# the branch currently checked out in the host's primary worktree.
+seed_worktree_refs() {
+  local common="$1" branch="$2" base="${DF3_BASE_BRANCH:-}" head=""
+  if [ -n "${branch}" ]; then
+    seed_ref_from_common "${common}" "${STAGE_REFS}" "refs/heads/${branch}"
+  fi
+  # Standalone invocations without a controller may use the primary HEAD.
+  if [ -z "${DF3_BASE_BRANCH+x}" ] && [ -f "${common}/HEAD" ]; then
+    IFS= read -r head < "${common}/HEAD" || true
+    if [[ "${head}" == ref:\ refs/heads/* ]]; then
+      base="${head#ref: refs/heads/}"
+    fi
+  fi
+  if [ -n "${base}" ] && [ "${base}" != "${branch}" ]; then
+    seed_ref_from_common "${common}" "${STAGE_REFS}" "refs/heads/${base}"
+  fi
+  # Selected packed refs were materialized as loose refs above. Do not let
+  # Git fall through to the host's unrelated packed refs under the RO bind.
+  if [ -f "${common}/packed-refs" ] && [ ! -L "${common}/packed-refs" ]; then
+    : > "${STAGE_GIT}/packed-refs"
+    add_ro_bind "${STAGE_GIT}/packed-refs" "${common}/packed-refs"
+  fi
 }
 
 CONFINED_GIT_ACTIVE=0
@@ -1625,20 +1658,9 @@ else
       fi
     fi
 
-    # Seed STAGE_REFS with ONLY base ref(s) and this worktree's checked-out branch ref (never sibling task refs).
-    if [ -n "${_wt_branch}" ]; then
-      seed_ref_from_common "${_commondir_real}" "${STAGE_REFS}" "refs/heads/${_wt_branch}"
-    fi
-    if [ -f "${_commondir_real}/HEAD" ]; then
-      _common_head_line=""
-      IFS= read -r _common_head_line < "${_commondir_real}/HEAD" || true
-      _common_head_line="${_common_head_line%$'\r'}"
-      if [[ "${_common_head_line}" == ref:\ refs/heads/* ]]; then
-        seed_ref_from_common "${_commondir_real}" "${STAGE_REFS}" "${_common_head_line#ref: }"
-      fi
-    fi
-    seed_ref_from_common "${_commondir_real}" "${STAGE_REFS}" "refs/heads/main"
-    seed_ref_from_common "${_commondir_real}" "${STAGE_REFS}" "refs/heads/master"
+    # Install the shared RO mount before any of its private overlays.
+    add_ro_bind "${_commondir_real}" "${_commondir_real}"
+    seed_worktree_refs "${_commondir_real}" "${_wt_branch}"
 
     # Seed STAGE_LOGS with ONLY this worktree's branch reflog (if present).
     if [ -n "${_wt_branch}" ]; then
@@ -1649,8 +1671,7 @@ else
       fi
     fi
 
-    # Mount host shared .git strictly read-only, then overlay isolated per-run staging dirs.
-    add_ro_bind "${_commondir_real}" "${_commondir_real}"
+    # Overlay isolated per-run staging dirs.
     BWRAP_CMD+=(--bind "${STAGE_WT}" "${_gitdir_real}")
     BWRAP_CMD+=(--bind "${STAGE_REFS}" "${_commondir_real}/refs")
     if [ -d "${_commondir_real}/logs" ] && [ ! -L "${_commondir_real}/logs" ]; then
@@ -1689,16 +1710,14 @@ else
         _wt_branch="${_wt_head_line#ref: refs/heads/}"
       fi
     fi
+    seed_worktree_refs "${_repo_git}" "${_wt_branch}"
     if [ -n "${_wt_branch}" ]; then
-      seed_ref_from_common "${_repo_git}" "${STAGE_REFS}" "refs/heads/${_wt_branch}"
       mkdir -p -m 0700 "$(dirname -- "${STAGE_LOGS}/refs/heads/${_wt_branch}")"
       if [ -f "${_repo_git}/logs/refs/heads/${_wt_branch}" ] && [ ! -L "${_repo_git}/logs/refs/heads/${_wt_branch}" ]; then
         cp -- "${_repo_git}/logs/refs/heads/${_wt_branch}" "${STAGE_LOGS}/refs/heads/${_wt_branch}"
         chmod 0600 "${STAGE_LOGS}/refs/heads/${_wt_branch}"
       fi
     fi
-    seed_ref_from_common "${_repo_git}" "${STAGE_REFS}" "refs/heads/main"
-    seed_ref_from_common "${_repo_git}" "${STAGE_REFS}" "refs/heads/master"
     if [ -f "${_repo_git}/logs/HEAD" ] && [ ! -L "${_repo_git}/logs/HEAD" ]; then
       cp -- "${_repo_git}/logs/HEAD" "${STAGE_LOGS}/HEAD"
       chmod 0600 "${STAGE_LOGS}/HEAD"
@@ -1872,7 +1891,7 @@ BWRAP_CMD+=(
   --setenv TERM "${TERM:-xterm-256color}"
 )
 
-for _pass_var in DF3_RUN_ID DF3_RUN_RECEIPT DF3_RUN_PROOF DF3_SPEC_REVIEW_OUT DF3_SPEC_REVIEW_CASE LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
+for _pass_var in DF3_RUN_ID DF3_RUN_RECEIPT DF3_SPEC_REVIEW_OUT DF3_SPEC_REVIEW_CASE LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
   if [ -n "${!_pass_var+x}" ]; then
     BWRAP_CMD+=(--setenv "${_pass_var}" "${!_pass_var}")
   fi
@@ -1938,7 +1957,23 @@ build_pi_cmd "${PI_EXE_RUN}" "${SANDBOX_AGENT_ARG}"
 # Copy RO staged files (and optional compaction-guard.ts extension) into writable /tmp/pi-agent, then exec pi.
 BWRAP_CMD+=(
   --
-  /bin/sh -c 'mkdir -p -m 0700 /tmp/pi-agent && for f in /tmp/pi-agent-ro/*; do [ -f "$f" ] && cp "$f" /tmp/pi-agent/ && chmod 0600 "/tmp/pi-agent/$(basename "$f")"; done; if [ -f /tmp/pi-agent-ro/extensions/compaction-guard.ts ]; then mkdir -p -m 0700 /tmp/pi-agent/extensions && cp /tmp/pi-agent-ro/extensions/compaction-guard.ts /tmp/pi-agent/extensions/compaction-guard.ts && chmod 0600 /tmp/pi-agent/extensions/compaction-guard.ts; fi; exec "$@"'
+  /bin/sh -ec '
+    IFS= read -r receipt < /tmp/sandbox-home/.receipt-env
+    rm /tmp/sandbox-home/.receipt-env
+    mkdir -p -m 0700 /tmp/pi-agent
+    for f in /tmp/pi-agent-ro/*; do
+      if [ -f "$f" ]; then
+        cp "$f" /tmp/pi-agent/
+        chmod 0600 "/tmp/pi-agent/${f##*/}"
+      fi
+    done
+    if [ -f /tmp/pi-agent-ro/extensions/compaction-guard.ts ]; then
+      mkdir -p -m 0700 /tmp/pi-agent/extensions
+      cp /tmp/pi-agent-ro/extensions/compaction-guard.ts /tmp/pi-agent/extensions/compaction-guard.ts
+      chmod 0600 /tmp/pi-agent/extensions/compaction-guard.ts
+    fi
+    if [ -n "$receipt" ]; then export "$receipt"; fi
+    exec "$@"'
   _
   "${CMD[@]}"
 )
@@ -1954,7 +1989,9 @@ fi
 # Run bwrap as a child (preserving stdin/TTY via fd 3) so EXIT/INT/TERM traps
 # always clean up STAGE_DIR on both normal exit and SIGTERM/SIGINT.
 exec 3<&0
-"${BWRAP_CMD[@]}" <&3 &
+# FD 4 carries a single data record, not shell code. bwrap consumes it into
+# the 0600 tmpfs file; the inner shell removes that file before starting Pi.
+"${BWRAP_CMD[@]}" <&3 4<<<"${DF3_RUN_PROOF:+DF3_RUN_PROOF=${DF3_RUN_PROOF}}" &
 CHILD_PID=$!
 exec 3<&-
 _rc=0

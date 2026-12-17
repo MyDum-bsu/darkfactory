@@ -937,6 +937,76 @@ func TestResolvePiRunnerBinFallback(t *testing.T) {
 	}
 }
 
+func TestAutoExternalQuickStaysWritablePi(t *testing.T) {
+	g, j := cliJob(t, Seat{"codex", "openai", "gpt-6.3-astra"}, "worker")
+	j.Profile = book.ProfileQuick
+	cfg := *g.Interactive
+	cfg.CodexBackend, cfg.ExternalSandbox, cfg.Machine = CodexBackendAuto, true, "oci-worker"
+	runner := filepath.Join(t.TempDir(), "pi-runner")
+	if err := os.WriteFile(runner, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{runner, runner + "-missing"} {
+		cfg.PiRunnerBin = bin
+		for _, tc := range []struct{ effort, scope, thinking string }{
+			{"persistent", "warn", "high"}, {"medium", "strict", "medium"}, {"persistent", "strict", "high"},
+		} {
+			j.Effort, j.ScopeMode = tc.effort, tc.scope
+			if RequiresNativeCodex(j, cfg) || !IsAutoPiCodexEligible(j, cfg) {
+				t.Fatalf("external quick worker unexpectedly requires native Codex: %+v", tc)
+			}
+			l, err := newLaunch(j, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"pi", "--model", "openai/gpt-6.3-astra", "--thinking", tc.thinking, "--"}
+			if l.ConfinedGit || l.Mode == CodexModePiPersistent || !slices.Equal(l.Argv[:len(l.Argv)-1], want) {
+				t.Fatalf("external quick %+v must use non-persistent writable Pi, got %v", tc, l.Argv)
+			}
+		}
+	}
+}
+
+func TestLocalPiRequiresCompatibleWrapper(t *testing.T) {
+	g, j := cliJob(t, Seat{"pi", "openai", "gpt-6.3-astra"}, "worker")
+	j.Profile = book.ProfileFeature
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", t.TempDir())
+	cfg := *g.Interactive
+	cfg.CodexBackend = CodexBackendPiPersistent
+	reviewer := j
+	reviewer.ReadOnly = true
+	for _, reviewer.Role = range []string{"critic", "spec_critic", "teamlead", "arbiter"} {
+		if _, err := newLaunch(reviewer, cfg); err != book.ErrDenied {
+			t.Fatalf("local Pi %s without either wrapper: want ErrDenied, got %v", reviewer.Role, err)
+		}
+	}
+	legacy := filepath.Join(dir, "pi-codex")
+	if err := os.WriteFile(legacy, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := newLaunch(reviewer, cfg); err != nil || l.Argv[0] != legacy || !slices.Contains(l.Argv, "bwrap-ro") {
+		t.Fatalf("legacy read-only route lost: %+v, %v", l, err)
+	}
+	for _, seat := range []Seat{{"codex", "openai", "gpt-6.3-astra"}, {"pi", "openai", "gpt-6.3-astra"}, {"pi", "google", "gemini-4-neon"}} {
+		j.Seat = seat
+		for _, pair := range [][2]string{{"", ""}, {"", legacy}, {filepath.Join(dir, "missing"), legacy}, {legacy, ""}} {
+			cfg.PiRunnerBin, cfg.PiCodexBin = pair[0], pair[1]
+			if _, err := newLaunch(j, cfg); err != book.ErrDenied {
+				t.Fatalf("%s/%s accepted legacy write wrapper %v: %v", seat.Provider, seat.Family, pair, err)
+			}
+		}
+	}
+	cfg.PiRunnerBin = filepath.Join(dir, "pi-runner")
+	if err := os.Symlink(legacy, cfg.PiRunnerBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newLaunch(j, cfg); err != book.ErrDenied {
+		t.Fatalf("accepted legacy wrapper through symlink: %v", err)
+	}
+}
+
 func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
 	codexSeat := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
 	piOpenAISeat := Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}
@@ -987,7 +1057,7 @@ func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("codex pi-persistent %s failed: %v", prof, err)
 		}
-		if l.Mode != CodexModePiPersistent || l.Argv[0] != fakeRunner {
+		if !l.ConfinedGit || l.Mode != CodexModePiPersistent || l.Argv[0] != fakeRunner {
 			t.Fatalf("expected confined pi-runner for %s, got mode=%q argv=%v", prof, l.Mode, l.Argv)
 		}
 		joined := strings.Join(l.Argv, " ")
@@ -1016,7 +1086,7 @@ func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hardened+ExternalSandbox pi-persistent failed: %v", err)
 	}
-	if lHardExt.Mode != CodexModePiPersistent || lHardExt.Argv[0] != "pi" ||
+	if lHardExt.ConfinedGit || lHardExt.Mode != CodexModePiPersistent || lHardExt.Argv[0] != "pi" ||
 		!slices.Contains(lHardExt.Argv, "--persistent") || !slices.Contains(lHardExt.Argv, "openai/gpt-6.3-astra-persistent") {
 		t.Fatalf("expected direct pi --persistent under ExternalSandbox, got mode=%q argv=%v", lHardExt.Mode, lHardExt.Argv)
 	}
@@ -1058,7 +1128,7 @@ func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local pi/google/gemini-4-neon feature failed: %v", err)
 	}
-	if lGoog.Mode != CodexModePiPersistent || lGoog.Argv[0] != fakeRunner ||
+	if !lGoog.ConfinedGit || lGoog.Mode != CodexModePiPersistent || lGoog.Argv[0] != fakeRunner ||
 		!slices.Contains(lGoog.Argv, "google/gemini-4-neon") || !slices.Contains(lGoog.Argv, "bwrap-rw") {
 		t.Fatalf("unexpected local google pi launch: mode=%q argv=%v", lGoog.Mode, lGoog.Argv)
 	}

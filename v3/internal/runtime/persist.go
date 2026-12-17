@@ -65,6 +65,11 @@ func shouldUsePiPersistent(j Job) bool {
 // Without confirmed external isolation (cfg.ExternalSandbox == true), NEVER route
 // hardened profile seats OR any workspace-write seat onto `pi-codex`.
 func RequiresNativeCodex(j Job, cfg Interactive) bool {
+	// Quick is always non-persistent; verified external isolation supplies
+	// the writable boundary even for a strict scope.
+	if cfg.ExternalSandbox && j.Role == "worker" && !j.ReadOnly && j.Profile == book.ProfileQuick {
+		return false
+	}
 	if j.Effort == "persistent" {
 		return true
 	}
@@ -91,7 +96,7 @@ func IsAutoPiCodexEligible(j Job, cfg Interactive) bool {
 	if j.ReadOnly {
 		return true
 	}
-	return cfg.ExternalSandbox && j.Profile == book.ProfileQuick && j.ScopeMode != "strict"
+	return cfg.ExternalSandbox && j.Role == "worker" && j.Profile == book.ProfileQuick
 }
 
 func validExecName(bin string) bool {
@@ -152,6 +157,20 @@ func ResolvePiRunnerBin(primary, legacy string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// The legacy wrapper is compatible with read-only reviews, not bwrap-rw
+// or --persistent. Never use the configured legacy slot for a write lease.
+func resolveConfinedPiRunner(cfg Interactive) (string, bool) {
+	bin, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, "")
+	if !ok || filepath.Base(bin) != "pi-runner" {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(bin)
+	if err != nil || filepath.Base(real) == "pi-codex" {
+		return "", false
+	}
+	return bin, true
 }
 
 // ResolvePiCodexBin locates an executable `pi-codex` wrapper binary.
@@ -217,6 +236,11 @@ func resolveCodexRoute(j Job, cfg Interactive) (kind codexRouteKind, piBin strin
 			return codexRouteNative, "", nil
 		}
 		resolved, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
+		// Preserve the ordinary single-shot wrapper route when available.
+		// Quick workers must not fall through to native danger-full-access.
+		if !j.ReadOnly && (!ok || j.Effort == "persistent" || j.ScopeMode == "strict") {
+			return codexRoutePiDirect, "pi", nil
+		}
 		if !ok {
 			return codexRouteNative, "", nil
 		}
@@ -234,7 +258,7 @@ func resolveCodexRoute(j Job, cfg Interactive) (kind codexRouteKind, piBin strin
 			if cfg.ExternalSandbox {
 				return codexRoutePiPersistent, "pi", nil
 			}
-			resolved, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
+			resolved, ok := resolveConfinedPiRunner(cfg)
 			if !ok {
 				return codexRouteNative, "", book.ErrDenied
 			}
@@ -290,7 +314,7 @@ func buildPiPersistentArgv(j Job, cfg Interactive, piBin, effort, prompt string)
 	}
 	if piBin == "" {
 		var ok bool
-		piBin, ok = ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
+		piBin, ok = resolveConfinedPiRunner(cfg)
 		if !ok {
 			return nil, book.ErrDenied
 		}
@@ -408,7 +432,7 @@ func buildPiCodexArgv(bin string, j Job, effort, prompt string) ([]string, error
 }
 
 const (
-	defaultWaveTimeoutSeconds = 3600  // 60m
+	defaultWaveTimeoutSeconds = 3600 // 60m
 	defaultMaxWaves           = 10
 	defaultWallBudgetSeconds  = 14400 // 4h
 	defaultMaxContinuations   = 5

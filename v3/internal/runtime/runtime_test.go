@@ -326,6 +326,7 @@ esac
 		t.Run(tc.name, func(t *testing.T) {
 			g, j := cliJob(t, tc.seat, tc.role)
 			if tc.seat.Provider == "pi" {
+				j.Profile = book.ProfileFeature
 				g.Interactive.PiRunnerBin = fakePiRunner
 			}
 			l, err := newLaunch(j, *g.Interactive)
@@ -1545,13 +1546,27 @@ esac
 		if err := os.WriteFile(screenFile, []byte(`{"text":"Error: Model returned no response"}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		tk, b, mb, logFile := setupHarness(t, devinSeat, 400*time.Millisecond, screenFile)
-		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		// wait polls at most once a second. Give repeated reads slack under
+		// -race, and don't let acceptance interrupt a potential second nudge.
+		tk, b, mb, logFile := setupHarness(t, devinSeat, 3*time.Second, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
 
 		go func() {
-			time.Sleep(650 * time.Millisecond)
-			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+			poll := time.NewTicker(10 * time.Millisecond)
+			defer poll.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-poll.C:
+					log, _ := os.ReadFile(logFile)
+					if bytes.Count(log, []byte("get --json")) >= 3 {
+						mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+						return
+					}
+				}
+			}
 		}()
 
 		res, err := tk.wait(ctx, b, mb)
@@ -1561,6 +1576,9 @@ esac
 		rawLog, err := os.ReadFile(logFile)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if reads := bytes.Count(rawLog, []byte("read --json")); reads < 2 {
+			t.Fatalf("expected at least two polls of the unchanged screen, got %d", reads)
 		}
 		wantSend := "send -- " + b.Address + " " + devinNoResponseResumeMsg
 		sends := 0
@@ -1672,7 +1690,7 @@ for line in sys.stdin:
 		Bin:         filepath.Join(binDir, "dfc"),
 		PiRunnerBin: filepath.Join(runnerDir, "pi-runner"),
 	}
-	j := Job{ID: "df3-envtest", Tree: t.TempDir(), SHA: strings.Repeat("a", 40)}
+	j := Job{ID: "df3-envtest", Tree: t.TempDir(), SHA: strings.Repeat("a", 40), BaseBranch: "release/stable"}
 
 	// 1. Existing non-symlink host agent-catalog dir -> exported alongside DF3_BASE_SHA and PiRunnerBin PATH.
 	env, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
@@ -1681,6 +1699,9 @@ for line in sys.stdin:
 	}
 	if env["DF3_BASE_SHA"] != j.SHA {
 		t.Fatalf("DF3_BASE_SHA = %q, want %q", env["DF3_BASE_SHA"], j.SHA)
+	}
+	if env["DF3_BASE_BRANCH"] != j.BaseBranch {
+		t.Fatalf("DF3_BASE_BRANCH = %q, want %q", env["DF3_BASE_BRANCH"], j.BaseBranch)
 	}
 	if env["AGENT_CATALOG_ROOT"] != catalogDir {
 		t.Fatalf("AGENT_CATALOG_ROOT = %q, want %q", env["AGENT_CATALOG_ROOT"], catalogDir)

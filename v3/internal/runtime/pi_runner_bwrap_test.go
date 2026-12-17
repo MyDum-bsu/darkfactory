@@ -5,6 +5,7 @@ package runtime
 import (
 	"bytes"
 	"crypto/rand"
+	"df3/internal/book"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +41,8 @@ func buildRealDFCBinary(t *testing.T) string {
 }
 
 func TestPiRunnerBwrapRW(t *testing.T) {
-	if _, err := exec.LookPath("bwrap"); err != nil {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
 		t.Skip("bwrap not available in PATH")
 	}
 	wrapper := piRunnerWrapperPath(t)
@@ -100,6 +102,14 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Exercise both packed and loose refs, including an unrelated main/master
+	// pair when the controller selects a different base for the first run.
+	for _, args := range [][]string{{"branch", "release/stable", baseSHA}, {"pack-refs", "--all"}, {"branch", "master", baseSHA}} {
+		if _, err := Git(mainRepo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Setup host AGENT_CATALOG_ROOT with a valid 40-hex release skill file.
 	catalogRoot := filepath.Join(rootDir, "agent-catalog")
 	relSHA := strings.Repeat("a", 40)
@@ -138,6 +148,7 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 		ID:         "df3-" + strings.ToLower(rand.Text()),
 		Task:       "T1",
 		Role:       "worker",
+		Profile:    book.ProfileFeature,
 		Tree:       wtDir,
 		SHA:        baseSHA,
 		Main:       baseSHA,
@@ -163,7 +174,11 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 		Effort:     "high",
 	}
 
-	mA, err := openMailbox(t.Context(), termRoot, filepath.Join(spoolDir, jobA.ID), ticket{Job: jobA, Nonce: rand.Text()})
+	launchA, err := newLaunch(jobA, Interactive{CodexBackend: CodexBackendPiPersistent, PiRunnerBin: wrapper})
+	if err != nil || !launchA.ConfinedGit {
+		t.Fatalf("expected confined controller launch, got %+v, %v", launchA, err)
+	}
+	mA, err := openMailbox(t.Context(), termRoot, filepath.Join(spoolDir, jobA.ID), ticket{Job: jobA, Nonce: rand.Text(), Terminal: launchA})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +191,32 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 
 	sockA := mA.Addr().String()
 	sockB := mB.Addr().String()
+
+	t.Run("host_python_isolated_and_dry_run_redacted", func(t *testing.T) {
+		// Herdr starts the wrapper in j.Tree, not just with --cwd j.Tree.
+		marker := filepath.Join(t.TempDir(), "host-import")
+		poison := filepath.Join(wtDir, "json.py")
+		if err := os.WriteFile(poison, []byte(`open("`+marker+`", "w").close()`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(poison)
+		for _, mode := range []string{"bwrap-ro", "bwrap-rw"} {
+			cmd := exec.CommandContext(t.Context(), wrapper, "--sandbox", mode, "--cwd", wtDir, "--dry-run", "--", "probe")
+			cmd.Dir = wtDir
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + fakeHome, "PI_BIN=/usr/bin/true", "DF3_BASE_SHA=" + baseSHA,
+				"PYTHONPATH=" + wtDir, "DF3_RUN_PROOF=" + mA.key, "DF3_RUN_RECEIPT=" + sockA}
+			out, err := cmd.CombinedOutput()
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Fatalf("%s imported worktree json.py on host: %v", mode, statErr)
+			}
+			if err != nil || !bytes.Contains(out, []byte("argv=")) {
+				t.Fatalf("%s dry run failed: %v", mode, err)
+			}
+			if bytes.Contains(out, []byte(mA.key)) || bytes.Contains(out, []byte("DF3_RUN_PROOF")) {
+				t.Fatalf("%s dry run exposed receipt capability", mode)
+			}
+		}
+	})
 
 	// 1. Fail closed exit 2 when DF3_BASE_SHA is missing or invalid in real bwrap-rw mode.
 	for _, badSHA := range []string{"", "invalid-sha", strings.Repeat("z", 40)} {
@@ -204,6 +245,8 @@ set -euo pipefail
 [ "${DF3_CONFINED_GIT:-}" = "1" ] || { echo "MISSING DF3_CONFINED_GIT"; exit 12; }
 [ "${AGENT_CATALOG_ROOT:-}" = "` + catalogRoot + `" ] || { echo "BAD AGENT_CATALOG_ROOT=${AGENT_CATALOG_ROOT:-}"; exit 13; }
 [ -r "` + skillFile + `" ] || { echo "SKILL FILE NOT READABLE"; exit 14; }
+refs="$(git for-each-ref --format='%(refname)' refs/heads)"
+[ "$refs" = $'refs/heads/df3/T1\nrefs/heads/release/stable' ] || { echo "unexpected staged refs: $refs"; exit 15; }
 printf 'pre-submit edit\n' > hello.txt
 git add hello.txt
 git commit -m "confined pre-submit commit" >/dev/null
@@ -224,6 +267,7 @@ git commit -m "confined pre-submit commit" >/dev/null
 		"HOME=" + fakeHome,
 		"PI_BIN=" + fakePiCommitOnly,
 		"DF3_BASE_SHA=" + baseSHA,
+		"DF3_BASE_BRANCH=release/stable",
 		"AGENT_CATALOG_ROOT=" + catalogRoot,
 	}
 	if out, err := preCmd.CombinedOutput(); err != nil {
@@ -256,7 +300,9 @@ git commit -m "confined pre-submit commit" >/dev/null
 	submitScript := `#!/usr/bin/env bash
 set -euo pipefail
 
-# Assert env forwarding inside real bwrap-rw
+# Assert env forwarding inside real bwrap-rw. The authenticated submit below
+# also checks the exact value without printing it or baking it into this script.
+[ -n "${DF3_RUN_PROOF:-}" ] && [ ! -e "$HOME/.receipt-env" ] || { echo "BAD RECEIPT STAGING"; exit 20; }
 [ "${DF3_BASE_SHA:-}" = "` + baseSHA + `" ] || { echo "BAD DF3_BASE_SHA=${DF3_BASE_SHA:-}"; exit 21; }
 [ "${DF3_CONFINED_GIT:-}" = "1" ] || { echo "MISSING DF3_CONFINED_GIT"; exit 22; }
 [ "${AGENT_CATALOG_ROOT:-}" = "` + catalogRoot + `" ] || { echo "BAD AGENT_CATALOG_ROOT=${AGENT_CATALOG_ROOT:-}"; exit 23; }
@@ -301,6 +347,18 @@ dfc submit --run "$DF3_RUN_ID" --sha "$NEW_SHA" --evidence "real bwrap-rw confin
 		t.Fatal(err)
 	}
 
+	// Observe the actual argv boundary, then exec real bubblewrap with its fds.
+	tracePath := filepath.Join(rootDir, "bwrap-argv")
+	traceBin := filepath.Join(rootDir, "trace-bwrap")
+	if err := os.WriteFile(traceBin, []byte(`#!/bin/sh
+set -eu
+umask 077
+[ -z "${DF3_RUN_PROOF:-}" ] || exit 41
+printf '%s\0' "$@" > "$TRACE_FILE"
+exec "$REAL_BWRAP" "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
 	e2eCmd := exec.CommandContext(t.Context(), wrapper,
 		"--model", "openai/gpt-6.3-astra-persistent",
 		"--persistent",
@@ -309,7 +367,10 @@ dfc submit --run "$DF3_RUN_ID" --sha "$NEW_SHA" --evidence "real bwrap-rw confin
 		"--sandbox", "bwrap-rw",
 		"--interactive",
 		"--", "implement and submit")
+	e2eCmd.Dir = wtDir
 	e2eCmd.Env = []string{
+		"BWRAP_BIN=" + traceBin, "TRACE_FILE=" + tracePath, "REAL_BWRAP=" + bwrap,
+		"DF3_BASE_BRANCH=" + jobA.BaseBranch,
 		"PATH=" + filepath.Dir(dfcBin) + ":/usr/local/bin:/usr/bin:/bin",
 		"HOME=" + fakeHome,
 		"PI_BIN=" + fakePiSubmit,
@@ -321,6 +382,14 @@ dfc submit --run "$DF3_RUN_ID" --sha "$NEW_SHA" --evidence "real bwrap-rw confin
 	}
 	if out, err := e2eCmd.CombinedOutput(); err != nil {
 		t.Fatalf("real bwrap-rw E2E submit failed: %v\n%s", err, out)
+	}
+
+	argv, err := os.ReadFile(tracePath)
+	if err != nil || !bytes.Contains(argv, []byte("--clearenv\x00")) {
+		t.Fatalf("missing bwrap argv capture: %v", err)
+	}
+	if bytes.Contains(argv, []byte(mA.key)) || bytes.Contains(argv, []byte("DF3_RUN_PROOF")) {
+		t.Fatal("receipt capability exposed via bwrap argv")
 	}
 
 	var acceptedA Result
