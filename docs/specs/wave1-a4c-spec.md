@@ -3,7 +3,7 @@
 Normative focused extract from `SR4`-approved `docs/specs/wave1-df-sdlc-catalog.md` (§2.6) and `docs/specs/wave1-tickets.md` (`W1-05b`), aligned with the exact cursor boolean formula from `docs/specs/wave1-a4b-spec.md` (`A4B-R1-04`).
 
 ## 0. Prerequisite Gate
-- `W1-05b` depends on `W1-05a` (`Book.EventsSince`, `v3/internal/notify`, canonical §2.6 Event JSON and cursor semantics) being promoted on `main` BEFORE `wave1-phase-a4c` is enqueued via `dfc enqueue`.
+- `W1-05b` depends on `W1-05a` (`Book.EventsSince`, `v3/internal/notify`, canonical §2.6 Event JSON and cursor semantics): **SATISFIED** — `W1-05a` is promoted `ff-only` onto `main` at `3055a1315ca7a8bacee7ad117cedc44fe80ad541` with native in-Book `book.Proof` `P22` (`T40`, `R35`, `SR8`) and full green candidate gate (`17/17` Go packages `-race`, `37/37` Playwright E2E, `make smoke`, `0` hygiene hits).
 - `SecurityAudit: true` (`D-88`): OpenAI family seats are excluded across ALL stages and roles (`Stage 3`, `worker`, `5A`, `5B`, `arbiter`, retries, fallbacks).
 
 ## 1. `W1-05b`: Hilbert Bridge Strict `seq:idx` ACK & Loopback Webhook
