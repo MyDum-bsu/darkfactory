@@ -1,6 +1,7 @@
 # Wave 1.5-A Specification: Compaction Trust for `agent-catalog v2`, `pi-persistent` in `dfc`, `pi-runner` Naming & Stage 3 Hardening
 
 Status: active
+Policy Alignment (`W15A-R1-01` closure): Per Owner Decision `D-137` (`2026-12-17`, recorded in `~/.config/darkfactory/canon/owner-decisions-portfolio.md`, `~/.agents/RULES.md`, and now synced to `AGENTS.md` and `docs/TEAM_LEAD_ROLE_CONTRACT.md`), `D-88` OpenAI exclusion applies exclusively to live offensive testing/fuzzing harnesses; ordinary defensive engineering code, `bwrap` wrappers, sandboxes, auth, webhooks, and code/spec reviews (`W15-01`..`W15-04`) are explicitly permitted on OpenAI / `GPT-6.3 Astra`.
 
 ## 1. Objective & Evidence-Driven Motivation
 
