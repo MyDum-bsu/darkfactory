@@ -27,6 +27,7 @@ type enrollment struct {
 	TerminalBin                            string            `yaml:"terminal_bin"`
 	TerminalMachines                       map[string]string `yaml:"terminal_machines"`
 	AgyPersistBin                          string            `yaml:"agy_persist_bin"`
+	PiRunnerBin                            string            `yaml:"pi_runner_bin"`
 	PiCodexBin                             string            `yaml:"pi_codex_bin"`
 	ExternalSandbox                        bool              `yaml:"external_sandbox"`
 	Native                                 *release.Native
@@ -272,7 +273,7 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 		if !filepath.IsAbs(bin) || strings.ContainsAny(bin, "\n:") {
 			return nil, fault.New("CLI_BINARY", "Use the absolute path of df3 on the CLI host")
 		}
-		g.Interactive = &runtime.Interactive{Root: c.TerminalRoot, Machine: c.TerminalMachine, Machines: c.TerminalMachines, Bin: bin, Home: p.Home, AgyMode: p.AgyMode, AgyPersistBin: c.AgyPersistBin, CodexBackend: p.CodexBackend, PiCodexBin: c.PiCodexBin, AgyFallback: p.AgyFallback, ExternalSandbox: c.ExternalSandbox}
+		g.Interactive = &runtime.Interactive{Root: c.TerminalRoot, Machine: c.TerminalMachine, Machines: c.TerminalMachines, Bin: bin, Home: p.Home, AgyMode: p.AgyMode, AgyPersistBin: c.AgyPersistBin, CodexBackend: p.CodexBackend, PiRunnerBin: c.PiRunnerBin, PiCodexBin: c.PiCodexBin, AgyFallback: p.AgyFallback, ExternalSandbox: c.ExternalSandbox}
 		for _, s := range p.Seats {
 			cfg := *g.Interactive
 			if m, ok := c.TerminalMachines[s.Provider]; ok {

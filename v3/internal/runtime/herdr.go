@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"df3/internal/book"
@@ -154,8 +155,9 @@ func (t ticket) pidPath(path string) string {
 }
 
 var (
-	devinRateLimitRe     = regexp.MustCompile(`(?s)Reached free model rate limit.*?reset in (\d+)\s+(seconds?|minutes?)`)
-	devinRateLimitBuffer = 10 * time.Second
+	devinRateLimitRe           = regexp.MustCompile(`(?s)Reached free model rate limit.*?reset in (\d+)\s+(seconds?|minutes?)`)
+	devinRateLimitBuffer       = 10 * time.Second
+	devinNoResponseSettleDelay = 2 * time.Second
 )
 
 const (
@@ -165,7 +167,15 @@ const (
 	devinRateLimitMaxDelay   = 180 * time.Second
 	devinRateLimitMaxRetries = 3
 	devinRateLimitResumeMsg  = "Rate limit reset. Continue from your previous step without restarting and submit your exact result."
+
+	devinNoResponseMaxRetries = 3
+	devinNoResponseNeedle     = "Model returned no response"
+	devinNoResponseResumeMsg  = "The model returned no response. Continue from your previous step without restarting and submit your exact result."
 )
+
+func countDevinNoResponse(screen []byte) int {
+	return bytes.Count(screen, []byte(devinNoResponseNeedle))
+}
 
 func parseDevinRateLimit(screen []byte) (int, time.Duration, bool) {
 	matches := devinRateLimitRe.FindAllSubmatch(screen, -1)
@@ -190,26 +200,42 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 	last := time.Now()
 	var fingerprint [32]byte
 	var rateLimitRetries, handledRateLimits int
+	var noResponseRetries, handledNoResponses int
+	drainAccepted := func() (Result, bool) {
+		if m == nil {
+			return Result{}, false
+		}
+		select {
+		case r := <-m.accepted:
+			return r, true
+		default:
+			return Result{}, false
+		}
+	}
 	for {
 		select {
 		case r := <-m.accepted:
 			return r, nil
 		case <-ctx.Done():
+			if r, ok := drainAccepted(); ok {
+				return r, nil
+			}
 			return Result{}, ctx.Err()
 		case <-tick.C:
 		}
 		v, err := t.inspect(ctx, b)
 		if err != nil {
+			if r, ok := drainAccepted(); ok {
+				return r, nil
+			}
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
 			return Result{}, fault.New("HERDR_LOST", "Lost ownership of the enrolled terminal")
 		}
 		if v.State == "finished" {
-			select {
-			case r := <-m.accepted:
+			if r, ok := drainAccepted(); ok {
 				return r, nil
-			default:
 			}
 			return Result{}, fault.New("CLI_EXIT", "Agent exited without submitting. Check CLI authentication and installation")
 		}
@@ -237,6 +263,9 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 							return r, nil
 						case <-ctx.Done():
 							timer.Stop()
+							if r, ok := drainAccepted(); ok {
+								return r, nil
+							}
 							return Result{}, ctx.Err()
 						case <-timer.C:
 						}
@@ -245,14 +274,94 @@ func (t ticket) wait(ctx context.Context, b binding, m *mailbox) (Result, error)
 						last = time.Now()
 					}
 				}
+				nrCount := countDevinNoResponse(screen)
+				if nrCount < handledNoResponses {
+					handledNoResponses = nrCount
+				}
+				if nrCount > handledNoResponses {
+					handledNoResponses = nrCount
+					deadline, hasDeadline := ctx.Deadline()
+					if noResponseRetries < devinNoResponseMaxRetries && (!hasDeadline || time.Until(deadline) > devinNoResponseSettleDelay) {
+						timer := time.NewTimer(devinNoResponseSettleDelay)
+						select {
+						case r := <-m.accepted:
+							timer.Stop()
+							return r, nil
+						case <-ctx.Done():
+							timer.Stop()
+							if r, ok := drainAccepted(); ok {
+								return r, nil
+							}
+							return Result{}, ctx.Err()
+						case <-timer.C:
+						}
+						_, _ = hc(ctx, 3*time.Second, "send", "--", b.Address, devinNoResponseResumeMsg)
+						noResponseRetries++
+						last = time.Now()
+					}
+				}
 			}
 		} else if ctx.Err() != nil {
+			if r, ok := drainAccepted(); ok {
+				return r, nil
+			}
 			return Result{}, ctx.Err()
 		}
 		if time.Since(last) >= t.Idle {
+			if r, ok := drainAccepted(); ok {
+				return r, nil
+			}
 			return Result{}, context.DeadlineExceeded
 		}
 	}
+}
+
+func loadPendingReceipt(path string, t ticket) (Result, bool) {
+	if path == "" || t.Nonce == "" {
+		return Result{}, false
+	}
+	raw, err := os.ReadFile(path + ".pending")
+	if err != nil {
+		return Result{}, false
+	}
+	var pending Result
+	if strict.Decode(raw, &pending) != nil {
+		return Result{}, false
+	}
+	if pending.ID != t.Job.ID || pending.Nonce != t.Nonce || pending.Verdict == "" {
+		return Result{}, false
+	}
+	return pending, true
+}
+
+func reconcileInteractiveResult(m *mailbox, path string, t ticket, r Result, submitErr error) (Result, error) {
+	if submitErr != nil {
+		if m != nil {
+			select {
+			case accepted := <-m.accepted:
+				r, submitErr = accepted, nil
+			default:
+			}
+		}
+		if submitErr != nil {
+			if pending, ok := loadPendingReceipt(path, t); ok {
+				r, submitErr = pending, nil
+			}
+		}
+	}
+	if submitErr == nil {
+		pinnedGitDir := ""
+		if m != nil {
+			pinnedGitDir = m.pinnedGitDir
+		}
+		if pinnedGitDir != "" {
+			if err := verifyWorktreeGitDir(t.Job.Tree, pinnedGitDir); err != nil {
+				return Result{}, err
+			}
+		}
+		r.Warning, submitErr = t.Job.checkReceiptPinned(r, pinnedGitDir)
+	}
+	return r, submitErr
 }
 
 // SupportsHeadlessPersist reports whether this Gateway permits automatic
@@ -306,9 +415,7 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 		return Result{}, fault.New("HERDR_FENCE", "Terminal ownership changed. Inspect the run before retrying")
 	}
 	_ = os.Remove(t.pidPath(path))
-	if submitErr == nil {
-		r.Warning, submitErr = t.Job.checkReceipt(r)
-	}
+	r, submitErr = reconcileInteractiveResult(m, path, t, r, submitErr)
 	if submitErr != nil {
 		r = Result{ID: t.Job.ID, SHA: t.Job.SHA, Verdict: "ERROR", Reason: fault.Text(submitErr, "CLI_RECEIPT · Check terminal exit and worktree state")}
 		if errors.Is(submitErr, context.DeadlineExceeded) {

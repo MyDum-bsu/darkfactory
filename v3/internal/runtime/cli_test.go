@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"df3/internal/book"
 	"encoding/json"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -36,17 +38,32 @@ func cliJob(t *testing.T, seat Seat, role string) (Gateway, Job) {
 	return g, j
 }
 func TestDirectPTY(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	fakePiRunner := filepath.Join(fakeBinDir, "pi-runner")
+	if err := os.WriteFile(fakePiRunner, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	for _, seat := range fourAgents() {
 		t.Run(seat.Provider, func(t *testing.T) {
 			g, j := cliJob(t, seat, "worker")
+			wantBin := seat.Provider
+			if seat.Provider == "pi" {
+				g.Interactive.PiRunnerBin = fakePiRunner
+				wantBin = fakePiRunner
+			}
 			l, err := newLaunch(j, *g.Interactive)
 			if err != nil {
 				t.Fatal(err)
 			}
 			v := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
 			args := v.command(map[string]string{})
-			if l.Dir != j.Tree || args["cwd"] != j.Tree || l.Argv[0] != seat.Provider || g.TerminalName(j) != j.ID || v.labels()["herdr.space"] != g.Space || !strings.Contains(v.labels()["herdr.tab"], j.Task) {
+			if l.Dir != j.Tree || args["cwd"] != j.Tree || l.Argv[0] != wantBin || g.TerminalName(j) != j.ID || v.labels()["herdr.space"] != g.Space || !strings.Contains(v.labels()["herdr.tab"], j.Task) {
 				t.Fatal("missing terminal binding")
+			}
+			if seat.Provider == "pi" {
+				if l.Mode != CodexModePiPersistent || !slices.Contains(l.Argv, "bwrap-rw") || !slices.Contains(l.Argv, "--persistent") {
+					t.Fatalf("expected confined pi-persistent launch for pi worker, got mode=%q argv=%v", l.Mode, l.Argv)
+				}
 			}
 			for _, arg := range l.Argv {
 				if strings.Contains(arg, j.DataOnly) || strings.Contains(arg, v.Nonce) || slices.Contains([]string{"--print", "--headless", "--no-skills", "--no-mcp", "--tools", "--no-context-files", "danger-full-access"}, arg) {
@@ -77,6 +94,16 @@ func TestDirectPTY(t *testing.T) {
 				t.Fatal("fake check PTY")
 			}
 		})
+	}
+	// Quick profile pi worker stays non-persistent direct pi without --persistent.
+	g, j := cliJob(t, Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}, "worker")
+	j.Profile = book.ProfileQuick
+	l, err := newLaunch(j, *g.Interactive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Argv[0] != "pi" || slices.Contains(l.Argv, "--persistent") || slices.Contains(l.Argv, "openai/gpt-6.3-astra-persistent") {
+		t.Fatalf("quick pi worker must stay non-persistent direct pi, got argv=%v", l.Argv)
 	}
 }
 func TestSingleUseSubmission(t *testing.T) {
@@ -252,4 +279,511 @@ func TestPrivateWorkerReceipts(t *testing.T) {
 	if err != nil || bytes.Contains(blob, []byte(m.key)) || strings.Contains(socket, m.key) {
 		t.Fatal("capability stored")
 	}
+}
+
+func makeLinkedWorktreeJob(t *testing.T, branch string) (Gateway, Job, string, string, string) {
+	t.Helper()
+	baseRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRepo := filepath.Join(baseRoot, "main-repo")
+	if err := os.MkdirAll(mainRepo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "unit.cjs"), []byte("module.exports = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "add", "unit.cjs"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err := Git(mainRepo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a sibling branch to verify sibling refs are never touched.
+	if _, err := Git(mainRepo, "branch", "df3/T999", baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(baseRoot, "wt")
+	if _, err := Git(mainRepo, "worktree", "add", wtDir, "-b", branch); err != nil {
+		t.Fatal(err)
+	}
+	pinnedGitDir, err := resolveCanonicalGitDir(wtDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(baseRoot, "home")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.MkdirTemp("", "d3rcpt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	g := Gateway{
+		Interactive: &Interactive{Root: root, Home: home},
+		Dir:         t.TempDir(),
+		Runner:      "/usr/bin/false",
+		Space:       "sp-qa",
+		Scope:       []string{"unit.cjs", "new.txt"},
+		Wall:        25 * time.Second,
+		Idle:        15 * time.Second,
+	}
+	j := Job{
+		Seat:       pool[0],
+		Pool:       fourAgents(),
+		Role:       "worker",
+		Task:       "T11",
+		Effort:     "persistent",
+		ID:         "df3-" + strings.ToLower(rand.Text()),
+		Tree:       wtDir,
+		SHA:        baseSHA,
+		Main:       baseSHA,
+		BaseBranch: "main",
+		Branch:     branch,
+		ReadOnly:   false,
+		ScopeMode:  "strict",
+		Scope:      g.Scope,
+		DataOnly:   "Private intake text",
+	}
+	return g, j, mainRepo, pinnedGitDir, baseSHA
+}
+
+// buildExternalCommitBundle creates a commit descending from baseSHA in a separate
+// repository copy, writes the exact same file into wtDir (simulating bwrap-rw),
+// and returns (commitSHA, rawBundleBytes). Host repo refs remain untouched.
+func buildExternalCommitBundle(t *testing.T, mainRepo, wtDir, baseSHA, relFile, content, msg string) (string, []byte) {
+	t.Helper()
+	scratch := t.TempDir()
+	// Copy mainRepo into scratch without using git clone (protocol.allow=never).
+	cloneDir := filepath.Join(scratch, "copy")
+	if err := copyDirRecursive(mainRepo, cloneDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(cloneDir, "checkout", "-B", "work", baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneDir, relFile), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(cloneDir, "add", relFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(cloneDir, "commit", "-m", msg); err != nil {
+		t.Fatal(err)
+	}
+	commitSHA, err := Git(cloneDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(scratch, "handoff.bundle")
+	if _, err := Git(cloneDir, "bundle", "create", bundlePath, baseSHA+"..HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wtDir != "" {
+		if err := os.WriteFile(filepath.Join(wtDir, relFile), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return commitSHA, raw
+}
+
+func copyDirRecursive(src, dst string) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, info.Mode().Perm())
+	})
+}
+
+func padBundleToSize(t *testing.T, raw []byte, targetSize int) []byte {
+	t.Helper()
+	if len(raw) > targetSize {
+		t.Fatalf("bundle already larger than target %d: %d", targetSize, len(raw))
+	}
+	firstNL := bytes.IndexByte(raw, '\n')
+	if firstNL < 0 {
+		t.Fatal("malformed bundle header")
+	}
+	secondNL := bytes.IndexByte(raw[firstNL+1:], '\n')
+	if secondNL < 0 {
+		t.Fatal("malformed bundle prerequisite line")
+	}
+	insertAt := firstNL + 1 + secondNL
+	padLen := targetSize - len(raw)
+	out := make([]byte, 0, targetSize)
+	out = append(out, raw[:insertAt]...)
+	out = append(out, bytes.Repeat([]byte("x"), padLen)...)
+	out = append(out, raw[insertAt:]...)
+	if len(out) != targetSize {
+		t.Fatalf("padded size = %d, want %d", len(out), targetSize)
+	}
+	return out
+}
+
+func sendRawSubmission(t *testing.T, socket, key string, v Submission) response {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", socket, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	hello := make([]byte, 2*sha256.Size)
+	if _, err := io.ReadFull(conn, hello); err != nil {
+		t.Fatal(err)
+	}
+	challenge := hello[:sha256.Size]
+	if err := sign(conn, key, "request", challenge, v); err != nil {
+		t.Fatal(err)
+	}
+	var reply response
+	if err := verifyMessage(io.LimitReader(conn, 12<<20), key, "reply", challenge, &reply); err != nil {
+		t.Fatalf("failed reading raw reply: %v", err)
+	}
+	return reply
+}
+
+func TestConfinedBundleBoundsAndBaseValidation(t *testing.T) {
+	g, j, mainRepo, _, baseSHA := makeLinkedWorktreeJob(t, "df3/T11")
+	t.Chdir(j.Tree)
+	p := filepath.Join(g.Dir, j.ID)
+	m, err := openMailbox(t.Context(), g.Interactive.Root, p, ticket{Job: j, Nonce: rand.Text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.stop()
+
+	t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+	t.Setenv("DF3_RUN_PROOF", m.key)
+	t.Setenv("DF3_RUN_ID", j.ID)
+
+	// 1. Fail closed CONFINED_BASE_MISSING when DF3_CONFINED_GIT=1 and DF3_BASE_SHA is missing or invalid.
+	t.Setenv("DF3_CONFINED_GIT", "1")
+	for _, badBase := range []string{"", "not-a-sha", strings.Repeat("g", 40), strings.Repeat("a", 39)} {
+		t.Setenv("DF3_BASE_SHA", badBase)
+		err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: baseSHA, Evidence: "tested"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "CONFINED_BASE_MISSING") {
+			t.Fatalf("DF3_BASE_SHA=%q expected CONFINED_BASE_MISSING, got %v", badBase, err)
+		}
+	}
+	t.Setenv("DF3_CONFINED_GIT", "")
+
+	commitSHA, smallBundle := buildExternalCommitBundle(t, mainRepo, j.Tree, baseSHA, "new.txt", "confined change\n", "confined commit")
+	exact1MiB := padBundleToSize(t, smallBundle, MaxConfinedBundleBytes)
+	over1MiB := padBundleToSize(t, smallBundle, MaxConfinedBundleBytes+1)
+
+	// 2. Client Send rejects 1 MiB + 1 with BUNDLE_TOO_LARGE before dialing.
+	err = Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested", Bundle: over1MiB}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "BUNDLE_TOO_LARGE") {
+		t.Fatalf("client Send(1MiB+1) expected BUNDLE_TOO_LARGE, got %v", err)
+	}
+
+	// 3. Server mailbox.listen ALSO rejects raw 1 MiB + 1 with BUNDLE_TOO_LARGE (under 4 MiB LimitReader).
+	rawReply := sendRawSubmission(t, m.Addr().String(), m.key, Submission{
+		Command: "submit", Run: j.ID, Dir: j.Tree, SHA: commitSHA, Evidence: "tested", Bundle: over1MiB,
+	})
+	if rawReply.OK || !strings.Contains(rawReply.Message, "BUNDLE_TOO_LARGE") {
+		t.Fatalf("server mailbox(1MiB+1) expected BUNDLE_TOO_LARGE, got %+v", rawReply)
+	}
+
+	// 4. Exact 1 MiB (1,048,576 bytes) bundle is accepted cleanly over the Unix socket!
+	if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "exact 1MiB ok", Bundle: exact1MiB}, io.Discard); err != nil {
+		t.Fatalf("Send(exact 1MiB) failed: %v", err)
+	}
+	got := <-m.accepted
+	if got.SHA != commitSHA || got.Verdict != "DONE" {
+		t.Fatalf("unexpected accepted result: %+v", got)
+	}
+	hostBranchSHA, err := Git(mainRepo, "rev-parse", "refs/heads/df3/T11")
+	if err != nil || hostBranchSHA != commitSHA {
+		t.Fatalf("host branch ref = %q (err=%v), want %q", hostBranchSHA, err, commitSHA)
+	}
+	// Temp handoff ref must be cleaned up.
+	if _, err := Git(mainRepo, "rev-parse", "refs/df3-handoff/"+j.ID); err == nil {
+		t.Fatal("temporary handoff ref was not cleaned up")
+	}
+}
+
+func TestConfinedBundleRejectionRollbackAndCancellationAtomicity(t *testing.T) {
+	t.Run("missing_evidence_and_index_lock_rollback_then_retry", func(t *testing.T) {
+		g, j, mainRepo, pinnedGitDir, baseSHA := makeLinkedWorktreeJob(t, "df3/T21")
+		t.Chdir(j.Tree)
+		commitSHA, bundle := buildExternalCommitBundle(t, mainRepo, j.Tree, baseSHA, "new.txt", "v1\n", "commit v1")
+		p := filepath.Join(g.Dir, j.ID)
+
+		var injectLock atomic.Bool
+		injectLock.Store(true)
+		lockPath := filepath.Join(pinnedGitDir, "index.lock")
+
+		m, err := openMailboxWithHooks(t.Context(), g.Interactive.Root, p, ticket{Job: j, Nonce: rand.Text()}, mailboxHooks{
+			afterCAS: func() {
+				if injectLock.Load() {
+					_ = os.WriteFile(lockPath, []byte("locked"), 0600)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		t.Setenv("DF3_RUN_ID", j.ID)
+
+		// (a) Missing evidence rejected before touching any Git ref.
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "", Bundle: bundle}, io.Discard); err == nil || !strings.Contains(err.Error(), "SUBMIT_EVIDENCE") {
+			t.Fatalf("expected SUBMIT_EVIDENCE, got %v", err)
+		}
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T21"); ref != baseSHA {
+			t.Fatalf("branch moved on missing evidence: %s", ref)
+		}
+
+		// (b) Simulated index.lock post-CAS fails read-tree --reset and rolls back branch to baseSHA.
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested", Bundle: bundle}, io.Discard); err == nil {
+			t.Fatal("expected failure when index.lock blocks read-tree --reset")
+		}
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T21"); ref != baseSHA {
+			t.Fatalf("rollback failed to restore branch to %s, got %s", baseSHA, ref)
+		}
+		if sib, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T999"); sib != baseSHA {
+			t.Fatalf("sibling ref mutated: %s", sib)
+		}
+
+		// Remove lock, disable hook, retry on SAME lease -> succeeds!
+		_ = os.Remove(lockPath)
+		injectLock.Store(false)
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested retry", Bundle: bundle}, io.Discard); err != nil {
+			t.Fatalf("same-lease retry failed: %v", err)
+		}
+		if r := <-m.accepted; r.SHA != commitSHA {
+			t.Fatalf("unexpected retry receipt: %+v", r)
+		}
+	})
+
+	t.Run("pre_submit_and_post_cas_decoy_gitdir_tamper_and_same_lease_retry", func(t *testing.T) {
+		g, j, mainRepo, _, baseSHA := makeLinkedWorktreeJob(t, "df3/T22")
+		t.Chdir(j.Tree)
+		commitSHA, bundle := buildExternalCommitBundle(t, mainRepo, j.Tree, baseSHA, "new.txt", "tamper test\n", "commit tamper")
+
+		// Separate decoy Git repository.
+		decoyRepo, decoyHead := repo(t)
+		dotGitPath := filepath.Join(j.Tree, ".git")
+		origDotGit, err := os.ReadFile(dotGitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var swapPostCAS atomic.Bool
+		p := filepath.Join(g.Dir, j.ID)
+		m, err := openMailboxWithHooks(t.Context(), g.Interactive.Root, p, ticket{Job: j, Nonce: rand.Text()}, mailboxHooks{
+			afterCAS: func() {
+				if swapPostCAS.Load() {
+					_ = os.WriteFile(dotGitPath, []byte("gitdir: "+filepath.Join(decoyRepo, ".git")+"\n"), 0644)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		t.Setenv("DF3_RUN_ID", j.ID)
+
+		// Pre-submit .git swap -> rejected immediately with GITDIR_TAMPERED.
+		if err := os.WriteFile(dotGitPath, []byte("gitdir: "+filepath.Join(decoyRepo, ".git")+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested", Bundle: bundle}, io.Discard); err == nil || !strings.Contains(err.Error(), "GITDIR_TAMPERED") {
+			t.Fatalf("pre-submit swap expected GITDIR_TAMPERED, got %v", err)
+		}
+		if err := os.WriteFile(dotGitPath, origDotGit, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Post-CAS .git swap -> rejected with GITDIR_TAMPERED, host branch rolled back via pinnedGitDir, decoy untouched!
+		swapPostCAS.Store(true)
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested", Bundle: bundle}, io.Discard); err == nil || !strings.Contains(err.Error(), "GITDIR_TAMPERED") {
+			t.Fatalf("post-CAS swap expected GITDIR_TAMPERED, got %v", err)
+		}
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T22"); ref != baseSHA {
+			t.Fatalf("host branch not rolled back after post-CAS tamper: got %s want %s", ref, baseSHA)
+		}
+		if gotDecoy, _ := Git(decoyRepo, "rev-parse", "HEAD"); gotDecoy != decoyHead {
+			t.Fatalf("decoy repo HEAD was mutated! got %s want %s", gotDecoy, decoyHead)
+		}
+		if sib, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T999"); sib != baseSHA {
+			t.Fatalf("sibling ref mutated: %s", sib)
+		}
+
+		// Restore .git and retry on the SAME lease -> succeeds and advances ONLY refs/heads/df3/T22!
+		swapPostCAS.Store(false)
+		if err := os.WriteFile(dotGitPath, origDotGit, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "restored ok", Bundle: bundle}, io.Discard); err != nil {
+			t.Fatalf("retry after restoring .git failed: %v", err)
+		}
+		if r := <-m.accepted; r.SHA != commitSHA {
+			t.Fatalf("unexpected retry result: %+v", r)
+		}
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T22"); ref != commitSHA {
+			t.Fatalf("host branch not advanced: got %s want %s", ref, commitSHA)
+		}
+		if mainHead, _ := Git(mainRepo, "rev-parse", "refs/heads/main"); mainHead != baseSHA {
+			t.Fatalf("main ref moved: %s", mainHead)
+		}
+		if sib, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T999"); sib != baseSHA {
+			t.Fatalf("sibling ref moved: %s", sib)
+		}
+	})
+
+	t.Run("failed_rollback_cas_preserves_concurrently_advanced_commit", func(t *testing.T) {
+		g, j, mainRepo, pinnedGitDir, baseSHA := makeLinkedWorktreeJob(t, "df3/T23")
+		t.Chdir(j.Tree)
+		commitSHA, bundle := buildExternalCommitBundle(t, mainRepo, j.Tree, baseSHA, "new.txt", "first\n", "commit first")
+		// Prepare a second commit directly in mainRepo (not yet on df3/T23).
+		concurrentSHA, concurrentBundle := buildExternalCommitBundle(t, mainRepo, "", baseSHA, "unit.cjs", "module.exports = 2;\n", "concurrent commit")
+		tmpB := filepath.Join(t.TempDir(), "conc.bundle")
+		if err := os.WriteFile(tmpB, concurrentBundle, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := GitPinned(pinnedGitDir, j.Tree, "bundle", "unbundle", tmpB); err != nil {
+			t.Fatal(err)
+		}
+
+		p := filepath.Join(g.Dir, j.ID)
+		m, err := openMailboxWithHooks(t.Context(), g.Interactive.Root, p, ticket{Job: j, Nonce: rand.Text()}, mailboxHooks{
+			afterCAS: func() {
+				// Concurrently advance refs/heads/df3/T23 to concurrentSHA so validatePinned sees HEAD mismatch
+				// and triggers rollback whose update-ref CAS (expecting commitSHA) MUST fail without clobbering concurrentSHA!
+				_, _ = GitPinned(pinnedGitDir, j.Tree, "update-ref", "refs/heads/df3/T23", concurrentSHA)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		t.Setenv("DF3_RUN_ID", j.ID)
+
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested", Bundle: bundle}, io.Discard); err == nil {
+			t.Fatal("expected rejection when ref concurrently advanced")
+		}
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T23"); ref != concurrentSHA {
+			t.Fatalf("failed rollback CAS clobbered concurrent commit! got %s want %s", ref, concurrentSHA)
+		}
+	})
+
+	t.Run("cancellation_immediately_before_commit_point_rolls_back", func(t *testing.T) {
+		g, j, mainRepo, _, baseSHA := makeLinkedWorktreeJob(t, "df3/T24")
+		t.Chdir(j.Tree)
+		commitSHA, bundle := buildExternalCommitBundle(t, mainRepo, j.Tree, baseSHA, "new.txt", "before commit\n", "before commit")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := filepath.Join(g.Dir, j.ID)
+		tk := ticket{Job: j, Nonce: rand.Text()}
+		m, err := openMailboxWithHooks(ctx, g.Interactive.Root, p, tk, mailboxHooks{
+			beforeCommit: func() { cancel() },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		t.Setenv("DF3_RUN_ID", j.ID)
+
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "tested", Bundle: bundle}, io.Discard); err == nil {
+			t.Fatal("expected rejection when cancelled immediately before commit point")
+		}
+		m.stop()
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T24"); ref != baseSHA {
+			t.Fatalf("branch not rolled back on pre-commit cancellation: got %s want %s", ref, baseSHA)
+		}
+		if _, err := os.Stat(p + ".pending"); !os.IsNotExist(err) {
+			t.Fatalf(".pending must not be written on pre-commit cancellation, stat err=%v", err)
+		}
+		if len(m.accepted) != 0 {
+			t.Fatal("m.accepted must remain empty on pre-commit cancellation")
+		}
+		if _, recErr := reconcileInteractiveResult(m, p, tk, Result{}, context.DeadlineExceeded); recErr == nil {
+			t.Fatal("reconcileInteractiveResult must preserve timeout when nothing committed")
+		}
+	})
+
+	t.Run("cancellation_immediately_after_commit_point_retains_and_reconciles", func(t *testing.T) {
+		g, j, mainRepo, _, baseSHA := makeLinkedWorktreeJob(t, "df3/T25")
+		t.Chdir(j.Tree)
+		commitSHA, bundle := buildExternalCommitBundle(t, mainRepo, j.Tree, baseSHA, "new.txt", "after commit\n", "after commit")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := filepath.Join(g.Dir, j.ID)
+		tk := ticket{Job: j, Nonce: rand.Text()}
+		m, err := openMailboxWithHooks(ctx, g.Interactive.Root, p, tk, mailboxHooks{
+			afterCommit: func() { cancel() },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		t.Setenv("DF3_RUN_ID", j.ID)
+
+		// Even though ctx cancels immediately after Atomic(.pending), reply.OK MUST be true!
+		if err := Send(t.Context(), Submission{Run: j.ID, Command: "submit", SHA: commitSHA, Evidence: "committed ok", Bundle: bundle}, io.Discard); err != nil {
+			t.Fatalf("post-commit cancellation must still reply OK, got err=%v", err)
+		}
+		m.stop()
+
+		// Branch MUST remain at commitSHA (rollback disarmed).
+		if ref, _ := Git(mainRepo, "rev-parse", "refs/heads/df3/T25"); ref != commitSHA {
+			t.Fatalf("committed branch rolled back unexpectedly: got %s want %s", ref, commitSHA)
+		}
+		if _, err := os.Stat(p + ".pending"); err != nil {
+			t.Fatalf("committed .pending missing: %v", err)
+		}
+
+		// Case 1: Reconcile from m.accepted when waiter returned context.DeadlineExceeded.
+		rec1, err := reconcileInteractiveResult(m, p, tk, Result{}, context.DeadlineExceeded)
+		if err != nil || rec1.Verdict != "DONE" || rec1.SHA != commitSHA {
+			t.Fatalf("reconcile from m.accepted failed: rec=%+v err=%v", rec1, err)
+		}
+
+		// Case 2: Reconcile from persisted .pending even when m.accepted is already drained!
+		rec2, err := reconcileInteractiveResult(m, p, tk, Result{}, context.DeadlineExceeded)
+		if err != nil || rec2.Verdict != "DONE" || rec2.SHA != commitSHA {
+			t.Fatalf("reconcile from persisted .pending failed: rec=%+v err=%v", rec2, err)
+		}
+	})
 }

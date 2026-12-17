@@ -115,6 +115,9 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 	if cfg.PiCodexBin != "" && filepath.IsAbs(cfg.PiCodexBin) {
 		path = filepath.Dir(cfg.PiCodexBin) + ":" + path
 	}
+	if cfg.PiRunnerBin != "" && filepath.IsAbs(cfg.PiRunnerBin) {
+		path = filepath.Dir(cfg.PiRunnerBin) + ":" + path
+	}
 	if cfg.Bin != "" {
 		path = filepath.Dir(cfg.Bin) + ":" + path
 	}
@@ -122,6 +125,13 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 	env["HOME"] = cfg.Home
 	env["DF3_RUN_ID"] = j.ID
 	env["DF3_RUN_RECEIPT"] = socket
+	env["DF3_BASE_SHA"] = j.SHA
+	if hostHome, err := os.UserHomeDir(); err == nil && hostHome != "" && filepath.IsAbs(hostHome) {
+		catalogRoot := filepath.Join(hostHome, ".local", "share", "agent-catalog")
+		if st, err := os.Lstat(catalogRoot); err == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir() {
+			env["AGENT_CATALOG_ROOT"] = catalogRoot
+		}
+	}
 	env["GIT_ASKPASS"] = ""
 	env["GIT_CONFIG_NOSYSTEM"] = "1"
 	env["GIT_CONFIG_GLOBAL"] = "/dev/null"

@@ -150,7 +150,7 @@ REQUIRED_PROJECTS = {
 PRIVATE_LOCKED = {"personal-intel", "moml-course"}
 VALID_PROFILES = {"quick", "feature", "hardened", "research"}
 VALID_AGY_MODES = {"interactive_persist", "headless_persist"}
-VALID_CODEX_BACKENDS = {"codex", "pi", "auto"}
+VALID_CODEX_BACKENDS = {"codex", "pi", "auto", "pi-persistent"}
 VALID_BRANCHES = {"main", "master"}
 VALID_SCOPE_MODES = {"warn", "strict"}
 RETIRED_RE = re.compile(
@@ -319,6 +319,7 @@ if missing_req:
 state_root = home / cfg["state_rel"]
 bin_path = home / cfg["bin_rel"]
 agy_persist_bin = home / cfg["agy_persist_bin_rel"]
+pi_runner_bin = home / cfg.get("pi_runner_bin_rel", ".agents/bin/pi-runner")
 pi_codex_bin = home / cfg.get("pi_codex_bin_rel", ".agents/bin/pi-codex")
 reg_file = pathlib.Path(registry_path) if registry_path else (home / cfg["registry_rel"])
 tools_rel = str(cfg.get("tools_rel", "")).strip()
@@ -773,6 +774,7 @@ if output_path and not validate_only:
             f"    terminalroot: {yq(str(home / '.df3p' / str(int(p['rank']))))}",
             f"    terminal_bin: {yq(str(bin_path))}",
             f"    agy_persist_bin: {yq(str(agy_persist_bin))}",
+            f"    pi_runner_bin: {yq(str(pi_runner_bin))}",
             f"    pi_codex_bin: {yq(str(pi_codex_bin))}",
             f"    agy_mode: {yq(p.get('agy_mode', cfg.get('default_agy_mode', 'interactive_persist')))}",
             f"    agy_fallback: {'true' if p_agy_fallback else 'false'}",

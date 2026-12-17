@@ -889,3 +889,373 @@ func TestDevinLaunchPermissionModeDangerous(t *testing.T) {
 		})
 	}
 }
+
+func TestResolvePiRunnerBinFallback(t *testing.T) {
+	dir := t.TempDir()
+	runner := filepath.Join(dir, "pi-runner")
+	legacy := filepath.Join(dir, "pi-codex")
+	missing := filepath.Join(dir, "missing-bin")
+	if err := os.WriteFile(runner, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Prefers primary over legacy.
+	if got, ok := ResolvePiRunnerBin(runner, legacy); !ok || got != runner {
+		t.Fatalf("expected primary %q, got (%q, %v)", runner, got, ok)
+	}
+	// 2. Falls back to legacy when primary is missing.
+	if got, ok := ResolvePiRunnerBin(missing, legacy); !ok || got != legacy {
+		t.Fatalf("expected legacy fallback %q, got (%q, %v)", legacy, got, ok)
+	}
+	// 3. Explicit missing fails closed (no silent PATH hijack).
+	if got, ok := ResolvePiRunnerBin(missing, ""); ok || got != "" {
+		t.Fatalf("expected fail-closed on explicit missing primary, got (%q, %v)", got, ok)
+	}
+	// 4. Invalid exec names fail closed.
+	if _, ok := ResolvePiRunnerBin("/tmp/pi runner\n--evil", legacy); ok {
+		t.Fatal("accepted invalid primary exec name")
+	}
+	// 5. Ambient PATH lookup prefers pi-runner over pi-codex when both empty.
+	pathDir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("PATH", pathDir)
+	if err := os.WriteFile(filepath.Join(pathDir, "pi-codex"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResolvePiRunnerBin("", ""); !ok || filepath.Base(got) != "pi-codex" {
+		t.Fatalf("expected pi-codex fallback in PATH, got (%q, %v)", got, ok)
+	}
+	if err := os.WriteFile(filepath.Join(pathDir, "pi-runner"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResolvePiRunnerBin("", ""); !ok || filepath.Base(got) != "pi-runner" {
+		t.Fatalf("expected pi-runner preference in PATH, got (%q, %v)", got, ok)
+	}
+}
+
+func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
+	codexSeat := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	piOpenAISeat := Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}
+	piGoogleSeat := Seat{Provider: "pi", Family: "google", Model: "gemini-4-neon"}
+
+	binDir := t.TempDir()
+	fakeRunner := filepath.Join(binDir, "pi-runner")
+	missingRunner := filepath.Join(binDir, "missing-pi-runner")
+	if err := os.WriteFile(fakeRunner, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unified shouldUsePiPersistent truth table across both codex and pi providers.
+	for _, tc := range []struct {
+		name     string
+		role     string
+		readOnly bool
+		profile  string
+		effort   string
+		want     bool
+	}{
+		{"worker_feature_high", "worker", false, book.ProfileFeature, "high", true},
+		{"worker_research_medium", "worker", false, book.ProfileResearch, "medium", true},
+		{"worker_hardened_high", "worker", false, book.ProfileHardened, "high", true},
+		{"worker_unset_persistent", "worker", false, "", "persistent", true},
+		{"worker_quick_medium", "worker", false, book.ProfileQuick, "medium", false},
+		{"worker_quick_persistent", "worker", false, book.ProfileQuick, "persistent", false},
+		{"critic_feature_persistent", "critic", true, book.ProfileFeature, "persistent", false},
+		{"spec_critic_feature", "spec_critic", true, book.ProfileFeature, "high", false},
+		{"teamlead_feature", "teamlead", true, book.ProfileFeature, "high", false},
+		{"arbiter_feature", "arbiter", true, book.ProfileFeature, "high", false},
+	} {
+		j := Job{Role: tc.role, ReadOnly: tc.readOnly, Profile: tc.profile, Effort: tc.effort}
+		if got := shouldUsePiPersistent(j); got != tc.want {
+			t.Errorf("shouldUsePiPersistent(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Non-hardened feature/research worker under codex_backend=pi-persistent + !ExternalSandbox
+	//    launches confined pi-runner --sandbox bwrap-rw --persistent --model openai/gpt-6.3-astra-persistent.
+	for _, prof := range []string{book.ProfileFeature, book.ProfileResearch} {
+		g, w := cliJob(t, codexSeat, "worker")
+		w.Profile = prof
+		w.Effort = "high"
+		g.Interactive.CodexBackend = CodexBackendPiPersistent
+		g.Interactive.PiRunnerBin = fakeRunner
+		l, err := newLaunch(w, *g.Interactive)
+		if err != nil {
+			t.Fatalf("codex pi-persistent %s failed: %v", prof, err)
+		}
+		if l.Mode != CodexModePiPersistent || l.Argv[0] != fakeRunner {
+			t.Fatalf("expected confined pi-runner for %s, got mode=%q argv=%v", prof, l.Mode, l.Argv)
+		}
+		joined := strings.Join(l.Argv, " ")
+		for _, want := range []string{
+			"--model openai/gpt-6.3-astra-persistent",
+			"--persistent",
+			"--thinking high",
+			"--cwd " + w.Tree,
+			"--sandbox bwrap-rw",
+			"--interactive",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("%s argv missing %q: %v", prof, want, l.Argv)
+			}
+		}
+	}
+
+	// 3. ProfileHardened WITH ExternalSandbox=true + codex_backend="pi-persistent" launches direct interactive pi --persistent.
+	gExt, hw := cliJob(t, codexSeat, "worker")
+	hw.Profile = book.ProfileHardened
+	hw.Effort = "high"
+	gExt.Interactive.ExternalSandbox = true
+	gExt.Interactive.Machine = "oci-worker"
+	gExt.Interactive.CodexBackend = CodexBackendPiPersistent
+	lHardExt, err := newLaunch(hw, *gExt.Interactive)
+	if err != nil {
+		t.Fatalf("hardened+ExternalSandbox pi-persistent failed: %v", err)
+	}
+	if lHardExt.Mode != CodexModePiPersistent || lHardExt.Argv[0] != "pi" ||
+		!slices.Contains(lHardExt.Argv, "--persistent") || !slices.Contains(lHardExt.Argv, "openai/gpt-6.3-astra-persistent") {
+		t.Fatalf("expected direct pi --persistent under ExternalSandbox, got mode=%q argv=%v", lHardExt.Mode, lHardExt.Argv)
+	}
+
+	// 4. ProfileHardened WITHOUT ExternalSandbox:
+	//    - project-level codex_backend=pi-persistent retains native codex --sandbox workspace-write
+	//    - explicit job-level codex_backend=pi-persistent fails closed ErrDenied
+	//    - local pi/google/gemini-4-neon and pi/openai/gpt-6.3-astra hardened fail closed ErrDenied
+	gLoc, hwLoc := cliJob(t, codexSeat, "worker")
+	hwLoc.Profile = book.ProfileHardened
+	hwLoc.Effort = "high"
+	gLoc.Interactive.CodexBackend = CodexBackendPiPersistent
+	gLoc.Interactive.PiRunnerBin = fakeRunner
+	lHardLoc, err := newLaunch(hwLoc, *gLoc.Interactive)
+	if err != nil || lHardLoc.Argv[0] != "codex" || !slices.Contains(lHardLoc.Argv, "workspace-write") {
+		t.Fatalf("project-level hardened local must retain native codex, got err=%v argv=%v", err, lHardLoc.Argv)
+	}
+	hwExplicit := hwLoc
+	hwExplicit.CodexBackend = CodexBackendPiPersistent
+	if _, err := newLaunch(hwExplicit, *gLoc.Interactive); err != book.ErrDenied {
+		t.Fatalf("explicit job codex_backend=pi-persistent on local hardened expected ErrDenied, got %v", err)
+	}
+	for _, piSeat := range []Seat{piGoogleSeat, piOpenAISeat} {
+		gPiH, piHard := cliJob(t, piSeat, "worker")
+		piHard.Profile = book.ProfileHardened
+		gPiH.Interactive.PiRunnerBin = fakeRunner
+		if _, err := newLaunch(piHard, *gPiH.Interactive); err != book.ErrDenied {
+			t.Fatalf("local hardened %s/%s expected ErrDenied, got %v", piSeat.Family, piSeat.Model, err)
+		}
+	}
+
+	// 5. Strict Family Attribution (W15A-R5-01):
+	//    Local pi/google/gemini-4-neon feature worker MUST preserve google/gemini-4-neon (NEVER substitute OpenAI Astra!).
+	gGoog, googW := cliJob(t, piGoogleSeat, "worker")
+	googW.Profile = book.ProfileFeature
+	googW.Effort = "high"
+	gGoog.Interactive.PiRunnerBin = fakeRunner
+	lGoog, err := newLaunch(googW, *gGoog.Interactive)
+	if err != nil {
+		t.Fatalf("local pi/google/gemini-4-neon feature failed: %v", err)
+	}
+	if lGoog.Mode != CodexModePiPersistent || lGoog.Argv[0] != fakeRunner ||
+		!slices.Contains(lGoog.Argv, "google/gemini-4-neon") || !slices.Contains(lGoog.Argv, "bwrap-rw") {
+		t.Fatalf("unexpected local google pi launch: mode=%q argv=%v", lGoog.Mode, lGoog.Argv)
+	}
+	if slices.Contains(lGoog.Argv, "--persistent") || strings.Contains(strings.Join(lGoog.Argv, " "), "openai/") {
+		t.Fatalf("non-OpenAI pi seat must NEVER substitute OpenAI or pass --persistent: %v", lGoog.Argv)
+	}
+	// With ExternalSandbox=true, pi/google/gemini-4-neon hardened preserves google/gemini-4-neon directly on pi.
+	gGoogExt, googH := cliJob(t, piGoogleSeat, "worker")
+	googH.Profile = book.ProfileHardened
+	googH.Effort = "high"
+	gGoogExt.Interactive.ExternalSandbox = true
+	gGoogExt.Interactive.Machine = "oci-worker"
+	lGoogExt, err := newLaunch(googH, *gGoogExt.Interactive)
+	if err != nil || lGoogExt.Argv[0] != "pi" || !slices.Contains(lGoogExt.Argv, "google/gemini-4-neon") || strings.Contains(strings.Join(lGoogExt.Argv, " "), "openai/") {
+		t.Fatalf("external sandbox google hardened launch unexpected: err=%v argv=%v", err, lGoogExt.Argv)
+	}
+
+	// 6. Fail closed ErrDenied when pi-runner is missing on !ExternalSandbox (NEVER downgrade to unconfined plain pi!).
+	for _, seat := range []Seat{codexSeat, piOpenAISeat, piGoogleSeat} {
+		gMiss, wMiss := cliJob(t, seat, "worker")
+		wMiss.Profile = book.ProfileFeature
+		wMiss.Effort = "high"
+		gMiss.Interactive.CodexBackend = CodexBackendPiPersistent
+		gMiss.Interactive.PiRunnerBin = missingRunner
+		if _, err := newLaunch(wMiss, *gMiss.Interactive); err != book.ErrDenied {
+			t.Fatalf("missing pi-runner for %s/%s expected ErrDenied, got %v", seat.Provider, seat.Family, err)
+		}
+	}
+
+	// 7. Quick workers ALWAYS non-persistent writable (omitting persistent & --enable goals even when Effort=="persistent"!).
+	for _, eff := range []string{"medium", "persistent"} {
+		gQ, qW := cliJob(t, codexSeat, "worker")
+		qW.Profile = book.ProfileQuick
+		qW.Effort = eff
+		gQ.Interactive.CodexBackend = CodexBackendPiPersistent
+		gQ.Interactive.PiRunnerBin = fakeRunner
+		lQ, err := newLaunch(qW, *gQ.Interactive)
+		if err != nil {
+			t.Fatalf("quick codex worker (effort=%s) failed: %v", eff, err)
+		}
+		joined := strings.Join(lQ.Argv, " ")
+		if lQ.Argv[0] != "codex" || !slices.Contains(lQ.Argv, "workspace-write") {
+			t.Fatalf("quick codex worker (effort=%s) must use native workspace-write, got %v", eff, lQ.Argv)
+		}
+		if strings.Contains(joined, "persistent") || slices.Contains(lQ.Argv, "goals") || slices.Contains(lQ.Argv, "bwrap-ro") {
+			t.Fatalf("quick codex worker (effort=%s) must omit persistent/goals/bwrap-ro: %v", eff, lQ.Argv)
+		}
+
+		// Quick worker under pi provider also stays non-persistent.
+		gQP, qWP := cliJob(t, piOpenAISeat, "worker")
+		qWP.Profile = book.ProfileQuick
+		qWP.Effort = eff
+		lQP, err := newLaunch(qWP, *gQP.Interactive)
+		if err != nil {
+			t.Fatalf("quick pi worker (effort=%s) failed: %v", eff, err)
+		}
+		if lQP.Argv[0] != "pi" || strings.Contains(strings.Join(lQP.Argv, " "), "persistent") {
+			t.Fatalf("quick pi worker (effort=%s) must stay non-persistent pi: %v", eff, lQP.Argv)
+		}
+	}
+
+	// 8. Read-only reviewers under codex_backend=pi-persistent stay non-persistent on bwrap-ro (or hardened read-only under ExternalSandbox).
+	gRev, rev := cliJob(t, codexSeat, "critic")
+	rev.Profile = book.ProfileFeature
+	rev.Effort = "high"
+	gRev.Interactive.CodexBackend = CodexBackendPiPersistent
+	gRev.Interactive.PiRunnerBin = fakeRunner
+	lRev, err := newLaunch(rev, *gRev.Interactive)
+	if err != nil {
+		t.Fatalf("pi-persistent critic failed: %v", err)
+	}
+	if lRev.Argv[0] != fakeRunner || lRev.Mode != CodexModePiRunner || !slices.Contains(lRev.Argv, "bwrap-ro") || slices.Contains(lRev.Argv, "--persistent") {
+		t.Fatalf("critic under pi-persistent must use bwrap-ro without --persistent, got mode=%q argv=%v", lRev.Mode, lRev.Argv)
+	}
+
+	// 9. Verify real fleet-prod.json darkfactory entry directly via newLaunch for feature, quick (medium & persistent), and critic.
+	fleetRaw, err := os.ReadFile(filepath.Join("..", "..", "ops", "cutover", "fleet-prod.json"))
+	if err != nil {
+		t.Fatalf("read fleet-prod.json: %v", err)
+	}
+	var fleetDoc struct {
+		Projects []struct {
+			Project         string `json:"project"`
+			DefaultProfile  string `json:"default_profile"`
+			CodexBackend    string `json:"codex_backend"`
+			ExternalSandbox bool   `json:"external_sandbox"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(fleetRaw, &fleetDoc); err != nil {
+		t.Fatal(err)
+	}
+	foundDF := false
+	for _, p := range fleetDoc.Projects {
+		if p.Project != "darkfactory" {
+			continue
+		}
+		foundDF = true
+		if p.CodexBackend != CodexBackendPiPersistent || p.DefaultProfile != book.ProfileFeature || p.ExternalSandbox {
+			t.Fatalf("unexpected darkfactory fleet entry: %+v", p)
+		}
+		gDF, wDF := cliJob(t, codexSeat, "worker")
+		gDF.Interactive.CodexBackend = p.CodexBackend
+		gDF.Interactive.ExternalSandbox = p.ExternalSandbox
+		gDF.Interactive.PiRunnerBin = fakeRunner
+
+		// Feature worker -> confined pi-runner --sandbox bwrap-rw --persistent.
+		wDF.Profile = p.DefaultProfile
+		wDF.Effort = "high"
+		lDF, err := newLaunch(wDF, *gDF.Interactive)
+		if err != nil || lDF.Argv[0] != fakeRunner || lDF.Mode != CodexModePiPersistent || !slices.Contains(lDF.Argv, "bwrap-rw") || !slices.Contains(lDF.Argv, "--persistent") {
+			t.Fatalf("darkfactory feature worker launch unexpected: err=%v mode=%q argv=%v", err, lDF.Mode, lDF.Argv)
+		}
+
+		// Quick worker with BOTH medium and persistent effort -> native writable codex omitting persistent & --enable goals!
+		for _, eff := range []string{"medium", "persistent"} {
+			qDF := wDF
+			qDF.Profile = book.ProfileQuick
+			qDF.Effort = eff
+			lqDF, err := newLaunch(qDF, *gDF.Interactive)
+			if err != nil {
+				t.Fatalf("darkfactory quick worker (effort=%s) failed: %v", eff, err)
+			}
+			joined := strings.Join(lqDF.Argv, " ")
+			if lqDF.Argv[0] != "codex" || !slices.Contains(lqDF.Argv, "workspace-write") ||
+				strings.Contains(joined, "persistent") || slices.Contains(lqDF.Argv, "goals") || slices.Contains(lqDF.Argv, "bwrap-ro") {
+				t.Fatalf("darkfactory quick worker (effort=%s) must be writable non-persistent codex: %v", eff, lqDF.Argv)
+			}
+		}
+	}
+	if !foundDF {
+		t.Fatal("darkfactory entry missing in fleet-prod.json")
+	}
+}
+
+func TestPiRunnerWrapperScriptContract(t *testing.T) {
+	wrapper, err := filepath.Abs(filepath.Join("..", "..", "..", "ops", "bin", "pi-runner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(wrapper)
+	if err != nil {
+		t.Fatalf("ops/bin/pi-runner missing: %v", err)
+	}
+	if st.Mode().Perm()&0111 == 0 {
+		t.Fatalf("ops/bin/pi-runner must be executable (0755), got %o", st.Mode().Perm())
+	}
+
+	stubDir := t.TempDir()
+	fakePi := filepath.Join(stubDir, "fake-pi")
+	if err := os.WriteFile(fakePi, []byte("#!/usr/bin/env bash\nprintf 'PWD=%s\\n' \"$PWD\"\nprintf 'ARG=%s\\n' \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+
+	// 1. --version reports df3-pi-runner.
+	verOut, err := exec.CommandContext(t.Context(), wrapper, "--version").CombinedOutput()
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(verOut)), "df3-pi-runner ") {
+		t.Fatalf("unexpected --version: err=%v out=%s", err, verOut)
+	}
+
+	// 2. --persistent forwards --persistent (omits --no-session) and preserves explicit non-OpenAI <family>/<model>.
+	cmd := exec.CommandContext(t.Context(), wrapper, "--model", "google/gemini-4-neon", "--persistent", "--thinking", "high", "--cwd", workDir, "--", "run task")
+	cmd.Env = append(os.Environ(), "PI_BIN="+fakePi)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("pi-runner --persistent failed: %v\n%s", err, out)
+	}
+	text := string(out)
+	for _, want := range []string{"ARG=--persistent", "ARG=google/gemini-4-neon", "ARG=--thinking", "ARG=high"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("pi-runner output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "ARG=--no-session") || strings.Contains(text, "openai/google/") {
+		t.Fatalf("unexpected --no-session or openai prefix in output:\n%s", text)
+	}
+
+	// 3. Reject --persistent combined with read-only or bwrap-ro, and reject --read-only with bwrap-rw.
+	for _, badArgs := range [][]string{
+		{"--persistent", "--read-only", "--dry-run", "--", "hi"},
+		{"--persistent", "--sandbox", "read-only", "--dry-run", "--", "hi"},
+		{"--persistent", "--sandbox", "bwrap-ro", "--cwd", workDir, "--dry-run", "--", "hi"},
+		{"--read-only", "--sandbox", "bwrap-rw", "--cwd", workDir, "--dry-run", "--", "hi"},
+	} {
+		c := exec.CommandContext(t.Context(), wrapper, badArgs...)
+		c.Env = append(os.Environ(), "PI_BIN="+fakePi, "DF3_BASE_SHA="+strings.Repeat("a", 40))
+		if bOut, err := c.CombinedOutput(); err == nil {
+			t.Errorf("expected fail-closed exit for %v, got success:\n%s", badArgs, bOut)
+		}
+	}
+
+	// 4. Reject --sandbox bwrap-rw when DF3_BASE_SHA is missing or invalid (exit 2).
+	for _, badSHA := range []string{"", "short", strings.Repeat("z", 40)} {
+		c := exec.CommandContext(t.Context(), wrapper, "--sandbox", "bwrap-rw", "--cwd", workDir, "--dry-run", "--", "hi")
+		c.Env = append(os.Environ(), "PI_BIN="+fakePi, "DF3_BASE_SHA="+badSHA)
+		if bOut, err := c.CombinedOutput(); err == nil || !strings.Contains(string(bOut), "DF3_BASE_SHA") {
+			t.Errorf("DF3_BASE_SHA=%q expected fail-closed rejection, got err=%v out=%s", badSHA, err, bOut)
+		}
+	}
+}

@@ -28,14 +28,36 @@ const (
 	// CodexBackendAuto automatically routes non-persistent Codex seats through
 	// `pi-codex` when available and falls back to native `codex` + bwrap otherwise.
 	CodexBackendAuto = "auto"
+	// CodexBackendPiPersistent routes persistent-eligible workers through confined
+	// `pi-runner --sandbox bwrap-rw --persistent` (or interactive `pi --persistent`
+	// under verified ExternalSandbox), while keeping quick workers non-persistent
+	// writable and read-only reviews on `bwrap-ro` (non-persistent).
+	CodexBackendPiPersistent = "pi-persistent"
 
-	// CodexModePi marks Herdr terminal launches routed through `pi-codex`.
+	// CodexModePi marks Herdr terminal launches routed through legacy `pi-codex`.
 	CodexModePi = "pi-codex"
+	// CodexModePiRunner marks non-persistent Herdr terminal launches routed through `pi-runner`.
+	CodexModePiRunner = "pi-runner"
+	// CodexModePiPersistent marks persistent-eligible worker launches routed through Pi.
+	CodexModePiPersistent = "pi-persistent"
 )
 
 // ValidCodexBackend reports whether mode is empty or a supported Codex backend policy.
 func ValidCodexBackend(mode string) bool {
-	return mode == "" || mode == CodexBackendCodex || mode == CodexBackendPi || mode == CodexBackendAuto
+	return mode == "" || mode == CodexBackendCodex || mode == CodexBackendPi || mode == CodexBackendAuto || mode == CodexBackendPiPersistent
+}
+
+// shouldUsePiPersistent is the single unified eligibility rule shared by both
+// provider="pi" and provider="codex" (with codex_backend="pi-persistent").
+// Quick profile workers and read-only roles ALWAYS return false.
+func shouldUsePiPersistent(j Job) bool {
+	if j.Role != "worker" || j.ReadOnly || j.Profile == book.ProfileQuick {
+		return false
+	}
+	return j.Effort == "persistent" ||
+		j.Profile == book.ProfileFeature ||
+		j.Profile == book.ProfileResearch ||
+		j.Profile == book.ProfileHardened
 }
 
 // RequiresNativeCodex reports whether j requires full native `codex` CLI + Linux
@@ -76,45 +98,95 @@ func validExecName(bin string) bool {
 	return bin == "" || !strings.ContainsAny(bin, "\x00\n\r\t ")
 }
 
+func checkExecFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
+}
+
+func resolveExplicitExec(bin string) (string, bool) {
+	if filepath.IsAbs(bin) {
+		if checkExecFile(bin) {
+			return bin, true
+		}
+		return "", false
+	}
+	if found, err := exec.LookPath(bin); err == nil {
+		return found, true
+	}
+	return "", false
+}
+
+// ResolvePiRunnerBin locates an executable Pi sandbox wrapper, preferring
+// primary (PiRunnerBin) -> legacy (PiCodexBin) -> `pi-runner` -> `pi-codex`.
+// When primary or legacy is explicitly configured, missing configured binaries
+// fail closed rather than silently falling back to ambient PATH entries.
+func ResolvePiRunnerBin(primary, legacy string) (string, bool) {
+	p := strings.TrimSpace(primary)
+	l := strings.TrimSpace(legacy)
+	if !validExecName(p) || !validExecName(l) {
+		return "", false
+	}
+	if p != "" || l != "" {
+		if p != "" {
+			if found, ok := resolveExplicitExec(p); ok {
+				return found, true
+			}
+		}
+		if l != "" {
+			if found, ok := resolveExplicitExec(l); ok {
+				return found, true
+			}
+		}
+		return "", false
+	}
+	home, _ := os.UserHomeDir()
+	for _, name := range []string{"pi-runner", "pi-codex"} {
+		if found, err := exec.LookPath(name); err == nil {
+			return found, true
+		}
+		if home != "" {
+			cand := filepath.Join(home, ".agents", "bin", name)
+			if checkExecFile(cand) {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
 // ResolvePiCodexBin locates an executable `pi-codex` wrapper binary.
 func ResolvePiCodexBin(configured string) (string, bool) {
 	bin := strings.TrimSpace(configured)
 	if !validExecName(bin) {
 		return "", false
 	}
-	checkFile := func(p string) bool {
-		st, err := os.Stat(p)
-		return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
-	}
 	if bin != "" {
-		if filepath.IsAbs(bin) {
-			if checkFile(bin) {
-				return bin, true
-			}
-			return "", false
-		}
-		if found, err := exec.LookPath(bin); err == nil {
-			return found, true
-		}
-		return "", false
+		return resolveExplicitExec(bin)
 	}
 	if found, err := exec.LookPath("pi-codex"); err == nil {
 		return found, true
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cand := filepath.Join(home, ".agents", "bin", "pi-codex")
-		if checkFile(cand) {
+		if checkExecFile(cand) {
 			return cand, true
 		}
 	}
 	return "", false
 }
 
-// ResolveCodexBackend decides whether a Codex-provider job routes through `pi-codex`
-// or preserves native `codex` CLI + Linux bwrap sandbox, enforcing fail-closed validation.
-func ResolveCodexBackend(j Job, cfg Interactive) (usePi bool, piBin string, err error) {
-	if !ValidCodexBackend(j.CodexBackend) || !ValidCodexBackend(cfg.CodexBackend) || !validExecName(cfg.PiCodexBin) {
-		return false, "", book.ErrDenied
+type codexRouteKind int
+
+const (
+	codexRouteNative codexRouteKind = iota
+	codexRoutePiWrapper
+	codexRoutePiPersistent
+	codexRoutePiDirect
+)
+
+func resolveCodexRoute(j Job, cfg Interactive) (kind codexRouteKind, piBin string, err error) {
+	if !ValidCodexBackend(j.CodexBackend) || !ValidCodexBackend(cfg.CodexBackend) || !validExecName(cfg.PiRunnerBin) || !validExecName(cfg.PiCodexBin) {
+		return codexRouteNative, "", book.ErrDenied
 	}
 	policy := cfg.CodexBackend
 	explicitJob := false
@@ -127,31 +199,115 @@ func ResolveCodexBackend(j Job, cfg Interactive) (usePi bool, piBin string, err 
 	}
 	switch policy {
 	case CodexBackendCodex:
-		return false, "", nil
+		return codexRouteNative, "", nil
 	case CodexBackendPi:
 		if RequiresNativeCodex(j, cfg) {
 			if explicitJob {
-				return false, "", book.ErrDenied
+				return codexRouteNative, "", book.ErrDenied
 			}
-			return false, "", nil
+			return codexRouteNative, "", nil
 		}
-		resolved, ok := ResolvePiCodexBin(cfg.PiCodexBin)
+		resolved, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
 		if !ok {
-			return false, "", book.ErrDenied
+			return codexRouteNative, "", book.ErrDenied
 		}
-		return true, resolved, nil
+		return codexRoutePiWrapper, resolved, nil
 	case CodexBackendAuto:
 		if !IsAutoPiCodexEligible(j, cfg) {
-			return false, "", nil
+			return codexRouteNative, "", nil
 		}
-		resolved, ok := ResolvePiCodexBin(cfg.PiCodexBin)
+		resolved, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
 		if !ok {
-			return false, "", nil
+			return codexRouteNative, "", nil
 		}
-		return true, resolved, nil
+		return codexRoutePiWrapper, resolved, nil
+	case CodexBackendPiPersistent:
+		// Case 1: Hardened without ExternalSandbox retains native codex (or fails closed if explicit).
+		if j.Profile == book.ProfileHardened && !cfg.ExternalSandbox {
+			if explicitJob {
+				return codexRouteNative, "", book.ErrDenied
+			}
+			return codexRouteNative, "", nil
+		}
+		// Case 2: Persistent-eligible worker -> confined pi-runner --sandbox bwrap-rw (or direct pi under ExternalSandbox).
+		if shouldUsePiPersistent(j) {
+			if cfg.ExternalSandbox {
+				return codexRoutePiPersistent, "pi", nil
+			}
+			resolved, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
+			if !ok {
+				return codexRouteNative, "", book.ErrDenied
+			}
+			return codexRoutePiPersistent, resolved, nil
+		}
+		// Case 3: Quick/non-persistent writable worker -> native codex locally, non-persistent pi under ExternalSandbox.
+		if j.Role == "worker" && !j.ReadOnly {
+			if cfg.ExternalSandbox {
+				return codexRoutePiDirect, "pi", nil
+			}
+			return codexRouteNative, "", nil
+		}
+		// Case 4: Read-only reviewers -> non-persistent pi-runner (bwrap-ro or hardened read-only).
+		resolved, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
+		if !ok {
+			return codexRouteNative, "", book.ErrDenied
+		}
+		return codexRoutePiWrapper, resolved, nil
 	default:
-		return false, "", book.ErrDenied
+		return codexRouteNative, "", book.ErrDenied
 	}
+}
+
+// ResolveCodexBackend decides whether a Codex-provider job routes through Pi
+// or preserves native `codex` CLI + Linux bwrap sandbox, enforcing fail-closed validation.
+func ResolveCodexBackend(j Job, cfg Interactive) (usePi bool, piBin string, err error) {
+	route, bin, err := resolveCodexRoute(j, cfg)
+	if err != nil {
+		return false, "", err
+	}
+	return route != codexRouteNative, bin, nil
+}
+
+func piPersistentTarget(j Job, effort string) (targetModel string, persistentFlag bool, thinking string) {
+	if j.Seat.Family == "openai" && j.Seat.Model == "gpt-6.3-astra" {
+		return "openai/gpt-6.3-astra-persistent", true, "high"
+	}
+	return j.Seat.Family + "/" + j.Seat.Model, false, effort
+}
+
+func buildPiPersistentArgv(j Job, cfg Interactive, piBin, effort, prompt string) ([]string, error) {
+	targetModel, persistentFlag, thinking := piPersistentTarget(j, effort)
+	if cfg.ExternalSandbox {
+		argv := []string{"pi", "--model", targetModel}
+		if persistentFlag {
+			argv = append(argv, "--persistent")
+		}
+		argv = append(argv, "--thinking", thinking, "--", prompt)
+		return argv, nil
+	}
+	if j.Profile == book.ProfileHardened {
+		return nil, book.ErrDenied
+	}
+	if piBin == "" {
+		var ok bool
+		piBin, ok = ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin)
+		if !ok {
+			return nil, book.ErrDenied
+		}
+	}
+	argv := []string{piBin, "--model", targetModel}
+	if persistentFlag {
+		argv = append(argv, "--persistent")
+	}
+	argv = append(argv, "--thinking", thinking, "--cwd", j.Tree, "--sandbox", "bwrap-rw", "--interactive", "--", prompt)
+	return argv, nil
+}
+
+func piWrapperMode(piBin string) string {
+	if filepath.Base(piBin) == "pi-runner" {
+		return CodexModePiRunner
+	}
+	return CodexModePi
 }
 
 func hasSpecReviewsAncestor(cleanAbs string) bool {

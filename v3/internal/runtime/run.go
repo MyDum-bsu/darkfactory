@@ -22,52 +22,107 @@ import (
 	"time"
 )
 
+func gitPinnedCommand(ctx context.Context, gitDir, workTree string, args ...string) *exec.Cmd {
+	pinned := make([]string, 0, len(args)+4)
+	pinned = append(pinned, "--git-dir", gitDir, "--work-tree", workTree)
+	pinned = append(pinned, args...)
+	return gitCommand(ctx, workTree, pinned...)
+}
+
+func gitCmdOrPinned(ctx context.Context, gitDir, workTree string, args ...string) *exec.Cmd {
+	if gitDir != "" {
+		return gitPinnedCommand(ctx, gitDir, workTree, args...)
+	}
+	return gitCommand(ctx, workTree, args...)
+}
+
+func gitFaultForArgs(args []string, e error) error {
+	if _, ok := e.(*fault.Fault); ok {
+		return e
+	}
+	code, detail := "GIT_FAILED", "Verify repository and working tree state"
+	if len(args) > 0 {
+		switch args[0] {
+		case "merge", "merge-tree":
+			code, detail = "GIT_CONFLICT", "Merge the current base and resolve conflicts before submitting"
+		case "worktree":
+			code, detail = "GIT_WORKTREE", "Check branch ownership, worktree registration and free disk space"
+		case "rev-parse":
+			code, detail = "GIT_REF", "Check the configured repository and base branch"
+		case "merge-base":
+			code, detail = "GIT_ANCESTRY", "The candidate must descend from the assigned commit"
+		}
+	}
+	return fault.New(code, detail)
+}
+
 func Git(dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	c := gitCommand(ctx, dir, args...)
 	b, e := gitOutput(c)
 	if e != nil {
-		if _, ok := e.(*fault.Fault); ok {
-			return "", e
-		}
-		code, detail := "GIT_FAILED", "Verify repository and working tree state"
-		if len(args) > 0 {
-			switch args[0] {
-			case "merge", "merge-tree":
-				code, detail = "GIT_CONFLICT", "Merge the current base and resolve conflicts before submitting"
-			case "worktree":
-				code, detail = "GIT_WORKTREE", "Check branch ownership, worktree registration and free disk space"
-			case "rev-parse":
-				code, detail = "GIT_REF", "Check the configured repository and base branch"
-			case "merge-base":
-				code, detail = "GIT_ANCESTRY", "The candidate must descend from the assigned commit"
-			}
-		}
-		return "", fault.New(code, detail)
+		return "", gitFaultForArgs(args, e)
 	}
 	return strings.TrimSuffix(string(b), "\n"), nil
 }
+
+// GitPinned executes system Git bound strictly to explicit --git-dir and
+// --work-tree paths without re-discovering <workTree>/.git.
+func GitPinned(gitDir, workTree string, args ...string) (string, error) {
+	if gitDir == "" || !filepath.IsAbs(gitDir) || workTree == "" || !filepath.IsAbs(workTree) {
+		return "", fault.New("GITDIR_TAMPERED", "Pinned Git requires absolute gitDir and workTree paths")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := gitPinnedCommand(ctx, gitDir, workTree, args...)
+	b, e := gitOutput(c)
+	if e != nil {
+		return "", gitFaultForArgs(args, e)
+	}
+	return strings.TrimSuffix(string(b), "\n"), nil
+}
+
+func gitOrPinned(gitDir, workTree string, args ...string) (string, error) {
+	if gitDir != "" {
+		return GitPinned(gitDir, workTree, args...)
+	}
+	return Git(workTree, args...)
+}
+
 func Clean(tree, sha string) bool {
-	return atHead(tree, sha) && cleanStatus(tree)
+	return CleanPinned("", tree, sha)
+}
+func CleanPinned(gitDir, tree, sha string) bool {
+	return atHeadPinned(gitDir, tree, sha) && cleanStatusPinned(gitDir, tree)
 }
 func atHead(tree, sha string) bool {
-	top, e := Git(tree, "rev-parse", "--show-toplevel")
+	return atHeadPinned("", tree, sha)
+}
+func atHeadPinned(gitDir, tree, sha string) bool {
+	top, e := gitOrPinned(gitDir, tree, "rev-parse", "--show-toplevel")
 	if e != nil || top != tree {
 		return false
 	}
-	head, e := Git(tree, "rev-parse", "HEAD")
+	head, e := gitOrPinned(gitDir, tree, "rev-parse", "HEAD")
 	return e == nil && head == sha
 }
 func cleanStatus(tree string) bool {
-	status, e := Git(tree, "status", "--porcelain=v1", "--untracked-files=all")
+	return cleanStatusPinned("", tree)
+}
+func cleanStatusPinned(gitDir, tree string) bool {
+	status, e := gitOrPinned(gitDir, tree, "status", "--porcelain=v1", "--untracked-files=all")
 	return e == nil && status == ""
 }
 
 // WithinScope checks committed changes as well as proposed patches, so an
 // enrolled site driver cannot bypass the controller's path and mode rules.
 func WithinScope(tree, base, sha string, scope []string) bool {
-	raw, e := Git(tree, "diff", "--raw", "-z", "--no-renames", base, sha)
+	return WithinScopePinned("", tree, base, sha, scope)
+}
+
+func WithinScopePinned(gitDir, tree, base, sha string, scope []string) bool {
+	raw, e := gitOrPinned(gitDir, tree, "diff", "--raw", "-z", "--no-renames", base, sha)
 	if e != nil {
 		return false
 	}

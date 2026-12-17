@@ -317,9 +317,17 @@ esac
 		{"native_codex_worker", Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, "worker", ""},
 		{"pi_worker", Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}, "worker", ""},
 	}
+	fakePiRunnerDir := t.TempDir()
+	fakePiRunner := filepath.Join(fakePiRunnerDir, "pi-runner")
+	if err := os.WriteFile(fakePiRunner, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g, j := cliJob(t, tc.seat, tc.role)
+			if tc.seat.Provider == "pi" {
+				g.Interactive.PiRunnerBin = fakePiRunner
+			}
 			l, err := newLaunch(j, *g.Interactive)
 			if err != nil {
 				t.Fatal(err)
@@ -1275,13 +1283,13 @@ esac
 		if err := os.WriteFile(screenFile, []byte(`{"text":"Reached free model rate limit, reset in 0 seconds"}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 80*time.Millisecond, screenFile)
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		tk, b, mb, logFile := setupWaitHarness(t, devinSeat, 400*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 		defer cancel()
 
 		go func() {
-			// Wait past tick #1 (80ms) + retry buffer (20ms) + tick #2 (160ms), then accept verdict.
-			time.Sleep(220 * time.Millisecond)
+			// Wait past tick #1 (400ms) + retry buffer (20ms) + margin, then accept verdict.
+			time.Sleep(650 * time.Millisecond)
 			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
 		}()
 
@@ -1480,4 +1488,223 @@ esac
 			t.Fatalf("non-devin seat must never call hc send on rate-limit text; log:\n%s", rawLog)
 		}
 	})
+}
+
+func TestHerdrWaitDevinNoResponseAutoNudge(t *testing.T) {
+	if devinNoResponseSettleDelay != 2*time.Second {
+		t.Fatalf("default devinNoResponseSettleDelay = %v, want 2s", devinNoResponseSettleDelay)
+	}
+	if devinNoResponseMaxRetries != 3 {
+		t.Fatalf("devinNoResponseMaxRetries = %d, want 3", devinNoResponseMaxRetries)
+	}
+	origDelay := devinNoResponseSettleDelay
+	devinNoResponseSettleDelay = 20 * time.Millisecond
+	t.Cleanup(func() { devinNoResponseSettleDelay = origDelay })
+
+	setupHarness := func(t *testing.T, seat Seat, idle time.Duration, screenPath string) (ticket, binding, *mailbox, string) {
+		t.Helper()
+		g, j := cliJob(t, seat, "critic")
+		l, err := newLaunch(j, *g.Interactive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tk := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text(), Wall: 5 * time.Second, Idle: idle}
+		b := binding{Address: "t8", PID: 8888}
+		term := terminal{Address: b.Address, Name: j.ID, Cwd: l.Dir, State: "live", PID: b.PID, Argv: l.Argv, Labels: tk.labels()}
+		termJSON, err := json.Marshal(term)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		termFile := filepath.Join(binDir, "term.json")
+		logFile := filepath.Join(binDir, "hc.log")
+		if err := os.WriteFile(termFile, termJSON, 0600); err != nil {
+			t.Fatal(err)
+		}
+		script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logFile + `"
+case "$1" in
+get) cat "` + termFile + `" ;;
+read) cat "` + screenPath + `" ;;
+send) printf '{"ok":true}\n' ;;
+*) exit 2 ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(binDir, "hc"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		mb := &mailbox{accepted: make(chan Result, 1)}
+		return tk, b, mb, logFile
+	}
+
+	devinSeat := Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
+
+	t.Run("dedupes_same_screen_resets_idle_and_accepts", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte(`{"text":"Error: Model returned no response"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupHarness(t, devinSeat, 400*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+
+		go func() {
+			time.Sleep(650 * time.Millisecond)
+			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+		}()
+
+		res, err := tk.wait(ctx, b, mb)
+		if err != nil || res.Verdict != "APPROVE" {
+			t.Fatalf("wait() = (%+v, %v), want APPROVE", res, err)
+		}
+		rawLog, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSend := "send -- " + b.Address + " " + devinNoResponseResumeMsg
+		sends := 0
+		for _, line := range strings.Split(string(rawLog), "\n") {
+			if strings.HasPrefix(line, "send -- "+b.Address) {
+				sends++
+				if line != wantSend {
+					t.Fatalf("hc send line = %q, want %q", line, wantSend)
+				}
+			}
+		}
+		if sends != 1 {
+			t.Fatalf("expected exactly 1 no-response nudge, got %d; log:\n%s", sends, rawLog)
+		}
+	})
+
+	t.Run("caps_at_3_nudges", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Model returned no response\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tk, b, mb, logFile := setupHarness(t, devinSeat, 120*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+
+		go func() {
+			for i := range 4 {
+				time.Sleep(160 * time.Millisecond)
+				body := strings.Repeat("Model returned no response\n", i+2)
+				_ = os.WriteFile(screenFile, []byte(body), 0600)
+			}
+			time.Sleep(250 * time.Millisecond)
+			mb.accepted <- Result{ID: tk.Job.ID, SHA: tk.Job.SHA, Verdict: "APPROVE"}
+		}()
+
+		_, err := tk.wait(ctx, b, mb)
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected wait error: %v", err)
+		}
+		rawLog, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sends := 0
+		for _, line := range strings.Split(string(rawLog), "\n") {
+			if strings.HasPrefix(line, "send -- "+b.Address) {
+				sends++
+			}
+		}
+		if sends != 3 {
+			t.Fatalf("expected exactly 3 no-response nudges (cap), got %d; log:\n%s", sends, rawLog)
+		}
+	})
+
+	t.Run("non_devin_ignores_no_response", func(t *testing.T) {
+		screenFile := filepath.Join(t.TempDir(), "screen.json")
+		if err := os.WriteFile(screenFile, []byte("Model returned no response\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		agySeat := Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+		tk, b, mb, logFile := setupHarness(t, agySeat, 120*time.Millisecond, screenFile)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		_, err := tk.wait(ctx, b, mb)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected idle DeadlineExceeded for non-devin seat, got %v", err)
+		}
+		rawLog, _ := os.ReadFile(logFile)
+		if strings.Contains(string(rawLog), "send -- ") {
+			t.Fatalf("non-devin seat must never nudge on no-response text; log:\n%s", rawLog)
+		}
+	})
+}
+
+func TestLaunchEnvExportsBaseSHAAndAgentCatalogRoot(t *testing.T) {
+	binDir := t.TempDir()
+	// Fake hc implementing JSON-RPC hello + machine.exec returning env var names + PATH.
+	fakeHC := filepath.Join(binDir, "hc")
+	hcScript := `#!/usr/bin/env python3
+import base64, json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "hello":
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}), flush=True)
+    elif req["method"] == "machine.exec":
+        out = base64.b64encode(b"SECRET_KEY\n/usr/bin:/bin\n").decode("ascii")
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"code": 0, "stdout": out, "truncated": False}}), flush=True)
+`
+	if err := os.WriteFile(fakeHC, []byte(hcScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	hostHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", hostHome)
+	catalogDir := filepath.Join(hostHome, ".local", "share", "agent-catalog")
+	if err := os.MkdirAll(catalogDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	cliHome := t.TempDir()
+	runnerDir := t.TempDir()
+	cfg := Interactive{
+		Home:        cliHome,
+		Bin:         filepath.Join(binDir, "dfc"),
+		PiRunnerBin: filepath.Join(runnerDir, "pi-runner"),
+	}
+	j := Job{ID: "df3-envtest", Tree: t.TempDir(), SHA: strings.Repeat("a", 40)}
+
+	// 1. Existing non-symlink host agent-catalog dir -> exported alongside DF3_BASE_SHA and PiRunnerBin PATH.
+	env, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
+	if err != nil {
+		t.Fatalf("launchEnv failed: %v", err)
+	}
+	if env["DF3_BASE_SHA"] != j.SHA {
+		t.Fatalf("DF3_BASE_SHA = %q, want %q", env["DF3_BASE_SHA"], j.SHA)
+	}
+	if env["AGENT_CATALOG_ROOT"] != catalogDir {
+		t.Fatalf("AGENT_CATALOG_ROOT = %q, want %q", env["AGENT_CATALOG_ROOT"], catalogDir)
+	}
+	if !strings.Contains(env["PATH"], runnerDir) {
+		t.Fatalf("PATH missing PiRunnerBin dir %q: %q", runnerDir, env["PATH"])
+	}
+	if env["SECRET_KEY"] != "" {
+		t.Fatalf("unexpected inherited SECRET_KEY=%q", env["SECRET_KEY"])
+	}
+
+	// 2. Symlinked agent-catalog dir MUST NOT be exported.
+	if err := os.RemoveAll(catalogDir); err != nil {
+		t.Fatal(err)
+	}
+	realTarget := t.TempDir()
+	if err := os.Symlink(realTarget, catalogDir); err != nil {
+		t.Fatal(err)
+	}
+	envSym, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
+	if err != nil {
+		t.Fatalf("launchEnv(symlink) failed: %v", err)
+	}
+	if got := envSym["AGENT_CATALOG_ROOT"]; got != "" {
+		t.Fatalf("symlinked agent-catalog must not be exported, got %q", got)
+	}
 }

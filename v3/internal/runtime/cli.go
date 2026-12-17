@@ -14,16 +14,16 @@ import (
 // Interactive identifies an enrolled, credential-separated CLI host. Root
 // holds only live receipt sockets and (on remote hosts) PID attribution.
 type Interactive struct {
-	Machines                 map[string]string
-	Root, Machine, Home, Bin string
-	AgyMode, AgyPersistBin   string
-	CodexBackend, PiCodexBin string
-	AgyFallback              bool
-	ExternalSandbox          bool
+	Machines                              map[string]string
+	Root, Machine, Home, Bin              string
+	AgyMode, AgyPersistBin                string
+	CodexBackend, PiRunnerBin, PiCodexBin string
+	AgyFallback                           bool
+	ExternalSandbox                       bool
 }
 
 func (c Interactive) Valid(private ...string) bool {
-	if !ValidAgyMode(c.AgyMode) || !ValidCodexBackend(c.CodexBackend) || !validExecName(c.PiCodexBin) || c.Machine != "" && !machineName.MatchString(c.Machine) || c.ExternalSandbox && c.Machine == "" {
+	if !ValidAgyMode(c.AgyMode) || !ValidCodexBackend(c.CodexBackend) || !validExecName(c.PiRunnerBin) || !validExecName(c.PiCodexBin) || c.Machine != "" && !machineName.MatchString(c.Machine) || c.ExternalSandbox && c.Machine == "" {
 		return false
 	}
 	for _, path := range []string{c.Root, c.Home} {
@@ -147,43 +147,89 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 	launchMode := agyMode
 	switch j.Seat.Provider {
 	case "codex":
-		usePi, piBin, err := ResolveCodexBackend(j, cfg)
+		route, piBin, err := resolveCodexRoute(j, cfg)
 		if err != nil {
 			return nil, book.ErrDenied
 		}
-		if usePi {
-			var err error
+		switch route {
+		case codexRoutePiWrapper:
 			argv, err = buildPiCodexArgv(piBin, j, effort, prompt)
 			if err != nil {
 				return nil, err
 			}
-			launchMode = CodexModePi
-			break
+			launchMode = piWrapperMode(piBin)
+		case codexRoutePiPersistent:
+			argv, err = buildPiPersistentArgv(j, cfg, piBin, effort, prompt)
+			if err != nil {
+				return nil, err
+			}
+			launchMode = CodexModePiPersistent
+		case codexRoutePiDirect:
+			quickEffort := effort
+			if j.Profile == book.ProfileQuick && j.Effort == "persistent" {
+				quickEffort = "high"
+			}
+			argv = []string{"pi", "--model", j.Seat.Family + "/" + j.Seat.Model, "--thinking", quickEffort, "--", prompt}
+		default:
+			// External confinement is opt-in for an enrolled isolated Core (e.g.
+			// rootless OCI). Local terminals always use Codex's own workspace sandbox.
+			sandbox := "workspace-write"
+			if cfg.ExternalSandbox {
+				sandbox = "danger-full-access"
+			}
+			codexEffort := j.Effort
+			if j.Profile == book.ProfileQuick && codexEffort == "persistent" {
+				codexEffort = "high"
+			}
+			argv = append(argv, "--no-daemon", "--sandbox", sandbox, "--ask-for-approval", "never", "-c", fmt.Sprintf("model_reasoning_effort=%q", codexEffort))
+			if !cfg.ExternalSandbox {
+				// Codex Linux bwrap+seccomp workspace-write blocks AF_UNIX connect() to
+				// DF3_RUN_RECEIPT unless sandbox_workspace_write.network_access=true.
+				// Writes outside the assigned worktree remain read-only.
+				argv = append(argv, "-c", "sandbox_workspace_write.network_access=true")
+			}
+			if j.Profile != book.ProfileQuick && (j.Effort == "persistent" || j.Effort == "xhigh") {
+				argv = append(argv, "--enable", "goals")
+			}
+			argv = append(argv, "--", prompt)
 		}
-		// External confinement is opt-in for an enrolled isolated Core (e.g.
-		// rootless OCI). Local terminals always use Codex's own workspace sandbox.
-		sandbox := "workspace-write"
-		if cfg.ExternalSandbox {
-			sandbox = "danger-full-access"
-		}
-		argv = append(argv, "--no-daemon", "--sandbox", sandbox, "--ask-for-approval", "never", "-c", fmt.Sprintf("model_reasoning_effort=%q", j.Effort))
-		if !cfg.ExternalSandbox {
-			// Codex Linux bwrap+seccomp workspace-write blocks AF_UNIX connect() to
-			// DF3_RUN_RECEIPT unless sandbox_workspace_write.network_access=true.
-			// Writes outside the assigned worktree remain read-only.
-			argv = append(argv, "-c", "sandbox_workspace_write.network_access=true")
-		}
-		if j.Effort == "persistent" || j.Effort == "xhigh" {
-			argv = append(argv, "--enable", "goals")
-		}
-		argv = append(argv, "--", prompt)
 	case "devin":
 		base := map[string]string{"swe-2.1": "swe-2-1", "claude-opus-5.5": "claude-opus-5-5"}[j.Seat.Model]
 		argv[2] = base + "-" + effort
 		argv = append(argv, "--process-model", "in-process", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--", prompt)
 	case "pi":
+		if !validExecName(cfg.PiRunnerBin) || !validExecName(cfg.PiCodexBin) {
+			return nil, book.ErrDenied
+		}
+		if j.Profile == book.ProfileHardened && !cfg.ExternalSandbox {
+			return nil, book.ErrDenied
+		}
+		if shouldUsePiPersistent(j) {
+			var err error
+			argv, err = buildPiPersistentArgv(j, cfg, "", effort, prompt)
+			if err != nil {
+				return nil, err
+			}
+			launchMode = CodexModePiPersistent
+			break
+		}
+		if j.ReadOnly {
+			if piBin, ok := ResolvePiRunnerBin(cfg.PiRunnerBin, cfg.PiCodexBin); ok {
+				var err error
+				argv, err = buildPiCodexArgv(piBin, j, effort, prompt)
+				if err != nil {
+					return nil, err
+				}
+				launchMode = piWrapperMode(piBin)
+				break
+			}
+		}
+		quickEffort := effort
+		if j.Profile == book.ProfileQuick && j.Effort == "persistent" {
+			quickEffort = "high"
+		}
 		argv[2] = j.Seat.Family + "/" + j.Seat.Model
-		argv = append(argv, "--thinking", effort, "--", prompt)
+		argv = append(argv, "--thinking", quickEffort, "--", prompt)
 	case "agy":
 		if j.Role == "worker" && agyMode == AgyModeHeadlessPersist {
 			var err error

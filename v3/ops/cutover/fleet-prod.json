@@ -8,8 +8,9 @@
   "registry_rel": ".local/state/herdr-core/default/docs.json",
   "tools_rel": ".local/state/df3-live/tools",
   "sandbox_image_tag": "df3-l1-sandbox:local",
-  "bin_rel": ".local/bin/df3",
+  "bin_rel": ".local/bin/dfc",
   "agy_persist_bin_rel": ".local/bin/agy-persist",
+  "pi_runner_bin_rel": ".agents/bin/pi-runner",
   "pi_codex_bin_rel": ".agents/bin/pi-codex",
   "min_agy_persist_version": "0.2.2",
   "bridge_addr": "127.0.0.1:18741",
@@ -74,6 +75,7 @@
       "scope_mode": "warn",
       "publish": false,
       "default_profile": "feature",
+      "codex_backend": "pi-persistent",
       "agy_mode": "interactive_persist",
       "agy_fallback": true,
       "create_space_if_missing": true

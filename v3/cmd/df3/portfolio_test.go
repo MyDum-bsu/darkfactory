@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"df3/internal/runtime"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -238,5 +240,85 @@ func TestRequestOmittedProfileResolvesProjectDefaultCLI(t *testing.T) {
 		if got := st.Requests[id].Profile; got != want {
 			t.Errorf("request %s (%s) profile=%q, want %q", id, st.Requests[id].Project, got, want)
 		}
+	}
+}
+
+func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
+	cutoverDir, err := filepath.Abs(filepath.Join("..", "..", "ops", "cutover"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleetJSONPath := filepath.Join(cutoverDir, "fleet-prod.json")
+	genScript := filepath.Join(cutoverDir, "generate-fleet.sh")
+
+	fakeHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outYAML := filepath.Join(fakeHome, ".config", "df3", "fleet-prod.yaml")
+	genCmd := exec.CommandContext(t.Context(), "bash", genScript,
+		"--input", fleetJSONPath, "--home", fakeHome, "--mkdirs", "--output", outYAML)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate-fleet.sh failed: %v\n%s", err, out)
+	}
+
+	var m manifest
+	if err := readPolicy(outYAML, &m); err != nil {
+		t.Fatalf("readPolicy failed on generated fleet-prod.yaml: %v", err)
+	}
+	byID := map[string]enrollment{}
+	for _, c := range m.Projects {
+		byID[c.policy().Project] = c
+	}
+
+	df, ok := byID["darkfactory"]
+	if !ok {
+		t.Fatal("generated fleet missing darkfactory")
+	}
+	if df.policy().CodexBackend != runtime.CodexBackendPiPersistent {
+		t.Fatalf("darkfactory codex_backend = %q, want %q", df.policy().CodexBackend, runtime.CodexBackendPiPersistent)
+	}
+	if !strings.HasSuffix(df.TerminalBin, filepath.Join(".local", "bin", "dfc")) {
+		t.Fatalf("darkfactory terminal_bin = %q, want suffix .local/bin/dfc", df.TerminalBin)
+	}
+	if !strings.HasSuffix(df.PiRunnerBin, filepath.Join(".agents", "bin", "pi-runner")) {
+		t.Fatalf("darkfactory pi_runner_bin = %q, want suffix .agents/bin/pi-runner", df.PiRunnerBin)
+	}
+	if !strings.HasSuffix(df.PiCodexBin, filepath.Join(".agents", "bin", "pi-codex")) {
+		t.Fatalf("darkfactory pi_codex_bin = %q, want suffix .agents/bin/pi-codex", df.PiCodexBin)
+	}
+	for _, hardenedProj := range []string{"hilbert-agent", "personal-intel"} {
+		hp, ok := byID[hardenedProj]
+		if !ok {
+			t.Fatalf("generated fleet missing %s", hardenedProj)
+		}
+		if hp.policy().CodexBackend != runtime.CodexBackendCodex {
+			t.Fatalf("hardened project %s codex_backend = %q, want %q", hardenedProj, hp.policy().CodexBackend, runtime.CodexBackendCodex)
+		}
+	}
+
+	// Verify generate-fleet.sh rejects hardened project with codex_backend="pi-persistent" when external_sandbox=false.
+	rawFleet, err := os.ReadFile(fleetJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawFleet, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range doc["projects"].([]any) {
+		pm := item.(map[string]any)
+		if pm["project"] == "hilbert-agent" {
+			pm["codex_backend"] = "pi-persistent"
+		}
+	}
+	badFleetBytes, _ := json.Marshal(doc)
+	badFleetPath := filepath.Join(fakeHome, "bad-hardened-fleet.json")
+	if err := os.WriteFile(badFleetPath, badFleetBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	badCmd := exec.CommandContext(t.Context(), "bash", genScript, "--validate-only", "--input", badFleetPath)
+	if out, err := badCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "hardened project hilbert-agent") {
+		t.Fatalf("expected generate-fleet.sh to reject hardened pi-persistent without external_sandbox, got err=%v out=%s", err, out)
 	}
 }

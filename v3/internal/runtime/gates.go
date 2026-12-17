@@ -44,10 +44,14 @@ func validPath(name string) bool {
 // Scan added lines, including commits later reverted. Deleting a previously
 // unsafe line is allowed. Neither a diff nor a repository is buffered here.
 func Inspect(tree, base, sha string) error {
-	if !objectID.MatchString(base) || !objectID.MatchString(sha) || !Clean(tree, sha) {
+	return inspectPinned("", tree, base, sha)
+}
+
+func inspectPinned(gitDir, tree, base, sha string) error {
+	if !objectID.MatchString(base) || !objectID.MatchString(sha) || !CleanPinned(gitDir, tree, sha) {
 		return fault.New("DIRTY_TREE", "Commit intended changes, move scratch files outside the worktree and supply git rev-parse HEAD")
 	}
-	if !WithinScope(tree, base, sha, nil) {
+	if !WithinScopePinned(gitDir, tree, base, sha, nil) {
 		return fault.New("UNSAFE_PATH", "Remove special files, symlinks or private paths from the delta")
 	}
 	if base == sha {
@@ -56,12 +60,12 @@ func Inspect(tree, base, sha string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	span := base + ".." + sha
-	if err := scanMessages(ctx, tree, span); err != nil {
+	if err := scanMessagesPinned(ctx, gitDir, tree, span); err != nil {
 		return err
 	}
 	// Diff output is a distinct stream. Never infer message boundaries
 	// from arbitrary text such as a header-looking line in a commit.
-	cmd := gitCommand(ctx, tree, "log", "--format=", "--no-color", "--no-show-signature",
+	cmd := gitCmdOrPinned(ctx, gitDir, tree, "log", "--format=", "--no-color", "--no-show-signature",
 		"--no-ext-diff", "--no-textconv", "--no-renames", "--diff-merges=first-parent",
 		"--output-indicator-new=+", "-p", "-U0", span, "--")
 	return scanGit(cmd, cancel, func(out *bufio.Reader) error {
@@ -92,15 +96,15 @@ func scanGit(cmd *exec.Cmd, cancel context.CancelFunc, read func(*bufio.Reader) 
 // log can silently transcode a message using local or per-commit encodings.
 // Only object IDs are buffered. Check the type, length and record separator
 // of every object before advancing to the next one.
-func scanMessages(parent context.Context, tree, span string) error {
+func scanMessagesPinned(parent context.Context, gitDir, tree, span string) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	invalid := fault.New("HYGIENE_COMMIT", "Cannot read complete Git commit objects for the candidate range")
-	ids, err := gitOutput(gitCommand(ctx, tree, "rev-list", span, "--"))
+	ids, err := gitOutput(gitCmdOrPinned(ctx, gitDir, tree, "rev-list", span, "--"))
 	if err != nil || len(ids) == 0 {
 		return invalid
 	}
-	cmd := gitCommand(ctx, tree, "cat-file", "--batch")
+	cmd := gitCmdOrPinned(ctx, gitDir, tree, "cat-file", "--batch")
 	cmd.Stdin = bytes.NewReader(ids)
 	return scanGit(cmd, cancel, func(out *bufio.Reader) error {
 		for raw := range bytes.Lines(ids) {
@@ -168,31 +172,39 @@ func scanLines(out io.Reader, patch bool) error {
 }
 
 func (j Job) CheckHead(sha string) (string, error) {
-	return j.checkHead(sha, false)
+	return j.checkHeadPinned(sha, false, "")
 }
 
 func (j Job) checkReceipt(r Result) (string, error) {
+	return j.checkReceiptPinned(r, "")
+}
+
+func (j Job) checkReceiptPinned(r Result, gitDir string) (string, error) {
 	// A rate limit acknowledges no candidate. Keep the assigned HEAD,
 	// branch and base bound even if the worker left edits in progress.
 	partial := r.Verdict == "LIMIT" && j.Role == "worker" && !j.ReadOnly && r.SHA == j.SHA
-	return j.checkHead(r.SHA, partial)
+	return j.checkHeadPinned(r.SHA, partial, gitDir)
 }
 
 func (j Job) checkHead(sha string, partial bool) (string, error) {
-	if !objectID.MatchString(sha) || !objectID.MatchString(j.SHA) || !atHead(j.Tree, sha) || !partial && !cleanStatus(j.Tree) {
+	return j.checkHeadPinned(sha, partial, "")
+}
+
+func (j Job) checkHeadPinned(sha string, partial bool, gitDir string) (string, error) {
+	if !objectID.MatchString(sha) || !objectID.MatchString(j.SHA) || !atHeadPinned(gitDir, j.Tree, sha) || !partial && !cleanStatusPinned(gitDir, j.Tree) {
 		return "", fault.New("DIRTY_TREE", "Use git status --short, commit intended changes, remove scratch files and submit the full current HEAD")
 	}
 	if j.ReadOnly && sha != j.SHA {
 		return "", fault.New("READ_ONLY", "Restore the original HEAD and keep a clean checkout")
 	}
 	if j.Branch != "" {
-		ref, err := Git(j.Tree, "symbolic-ref", "--quiet", "HEAD")
+		ref, err := gitOrPinned(gitDir, j.Tree, "symbolic-ref", "--quiet", "HEAD")
 		if err != nil || ref != "refs/heads/"+j.Branch {
 			return "", fault.New("BRANCH_CHANGED", "Return to the assigned df3 task branch")
 		}
 	}
 	if j.Main != "" && j.BaseBranch != "" {
-		main, err := Git(j.Tree, "rev-parse", "refs/heads/"+j.BaseBranch)
+		main, err := gitOrPinned(gitDir, j.Tree, "rev-parse", "refs/heads/"+j.BaseBranch)
 		if err != nil || main != j.Main {
 			return "", fault.New("BASE_MOVED", "Base branch advanced during this run. Refresh the task before retrying")
 		}
@@ -200,7 +212,7 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 	if j.ReadOnly || partial {
 		return "", nil
 	}
-	if _, err := Git(j.Tree, "merge-base", "--is-ancestor", j.SHA, sha); err != nil {
+	if _, err := gitOrPinned(gitDir, j.Tree, "merge-base", "--is-ancestor", j.SHA, sha); err != nil {
 		return "", err
 	}
 	base := j.Main
@@ -210,11 +222,11 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 	if !objectID.MatchString(base) {
 		return "", fault.New("INVALID_BASE", "Pin a valid base commit")
 	}
-	merged, err := Git(j.Tree, "merge-tree", "--write-tree", base, sha)
+	merged, err := gitOrPinned(gitDir, j.Tree, "merge-tree", "--write-tree", base, sha)
 	if err != nil {
 		return "", err
 	}
-	tree, err := Git(j.Tree, "rev-parse", sha+"^{tree}")
+	tree, err := gitOrPinned(gitDir, j.Tree, "rev-parse", sha+"^{tree}")
 	if err != nil || tree != merged {
 		return "", fault.New("BASE_NOT_MERGED", "Merge the assigned base, run the checks and submit again")
 	}
@@ -226,19 +238,19 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 		return "", fault.New("INVALID_BASE", "Pin a valid base commit")
 	}
 	if scopeBase != j.SHA {
-		if _, err := Git(j.Tree, "merge-base", "--is-ancestor", scopeBase, sha); err != nil {
+		if _, err := gitOrPinned(gitDir, j.Tree, "merge-base", "--is-ancestor", scopeBase, sha); err != nil {
 			return "", err
 		}
 	}
 	if j.FastTrack {
-		if err := CheckFastTrack(j.Tree, scopeBase, sha, j.UrgentIncident); err != nil {
+		if err := checkFastTrackPinned(gitDir, j.Tree, scopeBase, sha, j.UrgentIncident); err != nil {
 			return "", err
 		}
 	}
-	if err := Inspect(j.Tree, base, sha); err != nil {
+	if err := inspectPinned(gitDir, j.Tree, base, sha); err != nil {
 		return "", err
 	}
-	if !WithinScope(j.Tree, scopeBase, sha, j.Scope) {
+	if !WithinScopePinned(gitDir, j.Tree, scopeBase, sha, j.Scope) {
 		if j.ScopeMode == "warn" {
 			return "SCOPE_WARNING · Edits outside the preferred paths", nil
 		}
@@ -251,13 +263,17 @@ func (j Job) checkHead(sha string, partial bool) (string, error) {
 // at most 1 changed file, at most 20 added+deleted lines (unless urgentIncident
 // is true), and zero binary, rename, copy, typechange, or mode-only changes.
 func CheckFastTrack(tree, base, sha string, urgentIncident bool) error {
+	return checkFastTrackPinned("", tree, base, sha, urgentIncident)
+}
+
+func checkFastTrackPinned(gitDir, tree, base, sha string, urgentIncident bool) error {
 	if !objectID.MatchString(base) || !objectID.MatchString(sha) {
 		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track requires valid base and candidate commit SHAs")
 	}
 	if base == sha {
 		return nil
 	}
-	rawRename, err := Git(tree, "diff", "--raw", "-z", "-M", "--no-ext-diff", "--no-textconv", base, sha)
+	rawRename, err := gitOrPinned(gitDir, tree, "diff", "--raw", "-z", "-M", "--no-ext-diff", "--no-textconv", base, sha)
 	if err != nil {
 		return fault.New("FAST_TRACK_EXCEEDED", "Cannot inspect fast-track diff")
 	}
@@ -267,7 +283,7 @@ func CheckFastTrack(tree, base, sha string, urgentIncident bool) error {
 	if hasRenameOrTypeChange([]byte(rawRename)) {
 		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track forbids file renames, copies, and type changes")
 	}
-	raw, err := Git(tree, "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha)
+	raw, err := gitOrPinned(gitDir, tree, "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha)
 	if err != nil {
 		return fault.New("FAST_TRACK_EXCEEDED", "Cannot inspect fast-track diff")
 	}
@@ -303,7 +319,7 @@ func CheckFastTrack(tree, base, sha string, urgentIncident bool) error {
 		return fault.New("FAST_TRACK_EXCEEDED", "Fast-track requires a regular file")
 	}
 
-	numstat, err := Git(tree, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha)
+	numstat, err := gitOrPinned(gitDir, tree, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha)
 	if err != nil {
 		return fault.New("FAST_TRACK_EXCEEDED", "Cannot inspect fast-track line count")
 	}
