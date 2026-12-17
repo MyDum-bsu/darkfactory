@@ -1,0 +1,26 @@
+{
+  "plan_id": "d135-rename-darkfactory-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Update the 6 remaining GitHub owner references from MyDum-bsu to amidrent in darkfactory per Owner Decision D-135 while preserving the intentional negative regression test in ops/df-auto-promote.test.mjs and leaving Tailscale logins untouched.",
+  "spec_path": "docs/specs/d135-rename-darkfactory-spec.md",
+  "tickets": [
+    {
+      "id_ref": "D135-DF",
+      "title": "D135-DF: Update remaining GitHub owner references MyDum-bsu -> amidrent across 6 darkfactory files",
+      "dod": "Per docs/specs/d135-rename-darkfactory-spec.md: (1) Replace MyDum-bsu -> amidrent in ops/cloud-build/setup-triggers.mjs (line 47 owner), ops/cloud-build/setup-triggers.test.mjs (line 16 assertion), cloudbuild.yaml (line 1 comment), docs/ARCHITECTURE.md (line 82 remote pattern), docs/DARKFACTORY_V3_LIVE_OPS_ADDENDUM.md (line 27 repo slug), and docs/cloud-build-ci.md (line 10 default slug); (2) Do NOT touch ops/df-auto-promote.test.mjs, cloudbuild-template.yaml, TEMPLATE_SHA256, or any Tailscale login; (3) Verify node --test ops/cloud-build/setup-triggers.test.mjs ops/df-auto-promote.test.mjs passes, grep over all 6 files returns 0 hits for MyDum-bsu, and cd v3 && go vet ./... && go test -race -count=1 ./... passes.",
+      "allowed_paths": [
+        "ops/cloud-build/setup-triggers.mjs",
+        "ops/cloud-build/setup-triggers.test.mjs",
+        "cloudbuild.yaml",
+        "docs/ARCHITECTURE.md",
+        "docs/DARKFACTORY_V3_LIVE_OPS_ADDENDUM.md",
+        "docs/cloud-build-ci.md"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    }
+  ]
+}
