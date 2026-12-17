@@ -6,6 +6,7 @@ import (
 	"df3/internal/strict"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -17,6 +18,15 @@ import (
 func key(s runtime.Seat) string { return s.Provider + "/" + s.Model }
 
 var d88KeywordRe = regexp.MustCompile(`(?i)red-team|prompt-injection|exploit|ssrf|privilege-escalation|secret-exfiltration|cve|sandbox-escape`)
+
+var securitySurfaceRoots = []string{
+	"ops/bin/pi-codex",
+	"v3/internal/runtime/sandbox",
+	"v3/internal/runtime/bwrap",
+	"v3/internal/bridge",
+	"internal/sync",
+	"scripts/landlock",
+}
 
 func isSecuritySurfacePath(p string) bool {
 	c := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
@@ -36,6 +46,27 @@ func isSecuritySurfacePath(p string) bool {
 	default:
 		return false
 	}
+}
+
+func allowedPathTouchesSecuritySurface(p string) bool {
+	if isSecuritySurfacePath(p) {
+		return true
+	}
+	raw := filepath.ToSlash(strings.TrimSpace(p))
+	if raw == "" || !strings.HasSuffix(raw, "/") {
+		return false
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." || cleaned == "/" {
+		return true
+	}
+	prefix := strings.TrimPrefix(cleaned, "./") + "/"
+	for _, root := range securitySurfaceRoots {
+		if strings.HasPrefix(root, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanGitDiffPath(raw string) string {
@@ -186,7 +217,7 @@ func IsSecurityAudit(t book.Task, diff string) bool {
 		return true
 	}
 	for _, p := range t.AllowedPaths {
-		if isSecuritySurfacePath(p) {
+		if allowedPathTouchesSecuritySurface(p) {
 			return true
 		}
 	}

@@ -264,6 +264,21 @@ func TestIsSecurityAuditTriggers(t *testing.T) {
 		t.Fatal("clean task and clean diff must not trigger D-88")
 	}
 
+	for _, nonSecDir := range []string{
+		"v3/internal/book/",
+		"v3/internal/engine/",
+		"v3/internal/runtime/run.go",
+		"ops/herdr/",
+		"docs/",
+	} {
+		t.Run("non_security_scope_"+nonSecDir, func(t *testing.T) {
+			task := book.Task{Profile: book.ProfileFeature, AllowedPaths: []string{nonSecDir}}
+			if IsSecurityAudit(task, "") {
+				t.Fatalf("expected IsSecurityAudit=false for non-security AllowedPaths %q", nonSecDir)
+			}
+		})
+	}
+
 	cases := []struct {
 		name string
 		task book.Task
@@ -300,6 +315,42 @@ func TestIsSecurityAuditTriggers(t *testing.T) {
 		{
 			name: "allowed_path_landlock",
 			task: book.Task{AllowedPaths: []string{"scripts/landlock-apply.sh"}},
+		},
+		{
+			name: "allowed_parent_dir_v3",
+			task: book.Task{AllowedPaths: []string{"v3/"}},
+		},
+		{
+			name: "allowed_parent_dir_v3_internal",
+			task: book.Task{AllowedPaths: []string{"v3/internal/"}},
+		},
+		{
+			name: "allowed_parent_dir_v3_internal_runtime",
+			task: book.Task{AllowedPaths: []string{"v3/internal/runtime/"}},
+		},
+		{
+			name: "allowed_parent_dir_dot_slash_runtime",
+			task: book.Task{AllowedPaths: []string{"./v3/internal/runtime/"}},
+		},
+		{
+			name: "allowed_parent_dir_ops",
+			task: book.Task{AllowedPaths: []string{"ops/"}},
+		},
+		{
+			name: "allowed_parent_dir_ops_bin",
+			task: book.Task{AllowedPaths: []string{"ops/bin/"}},
+		},
+		{
+			name: "allowed_parent_dir_internal",
+			task: book.Task{AllowedPaths: []string{"internal/"}},
+		},
+		{
+			name: "allowed_parent_dir_scripts",
+			task: book.Task{AllowedPaths: []string{"scripts/"}},
+		},
+		{
+			name: "allowed_parent_dir_repo_root",
+			task: book.Task{AllowedPaths: []string{"./"}},
 		},
 		{
 			name: "diff_path_unified_sandbox",
@@ -415,7 +466,7 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 	}
 
 	// 1. Baseline non-security task MAY route to openai critic (PreferredCritic) and openai worker.
-	normalTask := book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), Title: "Refactor formatter"}
+	normalTask := book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), Title: "Refactor formatter", AllowedPaths: []string{"v3/internal/engine/"}}
 	if seat, err := eng.routeWorkerForTask(normalTask, allQuota, nil); err != nil || seat != openaiCodex {
 		t.Fatalf("normal worker routing expected openaiCodex, got %+v err=%v", seat, err)
 	}
@@ -432,6 +483,10 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 		{"flag", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), SecurityAudit: true}, ""},
 		{"hardened", book.Task{Profile: book.ProfileHardened, Preferred: key(openaiCodex)}, ""},
 		{"allowed_paths", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"v3/internal/runtime/bwrap.go"}}, ""},
+		{"allowed_parent_dir_runtime", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"v3/internal/runtime/"}}, ""},
+		{"allowed_parent_dir_v3", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"v3/"}}, ""},
+		{"allowed_parent_dir_ops_bin", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"ops/bin/"}}, ""},
+		{"allowed_parent_dir_scripts", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"scripts/"}}, ""},
 		{"title_keyword", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), Title: "Fix SSRF validation"}, ""},
 		{"title_keyword_plural_cves", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), Title: "Triage CVEs"}, ""},
 		{"dod_keyword", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), DoD: "Block prompt-injection"}, ""},
@@ -472,6 +527,8 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 	}{
 		{"flag", book.Task{Profile: book.ProfileFeature, SecurityAudit: true}, ""},
 		{"hardened", book.Task{Profile: book.ProfileHardened}, ""},
+		{"allowed_parent_dir_runtime", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup", AllowedPaths: []string{"v3/internal/runtime/"}}, ""},
+		{"allowed_parent_dir_v3", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup", AllowedPaths: []string{"v3/"}}, ""},
 		{"diff_path_sandbox", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup"}, "diff --git a/v3/internal/runtime/sandbox.go b/v3/internal/runtime/sandbox.go\n+// touch\n"},
 		{"diff_body_ssrf", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup"}, "diff --git a/README.md b/README.md\n+// ssrf guard\n"},
 		{"diff_body_exploits_plural", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup"}, "diff --git a/README.md b/README.md\n+// handle exploits\n"},
