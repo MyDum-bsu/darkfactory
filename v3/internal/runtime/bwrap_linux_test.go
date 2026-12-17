@@ -8,11 +8,17 @@ import (
 	"df3/internal/book"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1759,6 +1765,791 @@ print("RW_BIND_OUT_OK")
 			}
 		})
 	}
+}
+
+func TestBwrapRoOpenAIOAuthPreRefresh(t *testing.T) {
+	wrapper := piCodexWrapperPath(t)
+	rootDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDir, _, _, _ := setupRealWorktree(t, rootDir)
+
+	accessTokKey := "access" + "_token"
+	refreshTokKey := "refresh" + "_token"
+	const (
+		oauthScopeStr   = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+		clientIDVal     = "client-id-fixture-001"
+		oldAccessVal    = "oa-access-expired-fixture-111"
+		oldRefreshVal   = "oa-refresh-expired-fixture-222"
+		freshAccessVal  = "oa-access-refreshed-fixture-333"
+		freshRefreshVal = "oa-refresh-refreshed-fixture-444"
+		canaryBodyVal   = "canary-do-not-leak-in-stderr-999"
+	)
+
+	stubDir := t.TempDir()
+	inspectPi := filepath.Join(stubDir, "fake-pi-inspect-oauth")
+	inspectScript := `#!/usr/bin/env python3
+import json, os, sys
+
+if "PI_CODEX_OAUTH_TOKEN_URL" in os.environ:
+    sys.exit("FAIL: PI_CODEX_OAUTH_TOKEN_URL leaked into sandbox env")
+
+agent = os.environ["PI_CODING_AGENT_DIR"]
+auth_path = os.path.join(agent, "auth.json")
+with open(auth_path, "r", encoding="utf-8") as f:
+    raw = f.read()
+auth = json.loads(raw)
+
+def assert_no_refresh(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in ("refresh", "refresh_token"):
+                sys.exit(f"FAIL: leaked refresh key {k!r} in staged auth.json")
+            assert_no_refresh(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            assert_no_refresh(item)
+
+assert_no_refresh(auth)
+print("STAGED_AUTH=" + json.dumps(auth, sort_keys=True))
+`
+	if err := os.WriteFile(inspectPi, []byte(inspectScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	noopPi := filepath.Join(stubDir, "noop-pi-oauth")
+	if err := os.WriteFile(noopPi, []byte("#!/usr/bin/env bash\necho SHOULD_NOT_RUN\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	parseStagedAuth := func(t *testing.T, out []byte) map[string]any {
+		t.Helper()
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "STAGED_AUTH=") {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "STAGED_AUTH=")), &parsed); err != nil {
+					t.Fatalf("failed to parse STAGED_AUTH: %v\nraw=%s", err, line)
+				}
+				return parsed
+			}
+		}
+		t.Fatalf("missing STAGED_AUTH marker in output:\n%s", out)
+		return nil
+	}
+
+	writeAuthJSON := func(t *testing.T, path string, obj map[string]any) {
+		t.Helper()
+		b, err := json.MarshalIndent(obj, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(b, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertExitCode := func(t *testing.T, err error, want int, out []byte) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected exit %d, got exit 0:\n%s", want, out)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != want {
+			t.Fatalf("expected exit %d, got err=%v:\n%s", want, err, out)
+		}
+	}
+
+	// 1. Expired openai oauth token triggers host refresh, atomically updates host auth.json (0600,
+	//    preserving other providers), and stages fresh access into bwrap-ro with refresh stripped.
+	t.Run("expired_token_refreshes_host_and_stages_stripped", func(t *testing.T) {
+		var hits atomic.Int32
+		var formErr atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Method != http.MethodPost {
+				formErr.Store("unexpected method: " + r.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
+				formErr.Store("missing Accept: application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/x-www-form-urlencoded") {
+				formErr.Store("missing x-www-form-urlencoded Content-Type")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if err := r.ParseForm(); err != nil {
+				formErr.Store("ParseForm failed: " + err.Error())
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if r.PostForm.Get("grant_type") != refreshTokKey ||
+				r.PostForm.Get("client_id") != clientIDVal ||
+				r.PostForm.Get(refreshTokKey) != oldRefreshVal ||
+				r.PostForm.Get("resource") != "https://api.openai.com/v1" {
+				formErr.Store("unexpected form payload: " + r.PostForm.Encode())
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				accessTokKey:  freshAccessVal,
+				refreshTokKey: freshRefreshVal,
+				"scope":       oauthScopeStr,
+				"expires_in":  3600,
+			})
+		}))
+		defer srv.Close()
+
+		hostAgentDir := filepath.Join(rootDir, "oauth-expired-agent")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		authPath := filepath.Join(hostAgentDir, "auth.json")
+		writeAuthJSON(t, authPath, map[string]any{
+			"openai": map[string]any{
+				"type":        "oauth",
+				"access":      oldAccessVal,
+				"refresh":     oldRefreshVal,
+				refreshTokKey: "legacy-dup-refresh-must-strip",
+				"clientId":    clientIDVal,
+				"expires":     time.Now().Add(-10 * time.Minute).UnixMilli(),
+				"scopes":      []string{"openid"},
+				"accountId":   "acct-keep-01",
+			},
+			"anthropic": map[string]any{
+				"type": "api_key",
+				"key":  "anth-keep-val",
+			},
+			"google": map[string]any{
+				"type": "api_key",
+				"key":  "goog-keep-val",
+			},
+		})
+
+		beforeMs := time.Now().UnixMilli()
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--agent-dir", hostAgentDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + inspectPi,
+			"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/oauth/token",
+		}
+		out, err := cmd.CombinedOutput()
+		afterMs := time.Now().UnixMilli()
+		if err != nil {
+			t.Fatalf("expired oauth refresh run failed: %v\n%s", err, out)
+		}
+		if v := formErr.Load(); v != nil {
+			t.Fatalf("mock oauth server validation failed: %v", v)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 refresh HTTP request, got %d", got)
+		}
+		if strings.Contains(string(out), oldRefreshVal) || strings.Contains(string(out), freshRefreshVal) {
+			t.Fatalf("refresh value leaked into sandbox output:\n%s", out)
+		}
+
+		// Verify staged auth.json inside bwrap-ro.
+		staged := parseStagedAuth(t, out)
+		if len(staged) != 1 {
+			t.Fatalf("staged auth.json leaked extra providers: %+v", staged)
+		}
+		stagedOA, ok := staged["openai"].(map[string]any)
+		if !ok {
+			t.Fatalf("staged openai missing or non-object: %+v", staged)
+		}
+		if stagedOA["access"] != freshAccessVal || stagedOA["type"] != "oauth" || stagedOA["clientId"] != clientIDVal {
+			t.Fatalf("staged openai fields mismatch: %+v", stagedOA)
+		}
+		if _, hasRef := stagedOA["refresh"]; hasRef {
+			t.Fatalf("staged openai leaked refresh key: %+v", stagedOA)
+		}
+		if _, hasRT := stagedOA[refreshTokKey]; hasRT {
+			t.Fatalf("staged openai leaked refresh_token key: %+v", stagedOA)
+		}
+		stagedExp, ok := stagedOA["expires"].(float64)
+		wantMinExp := float64(beforeMs + 3600*1000 - 180_000 - 2000)
+		wantMaxExp := float64(afterMs + 3600*1000 - 180_000 + 2000)
+		if !ok || stagedExp < wantMinExp || stagedExp > wantMaxExp {
+			t.Fatalf("staged expires=%v outside expected [%v, %v]", stagedOA["expires"], wantMinExp, wantMaxExp)
+		}
+
+		// Verify host auth.json updated atomically with mode 0600 and all other providers preserved.
+		st, err := os.Stat(authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0600 {
+			t.Fatalf("host auth.json mode=%#o, want 0600", st.Mode().Perm())
+		}
+		rawHost, err := os.ReadFile(authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hostAuth map[string]any
+		if err := json.Unmarshal(rawHost, &hostAuth); err != nil {
+			t.Fatalf("host auth.json invalid JSON after refresh: %v", err)
+		}
+		hostOA := hostAuth["openai"].(map[string]any)
+		if hostOA["access"] != freshAccessVal || hostOA["refresh"] != freshRefreshVal || hostOA["clientId"] != clientIDVal || hostOA["accountId"] != "acct-keep-01" {
+			t.Fatalf("host openai fields mismatch after refresh: %+v", hostOA)
+		}
+		hostScopes, ok := hostOA["scopes"].([]any)
+		if !ok || len(hostScopes) != 6 || hostScopes[5] != "chatgpt.tokens.use.direct" {
+			t.Fatalf("host openai scopes mismatch: %+v", hostOA["scopes"])
+		}
+		anth, ok := hostAuth["anthropic"].(map[string]any)
+		if !ok || anth["key"] != "anth-keep-val" {
+			t.Fatalf("host anthropic provider corrupted: %+v", hostAuth["anthropic"])
+		}
+		goog, ok := hostAuth["google"].(map[string]any)
+		if !ok || goog["key"] != "goog-keep-val" {
+			t.Fatalf("host google provider corrupted: %+v", hostAuth["google"])
+		}
+		lockSt, err := os.Stat(filepath.Join(hostAgentDir, ".auth.lock"))
+		if err != nil {
+			t.Fatalf("expected .auth.lock next to host auth.json: %v", err)
+		}
+		if lockSt.Mode().Perm() != 0600 {
+			t.Fatalf(".auth.lock mode=%#o, want 0600", lockSt.Mode().Perm())
+		}
+		leftoverTmps, _ := filepath.Glob(filepath.Join(hostAgentDir, ".auth.json.tmp.*"))
+		if len(leftoverTmps) != 0 {
+			t.Fatalf("leftover auth temp files found: %v", leftoverTmps)
+		}
+	})
+
+	// 2. Expiring within 5m behind a symlink resolves realpath for lock & atomic replace (symlink preserved).
+	t.Run("expiring_within_5m_symlinked_auth_uses_canonical_lock_and_target", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				accessTokKey:  freshAccessVal,
+				refreshTokKey: freshRefreshVal,
+				"scope":       oauthScopeStr,
+				"expires_in":  3600,
+			})
+		}))
+		defer srv.Close()
+
+		realDir := filepath.Join(rootDir, "oauth-real-dir")
+		linkDir := filepath.Join(rootDir, "oauth-link-dir")
+		if err := os.MkdirAll(realDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(linkDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		realAuth := filepath.Join(realDir, "auth.json")
+		linkAuth := filepath.Join(linkDir, "auth.json")
+		writeAuthJSON(t, realAuth, map[string]any{
+			"openai": map[string]any{
+				"type":     "oauth",
+				"access":   oldAccessVal,
+				"refresh":  oldRefreshVal,
+				"clientId": clientIDVal,
+				"expires":  time.Now().Add(2 * time.Minute).UnixMilli(),
+			},
+		})
+		if err := os.Symlink(realAuth, linkAuth); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--agent-dir", linkDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + inspectPi,
+			"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/token",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("symlinked auth refresh failed: %v\n%s", err, out)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 HTTP refresh hit, got %d", hits.Load())
+		}
+		lst, err := os.Lstat(linkAuth)
+		if err != nil || lst.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlink %s to remain a symlink after refresh: err=%v mode=%v", linkAuth, err, lst)
+		}
+		if _, err := os.Stat(filepath.Join(realDir, ".auth.lock")); err != nil {
+			t.Fatalf("expected canonical .auth.lock in %s: %v", realDir, err)
+		}
+		if _, err := os.Stat(filepath.Join(linkDir, ".auth.lock")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected .auth.lock created in symlink dir %s: err=%v", linkDir, err)
+		}
+		staged := parseStagedAuth(t, out)
+		if staged["openai"].(map[string]any)["access"] != freshAccessVal {
+			t.Fatalf("staged access mismatch: %+v", staged)
+		}
+	})
+
+	// 3. Concurrent pi-codex processes serialize on flock and double-check expires (only 1 HTTP refresh).
+	t.Run("concurrent_flock_double_check_refreshes_once", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			time.Sleep(150 * time.Millisecond)
+			if n > 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				accessTokKey:  freshAccessVal,
+				refreshTokKey: freshRefreshVal,
+				"scope":       oauthScopeStr,
+				"expires_in":  3600,
+			})
+		}))
+		defer srv.Close()
+
+		hostAgentDir := filepath.Join(rootDir, "oauth-concurrent-agent")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeAuthJSON(t, filepath.Join(hostAgentDir, "auth.json"), map[string]any{
+			"openai": map[string]any{
+				"type":     "oauth",
+				"access":   oldAccessVal,
+				"refresh":  oldRefreshVal,
+				"clientId": clientIDVal,
+				"expires":  time.Now().Add(-5 * time.Minute).UnixMilli(),
+			},
+		})
+
+		const workers = 3
+		type procRes struct {
+			out []byte
+			err error
+		}
+		results := make([]procRes, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				c := exec.CommandContext(t.Context(), wrapper,
+					"--sandbox", "bwrap-ro",
+					"--cwd", wtDir,
+					"--agent-dir", hostAgentDir,
+					"--model", "openai/gpt-6.3-astra",
+					"--", "review",
+				)
+				c.Env = []string{
+					"PATH=/usr/bin:/bin",
+					"HOME=" + rootDir,
+					"PI_BIN=" + inspectPi,
+					"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/token",
+				}
+				results[idx].out, results[idx].err = c.CombinedOutput()
+			}(i)
+		}
+		wg.Wait()
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 HTTP refresh across %d concurrent processes, got %d", workers, got)
+		}
+		for i, res := range results {
+			if res.err != nil {
+				t.Fatalf("concurrent worker %d failed: %v\n%s", i, res.err, res.out)
+			}
+			staged := parseStagedAuth(t, res.out)
+			if staged["openai"].(map[string]any)["access"] != freshAccessVal {
+				t.Fatalf("concurrent worker %d did not receive refreshed access: %+v", i, staged)
+			}
+		}
+	})
+
+	// 4. Non-expired openai oauth token (>5m remaining) makes ZERO HTTP requests and does not modify host auth.json.
+	t.Run("non_expired_token_makes_zero_http_requests", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		hostAgentDir := filepath.Join(rootDir, "oauth-fresh-agent")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		authPath := filepath.Join(hostAgentDir, "auth.json")
+		futureExp := time.Now().Add(15 * time.Minute).UnixMilli()
+		writeAuthJSON(t, authPath, map[string]any{
+			"openai": map[string]any{
+				"type":     "oauth",
+				"access":   oldAccessVal,
+				"refresh":  oldRefreshVal,
+				"clientId": clientIDVal,
+				"expires":  futureExp,
+			},
+		})
+		beforeHash := sha256File(t, authPath)
+		beforeSt, err := os.Stat(authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--agent-dir", hostAgentDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + inspectPi,
+			"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/token",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("non-expired oauth run failed: %v\n%s", err, out)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("expected 0 HTTP requests for non-expired token, got %d", got)
+		}
+		staged := parseStagedAuth(t, out)
+		if staged["openai"].(map[string]any)["access"] != oldAccessVal {
+			t.Fatalf("expected original access staged, got: %+v", staged)
+		}
+		if got := sha256File(t, authPath); got != beforeHash {
+			t.Fatalf("host auth.json hash modified for non-expired token: %s != %s", got, beforeHash)
+		}
+		afterSt, err := os.Stat(authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !afterSt.ModTime().Equal(beforeSt.ModTime()) {
+			t.Fatalf("host auth.json mtime changed for non-expired token: %v != %v", afterSt.ModTime(), beforeSt.ModTime())
+		}
+	})
+
+	// 5. Non-loopback PI_CODEX_OAUTH_TOKEN_URL fails closed (exit 2) without making any HTTP request.
+	t.Run("non_loopback_token_url_fails_closed", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hostAgentDir := filepath.Join(rootDir, "oauth-badurl-agent")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		authPath := filepath.Join(hostAgentDir, "auth.json")
+		writeAuthJSON(t, authPath, map[string]any{
+			"openai": map[string]any{
+				"type":     "oauth",
+				"access":   oldAccessVal,
+				"refresh":  oldRefreshVal,
+				"clientId": clientIDVal,
+				"expires":  time.Now().Add(-10 * time.Minute).UnixMilli(),
+			},
+		})
+		beforeHash := sha256File(t, authPath)
+
+		badURLs := []struct {
+			name string
+			url  string
+		}{
+			{"external_https", "https://evil.example.invalid/oauth/token"},
+			{"localhost_name", "http://localhost:" + port + "/oauth/token"},
+			{"default_openai_domain_override", "https://auth.openai.com/api/accounts/oauth/token"},
+			{"userinfo_spoof", "http://127.0.0.1" + "@" + "evil.example.invalid/oauth/token"},
+			{"userinfo_on_loopback", "http://u:p@127.0.0.1:" + port + "/oauth/token"},
+			{"file_scheme", "file:///etc/passwd"},
+			{"suffix_domain", "http://127.0.0.1.evil.invalid/oauth/token"},
+			{"non_127_0_0_1", "http://127.0.0.2:" + port + "/oauth/token"},
+			{"fragment_url", "http://127.0.0.1:" + port + "/oauth/token#frag"},
+			{"control_char", "http://127.0.0.1:" + port + "/oauth/token\nX: 1"},
+		}
+		for _, tc := range badURLs {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.CommandContext(t.Context(), wrapper,
+					"--sandbox", "bwrap-ro",
+					"--cwd", wtDir,
+					"--agent-dir", hostAgentDir,
+					"--model", "openai/gpt-6.3-astra",
+					"--", "review",
+				)
+				cmd.Env = []string{
+					"PATH=/usr/bin:/bin",
+					"HOME=" + rootDir,
+					"PI_BIN=" + noopPi,
+					"PI_CODEX_OAUTH_TOKEN_URL=" + tc.url,
+				}
+				out, err := cmd.CombinedOutput()
+				assertExitCode(t, err, 2, out)
+				if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+					t.Fatalf("%s: pi ran despite rejected URL:\n%s", tc.name, out)
+				}
+				if strings.Contains(string(out), oldRefreshVal) || strings.Contains(string(out), oldAccessVal) {
+					t.Fatalf("%s: credential leaked in stderr:\n%s", tc.name, out)
+				}
+			})
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("expected 0 HTTP requests for rejected non-loopback URLs, got %d", got)
+		}
+		if got := sha256File(t, authPath); got != beforeHash {
+			t.Fatalf("host auth.json modified on rejected URL: %s != %s", got, beforeHash)
+		}
+	})
+
+	// 6. Literal IPv6 loopback (::1) override is allowed when IPv6 loopback is available.
+	t.Run("ipv6_literal_loopback_allowed", func(t *testing.T) {
+		ln, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable on host: %v", err)
+		}
+		var hits atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				accessTokKey:  freshAccessVal,
+				refreshTokKey: freshRefreshVal,
+				"scope":       oauthScopeStr,
+				"expires_in":  3600,
+			})
+		}))
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+
+		hostAgentDir := filepath.Join(rootDir, "oauth-ipv6-agent")
+		if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeAuthJSON(t, filepath.Join(hostAgentDir, "auth.json"), map[string]any{
+			"openai": map[string]any{
+				"type":     "oauth",
+				"access":   oldAccessVal,
+				"refresh":  oldRefreshVal,
+				"clientId": clientIDVal,
+				"expires":  time.Now().Add(-5 * time.Minute).UnixMilli(),
+			},
+		})
+
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--agent-dir", hostAgentDir,
+			"--model", "openai/gpt-6.3-astra",
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + rootDir,
+			"PI_BIN=" + inspectPi,
+			"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/token",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("IPv6 loopback refresh failed: %v\n%s", err, out)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 IPv6 refresh hit, got %d", hits.Load())
+		}
+		staged := parseStagedAuth(t, out)
+		if staged["openai"].(map[string]any)["access"] != freshAccessVal {
+			t.Fatalf("IPv6 staged access mismatch: %+v", staged)
+		}
+	})
+
+	// 7. HTTP 3xx redirect, HTTP 400 error, and invalid JSON/fields fail closed (exit 2) with
+	//    sanitized stderr (zero token or response body leakage) and intact host auth.json.
+	t.Run("redirect_400_and_invalid_responses_fail_closed_sanitized", func(t *testing.T) {
+		var redirectTargetHits atomic.Int32
+		redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectTargetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer redirectTarget.Close()
+
+		cases := []struct {
+			name        string
+			handler     http.HandlerFunc
+			wantStderr  string
+			forbidWords []string
+		}{
+			{
+				name: "http_302_redirect",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", redirectTarget.URL+"/steal?v="+oldRefreshVal+"&c="+canaryBodyVal)
+					w.WriteHeader(http.StatusFound)
+					_, _ = w.Write([]byte("redirecting " + oldRefreshVal + " " + canaryBodyVal))
+				},
+				wantStderr:  "redirect (302)",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, canaryBodyVal, redirectTarget.URL},
+			},
+			{
+				name: "http_307_redirect",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", redirectTarget.URL+"/steal307?c="+canaryBodyVal)
+					w.WriteHeader(http.StatusTemporaryRedirect)
+					_, _ = w.Write([]byte("temp redirect " + canaryBodyVal))
+				},
+				wantStderr:  "redirect (307)",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, canaryBodyVal, redirectTarget.URL},
+			},
+			{
+				name: "http_400_invalid_grant",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"rejected ` + oldRefreshVal + ` ` + canaryBodyVal + `"}`))
+				},
+				wantStderr:  "HTTP 400",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, canaryBodyVal, "invalid_grant"},
+			},
+			{
+				name: "malformed_json_200",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("not-json-" + canaryBodyVal + "-" + oldRefreshVal))
+				},
+				wantStderr:  "invalid JSON",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, canaryBodyVal},
+			},
+			{
+				name: "missing_scope_200",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						accessTokKey:  freshAccessVal,
+						refreshTokKey: freshRefreshVal,
+						"expires_in":  3600,
+					})
+				},
+				wantStderr:  "missing valid scope",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, freshAccessVal, freshRefreshVal},
+			},
+			{
+				name: "non_positive_expires_in_200",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						accessTokKey:  freshAccessVal,
+						refreshTokKey: freshRefreshVal,
+						"scope":       oauthScopeStr,
+						"expires_in":  0,
+					})
+				},
+				wantStderr:  "missing valid expires_in",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, freshAccessVal, freshRefreshVal},
+			},
+			{
+				name: "bool_expires_in_200",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						accessTokKey:  freshAccessVal,
+						refreshTokKey: freshRefreshVal,
+						"scope":       oauthScopeStr,
+						"expires_in":  true,
+					})
+				},
+				wantStderr:  "missing valid expires_in",
+				forbidWords: []string{oldRefreshVal, oldAccessVal, freshAccessVal, freshRefreshVal},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(tc.handler)
+				defer srv.Close()
+
+				hostAgentDir := filepath.Join(rootDir, "oauth-fail-"+tc.name)
+				if err := os.MkdirAll(hostAgentDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				authPath := filepath.Join(hostAgentDir, "auth.json")
+				writeAuthJSON(t, authPath, map[string]any{
+					"openai": map[string]any{
+						"type":     "oauth",
+						"access":   oldAccessVal,
+						"refresh":  oldRefreshVal,
+						"clientId": clientIDVal,
+						"expires":  time.Now().Add(-10 * time.Minute).UnixMilli(),
+					},
+					"anthropic": map[string]any{
+						"type": "api_key",
+						"key":  "anth-untouched",
+					},
+				})
+				beforeHash := sha256File(t, authPath)
+
+				cmd := exec.CommandContext(t.Context(), wrapper,
+					"--sandbox", "bwrap-ro",
+					"--cwd", wtDir,
+					"--agent-dir", hostAgentDir,
+					"--model", "openai/gpt-6.3-astra",
+					"--", "review",
+				)
+				cmd.Env = []string{
+					"PATH=/usr/bin:/bin",
+					"HOME=" + rootDir,
+					"PI_BIN=" + noopPi,
+					"PI_CODEX_OAUTH_TOKEN_URL=" + srv.URL + "/token",
+				}
+				out, err := cmd.CombinedOutput()
+				assertExitCode(t, err, 2, out)
+				outStr := string(out)
+				if strings.Contains(outStr, "SHOULD_NOT_RUN") {
+					t.Fatalf("%s: pi ran despite refresh failure:\n%s", tc.name, outStr)
+				}
+				if !strings.Contains(outStr, tc.wantStderr) {
+					t.Fatalf("%s: stderr missing %q:\n%s", tc.name, tc.wantStderr, outStr)
+				}
+				for _, forbidden := range tc.forbidWords {
+					if strings.Contains(outStr, forbidden) {
+						t.Fatalf("%s: stderr leaked forbidden value %q:\n%s", tc.name, forbidden, outStr)
+					}
+				}
+				if got := sha256File(t, authPath); got != beforeHash {
+					t.Fatalf("%s: host auth.json corrupted after failure: %s != %s", tc.name, got, beforeHash)
+				}
+			})
+		}
+
+		if got := redirectTargetHits.Load(); got != 0 {
+			t.Fatalf("redirect target was contacted %d times (redirects must be refused)", got)
+		}
+	})
 }
 
 func jsonString(s string) string {

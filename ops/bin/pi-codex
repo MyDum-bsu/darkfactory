@@ -673,16 +673,106 @@ if [ -n "${SRC_AGENT_DIR}" ]; then
     echo "pi-codex: python3 is required to validate staged agent-dir configs under --sandbox bwrap-ro" >&2
     exit 127
   fi
-  python3 - "${SRC_AGENT_DIR}" "${STAGE_DIR}" "${TARGET_PROVIDER}" <<'PYEOF'
+  python3 - "${SRC_AGENT_DIR}" "${STAGE_DIR}" "${TARGET_PROVIDER}" "${DRY_RUN}" "${OFFLINE}" <<'PYEOF'
+import fcntl
+import http.client
 import json
+import math
 import os
 import stat
 import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
-src_dir, dst_dir, target_provider = sys.argv[1], sys.argv[2], sys.argv[3]
+src_dir, dst_dir, target_provider, dry_run, offline = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3],
+    sys.argv[4],
+    sys.argv[5],
+)
 MAX_BYTES = 256 * 1024
+MAX_OAUTH_RESP_BYTES = 256 * 1024
 FORBIDDEN_KEYS = {"hooks", "mcpservers", "command", "shell", "extensions", "preload"}
 STRIP_AUTH_KEYS = {"refresh", "refresh_token"}
+DEFAULT_OPENAI_OAUTH_URL = "https://auth.openai.com/api/accounts/oauth/token"
+OPENAI_OAUTH_RESOURCE = "https://api.openai.com/v1"
+REFRESH_LEAD_MS = 300_000
+EXPIRY_MARGIN_MS = 180_000
+REFRESH_TIMEOUT_SEC = 20
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect refused", headers, fp
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect refused", headers, fp
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+def is_finite_number(val):
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    )
+
+def non_empty_str(val):
+    return isinstance(val, str) and bool(val.strip())
+
+def resolve_openai_oauth_url():
+    raw = os.environ.get("PI_CODEX_OAUTH_TOKEN_URL")
+    if raw is None or raw == "":
+        return DEFAULT_OPENAI_OAUTH_URL, False
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw) or "\\" in raw:
+        sys.stderr.write(
+            "pi-codex: refused invalid PI_CODEX_OAUTH_TOKEN_URL (control chars or whitespace)\n"
+        )
+        sys.exit(2)
+    parsed = urllib.parse.urlsplit(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        sys.stderr.write("pi-codex: refused invalid PI_CODEX_OAUTH_TOKEN_URL port\n")
+        sys.exit(2)
+    if (
+        parsed.scheme not in ("http", "https")
+        or "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment != ""
+        or (port is not None and not (1 <= port <= 65535))
+        or parsed.hostname not in ("127.0.0.1", "::1")
+    ):
+        sys.stderr.write(
+            "pi-codex: refused non-loopback PI_CODEX_OAUTH_TOKEN_URL (only http/https to 127.0.0.1 or ::1 allowed)\n"
+        )
+        sys.exit(2)
+    return raw, True
+
+def openai_oauth_needs_refresh(auth_data, now_ms):
+    if not isinstance(auth_data, dict):
+        return False
+    cred = auth_data.get("openai")
+    if not isinstance(cred, dict):
+        return False
+    if cred.get("type") != "oauth":
+        return False
+    if not non_empty_str(cred.get("refresh")):
+        return False
+    if not non_empty_str(cred.get("clientId")):
+        return False
+    exp = cred.get("expires")
+    if not is_finite_number(exp):
+        return False
+    return exp <= now_ms + REFRESH_LEAD_MS
 
 def strip_refresh_keys(obj):
     if isinstance(obj, dict):
@@ -743,6 +833,226 @@ def write_json_0600(dst_path, data):
     finally:
         os.close(fd)
 
+def write_json_atomic_0600(dst_path, data):
+    encoded = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    parent_dir = os.path.dirname(dst_path) or "."
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".auth.json.tmp.", dir=parent_dir)
+    try:
+        os.fchmod(tmp_fd, 0o600)
+        view = memoryview(encoded)
+        written = 0
+        while written < len(encoded):
+            n = os.write(tmp_fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(tmp_fd)
+    except Exception:
+        try:
+            os.close(tmp_fd)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+    os.close(tmp_fd)
+    try:
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(parent_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, is_loopback_override):
+    now_ms = int(time.time() * 1000)
+    if not openai_oauth_needs_refresh(auth_data, now_ms):
+        return auth_data
+
+    real_auth_p = os.path.realpath(auth_p)
+    lock_dir = os.path.dirname(real_auth_p) or "."
+    lock_path = os.path.join(lock_dir, ".auth.lock")
+    lock_flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        lock_flags |= os.O_NOFOLLOW
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
+    except OSError as e:
+        sys.stderr.write(
+            f"pi-codex: openai oauth refresh failed to open lock ({type(e).__name__})\n"
+        )
+        sys.exit(2)
+
+    try:
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write("pi-codex: openai oauth lock path is not a regular file\n")
+            sys.exit(2)
+        try:
+            os.fchmod(lock_fd, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as e:
+            sys.stderr.write(
+                f"pi-codex: openai oauth refresh failed to acquire lock ({type(e).__name__})\n"
+            )
+            sys.exit(2)
+
+        # Double-check under exclusive lock in case another concurrent pi-codex already refreshed.
+        fresh_data = read_regular_json(real_auth_p, "auth.json")
+        if not isinstance(fresh_data, dict):
+            sys.stderr.write("pi-codex: staged auth.json must be a JSON object\n")
+            sys.exit(2)
+        now_ms = int(time.time() * 1000)
+        if not openai_oauth_needs_refresh(fresh_data, now_ms):
+            return fresh_data
+
+        cred = fresh_data["openai"]
+        form_body = urllib.parse.urlencode(
+            {
+                "grant_type": "refresh_token",
+                "client_id": cred["clientId"],
+                "refresh_token": cred["refresh"],
+                "resource": OPENAI_OAUTH_RESOURCE,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            oauth_url,
+            data=form_body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+        handlers = [NoRedirectHandler()]
+        if is_loopback_override:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+
+        try:
+            with opener.open(req, timeout=REFRESH_TIMEOUT_SEC) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                if not isinstance(status, int) or not (200 <= status < 300):
+                    sys.stderr.write(
+                        f"pi-codex: openai oauth refresh unexpected HTTP status ({status})\n"
+                    )
+                    sys.exit(2)
+                raw_resp = resp.read(MAX_OAUTH_RESP_BYTES + 1)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            try:
+                e.close()
+            except Exception:
+                pass
+            if isinstance(code, int) and 300 <= code < 400:
+                sys.stderr.write(
+                    f"pi-codex: openai oauth refresh refused HTTP redirect ({code})\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"pi-codex: openai oauth refresh failed with HTTP {code}\n"
+                )
+            sys.exit(2)
+        except urllib.error.URLError as e:
+            reason_type = type(e.reason).__name__ if e.reason is not None else "URLError"
+            sys.stderr.write(
+                f"pi-codex: openai oauth refresh network error ({reason_type})\n"
+            )
+            sys.exit(2)
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
+            sys.stderr.write(
+                f"pi-codex: openai oauth refresh failed ({type(e).__name__})\n"
+            )
+            sys.exit(2)
+
+        if len(raw_resp) > MAX_OAUTH_RESP_BYTES:
+            sys.stderr.write(
+                "pi-codex: openai oauth refresh response exceeded size limit\n"
+            )
+            sys.exit(2)
+
+        try:
+            resp_obj = json.loads(raw_resp.decode("utf-8"))
+        except Exception:
+            sys.stderr.write("pi-codex: openai oauth refresh returned invalid JSON\n")
+            sys.exit(2)
+
+        if not isinstance(resp_obj, dict):
+            sys.stderr.write(
+                "pi-codex: openai oauth refresh response must be a JSON object\n"
+            )
+            sys.exit(2)
+
+        new_access = resp_obj.get("access_token")
+        new_refresh = resp_obj.get("refresh_token")
+        new_scope = resp_obj.get("scope")
+        expires_in = resp_obj.get("expires_in")
+        if not non_empty_str(new_access):
+            sys.stderr.write(
+                "pi-codex: openai oauth refresh response missing valid access_token\n"
+            )
+            sys.exit(2)
+        if not non_empty_str(new_refresh):
+            sys.stderr.write(
+                "pi-codex: openai oauth refresh response missing valid refresh_token\n"
+            )
+            sys.exit(2)
+        if not non_empty_str(new_scope):
+            sys.stderr.write(
+                "pi-codex: openai oauth refresh response missing valid scope\n"
+            )
+            sys.exit(2)
+        if (
+            not is_finite_number(expires_in)
+            or expires_in <= 0
+            or not math.isfinite(expires_in * 1000)
+        ):
+            sys.stderr.write(
+                "pi-codex: openai oauth refresh response missing valid expires_in\n"
+            )
+            sys.exit(2)
+
+        new_expires = int(time.time() * 1000) + int(expires_in * 1000) - EXPIRY_MARGIN_MS
+        scopes = new_scope.split()
+
+        updated_cred = dict(cred)
+        updated_cred["type"] = "oauth"
+        updated_cred["access"] = new_access
+        updated_cred["refresh"] = new_refresh
+        updated_cred["expires"] = new_expires
+        updated_cred["clientId"] = cred["clientId"]
+        updated_cred["scopes"] = scopes
+        fresh_data["openai"] = updated_cred
+
+        try:
+            write_json_atomic_0600(real_auth_p, fresh_data)
+        except OSError as e:
+            sys.stderr.write(
+                f"pi-codex: failed to persist refreshed host auth.json ({type(e).__name__})\n"
+            )
+            sys.exit(2)
+
+        return fresh_data
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
 for cfg_name in ("settings.json", "models-store.json", "models.json"):
     p = os.path.join(src_dir, cfg_name)
     if os.path.lexists(p):
@@ -750,12 +1060,18 @@ for cfg_name in ("settings.json", "models-store.json", "models.json"):
         check_forbidden(data, cfg_name)
         write_json_0600(os.path.join(dst_dir, cfg_name), data)
 
+oauth_url, is_loopback_override = resolve_openai_oauth_url()
+
 auth_p = os.path.join(src_dir, "auth.json")
 if os.path.lexists(auth_p):
     auth_data = read_regular_json(auth_p, "auth.json")
     if not isinstance(auth_data, dict):
         sys.stderr.write("pi-codex: staged auth.json must be a JSON object\n")
         sys.exit(2)
+    if target_provider == "openai" and dry_run == "0" and offline == "0":
+        auth_data = refresh_openai_oauth_if_needed(
+            auth_p, auth_data, oauth_url, is_loopback_override
+        )
     filtered = {}
     if target_provider in auth_data:
         filtered[target_provider] = strip_refresh_keys(auth_data[target_provider])
