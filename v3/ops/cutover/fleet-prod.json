@@ -134,7 +134,7 @@
       "slots": 2,
       "repo_rel": "projects/autoresearcher",
       "branch": "main",
-      "l1_cmd": "make verify-offline",
+      "l1_cmd": "make verify-ci",
       "scope_mode": "warn",
       "publish": false,
       "default_profile": "research",
