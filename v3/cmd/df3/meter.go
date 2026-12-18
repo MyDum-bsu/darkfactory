@@ -115,8 +115,8 @@ func herdrHeartbeat(path string, at int64) int64 {
 func runMeter(ctx context.Context, args []string) error {
 	for _, a := range args {
 		if a == "-h" || a == "--help" {
-			fmt.Fprintln(os.Stdout, `Darkfactory v3 Machine Telemetry Meter
-  df3 meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role worker|hub|brain]
+			fmt.Fprintln(os.Stdout, `Darkfactory Machine Telemetry Meter
+  dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role worker|hub|brain]
             [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR]... [--herdr]`)
 			return nil
 		}
@@ -125,12 +125,12 @@ func runMeter(ctx context.Context, args []string) error {
 	hostDefault, _ := os.Hostname()
 	hostDefault = sanitizeMachineID(hostDefault)
 
-	f := flag.NewFlagSet("df3 meter", flag.ContinueOnError)
+	f := flag.NewFlagSet("dfc meter", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	endpoint := f.String("url", "http://127.0.0.1:7313/api/sample", "loopback sample endpoint")
 	machine := f.String("machine", hostDefault, "machine name")
 	role := f.String("role", "worker", "machine role")
-	keyFile := f.String("key-file", os.Getenv("DF3_METER_KEY_FILE"), "0600 machine HMAC key file")
+	keyFile := f.String("key-file", "", "0600 machine HMAC key file")
 	interval := f.Duration("interval", 15*time.Second, "sampling interval")
 	once := f.Bool("once", false, "collect and post a single sample, then exit")
 	herdr := f.Bool("herdr", false, "read Herdr registry mtime as fallback heartbeat")
@@ -143,7 +143,20 @@ func runMeter(ctx context.Context, args []string) error {
 		return nil
 	})
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
-		return fault.New("METER_FLAGS", "Use df3 meter --help to check supported options")
+		return fault.New("METER_FLAGS", "Use dfc meter --help to check supported options")
+	}
+	visited := map[string]bool{}
+	f.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
+	envKeyFile, err := envCompatStrict("DF_METER_KEY_FILE", "DF3_METER_KEY_FILE")
+	if err != nil {
+		return err
+	}
+	if !visited["key-file"] {
+		*keyFile = envKeyFile
+	}
+	envMachineKey, err := envCompatStrict("DF_MACHINE_KEY", "DF3_MACHINE_KEY")
+	if err != nil {
+		return err
 	}
 	target := normalizeSampleURL(*endpoint)
 	if !meter.Endpoint(target) {
@@ -156,17 +169,16 @@ func runMeter(ctx context.Context, args []string) error {
 		return fault.New("METER_INTERVAL", "Use --interval >= 1s")
 	}
 	var key string
-	var err error
 	if *keyFile != "" {
 		key, err = telemetry.LoadMachineKey(*keyFile, *machine)
 		if err != nil {
 			return err
 		}
 	} else {
-		key = strings.TrimSpace(os.Getenv("DF3_MACHINE_KEY"))
+		key = envMachineKey
 	}
 	if len(key) < 32 {
-		return fault.New("METER_KEY", "Provide a >=32-byte machine key via --key-file or DF3_MACHINE_KEY")
+		return fault.New("METER_KEY", "Provide a >=32-byte machine key via --key-file or DF_MACHINE_KEY")
 	}
 	spools, err := resolveMeterSpools(spoolRoots)
 	if err != nil {
@@ -207,7 +219,7 @@ func runMeter(ctx context.Context, args []string) error {
 			v.Heartbeat = herdrHeartbeat(*herdrPath, v.At)
 		}
 		if err := meter.Send(ctx, target, key, v); err != nil {
-			fmt.Fprintln(os.Stderr, "df3 meter: sample delivery unavailable")
+			fmt.Fprintln(os.Stderr, "dfc meter: sample delivery unavailable")
 		}
 		runtime.GC()
 	}

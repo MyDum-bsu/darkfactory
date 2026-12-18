@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	_ "df3/cmd/df3/internal/agent"
 	"df3/internal/api"
 	"df3/internal/book"
@@ -25,9 +26,74 @@ import (
 	goruntime "runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
+
+func envCompatStrict(primary, legacy string) (string, error) {
+	pv := strings.TrimSpace(os.Getenv(primary))
+	lv := strings.TrimSpace(os.Getenv(legacy))
+	if pv != "" && lv != "" && subtle.ConstantTimeCompare([]byte(pv), []byte(lv)) != 1 {
+		return "", fault.New("ENV_CONFLICT", fmt.Sprintf("Conflicting values set for %s and %s", primary, legacy))
+	}
+	if pv != "" {
+		return pv, nil
+	}
+	return lv, nil
+}
+
+func parseMachineKeyJSON(raw string) (map[string]string, error) {
+	var parsed map[string]string
+	if json.Unmarshal([]byte(raw), &parsed) != nil || parsed == nil {
+		return nil, fault.New("METER_KEYS", "Supply the machine key map as a JSON object")
+	}
+	out := make(map[string]string, len(parsed))
+	for k, v := range parsed {
+		mk := strings.TrimSpace(k)
+		mv := strings.TrimSpace(v)
+		if prev, exists := out[mk]; exists && subtle.ConstantTimeCompare([]byte(prev), []byte(mv)) != 1 {
+			return nil, fault.New("METER_KEYS", "Conflicting machine keys configured in DF_MACHINE_KEYS and DF3_MACHINE_KEYS")
+		}
+		out[mk] = mv
+	}
+	return out, nil
+}
+
+func mergeEnvMachineKeys(primaryRaw, legacyRaw string) (map[string]string, error) {
+	primaryRaw = strings.TrimSpace(primaryRaw)
+	legacyRaw = strings.TrimSpace(legacyRaw)
+	if primaryRaw == "" && legacyRaw == "" {
+		return nil, nil
+	}
+	merged := map[string]string{}
+	if primaryRaw != "" {
+		primaryKeys, err := parseMachineKeyJSON(primaryRaw)
+		if err != nil {
+			return nil, err
+		}
+		for mk, mv := range primaryKeys {
+			merged[mk] = mv
+		}
+	}
+	if legacyRaw != "" {
+		legacyKeys, err := parseMachineKeyJSON(legacyRaw)
+		if err != nil {
+			return nil, err
+		}
+		for mk, mv := range legacyKeys {
+			if prev, exists := merged[mk]; exists && subtle.ConstantTimeCompare([]byte(prev), []byte(mv)) != 1 {
+				return nil, fault.New("METER_KEYS", "Conflicting machine keys configured in DF_MACHINE_KEYS and DF3_MACHINE_KEYS")
+			}
+			merged[mk] = mv
+		}
+	}
+	return merged, nil
+}
+
+func loadEnvMachineKeys() (map[string]string, error) {
+	return mergeEnvMachineKeys(os.Getenv("DF_MACHINE_KEYS"), os.Getenv("DF3_MACHINE_KEYS"))
+}
 
 func main() {
 	if os.Args[0] == "/driver" {
@@ -60,16 +126,20 @@ func main() {
 	}
 }
 func run(ctx context.Context, args []string) error {
+	return runWithOut(ctx, args, os.Stdout)
+}
+
+func runWithOut(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return fault.New("CLI_COMMAND", "Choose a command with dfc --help")
 	}
 	switch args[0] {
 	case "help", "-h", "--help":
-		fmt.Fprintln(os.Stdout, `Darkfactory
+		fmt.Fprintln(out, `Darkfactory
   dfc run --portfolio --fleet FLEET --book DB [--registry DOCS]
-  dfc status --book DB --json
+  dfc status --book DB [--existing-only] --json
   dfc scorecard [--book DB] [--window 24h|7d|30d|all] [--json]
-  dfc request --write --book DB --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
+  dfc request --write --book DB [--existing-only] --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --project ID --kind spec_finding|urgent_fast_track [--case-id CASE] --ref REF --outcome approved|rejected|selected_option [--choice TEXT] --reason TEXT [--ttl 24h] [--json]
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --revoke D_ID --reason TEXT [--json]
   dfc spec-review --book DB [--fleet PATH] --project ID --spec REL_PATH --plan REL_PATH [--tickets REL_PATH] [--case-id CASE_ID] [--previous-id SR_ID] --session-id ID [--session-log PATH] [--min-step N] [--author-family FAMILY] [--write] [--json]
@@ -94,24 +164,24 @@ From the assigned Herdr worktree
 	case "meter":
 		return runMeter(ctx, args[1:])
 	case "hygiene-check":
-		return runHygieneCheck(ctx, args[1:], os.Stdout)
+		return runHygieneCheck(ctx, args[1:], out)
 	case "decide":
-		return runDecide(ctx, args[1:], os.Stdout)
+		return runDecide(ctx, args[1:], out)
 	case "spec-review":
-		return runSpecReview(ctx, args[1:], os.Stdout)
+		return runSpecReview(ctx, args[1:], out)
 	case "enqueue":
-		return runEnqueue(ctx, args[1:], os.Stdout)
+		return runEnqueue(ctx, args[1:], out)
 	case "scorecard":
-		return runScorecard(ctx, args[1:], os.Stdout)
+		return runScorecard(ctx, args[1:], out)
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
 	default:
 		return fault.New("CLI_COMMAND", "Unknown command. Use dfc --help")
 	}
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-		return run(ctx, []string{"help"})
+		return runWithOut(ctx, []string{"help"}, out)
 	}
 	if args[0] == "file-check" {
-		return runtime.FileCheck(args[1:], os.Stdout)
+		return runtime.FileCheck(args[1:], out)
 	}
 	if args[0] == "batch" && len(args) == 2 {
 		return fault.Wrap("BATCH", "Check the run ticket, installed sandbox, tools and resources", runtime.Batch(ctx, args[1]))
@@ -130,10 +200,11 @@ From the assigned Herdr worktree
 	meterKeysFile := f.String("meter-keys-file", "", "0600 JSON/env machine HMAC keys file")
 	seed := f.Bool("demo", false, "temporary demo")
 	write := f.Bool("write", false, "explicit authority")
+	existingOnly := f.Bool("existing-only", false, "require an already initialized Book without creating files or directories")
 	mini := f.Bool("mini-only", false, "dedicated public router")
-	miniOrigin := f.String("mini-origin", os.Getenv("DF3_MINI_ORIGIN"), "public HTTPS origin for /miniapp/ only")
-	publicOrigin := f.String("public-origin", os.Getenv("DF3_PUBLIC_ORIGIN"), "public HTTPS origin for Tailscale Serve proxy")
-	tailscaleOwner := f.String("tailscale-owner", os.Getenv("DF3_TAILSCALE_OWNER"), "trusted Tailscale-User-Login identity behind loopback Tailscale Serve")
+	miniOrigin := f.String("mini-origin", "", "public HTTPS origin for /miniapp/ only")
+	publicOrigin := f.String("public-origin", "", "public HTTPS origin for Tailscale Serve proxy")
+	tailscaleOwner := f.String("tailscale-owner", "", "trusted Tailscale-User-Login identity behind loopback Tailscale Serve")
 	dry := f.Bool("dry-run", false, "no writes")
 	board := f.Bool("board", false, "read open Board tasks")
 	config := f.String("config", "", "enrollment file")
@@ -159,6 +230,12 @@ From the assigned Herdr worktree
 	}
 	if *profile != "" && args[0] != "request" {
 		return fault.New("CLI_MODE", "Use --profile only with dfc request")
+	}
+	if *existingOnly && args[0] != "request" && args[0] != "status" {
+		return fault.New("CLI_MODE", "Use --existing-only only with dfc request or dfc status")
+	}
+	if *existingOnly && *seed {
+		return fault.New("CLI_MODE", "Never combine --existing-only with --demo")
 	}
 	if args[0] == "bridge" {
 		if *db == "" || *tokenFile == "" || *seed || *fleetMode || *asJSON || *mini || *dry || *board || *config != "" || *project != "" || *text != "" || *outcome != "" {
@@ -247,7 +324,7 @@ From the assigned Herdr worktree
 		if !*asJSON || *write || *seed || *fleetMode || *db == "" {
 			return fault.New("STATUS_FLAGS", "Use dfc status --book PATH --json without --write")
 		}
-		return status(ctx, *db, os.Stdout)
+		return status(ctx, *db, out)
 	}
 	if *asJSON || *fleetMode && (*manifest == "" || args[0] != "run" || *seed || *db == "" || *config != "") || !*fleetMode && *manifest != "" {
 		return fault.New("FLEET_FLAGS", "Use dfc run --portfolio --fleet PATH --book PATH")
@@ -275,7 +352,7 @@ From the assigned Herdr worktree
 				fmt.Fprintf(os.Stderr, "dfc HERDR_SPACE_PENDING · Fleet entry %d has no active space. Check the registry before enrollment\n", p.Rank)
 			}
 		}
-		fmt.Printf("projects=%d spaces=%d board=%t open=%d dry_run=%t pending=%d\n", len(i.Projects), len(i.Projects)-pending, *board, n, *dry, pending)
+		fmt.Fprintf(out, "projects=%d spaces=%d board=%t open=%d dry_run=%t pending=%d\n", len(i.Projects), len(i.Projects)-pending, *board, n, *dry, pending)
 		if *dry {
 			return nil
 		}
@@ -292,14 +369,18 @@ From the assigned Herdr worktree
 	var live, story *book.Book
 	var err error
 	if *db != "" {
-		live, err = book.Open(*db)
+		if *existingOnly {
+			live, err = book.OpenExisting(*db)
+		} else {
+			live, err = book.Open(*db)
+		}
 		if err != nil {
 			return fault.Wrap("BOOK_OPEN", "Use a local 0700 directory and a regular 0600 database file", err)
 		}
 		defer live.Close()
 	}
 	if *seed {
-		tmp, e := os.MkdirTemp("", "df3-demo-")
+		tmp, e := os.MkdirTemp("", "df-demo-")
 		if e != nil {
 			return e
 		}
@@ -352,7 +433,7 @@ From the assigned Herdr worktree
 		if *seed {
 			at = s.Last
 		}
-		return htmlsnap.Render(os.Stdout, s, at)
+		return htmlsnap.Render(out, s, at)
 	case "serve":
 		if *addr == "" {
 			*addr = "127.0.0.1:7313"
@@ -361,18 +442,53 @@ From the assigned Herdr worktree
 		if e != nil || ip != "127.0.0.1" {
 			return fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
 		}
+		visited := map[string]bool{}
+		f.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
+		envMiniOrigin, err := envCompatStrict("DF_MINI_ORIGIN", "DF3_MINI_ORIGIN")
+		if err != nil {
+			return err
+		}
+		if !visited["mini-origin"] {
+			*miniOrigin = envMiniOrigin
+		}
+		envPublicOrigin, err := envCompatStrict("DF_PUBLIC_ORIGIN", "DF3_PUBLIC_ORIGIN")
+		if err != nil {
+			return err
+		}
+		if !visited["public-origin"] {
+			*publicOrigin = envPublicOrigin
+		}
+		envTailscaleOwner, err := envCompatStrict("DF_TAILSCALE_OWNER", "DF3_TAILSCALE_OWNER")
+		if err != nil {
+			return err
+		}
+		if !visited["tailscale-owner"] {
+			*tailscaleOwner = envTailscaleOwner
+		}
+		key, err := envCompatStrict("DF_OWNER_KEY", "DF3_OWNER_KEY")
+		if err != nil {
+			return err
+		}
+		envMeterKeysFile, err := envCompatStrict("DF_METER_KEYS_FILE", "DF3_METER_KEYS_FILE")
+		if err != nil {
+			return err
+		}
+		envMachineKeys, err := loadEnvMachineKeys()
+		if err != nil {
+			return err
+		}
 		if *miniOrigin != "" && !api.ValidMiniOrigin(*miniOrigin) {
-			return fault.New("MINI_ORIGIN", "Set --mini-origin or DF3_MINI_ORIGIN to https://host with an optional port and no path")
+			return fault.New("MINI_ORIGIN", "Set --mini-origin or DF_MINI_ORIGIN to https://host with an optional port and no path")
 		}
 		if *publicOrigin != "" && !api.ValidMiniOrigin(*publicOrigin) {
-			return fault.New("PUBLIC_ORIGIN", "Set --public-origin or DF3_PUBLIC_ORIGIN to https://host with an optional port and no path")
+			return fault.New("PUBLIC_ORIGIN", "Set --public-origin or DF_PUBLIC_ORIGIN to https://host with an optional port and no path")
 		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
-		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: os.Getenv("DF3_OWNER_KEY"), Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin, PublicOrigin: *publicOrigin, TailscaleOwner: *tailscaleOwner}
+		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: key, Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin, PublicOrigin: *publicOrigin, TailscaleOwner: *tailscaleOwner}
 		if *write {
 			keysPath := *meterKeysFile
-			if keysPath == "" {
-				keysPath = os.Getenv("DF3_METER_KEYS_FILE")
+			if keysPath == "" && !visited["meter-keys-file"] {
+				keysPath = envMeterKeysFile
 			}
 			if keysPath != "" {
 				loaded, kErr := telemetry.LoadKeysFile(keysPath)
@@ -381,15 +497,11 @@ From the assigned Herdr worktree
 				}
 				app.Keys = loaded
 			}
-			if rawKeys := os.Getenv("DF3_MACHINE_KEYS"); rawKeys != "" {
-				var envKeys map[string]string
-				if json.Unmarshal([]byte(rawKeys), &envKeys) != nil {
-					return fault.New("MACHINE_KEYS", "Supply the machine key map as a JSON object")
-				}
+			if len(envMachineKeys) > 0 {
 				if app.Keys == nil {
-					app.Keys = envKeys
+					app.Keys = envMachineKeys
 				} else {
-					for k, v := range envKeys {
+					for k, v := range envMachineKeys {
 						app.Keys[k] = v
 					}
 				}

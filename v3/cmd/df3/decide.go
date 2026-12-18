@@ -31,7 +31,10 @@ type decideRevokeResult struct {
 
 func runDecide(_ context.Context, args []string, out io.Writer) error {
 	// Fail closed immediately inside any worker/critic run environment.
-	if strings.TrimSpace(os.Getenv("DF3_RUN_ID")) != "" || strings.TrimSpace(os.Getenv("DF3_RUN_RECEIPT")) != "" {
+	if strings.TrimSpace(os.Getenv("DF_RUN_ID")) != "" ||
+		strings.TrimSpace(os.Getenv("DF3_RUN_ID")) != "" ||
+		strings.TrimSpace(os.Getenv("DF_RUN_RECEIPT")) != "" ||
+		strings.TrimSpace(os.Getenv("DF3_RUN_RECEIPT")) != "" {
 		return fault.New("OWNER_AUTH_FORBIDDEN_IN_RUN", "dfc decide cannot execute inside a worker or critic run environment")
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
@@ -195,8 +198,10 @@ func loadExpectedOwnerKey(envPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	found := false
-	expected := ""
+	foundPrimary := false
+	foundLegacy := false
+	primaryVal := ""
+	legacyVal := ""
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -212,16 +217,38 @@ func loadExpectedOwnerKey(envPath string) (string, error) {
 		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
 			v = v[1 : len(v)-1]
 		}
-		if k == "DF3_OWNER_KEY" {
-			if found {
+		switch k {
+		case "DF_OWNER_KEY":
+			if foundPrimary {
+				return "", fault.New("OWNER_AUTH", "Duplicate DF_OWNER_KEY in authoritative serve.env")
+			}
+			foundPrimary = true
+			primaryVal = v
+		case "DF3_OWNER_KEY":
+			if foundLegacy {
 				return "", fault.New("OWNER_AUTH", "Duplicate DF3_OWNER_KEY in authoritative serve.env")
 			}
-			found = true
-			expected = v
+			foundLegacy = true
+			legacyVal = v
 		}
 	}
-	if !found || len(expected) < minOwnerKeyBytes || strings.ContainsAny(expected, "\r\n\x00") {
-		return "", fault.New("OWNER_AUTH", "Authoritative DF3_OWNER_KEY missing or shorter than 32 bytes")
+	if !foundPrimary && !foundLegacy {
+		return "", fault.New("OWNER_AUTH", "Authoritative DF_OWNER_KEY missing or shorter than 32 bytes")
+	}
+	var expected string
+	switch {
+	case primaryVal != "" && legacyVal != "":
+		if subtle.ConstantTimeCompare([]byte(primaryVal), []byte(legacyVal)) != 1 {
+			return "", fault.New("OWNER_AUTH", "Conflicting DF_OWNER_KEY and DF3_OWNER_KEY in authoritative serve.env")
+		}
+		expected = primaryVal
+	case primaryVal != "":
+		expected = primaryVal
+	default:
+		expected = legacyVal
+	}
+	if len(expected) < minOwnerKeyBytes || strings.ContainsAny(expected, "\r\n\x00") {
+		return "", fault.New("OWNER_AUTH", "Authoritative DF_OWNER_KEY missing or shorter than 32 bytes")
 	}
 	return expected, nil
 }
@@ -240,7 +267,12 @@ func loadPresentedOwnerKey(keyPath string) (string, error) {
 	if after, ok := strings.CutPrefix(text, "export "); ok {
 		text = strings.TrimSpace(after)
 	}
-	if after, ok := strings.CutPrefix(text, "DF3_OWNER_KEY="); ok {
+	if after, ok := strings.CutPrefix(text, "DF_OWNER_KEY="); ok {
+		text = strings.TrimSpace(after)
+		if len(text) >= 2 && ((text[0] == '"' && text[len(text)-1] == '"') || (text[0] == '\'' && text[len(text)-1] == '\'')) {
+			text = text[1 : len(text)-1]
+		}
+	} else if after, ok := strings.CutPrefix(text, "DF3_OWNER_KEY="); ok {
 		text = strings.TrimSpace(after)
 		if len(text) >= 2 && ((text[0] == '"' && text[len(text)-1] == '"') || (text[0] == '\'' && text[len(text)-1] == '\'')) {
 			text = text[1 : len(text)-1]
@@ -262,7 +294,7 @@ func verifyOwnerKeyFiles(ownerKeyPath, expectedEnvPath string) error {
 		return err
 	}
 	if subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) != 1 {
-		return fault.New("OWNER_AUTH", "Presented owner key does not match authoritative DF3_OWNER_KEY")
+		return fault.New("OWNER_AUTH", "Presented owner key does not match authoritative DF_OWNER_KEY")
 	}
 	return nil
 }

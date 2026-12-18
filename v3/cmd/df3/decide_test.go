@@ -14,7 +14,9 @@ import (
 
 func setupDecideFixture(t *testing.T) (dir, bookPath, envPath, keyPath, ownerKey string) {
 	t.Helper()
+	t.Setenv("DF_RUN_ID", "")
 	t.Setenv("DF3_RUN_ID", "")
+	t.Setenv("DF_RUN_RECEIPT", "")
 	t.Setenv("DF3_RUN_RECEIPT", "")
 	ownerKey = rand.Text() + rand.Text()
 
@@ -158,18 +160,26 @@ func TestDecideCLIWorkerEnvForbidden(t *testing.T) {
 	_, bookPath, _, keyPath, _ := setupDecideFixture(t)
 
 	cases := []struct {
-		name    string
-		runID   string
-		receipt string
+		name      string
+		dfRunID   string
+		df3RunID  string
+		dfReceipt string
+		df3Recpt  string
 	}{
-		{"run_id_only", "df3-run-123", ""},
-		{"receipt_only", "", "/tmp/df3-receipt.sock"},
-		{"both", "df3-run-123", "/tmp/df3-receipt.sock"},
+		{"df_run_id_only", "df-run-123", "", "", ""},
+		{"df3_run_id_only", "", "df3-run-123", "", ""},
+		{"df_receipt_only", "", "", "/tmp/df-receipt.sock", ""},
+		{"df3_receipt_only", "", "", "", "/tmp/df3-receipt.sock"},
+		{"df_both", "df-run-123", "", "/tmp/df-receipt.sock", ""},
+		{"df3_both", "", "df3-run-123", "", "/tmp/df3-receipt.sock"},
+		{"mixed_id_receipt", "df-run-123", "", "", "/tmp/df3-receipt.sock"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("DF3_RUN_ID", tc.runID)
-			t.Setenv("DF3_RUN_RECEIPT", tc.receipt)
+			t.Setenv("DF_RUN_ID", tc.dfRunID)
+			t.Setenv("DF3_RUN_ID", tc.df3RunID)
+			t.Setenv("DF_RUN_RECEIPT", tc.dfReceipt)
+			t.Setenv("DF3_RUN_RECEIPT", tc.df3Recpt)
 
 			var out bytes.Buffer
 			err := runDecide(context.Background(), []string{
@@ -200,6 +210,130 @@ func TestDecideCLIWorkerEnvForbidden(t *testing.T) {
 	}
 	if len(s.Decisions) != 0 {
 		t.Fatalf("expected 0 decisions written from worker env, got %d", len(s.Decisions))
+	}
+}
+
+func TestDecideCLIOwnerKeyEnvCompat(t *testing.T) {
+	dir, bookPath, _, _, ownerKey := setupDecideFixture(t)
+	otherKey := rand.Text() + rand.Text()
+
+	writeFile0600 := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Positive serve.env and key-file format combinations.
+	positiveCases := []struct {
+		name       string
+		envContent string
+		keyContent string
+		ref        string
+	}{
+		{
+			name:       "canonical_only_and_df_prefix",
+			envContent: "DF_OWNER_KEY=" + ownerKey + "\n",
+			keyContent: "DF_OWNER_KEY=" + ownerKey + "\n",
+			ref:        "F-CANON",
+		},
+		{
+			name:       "legacy_only_and_df3_export_prefix",
+			envContent: "DF3_OWNER_KEY=" + ownerKey + "\n",
+			keyContent: "export DF3_OWNER_KEY='" + ownerKey + "'\n",
+			ref:        "F-LEGACY",
+		},
+		{
+			name:       "equal_both_and_df_export_quoted",
+			envContent: "DF_OWNER_KEY=" + ownerKey + "\nDF3_OWNER_KEY=\"" + ownerKey + "\"\n",
+			keyContent: "export DF_OWNER_KEY=\"" + ownerKey + "\"\n",
+			ref:        "F-EQUAL",
+		},
+		{
+			name:       "canonical_nonempty_legacy_empty",
+			envContent: "DF_OWNER_KEY=" + ownerKey + "\nDF3_OWNER_KEY=\n",
+			keyContent: ownerKey + "\n",
+			ref:        "F-CANON-EMPTY-LEG",
+		},
+		{
+			name:       "canonical_empty_legacy_nonempty",
+			envContent: "DF_OWNER_KEY=\nDF3_OWNER_KEY=" + ownerKey + "\n",
+			keyContent: ownerKey + "\n",
+			ref:        "F-EMPTY-CANON-LEG",
+		},
+	}
+
+	for _, tc := range positiveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			envFile := writeFile0600("serve-"+tc.name+".env", tc.envContent)
+			keyFile := writeFile0600("owner-"+tc.name+".key", tc.keyContent)
+			var out bytes.Buffer
+			err := runDecide(context.Background(), []string{
+				"--write",
+				"--book", bookPath,
+				"--owner-key-file", keyFile,
+				"--expected-env-file", envFile,
+				"--project", "darkfactory",
+				"--kind", "spec_finding",
+				"--case-id", "case-compat",
+				"--ref", tc.ref,
+				"--outcome", "approved",
+				"--reason", "Compat test " + tc.name,
+				"--json",
+			}, &out)
+			if err != nil {
+				t.Fatalf("expected success for %s, got %v", tc.name, err)
+			}
+			if strings.Contains(out.String(), ownerKey) {
+				t.Fatalf("owner key leaked in stdout for %s", tc.name)
+			}
+		})
+	}
+
+	// Negative conflict / duplicate serve.env cases: must fail closed with OWNER_AUTH and zero secret leak.
+	negativeCases := []struct {
+		name       string
+		envContent string
+	}{
+		{
+			name:       "divergent_df_and_df3",
+			envContent: "DF_OWNER_KEY=" + ownerKey + "\nDF3_OWNER_KEY=" + otherKey + "\n",
+		},
+		{
+			name:       "duplicate_df_owner_key",
+			envContent: "DF_OWNER_KEY=" + ownerKey + "\nDF_OWNER_KEY=" + ownerKey + "\n",
+		},
+		{
+			name:       "duplicate_df3_owner_key",
+			envContent: "DF3_OWNER_KEY=" + ownerKey + "\nDF3_OWNER_KEY=" + ownerKey + "\n",
+		},
+	}
+
+	validKeyFile := writeFile0600("owner-valid.key", ownerKey+"\n")
+	for _, tc := range negativeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			envFile := writeFile0600("serve-"+tc.name+".env", tc.envContent)
+			var out bytes.Buffer
+			err := runDecide(context.Background(), []string{
+				"--write",
+				"--book", bookPath,
+				"--owner-key-file", validKeyFile,
+				"--expected-env-file", envFile,
+				"--project", "darkfactory",
+				"--kind", "spec_finding",
+				"--case-id", "case-compat",
+				"--ref", "F-NEG-" + tc.name,
+				"--outcome", "approved",
+				"--reason", "Should reject",
+			}, &out)
+			if err == nil || !strings.Contains(err.Error(), "OWNER_AUTH") {
+				t.Fatalf("expected OWNER_AUTH for %s, got %v", tc.name, err)
+			}
+			if strings.Contains(err.Error(), ownerKey) || strings.Contains(err.Error(), otherKey) || strings.Contains(out.String(), ownerKey) || strings.Contains(out.String(), otherKey) {
+				t.Fatalf("secret leaked in error/output for %s", tc.name)
+			}
+		})
 	}
 }
 
