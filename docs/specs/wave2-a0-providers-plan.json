@@ -1,0 +1,65 @@
+{
+  "plan_id": "wave2-a0-providers-v2",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Add agy/anthropic/claude-opus-5.5 (operational 3rd-family reserve + D-139 AGY-only worker eligibility + hyphenated CLI model/effort mapping) and OpenCode Zen pi/deepseek/deepseek-v4.1-flash-free (fail-closed 4th-family reserve awaiting credentials) with seat-level RoleProviders isolation, per-seat AGY/Pi quota isolation, and legacy Devin seat removal.",
+  "spec_path": "docs/specs/wave2-a0-providers-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2-A0-01",
+      "title": "W2-A0-01: Add agy/claude-opus-5.5 and pi/deepseek-v4.1-flash-free seats, AGY-only D-139 worker eligibility, and CLI/sandbox mapping",
+      "dod": "Per docs/specs/wave2-a0-providers-spec.md (W2-A0-01): (1) Add {agy, anthropic, claude-opus-5.5} and {pi, deepseek, deepseek-v4.1-flash-free} to pool in v3/internal/runtime/policy.go and allow ONLY agy/anthropic/claude-opus-5.5 in Eligible('worker') per D-139 (keeping devin/pi Opus, gemini-4-hydrogen, and teamlead unchanged), updating v3/internal/engine/enqueue_test.go to enroll agy/claude-opus-5.5 with a positive case while retaining negative PLAN_MODEL tests for devin/claude-opus-5.5 and agy/gemini-4-hydrogen; (2) Export AgyCLIModel (claude-opus-5.5 -> claude-opus-5-5) and AgyCLIEffort (clamp xhigh/persistent -> high for claude-opus-5.5) in v3/internal/runtime/persist.go and wire them into buildAgyInteractiveArgv and buildAgyHeadlessPersistArgv; (3) Export PiModelSpec (deepseek-v4.1-flash-free -> opencode-zen/deepseek-v4.1-flash-free, else Family/Model) in v3/internal/runtime/cli.go and wire it into cli.go (case 'pi'), persist.go buildPiCodexArgv, and persist.go non-Astra piPersistentTarget fallback (preserving openai/gpt-6.3-astra-persistent); (4) Wire runtime.AgyCLIModel, runtime.AgyCLIEffort, and runtime.PiModelSpec into v3/internal/specreview/sandbox.go BuildSandboxArgv (argv-only for pi; mountCLIAuthRO unchanged); (5) Add unit tests in persist_test.go (including newLaunch bwrap-ro with pi-runner and opencode-zen/deepseek-v4.1-flash-free + Astra alias parity) and specreview_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./internal/specreview/... ./internal/engine/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/runtime/policy.go",
+        "v3/internal/runtime/persist.go",
+        "v3/internal/runtime/cli.go",
+        "v3/internal/specreview/sandbox.go",
+        "v3/internal/runtime/persist_test.go",
+        "v3/internal/specreview/specreview_test.go",
+        "v3/internal/engine/enqueue_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2-A0-02",
+      "title": "W2-A0-02: Add seat-level RoleProviders reserve routing and per-seat AGY/Pi quota isolation",
+      "dod": "Per docs/specs/wave2-a0-providers-spec.md (W2-A0-02): (1) Support exact seat keys ('<provider>/<model>') alongside provider names in RoleProviders matching in v3/internal/engine/engine.go (validatePolicy, pool) and v3/internal/specreview/controller.go (SelectSeat, with arbiter fallback on securityAudit or primary pool outage, failing closed when no eligible seat has quota); (2) Replace single-group agyQuota in v3/internal/engine/collector.go with agyGroupQuotas parsing 'Gemini Models' (google) and 'Claude and GPT models' (anthropic) independently fail-closed without cross-family broadcast, and prevent pi/deepseek-v4.1-flash-free from inheriting generic provider-level pi quota (require explicit per-seat Remaining/Headers, else fail-closed unknown); (3) Add unit tests in quota_test.go (routine dual review stays Astra<->Neon without touching Opus/Zen, D-137 audit activates Opus/Zen reserves, primary outage falls back to Opus, exhausted reserves fail closed errQuota), collector_test.go (divergent AGY groups, missing group fail-closed, stale/malformed probe, Zen no generic pi inheritance), and specreview_test.go (seat-key spec_review + arbiter audit fallback); (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... ./internal/specreview/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/engine.go",
+        "v3/internal/engine/collector.go",
+        "v3/internal/specreview/controller.go",
+        "v3/internal/engine/quota_test.go",
+        "v3/internal/engine/collector_test.go",
+        "v3/internal/specreview/specreview_test.go"
+      ],
+      "deps": [
+        "W2-A0-01"
+      ],
+      "priority": 2,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2-A0-03",
+      "title": "W2-A0-03: Enable seat-key role validation in generate-fleet.sh and wire 4-seat reserve fleet-prod.json",
+      "dod": "Per docs/specs/wave2-a0-providers-spec.md (W2-A0-03): (1) Update v3/ops/cutover/generate-fleet.sh role_providers validation to accept enrolled provider names or exact enrolled seat keys ('<provider>/<model>'), failing closed on unknown entries; (2) Update v3/ops/cutover/fleet-prod.json replacing both legacy devin seats with agy/anthropic/claude-opus-5.5 and pi/deepseek/deepseek-v4.1-flash-free, setting teamlead=['agy/gemini-4-neon'], worker=['codex','agy/gemini-4-neon'], critic=['codex','agy/gemini-4-neon'], spec_review=['codex','agy/gemini-4-neon'], and arbiter=['agy/claude-opus-5.5','pi/deepseek-v4.1-flash-free','codex','agy/gemini-4-neon']; (3) Update v3/cmd/df3/portfolio_test.go and v3/cmd/df3/cutover_test.go (lines 302-311 and 3007-3042) to reflect the 4 seats, zero devin, exact seat-key role_providers, and unknown seat-key rejection; (4) Verify bash v3/ops/cutover/generate-fleet.sh --validate-only && cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/ops/cutover/generate-fleet.sh",
+        "v3/cmd/df3/portfolio_test.go",
+        "v3/cmd/df3/cutover_test.go"
+      ],
+      "deps": [
+        "W2-A0-02"
+      ],
+      "priority": 3,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    }
+  ]
+}
