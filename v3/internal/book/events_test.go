@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"df3/internal/notify"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 )
@@ -880,56 +882,402 @@ func TestOpenExisting(t *testing.T) {
 	})
 
 	t.Run("pre_open_sqlite_double_swap_race_fails_closed_without_mutation", func(t *testing.T) {
-		root := t.TempDir()
-		dir := filepath.Join(root, "df-live")
+		t.Run("basic_double_swap", func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "df-live")
+			path := filepath.Join(dir, "book.db")
+			origBefore := seedInitializedBook(t, path, "orig")
+
+			backupDir := filepath.Join(root, "backup")
+			if err := os.Mkdir(backupDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			origBackup := filepath.Join(backupDir, "orig.db")
+			if err := os.Link(path, origBackup); err != nil {
+				t.Fatal(err)
+			}
+
+			otherPath := filepath.Join(root, "other", "book.db")
+			otherBefore := seedInitializedBook(t, otherPath, "other")
+			otherKeep := filepath.Join(backupDir, "other.db")
+			if err := os.Link(otherPath, otherKeep); err != nil {
+				t.Fatal(err)
+			}
+
+			beforeCalled, afterCalled := false, false
+			t.Cleanup(func() {
+				beforeOpenExistingSQLite = nil
+				afterOpenExistingSQLiteOpen = nil
+			})
+			beforeOpenExistingSQLite = func(abs string) {
+				beforeCalled = true
+				if err := os.Rename(otherPath, abs); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
+				}
+			}
+			afterOpenExistingSQLiteOpen = func(abs string) {
+				afterCalled = true
+				if err := os.Rename(origBackup, abs); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", origBackup, abs, err)
+				}
+			}
+
+			b2, err := OpenExisting(path)
+			if err == nil {
+				b2.Close()
+				t.Fatal("expected error when double-swap replaces book.db across SQLite open")
+			}
+			if !beforeCalled || !afterCalled {
+				t.Fatalf("expected both hooks to run, got before=%v after=%v", beforeCalled, afterCalled)
+			}
+			assertDirEntries(t, dir, "book.db")
+			afterBytes, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", path, readErr)
+			}
+			if !bytes.Equal(afterBytes, origBefore) {
+				t.Fatal("original book.db was mutated during rejected double-swap")
+			}
+			otherAfter, readErr := os.ReadFile(otherKeep)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", otherKeep, readErr)
+			}
+			if !bytes.Equal(otherAfter, otherBefore) {
+				t.Fatal("replacement book.db was mutated during rejected double-swap")
+			}
+		})
+
+		t.Run("concurrent_open_existing_and_matching_fd_on_restored_original", func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "df-live")
+			path := filepath.Join(dir, "book.db")
+			origBefore := seedInitializedBook(t, path, "orig")
+
+			backupDir := filepath.Join(root, "backup")
+			if err := os.Mkdir(backupDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			origBackup := filepath.Join(backupDir, "orig.db")
+			if err := os.Link(path, origBackup); err != nil {
+				t.Fatal(err)
+			}
+
+			otherPath := filepath.Join(root, "other", "book.db")
+			otherBefore := seedInitializedBook(t, otherPath, "other")
+			if err := os.Chmod(otherPath, 0644); err != nil {
+				t.Fatal(err)
+			}
+			otherKeep := filepath.Join(backupDir, "other.db")
+			if err := os.Link(otherPath, otherKeep); err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				beforeDone, afterDone atomic.Bool
+				rawOrig               *os.File
+				wg                    sync.WaitGroup
+				concurrentErr         error
+			)
+			concurrentReady := make(chan struct{})
+			releaseConcurrent := make(chan struct{})
+
+			t.Cleanup(func() {
+				select {
+				case <-releaseConcurrent:
+				default:
+					close(releaseConcurrent)
+				}
+				wg.Wait()
+				if rawOrig != nil {
+					_ = rawOrig.Close()
+				}
+				beforeOpenExistingSQLite = nil
+				afterOpenExistingSQLiteOpen = nil
+			})
+
+			beforeOpenExistingSQLite = func(abs string) {
+				if !beforeDone.CompareAndSwap(false, true) {
+					return
+				}
+				if err := os.Rename(otherPath, abs); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
+				}
+			}
+			afterOpenExistingSQLiteOpen = func(abs string) {
+				if !afterDone.CompareAndSwap(false, true) {
+					return
+				}
+				if err := os.Rename(origBackup, abs); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", origBackup, abs, err)
+					return
+				}
+				// Pin the restored original directly AND via a concurrent
+				// OpenExisting while the outer OpenExisting still holds the
+				// swapped 0644 replacement connection.
+				var openErr error
+				rawOrig, openErr = os.OpenFile(abs, os.O_RDWR, 0)
+				if openErr != nil {
+					t.Errorf("OpenFile(%s): %v", abs, openErr)
+					return
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					cb, err := OpenExisting(abs)
+					if err != nil {
+						concurrentErr = fmt.Errorf("concurrent OpenExisting failed: %w", err)
+						close(concurrentReady)
+						return
+					}
+					st, viewErr := cb.View(0)
+					if viewErr != nil {
+						concurrentErr = fmt.Errorf("concurrent View failed: %w", viewErr)
+					} else if st.Seq != 1 || st.Projects["orig"].ID != "orig" {
+						concurrentErr = fmt.Errorf("concurrent unexpected state: seq=%d projects=%+v", st.Seq, st.Projects)
+					}
+					close(concurrentReady)
+					<-releaseConcurrent
+					cb.Close()
+				}()
+				<-concurrentReady
+			}
+
+			b2, err := OpenExisting(path)
+			close(releaseConcurrent)
+			wg.Wait()
+			if rawOrig != nil {
+				_ = rawOrig.Close()
+				rawOrig = nil
+			}
+			if err == nil {
+				b2.Close()
+				t.Fatal("expected error when double-swap races with concurrent OpenExisting on restored original")
+			}
+			if !beforeDone.Load() || !afterDone.Load() {
+				t.Fatalf("expected both hooks to run, got before=%v after=%v", beforeDone.Load(), afterDone.Load())
+			}
+			if concurrentErr != nil {
+				t.Fatal(concurrentErr)
+			}
+			assertDirEntries(t, dir, "book.db")
+			origAfter, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", path, readErr)
+			}
+			if !bytes.Equal(origAfter, origBefore) {
+				t.Fatal("original book.db was mutated during concurrent double-swap")
+			}
+			otherAfter, readErr := os.ReadFile(otherKeep)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", otherKeep, readErr)
+			}
+			if !bytes.Equal(otherAfter, otherBefore) {
+				t.Fatal("0644 replacement book.db was mutated during concurrent double-swap")
+			}
+			if fi, statErr := os.Lstat(otherKeep); statErr != nil || fi.Mode().Perm() != 0644 {
+				t.Fatalf("replacement mode changed: err=%v mode=%#o", statErr, fi.Mode().Perm())
+			}
+		})
+
+		t.Run("byte_identical_0644_copy_with_preexisting_open_connections", func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "df-live")
+			path := filepath.Join(dir, "book.db")
+			origBefore := seedInitializedBook(t, path, "orig")
+
+			backupDir := filepath.Join(root, "backup")
+			if err := os.Mkdir(backupDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			origBackup := filepath.Join(backupDir, "orig.db")
+			if err := os.Link(path, origBackup); err != nil {
+				t.Fatal(err)
+			}
+
+			// Create a byte-for-byte identical copy on a distinct inode with 0644 mode.
+			otherDir := filepath.Join(root, "other")
+			if err := os.Mkdir(otherDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			otherPath := filepath.Join(otherDir, "book.db")
+			if err := os.WriteFile(otherPath, origBefore, 0644); err != nil {
+				t.Fatal(err)
+			}
+			otherKeep := filepath.Join(backupDir, "other-copy.db")
+			if err := os.Link(otherPath, otherKeep); err != nil {
+				t.Fatal(err)
+			}
+
+			// Keep a pre-existing valid OpenExisting handle on orig AND a pre-existing
+			// SQLite connection on other so both inodes already exist in /proc/self/fd.
+			existingOrig, err := OpenExisting(path)
+			if err != nil {
+				t.Fatalf("pre-existing OpenExisting(orig): %v", err)
+			}
+			defer existingOrig.Close()
+
+			otherURI := url.URL{Scheme: "file", Path: otherKeep, RawQuery: "mode=ro"}
+			otherDB, err := sql.Open("sqlite", otherURI.String())
+			if err != nil {
+				t.Fatalf("sql.Open(other): %v", err)
+			}
+			defer otherDB.Close()
+			if err := otherDB.Ping(); err != nil {
+				t.Fatalf("Ping(other): %v", err)
+			}
+
+			var beforeDone, afterDone atomic.Bool
+			t.Cleanup(func() {
+				beforeOpenExistingSQLite = nil
+				afterOpenExistingSQLiteOpen = nil
+			})
+			beforeOpenExistingSQLite = func(abs string) {
+				if !beforeDone.CompareAndSwap(false, true) {
+					return
+				}
+				if err := os.Rename(otherPath, abs); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
+				}
+			}
+			afterOpenExistingSQLiteOpen = func(abs string) {
+				if !afterDone.CompareAndSwap(false, true) {
+					return
+				}
+				if err := os.Rename(origBackup, abs); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", origBackup, abs, err)
+				}
+			}
+
+			b2, err := OpenExisting(path)
+			if err == nil {
+				b2.Close()
+				t.Fatal("expected error when double-swap substitutes byte-identical 0644 copy")
+			}
+			if !beforeDone.Load() || !afterDone.Load() {
+				t.Fatalf("expected both hooks to run, got before=%v after=%v", beforeDone.Load(), afterDone.Load())
+			}
+			otherAfter, readErr := os.ReadFile(otherKeep)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", otherKeep, readErr)
+			}
+			if !bytes.Equal(otherAfter, origBefore) {
+				t.Fatal("byte-identical 0644 copy was mutated during rejected double-swap")
+			}
+		})
+	})
+
+	t.Run("fails_closed_on_unavailable_or_ambiguous_connection_identity", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
 		path := filepath.Join(dir, "book.db")
 		origBefore := seedInitializedBook(t, path, "orig")
 
-		backupDir := filepath.Join(root, "backup")
-		if err := os.Mkdir(backupDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		origBackup := filepath.Join(backupDir, "orig.db")
-		if err := os.Link(path, origBackup); err != nil {
-			t.Fatal(err)
-		}
-
-		otherPath := filepath.Join(root, "other", "book.db")
+		otherPath := filepath.Join(t.TempDir(), "other", "book.db")
 		seedInitializedBook(t, otherPath, "other")
 
-		beforeCalled, afterCalled := false, false
-		t.Cleanup(func() {
-			beforeOpenExistingSQLite = nil
-			afterOpenExistingSQLiteOpen = nil
-		})
-		beforeOpenExistingSQLite = func(abs string) {
-			beforeCalled = true
-			if err := os.Rename(otherPath, abs); err != nil {
-				t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
-			}
-		}
-		afterOpenExistingSQLiteOpen = func(abs string) {
-			afterCalled = true
-			if err := os.Rename(origBackup, abs); err != nil {
-				t.Errorf("Rename(%s -> %s): %v", origBackup, abs, err)
-			}
-		}
+		t.Run("nil_probe", func(t *testing.T) {
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = nil
 
-		b2, err := OpenExisting(path)
-		if err == nil {
-			b2.Close()
-			t.Fatal("expected error when double-swap replaces book.db across SQLite open")
-		}
-		if !beforeCalled || !afterCalled {
-			t.Fatalf("expected both hooks to run, got before=%v after=%v", beforeCalled, afterCalled)
-		}
-		assertDirEntries(t, dir, "book.db")
-		afterBytes, readErr := os.ReadFile(path)
-		if readErr != nil {
-			t.Fatalf("ReadFile(%s): %v", path, readErr)
-		}
-		if !bytes.Equal(afterBytes, origBefore) {
-			t.Fatal("original book.db was mutated during rejected double-swap")
+			if b, err := OpenExisting(path); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when connection identity probe is nil")
+			}
+			assertDirEntries(t, dir, "book.db")
+		})
+
+		t.Run("probe_error", func(t *testing.T) {
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+				return -1, false, errors.New("connection identity unavailable")
+			}
+
+			if b, err := OpenExisting(path); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when connection identity probe errors")
+			}
+			assertDirEntries(t, dir, "book.db")
+		})
+
+		t.Run("has_moved_reported", func(t *testing.T) {
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = func(conn driver.Conn) (int, bool, error) {
+				fd, _, err := origProbe(conn)
+				return fd, true, err
+			}
+
+			if b, err := OpenExisting(path); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when SQLite reports HAS_MOVED")
+			}
+			assertDirEntries(t, dir, "book.db")
+		})
+
+		t.Run("invalid_fd", func(t *testing.T) {
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+				return -1, false, nil
+			}
+
+			if b, err := OpenExisting(path); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed on invalid connection FD")
+			}
+			assertDirEntries(t, dir, "book.db")
+		})
+
+		t.Run("mismatched_fd", func(t *testing.T) {
+			otherFile, err := os.OpenFile(otherPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer otherFile.Close()
+
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+				return int(otherFile.Fd()), false, nil
+			}
+
+			if b, err := OpenExisting(path); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when connection FD points to another Book")
+			}
+			assertDirEntries(t, dir, "book.db")
+		})
+
+		t.Run("readonly_fd_on_same_inode", func(t *testing.T) {
+			roFile, err := os.OpenFile(path, os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer roFile.Close()
+
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+				return int(roFile.Fd()), false, nil
+			}
+
+			if b, err := OpenExisting(path); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when connection FD is not O_RDWR")
+			}
+			assertDirEntries(t, dir, "book.db")
+		})
+
+		t.Run("nil_driver_conn_fails_closed", func(t *testing.T) {
+			if _, _, err := defaultInspectSQLiteConnMainFD(nil); err == nil {
+				t.Fatal("expected defaultInspectSQLiteConnMainFD(nil) to fail closed")
+			}
+		})
+
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(after, origBefore) {
+			t.Fatalf("book.db mutated during failed identity checks: err=%v", err)
 		}
 	})
 

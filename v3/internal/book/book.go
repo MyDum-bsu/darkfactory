@@ -14,15 +14,17 @@ import (
 	"golang.org/x/sys/unix"
 	"maps"
 	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type Project struct {
@@ -317,7 +319,7 @@ func (x *Tx) Put(value any) {
 var (
 	beforeOpenExistingSQLite    func(path string)
 	afterOpenExistingSQLiteOpen func(path string)
-	openExistingMu              sync.Mutex
+	inspectSQLiteConnMainFD     = defaultInspectSQLiteConnMainFD
 )
 
 type fileIdentity struct {
@@ -369,15 +371,6 @@ func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, err
 	return id, nil
 }
 
-func closeTrackedFile(f *os.File) {
-	if f == nil {
-		return
-	}
-	openExistingMu.Lock()
-	defer openExistingMu.Unlock()
-	_ = f.Close()
-}
-
 func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *os.File, file *os.File, dirID fileIdentity, fileID fileIdentity, err error) {
 	dir := filepath.Dir(abs)
 	base := filepath.Base(abs)
@@ -424,18 +417,18 @@ func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *o
 	file = os.NewFile(uintptr(fd), abs)
 	fstat, err := file.Stat()
 	if err != nil || !os.SameFile(fi, fstat) || fstat.Mode() != 0600 {
-		closeTrackedFile(file)
+		_ = file.Close()
 		_ = dirFile.Close()
 		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
 	}
 	if fstat.Size() == 0 {
-		closeTrackedFile(file)
+		_ = file.Close()
 		_ = dirFile.Close()
 		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("uninitialized book database")
 	}
 	fileID, ok = fileIdentityFromInfo(fstat)
 	if !ok || (wantFile != nil && fileID != *wantFile) {
-		closeTrackedFile(file)
+		_ = file.Close()
 		_ = dirFile.Close()
 		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
 	}
@@ -443,6 +436,9 @@ func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *o
 }
 
 func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
+	if fd < 0 {
+		return false
+	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return false
@@ -453,6 +449,9 @@ func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 {
 		return false
 	}
+	if st.Size <= 0 || st.Nlink == 0 {
+		return false
+	}
 	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 	if err != nil {
 		return false
@@ -460,100 +459,149 @@ func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
 	return flags&unix.O_ACCMODE == unix.O_RDWR
 }
 
-type procFDSnapshot struct {
-	available     bool
-	regFDs        map[int]fileIdentity
-	otherMatching bool
+var (
+	sqliteFileControlFn = reflect.ValueOf(sqlite3.Xsqlite3_file_control)
+	sqliteVFSFindFn     = reflect.ValueOf(sqlite3.Xsqlite3_vfs_find)
+	sqliteTLSType       = sqliteFileControlFn.Type().In(0)
+)
+
+// defaultInspectSQLiteConnMainFD queries SQLite directly on conn for the unix
+// VFS handle, main database file descriptor (unixFile.h), and HAS_MOVED state
+// before any SQL statement executes on the connection. Any missing or
+// mismatched handle evidence fails closed.
+func defaultInspectSQLiteConnMainFD(conn driver.Conn) (int, bool, error) {
+	for conn != nil {
+		u, ok := conn.(interface{ Unwrap() driver.Conn })
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == nil || next == conn {
+			break
+		}
+		conn = next
+	}
+	if conn == nil {
+		return -1, false, errors.New("sqlite connection unavailable")
+	}
+	rv := reflect.ValueOf(conn)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return -1, false, errors.New("unexpected sqlite connection type")
+	}
+	elem := rv.Elem()
+	if elem.Kind() != reflect.Struct {
+		return -1, false, errors.New("unexpected sqlite connection struct")
+	}
+	dbField := elem.FieldByName("db")
+	if !dbField.IsValid() || dbField.Kind() != reflect.Uintptr {
+		return -1, false, errors.New("sqlite db handle unavailable")
+	}
+	db := uintptr(dbField.Uint())
+	if db == 0 {
+		return -1, false, errors.New("sqlite db handle is null")
+	}
+	tlsField := elem.FieldByName("tls")
+	if !tlsField.IsValid() || tlsField.Kind() != reflect.Pointer || tlsField.IsNil() || !tlsField.CanAddr() || tlsField.Type() != sqliteTLSType {
+		return -1, false, errors.New("sqlite tls handle unavailable")
+	}
+	tlsVal := reflect.NewAt(tlsField.Type(), tlsField.Addr().UnsafePointer()).Elem()
+	allocMethod := tlsVal.MethodByName("Alloc")
+	freeMethod := tlsVal.MethodByName("Free")
+	if !allocMethod.IsValid() || !freeMethod.IsValid() {
+		return -1, false, errors.New("sqlite tls allocator unavailable")
+	}
+	allocType := allocMethod.Type()
+	freeType := freeMethod.Type()
+	if allocType.NumIn() != 1 || allocType.In(0).Kind() != reflect.Int || allocType.NumOut() != 1 || allocType.Out(0).Kind() != reflect.Uintptr ||
+		freeType.NumIn() != 1 || freeType.In(0).Kind() != reflect.Int || freeType.NumOut() != 0 {
+		return -1, false, errors.New("sqlite tls allocator signature mismatch")
+	}
+
+	const scratchSize = 32
+	bp := uintptr(allocMethod.Call([]reflect.Value{reflect.ValueOf(scratchSize)})[0].Uint())
+	if bp == 0 {
+		return -1, false, errors.New("sqlite tls alloc failed")
+	}
+	defer freeMethod.Call([]reflect.Value{reflect.ValueOf(scratchSize)})
+
+	scratch := (*[scratchSize]byte)(*(*unsafe.Pointer)(unsafe.Pointer(&bp)))
+	copy(scratch[0:8], "unix\x00")
+	copy(scratch[8:16], "main\x00")
+	unixNamePtr := bp
+	mainNamePtr := bp + 8
+	argPtr := bp + 16
+	argUptr := (*uintptr)(unsafe.Pointer(&scratch[16]))
+	argI32 := (*int32)(unsafe.Pointer(&scratch[16]))
+
+	vfsRes := sqliteVFSFindFn.Call([]reflect.Value{
+		tlsVal,
+		reflect.ValueOf(unixNamePtr),
+	})
+	unixVFS := uintptr(vfsRes[0].Uint())
+	if unixVFS == 0 {
+		return -1, false, errors.New("sqlite unix VFS unavailable")
+	}
+
+	*argUptr = 0
+	rcVFS := int32(sqliteFileControlFn.Call([]reflect.Value{
+		tlsVal,
+		reflect.ValueOf(db),
+		reflect.ValueOf(mainNamePtr),
+		reflect.ValueOf(int32(sqlite3.SQLITE_FCNTL_VFS_POINTER)),
+		reflect.ValueOf(argPtr),
+	})[0].Int())
+	pVFS := *argUptr
+	if rcVFS != sqlite3.SQLITE_OK || pVFS == 0 || pVFS != unixVFS {
+		return -1, false, errors.New("sqlite connection not bound to unix VFS")
+	}
+
+	*argUptr = 0
+	rcFile := int32(sqliteFileControlFn.Call([]reflect.Value{
+		tlsVal,
+		reflect.ValueOf(db),
+		reflect.ValueOf(mainNamePtr),
+		reflect.ValueOf(int32(sqlite3.SQLITE_FCNTL_FILE_POINTER)),
+		reflect.ValueOf(argPtr),
+	})[0].Int())
+	pFile := *argUptr
+	if rcFile != sqlite3.SQLITE_OK || pFile == 0 {
+		return -1, false, errors.New("sqlite file pointer unavailable")
+	}
+
+	uf := (*sqlite3.TunixFile)(*(*unsafe.Pointer)(unsafe.Pointer(&pFile)))
+	if uf == nil || uf.FpVfs != unixVFS || uf.FpInode == 0 || uf.Fh < 0 {
+		return -1, false, errors.New("sqlite unix file handle invalid")
+	}
+	fd := int(uf.Fh)
+
+	*argI32 = -1
+	rcMoved := int32(sqliteFileControlFn.Call([]reflect.Value{
+		tlsVal,
+		reflect.ValueOf(db),
+		reflect.ValueOf(mainNamePtr),
+		reflect.ValueOf(int32(sqlite3.SQLITE_FCNTL_HAS_MOVED)),
+		reflect.ValueOf(argPtr),
+	})[0].Int())
+	moved := *argI32
+	if rcMoved != sqlite3.SQLITE_OK || (moved != 0 && moved != 1) {
+		return -1, false, errors.New("sqlite has-moved check unavailable")
+	}
+	return fd, moved != 0, nil
 }
 
-func isSQLiteSidecarFD(fd int, abs string) bool {
-	target, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
-	if err != nil {
-		return false
+func verifySQLiteConnIdentity(conn driver.Conn, want fileIdentity, excludeFD int) error {
+	probe := inspectSQLiteConnMainFD
+	if probe == nil {
+		return errors.New("unsafe database")
 	}
-	target = strings.TrimSuffix(target, " (deleted)")
-	return target == abs+"-wal" || target == abs+"-shm" || target == abs+"-journal"
-}
-
-func snapshotProcSelfRegFDs(want fileIdentity, excludeFD int) procFDSnapshot {
-	entries, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		return procFDSnapshot{}
+	fd, hasMoved, err := probe(conn)
+	if err != nil || hasMoved || fd < 0 || fd == excludeFD {
+		return errors.New("unsafe database")
 	}
-	snap := procFDSnapshot{
-		available: true,
-		regFDs:    make(map[int]fileIdentity, len(entries)),
+	if !isMatchingRWRegularBookFD(fd, want) {
+		return errors.New("unsafe database")
 	}
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
-		if err != nil || fd < 0 {
-			continue
-		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			continue
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			continue
-		}
-		snap.regFDs[fd] = fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
-		if fd != excludeFD && isMatchingRWRegularBookFD(fd, want) {
-			snap.otherMatching = true
-		}
-	}
-	return snap
-}
-
-func verifyProcSelfSQLiteOpen(before procFDSnapshot, want fileIdentity, abs string) bool {
-	if !before.available {
-		return true
-	}
-	entries, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		return false
-	}
-	hasNewMatching := false
-	hasNewOtherReg := false
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
-		if err != nil || fd < 0 {
-			continue
-		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			continue
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			continue
-		}
-		curID := fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
-		if prevID, existed := before.regFDs[fd]; existed && prevID == curID {
-			continue
-		}
-		if isMatchingRWRegularBookFD(fd, want) {
-			hasNewMatching = true
-		} else if !isSQLiteSidecarFD(fd, abs) {
-			hasNewOtherReg = true
-		}
-	}
-	if hasNewMatching {
-		return true
-	}
-	// SQLite's unix VFS may reuse an already-open pending-close descriptor
-	// (pUnused) for the exact same (dev, ino) when another connection in this
-	// process holds locks on the same inode; allow that only when another
-	// verified O_RDWR 0600 descriptor for want already existed and SQLite did
-	// not open any non-matching regular file.
-	return before.otherMatching && !hasNewOtherReg
-}
-
-func closeBookDB(db *sql.DB) {
-	if db == nil {
-		return
-	}
-	openExistingMu.Lock()
-	defer openExistingMu.Unlock()
-	_ = db.Close()
+	return nil
 }
 
 type verifiedExistingConnector struct {
@@ -573,10 +621,7 @@ func (c *verifiedExistingConnector) Driver() driver.Driver {
 	return c.base.Driver()
 }
 
-func (c *verifiedExistingConnector) verifyPostOpen(matchedFD bool, pinnedDir, pinnedFile *os.File) error {
-	if !matchedFD {
-		return errors.New("unsafe database")
-	}
+func (c *verifiedExistingConnector) verifyPostOpen(pinnedDir, pinnedFile *os.File) error {
 	if pinnedDir != nil {
 		ds, err := pinnedDir.Stat()
 		if err != nil || !ds.IsDir() || ds.Mode().Perm() != 0700 {
@@ -617,7 +662,7 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 	var extraDir, extraFile *os.File
 	closeExtra := func() {
 		if extraFile != nil {
-			closeTrackedFile(extraFile)
+			_ = extraFile.Close()
 			extraFile = nil
 		}
 		if extraDir != nil {
@@ -642,39 +687,32 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 		excludeFD = int(pinnedFile.Fd())
 	}
 
-	openExistingMu.Lock()
-	beforeSnap := snapshotProcSelfRegFDs(c.fileID, excludeFD)
 	conn, err := c.base.Connect(ctx)
 	if err != nil {
-		openExistingMu.Unlock()
 		return nil, err
 	}
 	if hook := afterOpenExistingSQLiteOpen; hook != nil {
 		hook(c.abs)
 	}
-	matchedFD := verifyProcSelfSQLiteOpen(beforeSnap, c.fileID, c.abs)
-	openExistingMu.Unlock()
 
-	if err := c.verifyPostOpen(matchedFD, pinnedDir, pinnedFile); err != nil {
-		openExistingMu.Lock()
+	if err := verifySQLiteConnIdentity(conn, c.fileID, excludeFD); err != nil {
 		_ = conn.Close()
-		openExistingMu.Unlock()
+		return nil, err
+	}
+	if err := c.verifyPostOpen(pinnedDir, pinnedFile); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	closeExtra()
 
 	execer, ok := conn.(driver.ExecerContext)
 	if !ok {
-		openExistingMu.Lock()
 		_ = conn.Close()
-		openExistingMu.Unlock()
 		return nil, errors.New("sqlite driver missing ExecerContext")
 	}
 	for _, pragma := range []string{`PRAGMA busy_timeout=10000`, `PRAGMA synchronous=FULL`} {
 		if _, err := execer.ExecContext(ctx, pragma, nil); err != nil {
-			openExistingMu.Lock()
 			_ = conn.Close()
-			openExistingMu.Unlock()
 			return nil, err
 		}
 	}
@@ -721,7 +759,7 @@ func Open(path string) (*Book, error) {
 	if e != nil {
 		return nil, e
 	}
-	closeTrackedFile(f)
+	_ = f.Close()
 	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
 	db, e := sql.Open("sqlite", uri.String())
 	if e != nil {
@@ -755,7 +793,7 @@ func OpenExisting(path string) (*Book, error) {
 	}
 	closePinned := func() {
 		if file != nil {
-			closeTrackedFile(file)
+			_ = file.Close()
 			file = nil
 		}
 		if dirFile != nil {
@@ -768,7 +806,7 @@ func OpenExisting(path string) (*Book, error) {
 	if hook := beforeOpenExistingSQLite; hook != nil {
 		hook(abs)
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=rw&_txlock=immediate"}
+	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=rw&_txlock=immediate&vfs=unix"}
 	baseConn, e := sqlite.NewConnector(uri.String())
 	if e != nil {
 		return nil, e
@@ -790,7 +828,7 @@ func OpenExisting(path string) (*Book, error) {
 
 	sqlConn, e := db.Conn(context.Background())
 	if e != nil {
-		closeBookDB(db)
+		_ = db.Close()
 		return nil, e
 	}
 	_ = sqlConn.Close()
@@ -805,7 +843,7 @@ func OpenExisting(path string) (*Book, error) {
 
 	var table string
 	if e = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='book_events'`).Scan(&table); e != nil {
-		closeBookDB(db)
+		_ = db.Close()
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil, errors.New("uninitialized book database")
 		}
@@ -813,30 +851,30 @@ func OpenExisting(path string) (*Book, error) {
 	}
 	rows, e := db.Query(`SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events LIMIT 0`)
 	if e != nil {
-		closeBookDB(db)
+		_ = db.Close()
 		return nil, e
 	}
 	rows.Close()
 	var mode string
 	if e = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); e != nil {
-		closeBookDB(db)
+		_ = db.Close()
 		return nil, e
 	}
 	if !strings.EqualFold(mode, "wal") {
 		if _, e = db.Exec(`PRAGMA journal_mode=WAL`); e != nil {
-			closeBookDB(db)
+			_ = db.Close()
 			return nil, e
 		}
 	}
 	if e = ensureBookObjects(db); e != nil {
-		closeBookDB(db)
+		_ = db.Close()
 		return nil, e
 	}
 	return &Book{db: db}, nil
 }
 func (b *Book) Close() {
-	if b != nil {
-		closeBookDB(b.db)
+	if b != nil && b.db != nil {
+		_ = b.db.Close()
 	}
 }
 
