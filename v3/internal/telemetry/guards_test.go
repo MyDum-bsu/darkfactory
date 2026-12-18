@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"crypto/rand"
 	"df3/internal/book"
 	"encoding/base64"
 	"encoding/json"
@@ -206,4 +207,311 @@ func TestEvaluateMemGuardsFallbackAndOverflowSafety(t *testing.T) {
 	if len(got) != 1 || got[0].Machine != "tight-worker" || got[0].Severity != "crit" || got[0].NeedMiB <= 0 {
 		t.Fatalf("unexpected extreme-value mem guards: %+v", got)
 	}
+}
+
+func writeTestKeyFile(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func assertMeterKeysErrorNoLeak(t *testing.T, err error, secrets ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected METER_KEYS error, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "METER_KEYS") {
+		t.Fatalf("expected METER_KEYS error code, got %q", msg)
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(msg, secret) {
+			t.Fatalf("error message leaked secret %q: %q", secret, msg)
+		}
+	}
+}
+
+func TestLoadKeysFileDFCompatAndConflicts(t *testing.T) {
+	dir := t.TempDir()
+	secA := rand.Text() + rand.Text()
+	secB := rand.Text() + rand.Text()
+	secC := rand.Text() + rand.Text()
+	secD := rand.Text() + rand.Text()
+
+	t.Run("canonical_only", func(t *testing.T) {
+		p := writeTestKeyFile(t, dir, "canonical.env", "DF_MACHINE_KEYS='{\"box-a\":\""+secA+"\"}'\n")
+		got, err := LoadKeysFile(p)
+		if err != nil {
+			t.Fatalf("LoadKeysFile canonical_only: %v", err)
+		}
+		if len(got) != 1 || got["box-a"] != secA {
+			t.Fatalf("unexpected keys: %+v", got)
+		}
+	})
+
+	t.Run("legacy_only", func(t *testing.T) {
+		p := writeTestKeyFile(t, dir, "legacy.env", "DF3_MACHINE_KEYS='{\"box-a\":\""+secA+"\"}'\n")
+		got, err := LoadKeysFile(p)
+		if err != nil {
+			t.Fatalf("LoadKeysFile legacy_only: %v", err)
+		}
+		if len(got) != 1 || got["box-a"] != secA {
+			t.Fatalf("unexpected keys: %+v", got)
+		}
+	})
+
+	t.Run("equal_pair", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n" +
+			"DF3_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "equal.env", body)
+		got, err := LoadKeysFile(p)
+		if err != nil {
+			t.Fatalf("LoadKeysFile equal_pair: %v", err)
+		}
+		if len(got) != 1 || got["box-a"] != secA {
+			t.Fatalf("unexpected keys: %+v", got)
+		}
+	})
+
+	t.Run("disjoint_and_shared_merge", func(t *testing.T) {
+		body := "export DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\",\"box-shared\":\"" + secC + "\"}'\n" +
+			"DF3_MACHINE_KEYS='{\"box-b\":\"" + secB + "\",\"box-shared\":\"" + secC + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "disjoint.env", body)
+		got, err := LoadKeysFile(p)
+		if err != nil {
+			t.Fatalf("LoadKeysFile disjoint_and_shared_merge: %v", err)
+		}
+		if len(got) != 3 || got["box-a"] != secA || got["box-b"] != secB || got["box-shared"] != secC {
+			t.Fatalf("unexpected merged keys: %+v", got)
+		}
+	})
+
+	t.Run("empty_canonical_falls_back_to_legacy", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS=\nDF3_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "empty-canonical.env", body)
+		got, err := LoadKeysFile(p)
+		if err != nil {
+			t.Fatalf("LoadKeysFile empty_canonical: %v", err)
+		}
+		if len(got) != 1 || got["box-a"] != secA {
+			t.Fatalf("unexpected keys: %+v", got)
+		}
+	})
+
+	t.Run("equal_single_key_entries_not_added_as_machines", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n" +
+			"DF_MACHINE_KEY=" + secB + "\n" +
+			"DF3_MACHINE_KEY=" + secB + "\n"
+		p := writeTestKeyFile(t, dir, "combined-equal.env", body)
+		got, err := LoadKeysFile(p)
+		if err != nil {
+			t.Fatalf("LoadKeysFile combined-equal: %v", err)
+		}
+		if len(got) != 1 || got["box-a"] != secA {
+			t.Fatalf("unexpected keys: %+v", got)
+		}
+	})
+
+	t.Run("divergent_per_machine_conflict", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\",\"box-shared\":\"" + secB + "\"}'\n" +
+			"DF3_MACHINE_KEYS='{\"box-c\":\"" + secC + "\",\"box-shared\":\"" + secD + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "divergent-map.env", body)
+		_, err := LoadKeysFile(p)
+		assertMeterKeysErrorNoLeak(t, err, secA, secB, secC, secD)
+	})
+
+	t.Run("divergent_env_and_json_same_machine", func(t *testing.T) {
+		body := "box-a=" + secA + "\nDF_MACHINE_KEYS='{\"box-a\":\"" + secB + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "divergent-env-json.env", body)
+		_, err := LoadKeysFile(p)
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("divergent_duplicate_machine_line", func(t *testing.T) {
+		body := "box-a=" + secA + "\nbox-a=" + secB + "\n"
+		p := writeTestKeyFile(t, dir, "divergent-dup-line.env", body)
+		_, err := LoadKeysFile(p)
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("divergent_duplicate_raw_json_key", func(t *testing.T) {
+		body := `{"box-a":"` + secA + `","box-a":"` + secB + `"}`
+		p := writeTestKeyFile(t, dir, "divergent-dup.json", body)
+		_, err := LoadKeysFile(p)
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("divergent_single_key_entries", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n" +
+			"DF_MACHINE_KEY=" + secB + "\n" +
+			"DF3_MACHINE_KEY=" + secC + "\n"
+		p := writeTestKeyFile(t, dir, "divergent-single.env", body)
+		_, err := LoadKeysFile(p)
+		assertMeterKeysErrorNoLeak(t, err, secA, secB, secC)
+	})
+
+	t.Run("invalid_canonical_json_fails_closed", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS={broken-" + secA + "\nDF3_MACHINE_KEYS='{\"box-a\":\"" + secB + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "invalid-canonical.env", body)
+		_, err := LoadKeysFile(p)
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+}
+
+func TestLoadMachineKeyDFCompatAndConflicts(t *testing.T) {
+	dir := t.TempDir()
+	secA := rand.Text() + rand.Text()
+	secB := rand.Text() + rand.Text()
+	secC := rand.Text() + rand.Text()
+
+	t.Run("single_canonical_only", func(t *testing.T) {
+		p := writeTestKeyFile(t, dir, "single-canonical.env", "export DF_MACHINE_KEY=\""+secA+"\"\n")
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey single_canonical_only: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("single_legacy_only", func(t *testing.T) {
+		p := writeTestKeyFile(t, dir, "single-legacy.env", "DF3_MACHINE_KEY="+secA+"\n")
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey single_legacy_only: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("single_equal_pair", func(t *testing.T) {
+		body := "DF_MACHINE_KEY=" + secA + "\nDF3_MACHINE_KEY=\"" + secA + "\"\n"
+		p := writeTestKeyFile(t, dir, "single-equal.env", body)
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey single_equal_pair: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("single_empty_canonical_falls_back_to_legacy", func(t *testing.T) {
+		body := "DF_MACHINE_KEY=\nDF3_MACHINE_KEY=" + secA + "\n"
+		p := writeTestKeyFile(t, dir, "single-empty-canonical.env", body)
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey single_empty_canonical: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("single_divergent_pair", func(t *testing.T) {
+		body := "DF_MACHINE_KEY=" + secA + "\nDF3_MACHINE_KEY=" + secB + "\n"
+		p := writeTestKeyFile(t, dir, "single-divergent.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("single_short_divergent_with_valid_legacy", func(t *testing.T) {
+		shortVal := rand.Text()[:12]
+		body := "DF_MACHINE_KEY=" + shortVal + "\nDF3_MACHINE_KEY=" + secA + "\n"
+		p := writeTestKeyFile(t, dir, "single-short-divergent.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, shortVal, secA)
+	})
+
+	t.Run("map_canonical_only", func(t *testing.T) {
+		p := writeTestKeyFile(t, dir, "map-canonical.env", "DF_MACHINE_KEYS='{\"box-a\":\""+secA+"\"}'\n")
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey map_canonical_only: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("map_legacy_only", func(t *testing.T) {
+		p := writeTestKeyFile(t, dir, "map-legacy.env", "DF3_MACHINE_KEYS='{\"box-a\":\""+secA+"\"}'\n")
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey map_legacy_only: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("map_equal_pair", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\nDF3_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "map-equal.env", body)
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey map_equal_pair: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("map_disjoint_merge", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\nDF3_MACHINE_KEYS='{\"box-b\":\"" + secB + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "map-disjoint.env", body)
+		gotA, err := LoadMachineKey(p, "box-a")
+		if err != nil || gotA != secA {
+			t.Fatalf("LoadMachineKey map_disjoint box-a: got=%q err=%v", gotA, err)
+		}
+		gotB, err := LoadMachineKey(p, "box-b")
+		if err != nil || gotB != secB {
+			t.Fatalf("LoadMachineKey map_disjoint box-b: got=%q err=%v", gotB, err)
+		}
+	})
+
+	t.Run("map_divergent_selected_machine", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\nDF3_MACHINE_KEYS='{\"box-a\":\"" + secB + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "map-divergent.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("map_divergent_other_machine_fails_closed", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS='{\"box-a\":\"" + secA + "\",\"box-b\":\"" + secB + "\"}'\n" +
+			"DF3_MACHINE_KEYS='{\"box-b\":\"" + secC + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "map-divergent-other.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB, secC)
+	})
+
+	t.Run("single_and_map_equal", func(t *testing.T) {
+		body := "DF_MACHINE_KEY=" + secA + "\nDF3_MACHINE_KEYS='{\"box-a\":\"" + secA + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "single-map-equal.env", body)
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey single_and_map_equal: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("single_and_map_divergent", func(t *testing.T) {
+		body := "DF_MACHINE_KEY=" + secA + "\nDF3_MACHINE_KEYS='{\"box-a\":\"" + secB + "\"}'\n"
+		p := writeTestKeyFile(t, dir, "single-map-divergent.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("single_and_direct_divergent", func(t *testing.T) {
+		body := "DF_MACHINE_KEY=" + secA + "\nbox-a=" + secB + "\n"
+		p := writeTestKeyFile(t, dir, "single-direct-divergent.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("raw_json_duplicate_key_conflict", func(t *testing.T) {
+		body := `{"box-a":"` + secA + `","box-a":"` + secB + `"}`
+		p := writeTestKeyFile(t, dir, "raw-dup.json", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
+
+	t.Run("ignores_unrelated_env_vars", func(t *testing.T) {
+		body := "DF_OWNER_KEY=" + secB + "\nDF_MACHINE_KEY=" + secA + "\n"
+		p := writeTestKeyFile(t, dir, "unrelated.env", body)
+		got, err := LoadMachineKey(p, "box-a")
+		if err != nil || got != secA {
+			t.Fatalf("LoadMachineKey ignores_unrelated_env_vars: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("invalid_json_in_map_fails_closed", func(t *testing.T) {
+		body := "DF_MACHINE_KEYS=broken-" + secB + "\nDF3_MACHINE_KEY=" + secA + "\n"
+		p := writeTestKeyFile(t, dir, "invalid-map.env", body)
+		_, err := LoadMachineKey(p, "box-a")
+		assertMeterKeysErrorNoLeak(t, err, secA, secB)
+	})
 }

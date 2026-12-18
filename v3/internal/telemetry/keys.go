@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"df3/internal/fault"
 	"encoding/json"
 	"io"
@@ -33,6 +34,87 @@ func readPrivateKeyFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
+func secretsEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func mergeSecret(existing, incoming string) (string, error) {
+	incoming = strings.TrimSpace(incoming)
+	if incoming == "" {
+		return existing, nil
+	}
+	if existing == "" {
+		return incoming, nil
+	}
+	if !secretsEqual(existing, incoming) {
+		return "", fault.New("METER_KEYS", "Conflicting machine keys configured in key file")
+	}
+	return existing, nil
+}
+
+func putMachineKey(dst map[string]string, machine, secret string) error {
+	machine = strings.TrimSpace(machine)
+	secret = strings.TrimSpace(secret)
+	if prev, exists := dst[machine]; exists {
+		if !secretsEqual(prev, secret) {
+			return fault.New("METER_KEYS", "Conflicting machine keys configured in key file")
+		}
+		return nil
+	}
+	dst[machine] = secret
+	return nil
+}
+
+func parseKeysJSON(raw []byte, errMsg string) (map[string]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fault.New("METER_KEYS", errMsg)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fault.New("METER_KEYS", errMsg)
+	}
+	out := map[string]string{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, fault.New("METER_KEYS", errMsg)
+		}
+		k, ok := kt.(string)
+		if !ok {
+			return nil, fault.New("METER_KEYS", errMsg)
+		}
+		vt, err := dec.Token()
+		if err != nil {
+			return nil, fault.New("METER_KEYS", errMsg)
+		}
+		v, ok := vt.(string)
+		if !ok {
+			return nil, fault.New("METER_KEYS", errMsg)
+		}
+		if err := putMachineKey(out, k, v); err != nil {
+			return nil, err
+		}
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != json.Delim('}') {
+		return nil, fault.New("METER_KEYS", errMsg)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fault.New("METER_KEYS", errMsg)
+	}
+	return out, nil
+}
+
+func trimEnvValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
+	return v
+}
+
 func validateKeyMap(keys map[string]string) (map[string]string, error) {
 	if len(keys) == 0 {
 		return nil, fault.New("METER_KEYS", "Machine key file contains no valid machine entries")
@@ -44,13 +126,16 @@ func validateKeyMap(keys map[string]string) (map[string]string, error) {
 		if !validID().MatchString(machine) || len(secret) < 32 || strings.ContainsAny(secret, "\r\n\x00") {
 			return nil, fault.New("METER_KEYS", "Invalid machine ID or key shorter than 32 bytes")
 		}
-		out[machine] = secret
+		if err := putMachineKey(out, machine, secret); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
 
 // LoadKeysFile reads machine HMAC keys from a regular 0600 JSON object or
-// KEY=VALUE env file (supporting DF3_MACHINE_KEYS={...} or machine=secret lines).
+// KEY=VALUE env file (supporting DF_MACHINE_KEYS={...}, DF3_MACHINE_KEYS={...},
+// or machine=secret lines) and fails closed on conflicting per-machine secrets.
 func LoadKeysFile(path string) (map[string]string, error) {
 	raw, err := readPrivateKeyFile(path)
 	if err != nil {
@@ -61,13 +146,14 @@ func LoadKeysFile(path string) (map[string]string, error) {
 		return nil, fault.New("METER_KEYS", "Machine key file is empty")
 	}
 	if trimmed[0] == '{' {
-		var keys map[string]string
-		if json.Unmarshal(trimmed, &keys) != nil {
-			return nil, fault.New("METER_KEYS", "Supply machine keys as a valid JSON object")
+		keys, err := parseKeysJSON(trimmed, "Supply machine keys as a valid JSON object")
+		if err != nil {
+			return nil, err
 		}
 		return validateKeyMap(keys)
 	}
 	keys := map[string]string{}
+	singleKey := ""
 	for line := range strings.SplitSeq(string(trimmed), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -79,28 +165,39 @@ func LoadKeysFile(path string) (map[string]string, error) {
 			return nil, fault.New("METER_KEYS", "Malformed env line in machine key file")
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
-		}
-		if k == "DF3_MACHINE_KEYS" {
-			var nested map[string]string
-			if json.Unmarshal([]byte(v), &nested) != nil {
-				return nil, fault.New("METER_KEYS", "DF3_MACHINE_KEYS must be a JSON object")
+		v = trimEnvValue(v)
+		switch k {
+		case "DF_MACHINE_KEYS", "DF3_MACHINE_KEYS":
+			if v == "" {
+				continue
+			}
+			nested, err := parseKeysJSON([]byte(v), k+" must be a JSON object")
+			if err != nil {
+				return nil, err
 			}
 			for mk, mv := range nested {
-				keys[mk] = mv
+				if err := putMachineKey(keys, mk, mv); err != nil {
+					return nil, err
+				}
 			}
-			continue
+		case "DF_MACHINE_KEY", "DF3_MACHINE_KEY":
+			singleKey, err = mergeSecret(singleKey, v)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			if err := putMachineKey(keys, k, v); err != nil {
+				return nil, err
+			}
 		}
-		keys[k] = v
 	}
 	return validateKeyMap(keys)
 }
 
 // LoadMachineKey loads the single HMAC key for machine from a regular 0600 file.
 // The file may be a raw secret line, a JSON object keyed by machine name,
-// or an env file with DF3_MACHINE_KEY=... / <machine>=... / DF3_MACHINE_KEYS={...}.
+// or an env file with DF_MACHINE_KEY=... / DF3_MACHINE_KEY=... / <machine>=... /
+// DF_MACHINE_KEYS={...} / DF3_MACHINE_KEYS={...}, failing closed on conflicts.
 func LoadMachineKey(path, machine string) (string, error) {
 	raw, err := readPrivateKeyFile(path)
 	if err != nil {
@@ -110,8 +207,13 @@ func LoadMachineKey(path, machine string) (string, error) {
 	if trimmed == "" {
 		return "", fault.New("METER_KEY", "Machine key file is empty")
 	}
+	machine = strings.TrimSpace(machine)
 	if strings.HasPrefix(trimmed, "{") {
-		keys, err := LoadKeysFile(path)
+		keys, err := parseKeysJSON([]byte(trimmed), "Supply machine keys as a valid JSON object")
+		if err != nil {
+			return "", err
+		}
+		keys, err = validateKeyMap(keys)
 		if err != nil {
 			return "", err
 		}
@@ -127,6 +229,9 @@ func LoadMachineKey(path, machine string) (string, error) {
 		}
 		return trimmed, nil
 	}
+	mapKeys := map[string]string{}
+	singleKey := ""
+	directKey := ""
 	for line := range strings.SplitSeq(trimmed, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -138,22 +243,51 @@ func LoadMachineKey(path, machine string) (string, error) {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
-		}
-		if k == "DF3_MACHINE_KEY" || k == machine {
-			if len(v) < 32 || strings.ContainsAny(v, "\r\n\x00") {
-				return "", fault.New("METER_KEY", "Machine key must be at least 32 characters")
+		v = trimEnvValue(v)
+		switch {
+		case k == "DF_MACHINE_KEY" || k == "DF3_MACHINE_KEY":
+			singleKey, err = mergeSecret(singleKey, v)
+			if err != nil {
+				return "", err
 			}
-			return v, nil
-		}
-		if k == "DF3_MACHINE_KEYS" {
-			var nested map[string]string
-			if json.Unmarshal([]byte(v), &nested) == nil && len(nested[machine]) >= 32 {
-				return strings.TrimSpace(nested[machine]), nil
+		case k == "DF_MACHINE_KEYS" || k == "DF3_MACHINE_KEYS":
+			if v == "" {
+				continue
+			}
+			nested, err := parseKeysJSON([]byte(v), k+" must be a JSON object")
+			if err != nil {
+				return "", err
+			}
+			for mk, mv := range nested {
+				if err := putMachineKey(mapKeys, mk, mv); err != nil {
+					return "", err
+				}
+			}
+		case machine != "" && k == machine:
+			directKey, err = mergeSecret(directKey, v)
+			if err != nil {
+				return "", err
 			}
 		}
 	}
-	return "", fault.New("METER_KEY", "No matching machine key found in key file")
+	if len(mapKeys) > 0 {
+		mapKeys, err = validateKeyMap(mapKeys)
+		if err != nil {
+			return "", err
+		}
+	}
+	selected := ""
+	for _, candidate := range []string{singleKey, directKey, mapKeys[machine]} {
+		selected, err = mergeSecret(selected, candidate)
+		if err != nil {
+			return "", err
+		}
+	}
+	if selected == "" {
+		return "", fault.New("METER_KEY", "No matching machine key found in key file")
+	}
+	if len(selected) < 32 || strings.ContainsAny(selected, "\r\n\x00") {
+		return "", fault.New("METER_KEY", "Machine key must be at least 32 characters")
+	}
+	return selected, nil
 }
