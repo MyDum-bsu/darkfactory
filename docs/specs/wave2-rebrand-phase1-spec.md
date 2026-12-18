@@ -1,6 +1,6 @@
 # Wave 2-R Phase 1 Specification: Drop `"3"`/`"v3"`/`"df3"` Compatibility & Naming Prep (Pre-Cutover)
 
-Status: D15 (`W2R-P1-R5-02` approved by Owner on `2026-12-18` — bounded `<= 10s` controlled restart window on single loopback listener `:7313` measured by continuous authenticated probe started before swap through post-restart recovery, with zero lost `book.db` events; follows Owner `2026-12-18 08:31 UTC` directive to remove `"3"`, Stage 1 Grilling `Q7 A` 2-phase `W2-R`, and Owner `2026-12-18 11:11 UTC` track order; revised post-`SR54` closing `W2R-P1-R1-13` exact `Status="intake"` request drain).
+Status: SR55 PASS (`W2R-P1-01` `book.OpenExisting` integrated on `main @ 8455daf7` per Owner `Q27` decision + blind cross-family R3 `APPROVE`; remaining 13 tickets `W2R-P1-02..14` queued in `wave2-rebrand-phase1-rest-v1`); D15 (`W2R-P1-R5-02` approved by Owner on `2026-12-18` — bounded `<= 10s` controlled restart window on single loopback listener `:7313` measured by continuous authenticated probe started before swap through post-restart recovery, with zero lost `book.db` events; follows Owner `2026-12-18 08:31 UTC` directive to remove `"3"`, Stage 1 Grilling `Q7 A` 2-phase `W2-R`, and Owner `2026-12-18 11:11 UTC` track order; revised post-`SR54` closing `W2R-P1-R1-13` exact `Status="intake"` request drain).
 
 ## 1. Objective & 2-Phase Safety Architecture
 
@@ -18,7 +18,8 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
 
 ## 2. Ticket Contracts (All `<= 4` Primary Files, 1 Cohesive Subsystem, `priority: 1`, Linear `deps`)
 
-### `W2R-P1-01` · Race-Free `book.OpenExisting` (No-Create SQLite `mode=rw`) (`W2R-P1-R1-08`)
+### `W2R-P1-01` · Race-Free `book.OpenExisting` (No-Create SQLite `mode=rw`) (`W2R-P1-R1-08`) — INTEGRATED ON `main @ 8455daf7`
+- **Status:** Completed and merged onto `main @ 8455daf7` per Owner `Q27` decision + blind cross-family R3 `APPROVE` (omitted from `wave2-rebrand-phase1-rest-v1` plan).
 - **Allowed Paths (1 primary source file + 1 test file):**
   - `v3/internal/book/book.go`
   - `v3/internal/book/events_test.go`
@@ -28,7 +29,7 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
 - **Verification (L1):** `cd v3 && go vet ./... && go test -race -count=1 ./internal/book/...`.
 
 ### `W2R-P1-02` · CLI (`cmd/df3`) Fail-Closed `DF_*`/`DF3_*` Env Compat & `request --existing-only` (`W2R-P1-R1-03`, `R1-08`, `R3-01`)
-- **Depends on:** `W2R-P1-01`
+- **Depends on:** `W2R-P1-01` (already integrated on `main @ 8455daf7`; therefore `W2R-P1-02` is the root ticket in `wave2-rebrand-phase1-rest-v1`)
 - **Allowed Paths (4 primary source files + 3 test files):**
   - `v3/cmd/df3/main.go`
   - `v3/cmd/df3/decide.go`
