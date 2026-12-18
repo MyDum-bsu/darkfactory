@@ -70,7 +70,7 @@
       "slots": 2,
       "repo_rel": "projects/darkfactory",
       "branch": "main",
-      "l1_cmd": "cd v3 && go vet ./... && go test -race -count=1 ./...",
+      "l1_cmd": "if [ -d v3 ]; then d=v3; elif [ -d dfc ]; then d=dfc; else echo missing_go_module_dir >&2; exit 2; fi; cd \"$d\" && go vet ./... && go test -race -count=1 ./...",
       "scope_mode": "warn",
       "publish": false,
       "default_profile": "feature",

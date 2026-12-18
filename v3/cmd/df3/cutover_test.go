@@ -260,6 +260,68 @@ func cutoverFixture(t *testing.T, includeHilbert bool) (cutoverDir, fleetJSONPat
 	return cutoverDir, fleetJSONPath, fakeHome, regPath
 }
 
+func TestCutoverDarkfactoryL1ModuleSelector(t *testing.T) {
+	_, fleet, home, registry := cutoverFixture(t, true)
+	outYAML := filepath.Join(home, "fleet-prod.yaml")
+	mustGenerateFleet(t, "--input", fleet, "--home", home, "--registry", registry, "--check-registry",
+		"--image", "sha256:"+strings.Repeat("a", 64), "--output", outYAML)
+	var m manifest
+	if err := readPolicy(outYAML, &m); err != nil {
+		t.Fatal(err)
+	}
+	var l1 string
+	for _, c := range m.Projects {
+		if p := c.policy(); p.Project == "darkfactory" {
+			l1 = p.L1Cmd
+			break
+		}
+	}
+	// Exercise the rendered selector and cd, without recursively running L1.
+	selector, ok := strings.CutSuffix(l1, " && go vet ./... && go test -race -count=1 ./...")
+	if !ok {
+		t.Fatalf("missing or unexpected darkfactory l1_cmd: %q", l1)
+	}
+	for _, tc := range []struct {
+		name string
+		dirs []string
+		want string
+	}{
+		{"v3_only", []string{"v3"}, "v3"},
+		{"dfc_only", []string{"dfc"}, "dfc"},
+		{"both_prefer_v3", []string{"v3", "dfc"}, "v3"},
+		{"neither", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range tc.dirs {
+				if err := os.Mkdir(filepath.Join(root, d), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", selector+" && pwd")
+			cmd.Dir = root
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			out, err := cmd.Output()
+			if tc.want == "" {
+				exit, ok := err.(*exec.ExitError)
+				if !ok || exit.ExitCode() != 2 {
+					t.Fatalf("expected exit 2, got %v, stdout=%q", err, out)
+				}
+				if strings.TrimSpace(string(exit.Stderr)) != "missing_go_module_dir" {
+					t.Fatalf("stderr=%q, want missing_go_module_dir", exit.Stderr)
+				}
+				return
+			}
+			if want := filepath.Join(root, tc.want); err != nil || strings.TrimSpace(string(out)) != want {
+				t.Fatalf("selector: pwd=%q err=%v, want %q", out, err, want)
+			}
+		})
+	}
+}
+
 func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	t.Parallel()
 	cutoverDir, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, false)

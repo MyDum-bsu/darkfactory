@@ -4,7 +4,10 @@ import (
 	"df3/internal/book"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
+	"df3/internal/specreview"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -639,7 +642,99 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 	}
 }
 
-func TestThreeFamilyProductionTopologyRoutingAndDeadlock(t *testing.T) {
+func TestProductionFleetD19Routing(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "ops", "cutover", "fleet-prod.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fleet struct {
+		Seats         []runtime.Seat      `json:"seats"`
+		RoleProviders map[string][]string `json:"role_providers"`
+	}
+	if err := json.Unmarshal(raw, &fleet); err != nil {
+		t.Fatal(err)
+	}
+	wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra}
+	wantRoles := map[string][]string{
+		"teamlead":    {key(agyNeonSeat)},
+		"worker":      {"codex", key(agyNeonSeat)},
+		"critic":      {key(agyOpusSeat), key(agyNeonSeat)},
+		"spec_review": {key(agyOpusSeat), "codex", key(agyNeonSeat)},
+		"arbiter":     {key(agyOpusSeat), "codex", key(agyNeonSeat)},
+	}
+	if !slices.Equal(fleet.Seats, wantSeats) || !maps.EqualFunc(fleet.RoleProviders, wantRoles, slices.Equal[[]string]) {
+		t.Fatalf("unexpected D19 fleet: seats=%+v role_providers=%v", fleet.Seats, fleet.RoleProviders)
+	}
+	eng := Engine{Policy: Policy{Seats: fleet.Seats, RoleProviders: fleet.RoleProviders}}
+	funded := map[string]int{key(codexAstra): 80, key(agyNeonSeat): 5, key(agyOpusSeat): 90}
+	lowNeon := maps.Clone(funded)
+	lowNeon[key(agyNeonSeat)] = 4
+
+	feature := book.Task{Profile: book.ProfileFeature, ReviewMode: "dual", Stage3Required: true}
+	root := feature
+	root.Preferred = key(codexAstra)
+	defensive := feature
+	defensive.AllowedPaths = []string{"v3/internal/book/book.go", "v3/internal/book/events_test.go"}
+	for _, tc := range []struct {
+		name               string
+		task               book.Task
+		quota              map[string]int
+		wantWorker, want5A runtime.Seat
+	}{
+		{"W2R-P1-05", root, funded, codexAstra, agyNeonSeat},
+		{"W2R-P1-05_low_neon", root, lowNeon, codexAstra, agyOpusSeat},
+		{"W2R-P1-01b_feature", defensive, funded, agyNeonSeat, agyOpusSeat},
+		{"feature_low_neon", defensive, lowNeon, codexAstra, agyOpusSeat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker, err := eng.routeWorkerForTask(tc.task, tc.quota, nil)
+			if err != nil || worker != tc.wantWorker {
+				t.Fatalf("worker=%+v err=%v, want %+v", worker, err, tc.wantWorker)
+			}
+			critic, err := eng.routeReviewForTask("critic", tc.task, "", tc.quota, worker.Family)
+			if err != nil || critic != agyOpusSeat {
+				t.Fatalf("5B=%+v err=%v, want %+v", critic, err, agyOpusSeat)
+			}
+			// As in dual review, exclude the worker but only prefer to avoid 5B.
+			spec, err := eng.routeReviewWithPreference("spec_critic", tc.task, "", tc.quota, []string{critic.Family}, worker.Family)
+			if err != nil || spec != tc.want5A {
+				t.Fatalf("5A=%+v err=%v, want %+v", spec, err, tc.want5A)
+			}
+		})
+	}
+
+	t.Run("D137_audit_low_neon", func(t *testing.T) {
+		task := feature
+		task.SecurityAudit = true
+		if worker, err := eng.routeWorkerForTask(task, lowNeon, nil); err != errQuota || worker != (runtime.Seat{}) {
+			t.Fatalf("audit worker=%+v err=%v, want errQuota rather than OpenAI fallback", worker, err)
+		}
+	})
+
+	// The Neon team lead authored the plan and cannot review it at Stage 3.
+	lowCodex := maps.Clone(funded)
+	lowCodex[key(codexAstra)] = 4
+	for _, tc := range []struct {
+		name  string
+		quota map[string]int
+		audit bool
+		want  runtime.Seat
+	}{
+		{"stage3_codex_before_opus", funded, false, codexAstra},
+		{"stage3_audit", funded, true, agyOpusSeat},
+		{"stage3_low_codex", lowCodex, false, agyOpusSeat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, tc.quota, []string{agyNeonSeat.Family}, tc.audit)
+			if err != nil || seat != tc.want {
+				t.Fatalf("Stage 3=%+v err=%v, want %+v", seat, err, tc.want)
+			}
+		})
+	}
+}
+
+// Retain the pre-D19 topology to exercise Opus as a reserve rather than a primary critic.
+func TestThreeFamilyOpusReserveRoutingAndDeadlock(t *testing.T) {
 	astra := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
 	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
 	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
@@ -651,7 +746,7 @@ func TestThreeFamilyProductionTopologyRoutingAndDeadlock(t *testing.T) {
 	}
 	defer b.Close()
 
-	prodRoleProviders := map[string][]string{
+	reserveRoleProviders := map[string][]string{
 		"teamlead":    {"agy/gemini-4-neon"},
 		"worker":      {"codex", "agy/gemini-4-neon"},
 		"critic":      {"codex", "agy/gemini-4-neon"},
@@ -670,7 +765,7 @@ func TestThreeFamilyProductionTopologyRoutingAndDeadlock(t *testing.T) {
 			L1Cmd:         "go test ./...",
 			Limits:        scheduler.Limits{Slots: 2, SlotMiB: 256},
 			Seats:         []runtime.Seat{neon, astra, opus},
-			RoleProviders: prodRoleProviders,
+			RoleProviders: reserveRoleProviders,
 		},
 	}
 
