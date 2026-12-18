@@ -66,6 +66,7 @@ type Config struct {
 	AllowTempStoreTest  bool
 	TrustedSessionRoots []string
 	Quota               map[string]int
+	QuotaAt             int64
 	Executor            Executor
 	Now                 func() int64
 }
@@ -229,19 +230,30 @@ func SelectSeat(seats []runtime.Seat, roleProviders map[string][]string, quota m
 
 // ResolveBookQuota merges explicit quota overrides with live subscription/quota signals from book.State.
 func ResolveBookQuota(s book.State, seats []runtime.Seat, override map[string]int, now int64) map[string]int {
+	return ResolveBookQuotaAt(s, seats, override, 0, now)
+}
+
+// ResolveBookQuotaAt merges explicit quota overrides observed at overrideAt (ms, or 0 for static test overrides)
+// with live subscription/quota signals from book.State, preserving newer invalidations and 5m zero cooldowns.
+func ResolveBookQuotaAt(s book.State, seats []runtime.Seat, override map[string]int, overrideAt int64, now int64) map[string]int {
 	out := map[string]int{}
 	for _, seat := range seats {
 		id := seat.Provider + "/" + seat.Model
-		if override != nil {
-			if pct, ok := override[id]; ok && pct >= 0 && pct <= 100 {
-				out[id] = pct
-				continue
-			}
-		}
 		var pct int
 		known := false
 		var observed int64
-		if m, ok := s.Signals["subscription:"+id]; ok && m.At > now-3600_000 {
+		if override != nil {
+			if v, ok := override[id]; ok && v >= 0 && v <= 100 {
+				pct = v
+				known = true
+				if overrideAt > 0 {
+					observed = overrideAt
+				} else {
+					observed = now
+				}
+			}
+		}
+		if m, ok := s.Signals["subscription:"+id]; ok && m.At > now-3600_000 && (!known || m.At > observed) {
 			if v, err := strconv.Atoi(m.Ref); err == nil {
 				pct = v
 				known = true
@@ -461,7 +473,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 
 	// 5. Whole-packet D-88 classification & Stage 3 reviewer seat selection.
 	securityAudit := IsSecurityAudit(pkt)
-	quota := ResolveBookQuota(state, cfg.Seats, cfg.Quota, now)
+	quota := ResolveBookQuotaAt(state, cfg.Seats, cfg.Quota, cfg.QuotaAt, now)
 	seat, err := SelectSeat(cfg.Seats, cfg.RoleProviders, quota, authorFamilies, securityAudit)
 	if err != nil {
 		return Result{}, err

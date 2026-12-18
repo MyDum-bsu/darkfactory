@@ -90,7 +90,7 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 	}
 	defer b.Close()
 
-	quotaOverride := readFreshQuotaFile(p.QuotaFile, time.Now().UnixMilli())
+	quotaOverride, quotaAt := readFreshQuotaFile(p.QuotaFile, time.Now().UnixMilli())
 	cfg := specreview.Config{
 		Book:             b,
 		Project:          *project,
@@ -104,6 +104,7 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 		PiRunnerBin:      enrolled.PiRunnerBin,
 		PiCodexBin:       enrolled.PiCodexBin,
 		Quota:            quotaOverride,
+		QuotaAt:          quotaAt,
 	}
 	res, err := specreview.Run(ctx, cfg, specreview.Request{
 		SpecPath:       *specPath,
@@ -135,13 +136,13 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 	return err
 }
 
-func readFreshQuotaFile(path string, now int64) map[string]int {
+func readFreshQuotaFile(path string, now int64) (map[string]int, int64) {
 	if strings.TrimSpace(path) == "" {
-		return nil
+		return nil, 0
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) > 1<<20 {
-		return nil
+		return nil, 0
 	}
 	var src struct {
 		At        int64
@@ -149,7 +150,7 @@ func readFreshQuotaFile(path string, now int64) map[string]int {
 		Headers   map[string]map[string]string
 	}
 	if strict.Decode(raw, &src) != nil || src.At <= now-300_000 || src.At > now {
-		return nil
+		return nil, 0
 	}
 	out := map[string]int{}
 	for k, v := range src.Remaining {
@@ -160,5 +161,5 @@ func readFreshQuotaFile(path string, now int64) map[string]int {
 			out[id] = pct
 		}
 	}
-	return out
+	return out, src.At
 }

@@ -55,17 +55,17 @@ func fullQuota() map[string]int {
 }
 
 type testFixture struct {
-	book     *book.Book
-	repo     string
-	brain    string
-	store    string
-	specRel  string
-	planRel  string
-	tickRel  string
-	logPath  string
-	spaceID  string
-	project  string
-	nowMs    int64
+	book    *book.Book
+	repo    string
+	brain   string
+	store   string
+	specRel string
+	planRel string
+	tickRel string
+	logPath string
+	spaceID string
+	project string
+	nowMs   int64
 }
 
 func setupFixture(t *testing.T, planJSON, specContent, ticketsContent string) *testFixture {
@@ -150,9 +150,9 @@ func setupFixture(t *testing.T, planJSON, specContent, ticketsContent string) *t
 }
 
 type stubExecutor struct {
-	fn         func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error)
-	lastReq    ExecuteRequest
-	callCount  int
+	fn        func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error)
+	lastReq   ExecuteRequest
+	callCount int
 }
 
 func (s *stubExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
@@ -2134,9 +2134,9 @@ func TestSelectSeatSeatKeyAndArbiterFallback(t *testing.T) {
 		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
 	}
 	fullQ := map[string]int{
-		"codex/gpt-6.3-astra":  80,
-		"agy/gemini-4-neon":    75,
-		"agy/claude-opus-5.5":  95,
+		"codex/gpt-6.3-astra": 80,
+		"agy/gemini-4-neon":   75,
+		"agy/claude-opus-5.5": 95,
 	}
 
 	// 1. Routine Google-authored picks Astra (Opus untouched).
@@ -2168,9 +2168,9 @@ func TestSelectSeatSeatKeyAndArbiterFallback(t *testing.T) {
 	now := time.Now().UnixMilli()
 	state := book.State{
 		Signals: map[string]book.Signal{
-			"subscription:codex/gpt-6.3-astra":  {ID: "subscription:codex/gpt-6.3-astra", Kind: "subscription", At: now, Ref: "80"},
-			"subscription:agy/gemini-4-neon":    {ID: "subscription:agy/gemini-4-neon", Kind: "subscription", At: now, Ref: "75"},
-			"subscription:agy/claude-opus-5.5":  {ID: "subscription:agy/claude-opus-5.5", Kind: "subscription", At: now, Ref: "0"},
+			"subscription:codex/gpt-6.3-astra": {ID: "subscription:codex/gpt-6.3-astra", Kind: "subscription", At: now, Ref: "80"},
+			"subscription:agy/gemini-4-neon":   {ID: "subscription:agy/gemini-4-neon", Kind: "subscription", At: now, Ref: "75"},
+			"subscription:agy/claude-opus-5.5": {ID: "subscription:agy/claude-opus-5.5", Kind: "subscription", At: now, Ref: "0"},
 		},
 	}
 	resolvedQ := ResolveBookQuota(state, seats, nil, now+1000)
@@ -2192,10 +2192,92 @@ func TestSelectSeatSeatKeyAndArbiterFallback(t *testing.T) {
 		"arbiter":     {"pi/deepseek-v4.1-flash-free", "codex", "agy/gemini-4-neon"},
 	}
 	zenQ := map[string]int{
-		"codex/gpt-6.3-astra":        80,
-		"agy/gemini-4-neon":          75,
+		"codex/gpt-6.3-astra":         80,
+		"agy/gemini-4-neon":           75,
 		"pi/deepseek-v4.1-flash-free": 90,
 	}
 	_, err = SelectSeat(seatsWithZen, zenArbiterRoles, zenQ, []string{"google"}, true)
 	assertFaultCode(t, err, "QUOTA_EMPTY")
+}
+
+func TestNormalizeFamilyAndAuthorProvenanceRejectsBareAgy(t *testing.T) {
+	if got := NormalizeFamily("agy"); got != "" {
+		t.Fatalf("NormalizeFamily(agy) = %q, want empty (agy hosts both google and anthropic models)", got)
+	}
+	if got := NormalizeFamily("agy/claude-opus-5.5"); got != "anthropic" {
+		t.Fatalf("NormalizeFamily(agy/claude-opus-5.5) = %q, want anthropic", got)
+	}
+	if got := NormalizeFamily("agy/gemini-4-neon"); got != "google" {
+		t.Fatalf("NormalizeFamily(agy/gemini-4-neon) = %q, want google", got)
+	}
+
+	f := setupFixture(t, "", "", "")
+	pkt, err := ReadPacket(f.repo, f.project, f.specRel, f.planRel, f.tickRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Session transcript in an isolated session UUID where PLANNER_RESPONSE has only ambiguous source:"agy" and empty model.
+	ambigUUID := "22222222-3333-4444-5555-666666666666"
+	ambigDir := filepath.Join(f.brain, ambigUUID, ".system_generated", "logs")
+	if err := os.MkdirAll(ambigDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ambigLog := filepath.Join(ambigDir, "transcript_full.jsonl")
+	lines := []string{
+		`{"step_index":1,"type":"USER_INPUT","content":"Draft spec."}`,
+		fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","source":"agy","model":"","tool_calls":[{"name":"write_file","arguments":{"Path":%q}},{"name":"write_file","arguments":{"Path":%q}},{"name":"write_file","arguments":{"Path":%q}}]}`,
+			filepath.Join(f.repo, f.specRel), filepath.Join(f.repo, f.planRel), filepath.Join(f.repo, f.tickRel)),
+		`{"step_index":3,"type":"USER_INPUT","content":"Proceed."}`,
+	}
+	if err := os.WriteFile(ambigLog, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := LoadSessionLog(ambigUUID, ambigLog, []string{f.brain}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without model or explicit --author-family, bare source:"agy" MUST NOT be inferred as google.
+	_, err = ResolveAuthorProvenance(f.repo, pkt, sess, "")
+	assertFaultCode(t, err, "AUTHOR_PROVENANCE_MISSING")
+}
+
+func TestResolveBookQuotaAtRespectsNewerInvalidationAndCooldown(t *testing.T) {
+	now := int64(1_800_000_000_000)
+	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	seats := []runtime.Seat{neon, opus}
+
+	// 1. Newer subscription Ref:"0" invalidation overrides older QuotaFile observation.
+	stInv := book.State{
+		Signals: map[string]book.Signal{
+			"subscription:agy/claude-opus-5.5": {ID: "subscription:agy/claude-opus-5.5", Kind: "subscription", Ref: "0", At: now - 10_000},
+			"subscription:agy/gemini-4-neon":   {ID: "subscription:agy/gemini-4-neon", Kind: "subscription", Ref: "55", At: now - 120_000},
+		},
+	}
+	fileQ := map[string]int{
+		"agy/claude-opus-5.5": 68,
+		"agy/gemini-4-neon":   72,
+	}
+	got := ResolveBookQuotaAt(stInv, seats, fileQ, now-60_000, now)
+	if got["agy/claude-opus-5.5"] != 0 {
+		t.Fatalf("expected newer subscription invalidation to override QuotaFile 68 -> 0, got %d", got["agy/claude-opus-5.5"])
+	}
+	if got["agy/gemini-4-neon"] != 72 {
+		t.Fatalf("expected fresher QuotaFile 72 to beat older subscription 55, got %d", got["agy/gemini-4-neon"])
+	}
+
+	// 2. Active 5m quota:<id> Ref:"0" cooldown overrides QuotaFile even when observed at the same timestamp or static override.
+	stCD := book.State{
+		Signals: map[string]book.Signal{
+			"quota:agy/claude-opus-5.5": {ID: "quota:agy/claude-opus-5.5", Kind: "quota", Ref: "0", At: now - 30_000},
+		},
+	}
+	gotCD := ResolveBookQuotaAt(stCD, seats, fileQ, now-10_000, now)
+	if gotCD["agy/claude-opus-5.5"] != 0 {
+		t.Fatalf("expected active 5m zero cooldown to override QuotaFile 68 -> 0, got %d", gotCD["agy/claude-opus-5.5"])
+	}
+	gotStaticCD := ResolveBookQuota(stCD, seats, fileQ, now)
+	if gotStaticCD["agy/claude-opus-5.5"] != 0 {
+		t.Fatalf("expected active 5m zero cooldown to override static Quota 68 -> 0, got %d", gotStaticCD["agy/claude-opus-5.5"])
+	}
 }

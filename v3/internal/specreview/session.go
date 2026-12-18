@@ -305,7 +305,7 @@ func NormalizeFamily(raw string) string {
 		return ""
 	}
 	switch {
-	case s == "google" || s == "agy" || strings.Contains(s, "gemini") || strings.Contains(s, "google"):
+	case s == "google" || strings.Contains(s, "gemini") || strings.Contains(s, "google"):
 		return "google"
 	case s == "openai" || s == "codex" || strings.Contains(s, "gpt") || strings.Contains(s, "openai") || strings.Contains(s, "codex"):
 		return "openai"

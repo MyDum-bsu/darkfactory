@@ -3076,6 +3076,7 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			wantSub string
 		}{
 			{"unknown-agy-seat", "worker", []string{"codex", "agy/unknown-model"}, "references unenrolled provider or seat agy/unknown-model"},
+			{"mismatched-provider-model-pair", "worker", []string{"agy/gpt-6.3-astra"}, "references unenrolled provider or seat agy/gpt-6.3-astra"},
 			{"retired-devin-provider", "arbiter", []string{"devin"}, "references unenrolled provider or seat devin"},
 			{"retired-devin-seat", "arbiter", []string{"devin/claude-opus-5.5"}, "references unenrolled provider or seat devin/claude-opus-5.5"},
 			{"unenrolled-zen-seat", "arbiter", []string{"pi/deepseek-v4.1-flash-free"}, "references unenrolled provider or seat pi/deepseek-v4.1-flash-free"},
