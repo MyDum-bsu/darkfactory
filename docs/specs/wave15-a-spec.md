@@ -1,6 +1,6 @@
 # Wave 1.5-A Specification: Compaction Trust for `agent-catalog v2`, Confined `pi-persistent` in `dfc`, `pi-runner` Naming & Stage 3 Hardening
 
-Status: active
+Status: active (Owner Decision `D10` recorded `2026-12-18` for `W15A-R16-01`: superseded `T55`/`T56` reconciled and stopped via Owner answers to `Q21`/`Q22`, leaving `T57` permanently unsatisfied in `waiting_deps` so `w15-a-part5` executes `W15-04` without duplication atop landed `W15-02`/`W15-03` @ `d0a89be1`)
 Policy Alignment (`W15A-R1-01` closed): Per Owner Decision `D-137` (`2026-12-17`, recorded in `~/.config/darkfactory/canon/owner-decisions-portfolio.md`, `~/.agents/RULES.md`, `AGENTS.md`, and `docs/TEAM_LEAD_ROLE_CONTRACT.md`), `D-88` OpenAI exclusion applies exclusively to live offensive testing/fuzzing harnesses; ordinary defensive engineering code, `bwrap` wrappers, sandboxes, auth, webhooks, and code/spec reviews (`W15-01`..`W15-04`) are explicitly permitted on OpenAI / `GPT-6.3 Astra`.
 
 ## 1. Objective & Evidence-Driven Motivation
@@ -167,7 +167,7 @@ Live verification (`D-118`) on `cloud-worker` after Wave 1 completion exposed fo
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... && go test -race -tags=bwrap -count=1 -run TestPiRunnerBwrapRW ./internal/runtime/...`.
 
 ### `W15-04` · Stage 3 `specreview` Hardening (`<= 32`-Char Herdr Name, `<project.Home>/.pi/agent` & `pi-runner`)
-- **Depends on:** `W15-03` *(already landed on `main @ d0a89be1`; sole remaining ticket in `w15-a-part5`, routed to `codex/gpt-6.3-astra` so `dfc` exercises newly deployed `pi-persistent` `bwrap-rw` live)*
+- **Depends on:** `W15-03` *(already landed on `main @ d0a89be1`; Owner Decision `D10` recorded for `W15A-R16-01` with prior `T55`/`T56` stopped via `Q21`/`Q22` so `T57` cannot run; sole remaining ticket in `w15-a-part5`, routed to `codex/gpt-6.3-astra` so `dfc` exercises newly deployed `pi-persistent` `bwrap-rw` live)*
 - **Allowed Paths:**
   - `v3/internal/specreview/sandbox.go`
   - `v3/internal/specreview/controller.go`

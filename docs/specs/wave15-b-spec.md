@@ -1,7 +1,7 @@
 # Wave 1.5-B Specification: `D-137` Code Narrowing, Fleet Pi-First Upgrade, `pi-codex` Compat Shim & Three Mechanical Reliability Gates
 
-Status: active (Owner approved full Wave 1.5-B isolated implementation scope on `W15B-R1-01` via `AskUserQuestion` `2026-12-17`: `Hardened` unchanged, `D-137` mandatory, isolated implementation + `book.Proof` + staged rollout & rollback runbook ONLY — NO overnight live fleet switch and NO overnight `git push`; `$0` metered API / strictly `< $5` real API spend).
-Owner Decisions Applied: `D-137` (`2026-12-17` — narrow `D-88` OpenAI exclusion strictly to live offensive red-team / prompt-injection fuzzing / CVE-exploit harnesses; ordinary defensive engineering code, `bwrap`, sandboxes, auth, webhooks, and code/spec reviews are permitted on OpenAI / `GPT-6.3 Astra`) + Owner `AskUserQuestion` answer for `W15B-R1-01` (`2026-12-17`).
+Status: active (Owner Decision `D8` recorded `2026-12-18` for `W15B-R1-01`: Owner explicitly approved full Wave 1.5-B scope — `Hardened` unchanged, `D-137` mandatory, fleet-prod `default_codex_backend="pi-persistent"` + canonical `agy_persist_bin_rel=".local/bin/agy-persistent"`, `CriticEffort="high"`, Devin reserve routing, staged live rollout per §3 runbook, and `D-116` `git push` after green L1 + cross-family L2 `book.Proof` + hygiene verification).
+Owner Decisions Applied: `D-137` (`2026-12-17` — narrow `D-88` OpenAI exclusion strictly to live offensive red-team / prompt-injection fuzzing / CVE-exploit harnesses; ordinary defensive engineering code, `bwrap`, sandboxes, auth, webhooks, and code/spec reviews are permitted on OpenAI / `GPT-6.3 Astra`) + Book Owner Decision `D8` (`2026-12-18`, `ref: W15B-R1-01`, `outcome: approved`, `auth: cli_owner_key`).
 
 ## 1. Objective & Scope
 
@@ -113,6 +113,7 @@ Wave 1.5-B ships two disjoint parallel tickets cleanly through `dfc` (`book.Proo
      - Add regression tests in `v3/cmd/df3/cutover_test.go` covering combined `PI_RUNNER_MODEL` + `PI_CODEX_MODEL` precedence, combined `PI_RUNNER_OAUTH_TOKEN_URL` + `PI_CODEX_OAUTH_TOKEN_URL` precedence, `--dry-run` parity matrix, and `--sandbox bwrap-rw` / `--persistent` rejection under `pi-codex`, plus full `go test -race -tags=bwrap ./internal/runtime/...` green!
   2. **Fleet Pi-First Config (`v3/ops/cutover/fleet-prod.json`):**
      - Set `"default_codex_backend": "pi-persistent"` (keeping hardened projects `hilbert-agent` and `personal-intel` strictly unchanged on `"codex_backend": "codex"`).
+     - Set `"agy_persist_bin_rel": ".local/bin/agy-persistent"` (migrating from compat symlink `.local/bin/agy-persist` to the canonical installed binary `.local/bin/agy-persistent`).
      - Set `"role_providers"."critic": ["codex", "agy"]`, `"role_providers"."arbiter": ["devin", "codex", "agy"]`, and `"role_providers"."spec_review": ["codex", "agy", "devin"]`.
   3. **Raw-Path Linked-Worktree Space Recognition (`v3/ops/cutover/generate-fleet.sh`, closes `W15B-R1-06`):**
      - Preserve the raw unresolved `existing.get("folder")` string in `index_spaces` / `evaluate_spaces` and pass it into `known_project_folder(p, folder, existing_machine, raw_folder="")`.
@@ -122,9 +123,9 @@ Wave 1.5-B ships two disjoint parallel tickets cleanly through `dfc` (`book.Proo
      - Add regression tests in `v3/cmd/df3/cutover_test.go` and `v3/cmd/df3/portfolio_test.go` verifying: (a) legitimate linked Git worktree Space folder auto-repairs cleanly (even when `name == ""`), (b) **symlinked Space folder pointing at a valid linked worktree FAILS CLOSED**, (c) unrelated Git repo Space folder FAILS CLOSED, and (d) generated `fleet-prod.yaml` routes non-hardened projects to `pi-persistent`, keeps `hardened` projects strictly on `codex`, sets `critic: ["codex", "agy"]`, `arbiter: ["devin", "codex", "agy"]`, and `spec_review: ["codex", "agy", "devin"]`.
 - **Verification:** `cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/runtime/... && go test -race -tags=bwrap -count=1 ./internal/runtime/...`.
 
-## 3. Staged Rollout & Instant Rollback Runbook (`[CODE ONLY — NOT ENABLED LIVE]` Overnight)
+## 3. Staged Rollout & Instant Rollback Runbook (Approved via Owner Decision `D8`)
 
-Per Owner nocturnal instruction (`W15B-R1-01`), **NO live fleet flip and NO `git push` occur overnight**. After both `W15B-01` and `W15B-02` achieve immutable `book.Proof` and pass full offline gates (`cd v3 && make check`, `go test -race -tags=bwrap ./internal/runtime/...`, `dfc hygiene-check --range <base>..HEAD` -> `0 hits`), the changes remain staged locally (`[CODE ONLY — NOT ENABLED LIVE]`) until explicit Owner daytime sign-off for staged activation:
+Per Owner daytime confirmation (`D8`, `2026-12-18`), after both `W15B-01` and `W15B-02` achieve immutable `book.Proof`, `ff-only` integration onto `main`, and pass full offline gates (`cd v3 && make check`, `go test -race -tags=bwrap ./internal/runtime/...`), execute the staged live rollout below and verify `df3-daemon.service` live (`D-118`):
 
 - **Stage 0 (Backup & Preflight — before flipping anything live):**
   ```bash

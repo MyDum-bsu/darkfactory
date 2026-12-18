@@ -1,12 +1,12 @@
 # Specification: Herdr `Pi · Gemini Ultra` Honest Telemetry Card & `Codex Pro` Anti-Blink (Stale-While-Revalidate)
 
-Status: revised-post-SR33 (all 7 technical findings `PIGU-R1-02..08` resolved; Stage 3 R2 held pending Owner containment decision on `PIGU-R1-01` and fresh clean-transcript Lead session)
+Status: active (Owner Decision `D7` recorded `2026-12-18`: `PIGU-R1-01` closed after verifying the 1h Google access token expired at `2026-12-17T23:35:47Z`, refresh/dpopKey unexposed, and Lead moved to a fresh clean-transcript session; all 7 technical findings `PIGU-R1-02..08` resolved; daytime live deploy including `laptop` and `D-116` push authorized after green L1 + cross-family L2 `book.Proof` + `0` hygiene hits)
 Owner Directive: Approved by Owner (`2026-12-17` via CTO handoff):
 1. Do **NOT** touch, alter, or remove the existing `OpenCode Go` subscription card.
 2. Add an honest **`Pi · Gemini Ultra`** card beside `OpenCode Go` for the Google AI Ultra 3rd-party pilot pool (provider `google-ai-ultra` in Pi, ending `2027-01-09`) with **ZERO fake percentages**: show real OAuth status (`connected` / `expired` / `disconnected`, plus `daysLeft` to `2027-01-09`), local session token totals (`in / cache / out`) and request counts across `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, and `gemini-3.5-flash-lite` for both **Today (UTC)** and the **Observed Pilot Window (up to `2027-01-09T00:00:00Z`)**, plus honest rate-limit state (`OK` vs `429 Exhausted`).
 3. Smooth transient `Codex Pro: error` blinks via stale-while-revalidate in `df-status/main.js` (holding the last valid `codex` reading across **2** consecutive failed/timeout/missing/invalid ticks with a soft `stale` indicator in `factory-map/main.js`, and switching to a visible `error` state ONLY after `>= 3` consecutive failed ticks).
 
-Overnight Guardrail: Execute cleanly through `dfc` -> `book.Proof` -> local `ff-only` `main` integration + SHA-pinned `cloud-worker` install of `pi-gemini-ultra-telemetry.mjs` via `deploy-herdr.mjs --files`; **NO overnight `git push`** and **NO overnight laptop deploy** (`[CODE ONLY — PENDING_LAPTOP_APPLY]` until laptop returns online and owner confirms daytime deploy).
+Daytime Execution Directive (Owner `2026-12-18`, Book Decision `D7`): Execute cleanly through `dfc` -> `book.Proof` -> local `ff-only` `main` integration -> SHA-pinned `cloud-worker` install of `pi-gemini-ultra-telemetry.mjs` via `deploy-herdr.mjs --files` + live desktop Herdr app deployment (`deploy-herdr.mjs` onto online `laptop`) + live verification (`D-118`).
 
 ## 1. Component Contracts
 
@@ -113,4 +113,4 @@ Overnight Guardrail: Execute cleanly through `dfc` -> `book.Proof` -> local `ff-
   4. `dfc hygiene-check --repo . --range <base>..HEAD --json` returns `0 hits`.
 - **Post-Proof Worker Install & Smoke (`PIGU-R1-06`, `D-118`):**
   - After `ff-only` local integration onto `main`, install `ops/herdr/pi-gemini-ultra-telemetry.mjs` onto `cloud-worker` via SHA-pinned `node ops/herdr/deploy-herdr.mjs --repo-root ~/projects/darkfactory --target-dir ~/.local/bin --sha "$(git rev-parse HEAD)" --files ops/herdr/pi-gemini-ultra-telemetry.mjs --apply`, and smoke-test `node ~/.local/bin/pi-gemini-ultra-telemetry.mjs` (confirming valid secret-free JSON, 0 `remPct`/`usedPct`).
-  - Desktop Herdr app deployment (`deploy-herdr.mjs` onto `laptop`) stays `[CODE ONLY — PENDING_LAPTOP_APPLY]` until owner daytime confirmation.
+  - After `cloud-worker` smoke passes, execute desktop Herdr app deployment (`deploy-herdr.mjs` onto online `laptop`) and verify live (`D-118`).
