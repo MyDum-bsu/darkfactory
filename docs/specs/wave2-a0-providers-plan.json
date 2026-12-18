@@ -1,0 +1,43 @@
+{
+  "plan_id": "wave2-a0-providers-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Add agy/anthropic/claude-opus-5.5 (with hyphenated CLI model & effort clamping and D-139 worker eligibility) and OpenCode Zen pi/deepseek/deepseek-v4.1-flash-free (opencode-zen/deepseek-v4.1-flash-free) into dfc runtime, specreview, and fleet-prod.json while removing legacy Devin seats.",
+  "spec_path": "docs/specs/wave2-a0-providers-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2-A0-01",
+      "title": "W2-A0-01: Add agy/claude-opus-5.5 and pi/deepseek-v4.1-flash-free seats, D-139 worker eligibility, and CLI model/effort mapping",
+      "dod": "Per docs/specs/wave2-a0-providers-spec.md (W2-A0-01): (1) Add {agy, anthropic, claude-opus-5.5} and {pi, deepseek, deepseek-v4.1-flash-free} to pool in v3/internal/runtime/policy.go and allow anthropic in Eligible('worker') per D-139 (keeping gemini-4-hydrogen disallowed and teamlead unchanged), updating v3/internal/engine/enqueue_test.go:548-550 to reflect D-139 worker eligibility for claude-opus-5.5 while keeping gemini-4-hydrogen rejected; (2) Export AgyCLIModel (claude-opus-5.5 -> claude-opus-5-5) and AgyCLIEffort (clamp xhigh/persistent -> high for claude-opus-5.5) in v3/internal/runtime/persist.go and wire them into buildAgyInteractiveArgv and buildAgyHeadlessPersistArgv; (3) Export PiModelSpec (deepseek-v4.1-flash-free -> opencode-zen/deepseek-v4.1-flash-free, else Family/Model) in v3/internal/runtime/cli.go and wire it into cli.go (case 'pi') and persist.go Pi argv builders; (4) Wire runtime.AgyCLIModel, runtime.AgyCLIEffort, and runtime.PiModelSpec into v3/internal/specreview/sandbox.go BuildSandboxArgv; (5) Add unit tests in v3/internal/runtime/persist_test.go and v3/internal/specreview/specreview_test.go covering both new seats, eligibility, CLI argv mapping, and sandbox argv; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./internal/specreview/... ./internal/engine/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/runtime/policy.go",
+        "v3/internal/runtime/persist.go",
+        "v3/internal/runtime/cli.go",
+        "v3/internal/specreview/sandbox.go",
+        "v3/internal/runtime/persist_test.go",
+        "v3/internal/specreview/specreview_test.go",
+        "v3/internal/engine/enqueue_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2-A0-02",
+      "title": "W2-A0-02: Replace legacy Devin seats with agy/claude-opus-5.5 and pi/deepseek-v4.1-flash-free reserve in fleet-prod.json",
+      "dod": "Per docs/specs/wave2-a0-providers-spec.md (W2-A0-02): (1) Update v3/ops/cutover/fleet-prod.json replacing both devin seats with {provider:'agy',family:'anthropic',model:'claude-opus-5.5'} (after gemini-4-neon and gpt-6.3-astra) and {provider:'pi',family:'deepseek',model:'deepseek-v4.1-flash-free'}, setting role_providers.arbiter=['agy','pi','codex'] while keeping teamlead=['agy'], worker=['codex','agy'], critic=['codex','agy'], spec_review=['codex','agy']; (2) Update v3/cmd/df3/portfolio_test.go asserting the 4 seats, zero devin entries, and updated arbiter pool; (3) Verify bash v3/ops/cutover/generate-fleet.sh --validate-only && cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/cmd/df3/portfolio_test.go"
+      ],
+      "depends_on": [
+        "W2-A0-01"
+      ],
+      "priority": 2,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    }
+  ]
+}
