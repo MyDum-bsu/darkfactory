@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -307,6 +308,25 @@ func (x *Tx) Put(value any) {
 		x.typ = "book.Sample"
 	}
 }
+
+var beforeOpenExistingSQLite func(path string)
+
+func ensureBookObjects(db *sql.DB) error {
+	if _, e := db.Exec(`CREATE INDEX IF NOT EXISTS wake ON book_events(seq) WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery');
+ CREATE TRIGGER IF NOT EXISTS sequential BEFORE INSERT ON book_events WHEN NEW.seq != COALESCE((SELECT max(seq)+1 FROM book_events),1) OR NEW.ts<=COALESCE((SELECT max(ts) FROM book_events),0) OR NEW.sha256_prev!=COALESCE((SELECT sha256 FROM book_events ORDER BY seq DESC LIMIT 1),'') BEGIN SELECT RAISE(ABORT,'non-sequential'); END;
+ CREATE TRIGGER IF NOT EXISTS immutable BEFORE UPDATE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+ CREATE TRIGGER IF NOT EXISTS permanent BEFORE DELETE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;`); e != nil {
+		return e
+	}
+	for view, key := range map[string]string{"runs": "Runs", "check_files": "Checks", "machine_samples": "Samples", "queue_snapshots": "Queues"} {
+		if _, e := db.Exec(fmt.Sprintf(`CREATE VIEW IF NOT EXISTS %s AS SELECT seq,ts,j.key AS id,j.value AS fact FROM book_events,json_each(CAST(payload_json AS TEXT),'$.%s') j`, view, key)); e != nil {
+			return e
+		}
+	}
+	_, e := db.Exec(`CREATE VIEW IF NOT EXISTS queue_deviations AS SELECT * FROM queue_snapshots WHERE fact->>'Chosen' != fact->>'Expected'`)
+	return e
+}
+
 func Open(path string) (*Book, error) {
 	abs, e := filepath.Abs(path)
 	if e != nil {
@@ -334,23 +354,89 @@ func Open(path string) (*Book, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	_, e = db.Exec(`CREATE TABLE IF NOT EXISTS book_events(seq INTEGER PRIMARY KEY,ts INTEGER NOT NULL UNIQUE,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,event_kind TEXT NOT NULL,payload_json BLOB NOT NULL,sha256_prev TEXT NOT NULL,sha256 TEXT NOT NULL);
- CREATE INDEX IF NOT EXISTS wake ON book_events(seq) WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery');
- CREATE TRIGGER IF NOT EXISTS sequential BEFORE INSERT ON book_events WHEN NEW.seq != COALESCE((SELECT max(seq)+1 FROM book_events),1) OR NEW.ts<=COALESCE((SELECT max(ts) FROM book_events),0) OR NEW.sha256_prev!=COALESCE((SELECT sha256 FROM book_events ORDER BY seq DESC LIMIT 1),'') BEGIN SELECT RAISE(ABORT,'non-sequential'); END;
- CREATE TRIGGER IF NOT EXISTS immutable BEFORE UPDATE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
- CREATE TRIGGER IF NOT EXISTS permanent BEFORE DELETE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;`)
+	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS book_events(seq INTEGER PRIMARY KEY,ts INTEGER NOT NULL UNIQUE,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,event_kind TEXT NOT NULL,payload_json BLOB NOT NULL,sha256_prev TEXT NOT NULL,sha256 TEXT NOT NULL);`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureBookObjects(db); e != nil {
+		db.Close()
+		return nil, e
+	}
+	return &Book{db: db}, nil
+}
+
+// OpenExisting opens an already initialized Book read-write without ever
+// creating its parent directory, database file, or book_events table.
+func OpenExisting(path string) (*Book, error) {
+	if path == "" {
+		return nil, errors.New("existing book database required")
+	}
+	abs, e := filepath.Abs(path)
+	if e != nil {
+		return nil, e
+	}
+	dir := filepath.Dir(abs)
+	info, e := os.Lstat(dir)
+	if e != nil {
+		return nil, fmt.Errorf("private book directory required: %w", e)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
+		return nil, errors.New("private book directory required")
+	}
+	fi, e := os.Lstat(abs)
+	if e != nil {
+		return nil, fmt.Errorf("existing book database required: %w", e)
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
+		return nil, errors.New("unsafe database")
+	}
+	f, e := os.OpenFile(abs, os.O_RDWR, 0)
+	if e != nil {
+		return nil, e
+	}
+	fstat, statErr := f.Stat()
+	f.Close()
+	if statErr != nil || !os.SameFile(fi, fstat) || !fstat.Mode().IsRegular() || fstat.Mode().Perm() != 0600 {
+		return nil, errors.New("unsafe database")
+	}
+	if fstat.Size() == 0 {
+		return nil, errors.New("uninitialized book database")
+	}
+	if hook := beforeOpenExistingSQLite; hook != nil {
+		hook(abs)
+	}
+	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)"}
+	db, e := sql.Open("sqlite", uri.String())
+	if e != nil {
+		return nil, e
+	}
+	db.SetMaxOpenConns(1)
+	var table string
+	if e = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='book_events'`).Scan(&table); e != nil {
+		db.Close()
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil, errors.New("uninitialized book database")
+		}
+		return nil, e
+	}
+	rows, e := db.Query(`SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events LIMIT 0`)
 	if e != nil {
 		db.Close()
 		return nil, e
 	}
-	for view, key := range map[string]string{"runs": "Runs", "check_files": "Checks", "machine_samples": "Samples", "queue_snapshots": "Queues"} {
-		if _, e = db.Exec(fmt.Sprintf(`CREATE VIEW IF NOT EXISTS %s AS SELECT seq,ts,j.key AS id,j.value AS fact FROM book_events,json_each(CAST(payload_json AS TEXT),'$.%s') j`, view, key)); e != nil {
+	rows.Close()
+	var mode string
+	if e = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if !strings.EqualFold(mode, "wal") {
+		if _, e = db.Exec(`PRAGMA journal_mode=WAL`); e != nil {
 			db.Close()
 			return nil, e
 		}
 	}
-	_, e = db.Exec(`CREATE VIEW IF NOT EXISTS queue_deviations AS SELECT * FROM queue_snapshots WHERE fact->>'Chosen' != fact->>'Expected'`)
-	if e != nil {
+	if e = ensureBookObjects(db); e != nil {
 		db.Close()
 		return nil, e
 	}

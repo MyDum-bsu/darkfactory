@@ -3,10 +3,13 @@ package book
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"df3/internal/notify"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -619,4 +622,316 @@ func TestEventsSince64KiBEventBoundaryPagination(t *testing.T) {
 			t.Fatalf("event[%d] mismatch: got (%s, %s), want (%s, %s)", i, ev.Cursor, ev.Task, wantCur, wantTask)
 		}
 	}
+}
+
+func TestOpenExisting(t *testing.T) {
+	assertDirEntries := func(t *testing.T, dir string, want ...string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, err)
+		}
+		got := make([]string, 0, len(entries))
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if len(want) == 0 {
+			want = []string{}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("dir %s entries = %v, want %v", dir, got, want)
+		}
+	}
+
+	t.Run("opens_initialized_book_rw_and_preserves_chain", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "store")
+		path := filepath.Join(dir, "book.db")
+		b, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := b.Change(1000, "seed", func(x *Tx) error {
+			x.Put(Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2})
+			return nil
+		}); err != nil {
+			b.Close()
+			t.Fatalf("seed Change: %v", err)
+		}
+		b.Close()
+
+		b2, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting: %v", err)
+		}
+		defer b2.Close()
+
+		s, err := b2.View(0)
+		if err != nil {
+			t.Fatalf("View: %v", err)
+		}
+		if s.Seq != 1 || s.Projects["darkfactory"].Name != "Darkfactory" {
+			t.Fatalf("unexpected initial state: seq=%d projects=%+v", s.Seq, s.Projects)
+		}
+		if err := b2.Change(2000, "intake", func(x *Tx) error {
+			x.Put(Request{ID: "R1", Project: "darkfactory", Title: "After OpenExisting", Status: "intake"})
+			return nil
+		}); err != nil {
+			t.Fatalf("Change via OpenExisting: %v", err)
+		}
+		s2, err := b2.View(0)
+		if err != nil {
+			t.Fatalf("View after write: %v", err)
+		}
+		if s2.Seq != 2 || s2.Requests["R1"].Title != "After OpenExisting" {
+			t.Fatalf("unexpected state after write: seq=%d reqs=%+v", s2.Seq, s2.Requests)
+		}
+		var mode string
+		if err := b2.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+			t.Fatalf("PRAGMA journal_mode: %v", err)
+		}
+		if !strings.EqualFold(mode, "wal") {
+			t.Fatalf("journal_mode = %q, want wal", mode)
+		}
+	})
+
+	t.Run("missing_parent_dir_creates_nothing", func(t *testing.T) {
+		root := t.TempDir()
+		missingDir := filepath.Join(root, "df-live")
+		path := filepath.Join(missingDir, "nested", "book.db")
+		b, err := OpenExisting(path)
+		if err == nil {
+			b.Close()
+			t.Fatal("expected error for missing parent dir")
+		}
+		if _, statErr := os.Lstat(missingDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected missing parent dir to remain absent, Lstat err=%v", statErr)
+		}
+	})
+
+	t.Run("missing_file_in_0700_dir_creates_nothing", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "book.db")
+		b, err := OpenExisting(path)
+		if err == nil {
+			b.Close()
+			t.Fatal("expected error for missing book.db")
+		}
+		assertDirEntries(t, dir)
+	})
+
+	t.Run("removed_right_before_open_creates_nothing", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		path := filepath.Join(dir, "book.db")
+		b, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Close()
+		for _, p := range []string{path, path + "-wal", path + "-shm"} {
+			_ = os.Remove(p)
+		}
+		b2, err := OpenExisting(path)
+		if err == nil {
+			b2.Close()
+			t.Fatal("expected error after book.db removal")
+		}
+		assertDirEntries(t, dir)
+	})
+
+	t.Run("pre_open_sqlite_disappearance_race_creates_nothing", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		path := filepath.Join(dir, "book.db")
+		b, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Close()
+
+		hookCalled := false
+		t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+		beforeOpenExistingSQLite = func(abs string) {
+			hookCalled = true
+			for _, p := range []string{abs, abs + "-wal", abs + "-shm"} {
+				_ = os.Remove(p)
+			}
+		}
+
+		b2, err := OpenExisting(path)
+		if err == nil {
+			b2.Close()
+			t.Fatal("expected error when book.db disappears before SQLite open")
+		}
+		if !hookCalled {
+			t.Fatal("expected pre-SQLite disappearance hook to run")
+		}
+		assertDirEntries(t, dir)
+	})
+
+	t.Run("rejects_empty_file_without_initializing", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "book.db")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		b, err := OpenExisting(path)
+		if err == nil {
+			b.Close()
+			t.Fatal("expected error for empty 0-byte file")
+		}
+		fi, statErr := os.Lstat(path)
+		if statErr != nil {
+			t.Fatalf("Lstat(%s): %v", path, statErr)
+		}
+		if fi.Size() != 0 {
+			t.Fatalf("empty file was mutated to size %d", fi.Size())
+		}
+		assertDirEntries(t, dir, "book.db")
+	})
+
+	t.Run("rejects_uninitialized_sqlite_without_book_events", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "book.db")
+		uri := url.URL{Scheme: "file", Path: path}
+		rawDB, err := sql.Open("sqlite", uri.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(`CREATE TABLE other(id INTEGER PRIMARY KEY)`); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		rawDB.Close()
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		b, err := OpenExisting(path)
+		if err == nil {
+			b.Close()
+			t.Fatal("expected error for SQLite DB lacking book_events")
+		}
+		assertDirEntries(t, dir, "book.db")
+	})
+
+	t.Run("rejects_bogus_book_events_schema_without_sidecars", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "book.db")
+		uri := url.URL{Scheme: "file", Path: path}
+		rawDB, err := sql.Open("sqlite", uri.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(`CREATE TABLE book_events(id INTEGER PRIMARY KEY)`); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		rawDB.Close()
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		b, err := OpenExisting(path)
+		if err == nil {
+			b.Close()
+			t.Fatal("expected error for book_events table with invalid schema")
+		}
+		assertDirEntries(t, dir, "book.db")
+	})
+
+	t.Run("rejects_non_sqlite_garbage_file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "book.db")
+		const garbage = "not a sqlite database\n"
+		if err := os.WriteFile(path, []byte(garbage), 0600); err != nil {
+			t.Fatal(err)
+		}
+		b, err := OpenExisting(path)
+		if err == nil {
+			b.Close()
+			t.Fatal("expected error for non-SQLite file")
+		}
+		got, readErr := os.ReadFile(path)
+		if readErr != nil || string(got) != garbage {
+			t.Fatalf("garbage file modified: got=%q err=%v", string(got), readErr)
+		}
+		assertDirEntries(t, dir, "book.db")
+	})
+
+	t.Run("rejects_unsafe_modes_and_symlinks", func(t *testing.T) {
+		root := t.TempDir()
+		validDir := filepath.Join(root, "valid")
+		validPath := filepath.Join(validDir, "book.db")
+		b, err := Open(validPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Close()
+
+		// Symlinked file inside 0700 dir.
+		linkDir := filepath.Join(root, "link-file-dir")
+		if err := os.Mkdir(linkDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		fileLink := filepath.Join(linkDir, "book.db")
+		if err := os.Symlink(validPath, fileLink); err != nil {
+			t.Fatal(err)
+		}
+		if b2, err := OpenExisting(fileLink); err == nil {
+			b2.Close()
+			t.Fatal("expected error for symlinked book.db")
+		}
+
+		// Symlinked parent directory.
+		dirLink := filepath.Join(root, "link-dir")
+		if err := os.Symlink(validDir, dirLink); err != nil {
+			t.Fatal(err)
+		}
+		if b2, err := OpenExisting(filepath.Join(dirLink, "book.db")); err == nil {
+			b2.Close()
+			t.Fatal("expected error for symlinked parent dir")
+		}
+
+		// Non-0600 file permissions (0644 and 0400).
+		if err := os.Chmod(validPath, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if b2, err := OpenExisting(validPath); err == nil {
+			b2.Close()
+			t.Fatal("expected error for 0644 book.db")
+		}
+		if err := os.Chmod(validPath, 0400); err != nil {
+			t.Fatal(err)
+		}
+		if b2, err := OpenExisting(validPath); err == nil {
+			b2.Close()
+			t.Fatal("expected error for 0400 book.db")
+		}
+		if err := os.Chmod(validPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Non-0700 parent directory permissions (0755).
+		if err := os.Chmod(validDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if b2, err := OpenExisting(validPath); err == nil {
+			b2.Close()
+			t.Fatal("expected error for 0755 parent dir")
+		}
+	})
 }
