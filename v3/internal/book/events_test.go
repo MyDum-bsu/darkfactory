@@ -1069,16 +1069,10 @@ func TestOpenExisting(t *testing.T) {
 				t.Fatal(err)
 			}
 			origBackup := filepath.Join(backupDir, "orig.db")
-			if err := os.Link(path, origBackup); err != nil {
-				t.Fatal(err)
-			}
 
 			otherPath := filepath.Join(root, "other", "book.db")
 			otherBefore := seedInitializedBook(t, otherPath, "other")
 			otherKeep := filepath.Join(backupDir, "other.db")
-			if err := os.Link(otherPath, otherKeep); err != nil {
-				t.Fatal(err)
-			}
 
 			beforeCalled, afterCalled := false, false
 			t.Cleanup(func() {
@@ -1087,12 +1081,20 @@ func TestOpenExisting(t *testing.T) {
 			})
 			beforeOpenExistingSQLite = func(abs string) {
 				beforeCalled = true
+				if err := os.Rename(abs, origBackup); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", abs, origBackup, err)
+					return
+				}
 				if err := os.Rename(otherPath, abs); err != nil {
 					t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
 				}
 			}
 			afterOpenExistingSQLiteOpen = func(abs string) {
 				afterCalled = true
+				if err := os.Rename(abs, otherKeep); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", abs, otherKeep, err)
+					return
+				}
 				if err := os.Rename(origBackup, abs); err != nil {
 					t.Errorf("Rename(%s -> %s): %v", origBackup, abs, err)
 				}
@@ -1134,9 +1136,6 @@ func TestOpenExisting(t *testing.T) {
 				t.Fatal(err)
 			}
 			origBackup := filepath.Join(backupDir, "orig.db")
-			if err := os.Link(path, origBackup); err != nil {
-				t.Fatal(err)
-			}
 
 			otherPath := filepath.Join(root, "other", "book.db")
 			otherBefore := seedInitializedBook(t, otherPath, "other")
@@ -1144,9 +1143,6 @@ func TestOpenExisting(t *testing.T) {
 				t.Fatal(err)
 			}
 			otherKeep := filepath.Join(backupDir, "other.db")
-			if err := os.Link(otherPath, otherKeep); err != nil {
-				t.Fatal(err)
-			}
 
 			var (
 				beforeDone, afterDone atomic.Bool
@@ -1175,12 +1171,20 @@ func TestOpenExisting(t *testing.T) {
 				if !beforeDone.CompareAndSwap(false, true) {
 					return
 				}
+				if err := os.Rename(abs, origBackup); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", abs, origBackup, err)
+					return
+				}
 				if err := os.Rename(otherPath, abs); err != nil {
 					t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
 				}
 			}
 			afterOpenExistingSQLiteOpen = func(abs string) {
 				if !afterDone.CompareAndSwap(false, true) {
+					return
+				}
+				if err := os.Rename(abs, otherKeep); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", abs, otherKeep, err)
 					return
 				}
 				if err := os.Rename(origBackup, abs); err != nil {
@@ -1266,9 +1270,6 @@ func TestOpenExisting(t *testing.T) {
 				t.Fatal(err)
 			}
 			origBackup := filepath.Join(backupDir, "orig.db")
-			if err := os.Link(path, origBackup); err != nil {
-				t.Fatal(err)
-			}
 
 			// Create a byte-for-byte identical copy on a distinct inode with 0644 mode.
 			otherDir := filepath.Join(root, "other")
@@ -1280,9 +1281,6 @@ func TestOpenExisting(t *testing.T) {
 				t.Fatal(err)
 			}
 			otherKeep := filepath.Join(backupDir, "other-copy.db")
-			if err := os.Link(otherPath, otherKeep); err != nil {
-				t.Fatal(err)
-			}
 
 			// Keep a pre-existing valid OpenExisting handle on orig AND a pre-existing
 			// SQLite connection on other so both inodes already exist in /proc/self/fd.
@@ -1292,7 +1290,7 @@ func TestOpenExisting(t *testing.T) {
 			}
 			defer existingOrig.Close()
 
-			otherURI := url.URL{Scheme: "file", Path: otherKeep, RawQuery: "mode=ro"}
+			otherURI := url.URL{Scheme: "file", Path: otherPath, RawQuery: "mode=ro"}
 			otherDB, err := sql.Open("sqlite", otherURI.String())
 			if err != nil {
 				t.Fatalf("sql.Open(other): %v", err)
@@ -1311,12 +1309,20 @@ func TestOpenExisting(t *testing.T) {
 				if !beforeDone.CompareAndSwap(false, true) {
 					return
 				}
+				if err := os.Rename(abs, origBackup); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", abs, origBackup, err)
+					return
+				}
 				if err := os.Rename(otherPath, abs); err != nil {
 					t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
 				}
 			}
 			afterOpenExistingSQLiteOpen = func(abs string) {
 				if !afterDone.CompareAndSwap(false, true) {
+					return
+				}
+				if err := os.Rename(abs, otherKeep); err != nil {
+					t.Errorf("Rename(%s -> %s): %v", abs, otherKeep, err)
 					return
 				}
 				if err := os.Rename(origBackup, abs); err != nil {
@@ -1762,6 +1768,170 @@ func TestOpenExisting(t *testing.T) {
 			b2.Close()
 			t.Fatal("expected error for 0755 parent dir")
 		}
+	})
+
+	t.Run("rejects_hard_linked_database_on_open_race_and_reconnect", func(t *testing.T) {
+		t.Run("hard_link_before_open", func(t *testing.T) {
+			root := t.TempDir()
+			primaryDir := filepath.Join(root, "primary")
+			primaryPath := filepath.Join(primaryDir, "book.db")
+			before := seedInitializedBook(t, primaryPath, "orig")
+
+			altDir := filepath.Join(root, "alternate")
+			if err := os.Mkdir(altDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			altPath := filepath.Join(altDir, "book.db")
+			if err := os.Link(primaryPath, altPath); err != nil {
+				t.Fatal(err)
+			}
+
+			if b, err := OpenExisting(altPath); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to reject hard-linked alias")
+			}
+			if b, err := OpenExisting(primaryPath); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to reject multiply-linked primary path")
+			}
+			assertDirEntries(t, altDir, "book.db")
+			assertDirEntries(t, primaryDir, "book.db")
+			after, err := os.ReadFile(primaryPath)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("primary book.db mutated during rejected hard-link opens: err=%v", err)
+			}
+
+			if err := os.Remove(altPath); err != nil {
+				t.Fatal(err)
+			}
+			b, err := OpenExisting(primaryPath)
+			if err != nil {
+				t.Fatalf("OpenExisting after removing hard link: %v", err)
+			}
+			b.Close()
+		})
+
+		t.Run("hard_link_before_sqlite_open_race", func(t *testing.T) {
+			root := t.TempDir()
+			primaryDir := filepath.Join(root, "primary")
+			primaryPath := filepath.Join(primaryDir, "book.db")
+			before := seedInitializedBook(t, primaryPath, "orig")
+
+			altDir := filepath.Join(root, "alternate")
+			if err := os.Mkdir(altDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			altPath := filepath.Join(altDir, "book.db")
+
+			hookCalled := false
+			t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+			beforeOpenExistingSQLite = func(abs string) {
+				hookCalled = true
+				if err := os.Link(abs, altPath); err != nil {
+					t.Errorf("Link(%s -> %s): %v", abs, altPath, err)
+				}
+			}
+
+			if b, err := OpenExisting(primaryPath); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when hard link appears before SQLite open")
+			}
+			if !hookCalled {
+				t.Fatal("expected pre-SQLite hard-link hook to run")
+			}
+			assertDirEntries(t, primaryDir, "book.db")
+			assertDirEntries(t, altDir, "book.db")
+			after, err := os.ReadFile(primaryPath)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("book.db mutated during pre-SQLite hard-link race: err=%v", err)
+			}
+		})
+
+		t.Run("hard_link_after_sqlite_open_race", func(t *testing.T) {
+			root := t.TempDir()
+			primaryDir := filepath.Join(root, "primary")
+			primaryPath := filepath.Join(primaryDir, "book.db")
+			before := seedInitializedBook(t, primaryPath, "orig")
+
+			altDir := filepath.Join(root, "alternate")
+			if err := os.Mkdir(altDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			altPath := filepath.Join(altDir, "book.db")
+
+			hookCalled := false
+			t.Cleanup(func() { afterOpenExistingSQLiteOpen = nil })
+			afterOpenExistingSQLiteOpen = func(abs string) {
+				hookCalled = true
+				if err := os.Link(abs, altPath); err != nil {
+					t.Errorf("Link(%s -> %s): %v", abs, altPath, err)
+				}
+			}
+
+			if b, err := OpenExisting(primaryPath); err == nil {
+				b.Close()
+				t.Fatal("expected OpenExisting to fail closed when hard link appears after SQLite open")
+			}
+			if !hookCalled {
+				t.Fatal("expected post-SQLite hard-link hook to run")
+			}
+			assertDirEntries(t, primaryDir, "book.db")
+			assertDirEntries(t, altDir, "book.db")
+			after, err := os.ReadFile(primaryPath)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("book.db mutated during post-SQLite hard-link race: err=%v", err)
+			}
+		})
+
+		t.Run("hard_link_before_reconnect_fails_closed", func(t *testing.T) {
+			root := t.TempDir()
+			primaryDir := filepath.Join(root, "primary")
+			primaryPath := filepath.Join(primaryDir, "book.db")
+			seedInitializedBook(t, primaryPath, "orig")
+
+			altDir := filepath.Join(root, "alternate")
+			if err := os.Mkdir(altDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			altPath := filepath.Join(altDir, "book.db")
+
+			b, err := OpenExisting(primaryPath)
+			if err != nil {
+				t.Fatalf("OpenExisting: %v", err)
+			}
+			defer b.Close()
+
+			if st, err := b.View(0); err != nil || st.Seq != 1 {
+				t.Fatalf("initial View: seq=%d err=%v", st.Seq, err)
+			}
+
+			if err := os.Link(primaryPath, altPath); err != nil {
+				t.Fatal(err)
+			}
+
+			b.db.SetConnMaxLifetime(time.Nanosecond)
+			time.Sleep(2 * time.Millisecond)
+
+			if _, err := b.View(0); err == nil {
+				t.Fatal("expected reconnect View to fail closed while book.db has multiple hard links")
+			}
+			if err := b.Change(2000, "after-hardlink", func(x *Tx) error {
+				x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+				return nil
+			}); err == nil {
+				t.Fatal("expected reconnect Change to fail closed while book.db has multiple hard links")
+			}
+			assertDirEntries(t, altDir, "book.db")
+
+			if err := os.Remove(altPath); err != nil {
+				t.Fatal(err)
+			}
+			b.db.SetConnMaxLifetime(0)
+			st, err := b.View(0)
+			if err != nil || st.Seq != 1 {
+				t.Fatalf("View after removing hard link: seq=%d err=%v", st.Seq, err)
+			}
+		})
 	})
 }
 
@@ -2338,6 +2508,166 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		if st.Seq != nextSeq {
 			t.Fatalf("final seq = %d, want %d", st.Seq, nextSeq)
 		}
+	case "hard_link_alias_open_existing_fails_closed":
+		b, err := OpenExisting(path)
+		if err == nil {
+			_ = b.Change(2000, "divergent", func(x *Tx) error {
+				x.Put(Project{ID: "divergent", Name: "divergent", Rank: 1, Slots: 1})
+				return nil
+			})
+			b.Close()
+			t.Fatalf("OpenExisting unexpectedly succeeded on hard-linked alias %s", path)
+		}
+		entries, err := os.ReadDir(filepath.Dir(path))
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", filepath.Dir(path), err)
+		}
+		got := make([]string, 0, len(entries))
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if !reflect.DeepEqual(got, []string{filepath.Base(path)}) {
+			t.Fatalf("alias dir entries = %v, want [%s]", got, filepath.Base(path))
+		}
+	case "hard_link_alias_cross_process_suite":
+		wantOFD := os.Getenv("DF_BOOK_DURABILITY_EXPECT_OFD") == "1"
+		if sqlite.OFDLockingEnabled() != wantOFD {
+			t.Fatalf("OFDLockingEnabled() = %v, want %v", sqlite.OFDLockingEnabled(), wantOFD)
+		}
+		runChild := func(subMode, targetPath string, expect int) {
+			t.Helper()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+			cmd.Env = append(os.Environ(),
+				"DF_BOOK_DURABILITY_HELPER="+subMode,
+				"DF_BOOK_DURABILITY_PATH="+targetPath,
+				"DF_BOOK_DURABILITY_EXPECT="+strconv.Itoa(expect),
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("child helper %s failed: %v\n%s", subMode, err, string(out))
+			}
+		}
+
+		// Initialize and close Book in primary/book.db.
+		initBook, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(init): %v", err)
+		}
+		initBook.Close()
+
+		// Process A opens primary/book.db via OpenExisting, commits event 1, and stays open.
+		a, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting(primary): %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("expected live primary -wal after ev1: %v", err)
+		}
+
+		// Open a second handle while Nlink == 1 so we can also verify reconnect fails closed
+		// once the hard link appears.
+		reconn, err := OpenExisting(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("OpenExisting(reconn): %v", err)
+		}
+
+		// Hard-link primary/book.db into another 0700 directory as alternate/book.db.
+		altDir := filepath.Join(filepath.Dir(filepath.Dir(path)), "alternate")
+		if err := os.Mkdir(altDir, 0700); err != nil {
+			reconn.Close()
+			a.Close()
+			t.Fatalf("Mkdir(%s): %v", altDir, err)
+		}
+		altPath := filepath.Join(altDir, "book.db")
+		if err := os.Link(path, altPath); err != nil {
+			reconn.Close()
+			a.Close()
+			t.Fatalf("Link(%s -> %s): %v", path, altPath, err)
+		}
+
+		// Process B attempts OpenExisting on alternate/book.db: must fail closed and
+		// never accept a divergent seq=1 write or create sidecars in alternate/.
+		runChild("hard_link_alias_open_existing_fails_closed", altPath, 0)
+
+		// In-process OpenExisting on either alias or primary and forced reconnect must also
+		// fail closed without dropping Process A's SQLite lock or unlinking primary -wal.
+		if badAlt, err := OpenExisting(altPath); err == nil {
+			badAlt.Close()
+			reconn.Close()
+			a.Close()
+			t.Fatal("in-process OpenExisting unexpectedly succeeded on hard-linked alias")
+		}
+		if badPrimary, err := OpenExisting(path); err == nil {
+			badPrimary.Close()
+			reconn.Close()
+			a.Close()
+			t.Fatal("in-process OpenExisting unexpectedly succeeded on multiply-linked primary")
+		}
+		reconn.db.SetConnMaxLifetime(time.Nanosecond)
+		time.Sleep(2 * time.Millisecond)
+		if _, err := reconn.View(0); err == nil {
+			reconn.Close()
+			a.Close()
+			t.Fatal("reconnect View unexpectedly succeeded while primary was multiply linked")
+		}
+		reconn.Close()
+
+		// External reader on primary must observe Process A's lock intact and event 1 live.
+		runChild("sqlite_read_close", path, 1)
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("primary -wal lost after rejected hard-link opens: %v", err)
+		}
+
+		// Process A commits event 2 and closes cleanly.
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2: %v", err)
+		}
+		a.Close()
+
+		// While the hard link remains, reopening primary via OpenExisting must still fail closed.
+		if stillBad, err := OpenExisting(path); err == nil {
+			stillBad.Close()
+			t.Fatal("OpenExisting(primary) unexpectedly succeeded while alias still existed")
+		}
+
+		// After removing the alias, reopening primary succeeds with the exact intact event chain.
+		if err := os.Remove(altPath); err != nil {
+			t.Fatalf("Remove(%s): %v", altPath, err)
+		}
+		verifyBook, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("final OpenExisting(primary): %v", err)
+		}
+		st, err := verifyBook.View(0)
+		verifyBook.Close()
+		if err != nil {
+			t.Fatalf("final View: %v", err)
+		}
+		if st.Seq != 2 || st.Projects["p1"].ID != "p1" || st.Projects["p2"].ID != "p2" || st.Projects["divergent"].ID != "" {
+			t.Fatalf("unexpected final state after hard-link alias rejection: seq=%d projects=%+v", st.Seq, st.Projects)
+		}
+
+		bookFDState.mu.Lock()
+		remDef := len(bookFDState.deferred)
+		remPins := len(bookFDState.pins)
+		remAct := len(bookFDState.active)
+		bookFDState.mu.Unlock()
+		if remDef != 0 || remPins != 0 || remAct != 0 {
+			t.Fatalf("expected clean bookFDState drain, got deferred=%d pins=%d active=%d", remDef, remPins, remAct)
+		}
 	default:
 		t.Fatalf("unknown DF_BOOK_DURABILITY_HELPER=%q", mode)
 	}
@@ -2749,6 +3079,35 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		bookFDState.mu.Unlock()
 		if deferredCount != 0 {
 			t.Fatalf("expected deferred pinned FDs to drain after manual POSIX lock cleared, got %d", deferredCount)
+		}
+	})
+
+	t.Run("hard_link_alias_cannot_accept_divergent_write_cross_process", func(t *testing.T) {
+		for _, ofdMode := range []string{"1", "0"} {
+			t.Run("ofd_"+ofdMode, func(t *testing.T) {
+				if ofdMode == "1" && !sqlite.OFDLockingEnabled() {
+					t.Skip("OFD locking not enabled on this platform/environment")
+				}
+				primaryPath := filepath.Join(t.TempDir(), "primary", "book.db")
+				cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+				env := make([]string, 0, len(os.Environ())+4)
+				for _, kv := range os.Environ() {
+					if strings.HasPrefix(kv, "MODERNC_SQLITE_OFD_LOCK=") {
+						continue
+					}
+					env = append(env, kv)
+				}
+				cmd.Env = append(env,
+					"MODERNC_SQLITE_OFD_LOCK="+ofdMode,
+					"DF_BOOK_DURABILITY_HELPER=hard_link_alias_cross_process_suite",
+					"DF_BOOK_DURABILITY_PATH="+primaryPath,
+					"DF_BOOK_DURABILITY_EXPECT_OFD="+ofdMode,
+				)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("hard_link_alias_cross_process_suite (ofd=%s) failed: %v\n%s", ofdMode, err, string(out))
+				}
+			})
 		}
 	})
 }

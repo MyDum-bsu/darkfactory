@@ -547,7 +547,7 @@ func retirePinnedBookFileLocked(f *os.File, id fileIdentity, allowPromote bool) 
 				(fileIdentity{dev: uint64(fst.Dev), ino: uint64(fst.Ino)}) == id &&
 				fst.Mode&unix.S_IFMT == unix.S_IFREG &&
 				fst.Mode&0o7777 == 0o600 &&
-				fst.Nlink > 0 {
+				fst.Nlink == 1 {
 				bookFDState.pins[id] = &reusableBookPin{
 					file: f,
 					fd:   fd,
@@ -602,7 +602,7 @@ func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIde
 	if fst.Size <= 0 {
 		return failWithFile(errors.New("uninitialized book database"))
 	}
-	if fst.Nlink == 0 || fileID != lstatID || (wantFile != nil && fileID != *wantFile) {
+	if fst.Nlink != 1 || fileID != lstatID || (wantFile != nil && fileID != *wantFile) {
 		return failWithFile(errors.New("unsafe database"))
 	}
 	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
@@ -647,7 +647,7 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 	validForPin := fileID == lstatID &&
 		fst.Mode&unix.S_IFMT == unix.S_IFREG &&
 		fst.Mode&0o7777 == 0o600 &&
-		fst.Nlink > 0 &&
+		fst.Nlink == 1 &&
 		fcntlErr == nil &&
 		flags&unix.O_ACCMODE == unix.O_RDWR
 
@@ -749,7 +749,7 @@ func acquirePinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdent
 				return nil, errors.New("uninitialized book database")
 			}
 			gotID := fileIdentity{dev: uint64(fst.Dev), ino: uint64(fst.Ino)}
-			if fst.Nlink == 0 || gotID != lstatID || (wantFile != nil && gotID != *wantFile) {
+			if fst.Nlink != 1 || gotID != lstatID || (wantFile != nil && gotID != *wantFile) {
 				h.retire()
 				return nil, errors.New("unsafe database")
 			}
@@ -795,6 +795,17 @@ func fileIdentityFromInfo(fi os.FileInfo) (fileIdentity, bool) {
 	return fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
 }
 
+func fileNlinkFromInfo(fi os.FileInfo) (uint64, bool) {
+	if fi == nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, false
+	}
+	return uint64(st.Nlink), true
+}
+
 func validateExistingDirPath(dir string, want *fileIdentity) (fileIdentity, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -818,11 +829,12 @@ func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, err
 	if fi.Mode() != 0600 {
 		return fileIdentity{}, errors.New("unsafe database")
 	}
-	if fi.Size() == 0 {
+	if fi.Size() <= 0 {
 		return fileIdentity{}, errors.New("uninitialized book database")
 	}
 	id, ok := fileIdentityFromInfo(fi)
-	if !ok || (want != nil && id != *want) {
+	nlink, nlinkOK := fileNlinkFromInfo(fi)
+	if !ok || !nlinkOK || nlink != 1 || (want != nil && id != *want) {
 		return fileIdentity{}, errors.New("unsafe database")
 	}
 	return id, nil
@@ -858,23 +870,10 @@ func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *o
 		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
 	}
 
-	fi, err := os.Lstat(abs)
+	lstatID, err := validateExistingFilePath(abs, wantFile)
 	if err != nil {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
-	}
-	if fi.Mode() != 0600 {
-		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
-	}
-	if fi.Size() == 0 {
-		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("uninitialized book database")
-	}
-	lstatID, ok := fileIdentityFromInfo(fi)
-	if !ok || (wantFile != nil && lstatID != *wantFile) {
-		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+		return nil, nil, fileIdentity{}, fileIdentity{}, err
 	}
 
 	pinned, err = acquirePinnedBookFile(abs, lstatID, wantFile)
@@ -899,7 +898,7 @@ func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *o
 	if st.Size <= 0 {
 		return failWithFile(errors.New("uninitialized book database"))
 	}
-	if st.Nlink == 0 || (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != fileID {
+	if st.Nlink != 1 || (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != fileID {
 		return failWithFile(errors.New("unsafe database"))
 	}
 	if _, err := validateExistingDirPath(dir, &dirID); err != nil {
@@ -922,7 +921,7 @@ func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 {
 		return false
 	}
-	if st.Size <= 0 || st.Nlink == 0 {
+	if st.Size <= 0 || st.Nlink != 1 {
 		return false
 	}
 	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
@@ -1116,7 +1115,7 @@ func (c *verifiedExistingConnector) verifyPostOpen(pinnedDir *os.File, pinnedHan
 		if st.Size <= 0 {
 			return errors.New("uninitialized book database")
 		}
-		if st.Nlink == 0 || (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != c.fileID {
+		if st.Nlink != 1 || (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != c.fileID {
 			return errors.New("unsafe database")
 		}
 	}
