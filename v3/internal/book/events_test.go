@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+	sqlite "modernc.org/sqlite"
 )
 
 func openTestEventsBook(t *testing.T) (*Book, string) {
@@ -886,6 +887,176 @@ func TestOpenExisting(t *testing.T) {
 		}
 	})
 
+	t.Run("pre_open_sqlite_unlink_and_recreate_prevents_inode_reuse_and_fails_closed", func(t *testing.T) {
+		root := t.TempDir()
+		attackerPath := filepath.Join(root, "attacker", "book.db")
+		attackerBytes := seedInitializedBook(t, attackerPath, "attacker")
+
+		// Positive control on the same filesystem: without an open FD pinning
+		// the original file, unlink+recreate can immediately reuse the inode.
+		ctrlDir := filepath.Join(root, "ctrl")
+		if err := os.Mkdir(ctrlDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		ctrlPath := filepath.Join(ctrlDir, "book.db")
+		reusedWithoutPin := false
+		for range 20 {
+			if err := os.WriteFile(ctrlPath, attackerBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+			fi1, err := os.Lstat(ctrlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id1, ok1 := fileIdentityFromInfo(fi1)
+			if !ok1 {
+				t.Fatal("failed to read control file identity")
+			}
+			if err := os.Remove(ctrlPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ctrlPath, attackerBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+			fi2, err := os.Lstat(ctrlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id2, ok2 := fileIdentityFromInfo(fi2)
+			if !ok2 {
+				t.Fatal("failed to read recreated control file identity")
+			}
+			_ = os.Remove(ctrlPath)
+			if id1 == id2 {
+				reusedWithoutPin = true
+				break
+			}
+		}
+		t.Logf("unpinned unlink+recreate inode reuse observed on test fs: %v", reusedWithoutPin)
+
+		t.Run("before_sqlite_open", func(t *testing.T) {
+			dir := filepath.Join(root, "df-live-before")
+			path := filepath.Join(dir, "book.db")
+			seedInitializedBook(t, path, "orig")
+
+			origFI, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origID, ok := fileIdentityFromInfo(origFI)
+			if !ok {
+				t.Fatal("failed to read orig file identity")
+			}
+
+			hookCalled := false
+			var recreatedID fileIdentity
+			t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+			beforeOpenExistingSQLite = func(abs string) {
+				hookCalled = true
+				if err := os.Remove(abs); err != nil {
+					t.Errorf("Remove(%s): %v", abs, err)
+					return
+				}
+				if err := os.WriteFile(abs, attackerBytes, 0600); err != nil {
+					t.Errorf("WriteFile(%s): %v", abs, err)
+					return
+				}
+				fi, statErr := os.Lstat(abs)
+				if statErr != nil {
+					t.Errorf("Lstat(%s): %v", abs, statErr)
+					return
+				}
+				id, ok := fileIdentityFromInfo(fi)
+				if !ok {
+					t.Errorf("fileIdentityFromInfo(%s) failed", abs)
+					return
+				}
+				recreatedID = id
+			}
+
+			b2, err := OpenExisting(path)
+			if err == nil {
+				b2.Close()
+				t.Fatal("expected OpenExisting to fail closed when original is unlinked and recreated before SQLite open")
+			}
+			if !hookCalled {
+				t.Fatal("expected pre-SQLite unlink+recreate hook to run")
+			}
+			if recreatedID == origID {
+				t.Fatalf("recreated file reused original inode %+v; OpenExisting failed to pin original file across SQLite open", origID)
+			}
+			assertDirEntries(t, dir, "book.db")
+			afterBytes, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", path, readErr)
+			}
+			if !bytes.Equal(afterBytes, attackerBytes) {
+				t.Fatal("recreated replacement book.db was mutated before failing closed")
+			}
+		})
+
+		t.Run("after_sqlite_open", func(t *testing.T) {
+			dir := filepath.Join(root, "df-live-after")
+			path := filepath.Join(dir, "book.db")
+			seedInitializedBook(t, path, "orig")
+
+			origFI, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origID, ok := fileIdentityFromInfo(origFI)
+			if !ok {
+				t.Fatal("failed to read orig file identity")
+			}
+
+			hookCalled := false
+			var recreatedID fileIdentity
+			t.Cleanup(func() { afterOpenExistingSQLiteOpen = nil })
+			afterOpenExistingSQLiteOpen = func(abs string) {
+				hookCalled = true
+				if err := os.Remove(abs); err != nil {
+					t.Errorf("Remove(%s): %v", abs, err)
+					return
+				}
+				if err := os.WriteFile(abs, attackerBytes, 0600); err != nil {
+					t.Errorf("WriteFile(%s): %v", abs, err)
+					return
+				}
+				fi, statErr := os.Lstat(abs)
+				if statErr != nil {
+					t.Errorf("Lstat(%s): %v", abs, statErr)
+					return
+				}
+				id, ok := fileIdentityFromInfo(fi)
+				if !ok {
+					t.Errorf("fileIdentityFromInfo(%s) failed", abs)
+					return
+				}
+				recreatedID = id
+			}
+
+			b2, err := OpenExisting(path)
+			if err == nil {
+				b2.Close()
+				t.Fatal("expected OpenExisting to fail closed when original is unlinked and recreated after SQLite open")
+			}
+			if !hookCalled {
+				t.Fatal("expected post-SQLite unlink+recreate hook to run")
+			}
+			if recreatedID == origID {
+				t.Fatalf("recreated file reused original inode %+v after SQLite open", origID)
+			}
+			assertDirEntries(t, dir, "book.db")
+			afterBytes, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("ReadFile(%s): %v", path, readErr)
+			}
+			if !bytes.Equal(afterBytes, attackerBytes) {
+				t.Fatal("recreated replacement book.db was mutated before failing closed")
+			}
+		})
+	})
+
 	t.Run("pre_open_sqlite_double_swap_race_fails_closed_without_mutation", func(t *testing.T) {
 		t.Run("basic_double_swap", func(t *testing.T) {
 			root := t.TempDir()
@@ -1280,6 +1451,33 @@ func TestOpenExisting(t *testing.T) {
 			}
 		})
 
+		t.Run("excluded_pinned_fd_rejected", func(t *testing.T) {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fi, err := f.Stat()
+			if err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			id, ok := fileIdentityFromInfo(fi)
+			if !ok {
+				_ = f.Close()
+				t.Fatal("fileIdentityFromInfo failed")
+			}
+			defer retirePinnedBookFile(f, id)
+
+			origProbe := inspectSQLiteConnMainFD
+			t.Cleanup(func() { inspectSQLiteConnMainFD = origProbe })
+			inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+				return int(f.Fd()), false, nil
+			}
+			if err := verifySQLiteConnIdentity(nil, id, int(f.Fd())); err == nil {
+				t.Fatal("expected verifySQLiteConnIdentity to reject FD equal to pinned validation FD")
+			}
+		})
+
 		after, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(after, origBefore) {
 			t.Fatalf("book.db mutated during failed identity checks: err=%v", err)
@@ -1648,6 +1846,156 @@ func TestOpenExistingCrossProcessHelper(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Change(%s): %v", projID, err)
 		}
+	case "probe_lock_range":
+		start, err := strconv.ParseInt(os.Getenv("DF_BOOK_DURABILITY_LOCK_START"), 10, 64)
+		if err != nil {
+			t.Fatalf("parse DF_BOOK_DURABILITY_LOCK_START: %v", err)
+		}
+		length, err := strconv.ParseInt(os.Getenv("DF_BOOK_DURABILITY_LOCK_LEN"), 10, 64)
+		if err != nil {
+			t.Fatalf("parse DF_BOOK_DURABILITY_LOCK_LEN: %v", err)
+		}
+		probeFile, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open probeFile: %v", err)
+		}
+		fl := unix.Flock_t{
+			Type:   unix.F_WRLCK,
+			Whence: 0,
+			Start:  start,
+			Len:    length,
+		}
+		if err := unix.FcntlFlock(probeFile.Fd(), unix.F_GETLK, &fl); err != nil {
+			_ = probeFile.Close()
+			t.Fatalf("F_GETLK: %v", err)
+		}
+		_ = probeFile.Close()
+		if fl.Type == unix.F_UNLCK {
+			t.Fatalf("parent process lost POSIX lock on [%#x,+%d] (F_GETLK returned F_UNLCK)", start, length)
+		}
+	case "posix_mode_durability_suite":
+		if sqlite.OFDLockingEnabled() {
+			t.Fatal("expected OFD locking to be disabled under MODERNC_SQLITE_OFD_LOCK=0")
+		}
+		runChild := func(subMode string, expect int, ts int64, projID string) {
+			t.Helper()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+			cmd.Env = append(os.Environ(),
+				"DF_BOOK_DURABILITY_HELPER="+subMode,
+				"DF_BOOK_DURABILITY_PATH="+path,
+				"DF_BOOK_DURABILITY_EXPECT="+strconv.Itoa(expect),
+				"DF_BOOK_DURABILITY_TS="+strconv.FormatInt(ts, 10),
+				"DF_BOOK_DURABILITY_PROJECT="+projID,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("child helper %s failed: %v\n%s", subMode, err, string(out))
+			}
+		}
+
+		a, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting(a): %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		b, err := OpenExisting(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("OpenExisting(b): %v", err)
+		}
+		if st, err := b.View(0); err != nil || st.Seq != 1 {
+			b.Close()
+			a.Close()
+			t.Fatalf("b.View: seq=%d err=%v", st.Seq, err)
+		}
+		b.Close()
+
+		b2, err := Open(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("Open(b2): %v", err)
+		}
+		if st, err := b2.View(0); err != nil || st.Seq != 1 {
+			b2.Close()
+			a.Close()
+			t.Fatalf("b2.View: seq=%d err=%v", st.Seq, err)
+		}
+		b2.Close()
+
+		b3, err := OpenExisting(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("OpenExisting(b3): %v", err)
+		}
+		b3.db.SetConnMaxLifetime(time.Nanosecond)
+		time.Sleep(2 * time.Millisecond)
+		if st, err := b3.View(0); err != nil || st.Seq != 1 {
+			b3.Close()
+			a.Close()
+			t.Fatalf("b3.View after reconnect: seq=%d err=%v", st.Seq, err)
+		}
+		b3.Close()
+
+		origProbe := inspectSQLiteConnMainFD
+		inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+			return -1, false, errors.New("injected probe failure")
+		}
+		bad, badErr := OpenExisting(path)
+		inspectSQLiteConnMainFD = origProbe
+		if badErr == nil {
+			bad.Close()
+			a.Close()
+			t.Fatal("expected injected OpenExisting failure")
+		}
+
+		runChild("sqlite_read_close", 1, 0, "")
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("external reader unlinked live -wal under POSIX locking mode: %v", err)
+		}
+
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2: %v", err)
+		}
+
+		runChild("book_open_verify_and_write", 2, 3000, "p3")
+		a.Close()
+
+		bookFDState.mu.Lock()
+		remainingDeferred := len(bookFDState.deferred)
+		remainingActive := len(bookFDState.active)
+		bookFDState.mu.Unlock()
+		if remainingDeferred != 0 || remainingActive != 0 {
+			t.Fatalf("expected all deferred book FDs drained after last Close, got deferred=%d active=%d", remainingDeferred, remainingActive)
+		}
+
+		verifyBook, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("final OpenExisting: %v", err)
+		}
+		defer verifyBook.Close()
+		st, err := verifyBook.View(0)
+		if err != nil {
+			t.Fatalf("final View: %v", err)
+		}
+		if st.Seq != 3 {
+			t.Fatalf("final seq = %d, want 3 (projects=%+v)", st.Seq, st.Projects)
+		}
+		for _, id := range []string{"p1", "p2", "p3"} {
+			if st.Projects[id].ID != id {
+				t.Fatalf("missing persisted project %q in POSIX-mode final state: %+v", id, st.Projects)
+			}
+		}
 	default:
 		t.Fatalf("unknown DF_BOOK_DURABILITY_HELPER=%q", mode)
 	}
@@ -1886,5 +2234,138 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		a.Close()
 
 		assertThreeEventsSurvive(t, path)
+	})
+
+	t.Run("posix_lock_mode_preserves_locks_and_drains_deferred_fds", func(t *testing.T) {
+		path := newEmptyInitializedBook(t)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		env := make([]string, 0, len(os.Environ())+3)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "MODERNC_SQLITE_OFD_LOCK=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env,
+			"MODERNC_SQLITE_OFD_LOCK=0",
+			"DF_BOOK_DURABILITY_HELPER=posix_mode_durability_suite",
+			"DF_BOOK_DURABILITY_PATH="+path,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("posix_mode_durability_suite failed: %v\n%s", err, string(out))
+		}
+	})
+
+	t.Run("ofd_mode_closes_pinned_fds_immediately_without_deferral", func(t *testing.T) {
+		if !sqlite.OFDLockingEnabled() {
+			t.Skip("OFD locking not enabled on this platform/environment")
+		}
+		path := newEmptyInitializedBook(t)
+
+		a, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting(a): %v", err)
+		}
+		defer a.Close()
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		for range 5 {
+			b, err := OpenExisting(path)
+			if err != nil {
+				t.Fatalf("OpenExisting(b): %v", err)
+			}
+			if st, err := b.View(0); err != nil || st.Seq != 1 {
+				b.Close()
+				t.Fatalf("b.View: seq=%d err=%v", st.Seq, err)
+			}
+			b.Close()
+		}
+
+		bookFDState.mu.Lock()
+		deferredCount := len(bookFDState.deferred[a.fileID])
+		bookFDState.mu.Unlock()
+		if deferredCount != 0 {
+			t.Fatalf("expected 0 deferred pinned FDs under OFD locking while handle is active, got %d", deferredCount)
+		}
+
+		runExternalReadClose(t, path, 1)
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			t.Fatalf("external reader unlinked live -wal under OFD locking: %v", err)
+		}
+	})
+
+	t.Run("manual_posix_lock_in_same_process_preserved", func(t *testing.T) {
+		if _, err := os.ReadFile("/proc/locks"); err != nil {
+			t.Skipf("/proc/locks unavailable: %v", err)
+		}
+		path := newEmptyInitializedBook(t)
+
+		lockFile, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open lockFile: %v", err)
+		}
+		const lockStart = 0x50000000
+		const lockLen = 1
+		fl := unix.Flock_t{
+			Type:   unix.F_WRLCK,
+			Whence: 0,
+			Start:  lockStart,
+			Len:    lockLen,
+		}
+		if err := unix.FcntlFlock(lockFile.Fd(), unix.F_SETLK, &fl); err != nil {
+			_ = lockFile.Close()
+			t.Fatalf("F_SETLK manual POSIX lock: %v", err)
+		}
+
+		b, err := OpenExisting(path)
+		if err != nil {
+			_ = lockFile.Close()
+			t.Fatalf("OpenExisting while manual POSIX lock held: %v", err)
+		}
+		if _, err := b.View(0); err != nil {
+			b.Close()
+			_ = lockFile.Close()
+			t.Fatalf("b.View: %v", err)
+		}
+
+		// Verify from a child process that OpenExisting did not drop the
+		// caller's pre-existing POSIX F_SETLK lock on book.db.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"DF_BOOK_DURABILITY_HELPER=probe_lock_range",
+			"DF_BOOK_DURABILITY_PATH="+path,
+			"DF_BOOK_DURABILITY_LOCK_START="+strconv.FormatInt(lockStart, 10),
+			"DF_BOOK_DURABILITY_LOCK_LEN="+strconv.FormatInt(lockLen, 10),
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Close()
+			_ = lockFile.Close()
+			t.Fatalf("manual POSIX lock dropped by OpenExisting: %v\n%s", err, string(out))
+		}
+
+		b.Close()
+		_ = lockFile.Close()
+
+		// Opening and closing once more after the manual POSIX lock clears
+		// must drain any deferred pinned FDs cleanly.
+		b2, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting(b2): %v", err)
+		}
+		fid := b2.fileID
+		b2.Close()
+
+		bookFDState.mu.Lock()
+		deferredCount := len(bookFDState.deferred[fid])
+		bookFDState.mu.Unlock()
+		if deferredCount != 0 {
+			t.Fatalf("expected deferred pinned FDs to drain after manual POSIX lock cleared, got %d", deferredCount)
+		}
 	})
 }
