@@ -3,20 +3,25 @@ package book
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"df3/internal/telemetry/meter"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"maps"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -309,7 +314,376 @@ func (x *Tx) Put(value any) {
 	}
 }
 
-var beforeOpenExistingSQLite func(path string)
+var (
+	beforeOpenExistingSQLite    func(path string)
+	afterOpenExistingSQLiteOpen func(path string)
+	openExistingMu              sync.Mutex
+)
+
+type fileIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+func fileIdentityFromInfo(fi os.FileInfo) (fileIdentity, bool) {
+	if fi == nil {
+		return fileIdentity{}, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return fileIdentity{}, false
+	}
+	return fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+}
+
+func validateExistingDirPath(dir string, want *fileIdentity) (fileIdentity, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
+		return fileIdentity{}, errors.New("private book directory required")
+	}
+	id, ok := fileIdentityFromInfo(info)
+	if !ok || (want != nil && id != *want) {
+		return fileIdentity{}, errors.New("private book directory required")
+	}
+	return id, nil
+}
+
+func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, error) {
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
+	}
+	if fi.Mode() != 0600 {
+		return fileIdentity{}, errors.New("unsafe database")
+	}
+	if fi.Size() == 0 {
+		return fileIdentity{}, errors.New("uninitialized book database")
+	}
+	id, ok := fileIdentityFromInfo(fi)
+	if !ok || (want != nil && id != *want) {
+		return fileIdentity{}, errors.New("unsafe database")
+	}
+	return id, nil
+}
+
+func closeTrackedFile(f *os.File) {
+	if f == nil {
+		return
+	}
+	openExistingMu.Lock()
+	defer openExistingMu.Unlock()
+	_ = f.Close()
+}
+
+func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *os.File, file *os.File, dirID fileIdentity, fileID fileIdentity, err error) {
+	dir := filepath.Dir(abs)
+	base := filepath.Base(abs)
+
+	dirLstat, err := os.Lstat(dir)
+	if err != nil {
+		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
+	}
+	if !dirLstat.IsDir() || dirLstat.Mode().Perm() != 0700 {
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
+	}
+	dirFile, err = os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
+	}
+	dirStat, err := dirFile.Stat()
+	if err != nil || !os.SameFile(dirLstat, dirStat) || !dirStat.IsDir() || dirStat.Mode().Perm() != 0700 {
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
+	}
+	dirID, ok := fileIdentityFromInfo(dirStat)
+	if !ok || (wantDir != nil && dirID != *wantDir) {
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
+	}
+
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
+	}
+	if fi.Mode() != 0600 {
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+	}
+	fd, err := unix.Openat(int(dirFile.Fd()), base, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = dirFile.Close()
+		if errors.Is(err, unix.ELOOP) {
+			return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+		}
+		return nil, nil, fileIdentity{}, fileIdentity{}, err
+	}
+	file = os.NewFile(uintptr(fd), abs)
+	fstat, err := file.Stat()
+	if err != nil || !os.SameFile(fi, fstat) || fstat.Mode() != 0600 {
+		closeTrackedFile(file)
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+	}
+	if fstat.Size() == 0 {
+		closeTrackedFile(file)
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("uninitialized book database")
+	}
+	fileID, ok = fileIdentityFromInfo(fstat)
+	if !ok || (wantFile != nil && fileID != *wantFile) {
+		closeTrackedFile(file)
+		_ = dirFile.Close()
+		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+	}
+	return dirFile, file, dirID, fileID, nil
+}
+
+func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return false
+	}
+	if uint64(st.Dev) != want.dev || uint64(st.Ino) != want.ino {
+		return false
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 {
+		return false
+	}
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return false
+	}
+	return flags&unix.O_ACCMODE == unix.O_RDWR
+}
+
+type procFDSnapshot struct {
+	available     bool
+	regFDs        map[int]fileIdentity
+	otherMatching bool
+}
+
+func isSQLiteSidecarFD(fd int, abs string) bool {
+	target, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+	if err != nil {
+		return false
+	}
+	target = strings.TrimSuffix(target, " (deleted)")
+	return target == abs+"-wal" || target == abs+"-shm" || target == abs+"-journal"
+}
+
+func snapshotProcSelfRegFDs(want fileIdentity, excludeFD int) procFDSnapshot {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return procFDSnapshot{}
+	}
+	snap := procFDSnapshot{
+		available: true,
+		regFDs:    make(map[int]fileIdentity, len(entries)),
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil || fd < 0 {
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			continue
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
+		}
+		snap.regFDs[fd] = fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+		if fd != excludeFD && isMatchingRWRegularBookFD(fd, want) {
+			snap.otherMatching = true
+		}
+	}
+	return snap
+}
+
+func verifyProcSelfSQLiteOpen(before procFDSnapshot, want fileIdentity, abs string) bool {
+	if !before.available {
+		return true
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return false
+	}
+	hasNewMatching := false
+	hasNewOtherReg := false
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil || fd < 0 {
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			continue
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
+		}
+		curID := fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+		if prevID, existed := before.regFDs[fd]; existed && prevID == curID {
+			continue
+		}
+		if isMatchingRWRegularBookFD(fd, want) {
+			hasNewMatching = true
+		} else if !isSQLiteSidecarFD(fd, abs) {
+			hasNewOtherReg = true
+		}
+	}
+	if hasNewMatching {
+		return true
+	}
+	// SQLite's unix VFS may reuse an already-open pending-close descriptor
+	// (pUnused) for the exact same (dev, ino) when another connection in this
+	// process holds locks on the same inode; allow that only when another
+	// verified O_RDWR 0600 descriptor for want already existed and SQLite did
+	// not open any non-matching regular file.
+	return before.otherMatching && !hasNewOtherReg
+}
+
+func closeBookDB(db *sql.DB) {
+	if db == nil {
+		return
+	}
+	openExistingMu.Lock()
+	defer openExistingMu.Unlock()
+	_ = db.Close()
+}
+
+type verifiedExistingConnector struct {
+	base   driver.Connector
+	dir    string
+	abs    string
+	dirID  fileIdentity
+	fileID fileIdentity
+
+	mu          sync.Mutex
+	initialDone bool
+	pinnedDir   *os.File
+	pinnedFile  *os.File
+}
+
+func (c *verifiedExistingConnector) Driver() driver.Driver {
+	return c.base.Driver()
+}
+
+func (c *verifiedExistingConnector) verifyPostOpen(matchedFD bool, pinnedDir, pinnedFile *os.File) error {
+	if !matchedFD {
+		return errors.New("unsafe database")
+	}
+	if pinnedDir != nil {
+		ds, err := pinnedDir.Stat()
+		if err != nil || !ds.IsDir() || ds.Mode().Perm() != 0700 {
+			return errors.New("private book directory required")
+		}
+		if id, ok := fileIdentityFromInfo(ds); !ok || id != c.dirID {
+			return errors.New("private book directory required")
+		}
+	}
+	if _, err := validateExistingDirPath(c.dir, &c.dirID); err != nil {
+		return err
+	}
+	if pinnedFile != nil {
+		fs, err := pinnedFile.Stat()
+		if err != nil || fs.Mode() != 0600 {
+			return errors.New("unsafe database")
+		}
+		if fs.Size() == 0 {
+			return errors.New("uninitialized book database")
+		}
+		if id, ok := fileIdentityFromInfo(fs); !ok || id != c.fileID {
+			return errors.New("unsafe database")
+		}
+	}
+	if _, err := validateExistingFilePath(c.abs, &c.fileID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	c.mu.Lock()
+	isInitial := !c.initialDone
+	pinnedDir := c.pinnedDir
+	pinnedFile := c.pinnedFile
+	c.mu.Unlock()
+
+	var extraDir, extraFile *os.File
+	closeExtra := func() {
+		if extraFile != nil {
+			closeTrackedFile(extraFile)
+			extraFile = nil
+		}
+		if extraDir != nil {
+			_ = extraDir.Close()
+			extraDir = nil
+		}
+	}
+	defer closeExtra()
+
+	if !isInitial {
+		var err error
+		extraDir, extraFile, _, _, err = openPinnedExisting(c.abs, &c.dirID, &c.fileID)
+		if err != nil {
+			return nil, err
+		}
+		pinnedDir = extraDir
+		pinnedFile = extraFile
+	}
+
+	excludeFD := -1
+	if pinnedFile != nil {
+		excludeFD = int(pinnedFile.Fd())
+	}
+
+	openExistingMu.Lock()
+	beforeSnap := snapshotProcSelfRegFDs(c.fileID, excludeFD)
+	conn, err := c.base.Connect(ctx)
+	if err != nil {
+		openExistingMu.Unlock()
+		return nil, err
+	}
+	if hook := afterOpenExistingSQLiteOpen; hook != nil {
+		hook(c.abs)
+	}
+	matchedFD := verifyProcSelfSQLiteOpen(beforeSnap, c.fileID, c.abs)
+	openExistingMu.Unlock()
+
+	if err := c.verifyPostOpen(matchedFD, pinnedDir, pinnedFile); err != nil {
+		openExistingMu.Lock()
+		_ = conn.Close()
+		openExistingMu.Unlock()
+		return nil, err
+	}
+	closeExtra()
+
+	execer, ok := conn.(driver.ExecerContext)
+	if !ok {
+		openExistingMu.Lock()
+		_ = conn.Close()
+		openExistingMu.Unlock()
+		return nil, errors.New("sqlite driver missing ExecerContext")
+	}
+	for _, pragma := range []string{`PRAGMA busy_timeout=10000`, `PRAGMA synchronous=FULL`} {
+		if _, err := execer.ExecContext(ctx, pragma, nil); err != nil {
+			openExistingMu.Lock()
+			_ = conn.Close()
+			openExistingMu.Unlock()
+			return nil, err
+		}
+	}
+
+	c.mu.Lock()
+	c.initialDone = true
+	c.mu.Unlock()
+	return conn, nil
+}
 
 func ensureBookObjects(db *sql.DB) error {
 	if _, e := db.Exec(`CREATE INDEX IF NOT EXISTS wake ON book_events(seq) WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery');
@@ -347,7 +721,7 @@ func Open(path string) (*Book, error) {
 	if e != nil {
 		return nil, e
 	}
-	f.Close()
+	closeTrackedFile(f)
 	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
 	db, e := sql.Open("sqlite", uri.String())
 	if e != nil {
@@ -375,45 +749,63 @@ func OpenExisting(path string) (*Book, error) {
 	if e != nil {
 		return nil, e
 	}
-	dir := filepath.Dir(abs)
-	info, e := os.Lstat(dir)
-	if e != nil {
-		return nil, fmt.Errorf("private book directory required: %w", e)
-	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return nil, errors.New("private book directory required")
-	}
-	fi, e := os.Lstat(abs)
-	if e != nil {
-		return nil, fmt.Errorf("existing book database required: %w", e)
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
-		return nil, errors.New("unsafe database")
-	}
-	f, e := os.OpenFile(abs, os.O_RDWR, 0)
+	dirFile, file, dirID, fileID, e := openPinnedExisting(abs, nil, nil)
 	if e != nil {
 		return nil, e
 	}
-	fstat, statErr := f.Stat()
-	f.Close()
-	if statErr != nil || !os.SameFile(fi, fstat) || !fstat.Mode().IsRegular() || fstat.Mode().Perm() != 0600 {
-		return nil, errors.New("unsafe database")
+	closePinned := func() {
+		if file != nil {
+			closeTrackedFile(file)
+			file = nil
+		}
+		if dirFile != nil {
+			_ = dirFile.Close()
+			dirFile = nil
+		}
 	}
-	if fstat.Size() == 0 {
-		return nil, errors.New("uninitialized book database")
-	}
+	defer closePinned()
+
 	if hook := beforeOpenExistingSQLite; hook != nil {
 		hook(abs)
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)"}
-	db, e := sql.Open("sqlite", uri.String())
+	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=rw&_txlock=immediate"}
+	baseConn, e := sqlite.NewConnector(uri.String())
 	if e != nil {
 		return nil, e
 	}
+	connector := &verifiedExistingConnector{
+		base:       baseConn,
+		dir:        filepath.Dir(abs),
+		abs:        abs,
+		dirID:      dirID,
+		fileID:     fileID,
+		pinnedDir:  dirFile,
+		pinnedFile: file,
+	}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(0)
+	db.SetConnMaxLifetime(0)
+
+	sqlConn, e := db.Conn(context.Background())
+	if e != nil {
+		closeBookDB(db)
+		return nil, e
+	}
+	_ = sqlConn.Close()
+
+	// Release validation descriptors now that SQLite's connection is bound to
+	// the verified file identity and before any SQL statement acquires locks.
+	connector.mu.Lock()
+	connector.pinnedDir = nil
+	connector.pinnedFile = nil
+	connector.mu.Unlock()
+	closePinned()
+
 	var table string
 	if e = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='book_events'`).Scan(&table); e != nil {
-		db.Close()
+		closeBookDB(db)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil, errors.New("uninitialized book database")
 		}
@@ -421,28 +813,32 @@ func OpenExisting(path string) (*Book, error) {
 	}
 	rows, e := db.Query(`SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events LIMIT 0`)
 	if e != nil {
-		db.Close()
+		closeBookDB(db)
 		return nil, e
 	}
 	rows.Close()
 	var mode string
 	if e = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); e != nil {
-		db.Close()
+		closeBookDB(db)
 		return nil, e
 	}
 	if !strings.EqualFold(mode, "wal") {
 		if _, e = db.Exec(`PRAGMA journal_mode=WAL`); e != nil {
-			db.Close()
+			closeBookDB(db)
 			return nil, e
 		}
 	}
 	if e = ensureBookObjects(db); e != nil {
-		db.Close()
+		closeBookDB(db)
 		return nil, e
 	}
 	return &Book{db: db}, nil
 }
-func (b *Book) Close() { b.db.Close() }
+func (b *Book) Close() {
+	if b != nil {
+		closeBookDB(b.db)
+	}
+}
 
 type query interface {
 	Query(string, ...any) (*sql.Rows, error)

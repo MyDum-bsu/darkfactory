@@ -1,6 +1,7 @@
 package book
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -768,6 +770,282 @@ func TestOpenExisting(t *testing.T) {
 			t.Fatal("expected pre-SQLite disappearance hook to run")
 		}
 		assertDirEntries(t, dir)
+	})
+
+	seedInitializedBook := func(t *testing.T, path, projectID string) []byte {
+		t.Helper()
+		b, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", path, err)
+		}
+		if err := b.Change(1000, "seed", func(x *Tx) error {
+			x.Put(Project{ID: projectID, Name: projectID, Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			b.Close()
+			t.Fatalf("seed Change(%s): %v", path, err)
+		}
+		b.Close()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", path, err)
+		}
+		return raw
+	}
+
+	t.Run("pre_open_sqlite_replacement_with_0644_book_fails_closed_without_mutation", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "df-live")
+		path := filepath.Join(dir, "book.db")
+		seedInitializedBook(t, path, "orig")
+
+		otherPath := filepath.Join(root, "other", "book.db")
+		otherBefore := seedInitializedBook(t, otherPath, "other")
+		if err := os.Chmod(otherPath, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		hookCalled := false
+		t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+		beforeOpenExistingSQLite = func(abs string) {
+			hookCalled = true
+			if err := os.Rename(otherPath, abs); err != nil {
+				t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
+			}
+		}
+
+		b2, err := OpenExisting(path)
+		if err == nil {
+			_ = b2.Change(2000, "intake", func(x *Tx) error {
+				x.Put(Request{ID: "R_WRONG", Project: "other", Title: "Should never commit", Status: "intake"})
+				return nil
+			})
+			b2.Close()
+			t.Fatal("expected error when 0644 book.db replaces verified 0600 book.db before SQLite open")
+		}
+		if !hookCalled {
+			t.Fatal("expected pre-SQLite replacement hook to run")
+		}
+		assertDirEntries(t, dir, "book.db")
+		fi, statErr := os.Lstat(path)
+		if statErr != nil {
+			t.Fatalf("Lstat(%s): %v", path, statErr)
+		}
+		if fi.Mode().Perm() != 0644 {
+			t.Fatalf("replaced file mode = %#o, want 0644", fi.Mode().Perm())
+		}
+		afterBytes, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("ReadFile(%s): %v", path, readErr)
+		}
+		if !bytes.Equal(afterBytes, otherBefore) {
+			t.Fatal("replaced 0644 book.db was mutated before failing closed")
+		}
+	})
+
+	t.Run("pre_open_sqlite_replacement_with_0600_book_fails_closed_without_mutation", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "df-live")
+		path := filepath.Join(dir, "book.db")
+		seedInitializedBook(t, path, "orig")
+
+		otherPath := filepath.Join(root, "other", "book.db")
+		otherBefore := seedInitializedBook(t, otherPath, "other")
+
+		hookCalled := false
+		t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+		beforeOpenExistingSQLite = func(abs string) {
+			hookCalled = true
+			if err := os.Rename(otherPath, abs); err != nil {
+				t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
+			}
+		}
+
+		b2, err := OpenExisting(path)
+		if err == nil {
+			b2.Close()
+			t.Fatal("expected error when different 0600 book.db replaces verified book.db before SQLite open")
+		}
+		if !hookCalled {
+			t.Fatal("expected pre-SQLite replacement hook to run")
+		}
+		assertDirEntries(t, dir, "book.db")
+		afterBytes, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("ReadFile(%s): %v", path, readErr)
+		}
+		if !bytes.Equal(afterBytes, otherBefore) {
+			t.Fatal("replaced 0600 book.db was mutated before failing closed")
+		}
+	})
+
+	t.Run("pre_open_sqlite_double_swap_race_fails_closed_without_mutation", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "df-live")
+		path := filepath.Join(dir, "book.db")
+		origBefore := seedInitializedBook(t, path, "orig")
+
+		backupDir := filepath.Join(root, "backup")
+		if err := os.Mkdir(backupDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		origBackup := filepath.Join(backupDir, "orig.db")
+		if err := os.Link(path, origBackup); err != nil {
+			t.Fatal(err)
+		}
+
+		otherPath := filepath.Join(root, "other", "book.db")
+		seedInitializedBook(t, otherPath, "other")
+
+		beforeCalled, afterCalled := false, false
+		t.Cleanup(func() {
+			beforeOpenExistingSQLite = nil
+			afterOpenExistingSQLiteOpen = nil
+		})
+		beforeOpenExistingSQLite = func(abs string) {
+			beforeCalled = true
+			if err := os.Rename(otherPath, abs); err != nil {
+				t.Errorf("Rename(%s -> %s): %v", otherPath, abs, err)
+			}
+		}
+		afterOpenExistingSQLiteOpen = func(abs string) {
+			afterCalled = true
+			if err := os.Rename(origBackup, abs); err != nil {
+				t.Errorf("Rename(%s -> %s): %v", origBackup, abs, err)
+			}
+		}
+
+		b2, err := OpenExisting(path)
+		if err == nil {
+			b2.Close()
+			t.Fatal("expected error when double-swap replaces book.db across SQLite open")
+		}
+		if !beforeCalled || !afterCalled {
+			t.Fatalf("expected both hooks to run, got before=%v after=%v", beforeCalled, afterCalled)
+		}
+		assertDirEntries(t, dir, "book.db")
+		afterBytes, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("ReadFile(%s): %v", path, readErr)
+		}
+		if !bytes.Equal(afterBytes, origBefore) {
+			t.Fatal("original book.db was mutated during rejected double-swap")
+		}
+	})
+
+	t.Run("pre_open_sqlite_permission_and_symlink_races_fail_closed", func(t *testing.T) {
+		t.Run("chmod_file_0644", func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "df-live")
+			path := filepath.Join(dir, "book.db")
+			before := seedInitializedBook(t, path, "orig")
+
+			t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+			beforeOpenExistingSQLite = func(abs string) {
+				if err := os.Chmod(abs, 0644); err != nil {
+					t.Errorf("Chmod(%s, 0644): %v", abs, err)
+				}
+			}
+
+			if b2, err := OpenExisting(path); err == nil {
+				b2.Close()
+				t.Fatal("expected error when book.db becomes 0644 before SQLite open")
+			}
+			assertDirEntries(t, dir, "book.db")
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("book.db mutated during chmod race: err=%v", err)
+			}
+		})
+
+		t.Run("chmod_dir_0755", func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "df-live")
+			path := filepath.Join(dir, "book.db")
+			before := seedInitializedBook(t, path, "orig")
+
+			t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+			beforeOpenExistingSQLite = func(abs string) {
+				if err := os.Chmod(filepath.Dir(abs), 0755); err != nil {
+					t.Errorf("Chmod(dir, 0755): %v", err)
+				}
+			}
+
+			if b2, err := OpenExisting(path); err == nil {
+				b2.Close()
+				t.Fatal("expected error when parent dir becomes 0755 before SQLite open")
+			}
+			assertDirEntries(t, dir, "book.db")
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("book.db mutated during dir chmod race: err=%v", err)
+			}
+		})
+
+		t.Run("replace_with_symlink", func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "df-live")
+			path := filepath.Join(dir, "book.db")
+			seedInitializedBook(t, path, "orig")
+
+			target := filepath.Join(root, "target", "book.db")
+			targetBefore := seedInitializedBook(t, target, "target")
+
+			t.Cleanup(func() { beforeOpenExistingSQLite = nil })
+			beforeOpenExistingSQLite = func(abs string) {
+				if err := os.Remove(abs); err != nil {
+					t.Errorf("Remove(%s): %v", abs, err)
+				}
+				if err := os.Symlink(target, abs); err != nil {
+					t.Errorf("Symlink(%s -> %s): %v", target, abs, err)
+				}
+			}
+
+			if b2, err := OpenExisting(path); err == nil {
+				b2.Close()
+				t.Fatal("expected error when book.db is replaced by symlink before SQLite open")
+			}
+			assertDirEntries(t, dir, "book.db")
+			targetAfter, err := os.ReadFile(target)
+			if err != nil || !bytes.Equal(targetAfter, targetBefore) {
+				t.Fatalf("symlink target book.db mutated: err=%v", err)
+			}
+		})
+	})
+
+	t.Run("concurrent_open_existing_and_close_succeeds", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "df-live")
+		path := filepath.Join(dir, "book.db")
+		seedInitializedBook(t, path, "concurrent")
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 32)
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 4 {
+					b, err := OpenExisting(path)
+					if err != nil {
+						errs <- err
+						return
+					}
+					s, err := b.View(0)
+					b.Close()
+					if err != nil {
+						errs <- err
+						return
+					}
+					if s.Seq != 1 || s.Projects["concurrent"].ID != "concurrent" {
+						errs <- fmt.Errorf("unexpected state: seq=%d projects=%+v", s.Seq, s.Projects)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
 	})
 
 	t.Run("rejects_empty_file_without_initializing", func(t *testing.T) {
