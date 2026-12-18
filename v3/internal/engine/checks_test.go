@@ -58,8 +58,8 @@ func TestProjectCheckHooks(t *testing.T) {
 	if os.Mkdir(j.Artifacts, 0700) != nil {
 		t.Fatal("artifacts")
 	}
-	if f, detail = e.checkResult(j, fs[1], runtime.Result{}); f.Failed != 1 || !strings.HasPrefix(detail, "L3_MISSING") {
-		t.Fatal("empty preview")
+	if f, detail = e.checkResult(j, fs[1], runtime.Result{}); f.Failed != 1 || !strings.HasPrefix(detail, "L3_MISSING") || !strings.Contains(detail, "DF_PREVIEW") || strings.Contains(detail, "DF3_PREVIEW") {
+		t.Fatal("empty preview", detail)
 	}
 	for _, name := range []string{"desktop.png", "mobile.png"} {
 		img, err := os.Create(filepath.Join(j.Artifacts, name))
@@ -80,9 +80,11 @@ func TestProjectCheckHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	withUser.User = url.User("fixture")
-	for _, address := range []string{"http://preview.example.org/build", "https://other.invalid/build", e.PreviewBase + "-private", e.PreviewBase + "/../path", e.PreviewBase + "/%2e%2E", e.PreviewBase + "?view=abc", withUser.String()} {
-		if f, _ = e.checkResult(j, fs[1], runtime.Result{Output: "DF3_PREVIEW=" + address}); f.Failed == 0 {
-			t.Fatal("untrusted URL")
+	for _, prefix := range []string{"DF_PREVIEW=", "DF3_PREVIEW="} {
+		for _, address := range []string{"", "http://preview.example.org/build", "https://other.invalid/build", e.PreviewBase + "-private", e.PreviewBase + "/../path", e.PreviewBase + "/%2e%2E", e.PreviewBase + "?view=abc", withUser.String()} {
+			if f, detail = e.checkResult(j, fs[1], runtime.Result{Output: prefix + address}); f.Failed == 0 || !strings.HasPrefix(detail, "L3_URL") {
+				t.Fatalf("untrusted URL %s%s: %s", prefix, address, detail)
+			}
 		}
 	}
 	if err := os.Symlink(filepath.Join(j.Artifacts, "mobile.png"), filepath.Join(j.Artifacts, "mobile.jpg")); err != nil {
@@ -103,4 +105,136 @@ func TestProjectCheckHooks(t *testing.T) {
 	if e.Validate() == nil {
 		t.Fatal("command in file list")
 	}
+}
+
+func TestPreviewEnvCompatAndConflict(t *testing.T) {
+	base := "https://preview.example.org/build"
+	u1 := base + "/app"
+	u2 := base + "/admin"
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "desktop.png")
+	imgFile, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(imgFile, image.NewRGBA(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	imgFile.Close()
+
+	t.Run("canonical DF_PREVIEW only", func(t *testing.T) {
+		got, err := previews("", base, "run-1", "noise\nOTHER_DF_PREVIEW=https://evil.invalid/x\nDF_PREVIEW="+u1+"\n")
+		if err != nil || got != u1 {
+			t.Fatalf("got=%q err=%v, want %q", got, err, u1)
+		}
+		got, err = previews("", base, "run-1", "DF_PREVIEW="+u1+"\nDF_PREVIEW="+u2+"\n")
+		if err != nil || got != u1+" · "+u2 {
+			t.Fatalf("two canonical links: got=%q err=%v", got, err)
+		}
+		if _, err := previews("", base, "run-1", "DF_PREVIEW="+u1+"\nDF_PREVIEW="+u2+"\nDF_PREVIEW="+base+"/extra\n"); err == nil || !strings.HasPrefix(err.Error(), "L3_URL") {
+			t.Fatalf("expected L3_URL on >2 canonical URLs, got %v", err)
+		}
+	})
+
+	t.Run("legacy DF3_PREVIEW only", func(t *testing.T) {
+		got, err := previews("", base, "run-1", "DF3_PREVIEW="+u1+"\n")
+		if err != nil || got != u1 {
+			t.Fatalf("got=%q err=%v, want %q", got, err, u1)
+		}
+		got, err = previews("", base, "run-1", "DF3_PREVIEW="+u1+"\nDF3_PREVIEW="+u2+"\n")
+		if err != nil || got != u1+" · "+u2 {
+			t.Fatalf("two legacy links: got=%q err=%v", got, err)
+		}
+		if _, err := previews("", base, "run-1", "DF3_PREVIEW="+u1+"\nDF3_PREVIEW="+u2+"\nDF3_PREVIEW="+base+"/extra\n"); err == nil || !strings.HasPrefix(err.Error(), "L3_URL") {
+			t.Fatalf("expected L3_URL on >2 legacy URLs, got %v", err)
+		}
+	})
+
+	t.Run("equal pair deduplicates", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			output string
+			want   string
+		}{
+			{"single primary then legacy", "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u1 + "\n", u1},
+			{"single legacy then primary", "DF3_PREVIEW=" + u1 + "\nDF_PREVIEW=" + u1 + "\n", u1},
+			{"two urls same order", "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u1 + "\nDF_PREVIEW=" + u2 + "\nDF3_PREVIEW=" + u2 + "\n", u1 + " · " + u2},
+			{"two urls reversed legacy order", "DF_PREVIEW=" + u1 + "\nDF_PREVIEW=" + u2 + "\nDF3_PREVIEW=" + u2 + "\nDF3_PREVIEW=" + u1 + "\n", u1 + " · " + u2},
+			{"duplicate same line symmetric", "DF_PREVIEW=" + u1 + "\nDF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u1 + "\n", u1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := previews("", base, "run-1", tc.output)
+				if err != nil || got != tc.want {
+					t.Fatalf("got=%q err=%v, want %q", got, err, tc.want)
+				}
+			})
+		}
+		got, err := previews(dir, base, "run-1", "DF_PREVIEW="+u1+"\nDF3_PREVIEW="+u1+"\n")
+		want := u1 + " · " + base + "/run-1/desktop.png"
+		if err != nil || got != want {
+			t.Fatalf("with screenshot: got=%q err=%v, want %q", got, err, want)
+		}
+	})
+
+	t.Run("conflicting pair fails closed with L3_OUTPUT", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			dir    string
+			output string
+		}{
+			{"single primary vs legacy", "", "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u2 + "\n"},
+			{"single legacy vs primary", "", "DF3_PREVIEW=" + u2 + "\nDF_PREVIEW=" + u1 + "\n"},
+			{"primary superset", "", "DF_PREVIEW=" + u1 + "\nDF_PREVIEW=" + u2 + "\nDF3_PREVIEW=" + u1 + "\n"},
+			{"legacy superset", "", "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u2 + "\n"},
+			{"trailing slash mismatch", "", "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u1 + "/\n"},
+			{"conflict still fails even with screenshots", dir, "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u2 + "\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := previews(tc.dir, base, "run-1", tc.output)
+				if err == nil {
+					t.Fatal("expected conflict error, got nil")
+				}
+				msg := err.Error()
+				if !strings.HasPrefix(msg, "L3_OUTPUT") || !strings.Contains(msg, "DF_PREVIEW") {
+					t.Fatalf("expected L3_OUTPUT referencing DF_PREVIEW, got %q", msg)
+				}
+				if strings.Contains(msg, u1) || strings.Contains(msg, u2) {
+					t.Fatalf("conflict error should not echo raw URLs: %q", msg)
+				}
+			})
+		}
+
+		e := Engine{Policy: Policy{PreviewBase: base}}
+		f, detail := e.checkResult(runtime.Job{ID: "run-1", Artifacts: dir}, verify.File{Kind: "l3_cmd", Path: "L3"}, runtime.Result{
+			Output: "DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=" + u2 + "\n",
+		})
+		if f.Failed != 1 || !strings.HasPrefix(detail, "L3_OUTPUT") || !strings.Contains(detail, "DF_PREVIEW") {
+			t.Fatalf("checkResult conflict: check=%+v detail=%q", f, detail)
+		}
+	})
+
+	t.Run("mixed valid and invalid fails closed with L3_URL", func(t *testing.T) {
+		for _, out := range []string{
+			"DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=https://other.invalid/build/app\n",
+			"DF_PREVIEW=https://other.invalid/build/app\nDF3_PREVIEW=" + u1 + "\n",
+			"DF_PREVIEW=" + u1 + "\nDF3_PREVIEW=\n",
+			"DF_PREVIEW=\nDF3_PREVIEW=" + u1 + "\n",
+		} {
+			if _, err := previews("", base, "run-1", out); err == nil || !strings.HasPrefix(err.Error(), "L3_URL") {
+				t.Fatalf("expected L3_URL for %q, got %v", out, err)
+			}
+		}
+	})
+
+	t.Run("diagnostics reference DF_ARTIFACTS and DF_PREVIEW", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		_, err := previews(missingDir, base, "run-1", "")
+		if err == nil || !strings.HasPrefix(err.Error(), "L3_OUTPUT") || !strings.Contains(err.Error(), "DF_ARTIFACTS") || strings.Contains(err.Error(), "DF3_ARTIFACTS") {
+			t.Fatalf("expected L3_OUTPUT referencing DF_ARTIFACTS, got %v", err)
+		}
+		_, err = previews("", base, "run-1", "")
+		if err == nil || !strings.HasPrefix(err.Error(), "L3_MISSING") || !strings.Contains(err.Error(), "DF_PREVIEW") || strings.Contains(err.Error(), "DF3_PREVIEW") {
+			t.Fatalf("expected L3_MISSING referencing DF_PREVIEW, got %v", err)
+		}
+	})
 }

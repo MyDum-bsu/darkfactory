@@ -97,20 +97,70 @@ func allowedPreview(base, raw string) bool {
 	return a.Path == b.Path || strings.HasPrefix(b.Path, strings.TrimRight(a.Path, "/")+"/")
 }
 
+func dedupPreviewLinks(urls []string) []string {
+	out := make([]string, 0, len(urls))
+	seen := make(map[string]struct{}, len(urls))
+	for _, u := range urls {
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func samePreviewSet(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	for _, u := range a {
+		setA[u] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, u := range b {
+		setB[u] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for u := range setA {
+		if _, ok := setB[u]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func previews(dir, base, id, output string) (string, error) {
-	var links []string
+	var primaryLinks, legacyLinks []string
 	for _, line := range strings.Split(output, "\n") {
-		if raw, ok := strings.CutPrefix(line, "DF3_PREVIEW="); ok {
-			if !allowedPreview(base, raw) || len(links) >= 2 {
+		if raw, ok := strings.CutPrefix(line, "DF_PREVIEW="); ok {
+			if !allowedPreview(base, raw) || len(primaryLinks) >= 2 {
 				return "", fault.New("L3_URL", "Use a preview URL under the configured HTTPS preview_base without credentials or query parameters")
 			}
-			links = append(links, raw)
+			primaryLinks = append(primaryLinks, raw)
+		} else if raw, ok := strings.CutPrefix(line, "DF3_PREVIEW="); ok {
+			if !allowedPreview(base, raw) || len(legacyLinks) >= 2 {
+				return "", fault.New("L3_URL", "Use a preview URL under the configured HTTPS preview_base without credentials or query parameters")
+			}
+			legacyLinks = append(legacyLinks, raw)
 		}
+	}
+	var links []string
+	switch {
+	case len(primaryLinks) > 0 && len(legacyLinks) > 0:
+		if !samePreviewSet(primaryLinks, legacyLinks) {
+			return "", fault.New("L3_OUTPUT", "Conflicting DF_PREVIEW and DF3_PREVIEW URLs")
+		}
+		links = dedupPreviewLinks(primaryLinks)
+	case len(primaryLinks) > 0:
+		links = dedupPreviewLinks(primaryLinks)
+	case len(legacyLinks) > 0:
+		links = dedupPreviewLinks(legacyLinks)
 	}
 	if dir != "" {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return "", fault.New("L3_OUTPUT", "Write screenshots to DF3_ARTIFACTS")
+			return "", fault.New("L3_OUTPUT", "Write screenshots to DF_ARTIFACTS")
 		}
 		for _, entry := range entries {
 			name := entry.Name()
@@ -138,7 +188,7 @@ func previews(dir, base, id, output string) (string, error) {
 		}
 	}
 	if (dir != "" || base != "") && len(links) == 0 {
-		return "", fault.New("L3_MISSING", "Configured preview produced no screenshots or DF3_PREVIEW URL")
+		return "", fault.New("L3_MISSING", "Configured preview produced no screenshots or DF_PREVIEW URL")
 	}
 	return strings.Join(links, " · "), nil
 }
