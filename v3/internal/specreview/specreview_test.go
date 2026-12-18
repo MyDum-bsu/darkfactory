@@ -184,6 +184,14 @@ func TestSeatEligibleSpecReview(t *testing.T) {
 			t.Fatalf("expected %+v to be eligible for spec_review", s)
 		}
 	}
+	agyOpus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	if !agyOpus.Eligible("spec_review") {
+		t.Fatalf("agy/anthropic/claude-opus-5.5 must be eligible for spec_review")
+	}
+	piZen := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
+	if piZen.Eligible("spec_review") {
+		t.Fatalf("pi/deepseek/deepseek-v4.1-flash-free must NOT be eligible for spec_review")
+	}
 	hydrogen := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-hydrogen"}
 	if hydrogen.Eligible("spec_review") {
 		t.Fatalf("gemini-4-hydrogen must not be eligible for spec_review")
@@ -2044,4 +2052,72 @@ func TestReadVerdictOutFileAndHostileOutFileNoHang(t *testing.T) {
 			t.Fatalf("expected KeepOff strictly before Kill after FIFO swap, got calls=%v", calls)
 		}
 	})
+}
+
+func TestBuildSandboxArgvAgyOpusAndPiZen(t *testing.T) {
+	repo := t.TempDir()
+	stage := t.TempDir()
+	transcript := filepath.Join(stage, "transcript_full.jsonl")
+	promptFile := filepath.Join(stage, "prompt.txt")
+	tmpHome := filepath.Join(stage, "home")
+	tmpOut := filepath.Join(stage, "out")
+
+	// 1. agy/anthropic/claude-opus-5.5 maps to hyphenated CLI model "claude-opus-5-5" with effort "high".
+	argvOpus, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		TmpOutDir:        tmpOut,
+		PromptText:       "review spec",
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSandboxArgv(agy/claude-opus-5.5) failed: %v", err)
+	}
+	sep := slices.Index(argvOpus, "--")
+	if sep < 0 {
+		t.Fatalf("missing -- separator in bwrap argv: %v", argvOpus)
+	}
+	inner := argvOpus[sep+1:]
+	wantInner := []string{"agy", "--model", "claude-opus-5-5", "--effort", "high", "--dangerously-skip-permissions", "-p", "review spec"}
+	if !slices.Equal(inner, wantInner) {
+		t.Fatalf("unexpected inner agy opus argv:\n got=%v\nwant=%v", inner, wantInner)
+	}
+	if slices.Contains(argvOpus, "claude-opus-5.5") {
+		t.Fatalf("bwrap argv leaked dotted claude-opus-5.5 instead of claude-opus-5-5: %v", argvOpus)
+	}
+
+	// 2. pi/deepseek/deepseek-v4.1-flash-free is rejected fail-closed with SANDBOX_SEAT.
+	_, err = BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		TmpOutDir:        tmpOut,
+		PromptText:       "review spec",
+		SkipBinLookup:    true,
+	})
+	assertFaultCode(t, err, "SANDBOX_SEAT")
+
+	// 3. Eligible non-OpenAI pi seat uses runtime.PiModelSpec inside bwrap.
+	argvPiNeon, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "pi", Family: "google", Model: "gemini-4-neon"},
+		Repo:             repo,
+		StagedTranscript: transcript,
+		StagedPrompt:     promptFile,
+		TmpHome:          tmpHome,
+		TmpOutDir:        tmpOut,
+		PromptText:       "review spec",
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSandboxArgv(pi/gemini-4-neon) failed: %v", err)
+	}
+	sepPi := slices.Index(argvPiNeon, "--")
+	if sepPi < 0 || !slices.Contains(argvPiNeon[sepPi+1:], "google/gemini-4-neon") {
+		t.Fatalf("expected pi inner argv to contain google/gemini-4-neon, got %v", argvPiNeon)
+	}
 }

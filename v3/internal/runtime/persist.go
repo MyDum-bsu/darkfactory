@@ -296,7 +296,7 @@ func piPersistentTarget(j Job, effort string) (targetModel string, persistentFla
 	if j.Seat.Family == "openai" && j.Seat.Model == "gpt-6.3-astra" {
 		return "openai/gpt-6.3-astra-persistent", true, "high"
 	}
-	return j.Seat.Family + "/" + j.Seat.Model, false, effort
+	return PiModelSpec(j.Seat), false, effort
 }
 
 func buildPiPersistentArgv(j Job, cfg Interactive, piBin, effort, prompt string) ([]string, error) {
@@ -401,7 +401,7 @@ func specCriticRoBindExtras(j Job) ([]string, error) {
 func buildPiCodexArgv(bin string, j Job, effort, prompt string) ([]string, error) {
 	argv := []string{
 		bin,
-		"--model", j.Seat.Family + "/" + j.Seat.Model,
+		"--model", PiModelSpec(j.Seat),
 		"--thinking", effort,
 		"--cwd", j.Tree,
 	}
@@ -457,6 +457,24 @@ func EffectiveAgyMode(jobMode, cfgMode string) (string, error) {
 	return AgyModeInteractivePersist, nil
 }
 
+// AgyCLIModel translates canonical catalog model IDs to the model name
+// expected by the `agy` CLI (e.g. "claude-opus-5.5" -> "claude-opus-5-5").
+func AgyCLIModel(model string) string {
+	if model == "claude-opus-5.5" {
+		return "claude-opus-5-5"
+	}
+	return model
+}
+
+// AgyCLIEffort normalizes requested effort for the `agy` CLI. Claude Opus 5.5
+// supports {low, medium, high}, clamping "xhigh" and "persistent" to "high".
+func AgyCLIEffort(model, effort string) string {
+	if model == "claude-opus-5.5" && (effort == "xhigh" || effort == "persistent") {
+		return "high"
+	}
+	return effort
+}
+
 func buildAgyInteractiveArgv(j Job, effort, prompt string) []string {
 	settings, _ := json.Marshal(map[string]any{
 		"useG1Credits":      false,
@@ -464,8 +482,8 @@ func buildAgyInteractiveArgv(j Job, effort, prompt string) []string {
 	})
 	return []string{
 		"agy",
-		"--model", j.Seat.Model,
-		"--effort", effort,
+		"--model", AgyCLIModel(j.Seat.Model),
+		"--effort", AgyCLIEffort(j.Seat.Model, effort),
 		"--dangerously-skip-permissions",
 		"--settings", string(settings),
 		"-i", prompt,
@@ -525,8 +543,8 @@ func buildAgyHeadlessPersistArgv(j Job, cfg Interactive, effort, prompt string) 
 		bin, "run",
 		"--name", j.Task + "-" + j.ID,
 		"--cwd", j.Tree,
-		"--model", j.Seat.Model,
-		"--effort", effort,
+		"--model", AgyCLIModel(j.Seat.Model),
+		"--effort", AgyCLIEffort(j.Seat.Model, effort),
 		"--wave-timeout", (time.Duration(waveTimeoutSec) * time.Second).String(),
 		"--max-waves", strconv.Itoa(maxWaves),
 		"--wall-budget", (time.Duration(wallBudgetSec) * time.Second).String(),

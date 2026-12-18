@@ -573,8 +573,8 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 	case "agy":
 		inner = []string{
 			"agy",
-			"--model", spec.Seat.Model,
-			"--effort", "high",
+			"--model", runtime.AgyCLIModel(spec.Seat.Model),
+			"--effort", runtime.AgyCLIEffort(spec.Seat.Model, "high"),
 			"--dangerously-skip-permissions",
 			"-p", spec.PromptText,
 		}
@@ -584,7 +584,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 			"--no-session",
 			"--print",
 			"--mode", "text",
-			"--model", spec.Seat.Family + "/" + spec.Seat.Model,
+			"--model", runtime.PiModelSpec(spec.Seat),
 			"--thinking", "high",
 			"--tools", "read,grep,find,ls",
 			"--", spec.PromptText,

@@ -51,6 +51,16 @@ func inside(dir, path string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && filepath.IsLocal(rel)
 }
+
+// PiModelSpec formats a Seat as the `<provider>/<model>` spec expected by the
+// `pi` CLI and `pi-runner` wrapper.
+func PiModelSpec(s Seat) string {
+	if s.Family == "deepseek" && s.Model == "deepseek-v4.1-flash-free" {
+		return "opencode-zen/deepseek-v4.1-flash-free"
+	}
+	return s.Family + "/" + s.Model
+}
+
 func (s Seat) Interactive() bool {
 	return s.Valid() && slices.Contains([]string{"codex", "devin", "pi", "agy"}, s.Provider)
 }
@@ -170,7 +180,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			if j.Profile == book.ProfileQuick && j.Effort == "persistent" {
 				quickEffort = "high"
 			}
-			argv = []string{"pi", "--model", j.Seat.Family + "/" + j.Seat.Model, "--thinking", quickEffort, "--", prompt}
+			argv = []string{"pi", "--model", PiModelSpec(j.Seat), "--thinking", quickEffort, "--", prompt}
 		default:
 			// External confinement is opt-in for an enrolled isolated Core (e.g.
 			// rootless OCI). Local terminals always use Codex's own workspace sandbox.
@@ -232,7 +242,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		if j.Profile == book.ProfileQuick && j.Effort == "persistent" {
 			quickEffort = "high"
 		}
-		argv[2] = j.Seat.Family + "/" + j.Seat.Model
+		argv[2] = PiModelSpec(j.Seat)
 		argv = append(argv, "--thinking", quickEffort, "--", prompt)
 	case "agy":
 		if j.Role == "worker" && agyMode == AgyModeHeadlessPersist {

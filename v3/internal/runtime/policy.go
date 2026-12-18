@@ -28,6 +28,14 @@ var pool = []Seat{
 	{"pi", "google", "gemini-4-neon"},
 	{"pi", "google", "gemini-4-hydrogen"},
 	{"pi", "anthropic", "claude-opus-5.5"},
+	{"agy", "anthropic", "claude-opus-5.5"},
+	{"pi", "deepseek", "deepseek-v4.1-flash-free"},
+}
+
+// MatchesRoleEntry reports whether s matches a role_providers entry specified
+// either by provider name ("codex") or by exact seat key ("agy/gemini-4-neon").
+func MatchesRoleEntry(s Seat, entry string) bool {
+	return entry != "" && (s.Provider == entry || (s.Provider+"/"+s.Model) == entry)
 }
 
 func (s Seat) Valid() bool { return slices.Contains(pool, s) }
@@ -38,9 +46,19 @@ func (s Seat) Eligible(role string) bool {
 	switch role {
 	case "check":
 		return true
-	case "critic", "spec_critic", "arbiter", "spec_review":
+	case "critic", "spec_critic", "arbiter":
 		return s.Model != "gemini-4-hydrogen"
-	case "worker", "teamlead":
+	case "spec_review":
+		if s.Provider == "pi" && s.Family == "deepseek" {
+			return false
+		}
+		return s.Model != "gemini-4-hydrogen"
+	case "worker":
+		if s.Provider == "agy" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
+			return true
+		}
+		return s.Family != "anthropic" && s.Model != "gemini-4-hydrogen"
+	case "teamlead":
 		return s.Family != "anthropic" && s.Model != "gemini-4-hydrogen"
 	}
 	return false

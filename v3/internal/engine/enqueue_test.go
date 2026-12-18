@@ -76,6 +76,7 @@ func newEnqueueTestEnv(t *testing.T) *enqueueTestEnv {
 		project:  "demo",
 		seats: []runtime.Seat{
 			{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"},
 			{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
 			{Provider: "devin", Family: "devin", Model: "swe-2.1"},
 			{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
@@ -912,4 +913,63 @@ func TestEnqueueUnenrolledProjectInBook(t *testing.T) {
 		FastTrackReason: "fix",
 	})
 	assertFaultCode(t, err, "PROJECT_NOT_ENROLLED")
+}
+
+func TestEnqueuePreferredModelAgyOpusD139(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+
+	// Positive case: agy/claude-opus-5.5 is worker-eligible per D-139.
+	plan := EnqueuePlan{
+		PlanID:   "agy-opus-worker-01",
+		Project:  "demo",
+		Profile:  book.ProfileFeature,
+		Outcome:  "Verify D-139 opt-in AGY Opus worker",
+		SpecPath: "docs/spec.md",
+		Tickets: []EnqueueTicket{
+			{
+				IDRef:          "t1",
+				Title:          "Opt-in AGY Opus worker task",
+				DoD:            "Unit tests pass",
+				AllowedPaths:   []string{"v3/internal/runtime/policy.go"},
+				Priority:       2,
+				Stack:          "go",
+				Field:          "bluefield",
+				PreferredModel: "agy/claude-opus-5.5",
+			},
+		},
+	}
+	env.writeRepoFile("docs/plan-agy-opus.json", marshalPlan(t, plan))
+	sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan-agy-opus.json", "", book.ProfileFeature, "pass", 0, "", "", 1)
+
+	res, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:     "docs/plan-agy-opus.json",
+		SpecReviewID: sr.ID,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue with preferred_model=agy/claude-opus-5.5 failed: %v", err)
+	}
+	if len(res.Tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(res.Tasks))
+	}
+	st, err := env.book.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Tasks[res.Tasks[0].TaskID].Preferred; got != "agy/claude-opus-5.5" {
+		t.Fatalf("expected task Preferred=agy/claude-opus-5.5, got %q", got)
+	}
+
+	// Negative case: pi/claude-opus-5.5 remains ineligible for worker even when enrolled.
+	cfgWithPiOpus := env.cfg()
+	cfgWithPiOpus.Seats = append(cfgWithPiOpus.Seats, runtime.Seat{Provider: "pi", Family: "anthropic", Model: "claude-opus-5.5"})
+	piPlan := plan
+	piPlan.PlanID = "pi-opus-worker-01"
+	piPlan.Tickets[0].PreferredModel = "pi/claude-opus-5.5"
+	env.writeRepoFile("docs/plan-pi-opus.json", marshalPlan(t, piPlan))
+	_, err = Enqueue(cfgWithPiOpus, EnqueueRequest{
+		PlanFile:     "docs/plan-pi-opus.json",
+		SpecReviewID: sr.ID,
+	})
+	assertFaultCode(t, err, "PLAN_MODEL")
 }

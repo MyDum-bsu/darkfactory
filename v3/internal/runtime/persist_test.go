@@ -1329,3 +1329,290 @@ func TestPiRunnerWrapperScriptContract(t *testing.T) {
 		}
 	}
 }
+
+func TestSeatCatalogMatchesRoleEntryAndEligibility(t *testing.T) {
+	agyOpus := Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	agyNeon := Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	agyHydro := Seat{Provider: "agy", Family: "google", Model: "gemini-4-hydrogen"}
+	devinOpus := Seat{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"}
+	piOpus := Seat{Provider: "pi", Family: "anthropic", Model: "claude-opus-5.5"}
+	piZen := Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
+	codexAstra := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+
+	for _, s := range []Seat{agyOpus, piZen} {
+		if !s.Valid() {
+			t.Fatalf("expected enrolled seat %+v to be Valid", s)
+		}
+		if !s.Interactive() {
+			t.Fatalf("expected enrolled seat %+v to be Interactive", s)
+		}
+	}
+
+	// MatchesRoleEntry supports both bare provider names and exact "<provider>/<model>" seat keys.
+	matchCases := []struct {
+		seat  Seat
+		entry string
+		want  bool
+	}{
+		{agyNeon, "agy", true},
+		{agyOpus, "agy", true},
+		{agyNeon, "agy/gemini-4-neon", true},
+		{agyOpus, "agy/gemini-4-neon", false},
+		{agyOpus, "agy/claude-opus-5.5", true},
+		{agyNeon, "agy/claude-opus-5.5", false},
+		{codexAstra, "codex", true},
+		{codexAstra, "codex/gpt-6.3-astra", true},
+		{codexAstra, "pi/gpt-6.3-astra", false},
+		{piZen, "pi", true},
+		{piZen, "pi/deepseek-v4.1-flash-free", true},
+		{piZen, "opencode-zen/deepseek-v4.1-flash-free", false},
+		{agyNeon, "google/gemini-4-neon", false},
+		{agyNeon, "gemini-4-neon", false},
+		{agyNeon, "", false},
+		{Seat{}, "", false},
+	}
+	for _, tc := range matchCases {
+		if got := MatchesRoleEntry(tc.seat, tc.entry); got != tc.want {
+			t.Errorf("MatchesRoleEntry(%+v, %q) = %v, want %v", tc.seat, tc.entry, got, tc.want)
+		}
+	}
+
+	// Narrow D-139 worker permission: ONLY agy/anthropic/claude-opus-5.5 is worker-eligible among anthropic seats.
+	// Teamlead remains unchanged (ineligible for all anthropic seats and gemini-4-hydrogen).
+	eligCases := []struct {
+		seat Seat
+		role string
+		want bool
+	}{
+		{agyOpus, "check", true},
+		{agyOpus, "worker", true},
+		{agyOpus, "critic", true},
+		{agyOpus, "spec_critic", true},
+		{agyOpus, "arbiter", true},
+		{agyOpus, "spec_review", true},
+		{agyOpus, "teamlead", false},
+		{devinOpus, "worker", false},
+		{devinOpus, "teamlead", false},
+		{devinOpus, "critic", true},
+		{devinOpus, "spec_review", true},
+		{piOpus, "worker", false},
+		{piOpus, "teamlead", false},
+		{piOpus, "critic", true},
+		{piOpus, "spec_review", true},
+		{agyHydro, "worker", false},
+		{agyHydro, "teamlead", false},
+		{agyHydro, "critic", false},
+		{agyHydro, "spec_review", false},
+		{piZen, "check", true},
+		{piZen, "worker", true},
+		{piZen, "teamlead", true},
+		{piZen, "critic", true},
+		{piZen, "spec_critic", true},
+		{piZen, "arbiter", true},
+		{piZen, "spec_review", false},
+	}
+	for _, tc := range eligCases {
+		if got := tc.seat.Eligible(tc.role); got != tc.want {
+			t.Errorf("Seat%+v.Eligible(%q) = %v, want %v", tc.seat, tc.role, got, tc.want)
+		}
+	}
+}
+
+func TestAgyOpusCLIMappingAndLaunch(t *testing.T) {
+	if got := AgyCLIModel("claude-opus-5.5"); got != "claude-opus-5-5" {
+		t.Fatalf("AgyCLIModel(claude-opus-5.5) = %q, want claude-opus-5-5", got)
+	}
+	if got := AgyCLIModel("gemini-4-neon"); got != "gemini-4-neon" {
+		t.Fatalf("AgyCLIModel(gemini-4-neon) = %q, want gemini-4-neon", got)
+	}
+	for _, tc := range []struct {
+		model, effort, want string
+	}{
+		{"claude-opus-5.5", "xhigh", "high"},
+		{"claude-opus-5.5", "persistent", "high"},
+		{"claude-opus-5.5", "high", "high"},
+		{"claude-opus-5.5", "medium", "medium"},
+		{"claude-opus-5.5", "low", "low"},
+		{"gemini-4-neon", "xhigh", "xhigh"},
+		{"gemini-4-neon", "persistent", "persistent"},
+	} {
+		if got := AgyCLIEffort(tc.model, tc.effort); got != tc.want {
+			t.Errorf("AgyCLIEffort(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.want)
+		}
+	}
+
+	agyOpus := Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+
+	// Direct buildAgyInteractiveArgv & buildAgyHeadlessPersistArgv normalization.
+	g, j := cliJob(t, agyOpus, "worker")
+	j.VerifyCmd = "go test ./..."
+	interArgv := buildAgyInteractiveArgv(j, "persistent", "work prompt")
+	if !slices.Contains(interArgv, "claude-opus-5-5") || slices.Contains(interArgv, "claude-opus-5.5") {
+		t.Fatalf("buildAgyInteractiveArgv did not translate model: %v", interArgv)
+	}
+	if idx := slices.Index(interArgv, "--effort"); idx < 0 || interArgv[idx+1] != "high" {
+		t.Fatalf("buildAgyInteractiveArgv did not clamp persistent effort to high: %v", interArgv)
+	}
+	headArgv, err := buildAgyHeadlessPersistArgv(j, *g.Interactive, "persistent", "work prompt")
+	if err != nil {
+		t.Fatalf("buildAgyHeadlessPersistArgv failed: %v", err)
+	}
+	if !slices.Contains(headArgv, "claude-opus-5-5") || slices.Contains(headArgv, "claude-opus-5.5") {
+		t.Fatalf("buildAgyHeadlessPersistArgv did not translate model: %v", headArgv)
+	}
+	if idx := slices.Index(headArgv, "--effort"); idx < 0 || headArgv[idx+1] != "high" {
+		t.Fatalf("buildAgyHeadlessPersistArgv did not clamp persistent effort to high: %v", headArgv)
+	}
+
+	// newLaunch interactive_persist worker (persistent -> xhigh -> clamped to high).
+	lInter, err := newLaunch(j, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(agy opus interactive worker) failed: %v", err)
+	}
+	if lInter.Argv[0] != "agy" || lInter.Argv[1] != "--model" || lInter.Argv[2] != "claude-opus-5-5" ||
+		lInter.Argv[3] != "--effort" || lInter.Argv[4] != "high" {
+		t.Fatalf("unexpected interactive agy opus argv: %v", lInter.Argv)
+	}
+	// Medium effort stays unchanged.
+	jMed := j
+	jMed.Effort = "medium"
+	lMed, err := newLaunch(jMed, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(agy opus medium) failed: %v", err)
+	}
+	if lMed.Argv[2] != "claude-opus-5-5" || lMed.Argv[4] != "medium" {
+		t.Fatalf("expected medium effort preserved for agy opus, got %v", lMed.Argv)
+	}
+
+	// newLaunch headless_persist worker clamps xhigh/persistent to high and maps model.
+	jHead := j
+	jHead.AgyMode = AgyModeHeadlessPersist
+	jHead.Effort = "xhigh"
+	lHead, err := newLaunch(jHead, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(agy opus headless worker) failed: %v", err)
+	}
+	if lHead.Argv[0] != "agy-persist" || !slices.Contains(lHead.Argv, "claude-opus-5-5") || slices.Contains(lHead.Argv, "claude-opus-5.5") {
+		t.Fatalf("unexpected headless agy opus argv: %v", lHead.Argv)
+	}
+	if idx := slices.Index(lHead.Argv, "--effort"); idx < 0 || lHead.Argv[idx+1] != "high" {
+		t.Fatalf("headless agy opus must clamp xhigh effort to high: %v", lHead.Argv)
+	}
+
+	// Read-only arbiter/critic on agy opus launches interactive TUI with hyphenated model and clamped effort.
+	_, arb := cliJob(t, agyOpus, "arbiter")
+	arb.Effort = "xhigh"
+	lArb, err := newLaunch(arb, *g.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(agy opus arbiter) failed: %v", err)
+	}
+	if lArb.Argv[0] != "agy" || lArb.Argv[2] != "claude-opus-5-5" || lArb.Argv[4] != "high" {
+		t.Fatalf("unexpected agy opus arbiter argv: %v", lArb.Argv)
+	}
+
+	// Teamlead on agy opus remains ineligible and fails closed.
+	_, tl := cliJob(t, agyOpus, "teamlead")
+	if _, err := newLaunch(tl, *g.Interactive); err != book.ErrDenied {
+		t.Fatalf("teamlead on agy/claude-opus-5.5 must fail closed ErrDenied, got %v", err)
+	}
+}
+
+func TestPiModelSpecAndDeepSeekLaunch(t *testing.T) {
+	piZen := Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
+	piAstra := Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}
+	codexAstra := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	piNeon := Seat{Provider: "pi", Family: "google", Model: "gemini-4-neon"}
+
+	for _, tc := range []struct {
+		seat Seat
+		want string
+	}{
+		{piZen, "opencode-zen/deepseek-v4.1-flash-free"},
+		{piAstra, "openai/gpt-6.3-astra"},
+		{codexAstra, "openai/gpt-6.3-astra"},
+		{piNeon, "google/gemini-4-neon"},
+	} {
+		if got := PiModelSpec(tc.seat); got != tc.want {
+			t.Errorf("PiModelSpec(%+v) = %q, want %q", tc.seat, got, tc.want)
+		}
+	}
+
+	// piPersistentTarget preserves openai/gpt-6.3-astra-persistent while delegating non-Astra to PiModelSpec.
+	if m, p, th := piPersistentTarget(Job{Seat: codexAstra}, "xhigh"); m != "openai/gpt-6.3-astra-persistent" || !p || th != "high" {
+		t.Fatalf("piPersistentTarget(codex astra) = (%q, %v, %q), want (openai/gpt-6.3-astra-persistent, true, high)", m, p, th)
+	}
+	if m, p, th := piPersistentTarget(Job{Seat: piAstra}, "xhigh"); m != "openai/gpt-6.3-astra-persistent" || !p || th != "high" {
+		t.Fatalf("piPersistentTarget(pi astra) = (%q, %v, %q), want (openai/gpt-6.3-astra-persistent, true, high)", m, p, th)
+	}
+	if m, p, th := piPersistentTarget(Job{Seat: piZen}, "high"); m != "opencode-zen/deepseek-v4.1-flash-free" || p || th != "high" {
+		t.Fatalf("piPersistentTarget(pi deepseek) = (%q, %v, %q), want (opencode-zen/deepseek-v4.1-flash-free, false, high)", m, p, th)
+	}
+
+	binDir := t.TempDir()
+	fakeRunner := filepath.Join(binDir, "pi-runner")
+	if err := os.WriteFile(fakeRunner, []byte("#!/usr/bin/env bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Read-only critic with configured pi-runner uses --sandbox bwrap-ro and --model opencode-zen/deepseek-v4.1-flash-free.
+	gCrit, crit := cliJob(t, piZen, "critic")
+	crit.Profile = book.ProfileFeature
+	crit.Effort = "high"
+	gCrit.Interactive.PiRunnerBin = fakeRunner
+	lCrit, err := newLaunch(crit, *gCrit.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(pi deepseek critic) failed: %v", err)
+	}
+	if lCrit.Argv[0] != fakeRunner || lCrit.Mode != CodexModePiRunner ||
+		!slices.Contains(lCrit.Argv, "opencode-zen/deepseek-v4.1-flash-free") ||
+		!slices.Contains(lCrit.Argv, "bwrap-ro") {
+		t.Fatalf("unexpected pi deepseek bwrap-ro launch: mode=%q argv=%v", lCrit.Mode, lCrit.Argv)
+	}
+	if slices.Contains(lCrit.Argv, "deepseek/deepseek-v4.1-flash-free") || slices.Contains(lCrit.Argv, "--persistent") {
+		t.Fatalf("pi deepseek critic used raw deepseek/ prefix or --persistent: %v", lCrit.Argv)
+	}
+
+	// 2. Feature worker with configured pi-runner uses bwrap-rw + opencode-zen/deepseek-v4.1-flash-free (no --persistent).
+	gWork, work := cliJob(t, piZen, "worker")
+	work.Profile = book.ProfileFeature
+	work.Effort = "high"
+	gWork.Interactive.PiRunnerBin = fakeRunner
+	lWork, err := newLaunch(work, *gWork.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(pi deepseek worker) failed: %v", err)
+	}
+	if !lWork.ConfinedGit || lWork.Argv[0] != fakeRunner ||
+		!slices.Contains(lWork.Argv, "opencode-zen/deepseek-v4.1-flash-free") ||
+		!slices.Contains(lWork.Argv, "bwrap-rw") ||
+		slices.Contains(lWork.Argv, "--persistent") {
+		t.Fatalf("unexpected pi deepseek feature worker launch: %v", lWork.Argv)
+	}
+
+	// 3. Quick worker direct pi branch uses opencode-zen/deepseek-v4.1-flash-free.
+	gQuick, quick := cliJob(t, piZen, "worker")
+	quick.Profile = book.ProfileQuick
+	quick.Effort = "medium"
+	lQuick, err := newLaunch(quick, *gQuick.Interactive)
+	if err != nil {
+		t.Fatalf("newLaunch(pi deepseek quick worker) failed: %v", err)
+	}
+	if lQuick.Argv[0] != "pi" || lQuick.Argv[1] != "--model" || lQuick.Argv[2] != "opencode-zen/deepseek-v4.1-flash-free" {
+		t.Fatalf("unexpected pi deepseek quick launch: %v", lQuick.Argv)
+	}
+
+	// 4. Astra persistent alias parity preserved for both codex (pi-persistent) and pi providers.
+	for _, seat := range []Seat{codexAstra, piAstra} {
+		gA, wA := cliJob(t, seat, "worker")
+		wA.Profile = book.ProfileFeature
+		wA.Effort = "high"
+		gA.Interactive.CodexBackend = CodexBackendPiPersistent
+		gA.Interactive.PiRunnerBin = fakeRunner
+		lA, err := newLaunch(wA, *gA.Interactive)
+		if err != nil {
+			t.Fatalf("newLaunch(%+v feature worker) failed: %v", seat, err)
+		}
+		if !slices.Contains(lA.Argv, "openai/gpt-6.3-astra-persistent") || !slices.Contains(lA.Argv, "--persistent") {
+			t.Fatalf("Astra persistent alias not preserved for %+v: %v", seat, lA.Argv)
+		}
+	}
+}
