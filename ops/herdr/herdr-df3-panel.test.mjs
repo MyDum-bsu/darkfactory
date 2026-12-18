@@ -750,6 +750,17 @@ test("Pi renders full-width with compact units, hides dead OpenCode Go and zero-
   assert.ok(compactText(activeTree).includes(original));
   assert.equal(textOf(activeTree).match(/OpenCode Go/g).length, 1);
 
+  // Free Devin plan auto-hides so Codex Pro takes full width; paid Devin Pro automatically reappears.
+  const freeDevin = { id: "devin", label: "Devin Free", status: "ok", plan: "Free", windows: [{ label: "Devin Daily", remPct: 100 }] };
+  const codexOk = { id: "codex", label: "Codex Pro", status: "ok", windows: [{ label: "Weekly", remPct: 33 }] };
+  host.shared.set("df.telemetry", { quotas: { providers: [freeDevin, codexOk] } });
+  const freeTree = view.render();
+  assert.doesNotMatch(textOf(freeTree), /Devin Free|Devin Pro|Devin Daily/);
+  assert.match(textOf(freeTree), /Codex Pro/);
+  const proDevin = { id: "devin", label: "Devin Pro", status: "ok", plan: "Pro", windows: [{ label: "Devin Daily", remPct: 80 }] };
+  host.shared.set("df.telemetry", { quotas: { providers: [proDevin, codexOk] } });
+  assert.match(textOf(view.render()), /Devin Pro.*80%/);
+
   // Multi-model breakdown shows only active short names with request + compact token summary.
   host.execImpl = () => piResult(piSample(now));
   await view.refreshPiGeminiUltra();

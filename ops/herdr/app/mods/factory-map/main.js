@@ -956,9 +956,12 @@ export default class FactoryMap extends View {
     };
 
     const byId = new Map(providers.map((p) => [p.id, p]));
+    const isPaidActive = (pr) => Boolean(
+      pr && pr.status === "ok" && Array.isArray(pr.windows) && pr.windows.length > 0 && !/^free$/i.test(String(pr.plan || "").trim())
+    );
     const tabDefs = [
-      { id: "opencode", label: "OpenCode", pr: byId.get("opencode") },
-      { id: "devin", label: "Devin", pr: byId.get("devin") },
+      { id: "opencode", label: "OpenCode", pr: isPaidActive(byId.get("opencode")) ? byId.get("opencode") : null },
+      { id: "devin", label: "Devin", pr: isPaidActive(byId.get("devin")) ? byId.get("devin") : null },
       { id: "codex", label: "Codex", pr: byId.get("codex") },
       { id: "antigravity", label: "Antigravity", pr: byId.get("antigravity") },
       { id: "cloud", label: "Cloud €", pr: null },
@@ -1643,8 +1646,11 @@ export default class FactoryMap extends View {
           if (agy) { rows.push(renderAgyCard(agy)); used.add("antigravity"); }
 
           const devin = byId.get("devin");
+          const devinActive = Boolean(
+            devin && devin.status === "ok" && Array.isArray(devin.windows) && devin.windows.length > 0 && !/^free$/i.test(String(devin.plan || "").trim())
+          );
           const codex = byId.get("codex");
-          if (devin && codex) {
+          if (devinActive && codex) {
             rows.push(
               h_flex().gap(8)
                 .child(renderTilesCard(devin, (el) => el.w("63%")))
@@ -1653,7 +1659,8 @@ export default class FactoryMap extends View {
             used.add("devin");
             used.add("codex");
           } else {
-            if (devin) { rows.push(renderTilesCard(devin)); used.add("devin"); }
+            if (devinActive) { rows.push(renderTilesCard(devin)); }
+            used.add("devin");
             if (codex) { rows.push(renderTilesCard(codex)); used.add("codex"); }
           }
 
