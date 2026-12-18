@@ -416,9 +416,6 @@ func ResolveAuthorProvenance(repo string, pkt Packet, log SessionLog, declaredAu
 			if fam == "" {
 				fam = NormalizeFamily(entry.Source)
 			}
-			if fam == "" {
-				continue
-			}
 			for _, tc := range entry.ToolCalls {
 				toolName := tc.Name
 				if toolName == "" {
@@ -429,6 +426,9 @@ func ResolveAuthorProvenance(repo string, pkt Packet, log SessionLog, declaredAu
 				}
 				for _, tp := range extractToolTargetPaths(tc) {
 					if toolPathMatchesDoc(repo, tp, doc) {
+						if fam == "" {
+							return nil, fault.New("AUTHOR_PROVENANCE_MISSING", "Transcript edit to reviewed document has ambiguous or unknown authoring model family")
+						}
 						docFams[fam] = true
 						anyExtracted[fam] = true
 					}

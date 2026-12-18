@@ -2239,6 +2239,29 @@ func TestNormalizeFamilyAndAuthorProvenanceRejectsBareAgy(t *testing.T) {
 	// Without model or explicit --author-family, bare source:"agy" MUST NOT be inferred as google.
 	_, err = ResolveAuthorProvenance(f.repo, pkt, sess, "")
 	assertFaultCode(t, err, "AUTHOR_PROVENANCE_MISSING")
+
+	// Mixed authorship regression: even when Git commits establish Author-Family: openai
+	// (and --author-family openai is supplied), an ambiguous bare source:"agy" edit to a reviewed
+	// document MUST fail closed with AUTHOR_PROVENANCE_MISSING instead of silently dropping the co-author.
+	gitRun := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", append([]string{"-C", f.repo}, args...)...)
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@localhost",
+			"GIT_COMMITTER_NAME=Dev", "GIT_COMMITTER_EMAIL=dev@localhost",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	gitRun("init", "-b", "main")
+	gitRun("add", f.specRel, f.planRel, f.tickRel)
+	gitRun("commit", "-m", "Draft spec and plan\n\nAuthor-Family: openai")
+
+	_, err = ResolveAuthorProvenance(f.repo, pkt, sess, "")
+	assertFaultCode(t, err, "AUTHOR_PROVENANCE_MISSING")
+	_, err = ResolveAuthorProvenance(f.repo, pkt, sess, "openai")
+	assertFaultCode(t, err, "AUTHOR_PROVENANCE_MISSING")
 }
 
 func TestResolveBookQuotaAtRespectsNewerInvalidationAndCooldown(t *testing.T) {
