@@ -2,17 +2,18 @@
   "plan_id": "wave2-rebrand-phase1-rest-v4",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Deliver all 14 strictly serialized single-subsystem D-103 controller tickets of Wave 2-R Phase 1 in linear order W2R-P1-05 (root fleet requalification: 5B critic must also audit full 2-file Q28 range 460e82a4..HEAD across v3/ops/cutover/fleet-prod.json and v3/cmd/df3/portfolio_test.go without changing scope base, plus rendered-fleet routing/fallback tests and darkfactory l1_cmd selector) -> W2R-P1-01b (security_audit: true excluding openai; 5B critic must also audit full 2-file range a814e821..HEAD across v3/internal/book/{book.go,events_test.go} without changing scope base) -> W2R-P1-02..04 -> W2R-P1-06..14 (<=4 primary files each, priority 1, all 14 earning native controller book.Proof receipts): race-free book.OpenExisting + --existing-only, fail-closed DF_*/DF3_* env & credential compat across CLI/telemetry/checks/runtime/Herdr, private FD 4 dual-proof handoff & RO/RW /.config/df* isolation in pi-runner with fail-closed non-skipped Linux/bwrap gate, df/T* branches (including release recovery) & df-* runs, unified hash-matched review bundle continuity across df-live/df3-live, Control Room browser credential migration & lockfile/docker-smoke rebrand, and Herdr single-active-Book panel + deployer rebrand.",
+  "outcome": "Deliver all 14 strictly serialized single-subsystem D-103 controller tickets of Wave 2-R Phase 1 in linear order W2R-P1-05 (root fleet requalification: 5B critic must also audit full 2-file Q28/D19 range 460e82a4..HEAD across v3/ops/cutover/fleet-prod.json and v3/cmd/df3/portfolio_test.go without changing scope base, plus real package-engine routing/fallback tests in v3/internal/engine/quota_test.go and darkfactory l1_cmd selector) -> W2R-P1-01b (defensive feature ticket per D19, no security_audit flag; 5B critic must also audit full 2-file range a814e821..HEAD across v3/internal/book/{book.go,events_test.go} without changing scope base) -> W2R-P1-02..04 -> W2R-P1-06..14 (<=4 primary files each, priority 1, all 14 earning native controller book.Proof receipts): race-free book.OpenExisting + --existing-only, fail-closed DF_*/DF3_* env & credential compat across CLI/telemetry/checks/runtime/Herdr, private FD 4 dual-proof handoff & RO/RW /.config/df* isolation in pi-runner with fail-closed non-skipped Linux/bwrap gate, df/T* branches (including release recovery) & df-* runs, unified hash-matched review bundle continuity across df-live/df3-live, Control Room browser credential migration & lockfile/docker-smoke rebrand, and Herdr single-active-Book panel + deployer rebrand.",
   "spec_path": "docs/specs/wave2-rebrand-phase1-spec.md",
   "tickets": [
     {
       "id_ref": "W2R-P1-05",
-      "title": "W2R-P1-05: Switch darkfactory l1_cmd to v3/dfc selector, verify rendered fleet routing/fallback & requalify Q28 fleet baseline (5B also audit full 460e82a4..HEAD on v3/ops/cutover/fleet-prod.json and v3/cmd/df3/portfolio_test.go; keep scope base)",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-05): (1) Update darkfactory l1_cmd in v3/ops/cutover/fleet-prod.json to select v3 or dfc and exit 2 fail-closed when neither exists; (2) Add a test in v3/cmd/df3/cutover_test.go rendering real fleet YAML via generate-fleet.sh (--registry, pinned --image, --output), extracting darkfactory l1_cmd selector, and executing it in v3-only, dfc-only, and neither-exists temp fixtures; (3) Add a deterministic rendered-fleet routing/fallback test in v3/cmd/df3/portfolio_test.go verifying actual worker/5A/5B/Stage-3 selection for security_audit=true (excludes openai -> Neon + Opus/Opus), routine feature with all 3 seats funded (Neon + Opus 5A + Astra 5B), Neon=0% fallback (Astra + Opus/Opus), and Stage 3 SelectSeat ranking/fallback while preserving cross-family and D-137 invariants; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/engine/... ./internal/specreview/... passes with 0 hygiene hits (5B review must explicitly record auditing full 460e82a4..HEAD on v3/ops/cutover/fleet-prod.json and v3/cmd/df3/portfolio_test.go without changing controller scope base).",
+      "title": "W2R-P1-05: Switch darkfactory l1_cmd to v3/dfc selector, test real engine routing/fallback & requalify Q28/D19 fleet baseline (5B also audit full 460e82a4..HEAD on v3/ops/cutover/fleet-prod.json and v3/cmd/df3/portfolio_test.go; keep scope base)",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-05): (1) Update darkfactory l1_cmd in v3/ops/cutover/fleet-prod.json to select v3 or dfc and exit 2 fail-closed when neither exists while preserving D19 critic=[agy/claude-opus-5.5, agy/gemini-4-neon]; (2) Add a test in v3/cmd/df3/cutover_test.go rendering real fleet YAML via generate-fleet.sh (--registry, pinned --image, --output), extracting darkfactory l1_cmd selector, and executing it in v3-only, dfc-only, and neither-exists temp fixtures; (3) In v3/internal/engine/quota_test.go (inside package engine), load the D19 fleet-prod.json seats/role_providers and directly exercise real routeWorkerForTask, routeReviewForTask, routeReviewWithPreference, and specreview.SelectSeat across W2R-P1-05 preferred codex (Neon>=5% 5A=Neon vs Neon<5% 5A=Opus), defensive feature with Neon>=5% (Neon worker + Opus 5A/5B, 0 openai), feature with Neon<5% fallback (codex worker + Opus 5A/5B, no errQuota), security_audit=true + Neon<5% fail-closed errQuota, and Stage 3 SelectSeat ranking/fallback; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/engine/... ./internal/specreview/... passes with 0 hygiene hits (5B review must explicitly record auditing full 460e82a4..HEAD on v3/ops/cutover/fleet-prod.json and v3/cmd/df3/portfolio_test.go without changing controller scope base).",
       "allowed_paths": [
         "v3/ops/cutover/fleet-prod.json",
         "v3/cmd/df3/cutover_test.go",
-        "v3/cmd/df3/portfolio_test.go"
+        "v3/cmd/df3/portfolio_test.go",
+        "v3/internal/engine/quota_test.go"
       ],
       "priority": 1,
       "stack": "go",
@@ -34,8 +35,7 @@
       "priority": 1,
       "stack": "go",
       "field": "bluefield",
-      "review_mode": "dual",
-      "security_audit": true
+      "review_mode": "dual"
     },
     {
       "id_ref": "W2R-P1-02",

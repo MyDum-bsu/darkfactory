@@ -48,7 +48,6 @@
     ],
     "critic": [
       "agy/claude-opus-5.5",
-      "codex",
       "agy/gemini-4-neon"
     ],
     "spec_review": [
