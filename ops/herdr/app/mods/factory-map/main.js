@@ -1310,43 +1310,90 @@ export default class FactoryMap extends View {
     const data = this.piGeminiUltra;
     const nowMs = Date.now();
     const ageMs = data ? nowMs - data.collectedAtMs : Infinity;
-    const card = v_flex().id("pi-gemini-ultra-card").min_w(0).p(11).gap(8).rounded(10)
+    const card = v_flex().id("pi-gemini-ultra-card").w_full().min_w(0).p(11).gap(8).rounded(10)
       .bg(u.cardBg).border(1).border_color(u.border);
-    const header = h_flex().items_center().justify_between().flex_wrap().gap(5)
-      .child(div().text_size(12).font_weight(500).text_color(u.title).child("Pi · Gemini Ultra"));
+    const titleEl = div().text_size(12).font_weight(500).text_color(u.title).truncate().child("Pi · Gemini Ultra");
     if (ageMs > PI_ULTRA_EXPIRE_MS || ageMs < -PI_ULTRA_CLOCK_SKEW_MS) {
       const notice = data ? "telemetry stale / unavailable" : "telemetry unavailable";
-      return card.child(header).child(div().text_size(10).text_color(c.dim).child(notice));
+      return card
+        .child(h_flex().items_center().justify_between().gap(6).child(titleEl))
+        .child(div().text_size(10).text_color(c.dim).child(notice));
     }
 
     // Deadlines can pass between polls, even before the sample becomes stale.
     const stale = ageMs > PI_ULTRA_STALE_MS;
     const oauth = data.oauth.status === "connected" && data.oauth.expiresAtMs <= nowMs ? "expired" : data.oauth.status;
     const exhausted = data.rateLimitState === "429 Exhausted" && data.rateLimitUntilMs > nowMs;
-    if (stale) header.child(this.renderProvenancePill(c, u, mono, { label: "stale", tone: "accent" }));
-    if (exhausted || !stale || data.rateLimitState === "OK") {
-      header.child(div().px(5).py(1).rounded(4).text_size(9.5).whitespace_nowrap()
-        .bg(exhausted ? c.dangerBg : c.doneBg).text_color(exhausted ? c.danger : c.doneText)
-        .child(exhausted ? "429 Exhausted" : "OK"));
-    }
 
-    const tokenLine = (counts) => `${counts.input} / ${counts.cacheRead} / ${counts.output}`;
-    const countRow = (label, counts) => h_flex().flex_wrap().justify_between().gap(3)
-      .child(div().text_size(9.5).text_color(c.soft).child(label))
-      .child(div().text_size(9.5).text_color(c.dim).child(`${counts.requests} ${counts.requests === 1 ? "req" : "reqs"}`));
-    const tile = (label, totals) => v_flex().flex_1().min_w(140).p(6).gap(4).rounded(7).bg(u.tileBg)
-      .child(countRow(label, totals))
-      .child(div().text_size(9.5).text_color(c.dim).child("in / cache / out"))
-      .child(div().text_size(10.5).font_weight(600).text_color(u.hero).child(tokenLine(totals)))
-      .children(PI_ULTRA_MODELS.map((model) => {
-        const counts = totals.byModel[model];
-        return v_flex().gap(1).child(countRow(model, counts))
-          .child(div().text_size(9.5).text_color(c.dim).child(tokenLine(counts)));
-      }));
+    const badges = h_flex().items_center().gap(6)
+      .child(div().text_size(10).font_family(mono).text_color(c.faint).whitespace_nowrap()
+        .child(`${data.daysLeft}d · Jan 9 '27`));
+    if (stale) badges.child(this.renderProvenancePill(c, u, mono, { label: "stale", tone: "accent" }));
+    if (oauth !== "connected") {
+      badges.child(div().px(5).py(1).rounded(4).text_size(9.5).whitespace_nowrap()
+        .bg(c.dangerBg).text_color(c.danger).child(`OAuth ${oauth}`));
+    }
+    if (exhausted || !stale || data.rateLimitState === "OK") {
+      badges.child(div().px(5).py(1).rounded(4).text_size(9.5).whitespace_nowrap()
+        .bg(exhausted ? c.dangerBg : c.doneBg).text_color(exhausted ? c.danger : c.doneText)
+        .child(exhausted ? "429 Exhausted" : (oauth === "connected" ? "OAuth OK" : "OK")));
+    }
+    const header = h_flex().items_center().justify_between().gap(6).child(titleEl).child(badges);
+
+    const fmtTok = (v) => {
+      if (!Number.isFinite(v) || v <= 0) return "0";
+      if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(1)}B`;
+      if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+      if (v >= 1_000) return v >= 100_000 ? `${Math.round(v / 1_000)}k` : `${(v / 1_000).toFixed(1)}k`;
+      return String(Math.round(v));
+    };
+    const fmtInt = (v) => String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    const fmtReqs = (n) => `${fmtInt(n)} ${n === 1 ? "req" : "reqs"}`;
+    const shortModel = (m) => m.replace(/^gemini-(?:4-|3\.5-)/, "");
+    const tokTotal = (x) => x.input + x.cacheRead + x.output;
+
+    const metricCol = (lbl, val) => v_flex().min_w(0).gap(1)
+      .child(div().text_size(9).text_color(c.faint).child(lbl))
+      .child(div().text_size(10).font_family(mono).text_color(c.soft).whitespace_nowrap().child(fmtTok(val)));
+
+    const tile = (label, totals) => {
+      const total = tokTotal(totals);
+      const active = PI_ULTRA_MODELS
+        .map((m) => ({ name: shortModel(m), counts: totals.byModel[m] }))
+        .filter((x) => x.counts && (x.counts.requests > 0 || tokTotal(x.counts) > 0));
+      const box = v_flex().flex_1().min_w(0).p(9).gap(6).rounded(7).bg(u.tileBg)
+        .child(
+          h_flex().items_center().justify_between().gap(4)
+            .child(div().text_size(10).font_weight(500).text_color(c.dim).truncate().child(label))
+            .child(div().text_size(10).font_family(mono).text_color(c.faint).whitespace_nowrap().child(fmtReqs(totals.requests)))
+        );
+      if (totals.requests === 0 && total === 0) {
+        return box.child(div().text_size(14).font_family(mono).font_weight(600).text_color(c.dim).child("0 tok"));
+      }
+      box
+        .child(div().text_size(14.5).font_family(mono).font_weight(600).text_color(u.hero).child(`${fmtTok(total)} tok`))
+        .child(
+          h_flex().justify_between().gap(6)
+            .child(metricCol("in", totals.input))
+            .child(metricCol("cache", totals.cacheRead))
+            .child(metricCol("out", totals.output))
+        );
+      if (active.length > 0) {
+        box.child(div().h(1).w_full().bg(u.border));
+        box.children(active.map(({ name, counts }) => {
+          const right = active.length === 1
+            ? fmtReqs(counts.requests)
+            : `${fmtInt(counts.requests)} · ${fmtTok(tokTotal(counts))}`;
+          return h_flex().items_center().justify_between().gap(4)
+            .child(div().text_size(9.5).text_color(c.soft).truncate().child(name))
+            .child(div().text_size(9.5).font_family(mono).text_color(c.faint).whitespace_nowrap().child(right));
+        }));
+      }
+      return box;
+    };
+
     return card.child(header)
-      .child(div().text_size(10).text_color(c.soft).child(`OAuth ${oauth} · ${data.daysLeft}d left · Jan 9 '27`))
-      .child(h_flex().flex_wrap().gap(6).font_family(mono)
-        .child(tile("Today (UTC)", data.today)).child(tile("Pilot", data.pilot)));
+      .child(h_flex().gap(7).child(tile("Today (UTC)", data.today)).child(tile("Pilot", data.pilot)));
   }
 
   renderFleetView(c) {
@@ -1610,15 +1657,12 @@ export default class FactoryMap extends View {
           }
 
           const opencode = byId.get("opencode");
+          const opencodeActive = Boolean(
+            opencode && opencode.status === "ok" && Array.isArray(opencode.windows) && opencode.windows.length > 0
+          );
           const piCard = this.renderPiGeminiUltraCard(c, u, mono);
-          if (opencode && this.piGeminiUltra) {
-            rows.push(h_flex().gap(8)
-              .child(renderTilesCard(opencode, (el) => el.flex_1()))
-              .child(piCard.flex_1()));
-          } else {
-            if (opencode) rows.push(renderTilesCard(opencode));
-            rows.push(piCard.w_full());
-          }
+          if (opencodeActive) rows.push(renderTilesCard(opencode));
+          rows.push(piCard.w_full());
           used.add("opencode");
 
           for (const pr of providers) {
