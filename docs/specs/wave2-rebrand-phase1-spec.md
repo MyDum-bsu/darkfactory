@@ -1,13 +1,13 @@
 # Wave 2-R Phase 1 Specification: Drop `"3"`/`"v3"`/`"df3"` Compatibility & Naming Prep (Pre-Cutover)
 
-Status: active (Owner `2026-12-18 08:31 UTC` directive to remove `"3"` across the entire Darkfactory project; Stage 1 Grilling `Q7 A` approved full 2-phase `W2-R` rollout; Owner `2026-12-18 11:11 UTC` confirmed executing `W2-R` before `opencode` provider integration; revised post-`SR49` closing all remaining findings `W2R-P1-R1-01`, `R1-02`, `R1-05`, `R1-08`, `R1-12`, `R1-13`, `R2-01`, `R2-02`).
+Status: active (Owner `2026-12-18 08:31 UTC` directive to remove `"3"` across the entire Darkfactory project; Stage 1 Grilling `Q7 A` approved full 2-phase `W2-R` rollout; Owner `2026-12-18 11:11 UTC` confirmed executing `W2-R` before `opencode` provider integration; revised post-`SR50` closing `W2R-P1-R1-13`, `W2R-P1-R3-01`, `W2R-P1-R3-02`).
 
 ## 1. Objective & 2-Phase Safety Architecture
 
 Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the entire Darkfactory codebase, host state, systemd units, Control Room UI, Herdr panel, and docs, using a safe 2-phase transition with 1-release `DF3_*` compat reads and a controlled brief restart window (`~2–5s`, allowed authenticated probe gap `<= 10s`) with **zero lost `book.db` events**:
 
 - **Phase 1 (this specification — 14 strictly serialized `D-103`-compliant tickets, each `<= 4` primary source files and 1 cohesive subsystem, all using valid controller priority `1` with ordering strictly via linear `deps`, running on the current `v3/` tree):**
-  1. Add race-free `book.OpenExisting` (SQLite `mode=rw`, no `MkdirAll`, no `O_CREATE`, verifies `book_events` table exists) + `--existing-only` on `dfc request` / `dfc status`, ensuring Herdr `LOCAL_REQUEST_SH` can NEVER create a second `book.db` even if the selected Book disappears between the shell check and `dfc` execution (`W2R-P1-R1-08`).
+  1. Add race-free `book.OpenExisting` (SQLite `mode=rw`, no `MkdirAll`, no `O_CREATE`, verifies `book_events` table exists) + `--existing-only` on `dfc request` (while keeping `dfc status` strictly on its existing read-only `mode=ro` + `query_only` chain-verifying path!), ensuring Herdr `LOCAL_REQUEST_SH` can NEVER create a second `book.db` even if the selected Book disappears between the shell check and `dfc` execution (`W2R-P1-R1-08`, `W2R-P1-R3-01`).
   2. Introduce canonical `DF_*` environment variables with **consistent fail-closed 1-release `DF3_*` compatibility** across CLI (`serve`, `decide`, `meter`, `agent`), `telemetry/keys`, `engine/checks`, `runtime`, `pi-runner`, `specreview`, Herdr `df3-model.js`, and `deploy-herdr.mjs`: divergent non-empty canonical/legacy pairs (or conflicting per-machine secrets) fail closed without exposing credential values.
   3. Switch `darkfactory`'s `l1_cmd` in `v3/ops/cutover/fleet-prod.json` to a transition-safe selector (`if [ -d v3 ]; then d=v3; elif [ -d dfc ]; then d=dfc; else echo missing_go_module_dir >&2; exit 2; fi; cd "$d" && go vet ./... && go test -race -count=1 ./...`) and verify the rendered YAML command on `v3`-only, `dfc`-only, and neither-exists fixtures.
   4. Harden sandbox receipt handoff (`ops/bin/pi-runner` pre-launch conflict checks, private FD 4 transfer restoring both `DF_RUN_PROOF` and `DF3_RUN_PROOF`, never argv/logs) AND reject raw+resolved `*/.config/df*` and `*/.config/df3*` in **BOTH** `--ro-bind-extra` and `--rw-bind-out` (tested with valid owned `0700` dirs outside runner `HOME` + safe sibling control for writable binds, and regular-file/resolved-parent cases for read-only binds, `W2R-P1-R1-05`).
@@ -27,7 +27,7 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
   2. Unit tests in `events_test.go`: verify `OpenExisting` opens an existing initialized Book cleanly, fails closed without creating any directory or file when parent dir or `book.db` is missing or removed right before open, and rejects an empty/uninitialized file.
 - **Verification (L1):** `cd v3 && go vet ./... && go test -race -count=1 ./internal/book/...`.
 
-### `W2R-P1-02` · CLI (`cmd/df3`) Fail-Closed `DF_*`/`DF3_*` Env Compat & `--existing-only` (`W2R-P1-R1-03`, `R1-08`)
+### `W2R-P1-02` · CLI (`cmd/df3`) Fail-Closed `DF_*`/`DF3_*` Env Compat & `request --existing-only` (`W2R-P1-R1-03`, `R1-08`, `R3-01`)
 - **Depends on:** `W2R-P1-01`
 - **Allowed Paths (4 primary source files + 3 test files):**
   - `v3/cmd/df3/main.go`
@@ -38,10 +38,10 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
   - `v3/cmd/df3/serve_test.go`
   - `v3/cmd/df3/meter_test.go`
 - **Requirements:**
-  1. **`v3/cmd/df3/main.go`:** Add `envCompatStrict(primary, legacy string) (string, error)` failing closed (without exposing secret values) when both are non-empty and differ; wire for `DF_OWNER_KEY`, `DF_MINI_ORIGIN`, `DF_PUBLIC_ORIGIN`, `DF_TAILSCALE_OWNER`, `DF_METER_KEYS_FILE`. For `DF_MACHINE_KEYS`/`DF3_MACHINE_KEYS`, parse both, merge disjoint machines, and fail closed `METER_KEYS` (no value leak) on per-machine conflicts. Add `--existing-only` flag to `request` and `status` commands using `book.OpenExisting` (failing closed `BOOK_OPEN` without creating any file/dir if missing!). Use `df-demo-` temp prefix and update messages to name `DF_*`.
+  1. **`v3/cmd/df3/main.go`:** Add `envCompatStrict(primary, legacy string) (string, error)` failing closed (without exposing secret values) when both are non-empty and differ; wire for `DF_OWNER_KEY`, `DF_MINI_ORIGIN`, `DF_PUBLIC_ORIGIN`, `DF_TAILSCALE_OWNER`, `DF_METER_KEYS_FILE`. For `DF_MACHINE_KEYS`/`DF3_MACHINE_KEYS`, parse both, merge disjoint machines, and fail closed `METER_KEYS` (no value leak) on per-machine conflicts. Add `--existing-only` ONLY to `dfc request` calling `book.OpenExisting` (`O_RDWR`, `mode=rw`, failing closed `BOOK_OPEN` without creating any file/dir if missing!). Keep `dfc status` strictly on its existing read-only `mode=ro` + `query_only` chain-verifying path (`v3/cmd/df3/status.go:22-48`; never give `status` write access! Accept `--existing-only` as a read-only flag on `status` if passed, still using the read-only chain-verifying opener). Use `df-demo-` temp prefix and update messages to name `DF_*`.
   2. **`v3/cmd/df3/decide.go`:** Run-env guard rejects any of `DF_RUN_ID`, `DF3_RUN_ID`, `DF_RUN_RECEIPT`, `DF3_RUN_RECEIPT`. Authoritative `serve.env` loader accepts `DF_OWNER_KEY` and/or `DF3_OWNER_KEY`, failing closed `OWNER_AUTH` on duplicate key or conflicting distinct non-empty values. Key-file parser strips `DF_OWNER_KEY=` or `DF3_OWNER_KEY=`.
   3. **`v3/cmd/df3/meter.go` & `v3/cmd/df3/internal/agent/entry.go`:** Fail-closed conflict checking for `DF_METER_KEY_FILE`/`DF3_METER_KEY_FILE` and `DF_MACHINE_KEY`/`DF3_MACHINE_KEY` (0 value leak); accept `os.Args[1]` in `{"agent", "df-agent", "df3-agent"}`.
-  4. **Unit Tests (`decide_test.go`, `serve_test.go`, `meter_test.go`):** Canonical-only, legacy-only, equal, and divergent pairs (including per-machine map conflicts and `--existing-only` non-creation on missing Book), verifying zero secret leakage.
+  4. **Unit Tests (`decide_test.go`, `serve_test.go`, `meter_test.go`):** Canonical-only, legacy-only, equal, and divergent pairs (including per-machine map conflicts and `request --existing-only` non-creation on missing Book), PLUS test `status` (including `--existing-only`) against a read-only `0500`/`0400` Book directory/file, a missing Book (no creation), and a corrupt hash chain, verifying zero secret leakage.
 - **Verification (L1):** `cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/...`.
 
 ### `W2R-P1-03` · Telemetry Machine Keys Fail-Closed `DF_*`/`DF3_*` Compat (`W2R-P1-R1-01`, `R1-03`)
@@ -138,16 +138,19 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
   3. Unit tests in `enqueue_test.go`, `engine_test.go`, and `release_test.go` covering new `df/` branches (including rollback recovery) and `df-*` runs alongside existing `df3/*` records.
 - **Verification (L1):** `cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... ./internal/release/...`.
 
-### `W2R-P1-10` · Unified Stage 4 Enqueue & Stage 5A Review Evidence Continuity (`W2R-P1-R1-01`, `R1-07`)
+### `W2R-P1-10` · Unified Stage 4 Enqueue & Stage 5A Review Evidence Continuity (`W2R-P1-R1-01`, `R1-07`, `R3-02`)
 - **Depends on:** `W2R-P1-09`
-- **Allowed Paths (2 primary source files + 2 test files):**
+- **Allowed Paths (2 primary source files + 4 test files):**
   - `v3/internal/engine/engine.go`
   - `v3/internal/engine/enqueue.go`
   - `v3/internal/engine/enqueue_test.go`
   - `v3/internal/engine/dual_review_test.go`
+  - `v3/internal/engine/full_lifecycle_test.go`
+  - `v3/internal/engine/profile_test.go`
 - **Requirements:**
   1. Wire `specreview.ResolveReviewBundle` into BOTH `enqueue.go:814-855` (`verifyPermanentReport`, using explicit `cfg.StoreDir` when set, else `specreview.CandidateStoreDirs(home)`) AND `engine.go:541-559` (5A `spec_critic` snapshot loading) so both require ONE complete hash-matched bundle across `df-live` and `df3-live` and fail closed on partial or conflicting copies.
-  2. Unit tests in `enqueue_test.go` and `dual_review_test.go` verifying legacy-only `df3-live` rounds succeed when both `df-live` and `df3-live` exist, while partial or conflicting copies fail closed.
+  2. **Stage 5A Success Fixtures (`W2R-P1-R3-02`):** Update `v3/internal/engine/full_lifecycle_test.go:515-593` and `v3/internal/engine/profile_test.go:599-637, 702-752` (which currently seed `SR1` without report/snapshot files or hashes while expecting successful dual review) to seed valid hash-matched review bundles for those success cases, while keeping missing/partial/conflicting evidence strictly fail-closed!
+  3. Unit tests in `enqueue_test.go` and `dual_review_test.go` verifying legacy-only `df3-live` rounds succeed when both `df-live` and `df3-live` exist, while partial or conflicting copies fail closed.
 - **Verification (L1):** `cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/...`.
 
 ### `W2R-P1-11` · Control Room Web UI Rebrand & Complete Browser Credential Migration (`W2R-P1-R1-09`)
@@ -189,7 +192,7 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
 - **Requirements:**
   1. **`df3-model.js`:** Export `DF_BOOK_REL`, `DF_SERVE_ENV_REL`, `DF_BIN_REL` (retaining `DF3_*` aliases). In POSIX `sh` helpers (zero escaped single quotes!):
      - Select active state dir strictly by `book.db` regular-file existence (NOT directory existence). Fail closed if BOTH `df-live/book.db` and `df3-live/book.db` exist OR if NEITHER exists.
-     - Always pass **`--existing-only`** to `dfc request` and `dfc status` (backed by `book.OpenExisting` `mode=rw` from `W2R-P1-01/02`) so even if `book.db` disappears/moves between the shell check and `dfc` invocation, NO directory or second `book.db` can ever be created!
+     - Pass **`--existing-only`** to `dfc request` (backed by `book.OpenExisting` `mode=rw` from `W2R-P1-01/02`) so even if `book.db` disappears/moves between the shell check and `dfc` invocation, NO directory or second `book.db` can ever be created; keep `dfc status` on its read-only chain-verifying path (`mode=ro` + `query_only`)!
      - Load `serve.env` strictly from that same active state dir, and fail closed (exit non-zero, empty output, zero secret exposure) if `DF_OWNER_KEY` vs `DF3_OWNER_KEY` or `DF_PUBLIC_ORIGIN` vs `DF3_PUBLIC_ORIGIN` disagree.
   2. **UI Rebrand (`df3-view.js`, `main.js`, `df-status/main.js`):** Remove visible `"df3"`/`"v3"` strings (`Darkfactory` / `Book`, `DF_PUBLIC_ORIGIN`), keeping internal keys compatible with `herdr-map-v4.test.mjs` until Phase 2.
   3. **Tests (`herdr-df3-panel.test.mjs`, `df-status.test.mjs`):** Test POSIX sh syntax, `df-live/spec-reviews/` without `book.db`, both `book.db` fail-closed, missing `book.db` + disappearance race before `dfc request --existing-only --write` (proving zero files/dirs created!), and conflicting `serve.env` keys fail-closed without value disclosure.
@@ -216,12 +219,15 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
      - `node --test ops/herdr/*.test.mjs`,
      - `dfc hygiene-check --repo <candidate> --range github/main..HEAD --json` (`0 hits`).
    - Only after ALL candidate gates pass, promote that **exact unchanged SHA** onto `main` via `git merge --ff-only <final_proof_sha>`.
-2. **Stage First → Pause/Drain All Active States → Atomic Swap → Verify → Resume (`W2R-P1-R1-12`, `R1-13`):**
+2. **Stage First → Quiesce Without Cancellation → Fence Under Idle → Atomic Swap → Verify → Resume (`W2R-P1-R1-12`, `R1-13`):**
    - **Stage artifacts (zero live mutation yet):** build `v3/bin/dfc`, render staged fleet YAML to `/tmp/fleet-prod.w2r-p1.staged.yaml` using real `--registry ~/.local/state/herdr-core/default/docs.json --resolve-image`, verify the staged `darkfactory` `l1_cmd`, and create backups `*.bak-pre-w2r-p1` of `~/.local/bin/dfc`, `~/.config/df3/fleet-prod.yaml`, `~/.agents/bin/pi-runner`, `~/.agents/bin/pi-codex`.
-   - **Prevent new starts & drain ALL active runs, leases, and receipts:** create `~/.local/state/df3-live/STOP` to halt new dispatch, then wait/verify `0` tasks in `running|checking|reviewing|arbitrating|releasing`, `0` active unexpired leases in `book.db`, and `0` open receipt sockets before replacing ANY live artifact.
-   - **Record pre-restart Book baseline:** record `COUNT(*)`, `MAX(seq)`, and `sha256` at `MAX(seq)` from `~/.local/state/df3-live/book.db`.
+   - **Check pre-existing operator fence & quiesce naturally (NEVER set `STOP` while tasks are active!):**
+     1. Record whether `~/.local/state/df3-live/STOP` ALREADY exists (`PREEXISTING_STOP=1` vs `0`). If `PREEXISTING_STOP=1`, NEVER remove that pre-existing operator fence at the end of cutover!
+     2. Quiesce new admissions (do not enqueue new tasks) and wait until the ENTIRE fleet is naturally idle in `~/.local/state/df3-live/book.db`: `0` tasks in `running|checking|reviewing|arbitrating|releasing`, `0` active unexpired leases, and `0` open receipt sockets — NEVER setting `STOP` while active attempts are running (since `STOP` cancels active runs on the next heartbeat and can raise red stops!).
+     3. Once fleet-wide idle is confirmed, set the temporary cutover fence `~/.local/state/df3-live/STOP` (only if `PREEXISTING_STOP=0`) to block any new dispatch during replacement, then **re-verify under the fence** that `0` tasks are in `running|checking|reviewing|arbitrating|releasing`, `0` active leases exist, and `0` open receipt sockets exist. If ANY race or interruption started a task/lease between idle check and fence, **immediately abort without replacing live artifacts** (removing ONLY our own temporary fence if `PREEXISTING_STOP=0`!).
+   - **Record pre-restart Book baseline:** under the verified idle fence, record `COUNT(*)`, `MAX(seq)`, and `sha256` at `MAX(seq)` from `~/.local/state/df3-live/book.db`.
    - **Swap & controlled restart:** install BOTH tracked `ops/bin/pi-runner` AND sibling shim `ops/bin/pi-codex` (NEVER symlink `pi-codex` directly to `pi-runner`!), install staged `~/.local/bin/dfc` and `~/.config/df3/fleet-prod.yaml`, and restart the 4 `df3-*` services.
-   - **Post-restart verification (BEFORE removing `STOP`):**
+   - **Post-restart verification (BEFORE removing our cutover fence):**
      - `4/4` services `active`, `4/4` `/proc/<MainPID>/exe` SHA-256 `EXACT_MATCH` against installed `~/.local/bin/dfc`.
      - Authenticated loopback probes (`GET /api/state?mode=live`) recover within allowed restart gap `<= 10s` and return 3 consecutive `HTTP 200`.
      - `book_events` continuity: `post_max_seq >= pre_max_seq`, exact `sha256` preserved at `seq == pre_max_seq` (0 lost/altered events).
@@ -229,7 +235,7 @@ Owner decision `Q7 A` mandates removing `"3"`, `"v3"`, and `"df3"` across the en
        - `~/.agents/bin/pi-runner --version` → `df-pi-runner 1.1.0`; native `pi-runner --sandbox bwrap-rw` without valid 40-hex SHA exits `2`.
        - `~/.agents/bin/pi-codex --version` → `df-pi-codex 1.2.0`; installed `pi-codex` rejects `--sandbox bwrap-rw` (even with valid 40-hex SHA!) with exit `2` AND rejects `--persistent` with exit `2`.
      - `hc-space-doctor` (`0 failures`).
-   - **Resume ONLY after all post-restart checks pass:** remove `~/.local/state/df3-live/STOP`.
+   - **Resume ONLY after all post-restart checks pass:** remove `~/.local/state/df3-live/STOP` ONLY if `PREEXISTING_STOP=0` (never remove a pre-existing operator fence!).
    - **Rollback contract (on ANY failure):** keep `STOP` in place, restore `dfc`, `fleet-prod.yaml`, `pi-runner`, `pi-codex` from `*.bak-pre-w2r-p1`, restart the 4 services, verify saved `book_events` `seq`/`sha256` remain intact (NEVER revert `book.db`), and **STOP before Phase 2**.
 3. **Release Manifest, `D-116` Push, Live Laptop Verify & `D-118` Owner Acceptance Pack (`W2R-P1-R1-14`):**
    - Assemble the multi-artifact Release Manifest for the exact verified candidate SHA and verify `D-116` eligibility before `git push github main`.

@@ -1,5 +1,5 @@
 {
-  "plan_id": "wave2-rebrand-phase1-v3",
+  "plan_id": "wave2-rebrand-phase1-v4",
   "project": "darkfactory",
   "profile": "feature",
   "outcome": "Deliver Wave 2-R Phase 1 across 14 strictly serialized single-subsystem D-103 tickets (<=4 primary files each, priority 1): race-free book.OpenExisting + --existing-only, fail-closed DF_*/DF3_* env & credential compat across CLI/telemetry/checks/runtime/Herdr, verified transition-safe darkfactory l1_cmd, private FD 4 dual-proof handoff & RO/RW /.config/df* isolation in pi-runner, df/T* branches (including release recovery) & df-* runs, unified hash-matched review bundle continuity across df-live/df3-live, Control Room browser credential migration & lockfile/docker-smoke rebrand, and Herdr single-active-Book panel + deployer rebrand.",
@@ -20,8 +20,8 @@
     },
     {
       "id_ref": "W2R-P1-02",
-      "title": "W2R-P1-02: Add fail-closed DF_*/DF3_* env compat and --existing-only across cmd/df3",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-02): (1) Add fail-closed envCompatStrict in v3/cmd/df3/main.go for DF_OWNER_KEY, DF_MINI_ORIGIN, DF_PUBLIC_ORIGIN, DF_TAILSCALE_OWNER, DF_METER_KEYS_FILE, merge disjoint DF_MACHINE_KEYS/DF3_MACHINE_KEYS maps failing closed METER_KEYS on per-machine conflicts (0 secret leak), add --existing-only on request and status calling book.OpenExisting, and use df-demo-; (2) Update v3/cmd/df3/decide.go run-env guard (DF_*/DF3_*), serve.env DF_OWNER_KEY/DF3_OWNER_KEY conflict checks, and key-file prefix stripping; (3) Update v3/cmd/df3/meter.go and v3/cmd/df3/internal/agent/entry.go (agent/df-agent/df3-agent, fail-closed DF_*/DF3_* checks); (4) Add tests in decide_test.go, serve_test.go, meter_test.go (canonical-only, legacy-only, equal, divergent, --existing-only non-creation, 0 secret leak); (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... passes with 0 hygiene hits.",
+      "title": "W2R-P1-02: Add fail-closed DF_*/DF3_* env compat and request --existing-only across cmd/df3",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-02): (1) Add fail-closed envCompatStrict in v3/cmd/df3/main.go for DF_OWNER_KEY, DF_MINI_ORIGIN, DF_PUBLIC_ORIGIN, DF_TAILSCALE_OWNER, DF_METER_KEYS_FILE, merge disjoint DF_MACHINE_KEYS/DF3_MACHINE_KEYS maps failing closed METER_KEYS on per-machine conflicts (0 secret leak), add --existing-only on request calling book.OpenExisting while keeping status strictly on its read-only mode=ro query_only chain-verifying path (v3/cmd/df3/status.go:22-48; accept --existing-only as a read-only flag on status if passed), and use df-demo-; (2) Update v3/cmd/df3/decide.go run-env guard (DF_*/DF3_*), serve.env DF_OWNER_KEY/DF3_OWNER_KEY conflict checks, and key-file prefix stripping; (3) Update v3/cmd/df3/meter.go and v3/cmd/df3/internal/agent/entry.go (agent/df-agent/df3-agent, fail-closed DF_*/DF3_* checks); (4) Add tests in decide_test.go, serve_test.go, meter_test.go (canonical-only, legacy-only, equal, divergent, request --existing-only non-creation, status against read-only Book + missing Book + corrupt chain, 0 secret leak); (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/cmd/df3/main.go",
         "v3/cmd/df3/decide.go",
@@ -166,12 +166,14 @@
     {
       "id_ref": "W2R-P1-10",
       "title": "W2R-P1-10: Wire unified ResolveReviewBundle into Stage 4 enqueue and Stage 5A spec_critic across df-live/df3-live",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-10): (1) Wire specreview.ResolveReviewBundle into BOTH v3/internal/engine/enqueue.go (verifyPermanentReport) and v3/internal/engine/engine.go (5A spec_critic snapshot loading) across CandidateStoreDirs so legacy-only rounds succeed when both df-live and df3-live exist while partial or conflicting copies fail closed; (2) Add unit tests in enqueue_test.go and dual_review_test.go; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... passes with 0 hygiene hits.",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-10): (1) Wire specreview.ResolveReviewBundle into BOTH v3/internal/engine/enqueue.go (verifyPermanentReport) and v3/internal/engine/engine.go (5A spec_critic snapshot loading) across CandidateStoreDirs so legacy-only rounds succeed when both df-live and df3-live exist while partial or conflicting copies fail closed; (2) Update Stage 5A success fixtures in v3/internal/engine/full_lifecycle_test.go (515-593) and v3/internal/engine/profile_test.go (599-637, 702-752) to seed valid hash-matched review bundles while keeping missing evidence fail-closed; (3) Add unit tests in enqueue_test.go and dual_review_test.go; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/engine/engine.go",
         "v3/internal/engine/enqueue.go",
         "v3/internal/engine/enqueue_test.go",
-        "v3/internal/engine/dual_review_test.go"
+        "v3/internal/engine/dual_review_test.go",
+        "v3/internal/engine/full_lifecycle_test.go",
+        "v3/internal/engine/profile_test.go"
       ],
       "deps": [
         "W2R-P1-09"
@@ -222,7 +224,7 @@
     {
       "id_ref": "W2R-P1-13",
       "title": "W2R-P1-13: Rebrand Herdr Panel UI and enforce race-free single-active-Book + matching serve.env selection",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-13): (1) Update ops/herdr/app/mods/factory-map/df3-model.js with DF_BOOK_REL/DF_SERVE_ENV_REL/DF_BIN_REL (retaining DF3_* aliases), POSIX sh helpers (zero escaped single quotes) selecting active state dir strictly by book.db file existence, failing closed if both or neither exist, passing --existing-only to dfc request/status so book.OpenExisting never creates a second Book even on disappearance race, loading serve.env strictly from that same state dir, and failing closed on divergent DF_OWNER_KEY/DF3_OWNER_KEY or DF_PUBLIC_ORIGIN/DF3_PUBLIC_ORIGIN without leaking secrets; (2) Remove visible df3/v3 UI copy in df3-view.js, main.js, and df-status/main.js; (3) Add tests in herdr-df3-panel.test.mjs and df-status.test.mjs covering single-Book, disappearance-before-write non-creation, and credential conflicts; (4) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-13): (1) Update ops/herdr/app/mods/factory-map/df3-model.js with DF_BOOK_REL/DF_SERVE_ENV_REL/DF_BIN_REL (retaining DF3_* aliases), POSIX sh helpers (zero escaped single quotes) selecting active state dir strictly by book.db file existence, failing closed if both or neither exist, passing --existing-only to dfc request (keeping dfc status strictly read-only mode=ro) so book.OpenExisting never creates a second Book even on disappearance race, loading serve.env strictly from that same state dir, and failing closed on divergent DF_OWNER_KEY/DF3_OWNER_KEY or DF_PUBLIC_ORIGIN/DF3_PUBLIC_ORIGIN without leaking secrets; (2) Remove visible df3/v3 UI copy in df3-view.js, main.js, and df-status/main.js; (3) Add tests in herdr-df3-panel.test.mjs and df-status.test.mjs covering single-Book, disappearance-before-write non-creation, and credential conflicts; (4) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
       "allowed_paths": [
         "ops/herdr/app/mods/factory-map/df3-model.js",
         "ops/herdr/app/mods/factory-map/df3-view.js",
