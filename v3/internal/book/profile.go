@@ -6,7 +6,7 @@ const (
 	ProfileQuick = "quick"
 	// ProfileFeature is the default profile: Plan -> Implement (interactive agy -i
 	// + persist_arm, gemini-4-neon high/xhigh) -> Rootless L1 -> Blind Cross-Family
-	// L2 (gpt-6.3-astra medium, max 2 repair rounds) -> Release Gate.
+	// L2 (gpt-6.3-astra high, max 4 repair rounds) -> Release Gate.
 	ProfileFeature = "feature"
 	// ProfileHardened is the high-assurance profile: Plan -> Implement (xhigh) ->
 	// Rootless L1 + Security/PII Gate -> Strict Blind Cross-Family L2 (max 3 repair
@@ -63,8 +63,8 @@ var profileRegistry = map[string]ProfileSpec{
 		PreferredWorker:    "agy/gemini-4-neon",
 		PreferredCritic:    "codex/gpt-6.3-astra",
 		WorkerEffort:       "high",
-		CriticEffort:       "medium",
-		MaxRework:          2,
+		CriticEffort:       "high",
+		MaxRework:          4,
 		AgyMode:            "interactive_persist",
 		WaveTimeoutSeconds: 3600,
 		MaxWaves:           10,

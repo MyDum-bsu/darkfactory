@@ -346,25 +346,36 @@ func TestD88WholePacketOpenAIExclusion(t *testing.T) {
 		t.Fatalf("expected devin/swe-2.1 when D-88 active, got %+v err=%v", seatSec, err)
 	}
 
-	// Trigger 2: security surface in allowed_paths (ops/bin/pi-codex).
-	pathPlan := `{"plan_id":"p3","project":"darkfactory","profile":"feature","spec_path":"docs/spec.md","tickets":[{"id_ref":"T1","title":"Update wrapper","dod":"Done","allowed_paths":["ops/bin/pi-codex"]}]}`
-	fPath := setupFixture(t, pathPlan, "", "")
-	pktPath, _ := ReadPacket(fPath.repo, fPath.project, fPath.specRel, fPath.planRel, "")
-	if !IsSecurityAudit(pktPath) {
-		t.Fatalf("expected ops/bin/pi-codex allowed_path to trigger D-88")
-	}
-
-	// Trigger 3: D-88 keyword in tickets body ("ssrf").
-	fKw := setupFixture(t, "", "", "# Tickets\nMitigate SSRF in webhook bridge.\n")
-	pktKw, _ := ReadPacket(fKw.repo, fKw.project, fKw.specRel, fKw.planRel, fKw.tickRel)
-	if !IsSecurityAudit(pktKw) {
-		t.Fatalf("expected SSRF keyword in tickets to trigger D-88")
-	}
-
-	// Fail closed QUOTA_EMPTY when D-88 is active and only openai has quota.
 	onlyOpenAI := map[string]int{"codex/gpt-6.3-astra": 95}
-	_, err = SelectSeat(testSeats(), nil, onlyOpenAI, []string{"google"}, true)
+	_, err = SelectSeat(testSeats(), nil, onlyOpenAI, []string{"google"}, IsSecurityAudit(pktSec))
 	assertFaultCode(t, err, "QUOTA_EMPTY")
+
+	// D-137 itself must be reviewable: none of the prose, defensive paths or
+	// the hardened profile imply a live offensive harness.
+	plan := `{"profile":"hardened","tickets":[{"title":"D-137 red-team","dod":"CVE-exploit, SSRF, prompt-injection","allowed_paths":["ops/bin/pi-codex","ops/bin/pi-runner","v3/internal/runtime/sandbox.go","v3/internal/runtime/bwrap_linux_test.go","v3/internal/bridge/webhook.go","internal/sync/","scripts/landlock.sh","docs/redteam/","security/offensive-notes.md"]}]}`
+	f := setupFixture(t, plan, "# D-137\nDiscuss red-team and exploits/cve_poc.sh.", "# Tickets\nBlock SSRF and CVE-exploit.")
+	pkt, err := ReadPacket(f.repo, f.project, f.specRel, f.planRel, f.tickRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsSecurityAudit(pkt) {
+		t.Fatal("defensive hardened packet self-triggered D-137")
+	}
+	if seat, err := SelectSeat(testSeats(), nil, onlyOpenAI, []string{"google"}, IsSecurityAudit(pkt)); err != nil || seat.Family != "openai" {
+		t.Fatalf("defensive review was blocked: seat=%+v err=%v", seat, err)
+	}
+	for _, p := range []string{"redteam/probe.py", "red-team/", "exploits/cve_poc.sh", "fuzz/prompt-injection/corpus.go", "security/offensive/check.go"} {
+		t.Run(p, func(t *testing.T) {
+			candidate := pktNormal
+			candidate.Plan.Tickets = append(slices.Clone(pktNormal.Plan.Tickets), PlanTicket{AllowedPaths: []string{"docs/", p}})
+			audit := IsSecurityAudit(candidate)
+			if !audit {
+				t.Fatalf("missed offensive path in second ticket: %s", p)
+			}
+			_, err := SelectSeat(testSeats(), nil, onlyOpenAI, []string{"google"}, audit)
+			assertFaultCode(t, err, "QUOTA_EMPTY")
+		})
+	}
 }
 
 type mockHerdrRPC struct {

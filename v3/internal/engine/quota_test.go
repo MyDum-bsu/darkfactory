@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -269,7 +270,17 @@ func TestIsSecurityAuditTriggers(t *testing.T) {
 		"v3/internal/engine/",
 		"v3/internal/runtime/run.go",
 		"ops/herdr/",
+		"ops/bin/pi-runner",
+		"v3/internal/runtime/sandbox.go",
+		"scripts/landlock.sh",
 		"docs/",
+		"docs/redteam/",
+		"red-team-notes/",
+		"exploits.md",
+		"security/offensive-notes/",
+		"fuzz/prompt-injection_test.go",
+		"fuzz/other/",
+		"security/defensive/",
 	} {
 		t.Run("non_security_scope_"+nonSecDir, func(t *testing.T) {
 			task := book.Task{Profile: book.ProfileFeature, AllowedPaths: []string{nonSecDir}}
@@ -285,8 +296,9 @@ func TestIsSecurityAuditTriggers(t *testing.T) {
 		diff string
 	}{
 		{
-			name: "flag_security_audit",
-			task: book.Task{Profile: book.ProfileFeature, SecurityAudit: true},
+			name: "policy_in_diff_body",
+			task: book.Task{Title: "D-137 red-team", DoD: "CVE-exploit and SSRF"},
+			diff: "diff --git a/docs/policy.md b/docs/policy.md\n@@ -1,2 +1,2 @@\n--- a/redteam/old\n+++ b/exploits/new\n+red-team, CVE-exploit, SSRF\n",
 		},
 		{
 			name: "profile_hardened",
@@ -349,8 +361,8 @@ func TestIsSecurityAuditTriggers(t *testing.T) {
 			task: book.Task{AllowedPaths: []string{"scripts/"}},
 		},
 		{
-			name: "allowed_parent_dir_repo_root",
-			task: book.Task{AllowedPaths: []string{"./"}},
+			name: "nested_directories_not_roots",
+			diff: "diff --git a/b/redteam/x b/b/redteam/x\nrename to b/exploits/x\n",
 		},
 		{
 			name: "diff_path_unified_sandbox",
@@ -429,10 +441,92 @@ func TestIsSecurityAuditTriggers(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !IsSecurityAudit(tc.task, tc.diff) {
-				t.Fatalf("expected IsSecurityAudit=true for case %s", tc.name)
+			if IsSecurityAudit(tc.task, tc.diff) {
+				t.Fatalf("unexpected audit for case %s", tc.name)
 			}
 		})
+	}
+
+	if !IsSecurityAudit(book.Task{SecurityAudit: true}, "") {
+		t.Fatal("explicit audit flag was ignored")
+	}
+	for _, p := range []string{"redteam/probe.py", "./red-team/", "exploits/cve_poc.sh", "fuzz/prompt-injection/corpus.go", "security/offensive/", "fuzz/", "./security/", "./"} {
+		if !IsSecurityAudit(book.Task{AllowedPaths: []string{"docs/", p}}, "") {
+			t.Errorf("missed harness scope %q", p)
+		}
+	}
+	for _, diff := range []string{
+		cleanDiff + "diff --git a/redteam/probe.py b/docs/probe.py\n",
+		`diff --git "a/docs/foo bar" "b/red-team/foo bar"`,
+		"--- a/exploits/cve_poc.sh\n+++ /dev/null\n",
+		"--- /dev/null\n+++ b/fuzz/prompt-injection/corpus.go\n",
+		"rename from docs/probe\nrename to security/offensive/probe\n",
+		"copy from redteam/probe\ncopy to docs/probe\n",
+	} {
+		if !IsSecurityAudit(cleanTask, diff) {
+			t.Errorf("missed harness header %q", diff)
+		}
+	}
+}
+
+func TestCriticPoolForTaskReserveRouting(t *testing.T) {
+	codex := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	agy := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	devin := runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
+	e := Engine{Policy: Policy{
+		Seats: []runtime.Seat{devin, codex, agy},
+		RoleProviders: map[string][]string{
+			"worker":  {"codex", "agy"},
+			"critic":  {"codex", "agy"},
+			"arbiter": {"devin", "codex", "agy"},
+		},
+	}}
+	for _, tc := range []struct {
+		name           string
+		worker, critic runtime.Seat
+		codex, agy     int
+		audit          bool
+	}{
+		{"codex_worker", codex, agy, 90, 5, false},
+		{"agy_worker", agy, codex, 5, 90, false},
+		{"agy_outage", codex, devin, 90, 4, false},
+		{"codex_outage", agy, devin, 4, 90, false},
+		{"audit", agy, devin, 90, 90, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := book.Task{Preferred: key(tc.worker), SecurityAudit: tc.audit}
+			q := map[string]int{key(codex): tc.codex, key(agy): tc.agy, key(devin): 95}
+			if worker, err := e.routeWorkerForTask(task, q, nil); err != nil || worker != tc.worker {
+				t.Fatalf("admission: worker=%+v err=%v, want %+v", worker, err, tc.worker)
+			}
+			for _, role := range []string{"critic", "spec_critic"} {
+				want := []runtime.Seat{codex, agy}
+				if tc.audit {
+					want = append(want, devin)
+				}
+				if pool := e.criticPoolForTask(role, task, ""); !slices.Equal(pool, want) {
+					t.Fatalf("%s pool=%v want %v", role, pool, want)
+				}
+				if got, err := e.routeReviewForTask(role, task, "", q, tc.worker.Family); err != nil || got != tc.critic {
+					t.Fatalf("%s=%+v err=%v, want %+v", role, got, err, tc.critic)
+				}
+				if tc.critic == devin {
+					if _, err := e.routeReviewForTask(role, task, "", q, tc.worker.Family, devin.Family); err != errQuota {
+						t.Fatalf("%s ignored hard family exclusion: %v", role, err)
+					}
+				}
+			}
+		})
+	}
+
+	// Unset arbiter providers use the normal e.pool("arbiter") default.
+	delete(e.RoleProviders, "arbiter")
+	q := map[string]int{key(codex): 4, key(agy): 90, key(devin): 85}
+	if w, err := e.routeWorkerForTask(book.Task{}, q, nil); err != nil || w != agy {
+		t.Fatalf("primary outage blocked admission: worker=%+v err=%v", w, err)
+	}
+	if c, err := e.routeReviewForTask("critic", book.Task{}, "", q, agy.Family); err != nil || c != devin {
+		t.Fatalf("default arbiter pool did not cover outage: critic=%+v err=%v", c, err)
 	}
 }
 
@@ -475,21 +569,17 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 	}
 
 	// 2. Security-audit task (every trigger) MUST exclude openai for worker AND all review roles.
-	secTriggers := []struct {
+	type auditCase struct {
 		name string
 		task book.Task
 		diff string
-	}{
+	}
+	secTriggers := []auditCase{
 		{"flag", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), SecurityAudit: true}, ""},
-		{"hardened", book.Task{Profile: book.ProfileHardened, Preferred: key(openaiCodex)}, ""},
-		{"allowed_paths", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"v3/internal/runtime/bwrap.go"}}, ""},
-		{"allowed_parent_dir_runtime", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"v3/internal/runtime/"}}, ""},
-		{"allowed_parent_dir_v3", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"v3/"}}, ""},
-		{"allowed_parent_dir_ops_bin", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"ops/bin/"}}, ""},
-		{"allowed_parent_dir_scripts", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), AllowedPaths: []string{"scripts/"}}, ""},
-		{"title_keyword", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), Title: "Fix SSRF validation"}, ""},
-		{"title_keyword_plural_cves", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), Title: "Triage CVEs"}, ""},
-		{"dod_keyword", book.Task{Profile: book.ProfileFeature, Preferred: key(openaiCodex), DoD: "Block prompt-injection"}, ""},
+		{"redteam", book.Task{Preferred: key(openaiCodex), AllowedPaths: []string{"redteam/probe.py"}}, ""},
+		{"exploits", book.Task{Preferred: key(openaiCodex), AllowedPaths: []string{"exploits/cve_poc.sh"}}, ""},
+		{"fuzz", book.Task{Preferred: key(openaiCodex), AllowedPaths: []string{"fuzz/prompt-injection/corpus.go"}}, ""},
+		{"parent", book.Task{Preferred: key(openaiCodex), AllowedPaths: []string{"security/"}}, ""},
 	}
 
 	for _, tc := range secTriggers {
@@ -518,21 +608,8 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 		t.Fatalf("pre-cutover quick D-88 task must fail closed with errQuota when only openai has quota, got %v", err)
 	}
 
-	// 3. Review roles (critic, spec_critic, arbiter, spec_review):
-	// Clean-titled task whose candidate diff touches sandbox or introduces ssrf MUST exclude openai.
-	reviewCases := []struct {
-		name string
-		task book.Task
-		diff string
-	}{
-		{"flag", book.Task{Profile: book.ProfileFeature, SecurityAudit: true}, ""},
-		{"hardened", book.Task{Profile: book.ProfileHardened}, ""},
-		{"allowed_parent_dir_runtime", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup", AllowedPaths: []string{"v3/internal/runtime/"}}, ""},
-		{"allowed_parent_dir_v3", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup", AllowedPaths: []string{"v3/"}}, ""},
-		{"diff_path_sandbox", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup"}, "diff --git a/v3/internal/runtime/sandbox.go b/v3/internal/runtime/sandbox.go\n+// touch\n"},
-		{"diff_body_ssrf", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup"}, "diff --git a/README.md b/README.md\n+// ssrf guard\n"},
-		{"diff_body_exploits_plural", book.Task{Profile: book.ProfileFeature, Title: "Minor cleanup"}, "diff --git a/README.md b/README.md\n+// handle exploits\n"},
-	}
+	// Review roles must also catch a harness path discovered only at diff time.
+	reviewCases := append(secTriggers, auditCase{"diff_only", normalTask, "diff --git a/docs/test.go b/security/offensive/test.go\n"})
 
 	for _, rc := range reviewCases {
 		for _, role := range []string{"critic", "spec_critic", "arbiter", "spec_review"} {

@@ -83,6 +83,10 @@ func (x *Tx) IntakeWithProfile(project, text, outcome, source, profile string, p
 	return r, nil
 }
 
+func isReworkLimitQuestion(kind, text string) bool {
+	return kind == "decision" && strings.HasPrefix(text, "REWORK_LIMIT · ")
+}
+
 // Only the typed local scheduling preference is eligible. No free text is authority.
 func (x *Tx) Ask(t Task, kind, text string, enrolled bool) error {
 	if t.ID == "" || t.SHA == "" || x.Tasks[t.ID].SHA != t.SHA || x.Tasks[t.ID].Project != t.Project || !Clean(text) {
@@ -94,6 +98,9 @@ func (x *Tx) Ask(t Task, kind, text string, enrolled bool) error {
 		}
 	}
 	q := Question{ID: fmt.Sprintf("Q%d", len(x.Questions)+1), Task: t.ID, Project: t.Project, Kind: kind, Text: text, SHA: t.SHA, Status: "open", At: x.At, Options: []Option{{"Оставить на паузе", true}, {"Остановить задачу", false}}}
+	if isReworkLimitQuestion(kind, text) {
+		q.Options[0].Text = "Дать ещё 2 попытки"
+	}
 	if kind == "auth" {
 		q.Options[0].Text = "Повторить после восстановления доступа"
 	}
@@ -137,6 +144,11 @@ func (x *Tx) Answer(id, sha string, choice int, reason string, auto bool) error 
 		t.Status = "queued"
 	} else if choice == 1 {
 		t.Status = "stopped"
+	} else if isReworkLimitQuestion(q.Kind, q.Text) && choice == 0 {
+		t.Max += 2
+		t.Rework++ // The next worker consumes the first of the two granted attempts.
+		t.ResumeCheckSHA = ""
+		t.Status = "rework"
 	} else if q.Kind == "auth" || q.Kind == "release_confirm" {
 		t.Status = "queued"
 	} else {

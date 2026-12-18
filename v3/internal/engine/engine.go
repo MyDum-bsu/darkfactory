@@ -374,14 +374,19 @@ func (a *attempt) stop(kind, text string) error {
 	return a.change("question", true, func(x *book.Tx) error { return x.Ask(x.Tasks[a.t.ID], kind, text, false) })
 }
 func (a *attempt) retry(text string) error {
+	kind := "rework"
 	if a.t.Rework >= a.t.Max {
-		return a.stop("decision", "REWORK_LIMIT · Исчерпаны возвраты. "+fault.Summary(text, 320)+" Остановить задачу?")
+		kind = "question"
 	}
-	return a.change("rework", true, func(x *book.Tx) error {
+	return a.change(kind, true, func(x *book.Tx) error {
 		t := x.Tasks[a.t.ID]
+		t.Feedback = text
+		t.ResumeCheckSHA = ""
+		if kind == "question" {
+			return x.Ask(t, "decision", "REWORK_LIMIT · Исчерпаны возвраты. "+fault.Summary(text, 320)+" Дать ещё 2 попытки или остановить задачу?", false)
+		}
 		t.Status = "rework"
 		t.Rework++
-		t.Feedback = text
 		if t.Returned == 0 {
 			t.Returned = x.At
 		}
@@ -571,10 +576,12 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 	if err != nil {
 		return r, result, f, err
 	}
-	seats := a.pool(role)
-	maxTries := len(seats) + 1
-	if role == "check" {
+	maxTries := len(a.pool(role)) + 1
+	switch role {
+	case "check":
 		maxTries = 1
+	case "critic", "spec_critic":
+		maxTries = len(a.Seats) + 1 // Include possible reserve rotations.
 	}
 	isReview := role == "critic" || role == "spec_critic" || role == "arbiter"
 	reviewDiff := opts.diff
@@ -601,14 +608,7 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			seat = a.Seats[0]
 		case "critic", "spec_critic", "arbiter":
 			hard := append(slices.Clone(opts.hardExcept), localExcluded...)
-			if len(opts.preferExcept) > 0 {
-				seat, err = a.routeReviewForTask(role, a.t, reviewDiff, a.quota(), append(slices.Clone(hard), opts.preferExcept...)...)
-				if err != nil {
-					seat, err = a.routeReviewForTask(role, a.t, reviewDiff, a.quota(), hard...)
-				}
-			} else {
-				seat, err = a.routeReviewForTask(role, a.t, reviewDiff, a.quota(), hard...)
-			}
+			seat, err = a.routeReviewWithPreference(role, a.t, reviewDiff, a.quota(), opts.preferExcept, hard...)
 		default:
 			hard := append(slices.Clone(opts.hardExcept), localExcluded...)
 			seat, err = a.routeReviewForTask(role, a.t, "", a.quota(), hard...)
@@ -988,13 +988,7 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
 		return book.Proof{}, false
 	}
-	var worker book.Run
-	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
-		r := s.Runs[id]
-		if r.Task == t.ID && r.Role == "worker" && r.SHA == t.SHA && r.Status == "ok" && r.Verdict == "DONE" && r.End >= worker.End {
-			worker = r
-		}
-	}
+	worker := latestCompletedWorker(s, t)
 	if worker.ID == "" {
 		return book.Proof{}, false
 	}
@@ -1127,6 +1121,39 @@ func (a *attempt) releaseApproved(s book.State, p book.Proof) error {
 	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
 }
 
+func (a *attempt) workerRun(s book.State) (book.Run, error) {
+	a.attemptID = "att-" + strings.ToLower(rand.Text())
+	if a.t.ResumeCheckSHA != "" && a.t.ResumeCheckSHA == a.t.SHA {
+		w := latestCompletedWorker(s, a.t)
+		if w.ID == "" {
+			return book.Run{}, fault.New("RESUME_WORKER", "No completed worker receipt for the interrupted check SHA")
+		}
+		if w.AttemptID != "" {
+			a.attemptID = w.AttemptID
+		}
+		a.workerEvidence = w.Error
+		a.t.ResumeCheckSHA = ""
+		err := a.change("resume_check", false, func(x *book.Tx) error {
+			x.Put(a.t)
+			return nil
+		})
+		return w, err
+	}
+	a.t.ResumeCheckSHA = ""
+	w, result, _, err := a.call("worker", nil)
+	if err != nil {
+		return w, err
+	}
+	if w.Verdict != "DONE" {
+		return w, fault.New("WORKER_VERDICT", "No accepted submission")
+	}
+	a.workerEvidence = fault.Summary(result.Evidence, 600)
+	if a.workerEvidence == "" {
+		a.workerEvidence = w.Error
+	}
+	return w, nil
+}
+
 func (a *attempt) execute(s book.State) error {
 	spec, ok := book.LookupProfile(a.t.Profile)
 	if !ok {
@@ -1157,17 +1184,9 @@ func (a *attempt) execute(s book.State) error {
 			return a.releaseApproved(s, p)
 		}
 	}
-	a.attemptID = "att-" + strings.ToLower(rand.Text())
-	w, wRes, _, err := a.call("worker", nil)
+	w, err := a.workerRun(s)
 	if err != nil {
 		return err
-	}
-	if w.Verdict != "DONE" {
-		return fault.New("WORKER_VERDICT", "No accepted submission")
-	}
-	a.workerEvidence = fault.Summary(wRes.Evidence, 600)
-	if a.workerEvidence == "" {
-		a.workerEvidence = w.Error
 	}
 	if err = runtime.Inspect(a.t.Worktree, a.main, w.SHA); err != nil {
 		return err
@@ -1246,12 +1265,14 @@ func (a *attempt) execute(s book.State) error {
 		if err5B != nil {
 			return errQuota
 		}
-		var preferExcept5A, preferExcept5B []string
-		if _, err := a.routeReviewForTask("spec_critic", a.t, a.reviewDiff, q, w.Family, seat5B.Family); err == nil {
-			preferExcept5A = []string{seat5B.Family}
-		} else if seat5A, err := a.routeReviewForTask("spec_critic", a.t, a.reviewDiff, q, w.Family); err != nil {
+		preferExcept5A := []string{seat5B.Family}
+		var preferExcept5B []string
+		seat5A, err := a.routeReviewWithPreference("spec_critic", a.t, a.reviewDiff, q, preferExcept5A, w.Family)
+		if err != nil {
 			return errQuota
-		} else if _, err := a.routeReviewForTask("critic", a.t, a.reviewDiff, q, w.Family, seat5A.Family); err == nil {
+		}
+		if seat5A.Family == seat5B.Family {
+			preferExcept5A = nil
 			preferExcept5B = []string{seat5A.Family}
 		}
 

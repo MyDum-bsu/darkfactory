@@ -265,7 +265,8 @@ func seedPostCutoverDualTask(t *testing.T, root, base string, b *book.Book, task
 			task.Effort = "high"
 		}
 		if task.Max == 0 {
-			task.Max = 2
+			spec, _ := book.LookupProfile(task.Profile)
+			task.Max = spec.MaxRework
 		}
 		if task.Priority == 0 {
 			task.Priority = 2
@@ -390,6 +391,9 @@ func TestDualReviewTwoWayBarrierAndSequentialNegatives(t *testing.T) {
 	}
 	var job5A, job5B runtime.Job
 	for _, j := range h.jobs {
+		if (j.Role == "spec_critic" || j.Role == "critic") && j.Effort != "high" {
+			t.Fatalf("feature %s effort=%q, want high", j.Role, j.Effort)
+		}
 		if j.Role == "spec_critic" {
 			job5A = j
 		}
@@ -612,9 +616,13 @@ func TestDualReviewCrossAttemptCheckAndManifestRejection(t *testing.T) {
 }
 
 func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
-	// 1. Clean-titled task whose candidate diff touches v3/internal/runtime/sandbox*
-	//    MUST NEVER route 5A, 5B, or arbiter to openai!
-	t.Run("sandbox_path_diff_excludes_openai_across_5A_5B_arbiter", func(t *testing.T) {
+	providers := map[string][]string{
+		"worker":  {"codex", "agy"},
+		"critic":  {"codex", "agy"},
+		"arbiter": {"devin", "codex", "agy"},
+	}
+	// 1. A harness discovered only from a changed path excludes OpenAI on all branches.
+	t.Run("harness_path_diff_excludes_openai_across_5A_5B_arbiter", func(t *testing.T) {
 		root, base, b := setupProfileEnv(t, false)
 		seedPostCutoverDualTask(t, root, base, b, book.Task{
 			Profile:           book.ProfileFeature,
@@ -625,7 +633,7 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 			SecurityAudit:     false,
 		})
 		h := &dualHarness{
-			editFile:       "v3/internal/runtime/sandbox_helper.go",
+			editFile:       "redteam/helper.go",
 			editContent:    "package runtime\n// clean formatting tweak\n",
 			barrier:        newTwoWayBarrier(5 * time.Second),
 			criticVerdict:  "DEADLOCK",
@@ -633,8 +641,10 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 			arbiterVerdict: "APPROVE",
 		}
 		e := makeDualEngine(root, base, b, h, false)
+		e.RoleProviders = providers
+		e.Scope = append(e.Scope, "redteam/")
 		if err := e.Tick(t.Context()); err != nil {
-			t.Fatalf("D-88 sandbox diff Tick failed: %v", err)
+			t.Fatalf("D-137 harness diff Tick failed: %v", err)
 		}
 		s, _ := b.View(0)
 		if s.Tasks["T01"].Status != "done" || !release.Green(s, s.Proofs["P1"]) {
@@ -642,17 +652,17 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 		}
 		for _, j := range h.jobs {
 			if (j.Role == "critic" || j.Role == "spec_critic" || j.Role == "arbiter") && j.Seat.Family == "openai" {
-				t.Fatalf("D-88 VIOLATION: %s routed to openai on sandbox diff: %+v", j.Role, j.Seat)
+				t.Fatalf("D-137 violation: %s routed to openai on harness diff: %+v", j.Role, j.Seat)
 			}
 		}
 	})
 
-	// 2. Clean-titled task whose candidate diff body introduces ssrf/prompt-injection
-	//    MUST NEVER route 5A, 5B, or arbiter to openai!
-	t.Run("ssrf_prompt_injection_diff_body_excludes_openai", func(t *testing.T) {
+	// 2. A soft preference for critic diversity must not consume the reserve
+	// for defensive changes, even with hardened and D-137 keywords in the diff.
+	t.Run("defensive_diff_shares_fast_primary_critic", func(t *testing.T) {
 		root, base, b := setupProfileEnv(t, false)
 		seedPostCutoverDualTask(t, root, base, b, book.Task{
-			Profile:           book.ProfileFeature,
+			Profile:           book.ProfileHardened,
 			Title:             "Update HTTP client helper",
 			Role:              "worker",
 			Release:           "unverified",
@@ -660,22 +670,26 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 			SecurityAudit:     false,
 		})
 		h := &dualHarness{
-			editFile:    "src/fetch.go",
-			editContent: "package app\n// guard against ssrf and prompt-injection vectors\n",
+			editFile:    "v3/internal/runtime/sandbox.go",
+			editContent: "package runtime\n// D-137: red-team, SSRF, CVE-exploit and prompt-injection\n",
 			barrier:     newTwoWayBarrier(5 * time.Second),
 		}
 		e := makeDualEngine(root, base, b, h, false)
+		e.RoleProviders = providers
 		if err := e.Tick(t.Context()); err != nil {
-			t.Fatalf("D-88 body keyword Tick failed: %v", err)
+			t.Fatal(err)
 		}
-		for _, j := range h.jobs {
-			if (j.Role == "critic" || j.Role == "spec_critic" || j.Role == "arbiter") && j.Seat.Family == "openai" {
-				t.Fatalf("D-88 VIOLATION: %s routed to openai on ssrf/prompt-injection diff: %+v", j.Role, j.Seat)
-			}
+		s, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := s.Proofs["P1"]
+		if !release.Green(s, p) || !p.SharedCriticFamily || s.Runs[p.L2].Provider != "codex" || s.Runs[p.L2Spec].Provider != "codex" {
+			t.Fatalf("expected two independent primary reviews without reserve: proof=%+v runs=%+v", p, s.Runs)
 		}
 	})
 
-	// 3. Clean-titled task whose candidate diff touches sandbox* when ONLY google + openai have quota
+	// 3. Clean-titled task whose candidate diff touches a harness when ONLY google + openai have quota
 	//    MUST fail closed with QUOTA_EMPTY (never routing 5A/5B to openai)!
 	t.Run("diff_trigger_fails_closed_QUOTA_EMPTY_when_only_openai_has_quota", func(t *testing.T) {
 		root, base, b := setupProfileEnv(t, false)
@@ -688,10 +702,12 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 			SecurityAudit:     false,
 		})
 		h := &dualHarness{
-			editFile:    "v3/internal/runtime/sandbox_guard.go",
-			editContent: "package runtime\n// sandbox guard update\n",
+			editFile:    "security/offensive/helper.go",
+			editContent: "package helper\n",
 		}
 		e := makeDualEngine(root, base, b, h, false)
+		e.RoleProviders = providers
+		e.Scope = append(e.Scope, "security/offensive/")
 		e.Limits.Quota = map[string]int{
 			"agy/gemini-4-neon":   90,
 			"codex/gpt-6.3-astra": 85,
@@ -715,6 +731,89 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 	})
 }
 
+func TestReworkLimitGrantsExactlyTwoWorkerAttempts(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	seedPostCutoverDualTask(t, root, base, b, book.Task{
+		Profile: book.ProfileFeature, Title: "Rework budget", Role: "worker", Release: "unverified", RequireSpecReview: true,
+	})
+	h := &dualHarness{}
+	e := makeDualEngine(root, base, b, h, false)
+	e.Limits.Slots = 1
+	view := func() book.State {
+		t.Helper()
+		s, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	workers := func(s book.State) int {
+		count := 0
+		for _, r := range s.Runs {
+			if r.Task == "T01" && r.Role == "worker" {
+				count++
+			}
+		}
+		return count
+	}
+	failAttempt := func(rework int) book.State {
+		t.Helper()
+		before := view().Tasks["T01"]
+		if before.Rework != rework || rework > 0 && before.Status != "rework" {
+			t.Fatalf("expected rework=%d before worker, got %+v", rework, before)
+		}
+		failure := fmt.Sprintf("failure-%d", rework)
+		e.L1Cmd = "echo " + failure + "; exit 1"
+		start := len(h.jobs)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s := view()
+		jobs := h.jobs[start:]
+		if len(jobs) != 2 || jobs[0].Role != "worker" || jobs[0].Feedback != before.Feedback || jobs[1].Role != "check" || workers(s) != rework+1 {
+			t.Fatalf("attempt %d did not run exactly one worker with saved feedback then L1: %+v", rework, jobs)
+		}
+		if task := s.Tasks["T01"]; !strings.Contains(task.Feedback, failure) || task.ResumeCheckSHA != "" {
+			t.Fatalf("latest failure not retained: %+v", task)
+		}
+		return s
+	}
+	const oldMax = 4
+	for i := 0; i <= oldMax; i++ {
+		failAttempt(i)
+	}
+	s := view()
+	initialWorkers := workers(s)
+	for round := range 2 {
+		q := s.Questions[fmt.Sprintf("Q%d", round+1)]
+		task := s.Tasks["T01"]
+		if task.Status != "waiting_owner" || task.Max != oldMax+2*round || task.Rework != task.Max || q.Kind != "decision" || q.Status != "open" || !strings.HasPrefix(q.Text, "REWORK_LIMIT · ") || !strings.Contains(q.Text, task.Feedback) {
+			t.Fatalf("limit %d: task=%+v question=%+v", round, task, q)
+		}
+		if err := b.Change(0, "answer", func(x *book.Tx) error {
+			return x.Answer(q.ID, task.SHA, round, "Owner choice", false)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if round == 0 {
+			if got := view().Tasks[task.ID]; got.Max != oldMax+2 || got.Rework != oldMax+1 || got.Feedback != task.Feedback || got.Status != "rework" {
+				t.Fatalf("invalid owner grant: %+v", got)
+			}
+			failAttempt(oldMax + 1)
+			s = failAttempt(oldMax + 2)
+			if workers(s)-initialWorkers != 2 || len(s.Questions) != 2 {
+				t.Fatalf("expected exactly two additional attempts before second limit: %+v", s.Tasks[task.ID])
+			}
+		}
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s := view(); s.Tasks["T01"].Status != "stopped" || workers(s) != initialWorkers+2 {
+		t.Fatalf("stop choice ran another worker: %+v", s.Tasks["T01"])
+	}
+}
+
 func writeTestReceipt(t *testing.T, spool, runID, sha string) {
 	t.Helper()
 	nonce := "nonce-" + runID
@@ -733,6 +832,142 @@ func writeTestReceipt(t *testing.T, spool, runID, sha string) {
 	}
 	if err := os.WriteFile(filepath.Join(spool, runID+".result"), resultPayload, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReconcileInterruptedChecksResumeThroughDualProof(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	manifest := seedPostCutoverDualTask(t, root, base, b, book.Task{
+		Profile: book.ProfileFeature, Role: "worker", Release: "unverified", RequireSpecReview: true, Title: "Resume L1",
+	})
+	h := &dualHarness{workerEvidence: "original worker evidence", barrier: newTwoWayBarrier(5 * time.Second)}
+	e := makeDualEngine(root, base, b, h, false)
+	var lease book.Lease
+	if err := e.dispatch(e.Limits.FreeMiB, func(l book.Lease) { lease = l }); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := attempt{Engine: &e, ctx: t.Context(), l: lease, t: s.Tasks[lease.ID], request: s.Requests["R1"], base: base}
+	if err := a.prepare(s); err != nil {
+		t.Fatal(err)
+	}
+	a.loadSpecReviewContext(s)
+	worker, err := a.workerRun(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The real worker committed. Simulate a restart while two checks are open.
+	if err := b.Change(0, "interrupt_checks", func(x *book.Tx) error {
+		task := x.Tasks[lease.ID]
+		task.Status = "checking"
+		x.Put(task)
+		older := worker
+		older.ID, older.AttemptID, older.End = "older", "att-older", worker.End-1
+		x.Put(older)
+		l := x.Leases[lease.ID]
+		for _, id := range []string{"check-a", "check-b"} {
+			x.Put(book.Run{ID: id, Task: task.ID, Role: "check", Status: "running", SHA: task.SHA, AttemptID: worker.AttemptID, Start: x.At})
+			l.Runs = append(l.Runs, id)
+			l.Run = id
+		}
+		l.Until = x.At - 60000
+		x.Put(l)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spool := t.TempDir()
+	if err := e.Reconcile(spool); err != nil {
+		t.Fatal(err)
+	}
+	s, err = b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := s.Tasks[lease.ID]
+	if task.Status != "queued" || task.ResumeCheckSHA != worker.SHA || s.Leases[lease.ID].Token != "" || len(s.Questions) != 0 {
+		t.Fatalf("expected automatic L1 resume: task=%+v lease=%+v questions=%v", task, s.Leases[lease.ID], s.Questions)
+	}
+	for _, id := range []string{"check-a", "check-b"} {
+		if r := s.Runs[id]; r.Status != "stopped" || r.End == 0 {
+			t.Fatalf("interrupted check still open: %+v", r)
+		}
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s, err = b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := s.Proofs["P1"]
+	if task := s.Tasks[lease.ID]; task.Status != "done" || task.ResumeCheckSHA != "" || len(s.Questions) != 0 || !release.Green(s, p) || p.Worker != worker.ID || p.AttemptID != worker.AttemptID || p.ManifestSHA256 != manifest {
+		t.Fatalf("resume lost worker/manifest binding: task=%+v proof=%+v questions=%+v", task, p, s.Questions)
+	}
+	if len(h.jobs) != 4 || h.jobs[0].Role != "worker" || h.jobs[1].Role != "check" || p.L1 != h.jobs[1].ID {
+		t.Fatalf("expected worker once, fresh L1, 5A and 5B: %+v", h.jobs)
+	}
+	for _, j := range h.jobs[2:] {
+		if j.Role == "spec_critic" && j.WorkerEvidence != h.workerEvidence {
+			t.Fatalf("5A lost worker evidence: %q", j.WorkerEvidence)
+		}
+	}
+}
+
+func TestReconcileInterruptedChecksFailClosed(t *testing.T) {
+	for _, scenario := range []string{"no_worker", "wrong_sha", "wrong_task", "failed_worker", "not_done", "dirty", "mixed_roles", "no_open_check"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, base, b := setupProfileEnv(t, false)
+			repo := filepath.Join(root, "repo")
+			if scenario == "dirty" {
+				if err := os.WriteFile(filepath.Join(repo, "untracked"), []byte("dirty"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.Change(0, "interrupt", func(x *book.Tx) error {
+				x.Put(book.Task{ID: "T01", Project: "demo", Role: "worker", Status: "checking", SHA: base, Worktree: repo})
+				worker := book.Run{ID: "w", Task: "T01", Role: "worker", SHA: base, Start: x.At - 10, End: x.At - 5, Status: "ok", Verdict: "DONE"}
+				l := book.Lease{ID: "T01", Project: "demo", Token: "l1", Until: x.At - 60000}
+				switch scenario {
+				case "wrong_sha":
+					worker.SHA = strings.Repeat("a", 40)
+				case "wrong_task":
+					worker.Task = "T02"
+				case "failed_worker":
+					worker.Status = "fail"
+				case "not_done":
+					worker.Verdict = "ERROR"
+				case "mixed_roles":
+					x.Put(book.Run{ID: "critic", Role: "critic", Task: "T01", Status: "running", Start: x.At})
+					l.Runs = []string{"critic"}
+				}
+				if scenario != "no_worker" {
+					x.Put(worker)
+				}
+				if scenario != "no_open_check" {
+					x.Put(book.Run{ID: "check", Role: "check", Task: "T01", SHA: base, Status: "running", Start: x.At})
+					l.Run = "check"
+				}
+				x.Put(l)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e := Engine{B: b, Policy: Policy{Project: "demo"}}
+			if err := e.Reconcile(t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+			s, err := b.View(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task := s.Tasks["T01"]; task.Status != "waiting_owner" || task.ResumeCheckSHA != "" || s.Questions["Q1"].Kind != "red_stop" {
+				t.Fatalf("unsafe auto-resume: task=%+v questions=%+v", task, s.Questions)
+			}
+		})
 	}
 }
 
@@ -765,7 +1000,7 @@ func TestReconcileFourPointRestartAndRotation(t *testing.T) {
 		if s.Runs["RUN_W1"].Status != "stopped" || s.Runs["RUN_W1"].End == 0 || s.Runs["RUN_W1"].Error != "receipt retained" {
 			t.Fatalf("unexpected reconciled worker run: %+v", s.Runs["RUN_W1"])
 		}
-		if s.Leases["T01"].Token != "" || len(s.Questions) != 1 {
+		if s.Leases["T01"].Token != "" || len(s.Questions) != 1 || s.Questions["Q1"].Kind != "red_stop" {
 			t.Fatalf("expected lease cleared and red_stop asked, lease=%+v questions=%+v", s.Leases["T01"], s.Questions)
 		}
 	})
@@ -851,7 +1086,7 @@ func TestReconcileFourPointRestartAndRotation(t *testing.T) {
 		if s.Runs["RUN_5B"].Status != "stopped" || s.Runs["RUN_5B"].End == 0 || s.Runs["RUN_5B"].Error != "receipt retained" {
 			t.Fatalf("expected RUN_5B stopped with receipt retained, got %+v", s.Runs["RUN_5B"])
 		}
-		if s.Leases["T01"].Token != "" || len(s.Questions) != 1 {
+		if s.Leases["T01"].Token != "" || len(s.Questions) != 1 || s.Questions["Q1"].Kind != "red_stop" {
 			t.Fatalf("expected lease cleared and red_stop asked: lease=%+v q=%+v", s.Leases["T01"], s.Questions)
 		}
 	})
@@ -885,8 +1120,8 @@ func TestReconcileFourPointRestartAndRotation(t *testing.T) {
 		if s.Runs["RUN_ARB"].Status != "stopped" || s.Runs["RUN_ARB"].End == 0 {
 			t.Fatalf("open arbiter run not stopped: %+v", s.Runs["RUN_ARB"])
 		}
-		if s.Leases["T01"].Token != "" || !slices.Equal(s.Leases["T01"].Runs, []string{"RUN_5A", "RUN_5B", "RUN_ARB"}) {
-			t.Fatalf("unexpected lease state after arbiter reconcile: %+v", s.Leases["T01"])
+		if s.Leases["T01"].Token != "" || !slices.Equal(s.Leases["T01"].Runs, []string{"RUN_5A", "RUN_5B", "RUN_ARB"}) || s.Questions["Q1"].Kind != "red_stop" {
+			t.Fatalf("unexpected arbiter reconcile: lease=%+v questions=%+v", s.Leases["T01"], s.Questions)
 		}
 	})
 }

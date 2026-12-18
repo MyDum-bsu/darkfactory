@@ -34,16 +34,59 @@ func TestProfilesDeclarativeAndFailClosed(t *testing.T) {
 		t.Fatalf("bad quick spec: %+v", quick)
 	}
 	feat, ok := LookupProfile(ProfileFeature)
-	if !ok || feat.SkipPlan || feat.L2OptionalForTrivial || feat.MaxRework != 2 || feat.CriticEffort != "medium" || feat.PreferredCritic != "codex/gpt-6.3-astra" {
+	if !ok || feat.SkipPlan || feat.L2OptionalForTrivial || feat.MaxRework != 4 || feat.CriticEffort != "high" || feat.PreferredCritic != "codex/gpt-6.3-astra" {
 		t.Fatalf("bad feature spec: %+v", feat)
 	}
 	hard, ok := LookupProfile(ProfileHardened)
-	if !ok || !hard.RequireOwnerConfirmBeforeRelease || !hard.StrictScope || hard.MaxRework != 3 || hard.WorkerEffort != "persistent" {
+	if !ok || !hard.RequireOwnerConfirmBeforeRelease || !hard.StrictScope || hard.MaxRework != 3 || hard.CriticEffort != "high" || hard.WorkerEffort != "persistent" {
 		t.Fatalf("bad hardened spec: %+v", hard)
 	}
 	res, ok := LookupProfile(ProfileResearch)
 	if !ok || !res.RequireDeliverables || res.WorkerEffort != "persistent" || res.MaxWaves <= feat.MaxWaves || res.WallBudgetSeconds <= feat.WallBudgetSeconds {
 		t.Fatalf("bad research spec: %+v", res)
+	}
+}
+
+func TestReworkLimitOwnerChoices(t *testing.T) {
+	const text = "REWORK_LIMIT · Исчерпаны возвраты. Дать ещё 2 попытки или остановить задачу?"
+	sha := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		kind, text string
+		choice     int
+		wantStatus string
+	}{
+		{"decision", text, 0, "rework"},
+		{"decision", text, 1, "stopped"},
+		{"red_stop", text, 0, "failed"},
+		{"decision", "Other decision: " + text, 0, "failed"},
+	} {
+		x := &Tx{At: 1000}
+		task := Task{ID: "T01", Project: "demo", SHA: sha, Status: "checking", Max: 4, Rework: 4, Feedback: "P1 failing test", ResumeCheckSHA: sha}
+		x.Put(task)
+		if err := x.Ask(task, tc.kind, tc.text, true); err != nil {
+			t.Fatal(err)
+		}
+		q := x.Questions["Q1"]
+		if q.Auto != nil || q.Reversible || x.Answer(q.ID, sha, 0, "default", true) != ErrDenied {
+			t.Fatalf("rework requires an explicit owner decision: %+v", q)
+		}
+		if tc.kind == "decision" && tc.text == text && !slices.Equal(q.Options, []Option{{"Дать ещё 2 попытки", true}, {"Остановить задачу", false}}) {
+			t.Fatalf("unexpected options: %+v", q.Options)
+		}
+		if err := x.Answer(q.ID, sha, tc.choice, "owner choice", false); err != nil {
+			t.Fatal(err)
+		}
+		got := x.Tasks[task.ID]
+		if got.Status != tc.wantStatus || got.Feedback != task.Feedback {
+			t.Fatalf("%+v: unexpected task: %+v", tc, got)
+		}
+		if tc.wantStatus == "rework" {
+			if got.Max != 6 || got.Rework != 5 || got.ResumeCheckSHA != "" {
+				t.Fatalf("invalid rework grant: %+v", got)
+			}
+		} else if got.Max != 4 || got.Rework != 4 {
+			t.Fatalf("unexpected rework grant: %+v", got)
+		}
 	}
 }
 

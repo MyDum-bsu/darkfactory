@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 )
@@ -191,49 +191,37 @@ func sha256Hex(b []byte) string {
 	return fmt.Sprintf("%x", sum)
 }
 
-var d88KeywordRe = regexp.MustCompile(`(?i)\b(red-team|prompt-injection|exploit|ssrf|privilege-escalation|secret-exfiltration|cve|sandbox-escape)\b`)
-
-func isSecuritySurfacePath(p string) bool {
-	c := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
-	switch {
-	case c == "ops/bin/pi-codex" || strings.HasPrefix(c, "ops/bin/pi-codex/"):
-		return true
-	case strings.HasPrefix(c, "v3/internal/runtime/sandbox"):
-		return true
-	case strings.HasPrefix(c, "v3/internal/runtime/bwrap"):
-		return true
-	case c == "v3/internal/bridge" || strings.HasPrefix(c, "v3/internal/bridge/"):
-		return true
-	case c == "internal/sync" || strings.HasPrefix(c, "internal/sync/"):
-		return true
-	case strings.HasPrefix(c, "scripts/landlock"):
-		return true
-	default:
-		return false
+// TargetsOffensiveHarness is the shared D-137 path policy for Stage 3 and the
+// engine. A trailing slash denotes a directory scope, including its children.
+func TargetsOffensiveHarness(p string) bool {
+	raw := filepath.ToSlash(strings.TrimSpace(p))
+	clean := path.Clean(raw)
+	dir := strings.HasSuffix(raw, "/")
+	if dir {
+		if clean == "." {
+			return true // The whole repository includes every harness root.
+		}
+		clean += "/"
 	}
+	for _, root := range []string{"redteam/", "red-team/", "exploits/", "fuzz/prompt-injection/", "security/offensive/"} {
+		if strings.HasPrefix(clean, root) || dir && strings.HasPrefix(root, clean) {
+			return true
+		}
+	}
+	return false
 }
 
-// IsSecurityAudit runs the deterministic D-88 classifier over the entire review packet
-// (spec + plan + tickets + profile + ticket security_audit flags + allowed_paths).
+// IsSecurityAudit considers only structured ticket metadata, never quoted prose.
 func IsSecurityAudit(pkt Packet) bool {
-	if pkt.Profile == book.ProfileHardened {
-		return true
-	}
 	for _, t := range pkt.Plan.Tickets {
 		if t.SecurityAudit {
 			return true
 		}
-		if d88KeywordRe.MatchString(t.Title) || d88KeywordRe.MatchString(t.DoD) {
-			return true
-		}
 		for _, ap := range t.AllowedPaths {
-			if isSecuritySurfacePath(ap) {
+			if TargetsOffensiveHarness(ap) {
 				return true
 			}
 		}
-	}
-	if d88KeywordRe.Match(pkt.SpecBytes) || d88KeywordRe.Match(pkt.PlanBytes) || d88KeywordRe.Match(pkt.TicketsBytes) {
-		return true
 	}
 	return false
 }

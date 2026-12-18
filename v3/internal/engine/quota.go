@@ -3,12 +3,11 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
+	"df3/internal/specreview"
 	"df3/internal/strict"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,59 +16,7 @@ import (
 
 func key(s runtime.Seat) string { return s.Provider + "/" + s.Model }
 
-var d88KeywordRe = regexp.MustCompile(`(?i)red-team|prompt-injection|exploit|ssrf|privilege-escalation|secret-exfiltration|cve|sandbox-escape`)
-
-var securitySurfaceRoots = []string{
-	"ops/bin/pi-codex",
-	"v3/internal/runtime/sandbox",
-	"v3/internal/runtime/bwrap",
-	"v3/internal/bridge",
-	"internal/sync",
-	"scripts/landlock",
-}
-
-func isSecuritySurfacePath(p string) bool {
-	c := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
-	switch {
-	case c == "ops/bin/pi-codex" || strings.HasPrefix(c, "ops/bin/pi-codex/"):
-		return true
-	case strings.HasPrefix(c, "v3/internal/runtime/sandbox"):
-		return true
-	case strings.HasPrefix(c, "v3/internal/runtime/bwrap"):
-		return true
-	case c == "v3/internal/bridge" || strings.HasPrefix(c, "v3/internal/bridge/"):
-		return true
-	case c == "internal/sync" || strings.HasPrefix(c, "internal/sync/"):
-		return true
-	case strings.HasPrefix(c, "scripts/landlock"):
-		return true
-	default:
-		return false
-	}
-}
-
-func allowedPathTouchesSecuritySurface(p string) bool {
-	if isSecuritySurfacePath(p) {
-		return true
-	}
-	raw := filepath.ToSlash(strings.TrimSpace(p))
-	if raw == "" || !strings.HasSuffix(raw, "/") {
-		return false
-	}
-	cleaned := path.Clean(raw)
-	if cleaned == "." || cleaned == "/" {
-		return true
-	}
-	prefix := strings.TrimPrefix(cleaned, "./") + "/"
-	for _, root := range securitySurfaceRoots {
-		if strings.HasPrefix(root, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func cleanGitDiffPath(raw string) string {
+func cleanGitDiffPath(raw, prefix string) string {
 	s := strings.TrimSpace(raw)
 	if idx := strings.IndexByte(s, '\t'); idx >= 0 {
 		s = s[:idx]
@@ -84,10 +31,7 @@ func cleanGitDiffPath(raw string) string {
 	if s == "" || s == "/dev/null" {
 		return ""
 	}
-	s = filepath.ToSlash(s)
-	s = strings.TrimPrefix(s, "a/")
-	s = strings.TrimPrefix(s, "b/")
-	return strings.TrimPrefix(s, "./")
+	return strings.TrimPrefix(filepath.ToSlash(s), prefix)
 }
 
 func parseDiffGitHeader(rest string) (string, string) {
@@ -100,19 +44,19 @@ func parseDiffGitHeader(rest string) (string, string) {
 		first, rem, ok := splitQuotedToken(rest)
 		if ok {
 			second, _, _ := splitQuotedToken(strings.TrimSpace(rem))
-			return cleanGitDiffPath(first), cleanGitDiffPath(second)
+			return cleanGitDiffPath(first, "a/"), cleanGitDiffPath(second, "b/")
 		}
 	}
 	// Standard git diff --git a/<path> b/<path>
 	if idx := strings.Index(rest, " b/"); idx >= 0 {
-		return cleanGitDiffPath(rest[:idx]), cleanGitDiffPath(rest[idx+1:])
+		return cleanGitDiffPath(rest[:idx], "a/"), cleanGitDiffPath(rest[idx+1:], "b/")
 	}
 	parts := strings.Fields(rest)
 	if len(parts) >= 2 {
-		return cleanGitDiffPath(parts[0]), cleanGitDiffPath(parts[1])
+		return cleanGitDiffPath(parts[0], "a/"), cleanGitDiffPath(parts[1], "b/")
 	}
 	if len(parts) == 1 {
-		return cleanGitDiffPath(parts[0]), ""
+		return cleanGitDiffPath(parts[0], "a/"), ""
 	}
 	return "", ""
 }
@@ -146,59 +90,27 @@ func splitQuotedToken(s string) (token, rest string, ok bool) {
 	return s, "", true
 }
 
-func diffTouchesSecuritySurface(diff string) bool {
-	if diff == "" {
-		return false
-	}
-	for _, line := range strings.Split(diff, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if line == "" {
+func diffTargetsOffensiveHarness(diff string) bool {
+	inHunk := false
+	for line := range strings.SplitSeq(diff, "\n") {
+		if rest, ok := strings.CutPrefix(line, "diff --git "); ok {
+			inHunk = false
+			from, to := parseDiffGitHeader(rest)
+			if specreview.TargetsOffensiveHarness(from) || specreview.TargetsOffensiveHarness(to) {
+				return true
+			}
 			continue
 		}
-		switch {
-		case strings.HasPrefix(line, "diff --git "):
-			p1, p2 := parseDiffGitHeader(strings.TrimPrefix(line, "diff --git "))
-			if isSecuritySurfacePath(p1) || isSecuritySurfacePath(p2) {
-				return true
-			}
-		case strings.HasPrefix(line, "+++ "):
-			if isSecuritySurfacePath(cleanGitDiffPath(strings.TrimPrefix(line, "+++ "))) {
-				return true
-			}
-		case strings.HasPrefix(line, "--- "):
-			if isSecuritySurfacePath(cleanGitDiffPath(strings.TrimPrefix(line, "--- "))) {
-				return true
-			}
-		case strings.HasPrefix(line, "rename from "):
-			if isSecuritySurfacePath(cleanGitDiffPath(strings.TrimPrefix(line, "rename from "))) {
-				return true
-			}
-		case strings.HasPrefix(line, "rename to "):
-			if isSecuritySurfacePath(cleanGitDiffPath(strings.TrimPrefix(line, "rename to "))) {
-				return true
-			}
-		case strings.HasPrefix(line, "copy from "):
-			if isSecuritySurfacePath(cleanGitDiffPath(strings.TrimPrefix(line, "copy from "))) {
-				return true
-			}
-		case strings.HasPrefix(line, "copy to "):
-			if isSecuritySurfacePath(cleanGitDiffPath(strings.TrimPrefix(line, "copy to "))) {
-				return true
-			}
-		case line[0] == '+' || line[0] == '-' || line[0] == ' ' || line[0] == '@' || line[0] == '\\':
-			// Unified diff hunk/body line; keywords are checked on full diff body.
-		case strings.HasPrefix(line, "index ") ||
-			strings.HasPrefix(line, "old mode ") ||
-			strings.HasPrefix(line, "new mode ") ||
-			strings.HasPrefix(line, "deleted file mode ") ||
-			strings.HasPrefix(line, "new file mode ") ||
-			strings.HasPrefix(line, "similarity index ") ||
-			strings.HasPrefix(line, "dissimilarity index ") ||
-			strings.HasPrefix(line, "Binary files "):
-			// Git diff metadata header without repo-relative path prefix.
-		default:
-			// Also support plain file lists (e.g. git diff --name-only output).
-			if isSecuritySurfacePath(line) {
+		if strings.HasPrefix(line, "@@") {
+			inHunk = true
+		}
+		if inHunk {
+			continue // Even a line starting with +++ or --- can be hunk content.
+		}
+		for _, header := range []struct{ label, prefix string }{
+			{"--- ", "a/"}, {"+++ ", "b/"}, {"rename from ", ""}, {"rename to ", ""}, {"copy from ", ""}, {"copy to ", ""},
+		} {
+			if raw, ok := strings.CutPrefix(line, header.label); ok && specreview.TargetsOffensiveHarness(cleanGitDiffPath(raw, header.prefix)) {
 				return true
 			}
 		}
@@ -206,30 +118,11 @@ func diffTouchesSecuritySurface(diff string) bool {
 	return false
 }
 
-// IsSecurityAudit runs the deterministic all-stage D-88 classifier over a task
-// and optional candidate diff (unified diff or changed file paths), returning
-// true whenever OpenAI family seats must be unconditionally excluded (spec §2.4).
+// IsSecurityAudit applies D-137 to structured task metadata and Git file
+// headers only. Profile, task prose and diff contents are not audit signals.
 func IsSecurityAudit(t book.Task, diff string) bool {
-	if t.SecurityAudit {
-		return true
-	}
-	if book.EffectiveProfile(t.Profile) == book.ProfileHardened {
-		return true
-	}
-	for _, p := range t.AllowedPaths {
-		if allowedPathTouchesSecuritySurface(p) {
-			return true
-		}
-	}
-	if d88KeywordRe.MatchString(t.Title) || d88KeywordRe.MatchString(t.DoD) {
-		return true
-	}
-	if diff != "" {
-		if d88KeywordRe.MatchString(diff) || diffTouchesSecuritySurface(diff) {
-			return true
-		}
-	}
-	return false
+	return t.SecurityAudit || slices.ContainsFunc(t.AllowedPaths, specreview.TargetsOffensiveHarness) ||
+		diff != "" && diffTargetsOffensiveHarness(diff)
 }
 
 func d88ExcludedFamilies(t book.Task, diff string, excluded []string) []string {
@@ -240,10 +133,38 @@ func d88ExcludedFamilies(t book.Task, diff string, excluded []string) []string {
 	return out
 }
 
+// pool already inherits critic providers when spec_critic is unset. Only
+// offensive audits expand the primary pool before attempting to route.
+func (e *Engine) criticPoolForTask(role string, t book.Task, diff string) []runtime.Seat {
+	seats := e.pool(role)
+	if (role == "critic" || role == "spec_critic") && IsSecurityAudit(t, diff) {
+		for _, seat := range e.pool("arbiter") {
+			if seat.Eligible(role) && !slices.Contains(seats, seat) {
+				seats = append(seats, seat)
+			}
+		}
+	}
+	return seats
+}
+
+// An implicit (unrestricted) arbiter pool can cover a quota outage, but
+// must not bypass a role policy with no independent primary to begin with.
+func (e *Engine) routeReserve(primary []runtime.Seat, q map[string]int, except []string) (runtime.Seat, error) {
+	if len(e.RoleProviders["arbiter"]) == 0 && !slices.ContainsFunc(primary, func(s runtime.Seat) bool {
+		return !slices.Contains(except, s.Family)
+	}) {
+		return runtime.Seat{}, errQuota
+	}
+	return runtime.Route(e.pool("arbiter"), q, except...)
+}
+
 // Use the same pair selection at admission and execution. A preferred
 // worker can be the only available independent critic for another worker.
-func (e *Engine) routeWorker(id string, q map[string]int, excluded []string) (runtime.Seat, error) {
-	critics := e.pool("critic")
+func (e *Engine) routeWorker(id string, q map[string]int, excluded []string, critics ...runtime.Seat) (runtime.Seat, error) {
+	if critics == nil {
+		critics = e.pool("critic")
+	}
+	var fallback runtime.Seat
 	for _, worker := range preferred(e.pool("worker"), id) {
 		if _, err := runtime.Route([]runtime.Seat{worker}, q, excluded...); err != nil {
 			continue
@@ -252,6 +173,15 @@ func (e *Engine) routeWorker(id string, q map[string]int, excluded []string) (ru
 		if _, err := runtime.Route(critics, q, criticExcluded...); err == nil {
 			return worker, nil
 		}
+		// Keep searching for a primary pair before admitting a reserve pair.
+		if fallback.Provider == "" {
+			if _, err := e.routeReserve(critics, q, criticExcluded); err == nil {
+				fallback = worker
+			}
+		}
+	}
+	if fallback.Provider != "" {
+		return fallback, nil
 	}
 	return runtime.Seat{}, errQuota
 }
@@ -278,7 +208,8 @@ func (e *Engine) routeWorkerForTask(t book.Task, q map[string]int, excluded []st
 	if pref == "" && spec.PreferredWorker != "" && e.hasWorkerSeat(spec.PreferredWorker) {
 		pref = spec.PreferredWorker
 	}
-	if seat, err := e.routeWorker(pref, q, effExcluded); err == nil {
+	critics := e.criticPoolForTask("critic", t, "")
+	if seat, err := e.routeWorker(pref, q, effExcluded, critics...); err == nil {
 		return seat, nil
 	}
 	if book.ResolveReviewPolicy(t).AllowL2Skipped && !e.Publish && !e.isPostCutover(t) {
@@ -296,19 +227,30 @@ func (e *Engine) routeWorkerForTask(t book.Task, q map[string]int, excluded []st
 // IsSecurityAudit(t, diff) is true and failing closed with errQuota when no
 // eligible seat has quota.
 func (e *Engine) routeReviewForTask(role string, t book.Task, diff string, q map[string]int, except ...string) (runtime.Seat, error) {
+	return e.routeReviewWithPreference(role, t, diff, q, nil, except...)
+}
+
+// A preference for distinct 5A/5B families must not look like a primary
+// outage. Relax only that preference, never the worker or audit exclusions.
+func (e *Engine) routeReviewWithPreference(role string, t book.Task, diff string, q map[string]int, preferExcept []string, except ...string) (runtime.Seat, error) {
 	spec, ok := book.LookupProfile(t.Profile)
 	if !ok {
 		return runtime.Seat{}, errQuota
 	}
-	seats := e.pool(role)
-	if role == "spec_critic" && len(seats) == 0 {
-		seats = e.pool("critic")
-	}
+	seats := e.criticPoolForTask(role, t, diff)
 	if role == "critic" && spec.PreferredCritic != "" && slices.ContainsFunc(seats, func(s runtime.Seat) bool { return strings.EqualFold(key(s), spec.PreferredCritic) }) {
 		seats = preferred(seats, spec.PreferredCritic)
 	}
 	effExcept := d88ExcludedFamilies(t, diff, except)
+	if len(preferExcept) > 0 {
+		if seat, err := runtime.Route(seats, q, append(slices.Clone(effExcept), preferExcept...)...); err == nil {
+			return seat, nil
+		}
+	}
 	seat, err := runtime.Route(seats, q, effExcept...)
+	if err != nil && (role == "critic" || role == "spec_critic") && !IsSecurityAudit(t, diff) {
+		seat, err = e.routeReserve(seats, q, effExcept)
+	}
 	if err != nil {
 		return runtime.Seat{}, errQuota
 	}

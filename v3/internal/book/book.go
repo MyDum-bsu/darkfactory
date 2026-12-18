@@ -41,6 +41,7 @@ type Task struct {
 	SpecPath, PlanPath, SpecReviewID, ReviewMode, DoD, UrgentDecisionID, BaseAfterDeps                                    string   `json:",omitempty"`
 	RequireSpecReview, SecurityAudit, FastTrack, UrgentIncident, Stage3Required                                           bool     `json:",omitempty"`
 	AllowedPaths                                                                                                          []string `json:",omitempty"`
+	ResumeCheckSHA                                                                                                        string   `json:",omitempty"`
 }
 type Word struct {
 	ID, Request, Task, Decision, Text string

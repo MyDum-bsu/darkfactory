@@ -9,6 +9,21 @@ import (
 	"time"
 )
 
+// Select the original immutable worker receipt deterministically even when
+// more than one attempt submitted the same SHA.
+func latestCompletedWorker(s book.State, t book.Task) book.Run {
+	var worker book.Run
+	for _, r := range s.Runs {
+		if r.Task != t.ID || r.SHA != t.SHA || r.Role != "worker" || r.Status != "ok" || r.Verdict != "DONE" || r.End == 0 {
+			continue
+		}
+		if r.End > worker.End || r.End == worker.End && r.ID > worker.ID {
+			worker = r
+		}
+	}
+	return worker
+}
+
 // A live tab retains its writer fence even after the controller disappears.
 // An interrupted pipeline never infers release authority from a tab's exit code.
 func (e *Engine) Reconcile(spool string) error {
@@ -54,8 +69,10 @@ func (e *Engine) Reconcile(spool string) error {
 			if (len(open) == 0 || anyMissingReceipt) && l.Until > time.Now().UnixMilli() {
 				continue
 			}
+			checksOnly := t.Status == "checking" && len(open) > 0 && t.SHA != ""
 			for _, item := range open {
 				r := item.run
+				checksOnly = checksOnly && r.Role == "check" && r.Task == t.ID
 				r.End = x.At
 				r.Status = "stopped"
 				r.Exit = 1
@@ -71,6 +88,12 @@ func (e *Engine) Reconcile(spool string) error {
 			}
 			l.Token = ""
 			x.Put(l)
+			if checksOnly && latestCompletedWorker(x.State, t).ID != "" && runtime.Clean(t.Worktree, t.SHA) {
+				t.ResumeCheckSHA = t.SHA
+				t.Status = "queued"
+				x.Put(t)
+				continue
+			}
 			if err := x.Ask(t, "red_stop", "Сеанс прерван. Сверить квитанцию перед продолжением?", false); err != nil {
 				return err
 			}
