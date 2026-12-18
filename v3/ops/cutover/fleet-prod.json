@@ -24,6 +24,11 @@
   "seats": [
     {
       "provider": "agy",
+      "family": "anthropic",
+      "model": "claude-opus-5.5"
+    },
+    {
+      "provider": "agy",
       "family": "google",
       "model": "gemini-4-neon"
     },
@@ -31,11 +36,6 @@
       "provider": "codex",
       "family": "openai",
       "model": "gpt-6.3-astra"
-    },
-    {
-      "provider": "agy",
-      "family": "anthropic",
-      "model": "claude-opus-5.5"
     }
   ],
   "role_providers": {
@@ -47,10 +47,12 @@
       "agy/gemini-4-neon"
     ],
     "critic": [
+      "agy/claude-opus-5.5",
       "codex",
       "agy/gemini-4-neon"
     ],
     "spec_review": [
+      "agy/claude-opus-5.5",
       "codex",
       "agy/gemini-4-neon"
     ],
