@@ -1,5 +1,5 @@
 {
-  "plan_id": "wave2-rebrand-phase1-v5",
+  "plan_id": "wave2-rebrand-phase1-v6",
   "project": "darkfactory",
   "profile": "feature",
   "outcome": "Deliver Wave 2-R Phase 1 across 14 strictly serialized single-subsystem D-103 tickets (<=4 primary files each, priority 1): race-free book.OpenExisting + --existing-only, fail-closed DF_*/DF3_* env & credential compat across CLI/telemetry/checks/runtime/Herdr, verified transition-safe darkfactory l1_cmd, private FD 4 dual-proof handoff & RO/RW /.config/df* isolation in pi-runner, df/T* branches (including release recovery) & df-* runs, unified hash-matched review bundle continuity across df-live/df3-live, Control Room browser credential migration & lockfile/docker-smoke rebrand, and Herdr single-active-Book panel + deployer rebrand.",
