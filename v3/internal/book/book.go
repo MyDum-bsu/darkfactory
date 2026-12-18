@@ -371,68 +371,75 @@ func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, err
 	return id, nil
 }
 
-func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *os.File, file *os.File, dirID fileIdentity, fileID fileIdentity, err error) {
+// pinExistingBookDirAndStat pins the existing 0700 parent directory FD and
+// validates the existing regular 0600 database file via lstat/fstatat without
+// opening an independent FD on book.db. Closing any independent FD for the
+// database inode on Unix would release process-wide POSIX fcntl locks held by
+// SQLite across this handle, other handles, or reconnects.
+func pinExistingBookDirAndStat(abs string, wantDir, wantFile *fileIdentity) (dirFile *os.File, dirID fileIdentity, fileID fileIdentity, err error) {
 	dir := filepath.Dir(abs)
 	base := filepath.Base(abs)
 
 	dirLstat, err := os.Lstat(dir)
 	if err != nil {
-		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
+		return nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
 	}
 	if !dirLstat.IsDir() || dirLstat.Mode().Perm() != 0700 {
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
 	}
 	dirFile, err = os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
+		return nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("private book directory required: %w", err)
 	}
 	dirStat, err := dirFile.Stat()
 	if err != nil || !os.SameFile(dirLstat, dirStat) || !dirStat.IsDir() || dirStat.Mode().Perm() != 0700 {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
 	}
 	dirID, ok := fileIdentityFromInfo(dirStat)
 	if !ok || (wantDir != nil && dirID != *wantDir) {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("private book directory required")
 	}
 
 	fi, err := os.Lstat(abs)
 	if err != nil {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
+		return nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
 	}
 	if fi.Mode() != 0600 {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
 	}
-	fd, err := unix.Openat(int(dirFile.Fd()), base, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
+	if fi.Size() == 0 {
 		_ = dirFile.Close()
-		if errors.Is(err, unix.ELOOP) {
-			return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
-		}
-		return nil, nil, fileIdentity{}, fileIdentity{}, err
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("uninitialized book database")
 	}
-	file = os.NewFile(uintptr(fd), abs)
-	fstat, err := file.Stat()
-	if err != nil || !os.SameFile(fi, fstat) || fstat.Mode() != 0600 {
-		_ = file.Close()
+	lstatID, ok := fileIdentityFromInfo(fi)
+	if !ok {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
 	}
-	if fstat.Size() == 0 {
-		_ = file.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(dirFile.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("uninitialized book database")
+		return nil, fileIdentity{}, fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
 	}
-	fileID, ok = fileIdentityFromInfo(fstat)
-	if !ok || (wantFile != nil && fileID != *wantFile) {
-		_ = file.Close()
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 {
 		_ = dirFile.Close()
-		return nil, nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
 	}
-	return dirFile, file, dirID, fileID, nil
+	if st.Size <= 0 {
+		_ = dirFile.Close()
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("uninitialized book database")
+	}
+	fileID = fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+	if fileID != lstatID || (wantFile != nil && fileID != *wantFile) {
+		_ = dirFile.Close()
+		return nil, fileIdentity{}, fileIdentity{}, errors.New("unsafe database")
+	}
+	return dirFile, dirID, fileID, nil
 }
 
 func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
@@ -589,13 +596,13 @@ func defaultInspectSQLiteConnMainFD(conn driver.Conn) (int, bool, error) {
 	return fd, moved != 0, nil
 }
 
-func verifySQLiteConnIdentity(conn driver.Conn, want fileIdentity, excludeFD int) error {
+func verifySQLiteConnIdentity(conn driver.Conn, want fileIdentity) error {
 	probe := inspectSQLiteConnMainFD
 	if probe == nil {
 		return errors.New("unsafe database")
 	}
 	fd, hasMoved, err := probe(conn)
-	if err != nil || hasMoved || fd < 0 || fd == excludeFD {
+	if err != nil || hasMoved || fd < 0 {
 		return errors.New("unsafe database")
 	}
 	if !isMatchingRWRegularBookFD(fd, want) {
@@ -614,14 +621,13 @@ type verifiedExistingConnector struct {
 	mu          sync.Mutex
 	initialDone bool
 	pinnedDir   *os.File
-	pinnedFile  *os.File
 }
 
 func (c *verifiedExistingConnector) Driver() driver.Driver {
 	return c.base.Driver()
 }
 
-func (c *verifiedExistingConnector) verifyPostOpen(pinnedDir, pinnedFile *os.File) error {
+func (c *verifiedExistingConnector) verifyPostOpen(pinnedDir *os.File) error {
 	if pinnedDir != nil {
 		ds, err := pinnedDir.Stat()
 		if err != nil || !ds.IsDir() || ds.Mode().Perm() != 0700 {
@@ -630,21 +636,22 @@ func (c *verifiedExistingConnector) verifyPostOpen(pinnedDir, pinnedFile *os.Fil
 		if id, ok := fileIdentityFromInfo(ds); !ok || id != c.dirID {
 			return errors.New("private book directory required")
 		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(int(pinnedDir.Fd()), filepath.Base(c.abs), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return fmt.Errorf("existing book database required: %w", err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 {
+			return errors.New("unsafe database")
+		}
+		if st.Size <= 0 {
+			return errors.New("uninitialized book database")
+		}
+		if (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != c.fileID {
+			return errors.New("unsafe database")
+		}
 	}
 	if _, err := validateExistingDirPath(c.dir, &c.dirID); err != nil {
 		return err
-	}
-	if pinnedFile != nil {
-		fs, err := pinnedFile.Stat()
-		if err != nil || fs.Mode() != 0600 {
-			return errors.New("unsafe database")
-		}
-		if fs.Size() == 0 {
-			return errors.New("uninitialized book database")
-		}
-		if id, ok := fileIdentityFromInfo(fs); !ok || id != c.fileID {
-			return errors.New("unsafe database")
-		}
 	}
 	if _, err := validateExistingFilePath(c.abs, &c.fileID); err != nil {
 		return err
@@ -656,15 +663,10 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 	c.mu.Lock()
 	isInitial := !c.initialDone
 	pinnedDir := c.pinnedDir
-	pinnedFile := c.pinnedFile
 	c.mu.Unlock()
 
-	var extraDir, extraFile *os.File
+	var extraDir *os.File
 	closeExtra := func() {
-		if extraFile != nil {
-			_ = extraFile.Close()
-			extraFile = nil
-		}
 		if extraDir != nil {
 			_ = extraDir.Close()
 			extraDir = nil
@@ -672,19 +674,13 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 	}
 	defer closeExtra()
 
-	if !isInitial {
+	if !isInitial || pinnedDir == nil {
 		var err error
-		extraDir, extraFile, _, _, err = openPinnedExisting(c.abs, &c.dirID, &c.fileID)
+		extraDir, _, _, err = pinExistingBookDirAndStat(c.abs, &c.dirID, &c.fileID)
 		if err != nil {
 			return nil, err
 		}
 		pinnedDir = extraDir
-		pinnedFile = extraFile
-	}
-
-	excludeFD := -1
-	if pinnedFile != nil {
-		excludeFD = int(pinnedFile.Fd())
 	}
 
 	conn, err := c.base.Connect(ctx)
@@ -695,11 +691,11 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 		hook(c.abs)
 	}
 
-	if err := verifySQLiteConnIdentity(conn, c.fileID, excludeFD); err != nil {
+	if err := verifySQLiteConnIdentity(conn, c.fileID); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	if err := c.verifyPostOpen(pinnedDir, pinnedFile); err != nil {
+	if err := c.verifyPostOpen(pinnedDir); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -752,14 +748,22 @@ func Open(path string) (*Book, error) {
 	if e != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
 		return nil, errors.New("private book directory required")
 	}
-	if f, err := os.Lstat(abs); err == nil && (!f.Mode().IsRegular() || f.Mode().Perm() != 0600) {
-		return nil, errors.New("unsafe database")
+	if f, err := os.Lstat(abs); err == nil {
+		if !f.Mode().IsRegular() || f.Mode().Perm() != 0600 {
+			return nil, errors.New("unsafe database")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		f, e := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if e == nil {
+			_ = f.Close()
+		} else if !errors.Is(e, os.ErrExist) {
+			return nil, e
+		} else if st, se := os.Lstat(abs); se != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+			return nil, errors.New("unsafe database")
+		}
+	} else {
+		return nil, err
 	}
-	f, e := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return nil, e
-	}
-	_ = f.Close()
 	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
 	db, e := sql.Open("sqlite", uri.String())
 	if e != nil {
@@ -787,21 +791,17 @@ func OpenExisting(path string) (*Book, error) {
 	if e != nil {
 		return nil, e
 	}
-	dirFile, file, dirID, fileID, e := openPinnedExisting(abs, nil, nil)
+	dirFile, dirID, fileID, e := pinExistingBookDirAndStat(abs, nil, nil)
 	if e != nil {
 		return nil, e
 	}
-	closePinned := func() {
-		if file != nil {
-			_ = file.Close()
-			file = nil
-		}
+	closePinnedDir := func() {
 		if dirFile != nil {
 			_ = dirFile.Close()
 			dirFile = nil
 		}
 	}
-	defer closePinned()
+	defer closePinnedDir()
 
 	if hook := beforeOpenExistingSQLite; hook != nil {
 		hook(abs)
@@ -812,13 +812,12 @@ func OpenExisting(path string) (*Book, error) {
 		return nil, e
 	}
 	connector := &verifiedExistingConnector{
-		base:       baseConn,
-		dir:        filepath.Dir(abs),
-		abs:        abs,
-		dirID:      dirID,
-		fileID:     fileID,
-		pinnedDir:  dirFile,
-		pinnedFile: file,
+		base:      baseConn,
+		dir:       filepath.Dir(abs),
+		abs:       abs,
+		dirID:     dirID,
+		fileID:    fileID,
+		pinnedDir: dirFile,
 	}
 	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
@@ -833,13 +832,12 @@ func OpenExisting(path string) (*Book, error) {
 	}
 	_ = sqlConn.Close()
 
-	// Release validation descriptors now that SQLite's connection is bound to
-	// the verified file identity and before any SQL statement acquires locks.
+	// Release parent directory descriptor now that SQLite's connection is bound
+	// to the verified file identity; no independent FD on book.db was opened.
 	connector.mu.Lock()
 	connector.pinnedDir = nil
-	connector.pinnedFile = nil
 	connector.mu.Unlock()
-	closePinned()
+	closePinnedDir()
 
 	var table string
 	if e = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='book_events'`).Scan(&table); e != nil {

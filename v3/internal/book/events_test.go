@@ -12,13 +12,18 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 func openTestEventsBook(t *testing.T) (*Book, string) {
@@ -1559,5 +1564,327 @@ func TestOpenExisting(t *testing.T) {
 			b2.Close()
 			t.Fatal("expected error for 0755 parent dir")
 		}
+	})
+}
+
+func TestOpenExistingCrossProcessHelper(t *testing.T) {
+	mode := os.Getenv("DF_BOOK_DURABILITY_HELPER")
+	if mode == "" {
+		return
+	}
+	path := os.Getenv("DF_BOOK_DURABILITY_PATH")
+	if path == "" {
+		t.Fatal("missing DF_BOOK_DURABILITY_PATH")
+	}
+	switch mode {
+	case "sqlite_read_close":
+		wantCount, err := strconv.Atoi(os.Getenv("DF_BOOK_DURABILITY_EXPECT"))
+		if err != nil {
+			t.Fatalf("parse DF_BOOK_DURABILITY_EXPECT: %v", err)
+		}
+		// Verify the parent process actually holds SQLite's POSIX lock on book.db
+		// (SHARED_FIRST=0x40000002..0x40000200). If the parent closed any raw FD
+		// on book.db, the kernel dropped the POSIX lock and F_GETLK returns F_UNLCK.
+		probeFile, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open probeFile: %v", err)
+		}
+		fl := unix.Flock_t{
+			Type:   unix.F_WRLCK,
+			Whence: 0,
+			Start:  0x40000000,
+			Len:    512,
+		}
+		if err := unix.FcntlFlock(probeFile.Fd(), unix.F_GETLK, &fl); err != nil {
+			_ = probeFile.Close()
+			t.Fatalf("F_GETLK: %v", err)
+		}
+		_ = probeFile.Close()
+		if fl.Type == unix.F_UNLCK {
+			t.Fatalf("parent process lost SQLite POSIX lock on book.db (F_GETLK returned F_UNLCK)")
+		}
+
+		uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=busy_timeout(10000)"}
+		db, err := sql.Open("sqlite", uri.String())
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		var got int
+		if err := db.QueryRow(`SELECT count(*) FROM book_events`).Scan(&got); err != nil {
+			_ = db.Close()
+			t.Fatalf("SELECT count(*): %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("db.Close: %v", err)
+		}
+		if got != wantCount {
+			t.Fatalf("count(*) = %d, want %d", got, wantCount)
+		}
+	case "book_open_verify_and_write":
+		wantSeq, err := strconv.Atoi(os.Getenv("DF_BOOK_DURABILITY_EXPECT"))
+		if err != nil {
+			t.Fatalf("parse DF_BOOK_DURABILITY_EXPECT: %v", err)
+		}
+		ts, err := strconv.ParseInt(os.Getenv("DF_BOOK_DURABILITY_TS"), 10, 64)
+		if err != nil {
+			t.Fatalf("parse DF_BOOK_DURABILITY_TS: %v", err)
+		}
+		projID := os.Getenv("DF_BOOK_DURABILITY_PROJECT")
+		b, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer b.Close()
+		s, err := b.View(0)
+		if err != nil {
+			t.Fatalf("View: %v", err)
+		}
+		if s.Seq != wantSeq {
+			t.Fatalf("external book.Open saw seq=%d, want %d (projects=%+v)", s.Seq, wantSeq, s.Projects)
+		}
+		if err := b.Change(ts, "cross-proc", func(x *Tx) error {
+			x.Put(Project{ID: projID, Name: projID, Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			t.Fatalf("Change(%s): %v", projID, err)
+		}
+	default:
+		t.Fatalf("unknown DF_BOOK_DURABILITY_HELPER=%q", mode)
+	}
+}
+
+func TestOpenExistingCrossProcessDurability(t *testing.T) {
+	runHelper := func(t *testing.T, mode, path string, expect int, ts int64, projID string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"DF_BOOK_DURABILITY_HELPER="+mode,
+			"DF_BOOK_DURABILITY_PATH="+path,
+			"DF_BOOK_DURABILITY_EXPECT="+strconv.Itoa(expect),
+			"DF_BOOK_DURABILITY_TS="+strconv.FormatInt(ts, 10),
+			"DF_BOOK_DURABILITY_PROJECT="+projID,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("helper %s failed: %v\n%s", mode, err, string(out))
+		}
+	}
+
+	newEmptyInitializedBook := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "df-live", "book.db")
+		b, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		b.Close()
+		return path
+	}
+
+	assertThreeEventsSurvive := func(t *testing.T, path string) {
+		t.Helper()
+		verifyBook, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("final OpenExisting: %v", err)
+		}
+		defer verifyBook.Close()
+		st, err := verifyBook.View(0)
+		if err != nil {
+			t.Fatalf("final View: %v", err)
+		}
+		if st.Seq != 3 {
+			t.Fatalf("final seq = %d, want 3 (projects=%+v)", st.Seq, st.Projects)
+		}
+		for _, id := range []string{"p1", "p2", "p3"} {
+			if st.Projects[id].ID != id {
+				t.Fatalf("missing persisted project %q in final state: %+v", id, st.Projects)
+			}
+		}
+	}
+
+	runExternalReadClose := func(t *testing.T, path string, expect int) {
+		t.Helper()
+		runHelper(t, "sqlite_read_close", path, expect, 0, "")
+		if pyPath, err := exec.LookPath("python3"); err == nil {
+			pyCmd := exec.Command(pyPath, "-c",
+				`import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+n = c.execute("SELECT count(*) FROM book_events").fetchone()[0]
+c.close()
+assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
+				path, strconv.Itoa(expect),
+			)
+			if out, err := pyCmd.CombinedOutput(); err != nil {
+				t.Fatalf("python3 sqlite3 read/close failed: %v\n%s", err, string(out))
+			}
+		}
+	}
+
+	t.Run("single_open_existing_preserves_wal_across_external_reader_and_writer", func(t *testing.T) {
+		path := newEmptyInitializedBook(t)
+
+		a, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting: %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("expected -wal after ev1: %v", err)
+		}
+
+		// External process reads and closes; must NOT unlink live -wal while A is open.
+		runExternalReadClose(t, path, 1)
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("external reader unlinked live -wal while OpenExisting handle was open: %v", err)
+		}
+
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2: %v", err)
+		}
+
+		// External Go book.Open must observe both events 1 and 2 and commit event 3.
+		runHelper(t, "book_open_verify_and_write", path, 2, 3000, "p3")
+		a.Close()
+
+		assertThreeEventsSurvive(t, path)
+	})
+
+	t.Run("additional_in_process_handles_and_failed_open_preserve_locks", func(t *testing.T) {
+		path := newEmptyInitializedBook(t)
+
+		a, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting(a): %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		// Open and close another OpenExisting handle, a book.Open handle, and a
+		// failing OpenExisting handle in the same process while A holds locks.
+		b, err := OpenExisting(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("OpenExisting(b): %v", err)
+		}
+		if st, err := b.View(0); err != nil || st.Seq != 1 {
+			b.Close()
+			a.Close()
+			t.Fatalf("b.View: seq=%d err=%v", st.Seq, err)
+		}
+		b.Close()
+
+		b2, err := Open(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("Open(b2): %v", err)
+		}
+		if st, err := b2.View(0); err != nil || st.Seq != 1 {
+			b2.Close()
+			a.Close()
+			t.Fatalf("b2.View: seq=%d err=%v", st.Seq, err)
+		}
+		b2.Close()
+
+		origProbe := inspectSQLiteConnMainFD
+		inspectSQLiteConnMainFD = func(driver.Conn) (int, bool, error) {
+			return -1, false, errors.New("injected probe failure")
+		}
+		bad, badErr := OpenExisting(path)
+		inspectSQLiteConnMainFD = origProbe
+		if badErr == nil {
+			bad.Close()
+			a.Close()
+			t.Fatal("expected injected OpenExisting failure")
+		}
+
+		runExternalReadClose(t, path, 1)
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("external reader unlinked live -wal after in-process opens/closes: %v", err)
+		}
+
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2: %v", err)
+		}
+
+		runHelper(t, "book_open_verify_and_write", path, 2, 3000, "p3")
+		a.Close()
+
+		assertThreeEventsSurvive(t, path)
+	})
+
+	t.Run("reconnect_on_open_existing_preserves_locks", func(t *testing.T) {
+		path := newEmptyInitializedBook(t)
+
+		a, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("OpenExisting(a): %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		b, err := OpenExisting(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("OpenExisting(b): %v", err)
+		}
+		b.db.SetConnMaxLifetime(time.Nanosecond)
+		time.Sleep(2 * time.Millisecond)
+		if st, err := b.View(0); err != nil || st.Seq != 1 {
+			b.Close()
+			a.Close()
+			t.Fatalf("b.View after forced reconnect: seq=%d err=%v", st.Seq, err)
+		}
+		if closed := b.db.Stats().MaxLifetimeClosed; closed < 1 {
+			b.Close()
+			a.Close()
+			t.Fatalf("expected forced reconnect on b, got MaxLifetimeClosed=%d", closed)
+		}
+		b.Close()
+
+		runExternalReadClose(t, path, 1)
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			a.Close()
+			t.Fatalf("external reader unlinked live -wal after reconnect: %v", err)
+		}
+
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2: %v", err)
+		}
+
+		runHelper(t, "book_open_verify_and_write", path, 2, 3000, "p3")
+		a.Close()
+
+		assertThreeEventsSurvive(t, path)
 	})
 }
