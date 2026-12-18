@@ -1996,6 +1996,348 @@ func TestOpenExistingCrossProcessHelper(t *testing.T) {
 				t.Fatalf("missing persisted project %q in POSIX-mode final state: %+v", id, st.Projects)
 			}
 		}
+	case "posix_last_close_concurrent_reopen_suite":
+		if sqlite.OFDLockingEnabled() {
+			t.Fatal("expected OFD locking to be disabled under MODERNC_SQLITE_OFD_LOCK=0")
+		}
+		runChild := func(subMode string, expect int, ts int64, projID string) {
+			t.Helper()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+			cmd.Env = append(os.Environ(),
+				"DF_BOOK_DURABILITY_HELPER="+subMode,
+				"DF_BOOK_DURABILITY_PATH="+path,
+				"DF_BOOK_DURABILITY_EXPECT="+strconv.Itoa(expect),
+				"DF_BOOK_DURABILITY_TS="+strconv.FormatInt(ts, 10),
+				"DF_BOOK_DURABILITY_PROJECT="+projID,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("child helper %s failed: %v\n%s", subMode, err, string(out))
+			}
+		}
+		runExternalReadClose := func(expect int) {
+			t.Helper()
+			runChild("sqlite_read_close", expect, 0, "")
+			if pyPath, err := exec.LookPath("python3"); err == nil {
+				pyCmd := exec.Command(pyPath, "-c",
+					`import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+n = c.execute("SELECT count(*) FROM book_events").fetchone()[0]
+c.close()
+assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
+					path, strconv.Itoa(expect),
+				)
+				if out, err := pyCmd.CombinedOutput(); err != nil {
+					t.Fatalf("python3 sqlite3 read/close failed: %v\n%s", err, string(out))
+				}
+			}
+		}
+		countOpenFDs := func() int {
+			entries, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				return -1
+			}
+			return len(entries)
+		}
+
+		// 1. Keep A=Open alive across 256 concurrent+sequential OpenExisting/Close
+		// cycles and verify deferred FDs stay bounded at 1 (no unbounded FD growth).
+		a, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(a): %v", err)
+		}
+		fid := a.fileID
+
+		// Warm up once to establish the single reusable pin, then record baseline open FDs.
+		warm, err := OpenExisting(path)
+		if err != nil {
+			a.Close()
+			t.Fatalf("warmup OpenExisting: %v", err)
+		}
+		warm.Close()
+		baselineFDs := countOpenFDs()
+
+		// Concurrent burst of 16 goroutines x 12 cycles (192 cycles).
+		var burstWG sync.WaitGroup
+		burstErrs := make(chan error, 16)
+		for range 16 {
+			burstWG.Add(1)
+			go func() {
+				defer burstWG.Done()
+				for range 12 {
+					b, err := OpenExisting(path)
+					if err != nil {
+						burstErrs <- err
+						return
+					}
+					b.Close()
+				}
+			}()
+		}
+		burstWG.Wait()
+		close(burstErrs)
+		for err := range burstErrs {
+			a.Close()
+			t.Fatalf("concurrent OpenExisting burst: %v", err)
+		}
+
+		// Additional 64 sequential cycles (256 total across A's lifetime).
+		for i := range 64 {
+			b, err := OpenExisting(path)
+			if err != nil {
+				a.Close()
+				t.Fatalf("OpenExisting cycle %d: %v", i, err)
+			}
+			b.Close()
+		}
+
+		bookFDState.mu.Lock()
+		deferredAfterBurst := len(bookFDState.deferred[fid])
+		pinsAfterBurst := len(bookFDState.pins)
+		activeAfterBurst := bookFDState.active[fid]
+		bookFDState.mu.Unlock()
+		if deferredAfterBurst != 1 || pinsAfterBurst != 1 || activeAfterBurst != 1 {
+			a.Close()
+			t.Fatalf("expected bounded 1 deferred pin after 256 cycles, got deferred=%d pins=%d active=%d", deferredAfterBurst, pinsAfterBurst, activeAfterBurst)
+		}
+		if afterFDs := countOpenFDs(); baselineFDs > 0 && afterFDs > baselineFDs+16 {
+			a.Close()
+			t.Fatalf("unbounded FD growth across 256 OpenExisting/Close cycles: baseline=%d after=%d", baselineFDs, afterFDs)
+		}
+
+		// 2. Deterministic last-close vs concurrent reopen serialization:
+		// verify releaseBookFDRef (for B=Open and B=OpenExisting) and
+		// retirePinnedBookFile both serialize actual closes with same-inode
+		// acquisition and never lose POSIX locks or WAL durability.
+		nextSeq := 0
+		nextTS := int64(1000)
+		runSerializedCloseReopen := func(label, reopenKind string, triggerClose func()) {
+			t.Helper()
+			aboutToClose := make(chan struct{})
+			allowClose := make(chan struct{})
+			var hookOnce sync.Once
+			beforeCloseDeferredBookFD = func(id fileIdentity) {
+				if id != fid {
+					return
+				}
+				hookOnce.Do(func() {
+					close(aboutToClose)
+					<-allowClose
+				})
+			}
+
+			closeDone := make(chan struct{})
+			go func() {
+				defer close(closeDone)
+				triggerClose()
+			}()
+
+			select {
+			case <-aboutToClose:
+			case <-time.After(5 * time.Second):
+				beforeCloseDeferredBookFD = nil
+				close(allowClose)
+				<-closeDone
+				t.Fatalf("%s: timed out waiting for deferred FD close hook", label)
+			}
+
+			var (
+				b    *Book
+				bErr error
+			)
+			bDone := make(chan struct{})
+			go func() {
+				defer close(bDone)
+				if reopenKind == "Open" {
+					b, bErr = Open(path)
+				} else {
+					b, bErr = OpenExisting(path)
+				}
+			}()
+
+			select {
+			case <-bDone:
+				close(allowClose)
+				<-closeDone
+				beforeCloseDeferredBookFD = nil
+				if b != nil {
+					b.Close()
+				}
+				t.Fatalf("%s: %s bypassed deferred-FD close serialization while close was in progress", label, reopenKind)
+			case <-time.After(30 * time.Millisecond):
+			}
+
+			close(allowClose)
+			<-closeDone
+			<-bDone
+			beforeCloseDeferredBookFD = nil
+			if bErr != nil {
+				t.Fatalf("%s: %s failed after serialized close: %v", label, reopenKind, bErr)
+			}
+
+			nextSeq++
+			ev1ID := fmt.Sprintf("%s_ev1_%d", label, nextSeq)
+			nextTS += 1000
+			if err := b.Change(nextTS, "ev1", func(x *Tx) error {
+				x.Put(Project{ID: ev1ID, Name: ev1ID, Rank: 1, Slots: 1})
+				return nil
+			}); err != nil {
+				b.Close()
+				t.Fatalf("%s Change ev1: %v", label, err)
+			}
+			if _, err := os.Stat(path + "-wal"); err != nil {
+				b.Close()
+				t.Fatalf("%s expected live -wal after ev1: %v", label, err)
+			}
+
+			runExternalReadClose(nextSeq)
+			if _, err := os.Stat(path + "-wal"); err != nil {
+				b.Close()
+				t.Fatalf("%s external reader unlinked live -wal after concurrent reopen: %v", label, err)
+			}
+
+			nextSeq++
+			ev2ID := fmt.Sprintf("%s_ev2_%d", label, nextSeq)
+			nextTS += 1000
+			if err := b.Change(nextTS, "ev2", func(x *Tx) error {
+				x.Put(Project{ID: ev2ID, Name: ev2ID, Rank: 1, Slots: 1})
+				return nil
+			}); err != nil {
+				b.Close()
+				t.Fatalf("%s Change ev2: %v", label, err)
+			}
+
+			// Fresh external reader must observe event 2 (and commit event 3).
+			runExternalReadClose(nextSeq)
+			nextSeq++
+			ev3ID := fmt.Sprintf("%s_ev3_%d", label, nextSeq)
+			nextTS += 1000
+			runChild("book_open_verify_and_write", nextSeq-1, nextTS, ev3ID)
+			b.Close()
+
+			bookFDState.mu.Lock()
+			remDef := len(bookFDState.deferred)
+			remPins := len(bookFDState.pins)
+			remAct := len(bookFDState.active)
+			bookFDState.mu.Unlock()
+			if remDef != 0 || remPins != 0 || remAct != 0 {
+				t.Fatalf("%s expected clean drain after B.Close, got deferred=%d pins=%d active=%d", label, remDef, remPins, remAct)
+			}
+		}
+
+		// 2a. releaseBookFDRef vs B=Open (consumes A directly after the 256 cycles).
+		runSerializedCloseReopen("release_vs_Open", "Open", a.Close)
+
+		// 2b. releaseBookFDRef vs B=OpenExisting.
+		holder2, err := Open(path)
+		if err != nil {
+			t.Fatalf("setup holder2: %v", err)
+		}
+		tmp2, err := OpenExisting(path)
+		if err != nil {
+			holder2.Close()
+			t.Fatalf("setup tmp2: %v", err)
+		}
+		tmp2.Close()
+		runSerializedCloseReopen("release_vs_OpenExisting", "OpenExisting", holder2.Close)
+
+		// 2c. retirePinnedBookFile direct close vs B=Open.
+		rawF, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("open rawF for retirePinnedBookFile test: %v", err)
+		}
+		runSerializedCloseReopen("retire_vs_Open", "Open", func() {
+			retirePinnedBookFile(rawF, fid)
+		})
+
+		// 3. Unhooked concurrent last-close / reopen race stress across 4 rounds
+		// alternating Open and OpenExisting.
+		for round := range 4 {
+			holder, err := Open(path)
+			if err != nil {
+				t.Fatalf("race round %d Open(holder): %v", round, err)
+			}
+			tmp, err := OpenExisting(path)
+			if err != nil {
+				holder.Close()
+				t.Fatalf("race round %d OpenExisting(tmp): %v", round, err)
+			}
+			tmp.Close()
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var b *Book
+			var bErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				holder.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if round%2 == 0 {
+					b, bErr = Open(path)
+				} else {
+					b, bErr = OpenExisting(path)
+				}
+			}()
+			close(start)
+			wg.Wait()
+			if bErr != nil {
+				t.Fatalf("race round %d reopen failed: %v", round, bErr)
+			}
+
+			nextSeq++
+			ev1ID := fmt.Sprintf("race_%d_a", round)
+			nextTS += 1000
+			if err := b.Change(nextTS, "race-a", func(x *Tx) error {
+				x.Put(Project{ID: ev1ID, Name: ev1ID, Rank: 1, Slots: 1})
+				return nil
+			}); err != nil {
+				b.Close()
+				t.Fatalf("race round %d Change a: %v", round, err)
+			}
+			runExternalReadClose(nextSeq)
+			if _, err := os.Stat(path + "-wal"); err != nil {
+				b.Close()
+				t.Fatalf("race round %d external reader unlinked live -wal: %v", round, err)
+			}
+			nextSeq++
+			ev2ID := fmt.Sprintf("race_%d_b", round)
+			nextTS += 1000
+			if err := b.Change(nextTS, "race-b", func(x *Tx) error {
+				x.Put(Project{ID: ev2ID, Name: ev2ID, Rank: 1, Slots: 1})
+				return nil
+			}); err != nil {
+				b.Close()
+				t.Fatalf("race round %d Change b: %v", round, err)
+			}
+			runExternalReadClose(nextSeq)
+			b.Close()
+
+			bookFDState.mu.Lock()
+			remDef := len(bookFDState.deferred)
+			remPins := len(bookFDState.pins)
+			remAct := len(bookFDState.active)
+			bookFDState.mu.Unlock()
+			if remDef != 0 || remPins != 0 || remAct != 0 {
+				t.Fatalf("race round %d expected clean drain, got deferred=%d pins=%d active=%d", round, remDef, remPins, remAct)
+			}
+		}
+
+		verifyBook, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("final OpenExisting: %v", err)
+		}
+		defer verifyBook.Close()
+		st, err := verifyBook.View(0)
+		if err != nil {
+			t.Fatalf("final View: %v", err)
+		}
+		if st.Seq != nextSeq {
+			t.Fatalf("final seq = %d, want %d", st.Seq, nextSeq)
+		}
 	default:
 		t.Fatalf("unknown DF_BOOK_DURABILITY_HELPER=%q", mode)
 	}
@@ -2257,6 +2599,27 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		}
 	})
 
+	t.Run("posix_last_close_concurrent_reopen_and_bounded_fds", func(t *testing.T) {
+		path := newEmptyInitializedBook(t)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		env := make([]string, 0, len(os.Environ())+3)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "MODERNC_SQLITE_OFD_LOCK=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env,
+			"MODERNC_SQLITE_OFD_LOCK=0",
+			"DF_BOOK_DURABILITY_HELPER=posix_last_close_concurrent_reopen_suite",
+			"DF_BOOK_DURABILITY_PATH="+path,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("posix_last_close_concurrent_reopen_suite failed: %v\n%s", err, string(out))
+		}
+	})
+
 	t.Run("ofd_mode_closes_pinned_fds_immediately_without_deferral", func(t *testing.T) {
 		if !sqlite.OFDLockingEnabled() {
 			t.Skip("OFD locking not enabled on this platform/environment")
@@ -2332,6 +2695,26 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 			b.Close()
 			_ = lockFile.Close()
 			t.Fatalf("b.View: %v", err)
+		}
+
+		// Repeated OpenExisting/Close while the manual POSIX lock is held
+		// must reuse a single deferred pin rather than accumulating FDs.
+		for range 10 {
+			extra, err := OpenExisting(path)
+			if err != nil {
+				b.Close()
+				_ = lockFile.Close()
+				t.Fatalf("extra OpenExisting while manual POSIX lock held: %v", err)
+			}
+			extra.Close()
+		}
+		bookFDState.mu.Lock()
+		deferredWhileLocked := len(bookFDState.deferred[b.fileID])
+		bookFDState.mu.Unlock()
+		if deferredWhileLocked != 1 {
+			b.Close()
+			_ = lockFile.Close()
+			t.Fatalf("expected 1 bounded deferred pin while manual POSIX lock held, got %d", deferredWhileLocked)
 		}
 
 		// Verify from a child process that OpenExisting did not drop the
