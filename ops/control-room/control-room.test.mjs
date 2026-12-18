@@ -1,6 +1,6 @@
 // Тесты Control Room (V2-3): origin-guard (DNS-rebinding/CSRF),
 // sanitizeTerminalText, net-health, aggregator (405/read-only, snapshot
-// колонки, Шива-счётчик, Branch Drift индикатор, ring-limit, SSE),
+// колонки, гигиена контекста Лида, Branch Drift индикатор, ring-limit, SSE),
 // df-herd --once smoke.
 
 import assert from 'node:assert/strict';
@@ -530,7 +530,7 @@ test('aggregator V2-8: additive snapshot preserves existing keys', async () => {
   const server = createControlRoomAggregator({ port: 0, telemetryProvider: async () => null });
   const snap = await server.snapshot();
   for (const key of ['ts', 'reconcile', 'running', 'queued', 'needsOwner', 'recentlyCompleted',
-    'boardStatus', 'health', 'sessions', 'shiva', 'branchDrift', 'netHealth', 'telemetry',
+    'boardStatus', 'health', 'sessions', 'sessionHygiene', 'branchDrift', 'netHealth', 'telemetry',
     'models', 'finops', 'eventsTail', 'attemptsTracked', 'adaptiveGates']) {
     assert.ok(Object.hasOwn(snap, key), key);
   }
@@ -562,7 +562,7 @@ test('aggregator V2-9: adaptiveGates summary exposes thresholds and per-repo rol
   assert.equal(repo.circuitBreakerOpen, true);
 });
 
-test('aggregator: шива-счётчик помечает лида с двумя задачами как dirty', async () => {
+test('aggregator: sessionHygiene помечает сессию Лида с двумя задачами как dirty', async () => {
   const threads = [
     { id: 't1', status: 'running', lead_session_id: 'L1', task_id: 'A' },
     { id: 't2', status: 'running', lead_session_id: 'L1', task_id: 'B' },
@@ -570,8 +570,8 @@ test('aggregator: шива-счётчик помечает лида с двум�
   await withServer({ bbThreadsProvider: async () => threads },
     async (server, base) => {
       const snap = JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
-      assert.equal(snap.shiva.dirty, 1);
-      const dirty = snap.shiva.sessions.find(s => !s.clean);
+      assert.equal(snap.sessionHygiene.dirty, 1);
+      const dirty = snap.sessionHygiene.sessions.find(s => !s.clean);
       assert.equal(dirty.lead, 'L1');
       assert.deepEqual(new Set(dirty.taskIds), new Set(['A', 'B']));
     });
@@ -948,6 +948,7 @@ test('df-herd --once печатает кадр без ANSI-уязвимосте�
     const { stdout } = await execFileAsync('node', [
       join(MODULE_DIR, 'df-herd.mjs'), '--once',
       '--url', `http://127.0.0.1:${server.port}`], { timeout: 15_000 });
+    assert.ok(stdout.includes('hygiene:clean'));
     assert.ok(stdout.includes('RUNNING NOW'));
     assert.ok(stdout.includes('#T1'));
     // Весь недоверенный текст санитизирован: нет репозиционирования экрана.
@@ -1313,16 +1314,16 @@ test('aggregator: artifacts and taskId sanitized (OSC 52 stripped)', async () =>
     });
 });
 
-// --- P2: shiva parentThreadId + attempts bound + latest attempt ----------------
+// --- P2: sessionHygiene parentThreadId + attempts bound + latest attempt -------
 
-test('aggregator: shiva uses parentThreadId (bb thread list --json field)', async () => {
+test('aggregator: sessionHygiene uses parentThreadId (bb thread list --json field)', async () => {
   const threads = [
     { id: 't1', status: 'running', parentThreadId: 'L1', task_id: 'A' },
     { id: 't2', status: 'running', parentThreadId: 'L1', task_id: 'B' }];
   await withServer({ bbThreadsProvider: async () => threads },
     async (server, base) => {
       const snap = JSON.parse((await httpGet(`${base}/api/snapshot`)).body);
-      assert.equal(snap.shiva.dirty, 1);
+      assert.equal(snap.sessionHygiene.dirty, 1);
     });
 });
 

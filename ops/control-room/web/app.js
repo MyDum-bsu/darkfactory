@@ -655,7 +655,7 @@ function ownerActionControls(cardData) {
   return panel;
 }
 
-function card(cardData, kind, shivaLookup, ownerWriteEnabled = false) {
+function card(cardData, kind, hygieneLookup, ownerWriteEnabled = false) {
   const node = el('div', 'card');
   const top = el('div', 'top');
   top.append(el('span', 'id', `#${cardData.task_id}`));
@@ -663,9 +663,9 @@ function card(cardData, kind, shivaLookup, ownerWriteEnabled = false) {
   if (cardData.mode) top.append(el('span', `badge ${cardData.mode === 'write' ? 'rw' : 'ro'}`,
     cardData.mode === 'write' ? 'RW' : 'RO'));
   if (cardData.role) top.append(el('span', 'badge', cardData.role));
-  const shiva = shivaLookup?.(cardData);
-  if (shiva) top.append(el('span', `badge shiva-${shiva.clean ? 'clean' : 'dirty'}`,
-    `шива ${shiva.count}`));
+  const hygiene = hygieneLookup?.(cardData);
+  if (hygiene) top.append(el('span', `badge hygiene-${hygiene.clean ? 'clean' : 'dirty'}`,
+    `гигиена ${hygiene.count}`));
   node.append(top);
 
   const meta = el('div', 'meta');
@@ -699,10 +699,10 @@ function card(cardData, kind, shivaLookup, ownerWriteEnabled = false) {
   return node;
 }
 
-const list = (id, items, kind, empty, shivaLookup, ownerWriteEnabled = false) => {
+const list = (id, items, kind, empty, hygieneLookup, ownerWriteEnabled = false) => {
   const box = $(id);
   box.replaceChildren();
-  for (const item of items) box.append(card(item, kind, shivaLookup, ownerWriteEnabled));
+  for (const item of items) box.append(card(item, kind, hygieneLookup, ownerWriteEnabled));
   if (!items.length) box.append(el('div', 'empty', empty));
 };
 
@@ -892,7 +892,7 @@ function quotaCard(quota) {
   const top = el('div', 'resource-top');
   top.append(el('span', 'resource-title', quota.label ?? quota.id ?? 'quota'));
   if (quota.status === 'underutilized') top.append(el('span', 'badge quota-idle', 'IDLE / UNDERUTILIZED'));
-  else top.append(el('span', 'badge shiva-clean', 'OK'));
+  else top.append(el('span', 'badge hygiene-clean', 'OK'));
   node.append(top);
   const pct = typeof quota.utilizationPct === 'number' ? quota.utilizationPct : null;
   const bar = el('div', 'progress quota-bar');
@@ -1003,7 +1003,7 @@ function renderFinops(snap) {
     const node = el('div', 'resource-card');
     const top = el('div', 'resource-top');
     top.append(el('span', 'resource-title', sub.label ?? sub.id ?? 'subscription'));
-    top.append(el('span', `badge ${sub.status === 'quota_paused' ? 'quota-idle' : 'shiva-clean'}`,
+    top.append(el('span', `badge ${sub.status === 'quota_paused' ? 'quota-idle' : 'hygiene-clean'}`,
       String(sub.status ?? 'active').replaceAll('_', ' ')));
     node.append(top);
     node.append(el('div', 'meta', `${sub.model ?? '—'}${sub.quota ? ` · quota ${sub.quota}` : ''}${sub.reset ? ` · reset ${sub.reset}` : ''}`));

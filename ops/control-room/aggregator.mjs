@@ -689,8 +689,8 @@ export function createControlRoomAggregator({
     return { active, archived };
   }
 
-  // Шива-счётчик: один лид = одна задача/веха.
-  function shivaCounter(threads, tasks) {
+  // Гигиена контекста: число разных задач в каждой сессии Лида.
+  function sessionHygieneCounter(threads) {
     const leadOf = new Map();
     for (const t of threads) {
       const lead = t.lead_session_id ?? t.leadSessionId ?? t.parent_id ??
@@ -754,7 +754,6 @@ export function createControlRoomAggregator({
     if (opsOnly) return base;
     const scorecard = buildUnifiedScorecard({ telemetry, hilbertTelemetry, now });
     const sessions = sessionHygiene(threads, tasks, attempts);
-    const shiva = shivaCounter(threads, tasks);
     const repoSlots = classifyRepoSlots(slots.length ? trees : activeTrees, { tasks, events: ring, threads });
     const adaptiveGates = buildAdaptiveGatesSummary({ attempts: telemetry?.attempts ?? [] });
     const reconciled = reconcileNeeded;
@@ -837,7 +836,7 @@ export function createControlRoomAggregator({
       needsYouCount: needsYou.length,
       health: { board: board.boardStatus },
       sessions: { active: sessions.active, archivedCount: sessions.archived.length },
-      shiva,
+      sessionHygiene: sessionHygieneCounter(threads),
       slots,
       repoSlots,
       adaptiveGates,

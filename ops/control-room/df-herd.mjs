@@ -69,7 +69,7 @@ function statusLine(snap, width) {
     `RAM:${fmtBytes(host.mem?.freeBytes)}`,
     `cloud:${clean(cloud)}`,
     driftText,
-    `shiva:${snap.shiva?.dirty === 0 ? 'clean' : `dirty(${snap.shiva?.dirty ?? '—'})`}`,
+    `hygiene:${snap.sessionHygiene?.dirty === 0 ? 'clean' : `dirty(${snap.sessionHygiene?.dirty ?? '—'})`}`,
   ];
   if (snap.lastError) parts.push(`${C.bad}${clean(snap.lastError)}${C.reset}`);
   return fitAnsi(parts.join('  '), width);
