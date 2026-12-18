@@ -1935,6 +1935,109 @@ func TestOpenExisting(t *testing.T) {
 	})
 }
 
+func TestOpenRejectsReadOnlySQLiteConnection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "df-live", "book.db")
+	seed, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(seed): %v", err)
+	}
+	if err := seed.Change(1000, "seed", func(x *Tx) error {
+		x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+		return nil
+	}); err != nil {
+		seed.Close()
+		t.Fatalf("seed Change: %v", err)
+	}
+	seed.Close()
+
+	origOpen := openBookSQLite
+	t.Cleanup(func() { openBookSQLite = origOpen })
+	openBookSQLite = func(string) (*sql.DB, error) {
+		u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+		return sql.Open("sqlite", u.String())
+	}
+
+	bad, err := Open(path)
+	if err == nil {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatal("expected Open to reject a read-only SQLite connection")
+	}
+	if !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("expected read-only rejection error, got %v", err)
+	}
+
+	bookFDState.mu.Lock()
+	active := len(bookFDState.active)
+	deferred := len(bookFDState.deferred)
+	pins := len(bookFDState.pins)
+	unknown := len(bookFDState.unknownDeferred)
+	bookFDState.mu.Unlock()
+	if active != 0 || deferred != 0 || pins != 0 || unknown != 0 {
+		t.Fatalf("expected clean bookFDState after read-only Open rejection, got active=%d deferred=%d pins=%d unknown=%d", active, deferred, pins, unknown)
+	}
+
+	openBookSQLite = origOpen
+	good, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open after restoring writable opener: %v", err)
+	}
+	st, err := good.View(0)
+	if err != nil {
+		good.Close()
+		t.Fatalf("View: %v", err)
+	}
+	good.Close()
+	if st.Seq != 1 || st.Projects["p1"].ID != "p1" {
+		t.Fatalf("unexpected state after read-only rejection: seq=%d projects=%+v", st.Seq, st.Projects)
+	}
+}
+
+func TestFstatFailurePreservesPOSIXLockAndDrains(t *testing.T) {
+	newEmptyInitializedBook := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "df-live", "book.db")
+		b, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		b.Close()
+		return path
+	}
+	runPOSIXHelper := func(t *testing.T, mode, path string) {
+		t.Helper()
+		if _, err := os.ReadFile("/proc/locks"); err != nil {
+			t.Skipf("/proc/locks unavailable: %v", err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		env := make([]string, 0, len(os.Environ())+3)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "MODERNC_SQLITE_OFD_LOCK=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env,
+			"MODERNC_SQLITE_OFD_LOCK=0",
+			"DF_BOOK_DURABILITY_HELPER="+mode,
+			"DF_BOOK_DURABILITY_PATH="+path,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s failed: %v\n%s", mode, err, string(out))
+		}
+	}
+
+	t.Run("readonly_open_rejection_preserves_existing_posix_lock", func(t *testing.T) {
+		runPOSIXHelper(t, "readonly_open_preserves_posix_lock", newEmptyInitializedBook(t))
+	})
+
+	t.Run("fstat_failure_defers_unknown_fd_and_preserves_posix_lock", func(t *testing.T) {
+		runPOSIXHelper(t, "posix_fstat_failure_preserves_locks", newEmptyInitializedBook(t))
+	})
+}
+
 func TestOpenExistingCrossProcessHelper(t *testing.T) {
 	mode := os.Getenv("DF_BOOK_DURABILITY_HELPER")
 	if mode == "" {
@@ -1987,6 +2090,157 @@ func TestOpenExistingCrossProcessHelper(t *testing.T) {
 		}
 		if got != wantCount {
 			t.Fatalf("count(*) = %d, want %d", got, wantCount)
+		}
+	case "readonly_open_preserves_posix_lock":
+		if sqlite.OFDLockingEnabled() {
+			t.Fatal("expected OFD locking to be disabled under MODERNC_SQLITE_OFD_LOCK=0")
+		}
+		a, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(a): %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		origOpen := openBookSQLite
+		openBookSQLite = func(string) (*sql.DB, error) {
+			u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+			return sql.Open("sqlite", u.String())
+		}
+		bad, badErr := Open(path)
+		openBookSQLite = origOpen
+		if badErr == nil {
+			if bad != nil {
+				bad.Close()
+			}
+			a.Close()
+			t.Fatal("expected Open to reject read-only SQLite connection while A active")
+		}
+		if !strings.Contains(badErr.Error(), "read-only") {
+			a.Close()
+			t.Fatalf("expected read-only rejection error, got %v", badErr)
+		}
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"DF_BOOK_DURABILITY_HELPER=probe_lock_range",
+			"DF_BOOK_DURABILITY_PATH="+path,
+			"DF_BOOK_DURABILITY_LOCK_START="+strconv.FormatInt(0x40000000, 10),
+			"DF_BOOK_DURABILITY_LOCK_LEN=512",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			a.Close()
+			t.Fatalf("POSIX lock dropped after read-only Open rejection: %v\n%s", err, string(out))
+		}
+
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2 after read-only Open rejection: %v", err)
+		}
+		a.Close()
+
+		bookFDState.mu.Lock()
+		remDef := len(bookFDState.deferred)
+		remPins := len(bookFDState.pins)
+		remAct := len(bookFDState.active)
+		remUnknown := len(bookFDState.unknownDeferred)
+		bookFDState.mu.Unlock()
+		if remDef != 0 || remPins != 0 || remAct != 0 || remUnknown != 0 {
+			t.Fatalf("expected clean bookFDState after read-only rejection, got deferred=%d pins=%d active=%d unknown=%d", remDef, remPins, remAct, remUnknown)
+		}
+	case "posix_fstat_failure_preserves_locks":
+		if sqlite.OFDLockingEnabled() {
+			t.Fatal("expected OFD locking to be disabled under MODERNC_SQLITE_OFD_LOCK=0")
+		}
+		a, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(a): %v", err)
+		}
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		origFstat := fstatBookFD
+		fstatBookFD = func(int, *unix.Stat_t) error {
+			return errors.New("injected fstat failure")
+		}
+		bad, badErr := OpenExisting(path)
+		fstatBookFD = origFstat
+		if badErr == nil {
+			if bad != nil {
+				bad.Close()
+			}
+			a.Close()
+			t.Fatal("expected OpenExisting to fail on injected Fstat error")
+		}
+		if bad != nil {
+			bad.Close()
+			a.Close()
+			t.Fatal("expected nil Book on injected Fstat failure")
+		}
+
+		bookFDState.mu.Lock()
+		unknownWhileActive := len(bookFDState.unknownDeferred)
+		bookFDState.mu.Unlock()
+		if unknownWhileActive != 1 {
+			a.Close()
+			t.Fatalf("expected 1 deferred unknown-identity FD while A active, got %d", unknownWhileActive)
+		}
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"DF_BOOK_DURABILITY_HELPER=probe_lock_range",
+			"DF_BOOK_DURABILITY_PATH="+path,
+			"DF_BOOK_DURABILITY_LOCK_START="+strconv.FormatInt(0x40000000, 10),
+			"DF_BOOK_DURABILITY_LOCK_LEN=512",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			a.Close()
+			t.Fatalf("existing SQLite POSIX lock dropped by Fstat failure: %v\n%s", err, string(out))
+		}
+
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			a.Close()
+			t.Fatalf("Change ev2 after Fstat failure: %v", err)
+		}
+		a.Close()
+
+		bookFDState.mu.Lock()
+		remDef := len(bookFDState.deferred)
+		remPins := len(bookFDState.pins)
+		remAct := len(bookFDState.active)
+		remUnknown := len(bookFDState.unknownDeferred)
+		bookFDState.mu.Unlock()
+		if remDef != 0 || remPins != 0 || remAct != 0 || remUnknown != 0 {
+			t.Fatalf("expected unknown-identity FD and handles to drain after A.Close, got deferred=%d pins=%d active=%d unknown=%d", remDef, remPins, remAct, remUnknown)
+		}
+
+		verify, err := OpenExisting(path)
+		if err != nil {
+			t.Fatalf("final OpenExisting: %v", err)
+		}
+		st, err := verify.View(0)
+		verify.Close()
+		if err != nil {
+			t.Fatalf("final View: %v", err)
+		}
+		if st.Seq != 2 || st.Projects["p1"].ID != "p1" || st.Projects["p2"].ID != "p2" {
+			t.Fatalf("unexpected final state after Fstat failure: seq=%d projects=%+v", st.Seq, st.Projects)
 		}
 	case "book_open_verify_and_write":
 		wantSeq, err := strconv.Atoi(os.Getenv("DF_BOOK_DURABILITY_EXPECT"))
