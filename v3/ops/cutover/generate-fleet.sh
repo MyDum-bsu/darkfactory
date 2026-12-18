@@ -365,22 +365,54 @@ def space_path(path, existing_machine=""):
     return pathlib.Path(path).resolve()
 
 
-def known_project_folder(p, folder, existing_machine):
+def is_linked_worktree_of(raw_folder_str, repo_path):
+    if not isinstance(raw_folder_str, str) or not raw_folder_str:
+        return False
+    raw_path = pathlib.Path(raw_folder_str)
+    if not raw_path.is_absolute() or ".." in raw_path.parts:
+        return False
+    try:
+        if raw_path.is_symlink() or raw_path.resolve() != raw_path or not raw_path.is_dir():
+            return False
+        gitfile = raw_path / ".git"
+        if gitfile.is_symlink() or not gitfile.is_file():
+            return False
+        # Inherited Git overrides must not identify a different checkout as this project.
+        result = subprocess.run(
+            ["git", "-C", str(raw_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        common = pathlib.Path(result.stdout.strip())
+        return (
+            result.returncode == 0 and common.is_absolute()
+            and common.resolve() == (repo_path.resolve() / ".git").resolve()
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def known_project_folder(p, folder, existing_machine, raw_folder=""):
     if not folder or ".." in folder.parts:
         return False
     tree_rel = pathlib.PurePosixPath(cfg["state_rel"]) / "trees" / p["project"]
 
     # A partial rebind can leave the hub path on the requested machine.
-    for root in {space_home, home, pathlib.PurePosixPath(target_home)}:
-        if folder == root / p["repo_rel"] or folder.is_relative_to(root / tree_rel):
-            return True
+    roots = {space_home, home, pathlib.PurePosixPath(target_home)}
+    if any(folder == root / p["repo_rel"] for root in roots):
+        return True
+    known_tree = any(folder.is_relative_to(root / tree_rel) for root in roots)
     if normalized_machine(existing_machine):
-        return False
+        return known_tree
     # Only a local source can have a checkout or tree resolved by the hub.
-    return (
-        folder == (home / p["repo_rel"]).resolve()
-        or folder.is_relative_to((home / tree_rel).resolve())
-    )
+    repo_path = home / p["repo_rel"]
+    if folder == repo_path.resolve():
+        return True
+    if known_tree or folder.is_relative_to((home / tree_rel).resolve()):
+        # Preserve stale managed bindings, but never trust a foreign checkout by location.
+        if not os.path.lexists(pathlib.Path(raw_folder) / ".git"):
+            return True
+    return is_linked_worktree_of(raw_folder, repo_path)
 
 
 def index_spaces(spaces_list):
@@ -397,12 +429,13 @@ def index_spaces(spaces_list):
             sys.exit(f"FATAL: duplicate Herdr Space ID {sid}")
         machine_key = normalized_machine(s.get("machine"))
         folder = None
-        if isinstance(s.get("folder"), str) and s["folder"]:
+        raw_folder = s.get("folder")
+        if isinstance(raw_folder, str) and raw_folder:
             try:
-                folder = space_path(s["folder"], machine_key)
-            except OSError:
-                folder = pathlib.PurePosixPath(s["folder"])
-        by_id[sid] = (s, folder)
+                folder = space_path(raw_folder, machine_key)
+            except (OSError, RuntimeError, ValueError):
+                folder = None
+        by_id[sid] = (s, folder, raw_folder)
         name_ids[s.get("name")].add(sid)
         folder_ids[machine_key, folder].add(sid)
     return by_id, name_ids, folder_ids
@@ -423,12 +456,14 @@ def evaluate_spaces(spaces_list):
             binding["machine"] = space_machine
         if (name_ids[sname] | folder_ids[space_machine, expected_folder]) - {sid}:
             sys.exit(f"FATAL: Herdr Space name/folder collision for {pid} ({sname})")
-        existing, ex_folder = by_id.get(sid, (None, None))
+        existing, ex_folder, raw_folder = by_id.get(sid, (None, None, None))
         if existing is None:
             missing.append((p, binding))
             continue
         ex_name = existing.get("name", "")
         ex_machine = existing.get("machine")
+        # Resolved local aliases count for collisions but cannot authorize a binding.
+        canonical = ex_folder is not None and pathlib.PurePosixPath(raw_folder) == ex_folder
         if space_machine:
             matches = all(existing.get(key) == value for key, value in binding.items())
         else:
@@ -436,12 +471,12 @@ def evaluate_spaces(spaces_list):
                 ex_machine is None and "machine" not in existing
                 and ex_name == sname and ex_folder == expected_folder
             )
-        if matches:
+        if canonical and matches:
             bound += 1
         elif (
-            ensure_spaces and ex_name in ("", sname)
+            ensure_spaces and canonical and ex_name in ("", sname)
             and ex_machine in (None, "", "local", space_machine)
-            and known_project_folder(p, ex_folder, ex_machine)
+            and known_project_folder(p, ex_folder, ex_machine, raw_folder)
         ):
             repairable.append((existing, binding))
         else:

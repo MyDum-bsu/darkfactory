@@ -8,8 +8,19 @@ set -euo pipefail
 # `--sandbox bwrap-rw` isolation (including confined linked-worktree Git staging),
 # stdin/prompt support, and clean exit-code propagation.
 
-VERSION="df3-pi-runner 1.0.0"
-DEFAULT_MODEL="${PI_RUNNER_MODEL:-${PI_CODEX_MODEL:-openai/gpt-6.3-astra}}"
+if [ "${PI_RUNNER_COMPAT_NAME:-}" = "pi-codex" ]; then
+  PROG_NAME="pi-codex"
+  STAGE_PREFIX="pi-codex-stage"
+  COMPAT_LEGACY=1
+  VERSION="df3-pi-codex 1.1.0"
+  DEFAULT_MODEL="${PI_CODEX_MODEL:-openai/gpt-6.3-astra}"
+else
+  PROG_NAME="pi-runner"
+  STAGE_PREFIX="pi-runner-stage"
+  COMPAT_LEGACY=0
+  VERSION="df3-pi-runner 1.0.0"
+  DEFAULT_MODEL="${PI_RUNNER_MODEL:-${PI_CODEX_MODEL:-openai/gpt-6.3-astra}}"
+fi
 MODEL="${DEFAULT_MODEL}"
 THINKING=""
 CWD_DIR=""
@@ -32,22 +43,28 @@ DRY_RUN=0
 PROMPT_ARGS=()
 
 usage() {
+  printf 'Usage: %s [options] [--] [prompt...]\n\n' "${PROG_NAME}"
   cat <<'EOF'
-Usage: pi-runner [options] [--] [prompt...]
-
-Canonical Pi sandbox wrapper backed by `pi` (`--no-session` by default, or
-`--persistent` when `--persistent` is set; `--print` by default, or native
-interactive Pi TUI when `--interactive` is set).
+Runs Pi with `--no-session` and `--print` by default, or native interactive
+Pi TUI when `--interactive` is set.
 Reads prompt from positional arguments or from stdin when piped.
 
 Options:
   --model <id>                            Model ID (default: openai/gpt-6.3-astra; bare IDs get openai/ prefix; explicit <family>/<model> preserved)
   --thinking, --effort <level>            Thinking level: off|minimal|low|medium|high|xhigh|max (persistent -> xhigh)
-  --cwd <dir>                             Working directory for the pi invocation (required absolute dir for bwrap-ro / bwrap-rw)
+  --cwd <dir>                             Working directory for pi (absolute directory required for bwrap)
   --read-only                             Restrict tools to read-only inspection (read,grep,find,ls)
+EOF
+  if [ "${COMPAT_LEGACY}" -eq 1 ]; then
+    echo '  --sandbox <read-only|bwrap-ro>          Sandbox mode: read-only (tool-only) or bwrap-ro (RO bwrap)'
+  else
+    cat <<'EOF'
   --sandbox <read-only|bwrap-ro|bwrap-rw> Sandbox mode: read-only, bwrap-ro (RO bwrap), or bwrap-rw (confined workspace-write bwrap)
   --persistent                            Forward --persistent to pi (forbidden with read-only / bwrap-ro)
-  --ro-bind-extra <file>                  Additional absolute regular file to mount RO in bwrap-ro/bwrap-rw (repeatable)
+EOF
+  fi
+  cat <<'EOF'
+  --ro-bind-extra <file>                  Additional absolute regular file to mount RO in bwrap (repeatable)
   --rw-bind-out <dir>                     Optional 0700 writable output dir in bwrap-ro (at most one; Stage 3 verdict)
   --interactive                           Run native interactive Pi TUI (omit --print and --mode)
   --tools, -t <list>                      Explicit comma-separated pi tool allowlist (e.g. read,bash,grep,find,ls)
@@ -63,84 +80,94 @@ Options:
 EOF
 }
 
+set_sandbox_mode() {
+  case "$1" in
+    read-only) READ_ONLY=1; SANDBOX_MODE="read-only"; return ;;
+    bwrap-ro) SANDBOX_MODE="bwrap-ro"; return ;;
+    bwrap-rw)
+      if [ "${COMPAT_LEGACY}" -eq 0 ]; then
+        SANDBOX_MODE="bwrap-rw"
+        return
+      fi ;;
+  esac
+  if [ "${COMPAT_LEGACY}" -eq 1 ]; then
+    echo "${PROG_NAME}: unsupported --sandbox mode '$1' (use native codex for workspace-write bwrap)" >&2
+  else
+    echo "${PROG_NAME}: unsupported --sandbox mode '$1' (expected read-only, bwrap-ro, or bwrap-rw)" >&2
+  fi
+  exit 2
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --model)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --model requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --model requires a value" >&2; exit 2; }
       MODEL="$2"; shift 2 ;;
     --model=*)
       MODEL="${1#*=}"; shift ;;
     --thinking|--effort)
-      [ "$#" -ge 2 ] || { echo "pi-runner: $1 requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: $1 requires a value" >&2; exit 2; }
       THINKING="$2"; shift 2 ;;
     --thinking=*|--effort=*)
       THINKING="${1#*=}"; shift ;;
     --cwd)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --cwd requires a directory" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --cwd requires a directory" >&2; exit 2; }
       CWD_DIR="$2"; shift 2 ;;
     --cwd=*)
       CWD_DIR="${1#*=}"; shift ;;
     --read-only)
       READ_ONLY=1; shift ;;
     --sandbox)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --sandbox requires a value" >&2; exit 2; }
-      case "$2" in
-        read-only) READ_ONLY=1; SANDBOX_MODE="read-only" ;;
-        bwrap-ro) SANDBOX_MODE="bwrap-ro" ;;
-        bwrap-rw) SANDBOX_MODE="bwrap-rw" ;;
-        *) echo "pi-runner: unsupported --sandbox mode '$2' (expected read-only, bwrap-ro, or bwrap-rw)" >&2; exit 2 ;;
-      esac
-      shift 2 ;;
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --sandbox requires a value" >&2; exit 2; }
+      set_sandbox_mode "$2"; shift 2 ;;
     --sandbox=*)
-      case "${1#*=}" in
-        read-only) READ_ONLY=1; SANDBOX_MODE="read-only" ;;
-        bwrap-ro) SANDBOX_MODE="bwrap-ro" ;;
-        bwrap-rw) SANDBOX_MODE="bwrap-rw" ;;
-        *) echo "pi-runner: unsupported --sandbox mode '${1#*=}' (expected read-only, bwrap-ro, or bwrap-rw)" >&2; exit 2 ;;
-      esac
-      shift ;;
+      set_sandbox_mode "${1#*=}"; shift ;;
     --persistent)
+      if [ "${COMPAT_LEGACY}" -eq 1 ]; then
+        echo "${PROG_NAME}: unknown option: $1" >&2
+        exit 2
+      fi
       PERSISTENT=1; shift ;;
     --ro-bind-extra)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --ro-bind-extra requires a file path" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --ro-bind-extra requires a file path" >&2; exit 2; }
       RO_BIND_EXTRAS+=("$2"); shift 2 ;;
     --ro-bind-extra=*)
       RO_BIND_EXTRAS+=("${1#*=}"); shift ;;
     --rw-bind-out)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --rw-bind-out requires a directory path" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --rw-bind-out requires a directory path" >&2; exit 2; }
       if [ "${RW_BIND_OUT_SET}" -ne 0 ]; then
-        echo "pi-runner: --rw-bind-out may be specified at most once" >&2
+        echo "${PROG_NAME}: --rw-bind-out may be specified at most once" >&2
         exit 2
       fi
       RW_BIND_OUT="$2"; RW_BIND_OUT_SET=1; shift 2 ;;
     --rw-bind-out=*)
       if [ "${RW_BIND_OUT_SET}" -ne 0 ]; then
-        echo "pi-runner: --rw-bind-out may be specified at most once" >&2
+        echo "${PROG_NAME}: --rw-bind-out may be specified at most once" >&2
         exit 2
       fi
       RW_BIND_OUT="${1#*=}"; RW_BIND_OUT_SET=1; shift ;;
     --interactive)
       INTERACTIVE=1; shift ;;
     --tools|-t)
-      [ "$#" -ge 2 ] || { echo "pi-runner: $1 requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: $1 requires a value" >&2; exit 2; }
       TOOLS="$2"; TOOLS_EXPLICIT=1; shift 2 ;;
     --tools=*)
       TOOLS="${1#*=}"; TOOLS_EXPLICIT=1; shift ;;
     --no-tools)
       NO_TOOLS=1; shift ;;
     --mode)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --mode requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --mode requires a value" >&2; exit 2; }
       OUTPUT_MODE="$2"; shift 2 ;;
     --mode=*)
       OUTPUT_MODE="${1#*=}"; shift ;;
     --system-prompt)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --system-prompt requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --system-prompt requires a value" >&2; exit 2; }
       SYSTEM_PROMPT="$2"; shift 2 ;;
     --append-system-prompt)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --append-system-prompt requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --append-system-prompt requires a value" >&2; exit 2; }
       APPEND_SYSTEM_PROMPTS+=("$2"); shift 2 ;;
     --agent-dir)
-      [ "$#" -ge 2 ] || { echo "pi-runner: --agent-dir requires a directory" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { echo "${PROG_NAME}: --agent-dir requires a directory" >&2; exit 2; }
       AGENT_DIR="$2"; shift 2 ;;
     --agent-dir=*)
       AGENT_DIR="${1#*=}"; shift ;;
@@ -160,7 +187,7 @@ while [ "$#" -gt 0 ]; do
       done
       break ;;
     -*)
-      echo "pi-runner: unknown option: $1" >&2
+      echo "${PROG_NAME}: unknown option: $1" >&2
       exit 2 ;;
     *)
       PROMPT_ARGS+=("$1"); shift ;;
@@ -170,19 +197,19 @@ done
 # Reject incompatible flag combinations fail closed.
 if [ "${PERSISTENT}" -eq 1 ]; then
   if [ "${READ_ONLY}" -eq 1 ] || [ "${SANDBOX_MODE}" = "read-only" ] || [ "${SANDBOX_MODE}" = "bwrap-ro" ]; then
-    echo "pi-runner: --persistent cannot be combined with --read-only, --sandbox read-only, or --sandbox bwrap-ro" >&2
+    echo "${PROG_NAME}: --persistent cannot be combined with --read-only, --sandbox read-only, or --sandbox bwrap-ro" >&2
     exit 2
   fi
 fi
 
 if [ "${READ_ONLY}" -eq 1 ] && [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
-  echo "pi-runner: --read-only cannot be combined with --sandbox bwrap-rw" >&2
+  echo "${PROG_NAME}: --read-only cannot be combined with --sandbox bwrap-rw" >&2
   exit 2
 fi
 
 # Normalize bare model IDs to openai/<id> while preserving any explicit <family>/<model>.
 if [ -z "${MODEL}" ]; then
-  echo "pi-runner: empty model" >&2
+  echo "${PROG_NAME}: empty model" >&2
   exit 2
 fi
 if [[ "${MODEL}" != */* ]]; then
@@ -196,13 +223,13 @@ _r3="gpt-""6.2-""sol"
 _r4="claude-""sonnet"
 _model_lc="${MODEL,,}"
 if [[ "${_model_lc}" == *"${_r1}"* || "${_model_lc}" == *"${_r2}"* || "${_model_lc}" == *"${_r3}"* || "${_model_lc}" == *"${_r4}"* ]]; then
-  echo "pi-runner: refused retired model '${MODEL}'" >&2
+  echo "${PROG_NAME}: refused retired model '${MODEL}'" >&2
   exit 2
 fi
 
 case "${OUTPUT_MODE}" in
   text|json) ;;
-  *) echo "pi-runner: invalid --mode '${OUTPUT_MODE}' (expected text or json)" >&2; exit 2 ;;
+  *) echo "${PROG_NAME}: invalid --mode '${OUTPUT_MODE}' (expected text or json)" >&2; exit 2 ;;
 esac
 
 if [ -n "${THINKING}" ]; then
@@ -211,19 +238,19 @@ if [ -n "${THINKING}" ]; then
   fi
   case "${THINKING}" in
     off|minimal|low|medium|high|xhigh|max) ;;
-    *) echo "pi-runner: invalid --thinking '${THINKING}'" >&2; exit 2 ;;
+    *) echo "${PROG_NAME}: invalid --thinking '${THINKING}'" >&2; exit 2 ;;
   esac
 fi
 
 if [ -n "${CWD_DIR}" ]; then
   if [ ! -d "${CWD_DIR}" ]; then
-    echo "pi-runner: cwd directory does not exist: ${CWD_DIR}" >&2
+    echo "${PROG_NAME}: cwd directory does not exist: ${CWD_DIR}" >&2
     exit 2
   fi
 fi
 
 if [ "${NO_TOOLS}" -eq 1 ] && [ "${TOOLS_EXPLICIT}" -eq 1 ]; then
-  echo "pi-runner: cannot combine --no-tools and --tools" >&2
+  echo "${PROG_NAME}: cannot combine --no-tools and --tools" >&2
   exit 2
 fi
 
@@ -233,21 +260,21 @@ valid_tool_name() {
 
 if [ "${TOOLS_EXPLICIT}" -eq 1 ]; then
   if [ -z "${TOOLS}" ]; then
-    echo "pi-runner: invalid empty --tools list" >&2
+    echo "${PROG_NAME}: invalid empty --tools list" >&2
     exit 2
   fi
   if [[ "${TOOLS}" == *$'\n'* || "${TOOLS}" == *$'\r'* || "${TOOLS}" == ,* || "${TOOLS}" == *, || "${TOOLS}" == *,,* ]]; then
-    echo "pi-runner: invalid --tools list (newlines, whitespace, or empty entries forbidden)" >&2
+    echo "${PROG_NAME}: invalid --tools list (newlines, whitespace, or empty entries forbidden)" >&2
     exit 2
   fi
   IFS=',' read -r -a _all_tool_items <<< "${TOOLS}"
   if [ "${#_all_tool_items[@]}" -eq 0 ]; then
-    echo "pi-runner: invalid empty --tools list" >&2
+    echo "${PROG_NAME}: invalid empty --tools list" >&2
     exit 2
   fi
   for _tool in "${_all_tool_items[@]}"; do
     if ! valid_tool_name "${_tool}"; then
-      echo "pi-runner: invalid tool name '${_tool}' (expected ^[a-z0-9_-]+$)" >&2
+      echo "${PROG_NAME}: invalid tool name '${_tool}' (expected ^[a-z0-9_-]+$)" >&2
       exit 2
     fi
   done
@@ -263,7 +290,7 @@ if [ "${SANDBOX_MODE}" = "bwrap-ro" ]; then
         case "${_tool}" in
           read|grep|find|ls|bash) ;;
           *)
-            echo "pi-runner: --sandbox bwrap-ro forbids tool '${_tool}' (allowed: read,grep,find,ls,bash)" >&2
+            echo "${PROG_NAME}: --sandbox bwrap-ro forbids tool '${_tool}' (allowed: read,grep,find,ls,bash)" >&2
             exit 2
             ;;
         esac
@@ -280,7 +307,7 @@ elif [ "${READ_ONLY}" -eq 1 ]; then
         case "${_tool}" in
           read|grep|find|ls) ;;
           *)
-            echo "pi-runner: --sandbox read-only forbids tool '${_tool}' (allowed: read,grep,find,ls)" >&2
+            echo "${PROG_NAME}: --sandbox read-only forbids tool '${_tool}' (allowed: read,grep,find,ls)" >&2
             exit 2
             ;;
         esac
@@ -298,7 +325,7 @@ elif [ "${INTERACTIVE}" -eq 0 ] && [ ! -t 0 ]; then
 fi
 
 if [ "${DRY_RUN}" -eq 0 ] && [ "${INTERACTIVE}" -eq 0 ] && [ -z "${PROMPT//[[:space:]]/}" ]; then
-  echo "pi-runner: missing prompt (supply positional prompt or pipe stdin)" >&2
+  echo "${PROG_NAME}: missing prompt (supply positional prompt or pipe stdin)" >&2
   exit 2
 fi
 
@@ -331,7 +358,7 @@ if ! PI_EXE="$(resolve_pi)"; then
   if [ "${DRY_RUN}" -eq 1 ]; then
     PI_EXE="pi"
   else
-    echo "pi-runner: 'pi' binary not found in PI_BIN or PATH" >&2
+    echo "${PROG_NAME}: 'pi' binary not found in PI_BIN or PATH" >&2
     exit 127
   fi
 fi
@@ -376,7 +403,7 @@ build_pi_cmd() {
 }
 
 if [ "${RW_BIND_OUT_SET}" -eq 1 ] && [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
-  echo "pi-runner: --rw-bind-out requires --sandbox bwrap-ro" >&2
+  echo "${PROG_NAME}: --rw-bind-out requires --sandbox bwrap-ro" >&2
   exit 2
 fi
 
@@ -405,15 +432,15 @@ export -n DF3_RUN_PROOF
 
 # 1. Require explicit absolute --cwd <dir>, rejecting /, $HOME, and non-directories.
 if [ -z "${CWD_DIR}" ]; then
-  echo "pi-runner: --sandbox ${SANDBOX_MODE} requires explicit --cwd <abs-dir>" >&2
+  echo "${PROG_NAME}: --sandbox ${SANDBOX_MODE} requires explicit --cwd <abs-dir>" >&2
   exit 2
 fi
 if [[ "${CWD_DIR}" != /* ]]; then
-  echo "pi-runner: --sandbox ${SANDBOX_MODE} requires absolute --cwd path: ${CWD_DIR}" >&2
+  echo "${PROG_NAME}: --sandbox ${SANDBOX_MODE} requires absolute --cwd path: ${CWD_DIR}" >&2
   exit 2
 fi
 if [ ! -d "${CWD_DIR}" ]; then
-  echo "pi-runner: --sandbox ${SANDBOX_MODE} --cwd is not a directory: ${CWD_DIR}" >&2
+  echo "${PROG_NAME}: --sandbox ${SANDBOX_MODE} --cwd is not a directory: ${CWD_DIR}" >&2
   exit 2
 fi
 CWD_REAL="$(realpath -e -- "${CWD_DIR}")"
@@ -422,14 +449,14 @@ if [ -n "${HOME:-}" ]; then
   HOME_REAL="$(realpath -m -- "${HOME}")"
 fi
 if [ "${CWD_REAL}" = "/" ] || [ -n "${HOME_REAL}" -a "${CWD_REAL}" = "${HOME_REAL}" ] || [ -n "${HOME:-}" -a "${CWD_REAL}" = "${HOME}" ] || [ ! -d "${CWD_REAL}" ]; then
-  echo "pi-runner: --sandbox ${SANDBOX_MODE} refuses unsafe --cwd '${CWD_REAL}'" >&2
+  echo "${PROG_NAME}: --sandbox ${SANDBOX_MODE} refuses unsafe --cwd '${CWD_REAL}'" >&2
   exit 2
 fi
 
 # 1b. Under bwrap-rw, REQUIRE valid 40-hex DF3_BASE_SHA (fail closed exit 2 if missing/invalid).
 if [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
   if ! ( LC_ALL=C; [[ "${DF3_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] ); then
-    echo "pi-runner: --sandbox bwrap-rw requires valid 40-hex DF3_BASE_SHA" >&2
+    echo "${PROG_NAME}: --sandbox bwrap-rw requires valid 40-hex DF3_BASE_SHA" >&2
     exit 2
   fi
 fi
@@ -467,7 +494,7 @@ resolve_bwrap() {
 
 BWRAP_EXE=""
 if ! BWRAP_EXE="$(resolve_bwrap)"; then
-  echo "pi-runner: --sandbox ${SANDBOX_MODE} requires 'bwrap' (bubblewrap) in PATH" >&2
+  echo "${PROG_NAME}: --sandbox ${SANDBOX_MODE} requires 'bwrap' (bubblewrap) in PATH" >&2
   exit 127
 fi
 
@@ -475,19 +502,19 @@ fi
 validate_ro_bind_extra() {
   local raw="$1"
   if [ -z "${raw}" ] || [[ "${raw}" != /* ]]; then
-    echo "pi-runner: --ro-bind-extra requires an absolute regular file path: '${raw}'" >&2
+    echo "${PROG_NAME}: --ro-bind-extra requires an absolute regular file path: '${raw}'" >&2
     exit 2
   fi
   if [[ "${raw}" == *$'\n'* || "${raw}" == *$'\r'* || "${raw}" == */../* || "${raw}" == */.. ]]; then
-    echo "pi-runner: --ro-bind-extra rejects unsafe path: '${raw}'" >&2
+    echo "${PROG_NAME}: --ro-bind-extra rejects unsafe path: '${raw}'" >&2
     exit 2
   fi
   if [ -L "${raw}" ]; then
-    echo "pi-runner: --ro-bind-extra rejects symlink: '${raw}'" >&2
+    echo "${PROG_NAME}: --ro-bind-extra rejects symlink: '${raw}'" >&2
     exit 2
   fi
   if [ -d "${raw}" ] || [ ! -f "${raw}" ]; then
-    echo "pi-runner: --ro-bind-extra requires an existing regular file: '${raw}'" >&2
+    echo "${PROG_NAME}: --ro-bind-extra requires an existing regular file: '${raw}'" >&2
     exit 2
   fi
   local real_p
@@ -498,23 +525,23 @@ validate_ro_bind_extra() {
     lc_p="${candidate,,}"
     lc_b="${base,,}"
     if [[ "${lc_p}" == "/etc/shadow" || "${lc_p}" == "/etc/gshadow" || "${lc_p}" == "/etc/hilbert" || "${lc_p}" == /etc/hilbert/* ]]; then
-      echo "pi-runner: --ro-bind-extra forbids sensitive system path: '${raw}'" >&2
+      echo "${PROG_NAME}: --ro-bind-extra forbids sensitive system path: '${raw}'" >&2
       exit 2
     fi
     if [[ "${lc_p}" == */.ssh/* || "${lc_p}" == */.ssh ]]; then
-      echo "pi-runner: --ro-bind-extra forbids .ssh path: '${raw}'" >&2
+      echo "${PROG_NAME}: --ro-bind-extra forbids .ssh path: '${raw}'" >&2
       exit 2
     fi
     if [[ "${lc_b}" == *.env || "${lc_b}" == ".env" || "${lc_b}" == .env.* ]]; then
-      echo "pi-runner: --ro-bind-extra forbids .env file: '${raw}'" >&2
+      echo "${PROG_NAME}: --ro-bind-extra forbids .env file: '${raw}'" >&2
       exit 2
     fi
     if [[ "${lc_p}" == *token* ]]; then
-      echo "pi-runner: --ro-bind-extra forbids token file: '${raw}'" >&2
+      echo "${PROG_NAME}: --ro-bind-extra forbids token file: '${raw}'" >&2
       exit 2
     fi
     if [[ "${lc_b}" == "book.db" || "${lc_b}" == book.db-* ]]; then
-      echo "pi-runner: --ro-bind-extra forbids book.db: '${raw}'" >&2
+      echo "${PROG_NAME}: --ro-bind-extra forbids book.db: '${raw}'" >&2
       exit 2
     fi
   done
@@ -543,19 +570,19 @@ OUT_DIR_REAL=""
 validate_rw_bind_out() {
   local raw="$1"
   if [ -z "${raw}" ] || [[ "${raw}" != /* ]]; then
-    echo "pi-runner: --rw-bind-out requires an absolute real directory path: '${raw}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out requires an absolute real directory path: '${raw}'" >&2
     exit 2
   fi
   if [[ "${raw}" == *$'\n'* || "${raw}" == *$'\r'* || "${raw}" == */../* || "${raw}" == */.. || "${raw}" == */./* || "${raw}" == */. ]]; then
-    echo "pi-runner: --rw-bind-out rejects unsafe path: '${raw}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out rejects unsafe path: '${raw}'" >&2
     exit 2
   fi
   if [ -L "${raw}" ]; then
-    echo "pi-runner: --rw-bind-out rejects symlink: '${raw}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out rejects symlink: '${raw}'" >&2
     exit 2
   fi
   if [ ! -d "${raw}" ]; then
-    echo "pi-runner: --rw-bind-out requires an existing directory: '${raw}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out requires an existing directory: '${raw}'" >&2
     exit 2
   fi
   local raw_norm="${raw}"
@@ -565,30 +592,30 @@ validate_rw_bind_out() {
   local out_real
   out_real="$(realpath -e -- "${raw}")"
   if [ "${out_real}" != "${raw_norm}" ] || [ -L "${out_real}" ] || [ ! -d "${out_real}" ]; then
-    echo "pi-runner: --rw-bind-out requires a canonical real directory (no symlinks): '${raw}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out requires a canonical real directory (no symlinks): '${raw}'" >&2
     exit 2
   fi
   if [ "${out_real}" = "/" ] || [ "${out_real}" = "/tmp" ]; then
-    echo "pi-runner: --rw-bind-out refuses unsafe root/tmp directory: '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out refuses unsafe root/tmp directory: '${out_real}'" >&2
     exit 2
   fi
   if [ -n "${HOME_REAL}" ] && [ "${out_real}" = "${HOME_REAL}" ]; then
-    echo "pi-runner: --rw-bind-out refuses HOME directory: '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out refuses HOME directory: '${out_real}'" >&2
     exit 2
   fi
   if [ -n "${HOME:-}" ] && [ "${out_real}" = "${HOME}" ]; then
-    echo "pi-runner: --rw-bind-out refuses HOME directory: '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out refuses HOME directory: '${out_real}'" >&2
     exit 2
   fi
   if paths_overlap "${out_real}" "${CWD_REAL}"; then
-    echo "pi-runner: --rw-bind-out must not overlap or contain --cwd '${CWD_REAL}': '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out must not overlap or contain --cwd '${CWD_REAL}': '${out_real}'" >&2
     exit 2
   fi
   local _sys_forbid
   for _sys_forbid in /etc /usr /bin /lib /lib64 /sbin /proc /sys /dev /boot /root \
     /tmp/sandbox-home /tmp/pi-agent /tmp/pi-agent-ro /tmp/go-cache /tmp/go-modcache /tmp/go-tmp /tmp/df3-git-objects; do
     if paths_overlap "${out_real}" "${_sys_forbid}"; then
-      echo "pi-runner: --rw-bind-out refuses protected system/sandbox path '${_sys_forbid}': '${out_real}'" >&2
+      echo "${PROG_NAME}: --rw-bind-out refuses protected system/sandbox path '${_sys_forbid}': '${out_real}'" >&2
       exit 2
     fi
   done
@@ -600,7 +627,7 @@ validate_rw_bind_out() {
     for _rel in .ssh .config .codex .pi .gemini .local/share; do
       _hf="${_h}/${_rel}"
       if paths_overlap "${out_real}" "${_hf}"; then
-        echo "pi-runner: --rw-bind-out refuses sensitive user directory '${_hf}': '${out_real}'" >&2
+        echo "${PROG_NAME}: --rw-bind-out refuses sensitive user directory '${_hf}': '${out_real}'" >&2
         exit 2
       fi
     done
@@ -611,7 +638,7 @@ validate_rw_bind_out() {
         "${lc_out}" == */.codex || "${lc_out}" == */.codex/* || \
         "${lc_out}" == */.pi || "${lc_out}" == */.pi/* || \
         "${lc_out}" == */.gemini || "${lc_out}" == */.gemini/* ]]; then
-    echo "pi-runner: --rw-bind-out refuses sensitive directory path: '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out refuses sensitive directory path: '${out_real}'" >&2
     exit 2
   fi
   if [ "${#VALIDATED_EXTRAS[@]}" -gt 0 ]; then
@@ -619,7 +646,7 @@ validate_rw_bind_out() {
     for _ex in "${VALIDATED_EXTRAS[@]}"; do
       _ex_real="$(realpath -e -- "${_ex}")"
       if paths_overlap "${out_real}" "${_ex}" || paths_overlap "${out_real}" "${_ex_real}"; then
-        echo "pi-runner: --rw-bind-out must not overlap --ro-bind-extra file: '${out_real}'" >&2
+        echo "${PROG_NAME}: --rw-bind-out must not overlap --ro-bind-extra file: '${out_real}'" >&2
         exit 2
       fi
     done
@@ -630,11 +657,11 @@ validate_rw_bind_out() {
   out_uid="${stat_info#* }"
   cur_uid="$(id -u)"
   if [ "${out_mode}" != "700" ]; then
-    echo "pi-runner: --rw-bind-out requires directory mode 0700 (got ${out_mode}): '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out requires directory mode 0700 (got ${out_mode}): '${out_real}'" >&2
     exit 2
   fi
   if [ "${out_uid}" != "${cur_uid}" ]; then
-    echo "pi-runner: --rw-bind-out must be owned by current uid ${cur_uid} (got ${out_uid}): '${out_real}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out must be owned by current uid ${cur_uid} (got ${out_uid}): '${out_real}'" >&2
     exit 2
   fi
   OUT_DIR_REAL="${out_real}"
@@ -648,11 +675,11 @@ fi
 RECEIPT_SOCKET=""
 if [ -n "${DF3_RUN_RECEIPT:-}" ]; then
   if [[ "${DF3_RUN_RECEIPT}" != /* ]]; then
-    echo "pi-runner: DF3_RUN_RECEIPT must be an absolute Unix socket path" >&2
+    echo "${PROG_NAME}: DF3_RUN_RECEIPT must be an absolute Unix socket path" >&2
     exit 2
   fi
   if [ "${DRY_RUN}" -eq 0 ] && [ ! -S "${DF3_RUN_RECEIPT}" ]; then
-    echo "pi-runner: DF3_RUN_RECEIPT is not a Unix socket: ${DF3_RUN_RECEIPT}" >&2
+    echo "${PROG_NAME}: DF3_RUN_RECEIPT is not a Unix socket: ${DF3_RUN_RECEIPT}" >&2
     exit 2
   fi
   if [ -S "${DF3_RUN_RECEIPT}" ] || [ "${DRY_RUN}" -eq 1 ]; then
@@ -664,7 +691,7 @@ fi
 SRC_AGENT_DIR=""
 if [ -n "${AGENT_DIR}" ]; then
   if [ ! -d "${AGENT_DIR}" ]; then
-    echo "pi-runner: --agent-dir does not exist: ${AGENT_DIR}" >&2
+    echo "${PROG_NAME}: --agent-dir does not exist: ${AGENT_DIR}" >&2
     exit 2
   fi
   SRC_AGENT_DIR="${AGENT_DIR}"
@@ -678,7 +705,7 @@ fi
 if [ -n "${OUT_DIR_REAL}" ] && [ -n "${SRC_AGENT_DIR}" ]; then
   _src_agent_real="$(realpath -e -- "${SRC_AGENT_DIR}")"
   if paths_overlap "${OUT_DIR_REAL}" "${_src_agent_real}"; then
-    echo "pi-runner: --rw-bind-out must not overlap agent-dir '${_src_agent_real}': '${OUT_DIR_REAL}'" >&2
+    echo "${PROG_NAME}: --rw-bind-out must not overlap agent-dir '${_src_agent_real}': '${OUT_DIR_REAL}'" >&2
     exit 2
   fi
 fi
@@ -714,7 +741,7 @@ trap cleanup_stage EXIT
 trap 'handle_signal INT' INT
 trap 'handle_signal TERM' TERM
 
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-runner-stage.XXXXXX")"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${STAGE_PREFIX}.XXXXXX")"
 chmod 0700 "${STAGE_DIR}"
 STAGE_AGENT="${STAGE_DIR}/agent"
 mkdir -p -m 0700 "${STAGE_AGENT}"
@@ -722,10 +749,11 @@ PI_PKG_DIRS_FILE="${STAGE_DIR}/pi-pkg-dirs.txt"
 
 if [ -n "${SRC_AGENT_DIR}" ]; then
   if ! command -v python3 >/dev/null 2>&1; then
-    echo "pi-runner: python3 is required to validate staged agent-dir configs under --sandbox ${SANDBOX_MODE}" >&2
+    echo "${PROG_NAME}: python3 is required to validate staged agent-dir configs under --sandbox ${SANDBOX_MODE}" >&2
     exit 127
   fi
-  python3 -I - "${SRC_AGENT_DIR}" "${STAGE_AGENT}" "${TARGET_PROVIDER}" "${DRY_RUN}" "${OFFLINE}" "${SANDBOX_MODE}" "${PI_PKG_DIRS_FILE}" <<'PYEOF'
+  python3 -I - "${SRC_AGENT_DIR}" "${STAGE_AGENT}" "${TARGET_PROVIDER}" "${DRY_RUN}" "${OFFLINE}" \
+    "${SANDBOX_MODE}" "${PI_PKG_DIRS_FILE}" "${PROG_NAME}" "${COMPAT_LEGACY}" <<'PYEOF'
 import errno
 import fcntl
 import http.client
@@ -748,15 +776,9 @@ def _handle_sigterm(signum, frame):
 
 signal.signal(signal.SIGTERM, _handle_sigterm)
 
-src_dir, dst_dir, target_provider, dry_run, offline, sandbox_mode, pkg_dirs_file = (
-    sys.argv[1],
-    sys.argv[2],
-    sys.argv[3],
-    sys.argv[4],
-    sys.argv[5],
-    sys.argv[6],
-    sys.argv[7],
-)
+(src_dir, dst_dir, target_provider, dry_run, offline, sandbox_mode,
+ pkg_dirs_file, prog_name, compat_legacy) = sys.argv[1:]
+legacy = compat_legacy == "1"
 MAX_BYTES = 256 * 1024
 MAX_OAUTH_RESP_BYTES = 256 * 1024
 FORBIDDEN_KEYS = {"hooks", "mcpservers", "command", "shell", "extensions", "preload"}
@@ -796,13 +818,21 @@ def is_finite_number(val):
 def non_empty_str(val):
     return isinstance(val, str) and bool(val.strip())
 
+def oauth_env(suffix):
+    if not legacy:
+        value = os.environ.get(f"PI_RUNNER_OAUTH_{suffix}")
+        if value:
+            return value
+    return os.environ.get(f"PI_CODEX_OAUTH_{suffix}")
+
 def resolve_openai_oauth_url():
-    raw = os.environ.get("PI_RUNNER_OAUTH_TOKEN_URL") or os.environ.get("PI_CODEX_OAUTH_TOKEN_URL")
+    raw = oauth_env("TOKEN_URL")
+    label = "PI_CODEX_OAUTH_TOKEN_URL" if legacy else "OAuth token URL"
     if raw is None or raw == "":
         return DEFAULT_OPENAI_OAUTH_URL
     if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw) or "\\" in raw:
         sys.stderr.write(
-            "pi-runner: refused invalid OAuth token URL (control chars or whitespace)\n"
+            f"{prog_name}: refused invalid {label} (control chars or whitespace)\n"
         )
         sys.exit(2)
     try:
@@ -810,7 +840,7 @@ def resolve_openai_oauth_url():
         port = parsed.port
         hostname = parsed.hostname
     except ValueError:
-        sys.stderr.write("pi-runner: refused malformed OAuth token URL\n")
+        sys.stderr.write(f"{prog_name}: refused malformed {label}\n")
         sys.exit(2)
     if (
         parsed.scheme not in ("http", "https")
@@ -822,22 +852,23 @@ def resolve_openai_oauth_url():
         or hostname not in ("127.0.0.1", "::1")
     ):
         sys.stderr.write(
-            "pi-runner: refused non-loopback OAuth token URL (only http/https to 127.0.0.1 or ::1 allowed)\n"
+            f"{prog_name}: refused non-loopback {label} (only http/https to 127.0.0.1 or ::1 allowed)\n"
         )
         sys.exit(2)
     return raw
 
 def resolve_lock_timeout_sec():
-    raw = os.environ.get("PI_RUNNER_OAUTH_LOCK_TIMEOUT_SEC") or os.environ.get("PI_CODEX_OAUTH_LOCK_TIMEOUT_SEC")
+    raw = oauth_env("LOCK_TIMEOUT_SEC")
+    label = "PI_CODEX_OAUTH_LOCK_TIMEOUT_SEC" if legacy else "OAuth lock timeout"
     if raw is None or raw == "":
         return LOCK_ACQUIRE_TIMEOUT_SEC
     try:
         val = float(raw)
     except ValueError:
-        sys.stderr.write("pi-runner: refused invalid OAuth lock timeout\n")
+        sys.stderr.write(f"{prog_name}: refused invalid {label}\n")
         sys.exit(2)
     if not math.isfinite(val) or val <= 0 or val > LOCK_ACQUIRE_TIMEOUT_SEC:
-        sys.stderr.write("pi-runner: refused invalid OAuth lock timeout\n")
+        sys.stderr.write(f"{prog_name}: refused invalid {label}\n")
         sys.exit(2)
     return val
 
@@ -874,7 +905,7 @@ def check_forbidden(obj, filename):
         for k, v in obj.items():
             if isinstance(k, str) and k.lower() in FORBIDDEN_KEYS:
                 sys.stderr.write(
-                    f"pi-runner: refused forbidden key {k!r} in staged {filename}\n"
+                    f"{prog_name}: refused forbidden key {k!r} in staged {filename}\n"
                 )
                 sys.exit(2)
             check_forbidden(v, filename)
@@ -886,26 +917,26 @@ def read_regular_json(path, filename):
     try:
         st = os.stat(path)
     except OSError as e:
-        sys.stderr.write(f"pi-runner: cannot read staged {filename}: {e}\n")
+        sys.stderr.write(f"{prog_name}: cannot read staged {filename}: {e}\n")
         sys.exit(2)
     if not stat.S_ISREG(st.st_mode):
-        sys.stderr.write(f"pi-runner: staged {filename} is not a regular file\n")
+        sys.stderr.write(f"{prog_name}: staged {filename} is not a regular file\n")
         sys.exit(2)
     if st.st_size > MAX_BYTES:
         sys.stderr.write(
-            f"pi-runner: staged {filename} exceeds 256 KiB limit ({st.st_size} bytes)\n"
+            f"{prog_name}: staged {filename} exceeds 256 KiB limit ({st.st_size} bytes)\n"
         )
         sys.exit(2)
     with open(path, "rb") as f:
         raw = f.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
-        sys.stderr.write(f"pi-runner: staged {filename} exceeds 256 KiB limit\n")
+        sys.stderr.write(f"{prog_name}: staged {filename} exceeds 256 KiB limit\n")
         sys.exit(2)
     try:
         text = raw.decode("utf-8")
         data = json.loads(text)
     except Exception as e:
-        sys.stderr.write(f"pi-runner: invalid JSON in staged {filename}: {e}\n")
+        sys.stderr.write(f"{prog_name}: invalid JSON in staged {filename}: {e}\n")
         sys.exit(2)
     return data
 
@@ -1003,7 +1034,7 @@ def acquire_proper_lock(lock_dir, timeout_sec):
             pass
         except OSError as e:
             sys.stderr.write(
-                f"pi-runner: openai oauth refresh failed to create auth.json.lock ({type(e).__name__})\n"
+                f"{prog_name}: openai oauth refresh failed to create auth.json.lock ({type(e).__name__})\n"
             )
             sys.exit(2)
 
@@ -1016,11 +1047,11 @@ def acquire_proper_lock(lock_dir, timeout_sec):
             except OSError as e:
                 if e.errno in (errno.ELOOP, errno.ENOTDIR):
                     sys.stderr.write(
-                        "pi-runner: openai oauth proper-lockfile path is not a directory\n"
+                        f"{prog_name}: openai oauth proper-lockfile path is not a directory\n"
                     )
                     sys.exit(2)
                 sys.stderr.write(
-                    f"pi-runner: openai oauth refresh failed to open auth.json.lock ({type(e).__name__})\n"
+                    f"{prog_name}: openai oauth refresh failed to open auth.json.lock ({type(e).__name__})\n"
                 )
                 sys.exit(2)
 
@@ -1040,7 +1071,7 @@ def acquire_proper_lock(lock_dir, timeout_sec):
 
             if time.monotonic() >= deadline:
                 sys.stderr.write(
-                    "pi-runner: openai oauth refresh timed out waiting for auth.json.lock\n"
+                    f"{prog_name}: openai oauth refresh timed out waiting for auth.json.lock\n"
                 )
                 sys.exit(2)
             continue
@@ -1050,19 +1081,19 @@ def acquire_proper_lock(lock_dir, timeout_sec):
         except FileNotFoundError:
             if time.monotonic() >= deadline:
                 sys.stderr.write(
-                    "pi-runner: openai oauth refresh timed out waiting for auth.json.lock\n"
+                    f"{prog_name}: openai oauth refresh timed out waiting for auth.json.lock\n"
                 )
                 sys.exit(2)
             continue
         except OSError as e:
             sys.stderr.write(
-                f"pi-runner: openai oauth refresh failed to inspect auth.json.lock ({type(e).__name__})\n"
+                f"{prog_name}: openai oauth refresh failed to inspect auth.json.lock ({type(e).__name__})\n"
             )
             sys.exit(2)
 
         if not stat.S_ISDIR(lst.st_mode):
             sys.stderr.write(
-                "pi-runner: openai oauth proper-lockfile path is not a directory\n"
+                f"{prog_name}: openai oauth proper-lockfile path is not a directory\n"
             )
             sys.exit(2)
 
@@ -1080,18 +1111,18 @@ def acquire_proper_lock(lock_dir, timeout_sec):
             except FileNotFoundError:
                 if time.monotonic() >= deadline:
                     sys.stderr.write(
-                        "pi-runner: openai oauth refresh timed out waiting for auth.json.lock\n"
+                        f"{prog_name}: openai oauth refresh timed out waiting for auth.json.lock\n"
                     )
                     sys.exit(2)
                 continue
             except OSError as e:
                 sys.stderr.write(
-                    f"pi-runner: openai oauth refresh failed to inspect auth.json.lock ({type(e).__name__})\n"
+                    f"{prog_name}: openai oauth refresh failed to inspect auth.json.lock ({type(e).__name__})\n"
                 )
                 sys.exit(2)
             if not stat.S_ISDIR(lst2.st_mode):
                 sys.stderr.write(
-                    "pi-runner: openai oauth proper-lockfile path is not a directory\n"
+                    f"{prog_name}: openai oauth proper-lockfile path is not a directory\n"
                 )
                 sys.exit(2)
             if (
@@ -1108,7 +1139,7 @@ def acquire_proper_lock(lock_dir, timeout_sec):
                     pass
                 except OSError as e:
                     sys.stderr.write(
-                        f"pi-runner: openai oauth refresh failed to clear stale auth.json.lock ({type(e).__name__})\n"
+                        f"{prog_name}: openai oauth refresh failed to clear stale auth.json.lock ({type(e).__name__})\n"
                     )
                     sys.exit(2)
                 continue
@@ -1116,7 +1147,7 @@ def acquire_proper_lock(lock_dir, timeout_sec):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             sys.stderr.write(
-                "pi-runner: openai oauth refresh timed out waiting for auth.json.lock\n"
+                f"{prog_name}: openai oauth refresh timed out waiting for auth.json.lock\n"
             )
             sys.exit(2)
         sleep_s = min(
@@ -1141,7 +1172,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
         lock_fd = os.open(lock_path, lock_flags, 0o600)
     except OSError as e:
         sys.stderr.write(
-            f"pi-runner: openai oauth refresh failed to open lock ({type(e).__name__})\n"
+            f"{prog_name}: openai oauth refresh failed to open lock ({type(e).__name__})\n"
         )
         sys.exit(2)
 
@@ -1151,7 +1182,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
     try:
         st = os.fstat(lock_fd)
         if not stat.S_ISREG(st.st_mode):
-            sys.stderr.write("pi-runner: openai oauth lock path is not a regular file\n")
+            sys.stderr.write(f"{prog_name}: openai oauth lock path is not a regular file\n")
             sys.exit(2)
         try:
             os.fchmod(lock_fd, 0o600)
@@ -1161,7 +1192,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
         except OSError as e:
             sys.stderr.write(
-                f"pi-runner: openai oauth refresh failed to acquire lock ({type(e).__name__})\n"
+                f"{prog_name}: openai oauth refresh failed to acquire lock ({type(e).__name__})\n"
             )
             sys.exit(2)
 
@@ -1170,7 +1201,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
 
         fresh_data = read_regular_json(real_auth_p, "auth.json")
         if not isinstance(fresh_data, dict):
-            sys.stderr.write("pi-runner: staged auth.json must be a JSON object\n")
+            sys.stderr.write(f"{prog_name}: staged auth.json must be a JSON object\n")
             sys.exit(2)
         now_ms = int(time.time() * 1000)
         if not openai_oauth_needs_refresh(fresh_data, now_ms):
@@ -1204,7 +1235,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
                 status = getattr(resp, "status", resp.getcode())
                 if not isinstance(status, int) or not (200 <= status < 300):
                     sys.stderr.write(
-                        f"pi-runner: openai oauth refresh unexpected HTTP status ({status})\n"
+                        f"{prog_name}: openai oauth refresh unexpected HTTP status ({status})\n"
                     )
                     sys.exit(2)
                 raw_resp = resp.read(MAX_OAUTH_RESP_BYTES + 1)
@@ -1216,40 +1247,40 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
                 pass
             if isinstance(code, int) and 300 <= code < 400:
                 sys.stderr.write(
-                    f"pi-runner: openai oauth refresh refused HTTP redirect ({code})\n"
+                    f"{prog_name}: openai oauth refresh refused HTTP redirect ({code})\n"
                 )
             else:
                 sys.stderr.write(
-                    f"pi-runner: openai oauth refresh failed with HTTP {code}\n"
+                    f"{prog_name}: openai oauth refresh failed with HTTP {code}\n"
                 )
             sys.exit(2)
         except urllib.error.URLError as e:
             reason_type = type(e.reason).__name__ if e.reason is not None else "URLError"
             sys.stderr.write(
-                f"pi-runner: openai oauth refresh network error ({reason_type})\n"
+                f"{prog_name}: openai oauth refresh network error ({reason_type})\n"
             )
             sys.exit(2)
         except (TimeoutError, OSError, http.client.HTTPException) as e:
             sys.stderr.write(
-                f"pi-runner: openai oauth refresh failed ({type(e).__name__})\n"
+                f"{prog_name}: openai oauth refresh failed ({type(e).__name__})\n"
             )
             sys.exit(2)
 
         if len(raw_resp) > MAX_OAUTH_RESP_BYTES:
             sys.stderr.write(
-                "pi-runner: openai oauth refresh response exceeded size limit\n"
+                f"{prog_name}: openai oauth refresh response exceeded size limit\n"
             )
             sys.exit(2)
 
         try:
             resp_obj = json.loads(raw_resp.decode("utf-8"))
         except Exception:
-            sys.stderr.write("pi-runner: openai oauth refresh returned invalid JSON\n")
+            sys.stderr.write(f"{prog_name}: openai oauth refresh returned invalid JSON\n")
             sys.exit(2)
 
         if not isinstance(resp_obj, dict):
             sys.stderr.write(
-                "pi-runner: openai oauth refresh response must be a JSON object\n"
+                f"{prog_name}: openai oauth refresh response must be a JSON object\n"
             )
             sys.exit(2)
 
@@ -1259,17 +1290,17 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
         expires_in = resp_obj.get("expires_in")
         if not non_empty_str(new_access):
             sys.stderr.write(
-                "pi-runner: openai oauth refresh response missing valid access_token\n"
+                f"{prog_name}: openai oauth refresh response missing valid access_token\n"
             )
             sys.exit(2)
         if not non_empty_str(new_refresh):
             sys.stderr.write(
-                "pi-runner: openai oauth refresh response missing valid refresh_token\n"
+                f"{prog_name}: openai oauth refresh response missing valid refresh_token\n"
             )
             sys.exit(2)
         if not non_empty_str(new_scope):
             sys.stderr.write(
-                "pi-runner: openai oauth refresh response missing valid scope\n"
+                f"{prog_name}: openai oauth refresh response missing valid scope\n"
             )
             sys.exit(2)
         if (
@@ -1278,14 +1309,14 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
             or not math.isfinite(expires_in * 1000)
         ):
             sys.stderr.write(
-                "pi-runner: openai oauth refresh response missing valid expires_in\n"
+                f"{prog_name}: openai oauth refresh response missing valid expires_in\n"
             )
             sys.exit(2)
 
         scopes = new_scope.split()
         if OPENAI_DIRECT_TOKEN_SCOPE not in scopes:
             sys.stderr.write(
-                f"pi-runner: openai oauth refresh response missing required scope {OPENAI_DIRECT_TOKEN_SCOPE}\n"
+                f"{prog_name}: openai oauth refresh response missing required scope {OPENAI_DIRECT_TOKEN_SCOPE}\n"
             )
             sys.exit(2)
 
@@ -1302,7 +1333,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
 
         if not touch_proper_lock(proper_lock_dir, proper_lock_fd):
             sys.stderr.write(
-                "pi-runner: openai oauth refresh lost auth.json.lock ownership before persist\n"
+                f"{prog_name}: openai oauth refresh lost auth.json.lock ownership before persist\n"
             )
             sys.exit(2)
 
@@ -1310,7 +1341,7 @@ def refresh_openai_oauth_if_needed(auth_p, auth_data, oauth_url, lock_timeout_se
             write_json_atomic_0600(real_auth_p, fresh_data)
         except OSError as e:
             sys.stderr.write(
-                f"pi-runner: failed to persist refreshed host auth.json ({type(e).__name__})\n"
+                f"{prog_name}: failed to persist refreshed host auth.json ({type(e).__name__})\n"
             )
             sys.exit(2)
 
@@ -1390,7 +1421,7 @@ auth_p = os.path.join(src_dir, "auth.json")
 if os.path.lexists(auth_p):
     auth_data = read_regular_json(auth_p, "auth.json")
     if not isinstance(auth_data, dict):
-        sys.stderr.write("pi-runner: staged auth.json must be a JSON object\n")
+        sys.stderr.write(f"{prog_name}: staged auth.json must be a JSON object\n")
         sys.exit(2)
     if target_provider == "openai" and dry_run == "0" and offline == "0":
         auth_data = refresh_openai_oauth_if_needed(
@@ -1480,7 +1511,7 @@ seed_ref_from_common() {
   local ref_name="$3"
   local rel="${ref_name#refs/}"
   if [[ "${ref_name}" != refs/heads/* ]] || ! git check-ref-format "${ref_name}"; then
-    echo 'pi-runner: invalid branch ref for confined Git staging' >&2
+    echo "${PROG_NAME}: invalid branch ref for confined Git staging" >&2
     exit 2
   fi
   local loose="${common_dir}/${ref_name}"
@@ -1556,7 +1587,7 @@ if [ "${SANDBOX_MODE}" = "bwrap-ro" ]; then
       if [ -d "${_gitdir_raw}" ]; then
         _gitdir_real="$(realpath -e -- "${_gitdir_raw}")"
         if [ -n "${OUT_DIR_REAL}" ] && paths_overlap "${OUT_DIR_REAL}" "${_gitdir_real}"; then
-          echo "pi-runner: --rw-bind-out must not overlap worktree gitdir '${_gitdir_real}': '${OUT_DIR_REAL}'" >&2
+          echo "${PROG_NAME}: --rw-bind-out must not overlap worktree gitdir '${_gitdir_real}': '${OUT_DIR_REAL}'" >&2
           exit 2
         fi
         add_ro_bind "${_gitdir_real}" "${_gitdir_real}"
@@ -1571,7 +1602,7 @@ if [ "${SANDBOX_MODE}" = "bwrap-ro" ]; then
             if [ -d "${_commondir_raw}" ]; then
               _commondir_real="$(realpath -e -- "${_commondir_raw}")"
               if [ -n "${OUT_DIR_REAL}" ] && paths_overlap "${OUT_DIR_REAL}" "${_commondir_real}"; then
-                echo "pi-runner: --rw-bind-out must not overlap git commondir '${_commondir_real}': '${OUT_DIR_REAL}'" >&2
+                echo "${PROG_NAME}: --rw-bind-out must not overlap git commondir '${_commondir_real}': '${OUT_DIR_REAL}'" >&2
                 exit 2
               fi
               add_ro_bind "${_commondir_real}" "${_commondir_real}"
@@ -1594,7 +1625,7 @@ else
     _gitdir_line=""
     IFS= read -r _gitdir_line < "${CWD_REAL}/.git" || true
     if [[ "${_gitdir_line}" != gitdir:\ * ]]; then
-      echo "pi-runner: --sandbox bwrap-rw invalid worktree .git pointer file" >&2
+      echo "${PROG_NAME}: --sandbox bwrap-rw invalid worktree .git pointer file" >&2
       exit 2
     fi
     _gitdir_raw="${_gitdir_line#gitdir: }"
@@ -1603,26 +1634,26 @@ else
       _gitdir_raw="${CWD_REAL}/${_gitdir_raw}"
     fi
     if [ ! -d "${_gitdir_raw}" ]; then
-      echo "pi-runner: --sandbox bwrap-rw missing worktree gitdir: ${_gitdir_raw}" >&2
+      echo "${PROG_NAME}: --sandbox bwrap-rw missing worktree gitdir: ${_gitdir_raw}" >&2
       exit 2
     fi
     _gitdir_real="$(realpath -e -- "${_gitdir_raw}")"
     if [ ! -f "${_gitdir_real}/commondir" ]; then
-      echo "pi-runner: --sandbox bwrap-rw missing worktree commondir file in ${_gitdir_real}" >&2
+      echo "${PROG_NAME}: --sandbox bwrap-rw missing worktree commondir file in ${_gitdir_real}" >&2
       exit 2
     fi
     _commondir_raw=""
     IFS= read -r _commondir_raw < "${_gitdir_real}/commondir" || true
     _commondir_raw="${_commondir_raw%$'\r'}"
     if [ -z "${_commondir_raw}" ]; then
-      echo "pi-runner: --sandbox bwrap-rw empty commondir in ${_gitdir_real}" >&2
+      echo "${PROG_NAME}: --sandbox bwrap-rw empty commondir in ${_gitdir_real}" >&2
       exit 2
     fi
     if [[ "${_commondir_raw}" != /* ]]; then
       _commondir_raw="${_gitdir_real}/${_commondir_raw}"
     fi
     if [ ! -d "${_commondir_raw}" ]; then
-      echo "pi-runner: --sandbox bwrap-rw missing commondir: ${_commondir_raw}" >&2
+      echo "${PROG_NAME}: --sandbox bwrap-rw missing commondir: ${_commondir_raw}" >&2
       exit 2
     fi
     _commondir_real="$(realpath -e -- "${_commondir_raw}")"

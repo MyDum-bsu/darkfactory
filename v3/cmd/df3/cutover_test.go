@@ -34,6 +34,148 @@ func cutoverPath(t *testing.T, file string) string {
 	return path
 }
 
+// Run the repository wrappers without inheriting host credentials or Pi overrides.
+func runCutoverPi(t *testing.T, wrapper string, env []string, exit int, args ...string) string {
+	t.Helper()
+	if !filepath.IsAbs(wrapper) {
+		wrapper = filepath.Join("..", "..", "..", "ops", "bin", wrapper)
+	}
+	cmd := exec.CommandContext(t.Context(), wrapper, args...)
+	cmd.Env = append([]string{"PATH=/usr/bin:/bin", "HOME=" + t.TempDir(), "PI_BIN=/bin/true", "BWRAP_BIN=/bin/true"}, env...)
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != exit {
+		t.Fatalf("%s %q: want exit %d, got %v: %s", wrapper, args, exit, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestCutoverPiCodexDryRunParity(t *testing.T) {
+	t.Parallel()
+	const runnerModel = "PI_RUNNER_MODEL=google/gemini-4-neon"
+	const codexModel = "PI_CODEX_MODEL=gpt-6.3-astra-persistent"
+	both := []string{runnerModel, codexModel}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+		want string
+	}{
+		{"legacy-only", []string{codexModel}, nil, `--print --mode text --model openai/gpt-6.3-astra-persistent`},
+		{"ignore-runner", []string{runnerModel}, nil, `--print --mode text --model openai/gpt-6.3-astra`},
+		{"combined", both, []string{"--sandbox", "read-only", "--effort", "persistent", "--", "hi", "there"},
+			`--print --mode text --model openai/gpt-6.3-astra-persistent --thinking xhigh --tools read\,grep\,find\,ls -- hi\ there`},
+		{"interactive", both, []string{"--interactive", "--no-tools", "--", "--persistent"},
+			`--model openai/gpt-6.3-astra-persistent --no-tools -- --persistent`},
+		{"explicit", both, []string{"--model=gpt-6.3-astra", "--mode=json", "--tools=read,ls", "--system-prompt", "be concise", "--offline", "hi"},
+			`--print --mode json --model openai/gpt-6.3-astra --tools read\,ls --system-prompt be\ concise --offline -- hi`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--dry-run", "--cwd", "/"}, tc.args...)
+			want := "cwd=/\nargv=/bin/true --no-session " + tc.want
+			if got := runCutoverPi(t, "pi-codex", tc.env, 0, args...); got != want {
+				t.Errorf("shim: got %q, want %q", got, want)
+			}
+			env := append([]string{"PI_RUNNER_COMPAT_NAME=pi-codex"}, tc.env...)
+			if got := runCutoverPi(t, "pi-runner", env, 0, args...); got != want {
+				t.Errorf("compat: got %q, want %q", got, want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		env  []string
+		want string
+	}{
+		{both, "google/gemini-4-neon"},
+		{[]string{codexModel}, "openai/gpt-6.3-astra-persistent"},
+		{append(both, "PI_RUNNER_COMPAT_NAME=pi-codex/other"), "google/gemini-4-neon"},
+	} {
+		got := runCutoverPi(t, "pi-runner", tc.env, 0, "--dry-run", "--persistent")
+		if !strings.Contains(got, "--persistent --print --mode text --model "+tc.want) {
+			t.Errorf("native precedence: got %q, want model %q", got, tc.want)
+		}
+	}
+}
+
+func TestCutoverPiCodexCompatCLI(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ wrapper, compat, version string }{
+		{"pi-codex", "other", "df3-pi-codex 1.1.0"},
+		{"pi-runner", "pi-codex", "df3-pi-codex 1.1.0"},
+		{"pi-runner", "pi-codex ", "df3-pi-runner 1.0.0"},
+	} {
+		if got := runCutoverPi(t, tc.wrapper, []string{"PI_RUNNER_COMPAT_NAME=" + tc.compat}, 0, "--version"); got != tc.version {
+			t.Errorf("%s compat=%q: version = %q, want %q", tc.wrapper, tc.compat, got, tc.version)
+		}
+	}
+	if help := runCutoverPi(t, "pi-codex", nil, 0, "--help"); !strings.HasPrefix(help, "Usage: pi-codex ") || strings.Contains(help, "bwrap-rw") || strings.Contains(help, "--persistent") {
+		t.Errorf("incorrect legacy help: %s", help)
+	}
+	for _, args := range [][]string{{"--persistent"}, {"--sandbox", "bwrap-rw"}, {"--sandbox=bwrap-rw", "--sandbox=read-only"}, {"--mode=bad"}} {
+		if got := runCutoverPi(t, "pi-codex", nil, 2, append([]string{"--dry-run"}, args...)...); !strings.HasPrefix(got, "pi-codex: ") {
+			t.Errorf("%v: wrong error prefix: %s", args, got)
+		}
+	}
+	shim := readCutoverFile(t, filepath.Join("..", "..", "..", "ops", "bin", "pi-codex"))
+	if lines := len(strings.Split(strings.TrimSuffix(shim, "\n"), "\n")); lines > 30 {
+		t.Errorf("pi-codex has %d lines, want <= 30", lines)
+	}
+	dir := t.TempDir()
+	isolated := filepath.Join(dir, "pi-codex")
+	if err := os.WriteFile(isolated, []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, missing := range []bool{true, false} {
+		if !missing {
+			if err := os.WriteFile(filepath.Join(dir, "pi-runner"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := runCutoverPi(t, isolated, nil, 2, "--version"); !strings.HasPrefix(got, "pi-codex: ") {
+			t.Errorf("missing=%t: wrong sibling error: %s", missing, got)
+		}
+	}
+}
+
+func TestCutoverPiOAuthPrecedence(t *testing.T) {
+	t.Parallel()
+	// An empty agent dir exercises the real host-side validation without refresh or network I/O.
+	args := []string{"--dry-run", "--sandbox=bwrap-ro", "--cwd", t.TempDir(), "--agent-dir", t.TempDir(), "review"}
+	const validURL = "http://127.0.0.1:8080/token"
+	const invalidURL = "https://example.invalid/token"
+	for _, tc := range []struct {
+		name, wrapper, runnerURL, codexURL, runnerTimeout, codexTimeout, refusal string
+	}{
+		{"legacy-combined", "pi-codex", invalidURL, validURL, "bad", "1", ""},
+		{"legacy-no-fallback", "pi-codex", invalidURL, "", "bad", "", ""},
+		{"legacy-url", "pi-codex", validURL, invalidURL, "1", "1", "non-loopback PI_CODEX_OAUTH_TOKEN_URL"},
+		{"legacy-timeout", "pi-codex", validURL, validURL, "1", "bad", "invalid PI_CODEX_OAUTH_LOCK_TIMEOUT_SEC"},
+		{"native-combined", "pi-runner", validURL, invalidURL, "1", "bad", ""},
+		{"native-url", "pi-runner", invalidURL, validURL, "1", "1", "non-loopback OAuth token URL"},
+		{"native-timeout", "pi-runner", validURL, validURL, "bad", "1", "invalid OAuth lock timeout"},
+		{"native-url-fallback", "pi-runner", "", invalidURL, "", "1", "non-loopback OAuth token URL"},
+		{"native-timeout-fallback", "pi-runner", "", validURL, "", "bad", "invalid OAuth lock timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{
+				"PI_RUNNER_OAUTH_TOKEN_URL=" + tc.runnerURL, "PI_CODEX_OAUTH_TOKEN_URL=" + tc.codexURL,
+				"PI_RUNNER_OAUTH_LOCK_TIMEOUT_SEC=" + tc.runnerTimeout, "PI_CODEX_OAUTH_LOCK_TIMEOUT_SEC=" + tc.codexTimeout,
+			}
+			if tc.refusal != "" {
+				if got := runCutoverPi(t, tc.wrapper, env, 2, args...); !strings.HasPrefix(got, tc.wrapper+": refused "+tc.refusal) {
+					t.Errorf("unexpected refusal: %s", got)
+				}
+				return
+			}
+			got := runCutoverPi(t, tc.wrapper, env, 0, args...)
+			for _, want := range []string{"/" + tc.wrapper + "-stage.", "--no-session", `--tools read\,grep\,find\,ls\,bash`} {
+				if !strings.Contains(got, want) {
+					t.Errorf("bwrap-ro dry run missing %q: %s", want, got)
+				}
+			}
+		})
+	}
+}
+
 func writeCutoverJSON(t *testing.T, path string, value any) {
 	t.Helper()
 	data, err := json.Marshal(value)
@@ -606,6 +748,77 @@ func TestCutoverLocalSpaceRepair(t *testing.T) {
 	checkSpaceBindings(t, readCutoverFile(t, registry), fleet, home, "")
 	if out := mustGenerateFleet(t, "--home", home, "--check-registry"); !strings.Contains(out, "bound=10 pending=0") {
 		t.Fatalf("expected canonical local bindings after repair: %s", out)
+	}
+}
+
+func TestCutoverLinkedWorktreeSpaceRepair(t *testing.T) {
+	t.Parallel()
+	_, fleet, home, registry := cutoverFixture(t, true)
+	original := readCutoverFile(t, registry)
+	addWorktree := func(project, rel string) string {
+		t.Helper()
+		path := filepath.Join(home, rel)
+		if _, err := runtime.Git(filepath.Join(home, "projects", project), "worktree", "add", "--detach", path, "HEAD"); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	linked := addWorktree("darkfactory", "worktrees/feature")
+	foreign := addWorktree("optimization", "worktrees/foreign")
+	misplaced := addWorktree("optimization", ".local/state/df3-live/trees/darkfactory/foreign")
+	alias := filepath.Join(home, "linked-alias")
+	parent := filepath.Join(home, "parent-alias")
+	checkout := filepath.Join(home, "checkout-alias")
+	gitAlias := t.TempDir()
+	for link, target := range map[string]string{
+		alias:                           linked,
+		parent:                          filepath.Dir(linked),
+		checkout:                        filepath.Join(home, "projects", "darkfactory"),
+		filepath.Join(gitAlias, ".git"): filepath.Join(linked, ".git"),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, folder string
+		repair       bool
+	}{
+		{"linked", linked, true},
+		{"symlink", alias, false},
+		{"symlink-parent", filepath.Join(parent, "feature"), false},
+		{"symlink-gitfile", gitAlias, false},
+		{"symlink-checkout", checkout, false},
+		{"traversal", linked + "/../feature", false},
+		{"unrelated-repo", filepath.Join(home, "projects", "optimization"), false},
+		{"unrelated-linked", foreign, false},
+		{"unrelated-in-managed-tree", misplaced, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := filepath.Join(t.TempDir(), "docs.json")
+			spaces := registrySpaces(t, original)
+			for _, s := range spaces {
+				if s["id"] == darkfactorySpaceID {
+					s["name"], s["folder"], s["color"] = "", tc.folder, "blue"
+				}
+			}
+			writeSpaceRegistry(t, reg, spaces)
+			if !tc.repair {
+				out := rejectedSpaceChange(t, reg, "--home", home, "--ensure-spaces", "--heal-all")
+				if !strings.HasPrefix(out, "FATAL: Herdr Space conflict for darkfactory (") {
+					t.Fatalf("unexpected rejection: %s", out)
+				}
+				return
+			}
+			out := mustGenerateFleet(t, "--home", home, "--registry", reg, "--ensure-spaces")
+			if !strings.HasPrefix(out, "spaces_created=0 spaces_repaired=1 method=locked_offline ") {
+				t.Fatalf("expected one repair: %s", out)
+			}
+			byID := checkSpaceBindings(t, readCutoverFile(t, reg), fleet, home, "")
+			if byID[darkfactorySpaceID]["color"] != "blue" {
+				t.Fatal("repair lost Space metadata")
+			}
+		})
 	}
 }
 

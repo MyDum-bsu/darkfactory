@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -266,17 +267,36 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	if err := readPolicy(outYAML, &m); err != nil {
 		t.Fatalf("readPolicy failed on generated fleet-prod.yaml: %v", err)
 	}
+	wantProviders := map[string][]string{
+		"teamlead":    {"agy"},
+		"worker":      {"codex", "agy"},
+		"critic":      {"codex", "agy"},
+		"arbiter":     {"codex", "agy"},
+		"spec_review": {"codex", "agy"},
+	}
+	wantAgy := filepath.Join(fakeHome, ".local", "bin", "agy-persistent")
 	byID := map[string]enrollment{}
 	for _, c := range m.Projects {
-		byID[c.policy().Project] = c
+		p := c.policy()
+		byID[p.Project] = c
+		if !reflect.DeepEqual(p.RoleProviders, wantProviders) {
+			t.Errorf("%s active pools = %v, want %v", p.Project, p.RoleProviders, wantProviders)
+		}
+		if c.AgyPersistBin != wantAgy {
+			t.Errorf("%s agy_persist_bin = %q, want %q", p.Project, c.AgyPersistBin, wantAgy)
+		}
+		// Quick jobs opt out at runtime, not via a fleet override.
+		if p.DefaultProfile != book.ProfileHardened && p.CodexBackend != runtime.CodexBackendPiPersistent {
+			t.Errorf("%s codex_backend = %q, want %q", p.Project, p.CodexBackend, runtime.CodexBackendPiPersistent)
+		}
 	}
 
 	df, ok := byID["darkfactory"]
 	if !ok {
 		t.Fatal("generated fleet missing darkfactory")
 	}
-	if df.policy().CodexBackend != runtime.CodexBackendPiPersistent {
-		t.Fatalf("darkfactory codex_backend = %q, want %q", df.policy().CodexBackend, runtime.CodexBackendPiPersistent)
+	if df.policy().DefaultProfile != book.ProfileFeature {
+		t.Fatalf("darkfactory default_profile = %q, want feature", df.policy().DefaultProfile)
 	}
 	if !strings.HasSuffix(df.TerminalBin, filepath.Join(".local", "bin", "dfc")) {
 		t.Fatalf("darkfactory terminal_bin = %q, want suffix .local/bin/dfc", df.TerminalBin)
@@ -292,8 +312,8 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 		if !ok {
 			t.Fatalf("generated fleet missing %s", hardenedProj)
 		}
-		if hp.policy().CodexBackend != runtime.CodexBackendCodex {
-			t.Fatalf("hardened project %s codex_backend = %q, want %q", hardenedProj, hp.policy().CodexBackend, runtime.CodexBackendCodex)
+		if p := hp.policy(); p.DefaultProfile != book.ProfileHardened || p.CodexBackend != runtime.CodexBackendCodex {
+			t.Fatalf("%s profile/backend = %s/%s, want hardened/codex", hardenedProj, p.DefaultProfile, p.CodexBackend)
 		}
 	}
 
@@ -305,6 +325,9 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	var doc map[string]any
 	if err := json.Unmarshal(rawFleet, &doc); err != nil {
 		t.Fatal(err)
+	}
+	if got := doc["default_codex_backend"]; got != runtime.CodexBackendPiPersistent {
+		t.Fatalf("default_codex_backend = %v, want %q", got, runtime.CodexBackendPiPersistent)
 	}
 	for _, item := range doc["projects"].([]any) {
 		pm := item.(map[string]any)
