@@ -206,6 +206,7 @@ if not seats:
     sys.exit("FATAL: seats must be non-empty")
 seat_providers = set()
 seat_families = set()
+seat_keys = set()
 for s in seats:
     prov = s.get("provider", "")
     fam = s.get("family", "")
@@ -214,16 +215,17 @@ for s in seats:
         sys.exit(f"FATAL: invalid or retired seat: {s}")
     seat_providers.add(prov)
     seat_families.add(fam)
+    seat_keys.add(f"{prov}/{model}")
 if len(seat_families) < 2:
     sys.exit("FATAL: fleet seats must provide at least 2 independent model families for blind cross-family L2")
 
 role_providers = cfg.get("role_providers") or {}
 for role, provs in role_providers.items():
-    if not provs:
-        sys.exit(f"FATAL: role_providers[{role}] is empty")
+    if not isinstance(provs, list) or not provs:
+        sys.exit(f"FATAL: role_providers[{role}] must be a non-empty list")
     for p in provs:
-        if p not in seat_providers:
-            sys.exit(f"FATAL: role_providers[{role}] references unenrolled provider {p}")
+        if not isinstance(p, str) or (p not in seat_providers and p not in seat_keys):
+            sys.exit(f"FATAL: role_providers[{role}] references unenrolled provider or seat {p}")
 
 projects = cfg.get("projects") or []
 seen_ids = set()

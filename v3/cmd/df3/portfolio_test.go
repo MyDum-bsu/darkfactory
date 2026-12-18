@@ -267,18 +267,26 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	if err := readPolicy(outYAML, &m); err != nil {
 		t.Fatalf("readPolicy failed on generated fleet-prod.yaml: %v", err)
 	}
+	wantSeats := []runtime.Seat{
+		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+		{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"},
+	}
 	wantProviders := map[string][]string{
-		"teamlead":    {"agy"},
-		"worker":      {"codex", "agy"},
-		"critic":      {"codex", "agy"},
-		"arbiter":     {"codex", "agy"},
-		"spec_review": {"codex", "agy"},
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "agy/gemini-4-neon"},
+		"critic":      {"codex", "agy/gemini-4-neon"},
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
 	}
 	wantAgy := filepath.Join(fakeHome, ".local", "bin", "agy-persistent")
 	byID := map[string]enrollment{}
 	for _, c := range m.Projects {
 		p := c.policy()
 		byID[p.Project] = c
+		if !reflect.DeepEqual(p.Seats, wantSeats) {
+			t.Errorf("%s seats = %+v, want %+v", p.Project, p.Seats, wantSeats)
+		}
 		if !reflect.DeepEqual(p.RoleProviders, wantProviders) {
 			t.Errorf("%s active pools = %v, want %v", p.Project, p.RoleProviders, wantProviders)
 		}

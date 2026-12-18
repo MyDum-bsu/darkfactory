@@ -33,35 +33,31 @@
       "model": "gpt-6.3-astra"
     },
     {
-      "provider": "devin",
-      "family": "devin",
-      "model": "swe-2.1"
-    },
-    {
-      "provider": "devin",
+      "provider": "agy",
       "family": "anthropic",
       "model": "claude-opus-5.5"
     }
   ],
   "role_providers": {
     "teamlead": [
-      "agy"
+      "agy/gemini-4-neon"
     ],
     "worker": [
       "codex",
-      "agy"
+      "agy/gemini-4-neon"
     ],
     "critic": [
       "codex",
-      "agy"
-    ],
-    "arbiter": [
-      "codex",
-      "agy"
+      "agy/gemini-4-neon"
     ],
     "spec_review": [
       "codex",
-      "agy"
+      "agy/gemini-4-neon"
+    ],
+    "arbiter": [
+      "agy/claude-opus-5.5",
+      "codex",
+      "agy/gemini-4-neon"
     ]
   },
   "projects": [

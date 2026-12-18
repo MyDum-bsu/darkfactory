@@ -299,15 +299,25 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 || doc.Stage3CutoverAt <= 0 {
 		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d stage3_cutover_at=%d", len(doc.Projects), doc.Slots, doc.SlotMiB, doc.Stage3CutoverAt)
 	}
+	if len(doc.Seats) != 3 {
+		t.Fatalf("fleet-prod.json seats = %+v, want 3 operational seats", doc.Seats)
+	}
 	hasOpusSeat := false
+	families := map[string]bool{}
 	for _, s := range doc.Seats {
-		if s.Provider == "devin" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
+		if s.Provider == "devin" {
+			t.Fatalf("fleet-prod.json must not enroll retired devin seat: %+v", s)
+		}
+		if s.Provider == "pi" {
+			t.Fatalf("fleet-prod.json must not enroll unready pi seat before credentials and canary: %+v", s)
+		}
+		families[s.Family] = true
+		if s.Provider == "agy" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
 			hasOpusSeat = true
-			break
 		}
 	}
-	if !hasOpusSeat {
-		t.Fatalf("fleet-prod.json missing devin/anthropic/claude-opus-5.5 seat: %+v", doc.Seats)
+	if !hasOpusSeat || len(families) != 3 {
+		t.Fatalf("fleet-prod.json missing agy/anthropic/claude-opus-5.5 or 3 independent families: %+v", doc.Seats)
 	}
 	wantDefaults := map[string]string{}
 	wantSpaces := map[string]string{
@@ -3016,8 +3026,8 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 		rp := prodFleet["role_providers"].(map[string]any)
-		rp["spec_critic"] = []string{"devin", "codex"}
-		rp["spec_review"] = []string{"devin"}
+		rp["spec_critic"] = []string{"agy/claude-opus-5.5", "codex"}
+		rp["spec_review"] = []string{"agy/gemini-4-neon"}
 		modBytes, err := json.Marshal(prodFleet)
 		if err != nil {
 			t.Fatal(err)
@@ -3036,9 +3046,65 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(rendered), `spec_critic: ["devin", "codex"]`) ||
-			!strings.Contains(string(rendered), `spec_review: ["devin"]`) {
+		if !strings.Contains(string(rendered), `spec_critic: ["agy/claude-opus-5.5", "codex"]`) ||
+			!strings.Contains(string(rendered), `spec_review: ["agy/gemini-4-neon"]`) {
 			t.Fatalf("generated YAML missing optional spec_critic/spec_review role_providers:\n%s", rendered)
+		}
+		var m manifest
+		if err := readPolicy(outYAML, &m); err != nil {
+			t.Fatalf("readPolicy failed on generated fleet-spec-roles.yaml: %v", err)
+		}
+		for _, c := range m.Projects {
+			p := c.policy()
+			if !reflect.DeepEqual(p.RoleProviders["spec_critic"], []string{"agy/claude-opus-5.5", "codex"}) ||
+				!reflect.DeepEqual(p.RoleProviders["spec_review"], []string{"agy/gemini-4-neon"}) {
+				t.Fatalf("%s decoded optional spec role_providers = %+v", p.Project, p.RoleProviders)
+			}
+		}
+	})
+
+	t.Run("GenerateFleetRejectsUnknownRoleProviderSeatKeys", func(t *testing.T) {
+		t.Parallel()
+		prodFleetBytes, err := os.ReadFile(filepath.Join(cutoverDir, "fleet-prod.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name    string
+			role    string
+			entries any
+			wantSub string
+		}{
+			{"unknown-agy-seat", "worker", []string{"codex", "agy/unknown-model"}, "references unenrolled provider or seat agy/unknown-model"},
+			{"retired-devin-provider", "arbiter", []string{"devin"}, "references unenrolled provider or seat devin"},
+			{"retired-devin-seat", "arbiter", []string{"devin/claude-opus-5.5"}, "references unenrolled provider or seat devin/claude-opus-5.5"},
+			{"unenrolled-zen-seat", "arbiter", []string{"pi/deepseek-v4.1-flash-free"}, "references unenrolled provider or seat pi/deepseek-v4.1-flash-free"},
+			{"empty-seat-key", "critic", []string{""}, "references unenrolled provider or seat"},
+			{"non-list-role-providers", "worker", "codex", "role_providers[worker] must be a non-empty list"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fakeHome := t.TempDir()
+				var prodFleet map[string]any
+				if err := json.Unmarshal(prodFleetBytes, &prodFleet); err != nil {
+					t.Fatal(err)
+				}
+				rp := prodFleet["role_providers"].(map[string]any)
+				rp[tc.role] = tc.entries
+				modBytes, err := json.Marshal(prodFleet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				modPath := filepath.Join(fakeHome, "bad-role-providers.json")
+				if err := os.WriteFile(modPath, modBytes, 0600); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+					"--validate-only", "--input", modPath)
+				out, err := cmd.CombinedOutput()
+				if err == nil || !strings.Contains(string(out), tc.wantSub) {
+					t.Fatalf("expected fail-closed rejection containing %q, got err=%v out=%s", tc.wantSub, err, out)
+				}
+			})
 		}
 	})
 }
