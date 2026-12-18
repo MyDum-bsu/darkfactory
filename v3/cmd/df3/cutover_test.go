@@ -134,6 +134,14 @@ func TestCutoverPiCodexCompatCLI(t *testing.T) {
 			t.Errorf("missing=%t: wrong sibling error: %s", missing, got)
 		}
 	}
+	// Non-bwrap pi-codex must scrub PI_RUNNER_COMPAT_NAME before exec'ing PI_BIN so nested pi-runner calls stay unaffected.
+	fakePi := filepath.Join(t.TempDir(), "fake-pi")
+	if err := os.WriteFile(fakePi, []byte("#!/usr/bin/env bash\nprintf '%s\\n' \"${PI_RUNNER_COMPAT_NAME-UNSET}\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCutoverPi(t, "pi-codex", []string{"PI_BIN=" + fakePi}, 0, "--cwd", t.TempDir(), "--", "hi"); got != "UNSET" {
+		t.Errorf("non-bwrap pi-codex leaked PI_RUNNER_COMPAT_NAME=%q into PI_BIN", got)
+	}
 }
 
 func TestCutoverPiOAuthPrecedence(t *testing.T) {

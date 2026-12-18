@@ -21,6 +21,7 @@ else
   VERSION="df3-pi-runner 1.0.0"
   DEFAULT_MODEL="${PI_RUNNER_MODEL:-${PI_CODEX_MODEL:-openai/gpt-6.3-astra}}"
 fi
+unset PI_RUNNER_COMPAT_NAME
 MODEL="${DEFAULT_MODEL}"
 THINKING=""
 CWD_DIR=""
