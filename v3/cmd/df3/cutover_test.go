@@ -99,9 +99,9 @@ func TestCutoverPiCodexDryRunParity(t *testing.T) {
 func TestCutoverPiCodexCompatCLI(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ wrapper, compat, version string }{
-		{"pi-codex", "other", "df3-pi-codex 1.1.0"},
-		{"pi-runner", "pi-codex", "df3-pi-codex 1.1.0"},
-		{"pi-runner", "pi-codex ", "df3-pi-runner 1.0.0"},
+		{"pi-codex", "other", "df-pi-codex 1.2.0"},
+		{"pi-runner", "pi-codex", "df-pi-codex 1.2.0"},
+		{"pi-runner", "pi-codex ", "df-pi-runner 1.1.0"},
 	} {
 		if got := runCutoverPi(t, tc.wrapper, []string{"PI_RUNNER_COMPAT_NAME=" + tc.compat}, 0, "--version"); got != tc.version {
 			t.Errorf("%s compat=%q: version = %q, want %q", tc.wrapper, tc.compat, got, tc.version)
@@ -111,8 +111,34 @@ func TestCutoverPiCodexCompatCLI(t *testing.T) {
 		t.Errorf("incorrect legacy help: %s", help)
 	}
 	for _, args := range [][]string{{"--persistent"}, {"--sandbox", "bwrap-rw"}, {"--sandbox=bwrap-rw", "--sandbox=read-only"}, {"--mode=bad"}} {
-		if got := runCutoverPi(t, "pi-codex", nil, 2, append([]string{"--dry-run"}, args...)...); !strings.HasPrefix(got, "pi-codex: ") {
+		if got := runCutoverPi(t, "pi-codex", []string{"DF_BASE_SHA=" + strings.Repeat("a", 40)}, 2, append([]string{"--dry-run"}, args...)...); !strings.HasPrefix(got, "pi-codex: ") {
 			t.Errorf("%v: wrong error prefix: %s", args, got)
+		}
+	}
+	// Pre-launch proof conflict must fail closed exit 2 without leaking either secret for both wrappers.
+	const pA, pB = "cutover-proof-secret-A", "cutover-proof-secret-B"
+	for _, w := range []string{"pi-runner", "pi-codex"} {
+		got := runCutoverPi(t, w, []string{"DF_RUN_PROOF=" + pA, "DF3_RUN_PROOF=" + pB}, 2, "--sandbox", "bwrap-ro", "--cwd", t.TempDir(), "--dry-run", "--", "hi")
+		if strings.Contains(got, pA) || strings.Contains(got, pB) {
+			t.Errorf("%s leaked proof secret on conflict: %s", w, got)
+		}
+	}
+	// Dual passthrough on bwrap-ro dry-run from canonical-only or legacy-only env without exposing proof value.
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"canonical_only", []string{"DF_RUN_ID=df-r1", "DF_RUN_RECEIPT=/tmp/r1.sock", "DF_RUN_PROOF=" + pA}},
+		{"legacy_only", []string{"DF3_RUN_ID=df-r1", "DF3_RUN_RECEIPT=/tmp/r1.sock", "DF3_RUN_PROOF=" + pA}},
+	} {
+		got := runCutoverPi(t, "pi-runner", tc.env, 0, "--sandbox", "bwrap-ro", "--cwd", t.TempDir(), "--dry-run", "--", "hi")
+		for _, want := range []string{"--setenv DF_RUN_ID df-r1", "--setenv DF3_RUN_ID df-r1", "--setenv DF_RUN_RECEIPT /tmp/r1.sock", "--setenv DF3_RUN_RECEIPT /tmp/r1.sock"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s dry-run missing %q: %s", tc.name, want, got)
+			}
+		}
+		if strings.Contains(got, pA) || strings.Contains(got, "--setenv DF_RUN_PROOF") || strings.Contains(got, "--setenv DF3_RUN_PROOF") {
+			t.Errorf("%s dry-run exposed proof capability: %s", tc.name, got)
 		}
 	}
 	shim := readCutoverFile(t, filepath.Join("..", "..", "..", "ops", "bin", "pi-codex"))

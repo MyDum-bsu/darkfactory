@@ -40,11 +40,17 @@ func buildRealDFCBinary(t *testing.T) string {
 	return outBin
 }
 
-func TestPiRunnerBwrapRW(t *testing.T) {
+func requireBwrap(t *testing.T) string {
+	t.Helper()
 	bwrap, err := exec.LookPath("bwrap")
 	if err != nil {
-		t.Skip("bwrap not available in PATH")
+		t.Fatalf("bwrap not available in PATH (fail-closed under -tags=bwrap): %v", err)
 	}
+	return bwrap
+}
+
+func TestPiRunnerBwrapRW(t *testing.T) {
+	bwrap := requireBwrap(t)
 	wrapper := piRunnerWrapperPath(t)
 	dfcBin := buildRealDFCBinary(t)
 
@@ -203,8 +209,8 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 		for _, mode := range []string{"bwrap-ro", "bwrap-rw"} {
 			cmd := exec.CommandContext(t.Context(), wrapper, "--sandbox", mode, "--cwd", wtDir, "--dry-run", "--", "probe")
 			cmd.Dir = wtDir
-			cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + fakeHome, "PI_BIN=/usr/bin/true", "DF3_BASE_SHA=" + baseSHA,
-				"PYTHONPATH=" + wtDir, "DF3_RUN_PROOF=" + mA.key, "DF3_RUN_RECEIPT=" + sockA}
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + fakeHome, "PI_BIN=/usr/bin/true", "DF_BASE_SHA=" + baseSHA, "DF3_BASE_SHA=" + baseSHA,
+				"PYTHONPATH=" + wtDir, "DF_RUN_PROOF=" + mA.key, "DF3_RUN_PROOF=" + mA.key, "DF_RUN_RECEIPT=" + sockA, "DF3_RUN_RECEIPT=" + sockA}
 			out, err := cmd.CombinedOutput()
 			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 				t.Fatalf("%s imported worktree json.py on host: %v", mode, statErr)
@@ -212,7 +218,7 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 			if err != nil || !bytes.Contains(out, []byte("argv=")) {
 				t.Fatalf("%s dry run failed: %v", mode, err)
 			}
-			if bytes.Contains(out, []byte(mA.key)) || bytes.Contains(out, []byte("DF3_RUN_PROOF")) {
+			if bytes.Contains(out, []byte(mA.key)) || bytes.Contains(out, []byte("--setenv DF_RUN_PROOF")) || bytes.Contains(out, []byte("--setenv DF3_RUN_PROOF")) {
 				t.Fatalf("%s dry run exposed receipt capability", mode)
 			}
 		}
@@ -241,7 +247,9 @@ func TestPiRunnerBwrapRW(t *testing.T) {
 	fakePiCommitOnly := filepath.Join(rootDir, "fake-pi-commit-only")
 	commitOnlyScript := `#!/usr/bin/env bash
 set -euo pipefail
+[ "${DF_BASE_SHA:-}" = "` + baseSHA + `" ] || { echo "BAD DF_BASE_SHA=${DF_BASE_SHA:-}"; exit 11; }
 [ "${DF3_BASE_SHA:-}" = "` + baseSHA + `" ] || { echo "BAD DF3_BASE_SHA=${DF3_BASE_SHA:-}"; exit 11; }
+[ "${DF_CONFINED_GIT:-}" = "1" ] || { echo "MISSING DF_CONFINED_GIT"; exit 12; }
 [ "${DF3_CONFINED_GIT:-}" = "1" ] || { echo "MISSING DF3_CONFINED_GIT"; exit 12; }
 [ "${AGENT_CATALOG_ROOT:-}" = "` + catalogRoot + `" ] || { echo "BAD AGENT_CATALOG_ROOT=${AGENT_CATALOG_ROOT:-}"; exit 13; }
 [ -r "` + skillFile + `" ] || { echo "SKILL FILE NOT READABLE"; exit 14; }
@@ -302,9 +310,11 @@ set -euo pipefail
 
 # Assert env forwarding inside real bwrap-rw. The authenticated submit below
 # also checks the exact value without printing it or baking it into this script.
-[ -n "${DF3_RUN_PROOF:-}" ] && [ ! -e "$HOME/.receipt-env" ] || { echo "BAD RECEIPT STAGING"; exit 20; }
-[ "${DF3_BASE_SHA:-}" = "` + baseSHA + `" ] || { echo "BAD DF3_BASE_SHA=${DF3_BASE_SHA:-}"; exit 21; }
-[ "${DF3_CONFINED_GIT:-}" = "1" ] || { echo "MISSING DF3_CONFINED_GIT"; exit 22; }
+[ -n "${DF_RUN_PROOF:-}" ] && [ "${DF3_RUN_PROOF:-}" = "${DF_RUN_PROOF}" ] && [ ! -e "$HOME/.receipt-env" ] || { echo "BAD RECEIPT STAGING"; exit 20; }
+[ "${DF_BASE_SHA:-}" = "` + baseSHA + `" ] && [ "${DF3_BASE_SHA:-}" = "` + baseSHA + `" ] || { echo "BAD BASE_SHA"; exit 21; }
+[ "${DF_CONFINED_GIT:-}" = "1" ] && [ "${DF3_CONFINED_GIT:-}" = "1" ] || { echo "MISSING CONFINED_GIT"; exit 22; }
+[ "${DF_RUN_ID:-}" = "${DF3_RUN_ID:-}" ] && [ -n "${DF_RUN_ID:-}" ] || { echo "BAD RUN_ID"; exit 22; }
+[ "${DF_RUN_RECEIPT:-}" = "${DF3_RUN_RECEIPT:-}" ] && [ -n "${DF_RUN_RECEIPT:-}" ] || { echo "BAD RUN_RECEIPT"; exit 22; }
 [ "${AGENT_CATALOG_ROOT:-}" = "` + catalogRoot + `" ] || { echo "BAD AGENT_CATALOG_ROOT=${AGENT_CATALOG_ROOT:-}"; exit 23; }
 [ -r "` + skillFile + `" ] || { echo "AGENT_CATALOG_ROOT SKILL UNREADABLE"; exit 24; }
 
@@ -353,7 +363,7 @@ dfc submit --run "$DF3_RUN_ID" --sha "$NEW_SHA" --evidence "real bwrap-rw confin
 	if err := os.WriteFile(traceBin, []byte(`#!/bin/sh
 set -eu
 umask 077
-[ -z "${DF3_RUN_PROOF:-}" ] || exit 41
+[ -z "${DF_RUN_PROOF:-}" ] && [ -z "${DF3_RUN_PROOF:-}" ] || exit 41
 printf '%s\0' "$@" > "$TRACE_FILE"
 exec "$REAL_BWRAP" "$@"
 `), 0700); err != nil {
@@ -388,7 +398,7 @@ exec "$REAL_BWRAP" "$@"
 	if err != nil || !bytes.Contains(argv, []byte("--clearenv\x00")) {
 		t.Fatalf("missing bwrap argv capture: %v", err)
 	}
-	if bytes.Contains(argv, []byte(mA.key)) || bytes.Contains(argv, []byte("DF3_RUN_PROOF")) {
+	if bytes.Contains(argv, []byte(mA.key)) || bytes.Contains(argv, []byte("--setenv\x00DF_RUN_PROOF\x00")) || bytes.Contains(argv, []byte("--setenv\x00DF3_RUN_PROOF\x00")) {
 		t.Fatal("receipt capability exposed via bwrap argv")
 	}
 
@@ -425,6 +435,10 @@ exec "$REAL_BWRAP" "$@"
 	}
 	// Verify run B can independently submit via its own socket.
 	t.Chdir(wtDirB)
+	t.Setenv("DF_RUN_ID", "")
+	t.Setenv("DF_RUN_RECEIPT", "")
+	t.Setenv("DF_RUN_PROOF", "")
+	t.Setenv("DF_CONFINED_GIT", "")
 	t.Setenv("DF3_RUN_ID", jobB.ID)
 	t.Setenv("DF3_RUN_RECEIPT", sockB)
 	t.Setenv("DF3_RUN_PROOF", mB.key)
@@ -435,4 +449,534 @@ exec "$REAL_BWRAP" "$@"
 	if gotB := <-mB.accepted; gotB.Verdict != "DONE" || gotB.SHA != baseSHA {
 		t.Fatalf("unexpected mailbox B receipt: %+v", gotB)
 	}
+}
+
+func setupBwrapWorktreeFixture(t *testing.T) (rootDir, wtDir, baseSHA, fakeHome string) {
+	t.Helper()
+	var err error
+	rootDir, err = filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRepo := filepath.Join(rootDir, "repo")
+	if err := os.MkdirAll(mainRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "readme.txt"), []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "add", "readme.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(mainRepo, "commit", "-m", "base"); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err = Git(mainRepo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtDir = filepath.Join(rootDir, "wt")
+	if _, err := Git(mainRepo, "worktree", "add", wtDir, "-b", "df/T-bwrap"); err != nil {
+		t.Fatal(err)
+	}
+	fakeHome = filepath.Join(rootDir, "runner-home")
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".pi", "agent"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".pi", "agent", "settings.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return rootDir, wtDir, baseSHA, fakeHome
+}
+
+func TestPiRunnerBwrapDualProofHandoffAndConflicts(t *testing.T) {
+	bwrap := requireBwrap(t)
+	wrapper := piRunnerWrapperPath(t)
+	dfcBin := buildRealDFCBinary(t)
+	rootDir, wtDir, baseSHA, fakeHome := setupBwrapWorktreeFixture(t)
+
+	traceBin := filepath.Join(rootDir, "trace-bwrap")
+	if err := os.WriteFile(traceBin, []byte(`#!/bin/sh
+set -eu
+umask 077
+[ -z "${DF_RUN_PROOF:-}" ] && [ -z "${DF3_RUN_PROOF:-}" ] || exit 41
+printf '%s\0' "$@" > "$TRACE_FILE"
+exec "$REAL_BWRAP" "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	fakePi := filepath.Join(rootDir, "fake-pi-verdict")
+	piScript := `#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${PI_RAN_MARKER:-}" ]; then
+  touch "$PI_RAN_MARKER"
+fi
+[ ! -e "$HOME/.receipt-env" ] || { echo "RECEIPT_FILE_REMAINED"; exit 30; }
+[ -n "${DF_RUN_PROOF:-}" ] || { echo "MISSING_DF_RUN_PROOF"; exit 31; }
+[ "${DF3_RUN_PROOF:-}" = "${DF_RUN_PROOF}" ] || { echo "MISMATCH_RUN_PROOF"; exit 32; }
+[ -n "${DF_RUN_ID:-}" ] && [ "${DF3_RUN_ID:-}" = "${DF_RUN_ID}" ] || { echo "BAD_RUN_ID"; exit 33; }
+[ -n "${DF_RUN_RECEIPT:-}" ] && [ "${DF3_RUN_RECEIPT:-}" = "${DF_RUN_RECEIPT}" ] || { echo "BAD_RUN_RECEIPT"; exit 34; }
+[ "${DF_SPEC_REVIEW_OUT:-}" = "${DF3_SPEC_REVIEW_OUT:-}" ] || { echo "BAD_SR_OUT"; exit 35; }
+[ "${DF_SPEC_REVIEW_CASE:-}" = "${DF3_SPEC_REVIEW_CASE:-}" ] || { echo "BAD_SR_CASE"; exit 36; }
+dfc verdict --run "${DF_RUN_ID}" --verdict APPROVE
+echo "DUAL_PROOF_OK"
+`
+	if err := os.WriteFile(fakePi, []byte(piScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	openCriticMailbox := func(t *testing.T) (Job, *mailbox, string) {
+		t.Helper()
+		termRoot, err := os.MkdirTemp("", "dfproof-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(termRoot) })
+		j := Job{
+			ID:         "df-" + strings.ToLower(rand.Text()),
+			Task:       "T100",
+			Role:       "critic",
+			ReadOnly:   true,
+			Profile:    book.ProfileFeature,
+			Tree:       wtDir,
+			SHA:        baseSHA,
+			Main:       baseSHA,
+			BaseBranch: "main",
+			Branch:     "df/T-bwrap",
+			Seat:       Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+			Effort:     "high",
+		}
+		m, err := openMailbox(t.Context(), termRoot, filepath.Join(t.TempDir(), j.ID), ticket{Job: j, Nonce: rand.Text()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.stop)
+		return j, m, m.Addr().String()
+	}
+
+	for _, tc := range []struct {
+		name     string
+		buildEnv func(j Job, sock, proof string) []string
+	}{
+		{
+			name: "canonical_only_DF_env",
+			buildEnv: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID,
+					"DF_RUN_RECEIPT=" + sock,
+					"DF_RUN_PROOF=" + proof,
+					"DF_SPEC_REVIEW_OUT=/tmp/sr-canon.json",
+					"DF_SPEC_REVIEW_CASE=case-canon",
+				}
+			},
+		},
+		{
+			name: "legacy_only_DF3_env",
+			buildEnv: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF3_RUN_ID=" + j.ID,
+					"DF3_RUN_RECEIPT=" + sock,
+					"DF3_RUN_PROOF=" + proof,
+					"DF3_SPEC_REVIEW_OUT=/tmp/sr-legacy.json",
+					"DF3_SPEC_REVIEW_CASE=case-legacy",
+				}
+			},
+		},
+		{
+			name: "equal_DF_and_DF3_env",
+			buildEnv: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID, "DF3_RUN_ID=" + j.ID,
+					"DF_RUN_RECEIPT=" + sock, "DF3_RUN_RECEIPT=" + sock,
+					"DF_RUN_PROOF=" + proof, "DF3_RUN_PROOF=" + proof,
+					"DF_SPEC_REVIEW_OUT=/tmp/sr-eq.json", "DF3_SPEC_REVIEW_OUT=/tmp/sr-eq.json",
+					"DF_SPEC_REVIEW_CASE=case-eq", "DF3_SPEC_REVIEW_CASE=case-eq",
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, m, sock := openCriticMailbox(t)
+			tracePath := filepath.Join(t.TempDir(), "bwrap-argv")
+			cmd := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", "bwrap-ro",
+				"--cwd", wtDir,
+				"--model", "openai/gpt-6.3-astra",
+				"--", "review",
+			)
+			cmd.Env = append([]string{
+				"BWRAP_BIN=" + traceBin,
+				"TRACE_FILE=" + tracePath,
+				"REAL_BWRAP=" + bwrap,
+				"PATH=" + filepath.Dir(dfcBin) + ":/usr/local/bin:/usr/bin:/bin",
+				"HOME=" + fakeHome,
+				"PI_BIN=" + fakePi,
+			}, tc.buildEnv(j, sock, m.key)...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s failed: %v\n%s", tc.name, err, out)
+			}
+			if !strings.Contains(string(out), "DUAL_PROOF_OK") {
+				t.Fatalf("%s missing DUAL_PROOF_OK:\n%s", tc.name, out)
+			}
+			if bytes.Contains(out, []byte(m.key)) {
+				t.Fatalf("%s leaked proof secret in output", tc.name)
+			}
+			argv, err := os.ReadFile(tracePath)
+			if err != nil || !bytes.Contains(argv, []byte("--clearenv\x00")) {
+				t.Fatalf("%s missing bwrap argv capture: %v", tc.name, err)
+			}
+			if bytes.Contains(argv, []byte(m.key)) ||
+				bytes.Contains(argv, []byte("--setenv\x00DF_RUN_PROOF\x00")) ||
+				bytes.Contains(argv, []byte("--setenv\x00DF3_RUN_PROOF\x00")) {
+				t.Fatalf("%s exposed proof capability in bwrap argv", tc.name)
+			}
+			select {
+			case res := <-m.accepted:
+				if res.ID != j.ID || res.Verdict != "APPROVE" {
+					t.Fatalf("%s unexpected receipt: %+v", tc.name, res)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s timed out waiting for mailbox acceptance", tc.name)
+			}
+		})
+	}
+
+	const leakProofCanon = "secret-proof-canonical-7741"
+	const leakProofLegacy = "secret-proof-legacy-8852"
+	for _, tc := range []struct {
+		name    string
+		sandbox string
+		extra   func(j Job, sock, proof string) []string
+	}{
+		{
+			name:    "conflict_run_proof",
+			sandbox: "bwrap-ro",
+			extra: func(j Job, sock, _ string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID,
+					"DF_RUN_RECEIPT=" + sock,
+					"DF_RUN_PROOF=" + leakProofCanon,
+					"DF3_RUN_PROOF=" + leakProofLegacy,
+				}
+			},
+		},
+		{
+			name:    "conflict_run_id",
+			sandbox: "bwrap-ro",
+			extra: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID,
+					"DF3_RUN_ID=df3-mismatched-run",
+					"DF_RUN_RECEIPT=" + sock,
+					"DF_RUN_PROOF=" + proof,
+				}
+			},
+		},
+		{
+			name:    "conflict_run_receipt",
+			sandbox: "bwrap-ro",
+			extra: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID,
+					"DF_RUN_RECEIPT=" + sock,
+					"DF3_RUN_RECEIPT=/tmp/other-receipt.sock",
+					"DF_RUN_PROOF=" + proof,
+				}
+			},
+		},
+		{
+			name:    "conflict_base_sha_bwrap_rw",
+			sandbox: "bwrap-rw",
+			extra: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID,
+					"DF_RUN_RECEIPT=" + sock,
+					"DF_RUN_PROOF=" + proof,
+					"DF_BASE_SHA=" + baseSHA,
+					"DF3_BASE_SHA=" + strings.Repeat("b", 40),
+				}
+			},
+		},
+		{
+			name:    "conflict_base_branch_bwrap_rw",
+			sandbox: "bwrap-rw",
+			extra: func(j Job, sock, proof string) []string {
+				return []string{
+					"DF_RUN_ID=" + j.ID,
+					"DF_RUN_RECEIPT=" + sock,
+					"DF_RUN_PROOF=" + proof,
+					"DF_BASE_SHA=" + baseSHA,
+					"DF_BASE_BRANCH=main",
+					"DF3_BASE_BRANCH=release/other",
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, m, sock := openCriticMailbox(t)
+			tracePath := filepath.Join(t.TempDir(), "bwrap-argv")
+			cmd := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", tc.sandbox,
+				"--cwd", wtDir,
+				"--model", "openai/gpt-6.3-astra",
+				"--", "review",
+			)
+			cmd.Env = append([]string{
+				"BWRAP_BIN=" + traceBin,
+				"TRACE_FILE=" + tracePath,
+				"REAL_BWRAP=" + bwrap,
+				"PATH=" + filepath.Dir(dfcBin) + ":/usr/local/bin:/usr/bin:/bin",
+				"HOME=" + fakeHome,
+				"PI_BIN=" + fakePi,
+			}, tc.extra(j, sock, m.key)...)
+			out, err := cmd.CombinedOutput()
+			if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 {
+				t.Fatalf("%s expected exit 2, got err=%v out=%s", tc.name, err, out)
+			}
+			for _, secret := range []string{leakProofCanon, leakProofLegacy, m.key} {
+				if bytes.Contains(out, []byte(secret)) {
+					t.Fatalf("%s leaked proof secret in output:\n%s", tc.name, out)
+				}
+			}
+			if _, statErr := os.Stat(tracePath); !os.IsNotExist(statErr) {
+				t.Fatalf("%s invoked bwrap despite pre-launch env conflict", tc.name)
+			}
+			select {
+			case res := <-m.accepted:
+				t.Fatalf("%s mailbox unexpectedly accepted verdict: %+v", tc.name, res)
+			default:
+			}
+		})
+	}
+}
+
+func TestPiRunnerBwrapConfigDFBindIsolation(t *testing.T) {
+	requireBwrap(t)
+	wrapper := piRunnerWrapperPath(t)
+	rootDir, wtDir, _, fakeHome := setupBwrapWorktreeFixture(t)
+
+	// External directory tree completely OUTSIDE runner HOME so --rw-bind-out passes
+	// existence/0700/ownership and HOME/.config checks and specifically hits the
+	// */.config/df* and */.config/df3* isolation guards.
+	externalRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(externalRoot, fakeHome) {
+		t.Fatalf("externalRoot %q unexpectedly inside fakeHome %q", externalRoot, fakeHome)
+	}
+
+	mustMkdir0700 := func(parts ...string) string {
+		p := filepath.Join(parts...)
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	cfgDFRoot := mustMkdir0700(externalRoot, ".config", "df")
+	cfgDFOut := mustMkdir0700(externalRoot, ".config", "df", "out")
+	cfgDF3Root := mustMkdir0700(externalRoot, ".config", "df3")
+	cfgDF3Out := mustMkdir0700(externalRoot, ".config", "df3", "out")
+	safeSiblingOut := mustMkdir0700(externalRoot, ".config", "safe-sibling", "out")
+
+	cfgDFFile := filepath.Join(cfgDFRoot, "fleet.yaml")
+	cfgDF3File := filepath.Join(cfgDF3Root, "fleet.yaml")
+	if err := os.WriteFile(cfgDFFile, []byte("secret: df\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgDF3File, []byte("secret: df3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked parent directories pointing into .config/df and .config/df3 (the file
+	// itself is a regular file, not a symlink, exercising resolved-parent rejection).
+	linkDFParent := filepath.Join(externalRoot, "alias-df")
+	linkDF3Parent := filepath.Join(externalRoot, "alias-df3")
+	if err := os.Symlink(cfgDFRoot, linkDFParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cfgDF3Root, linkDF3Parent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Raw path under .config/df whose parent dir is a symlink to an outside dir (proves RAW path rejection too).
+	outsideSafeDir := mustMkdir0700(externalRoot, "outside-safe")
+	outsideNote := filepath.Join(outsideSafeDir, "note.txt")
+	if err := os.WriteFile(outsideNote, []byte("outside\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rawCfgParent := mustMkdir0700(externalRoot, "raw-check", ".config")
+	rawDFLink := filepath.Join(rawCfgParent, "df")
+	if err := os.Symlink(outsideSafeDir, rawDFLink); err != nil {
+		t.Fatal(err)
+	}
+	rawDF3Link := filepath.Join(rawCfgParent, "df3")
+	if err := os.Symlink(outsideSafeDir, rawDF3Link); err != nil {
+		t.Fatal(err)
+	}
+
+	// Safe staged transcript snapshot outside .config/df* for positive --ro-bind-extra control.
+	stageSnapDir := mustMkdir0700(externalRoot, "df-sr-stage")
+	snapFile := filepath.Join(stageSnapDir, "transcript.md")
+	const snapBody = "# Staged Transcript Snapshot\nverified-ok\n"
+	if err := os.WriteFile(snapFile, []byte(snapBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	noopPi := filepath.Join(rootDir, "noop-pi")
+	if err := os.WriteFile(noopPi, []byte("#!/usr/bin/env bash\necho SHOULD_NOT_RUN\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Writable --rw-bind-out negative tests (valid owned 0700 dirs outside runner HOME).
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{"rw_reject_config_df_out", cfgDFOut},
+		{"rw_reject_config_df_root", cfgDFRoot},
+		{"rw_reject_config_df3_out", cfgDF3Out},
+		{"rw_reject_config_df3_root", cfgDF3Root},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", "bwrap-ro",
+				"--cwd", wtDir,
+				"--rw-bind-out", tc.dir,
+				"--", "review",
+			)
+			cmd.Env = []string{
+				"PATH=/usr/local/bin:/usr/bin:/bin",
+				"HOME=" + fakeHome,
+				"PI_BIN=" + noopPi,
+			}
+			out, err := cmd.CombinedOutput()
+			if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 {
+				t.Fatalf("%s expected exit 2, got err=%v out=%s", tc.name, err, out)
+			}
+			if !strings.Contains(string(out), "refuses sensitive directory path") {
+				t.Fatalf("%s expected sensitive-directory guard error, got:\n%s", tc.name, out)
+			}
+			if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+				t.Fatalf("%s ran PI_BIN unexpectedly", tc.name)
+			}
+		})
+	}
+
+	// 2. Positive --rw-bind-out control: safe sibling 0700 dir outside .config/df* works in real bwrap-ro.
+	t.Run("rw_allow_safe_sibling_0700_control", func(t *testing.T) {
+		writePi := filepath.Join(rootDir, "write-out-pi")
+		verdictFile := filepath.Join(safeSiblingOut, "verdict.json")
+		script := `#!/usr/bin/env bash
+set -euo pipefail
+printf '{"status":"pass"}\n' > "` + verdictFile + `"
+echo "RW_CONTROL_OK"
+`
+		if err := os.WriteFile(writePi, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--rw-bind-out", safeSiblingOut,
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"HOME=" + fakeHome,
+			"PI_BIN=" + writePi,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "RW_CONTROL_OK") {
+			t.Fatalf("safe sibling --rw-bind-out failed: err=%v\n%s", err, out)
+		}
+		got, err := os.ReadFile(verdictFile)
+		if err != nil || strings.TrimSpace(string(got)) != `{"status":"pass"}` {
+			t.Fatalf("verdictFile read mismatch: err=%v got=%q", err, got)
+		}
+	})
+
+	// 3. Read-only --ro-bind-extra negative tests (regular files & resolved symlink parents under .config/df and .config/df3).
+	for _, tc := range []struct {
+		name string
+		file string
+	}{
+		{"ro_reject_regular_file_config_df", cfgDFFile},
+		{"ro_reject_regular_file_config_df3", cfgDF3File},
+		{"ro_reject_resolved_parent_config_df", filepath.Join(linkDFParent, "fleet.yaml")},
+		{"ro_reject_resolved_parent_config_df3", filepath.Join(linkDF3Parent, "fleet.yaml")},
+		{"ro_reject_raw_config_df_symlink_parent_outside", filepath.Join(rawDFLink, "note.txt")},
+		{"ro_reject_raw_config_df3_symlink_parent_outside", filepath.Join(rawDF3Link, "note.txt")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), wrapper,
+				"--sandbox", "bwrap-ro",
+				"--cwd", wtDir,
+				"--ro-bind-extra", tc.file,
+				"--", "review",
+			)
+			cmd.Env = []string{
+				"PATH=/usr/local/bin:/usr/bin:/bin",
+				"HOME=" + fakeHome,
+				"PI_BIN=" + noopPi,
+			}
+			out, err := cmd.CombinedOutput()
+			if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 {
+				t.Fatalf("%s expected exit 2, got err=%v out=%s", tc.name, err, out)
+			}
+			if !strings.Contains(string(out), "forbids Darkfactory config path") {
+				t.Fatalf("%s expected Darkfactory config guard error, got:\n%s", tc.name, out)
+			}
+			if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+				t.Fatalf("%s ran PI_BIN unexpectedly", tc.name)
+			}
+		})
+	}
+
+	// 4. Positive --ro-bind-extra control: staged transcript snapshot readable and EROFS on write inside real bwrap-ro.
+	t.Run("ro_allow_staged_transcript_snapshot", func(t *testing.T) {
+		readPi := filepath.Join(rootDir, "read-snap-pi")
+		pyScript := "#!/usr/bin/env python3\n" +
+			"import errno, sys\n" +
+			"p = " + `"` + snapFile + `"` + "\n" +
+			"with open(p) as f:\n" +
+			"    data = f.read()\n" +
+			"if 'verified-ok' not in data:\n" +
+			"    sys.exit(f'unexpected snapshot content: {data!r}')\n" +
+			"try:\n" +
+			"    with open(p, 'a') as f:\n" +
+			"        f.write('mutated')\n" +
+			"    sys.exit('FAIL: snapshot was writable')\n" +
+			"except OSError as e:\n" +
+			"    if e.errno != errno.EROFS:\n" +
+			"        sys.exit(f'FAIL: expected EROFS, got {e}')\n" +
+			"print('RO_SNAPSHOT_OK')\n"
+		if err := os.WriteFile(readPi, []byte(pyScript), 0755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), wrapper,
+			"--sandbox", "bwrap-ro",
+			"--cwd", wtDir,
+			"--ro-bind-extra", snapFile,
+			"--", "review",
+		)
+		cmd.Env = []string{
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"HOME=" + fakeHome,
+			"PI_BIN=" + readPi,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "RO_SNAPSHOT_OK") {
+			t.Fatalf("staged transcript snapshot --ro-bind-extra failed: err=%v\n%s", err, out)
+		}
+	})
 }

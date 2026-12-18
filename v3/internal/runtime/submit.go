@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/strict"
@@ -192,10 +193,22 @@ func confinedGit(ctx context.Context, dir string, args ...string) (string, error
 	return strings.TrimSuffix(out.String(), "\n"), nil
 }
 
+func envCompatStrict(primary, legacy string) (string, bool) {
+	pv := os.Getenv(primary)
+	lv := os.Getenv(legacy)
+	if pv != "" && lv != "" && subtle.ConstantTimeCompare([]byte(pv), []byte(lv)) != 1 {
+		return "", false
+	}
+	if pv != "" {
+		return pv, true
+	}
+	return lv, true
+}
+
 func buildConfinedBundle(ctx context.Context, dir string) ([]byte, error) {
-	baseSHA := os.Getenv("DF3_BASE_SHA")
-	if !objectID.MatchString(baseSHA) {
-		return nil, fault.New("CONFINED_BASE_MISSING", "Confined Git submission requires a valid 40-hex DF3_BASE_SHA")
+	baseSHA, ok := envCompatStrict("DF_BASE_SHA", "DF3_BASE_SHA")
+	if !ok || !objectID.MatchString(baseSHA) {
+		return nil, fault.New("CONFINED_BASE_MISSING", "Confined Git submission requires a valid 40-hex DF_BASE_SHA")
 	}
 	headSHA, err := confinedGit(ctx, dir, "rev-parse", "HEAD")
 	if err != nil || !objectID.MatchString(headSHA) {
@@ -232,10 +245,12 @@ func buildConfinedBundle(ctx context.Context, dir string) ([]byte, error) {
 }
 
 func Send(ctx context.Context, v Submission, w io.Writer) error {
-	socket := os.Getenv("DF3_RUN_RECEIPT")
-	key := os.Getenv("DF3_RUN_PROOF")
-	if !filepath.IsAbs(socket) || v.Run == "" || v.Run != os.Getenv("DF3_RUN_ID") || key == "" {
-		return fault.New("RUN_ENV", "Use the assigned --run ID and keep DF3_RUN_ID, DF3_RUN_RECEIPT and DF3_RUN_PROOF in the original terminal environment")
+	socket, sockOK := envCompatStrict("DF_RUN_RECEIPT", "DF3_RUN_RECEIPT")
+	key, keyOK := envCompatStrict("DF_RUN_PROOF", "DF3_RUN_PROOF")
+	runID, runOK := envCompatStrict("DF_RUN_ID", "DF3_RUN_ID")
+	confinedGit, confinedOK := envCompatStrict("DF_CONFINED_GIT", "DF3_CONFINED_GIT")
+	if !sockOK || !keyOK || !runOK || !confinedOK || !filepath.IsAbs(socket) || v.Run == "" || v.Run != runID || key == "" {
+		return fault.New("RUN_ENV", "Use the assigned --run ID and keep DF_RUN_ID, DF_RUN_RECEIPT and DF_RUN_PROOF in the original terminal environment")
 	}
 	if len(v.Bundle) > MaxConfinedBundleBytes {
 		return fault.New("BUNDLE_TOO_LARGE", "Confined Git bundle exceeds 1 MiB limit")
@@ -247,7 +262,7 @@ func Send(ctx context.Context, v Submission, w io.Writer) error {
 	v.Dir = dir
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	if v.Command == "submit" && os.Getenv("DF3_CONFINED_GIT") == "1" && len(v.Bundle) == 0 {
+	if v.Command == "submit" && confinedGit == "1" && len(v.Bundle) == 0 {
 		bundle, err := buildConfinedBundle(ctx, v.Dir)
 		if err != nil {
 			return err

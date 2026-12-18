@@ -1283,15 +1283,22 @@ func TestPiRunnerWrapperScriptContract(t *testing.T) {
 	}
 	workDir := t.TempDir()
 
-	// 1. --version reports df3-pi-runner.
+	// 1. --version reports df-pi-runner 1.1.0.
 	verOut, err := exec.CommandContext(t.Context(), wrapper, "--version").CombinedOutput()
-	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(verOut)), "df3-pi-runner ") {
+	if err != nil || strings.TrimSpace(string(verOut)) != "df-pi-runner 1.1.0" {
 		t.Fatalf("unexpected --version: err=%v out=%s", err, verOut)
+	}
+
+	baseEnv := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + t.TempDir(),
+		"PI_BIN=" + fakePi,
+		"BWRAP_BIN=/bin/true",
 	}
 
 	// 2. --persistent forwards --persistent (omits --no-session) and preserves explicit non-OpenAI <family>/<model>.
 	cmd := exec.CommandContext(t.Context(), wrapper, "--model", "google/gemini-4-neon", "--persistent", "--thinking", "high", "--cwd", workDir, "--", "run task")
-	cmd.Env = append(os.Environ(), "PI_BIN="+fakePi)
+	cmd.Env = baseEnv
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("pi-runner --persistent failed: %v\n%s", err, out)
@@ -1307,6 +1314,7 @@ func TestPiRunnerWrapperScriptContract(t *testing.T) {
 	}
 
 	// 3. Reject --persistent combined with read-only or bwrap-ro, and reject --read-only with bwrap-rw.
+	validSHA := strings.Repeat("a", 40)
 	for _, badArgs := range [][]string{
 		{"--persistent", "--read-only", "--dry-run", "--", "hi"},
 		{"--persistent", "--sandbox", "read-only", "--dry-run", "--", "hi"},
@@ -1314,18 +1322,57 @@ func TestPiRunnerWrapperScriptContract(t *testing.T) {
 		{"--read-only", "--sandbox", "bwrap-rw", "--cwd", workDir, "--dry-run", "--", "hi"},
 	} {
 		c := exec.CommandContext(t.Context(), wrapper, badArgs...)
-		c.Env = append(os.Environ(), "PI_BIN="+fakePi, "DF3_BASE_SHA="+strings.Repeat("a", 40))
+		c.Env = append(slices.Clone(baseEnv), "DF_BASE_SHA="+validSHA)
 		if bOut, err := c.CombinedOutput(); err == nil {
 			t.Errorf("expected fail-closed exit for %v, got success:\n%s", badArgs, bOut)
 		}
 	}
 
-	// 4. Reject --sandbox bwrap-rw when DF3_BASE_SHA is missing or invalid (exit 2).
+	// 4. Reject --sandbox bwrap-rw when DF_BASE_SHA/DF3_BASE_SHA is missing or invalid (exit 2),
+	//    and accept canonical-only, legacy-only, or equal valid 40-hex SHAs.
 	for _, badSHA := range []string{"", "short", strings.Repeat("z", 40)} {
 		c := exec.CommandContext(t.Context(), wrapper, "--sandbox", "bwrap-rw", "--cwd", workDir, "--dry-run", "--", "hi")
-		c.Env = append(os.Environ(), "PI_BIN="+fakePi, "DF3_BASE_SHA="+badSHA)
-		if bOut, err := c.CombinedOutput(); err == nil || !strings.Contains(string(bOut), "DF3_BASE_SHA") {
-			t.Errorf("DF3_BASE_SHA=%q expected fail-closed rejection, got err=%v out=%s", badSHA, err, bOut)
+		c.Env = append(slices.Clone(baseEnv), "DF_BASE_SHA="+badSHA)
+		bOut, err := c.CombinedOutput()
+		if err == nil || c.ProcessState == nil || c.ProcessState.ExitCode() != 2 || !strings.Contains(string(bOut), "DF_BASE_SHA") {
+			t.Errorf("DF_BASE_SHA=%q expected exit 2 mentioning DF_BASE_SHA, got err=%v out=%s", badSHA, err, bOut)
+		}
+	}
+	for _, envPair := range [][]string{
+		{"DF_BASE_SHA=" + validSHA},
+		{"DF3_BASE_SHA=" + validSHA},
+		{"DF_BASE_SHA=" + validSHA, "DF3_BASE_SHA=" + validSHA},
+	} {
+		c := exec.CommandContext(t.Context(), wrapper, "--sandbox", "bwrap-rw", "--cwd", workDir, "--dry-run", "--", "hi")
+		c.Env = append(slices.Clone(baseEnv), envPair...)
+		if bOut, err := c.CombinedOutput(); err != nil || !strings.Contains(string(bOut), "DF_BASE_SHA") || !strings.Contains(string(bOut), "DF3_BASE_SHA") {
+			t.Errorf("bwrap-rw dry-run %v failed dual BASE_SHA export: err=%v out=%s", envPair, err, bOut)
+		}
+	}
+
+	// 5. Reject conflicting DF_*/DF3_* env pairs pre-launch with exit 2 and ZERO secret leakage.
+	const secretCanon = "proof-secret-canon-999"
+	const secretLegacy = "proof-secret-legacy-888"
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"proof", []string{"DF_RUN_PROOF=" + secretCanon, "DF3_RUN_PROOF=" + secretLegacy}},
+		{"run_id", []string{"DF_RUN_ID=df-1", "DF3_RUN_ID=df3-2"}},
+		{"run_receipt", []string{"DF_RUN_RECEIPT=/tmp/a.sock", "DF3_RUN_RECEIPT=/tmp/b.sock"}},
+		{"base_sha", []string{"DF_BASE_SHA=" + validSHA, "DF3_BASE_SHA=" + strings.Repeat("b", 40)}},
+		{"base_branch", []string{"DF_BASE_BRANCH=main", "DF3_BASE_BRANCH=release/1"}},
+		{"spec_review_out", []string{"DF_SPEC_REVIEW_OUT=/tmp/a.json", "DF3_SPEC_REVIEW_OUT=/tmp/b.json"}},
+		{"spec_review_case", []string{"DF_SPEC_REVIEW_CASE=case-a", "DF3_SPEC_REVIEW_CASE=case-b"}},
+	} {
+		c := exec.CommandContext(t.Context(), wrapper, "--sandbox", "bwrap-ro", "--cwd", workDir, "--dry-run", "--", "hi")
+		c.Env = append(slices.Clone(baseEnv), tc.env...)
+		bOut, err := c.CombinedOutput()
+		if err == nil || c.ProcessState == nil || c.ProcessState.ExitCode() != 2 {
+			t.Errorf("conflict %s: expected exit 2, got err=%v out=%s", tc.name, err, bOut)
+		}
+		if strings.Contains(string(bOut), secretCanon) || strings.Contains(string(bOut), secretLegacy) {
+			t.Errorf("conflict %s leaked proof secret in output: %s", tc.name, bOut)
 		}
 	}
 }

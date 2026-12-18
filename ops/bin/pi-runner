@@ -12,13 +12,13 @@ if [ "${PI_RUNNER_COMPAT_NAME:-}" = "pi-codex" ]; then
   PROG_NAME="pi-codex"
   STAGE_PREFIX="pi-codex-stage"
   COMPAT_LEGACY=1
-  VERSION="df3-pi-codex 1.1.0"
+  VERSION="df-pi-codex 1.2.0"
   DEFAULT_MODEL="${PI_CODEX_MODEL:-openai/gpt-6.3-astra}"
 else
   PROG_NAME="pi-runner"
   STAGE_PREFIX="pi-runner-stage"
   COMPAT_LEGACY=0
-  VERSION="df3-pi-runner 1.0.0"
+  VERSION="df-pi-runner 1.1.0"
   DEFAULT_MODEL="${PI_RUNNER_MODEL:-${PI_CODEX_MODEL:-openai/gpt-6.3-astra}}"
 fi
 unset PI_RUNNER_COMPAT_NAME
@@ -408,6 +408,45 @@ if [ "${RW_BIND_OUT_SET}" -eq 1 ] && [ "${SANDBOX_MODE}" != "bwrap-ro" ]; then
   exit 2
 fi
 
+resolve_compat_env() {
+  local primary="$1"
+  local legacy="$2"
+  local out_var="$3"
+  local pv="${!primary:-}"
+  local lv="${!legacy:-}"
+  if [ -n "${pv}" ] && [ -n "${lv}" ] && [ "${pv}" != "${lv}" ]; then
+    echo "${PROG_NAME}: conflicting ${primary} and ${legacy} environment variables" >&2
+    exit 2
+  fi
+  if [ -n "${pv}" ]; then
+    printf -v "${out_var}" '%s' "${pv}"
+  else
+    printf -v "${out_var}" '%s' "${lv}"
+  fi
+}
+
+RUN_PROOF=""
+RUN_ID=""
+RUN_RECEIPT=""
+RUN_BASE_SHA=""
+RUN_BASE_BRANCH=""
+SPEC_REVIEW_OUT=""
+SPEC_REVIEW_CASE=""
+RUN_CONFINED_GIT=""
+
+resolve_compat_env DF_RUN_PROOF DF3_RUN_PROOF RUN_PROOF
+if [[ "${RUN_PROOF}" == *$'\n'* || "${RUN_PROOF}" == *$'\r'* ]]; then
+  echo "${PROG_NAME}: invalid DF_RUN_PROOF value" >&2
+  exit 2
+fi
+resolve_compat_env DF_RUN_ID DF3_RUN_ID RUN_ID
+resolve_compat_env DF_RUN_RECEIPT DF3_RUN_RECEIPT RUN_RECEIPT
+resolve_compat_env DF_BASE_SHA DF3_BASE_SHA RUN_BASE_SHA
+resolve_compat_env DF_BASE_BRANCH DF3_BASE_BRANCH RUN_BASE_BRANCH
+resolve_compat_env DF_SPEC_REVIEW_OUT DF3_SPEC_REVIEW_OUT SPEC_REVIEW_OUT
+resolve_compat_env DF_SPEC_REVIEW_CASE DF3_SPEC_REVIEW_CASE SPEC_REVIEW_CASE
+resolve_compat_env DF_CONFINED_GIT DF3_CONFINED_GIT RUN_CONFINED_GIT
+
 if [ "${SANDBOX_MODE}" != "bwrap-ro" ] && [ "${SANDBOX_MODE}" != "bwrap-rw" ]; then
   build_pi_cmd "${PI_EXE}" "${AGENT_DIR}"
   if [ "${DRY_RUN}" -eq 1 ]; then
@@ -429,7 +468,7 @@ fi
 
 # Keep the receipt capability out of host helpers and bwrap's environment.
 # Only the inner launcher restores it, from a private fd (never argv).
-export -n DF3_RUN_PROOF
+export -n DF_RUN_PROOF DF3_RUN_PROOF
 
 # 1. Require explicit absolute --cwd <dir>, rejecting /, $HOME, and non-directories.
 if [ -z "${CWD_DIR}" ]; then
@@ -454,10 +493,10 @@ if [ "${CWD_REAL}" = "/" ] || [ -n "${HOME_REAL}" -a "${CWD_REAL}" = "${HOME_REA
   exit 2
 fi
 
-# 1b. Under bwrap-rw, REQUIRE valid 40-hex DF3_BASE_SHA (fail closed exit 2 if missing/invalid).
+# 1b. Under bwrap-rw, REQUIRE valid 40-hex DF_BASE_SHA (or compat DF3_BASE_SHA; fail closed exit 2 if missing/invalid).
 if [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
-  if ! ( LC_ALL=C; [[ "${DF3_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] ); then
-    echo "${PROG_NAME}: --sandbox bwrap-rw requires valid 40-hex DF3_BASE_SHA" >&2
+  if ! ( LC_ALL=C; [[ "${RUN_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] ); then
+    echo "${PROG_NAME}: --sandbox bwrap-rw requires valid 40-hex DF_BASE_SHA" >&2
     exit 2
   fi
 fi
@@ -531,6 +570,10 @@ validate_ro_bind_extra() {
     fi
     if [[ "${lc_p}" == */.ssh/* || "${lc_p}" == */.ssh ]]; then
       echo "${PROG_NAME}: --ro-bind-extra forbids .ssh path: '${raw}'" >&2
+      exit 2
+    fi
+    if [[ "${lc_p}" == */.config/df || "${lc_p}" == */.config/df/* || "${lc_p}" == */.config/df3 || "${lc_p}" == */.config/df3/* ]]; then
+      echo "${PROG_NAME}: --ro-bind-extra forbids Darkfactory config path: '${raw}'" >&2
       exit 2
     fi
     if [[ "${lc_b}" == *.env || "${lc_b}" == ".env" || "${lc_b}" == .env.* ]]; then
@@ -614,7 +657,7 @@ validate_rw_bind_out() {
   fi
   local _sys_forbid
   for _sys_forbid in /etc /usr /bin /lib /lib64 /sbin /proc /sys /dev /boot /root \
-    /tmp/sandbox-home /tmp/pi-agent /tmp/pi-agent-ro /tmp/go-cache /tmp/go-modcache /tmp/go-tmp /tmp/df3-git-objects; do
+    /tmp/sandbox-home /tmp/pi-agent /tmp/pi-agent-ro /tmp/go-cache /tmp/go-modcache /tmp/go-tmp /tmp/df-git-objects /tmp/df3-git-objects; do
     if paths_overlap "${out_real}" "${_sys_forbid}"; then
       echo "${PROG_NAME}: --rw-bind-out refuses protected system/sandbox path '${_sys_forbid}': '${out_real}'" >&2
       exit 2
@@ -633,15 +676,19 @@ validate_rw_bind_out() {
       fi
     done
   done
-  local lc_out="${out_real,,}"
-  if [[ "${lc_out}" == */.ssh || "${lc_out}" == */.ssh/* || \
-        "${lc_out}" == */.config/df3 || "${lc_out}" == */.config/df3/* || \
-        "${lc_out}" == */.codex || "${lc_out}" == */.codex/* || \
-        "${lc_out}" == */.pi || "${lc_out}" == */.pi/* || \
-        "${lc_out}" == */.gemini || "${lc_out}" == */.gemini/* ]]; then
-    echo "${PROG_NAME}: --rw-bind-out refuses sensitive directory path: '${out_real}'" >&2
-    exit 2
-  fi
+  local _cand lc_out
+  for _cand in "${raw}" "${raw_norm}" "${out_real}"; do
+    lc_out="${_cand,,}"
+    if [[ "${lc_out}" == */.ssh || "${lc_out}" == */.ssh/* || \
+          "${lc_out}" == */.config/df || "${lc_out}" == */.config/df/* || \
+          "${lc_out}" == */.config/df3 || "${lc_out}" == */.config/df3/* || \
+          "${lc_out}" == */.codex || "${lc_out}" == */.codex/* || \
+          "${lc_out}" == */.pi || "${lc_out}" == */.pi/* || \
+          "${lc_out}" == */.gemini || "${lc_out}" == */.gemini/* ]]; then
+      echo "${PROG_NAME}: --rw-bind-out refuses sensitive directory path: '${out_real}'" >&2
+      exit 2
+    fi
+  done
   if [ "${#VALIDATED_EXTRAS[@]}" -gt 0 ]; then
     local _ex _ex_real
     for _ex in "${VALIDATED_EXTRAS[@]}"; do
@@ -672,19 +719,19 @@ if [ "${RW_BIND_OUT_SET}" -eq 1 ]; then
   validate_rw_bind_out "${RW_BIND_OUT}"
 fi
 
-# 4. Validate DF3_RUN_RECEIPT when set (must be an absolute Unix socket path).
+# 4. Validate DF_RUN_RECEIPT (or compat DF3_RUN_RECEIPT) when set (must be an absolute Unix socket path).
 RECEIPT_SOCKET=""
-if [ -n "${DF3_RUN_RECEIPT:-}" ]; then
-  if [[ "${DF3_RUN_RECEIPT}" != /* ]]; then
-    echo "${PROG_NAME}: DF3_RUN_RECEIPT must be an absolute Unix socket path" >&2
+if [ -n "${RUN_RECEIPT}" ]; then
+  if [[ "${RUN_RECEIPT}" != /* ]]; then
+    echo "${PROG_NAME}: DF_RUN_RECEIPT must be an absolute Unix socket path" >&2
     exit 2
   fi
-  if [ "${DRY_RUN}" -eq 0 ] && [ ! -S "${DF3_RUN_RECEIPT}" ]; then
-    echo "${PROG_NAME}: DF3_RUN_RECEIPT is not a Unix socket: ${DF3_RUN_RECEIPT}" >&2
+  if [ "${DRY_RUN}" -eq 0 ] && [ ! -S "${RUN_RECEIPT}" ]; then
+    echo "${PROG_NAME}: DF_RUN_RECEIPT is not a Unix socket: ${RUN_RECEIPT}" >&2
     exit 2
   fi
-  if [ -S "${DF3_RUN_RECEIPT}" ] || [ "${DRY_RUN}" -eq 1 ]; then
-    RECEIPT_SOCKET="${DF3_RUN_RECEIPT}"
+  if [ -S "${RUN_RECEIPT}" ] || [ "${DRY_RUN}" -eq 1 ]; then
+    RECEIPT_SOCKET="${RUN_RECEIPT}"
   fi
 fi
 
@@ -1544,12 +1591,12 @@ seed_ref_from_common() {
 # The controller names the actual base, which need not be main, master, or
 # the branch currently checked out in the host's primary worktree.
 seed_worktree_refs() {
-  local common="$1" branch="$2" base="${DF3_BASE_BRANCH:-}" head=""
+  local common="$1" branch="$2" base="${RUN_BASE_BRANCH}" head=""
   if [ -n "${branch}" ]; then
     seed_ref_from_common "${common}" "${STAGE_REFS}" "refs/heads/${branch}"
   fi
   # Standalone invocations without a controller may use the primary HEAD.
-  if [ -z "${DF3_BASE_BRANCH+x}" ] && [ -f "${common}/HEAD" ]; then
+  if [ -z "${DF_BASE_BRANCH+x}" ] && [ -z "${DF3_BASE_BRANCH+x}" ] && [ -f "${common}/HEAD" ]; then
     IFS= read -r head < "${common}/HEAD" || true
     if [[ "${head}" == ref:\ refs/heads/* ]]; then
       base="${head#ref: refs/heads/}"
@@ -1898,7 +1945,7 @@ if [ -n "${OUT_DIR_REAL}" ]; then
   BWRAP_CMD+=(--bind "${OUT_DIR_REAL}" "${OUT_DIR_REAL}")
 fi
 
-# Bind ONLY the exact DF3_RUN_RECEIPT Unix socket when set — NEVER bind parent terminalroot directory!
+# Bind ONLY the exact DF_RUN_RECEIPT Unix socket when set — NEVER bind parent terminalroot directory!
 if [ -n "${RECEIPT_SOCKET}" ]; then
   BWRAP_CMD+=(--bind "${RECEIPT_SOCKET}" "${RECEIPT_SOCKET}")
 fi
@@ -1923,7 +1970,22 @@ BWRAP_CMD+=(
   --setenv TERM "${TERM:-xterm-256color}"
 )
 
-for _pass_var in DF3_RUN_ID DF3_RUN_RECEIPT DF3_SPEC_REVIEW_OUT DF3_SPEC_REVIEW_CASE LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
+pass_compat_env() {
+  local primary="$1"
+  local legacy="$2"
+  local val="$3"
+  if [ -n "${!primary+x}" ] || [ -n "${!legacy+x}" ]; then
+    BWRAP_CMD+=(--setenv "${primary}" "${val}" --setenv "${legacy}" "${val}")
+  fi
+}
+
+pass_compat_env DF_RUN_ID DF3_RUN_ID "${RUN_ID}"
+pass_compat_env DF_RUN_RECEIPT DF3_RUN_RECEIPT "${RUN_RECEIPT}"
+pass_compat_env DF_BASE_BRANCH DF3_BASE_BRANCH "${RUN_BASE_BRANCH}"
+pass_compat_env DF_SPEC_REVIEW_OUT DF3_SPEC_REVIEW_OUT "${SPEC_REVIEW_OUT}"
+pass_compat_env DF_SPEC_REVIEW_CASE DF3_SPEC_REVIEW_CASE "${SPEC_REVIEW_CASE}"
+
+for _pass_var in LANG LC_ALL SSL_CERT_FILE NODE_EXTRA_CA_CERTS; do
   if [ -n "${!_pass_var+x}" ]; then
     BWRAP_CMD+=(--setenv "${_pass_var}" "${!_pass_var}")
   fi
@@ -1935,7 +1997,8 @@ fi
 
 if [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
   BWRAP_CMD+=(
-    --setenv DF3_BASE_SHA "${DF3_BASE_SHA}"
+    --setenv DF_BASE_SHA "${RUN_BASE_SHA}"
+    --setenv DF3_BASE_SHA "${RUN_BASE_SHA}"
     --setenv GIT_AUTHOR_NAME "${GIT_AUTHOR_NAME:-Factory}"
     --setenv GIT_COMMITTER_NAME "${GIT_COMMITTER_NAME:-Factory}"
     --setenv GIT_AUTHOR_EMAIL "${GIT_AUTHOR_EMAIL:-factory@localhost}"
@@ -1943,6 +2006,7 @@ if [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
   )
   if [ "${CONFINED_GIT_ACTIVE}" -eq 1 ]; then
     BWRAP_CMD+=(
+      --setenv DF_CONFINED_GIT 1
       --setenv DF3_CONFINED_GIT 1
       --setenv GIT_OBJECT_DIRECTORY /tmp/df3-git-objects
       --setenv GIT_ALTERNATE_OBJECT_DIRECTORIES "${CONFINED_ALT_OBJS}"
@@ -2004,7 +2068,12 @@ BWRAP_CMD+=(
       cp /tmp/pi-agent-ro/extensions/compaction-guard.ts /tmp/pi-agent/extensions/compaction-guard.ts
       chmod 0600 /tmp/pi-agent/extensions/compaction-guard.ts
     fi
-    if [ -n "$receipt" ]; then export "$receipt"; fi
+    if [ -n "$receipt" ]; then
+      DF_RUN_PROOF="$receipt"
+      DF3_RUN_PROOF="$receipt"
+      export DF_RUN_PROOF DF3_RUN_PROOF
+    fi
+    unset receipt
     exec "$@"'
   _
   "${CMD[@]}"
@@ -2021,9 +2090,10 @@ fi
 # Run bwrap as a child (preserving stdin/TTY via fd 3) so EXIT/INT/TERM traps
 # always clean up STAGE_DIR on both normal exit and SIGTERM/SIGINT.
 exec 3<&0
-# FD 4 carries a single data record, not shell code. bwrap consumes it into
-# the 0600 tmpfs file; the inner shell removes that file before starting Pi.
-"${BWRAP_CMD[@]}" <&3 4<<<"${DF3_RUN_PROOF:+DF3_RUN_PROOF=${DF3_RUN_PROOF}}" &
+# FD 4 carries only the raw proof value, not shell code. bwrap consumes it into
+# the 0600 tmpfs file; the inner shell removes that file and restores both
+# DF_RUN_PROOF and DF3_RUN_PROOF before starting Pi.
+"${BWRAP_CMD[@]}" <&3 4<<<"${RUN_PROOF}" &
 CHILD_PID=$!
 exec 3<&-
 _rc=0

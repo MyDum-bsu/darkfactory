@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -584,6 +585,11 @@ func TestGatewayScopeParityInteractiveAndBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer os.Chdir(origDir)
+		t.Setenv("DF_RUN_ID", "")
+		t.Setenv("DF_RUN_RECEIPT", "")
+		t.Setenv("DF_RUN_PROOF", "")
+		t.Setenv("DF_CONFINED_GIT", "")
+		t.Setenv("DF3_CONFINED_GIT", "")
 		t.Setenv("DF3_RUN_ID", j.ID)
 		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
 		t.Setenv("DF3_RUN_PROOF", m.key)
@@ -903,6 +909,11 @@ func TestSpecCriticBatchAndContextDelivery(t *testing.T) {
 		defer mb.stop()
 
 		t.Chdir(j.Tree)
+		t.Setenv("DF_RUN_ID", "")
+		t.Setenv("DF_RUN_RECEIPT", "")
+		t.Setenv("DF_RUN_PROOF", "")
+		t.Setenv("DF_CONFINED_GIT", "")
+		t.Setenv("DF3_CONFINED_GIT", "")
 		t.Setenv("DF3_RUN_ID", j.ID)
 		t.Setenv("DF3_RUN_RECEIPT", mb.Addr().String())
 		t.Setenv("DF3_RUN_PROOF", mb.key)
@@ -2030,6 +2041,193 @@ exit 0
 		}
 		if hasArgSeq(cmdNoArt.Args, "--setenv", "DF_ARTIFACTS", "/artifacts") || hasArgSeq(cmdNoArt.Args, "--setenv", "DF3_ARTIFACTS", "/artifacts") {
 			t.Fatalf("sandbox(no artifacts) unexpectedly exported ARTIFACTS env: %v", cmdNoArt.Args)
+		}
+	})
+}
+
+func TestSubmitEnvCompatStrict(t *testing.T) {
+	t.Run("helper_matrix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			primary string
+			legacy  string
+			want    string
+			wantOK  bool
+		}{
+			{"both_empty", "", "", "", true},
+			{"canonical_only", "canon", "", "canon", true},
+			{"legacy_only", "", "leg", "leg", true},
+			{"both_equal", "same", "same", "same", true},
+			{"divergent", "canon-secret", "legacy-secret", "", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("DF_TEST_COMPAT", tc.primary)
+				t.Setenv("DF3_TEST_COMPAT", tc.legacy)
+				got, ok := envCompatStrict("DF_TEST_COMPAT", "DF3_TEST_COMPAT")
+				if ok != tc.wantOK || got != tc.want {
+					t.Fatalf("envCompatStrict(%q, %q) = (%q, %v), want (%q, %v)", tc.primary, tc.legacy, got, ok, tc.want, tc.wantOK)
+				}
+			})
+		}
+	})
+
+	clearSubmitEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"DF_RUN_ID", "DF3_RUN_ID",
+			"DF_RUN_RECEIPT", "DF3_RUN_RECEIPT",
+			"DF_RUN_PROOF", "DF3_RUN_PROOF",
+			"DF_BASE_SHA", "DF3_BASE_SHA",
+			"DF_CONFINED_GIT", "DF3_CONFINED_GIT",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("send_and_confined_bundle_compat_and_conflicts", func(t *testing.T) {
+		g, j := cliJob(t, Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, "worker")
+		j.Scope = []string{"file.txt"}
+		j.ScopeMode = "strict"
+		m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), ticket{Job: j, Nonce: rand.Text()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.stop()
+		t.Chdir(j.Tree)
+
+		// 1. Canonical-only DF_* succeeds.
+		clearSubmitEnv(t)
+		t.Setenv("DF_RUN_ID", j.ID)
+		t.Setenv("DF_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF_RUN_PROOF", m.key)
+		var buf bytes.Buffer
+		if err := Send(t.Context(), Submission{Command: "context", Run: j.ID}, &buf); err != nil {
+			t.Fatalf("canonical-only Send(context) failed: %v", err)
+		}
+
+		// 2. Legacy-only DF3_* succeeds.
+		clearSubmitEnv(t)
+		t.Setenv("DF3_RUN_ID", j.ID)
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		buf.Reset()
+		if err := Send(t.Context(), Submission{Command: "context", Run: j.ID}, &buf); err != nil {
+			t.Fatalf("legacy-only Send(context) failed: %v", err)
+		}
+
+		// 3. Equal DF_* and DF3_* succeeds.
+		clearSubmitEnv(t)
+		t.Setenv("DF_RUN_ID", j.ID)
+		t.Setenv("DF3_RUN_ID", j.ID)
+		t.Setenv("DF_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF3_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF_RUN_PROOF", m.key)
+		t.Setenv("DF3_RUN_PROOF", m.key)
+		t.Setenv("DF_CONFINED_GIT", "0")
+		t.Setenv("DF3_CONFINED_GIT", "0")
+		buf.Reset()
+		if err := Send(t.Context(), Submission{Command: "context", Run: j.ID}, &buf); err != nil {
+			t.Fatalf("equal DF_*/DF3_* Send(context) failed: %v", err)
+		}
+
+		// 4. Divergent RUN_ID, RUN_RECEIPT, RUN_PROOF, CONFINED_GIT fail closed RUN_ENV with 0 secret leak.
+		const secretA = "proof-secret-canonical-alpha"
+		const secretB = "proof-secret-legacy-beta"
+		for _, tc := range []struct {
+			name string
+			env  map[string]string
+		}{
+			{
+				name: "divergent_run_id",
+				env: map[string]string{
+					"DF_RUN_ID": j.ID, "DF3_RUN_ID": "df3-other-id",
+					"DF_RUN_RECEIPT": m.Addr().String(), "DF_RUN_PROOF": m.key,
+				},
+			},
+			{
+				name: "divergent_run_receipt",
+				env: map[string]string{
+					"DF_RUN_ID":      j.ID,
+					"DF_RUN_RECEIPT": m.Addr().String(), "DF3_RUN_RECEIPT": "/tmp/other.sock",
+					"DF_RUN_PROOF": m.key,
+				},
+			},
+			{
+				name: "divergent_run_proof",
+				env: map[string]string{
+					"DF_RUN_ID": j.ID, "DF_RUN_RECEIPT": m.Addr().String(),
+					"DF_RUN_PROOF": secretA, "DF3_RUN_PROOF": secretB,
+				},
+			},
+			{
+				name: "divergent_confined_git",
+				env: map[string]string{
+					"DF_RUN_ID": j.ID, "DF_RUN_RECEIPT": m.Addr().String(), "DF_RUN_PROOF": m.key,
+					"DF_CONFINED_GIT": "1", "DF3_CONFINED_GIT": "0",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearSubmitEnv(t)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				err := Send(t.Context(), Submission{Command: "context", Run: j.ID}, io.Discard)
+				if err == nil || !strings.Contains(err.Error(), "RUN_ENV") {
+					t.Fatalf("%s: expected RUN_ENV, got %v", tc.name, err)
+				}
+				if strings.Contains(err.Error(), secretA) || strings.Contains(err.Error(), secretB) || strings.Contains(err.Error(), m.key) {
+					t.Fatalf("%s: leaked proof secret in error: %v", tc.name, err)
+				}
+			})
+		}
+
+		// 5. Confined bundle: divergent DF_BASE_SHA / DF3_BASE_SHA fails closed CONFINED_BASE_MISSING;
+		//    canonical-only DF_CONFINED_GIT=1 + DF_BASE_SHA succeeds in building the bundle.
+		if err := os.WriteFile(filepath.Join(j.Tree, "file.txt"), []byte("change\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(j.Tree, "add", "file.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(j.Tree, "commit", "-m", "confined test commit"); err != nil {
+			t.Fatal(err)
+		}
+		headSHA, err := Git(j.Tree, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		clearSubmitEnv(t)
+		t.Setenv("DF_RUN_ID", j.ID)
+		t.Setenv("DF_RUN_RECEIPT", m.Addr().String())
+		t.Setenv("DF_RUN_PROOF", m.key)
+		t.Setenv("DF_CONFINED_GIT", "1")
+		t.Setenv("DF_BASE_SHA", j.SHA)
+		t.Setenv("DF3_BASE_SHA", headSHA)
+		err = Send(t.Context(), Submission{Command: "submit", Run: j.ID, SHA: headSHA, Evidence: "conflict base"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "CONFINED_BASE_MISSING") {
+			t.Fatalf("divergent BASE_SHA expected CONFINED_BASE_MISSING, got %v", err)
+		}
+
+		clearSubmitEnv(t)
+		t.Setenv("DF_BASE_SHA", j.SHA)
+		bundle, err := buildConfinedBundle(t.Context(), j.Tree)
+		if err != nil || len(bundle) == 0 {
+			t.Fatalf("canonical-only buildConfinedBundle failed: len=%d err=%v", len(bundle), err)
+		}
+		clearSubmitEnv(t)
+		t.Setenv("DF3_BASE_SHA", j.SHA)
+		bundleLegacy, err := buildConfinedBundle(t.Context(), j.Tree)
+		if err != nil || len(bundleLegacy) == 0 {
+			t.Fatalf("legacy-only buildConfinedBundle failed: len=%d err=%v", len(bundleLegacy), err)
+		}
+		clearSubmitEnv(t)
+		t.Setenv("DF_BASE_SHA", j.SHA)
+		t.Setenv("DF3_BASE_SHA", j.SHA)
+		bundleEqual, err := buildConfinedBundle(t.Context(), j.Tree)
+		if err != nil || len(bundleEqual) == 0 {
+			t.Fatalf("equal buildConfinedBundle failed: len=%d err=%v", len(bundleEqual), err)
 		}
 	})
 }
