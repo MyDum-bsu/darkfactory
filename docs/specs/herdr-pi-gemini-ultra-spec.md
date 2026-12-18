@@ -39,6 +39,7 @@ Daytime Execution Directive (Owner `2026-12-18`, Book Decision `D7`): Execute cl
     - A message counts as rate-limit exhaustion **ONLY** when explicit rate-limit evidence is present: `msg.errorMessage` (string) matches `/\b429\b|RESOURCE_EXHAUSTED|quota.?exceeded|rate[- ]?limit/i` (NEVER `stopReason === "error"` alone, so unrelated network timeouts or OAuth errors NEVER falsely claim `429 Exhausted`!).
     - Track `last429AtMs` (for valid timestamps `<= nowMs + MAX_CLOCK_SKEW_MS`) and `lastSuccessAtMs` (for `msg.stopReason !== "error"` with positive token usage).
     - Emit `"429 Exhausted"` **IFF** `last429AtMs !== null && (nowMs - last429AtMs) <= RATE_LIMIT_WINDOW_MS && (lastSuccessAtMs === null || last429AtMs > lastSuccessAtMs)`; else `"OK"`.
+    - Also emit `rateLimitUntilMs`: `last429AtMs + RATE_LIMIT_WINDOW_MS` when `rateLimitState === "429 Exhausted"`, else `null` (so the renderer can expire a 429 badge deterministically even during a failed-poll streak).
 - **Output Schema (strictly NO `remPct`, NO `usedPct`, NO secrets):**
   ```json
   {
@@ -51,6 +52,7 @@ Daytime Execution Directive (Owner `2026-12-18`, Book Decision `D7`): Execute cl
     "pilotEndIso": "2027-01-09T00:00:00Z",
     "daysLeft": 22,
     "rateLimitState": "OK",
+    "rateLimitUntilMs": null,
     "today": { "requests": 0, "input": 0, "cacheRead": 0, "output": 0, "byModel": {} },
     "pilot": { "requests": 0, "input": 0, "cacheRead": 0, "output": 0, "byModel": {} }
   }
@@ -72,7 +74,7 @@ Daytime Execution Directive (Owner `2026-12-18`, Book Decision `D7`): Execute cl
         - When `state.lastGoodCodex === null`: `setShared("df.codexFallback", null)`.
     - When `incomingHub` is non-null, and `codex` is missing or fails `isRenderableCodexProvider`:
       - Compute normalized error status: if `codex` had `status === "ok"` (but empty/malformed windows!), normalize failure status to `"invalid_windows"` (NEVER leave `"ok"` with empty windows at tick 3 — closes `PIGU-R1-03`!); if `codex` was missing, `"missing"`; otherwise `String(codex.status || "error")`.
-      - If `!state.lastGoodCodex`: if `codex` existed with `status === "ok"` and invalid windows, normalize it to `status: "invalid_windows"`, else return `incomingHub` unchanged.
+      - If `!state.lastGoodCodex` (cold-start with no cached valid sample): ALWAYS sanitize any non-renderable `codex` entry (whether `status === "ok"` or any error status, including `windows: [null]` or malformed window objects) by setting `windows: []` (and normalizing `status === "ok"` to `"invalid_windows"`, preserving other error statuses), so malformed `windows` NEVER reach `factory-map/main.js` before the first good sample (`PIGU-R1-03` closed!). If `codex` was absent altogether, return `incomingHub` unchanged.
       - If `state.lastGoodCodex` exists: increment `state.codexFailStreak += 1`:
         - Streak `1..2`: replace/append `codex` in a shallow-cloned `incomingHub.quotas.providers` with `{ ...state.lastGoodCodex, windows: clone, stale: true, staleTicks: streak, lastError: normErr }` and clear `df.codexFallback = null`.
         - Streak `>= 3`: replace/append `codex` in `incomingHub.quotas.providers` with `{ id: "codex", label: state.lastGoodCodex.label || "Codex Pro", status: normErr, stale: false, staleTicks: streak, windows: [] }` and clear `df.codexFallback = null`.
@@ -84,11 +86,18 @@ Daytime Execution Directive (Owner `2026-12-18`, Book Decision `D7`): Execute cl
   - Read `const codexFallback = shared("df.codexFallback");`. When `providers` is empty (hub timed out) and `codexFallback` is present, render the `Codex Pro` fallback card (`stale` on ticks 1–2, `error` on tick 3+) instead of hiding Codex completely!
   - In `cardHeader(pr)`, when `pr.status === "ok" && pr.stale === true`, render a subtle `c.accent` pill `stale ${pr.staleTicks}/2` beside the title while keeping cached percentage tiles visible.
 - **Validated & Freshness-Bounded `Pi · Gemini Ultra` Polling (`PIGU-R1-06`, `PIGU-R1-07` closed):**
-  - Export / implement strict validator `normalizePiGeminiUltra(raw, nowMs)` validating required fields: `raw?.id === "pi-gemini-ultra"`, `Number.isFinite(raw.collectedAtMs)`, valid `raw.oauth` (`status` in `connected|expired|disconnected`, `hasRefresh` bool), finite `daysLeft >= 0`, `rateLimitState` in `OK|429 Exhausted`, and valid numeric `today` & `pilot` metric objects (`requests`, `input`, `cacheRead`, `output`, `byModel`). Reject malformed/partial JSON cleanly (returning `null`).
-  - Freshness bound (`PI_ULTRA_STALE_MS = 120_000`, `PI_ULTRA_EXPIRE_MS = 10 * 60_000`):
+  - Export / implement strict validator `normalizePiGeminiUltra(raw, nowMs)` validating required fields:
+    - `raw?.id === "pi-gemini-ultra"`, finite `raw.collectedAtMs` strictly bounded against future clock skew (`raw.collectedAtMs <= nowMs + 60_000` — reject any far-future timestamp so a skewed sample can NEVER stay permanently fresh during an outage!),
+    - valid `raw.oauth` (`status` in `connected|expired|disconnected`, `hasRefresh` bool; when `status === "connected"`, REQUIRE finite `expiresAtMs` — reject missing/non-finite `expiresAtMs`!),
+    - finite `daysLeft >= 0`, `rateLimitState` in `OK|429 Exhausted` with `rateLimitUntilMs` finite when `"429 Exhausted"` (else `null`),
+    - valid numeric `today` & `pilot` metric objects (`requests`, `input`, `cacheRead`, `output`, `byModel`). Reject malformed/partial JSON cleanly (returning `null`).
+  - Freshness & Expiry Enforcement on **EVERY render** (including during failed polls and across both fresh and stale bands, `PI_ULTRA_STALE_MS = 120_000`, `PI_ULTRA_EXPIRE_MS = 10 * 60_000`):
     - Independent non-blocking `cx.spawn` poll every `30_000` ms calling `exec("node", ["__DF_WORKER_HOME__/.local/bin/pi-gemini-ultra-telemetry.mjs"], { on: "cloud-worker", timeout: 10000 })`.
-    - When `nowMs - data.collectedAtMs > PI_ULTRA_EXPIRE_MS` (prolonged worker outage >10m): suppress stale `OAuth connected` / `429 Exhausted` values and render an honest `"telemetry stale / unavailable"` notice!
-    - When `PI_ULTRA_STALE_MS < nowMs - data.collectedAtMs <= PI_ULTRA_EXPIRE_MS`: mark card `"stale"` honestly (and if `oauth.expiresAtMs !== null && oauth.expiresAtMs <= nowMs`, never display `"connected"` past expiry — downgrade display to `"expired"`!).
+    - On every render, compute `ageMs = nowMs - data.collectedAtMs`:
+      - If `ageMs > PI_ULTRA_EXPIRE_MS` (>10m prolonged outage) or `ageMs < -60_000`: suppress stale `OAuth connected` / `429 Exhausted` values and render an honest `"telemetry stale / unavailable"` notice!
+      - Always evaluate OAuth expiry against `nowMs` regardless of whether `ageMs` is fresh or stale: if `data.oauth.status === "connected" && data.oauth.expiresAtMs <= nowMs`, ALWAYS downgrade displayed OAuth status to `"expired"`!
+      - Always evaluate 429 deadline against `nowMs` regardless of whether `ageMs` is fresh or stale: if `data.rateLimitState === "429 Exhausted" && (data.rateLimitUntilMs === null || data.rateLimitUntilMs <= nowMs)`, suppress the expired `"429 Exhausted"` claim (display `"OK"` when fresh, or `"stale"` without `"429 Exhausted"` when in stale band)!
+      - When `PI_ULTRA_STALE_MS < ageMs <= PI_ULTRA_EXPIRE_MS`: display the honest `"stale"` indicator alongside the expiry-checked state.
 - **`Pi · Gemini Ultra` card rendering (`renderPiGeminiUltraCard`):**
   - Render beside untouched `OpenCode Go` (`h_flex().gap(8)` row when both exist; full-width when alone), excluding `id === "pi-gemini-ultra"` from generic percentage tiles.
   - Strictly **0 `%` characters and 0 percentage progress bars**: displays `Pi · Gemini Ultra`, `OK` / `429 Exhausted` pill, `OAuth <status> · <daysLeft>d left · Jan 9 '27`, `Today` & `Pilot` tiles (`reqs` + `in / cache / out`), and per-model compact breakdown (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`).
@@ -107,8 +116,8 @@ Daytime Execution Directive (Owner `2026-12-18`, Book Decision `D7`): Execute cl
      `node --check ops/herdr/pi-gemini-ultra-telemetry.mjs && node --check ops/herdr/app/mods/df-status/main.js && node --check ops/herdr/app/mods/factory-map/main.js`
   2. `node --test ops/herdr/*.test.mjs` passes 100% covering:
      - `collectPiGeminiUltra`: connected/expired/disconnected OAuth + 0 token leakage, `daysLeft` to `2027-01-09`, `today` vs `pilot` capped at `pilotEndMs` + `observedStartIso`, unrelated error (`stopReason: "error"` without 429) stays `OK`, genuine `429`/`RESOURCE_EXHAUSTED` -> `429 Exhausted`, 15m expiry, newer success recovery, future-timestamp rejection, symlink skip, 0 `remPct`/`usedPct`.
-     - `df-status` Codex SWR: hub timeout ticks 1/2/3 (`df.codexFallback` stale -> error while `df.telemetry`/`df.roles` remain fail-closed `null`), missing `codex`, `status: "ok"` with empty/malformed windows normalized to `invalid_windows` at tick 3, and immediate recovery on `ok`.
-     - `factory-map`: untouched `OpenCode Go`, `Pi · Gemini Ultra` card beside it with 0 `%`, stale/expired `collectedAtMs` suppression + past-expiry OAuth downgrade, and stale/error `Codex Pro` rendering.
+     - `df-status` Codex SWR: cold-start malformed sample (`windows: [null]` with no prior cache -> normalized `windows: []` so `factory-map` renders cleanly without throwing, then recovers on valid sample), hub timeout ticks 1/2/3 (`df.codexFallback` stale -> error while `df.telemetry`/`df.roles` remain fail-closed `null`), missing `codex`, `status: "ok"` with empty/malformed windows normalized to `invalid_windows` at tick 3, and immediate recovery on `ok`.
+     - `factory-map`: untouched `OpenCode Go`, `Pi · Gemini Ultra` card beside it with 0 `%`, far-future `collectedAtMs` rejection, missing-`expiresAtMs` `connected` OAuth rejection, failed-poll OAuth expiry downgrade & `rateLimitUntilMs` 429 deadline expiry across both fresh and stale bands, >10m outage suppression, and recovery, plus cold-start malformed/stale/error `Codex Pro` rendering.
   3. `cd v3 && go vet ./... && go test -race -count=1 ./...` passes (Docker L1).
   4. `dfc hygiene-check --repo . --range <base>..HEAD --json` returns `0 hits`.
 - **Post-Proof Worker Install & Smoke (`PIGU-R1-06`, `D-118`):**
