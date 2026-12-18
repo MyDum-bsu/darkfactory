@@ -1,14 +1,27 @@
 {
-  "plan_id": "wave2-rebrand-phase1-v2",
+  "plan_id": "wave2-rebrand-phase1-v3",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Deliver Wave 2-R Phase 1 across 10 strictly serialized D-103 tickets (<=4 primary files each): consistent fail-closed DF_*/DF3_* env & credential compat, verified transition-safe darkfactory l1_cmd, private FD 4 dual-proof handoff & RO/RW /.config/df* isolation in pi-runner, df/T* branches (including release recovery) & df-* run IDs, unified complete hash-matched review bundle continuity across df-live/df3-live, Control Room browser credential migration & lockfile/docker smoke rebrand, and Herdr single-active-Book panel + deployer rebrand.",
+  "outcome": "Deliver Wave 2-R Phase 1 across 14 strictly serialized single-subsystem D-103 tickets (<=4 primary files each, priority 1): race-free book.OpenExisting + --existing-only, fail-closed DF_*/DF3_* env & credential compat across CLI/telemetry/checks/runtime/Herdr, verified transition-safe darkfactory l1_cmd, private FD 4 dual-proof handoff & RO/RW /.config/df* isolation in pi-runner, df/T* branches (including release recovery) & df-* runs, unified hash-matched review bundle continuity across df-live/df3-live, Control Room browser credential migration & lockfile/docker-smoke rebrand, and Herdr single-active-Book panel + deployer rebrand.",
   "spec_path": "docs/specs/wave2-rebrand-phase1-spec.md",
   "tickets": [
     {
       "id_ref": "W2R-P1-01",
-      "title": "W2R-P1-01: Add fail-closed DF_*/DF3_* env and credential compat across cmd/df3",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-01): (1) Add fail-closed envCompatStrict in v3/cmd/df3/main.go rejecting divergent DF_*/DF3_* pairs without exposing secret values for DF_OWNER_KEY, DF_MINI_ORIGIN, DF_PUBLIC_ORIGIN, DF_TAILSCALE_OWNER, DF_METER_KEYS_FILE, and reject per-machine conflicts between DF_MACHINE_KEYS and DF3_MACHINE_KEYS (METER_KEYS), plus df-demo- temp prefix; (2) Update v3/cmd/df3/decide.go run-env guard for DF_RUN_ID/DF3_RUN_ID/DF_RUN_RECEIPT/DF3_RUN_RECEIPT, serve.env loader for DF_OWNER_KEY and/or DF3_OWNER_KEY (failing closed OWNER_AUTH on duplicate or divergent values), and key-file prefix stripping; (3) Update v3/cmd/df3/meter.go and v3/cmd/df3/internal/agent/entry.go (accepting agent/df-agent/df3-agent, fail-closed DF_*/DF3_* conflict checks); (4) Add unit tests in decide_test.go, serve_test.go, and meter_test.go covering canonical-only, legacy-only, equal, and divergent pairs with 0 secret leakage; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... passes with 0 hygiene hits.",
+      "title": "W2R-P1-01: Add race-free book.OpenExisting (mode=rw, no MkdirAll/O_CREATE)",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-01): (1) Export OpenExisting(path string) (*Book, error) in v3/internal/book/book.go verifying existing 0700 parent dir and 0600 regular file via Lstat, opening O_RDWR without O_CREATE and SQLite URI mode=rw, and verifying book_events table exists (never creating dirs or files); (2) Add unit tests in v3/internal/book/events_test.go proving non-creation on missing dir/file/pre-open disappearance and rejection of uninitialized files; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/book/book.go",
+        "v3/internal/book/events_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-02",
+      "title": "W2R-P1-02: Add fail-closed DF_*/DF3_* env compat and --existing-only across cmd/df3",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-02): (1) Add fail-closed envCompatStrict in v3/cmd/df3/main.go for DF_OWNER_KEY, DF_MINI_ORIGIN, DF_PUBLIC_ORIGIN, DF_TAILSCALE_OWNER, DF_METER_KEYS_FILE, merge disjoint DF_MACHINE_KEYS/DF3_MACHINE_KEYS maps failing closed METER_KEYS on per-machine conflicts (0 secret leak), add --existing-only on request and status calling book.OpenExisting, and use df-demo-; (2) Update v3/cmd/df3/decide.go run-env guard (DF_*/DF3_*), serve.env DF_OWNER_KEY/DF3_OWNER_KEY conflict checks, and key-file prefix stripping; (3) Update v3/cmd/df3/meter.go and v3/cmd/df3/internal/agent/entry.go (agent/df-agent/df3-agent, fail-closed DF_*/DF3_* checks); (4) Add tests in decide_test.go, serve_test.go, meter_test.go (canonical-only, legacy-only, equal, divergent, --existing-only non-creation, 0 secret leak); (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/cmd/df3/main.go",
         "v3/cmd/df3/decide.go",
@@ -18,35 +31,66 @@
         "v3/cmd/df3/serve_test.go",
         "v3/cmd/df3/meter_test.go"
       ],
+      "deps": [
+        "W2R-P1-01"
+      ],
       "priority": 1,
       "stack": "go",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-02",
-      "title": "W2R-P1-02: Add fail-closed DF_* compat in telemetry/keys and engine/checks plus verified transition-safe l1_cmd",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-02): (1) Support DF_MACHINE_KEYS/DF3_MACHINE_KEYS and DF_MACHINE_KEY/DF3_MACHINE_KEY in v3/internal/telemetry/keys.go, failing closed METER_KEYS on conflicting per-machine secrets without exposing values; (2) Parse DF_PREVIEW= and DF3_PREVIEW= in v3/internal/engine/checks.go (failing closed L3_OUTPUT on conflicting URLs); (3) Update darkfactory l1_cmd in v3/ops/cutover/fleet-prod.json to select v3 or dfc and exit 2 when neither exists; (4) Add tests in guards_test.go, checks_test.go, and cutover_test.go rendering real fleet YAML via generate-fleet.sh (--registry, pinned image, --output) and executing the rendered l1_cmd selector on v3-only, dfc-only, and neither-exists fixtures; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/telemetry/... ./internal/engine/... ./cmd/df3/... passes with 0 hygiene hits.",
+      "id_ref": "W2R-P1-03",
+      "title": "W2R-P1-03: Add fail-closed DF_*/DF3_* machine key compatibility in internal/telemetry/keys.go",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-03): (1) Support DF_MACHINE_KEYS/DF3_MACHINE_KEYS and DF_MACHINE_KEY/DF3_MACHINE_KEY in v3/internal/telemetry/keys.go, merging disjoint machines and failing closed METER_KEYS on conflicting per-machine secrets without disclosing values; (2) Add unit tests in v3/internal/telemetry/guards_test.go for canonical-only, legacy-only, equal, and divergent pairs with 0 secret leakage; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/telemetry/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/telemetry/keys.go",
-        "v3/internal/engine/checks.go",
-        "v3/ops/cutover/fleet-prod.json",
-        "v3/internal/telemetry/guards_test.go",
-        "v3/internal/engine/checks_test.go",
-        "v3/cmd/df3/cutover_test.go"
+        "v3/internal/telemetry/guards_test.go"
       ],
       "deps": [
-        "W2R-P1-01"
+        "W2R-P1-02"
       ],
-      "priority": 2,
+      "priority": 1,
       "stack": "go",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-03",
-      "title": "W2R-P1-03: Dual-export canonical DF_* and 1-release compat DF3_* env in runtime launchers",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-03): (1) Export both DF_* and compat DF3_* in v3/internal/runtime/core.go (RUN_ID, RUN_RECEIPT, BASE_SHA, BASE_BRANCH), herdr.go (RUN_PROOF), docker.go (ARTIFACTS), and sandbox.go (ARTIFACTS); (2) Add unit tests in v3/internal/runtime/runtime_test.go verifying dual export across all four launchers; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... passes with 0 hygiene hits.",
+      "id_ref": "W2R-P1-04",
+      "title": "W2R-P1-04: Add DF_PREVIEW/DF3_PREVIEW compatibility and conflict rejection in internal/engine/checks.go",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-04): (1) Parse both DF_PREVIEW= and compat DF3_PREVIEW= in v3/internal/engine/checks.go, failing closed L3_OUTPUT if both appear with conflicting distinct URLs, and reference DF_ARTIFACTS/DF_PREVIEW in diagnostics; (2) Add unit tests in v3/internal/engine/checks_test.go; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/checks.go",
+        "v3/internal/engine/checks_test.go"
+      ],
+      "deps": [
+        "W2R-P1-03"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-05",
+      "title": "W2R-P1-05: Switch darkfactory l1_cmd to verified transition-safe v3/dfc selector in fleet-prod.json",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-05): (1) Update darkfactory l1_cmd in v3/ops/cutover/fleet-prod.json to select v3 or dfc and exit 2 fail-closed when neither exists; (2) Add a test in v3/cmd/df3/cutover_test.go rendering real fleet YAML via generate-fleet.sh (--registry, pinned --image, --output), extracting darkfactory l1_cmd selector, and executing it in v3-only, dfc-only, and neither-exists temp fixtures; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/cmd/df3/cutover_test.go"
+      ],
+      "deps": [
+        "W2R-P1-04"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-06",
+      "title": "W2R-P1-06: Dual-export canonical DF_* and 1-release compat DF3_* env in runtime launchers",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-06): (1) Export both DF_* and compat DF3_* in v3/internal/runtime/core.go (RUN_ID, RUN_RECEIPT, BASE_SHA, BASE_BRANCH), herdr.go (RUN_PROOF), docker.go (ARTIFACTS), and sandbox.go (ARTIFACTS); (2) Add unit tests in v3/internal/runtime/runtime_test.go verifying dual export across all four launchers; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/runtime/core.go",
         "v3/internal/runtime/docker.go",
@@ -55,17 +99,17 @@
         "v3/internal/runtime/runtime_test.go"
       ],
       "deps": [
-        "W2R-P1-02"
+        "W2R-P1-05"
       ],
-      "priority": 3,
+      "priority": 1,
       "stack": "go",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-04",
-      "title": "W2R-P1-04: Implement private FD 4 dual-proof handoff, conflict checks, and RO/RW /.config/df* isolation in submit.go and pi-runner",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-04): (1) Add fail-closed envCompatStrict in v3/internal/runtime/submit.go for DF_*/DF3_* (BASE_SHA, RUN_RECEIPT, RUN_PROOF, RUN_ID, CONFINED_GIT); (2) Update ops/bin/pi-runner with pre-launch conflict checks (exit 2 without leaking values), export -n DF_RUN_PROOF DF3_RUN_PROOF, private FD 4 transfer restoring BOTH DF_RUN_PROOF and DF3_RUN_PROOF inside bwrap (never argv/logs), dual DF_*/DF3_* passthrough, raw+resolved */.config/df* and */.config/df3* rejection in BOTH validate_ro_bind_extra (lines 502-549) and --rw-bind-out (line 638), and df-pi-runner 1.1.0 / df-pi-codex 1.2.0 version banners; (3) Add tests in runtime_test.go, persist_test.go, pi_runner_bwrap_test.go (real bwrap canonical-only, legacy-only, equal, conflicting proof/run-id, RO & RW .config/df* negative tests, positive staged snapshot test), and cutover_test.go; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... && go test -race -count=1 -tags=bwrap ./internal/runtime/... pass with 0 hygiene hits.",
+      "id_ref": "W2R-P1-07",
+      "title": "W2R-P1-07: Implement private FD 4 dual-proof handoff, conflict checks, and RO/RW /.config/df* isolation in submit.go and pi-runner",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-07): (1) Add fail-closed envCompatStrict in v3/internal/runtime/submit.go for DF_*/DF3_*; (2) Update ops/bin/pi-runner with pre-launch proof/run-ID/env conflict checks (exit 2 without leaking values), export -n DF_RUN_PROOF DF3_RUN_PROOF, private FD 4 transfer restoring BOTH DF_RUN_PROOF and DF3_RUN_PROOF inside bwrap (never argv/logs), dual DF_*/DF3_* passthrough, raw+resolved */.config/df* and */.config/df3* rejection in BOTH validate_ro_bind_extra (502-549) and --rw-bind-out (638), and df-pi-runner 1.1.0 / df-pi-codex 1.2.0 banners; (3) Add tests in runtime_test.go, persist_test.go, cutover_test.go, and pi_runner_bwrap_test.go (real bwrap canonical-only, legacy-only, equal, conflicting proof/run-ID, writable valid owned 0700 dirs under both config trees outside runner HOME + safe sibling control, RO regular-file & resolved-parent negative cases + positive staged snapshot); (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... && go test -race -count=1 -tags=bwrap ./internal/runtime/... pass with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/runtime/submit.go",
         "ops/bin/pi-runner",
@@ -75,55 +119,72 @@
         "v3/cmd/df3/cutover_test.go"
       ],
       "deps": [
-        "W2R-P1-03"
+        "W2R-P1-06"
       ],
-      "priority": 4,
+      "priority": 1,
       "stack": "go",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-05",
-      "title": "W2R-P1-05: Add df-live store resolution, unified hash-matched review bundle resolver, and /.config/df Stage 3 sandbox guard",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-05): (1) Update v3/internal/specreview/manifest.go DefaultStoreDir() (df-live when df-live exists or df3-live does not, else df3-live), export CandidateStoreDirs(home) and ResolveReviewBundle verifying one complete hash-matched report+snapshot bundle across roots and failing closed SPEC_REVIEW_STALE on partial-only or conflicting copies; (2) Update v3/internal/specreview/sandbox.go to deny both /.config/df and /.config/df3 (plus df-live/df3-live book files), pass both DF_SPEC_REVIEW_* and DF3_SPEC_REVIEW_*, emit df.* alongside compat df3.* labels, and use df-sr-stage-*; (3) Add unit tests in specreview_test.go covering DefaultStoreDir, ResolveReviewBundle (legacy-only when both roots exist, partial, conflicting), and sandbox isolation; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... passes with 0 hygiene hits.",
+      "id_ref": "W2R-P1-08",
+      "title": "W2R-P1-08: Add df-live store resolution, unified hash-matched ResolveReviewBundle, and /.config/df Stage 3 sandbox guard",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-08): (1) Update v3/internal/specreview/manifest.go DefaultStoreDir(), export CandidateStoreDirs(home) and ResolveReviewBundle requiring one complete hash-matched report+snapshot bundle across roots and failing closed SPEC_REVIEW_STALE on partial-only or conflicting copies; (2) Update v3/internal/specreview/sandbox.go to deny both /.config/df* and /.config/df3* (plus df-live/df3-live book files), pass both DF_SPEC_REVIEW_* and DF3_SPEC_REVIEW_*, emit df.* alongside compat df3.* labels, and use df-sr-stage-*; (3) Add unit tests in specreview_test.go; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/specreview/manifest.go",
         "v3/internal/specreview/sandbox.go",
         "v3/internal/specreview/specreview_test.go"
       ],
       "deps": [
-        "W2R-P1-04"
+        "W2R-P1-07"
       ],
-      "priority": 5,
+      "priority": 1,
       "stack": "go",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-06",
-      "title": "W2R-P1-06: Switch new branches (including release recovery) to df/T*, runs to df-*, and wire unified ResolveReviewBundle into enqueue and 5A",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-06): (1) Update v3/internal/engine/engine.go, v3/internal/engine/enqueue.go, and v3/internal/release/release.go (line 212 recovery tasks!) so all new tasks get branch 'df/'+id and new runs get 'df-'+nonce while existing df3/* records remain unchanged and readable; (2) Wire specreview.ResolveReviewBundle into BOTH enqueue.go (verifyPermanentReport) and engine.go (5A spec_critic snapshot loading) across CandidateStoreDirs so legacy-only rounds work when both df-live and df3-live exist while partial or conflicting copies fail closed; (3) Add unit tests in enqueue_test.go, engine_test.go, dual_review_test.go, and release_test.go; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... ./internal/release/... passes with 0 hygiene hits.",
+      "id_ref": "W2R-P1-09",
+      "title": "W2R-P1-09: Switch new task branches (including release rollback recovery) to df/T* and run IDs to df-*",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-09): (1) Update v3/internal/engine/engine.go, v3/internal/engine/enqueue.go, and v3/internal/release/release.go (line 212 rollback recovery) so all newly created tasks use branch 'df/'+id and new runs use 'df-'+nonce while preserving historical df3/* tasks, recovery records, and runs unchanged; (2) Add unit tests in enqueue_test.go, engine_test.go, and release_test.go; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... ./internal/release/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/engine/engine.go",
         "v3/internal/engine/enqueue.go",
         "v3/internal/release/release.go",
         "v3/internal/engine/enqueue_test.go",
         "v3/internal/engine/engine_test.go",
-        "v3/internal/engine/dual_review_test.go",
         "v3/internal/release/release_test.go"
       ],
       "deps": [
-        "W2R-P1-05"
+        "W2R-P1-08"
       ],
-      "priority": 6,
+      "priority": 1,
       "stack": "go",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-07",
-      "title": "W2R-P1-07: Rebrand Control Room Web UI and implement complete browser credential migration with E2E coverage",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-07): (1) Update v3/web/src/main.tsx copy DF3_OWNER_KEY -> DF_OWNER_KEY, read df_owner_key with fallback to df3_owner_key, retire df3_owner_key on successful Remember=true login, clear BOTH df_owner_key and df3_owner_key on Remember=false login and on logout, preserving mini-app isolation; (2) Update v3/web/src/panels.tsx hint to dfc meter and v3/web/src/style.css df3Spin -> dfSpin; (3) Update v3/web/e2e/visual.spec.tsx (/tmp/df-visual-audit and E2E tests for legacy reload migration, Remember=false opt-out, logout, and mini-app isolation); (4) Verify cd v3 && make build && cd web && npx --no-install tsc --noEmit && node --test checks/*.test.mjs && npm test && npm run e2e passes with 0 hygiene hits.",
+      "id_ref": "W2R-P1-10",
+      "title": "W2R-P1-10: Wire unified ResolveReviewBundle into Stage 4 enqueue and Stage 5A spec_critic across df-live/df3-live",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-10): (1) Wire specreview.ResolveReviewBundle into BOTH v3/internal/engine/enqueue.go (verifyPermanentReport) and v3/internal/engine/engine.go (5A spec_critic snapshot loading) across CandidateStoreDirs so legacy-only rounds succeed when both df-live and df3-live exist while partial or conflicting copies fail closed; (2) Add unit tests in enqueue_test.go and dual_review_test.go; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/engine.go",
+        "v3/internal/engine/enqueue.go",
+        "v3/internal/engine/enqueue_test.go",
+        "v3/internal/engine/dual_review_test.go"
+      ],
+      "deps": [
+        "W2R-P1-09"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-11",
+      "title": "W2R-P1-11: Rebrand Control Room Web UI and implement complete browser credential migration with E2E coverage",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-11): (1) Update v3/web/src/main.tsx copy DF3_OWNER_KEY -> DF_OWNER_KEY, read df_owner_key fallback df3_owner_key, retire df3_owner_key on Remember=true login, clear BOTH slots on Remember=false login and on logout, preserving mini-app isolation; (2) Update v3/web/src/panels.tsx hint to dfc meter and v3/web/src/style.css df3Spin -> dfSpin; (3) Update v3/web/e2e/visual.spec.tsx (/tmp/df-visual-audit and E2E tests for legacy reload migration, Remember=false opt-out, logout, and mini-app isolation); (4) Verify cd v3 && make build && cd web && npx --no-install tsc --noEmit && node --test checks/*.test.mjs && npm test && npm run e2e passes all cases with 0 hygiene hits.",
       "allowed_paths": [
         "v3/web/src/main.tsx",
         "v3/web/src/panels.tsx",
@@ -131,17 +192,17 @@
         "v3/web/e2e/visual.spec.tsx"
       ],
       "deps": [
-        "W2R-P1-06"
+        "W2R-P1-10"
       ],
-      "priority": 7,
+      "priority": 1,
       "stack": "ts",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-08",
-      "title": "W2R-P1-08: Rebrand web package.json, package-lock.json, Playwright config, and smoke/meter/docker test harnesses",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-08): (1) Update v3/web/package.json and v3/web/package-lock.json package name df3-observatory -> df-observatory (no dependency version drift); (2) Update v3/web/playwright.config.ts, tests/smoke.mjs, tests/meter.mjs, and tests/docker.mjs to invoke bin/dfc with DF_OWNER_KEY, DF_MACHINE_KEY, DF_MACHINE_KEYS, DF_TEST_KEY (fallback DF3_TEST_KEY), DF_SOAK (fallback DF3_SOAK), DF_TEST_IMAGE (fallback DF3_TEST_IMAGE), and df-* temp dirs; (3) Verify cd v3 && make check passes 100% with 0 hygiene hits.",
+      "id_ref": "W2R-P1-12",
+      "title": "W2R-P1-12: Rebrand web package.json, package-lock.json, Playwright config, and smoke/meter/docker test harnesses",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-12): (1) Update v3/web/package.json and v3/web/package-lock.json name df3-observatory -> df-observatory (zero dependency drift); (2) Update v3/web/playwright.config.ts, tests/smoke.mjs, tests/meter.mjs, and tests/docker.mjs to invoke bin/dfc with DF_* env vars (keeping DF3_TEST_KEY/DF3_SOAK/DF3_TEST_IMAGE fallback) and df-* temp dirs; (3) Verify cd v3 && make check passes all Playwright cases + smoke + meter AND make docker-smoke passes for both DF_TEST_IMAGE and legacy-only DF3_TEST_IMAGE with 0 hygiene hits.",
       "allowed_paths": [
         "v3/web/package.json",
         "v3/web/package-lock.json",
@@ -151,17 +212,17 @@
         "v3/web/tests/docker.mjs"
       ],
       "deps": [
-        "W2R-P1-07"
+        "W2R-P1-11"
       ],
-      "priority": 8,
+      "priority": 1,
       "stack": "ts",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-09",
-      "title": "W2R-P1-09: Rebrand Herdr Panel UI and enforce single-active-Book + matching serve.env fail-closed selection",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-09): (1) Update ops/herdr/app/mods/factory-map/df3-model.js with DF_BOOK_REL/DF_SERVE_ENV_REL/DF_BIN_REL (retaining DF3_* exports) and strict POSIX sh helpers (zero escaped single quotes) selecting active state dir strictly by book.db file existence (NOT dir existence), failing closed if BOTH df-live/book.db and df3-live/book.db exist or if NEITHER exists (preventing LOCAL_REQUEST_SH from creating a second Book!), loading serve.env strictly from that same state dir, and failing closed on conflicting DF_OWNER_KEY vs DF3_OWNER_KEY or DF_PUBLIC_ORIGIN vs DF3_PUBLIC_ORIGIN without leaking secrets; (2) Remove visible df3/v3 UI copy in df3-view.js, main.js, and df-status/main.js; (3) Add tests in herdr-df3-panel.test.mjs and df-status.test.mjs for all single-Book, non-creation, and credential-conflict cases; (4) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
+      "id_ref": "W2R-P1-13",
+      "title": "W2R-P1-13: Rebrand Herdr Panel UI and enforce race-free single-active-Book + matching serve.env selection",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-13): (1) Update ops/herdr/app/mods/factory-map/df3-model.js with DF_BOOK_REL/DF_SERVE_ENV_REL/DF_BIN_REL (retaining DF3_* aliases), POSIX sh helpers (zero escaped single quotes) selecting active state dir strictly by book.db file existence, failing closed if both or neither exist, passing --existing-only to dfc request/status so book.OpenExisting never creates a second Book even on disappearance race, loading serve.env strictly from that same state dir, and failing closed on divergent DF_OWNER_KEY/DF3_OWNER_KEY or DF_PUBLIC_ORIGIN/DF3_PUBLIC_ORIGIN without leaking secrets; (2) Remove visible df3/v3 UI copy in df3-view.js, main.js, and df-status/main.js; (3) Add tests in herdr-df3-panel.test.mjs and df-status.test.mjs covering single-Book, disappearance-before-write non-creation, and credential conflicts; (4) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
       "allowed_paths": [
         "ops/herdr/app/mods/factory-map/df3-model.js",
         "ops/herdr/app/mods/factory-map/df3-view.js",
@@ -171,25 +232,25 @@
         "ops/herdr/df-status.test.mjs"
       ],
       "deps": [
-        "W2R-P1-08"
+        "W2R-P1-12"
       ],
-      "priority": 9,
+      "priority": 1,
       "stack": "js",
       "field": "bluefield",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2R-P1-10",
-      "title": "W2R-P1-10: Add canonical --df-web-url and DF_WEB_URL/DF_PUBLIC_ORIGIN env precedence to deploy-herdr.mjs",
-      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-10): (1) Update ops/herdr/deploy-herdr.mjs to accept canonical --df-web-url with 1-release compat alias --df3-web-url (failing closed on conflicting CLI values) and canonical DF_WEB_URL/DF_PUBLIC_ORIGIN env defaults with 1-release fallback to DF3_WEB_URL/DF3_PUBLIC_ORIGIN (failing closed on divergent canonical/legacy env values while preserving HTTPS-only validation); (2) Add unit tests in ops/herdr/herdr-ops.test.mjs covering CLI aliases, conflicts, env precedence, fallback, divergent env rejection, and HTTPS checks; (3) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
+      "id_ref": "W2R-P1-14",
+      "title": "W2R-P1-14: Add canonical --df-web-url and DF_WEB_URL/DF_PUBLIC_ORIGIN env precedence to deploy-herdr.mjs",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-14): (1) Update ops/herdr/deploy-herdr.mjs with canonical --df-web-url alongside compat --df3-web-url (failing closed on conflicting CLI values) and canonical DF_WEB_URL/DF_PUBLIC_ORIGIN env defaults with 1-release fallback to DF3_WEB_URL/DF3_PUBLIC_ORIGIN (failing closed on divergent canonical/legacy env values while preserving HTTPS-only validation); (2) Add unit tests in ops/herdr/herdr-ops.test.mjs; (3) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
       "allowed_paths": [
         "ops/herdr/deploy-herdr.mjs",
         "ops/herdr/herdr-ops.test.mjs"
       ],
       "deps": [
-        "W2R-P1-09"
+        "W2R-P1-13"
       ],
-      "priority": 10,
+      "priority": 1,
       "stack": "js",
       "field": "bluefield",
       "review_mode": "dual"
