@@ -59,6 +59,7 @@ type Config struct {
 	TerminalMachines    map[string]string
 	Seats               []runtime.Seat
 	RoleProviders       map[string][]string
+	PiRunnerBin         string
 	PiCodexBin          string
 	BwrapBin            string
 	StoreDir            string
@@ -518,18 +519,20 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	runID := newSpecReviewRunID(plan.CaseID, plan.Round)
 	startAt := nowFn()
 	reviewOut, tabTitle, err := execImpl.Execute(ctx, ExecuteRequest{
-		Project:    cfg.Project,
-		CaseID:     plan.CaseID,
-		Round:      plan.Round,
-		RunID:      runID,
-		SpaceID:    spaceID,
-		Repo:       cfg.Repo,
-		Machine:    machine,
-		PiCodexBin: cfg.PiCodexBin,
-		BwrapBin:   cfg.BwrapBin,
-		Seat:       seat,
-		Prompt:     prompt,
-		SessionRaw: sess.RawBytes,
+		Project:     cfg.Project,
+		ProjectHome: cfg.Home,
+		CaseID:      plan.CaseID,
+		Round:       plan.Round,
+		RunID:       runID,
+		SpaceID:     spaceID,
+		Repo:        cfg.Repo,
+		Machine:     machine,
+		PiRunnerBin: cfg.PiRunnerBin,
+		PiCodexBin:  cfg.PiCodexBin,
+		BwrapBin:    cfg.BwrapBin,
+		Seat:        seat,
+		Prompt:      prompt,
+		SessionRaw:  sess.RawBytes,
 	})
 	if err != nil {
 		return Result{}, err

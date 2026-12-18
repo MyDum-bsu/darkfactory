@@ -3,6 +3,7 @@ package specreview
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"df3/internal/fault"
 	"df3/internal/runtime"
@@ -176,6 +177,7 @@ type SandboxSpec struct {
 	TmpOutDir        string
 	OutFile          string
 	PromptText       string
+	PiRunnerBin      string
 	PiCodexBin       string
 	BwrapBin         string
 	SkipBinLookup    bool // for pure unit tests asserting argv structure
@@ -448,7 +450,7 @@ func mountCLIAuthRO(provider, hostHome, hostHomeReal string, addDir func(string)
 }
 
 // BuildSandboxArgv constructs the OS-level read-only sandboxed argv for any Stage 3 seat:
-//   - openai: `pi-codex --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
+//   - openai: `pi-runner --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
 //   - devin/anthropic and google (agy): controller minimal-mount `bwrap` wrapper
 //     (--clearenv, selective /usr + symlinks + minimal TLS/DNS /etc files, tmpfs /tmp
 //     with isolated /tmp/sandbox-home, RO repo, RO staged 0600 transcript/prompt, and
@@ -505,15 +507,15 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 	}
 
 	if spec.Seat.Family == "openai" {
-		piBin := strings.TrimSpace(spec.PiCodexBin)
-		if !spec.SkipBinLookup {
-			resolved, ok := runtime.ResolvePiCodexBin(piBin)
+		var piBin string
+		if spec.SkipBinLookup {
+			piBin = cmp.Or(strings.TrimSpace(spec.PiRunnerBin), strings.TrimSpace(spec.PiCodexBin), "pi-runner")
+		} else {
+			var ok bool
+			piBin, ok = runtime.ResolvePiRunnerBin(spec.PiRunnerBin, spec.PiCodexBin)
 			if !ok {
-				return nil, fault.New("SANDBOX_UNAVAILABLE", "pi-codex binary is required for OpenAI Stage 3 bwrap-ro sandboxing")
+				return nil, fault.New("SANDBOX_UNAVAILABLE", "pi-runner or legacy pi-codex is required for OpenAI Stage 3 bwrap-ro sandboxing")
 			}
-			piBin = resolved
-		} else if piBin == "" {
-			piBin = "pi-codex"
 		}
 		argv := []string{
 			piBin,
@@ -729,6 +731,25 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 	return argv, nil
 }
 
+var validHerdrNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+var herdrNameSeparatorRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+// Only the terminal name is bounded; df3.run retains the full Book identity.
+func herdrTerminalName(runID string) string {
+	if validHerdrNameRe.MatchString(runID) {
+		return runID
+	}
+	hash := sha256Hex([]byte(runID))[:8]
+	prefix := strings.TrimPrefix(strings.ToLower(runID), "sr-")
+	prefix = strings.Trim(herdrNameSeparatorRe.ReplaceAllString(prefix, "-"), "-")
+	maxPrefix := 32 - len("sr-") - 1 - len(hash)
+	prefix = strings.TrimSuffix(prefix[:min(len(prefix), maxPrefix)], "-")
+	if prefix == "" {
+		return "sr-" + hash
+	}
+	return "sr-" + prefix + "-" + hash
+}
+
 // BuildHerdrRunParams constructs the native `hc` RPC `terminal.run` parameters
 // implementing the exact Herdr Space visibility contract (herdr.space, space, keep: true).
 func BuildHerdrRunParams(spaceID, project, caseID, runID, repo, machine, tabTitle string, argv []string, env map[string]string) (map[string]any, error) {
@@ -751,7 +772,7 @@ func BuildHerdrRunParams(spaceID, project, caseID, runID, repo, machine, tabTitl
 		"cwd":       repo,
 		"argv":      argv,
 		"env":       env,
-		"name":      runID,
+		"name":      herdrTerminalName(runID),
 		"no_parent": true,
 		"no_notify": true,
 		"labels":    labels,
@@ -766,12 +787,14 @@ func BuildHerdrRunParams(spaceID, project, caseID, runID, repo, machine, tabTitl
 // ExecuteRequest carries all inputs needed by an Executor to run a blind Stage 3 review.
 type ExecuteRequest struct {
 	Project     string
+	ProjectHome string
 	CaseID      string
 	Round       int
 	RunID       string
 	SpaceID     string
 	Repo        string
 	Machine     string
+	PiRunnerBin string
 	PiCodexBin  string
 	BwrapBin    string
 	Seat        runtime.Seat
@@ -825,6 +848,25 @@ type HerdrExecutor struct {
 	RPC           HerdrRPC
 	PollInterval  time.Duration
 	SkipBinLookup bool
+}
+
+func resolvePiAgentDir(projectHome string) string {
+	dirs := []string{strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))}
+	hostHome, _ := os.UserHomeDir()
+	for _, home := range []string{projectHome, hostHome} {
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".pi", "agent"))
+		}
+	}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return dir
+		}
+	}
+	return ""
 }
 
 func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
@@ -882,6 +924,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		TmpOutDir:        tmpOutDir,
 		OutFile:          outFile,
 		PromptText:       promptWithPaths,
+		PiRunnerBin:      req.PiRunnerBin,
 		PiCodexBin:       req.PiCodexBin,
 		BwrapBin:         req.BwrapBin,
 		SkipBinLookup:    e.SkipBinLookup,
@@ -899,20 +942,9 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		"DF3_SPEC_REVIEW_OUT":  outFile,
 		"DF3_SPEC_REVIEW_CASE": req.CaseID,
 	}
-	if req.Seat.Family == "openai" && !e.SkipBinLookup {
-		agentDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
-		if agentDir == "" {
-			if hostHome, _ := hostHomePaths(); hostHome != "" {
-				cand := filepath.Join(hostHome, ".pi", "agent")
-				if st, sErr := os.Stat(cand); sErr == nil && st.IsDir() {
-					agentDir = cand
-				}
-			}
-		}
-		if agentDir != "" {
-			if st, sErr := os.Stat(agentDir); sErr == nil && st.IsDir() {
-				env["PI_CODING_AGENT_DIR"] = agentDir
-			}
+	if req.Seat.Family == "openai" {
+		if agentDir := resolvePiAgentDir(req.ProjectHome); agentDir != "" {
+			env["PI_CODING_AGENT_DIR"] = agentDir
 		}
 	}
 	params, err := BuildHerdrRunParams(req.SpaceID, req.Project, req.CaseID, req.RunID, req.Repo, req.Machine, tabTitle, argv, env)

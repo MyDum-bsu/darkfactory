@@ -92,17 +92,18 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 
 	quotaOverride := readFreshQuotaFile(p.QuotaFile, time.Now().UnixMilli())
 	cfg := specreview.Config{
-		Book:          b,
-		Project:       *project,
-		Repo:          p.Repo,
-		Home:          p.Home,
+		Book:             b,
+		Project:          *project,
+		Repo:             p.Repo,
+		Home:             p.Home,
 		Space:            enrolled.Space,
 		Machine:          enrolled.TerminalMachine,
 		TerminalMachines: enrolled.TerminalMachines,
 		Seats:            p.Seats,
-		RoleProviders: p.RoleProviders,
-		PiCodexBin:    enrolled.PiCodexBin,
-		Quota:         quotaOverride,
+		RoleProviders:    p.RoleProviders,
+		PiRunnerBin:      enrolled.PiRunnerBin,
+		PiCodexBin:       enrolled.PiCodexBin,
+		Quota:            quotaOverride,
 	}
 	res, err := specreview.Run(ctx, cfg, specreview.Request{
 		SpecPath:       *specPath,

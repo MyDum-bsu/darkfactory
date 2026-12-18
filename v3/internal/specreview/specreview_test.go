@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -408,6 +409,106 @@ func (m *mockHerdrRPC) Kill(_ context.Context, _ string) error {
 	return nil
 }
 
+func TestHerdrTerminalNameAndRunLabel(t *testing.T) {
+	valid := regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+	for _, tc := range []struct{ runID, want string }{
+		{"sr-test_1.r1", "sr-test_1.r1"},
+		{"abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnopqrstuvwxyz012345"},
+		{"abcdefghijklmnopqrstuvwxyz0123456", "sr-abcdefghijklmnopqrst-e44ff69b"},
+		{"sr-w15a-live-long-case-check-04-r1-0123456789ab", "sr-w15a-live-long-case-319e84f0"},
+		{"sr-a b-r1", "sr-a-b-r1-552956b0"},
+		{"sr-A..B_r1", "sr-a-b-r1-6b37d691"},
+		{"...!__", "sr-b1ee382e"},
+	} {
+		params, err := BuildHerdrRunParams("sp-test", "darkfactory", "case", tc.runID, "/repo", "", "tab", []string{"pi-runner"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := params["name"].(string)
+		if name != tc.want || !valid.MatchString(name) || name != herdrTerminalName(tc.runID) {
+			t.Errorf("terminal name for %q = %q, want %q", tc.runID, name, tc.want)
+		}
+		if got := params["labels"].(map[string]string)["df3.run"]; got != tc.runID {
+			t.Errorf("df3.run = %q, want unmodified %q", got, tc.runID)
+		}
+	}
+}
+
+func TestOpenAIReviewPiAgentDirAndWrapper(t *testing.T) {
+	host, project, explicit := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", host)
+	hostDir := filepath.Join(host, ".pi", "agent")
+	projectDir := filepath.Join(project, ".pi", "agent")
+	for _, dir := range []string{hostDir, projectDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner, legacy := filepath.Join(host, "pi-runner"), filepath.Join(host, "pi-codex")
+	for _, bin := range []string{runner, legacy} {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missing := filepath.Join(host, "missing")
+	for _, tc := range []struct{ name, override, home, primary, wantDir, wantBin string }{
+		{"project", "", project, runner, projectDir, runner},
+		{"explicit", explicit, project, runner, explicit, runner},
+		{"override_is_file", runner, project, runner, projectDir, runner},
+		{"missing_project", missing, missing, runner, hostDir, runner},
+		{"legacy", "", "", missing, hostDir, legacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PI_CODING_AGENT_DIR", tc.override)
+			f := setupFixture(t, "", "", "")
+			rpc := &mockHerdrRPC{verdictOut: ReviewOutput{Status: "pass", Summary: "ok"}}
+			cfg := f.baseConfig(HerdrExecutor{RPC: rpc})
+			cfg.Home, cfg.PiRunnerBin, cfg.PiCodexBin = tc.home, tc.primary, legacy
+			res, err := Run(context.Background(), cfg, Request{
+				SpecPath: f.specRel, PlanPath: f.planRel, TicketsPath: f.tickRel,
+				SessionID: testSessionUUID, Write: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := rpc.runParams["env"].(map[string]string)
+			if env["PI_CODING_AGENT_DIR"] != tc.wantDir || env["HOME"] == host || env["HOME"] == project {
+				t.Errorf("agent dir = %q, want %q with isolated HOME, got HOME=%q", env["PI_CODING_AGENT_DIR"], tc.wantDir, env["HOME"])
+			}
+			if argv := rpc.runParams["argv"].([]string); argv[0] != tc.wantBin || !slices.Contains(argv, "bwrap-ro") {
+				t.Errorf("want %s with bwrap-ro, got %v", tc.wantBin, argv)
+			}
+			if got := rpc.runParams["labels"].(map[string]string)["df3.run"]; got != res.SpecReview.RunID {
+				t.Errorf("df3.run = %q, Book run ID = %q", got, res.SpecReview.RunID)
+			}
+		})
+	}
+}
+
+func TestOpenAISandboxWrapperLookup(t *testing.T) {
+	stage := t.TempDir()
+	spec := SandboxSpec{
+		Seat: testSeats()[0], Repo: t.TempDir(), TmpHome: stage,
+		StagedTranscript: filepath.Join(stage, "transcript.jsonl"),
+		PiRunnerBin:      filepath.Join(stage, "missing-runner"),
+	}
+	_, err := BuildSandboxArgv(spec)
+	assertFaultCode(t, err, "SANDBOX_UNAVAILABLE")
+
+	spec.SkipBinLookup = true
+	for _, tc := range []struct{ primary, legacy, want string }{
+		{" custom-runner ", "legacy", "custom-runner"},
+		{" ", " legacy ", "legacy"},
+		{"", "", "pi-runner"},
+	} {
+		spec.PiRunnerBin, spec.PiCodexBin = tc.primary, tc.legacy
+		argv, err := BuildSandboxArgv(spec)
+		if err != nil || argv[0] != tc.want {
+			t.Errorf("SkipBinLookup(%q, %q): want %q, got %v, err=%v", tc.primary, tc.legacy, tc.want, argv, err)
+		}
+	}
+}
+
 func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 	repo := t.TempDir()
 	stage := t.TempDir()
@@ -416,7 +517,7 @@ func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 	tmpHome := filepath.Join(stage, "home")
 	tmpOut := filepath.Join(stage, "out")
 
-	// 1. OpenAI uses pi-codex --sandbox bwrap-ro.
+	// 1. OpenAI uses pi-runner --sandbox bwrap-ro.
 	argvOpenAI, err := BuildSandboxArgv(SandboxSpec{
 		Seat:             runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
 		Repo:             repo,
@@ -430,7 +531,7 @@ func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Contains(argvOpenAI, "bwrap-ro") || !slices.Contains(argvOpenAI, "--ro-bind-extra") {
-		t.Fatalf("expected pi-codex --sandbox bwrap-ro --ro-bind-extra, got %v", argvOpenAI)
+		t.Fatalf("expected pi-runner --sandbox bwrap-ro --ro-bind-extra, got %v", argvOpenAI)
 	}
 
 	// 2. Devin/Anthropic and Google (agy) use minimal-mount controller bwrap wrapper (NEVER --ro-bind / /).
@@ -1060,7 +1161,7 @@ func TestStage3HardeningDevinDangerousAndOpenAIInteractiveRwBindOut(t *testing.T
 		}
 	}
 
-	// 2. OpenAI Stage 3 uses pi-codex --sandbox bwrap-ro --interactive + --rw-bind-out when TmpOutDir is set.
+	// 2. OpenAI Stage 3 uses pi-runner --sandbox bwrap-ro --interactive + --rw-bind-out when TmpOutDir is set.
 	argvWithOut, err := BuildSandboxArgv(SandboxSpec{
 		Seat:             runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
 		Repo:             repo,
