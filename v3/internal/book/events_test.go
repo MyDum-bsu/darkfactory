@@ -2036,6 +2036,14 @@ func TestFstatFailurePreservesPOSIXLockAndDrains(t *testing.T) {
 	t.Run("fstat_failure_defers_unknown_fd_and_preserves_posix_lock", func(t *testing.T) {
 		runPOSIXHelper(t, "posix_fstat_failure_preserves_locks", newEmptyInitializedBook(t))
 	})
+
+	t.Run("second_open_valid_pin_failure_after_last_close_drains_unknown_fd", func(t *testing.T) {
+		runPOSIXHelper(t, "posix_fstat_second_open_valid_pin_failure_drains_unknown", newEmptyInitializedBook(t))
+	})
+
+	t.Run("fstat_failure_unknown_deferred_growth_is_bounded_and_drains", func(t *testing.T) {
+		runPOSIXHelper(t, "posix_fstat_failure_bounded_unknown_deferred", newEmptyInitializedBook(t))
+	})
 }
 
 func TestOpenExistingCrossProcessHelper(t *testing.T) {
@@ -2241,6 +2249,173 @@ func TestOpenExistingCrossProcessHelper(t *testing.T) {
 		}
 		if st.Seq != 2 || st.Projects["p1"].ID != "p1" || st.Projects["p2"].ID != "p2" {
 			t.Fatalf("unexpected final state after Fstat failure: seq=%d projects=%+v", st.Seq, st.Projects)
+		}
+	case "posix_fstat_second_open_valid_pin_failure_drains_unknown":
+		if sqlite.OFDLockingEnabled() {
+			t.Fatal("expected OFD locking to be disabled under MODERNC_SQLITE_OFD_LOCK=0")
+		}
+		a, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(a): %v", err)
+		}
+		defer a.Close()
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		origFstat := fstatBookFD
+		fstatBookFD = func(int, *unix.Stat_t) error {
+			return errors.New("injected fstat failure")
+		}
+		first, firstErr := OpenExisting(path)
+		fstatBookFD = origFstat
+		if first != nil {
+			first.Close()
+		}
+		if firstErr == nil {
+			t.Fatal("expected first OpenExisting to fail on injected Fstat error")
+		}
+
+		bookFDState.mu.Lock()
+		if len(bookFDState.unknownDeferred) != 1 {
+			n := len(bookFDState.unknownDeferred)
+			bookFDState.mu.Unlock()
+			t.Fatalf("expected 1 parked unknown FD while A active, got %d", n)
+		}
+		savedFD := int(bookFDState.unknownDeferred[0].Fd())
+		bookFDState.mu.Unlock()
+
+		closedA := false
+		fstatBookFD = func(fd int, st *unix.Stat_t) error {
+			if err := unix.Fstat(fd, st); err != nil {
+				return err
+			}
+			// Force validForPin failure after closing A inside the Fstat hook.
+			st.Mode = st.Mode&^0o7777 | 0o644
+			if !closedA {
+				closedA = true
+				a.Close()
+			}
+			return nil
+		}
+		second, secondErr := OpenExisting(path)
+		fstatBookFD = origFstat
+		if second != nil {
+			second.Close()
+		}
+		if secondErr == nil {
+			t.Fatal("expected second OpenExisting to fail validForPin after A.Close")
+		}
+		if !closedA {
+			t.Fatal("expected second OpenExisting Fstat hook to close A")
+		}
+
+		bookFDState.mu.Lock()
+		remainingUnknown := len(bookFDState.unknownDeferred)
+		remainingActive := len(bookFDState.active)
+		remainingOpening := len(bookFDState.opening)
+		remainingInFlight := bookFDState.unknownInFlight
+		bookFDState.mu.Unlock()
+		if remainingUnknown != 0 || remainingActive != 0 || remainingOpening != 0 || remainingInFlight != 0 {
+			t.Fatalf("expected failed second OpenExisting to drain state, got unknown=%d active=%d opening=%d inFlight=%d", remainingUnknown, remainingActive, remainingOpening, remainingInFlight)
+		}
+		if _, err := unix.FcntlInt(uintptr(savedFD), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("expected parked unknown FD %d to be closed (EBADF), got err=%v", savedFD, err)
+		}
+	case "posix_fstat_failure_bounded_unknown_deferred":
+		if sqlite.OFDLockingEnabled() {
+			t.Fatal("expected OFD locking to be disabled under MODERNC_SQLITE_OFD_LOCK=0")
+		}
+		a, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(a): %v", err)
+		}
+		defer a.Close()
+		if err := a.Change(1000, "ev1", func(x *Tx) error {
+			x.Put(Project{ID: "p1", Name: "p1", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			t.Fatalf("Change ev1: %v", err)
+		}
+
+		origFstat := fstatBookFD
+		fstatBookFD = func(int, *unix.Stat_t) error {
+			return errors.New("injected fstat failure")
+		}
+		for i := range maxUnknownDeferredBookFDs + 10 {
+			bad, badErr := OpenExisting(path)
+			if bad != nil {
+				bad.Close()
+			}
+			if badErr == nil {
+				fstatBookFD = origFstat
+				t.Fatalf("attempt %d: expected OpenExisting to fail closed", i)
+			}
+			bookFDState.mu.Lock()
+			pending := len(bookFDState.unknownDeferred)
+			inFlight := bookFDState.unknownInFlight
+			bookFDState.mu.Unlock()
+			if pending > maxUnknownDeferredBookFDs {
+				fstatBookFD = origFstat
+				t.Fatalf("attempt %d: unknownDeferred=%d exceeds cap %d", i, pending, maxUnknownDeferredBookFDs)
+			}
+			if inFlight != 0 {
+				fstatBookFD = origFstat
+				t.Fatalf("attempt %d: leaked unknownInFlight=%d", i, inFlight)
+			}
+		}
+		fstatBookFD = origFstat
+
+		bookFDState.mu.Lock()
+		parkedCount := len(bookFDState.unknownDeferred)
+		if parkedCount != maxUnknownDeferredBookFDs {
+			bookFDState.mu.Unlock()
+			t.Fatalf("expected parked unknown FDs at cap %d, got %d", maxUnknownDeferredBookFDs, parkedCount)
+		}
+		parkedFDs := make([]int, 0, parkedCount)
+		for _, f := range bookFDState.unknownDeferred {
+			parkedFDs = append(parkedFDs, int(f.Fd()))
+		}
+		bookFDState.mu.Unlock()
+
+		if held, known := processHoldsPOSIXLock(a.fileID); !known || !held {
+			t.Fatalf("expected A POSIX lock to remain intact after Fstat failure burst (known=%v held=%v)", known, held)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"DF_BOOK_DURABILITY_HELPER=probe_lock_range",
+			"DF_BOOK_DURABILITY_PATH="+path,
+			"DF_BOOK_DURABILITY_LOCK_START="+strconv.FormatInt(0x40000000, 10),
+			"DF_BOOK_DURABILITY_LOCK_LEN=512",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("POSIX lock dropped after Fstat failure burst: %v\n%s", err, string(out))
+		}
+		if err := a.Change(2000, "ev2", func(x *Tx) error {
+			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
+			return nil
+		}); err != nil {
+			t.Fatalf("Change ev2 after Fstat failure burst: %v", err)
+		}
+
+		a.Close()
+		bookFDState.mu.Lock()
+		remainingUnknown := len(bookFDState.unknownDeferred)
+		remainingDeferred := len(bookFDState.deferred)
+		remainingPins := len(bookFDState.pins)
+		remainingActive := len(bookFDState.active)
+		remainingInFlight := bookFDState.unknownInFlight
+		bookFDState.mu.Unlock()
+		if remainingUnknown != 0 || remainingDeferred != 0 || remainingPins != 0 || remainingActive != 0 || remainingInFlight != 0 {
+			t.Fatalf("expected all state to drain after A.Close, got unknown=%d deferred=%d pins=%d active=%d inFlight=%d", remainingUnknown, remainingDeferred, remainingPins, remainingActive, remainingInFlight)
+		}
+		for _, fd := range parkedFDs {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+				t.Fatalf("expected parked unknown FD %d to be closed (EBADF), got err=%v", fd, err)
+			}
 		}
 	case "book_open_verify_and_write":
 		wantSeq, err := strconv.Atoi(os.Getenv("DF_BOOK_DURABILITY_EXPECT"))

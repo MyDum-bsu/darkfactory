@@ -377,6 +377,12 @@ func (h *pinnedBookHandle) retire() {
 	}
 }
 
+// maxUnknownDeferredBookFDs bounds descriptors whose inode identity could not
+// be determined via Fstat and therefore cannot be closed without risking a
+// process-wide POSIX lock drop. Once the cap is reached, new opens fail closed
+// instead of accumulating unbounded descriptors.
+const maxUnknownDeferredBookFDs = 16
+
 var bookFDState = struct {
 	mu              sync.Mutex
 	cond            *sync.Cond
@@ -385,6 +391,7 @@ var bookFDState = struct {
 	pins            map[fileIdentity]*reusableBookPin
 	opening         map[fileIdentity]bool
 	unknownDeferred []*os.File
+	unknownInFlight int
 }{
 	active:   make(map[fileIdentity]int),
 	deferred: make(map[fileIdentity][]*os.File),
@@ -470,11 +477,40 @@ func drainUnknownBookFDsLocked() {
 	}
 }
 
+// reserveUnknownBookFDSlotLocked attempts to drain parked unknown-identity
+// FDs before reserving one in-flight open slot. Counting both parked and
+// in-flight opens ensures concurrent callers cannot overshoot
+// maxUnknownDeferredBookFDs, and reaching the cap fails closed before
+// os.OpenFile is called.
+func reserveUnknownBookFDSlotLocked() error {
+	drainUnknownBookFDsLocked()
+	if len(bookFDState.unknownDeferred)+bookFDState.unknownInFlight >= maxUnknownDeferredBookFDs {
+		return errors.New("unsafe database")
+	}
+	bookFDState.unknownInFlight++
+	return nil
+}
+
+func releaseUnknownBookFDSlotLocked() {
+	if bookFDState.unknownInFlight > 0 {
+		bookFDState.unknownInFlight--
+	}
+}
+
+func acquireUnknownBookFDSlot() error {
+	bookFDState.mu.Lock()
+	defer bookFDState.mu.Unlock()
+	return reserveUnknownBookFDSlotLocked()
+}
+
+// retireUnknownBookFD parks file (whose inode identity could not be
+// determined) and transfers its reserved in-flight slot into unknownDeferred.
 func retireUnknownBookFD(file *os.File) {
 	if file == nil {
 		return
 	}
 	bookFDState.mu.Lock()
+	releaseUnknownBookFDSlotLocked()
 	bookFDState.unknownDeferred = append(bookFDState.unknownDeferred, file)
 	drainUnknownBookFDsLocked()
 	bookFDState.mu.Unlock()
@@ -609,6 +645,7 @@ func retirePinnedBookFileLocked(f *os.File, id fileIdentity, allowPromote bool) 
 		bookFDState.deferred[id] = append(bookFDState.deferred[id], f)
 	}
 	drainAllDeferredBookFDsLocked(&id)
+	drainUnknownBookFDsLocked()
 }
 
 // retirePinnedBookFile closes f immediately while holding bookFDState.mu when
@@ -626,6 +663,17 @@ func retirePinnedBookFile(f *os.File, id fileIdentity) {
 }
 
 func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdentity) (*pinnedBookHandle, error) {
+	if err := acquireUnknownBookFDSlot(); err != nil {
+		return nil, err
+	}
+	slotTransferred := false
+	defer func() {
+		if !slotTransferred {
+			bookFDState.mu.Lock()
+			releaseUnknownBookFDSlotLocked()
+			bookFDState.mu.Unlock()
+		}
+	}()
 	file, err := os.OpenFile(abs, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
@@ -640,6 +688,7 @@ func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIde
 		// active/locked inode after a path swap. Never close it directly while
 		// any Book handle or POSIX lock exists, or close(2) could drop the
 		// process-wide POSIX lock on that inode.
+		slotTransferred = true
 		retireUnknownBookFD(file)
 		return nil, errors.New("unsafe database")
 	}
@@ -670,11 +719,29 @@ func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIde
 }
 
 func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fileIdentity, euid uint32) (*pinnedBookHandle, error) {
+	if err := acquireUnknownBookFDSlot(); err != nil {
+		bookFDState.mu.Lock()
+		delete(bookFDState.opening, lstatID)
+		drainAndCloseDeferredBookFDsLocked(lstatID)
+		drainUnknownBookFDsLocked()
+		bookFDState.cond.Broadcast()
+		bookFDState.mu.Unlock()
+		return nil, err
+	}
+	slotTransferred := false
+	defer func() {
+		if !slotTransferred {
+			bookFDState.mu.Lock()
+			releaseUnknownBookFDSlotLocked()
+			bookFDState.mu.Unlock()
+		}
+	}()
 	file, err := os.OpenFile(abs, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		bookFDState.mu.Lock()
 		delete(bookFDState.opening, lstatID)
 		drainAndCloseDeferredBookFDsLocked(lstatID)
+		drainUnknownBookFDsLocked()
 		bookFDState.cond.Broadcast()
 		bookFDState.mu.Unlock()
 		if errors.Is(err, unix.ELOOP) {
@@ -687,7 +754,9 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 	if err := fstatBookFD(fd, &fst); err != nil {
 		bookFDState.mu.Lock()
 		delete(bookFDState.opening, lstatID)
+		releaseUnknownBookFDSlotLocked()
 		bookFDState.unknownDeferred = append(bookFDState.unknownDeferred, file)
+		slotTransferred = true
 		drainAndCloseDeferredBookFDsLocked(lstatID)
 		drainUnknownBookFDsLocked()
 		bookFDState.cond.Broadcast()
@@ -709,6 +778,7 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 		delete(bookFDState.opening, lstatID)
 		retirePinnedBookFileLocked(file, fileID, false)
 		drainAndCloseDeferredBookFDsLocked(lstatID)
+		drainUnknownBookFDsLocked()
 		bookFDState.cond.Broadcast()
 		bookFDState.mu.Unlock()
 		if fst.Mode&unix.S_IFMT != unix.S_IFREG || fst.Mode&0o7777 != 0o600 {
@@ -732,10 +802,12 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 				shared: true,
 			}
 			retirePinnedBookFileLocked(file, fileID, false)
+			drainUnknownBookFDsLocked()
 			bookFDState.cond.Broadcast()
 			bookFDState.mu.Unlock()
 			return h, nil
 		}
+		drainUnknownBookFDsLocked()
 		bookFDState.cond.Broadcast()
 		bookFDState.mu.Unlock()
 		return &pinnedBookHandle{
@@ -760,6 +832,7 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 		id:     lstatID,
 		shared: true,
 	}
+	drainUnknownBookFDsLocked()
 	bookFDState.cond.Broadcast()
 	bookFDState.mu.Unlock()
 	return h, nil
