@@ -1352,12 +1352,13 @@ export default class FactoryMap extends View {
     const shortModel = (m) => m.replace(/^gemini-(?:4-|3\.5-)/, "");
     const tokTotal = (x) => x.input + x.cacheRead + x.output;
 
-    const metricCol = (lbl, val) => v_flex().min_w(0).gap(1)
+    const metricCol = (lbl, val, muted) => v_flex().min_w(0).gap(1)
       .child(div().text_size(9).text_color(c.faint).child(lbl))
-      .child(div().text_size(10).font_family(mono).text_color(c.soft).whitespace_nowrap().child(fmtTok(val)));
+      .child(div().text_size(10).font_family(mono).text_color(muted ? c.dim : c.soft).whitespace_nowrap().child(fmtTok(val)));
 
-    const tile = (label, totals) => {
+    const tile = (label, totals, emptyNote) => {
       const total = tokTotal(totals);
+      const idle = totals.requests === 0 && total === 0;
       const active = PI_ULTRA_MODELS
         .map((m) => ({ name: shortModel(m), counts: totals.byModel[m] }))
         .filter((x) => x.counts && (x.counts.requests > 0 || tokTotal(x.counts) > 0));
@@ -1366,20 +1367,16 @@ export default class FactoryMap extends View {
           h_flex().items_center().justify_between().gap(4)
             .child(div().text_size(10).font_weight(500).text_color(c.dim).truncate().child(label))
             .child(div().text_size(10).font_family(mono).text_color(c.faint).whitespace_nowrap().child(fmtReqs(totals.requests)))
-        );
-      if (totals.requests === 0 && total === 0) {
-        return box.child(div().text_size(14).font_family(mono).font_weight(600).text_color(c.dim).child("0 tok"));
-      }
-      box
-        .child(div().text_size(14.5).font_family(mono).font_weight(600).text_color(u.hero).child(`${fmtTok(total)} tok`))
+        )
+        .child(div().text_size(14.5).font_family(mono).font_weight(600).text_color(idle ? c.dim : u.hero).child(`${fmtTok(total)} tok`))
         .child(
           h_flex().justify_between().gap(6)
-            .child(metricCol("in", totals.input))
-            .child(metricCol("cache", totals.cacheRead))
-            .child(metricCol("out", totals.output))
-        );
+            .child(metricCol("in", totals.input, idle))
+            .child(metricCol("cache", totals.cacheRead, idle))
+            .child(metricCol("out", totals.output, idle))
+        )
+        .child(div().h(1).w_full().bg(u.border));
       if (active.length > 0) {
-        box.child(div().h(1).w_full().bg(u.border));
         box.children(active.map(({ name, counts }) => {
           const right = active.length === 1
             ? fmtReqs(counts.requests)
@@ -1388,12 +1385,16 @@ export default class FactoryMap extends View {
             .child(div().text_size(9.5).text_color(c.soft).truncate().child(name))
             .child(div().text_size(9.5).font_family(mono).text_color(c.faint).whitespace_nowrap().child(right));
         }));
+      } else {
+        box.child(div().text_size(9.5).text_color(c.faint).child(emptyNote));
       }
       return box;
     };
 
     return card.child(header)
-      .child(h_flex().gap(7).child(tile("Today (UTC)", data.today)).child(tile("Pilot", data.pilot)));
+      .child(h_flex().gap(7)
+        .child(tile("Today (UTC)", data.today, "no runs today"))
+        .child(tile("Pilot", data.pilot, "no runs yet")));
   }
 
   renderFleetView(c) {

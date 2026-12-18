@@ -737,7 +737,7 @@ test("Pi renders full-width with compact units, hides dead OpenCode Go and zero-
   assert.doesNotMatch(textOf(tree), /OpenCode Go|no active Go plan|bogus quota/);
   assert.doesNotMatch(textOf(card), /%|NaN|undefined|carbon|hydrogen|flash-lite|12635083/);
   assert.match(compactText(card), /Pi · Gemini Ultra 22d · Jan 9 '27 OAuth OK/);
-  assert.match(compactText(card), /Today \(UTC\) 0 reqs 0 tok/);
+  assert.match(compactText(card), /Today \(UTC\) 0 reqs 0 tok in 0 cache 0 out 0 no runs today/);
   assert.match(compactText(card), /Pilot 1,187 reqs 125\.2M tok in 12\.6M cache 110\.6M out 2\.0M neon 1,187 reqs/);
 
   // Active OpenCode Go stays intact on its own full-width row above Pi · Gemini Ultra.
