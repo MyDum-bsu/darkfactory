@@ -564,7 +564,7 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 			Branch: "main", Project: "lab", Repo: repo, Home: root, Root: treesRoot,
 			Machine: "cloud-worker", LastVerified: baseSHA, TrustCodex: true, Publish: true,
 			AllowTempStoreTest: true,
-			Stage3CutoverAt: 1000, L1Cmd: "true", Scope: []string{"src/"},
+			Stage3CutoverAt:    1000, L1Cmd: "true", Scope: []string{"src/"},
 			Seats: []runtime.Seat{
 				{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
 				{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},

@@ -557,7 +557,6 @@ func (a *attempt) loadSpecReviewContext(s book.State) error {
 	if (sr.TicketsPath != "") != (strings.TrimSpace(sr.TicketsSHA256) != "") {
 		return fault.New("SPEC_REVIEW_STALE", "SpecReview tickets metadata is inconsistent")
 	}
-	a.manifestSHA256 = sr.ManifestSHA256
 	bundle, err := specreview.ResolveReviewBundle(
 		a.specReviewStoreRoots(),
 		a.AllowTempStoreTest,
@@ -570,6 +569,7 @@ func (a *attempt) loadSpecReviewContext(s book.State) error {
 	if err != nil {
 		return err
 	}
+	a.manifestSHA256 = sr.ManifestSHA256
 	a.specSnapshotPath = bundle.SpecSnapPath
 	a.planSnapshotPath = bundle.PlanSnapPath
 	return nil

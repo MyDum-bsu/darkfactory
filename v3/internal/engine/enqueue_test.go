@@ -1299,6 +1299,32 @@ func TestEnqueueReviewBundleContinuityAndFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("partial_or_conflicting_df3_live_fails_closed_even_when_df_live_complete", func(t *testing.T) {
+		env, planRel, pkt, caseID, reportPayload, sr, dfStore, df3Store := setupCandidateCase(t, "w2r-p1-10-df3-corrupt", false)
+		if _, err := specreview.WriteArtifacts(dfStore, true, pkt, caseID, 1, reportPayload); err != nil {
+			t.Fatalf("WriteArtifacts(dfStore): %v", err)
+		}
+		df3Spec := filepath.Join(df3Store, filepath.Dir(filepath.FromSlash(sr.ReportRelPath)), "spec.snapshot")
+		if err := os.WriteFile(df3Spec, []byte("# Corrupt Legacy Spec Copy\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := env.cfg()
+		cfg.StoreDir = ""
+		beforeCount, _ := env.book.Count()
+		_, err := Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		afterCount, _ := env.book.Count()
+		if afterCount != beforeCount {
+			t.Fatalf("expected zero partial writes when df3-live conflicts with complete df-live, got %d -> %d", beforeCount, afterCount)
+		}
+
+		if err := os.Remove(df3Spec); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+	})
+
 	t.Run("explicit_store_dir_rejects_missing_or_tampered_snapshots", func(t *testing.T) {
 		env := newEnqueueTestEnv(t)
 		plan := validNormalPlan()

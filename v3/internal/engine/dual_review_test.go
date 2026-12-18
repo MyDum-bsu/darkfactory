@@ -322,21 +322,21 @@ func makeDualEngine(root, base string, b *book.Book, h runtime.Adapter, publish 
 	return Engine{
 		B: b,
 		Policy: Policy{
-			Branch:          "main",
-			Project:         "demo",
-			Space:           "sp-demo-01",
-			Repo:            filepath.Join(root, "repo"),
-			Home:            root,
-			Root:            root,
-			Machine:         "cloud-worker",
-			LastVerified:    base,
+			Branch:             "main",
+			Project:            "demo",
+			Space:              "sp-demo-01",
+			Repo:               filepath.Join(root, "repo"),
+			Home:               root,
+			Root:               root,
+			Machine:            "cloud-worker",
+			LastVerified:       base,
 			TrustCodex:         true,
 			Publish:            publish,
 			AllowTempStoreTest: true,
 			Stage3CutoverAt:    1000,
-			L1Cmd:           "true",
-			Scope:           []string{"README.md", "docs/", "src/", "v3/"},
-			ScopeMode:       "warn",
+			L1Cmd:              "true",
+			Scope:              []string{"README.md", "docs/", "src/", "v3/"},
+			ScopeMode:          "warn",
 			CallCosts: map[string]int{
 				"agy/gemini-4-neon":     1000,
 				"codex/gpt-6.3-astra":   1000,
@@ -1410,6 +1410,86 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		}
 		if len(h.jobs) != 0 {
 			t.Fatalf("expected zero jobs executed on STORE_DIR_TMP error, got %+v", h.jobs)
+		}
+	})
+
+	t.Run("conflicting_df3_live_fails_closed_even_when_df_live_complete", func(t *testing.T) {
+		root, base, b := setupProfileEnv(t, false)
+		t.Setenv("HOME", root)
+		dfStore := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+		df3Store := filepath.Join(root, ".local", "state", "df3-live", "spec-reviews")
+		storedDF, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, dfStore, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
+		df3Art, _, _, _ := writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
+		if err := os.WriteFile(df3Art.PlanSnapPath, []byte(`{"plan_id":"corrupt-legacy"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(storedDF, specSHA, planSHA))
+
+		h := &dualHarness{editFile: "src/df3conflict.go", workerEvidence: "ok"}
+		e := makeDualEngine(root, base, b, h, false)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatalf("Tick failed: %v", err)
+		}
+		s, _ := b.View(0)
+		if s.Tasks["T01"].Status != "waiting_owner" || s.Questions["Q1"].Kind != "red_stop" || !strings.Contains(s.Questions["Q1"].Text, "SPEC_REVIEW_STALE") {
+			t.Fatalf("expected fail-closed SPEC_REVIEW_STALE red_stop on conflicting df3-live copy, task=%+v q=%+v", s.Tasks["T01"], s.Questions["Q1"])
+		}
+		if len(h.jobs) != 0 {
+			t.Fatalf("expected zero jobs executed on conflicting df3-live bundle error, got %+v", h.jobs)
+		}
+	})
+
+	t.Run("tickets_snapshot_verified_and_tampering_fails_closed", func(t *testing.T) {
+		ticketsBytes := []byte("# Tickets Snapshot\n")
+
+		// Complete bundle with tickets.snapshot in legacy df3-live succeeds when df-live also exists.
+		root, base, b := setupProfileEnv(t, false)
+		t.Setenv("HOME", root)
+		dfStore := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+		df3Store := filepath.Join(root, ".local", "state", "df3-live", "spec-reviews")
+		if err := os.MkdirAll(dfStore, 0700); err != nil {
+			t.Fatal(err)
+		}
+		stored, specSHA, planSHA, ticketsSHA := writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, ticketsBytes, reportBytes)
+		sr := makeSpecReviewRecord(stored, specSHA, planSHA)
+		sr.TicketsPath = "docs/tickets.md"
+		sr.TicketsSHA256 = ticketsSHA
+		seedDualTaskWithReview(t, root, base, b, sr)
+
+		h := &dualHarness{editFile: "src/tickets_ok.go", workerEvidence: "ok", barrier: newTwoWayBarrier(5 * time.Second)}
+		e := makeDualEngine(root, base, b, h, false)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatalf("Tick failed: %v", err)
+		}
+		s, _ := b.View(0)
+		if s.Tasks["T01"].Status != "done" || !release.Green(s, s.Proofs["P1"]) {
+			t.Fatalf("expected green dual proof with valid tickets.snapshot, task=%+v proof=%+v", s.Tasks["T01"], s.Proofs["P1"])
+		}
+
+		// Tampered tickets.snapshot fails closed with SPEC_REVIEW_STALE.
+		root2, base2, b2 := setupProfileEnv(t, false)
+		t.Setenv("HOME", root2)
+		df3Store2 := filepath.Join(root2, ".local", "state", "df3-live", "spec-reviews")
+		stored2, specSHA2, planSHA2, ticketsSHA2 := writeTestSpecReviewBundle(t, df3Store2, "demo", "case-bundle-1", 1, specBytes, planBytes, ticketsBytes, reportBytes)
+		if err := os.WriteFile(stored2.TicketSnapPath, []byte("# Tampered Tickets\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sr2 := makeSpecReviewRecord(stored2, specSHA2, planSHA2)
+		sr2.TicketsPath = "docs/tickets.md"
+		sr2.TicketsSHA256 = ticketsSHA2
+		seedDualTaskWithReview(t, root2, base2, b2, sr2)
+
+		h2 := &dualHarness{editFile: "src/tickets_bad.go", workerEvidence: "ok"}
+		e2 := makeDualEngine(root2, base2, b2, h2, false)
+		if err := e2.Tick(t.Context()); err != nil {
+			t.Fatalf("Tick failed: %v", err)
+		}
+		s2, _ := b2.View(0)
+		if s2.Tasks["T01"].Status != "waiting_owner" || s2.Questions["Q1"].Kind != "red_stop" || !strings.Contains(s2.Questions["Q1"].Text, "SPEC_REVIEW_STALE") {
+			t.Fatalf("expected SPEC_REVIEW_STALE red_stop on tampered tickets.snapshot, task=%+v q=%+v", s2.Tasks["T01"], s2.Questions["Q1"])
+		}
+		if len(h2.jobs) != 0 {
+			t.Fatalf("expected zero jobs executed on tampered tickets.snapshot, got %+v", h2.jobs)
 		}
 	})
 }
